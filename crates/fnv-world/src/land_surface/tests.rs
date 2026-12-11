@@ -693,18 +693,59 @@ fn a_coarse_side_meets_its_2x2_neighbour_without_gaps() {
 }
 
 /// Two quadrants at the same level meet exactly, inside a cell and across cell edges: 4 × 4
-/// with 4 × 4 (neither side coarse) and 2 × 2 with 2 × 2.
+/// with 4 × 4 (neither side coarse), 2 × 2 with 2 × 2, and 1 × 1 with 1 × 1.
 #[test]
 fn quadrants_at_one_level_meet_exactly() {
     let size = CELL_SIZE;
     for p in combos4() {
         let (a, east, north) = (smoothed((0, 0), p), smoothed((1, 0), p), smoothed((0, 1), p));
-        for d in [QuadrantDraw::FULL, QuadrantDraw::HALF] {
+        for d in [QuadrantDraw::FULL, QuadrantDraw::HALF, QuadrantDraw::QUARTER] {
             for (sa, qa, side, sb, qb, shift) in [(&a, 0u8, QUADRANT_EAST, &a, 1u8, [0.0, 0.0]), (&a, 1, QUADRANT_EAST, &east, 0, [size, 0.0]), (&a, 2, QUADRANT_NORTH, &north, 0, [0.0, size])] {
                 let (x, y) = (side_of(&sa.drawn_quadrant(qa, d), side), side_of(&sb.drawn_quadrant(qb, d), (side + 2) % 4));
                 assert_eq!(x.len(), y.len());
                 for ((pa, na), (pb, nb)) in x.iter().zip(&y) {
                     assert_eq!((*pa, *na), ([pb[0] + shift[0], pb[1] + shift[1], pb[2]], *nb), "{p:?} {d:?} q{qa} side {side}");
+                }
+            }
+        }
+    }
+}
+
+/// Where a 2 × 2 quadrant meets a 1 × 1 (`QuadrantDraw::QUARTER`) neighbour, its coarse side
+/// lies on the 1 × 1 side's straight segments without T-junction gaps.
+#[test]
+fn a_2x2_coarse_side_meets_its_1x1_neighbour_without_gaps() {
+    let size = CELL_SIZE;
+    type Pair = ((i32, i32), u8, usize, (i32, i32), u8, [f32; 2]);
+    let pairs: [Pair; 4] = [
+        ((0, 0), 0, QUADRANT_EAST, (0, 0), 1, [0.0, 0.0]),
+        ((0, 0), 0, QUADRANT_NORTH, (0, 0), 2, [0.0, 0.0]),
+        ((0, 0), 1, QUADRANT_EAST, (1, 0), 0, [size, 0.0]),
+        ((0, 0), 3, QUADRANT_NORTH, (0, 1), 1, [0.0, size]),
+    ];
+    for p in combos4() {
+        for &(ga, qa, side, gb, qb, shift) in &pairs {
+            let (sa, sb) = (smoothed(ga, p), smoothed(gb, p));
+            let mut d = QuadrantDraw::HALF;
+            d.coarse[side] = true;
+            let mid = sa.drawn_quadrant(qa, d);
+            let coarse = sb.drawn_quadrant(qb, QuadrantDraw::QUARTER);
+            assert_eq!((mid.side, mid.step, coarse.side, coarse.step), (QUADRANT_SQUARES * 2 + 1, 2, QUADRANT_SQUARES + 1, 4));
+            let (a, b) = (side_of(&mid, side), side_of(&coarse, (side + 2) % 4));
+            assert_eq!(a.len(), 2 * (b.len() - 1) + 1);
+            let at = |m: usize| ([b[m].0[0] + shift[0], b[m].0[1] + shift[1], b[m].0[2]], b[m].1);
+            for (k, (pos, nor)) in a.iter().enumerate() {
+                if k % 2 == 0 {
+                    assert_eq!((*pos, *nor), at(k / 2), "{p:?} {ga:?} q{qa} side {side}: vertex {k}");
+                } else {
+                    let ((p0, n0), (p1, n1)) = (at(k / 2), at(k / 2 + 1));
+                    let mpos = [(p0[0] + p1[0]) * 0.5, (p0[1] + p1[1]) * 0.5, (p0[2] + p1[2]) * 0.5];
+                    assert_eq!(*pos, mpos, "{p:?} {ga:?} q{qa} side {side}: vertex {k} on the segment");
+                    let s = [n0[0] + n1[0], n0[1] + n1[1], n0[2] + n1[2]];
+                    let len = (s[0] * s[0] + s[1] * s[1] + s[2] * s[2]).sqrt();
+                    for (x, y) in nor.iter().zip(s) {
+                        assert!((x - y / len).abs() < 1e-6, "{p:?} {ga:?} q{qa} side {side}: normal {k}");
+                    }
                 }
             }
         }
