@@ -7,6 +7,8 @@ mod wgpu_wrapper;
 pub use render_context::{
     CurrentView, FlushCommands, PendingCommandBuffers, RenderContext, RenderContextState, ViewQuery,
 };
+// NVForever encoder threads (2026-12-11): the measuring aid's counters.
+pub use render_context::{MainThreadEncoders, MAIN_THREAD_ENCODER_FINISH, MAIN_THREAD_ENCODER_WAIT};
 pub use render_device::*;
 
 pub(crate) use wgpu_wrapper::wgpu_wrapper;
