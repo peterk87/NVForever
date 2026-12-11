@@ -65,6 +65,7 @@ fn sync_actor_lists(script: Option<Res<ScriptState>>, actor_world: Option<ResMut
 #[derive(Default)]
 struct LevelSync {
     key: Option<(usize, u16, bool)>,
+    fixed_rev: Option<u64>,
     fixed: std::collections::BTreeMap<fnv_sim::FormId, fnv_sim::zones::LevelAt>,
 }
 
@@ -91,7 +92,8 @@ fn sync_levels(script: Option<Res<ScriptState>>, sim: Option<Res<nvf_play::sim::
         // player's (`World::level_at`), neither changed, so only the references whose fixed
         // level changed can read another level. Every placed actor of the game again at
         // each cell load was 9-10 ms of the frame [observed 2026-11-19, `profile hitch`].
-        if w.fixed_levels() == &last.fixed { return; }
+        let rev = w.fixed_levels_rev();
+        if last.fixed_rev == Some(rev) { return; }
         let changed: Vec<_> = fixed_changes(&last.fixed, w.fixed_levels()).filter(|r| is_actor(*r)).collect();
         if let Ok(mut l) = aw.levels.lock() {
             for r in changed {
@@ -99,10 +101,12 @@ fn sync_levels(script: Option<Res<ScriptState>>, sim: Option<Res<nvf_play::sim::
                 if at == display { l.remove(&r.0); } else { l.insert(r.0, at); }
             }
         }
+        last.fixed_rev = Some(rev);
         last.fixed.clone_from(w.fixed_levels());
         return;
     }
     last.key = Some(key);
+    last.fixed_rev = Some(w.fixed_levels_rev());
     last.fixed.clone_from(w.fixed_levels());
     let levels: HashMap<u32, fnv_sim::zones::LevelAt> = w
         .placed
