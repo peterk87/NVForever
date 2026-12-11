@@ -330,6 +330,7 @@ pub fn finish(app: &mut App) {
         render
             .init_resource::<TakenOut>()
             .init_resource::<RecorderShowing>()
+            .init_resource::<Resting>()
             .add_systems(Render, gate_recorder.after(RenderSystems::ExtractCommands).before(bevy::render::diagnostic::begin_diagnostics_frame));
     }
 }
@@ -344,6 +345,36 @@ struct TakenOut(Option<DiagnosticsRecorder>);
 /// gate first saw one.
 #[derive(Resource, Default)]
 struct RecorderShowing(Option<u8>);
+
+/// In the render world: the recorder set aside for a frame the row does not time
+/// ([`sampled`]), put back before the next frame's gate; and the frames gated so far.
+#[derive(Resource, Default)]
+struct Resting {
+    recorder: Option<DiagnosticsRecorder>,
+    frames: u32,
+}
+
+/// `NVF_SPLIT_GPU_EVERY=<n>`: the row times the GPU on one frame in `n` (default
+/// [`GPU_EVERY`]; 1: every frame, as before 2026-12-11).
+fn gpu_every() -> u32 {
+    static EVERY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *EVERY.get_or_init(|| std::env::var("NVF_SPLIT_GPU_EVERY").ok().and_then(|v| v.trim().parse::<u32>().ok()).filter(|n| *n > 0).unwrap_or(GPU_EVERY))
+}
+
+/// The row's GPU time is the mean of its frames' pass times over a half-second reading, so one
+/// frame in three still gives it 9 to 28 frames a reading (55 to 170 fps). Three, not two or
+/// four: work staggered over frames (the sun's cascades every other frame, the farthest every
+/// fourth, `shadow_rate.rs`) then falls on timed frames in every phase. The frames between
+/// record no timestamps: on Intel's Vulkan driver every end-of-pipe timestamp is a
+/// `PIPE_CONTROL` with a command-streamer stall (the GPU drains before it goes on), two for
+/// each timed pass [design, 2026-12-11; documented: Mesa `anv` `genX_query.c`,
+/// `CmdWriteTimestamp2`], and nothing is resolved, read back or put in the diagnostics store.
+const GPU_EVERY: u32 = 3;
+
+/// Whether frame `frame` (counted by the gate) is one the row times.
+fn sampled(frame: u32, every: u32) -> bool {
+    every <= 1 || frame % every == 0
+}
 
 /// What [`gate_recorder`] does with the recorder.
 #[derive(Debug, PartialEq, Eq)]
@@ -373,7 +404,30 @@ fn gate(wanted: bool, present: bool, made: bool, records_for: Option<u8>, showin
 /// showing begins, put a new one in, so no frame recorded before it is read back into it.
 /// Nothing before Bevy made the first one (`RenderStartup`); after a lost device Bevy
 /// makes it again, and it is taken out again while the row is hidden.
+///
+/// While the row shows, the recorder is also set aside ([`Resting`]) on the frames between
+/// the ones it times ([`sampled`]), and put back (with what it read back meanwhile) before the
+/// next frame's gate decides.
 fn gate_recorder(world: &mut World) {
+    if let Some(resting) = world.resource_mut::<Resting>().recorder.take() {
+        if !world.contains_resource::<DiagnosticsRecorder>() {
+            world.insert_resource(resting);
+        }
+    }
+    gate_showing(world);
+    let frame = {
+        let mut resting = world.resource_mut::<Resting>();
+        resting.frames = resting.frames.wrapping_add(1);
+        resting.frames
+    };
+    if !sampled(frame, gpu_every()) && world.resource::<SplitClock>().0.is_on() {
+        let recorder = world.remove_resource::<DiagnosticsRecorder>();
+        world.resource_mut::<Resting>().recorder = recorder;
+    }
+}
+
+/// [`gate_recorder`]'s part that follows the row's showings.
+fn gate_showing(world: &mut World) {
     let clock = world.resource::<SplitClock>().0.clone();
     let (wanted, showing) = (clock.is_on(), clock.generation());
     let present = world.contains_resource::<DiagnosticsRecorder>();
@@ -576,6 +630,19 @@ impl SplitInputs<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_row_times_one_frame_in_every() {
+        assert!((0..10).all(|f| sampled(f, 1)), "every frame at 1");
+        assert!((0..10).all(|f| sampled(f, 0)), "0 reads as every frame");
+        let timed: Vec<u32> = (0..12).filter(|f| sampled(*f, 3)).collect();
+        assert_eq!(timed, [0, 3, 6, 9]);
+        // Every phase of work done every other or every fourth frame is timed in turn.
+        for period in [2, 4] {
+            let phases: std::collections::BTreeSet<u32> = (0..24).filter(|f| sampled(*f, GPU_EVERY)).map(|f| f % period).collect();
+            assert_eq!(phases.len() as u32, period, "period {period}");
+        }
+    }
 
     #[test]
     fn gpu_frames_give_each_import_its_recording_time() {
