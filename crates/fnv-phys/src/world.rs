@@ -1823,6 +1823,29 @@ impl Queries<'_> {
         Some(self.ray_hit(c, &ray, hit))
     }
 
+    /// Whether anything `filter` accepts lies on the ray within `max_distance`: the
+    /// answer of `ray(..).is_some()`, without the hit's normal, material or tie-breaking.
+    /// The search ends at the first hit found (any, not the nearest) [engineering choice:
+    /// sight rays only ask whether a line is blocked].
+    pub fn ray_blocked(&self, origin: [f32; 3], direction: [f32; 3], max_distance: f32, filter: &Filter) -> bool {
+        let Some(dir) = vec3(direction).try_normalize() else { return false };
+        let ray = Ray::new(vec3(origin) * self.world.k, dir);
+        let max = max_distance * self.world.k;
+        let w = &self.world.w;
+        self.with_filter(filter, |f| {
+            let qp = w.query_pipeline_with_filter(f);
+            // A hit's cost below every node's (`find_best` prunes what costs at least the
+            // best so far) ends the search at once.
+            qp.bvh
+                .find_best(
+                    max,
+                    |node, bound| node.cast_ray(&ray, bound),
+                    |id, _| qp.map_typed_part_at(id, |pose, part, _| part.cast_ray(pose.expect("a collider has a pose"), &ray, max, true).filter(|&t| t < max).map(|_| -1.0f32))?,
+                )
+                .is_some()
+        })
+    }
+
     fn ray_hit(&self, c: ColliderHandle, ray: &Ray, hit: RayIntersection) -> RayHit {
         let owner = Owner::decode(self.world.w.colliders[c].user_data).expect("every collider has an owner");
         let k = self.world.k;

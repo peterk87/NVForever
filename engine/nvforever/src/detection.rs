@@ -143,6 +143,38 @@ const PIPBOY_LIGHT: u32 = 0x0002923E;
 
 /// Seconds between two measurements [engineering choice].
 pub const INTERVAL: f32 = 0.25;
+
+/// Sub-rounds an [`INTERVAL`] is cut into when staggered ([`stagger`]).
+const PHASES: usize = 4;
+
+/// `NVF_DETECTION_STAGGER` (local perf switch, on unless `=0`): instead of every pair in
+/// one frame each [`INTERVAL`] (2–9 ms frames four times a second in a streaming tour,
+/// 30 ms on the first round after a load), a sub-round every quarter interval measures a
+/// quarter of the detectors ([`phase_of`]), so each is still measured every interval, with
+/// its speed, turning and heard shots over that whole interval as before. Detection
+/// events, hits, alarms and the awareness's settling run at every sub-round.
+fn stagger() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_DETECTION_STAGGER").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Sub-rounds a measurement interval has: [`PHASES`] staggered, else 1.
+fn phases() -> usize {
+    if stagger() {
+        PHASES
+    } else {
+        1
+    }
+}
+
+/// The sub-round (of `phases`) detector `id` is measured in: its form id scattered
+/// (Fibonacci hashing), as references of a cell tend to have neighbouring ids.
+fn phase_of(id: u32, phases: usize) -> usize {
+    if phases <= 1 {
+        return 0;
+    }
+    (id.wrapping_mul(0x9E37_79B9) >> 16) as usize % phases
+}
 /// An actor turning faster than this (radians per second, about 30°/s) is turning for
 /// IsTurning [hypothesis].
 pub const TURN_RATE: f32 = 0.5;
@@ -224,15 +256,30 @@ struct Stats {
 pub struct DetectionState {
     settings: Option<Settings>,
     next: f32,
+    /// Sub-rounds measured so far: the one measured next is `phase % phases()` ([`stagger`]).
+    phase: usize,
+    /// The game time (`Game::time`) of each sub-round's last measurement: a pair is
+    /// forgotten 1 s after the oldest of them, so the other sub-rounds' pairs are kept
+    /// until their own next measurement whatever the game's time multiplier.
+    sub_times: [f64; PHASES],
     /// Whether the player's noise was under the sound cover at the last measurement
     /// (#2688): told in the log when it changes.
     covered: bool,
-    /// Where each actor was at the last measurement, and when (elapsed seconds).
-    last: HashMap<u32, ([f32; 3], f32)>,
-    /// Each actor's compass heading at the last measurement, and when.
-    headings: HashMap<u32, (f32, f32)>,
-    /// The loudest shot each shooter fired since the last measurement.
-    shots: HashMap<u32, f64>,
+    /// Where each actor was at the last measurement, and when (elapsed seconds); one map a
+    /// sub-round ([`stagger`]), so a speed is over a whole [`INTERVAL`] as before.
+    last: [HashMap<u32, ([f32; 3], f32)>; PHASES],
+    /// Each actor's compass heading at the last measurement, and when (as `last`).
+    headings: [HashMap<u32, (f32, f32)>; PHASES],
+    /// The loudest shot each shooter fired since the last measurement: one map a
+    /// sub-round, each taken by its own, so its detectors hear every shot of their
+    /// [`INTERVAL`] ([`stagger`]).
+    shots: [HashMap<u32, f64>; PHASES],
+    /// Whether each actor stood in the sun at its sub-round's measurement ([`stagger`]):
+    /// the other sub-rounds read it.
+    sunlit: HashMap<u32, bool>,
+    /// The detectors' latest detection of the player (detector, detection), for the
+    /// meter: this sub-round's and the other sub-rounds' latest ([`stagger`]).
+    player_bands: Vec<(u32, fnv_game::detection::Detection)>,
     /// The sound level of each shooter's last shot: its impacts make that sound.
     shot_levels: HashMap<u32, f64>,
     /// Impacts of shots (where, whose, the IPCT's sound), and actors hit (who, by whom),
@@ -256,7 +303,8 @@ pub struct DetectionState {
     stats: Stats,
 }
 
-/// The landscape surface of each exterior cell (smoothed or stored, as drawn), read when
+/// The landscape surface of each exterior cell (smoothed or stored, as drawn; stored with
+/// [`raw_land`]), read when
 /// first needed (worldspace, grid square → surface; `None` for a square without land).
 #[derive(Default)]
 struct LandCache {
@@ -270,7 +318,8 @@ impl LandCache {
         let s = self.cells.entry((ws, g.0, g.1)).or_insert_with(|| {
             let w = world.index.worldspaces.get(&ws)?;
             let ids = fnv_world::land_surface::land_ids(g, |n| w.grid.get(&n).and_then(|c| world.index.cells.get(c)).and_then(|c| c.land));
-            fnv_world::land_surface::load_surface(world.lo, world.schema, &ids, nvf_play::smooth_terrain::spec())
+            let spec = if raw_land() { fnv_world::land_surface::SurfaceSpec::Stored } else { nvf_play::smooth_terrain::spec() };
+            fnv_world::land_surface::load_surface(world.lo, world.schema, &ids, spec)
         });
         let (ox, oy) = (g.0 as f32 * fnv_world::CELL_SIZE, g.1 as f32 * fnv_world::CELL_SIZE);
         s.as_ref().map(|s| s.height_at_clamped(x - ox, y - oy))
@@ -428,7 +477,7 @@ fn bodies_seen(camera: Option<([f32; 3], [f32; 2])>, bodies: &[(u32, [f32; 3])],
 pub(crate) fn clear_sight(phys: Option<&mut PhysState>, from: [f32; 3], to: [f32; 3]) -> bool {
     let Some(phys) = phys else { return true };
     let filters = SightFilters::of(phys);
-    clear_sight_in(&phys.world.queries(), &filters, from, to, &mut 0)
+    clear_sight_in(&sight_queries(phys), &filters, from, to, &mut 0)
 }
 
 /// What sight rays hit: not the layers sight passes through, actors' hit volumes or the
@@ -464,10 +513,65 @@ fn clear_sight_in(q: &Queries, filters: &SightFilters, from: [f32; 3], to: [f32;
     }
     let dir = d.map(|v| v / len);
     *rays += 1;
-    if q.ray(from, dir, len, &filters.statics).is_none() {
+    let blocked = if any_hit() { q.ray_blocked(from, dir, len, &filters.statics) } else { q.ray(from, dir, len, &filters.statics).is_some() };
+    if !blocked {
         return true;
     }
+    // Something that is no actor lies on the line (`statics` is `walk` with the actors left
+    // out): the walk past the actors would end on it, or on another such thing before it,
+    // so the line is blocked. Only a line past more than [`PAST_ACTORS`] actors before
+    // the wall read clear the old way (`NVF_DETECTION_STATIC_BLOCK=0`).
+    if static_block() {
+        return false;
+    }
     walk_past_actors(q, &filters.walk, from, dir, len, rays)
+}
+
+/// Local perf switches (round 4): on unless `=0`, read once.
+fn perf_switch(var: &str) -> bool {
+    std::env::var(var).map_or(true, |v| v.trim() != "0")
+}
+
+/// `NVF_DETECTION_STATIC_BLOCK` (on): a line of sight whose first ray, the one that
+/// leaves the actors out, meets something is blocked at once ([`clear_sight_in`]).
+fn static_block() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| perf_switch("NVF_DETECTION_STATIC_BLOCK"))
+}
+
+/// `NVF_DETECTION_ANY_HIT` (on): that first ray asks only whether anything is hit
+/// (`Queries::ray_blocked`), not what is hit first.
+fn any_hit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| perf_switch("NVF_DETECTION_ANY_HIT"))
+}
+
+/// `NVF_DETECTION_NO_HITVOL` (on): sight rays use `PhysWorld::queries_no_hitvol`. Both
+/// [`SightFilters`] leave the actors' hit volumes out (their layers), so a refresh that
+/// only moved hit volumes changes no answer and is left for whoever needs it.
+fn no_hitvol() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| perf_switch("NVF_DETECTION_NO_HITVOL"))
+}
+
+/// The scene queries for sight rays ([`no_hitvol`]).
+fn sight_queries(phys: &mut PhysState) -> Queries<'_> {
+    if no_hitvol() {
+        phys.world.queries_no_hitvol()
+    } else {
+        phys.world.queries()
+    }
+}
+
+/// `NVF_DETECTION_RAW_LAND` (on): sight over the landscape alone (between actors not both
+/// in the collision world, [`LandCache`]) reads the cell's own LAND heights as stored, not
+/// the smoothed surface as drawn, which reads the neighbour cells' LAND too and fits a
+/// surface through them on this thread (a 30 ms frame in a streaming tour). The smoothed
+/// surface stays within its bound (`SmoothParams::max_deviation`) of the stored heights,
+/// and the line is sampled only every 96 units (`fnv_game::sight::over_land`).
+fn raw_land() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| perf_switch("NVF_DETECTION_RAW_LAND"))
 }
 
 /// The line of sight from `from` along `dir` for `len`, going on past actors: each actor
@@ -547,7 +651,7 @@ const HOSTILITY_CHUNK: usize = 256;
 /// 20,000 lines of sight a measurement [observed: CPU profile, 2026-10-23].
 fn clear_sights(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mut SightCounts) -> Vec<bool> {
     let filters = SightFilters::of(phys);
-    let q = phys.world.queries();
+    let q = sight_queries(phys);
     let check = sight_check();
     let one = |chunk: &[([f32; 3], [f32; 3])]| {
         let (mut cast, mut old_cast, mut differ) = (0, 0, 0);
@@ -699,6 +803,8 @@ struct KeptSight {
     cast: bool,
     /// Measurements since it was cast (0: cast at this one).
     age: u32,
+    /// When it was measured (elapsed seconds): kept for the measurement right after.
+    at: f32,
 }
 
 /// A pair's line of sight is kept for the next measurement when neither the detector's
@@ -739,10 +845,9 @@ impl KeptSight {
 }
 
 /// The lines of sight of the last measurement, by (detector, target, the player's
-/// camera rather than its eyes), and when it was.
+/// camera rather than its eyes); each says when it was measured ([`KeptSight::at`]).
 #[derive(Default)]
 struct KeptSights {
-    at: f32,
     sights: HashMap<(u32, u32, bool), KeptSight>,
 }
 
@@ -784,9 +889,17 @@ type Inputs<'w> = (
 fn hear_shot(state: &mut DetectionState, weapon: Option<&WeaponStats>, s: &ShotFired) {
     let fired = weapon.map(|w| if s.mods == 0 { w.sound_level.clone() } else { w.modded(s.mods).sound_level });
     let loud = fired.flatten().map_or(0.0, |l| state.settings.unwrap_or_default().firing_sound(&l));
-    let heard = state.shots.entry(s.shooter.0).or_default();
-    *heard = heard.max(loud);
-    state.shot_levels.insert(s.shooter.0, loud);
+    note_shot(state, s.shooter.0, loud);
+}
+
+/// A shot of `loud` by `shooter`, heard by every sub-round's next measurement
+/// ([`DetectionState::shots`]); its level is the one its impacts make.
+fn note_shot(state: &mut DetectionState, shooter: u32, loud: f64) {
+    for shots in state.shots.iter_mut().take(phases()) {
+        let heard = shots.entry(shooter).or_default();
+        *heard = heard.max(loud);
+    }
+    state.shot_levels.insert(shooter, loud);
 }
 
 /// Whether the player moves, for its footstep sound and IsMoving: faster than
@@ -832,9 +945,7 @@ fn measure(
     for s in puppet_shots.read() {
         let level = combat.as_deref().and_then(|c| c.forms.weapons.get(&s.weapon)).and_then(|w| w.sound_level.as_deref());
         let loud = level.map_or(0.0, |l| state.settings.unwrap_or_default().firing_sound(l));
-        let heard = state.shots.entry(s.shooter.0).or_default();
-        *heard = heard.max(loud);
-        state.shot_levels.insert(s.shooter.0, loud);
+        note_shot(state, s.shooter.0, loud);
     }
     let settings_now = state.settings.unwrap_or_default();
     let level = |l: Option<&str>| l.map(|l| settings_now.firing_sound(l));
@@ -868,7 +979,13 @@ fn measure(
     if now < state.next {
         return;
     }
-    state.next = now + INTERVAL;
+    // Staggered ([`stagger`]): a sub-round every quarter interval measures the detectors
+    // of its phase, so each detector is still measured every [`INTERVAL`].
+    let phases = phases();
+    state.next = now + INTERVAL / phases as f32;
+    let sub = state.phase % phases;
+    state.phase = state.phase.wrapping_add(1);
+    let in_sub = |id: u32| phase_of(id, phases) == sub;
     let (Some(player), Some(sim)) = (player, sim.as_deref_mut()) else { return };
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     let settings = *state.settings.get_or_insert_with(|| {
@@ -917,7 +1034,7 @@ fn measure(
     };
     let mut people = Vec::new();
     let player_run_mode = !intent.as_deref().is_some_and(|i| i.walk);
-    let pspeed = motion(FormId::PLAYER_REF.0, player.feet, &mut state.last);
+    let pspeed = motion(FormId::PLAYER_REF.0, player.feet, &mut state.last[sub]);
     // The player moves (footsteps, for the sound term and IsMoving) only while it walks or
     // runs by its own controls: being set down, settling on the floor after a placement or
     // a load, a push or a slide is no footstep [hypothesis, #2286: placed at HELIOS One's
@@ -944,7 +1061,7 @@ fn measure(
         moving: pmoving,
         running: pmoving && !intent.as_deref().is_some_and(|i| i.walk),
         sneaking: control.as_deref().is_some_and(|c| c.sneak),
-        turning: turning(FormId::PLAYER_REF.0, player.heading, &mut state.headings),
+        turning: turning(FormId::PLAYER_REF.0, player.heading, &mut state.headings[sub]),
         swimming: phys.as_deref().and_then(|p| p.player.as_ref()).is_some_and(|c| c.swimming),
         in_air: phys.as_deref().and_then(|p| p.player.as_ref()).is_some_and(|c| !c.grounded && !c.swimming),
     });
@@ -964,7 +1081,7 @@ fn measure(
         let ahead = bevy_to_game(g.affine().transform_vector3(Vec3::Y));
         let flat = Vec2::new(ahead.x, ahead.y).normalize_or_zero();
         let scale = g.affine().transform_vector3(Vec3::Z).length().max(0.1);
-        let speed = motion(rig.reference, feet, &mut state.last);
+        let speed = motion(rig.reference, feet, &mut state.last[sub]);
         // "Actor 0010634A EasyPete" → "EasyPete 0010634A".
         let edid = name.and_then(|n| n.as_str().split_whitespace().nth(2)).unwrap_or("");
         let label = format!("{edid} {:08X}", rig.reference).trim().to_string();
@@ -980,13 +1097,13 @@ fn measure(
             moving: speed > MOVING_SPEED,
             running: speed > RUNNING_SPEED,
             sneaking: rt.game.sneaks(FormId(rig.reference)),
-            turning: turning(rig.reference, flat.x.atan2(flat.y), &mut state.headings),
+            turning: turning(rig.reference, flat.x.atan2(flat.y), &mut state.headings[sub]),
             swimming: phys.as_deref().and_then(|p| p.npcs.get(&rig.reference)).is_some_and(|n| n.ch.swimming),
             in_air: phys.as_deref().and_then(|p| p.npcs.get(&rig.reference)).is_some_and(|n| !n.ch.grounded && !n.ch.swimming),
         });
     }
-    state.last.retain(|_, (_, t)| now - *t < 5.0);
-    state.headings.retain(|_, (_, t)| now - *t < 5.0);
+    state.last[sub].retain(|_, (_, t)| now - *t < 5.0);
+    state.headings[sub].retain(|_, (_, t)| now - *t < 5.0);
 
     // The light sources that are on: game-space centre, radius, strength.
     let mut lights = Vec::new();
@@ -1024,6 +1141,12 @@ fn measure(
         // Who stands in the loaded collision is lit when nothing is between it and the
         // sun; the rest count as lit.
         let loaded: Vec<usize> = (0..people.len()).filter(|&i| phys.as_deref().is_some_and(|ph| ph.ready_at(people[i].feet))).collect();
+        // Staggered: those of the other sub-rounds keep their last answer, measured at
+        // their own sub-round (every [`INTERVAL`]); those without one are measured now.
+        let (loaded, kept): (Vec<usize>, Vec<usize>) = loaded.into_iter().partition(|&i| phases == 1 || in_sub(people[i].id) || !state.sunlit.contains_key(&people[i].id));
+        for i in kept {
+            sunlit[i] = state.sunlit[&people[i].id];
+        }
         let rays: Vec<_> = loaded.iter().map(|&i| {
             let chest = people[i].chest();
             (chest, std::array::from_fn(|k| chest[k] + d[k] * SUN_REACH))
@@ -1031,10 +1154,16 @@ fn measure(
         if let Some(ph) = phys.as_deref_mut() {
             for (&i, lit) in loaded.iter().zip(clear_sights(ph, &rays, &mut state.stats.sight)) {
                 sunlit[i] = lit;
+                if phases > 1 {
+                    state.sunlit.insert(people[i].id, lit);
+                }
             }
         }
         state.stats.sun_measured += people.len();
         state.stats.shaded += sunlit.iter().filter(|lit| !**lit).count();
+        state.sunlit.retain(|id, _| people.iter().any(|p| p.id == *id));
+    } else {
+        state.sunlit.clear();
     }
     let light: Vec<f64> = people
         .iter()
@@ -1071,7 +1200,7 @@ fn measure(
     }
 
     // Every detector against every target within reach.
-    let shots = std::mem::take(&mut state.shots);
+    let shots = std::mem::take(&mut state.shots[sub]);
     if shots.get(&FormId::PLAYER_REF.0).is_some_and(|s| *s > 0.0) {
         state.stats.shots_heard += 1;
     }
@@ -1081,14 +1210,13 @@ fn measure(
     let (mut pairs, mut far_pairs, mut far_detected) = (0, 0, 0);
     let land = &mut state.land;
     let mut counts = state.stats.sight;
-    let kept_all = std::mem::take(&mut state.kept);
+    let last_answers = std::mem::take(&mut state.kept.sights);
     // Kept lines of sight serve still pairs at the measurement right after theirs only;
     // over the budget ([`SIGHT_BUDGET`]) a pair keeps its last answer however old, or
     // after a slow frame every pair would read as never measured and be out of sight.
-    let fresh = now - kept_all.at <= INTERVAL * 1.5;
-    let last_answers = kept_all.sights;
-    let empty = HashMap::new();
-    let kept_before = if fresh { &last_answers } else { &empty };
+    let fresh = |s: &KeptSight| now - s.at <= INTERVAL * 1.5;
+    let mut player_seen = std::mem::take(&mut state.player_bands);
+    let mut sub_times = state.sub_times;
     let mut kept_now: HashMap<(u32, u32, bool), KeptSight> = HashMap::new();
     let check = sight_check();
     let world = world.as_deref();
@@ -1138,7 +1266,8 @@ fn measure(
         g.begin_detection_round();
         let player_unseen = unseen() || g.toggles.detection_off;
         let ai_off: Vec<bool> = people.iter().enumerate().map(|(i, p)| i != 0 && g.ai_off(FormId(p.id))).collect();
-        let ordered: Vec<(usize, usize)> = ordered.filter(|&(i, j)| !(j == 0 && player_unseen) && !ai_off[i]).collect();
+        // Staggered: this sub-round's detectors only ([`stagger`]).
+        let ordered: Vec<(usize, usize)> = ordered.filter(|&(i, j)| !(j == 0 && player_unseen) && !ai_off[i] && in_sub(people[i].id)).collect();
         // Who would attack whom, for every pair an NPC measures, worked out at once on the
         // compute pool and kept for the round (`Game::round_hostility`): nothing the pairs
         // do below changes what it reads, so each pair gets the answer it would have
@@ -1169,7 +1298,7 @@ fn measure(
             })
             .collect();
         let first: Vec<bool> = ordered.iter().map(|&(i, j)| uncapped(i, j, &ids, &fights)).collect();
-        let mut budget = SIGHT_BUDGET;
+        let mut budget = SIGHT_BUDGET.div_ceil(phases);
         let mut look = |asked: Vec<(usize, [f32; 3], bool)>, answers: &mut Vec<bool>| {
             let mut cast = Vec::new();
             let mut would = Vec::new();
@@ -1177,11 +1306,11 @@ fn measure(
                 let (d, t) = (&people[ordered[k].0], &people[ordered[k].1]);
                 let key = (d.id, t.id, camera);
                 let (chest, eyes) = (t.chest(), t.eyes);
-                match kept_before.get(&key).filter(|s| s.still(from, chest, eyes)) {
+                match last_answers.get(&key).filter(|s| fresh(s) && s.still(from, chest, eyes)) {
                     Some(s) if !check => {
                         answers[k] = s.clear;
                         counts.kept += 1;
-                        kept_now.insert(key, KeptSight { cast: false, age: s.age + 1, ..*s });
+                        kept_now.insert(key, KeptSight { cast: false, age: s.age + 1, at: now, ..*s });
                     }
                     kept => {
                         if let Some(s) = kept {
@@ -1203,7 +1332,7 @@ fn measure(
                     match last_answers.get(&key) {
                         Some(s) => {
                             answers[k] = s.clear;
-                            kept_now.insert(key, KeptSight { cast: false, age: s.age.saturating_add(1), ..*s });
+                            kept_now.insert(key, KeptSight { cast: false, age: s.age.saturating_add(1), at: now, ..*s });
                         }
                         None => {
                             answers[k] = false;
@@ -1217,7 +1346,7 @@ fn measure(
             let asks: Vec<_> = cast.iter().map(|&(_, from, _, chest, eyes)| (from, [chest, eyes])).collect();
             for (&(k, from, key, chest, eyes), clear) in cast.iter().zip(sights(phys.as_deref_mut(), land, world, exterior, &asks, &mut counts)) {
                 answers[k] = clear;
-                kept_now.insert(key, KeptSight { from, chest, eyes, clear, cast: true, age: 0 });
+                kept_now.insert(key, KeptSight { from, chest, eyes, clear, cast: true, age: 0, at: now });
             }
             counts.kept_would += would.len();
             counts.kept_differs += would.iter().filter(|&&(k, clear)| answers[k] != clear).count();
@@ -1234,8 +1363,10 @@ fn measure(
         let mut camera_sight = vec![false; ordered.len()];
         look(camera_asks, &mut camera_sight);
         // The bodies the camera sees: player.GetLineOfSight on a dead actor (#3232).
-        let seen = bodies_seen(people[0].camera, &bodies, |asks| sights(phys.as_deref_mut(), land, world, exterior, asks, &mut counts));
-        g.set_camera_sights(seen);
+        if in_sub(people[0].id) {
+            let seen = bodies_seen(people[0].camera, &bodies, |asks| sights(phys.as_deref_mut(), land, world, exterior, asks, &mut counts));
+            g.set_camera_sights(seen);
+        }
         for (k, &(i, j)) in ordered.iter().enumerate() {
             let (d, t) = (&people[i], &people[j]);
             let by_player = i == 0;
@@ -1282,7 +1413,10 @@ fn measure(
                 changes.push((i, j, dist as f64, before, det, sight));
             }
         }
-        g.detection.forget_older_than(g.time - 1.0);
+        // Unstaggered, the oldest is this round's own time: as before.
+        sub_times[sub] = g.time;
+        let oldest = sub_times[..phases].iter().copied().fold(f64::INFINITY, f64::min);
+        g.detection.forget_older_than(oldest - 1.0);
         // Knocked-out actors can be rendered as bodies and left out of the pair
         // measurements. They are still loaded and can resume a script's order.
         let loaded: BTreeSet<FormId> = people.iter().map(|p| FormId(p.id))
@@ -1370,7 +1504,11 @@ fn measure(
         let why: Vec<Option<String>> = changes.iter().map(|c| (c.to == State::Combat).then_some(c.about).flatten().map(|o| g.combat_reason(c.actor, o))).collect();
         // The detectors with the player (teammates, followers: `Game::with_player`), left
         // out of the meter as the HUD's sneak word leaves them out (#1159, #6106).
-        let companions: HashSet<u32> = player_bands.iter().map(|(i, _)| people[*i].id).filter(|&id| g.with_player(FormId(id))).collect();
+        // The meter reads every detector's latest: the other sub-rounds' kept, this one's
+        // new ([`stagger`]; unstaggered, this round's alone).
+        player_seen.retain(|(id, _)| !player_unseen && !in_sub(*id) && people.iter().any(|p| p.id == *id));
+        player_seen.extend(player_bands.iter().map(|&(i, det)| (people[i].id, det)));
+        let companions: HashSet<u32> = player_seen.iter().map(|(id, _)| *id).filter(|&id| g.with_player(FormId(id))).collect();
         (changes.into_iter().zip(why).collect::<Vec<_>>(), std::mem::take(&mut g.awareness.barks), held.len(), companions)
     });
     if let Some(g) = gauges.as_deref_mut() {
@@ -1388,7 +1526,10 @@ fn measure(
     }
 
     // The log and the counts.
-    state.kept = KeptSights { at: now, sights: kept_now };
+    let mut sights = last_answers;
+    sights.retain(|k, _| !in_sub(k.0));
+    sights.extend(kept_now);
+    state.kept = KeptSights { sights };
     let st = &mut state.stats;
     st.sight = counts;
     st.measurements += 1;
@@ -1459,17 +1600,19 @@ fn measure(
     // neither CAUTION nor DANGER (#1159; #6106: a report's log showed Boone and ED-E
     // setting it while the player sneaked with no one else about). Their detection is
     // still measured and logged above, for their own AI.
-    let top = player_bands.iter().filter(|(i, _)| !companions.contains(&people[*i].id)).max_by(|a, b| a.1.value.total_cmp(&b.1.value));
+    let top = player_seen.iter().filter(|(id, _)| !companions.contains(id)).max_by(|a, b| a.1.value.total_cmp(&b.1.value));
     let meter = top.map_or(Band::Hidden, |(_, d)| d.band);
-    st.meter_secs[meter as usize] += INTERVAL;
+    st.meter_secs[meter as usize] += INTERVAL / phases as f32;
     if state.meter != Some(meter) {
         match top {
-            Some((i, d)) => info!("detection: the player is {} ({}: {:.1})", meter.meter(), people[*i].label, d.value),
-            None if player_bands.is_empty() => info!("detection: the player is {} (no actor within reach)", meter.meter()),
+            Some((id, d)) => info!("detection: the player is {} ({}: {:.1})", meter.meter(), people.iter().find(|p| p.id == *id).map_or("?", |p| p.label.as_str()), d.value),
+            None if player_seen.is_empty() => info!("detection: the player is {} (no actor within reach)", meter.meter()),
             None => info!("detection: the player is {} (only the player's companions within reach)", meter.meter()),
         }
         state.meter = Some(meter);
     }
+    state.player_bands = player_seen;
+    state.sub_times = sub_times;
 }
 
 type Bark = (&'static str, FormId, Option<FormId>);
@@ -1612,6 +1755,36 @@ mod tests {
     }
 
     #[test]
+    fn detectors_spread_evenly_over_the_sub_rounds() {
+        // Neighbouring reference ids (a cell's actors) and scattered ones: each sub-round
+        // gets about a quarter, and an actor stays in its sub-round.
+        for base in [0x0001_0000u32, 0x0010_634A, 0x0600_0800, 0xFF00_0000] {
+            let mut n = [0usize; PHASES];
+            for id in base..base + 400 {
+                n[phase_of(id, PHASES)] += 1;
+                assert_eq!(phase_of(id, PHASES), phase_of(id, PHASES));
+            }
+            assert!(n.iter().all(|&c| (70..=130).contains(&c)), "{base:08X}: {n:?}");
+        }
+        // Unstaggered, everyone is in the one round.
+        assert!((0..1000u32).all(|id| phase_of(id, 1) == 0));
+    }
+
+    #[test]
+    fn a_shot_is_heard_by_every_sub_round_once() {
+        // Each sub-round takes its own copy: a detector of any sub-round hears it at its
+        // next measurement, and not again.
+        let mut state = DetectionState::default();
+        note_shot(&mut state, 7, 10.0);
+        note_shot(&mut state, 7, 4.0);
+        for sub in 0..phases() {
+            assert_eq!(std::mem::take(&mut state.shots[sub]).get(&7), Some(&10.0));
+            assert!(state.shots[sub].is_empty());
+        }
+        assert_eq!(state.shot_levels[&7], 4.0);
+    }
+
+    #[test]
     fn a_lit_puppet_alone_gets_the_chest_light() {
         let pip = Some((300.0, 0.8));
         let chest = [1.0, 2.0, 3.0];
@@ -1748,7 +1921,7 @@ mod tests {
         let heard = |w: &WeaponStats, mods: u8| {
             let mut state = DetectionState::default();
             hear_shot(&mut state, Some(w), &shot(7, mods));
-            (state.shots[&7], state.shot_levels[&7])
+            (state.shots[0][&7], state.shot_levels[&7])
         };
         assert_eq!(heard(&pistol, 0), (normal, normal), "no mods: the base level");
         assert_eq!(heard(&pistol, 4), (silent, silent), "the Silence slot's flag");
@@ -1759,11 +1932,11 @@ mod tests {
         // A weapon without data is not heard.
         let mut state = DetectionState::default();
         hear_shot(&mut state, None, &shot(8, 4));
-        assert_eq!((state.shots[&8], state.shot_levels[&8]), (0.0, 0.0));
+        assert_eq!((state.shots[0][&8], state.shot_levels[&8]), (0.0, 0.0));
         // Loud then silenced: the action sound keeps the loudest, the impacts the last.
         let mut state = DetectionState::default();
         hear_shot(&mut state, Some(&pistol), &shot(9, 0));
         hear_shot(&mut state, Some(&pistol), &shot(9, 4));
-        assert_eq!((state.shots[&9], state.shot_levels[&9]), (normal, silent));
+        assert_eq!((state.shots[0][&9], state.shot_levels[&9]), (normal, silent));
     }
 }
