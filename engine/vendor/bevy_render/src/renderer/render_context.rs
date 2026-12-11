@@ -39,118 +39,6 @@ enum PendingCommandBuffer {
     Early(alloc::sync::Arc<early::EarlyFinish>),
 }
 
-/// NVForever encoder threads (2026-12-11): nanoseconds the process's main thread spent
-/// finishing render encoders, and blocked waiting for one, and how many times, since the
-/// start. Bevy's `TaskPool::scope` ticks the compute pool's shared executor on the calling
-/// thread, so the main thread, inside any parallel query or scope of its own, can take an
-/// encoder-finishing task (or the submission's wait for one) from the render thread and hold
-/// up its own frame for it. A measuring aid (nvforever `sync_log.rs`); with the encoder
-/// threads on (the default) both should stay 0.
-pub struct MainThreadEncoders {
-    pub nanos: core::sync::atomic::AtomicU64,
-    pub count: core::sync::atomic::AtomicU64,
-}
-
-/// See [`MainThreadEncoders`]: encoders finished on the main thread.
-pub static MAIN_THREAD_ENCODER_FINISH: MainThreadEncoders = MainThreadEncoders {
-    nanos: core::sync::atomic::AtomicU64::new(0),
-    count: core::sync::atomic::AtomicU64::new(0),
-};
-
-/// See [`MainThreadEncoders`]: the main thread blocked on an encoder another thread finishes.
-pub static MAIN_THREAD_ENCODER_WAIT: MainThreadEncoders = MainThreadEncoders {
-    nanos: core::sync::atomic::AtomicU64::new(0),
-    count: core::sync::atomic::AtomicU64::new(0),
-};
-
-#[cfg(not(target_arch = "wasm32"))]
-fn on_main_thread(counter: &MainThreadEncoders, began: std::time::Instant) {
-    use core::sync::atomic::Ordering::Relaxed;
-    if std::thread::current().name() == Some("main") {
-        counter.nanos.fetch_add(began.elapsed().as_nanos() as u64, Relaxed);
-        counter.count.fetch_add(1, Relaxed);
-    }
-}
-
-/// NVForever encoder threads (2026-12-11): the encoders systems are done with are finished on
-/// threads of their own (`nvf-encoder <n>`), not as tasks of the compute pool. A compute-pool
-/// task can be run by any thread ticking the pool's shared executor, and Bevy's
-/// `TaskPool::scope` ticks it on the calling thread (bevy_tasks 0.20.1 `task_pool.rs`,
-/// `scope` and `execute_global_scope`): the main thread, inside any parallel query or scope of
-/// its own, took the render thread's encoders (the blended pass's took 1-3 ms on the Strip)
-/// or blocked on one, and its frame waited. Here only these threads and the render thread
-/// (in the submission) finish encoders. `NVF_ENCODER_THREADS=<n>` sets how many (default 2,
-/// the compute pool's size on a 4-core CPU); `0` puts the compute pool back.
-#[cfg(not(target_arch = "wasm32"))]
-mod encoder_threads {
-    use super::early::EarlyFinish;
-    use alloc::collections::VecDeque;
-    use alloc::sync::Arc;
-    use std::sync::{Condvar, Mutex, OnceLock};
-
-    pub(super) struct Pool {
-        jobs: Mutex<VecDeque<Arc<EarlyFinish>>>,
-        ready: Condvar,
-    }
-
-    impl Pool {
-        pub(super) fn push(&self, job: Arc<EarlyFinish>) {
-            self.jobs.lock().unwrap_or_else(|e| e.into_inner()).push_back(job);
-            self.ready.notify_one();
-        }
-
-        fn work(&self) {
-            loop {
-                let job = {
-                    let mut jobs = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
-                    loop {
-                        if let Some(job) = jobs.pop_front() {
-                            break job;
-                        }
-                        jobs = self.ready.wait(jobs).unwrap_or_else(|e| e.into_inner());
-                    }
-                };
-                // A panic finishing an encoder marks its slot taken (`UnwindGuard`), so the
-                // submission panics on the render thread; this thread goes on.
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run()));
-            }
-        }
-    }
-
-    /// The threads, started on first use; `None` with `NVF_ENCODER_THREADS=0` or when no
-    /// thread could be started.
-    pub(super) fn pool() -> Option<&'static Pool> {
-        static POOL: OnceLock<Option<&'static Pool>> = OnceLock::new();
-        *POOL.get_or_init(|| {
-            let threads = std::env::var("NVF_ENCODER_THREADS")
-                .ok()
-                .and_then(|v| v.trim().parse::<usize>().ok())
-                .unwrap_or(2)
-                .min(8);
-            if threads == 0 {
-                bevy_log::info!("render encoders: finished on the compute pool (NVF_ENCODER_THREADS=0)");
-                return None;
-            }
-            let pool: &'static Pool = Box::leak(Box::new(Pool { jobs: Mutex::new(VecDeque::new()), ready: Condvar::new() }));
-            let mut started = 0;
-            for i in 0..threads {
-                let spawned = std::thread::Builder::new()
-                    .name(alloc::format!("nvf-encoder {i}"))
-                    .spawn(move || pool.work());
-                match spawned {
-                    Ok(_) => started += 1,
-                    Err(e) => bevy_log::warn!("render encoders: thread {i} not started: {e}"),
-                }
-            }
-            if started == 0 {
-                return None;
-            }
-            bevy_log::info!("render encoders: finished on {started} thread(s) of their own (NVF_ENCODER_THREADS=0: the compute pool)");
-            Some(pool)
-        })
-    }
-}
-
 /// NVForever early finish (#1427). Upstream finishes every pending encoder at once, in
 /// `submit_pending_command_buffers`, while the render thread waits. Here an encoder is
 /// handed to the compute threads as soon as the system that recorded it is done
@@ -227,20 +115,14 @@ mod early {
                 done: Condvar::new(),
             });
             let task_slot = slot.clone();
-            // NVForever encoder threads (2026-12-11): on threads of their own unless
-            // `NVF_ENCODER_THREADS=0`.
-            if let Some(pool) = encoder_threads::pool() {
-                pool.push(task_slot);
-            } else {
-                ComputeTaskPool::get()
-                    .spawn(async move { task_slot.run() })
-                    .detach();
-            }
+            ComputeTaskPool::get()
+                .spawn(async move { task_slot.run() })
+                .detach();
             slot
         }
 
         /// On a compute thread: finishes the encoder unless the submission took it first.
-        pub(super) fn run(&self) {
+        fn run(&self) {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !matches!(*guard, State::Waiting { .. }) {
                 return;
@@ -255,13 +137,11 @@ mod early {
             };
             drop(guard);
             let mut unwind = UnwindGuard(self, false);
-            let began = std::time::Instant::now();
             let buffer = finish(
                 encoder,
                 #[cfg(feature = "trace")]
                 &name,
             );
-            on_main_thread(&MAIN_THREAD_ENCODER_FINISH, began);
             unwind.1 = true;
             *self.state.lock().unwrap_or_else(|e| e.into_inner()) = State::Done(buffer);
             self.done.notify_all();
@@ -313,9 +193,7 @@ mod early {
                     State::Done(buffer) => return buffer,
                     State::Running => {
                         *guard = State::Running;
-                        let began = std::time::Instant::now();
                         guard = self.done.wait(guard).unwrap_or_else(|e| e.into_inner());
-                        on_main_thread(&MAIN_THREAD_ENCODER_WAIT, began);
                     }
                     State::Taken => {
                         panic!("finishing a command encoder failed on a compute thread")
