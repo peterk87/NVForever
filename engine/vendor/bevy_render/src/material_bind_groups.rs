@@ -158,6 +158,10 @@ pub struct MaterialBindlessSlab {
     live_allocation_count: u32,
     /// The total number of resources currently allocated in the binding arrays.
     allocated_resource_count: u32,
+    /// NVForever: pool tag restricting which materials share this slab (e.g.
+    /// separating opaque, alpha-mask, and transparent phases so back-to-front
+    /// sorted draws stay packed in one small slab).
+    pool: u8,
 }
 
 /// A GPU-accessible buffer that holds the mapping from binding index to
@@ -636,10 +640,22 @@ impl MaterialBindGroupAllocator {
         unprepared_bind_group: &mut BindGroupBuilder,
         bind_group_layout: &BindGroupLayoutDescriptor,
     ) -> MaterialBindingId {
+        self.allocate_unprepared_in_pool(unprepared_bind_group, bind_group_layout, 0)
+    }
+
+    /// Like [`Self::allocate_unprepared`], but restricts bindless allocation to
+    /// slabs tagged with `pool`.
+    pub fn allocate_unprepared_in_pool(
+        &mut self,
+        unprepared_bind_group: &mut BindGroupBuilder,
+        bind_group_layout: &BindGroupLayoutDescriptor,
+        pool: u8,
+    ) -> MaterialBindingId {
         match *self {
             MaterialBindGroupAllocator::Bindless(
                 ref mut material_bind_group_bindless_allocator,
-            ) => material_bind_group_bindless_allocator.allocate_unprepared(unprepared_bind_group),
+            ) => material_bind_group_bindless_allocator
+                .allocate_unprepared_in_pool(unprepared_bind_group, pool),
             MaterialBindGroupAllocator::NonBindless(
                 ref mut material_bind_group_non_bindless_allocator,
             ) => material_bind_group_non_bindless_allocator
@@ -709,6 +725,30 @@ impl MaterialBindGroupAllocator {
                 ref mut material_bind_group_bindless_allocator,
             ) => material_bind_group_bindless_allocator
                 .try_update_data(existing_binding_id, unprepared_bind_group),
+            MaterialBindGroupAllocator::NonBindless(_) => {
+                // TODO: Have a fast path for non-bindless materials.
+                false
+            }
+        }
+    }
+
+    /// Like [`Self::try_update_data`], but returns `false` if the existing
+    /// bindless allocation belongs to a different `pool` so the caller migrates
+    /// it into the target pool.
+    pub fn try_update_data_in_pool(
+        &mut self,
+        existing_binding_id: MaterialBindingId,
+        unprepared_bind_group: &mut BindGroupBuilder,
+        pool: u8,
+    ) -> bool {
+        match *self {
+            MaterialBindGroupAllocator::Bindless(
+                ref mut material_bind_group_bindless_allocator,
+            ) => material_bind_group_bindless_allocator.try_update_data_in_pool(
+                existing_binding_id,
+                unprepared_bind_group,
+                pool,
+            ),
             MaterialBindGroupAllocator::NonBindless(_) => {
                 // TODO: Have a fast path for non-bindless materials.
                 false
@@ -1031,11 +1071,15 @@ impl MaterialBindGroupBindlessAllocator {
     ///
     /// This function can't fail. If all slabs are full, then a new slab is
     /// created, and the material is allocated into it.
-    fn allocate_unprepared(
+    fn allocate_unprepared_in_pool(
         &mut self,
         unprepared_bind_group: &mut BindGroupBuilder,
+        pool: u8,
     ) -> MaterialBindingId {
         for (slab_index, slab) in self.slabs.iter_mut().enumerate() {
+            if slab.pool != pool {
+                continue;
+            }
             trace!("Trying to allocate in slab {}", slab_index);
             if let Ok(slot) = slab.try_allocate(unprepared_bind_group, self.slab_capacity) {
                 return MaterialBindingId {
@@ -1046,8 +1090,10 @@ impl MaterialBindGroupBindlessAllocator {
         }
 
         let group = MaterialBindGroupIndex(self.slabs.len() as u32);
-        self.slabs
-            .push(MaterialBindlessSlab::new(&self.bindless_descriptor));
+        self.slabs.push(MaterialBindlessSlab::new_in_pool(
+            &self.bindless_descriptor,
+            pool,
+        ));
 
         // Allocate into the newly-pushed slab.
         let Ok(slot) = self
@@ -1076,6 +1122,20 @@ impl MaterialBindGroupBindlessAllocator {
             .get_mut(existing_binding_id.group.0 as usize)
             .is_some_and(|slab| {
                 slab.try_update_data(existing_binding_id.slot, unprepared_bind_group)
+            })
+    }
+
+    fn try_update_data_in_pool(
+        &mut self,
+        existing_binding_id: MaterialBindingId,
+        unprepared_bind_group: &mut BindGroupBuilder,
+        pool: u8,
+    ) -> bool {
+        self.slabs
+            .get_mut(existing_binding_id.group.0 as usize)
+            .is_some_and(|slab| {
+                slab.pool == pool
+                    && slab.try_update_data(existing_binding_id.slot, unprepared_bind_group)
             })
     }
 
@@ -2817,7 +2877,12 @@ impl MaterialBindlessSlab {
     /// bindless descriptor.
     ///
     /// We use this when no existing slab could hold a material to be allocated.
+    #[cfg(test)]
     fn new(bindless_descriptor: &BindlessDescriptor) -> MaterialBindlessSlab {
+        Self::new_in_pool(bindless_descriptor, 0)
+    }
+
+    fn new_in_pool(bindless_descriptor: &BindlessDescriptor, pool: u8) -> MaterialBindlessSlab {
         let mut buffers = HashMap::default();
         let mut samplers = HashMap::default();
         let mut textures = HashMap::default();
@@ -2932,6 +2997,7 @@ impl MaterialBindlessSlab {
             free_slots: vec![],
             live_allocation_count: 0,
             allocated_resource_count: 0,
+            pool,
         }
     }
 }
@@ -3382,6 +3448,38 @@ impl RenderMaterialBindings {
     where
         M: AsBindGroup + Asset + Clone,
     {
+        self.prepare_material_in_pool(
+            material,
+            material_id,
+            material_param,
+            material_layout,
+            bind_group_allocators,
+            render_device,
+            pipeline_cache,
+            fallback_buffer,
+            shader_buffer_assets,
+            0,
+        )
+    }
+
+    /// Like [`Self::prepare_material`], but places bindless allocations into
+    /// slabs tagged with `pool`.
+    pub fn prepare_material_in_pool<M>(
+        &mut self,
+        material: &M,
+        material_id: AssetId<M>,
+        material_param: &mut SystemParamItem<'_, '_, M::Param>,
+        material_layout: &BindGroupLayoutDescriptor,
+        bind_group_allocators: &mut MaterialBindGroupAllocators,
+        render_device: &RenderDevice,
+        pipeline_cache: &PipelineCache,
+        fallback_buffer: &FallbackBuffer,
+        shader_buffer_assets: &RenderAssets<GpuShaderBuffer>,
+        pool: u8,
+    ) -> Result<MaterialBindingId, PrepareAssetError<M>>
+    where
+        M: AsBindGroup + Asset + Clone,
+    {
         let actual_material_layout = pipeline_cache.get_bind_group_layout(material_layout);
 
         // Ask the material to build the bind group.
@@ -3399,27 +3497,34 @@ impl RenderMaterialBindings {
                 match self.bindings.entry(material_id.into()) {
                     Entry::Occupied(mut occupied_entry) => {
                         // First, try a fast path. If none of the GPU resource
-                        // bindings have changed, then we can just update the
-                        // POD and don't have to update any of the bindings in
-                        // the bind group allocator.
+                        // bindings have changed and the slab pool still matches,
+                        // we can update the POD in place without reallocating.
                         let old_binding = *occupied_entry.get();
-                        if bind_group_allocator
-                            .try_update_data(old_binding, &mut self.bind_group_builder)
-                        {
+                        if bind_group_allocator.try_update_data_in_pool(
+                            old_binding,
+                            &mut self.bind_group_builder,
+                            pool,
+                        ) {
                             Ok(old_binding)
                         } else {
                             // Otherwise, fall back to the slow path. Deallocate
                             // the GPU resource bindings, and reallocate them.
                             bind_group_allocator.free(old_binding);
-                            let new_binding = bind_group_allocator
-                                .allocate_unprepared(&mut self.bind_group_builder, material_layout);
+                            let new_binding = bind_group_allocator.allocate_unprepared_in_pool(
+                                &mut self.bind_group_builder,
+                                material_layout,
+                                pool,
+                            );
                             *occupied_entry.get_mut() = new_binding;
                             Ok(new_binding)
                         }
                     }
                     Entry::Vacant(vacant_entry) => Ok(*vacant_entry.insert(
-                        bind_group_allocator
-                            .allocate_unprepared(&mut self.bind_group_builder, material_layout),
+                        bind_group_allocator.allocate_unprepared_in_pool(
+                            &mut self.bind_group_builder,
+                            material_layout,
+                            pool,
+                        ),
                     )),
                 }
             }
@@ -3654,6 +3759,54 @@ mod tests {
             }
             slab.free(keeper, &descriptor);
             assert_eq!(slab.allocated_resource_count, 0);
+        }
+
+        #[test]
+        fn phase_pools_keep_slabs_separate_and_migrate_on_pool_change() {
+            let (device, _queue) = create_dummy_device();
+            let (descriptor, _) = texture_slab();
+            let layout = BindGroupLayoutDescriptor::new("test_pooled", &[]);
+            let mut allocator = MaterialBindGroupBindlessAllocator::new(
+                &device,
+                "test_pooled",
+                descriptor,
+                layout,
+                Some(BindlessSlabResourceLimit::Custom(16)),
+            );
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let (a, b, c) = (view(&device), view(&device), view(&device));
+
+            // Pool 0, 1, 2 allocate into distinct slabs even with plenty of capacity.
+            let id_opaque = allocator.allocate_unprepared_in_pool(&mut material([&a, &a, &a], &sampler), 0);
+            let id_mask = allocator.allocate_unprepared_in_pool(&mut material([&b, &b, &b], &sampler), 1);
+            let id_trans = allocator.allocate_unprepared_in_pool(&mut material([&c, &c, &c], &sampler), 2);
+            assert_eq!(id_opaque.group.0, 0);
+            assert_eq!(id_mask.group.0, 1);
+            assert_eq!(id_trans.group.0, 2);
+            assert_eq!(allocator.slabs.len(), 3);
+
+            // Second allocation in pool 2 reuses slab 2, not slab 0.
+            let id_trans2 = allocator.allocate_unprepared_in_pool(&mut material([&a, &b, &c], &sampler), 2);
+            assert_eq!(id_trans2.group.0, 2);
+            assert_eq!(allocator.slabs.len(), 3);
+
+            // try_update_data_in_pool succeeds when pool matches and rejects pool mismatch.
+            assert!(allocator.try_update_data_in_pool(
+                id_opaque,
+                &mut material([&a, &a, &a], &sampler),
+                0
+            ));
+            assert!(!allocator.try_update_data_in_pool(
+                id_opaque,
+                &mut material([&a, &a, &a], &sampler),
+                2
+            ));
+
+            // Freeing and reallocating into pool 2 migrates the material cleanly.
+            allocator.free(id_opaque);
+            assert_eq!(allocator.slabs[0].live_allocation_count, 0);
+            let migrated = allocator.allocate_unprepared_in_pool(&mut material([&a, &a, &a], &sampler), 2);
+            assert_eq!(migrated.group.0, 2);
         }
     }
 }
