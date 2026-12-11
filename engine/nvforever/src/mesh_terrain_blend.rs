@@ -588,15 +588,53 @@ impl Census {
 /// (a publication reports at once), so cell streaming does not log every frame.
 const REFRESH_FRAMES: u32 = 60;
 /// [design] #2956: at most this many blend clones made or restricted to a new coverage a
-/// frame (each one the renderer prepares again). A publication's whole set (over a
-/// thousand around Primm) then switches over some frames instead of in one 50-120 ms
-/// frame [observed 2026-11-19, stress tour Goodsprings-Primm, `profile hitch` lines].
-const CLONE_WORK_PER_FRAME: usize = 64;
+/// frame (each one the renderer prepares again). Lowered from 64 to 16 so `NifBlendMaterial`
+/// bindless palette preparation stays well under ~1 ms on the render thread during cell
+/// crossings; override with `NVF_BLEND_CLONE_BUDGET=<n>` (e.g. `64` to A/B compare).
+const CLONE_WORK_PER_FRAME: usize = 16;
 /// [design] At most this many entity material-component swaps (`remove::<NifMaterial>` +
 /// `insert::<NifBlendMaterial>`) per frame, so a ready publication with thousands of
 /// eligible shapes amortizes ECS archetype table moves across frames instead of stalling
-/// the main thread in one frame.
-const SWAP_WORK_PER_FRAME: usize = 128;
+/// the main thread in one frame. Override with `NVF_BLEND_SWAP_BUDGET=<n>`.
+const SWAP_WORK_PER_FRAME: usize = 64;
+
+/// Per-frame blend clone/restrict budget (`NVF_BLEND_CLONE_BUDGET`, default [`CLONE_WORK_PER_FRAME`]).
+fn nvf_blend_clone_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("NVF_BLEND_CLONE_BUDGET")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(CLONE_WORK_PER_FRAME)
+    })
+}
+
+/// Per-frame entity material swap budget (`NVF_BLEND_SWAP_BUDGET`, default [`SWAP_WORK_PER_FRAME`]).
+fn nvf_blend_swap_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("NVF_BLEND_SWAP_BUDGET")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(SWAP_WORK_PER_FRAME)
+    })
+}
+
+/// Whether `full_pass` uses the single-pass cached-fingerprint/scratch-set path instead
+/// of 4 full entity sweeps and per-shape `SourceStamp::of` hashing. Set
+/// `NVF_BLEND_FAST_PASS=0` to disable.
+fn nvf_blend_fast_pass() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_BLEND_FAST_PASS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
 /// [design] At most this many `census-shape` lines per run; each line is a distinct base
 /// form, shape index and reason mask (the first reference seen of it).
 const SHAPE_LINES: usize = 2048;
@@ -634,6 +672,12 @@ struct Variants {
     /// line; the verify aid's passes in skipped frames are `verify.skipped`).
     passes: u64,
     verify: Verify,
+    /// Reusable scratch sets for [`full_pass`] so passes do not allocate 4-5 HashSets
+    /// per frame or re-scan all tracked entities to retain `materials`/`publications`.
+    scratch_ordinary_live: HashSet<Entity>,
+    scratch_sources: HashSet<AssetId<NifMaterial>>,
+    scratch_live: HashSet<AssetId<NifBlendMaterial>>,
+    scratch_kept: HashSet<PublicationKey>,
 }
 
 /// A publication's identity: its revision and colour atlas (the revision alone already
@@ -668,6 +712,51 @@ fn watch(watched: &mut HashMap<AssetId<NifMaterial>, Fingerprint>, id: AssetId<N
             if allowed && !stamped(e.get()) { e.insert(fingerprint(source, true)); }
         }
         std::collections::hash_map::Entry::Vacant(e) => { e.insert(fingerprint(source, allowed)); }
+    }
+}
+
+/// Cached variant of [`watch`] + [`material_reasons`] + [`SourceStamp::of`]: computes
+/// `material_reasons` at most once per distinct source material per pass, and
+/// `SourceStamp::of` at most once per distinct allowed source material per pass,
+/// recording the exact same `watched` [`Fingerprint`] entries as [`watch`].
+fn watch_lookup(
+    watched: &mut HashMap<AssetId<NifMaterial>, Fingerprint>,
+    id: AssetId<NifMaterial>,
+    source: Option<&NifMaterial>,
+    allowed_if_zero_mat_reasons: bool,
+) -> (u32, Option<SourceStamp>) {
+    match watched.entry(id) {
+        std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut() {
+            Some((reasons, stamp_opt)) => {
+                let r = *reasons;
+                if allowed_if_zero_mat_reasons && r == 0 {
+                    let stamp = match *stamp_opt {
+                        Some(s) => s,
+                        None => {
+                            let s = SourceStamp::of(source.expect("source was Some on insert"));
+                            *stamp_opt = Some(s);
+                            s
+                        }
+                    };
+                    (r, Some(stamp))
+                } else {
+                    (r, *stamp_opt)
+                }
+            }
+            None => (reason::MISSING_SOURCE, None),
+        },
+        std::collections::hash_map::Entry::Vacant(e) => match source {
+            Some(m) => {
+                let r = material_reasons(m);
+                let stamp = (allowed_if_zero_mat_reasons && r == 0).then(|| SourceStamp::of(m));
+                e.insert(Some((r, stamp)));
+                (r, stamp)
+            }
+            None => {
+                e.insert(None);
+                (reason::MISSING_SOURCE, None)
+            }
+        },
     }
 }
 
@@ -1076,8 +1165,12 @@ type Signals<'w, 's> = Query<'w, 's, (
     Option<Ref<'static, nvf_play::fade::Fading>>, Option<Ref<'static, MaterialOverride>>,
 ), Or<(With<BlendShape>, With<BlendCensus>)>>;
 
+/// Convertible shapes currently holding an ordinary `NifMaterial` component
+/// (typically empty in steady state once shapes are blended).
+type OrdinaryShapes<'w, 's> = Query<'w, 's, (Entity, Ref<'static, MeshMaterial3d<NifMaterial>>), With<BlendShape>>;
+
 /// The conversion's shape queries; one at a time.
-type ShapeQueries<'w, 's> = ParamSet<'w, 's, (Tracked<'w, 's>, ShapeChanges<'w, 's>, CensusDrawn<'w, 's>, Signals<'w, 's>)>;
+type ShapeQueries<'w, 's> = ParamSet<'w, 's, (Tracked<'w, 's>, ShapeChanges<'w, 's>, CensusDrawn<'w, 's>, Signals<'w, 's>, OrdinaryShapes<'w, 's>)>;
 
 /// [design] Removals the gate reads: the tracking components (spawned shapes streaming out,
 /// a despawn sends these too) count always, the others only on a shape still tracked.
@@ -1259,8 +1352,10 @@ fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
     let variants: &mut Variants = variants;
     let published = cache.published.as_ref().map(publication_key);
     let revision = published.map_or(0, |k| k.0);
-    let clone_work = pace.as_deref().map_or(CLONE_WORK_PER_FRAME, |p| p.count(CLONE_WORK_PER_FRAME));
-    let swap_budget = pace.as_deref().map_or(SWAP_WORK_PER_FRAME, |p| p.count(SWAP_WORK_PER_FRAME));
+    let clone_base = nvf_blend_clone_budget();
+    let swap_base = nvf_blend_swap_budget();
+    let clone_work = pace.as_deref().map_or(clone_base, |p| p.count(clone_base));
+    let swap_budget = pace.as_deref().map_or(swap_base, |p| p.count(swap_base));
     let _spending = pace.as_deref().map(|p| p.spending());
     let restricted = follow_coverage(cache, variants, blends, clone_work);
     let create_budget = clone_work.saturating_sub(restricted);
@@ -1308,7 +1403,7 @@ fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
     let skipped = needed.is_none();
     let settled_before = variants.readiness.as_ref().map(|r| r.settled.load(Ordering::Acquire));
     let lines_before = variants.shape_lines;
-    let outcome = full_pass(commands, cache, variants, materials, blends, &mut shapes.p0(), c, revision, create_budget, swap_budget);
+    let outcome = full_pass(commands, cache, variants, materials, blends, shapes, c, revision, create_budget, swap_budget);
     variants.passes += u64::from(!skipped);
     if let Some(readiness) = variants.readiness.as_ref().filter(|_| !outcome.pending) { readiness.settled.store(revision, Ordering::Release); }
     if skipped {
@@ -1377,12 +1472,13 @@ fn full_pass(
     variants: &mut Variants,
     materials: &Assets<NifMaterial>,
     blends: &mut Assets<NifBlendMaterial>,
-    shapes: &mut Tracked,
+    shapes: &mut ShapeQueries,
     c: BlendConfig,
     revision: u64,
     create_budget: usize,
     swap_budget: usize,
 ) -> Outcome {
+    let fast_pass = nvf_blend_fast_pass();
     let mut o = Outcome::default();
     let mut swapped = 0usize;
     if variants.generation != revision {
@@ -1397,32 +1493,58 @@ fn full_pass(
     variants.census_drawn.clear();
     // A producer can edit an owned source in place and republish the same handle
     // (NIF block material edits). Evict once per source before creating shared clones.
-    let mut ordinary_live = HashSet::new();
-    for (entity, shape, _, drawn, _, _) in shapes.iter() {
-        if shape.is_none() { continue; }
-        if let Some(drawn) = drawn {
-            ordinary_live.insert(entity);
-            if variants.ordinary_seen.insert(entity, drawn.last_changed().get()) != Some(drawn.last_changed().get())
+    if fast_pass {
+        variants.scratch_ordinary_live.clear();
+        for (entity, drawn) in shapes.p4().iter() {
+            variants.scratch_ordinary_live.insert(entity);
+            let tick = drawn.last_changed().get();
+            if variants.ordinary_seen.insert(entity, tick) != Some(tick)
                 && variants.materials.remove(&drawn.0.id()).is_some()
             {
                 o.evicted += 1;
                 variants.id_rev = variants.id_rev.wrapping_add(1);
             }
         }
+        let ordinary_live = &variants.scratch_ordinary_live;
+        variants.ordinary_seen.retain(|e, _| ordinary_live.contains(e));
+        variants.scratch_sources.clear();
+        variants.scratch_live.clear();
+    } else {
+        let mut ordinary_live = HashSet::new();
+        for (entity, shape, _, drawn, _, _) in shapes.p0().iter() {
+            if shape.is_none() { continue; }
+            if let Some(drawn) = drawn {
+                ordinary_live.insert(entity);
+                if variants.ordinary_seen.insert(entity, drawn.last_changed().get()) != Some(drawn.last_changed().get())
+                    && variants.materials.remove(&drawn.0.id()).is_some()
+                {
+                    o.evicted += 1;
+                    variants.id_rev = variants.id_rev.wrapping_add(1);
+                }
+            }
+        }
+        variants.ordinary_seen.retain(|e, _| ordinary_live.contains(e));
     }
-    variants.ordinary_seen.retain(|e, _| ordinary_live.contains(e));
     let ready = variants.readiness.as_ref().map(BlendReadiness::snapshot);
-    for (entity, shape, tracked, drawn, (fading, overridden), (no_shadow, see_through_mark)) in shapes.iter_mut() {
+    let mut tracked_shapes = shapes.p0();
+    for (entity, shape, tracked, drawn, (fading, overridden), (no_shadow, see_through_mark)) in tracked_shapes.iter_mut() {
         let temporary = fading || overridden;
         let recorded = tracked.map_or(0, |t| t.reasons);
         let Some(mut shape) = shape else {
             // Census only: never converted.
-            let source = drawn.as_ref().and_then(|d| materials.get(&d.0));
-            if let Some(d) = &drawn {
-                watch(&mut variants.watched, d.0.id(), source, false);
+            let mask = if let Some(d) = &drawn {
                 variants.census_drawn.insert(entity, d.0.id());
-            }
-            let mask = shape_mask(recorded, temporary, source);
+                let mat_reasons = if fast_pass {
+                    watch_lookup(&mut variants.watched, d.0.id(), materials.get(&d.0), false).0
+                } else {
+                    let source = materials.get(&d.0);
+                    watch(&mut variants.watched, d.0.id(), source, false);
+                    source.map_or(reason::MISSING_SOURCE, material_reasons)
+                };
+                recorded | (if temporary { reason::TEMPORARY } else { 0 }) | mat_reasons
+            } else {
+                shape_mask(recorded, temporary, None)
+            };
             if let Some(t) = tracked {
                 o.census.count(t.base_type, mask);
                 log_shape(variants, t, mask);
@@ -1434,9 +1556,20 @@ fn full_pass(
             shape.original = drawn.0.clone();
             o.edits += 1;
         }
+        let id = shape.original.id();
+        if fast_pass {
+            variants.scratch_sources.insert(id);
+        }
         let source = materials.get(&shape.original);
-        let mask = shape_mask(recorded, temporary, source);
-        watch(&mut variants.watched, shape.original.id(), source, mask == 0);
+        let (mask, cached_stamp) = if fast_pass {
+            let owned = if temporary { reason::TEMPORARY } else { 0 };
+            let (mat_reasons, stamp) = watch_lookup(&mut variants.watched, id, source, recorded == 0 && !temporary);
+            (recorded | owned | mat_reasons, stamp)
+        } else {
+            let mask = shape_mask(recorded, temporary, source);
+            watch(&mut variants.watched, id, source, mask == 0);
+            (mask, None)
+        };
         if let Some(t) = tracked {
             o.census.count(t.base_type, mask);
             log_shape(variants, t, mask);
@@ -1453,8 +1586,7 @@ fn full_pass(
             continue;
         };
         o.census.admit(source);
-        let id = shape.original.id();
-        let stamp = SourceStamp::of(source);
+        let stamp = cached_stamp.unwrap_or_else(|| SourceStamp::of(source));
         let handle = match variants.materials.get(&id) {
             Some((handle, made)) if *made == stamp => Some(handle.clone()),
             // [design] #2956: every new clone is prepared by the renderer in the frame
@@ -1487,6 +1619,11 @@ fn full_pass(
                 commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>();
                 o.commands += 1;
             }
+            if fast_pass {
+                if let Some(enabled) = &shape.enabled {
+                    variants.scratch_live.insert(enabled.id());
+                }
+            }
             continue;
         };
         if shape.enabled.as_ref() != Some(&handle) || drawn.is_some() {
@@ -1497,6 +1634,11 @@ fn full_pass(
                 if shape.enabled.is_some() && drawn.is_some() {
                     commands.entity(entity).remove::<MeshMaterial3d<NifMaterial>>();
                     o.commands += 1;
+                }
+                if fast_pass {
+                    if let Some(enabled) = &shape.enabled {
+                        variants.scratch_live.insert(enabled.id());
+                    }
                 }
                 continue;
             }
@@ -1515,25 +1657,54 @@ fn full_pass(
             shape.enabled = Some(handle);
             o.edits += 1;
         }
+        if fast_pass {
+            if let Some(enabled) = &shape.enabled {
+                variants.scratch_live.insert(enabled.id());
+            }
+        }
     }
-    let sources: HashSet<_> = shapes.iter().filter_map(|(_, s, _, _, _, _)| s.map(|s| s.original.id())).collect();
-    let before = variants.materials.len();
-    variants.materials.retain(|id, _| sources.contains(id));
-    let evicted = before - variants.materials.len();
-    if evicted > 0 {
-        variants.id_rev = variants.id_rev.wrapping_add(1);
+    if fast_pass {
+        let before = variants.materials.len();
+        let sources = &variants.scratch_sources;
+        variants.materials.retain(|id, _| sources.contains(id));
+        let evicted = before - variants.materials.len();
+        if evicted > 0 {
+            variants.id_rev = variants.id_rev.wrapping_add(1);
+        }
+        o.evicted += evicted;
+        variants.scratch_live.extend(variants.materials.values().map(|(h, _)| h.id()));
+        let before = variants.publications.len();
+        let live = &variants.scratch_live;
+        variants.publications.retain(|id, _| live.contains(id));
+        let dropped = before - variants.publications.len();
+        if dropped > 0 {
+            variants.id_rev = variants.id_rev.wrapping_add(1);
+        }
+        o.dropped += dropped;
+        variants.scratch_kept.clear();
+        variants.scratch_kept.extend(variants.publications.values().map(publication_key));
+        let kept = &variants.scratch_kept;
+        variants.surfaces.retain(|key, _| kept.contains(key));
+    } else {
+        let sources: HashSet<_> = tracked_shapes.iter().filter_map(|(_, s, _, _, _, _)| s.map(|s| s.original.id())).collect();
+        let before = variants.materials.len();
+        variants.materials.retain(|id, _| sources.contains(id));
+        let evicted = before - variants.materials.len();
+        if evicted > 0 {
+            variants.id_rev = variants.id_rev.wrapping_add(1);
+        }
+        o.evicted += evicted;
+        let live: HashSet<_> = tracked_shapes.iter().filter_map(|(_, s, _, _, _, _)| s.and_then(|s| s.enabled.as_ref().map(Handle::id))).chain(variants.materials.values().map(|(h, _)| h.id())).collect();
+        let before = variants.publications.len();
+        variants.publications.retain(|id, _| live.contains(id));
+        let dropped = before - variants.publications.len();
+        if dropped > 0 {
+            variants.id_rev = variants.id_rev.wrapping_add(1);
+        }
+        o.dropped += dropped;
+        let kept: HashSet<PublicationKey> = variants.publications.values().map(publication_key).collect();
+        variants.surfaces.retain(|key, _| kept.contains(key));
     }
-    o.evicted += evicted;
-    let live: HashSet<_> = shapes.iter().filter_map(|(_, s, _, _, _, _)| s.and_then(|s| s.enabled.as_ref().map(Handle::id))).chain(variants.materials.values().map(|(h, _)| h.id())).collect();
-    let before = variants.publications.len();
-    variants.publications.retain(|id, _| live.contains(id));
-    let dropped = before - variants.publications.len();
-    if dropped > 0 {
-        variants.id_rev = variants.id_rev.wrapping_add(1);
-    }
-    o.dropped += dropped;
-    let kept: HashSet<PublicationKey> = variants.publications.values().map(publication_key).collect();
-    variants.surfaces.retain(|key, _| kept.contains(key));
     o
 }
 
