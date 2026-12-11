@@ -166,6 +166,11 @@ pub struct Ragdolls {
     pub falling: HashSet<u32>,
     pub started: usize,
     pub restored: usize,
+    /// Of `restored`: corpses first seen far from the player, started at rest in their
+    /// death pose ([`corpse_rest`]).
+    pub rested_far: usize,
+    /// Frames in which [`ragdolls_per_frame`] held back a corpse's ragdoll to a later frame.
+    pub capped_frames: usize,
     pub rested: usize,
     pub lifted: usize,
     pub pushes: usize,
@@ -614,6 +619,7 @@ type Waiting = (
 
 /// Put waiting corpses' ragdolls in the world where the ground is loaded, and pass on
 /// the frame's shoves.
+#[allow(clippy::too_many_arguments)]
 fn start(
     mut phys: ResMut<PhysState>,
     mut ragdolls: ResMut<Ragdolls>,
@@ -621,14 +627,25 @@ fn start(
     mut corpses: Query<Waiting>,
     globals: Query<&GlobalTransform>,
     visual_base: Option<Res<crate::codemod_visual::BaseGlobals>>,
+    player: Option<Res<nvf_play::player::Player>>,
 ) {
     let global = |entity| visual_base.as_deref().and_then(|poses| poses.get(entity))
         .or_else(|| globals.get(entity).ok());
+    let cap = ragdolls_per_frame();
+    let mut builds = 0usize;
+    let mut held_back = false;
     for (any, mut c, mut dying, limbs, vis, lo, mut t) in &mut corpses {
         // Placed actors only: the player's body (`death_cam.rs`) has no death pose here.
         let actor = any.0.is_some();
         let rig = rig_of(any);
         if c.live || !vis.get() {
+            continue;
+        }
+        // At most `cap` ragdolls built a frame: a corpse already shown dead (`laid_out`:
+        // in its death pose, or laid on its back) waits for a later frame, unseen. One
+        // that dies in sight now is built at once: it falls from the pose it is in.
+        if c.laid_out && cap.is_some_and(|n| builds >= n) {
+            held_back = true;
             continue;
         }
         if c.lifts > MAX_LIFTS {
@@ -657,7 +674,23 @@ fn start(
         // A body is drawn its rest gap below its character's feet (`drawn_sink`), in the
         // ground's contact shell: its ragdoll starts at the character's height, clear of
         // that shell, or it never settles.
-        let lift = if stored.is_some() { 0.0 } else { phys.drawn_sink_of(rig.reference) };
+        //
+        // A corpse first seen far from the player (no stored pose, shown in its death pose,
+        // no shove) starts at rest in that pose as drawn, laid on the ground by
+        // `out_of_terrain` ([`corpse_rest`]): not lifted clear of the contact shell,
+        // which only a corpse that settles needs.
+        let far_rest = corpse_rest()
+            && actor
+            && stored.is_none()
+            && c.laid_out
+            && !c.ragdolled
+            && c.velocity == [0.0; 3]
+            && player.as_deref().is_some_and(|p| {
+                let at = root.translation();
+                let at = space::to_game(at);
+                (at[0] - p.feet[0]).hypot(at[1] - p.feet[1]) > CORPSE_REST_DISTANCE
+            });
+        let lift = if stored.is_some() || far_rest { 0.0 } else { phys.drawn_sink_of(rig.reference) };
         let nodes = nodes.map(|n| n.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect::<Vec<_>>());
         let Some(nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
         if !phys.ready_at(nodes[0].translation) {
@@ -693,7 +726,7 @@ fn start(
         // skeleton its reading was not checked on (`settle_from_stored`, #3408): held, the
         // Capital Wasteland's dead brahmin at Arefu hung in the air upside down.
         let settle = stored.is_some() && ragdolls.settle_from_stored.contains(&rig.reference);
-        let asleep = stored.is_some() && !lifted && !settle && !falling;
+        let asleep = (stored.is_some() && !lifted && !settle && !falling) || far_rest;
         if settle && !lifted {
             info!("ragdoll: actor {:08X} starts awake from the pose its reference stores, to settle: a skeleton the stored poses' reading was not checked on", rig.reference);
         }
@@ -702,6 +735,7 @@ fn start(
         // Bad ragdoll data that breaks the physics build (a panic, caught), or the test aid
         // refusing it: this corpse is shown dead without it, logged once (`lifts` past the
         // limit stops the retries: a panicking build is not tried again every frame).
+        builds += 1;
         let built = if ragdolls.fail.contains(&rig.reference) {
             Err("refused by the test aid NVF_PLAY_TEST_RAGDOLL_FAIL".to_string())
         } else {
@@ -751,6 +785,10 @@ fn start(
         }
         if asleep {
             ragdolls.restored += 1;
+            if far_rest {
+                ragdolls.rested_far += 1;
+                debug!("ragdoll: actor {:08X} first seen far from the player: started at rest in its death pose", rig.reference);
+            }
         } else {
             ragdolls.started += 1;
         }
@@ -759,6 +797,7 @@ fn start(
             d.clip = None;
         }
     }
+    ragdolls.capped_frames += usize::from(held_back);
     for p in pushes.read() {
         let at_rest = phys.world.ragdoll_asleep(p.form_id);
         if phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
@@ -770,6 +809,32 @@ fn start(
         }
     }
 }
+
+/// `NVF_RAGDOLL_PER_FRAME` (local perf switch): the most corpse ragdolls [`start`] builds
+/// in a frame, 2 by default; `0` builds every waiting one at once, as before. A burst of
+/// corpses (a battlefield streaming in) built in one frame then settles awake together,
+/// about 1.6 ms of collision detection a physics step (round 3, phys findings).
+fn ragdolls_per_frame() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("NVF_RAGDOLL_PER_FRAME").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2);
+        (n > 0).then_some(n)
+    })
+}
+
+/// `NVF_CORPSE_REST` (local perf switch, on unless `=0`; owner approved, round 4): a corpse
+/// first seen more than [`CORPSE_REST_DISTANCE`] from the player, with no pose stored for
+/// it, starts at rest in its death pose instead of settling awake for 2–8 s out of sight.
+/// On a slope it keeps that pose (lifted out of the ground where a bone was under it) and
+/// does not settle; a hit's shove wakes it as any corpse at rest.
+fn corpse_rest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_CORPSE_REST").map_or(true, |v| v.trim() != "0"))
+}
+
+/// How far from the player (game units, level) a first-seen corpse starts at rest: about
+/// two cells [design, round 4 A5].
+const CORPSE_REST_DISTANCE: f32 = 2.0 * 4096.0;
 
 /// [`show_unbuilt`] with its log line and count.
 fn unbuilt_now(ragdolls: &mut Ragdolls, c: &mut Corpse, dying: Option<&mut Dying>, lo: Option<&crate::locomotion::Locomotion>, t: &mut Transform, id: u32, why: &str) {
@@ -1290,9 +1355,11 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
     }
     let (live, asleep) = phys.as_deref().map_or((0, 0), |p| (p.world.ragdolls().count(), p.world.ragdolls().filter(|&id| p.world.ragdoll_asleep(id)).count()));
     info!(
-        "ragdolls: {} started, {} put back at rest, {} came to rest ({} held at their time limit after settling: {} still moving, {} of them crowded to {MAX_AWAKE_CROWDED} s, and {} calm by then; {} floating in water), {} shoved by hits ({} roused from rest), {} lifted back above the terrain; {live} in the world at exit ({asleep} at rest); {} laid in the pose their reference stores ({} stored poses did not fit)",
+        "ragdolls: {} started, {} put back at rest ({} first seen far away, started at rest; ragdoll builds held back in {} frames), {} came to rest ({} held at their time limit after settling: {} still moving, {} of them crowded to {MAX_AWAKE_CROWDED} s, and {} calm by then; {} floating in water), {} shoved by hits ({} roused from rest), {} lifted back above the terrain; {live} in the world at exit ({asleep} at rest); {} laid in the pose their reference stores ({} stored poses did not fit)",
         ragdolls.started,
         ragdolls.restored,
+        ragdolls.rested_far,
+        ragdolls.capped_frames,
         ragdolls.rested,
         ragdolls.held + ragdolls.held_calm,
         ragdolls.held,
