@@ -98,6 +98,7 @@ bevy_render = { path = "vendor/bevy_render" }
 bevy_shader = { path = "vendor/bevy_shader" }
 bevy_transform = { path = "vendor/bevy_transform" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
+wgpu-core = { path = "vendor/wgpu-core" }
 naga = { path = "vendor/naga" }
 
 # Developer APKs use a small, independent profile; release builds stay unchanged.
