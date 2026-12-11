@@ -641,14 +641,14 @@ pub(crate) fn fast_lighting_patched(source: &str, physical: bool) -> Option<Stri
     let mut out = source.replacen(
         POINT_CALL,
         &format!(
-            "        var light_contrib = vec3(0.0);\n        if shadow > 0.0 {{\n            light_contrib = lighting::point_light(light_id, &lighting_input, {diffuse_arg}, true);\n        }}\n"
+            "        var light_contrib = vec3(0.0);\n        if shadow != 0.0 {{\n            light_contrib = lighting::point_light(light_id, &lighting_input, {diffuse_arg}, true);\n        }}\n"
         ),
         1,
     );
     out = out.replacen(
         SPOT_CALL,
         &format!(
-            "        var light_contrib = vec3(0.0);\n        if shadow > 0.0 {{\n            light_contrib = lighting::spot_light(light_id, &lighting_input, {diffuse_arg});\n        }}\n"
+            "        var light_contrib = vec3(0.0);\n        if shadow != 0.0 {{\n            light_contrib = lighting::spot_light(light_id, &lighting_input, {diffuse_arg});\n        }}\n"
         ),
         1,
     );
