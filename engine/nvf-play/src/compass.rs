@@ -405,8 +405,15 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
 /// reference's place.
 pub(crate) fn actors_near(g: &fnv_game::Game, bodies: &std::collections::HashMap<u32, [f32; 3]>) -> Vec<(FormId, [f32; 3])> {
     let placed = g.world.placed;
-    let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
-    let listed = g.loaded_cells.iter().filter_map(|c| placed.by_cell.get(c)).flatten().copied().chain(g.moved.iter().copied()).filter(is_actor);
+    let is_actor = move |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+    let cell_actors = g.loaded_cells.iter().flat_map(move |c| {
+        let (fast, slow) = match placed.fast_actors_in_cell(*c) {
+            Some(actors) => (Some(actors.iter().copied()), None),
+            None => (None, placed.by_cell.get(c).map(|v| v.iter().copied())),
+        };
+        fast.into_iter().flatten().chain(slow.into_iter().flatten().filter(is_actor))
+    });
+    let listed = cell_actors.chain(g.moved.iter().copied().filter(is_actor));
     let walking = bodies.keys().map(|&id| FormId(id));
     chosen(listed, walking, |r| g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)))
         .into_iter()
