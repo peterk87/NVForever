@@ -1209,7 +1209,8 @@ fn fragment(
     out.color = apply_pbr_lighting(pbr_input);
     // Bevy's ambient specular out again in display-value mode, as in nif_material.wesl
     // (the game's ambient light is a flat colour; highlights come from lights).
-    @if(!NVF_PHYSICAL_PBR) {
+    // When NVF_NO_AMBIENT_SPEC is active, apply_pbr_lighting skips adding it in the first place.
+    @if(!NVF_PHYSICAL_PBR && !NVF_NO_AMBIENT_SPEC) {
         let m = pbr_input.material;
         let F0 = calculate_F0(m.base_color.rgb, m.metallic, m.reflectance);
         let NdotV = max(dot(pbr_input.N, pbr_input.V), 0.0001);
