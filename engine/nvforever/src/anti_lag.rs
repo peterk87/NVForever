@@ -283,9 +283,11 @@ fn announce_input_after_hand_off(app: &mut App) -> bool {
     extract_app.set_extract(move |main_world, extract_world| {
         // The frame's simulation ends here: the hand-off first waits for the render thread.
         crate::nv_low_latency::simulation_end(main_world, main_world.resource::<Frames>().current);
+        let began = crate::sync_log::begin();
         if let Some(hand_off) = hand_off.as_mut() {
             hand_off(main_world, extract_world);
         }
+        crate::sync_log::hand_off_done(began);
         crate::frame_pace::after_hand_off(main_world);
         announce_input(main_world);
     });
