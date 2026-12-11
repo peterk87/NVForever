@@ -2184,57 +2184,21 @@ fn move_npcs(
     let plan_span = info_span!("phys::npc_plan").entered();
     world.update_queries_for(fnv_phys::QueryConsumer::Npc);
     let reader = &*world;
-    let mut active: Vec<(&mut crate::phys::NpcBody, CharacterInput, bool)> = Vec::with_capacity(npcs.len());
-    let mut held_results = Vec::new();
-    let mut is_active: Vec<bool> = Vec::with_capacity(npcs.len());
-    for ((&id, b), v) in npcs.iter_mut().zip(walking) {
+    let mut moving: Vec<(u32, &mut crate::phys::NpcBody, [f32; 2])> = npcs.iter_mut().zip(walking).map(|((&id, b), v)| (id, b, v)).collect();
+    let plan = |b: &mut crate::phys::NpcBody, v: [f32; 2]| {
         b.prev_feet = b.ch.feet;
         let was_footing = crate::phys::step_lift::footing(&b.ch);
-        let input = CharacterInput { velocity: v, jump: std::mem::take(&mut b.jump), ..Default::default() };
-        if let Some((s, push)) = reader.try_held_move(&mut b.ch, input) {
-            held_results.push((id, was_footing, s, push));
-            is_active.push(false);
-        } else {
-            active.push((b, input, was_footing));
-            is_active.push(true);
-        }
-    }
-    let active_plans: Vec<_> = if active.len() < PARALLEL_MOVES {
-        active
-            .iter_mut()
-            .map(|(b, input, was_footing)| {
-                let (s, push) = reader.plan_move(&mut b.ch, *input);
-                (*was_footing, s, push)
-            })
-            .collect()
-    } else {
-        active
-            .par_chunk_map_mut(ComputeTaskPool::get(), MOVE_CHUNK, |_, chunk| {
-                chunk
-                    .iter_mut()
-                    .map(|(b, input, was_footing)| {
-                        let (s, push) = reader.plan_move(&mut b.ch, *input);
-                        (*was_footing, s, push)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .into_iter()
-            .flatten()
-            .collect()
+        let (s, push) = reader.plan_move(&mut b.ch, CharacterInput { velocity: v, jump: std::mem::take(&mut b.jump), ..Default::default() });
+        (was_footing, s, push)
     };
-    drop(active);
+    let plans: Vec<_> = if moving.len() < PARALLEL_MOVES {
+        moving.iter_mut().map(|(_, b, v)| plan(b, *v)).collect()
+    } else {
+        moving.par_chunk_map_mut(ComputeTaskPool::get(), MOVE_CHUNK, |_, chunk| chunk.iter_mut().map(|(_, b, v)| plan(b, *v)).collect::<Vec<_>>()).into_iter().flatten().collect()
+    };
     drop(plan_span);
     let _apply = info_span!("phys::npc_apply").entered();
-    let mut held_iter = held_results.into_iter();
-    let mut active_iter = active_plans.into_iter();
-    for (was_active, (&id, b)) in is_active.into_iter().zip(npcs.iter_mut()) {
-        let (was_footing, s, push) = if was_active {
-            active_iter.next().expect("active plan")
-        } else {
-            let (hid, wf, s, push) = held_iter.next().expect("held result");
-            debug_assert_eq!(hid, id);
-            (wf, s, push)
-        };
+    for ((id, b, _), (was_footing, s, push)) in moving.into_iter().zip(plans) {
         world.apply_move(&b.ch, push);
         jump_events.record(FormId(id), &s);
         let (f, from) = (b.ch.feet, b.prev_feet);
