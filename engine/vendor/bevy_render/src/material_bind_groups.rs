@@ -461,6 +461,20 @@ where
     dirty: BufferDirtyState,
 }
 
+/// NVForever: geometric growth of bindless material index/data buffers and
+/// skipping bind group rebuilds when binding arrays and backing buffers did not
+/// change. Disable with `NVF_MATERIAL_SLAB_OPT=0`.
+fn nvf_material_slab_opt() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_MATERIAL_SLAB_OPT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
 /// The size of the buffer that we assign to unused buffer slots, in bytes.
 ///
 /// This is essentially arbitrary, as it doesn't seem to matter to `wgpu` what
@@ -883,14 +897,30 @@ where
         }
     }
 
-    /// Recreates the GPU backing buffer if needed.
-    fn prepare(&mut self, render_device: &RenderDevice) {
+    /// Recreates the GPU backing buffer if needed. Returns `true` when the
+    /// underlying GPU buffer was created or reallocated.
+    fn prepare(&mut self, render_device: &RenderDevice) -> bool {
         match self.dirty {
-            BufferDirtyState::Clean | BufferDirtyState::NeedsUpload => {}
+            BufferDirtyState::Clean | BufferDirtyState::NeedsUpload => false,
             BufferDirtyState::NeedsReserve => {
-                let capacity = self.buffer.len();
-                self.buffer.reserve(capacity, render_device);
+                let len = self.buffer.len();
+                let needs_alloc = len > self.buffer.capacity() || self.buffer.buffer().is_none();
+                let reallocated = if needs_alloc && len > 0 {
+                    // NVForever: grow material bindless index/data buffers geometrically
+                    // so streaming one new material per frame doesn't destroy and
+                    // recreate GPU VkBuffers and force bind group rebuilds every frame.
+                    let target = if nvf_material_slab_opt() {
+                        len.next_power_of_two().max(64)
+                    } else {
+                        len
+                    };
+                    self.buffer.reserve(target, render_device);
+                    true
+                } else {
+                    false
+                };
                 self.dirty = BufferDirtyState::NeedsUpload;
+                reallocated
             }
         }
     }
@@ -1119,6 +1149,7 @@ impl MaterialBindlessSlab {
         self.live_allocation_count += 1;
 
         // Insert the resources into the binding arrays.
+        let resources_changed = allocation_candidate.needed_free_slots > 0;
         let allocated_resource_slots =
             self.insert_resources(unprepared_bind_group, allocation_candidate);
 
@@ -1127,8 +1158,12 @@ impl MaterialBindlessSlab {
             bindless_index_table.set(slot, &allocated_resource_slots);
         }
 
-        // Invalidate the cached bind group.
-        self.bind_group = None;
+        // Invalidate the cached bind group when binding arrays changed (or when
+        // geometric buffer reuse is disabled; `prepare` also invalidates if any
+        // index table or data buffer had to reallocate its backing VkBuffer).
+        if resources_changed || !nvf_material_slab_opt() {
+            self.bind_group = None;
+        }
 
         Ok(slot)
     }
@@ -1411,6 +1446,7 @@ impl MaterialBindlessSlab {
     /// Removes the material allocated in the given slot, with the given
     /// descriptor, from this slab.
     fn free(&mut self, slot: MaterialBindGroupSlot, bindless_descriptor: &BindlessDescriptor) {
+        let mut resources_changed = false;
         // Loop through each binding.
         for (bindless_index, bindless_resource_type) in
             bindless_descriptor.resources.iter().enumerate()
@@ -1469,11 +1505,15 @@ impl MaterialBindlessSlab {
             // count.
             if decrement_allocated_resource_count {
                 self.allocated_resource_count -= 1;
+                resources_changed = true;
             }
         }
 
-        // Invalidate the cached bind group.
-        self.bind_group = None;
+        // Invalidate the cached bind group only when a binding array entry was
+        // actually vacated (refcount reached zero).
+        if resources_changed || !nvf_material_slab_opt() {
+            self.bind_group = None;
+        }
 
         // Release the slot ID.
         self.free_slots.push(slot);
@@ -1643,13 +1683,18 @@ impl MaterialBindlessSlab {
         self.invalidate_bind_group_for_changed_shader_buffers_if_needed(changed_shader_buffers);
 
         // Create the bindless index table buffers if needed.
+        let mut buffer_reallocated = false;
         for bindless_index_table in &mut self.bindless_index_tables {
-            bindless_index_table.buffer.prepare(render_device);
+            buffer_reallocated |= bindless_index_table.buffer.prepare(render_device);
         }
 
         // Create any data buffers we were managing if necessary.
         for data_buffer in self.data_buffers.values_mut() {
-            data_buffer.buffer.prepare(render_device);
+            buffer_reallocated |= data_buffer.buffer.prepare(render_device);
+        }
+
+        if buffer_reallocated {
+            self.bind_group = None;
         }
 
         // Create the bind group if needed.

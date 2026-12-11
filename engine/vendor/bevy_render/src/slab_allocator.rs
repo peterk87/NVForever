@@ -178,6 +178,15 @@ pub struct SlabAllocatorSettings {
     ///
     /// The default value is 1.5.
     pub growth_factor: f64,
+
+    /// NVForever: minimum byte size jumped to when a vertex or index general
+    /// slab grows for the first time (`0` disables the floor).
+    ///
+    /// Keeps single-mesh or specialized layouts small at `min_slab_size`, while
+    /// jumping hot world/terrain/LOD/actor vertex and index slabs directly to a
+    /// large resident size on high-VRAM GPUs to eliminate repeated mid-play
+    /// reallocations and GPU-to-GPU slab copies.
+    pub first_growth_min_size: u64,
 }
 
 impl Default for SlabAllocatorSettings {
@@ -191,6 +200,7 @@ impl Default for SlabAllocatorSettings {
             large_threshold: 1024 * 1024 * 256,
             // 1.5× growth
             growth_factor: 1.5,
+            first_growth_min_size: 0,
         }
     }
 }
@@ -496,14 +506,28 @@ where
         // buffer for a slab we're about to throw away.
         self.allocator.free_empty_slabs(self.empty_slabs.drain());
 
+        // NVForever: batch all slab-resize GPU copies into a single command
+        // encoder and queue submission instead of one submit per grown slab.
+        let mut copy_encoder: Option<wgpu::CommandEncoder> = None;
+        let mut old_buffers: Vec<Buffer> = Vec::new();
         for (slab_id, slab_to_grow) in self.slabs_to_reallocate.drain() {
             // The slab may have been freed just above.
             if !self.allocator.slabs.contains_key(&slab_id) {
                 continue;
             }
-            self.allocator
-                .reallocate_slab(render_device, render_queue, slab_id, slab_to_grow);
+            self.allocator.reallocate_slab(
+                render_device,
+                &mut copy_encoder,
+                &mut old_buffers,
+                slab_id,
+                slab_to_grow,
+            );
         }
+        if let Some(encoder) = copy_encoder {
+            let command_buffer = encoder.finish();
+            render_queue.submit([command_buffer]);
+        }
+        drop(old_buffers);
     }
 }
 
@@ -936,7 +960,8 @@ where
     fn reallocate_slab(
         &mut self,
         render_device: &RenderDevice,
-        render_queue: &RenderQueue,
+        copy_encoder: &mut Option<wgpu::CommandEncoder>,
+        old_buffers: &mut Vec<Buffer>,
         slab_id: SlabId<I>,
         slab_to_grow: SlabToReallocate,
     ) {
@@ -977,9 +1002,11 @@ where
 
         let Some(old_buffer) = old_buffer else { return };
 
-        // In order to do buffer copies, we need a command encoder.
-        let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some(&*format!("{} slab resize encoder", I::label())),
+        // In order to do buffer copies, we share one command encoder per commit.
+        let encoder = copy_encoder.get_or_insert_with(|| {
+            render_device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some(&*format!("{} slab resize encoder", I::label())),
+            })
         });
 
         // Copy the data from the old buffer into the new one.
@@ -990,9 +1017,7 @@ where
             0,
             slab_to_grow.old_slot_capacity as u64 * slab.element_layout.slot_size(),
         );
-
-        let command_buffer = encoder.finish();
-        render_queue.submit([command_buffer]);
+        old_buffers.push(old_buffer);
     }
 
     /// Records the location of the given newly-allocated data in the
@@ -1225,19 +1250,46 @@ where
             return SlabGrowthResult::NoGrowthNeeded;
         }
 
+        let max_slots = (settings.max_slab_size / self.element_layout.slot_size()) as u32;
+        if new_size_in_slots > max_slots {
+            return SlabGrowthResult::CantGrow;
+        }
+
+        let mut target_slot_capacity = self.current_slot_capacity;
+
+        // NVForever: when a hot vertex or index slab grows for the first time,
+        // jump directly to `first_growth_min_size` so large-VRAM GPUs avoid a
+        // chain of 1.5x reallocations and GPU-to-GPU buffer copies.
+        if settings.first_growth_min_size > 0
+            && self
+                .element_layout
+                .buffer_usages()
+                .intersects(BufferUsages::VERTEX | BufferUsages::INDEX)
+        {
+            let floor_slots = (settings
+                .first_growth_min_size
+                .div_ceil(self.element_layout.slot_size()) as u32)
+                .min(max_slots);
+            if floor_slots > target_slot_capacity {
+                target_slot_capacity = floor_slots;
+            }
+        }
+
         // Try to grow in increments of `SlabAllocatorSettings::growth_factor`
         // until we're big enough.
-        while self.current_slot_capacity < new_size_in_slots {
+        while target_slot_capacity < new_size_in_slots {
             let new_slab_slot_capacity =
-                ((self.current_slot_capacity as f64 * settings.growth_factor).ceil() as u32)
-                    .min((settings.max_slab_size / self.element_layout.slot_size()) as u32);
-            if new_slab_slot_capacity == self.current_slot_capacity {
+                ((target_slot_capacity as f64 * settings.growth_factor).ceil() as u32)
+                    .min(max_slots);
+            if new_slab_slot_capacity == target_slot_capacity {
                 // The slab is full.
                 return SlabGrowthResult::CantGrow;
             }
 
-            self.current_slot_capacity = new_slab_slot_capacity;
+            target_slot_capacity = new_slab_slot_capacity;
         }
+
+        self.current_slot_capacity = target_slot_capacity;
 
         // Tell our caller what we did.
         SlabGrowthResult::NeededGrowth(SlabToReallocate {
@@ -1308,6 +1360,7 @@ mod tests {
             max_slab_size: 4096,
             large_threshold: 4096,
             growth_factor: 1.5,
+            first_growth_min_size: 0,
         }
     }
 

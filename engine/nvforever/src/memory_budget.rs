@@ -302,6 +302,41 @@ impl Plugin for MemoryBudgetPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<MemoryBudget>().add_systems(Startup, read_budgets).add_systems(Update, watch_use).add_systems(Last, say_peak);
     }
+
+    /// Tune `MeshAllocatorSettings` on high-VRAM GPUs before the first frame allocates
+    /// mesh slabs. Starting tiny slabs at 2 MiB keeps single-mesh layouts small while
+    /// jumping hot vertex/index slabs directly to 256 MiB on their first growth (and 2x
+    /// thereafter), avoiding 50+ startup slab copies (~835 MiB) and mid-play 130->195->293
+    /// MiB slab resize hitches. `NVF_LARGE_MESH_SLABS=0` keeps upstream defaults.
+    fn finish(&self, app: &mut App) {
+        if std::env::var("NVF_LARGE_MESH_SLABS").ok().as_deref().map(str::trim) == Some("0") {
+            info!("mesh allocator: large VRAM slab pre-sizing off (NVF_LARGE_MESH_SLABS=0)");
+            return;
+        }
+        let forced = std::env::var("NVF_LARGE_MESH_SLABS").ok().as_deref().map(str::trim) == Some("1");
+        let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) else { return };
+        let world = render_app.world_mut();
+        let vram_mb = {
+            let device = world.get_resource::<RenderDevice>();
+            let adapter = world.get_resource::<RenderAdapterInfo>();
+            let pci = adapter.map(|a| a.device_pci_bus_id.as_str());
+            let read = read_vram(device, integrated(adapter), pci).ok().map(|v| v.budget_mb);
+            let aid = std::env::var("NVF_PLAY_TEST_VRAM_MB").ok().and_then(|v| parse_remembered(&v));
+            capped(read, aid)
+        };
+        if !forced && !vram_mb.is_some_and(|mb| mb >= FULL_VRAM_MB) {
+            return;
+        }
+        if let Some(mut settings) = world.get_resource_mut::<bevy::render::mesh::allocator::MeshAllocatorSettings>() {
+            settings.min_slab_size = 2 << 20;
+            settings.first_growth_min_size = 256 << 20;
+            settings.growth_factor = 2.0;
+            info!(
+                "mesh allocator: large-VRAM slab sizing on (VRAM budget {} MB; min 2 MiB, first-growth floor 256 MiB, growth 2.0x; NVF_LARGE_MESH_SLABS=0 disables)",
+                vram_mb.unwrap_or(0)
+            );
+        }
+    }
 }
 
 /// The keep limits for `ram_mb` of RAM and `vram_mb` of GPU budget: full at
