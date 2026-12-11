@@ -3677,3 +3677,32 @@ fn holding_changes_nothing_for_characters_that_are_not_stuck() {
         assert_eq!(n, 0, "scene {i}");
     }
 }
+
+/// `Queries::ray_blocked` answers as `ray(..).is_some()` does: over terrain, boxes, a
+/// filter that leaves a box out, short rays that end before what they point at, and a
+/// ray that starts inside a box (solid shapes are hit from inside).
+#[test]
+fn ray_blocked_agrees_with_ray() {
+    let mut w = ground();
+    w.add_ref(&at(0x10, [0.0, 0.0, 50.0]), &[object(boxed([10.0, 10.0, 10.0]), Motion::Static)]);
+    w.add_ref(&at(0x11, [100.0, 0.0, 50.0]), &[object(Shape::Sphere { radius: 8.0 }, Motion::Static)]);
+    let skip_box = Filter { exclude: vec![Owner::Ref { form_id: 0x10, object: 0, layer: 1 }.key()], ..Default::default() };
+    let no_terrain = Filter { no_terrain: true, ..Default::default() };
+    let filters = [Filter::default(), skip_box, no_terrain];
+    let rays: [([f32; 3], [f32; 3], f32); 8] = [
+        ([0.0, 0.0, 200.0], [0.0, 0.0, -1.0], 400.0),
+        ([0.0, 0.0, 200.0], [0.0, 0.0, -1.0], 100.0),
+        ([0.0, 0.0, 200.0], [0.0, 0.0, -1.0], 150.0),
+        ([-100.0, 0.0, 50.0], [1.0, 0.0, 0.0], 400.0),
+        ([-100.0, 0.0, 50.0], [1.0, 0.0, 0.0], 80.0),
+        ([0.0, 0.0, 50.0], [0.0, 1.0, 0.0], 30.0),
+        ([0.0, 300.0, 50.0], [0.0, 1.0, 0.0], 300.0),
+        ([50.0, 0.0, 20.0], [0.0, 0.0, 0.0], 10.0),
+    ];
+    let q = w.queries();
+    for f in &filters {
+        for &(o, d, len) in &rays {
+            assert_eq!(q.ray_blocked(o, d, len, f), q.ray(o, d, len, f).is_some(), "ray {o:?} {d:?} {len} with {f:?}");
+        }
+    }
+}
