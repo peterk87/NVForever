@@ -224,7 +224,7 @@ pub const MAX_FRAME_SECONDS: f32 = 0.25;
 /// (detection.md §5) [design].
 pub fn play_params() -> PhysParams {
     let p = PhysParams::default();
-    PhysParams { max_substeps: (MAX_FRAME_SECONDS / p.dt).ceil() as u32, ..p }
+    PhysParams { max_substeps: crate::phys_rate::catch_up_steps((1.0 / p.dt).round() as u32), ..p }
 }
 
 /// Switch back (any value but empty or `0`, e.g. `1`): actor hit volumes are attached to
