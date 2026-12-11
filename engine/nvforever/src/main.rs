@@ -72,6 +72,7 @@ mod anim_state;
 mod actor_groups;
 mod actor_scale;
 mod actors;
+mod arm_ahead;
 mod attack_anims;
 mod authored_pose;
 mod cell_buffer;
@@ -3012,6 +3013,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(provoked::ProvokedPlugin);
             // How fighters aim, shoot and bite (attack_anims.rs).
             app.add_plugins(attack_anims::AttackAnimsPlugin);
+            // Weapon changes and first attacks without reading on this thread (arm_ahead.rs).
+            app.add_plugins(arm_ahead::ArmAheadPlugin);
             // What the actors' bodies do, told to the rules (anim_state.rs).
             app.add_plugins(anim_state::AnimStatePlugin);
             // JIP's NIF block functions on the drawn nodes (nif_mirror.rs).
