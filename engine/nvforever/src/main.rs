@@ -2743,7 +2743,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .init_resource::<locomotion::ActorAnimCost>()
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
-    .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes).chain())
+    .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes.run_if(world::legacy_late_mesh_respecialize)).chain())
     .add_systems(Last, world::report)
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
     // Clips that drive actors' part materials (the Securitron screens), once posed.

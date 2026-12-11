@@ -960,6 +960,7 @@ pub fn update_lod(
     mut models: ModelCtx,
     pace: Res<crate::stream_pace::StreamPace>,
     mut contents: ResMut<BlockContents>,
+    budget: Option<Res<crate::memory_budget::MemoryBudget>>,
 ) {
     if !lod.enabled {
         return;
@@ -986,8 +987,26 @@ pub fn update_lod(
         schedule_generated(&mut lod, centre_chunk, &finest);
         let chosen: HashSet<Chunk> = lod.chosen.iter().copied().collect();
         let squares: HashSet<Grid> = lod.squares.iter().copied().collect();
-        lod.meshes.retain(|ch, _| chosen.contains(ch));
-        lod.pieces.retain(|sq, _| squares.contains(sq));
+        if budget.as_deref().is_some_and(|b| b.wide_cache_ready()) {
+            // Keep nearby LOD terrain meshes and split object-block pieces cached across
+            // cell border crossings on large-memory machines instead of discarding and
+            // rebuilding them whenever the player steps back and forth over a border.
+            lod.meshes.retain(|ch, _| {
+                chosen.contains(ch) || (ch.1 - c.0).abs().max((ch.2 - c.1).abs()) <= ch.0 * 4
+            });
+            if lod.meshes.len() > 256 {
+                lod.meshes.retain(|ch, _| chosen.contains(ch));
+            }
+            lod.pieces.retain(|sq, _| {
+                squares.contains(sq) || (sq.0 - c.0).abs().max((sq.1 - c.1).abs()) <= LEVEL * 5
+            });
+            if lod.pieces.len() > 128 {
+                lod.pieces.retain(|sq, _| squares.contains(sq));
+            }
+        } else {
+            lod.meshes.retain(|ch, _| chosen.contains(ch));
+            lod.pieces.retain(|sq, _| squares.contains(sq));
+        }
         lod.put_off_runs.retain(|sq, _| squares.contains(sq));
         let gone: Vec<Chunk> = lod.terrain.keys().filter(|ch| !chosen.contains(ch)).copied().collect();
         for ch in gone {

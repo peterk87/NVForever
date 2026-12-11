@@ -491,9 +491,22 @@ pub fn setup_root(mut commands: Commands) {
     commands.spawn((Name::new("Staged world"), StagedRoot, PlaceRoot { slot: Slot::A }, game_to_bevy(), Visibility::default(), ChildOf(parent)));
 }
 
-/// [`stream`]'s actor resources and the frame's pace, as one parameter (a system takes at
-/// most 16).
-type StreamActors<'w> = (Option<Res<'w, crate::actors::ActorWorld>>, Option<Res<'w, nvf_play::sim::SimState>>, ResMut<'w, crate::readahead::ReadAhead>, Res<'w, crate::stream_pace::StreamPace>);
+/// [`stream`]'s actor resources, memory budget, and the frame's pace, as one parameter
+/// (a system takes at most 16).
+type StreamActors<'w> = (
+    Option<Res<'w, crate::actors::ActorWorld>>,
+    Option<Res<'w, nvf_play::sim::SimState>>,
+    ResMut<'w, crate::readahead::ReadAhead>,
+    Res<'w, crate::stream_pace::StreamPace>,
+    Option<Res<'w, crate::memory_budget::MemoryBudget>>,
+);
+
+/// Whether the 2-cell exterior prefetch band (`r + 2`) is enabled on large-memory machines
+/// (`NVF_WIDE_PREFETCH=0` keeps the 1-cell `r + 1` band).
+pub fn wide_prefetch_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_WIDE_PREFETCH").ok().as_deref().map(str::trim) != Some("0"))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn stream(
@@ -509,7 +522,7 @@ pub fn stream(
     mut grass: crate::grass::GrassCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     time: Res<Time>,
-    (actor_world, sim, mut ahead, pace): StreamActors,
+    (actor_world, sim, mut ahead, pace, budget): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     children: Query<&Children>,
@@ -555,7 +568,8 @@ pub fn stream(
     // the frame they load, as before; after it, over frames within a time budget, hidden
     // until all their references are in, then faded in (module docs of `CellSpawn`).
     let deadline = frame_start + if paced { pace.time(SPAWN_BUDGET) } else { LOADING_SCREEN_FRAME };
-    let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, pool_start, pool_travel };
+    let wide_prefetch = wide_prefetch_enabled() && budget.as_deref().is_some_and(|b| b.wide_cache_ready());
+    let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, pool_start, pool_travel, wide_prefetch };
     let radius = streamer.radius;
     stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
     if paced {
@@ -577,6 +591,7 @@ struct CellFrame {
     behind_screen: bool,
     pool_start: bool,
     pool_travel: bool,
+    wide_prefetch: bool,
 }
 
 /// The exterior cells within `r` steps of `centre` drawn by `streamer` under `root`: those
@@ -603,7 +618,7 @@ fn stream_cells(
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
 ) {
-    let CellFrame { start: frame_start, deadline, budgeted, behind_screen, pool_start, pool_travel } = frame;
+    let CellFrame { start: frame_start, deadline, budgeted, behind_screen, pool_start, pool_travel, wide_prefetch } = frame;
     streamer.centre = Some(centre);
     let want: HashSet<(i32, i32)> =
         (-r..=r).flat_map(|dx| (-r..=r).map(move |dy| (centre.0 + dx, centre.1 + dy))).collect();
@@ -652,7 +667,7 @@ fn stream_cells(
     // arrival cells are not queued behind the outer ring [design].
     let now = time.elapsed_secs_f64();
     let tile = terrain.settings.tile;
-    let ahead_ring = if streamer.settled { r + 1 } else { r };
+    let ahead_ring = if streamer.settled { r + if wide_prefetch { 2 } else { 1 } } else { r };
     {
         let _span = info_span!("world::cell_read_ahead").entered();
         read_ahead(world, streamer, centre, ahead_ring, tile, models);
@@ -797,7 +812,7 @@ pub fn stream_staged(
     mut grass: crate::grass::GrassCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     time: Res<Time<Real>>,
-    (actor_world, sim, mut ahead, pace): StreamActors,
+    (actor_world, sim, mut ahead, pace, _mem_budget): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     children: Query<&Children>,
@@ -817,7 +832,7 @@ pub fn stream_staged(
         Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64()), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors),
         None => {
             let [x, y, _] = p.link.arrival.0;
-            let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, pool_start: false, pool_travel: false };
+            let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, pool_start: false, pool_travel: false, wide_prefetch: false };
             stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
         }
     }
@@ -1570,10 +1585,12 @@ fn cell_plan(
 const TAKE_IN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 
 /// Bytes of meshes and textures sent to the GPU a frame while playing (Bevy's
-/// `RenderAssetBytesPerFrame`; behind a loading screen, no limit) [engineering choice: a
-/// cell's new textures and meshes reach the GPU over a few frames instead of one; Bevy
-/// sends whole assets and stops after the first one over the limit].
-const UPLOAD_BYTES_PER_FRAME: usize = 24 << 20;
+/// `RenderAssetBytesPerFrame`; behind a loading screen, no limit) [engineering choice:
+/// lowered from 24 MiB to 8 MiB so cell-entry texture/mesh upload bursts spread across
+/// ~3 frames instead of spiking a ~99%-busy GPU; `bevy_pbr` now retries pending meshes on
+/// the exact frame they upload, so deferred meshes have zero re-marking storm. Override
+/// with `NVF_PLAY_TEST_UPLOAD_BYTES=25165824` to compare against 24 MiB].
+const UPLOAD_BYTES_PER_FRAME: usize = 8 << 20;
 
 /// The upload limit while playing: [`UPLOAD_BYTES_PER_FRAME`], or the test aid
 /// `NVF_PLAY_TEST_UPLOAD_BYTES=<bytes>` (a small limit makes every model wait for its
@@ -1639,6 +1656,15 @@ pub struct LateMeshes {
     waiting: Vec<(Entity, u32)>,
     /// Marks made, for the exit summary.
     marked: u64,
+}
+
+/// Run condition for [`respecialize_late_meshes`]: skipped by default now that vendored
+/// `bevy_pbr` puts meshes awaiting `RenderAssetBytesPerFrame` upload into its pending
+/// specialization queues (eliminating ~61k `Mesh3d::set_changed()` re-marks per session).
+/// Set `NVF_PENDING_MESH_SPECIALIZE=0` to re-enable the legacy brute-force re-marking.
+pub fn legacy_late_mesh_respecialize() -> bool {
+    static LEGACY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LEGACY.get_or_init(|| std::env::var("NVF_PENDING_MESH_SPECIALIZE").ok().as_deref().map(str::trim) == Some("0"))
 }
 
 /// Mark the meshes of new entities changed again over the next frames while the upload

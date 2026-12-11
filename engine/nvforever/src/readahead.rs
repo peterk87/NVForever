@@ -538,10 +538,16 @@ fn grid_actors(world: &WorldData, g: (i32, i32)) -> CellActors {
     placed_actors(world, world.grid_cell(g).map(|c| c.refs.as_slice()).unwrap_or_default().iter().chain(world.persistent_by_grid.get(&g).into_iter().flatten()))
 }
 
-/// The exterior cells in the band just outside the loaded `(2r+1)²` grid around `centre`.
-fn ring(centre: (i32, i32), r: i32) -> HashSet<(i32, i32)> {
-    let n = r + 1;
+/// The exterior cells in the band `r+1..=r+extra` just outside the loaded `(2r+1)²` grid.
+fn ring_band(centre: (i32, i32), r: i32, extra: i32) -> HashSet<(i32, i32)> {
+    let n = r + extra.max(1);
     (-n..=n).flat_map(|dx| (-n..=n).map(move |dy| (dx, dy))).filter(|(dx, dy)| dx.abs() > r || dy.abs() > r).map(|(dx, dy)| (centre.0 + dx, centre.1 + dy)).collect()
+}
+
+/// The exterior cells in the band just outside the loaded `(2r+1)²` grid around `centre`.
+#[cfg(test)]
+fn ring(centre: (i32, i32), r: i32) -> HashSet<(i32, i32)> {
+    ring_band(centre, r, 1)
 }
 
 /// List the ring's actors when the loaded grid moves, and work through the jobs within
@@ -560,6 +566,7 @@ pub fn read_ahead(
     mut models: ModelCtx,
     time: Res<Time>,
     pace: Res<crate::stream_pace::StreamPace>,
+    mem_budget: Option<Res<crate::memory_budget::MemoryBudget>>,
 ) {
     // A handoff's new run reads nothing ahead while the old run still holds its game.
     if !crate::handoff::old_run_gone() {
@@ -612,7 +619,8 @@ pub fn read_ahead(
     let centre = streamer.centre.filter(|_| streamer.interior.is_none() && streamer.settled);
     if centre.is_some() && centre != ahead.centre {
         let _span = info_span!("readahead::list_ring").entered();
-        let cells = ring(centre.unwrap_or_default(), streamer.radius);
+        let extra = if crate::world::wide_prefetch_enabled() && mem_budget.as_deref().is_some_and(|b| b.wide_cache_ready()) { 2 } else { 1 };
+        let cells = ring_band(centre.unwrap_or_default(), streamer.radius, extra);
         let mut listed = HashSet::new();
         for &g in &cells {
             let actors = ahead.cell_actors.1.entry(g).or_insert_with(|| grid_actors(&world, g));
