@@ -47,7 +47,7 @@ use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use fnv_nif::scene::{scene_objects, Decoded, SceneObject};
 use fnv_nif::{NifFile, Value};
-use bevy::tasks::{block_on, futures::check_ready, Task};
+use bevy::tasks::{block_on, futures::check_ready, IoTaskPool, Task, TaskPool};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -248,6 +248,31 @@ pub struct ActorParts {
     pub failures: Vec<String>,
 }
 
+/// Whether animation `.kf` clip background reads run on Bevy's `IoTaskPool` instead
+/// of the bulk NIF/DDS `read_pool` (on 4-core CPUs `read_pool` has 1 thread that gets
+/// saturated for 500+ ms after save load and cell crossings, causing `idles::drive`
+/// and `locomotion::drive` to block in `resolve_clip` behind unrelated mesh/DDS jobs).
+/// Set `NVF_CLIP_IO_POOL=0` to keep clip reads on `read_pool`.
+fn nvf_clip_io_pool() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_CLIP_IO_POOL")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
+fn clip_read_pool() -> &'static TaskPool {
+    if nvf_clip_io_pool() {
+        if let Some(io) = IoTaskPool::try_get() {
+            return io;
+        }
+    }
+    crate::read_pool::read_pool()
+}
+
 /// Why a NIF or KF file was not read when no archive or loose file has it ([`decode`]).
 const ABSENT: &str = "not in any archive";
 
@@ -442,7 +467,7 @@ impl ActorParts {
             return;
         }
         let (data, job) = (data.clone(), key.clone());
-        let task = crate::read_pool::read_pool().spawn(async move { read_clip(&data, &job) });
+        let task = clip_read_pool().spawn(async move { read_clip(&data, &job) });
         self.clip_reads.insert(key, task);
     }
 
@@ -892,8 +917,12 @@ impl ActorCtx<'_, '_> {
         let key = fnv_vfs::normalize(path);
         let ready = self.cache.poll_clip(&key);
         if !ready && !self.cache.clip_reads.contains_key(&key) {
+            if nvf_clip_io_pool() && !self.models.data.vfs.exists(&key) {
+                self.cache.clips.insert(key, None);
+                return true;
+            }
             let (data, job) = ((*self.models.data).clone(), key.clone());
-            let task = crate::read_pool::read_pool().spawn(async move { read_clip(&data, &job) });
+            let task = clip_read_pool().spawn(async move { read_clip(&data, &job) });
             self.cache.clip_reads.insert(key, task);
         }
         ready
