@@ -226,6 +226,15 @@ pub fn animated_translation(now: Vec3, written: Option<(Vec3, Vec3)>) -> Vec3 {
 
 // ---- the actors -------------------------------------------------------------------------
 
+/// `NVF_FOOT_IK_NO_HITVOL` (local perf switch, on unless `=0`): the ground probes use
+/// `PhysWorld::queries_no_hitvol`. Their filter leaves the actors' hit volumes out (the
+/// layers of `layers::actor_volumes`), so a refresh that only moved hit volumes changes
+/// no answer.
+fn no_hitvol() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_FOOT_IK_NO_HITVOL").map_or(true, |v| v.trim() != "0"))
+}
+
 fn find(rig: &ActorRig, name: &str) -> Option<usize> {
     rig.skel.names.iter().position(|n| n.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
 }
@@ -345,7 +354,11 @@ pub(crate) fn place(
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
     let cam = camera.iter().next().map(|g| g.translation());
     if let Some(p) = phys.as_deref_mut() {
-        p.world.update_queries();
+        if no_hitvol() {
+            p.world.update_queries_no_hitvol();
+        } else {
+            p.world.update_queries();
+        }
     }
 
     // The player's body first, then the NPCs: (root, rig, may stand, the character's key).
@@ -440,7 +453,8 @@ pub(crate) fn place(
                     let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::character_ignores().union(layers::actor_volumes()), ..Default::default() };
                     // On a model's drawn floor, not its collision when that lies lower
                     // (`PhysState::drawn_over`, floating-actors.md §7).
-                    let hit = p.world.queries().ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);
+                    let q = if no_hitvol() { p.world.queries_no_hitvol() } else { p.world.queries() };
+                    let hit = q.ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);
                     hit.map(|hit| (p.drawn_over(&hit), Vec3::from(hit.normal)))
                 } else {
                     world.as_deref().and_then(|w| land.ground(w, Vec3::from(g)))
