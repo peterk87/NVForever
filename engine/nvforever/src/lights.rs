@@ -407,6 +407,17 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
             None => (patched, false),
         }
     };
+    let patched = if nvf_assets::authored::fast_display_lighting() {
+        match display_shader::fast_lighting_patched(&patched, physical) {
+            Some(fast) => fast,
+            None => {
+                error!("{PBR_FUNCTIONS}: fast lighting skip pass anchors not found; keeping legacy light loops");
+                patched
+            }
+        }
+    } else {
+        patched
+    };
     let patched = crate::fog::with_source(shader, patched);
     // Nothing is published as installed unless the patched shader is in place: a gate
     // reported installed over Bevy's ungated text would hand the cube to every lit shader.
