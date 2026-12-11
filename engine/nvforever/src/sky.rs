@@ -41,7 +41,7 @@ use crate::world::{game_to_bevy, WorldData};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder, NotShadowCaster, NotShadowReceiver};
-use bevy::math::Affine2;
+use bevy::math::{Affine2, Vec3A};
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::{DistanceFog, ExtendedMaterial, FogFalloff, MaterialExtension};
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
@@ -2433,10 +2433,12 @@ pub fn sun_casters_over_slice(
     let held_mask = hold.as_ref().map_or(0, |h| h.0);
     for (mut visible, cascades, config, light) in &mut suns {
         let light_from_world = Mat3::from_quat(light.rotation()).transpose();
-        let lx = light_from_world.row(0);
-        let ly = light_from_world.row(1);
+        let lx = Vec3A::from(light_from_world.row(0));
+        let ly = Vec3A::from(light_from_world.row(1));
         let near_bounds = std::iter::once(config.minimum_distance).chain(config.bounds.iter().map(|b| b * (1.0 - config.overlap_proportion)));
         let bounds: Vec<(f32, f32)> = near_bounds.zip(config.bounds.iter().copied()).collect();
+        let mut jobs: Vec<(&mut Vec<Entity>, Vec<(Vec2, Vec2, f32)>, Vec2, Vec2, f32, bool)> = Vec::new();
+        let mut total_entities = 0usize;
         for (view, lists) in visible.entities.iter_mut() {
             // `shadow_rate::share_mirror_casters` runs right after this system and replaces
             // the shared mirror's caster lists with the main camera's lists [design].
@@ -2450,35 +2452,75 @@ pub fn sun_casters_over_slice(
                 if cascade_idx < 32 && (held_mask & (1u32 << cascade_idx)) != 0 {
                     continue;
                 }
+                if list.entities.is_empty() {
+                    continue;
+                }
                 let outline = hull(projection.get_frustum_corners(-near, -far).map(|p| {
-                    let wp = Vec3::from(world_from_view.transform_point3a(p));
+                    let wp = world_from_view.transform_point3a(p);
                     Vec2::new(lx.dot(wp), ly.dot(wp))
                 }));
+                let (mut min_p, mut max_p) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
+                for &p in &outline {
+                    min_p = min_p.min(p);
+                    max_p = max_p.max(p);
+                }
                 let edges = outline_edges(&outline);
                 let margin = SLICE_MARGIN_TEXELS * c.texel_size;
-                list.entities.retain(|e| {
-                    let Ok((aabb, at, is_grass)) = casters.get(*e) else { return true };
-                    // Grass casts shadows only into near-field Cascade 0 (bounded shadow cost,
-                    // crisp foreground tuft grounding under Physical lighting) [design, #6075].
-                    if is_grass && cascade_idx > 0 {
-                        return false;
-                    }
-                    let place = at.affine();
-                    let world_c = Vec3::from(place.transform_point3a(aabb.center));
-                    let centre = Vec2::new(lx.dot(world_c), ly.dot(world_c));
-                    let c0 = Vec3::from(place.matrix3.x_axis);
-                    let c1 = Vec3::from(place.matrix3.y_axis);
-                    let c2 = Vec3::from(place.matrix3.z_axis);
-                    let half = Vec3::from(aabb.half_extents);
-                    let reach = Vec2::new(
-                        Vec3::new(lx.dot(c0), lx.dot(c1), lx.dot(c2)).abs().dot(half) + margin,
-                        Vec3::new(ly.dot(c0), ly.dot(c1), ly.dot(c2)).abs().dot(half) + margin,
-                    );
-                    overlaps_edges(&edges, centre, reach)
-                });
+                total_entities += list.entities.len();
+                // Grass casts shadows only into near-field Cascade 0 (bounded shadow cost,
+                // crisp foreground tuft grounding under Physical lighting) [design, #6075].
+                jobs.push((&mut list.entities, edges, min_p, max_p, margin, cascade_idx > 0));
             }
         }
+        let casters_ref = &casters;
+        if jobs.len() >= 2 && total_entities >= 128 {
+            if let Some(pool) = bevy::tasks::ComputeTaskPool::try_get() {
+                pool.scope(|scope| {
+                    for (entities, edges, min_p, max_p, margin, no_grass) in jobs {
+                        scope.spawn(async move {
+                            cull_sun_cascade(casters_ref, lx, ly, entities, &edges, min_p, max_p, margin, no_grass);
+                        });
+                    }
+                });
+                continue;
+            }
+        }
+        for (entities, edges, min_p, max_p, margin, no_grass) in jobs {
+            cull_sun_cascade(casters_ref, lx, ly, entities, &edges, min_p, max_p, margin, no_grass);
+        }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cull_sun_cascade(
+    casters: &Query<(&bevy::camera::primitives::Aabb, &GlobalTransform, Has<crate::grass::GrassChunk>)>,
+    lx: Vec3A,
+    ly: Vec3A,
+    entities: &mut Vec<Entity>,
+    edges: &[(Vec2, Vec2, f32)],
+    min_p: Vec2,
+    max_p: Vec2,
+    margin: f32,
+    no_grass: bool,
+) {
+    entities.retain(|e| {
+        let Ok((aabb, at, is_grass)) = casters.get(*e) else { return true };
+        if is_grass && no_grass {
+            return false;
+        }
+        let place = at.affine();
+        let world_c = place.transform_point3a(aabb.center);
+        let centre = Vec2::new(lx.dot(world_c), ly.dot(world_c));
+        let half = aabb.half_extents;
+        let reach = Vec2::new(
+            Vec3A::new(lx.dot(place.matrix3.x_axis), lx.dot(place.matrix3.y_axis), lx.dot(place.matrix3.z_axis)).abs().dot(half) + margin,
+            Vec3A::new(ly.dot(place.matrix3.x_axis), ly.dot(place.matrix3.y_axis), ly.dot(place.matrix3.z_axis)).abs().dot(half) + margin,
+        );
+        if centre.x + reach.x < min_p.x || centre.x - reach.x > max_p.x || centre.y + reach.y < min_p.y || centre.y - reach.y > max_p.y {
+            return false;
+        }
+        overlaps_edges(edges, centre, reach)
+    });
 }
 
 /// How far past a slice's outline a caster still counts, in the cascade's shadow-map
