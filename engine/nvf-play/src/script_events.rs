@@ -517,7 +517,25 @@ impl InvView {
         for (item, n) in inv.iter() {
             *counts.entry(item).or_insert(0) += n;
         }
-        InvView { counts, equipped: inv.equipped().into_iter().collect() }
+        InvView { counts, equipped: inv.equipped_iter().collect() }
+    }
+
+    /// Zero-allocation equality check against a live [`Inventory`].
+    pub fn matches(&self, inv: Option<&Inventory>) -> bool {
+        let Some(inv) = inv else {
+            return self.counts.is_empty() && self.equipped.is_empty();
+        };
+        let mut seen = 0usize;
+        for (item, n) in inv.iter() {
+            if self.counts.get(&item).copied() != Some(n) {
+                return false;
+            }
+            seen += 1;
+        }
+        if seen != self.counts.len() {
+            return false;
+        }
+        self.equipped.iter().all(|&id| inv.is_equipped(id)) && inv.equipped_iter().all(|id| self.equipped.contains(&id))
     }
 }
 
@@ -537,6 +555,9 @@ impl InvChanges {
 }
 
 pub fn inventory_changes(before: &InvView, after: &InvView) -> InvChanges {
+    if before == after {
+        return InvChanges::default();
+    }
     let mut c = InvChanges::default();
     let items: BTreeSet<FormId> = before.counts.keys().chain(after.counts.keys()).copied().collect();
     for item in items {

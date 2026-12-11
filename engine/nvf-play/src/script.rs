@@ -994,8 +994,11 @@ impl Runtime {
     /// The player's inventory and the newest created reference, as scripts left them.
     fn snapshot_inventory(&mut self) {
         let w = &self.game.world;
-        self.inventory = InvView::of(w.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
-        self.created_seen = w.created().map(|(id, _)| id).last().or(self.created_seen);
+        let inv = w.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref());
+        if !self.inventory.matches(inv) {
+            self.inventory = InvView::of(inv);
+        }
+        self.created_seen = w.last_created().or(self.created_seen);
     }
 
     /// Inventory changes since the last script run (menus): OnAdd for items added,
@@ -1004,7 +1007,11 @@ impl Runtime {
     /// unit; items stored into a container run nothing here].
     fn observe_inventory(&mut self) {
         let g = &mut self.game;
-        let now = InvView::of(g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
+        let inv = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref());
+        if self.inventory.matches(inv) {
+            return;
+        }
+        let now = InvView::of(inv);
         let changes = script_events::inventory_changes(&self.inventory, &now);
         if changes.is_empty() {
             return;

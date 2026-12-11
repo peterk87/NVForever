@@ -821,6 +821,9 @@ pub(crate) fn cover(
     see_through: Query<&nvf_play::fade::Fading>,
 ) {
     let st = &mut *st;
+    if st.active.is_empty() {
+        return;
+    }
     type Drawn<'a> = (Entity, &'a Mesh3d, Option<&'a SkinnedMesh>, &'a Handle<NifMaterial>);
     let mut by_ref: HashMap<u32, Vec<Drawn<'_>>> = st.active.values().map(|a| (a.on, Vec::new())).collect();
     for (e, rv, mesh, skin, mat, blend) in &drawn {

@@ -114,6 +114,7 @@ fn dress(
     play: Option<Res<nvf_play::PlayWorld>>,
     world_root: Query<Entity, With<crate::world::WorldRoot>>,
     refs: Query<(Entity, &nvf_play::RefVisual)>,
+    added_refs: Query<(), Added<nvf_play::RefVisual>>,
     mut visibility: Query<&mut Visibility>,
     mut dressed: Local<HashMap<u32, Dressed>>,
     mut frame: Local<u32>,
@@ -124,10 +125,28 @@ fn dress(
     if !on && dressed.is_empty() {
         return;
     }
+    let swapped = nvf_play::poker_tables::swapped(sim);
+    if swapped.is_empty() {
+        return;
+    }
+    // Scan all `RefVisual` entities in a single pass only when new visuals arrived,
+    // every 20th frame, or when tearing down tables after the setting turns off.
+    let do_scan = (*frame).is_multiple_of(20) || !added_refs.is_empty() || !on;
+    let mut drawn_by_ref: HashMap<u32, Vec<Entity>> = HashMap::new();
+    if do_scan {
+        for (r, _) in swapped.iter().copied() {
+            drawn_by_ref.insert(r, Vec::new());
+        }
+        for (e, v) in &refs {
+            if let Some(list) = drawn_by_ref.get_mut(&v.0) {
+                list.push(e);
+            }
+        }
+    }
     let open_at = screen.0.as_ref().and_then(|s| s.table_ref).map(|t| t.0);
-    for (r, casino) in nvf_play::poker_tables::swapped(sim).iter().copied() {
-        let drawn: Vec<Entity> = if (*frame).is_multiple_of(20) || !dressed.contains_key(&r) { refs.iter().filter(|(_, v)| v.0 == r).map(|(e, _)| e).collect() } else { Vec::new() };
-        if (*frame).is_multiple_of(20) || !dressed.contains_key(&r) {
+    for (r, casino) in swapped.iter().copied() {
+        let drawn = drawn_by_ref.get(&r).map(Vec::as_slice).unwrap_or(&[]);
+        if do_scan {
             if !on || drawn.is_empty() || !sim.present(r) {
                 if let Some(d) = dressed.remove(&r) {
                     commands.entity(d.holder).despawn();
@@ -136,7 +155,7 @@ fn dress(
                     }
                 }
                 if !on {
-                    for e in &drawn {
+                    for e in drawn {
                         if let Ok(mut v) = visibility.get_mut(*e) {
                             v.set_if_neq(Visibility::Inherited);
                         }
@@ -145,11 +164,13 @@ fn dress(
                 continue;
             }
             // The world's blackjack table out of sight (it may be drawn again by streaming).
-            for e in &drawn {
+            for e in drawn {
                 if let Ok(mut v) = visibility.get_mut(*e) {
                     v.set_if_neq(Visibility::Hidden);
                 }
             }
+        } else if !dressed.contains_key(&r) {
+            continue;
         }
         if let std::collections::hash_map::Entry::Vacant(e) = dressed.entry(r) {
             let Some(a) = table_place(sim, play, &mut models, fnv_sim::FormId(r)) else { continue };

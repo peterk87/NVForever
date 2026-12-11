@@ -102,6 +102,13 @@ pub struct ScriptDrawn {
     /// References whose stored pose was logged (once per reference, however often its
     /// cell comes back).
     posed_told: HashSet<u32>,
+    /// Last `(presence_epoch, presence_serial)` synced across the loaded cells.
+    last_presence: Option<(u64, u64)>,
+    /// Loaded `(RenderCell, Entity)` set on the last sync, for steady-frame skipping.
+    last_cells: Vec<(RenderCell, Entity)>,
+    /// Whether any reference was fading out or waiting for its model on the last sync.
+    had_fading_out: bool,
+    pending_model: bool,
 }
 
 pub struct ScriptDrawPlugin;
@@ -221,7 +228,24 @@ pub(crate) fn sync(
         return;
     }
     let st = &mut *state;
+    let presence_key = (sim.world.presence_epoch(), sim.world.presence_serial());
+    let fading_out = fades.as_ref().is_some_and(|f| f.has_fading_out());
+    let loaded_same = st.last_presence == Some(presence_key)
+        && !fading_out
+        && !st.had_fading_out
+        && !st.pending_model
+        && st.last_cells.len() == cells.iter().count()
+        && cells.iter().all(|(e, c, _)| st.last_cells.contains(&(*c, e)))
+        && st.drawn.values().all(|&(root, _)| roots.contains(root));
+    if loaded_same {
+        return;
+    }
     let loaded: HashMap<RenderCell, (Entity, Vec3)> = cells.iter().map(|(e, c, t)| (*c, (e, t.translation))).collect();
+    st.last_presence = Some(presence_key);
+    st.last_cells.clear();
+    st.last_cells.extend(loaded.iter().map(|(&c, &(e, _))| (c, e)));
+    st.had_fading_out = fading_out;
+    st.pending_model = false;
     // Drawn under a cell entity that went (render streaming, travel): gone with it.
     st.drawn.retain(|_, (root, cell_e)| roots.contains(*root) && loaded.values().any(|(e, _)| e == cell_e));
     for (&cell, &(cell_e, origin)) in &loaded {
@@ -240,6 +264,7 @@ pub(crate) fn sync(
                 Some(_) => {}
                 None if want => {
                     let Some(model) = models.model(&d.path) else {
+                        st.pending_model = true;
                         warn_once!("reference 0x{id:08X}: model {} could not be loaded", d.path);
                         continue;
                     };
