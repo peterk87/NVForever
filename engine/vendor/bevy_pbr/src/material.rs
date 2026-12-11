@@ -2312,12 +2312,11 @@ pub(crate) trait MaterialPropertiesExt {
 
 impl MaterialPropertiesExt for MaterialProperties {
     fn prepass_reads_material(&self) -> bool {
-        // The default prepass shaders doesn't need material's bind group,
-        // but for user provided prepass shaders currently we don't have a way to known this
-        // because material's bind group is used for both prepass and the other passes.
-        //
-        // So we have to disable the optimization for depth only prepass and always bind the material's bind group.
+        // In a depth-only opaque prepass or shadow pass (`is_depth_only_opaque_prepass`
+        // without `emulate_unclipped_depth`), `PrepassPipeline::specialize` omits the
+        // fragment stage altogether (`fragment_required == false`), so `PrepassFragmentShader`
+        // (which `StandardMaterial` always sets to `pbr_prepass.wesl`) is never attached.
+        // Only a custom prepass vertex shader can read the material bind group there.
         self.get_shader(PrepassVertexShader).is_some()
-            || self.get_shader(PrepassFragmentShader).is_some()
     }
 }
