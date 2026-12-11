@@ -211,11 +211,8 @@ fn report(mut window: ResMut<Window>) {
     let per = |nanos: u64, n: u64| nanos as f64 / 1e6 / n.max(1) as f64;
     let present = per(sc.0 - p0, sc.1 - pn0);
     let acquire = per(sc.2 - a0, sc.3 - an0);
-    let enc = |c: &bevy::render::renderer::MainThreadEncoders| (c.nanos.swap(0, Relaxed) as f64 / 1e6 / frames, c.count.swap(0, Relaxed) as f64 / frames);
-    let (finished, finished_n) = enc(&bevy::render::renderer::MAIN_THREAD_ENCODER_FINISH);
-    let (blocked, blocked_n) = enc(&bevy::render::renderer::MAIN_THREAD_ENCODER_WAIT);
     info!(
-        "sync: {secs:.1} s, {} frames ({:.2} ms a frame); main schedule {main:.2} ms (cpu {main_cpu:.2}); hand-off {hand:.2} ms (cpu {hand_cpu:.2}), of it the render world's extract {ext:.2} ms (cpu {ext_cpu:.2}); render schedule {render:.2} ms (cpu {render_cpu:.2}), the window's image taken in {acquire:.2} ms, presented in {present:.2} ms; GPU done {gpu:.2} ms after the frame's submission ({gpu_n} frames); the main thread finished render encoders {finished:.2} ms a frame ({finished_n:.1}) and waited on them {blocked:.2} ms ({blocked_n:.1})",
+        "sync: {secs:.1} s, {} frames ({:.2} ms a frame); main schedule {main:.2} ms (cpu {main_cpu:.2}); hand-off {hand:.2} ms (cpu {hand_cpu:.2}), of it the render world's extract {ext:.2} ms (cpu {ext_cpu:.2}); render schedule {render:.2} ms (cpu {render_cpu:.2}), the window's image taken in {acquire:.2} ms, presented in {present:.2} ms; GPU done {gpu:.2} ms after the frame's submission ({gpu_n} frames)",
         window.frames,
         secs * 1e3 / frames,
     );
