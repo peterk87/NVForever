@@ -15,7 +15,7 @@ use bevy_log::warn;
 use bevy_mesh::Indices;
 use bevy_shape::{Aabb2d, BoundingVolume};
 use glam::Vec4;
-use wgpu::{BufferUsages, DownlevelFlags, COPY_BUFFER_ALIGNMENT};
+use wgpu::{BufferUsages, DownlevelFlags, WriteOnly, COPY_BUFFER_ALIGNMENT};
 
 #[cfg(feature = "morph")]
 use bevy_mesh::morph::MorphAttributes;
@@ -80,6 +80,25 @@ pub struct MeshAllocator {
 
     /// Dense O(1) slab buffer lookup table indexed by `SlabId::id`.
     dense_buffers: Vec<Option<Buffer>>,
+
+    /// Reusable cached-RAM staging buffer for interleaving vertex attributes
+    /// before a single sequential write into GPU staging memory (avoids strided
+    /// Write-Combining PCIe BAR traffic on ReBAR uploads).
+    vertex_pack_scratch: Vec<u8>,
+}
+
+/// Whether `MeshAllocator::copy_mesh_vertex_data` interleaves vertex attributes
+/// in cached system RAM before sequentially copying into the GPU staging slice.
+/// Set `NVF_MESH_STAGING_SCRATCH=0` to write directly into the staging slice.
+fn nvf_mesh_staging_scratch() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_MESH_STAGING_SCRATCH")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
 }
 
 /// Tunable parameters that customize the behavior of the allocator.
@@ -266,6 +285,7 @@ impl FromWorld for MeshAllocator {
             general_vertex_slabs_supported,
             dense_cache: Vec::new(),
             dense_buffers: Vec::new(),
+            vertex_pack_scratch: Vec::new(),
         }
     }
 }
@@ -842,14 +862,39 @@ impl MeshAllocator {
         render_device: &RenderDevice,
         render_queue: &RenderQueue,
     ) {
-        // Call the generic function.
-        self.copy_element_data(
-            &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
-            mesh.get_vertex_buffer_size(),
-            |slice| mesh.write_packed_vertex_buffer_data(slice),
-            render_device,
-            render_queue,
-        );
+        let vertex_buffer_size = mesh.get_vertex_buffer_size();
+        if nvf_mesh_staging_scratch() {
+            // Interleave vertex attributes in cached system RAM first, then do a
+            // single sequential memcpy into the GPU staging slice so ReBAR
+            // Write-Combining memory does not suffer partial-line WC evictions.
+            if self.vertex_pack_scratch.len() < vertex_buffer_size {
+                self.vertex_pack_scratch.resize(vertex_buffer_size, 0);
+            }
+            mesh.write_packed_vertex_buffer_data(WriteOnly::from_mut(
+                &mut self.vertex_pack_scratch[..vertex_buffer_size],
+            ));
+            let packed = &self.vertex_pack_scratch[..vertex_buffer_size];
+            self.slab_allocator.copy_element_data(
+                &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
+                vertex_buffer_size,
+                |mut slice| slice.copy_from_slice(packed),
+                render_device,
+                render_queue,
+            );
+            if self.vertex_pack_scratch.capacity() > 4 * 1024 * 1024 {
+                self.vertex_pack_scratch.clear();
+                self.vertex_pack_scratch.shrink_to(1024 * 1024);
+            }
+        } else {
+            // Call the generic function.
+            self.copy_element_data(
+                &MeshAllocationKey::new(*mesh_id, ElementClass::Vertex),
+                vertex_buffer_size,
+                |slice| mesh.write_packed_vertex_buffer_data(slice),
+                render_device,
+                render_queue,
+            );
+        }
     }
 
     /// Copies index array data from a mesh into the appropriate spot in the
@@ -1121,6 +1166,7 @@ mod tests {
             general_vertex_slabs_supported,
             dense_cache: Vec::new(),
             dense_buffers: Vec::new(),
+            vertex_pack_scratch: Vec::new(),
         }
     }
 
