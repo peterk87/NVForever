@@ -651,9 +651,25 @@ impl TriggerShape {
 
     /// Whether an actor's capsule overlaps the volume (touching counts).
     pub fn touches(&self, c: &Capsule) -> bool {
+        // Exact world-space bounding-sphere rejection before transforming into local
+        // space or running the 40-step golden-section search.
+        let s = self.scale_or_one();
+        let r_world = c.radius.max(0.0);
+        let shape_r = match self.kind {
+            TriggerKind::Sphere { radius } => s * radius.max(0.0),
+            TriggerKind::Box { half_extents: h } => s * (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt(),
+        };
+        let cap_r = (0.5 * c.height.max(0.0)).max(r_world);
+        let dx = c.feet[0] - self.pos[0];
+        let dy = c.feet[1] - self.pos[1];
+        let dz = c.feet[2] + 0.5 * c.height - self.pos[2];
+        let reach = shape_r + cap_r + 0.02 * s + 0.02;
+        if dx * dx + dy * dy + dz * dz > reach * reach {
+            return false;
+        }
         let (a, b) = c.axis();
         let (a, b) = (self.local(a), self.local(b));
-        let r = c.radius.max(0.0) / self.scale_or_one();
+        let r = r_world / s;
         let at = |t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
         match self.kind {
             TriggerKind::Sphere { radius } => {
@@ -667,12 +683,21 @@ impl TriggerShape {
                 d2 <= reach * reach
             }
             TriggerKind::Box { half_extents: h } => {
+                let r2_tol = r * r + 1e-4;
+                let pad = r2_tol.sqrt();
+                if (0..3).any(|i| a[i].min(b[i]) > h[i] + pad || a[i].max(b[i]) < -h[i] - pad) {
+                    return false;
+                }
                 // The distance from a point of the axis to the box is convex along the
                 // axis: a golden-section search finds its minimum.
                 let dist2 = |t: f32| -> f32 {
                     let p = at(t);
                     (0..3).map(|i| (p[i].abs() - h[i]).max(0.0)).map(|v| v * v).sum()
                 };
+                let (d0, d1) = (dist2(0.0), dist2(1.0));
+                if d0 <= r2_tol || d1 <= r2_tol {
+                    return true;
+                }
                 let (mut lo, mut hi) = (0.0f32, 1.0f32);
                 const G: f32 = 0.618_034;
                 let (mut x1, mut x2) = (hi - G * (hi - lo), lo + G * (hi - lo));
@@ -690,8 +715,8 @@ impl TriggerShape {
                         f2 = dist2(x2);
                     }
                 }
-                let best = [dist2(0.0), dist2(1.0), f1, f2].into_iter().fold(f32::INFINITY, f32::min);
-                best <= r * r + 1e-4
+                let best = [d0, d1, f1, f2].into_iter().fold(f32::INFINITY, f32::min);
+                best <= r2_tol
             }
         }
     }

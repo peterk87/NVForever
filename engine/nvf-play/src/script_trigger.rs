@@ -83,6 +83,9 @@ pub struct Triggers {
     has_hit_blocks: HashMap<FormId, bool>,
     /// Actor references (ACHR, ACRE) placed in each cell, once listed.
     actors_by_cell: HashMap<FormId, Vec<FormId>>,
+    /// Per-cell `(trigger_candidates, hit_candidates)` cached once from immutable ESM
+    /// placement and script data so steady frames avoid rescanning `scripted_by_cell`.
+    cell_candidates: HashMap<FormId, (Vec<FormId>, Vec<FormId>)>,
     /// (trigger, actor) pairs touching after the last frame.
     pub inside: BTreeSet<(FormId, FormId)>,
     /// Of the candidates' volumes, those from Gas Trap-layer phantoms: the gas clouds
@@ -379,22 +382,32 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, player: Opti
     let data = rt.game.data;
     let mut candidates: Vec<FormId> = Vec::new();
     let mut hit_candidates: Vec<FormId> = Vec::new();
-    for c in &rt.game.loaded_cells {
-        for &r in data.scripted_by_cell.get(c).map_or(&[][..], |v| v.as_slice()) {
-            let Some(placed) = rt.game.world.placed.get(r) else { continue };
-            let Some(script) = data.script_of_base(placed.base) else { continue };
-            let has = *rt.triggers.has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
-            if has {
-                candidates.push(r);
-            }
-            // Only non-actor references (`REFR`) can carry `XPRM` primitives; skip
-            // `ACHR`/`ACRE` up front so moving scripted actors are never probed (#3662).
-            if !is_actor(&placed.sig) {
-                let has_hit = *rt.triggers.has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
-                if has_hit {
-                    hit_candidates.push(r);
+    {
+        let Triggers { cell_candidates, has_blocks, has_hit_blocks, .. } = &mut rt.triggers;
+        for &c in &rt.game.loaded_cells {
+            let (trig, hit) = cell_candidates.entry(c).or_insert_with(|| {
+                let mut trig = Vec::new();
+                let mut hit = Vec::new();
+                for &r in data.scripted_by_cell.get(&c).map_or(&[][..], |v| v.as_slice()) {
+                    let Some(placed) = rt.game.world.placed.get(r) else { continue };
+                    let Some(script) = data.script_of_base(placed.base) else { continue };
+                    let has = *has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
+                    if has {
+                        trig.push(r);
+                    }
+                    // Only non-actor references (`REFR`) can carry `XPRM` primitives; skip
+                    // `ACHR`/`ACRE` up front so moving scripted actors are never probed (#3662).
+                    if !is_actor(&placed.sig) {
+                        let has_hit = *has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
+                        if has_hit {
+                            hit.push(r);
+                        }
+                    }
                 }
-            }
+                (trig, hit)
+            });
+            candidates.extend_from_slice(trig);
+            hit_candidates.extend_from_slice(hit);
         }
     }
     let mut shapes = Vec::new();
