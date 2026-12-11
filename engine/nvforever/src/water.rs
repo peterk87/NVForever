@@ -538,6 +538,9 @@ pub struct DistantWater {
     /// buffer for this frame's.
     loaded_seen: Vec<(i32, i32)>,
     loaded_now: Vec<(i32, i32)>,
+    /// Chosen terrain chunks reflected by `want_set`, for incremental chunk-diff
+    /// updates on cell crossings instead of rescanning all wanted cells.
+    prev_chunks: HashSet<crate::lod::Chunk>,
 }
 
 type WantKey = (u32, u64, bool);
@@ -618,6 +621,7 @@ impl DistantWater {
         self.built_for = None;
         self.loaded_seen.clear();
         self.loaded_now.clear();
+        self.prev_chunks.clear();
     }
 
     /// The drawn worldspace's [`water_candidates`], found on first use.
@@ -776,6 +780,22 @@ const SURFACE_READS_PER_FRAME: usize = 12;
 /// Maximum concurrent background `load_land` batches queued on `AsyncComputeTaskPool`
 /// (kept small so cell streaming and terrain LOD workers are not starved).
 const MAX_PENDING_READ_BATCHES: usize = 2;
+/// Maximum distant water planes spawned in a single frame when incremental mode is on.
+const MAX_SPAWNS_PER_FRAME: usize = 32;
+
+/// Whether [`distant_water`] uses incremental chunk/loaded-cell diffs, O(1) known-dry
+/// skipping, and budgeted plane spawning instead of rescanning every wanted cell on each
+/// LOD or loaded-cell change. Set `NVF_DISTANT_WATER_INCREMENTAL=0` to disable.
+fn nvf_distant_water_incremental() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_DISTANT_WATER_INCREMENTAL")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_distant_plane(
@@ -817,6 +837,7 @@ pub fn distant_water(
     pace: Res<crate::stream_pace::StreamPace>,
 ) {
     let Ok(root) = root.single() else { return };
+    let incremental = nvf_distant_water_incremental();
     let on = lod.enabled && streamer.interior.is_none();
     let want_key = (world.world, lod.choice(), on);
     let dwm = &mut *dw;
@@ -824,23 +845,101 @@ pub fn distant_water(
     // Update the wanted cells before harvesting background reads so `want_set` reflects
     // the current LOD choice.
     let choice_changed = dw.want_for != Some(want_key);
+    let mut delta_cells: Vec<(i32, i32)> = Vec::new();
+    let mut need_full = false;
     if choice_changed {
-        if dw.want_for.is_some_and(|(w, _, _)| w != world.world) {
+        let world_changed = dw.want_for.is_some_and(|(w, _, _)| w != world.world);
+        if world_changed {
             dw.pending_reads.clear();
             dw.in_flight.clear();
+            dw.prev_chunks.clear();
         }
+        let can_diff_chunks = incremental
+            && !world_changed
+            && on
+            && !lod.chosen_chunks().is_empty()
+            && !dw.prev_chunks.is_empty()
+            && dw.built_for.is_some_and(|(w, _, was_on)| w == world.world && was_on);
         dw.want_for = Some(want_key);
-        // No chosen chunk (both reaches 0): no water index is built either.
-        dw.want = if on && !lod.chosen_chunks().is_empty() { cells_under(lod.chosen_chunks(), dw.candidates(&world)) } else { Vec::new() };
-        let want: HashSet<(i32, i32)> = dw.want.iter().copied().collect();
-        let gone: Vec<(i32, i32)> = dw.planes.keys().filter(|c| !want.contains(c)).copied().collect();
-        for c in gone {
-            if let Some(e) = dw.planes.remove(&c) {
+        if can_diff_chunks {
+            let new_chunks: HashSet<crate::lod::Chunk> = lod.chosen_chunks().iter().copied().collect();
+            let removed_chunks: Vec<crate::lod::Chunk> = dw
+                .prev_chunks
+                .iter()
+                .copied()
+                .filter(|ch| !new_chunks.contains(ch))
+                .collect();
+            let added_chunks: Vec<crate::lod::Chunk> = new_chunks
+                .iter()
+                .copied()
+                .filter(|ch| !dw.prev_chunks.contains(ch))
+                .collect();
+            dw.prev_chunks = new_chunks;
+            if !removed_chunks.is_empty() || !added_chunks.is_empty() {
+                let removed_cells = if removed_chunks.is_empty() {
+                    Vec::new()
+                } else {
+                    cells_under(&removed_chunks, dw.candidates(&world))
+                };
+                let added_cells = if added_chunks.is_empty() {
+                    Vec::new()
+                } else {
+                    cells_under(&added_chunks, dw.candidates(&world))
+                };
+                let added_set: HashSet<(i32, i32)> = added_cells.iter().copied().collect();
+                let removed_set: HashSet<(i32, i32)> = removed_cells.iter().copied().collect();
+                for c in removed_cells {
+                    if !added_set.contains(&c) {
+                        dw.want_set.remove(&c);
+                        if let Some(e) = dw.planes.remove(&c) {
+                            commands.entity(e).try_despawn();
+                        }
+                    }
+                }
+                for c in added_cells {
+                    if !removed_set.contains(&c) && dw.want_set.insert(c) {
+                        delta_cells.push(c);
+                    }
+                }
+            }
+        } else {
+            dw.prev_chunks.clear();
+            // No chosen chunk (both reaches 0): no water index is built either.
+            if on && !lod.chosen_chunks().is_empty() {
+                if incremental {
+                    dw.prev_chunks.extend(lod.chosen_chunks().iter().copied());
+                }
+                dw.want = cells_under(lod.chosen_chunks(), dw.candidates(&world));
+            } else {
+                dw.want.clear();
+            }
+            let want: HashSet<(i32, i32)> = dw.want.iter().copied().collect();
+            let gone: Vec<(i32, i32)> = dw.planes.keys().filter(|c| !want.contains(c)).copied().collect();
+            for c in gone {
+                if let Some(e) = dw.planes.remove(&c) {
+                    commands.entity(e).try_despawn();
+                }
+            }
+            dw.want_set = want;
+            dw.ready.clear();
+            need_full = true;
+        }
+    }
+    // When only loaded cells changed (or chunks were diffed incrementally), evict planes
+    // for currently loaded cells and re-check only the newly unloaded cells in `want_set`
+    // (`loaded_changed` swapped the previous loaded set into `loaded_now`).
+    if incremental && !need_full && loaded {
+        let dwm = &mut *dw;
+        for &c in &dwm.loaded_seen {
+            if let Some(e) = dwm.planes.remove(&c) {
                 commands.entity(e).try_despawn();
             }
         }
-        dw.want_set = want;
-        dw.ready.clear();
+        for &c in &dwm.loaded_now {
+            if !streamer.loaded.contains_key(&c) && dwm.want_set.contains(&c) {
+                delta_cells.push(c);
+            }
+        }
     }
     // Harvest any finished background `load_land` batches (#5248).
     let mut i = 0;
@@ -850,8 +949,8 @@ pub fn distant_water(
             if task_world == world.world {
                 for (c, v) in results {
                     dw.in_flight.remove(&c);
-                    dw.record_surface(c, v);
-                    if dw.want_set.contains(&c) {
+                    let s = dw.record_surface(c, v);
+                    if (!incremental || s.is_some()) && dw.want_set.contains(&c) {
                         dw.ready.push(c);
                     }
                 }
@@ -860,21 +959,33 @@ pub fn distant_water(
             i += 1;
         }
     }
-    // A full pass when the choice or the loaded cells changed; otherwise only the cells
-    // whose background reads just finished or the next read-budget slice of `unread` (#3879, #5248).
-    let full = dw.built_for != Some(want_key) || loaded;
+    // A full pass on first build, worldspace/on-state change, or legacy mode; otherwise
+    // only delta cells, finished background reads, and the next read-budget slice of
+    // `unread` (#3879, #5248).
+    let full = if incremental {
+        need_full || (dw.built_for != Some(want_key) && !choice_changed)
+    } else {
+        dw.built_for != Some(want_key) || loaded
+    };
     let async_pool = (!dw.sync_reads_only).then(AsyncComputeTaskPool::try_get).flatten();
     let can_spawn_batch = dw.pending_reads.len() < MAX_PENDING_READ_BATCHES;
-    if !full && dw.ready.is_empty() && (dw.unread.is_empty() || (async_pool.is_some() && !can_spawn_batch)) {
+    if !full
+        && delta_cells.is_empty()
+        && dw.ready.is_empty()
+        && (dw.unread.is_empty() || (async_pool.is_some() && !can_spawn_batch))
+    {
+        dw.built_for = Some(want_key);
         return;
     }
     dw.built_for = Some(want_key);
     let _spending = pace.spending();
     // Above 60 fps a frame gets the same share of itself (stream_pace.rs).
     let reads_a_frame = pace.count(SURFACE_READS_PER_FRAME);
+    let spawns_a_frame = if incremental { pace.count(MAX_SPAWNS_PER_FRAME).max(8) } else { usize::MAX };
     let ws = world.index.worldspaces.get(&world.world);
     let mut batch: Vec<((i32, i32), u32, f32, u32)> = Vec::new();
     let mut sync_reads: usize = 0;
+    let mut spawns: usize = 0;
 
     if full {
         dw.ready.clear();
@@ -890,7 +1001,21 @@ pub fn distant_water(
             if dw.planes.contains_key(&c) {
                 continue;
             }
-            if dw.surface_known(c) {
+            if incremental {
+                match dw.surfaces.get(&c) {
+                    Some(None) => continue,
+                    Some(Some(_)) => {
+                        if spawns < spawns_a_frame {
+                            spawn_distant_plane(&mut commands, root, &world, &mut dw, &mut models, &mut water, c);
+                            spawns += 1;
+                        } else {
+                            dw.ready.push(c);
+                        }
+                        continue;
+                    }
+                    None => {}
+                }
+            } else if dw.surface_known(c) {
                 spawn_distant_plane(&mut commands, root, &world, &mut dw, &mut models, &mut water, c);
                 continue;
             }
@@ -909,33 +1034,112 @@ pub fn distant_water(
                     batch.push((c, land, height, wid));
                     continue;
                 }
+                if incremental && spawns >= spawns_a_frame {
+                    dw.unread.push_back(c);
+                    continue;
+                }
             } else {
-                if sync_reads >= reads_a_frame {
+                if sync_reads >= reads_a_frame || (incremental && spawns >= spawns_a_frame) {
                     dw.unread.push_back(c);
                     continue;
                 }
                 sync_reads += 1;
             }
             spawn_distant_plane(&mut commands, root, &world, &mut dw, &mut models, &mut water, c);
+            if dw.planes.contains_key(&c) {
+                spawns += 1;
+            }
         }
         dw.want = want;
     } else {
-        // Spawn planes for any cells whose background `load_land` just completed.
+        // Process newly-added chunk cells and newly-unloaded cells incrementally.
+        for c in delta_cells {
+            if !dw.want_set.contains(&c) || streamer.loaded.contains_key(&c) || dw.planes.contains_key(&c) {
+                continue;
+            }
+            match dw.surfaces.get(&c) {
+                Some(None) => continue,
+                Some(Some(_)) => {
+                    if spawns < spawns_a_frame {
+                        spawn_distant_plane(&mut commands, root, &world, &mut dw, &mut models, &mut water, c);
+                        spawns += 1;
+                    } else {
+                        dw.ready.push(c);
+                    }
+                    continue;
+                }
+                None => {}
+            }
+            if async_pool.is_some() {
+                if dw.in_flight.contains(&c) {
+                    continue;
+                }
+                if !can_spawn_batch || batch.len() >= reads_a_frame {
+                    dw.unread.push_back(c);
+                    continue;
+                }
+                if let Some((land, height, wid)) = ws
+                    .and_then(|ws| world.grid_cell(c).and_then(|cell| cell.land.zip(lod_water(cell, ws)).map(|(l, (h, w))| (l, h, w))))
+                {
+                    dw.in_flight.insert(c);
+                    batch.push((c, land, height, wid));
+                    continue;
+                }
+                if spawns >= spawns_a_frame {
+                    dw.unread.push_back(c);
+                    continue;
+                }
+            } else {
+                if sync_reads >= reads_a_frame || spawns >= spawns_a_frame {
+                    dw.unread.push_back(c);
+                    continue;
+                }
+                sync_reads += 1;
+            }
+            spawn_distant_plane(&mut commands, root, &world, &mut dw, &mut models, &mut water, c);
+            if dw.planes.contains_key(&c) {
+                spawns += 1;
+            }
+        }
+        // Spawn planes for any cells whose background `load_land` just completed or
+        // whose spawn was deferred by the per-frame spawn budget.
         let ready = std::mem::take(&mut dw.ready);
         for c in ready {
-            if streamer.loaded.contains_key(&c) || dw.planes.contains_key(&c) {
+            if !dw.want_set.contains(&c) || streamer.loaded.contains_key(&c) || dw.planes.contains_key(&c) {
+                continue;
+            }
+            if incremental && matches!(dw.surfaces.get(&c), Some(None)) {
+                continue;
+            }
+            if spawns >= spawns_a_frame {
+                dw.ready.push(c);
                 continue;
             }
             spawn_distant_plane(&mut commands, root, &world, &mut dw, &mut models, &mut water, c);
+            if dw.planes.contains_key(&c) {
+                spawns += 1;
+            }
         }
-        // Pop only enough unread cells to fill this frame's read budget — O(reads_a_frame)
-        // instead of rescanning the entire unread queue every frame.
-        while if async_pool.is_some() { can_spawn_batch && batch.len() < reads_a_frame } else { sync_reads < reads_a_frame } {
+        // Pop only enough unread cells to fill this frame's read/spawn budget —
+        // O(reads_a_frame) instead of rescanning the entire unread queue every frame.
+        while spawns < spawns_a_frame
+            && if async_pool.is_some() { can_spawn_batch && batch.len() < reads_a_frame } else { sync_reads < reads_a_frame }
+        {
             let Some(c) = dw.unread.pop_front() else { break };
-            if streamer.loaded.contains_key(&c) || dw.planes.contains_key(&c) {
+            if !dw.want_set.contains(&c) || streamer.loaded.contains_key(&c) || dw.planes.contains_key(&c) {
                 continue;
             }
-            if dw.surface_known(c) {
+            if incremental {
+                match dw.surfaces.get(&c) {
+                    Some(None) => continue,
+                    Some(Some(_)) => {
+                        spawn_distant_plane(&mut commands, root, &world, &mut dw, &mut models, &mut water, c);
+                        spawns += 1;
+                        continue;
+                    }
+                    None => {}
+                }
+            } else if dw.surface_known(c) {
                 spawn_distant_plane(&mut commands, root, &world, &mut dw, &mut models, &mut water, c);
                 continue;
             }
@@ -954,6 +1158,9 @@ pub fn distant_water(
                 sync_reads += 1;
             }
             spawn_distant_plane(&mut commands, root, &world, &mut dw, &mut models, &mut water, c);
+            if dw.planes.contains_key(&c) {
+                spawns += 1;
+            }
         }
     }
 
