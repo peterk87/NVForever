@@ -2364,7 +2364,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Whether the landscape is smoothed (#2149): the command line's state, before any cell
     // loads; with --play the INI may change it at PostStartup (nvf_play::settings
     // `fix_smooth_terrain`), still before the first cell.
-    nvf_play::smooth_terrain::set_setting(if args.no_smooth_terrain { nvf_play::smooth_terrain::Smoothing::Off } else { args.smooth_terrain.unwrap_or(nvf_play::smooth_terrain::Smoothing::DEFAULT) });
+    nvf_play::smooth_terrain::set_setting(if args.no_smooth_terrain { nvf_play::smooth_terrain::Smoothing::Off } else { args.smooth_terrain.unwrap_or_else(nvf_play::smooth_terrain::default_smoothing) });
     nvf_play::smooth_terrain::fix();
     // The switches the renderer's start-time rows weigh against the INI: a --play run's, or a
     // benchmark's with stored settings (which then reads the INI as a --play run does); `None`:

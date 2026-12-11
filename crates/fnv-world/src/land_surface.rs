@@ -575,6 +575,8 @@ impl QuadrantDraw {
     pub const FULL: QuadrantDraw = QuadrantDraw { step: 1, coarse: [false; 4] };
     /// Every other vertex (a 4 × 4 surface drawn 2 × 2).
     pub const HALF: QuadrantDraw = QuadrantDraw { step: 2, coarse: [false; 4] };
+    /// Every fourth vertex (a 4 × 4 surface drawn 1 × 1, matching the LAND grid spacing).
+    pub const QUARTER: QuadrantDraw = QuadrantDraw { step: 4, coarse: [false; 4] };
 }
 
 impl Default for QuadrantDraw {

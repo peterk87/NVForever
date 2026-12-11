@@ -1451,8 +1451,9 @@ fn nif_fragment(
         out.color = apply_pbr_lighting(pbr_input);
         // Bevy's ambient specular, with the same inputs as in apply_pbr_lighting and
         // bevy_pbr::ambient::ambient_light (no lightmaps are used here). Not under Physical
-        // lighting, which keeps the physical specular image-based light.
-        @if(!NVF_PHYSICAL_PBR) {
+        // lighting, which keeps the physical specular image-based light, and skipped when
+        // NVF_NO_AMBIENT_SPEC omits adding it inside apply_pbr_lighting.
+        @if(!NVF_PHYSICAL_PBR && !NVF_NO_AMBIENT_SPEC) {
             let m = pbr_input.material;
             let F0 = calculate_F0(m.base_color.rgb, m.metallic, m.reflectance);
             let NdotV = max(dot(pbr_input.N, pbr_input.V), 0.0001);
