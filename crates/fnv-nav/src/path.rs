@@ -40,6 +40,21 @@ pub mod probe {
     pub fn searches() -> (u64, u64) {
         (SEARCHES.load(Relaxed), FOUND.load(Relaxed))
     }
+
+    std::thread_local! {
+        static SPENT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn spent(d: std::time::Duration) {
+        SPENT.with(|s| s.set(s.get().saturating_add(d.as_nanos() as u64)));
+    }
+
+    /// Nanoseconds this thread has spent in [`super::NavGraph::find_path`] so far, always
+    /// counted: a caller budgets its searches by the difference over a stretch of work
+    /// (`fnv_ai::Ai`'s path budget).
+    pub fn search_nanos() -> u64 {
+        SPENT.with(|s| s.get())
+    }
 }
 
 /// What a path may use and what it costs.
@@ -643,6 +658,7 @@ impl NavGraph {
         let t0 = std::time::Instant::now();
         let found = self.search_path(from, to, p);
         probe::searched(found.is_ok());
+        probe::spent(t0.elapsed());
         // A slow search (one that ran to its limit, or searched a whole area for an
         // unreachable place) is said at debug level with its ends and outcome, so a caller
         // repeating one can be found (#3785).
