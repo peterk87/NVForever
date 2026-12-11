@@ -26,8 +26,13 @@
 //! `NVF_PLAY_TEST_ASYNC_THREADS` for the async compute pool (`nvforever` `task_pools`), to
 //! compare with a smaller machine's: set both, as a smaller machine would have both smaller.
 
-use bevy::tasks::{available_parallelism, TaskPool, TaskPoolBuilder};
+use bevy::tasks::{available_parallelism, Task, TaskPool, TaskPoolBuilder};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 /// The pool, made on first use (a viewer or a test needs no plugin for it).
 pub fn read_pool() -> &'static TaskPool {
@@ -38,6 +43,101 @@ pub fn read_pool() -> &'static TaskPool {
         bevy::log::info!("read pool threads: {threads}");
         TaskPoolBuilder::new().num_threads(threads).thread_name("NVF Read Pool".to_string()).build()
     })
+}
+
+/// Actor work queued with [`spawn_urgent`] and not started yet.
+static URGENT: AtomicUsize = AtomicUsize::new(0);
+
+/// The longest a bulk job ([`spawn_bulk`]) lets queued actor work go first, from its
+/// first poll [engineering choice: well under the cells' 1.5 s wait before a cell is
+/// loaded on the main thread (`nvforever::world` `MAX_WAIT_SECS`), so priority cannot turn
+/// into a forced cell load].
+const BULK_YIELD_LIMIT: Duration = Duration::from_millis(100);
+
+/// Whether actor work goes ahead of bulk cell work on this pool (perf round 4, A4):
+/// `NVF_READ_PRIO=0` turns it off, and both kinds are queued first come, first served,
+/// as before. Read once.
+pub fn read_prio_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NVF_READ_PRIO").map_or(true, |v| v.trim() != "0");
+        if !on {
+            bevy::log::info!("NVF_READ_PRIO=0: actor reads queue behind cell reads on the read pool");
+        }
+        on
+    })
+}
+
+/// One urgent job not started yet: counted in [`URGENT`] until it starts or is dropped
+/// unstarted (a cancelled task drops its future).
+struct UrgentTicket;
+
+impl UrgentTicket {
+    fn new() -> Self {
+        URGENT.fetch_add(1, Ordering::AcqRel);
+        UrgentTicket
+    }
+}
+
+impl Drop for UrgentTicket {
+    fn drop(&mut self) {
+        URGENT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Spawn actor work (an actor's parts, skeleton, textures, FaceGen files and offsets, clip
+/// sets) on the read pool, ahead of bulk work queued with [`spawn_bulk`] [design, perf round
+/// 4 A4: the pool has one thread on a 4-core machine, and a crossing's cell jobs held an
+/// actor's reads behind them; a second thread measured worse].
+pub fn spawn_urgent<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static) -> Task<T> {
+    urgent_on(read_pool(), read_prio_enabled(), future)
+}
+
+fn urgent_on<T: Send + 'static>(pool: &TaskPool, prio: bool, future: impl Future<Output = T> + Send + 'static) -> Task<T> {
+    if !prio {
+        return pool.spawn(future);
+    }
+    let ticket = UrgentTicket::new();
+    pool.spawn(async move {
+        drop(ticket);
+        future.await
+    })
+}
+
+/// Spawn bulk work (a cell's models, textures, terrain) on the read pool. Before it starts
+/// it lets actor work queued meanwhile ([`spawn_urgent`]) go first: while any is waiting
+/// it goes to the back of the pool's queue again, for at most [`BULK_YIELD_LIMIT`]. Once
+/// started it runs to its end, as before.
+pub fn spawn_bulk<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static) -> Task<T> {
+    bulk_on(read_pool(), read_prio_enabled(), future)
+}
+
+fn bulk_on<T: Send + 'static>(pool: &TaskPool, prio: bool, future: impl Future<Output = T> + Send + 'static) -> Task<T> {
+    if !prio {
+        return pool.spawn(future);
+    }
+    pool.spawn(async move {
+        YieldToUrgent { since: None }.await;
+        future.await
+    })
+}
+
+/// Pending (rescheduled at once) while urgent work waits, up to [`BULK_YIELD_LIMIT`].
+struct YieldToUrgent {
+    since: Option<Instant>,
+}
+
+impl Future for YieldToUrgent {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        if URGENT.load(Ordering::Acquire) == 0 || since.elapsed() >= BULK_YIELD_LIMIT {
+            return Poll::Ready(());
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
 }
 
 /// The pool's size: the test aid's value if it is a number above 0, otherwise a quarter of
@@ -64,6 +164,52 @@ mod tests {
         assert_eq!(thread_count(Some("16"), 4), 16);
         assert_eq!(thread_count(Some("0"), 32), 4);
         assert_eq!(thread_count(Some("many"), 8), 2);
+    }
+
+    /// On a one-thread pool busy with a job, bulk work queued first and actor work queued
+    /// after: the actor work runs first; without priority, first come, first served.
+    #[test]
+    fn urgent_work_goes_ahead_of_bulk_work_queued_before_it() {
+        use std::sync::{mpsc, Arc, Mutex};
+        for prio in [true, false] {
+            let pool = TaskPoolBuilder::new().num_threads(1).build();
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let (go, wait) = mpsc::channel::<()>();
+            let (started, is_started) = mpsc::channel::<()>();
+            let busy = pool.spawn(async move {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            is_started.recv().unwrap();
+            let mut tasks = Vec::new();
+            for i in 0..3 {
+                let o = order.clone();
+                tasks.push(bulk_on(&pool, prio, async move { o.lock().unwrap().push(format!("bulk{i}")) }));
+            }
+            let o = order.clone();
+            tasks.push(urgent_on(&pool, prio, async move { o.lock().unwrap().push("urgent".to_string()) }));
+            go.send(()).unwrap();
+            block_on(busy);
+            for t in tasks {
+                block_on(t);
+            }
+            let order = order.lock().unwrap().clone();
+            if prio {
+                assert_eq!(order[0], "urgent", "{order:?}");
+            } else {
+                assert_eq!(order.last().map(String::as_str), Some("urgent"), "{order:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_dropped_urgent_task_does_not_hold_bulk_work_back() {
+        let pool = TaskPoolBuilder::new().num_threads(1).build();
+        let task = urgent_on(&pool, true, async { std::future::pending::<()>().await });
+        drop(task);
+        let t0 = Instant::now();
+        block_on(bulk_on(&pool, true, async {}));
+        assert!(t0.elapsed() < BULK_YIELD_LIMIT * 5);
     }
 
     #[test]
