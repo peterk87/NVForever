@@ -1103,6 +1103,10 @@ struct Conversion<'w, 's> {
     /// Above 60 fps a frame gets the same share of [`CLONE_WORK_PER_FRAME`]
     /// (stream_pace.rs); `None` in tests that build no pace.
     pace: Option<Res<'w, crate::stream_pace::StreamPace>>,
+    material_events: Option<Res<'w, bevy::ecs::message::Messages<AssetEvent<NifMaterial>>>>,
+    material_cursor: Local<'s, bevy::ecs::message::MessageCursor<AssetEvent<NifMaterial>>>,
+    asset_server: Option<Res<'w, AssetServer>>,
+    cutouts: Option<Res<'w, nvf_assets::nif_material::BlendedCutouts>>,
 }
 
 fn apply_variants(state: Res<BlendState>, mut conversion: Conversion) {
@@ -1174,7 +1178,15 @@ fn count_shape_signals(shapes: &mut ShapeQueries, variants: &mut Variants, remov
 /// every convertible shape that can blend already draws its clone and has no ordinary
 /// material, so the material swap (and the shadow marks it reads) is not reached.
 /// Returns the first reason ([`PASS_REASONS`]), `None` to skip.
-fn pass_needed(variants: &Variants, c: BlendConfig, published: Option<PublicationKey>, shapes: bool, materials: &Res<Assets<NifMaterial>>) -> Option<usize> {
+fn pass_needed(
+    variants: &Variants,
+    c: BlendConfig,
+    published: Option<PublicationKey>,
+    shapes: bool,
+    materials: &Res<Assets<NifMaterial>>,
+    use_event_watch: bool,
+    watched_event: bool,
+) -> Option<usize> {
     let Some(last) = &variants.last else { return Some(0) };
     [
         last.config != c,
@@ -1182,7 +1194,11 @@ fn pass_needed(variants: &Variants, c: BlendConfig, published: Option<Publicatio
         last.pending,
         shapes,
     ].iter().position(|&b| b).map(|i| i + 1).or_else(|| {
-        let edited = materials.is_changed() && variants.watched.iter().any(|(id, seen)| fingerprint(materials.get(*id), stamped(seen)) != *seen);
+        let edited = if use_event_watch {
+            watched_event
+        } else {
+            materials.is_changed() && variants.watched.iter().any(|(id, seen)| fingerprint(materials.get(*id), stamped(seen)) != *seen)
+        };
         edited.then_some(5)
     })
 }
@@ -1239,7 +1255,7 @@ struct Outcome { pending: bool, census: Census, commands: usize, created: usize,
 // quiet frame follows the coverage, stores `settled` again and refreshes a deferred ready
 // line from the last pass's census.
 fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
-    let Conversion { commands, cache, variants, materials, blends, shapes, removals, pace } = p;
+    let Conversion { commands, cache, variants, materials, blends, shapes, removals, pace, material_events, material_cursor, asset_server, cutouts } = p;
     let variants: &mut Variants = variants;
     let published = cache.published.as_ref().map(publication_key);
     let revision = published.map_or(0, |k| k.0);
@@ -1258,8 +1274,31 @@ fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
             variants.verify.diverged(&format!("coverage-clones={restricted}"));
         }
     }
+    // Drain NifMaterial asset events every frame so the cursor stays current. When
+    // `AssetPlugin` is active (normal play), unrelated animated actor/rig material edits
+    // still mark `Assets<NifMaterial>` changed every frame; checking only event IDs that
+    // appear in `variants.watched` avoids scanning ~1,500 static materials per frame.
+    let mut watched_event = false;
+    if let Some(events) = material_events.as_deref() {
+        for ev in material_cursor.read(events) {
+            let id = match *ev {
+                AssetEvent::Added { id }
+                | AssetEvent::Modified { id }
+                | AssetEvent::Removed { id }
+                | AssetEvent::LoadedWithDependencies { id } => id,
+                AssetEvent::Unused { .. } => continue,
+            };
+            if let Some(seen) = variants.watched.get(&id) {
+                if fingerprint(materials.get(id), stamped(seen)) != *seen {
+                    watched_event = true;
+                }
+            }
+        }
+    }
+    let cutouts_changed = cutouts.as_ref().is_some_and(|b| b.is_changed());
+    let use_event_watch = asset_server.is_some() && material_events.is_some() && !variants.verify.on && !cutouts_changed;
     let (changed, removed) = shapes_changed(shapes, removals, variants);
-    let needed = pass_needed(variants, c, published, changed, materials);
+    let needed = pass_needed(variants, c, published, changed, materials, use_event_watch, watched_event);
     if let Some(reason) = needed { variants.verify.reasons[reason] += 1; }
     if needed == Some(4) && variants.verify.on { count_shape_signals(shapes, variants, removed); }
     if needed.is_none() && !variants.verify.on {
