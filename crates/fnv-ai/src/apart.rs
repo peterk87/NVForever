@@ -19,7 +19,7 @@ use crate::carry::{Activity, Ai};
 use fnv_game::game::Game;
 use fnv_nav::{NavGraph, Space};
 use fnv_sim::FormId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// An actor's radius for keeping apart, game units [design: about the player's 22 less a
 /// little, so people standing in a queue or talking may come close].
@@ -40,58 +40,153 @@ pub struct Body {
     pub movable: bool,
 }
 
-/// The horizontal move of each body (same order) that takes overlapping bodies apart in
-/// a step of `dt` seconds, and for each body whether it touched another.
-pub fn separate(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>) {
-    let mut moves = vec![[0.0f32; 2]; bodies.len()];
-    let mut touched = vec![false; bodies.len()];
-    let most = SPEED * dt;
+/// Spatial grid cell edge for [`separate`], game units (`>= 2 * RADIUS`).
+const CELL_SIZE: f32 = 64.0;
+const INV_CELL_SIZE: f32 = 1.0 / CELL_SIZE;
+
+/// Reusable scratch storage for [`Ai::keep_apart`] so steady-state ticks allocate nothing.
+#[derive(Default)]
+pub(crate) struct SeparateScratch {
+    bodies: Vec<Body>,
+    moves: Vec<[f32; 2]>,
+    touched: Vec<bool>,
+    grid: HashMap<(Space, i32, i32), usize>,
+    next: Vec<usize>,
+}
+
+/// Apply one pair's overlap push, if `bodies[i]` and `bodies[j]` overlap.
+#[inline]
+fn separate_pair(bodies: &[Body], i: usize, j: usize, most: f32, moves: &mut [[f32; 2]], touched: &mut [bool]) {
     const DIAMETER: f32 = 2.0 * RADIUS;
     const DIAMETER_SQ: f32 = DIAMETER * DIAMETER;
-    for i in 0..bodies.len() {
-        let a = &bodies[i];
-        for j in i + 1..bodies.len() {
-            let b = &bodies[j];
-            // Different floors of one space are not in each other's way.
-            if a.space != b.space || (a.feet[2] - b.feet[2]).abs() > 100.0 {
-                continue;
-            }
-            let d = [a.feet[0] - b.feet[0], a.feet[1] - b.feet[1]];
-            if d[0].abs() >= DIAMETER || d[1].abs() >= DIAMETER {
-                continue;
-            }
-            let dist_sq = d[0] * d[0] + d[1] * d[1];
-            if dist_sq >= DIAMETER_SQ {
-                continue;
-            }
-            let dist = dist_sq.sqrt();
-            let overlap = DIAMETER - dist;
-            touched[i] = true;
-            touched[j] = true;
-            let (share_a, share_b) = match (a.movable, b.movable) {
-                (true, true) => (0.5, 0.5),
-                (true, false) => (1.0, 0.0),
-                (false, true) => (0.0, 1.0),
-                (false, false) => continue,
-            };
-            // Standing on the same point: a way apart that depends on who they are only.
-            let n = if dist > 1e-3 {
-                [d[0] / dist, d[1] / dist]
-            } else {
-                let angle = ((a.id ^ b.id) % 360) as f32 * std::f32::consts::PI / 180.0;
-                [angle.cos(), angle.sin()]
-            };
-            let (ga, gb) = ((overlap * share_a).min(most), (overlap * share_b).min(most));
-            moves[i] = [moves[i][0] + n[0] * ga, moves[i][1] + n[1] * ga];
-            moves[j] = [moves[j][0] - n[0] * gb, moves[j][1] - n[1] * gb];
-        }
+    let a = &bodies[i];
+    let b = &bodies[j];
+    // Different floors of one space are not in each other's way.
+    if a.space != b.space || (a.feet[2] - b.feet[2]).abs() > 100.0 {
+        return;
     }
+    let d = [a.feet[0] - b.feet[0], a.feet[1] - b.feet[1]];
+    if d[0].abs() >= DIAMETER || d[1].abs() >= DIAMETER {
+        return;
+    }
+    let dist_sq = d[0] * d[0] + d[1] * d[1];
+    if dist_sq >= DIAMETER_SQ {
+        return;
+    }
+    let dist = dist_sq.sqrt();
+    let overlap = DIAMETER - dist;
+    touched[i] = true;
+    touched[j] = true;
+    let (share_a, share_b) = match (a.movable, b.movable) {
+        (true, true) => (0.5, 0.5),
+        (true, false) => (1.0, 0.0),
+        (false, true) => (0.0, 1.0),
+        (false, false) => return,
+    };
+    // Standing on the same point: a way apart that depends on who they are only.
+    let n = if dist > 1e-3 {
+        [d[0] / dist, d[1] / dist]
+    } else {
+        let angle = ((a.id ^ b.id) % 360) as f32 * std::f32::consts::PI / 180.0;
+        [angle.cos(), angle.sin()]
+    };
+    let (ga, gb) = ((overlap * share_a).min(most), (overlap * share_b).min(most));
+    moves[i] = [moves[i][0] + n[0] * ga, moves[i][1] + n[1] * ga];
+    moves[j] = [moves[j][0] - n[0] * gb, moves[j][1] - n[1] * gb];
+}
+
+fn clamp_moves(moves: &mut [[f32; 2]], most: f32) {
     // Several pushes on one body add up to no more than a step.
-    for m in &mut moves {
+    for m in moves {
         let len = m[0].hypot(m[1]);
         if len > most {
             *m = [m[0] / len * most, m[1] / len * most];
         }
+    }
+}
+
+fn separate_brute_into(bodies: &[Body], dt: f32, moves: &mut Vec<[f32; 2]>, touched: &mut Vec<bool>) -> u64 {
+    moves.clear();
+    moves.resize(bodies.len(), [0.0f32; 2]);
+    touched.clear();
+    touched.resize(bodies.len(), false);
+    let most = SPEED * dt;
+    for i in 0..bodies.len() {
+        for j in i + 1..bodies.len() {
+            separate_pair(bodies, i, j, most, moves, touched);
+        }
+    }
+    clamp_moves(moves, most);
+    let n = bodies.len() as u64;
+    n * n.saturating_sub(1) / 2
+}
+
+fn separate_spatial_into(
+    bodies: &[Body],
+    dt: f32,
+    moves: &mut Vec<[f32; 2]>,
+    touched: &mut Vec<bool>,
+    grid: &mut HashMap<(Space, i32, i32), usize>,
+    next: &mut Vec<usize>,
+) -> u64 {
+    moves.clear();
+    moves.resize(bodies.len(), [0.0f32; 2]);
+    touched.clear();
+    touched.resize(bodies.len(), false);
+    if bodies.len() < 2 {
+        return 0;
+    }
+    let most = SPEED * dt;
+    grid.clear();
+    next.clear();
+    next.resize(bodies.len(), usize::MAX);
+    for (i, b) in bodies.iter().enumerate() {
+        if !b.feet[0].is_finite() || !b.feet[1].is_finite() {
+            continue;
+        }
+        let cx = (b.feet[0] * INV_CELL_SIZE).floor() as i32;
+        let cy = (b.feet[1] * INV_CELL_SIZE).floor() as i32;
+        let prev = grid.insert((b.space, cx, cy), i).unwrap_or(usize::MAX);
+        next[i] = prev;
+    }
+    let mut pairs = 0u64;
+    for (i, a) in bodies.iter().enumerate() {
+        if !a.feet[0].is_finite() || !a.feet[1].is_finite() {
+            continue;
+        }
+        let cx = (a.feet[0] * INV_CELL_SIZE).floor() as i32;
+        let cy = (a.feet[1] * INV_CELL_SIZE).floor() as i32;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                let Some(&head) = grid.get(&(a.space, cx.wrapping_add(dx), cy.wrapping_add(dy))) else {
+                    continue;
+                };
+                let mut j = head;
+                while j != usize::MAX {
+                    if j > i {
+                        pairs += 1;
+                        separate_pair(bodies, i, j, most, moves, touched);
+                    }
+                    j = next[j];
+                }
+            }
+        }
+    }
+    clamp_moves(moves, most);
+    pairs
+}
+
+/// The horizontal move of each body (same order) that takes overlapping bodies apart in
+/// a step of `dt` seconds, and for each body whether it touched another.
+pub fn separate(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>) {
+    let mut moves = Vec::new();
+    let mut touched = Vec::new();
+    if crate::nvf_ai_optimize() && bodies.len() > 8 {
+        let mut grid = HashMap::with_capacity(bodies.len());
+        let mut next = Vec::new();
+        separate_spatial_into(bodies, dt, &mut moves, &mut touched, &mut grid, &mut next);
+    } else {
+        separate_brute_into(bodies, dt, &mut moves, &mut touched);
     }
     (moves, touched)
 }
@@ -107,15 +202,14 @@ pub mod probe {
     static BODIES: AtomicU64 = AtomicU64::new(0);
     static PAIRS: AtomicU64 = AtomicU64::new(0);
 
-    /// A pass over `n` bodies: `separate` looks at every pair of them.
-    pub(crate) fn separated(n: usize) {
+    /// A pass over `n` bodies that tested `pairs` pairs.
+    pub(crate) fn separated_pairs(n: usize, pairs: u64) {
         if !ON.load(Relaxed) {
             return;
         }
-        let n = n as u64;
         PASSES.fetch_add(1, Relaxed);
-        BODIES.fetch_add(n, Relaxed);
-        PAIRS.fetch_add(n * n.saturating_sub(1) / 2, Relaxed);
+        BODIES.fetch_add(n as u64, Relaxed);
+        PAIRS.fetch_add(pairs, Relaxed);
     }
 
     /// Count from now on (the engine's `NVF_PLAY_TEST_PROFILE_COUNTS`).
@@ -138,16 +232,27 @@ impl Ai {
         if !self.cfg.keep_apart || dt <= 0.0 {
             return 0;
         }
-        let bodies: Vec<Body> = self
-            .agents
-            .iter()
-            .filter(|(id, a)| a.using.is_none() && game.present(**id) && !game.extra.get(*id).is_some_and(|e| e.dead))
-            .map(|(id, a)| Body { id: id.0, space: a.walker.space, feet: a.walker.feet, movable: !a.rooted && !fixed.contains(&id.0) && !game.in_player_conversation(*id) })
-            .collect();
-        probe::separated(bodies.len());
-        let (moves, touched) = separate(&bodies, dt);
+        let optimize = crate::nvf_ai_optimize();
+        let mut scratch = std::mem::take(&mut self.apart_scratch);
+        scratch.bodies.clear();
+        for (id, a) in &self.agents {
+            if a.using.is_none() && game.present(*id) && !game.extra.get(id).is_some_and(|e| e.dead) {
+                scratch.bodies.push(Body {
+                    id: id.0,
+                    space: a.walker.space,
+                    feet: a.walker.feet,
+                    movable: !a.rooted && !fixed.contains(&id.0) && !game.in_player_conversation(*id),
+                });
+            }
+        }
+        let pairs = if optimize && scratch.bodies.len() > 8 {
+            separate_spatial_into(&scratch.bodies, dt, &mut scratch.moves, &mut scratch.touched, &mut scratch.grid, &mut scratch.next)
+        } else {
+            separate_brute_into(&scratch.bodies, dt, &mut scratch.moves, &mut scratch.touched)
+        };
+        probe::separated_pairs(scratch.bodies.len(), pairs);
         let mut moved = 0;
-        for ((b, m), t) in bodies.iter().zip(moves).zip(touched) {
+        for ((b, &m), &t) in scratch.bodies.iter().zip(&scratch.moves).zip(&scratch.touched) {
             let a = self.agents.get_mut(&FormId(b.id)).expect("listed");
             if t && a.activity == Activity::Travelling {
                 // Near the end of its path and touching someone: arrived, beside them.
@@ -172,6 +277,7 @@ impl Ai {
                 moved += 1;
             }
         }
+        self.apart_scratch = scratch;
         moved
     }
 }
@@ -252,5 +358,41 @@ mod tests {
                 assert!(gap(&b[i], &b[j]) > 2.0 * RADIUS - 1.0, "{i} {j}: {}", gap(&b[i], &b[j]));
             }
         }
+    }
+
+    #[test]
+    fn spatial_separation_matches_brute_force_and_cuts_pairs() {
+        let mut bodies = Vec::new();
+        // Scattered bodies across positive and negative cells, plus overlapping clusters
+        // straddling cell boundaries (64.0 multiples) and a second space / upper floor.
+        for i in 0..120u32 {
+            let x = (i as f32 - 60.0) * 80.0;
+            let y = ((i * 7) % 30) as f32 * 90.0 - 1200.0;
+            bodies.push(body(100 + i, x, y, i % 3 != 0));
+        }
+        // Cluster straddling (64.0, 64.0) boundary.
+        bodies.push(body(500, 63.0, 63.0, true));
+        bodies.push(body(501, 65.0, 65.0, true));
+        bodies.push(body(502, 64.0, 48.0, false));
+        bodies.push(body(503, 64.0, 64.0, true));
+        // Coincident pair in negative coordinates.
+        bodies.push(body(504, -128.0, -64.0, true));
+        bodies.push(body(505, -128.0, -64.0, true));
+        // Upper floor and other space at same x, y: must not interact.
+        bodies.push(Body { id: 506, space: HERE, feet: [64.0, 64.0, 150.0], movable: true });
+        bodies.push(Body { id: 507, space: Space::Interior(2), feet: [64.0, 64.0, 0.0], movable: true });
+
+        let (mut m_brute, mut t_brute) = (Vec::new(), Vec::new());
+        let brute_pairs = separate_brute_into(&bodies, DT, &mut m_brute, &mut t_brute);
+
+        let (mut m_spatial, mut t_spatial) = (Vec::new(), Vec::new());
+        let (mut grid, mut next) = (HashMap::new(), Vec::new());
+        let spatial_pairs = separate_spatial_into(&bodies, DT, &mut m_spatial, &mut t_spatial, &mut grid, &mut next);
+
+        assert_eq!(t_spatial, t_brute);
+        for (i, (a, b)) in m_spatial.iter().zip(&m_brute).enumerate() {
+            assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4, "body {i}: spatial={a:?} brute={b:?}");
+        }
+        assert!(spatial_pairs * 10 < brute_pairs, "expected >=10x fewer pairs: spatial={spatial_pairs}, brute={brute_pairs}");
     }
 }
