@@ -1417,6 +1417,18 @@ not `Send`).
 (Goodsprings 0.88 → 0.58 ms, battle-50 2.3 → 1.8 ms). The blended pass is recorded last
 among the big ones and finishes in 0.8-1.8 ms, so it is what is still waited for.
 
+Encoder threads (2026-12-11, perf round 3), same file, marked `NVForever encoder threads`, on
+top of the early-finish claim/wait rework: the early-finished encoders go to threads of their
+own (`nvf-encoder 0..n`, a mutex-and-condvar job queue) instead of the compute pool. Reason:
+`TaskPool::scope` ticks the compute pool's shared FIFO executor on the calling thread
+(bevy_tasks 0.20.1 `task_pool.rs`, `scope` → `execute_global_scope`), so the main thread,
+inside any parallel query or scope of its own (transform propagation, `npc_plan`,
+`locomotion::drive`, cascade culling), first ran the render thread's queued encoders (1-2 ms
+each) and its frame waited. The submission's claim of unstarted encoders is unchanged.
+`NVF_ENCODER_THREADS=<n>` sets the threads (default 2); `0` puts the compute pool back. Two
+public counters, `MAIN_THREAD_ENCODER_FINISH` and `_WAIT`, add up the main thread's time in
+such work for nvforever's `NVF_SYNC_LOG` aid. Command buffers and their order are unchanged.
+
 Another change (one resolve, docs/design/frame-rate-audit.md §9), in `src/view/mod.rs`,
 marked `NVForever one resolve`: `ViewTarget::set_resolve_deferred` and
 `ViewTarget::resolve_deferred`. While set, `get_color_attachment` hands out the multisampled
