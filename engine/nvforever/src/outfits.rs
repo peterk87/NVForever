@@ -309,10 +309,10 @@ fn follow_inventory(
     mut actors: Query<Followed>,
     held: Query<(Entity, &HeldWeapon)>,
     muzzles: Query<(Entity, &Muzzle)>,
-    (time, mut ahead, mut arm_waiting): (Res<Time>, Option<ResMut<crate::arm_ahead::ArmAhead>>, Local<HashMap<u32, f32>>),
+    (time, mut ahead, mut arm_waiting): (Option<Res<Time>>, Option<ResMut<crate::arm_ahead::ArmAhead>>, Local<HashMap<u32, f32>>),
 ) {
     let (Some(world), Some(sim)) = (world, sim) else { return };
-    let now = time.elapsed_secs();
+    let now = time.map_or(0.0, |t| t.elapsed_secs());
     let mut ahead = ahead.as_deref_mut().filter(|_| crate::arm_ahead::on());
     let mut batch = std::mem::take(&mut *deferred_reloads);
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
