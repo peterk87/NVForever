@@ -2071,6 +2071,21 @@ where
     )
 }
 
+/// NVForever: separate bindless material slabs by render phase (`0 = Opaque`,
+/// `1 = AlphaMask`, `2 = Transparent/Transmissive`) so back-to-front sorted
+/// transparent draws stay packed in one slab instead of bouncing across large
+/// opaque slabs. Disable with `NVF_PHASE_POOLED_SLABS=0`.
+fn nvf_phase_pooled_slabs() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_PHASE_POOLED_SLABS")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
 // orphan rules T_T
 impl<M: Material> ErasedRenderAsset for MeshMaterial3d<M>
 where
@@ -2130,7 +2145,29 @@ where
     ) -> Result<Self::ErasedAsset, PrepareAssetError<Self::SourceAsset>> {
         let material_layout = M::bind_group_layout_descriptor(render_device);
 
-        let binding = render_material_bindings.prepare_material(
+        let alpha_mode = material.alpha_mode();
+        let reads_view_transmission_texture = material.reads_view_transmission_texture();
+        let render_phase_type = match alpha_mode {
+            _ if reads_view_transmission_texture || material.render_before_transmission() => {
+                RenderPhaseType::Transmissive
+            }
+            AlphaMode::Blend | AlphaMode::Premultiplied | AlphaMode::Add | AlphaMode::Multiply => {
+                RenderPhaseType::Transparent
+            }
+            AlphaMode::Opaque | AlphaMode::AlphaToCoverage => RenderPhaseType::Opaque,
+            AlphaMode::Mask(_) => RenderPhaseType::AlphaMask,
+        };
+        let slab_pool = if nvf_phase_pooled_slabs() {
+            match render_phase_type {
+                RenderPhaseType::Opaque => 0,
+                RenderPhaseType::AlphaMask => 1,
+                RenderPhaseType::Transparent | RenderPhaseType::Transmissive => 2,
+            }
+        } else {
+            0
+        };
+
+        let binding = render_material_bindings.prepare_material_in_pool(
             &material,
             material_id,
             material_param,
@@ -2140,6 +2177,7 @@ where
             pipeline_cache,
             fallback_buffer,
             shader_buffer_assets,
+            slab_pool,
         )?;
 
         let shadows_enabled = M::enable_shadows();
@@ -2198,22 +2236,9 @@ where
             OpaqueRendererMethod::Deferred => OpaqueRendererMethod::Deferred,
             OpaqueRendererMethod::Auto => default_opaque_render_method.0,
         };
-        let alpha_mode = material.alpha_mode();
-        let reads_view_transmission_texture = material.reads_view_transmission_texture();
 
         let mesh_pipeline_key_bits = MeshPipelineKey::empty();
         let mesh_pipeline_key_bits = ErasedMeshPipelineKey::new(mesh_pipeline_key_bits);
-
-        let render_phase_type = match alpha_mode {
-            _ if reads_view_transmission_texture || material.render_before_transmission() => {
-                RenderPhaseType::Transmissive
-            }
-            AlphaMode::Blend | AlphaMode::Premultiplied | AlphaMode::Add | AlphaMode::Multiply => {
-                RenderPhaseType::Transparent
-            }
-            AlphaMode::Opaque | AlphaMode::AlphaToCoverage => RenderPhaseType::Opaque,
-            AlphaMode::Mask(_) => RenderPhaseType::AlphaMask,
-        };
 
         let shaders = material_shaders.shaders.clone();
 
