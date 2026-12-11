@@ -40,12 +40,10 @@ pub fn read_pool() -> &'static TaskPool {
     })
 }
 
-/// The pool's size: the test aid's value if it is a number above 0, otherwise half of
-/// the `logical` threads (rounded up), clamped to 1..=4, so 4-core CPUs get 2 background
-/// decode/read threads instead of bottlenecking cell and actor read-ahead on 1 thread.
-/// `NVF_PLAY_TEST_READ_THREADS=1` restores the single-thread count.
+/// The pool's size: the test aid's value if it is a number above 0, otherwise a quarter of
+/// the `logical` threads, rounded as Bevy rounds, from 1 to 4.
 fn thread_count(aid: Option<&str>, logical: usize) -> usize {
-    aid.and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(((logical + 1) / 2).clamp(1, 4))
+    aid.and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0).unwrap_or(((logical + 2) / 4).clamp(1, 4))
 }
 
 #[cfg(test)]
@@ -54,8 +52,8 @@ mod tests {
     use bevy::tasks::block_on;
 
     #[test]
-    fn half_the_threads_from_one_to_four() {
-        for (logical, threads) in [(1, 1), (2, 1), (4, 2), (5, 3), (6, 3), (8, 4), (10, 4), (12, 4), (16, 4), (32, 4), (128, 4)] {
+    fn a_quarter_of_the_threads_from_one_to_four() {
+        for (logical, threads) in [(1, 1), (2, 1), (4, 1), (5, 1), (6, 2), (8, 2), (10, 3), (12, 3), (14, 4), (16, 4), (32, 4), (128, 4)] {
             assert_eq!(thread_count(None, logical), threads, "{logical} logical threads");
         }
     }
@@ -65,7 +63,7 @@ mod tests {
         assert_eq!(thread_count(Some("1"), 32), 1);
         assert_eq!(thread_count(Some("16"), 4), 16);
         assert_eq!(thread_count(Some("0"), 32), 4);
-        assert_eq!(thread_count(Some("many"), 8), 4);
+        assert_eq!(thread_count(Some("many"), 8), 2);
     }
 
     #[test]
