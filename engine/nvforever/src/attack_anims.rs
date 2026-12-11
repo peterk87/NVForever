@@ -830,7 +830,7 @@ type Rigs<'w> = (Entity, &'w ActorRig, Option<&'w WeaponHold>, Option<&'w mut Co
 #[allow(clippy::too_many_arguments)]
 fn start(
     mut commands: Commands,
-    time: Res<Time>,
+    time: Option<Res<Time>>,
     mut asks: MessageReader<PlayAttack>,
     fighters: Res<Fighters>,
     combat: Option<Res<Combat>>,
@@ -855,7 +855,7 @@ fn start(
     }
     // Attacks put off last frame while their clips were read come first (`arm_ahead`).
     let async_arm = crate::arm_ahead::on();
-    let now = time.elapsed_secs();
+    let now = time.map_or(0.0, |t| t.elapsed_secs());
     let mut asked: Vec<PlayAttack> = std::mem::take(&mut clips.waiting);
     asked.extend(asks.read().copied());
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
