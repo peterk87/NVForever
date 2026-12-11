@@ -374,17 +374,42 @@ fn tell_physics(pace: Res<FramePace>, refresh: Res<Refresh>, fg: Option<Res<crat
 /// (`frame_gen::request_dlssg`), so the swapchain DLSS-G's load makes in the same frame's
 /// extraction already has the mode it needs, and the one made when DLSS-G is unloaded has
 /// vsync again.
-fn apply_vsync(pace: Res<FramePace>, dlssg: Option<Res<crate::frame_gen::DlssgRequest>>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
+fn apply_vsync(pace: Res<FramePace>, refresh: Res<Refresh>, dlssg: Option<Res<crate::frame_gen::DlssgRequest>>, mut windows: Query<&mut Window, With<PrimaryWindow>>) {
     let dlssg = dlssg.is_some_and(|r| r.on);
     let vsync = pace.presents_vsync(dlssg);
-    let mode = if vsync { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync };
+    let mailbox = vsync && vrr_mailbox(*VRR_MAILBOX, pace.sync, refresh.vrr_cap);
+    let mode = match (vsync, mailbox) {
+        (true, true) => PresentMode::Mailbox,
+        (true, false) => PresentMode::AutoVsync,
+        (false, _) => PresentMode::AutoNoVsync,
+    };
     for mut w in &mut windows {
         if w.present_mode != mode {
             w.present_mode = mode;
-            let why = if pace.sync == DisplaySync::Variable && dlssg { " (variable refresh with DLSS Frame Generation: its frames held under the refresh rate by the cap)" } else { "" };
+            let why = if pace.sync == DisplaySync::Variable && dlssg {
+                " (variable refresh with DLSS Frame Generation: its frames held under the refresh rate by the cap)"
+            } else if mailbox {
+                " as Mailbox (variable refresh under its cap, NVF_VRR_MAILBOX=1)"
+            } else {
+                ""
+            };
             info!("frame pace: vsync {}{why}", if vsync { "on" } else { "off" });
         }
     }
+}
+
+/// `NVF_VRR_MAILBOX=1` (a measuring switch, off by default; perf round 3, 2026-12-11): under
+/// Variable refresh with its cap in force, the window presents with Mailbox instead of FIFO.
+/// The cap already holds the frames under the refresh rate, so FIFO's queue only adds whatever
+/// the platform's FIFO throttling waits for; on Wayland a Mailbox present never tears either.
+/// Where the surface has no Mailbox, Bevy falls back to Immediate (which can tear), then FIFO
+/// (`vendor/bevy_render` `view/window/mod.rs` `present_mode`), so it stays a switch.
+static VRR_MAILBOX: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("NVF_VRR_MAILBOX").is_ok_and(|v| v.trim() == "1"));
+
+/// Whether the window presents with Mailbox ([`VRR_MAILBOX`]): asked for, Variable refresh, and
+/// its cap known (without one Mailbox would not be held to the refresh rate).
+fn vrr_mailbox(asked: bool, sync: DisplaySync, vrr_cap: u32) -> bool {
+    asked && sync == DisplaySync::Variable && vrr_cap > 0
 }
 
 /// Note the window's monitor's refresh rate and, with variable refresh, the cap it gives;
@@ -593,6 +618,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mailbox_only_when_asked_under_a_variable_refresh_cap() {
+        assert!(vrr_mailbox(true, DisplaySync::Variable, 171));
+        assert!(!vrr_mailbox(false, DisplaySync::Variable, 171), "off unless asked");
+        assert!(!vrr_mailbox(true, DisplaySync::Variable, 0), "no cap known yet: FIFO holds the frames");
+        assert!(!vrr_mailbox(true, DisplaySync::Vsync, 171));
+        assert!(!vrr_mailbox(true, DisplaySync::Off, 171));
+    }
+
+    #[test]
     fn a_frame_waits_out_what_is_left_of_its_time_at_the_cap() {
         let t = Instant::now();
         let ms = |n: u64| Duration::from_millis(n);
@@ -687,6 +721,7 @@ mod tests {
     fn the_window_follows_the_dlssg_request_with_variable_refresh() {
         let mut app = App::new();
         app.insert_resource(FramePace { sync: DisplaySync::Variable, cap: 0 })
+            .init_resource::<Refresh>()
             .insert_resource(crate::frame_gen::DlssgRequest { on: false, frames: 1 })
             .add_systems(Update, apply_vsync);
         let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
