@@ -810,7 +810,11 @@ impl<'a> Game<'a> {
         let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
         let mut out: BTreeSet<FormId> = BTreeSet::new();
         for c in &self.loaded_cells {
-            out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
+            if let Some(actors) = placed.fast_actors_in_cell(*c) {
+                out.extend(actors.iter().copied());
+            } else {
+                out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
+            }
         }
         out.extend(self.moved.iter().filter(|r| is_actor(r)));
         // Actors scripts created (PlaceAtMe) choose packages as placed ones do.

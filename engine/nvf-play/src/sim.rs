@@ -24,7 +24,9 @@ impl SimState {
         }
         let forms: &'static FormStore = Box::leak(Box::new(forms));
         crate::pipboy::labels::set(&forms.settings);
-        let refs: &'static RefTable = Box::leak(Box::new(RefTable::from_index(lo, schema, index)));
+        let mut refs = RefTable::from_index(lo, schema, index);
+        refs.build_fast_index();
+        let refs: &'static RefTable = Box::leak(Box::new(refs));
         SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) }
     }
 
@@ -36,7 +38,9 @@ impl SimState {
         let _ = fnv_game::stewie_inis::apply_modular_game_settings_to_forms_from_roots(&mut forms, roots);
         let forms: &'static FormStore = Box::leak(Box::new(forms));
         crate::pipboy::labels::set(&forms.settings);
-        let refs: &'static RefTable = Box::leak(Box::new(RefTable::from_index(lo, schema, index)));
+        let mut refs = RefTable::from_index(lo, schema, index);
+        refs.build_fast_index();
+        let refs: &'static RefTable = Box::leak(Box::new(refs));
         SimState { forms, refs, world: World::new(forms, refs, SimConfig::default()) }
     }
 

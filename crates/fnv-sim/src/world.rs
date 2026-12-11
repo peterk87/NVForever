@@ -2413,18 +2413,35 @@ impl<'a> World<'a> {
     /// [hypothesis: GECK wiki "Enable Parent"; to be captured] Does not materialise
     /// anything, so it never consumes randomness.
     pub fn is_enabled(&self, id: FormId) -> Result<bool, SimError> {
-        let own = |w: &World, id: FormId| -> Option<bool> {
-            match w.refs.get(&id) {
-                Some(s) => Some(s.enabled()),
-                None => w.placed.get(id).map(|p| !p.initially_disabled()),
-            }
+        let has_own_overrides = !self.own_enable.is_empty();
+        let has_parent_edits = !self.enable_parent_edits.is_empty();
+        let lookup = |w: &World, id: FormId| -> Option<(bool, Option<crate::refs::EnableParent>)> {
+            let (enabled, placed_parent) = match w.refs.get(&id) {
+                Some(s) => (s.enabled(), None),
+                None => {
+                    let p = w.placed.get(id)?;
+                    (!p.initially_disabled(), Some(p.enable_parent))
+                }
+            };
+            let parent = if has_own_overrides && w.own_enable.contains(&id) {
+                None
+            } else if has_parent_edits {
+                match w.enable_parent_edits.get(&id) {
+                    Some(e) => *e,
+                    None => match placed_parent {
+                        Some(ep) => ep,
+                        None => w.placed.enable_parent_of(id),
+                    },
+                }
+            } else {
+                match placed_parent {
+                    Some(ep) => ep,
+                    None => w.placed.enable_parent_of(id),
+                }
+            };
+            Some((enabled, parent))
         };
-        let start = own(self, id).ok_or(SimError::UnknownRef(id))?;
-        let first_parent = if !self.own_enable.is_empty() && self.own_enable.contains(&id) {
-            None
-        } else {
-            self.enable_parent(id)
-        };
+        let (start, first_parent) = lookup(self, id).ok_or(SimError::UnknownRef(id))?;
         let Some(mut ep) = first_parent else {
             return Ok(start);
         };
@@ -2436,9 +2453,12 @@ impl<'a> World<'a> {
         loop {
             let already_seen = seen_inline[..seen_len].contains(&ep.reference)
                 || (!seen_overflow.is_empty() && seen_overflow.contains(&ep.reference));
-            if already_seen || own(self, ep.reference).is_none() {
+            if already_seen {
                 return Ok(start);
             }
+            let Some((cur_enabled, parent)) = lookup(self, ep.reference) else {
+                return Ok(start);
+            };
             invert ^= ep.opposite;
             if seen_len < seen_inline.len() {
                 seen_inline[seen_len] = ep.reference;
@@ -2446,15 +2466,9 @@ impl<'a> World<'a> {
             } else {
                 seen_overflow.push(ep.reference);
             }
-            let cur = ep.reference;
-            let parent = if !self.own_enable.is_empty() && self.own_enable.contains(&cur) {
-                None
-            } else {
-                self.enable_parent(cur)
-            };
             match parent {
                 Some(next) => ep = next,
-                None => return Ok(own(self, cur).unwrap_or(start) ^ invert),
+                None => return Ok(cur_enabled ^ invert),
             }
         }
     }
@@ -2467,7 +2481,7 @@ impl<'a> World<'a> {
                 return *e;
             }
         }
-        self.placed.get(id).and_then(|p| p.enable_parent)
+        self.placed.enable_parent_of(id)
     }
 
     /// SetEnableParent: `parent` (none: no parent) in place of the record's, not

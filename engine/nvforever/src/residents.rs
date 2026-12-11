@@ -1965,7 +1965,9 @@ impl Residents {
     /// Resolve the named actors and, without `--play` (`shared` false), build the game
     /// state the package choice runs in.
     pub fn build(world: &WorldData, names: &[String], clock: Clock, walk_speed: f32, shared: bool) -> Result<Residents, String> {
-        let refs: &'static RefTable = Box::leak(Box::new(RefTable::from_index(world.lo, world.schema, world.index)));
+        let mut refs = RefTable::from_index(world.lo, world.schema, world.index);
+        refs.build_fast_index();
+        let refs: &'static RefTable = Box::leak(Box::new(refs));
         Self::build_with_refs(world, names, clock, walk_speed, shared, refs)
     }
 

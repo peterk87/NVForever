@@ -19,7 +19,7 @@ use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::extract::{self, all, first, global, has_flag, int, local_fid, num, text, Issues};
-use crate::form::FormId;
+use crate::form::{FormId, FormMap};
 use crate::forms::ser_sig;
 
 /// Record flag 0x400 on references: "Persistent" [documented: GECK wiki GetReferenceFlag,
@@ -281,6 +281,17 @@ pub struct RefTable {
     /// [design] Each base form's first reference (lowest FormID), built on first use
     /// ([`RefTable::first_of_base`]) and again when the table's size changed.
     first_by_base: std::sync::RwLock<Option<(usize, HashMap<FormId, FormId>)>>,
+    /// O(1) lookup mirror of [`Self::refs`], populated by [`Self::build_fast_index`]
+    /// once a table is frozen for runtime play (left empty in tests that mutate `refs`
+    /// directly so `get` falls back to `refs`).
+    fast_refs: FormMap<PlacedRef>,
+    /// Compact O(1) index of placed references that carry an `XESP` enable parent,
+    /// populated alongside `fast_refs` so enable-parent checks avoid probing the full
+    /// placed-reference table.
+    enable_parents: FormMap<EnableParent>,
+    /// Pre-filtered actor references (`ACHR`/`ACRE`) per cell in `by_cell` order,
+    /// populated alongside `fast_refs`.
+    actors_by_cell: FormMap<Vec<FormId>>,
 }
 
 /// What a load door joins [design, #5771].
@@ -517,8 +528,60 @@ impl RefTable {
         self.cell_edids.get(&edid.to_ascii_lowercase()).copied()
     }
 
+    /// Populate O(1) lookup indices for a frozen table before runtime play. Synthetic
+    /// tests that mutate [`Self::refs`] directly do not call this and keep reading `refs`.
+    pub fn build_fast_index(&mut self) {
+        self.fast_refs.clear();
+        self.fast_refs.reserve(self.refs.len());
+        self.enable_parents.clear();
+        for (&id, pr) in &self.refs {
+            if let Some(ep) = pr.enable_parent {
+                self.enable_parents.insert(id, ep);
+            }
+            self.fast_refs.insert(id, pr.clone());
+        }
+        self.actors_by_cell.clear();
+        for (&cell, ids) in &self.by_cell {
+            let actors: Vec<FormId> = ids
+                .iter()
+                .copied()
+                .filter(|id| self.fast_refs.get(id).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE")))
+                .collect();
+            if !actors.is_empty() {
+                self.actors_by_cell.insert(cell, actors);
+            }
+        }
+    }
+
+    #[inline]
     pub fn get(&self, id: FormId) -> Option<&PlacedRef> {
-        self.refs.get(&id)
+        if !self.fast_refs.is_empty() {
+            self.fast_refs.get(&id)
+        } else {
+            self.refs.get(&id)
+        }
+    }
+
+    /// Placed `XESP` enable parent of `id`, reading the compact `enable_parents` index
+    /// when [`Self::build_fast_index`] has been run.
+    #[inline]
+    pub fn enable_parent_of(&self, id: FormId) -> Option<EnableParent> {
+        if !self.fast_refs.is_empty() {
+            self.enable_parents.get(&id).copied()
+        } else {
+            self.refs.get(&id).and_then(|p| p.enable_parent)
+        }
+    }
+
+    /// Pre-filtered actor references (`ACHR`/`ACRE`) placed in `cell` when
+    /// [`Self::build_fast_index`] has been run (`None` when unindexed).
+    #[inline]
+    pub fn fast_actors_in_cell(&self, cell: FormId) -> Option<&[FormId]> {
+        if !self.fast_refs.is_empty() {
+            Some(self.actors_by_cell.get(&cell).map_or(&[][..], Vec::as_slice))
+        } else {
+            None
+        }
     }
 
     pub fn by_edid(&self, edid: &str) -> Option<FormId> {
