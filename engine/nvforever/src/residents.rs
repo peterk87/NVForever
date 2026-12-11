@@ -90,8 +90,145 @@ const DEFAULT_FUNCTIONS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sche
 /// The game's periodic package choice, seconds [documented: GECK wiki; packages.md §3].
 const PACKAGE_INTERVAL: f64 = 10.0;
 
-/// Actors drawn for the first time per frame at most (drawing one loads its parts).
+/// Actors drawn for the first time per frame at most (drawing one loads its parts), with
+/// `NVF_SPAWN_BUDGET_MS=0` (the count budget before perf round 4).
 const SPAWNS_PER_FRAME: usize = 3;
+
+/// The time a frame may spend drawing residents for the first time, milliseconds, at least
+/// one drawn a frame [engineering choice, perf round 4 A1: the count budget above was used
+/// up by actors not ready to be drawn, 1 a frame at 180 Hz, so one waiting actor at the
+/// front of the list held back every ready one behind it and they then came in a burst; and
+/// it did not see what a spawn costs, 0.3 ms for a cached creature, 4 ms for an NPC with a
+/// texture swap].
+const SPAWN_BUDGET_MS: f32 = 2.5;
+
+/// Residents not drawn yet asked whether they are ready (`readahead::ready_to_draw`) per
+/// frame at most, apart from the time budget [engineering choice: a waiting actor's check
+/// is cheap, but a crowd's every frame is not].
+const READY_CHECKS_PER_FRAME: usize = 12;
+
+/// A resident a script created (PlaceAtMe) within this many units of the player is drawn in
+/// the frame it is in view, past the read-ahead and the spawn budget, as the original has
+/// it within five frames (`nav::Who::at_once`, #2133); one farther waits for the read-ahead
+/// like any other, up to [`AT_ONCE_WAIT`] [engineering choice, perf round 4 A6: such an
+/// actor read and prepared everything on the main thread in its first frame, 10-25 ms an
+/// NPC, and N of them in one frame N times that].
+const AT_ONCE_NEAR: f32 = 1500.0;
+
+/// Seconds a script-created resident farther than [`AT_ONCE_NEAR`] waits for its parts
+/// before it is drawn whether they are ready or not [engineering choice].
+const AT_ONCE_WAIT: f32 = 0.15;
+
+/// The first-draw time budget (perf round 4 A1), from `NVF_SPAWN_BUDGET_MS` (milliseconds,
+/// default [`SPAWN_BUDGET_MS`]): `0` keeps the count budget ([`SPAWNS_PER_FRAME`]) and the
+/// list's order, as before. Read once.
+fn spawn_budget() -> Option<std::time::Duration> {
+    static BUDGET: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let ms = switch_value(std::env::var("NVF_SPAWN_BUDGET_MS").ok().as_deref(), SPAWN_BUDGET_MS);
+        match ms {
+            Some(ms) => info!("residents: first draws take up to {ms} ms a frame (at least one), the nearest first"),
+            None => info!("NVF_SPAWN_BUDGET_MS=0: residents are drawn {SPAWNS_PER_FRAME} a frame in list order"),
+        }
+        ms.map(|ms| std::time::Duration::from_secs_f32(ms / 1000.0))
+    })
+}
+
+/// How long a far script-created resident waits for the read-ahead (perf round 4 A6), from
+/// `NVF_AT_ONCE_WAIT` (seconds, default [`AT_ONCE_WAIT`]): `0` draws every script-created
+/// resident at once, as before. Read once.
+fn at_once_wait() -> Option<f32> {
+    static WAIT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *WAIT.get_or_init(|| {
+        let wait = switch_value(std::env::var("NVF_AT_ONCE_WAIT").ok().as_deref(), AT_ONCE_WAIT);
+        if wait.is_none() {
+            info!("NVF_AT_ONCE_WAIT=0: residents scripts create are drawn at once wherever they are");
+        }
+        wait
+    })
+}
+
+/// A switch with a value: unset or not a number, `default`; a number above 0, that
+/// number; 0 or less, off.
+fn switch_value(v: Option<&str>, default: f32) -> Option<f32> {
+    match v.and_then(|v| v.trim().parse::<f32>().ok()) {
+        Some(x) if x > 0.0 => Some(x),
+        Some(_) => None,
+        None => Some(default),
+    }
+}
+
+/// How a resident is drawn for the first time this frame, as far as being created by a
+/// script goes ([`at_once_rule`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AtOnce {
+    /// Not held back by the frame's spawn budget.
+    bypass_budget: bool,
+    /// Drawn whether its parts are ready or not (`nav::Who::at_once`).
+    draw_unready: bool,
+}
+
+/// [`AtOnce`] for a resident: `at_once` (created by a script, not drawn yet), `wait` (the
+/// switch, [`at_once_wait`]; `None` as before: drawn at once), `near` (within
+/// [`AT_ONCE_NEAR`] of the player), `waited` (seconds in view undrawn since).
+fn at_once_rule(at_once: bool, wait: Option<f32>, near: bool, waited: f32) -> AtOnce {
+    match (at_once, wait) {
+        (false, _) => AtOnce { bypass_budget: false, draw_unready: false },
+        (true, None) => AtOnce { bypass_budget: true, draw_unready: true },
+        (true, Some(_)) if near => AtOnce { bypass_budget: true, draw_unready: true },
+        (true, Some(w)) => AtOnce { bypass_budget: false, draw_unready: waited >= w },
+    }
+}
+
+/// The frame's first-draw budget (perf round 4 A1): time, at least one drawn, and the
+/// readiness checks capped apart. Only actors drawn count against the time; one not ready
+/// costs a check.
+struct SpawnBudget {
+    time: std::time::Duration,
+    checks_left: usize,
+    drawn: usize,
+    /// Residents left undrawn for the budget this frame.
+    left: usize,
+}
+
+impl SpawnBudget {
+    fn new(time: std::time::Duration, checks: usize) -> Self {
+        SpawnBudget { time, checks_left: checks, drawn: 0, left: 0 }
+    }
+
+    /// Whether the next resident may be tried, `elapsed` into the frame's drawing; `check`:
+    /// trying it asks whether it is ready (it is not drawn unready).
+    fn may_try(&mut self, elapsed: std::time::Duration, check: bool) -> bool {
+        if self.drawn > 0 && elapsed >= self.time {
+            self.left += 1;
+            return false;
+        }
+        if check {
+            if self.checks_left == 0 {
+                self.left += 1;
+                return false;
+            }
+            self.checks_left -= 1;
+        }
+        true
+    }
+}
+
+/// A resident in view to draw for the first time, kept for after the frame's walk through
+/// the list, nearest first ([`spawn_budget`]): what drawing it takes.
+struct FirstDraw {
+    index: usize,
+    /// Squared distance to the player (0 without one).
+    dist: f32,
+    place_root: Entity,
+    feet: [f32; 3],
+    heading: f32,
+    strafe: bool,
+    air: bool,
+    jumped: bool,
+    moving: bool,
+    rule: AtOnce,
+}
 
 /// Under the start's loading screen the residents in view are drawn without
 /// [`SPAWNS_PER_FRAME`], for this long each frame (at least one a frame), since no frame
@@ -1176,8 +1313,11 @@ struct Resident {
     joined: bool,
     spawned: bool,
     /// Created by a script and not drawn yet: drawn in the first frame it is in view,
-    /// past the read-ahead and the frame's spawn budget (`nav::Who::at_once`).
+    /// past the read-ahead and the frame's spawn budget (`nav::Who::at_once`); farther than
+    /// [`AT_ONCE_NEAR`] from the player only after [`AT_ONCE_WAIT`] ([`at_once_rule`]).
     at_once: bool,
+    /// When such a far one was first in view undrawn (elapsed seconds).
+    at_once_since: Option<f32>,
     root: Option<Entity>,
     failed: bool,
     /// In the world and enabled, as the game has it.
@@ -2341,6 +2481,7 @@ impl Core {
             joined: false,
             spawned: false,
             at_once: false,
+            at_once_since: None,
             root: None,
             failed: false,
             present: false,
@@ -4629,8 +4770,16 @@ pub fn drive(
     // Reuse `core.on_furniture` already populated from `seated` above instead of allocating a duplicate HashSet [design].
     // Above 60 fps a frame gets the same share of itself (stream_pace.rs).
     let mut budget = pace.count(SPAWNS_PER_FRAME);
+    // Perf round 4 (A1, A6): with a time budget, first draws wait for the walk through the
+    // list to end and go nearest first; script-created residents far from the player wait
+    // for the read-ahead a little.
+    let (time_budget, at_once_wait) = (spawn_budget(), at_once_wait());
+    let player_at = sim.as_deref().and_then(|s| s.world.peek(FormId::PLAYER_REF)).map(|p| p.pos);
+    let mut first_draws: Vec<FirstDraw> = Vec::new();
+    // Residents left undrawn for the budget this frame, and drawn for the first time.
+    let (mut left_now, mut first_drawn) = (0usize, 0usize);
     let _span = info_span!("ai::draw_and_place").entered();
-    for r in core.list.iter_mut().filter(|r| r.joined && !r.failed) {
+    for (index, r) in core.list.iter_mut().enumerate().filter(|(_, r)| r.joined && !r.failed) {
         // Furniture: sit once drawn; get up before leaving.
         let on = core.on_furniture.contains(&r.actor.0);
         let entity = r.root.filter(|_| r.spawned);
@@ -4705,8 +4854,16 @@ pub fn drive(
             (Some(Root::Staged), Some((e, _))) => e,
             _ => root,
         };
-        if visible && !r.spawned && !r.at_once {
+        let wanted = visible && !r.spawned;
+        let dist = player_at.map_or(0.0, |p| (0..3).map(|i| (p[i] - w.feet[i]).powi(2)).sum::<f32>());
+        let near = player_at.is_none() || dist <= AT_ONCE_NEAR * AT_ONCE_NEAR;
+        if wanted && r.at_once && r.at_once_since.is_none() {
+            r.at_once_since = Some(now);
+        }
+        let rule = at_once_rule(r.at_once, at_once_wait, near, r.at_once_since.map_or(0.0, |t| now - t));
+        if time_budget.is_none() && wanted && !rule.bypass_budget {
             if budget == 0 {
+                left_now += 1;
                 continue;
             }
             budget -= 1;
@@ -4819,15 +4976,22 @@ pub fn drive(
                 let _ = nav::show_actor(&mut commands, root, false, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut r.spawned, &mut r.root), (feet, heading), false, dt);
             }
         }
+        if time_budget.is_some() && wanted {
+            // Drawn after the walk, nearest first, within the frame's budget.
+            first_draws.push(FirstDraw { index, dist, place_root, feet, heading, strafe, air: agent.walker.air.is_some(), jumped: moved, moving, rule });
+            continue;
+        }
         let stage = (&mut r.spawned, &mut r.root);
-        if let Err(e) = nav::show_actor(&mut commands, place_root, visible, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe, air: agent.walker.air.is_some(), jumped: moved, at_once: r.at_once }, stage, (feet, heading), moving, dt) {
+        if let Err(e) = nav::show_actor(&mut commands, place_root, visible, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe, air: agent.walker.air.is_some(), jumped: moved, at_once: rule.draw_unready }, stage, (feet, heading), moving, dt) {
             if r.named {
                 warn!("ai: {} could not be drawn ({e})", r.label);
             }
             r.failed = true;
         }
         if r.spawned {
+            first_drawn += usize::from(wanted);
             r.at_once = false;
+            r.at_once_since = None;
         }
         // Its first second drawn after a script made, enabled or moved it: the clips it
         // walks or runs with (`FirstSteps`).
@@ -4854,6 +5018,37 @@ pub fn drive(
             }
         }
     }
+    drop(_span);
+    // The first draws held back above: nearest first, within the time budget (at least
+    // one drawn), with the readiness checks capped apart; script-created ones near the
+    // player past it ([`at_once_rule`]).
+    if let Some(time) = time_budget.filter(|_| !first_draws.is_empty()) {
+        let _span = info_span!("ai::first_draws").entered();
+        first_draws.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+        let mut b = SpawnBudget::new(pace.time(time), pace.count(READY_CHECKS_PER_FRAME));
+        let t0 = std::time::Instant::now();
+        for d in first_draws {
+            if !d.rule.bypass_budget && !b.may_try(t0.elapsed(), !d.rule.draw_unready) {
+                continue;
+            }
+            let r = &mut core.list[d.index];
+            let who = nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe: d.strafe, air: d.air, jumped: d.jumped, at_once: d.rule.draw_unready };
+            if let Err(e) = nav::show_actor(&mut commands, d.place_root, true, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut r.spawned, &mut r.root), (d.feet, d.heading), d.moving, dt) {
+                if r.named {
+                    warn!("ai: {} could not be drawn ({e})", r.label);
+                }
+                r.failed = true;
+            }
+            if r.spawned {
+                b.drawn += 1;
+                r.at_once = false;
+                r.at_once_since = None;
+            }
+        }
+        left_now += b.left;
+        first_drawn += b.drawn;
+    }
+    crate::readahead::note_spawn_frame(left_now, first_drawn);
     // Under the start's screen: the residents in view are drawn behind it, not
     // [`SPAWNS_PER_FRAME`] a frame once it is down, and the screen waits for them
     // ([`StartPlacing`]; `nvf_play::loading::StartActors`). Only once the cells around the
@@ -5942,5 +6137,54 @@ pub(crate) mod tests {
         assert_eq!(state, (true, Some(stray)));
         assert_eq!(app.world().get::<Transform>(stray).unwrap().translation, Vec3::from_array(feet));
         assert_eq!(bodies(&mut app, world_root), (vec![stray], vec![stray]));
+    }
+}
+
+/// Perf round 4 (A1, A6): the first-draw budget and script-created residents.
+#[cfg(test)]
+mod spawn_budget_tests {
+    use super::{at_once_rule, switch_value, AtOnce, SpawnBudget};
+    use std::time::Duration;
+
+    #[test]
+    fn a_switch_value_is_its_number_its_default_or_off() {
+        assert_eq!(switch_value(None, 2.5), Some(2.5));
+        assert_eq!(switch_value(Some("x"), 2.5), Some(2.5));
+        assert_eq!(switch_value(Some(" 4 "), 2.5), Some(4.0));
+        assert_eq!(switch_value(Some("0"), 2.5), None);
+        assert_eq!(switch_value(Some("-1"), 0.15), None);
+    }
+
+    #[test]
+    fn only_script_created_residents_near_the_player_skip_the_budget_and_the_read_ahead() {
+        let none = AtOnce { bypass_budget: false, draw_unready: false };
+        let now = AtOnce { bypass_budget: true, draw_unready: true };
+        assert_eq!(at_once_rule(false, Some(0.15), true, 9.0), none);
+        // Switched off: every one at once, as before.
+        assert_eq!(at_once_rule(true, None, false, 0.0), now);
+        assert_eq!(at_once_rule(true, Some(0.15), true, 0.0), now);
+        // Far: through the budget, ready or after the wait.
+        assert_eq!(at_once_rule(true, Some(0.15), false, 0.1), none);
+        assert_eq!(at_once_rule(true, Some(0.15), false, 0.15), AtOnce { bypass_budget: false, draw_unready: true });
+    }
+
+    #[test]
+    fn residents_not_ready_cost_a_check_not_the_time_and_one_is_always_drawn() {
+        let ms = Duration::from_millis;
+        let mut b = SpawnBudget::new(ms(2), 3);
+        // Three waiting residents use the checks; a fourth is left, past the time or not.
+        assert!(b.may_try(ms(0), true) && b.may_try(ms(0), true) && b.may_try(ms(0), true));
+        assert!(!b.may_try(ms(0), true));
+        assert_eq!(b.left, 1);
+        // One drawn unready (after its wait) needs no check, and the time does not stop
+        // the first draw however long the checks took.
+        assert!(b.may_try(ms(5), false));
+        b.drawn += 1;
+        // Once one is drawn, the time decides.
+        assert!(!b.may_try(ms(5), false));
+        assert_eq!(b.left, 2);
+        let mut b = SpawnBudget::new(ms(2), 12);
+        b.drawn += 1;
+        assert!(b.may_try(ms(1), true));
     }
 }
