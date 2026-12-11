@@ -737,6 +737,9 @@ pub struct World<'a> {
     pub(crate) zone_respawns: BTreeMap<FormId, bool>,
     /// The leveled-list level fixed per reference (`crate::zones`).
     pub(crate) ref_levels: BTreeMap<FormId, crate::zones::LevelAt>,
+    /// Monotonic revision bumped on every mutation to `ref_levels` (initialized from the
+    /// world's unique serial so replacing or restoring a world always differs).
+    pub(crate) ref_levels_rev: u64,
     /// Death items owed to dead actors not read yet, rolled into the inventory when it is
     /// first made ([`World::add_death_item`]).
     death_items: BTreeMap<FormId, FormId>,
@@ -848,6 +851,7 @@ impl<'a> World<'a> {
             zone_levels: BTreeMap::new(),
             zone_respawns: BTreeMap::new(),
             ref_levels: BTreeMap::new(),
+            ref_levels_rev: serial,
             death_items: BTreeMap::new(),
             deleted_created: BTreeMap::new(),
             lock_serial: serial,
@@ -2705,7 +2709,9 @@ impl<'a> World<'a> {
             self.non_actor_created.remove(id);
             self.note_presence(Some(*id));
             // Made anew: its level is fixed again when the cell is entered.
-            self.ref_levels.remove(id);
+            if self.ref_levels.remove(id).is_some() {
+                self.ref_levels_rev += 1;
+            }
             self.note_dynamic_touch(*id, None);
         }
         reset
@@ -3394,6 +3400,7 @@ impl<'a> World<'a> {
         w.zone_levels = s.zone_levels.clone();
         w.zone_respawns = s.zone_respawns.clone();
         w.ref_levels = s.ref_levels.clone();
+        w.ref_levels_rev += 1;
         w.death_items = s.death_items.clone();
         w.deleted_created = s.deleted_created.clone();
         w.created_inventory_sources = s.created_inventory_sources.clone();
