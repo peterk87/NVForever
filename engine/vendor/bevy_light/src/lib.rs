@@ -334,6 +334,14 @@ pub enum SimulationLightSystems {
     CheckLightVisibility,
 }
 
+/// NVForever held directional shadow cascades: bit `i` is set when cascade `i`
+/// keeps its map from an earlier frame and will not be redrawn this frame.
+/// [`check_dir_light_mesh_visibility`] preserves held cascades' existing caster
+/// lists so downstream shadow queueing and instance binning do not churn when
+/// slice culling skips held cascades.
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct NvfHeldDirectionalCascades(pub u32);
+
 /// NVForever small casters (graphics pass 2026-11-23): a sun shadow caster whose bounding
 /// radius is below this many texels of a cascade's map is left out of that cascade. With
 /// the Smooth filter's 3x3 kernel such a shadow is a faint smudge of a few texels at most.
@@ -380,10 +388,12 @@ pub fn check_dir_light_mesh_visibility(
         ),
     >,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
+    nvf_held_cascades: Option<Res<NvfHeldDirectionalCascades>>,
     mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
+    let held_mask = nvf_held_cascades.as_deref().map_or(0, |h| h.0);
 
     let small_texels = nvf_small_caster_texels();
     for (directional_light, frusta, mut visible_entities, maybe_view_mask, light_view_visibility, cascades) in
@@ -418,140 +428,153 @@ pub fn check_dir_light_mesh_visibility(
         let view_mask = maybe_view_mask.unwrap_or_default();
 
         for (view, view_frusta) in &frusta.frusta {
-            // NVForever small casters: per cascade, squared bounding radius below which a
-            // caster is left out of its map (0: none), avoiding 4 sqrts per mesh [design].
-            let mut min_radius_sq = [0.0f32; 8];
-            // NVForever fast ortho X/Y pre-reject: light-space orthographic rows 0 and 1
-            // from `Cascade::clip_from_world` so far meshes reject in 4 SIMD dots before
-            // full 6-plane OBB frustum intersection [design].
-            let mut ortho_xy: [Option<(Vec3A, f32, Vec3A, f32)>; 8] =
-                [None; 8];
-            if let Some(cs) = cascades.and_then(|c| c.cascades.get(view)) {
-                for (idx, c) in cs.iter().enumerate().take(8) {
-                    let r = small_texels * c.texel_size;
-                    min_radius_sq[idx] = r * r;
-                    let m = c.clip_from_world;
-                    let r3 = m.row(3);
-                    if (r3 - bevy_math::Vec4::W).length_squared() < 1e-6 {
-                        let r0 = m.row(0);
-                        let r1 = m.row(1);
-                        let r0_xyz = Vec3A::new(r0.x, r0.y, r0.z);
-                        let r1_xyz = Vec3A::new(r1.x, r1.y, r1.z);
-                        if r0_xyz.length_squared() > 0.0 && r1_xyz.length_squared() > 0.0 {
-                            ortho_xy[idx] = Some((r0_xyz, r0.w, r1_xyz, r1.w));
+            let cascade_held = move |idx: usize| idx < 32 && (held_mask & (1u32 << idx)) != 0;
+            let any_unheld = (0..view_frusta.len()).any(|idx| !cascade_held(idx));
+
+            if any_unheld {
+                // NVForever small casters: per cascade, squared bounding radius below which a
+                // caster is left out of its map (0: none), avoiding 4 sqrts per mesh [design].
+                let mut min_radius_sq = [0.0f32; 8];
+                // NVForever fast ortho X/Y pre-reject: light-space orthographic rows 0 and 1
+                // from `Cascade::clip_from_world` so far meshes reject in 4 SIMD dots before
+                // full 6-plane OBB frustum intersection [design].
+                let mut ortho_xy: [Option<(Vec3A, f32, Vec3A, f32)>; 8] = [None; 8];
+                if let Some(cs) = cascades.and_then(|c| c.cascades.get(view)) {
+                    for (idx, c) in cs.iter().enumerate().take(8) {
+                        if cascade_held(idx) {
+                            continue;
+                        }
+                        let r = small_texels * c.texel_size;
+                        min_radius_sq[idx] = r * r;
+                        let m = c.clip_from_world;
+                        let r3 = m.row(3);
+                        if (r3 - bevy_math::Vec4::W).length_squared() < 1e-6 {
+                            let r0 = m.row(0);
+                            let r1 = m.row(1);
+                            let r0_xyz = Vec3A::new(r0.x, r0.y, r0.z);
+                            let r1_xyz = Vec3A::new(r1.x, r1.y, r1.z);
+                            if r0_xyz.length_squared() > 0.0 && r1_xyz.length_squared() > 0.0 {
+                                ortho_xy[idx] = Some((r0_xyz, r0.w, r1_xyz, r1.w));
+                            }
                         }
                     }
                 }
-            }
-            // Resize any per-thread buffer left at a stale state from a prior frame.
-            // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and without this
-            // their buffer might be indexed out-of-bounds during collection if the number of cascades has increased.
-            for thread_queue in view_visible_entities_queue.iter_mut() {
-                thread_queue.resize(view_frusta.len(), Vec::default());
-            }
+                // Resize any per-thread buffer left at a stale state from a prior frame.
+                // Threads receiving no work this frame won't run the `init` closure from `par_iter`, and without this
+                // their buffer might be indexed out-of-bounds during collection if the number of cascades has increased.
+                for thread_queue in view_visible_entities_queue.iter_mut() {
+                    thread_queue.resize(view_frusta.len(), Vec::default());
+                }
 
-            visible_entity_query.par_iter().for_each_init(
-                || {
-                    let mut entities = view_visible_entities_queue.borrow_local_mut();
-                    entities.resize(view_frusta.len(), Vec::default());
-                    (defer_visible_entities_queue.borrow_local_mut(), entities)
-                },
-                |(defer_visible_entities_local_queue, view_visible_entities_local_queue),
-                 (
-                    entity,
-                    inherited_visibility,
-                    maybe_entity_mask,
-                    maybe_aabb,
-                    maybe_transform,
-                    has_visibility_range,
-                    has_no_frustum_culling,
-                )| {
-                    if !inherited_visibility.get() {
-                        return;
-                    }
-
-                    let entity_mask = maybe_entity_mask.unwrap_or_default();
-                    if !view_mask.intersects(entity_mask) {
-                        return;
-                    }
-
-                    // Check visibility ranges.
-                    if has_visibility_range
-                        && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                            !visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
-                        })
-                    {
-                        return;
-                    }
-
-                    if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
-                        let mut visible = false;
-                        // NVForever small casters: squared world bounding radius, hoisted affine.
-                        let affine = transform.affine();
-                        let ax = affine.matrix3.x_axis;
-                        let ay = affine.matrix3.y_axis;
-                        let az = affine.matrix3.z_axis;
-                        let scale_sq = ax
-                            .length_squared()
-                            .max(ay.length_squared())
-                            .max(az.length_squared());
-                        let radius_sq = aabb.half_extents.length_squared() * scale_sq;
-                        let world_c = affine.transform_point3a(aabb.center);
-                        let h = aabb.half_extents;
-                        for (cascade, (frustum, frustum_visible_entities)) in view_frusta
-                            .iter()
-                            .zip(view_visible_entities_local_queue.iter_mut())
-                            .enumerate()
-                        {
-                            // NVForever small casters: under about a texel of this cascade's
-                            // map, a caster's shadow is filtered away; it is left out.
-                            if !has_no_frustum_culling
-                                && radius_sq < min_radius_sq.get(cascade).copied().unwrap_or(0.0)
-                            {
-                                continue;
-                            }
-                            // NVForever fast ortho X/Y pre-reject before 6-plane OBB test [design].
-                            if !has_no_frustum_culling
-                                && let Some(Some((r0_xyz, r0_w, r1_xyz, r1_w))) =
-                                    ortho_xy.get(cascade)
-                            {
-                                let cx = r0_xyz.dot(world_c) + *r0_w;
-                                let rx = r0_xyz.dot(ax).abs() * h.x
-                                    + r0_xyz.dot(ay).abs() * h.y
-                                    + r0_xyz.dot(az).abs() * h.z;
-                                if cx.abs() > 1.0001 + rx {
-                                    continue;
-                                }
-                                let cy = r1_xyz.dot(world_c) + *r1_w;
-                                let ry = r1_xyz.dot(ax).abs() * h.x
-                                    + r1_xyz.dot(ay).abs() * h.y
-                                    + r1_xyz.dot(az).abs() * h.z;
-                                if cy.abs() > 1.0001 + ry {
-                                    continue;
-                                }
-                            }
-                            // Disable near-plane culling, as a shadow caster could lie before the near plane.
-                            if !has_no_frustum_culling
-                                && !frustum.intersects_obb(aabb, &affine, false, true)
-                            {
-                                continue;
-                            }
-                            visible = true;
-
-                            frustum_visible_entities.push(entity);
+                visible_entity_query.par_iter().for_each_init(
+                    || {
+                        let mut entities = view_visible_entities_queue.borrow_local_mut();
+                        entities.resize(view_frusta.len(), Vec::default());
+                        (defer_visible_entities_queue.borrow_local_mut(), entities)
+                    },
+                    |(defer_visible_entities_local_queue, view_visible_entities_local_queue),
+                     (
+                        entity,
+                        inherited_visibility,
+                        maybe_entity_mask,
+                        maybe_aabb,
+                        maybe_transform,
+                        has_visibility_range,
+                        has_no_frustum_culling,
+                    )| {
+                        if !inherited_visibility.get() {
+                            return;
                         }
-                        if visible {
+
+                        let entity_mask = maybe_entity_mask.unwrap_or_default();
+                        if !view_mask.intersects(entity_mask) {
+                            return;
+                        }
+
+                        // Check visibility ranges.
+                        if has_visibility_range
+                            && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
+                                !visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
+                            })
+                        {
+                            return;
+                        }
+
+                        if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
+                            let mut visible = false;
+                            // NVForever small casters: squared world bounding radius, hoisted affine.
+                            let affine = transform.affine();
+                            let ax = affine.matrix3.x_axis;
+                            let ay = affine.matrix3.y_axis;
+                            let az = affine.matrix3.z_axis;
+                            let scale_sq = ax
+                                .length_squared()
+                                .max(ay.length_squared())
+                                .max(az.length_squared());
+                            let radius_sq = aabb.half_extents.length_squared() * scale_sq;
+                            let world_c = affine.transform_point3a(aabb.center);
+                            let h = aabb.half_extents;
+                            for (cascade, (frustum, frustum_visible_entities)) in view_frusta
+                                .iter()
+                                .zip(view_visible_entities_local_queue.iter_mut())
+                                .enumerate()
+                            {
+                                if cascade_held(cascade) {
+                                    continue;
+                                }
+                                // NVForever small casters: under about a texel of this cascade's
+                                // map, a caster's shadow is filtered away; it is left out.
+                                if !has_no_frustum_culling
+                                    && radius_sq < min_radius_sq.get(cascade).copied().unwrap_or(0.0)
+                                {
+                                    continue;
+                                }
+                                // NVForever fast ortho X/Y pre-reject before 6-plane OBB test [design].
+                                if !has_no_frustum_culling
+                                    && let Some(Some((r0_xyz, r0_w, r1_xyz, r1_w))) =
+                                        ortho_xy.get(cascade)
+                                {
+                                    let cx = r0_xyz.dot(world_c) + *r0_w;
+                                    let rx = r0_xyz.dot(ax).abs() * h.x
+                                        + r0_xyz.dot(ay).abs() * h.y
+                                        + r0_xyz.dot(az).abs() * h.z;
+                                    if cx.abs() > 1.0001 + rx {
+                                        continue;
+                                    }
+                                    let cy = r1_xyz.dot(world_c) + *r1_w;
+                                    let ry = r1_xyz.dot(ax).abs() * h.x
+                                        + r1_xyz.dot(ay).abs() * h.y
+                                        + r1_xyz.dot(az).abs() * h.z;
+                                    if cy.abs() > 1.0001 + ry {
+                                        continue;
+                                    }
+                                }
+                                // Disable near-plane culling, as a shadow caster could lie before the near plane.
+                                if !has_no_frustum_culling
+                                    && !frustum.intersects_obb(aabb, &affine, false, true)
+                                {
+                                    continue;
+                                }
+                                visible = true;
+
+                                frustum_visible_entities.push(entity);
+                            }
+                            if visible {
+                                defer_visible_entities_local_queue.push(entity);
+                            }
+                        } else {
                             defer_visible_entities_local_queue.push(entity);
+                            for (cascade, frustum_visible_entities) in
+                                view_visible_entities_local_queue.iter_mut().enumerate()
+                            {
+                                if !cascade_held(cascade) {
+                                    frustum_visible_entities.push(entity);
+                                }
+                            }
                         }
-                    } else {
-                        defer_visible_entities_local_queue.push(entity);
-                        for frustum_visible_entities in view_visible_entities_local_queue.iter_mut()
-                        {
-                            frustum_visible_entities.push(entity);
-                        }
-                    }
-                },
-            );
+                    },
+                );
+            }
             // collect entities from parallel queue
             for (view_dest_index, view_dest) in visible_entities
                 .entities
@@ -560,6 +583,17 @@ pub fn check_dir_light_mesh_visibility(
                 .iter_mut()
                 .enumerate()
             {
+                if cascade_held(view_dest_index) {
+                    // Preserve the previous drawn cascade's culled caster list while
+                    // keeping those entities marked visible so render-world shadow
+                    // phases do not dequeue/re-bin on held frames.
+                    if !view_dest.entities.is_empty() {
+                        defer_visible_entities_queue
+                            .borrow_local_mut()
+                            .extend_from_slice(&view_dest.entities);
+                    }
+                    continue;
+                }
                 view_dest.entities.clear();
                 for thread_entity_queue in view_visible_entities_queue.iter_mut() {
                     view_dest
