@@ -1,6 +1,7 @@
 //! Manages mesh vertex and index buffers.
 
 use alloc::borrow::Cow;
+use alloc::collections::VecDeque;
 use core::ops::Range;
 use bevy_app::{App, Plugin};
 use bevy_asset::AssetId;
@@ -21,8 +22,8 @@ use wgpu::{BufferUsages, DownlevelFlags, WriteOnly, COPY_BUFFER_ALIGNMENT};
 use bevy_mesh::morph::MorphAttributes;
 
 use crate::{
-    mesh::{Mesh, MeshMetadata, MeshVertexBufferLayouts, RenderMesh},
-    render_asset::{prepare_assets, ExtractedAssets},
+    mesh::{Mesh, MeshMetadata, MeshMetadataFallbackMesh, MeshVertexBufferLayouts, RenderMesh},
+    render_asset::{prepare_assets, ExtractedAssets, RenderAssetBytesPerFrameLimiter},
     render_resource::Buffer,
     renderer::{RenderAdapter, RenderDevice, RenderQueue},
     slab_allocator::{
@@ -85,6 +86,10 @@ pub struct MeshAllocator {
     /// before a single sequential write into GPU staging memory (avoids strided
     /// Write-Combining PCIe BAR traffic on ReBAR uploads).
     vertex_pack_scratch: Vec<u8>,
+
+    /// Brand-new extracted meshes deferred to subsequent frames while play-time
+    /// upload budgeting is active.
+    deferred_new_meshes: VecDeque<(AssetId<Mesh>, Mesh)>,
 }
 
 /// Whether `MeshAllocator::copy_mesh_vertex_data` interleaves vertex attributes
@@ -98,6 +103,36 @@ fn nvf_mesh_staging_scratch() -> bool {
             .as_deref()
             .map(str::trim)
             != Some("0")
+    })
+}
+
+/// Default per-frame byte budget for brand-new mesh slab uploads during play.
+const DEFAULT_MESH_ALLOC_BUDGET_BYTES: usize = 2 * 1024 * 1024;
+/// Default per-frame brand-new mesh count cap during play.
+const DEFAULT_MESH_ALLOC_BUDGET_COUNT: usize = 64;
+
+/// Per-frame byte budget for brand-new mesh slab uploads while play-time upload
+/// limiting is active (`0` disables budgeting). Override with
+/// `NVF_MESH_ALLOC_BUDGET_BYTES=<bytes>`.
+fn nvf_mesh_alloc_budget_bytes() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("NVF_MESH_ALLOC_BUDGET_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MESH_ALLOC_BUDGET_BYTES)
+    })
+}
+
+/// Per-frame brand-new mesh count cap while play-time upload limiting is active
+/// (`0` disables the count cap). Override with `NVF_MESH_ALLOC_BUDGET_COUNT=<n>`.
+fn nvf_mesh_alloc_budget_count() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("NVF_MESH_ALLOC_BUDGET_COUNT")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MESH_ALLOC_BUDGET_COUNT)
     })
 }
 
@@ -286,6 +321,7 @@ impl FromWorld for MeshAllocator {
             dense_cache: Vec::new(),
             dense_buffers: Vec::new(),
             vertex_pack_scratch: Vec::new(),
+            deferred_new_meshes: VecDeque::new(),
         }
     }
 }
@@ -362,15 +398,23 @@ pub fn nvf_mesh_alloc() -> NvfMeshAlloc {
 pub fn allocate_and_free_meshes(
     mut mesh_allocator: ResMut<MeshAllocator>,
     mesh_allocator_settings: Res<MeshAllocatorSettings>,
-    extracted_meshes: Res<ExtractedAssets<RenderMesh>>,
+    mut extracted_meshes: ResMut<ExtractedAssets<RenderMesh>>,
     mut mesh_vertex_buffer_layouts: ResMut<MeshVertexBufferLayouts>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
+    bpf: Option<Res<RenderAssetBytesPerFrameLimiter>>,
+    fallback_mesh: Option<Res<MeshMetadataFallbackMesh>>,
 ) {
     // NVForever mesh allocator counts.
     let began = std::time::Instant::now();
     // Clear the list of meshes displaced by last frame's slab growth.
     mesh_allocator.clear_displaced_keys();
+
+    // Budget brand-new mesh slab allocations during active play so cell-entry
+    // bursts spread across frames instead of stalling the render thread.
+    let budget_active = bpf.as_ref().and_then(|b| b.max_bytes).is_some();
+    let fallback_id = fallback_mesh.as_ref().map(|m| m.0.id());
+    mesh_allocator.budget_extracted_meshes(&mut extracted_meshes, budget_active, fallback_id);
 
     // Process removed or modified meshes that are not being re-extracted this frame;
     // re-extracted meshes reuse their existing slab slices in place when their layout and
@@ -678,6 +722,137 @@ impl MeshAllocator {
                 None
             }
         })
+    }
+
+    fn mesh_upload_bytes(mesh: &Mesh) -> usize {
+        let vertex_bytes = mesh.get_vertex_buffer_size();
+        let index_bytes = mesh.get_index_buffer_bytes().map(<[_]>::len).unwrap_or(0);
+        vertex_bytes + index_bytes
+    }
+
+    fn has_existing_allocation(&self, mesh_id: AssetId<Mesh>) -> bool {
+        self.slab_allocator
+            .key_to_slab
+            .contains_key(&MeshAllocationKey::new(mesh_id, ElementClass::Vertex))
+            || self
+                .slab_allocator
+                .key_to_slab
+                .contains_key(&MeshAllocationKey::new(mesh_id, ElementClass::Metadata))
+            || self
+                .slab_allocator
+                .key_to_slab
+                .contains_key(&MeshAllocationKey::new(mesh_id, ElementClass::Index))
+    }
+
+    /// Limits brand-new mesh slab uploads per frame when play-time upload
+    /// limiting is active (`budget_active`), deferring excess new meshes in
+    /// FIFO order and draining all deferred meshes whenever budgeting is off.
+    fn budget_extracted_meshes(
+        &mut self,
+        extracted_meshes: &mut ExtractedAssets<RenderMesh>,
+        budget_active: bool,
+        fallback_id: Option<AssetId<Mesh>>,
+    ) {
+        let budget_bytes = nvf_mesh_alloc_budget_bytes();
+        let budget_count = nvf_mesh_alloc_budget_count();
+
+        if self.deferred_new_meshes.is_empty()
+            && (!budget_active || budget_bytes == 0 || extracted_meshes.extracted.is_empty())
+        {
+            return;
+        }
+
+        // Drop stale deferred entries whose asset was removed, modified, or
+        // re-extracted this frame.
+        if !self.deferred_new_meshes.is_empty()
+            && (!extracted_meshes.removed.is_empty()
+                || !extracted_meshes.modified.is_empty()
+                || !extracted_meshes.added.is_empty())
+        {
+            self.deferred_new_meshes.retain(|(id, _)| {
+                !extracted_meshes.removed.contains(id)
+                    && !extracted_meshes.modified.contains(id)
+                    && !extracted_meshes.added.contains(id)
+            });
+        }
+
+        // Behind a loading screen or when budgeting is disabled, drain backlog.
+        if !budget_active || budget_bytes == 0 {
+            for (id, mesh) in self.deferred_new_meshes.drain(..) {
+                extracted_meshes.added.insert(id);
+                extracted_meshes.extracted.push((id, mesh));
+            }
+            return;
+        }
+
+        let mut admitted_bytes: usize = 0;
+        let mut admitted_count: usize = 0;
+        let incoming = core::mem::take(&mut extracted_meshes.extracted);
+        let mut kept: Vec<(AssetId<Mesh>, Mesh)> = Vec::with_capacity(incoming.len());
+        let mut incoming_new: Vec<(AssetId<Mesh>, Mesh)> = Vec::new();
+
+        for (id, mesh) in incoming {
+            let is_immediate = Some(id) == fallback_id
+                || extracted_meshes.modified.contains(&id)
+                || mesh.get_vertex_buffer_size() == 0
+                || self.has_existing_allocation(id);
+            if is_immediate {
+                admitted_bytes = admitted_bytes.saturating_add(Self::mesh_upload_bytes(&mesh));
+                kept.push((id, mesh));
+            } else {
+                incoming_new.push((id, mesh));
+            }
+        }
+
+        // Fast path when there is no prior backlog and incoming new meshes fit.
+        if self.deferred_new_meshes.is_empty() {
+            let total_new_bytes: usize = incoming_new
+                .iter()
+                .map(|(_, m)| Self::mesh_upload_bytes(m))
+                .sum();
+            let under_bytes = admitted_bytes.saturating_add(total_new_bytes) <= budget_bytes;
+            let under_count = budget_count == 0 || incoming_new.len() <= budget_count;
+            if under_bytes && under_count {
+                kept.extend(incoming_new);
+                extracted_meshes.extracted = kept;
+                return;
+            }
+        }
+
+        // Admit FIFO from deferred backlog, always making forward progress.
+        while let Some((_, mesh)) = self.deferred_new_meshes.front() {
+            let bytes = Self::mesh_upload_bytes(mesh);
+            let over_bytes =
+                admitted_count > 0 && admitted_bytes.saturating_add(bytes) > budget_bytes;
+            let over_count = budget_count > 0 && admitted_count >= budget_count;
+            if over_bytes || over_count {
+                break;
+            }
+            let (id, mesh) = self.deferred_new_meshes.pop_front().unwrap();
+            admitted_bytes = admitted_bytes.saturating_add(bytes);
+            admitted_count += 1;
+            extracted_meshes.added.insert(id);
+            kept.push((id, mesh));
+        }
+
+        // Admit brand-new meshes from this frame if backlog is empty and budget remains.
+        for (id, mesh) in incoming_new {
+            let bytes = Self::mesh_upload_bytes(&mesh);
+            let can_admit = self.deferred_new_meshes.is_empty()
+                && (admitted_count == 0
+                    || (admitted_bytes.saturating_add(bytes) <= budget_bytes
+                        && (budget_count == 0 || admitted_count < budget_count)));
+            if can_admit {
+                admitted_bytes = admitted_bytes.saturating_add(bytes);
+                admitted_count += 1;
+                kept.push((id, mesh));
+            } else {
+                extracted_meshes.added.remove(&id);
+                self.deferred_new_meshes.push_back((id, mesh));
+            }
+        }
+
+        extracted_meshes.extracted = kept;
     }
 
     /// Processes newly-loaded meshes, allocating room in the slabs for their
@@ -1167,6 +1342,7 @@ mod tests {
             dense_cache: Vec::new(),
             dense_buffers: Vec::new(),
             vertex_pack_scratch: Vec::new(),
+            deferred_new_meshes: VecDeque::new(),
         }
     }
 
