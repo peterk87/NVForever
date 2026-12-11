@@ -350,7 +350,7 @@ pub fn update_distant_trees(
             if let std::collections::hash_map::Entry::Vacant(reading) = trees.reading.entry(g) {
                 if in_flight < READS_IN_FLIGHT {
                     let (lo, schema, index, refs) = (world.lo, world.schema, world.index, cell_refs(&world, g));
-                    reading.insert(nvf_assets::read_pool::read_pool().spawn(async move { trees_of(lo, schema, index, &refs) }));
+                    reading.insert(nvf_assets::read_pool::spawn_bulk(async move { trees_of(lo, schema, index, &refs) }));
                 }
             }
         }
