@@ -816,6 +816,8 @@ impl MaterialExtension for TerrainLayers {
                 }
                 if nvf_assets::authored::physical_pbr() {
                     fragment.shader_defs.push("NVF_PHYSICAL_PBR".into());
+                } else if nvf_assets::authored::fast_display_lighting() {
+                    fragment.shader_defs.push("NVF_NO_AMBIENT_SPEC".into());
                 }
             }
         }

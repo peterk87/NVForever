@@ -747,10 +747,13 @@ fn point_light(
 
     // Diffuse.
     // Comes after specular since its N⋅L is used in the lighting equation.
-    var derived_input = derive_lighting_input(N, V, L);
+    // NVForever (B3): skip derive_lighting_input + Fd_Burley when diffuse is disabled
+    // (bitwise identical: derived_input.NdotL is only multiplied by diffuse).
     var diffuse = vec3(0.0);
     if (enable_diffuse) {
+        var derived_input = derive_lighting_input(N, V, L);
         diffuse = diffuse_color * Fd_Burley(input, &derived_input);
+        diffuse *= derived_input.NdotL;
     }
 
     // See https://google.github.io/filament/Filament.md.html#mjx-eqn-pointLightLuminanceEquation
@@ -771,9 +774,9 @@ fn point_light(
     // Account for the Fresnel term from the clearcoat darkening the main layer.
     //
     // <https://google.github.io/filament/Filament.md.html#materialsystem/clearcoatmodel/integrationinthesurfaceresponse>
-    color_times_NdotL = (diffuse * derived_input.NdotL + specular_light * specular_derived_input.NdotL * inv_Fc) * inv_Fc + Frc * clearcoat_specular_derived_input.NdotL;
+    color_times_NdotL = (diffuse + specular_light * specular_derived_input.NdotL * inv_Fc) * inv_Fc + Frc * clearcoat_specular_derived_input.NdotL;
 @else   // STANDARD_MATERIAL_CLEARCOAT
-    color_times_NdotL = diffuse * derived_input.NdotL + specular_light * specular_derived_input.NdotL;
+    color_times_NdotL = diffuse + specular_light * specular_derived_input.NdotL;
 
     var texture_sample = 1f;
 

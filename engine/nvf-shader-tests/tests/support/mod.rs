@@ -45,43 +45,51 @@ pub struct Compiler {
     /// `pbr_functions` also takes the subsurface scattering hook (nvforever sss.rs), after the
     /// others but the reflection gate, as lights.rs makes it.
     sss: bool,
+    /// `pbr_functions` also takes the fast display/physical lighting dead-work skip pass
+    /// (`NVF_FAST_DISPLAY_LIGHTING`, default ON in production).
+    fast_lighting: bool,
 }
 
 impl Compiler {
     /// `remove_invariance` restores the unannotated producer in memory. This runs
     /// through WESL and Naga too; it is not a source-text assertion.
     pub fn new(remove_invariance: &[&str]) -> Self {
-        Self::build(remove_invariance, false, false, false, false)
+        Self::build(remove_invariance, false, false, false, false, true)
     }
 
     /// The production sources with the ambient occlusion's hook in `pbr_functions` as well,
     /// and nvf_assets' shaders (the NIF material) registered.
     pub fn with_ambient_occlusion_hook() -> Self {
-        Self::build(&[], true, false, false, false)
+        Self::build(&[], true, false, false, false, true)
     }
 
     /// As [`Self::with_ambient_occlusion_hook`], with the reflection gate after the hook.
     pub fn with_reflection_gate() -> Self {
-        Self::build(&[], true, true, false, false)
+        Self::build(&[], true, true, false, false, true)
+    }
+
+    /// As [`Self::with_reflection_gate`], with `NVF_FAST_DISPLAY_LIGHTING=0` (legacy loops).
+    pub fn with_legacy_lighting() -> Self {
+        Self::build(&[], true, true, false, false, false)
     }
 
     /// The production sources with the physical PBR patches (`Fd_OrenNayar`, full
     /// Cook-Torrance Fresnel, linear diffuse/ambient) and the ambient occlusion's hook for
     /// them (#3828's split part 2).
     pub fn with_physical_pbr() -> Self {
-        Self::build(&[], true, false, true, false)
+        Self::build(&[], true, false, true, false, true)
     }
 
     /// The physical PBR patches with the reflection pairing after them (Physical lighting in
     /// a run whose world camera gets the reflection cube, nvforever lights.rs `pairing`; #5367).
     pub fn with_physical_pbr_and_pairing() -> Self {
-        Self::build(&[], true, true, true, false)
+        Self::build(&[], true, true, true, false, true)
     }
 
     /// The production sources with the subsurface scattering hook (nvforever sss.rs), on
     /// the display-value or the physical light loop.
     pub fn with_sss(physical_pbr: bool) -> Self {
-        Self::build(&[], true, false, physical_pbr, true)
+        Self::build(&[], true, false, physical_pbr, true, true)
     }
 
     fn build(
@@ -90,6 +98,7 @@ impl Compiler {
         reflection_gate: bool,
         physical_pbr: bool,
         sss: bool,
+        fast_lighting: bool,
     ) -> Self {
         let mut compiler = Self {
             cache: ShaderCache::new((), |_, source, _| {
@@ -112,6 +121,7 @@ impl Compiler {
             reflection_gate,
             physical_pbr,
             sss,
+            fast_lighting,
         };
         let engine = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut packages = vec![
@@ -200,6 +210,10 @@ impl Compiler {
                     } else if self.reflection_gate {
                         source = production_reflection_gate::gate_patched(&source)
                             .expect("the reflection gate's anchors match the selected shader");
+                    }
+                    if self.fast_lighting {
+                        source = production_display_shader::fast_lighting_patched(&source, self.physical_pbr)
+                            .expect("the fast lighting skip pass anchors match the selected shader");
                     }
                 }
                 if remove.contains(&name.as_str()) {

@@ -40,6 +40,15 @@ pub fn enabled() -> bool {
     *RUN.get_or_init(|| true)
 }
 
+/// Whether lighting shaders skip zero-shadow/back-facing BRDF work, `Fd_Burley` when
+/// `diffuse_color == 0` in display mode, and double ambient-specular add/subtract in
+/// `terrain.wesl` and `nif_material.wesl` (`NVF_FAST_DISPLAY_LIGHTING`, default ON; set to
+/// `0` to restore the legacy shader path).
+pub fn fast_display_lighting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_FAST_DISPLAY_LIGHTING").map_or(true, |v| v.trim() != "0"))
+}
+
 /// An authored set found for a shape's diffuse, its maps loaded.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AuthoredSet {
