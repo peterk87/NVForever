@@ -56,6 +56,11 @@ pub struct AiConfig {
     /// Test aid: every Find package allows buying (`crate::errand`; the engine's
     /// `NVF_PLAY_TEST_FIND_BUYING`), as no shipped Find package has the flag. Off in play.
     pub find_buying: bool,
+    /// The path search time an update may spend before the actors still to come that
+    /// stand (no walk under way) wait for the next update, first in line then
+    /// ([`Ai::step`]); `None`: no limit (headless, tests). The engine's
+    /// `NVF_AI_PATH_BUDGET_MS` (local perf switch, round 4 A7).
+    pub path_budget: Option<std::time::Duration>,
 }
 
 /// An actor without a package walks back to where it was placed from at most this far,
@@ -218,8 +223,29 @@ pub fn drawn_walk_share(game: &Game, actor: FormId) -> f32 {
 
 impl Default for AiConfig {
     fn default() -> Self {
-        AiConfig { walk_speed: NPC_WALK, run_speed: NPC_RUN, arrive: 32.0, retry_hours: 1.0, params: PathParams::default(), keep_apart: true, chats_anywhere: false, find_buying: false }
+        AiConfig { walk_speed: NPC_WALK, run_speed: NPC_RUN, arrive: 32.0, retry_hours: 1.0, params: PathParams::default(), keep_apart: true, chats_anywhere: false, find_buying: false, path_budget: None }
     }
+}
+
+/// What the path budget ([`AiConfig::path_budget`]) did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct PathBudgetStats {
+    /// Actor updates put off to the next update.
+    pub put_off: u64,
+    /// Updates that put any off.
+    pub updates_over: u64,
+}
+
+/// The order an update with a path budget goes through `actors` (each with the seconds it
+/// is updated for): those of `waiting` still listed first, in the order they were put
+/// off, each with the time it is owed added to `dt`; then the others in `actors`' order.
+fn budget_order(actors: &[FormId], waiting: &[(FormId, f32)], dt: f32) -> Vec<(FormId, f32)> {
+    let listed: std::collections::BTreeSet<FormId> = actors.iter().copied().collect();
+    let mut first: Vec<(FormId, f32)> = waiting.iter().filter(|(a, _)| listed.contains(a)).map(|&(a, owed)| (a, owed + dt)).collect();
+    let mut seen: std::collections::BTreeSet<FormId> = std::collections::BTreeSet::new();
+    first.retain(|(a, _)| seen.insert(*a));
+    let rest = actors.iter().filter(|a| !seen.contains(a)).map(|&a| (a, dt));
+    first.into_iter().chain(rest).collect()
 }
 
 /// An actor's walking and running speeds, game units per second.
@@ -763,6 +789,11 @@ pub struct Ai {
     pub(crate) low: BTreeMap<FormId, Option<f32>>,
     /// Updates given to actors out of the high process, and changes of level.
     pub process_stats: crate::process::ProcessStats,
+    /// Actors whose update [`AiConfig::path_budget`] put off, with the seconds they are
+    /// owed: updated first at the next update.
+    path_waiting: Vec<(FormId, f32)>,
+    /// Updates put off by the path budget, and updates in which any was.
+    pub path_budget_stats: PathBudgetStats,
     /// Of the actors out of the high process, those in the original's Low level (cells
     /// neither loaded nor buffered): updated every [`crate::process::FAR_PROCESS_SECONDS`]
     /// instead of [`crate::process::LOW_PROCESS_SECONDS`] ([`crate::process`]).
@@ -997,7 +1028,7 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
 
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), path_waiting: Vec::new(), path_budget_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), lead_progress: BTreeMap::new(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1888,9 +1919,40 @@ impl Ai {
             game.walk_up_arrived(a);
         }
         let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
-        for actor in actors {
+        let budget = self.cfg.path_budget.filter(|_| !quiet);
+        let Some(budget) = budget else {
+            for actor in actors {
+                self.step_actor(game, nav, actor, dt, open, quiet);
+            }
+            return;
+        };
+        // A path budget: those put off last time first (with the time they are owed),
+        // then the rest in their usual order; once this update's searches took the
+        // budget, an actor that stands waits for the next update ([`Ai::may_wait`]).
+        // Nothing is put off before at least one actor has been updated.
+        let waiting = std::mem::take(&mut self.path_waiting);
+        let order = budget_order(&actors, &waiting, dt);
+        let start = fnv_nav::path::probe::search_nanos();
+        let limit = budget.as_nanos() as u64;
+        let (mut put_off, mut stepped) = (false, false);
+        for (actor, dt) in order {
+            if stepped && fnv_nav::path::probe::search_nanos().saturating_sub(start) >= limit && self.may_wait(actor) {
+                self.path_waiting.push((actor, dt));
+                self.path_budget_stats.put_off += 1;
+                put_off = true;
+                continue;
+            }
             self.step_actor(game, nav, actor, dt, open, quiet);
+            stepped = true;
         }
+        self.path_budget_stats.updates_over += u64::from(put_off);
+    }
+
+    /// Whether `actor` can wait an update for the path budget ([`AiConfig::path_budget`]):
+    /// it stands, with no walk, flight or door under way, so an update put off changes
+    /// only when it next decides something (its time is owed to it: [`budget_order`]).
+    fn may_wait(&self, actor: FormId) -> bool {
+        self.agents.get(&actor).is_some_and(|a| a.walker.follower.is_none() && a.walker.air.is_none() && !a.walker.moving && a.waiting_at.is_none())
     }
 
     /// One update of one actor (see [`Ai::step`]); the game is told what it does now
@@ -3998,6 +4060,25 @@ fn same_space(game: &Game, a: FormId, b: FormId) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn actors_put_off_by_the_path_budget_come_first_with_their_time_owed() {
+        use super::budget_order;
+        use fnv_sim::FormId;
+        let ids = |v: &[u32]| v.iter().map(|&i| FormId(i)).collect::<Vec<_>>();
+        let actors = ids(&[1, 2, 3, 4, 5]);
+        // Nobody waiting: the usual order, this update's time.
+        assert_eq!(budget_order(&actors, &[], 0.1), actors.iter().map(|&a| (a, 0.1)).collect::<Vec<_>>());
+        // 4 and 2 waited (in that order), 9 is gone: 4 and 2 first with the time owed
+        // added, then the others in order.
+        let waiting = [(FormId(4), 0.1), (FormId(9), 0.1), (FormId(2), 0.25)];
+        let order = budget_order(&actors, &waiting, 0.1);
+        let got: Vec<(u32, f32)> = order.iter().map(|&(a, dt)| (a.0, (dt * 100.0).round() / 100.0)).collect();
+        assert_eq!(got, vec![(4, 0.2), (2, 0.35), (1, 0.1), (3, 0.1), (5, 0.1)]);
+        // Each actor once, even if listed twice as waiting.
+        let twice = [(FormId(3), 0.1), (FormId(3), 0.1)];
+        assert_eq!(budget_order(&actors, &twice, 0.1).len(), 5);
+    }
+
     #[test]
     fn explosion_zones_that_still_give_rads_are_ways_to_avoid() {
         use fnv_game::radiation::RadZone;
