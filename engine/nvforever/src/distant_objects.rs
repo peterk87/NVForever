@@ -1542,7 +1542,7 @@ fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: G
             continue;
         }
         let (lo, schema, index, hide, vfs) = (world.lo, world.schema, world.index, hide.to_vec(), vfs.clone());
-        let task = nvf_assets::read_pool::read_pool().spawn(async move { list_cell(lo, schema, index, &refs, &hide, inner, |p| vfs.exists(p)) });
+        let task = nvf_assets::read_pool::spawn_bulk(async move { list_cell(lo, schema, index, &refs, &hide, inner, |p| vfs.exists(p)) });
         st.listing.insert(c, task);
     }
 }
@@ -1572,7 +1572,7 @@ pub fn candidates(cells: &[(i32, Option<bool>, Arc<CellList>)], tris_of: &HashMa
 fn start_fit(st: &mut DistantState, want: &[Grid], centre: Grid, blocks: &BlockContents) {
     let cells: FitCells = want.iter().filter_map(|c| Some((steps(*c, centre), blocks.segment(*c), st.listed.get(c)?.clone()))).collect();
     let (tris_of, reach) = (st.tris_of.clone(), st.reach);
-    let task = nvf_assets::read_pool::read_pool().spawn(async move { fit_budget(&candidates(&cells, &tris_of, centre), reach, SIZE_RATIO, FULL_TRIANGLE_BUDGET) });
+    let task = nvf_assets::read_pool::spawn_bulk(async move { fit_budget(&candidates(&cells, &tris_of, centre), reach, SIZE_RATIO, FULL_TRIANGLE_BUDGET) });
     st.fitting = Some((task, centre, reach));
 }
 
