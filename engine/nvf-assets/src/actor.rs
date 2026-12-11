@@ -244,8 +244,59 @@ pub struct ActorParts {
     /// ([`ActorCtx::textures_ready`]), by resolved path; and those whose read gave
     /// nothing (so an actor does not wait for them).
     texture_reads: HashMap<String, Task<TextureFiles>>,
+    /// The same textures decoded on a worker thread instead ([`actor_texture_warm`]):
+    /// whether the colour texture decoded, by resolved path.
+    texture_warms: HashMap<String, Task<bool>>,
     textures_unread: std::collections::HashSet<String>,
     pub failures: Vec<String>,
+}
+
+/// Whether the textures an actor's materials name beyond its parts' own (skin textures,
+/// texture swaps: [`ActorCtx::textures_ready_as`]) are decoded on a worker thread
+/// ([`crate::TextureWarmer`]) rather than only read there and decoded on the main thread
+/// when the actor is drawn (perf round 4, A3: about 2-4 ms of the frame an NPC with a
+/// texture swap was drawn in). `NVF_ACTOR_TEX_WARM=0`: read there, decoded here, as
+/// before; nvforever's read-ahead then lists no texture swaps either. Read once.
+pub fn actor_texture_warm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NVF_ACTOR_TEX_WARM").map_or(true, |v| v.trim() != "0");
+        if !on {
+            info!("NVF_ACTOR_TEX_WARM=0: actor skin textures are read ahead, decoded when drawn; texture swaps are not read ahead");
+        }
+        on
+    })
+}
+
+/// Whether a skeleton read on a worker thread is prepared there too, with work for it run
+/// right after in the same task ([`ActorCtx::fetch_skeleton_then`]: nvforever's clip set
+/// warm-up), rather than sent back to the main thread's budgeted queue to prepare and then
+/// out to the pool again (perf round 4, A4). `NVF_ACTOR_HOPS=0`: as before. Read once.
+pub fn actor_merged_hops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NVF_ACTOR_HOPS").map_or(true, |v| v.trim() != "0");
+        if !on {
+            info!("NVF_ACTOR_HOPS=0: actor skeletons are prepared on the main thread, clip sets warmed after");
+        }
+        on
+    })
+}
+
+/// Work run on the worker thread that read and prepared a skeleton, right after
+/// ([`ActorCtx::fetch_skeleton_then`]): the game's files, the skeleton's path, the skeleton.
+pub type AfterSkeleton = Box<dyn FnOnce(&GameData, &str, &PreparedSkeleton) + Send>;
+
+/// The role a texture an actor's material names is loaded in ([`ActorCtx::textures_ready_as`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureRole {
+    /// A base (colour) texture, with the normal map beside it that a skin shape takes
+    /// ([`skin_normal_map`]): a part's given texture, a race's skin.
+    ColourAndBeside,
+    /// A base (colour) texture only: a texture set's slot 0.
+    Colour,
+    /// A normal map: a texture set's slot 1.
+    Normal,
 }
 
 /// Whether animation `.kf` clip background reads run on Bevy's `IoTaskPool` instead
@@ -342,6 +393,8 @@ type TextureFiles = Vec<(String, Vec<u8>)>;
 struct Fetched {
     nif: Nif,
     textures: Vec<(String, Vec<u8>)>,
+    /// A skeleton prepared on the worker too ([`actor_merged_hops`]): `nif` is then empty.
+    skeleton: Option<Result<PreparedSkeleton, String>>,
 }
 
 /// A part prepared on a worker thread: the part (or why not), its meshes, materials and
@@ -369,7 +422,18 @@ fn fetch(data: &GameData, path: &str) -> Fetched {
             }
         }
     }
-    Fetched { nif, textures }
+    Fetched { nif, textures, skeleton: None }
+}
+
+/// [`fetch`] the skeleton at `path` and prepare it, then run `then` with it (on a worker
+/// thread). A skeleton that cannot be prepared does not run `then` (it is dropped).
+fn fetch_skeleton(data: &GameData, path: &str, then: Option<AfterSkeleton>) -> Fetched {
+    let f = fetch(data, path);
+    let skeleton = crate::guard::guarded(|| prepare_skeleton(f.nif));
+    if let (Ok(skel), Some(then)) = (&skeleton, then) {
+        then(data, path, skel);
+    }
+    Fetched { nif: Err(String::new()), textures: f.textures, skeleton: Some(skeleton) }
 }
 
 impl ActorParts {
@@ -419,7 +483,24 @@ impl ActorParts {
             for (t, bytes) in f.textures {
                 textures.offer(t, bytes, now);
             }
-            self.fetched.insert(path, (f.nif, now));
+            match f.skeleton {
+                // Prepared there: in the cache now, unless prepared here meanwhile.
+                Some(prepared) => {
+                    if !self.skeletons.contains_key(&path) {
+                        let s = match prepared {
+                            Ok(s) => Some(Arc::new(s)),
+                            Err(e) => {
+                                crate::guard::failed(&mut self.failures, "actor file", format!("{path}: {e}"));
+                                None
+                            }
+                        };
+                        self.skeletons.insert(path, s);
+                    }
+                }
+                None => {
+                    self.fetched.insert(path, (f.nif, now));
+                }
+            }
         }
         self.fetched.retain(|_, (_, at)| now - *at < FETCHED_KEEP_SECS);
         let mut read = Vec::new();
@@ -436,6 +517,21 @@ impl ActorParts {
             }
             for (t, bytes) in files {
                 textures.offer(t, bytes, now);
+            }
+        }
+        // Decoded on a worker thread: in the worker list, which the first load takes
+        // (`TextureCache::load_key`). One that did not decode is not waited for again.
+        let mut warmed = Vec::new();
+        self.texture_warms.retain(|path, task| match check_ready(task) {
+            Some(ok) => {
+                warmed.push((path.clone(), ok));
+                false
+            }
+            None => true,
+        });
+        for (path, ok) in warmed {
+            if !ok {
+                self.textures_unread.insert(path);
             }
         }
         // Harvest finished background KF clip prefetches into `self.clips` so subsequent
@@ -803,7 +899,7 @@ impl ActorCtx<'_, '_> {
             }
             let mut sink = self.models.deferred();
             let job = key.clone();
-            let task = crate::read_pool::read_pool().spawn(async move {
+            let task = crate::read_pool::spawn_urgent(async move {
                 let mut failures = Vec::new();
                 let nif = decode(sink.data(), &job);
                 let part = crate::guard::guarded(|| prepare_part_into(&mut sink, &job, nif, &mut failures));
@@ -815,12 +911,37 @@ impl ActorCtx<'_, '_> {
         if !(self.cache.skeletons.contains_key(&key) || self.cache.fetched.contains_key(&key)) {
             ready = false;
             if !self.cache.fetching.contains_key(&key) {
-                let (data, job) = ((*self.models.data).clone(), key.clone());
-                let task = crate::read_pool::read_pool().spawn(async move { fetch(&data, &job) });
-                self.cache.fetching.insert(key, task);
+                self.start_skeleton(key, None);
             }
         }
         ready
+    }
+
+    /// Read the skeleton at `key` (normalised) on a worker thread: prepared there too and
+    /// `then` run with it when [`actor_merged_hops`], else only read and parsed.
+    fn start_skeleton(&mut self, key: String, then: Option<AfterSkeleton>) {
+        let (data, job) = ((*self.models.data).clone(), key.clone());
+        let task = if actor_merged_hops() {
+            crate::read_pool::spawn_urgent(async move { fetch_skeleton(&data, &job, then) })
+        } else {
+            crate::read_pool::spawn_urgent(async move { fetch(&data, &job) })
+        };
+        self.cache.fetching.insert(key, task);
+    }
+
+    /// Start reading the skeleton at `path` on a worker thread, prepared there, and run
+    /// `then` there right after with it ([`actor_merged_hops`]): nvforever's read-ahead
+    /// warms the clip sets an actor of it needs in the same task, rather than waiting for
+    /// the skeleton to come back and be prepared here first (perf round 4, A4). `false`,
+    /// `then` dropped unrun: the merge is off, or the skeleton is read, prepared or being
+    /// read already.
+    pub fn fetch_skeleton_then(&mut self, path: &str, then: AfterSkeleton) -> bool {
+        let key = fnv_vfs::normalize(path);
+        if !actor_merged_hops() || self.cache.part_state(&key) != PartState::Unknown {
+            return false;
+        }
+        self.start_skeleton(key, Some(then));
+        true
     }
 
     /// Whether the textures at the NIF texture paths `paths` are loaded or read ahead, so
@@ -830,21 +951,55 @@ impl ActorCtx<'_, '_> {
     /// Reading a race's skin texture there cost an NPC 5-6 ms in the frame it was drawn
     /// [observed 2026-11-07, #1429, Sierra Madre lobby].
     pub fn textures_ready<'p>(&mut self, paths: impl IntoIterator<Item = &'p str>) -> bool {
+        self.textures_ready_as(paths.into_iter().map(|p| (p, TextureRole::ColourAndBeside)))
+    }
+
+    /// [`Self::textures_ready`] with each texture's role. With [`actor_texture_warm`] the
+    /// rest are decoded on a worker thread ([`crate::TextureWarmer`]) in the role a material
+    /// asks for them in (colour, normal), so the first material made with one only takes
+    /// the decoded image; otherwise only read there, as before (a colour-only or normal
+    /// texture then reads no normal map beside it).
+    pub fn textures_ready_as<'p>(&mut self, paths: impl IntoIterator<Item = (&'p str, TextureRole)>) -> bool {
+        let warm = actor_texture_warm();
+        let mut warmer: Option<crate::TextureWarmer> = None;
         let mut ready = true;
-        for raw in paths {
+        for (raw, role) in paths {
             let vfs = &self.models.data.vfs;
             let path = crate::texture::resolved_path(raw, |p| vfs.exists(p));
             if !vfs.exists(&path) || self.cache.textures_unread.contains(&path) || self.models.textures.has_or_ahead(&path) {
                 continue;
             }
             ready = false;
-            if self.cache.texture_reads.contains_key(&path) {
+            if self.cache.texture_reads.contains_key(&path) || self.cache.texture_warms.contains_key(&path) {
                 continue;
             }
-            let normal = fnv_vfs::normal_map_beside(&path).filter(|n| vfs.exists(n) && !self.models.textures.has_or_ahead(n));
-            let (data, job) = ((*self.models.data).clone(), path.clone());
-            let task = crate::read_pool::read_pool().spawn(async move { [Some(job), normal].into_iter().flatten().filter_map(|p| data.read(&p).map(|b| (p, b))).collect() });
-            self.cache.texture_reads.insert(path, task);
+            let beside = |p: &str| fnv_vfs::normal_map_beside(p).filter(|_| role == TextureRole::ColourAndBeside);
+            if !warm {
+                let normal = beside(&path).filter(|n| vfs.exists(n) && !self.models.textures.has_or_ahead(n));
+                let (data, job) = ((*self.models.data).clone(), path.clone());
+                let task = crate::read_pool::spawn_urgent(async move { [Some(job), normal].into_iter().flatten().filter_map(|p| data.read(&p).map(|b| (p, b))).collect() });
+                self.cache.texture_reads.insert(path, task);
+                continue;
+            }
+            // As the material asks: its texture path as named, the normal map beside it
+            // as `skin_normal_map` names it.
+            let normal = beside(raw).filter(|n| {
+                let resolved = crate::texture::resolved_path(n, |p| vfs.exists(p));
+                vfs.exists(&resolved) && !self.models.textures.has_or_ahead(&resolved)
+            });
+            let w = warmer.get_or_insert_with(|| self.models.texture_warmer()).clone();
+            let job = raw.to_string();
+            let task = crate::read_pool::spawn_urgent(async move {
+                let ok = match role {
+                    TextureRole::Normal => w.normal(&job),
+                    TextureRole::Colour | TextureRole::ColourAndBeside => w.colour(&job),
+                };
+                if let Some(n) = normal {
+                    w.normal(&n);
+                }
+                ok
+            });
+            self.cache.texture_warms.insert(path, task);
         }
         ready
     }

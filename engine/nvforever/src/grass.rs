@@ -484,7 +484,7 @@ impl GrassCtx<'_> {
         let seed = self.seed(world, &land, models);
         self.cache.build_ms += t0.elapsed().as_secs_f64() * 1000.0;
         let seed = seed?;
-        let task = nvf_assets::read_pool::read_pool().spawn(async move { seed.grow(&land, &surface, grid, water) });
+        let task = nvf_assets::read_pool::spawn_bulk(async move { seed.grow(&land, &surface, grid, water) });
         Some(GrassGrowth { task, grid })
     }
 

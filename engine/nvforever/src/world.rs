@@ -1351,7 +1351,7 @@ pub(crate) fn read_ahead_interior(world: &WorldData, ahead: &mut ReadAhead, id: 
         let (lo, schema, index, hide) = (world.lo, world.schema, world.index, hide.to_vec());
         let cell_water = cell.has_water().then_some(cell.water_type).flatten();
         let warmer = models.texture_warmer();
-        let task = nvf_assets::read_pool::read_pool().spawn(async move {
+        let task = nvf_assets::read_pool::spawn_bulk(async move {
             let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, None, loaded_models);
             if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                 waters.push(w);
@@ -1453,7 +1453,7 @@ fn read_ahead_cells_with(
             let cell_water = cell.has_water().then(|| cell.water_type.or(world.index.worldspaces.get(&world.world).and_then(|w| w.water))).flatten();
             let warmer = warmer.get_or_insert_with(|| models.texture_warmer()).clone();
             let cell_overrides = shared_overrides.clone();
-            let task = nvf_assets::read_pool::read_pool().spawn(async move {
+            let task = nvf_assets::read_pool::spawn_bulk(async move {
                 let (models, mut waters) = cell_plan(lo, schema, index, &refs, &hide, cell_overrides.as_deref(), filter);
                 if let Some(w) = cell_water.filter(|w| !waters.contains(w)) {
                     waters.push(w);
@@ -1513,7 +1513,7 @@ fn warm_cell_textures(warmer: nvf_assets::TextureWarmer, lo: &'static LoadOrder<
     if land.is_empty() && waters.is_empty() {
         return None;
     }
-    Some(nvf_assets::read_pool::read_pool().spawn(async move {
+    Some(nvf_assets::read_pool::spawn_bulk(async move {
         for (diffuse, normal) in &land {
             warmer.colour(diffuse);
             if let Some(n) = normal.as_deref() {
