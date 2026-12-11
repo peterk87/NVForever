@@ -435,7 +435,7 @@ pub fn update_terrain_lod(
                         .into_iter()
                         .map(|(e, q, draw)| {
                             let src = lod.cells[&e].source.clone();
-                            let task = nvf_assets::read_pool::read_pool().spawn(async move { build_quadrant(&src.land, &src.surface, &src.layers, q, draw, src.origin, src.tile) });
+                            let task = nvf_assets::read_pool::spawn_bulk(async move { build_quadrant(&src.land, &src.surface, &src.layers, q, draw, src.origin, src.tile) });
                             ((e, q, draw), task)
                         })
                         .collect();
