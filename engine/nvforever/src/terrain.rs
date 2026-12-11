@@ -242,13 +242,23 @@ impl TerrainCache {
 /// the other material caches do (texture_swap.rs `release_swapped`, emittance.rs
 /// `release_copies`). Without it every visited worldspace's landscape textures, and a ground
 /// pack's height maps, stayed for the session [design, #5135].
-fn release_terrain_materials(time: Option<Res<Time<Real>>>, cache: Option<ResMut<TerrainCache>>, mut since: Local<f32>) {
+fn release_terrain_materials(
+    time: Option<Res<Time<Real>>>,
+    cache: Option<ResMut<TerrainCache>>,
+    limits: Option<Res<nvf_assets::KeepLimits>>,
+    mut since: Local<f32>,
+) {
     let (Some(time), Some(mut cache)) = (time, cache) else { return };
     *since += time.delta_secs();
     if *since < nvf_assets::release::SWEEP_SECS {
         return;
     }
     *since = 0.0;
+    // Keep landscape materials resident while the big-memory cache tier is active and
+    // unpressed; pressure immediately drops `limits` to `PRESSED` (128) and resumes release.
+    if limits.is_some_and(|l| l.max > nvf_assets::release::KEEP_UNUSED_MAX) {
+        return;
+    }
     cache.release_unheld();
 }
 

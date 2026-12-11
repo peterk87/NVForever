@@ -99,6 +99,14 @@ pub const FULL_RAM_MB: u64 = 16 * 1024;
 /// GPU budget at which the caches keep their full limits [design: an 8 GB card; the tour's
 /// GPU allocations peak around 3-4 GB].
 pub const FULL_VRAM_MB: u64 = 8 * 1024;
+/// Machines with at least this much RAM and GPU budget keep unused models, textures, and
+/// landscape/LOD materials resident for much longer while unpressed (`BIG_LIMITS`), so
+/// revisiting areas avoids disk decode + GPU upload hitches (`NVF_BIG_MEMORY_CACHE=0`
+/// reverts to `KeepLimits::default()`). Pressure backstops (`GPU_PRESSURE` / `RAM_PRESSURE`)
+/// still drop immediately to `PRESSED` (30 s / 128) if either budget approaches full.
+pub const BIG_RAM_MB: u64 = 24 * 1024;
+pub const BIG_VRAM_MB: u64 = 8 * 1024;
+pub const BIG_LIMITS: KeepLimits = KeepLimits { secs: 3600.0, max: 16384 };
 /// A share of the GPU budget used: over `.0` presses the caches, under `.1` lets go [design].
 pub const GPU_PRESSURE: (f64, f64) = (0.85, 0.75);
 /// A share of the RAM in use by the whole machine: over `.0` (under 10 % free) presses the
@@ -296,6 +304,14 @@ pub struct MemoryBudget {
     shed_before: Option<(Shed, u64)>,
 }
 
+impl MemoryBudget {
+    /// True when the machine has generous RAM/VRAM (`BIG_LIMITS` active) and neither
+    /// memory budget is currently under pressure.
+    pub fn wide_cache_ready(&self) -> bool {
+        !self.pressed && self.base.max > nvf_assets::release::KEEP_UNUSED_MAX
+    }
+}
+
 pub struct MemoryBudgetPlugin;
 
 impl Plugin for MemoryBudgetPlugin {
@@ -347,6 +363,22 @@ pub fn limits_for(ram_mb: Option<u64>, vram_mb: Option<u64>) -> KeepLimits {
     let s = share(ram_mb, FULL_RAM_MB).min(share(vram_mb, FULL_VRAM_MB));
     let full = KeepLimits::default();
     KeepLimits { secs: (full.secs * s).round().max(MIN_LIMITS.secs), max: ((full.max as f64 * s).round() as usize).max(MIN_LIMITS.max) }
+}
+
+/// Whether the expanded high-RAM/high-VRAM asset cache tier is enabled (`NVF_BIG_MEMORY_CACHE=0`
+/// reverts to the 300 s / 2048 default).
+pub fn big_memory_cache_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_BIG_MEMORY_CACHE").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+/// Like [`limits_for`], upgrading to [`BIG_LIMITS`] on machines with >= [`BIG_RAM_MB`] RAM
+/// and >= [`BIG_VRAM_MB`] GPU budget when `big_cache` is enabled.
+pub fn limits_for_machine(ram_mb: Option<u64>, vram_mb: Option<u64>, big_cache: bool) -> KeepLimits {
+    if big_cache && ram_mb.is_some_and(|r| r >= BIG_RAM_MB) && vram_mb.is_some_and(|v| v >= BIG_VRAM_MB) {
+        return BIG_LIMITS;
+    }
+    limits_for(ram_mb, vram_mb)
 }
 
 /// Whether the caches are pressed now, from each budget's share used with its
@@ -662,7 +694,7 @@ fn read_budgets(mut commands: Commands, device: Option<Res<RenderDevice>>, adapt
         },
         Err(e) => format!("not read: {e}"),
     };
-    let base = limits_for(ram_mb, vram_mb);
+    let base = limits_for_machine(ram_mb, vram_mb, big_memory_cache_enabled());
     let ram_text = match (ram, ram_mb) {
         (Some((t, free)), Some(mb)) if mb < t => format!("RAM {mb} MB (test aid; the machine has {t} MB, {free} free)"),
         (Some((t, free)), _) => format!("RAM {t} MB ({free} free)"),
@@ -832,6 +864,9 @@ mod tests {
         assert_eq!(limits_for(Some(32 * 1024), Some(4 * 1024)), KeepLimits { secs: 150.0, max: 1024 }, "a 4 GB card: half");
         assert_eq!(limits_for(Some(8 * 1024), Some(2 * 1024)), KeepLimits { secs: 75.0, max: 512 }, "the smaller share");
         assert_eq!(limits_for(Some(1024), Some(256)), MIN_LIMITS, "never under the least");
+        assert_eq!(limits_for_machine(Some(32 * 1024), Some(9 * 1024), true), BIG_LIMITS, "32 GB RAM + >=8 GB VRAM uses big cache tier");
+        assert_eq!(limits_for_machine(Some(32 * 1024), Some(9 * 1024), false), full, "NVF_BIG_MEMORY_CACHE=0 keeps default");
+        assert_eq!(limits_for_machine(Some(16 * 1024), Some(12 * 1024), true), full, "16 GB RAM stays on default tier");
     }
 
     /// The Linux RAM read: `/proc/meminfo`'s two lines, kB as MB; another key that starts the
