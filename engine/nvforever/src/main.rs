@@ -266,6 +266,8 @@ mod shadow_thin;
 mod shafts;
 mod heat_haze;
 mod sun_heightfield;
+// `NVF_SYNC_LOG=<seconds>`: where a frame waits between the threads and the GPU.
+mod sync_log;
 mod bokeh;
 mod imagespace;
 mod imposters;
@@ -2575,6 +2577,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // --frame-cap asks for one (a measuring run only: the page's row decides otherwise).
     .add_plugins(frame_pace::FramePacePlugin(frame_pace))
     .add_plugins(anti_lag::AntiLagPlugin(args.latency_reduction))
+    .add_plugins(sync_log::SyncLogPlugin)
     // Defaults snapshots this command-line/default choice before apply_stored reads the INI.
     .add_plugins(frame_gen::FrameGenPlugin(args.frame_generation.unwrap_or_default()))
     .add_plugins(blit_warm::BlitWarmPlugin)
