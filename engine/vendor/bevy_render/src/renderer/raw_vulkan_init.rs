@@ -122,7 +122,7 @@ pub(crate) fn create_raw_vulkan_instance(
                     report(Ok(()));
                 }
                 // SAFETY: a wgpu-hal Vulkan instance made just now, owned by nothing else.
-                return unsafe { Instance::from_hal::<Vulkan>(raw_instance) };
+                return unsafe { instance_from_raw(raw_instance) };
             }
             Err(why) => {
                 bevy_log::warn!(
@@ -154,9 +154,58 @@ pub(crate) fn create_raw_vulkan_instance(
                 }
             })),
         )
-        .map(|raw_instance| Instance::from_hal::<Vulkan>(raw_instance))
+        .map(|raw_instance| instance_from_raw(raw_instance))
         .unwrap_or_else(|_| Instance::new(instance_descriptor))
     }
+}
+
+/// NVForever indirect validation (render-thread cost, engine/vendor/README.md): what
+/// `Instance::from_hal::<Vulkan>` does, except that wgpu-core's instance flags leave out
+/// `VALIDATION_INDIRECT_CALL` in release builds.
+///
+/// `Instance::from_hal` gives wgpu-core `InstanceFlags::default()` whatever the descriptor
+/// says [documented: wgpu-core 30.0.1 `instance.rs` `from_hal_instance`], and in a release
+/// build that default holds `VALIDATION_INDIRECT_CALL` [documented: wgpu-types 30.0.1
+/// `instance.rs` `from_build_config`], so the Vulkan device always validated indirect draws:
+/// each render pass with a non-count indirect draw (Bevy's sorted phases, the blended pass)
+/// got a new staging buffer, a validation compute pass and barriers before it, and every
+/// such draw a batcher entry while its encoder was finished [documented: wgpu-core 30.0.1
+/// `command/render.rs` `multi_draw_indirect`, `indirect_validation/draw.rs`]. This instance
+/// is Vulkan only (the DX12 reason for the flag does not apply), and upstream Bevy removes the
+/// flag in release builds on every backend but DX12. `WGPU_VALIDATION_INDIRECT_CALL=1` turns
+/// it back on; debug builds keep wgpu's debugging flags.
+///
+/// # Safety
+///
+/// As `Instance::from_hal`: `raw_instance` was made just now and nothing else owns it.
+unsafe fn instance_from_raw(raw_instance: wgpu::hal::vulkan::Instance) -> Instance {
+    // SAFETY: the caller's promise, as for `Instance::from_hal`.
+    let mut global =
+        unsafe { wgpu::wgc::global::Global::from_hal_instance::<Vulkan>("wgpu", raw_instance) };
+    let forced_on = wgpu::InstanceFlags::empty()
+        .with_env()
+        .contains(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    if !cfg!(debug_assertions) && !forced_on {
+        global
+            .instance
+            .flags
+            .remove(wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL);
+    }
+    // `Global` has a `Drop`, so its instance is swapped out for one with no backends (it
+    // initialises nothing) and handed to `Instance::from_core`, which wraps it in a new
+    // `Global` exactly as `from_hal` does [documented: wgpu 30.0.1 `backend/wgpu_core.rs`].
+    let empty = wgpu::wgc::instance::Instance::new(
+        "wgpu",
+        InstanceDescriptor {
+            backends: wgpu::Backends::empty(),
+            ..InstanceDescriptor::new_without_display_handle()
+        },
+        None,
+    );
+    let core_instance = core::mem::replace(&mut global.instance, empty);
+    drop(global);
+    // SAFETY: a wgpu-core instance holding only the hal instance above.
+    unsafe { Instance::from_core(core_instance) }
 }
 
 /// NVForever (2026-11-12, DLSS spike #2198): wgpu-hal 30.0.1's `Instance::init_with_callback`

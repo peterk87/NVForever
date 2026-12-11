@@ -1561,6 +1561,19 @@ reach the Vulkan layer (wgpu-hal) but not wgpu-core [documented: wgpu-core 30.0.
 `instance.rs` `from_hal_instance`]. The defaults are the same either way. Drop this change
 when a Bevy release makes the feature follow the backends.
 
+Indirect validation off on the Vulkan instance (render-thread cost, marked `NVForever indirect
+validation`, `src/renderer/raw_vulkan_init.rs` `instance_from_raw`): the raw Vulkan instance
+is handed to wgpu as upstream's `Instance::from_hal` does, but in a release build wgpu-core's
+flags leave out `VALIDATION_INDIRECT_CALL`, which `from_hal`'s default flags always held, so
+the Vulkan device validated every non-count indirect draw: a staging buffer made, a compute
+pass and barriers injected before each render pass with such draws (Bevy's sorted phases: the
+blended pass), and a batcher entry per draw while the encoder was finished [documented:
+wgpu-core 30.0.1 `command/render.rs` `multi_draw_indirect`, `indirect_validation/draw.rs`].
+Upstream Bevy removes the flag in release builds on every backend but DX12; this instance is
+Vulkan only. `WGPU_VALIDATION_INDIRECT_CALL=1` keeps the validation; debug builds keep wgpu's
+debugging flags. Binned multi-draws use `multi_draw_indexed_indirect_count`, which wgpu never
+validated, so they are unchanged.
+
 Window images for another thread (2026-11-08, frame generation's presenter,
 docs/design/frame-generation.md "Presentation and pacing", h9x000/NVForever#1). In
 `src/view/window/mod.rs`, each part marked by a comment starting `NVForever (2026-11-08)`:
