@@ -138,10 +138,10 @@ const COMPOSED_MIN_GAP_SECS: f64 = 60.0;
 /// [`COMPOSED_MIN_GAP_SECS`] [design].
 const COMPOSED_NEW_BATCH: u32 = 16;
 /// A driver cache bigger than this is neither written nor read: it keeps every pipeline it
-/// was ever given (each new build's or driver's shaders add to it [observed: 7.8 MB for one
-/// set, 23 MB after three]), so past this its file is removed and the next run starts a
-/// new one.
-const MAX_DRIVER_BYTES: usize = 128 << 20;
+/// was ever given (Mesa ANV on Intel Arc B580 already reaches ~97 MiB for a single Mojave
+/// manifest), so raised from 128 MiB to 512 MiB to prevent deleting and cold-recompiling the
+/// entire driver cache mid-playthrough.
+const MAX_DRIVER_BYTES: usize = 512 << 20;
 /// The driver cache file's trailer: this, then the body's hash (`source_hash`, 8 bytes
 /// little-endian).
 const TRAILER_MAGIC: &[u8; 8] = b"NVFPCH01";
@@ -674,12 +674,16 @@ const OVER_CAP: u64 = u64::MAX;
 /// [`MAX_DRIVER_BYTES`] the file is removed instead, so the next run starts a new cache
 /// (this one holds everything it was loaded with, so it would never fit again).
 fn save_driver(data: &[u8], file: &Path, saved: &AtomicU64, asked: u32) {
-    if data.len() > MAX_DRIVER_BYTES {
+    save_driver_capped(data, file, saved, asked, MAX_DRIVER_BYTES);
+}
+
+fn save_driver_capped(data: &[u8], file: &Path, saved: &AtomicU64, asked: u32, max_bytes: usize) {
+    if data.len() > max_bytes {
         if saved.swap(OVER_CAP, Relaxed) != OVER_CAP {
             match std::fs::remove_file(file) {
-                Ok(()) => info!("pipeline cache: {} bytes, more than {MAX_DRIVER_BYTES}: {} removed, the next run starts a new one", data.len(), file.display()),
+                Ok(()) => info!("pipeline cache: {} bytes, more than {max_bytes}: {} removed, the next run starts a new one", data.len(), file.display()),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn!("pipeline cache: {} bytes, more than {MAX_DRIVER_BYTES}; {} not removed: {e}", data.len(), file.display()),
+                Err(e) => warn!("pipeline cache: {} bytes, more than {max_bytes}; {} not removed: {e}", data.len(), file.display()),
             }
         }
         return;
@@ -856,7 +860,7 @@ mod tests {
         let saved = AtomicU64::new(0);
         save_driver(b"data", &file, &saved, 1);
         assert!(file.exists());
-        save_driver(&vec![0; MAX_DRIVER_BYTES + 1], &file, &saved, 2);
+        save_driver_capped(&vec![0; 1024 + 1], &file, &saved, 2, 1024);
         assert!(!file.exists(), "over the cap: removed, not left to be read and grow again");
         std::fs::remove_dir_all(&dir).unwrap();
     }

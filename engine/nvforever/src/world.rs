@@ -1777,11 +1777,11 @@ pub fn loading_gate(
     mut wait: ResMut<nvf_play::seamless::RenderWait>,
     mut last_busy: Local<u32>,
 ) {
-    // macOS: the render thread spreads pipeline creates over a loading screen's frames
-    // (vendored bevy_render `nvf_set_loading_screen`), so the screen keeps drawing.
-    if cfg!(target_os = "macos") {
-        bevy::render::render_resource::nvf_set_loading_screen(loading.starting() || loading.travelling());
-    }
+    // Inform the pipeline cache when a loading screen is up: macOS paces inline pipeline
+    // creates over the screen's frames (`nvf_screen_paced`, macOS-only), while Vulkan/DX12
+    // use this signal to feed the background manifest prewarm pool aggressively before
+    // gameplay starts.
+    bevy::render::render_resource::nvf_set_loading_screen(loading.starting() || loading.travelling());
     let now = nvf_play::seamless::RenderWait { frames: gate.frames(), pipelines: gate.busy_for_travel(), cells: streamer.cells_to_draw() };
     if *wait != now {
         *wait = now;
