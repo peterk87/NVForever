@@ -3293,6 +3293,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // `update-only` keeps only `Update` single-threaded (#2059 baseline) for A/B checks.
     // Measurements: docs/design/frame-rate-audit.md, section 9.
     app.add_plugins(SingleThreadedSchedulesPlugin(ScheduleExecutorMode::from_env()));
+    app.add_plugins(SkipCleanUiLayoutPlugin);
     if let Some(job) = benchmark {
         benchmark::install(&mut app, job, launched);
     }
@@ -3311,6 +3312,211 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // The log lines still queued (log_queue.rs): the writer threads end with the process.
     crash::flush_logs();
     exit
+}
+
+/// Gate `UiSystems::Layout`, `UiSystems::Stack`, and `UiSystems::PostLayout` on
+/// actual UI component/resource changes so Taffy layout, rounding, clipping, and stack
+/// walks are skipped on steady frames with unchanged UI trees.
+struct SkipCleanUiLayoutPlugin;
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct UiLayoutRemovals<'w, 's> {
+    node: RemovedComponents<'w, 's, bevy::ui::Node>,
+    children: RemovedComponents<'w, 's, Children>,
+    child_of: RemovedComponents<'w, 's, ChildOf>,
+    fixed: RemovedComponents<'w, 's, bevy::ui::FixedNode>,
+    layout_cfg: RemovedComponents<'w, 's, bevy::ui::LayoutConfig>,
+    outline: RemovedComponents<'w, 's, bevy::ui::Outline>,
+    scroll: RemovedComponents<'w, 's, bevy::ui::ScrollPosition>,
+    ignore_scroll: RemovedComponents<'w, 's, bevy::ui::IgnoreScroll>,
+}
+
+impl UiLayoutRemovals<'_, '_> {
+    fn drain_any(&mut self) -> bool {
+        let any = !self.node.is_empty()
+            | !self.children.is_empty()
+            | !self.child_of.is_empty()
+            | !self.fixed.is_empty()
+            | !self.layout_cfg.is_empty()
+            | !self.outline.is_empty()
+            | !self.scroll.is_empty()
+            | !self.ignore_scroll.is_empty();
+        self.node.clear();
+        self.children.clear();
+        self.child_of.clear();
+        self.fixed.clear();
+        self.layout_cfg.clear();
+        self.outline.clear();
+        self.scroll.clear();
+        self.ignore_scroll.clear();
+        any
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn ui_layout_dirty(
+    mut warm: Local<u8>,
+    rem_size: Res<bevy::text::RemSize>,
+    changed_a: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::ui::Node>,
+                Changed<bevy::text::EmSize>,
+                Changed<bevy::ui::ContentSize>,
+                Changed<bevy::ui::ComputedUiRenderTargetInfo>,
+                Changed<bevy::ui::UiTransform>,
+                Changed<bevy::ui::LayoutConfig>,
+                Changed<bevy::ui::Outline>,
+                Changed<bevy::ui::ScrollPosition>,
+                Changed<bevy::ui::IgnoreScroll>,
+            )>,
+        ),
+    >,
+    changed_b: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::text::ComputedTextBlock>,
+                Added<bevy::ui::FixedNode>,
+                Changed<Children>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    mut removals: UiLayoutRemovals,
+) -> bool {
+    let removed = removals.drain_any();
+    if *warm < 2 {
+        *warm += 1;
+        return true;
+    }
+    removed || rem_size.is_changed() || !changed_a.is_empty() || !changed_b.is_empty()
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct UiStackRemovals<'w, 's> {
+    node: RemovedComponents<'w, 's, bevy::ui::Node>,
+    children: RemovedComponents<'w, 's, Children>,
+    child_of: RemovedComponents<'w, 's, ChildOf>,
+    global_z: RemovedComponents<'w, 's, bevy::ui::GlobalZIndex>,
+    local_z: RemovedComponents<'w, 's, bevy::ui::ZIndex>,
+}
+
+impl UiStackRemovals<'_, '_> {
+    fn drain_any(&mut self) -> bool {
+        let any = !self.node.is_empty()
+            | !self.children.is_empty()
+            | !self.child_of.is_empty()
+            | !self.global_z.is_empty()
+            | !self.local_z.is_empty();
+        self.node.clear();
+        self.children.clear();
+        self.child_of.clear();
+        self.global_z.clear();
+        self.local_z.clear();
+        any
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn ui_stack_dirty(
+    mut warm: Local<u8>,
+    changed: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Added<bevy::ui::Node>,
+                Changed<Children>,
+                Changed<ChildOf>,
+                Changed<bevy::ui::GlobalZIndex>,
+                Changed<bevy::ui::ZIndex>,
+            )>,
+        ),
+    >,
+    mut removals: UiStackRemovals,
+) -> bool {
+    let removed = removals.drain_any();
+    if *warm < 2 {
+        *warm += 1;
+        return true;
+    }
+    removed || !changed.is_empty()
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct UiPostLayoutRemovals<'w, 's> {
+    node: RemovedComponents<'w, 's, bevy::ui::Node>,
+    children: RemovedComponents<'w, 's, Children>,
+    override_clip: RemovedComponents<'w, 's, bevy::ui::OverrideClip>,
+    fixed: RemovedComponents<'w, 's, bevy::ui::FixedNode>,
+}
+
+impl UiPostLayoutRemovals<'_, '_> {
+    fn drain_any(&mut self) -> bool {
+        let any = !self.node.is_empty()
+            | !self.children.is_empty()
+            | !self.override_clip.is_empty()
+            | !self.fixed.is_empty();
+        self.node.clear();
+        self.children.clear();
+        self.override_clip.clear();
+        self.fixed.clear();
+        any
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn ui_post_layout_dirty(
+    mut warm: Local<u8>,
+    changed: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::ui::Node>,
+                Changed<bevy::ui::ComputedNode>,
+                Changed<bevy::ui::UiGlobalTransform>,
+                Changed<bevy::ui::OverrideClip>,
+                Changed<bevy::ui::FixedNode>,
+                Changed<Children>,
+                Changed<ChildOf>,
+                Changed<bevy::ui::widget::ViewportNode>,
+                Changed<bevy::text::FontHinting>,
+            )>,
+        ),
+    >,
+    // Any write to the flags (set to recompute, or a retry while a font loads) marks
+    // them changed, so a changed flag stands in for the private `needs_recompute`.
+    text_flags: Query<(), Changed<bevy::ui::TextNodeFlags>>,
+    editable: Query<(), With<bevy::text::EditableText>>,
+    mut removals: UiPostLayoutRemovals,
+) -> bool {
+    let removed = removals.drain_any();
+    if *warm < 2 {
+        *warm += 1;
+        return true;
+    }
+    removed
+        || !changed.is_empty()
+        || !editable.is_empty()
+        || !text_flags.is_empty()
+}
+
+impl Plugin for SkipCleanUiLayoutPlugin {
+    fn build(&self, app: &mut App) {
+        app.configure_sets(
+            PostUpdate,
+            (
+                bevy::ui::UiSystems::Layout.run_if(ui_layout_dirty),
+                bevy::ui::UiSystems::Stack.run_if(ui_stack_dirty),
+                bevy::ui::UiSystems::PostLayout.run_if(ui_post_layout_dirty),
+            ),
+        );
+    }
 }
 
 /// Which schedules run on Bevy's `SingleThreadedExecutor` (#2059, #5237).

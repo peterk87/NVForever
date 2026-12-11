@@ -950,13 +950,22 @@ fn draw(
     let fade_left = tweaks.as_ref().is_some_and(|t| t.compass_fade_left);
     if !fade_left && !alpha_changed && !fresh && spawned.0.len() == view.0.len() && spawned.0.iter().zip(&view.0).all(|(a, b)| a.0 == b.0) {
         for (&(mark, entity, bar), &(_, x)) in spawned.0.iter().zip(&view.0) {
-            let left = mark_left(mark, x, image_of(mark).is_some());
+            // Quantize to 0.5 HUD units (~0.56 px at 1080p, below integer-pixel layout
+            // rounding) and guard writes so sub-pixel NPC motion does not dirty UI layout
+            // every frame.
+            let left = (mark_left(mark, x, image_of(mark).is_some()) * 2.0).round() * 0.5;
+            let want = u(left);
             if let Ok(mut node) = nodes.get_mut(entity) {
-                node.left = u(left);
+                if node.left != want {
+                    node.left = want;
+                }
             }
             if let Some((r, bar)) = bar {
+                let want_bar = u((rise_bar_at(left, r).0 * 2.0).round() * 0.5);
                 if let Ok(mut node) = nodes.get_mut(bar) {
-                    node.left = u(rise_bar_at(left, r).0);
+                    if node.left != want_bar {
+                        node.left = want_bar;
+                    }
                 }
             }
         }
