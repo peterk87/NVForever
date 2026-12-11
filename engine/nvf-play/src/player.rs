@@ -414,10 +414,15 @@ pub(crate) fn sync_sneak_bounding_box(
     if p.sneak_bounding_box_fix != enabled {
         p.sneak_bounding_box_fix = enabled;
     }
+    p.npc_combat_or_team.clear();
     if let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) {
         for (&id, body) in &mut p.npcs {
             let r = FormId(id);
-            body.sneak_crouch = enabled && rt.game.is_teammate(r) && rt.game.is_human_npc(r) && rt.game.sneaks(r);
+            let teammate = rt.game.is_teammate(r);
+            body.sneak_crouch = enabled && teammate && rt.game.is_human_npc(r) && rt.game.sneaks(r);
+            if teammate || rt.game.awareness.get(r).is_some_and(|a| a.state.in_combat()) {
+                p.npc_combat_or_team.insert(id);
+            }
         }
     } else if !enabled {
         for body in p.npcs.values_mut() {
@@ -1827,7 +1832,7 @@ fn step(
         for _ in 0..n {
             let _tick = info_span!("phys::tick").entered();
             let began = meter.now();
-            let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, body, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut jump_events);
+            let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, &p.npc_combat_or_team, &mut p.npc_plan_lod, body, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut jump_events);
             p.world.step();
             meter.tick(began, p.npcs.len(), listed);
         }
@@ -1869,7 +1874,7 @@ fn step(
             // Not falling: no fall, landing or fall damage while it flies.
             c.grounded = true;
             c.ground_gap = Some(0.0);
-            let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, None, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut jump_events);
+            let listed = step_npcs_alone(&mut p.world, &mut p.npcs, &p.actor_block_radii, &p.npc_combat_or_team, &mut p.npc_plan_lod, None, blocks.as_deref_mut(), falls.as_deref_mut(), &mut fell, &mut jump_events);
             p.world.step();
             meter.tick(began, p.npcs.len(), listed);
         }
@@ -2049,7 +2054,10 @@ fn step(
             // the player, which their pushes move in this step.
             let mut pushes: Vec<Push> = Vec::new();
             let mut stopped = false;
-            for (v, n) in walking.iter_mut().zip(p.npcs.values()) {
+            for (v, (&id, n)) in walking.iter_mut().zip(p.npcs.iter()) {
+                if npc_lod_skips_tick(&p.npc_plan_lod, id) {
+                    continue;
+                }
                 let asked = *v;
                 let radius = crate::blocking::walking_radius(n.ch.params.radius, p.actor_block_radii.get(&n.ch.id).copied());
                 *v = if b.carried.contains(&n.ch.id) {
@@ -2137,7 +2145,7 @@ fn step(
             }
         }
         drop(move_span);
-        move_npcs(&mut p.world, &mut p.npcs, walking, falls.as_deref_mut(), &mut fell, dt, &mut jump_events);
+        move_npcs(&mut p.world, &mut p.npcs, Some(c.feet), &p.npc_combat_or_team, &mut p.npc_plan_lod, walking, falls.as_deref_mut(), &mut fell, dt, &mut jump_events);
         {
             let _span = info_span!("phys::world_step").entered();
             p.world.step();
@@ -2169,12 +2177,88 @@ fn step(
     }
 }
 
+/// Distance thresholds (game units) for calm NPC physics stride (`NVF_NPC_PHYS_LOD`).
+const NPC_LOD_HALF_RATE_DIST: f32 = 1600.0;
+const NPC_LOD_THIRD_RATE_DIST: f32 = 3000.0;
+
+#[inline]
+fn npc_lod_skips_tick(lod: &std::collections::HashMap<u32, crate::phys::NpcPlanLod>, id: u32) -> bool {
+    lod.get(&id).is_some_and(|l| l.step + 1 < l.span)
+}
+
+/// Desired fixed-step stride (`1`, `2`, or `3`) for `npc` given `player_feet` and whether
+/// it is in combat or a player teammate. Near, airborne, swimming, jumping, landing, or
+/// fighting NPCs always run at full rate (`1`).
+fn npc_plan_stride(
+    b: &crate::phys::NpcBody,
+    player_feet: Option<[f32; 3]>,
+    in_combat_or_team: bool,
+    lod_enabled: bool,
+) -> u8 {
+    if !lod_enabled
+        || in_combat_or_team
+        || !b.ch.grounded
+        || b.ch.swimming
+        || b.jump
+        || b.ch.since_landing.is_some()
+    {
+        return 1;
+    }
+    let Some(pf) = player_feet else { return 1 };
+    let dx = b.ch.feet[0] - pf[0];
+    let dy = b.ch.feet[1] - pf[1];
+    let dz = b.ch.feet[2] - pf[2];
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if dist_sq < NPC_LOD_HALF_RATE_DIST * NPC_LOD_HALF_RATE_DIST {
+        1
+    } else if dist_sq < NPC_LOD_THIRD_RATE_DIST * NPC_LOD_THIRD_RATE_DIST {
+        2
+    } else {
+        3
+    }
+}
+
+/// Choose the stride window for NPC `id` on this fixed tick. Returns `None` when this tick
+/// is skipped (still inside the previously planned window), or `Some(span)` when `id`
+/// should plan ahead by `span * dt` on this tick.
+fn advance_npc_plan_lod(
+    lod: &mut std::collections::HashMap<u32, crate::phys::NpcPlanLod>,
+    id: u32,
+    desired: u8,
+) -> Option<u8> {
+    if let Some(entry) = lod.get_mut(&id) {
+        if entry.step + 1 < entry.span {
+            entry.step += 1;
+            return None;
+        }
+        if desired <= 1 {
+            lod.remove(&id);
+            return Some(1);
+        }
+        entry.span = desired;
+        entry.step = 0;
+        return Some(desired);
+    }
+    if desired <= 1 {
+        return Some(1);
+    }
+    // First throttled tick: stagger initial window length across `1..=desired` by actor id
+    // so distant NPCs spread evenly across ticks with zero initial stall.
+    let initial = 1 + (id % u32::from(desired)) as u8;
+    lod.insert(id, crate::phys::NpcPlanLod { span: initial, step: 0 });
+    Some(initial)
+}
+
 /// The actors another system walks, by the velocity it gave each: their moves planned at
 /// once on the compute pool (`PhysWorld::plan_move`, which only reads the world), then put
 /// into the world in turn, as each would have been alone.
+#[allow(clippy::too_many_arguments)]
 fn move_npcs(
     world: &mut fnv_phys::PhysWorld,
     npcs: &mut std::collections::BTreeMap<u32, crate::phys::NpcBody>,
+    player_feet: Option<[f32; 3]>,
+    npc_combat_or_team: &std::collections::HashSet<u32>,
+    npc_plan_lod: &mut std::collections::HashMap<u32, crate::phys::NpcPlanLod>,
     walking: Vec<[f32; 2]>,
     mut falls: Option<&mut crate::falls::Falls>,
     fell: &mut MessageWriter<crate::falls::Fell>,
@@ -2182,28 +2266,44 @@ fn move_npcs(
     jump_events: &mut jump_event::JumpEvents,
 ) {
     let plan_span = info_span!("phys::npc_plan").entered();
+    let lod_enabled = crate::phys::nvf_npc_phys_lod();
+    if !lod_enabled && !npc_plan_lod.is_empty() {
+        npc_plan_lod.clear();
+    } else if npc_plan_lod.len() > npcs.len() + 32 {
+        npc_plan_lod.retain(|id, _| npcs.contains_key(id));
+    }
+    let mut moving: Vec<(u32, &mut crate::phys::NpcBody, [f32; 2], f32)> = Vec::with_capacity(npcs.len());
+    for ((&id, b), v) in npcs.iter_mut().zip(walking) {
+        let desired = npc_plan_stride(b, player_feet, npc_combat_or_team.contains(&id), lod_enabled);
+        let Some(span) = advance_npc_plan_lod(npc_plan_lod, id, desired) else {
+            continue;
+        };
+        moving.push((id, b, v, dt * f32::from(span)));
+    }
+    if moving.is_empty() {
+        return;
+    }
     world.update_queries_for(fnv_phys::QueryConsumer::Npc);
     let reader = &*world;
-    let mut moving: Vec<(u32, &mut crate::phys::NpcBody, [f32; 2])> = npcs.iter_mut().zip(walking).map(|((&id, b), v)| (id, b, v)).collect();
-    let plan = |b: &mut crate::phys::NpcBody, v: [f32; 2]| {
+    let plan = |b: &mut crate::phys::NpcBody, v: [f32; 2], step_dt: f32| {
         b.prev_feet = b.ch.feet;
         let was_footing = crate::phys::step_lift::footing(&b.ch);
-        let (s, push) = reader.plan_move(&mut b.ch, CharacterInput { velocity: v, jump: std::mem::take(&mut b.jump), ..Default::default() });
+        let (s, push) = reader.plan_move_dt(&mut b.ch, CharacterInput { velocity: v, jump: std::mem::take(&mut b.jump), ..Default::default() }, step_dt);
         (was_footing, s, push)
     };
     let plans: Vec<_> = if moving.len() < PARALLEL_MOVES {
-        moving.iter_mut().map(|(_, b, v)| plan(b, *v)).collect()
+        moving.iter_mut().map(|(_, b, v, step_dt)| plan(b, *v, *step_dt)).collect()
     } else {
-        moving.par_chunk_map_mut(ComputeTaskPool::get(), MOVE_CHUNK, |_, chunk| chunk.iter_mut().map(|(_, b, v)| plan(b, *v)).collect::<Vec<_>>()).into_iter().flatten().collect()
+        moving.par_chunk_map_mut(ComputeTaskPool::get(), MOVE_CHUNK, |_, chunk| chunk.iter_mut().map(|(_, b, v, step_dt)| plan(b, *v, *step_dt)).collect::<Vec<_>>()).into_iter().flatten().collect()
     };
     drop(plan_span);
     let _apply = info_span!("phys::npc_apply").entered();
-    for ((id, b, _), (was_footing, s, push)) in moving.into_iter().zip(plans) {
+    for ((id, b, _, step_dt), (was_footing, s, push)) in moving.into_iter().zip(plans) {
         world.apply_move(&b.ch, push);
         jump_events.record(FormId(id), &s);
         let (f, from) = (b.ch.feet, b.prev_feet);
-        b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), was_footing && crate::phys::step_lift::footing(&b.ch), dt);
-        if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step(id, b.prev_feet[2], &s, dt)) {
+        b.lift.step(f[2] - from[2], (f[0] - from[0]).hypot(f[1] - from[1]), was_footing && crate::phys::step_lift::footing(&b.ch), step_dt);
+        if let Some((height, air_time)) = falls.as_deref_mut().and_then(|f| f.step(id, b.prev_feet[2], &s, step_dt)) {
             fell.write(crate::falls::Fell { actor: FormId(id), height, air_time, feet: s.feet });
         }
     }
@@ -2222,6 +2322,8 @@ fn step_npcs_alone(
     world: &mut fnv_phys::PhysWorld,
     npcs: &mut std::collections::BTreeMap<u32, crate::phys::NpcBody>,
     actor_block_radii: &std::collections::HashMap<u32, f32>,
+    npc_combat_or_team: &std::collections::HashSet<u32>,
+    npc_plan_lod: &mut std::collections::HashMap<u32, crate::phys::NpcPlanLod>,
     player: Option<([f32; 3], f32, f32)>,
     blocks: Option<&mut crate::blocking::ActorBlocks>,
     falls: Option<&mut crate::falls::Falls>,
@@ -2245,7 +2347,10 @@ fn step_npcs_alone(
         listed = Some(all.len());
         let mut pushes: Vec<Push> = Vec::new();
         let mut stopped = false;
-        for (v, n) in walking.iter_mut().zip(npcs.values()) {
+        for (v, (&id, n)) in walking.iter_mut().zip(npcs.iter()) {
+            if npc_lod_skips_tick(npc_plan_lod, id) {
+                continue;
+            }
             let asked = *v;
             let radius = crate::blocking::walking_radius(n.ch.params.radius, actor_block_radii.get(&n.ch.id).copied());
             *v = if b.carried.contains(&n.ch.id) {
@@ -2262,7 +2367,7 @@ fn step_npcs_alone(
         all.truncate(placed);
         b.list = all;
     }
-    move_npcs(world, npcs, walking, falls, fell, dt, jump_events);
+    move_npcs(world, npcs, player.map(|(f, ..)| f), npc_combat_or_team, npc_plan_lod, walking, falls, fell, dt, jump_events);
     listed
 }
 
@@ -3189,5 +3294,55 @@ mod tests {
         app.update();
         let net = app.world().resource::<Net>();
         assert_eq!((net.last_grounded, net.check_arrival), (None, true));
+    }
+
+    #[test]
+    fn npc_plan_lod_staggers_calm_far_npcs_and_keeps_near_or_fighting_full_rate() {
+        let mut phys = PhysState::default();
+        let make_npc = |phys: &mut PhysState, id: u32, x: f32| {
+            let ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), [x, 0.0, 0.0]);
+            let mut ch = ch;
+            ch.grounded = true;
+            crate::phys::NpcBody {
+                prev_feet: ch.feet,
+                standing_height: ch.params.height,
+                ch,
+                velocity: [100.0, 0.0],
+                jump: false,
+                sink: 0.0,
+                lift: Default::default(),
+                sneak_crouch: false,
+            }
+        };
+        let near = make_npc(&mut phys, 10, 500.0);
+        let mid = make_npc(&mut phys, 11, 2000.0);
+        let far = make_npc(&mut phys, 12, 3500.0);
+        let player = Some([0.0, 0.0, 0.0]);
+
+        assert_eq!(npc_plan_stride(&near, player, false, true), 1);
+        assert_eq!(npc_plan_stride(&mid, player, false, true), 2);
+        assert_eq!(npc_plan_stride(&far, player, false, true), 3);
+        // Combat, teammate, or LOD disabled always forces full rate.
+        assert_eq!(npc_plan_stride(&far, player, true, true), 1);
+        assert_eq!(npc_plan_stride(&far, player, false, false), 1);
+
+        // Staggering 6 far NPCs over 9 ticks runs each 1/3 of ticks and evenly spreads load.
+        let mut lod = std::collections::HashMap::new();
+        let mut per_tick = [0usize; 9];
+        let mut per_npc_dt = [0usize; 6];
+        for tick in 0..9 {
+            for idx in 0..6u32 {
+                if let Some(span) = advance_npc_plan_lod(&mut lod, 100 + idx, 3) {
+                    per_tick[tick] += 1;
+                    per_npc_dt[idx as usize] += usize::from(span);
+                }
+            }
+        }
+        // After tick 0 (initial phase setup), every tick runs exactly 2 of the 6 NPCs.
+        assert_eq!(&per_tick[1..], &[2, 2, 2, 2, 2, 2, 2, 2]);
+        // Every NPC's planned total time covers 9..=11 ticks (within one stride window).
+        for total in per_npc_dt {
+            assert!((9..=11).contains(&total), "total={total}");
+        }
     }
 }
