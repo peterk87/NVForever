@@ -6,10 +6,8 @@
 // the clear colour showed through whatever lay behind it (docs/spec-notes/nif.md §6
 // "Alpha", "Vertex alpha and the test").
 
-import bevy_pbr::{
-    prepass::io::VertexOutput,
-    render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard,
-};
+import bevy_pbr::prepass::io::VertexOutput;
+@if(MAY_DISCARD) import bevy_pbr::render::pbr_prepass_functions::prepass_sample_color_and_alpha_discard;
 @if(VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(FIRST_PERSON_DEPTH) import nvf_assets::first_person_depth::squeeze;
 @if(MOTION_VECTOR_PREPASS) import bevy_pbr::render::pbr_prepass_functions::calculate_motion_vector;
