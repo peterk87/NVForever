@@ -854,6 +854,8 @@ pub struct Ai {
     /// Restrained actors, whose package begins again once they are released
     /// ([`Ai::begin_in_place`]).
     restrained: std::collections::BTreeSet<FormId>,
+    /// Reusable scratch storage for [`Ai::keep_apart`] spatial separation.
+    pub(crate) apart_scratch: crate::apart::SeparateScratch,
     /// Actors the player woke and who stay up (`Game::woken`).
     woken: std::collections::BTreeSet<FormId>,
     /// The columns of followers: for each one followed, its followers in their order

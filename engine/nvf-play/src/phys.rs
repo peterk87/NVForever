@@ -93,6 +93,11 @@ pub struct PhysState {
     /// Characters of actors another system walks (`nvforever`'s residents), by
     /// reference: each is moved by its velocity at every fixed step, with the player.
     pub npcs: BTreeMap<u32, NpcBody>,
+    /// Actors in combat or player teammates (always stepped at full physics rate by
+    /// `player::move_npcs`, synced from `Game` each frame in `sync_sneak_bounding_box`).
+    pub(crate) npc_combat_or_team: HashSet<u32>,
+    /// Distance-throttled physics step windows for calm distant NPCs (`NVF_NPC_PHYS_LOD`).
+    pub(crate) npc_plan_lod: HashMap<u32, NpcPlanLod>,
     /// The worldspace whose exterior cells and persistent references load outdoors
     /// (FormID; set with [`PhysState::set_world`]).
     pub worldspace: u32,
@@ -257,6 +262,29 @@ impl Default for PhysState {
     }
 }
 
+/// Local perf switch: run `phys::npc_plan` at a lower rate by distance for calm NPCs.
+/// Default ON; `NVF_NPC_PHYS_LOD=0` steps every NPC on every fixed tick.
+pub(crate) fn nvf_npc_phys_lod() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_NPC_PHYS_LOD")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
+/// Multi-tick stride window for a calm distant NPC (`NVF_NPC_PHYS_LOD`).
+/// When `span > 1`, `ch.feet` was planned ahead over `span * dt` from `prev_feet` on
+/// `step == 0`, and subsequent ticks (`1..span`) skip Rapier sweeps while `npc_drawn_feet`
+/// smoothly interpolates across the whole window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NpcPlanLod {
+    pub(crate) span: u8,
+    pub(crate) step: u8,
+}
+
 impl PhysState {
     /// A state around physics world `world`: nothing loaded, no worldspace set.
     fn with_world(world: PhysWorld) -> PhysState {
@@ -267,6 +295,8 @@ impl PhysState {
             stepper: Stepper::default(),
             player: None,
             npcs: BTreeMap::new(),
+            npc_combat_or_team: HashSet::new(),
+            npc_plan_lod: HashMap::new(),
             worldspace: 0,
             space: Space::Exterior,
             cells: BTreeMap::new(),
@@ -960,9 +990,17 @@ impl PhysState {
     /// body), so a walk is as smooth on screen as the frame rate allows. `None` when the
     /// actor has no character.
     /// The body is drawn [`drawn_sink`] below the character's feet.
+    pub(crate) fn npc_draw_alpha(&self, id: u32) -> f32 {
+        let a = self.draw_alpha();
+        match self.npc_plan_lod.get(&id) {
+            Some(lod) if lod.span > 1 => ((f32::from(lod.step) + a) / f32::from(lod.span)).clamp(0.0, 1.0),
+            _ => a,
+        }
+    }
+
     pub fn npc_drawn_feet(&self, id: u32) -> Option<[f32; 3]> {
         let b = self.npcs.get(&id)?;
-        let a = self.draw_alpha();
+        let a = self.npc_draw_alpha(id);
         Some(std::array::from_fn(|i| b.prev_feet[i] + (b.ch.feet[i] - b.prev_feet[i]) * a - if i == 2 { b.sink - b.lift.at(a) } else { 0.0 }))
     }
 
@@ -1044,10 +1082,10 @@ impl PhysState {
     /// a step or a bump ([`step_lift::StepLift`]; the player is `FormId::PLAYER_REF`); 0
     /// for an actor without a character.
     pub fn drawn_lift_of(&self, id: u32) -> f32 {
-        let a = self.draw_alpha();
         if id == fnv_sim::FormId::PLAYER_REF.0 {
-            if self.player.is_some() { self.player_lift.at(a) } else { 0.0 }
+            if self.player.is_some() { self.player_lift.at(self.draw_alpha()) } else { 0.0 }
         } else {
+            let a = self.npc_draw_alpha(id);
             self.npcs.get(&id).map_or(0.0, |b| b.lift.at(a))
         }
     }
@@ -1056,10 +1094,10 @@ impl PhysState {
     /// the feet put there ([`step_lift::StepLift::ground_at`]): the view leaves it out, as
     /// it leaves out the drawn sink.
     pub fn drawn_ground_lift_of(&self, id: u32) -> f32 {
-        let a = self.draw_alpha();
         if id == fnv_sim::FormId::PLAYER_REF.0 {
-            if self.player.is_some() { self.player_lift.ground_at(a) } else { 0.0 }
+            if self.player.is_some() { self.player_lift.ground_at(self.draw_alpha()) } else { 0.0 }
         } else {
+            let a = self.npc_draw_alpha(id);
             self.npcs.get(&id).map_or(0.0, |b| b.lift.ground_at(a))
         }
     }
@@ -2060,6 +2098,7 @@ impl PhysState {
     /// sliding there. False when it has no character.
     pub fn place_npc(&mut self, id: u32, feet: [f32; 3]) -> bool {
         let Some(mut b) = self.npcs.remove(&id) else { return false };
+        self.npc_plan_lod.remove(&id);
         self.world.place_character(&mut b.ch, feet);
         b.prev_feet = feet;
         b.velocity = [0.0, 0.0];
@@ -2088,6 +2127,7 @@ impl PhysState {
     }
 
     pub fn remove_npc(&mut self, id: u32) {
+        self.npc_plan_lod.remove(&id);
         if let Some(b) = self.npcs.remove(&id) {
             self.left.insert(id, (b.ch.feet, b.sink));
             self.world.remove_character(b.ch);

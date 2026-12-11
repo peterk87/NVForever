@@ -858,23 +858,40 @@ impl PhysWorld {
     /// about 300 ms of CPU a second moving the characters one by one, CPU profile
     /// 2026-10-23].
     pub fn plan_move(&self, c: &mut Character, input: CharacterInput) -> (CharacterStep, Push) {
-        if let Some(held) = self.held_move(c, &input) {
+        self.plan_move_dt(c, input, self.params.dt)
+    }
+
+    /// Like [`Self::plan_move`], advancing the character over an explicit step length `dt`
+    /// seconds (used by distance-throttled calm NPC stepping, `NVF_NPC_PHYS_LOD`).
+    pub fn plan_move_dt(&self, c: &mut Character, input: CharacterInput, dt: f32) -> (CharacterStep, Push) {
+        if let Some(held) = self.held_move_dt(c, &input, dt) {
             return held;
         }
         CONTACT_SCRATCH.with_borrow_mut(|scratch| {
-            self.plan_sweeps(c, input, scratch, #[cfg(test)] false)
+            self.plan_sweeps_dt(c, input, dt, scratch, #[cfg(test)] false)
         })
     }
 
+    #[cfg(test)]
     fn plan_sweeps(
         &self,
         c: &mut Character,
         input: CharacterInput,
         scratch: &mut ContactScratch,
+        fresh_views: bool,
+    ) -> (CharacterStep, Push) {
+        self.plan_sweeps_dt(c, input, self.params.dt, scratch, fresh_views)
+    }
+
+    fn plan_sweeps_dt(
+        &self,
+        c: &mut Character,
+        input: CharacterInput,
+        dt: f32,
+        scratch: &mut ContactScratch,
         #[cfg(test)] fresh_views: bool,
     ) -> (CharacterStep, Push) {
         let start_feet = c.feet;
-        let dt = self.params.dt;
         let g = self.params.gravity;
         let surface = self.water_surface_for(c.feet);
         let mut jump_started = false;
@@ -1423,7 +1440,10 @@ impl PhysWorld {
     /// when this step is a full move ([`STUCK_RETRY_SECS`] after the hold, a jump, moved
     /// elsewhere, or a changed movement direction for `hold_when_stuck_same_input`).
     fn held_move(&self, c: &mut Character, input: &CharacterInput) -> Option<(CharacterStep, Push)> {
-        let dt = self.params.dt;
+        self.held_move_dt(c, input, self.params.dt)
+    }
+
+    fn held_move_dt(&self, c: &mut Character, input: &CharacterInput, dt: f32) -> Option<(CharacterStep, Push)> {
         let held = c.held.as_mut()?;
         held.secs += dt;
         let active = if held.idle_static {
