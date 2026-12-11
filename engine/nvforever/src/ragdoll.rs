@@ -642,6 +642,14 @@ fn start(
         let Some(root) = global(rig.nodes[0]) else { continue };
         let scale = root.affine().matrix3.x_axis.length();
         let stored = ragdolls.rest.get(&rig.reference).filter(|s| s.len() == c.bones.len());
+        // NVFIM patch: an actor already dead when drawn (killed before a load, or before
+        // its cell was last shown) gets its death pose at its end (`deaths.rs`, `Dying` at
+        // `END`), sampled by `locomotion::drive` only on the next frame. Built now, its
+        // ragdoll took the standing pose it was drawn in and the corpse stood (or knelt)
+        // back up, as if respawned: wait for the death pose to be on the bones.
+        if stored.is_none() && dying.as_deref().is_some_and(|d| d.clip.is_some() && d.t >= crate::deaths::END) {
+            continue;
+        }
         let nodes: Option<Vec<Iso>> = match stored {
             Some(s) => s.iter().copied().collect(),
             None => c.bones.iter().map(|&b| global(rig.nodes[b]).map(|g| game_iso(&g.affine()))).collect(),

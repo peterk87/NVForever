@@ -151,7 +151,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let have = g.world.inventory_mut(from).map(|inv| inv.count(item)).unwrap_or(0);
             let q = num(args, 2, 0.0) as i32;
             let n = if q <= 0 { have } else { q.min(have) };
-            if n > 0 {
+            // NVFIM patch: the units move with their condition and mods (the same units
+            // removal takes), not as new whole ones.
+            if n > 0 && g.world.transfer(from, to, item, n).is_err() {
                 let moved = g.world.remove_item(from, item, n).unwrap_or(0);
                 if moved > 0 {
                     let _ = g.world.add_item(to, item, moved);
@@ -170,8 +172,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         }
         // [documented: GetWeaponRefModFlags; GetEquippedWeaponModFlags] a weapon's mods:
         // 1, 2, 4 for mods 1–3.
-        "getweaponrefmodflags" => match subject.and_then(|r| g.temp_item(r)) {
-            Some((c, it)) => XVal::Num(f64::from(g.world.inventory_mut(c).map(|inv| inv.groups().find(|(i, _, _)| *i == it).map_or(0, |(_, e, _)| e.mods)).unwrap_or(0))),
+        // NVFIM patch: the reference's own group of units.
+        "getweaponrefmodflags" => match subject.filter(|&r| g.temp_item(r).is_some()) {
+            Some(r) => XVal::Num(f64::from(g.temp_group(r).map_or(0, |e| e.mods))),
             None => XVal::Num(0.0),
         },
         "getequippedweaponmodflags" => {

@@ -1782,6 +1782,11 @@ pub struct Game<'a> {
     /// and item for each. Handles expire at the next frame [observed: probe
     /// loops/02, valid after the loop, invalid a frame later].
     temp_refs: Vec<(FormId, (FormId, FormId))>,
+    /// NVFIM patch: which units each temporary reference stands for, by index with
+    /// [`Game::temp_refs`]: [`fnv_sim::Pick::ANY`] for the whole stack (every reference made
+    /// by [`Game::temp_ref`]), else one condition and set of mods (GetInvRefsForItem gives
+    /// one reference per such group, as the original gives one per extra data list).
+    pub(crate) temp_ref_picks: Vec<fnv_sim::Pick>,
     /// Form lists as ListAddForm and the ListRemove… functions left them, for the
     /// session only [documented: ListAddForm, its changes are not saved]: a load keeps
     /// them ([`Game::take_session`]), as the original keeps the edited form in memory
@@ -3543,6 +3548,7 @@ impl<'a> Game<'a> {
             jip: Default::default(),
             debug_plugins: BTreeSet::new(),
             temp_refs: Vec::new(),
+            temp_ref_picks: Vec::new(),
             list_edits: std::collections::HashMap::new(),
             delayed: Vec::new(),
             ref_walk: Vec::new(),
@@ -5766,7 +5772,14 @@ impl<'a> Game<'a> {
     /// [`CAMERA_OVERLAY_BASE`]) so temporary inventory references can never collide with
     /// reserved audio-only BulletSnap `SOUN` IDs or camera overlay references.
     pub(crate) fn temp_ref(&mut self, container: FormId, item: FormId) -> FormId {
-        if let Some(&(id, _)) = self.temp_refs.iter().find(|(_, pair)| *pair == (container, item)) {
+        self.temp_ref_at(container, item, fnv_sim::Pick::ANY)
+    }
+
+    /// NVFIM patch: [`Game::temp_ref`] for only the units `pick` names (one condition and
+    /// set of mods), so scripts can read and move each group of a stack on its own.
+    pub(crate) fn temp_ref_at(&mut self, container: FormId, item: FormId, pick: fnv_sim::Pick) -> FormId {
+        let same = |p: &fnv_sim::Pick| p.condition.map(f32::to_bits) == pick.condition.map(f32::to_bits) && p.mods == pick.mods;
+        if let Some((_, &(id, _))) = self.temp_refs.iter().enumerate().find(|&(i, (_, pair))| *pair == (container, item) && same(&self.temp_pick_at(i))) {
             return id;
         }
         let start = self.temp_refs.last().map_or(TEMP_REF_BASE, |(id, _)| id.0 + 1);
@@ -5775,7 +5788,9 @@ impl<'a> Game<'a> {
             .find(|&id| !self.inventory_handle_id_is_occupied(id))
             .expect("temporary inventory references exhausted");
         self.clear_reference_flag_overrides(id);
+        self.temp_ref_picks.resize(self.temp_refs.len(), fnv_sim::Pick::ANY);
         self.temp_refs.push((id, (container, item)));
+        self.temp_ref_picks.push(pick);
         id
     }
 
@@ -5785,6 +5800,7 @@ impl<'a> Game<'a> {
             self.clear_reference_flag_overrides(self.temp_refs[index].0);
         }
         self.temp_refs.clear();
+        self.temp_ref_picks.clear();
     }
 
     fn inventory_handle_id_is_occupied(&self, id: FormId) -> bool {
@@ -5797,6 +5813,32 @@ impl<'a> Game<'a> {
         (TEMP_REF_BASE..BULLET_SNAP_SOUND_BASE).contains(&id.0)
             && self.temp_item(id).is_none()
             && !self.inventory_handle_id_is_occupied(id)
+    }
+
+    /// NVFIM patch: the extra data of the first group of a temporary reference's units
+    /// (the stack's first group for a whole-stack reference, as before).
+    pub(crate) fn temp_group(&mut self, r: FormId) -> Option<fnv_sim::inventory::Extra> {
+        let (c, item) = self.temp_item(r)?;
+        let pick = self.temp_pick(r);
+        let any = pick == fnv_sim::Pick::ANY;
+        let inv = self.world.inventory_mut(c).ok()?;
+        inv.groups().find(|(i, e, _)| *i == item && (any || e.picked(pick))).map(|(_, e, _)| e)
+    }
+
+    fn temp_pick_at(&self, i: usize) -> fnv_sim::Pick {
+        self.temp_ref_picks.get(i).copied().unwrap_or(fnv_sim::Pick::ANY)
+    }
+
+    /// NVFIM patch: the units a live temporary inventory reference stands for
+    /// ([`fnv_sim::Pick::ANY`]: the whole stack).
+    pub fn temp_pick(&self, r: FormId) -> fnv_sim::Pick {
+        if !(TEMP_REF_BASE..BULLET_SNAP_SOUND_BASE).contains(&r.0) {
+            return fnv_sim::Pick::ANY;
+        }
+        match self.temp_refs.binary_search_by_key(&r, |&(id, _)| id) {
+            Ok(i) => self.temp_pick_at(i),
+            Err(_) => fnv_sim::Pick::ANY,
+        }
     }
 
     /// The container and item of a live temporary inventory reference.

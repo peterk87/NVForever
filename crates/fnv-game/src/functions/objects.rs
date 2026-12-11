@@ -186,8 +186,15 @@ pub fn drop(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if n <= 0 {
         return none();
     }
-    g.itr_before_weapon_stack_drop(actor, item, n, fnv_sim::inventory::Pick::ANY);
-    let made = g.world.drop_item(actor, item, n).map_err(|e| e.to_string())?;
+    drop_units(g, actor, item, n, fnv_sim::Pick::ANY)?;
+    none()
+}
+
+/// NVFIM patch: [`drop`]'s rule for the units `pick` names (DropMeAlt on one group's
+/// inventory reference): they fall at the actor's feet keeping their condition and mods.
+pub fn drop_units(g: &mut Game, actor: FormId, item: FormId, n: i32, pick: fnv_sim::Pick) -> Result<(), String> {
+    g.itr_before_weapon_stack_drop(actor, item, n, pick);
+    let made = g.world.drop_item_at(actor, item, n, pick).map_err(|e| e.to_string())?;
     g.emit(EventKind::ItemRemoved { from: actor, item, count: n, silent: false });
     for r in made {
         note_created(g, r);
@@ -195,7 +202,7 @@ pub fn drop(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         // nvse-events, (player, the stimpak's reference)].
         g.dispatch_event("OnDrop", vec![fnv_script::vm::XVal::Ref(actor.0), fnv_script::vm::XVal::Ref(r.0)], Some(actor));
     }
-    none()
+    Ok(())
 }
 
 // ---- ownership -------------------------------------------------------------------
