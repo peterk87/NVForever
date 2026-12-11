@@ -1976,7 +1976,7 @@ impl Residents {
         let mut all = false;
         let mut core = Core {
             // Test aid: conversations between NPCs anywhere in the loaded area.
-            ai: Ai::new(AiConfig { walk_speed, chats_anywhere: std::env::var("NVF_PLAY_TEST_CHATS_ANYWHERE").is_ok_and(|v| v == "1"), find_buying: std::env::var("NVF_PLAY_TEST_FIND_BUYING").is_ok_and(|v| v == "1"), ..AiConfig::default() }),
+            ai: Ai::new(AiConfig { walk_speed, chats_anywhere: std::env::var("NVF_PLAY_TEST_CHATS_ANYWHERE").is_ok_and(|v| v == "1"), find_buying: std::env::var("NVF_PLAY_TEST_FIND_BUYING").is_ok_and(|v| v == "1"), path_budget: crate::nav::ai_path_budget(), ..AiConfig::default() }),
             sandbox_interrupt: sandbox_interrupt::Probe::from_env(refs),
             guard_wander: guard_wander::Probe::from_env(refs),
             list: Vec::new(),
@@ -5040,6 +5040,7 @@ pub fn report(
     );
     info!("ai: attack clips carried actors in {} actor updates, {} times there was no character to carry one", core.carries[0], core.carries[1]);
     info!("ai: {} standing actors fell when nothing was under them, {} landed", core.falls[0], core.falls[1]);
+    info!("ai: the path budget put off {} actor updates to the next frame, in {} frames", core.ai.path_budget_stats.put_off, core.ai.path_budget_stats.updates_over);
     info!("knockback summary: {} knockbacks on actors, {:.0} units asked in all", core.knocked.0, core.knocked.1);
     let st = core.ai.social_stats();
     info!(

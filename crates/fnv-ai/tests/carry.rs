@@ -7820,3 +7820,26 @@ fn reachable_alert_search_restarts_when_noticed_alarm_stays_active() {
     assert_eq!(s.game.awareness.state(actor), State::Alert);
     assert!(!matches!(s.ai.agents[&actor].search, Some(fnv_ai::alert::Search::Waiting { .. })));
 }
+
+/// The path budget (`AiConfig::path_budget`, round 4 A7): with none to spend, each update
+/// still updates its first actor, and an actor that stands waits for the next update,
+/// first in line then, with its time owed. Both travellers make the same trips as without
+/// a budget, one update later at most.
+#[test]
+fn a_spent_path_budget_puts_standing_actors_off_but_their_trips_still_happen() {
+    let f = fixture();
+    let trips = |budget: Option<std::time::Duration>| {
+        let mut s = sim(&f, &[R_TRAVEL, R_PATROL]);
+        s.ai.cfg.path_budget = budget;
+        s.run(40.0);
+        let kinds = |a: u32| s.events(a).iter().map(|e| std::mem::discriminant(*e)).collect::<Vec<_>>();
+        (kinds(R_TRAVEL), kinds(R_PATROL), s.ai.path_budget_stats, s.feet(R_TRAVEL))
+    };
+    let (travel, patrol, none, feet) = trips(None);
+    assert_eq!(none, Default::default(), "no budget: nobody put off");
+    let (travel_b, patrol_b, stats, feet_b) = trips(Some(std::time::Duration::ZERO));
+    assert!(stats.put_off > 0 && stats.updates_over > 0, "{stats:?}");
+    assert_eq!(travel_b, travel);
+    assert_eq!(patrol_b, patrol);
+    assert!(dist(feet, feet_b) < 5.0, "{feet:?} {feet_b:?}");
+}
