@@ -451,13 +451,24 @@ impl TargetPicker<'_,'_,'_>{
     // [design, #5771] While a seamless door holds a second place live only the current
     // place's boxes count ([`PickPlace`]); the collision rays above meet only its world.
     let place = here.map(|here| InPlace { here, sim: &*sim });
+    // Out of reach: the box's bounding sphere (`pick::bounding_sphere`) is further than
+    // REACH, tested on squared lengths without a square root.
+    let o_a = bevy::math::Vec3A::from(o);
+    let reach_sq = REACH * REACH;
     let bounds = visuals.iter().filter(|(r, _, _, v)| v.get() && place.is_none_or(|p| p.holds(r.0))).filter_map(|(r, aabb, gt, _)| {
         let t = gt.affine();
-        let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
-        let (sc, sr) = pick::bounding_sphere(&t, c, h);
-        if sc.distance(o) - sr > REACH {
-            return None;
+        let sc = t.transform_point3a(aabb.center);
+        let d2 = (sc - o_a).length_squared();
+        if d2 > reach_sq {
+            let m = t.matrix3;
+            let scale_sq = m.x_axis.length_squared().max(m.y_axis.length_squared()).max(m.z_axis.length_squared());
+            let sr_sq = aabb.half_extents.length_squared() * scale_sq;
+            let rem = d2 - reach_sq - sr_sq;
+            if rem > 0.0 && rem * rem > 4.0 * reach_sq * sr_sq {
+                return None;
+            }
         }
+        let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
         let (entry, exit) = pick::ray_box_span(o, d, &t, c, h)?;
         Some((r.0, entry, exit))
     });

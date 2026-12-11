@@ -114,6 +114,11 @@ impl Fades {
     pub fn fading_out(&self, id: u32) -> bool {
         self.active.get(&id).is_some_and(|a| !a.fade_in)
     }
+
+    /// Whether any reference is currently fading out.
+    pub fn has_fading_out(&self) -> bool {
+        self.active.values().any(|a| !a.fade_in)
+    }
 }
 
 /// Which opacity effect writes a factor into a mesh's single [`Fading`] copy (#3105).

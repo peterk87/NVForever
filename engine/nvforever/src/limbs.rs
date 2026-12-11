@@ -37,7 +37,7 @@ use fnv_sim::FormId;
 use nvf_assets::actor::PreparedSkeleton;
 use nvf_play::combat::Combat;
 use nvf_play::hitvol::{ActorParts, PartSegment, PosedParts, WEAPON_PART};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::weapons::{HeldWeapon, OnBack, WeaponHold};
@@ -383,34 +383,57 @@ fn shape_width(s: &fnv_collide::shape::Shape) -> Option<f32> {
 }
 
 /// Publish every rigged actor's posed parts (game space) for the hit volumes.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn publish_limbs(
     mut out: ResMut<ActorParts>,
     rigs: Query<(&ActorRig, &LimbRig, &InheritedVisibility, Option<&WeaponHold>)>,
     nodes: Query<&GlobalTransform>,
     held: Query<(Entity, &HeldWeapon, &GlobalTransform, &Aabb), Without<OnBack>>,
     visual_base: Option<Res<crate::codemod_visual::BaseGlobals>>,
+    mut weapons: Local<HashMap<u32, (FormId, Vec<ShapeBox>)>>,
+    mut pts: Local<Vec<[f32; 3]>>,
+    mut seen: Local<HashSet<u32>>,
 ) {
     let base = |entity| visual_base.as_deref().and_then(|poses| poses.get(entity));
     let node = |entity| base(entity).or_else(|| nodes.get(entity).ok());
-    out.by_ref.clear();
-    // The shapes of the weapons in hand, by actor.
-    let mut weapons: HashMap<u32, (FormId, Vec<ShapeBox>)> = HashMap::new();
+    // The shapes of the weapons in hand, by actor. Reuse scratch buffers and per-actor
+    // `segments` capacities across frames.
+    for (_, list) in weapons.values_mut() {
+        list.clear();
+    }
     for (entity, h, drawn, aabb) in &held {
         let g = base(entity).unwrap_or(drawn);
-        weapons.entry(h.reference).or_insert_with(|| (h.weapon, Vec::new())).1.push((g.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)));
+        let entry = weapons.entry(h.reference).or_insert_with(|| (h.weapon, Vec::new()));
+        entry.0 = h.weapon;
+        entry.1.push((g.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)));
     }
+    seen.clear();
     for (rig, limb, vis, hold) in &rigs {
         if !vis.get() || limb.chains.is_empty() {
             continue;
         }
-        let mut posed = PosedParts { data: limb.data, segments: Vec::new(), weapon: None };
+        seen.insert(rig.reference);
+        let posed = out.by_ref.entry(rig.reference).or_insert_with(|| PosedParts { data: limb.data, segments: Vec::new(), weapon: None });
+        posed.data = limb.data;
+        posed.segments.clear();
+        posed.weapon = None;
         for (n, (part, kind, chain, tip)) in limb.chains.iter().enumerate() {
             // The ragdoll shape's width at the actor's scale (its bone's).
-            let scale = chain.first().and_then(|&e| node(e)).map_or(1.0, |g| g.affine().matrix3.x_axis.length());
+            pts.clear();
+            let mut scale = 1.0f32;
+            let mut last_gt: Option<&GlobalTransform> = None;
+            for (idx, &e) in chain.iter().enumerate() {
+                if let Some(g) = node(e) {
+                    if idx == 0 {
+                        scale = g.affine().matrix3.x_axis.length();
+                    }
+                    last_gt = Some(g);
+                    pts.push(nvf_play::space::to_game(g.translation()));
+                }
+            }
             let radius = limb.radii.get(n).copied().flatten().map(|r| r * scale);
-            let mut pts: Vec<[f32; 3]> = chain.iter().filter_map(|&e| node(e)).map(|g| nvf_play::space::to_game(g.translation())).collect();
             // A head that stops at the base of the skull ends at its crown instead.
-            if let (Some(tip), Some(end)) = (tip, chain.last().and_then(|&e| node(e))) {
+            if let (Some(tip), Some(end)) = (tip, last_gt) {
                 if pts.len() == chain.len() && pts.len() >= 2 {
                     *pts.last_mut().expect("two points") = nvf_play::space::to_game(end.transform_point(*tip));
                 }
@@ -421,14 +444,14 @@ fn publish_limbs(
                 _ => posed.segments.extend(pts.windows(2).map(|w| PartSegment { part: *part, limb: *kind, a: w[0], b: w[1], radius })),
             }
         }
-        if let Some((weapon, shapes)) = weapons.get(&rig.reference).filter(|_| hold.is_some_and(|h| h.drawn)) {
+        if let Some((weapon, shapes)) = weapons.get(&rig.reference).filter(|(_, s)| !s.is_empty() && hold.is_some_and(|h| h.drawn)) {
             if let Some((a, b)) = weapon_segment(shapes) {
                 posed.segments.push(PartSegment { part: WEAPON_PART, limb: Limb::Other, radius: None, a: nvf_play::space::to_game(a), b: nvf_play::space::to_game(b) });
                 posed.weapon = Some(*weapon);
             }
         }
-        out.by_ref.insert(rig.reference, posed);
     }
+    out.by_ref.retain(|r, _| seen.contains(r));
 }
 
 #[cfg(test)]
