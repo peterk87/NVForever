@@ -1,6 +1,7 @@
 use alloc::{boxed::Box, string::ToString, sync::Arc, vec, vec::Vec};
+#[cfg(webgl)]
+use core::iter;
 use core::{
-    iter,
     mem::{self, ManuallyDrop},
     num::NonZeroU64,
     ptr::NonNull,
@@ -43,7 +44,7 @@ use crate::{
     scratch::ScratchBuffer,
     snatch::{SnatchGuard, Snatchable},
     track::{self, Tracker, TrackerIndex},
-    FastHashMap, SubmissionIndex,
+    FastHashMap, FastHashSet, SubmissionIndex,
 };
 use crate::{device::resource::CommandIndices, resource::RawResourceAccess};
 
@@ -392,6 +393,11 @@ pub(crate) struct PendingWrites {
     pub is_recording: bool,
 
     temp_resources: Vec<TempResource>,
+    /// Pooled staging chunk IDs that already emitted `MAP_WRITE -> COPY_SRC`
+    /// in this `PendingWrites` command buffer.
+    transitioned_staging_chunks: FastHashSet<u64>,
+    /// Pooled staging chunk IDs already retained in `temp_resources`.
+    retained_staging_chunks: FastHashSet<u64>,
     dst_buffers: FastHashMap<TrackerIndex, Arc<Buffer>>,
     dst_textures: FastHashMap<TrackerIndex, Arc<Texture>>,
     copied_blas_s: FastHashMap<TrackerIndex, Arc<Blas>>,
@@ -407,6 +413,8 @@ impl PendingWrites {
             command_encoder,
             is_recording: false,
             temp_resources: Vec::new(),
+            transitioned_staging_chunks: FastHashSet::default(),
+            retained_staging_chunks: FastHashSet::default(),
             dst_buffers: FastHashMap::default(),
             dst_textures: FastHashMap::default(),
             copied_blas_s: FastHashMap::default(),
@@ -441,7 +449,19 @@ impl PendingWrites {
         self.temp_resources.push(resource);
     }
 
+    pub fn mark_staging_transitioned(&mut self, buffer: &FlushedStagingBuffer) -> bool {
+        match buffer.chunk_id() {
+            Some(id) => self.transitioned_staging_chunks.insert(id),
+            None => true,
+        }
+    }
+
     pub fn consume(&mut self, buffer: FlushedStagingBuffer) {
+        if let Some(id) = buffer.chunk_id() {
+            if !self.retained_staging_chunks.insert(id) {
+                return;
+            }
+        }
         self.temp_resources
             .push(TempResource::StagingBuffer(buffer));
     }
@@ -453,6 +473,9 @@ impl PendingWrites {
         queue: &Queue,
     ) -> Result<Option<EncoderInFlight>, DeviceError> {
         if self.is_recording {
+            self.transitioned_staging_chunks.clear();
+            self.retained_staging_chunks.clear();
+            device.staging_pool.detach_active(device.raw());
             let pending_buffers = mem::take(&mut self.dst_buffers);
             let pending_textures = mem::take(&mut self.dst_textures);
             let pending_blas_s = mem::take(&mut self.copied_blas_s);
@@ -659,7 +682,8 @@ impl Queue {
         // Platform validation requires that the staging buffer always be
         // freed, even if an error occurs. All paths from here must call
         // `device.pending_writes.consume`.
-        let mut staging_buffer = StagingBuffer::new(&self.device, data_size)?;
+        let align = self.device.alignments.buffer_copy_offset.get().max(256);
+        let mut staging_buffer = StagingBuffer::new_pooled(&self.device, data_size, align)?;
 
         let staging_buffer = {
             profiling::scope!("copy");
@@ -696,7 +720,8 @@ impl Queue {
 
         self.device.check_is_valid()?;
 
-        let staging_buffer = StagingBuffer::new(&self.device, buffer_size)?;
+        let align = self.device.alignments.buffer_copy_offset.get().max(256);
+        let staging_buffer = StagingBuffer::new_pooled(&self.device, buffer_size, align)?;
         let ptr = unsafe { staging_buffer.ptr() };
 
         Ok((staging_buffer, ptr))
@@ -817,22 +842,28 @@ impl Queue {
         self.validate_write_buffer_impl(&buffer, buffer_offset, staging_buffer.size.into())?;
 
         let region = hal::BufferCopy {
-            src_offset: 0,
+            src_offset: staging_buffer.offset(),
             dst_offset: buffer_offset,
             size: staging_buffer.size,
         };
-        let barriers = iter::once(hal::BufferBarrier {
-            buffer: staging_buffer.raw(),
-            usage: hal::StateTransition {
-                from: wgt::BufferUses::MAP_WRITE,
-                to: wgt::BufferUses::COPY_SRC,
-            },
-        })
-        .chain(transition.map(|pending| pending.into_hal(&buffer, snatch_guard)))
-        .collect::<Vec<_>>();
+        let mut barriers = SmallVec::<[hal::BufferBarrier<'_, dyn hal::DynBuffer>; 2]>::new();
+        if pending_writes.mark_staging_transitioned(staging_buffer) {
+            barriers.push(hal::BufferBarrier {
+                buffer: staging_buffer.raw(),
+                usage: hal::StateTransition {
+                    from: wgt::BufferUses::MAP_WRITE,
+                    to: wgt::BufferUses::COPY_SRC,
+                },
+            });
+        }
+        if let Some(pending) = transition {
+            barriers.push(pending.into_hal(&buffer, snatch_guard));
+        }
         let encoder = pending_writes.activate();
         unsafe {
-            encoder.transition_buffers(&barriers);
+            if !barriers.is_empty() {
+                encoder.transition_buffers(&barriers);
+            }
             encoder.copy_buffer_to_buffer(staging_buffer.raw(), dst_raw, &[region]);
         }
 
@@ -991,11 +1022,16 @@ impl Queue {
         // Platform validation requires that the staging buffer always be
         // freed, even if an error occurs. All paths from here must call
         // `device.pending_writes.consume`.
+        let stage_align = get_lowest_common_denom(
+            self.device.alignments.buffer_copy_offset.get().max(256) as u32,
+            block_size,
+        ) as u64;
         let staging_buffer = if stage_bytes_per_row == bytes_per_row {
             profiling::scope!("copy aligned");
             // Fast path if the data is already being aligned optimally.
             let stage_size = wgt::BufferSize::new(required_bytes_in_copy).unwrap();
-            let mut staging_buffer = StagingBuffer::new(&self.device, stage_size)?;
+            let mut staging_buffer =
+                StagingBuffer::new_pooled(&self.device, stage_size, stage_align)?;
             staging_buffer.write(&data[data_layout.offset as usize..]);
             staging_buffer
         } else {
@@ -1010,7 +1046,8 @@ impl Queue {
                 .checked_mul(block_rows_in_copy)
                 .and_then(wgt::BufferSize::new)
                 .unwrap();
-            let mut staging_buffer = StagingBuffer::new(&self.device, stage_size)?;
+            let mut staging_buffer =
+                StagingBuffer::new_pooled(&self.device, stage_size, stage_align)?;
             for layer in 0..u64::from(size.depth_or_array_layers) {
                 let rows_offset = layer * u64::from(rows_per_image);
                 for row in rows_offset..rows_offset + u64::from(height_in_blocks) {
@@ -1030,6 +1067,7 @@ impl Queue {
         };
 
         let staging_buffer = staging_buffer.flush();
+        let stage_offset = staging_buffer.offset();
 
         let regions = (0..array_layer_count)
             .map(|array_layer_offset| {
@@ -1037,9 +1075,10 @@ impl Queue {
                 texture_base.array_layer += array_layer_offset;
                 hal::BufferTextureCopy {
                     buffer_layout: wgt::TexelCopyBufferLayout {
-                        offset: array_layer_offset as u64
-                            * rows_per_image as u64
-                            * stage_bytes_per_row as u64,
+                        offset: stage_offset
+                            + array_layer_offset as u64
+                                * rows_per_image as u64
+                                * stage_bytes_per_row as u64,
                         bytes_per_row: Some(stage_bytes_per_row),
                         rows_per_image: Some(rows_per_image),
                     },
@@ -1050,6 +1089,8 @@ impl Queue {
             .collect::<Vec<_>>();
 
         {
+            let needs_staging_barrier = pending_writes.mark_staging_transitioned(&staging_buffer);
+            let encoder = pending_writes.activate();
             let buffer_barrier = hal::BufferBarrier {
                 buffer: staging_buffer.raw(),
                 usage: hal::StateTransition {
@@ -1069,7 +1110,9 @@ impl Queue {
 
             unsafe {
                 encoder.transition_textures(&texture_barriers);
-                encoder.transition_buffers(&[buffer_barrier]);
+                if needs_staging_barrier {
+                    encoder.transition_buffers(&[buffer_barrier]);
+                }
                 encoder.copy_buffer_to_texture(staging_buffer.raw(), dst_raw, &regions);
             }
         }

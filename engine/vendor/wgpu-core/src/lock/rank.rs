@@ -113,6 +113,7 @@ define_lock_ranks! {
         BUFFER_POOL,
         DEVICE_TRACE,
         DEVICE_USAGE_SCOPES,
+        DEVICE_STAGING_POOL,
         HUB_OTHER,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
@@ -128,6 +129,7 @@ define_lock_ranks! {
         BUFFER_POOL,
         DEVICE_TRACE,
         DEVICE_USAGE_SCOPES,
+        DEVICE_STAGING_POOL,
         HUB_OTHER,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
         TEXTURE_BIND_GROUPS,
@@ -143,6 +145,7 @@ define_lock_ranks! {
         QUEUE_LIFE_TRACKER,
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         DEVICE_DEFERRED_DESTROY,
+        DEVICE_STAGING_POOL,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank QUEUE_PENDING_WRITES "Queue::pending_writes" followed by {
@@ -151,10 +154,12 @@ define_lock_ranks! {
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         BUFFER_INITIALIZATION_STATUS,
         TEXTURE_INITIALIZATION_STATUS,
+        DEVICE_STAGING_POOL,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank TEXTURE_INITIALIZATION_STATUS "Texture::initialization_status" followed by {
         DEVICE_TRACKERS,
+        DEVICE_STAGING_POOL,
     }
     rank DEVICE_TRACKERS "Device::trackers" followed by {
         TEXTURE_CLEAR_MODE,
@@ -166,10 +171,12 @@ define_lock_ranks! {
         COMMAND_ALLOCATOR_FREE_ENCODERS,
         DEVICE_DEFERRED_DESTROY,
         DEVICE_TRACE,
+        DEVICE_STAGING_POOL,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank BUFFER_MAP_STATE "Buffer::map_state" followed by {
         DEVICE_TRACE,
+        DEVICE_STAGING_POOL,
         SHARED_TRACKER_INDEX_ALLOCATOR_INNER,
     }
     rank COMMAND_ALLOCATOR_FREE_ENCODERS "CommandAllocator::free_encoders" followed by {
@@ -178,6 +185,7 @@ define_lock_ranks! {
     rank HUB_OTHER "Hub (general)" followed by {
         HUB_TEXTURE_VIEWS,
         HUB_BIND_GROUPS,
+        DEVICE_STAGING_POOL,
     }
     rank HUB_BIND_GROUPS "Hub::bind_groups" followed by {
         HUB_RENDER_PIPELINES,
@@ -201,6 +209,7 @@ define_lock_ranks! {
     rank BUFFER_INITIALIZATION_STATUS "Buffer::initialization_status" followed by { }
     rank BUFFER_POOL "BufferPool::buffers" followed by { }
     rank DEVICE_DEFERRED_DESTROY "Device::deferred_destroy" followed by { }
+    rank DEVICE_STAGING_POOL "Device::staging_pool" followed by { }
     rank DEVICE_TRACE "Device::trace" followed by { }
     rank DEVICE_USAGE_SCOPES "Device::usage_scopes" followed by { }
     rank HUB_EXTERNAL_TEXTURES "Hub::external_textures" followed by { }

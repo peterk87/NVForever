@@ -999,7 +999,7 @@ impl Buffer {
 
                 if let Some(queue) = device.get_queue() {
                     let region = wgt::BufferSize::new(self.size).map(|size| hal::BufferCopy {
-                        src_offset: 0,
+                        src_offset: staging_buffer.offset(),
                         dst_offset: 0,
                         size,
                     });
@@ -1018,9 +1018,14 @@ impl Buffer {
                         },
                     };
                     let mut pending_writes = queue.pending_writes.lock();
+                    let needs_src_barrier = pending_writes.mark_staging_transitioned(&staging_buffer);
                     let encoder = pending_writes.activate();
                     unsafe {
-                        encoder.transition_buffers(&[transition_src, transition_dst]);
+                        if needs_src_barrier {
+                            encoder.transition_buffers(&[transition_src, transition_dst]);
+                        } else {
+                            encoder.transition_buffers(&[transition_dst]);
+                        }
                         if self.size > 0 {
                             encoder.copy_buffer_to_buffer(
                                 staging_buffer.raw(),
@@ -1218,6 +1223,324 @@ impl Drop for DestroyedBuffer {
     }
 }
 
+/// NVForever: per-device pool of persistently-mapped coherent staging chunks.
+///
+/// Sub-allocates `queue.write_buffer`, `queue.create_staging_buffer`,
+/// `queue.write_texture`, and `mapped_at_creation` uploads from reusable 4 MiB
+/// chunks instead of creating/allocating/binding/mapping/barriering/destroying
+/// a separate `VkBuffer` per upload (150+/frame at rest, 1,000+/frame during
+/// exterior cell streaming). Disable with `NVF_WGPU_STAGING_POOL=0`.
+const STAGING_CHUNK_SIZE: u64 = 4 << 20;
+const MAX_POOLED_STAGING_ALLOC: u64 = 2 << 20;
+const MAX_FREE_STAGING_CHUNKS: usize = 8;
+
+fn staging_pool_enabled() -> bool {
+    #[cfg(feature = "std")]
+    {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| {
+            std::env::var("NVF_WGPU_STAGING_POOL")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                != Some("0")
+        })
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        true
+    }
+}
+
+fn align_up_u64(value: u64, align: u64) -> Option<u64> {
+    let align = align.max(1);
+    let rem = value % align;
+    if rem == 0 {
+        Some(value)
+    } else {
+        value.checked_add(align - rem)
+    }
+}
+
+#[derive(Debug)]
+struct StagingChunk {
+    raw: ManuallyDrop<Box<dyn hal::DynBuffer>>,
+    id: u64,
+    size: u64,
+    ptr: NonNull<u8>,
+}
+
+#[cfg(send_sync)]
+unsafe impl Send for StagingChunk {}
+#[cfg(send_sync)]
+unsafe impl Sync for StagingChunk {}
+
+impl StagingChunk {
+    fn destroy(mut self, raw_device: &dyn hal::DynDevice) {
+        // SAFETY: `self` owns `raw` exclusively (no other `Arc` references exist)
+        // and we consume `self` without accessing `raw` again.
+        let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
+        unsafe {
+            raw_device.unmap_buffer(raw.as_ref());
+            raw_device.destroy_buffer(raw);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ActiveStagingChunk {
+    chunk: Arc<StagingChunk>,
+    offset: u64,
+}
+
+#[derive(Debug)]
+struct StagingPoolInner {
+    active: Option<ActiveStagingChunk>,
+    free: Vec<StagingChunk>,
+    next_id: u64,
+    disposed: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct StagingPool {
+    inner: Mutex<StagingPoolInner>,
+}
+
+impl StagingPool {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(
+                rank::DEVICE_STAGING_POOL,
+                StagingPoolInner {
+                    active: None,
+                    free: Vec::new(),
+                    next_id: 1,
+                    disposed: false,
+                },
+            ),
+        }
+    }
+
+    fn alloc(
+        &self,
+        device: &Device,
+        size: u64,
+        align: u64,
+    ) -> Result<Option<(Arc<StagingChunk>, u64, NonNull<u8>)>, DeviceError> {
+        // GLES requires unmapping before GPU copy; keep persistent staging on explicit APIs.
+        if !staging_pool_enabled()
+            || size > MAX_POOLED_STAGING_ALLOC
+            || matches!(device.adapter.backend(), wgt::Backend::Gl)
+        {
+            return Ok(None);
+        }
+
+        let mut to_destroy: Option<StagingChunk> = None;
+        let reused_chunk = {
+            let mut inner = self.inner.lock();
+            if inner.disposed {
+                return Ok(None);
+            }
+            if let Some(active) = inner.active.as_mut() {
+                if let Some(offset) = align_up_u64(active.offset, align) {
+                    if offset.saturating_add(size) <= active.chunk.size {
+                        active.offset = offset + size;
+                        // SAFETY: `offset < active.chunk.size <= STAGING_CHUNK_SIZE`.
+                        let ptr = unsafe { active.chunk.ptr.add(offset as usize) };
+                        return Ok(Some((active.chunk.clone(), offset, ptr)));
+                    }
+                }
+                if let Some(old) = inner.active.take() {
+                    if let Ok(chunk) = Arc::try_unwrap(old.chunk) {
+                        if inner.free.len() < MAX_FREE_STAGING_CHUNKS {
+                            inner.free.push(chunk);
+                        } else {
+                            to_destroy = Some(chunk);
+                        }
+                    }
+                }
+            }
+            inner.free.pop()
+        };
+
+        if let Some(chunk) = to_destroy {
+            chunk.destroy(device.raw());
+        }
+
+        let fresh_chunk = match reused_chunk {
+            Some(chunk) => chunk,
+            None => {
+                let stage_desc = hal::BufferDescriptor {
+                    label: hal_label(Some("(wgpu internal) Staging pool"), device.instance_flags),
+                    size: STAGING_CHUNK_SIZE,
+                    usage: wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC,
+                    memory_flags: hal::MemoryFlags::empty(),
+                };
+                let raw = unsafe { device.raw().create_buffer(&stage_desc) }
+                    .map_err(|e| device.handle_hal_error(e))?;
+                let mapping = match unsafe { device.raw().map_buffer(raw.as_ref(), 0..STAGING_CHUNK_SIZE) } {
+                    Ok(m) => m,
+                    Err(e) => {
+                        unsafe { device.raw().destroy_buffer(raw) };
+                        return Err(device.handle_hal_error(e));
+                    }
+                };
+                if !mapping.is_coherent {
+                    // Sub-allocations share a buffer; require host-coherent memory to avoid
+                    // nonCoherentAtomSize overlap across adjacent slices.
+                    unsafe {
+                        device.raw().unmap_buffer(raw.as_ref());
+                        device.raw().destroy_buffer(raw);
+                    }
+                    return Ok(None);
+                }
+                let id = {
+                    let mut inner = self.inner.lock();
+                    let id = inner.next_id;
+                    inner.next_id = inner.next_id.wrapping_add(1).max(1);
+                    id
+                };
+                StagingChunk {
+                    raw: ManuallyDrop::new(raw),
+                    id,
+                    size: STAGING_CHUNK_SIZE,
+                    ptr: mapping.ptr,
+                }
+            }
+        };
+
+        let mut leftover: Option<StagingChunk> = None;
+        let result = {
+            let mut inner = self.inner.lock();
+            if inner.disposed {
+                leftover = Some(fresh_chunk);
+                None
+            } else if let Some(active) = inner.active.as_mut() {
+                // Another thread installed an active chunk while we allocated ours.
+                if let Some(offset) = align_up_u64(active.offset, align) {
+                    if offset.saturating_add(size) <= active.chunk.size {
+                        active.offset = offset + size;
+                        let chunk = active.chunk.clone();
+                        let ptr = unsafe { active.chunk.ptr.add(offset as usize) };
+                        if inner.free.len() < MAX_FREE_STAGING_CHUNKS {
+                            inner.free.push(fresh_chunk);
+                        } else {
+                            leftover = Some(fresh_chunk);
+                        }
+                        Some((chunk, offset, ptr))
+                    } else {
+                        let ptr = fresh_chunk.ptr;
+                        let chunk = Arc::new(fresh_chunk);
+                        let old = inner.active.replace(ActiveStagingChunk {
+                            chunk: chunk.clone(),
+                            offset: size,
+                        });
+                        if let Some(old) = old {
+                            if let Ok(old_chunk) = Arc::try_unwrap(old.chunk) {
+                                if inner.free.len() < MAX_FREE_STAGING_CHUNKS {
+                                    inner.free.push(old_chunk);
+                                } else {
+                                    leftover = Some(old_chunk);
+                                }
+                            }
+                        }
+                        Some((chunk, 0, ptr))
+                    }
+                } else {
+                    leftover = Some(fresh_chunk);
+                    None
+                }
+            } else {
+                let ptr = fresh_chunk.ptr;
+                let chunk = Arc::new(fresh_chunk);
+                inner.active = Some(ActiveStagingChunk {
+                    chunk: chunk.clone(),
+                    offset: size,
+                });
+                Some((chunk, 0, ptr))
+            }
+        };
+
+        if let Some(chunk) = leftover {
+            chunk.destroy(device.raw());
+        }
+
+        Ok(result)
+    }
+
+    /// Detach the active chunk right before queue submission so subsequent frames
+    /// never write into a chunk currently being read by the GPU.
+    pub(crate) fn detach_active(&self, raw_device: &dyn hal::DynDevice) {
+        let mut to_destroy = None;
+        {
+            let mut inner = self.inner.lock();
+            if let Some(active) = inner.active.take() {
+                if let Ok(chunk) = Arc::try_unwrap(active.chunk) {
+                    if !inner.disposed && inner.free.len() < MAX_FREE_STAGING_CHUNKS {
+                        inner.free.push(chunk);
+                    } else {
+                        to_destroy = Some(chunk);
+                    }
+                }
+            }
+        }
+        if let Some(chunk) = to_destroy {
+            chunk.destroy(raw_device);
+        }
+    }
+
+    fn recycle(&self, raw_device: &dyn hal::DynDevice, chunk: Arc<StagingChunk>) {
+        let Ok(chunk) = Arc::try_unwrap(chunk) else {
+            return;
+        };
+        let to_destroy = {
+            let mut inner = self.inner.lock();
+            if !inner.disposed && inner.free.len() < MAX_FREE_STAGING_CHUNKS {
+                inner.free.push(chunk);
+                None
+            } else {
+                Some(chunk)
+            }
+        };
+        if let Some(chunk) = to_destroy {
+            chunk.destroy(raw_device);
+        }
+    }
+
+    pub(crate) fn dispose(&self, raw_device: &dyn hal::DynDevice) {
+        let (free, active) = {
+            let mut inner = self.inner.lock();
+            inner.disposed = true;
+            (mem::take(&mut inner.free), inner.active.take())
+        };
+        for chunk in free {
+            chunk.destroy(raw_device);
+        }
+        if let Some(active) = active {
+            if let Ok(chunk) = Arc::try_unwrap(active.chunk) {
+                chunk.destroy(raw_device);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+enum StagingBacking {
+    Dedicated {
+        raw: Box<dyn hal::DynBuffer>,
+        is_coherent: bool,
+    },
+    Pooled {
+        chunk: Arc<StagingChunk>,
+    },
+}
+
+#[derive(Debug)]
+enum FlushedStagingBacking {
+    Dedicated(Box<dyn hal::DynBuffer>),
+    Pooled(Arc<StagingChunk>),
+}
+
 #[cfg(send_sync)]
 unsafe impl Send for StagingBuffer {}
 #[cfg(send_sync)]
@@ -1244,10 +1567,10 @@ unsafe impl Sync for StagingBuffer {}
 /// [`Device::pending_writes`]: crate::device::Device
 #[derive(Debug)]
 pub struct StagingBuffer {
-    raw: Box<dyn hal::DynBuffer>,
+    backing: Option<StagingBacking>,
     device: Arc<Device>,
     pub(crate) size: wgt::BufferSize,
-    is_coherent: bool,
+    offset: u64,
     ptr: NonNull<u8>,
 }
 
@@ -1263,18 +1586,42 @@ impl StagingBuffer {
 
         let raw = unsafe { device.raw().create_buffer(&stage_desc) }
             .map_err(|e| device.handle_hal_error(e))?;
-        let mapping = unsafe { device.raw().map_buffer(raw.as_ref(), 0..size.get()) }
-            .map_err(|e| device.handle_hal_error(e))?;
-
-        let staging_buffer = StagingBuffer {
-            raw,
-            device: device.clone(),
-            size,
-            is_coherent: mapping.is_coherent,
-            ptr: mapping.ptr,
+        let mapping = match unsafe { device.raw().map_buffer(raw.as_ref(), 0..size.get()) } {
+            Ok(mapping) => mapping,
+            Err(e) => {
+                unsafe { device.raw().destroy_buffer(raw) };
+                return Err(device.handle_hal_error(e));
+            }
         };
 
-        Ok(staging_buffer)
+        Ok(StagingBuffer {
+            backing: Some(StagingBacking::Dedicated {
+                raw,
+                is_coherent: mapping.is_coherent,
+            }),
+            device: device.clone(),
+            size,
+            offset: 0,
+            ptr: mapping.ptr,
+        })
+    }
+
+    pub(crate) fn new_pooled(
+        device: &Arc<Device>,
+        size: wgt::BufferSize,
+        align: u64,
+    ) -> Result<Self, DeviceError> {
+        profiling::scope!("StagingBuffer::new_pooled");
+        if let Some((chunk, offset, ptr)) = device.staging_pool.alloc(device, size.get(), align)? {
+            return Ok(StagingBuffer {
+                backing: Some(StagingBacking::Pooled { chunk }),
+                device: device.clone(),
+                size,
+                offset,
+                ptr,
+            });
+        }
+        Self::new(device, size)
     }
 
     /// SAFETY: You must not call any functions of `self`
@@ -1329,24 +1676,50 @@ impl StagingBuffer {
         }
     }
 
-    pub(crate) fn flush(self) -> FlushedStagingBuffer {
-        let device = self.device.raw();
-        if !self.is_coherent {
-            #[allow(clippy::single_range_in_vec_init)]
-            unsafe {
-                device.flush_mapped_ranges(self.raw.as_ref(), &[0..self.size.get()])
-            };
-        }
-        unsafe { device.unmap_buffer(self.raw.as_ref()) };
-
-        let StagingBuffer {
-            raw, device, size, ..
-        } = self;
+    pub(crate) fn flush(mut self) -> FlushedStagingBuffer {
+        let backing = self.backing.take().expect("StagingBuffer already flushed");
+        let flushed_backing = match backing {
+            StagingBacking::Dedicated { raw, is_coherent } => {
+                let device = self.device.raw();
+                if !is_coherent {
+                    #[allow(clippy::single_range_in_vec_init)]
+                    unsafe {
+                        device.flush_mapped_ranges(raw.as_ref(), &[0..self.size.get()])
+                    };
+                }
+                unsafe { device.unmap_buffer(raw.as_ref()) };
+                FlushedStagingBacking::Dedicated(raw)
+            }
+            StagingBacking::Pooled { chunk } => {
+                // Persistently mapped & host-coherent: no flush or unmap needed.
+                FlushedStagingBacking::Pooled(chunk)
+            }
+        };
 
         FlushedStagingBuffer {
-            raw: ManuallyDrop::new(raw),
-            device,
-            size,
+            backing: Some(flushed_backing),
+            device: self.device.clone(),
+            size: self.size,
+            offset: self.offset,
+        }
+    }
+}
+
+impl Drop for StagingBuffer {
+    fn drop(&mut self) {
+        if let Some(backing) = self.backing.take() {
+            match backing {
+                StagingBacking::Dedicated { raw, .. } => {
+                    let device = self.device.raw();
+                    unsafe {
+                        device.unmap_buffer(raw.as_ref());
+                        device.destroy_buffer(raw);
+                    }
+                }
+                StagingBacking::Pooled { chunk } => {
+                    self.device.staging_pool.recycle(self.device.raw(), chunk);
+                }
+            }
         }
     }
 }
@@ -1356,23 +1729,45 @@ crate::impl_storage_item!(StagingBuffer);
 
 #[derive(Debug)]
 pub struct FlushedStagingBuffer {
-    raw: ManuallyDrop<Box<dyn hal::DynBuffer>>,
+    backing: Option<FlushedStagingBacking>,
     device: Arc<Device>,
     pub(crate) size: wgt::BufferSize,
+    offset: u64,
 }
 
 impl FlushedStagingBuffer {
     pub(crate) fn raw(&self) -> &dyn hal::DynBuffer {
-        self.raw.as_ref()
+        match self.backing.as_ref().expect("FlushedStagingBuffer dropped") {
+            FlushedStagingBacking::Dedicated(raw) => raw.as_ref(),
+            FlushedStagingBacking::Pooled(chunk) => chunk.raw.as_ref(),
+        }
+    }
+
+    pub(crate) fn offset(&self) -> u64 {
+        self.offset
+    }
+
+    pub(crate) fn chunk_id(&self) -> Option<u64> {
+        match self.backing.as_ref() {
+            Some(FlushedStagingBacking::Pooled(chunk)) => Some(chunk.id),
+            _ => None,
+        }
     }
 }
 
 impl Drop for FlushedStagingBuffer {
     fn drop(&mut self) {
-        resource_log!("Destroy raw StagingBuffer");
-        // SAFETY: We are in the Drop impl and we don't use self.raw anymore after this point.
-        let raw = unsafe { ManuallyDrop::take(&mut self.raw) };
-        unsafe { self.device.raw().destroy_buffer(raw) };
+        if let Some(backing) = self.backing.take() {
+            match backing {
+                FlushedStagingBacking::Dedicated(raw) => {
+                    resource_log!("Destroy raw StagingBuffer");
+                    unsafe { self.device.raw().destroy_buffer(raw) };
+                }
+                FlushedStagingBacking::Pooled(chunk) => {
+                    self.device.staging_pool.recycle(self.device.raw(), chunk);
+                }
+            }
+        }
     }
 }
 
