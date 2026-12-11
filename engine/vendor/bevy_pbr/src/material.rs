@@ -1802,7 +1802,10 @@ pub fn queue_material_meshes(
                     let batch_set_key = Opaque3dBatchSetKey {
                         pipeline: pipeline_id,
                         draw_function,
-                        material_bind_group_index: Some(material.binding.group.0),
+                        material_bind_group_index: Some(material_bind_group_sort_key(
+                            material_instance.asset_id.type_id(),
+                            material.binding.group.0,
+                        )),
                         slabs: mesh_slabs,
                         lightmap_slab: mesh_instance
                             .shared
@@ -1842,7 +1845,10 @@ pub fn queue_material_meshes(
                     let batch_set_key = OpaqueNoLightmap3dBatchSetKey {
                         draw_function,
                         pipeline: pipeline_id,
-                        material_bind_group_index: Some(material.binding.group.0),
+                        material_bind_group_index: Some(material_bind_group_sort_key(
+                            material_instance.asset_id.type_id(),
+                            material.binding.group.0,
+                        )),
                         slabs: mesh_slabs,
                     };
                     let bin_key = OpaqueNoLightmap3dBinKey {
@@ -2242,6 +2248,16 @@ where
     ) {
         render_material_bindings.unload_material(source_asset, bind_group_allocators);
     }
+}
+
+/// Encodes a material's [`TypeId`] alongside its bind group index so batch sets
+/// from distinct material types sharing slab `0` do not interleave when sorted
+/// by `material_bind_group_index`.
+#[inline]
+pub(crate) fn material_bind_group_sort_key(material_type_id: TypeId, group: u32) -> u32 {
+    use core::hash::BuildHasher as _;
+    let type_tag = (FixedHasher::default().hash_one(material_type_id) as u32) & 0xfff;
+    (type_tag << 20) | (group & 0x000f_ffff)
 }
 
 /// NVForever moving transparent sort (#5340): the sort centre of a retained sorted item

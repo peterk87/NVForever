@@ -1528,7 +1528,12 @@ pub fn queue_prepass_material_meshes(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
                                 pipeline: pipeline_id,
-                                material_bind_group_index: Some(material.binding.group.0),
+                                material_bind_group_index: Some(
+                                    crate::material::material_bind_group_sort_key(
+                                        material_instance.asset_id.type_id(),
+                                        material.binding.group.0,
+                                    ),
+                                ),
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {
@@ -1549,7 +1554,10 @@ pub fn queue_prepass_material_meshes(
                             if Some(draw_function) == depth_only_draw_function {
                                 None
                             } else {
-                                Some(material.binding.group.0)
+                                Some(crate::material::material_bind_group_sort_key(
+                                    material_instance.asset_id.type_id(),
+                                    material.binding.group.0,
+                                ))
                             };
                         opaque_phase.add(
                             OpaqueNoLightmap3dBatchSetKey {
@@ -1576,7 +1584,12 @@ pub fn queue_prepass_material_meshes(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
                                 pipeline: pipeline_id,
-                                material_bind_group_index: Some(material.binding.group.0),
+                                material_bind_group_index: Some(
+                                    crate::material::material_bind_group_sort_key(
+                                        material_instance.asset_id.type_id(),
+                                        material.binding.group.0,
+                                    ),
+                                ),
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {
@@ -1594,7 +1607,12 @@ pub fn queue_prepass_material_meshes(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
                                 pipeline: pipeline_id,
-                                material_bind_group_index: Some(material.binding.group.0),
+                                material_bind_group_index: Some(
+                                    crate::material::material_bind_group_sort_key(
+                                        material_instance.asset_id.type_id(),
+                                        material.binding.group.0,
+                                    ),
+                                ),
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {

@@ -3726,7 +3726,10 @@ pub fn queue_shadows(
                     nvf_unready += 1;
                     continue;
                 };
-                Some(material.binding.group.0)
+                Some(crate::material::material_bind_group_sort_key(
+                    material_instance.asset_id.type_id(),
+                    material.binding.group.0,
+                ))
             };
 
             let Some(mesh_slabs) = mesh_allocator.mesh_slabs(&mesh_instance.mesh_asset_id()) else {
@@ -3836,7 +3839,7 @@ pub struct Shadow {
 ///
 /// A batch set is a set of batches that can be multi-drawn together, if
 /// multi-draw is in use.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ShadowBatchSetKey {
     /// The identifier of the render pipeline.
     pub pipeline: CachedRenderPipelineId,
@@ -3856,6 +3859,31 @@ pub struct ShadowBatchSetKey {
     /// 0 if your items can be multi-drawn, or with a unique value if they
     /// can't.
     pub slabs: MeshSlabs,
+}
+
+impl PartialOrd for ShadowBatchSetKey {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ShadowBatchSetKey {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (
+            self.draw_function,
+            self.material_bind_group_index,
+            self.slabs.metadata_slab_id,
+            self.pipeline,
+            self.slabs,
+        )
+            .cmp(&(
+                other.draw_function,
+                other.material_bind_group_index,
+                other.slabs.metadata_slab_id,
+                other.pipeline,
+                other.slabs,
+            ))
+    }
 }
 
 impl PhaseItemBatchSetKey for ShadowBatchSetKey {
