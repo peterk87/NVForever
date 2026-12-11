@@ -840,6 +840,14 @@ impl PhysWorld {
         None
     }
 
+    /// Fast-path step for a character held in place (idle-static or stuck), returning
+    /// `None` when a full [`Self::plan_move`] sweep is required. Lets callers skip thread
+    /// pool dispatch for held NPCs.
+    #[inline]
+    pub fn try_held_move(&self, c: &mut Character, input: CharacterInput) -> Option<(CharacterStep, Push)> {
+        self.held_move(c, &input)
+    }
+
     /// [`Self::move_character`]'s work that only reads the world: the character's new
     /// state, the step, and what it pushes. Call [`Self::update_queries`] first, then
     /// [`Self::apply_move`] with the result. A character's move is put into the world as
@@ -1466,8 +1474,11 @@ impl PhysWorld {
             );
             push.kcc.solve_character_collision_impulses(push.dt, &mut q, c.shape.as_ref(), c.params.push_mass, &push.collisions);
         }
-        let k = self.k;
-        self.w.bodies[c.body].set_next_kinematic_translation(c.center(k));
+        let next = c.center(self.k);
+        let body = &mut self.w.bodies[c.body];
+        if body.position().translation != next || body.next_position().translation != next {
+            body.set_next_kinematic_translation(next);
+        }
     }
 }
 
