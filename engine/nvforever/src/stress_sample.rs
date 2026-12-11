@@ -11,7 +11,9 @@
 //! projectiles <n>[, gpu allocated <MB>, gpu reserved <MB>, gpu blocks <n>], mesh alloc
 //! <ms> ms, mesh alloc worst <ms> ms, meshes written <n>, meshes freed <n>, slabs made <n>,
 //! slab mb <MB>, slab mb copied <MB>, startup frames <n>, hidden frames <n>, phase changes
-//! <n>, window <ms> ms, at <place>`
+//! <n>, window <ms> ms, spawn starved frames <n>, spawn left <n>, waiting <n>, waits parts <n>,
+//! waits prepare <n>, waits textures <n>, waits anims <n>, waits facegen <n>, waits offsets <n>,
+//! waits morphs <n>, at <place>` (the last ten: [`spawn_fields`])
 //! (the mesh allocator's work over the window: vendored bevy_render `nvf_mesh_alloc`,
 //! #3057)
 //! with what the engine holds now and where the camera is (the crash report's place text);
@@ -616,8 +618,9 @@ fn sample(
     let gpu = cached.2.as_deref().map_or(String::new(), gpu_memory);
     // The full-detail ring's draw-only meshes, only while it draws any (full_detail.rs).
     let ring = if loaded.ring_refs > 0 { format!(", ring meshes {}", loaded.ring_refs) } else { String::new() };
+    let spawns = spawn_fields(crate::readahead::take_wait_counts());
     info!(
-        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{mesh}{window}, at {}",
+        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{mesh}{window}{spawns}, at {}",
         t,
         loaded.entities,
         loaded.refs,
@@ -631,6 +634,20 @@ fn sample(
         combat.as_deref().map_or(0, |c| c.in_flight()),
         s.last.as_ref().map_or("", |b| b.read.place.as_str()),
     );
+}
+
+/// The window's actor drawing counts as sample fields (perf round 4): `spawn starved
+/// frames <n>` (frames residents in view were left undrawn for the spawn budget and none
+/// was drawn), `spawn left <n>` (residents left so, summed over frames), `waiting <n>`
+/// (frames actors asked to be drawn were not ready, summed over actors) and `waits <kind>
+/// <n>` for each readiness check that failed in those (`readahead::Waits`: parts, prepare,
+/// textures, anims, facegen, offsets, morphs; one wait can fail several).
+fn spawn_fields((waiting, by, starved, left): (u64, [u64; 7], u64, u64)) -> String {
+    let mut out = format!(", spawn starved frames {starved}, spawn left {left}, waiting {waiting}");
+    for (name, n) in crate::readahead::WAIT_NAMES.iter().zip(by) {
+        out.push_str(&format!(", waits {name} {n}"));
+    }
+    out
 }
 
 /// The GPU allocator's totals as sample fields (`, gpu allocated <MB>, gpu reserved <MB>,
