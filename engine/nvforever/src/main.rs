@@ -2745,6 +2745,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins(game_digest::GameDigestPlugin)
     .add_systems(Update, (doors::script_drawn, doors::register, doors::open_all.run_if(move || open_doors), doors::pose).chain().after(nvf_play::doors::DoorSystems).after(advance_animations))
     .init_resource::<locomotion::ActorAnimCost>()
+    .init_resource::<locomotion::AnimLodSkipped>()
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
     .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes.run_if(world::legacy_late_mesh_respecialize)).chain())

@@ -424,6 +424,12 @@ impl PhysWorld {
         self.actors.get(&form_id).map_or(0, |a| a.colliders.iter().filter(|c| c.1 != WHOLE).count())
     }
 
+    /// Whether `form_id` currently has an actor hit volume registered in the physics world.
+    #[inline]
+    pub fn has_actor_volume(&self, form_id: u32) -> bool {
+        self.actors.contains_key(&form_id)
+    }
+
     /// A point to aim at on an actor: with parts, the centre of its widest part capsule
     /// (the torso of a person), the first of equally wide ones (a part's own chain comes
     /// before its side branches, which share its radius: a creature's legs), else the

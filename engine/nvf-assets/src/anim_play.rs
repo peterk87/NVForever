@@ -7,7 +7,7 @@
 //! own [`Playing`] component, advanced by [`advance_instances`].
 
 use bevy::prelude::*;
-use fnv_nif::anim::{BoolTrack, Sequence, TrackData, TransformTrack, ValueTrack};
+use fnv_nif::anim::{BoolTrack, Sequence, TrackCursor, TrackData, TransformTrack, ValueTrack};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -899,7 +899,11 @@ fn blend_by_priority(c: &mut [Contrib], bind: Transform) -> Transform {
     if left > 1e-3 {
         mix.add(bind.translation, bind.rotation, bind.scale.x, left);
     }
-    let out = Transform { translation: mix.t, rotation: mix.r.normalize(), scale: Vec3::splat(mix.s) };
+    // Single-contributor tracks under `NVF_ANIM_NLERP` already come normalized from
+    // `rotation_after_with_cursor`, avoiding a redundant normalize per bone.
+    let single_unit = fnv_nif::anim::nvf_anim_nlerp() && c.len() == 1 && left <= 1e-3;
+    let rotation = if single_unit { mix.r } else { mix.r.normalize() };
+    let out = Transform { translation: mix.t, rotation, scale: Vec3::splat(mix.s) };
     // Finite samples far enough apart can still overflow the mix: the rest pose then.
     if out.translation.is_finite() && out.rotation.is_finite() && out.scale.is_finite() {
         out
@@ -952,6 +956,8 @@ pub struct BlendPlayer {
     posed_from: Option<PosedFrom>,
     /// Each slot's whole cycles of the clip playing in it ([`Loops`]).
     loops: [Loops; MAX_POSE_LAYERS],
+    /// Per-slot reusable keyframe cursors reset on clip identity (`Arc::ptr_eq`) change [design].
+    cursors: [SlotCursors; MAX_POSE_LAYERS],
     /// Nodes beyond the skeleton's ([`Self::add_part_node`]): name and node index (in
     /// `nodes`), driven by the layers' [`BoundClip::unbound`] tracks of that name.
     part_nodes: Vec<(String, usize)>,
@@ -978,6 +984,26 @@ pub struct BlendPlayer {
 /// The phase alone cannot tell a seek within the same clip from playing on (a jump of
 /// more than half a cycle reads as a wrap, a whole cycle between samples as none): the
 /// callers only advance a looping clip's phase, a resync comes with a new clip.
+#[derive(Debug, Default, Clone)]
+struct SlotCursors {
+    clip: Option<Arc<BoundClip>>,
+    tracks: Vec<TrackCursor>,
+    unbound: Vec<TrackCursor>,
+}
+
+impl SlotCursors {
+    fn sync(&mut self, bc: &Arc<BoundClip>) {
+        if self.clip.as_ref().is_some_and(|c| Arc::ptr_eq(c, bc)) {
+            return;
+        }
+        self.clip = Some(bc.clone());
+        self.tracks.clear();
+        self.tracks.resize(bc.tracks.len(), TrackCursor::default());
+        self.unbound.clear();
+        self.unbound.resize(bc.unbound.len(), TrackCursor::default());
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 struct Loops {
     clip: Option<Arc<BoundClip>>,
@@ -1070,6 +1096,7 @@ impl BlendPlayer {
             rest_changes: 0,
             posed_from: None,
             loops: Default::default(),
+            cursors: Default::default(),
             part_nodes: Vec::new(),
             over_movement: 0,
             script_layers: Vec::new(),
@@ -1142,6 +1169,7 @@ impl BlendPlayer {
         let mut sampled = 0;
         let layers: [Option<Layer>; MAX_POSE_LAYERS] = std::array::from_fn(|k| if k < MAX_LAYERS { self.layers[k].take() } else { self.pose_only.take() });
         Loops::follow_all(&mut self.loops, &layers);
+        let fast_nlerp = fnv_nif::anim::nvf_anim_nlerp();
         // A weight or phase that is not a finite number (a clip of no length divided by)
         // gives no layer or the cycle's start, never NaN bones.
         for (k, layer) in layers.iter().enumerate().filter_map(|(k, l)| Some((k, l.as_ref()?))).filter(|(_, l)| l.weight > 0.0 && l.weight.is_finite()) {
@@ -1151,12 +1179,15 @@ impl BlendPlayer {
             let phase = if bc.clip.stop > bc.clip.start { (time - bc.clip.start) / (bc.clip.stop - bc.clip.start) } else { 0.0 };
             // Whole cycles count only for a looping clip (cycle type 0).
             let cycles = if bc.clip.cycle_type == 0 { self.loops[k].cycles } else { 0 };
+            self.cursors[k].sync(bc);
+            let mut slot_cursors = std::mem::take(&mut self.cursors[k]);
             for (j, (i, track, p)) in bc.tracks.iter().enumerate() {
                 if k == MAX_LAYERS && self.pose_only_mask.as_ref().is_some_and(|m| m.tracks.get(j) != Some(&true)) {
                     continue;
                 }
+                let cur = &mut slot_cursors.tracks[j];
                 let b = self.rest_of(*i);
-                let mut t = track.translation.sample(time).map_or(b.translation, Vec3::from_array);
+                let mut t = track.translation.sample_with_cursor(time, &mut cur.trans).map_or(b.translation, Vec3::from_array);
                 let mut turn_out = None;
                 if let Some((rj, per_cycle, start_z, start_rot)) = bc.root_track {
                     if rj == j {
@@ -1176,9 +1207,12 @@ impl BlendPlayer {
                         t.z -= start_z;
                     }
                 }
-                let r = track.rotation_after(time, cycles).map_or(b.rotation, |[w, x, y, z]| Quat::from_xyzw(x, y, z, w).normalize());
+                let r = track.rotation_after_with_cursor(time, cycles, cur).map_or(b.rotation, |[w, x, y, z]| {
+                    let q = Quat::from_xyzw(x, y, z, w);
+                    if fast_nlerp { q } else { q.normalize() }
+                });
                 let r = turn_out.map_or(r, |q| (q.inverse() * r).normalize());
-                let s = track.scale.sample(time).map_or(b.scale.x, |[s]| s);
+                let s = track.scale.sample_with_cursor(time, &mut cur.scale).map_or(b.scale.x, |[s]| s);
                 self.add(*i, Contrib { t, r, s, w, p: *p, k: k as u8 });
                 sampled += 1;
             }
@@ -1189,14 +1223,19 @@ impl BlendPlayer {
                         continue;
                     }
                     let Some(i) = self.part_node(name) else { continue };
+                    let cur = &mut slot_cursors.unbound[j];
                     let b = self.rest_of(i);
-                    let t = track.translation.sample(time).map_or(b.translation, Vec3::from_array);
-                    let r = track.rotation_after(time, cycles).map_or(b.rotation, |[w, x, y, z]| Quat::from_xyzw(x, y, z, w).normalize());
-                    let s = track.scale.sample(time).map_or(b.scale.x, |[s]| s);
+                    let t = track.translation.sample_with_cursor(time, &mut cur.trans).map_or(b.translation, Vec3::from_array);
+                    let r = track.rotation_after_with_cursor(time, cycles, cur).map_or(b.rotation, |[w, x, y, z]| {
+                        let q = Quat::from_xyzw(x, y, z, w);
+                        if fast_nlerp { q } else { q.normalize() }
+                    });
+                    let s = track.scale.sample_with_cursor(time, &mut cur.scale).map_or(b.scale.x, |[s]| s);
                     self.add(i, Contrib { t, r, s, w, p: *p, k: k as u8 });
                     sampled += 1;
                 }
             }
+            self.cursors[k] = slot_cursors;
             if let (Some(root), None) = (bc.root, bc.root_track) {
                 self.add(root, Contrib { t: Vec3::ZERO, r: Quat::IDENTITY, s: 1.0, w, p: UNDRIVEN_ROOT_PRIORITY, k: k as u8 });
             }
