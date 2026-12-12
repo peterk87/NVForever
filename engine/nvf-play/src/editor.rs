@@ -228,10 +228,35 @@ struct EditorText;
 
 pub struct EditorPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct EditorActiveSet;
+
 impl Plugin for EditorPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Editor>().add_systems(Update, (switch, open, save, pick, set_down, nudge, find, place_new, describe, draw, outline).chain().in_set(PlaySet::Ui).after(crate::console::ConsoleSet));
+        app.init_resource::<Editor>().add_systems(
+            Update,
+            (switch, open, save, pick, set_down, nudge, find, place_new, describe, draw, outline)
+                .chain()
+                .in_set(PlaySet::Ui)
+                .in_set(EditorActiveSet)
+                .after(crate::console::ConsoleSet),
+        );
+        nvf_assets::gate_set(app, Update, EditorActiveSet, editor_active);
     }
+}
+
+fn editor_active(ed: Res<Editor>, mut was: Local<bool>) -> bool {
+    let on = ed.on
+        || ed.asked
+        || ed.open_asked.is_some()
+        || ed.save_asked.is_some()
+        || !ed.ops.is_empty()
+        || ed.find_asked.is_some()
+        || ed.place_named.is_some()
+        || !ed.to_place.is_empty();
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 /// Whether the INI (or the test aid) allows editor mode.

@@ -35,7 +35,7 @@ pub struct KnockoutsPlugin;
 
 impl Plugin for KnockoutsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<KnockoutShows>().add_systems(Update, show_knockouts.after(nvf_play::PlaySet::Activation)).add_systems(Last, report);
+        app.init_resource::<KnockoutShows>().add_systems(Update, show_knockouts.after(nvf_play::PlaySet::Activation)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

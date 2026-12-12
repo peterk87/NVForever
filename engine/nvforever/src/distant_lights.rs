@@ -1471,7 +1471,7 @@ impl Plugin for DistantLightsPlugin {
         app.add_plugins(MaterialPlugin::<GlowMaterial>::default())
             .init_resource::<DistantLights>()
             .add_systems(Update, update.after(crate::fade::fade_cells))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

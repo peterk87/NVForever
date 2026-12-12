@@ -38,7 +38,7 @@ impl Plugin for WalkProbePlugin {
         if names.is_empty() {
             return;
         }
-        app.insert_resource(Probe { names, actors: BTreeMap::new() }).add_systems(Update, sample.after(crate::residents::drive)).add_systems(Last, report);
+        app.insert_resource(Probe { names, actors: BTreeMap::new() }).add_systems(Update, sample.after(crate::residents::drive)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

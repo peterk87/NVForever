@@ -77,7 +77,7 @@ impl Plugin for EffectShadersPlugin {
             .init_resource::<crate::effect_particles::EffectParticles>()
             .add_systems(Update, (play.after(nvf_play::player::BodySet).after(actor_alpha), cover.after(play), sync_player_effects.after(cover), actor_alpha.after(crate::texture_swap::apply).after(nvf_play::PlaySet::Sync), crate::effect_particles::draw.after(sync_player_effects), addons_leaving.after(play)))
             .add_systems(PostUpdate, crate::effect_particles::build.in_set(crate::particles::ParticleDrawSet))
-            .add_systems(Last, (report, crate::effect_particles::report));
+            .add_systems(Last, (report, crate::effect_particles::report).in_set(nvf_assets::ExitReportSet));
         crate::particles::configure_draw_set(app);
     }
 }

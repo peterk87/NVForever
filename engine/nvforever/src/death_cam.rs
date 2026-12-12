@@ -207,7 +207,7 @@ impl Plugin for DeathCamPlugin {
         app.init_resource::<DeathCam>()
             .add_systems(Update, watch.before(nvf_play::player::BodySet))
             .add_systems(Update, follow.after(crate::ragdoll::pose).run_if(resource_exists::<PhysState>))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

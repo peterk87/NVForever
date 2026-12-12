@@ -1533,7 +1533,7 @@ impl Plugin for WorldSoundsPlugin {
             .add_systems(Update, script_weapon_sounds.before(PlaySet::Activation))
             .add_systems(Update, script_weapon_sounds.after(PlaySet::Scripts).before(PlaySet::Ui))
             .add_systems(Update, (knocks, objects, object_sources, water_sources, script_sound_files).in_set(PlaySet::Sync))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

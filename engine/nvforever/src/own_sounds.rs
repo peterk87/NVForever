@@ -198,7 +198,7 @@ impl Plugin for OwnSoundsPlugin {
         app.init_resource::<OwnSounds>()
             .add_systems(Update, (addons, projectiles).before(nvf_play::sfx::SfxSet))
             .add_systems(Update, idles.after(nvf_play::PlaySet::Sync).before(nvf_play::sfx::SfxSet))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

@@ -4905,6 +4905,16 @@ pub struct VatsReadKeys;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VatsUpdate;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct VatsDrawSet;
+
+fn vats_drawn(vats: Res<VatsMode>, mut was: Local<bool>) -> bool {
+    let on = vats.phase != Phase::Off;
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 pub struct VatsModePlugin;
 
 impl Plugin for VatsModePlugin {
@@ -4915,8 +4925,9 @@ impl Plugin for VatsModePlugin {
             .add_systems(Startup, spawn_marks)
             .add_systems(Update, read_keys.in_set(VatsReadKeys).after(PlaySet::Input).after(crate::control::enforce_locks).after(crate::player::encumbered_walks).before(PlaySet::Physics))
             .add_systems(Update, update.in_set(PlaySet::Activation).in_set(VatsUpdate).before(crate::combat::fire))
-            .add_systems(Update, (draw_marks, draw_labels, draw_previews.after(crate::tiles::vats_menu::write_system)).after(PlaySet::Activation))
-            .add_systems(Last, report);
+            .add_systems(Update, (draw_marks, draw_labels, draw_previews.after(crate::tiles::vats_menu::write_system)).after(PlaySet::Activation).in_set(VatsDrawSet))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, VatsDrawSet, vats_drawn);
     }
 }
 

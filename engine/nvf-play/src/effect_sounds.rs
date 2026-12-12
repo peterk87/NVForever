@@ -89,6 +89,6 @@ pub struct EffectSoundsPlugin;
 
 impl Plugin for EffectSoundsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<EffectSounds>().add_systems(Update, play.in_set(PlaySet::Sync)).add_systems(Last, report);
+        app.init_resource::<EffectSounds>().add_systems(Update, play.in_set(PlaySet::Sync)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }

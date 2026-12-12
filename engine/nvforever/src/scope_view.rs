@@ -38,7 +38,7 @@
 //!   without its black mask. The camera's angle keeps the full zoom's magnification for
 //!   the lens's size on screen [design].
 
-use crate::imagespace::{ImageSpaceGrade, LensGrade, ScreenModifiers};
+use crate::imagespace::{grade_pass, ImageSpaceGrade, LensGrade, ScreenModifiers};
 use crate::scope_lens::LensMount;
 use crate::sky::SkyState;
 use crate::world::WorldData;
@@ -46,7 +46,6 @@ use bevy::asset::RenderAssetUsages;
 use bevy::asset::UntypedAssetId;
 use bevy::camera::visibility::{RenderLayers, ViewVisibility};
 use bevy::camera::{ImageRenderTarget, RenderTarget, ScalingMode};
-use bevy::core_pipeline::fullscreen_material::fullscreen_material_system;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::light::AmbientLight;
@@ -256,7 +255,7 @@ impl Plugin for ScopeViewPlugin {
         render_app
             .add_systems(RenderStartup, init_scope_composite)
             .add_systems(Render, prepare_scope_composite.in_set(RenderSystems::Prepare))
-            .add_systems(Core3d, scope_composite_pass.in_set(Core3dSystems::PostProcess).after(fullscreen_material_system::<ImageSpaceGrade>));
+            .add_systems(Core3d, scope_composite_pass.in_set(Core3dSystems::PostProcess).after(grade_pass));
     }
 
     fn finish(&self, app: &mut App) {
@@ -978,7 +977,7 @@ fn draw_lens(commands: &mut Commands, model: &nvf_assets::model::PreparedModel, 
             crate::sky::initial_fog(),
             bevy::core_pipeline::prepass::DepthPrepass,
             // On the current seamless doors place's slot (place_layers.rs).
-            (RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::decals::DECAL_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]), crate::place_layers::SlotAware),
+            (RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::grass::GRASS_LAYER, crate::decals::DECAL_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]), crate::place_layers::SlotAware),
             (crate::imagespace::ImageSpaceGrade::default(), crate::imagespace::LensGrade),
             Transform::IDENTITY,
         ))

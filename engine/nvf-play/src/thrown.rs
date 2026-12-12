@@ -50,7 +50,7 @@ pub struct ThrownPlugin;
 impl Plugin for ThrownPlugin {
     fn build(&self, app: &mut App) {
         // `land` runs in `crate::combat`'s chain, after the projectiles fly.
-        app.init_resource::<ThrownStats>().add_systems(Last, report);
+        app.init_resource::<ThrownStats>().add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

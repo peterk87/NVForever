@@ -125,6 +125,12 @@ fn install_screen_and_pointer(app: &mut App) {
     .add_systems(Update, face_eye.before(nvf_play::player::BodySet));
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PipboyArmUploadSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PipboyArmPreSet;
+
 impl Plugin for PipBoyArmPlugin {
     fn build(&self, app: &mut App) {
         crate::pipboy_ready::setup(app);
@@ -133,11 +139,13 @@ impl Plugin for PipBoyArmPlugin {
             .init_resource::<MenusWorn>()
             // The look after the frame's page change and its transition are decided, so the
             // new page never shows a frame under the last look (`upload_look`).
-            .add_systems(Update, upload_look.after(nvf_play::pipboy::transition::run).after(show_screen))
+            .add_systems(Update, upload_look.after(nvf_play::pipboy::transition::run).after(show_screen).in_set(PipboyArmUploadSet))
             .add_systems(Update, (show_screen, crate::pipboy_controls::turn_controls.run_if(|pip: Res<PipBoy>| pip.warming.is_none())).chain()
-                .after(follow_pointer).after(nvf_play::PlaySet::Scripts).before(nvf_play::PlaySet::Ui))
+                .after(follow_pointer).after(nvf_play::PlaySet::Scripts).before(nvf_play::PlaySet::Ui).in_set(PipboyArmPreSet))
             .add_systems(Update, measure_raise.in_set(nvf_play::pipboy::WarmSet))
-            .add_systems(Update, requeue_raise.after(show_screen).before(nvf_play::PlaySet::Ui));
+            .add_systems(Update, requeue_raise.after(show_screen).before(nvf_play::PlaySet::Ui).in_set(PipboyArmPreSet));
+        nvf_assets::gate_set(app, Update, PipboyArmUploadSet, |w: Res<MenusWorn>| w.0.is_some());
+        nvf_assets::gate_set(app, Update, PipboyArmPreSet, nvf_play::pipboy::pipboy_shown_or_was);
         if std::env::var_os("NVF_PLAY_TEST_NO_PIPBOY_WARM").is_none() {
             app.add_systems(Update, warm_up.in_set(nvf_play::pipboy::WarmSet).before(measure_raise));
         } else {

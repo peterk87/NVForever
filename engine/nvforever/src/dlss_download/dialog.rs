@@ -183,7 +183,7 @@ pub(super) fn add(app: &mut App) {
     // After Bevy's window-closed exit, as `crash::report_exit`, and before the clean-exit line:
     // the frame that writes AppExit is the last (a quit, or a load or the main menu handing
     // over to a new run, which then ends the process at once, `handoff::EndNow`).
-    app.add_systems(Last, stop_on_exit.after(bevy::window::ExitSystems).before(crate::crash::report_exit));
+    app.add_systems(Last, stop_on_exit.after(bevy::window::ExitSystems).before(crate::crash::report_exit).in_set(nvf_assets::ExitReportSet));
     app.init_resource::<Dialog>()
         .add_systems(PreUpdate, clear_form_over.run_if(resource_exists::<FormOver>))
         .add_systems(Update, (open, keys, wheel, clicks, test_aid, follow, draw).chain().run_if(resource_exists::<FormOver>));

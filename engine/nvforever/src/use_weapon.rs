@@ -120,7 +120,7 @@ impl Plugin for UseWeaponPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Shooters>()
             .add_systems(Update, shoot.after(nvf_play::PlaySet::Scripts).run_if(resource_exists::<Combat>))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

@@ -135,7 +135,7 @@ impl Plugin for SwimmingPlugin {
             .init_resource::<Swimmers>()
             .add_systems(Update, swim.after(nvf_play::PlaySet::Scripts).before(crate::locomotion::walk_test))
             .add_systems(Update, pose_watch.after(crate::locomotion::drive).run_if(|| watch_texts().is_some()))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

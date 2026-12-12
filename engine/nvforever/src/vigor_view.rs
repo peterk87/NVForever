@@ -78,9 +78,24 @@ const PICTURE_Z: GlobalZIndex = GlobalZIndex(-100);
 
 pub struct VigorViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct VigorShowSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct VigorRoomSet;
+
 impl Plugin for VigorViewPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Fade>().add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync)).add_systems(PostUpdate, room);
+        app.init_resource::<Fade>()
+            .add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(VigorShowSet))
+            .add_systems(PostUpdate, room.in_set(VigorRoomSet));
+        nvf_assets::gate_set(app, Update, VigorShowSet, |m: Option<Res<VigorMenu>>, fade: Res<Fade>, mut was: Local<bool>| {
+            let on = m.is_some_and(|m| m.is_open()) || fade.0 > 0.0;
+            let run = on || *was;
+            *was = on;
+            run
+        });
+        nvf_assets::gate_set(app, PostUpdate, VigorRoomSet, |fade: Res<Fade>| fade.0 > 0.0);
     }
 }
 

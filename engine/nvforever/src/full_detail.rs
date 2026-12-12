@@ -1172,7 +1172,7 @@ impl Plugin for FullDetailPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FullDetailRing>()
             .add_systems(Update, (stream.run_if(world::world_not_held).before(nvf_play::PlaySet::Sync), fade_ring).chain().after(world::stream).before(fade::fade_cells))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

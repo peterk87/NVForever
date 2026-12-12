@@ -256,9 +256,19 @@ fn load_faces(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> 
 
 pub struct MessageMenuPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MessageMenuActiveSet;
+
 impl Plugin for MessageMenuPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<MessagePanel>().add_systems(Update, (point, draw).chain().in_set(crate::PlaySet::Ui).in_set(DrawBox));
+        app.init_resource::<MessagePanel>()
+            .add_systems(Update, (point, draw).chain().in_set(crate::PlaySet::Ui).in_set(DrawBox).in_set(MessageMenuActiveSet));
+        nvf_assets::gate_set(app, Update, MessageMenuActiveSet, |p: Res<MessagePanel>, mut was: Local<bool>| {
+            let on = p.view.is_some();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

@@ -75,7 +75,7 @@ impl Plugin for BodyWeaponsPlugin {
             // Its muzzle may follow a frame late: no order against `npc_combat::fight`, whose
             // place in the schedule other fights depend on (an edge here changed combat-violet).
             .add_systems(Update, place_muzzles)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

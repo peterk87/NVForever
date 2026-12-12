@@ -529,13 +529,52 @@ fn stamp() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u32)
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopProgressUiSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopProgressFollowSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopProgressExitSet;
+
+fn coop_progress_active(
+    p: Res<CoopProgress>,
+    done: Option<Res<Messages<SaveDone>>>,
+    asks: Option<Res<Messages<crate::lobby::LobbyRequest>>>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = p.role != Role::Solo
+        || !p.inbox.is_empty()
+        || !p.outbox.is_empty()
+        || !p.saves.waiting.is_empty()
+        || p.gift_batch.is_some()
+        || done.is_some_and(|d| !d.is_empty())
+        || asks.is_some_and(|a| !a.is_empty());
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 pub struct CoopProgressPlugin;
 
 impl Plugin for CoopProgressPlugin {
     fn build(&self, app: &mut App) {
         let mut p = CoopProgress::default();
         p.saves.last = std::env::var_os(SHARED_ENV).map(PathBuf::from).filter(|p| p.exists());
-        app.insert_resource(p).add_systems(Update, (quest_sync_asks, take_inbox, joint_question, joint_notice, rewards, announce_saves, story_wait_notice, all_down, alone_down, quest_sync_view).chain().in_set(crate::PlaySet::Ui)).add_systems(Update, follow_saves.after(crate::PlaySet::Ui)).add_systems(Last, follow_on_exit.before(crate::save::flush_on_exit));
+        app.insert_resource(p)
+            .add_systems(
+                Update,
+                (quest_sync_asks, take_inbox, joint_question, joint_notice, rewards, announce_saves, story_wait_notice, all_down, alone_down, quest_sync_view)
+                    .chain()
+                    .in_set(crate::PlaySet::Ui)
+                    .in_set(CoopProgressUiSet),
+            )
+            .add_systems(Update, follow_saves.after(crate::PlaySet::Ui).in_set(CoopProgressFollowSet))
+            .add_systems(Last, follow_on_exit.before(crate::save::flush_on_exit).in_set(CoopProgressExitSet));
+        nvf_assets::gate_set(app, Update, CoopProgressUiSet, coop_progress_active);
+        nvf_assets::gate_set(app, Update, CoopProgressFollowSet, coop_progress_active);
+        nvf_assets::gate_set(app, Last, CoopProgressExitSet, |e: Res<Messages<AppExit>>, l: Res<Messages<LoadRequest>>| !e.is_empty() || !l.is_empty());
     }
 }
 

@@ -597,7 +597,7 @@ impl Plugin for GrassFirePlugin {
             },
         );
         // `tick` runs in `crate::combat`'s chain, after the projectiles fly.
-        app.init_resource::<GrassFires>().add_systems(Last, report);
+        app.init_resource::<GrassFires>().add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

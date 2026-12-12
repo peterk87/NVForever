@@ -49,5 +49,59 @@ pub use texture::{TextureCache, TextureWarmer, ALPHA_HEIGHT_DEPTH};
 
 pub mod nif_surface_blend;
 
+/// Whether idle-system run-condition gating is enabled (`NVF_GATE_IDLE`, default ON;
+/// set `NVF_GATE_IDLE=0` or `NVF_GATE_IDLE_SYSTEMS=0` to restore the ungated schedule).
+pub fn gate_idle_systems() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        if let Ok(v) = std::env::var("NVF_GATE_IDLE") {
+            return v.trim() != "0";
+        }
+        std::env::var("NVF_GATE_IDLE_SYSTEMS").map_or(true, |v| v.trim() != "0")
+    })
+}
+
+/// Attach `cond` to `set` in `schedule` when [`gate_idle_systems`] is enabled.
+/// When `NVF_GATE_IDLE=0`, leaves `set` ungated so the schedule matches the unpatched build.
+pub fn gate_set<M>(
+    app: &mut bevy::prelude::App,
+    schedule: impl bevy::ecs::schedule::ScheduleLabel,
+    set: impl bevy::prelude::SystemSet,
+    cond: impl bevy::ecs::schedule::SystemCondition<M>,
+) {
+    use bevy::prelude::IntoScheduleConfigs;
+    if gate_idle_systems() {
+        app.configure_sets(schedule, set.run_if(cond));
+    }
+}
+
+/// Systems in `Last` that only log or flush on `AppExit`.
+#[derive(bevy::prelude::SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ExitReportSet;
+
+#[derive(bevy::prelude::Resource)]
+struct ExitReportConfigured;
+
+/// Run condition for [`ExitReportSet`]: true only when an `AppExit` message is queued.
+pub fn app_exiting(exit: Option<bevy::prelude::Res<bevy::prelude::Messages<bevy::app::AppExit>>>) -> bool {
+    exit.is_some_and(|e| !e.is_empty())
+}
+
+/// Gate [`ExitReportSet`] once per `App` after `ExitSystems` so exit-only `Last` summary
+/// systems cost a single condition check per frame instead of ~100 system dispatches.
+pub fn configure_exit_reports(app: &mut bevy::prelude::App) {
+    use bevy::prelude::IntoScheduleConfigs;
+    if app.world().contains_resource::<ExitReportConfigured>() {
+        return;
+    }
+    app.insert_resource(ExitReportConfigured);
+    if gate_idle_systems() {
+        app.configure_sets(
+            bevy::app::Last,
+            ExitReportSet.after(bevy::window::ExitSystems).run_if(app_exiting),
+        );
+    }
+}
+
 #[cfg(test)]
 mod visual_bones_tests;
