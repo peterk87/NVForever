@@ -791,7 +791,7 @@ fn sync_game_with_cache(
                     // (avoiding a per-PiP-camera `DepthPrepass` requirement for ForwardDecal) [design].
                     // The weather's flat clouds too while the volumetric clouds take their place in
                     // the main view, as the mirror and the scope's lens (the layer is empty otherwise).
-                    RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
+                    RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::grass::GRASS_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
                     // On the current seamless doors place's slot (place_layers.rs).
                     crate::place_layers::SlotAware,
                     cam_tf,

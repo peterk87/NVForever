@@ -1266,6 +1266,9 @@ fn nif_fragment(
     @if(REFRACT) if pbr_input.material.base_color.a < surface.alpha_cut {
         discard;
     }
+    @if(REFRACT) if textureDimensions(view_transmission_texture).x <= 1u {
+        discard;
+    }
     @if(REFRACT) let shifted = clamp(frag_coord_to_uv(in.position.xy) + vec2(tilt.x, -tilt.y) * surface.refraction, vec2(0.0), vec2(1.0));
     @if(REFRACT) var refracted: FragmentOutput;
     @if(REFRACT) refracted.color = vec4(textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(shifted), 0.0).rgb, 1.0);
@@ -1637,7 +1640,10 @@ fn nif_fragment(
         } else {
             fogged = max(fogged, vec3(0.0));
         }
-        @if(!ADD_LINEAR) let behind = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(frag_coord_to_uv(in.position.xy)), 0.0).rgb;
+        @if(!ADD_LINEAR) var behind = vec3(0.0);
+        @if(!ADD_LINEAR) if textureDimensions(view_transmission_texture).x > 1u {
+            behind = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(frag_coord_to_uv(in.position.xy)), 0.0).rgb;
+        }
         @if(!ADD_LINEAR) out.color = vec4(add_display(fogged, add_a, behind), 0.0);
         // NifSurface::add_linear: the colour added as it is, in linear light.
         @if(ADD_LINEAR) out.color = vec4(fogged * saturate(add_a), 0.0);
