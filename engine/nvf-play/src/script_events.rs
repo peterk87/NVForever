@@ -504,10 +504,17 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
 // ---- inventory changes made outside scripts ------------------------------------------
 
 /// The player's inventory as script events see it: counts and equipped items.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default)]
 pub struct InvView {
     pub counts: BTreeMap<FormId, i32>,
     pub equipped: BTreeSet<FormId>,
+    revision: Option<u64>,
+}
+
+impl PartialEq for InvView {
+    fn eq(&self, other: &Self) -> bool {
+        self.counts == other.counts && self.equipped == other.equipped
+    }
 }
 
 impl InvView {
@@ -517,7 +524,7 @@ impl InvView {
         for (item, n) in inv.iter() {
             *counts.entry(item).or_insert(0) += n;
         }
-        InvView { counts, equipped: inv.equipped_iter().collect() }
+        InvView { counts, equipped: inv.equipped_iter().collect(), revision: Some(inv.revision()) }
     }
 
     /// Zero-allocation equality check against a live [`Inventory`].
@@ -525,6 +532,13 @@ impl InvView {
         let Some(inv) = inv else {
             return self.counts.is_empty() && self.equipped.is_empty();
         };
+        if fnv_game::game::nvf_script_cache() {
+            if let Some(rev) = self.revision {
+                if rev == inv.revision() {
+                    return true;
+                }
+            }
+        }
         let mut seen = 0usize;
         for (item, n) in inv.iter() {
             if self.counts.get(&item).copied() != Some(n) {
@@ -668,6 +682,18 @@ impl TriggerShape {
         } else {
             1.0
         }
+    }
+
+    /// Precomputed world-space bounding radius plus `touches` margin (`shape_r + 0.02 * s + 0.02`),
+    /// hoisting the box-extent `sqrt` out of per-actor trigger checks [design].
+    #[inline]
+    pub fn bounding_reach(&self) -> f32 {
+        let s = self.scale_or_one();
+        let shape_r = match self.kind {
+            TriggerKind::Sphere { radius } => s * radius.max(0.0),
+            TriggerKind::Box { half_extents: h } => s * (h[0] * h[0] + h[1] * h[1] + h[2] * h[2]).sqrt(),
+        };
+        shape_r + 0.02 * s + 0.02
     }
 
     /// Whether an actor's capsule overlaps the volume (touching counts).

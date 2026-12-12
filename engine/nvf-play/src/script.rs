@@ -2826,7 +2826,10 @@ pub(crate) fn run_scripts(
         if let Some(rt) = st.rt.as_mut() {
             rt.game.cfg.frame_seconds = time.delta_secs_f64();
             // In the played world, as every run of the game's scripts (`with_world`).
-            with_world(rt, &mut sim, |rt| with_ray_caster(&mut phys, &play.0, location.world, || crate::tiles::mods::tick(&mut rt.game, &mut mods_ticks)));
+            with_world(rt, &mut sim, |rt| {
+                let _span = bevy::log::info_span!("run_scripts::tiles_mods_tick").entered();
+                with_ray_caster(&mut phys, &play.0, location.world, || crate::tiles::mods::tick(&mut rt.game, &mut mods_ticks));
+            });
             if mods_ticks.frames == 1 {
                 info!("scripts: MenuMode {} blocks run under the pause menu's Mods page", fnv_game::game::menus::START);
             }
@@ -3057,6 +3060,7 @@ pub(crate) fn run_scripts(
         // `script_trigger::update`, #2571).
         rt.game.loading = loading;
         if !rt.game.paused() {
+            let _span = bevy::log::info_span!("run_scripts::triggers").entered();
             crate::script_trigger::update(rt, &play, &phys, player_capsule, joining.is_some());
             if let Some(contacts) = crate::phys::itr_contacts::collect(&rt.game, &mut phys, &rt.triggers.inside) {
                 with_ray_caster(&mut phys, &play.0, location.world, || rt.game.update_itr_contacts(contacts));
@@ -3073,22 +3077,28 @@ pub(crate) fn run_scripts(
             .chain(phys.npcs.iter().map(|(&r, b)| (FormId(r), b.ch.air_time)))
             .filter(|(_, t)| *t > 0.0)
             .collect();
-        with_ray_caster(&mut phys, &play.0, location.world, || {
-            rt.game.tick();
-            if let Some(mods) = rt.codemods.as_deref_mut() {
-                mods.tick(&mut rt.game);
-            }
-        });
-        apply_pushes(&mut rt.game, &mut phys);
-        rt.ticked = true;
-        crate::aid::after_tick(rt, aid_from);
-        // A script's `Activate player` on an actor: the player talks to it.
-        rt.talk_after(from);
-        rt.talk_when_awake();
-        rt.finish_answer();
-        rt.snapshot_inventory();
-        marked = rt.newly_marked();
-        loading_menu = std::mem::take(&mut rt.game.ui.loading_menu);
+        {
+            let _span = bevy::log::info_span!("run_scripts::game_tick").entered();
+            with_ray_caster(&mut phys, &play.0, location.world, || {
+                rt.game.tick();
+                if let Some(mods) = rt.codemods.as_deref_mut() {
+                    mods.tick(&mut rt.game);
+                }
+            });
+        }
+        {
+            let _span = bevy::log::info_span!("run_scripts::after_tick").entered();
+            apply_pushes(&mut rt.game, &mut phys);
+            rt.ticked = true;
+            crate::aid::after_tick(rt, aid_from);
+            // A script's `Activate player` on an actor: the player talks to it.
+            rt.talk_after(from);
+            rt.talk_when_awake();
+            rt.finish_answer();
+            rt.snapshot_inventory();
+            marked = rt.newly_marked();
+            loading_menu = std::mem::take(&mut rt.game.ui.loading_menu);
+        }
     });
     st.walks.extend(walks);
     st.console_out.extend(console_out);
@@ -3123,7 +3133,10 @@ pub(crate) fn run_scripts(
     let culled = std::mem::take(&mut rt.game.script_looks.critical_changed);
     let move_fades = std::mem::take(&mut rt.game.script_looks.fades);
     let ctx = PlayCtx { sim: &sim, data: rt.game.data, index: play.index, children: &rt.children, quests: &rt.game.quests, game: &rt.game };
-    let mut effects = script_events::effects_with_corner_clear(&events, &skip, corner_clear_at.unwrap_or(0), &ctx);
+    let mut effects = {
+        let _span = bevy::log::info_span!("run_scripts::effects").entered();
+        script_events::effects_with_corner_clear(&events, &skip, corner_clear_at.unwrap_or(0), &ctx)
+    };
     if corner_cleared {
         let dropped = corner.clear();
         info!("corner messages: cleared {dropped} message(s) (ClearMessageQueue)");
