@@ -210,6 +210,8 @@ static FRAME: Mutex<Option<HashMap<String, (f64, u64)>>> = Mutex::new(None);
 /// The layer, when the profile is asked for.
 pub fn layer() -> Option<BoxedLayer> {
     interval()?;
+    // The AI's and the physics mover's per-actor spans are made only for this profile.
+    fnv_sim::detail_spans::enable();
     Some(Box::new(SpanTimes))
 }
 

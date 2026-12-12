@@ -422,7 +422,7 @@ fn ensure_body(phys: &mut PhysState, unstuck: &mut HashMap<u32, Unstuck>, refusa
 /// feet there; else how many were refused for having no navmesh surface, no collision
 /// loaded, nothing to stand on and no room. Changes nothing.
 fn skip_spot(phys: &mut PhysState, nav: &NavGraph, f: &fnv_nav::Follower, id: u32, space: Space, feet: [f32; 3]) -> Result<(fnv_nav::SkipCandidate, [f32; 3]), [usize; 4]> {
-    let _span = info_span!("ai::skip_spot").entered();
+    let _span = fnv_sim::detail_spans::on().then(|| info_span!("ai::skip_spot").entered());
     let mut refused = [0; 4];
     let Some(leg) = f.path.legs.get(f.leg) else { return Err(refused) };
     // The leg is not in the space whose collision is loaded.
@@ -535,7 +535,7 @@ const OBSTACLE_HIGH: f32 = fnv_nav::jump::JUMP_HEIGHT + 8.0;
 /// What an actor walking with physics does at a ledge link or an obstacle: its velocity
 /// over the ledge, and whether it jumps now.
 fn hop_or_obstacle(phys: &mut PhysState, id: u32, f: &fnv_nav::Follower, walker: &Walker, want: [f32; 2], stats: &mut [usize; 6], hopped: &mut HashMap<u32, (usize, usize)>) -> ([f32; 2], bool) {
-    let _span = info_span!("ai::hop_or_obstacle").entered();
+    let _span = fnv_sim::detail_spans::on().then(|| info_span!("ai::hop_or_obstacle").entered());
     let Some(b) = phys.npcs.get(&id) else { return (want, false) };
     let (feet, grounded, radius) = (b.ch.feet, b.ch.grounded && !b.ch.swimming, b.ch.params.radius);
     if let Some((hop, landing)) = f.hop() {
@@ -817,14 +817,14 @@ impl Mover for PhysMover<'_> {
             self.skip_until.remove(&id);
         }
         let skipped = self.skip_until.get(&id).is_some_and(|s| s.holds(self.now, fighting));
-        let span = info_span!("ai::ready_at").entered();
+        let span = fnv_sim::detail_spans::on().then(|| info_span!("ai::ready_at").entered());
         let ready = here && !skipped && walker.follower.is_some() && phys.ready_at(walker.feet);
         drop(span);
         if !ready {
             phys.remove_npc(id);
             return None;
         }
-        let span = info_span!("ai::ensure_body").entered();
+        let span = fnv_sim::detail_spans::on().then(|| info_span!("ai::ensure_body").entered());
         if !ensure_body(phys, self.unstuck, self.refusals, id, walker.feet) {
             return None;
         }
@@ -849,7 +849,7 @@ impl Mover for PhysMover<'_> {
             give_up(phys, walker, f);
             return None;
         }
-        let span = info_span!("ai::steer").entered();
+        let span = fnv_sim::detail_spans::on().then(|| info_span!("ai::steer").entered());
         let steer = f.steer(feet);
         drop(span);
         let (event, velocity) = match steer {
