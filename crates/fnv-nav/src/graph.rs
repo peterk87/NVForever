@@ -248,6 +248,11 @@ pub struct NavGraph {
     /// Triangle lists of each space's buckets ([`BUCKET`]-unit squares).
     buckets: HashMap<Space, HashMap<(i32, i32), Vec<u32>>>,
     pub stats: BuildStats,
+    /// How path searches run (perf round 5: `NVF_NAV_FAST_ASTAR`, `NVF_NAV_EXPAND_CAP`,
+    /// `NVF_NAV_FAIL_CACHE`; [`crate::astar`]).
+    pub search_tuning: crate::astar::SearchTuning,
+    /// Searches that ran into a limit, remembered for a short while ([`crate::astar`]).
+    pub(crate) fail_cache: std::sync::Mutex<crate::astar::FailCache>,
 }
 
 /// A door's lock (XLOC) [documented: xEdit REFR XLOC]. A door with lock data starts
@@ -575,10 +580,19 @@ impl NavGraph {
         }
     }
 
+    /// Forget remembered failed searches ([`crate::astar`]): the graph changed under them.
+    pub fn clear_fail_cache(&mut self) {
+        if let Ok(c) = self.fail_cache.get_mut() {
+            c.clear();
+        }
+    }
+
     /// Label walkable areas (flood fill over internal and portal edges between usable
     /// triangles) and index the doors leaving and entering each. Run again after enabling or disabling
     /// navmeshes or joining doors.
     pub fn compute_areas(&mut self) {
+        // Area labels key the failed-search cache.
+        self.clear_fail_cache();
         self.area = vec![NONE; self.tris.len()];
         self.area_space.clear();
         self.free_areas.clear();
@@ -648,6 +662,8 @@ impl NavGraph {
     /// portals are local to a space. Load doors retain triangle endpoints, so their
     /// destination area is resolved using the new labels when a path crosses one.
     pub fn recompute_areas_for_spaces(&mut self, dirty_spaces: &[Space]) {
+        // Area labels key the failed-search cache.
+        self.clear_fail_cache();
         if dirty_spaces.is_empty() {
             return;
         }
@@ -800,6 +816,9 @@ impl NavGraph {
                     out.unlocked.push(d);
                 }
             }
+        }
+        if !out.is_empty() {
+            self.clear_fail_cache();
         }
         out
     }
