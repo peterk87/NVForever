@@ -18,6 +18,7 @@
 //! `docs/spec-notes/simulation.md`.
 
 pub mod actions;
+pub mod detail_spans;
 pub mod clock;
 pub mod extract;
 pub mod form;

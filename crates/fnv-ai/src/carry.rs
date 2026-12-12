@@ -1995,7 +1995,7 @@ impl Ai {
     }
 
     fn step_actor_inner(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32, open: &mut dyn Mover, quiet: bool) {
-        let package_span = tracing::info_span!("ai::package").entered();
+        let package_span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::package").entered());
         // SetActorsAI 0: no package choice, no steering and no turning until it is
         // switched on again, but a walk in progress goes on straight ahead ([`Ai::coast`]).
         // An unconscious actor does nothing [hypothesis]. A restrained one stays in place
@@ -2160,11 +2160,11 @@ impl Ai {
         drop(package_span);
         // Profile spans (`--features profile`'s span times; nothing without a subscriber).
         let ordered = !quiet && {
-            let _span = tracing::info_span!("ai::ordered").entered();
+            let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::ordered").entered());
             self.walk_up_step(game, nav, actor) || self.weapon_step(game, nav, actor, dt)
         };
         let alerted = !quiet && !ordered && {
-            let _span = tracing::info_span!("ai::alert_step").entered();
+            let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::alert_step").entered());
             self.alert_step(game, nav, actor, dt)
         };
         let chatting = self.agents[&actor].chat.is_some();
@@ -2192,7 +2192,7 @@ impl Ai {
                 if !quiet && !alerted && !ordered {
                     self.repace_walk(game, actor);
                 }
-                let _span = tracing::info_span!("ai::walk").entered();
+                let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::walk").entered());
                 self.walk(game, nav, actor, dt, open)
             }
             Activity::There if !quiet && !chatting && !alerted && !ordered => {
@@ -2203,7 +2203,7 @@ impl Ai {
                     self.agents.get_mut(&actor).expect("listed").wait_until = None;
                     self.patrol_on(game, nav, actor);
                 } else if self.agents[&actor].sandbox.is_some() && self.awake(game, actor) && !game.woken(actor) {
-                    let _span = tracing::info_span!("ai::sandbox_step").entered();
+                    let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::sandbox_step").entered());
                     self.sandbox_step(game, nav, actor);
                 }
             }
@@ -2221,11 +2221,11 @@ impl Ai {
         }
         let backing = self.agents[&actor].backing.is_some();
         if !alerted && !chatting && !ordered && !backing && matches!(self.agents[&actor].goal, Some(Goal::Follow(_))) {
-            let _span = tracing::info_span!("ai::follow_step").entered();
+            let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::follow_step").entered());
             self.follow_step(game, nav, actor);
         }
         if !quiet && !alerted && !chatting && !ordered && self.agents[&actor].errand.is_some() {
-            let _span = tracing::info_span!("ai::errand_step").entered();
+            let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::errand_step").entered());
             self.errand_step(game, nav, actor, dt);
         }
     }
@@ -3769,7 +3769,7 @@ impl Ai {
     fn walk(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32, mover: &mut dyn Mover) {
         // Within this step's reach of the next door, and a margin [design].
         let reach = self.agents[&actor].walker.moving_speed() * dt + DOOR_ASK_MARGIN;
-        let span = tracing::info_span!("ai::ask_door").entered();
+        let span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::ask_door").entered());
         if !self.ask_door(game, actor, reach) {
             return;
         }
@@ -3777,13 +3777,13 @@ impl Ai {
         let a = self.agents.get_mut(&actor).expect("listed");
         a.face_to = None;
         let waivers = a.walker.height_waivers;
-        let span = tracing::info_span!("ai::mover_walk").entered();
+        let span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::mover_walk").entered());
         let moved = mover.walk(actor, &mut a.walker, nav, dt);
         drop(span);
         let ev = match moved {
             Some(ev) => ev,
             None => {
-                let _span = tracing::info_span!("ai::walker_update").entered();
+                let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::walker_update").entered());
                 a.walker.update_with(nav, dt, &mut |door| mover.open(actor, door))
             }
         };
@@ -3805,7 +3805,7 @@ impl Ai {
         };
         let feet = Place { space: a.walker.space, pos: a.walker.feet };
         let heading = a.walker.heading;
-        let span = tracing::info_span!("ai::set_actor_place").entered();
+        let span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::set_actor_place").entered());
         let cell = goal::cell_of_place(game.world.placed, &feet);
         // An actor that cannot be put there (a reference the world does not know) is
         // left where the game has it.
@@ -3840,7 +3840,7 @@ impl Ai {
     }
 
     pub(crate) fn arrived(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
-        let _span = tracing::info_span!("ai::arrived").entered();
+        let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::arrived").entered());
         let a = self.agents.get_mut(&actor).expect("listed");
         // The walk is over: what comes next owns its own speed.
         (a.walker.follower, a.walk_pace) = (None, None);

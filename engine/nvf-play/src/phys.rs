@@ -2075,7 +2075,7 @@ impl PhysState {
     /// something an animation or a script moves away) stands on the straight way from
     /// `from` to `to`, feet to feet, seen at `height` above them; actors left out.
     pub fn keyframed_between(&mut self, from: [f32; 3], to: [f32; 3], height: f32) -> Option<u32> {
-        let _span = bevy::log::info_span!("phys::keyframed_between").entered();
+        let _span = fnv_sim::detail_spans::on().then(|| bevy::log::info_span!("phys::keyframed_between").entered());
         let a = [from[0], from[1], from[2] + height];
         let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -2113,7 +2113,7 @@ impl PhysState {
     /// [`PhysState::npc_spot`] found is where it goes), standing still and not drawn
     /// sliding there. False when it has no character.
     pub fn place_npc(&mut self, id: u32, feet: [f32; 3]) -> bool {
-        let _span = bevy::log::info_span!("phys::place_npc").entered();
+        let _span = fnv_sim::detail_spans::on().then(|| bevy::log::info_span!("phys::place_npc").entered());
         let Some(mut b) = self.npcs.remove(&id) else { return false };
         self.npc_plan_lod.remove(&id);
         self.world.place_character(&mut b.ch, feet);
@@ -2144,7 +2144,7 @@ impl PhysState {
     }
 
     pub fn remove_npc(&mut self, id: u32) {
-        let _span = bevy::log::info_span!("phys::remove_npc").entered();
+        let _span = fnv_sim::detail_spans::on().then(|| bevy::log::info_span!("phys::remove_npc").entered());
         self.npc_plan_lod.remove(&id);
         if let Some(b) = self.npcs.remove(&id) {
             self.left.insert(id, (b.ch.feet, b.sink));
