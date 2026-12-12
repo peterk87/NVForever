@@ -140,18 +140,35 @@ fn same(a: &Request, b: &Request) -> bool {
         && a.target == b.target && a.canvas == b.canvas
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialoguePipboyRetireSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialoguePipboyPrepareSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialoguePipboyPublishSet;
+
+fn dialogue_pipboy_active(request: Option<Res<Request>>, owned: Res<Owned>) -> bool {
+    request.is_some() || owned.request.is_some() || owned.scene.is_some()
+}
+
 pub(crate) fn install(app: &mut App) {
     use bevy::ecs::schedule::common_conditions::resource_exists;
     app.init_resource::<Owned>().init_resource::<ModelCache>().init_resource::<TextureCache>()
         // Retire a changed provider before the sole dialogue raw reader runs.
-        .add_systems(Update, (retire, ApplyDeferred).chain().before(nvf_play::PlaySet::Scripts))
+        .add_systems(Update, (retire, ApplyDeferred).chain().before(nvf_play::PlaySet::Scripts).in_set(DialoguePipboyRetireSet))
         .add_systems(Update, prepare
+            .in_set(DialoguePipboyPrepareSet)
             .run_if(resource_exists::<GameData>)
             .run_if(resource_exists::<ActorWorld>)
             .run_if(resource_exists::<Assets<NifMaterial>>)
             .after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
-        .add_systems(PostUpdate, publish.run_if(resource_exists::<Assets<NifMaterial>>).after(CameraUpdateSystems)
+        .add_systems(PostUpdate, publish.in_set(DialoguePipboyPublishSet).run_if(resource_exists::<Assets<NifMaterial>>).after(CameraUpdateSystems)
             .after(TransformSystems::Propagate));
+    nvf_assets::gate_set(app, Update, DialoguePipboyRetireSet, dialogue_pipboy_active);
+    nvf_assets::gate_set(app, Update, DialoguePipboyPrepareSet, dialogue_pipboy_active);
+    nvf_assets::gate_set(app, PostUpdate, DialoguePipboyPublishSet, dialogue_pipboy_active);
 }
 
 fn remove_view(commands: &mut Commands, request: &Request) {

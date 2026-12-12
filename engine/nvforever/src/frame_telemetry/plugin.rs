@@ -82,7 +82,7 @@ impl Plugin for FrameTelemetryPlugin {
             ),
         )
         .add_systems(Update, collect.in_set(TelemetrySystems::Collect))
-        .add_systems(Last, on_exit);
+        .add_systems(Last, on_exit.in_set(nvf_assets::ExitReportSet));
     }
 }
 

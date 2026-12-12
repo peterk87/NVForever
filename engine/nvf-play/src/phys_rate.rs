@@ -461,7 +461,7 @@ pub(crate) fn setup(app: &mut App) {
         .init_resource::<DisplayPace>()
         .add_systems(Update, pace.after(crate::PlaySet::Input).before(crate::PlaySet::Physics))
         .add_systems(Last, guard)
-        .add_systems(Last, report);
+        .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     if let Ok(v) = std::env::var(SLOW_FRAMES_VAR) {
         match parse_slow_frames(&v) {
             Ok(w) => {

@@ -2364,7 +2364,7 @@ pub fn setup_sky(
         Transform::IDENTITY,
         // A light's shadow casters are the entities on its layers; it lights the views
         // whose layers meet its own, so the main and the reflection camera as before.
-        RenderLayers::from_layers(&[0, SHADOW_LAYER, BODY_LAYER]),
+        RenderLayers::from_layers(&[0, SHADOW_LAYER, BODY_LAYER, crate::grass::GRASS_LAYER]),
         // On the current seamless doors place's slot (place_layers.rs).
         crate::place_layers::SlotAware,
     ));

@@ -79,9 +79,24 @@ const GLARE_LINEAR_SCALE: Vec3 = Vec3::new(1.19, 1.14, 0.64);
 
 pub struct TerminalViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalPointerSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalShowSet;
+
 impl Plugin for TerminalViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (follow_pointer.before(nvf_play::PlaySet::Ui), show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync)));
+        app.add_systems(Update, (follow_pointer.before(nvf_play::PlaySet::Ui).in_set(TerminalPointerSet), show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(TerminalShowSet)));
+        nvf_assets::gate_set(app, Update, TerminalPointerSet, |s: Option<Res<TerminalScreen>>, m: Option<Res<Monitor>>| {
+            s.is_some_and(|s| s.0.is_some()) || m.is_some()
+        });
+        nvf_assets::gate_set(app, Update, TerminalShowSet, |s: Option<Res<TerminalScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

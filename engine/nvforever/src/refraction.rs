@@ -25,7 +25,7 @@ pub struct RefractionPlugin;
 
 impl Plugin for RefractionPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Counts>().add_systems(PostUpdate, count).add_systems(Last, report);
+        app.init_resource::<Counts>().add_systems(PostUpdate, count).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

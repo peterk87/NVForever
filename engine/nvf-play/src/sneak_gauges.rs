@@ -121,7 +121,7 @@ impl Plugin for SneakGaugesPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SneakGauges>()
             .add_systems(Update, (spawn, draw).chain().after(HudSet).in_set(PlaySet::Ui))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         add_setting(
             app,
             Setting {

@@ -610,7 +610,7 @@ impl Plugin for AmbientPlugin {
             // listener under water) and before its play, which plays the region sounds
             // asked for here in the same frame.
             .add_systems(Update, (play, region_sounds).chain().in_set(crate::sfx::SfxStep::Ambient))
-            .add_systems(Last, (release_files, report));
+            .add_systems(Last, (release_files, report.in_set(nvf_assets::ExitReportSet)));
     }
 }
 

@@ -502,7 +502,7 @@ impl LobbyScreen {
         if mode == Mode::Join {
             self.selected = CODE_AT;
         }
-        self.opened = self.frame;
+        self.opened = u32::MAX;
     }
 
     /// The pause menu's Lobby entry: the Lobby menu, on the tab it was left on.
@@ -601,6 +601,23 @@ enum Act {
     Setting(usize),
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct LobbyScreenSet;
+
+fn lobby_screen_active(
+    screen: Res<LobbyScreen>,
+    aid: Res<LobbyAid>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = screen.holds_input()
+        || screen.coop_ask
+        || screen.split_ask.is_some()
+        || !aid.0.is_empty();
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 pub struct LobbyPlugin;
 
 impl Plugin for LobbyPlugin {
@@ -622,7 +639,8 @@ impl Plugin for LobbyPlugin {
             .insert_resource(LobbyAid(aid))
             .add_message::<LobbyRequest>()
             .add_systems(PostStartup, load_switch.after(crate::settings::apply_stored))
-            .add_systems(Update, (input.after(crate::menu::WheelHoldSet), draw).chain().in_set(PlaySet::Ui));
+            .add_systems(Update, (input.after(crate::menu::WheelHoldSet), draw).chain().in_set(PlaySet::Ui).in_set(LobbyScreenSet));
+        nvf_assets::gate_set(app, Update, LobbyScreenSet, lobby_screen_active);
         crate::settings::add_setting(app, coop_row());
         // Greyed while a lobby is open or joined: it stays on (module notes).
         crate::settings::set_disabled_status(app, COOP_KEY, |w| w.get_resource::<LobbyState>().and_then(coop_held));
@@ -871,6 +889,9 @@ fn input(
     let pointer_moved = moved.read().count() > 0;
     let wheel_held = hold.as_deref().is_some_and(|h| h.held());
     screen.frame = frames.map_or(screen.frame.wrapping_add(1), |f| f.0);
+    if screen.opened == u32::MAX {
+        screen.opened = screen.frame;
+    }
     if let Some(l) = loadout.as_deref() {
         if screen.loadout != l.slots {
             screen.loadout = l.slots;

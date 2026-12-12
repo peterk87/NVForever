@@ -642,7 +642,7 @@ impl Plugin for AttackAnimsPlugin {
             .init_resource::<AttackTravel>()
             .add_systems(Update, (start.after(crate::npc_combat::fight).after(crate::use_weapon::shoot), carry.after(crate::locomotion::drive), prefetch.before(start)))
             .add_systems(PostUpdate, grip_check.after(TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

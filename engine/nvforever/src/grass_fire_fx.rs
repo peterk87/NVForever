@@ -102,7 +102,7 @@ impl Plugin for GrassFireFxPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FlameFx>()
             .add_systems(Update, (sync, animate).chain().after(nvf_play::PlaySet::Activation).after(crate::world::stream).run_if(resource_exists::<GrassFires>))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

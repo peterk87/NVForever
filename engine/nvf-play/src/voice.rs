@@ -835,7 +835,7 @@ impl Plugin for VoicePlugin {
             .add_audio_source::<Panned<AudioSource>>()
             .add_audio_source::<Panned<PcmSound>>()
             .add_systems(Update, (load, hook, play).chain().in_set(PlaySet::Ui))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         crate::settings::add_setting(
             app,
             crate::settings::Setting {

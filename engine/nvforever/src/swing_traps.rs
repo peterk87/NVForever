@@ -87,7 +87,7 @@ impl Plugin for SwingTrapsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SwingTraps>()
             .add_systems(Update, (let_go, swing).chain().after(nvf_play::PlaySet::Scripts))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

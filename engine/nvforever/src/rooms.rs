@@ -271,7 +271,7 @@ impl Plugin for RoomsPlugin {
         if self.planes_outdoors && !self.planes_off {
             info!("occlusion: --occlusion-planes-outdoors: the planes of exterior cells hide meshes too");
         }
-        app.insert_resource(Rooms { off: self.off, cycle, planes_off: self.planes_off, planes_outdoors: self.planes_outdoors, planes_cycle, ..default() }).add_systems(Update, (swapped, load, assign, cull).chain().after(crate::draw_distance::apply_ranges)).add_systems(Last, report);
+        app.insert_resource(Rooms { off: self.off, cycle, planes_off: self.planes_off, planes_outdoors: self.planes_outdoors, planes_cycle, ..default() }).add_systems(Update, (swapped, load, assign, cull).chain().after(crate::draw_distance::apply_ranges)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

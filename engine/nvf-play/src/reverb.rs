@@ -499,7 +499,7 @@ fn report(mut exit: MessageReader<AppExit>, room: Res<RoomReverb>, sfx: Option<R
 
 /// Added by [`crate::sfx::SfxPlugin`].
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<RoomReverb>().add_systems(Update, follow.before(crate::PlaySet::Activation)).add_systems(Last, report);
+    app.init_resource::<RoomReverb>().add_systems(Update, follow.before(crate::PlaySet::Activation)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
 }
 
 #[cfg(test)]

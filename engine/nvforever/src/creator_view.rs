@@ -89,12 +89,21 @@ pub struct CreatorViewPlugin {
 #[derive(Resource)]
 struct LightScale(f32);
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CreatorViewSet;
+
 impl Plugin for CreatorViewPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(LightScale(self.light_scale))
             .init_resource::<Hidden>()
             .init_resource::<Studio>()
-            .add_systems(PostUpdate, (lights, clear_view, studio.before(crate::place_layers::follow)).before(TransformSystems::Propagate));
+            .add_systems(PostUpdate, (lights, clear_view, studio.before(crate::place_layers::follow)).before(TransformSystems::Propagate).in_set(CreatorViewSet));
+        nvf_assets::gate_set(app, PostUpdate, CreatorViewSet, |m: Option<Res<nvf_play::creator::CreatorMenu>>, mut was: Local<bool>| {
+            let on = m.is_some_and(|m| m.is_open());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 
