@@ -21,9 +21,17 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::form::FormId;
 use crate::forms::{FormStore, ItemKind};
+
+static NEXT_INV_REV: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_inv_rev() -> u64 {
+    NEXT_INV_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Extra {
@@ -170,7 +178,7 @@ impl Stack {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(into = "BTreeMap<FormId, StackRepr>", from = "BTreeMap<FormId, StackRepr>")]
 pub struct Inventory {
     items: BTreeMap<FormId, Stack>,
@@ -178,6 +186,30 @@ pub struct Inventory {
     /// order), kept in sync on mutations so `equipped_iter()` / `equipped()` /
     /// `is_equipped()` run in O(equipped) instead of scanning every stack in `items` [design].
     equipped_forms: Vec<FormId>,
+    /// Monotonic global-counter revision bumped on every inventory mutation (ignored by
+    /// `PartialEq` and serialization) so script/note/inventory caches can dirty-gate in O(1)
+    /// [design].
+    revision: u64,
+    /// Monotonic global-counter revision bumped whenever the set of equipped items changes
+    /// (`equipped_forms` modified) [design].
+    equipped_revision: u64,
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self {
+            items: BTreeMap::new(),
+            equipped_forms: Vec::new(),
+            revision: next_inv_rev(),
+            equipped_revision: next_inv_rev(),
+        }
+    }
+}
+
+impl PartialEq for Inventory {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items && self.equipped_forms == other.equipped_forms
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -318,6 +350,23 @@ impl Inventory {
         Inventory::default()
     }
 
+    /// Monotonic revision bumped on every mutation to this inventory.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Monotonic revision bumped whenever equipped items change.
+    #[inline]
+    pub fn equipped_revision(&self) -> u64 {
+        self.equipped_revision
+    }
+
+    #[inline]
+    fn bump_revision(&mut self) {
+        self.revision = next_inv_rev();
+    }
+
     /// Synchronize `self.equipped_forms` for a single `item` after a mutation that may
     /// have added, removed, merged, or toggled equipped groups on `item` [design].
     fn sync_equipped(&mut self, item: FormId) {
@@ -340,6 +389,7 @@ impl Inventory {
         } else {
             self.equipped_forms.drain((start + want)..end);
         }
+        self.equipped_revision = next_inv_rev();
     }
 
     /// Add `n` (> 0) of `item` without extra data; returns the new total.
@@ -353,6 +403,7 @@ impl Inventory {
         let s = self.items.entry(item).or_default();
         s.add(extra, n);
         let total = s.total();
+        self.bump_revision();
         if extra.equipped {
             self.sync_equipped(item);
         }
@@ -371,6 +422,9 @@ impl Inventory {
         let out = s.take(n.max(0), pick);
         if s.groups.is_empty() {
             self.items.remove(&item);
+        }
+        if !out.is_empty() {
+            self.bump_revision();
         }
         if out.iter().any(|g| g.0.equipped) {
             self.sync_equipped(item);
@@ -441,6 +495,7 @@ impl Inventory {
         s.groups[i].1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { live: true, equipped: false, ..e }, 1);
+        self.bump_revision();
         if e.equipped {
             self.sync_equipped(item);
         }
@@ -471,6 +526,7 @@ impl Inventory {
         if s.groups.is_empty() {
             self.items.remove(&item);
         }
+        self.bump_revision();
         if was_equipped {
             self.sync_equipped(item);
         }
@@ -490,6 +546,7 @@ impl Inventory {
             g.1 -= 1;
             s.groups.retain(|g| g.1 > 0);
             s.add(Extra { live: false, ..e }, 1);
+            self.bump_revision();
             if e.equipped {
                 self.sync_equipped(item);
             }
@@ -592,6 +649,7 @@ impl Inventory {
         s.groups[i].1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { equipped: true, ..e }, 1);
+        self.bump_revision();
         self.sync_equipped(item);
         true
     }
@@ -608,6 +666,7 @@ impl Inventory {
         for (e, n) in eq {
             s.add(Extra { equipped: true, ..f(e) }, n);
         }
+        self.bump_revision();
         self.sync_equipped(item);
         true
     }
@@ -621,6 +680,7 @@ impl Inventory {
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { condition: (condition < 1.0).then_some(condition.max(0.0)), ..from }, 1);
+        self.bump_revision();
         if from.equipped {
             self.sync_equipped(item);
         }
@@ -636,6 +696,7 @@ impl Inventory {
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { mods, ..from }, 1);
+        self.bump_revision();
         if from.equipped {
             self.sync_equipped(item);
         }
@@ -663,6 +724,7 @@ impl Inventory {
         for (e, n) in eq {
             s.add(e.unequipped(), n);
         }
+        self.bump_revision();
         self.sync_equipped(item);
         true
     }
@@ -677,6 +739,7 @@ impl Inventory {
             self.items.remove(&item);
         }
         if !out.is_empty() {
+            self.bump_revision();
             self.sync_equipped(item);
         }
         out

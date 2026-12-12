@@ -592,16 +592,36 @@ impl TemporarySceneBase {
 }
 
 /// Lazy incremental cell -> materialised-refs index so `GetFirstRef`/`GetRefs` cell
-/// walks avoid scanning every materialised reference in `World::refs` [design].
-#[derive(Default)]
+/// walks avoid scanning every materialised reference in `World::refs`, while also
+/// tracking monotonic `cell_or_base_rev`, `equipped_rev`, and a bounded cell-change log
+/// for incremental script/trigger/effects caches [design].
 struct ChangedCellIndex {
     built: bool,
     by_cell: FormMap<Vec<FormId>>,
-    ref_cell: FormMap<Option<FormId>>,
+    /// Per-materialised-ref `(cell, base, equipped_rev)` (where `equipped_rev` is `0`
+    /// when `inventory` is `None`, else `inv.equipped_revision()`).
+    ref_meta: FormMap<(Option<FormId>, FormId, u64)>,
     dirty: Vec<FormId>,
+    cell_or_base_rev: u64,
+    equipped_rev: u64,
+    cell_change_log: Vec<(u64, FormId)>,
+    cell_full_rev: u64,
 }
 
 impl ChangedCellIndex {
+    fn new(serial: u64) -> Self {
+        Self {
+            built: false,
+            by_cell: FormMap::default(),
+            ref_meta: FormMap::default(),
+            dirty: Vec::new(),
+            cell_or_base_rev: serial,
+            equipped_rev: serial,
+            cell_change_log: Vec::new(),
+            cell_full_rev: serial,
+        }
+    }
+
     #[inline]
     fn mark_dirty(&mut self, id: FormId) {
         if self.built {
@@ -612,46 +632,71 @@ impl ChangedCellIndex {
     fn sync(&mut self, refs: &FormMap<RefState>) {
         if !self.built {
             self.by_cell.clear();
-            self.ref_cell.clear();
+            self.ref_meta.clear();
             self.dirty.clear();
+            self.cell_change_log.clear();
             for (&id, s) in refs {
-                self.ref_cell.insert(id, s.cell);
+                let eq = s.inventory.as_ref().map_or(0, Inventory::equipped_revision);
+                self.ref_meta.insert(id, (s.cell, s.base, eq));
                 if let Some(c) = s.cell {
                     self.by_cell.entry(c).or_default().push(id);
                 }
             }
             self.built = true;
+            self.cell_or_base_rev += 1;
+            self.cell_full_rev = self.cell_or_base_rev;
+            self.equipped_rev += 1;
             return;
         }
         if self.dirty.is_empty() {
             return;
         }
         for id in self.dirty.drain(..) {
-            let new_cell = refs.get(&id).and_then(|s| s.cell);
-            let old_cell = self.ref_cell.get(&id).copied().flatten();
-            if old_cell == new_cell {
-                if new_cell.is_none() && !refs.contains_key(&id) {
-                    self.ref_cell.remove(&id);
-                }
+            let new_meta = refs.get(&id).map(|s| (s.cell, s.base, s.inventory.as_ref().map_or(0, Inventory::equipped_revision)));
+            let old_meta = self.ref_meta.get(&id).copied();
+            if old_meta == new_meta {
                 continue;
             }
-            if let Some(old) = old_cell {
-                if let Some(bucket) = self.by_cell.get_mut(&old) {
-                    if let Some(pos) = bucket.iter().position(|&x| x == id) {
-                        bucket.swap_remove(pos);
+            let old_cell = old_meta.and_then(|m| m.0);
+            let new_cell = new_meta.and_then(|m| m.0);
+            let old_base = old_meta.map(|m| m.1);
+            let new_base = new_meta.map(|m| m.1);
+            let old_eq = old_meta.map_or(0, |m| m.2);
+            let new_eq = new_meta.map_or(0, |m| m.2);
+
+            if old_cell != new_cell {
+                if let Some(old) = old_cell {
+                    if let Some(bucket) = self.by_cell.get_mut(&old) {
+                        if let Some(pos) = bucket.iter().position(|&x| x == id) {
+                            bucket.swap_remove(pos);
+                        }
+                        if bucket.is_empty() {
+                            self.by_cell.remove(&old);
+                        }
                     }
-                    if bucket.is_empty() {
-                        self.by_cell.remove(&old);
+                }
+                if let Some(new) = new_cell {
+                    self.by_cell.entry(new).or_default().push(id);
+                }
+            }
+            if let Some(meta) = new_meta {
+                self.ref_meta.insert(id, meta);
+            } else {
+                self.ref_meta.remove(&id);
+            }
+            if old_cell != new_cell || old_base != new_base {
+                self.cell_or_base_rev += 1;
+                if old_cell != new_cell {
+                    self.cell_change_log.push((self.cell_or_base_rev, id));
+                    if self.cell_change_log.len() > 2048 {
+                        let drop_rev = self.cell_change_log[1023].0;
+                        self.cell_change_log.drain(..1024);
+                        self.cell_full_rev = drop_rev;
                     }
                 }
             }
-            if let Some(new) = new_cell {
-                self.by_cell.entry(new).or_default().push(id);
-                self.ref_cell.insert(id, Some(new));
-            } else if refs.contains_key(&id) {
-                self.ref_cell.insert(id, None);
-            } else {
-                self.ref_cell.remove(&id);
+            if old_eq != new_eq {
+                self.equipped_rev += 1;
             }
         }
     }
@@ -807,6 +852,10 @@ pub struct World<'a> {
     /// currently present in `self.refs`, so `dropped::sync_drawn` iterates O(non-actor drops)
     /// instead of scanning thousands of dynamic actors [design].
     non_actor_created: std::collections::BTreeSet<FormId>,
+    /// Candidate actor dynamic references (`>= FormId::FIRST_DYNAMIC`, NPC_/CREA/LVLN/LVLC)
+    /// currently present in `self.refs`, so `Game::created_actors` iterates O(created actors)
+    /// instead of scanning all dynamic drops and markers [design].
+    actor_created: std::collections::BTreeSet<FormId>,
     next_dynamic: u32,
     rng: ChaCha8Rng,
     /// Co-op replication: the references whose state was reached for writing
@@ -826,7 +875,7 @@ impl<'a> World<'a> {
             roll_level: None,
             refs: FormMap::default(),
             sorted_refs: std::collections::BTreeSet::new(),
-            cell_index: std::sync::Mutex::new(ChangedCellIndex::default()),
+            cell_index: std::sync::Mutex::new(ChangedCellIndex::new(serial)),
             temporary_scene_bases: BTreeMap::new(),
             globals: BTreeMap::new(),
             fine_clock: clock::FineClock::default(),
@@ -869,6 +918,7 @@ impl<'a> World<'a> {
             created_epoch: serial,
             non_actor_created_gen: 1,
             non_actor_created: std::collections::BTreeSet::new(),
+            actor_created: std::collections::BTreeSet::new(),
             next_dynamic: FormId::FIRST_DYNAMIC.0,
             rng: ChaCha8Rng::seed_from_u64(cfg.seed),
             touched: None,
@@ -969,6 +1019,12 @@ impl<'a> World<'a> {
         self.non_actor_created.iter().filter_map(|&id| self.refs.get(&id).map(|s| (id, s)))
     }
 
+    /// Dynamic references (`>= FormId::FIRST_DYNAMIC`) whose base is an actor or actor
+    /// leveled list (`NPC_`, `CREA`, `LVLN`, `LVLC`), in FormID order [design].
+    pub fn actor_created(&self) -> impl Iterator<Item = (FormId, &RefState)> {
+        self.actor_created.iter().filter_map(|&id| self.refs.get(&id).map(|s| (id, s)))
+    }
+
     #[inline]
     fn is_actor_sig(&self, base: FormId) -> bool {
         self.forms.sig(base).is_some_and(|s| matches!(&s, b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"))
@@ -978,12 +1034,21 @@ impl<'a> World<'a> {
     fn note_dynamic_touch(&mut self, id: FormId, base: Option<FormId>) {
         if id >= FormId::FIRST_DYNAMIC {
             let is_actor = base.is_some_and(|b| self.is_actor_sig(b));
-            if !is_actor {
+            if is_actor {
+                self.non_actor_created.remove(&id);
+                if self.refs.contains_key(&id) || base.is_some() {
+                    self.actor_created.insert(id);
+                } else {
+                    self.actor_created.remove(&id);
+                }
+            } else {
                 self.non_actor_created_gen = self.non_actor_created_gen.wrapping_add(1);
                 if self.refs.contains_key(&id) || base.is_some() {
                     self.non_actor_created.insert(id);
+                    self.actor_created.remove(&id);
                 } else {
                     self.non_actor_created.remove(&id);
+                    self.actor_created.remove(&id);
                 }
             }
         }
@@ -1063,6 +1128,45 @@ impl<'a> World<'a> {
         if let Some(bucket) = idx.by_cell.get(&cell) {
             out.extend_from_slice(bucket);
         }
+    }
+
+    /// Monotonic revision bumped whenever any materialised reference's `cell` or `base`
+    /// changes (or a reference is inserted into / removed from `World::refs`). Walking
+    /// within the same cell does not bump this revision [design].
+    pub fn cell_or_base_rev(&self) -> u64 {
+        let mut idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.sync(&self.refs);
+        idx.cell_or_base_rev
+    }
+
+    /// Monotonic revision bumped whenever any materialised reference's equipped items
+    /// change (`Inventory::equipped_revision`) or inventory presence changes [design].
+    pub fn equipped_rev(&self) -> u64 {
+        let mut idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.sync(&self.refs);
+        idx.equipped_rev
+    }
+
+    /// Append references whose `cell` changed since `since_rev` into `out` and return the
+    /// current `cell_or_base_rev`, or `None` if `since_rev` predates the bounded change
+    /// log (caller should rebuild from scratch) [design].
+    pub fn cell_changes_since(&self, since_rev: u64, out: &mut Vec<FormId>) -> Option<u64> {
+        let mut idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.sync(&self.refs);
+        if since_rev < idx.cell_full_rev || since_rev > idx.cell_or_base_rev {
+            return None;
+        }
+        let start = idx.cell_change_log.partition_point(|&(rev, _)| rev <= since_rev);
+        for &(_, id) in &idx.cell_change_log[start..] {
+            out.push(id);
+        }
+        Some(idx.cell_or_base_rev)
+    }
+
+    /// Monotonic revision bumped on every mutation to `ref_levels` [design].
+    #[inline]
+    pub fn ref_levels_rev(&self) -> u64 {
+        self.ref_levels_rev
     }
 
     /// [design, #2538] The applicable lock (`World::lock_source`), from runtime state
@@ -2707,6 +2811,7 @@ impl<'a> World<'a> {
             self.sorted_refs.remove(id);
             self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(*id);
             self.non_actor_created.remove(id);
+            self.actor_created.remove(id);
             self.note_presence(Some(*id));
             // Made anew: its level is fixed again when the cell is entered.
             if self.ref_levels.remove(id).is_some() {
@@ -3386,7 +3491,9 @@ impl<'a> World<'a> {
         w.refs = s.refs.iter().map(|(&k, v)| (k, v.clone())).collect();
         w.sorted_refs = s.refs.keys().copied().collect();
         for (&id, r) in s.refs.range(FormId::FIRST_DYNAMIC..) {
-            if !w.is_actor_sig(r.base) {
+            if w.is_actor_sig(r.base) {
+                w.actor_created.insert(id);
+            } else {
                 w.non_actor_created.insert(id);
             }
         }

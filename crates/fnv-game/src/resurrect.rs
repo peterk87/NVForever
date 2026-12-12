@@ -117,6 +117,9 @@ impl Game<'_> {
             e.rolls += 1;
         }
         let rolls = e.rolls;
+        if regenerated {
+            self.rolls_rev = self.rolls_rev.wrapping_add(1);
+        }
         if was_culled {
             self.script_looks.critical_changed.push(r);
         }
