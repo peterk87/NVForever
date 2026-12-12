@@ -81,8 +81,22 @@ pub(crate) use clouds::ReflectedClouds;
 /// (which would otherwise sample the texture it renders into).
 pub const WATER_LAYER: usize = 1;
 
-/// The reflection texture's size relative to the window.
+/// The reflection texture's size relative to the window (legacy full-cost path).
 const SCALE: u32 = 2;
+
+/// Lighter water reflection camera (B10): quarter-res render target, no `Transmissive3d`
+/// copy (`ScreenSpaceTransmission { steps: 0 }`), coarser light cluster grid (`FixedZ`
+/// 256 / 8 slices), and grass omitted via [`crate::grass::GRASS_LAYER`]. Read once from
+/// `NVF_REFLECTION_LIGHT` (default ON; `=0` restores half-res reflection with grass,
+/// default transmission copy, and default cluster grid).
+pub fn reflection_light_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_REFLECTION_LIGHT").map_or(true, |v| v.trim() != "0"))
+}
+
+fn reflection_scale() -> u32 {
+    if reflection_light_enabled() { 4 } else { SCALE }
+}
 
 /// Cells (in grid steps from the camera's cell) searched for the water to reflect in.
 const SEARCH: i32 = 2;
@@ -140,15 +154,22 @@ impl Plugin for ReflectionPlugin {
 }
 
 fn texture_size(window: &Window) -> Extent3d {
+    let scale = reflection_scale();
     Extent3d {
-        width: (window.physical_width() / SCALE).max(1),
-        height: (window.physical_height() / SCALE).max(1),
+        width: (window.physical_width() / scale).max(1),
+        height: (window.physical_height() / scale).max(1),
         depth_or_array_layers: 1,
     }
 }
 
 fn setup_reflection(mut commands: Commands, mut images: ResMut<Assets<Image>>, window: Query<&Window, With<PrimaryWindow>>) {
-    let size = window.single().map(texture_size).unwrap_or(Extent3d { width: 640, height: 400, depth_or_array_layers: 1 });
+    let light = reflection_light_enabled();
+    let fallback = if light {
+        Extent3d { width: 320, height: 200, depth_or_array_layers: 1 }
+    } else {
+        Extent3d { width: 640, height: 400, depth_or_array_layers: 1 }
+    };
+    let size = window.single().map(texture_size).unwrap_or(fallback);
     // Linear HDR, not tonemapped: the water shader mixes it with lit colours and
     // tonemaps the result.
     let mut image = Image::new_uninit(
@@ -159,7 +180,17 @@ fn setup_reflection(mut commands: Commands, mut images: ResMut<Assets<Image>>, w
     );
     image.texture_descriptor.usage |= TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = images.add(image);
-    commands.spawn((
+    // The world without the water, and the player's seen body. Not the first-person
+    // arms, weapon and Pip-Boy (`sky::ARMS_LAYER`): they float before the eye, and
+    // mirrored they hung over the reflected scenery. Keep the flat sky until the
+    // mirror's own volume has rendered and the mirror can draw its dome. With
+    // `NVF_REFLECTION_LIGHT` on (default), grass (`grass::GRASS_LAYER`) is also omitted.
+    let layers = if light {
+        RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER, MIRROR_CLOUD_LAYER])
+    } else {
+        RenderLayers::from_layers(&[0, crate::grass::GRASS_LAYER, crate::sky::BODY_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER, MIRROR_CLOUD_LAYER])
+    };
+    let mut cam = commands.spawn((
         Name::new("Reflection camera"),
         ReflectionCamera,
         Camera3d::default(),
@@ -173,14 +204,25 @@ fn setup_reflection(mut commands: Commands, mut images: ResMut<Assets<Image>>, w
         bevy::core_pipeline::prepass::DepthPrepass,
         Projection::Perspective(PerspectiveProjection::default()),
         crate::sky::initial_fog(),
-        // The world without the water, and the player's seen body. Not the first-person
-        // arms, weapon and Pip-Boy (`sky::ARMS_LAYER`): they float before the eye, and
-        // mirrored they hung over the reflected scenery. Keep the flat sky until the
-        // mirror's own volume has rendered and the mirror can draw its dome.
-        RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER, MIRROR_CLOUD_LAYER]),
+        layers,
         // On the current seamless doors place's slot (place_layers.rs).
         crate::place_layers::SlotAware,
     ));
+    if light {
+        // Keep `ScreenSpaceTransmission` attached so `VIEW_TRANSMISSION_TEXTURE` stays set
+        // (zero extra pipeline variants), with `steps: 0` so Bevy skips allocating/copying
+        // the transmission texture (shaders guard `textureDimensions.x <= 1u`), and use a
+        // coarse light cluster grid for the quarter-res reflection target.
+        cam.insert((
+            bevy::pbr::ScreenSpaceTransmission { steps: 0, ..default() },
+            bevy::light::cluster::ClusterConfig::FixedZ {
+                total: 256,
+                z_slices: 8,
+                z_config: bevy::light::cluster::ClusterZConfig::default(),
+                dynamic_resizing: true,
+            },
+        ));
+    }
     commands.insert_resource(Reflection { image });
 }
 

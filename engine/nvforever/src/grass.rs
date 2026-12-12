@@ -13,6 +13,7 @@
 use crate::fade::CellFade;
 use crate::world::{bevy_to_game, WorldData};
 use bevy::asset::{embedded_asset, RenderAssetUsages};
+use bevy::camera::visibility::RenderLayers;
 use bevy::ecs::system::SystemParam;
 use bevy::light::{NotShadowCaster, NvfDirectionalShadowOnly};
 use bevy::math::Affine3A;
@@ -34,6 +35,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub type GrassMaterial = ExtendedMaterial<StandardMaterial, GrassSway>;
+
+/// Render layer for grass chunks: seen by the main, scope, and JIP extra cameras and lit/cast
+/// by the sun, omitted from the water `ReflectionCamera` when `NVF_REFLECTION_LIGHT` is on.
+pub const GRASS_LAYER: usize = 34;
 
 const SHADER: &str = "embedded://nvforever/grass.wesl";
 
@@ -453,6 +458,7 @@ impl GrassCtx<'_> {
                     Mesh3d(models.meshes.add(mesh)),
                     MeshMaterial3d(material),
                     Transform::IDENTITY,
+                    RenderLayers::layer(GRASS_LAYER),
                     chunk,
                 ));
                 if !cast_shadows {
