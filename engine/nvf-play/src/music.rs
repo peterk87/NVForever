@@ -1388,7 +1388,7 @@ impl Plugin for MusicPlugin {
             .add_systems(Startup, init)
             // Its stingers are sound effects: before sfx plays them (crate::sfx::SfxSet).
             .add_systems(Update, (cues.after(crate::PlaySet::Scripts), script_markers, play.after(crate::PlaySet::Activation), mix_tracks).chain().before(crate::sfx::SfxSet))
-            .add_systems(Last, (release_files, report));
+            .add_systems(Last, (release_files, report.in_set(nvf_assets::ExitReportSet)));
         crate::settings::add_setting(
             app,
             crate::settings::Setting {

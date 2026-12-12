@@ -2703,10 +2703,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Actors of the next ring of cells read and prepared before they come into range.
     .insert_resource(readahead::ReadAhead::from_env())
     .add_systems(Update, readahead::read_ahead.run_if(world::world_not_held).after(world::stream).after(world::draw_waiting_actors))
-    .add_systems(Last, readahead::report)
+    .add_systems(Last, readahead::report.in_set(nvf_assets::ExitReportSet))
     .init_resource::<stream_pace::StreamPace>()
     .add_systems(First, stream_pace::follow)
-    .add_systems(Last, stream_pace::report)
+    .add_systems(Last, stream_pace::report.in_set(nvf_assets::ExitReportSet))
     .init_resource::<AnimCost>()
     .add_systems(Update, advance_animations)
     .add_systems(Update, particles::sync_idle_materials.after(anim_objects::hold).before(nvf_assets::material_anim::bind_rig_materials))
@@ -2731,7 +2731,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .after(advance_animations)
             .after(nvf_play::PlaySet::Scripts),
     )
-    .add_systems(Last, activators::report)
+    .add_systems(Last, activators::report.in_set(nvf_assets::ExitReportSet))
     .add_plugins(nvf_play::doors::DoorsPlugin)
     .add_plugins(destroyed::DestroyedPlugin)
     .add_plugins(view_hold::ViewHoldPlugin)
@@ -2748,13 +2748,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
     .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes.run_if(world::legacy_late_mesh_respecialize)).chain())
-    .add_systems(Last, world::report)
+    .add_systems(Last, world::report.in_set(nvf_assets::ExitReportSet))
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
     // Clips that drive actors' part materials (the Securitron screens), once posed.
     .add_systems(Update, actor_materials::pose.after(locomotion::drive).run_if(nvf_play::photo_mode::view_live))
     .init_resource::<actor_materials::PlayerRigMaterials>()
     .add_systems(Update, actor_materials::pose_player.after(nvf_play::player::BodySet))
-    .add_systems(Update, timelapse.after(sky::update_sky))
+    .add_systems(Update, timelapse.after(sky::update_sky).in_set(TimelapseSet))
     // Only the sun's casters that can shade the view's slice of each cascade (#1378).
     // Placed models' and effect models' billboard nodes face the camera (#2549).
     .add_systems(PostUpdate, world::face_camera.before(bevy::transform::TransformSystems::Propagate))
@@ -2769,17 +2769,17 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if !cfg!(target_os = "android") {
         app.add_plugins(reports::ReportsPlugin { plugins: args.plugins.clone(), data: args.data().to_path_buf(), mo2: fnv_install::mo2::usvfs_loaded(), mo2_folders: report_mo2_folders(&args), handoff: args.handoff.is_some(), start_kind: if args.load.is_some() { "save_load" } else { "new_game" } });
     }
-    app.add_systems(Last, (crash::note_place, crash::test_device_lost, events_log::note_context, stray_commands::report, stall_watch::frame))
+    app.add_systems(Last, (crash::note_place, crash::test_device_lost, events_log::note_context, stray_commands::report.in_set(nvf_assets::ExitReportSet), stall_watch::frame))
     // After Bevy's window-closed exit, which writes AppExit in Last too: before it, closing
     // the window left no clean-exit line and the run was reported as a native crash (#2203).
-    .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems));
+    .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems).in_set(nvf_assets::ExitReportSet));
     if let Some(probe) = actor_feet::from_env() {
         app.insert_resource(probe).add_systems(Last, actor_feet::probe);
     }
     if let Some(radius) = args.actor_turn_test {
         app.insert_resource(locomotion::TurnTest { radius, started: 0, finished: 0, degrees: 0.0 })
             .add_systems(Update, locomotion::turn_test.before(locomotion::turn_to))
-            .add_systems(Last, locomotion::turn_test_report);
+            .add_systems(Last, locomotion::turn_test_report.in_set(nvf_assets::ExitReportSet));
     }
     if args.new_game {
         app.insert_resource(nvf_play::script::NewGame);
@@ -3044,13 +3044,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.init_resource::<idles::Idles>()
             .init_resource::<idles::IdleHolds>()
             .add_systems(Update, idles::drive.after(nvf_play::PlaySet::Scripts).after(residents::drive).before(locomotion::walk_test))
-            .add_systems(Last, idles::report);
+            .add_systems(Last, idles::report.in_set(nvf_assets::ExitReportSet));
         // The props idles hold (anim_objects.rs): after the idles started and ended.
         app.init_resource::<anim_objects::AnimObjects>()
             .add_systems(Startup, anim_objects::read)
             .add_systems(Update, anim_objects::hold.after(idles::drive).before(advance_animations))
             .add_systems(Update, idles::play_npc_sequences.after(idles::drive).before(locomotion::drive))
-            .add_systems(Last, anim_objects::report);
+            .add_systems(Last, anim_objects::report.in_set(nvf_assets::ExitReportSet));
     }
     app.init_resource::<idles::PlayerIdles>();
     if let Some(f) = furnishings {
@@ -3058,7 +3058,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.insert_resource(f)
             .add_systems(Startup, furniture::log_startup)
             .add_systems(Update, (furniture::seat_orders, furniture::drive_actors).chain().after(nav::drive).before(locomotion::walk_test))
-            .add_systems(Last, furniture::report);
+            .add_systems(Last, furniture::report.in_set(nvf_assets::ExitReportSet));
     }
     if !args.pilot.is_empty() || args.pilot_follow {
         app.add_plugins(pilot::PilotPlugin { follow: args.pilot_follow, chains: args.pilot.clone(), expect: args.pilot_expect.clone(), out: args.pilot_out.clone(), campaign: args.pilot_campaign, set_given: args.pilot_given, god: !args.pilot_no_god, known: args.pilot_known.clone(), save_load: args.pilot_save_load, minutes: args.pilot_minutes, from: args.pilot_from });
@@ -3079,14 +3079,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             (nav::drive.after(world::stream).after(readahead::read_ahead), nav::follow_camera.after(fly::fly).before(world::stream), nav::draw.after(nav::drive)),
         ).add_systems(
             Last,
-            nav::report,
+            nav::report.in_set(nvf_assets::ExitReportSet),
         );
         if let Some(r) = residents {
             app.insert_resource(r)
                 .add_systems(Startup, residents::log_startup)
                 .add_systems(Update, residents::drive.after(world::stream).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
                 .add_systems(Update, residents::melee_knockback::arrange.after(residents::drive).run_if(resource_exists::<nvf_play::MeleeKnockbackAid>))
-                .add_systems(Last, residents::report.after(bevy::window::ExitSystems));
+                .add_systems(Last, residents::report.after(bevy::window::ExitSystems).in_set(nvf_assets::ExitReportSet));
             // Patrols and sandboxes go on after a load where the save had them.
             if play.is_some() {
                 nvf_play::save::add_save_hook(&mut app, residents::SAVE_HOOK);
@@ -3095,7 +3095,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.init_resource::<door_fade::DoorFades>()
                 .add_message::<nvf_play::world_sounds::DoorPassed>()
                 .add_systems(Update, door_fade::fade.after(residents::drive).before(locomotion::walk_test))
-                .add_systems(Last, door_fade::report);
+                .add_systems(Last, door_fade::report.in_set(nvf_assets::ExitReportSet));
         }
         if play.is_none() {
             // Travellers' door trips (and the camera following one) use the play mode's
@@ -3298,6 +3298,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Test aid `NVF_PLAY_TEST_UPDATE_EXECUTOR`: `multi` puts Bevy's default back everywhere;
     // `update-only` keeps only `Update` single-threaded (#2059 baseline) for A/B checks.
     // Measurements: docs/design/frame-rate-audit.md, section 9.
+    nvf_assets::configure_exit_reports(&mut app);
+    nvf_assets::gate_set(&mut app, Update, TimelapseSet, |sky: Res<sky::SkyState>| sky.time_scale > 0.0 && sky.interior.is_none());
     app.add_plugins(SingleThreadedSchedulesPlugin(ScheduleExecutorMode::from_env()));
     app.add_plugins(SkipCleanUiLayoutPlugin);
     if let Some(job) = benchmark {
@@ -4008,6 +4010,9 @@ fn write_frame_json(out: &std::path::Path, image: &std::path::Path, args: &Args,
 /// one log line per whole game hour, and with --timelapse a screenshot every
 /// --timelapse-step game minutes.
 #[allow(clippy::too_many_arguments)]
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TimelapseSet;
+
 fn timelapse(
     mut last: Local<Option<i32>>,
     mut seen: Local<u32>,

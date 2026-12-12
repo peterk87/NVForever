@@ -56,7 +56,7 @@ impl Plugin for TalkClipsPlugin {
         app.init_resource::<TalkStats>()
             .init_resource::<Folders>()
             .add_systems(Update, (attach, levels).chain().before(crate::locomotion::drive).after(nvf_play::PlaySet::Scripts))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

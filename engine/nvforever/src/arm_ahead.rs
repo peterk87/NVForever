@@ -98,6 +98,6 @@ pub struct ArmAheadPlugin;
 
 impl Plugin for ArmAheadPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ArmAhead>().add_systems(Last, report);
+        app.init_resource::<ArmAhead>().add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }

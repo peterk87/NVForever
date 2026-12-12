@@ -85,9 +85,18 @@ const CARD_SPREAD: f32 = 1.5;
 const STACK_MAX: u32 = 20;
 pub struct BlackjackViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct BlackjackViewSet;
+
 impl Plugin for BlackjackViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync));
+        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(BlackjackViewSet));
+        nvf_assets::gate_set(app, Update, BlackjackViewSet, |s: Option<Res<BlackjackScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

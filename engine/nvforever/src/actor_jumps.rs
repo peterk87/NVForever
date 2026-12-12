@@ -43,7 +43,7 @@ impl Plugin for ActorJumpsPlugin {
         app.add_message::<ActorAir>()
             .init_resource::<JumpStats>()
             .add_systems(Update, (count, air_changes).after(crate::locomotion::drive))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         if self.physics {
             app.add_systems(Update, in_air.after(nvf_play::PlaySet::Scripts).after(crate::residents::drive).after(crate::nav::drive).before(crate::locomotion::walk_test));
         }

@@ -595,7 +595,7 @@ impl Plugin for ObjectAnimsPlugin {
             .add_systems(Update, publish_sequences.before(nvf_play::PlaySet::Scripts))
             // Actors' groups (actor_groups.rs): before their idles advance and they are posed.
             .add_systems(Update, crate::actor_groups::drive.after(drive).before(crate::idles::drive).before(crate::locomotion::walk_test))
-            .add_systems(Last, (report, crate::actor_groups::report));
+            .add_systems(Last, (report, crate::actor_groups::report).in_set(nvf_assets::ExitReportSet));
     }
 }
 

@@ -143,11 +143,36 @@ impl Overlay {
 /// (`settings::given_switches`), `None` when the run has no settings page.
 pub struct PerfOverlayPlugin(pub bool, pub Option<nvf_play::settings::GivenSwitches>);
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PerfSwitchSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PerfNoteGpuSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PerfSampleSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PerfDrawSet;
+
 impl Plugin for PerfOverlayPlugin {
     fn build(&self, app: &mut App) {
         // In Update: the panel is drawn at the UI scale, fixed once the INI is read
         // (`nvf_play::interface::fix_ui_scale`, PostStartup).
-        app.insert_resource(FpsCounter { show: self.0, ..default() }).init_resource::<Overlay>().add_systems(Update, (switch, split::note_gpu_frame, sample, draw).chain());
+        app.insert_resource(FpsCounter { show: self.0, ..default() }).init_resource::<Overlay>().add_systems(
+            Update,
+            (
+                switch.in_set(PerfSwitchSet),
+                split::note_gpu_frame.in_set(PerfNoteGpuSet),
+                sample.in_set(PerfSampleSet),
+                draw.in_set(PerfDrawSet),
+            )
+                .chain(),
+        );
+        nvf_assets::gate_set(app, Update, PerfSwitchSet, resource_changed::<FpsCounter>);
+        nvf_assets::gate_set(app, Update, PerfNoteGpuSet, split::note_gpu_active);
+        nvf_assets::gate_set(app, Update, PerfSampleSet, sample_active);
+        nvf_assets::gate_set(app, Update, PerfDrawSet, draw_active);
         // The GPU timestamps are a plugin, added now or not at all: from the INI as the
         // settings will apply it (`split::timestamps_at_start`).
         split::build(app, split::timestamps_at_start(self.0, self.1.as_ref()));
@@ -156,6 +181,14 @@ impl Plugin for PerfOverlayPlugin {
     fn finish(&self, app: &mut App) {
         split::finish(app);
     }
+}
+
+fn sample_active(counter: Res<FpsCounter>, generated: Option<Res<GeneratedFrames>>) -> bool {
+    counter.show || generated.is_some()
+}
+
+fn draw_active(counter: Res<FpsCounter>, overlay: Res<Overlay>) -> bool {
+    counter.show || overlay.dirty
 }
 
 /// A change of the switches: a new showing starts from the waiting text, not the last

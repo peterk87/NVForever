@@ -323,7 +323,7 @@ impl Plugin for DecalsPlugin {
         app.init_resource::<DecalConfig>()
             .init_resource::<Decals>()
             .add_systems(Update, (place, fade).chain().after(crate::shot_fx::ShotFxSet).run_if(resource_exists::<Combat>))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

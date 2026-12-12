@@ -67,7 +67,7 @@ impl Plugin for OutfitsPlugin {
         app.init_resource::<OutfitStats>()
             .init_resource::<PendingCreatureReloads>()
             .add_systems(Update, (follow_inventory.after(crate::weapons::drop_broken), arm_creatures.after(follow_inventory).after(crate::creature_stance::StanceAttach).after(crate::weapons::drop_broken)))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

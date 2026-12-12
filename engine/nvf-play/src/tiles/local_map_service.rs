@@ -470,6 +470,13 @@ pub struct LocalMapService {
     land_world: Option<u32>,
 }
 
+impl LocalMapService {
+    /// Whether any local-map recipient or background cleanup work is active.
+    pub fn has_work(&self) -> bool {
+        !self.registrations.is_empty() || !self.states.is_empty() || self.active_canceled_jobs > 0
+    }
+}
+
 impl Default for LocalMapService {
     fn default() -> Self {
         Self::with_budget(ServiceBudget::default())

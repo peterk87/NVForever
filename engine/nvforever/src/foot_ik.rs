@@ -151,7 +151,7 @@ impl Plugin for FootIkPlugin {
         app.insert_resource(FootIkSettings { enabled: self.enabled })
             .init_resource::<FootIkStats>()
             .add_systems(Update, (attach, place).chain().after(crate::locomotion::drive).after(nvf_play::player::BodySet).after(crate::npc_diagonal::turn))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

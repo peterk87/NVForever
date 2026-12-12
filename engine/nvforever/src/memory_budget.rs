@@ -316,7 +316,7 @@ pub struct MemoryBudgetPlugin;
 
 impl Plugin for MemoryBudgetPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<MemoryBudget>().add_systems(Startup, read_budgets).add_systems(Update, watch_use).add_systems(Last, say_peak);
+        app.init_resource::<MemoryBudget>().add_systems(Startup, read_budgets).add_systems(Update, watch_use).add_systems(Last, say_peak.in_set(nvf_assets::ExitReportSet));
     }
 
     /// Tune `MeshAllocatorSettings` on high-VRAM GPUs before the first frame allocates

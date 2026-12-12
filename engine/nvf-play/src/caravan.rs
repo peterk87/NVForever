@@ -481,14 +481,40 @@ impl Plugin for CaravanPlugin {
             .add_message::<CaravanInput>()
             .add_systems(
                 Update,
-                (run_aid, scripts_open, open, (keys, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade)
+                (
+                    run_aid.in_set(CaravanAidSet),
+                    scripts_open,
+                    open.in_set(CaravanOpenSet),
+                    ((keys, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade)
+                        .chain()
+                        .in_set(CaravanActiveSet),
+                )
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
             )
             .add_systems(OnExit(PlayState::Menu), close)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, CaravanAidSet, |a: Res<CaravanAid>| !a.steps.is_empty());
+        nvf_assets::gate_set(app, Update, CaravanOpenSet, |m: Res<Messages<OpenCaravan>>| !m.is_empty());
+        nvf_assets::gate_set(app, Update, CaravanActiveSet, caravan_drawn);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CaravanAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CaravanOpenSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CaravanActiveSet;
+
+fn caravan_drawn(s: Res<CaravanScreen>, mut was: Local<bool>) -> bool {
+    let on = s.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 fn run_aid(time: AidTime, mut aid: ResMut<CaravanAid>, mut open: MessageWriter<OpenCaravan>, mut input: MessageWriter<CaravanInput>, mut screen: ResMut<CaravanScreen>, mut sim: ResMut<SimState>, mut script: Option<ResMut<ScriptState>>) {

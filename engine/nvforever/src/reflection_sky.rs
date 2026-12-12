@@ -1504,7 +1504,7 @@ impl Plugin for ReflectionSkyPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ReflectionSky::new(self.row, self.authored))
             .add_systems(Update, produce.after(crate::sky::update_sky))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
