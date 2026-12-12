@@ -109,7 +109,9 @@ impl Compiler {
                     .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
                 let info = naga::valid::Validator::new(
                     naga::valid::ValidationFlags::all(),
-                    naga::valid::Capabilities::default(),
+                    naga::valid::Capabilities::default()
+                        | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY
+                        | naga::valid::Capabilities::TEXTURE_AND_SAMPLER_BINDING_ARRAY_NON_UNIFORM_INDEXING,
                 )
                 .validate(&module)
                 .unwrap_or_else(|error| panic!("{}", error.emit_to_string(&wgsl)));
