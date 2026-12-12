@@ -75,13 +75,26 @@ struct HalfFov {
     drawn: f32,
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SplitGiveBackSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SplitPutOnSet;
+
 pub struct SplitViewPlugin;
 
 impl Plugin for SplitViewPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HalfAspect>()
-            .add_systems(First, give_back)
-            .add_systems(PostUpdate, put_on.after(nvf_play::kill_cam::KillCamPlace).before(CameraUpdateSystems));
+            .add_systems(First, give_back.in_set(SplitGiveBackSet))
+            .add_systems(PostUpdate, put_on.after(nvf_play::kill_cam::KillCamPlace).before(CameraUpdateSystems).in_set(SplitPutOnSet));
+        nvf_assets::gate_set(app, First, SplitGiveBackSet, |q: Query<(), With<HalfFov>>| !q.is_empty());
+        nvf_assets::gate_set(app, PostUpdate, SplitPutOnSet, |p1: Option<Res<nvf_play::split_screen::SplitScreen>>, p2: Option<Res<nvf_play::split_screen::PlayerTwo>>, mut was: Local<bool>| {
+            let on = split_on(p1.as_deref(), p2.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

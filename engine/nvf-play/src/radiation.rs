@@ -197,7 +197,7 @@ impl Plugin for RadiationPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RadLog>()
             .add_systems(Update, (tell_water, watch, geiger, draw).chain().in_set(PlaySet::Ui).after(crate::hud::HudSet))
-            .add_systems(Last, summary);
+            .add_systems(Last, summary.in_set(nvf_assets::ExitReportSet));
     }
 }
 

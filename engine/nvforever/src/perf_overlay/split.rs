@@ -293,17 +293,26 @@ pub fn build(app: &mut App, timestamps: bool) {
         .init_resource::<MainSpan>()
         .init_resource::<ExtractSpan>()
         .init_resource::<GpuFrames>()
-        .add_systems(First, extract_end.before(main_begin))
-        .add_systems(First, main_begin.before(bevy::time::TimeSystems))
-        .add_systems(Last, main_end.before(crate::frame_pace::cap_rate))
-        .add_systems(Last, extract_begin.after(crate::frame_pace::cap_rate));
+        .add_systems(First, extract_end.before(main_begin).in_set(ExtractEndSet))
+        .add_systems(First, main_begin.before(bevy::time::TimeSystems).in_set(MainBeginSet))
+        .add_systems(Last, main_end.before(crate::frame_pace::cap_rate).in_set(MainEndSet))
+        .add_systems(Last, extract_begin.after(crate::frame_pace::cap_rate).in_set(ExtractBeginSet));
+    nvf_assets::gate_set(app, First, ExtractEndSet, has_extract_span);
+    nvf_assets::gate_set(app, First, MainBeginSet, main_begin_active);
+    nvf_assets::gate_set(app, Last, MainEndSet, has_main_span);
+    nvf_assets::gate_set(app, Last, ExtractBeginSet, extract_begin_active);
     if let Some(render) = app.get_sub_app_mut(RenderApp) {
         render
             .insert_resource(clock.clone())
             .init_resource::<RenderSpan>()
-            .add_systems(Render, render_begin.before(RenderSystems::ExtractCommands))
-            .add_systems(Render, (wait_begin.before(bevy::render::view::prepare_windows), wait_end.after(bevy::render::view::prepare_windows)).in_set(RenderSystems::PrepareViews))
-            .add_systems(Render, render_end.after(RenderSystems::PostCleanup));
+            .add_systems(Render, render_begin.before(RenderSystems::ExtractCommands).in_set(RenderBeginSet))
+            .add_systems(Render, (wait_begin.before(bevy::render::view::prepare_windows), wait_end.after(bevy::render::view::prepare_windows)).in_set(RenderSystems::PrepareViews).in_set(RenderSpanSet))
+            .add_systems(Render, render_end.after(RenderSystems::PostCleanup).in_set(RenderSpanSet));
+        if nvf_assets::gate_idle_systems() {
+            render
+                .configure_sets(Render, RenderBeginSet.run_if(render_begin_active))
+                .configure_sets(Render, RenderSpanSet.run_if(has_render_span));
+        }
     }
 }
 
@@ -452,6 +461,52 @@ fn gate_showing(world: &mut World) {
             }
         }
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ExtractEndSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MainBeginSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MainEndSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ExtractBeginSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RenderBeginSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RenderSpanSet;
+
+fn main_begin_active(clock: Res<SplitClock>, span: Res<MainSpan>) -> bool {
+    clock.0.is_on() || span.0.is_some()
+}
+
+fn has_main_span(span: Res<MainSpan>) -> bool {
+    span.0.is_some()
+}
+
+fn extract_begin_active(clock: Res<SplitClock>, span: Res<ExtractSpan>) -> bool {
+    clock.0.is_on() || span.0.is_some()
+}
+
+fn has_extract_span(span: Res<ExtractSpan>) -> bool {
+    span.0.is_some()
+}
+
+fn render_begin_active(clock: Res<SplitClock>, span: Res<RenderSpan>) -> bool {
+    clock.0.is_on() || span.began.is_some() || span.wait_began.is_some()
+}
+
+fn has_render_span(span: Res<RenderSpan>) -> bool {
+    span.began.is_some()
+}
+
+pub(super) fn note_gpu_active(clock: Res<SplitClock>, frames: Res<GpuFrames>) -> bool {
+    clock.0.is_on() || !frames.0.is_empty()
 }
 
 fn main_begin(clock: Res<SplitClock>, mut span: ResMut<MainSpan>) {

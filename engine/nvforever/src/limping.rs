@@ -64,7 +64,7 @@ impl Plugin for LimpingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<LimpStats>()
             .add_systems(Update, limp.after(nvf_play::PlaySet::Scripts).before(crate::locomotion::walk_test))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

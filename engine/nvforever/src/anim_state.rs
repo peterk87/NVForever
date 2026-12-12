@@ -61,7 +61,7 @@ impl Plugin for AnimStatePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<AnimStats>()
             .add_systems(Update, tell.after(crate::locomotion::drive).after(nvf_play::player::BodySet).after(crate::idles::drive))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

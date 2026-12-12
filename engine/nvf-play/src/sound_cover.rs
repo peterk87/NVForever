@@ -129,7 +129,7 @@ pub struct SoundCoverPlugin;
 
 impl Plugin for SoundCoverPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SoundCover>().add_systems(Last, (take_one_shots, report));
+        app.init_resource::<SoundCover>().add_systems(Last, (take_one_shots, report.in_set(nvf_assets::ExitReportSet)));
         add_setting(
             app,
             Setting {

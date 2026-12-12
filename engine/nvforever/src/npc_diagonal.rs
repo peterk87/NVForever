@@ -191,7 +191,7 @@ impl Plugin for NpcDiagonalPlugin {
             .init_resource::<NpcDiagonalStats>()
             .add_systems(Update, (attach, turn).chain().after(crate::locomotion::drive).before(crate::head_look::track))
             .add_systems(PostUpdate, measure.after(TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

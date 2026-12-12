@@ -102,7 +102,7 @@ impl Plugin for NpcStimpaksPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<NpcStimpaks>()
             .add_systems(Update, drive.after(nvf_play::PlaySet::Scripts).after(crate::npc_combat::fight).before(crate::idles::drive))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

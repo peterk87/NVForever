@@ -198,7 +198,7 @@ impl Plugin for DetectionPlugin {
         app.init_resource::<DetectionState>()
             .add_message::<crate::coop::PuppetShot>()
             .add_systems(Update, measure.after(nvf_play::PlaySet::Scripts).before(crate::residents::drive))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

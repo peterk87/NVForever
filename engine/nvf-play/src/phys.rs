@@ -2551,7 +2551,7 @@ impl Plugin for PhysPlugin {
             .init_resource::<ObjectPoses>()
             .init_resource::<FrameTimes>()
             .add_systems(Startup, init_phys)
-            .add_systems(Last, (frame_times, report).chain())
+            .add_systems(Last, (frame_times, report.in_set(nvf_assets::ExitReportSet)).chain())
             .add_message::<crate::RefRepose>()
             .add_message::<StageEvent>()
             .add_systems(

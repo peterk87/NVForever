@@ -189,6 +189,16 @@ impl Glow {
     }
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct VatsHighlightSet;
+
+fn vats_highlight_active(vats: Option<Res<nvf_play::vats_mode::VatsMode>>, mut was: Local<bool>) -> bool {
+    let on = vats.is_some_and(|v| v.phase != nvf_play::vats_mode::Phase::Off);
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 pub struct VatsHighlightPlugin;
 
 impl Plugin for VatsHighlightPlugin {
@@ -196,8 +206,9 @@ impl Plugin for VatsHighlightPlugin {
         bevy::asset::embedded_asset!(app, "vats_mask.wesl");
         app.add_plugins(bevy::ui_render::UiMaterialPlugin::<PartMaskMaterial>::default())
             .init_resource::<Glow>()
-            .add_systems(Update, (glow, view).chain().after(nvf_play::vats_mode::VatsUpdate))
-            .add_systems(Last, report);
+            .add_systems(Update, (glow, view).chain().after(nvf_play::vats_mode::VatsUpdate).in_set(VatsHighlightSet))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, VatsHighlightSet, vats_highlight_active);
     }
 }
 

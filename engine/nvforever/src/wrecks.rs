@@ -98,7 +98,7 @@ pub struct WrecksPlugin;
 
 impl Plugin for WrecksPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Wrecks>().add_systems(Update, (fall, follow).chain().after(nvf_play::PlaySet::Physics)).add_systems(Last, report);
+        app.init_resource::<Wrecks>().add_systems(Update, (fall, follow).chain().after(nvf_play::PlaySet::Physics)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

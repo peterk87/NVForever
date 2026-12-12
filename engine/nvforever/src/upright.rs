@@ -34,7 +34,7 @@ pub struct UprightPlugin;
 
 impl Plugin for UprightPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Tips>().add_systems(PostUpdate, watch.after(TransformSystems::Propagate)).add_systems(Last, report);
+        app.init_resource::<Tips>().add_systems(PostUpdate, watch.after(TransformSystems::Propagate)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

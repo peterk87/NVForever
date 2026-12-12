@@ -472,7 +472,7 @@ impl Plugin for PilotPlugin {
 fn install(app: &mut App, pilot: Pilot) {
     app.insert_resource(pilot)
         .add_systems(Update, (drive.in_set(PlaySet::Input).after(nvf_play::control::read_controls).before(nvf_play::control::enforce_locks), held, close_engine_menus, out_of_time))
-        .add_systems(Last, report_on_exit);
+        .add_systems(Last, report_on_exit.in_set(nvf_assets::ExitReportSet));
 }
 
 fn read_known(path: Option<&Path>) -> Vec<Json> {

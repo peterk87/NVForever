@@ -70,11 +70,29 @@ const REACH_OUTSIDE: f32 = 4.5;
 const CHIPS_PER_MODEL: f32 = 10.0;
 pub struct RouletteViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RouletteViewShowSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RouletteViewCamSet;
+
 impl Plugin for RouletteViewPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TableCamera>()
-            .add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
-            .add_systems(PostUpdate, world_camera.before(bevy::transform::TransformSystems::Propagate));
+            .add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(RouletteViewShowSet))
+            .add_systems(PostUpdate, world_camera.before(bevy::transform::TransformSystems::Propagate).in_set(RouletteViewCamSet));
+        nvf_assets::gate_set(app, Update, RouletteViewShowSet, |s: Option<Res<RouletteScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
+        nvf_assets::gate_set(app, PostUpdate, RouletteViewCamSet, |c: Res<TableCamera>, mut was: Local<bool>| {
+            let on = c.0.is_some();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

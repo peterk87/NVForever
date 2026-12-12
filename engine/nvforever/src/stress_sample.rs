@@ -105,7 +105,7 @@ impl Plugin for StressSamplePlugin {
         // has `Time<Real>`'s origin from the first boundary on.
         app.insert_resource(Samples { every, ..default() })
             .add_systems(First, sample.after(bevy::time::TimeSystems))
-            .add_systems(Last, (report, census, cache_census));
+            .add_systems(Last, (report.in_set(nvf_assets::ExitReportSet), census, cache_census));
         if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render.add_systems(bevy::render::Render, render_census.in_set(bevy::render::RenderSystems::Cleanup));
         }
