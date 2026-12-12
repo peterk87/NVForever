@@ -386,10 +386,11 @@ fn shape_width(s: &fnv_collide::shape::Shape) -> Option<f32> {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn publish_limbs(
     mut out: ResMut<ActorParts>,
-    rigs: Query<(&ActorRig, &LimbRig, &InheritedVisibility, Option<&WeaponHold>)>,
+    rigs: Query<(&ActorRig, &LimbRig, &InheritedVisibility, Option<&WeaponHold>, Ref<GlobalTransform>)>,
     nodes: Query<&GlobalTransform>,
     held: Query<(Entity, &HeldWeapon, &GlobalTransform, &Aabb), Without<OnBack>>,
     visual_base: Option<Res<crate::codemod_visual::BaseGlobals>>,
+    lod_skipped: Option<Res<crate::locomotion::AnimLodSkipped>>,
     mut weapons: Local<HashMap<u32, (FormId, Vec<ShapeBox>)>>,
     mut pts: Local<Vec<[f32; 3]>>,
     mut seen: Local<HashSet<u32>>,
@@ -408,11 +409,20 @@ fn publish_limbs(
         entry.1.push((g.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)));
     }
     seen.clear();
-    for (rig, limb, vis, hold) in &rigs {
+    let skipped = lod_skipped.as_deref();
+    for (rig, limb, vis, hold, root_gt) in &rigs {
         if !vis.get() || limb.chains.is_empty() {
             continue;
         }
         seen.insert(rig.reference);
+        if skipped.is_some_and(|s| s.contains(rig.reference))
+            && !root_gt.is_changed()
+            && visual_base.is_none()
+            && !hold.is_some_and(|h| h.drawn)
+            && out.by_ref.get(&rig.reference).is_some_and(|p| p.data == limb.data && p.weapon.is_none() && !p.segments.is_empty())
+        {
+            continue;
+        }
         let posed = out.by_ref.entry(rig.reference).or_insert_with(|| PosedParts { data: limb.data, segments: Vec::new(), weapon: None });
         posed.data = limb.data;
         posed.segments.clear();
