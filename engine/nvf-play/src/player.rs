@@ -2542,7 +2542,7 @@ mod tests {
                 for (i, body) in npcs.values_mut().enumerate() {
                     body.jump = *frame == 75 && i.is_multiple_of(2);
                 }
-                move_npcs(world, npcs, (0..n).map(|i| velocity(i, *frame)).collect(), Some(&mut falls), &mut fell, dt, &mut jump_events);
+                move_npcs(world, npcs, None, &Default::default(), &mut Default::default(), (0..n).map(|i| velocity(i, *frame)).collect(), Some(&mut falls), &mut fell, dt, &mut jump_events);
                 world.step();
                 *frame += 1;
             });
