@@ -42,6 +42,11 @@ struct Grade {
 @group(0) @binding(0) var screen: texture_2d<f32>;
 @group(0) @binding(1) var screen_sampler: sampler;
 @group(0) @binding(2) var<uniform> grade: Grade;
+@if(FUSE_POST_COMPOSITE) struct Post {
+    params: vec4<f32>,
+}
+@if(FUSE_POST_COMPOSITE) @group(0) @binding(3) var<uniform> post_fx: Post;
+@if(FUSE_POST_COMPOSITE) @group(0) @binding(4) var post_glow: texture_2d<f32>;
 
 // Radial blur: how far a point's samples reach towards the centre, as a part of its
 // distance from the centre, per unit of strength [hypothesis: the wiki calls strength 2.5
@@ -111,8 +116,28 @@ fn radial_amount(uv: vec2<f32>, centre: vec2<f32>) -> f32 {
 
 @fragment
 fn fragment(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    let src = textureSample(screen, screen_sampler, in.uv);
+    @if(FUSE_POST_COMPOSITE) let dims = vec2<i32>(textureDimensions(screen));
+    @if(FUSE_POST_COMPOSITE) let p = vec2<i32>(floor(in.position.xy));
+    @if(FUSE_POST_COMPOSITE) let src = textureLoad(screen, p, 0);
+    @if(!FUSE_POST_COMPOSITE) let src = textureSample(screen, screen_sampler, in.uv);
     var lin = src.rgb;
+    @if(FUSE_POST_COMPOSITE) {
+        let s = post_fx.params.w;
+        if s > 0.0 {
+            let n = textureLoad(screen, clamp(p + vec2(0, -1), vec2(0), dims - 1), 0).rgb;
+            let w = textureLoad(screen, clamp(p + vec2(-1, 0), vec2(0), dims - 1), 0).rgb;
+            let e = textureLoad(screen, clamp(p + vec2(1, 0), vec2(0), dims - 1), 0).rgb;
+            let so = textureLoad(screen, clamp(p + vec2(0, 1), vec2(0), dims - 1), 0).rgb;
+            let lo = min(lin, min(min(n, w), min(e, so)));
+            let hi = max(lin, max(max(n, w), max(e, so)));
+            let contrast = max(hi.r - lo.r, max(hi.g - lo.g, hi.b - lo.b));
+            let amount = s * 0.25 * (1.0 - smoothstep(0.1, 0.6, contrast));
+            lin = clamp(lin + (4.0 * lin - n - w - e - so) * amount, lo * 0.85, hi * 1.15);
+        }
+        if post_fx.params.z > 0.0 {
+            lin += textureSampleLevel(post_glow, screen_sampler, in.uv, 0.0).rgb * post_fx.params.z;
+        }
+    }
     let double_vision = grade.radial2.w;
     if double_vision > 0.0 || grade.radial.x > 0.0 {
         // The two copies swing between 0.2 and 1 of the strength, as a part of the screen

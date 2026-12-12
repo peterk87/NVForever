@@ -38,7 +38,7 @@
 //!   without its black mask. The camera's angle keeps the full zoom's magnification for
 //!   the lens's size on screen [design].
 
-use crate::imagespace::{ImageSpaceGrade, LensGrade, ScreenModifiers};
+use crate::imagespace::{grade_pass, ImageSpaceGrade, LensGrade, ScreenModifiers};
 use crate::scope_lens::LensMount;
 use crate::sky::SkyState;
 use crate::world::WorldData;
@@ -46,7 +46,6 @@ use bevy::asset::RenderAssetUsages;
 use bevy::asset::UntypedAssetId;
 use bevy::camera::visibility::{RenderLayers, ViewVisibility};
 use bevy::camera::{ImageRenderTarget, RenderTarget, ScalingMode};
-use bevy::core_pipeline::fullscreen_material::fullscreen_material_system;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::light::AmbientLight;
@@ -256,7 +255,7 @@ impl Plugin for ScopeViewPlugin {
         render_app
             .add_systems(RenderStartup, init_scope_composite)
             .add_systems(Render, prepare_scope_composite.in_set(RenderSystems::Prepare))
-            .add_systems(Core3d, scope_composite_pass.in_set(Core3dSystems::PostProcess).after(fullscreen_material_system::<ImageSpaceGrade>));
+            .add_systems(Core3d, scope_composite_pass.in_set(Core3dSystems::PostProcess).after(grade_pass));
     }
 
     fn finish(&self, app: &mut App) {
