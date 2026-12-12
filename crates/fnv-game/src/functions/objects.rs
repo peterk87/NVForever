@@ -17,6 +17,9 @@ fn is_item(g: &Game, base: FormId) -> bool {
 /// the next frame like a placed one; in a loaded cell its OnLoad runs at the start of
 /// the next frame, as after Enable [hypothesis].
 pub fn note_created(g: &mut Game, r: FormId) {
+    // A created reference may take a FormID a deleted one had: what was kept of that
+    // one's factions goes (`functions::actor::FactionKeep`).
+    crate::functions::actor::forget_factions(g, r);
     let (base, cell, pos) = match g.world.peek(r) {
         Some(s) => (s.base, s.cell, s.pos),
         None => return,
