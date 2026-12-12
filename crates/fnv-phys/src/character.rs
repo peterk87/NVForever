@@ -475,6 +475,28 @@ fn capsule(p: &CharacterParams, k: f32) -> SharedShape {
     SharedShape::capsule(Vector::Z * -half, Vector::Z * half, p.radius * k)
 }
 
+impl PhysWorld {
+    /// [`capsule`] for `p`, made once per set of parameters while
+    /// `NVF_CHAR_SHAPE_CACHE` is on (local perf round 7; the default): characters of a
+    /// height share one shape (an `Arc`).
+    fn character_shape(&mut self, p: &CharacterParams) -> SharedShape {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("NVF_CHAR_SHAPE_CACHE").map_or(true, |v| v.trim() != "0")) {
+            return capsule(p, self.k);
+        }
+        let key = [p.radius, p.bottom_flat, p.height, p.bottom_slope, self.k, 0.0].map(f32::to_bits);
+        if let Some(s) = self.character_shapes.get(&key) {
+            return s.clone();
+        }
+        let s = capsule(p, self.k);
+        if self.character_shapes.len() >= 256 {
+            self.character_shapes.clear();
+        }
+        self.character_shapes.insert(key, s.clone());
+        s
+    }
+}
+
 /// Points per ring of a cone-bottomed character shape [engineering choice: the polygon
 /// circumscribes the circle, so the radius is reached between points and exceeded by
 /// under 0.3% at them].
@@ -483,7 +505,7 @@ const RING_POINTS: usize = 48;
 impl PhysWorld {
     /// Add a character standing with its feet at `feet`.
     pub fn add_character(&mut self, id: u32, params: CharacterParams, feet: [f32; 3]) -> Character {
-        let shape = capsule(&params, self.k);
+        let shape = self.character_shape(&params);
         let owner = Owner::Character { id };
         let mut c = Character {
             id,
@@ -520,7 +542,7 @@ impl PhysWorld {
         let groups = InteractionGroups::new(CHARACTER_SOLVER, Group::ALL, InteractionTestMode::And);
         self.w.insert_collider(ColliderBuilder::new(c.shape.clone()).user_data(owner.encode()).collision_groups(groups).solver_groups(groups), Some(body));
         c.body = body;
-        self.mark_dirty(crate::world::DirtyBy::Bodies);
+        self.mark_character_added();
         c
     }
 
@@ -2203,5 +2225,24 @@ mod tests {
         there.move_character(&mut ch, CharacterInput { velocity: [0.0, -150.0], ..Default::default() });
         there.step();
         assert!(ch.feet[1] < feet[1] - 1.0 && (ch.feet[2] - feet[2]).abs() < 5.0, "{:?}", ch.feet);
+    }
+}
+
+#[cfg(test)]
+mod shape_cache_tests {
+    use super::*;
+
+    #[test]
+    fn characters_of_one_size_share_their_shape() {
+        if std::env::var("NVF_CHAR_SHAPE_CACHE").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let mut w = PhysWorld::new(crate::PhysParams::default());
+        let a = w.add_character(7, CharacterParams::default(), [0., 0., 0.]);
+        let b = w.add_character(8, CharacterParams::default(), [200., 0., 0.]);
+        assert!(std::sync::Arc::ptr_eq(&a.shape.0, &b.shape.0), "one shape for one set of parameters");
+        let tall = CharacterParams { height: CharacterParams::default().height + 20.0, ..CharacterParams::default() };
+        let c = w.add_character(9, tall, [400., 0., 0.]);
+        assert!(!std::sync::Arc::ptr_eq(&a.shape.0, &c.shape.0), "another height, another shape");
     }
 }
