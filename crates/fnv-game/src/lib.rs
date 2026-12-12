@@ -75,6 +75,8 @@ mod faction_modifier_tests;
 mod extender_ctda_tests;
 #[cfg(test)]
 mod base_functions_tests;
+#[cfg(test)]
+mod script_cache_parity_tests;
 pub mod companion_wheel;
 pub mod campfire;
 pub mod coop;

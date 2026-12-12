@@ -13,9 +13,74 @@ use fnv_actor::locomotion::{choose_with_speed, hurt_move_in, wrap01, Blend, Body
 use fnv_nav::follow::{heading_delta, SPOT_TURN_RATE, SPOT_TURN_START};
 use nvf_assets::actor::{bind_clip, clip_binding, ClipSource, PreparedSkeleton};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer, PoseMask, MAX_LAYERS};
+use bevy::platform::collections::HashSet;
 use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, PI};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Distance- and visibility-tiered animation LOD (`NVF_ANIM_LOD`, default ON; `=0`
+/// disables animation LOD and samples every actor every frame).
+pub fn nvf_anim_lod() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("NVF_ANIM_LOD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
+}
+
+/// Near on-screen actors within this distance (game units) always sample every frame.
+pub const ANIM_LOD_NEAR: f32 = 1600.0;
+/// Mid-distance on-screen actors within this distance sample every 2nd frame.
+pub const ANIM_LOD_MID: f32 = 3500.0;
+/// Below this frame rate (`dt > 1 / 45`), cap visible animation LOD stride to 2 so motion
+/// stays smooth under heavy load.
+const ANIM_LOD_LOW_FPS_DT: f32 = 1.0 / 45.0;
+
+/// Actor references whose skeleton bone sampling was skipped this frame by animation LOD
+/// (`NVF_ANIM_LOD`). Downstream bone-posing systems (`foot_ik`, `head_look`,
+/// `npc_diagonal`, `limbs`) read this to avoid rewriting unchanged bone transforms.
+#[derive(Resource, Default)]
+pub struct AnimLodSkipped {
+    pub refs: HashSet<u32>,
+}
+
+impl AnimLodSkipped {
+    #[inline]
+    pub fn contains(&self, reference: u32) -> bool {
+        self.refs.contains(&reference)
+    }
+}
+
+/// Frame stride (1 = every frame) for an actor at distance `dist` (game units).
+/// Near on-screen actors and priority actors (`force_full`: player, combat, attacking,
+/// talking, flinching, dying, forced look) always receive stride 1.
+#[inline]
+pub fn anim_lod_stride(dist: f32, visible: bool, force_full: bool, dt: f32) -> u8 {
+    if force_full {
+        return 1;
+    }
+    if !visible {
+        return 8;
+    }
+    if dist <= ANIM_LOD_NEAR {
+        return 1;
+    }
+    let stride = if dist <= ANIM_LOD_MID { 2 } else { 4 };
+    if dt > ANIM_LOD_LOW_FPS_DT {
+        stride.min(2)
+    } else {
+        stride
+    }
+}
+
+/// Whether actor `reference` should sample its skeleton on `frame` for `stride`.
+/// Always samples on the first pose (`!posed`) and on the frame an actor enters view
+/// (`became_visible`) to avoid stale-pose pops.
+#[inline]
+pub fn anim_lod_should_sample(frame: u64, reference: u32, stride: u8, posed: bool, became_visible: bool) -> bool {
+    stride <= 1 || !posed || became_visible || frame.wrapping_add(u64::from(reference)) % u64::from(stride) == 0
+}
 
 /// Stance prefix of the clips played (no weapon) [observed: actors.md §8.1].
 pub const STANCE: &str = "mt";
@@ -527,6 +592,10 @@ pub struct Locomotion {
     /// as on main). A person waits for that fade's end: setting off would drop the old
     /// set's pose still showing (half crouched, say) in one frame [design, #3670].
     pub set_off_across_sets: bool,
+    /// Animation LOD state: whether this actor has been posed at least once and whether it
+    /// was visible on the previous frame (`NVF_ANIM_LOD`).
+    lod_posed: bool,
+    lod_was_visible: bool,
 }
 
 /// [design, #2352] The creature set's pose-only idle below movement, stance, aim,
@@ -588,7 +657,7 @@ impl Locomotion {
     pub fn new(set: Arc<ClipSet>, phase: f32) -> Locomotion {
         let mut blend = Blend::new(Move::Idle, phase);
         blend.set_off_at_once = true;
-        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false }
+        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false, lod_posed: false, lod_was_visible: false }
     }
 
     /// The standing set now (kNVSE's SetActorAnimationPath swaps it, anim_paths.rs).
@@ -1041,6 +1110,8 @@ pub struct ActorAnimCost {
     pub dead_tracks: u64,
     /// Frames in which a creature's blow showed on its head and neck only, over its run.
     pub head_blow_frames: u64,
+    /// Actor-frames whose bone sampling was skipped by animation LOD (`NVF_ANIM_LOD`).
+    pub lod_skipped_frames: u64,
     pub peak: usize,
 }
 
@@ -1058,6 +1129,8 @@ type ActorAnimParts = (
     Option<&'static Name>,
     Option<&'static crate::talk_clips::TalkClip>,
     Option<&'static crate::limbs::ActorRig>,
+    Option<&'static GlobalTransform>,
+    Has<crate::head_look::LookOverride>,
 );
 
 /// Actors posed in one task of [`drive`] on the compute pool.
@@ -1070,26 +1143,94 @@ const DRIVE_CHUNK: usize = 8;
 /// actors at once: that reads and writes only the actor's own components. The bones'
 /// transforms are written afterwards, one actor after another in the query's order, so
 /// the frame's poses do not depend on the threads (issue #1799).
+#[allow(clippy::too_many_arguments)]
 pub fn drive(
     time: Res<Time>,
     mut actors: Query<ActorAnimParts>,
     mut transforms: Query<&mut Transform>,
     mut cost: ResMut<ActorAnimCost>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
+    mut lod_skipped: Option<ResMut<AnimLodSkipped>>,
+    script: Option<Res<nvf_play::script::ScriptState>>,
+    camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
+    vis_parts: Query<(&nvf_play::RefVisual, &ViewVisibility), With<nvf_play::hitvol::ActorBoundsCandidate>>,
+    mut visible_refs: Local<HashSet<u32>>,
+    mut lod_frame: Local<u64>,
 ) {
     let t0 = std::time::Instant::now();
     let (dt, now) = (time.delta_secs(), time.elapsed_secs());
+    *lod_frame = lod_frame.wrapping_add(1);
+    if let Some(skipped) = lod_skipped.as_deref_mut() {
+        skipped.refs.clear();
+    }
+    let mut cam_positions: Vec<Vec3> = Vec::new();
+    if nvf_anim_lod() {
+        for cam in &camera {
+            cam_positions.push(cam.translation());
+        }
+    }
+    if !cam_positions.is_empty() {
+        visible_refs.clear();
+        for (rv, vis) in &vis_parts {
+            if vis.get() {
+                visible_refs.insert(rv.0);
+            }
+        }
+    }
+    let rt = script.as_deref().and_then(|s| s.rt.as_ref());
     let target_scale = kill_cam.as_deref().and_then(nvf_play::kill_cam::KillCam::target_scale).map(|(id, s)| (id.0, s));
     let mut items: Vec<_> = actors.iter_mut().collect();
     // A dead actor's pose stands only while nothing else wrote its bones
     // (`BlendPlayer::pose_held`): asked here, before anything is written.
-    let written: Vec<bool> = items.iter().map(|it| it.3.is_some() && it.1.written_since(&mut transforms)).collect();
-    let mut jobs: Vec<(_, bool)> = items.iter_mut().zip(written).collect();
-    let one_chunk = |chunk: &mut [(&mut ActorAnimItem, bool)]| {
+    let meta: Vec<(bool, bool)> = items
+        .iter_mut()
+        .map(|it| {
+            let written = it.3.is_some() && it.1.written_since(&mut transforms);
+            let should_sample = match (!cam_positions.is_empty(), it.11) {
+                (true, Some(rig)) => {
+                    let id = rig.reference;
+                    let form = fnv_sim::FormId(id);
+                    let active_flinch = it.4.is_some_and(|f| now - f.at < f.clip.clip.length().max(1e-3));
+                    let attacking = it.7.as_deref().is_some_and(|p| p.attack.is_some());
+                    let combat_or_dialogue = rt.is_some_and(|rt| {
+                        rt.game.awareness.state(form).in_combat()
+                            || rt.game.dialogue.as_ref().is_some_and(|d| d.actor == form || d.through == Some(form))
+                    });
+                    let force_full = id == fnv_sim::FormId::PLAYER_REF.0
+                        || it.3.is_some()
+                        || active_flinch
+                        || attacking
+                        || it.10.is_some()
+                        || it.13
+                        || !it.1.script_layers.is_empty()
+                        || combat_or_dialogue;
+                    let visible = visible_refs.contains(&id);
+                    let dist = it.12.map_or(0.0, |g| {
+                        let p = g.translation();
+                        cam_positions.iter().map(|c| p.distance(*c)).fold(f32::INFINITY, f32::min)
+                    });
+                    let stride = anim_lod_stride(dist, visible, force_full, dt);
+                    let became_visible = visible && !it.0.lod_was_visible;
+                    let sample = anim_lod_should_sample(*lod_frame, id, stride, it.0.lod_posed, became_visible);
+                    it.0.lod_was_visible = visible;
+                    if sample {
+                        it.0.lod_posed = true;
+                    } else if let Some(skipped) = lod_skipped.as_deref_mut() {
+                        skipped.refs.insert(id);
+                    }
+                    sample
+                }
+                _ => true,
+            };
+            (written, should_sample)
+        })
+        .collect();
+    let mut jobs: Vec<(_, (bool, bool))> = items.iter_mut().zip(meta).collect();
+    let one_chunk = |chunk: &mut [(&mut ActorAnimItem, (bool, bool))]| {
         let mut c = ActorAnimCost::default();
         let (mut scratch, mut out) = (Vec::new(), Vec::new());
-        for (item, written) in chunk.iter_mut() {
-            drive_one(item, *written, dt, now, target_scale, &mut scratch, &mut out, &mut c);
+        for (item, (written, should_sample)) in chunk.iter_mut() {
+            drive_one(item, *written, *should_sample, dt, now, target_scale, &mut scratch, &mut out, &mut c);
         }
         (c, out)
     };
@@ -1116,8 +1257,8 @@ type ActorAnimItem<'w, 's> = bevy::ecs::query::QueryItem<'w, 's, ActorAnimParts>
 /// `out` (written by the caller); `written` is [`BlendPlayer::written_since`] for a dead
 /// one. Only the actor's own components are touched.
 #[allow(clippy::too_many_arguments)]
-fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32, target_scale: Option<(u32, f32)>, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
-    let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk, rig) = item;
+fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, should_sample: bool, dt: f32, now: f32, target_scale: Option<(u32, f32)>, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
+    let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk, rig, _, _) = item;
     let (flinch, seated, idle, name, talk, rig) = (*flinch, *seated, *idle, *name, *talk, *rig);
     let dt = match (target_scale, rig) {
         (Some((target, scale)), Some(rig)) if rig.reference == target => dt * scale,
@@ -1180,8 +1321,12 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
         if let Some(i) = idle {
             i.layers(player);
         }
-        cost.tracks += player.sample_into(scratch, out) as u64;
-        cost.actor_frames += 1;
+        if should_sample {
+            cost.tracks += player.sample_into(scratch, out) as u64;
+            cost.actor_frames += 1;
+        } else {
+            cost.lod_skipped_frames += 1;
+        }
         return;
     }
     if !lo.hold {
@@ -1276,8 +1421,12 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
     let layers = player.layers.iter().flatten().count() as u64 + u64::from(under);
     cost.layer_frames += layers;
     cost.blend_frames += u64::from(layers > 1);
-    cost.tracks += player.sample_into(scratch, out) as u64;
-    cost.actor_frames += 1;
+    if should_sample {
+        cost.tracks += player.sample_into(scratch, out) as u64;
+        cost.actor_frames += 1;
+    } else {
+        cost.lod_skipped_frames += 1;
+    }
 }
 
 impl ActorAnimCost {
@@ -1297,6 +1446,7 @@ impl ActorAnimCost {
         self.finished_sampled_frames += o.finished_sampled_frames;
         self.dead_tracks += o.dead_tracks;
         self.head_blow_frames += o.head_blow_frames;
+        self.lod_skipped_frames += o.lod_skipped_frames;
     }
 }
 
@@ -1569,6 +1719,24 @@ mod tests {
             assert!(root.dot(expected).abs() > 1.0 - 1e-6, "{mv:?}: {root:?}");
             assert!(out.iter().find(|(i, _)| *i == 2).unwrap().1.rotation.dot(Quat::IDENTITY).abs() > 1.0 - 1e-6);
         }
+    }
+
+    #[test]
+    fn anim_lod_tiers_keep_near_visible_and_priority_full_rate() {
+        let dt_60 = 1.0 / 60.0;
+        let dt_30 = 1.0 / 30.0;
+        assert_eq!(anim_lod_stride(500.0, true, false, dt_60), 1);
+        assert_eq!(anim_lod_stride(ANIM_LOD_NEAR, true, false, dt_60), 1);
+        assert_eq!(anim_lod_stride(ANIM_LOD_NEAR + 1.0, true, false, dt_60), 2);
+        assert_eq!(anim_lod_stride(ANIM_LOD_MID, true, false, dt_60), 2);
+        assert_eq!(anim_lod_stride(ANIM_LOD_MID + 1.0, true, false, dt_60), 4);
+        assert_eq!(anim_lod_stride(ANIM_LOD_MID + 1.0, true, false, dt_30), 2, "low-fps cap");
+        assert_eq!(anim_lod_stride(400.0, false, false, dt_60), 8, "off-screen stride");
+        assert_eq!(anim_lod_stride(5000.0, false, true, dt_60), 1, "priority always stride 1");
+        assert!(anim_lod_should_sample(1, 3, 8, false, false), "first pose always samples");
+        assert!(anim_lod_should_sample(1, 3, 4, true, true), "entering view always samples");
+        let hits: usize = (0..8).filter(|&f| anim_lod_should_sample(f, 0x104, 4, true, false)).count();
+        assert_eq!(hits, 2, "stride 4 samples exactly 2 of 8 frames");
     }
 
     #[test]

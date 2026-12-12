@@ -654,22 +654,43 @@ impl<'a> Game<'a> {
     /// package the actor keeps the ended one [hypothesis, as the keep rule of
     /// [`Game::select_package`]]. A package changed in the meantime drops the timer.
     pub fn end_timed_packages(&mut self) {
+        let use_cache = self.use_script_cache();
+        let now = self.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
+        let extra_rev = self.extra.rev();
+        if use_cache {
+            if let Some((cached_rev, min_until)) = self.next_package_end_day {
+                if cached_rev == extra_rev && now < min_until {
+                    return;
+                }
+            }
+        }
         self.extra.refresh_index();
         if self.extra.index.package_ends.is_empty() {
+            if use_cache {
+                self.next_package_end_day = Some((self.extra.rev(), f64::INFINITY));
+            }
             return;
         }
-        let now = self.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
         let mut due = Vec::new();
         let mut stale = Vec::new();
+        let mut min_until = f64::INFINITY;
         for &a in &self.extra.index.package_ends {
             match self.extra.get(&a).and_then(|e| e.package_ends.map(|(p, until)| (e.current_package, p, until))) {
                 Some((curr, p, until)) if curr == Some(p) => {
                     if now >= until {
                         due.push(a);
+                    } else if until < min_until {
+                        min_until = until;
                     }
                 }
                 _ => stale.push(a),
             }
+        }
+        if due.is_empty() && stale.is_empty() {
+            if use_cache {
+                self.next_package_end_day = Some((self.extra.rev(), min_until));
+            }
+            return;
         }
         for a in stale {
             if let Some(e) = self.extra.get_mut(&a) {
@@ -712,6 +733,7 @@ impl<'a> Game<'a> {
                 self.emit(EventKind::PackageChosen { actor: a, package: p });
             }
         }
+        self.next_package_end_day = None;
     }
 
     /// Finish a discontinuous move after placement succeeded (MoveTo, a follower
@@ -798,7 +820,11 @@ impl<'a> Game<'a> {
     /// combat as placed actors do.
     pub fn created_actors(&self) -> Vec<FormId> {
         let forms = self.world.forms;
-        self.world.created().filter(|(_, s)| !s.deleted() && is_actor_base(forms, s.base)).map(|(id, _)| id).collect()
+        if self.use_script_cache() {
+            self.world.actor_created().filter(|(_, s)| !s.deleted() && is_actor_base(forms, s.base)).map(|(id, _)| id).collect()
+        } else {
+            self.world.created().filter(|(_, s)| !s.deleted() && is_actor_base(forms, s.base)).map(|(id, _)| id).collect()
+        }
     }
 
     /// Placed actors whose packages the periodic choice covers: those in loaded cells
@@ -816,7 +842,13 @@ impl<'a> Game<'a> {
                 out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
             }
         }
-        out.extend(self.moved.iter().filter(|r| is_actor(r)));
+        if self.use_script_cache() {
+            let mut moved = Vec::new();
+            self.moved_in_cells(&self.loaded_cells, &mut moved);
+            out.extend(moved.into_iter().filter(|r| is_actor(r)));
+        } else {
+            out.extend(self.moved.iter().filter(|r| is_actor(r)));
+        }
         // Actors scripts created (PlaceAtMe) choose packages as placed ones do.
         out.extend(self.created_actors());
         out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
