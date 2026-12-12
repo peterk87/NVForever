@@ -432,6 +432,41 @@ fn gather<'a>(parts: impl Iterator<Item = (&'a RefVisual, &'a Aabb, &'a GlobalTr
 /// The marked meshes whose bounds make actors' hit volumes and blocking: never a
 /// draw-only copy (`crate::DrawOnly`), even one marked before its `DrawOnly` came (the
 /// hooks settle a mark before the next command, which may be the one adding it).
+fn nvf_anim_lod() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("NVF_ANIM_LOD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HitVolStamp {
+    lo: [u32; 3],
+    hi: [u32; 3],
+    dead: bool,
+    lead: Option<([u32; 3], bool)>,
+    posed_hash: u64,
+}
+
+fn hash_posed_segments(posed: Option<&PosedParts>) -> u64 {
+    let Some(p) = posed else { return 0 };
+    let mut h: u64 = (p.segments.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for s in &p.segments {
+        let rad_bits = s.radius.map_or(u64::MAX, |r| r.to_bits() as u64);
+        mix(&mut h, (s.part as u64) ^ (rad_bits << 32));
+        mix(&mut h, (s.a[0].to_bits() as u64) ^ ((s.a[1].to_bits() as u64) << 32));
+        mix(&mut h, (s.a[2].to_bits() as u64) ^ ((s.b[0].to_bits() as u64) << 32));
+        mix(&mut h, (s.b[1].to_bits() as u64) ^ ((s.b[2].to_bits() as u64) << 32));
+    }
+    h
+}
+
 type CandidateParts<'w, 's> = Query<'w, 's, BoundsPart, (With<ActorBoundsCandidate>, Without<crate::DrawOnly>)>;
 
 #[allow(clippy::too_many_arguments)]
@@ -447,6 +482,7 @@ fn sync_volumes(
     mut blocks: ResMut<ActorBlocks>,
     lead: Option<Res<CoopHitPoses>>,
     staged: Option<Res<crate::seamless::StagedActors>>,
+    mut last_stamps: Local<HashMap<u32, HitVolStamp>>,
 ) {
     // No way out of here when nothing is found: no bounds is what clears the volumes,
     // blocks, living actors and heights below.
@@ -464,6 +500,11 @@ fn sync_volumes(
     let stale: Vec<u32> = phys.world.actor_volumes().filter(|id| !bounds.contains_key(id)).collect();
     for id in stale {
         phys.world.remove_actor_volume(id);
+        last_stamps.remove(&id);
+    }
+    let use_lod = nvf_anim_lod();
+    if use_lod && !last_stamps.is_empty() {
+        last_stamps.retain(|id, _| bounds.contains_key(id) && phys.world.has_actor_volume(*id));
     }
     // The blocks of actors in an attack keep their place (`ActorBlocks::attacking`).
     let held: HashMap<u32, blocking::Block> = blocks.list.iter().filter(|b| blocks.attacking.contains(&b.actor)).map(|b| (b.actor, *b)).collect();
@@ -507,6 +548,19 @@ fn sync_volumes(
             blocks.list.push(held.get(&id).copied().unwrap_or(block));
         }
         let lead = lead.as_deref().and_then(|l| l.0.get(&id)).copied().filter(|_| !dead);
+        if use_lod {
+            let stamp = HitVolStamp {
+                lo: lo.map(f32::to_bits),
+                hi: hi.map(f32::to_bits),
+                dead,
+                lead: lead.map(|l| (l.feet.map(f32::to_bits), l.crouched)),
+                posed_hash: hash_posed_segments(posed),
+            };
+            if phys.world.has_actor_volume(id) && last_stamps.get(&id) == Some(&stamp) {
+                continue;
+            }
+            last_stamps.insert(id, stamp);
+        }
         match posed {
             Some(p) => {
                 let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);

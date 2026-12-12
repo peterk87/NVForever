@@ -349,6 +349,7 @@ pub(crate) fn place(
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
     mut land: Local<LandCache>,
+    lod_skipped: Option<Res<crate::locomotion::AnimLodSkipped>>,
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
@@ -370,6 +371,9 @@ pub(crate) fn place(
         todo.push((root, rig, stands, ch.map(|c| c.key())));
     }
     for (e, rig, _, vis, dying, corpse, seated) in &actors {
+        if lod_skipped.as_deref().is_some_and(|s| s.contains(rig.reference)) {
+            continue;
+        }
         let ch = phys.as_deref().and_then(|p| p.npcs.get(&rig.reference)).map(|b| &b.ch);
         let alive = vis.get() && !dying && !corpse && !is_dead(script.as_deref(), rig.reference);
         let grounded = ch.is_none_or(|c| c.grounded && !c.swimming);

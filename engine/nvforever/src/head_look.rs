@@ -519,6 +519,7 @@ pub(crate) fn track(
     mut stats: ResMut<HeadLookStats>,
     mut people: Local<Vec<Person>>,
     mut seen: Local<Vec<Seen>>,
+    lod_skipped: Option<Res<crate::locomotion::AnimLodSkipped>>,
 ) {
     let t0 = std::time::Instant::now();
     let dt = time.delta_secs();
@@ -563,6 +564,9 @@ pub(crate) fn track(
             continue;
         }
         let Some(h) = &look.rig else { continue };
+        if forced.is_none() && lod_skipped.as_deref().is_some_and(|s| s.contains(rig.reference)) {
+            continue;
+        }
         // "HeadTracking Off": "Actor's head is locked looking straight ahead" during its
         // package [documented: GECK wiki Packages, Flags tab]; a forced look (a
         // conversation, a script's Look) still turns it [design].

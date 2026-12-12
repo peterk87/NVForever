@@ -18,6 +18,61 @@ use bevy_transform::prelude::GlobalTransform;
 use offset_allocator::{Allocation, Allocator};
 use tracing::error;
 
+/// Env switch `NVF_ANIM_LOD` (default ON; `=0` disables dirty-range skin uploads and
+/// per-skeleton unchanged fast paths in `extract_skins` / `prepare_skins`).
+fn nvf_anim_lod() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("NVF_ANIM_LOD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
+}
+
+/// Coalesce dirty skin matrix ranges separated by at most this many matrices (1 KiB).
+const DIRTY_RANGE_COALESCE_GAP: usize = 16;
+
+/// Sort and coalesce `[start, end)` ranges clamped to `limit`.
+fn coalesce_dirty_ranges(
+    a: &[(usize, usize)],
+    b: &[(usize, usize)],
+    limit: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    if limit == 0 {
+        return;
+    }
+    for &(s, e) in a.iter().chain(b.iter()) {
+        let s = s.min(limit);
+        let e = e.min(limit);
+        if s < e {
+            out.push((s, e));
+        }
+    }
+    if out.len() <= 1 {
+        return;
+    }
+    out.sort_unstable_by_key(|&(s, _)| s);
+    let mut write = 0;
+    for read in 1..out.len() {
+        let (s, e) = out[read];
+        if s <= out[write].1.saturating_add(DIRTY_RANGE_COALESCE_GAP) {
+            out[write].1 = out[write].1.max(e);
+        } else {
+            write += 1;
+            out[write] = (s, e);
+        }
+    }
+    out.truncate(write + 1);
+}
+
+/// Deduplicated joint entities shared by all active skins under one skeleton parent entity.
+struct SkeletonGroup {
+    skin_count: usize,
+    joints: Vec<MainEntity>,
+}
+
 /// Maximum number of joints supported for skinned meshes.
 ///
 /// It is used to allocate buffers.
@@ -93,6 +148,18 @@ pub struct SkinUniforms {
     /// We use this as part of our heuristic to decide whether to use
     /// fine-grained change detection.
     total_joints: usize,
+    /// Matrix index ranges `[start, end)` updated during this frame's `extract_skins`.
+    dirty_this_frame: Vec<(usize, usize)>,
+    /// Matrix index ranges updated during the previous frame (must also be uploaded to the
+    /// newly swapped `current_buffer` so `current_buffer` and `prev_buffer` stay in sync
+    /// for motion vectors).
+    dirty_last_frame: Vec<(usize, usize)>,
+    /// Reusable buffer for coalesced upload ranges in `prepare_skins`.
+    upload_ranges: Vec<(usize, usize)>,
+    /// Per-skeleton deduplicated joint lists for skipping unchanged multi-skin actors in
+    /// `extract_skins`, rebuilt lazily whenever skins are added or removed.
+    skeleton_groups: MainEntityHashMap<SkeletonGroup>,
+    skeleton_groups_dirty: bool,
 }
 
 pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Commands) {
@@ -125,6 +192,11 @@ pub fn skin_uniforms_from_world(device: Res<RenderDevice>, mut commands: Command
         allocator: Allocator::new(MAX_TOTAL_JOINTS),
         skin_uniform_info: MainEntityHashMap::default(),
         total_joints: 0,
+        dirty_this_frame: Vec::new(),
+        dirty_last_frame: Vec::new(),
+        upload_ranges: Vec::new(),
+        skeleton_groups: MainEntityHashMap::default(),
+        skeleton_groups_dirty: false,
     };
 
     commands.insert_resource(res);
@@ -149,6 +221,40 @@ impl SkinUniforms {
     pub fn all_skins(&self) -> impl Iterator<Item = &MainEntity> {
         self.skin_uniform_info.keys()
     }
+
+    #[inline]
+    fn mark_dirty(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.dirty_this_frame.push((start, end));
+        }
+    }
+
+    fn rebuild_skeleton_groups(&mut self) {
+        self.skeleton_groups.clear();
+        for info in self.skin_uniform_info.values() {
+            let Some(parent) = info.parent else {
+                continue;
+            };
+            let group = self
+                .skeleton_groups
+                .entry(parent)
+                .or_insert_with(|| SkeletonGroup {
+                    skin_count: 0,
+                    joints: Vec::new(),
+                });
+            group.skin_count += 1;
+            group.joints.extend_from_slice(&info.joints);
+        }
+        for group in self.skeleton_groups.values_mut() {
+            if group.skin_count > 1 {
+                group.joints.sort_unstable();
+                group.joints.dedup();
+            } else {
+                group.joints.clear();
+            }
+        }
+        self.skeleton_groups_dirty = false;
+    }
 }
 
 /// Allocation information about each skin.
@@ -157,6 +263,8 @@ struct SkinUniformInfo {
     allocation: Allocation,
     /// The entities that comprise the joints.
     joints: Vec<MainEntity>,
+    /// Optional skeleton parent entity (`ChildOf::parent`) shared across parts of one actor.
+    parent: Option<MainEntity>,
 }
 
 impl SkinUniformInfo {
@@ -229,15 +337,44 @@ pub fn prepare_skins(
             0,
             bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
         );
+        render_queue.write_buffer(
+            &uniform.current_buffer,
+            0,
+            bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
+        );
+        uniform.dirty_this_frame.clear();
+        uniform.dirty_last_frame.clear();
+        return;
     }
 
-    // Write the data from `uniform.current_staging_buffer` into
-    // `uniform.current_buffer`.
-    render_queue.write_buffer(
-        &uniform.current_buffer,
-        0,
-        bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
-    );
+    if nvf_anim_lod() {
+        let limit = uniform.current_staging_buffer.len();
+        coalesce_dirty_ranges(
+            &uniform.dirty_this_frame,
+            &uniform.dirty_last_frame,
+            limit,
+            &mut uniform.upload_ranges,
+        );
+        for &(start, end) in &uniform.upload_ranges {
+            render_queue.write_buffer(
+                &uniform.current_buffer,
+                (start * size_of::<Mat4>()) as u64,
+                bytemuck::must_cast_slice(&uniform.current_staging_buffer[start..end]),
+            );
+        }
+        mem::swap(&mut uniform.dirty_last_frame, &mut uniform.dirty_this_frame);
+        uniform.dirty_this_frame.clear();
+    } else {
+        // Write the data from `uniform.current_staging_buffer` into
+        // `uniform.current_buffer`.
+        render_queue.write_buffer(
+            &uniform.current_buffer,
+            0,
+            bytemuck::must_cast_slice(&uniform.current_staging_buffer[..]),
+        );
+        uniform.dirty_this_frame.clear();
+        uniform.dirty_last_frame.clear();
+    }
 
     // We don't need to write `uniform.prev_buffer` because we already wrote it
     // last frame, and the data should still be on the GPU.
@@ -271,10 +408,10 @@ pub fn prepare_skins(
 // in the shader that you only read the values that are valid for that binding.
 pub fn extract_skins(
     skin_uniforms: ResMut<SkinUniforms>,
-    skinned_meshes: Extract<Query<(Entity, &SkinnedMesh)>>,
+    skinned_meshes: Extract<Query<(Entity, &SkinnedMesh, Option<&ChildOf>)>>,
     changed_skinned_meshes: Extract<
         Query<
-            (Entity, &ViewVisibility, &SkinnedMesh),
+            (Entity, &ViewVisibility, &SkinnedMesh, Option<&ChildOf>),
             Or<(
                 Changed<ViewVisibility>,
                 Changed<SkinnedMesh>,
@@ -286,6 +423,7 @@ pub fn extract_skins(
     changed_transforms: Extract<Query<(Entity, &GlobalTransform), Changed<GlobalTransform>>>,
     joints: Extract<Query<&GlobalTransform>>,
     mut removed_skinned_meshes_query: Extract<RemovedComponents<SkinnedMesh>>,
+    mut skeleton_changed: Local<MainEntityHashMap<bool>>,
 ) {
     let skin_uniforms = skin_uniforms.into_inner();
 
@@ -298,17 +436,47 @@ pub fn extract_skins(
         &joints,
     );
 
+    let use_lod = nvf_anim_lod();
+
     // Extract the transforms for all joints from the scene, and write them into
     // the staging buffer at the appropriate spot.
-    for (skin_entity, skin) in &skinned_meshes {
-        extract_joints_for_skin(
-            skin_entity.into(),
-            skin,
-            skin_uniforms,
-            &changed_skinned_meshes,
-            &skinned_mesh_inverse_bindposes,
-            &changed_transforms,
-        );
+    if !use_lod || !changed_transforms.is_empty() {
+        if use_lod {
+            if skin_uniforms.skeleton_groups_dirty {
+                skin_uniforms.rebuild_skeleton_groups();
+            }
+            skeleton_changed.clear();
+        }
+        for (skin_entity, skin, parent) in &skinned_meshes {
+            if use_lod {
+                if let Some(parent_entity) = parent.map(ChildOf::parent) {
+                    let parent_main = MainEntity::from(parent_entity);
+                    if let Some(group) = skin_uniforms.skeleton_groups.get(&parent_main) {
+                        if group.skin_count > 1 {
+                            let any_changed =
+                                *skeleton_changed.entry(parent_main).or_insert_with(|| {
+                                    changed_transforms.contains(parent_entity)
+                                        || group
+                                            .joints
+                                            .iter()
+                                            .any(|&j| changed_transforms.contains(j.id()))
+                                });
+                            if !any_changed {
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            extract_joints_for_skin(
+                skin_entity.into(),
+                skin,
+                skin_uniforms,
+                &changed_skinned_meshes,
+                &skinned_mesh_inverse_bindposes,
+                &changed_transforms,
+            );
+        }
     }
 
     // Delete skins that became invisible.
@@ -327,7 +495,7 @@ pub fn extract_skins(
 fn add_or_delete_skins(
     skin_uniforms: &mut SkinUniforms,
     changed_skinned_meshes: &Query<
-        (Entity, &ViewVisibility, &SkinnedMesh),
+        (Entity, &ViewVisibility, &SkinnedMesh, Option<&ChildOf>),
         Or<(
             Changed<ViewVisibility>,
             Changed<SkinnedMesh>,
@@ -340,7 +508,8 @@ fn add_or_delete_skins(
     // Find every skinned mesh that changed one of (1) visibility; (2) joint
     // entities (part of `SkinnedMesh`); (3) the associated
     // `SkinnedMeshInverseBindposes` asset.
-    for (skinned_mesh_entity, skinned_mesh_view_visibility, skinned_mesh) in changed_skinned_meshes
+    for (skinned_mesh_entity, skinned_mesh_view_visibility, skinned_mesh, parent) in
+        changed_skinned_meshes
     {
         // Remove the skin if it existed last frame.
         let skinned_mesh_entity = MainEntity::from(skinned_mesh_entity);
@@ -355,6 +524,7 @@ fn add_or_delete_skins(
         add_skin(
             skinned_mesh_entity,
             skinned_mesh,
+            parent.map(|c| MainEntity::from(c.parent())),
             skin_uniforms,
             skinned_mesh_inverse_bindposes,
             joints,
@@ -369,7 +539,7 @@ fn extract_joints_for_skin(
     skin: &SkinnedMesh,
     skin_uniforms: &mut SkinUniforms,
     changed_skinned_meshes: &Query<
-        (Entity, &ViewVisibility, &SkinnedMesh),
+        (Entity, &ViewVisibility, &SkinnedMesh, Option<&ChildOf>),
         Or<(
             Changed<ViewVisibility>,
             Changed<SkinnedMesh>,
@@ -395,6 +565,10 @@ fn extract_joints_for_skin(
         return;
     };
 
+    let offset = skin_uniform_info.offset() as usize;
+    let mut min_written = usize::MAX;
+    let mut max_written = 0usize;
+
     // Calculate and write in the new joint matrices, if they changed this frame.
     for (joint_index, (&joint, skinned_mesh_inverse_bindpose)) in skin
         .joints
@@ -408,8 +582,13 @@ fn extract_joints_for_skin(
         };
 
         let joint_matrix = joint_transform.affine() * *skinned_mesh_inverse_bindpose;
-        skin_uniforms.current_staging_buffer[skin_uniform_info.offset() as usize + joint_index] =
-            joint_matrix;
+        skin_uniforms.current_staging_buffer[offset + joint_index] = joint_matrix;
+        min_written = min_written.min(joint_index);
+        max_written = max_written.max(joint_index);
+    }
+
+    if min_written <= max_written {
+        skin_uniforms.mark_dirty(offset + min_written, offset + max_written + 1);
     }
 }
 
@@ -417,6 +596,7 @@ fn extract_joints_for_skin(
 fn add_skin(
     skinned_mesh_entity: MainEntity,
     skinned_mesh: &SkinnedMesh,
+    parent: Option<MainEntity>,
     skin_uniforms: &mut SkinUniforms,
     skinned_mesh_inverse_bindposes: &Assets<SkinnedMeshInverseBindposes>,
     joints: &Query<&GlobalTransform>,
@@ -444,11 +624,13 @@ fn add_skin(
             .iter()
             .map(|entity| MainEntity::from(*entity))
             .collect(),
+        parent,
     };
 
     let skinned_mesh_inverse_bindposes =
         skinned_mesh_inverse_bindposes.get(&skinned_mesh.inverse_bindposes);
 
+    let offset = skin_uniform_info.offset() as usize;
     for (joint_index, &joint) in skinned_mesh.joints.iter().enumerate() {
         // Calculate the initial joint matrix.
         let skinned_mesh_inverse_bindpose =
@@ -464,7 +646,7 @@ fn add_skin(
 
         // Write in the new joint matrix, growing the staging buffer if
         // necessary.
-        let buffer_index = skin_uniform_info.offset() as usize + joint_index;
+        let buffer_index = offset + joint_index;
         if skin_uniforms.current_staging_buffer.len() < buffer_index + 1 {
             skin_uniforms
                 .current_staging_buffer
@@ -473,12 +655,15 @@ fn add_skin(
         skin_uniforms.current_staging_buffer[buffer_index] = joint_matrix;
     }
 
+    skin_uniforms.mark_dirty(offset, offset + skinned_mesh.joints.len());
+
     // Record the number of joints.
     skin_uniforms.total_joints += skinned_mesh.joints.len();
 
     skin_uniforms
         .skin_uniform_info
         .insert(skinned_mesh_entity, skin_uniform_info);
+    skin_uniforms.skeleton_groups_dirty = true;
 }
 
 /// Deallocates a skin and removes it from the [`SkinUniforms`].
@@ -495,6 +680,7 @@ fn remove_skin(skin_uniforms: &mut SkinUniforms, skinned_mesh_entity: MainEntity
 
     // Update the total number of joints.
     skin_uniforms.total_joints -= old_skin_uniform_info.joints.len();
+    skin_uniforms.skeleton_groups_dirty = true;
 }
 
 // NOTE: The skinned joints uniform buffer has to be bound at a dynamic offset per
@@ -510,5 +696,22 @@ pub fn no_automatic_skin_batching(
 
     for entity in &query {
         commands.entity(entity).try_insert(NoAutomaticBatching);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coalesce_dirty_ranges_merges_overlapping_and_nearby_ranges_and_clamps() {
+        let mut out = Vec::new();
+        coalesce_dirty_ranges(&[(40, 60), (0, 10)], &[(15, 25), (120, 200)], 150, &mut out);
+        // [0, 10) and [15, 25) have gap 5 <= 16 -> [0, 25); [40, 60) has gap 15 <= 16 -> [0, 60).
+        // [120, 200) clamps to [120, 150) and stays separate (gap 60 > 16).
+        assert_eq!(out, vec![(0, 60), (120, 150)]);
+
+        coalesce_dirty_ranges(&[], &[], 150, &mut out);
+        assert!(out.is_empty());
     }
 }
