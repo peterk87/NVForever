@@ -341,6 +341,42 @@ impl Game<'_> {
     pub fn reaction_to(&self, actor: FormId, other: FormId) -> i64 {
         // Another co-op player's actor stands where the player does (`Game::as_player`).
         let (actor, other) = (self.as_player(actor), self.as_player(other));
+        if !crate::functions::actor::keep_persists() {
+            return self.reaction_now(actor, other);
+        }
+        // The lasting faction keep (`NVF_FACTION_KEEP_PERSIST`): frenzy read once per actor
+        // in a frame, the teammate rules as below, then the faction and kin part kept per
+        // pair until factions or relations change (`functions::actor::forget_relations`).
+        let frenzied = crate::functions::actor::frenzied_now(self, actor) || crate::functions::actor::frenzied_now(self, other);
+        if frenzied {
+            return self.reaction_now(actor, other);
+        }
+        if other == FormId::PLAYER_REF && self.extra.get(&actor).is_some_and(|e| e.teammate) {
+            return ALLY;
+        }
+        if actor == FormId::PLAYER_REF && self.extra.get(&other).is_some_and(|e| e.teammate) {
+            return ALLY;
+        }
+        if self.is_teammate(actor) && self.is_teammate(other) {
+            return ALLY;
+        }
+        if let Some(v) = crate::functions::actor::kept_reaction(self, actor, other) {
+            return v;
+        }
+        let relation = faction_relation(self, actor, other);
+        let v = if relation != NEUTRAL || actor == FormId::PLAYER_REF || other == FormId::PLAYER_REF {
+            relation
+        } else if self.kin(actor, other) {
+            ALLY
+        } else {
+            NEUTRAL
+        };
+        crate::functions::actor::keep_reaction(self, actor, other, v);
+        v
+    }
+
+    /// [`Game::reaction_to`] worked out afresh, `actor` and `other` already as players.
+    fn reaction_now(&self, actor: FormId, other: FormId) -> i64 {
         let frenzied = self.is_frenzied(actor) || self.is_frenzied(other);
         if !frenzied && other == FormId::PLAYER_REF && self.extra.get(&actor).is_some_and(|e| e.teammate) {
             return ALLY;

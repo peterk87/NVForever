@@ -119,6 +119,8 @@ impl Game<'_> {
         let rolls = e.rolls;
         if regenerated {
             self.rolls_rev = self.rolls_rev.wrapping_add(1);
+            // A new pick may be another actor base, in other factions.
+            crate::functions::actor::forget_factions(self, r);
         }
         if was_culled {
             self.script_looks.critical_changed.push(r);
