@@ -26,7 +26,7 @@ impl Plugin for BodyWatchPlugin {
         }
         app.insert_resource(BodyWatch { texts, seen: BTreeMap::new() })
             .add_systems(PostUpdate, watch.after(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

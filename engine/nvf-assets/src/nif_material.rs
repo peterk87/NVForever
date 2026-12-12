@@ -1550,7 +1550,7 @@ impl Plugin for NifMaterialPlugin {
         crate::authored::metal_gain_override();
         crate::reflection_cube::enabled();
         app.add_plugins(crate::reflection_cube::ReflectionCubePlugin);
-        app.add_systems(Last, crate::authored::report);
+        app.add_systems(Last, crate::authored::report.in_set(crate::ExitReportSet));
         crate::bc5_field::install(app);
         crate::pbr_field::install(app);
         crate::pbr_field::reflect::install(app);

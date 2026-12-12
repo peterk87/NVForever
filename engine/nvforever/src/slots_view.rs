@@ -105,10 +105,19 @@ const BACK_IN: f32 = nvf_play::slots::WIN_CAMERA_BACK;
 
 pub struct SlotsViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SlotsViewSet;
+
 impl Plugin for SlotsViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (drums, camera).chain().after(crate::advance_animations).after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
-            .add_systems(Last, report);
+        app.add_systems(Update, (drums, camera).chain().after(crate::advance_animations).after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(SlotsViewSet))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, SlotsViewSet, |s: Option<Res<SlotsScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

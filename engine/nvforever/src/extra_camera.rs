@@ -126,13 +126,24 @@ pub(crate) struct ExtraCameraState {
     pub(crate) sync_work_count: u64,
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ExtraCameraSyncSet;
+
+fn extra_camera_active(script: Option<Res<ScriptState>>, state: Res<ExtraCameraState>) -> bool {
+    !state.active.is_empty()
+        || !state.bound_targets.is_empty()
+        || !state.cached_nodes.is_empty()
+        || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.extra_cameras().is_empty())
+}
+
 pub struct ExtraCameraPlugin;
 
 impl Plugin for ExtraCameraPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ExtraCameraState>().add_systems(
             PostUpdate,
-            sync.after(MirrorSystems)
+            sync.in_set(ExtraCameraSyncSet)
+                .after(MirrorSystems)
                 .after(TransformSystems::Propagate)
                 .after(crate::underwater::underwater_fog)
                 .before(VisibilitySystems::UpdateFrusta)
@@ -141,6 +152,7 @@ impl Plugin for ExtraCameraPlugin {
                 .before(SimulationLightSystems::UpdateDirectionalLightCascades)
                 .before(CameraUpdateSystems),
         );
+        nvf_assets::gate_set(app, PostUpdate, ExtraCameraSyncSet, extra_camera_active);
     }
 }
 

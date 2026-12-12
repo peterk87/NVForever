@@ -2050,7 +2050,7 @@ impl Plugin for DistantObjectsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DistantState>()
             .add_systems(Update, (stream.run_if(world::world_not_held), fade_distant).chain().after(full_detail::fade_ring).before(fade::fade_cells))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

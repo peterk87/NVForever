@@ -349,12 +349,18 @@ impl Plugin for WeaponWheelPlugin {
             .init_resource::<Hotkeys>()
             .init_resource::<WheelStats>()
             .insert_resource(WheelAid { steps, ..default() })
-            .add_systems(Update, (run_aid, read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
-            .add_systems(Last, report);
+            .add_systems(Update, (run_aid.in_set(WheelAidSet), read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, WheelAidSet, |a: Res<WheelAid>| {
+            !a.steps.is_empty() || a.held.is_some() || a.pressed.is_some() || a.tapped.is_some() || a.point.is_some()
+        });
         crate::save::add_save_hook(app, hotkeys::SAVE_HOOK);
         draw::build(app);
     }
 }
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WheelAidSet;
 
 fn run_aid(time: AidTime, mut aid: ResMut<WheelAid>, mut hotkeys: ResMut<Hotkeys>, mut sim: ResMut<SimState>, script: Option<Res<crate::script::ScriptState>>) {
     aid.pressed = None;

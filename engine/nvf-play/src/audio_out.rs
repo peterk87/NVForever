@@ -1325,7 +1325,7 @@ impl Plugin for AudioOutPlugin {
             .init_resource::<SoundStops>()
             .add_systems(Update, test_reopen)
             .add_systems(PostUpdate, (follow_sound_speed, follow_split_sound.run_if(resource_exists::<SplitSound>)).before(AudioOutSystems))
-            .add_systems(Last, report)
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet))
             .add_audio_source::<AudioSource>()
             .init_asset_loader::<AudioLoader>();
     }

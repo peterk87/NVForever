@@ -135,7 +135,7 @@ pub struct TumblePlugin;
 
 impl Plugin for TumblePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<WindStats>().add_systems(Update, blow.after(crate::sky::update_sky)).add_systems(Last, report);
+        app.init_resource::<WindStats>().add_systems(Update, blow.after(crate::sky::update_sky)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

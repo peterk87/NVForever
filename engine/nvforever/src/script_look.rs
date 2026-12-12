@@ -57,7 +57,7 @@ impl Plugin for ScriptLookPlugin {
         // turn does (speech_look.rs); head tracking runs after them (head_look.rs).
         app.init_resource::<ScriptLooks>()
             .add_systems(Update, (show.after(PlaySet::Scripts), turn_bodies.after(PlaySet::Scripts).after(crate::locomotion::drive).after(PlaySet::Ui).after(crate::speech_look::face)))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

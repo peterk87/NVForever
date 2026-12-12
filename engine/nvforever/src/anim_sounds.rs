@@ -1076,7 +1076,7 @@ impl Plugin for AnimSoundsPlugin {
                 Update,
                 object_sounds.after(crate::object_anims::drive).before(nvf_play::sfx::SfxSet).run_if(|m: Option<Res<crate::object_anims::ObjectAnims>>| m.is_some()),
             )
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

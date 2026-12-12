@@ -148,7 +148,7 @@ impl Plugin for DismemberPlugin {
                     .run_if(resource_exists::<Combat>)
                     .run_if(resource_exists::<PhysState>),
             )
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

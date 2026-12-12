@@ -340,7 +340,7 @@ impl Plugin for HitVolumePlugin {
             .init_resource::<ActorParts>()
             .init_resource::<ActorBlocks>()
             .add_systems(First, reclassify_candidates)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         // Only when asked for: the aids' systems are not in the schedule otherwise. Without
         // the comparison, `sync_volumes` looks up that its resource is missing and clones
         // nothing. Piped, the comparison is one system with the walk, so no sync point can

@@ -94,11 +94,20 @@ fn release(
 
 pub struct MenuViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MenuViewReleaseSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MenuViewHoldSet;
+
 impl Plugin for MenuViewPlugin {
     fn build(&self, app: &mut App) {
         // Held in Last: after every system of the frame that switches a camera on (the
         // reflection's in PostUpdate), before the frame is drawn.
-        app.add_systems(First, release).add_systems(Last, hold);
+        app.add_systems(First, release.in_set(MenuViewReleaseSet))
+            .add_systems(Last, hold.in_set(MenuViewHoldSet));
+        nvf_assets::gate_set(app, First, MenuViewReleaseSet, |ui: Query<(), With<MenuUiCamera>>| !ui.is_empty());
+        nvf_assets::gate_set(app, Last, MenuViewHoldSet, |menu: Option<Res<nvf_play::main_menu::MainMenu>>| holds_view(menu.as_deref()));
     }
 }
 

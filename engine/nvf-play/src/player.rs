@@ -470,7 +470,7 @@ impl Plugin for PlayerPlugin {
                 (crate::control::enforce_locks, aiming_walks, encumbered_walks, toddler_walks, flinch_holds_walk, dialogue_lead_walks, crate::control::detach_camera).chain().after(PlaySet::Input).before(PlaySet::Physics),
             )
             .add_systems(Update, crate::control::tell_scripts.after(PlaySet::Input).before(PlaySet::Scripts))
-            .add_systems(Last, crate::control::report_locks)
+            .add_systems(Last, crate::control::report_locks.in_set(nvf_assets::ExitReportSet))
             .configure_sets(Update, BodySet.in_set(PlaySet::Physics).after(log_status).before(crate::control::place_camera))
             // `interior_net` reads a seamless crossing (#5771), also in apps without its plugin.
             .add_message::<crate::seamless::PlaceSwap>()

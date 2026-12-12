@@ -2584,7 +2584,7 @@ impl Plugin for SfxPlugin {
             .add_systems(Update, (listener_submerged, prepare).chain().in_set(SfxStep::Prepare))
             .init_resource::<LoopScale>()
             .add_systems(Update, (play, pan_sounds, script_fades, loop_scales).chain().in_set(SfxStep::Play))
-            .add_systems(Last, (release_files, report));
+            .add_systems(Last, (release_files, report.in_set(nvf_assets::ExitReportSet)));
         add_late_start(app);
         crate::reverb::build(app);
         crate::occlusion::build(app);

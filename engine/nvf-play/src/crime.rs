@@ -49,7 +49,7 @@ impl Plugin for CrimePlugin {
             // After the menus: items taken in a container menu are judged in the frame they
             // are taken, while the menu still holds the world (Take All closes it).
             .add_systems(Update, (report_deeds, tick, show_notes).chain().after(PlaySet::Scripts).after(crate::menu::MenuSystems).before(PlaySet::Sync))
-            .add_systems(Last, summary);
+            .add_systems(Last, summary.in_set(nvf_assets::ExitReportSet));
     }
 }
 
