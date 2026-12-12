@@ -827,6 +827,14 @@ fn ragdolls_per_frame() -> Option<usize> {
 /// it, starts at rest in its death pose instead of settling awake for 2–8 s out of sight.
 /// On a slope it keeps that pose (lifted out of the ground where a bone was under it) and
 /// does not settle; a hit's shove wakes it as any corpse at rest.
+/// `NVF_RAGDOLL_LIFT_SURFACE` (local fix, on unless `=0`): a corpse that fell through the
+/// terrain is lifted until every bone clears what stands under it, rocks included; `=0`:
+/// its lowest bone over the bare terrain under its first bone, as before.
+fn lift_onto_surface() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_RAGDOLL_LIFT_SURFACE").map_or(true, |v| v.trim() != "0"))
+}
+
 fn corpse_rest() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NVF_CORPSE_REST").map_or(true, |v| v.trim() != "0"))
@@ -1016,7 +1024,23 @@ pub(crate) fn pose(
             let from = ragdolls.rest.remove(&id).filter(|r| r.len() == nodes.len()).unwrap_or_else(rest);
             let low = from.iter().flatten().map(|i| i.translation[2]).fold(f32::INFINITY, f32::min);
             let at = from.iter().flatten().next().map_or(first, |i| i.translation);
-            let up = phys.terrain_z(at[0], at[1]).unwrap_or(t) + LIFT_ABOVE - low;
+            let up = if lift_onto_surface() {
+                // Each bone clears what stands under it (a rock, a foundation, else the
+                // terrain: `PhysState::surface_over`), not the bare terrain under the first
+                // bone: among rocks that height is inside a rock, which pushed the lifted
+                // body back down through the ground until it was left in the air or in the
+                // rock (2026-12-12, decapitated ghouls among the rocks south-west of Primm).
+                let mut up = f32::NEG_INFINITY;
+                for b in from.iter().flatten() {
+                    let p = b.translation;
+                    let ground = phys.terrain_z(p[0], p[1]).unwrap_or(t);
+                    let (top, _, _) = phys.surface_over(p[0], p[1], ground, None);
+                    up = up.max(top + LIFT_ABOVE - p[2]);
+                }
+                if up.is_finite() { up } else { phys.terrain_z(at[0], at[1]).unwrap_or(t) + LIFT_ABOVE - low }
+            } else {
+                phys.terrain_z(at[0], at[1]).unwrap_or(t) + LIFT_ABOVE - low
+            };
             let lifted: Vec<Option<Iso>> = from.into_iter().map(|i| i.map(|mut i| { i.translation[2] += up; i })).collect();
             phys.world.set_ragdoll_aside(id);
             ragdolls.lifted += 1;
