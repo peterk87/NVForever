@@ -98,6 +98,10 @@ pub struct PhysState {
     pub(crate) npc_combat_or_team: HashSet<u32>,
     /// Distance-throttled physics step windows for calm distant NPCs (`NVF_NPC_PHYS_LOD`).
     pub(crate) npc_plan_lod: HashMap<u32, NpcPlanLod>,
+    /// Set while [`PhysState::add_npc`] probes the ground: its rays may see the world as it
+    /// was before other characters added since the last refresh
+    /// (`PhysWorld::queries_without_new_characters`).
+    probe_before_new_characters: bool,
     /// The worldspace whose exterior cells and persistent references load outdoors
     /// (FormID; set with [`PhysState::set_world`]).
     pub worldspace: u32,
@@ -297,6 +301,7 @@ impl PhysState {
             npcs: BTreeMap::new(),
             npc_combat_or_team: HashSet::new(),
             npc_plan_lod: HashMap::new(),
+            probe_before_new_characters: false,
             worldspace: 0,
             space: Space::Exterior,
             cells: BTreeMap::new(),
@@ -1140,7 +1145,9 @@ impl PhysState {
         // them asks for the full query. `queries_for_ray` would also skip the rebuild for a
         // ray its volumes say it cannot reach, at a sweep of every actor's bounds per ray,
         // which measured slower here (#5397).
-        if filter.skips_actor_volumes() {
+        if filter.skips_actor_volumes() && self.probe_before_new_characters {
+            self.world.queries_without_new_characters().ray(origin, dir, max_distance, &filter)
+        } else if filter.skips_actor_volumes() {
             self.world.queries_no_hitvol().ray(origin, dir, max_distance, &filter)
         } else {
             self.world.queries().ray(origin, dir, max_distance, &filter)
@@ -2031,7 +2038,13 @@ impl PhysState {
         if !self.ready_at(feet) {
             return false;
         }
-        let Some(hit) = self.ground_below(feet, 48.0, 400.0) else { return false };
+        // The ground probes may see the world before the characters added this frame
+        // (`probe_before_new_characters`): many fighters given bodies in one frame each
+        // rebuilt the broad and narrow phase for the one before them.
+        self.probe_before_new_characters = true;
+        let hit = self.ground_below(feet, 48.0, 400.0);
+        self.probe_before_new_characters = false;
+        let Some(hit) = hit else { return false };
         if npc_snap_refused(feet[2], hit.point[2]) {
             debug!("actor {id:08X}: no character at ({:.0}, {:.0}, {:.0}): the ground under it is {:.0} units down, what it stands on is not in the world", feet[0], feet[1], feet[2], feet[2] - hit.point[2]);
             return false;
@@ -2041,9 +2054,11 @@ impl PhysState {
         // The drawn ground is read before the character joins the world: adding it marks
         // the bodies dirty, and a ray after would rebuild the whole broad/narrow phase for
         // a ground the ray's filter leaves characters out of anyway (#5397).
+        self.probe_before_new_characters = true;
         let drawn = self
             .ground_drawn([start[0], start[1], start[2] + 1.0], 1.0 + params.skin + DRAWN_FLOOR_WINDOW, Some(fnv_phys::Key::Character(id)))
             .map(|(_, drawn)| drawn);
+        self.probe_before_new_characters = false;
         let mut ch = self.world.add_character(id, params, start);
         ch.ignore_layers = fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes());
         // A stuck actor's move is not swept again every step (`fnv_phys` `Held`, issue #1797).
