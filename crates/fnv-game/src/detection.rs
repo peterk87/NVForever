@@ -687,6 +687,7 @@ impl Game<'_> {
         // read against the clock of the game's world (the engine's round runs on the
         // played world, `with_world`).
         self.expire_crimes();
+        crate::functions::actor::keep_new_frame(self);
         self.detection_round = Some(Round { hostile: Some(HashMap::new()), ..Default::default() });
     }
 
@@ -716,6 +717,7 @@ impl Game<'_> {
     /// engine begins the frame on the played world (`with_world`).
     pub fn begin_faction_frame(&mut self) {
         self.expire_crimes();
+        crate::functions::actor::keep_new_frame(self);
         self.faction_frame = Some(Default::default());
     }
 

@@ -2557,6 +2557,9 @@ pub struct Game<'a> {
     pub(crate) detection_round: Option<crate::detection::Round>,
     /// Factions kept for a frame of the combat AI ([`Game::begin_faction_frame`]).
     pub(crate) faction_frame: Option<crate::functions::actor::FactionKeep>,
+    /// The lasting faction keep (`functions::actor`, `NVF_FACTION_KEEP_PERSIST`): each
+    /// actor's factions, relations and reactions while nothing changed them.
+    pub(crate) kept_factions: crate::functions::actor::FactionKeep,
     /// Every actor's detection state (Normal, Alert, Combat, Lost), its alert and target
     /// lists, and detection events waiting to be heard (`crate::awareness`). The actors'
     /// states and lists and StartCombat's pairs are saved (a fight survives a save and
@@ -4137,6 +4140,7 @@ impl<'a> Game<'a> {
             detection: Default::default(),
             detection_round: None,
             faction_frame: None,
+            kept_factions: Default::default(),
             awareness: Default::default(),
             provocations: Default::default(),
             nav_switches: Default::default(),
