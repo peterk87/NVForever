@@ -3104,6 +3104,11 @@ pub struct Game<'a> {
     /// not a leveled-list function ([`Game::settle_actor_sources`]) [design: a mod that
     /// edits every list in one loop took 25 s with a walk per edit].
     pub(crate) actor_sources_stale: bool,
+    /// Generation of the session's NPC/creature list edits, unique over every game made
+    /// in the process ([`crate::zones::next_actor_lists_gen`]): the key that keeps the
+    /// template-source cache ([`Game::runtime_template_source`]) to the lists it was made
+    /// from (local perf round 7, `NVF_TEMPLATE_CACHE`).
+    pub(crate) actor_lists_gen: u64,
     /// Tests: how many times every placed actor's inventory source was worked out again.
     #[cfg(test)]
     pub(crate) actor_source_walks: u32,
@@ -4300,6 +4305,7 @@ impl<'a> Game<'a> {
             action_refs: Default::default(),
             deferred_deaths: Vec::new(),
             actor_sources_stale: false,
+            actor_lists_gen: crate::zones::next_actor_lists_gen(),
             #[cfg(test)]
             actor_source_walks: 0,
             hits_running: Vec::new(),
@@ -11062,6 +11068,7 @@ impl<'a> Game<'a> {
         g.pending_onload = s.pending_onload.clone();
         g.restored_onload = s.restored_onload.clone();
         g.forms = s.forms.clone();
+        g.actor_lists_gen = crate::zones::next_actor_lists_gen();
         g.refresh_actor_inventory_sources(true);
         g.effects = s.effects.clone();
         g.next_effect = s.next_effect.max(1);
