@@ -3364,6 +3364,8 @@ impl UiLayoutRemovals<'_, '_> {
 #[allow(clippy::type_complexity)]
 fn ui_layout_dirty(
     mut warm: Local<u8>,
+    mut last_img: Local<bevy::ecs::entity::EntityHashMap<Option<(UVec2, u32, bevy::ui::VisualBox)>>>,
+    mut removed_cs: RemovedComponents<bevy::ui::ContentSize>,
     rem_size: Res<bevy::text::RemSize>,
     changed_a: Query<
         (),
@@ -3372,7 +3374,6 @@ fn ui_layout_dirty(
             Or<(
                 Changed<bevy::ui::Node>,
                 Changed<bevy::text::EmSize>,
-                Changed<bevy::ui::ContentSize>,
                 Changed<bevy::ui::ComputedUiRenderTargetInfo>,
                 Changed<bevy::ui::UiTransform>,
                 Changed<bevy::ui::LayoutConfig>,
@@ -3381,6 +3382,17 @@ fn ui_layout_dirty(
                 Changed<bevy::ui::IgnoreScroll>,
             )>,
         ),
+    >,
+    changed_cs: Query<
+        (
+            Entity,
+            Ref<bevy::ui::ContentSize>,
+            Option<&bevy::ui::widget::ImageNode>,
+            Option<&bevy::ui::widget::ImageNodeSize>,
+            Option<&bevy::ui::ComputedUiRenderTargetInfo>,
+            Has<bevy::ui::widget::Text>,
+        ),
+        (With<bevy::ui::Node>, Changed<bevy::ui::ContentSize>),
     >,
     changed_b: Query<
         (),
@@ -3396,12 +3408,39 @@ fn ui_layout_dirty(
     >,
     mut removals: UiLayoutRemovals,
 ) -> bool {
+    for e in removed_cs.read() {
+        last_img.remove(&e);
+    }
     let removed = removals.drain_any();
+    let guard = ui_image_content_size_guard_enabled();
+    let mut cs_dirty = false;
+    let transparent_id = bevy::image::TRANSPARENT_IMAGE_HANDLE.id();
+    for (entity, cs, img, img_size, target, has_text) in &changed_cs {
+        if !guard || has_text {
+            cs_dirty = true;
+            continue;
+        }
+        let (Some(img), Some(img_size), Some(target)) = (img, img_size, target) else {
+            cs_dirty = true;
+            continue;
+        };
+        let key = if matches!(img.image_mode, bevy::ui::widget::NodeImageMode::Auto)
+            && img.image.id() != transparent_id
+        {
+            Some((img_size.size(), target.scale_factor().to_bits(), img.visual_box))
+        } else {
+            None
+        };
+        let prev = last_img.insert(entity, key);
+        if cs.is_added() || prev != Some(key) {
+            cs_dirty = true;
+        }
+    }
     if *warm < 2 {
         *warm += 1;
         return true;
     }
-    removed || rem_size.is_changed() || !changed_a.is_empty() || !changed_b.is_empty()
+    removed || rem_size.is_changed() || cs_dirty || !changed_a.is_empty() || !changed_b.is_empty()
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -3514,8 +3553,163 @@ fn ui_post_layout_dirty(
         || !text_flags.is_empty()
 }
 
+fn ui_dirty_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_UI_DIRTY_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn ui_image_content_size_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_UI_IMAGE_CONTENT_SIZE_GUARD").map_or(true, |v| v.trim() != "0"))
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn log_ui_layout_dirty(
+    mut last_log: Local<Option<std::time::Instant>>,
+    mut skipped: Local<u64>,
+    mut dirty: Local<u64>,
+    rem_size: Res<bevy::text::RemSize>,
+    changed_a: Query<
+        (
+            Entity,
+            Ref<bevy::ui::Node>,
+            Option<Ref<bevy::text::EmSize>>,
+            Option<Ref<bevy::ui::ContentSize>>,
+            Option<Ref<bevy::ui::ComputedUiRenderTargetInfo>>,
+            Option<Ref<bevy::ui::UiTransform>>,
+            Option<Ref<bevy::ui::LayoutConfig>>,
+            Option<Ref<bevy::ui::Outline>>,
+            Option<Ref<bevy::ui::ScrollPosition>>,
+            Option<Ref<bevy::ui::IgnoreScroll>>,
+        ),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::ui::Node>,
+                Changed<bevy::text::EmSize>,
+                Changed<bevy::ui::ContentSize>,
+                Changed<bevy::ui::ComputedUiRenderTargetInfo>,
+                Changed<bevy::ui::UiTransform>,
+                Changed<bevy::ui::LayoutConfig>,
+                Changed<bevy::ui::Outline>,
+                Changed<bevy::ui::ScrollPosition>,
+                Changed<bevy::ui::IgnoreScroll>,
+            )>,
+        ),
+    >,
+    changed_b: Query<
+        (
+            Entity,
+            Option<Ref<bevy::text::ComputedTextBlock>>,
+            Option<Ref<bevy::ui::FixedNode>>,
+            Option<Ref<Children>>,
+            Option<Ref<ChildOf>>,
+        ),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::text::ComputedTextBlock>,
+                Added<bevy::ui::FixedNode>,
+                Changed<Children>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    names: Query<Option<&Name>>,
+    parents: Query<&ChildOf>,
+    mut removals: UiLayoutRemovals,
+) {
+    let any_rem = !removals.node.is_empty()
+        || !removals.children.is_empty()
+        || !removals.child_of.is_empty()
+        || !removals.fixed.is_empty()
+        || !removals.layout_cfg.is_empty()
+        || !removals.outline.is_empty()
+        || !removals.scroll.is_empty()
+        || !removals.ignore_scroll.is_empty();
+    let is_dirty = any_rem || rem_size.is_changed() || !changed_a.is_empty() || !changed_b.is_empty();
+    if is_dirty {
+        *dirty += 1;
+    } else {
+        *skipped += 1;
+    }
+    let now = std::time::Instant::now();
+    if last_log.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1)) {
+        removals.drain_any();
+        return;
+    }
+    if !is_dirty {
+        *last_log = Some(now);
+        removals.drain_any();
+        info!("ui_layout_dirty: clean (last 1s: dirty={} skipped={})", *dirty, *skipped);
+        *dirty = 0;
+        *skipped = 0;
+        return;
+    }
+    *last_log = Some(now);
+    let chain = |mut e: Entity| -> String {
+        let mut parts = Vec::new();
+        for _ in 0..8 {
+            let label = names.get(e).ok().flatten().map_or_else(|| format!("{e:?}"), |n| format!("{n}({e:?})"));
+            parts.push(label);
+            let Ok(p) = parents.get(e) else { break };
+            e = p.parent();
+        }
+        parts.join(" <- ")
+    };
+    let mut detail = String::new();
+    if any_rem {
+        let mut r = Vec::new();
+        if !removals.node.is_empty() { r.push("Node"); }
+        if !removals.children.is_empty() { r.push("Children"); }
+        if !removals.child_of.is_empty() { r.push("ChildOf"); }
+        if !removals.fixed.is_empty() { r.push("FixedNode"); }
+        if !removals.layout_cfg.is_empty() { r.push("LayoutConfig"); }
+        if !removals.outline.is_empty() { r.push("Outline"); }
+        if !removals.scroll.is_empty() { r.push("ScrollPosition"); }
+        if !removals.ignore_scroll.is_empty() { r.push("IgnoreScroll"); }
+        detail.push_str(&format!("removed=[{}] ", r.join(",")));
+    }
+    removals.drain_any();
+    if rem_size.is_changed() {
+        detail.push_str("rem_size ");
+    }
+    if let Some((e, node, em, cs, target, tf, cfg, outline, scroll, ign)) = changed_a.iter().next() {
+        let mut fields = Vec::new();
+        if node.is_changed() { fields.push("Node"); }
+        if em.is_some_and(|x| x.is_changed()) { fields.push("EmSize"); }
+        if cs.is_some_and(|x| x.is_changed()) { fields.push("ContentSize"); }
+        if target.is_some_and(|x| x.is_changed()) { fields.push("ComputedUiRenderTargetInfo"); }
+        if tf.is_some_and(|x| x.is_changed()) { fields.push("UiTransform"); }
+        if cfg.is_some_and(|x| x.is_changed()) { fields.push("LayoutConfig"); }
+        if outline.is_some_and(|x| x.is_changed()) { fields.push("Outline"); }
+        if scroll.is_some_and(|x| x.is_changed()) { fields.push("ScrollPosition"); }
+        if ign.is_some_and(|x| x.is_changed()) { fields.push("IgnoreScroll"); }
+        detail.push_str(&format!("changed_a(n={}): [{}] {} ", changed_a.iter().count(), fields.join(","), chain(e)));
+    }
+    if let Some((e, text, fixed, ch, co)) = changed_b.iter().next() {
+        let mut fields = Vec::new();
+        if text.is_some_and(|x| x.is_changed()) { fields.push("ComputedTextBlock"); }
+        if fixed.is_some_and(|x| x.is_added()) { fields.push("Added<FixedNode>"); }
+        if ch.is_some_and(|x| x.is_changed()) { fields.push("Children"); }
+        if co.is_some_and(|x| x.is_changed()) { fields.push("ChildOf"); }
+        detail.push_str(&format!("changed_b(n={}): [{}] {} ", changed_b.iter().count(), fields.join(","), chain(e)));
+    }
+    info!("ui_layout_dirty: {detail}(last 1s: dirty={} skipped={})", *dirty, *skipped);
+    *dirty = 0;
+    *skipped = 0;
+}
+
 impl Plugin for SkipCleanUiLayoutPlugin {
     fn build(&self, app: &mut App) {
+        if ui_dirty_log_enabled() {
+            app.add_systems(
+                PostUpdate,
+                log_ui_layout_dirty
+                    .after(bevy::ui::UiSystems::Content)
+                    .before(bevy::ui::UiSystems::Layout),
+            );
+        }
         app.configure_sets(
             PostUpdate,
             (
