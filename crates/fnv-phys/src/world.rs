@@ -379,6 +379,13 @@ impl PreparedTerrain {
     }
 }
 
+/// `NVF_CHAR_ADD_NO_REFRESH` (local perf round 7, on unless `=0`):
+/// [`PhysWorld::queries_without_new_characters`] may leave the broad phase as it is.
+fn char_add_no_refresh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_CHAR_ADD_NO_REFRESH").map_or(true, |v| v.trim() != "0"))
+}
+
 /// What marked the world dirty, so that the next query refreshes the broad phase
 /// (diagnostics only: counted in [`RefreshStats`], never read by the simulation).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,6 +454,9 @@ pub struct RefreshStats {
     /// Bodies whose islands the refreshes put right after the detection
     /// (`crate::islands`): woken with their island, or a fixed body's type told again.
     pub repair_islands: u64,
+    /// Probes that saw the world before characters added since the last refresh
+    /// ([`PhysWorld::queries_without_new_characters`]) instead of refreshing it.
+    pub stale_probes: u64,
 }
 
 pub struct PhysWorld {
@@ -493,6 +503,14 @@ pub struct PhysWorld {
     refresh_stats: RefreshStats,
     /// Bodies inserted since the last step or no-time registration refresh.
     pub(crate) new_bodies: Vec<RigidBodyHandle>,
+    /// A `Bodies` mark since the last refresh or step that was not a character added
+    /// ([`PhysWorld::add_character`]): a removal, or any other body or collider. Only
+    /// with none may [`PhysWorld::queries_without_new_characters`] leave the broad phase as
+    /// it is (local perf round 7, `NVF_CHAR_ADD_NO_REFRESH`).
+    pub(crate) bodies_other: bool,
+    /// Character shapes made so far, by their parameters' bits ([`crate::character`]): a
+    /// cone-bottomed one is a 48-point hull, made again for every character added before.
+    pub(crate) character_shapes: std::collections::HashMap<[u32; 6], SharedShape>,
     /// Bodies struck ([`PhysWorld::push_ref`], [`PhysWorld::push_dynamic`]) or moved by
     /// setting their position ([`PhysWorld::body_placed`]) since the last step (see
     /// [`PhysWorld::update_queries`]).
@@ -580,6 +598,8 @@ impl PhysWorld {
             dirty_by: 0,
             refresh_stats: RefreshStats::default(),
             new_bodies: Vec::new(),
+            bodies_other: false,
+            character_shapes: Default::default(),
             struck: Vec::new(),
             pending_sleep: Vec::new(),
             steps: 0,
@@ -1231,6 +1251,7 @@ impl PhysWorld {
         self.dirty = false;
         self.hitvol_colliders_changed = false;
         self.new_bodies.clear();
+        self.bodies_other = false;
         self.struck.clear();
         // The positive step consumed the old changes. Keep any marks/new bodies
         // produced by quarantine remedies for the next query registration.
@@ -1395,6 +1416,7 @@ impl PhysWorld {
             // Only these changes were consumed by this pass. A remedy below may
             // add bodies/marks; do not clear those before their own registration.
             self.new_bodies.clear();
+            self.bodies_other = false;
             self.dirty = false;
             self.dirty_by = 0;
             self.hitvol_colliders_changed = false;
@@ -1423,6 +1445,24 @@ impl PhysWorld {
         Queries { world: self, skip_hit_volumes: true }
     }
 
+    /// [`PhysWorld::queries_no_hitvol`] for a probe that may see the world as it was before
+    /// the characters added since the last refresh (and keyframed bodies posed since): when
+    /// those, hit volumes and nothing else changed (no body removed, struck or woken), the
+    /// broad phase is left as it is. A collider not in the broad phase yet is not met; one
+    /// removed would be, so a removal always refreshes. For a placement's ground probes
+    /// ([`PhysState`]'s `add_npc` in the engine): thirty fighters given bodies again in one
+    /// frame of a battle each paid a full zero-dt narrow phase for the one before them,
+    /// 5 ms of a 70 ms frame [observed 2026-12-12, 25-a-side battle, profile spans].
+    /// `NVF_CHAR_ADD_NO_REFRESH=0`: always [`PhysWorld::queries_no_hitvol`].
+    pub fn queries_without_new_characters(&mut self) -> Queries<'_> {
+        const ALLOWED: u8 = (1 << DirtyBy::HitVolume as u8) | (1 << DirtyBy::Bodies as u8) | (1 << DirtyBy::Transform as u8);
+        if char_add_no_refresh_on() && self.dirty && self.dirty_by & !ALLOWED == 0 && !self.bodies_other && self.struck.is_empty() && self.pending_sleep.is_empty() {
+            self.refresh_stats.stale_probes += 1;
+            return Queries { world: self, skip_hit_volumes: true };
+        }
+        self.queries_no_hitvol()
+    }
+
     /// Scene queries for a ray that needs actor capsules only when they could be hit [design].
     /// Ragdolls and character controllers remain visible in either case.
     pub fn queries_for_ray(&mut self, origin: [f32; 3], direction: [f32; 3], reach: f32, filter: &Filter) -> Queries<'_> {
@@ -1443,6 +1483,17 @@ impl PhysWorld {
         self.dirty = true;
         self.dirty_by |= 1 << by as u8;
         self.refresh_stats.marks[by as usize] += 1;
+        if by == DirtyBy::Bodies {
+            self.bodies_other = true;
+        }
+    }
+
+    /// A character was added ([`PhysWorld::add_character`]): a `Bodies` mark that
+    /// [`PhysWorld::queries_without_new_characters`] may leave for later.
+    pub(crate) fn mark_character_added(&mut self) {
+        self.dirty = true;
+        self.dirty_by |= 1 << DirtyBy::Bodies as u8;
+        self.refresh_stats.marks[DirtyBy::Bodies as usize] += 1;
     }
 
     /// Diagnostics: a refresh asked for by `by` (before its work; reads only sizes).
@@ -1583,6 +1634,8 @@ impl PhysWorld {
             dirty_by: self.dirty_by,
             refresh_stats: self.refresh_stats,
             new_bodies: self.new_bodies.clone(),
+            bodies_other: self.bodies_other,
+            character_shapes: self.character_shapes.clone(),
             struck: self.struck.clone(),
             pending_sleep: self.pending_sleep.clone(),
             steps: self.steps,
