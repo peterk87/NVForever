@@ -3423,8 +3423,10 @@ impl Ai {
     ///   room, Malcolm Holmes back to his holding cell; observer check 145];
     /// - otherwise the package is set aside ([`Ai::unreachable`]).
     #[allow(clippy::too_many_arguments)]
+    // A search cut by the expansion cap (NVF_NAV_EXPAND_CAP, perf r5) is handled as the
+    // flood it replaced: the old search reported Unreachable there.
     fn no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, patrol_point: Option<FormId>, e: PathError, params: &PathParams) {
-        if !matches!(e, PathError::Unreachable { .. }) {
+        if !matches!(e, PathError::Unreachable { .. } | PathError::TooFar { .. }) {
             let (why, _) = why_unreachable(game, nav, from, to, params, &e);
             return self.unreachable(game, actor, package, why);
         }
@@ -3450,7 +3452,7 @@ impl Ai {
     #[allow(clippy::too_many_arguments)]
     fn no_way_after(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, e: PathError) {
         let params = self.path_params(game, actor);
-        if matches!(e, PathError::Unreachable { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
+        if matches!(e, PathError::Unreachable { .. } | PathError::TooFar { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
             self.log(game, actor, AiEvent::DoorsClosedToIt { package });
             return self.set_aside(game, actor, package);
         }
