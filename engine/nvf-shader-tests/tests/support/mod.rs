@@ -127,6 +127,8 @@ impl Compiler {
         let mut packages = vec![
             ("bevy_pbr", "vendor/bevy_pbr/src"),
             ("bevy_render", "vendor/bevy_render/src"),
+            ("bevy_core_pipeline", "vendor/bevy_core_pipeline/src"),
+            ("bevy_post_process", "vendor/bevy_post_process/src"),
             ("nvforever", "nvforever/src"),
         ];
         if ambient_occlusion_hook || physical_pbr {
@@ -232,13 +234,24 @@ impl Compiler {
     }
 
     pub fn compile(&mut self, name: &str, extra: &[&'static str]) -> Arc<Compiled> {
+        let defs: Vec<ShaderDefVal> = extra.iter().copied().map(ShaderDefVal::from).collect();
+        self.compile_with_defs(name, &defs)
+    }
+
+    pub fn compile_with_defs(&mut self, name: &str, extra: &[ShaderDefVal]) -> Arc<Compiled> {
+        fn def_name(d: &ShaderDefVal) -> &str {
+            match d {
+                ShaderDefVal::Bool(n, _) | ShaderDefVal::Int(n, _) | ShaderDefVal::UInt(n, _) => n,
+            }
+        }
+        let has_def = |k: &str| extra.iter().any(|d| def_name(d) == k);
         // Representative storage-buffer mesh view; constants are the renderer's
         // specialization inputs, not substitute shader declarations.
         let prepass =
-            name == "bevy_pbr/prepass/prepass.wesl" || extra.contains(&"PREPASS_PIPELINE");
+            name == "bevy_pbr/prepass/prepass.wesl" || has_def("PREPASS_PIPELINE");
         // PrepassPipeline::specialize only supplies normal/tangent attributes for
         // normal/deferred prepasses; the depth-only morph vertex has neither field.
-        let normal_attributes = !prepass || extra.contains(&"NORMAL_PREPASS_OR_DEFERRED_PREPASS");
+        let normal_attributes = !prepass || has_def("NORMAL_PREPASS_OR_DEFERRED_PREPASS");
         let mut definitions: Vec<ShaderDefVal> = [
             "VERTEX_POSITIONS",
             "VERTEX_UVS",
@@ -252,7 +265,7 @@ impl Compiler {
         .into_iter()
         .map(Into::into)
         .collect();
-        if prepass && !extra.contains(&"PREPASS_PIPELINE") {
+        if prepass && !has_def("PREPASS_PIPELINE") {
             definitions.push("PREPASS_PIPELINE".into());
         }
         if normal_attributes {
@@ -265,15 +278,14 @@ impl Compiler {
         definitions.extend(
             extra
                 .iter()
-                .copied()
-                .filter(|feature| {
+                .filter(|def| {
                     normal_attributes
                         || !matches!(
-                            *feature,
+                            def_name(def),
                             "VERTEX_NORMALS_COMPRESSED" | "VERTEX_TANGENTS_COMPRESSED"
                         )
                 })
-                .map(ShaderDefVal::from),
+                .cloned(),
         );
         definitions.extend([
             ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),
