@@ -422,7 +422,7 @@ impl Plugin for NpcCombatPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Fighters>()
             .add_systems(Update, fight.after(nvf_play::PlaySet::Scripts).run_if(resource_exists::<Combat>))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

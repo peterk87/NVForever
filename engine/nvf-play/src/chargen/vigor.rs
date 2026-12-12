@@ -92,7 +92,7 @@ impl Plugin for VigorPlugin {
                 (warm, open_close, input).chain().in_set(PlaySet::Scripts).before(crate::script::run_scripts).run_if(resource_exists::<GameData>),
             )
             .add_systems(Update, draw.in_set(PlaySet::Ui).run_if(resource_exists::<GameData>))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

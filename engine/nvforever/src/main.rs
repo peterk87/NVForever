@@ -2703,10 +2703,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Actors of the next ring of cells read and prepared before they come into range.
     .insert_resource(readahead::ReadAhead::from_env())
     .add_systems(Update, readahead::read_ahead.run_if(world::world_not_held).after(world::stream).after(world::draw_waiting_actors))
-    .add_systems(Last, readahead::report)
+    .add_systems(Last, readahead::report.in_set(nvf_assets::ExitReportSet))
     .init_resource::<stream_pace::StreamPace>()
     .add_systems(First, stream_pace::follow)
-    .add_systems(Last, stream_pace::report)
+    .add_systems(Last, stream_pace::report.in_set(nvf_assets::ExitReportSet))
     .init_resource::<AnimCost>()
     .add_systems(Update, advance_animations)
     .add_systems(Update, particles::sync_idle_materials.after(anim_objects::hold).before(nvf_assets::material_anim::bind_rig_materials))
@@ -2731,7 +2731,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .after(advance_animations)
             .after(nvf_play::PlaySet::Scripts),
     )
-    .add_systems(Last, activators::report)
+    .add_systems(Last, activators::report.in_set(nvf_assets::ExitReportSet))
     .add_plugins(nvf_play::doors::DoorsPlugin)
     .add_plugins(destroyed::DestroyedPlugin)
     .add_plugins(view_hold::ViewHoldPlugin)
@@ -2748,13 +2748,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
     .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes.run_if(world::legacy_late_mesh_respecialize)).chain())
-    .add_systems(Last, world::report)
+    .add_systems(Last, world::report.in_set(nvf_assets::ExitReportSet))
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
     // Clips that drive actors' part materials (the Securitron screens), once posed.
     .add_systems(Update, actor_materials::pose.after(locomotion::drive).run_if(nvf_play::photo_mode::view_live))
     .init_resource::<actor_materials::PlayerRigMaterials>()
     .add_systems(Update, actor_materials::pose_player.after(nvf_play::player::BodySet))
-    .add_systems(Update, timelapse.after(sky::update_sky))
+    .add_systems(Update, timelapse.after(sky::update_sky).in_set(TimelapseSet))
     // Only the sun's casters that can shade the view's slice of each cascade (#1378).
     // Placed models' and effect models' billboard nodes face the camera (#2549).
     .add_systems(PostUpdate, world::face_camera.before(bevy::transform::TransformSystems::Propagate))
@@ -2769,17 +2769,17 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if !cfg!(target_os = "android") {
         app.add_plugins(reports::ReportsPlugin { plugins: args.plugins.clone(), data: args.data().to_path_buf(), mo2: fnv_install::mo2::usvfs_loaded(), mo2_folders: report_mo2_folders(&args), handoff: args.handoff.is_some(), start_kind: if args.load.is_some() { "save_load" } else { "new_game" } });
     }
-    app.add_systems(Last, (crash::note_place, crash::test_device_lost, events_log::note_context, stray_commands::report, stall_watch::frame))
+    app.add_systems(Last, (crash::note_place, crash::test_device_lost, events_log::note_context, stray_commands::report.in_set(nvf_assets::ExitReportSet), stall_watch::frame))
     // After Bevy's window-closed exit, which writes AppExit in Last too: before it, closing
     // the window left no clean-exit line and the run was reported as a native crash (#2203).
-    .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems));
+    .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems).in_set(nvf_assets::ExitReportSet));
     if let Some(probe) = actor_feet::from_env() {
         app.insert_resource(probe).add_systems(Last, actor_feet::probe);
     }
     if let Some(radius) = args.actor_turn_test {
         app.insert_resource(locomotion::TurnTest { radius, started: 0, finished: 0, degrees: 0.0 })
             .add_systems(Update, locomotion::turn_test.before(locomotion::turn_to))
-            .add_systems(Last, locomotion::turn_test_report);
+            .add_systems(Last, locomotion::turn_test_report.in_set(nvf_assets::ExitReportSet));
     }
     if args.new_game {
         app.insert_resource(nvf_play::script::NewGame);
@@ -3044,13 +3044,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.init_resource::<idles::Idles>()
             .init_resource::<idles::IdleHolds>()
             .add_systems(Update, idles::drive.after(nvf_play::PlaySet::Scripts).after(residents::drive).before(locomotion::walk_test))
-            .add_systems(Last, idles::report);
+            .add_systems(Last, idles::report.in_set(nvf_assets::ExitReportSet));
         // The props idles hold (anim_objects.rs): after the idles started and ended.
         app.init_resource::<anim_objects::AnimObjects>()
             .add_systems(Startup, anim_objects::read)
             .add_systems(Update, anim_objects::hold.after(idles::drive).before(advance_animations))
             .add_systems(Update, idles::play_npc_sequences.after(idles::drive).before(locomotion::drive))
-            .add_systems(Last, anim_objects::report);
+            .add_systems(Last, anim_objects::report.in_set(nvf_assets::ExitReportSet));
     }
     app.init_resource::<idles::PlayerIdles>();
     if let Some(f) = furnishings {
@@ -3058,7 +3058,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.insert_resource(f)
             .add_systems(Startup, furniture::log_startup)
             .add_systems(Update, (furniture::seat_orders, furniture::drive_actors).chain().after(nav::drive).before(locomotion::walk_test))
-            .add_systems(Last, furniture::report);
+            .add_systems(Last, furniture::report.in_set(nvf_assets::ExitReportSet));
     }
     if !args.pilot.is_empty() || args.pilot_follow {
         app.add_plugins(pilot::PilotPlugin { follow: args.pilot_follow, chains: args.pilot.clone(), expect: args.pilot_expect.clone(), out: args.pilot_out.clone(), campaign: args.pilot_campaign, set_given: args.pilot_given, god: !args.pilot_no_god, known: args.pilot_known.clone(), save_load: args.pilot_save_load, minutes: args.pilot_minutes, from: args.pilot_from });
@@ -3079,14 +3079,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             (nav::drive.after(world::stream).after(readahead::read_ahead), nav::follow_camera.after(fly::fly).before(world::stream), nav::draw.after(nav::drive)),
         ).add_systems(
             Last,
-            nav::report,
+            nav::report.in_set(nvf_assets::ExitReportSet),
         );
         if let Some(r) = residents {
             app.insert_resource(r)
                 .add_systems(Startup, residents::log_startup)
                 .add_systems(Update, residents::drive.after(world::stream).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
                 .add_systems(Update, residents::melee_knockback::arrange.after(residents::drive).run_if(resource_exists::<nvf_play::MeleeKnockbackAid>))
-                .add_systems(Last, residents::report.after(bevy::window::ExitSystems));
+                .add_systems(Last, residents::report.after(bevy::window::ExitSystems).in_set(nvf_assets::ExitReportSet));
             // Patrols and sandboxes go on after a load where the save had them.
             if play.is_some() {
                 nvf_play::save::add_save_hook(&mut app, residents::SAVE_HOOK);
@@ -3095,7 +3095,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.init_resource::<door_fade::DoorFades>()
                 .add_message::<nvf_play::world_sounds::DoorPassed>()
                 .add_systems(Update, door_fade::fade.after(residents::drive).before(locomotion::walk_test))
-                .add_systems(Last, door_fade::report);
+                .add_systems(Last, door_fade::report.in_set(nvf_assets::ExitReportSet));
         }
         if play.is_none() {
             // Travellers' door trips (and the camera following one) use the play mode's
@@ -3298,6 +3298,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Test aid `NVF_PLAY_TEST_UPDATE_EXECUTOR`: `multi` puts Bevy's default back everywhere;
     // `update-only` keeps only `Update` single-threaded (#2059 baseline) for A/B checks.
     // Measurements: docs/design/frame-rate-audit.md, section 9.
+    nvf_assets::configure_exit_reports(&mut app);
+    nvf_assets::gate_set(&mut app, Update, TimelapseSet, |sky: Res<sky::SkyState>| sky.time_scale > 0.0 && sky.interior.is_none());
     app.add_plugins(SingleThreadedSchedulesPlugin(ScheduleExecutorMode::from_env()));
     app.add_plugins(SkipCleanUiLayoutPlugin);
     if let Some(job) = benchmark {
@@ -3362,6 +3364,8 @@ impl UiLayoutRemovals<'_, '_> {
 #[allow(clippy::type_complexity)]
 fn ui_layout_dirty(
     mut warm: Local<u8>,
+    mut last_img: Local<bevy::ecs::entity::EntityHashMap<Option<(UVec2, u32, bevy::ui::VisualBox)>>>,
+    mut removed_cs: RemovedComponents<bevy::ui::ContentSize>,
     rem_size: Res<bevy::text::RemSize>,
     changed_a: Query<
         (),
@@ -3370,7 +3374,6 @@ fn ui_layout_dirty(
             Or<(
                 Changed<bevy::ui::Node>,
                 Changed<bevy::text::EmSize>,
-                Changed<bevy::ui::ContentSize>,
                 Changed<bevy::ui::ComputedUiRenderTargetInfo>,
                 Changed<bevy::ui::UiTransform>,
                 Changed<bevy::ui::LayoutConfig>,
@@ -3379,6 +3382,17 @@ fn ui_layout_dirty(
                 Changed<bevy::ui::IgnoreScroll>,
             )>,
         ),
+    >,
+    changed_cs: Query<
+        (
+            Entity,
+            Ref<bevy::ui::ContentSize>,
+            Option<&bevy::ui::widget::ImageNode>,
+            Option<&bevy::ui::widget::ImageNodeSize>,
+            Option<&bevy::ui::ComputedUiRenderTargetInfo>,
+            Has<bevy::ui::widget::Text>,
+        ),
+        (With<bevy::ui::Node>, Changed<bevy::ui::ContentSize>),
     >,
     changed_b: Query<
         (),
@@ -3394,12 +3408,39 @@ fn ui_layout_dirty(
     >,
     mut removals: UiLayoutRemovals,
 ) -> bool {
+    for e in removed_cs.read() {
+        last_img.remove(&e);
+    }
     let removed = removals.drain_any();
+    let guard = ui_image_content_size_guard_enabled();
+    let mut cs_dirty = false;
+    let transparent_id = bevy::image::TRANSPARENT_IMAGE_HANDLE.id();
+    for (entity, cs, img, img_size, target, has_text) in &changed_cs {
+        if !guard || has_text {
+            cs_dirty = true;
+            continue;
+        }
+        let (Some(img), Some(img_size), Some(target)) = (img, img_size, target) else {
+            cs_dirty = true;
+            continue;
+        };
+        let key = if matches!(img.image_mode, bevy::ui::widget::NodeImageMode::Auto)
+            && img.image.id() != transparent_id
+        {
+            Some((img_size.size(), target.scale_factor().to_bits(), img.visual_box))
+        } else {
+            None
+        };
+        let prev = last_img.insert(entity, key);
+        if cs.is_added() || prev != Some(key) {
+            cs_dirty = true;
+        }
+    }
     if *warm < 2 {
         *warm += 1;
         return true;
     }
-    removed || rem_size.is_changed() || !changed_a.is_empty() || !changed_b.is_empty()
+    removed || rem_size.is_changed() || cs_dirty || !changed_a.is_empty() || !changed_b.is_empty()
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
@@ -3512,8 +3553,163 @@ fn ui_post_layout_dirty(
         || !text_flags.is_empty()
 }
 
+fn ui_dirty_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_UI_DIRTY_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn ui_image_content_size_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_UI_IMAGE_CONTENT_SIZE_GUARD").map_or(true, |v| v.trim() != "0"))
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn log_ui_layout_dirty(
+    mut last_log: Local<Option<std::time::Instant>>,
+    mut skipped: Local<u64>,
+    mut dirty: Local<u64>,
+    rem_size: Res<bevy::text::RemSize>,
+    changed_a: Query<
+        (
+            Entity,
+            Ref<bevy::ui::Node>,
+            Option<Ref<bevy::text::EmSize>>,
+            Option<Ref<bevy::ui::ContentSize>>,
+            Option<Ref<bevy::ui::ComputedUiRenderTargetInfo>>,
+            Option<Ref<bevy::ui::UiTransform>>,
+            Option<Ref<bevy::ui::LayoutConfig>>,
+            Option<Ref<bevy::ui::Outline>>,
+            Option<Ref<bevy::ui::ScrollPosition>>,
+            Option<Ref<bevy::ui::IgnoreScroll>>,
+        ),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::ui::Node>,
+                Changed<bevy::text::EmSize>,
+                Changed<bevy::ui::ContentSize>,
+                Changed<bevy::ui::ComputedUiRenderTargetInfo>,
+                Changed<bevy::ui::UiTransform>,
+                Changed<bevy::ui::LayoutConfig>,
+                Changed<bevy::ui::Outline>,
+                Changed<bevy::ui::ScrollPosition>,
+                Changed<bevy::ui::IgnoreScroll>,
+            )>,
+        ),
+    >,
+    changed_b: Query<
+        (
+            Entity,
+            Option<Ref<bevy::text::ComputedTextBlock>>,
+            Option<Ref<bevy::ui::FixedNode>>,
+            Option<Ref<Children>>,
+            Option<Ref<ChildOf>>,
+        ),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::text::ComputedTextBlock>,
+                Added<bevy::ui::FixedNode>,
+                Changed<Children>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    names: Query<Option<&Name>>,
+    parents: Query<&ChildOf>,
+    mut removals: UiLayoutRemovals,
+) {
+    let any_rem = !removals.node.is_empty()
+        || !removals.children.is_empty()
+        || !removals.child_of.is_empty()
+        || !removals.fixed.is_empty()
+        || !removals.layout_cfg.is_empty()
+        || !removals.outline.is_empty()
+        || !removals.scroll.is_empty()
+        || !removals.ignore_scroll.is_empty();
+    let is_dirty = any_rem || rem_size.is_changed() || !changed_a.is_empty() || !changed_b.is_empty();
+    if is_dirty {
+        *dirty += 1;
+    } else {
+        *skipped += 1;
+    }
+    let now = std::time::Instant::now();
+    if last_log.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1)) {
+        removals.drain_any();
+        return;
+    }
+    if !is_dirty {
+        *last_log = Some(now);
+        removals.drain_any();
+        info!("ui_layout_dirty: clean (last 1s: dirty={} skipped={})", *dirty, *skipped);
+        *dirty = 0;
+        *skipped = 0;
+        return;
+    }
+    *last_log = Some(now);
+    let chain = |mut e: Entity| -> String {
+        let mut parts = Vec::new();
+        for _ in 0..8 {
+            let label = names.get(e).ok().flatten().map_or_else(|| format!("{e:?}"), |n| format!("{n}({e:?})"));
+            parts.push(label);
+            let Ok(p) = parents.get(e) else { break };
+            e = p.parent();
+        }
+        parts.join(" <- ")
+    };
+    let mut detail = String::new();
+    if any_rem {
+        let mut r = Vec::new();
+        if !removals.node.is_empty() { r.push("Node"); }
+        if !removals.children.is_empty() { r.push("Children"); }
+        if !removals.child_of.is_empty() { r.push("ChildOf"); }
+        if !removals.fixed.is_empty() { r.push("FixedNode"); }
+        if !removals.layout_cfg.is_empty() { r.push("LayoutConfig"); }
+        if !removals.outline.is_empty() { r.push("Outline"); }
+        if !removals.scroll.is_empty() { r.push("ScrollPosition"); }
+        if !removals.ignore_scroll.is_empty() { r.push("IgnoreScroll"); }
+        detail.push_str(&format!("removed=[{}] ", r.join(",")));
+    }
+    removals.drain_any();
+    if rem_size.is_changed() {
+        detail.push_str("rem_size ");
+    }
+    if let Some((e, node, em, cs, target, tf, cfg, outline, scroll, ign)) = changed_a.iter().next() {
+        let mut fields = Vec::new();
+        if node.is_changed() { fields.push("Node"); }
+        if em.is_some_and(|x| x.is_changed()) { fields.push("EmSize"); }
+        if cs.is_some_and(|x| x.is_changed()) { fields.push("ContentSize"); }
+        if target.is_some_and(|x| x.is_changed()) { fields.push("ComputedUiRenderTargetInfo"); }
+        if tf.is_some_and(|x| x.is_changed()) { fields.push("UiTransform"); }
+        if cfg.is_some_and(|x| x.is_changed()) { fields.push("LayoutConfig"); }
+        if outline.is_some_and(|x| x.is_changed()) { fields.push("Outline"); }
+        if scroll.is_some_and(|x| x.is_changed()) { fields.push("ScrollPosition"); }
+        if ign.is_some_and(|x| x.is_changed()) { fields.push("IgnoreScroll"); }
+        detail.push_str(&format!("changed_a(n={}): [{}] {} ", changed_a.iter().count(), fields.join(","), chain(e)));
+    }
+    if let Some((e, text, fixed, ch, co)) = changed_b.iter().next() {
+        let mut fields = Vec::new();
+        if text.is_some_and(|x| x.is_changed()) { fields.push("ComputedTextBlock"); }
+        if fixed.is_some_and(|x| x.is_added()) { fields.push("Added<FixedNode>"); }
+        if ch.is_some_and(|x| x.is_changed()) { fields.push("Children"); }
+        if co.is_some_and(|x| x.is_changed()) { fields.push("ChildOf"); }
+        detail.push_str(&format!("changed_b(n={}): [{}] {} ", changed_b.iter().count(), fields.join(","), chain(e)));
+    }
+    info!("ui_layout_dirty: {detail}(last 1s: dirty={} skipped={})", *dirty, *skipped);
+    *dirty = 0;
+    *skipped = 0;
+}
+
 impl Plugin for SkipCleanUiLayoutPlugin {
     fn build(&self, app: &mut App) {
+        if ui_dirty_log_enabled() {
+            app.add_systems(
+                PostUpdate,
+                log_ui_layout_dirty
+                    .after(bevy::ui::UiSystems::Content)
+                    .before(bevy::ui::UiSystems::Layout),
+            );
+        }
         app.configure_sets(
             PostUpdate,
             (
@@ -3779,7 +3975,7 @@ fn setup(mut commands: Commands, start: Res<StartPose>) {
         // first-person arms and seen body, the impact decals (which need this
         // camera's prepass), JohnnyGuitar PreIS 3D camera overlays, and the volumetric clouds
         // (this camera alone marches them, #2991).
-        bevy::camera::visibility::RenderLayers::from_layers(&[0, reflection::WATER_LAYER, sky::ARMS_LAYER, sky::BODY_LAYER, decals::DECAL_LAYER, camera_overlay::OVERLAY_PRE_IS_LAYER, volumetric_clouds::VOLUME_LAYER]),
+        bevy::camera::visibility::RenderLayers::from_layers(&[0, reflection::WATER_LAYER, grass::GRASS_LAYER, sky::ARMS_LAYER, sky::BODY_LAYER, decals::DECAL_LAYER, camera_overlay::OVERLAY_PRE_IS_LAYER, volumetric_clouds::VOLUME_LAYER]),
         // On the current seamless doors place's slot (place_layers.rs).
         place_layers::SlotAware,
     )).id();
@@ -4008,6 +4204,9 @@ fn write_frame_json(out: &std::path::Path, image: &std::path::Path, args: &Args,
 /// one log line per whole game hour, and with --timelapse a screenshot every
 /// --timelapse-step game minutes.
 #[allow(clippy::too_many_arguments)]
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TimelapseSet;
+
 fn timelapse(
     mut last: Local<Option<i32>>,
     mut seen: Local<u32>,

@@ -2275,16 +2275,18 @@ pub(crate) mod tests {
             ("culled", crate::rooms::CULL_LAYER),
             ("volumetric clouds", crate::volumetric_clouds::VOLUME_LAYER),
             ("flat clouds beside the volume", crate::volumetric_clouds::FLAT_CLOUD_LAYER),
-            // A seamless doors place of slot B or C draws on its own place, water and decal
-            // layers (#5771).
-            ("slot B place", Slot::B.layers().0), ("slot B water", Slot::B.layers().1), ("slot B decal", Slot::B.layers().2),
-            ("slot C place", Slot::C.layers().0), ("slot C water", Slot::C.layers().1), ("slot C decal", Slot::C.layers().2),
+            ("grass", crate::grass::GRASS_LAYER),
+            // A seamless doors place of slot B or C draws on its own place, water, decal and
+            // grass layers (#5771).
+            ("slot B place", Slot::B.layers().0), ("slot B water", Slot::B.layers().1), ("slot B decal", Slot::B.layers().2), ("slot B grass", Slot::B.grass()),
+            ("slot C place", Slot::C.layers().0), ("slot C water", Slot::C.layers().1), ("slot C decal", Slot::C.layers().2), ("slot C grass", Slot::C.grass()),
         ];
         for (i, a) in layers.iter().enumerate() {
             for b in &layers[i + 1..] { assert_ne!(a.1, b.1, "{} and {}", a.0, b.0); }
         }
-        // Slot A is the world's, the water's and the decals' layers as they always were.
+        // Slot A is the world's, the water's, the decals' and the grass's layers as they always were.
         assert_eq!(Slot::A.layers(), (0, crate::reflection::WATER_LAYER, crate::decals::DECAL_LAYER));
+        assert_eq!(Slot::A.grass(), crate::grass::GRASS_LAYER);
         // RenderLayers::layer literal calls in particles.rs/effect_shaders.rs are test
         // fixtures, not further production reservations. Multi-layer views combine these.
     }

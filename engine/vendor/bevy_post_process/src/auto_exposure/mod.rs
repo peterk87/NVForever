@@ -327,11 +327,12 @@ fn auto_exposure(
                 timestamp_writes: None,
             });
 
+        let stride = pipeline::histogram_stride();
         compute_pass.set_bind_group(0, compute_bind_group, &[view_uniform_offset.offset]);
         compute_pass.set_pipeline(histogram_pipeline);
         compute_pass.dispatch_workgroups(
-            extracted_view.viewport.z.div_ceil(16),
-            extracted_view.viewport.w.div_ceil(16),
+            extracted_view.viewport.z.div_ceil(stride).div_ceil(16),
+            extracted_view.viewport.w.div_ceil(stride).div_ceil(16),
             1,
         );
         compute_pass.set_pipeline(average_pipeline);

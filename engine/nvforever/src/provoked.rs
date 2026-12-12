@@ -20,7 +20,7 @@ pub struct ProvokedPlugin;
 
 impl Plugin for ProvokedPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Stats>().add_systems(Update, (yields, log_notes).chain().after(nvf_play::PlaySet::Scripts)).add_systems(Last, report);
+        app.init_resource::<Stats>().add_systems(Update, (yields, log_notes).chain().after(nvf_play::PlaySet::Scripts)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

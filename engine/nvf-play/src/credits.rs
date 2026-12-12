@@ -298,9 +298,24 @@ pub fn start(credits: &mut Credits, data: Option<&GameData>, images: &mut Assets
 
 pub struct CreditsPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CreditsExtraSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CreditsRollSet;
+
 impl Plugin for CreditsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Credits>().init_resource::<ExtraCredits>().add_systems(Update, (sync_extra, roll).chain());
+        app.init_resource::<Credits>()
+            .init_resource::<ExtraCredits>()
+            .add_systems(Update, (sync_extra.in_set(CreditsExtraSet), roll.in_set(CreditsRollSet)).chain());
+        nvf_assets::gate_set(app, Update, CreditsExtraSet, resource_changed::<ExtraCredits>);
+        nvf_assets::gate_set(app, Update, CreditsRollSet, |c: Res<Credits>, mut was: Local<bool>| {
+            let on = c.open || c.root.is_some();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

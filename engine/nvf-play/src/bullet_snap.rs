@@ -327,7 +327,7 @@ impl Plugin for BulletSnapPlugin {
         app.init_resource::<BulletSnap>()
             .add_systems(Startup, init)
             .add_systems(Update, tick.after(PlaySet::Activation).before(SfxSet))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

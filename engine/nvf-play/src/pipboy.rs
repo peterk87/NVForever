@@ -684,39 +684,44 @@ impl Plugin for PipBoyPlugin {
             .add_systems(
                 Update,
                 (
-                    (apply_use, follow_menu.after(crate::menu::MenuSystems), gesture::drive, follow_frame).chain(),
+                    (apply_use.in_set(PipBoyApplyUseSet), follow_menu.after(crate::menu::MenuSystems), gesture::drive, follow_frame).chain(),
                     reset_manager,
                     close_keys.run_if(|pip: Res<PipBoy>| pip.opening()).run_if(takes_keys),
                     (keys, apply_input).chain().run_if(pipboy_open).run_if(takes_keys),
-                    repair::keys.run_if(takes_keys).run_if(|hold: Res<hotkey_panel::HotkeyHold>| hold.controller.is_none()),
-                    item_mod::keys.run_if(takes_keys).run_if(|hold: Res<hotkey_panel::HotkeyHold>| hold.controller.is_none()),
-                    hotkey_panel::track,
-                    items::keys.run_if(takes_keys),
-                    (report_menu, advance, sync_pipboy_mode).chain(),
+                    repair::keys.in_set(PipBoyOpenSet).run_if(takes_keys).run_if(|hold: Res<hotkey_panel::HotkeyHold>| hold.controller.is_none()),
+                    item_mod::keys.in_set(PipBoyOpenSet).run_if(takes_keys).run_if(|hold: Res<hotkey_panel::HotkeyHold>| hold.controller.is_none()),
+                    hotkey_panel::track.in_set(PipBoyShownSet),
+                    items::keys.in_set(PipBoyOpenSet).run_if(takes_keys),
+                    (report_menu, advance, sync_pipboy_mode).chain().in_set(PipBoyShownSet),
                     script_toggle::drop_unshown,
-                    camera_on,
-                    (image_scale, flat_screen),
+                    camera_on.in_set(PipBoyShownSet),
+                    (image_scale, flat_screen).in_set(PipBoyShownSet),
                     // With `MapMenu` on, the DATA page's preparation too, before the tile pages'
                     // decisions and the frame (`data::prepare`); off, it does nothing.
-                    (stats::prepare, data::prepare).chain(),
-                    frame::draw,
-                    (device_screen::draw, device_screen::sweep, transition::run).chain(),
-                    (stats::draw, items::draw, data::draw),
-                    (hotkey_panel::draw_over_tiles, data::trace_over_tiles, data::popup_over_tiles, data::wave_moves).chain(),
-                    stats::use_hints,
+                    (stats::prepare, data::prepare).chain().in_set(PipBoyShownSet),
+                    frame::draw.in_set(PipBoyShownSet),
+                    (device_screen::draw, device_screen::sweep, transition::run).chain().in_set(PipBoyShownSet),
+                    (stats::draw, items::draw, data::draw).in_set(PipBoyShownSet),
+                    (hotkey_panel::draw_over_tiles, data::trace_over_tiles, data::popup_over_tiles, data::wave_moves).chain().in_set(PipBoyShownSet),
+                    stats::use_hints.in_set(PipBoyShownSet),
                     data::travel::systems(),
-                    (frame::hover_boxes, sounds::play),
+                    (frame::hover_boxes, sounds::play).in_set(PipBoyShownSet),
                 )
                     .chain()
                     .in_set(PlaySet::Ui),
             )
             .configure_sets(Update, WarmSet.after(follow_frame).before(reset_manager))
             .configure_sets(Update, PointerSet.after(crate::player::BodySet).before(PlaySet::Activation))
-            .add_systems(Update, flat_pointer.in_set(PointerSet))
+            .add_systems(Update, flat_pointer.in_set(PointerSet).in_set(PipBoyFlatPointerSet))
             // The glance (`glance`): it gives way before the full Pip-Boy follows the
             // menus; what it holds back is known before the frame's input is read.
-            .add_systems(Update, glance::hold_controls.before(PlaySet::Input))
-            .add_systems(Update, ((glance::update, glance::lower_on_events, glance::refresh_inventory).chain().after(crate::menu::MenuSystems).before(follow_menu), glance::tab_keys.run_if(takes_keys).before(apply_input), glance::mirror.after(advance)).in_set(PlaySet::Ui));
+            .add_systems(Update, glance::hold_controls.before(PlaySet::Input).in_set(GlanceActiveSet))
+            .add_systems(Update, ((glance::update, glance::lower_on_events, glance::refresh_inventory).chain().after(crate::menu::MenuSystems).before(follow_menu), glance::tab_keys.in_set(PipBoyOpenSet).run_if(takes_keys).before(apply_input), glance::mirror.after(advance)).in_set(PlaySet::Ui).in_set(GlanceActiveSet));
+        nvf_assets::gate_set(app, Update, PipBoyApplyUseSet, |u: Res<UsePipBoy>| u.pending);
+        nvf_assets::gate_set(app, Update, PipBoyOpenSet, pipboy_open);
+        nvf_assets::gate_set(app, Update, PipBoyShownSet, pipboy_shown_or_was);
+        nvf_assets::gate_set(app, Update, PipBoyFlatPointerSet, pipboy_shown_or_was);
+        nvf_assets::gate_set(app, Update, GlanceActiveSet, glance_active_or_was);
         glance::setup(app);
         test_aid::setup(app);
         crate::save::add_save_hook(app, data::CUSTOM_MARKER_SAVE_HOOK);
@@ -734,6 +739,38 @@ impl Plugin for PipBoyPlugin {
             },
         );
     }
+}
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PipBoyApplyUseSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PipBoyOpenSet;
+
+/// Systems that only run while the Pip-Boy is shown (including warming and one cleanup frame after closing).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PipBoyShownSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PipBoyFlatPointerSet;
+
+/// Systems for the opt-in Pip-Boy Glance feature (skipped while setting is off and arm is down).
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct GlanceActiveSet;
+
+/// Run condition: true while the Pip-Boy is shown (or warming) plus one frame after closing.
+pub fn pipboy_shown_or_was(pip: Option<Res<PipBoy>>, mut was: Local<bool>) -> bool {
+    let on = pip.is_none_or(|p| p.shown());
+    let run = on || *was;
+    *was = on;
+    run
+}
+
+fn glance_active_or_was(g: Option<Res<glance::Glance>>, mut was: Local<bool>) -> bool {
+    let on = g.is_none_or(|g| g.on || g.shown());
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 /// Whether the Pip-Boy's menus take input.

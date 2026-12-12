@@ -103,10 +103,14 @@ fn compute_histogram(
     workgroupBarrier();
 
     let dim = vec2<u32>(textureDimensions(tex_color));
-    let uv = vec2<f32>(global_invocation_id.xy) / vec2<f32>(dim);
+    @if(NVF_HISTOGRAM_STRIDE) let stride = u32(constants::NVF_HISTOGRAM_STRIDE);
+    @if(NVF_HISTOGRAM_STRIDE) let phase = globals.frame_count % (stride * stride);
+    @if(NVF_HISTOGRAM_STRIDE) let sample_coord = global_invocation_id.xy * stride + vec2<u32>(phase % stride, phase / stride);
+    @if(!NVF_HISTOGRAM_STRIDE) let sample_coord = global_invocation_id.xy;
+    let uv = vec2<f32>(sample_coord) / vec2<f32>(dim);
 
-    if global_invocation_id.x < dim.x && global_invocation_id.y < dim.y {
-        let col = textureLoad(tex_color, vec2<i32>(global_invocation_id.xy), 0).rgb;
+    if sample_coord.x < dim.x && sample_coord.y < dim.y {
+        let col = textureLoad(tex_color, vec2<i32>(sample_coord), 0).rgb;
         let index = color_to_bin(col);
         let weight = metering_weight(uv);
 

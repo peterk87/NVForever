@@ -98,11 +98,20 @@ impl UiMaterial for SliceMaterial {
 }
 
 /// The drawing's systems; the shader only where assets are served (not in headless tests).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WheelDrawSet;
+
 pub fn build(app: &mut App) {
     if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
         bevy::asset::embedded_asset!(app, "slice.wesl");
         app.add_plugins(bevy::ui_render::UiMaterialPlugin::<SliceMaterial>::default());
-        app.init_resource::<WheelView>().add_systems(Update, draw.in_set(PlaySet::Ui));
+        app.init_resource::<WheelView>().add_systems(Update, draw.in_set(PlaySet::Ui).in_set(WheelDrawSet));
+        nvf_assets::gate_set(app, Update, WheelDrawSet, |w: Res<WeaponWheel>, mut was: Local<bool>| {
+            let on = w.open.is_some() || w.ease > 0.0;
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

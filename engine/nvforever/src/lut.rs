@@ -22,7 +22,6 @@
 //!   studio, so turning the pass back on costs no file read, parse or upload.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::core_pipeline::fullscreen_material::fullscreen_material_system;
 use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
@@ -47,7 +46,7 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use crate::FlyCam;
-use crate::imagespace::{blur_pass, ImageSpaceGrade};
+use crate::imagespace::{blur_pass, grade_pass};
 use crate::tone_presets::{presets_dir, TonePresets};
 
 /// Minimum and maximum supported 3D LUT cube edge sizes (`N` in `N x N x N`) [design].
@@ -397,7 +396,7 @@ impl Plugin for PresetLutPlugin {
                     .in_set(Core3dSystems::PostProcess)
                     .after(tonemapping)
                     .after(blur_pass)
-                    .before(fullscreen_material_system::<ImageSpaceGrade>),
+                    .before(grade_pass),
             );
     }
 }

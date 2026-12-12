@@ -2216,7 +2216,8 @@ impl Plugin for ScriptPlugin {
                     // closing the window runs `gx_` exit scripts and writes the final summary,
                     // as Quit, `qqq`, and timed exits do (#2203).
                     (run_exit_scripts, write_final).chain().after(bevy::window::ExitSystems),
-                ),
+                )
+                    .in_set(nvf_assets::ExitReportSet),
             );
     }
 }

@@ -1371,7 +1371,7 @@ impl Plugin for RadioPlugin {
             .add_audio_source::<Panned<RadioSound>>()
             .add_systems(Startup, (init, load_aids))
             .add_systems(Update, (pipboy_controls, play).chain().after(crate::PlaySet::Scripts))
-            .add_systems(Last, (release_files, report));
+            .add_systems(Last, (release_files, report.in_set(nvf_assets::ExitReportSet)));
         crate::save::add_save_hook(app, RECEIVED_SAVE_HOOK);
     }
 }

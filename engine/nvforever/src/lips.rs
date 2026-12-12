@@ -1253,7 +1253,7 @@ impl Plugin for LipsPlugin {
             )
             .add_systems(Update, mfg.before(drive))
             .add_systems(PostUpdate, check_heads.before(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         match std::env::var("NVF_FACE_TEST_MORPHS").map(|v| parse_face_test(&v)) {
             Ok(Ok(m)) => {
                 app.insert_resource(FaceTest(m)).add_systems(Update, face_test.before(drive));

@@ -2423,7 +2423,7 @@ impl Plugin for CombatPlugin {
             // too: apps built without the seamless plugin (tests) still run the system.
             .add_message::<crate::seamless::PlaceSwap>()
             .add_systems(Update, leave_space_shots.after(crate::seamless::swap::apply_swap).before(fly).run_if(resource_exists::<Combat>))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

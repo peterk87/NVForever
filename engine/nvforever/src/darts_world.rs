@@ -76,7 +76,7 @@ impl Plugin for DartsWorldPlugin {
             .add_systems(Update, stage.before(nvf_play::player::BodySet).before(crate::idles::drive))
             .add_systems(Update, opponent.after(nvf_play::PlaySet::Ui))
             .add_systems(PostUpdate, (crate::darts_arm::arms, place).chain().before(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

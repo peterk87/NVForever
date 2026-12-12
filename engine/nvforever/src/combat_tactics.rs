@@ -654,7 +654,7 @@ pub struct CombatTacticsPlugin;
 
 impl Plugin for CombatTacticsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Battle>().add_systems(Update, (hits, notes, resolved).after(nvf_play::PlaySet::Scripts)).add_systems(Last, report);
+        app.init_resource::<Battle>().add_systems(Update, (hits, notes, resolved).after(nvf_play::PlaySet::Scripts)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
