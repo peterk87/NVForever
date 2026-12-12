@@ -28,7 +28,7 @@ const MAX_NEWS: usize = 4096;
 
 impl<'a> Game<'a> {
     /// The player's level as leveled lists read it.
-    fn list_player_level(&self) -> u16 {
+    pub(crate) fn list_player_level(&self) -> u16 {
         self.player_level().clamp(1.0, f64::from(u16::MAX)) as u16
     }
 
