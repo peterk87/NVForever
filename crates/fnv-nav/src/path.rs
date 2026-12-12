@@ -656,7 +656,11 @@ impl NavGraph {
         // the same.
         let _span = tracing::info_span!("nav::find_path").entered();
         let t0 = std::time::Instant::now();
+        // [perf round 5] One allowance of expansions for all of this call's searches
+        // (legs, door retries, the safe-drop retry): `NVF_NAV_EXPAND_CAP`.
+        let prev = crate::astar::cap_begin(self.search_tuning.expand_cap);
         let found = self.search_path(from, to, p);
+        crate::astar::cap_restore(prev);
         probe::searched(found.is_ok());
         probe::spent(t0.elapsed());
         // A slow search (one that ran to its limit, or searched a whole area for an
@@ -691,6 +695,31 @@ impl NavGraph {
         if !self.door_endpoint_open(start, s_at, p) || !self.door_endpoint_open(goal, g_at, p) {
             return Err(PathError::Unreachable { expanded: 0 });
         }
+        // [perf round 5] A search from this area to this goal with these parameters ran
+        // into a limit a moment ago: say so again at once instead of spending the limit
+        // again (`NVF_NAV_FAIL_CACHE`). Only failures that hit a limit are remembered, so
+        // every other search is untouched.
+        let Some(ttl) = self.search_tuning.fail_ttl else {
+            return self.search_snapped(from, to, start, s_at, goal, g_at, p);
+        };
+        let start_area = self.area.get(start as usize).copied().unwrap_or(NONE);
+        let start_space = self.space_of_tri(start);
+        let now = std::time::Instant::now();
+        if let Some(e) = self.fail_cache.lock().ok().and_then(|mut c| c.get(start_area, start_space, goal, p, now)) {
+            return Err(e);
+        }
+        let found = self.search_snapped(from, to, start, s_at, goal, g_at, p);
+        if let Err(e @ PathError::TooFar { .. }) = &found {
+            if let Ok(mut c) = self.fail_cache.lock() {
+                c.put(start_area, start_space, goal, p, e.clone(), now, ttl);
+            }
+        }
+        found
+    }
+
+    /// [`NavGraph::search_path`] from the snapped start and goal.
+    #[allow(clippy::too_many_arguments)]
+    fn search_snapped(&self, from: Place, to: Place, start: u32, s_at: [f32; 3], goal: u32, g_at: [f32; 3], p: &PathParams) -> Result<Path, PathError> {
         let door_endpoints = [start, goal];
         // Water closed to it ([`PathParams::water`]): a goal in water is out of reach at
         // once, not after a search of everything round it; one that stands in water may
@@ -846,6 +875,40 @@ impl NavGraph {
     /// the triangles and how each was entered, and how many were expanded.
     #[allow(clippy::too_many_arguments)]
     fn search(&self, start: u32, s_at: [f32; 3], goal: u32, g_at: [f32; 3], goal_space: Space, p: &PathParams, doors: bool, door_endpoints: &[u32]) -> Result<(Vec<(u32, Via)>, usize), PathError> {
+        // [perf round 5] What is left of this find_path's expansion allowance; a search
+        // within it runs exactly as before.
+        let left = crate::astar::cap_left();
+        let limit = p.max_expanded.min(left);
+        let run = |nodes: &mut dyn crate::astar::NodeStore<Node>, open: &mut BinaryHeap<Open>| {
+            self.search_in(nodes, open, start, s_at, goal, g_at, goal_space, p, doors, door_endpoints, limit)
+        };
+        let found = if self.search_tuning.fast {
+            std::thread_local! {
+                static SCRATCH: std::cell::RefCell<(crate::astar::Dense<Node>, BinaryHeap<Open>)> = std::cell::RefCell::default();
+            }
+            crate::astar::with_scratch(&SCRATCH, |(nodes, open)| {
+                nodes.begin(self.tris.len());
+                open.clear();
+                run(nodes, open)
+            })
+        } else {
+            None
+        };
+        let found = found.unwrap_or_else(|| run(&mut HashMap::new(), &mut BinaryHeap::new()));
+        let spent = match &found {
+            Ok((_, n)) | Err(PathError::Unreachable { expanded: n } | PathError::TooFar { expanded: n }) => *n,
+            Err(PathError::NoTriangle { .. }) => 0,
+        };
+        // Stopped by the allowance, not by the caller's own `max_expanded`.
+        let hit = matches!(found, Err(PathError::TooFar { expanded }) if expanded <= p.max_expanded);
+        crate::astar::cap_spend(spent, hit);
+        found
+    }
+
+    /// [`NavGraph::search`] over a node store and open heap (both empty), expanding at
+    /// most `limit` triangles.
+    #[allow(clippy::too_many_arguments)]
+    fn search_in(&self, nodes: &mut dyn crate::astar::NodeStore<Node>, open: &mut BinaryHeap<Open>, start: u32, s_at: [f32; 3], goal: u32, g_at: [f32; 3], goal_space: Space, p: &PathParams, doors: bool, door_endpoints: &[u32], limit: usize) -> Result<(Vec<(u32, Via)>, usize), PathError> {
         let min_factor = p.preferred_cost.min(1.0).min(p.water_cost).max(0.01);
         let h = |t: u32, at: [f32; 3]| {
             if self.space_of_tri(t) == Some(goal_space) {
@@ -854,8 +917,6 @@ impl NavGraph {
                 0.0
             }
         };
-        let mut nodes: HashMap<u32, Node> = HashMap::new();
-        let mut open = BinaryHeap::new();
         nodes.insert(start, Node { g: 0.0, via: Via::Start, at: s_at, closed: false });
         open.push(Open(h(start, s_at), start));
         let mut expanded = 0usize;
@@ -863,17 +924,17 @@ impl NavGraph {
         let mut reverse_checked = false;
         let mut found = false;
         while let Some(Open(_, t)) = open.pop() {
-            let node = nodes[&t];
+            let node = *nodes.get(t).expect("open node");
             if node.closed {
                 continue;
             }
-            nodes.get_mut(&t).expect("open node").closed = true;
+            nodes.get_mut(t).expect("open node").closed = true;
             if t == goal {
                 found = true;
                 break;
             }
             expanded += 1;
-            if expanded > p.max_expanded {
+            if expanded > limit {
                 return Err(PathError::TooFar { expanded });
             }
             if !pre_checked && expanded >= REVERSE_PRE_AFTER {
@@ -889,9 +950,9 @@ impl NavGraph {
                 }
             }
             let factor = self.cost_factor(t, p);
-            let mut relax = |n: u32, via: Via, at: [f32; 3], step: f32, nodes: &mut HashMap<u32, Node>| {
+            let mut relax = |n: u32, via: Via, at: [f32; 3], step: f32, nodes: &mut dyn crate::astar::NodeStore<Node>| {
                 let g = node.g + step;
-                let better = nodes.get(&n).is_none_or(|o| !o.closed && g < o.g);
+                let better = nodes.get(n).is_none_or(|o| !o.closed && g < o.g);
                 if better {
                     nodes.insert(n, Node { g, via, at, closed: false });
                     open.push(Open(g + h(n, at), n));
@@ -916,7 +977,7 @@ impl NavGraph {
                 let (sl, sr) = self.shrunk_portal(t, e, p.radius);
                 let at = lerp(sl, sr, 0.5);
                 let step = dist(node.at, at) * factor;
-                relax(n, Via::Edge(t, e as u8), at, step, &mut nodes);
+                relax(n, Via::Edge(t, e as u8), at, step, nodes);
             }
             if doors {
                 for (i, d) in self.doors.get(&t).map_or(&[][..], |v| v.as_slice()).iter().enumerate() {
@@ -924,7 +985,7 @@ impl NavGraph {
                         continue;
                     }
                     let step = dist(node.at, self.centre(t)) * factor + p.door_cost;
-                    relax(d.to, Via::Door(t, i), d.arrival, step, &mut nodes);
+                    relax(d.to, Via::Door(t, i), d.arrival, step, nodes);
                 }
             }
         }
@@ -935,7 +996,7 @@ impl NavGraph {
         let mut chain: Vec<(u32, Via)> = Vec::new();
         let mut t = goal;
         loop {
-            let via = nodes[&t].via;
+            let via = nodes.get(t).expect("reached node").via;
             chain.push((t, via));
             match via {
                 Via::Start => break,

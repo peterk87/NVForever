@@ -2040,3 +2040,166 @@ fn a_skip_onto_a_navmesh_since_disabled_finds_no_surface() {
     assert!(g.set_enabled(1, false));
     assert_eq!(g.skip_surface(&leg, &c), None);
 }
+
+// ---------------------------------------------------------------------------------------
+// Perf round 5: fast A*, the expansion cap and the failed-search cache (crate::astar).
+
+use crate::astar::SearchTuning;
+
+/// Every path (and every error) the round-5 search finds under the cap is the one the
+/// search before it found: a maze of holes, a seam between two navmeshes, ledges, doors.
+#[test]
+fn fast_astar_finds_the_same_paths_as_before() {
+    let holes: Vec<(usize, usize)> = (0..30).flat_map(|j| [(5, j), (15, (j + 7) % 30), (22, (j * 7) % 30)]).filter(|&(i, j)| !(i == 5 && j == 28) && !(i == 15 && j == 3)).collect();
+    let mut a = grid(1, [0.0, 0.0], 30, 30, 100.0, &holes, |x, y| (x * 0.01).sin() * 10.0 + y * 0.02);
+    let mut b = grid(2, [3000.0, 0.0], 12, 30, 80.0, &[(3, 3), (3, 4), (4, 4)], flat);
+    seam(&mut a, &mut b, link_kind::PORTAL);
+    let island = grid(3, [10_000.0, 0.0], 3, 3, 100.0, &[], flat);
+    let mut graphs = vec![graph(&[(a, W), (b, W), (island, W)]), corridor_with_door(None)];
+    let mut points: Vec<[f32; 3]> = Vec::new();
+    let mut seed = 12345u32;
+    let mut rnd = |m: f32| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+        (seed >> 8) as f32 / (1u32 << 24) as f32 * m
+    };
+    for _ in 0..40 {
+        points.push([rnd(3960.0), rnd(3000.0), 0.0]);
+    }
+    points.push([10_150.0, 150.0, 0.0]);
+    let params = [
+        PathParams::default(),
+        PathParams { radius: 60.0, ..Default::default() },
+        PathParams { ledges: true, ..Default::default() },
+        PathParams { max_expanded: 300, ..Default::default() },
+    ];
+    let mut compared = 0;
+    for g in graphs.iter_mut() {
+        let space = g.space_of_tri(0).unwrap();
+        for (i, &f) in points.iter().enumerate() {
+            for &t in points.iter().skip(i + 1).step_by(3) {
+                let (from, to) = (Place { space, pos: f }, Place { space, pos: t });
+                for p in &params {
+                    g.search_tuning = SearchTuning::OLD;
+                    let old = g.find_path(from, to, p);
+                    g.search_tuning = SearchTuning { fail_ttl: None, ..SearchTuning::NEW };
+                    let new = g.find_path(from, to, p);
+                    g.search_tuning = SearchTuning { expand_cap: 0, fail_ttl: None, ..SearchTuning::NEW };
+                    let uncapped = g.find_path(from, to, p);
+                    assert_eq!(old, uncapped, "fast search differs {from:?} -> {to:?} {p:?}");
+                    let expanded = match &old {
+                        Ok(path) => path.expanded,
+                        Err(PathError::Unreachable { expanded } | PathError::TooFar { expanded }) => *expanded,
+                        Err(_) => 0,
+                    };
+                    if expanded < crate::astar::DEFAULT_EXPAND_CAP {
+                        assert_eq!(old, new, "capped search differs under the cap {from:?} -> {to:?} {p:?}");
+                    }
+                    compared += 1;
+                }
+            }
+        }
+    }
+    assert!(compared > 500, "{compared}");
+}
+
+/// Two big grids far apart: the goal is unreachable but its region is too large for the
+/// backwards checks, so the old search floods all 20,000 triangles.
+fn flood() -> (NavGraph, Place, Place, PathParams) {
+    let far = 1_000_000.0_f32;
+    let g = graph(&[(grid(1, [0.0, 0.0], 100, 100, 100.0, &[], flat), W), (grid(2, [far, 0.0], 100, 100, 100.0, &[], flat), W)]);
+    let from = Place { space: W, pos: [50.0, 50.0, 0.0] };
+    let to = Place { space: W, pos: [far + 5050.0, 5050.0, 0.0] };
+    (g, from, to, PathParams { ledges: true, ..Default::default() })
+}
+
+#[test]
+fn the_expansion_cap_stops_a_flooding_search_as_too_far() {
+    let (mut g, from, to, p) = flood();
+    g.search_tuning = SearchTuning::OLD;
+    match g.find_path(from, to, &p) {
+        Err(PathError::Unreachable { expanded }) => assert!(expanded > 15_000, "{expanded}"),
+        other => panic!("old search: {other:?}"),
+    }
+    g.search_tuning = SearchTuning { expand_cap: 1_000, fail_ttl: None, ..SearchTuning::NEW };
+    assert_eq!(g.find_path(from, to, &p), Err(PathError::TooFar { expanded: 1_001 }));
+    // A goal within reach under the cap is found as before.
+    let near = Place { space: W, pos: [950.0, 850.0, 0.0] };
+    let capped = g.find_path(from, near, &p);
+    g.search_tuning = SearchTuning::OLD;
+    assert_eq!(capped, g.find_path(from, near, &p));
+    assert!(capped.is_ok());
+}
+
+/// The cap is one allowance for all of a find_path's legs, not one per leg.
+#[test]
+fn the_expansion_cap_spans_the_whole_call() {
+    crate::astar::cap_begin(100);
+    crate::astar::cap_spend(60, false);
+    assert_eq!(crate::astar::cap_left(), 40);
+    crate::astar::cap_spend(60, true);
+    assert_eq!(crate::astar::cap_left(), 0);
+    assert!(crate::astar::cap_hit());
+    crate::astar::cap_restore((usize::MAX, false));
+    crate::astar::cap_begin(0);
+    assert_eq!(crate::astar::cap_left(), usize::MAX);
+    crate::astar::cap_restore((usize::MAX, false));
+}
+
+#[test]
+fn a_capped_search_is_remembered_until_it_expires() {
+    let (mut g, from, to, p) = flood();
+    g.search_tuning = SearchTuning { expand_cap: 1_000, fail_ttl: Some(std::time::Duration::from_secs(60)), ..SearchTuning::NEW };
+    let first = g.find_path(from, to, &p);
+    assert_eq!(first, Err(PathError::TooFar { expanded: 1_001 }));
+    assert_eq!(g.fail_cache.lock().unwrap().len(), 1);
+    // From elsewhere in the same area: the remembered failure, at once.
+    let t0 = std::time::Instant::now();
+    assert_eq!(g.find_path(Place { space: W, pos: [250.0, 450.0, 0.0] }, to, &p), first);
+    assert!(t0.elapsed() < std::time::Duration::from_millis(5) || cfg!(miri));
+    // Other parameters are another search.
+    let other = PathParams { radius: 30.0, ..p.clone() };
+    assert_eq!(g.find_path(from, to, &other), Err(PathError::TooFar { expanded: 1_001 }));
+    assert_eq!(g.fail_cache.lock().unwrap().len(), 2);
+    // A graph change forgets them.
+    g.compute_areas();
+    assert_eq!(g.fail_cache.lock().unwrap().len(), 0);
+    // A search that fails without hitting a limit is not remembered.
+    g.search_tuning = SearchTuning { expand_cap: 0, ..g.search_tuning };
+    let island = graph(&[(grid(1, [0.0, 0.0], 3, 3, 100.0, &[], flat), W), (grid(2, [5000.0, 0.0], 3, 3, 100.0, &[], flat), W)]);
+    assert!(matches!(island.find_path(Place { space: W, pos: [50.0, 50.0, 0.0] }, Place { space: W, pos: [5050.0, 50.0, 0.0] }, &PathParams::default()), Err(PathError::Unreachable { .. })));
+    assert_eq!(island.fail_cache.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn the_failed_search_cache_expires() {
+    use std::time::{Duration, Instant};
+    let mut c = crate::astar::FailCache::default();
+    let p = PathParams::default();
+    let t0 = Instant::now();
+    let e = PathError::TooFar { expanded: 7 };
+    c.put(1, Some(W), 9, &p, e.clone(), t0, Duration::from_secs(2));
+    assert_eq!(c.get(1, Some(W), 9, &p, t0 + Duration::from_secs(1)), Some(e.clone()));
+    assert_eq!(c.get(2, Some(W), 9, &p, t0), None, "another start area");
+    assert_eq!(c.get(1, Some(W), 8, &p, t0), None, "another goal");
+    assert_eq!(c.get(1, Some(W), 9, &PathParams { large: true, ..p.clone() }, t0), None, "other parameters");
+    assert_eq!(c.get(1, Some(W), 9, &p, t0 + Duration::from_secs(2)), None, "expired");
+    assert_eq!(c.len(), 0, "expired entries are dropped");
+}
+
+#[test]
+fn dense_node_store_forgets_the_last_search() {
+    use crate::astar::{Dense, NodeStore};
+    let mut d: Dense<u32> = Dense::default();
+    d.begin(4);
+    d.insert(1, 10);
+    d.insert(9, 90);
+    d.insert(1, 11);
+    assert_eq!(d.get(1), Some(&11));
+    assert_eq!(d.get(9), Some(&90));
+    d.begin(4);
+    assert_eq!(d.get(1), None);
+    assert_eq!(d.get(9), None);
+    d.insert(2, 20);
+    *d.get_mut(2).unwrap() += 1;
+    assert_eq!(d.get(2), Some(&21));
+}
