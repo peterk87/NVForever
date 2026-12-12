@@ -23,6 +23,39 @@ pub enum LevelNews {
     Actor { actor: FormId, list: FormId, at: LevelAt, base: Option<FormId>, at_display: Option<FormId>, zone: Option<FormId> },
 }
 
+/// `NVF_TEMPLATE_CACHE` (local perf round 7, on unless `=0`): [`Game::runtime_template_source`]
+/// answers from a per-thread cache keyed by the session's list-edit generation.
+fn template_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_TEMPLATE_CACHE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A fresh list-edit generation: unique over the process, so two games (or a game and
+/// its restored successor) never share cache entries.
+pub(crate) fn next_actor_lists_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TemplateKey {
+    gen: u64,
+    base: FormId,
+    seed: FormId,
+    level: u16,
+    all_levels: bool,
+    /// The group's flag reader (`from_template`), by address: a different reader is a
+    /// different chain.
+    group: usize,
+}
+
+/// Entries a thread keeps before it starts again [our choice: a few MB at most].
+const TEMPLATE_CACHE_MAX: usize = 1 << 16;
+
+thread_local! {
+    static TEMPLATE_CACHE: std::cell::RefCell<std::collections::HashMap<TemplateKey, Option<FormId>>> = Default::default();
+}
+
 /// News kept untaken at most.
 const MAX_NEWS: usize = 4096;
 
@@ -82,7 +115,30 @@ impl<'a> Game<'a> {
     /// and seed, rather than the script world's between-turn stand-in.
     pub fn runtime_template_source(&self, base: FormId, seed: FormId, at: LevelAt, from_template: fn(&ActorDef) -> bool) -> Option<(FormId, &'a ActorDef)> {
         let data: &'a crate::data::GameData = self.data;
-        data.template_source_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id))
+        if !template_cache_on() {
+            return data.template_source_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id));
+        }
+        // The answer follows only from the load order's records, the session's list edits
+        // (their generation), the seed and the level: kept per thread (the hostility
+        // rounds read it on the compute pool), so a fight's thousands of reads per frame
+        // walk the leveled picks (a seeded ChaCha8 and the lists) once per actor.
+        let key = TemplateKey { gen: self.actor_lists_gen, base, seed, level: at.level, all_levels: at.all_levels, group: from_template as usize };
+        let hit = TEMPLATE_CACHE.with(|c| c.borrow().get(&key).copied());
+        let id = match hit {
+            Some(id) => id,
+            None => {
+                let id = data.template_source_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id)).map(|(id, _)| id);
+                TEMPLATE_CACHE.with(|c| {
+                    let mut c = c.borrow_mut();
+                    if c.len() >= TEMPLATE_CACHE_MAX {
+                        c.clear();
+                    }
+                    c.insert(key, id);
+                });
+                id
+            }
+        };
+        id.and_then(|id| data.actors.get(&id).map(|d| (id, d)))
     }
 
     /// The creature whose own Is Ghost and Invulnerable flags `r` (placed with `base`)
