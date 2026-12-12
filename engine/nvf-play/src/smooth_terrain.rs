@@ -565,7 +565,7 @@ mod tests {
         let mut switches = 0usize;
         for d in (0..=8000).step_by(16)
             .chain([4200, 4500, 4200, 4500, 2100, 2500, 2100, 2500])
-            .chain((0..=8000).step_by(16).rev())
+            .chain((0..=8000).step_by(16).collect::<Vec<_>>().into_iter().rev())
             .map(|d| d as f32)
         {
             let next = r.level(d, lvl);
@@ -579,7 +579,7 @@ mod tests {
         let mut clean_switches = 0usize;
         for d in (0..=6000).step_by(32).map(|d| d as f32)
             .chain([4200.0, 4500.0, 4200.0, 4500.0])
-            .chain((0..=6000).step_by(32).rev().map(|d| d as f32))
+            .chain((0..=6000).step_by(32).collect::<Vec<_>>().into_iter().rev().map(|d| d as f32))
             .chain([2100.0, 2500.0, 2100.0, 2500.0])
         {
             let next = r.level(d, lvl);
