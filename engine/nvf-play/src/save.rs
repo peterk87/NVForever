@@ -818,7 +818,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         SaveKind::Manual => r.name.as_str(),
     };
     let path = cfg.path_of(name)?;
-    let (mut game, story, codemods) = world.resource_scope(|world, mut sim: Mut<SimState>| {
+    let (mut game, codemods) = world.resource_scope(|world, mut sim: Mut<SimState>| {
         let mut st = world.resource_mut::<ScriptState>();
         let rt = st.rt.as_mut().ok_or("the scripts are not running")?;
         // The extender's SaveGame event, with the save's name [documented: NVSE Event
@@ -826,11 +826,9 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         crate::script::with_world(rt, &mut sim, |rt| {
             rt.game.dispatch_event("SaveGame", vec![fnv_script::vm::XVal::Str(name.to_string())], None);
             rt.game.code_mod_before_save();
-            // The story to undo keeps the unique rewards of claimed quests
-            // (coop-shared-progress.md §4.1).
             rt.game.checked_snapshot().map(|g| {
                 let codemods = rt.codemods.as_deref().map_or_else(Default::default, |mods| mods.snapshot());
-                (g, rt.game.coop_story_to_undo(), codemods)
+                (g, codemods)
             })
         })
     })?;
@@ -838,6 +836,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     if std::env::var("NVF_PLAY_TEST_SAVE_UNKNOWN_FORMAT").is_ok_and(|n| n == name) {
         game.format = "fnv.game.state/2".into();
     }
+    let game_ms = t0.elapsed().as_secs_f64() * 1e3;
     let engine = engine_snapshot(world);
     let mut header = header(world, r.kind, &game, &engine);
     // A co-op guest's save: its own game, with the character as it is now.
@@ -852,6 +851,13 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
             // What the host's story gave or took is not part of the character: taken off,
             // but for the unique rewards of the stages this character claimed
             // (docs/design/coop-save.md §5).
+            // The story to undo keeps the unique rewards of claimed quests
+            // (coop-shared-progress.md §4.1). Taken only for a guest's save, the one place
+            // it is used: its first use in a game computes the load order's uniques, about
+            // 50 ms on the main thread, which every solo autosave after a load paid for
+            // nothing (round 5). Nothing between the snapshot above and here changes the
+            // game (`engine_snapshot` and `header` only read the world).
+            let story = world.resource::<ScriptState>().rt.as_ref().ok_or("the scripts are not running")?.game.coop_story_to_undo();
             let mut now = game;
             let undone = story.undo_on(&mut now);
             if !undone.is_empty() {
@@ -866,6 +872,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     let mut body = SaveBody::new(game, engine);
     body.codemods = codemods;
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
+    debug!("save: snapshot of {name:?}: game {game_ms:.1} ms, engine and header {:.1} ms", snapshot_ms - game_ms);
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
         header,
@@ -1775,6 +1782,26 @@ mod tests {
         assert_eq!(body.game.player.xp, 4321.0, "the XP");
         assert_eq!(body.game.player.level, Some(7), "the level");
         assert_eq!(body.game.player.perks.get(&fnv_sim::FormId(0x4242)), Some(&1), "the perk chosen");
+        drop(world);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    /// A solo save leaves the load order's co-op uniques uncomputed (about 50 ms on the
+    /// main thread on the full game, round 5); a guest's save, which undoes the host's
+    /// story with them, computes them.
+    #[test]
+    fn only_a_guests_save_computes_the_coop_uniques() {
+        let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
+        let uniques_known = |world: &World| world.resource::<ScriptState>().rt.as_ref().unwrap().game.coop_uniques_cache.get().is_some();
+        save_now(&mut world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
+        assert!(!uniques_known(&world), "a solo save");
+        let engine = engine_snapshot(&world);
+        let base = world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.snapshot();
+        let header = header(&world, SaveKind::Auto, &base, &engine);
+        world.insert_resource(SoloBase(Some(Box::new(Solo { game: base, engine, header }))));
+        save_now(&mut world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
+        assert!(uniques_known(&world), "a guest's save");
         drop(world);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(path.parent().unwrap());
