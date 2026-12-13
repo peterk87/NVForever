@@ -1244,6 +1244,8 @@ pub struct FactionKeep {
     reactions: std::sync::RwLock<std::collections::HashMap<(FormId, FormId), i64>>,
     /// Whether an actor is frenzied, for the frame or round being run ([`frenzied_now`]).
     frenzy: std::sync::RwLock<std::collections::HashMap<FormId, bool>>,
+    /// [`inputs_print`] when the lasting keep was last checked ([`keep_new_frame`]).
+    inputs: std::sync::atomic::AtomicU64,
 }
 
 /// `NVF_FACTION_KEEP_PERSIST` (local perf round 7, on unless `=0`): one keep lives as long
@@ -1261,13 +1263,31 @@ fn persist_on() -> bool {
 /// Entries the lasting keep holds before it starts again [our choice: a few MB].
 const PERSIST_MAX: usize = 1 << 18;
 
-/// The keep in use: the lasting one ([`persist_on`]), else the detection round's while
-/// one runs, else the combat AI frame's.
+/// Whether a detection round or a combat AI frame is running.
+fn in_round(g: &Game) -> bool {
+    g.detection_round.is_some() || g.faction_frame.is_some()
+}
+
+/// The keep in use while a detection round or a combat AI frame runs: the lasting one
+/// ([`persist_on`]), else the round's, else the frame's. Outside them nothing is kept, as
+/// before the lasting keep: a caller that changes factions or reactions directly (tests,
+/// tools) reads what it wrote.
 fn keep<'a>(g: &'a Game) -> Option<&'a FactionKeep> {
     if persist_on() {
-        return Some(&g.kept_factions);
+        return in_round(g).then_some(&g.kept_factions);
     }
     g.detection_round.as_ref().map(|round| &round.kept).or(g.faction_frame.as_ref())
+}
+
+/// A print of the inputs a lasting keep reads that can change outside the functions that
+/// forget it: the run-time faction reactions and the player's faction enemy flags. Both
+/// are small (run-time changes only).
+fn inputs_print(g: &Game) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    g.forms.faction_reactions.hash(&mut h);
+    g.player.enemy_of.hash(&mut h);
+    h.finish()
 }
 
 /// Every keep there is, for forgetting.
@@ -1283,6 +1303,14 @@ pub(crate) fn keep_new_frame(g: &Game) {
     if let Ok(mut f) = k.frenzy.write() {
         f.clear();
     }
+    if !persist_on() {
+        return;
+    }
+    // Reactions or enemy flags written past the forgetting functions: start again.
+    let print = inputs_print(g);
+    if k.inputs.swap(print, std::sync::atomic::Ordering::Relaxed) != print {
+        forget_all_factions(g);
+    }
     let big = k.relations.read().map_or(0, |r| r.len()) + k.reactions.read().map_or(0, |r| r.len()) + k.factions.read().map_or(0, |r| r.len());
     if big > PERSIST_MAX {
         forget_all_factions(g);
@@ -1292,7 +1320,7 @@ pub(crate) fn keep_new_frame(g: &Game) {
 /// Whether `a` is frenzied (`Game::is_frenzied`), read once per actor in a detection round
 /// or a combat AI frame while the keep lasts ([`persist_on`]), else afresh.
 pub(crate) fn frenzied_now(g: &Game, a: FormId) -> bool {
-    if !persist_on() || (g.faction_frame.is_none() && g.detection_round.is_none()) {
+    if !persist_on() || !in_round(g) {
         return g.is_frenzied(a);
     }
     let k = &g.kept_factions;
@@ -1309,7 +1337,7 @@ pub(crate) fn frenzied_now(g: &Game, a: FormId) -> bool {
 /// The kept `Game::reaction_to` of `a` towards `b` past its frenzy and teammate rules,
 /// when the keep lasts and has it.
 pub(crate) fn kept_reaction(g: &Game, a: FormId, b: FormId) -> Option<i64> {
-    if !persist_on() {
+    if !persist_on() || !in_round(g) {
         return None;
     }
     g.kept_factions.reactions.read().ok()?.get(&(a, b)).copied()
@@ -1317,7 +1345,7 @@ pub(crate) fn kept_reaction(g: &Game, a: FormId, b: FormId) -> Option<i64> {
 
 /// Keep `Game::reaction_to` of `a` towards `b` ([`kept_reaction`]).
 pub(crate) fn keep_reaction(g: &Game, a: FormId, b: FormId, v: i64) {
-    if !persist_on() {
+    if !persist_on() || !in_round(g) {
         return;
     }
     if let Ok(mut k) = g.kept_factions.reactions.write() {
