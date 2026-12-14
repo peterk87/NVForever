@@ -425,7 +425,7 @@ impl ClipSet {
         let s = fnv_vfs::normalize(skeleton);
         let folder = s.rfind('\\').map_or("", |i| &s[..i]).to_string();
         let dir = format!("{folder}\\{HURT_FOLDER}\\");
-        let files = ctx.data().vfs.paths(|p| p.strip_prefix(&dir).is_some_and(|f| f.ends_with(".kf") && !f.contains('\\')));
+        let files = ctx.data().vfs.paths_under(&dir, |p| p.strip_prefix(&dir).is_some_and(|f| f.ends_with(".kf") && !f.contains('\\')));
         let mut set = base.clone();
         let mut found: Vec<(Move, String)> = Vec::new();
         for stance in stances {

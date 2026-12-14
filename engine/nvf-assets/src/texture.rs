@@ -1462,9 +1462,13 @@ impl AlphaMap {
         let (y0, y1) = ((lo[1] * h - 0.5).ceil() as i64, (hi[1] * h - 0.5).floor() as i64);
         let mut kept: Option<[f32; 4]> = None;
         for y in y0..=y1 {
+            // One row at a time: the wrap and the row's slice worked out once, not per texel
+            // (round 10: leaf maps of SpeedTree shrubs read here on the main thread as cells load).
+            let ty = y.rem_euclid(self.height as i64) as usize;
+            let row = &self.alpha[ty * self.width..(ty + 1) * self.width];
             for x in x0..=x1 {
-                let (tx, ty) = (x.rem_euclid(self.width as i64) as usize, y.rem_euclid(self.height as i64) as usize);
-                if self.alpha[ty * self.width + tx] <= clear {
+                let tx = if (0..self.width as i64).contains(&x) { x as usize } else { x.rem_euclid(self.width as i64) as usize };
+                if row[tx] <= clear {
                     continue;
                 }
                 let (u, v) = ((x as f32 + 0.5) / w - origin[0], (y as f32 + 0.5) / h - origin[1]);

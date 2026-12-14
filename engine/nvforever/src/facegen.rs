@@ -360,15 +360,36 @@ impl FaceGenCache {
 fn offset_planes(egt: &Egt, fgts: &[f64]) -> [Vec<f32>; 3] {
     let n = egt.rows * egt.columns;
     let mut planes = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
-    for (m, (scale, img)) in egt.modes.iter().enumerate().take(egt.symmetric) {
-        let w = fgts.get(m).copied().unwrap_or(0.0) as f32 * scale;
-        if w == 0.0 {
-            continue;
-        }
-        for (plane, channel) in planes.iter_mut().zip(img) {
-            for (o, &v) in plane.iter_mut().zip(channel) {
-                *o += w * f32::from(v);
+    let weights: Vec<(usize, f32)> = egt
+        .modes
+        .iter()
+        .enumerate()
+        .take(egt.symmetric)
+        .map(|(m, (scale, _))| (m, fgts.get(m).copied().unwrap_or(0.0) as f32 * scale))
+        .filter(|(_, w)| *w != 0.0)
+        .collect();
+    let plane_of = |c: usize, plane: &mut Vec<f32>| {
+        for &(m, w) in &weights {
+            if let Some(channel) = egt.modes[m].1.get(c) {
+                for (o, &v) in plane.iter_mut().zip(channel) {
+                    *o += w * f32::from(v);
+                }
             }
+        }
+    };
+    // The three colour planes on three threads: ~50 modes x 3 planes x 256x256 multiply-adds
+    // took ~8 ms on the main thread for each NPC drawn without its offset made ahead (round 10:
+    // scripted spawns and battles).
+    if n >= 16 * 1024 {
+        let [p0, p1, p2] = &mut planes;
+        std::thread::scope(|s| {
+            s.spawn(|| plane_of(1, p1));
+            s.spawn(|| plane_of(2, p2));
+            plane_of(0, p0);
+        });
+    } else {
+        for (c, plane) in planes.iter_mut().enumerate() {
+            plane_of(c, plane);
         }
     }
     planes

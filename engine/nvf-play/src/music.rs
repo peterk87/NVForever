@@ -738,7 +738,7 @@ impl Music {
         if !path.ends_with('\\') {
             return Some(path);
         }
-        let files = self.folders.entry(path.clone()).or_insert_with(|| vfs.paths(|p| p.starts_with(path.as_str()) && p.ends_with(".mp3") && !p[path.len()..].contains('\\')));
+        let files = self.folders.entry(path.clone()).or_insert_with(|| vfs.paths_under(path.as_str(), |p| p.ends_with(".mp3") && !p[path.len()..].contains('\\')));
         if files.is_empty() {
             return None;
         }

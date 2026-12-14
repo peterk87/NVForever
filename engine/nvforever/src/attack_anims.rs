@@ -1037,7 +1037,7 @@ fn start(
                     if !body {
                         return None;
                     }
-                    let list = clips.body.entry((folder.clone(), prefix.to_string())).or_insert_with(|| body_attack_names(&ctx.models.data.vfs.paths(|p| p.starts_with(&folder)), &folder, prefix)).clone();
+                    let list = clips.body.entry((folder.clone(), prefix.to_string())).or_insert_with(|| body_attack_names(&ctx.models.data.vfs.paths_under(&folder, |_| true), &folder, prefix)).clone();
                     let k = clips.turn.entry(id).or_insert(0);
                     let n = list.len().max(1);
                     let names: Vec<String> = (0..list.len()).map(|i| list[(*k + i) % n].clone()).collect();
@@ -1221,7 +1221,7 @@ fn clips_ready(clips: &mut AttackClips, ctx: &mut ActorCtx, q: ClipsAsked) -> bo
             Some(None) => {
                 // A body weapon's own attack clips (start's fallback).
                 if hold.is_some_and(|h| h.body) && a.kind == Move::Attack {
-                    let list = clips.body.entry((folder.to_string(), attack_prefix.to_string())).or_insert_with(|| body_attack_names(&ctx.models.data.vfs.paths(|p| p.starts_with(folder)), folder, attack_prefix)).clone();
+                    let list = clips.body.entry((folder.to_string(), attack_prefix.to_string())).or_insert_with(|| body_attack_names(&ctx.models.data.vfs.paths_under(folder, |_| true), folder, attack_prefix)).clone();
                     let paths: Vec<String> = list.iter().map(|n| format!("{folder}\\{n}")).collect();
                     let forms: Vec<String> = paths.iter().flat_map(|p| form_paths(p, folder)).collect();
                     ready &= clips.all_ready(ctx, id, skeleton, &paths);
@@ -1382,7 +1382,7 @@ fn start_creature_scan(vfs: &std::sync::Arc<fnv_vfs::Vfs>) {
 
 fn creature_attack_names_scan(vfs: &fnv_vfs::Vfs, folder: &str) -> Vec<String> {
     let pre = format!("{folder}\\h2hattack");
-    vfs.paths(|p| p.starts_with(&pre) && p.ends_with(".kf") && !p[folder.len() + 1..].contains('\\') && !p.contains("power") && !p.contains("forward"))
+    vfs.paths_under(&pre, |p| p.ends_with(".kf") && !p[folder.len() + 1..].contains('\\') && !p.contains("power") && !p.contains("forward"))
         .into_iter()
         .map(|p| p[folder.len() + 1..].to_string())
         .collect()
