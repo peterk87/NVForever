@@ -679,8 +679,13 @@ fn start(
         // no shove) starts at rest in that pose as drawn, laid on the ground by
         // `out_of_terrain` ([`corpse_rest`]): not lifted clear of the contact shell,
         // which only a corpse that settles needs.
+        // Only a pose that already lies on the ground: a death pose drawn part way through
+        // its clip (bent over, kneeling) held at rest stood frozen in the air (2026-12-14,
+        // the owner's Powder Gangers near Goodsprings, trunk 60 units over the lowest bone).
+        let lying = nodes.as_ref().is_some_and(|n| laid_flat(n, scale));
         let far_rest = corpse_rest()
             && actor
+            && lying
             && stored.is_none()
             && c.laid_out
             && !c.ragdolled
@@ -838,6 +843,22 @@ fn lift_onto_surface() -> bool {
 fn corpse_rest() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NVF_CORPSE_REST").map_or(true, |v| v.trim() != "0"))
+}
+
+/// How high the bodies' mean may lie over the lowest one for a pose to count as lying on
+/// the ground (game units at scale 1) [engineering choice: corpses at rest log 1-24 units,
+/// the frozen bent-over ones 60].
+const LAID_FLAT_HEIGHT: f32 = 30.0;
+
+/// Whether the bodies' poses `n` lie flat: their mean height within [`LAID_FLAT_HEIGHT`]
+/// (times `scale`) of the lowest.
+fn laid_flat(n: &[Iso], scale: f32) -> bool {
+    if n.is_empty() {
+        return false;
+    }
+    let low = n.iter().map(|i| i.translation[2]).fold(f32::INFINITY, f32::min);
+    let mean = n.iter().map(|i| i.translation[2]).sum::<f32>() / n.len() as f32;
+    mean - low < LAID_FLAT_HEIGHT * scale.max(0.1)
 }
 
 /// How far from the player (game units, level) a first-seen corpse starts at rest: about
