@@ -1622,6 +1622,7 @@ pub fn take_cell_work(
     loading: Option<Res<nvf_play::loading::Loading>>,
     bytes: Option<ResMut<bevy::render::render_asset::RenderAssetBytesPerFrame>>,
     pace: Res<crate::stream_pace::StreamPace>,
+    mut fast: Local<u32>,
 ) {
     let unseen = loading.is_some_and(|l| l.unseen_frames());
     let free = !streamer.settled || unseen;
@@ -1639,11 +1640,38 @@ pub fn take_cell_work(
     if !free {
         pace.spent(started.elapsed());
     }
-    let limit = (!free).then(upload_bytes_per_frame);
+    let limit = (!free).then(|| adaptive_upload(upload_bytes_per_frame(), time.delta_secs(), &mut fast));
     if let Some(mut b) = bytes.filter(|b| b.max_bytes != limit) {
         b.max_bytes = limit;
     }
 }
+
+/// The upload limit for this frame while playing (round 12) [engineering choice]: `base`
+/// (4 MiB) after any frame of 12 ms or more; after [`FAST_FRAMES`] frames in a row under
+/// 12 ms, twice that, and under 9 ms three times. A frame with room left sends the queue
+/// (distant cells read ahead, textures) sooner, and one long frame drops back at once.
+/// `NVF_UPLOAD_ADAPT=0` keeps `base` always. `fast` counts the frames in a row under 12 ms.
+fn adaptive_upload(base: usize, last: f32, fast: &mut u32) -> usize {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("NVF_UPLOAD_ADAPT").ok().as_deref().map(str::trim) != Some("0")) {
+        return base;
+    }
+    if last >= 0.012 {
+        *fast = 0;
+        return base;
+    }
+    *fast = fast.saturating_add(1);
+    if *fast < FAST_FRAMES {
+        base
+    } else if last < 0.009 {
+        base * 3
+    } else {
+        base * 2
+    }
+}
+
+/// Frames in a row under 12 ms before [`adaptive_upload`] raises the limit.
+const FAST_FRAMES: u32 = 8;
 
 /// Frames after an entity is given its mesh under the upload limit at which its `Mesh3d`
 /// is marked changed again ([`respecialize_late_meshes`]): about 2 s at 60 frames a
