@@ -1544,6 +1544,25 @@ impl ModelCtx<'_> {
         None
     }
 
+    /// [`Self::model_swapped`] (third person) without preparing on this thread: the model
+    /// (`Some(None)` when it fails) once prepared, else `None` while a worker thread
+    /// prepares it (asked for here the first time). A dropped item's model read and its
+    /// textures decoded on the main thread cost a 64 ms frame (round 10).
+    pub fn model_swapped_ready(&mut self, path: &str, swaps: &[AltTexture]) -> Option<Option<Arc<PreparedModel>>> {
+        let path = fnv_vfs::normalize(path);
+        let key = model_key(&path, false, false, swaps);
+        if let Some(m) = self.cache.map.get(&key) {
+            return Some(m.clone());
+        }
+        if let Some(f) = self.cache.fetched.remove(&key) {
+            return Some(self.take_in(key, f));
+        }
+        if !self.cache.fetching.contains_key(&key) {
+            self.fetch(key, path, false, swaps.to_vec(), &mut None);
+        }
+        None
+    }
+
     /// Ask a worker thread for [`Self::model_with_cpu`]'s model unless it is prepared or
     /// under way; nothing is taken in here.
     pub fn request_model_with_cpu(&mut self, path: &str) {

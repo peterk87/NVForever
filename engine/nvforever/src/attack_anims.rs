@@ -1249,7 +1249,11 @@ fn prefetch(
     mut models: ModelCtx,
     mut done: Local<std::collections::HashSet<(String, String, Option<FormId>)>>,
 ) {
-    if !crate::arm_ahead::on() || new.is_empty() {
+    if !crate::arm_ahead::on() {
+        return;
+    }
+    start_creature_scan(&models.data.vfs);
+    if new.is_empty() {
         return;
     }
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
@@ -1344,6 +1348,39 @@ fn person_attack_names(a: &PlayAttack, stance: Stance, prefix: &str, combat: Opt
 /// A creature's own attack clips in its skeleton's folder (file names): `h2hattack….kf`,
 /// power and forward attacks left out (module notes).
 fn creature_attack_names(vfs: &fnv_vfs::Vfs, folder: &str) -> Vec<String> {
+    // Listing them scans every path the game has (17-39 ms on the main thread the first
+    // time a creature of a skeleton came into view, round 10): read from the index a
+    // worker thread built once (`start_creature_scan`) when it is there.
+    if let Some(index) = CREATURE_ATTACKS.get() {
+        return index.get(folder).cloned().unwrap_or_default();
+    }
+    creature_attack_names_scan(vfs, folder)
+}
+
+/// Every creature skeleton folder's attack clip names ([`creature_attack_names`]), built once
+/// by a worker thread.
+static CREATURE_ATTACKS: std::sync::OnceLock<HashMap<String, Vec<String>>> = std::sync::OnceLock::new();
+
+/// Build [`CREATURE_ATTACKS`] on a worker thread, once.
+fn start_creature_scan(vfs: &std::sync::Arc<fnv_vfs::Vfs>) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let vfs = vfs.clone();
+        let _ = std::thread::Builder::new().name("creature attacks".into()).spawn(move || {
+            let mut index: HashMap<String, Vec<String>> = HashMap::new();
+            for p in vfs.paths(|p| p.ends_with(".kf") && p.contains("\\h2hattack") && !p.contains("power") && !p.contains("forward")) {
+                let Some(cut) = p.rfind('\\') else { continue };
+                if !p[cut + 1..].starts_with("h2hattack") {
+                    continue;
+                }
+                index.entry(p[..cut].to_string()).or_default().push(p[cut + 1..].to_string());
+            }
+            let _ = CREATURE_ATTACKS.set(index);
+        });
+    });
+}
+
+fn creature_attack_names_scan(vfs: &fnv_vfs::Vfs, folder: &str) -> Vec<String> {
     let pre = format!("{folder}\\h2hattack");
     vfs.paths(|p| p.starts_with(&pre) && p.ends_with(".kf") && !p[folder.len() + 1..].contains('\\') && !p.contains("power") && !p.contains("forward"))
         .into_iter()

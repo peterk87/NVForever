@@ -450,10 +450,20 @@ fn sync_drawn(
             continue;
         };
         let swaps = model_swaps(&d, original, mods);
-        let Some(model) = models.model_swapped(&path, false, &swaps) else {
-            warn_once!("dropped reference 0x{id:08X}: model {path} could not be loaded");
-            pending_spawn = true;
-            continue;
+        // Prepared on a worker thread: drawn a few frames later instead of reading the
+        // file and decoding its textures in this frame (a 64 ms frame, round 10).
+        let model = match models.model_swapped_ready(&path, &swaps) {
+            Some(Some(model)) => model,
+            Some(None) => {
+                warn_once!("dropped reference 0x{id:08X}: model {path} could not be loaded");
+                // Not asked again every frame (each try rescans every created reference).
+                not_drawn.insert((base, mods));
+                continue;
+            }
+            None => {
+                pending_spawn = true;
+                continue;
+            }
         };
         // `ChildOf` on the new entity (not a command on the cell): if render streaming
         // despawns the cell this frame, the relationship is dropped with a warning and
