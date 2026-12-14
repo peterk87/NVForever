@@ -77,6 +77,40 @@ fn rock(world_from_local: mat4x4<f32>, local: vec3<f32>, wind: vec4<f32>, time: 
     return wind.xyz * (wind.w * ROCK * h * h * height * scale * swing);
 }
 
+// Distant crowns get fewer, larger leaf cards [design, Save 11 perf 2026-12-13]: a shrub
+// of ~2,000 cards a few pixels wide shades a 2x2 quad per sub-pixel card with its alpha
+// test (late depth), which at the owner's Save 11 (about 420 crowns in view with the 9 x 9
+// full-detail ring) made the depth prepass 10 of the GPU's 18 ms. Beyond THIN_NEAR (game
+// units from the eye to the tree's foot) a card is kept with chance f = THIN_NEAR / d
+// (at least THIN_MIN), chosen by a hash of its position so every pass and frame keeps the
+// same cards, and grown by 1 / sqrt(f) so the crown covers about as much; a card near its
+// cut shrinks to nothing over THIN_EDGE of f, so none pops. Dropped cards collapse to a
+// point (no pixels). Orthographic views (the sun's shadow cascades) keep every card.
+const THIN_NEAR: f32 = 3072.0;
+const THIN_MIN: f32 = 0.06;
+const THIN_EDGE: f32 = 0.2;
+
+fn card_hash(p: vec3<f32>) -> f32 {
+    var h = (bitcast<u32>(p.x) * 747796405u) ^ (bitcast<u32>(p.y) * 2891336453u) ^ (bitcast<u32>(p.z) * 277803737u);
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) / 16777216.0;
+}
+
+// The factor a leaf card's corners are scaled by: 1 near, 0 dropped.
+fn card_keep(local: vec3<f32>, origin: vec3<f32>) -> f32 {
+    if view.clip_from_view[3][3] == 1.0 {
+        return 1.0;
+    }
+    let f = clamp(THIN_NEAR / max(distance(origin, view.world_position.xyz), 1.0), THIN_MIN, 1.0);
+    if f >= 1.0 {
+        return 1.0;
+    }
+    let edge = saturate((f - card_hash(local)) / (THIN_EDGE * f));
+    return edge / sqrt(f);
+}
+
 @vertex
 fn vertex(vertex: Vertex) -> VertexOutput {
     var out: VertexOutput;
@@ -96,7 +130,8 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     @if(TREE_BILLBOARD && VERTEX_UVS_B) out.uv_b = vertex.uv_b;
 
     // Rustle: each card (all four corners share its position) gets its own phase.
-    @if(TREE_LEAVES && VERTEX_UVS_B) let s = length(world_from_local[0].xyz);
+    @if(TREE_LEAVES && VERTEX_UVS_B) let keep = card_keep(vertex.position, world_from_local[3].xyz);
+    @if(TREE_LEAVES && VERTEX_UVS_B) let s = length(world_from_local[0].xyz) * keep;
     @if(TREE_LEAVES && VERTEX_UVS_B) let phase = dot(vertex.position, vec3<f32>(311.7, 173.3, 237.1));
     @if(TREE_LEAVES && VERTEX_UVS_B) let r = sin(globals.time * tree_wind.motion.z + phase);
     @if(TREE_LEAVES && VERTEX_UVS_B) let a = tree_wind.wind.w * TILT * r;
@@ -141,7 +176,7 @@ fn vertex(vertex: Vertex) -> VertexOutput {
                 previous_world += previous_right * vertex.uv_b.x + vec3(0.0, vertex.uv_b.y, 0.0);
             }
             @if(TREE_LEAVES) {
-                let scale = length(previous_model[0].xyz);
+                let scale = length(previous_model[0].xyz) * keep;
                 let previous_phase = dot(vertex.position, vec3(311.7, 173.3, 237.1));
                 let rustle = sin(previous_time * tree_wind.motion.z + previous_phase);
                 let angle = wind.w * TILT * rustle;
