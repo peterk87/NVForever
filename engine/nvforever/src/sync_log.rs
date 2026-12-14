@@ -51,13 +51,24 @@ struct Acc {
     wall: AtomicU64,
     cpu: AtomicU64,
     n: AtomicU64,
+    /// The latest span's wall and CPU nanoseconds (the slow-frame lines).
+    last: [AtomicU64; 2],
 }
 
 impl Acc {
     fn add(&self, began: Span) {
-        self.wall.fetch_add(began.at.elapsed().as_nanos() as u64, Relaxed);
-        self.cpu.fetch_add(thread_cpu_nanos().saturating_sub(began.cpu), Relaxed);
+        let wall = began.at.elapsed().as_nanos() as u64;
+        let cpu = thread_cpu_nanos().saturating_sub(began.cpu);
+        self.wall.fetch_add(wall, Relaxed);
+        self.cpu.fetch_add(cpu, Relaxed);
         self.n.fetch_add(1, Relaxed);
+        self.last[0].store(wall, Relaxed);
+        self.last[1].store(cpu, Relaxed);
+    }
+
+    /// The latest span: (wall ms, cpu ms).
+    fn latest(&self) -> (f64, f64) {
+        (self.last[0].load(Relaxed) as f64 / 1e6, self.last[1].load(Relaxed) as f64 / 1e6)
     }
 
     /// (wall ms, cpu ms) a span since the last take, zeroed.
@@ -67,12 +78,21 @@ impl Acc {
     }
 }
 
-static MAIN: Acc = Acc { wall: AtomicU64::new(0), cpu: AtomicU64::new(0), n: AtomicU64::new(0) };
-static HAND_OFF: Acc = Acc { wall: AtomicU64::new(0), cpu: AtomicU64::new(0), n: AtomicU64::new(0) };
-static EXTRACT: Acc = Acc { wall: AtomicU64::new(0), cpu: AtomicU64::new(0), n: AtomicU64::new(0) };
-static RENDER: Acc = Acc { wall: AtomicU64::new(0), cpu: AtomicU64::new(0), n: AtomicU64::new(0) };
+static MAIN: Acc = Acc { wall: AtomicU64::new(0), cpu: AtomicU64::new(0), n: AtomicU64::new(0), last: [AtomicU64::new(0), AtomicU64::new(0)] };
+static HAND_OFF: Acc = Acc { wall: AtomicU64::new(0), cpu: AtomicU64::new(0), n: AtomicU64::new(0), last: [AtomicU64::new(0), AtomicU64::new(0)] };
+static EXTRACT: Acc = Acc { wall: AtomicU64::new(0), cpu: AtomicU64::new(0), n: AtomicU64::new(0), last: [AtomicU64::new(0), AtomicU64::new(0)] };
+static RENDER: Acc = Acc { wall: AtomicU64::new(0), cpu: AtomicU64::new(0), n: AtomicU64::new(0), last: [AtomicU64::new(0), AtomicU64::new(0)] };
 /// Nanoseconds from submission to done, and the submissions measured.
 static GPU: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+/// The latest submission's nanoseconds to done.
+static GPU_LAST: AtomicU64 = AtomicU64::new(0);
+
+/// `NVF_SYNC_LOG_SLOW_MS=<ms>` (default 25): a frame at least that long (real time from one
+/// frame's end to the next) also logs `sync slow frame:` with that frame's own main schedule,
+/// hand-off, extract and the render thread's latest schedule (wall and the thread's CPU time:
+/// wall well above CPU is a thread that waited or was preempted), the swapchain waits in it
+/// and the latest GPU time (round 10: what the 25-40 ms frames in play are).
+static SLOW_MS: LazyLock<f64> = LazyLock::new(|| std::env::var("NVF_SYNC_LOG_SLOW_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0).unwrap_or(25.0));
 
 /// When a span began, on the wall clock and on its thread's CPU clock.
 #[derive(Clone, Copy)]
@@ -126,6 +146,10 @@ struct Window {
     since: Instant,
     frames: u64,
     swapchain: (u64, u64, u64, u64),
+    /// The previous frame's end and the swapchain totals then (the slow-frame lines).
+    frame_end: Option<Instant>,
+    frame_swapchain: (u64, u64, u64, u64),
+    slow: u64,
 }
 
 impl Plugin for SyncLogPlugin {
@@ -134,7 +158,7 @@ impl Plugin for SyncLogPlugin {
             return;
         }
         app.init_resource::<MainBegan>()
-            .insert_resource(Window { since: Instant::now(), frames: 0, swapchain: bevy::render::view::SWAPCHAIN_WAITS.totals() })
+            .insert_resource(Window { since: Instant::now(), frames: 0, swapchain: bevy::render::view::SWAPCHAIN_WAITS.totals(), frame_end: None, frame_swapchain: bevy::render::view::SWAPCHAIN_WAITS.totals(), slow: 0 })
             .add_systems(First, main_begin.before(bevy::time::TimeSystems))
             .add_systems(Last, (main_end.before(crate::frame_pace::cap_rate), report.after(crate::frame_pace::cap_rate)));
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
@@ -186,15 +210,38 @@ fn render_end(mut began: ResMut<RenderBegan>) {
 fn gpu_done(queue: Res<RenderQueue>) {
     let submitted = Instant::now();
     queue.on_submitted_work_done(move || {
-        GPU[0].fetch_add(submitted.elapsed().as_nanos() as u64, Relaxed);
+        let ns = submitted.elapsed().as_nanos() as u64;
+        GPU_LAST.store(ns, Relaxed);
+        GPU[0].fetch_add(ns, Relaxed);
         GPU[1].fetch_add(1, Relaxed);
     });
 }
 
-fn report(mut window: ResMut<Window>) {
+fn report(mut window: ResMut<Window>, frame: Res<bevy::diagnostic::FrameCount>) {
     window.frames += 1;
     let Some(every) = *EVERY else { return };
     let now = Instant::now();
+    let sc_now = bevy::render::view::SWAPCHAIN_WAITS.totals();
+    if let Some(prev) = window.frame_end {
+        let ms = (now - prev).as_secs_f64() * 1e3;
+        if ms >= *SLOW_MS {
+            window.slow += 1;
+            let (main, main_cpu) = MAIN.latest();
+            let (hand, hand_cpu) = HAND_OFF.latest();
+            let (ext, ext_cpu) = EXTRACT.latest();
+            let (render, render_cpu) = RENDER.latest();
+            let (p0, _, a0, _) = window.frame_swapchain;
+            let present = (sc_now.0 - p0) as f64 / 1e6;
+            let acquire = (sc_now.2 - a0) as f64 / 1e6;
+            let gpu = GPU_LAST.load(Relaxed) as f64 / 1e6;
+            info!(
+                "sync slow frame: {ms:.1} ms (frame {}); main {main:.1} (cpu {main_cpu:.1}); hand-off {hand:.1} (cpu {hand_cpu:.1}), extract {ext:.1} (cpu {ext_cpu:.1}); render {render:.1} (cpu {render_cpu:.1}); image taken {acquire:.1}, presented {present:.1}; GPU {gpu:.1}",
+                frame.0
+            );
+        }
+    }
+    window.frame_end = Some(now);
+    window.frame_swapchain = sc_now;
     let secs = (now - window.since).as_secs_f64();
     if secs < every {
         return;
@@ -216,5 +263,6 @@ fn report(mut window: ResMut<Window>) {
         window.frames,
         secs * 1e3 / frames,
     );
-    *window = Window { since: now, frames: 0, swapchain: sc };
+    info!("sync slow frames: {} at least {} ms in the window", window.slow, *SLOW_MS);
+    *window = Window { since: now, frames: 0, swapchain: sc, frame_end: Some(now), frame_swapchain: sc, slow: 0 };
 }
