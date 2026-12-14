@@ -428,7 +428,8 @@ pub fn fit_budget(candidates: &[Candidate], reach: i32, base: f32, cap: u64) -> 
 
 /// The size ratio for a cell `s` steps out ([`fit_budget`]'s table, else [`SIZE_RATIO`]).
 fn ratio_at(ratios: &[f32], s: i32) -> f32 {
-    usize::try_from(s).ok().and_then(|i| ratios.get(i)).copied().unwrap_or(SIZE_RATIO)
+    // Cells past the reach (read ahead, [`AHEAD`]) take the outermost ring's ratio.
+    usize::try_from(s).ok().and_then(|i| ratios.get(i.min(ratios.len().saturating_sub(1)))).copied().unwrap_or(SIZE_RATIO)
 }
 
 /// Nearest first, as the ring orders its cells.
@@ -740,6 +741,10 @@ pub struct DistantStats {
     pub small: usize,
     /// Full models refused for the triangle budget.
     pub refused: usize,
+    /// Cells that finished spawning inside the fully drawn distance (seen filling in), and
+    /// those that finished beyond it (ready before they came into view) [`AHEAD`].
+    pub late: usize,
+    pub early: usize,
     pub ms: f64,
 }
 
@@ -815,6 +820,8 @@ pub struct DistantState {
     /// The cached cells wanted, for this centre, inner radius and reach.
     want: Vec<Grid>,
     want_for: Option<(Grid, i32, i32)>,
+    /// When the last "drawn in view" line was logged, and its count ([`note_finished`]).
+    late_logged: Option<(Instant, usize)>,
     /// Nothing is under way and the inputs were `settled` last frame: a settled frame
     /// returns at once ([`stream`]); `fade_dirty`: the ranges may need giving again.
     quiet: bool,
@@ -1140,15 +1147,19 @@ pub fn stream(
         mark_overridden(st, &changed);
     }
 
-    if reach > 0 && st.want_for != Some((centre, inner, reach)) {
-        st.want = distant_cells(centre, inner, reach);
-        st.want_for = Some((centre, inner, reach));
+    // Cells are read and drawn `ahead()` steps past the reach: their meshes stay culled by
+    // the reach's distance fade until the camera comes near, so they are on the GPU before
+    // they come into view.
+    let load = if reach > 0 { reach + ahead() } else { 0 };
+    if reach > 0 && st.want_for != Some((centre, inner, load)) {
+        st.want = distant_cells(centre, inner, load);
+        st.want_for = Some((centre, inner, load));
     }
     let want = if reach > 0 { std::mem::take(&mut st.want) } else { Vec::new() };
     let frame = CellFrame {
         centre,
         inner,
-        reach,
+        reach: load,
         shrank,
         fading,
         rate: if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 },
@@ -1229,6 +1240,7 @@ pub fn stream(
         let Some(mut sp) = st.spawning.remove(&c) else { continue };
         spawn_refs(&mut commands, &ctx, st, &mut sp, &mut budget, deadline, &mut models, &mut emittance);
         if sp.done() {
+            note_finished(st, c, centre, reach, sp.replaces);
             finish(&mut commands, st, c, sp, fading, crossfade_ok(c, centre, reach));
             st.release_credit();
             budget = st.budget();
@@ -1305,6 +1317,7 @@ pub fn stream(
         let mut sp = CellSpawn { entity, grid: c, replaces, list, plan, next: 0, later: Vec::new(), origin, stamp: now, segment, drawn: HashMap::new(), full_of: HashMap::new(), refused_min: None, dirty: false };
         spawn_refs(&mut commands, &ctx, st, &mut sp, &mut budget, deadline, &mut models, &mut emittance);
         if sp.done() {
+            note_finished(st, c, centre, reach, sp.replaces);
             finish(&mut commands, st, c, sp, fading, crossfade_ok(c, centre, reach));
             st.release_credit();
             budget = st.budget();
@@ -1326,6 +1339,43 @@ pub fn stream(
     }
     st.want = want;
     st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
+}
+
+/// Cells read and drawn past the reach, hidden by its distance fade until the camera comes
+/// near ([`stream`]) [engineering choice: 2 steps (~8,000 units) is several seconds of
+/// running, time for the next ring to arrive between cell crossings]. `NVF_DISTANT_AHEAD`
+/// (0 … 4) overrides it; 0 is the earlier behaviour.
+pub const AHEAD: i32 = 2;
+
+pub fn ahead() -> i32 {
+    static A: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *A.get_or_init(|| match std::env::var("NVF_DISTANT_AHEAD").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(n) => {
+            let n = n.clamp(0, 4);
+            info!("distant objects: NVF_DISTANT_AHEAD {n} steps past the reach");
+            n
+        }
+        None => AHEAD,
+    })
+}
+
+/// Count a new (not rebuilt) cell that finished spawning: late when its nearest point is
+/// already within the fully drawn distance (`reach - 1` cell widths), so it was seen
+/// filling in; a line every 10 s while late cells come.
+fn note_finished(st: &mut DistantState, c: Grid, centre: Grid, reach: i32, replaces: bool) {
+    if replaces {
+        return;
+    }
+    if crate::lod::square_distance(centre_point(centre), c, 1) < (reach - 1).max(0) as f32 * CELL_SIZE {
+        st.stats.late += 1;
+    } else {
+        st.stats.early += 1;
+    }
+    let due = st.late_logged.is_none_or(|(t, _)| t.elapsed().as_secs() >= 10);
+    if due && st.late_logged.is_none_or(|(_, n)| n != st.stats.late) {
+        st.late_logged = Some((Instant::now(), st.stats.late));
+        info!("distant objects: {} cells drawn in view, {} ahead of view so far", st.stats.late, st.stats.early);
+    }
 }
 
 /// A grid square's south-west corner (game space).
@@ -1504,7 +1554,7 @@ fn busy_reason(st: &DistantState, (stopped, ring_moving, loaded_fading, waiting)
 /// for a larger inner radius than now.
 #[allow(clippy::too_many_arguments)]
 fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: Grid, inner: i32, start: bool, hide: &[String], vfs: &Arc<fnv_vfs::Vfs>, deadline: Instant) {
-    let keep = st.reach + KEEP_LISTS;
+    let keep = st.reach + ahead() + KEEP_LISTS;
     st.listing.retain(|c, _| steps(*c, centre) <= keep);
     st.listed.retain(|c, l| steps(*c, centre) <= keep && l.inner <= inner);
     let mut done = Vec::new();
@@ -2031,7 +2081,7 @@ pub fn report(mut exit: MessageReader<AppExit>, state: Res<DistantState>) {
     }
     let s = &state.stats;
     info!(
-        "distant objects summary: {} cells, {} drawn ({} lod, {} full), {} held by blocks, {} block unknown, {} too small, {} past the triangle budget, {:.0} ms on the main thread",
+        "distant objects summary: {} cells, {} drawn ({} lod, {} full), {} held by blocks, {} block unknown, {} too small, {} past the triangle budget, {} cells drawn in view, {} ahead of view, {:.0} ms on the main thread",
         s.cells,
         s.lod + s.full,
         s.lod,
@@ -2040,6 +2090,8 @@ pub fn report(mut exit: MessageReader<AppExit>, state: Res<DistantState>) {
         s.unknown,
         s.small,
         s.refused,
+        s.late,
+        s.early,
         s.ms
     );
 }
