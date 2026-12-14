@@ -1590,7 +1590,9 @@ const TAKE_IN_BUDGET: std::time::Duration = std::time::Duration::from_millis(2);
 /// ~3 frames instead of spiking a ~99%-busy GPU; `bevy_pbr` now retries pending meshes on
 /// the exact frame they upload, so deferred meshes have zero re-marking storm. Override
 /// with `NVF_PLAY_TEST_UPLOAD_BYTES=25165824` to compare against 24 MiB].
-const UPLOAD_BYTES_PER_FRAME: usize = 8 << 20;
+// Round 10: 4 MiB. On the streaming tour 8 MiB gave ~25% more frames over 25 ms and a ~1.4 ms
+// worse 1% low (perf-work/round10/ab-results.txt; 2 MiB was no better than 4).
+const UPLOAD_BYTES_PER_FRAME: usize = 4 << 20;
 
 /// The upload limit while playing: [`UPLOAD_BYTES_PER_FRAME`], or the test aid
 /// `NVF_PLAY_TEST_UPLOAD_BYTES=<bytes>` (a small limit makes every model wait for its

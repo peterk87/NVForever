@@ -1432,7 +1432,7 @@ fn folder_of(path: &str) -> Option<String> {
 
 /// The `.wav` and `.ogg` files directly in a folder, sorted.
 fn list_folder(vfs: &fnv_vfs::Vfs, folder: &str) -> Vec<String> {
-    vfs.paths(|p| p.starts_with(folder) && is_sound_file(p) && !p[folder.len()..].contains('\\'))
+    vfs.paths_under(folder, |p| is_sound_file(p) && !p[folder.len()..].contains('\\'))
 }
 
 /// `paths` (sound files) by the folder each is directly in, each folder's sorted: what
