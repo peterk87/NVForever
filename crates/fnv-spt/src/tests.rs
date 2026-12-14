@@ -297,3 +297,24 @@ fn stub_reading_with_a_spread_matches_the_mirrored_curve() {
     still.levels[1].curves[7].variance = 0.0;
     assert!(!same(&g, &generate(&still)));
 }
+
+#[test]
+fn coarse_wood_keeps_the_branches_and_quarters_the_triangles() {
+    let t = Tree::parse(&sample()).unwrap();
+    let (full, coarse) = (generate(&t), crate::generate_coarse(&t, 0.0));
+    assert_eq!(full.leaves, coarse.leaves, "same branches, so the same leaves");
+    assert!(!coarse.indices.is_empty());
+    assert!(coarse.indices.len() * 2 <= full.indices.len(), "{} vs {}", coarse.indices.len(), full.indices.len());
+    assert_eq!(coarse.top(), full.top(), "the trunk's tip is kept");
+    assert_eq!(coarse.positions.len(), coarse.normals.len());
+    assert!(coarse.indices.iter().all(|&i| (i as usize) < coarse.positions.len()));
+}
+
+#[test]
+fn coarse_wood_leaves_out_twigs() {
+    let t = Tree::parse(&sample()).unwrap();
+    let all = crate::generate_coarse(&t, 0.0);
+    let none = crate::generate_coarse(&t, f32::MAX);
+    assert!(none.indices.is_empty() && none.positions.is_empty());
+    assert_eq!(none.leaves, all.leaves, "the leaves stay");
+}
