@@ -1495,6 +1495,7 @@ impl ModelCtx<'_> {
     }
 
     /// The prepared model at `path` (loaded on first use).
+    #[track_caller]
     pub fn model(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load(path, false)
     }
@@ -1521,6 +1522,7 @@ impl ModelCtx<'_> {
 
     /// Like [`Self::model`], also keeping a CPU copy of every shape's mesh (for code that
     /// derives new meshes from it later). Cached apart from the copy without CPU meshes.
+    #[track_caller]
     pub fn model_with_cpu(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load(path, true)
     }
@@ -1576,6 +1578,7 @@ impl ModelCtx<'_> {
 
     /// Like [`Self::model`], drawn with the first-person form of each texture that has
     /// one (`crate::texture::first_person_texture`): the weapon in the arms rig's hands.
+    #[track_caller]
     pub fn model_first_person(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load_as(path, false, true, &[])
     }
@@ -1583,14 +1586,17 @@ impl ModelCtx<'_> {
     /// Like [`Self::model`] (or [`Self::model_first_person`]), with a record's alternate
     /// textures on the shapes they name (`fnv_world::alt_textures`; texture-swaps.md):
     /// a copy of the model of its own, cached by the list. No list: the plain model.
+    #[track_caller]
     pub fn model_swapped(&mut self, path: &str, first_person: bool, swaps: &[AltTexture]) -> Option<Arc<PreparedModel>> {
         self.load_as(path, false, first_person, swaps)
     }
 
+    #[track_caller]
     fn load(&mut self, path: &str, keep_cpu: bool) -> Option<Arc<PreparedModel>> {
         self.load_as(path, keep_cpu, false, &[])
     }
 
+    #[track_caller]
     fn load_as(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Option<Arc<PreparedModel>> {
         let path = fnv_vfs::normalize(path);
         // The first-person copy is kept apart from the model's own, and so is each
@@ -1605,7 +1611,11 @@ impl ModelCtx<'_> {
         if let Some(f) = self.cache.fetched.remove(&key) {
             return self.take_in(key, f);
         }
-        let m = match self.prepare(&path, keep_cpu, first_person, swaps) {
+        let caller = std::panic::Location::caller();
+        let started = std::time::Instant::now();
+        let prepared = self.prepare(&path, keep_cpu, first_person, swaps);
+        note_main_thread_prepare(&path, caller, started.elapsed());
+        let m = match prepared {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
                 crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {e}"));
@@ -2662,4 +2672,25 @@ mod bc5_model_tests {
         assert!(deferred.pbr_set(&off_grid).is_none(), "the cached size still rejects off-grid BC4");
         assert_eq!(deferred.workers.entries_len(), 0, "snapshot hits decode nothing");
     }
+}
+
+
+/// Round 13 diagnosis: a model prepared on the calling thread (read, parsed, meshes and
+/// textures built there) instead of on a worker. Logged with the code that asked for it
+/// when it took 2 ms or more, the first 300 times a run, so the main thread's stalls can be
+/// traced to their callers ("model: prepared on this thread").
+fn note_main_thread_prepare(path: &str, caller: &'static std::panic::Location<'static>, took: std::time::Duration) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if took < std::time::Duration::from_millis(2) || LOGGED.fetch_add(1, Ordering::Relaxed) >= 300 {
+        return;
+    }
+    let thread = std::thread::current();
+    bevy::log::info!(
+        "model: prepared on this thread ({}): {path} in {:.1} ms, asked by {}:{}",
+        thread.name().unwrap_or("?"),
+        took.as_secs_f64() * 1000.0,
+        caller.file(),
+        caller.line()
+    );
 }
