@@ -31,11 +31,14 @@ pub fn nvf_anim_lod() -> bool {
 
 /// Near on-screen actors within this distance (game units) always sample every frame.
 pub const ANIM_LOD_NEAR: f32 = 1600.0;
-/// Mid-distance on-screen actors within this distance sample every 2nd frame.
-pub const ANIM_LOD_MID: f32 = 3500.0;
-/// Below this frame rate (`dt > 1 / 45`), cap visible animation LOD stride to 2 so motion
-/// stays smooth under heavy load.
-const ANIM_LOD_LOW_FPS_DT: f32 = 1.0 / 45.0;
+/// On-screen actors beyond [`ANIM_LOD_NEAR`] and within this distance are posed at least
+/// [`ANIM_LOD_MID_HZ`] times a second, farther ones at least [`ANIM_LOD_FAR_HZ`].
+pub const ANIM_LOD_MID: f32 = 8000.0;
+/// The least pose rates of on-screen actors (a fixed stride of 4 frames, 15 a second at
+/// 60 fps, made distant walkers' legs visibly stutter against their smooth travel
+/// [observed: owner, 2026-12-13]).
+pub const ANIM_LOD_MID_HZ: f32 = 30.0;
+pub const ANIM_LOD_FAR_HZ: f32 = 20.0;
 
 /// Actor references whose skeleton bone sampling was skipped this frame by animation LOD
 /// (`NVF_ANIM_LOD`). Downstream bone-posing systems (`foot_ik`, `head_look`,
@@ -66,12 +69,11 @@ pub fn anim_lod_stride(dist: f32, visible: bool, force_full: bool, dt: f32) -> u
     if dist <= ANIM_LOD_NEAR {
         return 1;
     }
-    let stride = if dist <= ANIM_LOD_MID { 2 } else { 4 };
-    if dt > ANIM_LOD_LOW_FPS_DT {
-        stride.min(2)
-    } else {
-        stride
-    }
+    let hz = if dist <= ANIM_LOD_MID { ANIM_LOD_MID_HZ } else { ANIM_LOD_FAR_HZ };
+    // Frames per pose at the frame rate, so the pose rate stays at least `hz` (a quarter
+    // frame of slack keeps 60 fps at 2 for 30 a second despite frame-time jitter).
+    let fps = 1.0 / dt.max(1e-4);
+    ((fps / hz + 0.25).floor() as u8).clamp(1, 4)
 }
 
 /// Whether actor `reference` should sample its skeleton on `frame` for `stride`.
@@ -1728,9 +1730,11 @@ mod tests {
         assert_eq!(anim_lod_stride(500.0, true, false, dt_60), 1);
         assert_eq!(anim_lod_stride(ANIM_LOD_NEAR, true, false, dt_60), 1);
         assert_eq!(anim_lod_stride(ANIM_LOD_NEAR + 1.0, true, false, dt_60), 2);
-        assert_eq!(anim_lod_stride(ANIM_LOD_MID, true, false, dt_60), 2);
-        assert_eq!(anim_lod_stride(ANIM_LOD_MID + 1.0, true, false, dt_60), 4);
-        assert_eq!(anim_lod_stride(ANIM_LOD_MID + 1.0, true, false, dt_30), 2, "low-fps cap");
+        assert_eq!(anim_lod_stride(ANIM_LOD_MID, true, false, dt_60), 2, "30 a second");
+        assert_eq!(anim_lod_stride(ANIM_LOD_MID + 1.0, true, false, dt_60), 3, "20 a second");
+        assert_eq!(anim_lod_stride(ANIM_LOD_MID + 1.0, true, false, dt_30), 1, "30 fps: every frame");
+        assert_eq!(anim_lod_stride(ANIM_LOD_NEAR + 1.0, true, false, 1.0 / 58.0), 2, "jitter keeps 2");
+        assert_eq!(anim_lod_stride(ANIM_LOD_NEAR + 1.0, true, false, 1.0 / 144.0), 4, "capped at 4");
         assert_eq!(anim_lod_stride(400.0, false, false, dt_60), 8, "off-screen stride");
         assert_eq!(anim_lod_stride(5000.0, false, true, dt_60), 1, "priority always stride 1");
         assert!(anim_lod_should_sample(1, 3, 8, false, false), "first pose always samples");
