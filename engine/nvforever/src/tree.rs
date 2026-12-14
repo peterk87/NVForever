@@ -172,7 +172,7 @@ impl Plugin for TreePlugin {
         ))
             .init_resource::<TreeCache>()
             .add_systems(Update, wind.after(crate::sky::update_sky))
-            .add_systems(PostUpdate, order_leaves.after(bevy::transform::TransformSystems::Propagate));
+            .add_systems(PostUpdate, (order_leaves, bark_lod).after(bevy::transform::TransformSystems::Propagate));
     }
 }
 
@@ -263,6 +263,35 @@ pub struct TreePart {
     pub aabb: Aabb,
     /// Leaf cards: the same cards in each draw order ([`LeafOrder`]); `mesh` is the first.
     pub leaf_orders: Option<Arc<[Handle<Mesh>; LEAF_ORDERS]>>,
+    /// Bark: the coarse wood for far away ([`BarkLod`]), when it saves enough.
+    pub bark_far: Option<Handle<Mesh>>,
+}
+
+/// A tree's bark drawn with its coarse wood ([`fnv_spt::generate_coarse`]: the same
+/// branches, about a quarter of the triangles) beyond [`BARK_FAR`] game units from the
+/// camera, and its full wood again inside [`BARK_NEAR`] (the gap keeps a tree at the
+/// edge from switching back and forth) [design, Save 11 perf 2026-12-13].
+#[derive(Component)]
+pub struct BarkLod {
+    pub near: Handle<Mesh>,
+    pub far: Handle<Mesh>,
+    pub is_far: bool,
+}
+
+pub const BARK_FAR: f32 = 4500.0;
+pub const BARK_NEAR: f32 = 4000.0;
+
+/// Each tree's bark in the wood for its distance from the camera ([`BarkLod`]).
+pub fn bark_lod(camera: Query<&GlobalTransform, With<nvf_play::PlayerCamera>>, mut barks: Query<(&GlobalTransform, &mut BarkLod, &mut Mesh3d)>) {
+    let Ok(eye) = camera.single().map(|c| c.translation()) else { return };
+    for (place, mut lod, mut mesh) in &mut barks {
+        let d = place.translation().distance(eye);
+        let far = if lod.is_far { d > BARK_NEAR } else { d > BARK_FAR };
+        if far != lod.is_far {
+            lod.is_far = far;
+            mesh.0 = if far { lod.far.clone() } else { lod.near.clone() };
+        }
+    }
 }
 
 /// Headings around the trunk that leaf cards have a draw order for.
@@ -384,15 +413,20 @@ fn build(
     let rec = fnv_world::placed::tree_record(world.lo, world.schema, tree)?;
     let bytes = models.data.read(&rec.model)?;
     // A broken file (an error or a panic) draws the billboard instead.
-    let (spt, g) = match nvf_assets::guard::guarded(|| {
+    let (spt, g, coarse) = match nvf_assets::guard::guarded(|| {
         let spt = fnv_spt::Tree::parse(&bytes).map_err(|e| e.to_string())?;
         let mut g = fnv_spt::generate(&spt);
+        // Branches under 2 game units' radius get no far wood: 4 units across is about
+        // two thirds of a pixel at 4,500 units (1080 lines, 90 degrees). The tree's own
+        // units are `size` game units per its extent (the scale below).
+        let per_unit = rec.size.unwrap_or(0.0) / g.width().max(g.top()).max(1e-6);
+        let coarse = fnv_spt::generate_coarse(&spt, if per_unit > 0.0 { 2.0 / per_unit } else { 0.0 });
         // Physical lighting: the canopy's dome normals in place of the original-look rule
         // (fnv_spt `canopy_normals`; speedtree.md §6).
         if nvf_assets::authored::physical_pbr() {
             fnv_spt::canopy_normals(&mut g.leaves);
         }
-        Ok((spt, g))
+        Ok((spt, g, coarse))
     }) {
         Ok(v) => v,
         Err(e) => {
@@ -420,6 +454,19 @@ fn build(
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, g.normals.clone());
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, g.uvs.clone());
         mesh.insert_indices(bevy::mesh::Indices::U32(g.indices.clone()));
+        // The coarse wood, when it has at most two thirds of the triangles.
+        let bark_far = (!coarse.indices.is_empty() && coarse.indices.len() * 3 <= g.indices.len() * 2).then(|| {
+            let mut far = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
+            if let Some(d) = rec.branch_dimming {
+                let c: Vec<[f32; 4]> = coarse.positions.iter().map(|p| dim_colour(g.brightness(d, p[2]))).collect();
+                far.insert_attribute(Mesh::ATTRIBUTE_COLOR, c);
+            }
+            far.insert_attribute(Mesh::ATTRIBUTE_POSITION, coarse.positions.clone());
+            far.insert_attribute(Mesh::ATTRIBUTE_NORMAL, coarse.normals.clone());
+            far.insert_attribute(Mesh::ATTRIBUTE_UV_0, coarse.uvs.clone());
+            far.insert_indices(bevy::mesh::Indices::U32(coarse.indices.clone()));
+            models.meshes.add(far)
+        });
         let mat = bark_materials.add(BarkMaterial {
             base: StandardMaterial {
                 base_color: if image.is_some() { Color::WHITE } else { Color::srgb(0.3, 0.25, 0.2) },
@@ -430,7 +477,7 @@ fn build(
             },
             extension: BarkWind { wind },
         });
-        parts.push(TreePart { mesh: models.meshes.add(mesh), material: PartMaterial::Bark(mat), aabb, leaf_orders: None });
+        parts.push(TreePart { mesh: models.meshes.add(mesh), material: PartMaterial::Bark(mat), aabb, leaf_orders: None, bark_far });
     }
 
     if !g.leaves.is_empty() {
@@ -541,7 +588,7 @@ fn build(
             },
             extension: LeafCards { wind: WindParams { crown, ..wind } },
         });
-        parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)) });
+        parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)), bark_far: None });
     }
     (!parts.is_empty()).then_some(TreeVisual { parts, scale })
 }
@@ -627,9 +674,14 @@ pub fn spawn(commands: &mut Commands, parent: Entity, v: &TreeVisual, rt: Mat4, 
     for p in &v.parts {
         let common = (Mesh3d(p.mesh.clone()), t, p.aabb, NoAutoAabb, extra.clone(), crate::shadow_rate::TreePart);
         match &p.material {
-            PartMaterial::Bark(m) => {
-                commands.entity(parent).with_child((common, MeshMaterial3d(m.clone())));
-            }
+            PartMaterial::Bark(m) => match &p.bark_far {
+                Some(far) => {
+                    commands.entity(parent).with_child((common, MeshMaterial3d(m.clone()), BarkLod { near: p.mesh.clone(), far: far.clone(), is_far: false }));
+                }
+                None => {
+                    commands.entity(parent).with_child((common, MeshMaterial3d(m.clone())));
+                }
+            },
             // Leaf cards cast shadows (onto the ground and other objects) but receive
             // none: in the shadow pass they face the light, in the main pass the camera,
             // so a tree's own cards blacken its lower half in hard, mismatched blocks
