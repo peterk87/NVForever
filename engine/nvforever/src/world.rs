@@ -524,7 +524,7 @@ pub fn stream(
     time: Res<Time>,
     (actor_world, sim, mut ahead, pace, budget): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
-    loading: Option<Res<nvf_play::loading::Loading>>,
+    (loading, gpu): (Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::gpu_ready::GpuReady>>),
     children: Query<&Children>,
 ) {
     // A handoff's new run loads nothing while the old run still holds its game.
@@ -571,7 +571,7 @@ pub fn stream(
     let wide_prefetch = wide_prefetch_enabled() && budget.as_deref().is_some_and(|b| b.wide_cache_ready());
     let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, pool_start, pool_travel, wide_prefetch };
     let radius = streamer.radius;
-    stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
+    stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, gpu.as_deref());
     if paced {
         pace.spent(frame_start.elapsed());
     }
@@ -617,6 +617,7 @@ fn stream_cells(
     grass: &mut crate::grass::GrassCtx,
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
+    gpu: Option<&crate::gpu_ready::GpuReady>,
 ) {
     let CellFrame { start: frame_start, deadline, budgeted, behind_screen, pool_start, pool_travel, wide_prefetch } = frame;
     streamer.centre = Some(centre);
@@ -649,7 +650,12 @@ fn stream_cells(
     }
     let rate = if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 };
     let mut gone = Vec::new();
-    for (c, f) in &mut streamer.fades {
+    let Streamer { fades, loaded, .. } = &mut *streamer;
+    for (c, f) in fades.iter_mut() {
+        // Held hidden until its meshes and materials are on the GPU (gpu_ready.rs).
+        if !f.leaving && f.level <= 0.0 && gpu.zip(loaded.get(c)).is_some_and(|(g, &e)| g.holds(e)) {
+            continue;
+        }
         f.level = (f.level + if f.leaving { -rate } else { rate }).clamp(0.0, 1.0);
         if f.leaving && f.level <= 0.0 {
             gone.push(*c);
@@ -833,7 +839,7 @@ pub fn stream_staged(
         None => {
             let [x, y, _] = p.link.arrival.0;
             let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, pool_start: false, pool_travel: false, wide_prefetch: false };
-            stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors);
+            stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, None);
         }
     }
     pace.spent(frame_start.elapsed());

@@ -310,6 +310,7 @@ mod terrain;
 mod terrain_surface;
 mod mesh_terrain_blend;
 mod terrain_lod;
+mod gpu_ready;
 mod terrain_parallax_ab;
 mod terrain_shadows;
 mod terrain_wireframe;
@@ -2688,6 +2689,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(Update, world::note_other_cameras.after(world::stream))
     // 4 x 4 near's redraws by distance (#2676): after streaming spawned this frame's cells.
     .add_plugins(terrain_lod::TerrainLodPlugin)
+    .add_plugins(gpu_ready::GpuReadyPlugin)
     // The landscape's height map around the camera for terrain shadows (#2671); built only
     // while the Terrain shadows row (or NVF_PLAY_DEBUG_SUN_HEIGHTFIELD) wants it (sun_heightfield.rs).
     .add_plugins(sun_heightfield::SunHeightfieldPlugin)
