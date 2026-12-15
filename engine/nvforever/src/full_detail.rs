@@ -582,7 +582,7 @@ pub fn stream(
     mut models: ModelCtx,
     mut terrain: TerrainMaterials,
     mut emittance: ResMut<EmittanceState>,
-    (sim, loading): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>),
+    (sim, loading, gpu): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::gpu_ready::GpuReady>>),
     children: Query<&Children>,
     mut trees: crate::tree::TreeCtx,
 ) {
@@ -629,7 +629,8 @@ pub fn stream(
     let loaded_at = |c: Grid| streamer.loaded.contains_key(&c).then(|| (streamer.cell_level(c), !streamer.fades.contains_key(&c)));
     let want = if outer > 0 { ring_cells(centre, loaded, outer) } else { Vec::new() };
     let rate = if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 };
-    for c in step_cells(&mut ring.cells, loaded_at, centre, loaded, outer, shrank, fading, rate, &want) {
+    let held = |e: Entity| gpu.as_deref().is_some_and(|g| g.holds(e));
+    for c in step_cells(&mut ring.cells, loaded_at, &held, centre, loaded, outer, shrank, fading, rate, &want) {
         if let Some(s) = ring.cells.remove(&c) {
             ring.retire(&mut commands, s.entity);
         }
@@ -742,7 +743,7 @@ pub fn stream(
 /// and the fades; the cells to drop. `loaded_at`: the loaded cell in a square, its level
 /// and whether it is at rest; `want`: the ring's cells now; `rate`: a frame's fade step.
 #[allow(clippy::too_many_arguments)]
-pub fn step_cells(cells: &mut HashMap<Grid, RingCellState>, loaded_at: impl Fn(Grid) -> Option<(f32, bool)>, centre: Grid, loaded: i32, outer: i32, shrank: bool, fading: bool, rate: f32, want: &[Grid]) -> Vec<Grid> {
+pub fn step_cells(cells: &mut HashMap<Grid, RingCellState>, loaded_at: impl Fn(Grid) -> Option<(f32, bool)>, held: &dyn Fn(Entity) -> bool, centre: Grid, loaded: i32, outer: i32, shrank: bool, fading: bool, rate: f32, want: &[Grid]) -> Vec<Grid> {
     let mut gone: Vec<Grid> = Vec::new();
     for (c, s) in cells.iter_mut() {
         let st = steps(*c, centre);
@@ -773,6 +774,10 @@ pub fn step_cells(cells: &mut HashMap<Grid, RingCellState>, loaded_at: impl Fn(G
     for (c, s) in cells.iter_mut() {
         // Held at rest under a loaded cell ([`hand_off`]).
         if s.under || gone.contains(c) {
+            continue;
+        }
+        // Held hidden until its meshes and materials are on the GPU (gpu_ready.rs).
+        if !s.leaving && s.level <= 0.0 && held(s.entity) {
             continue;
         }
         s.level = (s.level + if s.leaving { -rate } else { rate }).clamp(0.0, 1.0);
@@ -1306,7 +1311,7 @@ mod tests {
         let mut seen = Vec::new();
         for (i, (&(outer, shrank), &l)) in outers.iter().zip(loaded).enumerate() {
             let want = if outer > 0 { ring_cells(centre, 2, outer) } else { Vec::new() };
-            for c in step_cells(&mut cells, |c| if c == (3, 0) { l } else { None }, centre, 2, outer, shrank, true, 0.25, &want) {
+            for c in step_cells(&mut cells, |c| if c == (3, 0) { l } else { None }, &|_| false, centre, 2, outer, shrank, true, 0.25, &want) {
                 cells.remove(&c);
             }
             let n = coverage(cells.get(&(3, 0)), l.map(|(level, _)| level));
@@ -1344,7 +1349,7 @@ mod tests {
                 let mut cells = HashMap::from([(c, s)]);
                 let want = if to > 0 { ring_cells((0, 0), 2, to) } else { Vec::new() };
                 let shrank = to < from;
-                let gone = step_cells(&mut cells, |_| None, (0, 0), 2, to, shrank, true, 0.25, &want);
+                let gone = step_cells(&mut cells, |_| None, &|_| false, (0, 0), 2, to, shrank, true, 0.25, &want);
                 let leaves = to == 0 || st > to;
                 assert!(gone.is_empty(), "{from} -> {to}, step {st}: never dropped at once");
                 assert_eq!(cells[&c].leaving, leaves, "{from} -> {to}, step {st}");
