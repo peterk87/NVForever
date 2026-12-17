@@ -2251,7 +2251,7 @@ impl GameData {
             sigs: Default::default(),
             forms_by_type_cache: std::sync::RwLock::new(None),
             has_runtime_overlay: std::sync::atomic::AtomicBool::new(false),
-            runtime_actor_rev: std::sync::atomic::AtomicU64::new(0),
+            runtime_actor_rev: std::sync::atomic::AtomicU64::new(crate::zones::next_actor_lists_gen()),
             runtime_overlay: std::sync::RwLock::new(GameDataRuntimeOverlay::default()),
             ini_texts: Vec::new(),
             record_fields,
@@ -2988,6 +2988,12 @@ impl GameData {
         self.runtime_overlay_actor(id).or_else(|| self.actors.get(&id).cloned())
     }
 
+    // The same Game can receive a different GameData. Equal numbers of edits
+    // to different data sets must not share a cached template answer.
+    fn bump_runtime_actor_rev(&self) {
+        self.runtime_actor_rev.store(crate::zones::next_actor_lists_gen(), std::sync::atomic::Ordering::Release);
+    }
+
     pub(crate) fn runtime_actor_rev(&self) -> u64 {
         self.runtime_actor_rev.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -3017,7 +3023,7 @@ impl GameData {
             }
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
             if actor_changed {
-                self.runtime_actor_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.bump_runtime_actor_rev();
             }
         }
     }
@@ -3049,7 +3055,7 @@ impl GameData {
             ov.edid_of.remove(&id);
             ov.full_names.remove(&id);
             if ov.actors.remove(&id).is_some() {
-                self.runtime_actor_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.bump_runtime_actor_rev();
             }
             ov.template_base.remove(&id);
             ov.edids.retain(|_, v| *v != id);
@@ -3069,7 +3075,7 @@ impl GameData {
                 .or_default()
                 .push((token, actor_base, level, count));
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
-            self.runtime_actor_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.bump_runtime_actor_rev();
         }
     }
 
@@ -3083,7 +3089,7 @@ impl GameData {
                 changed |= entries.len() != before;
             }
             if changed {
-                self.runtime_actor_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
+                self.bump_runtime_actor_rev();
             }
             ov.leveled_actor_injections.retain(|_, v| !v.is_empty());
             let active = !ov.sigs.is_empty()
