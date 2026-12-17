@@ -787,7 +787,10 @@ impl ReadAhead {
 /// The placed actors and creatures of a cell's references `refs` that are not deleted and
 /// start enabled: (reference, base, creature).
 fn placed_actors<'a>(world: &WorldData, refs: impl Iterator<Item = &'a u32>) -> CellActors {
-    refs.filter_map(|&r| {
+    // [local perf r19] Actors are placed by ACHR and ACRE records alone, so the thousands of
+    // statics in a ring of cells are left out by their record's type, before any field is read.
+    refs.filter(|&&r| fnv_world::fields::winner(world.lo, r).is_some_and(|(_, rec)| matches!(&rec.header.sig, b"ACHR" | b"ACRE")))
+    .filter_map(|&r| {
         let p = world.index.placement(world.lo, world.schema, r).filter(|p| !p.deleted() && world.enabled(p, 0))?;
         let b = p.base.and_then(|b| base_object(world.lo, world.schema, b)).filter(|b| matches!(&b.sig, b"NPC_" | b"CREA"))?;
         Some((r, b.form_id, &b.sig == b"CREA"))
