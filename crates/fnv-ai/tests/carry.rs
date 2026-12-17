@@ -1293,6 +1293,23 @@ fn open_locked_in_place_door_allows_arrival_despite_script_refusal() {
 }
 
 #[test]
+fn path_open_ids_match_changed_order_after_live_changes() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let w = &mut s.game.world;
+    // Unsorted configured IDs and duplicates must survive. The open state
+    // can also be set directly, on references outside the lock list.
+    for (id, open) in [(R_TRAVEL, true), (M2, true), (M1, true), (M2, false), (M1, false), (M2, true)] {
+        w.get(FormId(id)).unwrap().open = open;
+        let mut got = vec![M2, M2, M1];
+        let mut expected = got.clone();
+        expected.extend(w.changed().filter(|(_, state)| state.open).map(|(r, _)| r.0));
+        w.append_open_ref_ids(&mut got);
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
 fn open_locked_in_place_doors_reach_actor_path_parameters() {
     // [design, #2716] Synthetic barrier across cell A, using a fixture reference:
     // exercise closed, script-opened, untouched default-open, and script-closed states.

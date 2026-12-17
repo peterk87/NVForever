@@ -3024,7 +3024,7 @@ impl Ai {
         params.open_doors.extend(self.locked_doors.iter().copied().filter(|&d| {
             game.world.peek(FormId(d)).is_none() && game.world.default_open(FormId(d))
         }));
-        params.open_doors.extend(game.world.changed().filter(|(_, s)| s.open).map(|(id, _)| id.0));
+        game.world.append_open_ref_ids(&mut params.open_doors);
         // A creature flagged "Can't Open Doors" [documented: GECK wiki
         // GetActorBaseFlagsHigh, Creature column] uses no teleport door [hypothesis: what
         // not opening doors means for a path; docs/spec-notes/packages.md §7.1].
