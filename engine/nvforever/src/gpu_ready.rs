@@ -277,11 +277,19 @@ fn report_exit(mut exit: MessageReader<AppExit>, ready: Res<GpuReady>) {
 fn report(shared: Res<GpuReady>, meshes: Res<RenderAssets<RenderMesh>>, allocator: Res<MeshAllocator>, materials: Res<ErasedRenderAssets<PreparedMaterial>>) {
     let mut g = shared.0.lock().expect("gpu ready");
     for w in g.cells.values_mut().filter(|w| !w.ready) {
-        let up = w.meshes.iter().filter(|id| meshes.get(**id).is_none()).count();
-        let slab = w.meshes.iter().filter(|id| meshes.get(**id).is_some() && allocator.mesh_slabs(id).is_none()).count();
+        // [local perf r19] One look at each mesh, under the lock the main thread waits for.
+        let mut slab = 0;
+        w.missing_ids.clear();
+        for id in &w.meshes {
+            if meshes.get(*id).is_none() {
+                w.missing_ids.push(*id);
+            } else if allocator.mesh_slabs(id).is_none() {
+                slab += 1;
+            }
+        }
+        let up = w.missing_ids.len();
         let mat = w.materials.iter().filter(|id| materials.get(**id).is_none()).count();
         w.missing = [up, slab, mat];
-        w.missing_ids = w.meshes.iter().filter(|id| meshes.get(**id).is_none()).copied().collect();
         w.ready = up + slab + mat == 0;
     }
 }
