@@ -1994,8 +1994,161 @@ struct UiVertex {
     pub point: [f32; 2],
 }
 
+// NVForever patch. Reuse the previous frame's geometry only at the same offsets. An unclipped
+// glyph always contributes four vertices and six indices. Its transform, atlas
+// dimensions and these ten floats determine every output bit. Keep comparing
+// the inputs even on frames with no extraction changes (the atlas may grow).
+#[derive(Default)]
+struct GlyphRun {
+    at: (usize, usize),
+    transform: [u32; 6],
+    extent: [u32; 2],
+    glyphs: Vec<[u32; 10]>,
+}
+
+impl GlyphRun {
+    fn keep(
+        &mut self,
+        at: (usize, usize),
+        transform: Affine2,
+        extent: Vec2,
+        glyphs: &[ExtractedGlyph],
+    ) -> bool {
+        let transform = transform.to_cols_array().map(f32::to_bits);
+        let extent = extent.to_array().map(f32::to_bits);
+        let data = glyphs.iter().map(|g| {
+            let [red, green, blue, alpha] = g.color.to_f32_array();
+            let [x, y] = g.translation.to_array();
+            let [x0, y0] = g.rect.min.to_array();
+            let [x1, y1] = g.rect.max.to_array();
+            [red, green, blue, alpha, x, y, x0, y0, x1, y1].map(f32::to_bits)
+        });
+        if self.at == at
+            && self.transform == transform
+            && self.extent == extent
+            && self.glyphs.len() == glyphs.len()
+            && self.glyphs.iter().copied().eq(data.clone())
+        {
+            return true;
+        }
+        self.at = at;
+        self.transform = transform;
+        self.extent = extent;
+        self.glyphs.clear();
+        self.glyphs.extend(data);
+        false
+    }
+}
+
+// The UI owns these two buffers exclusively. Keep old bytes intact until the
+// cursor reaches them. A reallocation always uploads the entire live prefix.
+struct UiStream<'a, T: Pod> {
+    buffer: &'a mut RawBufferVec<T>,
+    cursor: usize,
+    dirty: Range<usize>,
+}
+
+impl<'a, T: Pod> UiStream<'a, T> {
+    fn new(buffer: &'a mut RawBufferVec<T>) -> Self {
+        Self {
+            buffer,
+            cursor: 0,
+            dirty: Default::default(),
+        }
+    }
+
+    #[inline]
+    fn write(&mut self, slice: &[T]) {
+        let end = self.cursor + slice.len();
+        if let Some(old) = self.buffer.values().get(self.cursor..end)
+            && bytemuck::cast_slice::<_, u8>(old) == bytemuck::cast_slice::<_, u8>(slice)
+        {
+            self.cursor = end;
+        } else {
+            self.replace(slice);
+        }
+    }
+
+    // When we already know a run changed, replace the quad without comparing it.
+    #[inline]
+    fn replace(&mut self, slice: &[T]) {
+        let values = self.buffer.values_mut();
+        let end = self.cursor + slice.len();
+        if end <= values.len() {
+            values[self.cursor..end].copy_from_slice(slice);
+        } else {
+            values.truncate(self.cursor);
+            values.extend_from_slice(slice);
+        }
+        if self.dirty.is_empty() {
+            self.dirty.start = self.cursor;
+        }
+        self.cursor = end;
+        self.dirty.end = end;
+    }
+
+    fn finish(self, device: &RenderDevice, queue: &RenderQueue) {
+        debug_assert!(self.cursor <= self.buffer.len());
+        self.buffer.truncate(self.cursor);
+        if self.cursor > self.buffer.capacity() || self.buffer.buffer().is_none() {
+            self.buffer.write_buffer(device, queue);
+        } else if !self.dirty.is_empty() {
+            self.buffer
+                .write_buffer_range(queue, self.dirty)
+                .expect("live UI range");
+        }
+    }
+}
+
+// If no edge can cut the quad, Sutherland-Hodgman copies each point four
+// times unchanged. Use the same signed distances as edge_clip, including its
+// inclusive boundary, its treatment of infinite edges, and its NaN behavior.
+#[inline]
+fn inside_clip(clip: &CalculatedClip, points: [Vec2; 4]) -> bool {
+    let Some(rects) = clip.rects() else {
+        return false;
+    };
+    rects.iter().all(|region| {
+        let local = points.map(|p| region.world_to_clip_local.transform_point2(p));
+        [
+            (-region.rect.min.x, Vec2::X),
+            (region.rect.max.x, Vec2::NEG_X),
+            (region.rect.max.y, Vec2::NEG_Y),
+            (-region.rect.min.y, Vec2::Y),
+        ]
+        .into_iter()
+        .all(|(edge, normal)| {
+            !edge.is_finite() || local.iter().all(|p| 0.0 <= p.dot(normal) + edge)
+        })
+    })
+}
+
+// clip_polygon returns an ordered triangle fan. Most faces are still quads.
+// Keep byte-identical quads in place, including the clipped compass and UI art.
+#[inline]
+fn write_polygon<T: Copy>(
+    verts: &mut UiStream<UiVertex>,
+    elems: &mut UiStream<u32>,
+    polygon: &[T],
+    make_vertex: impl Fn(T) -> UiVertex,
+) {
+    let j = verts.cursor as u32;
+    if let [a, b, c, d] = polygon {
+        verts.write(&[*a, *b, *c, *d].map(make_vertex));
+        elems.write(&[j, j + 1, j + 2, j, j + 2, j + 3]);
+    } else if polygon.len() >= 3 {
+        for &vertex in polygon {
+            verts.write(&[make_vertex(vertex)]);
+        }
+        for i in 1..polygon.len() as u32 - 1 {
+            elems.write(&[j, j + i, j + i + 1]);
+        }
+    }
+}
+
 #[derive(Resource)]
 pub struct UiMeta {
+    runs: Vec<GlyphRun>,
     vertices: RawBufferVec<UiVertex>,
     indices: RawBufferVec<u32>,
     view_bind_group: Option<BindGroup>,
@@ -2004,6 +2157,7 @@ pub struct UiMeta {
 impl Default for UiMeta {
     fn default() -> Self {
         Self {
+            runs: Vec::new(),
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
             indices: RawBufferVec::new(BufferUsages::INDEX),
             view_bind_group: None,
@@ -2144,17 +2298,21 @@ pub fn prepare_uinodes(
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
         let mut batches: Vec<(Entity, UiBatch)> = Vec::with_capacity(*previous_len);
 
-        ui_meta.vertices.clear();
-        ui_meta.indices.clear();
         ui_meta.view_bind_group = Some(render_device.create_bind_group(
             "ui_view_bind_group",
             &pipeline_cache.get_bind_group_layout(&ui_pipeline.view_layout),
             &BindGroupEntries::single(view_binding),
         ));
 
-        // Buffer indexes
-        let mut vertices_index = 0;
-        let mut indices_index = 0;
+        let UiMeta {
+            vertices,
+            indices,
+            runs,
+            ..
+        } = &mut *ui_meta;
+        let mut verts = UiStream::new(vertices);
+        let mut elems = UiStream::new(indices);
+        let mut run = 0;
 
         for ui_phase in phases.values_mut() {
             let mut batch_item_index = 0;
@@ -2188,7 +2346,7 @@ pub fn prepare_uinodes(
                         batch_image_handle = Some(extracted_uinode.image);
 
                         let new_batch = UiBatch {
-                            range: vertices_index..vertices_index,
+                            range: elems.cursor as u32..elems.cursor as u32,
                             image: extracted_uinode.image,
                         };
                         batches.push((item.entity(), new_batch));
@@ -2301,22 +2459,14 @@ pub fn prepare_uinodes(
                             _ => {}
                         }
 
-                        let vertices = clip_polygon(
-                            extracted_uinode.clip.as_ref(),
-                            &[
-                                (positions[0], (uvs[0], points[0])),
-                                (positions[1], (uvs[1], points[1])),
-                                (positions[2], (uvs[2], points[2])),
-                                (positions[3], (uvs[3], points[3])),
-                            ],
-                            |a, b, t| (a.0.lerp(b.0, t), a.1.lerp(b.1, t)),
-                        );
-                        if vertices.is_empty() {
-                            continue;
-                        }
-
-                        for &(position, (uv, point)) in &vertices {
-                            ui_meta.vertices.push(UiVertex {
+                        let corners = [
+                            (positions[0], (uvs[0], points[0])),
+                            (positions[1], (uvs[1], points[1])),
+                            (positions[2], (uvs[2], points[2])),
+                            (positions[3], (uvs[3], points[3])),
+                        ];
+                        let make_vertex =
+                            |(position, (uv, point)): (Vec2, (Vec2, Vec2))| UiVertex {
                                 position: position.extend(0.).into(),
                                 uv: uv.into(),
                                 color,
@@ -2330,17 +2480,20 @@ pub fn prepare_uinodes(
                                 ],
                                 size: rect_size.into(),
                                 point: point.into(),
+                            };
+                        let clipped;
+                        let vertices = if let Some(clip) = &extracted_uinode.clip {
+                            clipped = clip_polygon(Some(clip), &corners, |a, b, t| {
+                                (a.0.lerp(b.0, t), a.1.lerp(b.1, t))
                             });
+                            clipped.as_slice()
+                        } else {
+                            &corners[..]
+                        };
+                        if vertices.is_empty() {
+                            continue;
                         }
-
-                        for i in 1..vertices.len() as u32 - 1 {
-                            ui_meta.indices.push(indices_index);
-                            ui_meta.indices.push(indices_index + i);
-                            ui_meta.indices.push(indices_index + i + 1);
-                        }
-
-                        vertices_index += 3 * (vertices.len() as u32 - 2);
-                        indices_index += vertices.len() as u32;
+                        write_polygon(&mut verts, &mut elems, vertices, make_vertex);
                     }
                     ExtractedUiItem::Glyphs { glyphs } => {
                         let image = gpu_images
@@ -2349,6 +2502,23 @@ pub fn prepare_uinodes(
 
                         let atlas_extent = image.size_2d().as_vec2();
 
+                        let mut glyphs = glyphs.as_slice();
+                        if extracted_uinode.clip.is_none() {
+                            if run == runs.len() {
+                                runs.push(GlyphRun::default());
+                            }
+                            if runs[run].keep(
+                                (verts.cursor, elems.cursor),
+                                extracted_uinode.transform,
+                                atlas_extent,
+                                glyphs,
+                            ) {
+                                verts.cursor += 4 * glyphs.len();
+                                elems.cursor += 6 * glyphs.len();
+                                glyphs = &[];
+                            }
+                            run += 1;
+                        }
                         for glyph in glyphs {
                             let color = glyph.color.to_f32_array();
                             let glyph_rect = glyph.rect;
@@ -2361,67 +2531,50 @@ pub fn prepare_uinodes(
                                     .transform_point2(glyph.translation + pos * glyph_rect.size())
                             });
 
-                            let vertices = clip_polygon(
-                                extracted_uinode.clip.as_ref(),
-                                &[
-                                    (
-                                        positions[0],
-                                        Vec2::new(glyph.rect.min.x, glyph.rect.min.y)
-                                            / atlas_extent,
-                                    ),
-                                    (
-                                        positions[1],
-                                        Vec2::new(glyph.rect.max.x, glyph.rect.min.y)
-                                            / atlas_extent,
-                                    ),
-                                    (
-                                        positions[2],
-                                        Vec2::new(glyph.rect.max.x, glyph.rect.max.y)
-                                            / atlas_extent,
-                                    ),
-                                    (
-                                        positions[3],
-                                        Vec2::new(glyph.rect.min.x, glyph.rect.max.y)
-                                            / atlas_extent,
-                                    ),
-                                ],
-                                Vec2::lerp,
-                            );
-                            if vertices.is_empty() {
+                            let min = glyph.rect.min / atlas_extent;
+                            let max = glyph.rect.max / atlas_extent;
+                            let corners = [
+                                (positions[0], min),
+                                (positions[1], Vec2::new(max.x, min.y)),
+                                (positions[2], max),
+                                (positions[3], Vec2::new(min.x, max.y)),
+                            ];
+                            let make_vertex = |(position, uv): (Vec2, Vec2)| UiVertex {
+                                position: position.extend(0.).into(),
+                                uv: uv.into(),
+                                color,
+                                flags: shader_flags::TEXTURED,
+                                radius: [[0.0; 4]; 2],
+                                border: [0.0; 4],
+                                size: rect_size.into(),
+                                point: [0.0; 2],
+                            };
+
+                            // With no clip the polygon is always this quad. Keep the
+                            // same fan order and avoid a SmallVec for each glyph.
+                            let Some(clip) = extracted_uinode.clip.as_ref() else {
+                                let j = verts.cursor as u32;
+                                verts.replace(&corners.map(make_vertex));
+                                elems.replace(&[j, j + 1, j + 2, j, j + 2, j + 3]);
+                                continue;
+                            };
+                            if inside_clip(clip, positions) {
+                                write_polygon(&mut verts, &mut elems, &corners, make_vertex);
                                 continue;
                             }
-
-                            for vertex in &vertices {
-                                ui_meta.vertices.push(UiVertex {
-                                    position: vertex.0.extend(0.).into(),
-                                    uv: vertex.1.into(),
-                                    color,
-                                    flags: shader_flags::TEXTURED,
-                                    radius: [[0.0; 4]; 2],
-                                    border: [0.0; 4],
-                                    size: rect_size.into(),
-                                    point: [0.0; 2],
-                                });
-                            }
-
-                            for i in 1..vertices.len() as u32 - 1 {
-                                ui_meta.indices.push(indices_index);
-                                ui_meta.indices.push(indices_index + i);
-                                ui_meta.indices.push(indices_index + i + 1);
-                            }
-
-                            vertices_index += 3 * (vertices.len() as u32 - 2);
-                            indices_index += vertices.len() as u32;
+                            let vertices = clip_polygon(Some(clip), &corners, Vec2::lerp);
+                            write_polygon(&mut verts, &mut elems, &vertices, make_vertex);
                         }
                     }
                 }
-                existing_batch.unwrap().1.range.end = vertices_index;
+                existing_batch.unwrap().1.range.end = elems.cursor as u32;
                 ui_phase.items[batch_item_index].batch_range_mut().end += 1;
             }
         }
 
-        ui_meta.vertices.write_buffer(&render_device, &render_queue);
-        ui_meta.indices.write_buffer(&render_device, &render_queue);
+        runs.truncate(run);
+        verts.finish(&render_device, &render_queue);
+        elems.finish(&render_device, &render_queue);
         *previous_len = batches.len();
         commands.try_insert_batch(batches);
     }
@@ -2437,4 +2590,108 @@ pub fn clear_batches(mut commands: Commands, batches_query: Query<Entity, With<U
     for entity in &batches_query {
         commands.entity(entity).remove::<UiBatch>();
     }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use super::*;
+
+    #[test]
+    fn identical_geometry_needs_identical_inputs_and_offsets() {
+        let mut run = GlyphRun::default();
+        let mut g = ExtractedGlyph {
+            color: LinearRgba::WHITE,
+            translation: Vec2::ZERO,
+            rect: Rect::from_corners(Vec2::ZERO, Vec2::ONE),
+        };
+        let mut check = |g: &ExtractedGlyph, offsets, transform, width| {
+            run.keep(
+                offsets,
+                transform,
+                Vec2::new(width, 128.0),
+                core::slice::from_ref(g),
+            )
+        };
+        let p = (4, 6);
+        let t = Affine2::IDENTITY;
+        assert!(!check(&g, p, t, 128.0));
+        assert!(check(&g, p, t, 128.0));
+        assert!(!check(&g, (5, 6), t, 128.0));
+        assert!(!check(&g, (5, 7), t, 128.0));
+        assert!(!check(&g, p, t, 128.0));
+        assert!(!check(&g, p, t, 256.0));
+        g.translation.y = -0.0;
+        assert!(!check(&g, p, t, 256.0));
+        g.rect.max.y += 1.0;
+        assert!(!check(&g, p, t, 256.0));
+        g.color.alpha = 0.0;
+        assert!(!check(&g, p, t, 256.0));
+        let rotated = Affine2::from_angle(0.42);
+        assert!(!check(&g, p, rotated, 256.0));
+        assert!(check(&g, p, rotated, 256.0));
+    }
+
+    #[test]
+    fn upload_span_includes_changed_ends_and_reused_middle() {
+        let mut data = RawBufferVec::<u32>::new(BufferUsages::INDEX);
+        data.values_mut().extend(0..16);
+        let mut out = UiStream::new(&mut data);
+        out.write(&[0, 1, 2]);
+        assert!(out.dirty.is_empty());
+        out.write(&[15, 14]);
+        assert_eq!(out.dirty, 3..5);
+        out.cursor += 6;
+        out.write(&[11, 12]);
+        out.replace(&[9, 10, 11, 12]);
+        assert_eq!(out.dirty, 3..17);
+        assert_eq!(out.buffer.values()[5..13], [5, 6, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(out.buffer.values()[13..], [9, 10, 11, 12]);
+    }
+
+    #[test]
+    fn clipped_polygons_share_the_unclipped_fan_order() {
+        let mut meta = UiMeta::default();
+        let mut verts = UiStream::new(&mut meta.vertices);
+        let mut elems = UiStream::new(&mut meta.indices);
+        let v = |_: u32| UiVertex::zeroed();
+        write_polygon(&mut verts, &mut elems, &[0, 1, 2], v);
+        write_polygon(&mut verts, &mut elems, &[0, 1, 2, 3], v);
+        write_polygon(&mut verts, &mut elems, &[], v);
+        write_polygon(&mut verts, &mut elems, &[0, 1, 2, 3, 4], v);
+        assert_eq!(verts.cursor, 12);
+        assert_eq!(elems.cursor, 18);
+        assert_eq!(
+            elems.buffer.values().as_slice(),
+            &[0, 1, 2, 3, 4, 5, 3, 5, 6, 7, 8, 9, 7, 9, 10, 7, 10, 11]
+        );
+    }
+
+    #[test]
+    fn fast_clip_accepts_only_quads_the_full_clipper_does_not_touch() {
+        use bevy_ui::{CalculatedClip, CalculatedClipRect};
+        let quad = [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y];
+        assert!(!inside_clip(&CalculatedClip::FullyClipped, quad));
+        let mut accepted = 0;
+        for i in 0..4096 {
+            let mut points = quad;
+            if i % 19 == 0 {
+                points[0].x = f32::NAN;
+            }
+            let region = |angle: f32, margin: f32| CalculatedClipRect {
+                rect: Rect { min: Vec2::splat(-margin), max: Vec2::splat(margin) },
+                world_to_clip_local: Affine2::from_angle(angle),
+            };
+            let outer = region(0.0, if i % 7 == 0 { f32::INFINITY } else { 1.0 });
+            let inner = region(i as f32 * 0.01, (i % 64) as f32 / 32.0);
+            let clip = CalculatedClip::Rects([outer, inner].into_iter().collect());
+            if inside_clip(&clip, points) {
+                let input = points.map(|p| (p, p));
+                let output = clip_polygon(Some(&clip), &input, Vec2::lerp);
+                assert_eq!(output.as_slice(), input.as_slice());
+                accepted += 1;
+            }
+        }
+        assert!((1000..2000).contains(&accepted));
+    }
+
 }

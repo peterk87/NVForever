@@ -2557,3 +2557,28 @@ physics crate. Carries two bounded zero-dt collision-query refresh fixes in
 `dt <= 0.0` return) and `src/dynamics/island_manager/manager.rs`
 (`commit_sleeping_chunks` after persistent sleep bootstrap). Full baseline SHA-256,
 rationale, and test notes are in `vendor/rapier3d/README.nvforever.md`.
+
+## bevy_ui_render 0.20.1 (MIT OR Apache-2.0, Bevy)
+
+The Sharp HUD and the performance overlay can draw many copies of the same letters
+for shadows and glow. Upstream expands these into fresh vertex and index arrays
+and uploads both entire arrays every frame.
+
+The NVForever patch in `src/lib.rs` retains the prior arrays. An unclipped run can
+stay in place only when both offsets, the transform, the atlas extent, and the
+color, position and rectangle of every glyph match bit for bit. A different image
+of the same size uses the new binding as usual. Clipped glyphs always check their
+current clip. For an entirely visible quad the original algorithm copies all
+corners in order, so those corners can go directly to the same triangle fan.
+Changed ranges are coalesced into one write per buffer. Newly allocated buffers
+get the full live prefix. Batches, order, bindings and shaders are unchanged.
+No cross-frame entity identity, change-tick or hash assumptions are needed.
+
+The stream tests cover run invalidation, dirty ranges, fan order and agreement
+with the full clipper. On upgrades, check this against the new `ExtractedGlyph`,
+`UiVertex`, clip tests and buffer ownership. Remove it if upstream retains UI
+geometry or replaces the CPU expansion path.
+
+Source archive SHA-256 for crates.io `bevy_ui_render` 0.20.1
+`f32b47795aa1e5c465246cbf43e010cd75127eeb5ec0c0d0faaf23e98879e1ef`.
+The manifest uses `readme = false` because the upstream readme is omitted.
