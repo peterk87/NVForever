@@ -287,9 +287,15 @@ impl Game<'_> {
     /// left 89,686 units away in another worldspace and never walked to her Lonesome Road
     /// marker (observed: quest pilot, TTW sweep)]. Returns how many alarms were given.
     pub fn teammates_assist(&mut self) -> usize {
-        let mates: Vec<FormId> = self
-            .teammates()
-            .into_iter()
+        let observers = self.assist_observers(|_, _| {});
+        self.teammates_assist_from(&observers)
+    }
+
+    pub(crate) fn teammates_assist_from(&mut self, observers: &[FormId]) -> usize {
+        let mates: Vec<FormId> = observers
+            .iter()
+            .copied()
+            .filter(|&t| self.is_teammate(t))
             .filter(|&t| {
                 // A guest's companion perceives its leader's stand-in (`crate::coop_companions`).
                 let leader = self.follow_target(t);
