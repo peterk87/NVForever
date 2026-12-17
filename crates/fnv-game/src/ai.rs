@@ -846,7 +846,13 @@ impl<'a> Game<'a> {
 
     /// [`Game::package_actors`] as a list in FormID order, each actor once: what the
     /// periodic scan walks ([`Game::tick_packages`]), four times a second.
-    pub(crate) fn package_actor_list(&self) -> Vec<FormId> {
+    fn package_actor_list(&self) -> Vec<FormId> {
+        self.package_actor_list_if(|_, _| true)
+    }
+
+    /// The same loaded actors, plus only those running packages that pass
+    /// `keep(reference, weapon_mods_rolled)`. Never filter the loaded group.
+    pub(crate) fn package_actor_list_if(&self, keep: impl Fn(FormId, bool) -> bool) -> Vec<FormId> {
         let placed = self.world.placed;
         let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
         let mut out: BTreeSet<FormId> = BTreeSet::new();
@@ -874,8 +880,10 @@ impl<'a> Game<'a> {
         // save, most of them no actor's); it answers only while it stands for every
         // write (`ExtraState::packaged_refs`), else the extras are read as before.
         match self.extra.packaged_refs().filter(|_| self.use_script_cache()) {
-            Some(packaged) => list.extend(packaged.iter().copied().filter(|r| is_actor(r))),
-            None => list.extend(self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r)),
+            Some(packaged) => list.extend(packaged.iter().filter_map(|(&r, &rolled)| (keep(r, rolled) && is_actor(&r)).then_some(r))),
+            None => list.extend(self.extra.iter().filter_map(|(&r, e)| {
+                (e.current_package.is_some() && keep(r, e.npc_weapon_mods_rolled) && is_actor(&r)).then_some(r)
+            })),
         }
         // Two runs in FormID order; an actor of a loaded cell that runs a package is in both.
         if loaded > 0 {
@@ -923,12 +931,18 @@ impl<'a> Game<'a> {
         for a in self.package_actor_list() {
             // The same three tests as before, the cheap ones first: a third of the list is
             // dead on a long game, and `present` walks the enable parents.
-            let (dead, ai_off) = self.extra.get(&a).map_or((false, false), |e| (e.dead, e.ai_off));
+            // Earlier actors can run package scripts. Read this actor's live
+            // flags at its turn, never from the eligibility snapshot above.
+            let (dead, ai_off, rolled, mut stored) = self.extra.get(&a).map_or((false, false, false, None), |e| {
+                (e.dead, e.ai_off, e.npc_weapon_mods_rolled, e.package_due)
+            });
             if dead || ai_off || self.toggles.actors_ai_off || !self.present(a) {
                 continue;
             }
-            self.outfit_package_actor(a);
-            let stored = self.extra.get(&a).and_then(|e| e.package_due);
+            if self.needs_package_outfit(a, rolled) {
+                self.outfit_package_actor(a);
+                stored = self.extra.get(&a).and_then(|e| e.package_due);
+            }
             // Seen before and its turn not come: nothing runs for it in this scan, and the
             // turn just read is the one to keep. Preserve the revision change, but
             // skip the map entry and the index work for a value we already have.

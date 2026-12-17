@@ -250,7 +250,8 @@ fn check_package_actors(g: &mut Game, at: &str) {
     let expected = package_actors_by_definition(g);
     assert_eq!(g.package_actors(), expected, "{at}: as the extras stand");
     g.extra.refresh_index();
-    let packaged: BTreeSet<FormId> = g.extra.iter().filter(|(_, e)| e.current_package.is_some()).map(|(r, _)| *r).collect();
+    let packaged: std::collections::BTreeMap<FormId, bool> = g.extra.iter()
+        .filter_map(|(&r, e)| e.current_package.map(|_| (r, e.npc_weapon_mods_rolled))).collect();
     assert_eq!(g.extra.packaged_refs(), Some(&packaged), "{at}: the index");
     assert_eq!(g.package_actors(), expected, "{at}: with the index up to date");
 }
@@ -451,5 +452,101 @@ fn load_outfits_preserve_package_scope_host_touches_and_mod_rolls() {
         g.tweaks.npc_weapon_mods = true;
         g.outfit_loaded_actors();
         assert!(g.extra[&A1].npc_weapon_mods_rolled);
+    }
+}
+
+#[test]
+fn package_outfit_filter_only_removes_proven_noops() {
+    use crate::data::{ActorDef, LeveledActorDef};
+
+    let (mut data, forms, mut refs) = placed_actors_game();
+    let (creature, leveled) = (FormId(0x9001), FormId(0x9002));
+    data.actors.insert(creature, ActorDef { sig: *b"CREA", template: Some(SCAN_NPC), template_base: true, ..Default::default() });
+    data.leveled_actors.insert(leveled, LeveledActorDef { entries: vec![(1, SCAN_NPC)], ..Default::default() });
+    let candidates = |g: &Game| g.package_actor_list_if(|r, rolled| g.needs_package_outfit(r, rolled));
+    for fast in [false, true] {
+        if fast {
+            refs.build_fast_index();
+        }
+        for cached in [true, false] {
+            let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+            g.script_cache_enabled = Some(cached);
+            g.tweaks.npc_weapon_mods = true;
+            g.loaded_cells.insert(SCAN_CELL_A);
+            let created = g.create_at(SCAN_NPC, Some(SCAN_CELL_A), [0.0; 3], [0.0; 3]).unwrap();
+            // A1 is loaded and also runs a package. B1's live base is a creature
+            // despite its ACHR placement, B2 already rolled, B3 resolves via a
+            // list. THING is no ACHR/ACRE even with an NPC base and a package.
+            for a in [A1, A2, B1, B2, B3, THING, created] {
+                g.world.get(a).unwrap().outfitted = true;
+                g.extra.entry(a).or_default().current_package = Some(SCAN_PACKAGE);
+            }
+            g.world.get(B1).unwrap().base = creature;
+            g.world.get(B3).unwrap().base = leveled;
+            g.world.get(THING).unwrap().base = SCAN_NPC;
+            for a in [A1, B2, created] {
+                g.extra.entry(a).or_default().npc_weapon_mods_rolled = true;
+            }
+            g.extra.entry(B2).or_default().dead = true;
+            let all = vec![A1, A2, B1, B2, B3, created];
+            assert_eq!(candidates(&g), [A1, A2, B3, created]);
+            g.extra.refresh_index();
+            assert_eq!(candidates(&g), [A1, A2, B3, created]);
+            g.world.set_tracking(true);
+            assert_eq!(candidates(&g), all);
+            g.world.set_tracking(false);
+            g.tweaks.npc_weapon_mods = false;
+            assert_eq!(candidates(&g), [A1, A2, created]);
+            g.tweaks.npc_weapon_mods = true;
+
+            // An inventory reset can clear only the roll marker. A bulk update
+            // can invalidate the index. Neither changes package membership.
+            g.clear_npc_weapon_mods_roll(B2);
+            assert_eq!(candidates(&g), [A1, A2, B2, B3, created]);
+            g.extra.refresh_index();
+            assert_eq!(candidates(&g), [A1, A2, B2, B3, created]);
+            g.outfit_loaded_actors();
+            assert!(!g.extra[&B1].npc_weapon_mods_rolled);
+            assert!(g.extra[&B2].npc_weapon_mods_rolled);
+            assert!(g.extra[&B3].npc_weapon_mods_rolled);
+            assert!(!g.extra[&THING].npc_weapon_mods_rolled);
+            g.extra.refresh_index();
+            g.world.get(B1).unwrap().base = SCAN_NPC;
+            assert_eq!(candidates(&g), [A1, A2, B1, created]);
+            g.extra.values_mut().for_each(|e| e.npc_weapon_mods_rolled = false);
+            assert_eq!(candidates(&g), all);
+            g.outfit_loaded_actors();
+            assert!(g.extra[&B1].npc_weapon_mods_rolled);
+            g.world.get(B2).unwrap().outfitted = false;
+            assert!(candidates(&g).contains(&B2));
+        }
+    }
+}
+
+#[test]
+fn waiting_package_keeps_its_turn_when_mod_eligibility_changes() {
+    use crate::data::ActorDef;
+    let (mut data, forms, refs) = placed_actors_game();
+    let creature = FormId(0x9001);
+    data.actors.insert(creature, ActorDef { sig: *b"CREA", ..Default::default() });
+    let cfg = GameConfig { package_interval: Some(10.0), ..Default::default() };
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    g.tweaks.npc_weapon_mods = true;
+    let s = g.world.get(B1).unwrap();
+    s.outfitted = true;
+    s.base = creature;
+    let e = g.extra.entry(B1).or_default();
+    e.current_package = Some(SCAN_PACKAGE);
+    e.package_due = Some(6.0);
+    g.time = 1.0;
+    for (base, rolled) in [(creature, false), (SCAN_NPC, true), (SCAN_NPC, true)] {
+        g.world.get(B1).unwrap().base = base;
+        g.package_scan_due = 0.0;
+        let rev = g.extra.rev();
+        g.tick_packages();
+        assert_ne!(g.extra.rev(), rev);
+        assert_eq!(g.extra[&B1].npc_weapon_mods_rolled, rolled);
+        assert_eq!(g.extra[&B1].package_due, Some(6.0));
+        assert_eq!(g.package_scan_due, 6.0);
     }
 }
