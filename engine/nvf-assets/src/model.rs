@@ -1546,7 +1546,7 @@ impl ModelCtx<'_> {
             return Some(self.take_in(key, f));
         }
         if !self.cache.fetching.contains_key(&key) {
-            self.fetch(key, path, true, Vec::new(), &mut None);
+            self.fetch(key, path, true, false, Vec::new(), &mut None);
         }
         None
     }
@@ -1556,8 +1556,13 @@ impl ModelCtx<'_> {
     /// prepares it (asked for here the first time). A dropped item's model read and its
     /// textures decoded on the main thread cost a 64 ms frame (round 10).
     pub fn model_swapped_ready(&mut self, path: &str, swaps: &[AltTexture]) -> Option<Option<Arc<PreparedModel>>> {
+        self.model_view_ready(path, false, swaps)
+    }
+
+    /// [`Self::model_swapped_ready`] for either view, as [`Self::model_swapped`] takes it.
+    pub fn model_view_ready(&mut self, path: &str, first_person: bool, swaps: &[AltTexture]) -> Option<Option<Arc<PreparedModel>>> {
         let path = fnv_vfs::normalize(path);
-        let key = model_key(&path, false, false, swaps);
+        let key = model_key(&path, false, first_person, swaps);
         if let Some(m) = self.cache.map.get(&key) {
             return Some(m.clone());
         }
@@ -1565,7 +1570,7 @@ impl ModelCtx<'_> {
             return Some(self.take_in(key, f));
         }
         if !self.cache.fetching.contains_key(&key) {
-            self.fetch(key, path, false, swaps.to_vec(), &mut None);
+            self.fetch(key, path, false, first_person, swaps.to_vec(), &mut None);
         }
         None
     }
@@ -1577,7 +1582,7 @@ impl ModelCtx<'_> {
         let key = model_key(&path, true, false, &[]);
         let c = &self.cache;
         if !(c.map.contains_key(&key) || c.fetched.contains_key(&key) || c.fetching.contains_key(&key)) {
-            self.fetch(key, path, true, Vec::new(), &mut None);
+            self.fetch(key, path, true, false, Vec::new(), &mut None);
         }
     }
 
@@ -1649,7 +1654,7 @@ impl ModelCtx<'_> {
             if self.cache.fetching.contains_key(&key) || self.cache.fetched.contains_key(&key) {
                 continue;
             }
-            self.fetch(key, path, false, swaps.to_vec(), &mut shared);
+            self.fetch(key, path, false, false, swaps.to_vec(), &mut shared);
         }
         ready
     }
@@ -1657,7 +1662,7 @@ impl ModelCtx<'_> {
     /// Prepare the model at `path` (normalised) on a worker thread under `key`, taken in
     /// by [`Self::take_fetched`]. `shared`: the texture list and handle providers, made
     /// on the first call and reused for the rest of a batch.
-    fn fetch(&mut self, key: String, path: String, keep_cpu: bool, swaps: Vec<AltTexture>, shared: &mut Option<(Arc<TextureSnapshot>, Providers)>) {
+    fn fetch(&mut self, key: String, path: String, keep_cpu: bool, first_person: bool, swaps: Vec<AltTexture>, shared: &mut Option<(Arc<TextureSnapshot>, Providers)>) {
         if shared.is_none() {
             let providers = Providers {
                 meshes: self.meshes.get_handle_provider(),
@@ -1671,7 +1676,7 @@ impl ModelCtx<'_> {
         let mut sink = self.deferred_with(cached, providers);
         // Bulk work: actor reads queued meanwhile go first (`read_pool::spawn_bulk`).
         let task = crate::read_pool::spawn_bulk(async move {
-            let m = prepare_into(&mut sink, &path, keep_cpu, false, &swaps);
+            let m = prepare_into(&mut sink, &path, keep_cpu, first_person, &swaps);
             (m, sink.out)
         });
         self.cache.fetching.insert(key, task);

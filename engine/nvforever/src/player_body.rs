@@ -340,6 +340,29 @@ fn own_body_back(pitch: f32) -> f32 {
 }
 
 #[cfg(test)]
+mod hotkey_model_tests {
+    use super::*;
+    use nvf_play::hotkeys::{Hotkeys, Slot};
+
+    /// A hotkey's weapon is asked for in both views with the slot's mods; an item that is
+    /// no weapon and an empty slot ask for nothing.
+    #[test]
+    fn a_hotkeys_weapon_is_read_ahead_for_both_views() {
+        let world = crate::outfits::tests::appearance_world();
+        let mut keys = Hotkeys::default();
+        keys.0[0] = Some(Slot::new(2, 0));
+        keys.0[3] = Some(Slot::new(1, 0));
+        let got = hotkey_models(&world.actors, &keys);
+        let w = &world.actors.weapons[&FormId(2)];
+        let want: Vec<(String, bool)> = [false, true].into_iter().map(|first| (fnv_actor::resolve::mesh_path(w.model_for(first, 0).unwrap()), first)).collect();
+        assert_eq!(got.iter().map(|(p, f, _)| (p.clone(), *f)).collect::<Vec<_>>(), want);
+        let modded = (0..8).find(|&m| w.modded_model(false, m).is_some()).unwrap();
+        keys.0[0] = Some(Slot::new(2, modded));
+        assert_eq!(hotkey_models(&world.actors, &keys)[0].0, fnv_actor::resolve::mesh_path("modded.nif"));
+    }
+}
+
+#[cfg(test)]
 mod own_body_back_tests {
     use super::*;
 
@@ -2466,6 +2489,7 @@ impl Plugin for PlayerBodyPlugin {
             .init_resource::<crate::script_sequences::PlayerSequences>()
             .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
+            .add_systems(Update, keep_hotkey_weapons.run_if(bevy::time::common_conditions::on_real_timer(std::time::Duration::from_secs(1))))
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
@@ -2742,6 +2766,36 @@ fn default_eye(skel: &PreparedSkeleton, head: usize) -> Vec3 {
     let bind = skel.bind_world[head];
     let world = bind.translation + Vec3A::new(0.0, 9.0, 7.0);
     bind.inverse().transform_point3(world.into())
+}
+
+/// The models the hotkeys' weapons are drawn with: path, whether the first-person one, and
+/// the weapon's alternate textures for the view, as [`ensure_body`] asks for them.
+fn hotkey_models<'a>(actors: &'a fnv_actor::ActorForms, hotkeys: &nvf_play::hotkeys::Hotkeys) -> Vec<(String, bool, &'a [fnv_world::alt_textures::AltTexture])> {
+    let mut out = Vec::new();
+    for slot in hotkeys.0.iter().flatten() {
+        let id = FormId(slot.item);
+        let Some(w) = actors.weapons.get(&id) else { continue };
+        for first in [false, true] {
+            let Some(model) = w.model_for(first, slot.mods) else { continue };
+            if !first_person::is_own_addon_model(actors, w, model) {
+                out.push((fnv_actor::resolve::mesh_path(model), first, actors.weapon_alt_textures(id, first, slot.mods)));
+            }
+        }
+    }
+    out
+}
+
+/// Once a second: the weapons on the hotkeys have their models prepared on worker threads
+/// and held, so drawing one does not read it in that frame [engineering choice: each first
+/// switch to a weapon took 7-37 ms of a frame; observed in play, 2026-12-16].
+fn keep_hotkey_weapons(
+    world: Option<Res<ActorWorld>>,
+    hotkeys: Option<Res<nvf_play::hotkeys::Hotkeys>>,
+    mut models: ModelCtx,
+    mut held: Local<Vec<Arc<nvf_assets::model::PreparedModel>>>,
+) {
+    let (Some(world), Some(hotkeys)) = (world, hotkeys) else { return };
+    *held = hotkey_models(&world.actors, &hotkeys).into_iter().filter_map(|(path, first, swaps)| models.model_view_ready(&path, first, swaps).flatten()).collect();
 }
 
 #[allow(clippy::too_many_arguments)]
