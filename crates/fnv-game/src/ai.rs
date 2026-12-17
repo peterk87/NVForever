@@ -840,6 +840,13 @@ impl<'a> Game<'a> {
     /// actors it has started; observed: actors in unloaded interiors changed package at
     /// their schedule, together, ai-observer.md §7].
     pub(crate) fn package_actors(&self) -> BTreeSet<FormId> {
+        // From a sorted list the set is built in one pass, not by an insert per actor.
+        self.package_actor_list().into_iter().collect()
+    }
+
+    /// [`Game::package_actors`] as a list in FormID order, each actor once: what the
+    /// periodic scan walks ([`Game::tick_packages`]), four times a second.
+    fn package_actor_list(&self) -> Vec<FormId> {
         let placed = self.world.placed;
         let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
         let mut out: BTreeSet<FormId> = BTreeSet::new();
@@ -860,8 +867,22 @@ impl<'a> Game<'a> {
         // Actors scripts created (PlaceAtMe) choose packages as placed ones do.
         out.extend(self.created_actors());
         out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
-        out.extend(self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r));
-        out
+        let mut list: Vec<FormId> = out.into_iter().collect();
+        let loaded = list.len();
+        // The actors that run a package, in FormID order either way. The extras' index
+        // lists them without a walk over every reference's extras (thousands on a long
+        // save, most of them no actor's); it answers only while it stands for every
+        // write (`ExtraState::packaged_refs`), else the extras are read as before.
+        match self.extra.packaged_refs().filter(|_| self.use_script_cache()) {
+            Some(packaged) => list.extend(packaged.iter().copied().filter(|r| is_actor(r))),
+            None => list.extend(self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r)),
+        }
+        // Two runs in FormID order; an actor of a loaded cell that runs a package is in both.
+        if loaded > 0 {
+            list.sort_unstable();
+            list.dedup();
+        }
+        list
     }
 
     /// Every actor the periodic choice covers chooses now, as at its turn
@@ -895,7 +916,11 @@ impl<'a> Game<'a> {
         }
         let now = self.time;
         let mut next = now + interval;
-        for a in self.package_actors() {
+        // So that the index lists the actors that run a package (`Game::package_actor_list`).
+        if self.use_script_cache() {
+            self.extra.refresh_index();
+        }
+        for a in self.package_actor_list() {
             if !self.present(a) || self.extra.get(&a).is_some_and(|e| e.dead) || self.ai_off(a) {
                 continue;
             }
@@ -903,7 +928,16 @@ impl<'a> Game<'a> {
             // there (`Game::outfit_loaded_actors`).
             let _ = self.world.outfit(a);
             self.maybe_apply_npc_weapon_mods(a);
-            let due = match self.extra.get(&a).and_then(|e| e.package_due) {
+            let stored = self.extra.get(&a).and_then(|e| e.package_due);
+            // Seen before and its turn not come: nothing runs for it in this scan, and the
+            // turn just read is the one to keep. Preserve the revision change, but
+            // skip the map entry and the index work for a value we already have.
+            if let Some(d) = stored.filter(|d| now < *d) {
+                self.extra.touch_waiting_package();
+                next = next.min(d);
+                continue;
+            }
+            let due = match stored {
                 Some(d) => d,
                 None => {
                     // First sight: choose now, then keep to the actor's phase.

@@ -1646,7 +1646,8 @@ impl SaidLines {
 /// (`end_timed_packages`, `tick_knockouts`, `tick_concussions`, `companions_sneak`,
 /// `destruction_tick`, `burning_explosives`, `marked_for_delete_refs`) stay `O(matching)`
 /// instead of full-scanning thousands of `RefExtra` entries every frame on long
-/// playthrough saves [design]. Never serialized.
+/// playthrough saves [design]. `packaged` does the same for the periodic package scan
+/// (`Game::package_actors`). Never serialized.
 #[derive(Default)]
 pub(crate) struct ExtraIndex {
     pub(crate) initialized: bool,
@@ -1657,6 +1658,8 @@ pub(crate) struct ExtraIndex {
     pub(crate) teammates: BTreeSet<FormId>,
     pub(crate) marked_for_delete: BTreeSet<FormId>,
     pub(crate) burning: BTreeSet<FormId>,
+    /// The references with a current package (`RefExtra::current_package`).
+    pub(crate) packaged: BTreeSet<FormId>,
 }
 
 /// Runtime reference state. The map can be read directly, but every mutable
@@ -1712,6 +1715,14 @@ impl ExtraState {
         self.rev
     }
 
+    /// A waiting actor's package turn used to be written back unchanged. Preserve
+    /// that revision bump (e.g. for perk conditions outside EffectsSyncKey) without
+    /// queuing an unchanged record for the next index refresh.
+    #[inline]
+    pub(crate) fn touch_waiting_package(&mut self) {
+        self.rev = next_extra_rev();
+    }
+
     fn mark_dirty(&mut self, r: FormId) {
         self.rev = next_extra_rev();
         if self.index.initialized {
@@ -1756,6 +1767,14 @@ impl ExtraState {
         &self.dirty
     }
 
+    /// The references with a current package, in FormID order, when the index stands for
+    /// every write so far: built, and nothing written since the last
+    /// [`ExtraState::refresh_index`]. `None` otherwise; the caller then reads the map
+    /// itself, as a `&self` query cannot bring the index up to date.
+    pub(crate) fn packaged_refs(&self) -> Option<&BTreeSet<FormId>> {
+        (self.index.initialized && self.dirty.is_empty()).then_some(&self.index.packaged)
+    }
+
     pub(crate) fn refresh_index(&mut self) {
         if !self.index.initialized {
             self.index = ExtraIndex { initialized: true, ..ExtraIndex::default() };
@@ -1789,6 +1808,7 @@ impl ExtraIndex {
         set(&mut self.teammates, r, r != FormId::PLAYER_REF && e.is_some_and(|e| e.teammate));
         set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
         set(&mut self.burning, r, e.is_some_and(|e| e.burning.is_some()));
+        set(&mut self.packaged, r, e.is_some_and(|e| e.current_package.is_some()));
     }
 }
 
