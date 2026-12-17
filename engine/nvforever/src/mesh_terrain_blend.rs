@@ -447,58 +447,54 @@ impl SourceStamp {
         // This stamp is local to the live conversion and never persisted.
         let mut h = FixedHasher.build_hasher();
         let norm_f32 = |v: f32| if v == 0.0 { 0u32 } else if v.is_nan() { f32::NAN.to_bits() } else { v.to_bits() };
-        let hash_f32 = |h: &mut DefaultHasher, v: f32| norm_f32(v).hash(h);
-        let hash_vec2 = |h: &mut DefaultHasher, v: Vec2| { hash_f32(h, v.x); hash_f32(h, v.y); };
-        let hash_vec4 = |h: &mut DefaultHasher, v: Vec4| {
-            hash_f32(h, v.x); hash_f32(h, v.y); hash_f32(h, v.z); hash_f32(h, v.w);
-        };
-        let hash_rgba = |h: &mut DefaultHasher, c: LinearRgba| {
-            hash_f32(h, c.red); hash_f32(h, c.green); hash_f32(h, c.blue); hash_f32(h, c.alpha);
-        };
-        let hash_tex = |h: &mut DefaultHasher, t: &Option<Handle<Image>>| t.as_ref().map(Handle::id).hash(h);
-
+        let rgba = |c: LinearRgba| [c.red, c.green, c.blue, c.alpha];
         let b = &m.base;
-        hash_rgba(&mut h, LinearRgba::from(b.base_color));
-        hash_rgba(&mut h, b.emissive);
-        hash_f32(&mut h, b.emissive_exposure_weight);
-        hash_f32(&mut h, b.perceptual_roughness);
-        hash_f32(&mut h, b.metallic);
-        hash_f32(&mut h, b.reflectance);
-        hash_rgba(&mut h, LinearRgba::from(b.specular_tint));
-        hash_f32(&mut h, b.diffuse_transmission);
-        hash_f32(&mut h, b.specular_transmission);
-        hash_f32(&mut h, b.thickness);
-        hash_f32(&mut h, b.ior);
-        hash_f32(&mut h, b.attenuation_distance);
-        hash_rgba(&mut h, LinearRgba::from(b.attenuation_color));
-        hash_f32(&mut h, b.clearcoat);
-        hash_f32(&mut h, b.clearcoat_perceptual_roughness);
-        hash_f32(&mut h, b.anisotropy_strength);
-        hash_f32(&mut h, b.anisotropy_rotation);
-        b.double_sided.hash(&mut h);
+        let e = &m.extension;
+        let uv = b.uv_transform;
+        // Hash the normalized words as one slice. This preserves signed-zero
+        // and NaN equivalence and lets the hasher process independent lanes.
+        let words = [
+            rgba(LinearRgba::from(b.base_color)),
+            rgba(b.emissive),
+            [b.emissive_exposure_weight, b.perceptual_roughness, b.metallic, b.reflectance],
+            rgba(LinearRgba::from(b.specular_tint)),
+            [b.diffuse_transmission, b.specular_transmission, b.thickness, b.ior],
+            rgba(LinearRgba::from(b.attenuation_color)),
+            [b.clearcoat, b.clearcoat_perceptual_roughness, b.anisotropy_strength, b.anisotropy_rotation],
+            [b.attenuation_distance, b.depth_bias, b.parallax_depth_scale, b.max_parallax_layer_count],
+            [uv.matrix2.x_axis.x, uv.matrix2.x_axis.y, uv.matrix2.y_axis.x, uv.matrix2.y_axis.y],
+            [uv.translation.x, uv.translation.y, e.terrain_repeat, e.metal_gain],
+            e.falloff.to_array(),
+            [e.alpha_cut, e.add_whole, e.refraction, e.fire_period],
+            e.emissive_rule.to_array(),
+            e.pipboy_a.to_array(),
+            e.pipboy_b.to_array(),
+            e.holes.to_array(),
+            e.holes_edge.to_array(),
+            e.soft.to_array(),
+        ].map(|row| row.map(norm_f32));
+        words.as_flattened().hash(&mut h);
+        [
+            b.double_sided, b.unlit, b.fog_enabled, b.flip_normal_map_y,
+            e.refract, e.decal, e.hard_edges, e.shade_light, e.depth_write, e.first_person, e.add_linear,
+            e.pipboy_screen, e.anti_tiling, e.skin, e.foliage,
+        ].map(u8::from).hash(&mut h);
         b.cull_mode.hash(&mut h);
-        b.unlit.hash(&mut h);
-        b.fog_enabled.hash(&mut h);
-        b.flip_normal_map_y.hash(&mut h);
+        e.blended_cutout.map(norm_f32).hash(&mut h);
         match b.alpha_mode {
             AlphaMode::Opaque => 0u8.hash(&mut h),
-            AlphaMode::Mask(c) => { 1u8.hash(&mut h); hash_f32(&mut h, c); }
+            AlphaMode::Mask(c) => { 1u8.hash(&mut h); norm_f32(c).hash(&mut h); }
             AlphaMode::Blend => 2u8.hash(&mut h),
             AlphaMode::Premultiplied => 3u8.hash(&mut h),
             AlphaMode::AlphaToCoverage => 4u8.hash(&mut h),
             AlphaMode::Add => 5u8.hash(&mut h),
             AlphaMode::Multiply => 6u8.hash(&mut h),
         }
-        hash_f32(&mut h, b.depth_bias);
-        hash_f32(&mut h, b.parallax_depth_scale);
-        hash_f32(&mut h, b.max_parallax_layer_count);
         match b.parallax_mapping_method {
             bevy::pbr::ParallaxMappingMethod::Occlusion => 0u8.hash(&mut h),
             bevy::pbr::ParallaxMappingMethod::Relief { max_steps } => { 1u8.hash(&mut h); max_steps.hash(&mut h); }
         }
-        hash_vec2(&mut h, b.uv_transform.matrix2.x_axis);
-        hash_vec2(&mut h, b.uv_transform.matrix2.y_axis);
-        hash_vec2(&mut h, b.uv_transform.translation);
+        let hash_tex = |h: &mut DefaultHasher, t: &Option<Handle<Image>>| t.as_ref().map(Handle::id).hash(h);
         hash_tex(&mut h, &b.base_color_texture);
         hash_tex(&mut h, &b.emissive_texture);
         hash_tex(&mut h, &b.metallic_roughness_texture);
@@ -507,33 +503,6 @@ impl SourceStamp {
         hash_tex(&mut h, &b.specular_texture);
         hash_tex(&mut h, &b.specular_tint_texture);
         hash_tex(&mut h, &b.depth_map);
-
-        let e = &m.extension;
-        hash_vec4(&mut h, e.falloff);
-        hash_f32(&mut h, e.alpha_cut);
-        hash_f32(&mut h, e.add_whole);
-        hash_f32(&mut h, e.refraction);
-        hash_f32(&mut h, e.fire_period);
-        hash_vec4(&mut h, e.emissive_rule);
-        e.refract.hash(&mut h);
-        e.decal.hash(&mut h);
-        e.hard_edges.hash(&mut h);
-        e.shade_light.hash(&mut h);
-        e.depth_write.hash(&mut h);
-        e.first_person.hash(&mut h);
-        e.add_linear.hash(&mut h);
-        e.pipboy_screen.hash(&mut h);
-        hash_vec4(&mut h, e.pipboy_a);
-        hash_vec4(&mut h, e.pipboy_b);
-        hash_f32(&mut h, e.terrain_repeat);
-        e.anti_tiling.hash(&mut h);
-        hash_f32(&mut h, e.metal_gain);
-        e.blended_cutout.map(norm_f32).hash(&mut h);
-        hash_vec4(&mut h, e.holes);
-        hash_vec4(&mut h, e.holes_edge);
-        hash_vec4(&mut h, e.soft);
-        e.skin.hash(&mut h);
-        e.foliage.hash(&mut h);
         Self(h.finish())
     }
 }
