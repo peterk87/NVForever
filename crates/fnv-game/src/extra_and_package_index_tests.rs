@@ -323,6 +323,35 @@ fn package_scan_trace(fixture: &(GameData, FormStore, RefTable), cached: bool) -
 }
 
 #[test]
+fn companions_cross_before_nearby_followers_in_each_groups_form_order() {
+    use crate::package::{PackageDef, PackageType, Target, TargetKind};
+    let (mut data, forms, refs) = placed_actors_game();
+    let (follow, accompany, wait) = (FormId(0x8003), FormId(0x8004), FormId(0x8005));
+    for (id, ty) in [(follow, PackageType::Follow), (accompany, PackageType::Accompany), (wait, PackageType::Guard)] {
+        let target = Some(Target { kind: TargetKind::Reference(Some(FormId::PLAYER_REF)), count_distance: 0 });
+        data.package_defs.insert(id, PackageDef { ty, target, ..Default::default() });
+    }
+    for cached in [true, false] {
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        g.script_cache_enabled = Some(cached);
+        g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(SCAN_CELL_B);
+        // In the original cell, distance does not matter. B3 is in another
+        // interior. An arbitrary ref with a package is a candidate too.
+        g.world.get(A1).unwrap().pos = [5000.0, 0.0, 0.0];
+        for (r, p) in [(A1, follow), (A2, accompany), (THING, follow), (B1, SCAN_PACKAGE), (B2, wait), (B3, follow)] {
+            g.extra.entry(r).or_default().current_package = Some(p);
+        }
+        g.extra.refresh_index();
+        for r in [B1, B2] {
+            g.extra.entry(r).or_default().teammate = true;
+        }
+        let who = g.bring_teammates(Some((Some(SCAN_CELL_A), [0.0; 3])));
+        assert_eq!(who, vec![B1, A1, A2, THING]);
+        assert!(who.iter().all(|&a| g.world.peek(a).unwrap().cell == Some(SCAN_CELL_B)));
+    }
+}
+
+#[test]
 fn the_periodic_scan_is_the_same_with_and_without_the_package_index() {
     let fixture = placed_actors_game();
     let cached = package_scan_trace(&fixture, true);
