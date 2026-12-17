@@ -1,8 +1,10 @@
+use crate::common::{group, record, sub, tes4, top, z};
 use crate::data::GameData;
 use crate::game::{Game, GameConfig};
-use fnv_esm::{LoadOrder, Schema};
+use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
+use std::collections::BTreeSet;
 
 fn empty_game() -> (GameData, FormStore, RefTable) {
     let plugins: &[fnv_esm::Plugin] = &[];
@@ -112,4 +114,227 @@ fn newly_eligible_actors_choose_at_the_next_periodic_scan_in_form_id_order() {
     g.time = 11.0;
     g.tick_packages();
     assert_eq!(chosen(&g), actors);
+}
+
+/// The turn `Game::tick_packages` gives an actor first seen at `now` (its phase of the interval).
+fn first_turn(a: FormId, now: f64, interval: f64) -> f64 {
+    now + interval * ((a.0.wrapping_mul(2_654_435_761) >> 22) as f64 / 1024.0)
+}
+
+#[test]
+fn a_scan_stores_a_turn_only_for_the_actors_that_chose() {
+    use crate::{data::ActorDef, package::PackageDef};
+
+    let (mut data, mut forms, refs) = empty_game();
+    let cell = FormId(0x8001);
+    let package = FormId(0x8002);
+    let base = FormId(0x8003);
+    data.package_defs.insert(package, PackageDef::default());
+    data.actors.insert(base, ActorDef { packages: vec![package], ..Default::default() });
+    data.sigs.insert(base, *b"NPC_");
+    forms.sigs.insert(base, *b"NPC_");
+    let cfg = GameConfig { package_interval: Some(10.0), ..Default::default() };
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    g.loaded_cells.insert(cell);
+    let actors = std::array::from_fn::<_, 4, _>(|_| g.create_at(base, Some(cell), [0.0; 3], [0.0; 3]).unwrap());
+    let turns = |g: &Game| actors.map(|a| g.extra.get(&a).and_then(|e| e.package_due));
+
+    // First sight: each chooses and gets its turn.
+    g.time = 1.0;
+    g.tick_packages();
+    let first = actors.map(|a| first_turn(a, 1.0, 10.0));
+    assert_eq!(turns(&g), first.map(Some));
+    assert!(first.iter().all(|t| *t > 1.5), "the test's actors all wait past the next scan: {first:?}");
+    let earliest = first.iter().copied().fold(f64::INFINITY, f64::min);
+    assert_eq!(g.package_scan_due, earliest);
+
+    // A scan in which nobody's turn has come (the loaded cells changed, `Game::set_loaded`):
+    // the turns stand and nothing is queued for the index. Queries keyed on
+    // `extra.rev` must still see the change, as before.
+    g.extra.refresh_index();
+    let rev = g.extra.rev();
+    let events = g.events.len();
+    g.package_scan_due = 0.0;
+    g.time = 1.25;
+    g.tick_packages();
+    assert_ne!(g.extra.rev(), rev);
+    let rev = g.extra.rev();
+    assert!(g.extra.dirty_refs().is_empty());
+    assert_eq!(turns(&g), first.map(Some));
+    assert_eq!(g.events.len(), events);
+    assert_eq!(g.package_scan_due, earliest);
+
+    // The earliest actor's turn: it alone chooses, and its next turn is stored.
+    g.time = earliest;
+    g.tick_packages();
+    assert_ne!(g.extra.rev(), rev);
+    let after = first.map(|t| if t == earliest { t + 10.0 } else { t });
+    assert_eq!(turns(&g), after.map(Some));
+    // Only the one that chose is queued for the index.
+    for (a, t) in actors.into_iter().zip(first) {
+        assert_eq!(g.extra.dirty_refs().contains(&a), t == earliest, "{a}");
+    }
+    let next = after.iter().copied().fold(f64::INFINITY, f64::min);
+    assert_eq!(g.package_scan_due, next.max(earliest + 0.25));
+
+    // A turn missed by more than an interval keeps the actor's phase, as before.
+    g.time = earliest + 25.0;
+    g.tick_packages();
+    let late = after.map(|t| t + 10.0 * ((earliest + 25.0 - t) / 10.0).floor().max(0.0) + 10.0);
+    assert_eq!(turns(&g), late.map(Some));
+}
+
+const SCAN_NPC: FormId = FormId(0x406);
+const SCAN_ACTI: FormId = FormId(0x400);
+const SCAN_CELL_A: FormId = FormId(0x200);
+const SCAN_CELL_B: FormId = FormId(0x201);
+const A1: FormId = FormId(0x501);
+const A2: FormId = FormId(0x502);
+const THING: FormId = FormId(0x503);
+const B1: FormId = FormId(0x511);
+const B2: FormId = FormId(0x512);
+const B3: FormId = FormId(0x513);
+const SCAN_PACKAGE: FormId = FormId(0x8002);
+
+/// Two interior cells of placed actors (`A*`, `B*`) and a thing that is no actor.
+fn placed_actors_game() -> (GameData, FormStore, RefTable) {
+    use crate::{data::ActorDef, package::PackageDef};
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let path = root.join("script/functions.json");
+    let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let placed = |sig: &[u8; 4], id: FormId, base: FormId| {
+        let data: Vec<u8> = [0.0f32; 6].iter().flat_map(|v| v.to_le_bytes()).collect();
+        record(sig, 0, id.0, &[sub(b"NAME", base.0.to_le_bytes().to_vec()), sub(b"DATA", data)])
+    };
+    let cell = |id: FormId, edid: &str, refs: &[u8]| {
+        [record(b"CELL", 0, id.0, &[sub(b"EDID", z(edid)), sub(b"DATA", vec![1])]), group(id.0.to_le_bytes(), 6, &group(id.0.to_le_bytes(), 8, refs))].concat()
+    };
+    let cell_a = cell(SCAN_CELL_A, "ScanCellA", &[placed(b"ACHR", A1, SCAN_NPC), placed(b"ACHR", A2, SCAN_NPC), placed(b"REFR", THING, SCAN_ACTI)].concat());
+    let cell_b = cell(SCAN_CELL_B, "ScanCellB", &[placed(b"ACHR", B1, SCAN_NPC), placed(b"ACHR", B2, SCAN_NPC), placed(b"ACHR", B3, SCAN_NPC)].concat());
+    let npcs = [
+        record(b"NPC_", 0, FormId::PLAYER_BASE.0, &[sub(b"EDID", z("Player"))]),
+        record(b"NPC_", 0, SCAN_NPC.0, &[sub(b"EDID", z("ScanNpc")), sub(b"ACBS", vec![0; 24])]),
+    ]
+    .concat();
+    let bytes = [
+        tes4(),
+        top(b"ACTI", &record(b"ACTI", 0, SCAN_ACTI.0, &[sub(b"EDID", z("ScanActi"))])),
+        top(b"NPC_", &npcs),
+        top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell_a, cell_b].concat()))),
+    ]
+    .concat();
+    let plugins = vec![Plugin::parse(&bytes, "test.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let mut data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+    data.package_defs.insert(SCAN_PACKAGE, PackageDef::default());
+    data.actors.entry(SCAN_NPC).or_insert_with(ActorDef::default).packages = vec![SCAN_PACKAGE];
+    (data, forms, refs)
+}
+
+/// `Game::package_actors` by its definition, read from the world and the extras alone:
+/// the actors in loaded cells and those with a current package.
+fn package_actors_by_definition(g: &Game) -> BTreeSet<FormId> {
+    [A1, A2, B1, B2, B3]
+        .into_iter()
+        .filter(|a| g.cell_of(*a).is_some_and(|c| g.loaded_cells.contains(&c)) || g.extra.get(a).is_some_and(|e| e.current_package.is_some()))
+        .collect()
+}
+
+/// The set is right whether the index is behind the extras (the extras are read) or up to
+/// date (the index answers), and the index lists exactly the references with a package.
+fn check_package_actors(g: &mut Game, at: &str) {
+    let expected = package_actors_by_definition(g);
+    assert_eq!(g.package_actors(), expected, "{at}: as the extras stand");
+    g.extra.refresh_index();
+    let packaged: BTreeSet<FormId> = g.extra.iter().filter(|(_, e)| e.current_package.is_some()).map(|(r, _)| *r).collect();
+    assert_eq!(g.extra.packaged_refs(), Some(&packaged), "{at}: the index");
+    assert_eq!(g.package_actors(), expected, "{at}: with the index up to date");
+}
+
+/// A quarter-second walk through 15 s of periodic scans with the set of package actors
+/// changing under it; every scan's choices, turns and next scan, as text.
+fn package_scan_trace(fixture: &(GameData, FormStore, RefTable), cached: bool) -> Vec<String> {
+    use crate::trace::EventKind;
+
+    let cfg = GameConfig { package_interval: Some(10.0), ..Default::default() };
+    let mut g = Game::new(&fixture.0, World::new(&fixture.1, &fixture.2, SimConfig::default()), cfg);
+    g.script_cache_enabled = Some(cached);
+    g.loaded_cells.insert(SCAN_CELL_A);
+    // Out of the loaded cells: B1 runs a package, B2 too but is dead, B3 has extras and no
+    // package. THING has a package and is no actor.
+    g.extra.entry(B1).or_default().current_package = Some(SCAN_PACKAGE);
+    g.extra.entry(B2).or_default().current_package = Some(SCAN_PACKAGE);
+    g.extra.entry(B2).or_default().dead = true;
+    g.extra.entry(B3).or_default().teammate = true;
+    g.extra.entry(THING).or_default().current_package = Some(SCAN_PACKAGE);
+    check_package_actors(&mut g, "start");
+    assert_eq!(g.package_actors(), BTreeSet::from([A1, A2, B1, B2]));
+
+    let mut trace = Vec::new();
+    let mut events = 0;
+    g.time = 1.0;
+    for step in 0..=60 {
+        match step {
+            // A script's EvaluatePackage on an actor out of the loaded cells: it joins.
+            5 => {
+                g.evaluate_package(B3);
+            }
+            // B1 lets its package go: it leaves.
+            12 => g.set_package(B1, None),
+            // B2's extras go altogether.
+            20 => {
+                g.extra.remove(&B2);
+            }
+            // A write through every entry leaves the index to be built again.
+            25 => g.extra.values_mut().for_each(|e| e.package_reached = false),
+            // The other cell loads (`Game::set_loaded` asks for a scan at once).
+            30 => {
+                g.loaded_cells.insert(SCAN_CELL_B);
+                g.package_scan_due = 0.0;
+            }
+            // The first cell unloads: its actors go on choosing, as they run a package.
+            40 => {
+                g.loaded_cells.remove(&SCAN_CELL_A);
+                g.package_scan_due = 0.0;
+            }
+            45 => g.extra.entry(A1).or_default().dead = true,
+            _ => {}
+        }
+        check_package_actors(&mut g, &format!("step {step}, before the scan"));
+        g.tick_packages();
+        let chosen: Vec<String> = g.events[events..]
+            .iter()
+            .filter_map(|e| match e.kind {
+                EventKind::PackageChosen { actor, package } => Some(format!("{actor}>{package:?}")),
+                _ => None,
+            })
+            .collect();
+        events = g.events.len();
+        let turns: Vec<String> = [A1, A2, B1, B2, B3, THING].iter().map(|a| format!("{:?}", g.extra.get(a).map(|e| (e.current_package, e.package_due.map(f64::to_bits), e.dead)))).collect();
+        trace.push(format!("step {step} t {} next scan {:#x} actors {:?} chosen {chosen:?} turns {turns:?}", g.time, g.package_scan_due.to_bits(), g.package_actors()));
+        check_package_actors(&mut g, &format!("step {step}, after the scan"));
+        g.time += 0.25;
+    }
+    trace
+}
+
+#[test]
+fn the_periodic_scan_is_the_same_with_and_without_the_package_index() {
+    let fixture = placed_actors_game();
+    let cached = package_scan_trace(&fixture, true);
+    let uncached = package_scan_trace(&fixture, false);
+    for (c, u) in cached.iter().zip(&uncached) {
+        assert_eq!(c, u);
+    }
+    assert_eq!(cached.len(), uncached.len());
+    // The walk did what it is there to check: every live actor chose, more than once.
+    for a in [A1, A2, B1, B2, B3] {
+        let n = cached.iter().filter(|l| l.contains(&format!("{a}>"))).count();
+        assert!(n >= 1, "{a} chose {n} time(s)");
+    }
+    assert!(!cached.iter().any(|l| l.contains(&format!("{THING}>"))), "a thing that is no actor never chooses");
 }
