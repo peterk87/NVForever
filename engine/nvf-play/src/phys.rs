@@ -1788,7 +1788,10 @@ impl PhysState {
             .sim
             .world
             .created()
-            .filter(|(_, s)| dropped::present(s) && !fnv_game::ai::is_actor_base(ctx.sim.world.forms, s.base) && dropped::phys_cell(d.index, world, space, s) == Some(cell))
+            // [local perf r19] The square first: every created reference of the save is asked for each
+            // cell put in, and nearly all stand elsewhere (the three tests only read).
+            .filter(|(_, s)| !matches!(cell, PhysCell::Exterior(x, y) if fnv_world::cell_of(s.pos[0], s.pos[1]) != (x, y)))
+            .filter(|(_, s)| dropped::present(s) && dropped::phys_cell(d.index, world, space, s) == Some(cell) && !fnv_game::ai::is_actor_base(ctx.sim.world.forms, s.base))
             .map(|(id, _)| id.0)
             .collect();
         for r in created {
