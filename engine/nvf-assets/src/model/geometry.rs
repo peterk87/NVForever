@@ -136,6 +136,7 @@ mod tests {
     fn model(mesh: &Handle<Mesh>, block: u32) -> Option<Arc<PreparedModel>> {
         let shape = PreparedShape {
             mesh: mesh.clone(),
+            aabb: None,
             material: Handle::default(),
             transform: default(),
             name: Some("Wall:0".into()),
