@@ -3266,6 +3266,7 @@ pub struct Game<'a> {
     pub form_lists: BTreeMap<FormId, Vec<FormId>>,
     pub loaded_cells: BTreeSet<FormId>,
     pub(crate) placed_effect_actors: Option<crate::abilities::PlacedEffectActors<'a>>,
+    pub(crate) package_door_lists: crate::ai::PackageDoorLists<'a>,
     /// Scripted references a script moved (they may have left their authored cell).
     pub moved: MovedSet,
     /// Incremental cell index over `moved` so per-frame scans stay O(loaded) [design].
@@ -4813,6 +4814,7 @@ impl<'a> Game<'a> {
             form_lists: BTreeMap::new(),
             loaded_cells: BTreeSet::new(),
             placed_effect_actors: None,
+            package_door_lists: Default::default(),
             moved: MovedSet::default(),
             moved_cell_index: Mutex::new(MovedCellIndex::default()),
             script_cache_enabled: None,

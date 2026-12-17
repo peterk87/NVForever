@@ -97,6 +97,15 @@ pub enum SandboxPhase {
     GotUp,
 }
 
+/// Authored door IDs in placement order, only for cells used by package door flags.
+/// Keep the borrowed inputs themselves so a replacement table cannot reuse an old
+/// address. Lock state, its source and the actor's cell are always read live.
+#[derive(Default)]
+pub(crate) struct PackageDoorLists<'a> {
+    source: Option<(&'a crate::data::GameData, &'a fnv_sim::RefTable)>,
+    cells: fnv_sim::form::FormMap<Vec<FormId>>,
+}
+
 /// The least time between two scans for actors whose choice is due, in seconds.
 const SCAN_STEP: f64 = 0.25;
 
@@ -472,9 +481,27 @@ impl<'a> Game<'a> {
         }
         let Some(cell) = self.cell_of(actor) else { return 0 };
         let placed = self.world.placed;
-        let doors: Vec<FormId> = placed.by_cell.get(&cell).into_iter().flatten().copied().filter(|r| data.sig(placed.get(*r).map_or(FormId(0), |p| p.base)).as_ref() == Some(b"DOOR")).collect();
+        let Some(ids) = placed.by_cell.get(&cell) else { return 0 };
+        let collect = || {
+            ids.iter()
+                .copied()
+                .filter(|r| data.sig(placed.get(*r).map_or(FormId(0), |p| p.base)).as_ref() == Some(b"DOOR"))
+                .collect::<Vec<_>>()
+        };
+        let uncached;
+        let doors = if self.use_script_cache() {
+            let lists = &mut self.package_door_lists;
+            if !lists.source.is_some_and(|(d, p)| std::ptr::eq(d, data) && std::ptr::eq(p, placed)) {
+                lists.cells.clear();
+                lists.source = Some((data, placed));
+            }
+            lists.cells.entry(cell).or_insert_with(collect).as_slice()
+        } else {
+            uncached = collect();
+            uncached.as_slice()
+        };
         let mut changed = 0;
-        for d in doors {
+        for &d in doors {
             let Some(l) = self.world.lock_of(d) else { continue };
             if locks && !l.locked {
                 // The source, as `World::unlock` does; `World::lock` itself writes the
