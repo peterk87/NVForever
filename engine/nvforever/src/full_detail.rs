@@ -582,7 +582,7 @@ pub fn stream(
     mut models: ModelCtx,
     mut terrain: TerrainMaterials,
     mut emittance: ResMut<EmittanceState>,
-    (sim, loading, gpu): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::gpu_ready::GpuReady>>),
+    (sim, loading, gpu, pace): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::gpu_ready::GpuReady>>, Option<Res<crate::stream_pace::StreamPace>>),
     children: Query<&Children>,
     mut trees: crate::tree::TreeCtx,
 ) {
@@ -649,7 +649,10 @@ pub fn stream(
 
     // New work only while the loaded grid is complete and nothing of it is spawning,
     // within the frame's budget from here (the read-ahead's bookkeeping included).
-    let deadline = Instant::now() + SPAWN_BUDGET;
+    // [local perf r19] From the frame's shared streaming allowance (stream_pace.rs), as the
+    // loaded cells' spawning is.
+    let deadline = Instant::now() + pace.as_deref().map_or(SPAWN_BUDGET, |p| p.time(SPAWN_BUDGET));
+    let _spending = pace.as_deref().map(|p| p.spending());
     let behind_screen = loading.is_some_and(|l| l.unseen_frames());
     let complete = (-loaded..=loaded).all(|dx| (-loaded..=loaded).all(|dy| streamer.loaded.contains_key(&(centre.0 + dx, centre.1 + dy))));
     let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen;
