@@ -528,6 +528,7 @@ pub(crate) mod tests {
             look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block: 0,
+            aabb: None,
         };
         let model = PreparedModel {
             nodes: vec![node("Torso", None, Vec3::new(0.0, 0.0, 69.0)), node("Head", Some(0), Vec3::new(45.0, 0.0, 0.0))],
