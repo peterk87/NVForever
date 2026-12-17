@@ -532,6 +532,106 @@ pub struct TriMesh {
     flags: TriMeshFlags,
 }
 
+/// An indexed surface whose horizontal coordinates and triangle order stay
+/// fixed across builds. Heights, normals and bounding volumes are per mesh.
+/// Matches the vertex order and edge treatment of FIX_INTERNAL_EDGES.
+#[derive(Debug)]
+#[cfg(feature = "dim3")]
+pub struct TriMeshHeightLayout {
+    xy: Vec<[crate::math::Real; 2]>,
+    source: Vec<usize>,
+    indices: Vec<[u32; 3]>,
+    slots: Vec<[usize; 3]>,
+    edge_count: usize,
+}
+
+#[cfg(feature = "dim3")]
+impl TriMeshHeightLayout {
+    /// Requires finite, pairwise distinct (x, y) coordinates. Therefore changing
+    /// z alone cannot change which vertices the duplicate merge would keep.
+    pub fn new(vertices: &[Vector], indices: &[[u32; 3]]) -> Option<Self> {
+        if indices.is_empty() || vertices.len() > u32::MAX as usize {
+            return None;
+        }
+        let mut used = HashSet::default();
+        let mut xy = Vec::with_capacity(vertices.len());
+        for v in vertices {
+            let canonical = |n: crate::math::Real| if n == 0.0 { 0 } else { n.to_bits() };
+            if !v.is_finite() || !used.insert((canonical(v.x), canonical(v.y))) {
+                return None;
+            }
+            xy.push([v.x, v.y]);
+        }
+
+        // merge_duplicate_vertices renumbers in first-use order and drops
+        // unreferenced vertices, even when it finds no duplicate.
+        let mut source = Vec::with_capacity(vertices.len());
+        let mut remap = vec![u32::MAX; vertices.len()];
+        let mut indices = indices.to_vec();
+        let mut slots = Vec::with_capacity(indices.len());
+        let mut edges = HashMap::default();
+        for tri in &mut indices {
+            for index in tri.iter_mut() {
+                let at = *index as usize;
+                let dest = remap.get_mut(at)?;
+                if *dest == u32::MAX {
+                    *dest = source.len() as u32;
+                    source.push(at);
+                }
+                *index = *dest;
+            }
+            let [a, b, c] = *tri;
+            slots.push([(a, b), (b, c), (c, a)].map(|(i, j)| {
+                let next = edges.len();
+                *edges.entry(SortedPair::new(i, j)).or_insert(next)
+            }));
+        }
+        Some(Self { xy, source, indices, slots, edge_count: edges.len() })
+    }
+
+    /// Builds a fresh triangle mesh with FIX_INTERNAL_EDGES. Any change of
+    /// horizontal coordinates or nonfinite input rejects this path.
+    pub fn build(&self, vertices: &[Vector]) -> Option<TriMesh> {
+        if vertices.len() != self.xy.len() || vertices.iter().zip(&self.xy).any(|(v, xy)| {
+            !v.is_finite() || v.x.to_bits() != xy[0].to_bits() || v.y.to_bits() != xy[1].to_bits()
+        }) {
+            return None;
+        }
+        let vertices: Vec<_> = self.source.iter().map(|&s| vertices[s]).collect();
+        let mut vertices_pseudo_normal = vec![Vector::ZERO; vertices.len()];
+        let mut sums = vec![Vector::ZERO; self.edge_count];
+        // Same face order, angle calculation and floating-point addition
+        // order as compute_pseudo_normals. Only edge lookup changed.
+        for (idx, slots) in self.indices.iter().zip(&self.slots) {
+            let [a, b, c] = idx.map(|i| i as usize);
+            let tri = Triangle::new(vertices[a], vertices[b], vertices[c]);
+            if let Some(n) = tri.normal() {
+                let ang1 = (tri.b - tri.a).angle(tri.c - tri.a);
+                let ang2 = (tri.a - tri.b).angle(tri.c - tri.b);
+                let ang3 = (tri.b - tri.c).angle(tri.a - tri.c);
+                vertices_pseudo_normal[a] += n * ang1;
+                vertices_pseudo_normal[b] += n * ang2;
+                vertices_pseudo_normal[c] += n * ang3;
+                for &i in slots {
+                    sums[i] += n;
+                }
+            }
+        }
+        let edges_pseudo_normal = self.slots.iter().map(|ids| ids.map(|i| sums[i])).collect();
+        let mut result = TriMesh {
+            bvh: Bvh::new(),
+            vertices,
+            indices: self.indices.clone(),
+            pseudo_normals: Some(TriMeshPseudoNormals { vertices_pseudo_normal, edges_pseudo_normal }),
+            topology: None,
+            connected_components: None,
+            flags: TriMeshFlags::FIX_INTERNAL_EDGES,
+        };
+        result.rebuild_bvh();
+        Some(result)
+    }
+}
+
 // NOTE: can't be derived because of the `Bvh` and topology fields; print a
 // summary useful for quickly validating the mesh instead.
 impl fmt::Debug for TriMesh {
