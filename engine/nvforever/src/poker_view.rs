@@ -108,6 +108,12 @@ struct Dressed {
     holder: Entity,
 }
 
+// Inserts enter the shared index immediately. A removal pending the Last
+// prune only costs an extra check. Without the index, run the original query.
+fn tables_absent(swapped: &[(u32, Casino)], cache: Option<&nvf_play::visual_root_cache::VisualRootCache>) -> bool {
+    cache.is_some_and(|cache| swapped.iter().all(|&(r, _)| cache.entities(r).is_empty()))
+}
+
 /// The poker tables in the world (`nvf_play::poker_tables::swapped`): while the world draws
 /// one's blackjack table, that is hidden and the poker table is drawn in its place (its
 /// collision stays the blackjack table's); while its menu is open there, the menu's own
@@ -124,6 +130,7 @@ fn dress(
     world_root: Query<Entity, With<crate::world::WorldRoot>>,
     refs: Query<(Entity, &nvf_play::RefVisual)>,
     added_refs: Query<(), Added<nvf_play::RefVisual>>,
+    visual_cache: Option<Res<nvf_play::visual_root_cache::VisualRootCache>>,
     mut visibility: Query<&mut Visibility>,
     mut dressed: Local<HashMap<u32, Dressed>>,
     mut frame: Local<u32>,
@@ -136,6 +143,12 @@ fn dress(
     }
     let swapped = nvf_play::poker_tables::swapped(sim);
     if swapped.is_empty() {
+        return;
+    }
+    // No table to hide, spawn or tear down. Even Added<RefVisual>::is_empty()
+    // can visit the whole scene. Keep the frame counter and the normal scan
+    // schedule for any table or holder that is here (including stale entries).
+    if dressed.is_empty() && tables_absent(&swapped, visual_cache.as_deref()) {
         return;
     }
     // Scan all `RefVisual` entities in a single pass only when new visuals arrived,
@@ -955,6 +968,31 @@ fn build(commands: &mut Commands, models: &mut ModelCtx, casino: Casino, window:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_tables_skip_only_when_indexed_and_absent() {
+        use nvf_play::{visual_root_cache, RefVisual};
+        let mut app = App::new();
+        let tables = [(11, Casino::UltraLuxe), (12, Casino::Tops)];
+        let absent = |app: &App| tables_absent(&tables, app.world().get_resource());
+        let old = app.world_mut().spawn(RefVisual(11)).id();
+        assert!(!absent(&app)); // no cache
+        visual_root_cache::install(&mut app);
+        assert!(!absent(&app)); // already drawn before installation
+        app.world_mut().despawn(old);
+        assert!(!absent(&app)); // stale entry until Last
+        app.update();
+        assert!(absent(&app));
+
+        let next = app.world_mut().spawn(RefVisual(99)).id();
+        assert!(absent(&app));
+        app.world_mut().entity_mut(next).insert(RefVisual(12));
+        assert!(!absent(&app)); // same-frame replacement
+        app.world_mut().entity_mut(next).insert(RefVisual(99));
+        assert!(absent(&app));
+        app.world_mut().spawn((RefVisual(11), nvf_play::DrawOnly));
+        assert!(!absent(&app)); // draw-only copies count too
+    }
 
     #[test]
     fn the_oval_goes_round_once() {
