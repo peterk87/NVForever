@@ -5315,6 +5315,8 @@ pub fn drive(
         }
         left_now += b.left;
         first_drawn += b.drawn;
+        // [local perf r19] Counted against the frame's shared allowance, as it is taken from it.
+        pace.spent(t0.elapsed());
     }
     crate::readahead::note_spawn_frame(left_now, first_drawn);
     // Under the start's screen: the residents in view are drawn behind it, not

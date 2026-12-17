@@ -1126,7 +1126,7 @@ pub fn stream(
     time: Res<Time>,
     mut models: ModelCtx,
     mut emittance: ResMut<EmittanceState>,
-    (sim, loading): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>),
+    (sim, loading, pace): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::stream_pace::StreamPace>>),
     (children, refs): (Query<&Children>, Query<&nvf_play::RefVisual>),
 ) {
     let st = &mut *state;
@@ -1231,7 +1231,10 @@ pub fn stream(
         return;
     }
 
-    let deadline = started + SPAWN_BUDGET;
+    // [local perf r19] From the frame's shared streaming allowance (stream_pace.rs), as the
+    // loaded cells' spawning is.
+    let deadline = started + pace.as_deref().map_or(SPAWN_BUDGET, |p| p.time(SPAWN_BUDGET));
+    let _spending = pace.as_deref().map(|p| p.spending());
     let behind_screen = loading.is_some_and(|l| l.unseen_frames());
     let loaded = streamer.radius;
     let complete = (-loaded..=loaded).all(|dx| (-loaded..=loaded).all(|dy| streamer.loaded.contains_key(&(centre.0 + dx, centre.1 + dy))));
