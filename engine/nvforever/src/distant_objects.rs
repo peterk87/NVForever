@@ -639,6 +639,29 @@ impl Old {
     }
 }
 
+/// Full models retained by one completed cell. The budget still sums the live
+/// cells on demand. Only a model override can remove a model between this cell
+/// being made and its replacement or retirement.
+#[derive(Debug)]
+struct Retained {
+    by_ref: HashMap<u32, u64>,
+    triangles: u64,
+}
+
+impl From<HashMap<u32, u64>> for Retained {
+    fn from(by_ref: HashMap<u32, u64>) -> Self {
+        Self { triangles: by_ref.values().sum(), by_ref }
+    }
+}
+
+impl Retained {
+    fn remove(&mut self, r: &u32) {
+        if let Some(tris) = self.by_ref.remove(r) {
+            self.triangles -= tris;
+        }
+    }
+}
+
 /// One drawn distant cell.
 #[derive(Debug)]
 pub struct CellState {
@@ -659,7 +682,7 @@ pub struct CellState {
     /// The model override of one of its references came or went: judged again.
     dirty: bool,
     /// The triangles of each of its full models ([`Budget`]).
-    full_of: HashMap<u32, u64>,
+    full_of: Retained,
     /// The smallest full model refused for the budget, if any ([`Choice::Budget`]).
     refused_min: Option<u64>,
     /// The cell it replaces, until this one rests.
@@ -685,7 +708,8 @@ struct Applied {
 
 impl CellState {
     fn full_tris(&self) -> u64 {
-        self.full_of.values().sum()
+        debug_assert_eq!(self.full_of.triangles, self.full_of.by_ref.values().sum::<u64>());
+        self.full_of.triangles
     }
 }
 
@@ -995,12 +1019,17 @@ fn plan_cell(list: &CellList, c: Grid, centre: Grid, ratios: &[f32], segment: Op
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let d = Vec2::new(e.p.position[0], e.p.position[1]).distance(p);
             if skip(e) {
                 return (i, Choice::Skipped);
             }
-            let was_full = before.and_then(|b| b.get(&e.p.form_id)) == Some(&Choice::Full);
-            (i, choose(Judge { flagged: e.flagged, has_lod: e.lod.is_some(), radius: e.radius }, segment, d, ratio, was_full))
+            let d = Vec2::new(e.p.position[0], e.p.position[1]).distance(p);
+            let j = Judge { flagged: e.flagged, has_lod: e.lod.is_some(), radius: e.radius };
+            // Only a model in the hysteresis band can depend on the previous
+            // plan. Most are held by a block, fixed LOD, or clear of both cuts.
+            let ch = choose(j, segment, d, ratio, false);
+            let keep = ch == Choice::Small && size_passes(j.radius, d, ratio, true)
+                && before.and_then(|b| b.get(&e.p.form_id)) == Some(&Choice::Full);
+            (i, if keep { Choice::Full } else { ch })
         })
         .collect()
 }
@@ -1922,7 +1951,7 @@ fn finish(commands: &mut Commands, st: &mut DistantState, c: Grid, sp: CellSpawn
         }
         if fading && crossfade {
             let drawn = prev.plan.iter().filter(|(_, c)| c.drawn()).map(|(r, _)| *r).collect();
-            old = Some(Old { entity: prev.entity, full_of: prev.full_of, drawn });
+            old = Some(Old { entity: prev.entity, full_of: prev.full_of.by_ref, drawn });
         } else {
             st.retire(commands, prev.entity);
             level = 1.0;
@@ -1953,7 +1982,7 @@ fn finish(commands: &mut Commands, st: &mut DistantState, c: Grid, sp: CellSpawn
         segment: sp.segment,
         flagged,
         dirty: sp.dirty,
-        full_of: sp.full_of,
+        full_of: sp.full_of.into(),
         refused_min: sp.refused_min,
         old,
         applied: None,
@@ -2839,7 +2868,7 @@ mod tests {
         st.cells.get_mut(&(10, 0)).unwrap().old = None;
         retry_refused(&mut st);
         assert!(!st.cells[&(9, 0)].dirty, "400,000 free: still too little for 500,000");
-        st.cells.get_mut(&(10, 0)).unwrap().full_of = HashMap::from([(1, 2_400_000)]);
+        st.cells.get_mut(&(10, 0)).unwrap().full_of = HashMap::from([(1, 2_400_000)]).into();
         retry_refused(&mut st);
         assert!(st.cells[&(9, 0)].dirty, "600,000 free: retried in the same frame");
     }
@@ -2906,6 +2935,38 @@ mod tests {
         assert_eq!(plan_cell(&list, (8, 0), (0, 0), &ratios, Some(true), Some(&before), &no_skip)[0].1, Choice::Full, "hysteresis");
     }
 
+    #[test]
+    fn the_previous_choice_only_matters_in_the_full_model_hysteresis_band() {
+        let base = Arc::new(BaseObject { form_id: 1, sig: *b"STAT", edid: None, model: None, world_model: None, world_alt_textures: vec![], worn_only: false, flags: 0, bounds: None });
+        let mut list = CellList::default();
+        let mut was = HashMap::new();
+        for prev in [Choice::Full, Choice::Budget, Choice::Lod, Choice::Skipped, Choice::Small] {
+            for radius in [0.0, 79.99, 80.0, 80.01, 99.99, 100.0, 100.01, f32::NAN, f32::INFINITY] {
+                for flagged in [false, true] {
+                    for lod in [false, true] {
+                        let id = list.entries.len() as u32;
+                        was.insert(id, prev);
+                        list.entries.push(Entry {
+                            p: Placement { form_id: id, sig: *b"REFR", flags: 0, base: Some(1), position: [10_000.0 + 0.5 * CELL_SIZE, 0.5 * CELL_SIZE, 0.0], rotation: [0.0; 3], scale: 1.0, enable_parent: None, open_by_default: false, teleport: false, emittance: None, imposter: false, primitive: false },
+                            base: base.clone(), full: String::new(), lod: lod.then(String::new), flagged, radius, enabled: true,
+                        });
+                    }
+                }
+            }
+        }
+        for seg in [None, Some(true), Some(false)] {
+            for prev in [None, Some(&was)] {
+                let skip = |e: &Entry| e.p.form_id % 17 == 3;
+                for (i, ch) in plan_cell(&list, (2, 0), (0, 0), &[], seg, prev, &skip) {
+                    let e = &list.entries[i];
+                    let was_full = prev.and_then(|b| b.get(&e.p.form_id)) == Some(&Choice::Full);
+                    let j = Judge { flagged: e.flagged, has_lod: e.lod.is_some(), radius: e.radius };
+                    assert_eq!(ch, if skip(e) { Choice::Skipped } else { choose(j, seg, 10_000.0, SIZE_RATIO, was_full) });
+                }
+            }
+        }
+    }
+
     /// A drawn cell for the lifecycle tests, with its full models' triangles and those of
     /// the cell it replaces.
     fn drawn_cell(full_tris: u64, old: Option<u64>) -> CellState {
@@ -2919,7 +2980,7 @@ mod tests {
             segment: None,
             flagged: false,
             dirty: false,
-            full_of: HashMap::from([(1, full_tris)]),
+            full_of: HashMap::from([(1, full_tris)]).into(),
             refused_min: None,
             old: old.map(|t| Old { entity: Entity::PLACEHOLDER, full_of: HashMap::from([(1, t)]), drawn: HashSet::from([1]) }),
             applied: None,
@@ -2947,13 +3008,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_repeated_override_releases_only_its_own_triangles_once() {
+        let mut s = drawn_cell(0, Some(10));
+        s.full_of = HashMap::from([(1, 800), (2, 500), (3, 0)]).into();
+        let mut st = DistantState::default();
+        st.cells.insert((5, 0), s);
+        assert_eq!(st.budget().total(), 1310);
+        for id in [2, 2, 3, 7] {
+            st.cells.get_mut(&(5, 0)).unwrap().full_of.remove(&id);
+            assert_eq!(st.budget(), Budget { retained: 800, reserved: 0, fading: 10 });
+        }
+        st.cells.remove(&(5, 0));
+        assert_eq!(st.budget().total(), 0);
+    }
+
     /// The budget equals the sum over the cells alive at every step of a lifecycle: a cell
     /// spawning reserves, a cancelled one gives its share back by leaving, a finished one
     /// retains, a rebuilt one's predecessor counts as fading until it rests, a retired one
     /// counts no more. Nothing is left over once every cell is gone.
     #[test]
     fn the_budget_is_the_sum_over_the_cells_alive() {
-        let sum = |st: &DistantState| -> u64 { st.cells.values().map(|s| s.full_tris() + s.old.as_ref().map_or(0, Old::share)).sum::<u64>() + st.spawning.values().map(|s| s.full_of.values().sum::<u64>()).sum::<u64>() };
+        let sum = |st: &DistantState| -> u64 { st.cells.values().map(|s| s.full_of.by_ref.values().sum::<u64>() + s.old.as_ref().map_or(0, Old::share)).sum::<u64>() + st.spawning.values().map(|s| s.full_of.values().sum::<u64>()).sum::<u64>() };
         let world = World::new();
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let mut commands = Commands::new(&mut queue, &world);
