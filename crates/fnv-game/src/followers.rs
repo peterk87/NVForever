@@ -90,7 +90,11 @@ impl Game<'_> {
     /// Whether `actor`'s current package is a Follow or Accompany package with the player
     /// as its target (a companion that is not told to wait).
     pub fn follows_player(&mut self, actor: FormId) -> bool {
-        self.current_package(actor).and_then(|p| self.package_def(&p)).is_some_and(|d| {
+        self.current_package(actor).is_some_and(|p| self.follows_player_on(p))
+    }
+
+    fn follows_player_on(&self, package: FormId) -> bool {
+        self.package_def(&package).is_some_and(|d| {
             matches!(d.ty, PackageType::Follow | PackageType::Accompany) && matches!(d.target.map(|t| t.kind), Some(TargetKind::Reference(Some(r))) if r == FormId::PLAYER_REF)
         })
     }
@@ -151,16 +155,18 @@ impl Game<'_> {
             return Vec::new();
         }
         // A companion a co-op guest leads goes with its leader, not with the host.
-        let mut who: Vec<FormId> = self.teammates().into_iter().filter(|&t| self.present(t) && !self.coop_led(t) && !self.told_to_wait(t)).collect();
+        let team = if self.use_script_cache() && self.extra.index.initialized { self.teammates_indexed() } else { self.teammates() };
+        let mut who: Vec<FormId> = team.into_iter().filter(|&t| self.present(t) && !self.coop_led(t) && !self.told_to_wait(t)).collect();
         if let Some((from_cell, from_pos)) = from {
-            let candidates: Vec<FormId> = self
-                .extra
-                .iter()
-                .filter(|(r, e)| **r != FormId::PLAYER_REF && e.current_package.is_some() && !e.dead && !e.teammate && !self.coop_led(**r))
-                .map(|(r, _)| *r)
-                .collect();
-            for r in candidates {
-                if self.present(r) && self.follows_player(r) && self.was_near(r, from_cell, from_pos) {
+            // A teammate's wait check can run package scripts. Read the extras
+            // after all of those checks, still in FormID order. Every candidate
+            // already has a package, so current_package would only read it back.
+            for (&r, e) in &self.extra {
+                let Some(p) = e.current_package else { continue };
+                if r == FormId::PLAYER_REF || e.dead || e.teammate || self.coop_led(r) {
+                    continue;
+                }
+                if self.follows_player_on(p) && self.present(r) && self.was_near(r, from_cell, from_pos) {
                     who.push(r);
                 }
             }
