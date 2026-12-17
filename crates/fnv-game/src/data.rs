@@ -2961,6 +2961,16 @@ impl GameData {
         self.sigs.get(&id).copied()
     }
 
+    /// A direct, untemplated actor is its own source for every group.
+    /// Leave runtime forms and overlays to the full resolver.
+    #[inline]
+    pub(crate) fn untemplated_actor(&self, base: FormId) -> Option<&ActorDef> {
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.actors.get(&base).filter(|d| d.template.is_none())
+    }
+
     /// Look up a runtime-only actor definition from the Code Mods 0.2 overlay.
     pub(crate) fn runtime_overlay_actor(&self, id: FormId) -> Option<ActorDef> {
         if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {

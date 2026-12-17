@@ -109,6 +109,11 @@ impl<'a> Game<'a> {
     /// leveled lists read at its level with its pick seed
     /// ([`crate::data::GameData::template_source_at`]).
     pub fn template_source(&self, base: FormId, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<(FormId, &'a ActorDef)> {
+        // Seed and level only affect leveled picks. An actor with no TPLT
+        // does not read either or call the group selector.
+        if let Some(d) = self.data.untemplated_actor(base) {
+            return Some((base, d));
+        }
         self.runtime_template_source(base, self.pick_seed(r), self.leveled_at(r), from_template)
     }
 
@@ -153,6 +158,9 @@ impl<'a> Game<'a> {
     /// Like [`Game::template_source`], returning only the resolved FormID so
     /// runtime-only overlay actors resolve cleanly without requiring a static borrow.
     pub fn template_source_id(&self, base: FormId, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<FormId> {
+        if self.data.untemplated_actor(base).is_some() {
+            return Some(base);
+        }
         self.runtime_template_source_id(base, self.pick_seed(r), self.leveled_at(r), from_template)
     }
 

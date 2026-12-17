@@ -20,6 +20,39 @@ fn empty_game() -> (GameData, FormStore, RefTable) {
 }
 
 #[test]
+fn an_untemplated_actor_is_its_own_source_until_overlaid() {
+    use crate::data::ActorDef;
+
+    let (mut data, forms, refs) = empty_game();
+    let direct = FormId(0x301);
+    let parent = FormId(0x302);
+    let child = FormId(0x303);
+    let npc = || ActorDef { sig: *b"NPC_", ..Default::default() };
+    data.actors.insert(direct, npc());
+    data.actors.insert(parent, npc());
+    data.actors.insert(child, ActorDef { template: Some(parent), template_base: true, ..npc() });
+    let resolve = |g: &Game, base| {
+        let select = |d: &ActorDef| d.template_base;
+        let found = g.template_source(base, A1, select).unwrap().0;
+        assert_eq!(g.template_source_id(base, A1, select), Some(found));
+        assert_eq!(g.runtime_template_source_id(base, g.pick_seed(A1), g.leveled_at(A1), select), Some(found));
+        found
+    };
+    {
+        let g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        assert!(data.untemplated_actor(direct).is_some());
+        assert!(data.untemplated_actor(child).is_none());
+        assert!(data.untemplated_actor(THING).is_none());
+        assert_eq!(resolve(&g, direct), direct);
+        assert_eq!(resolve(&g, child), parent);
+    }
+    data.upsert_runtime_form_meta(direct, *b"NPC_", None, None, Some(ActorDef { template: Some(parent), template_base: true, ..npc() }));
+    assert!(data.untemplated_actor(direct).is_none());
+    let g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    assert_eq!(resolve(&g, direct), parent);
+}
+
+#[test]
 fn extra_index_tracks_sparse_flags_across_cold_build_and_live_mutations() {
     let (data, forms, refs) = empty_game();
     let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
