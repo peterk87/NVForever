@@ -588,24 +588,21 @@ impl RefTable {
             }
         }
         ids.sort_unstable_by_key(|x| x.0);
-        let loaded: Vec<(Option<PlacedRef>, bool, Issues)> = ids
-            .par_iter()
-            .map(|&(fid, e)| {
-                let mut issues = Issues::default();
-                let Some(d) = lo.index.get(&fid).and_then(|v| v.last()) else {
-                    return (None, false, issues);
-                };
-                let (pi, r) = (d.plugin as usize, lo.records[d.plugin as usize][d.ordinal as usize]);
-                if r.header.flags & record_flags::DELETED != 0 {
-                    return (None, true, issues);
-                }
-                let pr = load_ref(lo, schema, pi, FormId(fid), r, FormId(e.cell), e.persistent, &mut issues).map(|mut pr| {
-                    pr.base = FormId(ix.resolve_base(fid, pr.base.0));
-                    pr
-                });
-                (pr, false, issues)
-            })
-            .collect();
+        let load = |&(fid, e): &(u32, &RefEntry)| {
+            let mut issues = Issues::default();
+            let Some(d) = lo.index.get(&fid).and_then(|v| v.last()) else {
+                return (None, false, issues);
+            };
+            let (pi, r) = (d.plugin as usize, lo.records[d.plugin as usize][d.ordinal as usize]);
+            if r.header.flags & record_flags::DELETED != 0 {
+                return (None, true, issues);
+            }
+            let pr = load_ref(lo, schema, pi, FormId(fid), r, FormId(e.cell), e.persistent, &mut issues).map(|mut pr| {
+                pr.base = FormId(ix.resolve_base(fid, pr.base.0));
+                pr
+            });
+            (pr, false, issues)
+        };
         for c in ix.cells.values() {
             if let Some(e) = &c.edid {
                 t.cell_edids.insert(e.to_ascii_lowercase(), FormId(c.form_id));
@@ -631,40 +628,49 @@ impl RefTable {
                 t.world_persistent.insert(FormId(*w), FormId(c));
             }
         }
-        t.refs.keys.reserve(loaded.len());
-        t.refs.entries.reserve(loaded.len());
-        t.refs.index.reserve(loaded.len());
-        for (pr, deleted, issues) in loaded {
-            t.issues.merge(issues);
-            t.deleted += deleted as u64;
-            if let Some(mut pr) = pr {
-                // A reference stored in a worldspace's persistent cell belongs to the
-                // exterior cell that contains it. [observed in game: GetParentCell of the
-                // persistent door 0x00103E69, asked outdoors, is Goodsprings 0x000DAEBB
-                // (grid -18,0 containing its position), not the persistent cell]
-                if let Some(c) = pr.cell.filter(|c| persistent_cells.contains(c)) {
-                    match t.exterior_cell_at(c, pr.pos) {
-                        Some(grid) => pr.cell = Some(grid),
-                        None => t.issues.note("persistent exterior reference outside every grid cell", || {
-                            format!("{} at ({}, {})", pr.id, pr.pos[0], pr.pos[1])
-                        }),
+        t.refs.keys.reserve(ids.len());
+        t.refs.entries.reserve(ids.len());
+        t.refs.index.reserve(ids.len());
+        // Keep just one batch of decoded rows alongside the growing final table.
+        // Indexed parallel collection and draining in order preserve FormID,
+        // per-cell and diagnostic sample order across batch boundaries.
+        let mut loaded = Vec::new();
+        for batch in ids.chunks(16_384) {
+            batch.par_iter().map(load).collect_into_vec(&mut loaded);
+            for (pr, deleted, issues) in loaded.drain(..) {
+                t.issues.merge(issues);
+                t.deleted += deleted as u64;
+                if let Some(mut pr) = pr {
+                    // A reference stored in a worldspace's persistent cell belongs to the
+                    // exterior cell that contains it. [observed in game: GetParentCell of the
+                    // persistent door 0x00103E69, asked outdoors, is Goodsprings 0x000DAEBB
+                    // (grid -18,0 containing its position), not the persistent cell]
+                    if let Some(c) = pr.cell.filter(|c| persistent_cells.contains(c)) {
+                        match t.exterior_cell_at(c, pr.pos) {
+                            Some(grid) => pr.cell = Some(grid),
+                            None => t.issues.note("persistent exterior reference outside every grid cell", || {
+                                format!("{} at ({}, {})", pr.id, pr.pos[0], pr.pos[1])
+                            }),
+                        }
                     }
+                    if let Some(e) = &pr.edid {
+                        t.edids.insert(e.to_ascii_lowercase(), pr.id);
+                    }
+                    if let Some(c) = pr.cell {
+                        t.by_cell.entry(c).or_default().push(pr.id);
+                    }
+                    if let Some(m) = pr.merchant_container {
+                        t.merchant_containers.entry(m).or_default().push(pr.id);
+                    }
+                    for p in &pr.activate_parents {
+                        t.activate_children.entry(p.reference).or_default().push((pr.id, p.delay));
+                    }
+                    t.refs.insert(pr.id, pr);
                 }
-                if let Some(e) = &pr.edid {
-                    t.edids.insert(e.to_ascii_lowercase(), pr.id);
-                }
-                if let Some(c) = pr.cell {
-                    t.by_cell.entry(c).or_default().push(pr.id);
-                }
-                if let Some(m) = pr.merchant_container {
-                    t.merchant_containers.entry(m).or_default().push(pr.id);
-                }
-                for p in &pr.activate_parents {
-                    t.activate_children.entry(p.reference).or_default().push((pr.id, p.delay));
-                }
-                t.refs.insert(pr.id, pr);
             }
         }
+        drop(loaded);
+        drop(ids);
         t.refs.hot_rows();
         t
     }
