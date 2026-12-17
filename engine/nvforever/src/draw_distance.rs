@@ -304,6 +304,12 @@ pub(crate) fn apply_ranges(
     mut work: Option<ResMut<crate::quality_probe::Work>>,
 ) {
     let entities: Vec<Entity> = if distances.is_changed() { all.iter().collect() } else { changed.iter().collect() };
+    if !entities.is_empty() {
+        use nvf_play::perf_probe::{add, K};
+        add(K::DrawPasses, 1);
+        add(K::DrawAll, distances.is_changed() as u64);
+        add(K::DrawMeshes, entities.len() as u64);
+    }
     if let Some(work) = work.as_mut().filter(|_| distances.is_changed()) {
         work.ranges += 1;
         work.range_meshes += entities.len() as u64;
@@ -340,6 +346,7 @@ pub(crate) fn apply_ranges(
             None => {
                 if let Some(d) = want {
                     commands.entity(e).insert(fade::drawn_within(Some(d), FADE));
+                    nvf_play::perf_probe::add(nvf_play::perf_probe::K::DrawInserts, 1);
                     // Its pipeline is chosen again, with the dither (fade.rs notes).
                     if let Some(mut material) = material { material.set_changed(); }
                     if let Some(mut blend) = blend { blend.set_changed(); }
@@ -354,6 +361,7 @@ pub(crate) fn apply_ranges(
                 let target = fade::drawn_within(want, FADE);
                 if *r != target {
                     commands.entity(e).insert(target);
+                    nvf_play::perf_probe::add(nvf_play::perf_probe::K::DrawInserts, 1);
                 }
             }
         }

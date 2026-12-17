@@ -12,7 +12,10 @@
 //! resolution dropdown at the top of Display, a 20 s countdown back to the one before].
 //! In a window it is the window's size (`--size`); in full screen the monitor's own size
 //! is borderless full screen as before, and a smaller one switches the monitor to it
-//! (exclusive full screen at that video mode, its highest refresh rate) [design]. The two
+//! (exclusive full screen at that video mode, its highest refresh rate) [design] on Windows
+//! and X11. On macOS and in a Wayland window, and wherever the monitor has no video mode of
+//! that size, the window stays borderless at the display's size and the scene is drawn to
+//! cost the chosen size instead (a render scale, [`FullScreenPlatform`], #5424, #5657). The two
 //! are kept apart, so leaving full screen gives back the window's size: kept in the INI
 //! as `resolution=<window>;<full screen>` (`desktop`: the monitor's own), e.g.
 //! `resolution=1600x900;desktop`. A resolution chosen on the page goes back to the one
@@ -54,15 +57,84 @@ impl WindowChoice {
     }
 }
 
+/// While `true`, exclusive full screen is held back as for a handoff: the window goes to
+/// borderless full screen on the same display and comes back when it is `false` again.
+/// `frame_pace` sets it while the window's present mode changes (#7875): the swapchain is
+/// reconfigured for the new present mode in borderless full screen, not in exclusive.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExclusiveStepDown(pub bool);
+
 /// Full screen's resolution: `None` the monitor's own (borderless), else that size
 /// (exclusive full screen).
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FullScreenSize(pub Option<UVec2>);
 
+/// How full screen shows a resolution below the display's own on this window system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FullScreenPlatform {
+    /// Windows and X11: the monitor switches to that video mode (exclusive full screen).
+    VideoModes,
+    /// macOS: an exclusive video mode changes the whole desktop's resolution and shows a
+    /// mode of another aspect as a box in the middle of the screen [observed 2026-12-02, M1
+    /// Pro, macOS 27.2.1; #5424], so a render scale instead.
+    MacOs,
+    /// A Wayland window: Wayland has no exclusive full screen, winit ignores a request for one
+    /// [documented: engine/vendor/winit/src/platform_impl/linux/wayland/window/mod.rs
+    /// `set_fullscreen`, "`Fullscreen::Exclusive` is ignored on Wayland"], and the monitor
+    /// lists only its current mode [observed: #5657, GNOME, "monitor HDMI-1 3840x2160, 1 video
+    /// modes"], so a render scale instead.
+    Wayland,
+}
+
+impl Default for FullScreenPlatform {
+    fn default() -> Self {
+        Self::of(cfg!(target_os = "macos"), None)
+    }
+}
+
+impl FullScreenPlatform {
+    /// The platform for a build on macOS (`macos`) and a window of `system` (`None` while the
+    /// window has no handle yet: video modes until it is known on Linux).
+    pub(crate) fn of(macos: bool, system: Option<crate::hdr::WindowSystem>) -> Self {
+        match (macos, system) {
+            (true, _) => Self::MacOs,
+            (false, Some(crate::hdr::WindowSystem::Wayland)) => Self::Wayland,
+            _ => Self::VideoModes,
+        }
+    }
+
+    /// Full screen below the display's size is always a render scale here, never a video mode.
+    pub fn scales(self) -> bool {
+        self != Self::VideoModes
+    }
+}
+
+/// Why full screen draws the scene at a smaller size than the display's ([`full_screen_render_scale`]),
+/// for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScaleWhy {
+    MacOs,
+    Wayland,
+    /// Windows or X11, and the monitor lists no video mode of that size.
+    NoVideoMode,
+}
+
+impl ScaleWhy {
+    fn text(self) -> &'static str {
+        match self {
+            ScaleWhy::MacOs => "macOS: a render scale, not a video mode",
+            ScaleWhy::Wayland => "Wayland has no video modes: a render scale",
+            ScaleWhy::NoVideoMode => "the monitor has no video mode of that size: a render scale",
+        }
+    }
+}
+
 /// What the window's monitor can show: its own size (as the desktop has it, noted while
 /// not in exclusive full screen) and its video modes.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct MonitorModes {
+    /// How full screen below the display's size is shown on this window system.
+    pub platform: FullScreenPlatform,
     pub desktop: Option<UVec2>,
     pub modes: Vec<VideoMode>,
     /// Every monitor, for the Display "Monitor" list and for selecting one (its entity)
@@ -85,10 +157,19 @@ pub struct MonitorInfo {
 }
 
 impl MonitorModes {
-    /// The sizes of the video modes, smallest first, none under 640x480.
+    /// The sizes of the video modes, smallest first, none under 640x480. In a Wayland window,
+    /// where the monitor lists only its current mode (#5657), also a half, two thirds and three
+    /// quarters of the display's size each way (even, at its aspect) [design: choices for the
+    /// render scale; 1920x1080 on a 3840x2160 display].
     pub fn sizes(&self) -> Vec<UVec2> {
-        let mut s: Vec<UVec2> = self.modes.iter().map(|m| m.physical_size).filter(|s| s.x >= 640 && s.y >= 480).collect();
+        let mut s: Vec<UVec2> = self.modes.iter().map(|m| m.physical_size).collect();
         s.extend(self.desktop);
+        if self.platform == FullScreenPlatform::Wayland {
+            if let Some(d) = self.desktop {
+                s.extend([(1, 2), (2, 3), (3, 4)].map(|(n, k)| (d * n / k) & UVec2::splat(!1)));
+            }
+        }
+        s.retain(|s| s.x >= 640 && s.y >= 480);
         s.sort_by_key(|s| (u64::from(s.x) * u64::from(s.y), s.x));
         s.dedup();
         s
@@ -145,14 +226,14 @@ struct WatchMonitorSet;
 
 impl Plugin for WindowModePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<FullScreenSize>().init_resource::<MonitorModes>().init_resource::<MonitorChoice>();
-        #[cfg(not(target_os = "ios"))]
+        app.init_resource::<FullScreenSize>().init_resource::<ExclusiveStepDown>().init_resource::<MonitorModes>().init_resource::<MonitorChoice>();
+        #[cfg(not(uikit))]
         {
             app.add_systems(Update, (watch_monitor.in_set(WatchMonitorSet), apply_display, log_mode).chain().in_set(ApplyWindowMode));
             nvf_assets::gate_set(app, Update, WatchMonitorSet, monitors_or_window_changed);
         }
         // UIKit owns the iPad window's size and scale: the display settings never apply there.
-        #[cfg(target_os = "ios")]
+        #[cfg(uikit)]
         app.add_systems(Update, (watch_monitor, apply_display.run_if(|| false), log_mode).chain().in_set(ApplyWindowMode));
     }
 }
@@ -285,21 +366,38 @@ pub fn monitor_load(world: &mut World, text: &str) -> bool {
     true
 }
 
+/// The primary window, its monitor and its handle (for the window system), as
+/// [`watch_monitor`] reads them.
+type PrimaryWindowOn = (&'static Window, Option<&'static OnMonitor>, Option<&'static bevy::window::RawHandleWrapper>);
+
 /// Note the monitor full screen goes to ([`chosen_index`]) for the resolution list (its
 /// video modes and, while not in exclusive full screen, its size), and the window's actual
 /// monitor (from `OnMonitor`, for comparing against a chosen display). The modes are those
 /// of the display the window is sent to, not of the one it is on: #3334 asked the portrait
 /// display for a 1920x1080 at 160 Hz mode read from the other one.
-fn watch_monitor(windows: Query<(&Window, Option<&OnMonitor>), With<PrimaryWindow>>, monitors: Query<(Entity, &Monitor, Has<PrimaryMonitor>)>, choice: Res<MonitorChoice>, mut modes: ResMut<MonitorModes>) {
-    let Ok((w, on)) = windows.single() else { return };
+#[allow(clippy::too_many_arguments)]
+fn watch_monitor(
+    windows: Query<PrimaryWindowOn, With<PrimaryWindow>>,
+    monitors: Query<(Entity, &Monitor, Has<PrimaryMonitor>)>,
+    choice: Res<MonitorChoice>,
+    full: Res<FullScreenSize>,
+    hidden: Option<Res<crate::handoff::Hidden>>,
+    mut modes: ResMut<MonitorModes>,
+) {
+    let Ok((w, on, handle)) = windows.single() else { return };
     let all = ordered(monitors.iter().map(|(e, m, primary)| MonitorInfo { name: m.name.clone().unwrap_or_default(), entity: e, size: m.physical_size(), position: m.physical_position, primary }).collect());
     let target = chosen_index(&MonitorModes { monitors: all.clone(), ..default() }, &choice).map(|i| all[i].entity);
     let monitor = target.and_then(|e| monitors.get(e).ok()).or_else(|| on.and_then(|o| monitors.get(o.0).ok())).or_else(|| monitors.iter().find(|m| m.2)).or_else(|| monitors.iter().next());
     let Some((_, m, _)) = monitor else { return };
-    let desktop = if matches!(w.mode, WindowMode::Fullscreen(..)) { modes.desktop } else { Some(m.physical_size()) };
+    // While waiting on an old run that may still hold an exclusive display mode, do not
+    // record a smaller mode as the monitor's desktop size (#3393) [design].
+    let handoff_waiting = hidden.as_ref().is_some_and(|h| !h.is_released()) && full.0.is_some();
+    let desktop = if matches!(w.mode, WindowMode::Fullscreen(..)) || handoff_waiting { modes.desktop } else { Some(m.physical_size()) };
     let current = on.map(|o| o.0);
-    if modes.desktop != desktop || modes.modes != m.video_modes || modes.monitors != all || modes.current != current {
-        info!("window: monitor {} {}, {} video modes", m.name.as_deref().unwrap_or("?"), desktop.map_or("?".to_string(), size_text), m.video_modes.len());
+    let platform = FullScreenPlatform::of(cfg!(target_os = "macos"), handle.map(crate::hdr::WindowSystem::of));
+    if modes.desktop != desktop || modes.modes != m.video_modes || modes.monitors != all || modes.current != current || modes.platform != platform {
+        info!("window: monitor {} {}, {} video modes{}", m.name.as_deref().unwrap_or("?"), desktop.map_or("?".to_string(), size_text), m.video_modes.len(), platform_note(platform));
+        modes.platform = platform;
         modes.desktop = desktop;
         modes.modes = m.video_modes.clone();
         modes.monitors = all;
@@ -307,9 +405,56 @@ fn watch_monitor(windows: Query<(&Window, Option<&OnMonitor>), With<PrimaryWindo
     }
 }
 
+/// The monitor line's note on how full screen below the display's size is shown, where it is
+/// not a video mode.
+fn platform_note(platform: FullScreenPlatform) -> &'static str {
+    match platform {
+        FullScreenPlatform::VideoModes => "",
+        FullScreenPlatform::MacOs => "; full screen below its size: borderless at its size, a render scale (macOS)",
+        FullScreenPlatform::Wayland => "; full screen below its size: borderless at its size, a render scale (Wayland has no video modes)",
+    }
+}
+
+/// Whether exclusive full screen is held back for a handoff: either this run is leaving
+/// (step down to borderless before spawning the successor so Windows does not restore the
+/// display mode beneath the new run's swapchain on exit) or this is the new run waiting
+/// for the old one to finish (#3393) [design]; or the present mode is changing
+/// ([`ExclusiveStepDown`], #7875).
+fn defer_exclusive(handoff: Option<&crate::handoff::Handoff>, hidden: Option<&crate::handoff::Hidden>, step_down: Option<&ExclusiveStepDown>) -> bool {
+    handoff.is_some_and(crate::handoff::Handoff::leaving) || hidden.is_some_and(|h| !h.is_released()) || step_down.is_some_and(|s| s.0)
+}
+
+/// The window mode for the current settings and handoff state (#3393).
+fn desired_mode(window: WindowChoice, full: Option<UVec2>, defer: bool, selection: MonitorSelection, modes: &MonitorModes) -> WindowMode {
+    match (window, full, defer) {
+        (WindowChoice::Windowed, _, _) => WindowMode::Windowed,
+        (WindowChoice::Borderless, None, _) | (WindowChoice::Borderless, Some(_), true) => WindowMode::BorderlessFullscreen(selection),
+        // macOS and Wayland: borderless at the display's size, the scene drawn to cost the
+        // chosen size (`full_screen_render_scale`).
+        (WindowChoice::Borderless, Some(_), false) if modes.platform.scales() => WindowMode::BorderlessFullscreen(selection),
+        (WindowChoice::Borderless, Some(s), false) => match modes.mode_of(s) {
+            Some(m) => WindowMode::Fullscreen(selection, VideoModeSelection::Specific(m)),
+            None => {
+                // Not known yet (or not the monitor's): borderless until it is. Below the
+                // display's size the scene is then drawn to cost the chosen size
+                // (`full_screen_render_scale`), not the display's (#5657).
+                if !modes.modes.is_empty() {
+                    if below_display(s, modes.desktop) {
+                        let t = size_text(s);
+                        warn!("window: the monitor has no video mode {t}; borderless full screen at the display's size instead, the scene drawn to cost {t} (render scale)");
+                    } else {
+                        warn!("window: the monitor has no video mode {}; borderless full screen instead", size_text(s));
+                    }
+                }
+                WindowMode::BorderlessFullscreen(selection)
+            }
+        },
+    }
+}
+
 /// What [`apply_display`] last made the window: the mode, the window size, the full-screen
-/// size and the chosen monitor.
-type DisplayWant = (WindowChoice, String, Option<UVec2>, Option<String>);
+/// size, the chosen monitor and whether exclusive full screen was deferred for handoff.
+type DisplayWant = (WindowChoice, String, Option<UVec2>, Option<String>, bool);
 
 /// [`apply_display`]'s frame-to-frame state.
 #[derive(Default)]
@@ -476,7 +621,37 @@ mod display_check {
 /// change (and again once the monitor's modes are known, for exclusive full screen). Runs
 /// on the main thread, where winit changes the display's mode too.
 #[allow(clippy::too_many_arguments)]
-fn apply_display(args: Res<Args>, full: Res<FullScreenSize>, modes: Res<MonitorModes>, monitor: Res<MonitorChoice>, mut windows: Query<&mut Window, With<PrimaryWindow>>, mut last: Local<Option<DisplayWant>>, mut state: Local<DisplayState>, _main_thread: NonSendMarker) {
+fn apply_display(
+    args: Res<Args>,
+    full: Res<FullScreenSize>,
+    modes: Res<MonitorModes>,
+    monitor: Res<MonitorChoice>,
+    handoff: Option<Res<crate::handoff::Handoff>>,
+    hidden: Option<Res<crate::handoff::Hidden>>,
+    step_down: Option<Res<ExclusiveStepDown>>,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut last: Local<Option<DisplayWant>>,
+    mut state: Local<DisplayState>,
+    scale_wanted: Option<ResMut<crate::upscaler::scale::RenderScaleWanted>>,
+    _main_thread: NonSendMarker,
+) {
+    // macOS, Wayland, or no video mode of the size: full screen below the display's own size
+    // is a render scale, not a video mode (`full_screen_render_scale`).
+    if let Some(mut wanted) = scale_wanted {
+        let aid = test_render_scale();
+        let scale = full_screen_render_scale(args.window, full.0, &modes, split_holds_window(&args));
+        let next = crate::upscaler::scale::RenderScaleWanted(aid.or(scale.map(|(s, _)| s)));
+        if *wanted != next {
+            match (next.0, scale) {
+                (Some(s), _) if aid.is_some() => info!("window: the test aid's render scale, the scene drawn to cost {} (NVF_PLAY_TEST_RENDER_SCALE)", size_text(s)),
+                (Some(s), Some((_, why))) => info!("{}", render_scale_line(s, modes.desktop, why)),
+                (Some(s), None) => info!("window: full screen at the display's size, the scene drawn to cost {} (render scale)", size_text(s)),
+                (None, _) if wanted.0.is_some() => info!("window: render scale off"),
+                (None, _) => {}
+            }
+            *wanted = next;
+        }
+    }
     // Split screen places its windows itself (`crate::split`, each on its half, no frame):
     // full screen from the settings first put player 2's window over the whole screen,
     // its loading screen and black syncing screen there for 6 s, and leaving it showed
@@ -490,10 +665,12 @@ fn apply_display(args: Res<Args>, full: Res<FullScreenSize>, modes: Res<MonitorM
     if std::mem::take(&mut state.held) {
         *last = None;
     }
+    let defer = defer_exclusive(handoff.as_deref(), hidden.as_deref(), step_down.as_deref());
     // The frame after a monitor move bounced through windowed: enter the target mode.
     if let Some(mode) = state.bounce {
         if let Ok(mut w) = windows.single_mut() {
             let selection = borderless_selection(&modes, &monitor);
+            let mode = if defer && matches!(mode, WindowMode::Fullscreen(..)) { WindowMode::BorderlessFullscreen(selection) } else { mode };
             let mode = checked(w.mode, mode, selection, &modes, &mut state);
             if w.mode != mode {
                 w.mode = mode;
@@ -506,29 +683,16 @@ fn apply_display(args: Res<Args>, full: Res<FullScreenSize>, modes: Res<MonitorM
     // Re-applied when the choice or the monitors change: a chosen monitor's entity is only
     // known after the monitors are discovered, a frame or so after the start. Also when a
     // refused restore of the desktop's mode is due to be asked again.
-    let same = last.as_ref().is_some_and(|(w, s, f, m)| *w == args.window && *s == args.size && *f == full.0 && *m == monitor.0);
+    let same = last.as_ref().is_some_and(|(w, s, f, m, d)| *w == args.window && *s == args.size && *f == full.0 && *m == monitor.0 && *d == defer);
     if same && !modes.is_changed() && !retry_due {
         return;
     }
-    let want = (args.window, args.size.clone(), full.0, monitor.0.clone());
+    let want = (args.window, args.size.clone(), full.0, monitor.0.clone(), defer);
     let prev = last.replace(want);
     let Ok(mut w) = windows.single_mut() else { return };
     let prev_mode = w.mode;
     let selection = borderless_selection(&modes, &monitor);
-    let mode = match (args.window, full.0) {
-        (WindowChoice::Windowed, _) => WindowMode::Windowed,
-        (WindowChoice::Borderless, None) => WindowMode::BorderlessFullscreen(selection),
-        (WindowChoice::Borderless, Some(s)) => match modes.mode_of(s) {
-            Some(m) => WindowMode::Fullscreen(selection, VideoModeSelection::Specific(m)),
-            None => {
-                // Not known yet (or not the monitor's): borderless until it is.
-                if !modes.modes.is_empty() {
-                    warn!("window: the monitor has no video mode {}; borderless full screen instead", size_text(s));
-                }
-                WindowMode::BorderlessFullscreen(selection)
-            }
-        },
-    };
+    let mode = desired_mode(args.window, full.0, defer, selection, &modes);
     if w.mode == mode {
         // Back to the mode the window has (a refused restore no longer wanted).
         state.restore_retry = None;
@@ -565,6 +729,55 @@ fn apply_display(args: Res<Args>, full: Res<FullScreenSize>, modes: Res<MonitorM
             }
         }
     }
+}
+
+/// Whether `s` has fewer pixels than the display's own size (`desktop`; not known yet: no).
+fn below_display(s: UVec2, desktop: Option<UVec2>) -> bool {
+    desktop.is_some_and(|d| u64::from(s.x) * u64::from(s.y) < u64::from(d.x) * u64::from(d.y))
+}
+
+/// The render scale full screen asks for, and why: a full-screen resolution below the
+/// display's own stays borderless at the display's size, and the scene is drawn to cost the
+/// chosen size instead (upscaler/scale.rs), where full screen cannot be that video mode:
+///
+/// - macOS ([`FullScreenPlatform::MacOs`], #5424): an exclusive video mode there changes the
+///   whole desktop's resolution, and a mode of another aspect than the display's (1920x1080
+///   on a 3440x1440 ultrawide) shows the game as a box in the middle of the screen.
+/// - A Wayland window ([`FullScreenPlatform::Wayland`], #5657): there is no exclusive full
+///   screen, so full screen was the display's size and the scene drawn at all of it (4x the
+///   pixels of 1920x1080 on a 3840x2160 display).
+/// - Windows and X11, when the monitor lists video modes but none of this size (#5657: the
+///   same fallback to the display's size [`desired_mode`] makes).
+///
+/// Elsewhere the video mode stays. `None` in a window, while split screen holds the window,
+/// while the monitor's modes are not known yet on Windows and X11, and unless the size has
+/// fewer pixels than the display's own ([`below_display`]): an INI full-screen size at the
+/// display's own (`1920x1080;3440x1440` on a 3440x1440 display) would otherwise turn the
+/// multisampling off with nothing to scale (`scale::render_size` is `None` there).
+fn full_screen_render_scale(window: WindowChoice, full: Option<UVec2>, modes: &MonitorModes, split: bool) -> Option<(UVec2, ScaleWhy)> {
+    let s = full.filter(|s| window == WindowChoice::Borderless && !split && below_display(*s, modes.desktop))?;
+    let why = match modes.platform {
+        FullScreenPlatform::MacOs => ScaleWhy::MacOs,
+        FullScreenPlatform::Wayland => ScaleWhy::Wayland,
+        FullScreenPlatform::VideoModes if !modes.modes.is_empty() && modes.mode_of(s).is_none() => ScaleWhy::NoVideoMode,
+        FullScreenPlatform::VideoModes => return None,
+    };
+    Some((s, why))
+}
+
+/// The log line for full screen's render scale: the display's size the window has, the size
+/// the scene is drawn to cost, and why it is not a video mode.
+fn render_scale_line(s: UVec2, desktop: Option<UVec2>, why: ScaleWhy) -> String {
+    let at = desktop.map_or("the display's size".to_string(), |d| format!("the display's size {}", size_text(d)));
+    format!("window: full screen borderless at {at}, the scene drawn to cost {} (render scale; {})", size_text(s), why.text())
+}
+
+/// Test aid `NVF_PLAY_TEST_RENDER_SCALE=<W>x<H>`: the scene drawn to cost that size on any
+/// platform and in any window mode, so a smoke run on Windows and Linux covers the render
+/// scale's pass (upscaler/scale.rs) where full screen keeps the video mode.
+fn test_render_scale() -> Option<UVec2> {
+    static AID: std::sync::OnceLock<Option<UVec2>> = std::sync::OnceLock::new();
+    *AID.get_or_init(|| std::env::var("NVF_PLAY_TEST_RENDER_SCALE").ok().and_then(|v| parse_size(&v)))
 }
 
 /// Split screen has the window: player 2's game always, player 1's while split screen is
@@ -714,6 +927,100 @@ fn log_mode(args: Res<Args>, modes: Res<MonitorModes>, windows: Query<&Window, W
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_screen_below_the_display_is_a_render_scale_on_macos_and_wayland() {
+        let hd = Some(UVec2::new(1920, 1080));
+        let ultrawide = UVec2::new(3440, 1440);
+        let mode = |s: UVec2| VideoMode { physical_size: s, bit_depth: 32, refresh_rate_millihertz: 60_000 };
+        let on = |platform, desktop: Option<UVec2>, sizes: &[UVec2]| MonitorModes { platform, desktop, modes: sizes.iter().map(|s| mode(*s)).collect(), ..default() };
+        let mac = on(FullScreenPlatform::MacOs, Some(ultrawide), &[ultrawide, UVec2::new(1920, 1080)]);
+        assert_eq!(full_screen_render_scale(WindowChoice::Borderless, hd, &mac, false), Some((UVec2::new(1920, 1080), ScaleWhy::MacOs)));
+        // Wayland (#5657): the monitor lists only its current mode, 3840x2160.
+        let uhd = UVec2::new(3840, 2160);
+        let wayland = on(FullScreenPlatform::Wayland, Some(uhd), &[uhd]);
+        assert_eq!(full_screen_render_scale(WindowChoice::Borderless, hd, &wayland, false), Some((UVec2::new(1920, 1080), ScaleWhy::Wayland)));
+        // Wayland even when the compositor lists the mode: it cannot be entered there.
+        let listed = on(FullScreenPlatform::Wayland, Some(uhd), &[uhd, UVec2::new(1920, 1080)]);
+        assert_eq!(full_screen_render_scale(WindowChoice::Borderless, hd, &listed, false), Some((UVec2::new(1920, 1080), ScaleWhy::Wayland)));
+        // Windows and X11: the video mode stays when the monitor has it...
+        let video = on(FullScreenPlatform::VideoModes, Some(uhd), &[uhd, UVec2::new(1920, 1080)]);
+        assert_eq!(full_screen_render_scale(WindowChoice::Borderless, hd, &video, false), None);
+        // ...and without it, the display's size with the scene at the size asked.
+        let missing = on(FullScreenPlatform::VideoModes, Some(uhd), &[uhd]);
+        assert_eq!(full_screen_render_scale(WindowChoice::Borderless, hd, &missing, false), Some((UVec2::new(1920, 1080), ScaleWhy::NoVideoMode)));
+        // Modes not known yet there: nothing until they are.
+        let unknown = on(FullScreenPlatform::VideoModes, Some(uhd), &[]);
+        assert_eq!(full_screen_render_scale(WindowChoice::Borderless, hd, &unknown, false), None);
+        for m in [&mac, &wayland, &missing] {
+            // The display's own size, a window, or split screen: no scale.
+            assert_eq!(full_screen_render_scale(WindowChoice::Borderless, None, m, false), None);
+            assert_eq!(full_screen_render_scale(WindowChoice::Windowed, hd, m, false), None);
+            assert_eq!(full_screen_render_scale(WindowChoice::Borderless, hd, m, true), None);
+            // The INI's full-screen size at (or above) the display's own: no scale, so the
+            // multisampling stays (#5424 review, point 2).
+            assert_eq!(full_screen_render_scale(WindowChoice::Borderless, m.desktop, m, false), None);
+            assert_eq!(full_screen_render_scale(WindowChoice::Borderless, Some(UVec2::new(5120, 2880)), m, false), None);
+            // The display not known yet: no scale.
+            let no_desktop = MonitorModes { desktop: None, ..m.clone() };
+            assert_eq!(full_screen_render_scale(WindowChoice::Borderless, hd, &no_desktop, false), None);
+        }
+    }
+
+    #[test]
+    fn full_screen_below_the_display_is_borderless_where_it_scales_and_a_video_mode_elsewhere() {
+        let sel = MonitorSelection::Primary;
+        let uhd = UVec2::new(3840, 2160);
+        let hd = UVec2::new(1920, 1080);
+        let m = VideoMode { physical_size: hd, bit_depth: 32, refresh_rate_millihertz: 60_000 };
+        let native = VideoMode { physical_size: uhd, ..m };
+        for platform in [FullScreenPlatform::MacOs, FullScreenPlatform::Wayland] {
+            let modes = MonitorModes { platform, desktop: Some(uhd), modes: vec![native, m], ..default() };
+            assert_eq!(desired_mode(WindowChoice::Borderless, Some(hd), false, sel, &modes), WindowMode::BorderlessFullscreen(sel), "{platform:?}");
+        }
+        let modes = MonitorModes { platform: FullScreenPlatform::VideoModes, desktop: Some(uhd), modes: vec![native, m], ..default() };
+        assert_eq!(desired_mode(WindowChoice::Borderless, Some(hd), false, sel, &modes), WindowMode::Fullscreen(sel, VideoModeSelection::Specific(m)));
+        // No such mode: borderless (and `full_screen_render_scale` scales it).
+        let modes = MonitorModes { modes: vec![native], ..modes };
+        assert_eq!(desired_mode(WindowChoice::Borderless, Some(hd), false, sel, &modes), WindowMode::BorderlessFullscreen(sel));
+    }
+
+    #[test]
+    fn the_platform_is_macos_by_the_build_and_wayland_by_the_window() {
+        use crate::hdr::WindowSystem as W;
+        assert_eq!(FullScreenPlatform::of(true, None), FullScreenPlatform::MacOs);
+        assert_eq!(FullScreenPlatform::of(false, Some(W::Wayland)), FullScreenPlatform::Wayland);
+        // XWayland is an X11 window: its video modes are used (#5657: faster there).
+        assert_eq!(FullScreenPlatform::of(false, Some(W::X11)), FullScreenPlatform::VideoModes);
+        assert_eq!(FullScreenPlatform::of(false, Some(W::Windows)), FullScreenPlatform::VideoModes);
+        assert_eq!(FullScreenPlatform::of(false, None), FullScreenPlatform::VideoModes);
+        assert!(!FullScreenPlatform::VideoModes.scales() && FullScreenPlatform::Wayland.scales() && FullScreenPlatform::MacOs.scales());
+    }
+
+    #[test]
+    fn the_render_scale_line_says_what_is_drawn_and_why() {
+        let line = render_scale_line(UVec2::new(1920, 1080), Some(UVec2::new(3840, 2160)), ScaleWhy::Wayland);
+        assert_eq!(line, "window: full screen borderless at the display's size 3840x2160, the scene drawn to cost 1920x1080 (render scale; Wayland has no video modes: a render scale)");
+        assert!(render_scale_line(UVec2::new(1920, 1080), None, ScaleWhy::NoVideoMode).contains("no video mode of that size"));
+        assert!(platform_note(FullScreenPlatform::VideoModes).is_empty());
+        assert!(platform_note(FullScreenPlatform::Wayland).contains("render scale"));
+    }
+
+    #[test]
+    fn a_wayland_monitor_s_list_offers_sizes_below_its_own() {
+        let uhd = UVec2::new(3840, 2160);
+        let one = vec![VideoMode { physical_size: uhd, bit_depth: 32, refresh_rate_millihertz: 60_000 }];
+        let wayland = MonitorModes { platform: FullScreenPlatform::Wayland, desktop: Some(uhd), modes: one.clone(), ..default() };
+        assert_eq!(wayland.sizes(), vec![UVec2::new(1920, 1080), UVec2::new(2560, 1440), UVec2::new(2880, 1620), uhd]);
+        // Even sizes, none under 640x480.
+        let odd = MonitorModes { desktop: Some(UVec2::new(2560, 1080)), modes: vec![], ..wayland.clone() };
+        assert!(odd.sizes().iter().all(|s| s.x % 2 == 0 && s.y % 2 == 0), "{:?}", odd.sizes());
+        let small = MonitorModes { desktop: Some(UVec2::new(800, 600)), modes: vec![], ..wayland.clone() };
+        assert_eq!(small.sizes(), vec![UVec2::new(800, 600)]);
+        // Elsewhere only the monitor's own modes.
+        let x11 = MonitorModes { platform: FullScreenPlatform::VideoModes, ..wayland };
+        assert_eq!(x11.sizes(), vec![uhd]);
+    }
 
     #[test]
     fn the_line_names_the_surface_size_and_the_size_asked_when_they_differ() {
@@ -918,5 +1225,58 @@ mod tests {
         assert_eq!(enter.as_deref(), Some("window: surface 1280x721 physical, 1280x721 logical, scale 1.000"));
         let full = surface_line(&mut s, fs, UVec2::new(3840, 2161), Vec2::new(3840.0, 2161.0), 1.0, "1280x720");
         assert_eq!(full.as_deref(), Some("window: surface 3840x2161 physical, 3840x2161 logical, scale 1.000"));
+    }
+
+    #[test]
+    fn exclusive_full_screen_defers_to_borderless_during_handoff() {
+        let m = VideoMode { physical_size: UVec2::new(1366, 768), bit_depth: 32, refresh_rate_millihertz: 144_000 };
+        let sel = MonitorSelection::Primary;
+        let modes = MonitorModes { desktop: Some(UVec2::new(2560, 1440)), modes: vec![m], ..default() };
+        // During handoff (old run leaving or new run waiting): borderless instead of exclusive (#3393).
+        assert_eq!(desired_mode(WindowChoice::Borderless, Some(UVec2::new(1366, 768)), true, sel, &modes), WindowMode::BorderlessFullscreen(sel));
+        // Once handoff finishes: enters the chosen exclusive video mode.
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(desired_mode(WindowChoice::Borderless, Some(UVec2::new(1366, 768)), false, sel, &modes), WindowMode::Fullscreen(sel, VideoModeSelection::Specific(m)));
+        // Windowed mode stays windowed either way.
+        assert_eq!(desired_mode(WindowChoice::Windowed, Some(UVec2::new(1366, 768)), true, sel, &modes), WindowMode::Windowed);
+        // Native desktop full screen stays borderless either way.
+        assert_eq!(desired_mode(WindowChoice::Borderless, None, false, sel, &modes), WindowMode::BorderlessFullscreen(sel));
+    }
+
+    #[test]
+    fn watch_monitor_does_not_record_desktop_size_while_hidden_new_run_waits_for_exclusive() {
+        let mut world = World::new();
+        world.init_resource::<MonitorChoice>();
+        world.init_resource::<MonitorModes>();
+        world.insert_resource(FullScreenSize(Some(UVec2::new(1366, 768))));
+        world.insert_resource(crate::handoff::Hidden::new(std::path::PathBuf::new(), false));
+        let mon = world.spawn((
+            Monitor {
+                name: Some("DISPLAY2".into()),
+                physical_height: 768,
+                physical_width: 1366,
+                physical_position: IVec2::ZERO,
+                refresh_rate_millihertz: Some(144_000),
+                scale_factor: 1.0,
+                video_modes: vec![
+                    VideoMode { physical_size: UVec2::new(1366, 768), bit_depth: 32, refresh_rate_millihertz: 144_000 },
+                    VideoMode { physical_size: UVec2::new(2560, 1440), bit_depth: 32, refresh_rate_millihertz: 144_000 },
+                ],
+            },
+            PrimaryMonitor,
+        )).id();
+        world.spawn((Window { mode: WindowMode::BorderlessFullscreen(MonitorSelection::Entity(mon)), ..default() }, PrimaryWindow, OnMonitor(mon)));
+        let mut sched = Schedule::default();
+        sched.add_systems(watch_monitor);
+        sched.run(&mut world);
+        // While Hidden is not released, 1366x768 must not be recorded as the native desktop size.
+        assert_eq!(world.resource::<MonitorModes>().desktop, None);
+        // Once the old run exits and Hidden is removed (monitor back at 2560x1440), desktop is recorded.
+        world.remove_resource::<crate::handoff::Hidden>();
+        let mut m = world.get_mut::<Monitor>(mon).unwrap();
+        m.physical_width = 2560;
+        m.physical_height = 1440;
+        sched.run(&mut world);
+        assert_eq!(world.resource::<MonitorModes>().desktop, Some(UVec2::new(2560, 1440)));
     }
 }

@@ -32,6 +32,12 @@
 //! `test aid: not ready after 60 s; the aids go on (missing: …)` and starts them anyway.
 //! `--run-seconds` is lengthened by the wait.
 //!
+//! With `NVF_PLAY_TEST_WAIT_CROSSING=1` as well, the same aids' clock stands still while a
+//! seamless door's crossing moves the player, a held black included, and goes on from
+//! there after it ([`wait_crossings`]): a scenario's next E then comes once the first
+//! crossing into a place never drawn is over, however long its pipelines take on the
+//! machine (#7325). `--run-seconds` is lengthened by the crossings too.
+//!
 //! - `NVF_PLAY_TEST_START_SETTINGS=<key>[,…]`: switch these rows of the settings page on at
 //!   the start, once the INI is read, as a click on each row would (`settings: <key> on`);
 //!   a row on already stays on.
@@ -40,10 +46,16 @@
 //!   one colour and that colour's brightest channel ([`one_colour`]: `<n> % of the view is one
 //!   colour (level <l> of 255)`), for a scenario to check without reading the file: a view the
 //!   world is not drawn into is one bright colour, a black one one dark colour.
+//! - `NVF_PLAY_TEST_SHOT_LEVELS=1`: each of those shots also logs the mean colour of two bands
+//!   of the view ([`band_levels`]: `levels top (r, g, b), ground (r, g, b)`), the top three tenths
+//!   (the sky in a level view) and the rows from 55 % to 80 % down (the ground before the
+//!   player, above the HUD), 0-255 a channel, for a scenario to check how bright the sky and the
+//!   ground are drawn (#6054).
 //! - `NVF_PLAY_TEST_SHOT_DIFF=1`: each of those shots also logs how far it is from the one before
 //!   and from the one before that ([`picture_difference`]), with the tolerance that gives another
 //!   pair as far apart in time ([`difference_tolerance`]), for a scenario that switches something
-//!   between shots of one still view. Only in tests, debug builds and builds with the `dev-aids`
+//!   between shots of one still view; to three decimals, so a scenario's comparison of the
+//!   printed values is not decided by rounding (#8049). Only in tests, debug builds and builds with the `dev-aids`
 //!   feature (nvforever dev_aids.rs).
 //! - `NVF_PLAY_TEST_SHOTS=<seconds>[:<path.png>][,...]`: save a screenshot at each time,
 //!   to the path given, else as `play-<seconds>s.png` in `NVF_PLAY_TEST_SHOT_DIR`
@@ -67,7 +79,8 @@
 //!   unless carried, and equips it (`World::equip`; a weapon for the player body to draw).
 //! - `NVF_PLAY_TEST_MOVE=<seconds>:<forward>:<right>[:walk][,...]` holds the movement keys
 //!   from each time on: `forward` and `right` in −1..1 (W/S, D/A), `walk` as Shift held;
-//!   `<seconds>:0:0` stops.
+//!   `<seconds>:0:0` stops. Each change is logged with where the player's feet are then
+//!   (`test aid: movement keys forward 1 right 0, feet at (x, y, z)`).
 //! - `NVF_PLAY_TEST_CONTROL=<seconds>:<what>[,...]` presses a control at each time:
 //!   `sneak` (Left Ctrl), `weapon` (R), `aim` (the right mouse button, pressed or
 //!   released), `view` (F), `jump` (Space), `zoom=<units>` (the third-person distance),
@@ -77,7 +90,9 @@
 //!   `swap` (Ammo Swap), `aimactor` (turn the view to the nearest actor's aim point: its
 //!   torso, or the middle of its single capsule), `aimflat` (face the nearest actor
 //!   with the view level, as a player looking ahead at a short creature), `aimcorpse` (to the trunk of the
-//!   nearest ragdoll), `aimnpc` (the same, NPCs only),
+//!   nearest ragdoll), `aimmate` (to the nearest other co-op player here, one that is down
+//!   first: where its body lies, else its feet; its stand-in has no hit volume for `aimref`),
+//!   `aimnpc` (the same, NPCs only),
 //!   `aimnpc=<share>` (at that share of the NPC's height, 0 feet to 1 top: the head or
 //!   legs for limb hits; `aimnpc=<share>:<ref>` the same at the placed NPC `<ref>` (FormID hex)
 //!   only, whatever stands nearer; `aimnpc=<share>@<n>` at that height over body part `n`'s centre,
@@ -166,7 +181,7 @@
 //! view (as with `--auto-walk`). Not the aids that only measure ([`MEASURING_AIDS`]:
 //! `NVF_PLAY_TEST_SAMPLE`, `NVF_PLAY_TEST_PROFILE`, `NVF_PLAY_TEST_PROFILE_COUNTS`,
 //! `NVF_PLAY_TEST_PROFILE_HITCH_MS`, `NVF_PLAY_TEST_PROFILE_HITCH_SPANS`,
-//! `NVF_PLAY_TEST_TILE_COUNTS`, `NVF_PLAY_TEST_HITVOL_SCAN`,
+//! `NVF_PLAY_TEST_PROFILE_SOLVER_SPANS`, `NVF_PLAY_TEST_TILE_COUNTS`, `NVF_PLAY_TEST_HITVOL_SCAN`,
 //! `NVF_PLAY_TEST_HITVOL_COMPARE`, `NVF_PLAY_TEST_MOD_LOG`, `NVF_PLAY_TEST_GAME_DIGEST`,
 //! `NVF_PLAY_TEST_POSE_WATCH`, `NVF_PLAY_TEST_BODY_WATCH`, and `NVF_PLAY_TEST_MUTE`, which
 //! only silences the output device, `crate::audio_out`): with them alone the run is played by
@@ -284,6 +299,8 @@ enum Press {
     AimActor,
     AimFlat,
     AimCorpse,
+    /// `aimmate`: the nearest other co-op player here ([`nearest_mate`]).
+    AimMate,
     AimNpc,
     AimNpcAt(f32),
     /// A share of one named NPC's height (`aimnpc=<share>:<ref>`).
@@ -317,6 +334,7 @@ fn press(rest: &str) -> Result<Press, String> {
         "aimactor" => Press::AimActor,
         "aimflat" => Press::AimFlat,
         "aimcorpse" => Press::AimCorpse,
+        "aimmate" => Press::AimMate,
         "aimnpc" => Press::AimNpc,
         "aimvats" => Press::AimVats,
         _ => {
@@ -341,7 +359,7 @@ fn press(rest: &str) -> Result<Press, String> {
             } else if let Some(Ok((y, p))) = rest.strip_prefix("orbit=").map(look_angles) {
                 Press::Orbit(y, p)
             } else {
-                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, fire, reload, swap or aimactor"));
+                return Err(format!("{rest:?}: expected sneak, weapon, aim, view, jump, zoom=<units>, orbit=<yaw>:<pitch>, release, fire, reload, swap, aimactor or aimmate"));
             }
         }
     })
@@ -550,12 +568,14 @@ fn take_due<T: Clone>(due: &mut Vec<(f32, T)>, now: f32) -> Vec<T> {
 /// for anyone also sets `NVF_PLAY_TEST_UNATTENDED`, which does nothing but drive the run:
 /// `drives_run` looks at the name alone, so any value counts, and a load's new run drops it
 /// like any driving aid (`profile-slow-frames`).
-pub const MEASURING_AIDS: [&str; 13] = [
+pub const MEASURING_AIDS: [&str; 14] = [
     "NVF_PLAY_TEST_SAMPLE",
     "NVF_PLAY_TEST_PROFILE",
     "NVF_PLAY_TEST_PROFILE_COUNTS",
     "NVF_PLAY_TEST_PROFILE_HITCH_MS",
     "NVF_PLAY_TEST_PROFILE_HITCH_SPANS",
+    // Keeps rapier's own spans in the profile build (nvforever profile.rs, #2871).
+    "NVF_PLAY_TEST_PROFILE_SOLVER_SPANS",
     "NVF_PLAY_TEST_TILE_COUNTS",
     "NVF_PLAY_TEST_HITVOL_SCAN",
     "NVF_PLAY_TEST_HITVOL_COMPARE",
@@ -636,7 +656,13 @@ fn drop_desktop_input(
     }
 }
 
-fn drop_desktop_pads(mut commands: Commands, pads: Query<Entity, With<Gamepad>>, presses: Option<Res<RealPresses>>) {
+/// A controller an aid makes stand in for a real one (split screen's stand-in controllers,
+/// nvforever `split::test_pads`): not the desktop's, so an unattended run keeps it
+/// ([`drop_desktop_pads`]; #7387: they were left out with the desktop's).
+#[derive(Component, Debug, Clone, Copy, Default)]
+pub struct AidPad;
+
+fn drop_desktop_pads(mut commands: Commands, pads: Query<Entity, (With<Gamepad>, Without<AidPad>)>, presses: Option<Res<RealPresses>>) {
     let scripted = presses.and_then(|p| p.pad);
     for pad in pads.iter().filter(|p| Some(*p) != scripted) {
         info!("test aid: a controller of the desktop ({pad}) left out (an unattended run)");
@@ -802,6 +828,28 @@ pub(crate) fn wait_ready(
     }
 }
 
+/// `NVF_PLAY_TEST_WAIT_CROSSING=1`: the world aids' clock stands still while a seamless
+/// door's crossing moves the player (`crate::pause::WorldAidClock::crossing`), so a step
+/// due during a held black comes once it is over; logs `test aid: the world aids' clock
+/// stood still <s> s for a seamless crossing` as each crossing ends [design, #7325]. It
+/// reads the aids' clock from its parts, as [`wait_ready`] does.
+pub(crate) fn wait_crossings(
+    (time, play_clock): (Res<Time>, Res<crate::pause::PlayClock>),
+    staged: Option<Res<crate::seamless::Staged>>,
+    clock: Option<ResMut<crate::pause::WorldAidClock>>,
+) {
+    let Some(mut clock) = clock.filter(|c| c.waits_crossings()) else { return };
+    let now = time.elapsed_secs() + play_clock.stopped_secs();
+    let under_way = staged.as_deref().is_some_and(|s| s.crossing());
+    // Nothing to write between crossings.
+    if !under_way && !clock.crossing_under_way() {
+        return;
+    }
+    if let Some(stood) = clock.crossing(under_way, now) {
+        info!("test aid: the world aids' clock stood still {stood:.2} s for a seamless crossing (NVF_PLAY_TEST_WAIT_CROSSING)");
+    }
+}
+
 /// Scheduled actions.
 #[derive(Resource, Default)]
 struct Aids {
@@ -834,6 +882,10 @@ pub(crate) fn setup(app: &mut App) {
     if crate::pause::WorldAidClock::from_env().waits_ready() {
         app.add_systems(Startup, || info!("test aid: NVF_PLAY_TEST_WAIT_READY: the aids wait until the game is fully loaded, then count from 0"))
             .add_systems(Update, wait_ready.in_set(PlaySet::Input).before(crate::control::read_controls));
+    }
+    if crate::pause::WorldAidClock::from_env().waits_crossings() {
+        app.add_systems(Startup, || info!("test aid: NVF_PLAY_TEST_WAIT_CROSSING: the world aids' clock stands still while a seamless crossing is under way"))
+            .add_systems(Update, wait_crossings.in_set(PlaySet::Input).before(crate::control::read_controls));
     }
     activation_sweep::setup(app);
     // The test aid and the debug switch of the same name do the same; only the test aid
@@ -922,7 +974,7 @@ pub(crate) fn setup(app: &mut App) {
     }
     app.insert_resource(aids).add_systems(
         Update,
-        (take_shots, face_reference, goto_and_look, keys_and_controls).chain().in_set(PlaySet::Input).after(crate::control::read_controls),
+        (take_shots, face_reference, goto_and_look.after(crate::player::mouse_look), keys_and_controls).chain().in_set(PlaySet::Input).after(crate::control::read_controls),
     );
 }
 
@@ -938,11 +990,13 @@ fn keys_and_controls(
     play: Res<crate::PlayWorld>,
     mut sim: ResMut<SimState>,
     mut flashlight: ResMut<crate::flashlight::Flashlight>,
-    (vats, script): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>),
+    (vats, script, mates): (Res<crate::vats_mode::VatsMode>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::coop_mates::SocialMates>>),
 ) {
     let Some(now) = time.world_secs() else { return };
     for m in take_due(&mut aids.moves, now) {
-        info!("test aid: movement keys forward {} right {}{}", m.forward, m.right, if m.walk { " walking" } else { "" });
+        // Where the feet are when the keys change: a run can check how far each hold went.
+        let feet = phys.player.as_ref().map(|c| format!(", feet at ({:.0}, {:.0}, {:.0})", c.feet[0], c.feet[1], c.feet[2])).unwrap_or_default();
+        info!("test aid: movement keys forward {} right {}{}{feet}", m.forward, m.right, if m.walk { " walking" } else { "" });
         aids.held = Some(m);
     }
     if let Some(m) = aids.held {
@@ -976,6 +1030,7 @@ fn keys_and_controls(
                 player.pitch = 0.0;
             }
             Press::AimCorpse => aim_at_nearest_corpse(&phys, &mut player, cross.as_ref()),
+            Press::AimMate => aim_at_nearest_mate(mates.as_deref().map_or(&[][..], |m| &m.mates), &mut player, cross.as_ref()),
             Press::AimNpc => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| play.index.refs.get(&id).is_some_and(|e| &e.sig == b"ACHR"), None),
             Press::AimNpcAt(h) => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| play.index.refs.get(&id).is_some_and(|e| &e.sig == b"ACHR"), Some(Aim::Share(h))),
             Press::AimNpcRef(h, r) => aim_at_nearest_actor(&phys, &mut player, cross.as_ref(), |id| id == r, Some(Aim::Share(h))),
@@ -1079,6 +1134,29 @@ fn aim_at_nearest_corpse(phys: &PhysState, player: &mut Player, cross: Option<&C
     info!("test aid: aiming at the corpse of {id:08X} ({:.0} units away, at ({:.0}, {:.0}, {:.0}))", d2(c).sqrt(), c[0], c[1], c[2]);
 }
 
+/// The other co-op player `aimmate` aims at, and where: of those here and in touch, a down
+/// one first, then the nearest to `eye`; a down one where its body lies
+/// ([`crate::coop_mates::Mate::body`], the point a revive aims at), else its feet.
+pub(crate) fn nearest_mate(mates: &[crate::coop_mates::Mate], eye: [f32; 3]) -> Option<(&crate::coop_mates::Mate, [f32; 3])> {
+    let d2 = |c: [f32; 3]| (c[0] - eye[0]).powi(2) + (c[1] - eye[1]).powi(2) + (c[2] - eye[2]).powi(2);
+    mates
+        .iter()
+        .filter(|m| m.here && !m.lost)
+        .map(|m| (m, if m.down { m.body.unwrap_or(m.feet) } else { m.feet }))
+        .min_by(|a, b| b.0.down.cmp(&a.0.down).then(d2(a.1).total_cmp(&d2(b.1))))
+}
+
+fn aim_at_nearest_mate(mates: &[crate::coop_mates::Mate], player: &mut Player, cross: Option<&Crosshair>) {
+    let eye = player.eye();
+    let Some((m, c)) = nearest_mate(mates, eye) else {
+        warn!("test aid: aimmate: no other player here");
+        return;
+    };
+    (player.heading, player.pitch) = Crosshair::aim_at(cross, eye, c);
+    let d = ((c[0] - eye[0]).powi(2) + (c[1] - eye[1]).powi(2) + (c[2] - eye[2]).powi(2)).sqrt();
+    info!("test aid: aiming at player {} ({}{}) at ({:.0}, {:.0}, {:.0}), {d:.0} units away, from the eye at ({:.0}, {:.0}, {:.0})", m.id, m.name, if m.down { ", down" } else { "" }, c[0], c[1], c[2], eye[0], eye[1], eye[2]);
+}
+
 fn take_shots(time: crate::pause::AidTime, mut aids: ResMut<Aids>, mut commands: Commands) {
     let Some(now) = time.world_secs() else { return };
     for path in take_due(&mut aids.shots, now) {
@@ -1100,13 +1178,30 @@ fn take_shots(time: crate::pause::AidTime, mut aids: ResMut<Aids>, mut commands:
                 for ((was, pixels), which) in last.iter().rev().zip(["the shot before", "two shots before"]) {
                     if *was == shot.0 {
                         let (levels, changed) = picture_difference(pixels, data, was.0 as usize, was.1 as usize);
-                        info!("test aid: {name}: {levels:.2} levels of 255 from {which} (tolerance {:.2}), {changed:.1} % of the view changed", difference_tolerance(levels));
+                        // Three decimals: a scenario compares these printed values, and at two a tie
+                        // decided its strict comparisons (#8049).
+                        info!("test aid: {name}: {levels:.3} levels of 255 from {which} (tolerance {:.3}), {changed:.1} % of the view changed", difference_tolerance(levels));
                     }
                 }
                 if last.len() == 2 {
                     last.remove(0);
                 }
                 last.push(shot);
+            });
+        }
+        if std::env::var_os("NVF_PLAY_TEST_SHOT_LEVELS").is_some() {
+            let name = name.clone();
+            shot.observe(move |ev: On<ScreenshotCaptured>| {
+                let size = ev.image.texture_descriptor.size;
+                let bgra = matches!(ev.image.texture_descriptor.format, bevy::render::render_resource::TextureFormat::Bgra8Unorm | bevy::render::render_resource::TextureFormat::Bgra8UnormSrgb);
+                if let Some(data) = ev.image.data.as_deref() {
+                    let (w, h) = (size.width as usize, size.height as usize);
+                    let [top, ground] = [(0.0, 0.3), (0.55, 0.8)].map(|(a, b)| band_levels(data, w, h, a, b, bgra));
+                    info!(
+                        "test aid: {name}: levels top ({:.1}, {:.1}, {:.1}), ground ({:.1}, {:.1}, {:.1})",
+                        top[0], top[1], top[2], ground[0], ground[1], ground[2]
+                    );
+                }
             });
         }
         if std::env::var_os("NVF_PLAY_TEST_SHOT_FLATNESS").is_some() {
@@ -1160,6 +1255,26 @@ fn picture_difference(a: &[u8], b: &[u8], width: usize, height: usize) -> (f64, 
 /// brightest channel (the lower end of its level, 0-248). A view the world has not been drawn
 /// into is one colour (#1520): the clear colour, bright; a black one is one dark colour.
 /// `pixels`: four bytes each, row by row.
+/// Test aid `NVF_PLAY_TEST_SHOT_LEVELS`: the mean red, green and blue (0-255) of the rows from
+/// `from` to `to` (shares of the height, top down), every fourth pixel of every fourth row.
+/// `pixels`: four bytes each, row by row, blue first when `bgra`.
+fn band_levels(pixels: &[u8], width: usize, height: usize, from: f64, to: f64, bgra: bool) -> [f64; 3] {
+    let rows = |share: f64| ((height as f64 * share) as usize).min(height);
+    let (mut sum, mut seen) = ([0u64; 3], 0u64);
+    for y in (rows(from)..rows(to)).step_by(4) {
+        for x in (0..width).step_by(4) {
+            if let Some(p) = pixels.get((y * width + x) * 4..(y * width + x) * 4 + 3) {
+                let rgb = if bgra { [p[2], p[1], p[0]] } else { [p[0], p[1], p[2]] };
+                for (s, c) in sum.iter_mut().zip(rgb) {
+                    *s += u64::from(c);
+                }
+                seen += 1;
+            }
+        }
+    }
+    sum.map(|s| s as f64 / seen.max(1) as f64)
+}
+
 fn one_colour(pixels: &[u8], width: usize, height: usize) -> (u32, u8) {
     let mut counts = std::collections::HashMap::<[u8; 3], u32>::new();
     let mut seen = 0u32;
@@ -1214,6 +1329,7 @@ fn goto_and_look(
     mut stats: ResMut<crate::control::LockStats>,
     (driven, kill_cam): (Option<Res<crate::player::ViewDriven>>, Option<Res<crate::kill_cam::KillCam>>),
     (state, zoom): (Res<State<crate::PlayState>>, Option<Res<crate::dialogue_zoom::DialogueZoom>>),
+    mut turned: Option<ResMut<crate::player::LookTurn>>,
 ) {
     let now = time.stage_secs().unwrap_or(f32::NEG_INFINITY);
     if phys.player.is_some() {
@@ -1261,12 +1377,39 @@ fn goto_and_look(
             continue;
         }
         info!("test aid: look heading {:.1} pitch {:.1}", h.to_degrees(), p.to_degrees());
+        let before = (player.heading, player.pitch);
         (player.heading, player.pitch) = (h, p);
+        // A mouse turn, as the scripts' GetCameraMovement sees it (`player::tell_look_turn`).
+        if let Some(t) = turned.as_deref_mut() {
+            t.0 = crate::player::look_turn(before, (h, p));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn aimmate_takes_a_down_player_first_at_its_body_and_skips_the_absent() {
+        use crate::coop_mates::Mate;
+        let mate = |id, feet: [f32; 3], down, body, here, lost| Mate { id, feet, down, body, here, lost, ..Default::default() };
+        let eye = [0.0, 0.0, 120.0];
+        let near_up = mate(2, [50.0, 0.0, 0.0], false, None, true, false);
+        let far_down = mate(1, [200.0, 0.0, 0.0], true, Some([210.0, 30.0, 10.0]), true, false);
+        let mates = [near_up.clone(), far_down];
+        let (m, at) = super::nearest_mate(&mates, eye).unwrap();
+        assert_eq!((m.id, at), (1, [210.0, 30.0, 10.0]));
+        // Down with its body not known yet: its feet.
+        let feet_only = [mate(1, [80.0, 0.0, 0.0], true, None, true, false)];
+        assert_eq!(super::nearest_mate(&feet_only, eye).unwrap().1, [80.0, 0.0, 0.0]);
+        // Up players only: the nearest, at its feet.
+        let ups = [mate(3, [300.0, 0.0, 0.0], false, None, true, false), near_up];
+        assert_eq!(super::nearest_mate(&ups, eye).map(|(m, at)| (m.id, at)), Some((2, [50.0, 0.0, 0.0])));
+        // Elsewhere or out of touch: no one.
+        let gone = [mate(1, [10.0, 0.0, 0.0], true, None, false, false), mate(2, [10.0, 0.0, 0.0], true, None, true, true)];
+        assert!(super::nearest_mate(&gone, eye).is_none());
+        assert!(super::nearest_mate(&[], eye).is_none());
+    }
+
     #[test]
     fn a_flat_view_is_one_colour_and_a_varied_one_is_not() {
         let (w, h) = (64, 40);
@@ -1279,6 +1422,29 @@ mod tests {
         hud[(h * 4 / 5) * w * 4..].fill(0);
         assert_eq!(one_colour(&hud, w, h), (100, 144));
         assert_eq!(one_colour(&[0u8, 0, 0, 255].repeat(w * h), w, h), (100, 0), "a black view: one dark colour");
+    }
+
+    /// A red sky over a black ground (#6054): the top band reads the sky's colour, the ground
+    /// band the ground's, in red, green, blue order whichever way the window stores them.
+    #[test]
+    fn band_levels_read_sky_and_ground_apart() {
+        let (w, h) = (64, 40);
+        let mut rgba = Vec::with_capacity(w * h * 4);
+        for y in 0..h {
+            let c: [u8; 4] = if y < h / 2 { [200, 60, 40, 255] } else { [10, 0, 4, 255] };
+            for _ in 0..w {
+                rgba.extend_from_slice(&c);
+            }
+        }
+        assert_eq!(band_levels(&rgba, w, h, 0.0, 0.3, false), [200.0, 60.0, 40.0]);
+        assert_eq!(band_levels(&rgba, w, h, 0.55, 0.8, false), [10.0, 0.0, 4.0]);
+        let bgra: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+        assert_eq!(band_levels(&bgra, w, h, 0.0, 0.3, true), [200.0, 60.0, 40.0]);
+        // Half sky, half ground: the mean of the two.
+        assert_eq!(band_levels(&rgba, w, h, 0.0, 1.0, false), [105.0, 30.0, 22.0]);
+        // An empty band or picture reads 0, not NaN.
+        assert_eq!(band_levels(&rgba, w, h, 0.5, 0.5, false), [0.0; 3]);
+        assert_eq!(band_levels(&[], 0, 0, 0.0, 1.0, false), [0.0; 3]);
     }
 
     use super::*;
@@ -1464,6 +1630,7 @@ mod tests {
         assert!(!drives_run("NVF_PLAY_TEST_PROFILE"));
         assert!(!drives_run("NVF_PLAY_TEST_PROFILE_HITCH_MS"));
         assert!(!drives_run("NVF_PLAY_TEST_PROFILE_HITCH_SPANS"));
+        assert!(!drives_run("NVF_PLAY_TEST_PROFILE_SOLVER_SPANS"));
         assert!(!drives_run("NVF_PLAY_TEST_TILE_COUNTS"));
         // The mod log's run is the owner's, by hand: with the aid driving it the cursor
         // was not grabbed and the mouse did not turn the view (the first run of 2026-11-12).
@@ -1496,6 +1663,7 @@ mod tests {
         assert_eq!(press("weapon").unwrap(), Press::Weapon);
         assert_eq!(press("fire").unwrap(), Press::Fire);
         assert_eq!(press("aimactor").unwrap(), Press::AimActor);
+        assert_eq!(press("aimmate").unwrap(), Press::AimMate);
         assert_eq!(press("aimflat").unwrap(), Press::AimFlat);
         assert_eq!(press("aimnpc=0.9").unwrap(), Press::AimNpcAt(0.9));
         assert_eq!(press("aimnpc=0.95@0").unwrap(), Press::AimNpcOver(0.95, 0));

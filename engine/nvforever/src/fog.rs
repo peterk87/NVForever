@@ -4,7 +4,8 @@
 //! world shader reaches through `main_pass_post_lighting_processing`: NIF materials,
 //! terrain, trees, grass, water) a curve of the game's kind, the share of fog colour
 //! being ((distance − near) / (far − near))^power, clamped to 0..1 [hypothesis, fitted
-//! to Dead Money's frames]. It takes the place of Bevy's atmospheric fog, which nothing
+//! to Dead Money's frames]; indoors the curve is a straight line whatever power the cell
+//! stores ([`interior_power`], #5330). It takes the place of Bevy's atmospheric fog, which nothing
 //! here uses: [`falloff`] packs near, far and power where that fog keeps its extinction.
 
 use bevy::pbr::FogFalloff;
@@ -169,6 +170,20 @@ pub fn falloff(near: f32, far: f32, power: f32, display: bool, emissive_scale: f
     }
 }
 
+/// The power the interior fog's curve takes for a cell's stored fog power (XCLL, or its
+/// lighting template's): 1, a straight line from near to far, whatever is stored
+/// [hypothesis, #5330; world.md §6 "Fog power"]. The power curve was fitted on exterior
+/// frames only (Dead Money's Villa, the Mojave); no interior with a power other than 1 was
+/// compared with the original, and the first one seen, Calvert Mansion (DLC04Mansion01:
+/// 0..3,000, power 0.5), drew a third of its brown fog on walls 300 units away where the
+/// original shows far less. The stored power stays readable (GetInteriorLightingTraitNumeric)
+/// and in the log; only the drawn curve ignores it.
+/// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+/// contested-rule: interior-fog-power [observed: #5330, NVForever's Calvert Mansion against a tester's account of the original] [hypothesis: a straight line indoors; the power curve was fitted outdoors only]
+pub fn interior_power(_stored: f32) -> f32 {
+    1.0
+}
+
 /// The share of fog colour at `distance`, as the patched shader computes it.
 pub fn share(near: f32, far: f32, power: f32, distance: f32) -> f32 {
     let t = ((distance - near) / (far - near).max(1.0)).clamp(0.0, 1.0);
@@ -209,5 +224,23 @@ mod tests {
         assert!((share(1_000.0, 5_000.0, 1.0, 2_000.0) - 0.25).abs() < 1e-6);
         assert_eq!(share(350.0, 15_000.0, 0.21, 100.0), 0.0);
         assert_eq!(share(0.0, 100.0, 0.5, 1e6), 1.0);
+    }
+
+    /// #5330: indoors the stored fog power does not shape the curve. A made-up interior of
+    /// the kind seen (fog 0..2,000, power 0.5): a wall 200 units away takes a tenth of the fog
+    /// colour, not a third; powers above 1 are a straight line too.
+    /// Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
+    /// contested-rule: interior-fog-power [observed: #5330, NVForever's Calvert Mansion against a tester's account of the original] [hypothesis: a straight line indoors; the power curve was fitted outdoors only]
+    #[test]
+    fn interior_fog_is_a_straight_line_whatever_the_stored_power() {
+        for stored in [0.5, 0.6, 1.0, 1.5, 2.0, 0.0, -1.0] {
+            assert_eq!(interior_power(stored), 1.0, "stored power {stored}");
+        }
+        let room = |d: f32| share(0.0, 2_000.0, interior_power(0.5), d);
+        assert!((room(200.0) - 0.1).abs() < 1e-6);
+        assert!((room(1_000.0) - 0.5).abs() < 1e-6);
+        assert_eq!(room(2_000.0), 1.0);
+        // The curve as it was drawn before: about a third of the fog at 200 units.
+        assert!((share(0.0, 2_000.0, 0.5, 200.0) - 0.316).abs() < 0.001);
     }
 }

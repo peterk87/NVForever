@@ -1663,7 +1663,7 @@ fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: G
             continue;
         }
         let (lo, schema, index, hide, vfs) = (world.lo, world.schema, world.index, hide.to_vec(), vfs.clone());
-        let task = nvf_assets::read_pool::spawn_bulk(async move { list_cell(lo, schema, index, &refs, &hide, inner, |p| vfs.exists(p)) });
+        let task = nvf_assets::read_pool::spawn_measured(async move { list_cell(lo, schema, index, &refs, &hide, inner, |p| vfs.exists(p)) });
         st.listing.insert(c, task);
     }
 }
@@ -1693,7 +1693,7 @@ pub fn candidates(cells: &[(i32, Option<bool>, Arc<CellList>)], tris_of: &HashMa
 fn start_fit(st: &mut DistantState, want: &[Grid], centre: Grid, blocks: &BlockContents) {
     let cells: FitCells = want.iter().filter_map(|c| Some((steps(*c, centre), blocks.segment(*c), st.listed.get(c)?.clone()))).collect();
     let (tris_of, reach) = (st.tris_of.clone(), st.reach);
-    let task = nvf_assets::read_pool::spawn_bulk(async move { fit_budget(&candidates(&cells, &tris_of, centre), reach, SIZE_RATIO, FULL_TRIANGLE_BUDGET) });
+    let task = nvf_assets::read_pool::spawn_measured(async move { fit_budget(&candidates(&cells, &tris_of, centre), reach, SIZE_RATIO, FULL_TRIANGLE_BUDGET) });
     st.fitting = Some((task, centre, reach));
 }
 
@@ -2547,6 +2547,25 @@ mod tests {
         let near_cap = Budget { retained: FULL_TRIANGLE_BUDGET - 10_000, reserved: 0, fading: 0 };
         assert!(!admits(near_cap, 0, 80_000, FULL_TRIANGLE_BUDGET), "without credit: existing model would be dropped");
         assert!(admits(near_cap, 80_000, 80_000, FULL_TRIANGLE_BUDGET), "with credit: existing model is preserved");
+    }
+
+    /// `DistantState::is_full_drawn` reports true only for `Choice::Full` references whose
+    /// distant cell has faded past 0.5, so distant lights suppress synthetic glows only once
+    /// the real full model is visibly drawn.
+    #[test]
+    fn is_full_drawn_requires_choice_full_and_level_above_half() {
+        let mut st = DistantState::default();
+        let mut s = drawn_cell(0, None);
+        s.plan.insert(10, Choice::Full);
+        s.plan.insert(11, Choice::Lod);
+        s.level = 0.4;
+        st.cells.insert((4, 0), s);
+        assert!(!st.is_full_drawn((4, 0), 10), "under 0.5 fade level");
+        st.cells.get_mut(&(4, 0)).unwrap().level = 0.75;
+        assert!(st.is_full_drawn((4, 0), 10), "Choice::Full past 0.5");
+        assert!(!st.is_full_drawn((4, 0), 11), "Choice::Lod is not full-drawn");
+        assert!(!st.is_full_drawn((4, 0), 99), "missing ref");
+        assert!(!st.is_full_drawn((5, 0), 10), "missing cell");
     }
 
     /// The re-judge scan goes on where it stopped, in a stable order, so every cell is

@@ -291,9 +291,13 @@ pub fn spawn(exe: &Path, args: &[String], mod_layers: &[PathBuf]) -> std::io::Re
     crate::launch::check_command_line(exe, args, mod_layers, cfg!(windows))?;
     let mut c = Command::new(exe);
     c.args(args);
-    for layer in mod_layers {
-        c.arg("--mod-layer");
-        c.arg(layer);
+    if mod_layers.is_empty() {
+        c.arg("--no-mod-layers");
+    } else {
+        for layer in mod_layers {
+            c.arg("--mod-layer");
+            c.arg(layer);
+        }
     }
     if let Some(dir) = exe.parent() {
         c.current_dir(dir);
@@ -959,7 +963,11 @@ mod tests {
         assert!(window.contains("split_once(['x', 'X'])") && window.contains("s.x >= 320 && s.y >= 240 && s.x <= 16384 && s.y <= 16384"));
         assert!(window.contains("Borderless"));
         let play = read("nvf-play/src/settings.rs");
-        assert!(play.contains("pub const SECTION: &str = \"Settings\";") && play.contains("\"1\" | \"true\" | \"on\" | \"yes\" => Some(true)"));
+        // The words a switch reads as on are the layout crate's since the launcher reads them
+        // too (`nvf_settings_layout::parse_switch`); nvf-play hands its own `parse_switch` on to it.
+        let layout = read("../crates/nvf-settings-layout/src/lib.rs");
+        assert!(play.contains("pub const SECTION: &str = \"Settings\";") && play.contains("nvf_settings_layout::parse_switch(v)"));
+        assert!(layout.contains("\"1\" | \"true\" | \"on\" | \"yes\" => Some(true)"));
     }
 
     /// The engine still takes each tier the page offers, under the same name and file, from the

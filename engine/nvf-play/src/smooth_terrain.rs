@@ -60,7 +60,14 @@ impl Smoothing {
     /// [design, #2149, #2676, perf round 4]: 4 × 4 near is the default (near cells stay
     /// 4 × 4, distant quadrants step down to 2 × 2 / 1 × 1). Override with
     /// `NVF_TERRAIN_LOD_DEFAULT_NEAR=0` to restore `4 × 4` everywhere.
-    pub const DEFAULT: Smoothing = Smoothing::Near;
+    /// On Android, default to 2 × 2 (`subdiv = 2`) to cut terrain vertex memory 4× under
+    /// unified mobile RAM budgets [design, #7981].
+    pub const DEFAULT: Smoothing = Smoothing::default_for(cfg!(target_os = "android"));
+
+    /// Platform default smoothing level (`Sub2` on Android, `Near` on Desktop) [design, #7981].
+    pub const fn default_for(is_android: bool) -> Smoothing {
+        if is_android { Smoothing::Sub2 } else { Smoothing::Near }
+    }
 
     /// As the page shows it (NVForever's own words).
     pub fn name(self) -> &'static str {
@@ -122,7 +129,7 @@ pub fn default_near_enabled() -> bool {
 
 /// The default smoothing choice for this run, respecting [`DEFAULT_NEAR_ENV`].
 pub fn default_smoothing() -> Smoothing {
-    if default_near_enabled() { Smoothing::Near } else { Smoothing::Sub4 }
+    if default_near_enabled() || Smoothing::DEFAULT != Smoothing::Near { Smoothing::DEFAULT } else { Smoothing::Sub4 }
 }
 
 /// Whether the 3rd adaptive terrain LOD tier (step 4 beyond [`MID_FAR`]) is enabled
@@ -514,6 +521,8 @@ mod tests {
         assert_eq!(spec_of(on, d, false), SurfaceSpec::DEFAULT, "the older `on` keeps #2149's default");
         assert_eq!(spec_of(Smoothing::parse("0").unwrap(), d, false), SurfaceSpec::Stored);
         assert_eq!(spec_of(Smoothing::Sub2, d, false), SurfaceSpec::Smoothed(SmoothParams { subdiv: 2, ..d }));
+        assert_eq!(Smoothing::default_for(false), Smoothing::Near);
+        assert_eq!(Smoothing::default_for(true), Smoothing::Sub2);
         assert_eq!(spec_of(Smoothing::Sub4, d, false), SurfaceSpec::DEFAULT);
         assert_eq!(spec_of(Smoothing::Near, d, false), SurfaceSpec::DEFAULT, "4 x 4 near collides on the 4 x 4 surface");
         // The subdivision aid over the row's level; off stays off.

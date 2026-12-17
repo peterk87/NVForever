@@ -229,7 +229,7 @@ impl Plugin for FallsPlugin {
         crate::save::add_save_hook(app, FALL_SAVE_HOOK);
         app.init_resource::<Falls>().add_message::<Fell>()
             .add_systems(Update, report_landings.in_set(PlaySet::Activation).before(hurt))
-            .add_systems(Update, hurt.in_set(PlaySet::Activation).run_if(resource_exists::<SimState>).run_if(resource_exists::<CombatStats>).run_if(resource_exists::<HitFeedback>));
+            .add_systems(Update, hurt.in_set(PlaySet::Activation).after(crate::combat::CombatSteps).run_if(resource_exists::<SimState>).run_if(resource_exists::<CombatStats>).run_if(resource_exists::<HitFeedback>));
     }
 }
 
@@ -270,7 +270,7 @@ fn landing_damage(script: Option<&mut ScriptState>, sim: &mut SimState, actor: F
 
 /// Apply the falls' damage.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn hurt(
+pub(crate) fn hurt(
     mut falls: ResMut<Falls>,
     mut fell: MessageReader<Fell>,
     mut sim: ResMut<SimState>,

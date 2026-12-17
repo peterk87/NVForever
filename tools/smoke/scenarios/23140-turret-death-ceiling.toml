@@ -1,0 +1,18 @@
+[[scenario]]
+name = "turret-death-ceiling"
+source = "#8149 (owner's report 2026-12-14): a killed turret fell and ragdolled like a body; in the original it explodes with robot debris and disappears (docs/spec-notes/turret-death.md)"
+note = "HELIOSOneTower as helios-ceiling-turrets: VHeliosTurret2REF (0x00099DB8, LvlTurretCeiling2048Robot → CrTurretCeiling01) killed by the player at 10 s (test aid, no Bloody Mess); its body part data's torso names LimbExplosionRobot and RobotGoreBits01 (dismemberment.md §2.6). Not yet run: written on a machine without the game data"
+areas = ["combat", "creatures"]
+paths = ["crates/fnv-game/src/turret_death.rs", "engine/nvf-play/src/combat/turret_death.rs", "crates/fnv-combat/src/dismember.rs", "engine/nvforever/src/dismember.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "10:kill:0x00099DB8" }
+args = ["--cell", "HELIOSOneTower", "--play", "--pos=-1651,678,7600", "--heading", "337", "--no-voice"]
+run_seconds = 16
+order = [[
+  { re = 'turret death: \S+ 0x00099DB8 blows up on death', label = "the game takes the killed ceiling turret for a turret" },
+  { re = 'turret death: \S+ 0x00099DB8 blew up: explosion 0x[0-9A-F]{8}, \d+ pieces of debris 0x[0-9A-F]{8} \(from its body part data\); removed', label = "its torso's explosion and debris go off and it is removed" },
+]]
+expect = [
+  { re = 'script: \S+ disabled', label = "removed as by a Disable" },
+  { re = 'turret death: 0x00099DB8 throws [1-9]\d* debris pieces of 0x[0-9A-F]{8}', label = "the robot debris flies" },
+]
+forbid = [{ re = 'ragdoll: actor 00099DB8', label = "no ragdoll for the turret" }]

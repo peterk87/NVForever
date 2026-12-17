@@ -108,6 +108,7 @@ pub(crate) type Fading = Or<(
     With<MeshMaterial3d<LeafMaterial>>,
     With<MeshMaterial3d<BarkMaterial>>,
     With<MeshMaterial3d<GrassMaterial>>,
+    With<MeshMaterial3d<crate::grass::GrassInstancedMaterial>>,
     With<MeshMaterial3d<TerrainMaterial>>,
 )>;
 

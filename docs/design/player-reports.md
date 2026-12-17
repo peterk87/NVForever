@@ -131,7 +131,7 @@ The summary's fields:
 | Field | What | Why |
 |---|---|---|
 | `install_id`, `session_id` | random UUIDs | group sessions of one install; nothing else |
-| `build` | version, git commit, profile (release/dev), dirty flag | which build has the bug |
+| `build` | version, git commit, profile (release/dev), dirty flag; a nightly also `channel: "nightly"` and `build_id` (`20261210.1`), a stable build neither (docs/design/nightly-channel.md §8) | which build has the bug |
 | `start_utc`, `duration_s` | wall clock, rounded to the minute | |
 | `end` | `clean` / `panic` / `native` (no clean exit, no crash report) / `killed_by_user` (?) / `unknown` | crash rate per build; `native` is the run-log check `crash.rs` already does |
 | `system` | OS name and build, CPU model and core count, RAM (GiB, rounded), GPU name, vendor, driver version, VRAM, graphics API/backend | hardware-specific bugs (e.g. #1425) |
@@ -250,7 +250,8 @@ tells them apart is the process's exit code, which only another process can read
   exit code 0xC00000FD (stack overflow)`. Codes named: `0xC00000FD` stack overflow,
   `0xC0000409` fail-fast, `0xC0000005` access violation, `0xC0000374` heap corruption,
   `0xC0000017` no memory, `0xC000013A` console closed, 1 an error exit or ended from
-  outside, 101 a panic in the main thread. Windows only; `NVF_EXIT_WATCH=0` turns it off.
+  outside, 101 a panic in the main thread, 1067 process aborted (Windows'
+  ERROR_PROCESS_ABORTED), `0xFFFFFFFF` exit code -1 (#5829). Windows only; `NVF_EXIT_WATCH=0` turns it off.
 - The line is part of the run log, so it is in the log sent with the crash, and the next
   start repeats it (`run log: the previous run's process ended with exit code …`).
 - Something outside that ends the game writes `run log: ended from outside: <key> (<words>)`
@@ -295,6 +296,22 @@ tells them apart is the process's exit code, which only another process can read
   signature, is the loss's whatever panic followed. With no panic the handler Bevy asks
   writes the same report. The player gets a message saying the graphics driver stopped
   responding and what to try (not in unattended runs), as for GPU memory running out.
+- The run then ends within a few seconds (#4926, `engine/nvforever/src/lost_exit.rs`).
+  [observed: #4926, 2026-11-28, Windows 11, RTX 5070 Ti] After a loss with no panic the
+  report was written and `AppExit` posted, yet the process stayed up until killed (288 s
+  in one run); which wait held it is not known [hypothesis: #4926 ranks a parked later
+  panic, render-world teardown and a Vulkan wait on the lost device]. [design] So the
+  order is: the crash report, then a watchdog thread (`nvf-lost-exit`), then the message
+  box, then `AppExit`. The normal shutdown usually ends the run first; if it has not 5 s
+  after the report, the watchdog writes one line (`render: the game had not closed … s
+  after the lost device's crash report; the process is ended now (exit code 1)`) and ends
+  the process with code 1, taking no engine lock beyond the run log's (200 ms at most)
+  and making no GPU call: `TerminateProcess` on itself on Windows (no DLL detach code
+  runs), `_exit` on Linux. A message box the player is reading holds the end: the 5 s
+  start when it is closed, and one left unanswered holds it 120 s at most. The exit
+  watcher records code 1 either way. Should the watchdog thread not start, the process
+  ends as soon as the player has been told. The panic hook's route to the same end arms
+  the watchdog too, before its message box.
 - [design, not built] The summary carries no `exit_code` field yet: the server's schema
   check would have to know it first. Until then the dashboard can split `native` ends by
   the log's line.
@@ -478,7 +495,11 @@ anomaly, a hand report). Breadcrumbs, recorded cheaply each time they happen:
 
 On a panic, an anomaly or a hand report, a JSON snapshot (cap 256 KiB) of the state most
 bugs need: the player (position, cell, health, AP, limb states, active effects,
-equipped items, level, SPECIAL, karma, faction reputations), quests (running quests with
+equipped items, level, SPECIAL, the 14 skills by name, the perks and traits held (form ID,
+name, rank, trait and hidden flags), the DT the Pip-Boy shows, carry and
+inventory weight, rad and poison resistance, critical chance, rads, whether Hardcore is on
+and its dehydration, hunger and sleep deprivation, karma, faction reputations;
+#7995), quests (running quests with
 stage and objectives), global variables changed from their default, the 30 nearest
 actors (form ID, base, editor ID, position, AI package and procedure, combat target,
 health, dead/unconscious, current animation), the active script count and the 20 most
@@ -506,7 +527,7 @@ per unchanged lock. The detectors are registered only while reports are enabled.
 | memory | RAM or VRAM within 10 % of the budget, once a game is loaded (not at the start, when the RAM in use is other programs') |
 | missing asset | the first failure of each path. For a model or an actor file that a plugin's record names, the event says the `plugin` (the winning record's; a mod's over the game's own when both name it). A file the base game's or an add-on's own record names and no archive has is not reported: it is the data's own dangling name (`meshes\creatures\ghoul\mmm_ghoulvariant_v1.nif`, in FalloutNV.esm creatures' model lists, 11 of 49 installs of build 0.8.0) [observed, #3045; `reports/asset_sources.rs`]. A file of the game's that is there and does not read is still reported. Textures and particles have no record of their own and are reported as before |
 | save trouble | a save that fails to write, or a load that falls back (#1360) |
-| audio | the device lost or a voice file missing for a spoken line (a line with no words, such as `...`, has none by design) |
+| audio | the device lost or a voice file missing for a spoken line (a line with no words, only an ellipsis, has none by design, and a response no voice folder holds a file of was never recorded: intro-slide responses marked not to be recorded, the intercom's bracketed descriptions, Snuffles' written sound, INFO 0x00140E1F [observed, #6810; spec-notes/voice.md §3.2]). The event names the `line`: the speaker (reference and the base it speaks with), the INFO, its quest's and topic's Editor IDs, the response number, the voice type and the path tried (`nvf_play::voice::MissingLine`, #6810). A mod line whose voice archive the player never installed looks the same as a line never recorded, so it is not reported either; the log still says "has no recording in any voice" [design, #6810] |
 | soft lock | the player is held and nothing moves on to let them go: scripts hold the movement controls (or the player is restrained) for 30 s with no story event; a conversation with no line and no choice for 5 s; one response said for 120 s; a menu set under a conversation that never opens (`fnv_game::softlock`, #2365) |
 
 [design, #2403 / file refs: `reports/controls.rs`, `reports/anomaly.rs`]

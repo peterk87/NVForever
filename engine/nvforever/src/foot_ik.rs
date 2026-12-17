@@ -332,6 +332,10 @@ impl LandCache {
 /// Who an actor is, for the checks before its feet are placed.
 type Actor = (Entity, &'static ActorRig, &'static ChildOf, &'static InheritedVisibility, Has<Dying>, Has<Corpse>, Has<OnFurniture>);
 
+/// One body whose feet [`place`] sees to this frame: (root, rig, may stand, the
+/// character's key).
+type Todo = (Entity, ActorRig, bool, Option<Key>);
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn place(
     time: Res<Time>,
@@ -348,12 +352,14 @@ pub(crate) fn place(
     mut states: Query<&mut FootIk>,
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
-    mut land: Local<LandCache>,
-    lod_skipped: Option<Res<crate::locomotion::AnimLodSkipped>>,
+    (mut land, mut todo): (Local<LandCache>, Local<Vec<Todo>>),
+    (bridge, lod_skipped): (Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>, Option<Res<crate::locomotion::AnimLodSkipped>>),
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
     let cam = camera.iter().next().map(|g| g.translation());
+    // Feet a code mod poses are the mod's to place (codemod_motion.rs).
+    let modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 L Thigh");
     if let Some(p) = phys.as_deref_mut() {
         if no_hitvol() {
             p.world.update_queries_no_hitvol();
@@ -363,7 +369,8 @@ pub(crate) fn place(
     }
 
     // The player's body first, then the NPCs: (root, rig, may stand, the character's key).
-    let mut todo: Vec<(Entity, ActorRig, bool, Option<Key>)> = Vec::new();
+    // Kept across frames; drained below, so it starts empty.
+    todo.clear();
     if let Some((root, rig)) = body.as_deref().and_then(PlayerBody::third_rig) {
         let ch = phys.as_deref().and_then(|p| p.player.as_ref());
         let alive = !is_dead(script.as_deref(), FormId::PLAYER_REF.0);
@@ -384,7 +391,7 @@ pub(crate) fn place(
         todo.push((e, rig.clone(), stands, ch.map(|c| c.key())));
     }
 
-    for (root, rig, stands, key) in todo {
+    for (root, rig, stands, key) in todo.drain(..) {
         let Ok(mut st) = states.get_mut(root) else { continue };
         let st = &mut *st;
         let Some(legs) = st.legs else { continue };
@@ -393,7 +400,7 @@ pub(crate) fn place(
         // Actor space (the root's own frame, z up, skeleton units) to Bevy world.
         let to_world = parent * root_t.compute_affine();
         let near = cam.is_none_or(|c| c.distance(to_world.translation.into()) <= ACTIVE_RADIUS);
-        let active = settings.enabled && stands && near;
+        let active = settings.enabled && stands && near && !modded.contains(&rig.reference);
         if stands && !near {
             stats.out[3] += 1;
         }
@@ -454,7 +461,7 @@ pub(crate) fn place(
                 let ankle = Vec3::from(joints[s][2].translation);
                 let g = space::to_game(to_world.transform_point3(ankle));
                 let ground: Ground = if let Some(p) = phys.as_deref_mut() {
-                    let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::character_ignores().union(layers::actor_volumes()), ..Default::default() };
+                    let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() };
                     // On a model's drawn floor, not its collision when that lies lower
                     // (`PhysState::drawn_over`, floating-actors.md §7).
                     let q = if no_hitvol() { p.world.queries_no_hitvol() } else { p.world.queries() };

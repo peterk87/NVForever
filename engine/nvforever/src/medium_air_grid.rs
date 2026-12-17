@@ -422,6 +422,7 @@ pub struct AirTerrainPublication {
     pub texel: f32,
     pub side: u32,
     pub light_dir: Vec3,
+    pub base_y: f32,
     pub on_gpu: bool,
 }
 
@@ -528,7 +529,7 @@ pub fn terrain_block(publication: Option<&AirTerrainPublication>, to_light: Vec3
     AirTerrainBlock {
         uv: Vec4::new(p.uv_scale.x, p.uv_scale.y, p.uv_offset.x, p.uv_offset.y),
         terrain: Vec4::new(if valid { 1.0 } else { 0.0 }, same, p.texel, p.side as f32),
-        light: p.light_dir.extend(0.0),
+        light: p.light_dir.extend(p.base_y),
     }
 }
 
@@ -1248,7 +1249,7 @@ fn make_volume(device: &RenderDevice, grid: &AirGrid, label: &'static str) -> (T
 }
 
 /// The terrain map's format (terrain_shadows.rs `OUTPUT_FORMAT`).
-const TERRAIN_FORMAT: TextureFormat = TextureFormat::Rgba32Float;
+const TERRAIN_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
 /// The extracted terrain map as the air reads it, and its view when its image is on the GPU
 /// in the map's format and size.
@@ -1256,9 +1257,11 @@ fn terrain_publication(t: Option<&crate::terrain_shadows::TerrainShadows>, image
     let Some(t) = t else { return (None, None) };
     let image = t.image.as_ref().and_then(|h| images.get(h.id())).filter(|g| {
         let d = &g.texture_descriptor;
-        d.format == TERRAIN_FORMAT && d.size.width == t.side && d.size.height == t.side
+        // The far map (docs/design/far-shadows.md) stacks under the near one: the air reads
+        // rows 0..side either way.
+        d.format == TERRAIN_FORMAT && d.size.width == t.side && (d.size.height == t.side || d.size.height == 2 * t.side)
     });
-    let publication = AirTerrainPublication { uv_scale: t.uv_scale, uv_offset: t.uv_offset, texel: t.texel, side: t.side, light_dir: t.light_dir, on_gpu: image.is_some() };
+    let publication = AirTerrainPublication { uv_scale: t.uv_scale, uv_offset: t.uv_offset, texel: t.texel, side: t.side, light_dir: t.light_dir, base_y: t.base_y(), on_gpu: image.is_some() };
     (Some(publication), image.map(|g| g.texture_view.clone()))
 }
 
@@ -1993,19 +1996,36 @@ pub(crate) mod tests {
         out
     }
 
+    /// The import of the lookups the air shares with the surfaces (#6219), as
+    /// medium_air_grid.wesl writes it: the near map's faded T, where the surfaces read the
+    /// near and the far map's parts (sun_visibility.rs tests `LOOKUP_IMPORT`).
+    const AIR_LOOKUP_IMPORT: &str = "import nvforever::sun_visibility_lookup::{nvf_cloud_image_transmittance, nvf_cloud_volume_transmittance, nvf_terrain_map_visibility};";
+
     /// The grid shader of one variant as plain WGSL text: [`AIR_VOLUME_DEF`]'s and the walk's
-    /// conditions resolved and, in the light volume's variant, the shared reader's text in its
+    /// conditions resolved, the lookups shared with the surfaces (sun_visibility_lookup.wesl)
+    /// and, in the light volume's variant, the shared reader, each module's text in its
     /// import's place.
     fn grid_variant(volume: bool, walk: GridWalk) -> String {
         const IMPORT: &str = "import nvforever::light_volume_reader::{LightVolumeWindow, lvr_optical_depth};";
+        const LOOKUP_IMPORT: &str = AIR_LOOKUP_IMPORT;
         let source = GRID.replace("\r\n", "\n");
         let has = |def: &str| walk.defs().contains(&def);
         let known = [(AIR_VOLUME_DEF, volume), ("AIR_CHUNKED", has("AIR_CHUNKED")), ("AIR_LONG_CHUNKS", has("AIR_LONG_CHUNKS"))];
         let resolved = crate::sun_visibility::tests::resolve_known(&source, &known);
         assert!(!resolved.contains("@if("), "volume {volume}, {walk:?}: every condition resolved");
         assert_eq!(resolved.lines().filter(|l| *l == IMPORT).count(), usize::from(volume), "volume {volume}: the reader's import");
+        assert_eq!(resolved.lines().filter(|l| *l == LOOKUP_IMPORT).count(), 1, "the lookups' import");
         let reader = include_str!("light_volume_reader.wesl").replace("\r\n", "\n");
-        let linked = resolved.lines().map(|l| if l == IMPORT { reader.clone() } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+        let lookup = include_str!("sun_visibility_lookup.wesl").replace("\r\n", "\n");
+        let linked = resolved
+            .lines()
+            .map(|l| match l {
+                IMPORT => reader.clone(),
+                LOOKUP_IMPORT => lookup.clone(),
+                _ => l.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         plain_wgsl(&linked, &[], &bevy_stand_ins())
     }
 
@@ -2080,7 +2100,8 @@ pub(crate) mod tests {
         for text in [&flat, &volume] {
             assert_eq!(text.matches("fn air_clouds(").count(), 1);
             assert_eq!(text.matches("fn air_cloud_weather(").count(), 1);
-            assert_eq!(text.matches("textureSampleLevel(cloud_map").count(), 1, "the image is read in one place");
+            assert_eq!(text.matches("nvf_cloud_image_transmittance(cloud_map, cloud_sampler,").count(), 1, "the image is read in one place");
+            assert!(!text.contains("textureSampleLevel(cloud_map"), "only through the shared lookup");
         }
         assert!(block(&flat, "fn air_clouds(").ends_with("{\n    return air_cloud_weather(P, L);\n}"), "flat: K is the image's");
         for binding in [
@@ -2129,7 +2150,7 @@ pub(crate) mod tests {
         // The mean takes the same volume K (the read and the two lines after it are `air_clouds`'),
         // on the far level's node spacing, and never the image.
         let part = block_after(&grid, "@if(AIR_LIGHT_VOLUME)\nfn air_volume_part(P: vec3<f32>, L: vec3<f32>) -> vec3<f32>");
-        for start in ["let r = ", "let k = ", "let faded = ", "if up <= "] {
+        for start in ["let r = ", "let faded = ", "if up <= "] {
             let line = |text: &str| text.lines().find(|l| l.trim().starts_with(start)).map(|l| l.trim().to_string()).expect(start);
             assert_eq!(line(part), line(air), "{start}");
         }
@@ -2664,7 +2685,7 @@ pub(crate) mod tests {
     #[test]
     fn the_terrain_map_counts_only_for_its_own_light() {
         let light = Vec3::new(0.3, 0.5, -0.8).normalize();
-        let publication = AirTerrainPublication { uv_scale: Vec2::new(1.0 / 65_536.0, -1.0 / 65_536.0), uv_offset: Vec2::new(0.5, 0.5), texel: 256.0, side: 256, light_dir: light, on_gpu: true };
+        let publication = AirTerrainPublication { uv_scale: Vec2::new(1.0 / 65_536.0, -1.0 / 65_536.0), uv_offset: Vec2::new(0.5, 0.5), texel: 256.0, side: 256, light_dir: light, base_y: 0.0, on_gpu: true };
         let block = terrain_block(Some(&publication), light);
         assert_eq!(block.terrain.x, 1.0);
         assert_eq!(block.uv, Vec4::new(1.0 / 65_536.0, -1.0 / 65_536.0, 0.5, 0.5));
@@ -2686,14 +2707,18 @@ pub(crate) mod tests {
         assert_eq!((u.terrain_uv, u.terrain, u.terrain_light), (block.uv, block.terrain, block.light));
     }
 
-    /// CPU mirror of medium_air_grid.wesl `air_terrain_lit`.
+    /// CPU mirror of sun_visibility_lookup.wesl `nvf_terrain_lit` (which `air_terrain` reads with).
     fn terrain_lit_mirror(s: Vec4, y: f32, extra: f32, texel: f32) -> f32 {
-        let band = (s.y * 0.01).max(0.25 * texel) + extra;
+        if s.x <= crate::terrain_shadows::NO_SHADOW_F16_CUTOFF {
+            return 1.0;
+        }
+        let band = (s.y * (crate::terrain_shadows::DIST_SCALE * 0.01)).max(0.25 * texel) + extra;
         let t = ((y - s.x) / band + 1.0).clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// CPU mirror of medium_air_grid.wesl `air_terrain`, line for line.
+    /// CPU mirror of medium_air_grid.wesl `air_terrain` (sun_visibility_lookup.wesl
+    /// `nvf_terrain_map_visibility` behind its gate), line for line.
     fn terrain_mirror(u: &AirGpuUniform, load: impl Fn(IVec2) -> Vec4, p: Vec3, l: Vec3) -> f32 {
         if u.terrain.x < 0.5 {
             return 1.0;
@@ -2715,15 +2740,16 @@ pub(crate) mod tests {
         let (t00, t10, t01, t11) = (load(i0), load(IVec2::new(i1.x, i0.y)), load(IVec2::new(i0.x, i1.y)), load(i1));
         let (w00, w10, w01, w11) = ((1.0 - f.x) * (1.0 - f.y), f.x * (1.0 - f.y), (1.0 - f.x) * f.y, f.x * f.y);
         let relief = w00 * t00.z + w10 * t10.z + w01 * t01.z + w11 * t11.z;
-        let y = p.y + 16.0 + 2.0 * relief;
+        let y = (p.y - u.terrain_light.w) + 16.0 + 2.0 * relief;
         let tan_e = (l.y / Vec2::new(l.x, l.z).length().max(1.0e-4)).clamp(0.0, 1.0);
         let extra = 0.5 * texel * tan_e;
         let lit = w00 * terrain_lit_mirror(t00, y, extra, texel) + w10 * terrain_lit_mirror(t10, y, extra, texel) + w01 * terrain_lit_mirror(t01, y, extra, texel) + w11 * terrain_lit_mirror(t11, y, extra, texel);
         1.0 + (lit - 1.0) * edge
     }
 
-    /// The air reads the terrain map as the surfaces do: the shader's constants are
-    /// sun_visibility's, and the mirror of the air's receiver equals sun_visibility.rs
+    /// The air reads the terrain map as the surfaces do: through the surfaces' own lookup
+    /// (sun_visibility_lookup.wesl, #6219) with the air's bindings, so with their constants; and
+    /// the mirror of the air's receiver equals sun_visibility.rs
     /// `terrain_visibility` (the surface receiver's own mirror) on a map produced as the
     /// surface tests produce theirs (terrain_shadows.rs `march_params`, `produce_output`): a
     /// ridge 3,000 units high across a flat map, the sun 10 degrees up in the south.
@@ -2731,17 +2757,16 @@ pub(crate) mod tests {
     fn the_air_reads_the_terrain_map_as_the_surfaces_do() {
         use crate::sun_visibility as sv;
         let grid = GRID.replace("\r\n", "\n");
-        for (name, value) in [
-            ("PENUMBRA", sv::TERRAIN_PENUMBRA),
-            ("SOFT_MIN", sv::TERRAIN_SOFT_MIN),
-            ("SOFT_TEXELS", sv::TERRAIN_SOFT_TEXELS),
-            ("TAN_MAX", sv::TERRAIN_TAN_MAX),
-            ("BIAS_RELIEF", sv::TERRAIN_BIAS_RELIEF),
-            ("BIAS_MIN", sv::TERRAIN_BIAS_MIN),
-            ("EDGE_TEXELS", sv::TERRAIN_EDGE_TEXELS),
-        ] {
-            assert!(grid.contains(&format!("const AIR_TERRAIN_{name}: f32 = {value:?};")), "AIR_TERRAIN_{name} = {value:?}");
-        }
+        assert!(!grid.contains("AIR_TERRAIN_") && !grid.contains("textureLoad(terrain_map"), "no copy of the receiver");
+        assert!(block(&grid, "fn air_terrain(").contains("return nvf_terrain_map_visibility(terrain_map, air.terrain_uv, air.terrain.z, air.terrain.w, air.terrain_light.w, P, L);"));
+        let surfaces = include_str!("sun_visibility.wesl").replace("\r\n", "\n");
+        // The surfaces read the near map's part with the same fields (and meet the far map
+        // under it, docs/design/far-shadows.md, where one is published; the air reads rows
+        // 0..side only), and the air's T is that part faded by its edge weight.
+        assert!(surfaces.contains("let near_t = nvf_terrain_map_near(nvf_terrain_texture, nvf_sun.terrain_uv, nvf_sun.terrain.z, nvf_sun.terrain.w, nvf_sun.terrain_base.x, P, tan_e);"), "the surfaces' call, the same fields");
+        assert!(surfaces.contains("if (nvf_sun.mode.x & 64u) == 0u {\n        return mix(1.0, near_t.x, near_t.y);\n    }"), "without the far map, the near map's faded T");
+        let lookup = include_str!("sun_visibility_lookup.wesl").replace("\r\n", "\n");
+        assert!(block(&lookup, "fn nvf_terrain_map_visibility(").contains("let near_t = nvf_terrain_map_near(map, uv, texel, side, base_y, P, nvf_terrain_tan(L));\n    return mix(1.0, near_t.x, near_t.y);"), "the air's T: the same faded near part");
         const TEXEL: f32 = 256.0;
         let side = 32usize;
         let heights: Vec<f32> = (0..side * side).map(|i| if i / side == 12 { 3_000.0 } else { 0.0 }).collect();
@@ -2750,14 +2775,14 @@ pub(crate) mod tests {
         // Game axes (x east, y north, z up), towards the light: the sun in the south.
         let toward_game = Vec3::new(0.0, -elevation.cos(), elevation.sin());
         let params = crate::terrain_shadows::march_params(toward_game, TEXEL, side as u32, 0.0, 3_000.0).expect("a light above the horizon");
-        let out = crate::terrain_shadows::produce_output(&heights, &valid, &params);
+        let (out, base_y) = crate::terrain_shadows::produce_output_f16(&heights, &valid, &params);
         let (uv_scale, uv_offset) = crate::terrain_shadows::TerrainShadows::uv_transform(Vec2::ZERO, TEXEL, side as u32);
         let bevy = |g: Vec3| Vec3::new(g.x, g.z, -g.y);
         let l = bevy(toward_game).normalize();
-        let publication = AirTerrainPublication { uv_scale, uv_offset, texel: TEXEL, side: side as u32, light_dir: l, on_gpu: true };
+        let publication = AirTerrainPublication { uv_scale, uv_offset, texel: TEXEL, side: side as u32, light_dir: l, base_y, on_gpu: true };
         let u = AirGpuUniform::default().with_terrain(terrain_block(Some(&publication), l));
         assert_eq!(u.terrain.x, 1.0);
-        let surface = sv::SunVisibilityUniform { terrain_uv: u.terrain_uv, terrain: Vec4::new(0.0, 0.0, TEXEL, side as f32), mode: UVec4::new(sv::MASK_TERRAIN, 0, 0, 0), ..default() };
+        let surface = sv::SunVisibilityUniform { terrain_uv: u.terrain_uv, terrain: Vec4::new(0.0, 0.0, TEXEL, side as f32), terrain_base: Vec4::new(base_y, 0.0, 0.0, 0.0), mode: UVec4::new(sv::MASK_TERRAIN, 0, 0, 0), ..default() };
         let load = |c: IVec2| {
             assert!(c.x >= 0 && c.y >= 0 && (c.x as usize) < side && (c.y as usize) < side, "a load outside the map: {c}");
             out[c.y as usize * side + c.x as usize]
@@ -2842,33 +2867,14 @@ pub(crate) mod tests {
         let low = Vec3::new((1.0 - mid * mid).sqrt(), mid, 0.0);
         let k = clouds_mirror(&u, |_| 0.0, Vec3::ZERO, low);
         assert!((k - (1.0 - 0.5 * crate::cloud_shadows::STRENGTH)).abs() < 1e-5, "{k}");
-        // The shader's lines are the surfaces' (sun_visibility.wesl), bar the names.
+        // The shader reads the image through the surfaces' own lookup (sun_visibility_lookup.wesl,
+        // #6219), the same uniform fields as theirs (sun_visibility.wesl `nvf_cloud_weather`).
         let grid = GRID.replace("\r\n", "\n");
         let body = block(&grid, "fn air_cloud_weather(");
-        for line in [
-            "if up <= air.cloud.z || P.y >= height {",
-            "let hit = P.xz + L.xz * ((height - P.y) / up);",
-            "let uv = hit * air.cloud_uv.xy + air.cloud_uv.zw;",
-            "let transmittance = textureSampleLevel(cloud_map, cloud_sampler, uv, 0.0).r;",
-            "let k = saturate(1.0 - air.cloud.y * (1.0 - transmittance));",
-            "return mix(1.0, k, smoothstep(air.cloud.z, air.cloud.w, up));",
-        ] {
-            assert!(body.contains(line), "{line}");
-        }
+        assert!(body.contains("if air.cloud_mode.x < 0.5 {"));
+        assert!(body.contains("return nvf_cloud_image_transmittance(cloud_map, cloud_sampler, air.cloud_uv, air.cloud, P, L);"));
         let surfaces = include_str!("sun_visibility.wesl").replace("\r\n", "\n");
-        // The weather layers' receiver (since #3032 stage 2i M2 `nvf_cloud_weather`, behind the
-        // dispatcher `nvf_cloud_transmittance` that may read the light volume instead, as the air's
-        // `air_clouds` does: `the_air_reads_the_light_volume_as_the_surfaces_do`).
-        let theirs = block(&surfaces, "fn nvf_cloud_weather(P: vec3<f32>, L: vec3<f32>) -> f32 {");
-        for line in [
-            "if up <= nvf_sun.cloud.z || P.y >= height {",
-            "let hit = P.xz + L.xz * ((height - P.y) / up);",
-            "let uv = hit * nvf_sun.cloud_uv.xy + nvf_sun.cloud_uv.zw;",
-            "let k = saturate(1.0 - nvf_sun.cloud.y * (1.0 - transmittance));",
-            "return mix(1.0, k, smoothstep(nvf_sun.cloud.z, nvf_sun.cloud.w, up));",
-        ] {
-            assert!(theirs.contains(line), "the surfaces' receiver changed: {line}");
-        }
+        assert!(surfaces.contains("return nvf_cloud_image_transmittance(nvf_cloud_texture, nvf_sun_visibility_sampler, nvf_sun.cloud_uv, nvf_sun.cloud, P, L);"));
         // The occluders' codes: all multiplies K in, 4 is the clouds alone.
         assert!(grid.contains("if code == 0u || code == 4u {") && grid.contains("return k * min(c, t);"));
     }

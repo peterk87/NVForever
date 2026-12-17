@@ -1,0 +1,13 @@
+[[scenario]]
+name = "turret-death-floor"
+source = "#8149 (owner's report 2026-12-14): a killed floor turret fell and ragdolled like a body; in the original it explodes and disappears. Its body part data has nothing that can go (dismemberment.md §2.6), so it takes the robots' explosion and debris (docs/spec-notes/turret-death.md §3)"
+note = "a CrTurret01 (0x0007B235, Immobile) placed at the player (GOD) in Goodsprings at 3 s, everyone in the loaded area killed with the console's killall at 10 s. Not yet run: written on a machine without the game data"
+areas = ["combat", "creatures"]
+paths = ["crates/fnv-game/src/turret_death.rs", "engine/nvf-play/src/combat/turret_death.rs", "crates/fnv-combat/src/dismember.rs", "engine/nvforever/src/dismember.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "2.5", NVF_PLAY_TEST_SCRIPT = "3:call:player:PlaceAtMe:CrTurret01:1:300:0", NVF_PLAY_TEST_CONSOLE = "10:killall;10.3:close" }
+args = ["--cell", "Goodsprings", "--pos=-61000,4500,8500", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 16
+order = [[
+  { re = 'turret death: CrTurret01 0x[0-9A-F]{8} blows up on death', label = "the game takes the killed floor turret for a turret" },
+  { re = 'turret death: \S+ 0x[0-9A-F]{8} blew up: explosion 0x[0-9A-F]{8}, 4 pieces of debris 0x[0-9A-F]{8} \(the robot kind\); removed', label = "the robots' explosion and debris go off and it is removed" },
+]]

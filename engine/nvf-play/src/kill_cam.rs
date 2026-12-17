@@ -746,7 +746,7 @@ pub fn sides(forward: Vec3) -> [Vec3; 4] {
 /// module's notes), nothing that moves, no trigger or zone.
 fn ray_filter() -> fnv_phys::Filter {
     fnv_phys::Filter {
-        exclude_layers: fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes()),
+        exclude_layers: fnv_phys::layers::object_ignores().union(fnv_phys::layers::actor_volumes()),
         no_dynamic: true,
         no_actors: true,
         ..Default::default()
@@ -848,7 +848,7 @@ fn update(
     mut models: ModelCtx,
     setting: Option<Res<KillCamSetting>>,
     mouse: Option<Res<ButtonInput<MouseButton>>>,
-    tweaks: Option<Res<crate::tweaks::TweakSettings>>,
+    (tweaks, place): (Option<Res<crate::tweaks::TweakSettings>>, crate::script::ScriptPlace),
 ) {
     let setting = setting.map_or_else(KillCamSetting::default, |s| *s);
     // The player's tweak: a right click ends the camera [design: docs/design/tweaks.md;
@@ -1375,7 +1375,7 @@ fn update(
         None => cam.linger.is_some_and(Linger::is_cinematic),
     };
     if let Some(sim) = sim.as_deref_mut() {
-        tell_itr_killcam(rt, sim, itr_before, itr_playing_target(cam));
+        tell_itr_killcam(rt, sim, place.reach(&mut phys), itr_before, itr_playing_target(cam));
     }
 }
 
@@ -1410,13 +1410,19 @@ fn itr_playing_target(cam: &KillCam) -> Option<FormId> {
     cam.show.as_ref().filter(|show| show.kind == Kind::Kill && show.playing.is_some()).map(|show| show.target)
 }
 
-fn tell_itr_killcam(rt: &mut crate::script::Runtime, sim: &mut crate::sim::SimState, before: Option<FormId>, after: Option<FormId>) {
+fn tell_itr_killcam(
+    rt: &mut crate::script::Runtime,
+    sim: &mut crate::sim::SimState,
+    reach: Option<crate::script::WorldReach<'_>>,
+    before: Option<FormId>,
+    after: Option<FormId>,
+) {
     let Some((key, event)) = camera_paths::itr_killcam_event(before, after) else { return };
     if !rt.game.handled(key) {
         return;
     }
     let args = after.map_or_else(Vec::new, |target| vec![fnv_script::vm::XVal::Ref(target.0)]);
-    crate::script::with_world(rt, sim, |rt| rt.game.dispatch_event(event, args, None));
+    crate::script::with_script_world(rt, sim, reach, |rt| rt.game.dispatch_event(event, args, None));
 }
 
 #[cfg(test)]
@@ -1666,6 +1672,7 @@ pub struct KillCamPlugin;
 
 impl Plugin for KillCamPlugin {
     fn build(&self, app: &mut App) {
+        crate::player::MoveStep::KillCamHold.configure(app);
         app.init_resource::<KillCam>()
             .init_resource::<KillCamSetting>()
             .add_systems(
@@ -1674,9 +1681,13 @@ impl Plugin for KillCamPlugin {
                     .in_set(crate::PlaySet::Activation)
                     .after(crate::vats_mode::VatsUpdate)
                     .after(crate::dismember::resolve)
+                    // After every kill of the frame: combat's, a fall's, a blast's (#7899).
+                    .after(crate::combat::CombatSteps)
+                    .after(crate::falls::hurt)
+                    .after(crate::pickpocket::blasts)
                     .run_if(resource_exists::<PhysState>),
             )
-            .add_systems(Update, hold_input.after(crate::control::enforce_locks).after(crate::PlaySet::Input).before(crate::vats_mode::VatsReadKeys).before(crate::PlaySet::Physics))
+            .add_systems(Update, hold_input.in_set(crate::player::MoveStep::KillCamHold).after(crate::control::enforce_locks).before(crate::vats_mode::VatsReadKeys))
             .add_systems(
                 PostUpdate,
                 place

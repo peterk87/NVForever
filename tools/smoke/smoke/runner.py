@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import glob
 import json
+import mmap
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -17,6 +19,7 @@ from pathlib import Path
 
 from .expect import Outcome, check_forbid, check_one, check_order, clean, reason_on
 from .front import Front
+from . import player
 from .plan import Launch, fmt
 from .scenarios import GAME, Scenario
 from .stacks import dump as dump_stacks
@@ -531,6 +534,10 @@ class Env:
     masters: list[str] = field(default_factory=list)
     # `run --audible`: the games are heard (no MUTE).
     audible: bool = False
+    # The homes this run prepared (`fresh_home`): the fixture's path under the fixtures ->
+    # its copy, and `out:<relative home>` -> the output folder's home it emptied; each is
+    # shared by every launch of the run that uses it.
+    homes: dict = field(default_factory=dict, repr=False, compare=False)
 
 
 LOCKED_NOTE = ("the Windows session was locked (LogonUI.exe running): frames wait 300-500 ms to be shown "
@@ -577,7 +584,7 @@ def launch_timeout(launch: Launch) -> float:
 
 def expand(arg: str, ctx: dict[str, str], masters: list[str] = ()) -> list[str] | None:
     """Placeholders in tool arguments: {data}, {repo}, {env:NAME}, and `{masters}` (the
-    scenario file's list of masters, one argument each); a result with `*` is a glob
+    list of masters in tools/smoke/suite.toml, one argument each); a result with `*` is a glob
     (one argument per file). None when an env placeholder is unset."""
     if arg == "{masters}":
         return list(masters)
@@ -610,6 +617,58 @@ def expand_game_value(value: str) -> str | None:
         parts.extend((value[:i], replacement))
         value = value[j + 1:]
     return "".join(parts) + value
+
+
+FIXTURES = Path("tools") / "smoke" / "fixtures"
+
+
+_HOMES_LOCK = threading.Lock()
+
+
+def fresh_home(home: str, env: Env) -> str:
+    """A game launch's NVFOREVER_HOME: a home kept in the repository's fixtures
+    (`{repo}/tools/smoke/fixtures/<home>`) is copied to `out/homes/<home>` once per run,
+    before the first launch that uses it, and every launch of the run with that home runs in
+    the one copy (#7260). So a run never writes into the checked-in fixture, every run starts
+    from the fixture as committed, and a launch still reads what an earlier launch of the run
+    wrote there (pickpocket-save-write's save, which pickpocket-save-load loads: the runner
+    keeps launches sharing a home in order, `cli.chains`).
+
+    A relative home (`gore-shake-on-home`) is a folder of the output folder, the games'
+    working directory: it is emptied once per run, before the first launch that uses it, so a
+    run never starts from the settings or saves the last run left there (#7338); later
+    launches of the run with that home still read what earlier ones wrote. The value handed
+    to the game stays as the scenario wrote it. Any other home (an absolute path, such as one
+    named by `{env:…}`) is used as it is, and so is an empty one here; `run_launch` gives a
+    launch without a home (or with an empty one) a home of its own instead
+    (`player.launch_home`, #7903)."""
+    src = Path(home)
+    if home and not src.is_absolute() and ".." not in src.parts:
+        with _HOMES_LOCK:
+            key = f"out:{src.as_posix()}"
+            if key not in env.homes:
+                dst = env.out / src
+                if dst.is_dir() and dst.resolve() != env.out.resolve():
+                    shutil.rmtree(dst)
+                elif dst.is_file():
+                    dst.unlink()
+                env.homes[key] = dst
+        return home
+    fixtures = (env.repo / FIXTURES).resolve()
+    try:
+        rel = src.resolve().relative_to(fixtures)
+    except ValueError:
+        return home
+    if not src.is_dir() or not rel.parts:
+        return home
+    with _HOMES_LOCK:
+        dst = env.homes.get(str(rel))
+        if dst is None:
+            dst = env.out / "homes" / rel
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(src, dst)
+            env.homes[str(rel)] = dst
+    return str(dst)
 
 
 def launch_serve(launch: Launch) -> dict:
@@ -677,6 +736,14 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
             if expanded is None:
                 return None, f"{key}: needs {value}", 0.0
             aids[key] = expanded.replace("{repo}", str(env.repo))
+        # A home of its own, as a player's start has one (smoke/player.py, #7903): the
+        # scenario's, else one made for this launch with the fresh install's INI.
+        own = None
+        if player.needs_home(aids):
+            own = player.launch_home(launch.name, env.out, env.data, env.say)
+            aids[player.HOME_ENV] = str(own)
+        else:
+            aids[player.HOME_ENV] = fresh_home(aids[player.HOME_ENV], env)
         with serving(launch_serve(launch)) as served:
             # `{repo}` in an argument: the repository (a fixture's path).
             args = [a.replace("{repo}", str(env.repo)) for a in launch.args]
@@ -724,6 +791,8 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
             finally:
                 if locks:
                     locks.release(held)
+                if own:
+                    player.after_launch(own)
             locked = bool(locked) or bool(session_locked())
             if locked:
                 env.say(f"warning: {launch.name}: {LOCKED_NOTE}")
@@ -837,21 +906,113 @@ def report(v: Verdict, launch: Launch, secs: float | None, log: Path, say=print,
         say(f"      by hand: {v.manual}")
 
 
-def exe_is_stale(exe: Path, repo: Path, files: list[str]) -> list[str]:
-    """Changed engine/crate sources newer than the exe."""
+COMMIT_MARK = b"NVF-BUILD-COMMIT="  # nvf_build::STAMP_MARK, before the commit in the exe
+
+
+def exe_commit(exe: Path) -> str | None:
+    """The commit `exe` was built from, as its stamp says (`nvf_build::stamp_of`, which the
+    `nvforever` bin holds and engine/nvforever/build.rs fills): the hex after
+    COMMIT_MARK. None when it has no stamp (built before #7894) or says `unknown`."""
+    try:
+        with open(exe, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as m:
+            at = m.find(COMMIT_MARK)
+            while at >= 0:
+                start = at + len(COMMIT_MARK)
+                found = re.match(rb"[0-9a-fA-F]{7,64}(?![0-9A-Za-z])", m[start:start + 65])
+                if found:
+                    return found.group().decode().lower()
+                at = m.find(COMMIT_MARK, start)
+    except (OSError, ValueError):  # missing, unreadable or empty
+        pass
+    return None
+
+
+def build_input(f: str) -> bool:
+    """Whether a repository file goes into the nvforever build (a change to it calls for a rebuild)."""
+    return (f.startswith(("engine/", "crates/")) and f.endswith((".rs", ".wgsl", ".wesl", ".toml", ".lock"))) \
+        or f in ("Cargo.toml", "Cargo.lock") or f.startswith(".cargo/")
+
+
+def git(repo: Path, *args: str) -> str | None:
+    try:
+        r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.decode("utf-8", "replace") if r.returncode == 0 else None
+
+
+def uncommitted(repo: Path) -> list[str] | None:
+    """The checkout's files that differ from HEAD or are new (not ignored); None without git."""
+    out = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    if out is None:
+        return None
+    files, parts, i = [], out.split("\0"), 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        files.append(entry[3:])
+        if entry[0] in "RC":  # a rename's or copy's old path follows
+            i += 1
+    return files
+
+
+@dataclass
+class Freshness:
+    """Whether the exe was built from this checkout as it is now (`exe_freshness`)."""
+    commit: str | None  # the exe's (`exe_commit`)
+    head: str | None  # the checkout's
+    dirty: list[str]  # uncommitted build inputs (`build_input`)
+    problems: list[str]
+
+    def label(self) -> str:
+        """The exe's build as the summary line names it."""
+        if not self.commit:
+            return "an unrecorded commit"
+        return self.commit[:10] + (" with uncommitted changes" if self.dirty and self.commit == self.head else "")
+
+
+def exe_freshness(exe: Path, repo: Path) -> Freshness:
+    """Whether `exe` is a build of `repo`'s checkout as it is now (#7894): its stamp names
+    HEAD, and every uncommitted source that goes into the build is older than the exe.
+
+    Uncommitted changes are judged by time, since the stamp holds the commit only (the
+    build script does not run on every build, engine/nvforever/build.rs): a changed or new
+    source newer than the exe is one the build has not seen. A build that saw changes since
+    thrown away (`git checkout -- f`, `git stash`) is not caught: the file is no longer
+    uncommitted."""
+    commit = exe_commit(exe)
+    head = (git(repo, "rev-parse", "HEAD") or "").strip().lower() or None
+    problems = []
+    if not commit:
+        problems.append(f"{exe.name} records no commit (built before #7894, or without git)")
+    if not head:
+        problems.append(f"no git commit at {repo} to compare it with")
+    elif commit and commit != head:
+        behind = git(repo, "rev-list", "--count", f"{commit}..HEAD")
+        if behind is None:
+            how = "a commit this checkout does not have: another checkout's build?"
+        elif git(repo, "merge-base", "--is-ancestor", commit, "HEAD") is not None:
+            how = f"{behind.strip()} commits behind"
+        else:
+            how = "not an ancestor of HEAD"
+        problems.append(f"{exe.name} was built from {commit[:10]}, the checkout is at {head[:10]} ({how})")
+    dirty = [f for f in (uncommitted(repo) or []) if build_input(f)]
     try:
         t = exe.stat().st_mtime
     except OSError:
-        return []
-    out = []
-    for f in files:
-        if f.startswith(("engine/", "crates/")) and f.endswith((".rs", ".wgsl", ".wesl", ".toml")):
-            try:
-                if (repo / f).stat().st_mtime > t:
-                    out.append(f)
-            except OSError:
-                pass
-    return out
+        t = None
+    newer = []
+    for f in dirty:
+        try:
+            if t is None or (repo / f).stat().st_mtime > t:
+                newer.append(f)
+        except OSError:  # deleted: when is not known
+            pass
+    if newer:
+        problems.append(f"{len(newer)} uncommitted sources are newer than {exe.name} (e.g. {newer[0]})")
+    return Freshness(commit, head, dirty, problems)
 
 
 def python() -> str:

@@ -447,7 +447,7 @@ impl Plugin for MinigamesPlugin {
             .init_resource::<FilletStage>()
             .init_resource::<DartsOpponent>()
             .add_message::<PlayFile>()
-            .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Ui))
+            .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Scripts))
             .add_systems(Update, ((darts_keys, darts_step, fillet_keys, fillet_step).chain().run_if(in_state(PlayState::Menu)), draw, play_files).chain().in_set(PlaySet::Ui))
             .add_systems(Update, (darts_stand, darts_opponent_walk, darts_pointer).after(PlaySet::Ui))
             .add_systems(PostUpdate, darts_camera.before(bevy::transform::TransformSystems::Propagate))
@@ -1135,7 +1135,7 @@ fn call_opponent(d: &mut Darts, opp: &mut DartsOpponent, rt: &mut crate::script:
         return;
     };
     d.met += 1;
-    o.name = sim.ref_name(Some(&rt.game), o.actor.0).map(str::to_string).unwrap_or_else(|| tr("The opponent").into());
+    o.name = sim.ref_name(Some(&rt.game), o.actor.0).map(std::borrow::Cow::into_owned).unwrap_or_else(|| tr("The opponent").into());
     info!("darts: {} (0x{:08X}, {}) comes to the line, skill {:.2}", o.name, o.actor.0, if o.spawned { "a stranger" } else { "a regular" }, o.skill);
     d.status = trf("{who} steps up to play you.", &[("who", &o.name)]);
     d.foe_name = Some(o.name.clone());

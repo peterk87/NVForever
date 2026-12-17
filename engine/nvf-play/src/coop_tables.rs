@@ -32,6 +32,12 @@ pub mod game {
     pub const SOCIAL: u8 = 7;
     /// A ping (`crate::world_marks`; table [`EVERYONE`]).
     pub const PING: u8 = 10;
+    /// An arm wrestling match's messages (`crate::armwrestle_coop::ArmAction`; their table
+    /// the saloon's cell, `crate::armwrestle_coop::ArmBodies::table`).
+    pub const ARMWRESTLE: u8 = 15;
+    /// A drinking contest's messages (`crate::drink_coop::Msg`; table the player they are
+    /// for, or [`EVERYONE`]).
+    pub const DRINK: u8 = 16;
     /// A pool table (`crate::pool::PoolView`; the table the placed table).
     pub const POOL: u8 = 21;
     /// A table's view (`matches::Tables::send_view`): its table the table, its blob the
@@ -43,6 +49,14 @@ pub mod game {
     /// A guest's conversation run by the host, in party mode (`crate::coop_party`): the
     /// guest's requests (table 0) and the host's answers (table the guest's id).
     pub const PARTY: u8 = 41;
+    /// A chat message's part, public or a whisper (`crate::coop_chat`; the table [`EVERYONE`]
+    /// for a public message, the target for a whisper). A guest's go to the host alone, which
+    /// cleans them and sends them on to whoever should have them, so they are not relayed
+    /// to every guest as other actions are.
+    pub const CHAT: u8 = 70;
+    /// Skipping the host's scenes and films together (`crate::coop_skip`): the host's
+    /// offers to everyone ([`EVERYONE`]), a guest's presses to the host (table 0).
+    pub const SKIP: u8 = 42;
     /// A co-op companion's lines and commands to the host and the host's party, offers and
     /// answers back (`crate::coop_companions`; table 0 to the host, a guest's id or
     /// [`EVERYONE`] from it).
@@ -76,6 +90,11 @@ pub struct Tables {
     pub actors: HashMap<u8, u32>,
     /// The host: each guest's place by the pose the host heard (space, feet).
     pub spots: HashMap<u8, (u32, [f32; 3])>,
+    /// Negotiated text chat (`nvf_coop::net::CHAT_FEATURE`) is active with our peer link
+    /// (for a host, host supports chat; for a guest, host agreed on feature 8124).
+    pub chat: bool,
+    /// The host: players in the session that negotiated text chat (the host too).
+    pub chat_peers: Vec<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.

@@ -46,6 +46,11 @@ pub const DAMAGE_BONUS: f32 = 12.0;
 /// What an unarmed hit may deal at most [design: about a strong character's power
 /// attack with the unarmed perks, times a sneak critical].
 pub const UNARMED_DEALT_MAX: f32 = 400.0;
+/// How far from its target's place in the host's world a hit may say it struck (units):
+/// the target's own size and how far it moved while the guest's copy of it lagged
+/// [design: a large creature's reach from its feet, and about a second of a fast one's
+/// run]. A point further off is not used; the hit still lands ([`hit_point`]).
+pub const HIT_POINT_REACH: f32 = 768.0;
 /// How far a player can activate (open, unlock, hack) from (units) [design: about
 /// iActivatePickLength's 150 and a crosshair over a large door's middle, with room].
 pub const ACTIVATE_REACH: f32 = 300.0;
@@ -54,6 +59,10 @@ pub const ACTIVATE_REACH: f32 = 300.0;
 pub const REVIVE_REACH: f32 = 400.0;
 /// How far a guest may pick up a player's dropped item from (units) [design].
 pub const TAKE_REACH: f32 = 300.0;
+/// The most mines a guest may have lying armed in the host's world at once; another thrown
+/// is refused until one is disarmed or goes off [design: a handful of mines is a play
+/// style, a field of hundreds is a flood].
+pub const MINES_KEPT: usize = 32;
 /// The most items a guest's drops may keep lying in the host's world; the oldest goes
 /// when another comes [design].
 pub const DROPS_KEPT: usize = 256;
@@ -75,6 +84,7 @@ pub mod why {
     pub const HIT_RANGE: &str = "hit out of the weapon's reach";
     pub const HIT_DEALT: &str = "hit dealt more than its weapon can";
     pub const HIT_KIND: &str = "hit on a thing that takes no hits";
+    pub const HIT_AMMO: &str = "hit with ammo its weapon does not load";
     pub const UNLOCK_TARGET: &str = "unlock of nothing loaded";
     pub const UNLOCK_KIND: &str = "unlock of a thing with no lock";
     pub const UNLOCK_KEY: &str = "unlock of a lock only its key opens";
@@ -88,6 +98,11 @@ pub mod why {
     pub const DROP_CELL: &str = "drop in another space";
     pub const TAKE_TARGET: &str = "take of no player's dropped item";
     pub const TAKE_REACH: &str = "take out of reach";
+    pub const DISARM_REACH: &str = "disarm out of reach";
+    pub const LAY_SPACE: &str = "mine thrown in another space";
+    pub const LAY_FORM: &str = "mine that is no mine projectile";
+    pub const LAY_MANY: &str = "more mines thrown than a guest may have lying";
+    pub const LAY_STAND_IN: &str = "mine thrown by a guest with no actor here";
     pub const CARRY_TARGET: &str = "carry of nothing loaded";
     pub const CARRY_KIND: &str = "carry of a thing that cannot be carried";
     pub const CARRY_STEP: &str = "carry moved too far at once";
@@ -106,6 +121,8 @@ pub enum ThingKind {
     Activator,
     /// Something a player can carry (`HostForms::item`'s records).
     Item,
+    /// A placed or thrown mine (a projectile record that is a reference): a guest may shoot it.
+    Mine,
     /// A static, a light, a sound, a marker: nothing a player acts on.
     Other,
 }
@@ -156,6 +173,8 @@ pub trait HostWorld {
     fn thing(&self, reference: u32) -> Option<Thing>;
     /// Weapon `form`'s numbers, when the host's load order has it.
     fn weapon(&self, form: u32) -> Option<Weapon>;
+    /// Whether weapon `weapon` loads the ammunition `ammo`, by the host's load order.
+    fn fires(&self, weapon: u32, ammo: u32) -> bool;
 }
 
 /// A guest as the checks take it: where its newest accepted state put it.
@@ -179,7 +198,10 @@ fn near(g: &Guest, t: &Thing, reach: f32) -> bool {
 
 /// A guest's hit (`Msg::Hit`): on a loaded actor, or, for a shot on an object
 /// ([`HitView::OBJECT`]), on a loaded placed thing, in the guest's space; within its
-/// weapon's reach; dealing no more than the weapon can.
+/// weapon's reach; dealing no more than the weapon can; and, when it names its
+/// ammunition, with one the weapon loads (the weapon itself is the one in the guest's
+/// hand, `nvf_coop::world::check_hit`): the host reads the ammunition's effects from its
+/// own records, and never for a pair no game could fire.
 pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView) -> Verdict {
     let t = w.thing(h.target).ok_or(why::HIT_TARGET)?;
     let object = h.location == HitView::OBJECT;
@@ -219,7 +241,20 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView) -> Verdict {
     if h.dealt > most {
         return Err(why::HIT_DEALT);
     }
+    // (A weapon this world cannot resolve gives a hit no effects either way.)
+    if h.ammo != 0 && weapon.is_some() && !w.fires(h.weapon, h.ammo) {
+        return Err(why::HIT_AMMO);
+    }
     Ok(())
+}
+
+/// Where a guest's hit says it struck, when that is within [`HIT_POINT_REACH`] of its
+/// target in the host's world; None otherwise, and the hit goes on without its point
+/// (no push on the body, nothing for the scripts' `GetHit3DData`) rather than be refused:
+/// the guest's copy of a moving actor is a little behind the host's [design].
+pub fn hit_point(w: &dyn HostWorld, h: &HitView) -> Option<[f32; 3]> {
+    let (at, t) = (h.at?, w.thing(h.target)?);
+    (dist(at.point, t.pos) <= HIT_POINT_REACH).then_some(at.point)
 }
 
 /// The most limb damage a hit that `dealt` with `weapon` may carry: the damage times the
@@ -302,6 +337,38 @@ pub fn took(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
         return Err(why::TAKE_REACH);
     }
     Ok(())
+}
+
+/// A guest's disarm of a mine of the host's world (`Trap::Disarm` on a live mine,
+/// `super::replication`): the mine loaded in the guest's space, within
+/// [`ACTIVATE_REACH`] (a disarm is an activation). The caller knows it is a mine.
+pub fn disarmed(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
+    let t = w.thing(reference).ok_or(why::TAKE_TARGET)?;
+    if !near(g, &t, ACTIVATE_REACH) {
+        return Err(why::DISARM_REACH);
+    }
+    Ok(())
+}
+
+/// A guest's thrown mine (`Trap::Lay`): in the space its last state put it in
+/// (`guest_space`, as [`dropped`] takes it), thrown as a mine projectile (`is_mine`: the
+/// host's combat data says so; `None` when the host has none), by a guest that has an
+/// actor in the host's world (`has_stand_in`), with fewer than [`MINES_KEPT`] of its
+/// mines already `lying` about.
+pub fn lay(guest_space: Option<u32>, space: u32, is_mine: Option<bool>, has_stand_in: bool, lying: usize) -> Verdict {
+    if !has_stand_in {
+        return Err(why::LAY_STAND_IN);
+    }
+    if is_mine == Some(false) {
+        return Err(why::LAY_FORM);
+    }
+    if lying >= MINES_KEPT {
+        return Err(why::LAY_MANY);
+    }
+    match guest_space {
+        Some(c) if c != space => Err(why::LAY_SPACE),
+        _ => Ok(()),
+    }
 }
 
 /// A guest's carry (`Carry`): a loaded loose object (never an actor, door, furniture or
@@ -431,6 +498,7 @@ impl SimWorld<'_> {
             b"DOOR" => ThingKind::Door,
             b"CONT" => ThingKind::Container,
             b"TERM" => ThingKind::Terminal,
+            b"PROJ" => ThingKind::Mine,
             b"FURN" => ThingKind::Furniture,
             b"ACTI" | b"TACT" => ThingKind::Activator,
             s if super::ITEM_SIGS.contains(s) => ThingKind::Item,
@@ -480,6 +548,11 @@ impl HostWorld for SimWorld<'_> {
         let projectile_range = if melee { 0.0 } else { crate::npc_combat::gun_reach_of(c, fnv_sim::FormId(form), wp, 1.0).projectile.unwrap_or(0.0) };
         Some(Weapon { melee, reach, range: wp.max_range, projectile_range, damage: wp.base_damage as f32, projectiles: wp.projectile_count.max(1) as f32, crit_mult: wp.crit_mult.max(1.0), limb_mult: wp.limb_dmg_mult })
     }
+
+    fn fires(&self, weapon: u32, ammo: u32) -> bool {
+        let Some(c) = self.combat else { return false };
+        c.forms.weapons.get(&fnv_sim::FormId(weapon)).is_some_and(|w| c.forms.ammo_choices(w).contains(&fnv_sim::FormId(ammo)))
+    }
 }
 
 #[cfg(test)]
@@ -491,6 +564,8 @@ mod tests {
     struct Fake {
         things: HashMap<u32, Thing>,
         weapons: HashMap<u32, Weapon>,
+        /// The ammunition each weapon loads.
+        loads: HashMap<u32, Vec<u32>>,
     }
 
     impl HostWorld for Fake {
@@ -499,6 +574,9 @@ mod tests {
         }
         fn weapon(&self, form: u32) -> Option<Weapon> {
             self.weapons.get(&form).copied()
+        }
+        fn fires(&self, weapon: u32, ammo: u32) -> bool {
+            self.loads.get(&weapon).is_some_and(|a| a.contains(&ammo))
         }
     }
 
@@ -513,6 +591,9 @@ mod tests {
     const CAN: u32 = 0x107;
     const PISTOL: u32 = 0x200;
     const KNIFE: u32 = 0x201;
+    const ROUND: u32 = 0x210;
+    const BEANBAG: u32 = 0x211;
+    const CELL: u32 = 0x212;
 
     fn thing(kind: ThingKind, pos: [f32; 3]) -> Thing {
         Thing { kind, space: SPACE, pos, locked: false, key_only: false, player_drop: false, loose: false }
@@ -530,6 +611,7 @@ mod tests {
         w.things.insert(CAN, thing(ThingKind::Item, [100.0, 0.0, 0.0]));
         w.weapons.insert(PISTOL, Weapon { melee: false, reach: 1.0, range: 700.0, projectile_range: 5000.0, damage: 20.0, projectiles: 1.0, crit_mult: 2.0, limb_mult: 2.0 });
         w.weapons.insert(KNIFE, Weapon { melee: true, reach: 1.0, range: 0.0, projectile_range: 0.0, damage: 10.0, projectiles: 1.0, crit_mult: 1.0, limb_mult: 1.0 });
+        w.loads.insert(PISTOL, vec![ROUND, BEANBAG]);
         w
     }
 
@@ -538,7 +620,47 @@ mod tests {
     }
 
     fn shot(target: u32, weapon: u32, dealt: f32) -> HitView {
-        HitView { target, dealt, weapon, location: 0, critical: false, limb: None }
+        HitView { target, dealt, weapon, location: 0, critical: false, power: false, limb: None, flags: 0, ammo: 0, blast: 0, poison: 0, at: None }
+    }
+
+    /// The host reads a hit's ammunition effects from its own records, so the pair must be
+    /// one a game can fire: the weapon in the guest's hand with an ammunition it loads.
+    #[test]
+    fn a_hit_names_only_ammo_its_weapon_loads() {
+        let w = world();
+        for ammo in [0, ROUND, BEANBAG] {
+            assert_eq!(hit(&w, &guest(), &HitView { ammo, ..shot(NPC, PISTOL, 30.0) }), Ok(()), "{ammo:#x}");
+        }
+        // An energy cell in a pistol, or any ammunition in a knife: no game fires that.
+        assert_eq!(hit(&w, &guest(), &HitView { ammo: CELL, ..shot(NPC, PISTOL, 30.0) }), Err(why::HIT_AMMO));
+        let mut near = world();
+        near.things.insert(NPC, thing(ThingKind::Actor, [120.0, 0.0, 0.0]));
+        assert_eq!(hit(&near, &guest(), &HitView { ammo: ROUND, ..shot(NPC, KNIFE, 10.0) }), Err(why::HIT_AMMO));
+        // The damage bound stands whatever the ammunition.
+        assert_eq!(hit(&w, &guest(), &HitView { ammo: ROUND, ..shot(NPC, PISTOL, 1.0e6) }), Err(why::HIT_DEALT));
+    }
+
+    #[test]
+    fn a_hits_point_is_used_only_near_its_target_here() {
+        let w = world();
+        let at = |point| Some(nvf_coop::net::HitAt { point, dir: [1.0, 0.0, 0.0] });
+        let on = [1010.0, 5.0, 90.0];
+        assert_eq!(hit_point(&w, &HitView { at: at(on), ..shot(NPC, PISTOL, 30.0) }), Some(on));
+        // The host's copy of the actor is elsewhere by now: the hit lands, its point is not used.
+        let off = HitView { at: at([1000.0 + HIT_POINT_REACH * 2.0, 0.0, 0.0]), ..shot(NPC, PISTOL, 30.0) };
+        assert_eq!((hit(&w, &guest(), &off), hit_point(&w, &off)), (Ok(()), None));
+        assert_eq!(hit_point(&w, &shot(NPC, PISTOL, 30.0)), None, "none sent");
+    }
+
+    #[test]
+    fn a_thrown_mine_must_be_a_mine_in_the_guests_space_by_a_guest_with_an_actor_and_room() {
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), true, 0), Ok(()));
+        assert_eq!(lay(None, SPACE, None, true, 0), Ok(()), "nothing known of the guest or the forms: the guard's reach stands");
+        assert_eq!(lay(Some(0x1234), SPACE, Some(true), true, 0), Err(why::LAY_SPACE));
+        assert_eq!(lay(Some(SPACE), SPACE, Some(false), true, 0), Err(why::LAY_FORM));
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), false, 0), Err(why::LAY_STAND_IN));
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), true, MINES_KEPT - 1), Ok(()), "the last one it may have");
+        assert_eq!(lay(Some(SPACE), SPACE, Some(true), true, MINES_KEPT), Err(why::LAY_MANY));
     }
 
     #[test]
@@ -586,7 +708,7 @@ mod tests {
             flags: 0, in_persistent_group: false, pos: [10.0, 20.0, 30.0], rot: [0.0; 3], scale: None, count: None, ammo: None,
             health: None, owner: None, lock: None, teleport: None, enable_parent: None, linked: None,
             patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
-            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false,
+            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, ignored_by_sandbox: false,
             prompt: None, radiation: None, radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
         };
         table.refs.insert(p.id, p.clone());

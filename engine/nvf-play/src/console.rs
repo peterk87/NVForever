@@ -1759,6 +1759,7 @@ fn toggle(
     (mut script, mut sim): (Option<ResMut<ScriptState>>, Option<ResMut<SimState>>),
     (tweaks, bindings, mouse): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::bindings::Bindings>>, crate::pad::ActionButtons<MouseButton>),
     (capture, live_tool): (Option<Res<crate::bindings::KeyboardCapture>>, Option<Res<crate::live_tool::LiveTool>>),
+    mut reach: crate::script::ScriptReach,
 ) {
     let keys = keys.snapshot();
     let mouse = mouse.snapshot();
@@ -1773,7 +1774,7 @@ fn toggle(
         let world = *state.get() == PlayState::Playing || (free_cam.holds_world() && *state.get() == PlayState::Menu);
         let free = world && active.0.is_none() && !loading.active();
         if free && (pressed || by_aid || c.open_asked) {
-            set_console_open(&mut c, true, script.as_deref_mut(), sim.as_deref_mut());
+            set_console_open(&mut c, true, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
             c.open_asked = false;
             // Already `Menu` under the free camera: no change of state, which would close it.
             NextState::set_if_different(&mut *next, PlayState::Menu);
@@ -1783,11 +1784,11 @@ fn toggle(
         return;
     }
     if pressed || keys.just_pressed(KeyCode::Escape) {
-        close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), sim.as_deref_mut()));
+        close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), sim.as_deref_mut(), reach.get()));
     }
 }
 
-fn set_console_open(c: &mut Console, open: bool, script: Option<&mut ScriptState>, sim: Option<&mut SimState>) {
+fn set_console_open(c: &mut Console, open: bool, script: Option<&mut ScriptState>, sim: Option<&mut SimState>, reach: Option<crate::script::WorldReach<'_>>) {
     if c.open == open {
         return;
     }
@@ -1799,12 +1800,18 @@ fn set_console_open(c: &mut Console, open: bool, script: Option<&mut ScriptState
     }
     let (key, event) = if open { ("itr:onconsoleopen", "ITR:OnConsoleOpen") } else { ("itr:onconsoleclose", "ITR:OnConsoleClose") };
     if let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.handled(key)), sim) {
-        crate::script::with_world(rt, sim, |rt| rt.game.dispatch_event(event, Vec::new(), None));
+        crate::script::with_script_world(rt, sim, reach, |rt| rt.game.dispatch_event(event, Vec::new(), None));
     }
 }
 
-fn close(c: &mut Console, next: &mut NextState<PlayState>, commands: &mut Commands, roots: &Query<Entity, With<ConsoleRoot>>, (script, sim): (Option<&mut ScriptState>, Option<&mut SimState>)) {
-    set_console_open(c, false, script, sim);
+fn close(
+    c: &mut Console,
+    next: &mut NextState<PlayState>,
+    commands: &mut Commands,
+    roots: &Query<Entity, With<ConsoleRoot>>,
+    (script, sim, reach): (Option<&mut ScriptState>, Option<&mut SimState>, Option<crate::script::WorldReach<'_>>),
+) {
+    set_console_open(c, false, script, sim, reach);
     c.input.clear();
     c.cursor = None;
     c.anchor = None;
@@ -1831,9 +1838,16 @@ fn script_lines(mut c: ResMut<Console>, mut script: Option<ResMut<crate::script:
     }
 }
 
-fn close_on_exit(mut c: ResMut<Console>, mut commands: Commands, roots: Query<Entity, With<ConsoleRoot>>, mut script: Option<ResMut<ScriptState>>, mut sim: Option<ResMut<SimState>>) {
+fn close_on_exit(
+    mut c: ResMut<Console>,
+    mut commands: Commands,
+    roots: Query<Entity, With<ConsoleRoot>>,
+    mut script: Option<ResMut<ScriptState>>,
+    mut sim: Option<ResMut<SimState>>,
+    mut reach: crate::script::ScriptReach,
+) {
     if c.open {
-        set_console_open(&mut c, false, script.as_deref_mut(), sim.as_deref_mut());
+        set_console_open(&mut c, false, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
         c.anchor = None;
         c.output_sel = None;
         c.output_focused = false;
@@ -1863,9 +1877,11 @@ fn typing(
     (mut index, play, mut poker, location): (ResMut<SearchIndex>, Res<PlayWorld>, MessageWriter<crate::poker::OpenPoker>, Option<Res<crate::Location>>),
     (mut saves, mut loads, save_cfg, mut save_log): (MessageWriter<crate::save::SaveRequest>, MessageWriter<crate::save::LoadRequest>, Res<crate::save::SaveConfig>, ResMut<crate::save::SaveLog>),
     (pipboy, data, player): (Option<Res<crate::pipboy::data::DataState>>, Option<Res<nvf_assets::GameData>>, Option<Res<crate::player::Player>>),
-    (mut view, mut editor): (ResMut<crate::collision_view::CollisionView>, ResMut<crate::editor::Editor>),
+    (mut view, mut editor, mut phys): (ResMut<crate::collision_view::CollisionView>, ResMut<crate::editor::Editor>, Option<ResMut<PhysState>>),
 ) {
     let typed: Vec<_> = typed.read().collect();
+    // Where the scripts this system runs reach the world (`crate::script::with_script_world`).
+    let place = location.as_deref().map(|l| crate::script::Place { play: play.0, worldspace: l.world });
     if !c.open {
         return;
     }
@@ -1939,7 +1955,7 @@ fn typing(
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut())
             .filter(|rt| origin.submitted() && rt.game.handled("itr:onconsolecommand") && overlay_command(&lower, c.homes_on))
         {
-            crate::script::with_world(rt, &mut sim, |rt| {
+            crate::script::with_script_world(rt, &mut sim, crate::script::WorldReach::new(phys.as_deref_mut(), place), |rt| {
                 fnv_game::functions::console::itr_console_command(&mut rt.game, &line, c.selected.map(FormId), false);
             });
         }
@@ -2084,7 +2100,7 @@ fn typing(
                 }
             }
             "close" => {
-                close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim)));
+                close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim), crate::script::WorldReach::new(phys.as_deref_mut(), place)));
                 return;
             }
             // `editor save [<name>]`: the moved references into a plugin (the target when
@@ -2117,7 +2133,7 @@ fn typing(
             "editor" => {
                 editor.asked = true;
                 c.print(if editor.on { "Leaving editor mode" } else { "Editor mode: type editor in the console again to leave" });
-                close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim)));
+                close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim), crate::script::WorldReach::new(phys.as_deref_mut(), place)));
                 return;
             }
             // `bat <file>`: the file's lines run next, in order, as if typed.
@@ -2193,7 +2209,7 @@ fn typing(
                 Some(casino) => {
                     c.print(format!("Opening the poker table at {}", casino.title()));
                     poker.write(crate::poker::OpenPoker { casino, table: None });
-                    close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim)));
+                    close(&mut c, &mut next, &mut commands, &roots, (script.as_deref_mut(), Some(&mut sim), crate::script::WorldReach::new(phys.as_deref_mut(), place)));
                     return;
                 }
                 None => c.print("poker [t|g|u|l|b]: The Tops, Gomorrah, Ultra-Luxe, Lucky 38 or a plain deck"),
@@ -2294,6 +2310,7 @@ fn replies(
     ),
 ) {
     let Some(mut st) = script else { return };
+    let place = location.as_deref().map(|l| crate::script::Place { play: play.0, worldspace: l.world });
     if let Some(rt) = st.rt.as_mut() {
         use fnv_game::functions::toggles::Toggle;
         let state = |off: bool| if off { "off" } else { "on" };
@@ -2335,7 +2352,7 @@ fn replies(
             match q {
                 ConsoleRequest::Select(id) => select(&mut c, id.0, &play.0, &sim, st.rt.as_mut()),
                 ConsoleRequest::Travel { world, interior, feet, heading_deg, label } => {
-                    info!("console: travelling to {label}");
+                    info!("console: travelling to {label}{}", interior.map_or(String::new(), |i| format!(" (interior {:08X})", i.0)));
                     travel.write(crate::loading::TravelRequest(Travel { world: world.map(|w| w.0), interior: interior.map(|i| i.0), feet, heading_deg, pitch_deg: None }));
                 }
                 ConsoleRequest::Quit => {
@@ -2347,7 +2364,7 @@ fn replies(
                 // typed into its console].
                 ConsoleRequest::CloseMenus => {
                     if c.open {
-                        close(&mut c, &mut next, &mut commands, &roots, (Some(&mut st), Some(&mut sim)));
+                        close(&mut c, &mut next, &mut commands, &roots, (Some(&mut st), Some(&mut sim), crate::script::WorldReach::new(phys.as_deref_mut(), place)));
                     }
                 }
                 ConsoleRequest::Save(name) => match fnv_save::check_manual_name(&name) {
@@ -2370,7 +2387,7 @@ fn replies(
                     Some(p) => {
                         p.0 = Some(level);
                         if c.open {
-                            close(&mut c, &mut next, &mut commands, &roots, (Some(&mut st), Some(&mut sim)));
+                            close(&mut c, &mut next, &mut commands, &roots, (Some(&mut st), Some(&mut sim), crate::script::WorldReach::new(phys.as_deref_mut(), place)));
                         }
                     }
                     None => c.print("No lockpicking in this run"),
@@ -2508,8 +2525,9 @@ pub fn describe(id: u32, d: &PlayData, sim: &SimState, rt: Option<&mut Runtime>)
     out
 }
 
-/// Where `coc <cell>` goes: the cell's COC spot (interiors and exterior cells alike).
-fn coc(sim: &SimState, name: &str) -> Result<(Travel, String), String> {
+/// Where `coc <cell>` goes: the cell's COC spot (interiors and exterior cells alike). Public for test
+/// aids that travel as the console would (nvforever's rtgi live updates).
+pub fn coc(sim: &SimState, name: &str) -> Result<(Travel, String), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err("coc <cell>".into());

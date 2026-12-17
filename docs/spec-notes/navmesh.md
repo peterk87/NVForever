@@ -154,6 +154,11 @@ the actor jumps or drops over them (actor-jumps.md §3).
   locked [hypothesis, as `fnv_sim::world` assumes]. Paths go through a locked door only
   for an actor holding its key (or allowed to open locks). Example: the Freeside gate to
   the Strip (0x00116425) has lock level 255 and key 0x00119875 [observed].
+  Whether the original lets an actor through a lock it has no key for is open: Fallout 3's
+  `CG04AmataCower` (TTW) sends Amata behind the Overseer's office door, Very Easy, whose
+  key she never carries and which no script unlocks; its OnActivate block also activates
+  the door for the player only, so our door-script rule (doors.md §5.2) would hold her
+  as well. Observer check 6065-amata-at-the-overseers-office-door (#6065).
 - **Disabled load doors**: a teleport door that is not in the world (disabled by its own
   "Initially Disabled" flag, by its enable parent, or by a script's Disable, or deleted)
   takes no part in paths, for any actor, keys or not [hypothesis: the original's actors do
@@ -188,8 +193,37 @@ the actor jumps or drops over them (actor-jumps.md §3).
   [observed: `nav near`]. A closed locked one closes passing triangles to actors without
   its key [design, #2716; endpoint and open-state exceptions below]. Their
   models and animation: docs/spec-notes/doors.md.
-- **Endpoints beside an in-place door** [design, #2716]: overlap with OBND tags a whole
-  triangle (`crates/fnv-nav/src/doors.rs::set_in_place_doors`), but the original path's
+- **The triangles a door closes are those its line meets** [design, #6065]: the line runs
+  the bounds' whole width through the model's origin on their thin axis (kept within the
+  bounds), 1 unit either side (`InPlaceDoor::line_footprint`); a way through the doorway
+  crosses it. Only a door whose line meets no triangle stands where its whole bounds do,
+  as before (12 of FalloutNV.esm's 1,043, mostly a bounds corner over the navmesh's edge).
+  Where the closed leaf stands is not in the records; the origin is taken for it.
+  [observed: `fnvtool esm decode`, `world refs`, `nav near`, `nav path`, TTW load order]
+  Point Lookout's `DLC04MDoorBig01` (PointLookout.esm DOOR, OBND x -16..111, y -142..123)
+  has bounds 111 units deep on one side of its origin and 16 on the other. In
+  `DLC04Mansion01` the locked door 0x0E0035CF (x -896) reached over a vertex of the east
+  room's floor at (-1004, -2206), so a fan of five large triangles round it was closed:
+  the third final wave's tribal 0x0E0102B7, placed there, was shut in 2 triangles after
+  `DLC04ManMasterTrigREF`'s script opened its wave's door 0x0E0035B0, and the wave never
+  ended (the player's report: tribals stuck behind doors, one killed with the console).
+  With the line, it runs to its patrol point (1,738 units); with 0x0E0035B0 still
+  locked and closed the room stays shut (69 triangles). In FalloutNV.esm 174 doors meet
+  fewer triangles (1,031 to 434 between them); `fnvtool ai reach`'s verdicts are all
+  unchanged (54 pairs still "only through a locked door the actor has no key for"), while
+  22 doors leave its routes and 5 join them (e.g. Ringo's way from Goodsprings to
+  `CCRingoMarker` now goes overland, no longer through the Outer Vegas sewers). Smoke
+  `ttw-mansion-wave-door-line`.
+- **A wave held by a door its script opens** [observed: game runs, TTW load order,
+  2026-12-13]: the mansion's final waves are enabled 2 to 3 s before the master
+  trigger's script opens their door with `SetOpenState 1` (never `Unlock`), e.g. the
+  boss wave (0x0E00CFC0, 0x0E00CFC2, 0x0E00CFC3, enable parent 0x0E012683) behind the
+  front door 0x0E00CFB6 (locked 255). They log "cannot reach … the way is closed by door
+  0x0E00CFB6 (locked, level 255)" once and take up their patrol through it as it opens
+  (`Ai::apply_doors_opened`, #2405); the line in report R-BVX3FV2C is that moment, not
+  the stall.
+- **Endpoints beside an in-place door** [design, #2716]: overlap with the door's line
+  (#6065; with OBND before) tags a whole triangle (`crates/fnv-nav/src/doors.rs::set_in_place_doors`), but the original path's
   snapped start and goal triangles are exempt from door refusal when their respective
   points lie outside every refusing door's oriented footprint. A point on the footprint's
   boundary is inside. Intermediate triangles retain the refusal; unrelated endpoints of
@@ -204,6 +238,20 @@ the actor jumps or drops over them (actor-jumps.md §3).
   overlaps the bounds. The door requires a key (XLOC 255), has no key or owner, and is
   opened by `VFSMickTravelToLinkedPackage` (0x00127920)'s end script after Mick arrives;
   that script sets `VFreeformFreeside.MickHoldoutWeapons` to 4 and evaluates his package.
+- **A goal inside a closed door's bounds** [design, #7226]: a door's OBND box takes in
+  the space its leaf swings through, so a package's place in front of the closed leaf
+  can lie inside it, and no path ends there (the endpoint rule above). The case
+  [observed: issue #7226, `fnvtool nav path`, Fallout 3 GOTY's PointLookout.esm]:
+  Desmond's marker 0x0100B7F6 for `DLC04MansionDesmondStage02SayTo02` is 97 units in
+  front of the locked `DLC04EastWingFirstDoor` (0x0100DE3D, level 255, no key), inside
+  its base `DLC04MDoorSmL01`'s bounds (x -8 to 122, y -63 to 78); the closed leaf is 8
+  thick. `fnv_ai::Ai::plan` then sends the actor to the door instead: to a point
+  `radius + STOP_MARGIN` past one face of the bounds along the door's normal
+  (`InPlaceDoor::outside`, the face nearer the goal first, then the other), the first it
+  has a path to, and it arrives there; the door must be closed to it
+  (`NavGraph::doors_holding`). A goal behind the door, outside its bounds, stays out of
+  reach. fnv-nav itself still refuses the goal (`nav path` too): the issue's own fix,
+  the closed leaf's bounds from the model's collision as the barrier, is not built.
 - **In-place doors not in the world** [hypothesis, #2405]: a door that opens in place
   and is disabled (placed Initially Disabled, or disabled by a script; enable parents
   followed) or deleted bars nothing and gets no door stop, as a disabled load door is no
@@ -322,6 +370,14 @@ All commands take `<data_dir> <plugins>... --schema <dir>` and print one JSON do
 - `fnvtool nav graph [--space S]` → `fnv.nav.graph/1`: build timings, `stats` (navmeshes,
   triangles, edges by kind, unresolved links, doors), and per space its triangles, number
   of walkable areas, the largest ones and the largest one's share.
+- `fnvtool nav obstacles [--space S]` → `fnv.nav.obstacles/1` (§4c): `covered` and
+  `max_spread` (the limits of the rule for obstacles placed enabled), counts (`obstacles` on the
+  navmesh, `placed_enabled` (not Initially Disabled), `placed_enabled_cutting`,
+  `cutting_at_start`,
+  `triangles_cut_at_start` over the whole graph) and `list`: per obstacle its reference
+  and Editor ID, base, space, position, `initially_disabled`, `enable_parent`
+  (reference, Editor ID, `opposite`), `enabled_at_start` (as the graph learns it),
+  `triangles` under it, `cover`, `spread`, `ever_cuts` and `cuts_at_start`.
 - `fnvtool nav near --at <ref|x,y,z> [--space S] [--radius R]` → `fnv.nav.near/1`: the
   triangles within R (navmesh, index, corners, flags, each edge's kind, target and whether
   its ends are outline vertices, doors, `in_place_doors`: the doors that open in place
@@ -370,12 +426,52 @@ committed].
 
 As built (`fnv_nav::obstacles`): the navmesh, made in the editor, already has holes for
 what is always there, so only references that can be enabled or disabled cut it, and
-only while enabled [hypothesis]; of those, only the ones placed Initially Disabled, as
-one placed enabled stood there when the navmesh was made too [hypothesis; observed
-2026-10-28: the sandbag 0x00168F64, placed enabled under the enable parent
-VMQ03aGrahamRadioREF, has the Hoover Dam deck triangles between Colonel Moore's patrol
-points 0x001377C5 and 0x001377C6 under its bounds; cut, they split the deck and she
-never reached Kimball's podium (smoke `scene-kimball-speech`)]. A reference cuts the triangles under its bounds (OBND,
+only while enabled [hypothesis]; of those, only the ones the navmesh was made without:
+
+- one placed Initially Disabled [hypothesis];
+- not one placed enabled (it has an enable parent and comes and goes with it, whatever
+  state the parent starts in), which stood there when the navmesh was made too
+  [hypothesis; observed 2026-10-28: the sandbag 0x00168F64, placed enabled under the
+  enable parent VMQ03aGrahamRadioREF, has the Hoover Dam deck triangles between Colonel
+  Moore's patrol points 0x001377C5 and 0x001377C6 under its bounds; cut, they split the
+  deck and she never reached Kimball's podium (smoke `scene-kimball-speech`)],
+- unless the navmesh runs unbroken under the middle of its footprint, in triangles
+  fine enough to have had a hole for it [engine choice, issue #5341]: at least
+  `COVERED` (0.9) of a 4 by 4 grid of points over the middle of its placed bounds seen
+  from above (a box a quarter as wide and as deep, same centre) lie on the triangles it
+  would cut (`Obstacle::cover`), and those triangles together are at most `MAX_SPREAD`
+  (4) times its footprint's area (`ObstacleCut::spread`). A navmesh with no hole where
+  the object stands was made for the time it is gone [hypothesis; observed 2026-12-11,
+  `fnvtool nav obstacles`: Lonesome Road's exit-barrier car wrecks `CarStack04`
+  0x04008914 and `Car01HulkBodyStatic` 0x04003EFE in the Divide, placed enabled under
+  the warhead `NVDLC04Road01ExitBarrierWarhead01REF` (0x04008916), whose script
+  `NVDLC04WarheadSCRIPT` runs Disable on itself on its 30th hit with the detonator, so
+  its children go with it; the road's navmesh runs under their middles (cover 1, spread
+  2.4 and 1.1) and the co-op quest pilot's paths ran into them (#5341). The truck
+  `truckarmy02Static` 0x04008912 of the same barrier carries no Obstacle flag and cuts
+  nothing; the wreck `Car03HulkBodyStatic` 0x04008913 there has the navmesh's edge
+  across its middle (cover 0.69) and does not cut either].
+
+Survey [observed 2026-12-11, `fnvtool nav obstacles` over FalloutNV.esm, DeadMoney,
+HonestHearts, OldWorldBlues, LonesomeRoad and GunRunnersArsenal]: 122 come-and-go
+obstacles stand on the navmesh, 15 Initially Disabled, 107 placed enabled; 17 of these
+cut while enabled: 9 Lonesome Road wrecks, 6 Hoover Dam power-station models under
+`vHDPowerPlantDisabler` and 2 rocks under `VHDWestRouteGateMarker` (the 8 at Hoover Dam
+start disabled, their parents placed Initially Disabled; so do 2 of the wrecks, set
+opposite to their enabled parents). The 33 Hoover Dam obstacles placed and
+starting enabled (sandbags, guard rails) cut nothing: none has more than 0.44 of its middle
+on the navmesh but `SandbagStraight` 0x0013BC20 (spread 7.3). The REPCONN basement's toxic
+barrels with their middles on the navmesh lie in triangles 15.7 and 16.3 times their
+footprint; one more barrel and Dead Money's two force-field volumes stand upright in their
+bounds' frame, so the footprint (the bounds' x and y seen from above) is a line and their
+spread has no bound: they cut nothing [engine choice: the footprint is a door's, kept].
+At the start 7 obstacles cut, 63 triangles. The graph learns each obstacle enabled as the
+game starts it: its own flag, or under an enable parent the chain's root as placed, turned
+over by each "opposite of parent" link (`fnv_nav::graph::authored_enabled`, the rule of
+`fnv_sim::World::is_enabled` for references no script has touched); the engine's poll keeps
+it in line after.
+
+A reference cuts the triangles under its bounds (OBND,
 placed, rotated, scaled) seen from above whose heights meet the bounds from 64 under the
 base to 32 under the top [engine choice: a floor near the top is on the object]; a cut
 triangle takes no part in paths (`NavGraph::usable`). The graph learns the obstacles

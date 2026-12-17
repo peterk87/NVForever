@@ -288,7 +288,7 @@ impl Plugin for MainMenuPlugin {
                 (
                     follow_coop.in_set(MainMenuCoopSet),
                     open_at_start.in_set(MainMenuStartSet),
-                    (choose.in_set(MenuChoice), slideshow, relabel, show_entries, continue_picture, theme)
+                    (choose.run_if(crate::pause::no_form).in_set(MenuChoice), slideshow, relabel, show_entries, continue_picture, theme)
                         .chain()
                         .in_set(MainMenuActiveSet),
                 )

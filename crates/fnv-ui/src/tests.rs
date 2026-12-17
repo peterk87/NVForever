@@ -775,6 +775,42 @@ fn game_strings_resolve_from_the_load_order_then_the_built_in_table() {
 }
 
 #[test]
+fn unprefixed_and_prefixed_rads_per_second_resolve_and_allow_plugin_override() {
+    struct Files {
+        mem: MemSource,
+        strings: crate::GameStrings,
+    }
+    impl Source for Files {
+        fn read(&self, path: &str) -> Option<Vec<u8>> {
+            self.mem.read(path)
+        }
+        fn game_string(&self, name: &str) -> Option<String> {
+            self.strings.get(name)
+        }
+    }
+    let make_mem = || {
+        MemSource::default().with(
+            "menus/hud_rads.xml",
+            r#"<menu name="HUDMainMenu">
+  <text name="RadsUnprefixed"> <string> &sRadsPerSecond; </string> </text>
+  <text name="RadsPrefixed"> <string> &-sRadsPerSecond; </string> </text>
+</menu>"#,
+        )
+    };
+    let mut ui = Ui::new();
+    ui.load_menu(&Files { mem: make_mem(), strings: crate::GameStrings::from_settings(Vec::<(&str, &str)>::new()) }, "menus/hud_rads.xml").unwrap();
+    ui.update();
+    assert_eq!(ui.get_string("HUDMainMenu/RadsUnprefixed/string").as_deref(), Some("RAD/SEC"));
+    assert_eq!(ui.get_string("HUDMainMenu/RadsPrefixed/string").as_deref(), Some("RAD/SEC"));
+
+    let mut overridden = Ui::new();
+    overridden.load_menu(&Files { mem: make_mem(), strings: crate::GameStrings::from_settings([("sRadsPerSecond", "RAD/S")]) }, "menus/hud_rads.xml").unwrap();
+    overridden.update();
+    assert_eq!(overridden.get_string("HUDMainMenu/RadsUnprefixed/string").as_deref(), Some("RAD/S"));
+    assert_eq!(overridden.get_string("HUDMainMenu/RadsPrefixed/string").as_deref(), Some("RAD/S"));
+}
+
+#[test]
 fn mem_source_game_strings_ignore_case_and_unknown_names_read_empty() {
     // [observed: menu-xml.md §2.4] lookup ignores case; an unknown name is empty text.
     let mut src = MemSource::default().with("menus/c.xml", r#"<menu name="C"><text name="A"><string>&-SNVFCASE;</string></text><text name="B"><string>&-sNvfUnknown;</string></text></menu>"#);

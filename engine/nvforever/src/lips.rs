@@ -792,6 +792,7 @@ fn drive(
     mut meshes: ResMut<Assets<Mesh>>,
     rigs: Rigs,
     camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
+    p2c: Option<Res<nvf_play::codemod_p2c::Phase2cBridge>>,
 ) {
     let st = &mut *state;
     let Some(world) = world else { return };
@@ -994,6 +995,9 @@ fn drive(
                 taken = sp.emotion_share(now);
                 w[s] += full * taken;
             }
+        } else if let Some(jaw) = p2c.as_deref().and_then(|b| b.jaw_open(reference)) {
+            speech = jaw;
+            w[0] = jaw;
         }
         let far = cam.is_none_or(|c| g.translation().distance(c) > IDLE_RELEASE);
         let asks = st.enabled && face.held.is_none() && !far && morphs.is_some_and(|m| !m.is_empty());

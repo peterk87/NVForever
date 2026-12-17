@@ -132,6 +132,19 @@ pub fn in_current(e: Entity, placed: Option<&PlaceLayered>, slots: &PlaceSlots, 
     }
 }
 
+/// Whether `e` is in the current place by the slot [`tag`] gives it: its [`PlaceLayered`]
+/// slot until a [`Retag`] marks it (`retag`), else its root's (none: slot A). Unlike
+/// [`in_current`], what a [`retag`] re-slotted this frame counts by its root's new slot
+/// before [`tag`] runs, so the reflection's lamps (reflection_sky.rs) do not drop out for a
+/// frame when an interior started in moves to B [design, #8334].
+pub fn in_current_by_root(e: Entity, placed: Option<&PlaceLayered>, retag: bool, slots: &PlaceSlots, parents: &Query<&ChildOf>, roots: &Query<&PlaceRoot>) -> bool {
+    let slot = match placed {
+        Some(p) if !retag => Some(p.0),
+        _ => slot_of(e, parents, roots),
+    };
+    slot.unwrap_or(Slot::A) == slots.current
+}
+
 /// Whether an entity has no layers of its own: none, or only its place's twin of the world's
 /// layer 0 (slot B or C, `placed`). Only such meshes are hidden by rooms.rs, which leaves a
 /// mesh with layers of its own alone in every slot as it did before the row.

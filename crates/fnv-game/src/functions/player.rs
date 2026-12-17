@@ -45,6 +45,12 @@ pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if a.num_or(1, 0.0) != 0.0 {
         return yes(g.player.teammate_perks.contains(&perk));
     }
+    // A co-op host's perk-trigger script run on another player's behalf: that player's
+    // character's perks (`crate::coop`, the trigger notes). Random encounters stay the
+    // host's.
+    if let Some(p) = g.coop_acting.filter(|p| g.is_coop_actor(*p)) {
+        return yes(g.coop_has_perk(p, perk));
+    }
     yes(g.player.perks.contains_key(&perk))
 }
 
@@ -100,7 +106,6 @@ pub fn remove_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if crate::revision::keeps_perk(g, ctx, FormId::PLAYER_REF, perk) {
         return none();
     }
-    crate::revision::take_back_trait_mods(g, ctx, perk);
     if a.num_or(1, 0.0) != 0.0 {
         g.player.teammate_perks.remove(&perk);
     } else if let Some(before) = g.player.perks.remove(&perk) {
@@ -206,13 +211,10 @@ pub fn disable_player_controls(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
         return none();
     }
     let story = g.is_story_caller(ctx);
-    for ((d, s), w) in g.player.controls_disabled.iter_mut().zip(g.story_locked.iter_mut()).zip(which) {
-        *d |= w;
-        *s |= w && story;
-    }
     // Who holds the controls, for the players' reports (#3044).
     if which.iter().any(|w| *w) {
-        g.player.controls_disabled_by = Some(crate::game::ControlsCaller { unit: ctx.unit.to_string(), quest: ctx.quest, reference: ctx.on.or(ctx.self_ref) });
+        let caller = crate::game::ControlsCaller { unit: ctx.unit.to_string(), quest: ctx.quest, reference: ctx.on.or(ctx.self_ref) };
+        g.player.disable_control_groups(&mut g.story_locked, caller, which, story);
     }
     none()
 }
@@ -225,15 +227,7 @@ pub fn enable_player_controls(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Valu
     // the opening turned it off; read with a left-out 0 the player could never sneak
     // again. controls.md §5.2].
     let which = controls(a, [true; 7], true);
-    for ((d, s), w) in g.player.controls_disabled.iter_mut().zip(g.story_locked.iter_mut()).zip(which) {
-        if w {
-            *d = false;
-            *s = false;
-        }
-    }
-    if !g.player.controls_disabled.iter().any(|d| *d) {
-        g.player.controls_disabled_by = None;
-    }
+    g.player.enable_control_groups(&mut g.story_locked, &which);
     none()
 }
 

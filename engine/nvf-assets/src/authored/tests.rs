@@ -329,6 +329,38 @@ fn members_in_formats_the_check_refuses_are_refused_before_they_load() {
     }
 }
 
+/// Uncompressed 24-bit members (`R8G8B8`, a legacy header): an `_orm` and an `_n` load and the
+/// set applies, the `_orm` at a size off the 4-texel grid too (the engine sets no size rule
+/// for it; `fnvtool pbr check` refuses both, its publishing rule); a 24-bit `_p` is refused
+/// by its format, one warning, as the check refuses it (#5132). Pins what the engine does
+/// with 24-bit packs (docs/handoff/pbr-loader-gaps-2026-12-11.md).
+#[test]
+fn uncompressed_24_bit_orm_and_normal_maps_apply_and_a_24_bit_height_map_is_refused() {
+    use crate::texture::bc5_tests::r8g8b8;
+    let dxt1 = legacy(b"DXT1", 4, 4, &[0xFF, 0xFF, 0, 0, 0, 0, 0, 0]);
+    let pack = Pack::of(vec![
+        ("textures/walls/rgb.dds", dxt1.clone()),
+        ("textures/pbr/walls/rgb_orm.dds", r8g8b8(6, 5, 1, &[0x40; 90])),
+        ("textures/pbr/walls/rgb_n.dds", r8g8b8(4, 4, 3, &[0x80; 63])),
+        ("textures/walls/rgbheight.dds", dxt1),
+        ("textures/pbr/walls/rgbheight_p.dds", r8g8b8(4, 4, 1, &[0x80; 48])),
+    ]);
+    let mut cache = TextureCache::default();
+    let mut images = Assets::<Image>::default();
+    let mut source = StoreTextures { textures: &mut cache, data: &pack.data, images: &mut images, formats: None };
+    let Some(PbrSet::Authored(set)) = source.pbr_set(&source.resolve("walls/rgb.dds")) else { panic!("a 24-bit `_orm` makes an authored set") };
+    let normal = set.normal.clone().expect("a 24-bit `_n` loads");
+    assert!(source.pbr_set(&source.resolve("walls/rgbheight.dds")).is_none(), "a 24-bit `_p` is refused: nothing to draw");
+    let warned: std::collections::HashSet<(String, Warned)> = cache.workers.authored.warned.lock().unwrap().clone();
+    let orm = images.get(&set.orm).unwrap();
+    assert_eq!((orm.texture_descriptor.format, orm.size()), (TextureFormat::Rgba8Unorm, UVec2::new(6, 5)), "linear, off the grid");
+    assert_eq!(&orm.data.as_deref().unwrap()[..4], &[0x40, 0x40, 0x40, 255]);
+    let n = images.get(&normal).unwrap();
+    assert_eq!((n.texture_descriptor.format, n.texture_descriptor.mip_level_count), (TextureFormat::Rgba8Unorm, 3), "three channels, as the game's normal maps");
+    assert!(!warned.iter().any(|(p, _)| p.contains("rgb_orm") || p.contains("rgb_n")), "no warning for the `_orm` or `_n`: {warned:?}");
+    assert!(warned.contains(&(r"textures\pbr\walls\rgbheight_p.dds".to_string(), Warned::Refused)), "{warned:?}");
+}
+
 /// #5132: a loose member whose header cannot be read is noted, and its header is not read
 /// again on the next lookup (here: the file made valid afterwards still gives nothing).
 #[test]
@@ -790,25 +822,241 @@ fn the_game_height_line_names_every_count() {
     assert_eq!(off.game_line(0.0), format!("off (NVF_GAME_PARALLAX_DEPTH=0) ({shape}); 0 material builds draw a NIF's own height map (texture-set slot 3, shader flag 11), 0 more had it replaced by an authored _p, 0 left it flat (alpha-tested, blended, double-sided, decal, unlit, refracting, a holes effect or without tangents on the drawn mesh), 0 could not load it; 0 later copies dropped one"));
 }
 
-/// #2979 review: the march's step at a grazing view. The divisor stops at
-/// [`PARALLAX_MIN_STEEPNESS`], so a view along the surface gives a finite, bounded shift and
-/// steeper views are as upstream; the vendored shader carries the same clamp (read here).
+/// #2979 / #6375 / #8229: the march's step is strictly monotonic from head-on (0 deg) to
+/// silhouettes (90 deg), bounded by `depth_scale / sqrt(PARALLAX_GRAZING_K)` with no backward
+/// reversal across curved rock shoulders, and the vendored shader carries the exact constants
+/// and formulas.
 #[test]
 fn the_grazing_clamp_bounds_the_parallax_shift() {
-    let d = 0.015;
-    let along = Parallax::full_depth_shift(d, Vec3::new(1.0, 0.0, 0.0));
-    assert!(along.is_finite());
-    assert!((along.x - d / PARALLAX_MIN_STEEPNESS).abs() < 1e-6 && along.y == 0.0, "{along:?}");
-    let grazing = Parallax::full_depth_shift(d, Vec3::new(0.0, (1.0f32 - 0.01).sqrt(), 0.1));
-    assert!((grazing.y + d * (0.99f32).sqrt() / PARALLAX_MIN_STEEPNESS).abs() < 1e-6, "y is flipped and clamped: {grazing:?}");
-    let steep = Parallax::full_depth_shift(d, Vec3::new(0.6, 0.0, 0.8));
-    assert!((steep.x - d * 0.6 / 0.8).abs() < 1e-7, "above the clamp the step is upstream's: {steep:?}");
-    for z in [0.0f32, 0.01, 0.1, 0.15, 0.5, 1.0] {
-        let vt = Vec3::new((1.0 - z * z).sqrt(), 0.0, z);
-        assert!(Parallax::full_depth_shift(d, vt).length() <= d / PARALLAX_MIN_STEEPNESS + 1e-6, "z {z}");
+    let d = 0.03;
+    let limit = d / PARALLAX_GRAZING_K.sqrt();
+    let head_on = Parallax::full_depth_shift(d, Vec3::new(0.0, 0.0, -1.0));
+    assert_eq!(head_on, Vec2::ZERO, "head-on view shifts nothing");
+    let silhouette = Parallax::full_depth_shift(d, Vec3::new(1.0, 0.0, 0.0));
+    assert!(silhouette.is_finite() && (silhouette.x - limit).abs() < 1e-6, "silhouette plateaus cleanly at 1/sqrt(k): {silhouette:?}");
+    let flipped_y = Parallax::full_depth_shift(d, Vec3::new(0.0, 0.5, -0.866_025_4));
+    assert!(flipped_y.is_finite() && flipped_y.y < 0.0, "y is flipped: {flipped_y:?}");
+    // Strictly monotonic from 0 deg to 90 deg (no rubber-band reversal).
+    let mut prev = -1.0f32;
+    for deg in 0..=90 {
+        let th = (deg as f32).to_radians();
+        let vt = Vec3::new(th.sin(), 0.0, -th.cos());
+        let shift = Parallax::full_depth_shift(d, vt);
+        assert!(shift.is_finite() && shift.length() <= limit + 1e-6, "{deg} deg: {shift:?}");
+        assert!(shift.x >= prev - 1e-6, "non-monotonic reversal at {deg} deg: {} < {prev}", shift.x);
+        prev = shift.x;
     }
     let shader = include_str!("../../../vendor/bevy_pbr/src/render/parallax_mapping.wesl");
-    assert!(shader.contains(&format!("/ max(view_steepness, {PARALLAX_MIN_STEEPNESS});")), "the vendored march clamps at the same steepness");
+    assert!(shader.contains(&format!("const PARALLAX_GRAZING_K: f32 = {PARALLAX_GRAZING_K:.2};")), "the vendored march carries PARALLAX_GRAZING_K");
+    assert!(shader.contains(&format!("const PARALLAX_MAX_WORLD_DEPTH: f32 = {PARALLAX_MAX_WORLD_DEPTH:.1};")), "the vendored march carries PARALLAX_MAX_WORLD_DEPTH");
+    assert!(shader.contains("return sqrt(c * c + PARALLAX_GRAZING_K * s2 * s2);"), "the vendored march uses the monotonic denominator");
+    let frag = include_str!("../../../vendor/bevy_pbr/src/render/pbr_fragment.wesl");
+    assert!(frag.contains("let p_shift = parallax_full_shift("), "pbr_fragment uses the UV-Jacobian shift helper");
+}
+
+/// #8229: the smooth-normal screen-space UV Jacobian handles stretched/skewed UVs, flipped
+/// stored tangents, mixed handedness, world-depth capping on coarse rocks, and degenerate
+/// triangle fallback cleanly.
+#[test]
+fn the_jacobian_shift_handles_rocks_stretch_flips_and_fallback() {
+    let view = Vec3::new(0.6, 0.0, 0.8).normalize();
+    let n = Vec3::Z;
+    // 1. Standard wall (256 gu/UV, unstretched): matches full_depth_shift exactly (uncapped).
+    let (shift, steep) = Parallax::full_shift_jacobian(
+        0.03,
+        view,
+        n,
+        Vec4::new(1.0, 0.0, 0.0, 1.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec2::new(2.0 / 256.0, 0.0),
+        Vec2::new(0.0, -2.0 / 256.0),
+    );
+    let expected = Parallax::full_depth_shift(0.03, -Vec3::new(0.6, 0.0, 0.8));
+    assert!((steep - 0.8).abs() < 1e-6);
+    assert!((shift - expected).length() < 1e-6, "isotropic wall {shift:?} vs {expected:?}");
+
+    // 2. Coarse exterior rock (712 gu/UV, NVN_RockCanyon15) at 0.03: capped at PARALLAX_MAX_WORLD_DEPTH (8 gu).
+    let (rock_shift, _) = Parallax::full_shift_jacobian(
+        0.03,
+        view,
+        n,
+        Vec4::new(1.0, 0.0, 0.0, 1.0),
+        Vec3::new(10.0, 0.0, 0.0),
+        Vec3::new(0.0, 10.0, 0.0),
+        Vec2::new(10.0 / 712.0, 0.0),
+        Vec2::new(0.0, -10.0 / 712.0),
+    );
+    let capped_uv = PARALLAX_MAX_WORLD_DEPTH / 712.0;
+    let want_rock = Parallax::full_depth_shift(capped_uv, -Vec3::new(0.6, 0.0, 0.8));
+    assert!((rock_shift - want_rock).length() < 1e-6, "coarse rock capped: {rock_shift:?} vs {want_rock:?}");
+
+    // 3. Flipped stored tangent + mixed w = 0 + unnormalized N: Jacobian ignores bad vertex TBN.
+    let (flipped_shift, _) = Parallax::full_shift_jacobian(
+        0.03,
+        view,
+        n * 0.5,
+        Vec4::new(-1.0, 0.0, 0.0, 0.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec2::new(2.0 / 256.0, 0.0),
+        Vec2::new(0.0, -2.0 / 256.0),
+    );
+    assert!((flipped_shift - expected).length() < 1e-6, "Jacobian ignores bad stored T/w: {flipped_shift:?}");
+
+    // 4. 10x anisotropic stretch (U = 40 gu/UV, V = 400 gu/UV): world displacement stays isotropic
+    // and neither UV axis exceeds depth_scale.
+    let view_y = Vec3::new(0.0, 0.6, 0.8).normalize();
+    let (su, _) = Parallax::full_shift_jacobian(
+        0.03,
+        view,
+        n,
+        Vec4::new(1.0, 0.0, 0.0, 1.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec2::new(2.0 / 40.0, 0.0),
+        Vec2::new(0.0, -2.0 / 400.0),
+    );
+    let (sv, _) = Parallax::full_shift_jacobian(
+        0.03,
+        view_y,
+        n,
+        Vec4::new(1.0, 0.0, 0.0, 1.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec2::new(2.0 / 40.0, 0.0),
+        Vec2::new(0.0, -2.0 / 400.0),
+    );
+    assert!(((su.x * 40.0).abs() - (sv.y * 400.0).abs()).abs() < 1e-4, "isotropic world shift: du*40={} vs dv*400={}", su.x * 40.0, sv.y * 400.0);
+
+    // 5. Degenerate triangle (dp_dx = 0): falls back to Gram-Schmidt orthonormalized vertex TBN
+    // with safe w = 0 handling (no zero B or NaN).
+    let (fb, _) = Parallax::full_shift_jacobian(
+        0.03,
+        view_y,
+        Vec3::new(0.0, 0.0, 0.7),
+        Vec4::new(0.6, 0.0, 0.4, 0.0),
+        Vec3::ZERO,
+        Vec3::ZERO,
+        Vec2::ZERO,
+        Vec2::ZERO,
+    );
+    let want_y = Parallax::full_depth_shift(0.03, -Vec3::new(0.0, 0.6, 0.8));
+    assert!((fb - want_y).length() < 1e-6, "fallback orthonormalizes TBN and avoids w=0 collapse: {fb:?} vs {want_y:?}");
+
+    // 6. Mirrored UV (duv_dx.x < 0): shift reverses along U to match texture orientation.
+    let (mirrored, _) = Parallax::full_shift_jacobian(
+        0.03,
+        view,
+        n,
+        Vec4::new(-1.0, 0.0, 0.0, -1.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec2::new(-2.0 / 256.0, 0.0),
+        Vec2::new(0.0, -2.0 / 256.0),
+    );
+    assert!((mirrored.x + expected.x).abs() < 1e-6 && mirrored.y.abs() < 1e-6, "mirrored U flips shift.x: {mirrored:?} vs {expected:?}");
+
+    // 7. Curved silhouette with dot(V, N) < 0 stays C1-continuous across N·V = 0 (no sign flip).
+    let (just_front, _) = Parallax::full_shift_jacobian(
+        0.03,
+        Vec3::new(0.999, 0.0, 0.044_71).normalize(),
+        n,
+        Vec4::new(1.0, 0.0, 0.0, 1.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec2::new(2.0 / 256.0, 0.0),
+        Vec2::new(0.0, -2.0 / 256.0),
+    );
+    let (just_back, _) = Parallax::full_shift_jacobian(
+        0.03,
+        Vec3::new(0.999, 0.0, -0.044_71).normalize(),
+        n,
+        Vec4::new(1.0, 0.0, 0.0, 1.0),
+        Vec3::new(2.0, 0.0, 0.0),
+        Vec3::new(0.0, 2.0, 0.0),
+        Vec2::new(2.0 / 256.0, 0.0),
+        Vec2::new(0.0, -2.0 / 256.0),
+    );
+    assert!((just_front - just_back).length() < 1e-4, "no sign flip across dot(V, N) = 0: {just_front:?} vs {just_back:?}");
+
+    // 8. Non-finite normals, tangents, or depth_scale return zero without propagating NaN.
+    for (d, bad_n, bad_t) in [
+        (f32::NAN, n, Vec4::new(1.0, 0.0, 0.0, 1.0)),
+        (f32::INFINITY, n, Vec4::new(1.0, 0.0, 0.0, 1.0)),
+        (0.03, Vec3::splat(f32::NAN), Vec4::new(1.0, 0.0, 0.0, 1.0)),
+        (0.03, Vec3::splat(f32::INFINITY), Vec4::new(1.0, 0.0, 0.0, 1.0)),
+        (0.03, n, Vec4::splat(f32::NAN)),
+    ] {
+        let (s, _) = Parallax::full_shift_jacobian(d, view, bad_n, bad_t, Vec3::ZERO, Vec3::ZERO, Vec2::ZERO, Vec2::ZERO);
+        assert_eq!(s, Vec2::ZERO, "non-finite inputs must not propagate NaN: d={d}, n={bad_n:?}, t={bad_t:?}");
+    }
+}
+
+/// #8261: the Jacobian's position derivatives are taken of a camera-relative rebuild (frag
+/// coord and depth through `view_from_clip`, to world axes by the linear part of
+/// `world_from_view`, no translation), not
+/// of the absolute f32 `in.world_position`, whose steps (0.0078 units at x ~ 70,000) left
+/// close-up relief edges serrated after #8233. Captured where they were: top level, before
+/// the DEPTH_MAP_BIT branch.
+#[test]
+fn the_parallax_jacobian_takes_camera_relative_derivatives() {
+    let frag = include_str!("../../../vendor/bevy_pbr/src/render/pbr_fragment.wesl");
+    let why = "#8261: an absolute f32 world position steps 0.0078 units at x ~ 70,000, so its per-pixel differences close up can be off by tens of percent";
+    assert!(!frag.contains("dpdx(in.world_position") && !frag.contains("dpdy(in.world_position"), "{why}");
+    assert!(frag.contains("let parallax_dp_dx = dpdx(parallax_p);") && frag.contains("let parallax_dp_dy = dpdy(parallax_p);"), "{why}");
+    let rebuild = frag.split_once("fn parallax_camera_relative_position(frag_coord: vec4<f32>) -> vec3<f32> {").expect("the rebuild").1;
+    let rebuild = &rebuild[..rebuild.find("\n}").expect("the rebuild's end")];
+    for needle in ["view.main_pass_viewport", "uv_to_ndc(", "frag_coord.z", "position_ndc_to_view(", "direction_view_to_world("] {
+        assert!(rebuild.contains(needle), "{why}: the rebuild uses {needle}");
+    }
+    for needle in ["world_position", "position_ndc_to_world", "position_view_to_world", "frag_coord_to_ndc", "view.viewport"] {
+        assert!(!rebuild.contains(needle), "{why}: the rebuild takes no absolute position and reads the render size ({needle})");
+    }
+    // Every pass takes the rebuild but a forward decal, a depth-clamping pass and (#8437: the
+    // Radeon 780M's driver lost the device with the rebuild beside the ray-traced lighting's code) a shader with
+    // the ray-traced lighting compiled in.
+    let lines: Vec<&str> = frag.lines().map(str::trim).collect();
+    let gate_of = |statement: &str| {
+        let at = lines.iter().position(|l| *l == statement).unwrap_or_else(|| panic!("{statement}"));
+        lines[at - 1]
+    };
+    assert_eq!(
+        gate_of("let parallax_p = parallax_camera_relative_position(in.position);"),
+        "@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && !FORWARD_DECAL && !UNCLIPPED_DEPTH_ORTHO_EMULATION && !NVF_RT_SHADOWS && !NVF_RTGI_VOLUME)"
+    );
+    assert_eq!(
+        gate_of("let parallax_p = in.world_position.xyz;"),
+        "@if(VERTEX_UVS && VERTEX_UVS_A && VERTEX_TANGENTS && !MESHLET_MESH_MATERIAL_PASS && (FORWARD_DECAL || UNCLIPPED_DEPTH_ORTHO_EMULATION || NVF_RT_SHADOWS || NVF_RTGI_VOLUME))"
+    );
+    // Uniform control flow: the captures stay before the per-material branch.
+    let capture = frag.find("let parallax_dp_dx = dpdx(parallax_p);").unwrap();
+    let branch = frag.find("if ((flags & pbr_types::STANDARD_MATERIAL_FLAGS_DEPTH_MAP_BIT) != 0u) {").expect("the depth-map branch");
+    assert!(frag.find("let parallax_p = parallax_camera_relative_position(in.position);").unwrap() < capture && capture < branch);
+}
+
+/// #8261, the reason in numbers (made-up positions): the difference of two f32 positions 0.03
+/// units apart (a close-up pixel's footprint) near world x = 70,000, where one f32 step is
+/// 1/128, is off by more than 10 % somewhere in a small sweep; the same difference near the
+/// camera (100 to 250 units, one step 1/65,536 below 256) stays within 0.1 %.
+#[test]
+fn absolute_f32_positions_cannot_hold_a_close_up_pixel_step() {
+    let spacing = 0.03f64;
+    let worst = |from: f64| {
+        (0..1000)
+            .map(|i| {
+                let a = from + f64::from(i) * 0.000_731;
+                let d = f64::from((a + spacing) as f32) - f64::from(a as f32);
+                ((d - spacing) / spacing).abs()
+            })
+            .fold(0.0f64, f64::max)
+    };
+    let absolute = worst(70_000.0);
+    assert!(absolute > 0.10, "absolute world position: worst {:.1} %", absolute * 100.0);
+    for from in [100.0, 249.0] {
+        let relative = worst(from);
+        assert!(relative < 0.001, "camera-relative position from {from}: worst {:.3} %", relative * 100.0);
+    }
 }
 
 /// #5134: a texel at full height is hit at the first tap, so the vendored march returns the

@@ -192,7 +192,8 @@ pub fn neighbour(q: u8, side: usize) -> ((i32, i32), u8) {
 
 /// How a quadrant is to be drawn (2-tier compatibility wrapper): 4 × 4 (`fine`) with each
 /// side coarse where the quadrant across it is not 4 × 4, or 2 × 2.
-pub fn wanted_draw(fine: bool, neighbour_fine: [Option<bool>; 4]) -> QuadrantDraw {
+#[cfg(test)]
+fn wanted_draw(fine: bool, neighbour_fine: [Option<bool>; 4]) -> QuadrantDraw {
     wanted_draw_level(u8::from(!fine), neighbour_fine.map(|n| n.map(|f| u8::from(!f))), false)
 }
 
@@ -492,13 +493,22 @@ pub fn update_terrain_lod(
         None => {
             if let Ok(cam) = camera.single() {
                 let g = bevy_to_game(cam.translation());
+                let started = nvf_play::perf_probe::on().then(Instant::now);
                 let plan = lod.plan(Vec2::new(g.x, g.y));
+                if let Some(t) = started {
+                    use nvf_play::perf_probe::{add, K};
+                    add(K::TerrainNs, t.elapsed().as_nanos() as u64);
+                    add(K::TerrainPlans, 1);
+                    add(K::TerrainEmpty, plan.is_empty() as u64);
+                    add(K::TerrainQuadrants, lod.cells.len() as u64 * 4);
+                    add(K::TerrainJobs, plan.len() as u64);
+                }
                 if !plan.is_empty() {
                     let jobs = plan
                         .into_iter()
                         .map(|(e, q, draw)| {
                             let src = lod.cells[&e].source.clone();
-                            let task = nvf_assets::read_pool::spawn_bulk(async move { build_quadrant(&src.land, &src.surface, &src.layers, q, draw, src.origin, src.tile) });
+                            let task = nvf_assets::read_pool::spawn_measured(async move { build_quadrant(&src.land, &src.surface, &src.layers, q, draw, src.origin, src.tile) });
                             ((e, q, draw), task)
                         })
                         .collect();

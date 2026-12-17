@@ -110,6 +110,19 @@ actor-behaviour.md §1 (packages that send actors to furniture), ai-observer.md 
   [observed]. The picker knows the first eleven and treats an IDLE with any other
   function as not chosen [design], which leaves out only the value-3 extras; those are
   chosen by the game's rules instead (§8).
+- Add-on furniture idles ask about the actor itself [observed: `UseIdles::pick` over the
+  TTW load order, 2026-12-04, #5844]: Honest Hearts' cross-legged floor sit
+  (`NVDLC02CrossLeggedSit` 0x0100DFE6: getting on `NVDLC02FloorSitCrossDown`, loop
+  `NVDLC02FloorSitCrossDynamicIdles`) asks `GetInFaction NVDLC02TribalsFaction
+  (0x0100F675) == 1`; The Pitt's work-spot loop `DLCPittSlaveDynamicIdle` asks
+  `GetCurrentAIProcedure != 50` with `GetSitting == 1`. Procedure 50 is CANNIBAL_FEED
+  [documented: the GECK wiki's GetCurrentAIProcedure table, kept in
+  `tools/capture/observe.py` `PROCEDURES`, ai-observer.md]. The game answers both for the
+  actor picked for, with its own condition functions (`Game::eval_conditions`, the
+  procedure by `fnv_game::functions::ai_state::get_current_ai_procedure`), beside
+  `GetStage` (`engine/nvforever/src/furniture.rs` `game_value`). NVForever's procedure is
+  never 50 (no cannibal feeding procedure is built), so the Pitt loop is taken whenever
+  the actor is in its loop.
 - `IsCurrentFurnitureObj` (and `IsCurrentFurnitureRef`) may name a form list: the
   dance group `NVDance` (00117BAD, under `Sitting` before `ChildBar`) has one condition,
   `IsCurrentFurnitureObj` of FLST `DanceMarkerObjects` (00117E55: DanceMarker03,
@@ -122,7 +135,14 @@ actor-behaviour.md §1 (packages that send actors to furniture), ai-observer.md 
   Any member matching counts, as `GetIsVoiceType` takes a list [hypothesis: the GECK
   wiki types the parameter as a furniture only; the shipped data relies on a list].
 - ID 22 has no enter, loop or exit clip in the tree [observed]: work spots play their
-  special idles while standing. ID 10 has none by its ID either, but the one model that
+  special idles while standing. Under `GetFurnitureMarkerID == 22` the group
+  `NonSitFurniture` picks by `IsCurrentFurnitureObj` (§8.1). A leaf there with no
+  `GetSitting` condition is chosen whatever the phase, so its clip gets the actor on and
+  is its loop: the BarKeep's `SpecialIdle_barkeeper03` both ways [observed in NVForever,
+  #7148, see §7]. The Pitt's `DLCPittSlaveDynamicIdle` asks `GetSitting == 1` and is a
+  loop only, with no getting-on clip [observed: §3 above, #5844]. A work spot that no
+  leaf names has no clip at all [observed: the tree's shape; which of the 30 bases these
+  are has not been counted, #5550]. ID 10 has none by its ID either, but the one model that
   carries it, the crucifix, has its own group under `Sitting`: `NVCrucifixIdles`
   (IsCurrentFurnitureObj of FLST NVCrucifixMarkerObjects, which lists
   NVCrucifixFurniture) with NVCrucifixEnter (GetSitting 2), NVCrucifixDynamicIdle
@@ -202,7 +222,10 @@ in the engine: §7.
 3. **Occupied furniture**: one user per marker, per seat or per reference? Benches have
    one marker per seat; chairs three markers for one seat. Here: one user per reference
    unless every marker has ID 14 or 15 (benches, tables of stools), where it is one per
-   marker [design]. A bed in use is therefore never the player's to use, and the
+   marker [design]. The AI's choices count the same way, the player included: such a
+   piece is open while fewer actors than its enabled markers hold it, anything else
+   while nobody does (`fnv_ai::furniture::Held`, `FurnitureFacts::users_at_once`; #5544)
+   [design]. A bed in use is therefore never the player's to use, and the
    crosshair on it targets its sleeper (simulation.md §5, crosshair activation; #3231)
    [design].
 4. **GetSitting 1**, and whether the loop is chosen once or looked up again.
@@ -288,6 +311,29 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   before this: on a fresh `--cell FreesideAtomicWrangler` load both Garrets walked on
   0.26 s apart]. After any other getting-on clip the loop starts at its beginning, where
   that clip ends. Whether the original offsets or varies them: [observer check](../handoff/observer-checks/7148-barkeeper-idles.md).
+- **Dead, knocked out or disabled** [design, #7043]. An actor shown dead or knocked out
+  (`Dying`, `Corpse`, `KnockedOut`: `furniture::Fallen`) is off its furniture at once, as
+  for the Wait menu but without counting as getting up (log: `is off … at once (dead or
+  knocked out)`); its body is no longer placed on the seat, and no use begins for it.
+  The game clears its furniture use when it dies or is knocked out
+  (`Game::lets_go_of_furniture`), and the AI lets go of the furniture it kept for it,
+  also while it is disabled or deleted, and at once for one out of the high process (not
+  at its next low-process update); up or enabled again, its package begins again and takes
+  it back there. Only the AI's own start runs again (the goal worked out, the walk, the
+  furniture taken): the package stays the actor's current one, so its begin script, its
+  door flags at start and OnPackageStart do not run a second time, and a goal met before
+  stays met, so its end script and OnPackageDone do not either (`Game::package_goal_met`)
+  [design]. Three exceptions: a Dialogue package that has already talked from its seat is
+  not begun again (it would greet a second time; it stands by its seat), a sandbox
+  chooses afresh as after combat, and a patrol goes on from the point it sat at instead
+  of starting over at its nearest or first point, which would run each point's arrival
+  script again (as after a restraint, #3458): it is put back on that point's furniture
+  while the point's idle time (or the patrol's end) still holds it there, and walks on
+  to the next point once that time is over [design; whether the original keeps a
+  package's progress across a knockout is not observed, hypothesis]. A Use Weapon
+  package whose place is furniture would start its weapon use afresh; no such package
+  is known [hypothesis]. SetUnconscious alone does none of this: the scheduled sleepers set it while
+  lying in bed (unconscious.md §5.1) [hypothesis].
 - **A refused resident** [design, #1506; an NVForever choice, not checked against the
   original game]. `Furnishings::plan` says why it refuses (`furniture_retry::Refusal`);
   the words stay those of the log and the player's message. `drive_actors` takes the
@@ -368,9 +414,43 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   untouched. A co-op guest receives the host's position through its existing pose updates.
 - **Clips change without a cross-fade**: the clips of one use play in different frames
   (§4), so blending two of them would swing the body [design].
-- **Not done**: work spots (marker 22: no getting-on clip; the original keeps Gomorrah's
-  bartenders on their `BarKeep` spots for hours [observed: npc-behaviour-compare.md
-  §15.8]), the fast exits (nothing
+- **Work spots (marker ID 22)** [#5550]. The original keeps Gomorrah's bartenders on
+  their `BarKeep` spots for hours, reading `GetFurnitureMarkerID` 22, `GetSitting` 4 and
+  `GetCurrentAIProcedure` 21 (GET_UP) in about 2,700 of 2,745 samples each [observed:
+  npc-behaviour-compare.md §15.8]. NVForever (`fnv_actor::furniture::get_on_by`):
+  - A work spot the tree gives a getting-on clip for (a `NonSitFurniture` leaf with no
+    `GetSitting` condition, the BarKeep) is used as any furniture is (unchanged).
+  - With no getting-on clip but a loop (The Pitt's `DLCPittSlaveDynamicIdle`), the loop
+    gets the actor on, as the BarKeep's own clip does both ways [design].
+  - With neither, the actor *steps on*: it takes the last steps to the entry point as
+    for a seat (§7, Actors), turns to the entry heading, and is on at once: no clip, its
+    ordinary standing pose, held at the entry point facing the marker's way [design;
+    how the original's actor gets onto a spot with no clip: observer check
+    5550-work-spot-step-on]. Getting off has no clip either (the tree has none under
+    ID 22): it is off at once, at the entry point.
+  - Any other marker with no getting-on clip is refused as before (`no clip for getting
+    onto marker N`).
+  - The player is not offered a clip-less work spot (`no clip for getting onto marker
+    22`): its body plays furniture only through clips (`BodyClip`) [design].
+  - Scripts: while on a work spot `GetSitting` answers 4, not 3, and so
+    `GetCurrentAIProcedure` answers 21 for an actor under a package [observed: the
+    §15.8 samples above] (`fnv_game::functions::furniture::shown_state`). Getting on
+    still reads 2 [hypothesis: the few samples that were not 4 are not broken down].
+    Inside the game the use stays "on" (3): a save keeps the actor for its spot, its
+    package and the AI see it on its furniture, and the idle picker walks the tree for
+    state 3 [design: the 4 is what scripts read; the original's inner state is not
+    known]. Fidgets on furniture are asked only of actors reading `GetSitting` 3
+    (§8.3), so none play on a work spot; the `NonSitFurniture` idles play as the getting
+    -on clip and loop above.
+  - Sandbox: only furniture with MNAM bit 30 ("sit") is chosen, which includes 7 of the
+    30 work-spot bases (§1); those are now used, by the rules above. Whether the
+    original's sandboxers choose the other 23 (no bit 30) by themselves is not known:
+    observer check 5550-work-spot-step-on [hypothesis: bit 30 is what the sandbox reads;
+    the four bartenders observed all had a package naming their spot]. A package that
+    names a work spot (Travel to it, a linked reference) or a Use Item At that finds one
+    already gives it (`fnv_ai::goal::package_furniture`, `errand.rs`); only a Use Item At
+    with "Sit Down" keeps to bit 30.
+- **Not done**: the fast exits (nothing
   sets alerted or attacked), children, checking the entry point against the navmesh, a bed's owner for lying
   down (only sleeping in it is refused, wait-menu.md §9) or a sleeper already on
   it (the bed is then "in use"), and actors choosing furniture by themselves (AI
@@ -424,7 +504,7 @@ minimum–maximum, replay delays 0 unless given:
 | wall lean, ID 19 (`WallLeanIdles`) | `GetSitting == 3`, random < 30, package type != 6 | `WallLeanSmoking` (weapon away, a faction, < 50, replay delay 80), `WallLeanLegDownA` (< 50), `WallLeanLegUpA` (< 80); dialogue idles under procedure 4 with the gate |
 | beds, IDs 1–2 (`BedSpecialIdles`) | `GetSleeping == 3`, a man, not a child | `NVBedSleepOnBack` (one bed base, < 45), `BedStirInSleepA` (< 30, 3–5), `B` (< 60, 3–5), `C` (3–6); women only on one bed base (`NVBedSleepOnBackSexy`) |
 | floor beds, IDs 3–4 (`FloorBedSpecialIdles`) | `GetSleeping == 3`, random < 20 | `FloorBedStirInSleepA` (< 50), `B` (men), replay delay 30, 4–6 loops |
-| work spots, ID 22 (`NonSitFurniture`) | none | barkeeping, consoles, workbenches, stoves… by `IsCurrentFurnitureObj`: work spots are not usable here (§3), so these are not reached |
+| work spots, ID 22 (`NonSitFurniture`) | none | barkeeping, consoles, workbenches, stoves… by `IsCurrentFurnitureObj`: an ungated leaf is the spot's getting-on clip and loop, a `GetSitting == 1` leaf its loop (§7, Work spots); not fidgets |
 
 - The sleeping branch has no player nodes: the player in bed gets the men's stirring
   [observed: the tree; whether the original plays it is moot, its player does not lie
@@ -482,6 +562,19 @@ minimum–maximum, replay delays 0 unless given:
   fidget is only asked in state 3, and when the actor starts getting off it fades out
   over the start of the getting-off clip, which starts where the body sits (§4)
   [design].
+- An NPC's fidget on furniture also fades out when a seated Find or Use Item At package
+  has idles of its own, and when the NPC is drawn into a conversation (talking or
+  listening), so the furniture branch's dialogue groups (§8.1), which sit ahead of its
+  fidgets, give the talk and listen clips (idles.md §12.2). A fidget asked just before
+  and still waiting for its clip is dropped then too, so it does not start in the
+  conversation (`furniture_fidget_ends`, `drop_furniture_fidget_waits`) [design,
+  #7413: a looping fidget held the gestures off; reported from a scan of a playthrough
+  video, Deputy Beagle at the slot machine and Ranger Jackson at his desk talking while
+  they fidget [hypothesis]; Easy Pete's first seated gesture waited 3.6 s behind his
+  fidget, `talk gesture: EasyPeteRef waits: another idle plays` [observed 2026-12-08,
+  smoke run on main 524718849]]. Where the branch has no dialogue leaf (beds, the dance
+  marker) the actor shows the bare furniture loop for the conversation. The player's
+  own fidget on furniture is not ended by this rule.
 - Only in the game being played (`--play`): the furniture's state is told to the
   script runtime's game (`nvf_play::furniture::set_use`), not to the residents' own.
 - Log: `idle: … plays SitChairRelaxIdleA (… ) (FurnitureFidget)`, and at exit
@@ -491,9 +584,12 @@ minimum–maximum, replay delays 0 unless given:
 ### 8.4 Open
 
 - Whether the original walks the tree for seated actors continuously (here: every 2 s
-  when nothing else plays), and whether a fidget plays out before getting off (here:
-  it fades out at once).
-- Work spots (ID 22) need a way onto them before their idles can play.
+  when nothing else plays), and whether a fidget plays out before getting off or before
+  a conversation's first gesture (here: it fades out at once).
+- Work spots (ID 22): actors get on since #5550 (§7); their `NonSitFurniture` idles
+  play as the getting-on clip and loop, not as fidgets, since a work-spot user reads
+  `GetSitting` 4 (§7) and fidgets are asked in state 3 only. Whether the original plays
+  any of them as a fidget between loops: observer check 5550-work-spot-step-on.
 
 ## 9. Who may use which furniture (issue #1522) [design]
 
@@ -605,3 +701,42 @@ decision=excluded|unknown reason=casual-marker-10|no-clips-for-skeleton|no-evide
 piece and its `excluded_pieces` per reason over the whole run (not capped as `events` is),
 and `unknown`, null when the run has no facts. The facts are read once for a run, the models
 in parallel; the game logs `furniture: eligibility facts: …` with the time this took.
+
+## 10. Beds another owns (issue #5582)
+
+A sandboxing NPC in its sleep window, and a Sleep package looking for a bed, take only a
+bed the NPC may sleep in (`fnv_ai::furniture::may_sleep_in`):
+
+- nobody owns it: neither the reference (`XOWN`, or SetOwnership's live owner) nor, when
+  the reference has no owner of its own, its cell (the cell record's `XOWN`/`XRNK`, or
+  SetCellOwnership's);
+- or the NPC counts as its owner (`Game::counts_as_owner`, the rule theft uses): the owner
+  is the NPC's base or its reference, or a faction the NPC is in at the rank the reference
+  asks for (`XRNK`, SetOwningFactionRequiredRank's override; no rank asked: any rank)
+  [documented: GECK wiki, Reference ownership; Faction Rank].
+
+A bed owned by another NPC, by a faction the NPC is not in or is in below the rank, or by
+the player is passed over: the next nearest open bed is taken, and with none the night goes
+to the sandbox's other choices (an actor without a bed in its area does not sleep; the
+module notes of `fnv_ai::sandbox`).
+
+- [observed: the AI observer's `owned_bed_sandbox` / `owned_bed_control` pair, 2026-12-03,
+  docs/spec-notes/npc-behaviour-compare.md §17.3] a `GSSettlerAAM` on
+  `DefaultSandboxCurrentLocation1024` in its sleep window beside `DocMitchell`'s two beds
+  never used either in 85.1 s, and slept in the nearer within 1.4 s once SetOwnership gave
+  both beds to `GSSettlerAAM`. That pair measures an NPC owner on the reference against
+  the NPC's own base. The faction rule, the rank, the cell's ownership and a player-owned
+  bed are not measured: they follow the ownership rule the documentation gives for
+  references and the one theft uses [hypothesis].
+- What a package names or links to (a Sleep package "near reference" or "near linked
+  reference") is used whoever owns it: the editor chose it [design]. `taken` (another actor
+  using or headed for the bed) still applies first.
+- Seats, an Eat package's seat and idle markers are not held to their owner. In run A the
+  settler sat in two chairs of Doc Mitchell's house (`SubChairDirtyF`, `SubDiningChairDirtyR`)
+  [observed]; whether those chairs or the house carry an owner was not read with the capture,
+  so this says only that sitting was not stopped there. Whether the original keeps NPCs off
+  owned idle markers (Moriarty's Saloon's `MoriarityGobBartend` markers, owned by
+  `MegatonMoriartyBartenders`, in TTW; issue #5582's comments) is not measured [hypothesis];
+  a capture of it would decide.
+- The rule reads the live owner each time a bed is chosen. A bed in use when its owner
+  changes is not left [design].

@@ -233,6 +233,9 @@ pub struct Session {
     forced: Option<[u8; REELS]>,
     increases: usize,
     rng: ChaCha8Rng,
+    /// The player's Luck tilt, read as the menu opens (`fnv_game::casino::luck_tilt`,
+    /// casino-luck.md §5).
+    luck_tilt: f64,
 }
 
 impl Session {
@@ -544,7 +547,7 @@ fn open(
     mut next: ResMut<NextState<PlayState>>,
     mut screen: ResMut<SlotsScreen>,
     paused: Res<Paused>,
-    sim: Res<SimState>,
+    mut sim: ResMut<SimState>,
     script: Option<ResMut<ScriptState>>,
     aid: Res<SlotsAid>,
     time: AidTime,
@@ -663,6 +666,8 @@ fn open(
     let mut rng = ChaCha8Rng::seed_from_u64(seed(&aid, asked.casino, now));
     let n = reel.len().max(1);
     let stops = std::array::from_fn(|_| (rand_core::RngCore::next_u32(&mut rng) as usize) % n);
+    let luck_tilt = crate::script::with_world(rt, &mut sim, |rt| fnv_game::casino::player_luck_tilt(&mut rt.game));
+    info!("slots: Luck tilt {luck_tilt:+.2} (casino-luck.md)");
     screen.0 = Some(Session {
         casino: asked.casino,
         machine,
@@ -688,6 +693,7 @@ fn open(
         forced: None,
         increases: 0,
         rng,
+        luck_tilt,
     });
     next.set(PlayState::Menu);
 }
@@ -842,11 +848,10 @@ fn apply(
                 }
                 s.chips = s.chips.saturating_sub(bet);
                 let forced = s.forced.take();
-                let n = s.reel.len().max(1);
                 let to = match forced {
                     // The test aid's line: the first stop showing each symbol.
                     Some(l) => s.stops_of(l),
-                    None => rules::spin(&mut s.rng, n),
+                    None => rules::spin_with_luck(&mut s.rng, &s.reel, s.luck_tilt),
                 };
                 spin_out.write(s.begin(to, now));
                 stats.spins += 1;
@@ -1058,6 +1063,7 @@ pub fn report_progress_fixture(step: usize) -> SlotsScreen {
         forced: None,
         increases: step,
         rng: ChaCha8Rng::seed_from_u64(step as u64),
+        luck_tilt: 0.0,
         machine: None,
         stance: None,
         celebrating: None,

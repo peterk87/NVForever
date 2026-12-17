@@ -676,7 +676,8 @@ fn update_aerial(
     let raw = [ColorType::Fog, ColorType::Horizon, ColorType::SkyLower, ColorType::SkyUpper, ColorType::Sun].map(|t| sky.color(t));
     let in_studio = creator.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset_vals = presets.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
-    let preset_sky = [preset_vals.lighting.resolve(false, sky.sun_elevation()).sky, preset_vals.atmosphere.sky_saturation];
+    let sun_elev = sky.sun_elevation();
+    let preset_sky = [preset_vals.lighting.resolve(false, sun_elev).sky, preset_vals.atmosphere.resolve(false, sun_elev).sky_saturation];
     let key: DeriveKey = (weight * multiplier, raw, [sky.sky_scale(), sky.sun_elevation()], preset_sky, sky.sun_elevation_at(sky.sun_light_hour()) >= 0.0, state.dome.as_ref().map(|(id, _)| *id));
     let now = match &state.derived {
         Some((k, a)) if *k == key => *a,

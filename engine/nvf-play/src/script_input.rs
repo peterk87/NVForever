@@ -20,20 +20,29 @@ pub(crate) struct ScriptInputSet;
 
 impl Plugin for ScriptInputPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Handover.configure(app);
+        crate::player::MoveStep::Scripts.configure(app);
         crate::os_key_layout::capture_main_thread();
         app.init_resource::<ScriptBlocked>()
             .add_message::<MouseWheel>()
-            .configure_sets(PreUpdate, ScriptInputSet.after(bevy::input::InputSystems))
+            .configure_sets(PreUpdate, ScriptInputSet.after(bevy::input::InputSystems).after(crate::codemods::FrameBegin).before(crate::pipboy::TouchPointerSet))
             // [design, #2200] Scripts see consumed switching presses as absent too.
             .add_systems(PreUpdate, script_input.in_set(ScriptInputSet).after(crate::pad::device::automatic).after(crate::pad::update_stick_buttons))
-            .add_systems(PreUpdate, publish_virtual_controls.run_if(resource_exists::<Bindings>).after(script_input).after(crate::pad::PlatformInputSystems::Remember).before(bevy::ui::UiSystems::Focus))
+            .add_systems(PreUpdate, publish_virtual_controls.run_if(resource_exists::<Bindings>).after(script_input).before(crate::pipboy::TouchPointerSet).after(crate::pad::PlatformInputSystems::Remember).before(bevy::ui::UiSystems::Focus))
             // The player's state the scripts read (sights up, for the HUD bars' aiming
             // condition) is handed over after combat has updated it this frame and before
-            // the scripts run [design]. `tell_magazine` keeps its own place: it also
-            // applies the scripts' pending ammo writes, which must reach combat first.
-            .add_systems(Update, tell_player_state.after(crate::PlaySet::Activation).before(crate::PlaySet::Scripts))
-            .add_systems(Update, (tell_magazine, mod_file_roots))
-            .add_systems(Update, script_moves.after(crate::PlaySet::Input));
+            // the scripts run [design]; so is the magazine's count (GetPlayerCurrentAmmoRounds
+            // reads this frame's, after a shot, #7899).
+            .add_systems(Update, tell_player_state.in_set(crate::ScriptStep::Handover).after(crate::PlaySet::Activation))
+            // The mod-file roots are in place, and `tell_magazine` applies the scripts' pending
+            // ammo writes (SetPlayerCurrentAmmoRounds), which must reach combat before it
+            // steps: first in the frame, before any system of `Update` reads the script
+            // runtime or the magazine (#7899).
+            .add_systems(First, (mod_file_roots, tell_magazine).chain())
+            // The scripts' moves (SetPlayerMovementFlags, Jump, SetAutoMove, SetVelEx) go on
+            // the controls once they are read and before the player's body steps on them;
+            // after the step, the next frame's controls would overwrite them (#7899).
+            .add_systems(Update, script_moves.in_set(crate::player::MoveStep::Scripts).after(crate::PlaySet::Input).before(crate::PlaySet::Physics));
     }
 }
 
@@ -155,6 +164,42 @@ fn release(c: u16, keys: &mut ButtonInput<KeyCode>, mouse: &mut ButtonInput<Mous
     }
 }
 
+/// This frame's physical key and mouse-button messages, read beside Bevy's own input
+/// systems; absent in apps without the input plugin.
+type PhysicalMessages<'w> = (
+    Option<Res<'w, Messages<bevy::input::keyboard::KeyboardInput>>>,
+    Option<Res<'w, Messages<bevy::input::mouse::MouseButtonInput>>>,
+);
+
+#[derive(Default)]
+struct PhysicalCursors(
+    bevy::ecs::message::MessageCursor<bevy::input::keyboard::KeyboardInput>,
+    bevy::ecs::message::MessageCursor<bevy::input::mouse::MouseButtonInput>,
+);
+
+/// The key and mouse codes whose last physical message since the previous run was a
+/// press: the player pressed them again while a script's tap held them down, so ending the
+/// tap must not let them go.
+fn physical_downs(physical: &PhysicalMessages, cursors: &mut PhysicalCursors) -> std::collections::BTreeSet<u16> {
+    use bevy::input::ButtonState;
+    let mut last = std::collections::BTreeMap::new();
+    if let Some(m) = physical.0.as_deref() {
+        for e in cursors.0.read(m) {
+            if let Some(c) = key_code(e.key_code) {
+                last.insert(c, e.state == ButtonState::Pressed);
+            }
+        }
+    }
+    if let Some(m) = physical.1.as_deref() {
+        for e in cursors.1.read(m) {
+            if let Some(c) = mouse_code(e.button) {
+                last.insert(c, e.state == ButtonState::Pressed);
+            }
+        }
+    }
+    last.into_iter().filter_map(|(c, down)| down.then_some(c)).collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn script_input(
     mut script: Option<ResMut<crate::script::ScriptState>>,
@@ -170,9 +215,15 @@ fn script_input(
     mut tapped: Local<Vec<u16>>,
     mut script_held: Local<Vec<u16>>,
     console: Option<Res<crate::console::Console>>,
+    physical: PhysicalMessages,
+    mut cursors: Local<PhysicalCursors>,
 ) {
-    // Last frame's taps end.
-    for c in tapped.drain(..) {
+    // Last frame's taps end, except where the player's own press holds the input now
+    // [design, #7548]: a tap of a key the player already held never joins `tapped` (below),
+    // and a real press of a tapped key in the frame since keeps it down until the real
+    // key-up, which Bevy applies itself.
+    let down = physical_downs(&physical, &mut cursors);
+    for c in tapped.drain(..).filter(|c| !down.contains(c)) {
         release(c, &mut keys, &mut mouse);
     }
     // Wheel directions are physical pulses, not MouseButton::Other aliases. Drain
@@ -238,11 +289,17 @@ fn script_input(
     blocked.keys = codes.iter().filter(|&&c| c < MOUSE_BASE).filter_map(|&c| dik_key(c as u8)).collect();
     blocked.mouse = codes.iter().filter_map(|&c| mouse_of(c)).collect();
     for c in std::mem::take(&mut input.taps).into_iter().chain(input.script_held.iter().copied()) {
+        // Down already (the player's hold, or a script's): this tap is no press of its own
+        // and so has nothing to let go of next frame [design, #7548].
+        let already = match c.checked_sub(MOUSE_BASE) {
+            Some(_) => mouse_of(c).is_some_and(|b| mouse.pressed(b)),
+            None => dik_key(c as u8).is_some_and(|k| keys.pressed(k)),
+        };
         match c.checked_sub(MOUSE_BASE) {
             Some(_) => mouse_of(c).into_iter().for_each(|b| mouse.press(b)),
             None => dik_key(c as u8).into_iter().for_each(|k| keys.press(k)),
         }
-        if !input.script_held.contains(&c) {
+        if !already && !input.script_held.contains(&c) {
             tapped.push(c);
         }
     }
@@ -483,6 +540,10 @@ fn tell_player_state(
     }
     told.kill_cam = kill_cam.is_some_and(|k| k.kill_playing());
     sync_pad_state(&mut rt.game, &pads);
+    // The rounds left after this frame's shots, as `tell_magazine` told them before combat.
+    if let Some(c) = combat.as_deref() {
+        rt.game.player_magazine = c.magazine_for_save().map(|m| m.1);
+    }
 }
 
 /// Marker inserted once [`init_mod_file_roots`] has populated `fnv_game::mod_files` for
@@ -572,6 +633,10 @@ mod page_key_tests;
 #[cfg(test)]
 #[path = "script_input_wheel_tests.rs"]
 mod wheel_tests;
+
+#[cfg(test)]
+#[path = "script_input_tap_hold_tests.rs"]
+mod tap_hold_tests;
 
 #[cfg(test)]
 #[path = "script_input_mcm_page_tests.rs"]

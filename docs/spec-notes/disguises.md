@@ -63,7 +63,11 @@ reputation.md.
   VHDCaptainGrahamSCRIPT, HVRangerScript; OnStartCombat Player): when the pulse quest
   runs and the sniffer holds the pulse's effect (IsSpellTarget), SendAssaultAlarm on the
   player for NCRFactionNV and for VNCRSnifferFaction, and the sniffer's linked handler
-  challenges the player when within 512 units.
+  challenges the player when within 512 units. Each alarm turns the faction's members
+  near the player: present, alive, in a loaded cell, within 1,900 units and not ignoring
+  crime (crime-karma.md §3.5, #7055) [observed for Techatticup's faction, observer check
+  241; hypothesis for these wide factions], not one member of NCRFactionNV picked across
+  the whole map.
 - **Kimball's speech** (VHDKimballSpeechSCRIPT): the guards are alarmed when the player
   has a weapon out (no camera or binoculars) within 3,072 units of
   VHDAssassinationSetupREF while carrying weapons is not allowed and the NCR fame is
@@ -191,6 +195,34 @@ whole faction when a sniffer near the player starts fighting.
   (a turret's or a scripted projectile, or a shooter not in the high process).
 - Reputation's hostility (Vilified NCR attacking on sight) is not built (reputation.md §4);
   when it is, the disguise's reset of the reputations to 0 is what hides it.
+
+## 6. Every faction disguise, and co-op
+
+- **The five outfits** [observed: FalloutNV.esm, FLST and FACT records by Editor ID
+  (`fnvtool esm inventory`) and the OnUnequip blocks of the outfit scripts (SCTX, read
+  for the function names and arguments only), 2026-12-11]. Each script ends its disguise
+  when no piece of its gear list is worn: SetEnemy between PlayerFaction and its armour
+  faction (flags 1 1) and RemoveFromFaction of the armour faction's `…Enemy` faction:
+
+  | outfit script | gear list | armour faction | `…Enemy` faction |
+  |---|---|---|---|
+  | CaesarsLegionFactionOutfitWarningScript 0x001264EB | FactionGearNVCaesar 0x000EE48D | ArmorVCaesarsLegionFaction 0x00134B6E | ArmorVCaesarsLegionFactionEnemy 0x00134B49 |
+  | NCRFactionOutfitWarningScript 0x0012B03C | FactionGearNVNCR 0x000EE69A | ArmorNCRFactionNV 0x00134B6C | ArmorNCRFactionNVEnemy 0x00134B47 |
+  | BrotherhoodFactionOutfitWarningScript 0x00134B6F | FactionGearNVBrotherhood 0x000EE9F9 | ArmorBrotherhoodSteelFaction 0x00134B6A | ArmorBrotherhoodSteelFactionEnemy 0x00134B4A |
+  | KhanFactionOutfitWarningScript 0x00134B70 | FactionGearNVGreatKhans 0x000EE699 | ArmorGreatKhansFactionNV 0x00134B6B | ArmorGreatKhansFactionNVEnemy 0x00134B48 |
+  | PowderGangOutfitWarningScript 0x00134B71 | FactionGearNVPowder 0x000EEA67 | ArmorPowderGangerFactionNV 0x00134B6D | ArmorPowderGangerFactionNVEnemy 0x00134B4B |
+
+  The White Glove Society's (VMS18WhiteGloveSocietyFactionOutfitWarningScript
+  0x00163116) tests two pieces together (VMS18WhiteGloveMask with OutfitFormalWear or
+  ArmorWhiteGloveSociety), has an armour faction (ArmorVWhiteGloveSocietyFaction
+  0x00163115) and no `…Enemy` faction.
+- **Co-op, shared faction standing** [design, owner 2026-12-11]: the outfit scripts run
+  for the player only (`OnEquip Player`), so in the host's world only the host's player
+  is disguised. With the host's lobby row "Shared faction standing" on, another player's
+  actor is judged as the host's player with each table row's two reactions and `…Enemy`
+  faction as that player's own gear has them (a piece of the gear list worn); the White
+  Glove Society's outfit is not covered yet. The pulse that lets a sniffer see through a
+  disguise (§3) is still cast by the host's player only (`crates/fnv-game/src/coop_standing.rs`).
 
 ## Wave 6D-8 Live Observation (2026-11-25)
 

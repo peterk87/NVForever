@@ -17,6 +17,11 @@
 //! above says the format is "fuzzy" on priorities.
 
 use eframe::egui::{self, Align2, RichText, ScrollArea};
+pub use crate::mod_archive::clean_name;
+use crate::mod_archive::{
+    archive_kind, archive_stem, ci_child, entry_cost, has_game_files, has_top_files, hoist, is_archive, is_game_file, loose_name, place_in, reject_links, rel_path, subdirs,
+    surface_hidden_plugins, unpack_limit, ReadFail, UnpackHooks, ENTRY_COST,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1533,15 +1538,6 @@ const COPY_MAX_RATIO: u64 = 4;
 /// The least an installer may copy, so one with many small files listed often still installs.
 const COPY_MIN_BYTES: u64 = 16 * 1024 * 1024;
 
-/// What one file or folder counts as, at least, against the size limits: about a disk block. An
-/// empty file still takes a block and an inode, so a flood of empty entries is not free.
-const ENTRY_COST: u64 = 4096;
-
-/// The size a file of `len` bytes counts as against the size limits.
-fn entry_cost(len: u64) -> u64 {
-    len.max(ENTRY_COST)
-}
-
 /// Take `cost` from `left`; past it the installer is stopped.
 fn charge(left: &mut u64, cost: u64) -> Result<(), String> {
     if cost > *left {
@@ -1714,144 +1710,6 @@ fn copy_children(src: &Path, dest: &Path, left: &mut u64) -> Result<(), String> 
     Ok(())
 }
 
-fn has_game_files(root: &Path) -> bool {
-    fn walk(dir: &Path, depth: u8) -> bool {
-        if depth == 0 || dir.is_symlink() {
-            return false;
-        }
-        let Ok(rd) = std::fs::read_dir(dir) else { return false };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_symlink() {
-                continue;
-            }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-            if name.eq_ignore_ascii_case("fomod") || name.eq_ignore_ascii_case("__macosx") {
-                continue;
-            }
-            if path.is_dir() {
-                if loose_name(name) || walk(&path, depth - 1) {
-                    return true;
-                }
-            } else if path.is_file() && is_game_file(name) {
-                return true;
-            }
-        }
-        false
-    }
-    walk(root, 6)
-}
-
-fn loose_name(name: &str) -> bool {
-    crate::modlist::is_data_folder(name)
-}
-
-fn is_game_file(name: &str) -> bool {
-    crate::modlist::is_plugin_or_archive(name)
-}
-
-fn hoist(dir: &Path) -> PathBuf {
-    let mut cur = dir.to_path_buf();
-    for _ in 0..6 {
-        if has_top_files(&cur) {
-            break;
-        }
-        let kids = subdirs(&cur);
-        if kids.len() == 1 {
-            cur = kids[0].clone();
-            continue;
-        }
-        // A readme and a pictures folder beside one installer folder (`optional`,
-        // or a single option). The plugins in that one folder are the mod.
-        let with_plugins: Vec<PathBuf> = kids.iter().filter(|k| dir_has_plugin(k)).cloned().collect();
-        if with_plugins.len() == 1 {
-            cur = with_plugins[0].clone();
-            continue;
-        }
-        break;
-    }
-    let data = ci_child(&cur, "Data");
-    if let Some(data) = data {
-        if data.is_dir() && has_game_files(&data) && !has_top_files(&cur) {
-            return data;
-        }
-    }
-    cur
-}
-
-/// A plugin the scanner skips (`optional`, and the same names) is copied to the
-/// mod folder itself. Otherwise the folder shows in Mod Order and the plugin list stays empty.
-fn surface_hidden_plugins(dest: &Path) -> Result<(), String> {
-    if !fnv_install::plugins::plugins_in_tree(dest).is_empty() {
-        return Ok(());
-    }
-    let mut found = Vec::new();
-    walk_every_plugin(dest, 8, &mut found);
-    for path in found {
-        let Some(name) = path.file_name() else { continue };
-        let to = dest.join(name);
-        if to == path || to.exists() {
-            continue;
-        }
-        std::fs::copy(&path, &to).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    Ok(())
-}
-
-fn dir_has_plugin(dir: &Path) -> bool {
-    let mut found = Vec::new();
-    walk_every_plugin(dir, 6, &mut found);
-    !found.is_empty()
-}
-
-fn walk_every_plugin(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
-    if depth == 0 || dir.is_symlink() {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.is_symlink() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name.starts_with('.') || name.eq_ignore_ascii_case("fomod") || name.eq_ignore_ascii_case("__macosx") {
-            continue;
-        }
-        if path.is_dir() {
-            walk_every_plugin(&path, depth - 1, out);
-        } else if path.is_file() && is_game_file(name) && (name.to_ascii_lowercase().ends_with(".esp") || name.to_ascii_lowercase().ends_with(".esm")) {
-            out.push(path);
-        }
-    }
-}
-
-fn has_top_files(dir: &Path) -> bool {
-    let Ok(rd) = std::fs::read_dir(dir) else { return false };
-    for entry in rd.flatten() {
-        let path = entry.path();
-        if path.is_symlink() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
-        if name.starts_with('.') || name.eq_ignore_ascii_case("fomod") || name.eq_ignore_ascii_case("__macosx") {
-            continue;
-        }
-        if path.is_file() && is_game_file(name) {
-            return true;
-        }
-        if path.is_dir() && loose_name(name) {
-            return true;
-        }
-    }
-    false
-}
-
-fn subdirs(dir: &Path) -> Vec<PathBuf> {
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !p.is_symlink()).filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| !n.starts_with('.') && !n.eq_ignore_ascii_case("fomod") && !n.eq_ignore_ascii_case("__macosx"))).collect()
-}
-
 fn fomod_script(dir: &Path) -> Option<PathBuf> {
     let mut roots = vec![dir.to_path_buf()];
     roots.extend(subdirs(dir));
@@ -1881,61 +1739,9 @@ fn find_config(dir: &Path) -> Option<PathBuf> {
     None
 }
 
-fn ci_child(dir: &Path, name: &str) -> Option<PathBuf> {
-    let rd = std::fs::read_dir(dir).ok()?;
-    for entry in rd.flatten() {
-        if entry.file_name().to_str().is_some_and(|n| n.eq_ignore_ascii_case(name)) {
-            return Some(entry.path());
-        }
-    }
-    None
-}
-
 fn resolve_rel(root: &Path, raw: &str) -> Option<PathBuf> {
     let path = root.join(rel_path(raw).ok()?);
     path.is_file().then_some(path)
-}
-
-/// A path from an archive or an installer, as plain names under the folder it is joined to.
-/// Refused: `..`, a leading `/` or `\` (a root), and any `:` (a drive such as `C:`, or a
-/// Windows stream name), so joining it can never leave that folder on any system.
-fn rel_path(raw: &str) -> Result<PathBuf, String> {
-    const LEAVES: &str = "The installer path would leave the archive.";
-    if raw.starts_with(['/', '\\']) || raw.contains(':') {
-        return Err(LEAVES.into());
-    }
-    let mut path = PathBuf::new();
-    for part in raw.split(['/', '\\']) {
-        if part.is_empty() || part == "." {
-            continue;
-        }
-        if part == ".." {
-            return Err(LEAVES.into());
-        }
-        path.push(part);
-    }
-    if !path.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-        return Err(LEAVES.into());
-    }
-    Ok(path)
-}
-
-/// `dest` joined with `rel` (from [`rel_path`]), its folders made, and checked to be inside
-/// `dest` once the folders exist (a link already in `dest` cannot lead it out).
-fn place_in(dest: &Path, rel: &Path) -> Result<PathBuf, String> {
-    const LEAVES: &str = "The installer path would leave the mod folder.";
-    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) {
-        return Err(LEAVES.into());
-    }
-    let to = dest.join(rel);
-    let parent = to.parent().unwrap_or(dest);
-    std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
-    let dest_c = dest.canonicalize().map_err(|e| format!("{}: {e}", dest.display()))?;
-    let parent_c = parent.canonicalize().map_err(|e| format!("{}: {e}", parent.display()))?;
-    if !parent_c.starts_with(&dest_c) {
-        return Err(LEAVES.into());
-    }
-    Ok(to)
 }
 
 fn bounded(root: &Path, path: &Path) -> Result<(), String> {
@@ -1947,90 +1753,23 @@ fn bounded(root: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-pub fn clean_name(name: &str) -> Result<String, String> {
-    let last = name.split(['/', '\\']).rev().find(|s| !s.is_empty()).unwrap_or("");
-    // Control characters go too: a line break in a folder name would split its line in the
-    // mod list (`mod-order.txt`, a profile's `modlist.txt`).
-    let cleaned: String = last.chars().filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')).collect();
-    let cleaned = cleaned.trim().to_string();
-    if cleaned.is_empty() || cleaned.starts_with('.') || cleaned == ".." {
-        return Err("That name cannot be used.".into());
+struct FomodHooks;
+impl UnpackHooks for FomodHooks {
+    fn on_total(&mut self, total: u64) {
+        progress_total(total);
     }
-    Ok(cleaned)
-}
-
-fn is_archive(path: &Path) -> bool {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-    const SUFFIXES: &[&str] = &[
-        ".zip", ".7z", ".rar", ".fomod", ".tar", ".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".cab", ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".taz",
-    ];
-    if SUFFIXES.iter().any(|s| name.ends_with(s)) {
-        return true;
+    fn on_chunk(&mut self, bytes: u64) {
+        progress_add(bytes);
     }
-    archive_kind(path).is_some()
-}
-
-fn archive_stem(src: &Path) -> String {
-    let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("mod");
-    let lower = name.to_ascii_lowercase();
-    for ext in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
-        if let Some(stripped) = lower.strip_suffix(ext) {
-            let stem = &name[..stripped.len()];
-            if !stem.is_empty() {
-                return stem.to_string();
-            }
-        }
+    fn check_stop(&self) -> Result<(), String> {
+        check_stop()
     }
-    src.file_stem().and_then(|n| n.to_str()).filter(|s| !s.is_empty()).unwrap_or("mod").to_string()
-}
-
-fn archive_kind(path: &Path) -> Option<&'static str> {
-    let mut buf = [0u8; 8];
-    let mut f = std::fs::File::open(path).ok()?;
-    use std::io::Read;
-    let n = f.read(&mut buf).ok()?;
-    let b = &buf[..n];
-    if b.starts_with(b"PK\x03\x04") || b.starts_with(b"PK\x05\x06") || b.starts_with(b"PK\x07\x08") {
-        Some("zip")
-    } else if b.starts_with(&[0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]) {
-        Some("7z")
-    } else if b.starts_with(b"Rar!") {
-        Some("rar")
-    } else if b.starts_with(&[0x1F, 0x8B]) {
-        Some("gz")
-    } else if b.starts_with(b"BZh") {
-        Some("bz2")
-    } else if b.starts_with(&[0xFD, 0x37, 0x7A, 0x58, 0x5A, 0x00]) {
-        Some("xz")
-    } else {
-        None
+    fn stopped(&self) -> bool {
+        stopped()
     }
-}
-
-/// Why a built-in archive reader stopped.
-#[derive(Debug, PartialEq)]
-enum ReadFail {
-    /// The file could not be read as that format at all, before any entry: an outside tool
-    /// may still read it.
-    Unreadable(String),
-    /// The archive was read and an entry was refused (it would land outside the folder, is a
-    /// link, or is not a file or folder), an entry was broken, or a write failed. Final: no
-    /// outside tool gets the archive after this.
-    Refused(String),
-}
-
-/// How many times its own size an archive may unpack to, in the built-in readers. Mods
-/// compress far less than this; an archive bomb compresses far more.
-const UNPACK_MAX_RATIO: u64 = 100;
-
-/// The most bytes the built-in readers unpack from the archive `src` installs, the archive
-/// inside it included.
-fn unpack_limit(src: &Path) -> u64 {
-    std::fs::metadata(src).map(|m| m.len()).unwrap_or(0).saturating_mul(UNPACK_MAX_RATIO)
-}
-
-fn too_big() -> String {
-    format!("it unpacks to more than {UNPACK_MAX_RATIO} times the archive's size, so it is not unpacked")
+    fn stop_message(&self) -> String {
+        STOPPED.into()
+    }
 }
 
 /// Unpack `src` into `dest`. The built-in zip and tar readers come first, and unpack at most
@@ -2065,67 +1804,7 @@ fn extract_archive(src: &Path, dest: &Path, limit: u64) -> Result<(), String> {
 }
 
 fn extract_zip(archive: &Path, dest: &Path, limit: u64) -> Result<(), ReadFail> {
-    let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", archive.display());
-    let refused = |e: &dyn std::fmt::Display| ReadFail::Refused(bad(e));
-    let f = std::fs::File::open(archive).map_err(|e| ReadFail::Unreadable(bad(&e)))?;
-    let mut z = zip::ZipArchive::new(f).map_err(|e| ReadFail::Unreadable(bad(&e)))?;
-    // First every entry's name, without decompressing anything: a name or link refused here is
-    // final. Only when every name passes may an entry this build cannot decompress (it decodes
-    // Stored and Deflated only) or an encrypted one hand the archive to an outside tool.
-    let mut decodable = true;
-    let mut declared: u64 = 0;
-    // The bytes the entries unpack to, for the progress (`declared` counts the limits' way).
-    let mut declared_raw: u64 = 0;
-    for i in 0..z.len() {
-        let entry = z.by_index_raw(i).map_err(|e| refused(&e))?;
-        let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
-        if entry.enclosed_name().is_none() {
-            return Err(refused(&format!("entry {name} would land outside the folder")));
-        }
-        if entry.is_symlink() {
-            return Err(refused(&format!("entry {name} is a link")));
-        }
-        // The same path rule as tar entries and outside tools' names: no drive, root, `..` or
-        // `:` (on Windows a `:` would write a hidden stream of another file).
-        if let Err(e) = rel_path(&name) {
-            return Err(refused(&format!("entry {name}: {e}")));
-        }
-        if entry.encrypted() || !matches!(entry.compression(), zip::CompressionMethod::Stored | zip::CompressionMethod::Deflated) {
-            decodable = false;
-        }
-        declared = declared.saturating_add(entry_cost(entry.size()));
-        declared_raw = declared_raw.saturating_add(entry.size());
-    }
-    // The sizes the entries declare, before any is unpacked.
-    if declared > limit {
-        return Err(refused(&too_big()));
-    }
-    if !decodable {
-        return Err(ReadFail::Unreadable(bad(&"an entry is encrypted or packed in a way this reader does not decode")));
-    }
-    std::fs::create_dir_all(dest).map_err(|e| ReadFail::Refused(format!("{}: {e}", dest.display())))?;
-    progress_total(declared_raw);
-    for i in 0..z.len() {
-        check_stop().map_err(ReadFail::Refused)?;
-        let mut entry = z.by_index(i).map_err(|e| refused(&e))?;
-        let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
-        let Some(rel) = entry.enclosed_name() else {
-            return Err(refused(&format!("entry {name} would land outside the folder")));
-        };
-        if entry.is_symlink() {
-            return Err(refused(&format!("entry {name} is a link")));
-        }
-        let to = place_in(dest, &rel).map_err(|e| refused(&format!("entry {name}: {e}")))?;
-        if entry.is_dir() {
-            std::fs::create_dir_all(&to).map_err(|e| ReadFail::Refused(format!("{}: {e}", to.display())))?;
-            continue;
-        }
-        let mut out = std::fs::File::create(&to).map_err(|e| ReadFail::Refused(format!("{}: {e}", to.display())))?;
-        // The zip reader stops an entry that unpacks to more than it declared, so with the
-        // check above the total stays within `limit`.
-        copy_chunks(&mut entry, &mut out, true).map_err(|e| if stopped() { ReadFail::Refused(STOPPED.into()) } else { refused(&e) })?;
-    }
-    Ok(())
+    crate::mod_archive::extract_zip_with(archive, dest, limit, &mut FomodHooks)
 }
 
 fn extract_tar(src: &Path, dest: &Path, gzip: bool, limit: u64) -> Result<(), ReadFail> {
@@ -2141,87 +1820,8 @@ fn extract_tar(src: &Path, dest: &Path, gzip: bool, limit: u64) -> Result<(), Re
     done
 }
 
-/// A reader that gives at most `left` bytes. Past that it fails and sets `hit`.
-struct Capped<R> {
-    inner: R,
-    left: u64,
-    hit: std::rc::Rc<std::cell::Cell<bool>>,
-}
-
-impl<R: std::io::Read> std::io::Read for Capped<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.left == 0 {
-            // At the cap: the stream may end here, or it is longer than allowed.
-            let mut one = [0u8; 1];
-            if self.inner.read(&mut one)? == 0 {
-                return Ok(0);
-            }
-            self.hit.set(true);
-            return Err(std::io::Error::other("the archive is longer than its limit"));
-        }
-        let most = buf.len().min(usize::try_from(self.left).unwrap_or(usize::MAX));
-        let n = self.inner.read(&mut buf[..most])?;
-        self.left = self.left.saturating_sub(n as u64);
-        Ok(n)
-    }
-}
-
-/// A failure before the first entry was read means the stream is not a tar this reader
-/// reads (`Unreadable`); every failure after that is `Refused`. At most `limit` bytes of
-/// entries are unpacked: a tar entry is exactly as long as its header says. The stream itself
-/// is read to twice that, plus 1 MiB for headers, and no further: the tar reader keeps a long
-/// name or extended header whole in memory, so this caps what one header can take.
 fn unpack_tar<R: std::io::Read>(reader: R, dest: &Path, limit: u64, bad: &impl Fn(&dyn std::fmt::Display) -> String) -> Result<(), ReadFail> {
-    let hit = std::rc::Rc::new(std::cell::Cell::new(false));
-    let capped = Capped { inner: reader, left: limit.saturating_mul(2).saturating_add(1 << 20), hit: hit.clone() };
-    let mut archive = tar::Archive::new(capped);
-    let mut read_one = false;
-    let mut total: u64 = 0;
-    // Past the cap the archive is refused, whatever the tar reader made of the cut-off stream.
-    let fail = |read_one: bool, e: String| {
-        if hit.get() {
-            ReadFail::Refused(bad(&too_big()))
-        } else if read_one {
-            ReadFail::Refused(e)
-        } else {
-            ReadFail::Unreadable(e)
-        }
-    };
-    for entry in archive.entries().map_err(|e| fail(false, bad(&e)))? {
-        check_stop().map_err(ReadFail::Refused)?;
-        let mut entry = entry.map_err(|e| fail(read_one, bad(&e)))?;
-        read_one = true;
-        let path = entry.path().map_err(|e| ReadFail::Refused(bad(&e)))?.into_owned();
-        let rel = rel_path(&path.to_string_lossy()).map_err(|e| ReadFail::Refused(bad(&e)))?;
-        let kind = entry.header().entry_type();
-        if !(kind.is_file() || kind.is_dir()) {
-            return Err(ReadFail::Refused(bad(&format!("entry {} is not a file or folder", path.display()))));
-        }
-        // `./`, as `tar -C folder -cf mod.tar .` writes it, is the archive's top folder: the
-        // mod's folder itself, already there.
-        if rel.as_os_str().is_empty() {
-            if kind.is_dir() {
-                continue;
-            }
-            return Err(ReadFail::Refused(bad(&format!("entry {} has no name", path.display()))));
-        }
-        total = total.saturating_add(entry_cost(entry.size()));
-        if total > limit {
-            return Err(ReadFail::Refused(bad(&too_big())));
-        }
-        let to = place_in(dest, &rel).map_err(|e| ReadFail::Refused(bad(&e)))?;
-        // The archive's modes are not used: its folders and files get this account's defaults,
-        // so none is left writable by other users, or read-only so that it cannot be removed.
-        let wrote = |e: std::io::Error| fail(true, format!("{}: {e}", to.display()));
-        if kind.is_dir() {
-            std::fs::create_dir_all(&to).map_err(wrote)?;
-        } else {
-            let mut out = std::fs::File::create(&to).map_err(wrote)?;
-            // The tar's progress is counted where the archive file is read (`Counted`).
-            copy_chunks(&mut entry, &mut out, false).map_err(|e| if stopped() { ReadFail::Refused(STOPPED.into()) } else { wrote(e) })?;
-        }
-    }
-    Ok(())
+    crate::mod_archive::unpack_tar_with(reader, dest, limit, bad, &mut FomodHooks)
 }
 
 /// The refusal for an entry that is a link, device or anything else but a file or a folder.
@@ -2474,23 +2074,6 @@ fn run_stoppable(bin: &str, args: &[String]) -> std::io::Result<(bool, String)> 
     }
     let err = text.lock().map(|t| String::from_utf8_lossy(&t).into_owned()).unwrap_or_default();
     Ok((status.success(), err))
-}
-
-fn reject_links(root: &Path) -> Result<(), String> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.is_symlink() {
-                return Err(format!("{} is a link", path.display()));
-            }
-            if path.is_dir() {
-                stack.push(path);
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Open the one archive inside `dir`, if it is the only thing there. `limit` is the limit of
@@ -3449,6 +3032,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::mod_archive::too_big;
     use std::io::Write;
 
     #[test]
@@ -4600,7 +4184,15 @@ mod tests {
         let file = std::fs::OpenOptions::new().read(true).write(true).open(mods.join(STAGING).join("lock")).unwrap();
         assert!(matches!(file.try_lock(), Err(std::fs::TryLockError::WouldBlock)));
         drop(held);
-        assert!(file.try_lock().is_ok());
+        // The release was once not visible to this handle at this instant on a Linux CI
+        // runner [observed: #8208, one CI run]; retry briefly, then assert success.
+        let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let mut locked = file.try_lock().is_ok();
+        while !locked && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            locked = file.try_lock().is_ok();
+        }
+        assert!(locked);
         let _ = std::fs::remove_dir_all(&t);
     }
 

@@ -338,6 +338,11 @@ were not read.
   route, which has no script playback ID. `GetSoundPlayers` and `StopSoundLooping` ignore
   these animation-key entries, preserving stock script behavior and avoiding a false
   report that an engine one-shot was stopped.
+- `SoundPath:` keys (kNVSE, [ext-knvse.md §8](ext-knvse.md#8-kf-soundpath-text-keys-7948),
+  #7948) play a `.wav`/`.ogg` file or a random file from a folder relative to
+  `Data\Sound\` through `nvf_play::sfx::PlaySoundPath`: 2D at the listener in player first
+  person, 3D at the actor's position in player third person and for NPCs within
+  `ACTOR_RANGE`.
 - `Enum: Left`/`Right`: a ray down from the feet; on the landscape, the texture showing
   most there (the default texture where none shows on more than half) gives the
   material, on a placed object the triangle's code; the family by
@@ -1357,7 +1362,15 @@ From the ESM audit (docs/handoff/esm-full-audit-2026-10-24.md, gaps 7, 15, 17). 
   two with it are radios (`TopsBruceIsaacRadio`, `TopsLonesomeDrifterRadio`); Dead
   Money, Honest Hearts and Old World Blues set it on none of their 45 [observed]. The
   filter's sound is NVForever's [hypothesis]: a 350–3,200 Hz band, a mild saturation
-  and a 3.5 ms ring, at about the same level (`voice_filter.rs`).
+  and a 3.5 ms ring, at about the same level (`voice_filter.rs`). The flag is one bit
+  and the record holds no strength, so a cloth surgical mask is filtered as a power
+  armour helmet is: Fallout 3's `CG00Dad` (Tale of Two Wastelands) wears ARMO 0x0007CFF0
+  `CG00SurgicalMask`, flagged in FalloutNV.esm and TaleOfTwoWastelands.esm, so all 7 of
+  his birth-scene lines are filtered, as the data asks [observed: #6148, the player
+  report's log]. Whether the original filters a mask more lightly than a helmet (by
+  something outside the record) is open [hypothesis: no evidence either way];
+  observer check `docs/handoff/observer-checks/6148-birth-scene-idle-fade-mask.md`,
+  question 4.
 - **Talking activators are not filtered** (issue #992, observer batch o28, 2026-11-06)
   [observed]:
   - *The files are processed.* The lines said only through an activator (condition

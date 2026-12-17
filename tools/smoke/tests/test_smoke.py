@@ -12,12 +12,13 @@ import tempfile
 import time
 import unittest
 from contextlib import redirect_stdout
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(HERE))
 
-from smoke import choose, cli, front  # noqa: E402
+from smoke import choose, cli, front, runner  # noqa: E402
 from smoke.expect import Expect, ScenarioError, check_forbid, check_one, check_order  # noqa: E402
 from smoke.plan import merge, plan, shift  # noqa: E402
 from smoke.runner import FROM_SCRIPTS, MUTE, Locks, Queue, aid_free_environ, game_env, judge  # noqa: E402
@@ -200,7 +201,7 @@ class ScenarioFileTests(unittest.TestCase):
             load_text(text)
 
     def test_repo_scenario_file(self):
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         self.assertGreater(len(suite.scenarios), 40)
         for s in suite.scenarios:
             self.assertTrue(s.source, s.name)
@@ -216,7 +217,7 @@ class ScenarioFileTests(unittest.TestCase):
             return r.stdout.split()
 
         files = ls() + ls("--others", "--exclude-standard")
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         dead = [(s.name, g) for s in suite.scenarios for g in s.paths if not any(choose.matches(f, [g]) for f in files)]
         dead += [(c.name, g) for c in suite.checks for g in c.paths if not any(choose.matches(f, [g]) for f in files)]
         self.assertEqual(dead, [])
@@ -234,6 +235,109 @@ class ExeTests(unittest.TestCase):
             self.assertEqual(cli.newest_build(t, "x.exe"), t / "release-quick" / "x.exe")
             os.utime(t / "release" / "x.exe", (3000, 3000))
             self.assertEqual(cli.newest_build(t, "x.exe"), t / "release" / "x.exe")
+
+
+class BuildCommitTests(unittest.TestCase):
+    """The exe must be a build of the checkout as it is now (#7894): the commit its stamp
+    records (nvf_build::stamp_of) is HEAD, and no uncommitted build input is newer."""
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=t", "-c", "user.email=t@t", *args],
+                       check=True, capture_output=True)
+
+    def head(self) -> str:
+        return subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip()
+
+    def exe(self, commit: str, when: float | None = None) -> Path:
+        """A file with the stamp as the game's binary holds it: mark, commit, zeros."""
+        exe = self.repo.parent / "nvforever.exe"
+        exe.write_bytes(b"\x7fELF..." + runner.COMMIT_MARK + commit.encode() + b"\0" * 20 + b"more")
+        if when is not None:
+            os.utime(exe, (when, when))
+        return exe
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.repo = Path(self.tmp.name) / "repo"
+        (self.repo / "engine" / "x" / "src").mkdir(parents=True)
+        (self.repo / "engine" / "x" / "src" / "lib.rs").write_text("fn a() {}\n")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "n.md").write_text("notes\n")
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "one")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_the_stamp_is_read_out_of_the_file(self):
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        self.assertEqual(runner.exe_commit(self.exe(sha)), sha)
+        self.assertEqual(runner.exe_commit(self.exe("unknown")), None, "a build without git")
+        exe = self.repo.parent / "old.exe"
+        exe.write_bytes(b"no stamp here")
+        self.assertEqual(runner.exe_commit(exe), None, "built before #7894")
+        exe.write_bytes(b"")
+        self.assertEqual(runner.exe_commit(exe), None, "empty")
+        self.assertEqual(runner.exe_commit(self.repo / "missing.exe"), None)
+
+    def test_a_build_of_head_is_fresh(self):
+        f = runner.exe_freshness(self.exe(self.head()), self.repo)
+        self.assertEqual(f.problems, [])
+        self.assertEqual(f.label(), self.head()[:10])
+
+    def test_a_build_of_an_earlier_commit_is_stale(self):
+        exe = self.exe(self.head())
+        (self.repo / "docs" / "n.md").write_text("more notes\n")
+        self.git("commit", "-qam", "two")
+        [p] = runner.exe_freshness(exe, self.repo).problems
+        self.assertIn(f"the checkout is at {self.head()[:10]} (1 commits behind)", p)
+
+    def test_another_checkouts_build_is_stale(self):
+        [p] = runner.exe_freshness(self.exe("ab" * 20), self.repo).problems
+        self.assertIn("built from ababababab", p)
+        self.assertIn("a commit this checkout does not have", p)
+
+    def test_no_stamp_is_stale(self):
+        exe = self.repo.parent / "old.exe"
+        exe.write_bytes(b"no stamp here")
+        [p] = runner.exe_freshness(exe, self.repo).problems
+        self.assertIn("records no commit", p)
+        self.assertEqual(runner.exe_freshness(exe, self.repo).label(), "an unrecorded commit")
+
+    def test_uncommitted_sources_count_by_their_time(self):
+        src = self.repo / "engine" / "x" / "src" / "lib.rs"
+        src.write_text("fn b() {}\n")
+        (self.repo / "engine" / "x" / "src" / "new.rs").write_text("fn c() {}\n")
+        os.utime(src, (1000, 1000))
+        os.utime(self.repo / "engine" / "x" / "src" / "new.rs", (1000, 1000))
+        (self.repo / "docs" / "n.md").write_text("not built\n")  # newer, but not a build input
+        f = runner.exe_freshness(self.exe(self.head(), when=2000), self.repo)
+        self.assertEqual(f.problems, [], "the build saw both changes")
+        self.assertEqual(sorted(f.dirty), ["engine/x/src/lib.rs", "engine/x/src/new.rs"])
+        self.assertEqual(f.label(), f"{self.head()[:10]} with uncommitted changes")
+        os.utime(src, (3000, 3000))
+        [p] = runner.exe_freshness(self.exe(self.head(), when=2000), self.repo).problems
+        self.assertIn("1 uncommitted sources are newer than nvforever.exe (e.g. engine/x/src/lib.rs)", p)
+
+    def test_a_run_stops_unless_allowed(self):
+        sc = self.repo / "s.toml"
+        sc.write_text(game("p"), encoding="utf-8")
+        exe = self.exe("ab" * 20)
+        argv = ["run", "--all", "--scenarios", str(sc), "--repo", str(self.repo), "--out", str(self.repo / "o"),
+                "--no-locks", "--exe", str(exe), "--data", "D"]
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as stop:
+            cli.main(argv)
+        self.assertIn("--allow-stale", str(stop.exception.code))
+        self.assertIn("stale build: nvforever.exe was built from ababababab", out.getvalue())
+        # Allowed: a warning, and the summary line names the build (the fake exe cannot start).
+        out = io.StringIO()
+        with redirect_stdout(out), mock.patch.object(cli, "run_launch", return_value=(0, "", 1.0)):
+            cli.main([*argv, "--allow-stale"])
+        self.assertIn("warning: nvforever.exe was built from ababababab", out.getvalue())
+        self.assertIn("; nvforever built from ababababab (stale, allowed)", out.getvalue())
 
 
 class SelectionTests(unittest.TestCase):
@@ -549,12 +653,12 @@ class JudgeTests(unittest.TestCase):
 
 class RoySayPauseTests(unittest.TestCase):
     def setUp(self):
-        self.scenario = load(HERE / "scenarios.toml").by_name()["roy-say-pause-resume"]
+        self.scenario = load(HERE / "scenarios").by_name()["roy-say-pause-resume"]
 
     def test_say_and_pause_inputs_share_the_world_clock(self):
         # [design, #2714: nvf-play/script.rs, test_aid.rs] SCRIPT and KEYS use
         # world_secs; PAUSE uses elapsed_secs and can open before a late Say.
-        launch, = plan(load(HERE / "scenarios.toml"), [self.scenario])
+        launch, = plan(load(HERE / "scenarios"), [self.scenario])
         env = game_env(launch)
         self.assertEqual(env[FROM_SCRIPTS], "1")
         self.assertNotIn("NVF_PLAY_TEST_PAUSE", env)
@@ -659,7 +763,7 @@ class PlatformTests(unittest.TestCase):
         """The signal line is Linux's, the minidump Windows': on the owner's Windows smoke
         machine the Linux one would end with 0xC0000005 and fail both its expectations, and
         every later change to crash.rs would select it there again."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         by_name = suite.by_name()
         self.assertEqual(by_name["native-crash-signal"].platforms, ["linux"])
         self.assertEqual(by_name["native-crash-dump"].requires, ["WINDIR"])
@@ -756,7 +860,7 @@ class RequiresTests(unittest.TestCase):
     def test_repo_developer_aid_scenarios(self):
         """A scenario of the volumetric clouds or the light in the air that sets a developer aid (a debug variable a release
         build does not read: engine/nvforever/src/dev_aids.rs) says which build it is for."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         aids = ("NVF_PLAY_DEBUG_VOLUMETRIC_CLOUDS", "NVF_PLAY_DEBUG_MEDIUM", "NVF_PLAY_DEBUG_FAIR_SUN", "NVF_PLAY_DEBUG_CLOUD_SHADOWS_SOURCE",
                 "NVF_PLAY_DEBUG_SOLID_CORES", "NVF_PLAY_TEST_SHOT_DIFF")
         using = [s for s in suite.scenarios if any(k.startswith(aids) for k in s.env)]
@@ -775,7 +879,7 @@ class RequiresTests(unittest.TestCase):
     def test_repo_dlss_scenarios(self):
         """Every DLSS hardware scenario waits for NVF_DLSS_DIR and inherits it; dlss-no-files
         runs everywhere on the empty fixture, which holds none of DLSS's four files."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         # The download's scenarios name folders of their own (test_repo_dlss_download_scenarios).
         dlss = {s.name: s for s in suite.scenarios if s.name.startswith("dlss-") and not s.name.startswith("dlss-download-")}
         self.assertIn("dlss-no-files", dlss)
@@ -799,7 +903,7 @@ class RequiresTests(unittest.TestCase):
         whose name starts smoke-dlss- (the only folders the aid's clear empties); the ones
         that need no network download from this machine only, the real ones wait for
         NVF_DLSS_DOWNLOAD_REAL."""
-        suite = load(HERE / "scenarios.toml")
+        suite = load(HERE / "scenarios")
         down = {s.name: s for s in suite.scenarios if s.name.startswith("dlss-download-")}
         self.assertEqual(set(down), {"dlss-download-decline", "dlss-download-offline", "dlss-download-404",
                                      "dlss-download-real", "dlss-download-real-restart"})

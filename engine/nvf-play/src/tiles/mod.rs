@@ -193,8 +193,13 @@ impl MenuFiles<'_, '_> {
             let units = self.menus.as_ref().is_some_and(|m| interface_screen(**m)) || game.ui_vats || mods_page;
             if game.ui_vats {
                 write_screen_scaled(&mut game.ui_tree, window.width(), window.height(), crate::interface::menu_scale());
+            } else if units {
+                write_screen(&mut game.ui_tree, window.width(), window.height(), true);
             } else {
-                write_screen(&mut game.ui_tree, window.width(), window.height(), units);
+                // Otherwise the HUD's own view, in the units its mod tiles are drawn in
+                // (`draw::hud`, at the HUD scale), so a mod window placed by `screen()`
+                // stands in its corner at its size on any window (#5767).
+                write_hud_screen(&mut game.ui_tree, window.width(), window.height(), crate::interface::ui_scale());
             }
         }
         let report = ui_loading::sync(game, self.paused.as_ref().is_some_and(|p| p.0), self.main_menu.as_ref().is_some_and(|m| m.open));
@@ -209,16 +214,29 @@ impl MenuFiles<'_, '_> {
     }
 }
 
-/// Whether `screen()` is written in interface units ([`write_screen`]): only while a T15
+/// `screen()` while no T15 menu, the VATS screen or the Mods page asks for the menus'
+/// units: the HUD's view in interface units at the HUD scale `hud_scale`
+/// ([`write_screen_scaled`]), the units the HUD's mod tiles are drawn in (`draw::hud`, a
+/// unit `window height / 960 × hud_scale` pixels) and the HUD's own pieces are placed in
+/// (`fnv_game::ui_hud::write`, a view `960 / scale` high). The original reports interface
+/// units [observed: hud_menus capture 2026-10-31, three window sizes]; the window's
+/// pixels, written here before #5767, put a mod window placed by `screen()` off its
+/// corner and sized by the window's pixels wherever the window was not 960 high (half
+/// as large again, and past the right edge, at 3440 x 1440) [design: #5767].
+pub fn write_hud_screen(ui: &mut fnv_ui::Ui, window_width: f32, window_height: f32, hud_scale: f32) {
+    write_screen_scaled(ui, window_width, window_height, hud_scale);
+}
+
+/// Whether `screen()` is written in the menus' interface units ([`write_screen`]): only while a T15
 /// menu (`MessageMenu`, `QuantityMenu`, `SleepWaitMenu`, `TutorialMenu`, `ContainerMenu`, `TraitMenu`, `CharGenMenu`, `DialogMenu`) is switched on,
 /// whose files centre their boxes by `screen()`, or `StatsMenu`, whose lines take their thickness from the
 /// converter and whose hotrects' `alpha` 0 this same gate lets pass (pipboy.md §5.1.1). The
 /// default game and the tile HUD alone keep the window's pixels [design]. The gate is one for
 /// the whole tree, not a menu's own: `StatsMenu` beside the tile HUD changes the shared screen
 /// traits and the HUD's hotrect-alpha handling, as any of these does, and beside another of
-/// them changes nothing more. The Pip-Boy's canvas is never written here. The original reports
-/// interface units [observed: hud_menus capture 2026-10-31, three window sizes]; applying them
-/// unconditionally is a follow-up. The start menu's switch is not one of them: it is on by
+/// them changes nothing more. The Pip-Boy's canvas is never written here. Otherwise `screen()`
+/// is the HUD's view in its own units ([`write_hud_screen`], #5767), which differs from these
+/// only at a HUD scale other than 100 %. The start menu's switch is not one of them: it is on by
 /// default, and its Mods page asks for interface units only while it is up
 /// ([`MenuFiles::write`]).
 pub fn interface_screen(menus: vanilla::TileMenus) -> bool {
@@ -231,8 +249,8 @@ pub fn interface_screen(menus: vanilla::TileMenus) -> bool {
 /// Write `screen()`'s traits for a window `window_width` x `window_height` (logical
 /// pixels): with `interface_units` ([`interface_screen`]) the view in interface units
 /// ([`screen_size`]) and `resolutionconverter` ([`resolution_converter`]); otherwise the
-/// window's size, as fnvtool's `--screen`, and no converter, as before T15a [design:
-/// menu-xml.md §4.2, `screen()` row]. `cropx` and `cropy` stay unset until their units are
+/// window's size, as fnvtool's `--screen`, and no converter, as before T15a (play writes
+/// [`write_hud_screen`] instead since #5767) [design: menu-xml.md §4.2, `screen()` row]. `cropx` and `cropy` stay unset until their units are
 /// known, but while the dialogue menu's file reads them (`dialog_menu`) [design]. The HUD's places are worked out from the shape alone
 /// (`fnv_game::ui_hud::write`), so they are the same either way.
 pub fn write_screen(ui: &mut fnv_ui::Ui, window_width: f32, window_height: f32, interface_units: bool) {
@@ -265,8 +283,8 @@ pub fn write_screen_scaled(ui: &mut fnv_ui::Ui, window_width: f32, window_height
 /// `screen()`'s width and height for a window in interface units: 960 high and
 /// 960 × window width/height wide [observed: hud_menus capture 2026-10-31, three window sizes].
 /// The windows were 1280 x 720, 1920 x 1080 and 1280 x 1024 (also hud.md §14's
-/// right-hand pieces at W - 386). Written only while a T15 menu is switched on ([`interface_screen`]);
-/// applying these observed units unconditionally is a follow-up [design].
+/// right-hand pieces at W - 386). Play writes them always: the menus' at 100 %
+/// ([`interface_screen`]), else the HUD's at its scale ([`write_hud_screen`], #5767) [design].
 pub fn screen_size(window_width: f32, window_height: f32) -> (f64, f64) {
     let (w, h) = (f64::from(window_width), f64::from(window_height));
     if w > 0.0 && h > 0.0 {
@@ -280,7 +298,7 @@ pub fn screen_size(window_width: f32, window_height: f32) -> (f64, f64) {
 /// 960 / height [observed: hud_menus capture 2026-10-31, three window sizes]. The windows
 /// were 1280 x 720, 1920 x 1080 and 1280 x 1024. Thus `globals()`'s PC `_line_thickness` (2 × the
 /// converter) is 2 pixels thick [documented: globals.xml]. Written only with interface
-/// units ([`write_screen`]); the unconditional switch is a follow-up [design].
+/// units ([`write_screen`], [`write_hud_screen`], #5767) [design].
 pub fn resolution_converter(window_height: f32) -> f64 {
     if window_height > 0.0 {
         960.0 / f64::from(window_height)
@@ -437,6 +455,7 @@ impl HudTiles<'_> {
                 text: note.text.clone(),
                 icon: note.icon.clone().unwrap_or_else(|| crate::corner_messages::DEFAULT_ICON.into()),
                 strength: f64::from(c.strength()),
+                source: note.source.clone(),
             })
         });
         let quest = self.quests.as_ref().filter(|_| shown.quests || shown.location).and_then(|q| {
@@ -503,8 +522,9 @@ impl HudTiles<'_> {
                     .as_ref()
                     .and_then(|t| t.0.as_ref())
                     .is_some_and(|t| matches!(t.action, crate::activate::outcome::Action::Locked { .. } | crate::activate::outcome::Action::UsePassword)),
-                // Only the two captured heights; further lines/wrapping await text
-                // layout [hypothesis: hud.md §14.3; design: widths deferred].
+                // Only the two captured heights; `tiles::write` replaces this with the
+                // name measured at its tile's font and wrap when the game's font is read
+                // (`FontKit::prompt_name_height`, #6229) [hypothesis: hud.md §14.3].
                 height: if p.name.lines().count() > 1 { 80.0 } else { 42.0 },
             }),
             marks: self.compass.as_ref().map_or_else(Vec::new, |view| {
@@ -811,6 +831,14 @@ fn write(
         let _span = info_span!("tiles::write::texts").entered();
         hud.texts(&mut rt.game, shown)
     };
+    // The prompt name's height as its tile wraps it, in place of the explicit lines'
+    // rule (`HudTiles::texts`), so a long name's second line is not under what stands
+    // below it (#6229).
+    if let Some(p) = texts.frame.prompt.as_mut() {
+        if let Some(height) = fonts.prompt_name_height(&rt.game.ui_tree, &p.name) {
+            p.height = height;
+        }
+    }
     let animation_span = info_span!("tiles::write::animation").entered();
     if let Some(root) = rt.game.ui_tree.find_tile("HUDMainMenu") {
         // [design] Reset clocks on tree rebuild/save-load, without touching the hand HUD.
@@ -1118,6 +1146,8 @@ pub struct TilesPlugin;
 
 impl Plugin for TilesPlugin {
     fn build(&self, app: &mut App) {
+        crate::ScriptStep::Dialogue.configure(app);
+        crate::ScriptStep::Tutorial.configure(app);
         // Writes run after physics, before activation's scripts and PlaySet::Scripts;
         // evaluation runs after PlaySet::Scripts, before the menus draw [design: ui-tile-tree.md §4.1].
         // The mod tiles draw with the menus, after evaluation [design: §4.1 step 4].
@@ -1150,8 +1180,8 @@ impl Plugin for TilesPlugin {
             .init_resource::<dialog_menu::DialogTiles>()
             .init_resource::<dialog_menu::SharedWritten>()
             // T15b: after the tutorial menu's keys, in the scripts' chain, before they run.
-            .add_systems(Update, write_tutorial.in_set(PlaySet::Scripts).in_set(MenuTilesTutorialSet).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
-            .add_systems(Update, write.after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation))
+            .add_systems(Update, write_tutorial.in_set(crate::ScriptStep::Tutorial).in_set(MenuTilesTutorialSet).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
+            .add_systems(Update, write.after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             // T15c: the container menu's state for this frame's input.
             .add_systems(Update, write_container.in_set(MenuTilesPreSet).after(write).before(input::feed))
             .add_systems(Update, barter_menu::write_system.in_set(MenuTilesPreSet).after(write).before(input::feed))
@@ -1175,7 +1205,7 @@ impl Plugin for TilesPlugin {
             // The Pip-Boy's ITEMS page, in the same three steps; its model's keys and commands
             // have run by `prepare`, the first system after them in the Pip-Boy's chain.
             .add_systems(Update, inventory_menu::feed.in_set(PipBoyTilesPreSet).after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, inventory_menu::write.in_set(PipBoyTilesPreSet).after(inventory_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, inventory_menu::write.in_set(PipBoyTilesPreSet).after(inventory_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             .add_systems(Update, inventory_menu::settle.in_set(PlaySet::Ui).in_set(PipBoyTilesUiSet).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's DATA page, in the same three steps; its preparation (the model's keys,
             // the acts, what it shows) is `data::prepare`, before the decision and the frame.
@@ -1187,18 +1217,18 @@ impl Plugin for TilesPlugin {
             // The Pip-Boy's repair page, in the same three steps; its model's keys have run by
             // `prepare`, in the Pip-Boy's chain.
             .add_systems(Update, repair_menu::feed.in_set(PipBoyTilesPreSet).after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, repair_menu::write_system.in_set(PipBoyTilesPreSet).after(repair_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, repair_menu::write_system.in_set(PipBoyTilesPreSet).after(repair_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             .add_systems(Update, repair_menu::settle.in_set(PlaySet::Ui).in_set(PipBoyTilesUiSet).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's weapon mod menu, in the same three steps; its model's keys have run
             // by `prepare`, in the Pip-Boy's chain.
             .add_systems(Update, item_mod_menu::feed.in_set(PipBoyTilesPreSet).after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, item_mod_menu::write_system.in_set(PipBoyTilesPreSet).after(item_mod_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, item_mod_menu::write_system.in_set(PipBoyTilesPreSet).after(item_mod_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             .add_systems(Update, item_mod_menu::settle.in_set(PlaySet::Ui).in_set(PipBoyTilesUiSet).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The dialogue menu (`dialog_menu`): what the model says, at each of the runtime's
             // transitions and before the frame's scripts; then what they left measured and
             // placed, worked out by `update`, and what can be hit as it is then drawn.
             .add_systems(Update, dialog_menu::install_hook.after(PlaySet::Physics).before(PlaySet::Activation))
-            .add_systems(Update, dialog_menu::publish_system.in_set(PlaySet::Scripts).in_set(DialogTilesPreSet).after(crate::dialogue::input).before(crate::script::run_scripts))
+            .add_systems(Update, dialog_menu::publish_system.in_set(crate::ScriptStep::Dialogue).in_set(DialogTilesPreSet).after(crate::dialogue::input).before(crate::script::run_scripts))
             .add_systems(Update, dialog_menu::write_system.in_set(DialogTilesPostSet).after(PlaySet::Scripts).before(update))
             .add_systems(Update, dialog_menu::snapshot_system.in_set(DialogTilesPostSet).after(update).before(PlaySet::Ui))
             // The classic VATS screen (`vats_menu`): after the mode's work for the frame and
@@ -1398,8 +1428,9 @@ mod tests {
 
     #[test]
     fn screen_keeps_the_windows_pixels_unless_a_t15_menu_is_on() {
-        // Off (the default game, or the tile HUD alone): the window's size, no converter,
-        // and a tile placed by screen() where it was before T15a.
+        // Off (`write_screen`'s pixels, as fnvtool's `--screen`; play writes the HUD's view,
+        // `write_hud_screen`, #5767): the window's size, no converter, and a tile placed by
+        // screen() where it was before T15a.
         assert!(!interface_screen(vanilla::TileMenus::default()));
         assert!(!interface_screen(vanilla::TileMenus { hud: true, ..Default::default() }));
         let mut ui = centred();

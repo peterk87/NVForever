@@ -76,11 +76,33 @@ pub const LIMB_SHADOW_ABOVE_KM: f32 = 4.0;
 /// sky.wesl `eval_physical_sky` takes the same count [design].
 pub const SKY_MARCH_STEPS: usize = 32;
 /// The sun-elevation gate of the twilight glow ([`twilight_gate`]), as sines of the sun's
-/// elevation: 0 below `[0]` (about -6.3 degrees), rising (smoothstep) to 1 at `[1]` (about
-/// -0.6 degrees), 1 up to `[2]` (about +0.9 degrees), falling (smoothstep) to 0 at `[3]`
-/// (about +6.3 degrees) [design: a look choice]. Also in sky.wesl `twilight_glow` and
-/// physical_aerial_lut.wesl (test `shared_literals_match_the_shaders`).
-pub const TWILIGHT_GATE: [f32; 4] = [-0.11, -0.01, 0.015, 0.11];
+/// elevation: 0 below the lower edge (`[0]` in the evening, about -8.6 degrees;
+/// [`TWILIGHT_GATE_LOW_DAWN`] in the morning, about -6.3 degrees), rising (smoothstep) to 1 at
+/// `[1]` (about -0.6 degrees), 1 up to `[2]` (about +0.9 degrees), falling (smoothstep) to 0 at
+/// `[3]` (about +6.3 degrees) [design: a look choice]. `[1..]` are also literals in sky.wesl
+/// `twilight_glow` and physical_aerial_lut.wesl (test `shared_literals_match_the_shaders`); the
+/// lower edge of the half of the day ([`TwilightColours::gate_low`], sky.rs
+/// `SkyState::twilight_gate_low`) reaches both shaders as a value (sky.rs `SkyLight`
+/// `twilight_upper.w`, physical_aerial.rs `PhysicalAerialUniform` `preset.z`).
+///
+/// The evening's lower edge was -0.11 (about -6.3 degrees, [`TWILIGHT_GATE_LOW_BEFORE_8403`]):
+/// the glow ended at 20:21 in the Mojave, its relative fall steepening without bound as it
+/// ended, while the original still has western light at 20:20 and is near night by 20:30
+/// [observed in the original, #8279, observer job o45x3_dawn_horizon_5857]. At -0.15 it ends near 20:29, a quarter
+/// of it is left at 20:20, and its steepest change is about 0.028 of the glow per half game
+/// minute instead of 0.039 [design, #8403].
+pub const TWILIGHT_GATE: [f32; 4] = [-0.15, -0.01, 0.015, 0.11];
+/// The twilight gate's lower edge in the morning (the half of the day in which the sun climbs,
+/// sky.rs `sun_climbing`): -0.11 as before #8403, so the gate of the aerial perspective's lean
+/// toward the horizon colour, which has no dawn hold, is unchanged before sunrise (the
+/// evening's wider edge raised it about 8 minutes earlier and stronger: 0.21 against 0.001 at
+/// 05:39, 0.53 against 0.25 at 05:45), keeping the early cool dawn [design, #8403]. The colour
+/// the air leans toward (sky.rs `physical_horizon_color`) does change: it takes the night
+/// floor's blend over 05:44-05:54 and, from 06:00, the dawn hold's glow.
+pub const TWILIGHT_GATE_LOW_DAWN: f32 = -0.11;
+/// The twilight gate's lower edge before #8403, morning and evening, for the developer aid
+/// sky.rs `SKY_STEPS_AID`.
+pub const TWILIGHT_GATE_LOW_BEFORE_8403: f32 = -0.11;
 /// Gain on [`TwilightColours::horizon`] in the twilight glow's horizon band
 /// ([`twilight_glow`]) [design: a look choice to fit by picture; in a CPU simulation of this
 /// sky with an AgX curve (2026-12-04, NVWastelandClear at 19:57, preset sky 1.7 and
@@ -97,11 +119,19 @@ pub const TWILIGHT_ARCH_GAIN: f32 = 0.5;
 
 /// The weather's colours the twilight glow takes (linear, times the sky's display scale;
 /// sky.rs `SkyState::twilight_colours`): `horizon` for the horizon band, `upper` for the
-/// arch above it. Zero (the default) gives no glow.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// arch above it; and `gate_low`, the lower edge of its gate ([`twilight_gate`]) for the half
+/// of the day (sky.rs `SkyState::twilight_gate_low`). Black colours (the default) give no glow.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TwilightColours {
     pub horizon: Vec3,
     pub upper: Vec3,
+    pub gate_low: f32,
+}
+
+impl Default for TwilightColours {
+    fn default() -> Self {
+        Self { horizon: Vec3::ZERO, upper: Vec3::ZERO, gate_low: TWILIGHT_GATE[0] }
+    }
 }
 
 /// Mie scattering coefficient (km⁻¹) by weather `clearness` in `0..=1`: [`MIE_HAZY`] at 0,
@@ -496,11 +526,65 @@ pub fn eval_physical_sky(dir: Vec3, sun_dir: Vec3, clearness: f32) -> Vec3 {
     below_horizon(accum * ATMO_SUN_IRRADIANCE + night, d.y)
 }
 
-/// The twilight gate ([`TWILIGHT_GATE`]) at the sun's elevation sine `sun_y`, times the
-/// weather's `clearness` (clamped to `0..=1`): 0 by day and by night.
-pub fn twilight_gate(sun_y: f32, clearness: f32) -> f32 {
-    let [a, b, c, d] = TWILIGHT_GATE;
-    smoothstep(a, b, sun_y) * (1.0 - smoothstep(c, d, sun_y)) * clearness.clamp(0.0, 1.0)
+/// [`eval_physical_sky`]'s three parts, for tests: the single scattering, the multiple
+/// scattering (the multi-scatter table's share) and the night floor, each with the ground's tint
+/// below the horizon; their sum is [`eval_physical_sky`] to rounding (the same march, step for
+/// step, with each part's in-scatter integrated on its own). #8403's table asks which part
+/// carries the twilight sky.
+#[cfg(test)]
+pub(crate) fn eval_physical_sky_parts(dir: Vec3, sun_dir: Vec3, clearness: f32) -> [Vec3; 3] {
+    let d = dir.normalize_or(Vec3::Y);
+    let s = sun_dir.normalize_or(Vec3::Y);
+    let c_clamped = clearness.clamp(0.0, 1.0);
+    let d_sky = sky_view_dir(d);
+    let mu_v = d_sky.y.max(0.004);
+    let cos_t = d_sky.dot(s).clamp(-1.0, 1.0);
+    let luts = cached_luts(c_clamped);
+    let beta_m_s = mie_scattering(c_clamped);
+    let beta_m_e = mie_extinction(c_clamped);
+    let phase_r = (3.0 / (16.0 * PI)) * (1.0 + cos_t * cos_t);
+    let g = mie_g(c_clamped);
+    let hg_d = (1.0 + g * g - 2.0 * g * cos_t).max(0.025);
+    let phase_m = (3.0 / (8.0 * PI)) * ((1.0 - g * g) * (1.0 + cos_t * cos_t)) / ((2.0 + g * g) * hg_d * hg_d.sqrt());
+    let r0 = ATMO_RE + ATMO_H0;
+    let t_max = ray_sphere_exit(r0, mu_v, ATMO_RA);
+    let (mut single_acc, mut multi_acc) = (Vec3::ZERO, Vec3::ZERO);
+    let mut trans_v = Vec3::ONE;
+    let mut prev_t = 0.0f32;
+    for i in 0..SKY_MARCH_STEPS {
+        let u = (i + 1) as f32 / SKY_MARCH_STEPS as f32;
+        let cur_t = t_max * u * u;
+        let dt = cur_t - prev_t;
+        let mid_t = 0.5 * (prev_t + cur_t);
+        prev_t = cur_t;
+        let p = Vec3::new(d_sky.x * mid_t, r0 + d_sky.y * mid_t, d_sky.z * mid_t);
+        let r = p.length();
+        let h = (r - ATMO_RE).max(0.0);
+        let (rho_r, rho_m, rho_o) = medium_densities(h);
+        let mu_s = (p.dot(s) / r.max(1.0)).clamp(-1.0, 1.0);
+        let t_sun = luts.sample_transmittance(r, mu_s);
+        let psi_ms = luts.sample_multiscatter(h, mu_s);
+        let scat_r = BETA_R * rho_r;
+        let scat_m = Vec3::splat(beta_m_s * rho_m);
+        let ext = scat_r + Vec3::splat(beta_m_e * rho_m) + BETA_O * rho_o;
+        let step_t = Vec3::new((-ext.x * dt).exp(), (-ext.y * dt).exp(), (-ext.z * dt).exp());
+        let single = t_sun * (scat_r * phase_r + scat_m * phase_m);
+        let multi = (scat_r + scat_m) * psi_ms;
+        let ext = ext.max(Vec3::splat(1e-6));
+        single_acc += trans_v * ((single - single * step_t) / ext);
+        multi_acc += trans_v * ((multi - multi * step_t) / ext);
+        trans_v *= step_t;
+    }
+    let night = Vec3::new(0.0007, 0.0016, 0.0040) * (0.6 + 0.5 * (1.0 - mu_v).powi(2));
+    [single_acc * ATMO_SUN_IRRADIANCE, multi_acc * ATMO_SUN_IRRADIANCE, night].map(|c| below_horizon(c, d.y))
+}
+
+/// The twilight gate ([`TWILIGHT_GATE`] with the lower edge `low`, the half of the day's:
+/// [`TwilightColours::gate_low`]) at the sun's elevation sine `sun_y`, times the weather's
+/// `clearness` (clamped to `0..=1`): 0 by day and by night.
+pub fn twilight_gate(low: f32, sun_y: f32, clearness: f32) -> f32 {
+    let [_, b, c, d] = TWILIGHT_GATE;
+    smoothstep(low, b, sun_y) * (1.0 - smoothstep(c, d, sun_y)) * clearness.clamp(0.0, 1.0)
 }
 
 /// The twilight glow toward `dir` (Bevy axes), added to [`eval_physical_sky`] where the dome
@@ -520,7 +604,7 @@ pub fn twilight_gate(sun_y: f32, clearness: f32) -> f32 {
 /// [hypothesis: worked from a CPU simulation of this sky's shader, NVWastelandClear at 19:57].
 pub fn twilight_glow(dir: Vec3, sun_dir: Vec3, clearness: f32, colours: TwilightColours) -> Vec3 {
     let s = sun_dir.normalize_or(Vec3::Y);
-    let twilight = twilight_gate(s.y, clearness);
+    let twilight = twilight_gate(colours.gate_low, s.y, clearness);
     if twilight <= 0.0 {
         return Vec3::ZERO;
     }
@@ -809,17 +893,49 @@ mod tests {
         for (name, body) in [("sky.wesl", sky_fn), ("atmo_luts.rs", rust_fn)] {
             assert!(!body.contains("twilight"), "{name}: eval_physical_sky holds no glow");
         }
-        let [g0, g1, g2, g3] = TWILIGHT_GATE;
-        let gate = [g0, g1, 1.0, g2, g3];
+        // The gate's lower edge reaches both shaders as a value (#8403: the half of the day's,
+        // and the developer aid sky.rs `SKY_STEPS_AID` puts the old one back), the rest are literals.
+        let [_, g1, g2, g3] = TWILIGHT_GATE;
+        let gate = [g1, 1.0, g2, g3];
         let sky_glow = fn_body(&sky, "twilight_glow");
         let rust_glow = fn_body(&rust, "twilight_glow");
-        assert_eq!(&numbers(span(sky_glow, "lettwilight=", ";"))[..5], gate, "sky.wesl gate");
-        assert_eq!(&numbers(span(aerial_fn, "lettwilight=", ";"))[..5], gate, "physical_aerial_lut.wesl gate");
+        let sky_gate = span(sky_glow, "lettwilight=", ";");
+        let aerial_gate = span(aerial_fn, "lettwilight=", ";");
+        assert!(sky_gate.starts_with("lettwilight=smoothstep(gate_low,"), "sky.wesl gate: {sky_gate}");
+        assert!(aerial_gate.starts_with("lettwilight=smoothstep(aerial.preset.z,"), "physical_aerial_lut.wesl gate: {aerial_gate}");
+        assert_eq!(&numbers(sky_gate)[..4], gate, "sky.wesl gate");
+        assert_eq!(&numbers(aerial_gate)[..4], gate, "physical_aerial_lut.wesl gate");
+        assert!(sky.contains("twilight_glow(dir,sd,clearness,sky.twilight.rgb,sky.twilight_upper.rgb,sky.twilight_upper.w)"), "sky.wesl: the edge from SkyLight");
+        let sky_rs = squash(include_str!("sky.rs"));
+        assert!(sky_rs.contains("twilight_upper:ifclearness>0.0{twilight.upper.extend(twilight.gate_low)}"), "sky.rs writes the edge");
+        assert!(squash(include_str!("physical_aerial.rs")).contains("letgate_low=sky.twilight_gate_low();"), "physical_aerial.rs writes the edge");
+        let rust_gate = fn_body(&rust, "twilight_gate");
+        assert!(rust_gate.contains("smoothstep(low,b,sun_y)"), "the CPU gate: {rust_gate}");
+        assert!(rust_glow.contains("twilight_gate(colours.gate_low,s.y,clearness)"), "the CPU glow takes the colours' edge");
+        assert_eq!(TWILIGHT_GATE[0], -0.15);
+        assert_eq!(TWILIGHT_GATE_LOW_DAWN, -0.11);
+        assert_eq!(TWILIGHT_GATE_LOW_BEFORE_8403, -0.11);
         let shape = |body: &str| numbers(span(body, "lethorizon_band=", "*cos_t);"));
         assert!(shape(rust_glow).len() > 10, "the whole shape: {:?}", shape(rust_glow));
         assert_eq!(shape(sky_glow), shape(rust_glow), "sky.wesl glow shape");
         assert_eq!(numbers(span(&sky, "constTWILIGHT_HORIZON_GAIN:f32=", ";")), [TWILIGHT_HORIZON_GAIN], "sky.wesl horizon gain");
         assert_eq!(numbers(span(&sky, "constTWILIGHT_ARCH_GAIN:f32=", ";")), [TWILIGHT_ARCH_GAIN], "sky.wesl arch gain");
+    }
+
+    /// The physical sky's parts (#8403's table) add up to the sky, by day, at twilight and at
+    /// night, above and below the horizon.
+    #[test]
+    fn physical_sky_parts_add_up_to_the_sky() {
+        let sun = |y: f32| Vec3::new((1.0 - y * y).sqrt(), y, 0.0);
+        for y in [0.6, 0.05, 0.0, -0.05, -0.1, -0.3] {
+            for dir in [Vec3::new(1.0, 0.16, 0.0), Vec3::new(-1.0, 0.2, 0.1), Vec3::new(0.2, 0.8, 0.5), Vec3::new(0.0, -0.2, 1.0)] {
+                let [single, multi, night] = eval_physical_sky_parts(dir, sun(y), 1.0);
+                let whole = eval_physical_sky(dir, sun(y), 1.0);
+                let sum = single + multi + night;
+                assert!((sum - whole).abs().max_element() <= 1e-5 + 1e-4 * whole.max_element(), "sun {y} dir {dir}: {sum} against {whole}");
+                assert!(single.min_element() >= 0.0 && multi.min_element() >= 0.0);
+            }
+        }
     }
 
     /// The twilight glow is zero by day, at night, in a hazy sky's absence of clearness and
@@ -829,12 +945,14 @@ mod tests {
     fn twilight_glow_takes_the_weathers_colour_within_its_gate() {
         let peach = Vec3::new(0.6, 0.45, 0.35);
         let lilac = Vec3::new(0.35, 0.3, 0.42);
-        let colours = TwilightColours { horizon: peach, upper: lilac };
+        let colours = TwilightColours { horizon: peach, upper: lilac, gate_low: TWILIGHT_GATE[0] };
         let level = |y: f32| Vec3::new(0.0, y, -(1.0 - y * y).max(0.0).sqrt());
-        assert_eq!(twilight_gate(0.5, 1.0), 0.0, "by day");
-        assert_eq!(twilight_gate(-0.3, 1.0), 0.0, "at night");
-        assert_eq!(twilight_gate(0.0, 1.0), 1.0, "at sunset");
-        assert_eq!(twilight_gate(0.0, 0.25), 0.25, "times clearness");
+        for low in [TWILIGHT_GATE[0], TWILIGHT_GATE_LOW_DAWN] {
+            assert_eq!(twilight_gate(low, 0.5, 1.0), 0.0, "by day");
+            assert_eq!(twilight_gate(low, -0.3, 1.0), 0.0, "at night");
+            assert_eq!(twilight_gate(low, 0.0, 1.0), 1.0, "at sunset");
+            assert_eq!(twilight_gate(low, 0.0, 0.25), 0.25, "times clearness");
+        }
         let horizon_away = Vec3::new(0.0, 0.02, 1.0).normalize();
         assert_eq!(twilight_glow(horizon_away, level(0.5), 1.0, colours), Vec3::ZERO);
         assert_eq!(twilight_glow(horizon_away, level(-0.3), 1.0, colours), Vec3::ZERO);

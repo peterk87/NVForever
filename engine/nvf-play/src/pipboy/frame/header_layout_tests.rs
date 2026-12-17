@@ -59,6 +59,7 @@ fn layout_text_pieces(ui: &Ui, root: TileId) -> Vec<Piece> {
                 tex: None,
                 turn: None,
                 crop: None,
+                head: false,
             })
         })
         .collect()

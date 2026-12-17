@@ -630,6 +630,7 @@ fn knocks(
     sim: Option<Res<SimState>>,
     time: Res<Time<Real>>,
     mut out: MessageWriter<PlaySound>,
+    mut seen: Local<HashSet<u32>>,
 ) {
     let (Some(sfx), Some(phys)) = (sfx, phys) else { return };
     let ws = &mut *ws;
@@ -648,7 +649,8 @@ fn knocks(
     let stepped = steps != ws.steps;
     ws.steps = steps;
     let bodies = phys.placed_dynamic.keys().copied().chain(phys.created.iter().filter(|(_, c)| c.dynamic).map(|(&id, _)| id));
-    let mut seen = HashSet::with_capacity(ws.tracked.len());
+    // Kept across frames for its memory; this frame's bodies only.
+    seen.clear();
     for id in bodies {
         let Some(b) = phys.world.ref_first_body(id) else { continue };
         seen.insert(id);
@@ -918,6 +920,14 @@ fn objects(
         script_sounds.paths.append(&mut jg9.new_paths);
         script_sounds.fades_in.append(&mut jg9.fades_in);
         script_sounds.fades_out.append(&mut jg9.fades_out);
+        {
+            use crate::audio_probe::{add, most, K};
+            let n = rt.game.sound_requests.len() as u64;
+            add(K::QueueDrains, 1);
+            add(K::QueueDrained, n);
+            add(K::QueueFull, (n as usize >= fnv_game::sound::MAX_PENDING) as u64);
+            most(K::QueueMost, n);
+        }
         ws.held.append(&mut rt.game.sound_requests);
     }
     let in_game = *state.get() == PlayState::Playing;
@@ -1024,6 +1034,7 @@ fn water_sources(
     sfx: Option<Res<Sfx>>,
     mut placed_types: Local<HashMap<u32, Option<u32>>>,
     mut out: MessageWriter<SoundSource>,
+    mut nearest: Local<HashMap<u32, ([f32; 3], f32)>>,
 ) {
     let (Some(phys), Some(player), Some(sfx)) = (phys, player, sfx) else { return };
     let ws = &mut *ws;
@@ -1032,8 +1043,9 @@ fn water_sources(
     }
     let eye = player.eye();
     let world = d.index.worldspaces.get(&phys.worldspace);
-    // The nearest surface point of each water type and its distance².
-    let mut nearest: HashMap<u32, ([f32; 3], f32)> = HashMap::new();
+    // The nearest surface point of each water type and its distance². Kept across frames
+    // for its memory, emptied below.
+    nearest.clear();
     let mut offer = |water: Option<u32>, at: [f32; 3]| {
         let Some(water) = water else { return };
         let d2 = (at[0] - eye[0]).powi(2) + (at[1] - eye[1]).powi(2) + (at[2] - eye[2]).powi(2);
@@ -1066,7 +1078,7 @@ fn water_sources(
         let at = if w.covers(eye[0], eye[1]) { [eye[0], eye[1], w.surface] } else { [w.centre[0], w.centre[1], w.surface] };
         offer(water, at);
     }
-    for (water, (at, d2)) in nearest {
+    for (water, (at, d2)) in nearest.drain() {
         let Some(&sound) = ws.forms.waters.get(&FormId(water)) else { continue };
         let Some(reach) = sfx.forms.sounds.get(&sound).map(|s| s.max_distance * 1.1) else { continue };
         if d2 > reach * reach {
@@ -1530,7 +1542,7 @@ impl Plugin for WorldSoundsPlugin {
             // Before Activation so combat (weapon_sounds, fire, melee, actor_attacks) sees
             // overrides from console, load, or previous frame; after Scripts before Ui so
             // UI sounds, world pickup/drop, and NPC weapon idles see same-frame script edits.
-            .add_systems(Update, script_weapon_sounds.before(PlaySet::Activation))
+            .add_systems(Update, script_weapon_sounds.after(PlaySet::Physics).before(PlaySet::Activation))
             .add_systems(Update, script_weapon_sounds.after(PlaySet::Scripts).before(PlaySet::Ui))
             .add_systems(Update, (knocks, objects, object_sources, water_sources, script_sound_files).in_set(PlaySet::Sync))
             .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));

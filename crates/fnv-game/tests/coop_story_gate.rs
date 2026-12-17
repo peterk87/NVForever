@@ -402,6 +402,35 @@ fn an_npcs_held_greet_is_shown_only_at_first() {
     assert!(shown(&g));
 }
 
+/// Party mode: an ordinary NPC's own greet of the host (a Dialogue package's force greet
+/// or Say To line) waits for every player too, as a story NPC's does; the host's own try
+/// to talk to it does not [design, 2026-12-11: with Party mode on, guests must be
+/// part of scripted conversations; Vulpes's Nipton greet, FalloutNV.esm PACK
+/// vNiptonVulpesDialogueForce 0x0016B119, is a line of VNipton, not of a main quest].
+#[test]
+fn party_mode_holds_any_npcs_own_greet_for_far_players() {
+    let f = fixture_of(plugin_bytes_quest(false, "QCashier"));
+    let mut g = game(&f, false);
+    let cashier = FormId(CASHIER_REF);
+    let cell = Some(FormId(CELL));
+    g.world.get(cashier).unwrap().cell = cell;
+    let other = g.world.place(FormId::PLAYER_BASE, cell, [3000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    g.coop_actors.insert(other, "P2".into());
+    assert!(!g.story_npc(cashier));
+    // Party mode off: an ordinary NPC is never held.
+    assert!(!g.story_gate_npc(cashier));
+    assert!(!g.story_gate(cashier));
+    // On: its own greet waits for the far player; the host's own try does not.
+    g.party.on = true;
+    assert!(g.story_gate_npc(cashier));
+    assert_eq!(g.coop_story_wait.as_ref().map(|w| w.far.clone()), Some(vec![other]));
+    assert!(!g.story_gate(cashier));
+    // The player comes near: the greet goes on.
+    g.world.get(other).unwrap().pos = [100.0, 0.0, 0.0];
+    assert!(!g.story_gate_npc(cashier));
+    assert!(g.coop_story_wait.is_none());
+}
+
 /// A player alone, and a guest's own game, are never held.
 #[test]
 fn no_story_wait_alone_or_for_a_guest() {

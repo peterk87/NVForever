@@ -102,6 +102,27 @@ fn gameplay_trap_faults_the_mod_and_dev_reload_can_recover_it() {
 }
 
 #[test]
+fn dev_reload_notifies_asset_caches_only_after_success() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = EngineHome::new(dir.path());
+    let (folder, mut launch) = open_dev(&home, &fixture("", "", ""));
+    let bridge = crate::codemod_p3g::Phase3gBridge::default();
+    bridge.set_dev_mode(true);
+    launch.set_phase3g_bridge(bridge.clone());
+    let mut script = ScriptState::over_no_plugins();
+    let rt = script.rt.as_mut().unwrap();
+    rt.codemods = Session::start(Some(&launch), Saved::default(), &mut rt.game);
+    std::fs::write(folder.join("mod.wasm"), b"invalid").unwrap();
+    let session = rt.codemods.as_deref_mut().unwrap();
+    assert!(session.reload_with_dependents("hello", &mut rt.game).is_err());
+    assert!(bridge.take_reloaded().is_empty());
+    std::fs::write(folder.join("mod.wasm"), fixture("", "", "nop")).unwrap();
+    session.reload_with_dependents("hello", &mut rt.game).unwrap();
+    assert_eq!(bridge.take_reloaded(), ["hello".to_owned()].into());
+    assert!(bridge.take_reloaded().is_empty());
+}
+
+#[test]
 fn codemod_reload_rejects_replaced_directory_and_allows_rebuilt_component() {
     let dir = tempfile::tempdir().unwrap();
     let home = EngineHome::new(dir.path());
