@@ -501,13 +501,26 @@ pub fn glow(ink: &Mask, scale: f32, wrap: bool) -> Vec<f32> {
     let reach = copies.iter().map(|c| c.0.abs().max_element()).fold(0.0, f32::max).ceil() as usize + 1;
     // Only near the ink: the rows and columns within the glow's reach of a lit pixel.
     let lit_rows: Vec<bool> = (0..ink.height).map(|y| (0..ink.width).any(|x| ink.at(x, y) > 0.0)).collect();
-    let near = |y: usize| (y.saturating_sub(reach)..(y + reach + 1).min(ink.height)).any(|r| lit_rows[r]);
+    // A bracket can have a short upright in every row, with most of its
+    // picture empty. Include the whole reach of each source row and both
+    // bilinear neighbours. A wrapped copy may cross either end of a row.
+    let spans: Vec<_> = (0..ink.height).map(|y| {
+        if wrap {
+            return (0, ink.width);
+        }
+        let row = &ink.alpha[y * ink.width..(y + 1) * ink.width];
+        let left = row.iter().position(|&v| v != 0.0).unwrap_or(ink.width);
+        let right = row.iter().rposition(|&v| v != 0.0).map_or(0, |x| x + 1);
+        if right == 0 { (ink.width, 0) } else { (left.saturating_sub(reach), (right + reach).min(ink.width)) }
+    }).collect();
     let mut out = vec![0.0f32; ink.width * ink.height];
     for y in 0..ink.height {
-        if !near(y) {
+        let rows = y.saturating_sub(reach)..(y + reach + 1).min(ink.height);
+        if !lit_rows[rows.clone()].contains(&true) {
             continue;
         }
-        for x in 0..ink.width {
+        let (left, right) = spans[rows].iter().fold((ink.width, 0), |(l, r), &(a, b)| (l.min(a), r.max(b)));
+        for x in left..right {
             let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
             let clear: f32 = copies.iter().map(|(off, a)| 1.0 - a * ink.sample(c.x - off.x, c.y - off.y, wrap)).product();
             out[y * ink.width + x] = 1.0 - clear;
@@ -1713,6 +1726,22 @@ mod tests {
     /// The HUD's scales on a 4K view at 50% and 100%, at 1080 and 720 lines, and
     /// some uneven ones.
     const SCALES: [f32; 7] = [1.125, 2.25, 1.125 * 0.6, 0.75, 1.0, 1.3, 0.5625];
+
+    #[test]
+    fn narrow_glow_reaches_neighbours_above_and_below_either_end() {
+        // A transparent margin wider than the glow keeps the wrapped path from
+        // crossing the seam. It evaluates full rows, so use it as a reference.
+        for scale in [0.5, 1.0, 1.5, 2.25] {
+            let mut mask = Mask { width: 128, height: 32, alpha: vec![0.; 128 * 32] };
+            for (x, y) in [(16, 0), (81, 4), (50, 19), (97, 31)] {
+                mask.alpha[y * mask.width + x] = 0.75;
+            }
+            let clipped = glow(&mask, scale, false);
+            assert_eq!(clipped, glow(&mask, scale, true));
+            assert!((1..8).any(|i| clipped[i * mask.width + 16 - i] > 0.0));
+            assert!((1..8).any(|i| clipped[(31 - i) * mask.width + 97 + i] > 0.0));
+        }
+    }
 
     #[test]
     fn a_lines_thickness_is_whole_pixels_wherever_it_stands() {
