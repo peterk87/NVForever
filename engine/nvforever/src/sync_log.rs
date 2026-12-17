@@ -135,7 +135,10 @@ pub(crate) fn begin() -> Option<Span> {
 pub struct SyncLogPlugin;
 
 #[derive(Resource, Default)]
-struct MainBegan(Option<Span>);
+struct MainBegan(Option<Span>, #[cfg(target_os = "linux")] run_queue::Optional);
+
+#[cfg(target_os = "linux")]
+mod run_queue;
 
 #[derive(Resource, Default)]
 struct RenderBegan(Option<Span>);
@@ -187,12 +190,20 @@ impl Plugin for SyncLogPlugin {
 }
 
 fn main_begin(mut began: ResMut<MainBegan>) {
+    #[cfg(target_os = "linux")]
+    if let Some(q) = &mut began.1.0 {
+        q.begin();
+    }
     began.0 = Some(Span::now());
 }
 
 fn main_end(mut began: ResMut<MainBegan>) {
     if let Some(b) = began.0.take() {
         MAIN.add(b);
+        #[cfg(target_os = "linux")]
+        if let Some(q) = &mut began.1.0 {
+            q.finish();
+        }
     }
 }
 
@@ -217,7 +228,11 @@ fn gpu_done(queue: Res<RenderQueue>) {
     });
 }
 
-fn report(mut window: ResMut<Window>, frame: Res<bevy::diagnostic::FrameCount>) {
+fn report(
+    mut window: ResMut<Window>,
+    frame: Res<bevy::diagnostic::FrameCount>,
+    #[cfg(target_os = "linux")] began: Res<MainBegan>,
+) {
     window.frames += 1;
     let Some(every) = *EVERY else { return };
     let now = Instant::now();
@@ -238,6 +253,16 @@ fn report(mut window: ResMut<Window>, frame: Res<bevy::diagnostic::FrameCount>) 
                 "sync slow frame: {ms:.1} ms (frame {}); main {main:.1} (cpu {main_cpu:.1}); hand-off {hand:.1} (cpu {hand_cpu:.1}), extract {ext:.1} (cpu {ext_cpu:.1}); render {render:.1} (cpu {render_cpu:.1}); image taken {acquire:.1}, presented {present:.1}; GPU {gpu:.1}",
                 frame.0
             );
+            #[cfg(target_os = "linux")]
+            if let Some(q) = &began.1.0 {
+                if let Some(ns) = q.elapsed {
+                    let runq = ns as f64 / 1e6;
+                    let residual = main - main_cpu - runq;
+                    info!("sync runq: frame {} main runnable {runq:.3} ms, residual {residual:.3} ms", frame.0);
+                } else {
+                    info!("sync runq: frame {} unavailable", frame.0);
+                }
+            }
         }
     }
     window.frame_end = Some(now);
