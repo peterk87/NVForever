@@ -169,6 +169,42 @@ pub fn mark_dirty_trees(
         #[cfg(feature = "trace")]
         use tracing::{info_span, Instrument};
 
+        // Small hierarchies fit in one pass. Avoid worker startup and two
+        // channels per leaf. The query upper bound includes every matching
+        // table row before change filtering, without inspecting any ticks.
+        let pending = changed.iter();
+        if pending.size_hint().1.is_some_and(|rows| rows <= 24_576) {
+            for entity in orphaned.read() {
+                if let Ok(mut tree) = transforms.get_mut(entity) {
+                    tree.set_changed();
+                }
+            }
+            pending.for_each(|mut entity| loop {
+                let idx = entity.index().index() as usize;
+                let word = idx / 64;
+                let bit = 1u64 << (idx % 64);
+                if word >= shared_bitset.len() {
+                    shared_bitset.resize_with(word + 1, Default::default);
+                }
+                let visited = shared_bitset[word].get_mut();
+                if *visited & bit != 0 {
+                    break;
+                }
+                *visited |= bit;
+                if let Ok(mut tree) = transforms.get_mut(entity) {
+                    tree.set_changed();
+                }
+                let Ok(parent) = parents.get(entity) else {
+                    break;
+                };
+                entity = parent.parent();
+            });
+            for word in shared_bitset.iter_mut() {
+                *word.get_mut() = 0;
+            }
+            return;
+        }
+
         ComputeTaskPool::get().scope(|scope| {
             traversal_channels.chunk_size = 1024;
             consumer_channels.chunk_size = 1024;
