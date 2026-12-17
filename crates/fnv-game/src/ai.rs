@@ -846,7 +846,7 @@ impl<'a> Game<'a> {
 
     /// [`Game::package_actors`] as a list in FormID order, each actor once: what the
     /// periodic scan walks ([`Game::tick_packages`]), four times a second.
-    fn package_actor_list(&self) -> Vec<FormId> {
+    pub(crate) fn package_actor_list(&self) -> Vec<FormId> {
         let placed = self.world.placed;
         let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
         let mut out: BTreeSet<FormId> = BTreeSet::new();
@@ -927,19 +927,7 @@ impl<'a> Game<'a> {
             if dead || ai_off || self.toggles.actors_ai_off || !self.present(a) {
                 continue;
             }
-            // An actor walking into a loaded cell for the first time dresses as one loaded
-            // there (`Game::outfit_loaded_actors`). Asked of one dressed already,
-            // `World::outfit` only reads its state, but through `World::get`, which marks
-            // it written: every scan the whole list went to the world's touched references
-            // (redone by the next effects sync, sent by a co-op host) and to its cell
-            // index. Read first in single-player. A host still tells replication which
-            // references were touched, including those entering a guest's area.
-            // Created references still need World's dynamic actor index refreshed:
-            // an earlier package callback can have replaced one actor's base.
-            if a >= FormId::FIRST_DYNAMIC || self.world.tracking() || !self.world.peek(a).is_some_and(|s| s.outfitted) {
-                let _ = self.world.outfit(a);
-            }
-            self.maybe_apply_npc_weapon_mods(a);
+            self.outfit_package_actor(a);
             let stored = self.extra.get(&a).and_then(|e| e.package_due);
             // Seen before and its turn not come: nothing runs for it in this scan, and the
             // turn just read is the one to keep. Preserve the revision change, but
