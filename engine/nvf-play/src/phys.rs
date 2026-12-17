@@ -40,6 +40,7 @@ pub mod cells;
 pub mod deck;
 pub mod deferred;
 pub mod drawn;
+mod ground;
 mod loader;
 pub mod prepare;
 pub mod sinking;
@@ -223,6 +224,8 @@ pub struct PhysState {
     models: Arc<ModelCache>,
     /// Cells being prepared on the loader thread.
     loader: loader::Loader,
+    /// Speculative LAND colliders only. The loader still owns every real request.
+    ground: ground::Ahead,
     /// The arrival a staged place's cells stream around ([`PhysState::stream_ahead`],
     /// seamless doors, #5771); `None` for the current place's state and for the place a
     /// crossing just left until it streams around its new arrival ([`staged_ready`]).
@@ -354,6 +357,7 @@ impl PhysState {
             held: HashMap::new(),
             models: Arc::default(),
             loader: loader::Loader::default(),
+            ground: ground::Ahead::default(),
             staged_at: None,
             ref_gravity_layers: BTreeMap::new(),
             #[cfg(test)]
@@ -1707,7 +1711,7 @@ impl PhysState {
     }
 
     /// The work of preparing `cell`, to run on any thread.
-    fn work(&self, ctx: &LoadCtx, cell: PhysCell) -> loader::Work {
+    fn work(&mut self, ctx: &LoadCtx, cell: PhysCell) -> loader::Work {
         let job = with_poses(self.job(ctx.d, cell), ctx.sim);
         #[cfg(test)]
         if let Some(fake) = self.fake {
@@ -1715,7 +1719,8 @@ impl PhysState {
             return Box::new(move || prepare::guarded_cell(cell, || fake(&job)));
         }
         let src = self.source(ctx);
-        Box::new(move || prepare::guarded_cell(cell, || prepare::cell(&src, &job)))
+        let ground = self.ground.take(cell);
+        Box::new(move || prepare::guarded_cell(cell, || prepare::cell_with_ground(&src, &job, ground)))
     }
 
     /// Load one cell now, on this thread: terrain, then its references' collision by
@@ -2865,6 +2870,7 @@ impl PhysState {
         self.standing.clear();
         self.left.clear();
         self.loader.clear();
+        self.ground = ground::Ahead::default();
         let all: Vec<PhysCell> = self.cells.keys().copied().collect();
         for c in all {
             self.unload(c);
@@ -3590,8 +3596,12 @@ fn stream(
     let feet = phys.player.as_ref().map_or(player.feet, |c| c.feet);
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     // Behind a loading screen a long frame does not show: take more prepared cells.
-    let budget = if loading.is_some_and(|l| l.unseen_frames()) { CELLS_BEHIND_LOADING_SCREEN } else { CELLS_PER_FRAME };
+    let unseen = loading.is_some_and(|l| l.unseen_frames());
+    let budget = if unseen { CELLS_BEHIND_LOADING_SCREEN } else { CELLS_PER_FRAME };
     phys.stream(&ctx, feet, budget);
+    if playing && !unseen {
+        ground::offer(&mut phys, *ctx.d, feet);
+    }
     // The broad phase takes in what was inserted now rather than in the player's first
     // step, so that the frame's streaming cost is measured in one place.
     let t = Instant::now();
