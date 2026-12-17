@@ -921,12 +921,24 @@ impl<'a> Game<'a> {
             self.extra.refresh_index();
         }
         for a in self.package_actor_list() {
-            if !self.present(a) || self.extra.get(&a).is_some_and(|e| e.dead) || self.ai_off(a) {
+            // The same three tests as before, the cheap ones first: a third of the list is
+            // dead on a long game, and `present` walks the enable parents.
+            let (dead, ai_off) = self.extra.get(&a).map_or((false, false), |e| (e.dead, e.ai_off));
+            if dead || ai_off || self.toggles.actors_ai_off || !self.present(a) {
                 continue;
             }
             // An actor walking into a loaded cell for the first time dresses as one loaded
-            // there (`Game::outfit_loaded_actors`).
-            let _ = self.world.outfit(a);
+            // there (`Game::outfit_loaded_actors`). Asked of one dressed already,
+            // `World::outfit` only reads its state, but through `World::get`, which marks
+            // it written: every scan the whole list went to the world's touched references
+            // (redone by the next effects sync, sent by a co-op host) and to its cell
+            // index. Read first in single-player. A host still tells replication which
+            // references were touched, including those entering a guest's area.
+            // Created references still need World's dynamic actor index refreshed:
+            // an earlier package callback can have replaced one actor's base.
+            if a >= FormId::FIRST_DYNAMIC || self.world.tracking() || !self.world.peek(a).is_some_and(|s| s.outfitted) {
+                let _ = self.world.outfit(a);
+            }
             self.maybe_apply_npc_weapon_mods(a);
             let stored = self.extra.get(&a).and_then(|e| e.package_due);
             // Seen before and its turn not come: nothing runs for it in this scan, and the
