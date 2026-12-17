@@ -22,13 +22,25 @@ impl Bvh {
         workspace: &mut BvhWorkspace,
         f: &mut impl FnMut(u32, u32),
     ) {
+        self.traverse_bvtt_single_tree_filtered::<CHANGE_DETECTION>(workspace, |_| true, f)
+    }
+
+    /// Same traversal and pair order, restricted to included leaves. A leaf
+    /// excluded by the pure predicate can skip descent into an entire opposing
+    /// branch. All leaves still participate in refits and ordinary queries.
+    pub fn traverse_bvtt_single_tree_filtered<const CHANGE_DETECTION: bool>(
+        &self,
+        workspace: &mut BvhWorkspace,
+        include: impl Fn(u32) -> bool,
+        f: &mut impl FnMut(u32, u32),
+    ) {
         if self.nodes.is_empty() || self.nodes[0].right.leaf_count() == 0 {
             // Not enough nodes for any overlap.
             return;
         }
 
         workspace.traversal_stack.clear();
-        self.self_intersect_node::<CHANGE_DETECTION>(&mut workspace.traversal_stack, 0, f)
+        self.self_intersect_node::<CHANGE_DETECTION>(&include, &mut workspace.traversal_stack, 0, f)
     }
 
     // Traverses overlaps of a single node with itself.
@@ -38,6 +50,7 @@ impl Bvh {
     // TODO: take change detection into account.
     fn self_intersect_node<const CHANGE_DETECTION: bool>(
         &self,
+        include: &impl Fn(u32) -> bool,
         stack: &mut Vec<u32>,
         id: u32,
         f: &mut impl FnMut(u32, u32),
@@ -55,29 +68,36 @@ impl Bvh {
         let right_is_leaf = node.right.is_leaf();
 
         if (!CHANGE_DETECTION || node.left.is_changed()) && !left_is_leaf {
-            self.self_intersect_node::<CHANGE_DETECTION>(stack, left_child, f);
+            self.self_intersect_node::<CHANGE_DETECTION>(include, stack, left_child, f);
         }
 
         if (!CHANGE_DETECTION || node.right.is_changed()) && !right_is_leaf {
-            self.self_intersect_node::<CHANGE_DETECTION>(stack, right_child, f);
+            self.self_intersect_node::<CHANGE_DETECTION>(include, stack, right_child, f);
         }
 
         if left_right_intersect {
             match (left_is_leaf, right_is_leaf) {
-                (true, true) => f(left_child, right_child),
+                (true, true) => {
+                    if include(left_child) && include(right_child) {
+                        f(left_child, right_child)
+                    }
+                }
                 (true, false) => self.traverse_single_subtree::<CHANGE_DETECTION>(
+                    include,
                     stack,
                     &node.left,
                     right_child,
                     f,
                 ),
                 (false, true) => self.traverse_single_subtree::<CHANGE_DETECTION>(
+                    include,
                     stack,
                     &node.right,
                     left_child,
                     f,
                 ),
                 (false, false) => self.traverse_two_branches::<CHANGE_DETECTION>(
+                    include,
                     stack,
                     left_child,
                     right_child,
@@ -89,6 +109,7 @@ impl Bvh {
 
     fn traverse_two_branches<const CHANGE_DETECTION: bool>(
         &self,
+        include: &impl Fn(u32) -> bool,
         stack: &mut Vec<u32>,
         a: u32,
         b: u32,
@@ -115,17 +136,23 @@ impl Bvh {
             ($check: ident, $child_a: ident, $child_b: ident) => {
                 if $check {
                     match ($child_a.is_leaf(), $child_b.is_leaf()) {
-                        (true, true) => f($child_a.children, $child_b.children),
+                        (true, true) => {
+                            if include($child_a.children) && include($child_b.children) {
+                                f($child_a.children, $child_b.children)
+                            }
+                        }
                         (true, false) => {
-                            self.traverse_single_subtree::<CHANGE_DETECTION>(stack, $child_a, $child_b.children, f)
+                            self.traverse_single_subtree::<CHANGE_DETECTION>(include, stack, $child_a, $child_b.children, f)
                         }
                         (false, true) => self.traverse_single_subtree::<CHANGE_DETECTION>(
+                            include,
                             stack,
                             $child_b,
                             $child_a.children,
                             f,
                         ),
                         (false, false) => self.traverse_two_branches::<CHANGE_DETECTION>(
+                            include,
                             stack,
                             $child_a.children,
                             $child_b.children,
@@ -145,12 +172,16 @@ impl Bvh {
     // Checks overlap between a single node and a subtree.
     fn traverse_single_subtree<const CHANGE_DETECTION: bool>(
         &self,
+        include: &impl Fn(u32) -> bool,
         stack: &mut Vec<u32>,
         node: &BvhNode,
         subtree: u32,
         f: &mut impl FnMut(u32, u32),
     ) {
         debug_assert!(stack.is_empty());
+        if !include(node.children) {
+            return;
+        }
 
         // Since this is traversing against a single node it is more efficient to keep the leaf reference
         // around and traverse the branch using a manual stack. Left branches are traversed by the main
@@ -172,7 +203,9 @@ impl Bvh {
 
             if left_check {
                 if left_is_leaf {
-                    f(node.children, left.children)
+                    if include(left.children) {
+                        f(node.children, left.children)
+                    }
                 } else {
                     curr_id = left.children;
                     found_next = true;
@@ -181,7 +214,9 @@ impl Bvh {
 
             if right_check {
                 if right_is_leaf {
-                    f(node.children, right.children)
+                    if include(right.children) {
+                        f(node.children, right.children)
+                    }
                 } else if !found_next {
                     curr_id = right.children;
                     found_next = true;
@@ -243,7 +278,7 @@ impl Bvh {
         if depth == 0 || node.left.leaf_count() + node.right.leaf_count() <= SEQ_LEAF_THRESHOLD {
             let mut out = Vec::new();
             let mut stack = Vec::new();
-            self.self_intersect_node::<CHANGE_DETECTION>(&mut stack, id, &mut |a, b| {
+            self.self_intersect_node::<CHANGE_DETECTION>(&|_| true, &mut stack, id, &mut |a, b| {
                 out.push((a, b))
             });
             return out;
@@ -283,6 +318,7 @@ impl Bvh {
                                 (true, false) => {
                                     let mut stack = Vec::new();
                                     self.traverse_single_subtree::<CHANGE_DETECTION>(
+                                        &|_| true,
                                         &mut stack,
                                         &node.left,
                                         right_child,
@@ -292,6 +328,7 @@ impl Bvh {
                                 (false, true) => {
                                     let mut stack = Vec::new();
                                     self.traverse_single_subtree::<CHANGE_DETECTION>(
+                                        &|_| true,
                                         &mut stack,
                                         &node.right,
                                         left_child,
@@ -339,7 +376,7 @@ impl Bvh {
         if depth == 0 || leaf_count <= SEQ_LEAF_THRESHOLD {
             let mut out = Vec::new();
             let mut stack = Vec::new();
-            self.traverse_two_branches::<CHANGE_DETECTION>(&mut stack, a, b, &mut |a, b| {
+            self.traverse_two_branches::<CHANGE_DETECTION>(&|_| true, &mut stack, a, b, &mut |a, b| {
                 out.push((a, b))
             });
             return out;
@@ -353,6 +390,7 @@ impl Bvh {
                     (true, false) => {
                         let mut stack = Vec::new();
                         self.traverse_single_subtree::<CHANGE_DETECTION>(
+                            &|_| true,
                             &mut stack,
                             child_a,
                             child_b.children,
@@ -362,6 +400,7 @@ impl Bvh {
                     (false, true) => {
                         let mut stack = Vec::new();
                         self.traverse_single_subtree::<CHANGE_DETECTION>(
+                            &|_| true,
                             &mut stack,
                             child_b,
                             child_a.children,
