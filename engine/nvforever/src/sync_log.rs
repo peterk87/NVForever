@@ -132,6 +132,8 @@ pub(crate) fn begin() -> Option<Span> {
     on().then(Span::now)
 }
 
+mod sky_probe;
+
 pub struct SyncLogPlugin;
 
 #[derive(Resource, Default)]
@@ -160,6 +162,7 @@ impl Plugin for SyncLogPlugin {
         if !on() {
             return;
         }
+        sky_probe::install(app);
         app.init_resource::<MainBegan>()
             .insert_resource(Window { since: Instant::now(), frames: 0, swapchain: bevy::render::view::SWAPCHAIN_WAITS.totals(), frame_end: None, frame_swapchain: bevy::render::view::SWAPCHAIN_WAITS.totals(), slow: 0 })
             .add_systems(First, main_begin.before(bevy::time::TimeSystems))
@@ -231,8 +234,11 @@ fn gpu_done(queue: Res<RenderQueue>) {
 fn report(
     mut window: ResMut<Window>,
     frame: Res<bevy::diagnostic::FrameCount>,
+    stamp: Option<ResMut<sky_probe::Stamp>>,
     #[cfg(target_os = "linux")] began: Res<MainBegan>,
 ) {
+    // FrameCount also changes in Last. Keep exactly the ID reported below.
+    if let Some(mut stamp) = stamp { stamp.0 = frame.0; }
     window.frames += 1;
     let Some(every) = *EVERY else { return };
     let now = Instant::now();
