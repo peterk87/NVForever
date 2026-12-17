@@ -498,7 +498,7 @@ pub struct RefTable {
     /// [design] Each base form's first reference (lowest FormID), built on first use
     /// ([`RefTable::first_of_base`]) and again when the table's size changed.
     first_by_base: std::sync::RwLock<Option<(usize, HashMap<FormId, FormId>)>>,
-    /// A frozen, nonempty table has the two secondary indices below.
+    /// A frozen, nonempty table has the secondary indices below.
     /// PlacedRefs already indexes every FormID by slot. Keep just one copy
     /// of each full record, including its strings and activation lists.
     indexed: bool,
@@ -506,6 +506,9 @@ pub struct RefTable {
     enable_parents: FormMap<EnableParent>,
     /// Actor references (ACHR/ACRE) per cell in by_cell order.
     actors_by_cell: FormMap<Vec<FormId>>,
+    /// Membership only, so scans over unloaded actors need not read a full
+    /// PlacedRef to check its signature. Includes refs absent from by_cell.
+    actor_ids: FormMap<()>,
 }
 
 /// What a load door joins [design, #5771].
@@ -757,9 +760,13 @@ impl RefTable {
     pub fn build_fast_index(&mut self) {
         self.indexed = !self.refs.is_empty();
         self.enable_parents.clear();
+        self.actor_ids.clear();
         for (&id, pr) in &self.refs {
             if let Some(ep) = pr.enable_parent {
                 self.enable_parents.insert(id, ep);
+            }
+            if matches!(&pr.sig, b"ACHR" | b"ACRE") {
+                self.actor_ids.insert(id, ());
             }
         }
         self.actors_by_cell.clear();
@@ -767,7 +774,7 @@ impl RefTable {
             let actors: Vec<FormId> = ids
                 .iter()
                 .copied()
-                .filter(|id| self.refs.get(id).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE")))
+                .filter(|id| self.actor_ids.contains_key(id))
                 .collect();
             if !actors.is_empty() {
                 self.actors_by_cell.insert(cell, actors);
@@ -788,6 +795,17 @@ impl RefTable {
             self.enable_parents.get(&id).copied()
         } else {
             self.refs.get(&id).and_then(|p| p.enable_parent)
+        }
+    }
+
+    /// Whether the placement has the ACHR or ACRE signature. Reads the
+    /// live table until it is frozen by [Self::build_fast_index].
+    #[inline]
+    pub fn is_placed_actor(&self, id: FormId) -> bool {
+        if self.indexed {
+            self.actor_ids.contains_key(&id)
+        } else {
+            self.refs.get(&id).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"))
         }
     }
 
