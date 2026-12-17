@@ -24,7 +24,7 @@ pub enum LevelNews {
 }
 
 /// `NVF_TEMPLATE_CACHE` (local perf round 7, on unless `=0`): [`Game::runtime_template_source`]
-/// answers from a per-thread cache keyed by the session's list-edit generation.
+/// answers from a per-thread cache keyed by session list edits and runtime actor edits.
 fn template_cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NVF_TEMPLATE_CACHE").map_or(true, |v| v.trim() != "0"))
@@ -40,6 +40,7 @@ pub(crate) fn next_actor_lists_gen() -> u64 {
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct TemplateKey {
     gen: u64,
+    overlay_gen: u64,
     base: FormId,
     seed: FormId,
     level: u16,
@@ -118,11 +119,19 @@ impl<'a> Game<'a> {
         if !template_cache_on() {
             return data.template_source_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id));
         }
-        // The answer follows only from the load order's records, the session's list edits
-        // (their generation), the seed and the level: kept per thread (the hostility
-        // rounds read it on the compute pool), so a fight's thousands of reads per frame
+        // Runtime actor definitions and injections can change inside one game.
+        // Keep their revision separate from script list edits. Per-thread caching (the hostility
+        // rounds read it on the compute pool) lets a fight's thousands of reads per frame
         // walk the leveled picks (a seeded ChaCha8 and the lists) once per actor.
-        let key = TemplateKey { gen: self.actor_lists_gen, base, seed, level: at.level, all_levels: at.all_levels, group: from_template as usize };
+        let key = TemplateKey {
+            gen: self.actor_lists_gen,
+            overlay_gen: data.runtime_actor_rev(),
+            base,
+            seed,
+            level: at.level,
+            all_levels: at.all_levels,
+            group: from_template as usize,
+        };
         let hit = TEMPLATE_CACHE.with(|c| c.borrow().get(&key).copied());
         let id = match hit {
             Some(id) => id,

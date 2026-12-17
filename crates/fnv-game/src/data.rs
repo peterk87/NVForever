@@ -1150,6 +1150,8 @@ pub struct GameData {
     forms_by_type_cache: std::sync::RwLock<Option<(usize, FormsByType)>>,
     /// Fast-path guard for Code Mods 0.2 runtime forms/patches/leveled-actor injections.
     has_runtime_overlay: std::sync::atomic::AtomicBool,
+    /// Actor definitions and leveled injections can change without a script list edit.
+    runtime_actor_rev: std::sync::atomic::AtomicU64,
     runtime_overlay: std::sync::RwLock<GameDataRuntimeOverlay>,
     /// The decoded subrecords of the record types JIP's trait getters read
     /// ([`FIELD_SIGS`]; jip-records.md), enums as their numbers, decoded on first use.
@@ -2249,6 +2251,7 @@ impl GameData {
             sigs: HashMap::new(),
             forms_by_type_cache: std::sync::RwLock::new(None),
             has_runtime_overlay: std::sync::atomic::AtomicBool::new(false),
+            runtime_actor_rev: std::sync::atomic::AtomicU64::new(0),
             runtime_overlay: std::sync::RwLock::new(GameDataRuntimeOverlay::default()),
             ini_texts: Vec::new(),
             record_fields,
@@ -2975,6 +2978,10 @@ impl GameData {
         self.runtime_overlay_actor(id).or_else(|| self.actors.get(&id).cloned())
     }
 
+    pub(crate) fn runtime_actor_rev(&self) -> u64 {
+        self.runtime_actor_rev.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Upsert a runtime-defined form's signature, Editor ID, display name, and optional
     /// actor / faction-reaction metadata in `GameData`'s runtime overlay.
     pub fn upsert_runtime_form_meta(
@@ -2994,10 +3001,14 @@ impl GameData {
             if let Some(n) = full_name {
                 ov.full_names.insert(id, n);
             }
+            let actor_changed = actor.is_some();
             if let Some(a) = actor {
                 ov.actors.insert(id, a);
             }
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+            if actor_changed {
+                self.runtime_actor_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -3027,7 +3038,9 @@ impl GameData {
             ov.sigs.remove(&id);
             ov.edid_of.remove(&id);
             ov.full_names.remove(&id);
-            ov.actors.remove(&id);
+            if ov.actors.remove(&id).is_some() {
+                self.runtime_actor_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }
             ov.template_base.remove(&id);
             ov.edids.retain(|_, v| *v != id);
             let active = !ov.sigs.is_empty()
@@ -3046,14 +3059,21 @@ impl GameData {
                 .or_default()
                 .push((token, actor_base, level, count));
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+            self.runtime_actor_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 
     /// Remove an additive leveled-actor injection by its owning handle token.
     pub fn remove_runtime_leveled_actor(&self, token: u64) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
+            let mut changed = false;
             for entries in ov.leveled_actor_injections.values_mut() {
+                let before = entries.len();
                 entries.retain(|(t, _, _, _)| *t != token);
+                changed |= entries.len() != before;
+            }
+            if changed {
+                self.runtime_actor_rev.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
             ov.leveled_actor_injections.retain(|_, v| !v.is_empty());
             let active = !ov.sigs.is_empty()
