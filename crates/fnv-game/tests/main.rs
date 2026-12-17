@@ -10,6 +10,7 @@
 
 mod common;
 mod coop_guest_hostile;
+mod far_fight_sneak;
 mod string_settings;
 #[path = "common/digest.rs"]
 mod digest;

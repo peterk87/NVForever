@@ -1007,11 +1007,32 @@ mod tests {
     const LEVEL_UP_SOUND_ID: FormId = FormId(0x9002);
 
     fn sync_app(start_xp: f64) -> App {
+        sync_app_over(start_xp, &[])
+    }
+
+    /// An NPC base the tests can place a foe from (`World::place` needs its base form).
+    const FOE_BASE: FormId = FormId(0x800);
+
+    /// A plugin holding only [`FOE_BASE`].
+    fn foe_plugin() -> fnv_esm::Plugin {
+        use fnv_esm::raw::{write_subrecords, Subrecord};
+        let record = |sig: &[u8; 4], id: u32, subs: &[Subrecord]| {
+            let body = write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &[0; 4], &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        };
+        let sub = |sig: [u8; 4], data: Vec<u8>| Subrecord { sig, data, extended: false };
+        let header = record(b"TES4", 0, &[sub(*b"HEDR", vec![0; 12])]);
+        let npc = record(b"NPC_", FOE_BASE.0, &[sub(*b"EDID", b"TestFoe\0".to_vec()), sub(*b"DATA", [100i32.to_le_bytes().as_slice(), &[5; 7]].concat())]);
+        let group = [&b"GRUP"[..], &((24 + npc.len()) as u32).to_le_bytes(), b"NPC_", &[0; 12], &npc].concat();
+        fnv_esm::Plugin::parse(&[header, group].concat(), "XpMeterFoe.esm".into()).unwrap()
+    }
+
+    fn sync_app_over(start_xp: f64, plugins: &[fnv_esm::Plugin]) -> App {
         let mut forms = fnv_combat::fx::FxForms::default();
         forms.sounds.insert(XP_SOUND_ID, fnv_combat::fx::Sound { edid: Some("UIPopUpExperienceUp".into()), ..default() });
         forms.sounds.insert(LEVEL_UP_SOUND_ID, fnv_combat::fx::Sound { edid: Some(LEVEL_UP_SOUND.into()), ..default() });
 
-        let mut script = ScriptState::over_no_plugins();
+        let mut script = ScriptState::over_plugins(plugins);
         script.rt.as_mut().unwrap().game.player.xp = start_xp;
         let sim = SimState::new(&fnv_esm::LoadOrder::new(&[]).unwrap(), &fnv_esm::Schema::default(), &fnv_world::WorldIndex::default());
 
@@ -1177,13 +1198,15 @@ mod tests {
 
     #[test]
     fn no_xp_meter_in_combat_defers_level_up_sound_until_combat_ends() {
-        let mut app = sync_app(150.0);
+        let mut app = sync_app_over(150.0, &[foe_plugin()]);
         app.insert_resource(crate::tweaks::TweakSettings { no_xp_meter_in_combat: true, ..default() });
-        // Put a hostile actor in combat with the player so sneak_now reports Danger.
+        // Put a hostile actor in combat with the player so sneak_now reports Danger. It is
+        // placed (enabled, beside the cell-less player), so its fight reaches the player
+        // (#8268: a foe in no loaded space is not [DANGER]).
         {
             let mut script = app.world_mut().resource_mut::<ScriptState>();
             let g = &mut script.rt.as_mut().unwrap().game;
-            let foe = FormId(0x5000);
+            let foe = g.world.place(FOE_BASE, None, [0.0; 3], [0.0; 3], 1).expect("the foe is placed");
             let a = g.awareness.actors.entry(foe).or_default();
             a.state = fnv_game::awareness::State::Combat;
             a.targets.insert(FormId::PLAYER_REF, fnv_game::awareness::Target {
