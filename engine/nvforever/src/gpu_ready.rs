@@ -111,6 +111,14 @@ impl GpuReady {
         self.0.lock().expect("gpu ready").cells.get(&e).is_none_or(|w| !w.ready)
     }
 
+    /// Whether the cap's log line may soon need cell `e`'s part names: only the first
+    /// cells to reach the cap are logged, and only in the last second before it (naming
+    /// allocates a string per part, too dear to do every frame for every held cell).
+    fn names_due(&self, e: Entity) -> bool {
+        let g = self.0.lock().expect("gpu ready");
+        g.capped < 5 && g.cells.get(&e).is_some_and(|w| w.since.elapsed().as_secs_f32() >= HOLD_CAP_SECS - 1.0)
+    }
+
     /// Name cell `e`'s parts (from now, or again keeping when it was first watched).
     fn watch(&self, e: Entity, meshes: Vec<AssetId<Mesh>>, materials: Vec<UntypedAssetId>, names: Vec<(AssetId<Mesh>, String)>) {
         let mut g = self.0.lock().expect("gpu ready");
@@ -120,7 +128,9 @@ impl GpuReady {
                     w.meshes = meshes;
                     w.materials = materials;
                 }
-                w.names = names;
+                if !names.is_empty() {
+                    w.names = names;
+                }
             }
             None => {
                 let ready = meshes.is_empty() && materials.is_empty();
@@ -216,13 +226,15 @@ pub fn watch_cells(
             }
         }
     }
-    ready.retain(|e| live.contains(&e));
+    let keep: bevy::platform::collections::HashSet<Entity> = live.iter().copied().collect();
+    ready.retain(|e| keep.contains(&e));
     for e in live {
         if ready.needs_names(e) {
             fresh.push(e);
         }
     }
     for e in fresh {
+        let named = ready.names_due(e);
         let mut meshes = Vec::new();
         let mut materials = Vec::new();
         let mut labels = Vec::new();
@@ -230,9 +242,11 @@ pub fn watch_cells(
             let Ok((mesh, nif, blend, leaf, bark, grass, ground)) = parts.get(d) else { continue };
             let Some(mesh) = mesh else { continue };
             meshes.push(mesh.id());
+            if named {
             // The entity's name, or its parent's (shapes under a named model root).
             let label = names.get(d).ok().and_then(|(n, p)| n.map(|n| n.to_string()).or_else(|| p.and_then(|p| names.get(p.parent()).ok()).and_then(|(n, _)| n.map(|n| format!("under {n}")))));
             labels.push((mesh.id(), label.unwrap_or_else(|| "unnamed".into())));
+            }
             let m: Option<UntypedAssetId> = nif
                 .map(|m| m.id().untyped())
                 .or_else(|| blend.map(|m| m.id().untyped()))
