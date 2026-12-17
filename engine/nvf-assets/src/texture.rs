@@ -143,6 +143,9 @@ pub struct TextureCache {
     /// Counts changes to `map`, so a copy of it for worker threads is made again only
     /// when it changed ([`Self::snapshot`]).
     generation: u64,
+    /// The list for worker threads as last made, and what changed in `map` since
+    /// ([`Self::snapshot_shared`]).
+    listed: Listed,
     /// Original normal handles seen in successful, fully prepared mesh materials. IDs
     /// only, so the detector doesn't keep the images alive.
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -169,7 +172,30 @@ pub struct TextureCache {
     restores: std::collections::HashSet<(String, TextureUsage)>,
 }
 
+/// What [`TextureCache::snapshot_shared`] keeps between its calls.
+#[derive(Default)]
+struct Listed {
+    snapshot: TextureSnapshot,
+    /// Keys that came into the cache's map since.
+    added: Vec<(String, TextureUsage)>,
+    /// The list must be made whole: an entry went or changed (or none was made yet).
+    stale: bool,
+    made: bool,
+}
+
 impl TextureCache {
+    /// `key` came into `map` (it was not there).
+    fn note_added(&mut self, key: (String, TextureUsage)) {
+        self.listed.added.push(key);
+        self.generation += 1;
+    }
+
+    /// Entries of `map` went, or one of them changed.
+    fn note_changed(&mut self) {
+        self.listed.stale = true;
+        self.generation += 1;
+    }
+
     /// The state shared with the worker threads, for a background task to ask a texture's
     /// alpha of ([`WorkerTextures::solid_texels`]).
     pub fn worker_textures(&self) -> Arc<WorkerTextures> {
@@ -203,6 +229,9 @@ type TextureLoadGates = HashMap<(String, TextureUsage), Weak<Mutex<()>>>;
 #[derive(Default)]
 pub struct WorkerTextures {
     entries: Mutex<HashMap<(String, TextureUsage), WorkerTexture>>,
+    /// The keys of the entries whose image waits for [`TextureCache::take_workers`] (some
+    /// may be taken meanwhile). Locked only while `entries` is.
+    waiting: Mutex<Vec<(String, TextureUsage)>>,
     /// Failed keys remain remembered after their one diagnostic is collected. Worker
     /// snapshots contain successes only, so removing failures would retry them forever.
     failed: Mutex<HashMap<(String, TextureUsage), Option<String>>>,
@@ -262,15 +291,36 @@ fn worker_copies(entries: &HashMap<(String, TextureUsage), WorkerTexture>) -> Ha
 /// strong handle ([`Self::get`]) only while the cache (or a material) still holds the
 /// texture; one let go of since is not in the snapshot any more, and the worker decodes it
 /// again as it would a texture never cached.
-#[derive(Default)]
-pub struct TextureSnapshot(HashMap<(String, TextureUsage), SnapshotTexture>);
+///
+/// [local perf r19] In layers, the newest last and looked in first: a texture that came in
+/// adds a small layer over the shared ones ([`TextureCache::snapshot_shared`]) instead of a
+/// new copy of the whole list, which a cell crossing made in frame after frame.
+#[derive(Default, Clone)]
+pub struct TextureSnapshot(Vec<Arc<SnapshotLayer>>);
+
+type SnapshotLayer = HashMap<(String, TextureUsage), SnapshotTexture>;
+
+/// Layers a snapshot has at most before the small ones are put together, and the textures
+/// those hold at most before the whole list is made again [our choice].
+const SNAPSHOT_LAYERS: usize = 8;
+const SNAPSHOT_NEW_MAX: usize = 1024;
 
 /// One texture of a [`TextureSnapshot`]: its handle's weak side, its format and whether it
 /// lacks a specular alpha.
+#[derive(Clone)]
 struct SnapshotTexture {
     handle: std::sync::Weak<bevy::asset::StrongHandle>,
     format: TextureFormat,
     lacks_alpha: bool,
+}
+
+/// The snapshot's entry of a cached texture: none for a remembered failure, or one whose
+/// image is not in the store.
+fn listed_texture(cached: &Option<CachedTexture>, images: &Assets<Image>) -> Option<SnapshotTexture> {
+    let (h, _, lacks_alpha) = cached.as_ref()?;
+    let Handle::Strong(strong) = h else { return None };
+    let format = images.get(h)?.texture_descriptor.format;
+    Some(SnapshotTexture { handle: Arc::downgrade(strong), format, lacks_alpha: *lacks_alpha })
 }
 
 impl TextureSnapshot {
@@ -281,22 +331,26 @@ impl TextureSnapshot {
     /// The texture under `key` with a strong handle, its format and whether it lacks a
     /// specular alpha, while something still holds it.
     pub fn get(&self, key: &(String, TextureUsage)) -> Option<(Handle<Image>, TextureFormat, bool)> {
-        let t = self.0.get(key)?;
+        let t = self.find(key)?;
         Some((Handle::Strong(t.handle.upgrade()?), t.format, t.lacks_alpha))
+    }
+
+    fn find(&self, key: &(String, TextureUsage)) -> Option<&SnapshotTexture> {
+        self.0.iter().rev().find_map(|layer| layer.get(key))
     }
 
     /// Whether the texture under `key` is in the snapshot and still held.
     pub fn contains_key(&self, key: &(String, TextureUsage)) -> bool {
-        self.0.get(key).is_some_and(|t| t.handle.strong_count() > 0)
+        self.find(key).is_some_and(|t| t.handle.strong_count() > 0)
     }
 
     /// The textures in the snapshot (held or not).
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.0.iter().map(|layer| layer.len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.iter().all(|layer| layer.is_empty())
     }
 }
 
@@ -513,6 +567,7 @@ impl WorkerTextures {
             }
         };
         let mut entries = self.entries.lock().expect("worker textures");
+        self.waiting.lock().expect("worker textures").push(key.clone());
         let w = entries.entry(key).or_insert_with(|| WorkerTexture {
             handle: images.reserve_handle().typed::<Image>(),
             format: decoded.image.texture_descriptor.format,
@@ -1502,7 +1557,9 @@ impl TextureCache {
         if !drop.is_empty() {
             self.prune_residency();
         }
-        self.generation += u64::from(!drop.is_empty());
+        if !drop.is_empty() {
+            self.note_changed();
+        }
         drop.len()
     }
 
@@ -1524,7 +1581,9 @@ impl TextureCache {
         if !drop.is_empty() {
             self.prune_residency();
         }
-        self.generation += u64::from(!drop.is_empty());
+        if !drop.is_empty() {
+            self.note_changed();
+        }
         (drop.len(), drop.iter().map(|(_, b)| b).sum())
     }
     /// Put the images worker threads decoded into the image store and the cache (a texture
@@ -1533,7 +1592,11 @@ impl TextureCache {
     pub fn take_workers(&mut self, images: &mut Assets<Image>, now: f64) -> usize {
         let mut n = 0;
         let mut entries = self.workers.entries.lock().expect("worker textures");
-        for (key, w) in entries.iter_mut() {
+        // [local perf r19] Only the entries whose image came since, not every one kept for
+        // `WORKER_KEEP_SECS` (asked in each frame, and for each actor part prepared).
+        let waiting = std::mem::take(&mut *self.workers.waiting.lock().expect("worker textures"));
+        for key in &waiting {
+            let Some(w) = entries.get_mut(key) else { continue };
             let Some(mut image) = w.image.take() else { continue };
             filtering::publish(&mut image);
             if images.insert(w.handle.id(), image).is_ok() {
@@ -1541,7 +1604,10 @@ impl TextureCache {
                 if let Some(r) = w.residency.as_ref().filter(|_| !self.map.contains_key(key)) {
                     self.residency.insert(key.clone(), r.clone());
                 }
-                self.map.entry(key.clone()).or_insert_with(|| Some((w.handle.clone(), w.format, w.lacks_alpha)));
+                if !self.map.contains_key(key) {
+                    self.map.insert(key.clone(), Some((w.handle.clone(), w.format, w.lacks_alpha)));
+                    self.listed.added.push(key.clone());
+                }
                 n += 1;
             }
             w.stored_at = Some(now);
@@ -1566,17 +1632,34 @@ impl TextureCache {
     /// keeps the copy while it is unchanged and in use). Weak: the copy holds none of them
     /// ([`TextureSnapshot`]); the cache's handles are all strong (made by the image store).
     pub fn snapshot(&self, images: &Assets<Image>) -> TextureSnapshot {
-        TextureSnapshot(
-            self.map
-                .iter()
-                .filter_map(|(k, h)| {
-                    let (h, _, lacks_alpha) = h.as_ref()?;
-                    let Handle::Strong(strong) = h else { return None };
-                    let format = images.get(h)?.texture_descriptor.format;
-                    Some((k.clone(), SnapshotTexture { handle: Arc::downgrade(strong), format, lacks_alpha: *lacks_alpha }))
-                })
-                .collect(),
-        )
+        let layer: SnapshotLayer = self.map.iter().filter_map(|(k, h)| Some((k.clone(), listed_texture(h, images)?))).collect();
+        TextureSnapshot(vec![Arc::new(layer)])
+    }
+
+    /// [`Self::snapshot`], sharing what the last one made here holds: only the textures that
+    /// came in since are listed anew, unless one went or changed.
+    pub fn snapshot_shared(&mut self, images: &Assets<Image>) -> TextureSnapshot {
+        let small: usize = self.listed.snapshot.0.iter().skip(1).map(|l| l.len()).sum();
+        if self.listed.stale || !self.listed.made || small + self.listed.added.len() > SNAPSHOT_NEW_MAX {
+            let snapshot = self.snapshot(images);
+            self.listed = Listed { snapshot, made: true, ..Default::default() };
+        } else if !self.listed.added.is_empty() {
+            let added = std::mem::take(&mut self.listed.added);
+            let mut layer: SnapshotLayer = added.into_iter().filter_map(|k| {
+                let t = listed_texture(self.map.get(&k)?, images)?;
+                Some((k, t))
+            }).collect();
+            let layers = &mut self.listed.snapshot.0;
+            if layers.len() >= SNAPSHOT_LAYERS {
+                for old in layers.drain(1..).rev() {
+                    for (k, t) in old.iter() {
+                        layer.entry(k.clone()).or_insert_with(|| t.clone());
+                    }
+                }
+            }
+            layers.push(Arc::new(layer));
+        }
+        self.listed.snapshot.clone()
     }
 
     /// Changes to the cache so far ([`Self::snapshot`]).
@@ -1717,6 +1800,7 @@ impl TextureCache {
             *usage != TextureUsage::TerrainNormalBc1
                 || !v.as_ref().is_some_and(|(h, _, _)| rebound.contains_key(&h.id()))
         });
+        self.listed.stale = true;
         self.prune_residency();
     }
 
@@ -1846,8 +1930,8 @@ impl TextureCache {
                 }
                 let h = (w.handle.clone(), w.format, w.lacks_alpha);
                 drop(entries);
-                self.map.insert(key, Some(h.clone()));
-                self.generation += 1;
+                self.map.insert(key.clone(), Some(h.clone()));
+                self.note_added(key);
                 return Some((h.0, ALPHA_HEIGHT_DEPTH));
             }
             drop(entries);
@@ -1877,8 +1961,8 @@ impl TextureCache {
                 None
             }
         };
-        self.map.insert(key, found.clone());
-        self.generation += 1;
+        self.map.insert(key.clone(), found.clone());
+        self.note_added(key);
         found.map(|(h, _, _)| (h, ALPHA_HEIGHT_DEPTH))
     }
 
@@ -1925,8 +2009,8 @@ impl TextureCache {
                 if let Some(r) = residency {
                     self.residency.insert((path.clone(), usage), r);
                 }
-                self.map.insert((path, usage), Some(h.clone()));
-                self.generation += 1;
+                self.map.insert((path.clone(), usage), Some(h.clone()));
+                self.note_added((path, usage));
                 return Some(h);
             }
             drop(entries);
@@ -1984,8 +2068,14 @@ impl TextureCache {
                 None
             }
         };
-        (if clamp { &mut self.clamped } else { &mut self.map }).insert((path, usage), handle.clone());
-        self.generation += 1;
+        if clamp {
+            // Not in the workers' list, as before.
+            self.clamped.insert((path, usage), handle.clone());
+            self.generation += 1;
+        } else {
+            self.map.insert((path.clone(), usage), handle.clone());
+            self.note_added((path, usage));
+        }
         handle
     }
 }
@@ -2214,7 +2304,7 @@ impl TextureCache {
         }
         // The workers' copy of the cache names each image's format, which a level off the
         // block grid changes (decoded on the CPU).
-        self.generation += 1;
+        self.note_changed();
         Ok((before, after))
     }
 
@@ -2678,6 +2768,42 @@ mod tests {
         assert!(images.get(&handles[0].0).is_some());
         assert_eq!(cache.snapshot(&images).get(&key), Some(handles[0].clone()));
         assert_eq!(cache.take_workers(&mut images, 2.0), 0);
+    }
+
+    #[test]
+    fn the_shared_snapshot_lists_what_a_whole_one_does() {
+        use super::TextureUsage::{Color, Normal};
+        let mut cache = super::TextureCache::default();
+        let mut images = bevy::prelude::Assets::<bevy::prelude::Image>::default();
+        let provider = images.get_handle_provider();
+        let mut keys = Vec::new();
+        let mut made = Vec::new();
+        for i in 0..40u32 {
+            for usage in [Color, Normal] {
+                let key = (format!("textures\\t{i}.dds"), usage);
+                made.push(cache.workers.load_once(key.clone(), &provider, |_| Ok(owned_worker_image(true))));
+                keys.push(key);
+            }
+            assert_eq!(cache.take_workers(&mut images, f64::from(i)), 2);
+            assert_eq!(cache.take_workers(&mut images, f64::from(i)), 0, "each image goes in once");
+            if i % 7 == 3 {
+                // One goes: the list is made whole, without it.
+                let gone = keys.swap_remove(i as usize / 2);
+                cache.map.remove(&gone);
+                cache.note_changed();
+            }
+            if i % 3 == 0 {
+                continue; // Several rounds may come in between two lists.
+            }
+            let (whole, shared) = (cache.snapshot(&images), cache.snapshot_shared(&images));
+            assert_eq!((whole.len(), shared.len()), (keys.len(), keys.len()));
+            assert!(shared.0.len() <= super::SNAPSHOT_LAYERS + 1);
+            for k in &keys {
+                assert!(whole.get(k).is_some());
+                assert_eq!(whole.get(k), shared.get(k));
+            }
+        }
+        drop(made);
     }
 
     #[test]

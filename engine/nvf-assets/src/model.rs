@@ -2107,7 +2107,7 @@ impl ModelCtx<'_> {
         if let Some(s) = self.cache.snapshot.as_ref().filter(|(g, _)| *g == generation).and_then(|(_, w)| w.upgrade()) {
             return s;
         }
-        let s = Arc::new(self.textures.snapshot(&self.images));
+        let s = Arc::new(self.textures.snapshot_shared(&self.images));
         self.cache.snapshot = Some((generation, Arc::downgrade(&s)));
         s
     }
