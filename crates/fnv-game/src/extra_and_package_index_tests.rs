@@ -338,3 +338,46 @@ fn the_periodic_scan_is_the_same_with_and_without_the_package_index() {
     }
     assert!(!cached.iter().any(|l| l.contains(&format!("{THING}>"))), "a thing that is no actor never chooses");
 }
+
+#[test]
+fn outfit_skips_dressed_placed_actors_but_keeps_dynamic_and_host_touches() {
+    let (data, forms, refs) = placed_actors_game();
+    let cfg = GameConfig { package_interval: Some(10.0), ..Default::default() };
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    g.loaded_cells.insert(SCAN_CELL_A);
+    let created = g.create_at(SCAN_NPC, Some(SCAN_CELL_A), [0.0; 3], [0.0; 3]).unwrap();
+    let actors = [A1, A2, created];
+    for a in actors {
+        g.world.get(a).unwrap().outfitted = true;
+        g.extra.entry(a).or_default().package_due = Some(5.0);
+    }
+    assert_eq!(g.package_actors(), BTreeSet::from(actors));
+
+    // A single-player scan must still reclassify a created reference whose base
+    // may have changed since its last mutable access.
+    assert!(!g.world.tracking());
+    let _ = g.world.take_touched_refs();
+    let before = g.extra.rev();
+    g.time = 1.0;
+    g.tick_packages();
+    assert_eq!(g.world.take_touched_refs(), BTreeSet::from([created]));
+    assert_ne!(g.extra.rev(), before);
+    assert_eq!(actors.map(|a| g.extra[&a].package_due), [Some(5.0); 3]);
+
+    // A co-op host keeps the complete stream of touched references.
+    g.world.set_tracking(true);
+    let _ = g.world.take_touched();
+    g.package_scan_due = 0.0;
+    g.tick_packages();
+    assert_eq!(g.world.take_touched(), BTreeSet::from(actors));
+    g.world.set_tracking(false);
+
+    // The newly arrived actor is still dressed, a dead one is still left out.
+    g.world.get(A1).unwrap().outfitted = false;
+    g.world.get(A2).unwrap().outfitted = false;
+    g.extra.entry(A2).or_default().dead = true;
+    let _ = g.world.take_touched_refs();
+    g.package_scan_due = 0.0;
+    g.tick_packages();
+    assert_eq!(g.world.take_touched_refs(), BTreeSet::from([A1, created]));
+}
