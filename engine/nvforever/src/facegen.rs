@@ -369,9 +369,31 @@ fn offset_planes(egt: &Egt, fgts: &[f64]) -> [Vec<f32>; 3] {
         .filter(|(_, w)| *w != 0.0)
         .collect();
     let plane_of = |c: usize, plane: &mut Vec<f32>| {
-        for &(m, w) in &weights {
-            if let Some(channel) = egt.modes[m].1.get(c) {
-                for (o, &v) in plane.iter_mut().zip(channel) {
+        // Keep an output value in a register for four modes, in the same order
+        // as Egt::offset. A 256 x 256 plane is 256 KiB and usually has 50 modes.
+        let n = plane.len();
+        for group in weights.chunks(4) {
+            if let &[(m0, w0), (m1, w1), (m2, w2), (m3, w3)] = group {
+                if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                    egt.modes[m0].1[c].get(..n),
+                    egt.modes[m1].1[c].get(..n),
+                    egt.modes[m2].1[c].get(..n),
+                    egt.modes[m3].1[c].get(..n),
+                ) {
+                    for i in 0..n {
+                        let mut sum = plane[i];
+                        sum += w0 * f32::from(p0[i]);
+                        sum += w1 * f32::from(p1[i]);
+                        sum += w2 * f32::from(p2[i]);
+                        sum += w3 * f32::from(p3[i]);
+                        plane[i] = sum;
+                    }
+                    continue;
+                }
+            }
+            // Leftover modes, or a short channel in a hand-built Egt.
+            for &(m, w) in group {
+                for (o, &v) in plane.iter_mut().zip(&egt.modes[m].1[c]) {
                     *o += w * f32::from(v);
                 }
             }
@@ -577,6 +599,32 @@ mod tests {
         for (i, o) in egt.offset(&fgts, &[]).iter().enumerate() {
             for k in 0..3 {
                 assert!((planes[k][i] - o[k]).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn offset_planes_keep_the_sum_order_across_groups_and_a_tail() {
+        for (rows, columns) in [(13, 7), (128, 128)] {
+            let n = rows * columns;
+            let modes = (0..13)
+                .map(|m| {
+                    let image = std::array::from_fn(|c| {
+                        let len = if m == 5 && c == 1 { n - 3 } else { n };
+                        (0..len).map(|i| ((i * 7 + m * 13 + c * 17) % 256) as i8).collect()
+                    });
+                    (0.17 * (m as f32 + 1.0), image)
+                })
+                .collect();
+            let egt = Egt { rows, columns, symmetric: 12, asymmetric: 1, basis_version: 0, modes };
+            let fgts = [0.1, -3.2, 0.0, -0.076, 1.2, 7.6, -1.9, 0.009, 0.75, 0.03, 0.0, -2.3];
+            for used in [0, 3, 5, 7, 12] {
+                let planes = offset_planes(&egt, &fgts[..used]);
+                for (i, texel) in egt.offset(&fgts[..used], &[]).iter().enumerate() {
+                    for k in 0..3 {
+                        assert_eq!(planes[k][i].to_bits(), texel[k].to_bits());
+                    }
+                }
             }
         }
     }
