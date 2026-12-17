@@ -1658,8 +1658,9 @@ pub(crate) struct ExtraIndex {
     pub(crate) teammates: BTreeSet<FormId>,
     pub(crate) marked_for_delete: BTreeSet<FormId>,
     pub(crate) burning: BTreeSet<FormId>,
-    /// The references with a current package (`RefExtra::current_package`).
-    pub(crate) packaged: BTreeSet<FormId>,
+    /// References with a current package, and whether their NPC weapon mod
+    /// roll is done. Both are derived from the same RefExtra on every refresh.
+    pub(crate) packaged: BTreeMap<FormId, bool>,
 }
 
 /// Runtime reference state. The map can be read directly, but every mutable
@@ -1771,7 +1772,7 @@ impl ExtraState {
     /// every write so far: built, and nothing written since the last
     /// [`ExtraState::refresh_index`]. `None` otherwise; the caller then reads the map
     /// itself, as a `&self` query cannot bring the index up to date.
-    pub(crate) fn packaged_refs(&self) -> Option<&BTreeSet<FormId>> {
+    pub(crate) fn packaged_refs(&self) -> Option<&BTreeMap<FormId, bool>> {
         (self.index.initialized && self.dirty.is_empty()).then_some(&self.index.packaged)
     }
 
@@ -1808,7 +1809,11 @@ impl ExtraIndex {
         set(&mut self.teammates, r, r != FormId::PLAYER_REF && e.is_some_and(|e| e.teammate));
         set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
         set(&mut self.burning, r, e.is_some_and(|e| e.burning.is_some()));
-        set(&mut self.packaged, r, e.is_some_and(|e| e.current_package.is_some()));
+        if let Some(e) = e.filter(|e| e.current_package.is_some()) {
+            self.packaged.insert(r, e.npc_weapon_mods_rolled);
+        } else if !self.packaged.is_empty() {
+            self.packaged.remove(&r);
+        }
     }
 }
 
@@ -9482,9 +9487,27 @@ impl<'a> Game<'a> {
         if self.use_script_cache() && self.extra.index.initialized {
             self.extra.refresh_index();
         }
-        for a in self.package_actor_list() {
+        // Outfit and weapon rolls affect only that actor. No package scripts
+        // run during this pass, so omit known no-ops from the running packages
+        // before probing their placements. Still visit every loaded candidate.
+        for a in self.package_actor_list_if(|r, rolled| self.needs_package_outfit(r, rolled)) {
             self.outfit_package_actor(a);
         }
+    }
+
+    /// Rule out both an outfit write and a weapon-mod roll. Read the live
+    /// base, even for a placement. Dynamic refs and hosts need the touch.
+    pub(crate) fn needs_package_outfit(&self, a: FormId, rolled: bool) -> bool {
+        if a >= FormId::FIRST_DYNAMIC || self.world.tracking() {
+            return true;
+        }
+        let Some(s) = self.world.peek(a).filter(|s| s.outfitted) else { return true };
+        if !self.tweaks.npc_weapon_mods || rolled {
+            return false;
+        }
+        // base_of first checks temporary items. Leave those, unresolved bases
+        // and leveled lists to the full resolver. A direct non-NPC never rolls.
+        self.temp_item(a).is_some() || self.data.actors.get(&s.base).is_none_or(|d| d.sig == *b"NPC_")
     }
 
     /// Used at cell load and at each actor's package scan. On an already dressed
