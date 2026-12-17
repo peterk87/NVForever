@@ -973,7 +973,7 @@ impl MaterialExtension for TerrainLayers {
                 if key.bind_group_data.precomputed_ref {
                     fragment.shader_defs.push("TERRAIN_PRECOMPUTED_REF".into());
                 }
-                if key.bind_group_data.anti_tiling && !key.bind_group_data.surface_bake && terrain_fast_shader_enabled() {
+                if key.bind_group_data.anti_tiling && !key.bind_group_data.surface_bake && !key.bind_group_data.parallax && terrain_fast_shader_enabled() {
                     fragment.shader_defs.push("TERRAIN_FAST_SHADER".into());
                 }
                 if nvf_assets::authored::physical_pbr() {
