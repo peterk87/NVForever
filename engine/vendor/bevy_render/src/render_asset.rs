@@ -3,7 +3,7 @@ use crate::{
     RenderStartup, RenderSystems, Res,
 };
 use bevy_app::{App, Plugin, SubApp};
-use bevy_asset::{Asset, AssetEvent, AssetId, Assets, RenderAssetUsages};
+use bevy_asset::{Asset, AssetEvent, AssetId, Assets, RenderAssetUsages, UntypedAssetId};
 use bevy_ecs::{
     prelude::{Commands, IntoScheduleConfigs, Local, MessageReader, ResMut, Resource},
     schedule::{ScheduleConfigs, SystemSet},
@@ -373,6 +373,57 @@ pub(crate) fn extract_render_asset<A: RenderAsset>(
     );
 }
 
+/// NVForever: assets that replace something already drawn (a face's own mesh, swapped
+/// in for the head it shapes) are prepared the frame they are extracted, outside the
+/// per-frame upload budget, so the thing they replace never goes missing while a
+/// streaming backlog drains. Marked by the main world with [`nvf_prepare_at_once`].
+static NVF_AT_ONCE: std::sync::Mutex<Option<std::collections::HashSet<UntypedAssetId>>> = std::sync::Mutex::new(None);
+static NVF_AT_ONCE_ANY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// NVForever: an update of an asset already on the GPU at most this big is prepared at
+/// once, outside the budget: Bevy drops the old GPU copy when the new one is extracted,
+/// so a deferred update leaves the asset undrawn (a blinking face vanishing for seconds
+/// behind a post-load upload backlog). `NVF_UPDATE_AT_ONCE_BYTES` overrides, 0 = off.
+fn nvf_update_at_once_bytes() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        std::env::var("NVF_UPDATE_AT_ONCE_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(1024 * 1024)
+    })
+}
+
+/// NVForever: prepare (and, for a mesh, allocate) this asset the frame it is extracted,
+/// outside the upload budgets.
+pub fn nvf_prepare_at_once(id: impl Into<UntypedAssetId>) {
+    let mut set = NVF_AT_ONCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.get_or_insert_with(Default::default).insert(id.into());
+    NVF_AT_ONCE_ANY.store(true, Ordering::Release);
+}
+
+/// NVForever: whether [`nvf_prepare_at_once`] marked the asset (still waiting to prepare).
+pub fn nvf_is_at_once(id: impl Into<UntypedAssetId>) -> bool {
+    if !NVF_AT_ONCE_ANY.load(Ordering::Acquire) {
+        return false;
+    }
+    let set = NVF_AT_ONCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    set.as_ref().is_some_and(|s| s.contains(&id.into()))
+}
+
+fn nvf_at_once_done(id: UntypedAssetId) {
+    if !NVF_AT_ONCE_ANY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut set = NVF_AT_ONCE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(s) = set.as_mut() {
+        s.remove(&id);
+        if s.is_empty() {
+            NVF_AT_ONCE_ANY.store(false, Ordering::Release);
+        }
+    }
+}
+
 // TODO: consider storing inside system?
 /// All assets that should be prepared next frame.
 #[derive(Resource)]
@@ -441,6 +492,7 @@ pub fn prepare_assets<A: RenderAsset>(
     }
 
     for removed in extracted_assets.removed.drain() {
+        nvf_at_once_done(removed.untyped());
         render_assets.remove(removed);
         A::unload_asset(removed, &mut param);
     }
@@ -450,9 +502,13 @@ pub fn prepare_assets<A: RenderAsset>(
         // any users will not see the old asset after a new asset is extracted,
         // even if the new asset is not yet ready or we are out of bytes to write.
         let previous_asset = render_assets.remove(id);
+        // NVForever: small updates of drawn assets and marked replacements skip the budget.
+        let size = A::byte_len(&extracted_asset);
+        let at_once = nvf_is_at_once(id.untyped())
+            || (previous_asset.is_some() && size.is_some_and(|s| s <= nvf_update_at_once_bytes()));
 
-        let write_bytes = if let Some(size) = A::byte_len(&extracted_asset) {
-            if bpf.exhausted() {
+        let write_bytes = if let Some(size) = size {
+            if bpf.exhausted() && !at_once {
                 prepare_next_frame.assets.push((id, extracted_asset));
                 continue;
             }
@@ -464,6 +520,9 @@ pub fn prepare_assets<A: RenderAsset>(
         match A::prepare_asset(extracted_asset, id, &mut param, previous_asset.as_ref()) {
             Ok(prepared_asset) => {
                 render_assets.insert(id, prepared_asset);
+                if at_once {
+                    nvf_at_once_done(id.untyped());
+                }
                 bpf.write_bytes(write_bytes);
                 wrote_asset_count += 1;
             }
