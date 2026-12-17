@@ -111,6 +111,37 @@ impl Placed {
     }
 }
 
+/// The squares the loaded exterior cells span, to leave out the created references far from
+/// them by their position alone; nothing is left out while an interior is loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Near {
+    interior: bool,
+    min: (i32, i32),
+    max: (i32, i32),
+}
+
+impl Near {
+    fn of(loaded: impl Iterator<Item = RenderCell>) -> Near {
+        let mut n = Near { interior: false, min: (i32::MAX, i32::MAX), max: (i32::MIN, i32::MIN) };
+        for c in loaded {
+            match c {
+                RenderCell::Interior(_) => n.interior = true,
+                RenderCell::Exterior { x, y, .. } => {
+                    n.min = (n.min.0.min(x), n.min.1.min(y));
+                    n.max = (n.max.0.max(x), n.max.1.max(y));
+                }
+            }
+        }
+        n
+    }
+
+    /// Whether a reference at `pos` can belong to a loaded cell ([`render_cell`]).
+    fn may_hold(&self, pos: [f32; 3]) -> bool {
+        let (x, y) = cell_of(pos[0], pos[1]);
+        self.interior || (self.min.0..=self.max.0).contains(&x) && (self.min.1..=self.max.1).contains(&y)
+    }
+}
+
 /// What to change so that the drawn created references match the simulation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
@@ -387,13 +418,19 @@ fn sync_drawn(
     // Created actors (PlaceAtMe of an actor base) are actors, drawn and moved by the
     // engine's residents (nvforever `residents.rs`), not dropped items.
     let forms = sim.world.forms;
-    let wanted = Placed::wanted(d.index, sim.world.non_actor_created().filter(|(_, s)| !fnv_game::ai::is_actor_base(forms, s.base)));
+    // [local perf r19] Only those that can stand in a loaded cell: `plan` spawns and moves
+    // nothing elsewhere, and what is drawn elsewhere goes whether it is listed or not. The
+    // test by position comes first; a save holds thousands of created references.
+    let near = Near::of(loaded.keys().copied());
+    let is_item = |s: &RefState| !fnv_game::ai::is_actor_base(forms, s.base);
+    let wanted = Placed::wanted(d.index, sim.world.non_actor_created().filter(|(_, s)| near.may_hold(s.pos) && is_item(s)));
     let was: BTreeMap<u32, Placed> = drawn.0.iter().map(|(&id, r)| (id, r.at)).collect();
     let p = plan(&wanted, &was, |c| loaded.contains_key(&c));
     for id in &p.despawn {
         if let Some(DrawnRef { root, at, .. }) = drawn.0.remove(id) {
             commands.entity(root).try_despawn();
-            let why = if wanted.contains_key(id) { "left its cell" } else { "taken" };
+            let there = sim.world.peek(FormId(*id)).is_some_and(|s| present(s) && is_item(s) && render_cell(d.index, s).is_some());
+            let why = if there { "left its cell" } else { "taken" };
             info!("dropped reference 0x{id:08X} no longer drawn ({why}; was in {:?})", at.cell);
         }
     }
