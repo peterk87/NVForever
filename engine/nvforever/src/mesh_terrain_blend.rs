@@ -1577,7 +1577,9 @@ fn full_pass(
         o.census.admit(source);
         let stamp = if fast_pass { cached_stamp } else { Some(SourceStamp::of(source)) };
         let handle = match stamp.and_then(|s| variants.materials.get(&id).filter(|(_, made)| *made == s)) {
-            Some((handle, _)) => Some(handle.clone()),
+            // The candidate already holds a strong handle. Borrow it until a
+            // swap or a new enabled slot actually needs its own strong handle.
+            Some((handle, _)) => Some(handle),
             // [design] #2956: every new clone is prepared by the renderer in the frame
             // after; a publication replaces the clone of every blended source at once (a
             // thousand or more around Primm: 50-120 ms frames at each cell crossing).
@@ -1598,10 +1600,10 @@ fn full_pass(
                 // away, even if the cache has published a replacement meanwhile.
                 let publication = if variants.verify.on { Arc::new(surface.clone()) } else { Arc::clone(shared) };
                 variants.publications.insert(handle.id(), publication);
-                variants.materials.insert(id, (handle.clone(), stamp.unwrap_or_else(|| SourceStamp::of(source))));
+                variants.materials.insert(id, (handle, stamp.unwrap_or_else(|| SourceStamp::of(source))));
                 variants.id_rev = variants.id_rev.wrapping_add(1);
                 o.created += 1;
-                Some(handle)
+                Some(&variants.materials[&id].0)
             }
         };
         // Keep the old enabled handle until the render world acknowledges a prepared,
@@ -1624,7 +1626,7 @@ fn full_pass(
             }
             continue;
         };
-        if shape.enabled.as_ref() != Some(&handle) || drawn.is_some() {
+        if shape.enabled.as_ref() != Some(handle) || drawn.is_some() {
             if swapped >= swap_budget {
                 o.pending = true;
                 // Keep a republished ordinary material from competing beside an already
@@ -1651,37 +1653,40 @@ fn full_pass(
                 _ => {}
             }
         }
-        if shape.enabled.as_ref() != Some(&handle) {
-            shape.enabled = Some(handle);
+        if shape.enabled.as_ref() != Some(handle) {
+            shape.enabled = Some(handle.clone());
             o.edits += 1;
         }
-        if fast_pass {
-            if let Some(enabled) = &shape.enabled {
-                variants.scratch_live.insert(enabled.id());
-            }
-        }
+        // This enabled clone is the current candidate. Its source is in
+        // scratch_sources, so retaining materials below also retains the clone.
     }
     if fast_pass {
         let before = variants.materials.len();
         let sources = &variants.scratch_sources;
-        variants.materials.retain(|id, _| sources.contains(id));
+        let live = &mut variants.scratch_live;
+        variants.materials.retain(|id, (handle, _)| {
+            if !sources.contains(id) { return false; }
+            live.insert(handle.id());
+            true
+        });
         let evicted = before - variants.materials.len();
         if evicted > 0 {
             variants.id_rev = variants.id_rev.wrapping_add(1);
         }
         o.evicted += evicted;
-        variants.scratch_live.extend(variants.materials.values().map(|(h, _)| h.id()));
         let before = variants.publications.len();
-        let live = &variants.scratch_live;
-        variants.publications.retain(|id, _| live.contains(id));
+        let kept = &mut variants.scratch_kept;
+        kept.clear();
+        variants.publications.retain(|id, p| {
+            if !live.contains(id) { return false; }
+            kept.insert(publication_key(p));
+            true
+        });
         let dropped = before - variants.publications.len();
         if dropped > 0 {
             variants.id_rev = variants.id_rev.wrapping_add(1);
         }
         o.dropped += dropped;
-        variants.scratch_kept.clear();
-        variants.scratch_kept.extend(variants.publications.values().map(|p| publication_key(p)));
-        let kept = &variants.scratch_kept;
         variants.surfaces.retain(|key, _| kept.contains(key));
     } else {
         let sources: HashSet<_> = tracked_shapes.iter().filter_map(|(_, s, _, _, _, _)| s.map(|s| s.original.id())).collect();
