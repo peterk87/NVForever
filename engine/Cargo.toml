@@ -101,6 +101,7 @@ bevy_post_process = { path = "vendor/bevy_post_process" }
 bevy_render = { path = "vendor/bevy_render" }
 bevy_shader = { path = "vendor/bevy_shader" }
 bevy_transform = { path = "vendor/bevy_transform" }
+bevy_ui_render = { path = "vendor/bevy_ui_render" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
 wgpu-core = { path = "vendor/wgpu-core" }
 naga = { path = "vendor/naga" }
