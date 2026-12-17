@@ -699,3 +699,118 @@ fn unloaded_created_actors_running_a_package_stay_in_the_periodic_choice() {
     g.world.set_deleted(running, true).unwrap();
     assert!(!g.package_actors().contains(&running), "a deleted created actor");
 }
+
+#[test]
+fn package_door_list_keeps_live_locks_and_the_actors_current_cell() {
+    use crate::package::{flags::*, PackageDef};
+    let (mut data, forms, mut refs) = placed_actors_game();
+    // Classification uses the placement's base and GameData's signature, even
+    // if FormStore and live state say something else.
+    data.sigs.insert(SCAN_ACTI, *b"DOOR");
+    let unlock = FormId(0x8003);
+    data.package_defs.insert(SCAN_PACKAGE, PackageDef { flags: LOCK_DOORS_AT_LOCATION, ..Default::default() });
+    data.package_defs.insert(unlock, PackageDef { flags: UNLOCK_DOORS_AT_LOCATION, ..Default::default() });
+    refs.build_fast_index();
+    let run = |g: &mut Game, p| g.package_doors(A1, p, LOCK_DOORS_AT_LOCATION, UNLOCK_DOORS_AT_LOCATION);
+    for cached in [false, true] {
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        g.script_cache_enabled = Some(cached);
+        assert_eq!(run(&mut g, unlock), 0); // No locks yet.
+        assert!(g.world.peek(THING).is_none());
+        g.world.lock(THING, Some(75)).unwrap();
+        g.world.lock(A2, Some(25)).unwrap();
+        g.world.get(A2).unwrap().base = SCAN_ACTI;
+        g.world.get(THING).unwrap().base = SCAN_NPC;
+        g.world.get(THING).unwrap().cell = Some(SCAN_CELL_B);
+        // The authored cell, rather than the live door's cell, defines the list.
+        assert_eq!(run(&mut g, unlock), 1);
+        assert!(!g.world.lock_of(THING).unwrap().locked);
+        assert!(g.world.lock_of(A2).unwrap().locked);
+        assert_eq!(run(&mut g, unlock), 0);
+        g.world.get(A1).unwrap().cell = Some(SCAN_CELL_B);
+        assert_eq!(run(&mut g, SCAN_PACKAGE), 0);
+        g.world.get(A1).unwrap().cell = Some(SCAN_CELL_A);
+        assert_eq!(run(&mut g, SCAN_PACKAGE), 1);
+        let lock = g.world.lock_of(THING).unwrap();
+        assert_eq!((lock.level, lock.locked), (75, true));
+        assert_eq!(g.package_door_notes, vec![(A1, unlock, false, 1), (A1, SCAN_PACKAGE, true, 1)]);
+    }
+}
+
+#[test]
+fn package_door_list_rechecks_both_immutable_sources_on_replacement() {
+    use crate::package::flags::*;
+    let (mut data, forms, refs) = placed_actors_game();
+    let (mut other_data, _, mut other_refs) = placed_actors_game();
+    data.sigs.insert(SCAN_ACTI, *b"DOOR");
+    data.package_defs.get_mut(&SCAN_PACKAGE).unwrap().flags = UNLOCK_DOORS_AT_LOCATION;
+    other_data.package_defs.get_mut(&SCAN_PACKAGE).unwrap().flags = UNLOCK_DOORS_AT_LOCATION;
+    other_refs.by_cell.get_mut(&SCAN_CELL_A).unwrap().retain(|r| *r != THING);
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.script_cache_enabled = Some(true);
+    let run = |g: &mut Game| g.package_doors(A1, SCAN_PACKAGE, LOCK_DOORS_AT_LOCATION, UNLOCK_DOORS_AT_LOCATION);
+    g.world.lock(THING, None).unwrap();
+    assert_eq!(run(&mut g), 1);
+    g.world.lock(THING, None).unwrap();
+    g.data = &other_data;
+    assert_eq!(run(&mut g), 0);
+    g.data = &data;
+    assert_eq!(run(&mut g), 1);
+    g.world.lock(THING, None).unwrap();
+    g.world.placed = &other_refs;
+    assert_eq!(run(&mut g), 0);
+    g.world.placed = &refs;
+    assert_eq!(run(&mut g), 1);
+    assert_eq!(g.package_door_notes, vec![(A1, SCAN_PACKAGE, false, 1); 3]);
+}
+
+#[test]
+fn package_door_list_resolves_the_partner_again_on_each_pass() {
+    use crate::package::flags::*;
+    let (mut data, mut forms, mut refs) = placed_actors_game();
+    data.sigs.insert(SCAN_ACTI, *b"DOOR");
+    forms.sigs.insert(SCAN_ACTI, *b"DOOR");
+    data.package_defs.get_mut(&SCAN_PACKAGE).unwrap().flags = UNLOCK_DOORS_AT_LOCATION;
+    refs.refs.get_mut(&THING).unwrap().teleport = Some(fnv_sim::refs::Teleport {
+        door: B1, pos: [0.0; 3], rot: [0.0; 3], no_alarm: false,
+    });
+    refs.build_fast_index();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.script_cache_enabled = Some(true);
+    let run = |g: &mut Game| g.package_doors(A1, SCAN_PACKAGE, LOCK_DOORS_AT_LOCATION, UNLOCK_DOORS_AT_LOCATION);
+    assert_eq!(run(&mut g), 0);
+    g.world.lock(B1, Some(75)).unwrap();
+    assert_eq!(run(&mut g), 1);
+    assert!(!g.world.lock_of(B1).unwrap().locked);
+    g.world.lock(B1, None).unwrap();
+    g.world.lock(THING, Some(25)).unwrap();
+    assert_eq!(run(&mut g), 1);
+    assert!(g.world.lock_of(B1).unwrap().locked);
+    let own = g.world.lock_of(THING).unwrap();
+    assert_eq!((own.level, own.locked), (25, false));
+}
+
+#[test]
+fn package_door_list_respects_location_on_a_repeat_visit() {
+    use crate::ai::AiPhase;
+    use crate::package::{flags::UNLOCK_DOORS_AT_LOCATION, PackageDef};
+
+    let (mut data, forms, mut refs) = placed_actors_game();
+    data.sigs.insert(SCAN_ACTI, *b"DOOR");
+    data.package_defs.insert(SCAN_PACKAGE, PackageDef { flags: UNLOCK_DOORS_AT_LOCATION, ..Default::default() });
+    refs.build_fast_index();
+    for cached in [false, true] {
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        g.script_cache_enabled = Some(cached);
+        g.world.lock(THING, Some(25)).unwrap();
+        assert_eq!(g.package_location_doors(A1, SCAN_PACKAGE), 1);
+        // Even a warm list must not apply the flag while the actor is travelling.
+        g.world.lock(THING, Some(25)).unwrap();
+        g.set_ai_phase(A1, Some(AiPhase::Travelling));
+        assert_eq!(g.package_location_doors(A1, SCAN_PACKAGE), 0);
+        assert!(g.world.lock_of(THING).unwrap().locked);
+        g.set_ai_phase(A1, None);
+        assert_eq!(g.package_location_doors(A1, SCAN_PACKAGE), 1);
+        assert!(!g.world.lock_of(THING).unwrap().locked);
+    }
+}
