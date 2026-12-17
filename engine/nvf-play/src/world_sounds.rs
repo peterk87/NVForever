@@ -648,9 +648,9 @@ fn knocks(
     let stepped = steps != ws.steps;
     ws.steps = steps;
     let bodies = phys.placed_dynamic.keys().copied().chain(phys.created.iter().filter(|(_, c)| c.dynamic).map(|(&id, _)| id));
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::with_capacity(ws.tracked.len());
     for id in bodies {
-        let Some(b) = phys.world.ref_bodies(id).first().copied() else { continue };
+        let Some(b) = phys.world.ref_first_body(id) else { continue };
         seen.insert(id);
         let vel = if b.sleeping { [0.0; 3] } else { b.linvel };
         let Some(t) = ws.tracked.get_mut(&id) else {

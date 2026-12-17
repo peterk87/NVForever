@@ -26,6 +26,21 @@ use std::sync::Arc;
 
 /// Seconds between sweeps.
 pub const SWEEP_SECS: f32 = 2.0;
+
+/// [engine choice] A sweep timer kept in `since` (starting at 0) that is due every
+/// [`SWEEP_SECS`], the first one `phase` of a period early: each cache's sweep gets its own
+/// phase, so they do not all land on the same frame every 2 s.
+pub fn sweep_tick(since: &mut f32, dt: f32, phase: f32) -> bool {
+    if *since == 0.0 {
+        *since = phase * SWEEP_SECS;
+    }
+    *since += dt;
+    if *since < SWEEP_SECS {
+        return false;
+    }
+    *since = (*since - SWEEP_SECS).clamp(f32::MIN_POSITIVE, 0.5 * SWEEP_SECS);
+    true
+}
 /// Seconds an unused entry stays cached [our choice: five minutes, so turning back
 /// towards cells left behind finds their models and textures still prepared; memory is
 /// plentiful (owner, 2026-10-22: about 4.7 GB used of 48 GB). It was 60 s and 256

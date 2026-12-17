@@ -1173,6 +1173,12 @@ impl PhysWorld {
     }
 
     /// Current state of each body of a reference, in object order.
+    /// The first of [`Self::ref_bodies`], without building the list (asked for every
+    /// loose body every frame).
+    pub fn ref_first_body(&self, form_id: u32) -> Option<BodyState> {
+        self.refs.get(&form_id).and_then(|v| v.first()).map(|&b| body_state(&self.w.bodies[b], self.k))
+    }
+
     pub fn ref_bodies(&self, form_id: u32) -> Vec<BodyState> {
         self.refs.get(&form_id).into_iter().flatten().map(|&b| body_state(&self.w.bodies[b], self.k)).collect()
     }

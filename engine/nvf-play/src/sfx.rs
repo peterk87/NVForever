@@ -1117,7 +1117,8 @@ impl Sfx {
             taken_at_once: 0,
             per_sound: HashMap::new(),
             unused: nvf_assets::release::Unused::default(),
-            swept_at: 0.0,
+            // Its own phase among the cache sweeps (`nvf_assets::release::sweep_tick`).
+            swept_at: 0.2,
             files_released: 0,
             path_files: HashMap::new(),
             fades_in: HashMap::new(),

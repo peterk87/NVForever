@@ -187,11 +187,9 @@ impl EmittanceState {
 /// every copy, its textures and its bindless slot stayed for the session, and each was
 /// recoloured every game minute (issue #904). A reference drawn again gets a fresh copy.
 fn release_copies(time: Res<Time<Real>>, mut state: ResMut<EmittanceState>, mut since: Local<f32>) {
-    *since += time.delta_secs();
-    if *since < nvf_assets::release::SWEEP_SECS {
+    if !nvf_assets::release::sweep_tick(&mut *since, time.delta_secs(), 0.5) {
         return;
     }
-    *since = 0.0;
     let s = &mut *state;
     if nvf_assets::release::retain_held(&mut s.copies, 2) > 0 {
         let kept: std::collections::HashSet<AssetId<NifMaterial>> = s.copies.values().map(Handle::id).collect();
