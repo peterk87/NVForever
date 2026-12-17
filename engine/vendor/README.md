@@ -1787,6 +1787,19 @@ fields except `label`) so textures with identical sampler settings share one GPU
 sampler per device without retaining handles after the last owning `GpuImage`
 unloads, pruning dead entries on cache misses (covered by noop-renderer unit tests).
 
+NVForever kept ranges [documented in `src/view/visibility/range.rs`].
+The render world keeps the per-entity visibility table. On the frames that
+upstream would extract, it removes departed entries and updates changed
+ranges in query order. The original gate keeps its own removal cursor.
+The GPU slot table still lives for the lifetime of the render resource.
+Use a full read for an empty table, a count mismatch or layouts that pair
+a disabling component with a range. Two simultaneous disable and enable
+operations can change membership without changing the count. See
+`nvf_kept_ranges_tests` for slot assignment, removal and world reset tests.
+[observed] Fading one cell out of forty now visits only that
+cell's changed ranges after checking the change ticks. Revisit this patch
+if Bevy supports incremental visibility extraction upstream.
+
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 The shader cache, for composed shaders kept between runs (perf/pipeline-cache, 2026-11-19).
