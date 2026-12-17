@@ -241,24 +241,31 @@ impl PhysWorld {
         }
         // Counted as before the skip below existed: every capsule handed in.
         self.count_hitvol_colliders(parts.len());
-        // Bit-identical to the last write: nothing to write, nothing dirtied.
-        if self.actors.get(&form_id).is_some_and(|a| same_volume(&a.volume, &v) && same_parts(&a.parts, parts) && a.colliders.len() == parts.len()) {
-            self.count_hitvol_writes(0, parts.len() as u64);
-            return;
-        }
+        // The layout comparison is the same one ensure_colliders uses. If the
+        // ordered part IDs still match, the handles already exist and we can
+        // size each shape as we place it, without building a temporary Vec.
+        let same_layout = if let Some(a) = self.actors.get(&form_id) {
+            if same_volume(&a.volume, &v) && same_parts(&a.parts, parts) && a.colliders.len() == parts.len() {
+                self.count_hitvol_writes(0, parts.len() as u64);
+                return;
+            }
+            a.colliders.len() == parts.len() && a.colliders.iter().zip(parts).all(|(c, p)| c.1 == p.part)
+        } else {
+            false
+        };
         let k = self.k;
         let feet = Vector::new(v.feet[0], v.feet[1], v.feet[2]);
-        let want: Vec<(u8, f32, f32)> = parts
-            .iter()
-            .map(|p| {
+        self.actor_body(form_id, v);
+        if !same_layout {
+            let want: Vec<_> = parts.iter().map(|p| {
                 let len = (Vector::from(p.b) - Vector::from(p.a)).length();
                 (p.part, (len / 2.0).max(0.0), p.radius)
-            })
-            .collect();
-        self.actor_body(form_id, v);
-        self.ensure_colliders(form_id, &want);
+            }).collect();
+            self.ensure_colliders(form_id, &want);
+        }
         let layer = v.layer();
         let a = self.actors.get_mut(&form_id).expect("added");
+        let write_owner = !same_layout || a.volume.layer() != layer;
         a.volume = v;
         a.parts.clear();
         a.parts.extend_from_slice(parts);
@@ -267,13 +274,21 @@ impl PhysWorld {
             let (h, _, old_half, old_r) = a.colliders[i];
             let (pa, pb) = (Vector::from(p.a), Vector::from(p.b));
             let mid = (pa + pb) * 0.5;
-            let dir = (pb - pa).try_normalize().unwrap_or(Vector::Z);
+            let delta = pb - pa;
+            // A replacement already stored the requested length in this slot.
+            let half = if same_layout { (delta.length() / 2.0).max(0.0) } else { old_half };
+            let dir = delta.try_normalize().unwrap_or(Vector::Z);
             let local = Pose::from_parts((mid - feet) * k, Rotation::from_rotation_arc(Vector::Z, dir));
-            let half = want[i].1;
             a.colliders[i].2 = half;
             a.colliders[i].3 = p.radius;
             if let Some(co) = self.w.colliders.get_mut(h) {
-                co.user_data = Owner::Actor { form_id, layer, part: p.part }.encode_segment(i as u16);
+                // Keep this get_mut even on a pure pose update. It registers the
+                // modified collider in submission order before the deferred flush.
+                if write_owner {
+                    co.user_data = Owner::Actor { form_id, layer, part: p.part }.encode_segment(i as u16);
+                } else {
+                    debug_assert_eq!(co.user_data, Owner::Actor { form_id, layer, part: p.part }.encode_segment(i as u16));
+                }
                 self.hitvol_pending.push((h, body, local));
                 if !standalone {
                     co.set_position_wrt_parent(local);
@@ -469,6 +484,58 @@ impl PhysWorld {
 mod tests {
     use super::*;
     use crate::PhysParams;
+
+    #[test]
+    fn stable_layout_keeps_resize_history_segment_order_and_layer_changes() {
+        for standalone in [true, false] {
+            let mut w = PhysWorld::new(PhysParams::default());
+            w.set_standalone_hit_volumes(standalone);
+            let id = 0x10;
+            let mut v = HitVolume { feet: [200.0, 0.0, 0.0], radius: 18.0, height: 130.0, dead: false };
+            let p = PartCapsule { part: 1, a: [200.0, 0.0, 80.0], b: [200.0, 0.0, 100.0], radius: 5.0 };
+            let mut parts = [p, p];
+            w.set_actor_parts(id, v, &parts);
+            w.update_queries();
+            let handles = [w.actors[&id].colliders[0].0, w.actors[&id].colliders[1].0];
+            let shape = |w: &PhysWorld| w.w.colliders[handles[0]].shape().compute_local_aabb();
+            let initial = shape(&w);
+            let before = w.refresh_stats();
+            // The comparison is against the last submitted size, even if the
+            // shape wasn't rebuilt. Two half-unit changes must leave it alone.
+            for r in [5.5, 6.0] {
+                parts[0].radius = r;
+                v.feet[0] += 0.25;
+                w.set_actor_parts(id, v, &parts);
+                assert_eq!(shape(&w), initial);
+                assert_eq!(w.actors[&id].colliders[0].3, r);
+            }
+            parts[0].radius = 6.75;
+            parts[1].b[2] = 103.0;
+            w.set_actor_parts(id, v, &parts);
+            assert_ne!(shape(&w), initial);
+            assert_eq!(w.actors[&id].colliders[1].2, 11.5);
+            v.dead = true;
+            w.set_actor_parts(id, v, &parts);
+            for (i, &h) in handles.iter().enumerate() {
+                let owner = Owner::Actor { form_id: id, layer: layers::DEAD_BIP, part: 1 };
+                assert_eq!(w.w.colliders[h].user_data, owner.encode_segment(i as u16));
+            }
+            assert_eq!(w.refresh_stats().hitvol_written - before.hitvol_written, 8);
+            w.update_queries_no_hitvol();
+            assert_eq!(w.refresh_stats().refreshes, before.refreshes);
+            let hits = w.queries().ray_all([0.0, 0.0, 90.0], [1.0, 0.0, 0.0], 300.0, &crate::Filter::default());
+            assert_eq!(hits.len(), 2);
+            assert!(hits.iter().all(|h| h.owner == (Owner::Actor { form_id: id, layer: layers::DEAD_BIP, part: 1 })));
+            assert_eq!(w.refresh_stats().refreshes, before.refreshes + 1);
+            // Same number, different part sequence: all slots must be registered again.
+            parts[1].part = 7;
+            w.set_actor_parts(id, v, &parts);
+            w.step();
+            assert!(handles.iter().all(|h| !w.w.colliders.contains(*h)));
+            let hits = w.queries().ray_all([0.0, 0.0, 90.0], [1.0, 0.0, 0.0], 300.0, &crate::Filter::default());
+            assert!(hits.iter().any(|h| h.owner == (Owner::Actor { form_id: id, layer: layers::DEAD_BIP, part: 7 })));
+        }
+    }
 
     #[test]
     fn part_centers_reflect_submitted_parts_before_flush() {
