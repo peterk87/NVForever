@@ -444,6 +444,8 @@ struct Stats {
     blocked: usize,
     target_away: usize,
     restrained: usize,
+    /// Times it held fire out cold (SetUnconscious 1 or knocked out, #7048).
+    unconscious: usize,
     /// Melee: blows begun, landed (harmless ones included), harmless, out of reach when
     /// they would have landed, and gone on a combo.
     blows: usize,
@@ -681,6 +683,7 @@ pub(crate) fn shoot(
                 }
             }
             // What holds its fire this frame.
+            let unconscious = g.is_out_cold(me);
             let restrained = g.extra.get(&me).is_some_and(|e| e.restrained);
             let away = w.target_here.and_then(|r| fnv_ai::goal::place_of_ref(g, r)).is_some_and(|p| (p.pos[0] - tfeet[0]).hypot(p.pos[1] - tfeet[1]) > TARGET_HERE_RADIUS);
             let blocker = if w.hold_fire_when_blocked {
@@ -692,7 +695,9 @@ pub(crate) fn shoot(
             } else {
                 None
             };
-            let why = if restrained {
+            let why = if unconscious {
+                Some("unconscious")
+            } else if restrained {
                 Some("restrained")
             } else if away {
                 Some("its target is not where the use wants it")
@@ -704,6 +709,7 @@ pub(crate) fn shoot(
             if why != shooter.held {
                 if let Some(why) = why {
                     match why {
+                        "unconscious" => s.stats.unconscious += 1,
                         "restrained" => s.stats.restrained += 1,
                         "someone stands in its line of fire" => s.stats.blocked += 1,
                         _ => s.stats.target_away += 1,
@@ -942,6 +948,7 @@ fn swing(
         return;
     }
     // What holds its swings this frame (as it holds shots).
+    let unconscious = g.is_out_cold(me);
     let restrained = g.extra.get(&me).is_some_and(|e| e.restrained);
     let target_away = w.target_here.and_then(|r| fnv_ai::goal::place_of_ref(g, r)).is_some_and(|p| (p.pos[0] - x.tfeet[0]).hypot(p.pos[1] - x.tfeet[1]) > TARGET_HERE_RADIUS);
     let blocked = w.hold_fire_when_blocked
@@ -949,7 +956,9 @@ fn swing(
             .iter()
             .filter(|(k, _)| **k != id && **k != w.target.0)
             .any(|(_, p)| tactics::in_line_of_fire(x.eyes, tchest, [p.0[0], p.0[1], p.0[2] + (p.1[2] - p.0[2]) * CHEST], tactics::LINE_OF_FIRE_WIDTH));
-    let why = if restrained {
+    let why = if unconscious {
+        Some("unconscious")
+    } else if restrained {
         Some("restrained")
     } else if target_away {
         Some("its target is not where the use wants it")
@@ -961,6 +970,7 @@ fn swing(
     if why != sw.held {
         if let Some(why) = why {
             match why {
+                "unconscious" => s.stats.unconscious += 1,
                 "restrained" => s.stats.restrained += 1,
                 "someone stands in its line of fire" => s.stats.blocked += 1,
                 _ => s.stats.target_away += 1,

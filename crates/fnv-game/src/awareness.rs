@@ -2145,17 +2145,23 @@ impl Game<'_> {
     }
 
     fn begin_combat(&mut self, actor: FormId, target: FormId, ambush: Option<Detection>) -> CombatStart {
-        // A fixture, combat-disabled, or restrained actor takes no combat target
-        // (`Game::is_fixture`, `Game::combat_disabled`, issue #2431; SetRestrained 1
+        // A fixture, combat-disabled, restrained, or SetUnconscious actor takes no combat
+        // target (`Game::is_fixture`, `Game::combat_disabled`, issue #2431; SetRestrained 1
         // blocked StartCombat Player with IsInCombat=0, GetLifeState=5 [observed:
-        // 2026-11-25, FNV 1.4.0.525, w6d8_09_set_restrained_lifestate_and_combat]).
+        // 2026-11-25, FNV 1.4.0.525, w6d8_09_set_restrained_lifestate_and_combat]). An
+        // unconscious actor (SetUnconscious 1) takes no combat target either, matching
+        // the GECK wiki SetUnconscious ("Actors that are unconscious will not use AI
+        // behavior") (#7048). Only SetUnconscious's own flag is checked, not out_cold():
+        // a knocked-out actor keeps its fight (unconscious.md §3 rule 7), and a forced
+        // combat target on a fatigue-knocked actor still starts (nvse_itr2
+        // fake_hits_combat_targets_ammo_aid_and_resurrection).
         if actor == FormId::PLAYER_REF
             || actor == target
             || self.is_dead(actor)
             || self.is_dead(target)
             || self.is_fixture(actor)
             || self.combat_disabled(actor)
-            || self.extra.get(&actor).is_some_and(|e| e.restrained)
+            || self.extra.get(&actor).is_some_and(|e| e.restrained || e.unconscious)
         {
             return CombatStart::Refused;
         }
