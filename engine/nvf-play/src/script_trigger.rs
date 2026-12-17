@@ -315,7 +315,13 @@ impl Triggers {
     /// Drop cached Projectile Zone entries whose references are no longer in any loaded
     /// cell (when cells unload or a reference moves to an unloaded cell) (#3662).
     pub(crate) fn prune_unloaded_projectile_zones(&mut self, game: &fnv_game::Game) {
+        let before = self.projectile_zones.len();
         self.projectile_zones.retain(|r, _| game.cell_of(*r).is_some_and(|c| game.loaded_cells.contains(&c)));
+        // The next `update` looks the zones up again, also when the player is back in the
+        // same cells by then and everything else it keys on is unchanged.
+        if self.projectile_zones.len() != before {
+            self.soa_valid = false;
+        }
     }
 }
 
