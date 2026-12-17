@@ -535,6 +535,24 @@ impl SceneMirror {
         self.identified.insert((r, view), Some(model));
     }
 
+    /// Rebuild a drawn tree using the previous vector and its allocations. Fill
+    /// every field anew. Return the actual root for an identified tree, or None
+    /// for a model read from a file. Publish through the usual setters so the
+    /// session's property overrides and load notifications still apply. The
+    /// result says whether the tree was identified.
+    pub fn rebuild_tree_for(&mut self, r: FormId, view: ModelView, build: impl FnOnce(&mut Vec<SceneNode>) -> Option<u64>) -> bool {
+        let view = self.resolve_view(r, view);
+        // Leave the key present. A refresh is not a second model load.
+        let mut nodes = self.trees.get_mut(&(r, view)).map(std::mem::take).unwrap_or_default();
+        if let Some(root) = build(&mut nodes) {
+            self.set_identified_model_for(r, view, root, nodes);
+            true
+        } else {
+            self.set_tree_for(r, view, nodes);
+            false
+        }
+    }
+
     /// A shape's alpha (`alpha`) or stencil property value for the session's reads and
     /// for the engine to draw ([`SceneEdit::AlphaProperty`] / [`SceneEdit::StencilProperty`]),
     /// kept over the trees the engine tells next; false without the node or that
