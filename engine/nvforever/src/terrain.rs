@@ -1597,6 +1597,13 @@ fn terrain_nif_material(base: StandardMaterial, repeat: f32, anti_tiling: bool) 
 }
 
 fn srgb_to_linear(c: u8) -> f32 {
+    // A LAND colour channel has just 256 possible values. Use the same
+    // transfer function once per value across all quadrants and lods.
+    static TABLE: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| std::array::from_fn(|i| linear_channel(i as u8)));
+    TABLE[c as usize]
+}
+
+fn linear_channel(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 {
         c / 12.92
@@ -1788,11 +1795,39 @@ fn folded_mesh(land: &Land, surface: &Surface, q: u8, alphas: &[&[f32]], cell_or
 }
 
 /// [`folded_mesh`] drawn as `draw` says ([`quadrant_mesh_drawn`]).
+#[cfg(test)]
 fn folded_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw, alphas: &[&[f32]], cell_origin: Vec2, tile: f32) -> Option<Mesh> {
+    let mesh = quadrant_mesh_drawn(land, surface, q, draw, None, cell_origin, tile)?;
+    Some(fold_base(mesh, alphas, tile))
+}
+
+/// A painted layer uses the base's positions, UVs, normals and colours.
+/// Keep exactly the triangles that touch its paint, in the base's order.
+fn paint_base(base: &Mesh, alpha: &[f32]) -> Option<Mesh> {
     use bevy::mesh::VertexAttributeValues;
-    let mut mesh = quadrant_mesh_drawn(land, surface, q, draw, None, cell_origin, tile)?;
+    let Some(Indices::U32(all)) = base.indices() else { unreachable!("quadrant triangle list") };
+    let mut painted = Vec::with_capacity(all.len());
+    for tri in all.chunks_exact(3) {
+        if tri.iter().any(|&i| alpha[i as usize] > 0.0) {
+            painted.extend_from_slice(tri);
+        }
+    }
+    if painted.is_empty() {
+        return None;
+    }
+    let mut mesh = base.clone();
+    let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR) else { unreachable!("quadrant colours") };
+    for (c, &a) in colors.iter_mut().zip(alpha) {
+        c[3] = a;
+    }
+    mesh.insert_indices(Indices::U32(painted));
+    Some(mesh)
+}
+
+fn fold_base(mut mesh: Mesh, alphas: &[&[f32]], tile: f32) -> Mesh {
+    use bevy::mesh::VertexAttributeValues;
     let at = |k: usize, v: usize| alphas.get(k).map_or(0.0, |a| a[v]);
-    let n = quad_side(drawn_sub(surface, draw)).pow(2);
+    let n = mesh.count_vertices();
     if let Some(VertexAttributeValues::Float32x4(col)) = mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR) {
         for (v, c) in col.iter_mut().enumerate() {
             c[3] = at(0, v);
@@ -1807,7 +1842,7 @@ fn folded_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw, 
     if folded_layers(tile) == FOLDED_LAYERS {
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, (0..n).map(|v| [at(4, v), at(5, v)]).collect::<Vec<_>>());
     }
-    Some(mesh)
+    mesh
 }
 
 /// A layer's opacity over the 17 × 17 grid.
@@ -1915,17 +1950,18 @@ pub struct QuadMeshes {
 /// `crate::terrain_lod`).
 pub fn build_quadrant(land: &Land, surface: &Surface, layers: &[Layer], q: u8, draw: QuadrantDraw, origin: Vec2, tile: f32) -> QuadMeshes {
     let mut out = QuadMeshes { base: quadrant_mesh_drawn(land, surface, q, draw, None, origin, tile), ..default() };
+    let Some(base) = &out.base else { return out };
     let quad = quadrant_layers(layers, q);
     let sub = drawn_sub(surface, draw);
     let alphas: Vec<Vec<f32>> = quad.iter().map(|(_, l)| refine_quad(&alpha_grid(l), sub)).collect();
     for ((i, _), alpha) in quad.iter().zip(&alphas) {
-        if let Some(mesh) = quadrant_mesh_drawn(land, surface, q, draw, Some(alpha), origin, tile) {
+        if let Some(mesh) = paint_base(base, alpha) {
             out.layers.insert(*i, mesh);
         }
     }
     if !alphas.is_empty() {
         let first: Vec<&[f32]> = alphas.iter().take(folded_layers(tile)).map(Vec::as_slice).collect();
-        out.folded = folded_mesh_drawn(land, surface, q, draw, &first, origin, tile);
+        out.folded = Some(fold_base(base.clone(), &first, tile));
     }
     out
 }
@@ -4120,6 +4156,30 @@ mod tests {
     /// stored they are the mesh itself; drawn finer (full, half, coarse-sided), the 17 × 17
     /// LAND vertices with every attribute's value there, and the triangles a mesh drawn as
     /// stored has (a layer's: those it paints).
+    #[test]
+    fn painting_the_base_matches_building_the_layer() {
+        for c in 0..=u8::MAX {
+            assert_eq!(srgb_to_linear(c).to_bits(), linear_channel(c).to_bits());
+        }
+        let land = hilly_land();
+        let mut alpha = vec![0.0; QUAD_SIDE * QUAD_SIDE];
+        alpha[QUAD_SIDE + 8] = 0.25;
+        alpha[9 * QUAD_SIDE + 3] = 1.0;
+        alpha[QUAD_SIDE * QUAD_SIDE - 1] = 0.5;
+        let origin = Vec2::new(8192.0, -4096.0);
+        for (subdiv, draw, _) in fine_draws() {
+            let surface = smoothed_with(&land, fnv_world::land_surface::SmoothParams { subdiv, ..Default::default() });
+            let fine = refine_quad(&alpha, drawn_sub(&surface, draw));
+            for q in 0..4 {
+                let base = quadrant_mesh_drawn(&land, &surface, q, draw, None, origin, 256.0).unwrap();
+                let layer = quadrant_mesh_drawn(&land, &surface, q, draw, Some(&fine), origin, 256.0);
+                assert_eq!(paint_base(&base, &fine), layer);
+                assert!(paint_base(&base, &vec![0.0; fine.len()]).is_none());
+                assert_eq!(base, quadrant_mesh_drawn(&land, &surface, q, draw, None, origin, 256.0).unwrap());
+            }
+        }
+    }
+
     #[test]
     fn land_resolution_copies_keep_the_land_vertices() {
         use bevy::mesh::VertexAttributeValues as V;
