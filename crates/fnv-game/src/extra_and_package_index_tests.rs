@@ -644,6 +644,28 @@ fn package_outfit_filter_only_removes_proven_noops() {
 }
 
 #[test]
+fn package_actor_index_reads_all_placements_and_rebuilds() {
+    let (_, _, mut refs) = placed_actors_game();
+    refs.by_cell.get_mut(&SCAN_CELL_A).unwrap().retain(|r| *r != A1);
+    refs.refs.get_mut(&A2).unwrap().sig = *b"ACRE";
+    let check = |refs: &RefTable| {
+        for id in [A1, A2, THING, B1, B2, B3, FormId(0xdead)] {
+            assert_eq!(refs.is_placed_actor(id), refs.get(id).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE")));
+        }
+    };
+    check(&refs);
+    refs.build_fast_index();
+    check(&refs);
+    assert_eq!(refs.fast_actors_in_cell(SCAN_CELL_A), Some([A2].as_slice()));
+    assert!(refs.is_placed_actor(A1));
+    refs.refs.get_mut(&A2).unwrap().sig = *b"REFR";
+    refs.refs.get_mut(&THING).unwrap().sig = *b"ACHR";
+    refs.build_fast_index();
+    check(&refs);
+    assert_eq!(refs.fast_actors_in_cell(SCAN_CELL_A), Some([THING].as_slice()));
+}
+
+#[test]
 fn waiting_package_keeps_its_turn_when_mod_eligibility_changes() {
     use crate::data::ActorDef;
     let (mut data, forms, refs) = placed_actors_game();

@@ -1168,7 +1168,7 @@ impl<'a> Game<'a> {
     /// `keep(reference, weapon_mods_rolled)`. Never filter the loaded group.
     pub(crate) fn package_actor_list_if(&self, keep: impl Fn(FormId, bool) -> bool) -> Vec<FormId> {
         let placed = self.world.placed;
-        let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+        let is_actor = |r: &FormId| placed.is_placed_actor(*r);
         let mut out: BTreeSet<FormId> = BTreeSet::new();
         for c in &self.loaded_cells {
             if let Some(actors) = placed.fast_actors_in_cell(*c) {
