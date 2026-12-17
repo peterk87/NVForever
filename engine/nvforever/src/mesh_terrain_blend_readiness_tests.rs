@@ -118,3 +118,63 @@ fn follow_coverage_in_place_edit_and_asset_modified_invalidate_settled_readiness
         "in-place follow_coverage edit must invalidate settled_state and re-run acknowledgement",
     );
 }
+
+#[test]
+fn coverage_budget_resumes_across_two_revisions_of_one_atlas() {
+    let cache = SurfaceCache::default();
+    let mut variants = Variants::default();
+    let mut blends = Assets::<NifBlendMaterial>::default();
+    let mut handles = Vec::new();
+    for mask in [1u32, 2] {
+        let mut surface = crate::terrain_surface::PublishedSurface::default();
+        surface.revision = u64::from(mask);
+        surface.coverage = mask;
+        variants.surfaces.insert(publication_key(&surface), (surface.clone(), None));
+        for _ in 0..3 {
+            let mut mat = enabled_material(&NifMaterial::default(), parse("24:status").unwrap(), &surface);
+            mat.extension.mesh_terrain_origin.z = 0.0;
+            let handle = blends.add(mat);
+            variants.publications.insert(handle.id(), surface.clone());
+            handles.push((handle, mask));
+        }
+    }
+    for expected in 1..=6 {
+        assert_eq!(follow_coverage(&cache, &mut variants, &mut blends, 1), 1);
+        let mut done = 0;
+        for (handle, mask) in &handles {
+            let actual = blends.get(handle).unwrap().extension.mesh_terrain_origin.z;
+            assert!(actual == 0.0 || actual == *mask as f32);
+            done += usize::from(actual != 0.0);
+        }
+        assert_eq!(done, expected);
+    }
+    assert_eq!(follow_coverage(&cache, &mut variants, &mut blends, 1), 0);
+    assert!(variants.surfaces.values().all(|(p, applied)| *applied == Some(p.coverage)));
+}
+
+#[test]
+fn a_partial_coverage_walk_cannot_skip_a_return_to_the_old_mask() {
+    let cache = SurfaceCache::default();
+    let mut variants = Variants::default();
+    let mut blends = Assets::<NifBlendMaterial>::default();
+    let mut surface = crate::terrain_surface::PublishedSurface::default();
+    surface.coverage = 3;
+    let key = publication_key(&surface);
+    let mut handles = Vec::new();
+    for _ in 0..3 {
+        let handle = blends.add(enabled_material(&NifMaterial::default(), parse("24:status").unwrap(), &surface));
+        variants.publications.insert(handle.id(), surface.clone());
+        handles.push(handle);
+    }
+    variants.surfaces.insert(key, (surface, Some(3)));
+    // In a context-free fixture coverage_for reads the stored mask. Model
+    // the live mask retreating for one frame, then returning to its old value.
+    for mask in [1, 3] {
+        variants.surfaces.get_mut(&key).unwrap().0.coverage = mask;
+        for p in variants.publications.values_mut() { p.coverage = mask; }
+        assert_eq!(follow_coverage(&cache, &mut variants, &mut blends, 1), 1);
+    }
+    for h in &handles {
+        assert_eq!(blends.get(h).unwrap().extension.mesh_terrain_origin.z, 3.0);
+    }
+}

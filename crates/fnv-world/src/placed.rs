@@ -275,6 +275,26 @@ fn object_bounds(f: &Fields) -> Option<([f32; 3], [f32; 3])> {
     f.get(b"OBND").and_then(|b| Some((corner(&b, "min")?, corner(&b, "max")?)))
 }
 
+/// [engine choice] [`base_object`] kept for the run per load order, schema and base:
+/// records do not change while a load order lives, and decoding one (inflating it, the
+/// schema's fields) for every placed reference a streamed cell brings cost the main
+/// thread 5-20 us a reference. Only for load orders that live for the run (`'static`),
+/// so an address is never reused by another.
+pub fn base_object_cached(lo: &'static LoadOrder<'static>, schema: &'static Schema, fid: u32) -> Option<BaseObject> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    type Key = (usize, usize, u32);
+    static CACHE: OnceLock<RwLock<HashMap<Key, Option<BaseObject>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (lo as *const LoadOrder<'static> as usize, schema as *const Schema as usize, fid);
+    if let Some(b) = cache.read().unwrap_or_else(std::sync::PoisonError::into_inner).get(&key) {
+        return b.clone();
+    }
+    let b = base_object(lo, schema, fid);
+    cache.write().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key, b.clone());
+    b
+}
+
 pub fn base_object(lo: &LoadOrder, schema: &Schema, fid: u32) -> Option<BaseObject> {
     let (pi, r) = winner(lo, fid)?;
     let f = Fields::new(r, pi, schema).ok()?;

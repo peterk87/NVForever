@@ -78,7 +78,7 @@ use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_esm::LoadOrder;
-use fnv_world::placed::{base_object, placement_visible_when_distant, BaseObject, Placement};
+use fnv_world::placed::{placement_visible_when_distant, BaseObject, Placement};
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -877,7 +877,7 @@ fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut 
     if !drawn_for_enable_state(enabled, p.deleted(), ctx.sim.is_some()) {
         return Spawned::Done;
     }
-    let base = p.base.and_then(|b| base_object(world.lo, world.schema, b));
+    let base = p.base.and_then(|b| fnv_world::placed::base_object_cached(world.lo, world.schema, b));
     let flag = flagged(world.lo, &p);
     match ring_choice(classify_ref(&p, base.as_ref(), || true), base.as_ref().map(|b| &b.sig), flag) {
         RingRef::Draw => {}

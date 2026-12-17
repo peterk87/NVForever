@@ -666,7 +666,7 @@ struct Variants {
     /// ([`CensusDrawn`]).
     census_drawn: HashMap<Entity, AssetId<NifMaterial>>,
     /// One publication of each key in [`Self::publications`], and the coverage last put on
-    /// that key's clones (`None`: not yet, or a clone was added since) ([`follow_coverage`]).
+    /// that key's clones (`None`: mixed or unknown masks) ([`follow_coverage`]).
     surfaces: HashMap<PublicationKey, (crate::terrain_surface::PublishedSurface, Option<u32>)>,
     /// Full passes the gate called for since the blend turned on (tests and the verify
     /// line; the verify aid's passes in skipped frames are `verify.skipped`).
@@ -1302,8 +1302,7 @@ fn pass_needed(
 /// (`PublishedSurface::live_palette`), so the clone's rebuild never waits for a masked
 /// cell's image that is gone; the bound numbers keep their meaning. Each frame, the
 /// coverage of one publication per key is compared with the coverage last put on that
-/// key's clones; only a key whose coverage changed, or that gained a clone, walks its
-/// clones. Returns the clones changed.
+/// key's clones. Only a changed or mixed key needs a walk. Returns the clones changed.
 fn follow_coverage(cache: &SurfaceCache, variants: &mut Variants, blends: &mut Assets<NifBlendMaterial>, budget: usize) -> usize {
     let mut changed = 0;
     for (key, (publication, applied)) in &mut variants.surfaces {
@@ -1315,9 +1314,14 @@ fn follow_coverage(cache: &SurfaceCache, variants: &mut Variants, blends: &mut A
         let mut done = true;
         for (id, publication) in variants.publications.iter().filter(|(_, p)| publication_key(p) == *key) {
             if changed >= budget { done = false; break; }
-            changed += restrict_clone(cache, blends, *id, publication);
+            // The key identifies one revision and atlas. Reuse its mask even
+            // when we revisit unchanged clones after a budget-limited pass.
+            debug_assert_eq!(coverage, cache.coverage_for(publication));
+            changed += restrict_clone(coverage, blends, *id, publication);
         }
-        if done { *applied = Some(coverage); }
+        // A partial walk can leave a mix of old and new masks. If the eye
+        // turns back before we finish, the old mask is no longer a safe skip.
+        *applied = done.then_some(coverage);
     }
     if changed > 0 {
         // In-place `get_mut` edits trigger re-prepare/re-bind on the renderer; bump
@@ -1329,8 +1333,7 @@ fn follow_coverage(cache: &SurfaceCache, variants: &mut Variants, blends: &mut A
 }
 
 /// One clone brought to its publication's coverage; 1 when it changed.
-fn restrict_clone(cache: &SurfaceCache, blends: &mut Assets<NifBlendMaterial>, id: AssetId<NifBlendMaterial>, publication: &crate::terrain_surface::PublishedSurface) -> usize {
-    let coverage = cache.coverage_for(publication);
+fn restrict_clone(coverage: u32, blends: &mut Assets<NifBlendMaterial>, id: AssetId<NifBlendMaterial>, publication: &crate::terrain_surface::PublishedSurface) -> usize {
     if !blends.get(id).is_some_and(|m| m.extension.mesh_terrain_origin.z != coverage as f32) { return 0; }
     let extension = &mut blends.get_mut(id).unwrap().extension;
     extension.mesh_terrain_origin.z = coverage as f32;
@@ -1363,7 +1366,7 @@ fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
     // divergence, so the verify aid checks only after a follow that finished.
     if variants.verify.on && restricted < clone_work {
         // The verify aid: the per-clone check of every recorded publication, as before.
-        let restricted: usize = variants.publications.iter().map(|(id, publication)| restrict_clone(cache, blends, *id, publication)).sum();
+        let restricted: usize = variants.publications.iter().map(|(id, publication)| restrict_clone(cache.coverage_for(publication), blends, *id, publication)).sum();
         if restricted > 0 {
             variants.id_rev = variants.id_rev.wrapping_add(1);
             variants.verify.diverged(&format!("coverage-clones={restricted}"));
@@ -1598,8 +1601,14 @@ fn full_pass(
             _ => {
                 let handle = blends.add(enabled_material(source, c, surface));
                 variants.publications.insert(handle.id(), surface.clone());
-                // A new clone of this publication: its coverage is checked next frame.
-                variants.surfaces.entry(publication_key(surface)).or_insert_with(|| (surface.clone(), None)).1 = None;
+                // enabled_material starts this clone at surface.coverage. Adding a
+                // matching clone does not invalidate the whole publication. The
+                // next follow still compares this mask to the current live mask.
+                let (_, applied) = variants.surfaces.entry(publication_key(surface))
+                    .or_insert_with(|| (surface.clone(), Some(surface.coverage)));
+                if *applied != Some(surface.coverage) {
+                    *applied = None;
+                }
                 variants.materials.insert(id, (handle.clone(), stamp));
                 variants.id_rev = variants.id_rev.wrapping_add(1);
                 o.created += 1;
