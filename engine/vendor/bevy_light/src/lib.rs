@@ -24,7 +24,7 @@ use bevy_mesh::Mesh3d;
 use bevy_reflect::prelude::*;
 use bevy_transform::{components::GlobalTransform, TransformSystems};
 use bevy_utils::Parallel;
-use core::{any::TypeId, mem, ops::DerefMut};
+use core::{any::TypeId, mem};
 use smallvec::{smallvec, SmallVec};
 
 pub mod cluster;
@@ -351,6 +351,18 @@ pub fn nvf_small_caster_texels() -> f32 {
     *TEXELS.get_or_init(|| std::env::var("NVF_SMALL_CASTER_TEXELS").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0f32).max(0.0))
 }
 
+/// Reusable per-system scratch storage for deferred directional caster visibility.
+/// A queued command can outlive a system run. Take the buffer out until that command
+/// has run, so subsequent runs never overwrite a pending set of casters.
+#[derive(Default)]
+pub struct NvfDirectionalVisibilityCache(std::sync::Arc<std::sync::Mutex<NvfDirectionalVisibility>>);
+
+#[derive(Default)]
+struct NvfDirectionalVisibility {
+    entities: Parallel<Vec<Entity>>,
+    query: Option<QueryState<&'static mut ViewVisibility>>,
+}
+
 /// Updates the visibility for [`DirectionalLight`]s so that shadow map
 /// rendering can work.
 ///
@@ -389,9 +401,13 @@ pub fn check_dir_light_mesh_visibility(
     >,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
     nvf_held_cascades: Option<Res<NvfHeldDirectionalCascades>>,
-    mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
+    cache: Local<NvfDirectionalVisibilityCache>,
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
 ) {
+    // Keep both the query's archetype matches and the worker Vec capacities across frames.
+    // The lock only protects transfer of ownership, never culling or world access.
+    let mut deferred = mem::take(&mut *cache.0.lock().unwrap());
+    let defer_visible_entities_queue = &deferred.entities;
     let visible_entity_ranges = visible_entity_ranges.as_deref();
     let held_mask = nvf_held_cascades.as_deref().map_or(0, |h| h.0);
 
@@ -607,16 +623,21 @@ pub fn check_dir_light_mesh_visibility(
     }
 
     // Defer marking view visibility so this system can run in parallel with check_point_light_mesh_visibility
-    // TODO: use resource to avoid unnecessary memory alloc
-    let mut defer_queue = mem::take(defer_visible_entities_queue.deref_mut());
+    let cache = cache.0.clone();
     commands.queue(move |world: &mut World| {
-        let mut query = world.query::<&mut ViewVisibility>();
-        for entities in defer_queue.iter_mut() {
-            let mut iter = query.iter_many_mut(world, entities.iter()).matched();
+        for entities in deferred.entities.iter_mut() {
+            if entities.is_empty() {
+                continue;
+            }
+            let query = deferred
+                .query
+                .get_or_insert_with(|| world.query::<&mut ViewVisibility>());
+            let mut iter = query.iter_many_mut(world, entities.drain(..)).matched();
             while let Some(mut view_visibility) = iter.fetch_next() {
                 view_visibility.set_visible();
             }
         }
+        *cache.lock().unwrap() = deferred;
     });
 }
 
@@ -1064,4 +1085,73 @@ pub fn get_shadow_lod_origin(
     };
 
     None
+}
+
+#[cfg(test)]
+mod nvf_directional_visibility_tests {
+    use super::*;
+
+    #[test]
+    fn deferred_casters_follow_archetype_changes_and_never_replay_old_ids() {
+        let mut world = World::new();
+        let view = world.spawn_empty().id();
+        let mut frusta = CascadesFrusta::default();
+        frusta.frusta.insert(view, vec![Frustum::default()]);
+        let light = world
+            .spawn((
+                DirectionalLight {
+                    shadow_maps_enabled: true,
+                    ..Default::default()
+                },
+                ViewVisibility::VISIBLE,
+                frusta,
+            ))
+            .id();
+        world.insert_resource(NvfHeldDirectionalCascades(1));
+        let set = |world: &mut World, ids: Vec<Entity>| {
+            world
+                .get_mut::<CascadesVisibleEntities>(light)
+                .unwrap()
+                .entities
+                .insert(view, vec![VisibleMeshEntities { entities: ids }]);
+        };
+        let mut system = IntoSystem::into_system(check_dir_light_mesh_visibility);
+        system.initialize(&mut world);
+        let first = world.spawn(ViewVisibility::HIDDEN).id();
+        set(&mut world, vec![first, first]);
+        system
+            .run_without_applying_deferred((), &mut world)
+            .unwrap();
+        assert!(!world.get::<ViewVisibility>(first).unwrap().get());
+        system.apply_deferred(&mut world);
+        assert!(world.get::<ViewVisibility>(first).unwrap().get());
+
+        world.entity_mut(first).insert(ViewVisibility::HIDDEN);
+        let stale = world.spawn(ViewVisibility::HIDDEN).id();
+        let second = world.spawn((ViewVisibility::HIDDEN, NoFrustumCulling)).id();
+        let third = world
+            .spawn((ViewVisibility::HIDDEN, RenderLayers::default()))
+            .id();
+        set(&mut world, vec![stale, second]);
+        system
+            .run_without_applying_deferred((), &mut world)
+            .unwrap();
+        world.despawn(stale);
+        let replacement = world.spawn(ViewVisibility::HIDDEN).id();
+        set(&mut world, vec![third]);
+        system
+            .run_without_applying_deferred((), &mut world)
+            .unwrap();
+        system.apply_deferred(&mut world);
+        for entity in [first, replacement] {
+            assert!(!world.get::<ViewVisibility>(entity).unwrap().get());
+        }
+        for entity in [second, third] {
+            assert!(world.get::<ViewVisibility>(entity).unwrap().get());
+        }
+        world.entity_mut(third).insert(ViewVisibility::HIDDEN);
+        set(&mut world, vec![]);
+        system.run((), &mut world).unwrap();
+        assert!(!world.get::<ViewVisibility>(third).unwrap().get());
+    }
 }
