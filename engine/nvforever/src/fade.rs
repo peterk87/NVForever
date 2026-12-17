@@ -195,4 +195,70 @@ mod tests {
         assert_eq!(step(0.5), 8);
         assert_eq!(step(2.0), STEPS);
     }
+
+    /// A cell's fade steps reach the render world. The vendored bevy_render's
+    /// `extract_visibility_ranges` keeps its table between frames and reads only the
+    /// ranges that changed (engine/vendor/README.md, kept visibility ranges), so: each
+    /// step gives the cell's meshes that step's buffer slot, a mesh at rest keeps its
+    /// own through all of it, fading out again makes no new slots, and a mesh that is
+    /// dropped or loses its range is extracted no longer.
+    #[test]
+    fn a_cells_fade_steps_reach_the_render_world() {
+        use bevy::render::view::{extract_visibility_ranges, RenderVisibilityRanges};
+        use bevy::render::MainWorld;
+
+        // A frame's extract: the main world is the render world's `MainWorld` meanwhile.
+        fn extract(main: &mut World, render: &mut World) {
+            std::mem::swap(main, &mut **render.resource_mut::<MainWorld>());
+            render.run_system_cached(extract_visibility_ranges).unwrap();
+            std::mem::swap(main, &mut **render.resource_mut::<MainWorld>());
+            main.clear_trackers();
+        }
+        fn slot(render: &World, e: Entity) -> Option<u16> {
+            render.resource::<RenderVisibilityRanges>().lod_index_for_entity(e.into()).map(|i| i.get())
+        }
+        fn fade(main: &mut World, cell: &[Entity], k: u8) {
+            for &e in cell {
+                main.entity_mut(e).insert(drawn(k));
+            }
+        }
+
+        let (mut main, mut render) = (World::new(), World::new());
+        render.init_resource::<MainWorld>();
+        render.init_resource::<RenderVisibilityRanges>();
+        let rest = main.spawn(drawn(STEPS)).id();
+        let cell: Vec<Entity> = (0..3).map(|_| main.spawn(drawn(0)).id()).collect();
+        extract(&mut main, &mut render);
+        let at_rest = slot(&render, rest);
+        assert!(at_rest.is_some());
+
+        let mut slots = vec![slot(&render, cell[0]).unwrap()];
+        for k in 1..=STEPS {
+            fade(&mut main, &cell, k);
+            extract(&mut main, &mut render);
+            let s = slot(&render, cell[0]).unwrap();
+            assert!(cell.iter().all(|&e| slot(&render, e) == Some(s)), "step {k}: the cell's meshes share a slot");
+            assert_eq!(slots.contains(&s) || Some(s) == at_rest, k == STEPS, "step {k} has a slot of its own");
+            assert_eq!(slot(&render, rest), at_rest, "step {k}: the mesh at rest keeps its slot");
+            assert!(render.resource::<RenderVisibilityRanges>().entity_has_crossfading_visibility_ranges(cell[0].into()));
+            slots.push(s);
+        }
+        assert_eq!(slots.last().copied(), at_rest, "fully drawn, the cell has the slot of the meshes at rest");
+
+        // Out again: every step's slot is the one it had on the way in.
+        for k in (0..STEPS).rev() {
+            fade(&mut main, &cell, k);
+            extract(&mut main, &mut render);
+            assert_eq!(slot(&render, cell[2]), Some(slots[k as usize]), "step {k} on the way out");
+        }
+        // A frame with no change leaves everything as it was.
+        extract(&mut main, &mut render);
+        assert_eq!((slot(&render, cell[2]), slot(&render, rest)), (Some(slots[0]), at_rest));
+
+        main.despawn(cell[0]);
+        main.entity_mut(cell[1]).remove::<VisibilityRange>();
+        extract(&mut main, &mut render);
+        assert_eq!((slot(&render, cell[0]), slot(&render, cell[1])), (None, None));
+        assert_eq!((slot(&render, cell[2]), slot(&render, rest)), (Some(slots[0]), at_rest));
+    }
 }
