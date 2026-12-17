@@ -624,6 +624,13 @@ impl Game<'_> {
     /// Allies of actors in a fight take it up (module notes): called after a round of
     /// measurements, before [`Game::settle_awareness`]. Returns how many joined.
     pub fn call_allies(&mut self) -> usize {
+        // All four kinds of help need a target in a combat state or a Hurt alarm.
+        // An escort can respond to Hurt before its charge leaves Normal.
+        if !self.awareness.actors.values().any(|a| {
+            (a.state.in_combat() && !a.targets.is_empty()) || a.alarms.iter().any(|alarm| alarm.cause == Cause::Hurt)
+        }) {
+            return 0;
+        }
         let mut fights: Vec<(FormId, Foes)> = self
             .awareness
             .actors
@@ -658,16 +665,10 @@ impl Game<'_> {
             fights.push((FormId::PLAYER_REF, player_foes));
         }
         let mut joined = 0;
-        // Who perceives whom (detected, seen or heard), in one pass over the pairs, each
-        // victim's watchers in the pairs' order [engineering choice: one scan per victim
-        // over every pair was a fifth of a 50-a-side battle's detection, CPU profile
-        // 2026-10-23]. Each helper's Assistance is read once.
+        // Assisting changes alarms and grudges, never the detection pairs. Share
+        // this round's snapshot with the danger, escort and teammate passes.
         let mut watching: HashMap<FormId, Vec<FormId>> = HashMap::new();
-        for ((w, t), (d, _)) in &self.detection.pairs {
-            if d.band == Band::Detected {
-                watching.entry(*t).or_default().push(*w);
-            }
-        }
+        let observers = self.assist_observers(|w, t| watching.entry(t).or_default().push(w));
         let mut assistance_of: HashMap<FormId, i64> = HashMap::new();
         // Who would attack whom, worked out once per pair while no grudge is added: a
         // grudge is the only thing this loop changes that it depends on (`Game::would_attack`),
@@ -680,8 +681,8 @@ impl Game<'_> {
             if foes.is_empty() {
                 continue;
             }
-            let watchers = watching.get(&victim).cloned().unwrap_or_default();
-            for helper in watchers {
+            let Some(watchers) = watching.get(&victim) else { continue };
+            for &helper in watchers {
                 if helper == FormId::PLAYER_REF || self.is_dead(helper) || !self.present(helper) || self.combat_disabled(helper) {
                     continue;
                 }
@@ -751,10 +752,27 @@ impl Game<'_> {
                 }
             }
         }
-        joined += self.join_against_dangers();
-        joined += self.escorts_assist();
+        joined += self.join_against_dangers(&watching);
+        joined += self.escorts_assist_from(&observers);
         // The player's teammates take up the player's fights (`crate::followers`).
-        joined + self.teammates_assist()
+        joined + self.teammates_assist_from(&observers)
+    }
+
+    /// Every possible escort or teammate must at least notice its charge or leader.
+    /// Pairs are ordered by (observer, target), so consecutive deduplication gives
+    /// the same FormID order as the full reference scan. Each rule still checks
+    /// the exact pair and band. Ordinary allies and danger require Detected.
+    pub(crate) fn assist_observers(&self, mut detected: impl FnMut(FormId, FormId)) -> Vec<FormId> {
+        let mut observers = Vec::new();
+        for (&(w, t), (d, _)) in &self.detection.pairs {
+            if d.band != Band::Hidden && observers.last() != Some(&w) {
+                observers.push(w);
+            }
+            if d.band == Band::Detected {
+                detected(w, t);
+            }
+        }
+        observers
     }
 
     /// An actor running an Accompany, Escort or Follow package ([`CHARGE_PACKAGES`]) takes
@@ -764,11 +782,15 @@ impl Game<'_> {
     /// escort holds a grudge and is alarmed at the attacker's position, as an assisting
     /// ally is. Returns how many joined.
     pub fn escorts_assist(&mut self) -> usize {
-        let escorts: Vec<(FormId, FormId)> = self
-            .extra
+        let observers = self.assist_observers(|_, _| {});
+        self.escorts_assist_from(&observers)
+    }
+
+    fn escorts_assist_from(&mut self, observers: &[FormId]) -> usize {
+        let escorts: Vec<(FormId, FormId)> = observers
             .iter()
-            .filter_map(|(id, e)| {
-                let def = self.package_def(&e.current_package?)?;
+            .filter_map(|id| {
+                let def = self.package_def(&self.extra.get(id)?.current_package?)?;
                 CHARGE_PACKAGES.contains(&def.ty).then_some((*id, def))
             })
             .filter_map(|(id, def)| self.package_target(id, def).map(|t| (id, t)))
@@ -867,7 +889,7 @@ impl Game<'_> {
 
     /// Actors that detect an attacker which would attack them too join the fight against
     /// it (module notes, "A danger to itself"). Returns how many joined.
-    fn join_against_dangers(&mut self) -> usize {
+    fn join_against_dangers(&mut self, watching: &HashMap<FormId, Vec<FormId>>) -> usize {
         // Who fights whom: each attacker in a combat state and its targets.
         let fights: Vec<(FormId, FormId)> = self
             .awareness
@@ -877,19 +899,10 @@ impl Game<'_> {
             .flat_map(|(id, a)| a.targets.keys().map(move |t| (*id, *t)))
             .collect();
         let mut joined = 0;
-        // Each attacker's watchers in the pairs' order, from one pass over the pairs: a
-        // pass per fight was 7.5-10.6 ms of a 50-a-side battle's measurement [observed
-        // 2026-11-07, #1799]. Nothing below changes the pairs.
-        let mut watching: HashMap<FormId, Vec<FormId>> = HashMap::new();
-        for ((w, t), (d, _)) in &self.detection.pairs {
-            if d.band == Band::Detected {
-                watching.entry(*t).or_default().push(*w);
-            }
-        }
         for (attacker, victim) in fights {
             let Some(at) = self.world.peek(attacker).map(|s| s.pos).or_else(|| self.world.placed.get(attacker).map(|p| p.pos)) else { continue };
-            let watchers = watching.get(&attacker).cloned().unwrap_or_default();
-            for helper in watchers {
+            let Some(watchers) = watching.get(&attacker) else { continue };
+            for &helper in watchers {
                 // Another actor's fight counts only when it is the watcher's own.
                 if victim != FormId::PLAYER_REF && helper != victim {
                     continue;
