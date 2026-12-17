@@ -99,6 +99,11 @@ impl DistantTrees {
         self.count = 0;
     }
 
+    /// Choose the cells again at the next update; what is drawn stays until then.
+    pub(crate) fn choose_again(&mut self) {
+        self.centre = None;
+    }
+
     /// Take the reach now wanted: when it differs from the one the cells were chosen for,
     /// the choice is made again at the next update (even in the same camera cell). Returns
     /// the earlier reach when it changed.
@@ -278,6 +283,10 @@ pub fn update_distant_trees(
     let (flag, far) = (lod.settings.trees, lod.settings.far);
     let dist = reach(flag, far, distances.map_or_else(|| start_part(flag, far), |d| d.trees));
     let lod = &mut *lod;
+    // Hidden with the rest of the distant land while indoors (`LodState::shelve`).
+    if lod.shelved() {
+        return;
+    }
     let trees = &mut lod.trees;
     if !lod.enabled || dist <= 0.0 || drawn.streamer.interior.is_some() {
         if !trees.drawn.is_empty() {
@@ -286,6 +295,7 @@ pub fn update_distant_trees(
         return;
     }
     let (Ok(root), Ok(cam)) = (root.single(), camera.single()) else { return };
+    let root = crate::lod::held_by(&mut lod.holder, &mut commands, root);
     let g = bevy_to_game(cam.translation());
     let c = cell_of(g.x, g.y);
     if let Some(was) = trees.follow_reach(dist).filter(|was| *was > 0.0) {

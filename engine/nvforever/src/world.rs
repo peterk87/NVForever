@@ -2381,7 +2381,13 @@ pub fn apply_place_swap(
     let interior = streamer.interior;
     sky.set_interior(interior.and_then(|id| effective_cell_lighting(&world, game, id)));
     sky.interior_grade = interior.and_then(|id| crate::sky::SkyState::cell_grade(world.lo, world.schema, id));
-    lod.set_enabled(&mut commands, interior.is_none() && !args.no_lod);
+    if args.no_lod {
+        lod.set_enabled(&mut commands, false);
+    } else if interior.is_none() {
+        lod.unshelve(&mut commands, entered);
+    } else {
+        lod.shelve(&mut commands);
+    }
     info!("seamless: {:?} drawn as the current place (slot {:?}), {:?} kept as the staged place (slot {:?})", swap.to, slots.current, swap.from, slots.staged);
 }
 
@@ -4336,6 +4342,42 @@ pub(crate) mod tests {
         assert_eq!((w.resource::<Streamer>().interior, w.resource::<StagedStreamer>().0.loaded.get(&(1, 2))), (Some(SHACK), Some(&street)));
         assert_eq!(w.resource::<Streamer>().travels, 4);
         assert!(!w.resource::<crate::lod::LodState>().enabled, "indoors: the distant LOD off");
+    }
+
+    /// The distant land stays through a seamless door: hidden indoors, not despawned, and
+    /// drawn again outdoors; a travel or the LOD switched off removes it.
+    #[test]
+    fn the_distant_land_is_hidden_indoors_and_kept() {
+        let (mut app, [shack, street_root, ..]) = swapping();
+        let cross = |app: &mut App, to_street: bool| {
+            let swap = if to_street { out_of_the_shack(SwapMode::Cut) } else { PlaceSwap { from: OUTSIDE, to: Location { world: WORLD, interior: Some(SHACK) }, door: 0x11, partner: 0x10, cell: SHACK, feet: [0.0; 3], heading_deg: 0.0, mode: SwapMode::Cut } };
+            app.world_mut().write_message(swap);
+            app.update();
+        };
+        cross(&mut app, true);
+        let w = app.world_mut();
+        let chunk = w.spawn_empty().id();
+        let holder = w.resource_scope(|w, mut lod: Mut<crate::lod::LodState>| crate::lod::held_by(&mut lod.holder, &mut w.commands(), street_root));
+        w.flush();
+        w.entity_mut(holder).add_child(chunk);
+        for _ in 0..2 {
+            cross(&mut app, false);
+            let w = app.world();
+            assert!(w.resource::<crate::lod::LodState>().shelved() && w.resource::<crate::lod::LodState>().chosen_chunks().is_empty());
+            assert!(w.get_entity(chunk).is_ok(), "nothing despawned");
+            assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Hidden));
+            cross(&mut app, true);
+            let w = app.world();
+            assert!(w.resource::<crate::lod::LodState>().enabled && !w.resource::<crate::lod::LodState>().shelved());
+            assert_eq!(w.get::<Visibility>(holder), Some(&Visibility::Inherited));
+            assert_eq!(w.get::<ChildOf>(holder).map(ChildOf::parent), Some(street_root), "under the street's root, not the shack's ({shack})");
+        }
+        cross(&mut app, false);
+        let w = app.world_mut();
+        w.resource_scope(|w, mut lod: Mut<crate::lod::LodState>| lod.set_enabled(&mut w.commands(), false));
+        w.flush();
+        assert!(w.get_entity(chunk).is_err() && w.get_entity(holder).is_err(), "switched off: gone");
+        assert!(!w.resource::<crate::lod::LodState>().shelved());
     }
 
     /// #5771: behind a held crossing's black, the exterior entered is waited for around the

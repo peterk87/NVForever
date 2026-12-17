@@ -309,6 +309,12 @@ struct BlockEntities {
     drawn: bool,
 }
 
+/// The entity the distant land hangs under ([`LodState::holder`]), made under `root` the
+/// first time.
+pub(crate) fn held_by(holder: &mut Option<Entity>, commands: &mut Commands, root: Entity) -> Entity {
+    *holder.get_or_insert_with(|| commands.spawn((Name::new("Distant land"), Transform::IDENTITY, Visibility::Inherited, ChildOf(root))).id())
+}
+
 fn despawn_all(commands: &mut Commands, entities: impl IntoIterator<Item = Entity>) {
     for e in entities {
         commands.entity(e).despawn();
@@ -346,6 +352,9 @@ pub struct LodState {
     pub gen: Option<GenState>,
     /// Distant tree billboards (treelod.rs).
     pub trees: crate::treelod::DistantTrees,
+    /// The entity everything above hangs under, a child of the exterior's root ([`held_by`]):
+    /// hidden as one while the player is indoors behind a seamless door ([`LodState::shelve`]).
+    pub(crate) holder: Option<Entity>,
     /// Game terrain chunks drawn (and per level, finest first), generated terrain
     /// chunks and object blocks drawn.
     pub chunks: usize,
@@ -622,6 +631,7 @@ impl LodState {
             put_off_runs: HashMap::new(),
             gen,
             trees: Default::default(),
+            holder: None,
             chunks: 0,
             levels: [0; 4],
             generated: 0,
@@ -658,10 +668,49 @@ impl LodState {
             despawn_all(commands, b.entities.into_iter().chain(b.pieces.into_iter().map(|(_, e)| e)));
         }
         self.trees.clear(commands);
+        if let Some(h) = self.holder.take() {
+            commands.entity(h).despawn();
+        }
         self.chunks = 0;
         self.levels = [0; 4];
         self.generated = 0;
         self.blocks = 0;
+    }
+
+    /// Indoors through a seamless door: the distant land is hidden, not removed, so the
+    /// frame of the crossing does not despawn it all (hundreds of chunks, blocks and tree
+    /// cells) and the way back out does not build it again [engineering choice: the crossing's
+    /// frame took 42 ms, about a quarter of it despawning; 2026-12-17]. A travel, another
+    /// worldspace or the LOD switched off still removes it ([`LodState::set_enabled`]).
+    pub fn shelve(&mut self, commands: &mut Commands) {
+        self.enabled = false;
+        self.choose_again();
+        if let Some(h) = self.holder {
+            commands.entity(h).insert(Visibility::Hidden);
+        }
+    }
+
+    /// Outdoors again through a seamless door, under `root`: what [`LodState::shelve`] hid is
+    /// drawn again, and the next update changes only what the new place needs otherwise.
+    pub fn unshelve(&mut self, commands: &mut Commands, root: Entity) {
+        self.enabled = true;
+        self.choose_again();
+        if let Some(h) = self.holder {
+            commands.entity(h).insert((Visibility::Inherited, ChildOf(root)));
+        }
+    }
+
+    /// Whether the distant land is kept hidden ([`LodState::shelve`]).
+    pub fn shelved(&self) -> bool {
+        !self.enabled && self.holder.is_some()
+    }
+
+    /// Nothing chosen (water.rs draws none under it); the next update chooses.
+    fn choose_again(&mut self) {
+        self.centre = None;
+        self.chosen.clear();
+        self.choice += 1;
+        self.trees.choose_again();
     }
 
     /// Terrain chunks drawn per level, for the overlay and logs.
@@ -967,6 +1016,7 @@ pub fn update_lod(
     }
     contents.follow(&lod.world_name, lod.origin);
     let (Ok(root), Ok(cam)) = (root.single(), camera.single()) else { return };
+    let root = held_by(&mut lod.holder, &mut commands, root);
     let update_started = std::time::Instant::now();
     let g = bevy_to_game(cam.translation());
     let c = cell_of(g.x, g.y);
