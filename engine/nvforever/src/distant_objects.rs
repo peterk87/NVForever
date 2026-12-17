@@ -932,8 +932,12 @@ impl DistantState {
         self.fitting = None;
         self.fit_wanted = false;
         self.rebuild.clear();
-        self.listing.clear();
-        self.listed.clear();
+        // Freed on the read pool: a whole reach's lists took over a millisecond of the
+        // frame a door was crossed in.
+        let lists = (std::mem::take(&mut self.listing), std::mem::take(&mut self.listed));
+        if !lists.0.is_empty() || !lists.1.is_empty() {
+            nvf_assets::read_pool::read_pool().spawn(async move { drop(lists) }).detach();
+        }
         self.judged = None;
         self.credit = None;
         self.want_for = None;
