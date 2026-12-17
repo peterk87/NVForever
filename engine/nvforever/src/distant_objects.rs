@@ -662,6 +662,25 @@ impl Retained {
     }
 }
 
+/// This cell needed a replacement that could not start until another cell
+/// released the predecessor credit. Keep only that decision, never a plan.
+/// A weak reference distinguishes a new list even after the old list goes.
+#[derive(Debug)]
+struct CreditWait {
+    list: std::sync::Weak<CellList>,
+    now: Stamp,
+    segment: Option<bool>,
+    simulated: bool,
+    refused_fits: bool,
+}
+
+impl CreditWait {
+    fn matches(&self, list: &Arc<CellList>, now: Stamp, segment: Option<bool>, simulated: bool, refused_fits: bool) -> bool {
+        self.now == now && self.segment == segment && self.simulated == simulated
+            && self.refused_fits == refused_fits && std::ptr::eq(self.list.as_ptr(), Arc::as_ptr(list))
+    }
+}
+
 /// One drawn distant cell.
 #[derive(Debug)]
 pub struct CellState {
@@ -674,6 +693,9 @@ pub struct CellState {
     under: bool,
     /// What it drew of each reference.
     plan: HashMap<u32, Choice>,
+    /// Valid only for this cell's unchanged plan. Model overrides invalidate
+    /// this in `mark_overridden`; replacing the cell drops it.
+    credit_wait: Option<CreditWait>,
     /// What its plan was judged for, and its block's answer then.
     stamp: Stamp,
     segment: Option<bool>,
@@ -1305,16 +1327,29 @@ pub fn stream(
             break;
         };
         let segment = blocks.segment(c);
+        let mut refused_fits = false;
+        if replaces {
+            st.rebuild.remove(&c);
+            if let Some(s) = st.cells.get(&c) {
+                // Of the live budget only this threshold affects rebuild_unneeded.
+                refused_fits = s.refused_min.is_some_and(|m| m <= FULL_TRIANGLE_BUDGET.saturating_sub(budget.total()));
+                if st.credit.is_some_and(|held| held != c)
+                    && s.credit_wait.as_ref().is_some_and(|w| w.matches(&list, now, segment, simulated, refused_fits)) {
+                    st.rebuild.insert(c);
+                    continue;
+                }
+            }
+        }
         let before = if replaces { st.cells.get(&c).map(|s| &s.plan) } else { None };
         let plan = plan_cell(&list, c, judged, &st.ratios, segment, before, &skip);
         if replaces {
-            st.rebuild.remove(&c);
             // The same planned set, and no model refused for the budget that fits in the
             // remaining room now (read from the live budget, after earlier cells spawned).
             let room = FULL_TRIANGLE_BUDGET.saturating_sub(budget.total());
             let same = st.cells.get(&c).is_some_and(|s| rebuild_unneeded(&drawn_set(&list, &plan), &s.plan, s.refused_min, room));
             if same {
                 if let Some(s) = st.cells.get_mut(&c) {
+                    s.credit_wait = None;
                     s.stamp = now;
                     s.segment = segment;
                     s.dirty = false;
@@ -1327,6 +1362,9 @@ pub fn stream(
             let prev_tris = st.cells.get(&c).map_or(0, CellState::full_tris);
             let has_full = plan.iter().any(|&(_, ch)| ch == Choice::Full);
             if rebuild_waits_for_credit(c, st.credit, prev_tris, has_full) {
+                if let Some(s) = st.cells.get_mut(&c) {
+                    s.credit_wait = Some(CreditWait { list: Arc::downgrade(&list), now, segment, simulated, refused_fits });
+                }
                 st.rebuild.insert(c);
                 continue;
             }
@@ -1785,6 +1823,8 @@ fn mark_refused(st: &mut DistantState, room: u64) {
 /// override came or went): judged again.
 fn mark_overridden(st: &mut DistantState, changed: &HashSet<u32>) {
     for s in st.cells.values_mut() {
+        // A new list may include references absent from the current drawing.
+        s.credit_wait = None;
         if changed.iter().any(|r| s.plan.contains_key(r)) {
             s.dirty = true;
         }
@@ -1978,6 +2018,7 @@ fn finish(commands: &mut Commands, st: &mut DistantState, c: Grid, sp: CellSpawn
         leaving: false,
         under: false,
         plan: sp.drawn,
+        credit_wait: None,
         stamp: sp.stamp,
         segment: sp.segment,
         flagged,
@@ -2976,6 +3017,7 @@ mod tests {
             leaving: false,
             under: false,
             plan: HashMap::new(),
+            credit_wait: None,
             stamp: Stamp::default(),
             segment: None,
             flagged: false,
@@ -2987,6 +3029,28 @@ mod tests {
             old_applied: None,
             extent: None,
         }
+    }
+
+    #[test]
+    fn credit_wait_expires_on_each_plan_input_and_on_override_changes() {
+        let list = Arc::new(CellList::default());
+        let now = Stamp { centre: (1, 2), ratios: 7 };
+        let w = CreditWait { list: Arc::downgrade(&list), now, segment: Some(true), simulated: false, refused_fits: true };
+        assert!(w.matches(&list.clone(), now, Some(true), false, true));
+        assert!(!w.matches(&Arc::new(CellList::default()), now, Some(true), false, true));
+        assert!(!w.matches(&list, Stamp { centre: (1, 3), ..now }, Some(true), false, true));
+        assert!(!w.matches(&list, Stamp { ratios: 8, ..now }, Some(true), false, true));
+        assert!(!w.matches(&list, now, Some(false), false, true));
+        assert!(!w.matches(&list, now, None, false, true));
+        assert!(!w.matches(&list, now, Some(true), true, true));
+        assert!(!w.matches(&list, now, Some(true), false, false));
+        let mut st = DistantState::default();
+        let mut s = drawn_cell(10, None);
+        s.credit_wait = Some(w);
+        st.cells.insert((8, 2), s);
+        mark_overridden(&mut st, &HashSet::from([9]));
+        assert!(st.cells[&(8, 2)].credit_wait.is_none());
+        assert!(!st.cells[&(8, 2)].dirty, "a changed id outside the drawn plan does not force a rebuild");
     }
 
     fn a_spawn(grid: Grid, replaces: bool, full_tris: u64) -> CellSpawn {
