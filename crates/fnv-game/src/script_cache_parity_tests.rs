@@ -245,9 +245,10 @@ fn build_fixture() -> Fixture {
     Fixture { data, forms, refs }
 }
 
-fn run_scenario(f: &Fixture, cached: bool) -> (Vec<(String, f64)>, BTreeSet<FormId>, Vec<(FormId, FormId)>, Vec<FormId>, Vec<FormId>) {
-    let mut cfg = GameConfig::default();
-    cfg.frame_seconds = 0.05;
+type ScenarioResult = (Vec<(String, f64)>, BTreeSet<FormId>, Vec<(FormId, FormId)>, Vec<FormId>, Vec<FormId>);
+
+fn run_scenario(f: &Fixture, cached: bool) -> ScenarioResult {
+    let cfg = GameConfig { frame_seconds: 0.05, ..GameConfig::default() };
     let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), cfg);
     g.script_cache_enabled = Some(cached);
     g.start_quest(QUEST_A);

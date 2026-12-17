@@ -198,7 +198,7 @@ const SCAN_PACKAGE: FormId = FormId(0x8002);
 
 /// Two interior cells of placed actors (`A*`, `B*`) and a thing that is no actor.
 fn placed_actors_game() -> (GameData, FormStore, RefTable) {
-    use crate::{data::ActorDef, package::PackageDef};
+    use crate::package::PackageDef;
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
     let schema = Schema::load_dir(root.join("fnv")).unwrap();
@@ -231,7 +231,7 @@ fn placed_actors_game() -> (GameData, FormStore, RefTable) {
     let refs = RefTable::build(&lo, &schema);
     let mut data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
     data.package_defs.insert(SCAN_PACKAGE, PackageDef::default());
-    data.actors.entry(SCAN_NPC).or_insert_with(ActorDef::default).packages = vec![SCAN_PACKAGE];
+    data.actors.entry(SCAN_NPC).or_default().packages = vec![SCAN_PACKAGE];
     (data, forms, refs)
 }
 
