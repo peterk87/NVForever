@@ -2104,6 +2104,18 @@ impl Combat {
         Some((model.to_owned(), night_vision))
     }
 
+    /// A hint for the model reader, once per change of weapon or mods. The actual
+    /// aim still resolves live script overrides even when the weapon stays put.
+    pub fn scope_to_warm(&self, seen: &mut Option<(FormId, u8)>, game: Option<&fnv_game::Game<'_>>) -> Option<String> {
+        let key = self.weapon.map(|id| (id, self.mods));
+        if *seen == key {
+            return None;
+        }
+        *seen = key;
+        let (w, _) = self.sight_fov_with(game)?;
+        self.player_scope(w, game).map(|(model, _)| model)
+    }
+
     /// The gun in use has a scope (weapon-scopes.md §2), including live Has Scope and
     /// Sight FOV edits [design, #6867].
     pub fn player_weapon_scoped(&self, game: Option<&fnv_game::Game<'_>>) -> bool {
