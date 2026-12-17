@@ -3199,7 +3199,10 @@ pub struct SavedLambda {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handle: Option<u32>,
     pub unit: String,
-    pub lambda: fnv_script::ir::XExpr,
+    /// Keep the immutable expression alive for the writer without deep-copying
+    /// the script tree on the game thread. Serde's rc support writes the inner
+    /// value, so older snapshots and explicit handles use the same format.
+    pub lambda: Arc<fnv_script::ir::XExpr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inst: Option<InstKey>,
 }
@@ -10828,7 +10831,9 @@ impl<'a> Game<'a> {
     /// temporary scene clones (and carried temporary MISC items) are omitted from
     /// the save copy by the policy in docs/spec-notes/temporary-scene-bases.md.
     pub fn checked_snapshot(&self) -> Result<GameSnapshot, String> {
+        let t0 = std::time::Instant::now();
         let snapshot = self.snapshot();
+        let taken = t0.elapsed();
         let unsupported = snapshot
             .sim
             .refs
@@ -10847,6 +10852,16 @@ impl<'a> Game<'a> {
         self.log_temporary_scene_omission(&snapshot);
         self.validate_retired_scene_bases(&snapshot)?;
         self.log_combat_style_snapshot_loss();
+        // Where a save's main-thread time goes (it stalls a frame: 40-45 ms with 14k
+        // changed references, the main cause of frames over 50 ms in play).
+        tracing::info!(
+            "save snapshot: taken in {:.1} ms, checked in {:.1} ms ({} references, {} script instances, {} effects)",
+            taken.as_secs_f64() * 1e3,
+            (t0.elapsed() - taken).as_secs_f64() * 1e3,
+            snapshot.sim.refs.len(),
+            snapshot.instances.len(),
+            snapshot.effects.len()
+        );
         Ok(snapshot)
     }
 
@@ -10902,7 +10917,7 @@ impl<'a> Game<'a> {
             retired_scene_bases,
             clone_sequence_floor,
             ext: self.ext.clone(),
-            lambdas: self.lambdas.iter().map(|d| SavedLambda { handle: Some(d.handle), unit: d.key.clone(), lambda: (*d.lambda).clone(), inst: d.inst }).collect(),
+            lambdas: self.lambdas.iter().map(|d| SavedLambda { handle: Some(d.handle), unit: d.key.clone(), lambda: Arc::clone(&d.lambda), inst: d.inst }).collect(),
             // A created reference deleted since keeps no variables: its FormID is not
             // used again, so they could never be read.
             nx: crate::nvse_nx::NxVars(self.nx.0.iter().filter(|(id, _)| !sim.deleted_created.contains_key(id)).map(|(k, v)| (*k, v.clone())).collect()),
@@ -10915,7 +10930,13 @@ impl<'a> Game<'a> {
             sim,
             quests: self.quests.to_map(),
             instances: self.instances.iter().map(|(k, v)| (*k, v.clone())).collect(),
-            extra: self.extra.refs.iter().filter(|(id, _)| !omitted_misc.contains(*id)).map(|(&id, e)| (id, e.clone())).collect(),
+            extra: if omitted_misc.is_empty() {
+                // No temporary references to drop. Clone the tree directly
+                // without first collecting its large values in a scratch Vec.
+                self.extra.refs.clone()
+            } else {
+                self.extra.refs.iter().filter(|(id, _)| !omitted_misc.contains(*id)).map(|(&id, e)| (id, e.clone())).collect()
+            },
             player: self.player.clone(),
             form_lists: self.form_lists.clone(),
             loaded_cells: self.loaded_cells.clone(),
@@ -11008,10 +11029,10 @@ impl<'a> Game<'a> {
             // lambda of that number is still this code: a save from before the numbering
             // reads every lambda as number 0, and an edited plugin can number other code
             // the same; those get a new ID with the current code when made.
-            if let Some(u) = unit.filter(|u| unit_lambda(u, &l.lambda).is_some_and(|now| now == l.lambda)) {
+            if let Some(u) = unit.filter(|u| unit_lambda(u, &l.lambda).is_some_and(|now| now == *l.lambda)) {
                 g.lambda_ids.entry(lambda_key(u, &l.lambda, l.inst)).or_insert(handle);
             }
-            g.lambdas.push(LambdaDef { handle, unit, key: l.unit.clone(), lambda: std::sync::Arc::new(l.lambda.clone()), inst: l.inst, capture_slot: None });
+            g.lambdas.push(LambdaDef { handle, unit, key: l.unit.clone(), lambda: Arc::clone(&l.lambda), inst: l.inst, capture_slot: None });
         }
         g.nx = s.nx.clone();
         g.other.persistent_overrides = s.persistent_overrides.iter().map(|(&id, &on)| (id, on)).collect();

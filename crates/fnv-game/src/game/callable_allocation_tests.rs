@@ -318,3 +318,30 @@ fn fixture() -> (fnv_sim::FormStore, fnv_sim::RefTable, GameData) {
     let data = GameData::build(&lo, &schema, table, &json, &refs);
     (forms, refs, data)
 }
+
+#[test]
+fn snapshot_shares_immutable_lambda_code_and_keeps_the_legacy_json() {
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let maker = "Begin Function {}\nSetFunctionValue (Begin Function {}\nSetFunctionValue 7\nEnd)\nEnd\n";
+    let token = g.run_query(maker, Default::default()).unwrap();
+    let saved = g.checked_snapshot().unwrap();
+    assert_eq!(saved.lambdas.len(), 1);
+    let entry = &saved.lambdas[0];
+    assert_eq!(token, fnv_script::vm::XVal::Ref(entry.handle.unwrap()));
+    assert!(Arc::ptr_eq(&entry.lambda, &g.lambdas[0].lambda));
+    let expected = serde_json::to_vec(g.lambdas[0].lambda.as_ref()).unwrap();
+    drop(g);
+    // The writer can outlive the game. It must still emit an expression, not
+    // an ID, an extra wrapper, or a dependency on the old runtime.
+    let encoded = std::thread::spawn(move || serde_json::to_vec(&saved).unwrap()).join().unwrap();
+    let decoded: GameSnapshot = serde_json::from_slice(&encoded).unwrap();
+    let entry = &decoded.lambdas[0];
+    let value = serde_json::to_value(entry).unwrap();
+    let old: fnv_script::ir::XExpr = serde_json::from_value(value["lambda"].clone()).unwrap();
+    assert_eq!(serde_json::to_vec(&old).unwrap(), expected);
+    let world = World::restore(&forms, &refs, &decoded.sim).unwrap();
+    let restored = Game::restore(&data, world, Default::default(), &decoded).unwrap();
+    assert!(Arc::ptr_eq(&restored.lambdas[0].lambda, &entry.lambda));
+    assert_eq!(restored.checked_snapshot().unwrap().lambdas, decoded.lambdas);
+}
