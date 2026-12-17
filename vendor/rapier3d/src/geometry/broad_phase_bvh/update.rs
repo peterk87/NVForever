@@ -324,9 +324,16 @@ impl BroadPhaseBvh {
             // beyond the (amortized) buffer.
             let mut candidates = core::mem::take(&mut self.candidates_workspace);
             candidates.clear();
+            // Leaves in InteractionGroups::none() fail every groups test,
+            // including mixed And/Or rules. Queries still need the leaves.
             self.tree
-                .traverse_bvtt_single_tree::<{ Self::CHANGE_DETECTION_ENABLED }>(
+                .traverse_bvtt_single_tree_filtered::<{ Self::CHANGE_DETECTION_ENABLED }>(
                     &mut self.workspace,
+                    |index| {
+                        colliders.get_unknown_gen(index).is_some_and(|(co, _)| {
+                            co.flags.collision_groups != crate::geometry::InteractionGroups::none()
+                        })
+                    },
                     &mut |co1, co2| candidates.push((co1, co2)),
                 );
             candidates
