@@ -33,8 +33,13 @@ use bevy::pbr::MaterialGate;
 use bevy::prelude::*;
 use nvf_assets::nif_material::{Falloff, MaterialOverride, NifMaterial, SeeThroughNoShadow};
 use nvf_assets::nif_surface_blend::{ContactShape, ContactWidths, NifBlendMaterial, NifSurfaceBlend, Shading, DEFAULT_RESOLUTION, RESOLUTIONS};
+// Asset and entity IDs are engine-owned keys; lookup still checks full equality.
+// Keep the publication maps on their original hasher: traversal order decides
+// which clones consume the coverage budget first.
+use bevy::platform::collections::{HashMap as IdMap, HashSet as IdSet, hash_map::Entry};
 use std::collections::{HashMap, HashSet};
-use std::hash::{DefaultHasher, Hash, Hasher};
+use bevy::platform::hash::{DefaultHasher, FixedHasher};
+use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -439,7 +444,8 @@ pub struct BlendCensus {
 struct SourceStamp(u64);
 impl SourceStamp {
     fn of(m: &NifMaterial) -> Self {
-        let mut h = DefaultHasher::new();
+        // This stamp is local to the live conversion and never persisted.
+        let mut h = FixedHasher.build_hasher();
         let norm_f32 = |v: f32| if v == 0.0 { 0u32 } else if v.is_nan() { f32::NAN.to_bits() } else { v.to_bits() };
         let hash_f32 = |h: &mut DefaultHasher, v: f32| norm_f32(v).hash(h);
         let hash_vec2 = |h: &mut DefaultHasher, v: Vec2| { hash_f32(h, v.x); hash_f32(h, v.y); };
@@ -554,7 +560,9 @@ impl Census {
             BaseType::Stat => self.stat_shapes += 1,
             BaseType::Scol => self.scol_shapes += 1,
         }
-        self.excluded += usize::from(mask != 0);
+        // An eligible shape contributes only to the base-type totals.
+        if mask == 0 { return; }
+        self.excluded += 1;
         self.pending += usize::from(mask & reason::MISSING_SOURCE != 0);
         for (n, (bit, _)) in self.reasons.iter_mut().zip(reason::NAMES) {
             *n += usize::from(mask & bit != 0);
@@ -643,9 +651,11 @@ const SHAPE_LINES: usize = 2048;
 struct Variants {
     generation: u64,
     readiness: Option<BlendReadiness>,
-    publications: HashMap<AssetId<NifBlendMaterial>, crate::terrain_surface::PublishedSurface>,
-    ordinary_seen: HashMap<Entity, u32>,
-    materials: HashMap<AssetId<NifMaterial>, (Handle<NifBlendMaterial>, SourceStamp)>,
+    /// Copies of one immutable publication share its keys and detail tables. The
+    /// verification aid retains an independent snapshot per clone as a reference.
+    publications: HashMap<AssetId<NifBlendMaterial>, Arc<crate::terrain_surface::PublishedSurface>>,
+    ordinary_seen: IdMap<Entity, u32>,
+    materials: IdMap<AssetId<NifMaterial>, (Handle<NifBlendMaterial>, SourceStamp)>,
     /// Monotonic revision bumped when `materials` or `publications` keys change or when
     /// `follow_coverage` / `restrict_clone` edits an existing clone in place, so
     /// `extract_readiness` and `acknowledge_materials` re-check readiness while changed
@@ -661,23 +671,23 @@ struct Variants {
     last: Option<LastPass>,
     /// Each source material the last full pass read, with what it read of it
     /// ([`fingerprint`]), compared when the material store changed.
-    watched: HashMap<AssetId<NifMaterial>, Fingerprint>,
+    watched: IdMap<AssetId<NifMaterial>, Fingerprint>,
     /// The ordinary material each census-only shape drew in the last full pass
     /// ([`CensusDrawn`]).
-    census_drawn: HashMap<Entity, AssetId<NifMaterial>>,
+    census_drawn: IdMap<Entity, AssetId<NifMaterial>>,
     /// One publication of each key in [`Self::publications`], and the coverage last put on
     /// that key's clones (`None`: mixed or unknown masks) ([`follow_coverage`]).
-    surfaces: HashMap<PublicationKey, (crate::terrain_surface::PublishedSurface, Option<u32>)>,
+    surfaces: HashMap<PublicationKey, (Arc<crate::terrain_surface::PublishedSurface>, Option<u32>)>,
     /// Full passes the gate called for since the blend turned on (tests and the verify
     /// line; the verify aid's passes in skipped frames are `verify.skipped`).
     passes: u64,
     verify: Verify,
     /// Reusable scratch sets for [`full_pass`] so passes do not allocate 4-5 HashSets
     /// per frame or re-scan all tracked entities to retain `materials`/`publications`.
-    scratch_ordinary_live: HashSet<Entity>,
-    scratch_sources: HashSet<AssetId<NifMaterial>>,
-    scratch_live: HashSet<AssetId<NifBlendMaterial>>,
-    scratch_kept: HashSet<PublicationKey>,
+    scratch_ordinary_live: IdSet<Entity>,
+    scratch_sources: IdSet<AssetId<NifMaterial>>,
+    scratch_live: IdSet<AssetId<NifBlendMaterial>>,
+    scratch_kept: IdSet<PublicationKey>,
 }
 
 /// A publication's identity: its revision and colour atlas (the revision alone already
@@ -695,7 +705,9 @@ fn publication_key(p: &crate::terrain_surface::PublishedSurface) -> PublicationK
 /// material) is watched without its stamp: such a shape becomes allowed only through a
 /// change of its reasons or its source loading (this fingerprint), a temporary marker's
 /// removal, its ordinary material component, its `BlendShape` or its `BlendCensus` added,
-/// replaced or removed, each a trigger of its own.
+/// replaced or removed, each a trigger of its own. A source with no clone and
+/// no creation budget left can wait for its stamp: an allowed shape in this
+/// state always leaves the pass pending, so the next pass runs regardless.
 type Fingerprint = Option<(u32, Option<SourceStamp>)>;
 fn fingerprint(source: Option<&NifMaterial>, stamped: bool) -> Fingerprint {
     source.map(|m| (material_reasons(m), stamped.then(|| SourceStamp::of(m))))
@@ -706,12 +718,12 @@ fn stamped(seen: &Fingerprint) -> bool {
 }
 /// Records what a shape read of its source: with the stamp when the shape may blend; a
 /// source read both ways keeps the stamp.
-fn watch(watched: &mut HashMap<AssetId<NifMaterial>, Fingerprint>, id: AssetId<NifMaterial>, source: Option<&NifMaterial>, allowed: bool) {
+fn watch(watched: &mut IdMap<AssetId<NifMaterial>, Fingerprint>, id: AssetId<NifMaterial>, source: Option<&NifMaterial>, allowed: bool) {
     match watched.entry(id) {
-        std::collections::hash_map::Entry::Occupied(mut e) => {
+        Entry::Occupied(mut e) => {
             if allowed && !stamped(e.get()) { e.insert(fingerprint(source, true)); }
         }
-        std::collections::hash_map::Entry::Vacant(e) => { e.insert(fingerprint(source, allowed)); }
+        Entry::Vacant(e) => { e.insert(fingerprint(source, allowed)); }
     }
 }
 
@@ -720,13 +732,13 @@ fn watch(watched: &mut HashMap<AssetId<NifMaterial>, Fingerprint>, id: AssetId<N
 /// `SourceStamp::of` at most once per distinct allowed source material per pass,
 /// recording the exact same `watched` [`Fingerprint`] entries as [`watch`].
 fn watch_lookup(
-    watched: &mut HashMap<AssetId<NifMaterial>, Fingerprint>,
+    watched: &mut IdMap<AssetId<NifMaterial>, Fingerprint>,
     id: AssetId<NifMaterial>,
     source: Option<&NifMaterial>,
     allowed_if_zero_mat_reasons: bool,
 ) -> (u32, Option<SourceStamp>) {
     match watched.entry(id) {
-        std::collections::hash_map::Entry::Occupied(mut e) => match e.get_mut() {
+        Entry::Occupied(mut e) => match e.get_mut() {
             Some((reasons, stamp_opt)) => {
                 let r = *reasons;
                 if allowed_if_zero_mat_reasons && r == 0 {
@@ -745,7 +757,7 @@ fn watch_lookup(
             }
             None => (reason::MISSING_SOURCE, None),
         },
-        std::collections::hash_map::Entry::Vacant(e) => match source {
+        Entry::Vacant(e) => match source {
             Some(m) => {
                 let r = material_reasons(m);
                 let stamp = (allowed_if_zero_mat_reasons && r == 0).then(|| SourceStamp::of(m));
@@ -835,21 +847,21 @@ impl Verify {
 
 /// [design] Asset IDs alone cross this acknowledgement boundary; main-world handles
 /// in candidates and BlendShape keep both image generations alive until the switch.
-/// Stored behind an `Arc<HashSet<_>>` so `full_pass` locks once per pass to clone the `Arc`
+/// Stored behind an `Arc<IdSet<_>>` so `full_pass` locks once per pass to clone the `Arc`
 /// and checks each shape lock-free while `acknowledge_materials` swaps in a new set.
 #[derive(Resource, Clone, Default)]
 pub(crate) struct BlendReadiness {
-    ready: Arc<std::sync::Mutex<Arc<HashSet<AssetId<NifBlendMaterial>>>>>,
+    ready: Arc<std::sync::Mutex<Arc<IdSet<AssetId<NifBlendMaterial>>>>>,
     settled: Arc<std::sync::atomic::AtomicU64>,
     /// Test aid only (the crossing driver, terrain_surface.rs `Crossing`): the step whose
     /// new materials are held unacknowledged, 0 for none ([`acknowledgeable`]).
     hold: Arc<std::sync::atomic::AtomicU64>,
 }
 impl BlendReadiness {
-    fn lock_ready(&self) -> std::sync::MutexGuard<'_, Arc<HashSet<AssetId<NifBlendMaterial>>>> {
+    fn lock_ready(&self) -> std::sync::MutexGuard<'_, Arc<IdSet<AssetId<NifBlendMaterial>>>> {
         self.ready.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
-    pub(crate) fn snapshot(&self) -> Arc<HashSet<AssetId<NifBlendMaterial>>> {
+    pub(crate) fn snapshot(&self) -> Arc<IdSet<AssetId<NifBlendMaterial>>> {
         Arc::clone(&self.lock_ready())
     }
     pub(crate) fn usable(&self, id: AssetId<NifBlendMaterial>) -> bool { self.lock_ready().contains(&id) }
@@ -865,9 +877,9 @@ impl BlendReadiness {
 }
 #[derive(Resource, Default)]
 struct ReadinessInput {
-    ids: HashSet<AssetId<NifBlendMaterial>>,
-    ages: HashMap<AssetId<NifBlendMaterial>, u32>,
-    steps: HashMap<AssetId<NifBlendMaterial>, u64>,
+    ids: IdSet<AssetId<NifBlendMaterial>>,
+    ages: IdMap<AssetId<NifBlendMaterial>, u32>,
+    steps: IdMap<AssetId<NifBlendMaterial>, u64>,
     delay: u32,
     ids_rev: u64,
 }
@@ -943,7 +955,7 @@ fn acknowledge_materials(
     input.steps.retain(|id, _| ids.contains(id));
     // Built outside the lock and swapped in: the main world's conversion takes one Arc
     // snapshot per pass while this runs beside it (pipelined rendering).
-    let mut ready = HashSet::with_capacity(ids.len());
+    let mut ready = IdSet::with_capacity(ids.len());
     let all_count = ids.len();
     for id in ids {
         let age = input.ages.entry(id).or_default();
@@ -1566,7 +1578,12 @@ fn full_pass(
         let source = materials.get(&shape.original);
         let (mask, cached_stamp) = if fast_pass {
             let owned = if temporary { reason::TEMPORARY } else { 0 };
-            let (mat_reasons, stamp) = watch_lookup(&mut variants.watched, id, source, recorded == 0 && !temporary);
+            // Once the clone budget is spent, an unmade source can neither
+            // supply a handle nor be rebuilt this frame. Keep its reasons and
+            // census current; hash its fields when we can actually use them.
+            let need_stamp = recorded == 0 && !temporary
+                && (o.created < create_budget || cache.published.is_none() || variants.materials.contains_key(&id));
+            let (mat_reasons, stamp) = watch_lookup(&mut variants.watched, id, source, need_stamp);
             (recorded | owned | mat_reasons, stamp)
         } else {
             let mask = shape_mask(recorded, temporary, source);
@@ -1589,9 +1606,9 @@ fn full_pass(
             continue;
         };
         o.census.admit(source);
-        let stamp = cached_stamp.unwrap_or_else(|| SourceStamp::of(source));
-        let handle = match variants.materials.get(&id) {
-            Some((handle, made)) if *made == stamp => Some(handle.clone()),
+        let stamp = if fast_pass { cached_stamp } else { Some(SourceStamp::of(source)) };
+        let handle = match stamp.and_then(|s| variants.materials.get(&id).filter(|(_, made)| *made == s)) {
+            Some((handle, _)) => Some(handle.clone()),
             // [design] #2956: every new clone is prepared by the renderer in the frame
             // after; a publication replaces the clone of every blended source at once (a
             // thousand or more around Primm: 50-120 ms frames at each cell crossing).
@@ -1600,16 +1617,19 @@ fn full_pass(
             _ if o.created >= create_budget => None,
             _ => {
                 let handle = blends.add(enabled_material(source, c, surface));
-                variants.publications.insert(handle.id(), surface.clone());
                 // enabled_material starts this clone at surface.coverage. Adding a
                 // matching clone does not invalidate the whole publication. The
                 // next follow still compares this mask to the current live mask.
-                let (_, applied) = variants.surfaces.entry(publication_key(surface))
-                    .or_insert_with(|| (surface.clone(), Some(surface.coverage)));
+                let (shared, applied) = variants.surfaces.entry(publication_key(surface))
+                    .or_insert_with(|| (Arc::new(surface.clone()), Some(surface.coverage)));
                 if *applied != Some(surface.coverage) {
                     *applied = None;
                 }
-                variants.materials.insert(id, (handle.clone(), stamp));
+                // Keep the immutable snapshot until its last drawable clone goes
+                // away, even if the cache has published a replacement meanwhile.
+                let publication = if variants.verify.on { Arc::new(surface.clone()) } else { Arc::clone(shared) };
+                variants.publications.insert(handle.id(), publication);
+                variants.materials.insert(id, (handle.clone(), stamp.unwrap_or_else(|| SourceStamp::of(source))));
                 variants.id_rev = variants.id_rev.wrapping_add(1);
                 o.created += 1;
                 Some(handle)
@@ -1691,7 +1711,7 @@ fn full_pass(
         }
         o.dropped += dropped;
         variants.scratch_kept.clear();
-        variants.scratch_kept.extend(variants.publications.values().map(publication_key));
+        variants.scratch_kept.extend(variants.publications.values().map(|p| publication_key(p)));
         let kept = &variants.scratch_kept;
         variants.surfaces.retain(|key, _| kept.contains(key));
     } else {
@@ -1711,7 +1731,7 @@ fn full_pass(
             variants.id_rev = variants.id_rev.wrapping_add(1);
         }
         o.dropped += dropped;
-        let kept: HashSet<PublicationKey> = variants.publications.values().map(publication_key).collect();
+        let kept: HashSet<PublicationKey> = variants.publications.values().map(|p| publication_key(p)).collect();
         variants.surfaces.retain(|key, _| kept.contains(key));
     }
     o
@@ -2253,6 +2273,31 @@ mod tests {
     }
 
     #[test]
+    fn deferred_stamps_pick_up_in_place_edits_before_a_candidate_is_made() {
+        let mut app = conversion_app();
+        publish(&mut app);
+        let shapes: Vec<_> = (0..=nvf_blend_clone_budget()).map(|i| {
+            let m = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+            let e = app.world_mut().spawn((tracked(i, 0), BlendShape::new(m.clone()), MeshMaterial3d(m.clone()))).id();
+            (e, m)
+        }).collect();
+        app.update();
+        let v = app.world().resource::<Variants>();
+        let waiting: Vec<_> = shapes.iter().filter(|(_, m)| !v.materials.contains_key(&m.id())).collect();
+        assert_eq!(waiting.len(), 1);
+        let (e, m) = waiting[0];
+        assert!(v.last.as_ref().unwrap().pending);
+        assert_eq!(stamped(&v.watched[&m.id()]), !nvf_blend_fast_pass());
+        app.world_mut().resource_mut::<Assets<NifMaterial>>().get_mut(m).unwrap().base.depth_bias = -3.5;
+        app.update();
+        let v = app.world().resource::<Variants>();
+        assert!(!v.last.as_ref().unwrap().pending);
+        assert!(stamped(&v.watched[&m.id()]));
+        let h = &app.world().get::<MeshMaterial3d<NifBlendMaterial>>(*e).unwrap().0;
+        assert_eq!(app.world().resource::<Assets<NifBlendMaterial>>().get(h).unwrap().base.depth_bias, -3.5);
+    }
+
+    #[test]
     fn census_counts_tracked_shapes_through_publication_arrivals_changes_and_removal() {
         let mut app = conversion_app();
         let (add, opaque, missing) = {
@@ -2422,6 +2467,39 @@ mod tests {
             assert_eq!(app.world().resource::<Assets<NifBlendMaterial>>().len(), 1);
         }
     }
+    #[test]
+    fn clones_share_a_publication_until_its_last_drawable_is_replaced() {
+        let mut app = conversion_app();
+        app.world_mut().resource_mut::<Variants>().verify.on = false;
+        publish(&mut app);
+        let entities = [0, 1].map(|_| {
+            let m = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+            app.world_mut().spawn((BlendShape::new(m.clone()), MeshMaterial3d(m))).id()
+        });
+        app.update();
+        let variants = app.world().resource::<Variants>();
+        let (shared, _) = variants.surfaces.values().next().unwrap();
+        assert_eq!(variants.publications.len(), 2);
+        assert!(variants.publications.values().all(|p| Arc::ptr_eq(p, shared)));
+        let old = Arc::downgrade(shared);
+        let ready = BlendReadiness::default();
+        app.world_mut().resource_mut::<Variants>().readiness = Some(ready.clone());
+        // Same atlas, new revision. Keep the old snapshot through partial swaps.
+        app.world_mut().resource_mut::<SurfaceCache>().published.as_mut().unwrap().revision += 1;
+        app.update();
+        for (i, e) in entities.into_iter().enumerate() {
+            assert_eq!(app.world().resource::<Variants>().surfaces.len(), 2);
+            assert!(old.upgrade().is_some());
+            let id = app.world().get::<BlendShape>(e).unwrap().original.id();
+            let next = app.world().resource::<Variants>().materials[&id].0.id();
+            ready.mark_ready(next);
+            app.update();
+            assert_eq!(app.world().get::<BlendShape>(e).unwrap().enabled.as_ref().unwrap().id(), next);
+            assert_eq!(old.upgrade().is_some(), i == 0);
+        }
+        assert_eq!(app.world().resource::<Variants>().surfaces.len(), 1);
+    }
+
     #[test]
     fn replacement_keeps_old_clone_and_images_until_prepared_acknowledgement() {
         let mut app = conversion_app();
@@ -3083,12 +3161,12 @@ mod tests {
         let id = store.add(NifMaterial::default()).id();
         let source = store.get(id);
         for order in [[false, true], [true, false]] {
-            let mut watched = HashMap::new();
+            let mut watched = IdMap::new();
             for allowed in order { watch(&mut watched, id, source, allowed); }
             assert!(stamped(&watched[&id]), "{order:?}");
             assert_eq!(watched[&id], fingerprint(source, true));
         }
-        let mut watched = HashMap::new();
+        let mut watched = IdMap::new();
         for _ in 0..2 { watch(&mut watched, id, source, false); }
         assert!(!stamped(&watched[&id]), "kept-out readers alone record no stamp");
     }

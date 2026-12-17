@@ -51,7 +51,7 @@ fn follow_coverage_in_place_edit_and_asset_modified_invalidate_settled_readiness
 
     let mut blends = Assets::<NifBlendMaterial>::default();
     let cache = SurfaceCache::default();
-    let surface = crate::terrain_surface::PublishedSurface::default();
+    let surface = Arc::new(crate::terrain_surface::PublishedSurface::default());
     let mut mat = enabled_material(&NifMaterial::default(), parse("24:status").unwrap(), &surface);
     // Make the clone's current coverage differ from `cache.coverage_for(&surface)` (0)
     // so `restrict_clone` edits it in place through `blends.get_mut`.
@@ -129,6 +129,7 @@ fn coverage_budget_resumes_across_two_revisions_of_one_atlas() {
         let mut surface = crate::terrain_surface::PublishedSurface::default();
         surface.revision = u64::from(mask);
         surface.coverage = mask;
+        let surface = Arc::new(surface);
         variants.surfaces.insert(publication_key(&surface), (surface.clone(), None));
         for _ in 0..3 {
             let mut mat = enabled_material(&NifMaterial::default(), parse("24:status").unwrap(), &surface);
@@ -159,6 +160,7 @@ fn a_partial_coverage_walk_cannot_skip_a_return_to_the_old_mask() {
     let mut blends = Assets::<NifBlendMaterial>::default();
     let mut surface = crate::terrain_surface::PublishedSurface::default();
     surface.coverage = 3;
+    let surface = Arc::new(surface);
     let key = publication_key(&surface);
     let mut handles = Vec::new();
     for _ in 0..3 {
@@ -170,11 +172,40 @@ fn a_partial_coverage_walk_cannot_skip_a_return_to_the_old_mask() {
     // In a context-free fixture coverage_for reads the stored mask. Model
     // the live mask retreating for one frame, then returning to its old value.
     for mask in [1, 3] {
-        variants.surfaces.get_mut(&key).unwrap().0.coverage = mask;
-        for p in variants.publications.values_mut() { p.coverage = mask; }
+        Arc::make_mut(&mut variants.surfaces.get_mut(&key).unwrap().0).coverage = mask;
+        for p in variants.publications.values_mut() { Arc::make_mut(p).coverage = mask; }
         assert_eq!(follow_coverage(&cache, &mut variants, &mut blends, 1), 1);
     }
     for h in &handles {
         assert_eq!(blends.get(h).unwrap().extension.mesh_terrain_origin.z, 3.0);
     }
+}
+
+#[test]
+fn source_stamp_tracks_texture_slot_order_and_normalizes_float_edits() {
+    let mut images = Assets::<Image>::default();
+    let choices = [None, Some(images.add(Image::default())), Some(images.add(Image::default())), Some(Handle::default())];
+    let mut m = NifMaterial::default();
+    let mut seen = HashSet::new();
+    // Two different asset indices, the UUID handle and an empty slot. Moving
+    // a texture to a different slot must count even when the set stays fixed.
+    for code in 0..choices.len().pow(8) {
+        let mut k = code;
+        let b = &mut m.base;
+        for slot in [
+            &mut b.base_color_texture, &mut b.emissive_texture, &mut b.metallic_roughness_texture, &mut b.normal_map_texture,
+            &mut b.occlusion_texture, &mut b.specular_texture, &mut b.specular_tint_texture, &mut b.depth_map,
+        ] {
+            *slot = choices[k % choices.len()].clone();
+            k /= choices.len();
+        }
+        assert!(seen.insert(SourceStamp::of(&m).0), "texture assignment {code}");
+    }
+    let mut depth = |v| {
+        m.base.depth_bias = v;
+        SourceStamp::of(&m)
+    };
+    assert_eq!(depth(-0.0), depth(0.0));
+    assert_eq!(depth(f32::NAN), depth(f32::from_bits(0xffd0_0000)));
+    assert_ne!(depth(1.0), depth(f32::from_bits(1.0f32.to_bits() + 1)));
 }
