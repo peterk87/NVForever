@@ -32,16 +32,46 @@ pub fn collider(grid: (i32, i32), heights: &[f32], k: f32) -> ColliderBuilder {
     collider_surface(grid, &Surface::stored(heights), k)
 }
 
+/// All surfaces of one resolution have identical xy and triangle order. Only
+/// the vertex remap and edge lookup slots survive from one LAND to another.
+/// Rebuild every normal and the full BVH with the actual heights.
+fn surface_mesh(vertices: &[Vector], surface: &Surface) -> Option<rapier3d::parry::shape::TriMesh> {
+    use rapier3d::parry::shape::TriMeshHeightLayout;
+    use std::sync::OnceLock;
+    type Plan = OnceLock<Option<TriMeshHeightLayout>>;
+    static STORED: Plan = Plan::new();
+    static TWICE: Plan = Plan::new();
+    static FOUR: Plan = Plan::new();
+    let layout = match surface.side() {
+        33 => &STORED,
+        65 => &TWICE,
+        129 => &FOUR,
+        _ => return None,
+    };
+    layout.get_or_init(|| TriMeshHeightLayout::new(vertices, &surface.triangles())).as_ref()?.build(vertices)
+}
+
+/// `NVF_PHYS_GRID_LAYOUT=0` builds every cell's collider from scratch, to compare.
+fn layout_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PHYS_GRID_LAYOUT").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The terrain collider of the exterior cell at `grid` on `surface` (stored or smoothed),
 /// placed in world space; lengths multiplied by `k` as in [`collider`].
 pub fn collider_surface(grid: (i32, i32), surface: &Surface, k: f32) -> ColliderBuilder {
-    let vertices = (0..surface.heights().len())
+    let vertices: Vec<_> = (0..surface.heights().len())
         .map(|i| {
             let [x, y, z] = surface.vertex(i);
             Vector::new(x, y, z) * k
         })
         .collect();
     let origin = Vector::new(grid.0 as f32 * CELL_SIZE, grid.1 as f32 * CELL_SIZE, 0.0) * k;
+    if layout_enabled() {
+        if let Some(mesh) = surface_mesh(&vertices, surface) {
+            return ColliderBuilder::new(rapier3d::parry::shape::SharedShape::new(mesh)).translation(origin);
+        }
+    }
     ColliderBuilder::trimesh_with_flags(vertices, surface.triangles(), TriMeshFlags::FIX_INTERNAL_EDGES)
         .expect("the landscape grid is a valid mesh")
         .translation(origin)
