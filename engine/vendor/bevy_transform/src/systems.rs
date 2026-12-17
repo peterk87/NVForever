@@ -710,29 +710,23 @@ mod parallel {
             .matched();
 
             let mut last_child = None;
-            let new_children = children_iter.filter_map(
-                |(child, (transform, mut global_transform, tree), (children, child_of))| {
-                    if static_optimizations.is_enabled()
-                        && !tree.is_changed()
-                        && !p_global_transform.is_changed()
-                    {
-                        // Static scene optimization
-                        return None;
-                    }
-                    assert_eq!(child_of.parent(), parent);
-
-                    // Transform prop is expensive - this helps avoid updating entire subtrees if
-                    // the GlobalTransform is unchanged, at the cost of an added equality check.
-                    global_transform.set_if_neq(p_global_transform.mul_transform(*transform));
-
-                    children.map(|children| {
-                        // Only continue propagation if the entity has children.
-                        last_child = Some((child, global_transform, children));
-                        child
-                    })
-                },
-            );
-            outbox.extend(new_children);
+            // Keep the query tuple in this loop. Passing it through filter_map
+            // and Vec::extend can leave a separate call for every child.
+            let parent_changed = p_global_transform.is_changed();
+            let visit_all = !static_optimizations.is_enabled() || parent_changed;
+            for (child, (transform, mut global_transform, tree), (children, child_of)) in
+                children_iter
+            {
+                if !visit_all && !tree.is_changed() {
+                    continue;
+                }
+                assert_eq!(child_of.parent(), parent);
+                global_transform.set_if_neq(p_global_transform.mul_transform(*transform));
+                if let Some(children) = children {
+                    last_child = Some((child, global_transform, children));
+                    outbox.push(child);
+                }
+            }
 
             if depth >= max_depth || last_child.is_none() {
                 break; // Don't remove anything from the outbox or send any chunks, just exit.
