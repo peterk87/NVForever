@@ -1537,7 +1537,10 @@ pub fn usable(ui: &Ui, menu: TileId, w: &Written, tab: usize, pieces: &[Piece]) 
         _ => None,
     };
     let map = match world {
-        Some(s) => Some((world_shows(ui, s, pieces)?, hint_boxes(ui))),
+        Some(s) => {
+            let window = world_shows(ui, s, pieces)?;
+            Some((window, hint_boxes(ui, window, &w.tabs)))
+        }
         None => None,
     };
     Ok(Checked { rows: rows.len(), rows_in_clip, hit_tests: wanted.len() + optional.len(), pane, missed, wave, map })
@@ -1580,15 +1583,47 @@ fn shown_box(ui: &Ui, t: TileId) -> Option<Rect> {
     items.iter().filter(|i| i.visible && i.rect.width > 0.0 && i.rect.height > 0.0).map(|i| rect(&i.rect)).reduce(|a, b| a.union(b))
 }
 
-/// The hints that show and take the pointer, by their boxes as laid out (canvas units): the
-/// pointer over one is the hint's, never the map's (`data::on_button`).
-fn hint_boxes(ui: &Ui) -> Vec<Rect> {
-    BUTTONS
+/// A tile's full clickable footprint (canvas units): its own `(origin, width, height)` when
+/// positive (covering a `hotrect`'s clickable padding even when its hover box is hidden),
+/// unioned with [`shown_box`] so protruding children (such as button labels) are included too.
+fn control_box(ui: &Ui, t: TileId) -> Option<Rect> {
+    let own = {
+        let (w, h) = (num(ui, t, "width"), num(ui, t, "height"));
+        if w > 0.0 && h > 0.0 {
+            let (x, y) = origin(ui, t);
+            Some(Rect::new(x as f32, y as f32, (x + w) as f32, (y + h) as f32))
+        } else {
+            None
+        }
+    };
+    let children = shown_box(ui, t);
+    match (own, children) {
+        (Some(a), Some(b)) => Some(a.union(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The hints (and any interactive tab buttons overlapping `window`) that show and take the
+/// pointer, by their boxes as laid out (canvas units): the pointer over one belongs to that
+/// control, never to the map behind it (`data::on_button`) [design]. Existing `BUTTONS` hints
+/// keep their exact `visible` + `target` filtering and `shown_box` bounds unchanged. On stock
+/// XML `MM_Tabline` sits below the map clip window, so only `BUTTONS` are published; mods such as
+/// Vanilla UI Plus extend the map clip window behind `MM_Tabline`, so visible interactive
+/// (`target`) tab controls intersecting `window` are appended to stop tab clicks leaking through
+/// to marker placement.
+fn hint_boxes(ui: &Ui, window: Rect, tabs: &[RowTile<usize>]) -> Vec<Rect> {
+    let buttons = BUTTONS
         .iter()
         .filter_map(|(name, _)| resolve_tile(ui, &button_path(name)))
         .filter(|&b| ui.tile(b).get("visible").is_some_and(Value::truthy) && ui.tile(b).get("target").is_some_and(Value::truthy))
-        .filter_map(|b| shown_box(ui, b))
-        .collect()
+        .filter_map(|b| shown_box(ui, b));
+    let tab_rects = tabs
+        .iter()
+        .map(|row| row.tile)
+        .filter(|&t| shown_up(ui, t) && ui.tile(t).get("target").is_some_and(Value::truthy))
+        .filter_map(|t| control_box(ui, t))
+        .filter(|r| !r.intersect(window).is_empty());
+    buttons.chain(tab_rects).collect()
 }
 
 /// Whether the World Map shows what it stands for, and its window (canvas units): the window laid
@@ -2590,9 +2625,15 @@ pub(crate) fn feed(mut script: ResMut<ScriptState>, switch: Res<TileMenus>, from
                 data.push_act(act);
             }
             DataTile::Tab(i) => {
+                if by_pointer {
+                    data.cancel_map_click();
+                }
                 out.tabs.write(PipBoyInput::Tab(i));
             }
             DataTile::Button(slot) => {
+                if by_pointer {
+                    data.cancel_map_click();
+                }
                 if let Some((_, kind)) = hints.iter().find(|(s, _)| *s == slot) {
                     data.push_act(Act::Button(*kind));
                 }
@@ -4668,5 +4709,101 @@ mod tests {
         check(50.0, 570.0, true, None, bottom);
         check(20.0, 600.0, true, Some(HEADLINE_RECT), bottom);
         check(20.0, 600.0, true, Some(TABLINE), top);
+    }
+
+    #[test]
+    fn map_tab_buttons_are_excluded_from_overlapping_map_clicks() {
+        let mut ui = tree_changed(with_world);
+        // Extend the World Map clip window behind MM_Tabline (as UI mods like Vanilla UI Plus do).
+        let world_clip = ui.find_tile(WORLD_CLIP).unwrap();
+        let tabline = resolve_tile(&ui, TABLINE).unwrap();
+        let clip_origin = origin(&ui, world_clip);
+        let tab_origin = origin(&ui, tabline);
+        let tab_height = num(&ui, tabline, "height").max(60.0);
+        let extended_height = (tab_origin.1 - clip_origin.1) + tab_height;
+        ui.write_changed(world_clip, "height", Value::Num(extended_height));
+        ui.update();
+
+        let mut t = MapTiles::default();
+        run(&mut ui, Some(world(1.0, [0.5, 0.5], Vec::new())), &mut t).unwrap();
+
+        let (window, rects) = t.written.counted.map.clone().expect("world map layout published");
+        let world_tab_tile = t.written.tabs[data::WORLD].tile;
+        let world_tab_box = control_box(&ui, world_tab_tile).expect("world tab box");
+        let tab_center = world_tab_box.center();
+
+        assert!(window.contains(tab_center), "extended map clip window overlaps MM_Tabline");
+        assert!(
+            rects.iter().any(|r| r.contains(tab_center)),
+            "published control rects must cover visible interactive World Map tab button"
+        );
+        // Open map canvas well above the tab line remains clickable and draggable.
+        let canvas_spot = Vec2::new(window.center().x, window.min.y + 40.0);
+        assert!(window.contains(canvas_spot));
+        assert!(
+            !rects.iter().any(|r| r.contains(canvas_spot)),
+            "open map canvas must not be blocked by tab or button rects"
+        );
+    }
+
+    #[test]
+    fn hint_buttons_preserve_original_shown_box_bounds() {
+        let mut ui = tree_changed(|x| {
+            // Make MM_ButtonX a hotrect with wider own dimensions than its rendered child text
+            // so control_box exceeds shown_box; BUTTONS must keep exact shown_box bounds.
+            with_world(x).replace(
+                r#"<image name="MM_ButtonX"><y>40</y><width>150</width><height>30</height><target>&true;</target><text name="button_text"><string><copy src="parent()" trait="string"/></string></text></image>"#,
+                r#"<hotrect name="MM_ButtonX"><y>40</y><width>400</width><height>200</height><target>&true;</target><text name="button_text"><width>80</width><height>20</height><string><copy src="parent()" trait="string"/></string></text></hotrect>"#,
+            )
+        });
+        let mut t = MapTiles::default();
+        run(&mut ui, Some(world(1.0, [0.5, 0.5], Vec::new())), &mut t).unwrap();
+
+        let button_x = resolve_tile(&ui, &button_path("MM_ButtonX")).unwrap();
+        let expected_shown = shown_box(&ui, button_x).expect("MM_ButtonX shown_box");
+        let expanded_control = control_box(&ui, button_x).expect("MM_ButtonX control_box");
+        assert!(
+            expanded_control.width() > expected_shown.width(),
+            "test fixture requires control_box to exceed shown_box"
+        );
+
+        let (_, rects) = t.written.counted.map.clone().expect("world map layout published");
+        assert_eq!(rects, vec![expected_shown], "BUTTONS hints must preserve exact shown_box bounds");
+    }
+
+    #[test]
+    fn non_interactive_overlapping_tab_does_not_suppress_map_input() {
+        let mut ui = tree_changed(with_world);
+        let world_clip = ui.find_tile(WORLD_CLIP).unwrap();
+        let tabline = resolve_tile(&ui, TABLINE).unwrap();
+        let clip_origin = origin(&ui, world_clip);
+        let tab_origin = origin(&ui, tabline);
+        let tab_height = num(&ui, tabline, "height").max(60.0);
+        ui.write_changed(world_clip, "height", Value::Num((tab_origin.1 - clip_origin.1) + tab_height));
+        ui.update();
+
+        let mut t = MapTiles::default();
+        run(&mut ui, Some(world(1.0, [0.5, 0.5], Vec::new())), &mut t).unwrap();
+
+        let world_tab_tile = t.written.tabs[data::WORLD].tile;
+        // Make the World Map tab visible but non-interactive (`target = false`).
+        ui.write_changed(world_tab_tile, "target", Value::Num(0.0));
+        ui.update();
+
+        let (window, _) = t.written.counted.map.clone().expect("world map layout published");
+        let rects = hint_boxes(&ui, window, &t.written.tabs);
+        let world_tab_box = control_box(&ui, world_tab_tile).expect("world tab box");
+        let tab_center = world_tab_box.center();
+        assert!(window.contains(tab_center), "tab still intersects the active map clip window");
+        assert!(
+            !rects.iter().any(|r| r.contains(tab_center)),
+            "visible non-interactive tab (target=false) must not suppress map input"
+        );
+        // Other visible interactive tabs intersecting window remain excluded.
+        let local_tab_box = control_box(&ui, t.written.tabs[data::LOCAL].tile).expect("local tab box");
+        assert!(
+            rects.iter().any(|r| r.contains(local_tab_box.center())),
+            "interactive sibling tab intersecting window must remain excluded"
+        );
     }
 }

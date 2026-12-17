@@ -1076,6 +1076,8 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         st.popup = None;
         st.travel_marker = None;
         st.press = None;
+        st.drag_from = None;
+        st.map_click = None;
     }
     if !st.was_open {
         st.was_open = true;
@@ -1291,6 +1293,14 @@ impl DataState {
     pub(crate) fn publish_map(&mut self, tab: usize, window: Rect, hints: Vec<Rect>) {
         self.map_window = Some((tab, window));
         self.button_rects = (tab, hints);
+    }
+
+    /// Cancel any in-flight map press, drag, or deferred map click after a UI tile control
+    /// (such as a tab button in `MM_Tabline` or a hint button) consumed the pointer click [design].
+    pub(crate) fn cancel_map_click(&mut self) {
+        self.press = None;
+        self.drag_from = None;
+        self.map_click = None;
     }
 
     /// The map on tab `tab` drawn from the file in another window than the one it was gathered in
@@ -6143,6 +6153,40 @@ mod tests {
             mouse(&mut w, false);
             page_frame(&mut w, tiles);
             assert!(w.resource::<DataState>().popup.is_none(), "tiles {tiles}: the hint's click");
+            // A drag starting inside an excluded tab/hint rect does not pan the map either.
+            let centre_before_excluded = w.resource::<DataState>().centre[WORLD];
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            w.resource_mut::<PipBoyScreen>().pointer = Some(at + Vec2::new(40.0, 0.0));
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none(), "tiles {tiles}: excluded control drag asks nothing");
+            assert_eq!(st.centre[WORLD], centre_before_excluded, "tiles {tiles}: excluded control suppresses map drag");
+            // A drag starting outside excluded button/tab bounds still pans the map cleanly.
+            let open_spot = at + Vec2::new(80.0, 0.0);
+            assert!(!hint.contains(open_spot));
+            w.resource_mut::<PipBoyScreen>().pointer = Some(open_spot);
+            let centre_before_open = w.resource::<DataState>().centre[WORLD];
+            mouse(&mut w, true);
+            page_frame(&mut w, tiles);
+            w.resource_mut::<PipBoyScreen>().pointer = Some(open_spot + Vec2::new(40.0, 0.0));
+            page_frame(&mut w, tiles);
+            mouse(&mut w, false);
+            page_frame(&mut w, tiles);
+            let st = w.resource::<DataState>();
+            assert!(st.popup.is_none(), "tiles {tiles}: open canvas drag asks nothing");
+            assert_ne!(st.centre[WORLD], centre_before_open, "tiles {tiles}: open canvas drag outside button/tab bounds still pans");
+            // Cancelling a map click after a UI tile control consumes it clears press/drag/click.
+            {
+                let mut st = w.resource_mut::<DataState>();
+                st.press = Some((at, 0.0));
+                st.drag_from = Some(at);
+                st.map_click = Some(WORLD);
+                st.cancel_map_click();
+                assert_eq!((st.press, st.drag_from, st.map_click), (None, None, None));
+            }
         }
     }
 
