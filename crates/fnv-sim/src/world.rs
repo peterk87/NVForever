@@ -3435,12 +3435,17 @@ impl<'a> World<'a> {
         deleted_created.extend(self.created().filter(|(id, s)| gone(id, s)).map(|(id, s)| (id, s.base)));
         let kept = |id: &FormId| !deleted_created.contains_key(id);
         let (clock_hour, clock_days_passed) = self.fine_clock.saved();
+        // changed() already walks the FormID index in order. Let BTreeMap
+        // bulk-load sorted input instead of sorting large, cloned RefStates.
+        // Filtering deleted refs loses the iterator's exact size hint.
+        let mut refs = Vec::with_capacity(self.refs.len());
+        refs.extend(self.changed().filter(|(id, s)| !gone(id, s)).map(|(id, s)| (id, s.clone())));
         Snapshot {
             format: SNAPSHOT_FORMAT.into(),
             config: self.cfg,
             rng_word_pos: self.rng.get_word_pos().to_string(),
             next_dynamic: self.next_dynamic,
-            refs: self.refs.iter().filter(|(id, s)| !gone(id, s)).map(|(&k, v)| (k, v.clone())).collect(),
+            refs: refs.into_iter().collect(),
             globals: self.globals.clone(),
             clock_hour,
             clock_days_passed,
