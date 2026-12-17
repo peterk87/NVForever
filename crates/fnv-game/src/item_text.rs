@@ -66,9 +66,38 @@ impl Game<'_> {
     /// is a Value Modifier, its magnitude and actor value, and whether it is detrimental
     /// [hypothesis, as the Pip-Boy's EFF list reads them].
     pub fn magic_changes(&self, item: FormId) -> Vec<Change> {
+        self.changes_of(item, &[])
+    }
+
+    /// Whether each effect of a magic item (in its EFID order) holds for `actor` now: its
+    /// conditions pass with `actor` as subject and target, by the game's own check
+    /// ([`Game::conditions_pass`], the one that holds a worn enchantment's effect inactive
+    /// and keeps it off the STATS page's EFF list, #2495). Empty for a form with no effects.
+    pub fn effects_holding(&mut self, actor: FormId, item: FormId) -> Vec<bool> {
+        let data = self.data;
+        let base = self.unclone(item);
+        let Some(list) = data.effect_items.get(&base) else { return Vec::new() };
+        list.iter()
+            .enumerate()
+            .map(|(index, e)| e.conditions.is_empty() || self.conditions_pass(&e.conditions, Some(actor), Some(actor), &format!("{} effect {index} (card)", data.name(base))))
+            .collect()
+    }
+
+    /// [`Game::magic_changes`] less the effects whose conditions fail for `actor` now
+    /// ([`Game::effects_holding`]): the glasses' Perception +2 only with Four Eyes
+    /// [hypothesis: the original's card hides them, #8387; docs/spec-notes/pipboy.md §5].
+    pub fn magic_changes_for(&mut self, actor: FormId, item: FormId) -> Vec<Change> {
+        let holding = self.effects_holding(actor, item);
+        self.changes_of(item, &holding)
+    }
+
+    /// The changes of the effects that hold (`holding[i]`; an effect past its end holds).
+    fn changes_of(&self, item: FormId, holding: &[bool]) -> Vec<Change> {
         let Some(list) = self.data.effect_items.get(&self.unclone(item)) else { return Vec::new() };
         list.iter()
-            .filter_map(|e| {
+            .enumerate()
+            .filter(|(i, _)| holding.get(*i).copied().unwrap_or(true))
+            .filter_map(|(_, e)| {
                 let m = self.magic_effect_def(e.effect)?;
                 let code = (m.archetype == ARCHETYPE_VALUE_MODIFIER).then(|| e.actor_value.or(m.actor_value)).flatten()?;
                 Some(Change { value: self.av_short_name(code), amount: f64::from(e.magnitude), detrimental: crate::aid::written_minus(code, m.has(MagicEffectDef::DETRIMENTAL)) })
@@ -78,6 +107,7 @@ impl Game<'_> {
 
     /// The effect line of an item's card for `actor`: an aid item's changes as taking it
     /// would make them ([`Game::aid_preview`]), else its enchantment's (apparel's EITM)
+    /// whose conditions pass for `actor` now ([`Game::magic_changes_for`], #8387)
     /// [hypothesis: the Pip-Boy's EFFECTS line]; "" for an item that changes nothing.
     pub fn item_effect_text(&mut self, actor: FormId, item: FormId) -> String {
         if self.data.effect_items.contains_key(&self.unclone(item)) {
@@ -91,6 +121,6 @@ impl Game<'_> {
             .then(|| self.object_effect(item))
             .flatten()
             .filter(|e| self.data.enchantment_types.get(e) == Some(&crate::abilities::ENCHANTMENT_APPAREL));
-        ench.map(|e| changes_text(&self.magic_changes(e))).unwrap_or_default()
+        ench.map(|e| changes_text(&self.magic_changes_for(actor, e))).unwrap_or_default()
     }
 }

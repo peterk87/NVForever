@@ -510,7 +510,15 @@ root's ECS `Visibility` synchronized with `Rig::shown`.
     file's `CI_ValueText` has a `wrapwidth`, documented, its look is not captured]) across
     the three cards on the first free row: an aid item's own effects, apparel's or a
     weapon's enchantment's (EITM), written as the STATS EFF list writes them ("HP +40",
-    "AGL -1") [observed: the owner's ITEMS screenshots, all five tabs]. WG and VAL are
+    "AGL -1") [observed: the owner's ITEMS screenshots, all five tabs]. An apparel
+    enchantment's effect whose conditions fail for the player now is left out, by the
+    check that holds a worn effect inactive (and off the EFF list, #2495): the plain
+    glasses' EnchFourEyesGlasses (Perception +2 only with `HasPerk FourEyes`) show no
+    effects without the trait, the Ballcap with Glasses' EnchFourEyesHat "PER +1" without
+    it and "PER +2" with it [hypothesis, #8387: the original's card is not read yet;
+    observer check 8387-four-eyes-glasses-card]; GetItemEffectString
+    (`Game::item_effect_text`) writes the same. A weapon's enchantment shows every effect
+    [design: its conditions are met against the target it hits, not the player]. WG and VAL are
     the stack's (the Stimpak's VAL 675 is 9 × 75; WG "--" for nothing) [observed: VAL;
     hypothesis: WG].
   - Ammo effect card lines (#2502): see the formatting and shared-card rule below

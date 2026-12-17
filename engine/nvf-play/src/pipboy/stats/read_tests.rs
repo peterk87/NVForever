@@ -475,3 +475,57 @@ fn only_aid_items_and_spells_are_sources_of_their_own_lines() {
     assert!(!listed_source(Some(*b"INGR")));
     assert!(!listed_source(None));
 }
+
+/// #8387: the ITEMS card leaves out an apparel enchantment's effect whose conditions fail
+/// for the player now, by the game's own check, as the EFF list does (#2495): the glasses'
+/// Perception +2 shows only with Luck 7 [hypothesis: the original's card hides them].
+/// Without the scripts' game every effect shows.
+#[test]
+fn the_item_card_leaves_out_an_effect_whose_condition_fails() {
+    use crate::pipboy::items::info_of;
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([plugin()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let mut forms = Forms::new(lo, schema);
+    let mut sim = SimState::new(lo, schema, &fnv_world::WorldIndex::default());
+    let mut script = ScriptState::over_plugins(plugins);
+    let row = |item: u32| crate::menu::model::Row {
+        item: FormId(item),
+        at: None,
+        name: "Thing".into(),
+        count: 1,
+        weight: None,
+        value: None,
+        kind: Some(fnv_sim::forms::ItemKind::Armor),
+        equipped: false,
+        quest: false,
+        condition: None,
+        icon: None,
+        price: None,
+        bartered: false,
+        loaded: false,
+        dim: false,
+        mods: 0,
+        mods_value: 0,
+        folder: None,
+        reference: None,
+        live: false,
+        source: None,
+        ysi: None,
+    };
+    let set_luck = |sim: &mut SimState, script: &mut ScriptState, v: f64| {
+        crate::script::with_world(script.rt.as_mut().unwrap(), sim, |rt| gf::set_actor_value_current(&mut rt.game, P, LUCK, v).unwrap());
+    };
+    set_luck(&mut sim, &mut script, 5.0);
+    assert_eq!(info_of(&row(GLASSES), None, &mut sim, Some(&mut forms), Some(&mut script)).effects, None);
+    // Effects without conditions always show.
+    let hat = info_of(&row(HAT), None, &mut sim, Some(&mut forms), Some(&mut script)).effects;
+    assert!(hat.as_deref().is_some_and(|t| t.matches('+').count() == 2), "{hat:?}");
+    assert_eq!(hat, info_of(&row(HAT), None, &mut sim, Some(&mut forms), None).effects);
+    set_luck(&mut sim, &mut script, 8.0);
+    let shown = info_of(&row(GLASSES), None, &mut sim, Some(&mut forms), Some(&mut script)).effects;
+    assert!(shown.as_deref().is_some_and(|t| t.ends_with("+2")), "{shown:?}");
+    // No game to ask: the card lists the effect as the record has it.
+    set_luck(&mut sim, &mut script, 5.0);
+    assert_eq!(info_of(&row(GLASSES), None, &mut sim, Some(&mut forms), None).effects, shown);
+}

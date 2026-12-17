@@ -57,6 +57,9 @@ pub struct Ench {
     pub name: String,
     pub apparel: bool,
     pub changes: Vec<(u16, f64, bool)>,
+    /// The index of each change's effect among the record's effects (its EFID's place),
+    /// for `fnv_game::Game::effects_holding` (#8387).
+    pub effects: Vec<usize>,
 }
 
 /// The records read so far.
@@ -161,9 +164,14 @@ impl Forms {
             out.name = f.string(b"FULL").unwrap_or_default();
             out.apparel = f.get(b"ENIT").and_then(|v| v.get("type").and_then(|t| t.as_str().map(|t| t == "Apparel"))).unwrap_or(false);
             let mut base = None;
+            // The EFIDs read so far that name a form: the game's effect list holds those.
+            let mut index = 0;
             for s in &f.subs {
                 match &s.sig {
-                    b"EFID" => base = f.decode(s).as_ref().and_then(formid_of).and_then(|l| global(self.lo, pi, l)),
+                    b"EFID" => {
+                        base = f.decode(s).as_ref().and_then(formid_of).and_then(|l| global(self.lo, pi, l));
+                        index += usize::from(base.is_some());
+                    }
                     b"EFIT" => {
                         let (Some(b), Some(v)) = (base.take(), f.decode(s)) else { continue };
                         let code = v.get("actor_value").and_then(|a| a.as_str()).and_then(gf::av_by_name);
@@ -171,6 +179,7 @@ impl Forms {
                         let (modifier, detrimental) = self.effect(b);
                         if let (true, Some(code)) = (modifier, code) {
                             out.changes.push((code, magnitude, fnv_game::aid::written_minus(code, detrimental)));
+                            out.effects.push(index - 1);
                         }
                     }
                     _ => {}

@@ -508,9 +508,26 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         }
         // Aid items carry their effects; apparel and weapons their enchantment's.
         let ench = if r.kind == Some(ItemKind::Aid) { Some(r.item.0) } else { forms.item_ench(r.item.0) };
-        if let Some(e) = ench.map(|e| forms.ench(e)).filter(|e| !e.changes.is_empty()) {
-            let changes: Vec<super::stats::model::Change> = e.changes.iter().map(|&(code, amount, detrimental)| super::stats::model::Change { value: forms.short_name(code), amount, detrimental }).collect();
-            i.effects = Some(super::stats::model::changes_text(&changes));
+        // An apparel enchantment's effect whose conditions fail for the player now is left
+        // out, by the game's own check (`fnv_game::Game::effects_holding`), as the EFF list
+        // leaves out an inactive one (#2495): plain glasses show no Perception +2 without
+        // Four Eyes [hypothesis: the original's card hides them, #8387;
+        // docs/spec-notes/pipboy.md §5]. Without the scripts' game every effect shows.
+        if let Some((id, e)) = ench.map(|id| (id, forms.ench(id))).filter(|(_, e)| !e.changes.is_empty()) {
+            let holding = script
+                .as_mut()
+                .and_then(|s| s.rt.as_mut())
+                .filter(|_| e.apparel)
+                .map(|rt| crate::script::with_world(rt, sim, |rt| rt.game.effects_holding(FormId::PLAYER_REF, FormId(id))))
+                .unwrap_or_default();
+            let changes: Vec<super::stats::model::Change> = e
+                .changes
+                .iter()
+                .zip(&e.effects)
+                .filter(|(_, index)| holding.get(**index).copied().unwrap_or(true))
+                .map(|(&(code, amount, detrimental), _)| super::stats::model::Change { value: forms.short_name(code), amount, detrimental })
+                .collect();
+            i.effects = (!changes.is_empty()).then(|| super::stats::model::changes_text(&changes));
         }
         // The player's Show Weapon Poison Effects tweak: a poisoned weapon's poison, its hits
         // left and its effects after the weapon's own (`fnv_game::weapon_poison`) [design:
