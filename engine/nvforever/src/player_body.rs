@@ -2756,7 +2756,7 @@ fn ensure_body(
     (parents, children): (Query<&ChildOf>, Query<&Children>),
     layered: Query<(), crate::place_layers::Layered>,
     (death, knock): (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
-    (mut script, real, mut last_look): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<f32>),
+    (mut script, real, mut last_look, mut kept): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<f32>, Local<Vec<Arc<nvf_assets::model::PreparedModel>>>),
 ) {
     let (Some(world), Ok(world_root)) = (world, root.single()) else { return };
     // [design, #5771] A seamless door's crossing makes the other world root the current one
@@ -2897,6 +2897,17 @@ fn ensure_body(
         // With the weapon's alternate textures for the view (texture-swaps.md §4).
         let swaps = weapon.map_or(&[][..], |id| world.actors.weapon_alt_textures(id, rig.view == View::First, weapon_mods));
         let pm = models.model_swapped(&path, rig.view == View::First, swaps);
+        // [engine choice] The last few weapon models drawn stay held, so the model cache
+        // does not let them go while the weapon is away (a view switch, holstering, a
+        // swap and back): each was prepared again on the main thread, 3-18 ms.
+        if let Some(pm) = &pm {
+            if !kept.iter().any(|k| Arc::ptr_eq(k, pm)) {
+                kept.push(pm.clone());
+                if kept.len() > 6 {
+                    kept.remove(0);
+                }
+            }
+        }
         match pm {
             Some(pm) => {
                 let holder = commands.spawn((Name::new(format!("Player weapon {path}")), Transform::IDENTITY, Visibility::Inherited)).id();

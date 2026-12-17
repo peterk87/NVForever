@@ -202,7 +202,7 @@ pub fn watch_cells(
         for ev in mesh_events.read() {
             if let AssetEvent::Modified { id } = ev {
                 for w in g.cells.values_mut().filter(|w| !w.ready) {
-                    if w.meshes.contains(id) {
+                    if w.meshes.binary_search(id).is_ok() {
                         w.modified += 1;
                     }
                 }

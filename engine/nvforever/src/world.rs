@@ -3075,27 +3075,40 @@ pub fn spawn_model(
                 }
                 commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), Visibility::Hidden, crate::destroyed::StagedShape::new(r, st), ChildOf(holder))).id()
             }
-            None => commands.spawn((Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent))).id(),
+            None => {
+                // [engine choice] One spawn with the mark, the extras and the bounds (each
+                // insert after a spawn is an archetype move; a cell brings thousands).
+                let base = (Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent));
+                match (scenery, s.aabb) {
+                    (true, Some(a)) => commands.spawn((base, nvf_play::DrawOnly, a)).id(),
+                    (true, None) => commands.spawn((base, nvf_play::DrawOnly)).id(),
+                    (false, Some(a)) => commands.spawn((base, crate::codemod_visual::ModelExtras::placed(r, &model.extra_data), a)).id(),
+                    (false, None) => commands.spawn((base, crate::codemod_visual::ModelExtras::placed(r, &model.extra_data))).id(),
+                }
+            }
         };
-        // In the same command as the spawn: no system sees the entity without its mark.
-        if scenery {
-            commands.entity(e).insert(nvf_play::DrawOnly);
-        }
-        if !scenery {
-            commands.entity(e).insert(crate::codemod_visual::ModelExtras::placed(r, &model.extra_data));
+        if stages.is_some() {
+            // In the same command as the spawn: no system sees the entity without its mark.
+            if scenery {
+                commands.entity(e).insert(nvf_play::DrawOnly);
+            }
+            if !scenery {
+                commands.entity(e).insert(crate::codemod_visual::ModelExtras::placed(r, &model.extra_data));
+            }
         }
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         if s.external_emittance && !scenery && !billboard && posed.is_none()
             && crate::room_beam_census::enabled()
-            && !models.cache.morphs.ids().any(|id| id == s.mesh.id())
+            && !models.cache.morphs.contains(s.mesh.id())
         {
             commands.entity(e).insert(crate::room_beam_census::RaySource::new(r, p.emittance, &path, s.block, rt * shape));
         }
         if let Some((tracked, original)) = blend {
             if tracked.reasons == 0 {
-                commands.entity(e).insert(crate::mesh_terrain_blend::BlendShape::new(original));
+                commands.entity(e).insert((crate::mesh_terrain_blend::BlendShape::new(original), tracked));
+            } else {
+                commands.entity(e).insert(tracked);
             }
-            commands.entity(e).insert(tracked);
         }
         // A mine's light parts: shown and hidden by its state (`nvf_play::mines`).
         if let Some(l) = nvf_play::mines::MineLight::of(s.name.as_deref(), &s.ancestors).filter(|_| !scenery) {
@@ -3159,7 +3172,7 @@ fn census_of(world: &WorldData, p: &Placement, r: u32, base: &BaseObject, path: 
 /// [design] Shape `index` of a reference's census: its shape reasons (external emittance,
 /// a registered morph mesh, nvf-assets/src/morph.rs) added to the reference's.
 fn shape_census(c: &crate::mesh_terrain_blend::BlendCensus, index: usize, s: &nvf_assets::model::PreparedShape, models: &ModelCtx) -> crate::mesh_terrain_blend::BlendCensus {
-    let morph = models.cache.morphs.ids().any(|id| id == s.mesh.id());
+    let morph = models.cache.morphs.contains(s.mesh.id());
     let reasons = c.reasons | crate::mesh_terrain_blend::shape_reasons(s.external_emittance, morph);
     crate::mesh_terrain_blend::BlendCensus { shape: index, reasons, ..c.clone() }
 }
@@ -3922,6 +3935,7 @@ pub(crate) mod tests {
             look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block: 0,
+            aabb: None,
         };
         let glow = shape(Some(1), Affine3A::from_translation(glow_at) * own);
         let stick = shape(Some(0), Affine3A::IDENTITY);

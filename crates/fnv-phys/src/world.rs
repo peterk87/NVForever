@@ -705,7 +705,7 @@ impl PhysWorld {
             if blown {
                 self.wind.entry(p.form_id).or_default().push(body);
             }
-            report.colliders += self.attach(body, owner, &o.material, o.leaves, o.shell);
+            report.colliders += self.attach(body, owner, &o.material, o.leaves, o.shell, o.motion == Motion::Static);
             if o.rooted {
                 for c in self.w.bodies[body].colliders().to_vec() {
                     self.w.colliders[c].set_collision_groups(crate::actors::NO_CONTACTS);
@@ -735,7 +735,7 @@ impl PhysWorld {
         report
     }
 
-    fn attach(&mut self, body: RigidBodyHandle, owner: Owner, o: &Material, leaves: Vec<Leaf>, shell: f32) -> usize {
+    fn attach(&mut self, body: RigidBodyHandle, owner: Owner, o: &Material, leaves: Vec<Leaf>, shell: f32, fixed: bool) -> usize {
         let n = leaves.len();
         for (i, leaf) in leaves.into_iter().enumerate() {
             let mut c = ColliderBuilder::new(leaf.shape).position(leaf.pose).user_data(owner.encode_segment(i as u16));
@@ -744,6 +744,12 @@ impl PhysWorld {
             }
             if o.restitution.is_finite() && o.restitution >= 0.0 {
                 c = c.restitution(o.restitution);
+            }
+            if fixed {
+                // A static body never moves and its mass is never read: rapier would
+                // otherwise integrate the shape's volume (O(triangles) for a mesh) on the
+                // main thread for every collider a cell brings.
+                c = c.mass_properties(MassProperties::default());
             }
             let h = self.w.insert_collider(c, Some(body));
             if !leaf.materials.is_empty() {

@@ -2692,12 +2692,19 @@ impl Core {
         }
         self.loaded_seen = game.loaded_cells.clone();
         let refs = game.world.placed;
-        let found: Vec<FormId> = game
-            .world
-            .changed()
-            .filter(|(id, s)| *id < FormId::FIRST_DYNAMIC && !s.deleted() && !self.known.contains(&id.0) && is_actor(refs, *id))
-            .filter(|(id, s)| s.cell.is_some_and(|c| game.loaded_cells.contains(&c)) && s.cell != refs.get(*id).and_then(|p| p.cell))
-            .map(|(id, _)| id)
+        // Only the loaded cells' materialised references (the world's cell index), not every
+        // reference the save ever changed: this ran over all of them at each crossing.
+        let mut here: Vec<FormId> = Vec::new();
+        for &c in &game.loaded_cells {
+            game.world.changed_in_cell(c, &mut here);
+        }
+        here.sort_unstable();
+        here.dedup();
+        let found: Vec<FormId> = here
+            .into_iter()
+            .filter(|id| *id < FormId::FIRST_DYNAMIC && !self.known.contains(&id.0))
+            .filter(|&id| game.world.peek(id).is_some_and(|s| !s.deleted() && s.cell.is_some_and(|c| game.loaded_cells.contains(&c)) && s.cell != refs.get(id).and_then(|p| p.cell)))
+            .filter(|&id| is_actor(refs, id))
             .collect();
         for id in found {
             self.add(refs, id, None);
