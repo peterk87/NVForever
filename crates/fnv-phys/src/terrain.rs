@@ -99,6 +99,47 @@ mod tests {
     }
 
     #[test]
+    fn a_fixed_xy_layout_rebuilds_all_terrain_normals_and_the_same_bvh() {
+        use rapier3d::parry::shape::{TriMesh, TriMeshHeightLayout};
+        let make = |h: &[f32]| {
+            let s = Surface::stored(h);
+            (0..h.len()).map(|i| Vector::from_array(s.vertex(i)) * (1.0 / 70.0)).collect::<Vec<_>>()
+        };
+        let flat = vec![0.0; SIDE * SIDE];
+        let layout = TriMeshHeightLayout::new(&make(&flat), &triangles()).unwrap();
+        let bits = |v: &Vector| v.to_array().map(f32::to_bits);
+        for heights in [flat, bumpy(), bumpy().into_iter().map(|v| -v).collect()] {
+            let vertices = make(&heights);
+            let got = layout.build(&vertices).unwrap();
+            let expected = TriMesh::with_flags(vertices, triangles(), TriMeshFlags::FIX_INTERNAL_EDGES).unwrap();
+            assert_eq!(got.flags(), expected.flags());
+            assert_eq!(got.indices(), expected.indices());
+            assert!(got.vertices().iter().map(bits).eq(expected.vertices().iter().map(bits)));
+            let a = got.pseudo_normals().unwrap();
+            let b = expected.pseudo_normals().unwrap();
+            assert!(a.vertices_pseudo_normal.iter().map(bits).eq(b.vertices_pseudo_normal.iter().map(bits)));
+            assert!(a.edges_pseudo_normal.iter().flatten().map(bits).eq(b.edges_pseudo_normal.iter().flatten().map(bits)));
+            assert!(format!("{:?}", got.bvh()) == format!("{:?}", expected.bvh()));
+        }
+    }
+
+    #[test]
+    fn a_fixed_xy_layout_rejects_changed_scale_and_nonfinite_heights() {
+        use rapier3d::parry::shape::TriMeshHeightLayout;
+        let mut v = [Vector::ZERO, Vector::X, Vector::Y];
+        let indices = [[0, 1, 2]];
+        let layout = TriMeshHeightLayout::new(&v, &indices).unwrap();
+        assert!(layout.build(&v[..2]).is_none());
+        v[1].x = 2.0;
+        assert!(layout.build(&v).is_none());
+        v[1] = Vector::X;
+        v[1].z = f32::INFINITY;
+        assert!(layout.build(&v).is_none());
+        v[1] = Vector::Z;
+        assert!(TriMeshHeightLayout::new(&v, &indices).is_none());
+    }
+
+    #[test]
     fn analytic_corners_and_diagonal() {
         let h = bumpy();
         assert_eq!(height_at(&h, 0.0, 0.0), Some(h[0]));
