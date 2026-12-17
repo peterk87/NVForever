@@ -1071,6 +1071,7 @@ mod tests {
         let mut app = App::new();
         app.insert_resource(FramePace { sync: DisplaySync::Vsync, cap: 0 })
             .init_resource::<crate::window_mode::ExclusiveStepDown>()
+            .init_resource::<Refresh>()
             .add_systems(Update, apply_vsync);
         let video = VideoMode { physical_size: UVec2::new(1280, 1024), bit_depth: 32, refresh_rate_millihertz: 60_000 };
         let exclusive = WindowMode::Fullscreen(MonitorSelection::Primary, VideoModeSelection::Specific(video));
