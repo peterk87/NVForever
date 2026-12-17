@@ -607,6 +607,9 @@ pub fn water_material(world: &WorldData, wid: u32, reflects: bool, placed: bool,
 /// lake ends at the loaded cells and its LOD bed shows.
 #[derive(Resource, Default)]
 pub struct DistantWater {
+    /// Reflection candidates from our current surfaces. A newly recorded surface cannot
+    /// be in the resolved prefix yet, but an async read can replace a known surface.
+    pub(crate) scan: Option<Box<crate::reflection::WaterScan>>,
     /// Per cell: its visible water surface (height, water type), or `None`, as a loaded
     /// cell draws it ([`DistantWater::near_surface`], No LOD Water included);
     /// [`DistantWater::surface`] is the distant-water rule on top of it.
@@ -682,7 +685,9 @@ impl DistantWater {
             self.wet.insert(g, wet);
         }
         let s = v.map(|(h, w, _)| (h, w));
-        self.surfaces.insert(g, s);
+        if self.surfaces.insert(g, s).is_some() {
+            self.scan = None;
+        }
         s
     }
 
@@ -715,6 +720,7 @@ impl DistantWater {
         for (_, e) in self.planes.drain() {
             commands.entity(e).try_despawn();
         }
+        self.scan = None;
         self.surfaces.clear();
         self.wet.clear();
         self.candidates = None;
