@@ -684,6 +684,13 @@ fn stream_cells(
     // slice exterior spawns to `COVERED_LOAD_SLICE` so no single frame freezes the screen
     // [design].
     let sliced = budgeted || (behind_screen && (pool_start || pool_travel));
+    // In play, also at most `shapes_per_frame` new shapes a frame: the deadline only times
+    // recording the spawns, while applying them (archetype moves, hooks, bounds, the blend
+    // census) costs later in the frame per shape [engine choice].
+    let shape_limit = match (budgeted, shapes_per_frame()) {
+        (true, n) if n > 0 => streamer.stats.shapes + n,
+        _ => usize::MAX,
+    };
     let deadline = if budgeted {
         deadline
     } else if sliced {
@@ -696,7 +703,7 @@ fn stream_cells(
     let mut order: Vec<(i32, i32)> = streamer.spawning.keys().copied().collect();
     order.sort_by_key(|c| steps(c) * 1000 + (c.0 - centre.0).abs() + (c.1 - centre.1).abs());
     for c in order {
-        if sliced && std::time::Instant::now() >= deadline {
+        if sliced && std::time::Instant::now() >= deadline || streamer.stats.shapes >= shape_limit {
             break;
         }
         let Some(mut sp) = streamer.spawning.remove(&c) else { continue };
@@ -708,7 +715,8 @@ fn stream_cells(
             let _span = info_span!("world::cell_refs").entered();
             let (e, origin) = (sp.entity, sp.origin);
             spawn_until(&sp.refs, &mut sp.next, sliced.then_some(deadline), |r| {
-                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s)
+                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s);
+                s.stats.shapes < shape_limit
             });
         }
         // All in but its grass, still on a read thread: the cell waits for it.
@@ -733,7 +741,7 @@ fn stream_cells(
         if sliced && !budgeted && std::time::Instant::now() >= deadline {
             break;
         }
-        if budgeted && (started >= streamer.per_frame || std::time::Instant::now() >= deadline) {
+        if budgeted && (started >= streamer.per_frame || std::time::Instant::now() >= deadline || streamer.stats.shapes >= shape_limit) {
             break;
         }
         // Drawn once its models are prepared (read ahead), or after waiting long enough.
@@ -766,7 +774,8 @@ fn stream_cells(
         if started {
             let _span = info_span!("world::cell_refs").entered();
             spawn_until(&sp.refs, &mut sp.next, sliced.then_some(deadline), |r| {
-                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s)
+                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s);
+                s.stats.shapes < shape_limit
             });
         }
         let done = started && sp.next >= sp.refs.len() && sp.grown(commands, grass, models);
@@ -891,7 +900,10 @@ fn stream_staged_interior(
         }
     };
     let (e, origin) = (sp.entity, sp.origin);
-    spawn_until(&sp.refs, &mut sp.next, Some(deadline), |r| spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s));
+    spawn_until(&sp.refs, &mut sp.next, Some(deadline), |r| {
+        spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s);
+        true
+    });
     sp.ms += t0.elapsed().as_secs_f64() * 1000.0;
     sp.frames += 1;
     if sp.next < sp.refs.len() {
@@ -902,14 +914,24 @@ fn stream_staged_interior(
     s.settled = true;
 }
 
-/// Spawn the references `refs[*next..]` one at a time with `spawn`, until all are in or,
-/// with a `deadline`, the deadline has passed (checked before each one).
-pub(crate) fn spawn_until(refs: &[u32], next: &mut usize, deadline: Option<std::time::Instant>, mut spawn: impl FnMut(u32)) {
+/// Spawn the references `refs[*next..]` one at a time with `spawn`, until all are in,
+/// `spawn` says to stop (false), or, with a `deadline`, the deadline has passed (checked
+/// before each one).
+pub(crate) fn spawn_until(refs: &[u32], next: &mut usize, deadline: Option<std::time::Instant>, mut spawn: impl FnMut(u32) -> bool) {
     while *next < refs.len() && !deadline.is_some_and(|d| std::time::Instant::now() >= d) {
         let r = refs[*next];
         *next += 1;
-        spawn(r);
+        if !spawn(r) {
+            break;
+        }
     }
+}
+
+/// [engine choice] New shapes a frame may bring in play (`NVF_SHAPES_PER_FRAME`, 0 = no
+/// limit beyond the time budget).
+fn shapes_per_frame() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("NVF_SHAPES_PER_FRAME").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(600))
 }
 
 /// Main-thread time a frame spends spawning cells once the start square is in
@@ -1881,6 +1903,9 @@ pub fn loading_gate(
 /// +X) points at the camera. Billboards are children of cells, which only translate, and
 /// the cells of the world root, so a yaw about game Z in the billboard's own transform
 /// is a yaw about the world's up axis.
+/// Radians a tree billboard may lag the camera before it is turned again ([`face_billboards`]).
+const BILLBOARD_TURN_STEP: f32 = 0.006;
+
 pub fn face_billboards(
     camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
     mut trees: Query<(&mut Transform, &GlobalTransform), With<TreeBillboard>>,
@@ -1895,7 +1920,16 @@ pub fn face_billboards(
             // children [design: bevy_transform's `mark_dirty_trees` and
             // `propagate_parent_transforms`]. An exact compare: the same eye and place give
             // the same bits, any turn differs.
-            t.map_unchanged(|t| &mut t.rotation).set_if_neq(Quat::from_rotation_z(d.y.atan2(d.x)));
+            // [engine choice] Turned only past `BILLBOARD_TURN_STEP`: written every frame the
+            // eye moved, every billboard's transform was re-propagated and its mesh
+            // re-extracted, while a turn of a fraction of a degree shows nothing.
+            let want = d.y.atan2(d.x);
+            let q = t.rotation;
+            let have = 2.0 * q.z.atan2(q.w);
+            let off = (want - have + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            if off.abs() > BILLBOARD_TURN_STEP || q.x != 0.0 || q.y != 0.0 {
+                t.map_unchanged(|t| &mut t.rotation).set_if_neq(Quat::from_rotation_z(want));
+            }
         }
     }
 }
@@ -1912,6 +1946,7 @@ pub fn face_camera(
     boards: Query<(Entity, &nvf_assets::model::Billboard, &ChildOf)>,
     parents: Query<&ChildOf>,
     mut transforms: Query<&mut Transform>,
+    mut placed: Local<bevy::ecs::entity::EntityHashMap<Affine3A>>,
 ) {
     let Ok(cam) = camera.single() else { return };
     // An entity's place in the world from this frame's transforms: the propagated ones
@@ -1929,8 +1964,20 @@ pub fn face_camera(
         m
     };
     let eye = Vec3::from(world(&transforms, cam).translation);
+    // Boards share parents (a model's glow cards): each parent's place worked out once.
+    placed.clear();
     for (e, b, parent) in &boards {
-        let m = world(&transforms, parent.parent());
+        let p = parent.parent();
+        // A board under a board is turned in this loop: its place is not kept.
+        let m = match placed.get(&p) {
+            Some(m) => *m,
+            None if boards.contains(p) => world(&transforms, p),
+            None => {
+                let m = world(&transforms, p);
+                placed.insert(p, m);
+                m
+            }
+        };
         let Ok(mut t) = transforms.get_mut(e) else { continue };
         // The way to the camera in the node's own frame as the file has it.
         let d = b.bind.inverse() * (m.inverse().transform_point3(eye) - t.translation);
@@ -2700,7 +2747,7 @@ fn spawn_ref(
         return;
     }
     let Some(p) = world.index.placement(world.lo, world.schema, r) else { return };
-    let base: Option<BaseObject> = p.base.and_then(|b| base_object(world.lo, world.schema, b));
+    let base: Option<BaseObject> = p.base.and_then(|b| fnv_world::placed::base_object_cached(world.lo, world.schema, b));
     let skip_type = |stats: &mut StreamStats| {
         stats.refs_skipped_type += 1;
         *stats.skipped_types.entry(base_type_name(base.as_ref())).or_default() += 1;
@@ -2933,7 +2980,7 @@ pub fn spawn_model(
     // bodies to move once they fall (wrecks.rs). Any other model in place of the base's
     // passes this test too; wrecks.rs lets the parts fall only when the game has the
     // reference destroyed to that model and physics built its collision from it.
-    let wreck = model.loose && p.base.and_then(|b| base_object(world.lo, world.schema, b)).and_then(|b| b.world_model_path()).is_some_and(|m| m != path);
+    let wreck = model.loose && p.base.and_then(|b| fnv_world::placed::base_object_cached(world.lo, world.schema, b)).and_then(|b| b.world_model_path()).is_some_and(|m| m != path);
     // A lamp's housing, shade or bulb (or a light's own model): casts no lamp shadows
     // (light_shadows.rs `LightFixture`).
     let fixture = &base.sig == b"LIGH" || crate::light_shadows::is_fixture_model(&path);
@@ -3211,7 +3258,7 @@ pub(crate) fn blend_backfill(
     let (mut tracked, mut convertible) = (0, 0);
     for (r, drawn) in by_ref {
         let Some(p) = world.index.placement(world.lo, world.schema, r) else { continue };
-        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { continue };
+        let Some(base) = p.base.and_then(|b| fnv_world::placed::base_object_cached(world.lo, world.schema, b)) else { continue };
         if crate::mesh_terrain_blend::BaseType::of(&base.sig).is_none() {
             continue;
         }
@@ -3295,7 +3342,7 @@ pub(crate) fn spawn_dormant(
     stats: &mut StreamStats,
     waiting: Option<&mut Vec<WaitingActor>>,
 ) {
-    let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { return };
+    let Some(base) = p.base.and_then(|b| fnv_world::placed::base_object_cached(world.lo, world.schema, b)) else { return };
     let rt = to_cell * ref_affine(p);
     match (&base.sig, actors.as_mut()) {
         (b"NPC_" | b"CREA", Some((aw, parts, sim, ahead))) => {

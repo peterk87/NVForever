@@ -2850,8 +2850,13 @@ impl Core {
             // area's doors read Mid-Low there (same §3.1; Benny into the presidential suite).
             let new_cell = fnv_world::cell_of(r.last_feet[0], r.last_feet[1]) != fnv_world::cell_of(feet[0], feet[1]);
             let into_interior = r.been_loaded && matches!(space, Space::Interior(_));
-            if carries_cell(high, streamer.buffer.holds(space, feet), new_cell, into_interior, self.ai.level(r.actor)) {
+            // A High actor cannot carry a cell. Reuse the buffer lookup for
+            // this actor only, and refresh it if the carry changed the buffer.
+            let previous = self.ai.level(r.actor);
+            let mut buffered = !high && streamer.buffer.holds(space, feet);
+            if carries_cell(high, buffered, new_cell, into_interior, previous) {
                 streamer.buffer.carry(space, feet);
+                buffered = streamer.buffer.holds(space, feet);
             }
             // On its way into the loaded area (a corner of the rest of its path is in
             // it): moved every frame, so it comes through the door when it would (owner's
@@ -2860,8 +2865,8 @@ impl Core {
             // edge of the loaded area (Malcolm Holmes, `fnv_ai::process`), except one
             // following a leader in the loaded area (Cheyenne after Sunny Smiles).
             let coming = !high
-                && (streamer.buffer.holds(space, feet) || self.ai.follows_near_leader(r.actor))
                 && a.activity == fnv_ai::Activity::Travelling
+                && (buffered || self.ai.follows_near_leader(r.actor))
                 && a.walker.follower.as_ref().is_some_and(|f| {
                     let _span = info_span!("ai::coming_scan").entered();
                     scans += 1;
@@ -2872,8 +2877,13 @@ impl Core {
                         })
                     })
                 });
-            let level = level_for(high, coming, streamer.buffer.holds(space, feet));
-            let was_high = self.ai.is_high(r.actor);
+            let level = level_for(high, coming, buffered);
+            // Only Low can be promoted in Ai::with_leader. Always give it
+            // that chance, even if the previous level was also Low.
+            if previous == level && level != fnv_ai::ProcessLevel::Low {
+                continue;
+            }
+            let was_high = previous == fnv_ai::ProcessLevel::High;
             if self.ai.set_level(game, r.actor, level) {
                 changes += 1;
                 let line = format!(

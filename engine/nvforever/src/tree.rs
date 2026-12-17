@@ -294,6 +294,9 @@ pub fn bark_lod(camera: Query<&GlobalTransform, With<nvf_play::PlayerCamera>>, m
     }
 }
 
+/// Units the eye moves before the leaf orders are looked at again ([`order_leaves`]).
+const LEAF_REORDER_MOVE: f32 = 16.0;
+
 /// Headings around the trunk that leaf cards have a draw order for.
 pub const LEAF_ORDERS: usize = 8;
 
@@ -314,7 +317,10 @@ pub struct LeafOrder {
 /// The heading (of [`LEAF_ORDERS`]) the camera at `eye` lies in from a tree whose own
 /// space `local` is (game space, z up): the nearest one.
 pub fn leaf_heading(local: &GlobalTransform, eye: Vec3) -> usize {
-    let p = local.affine().inverse().transform_point3(eye);
+    // The eye in the tree's own axes: its rotation's transpose (a uniform scale does not
+    // change the heading), not the whole affine inverse.
+    let m = local.affine();
+    let p = m.matrix3.transpose() * (Vec3A::from(eye) - m.translation);
     let a = p.y.atan2(p.x);
     let step = std::f32::consts::TAU / LEAF_ORDERS as f32;
     ((a / step).round() as i64).rem_euclid(LEAF_ORDERS as i64) as usize
@@ -323,13 +329,22 @@ pub fn leaf_heading(local: &GlobalTransform, eye: Vec3) -> usize {
 /// Each leaf mesh drawn in the order for the camera's heading.
 pub fn order_leaves(
     camera: Query<&GlobalTransform, With<nvf_play::PlayerCamera>>,
-    mut leaves: Query<(&GlobalTransform, &mut LeafOrder, &mut Mesh3d)>,
+    // Added<LeafOrder> reads the same component that the second query writes.
+    mut leaves: ParamSet<(Query<(), Added<LeafOrder>>, Query<(&GlobalTransform, &mut LeafOrder, &mut Mesh3d)>)>,
+    mut last: Local<Option<Vec3>>,
 ) {
     let Ok(eye) = camera.single().map(|c| c.translation()) else { return };
     if !leaf_orders_on() {
         return;
     }
-    for (local, mut order, mut mesh) in &mut leaves {
+    // [engine choice] Only when the eye has moved a little or new leaves came: the order
+    // only spares the GPU hidden fragments (the cards are alpha-tested), so one a few
+    // frames late shows nothing, and the pass walked every shrub every frame.
+    if leaves.p0().is_empty() && last.is_some_and(|l| l.distance_squared(eye) < LEAF_REORDER_MOVE * LEAF_REORDER_MOVE) {
+        return;
+    }
+    *last = Some(eye);
+    for (local, mut order, mut mesh) in &mut leaves.p1() {
         let k = leaf_heading(local, eye);
         if k != order.current {
             order.current = k;
@@ -726,6 +741,14 @@ mod tests {
             assert!(p.distance(s.truncate()) + 1.5 <= s.w + 1e-5);
         }
         assert_eq!(super::crown_sphere(std::iter::empty(), 1.0), Vec4::ZERO, "no cards: off");
+    }
+
+    #[test]
+    fn leaf_order_queries_initialize_together() {
+        use bevy::prelude::*;
+        let mut app = App::new();
+        app.add_systems(PostUpdate, super::order_leaves);
+        app.update();
     }
 
     #[test]

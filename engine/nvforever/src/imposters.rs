@@ -15,7 +15,6 @@
 use crate::emittance::EmittanceState;
 use crate::world::{bevy_to_game, ref_affine, spawn_model, Streamer, WorldData, WorldRoot};
 use bevy::prelude::*;
-use fnv_world::placed::base_object;
 use nvf_assets::model::ModelCtx;
 use std::collections::{BTreeSet, HashMap};
 
@@ -32,6 +31,15 @@ pub struct Imposters {
     /// instead of every model being prepared on the main thread in one frame: 10-27 ms
     /// each for the Strip's glows), and the counts for the log line.
     pending: Option<((u32, Vec<usize>), Vec<(u32, fnv_world::Placement)>, usize, usize)>,
+}
+
+impl Imposters {
+    fn settled_at(&self, key: &(u32, Vec<usize>)) -> bool {
+        // An unfinished region change has already removed the old references
+        // and may have added new ones. Returning to the previous region must
+        // reconcile what is actually drawn, even if its key is still chosen.
+        self.pending.is_none() && self.chosen.as_ref() == Some(key)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -54,8 +62,7 @@ pub fn update(
         (0..rs.len()).filter(|&i| rs[i].world == Some(world.world) && rs[i].contains(g.x, g.y)).collect()
     };
     let key = (world.world, regions);
-    if state.chosen.as_ref() == Some(&key) {
-        state.pending = None;
+    if state.settled_at(&key) {
         return;
     }
     let rs = &world.imposters.regions;
@@ -86,7 +93,7 @@ pub fn update(
         if state.drawn.contains_key(&r) {
             continue;
         }
-        let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { continue };
+        let Some(base) = p.base.and_then(|b| fnv_world::placed::base_object_cached(world.lo, world.schema, b)) else { continue };
         if let Some(path) = base.world_model_path() {
             if !models.models_ready([(path.as_str(), base.world_alt_textures.as_slice())]) {
                 waiting.push((r, p));
@@ -113,4 +120,21 @@ pub fn update(
         names.join(", ")
     );
     state.chosen = Some(key);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returning_before_a_worker_finishes_reconciles_the_drawn_set() {
+        let a = (7, vec![1]);
+        let b = (7, vec![2]);
+        let mut state = Imposters { chosen: Some(a.clone()), ..default() };
+        assert!(state.settled_at(&a));
+        // B removed a reference from A and drew another while waiting.
+        state.pending = Some((b.clone(), Vec::new(), 1, 1));
+        assert!(!state.settled_at(&b));
+        assert!(!state.settled_at(&a));
+    }
 }
