@@ -1442,6 +1442,17 @@ struct StripOriginal(Option<StripTexels>);
 #[derive(Component)]
 struct StripLetters;
 
+/// The middle of a Sharp direction on the doubled strip, in HUD units.
+#[derive(Component, Clone, Copy)]
+struct StripDirection(f32);
+
+/// Keep a whole direction's spacing at either edge for the letters, shadows,
+/// glow and rounding. The window still clips every partly visible glyph.
+fn outside_strip(x: f32) -> bool {
+    let margin = STRIP.x / DIRECTIONS.len() as f32;
+    x < -margin || x > compass_width(true) + margin
+}
+
 /// The compass window's node (the strip's clip): as wide as the window, which while Sharp
 /// ends where the HP decoration's lines end ([`crate::vector_hud::COMPASS_END`]).
 #[derive(Component)]
@@ -1496,6 +1507,8 @@ fn sharp_strip(
     mut strips: Query<(Entity, &mut Strip, &mut ImageNode, &mut Node, &ChildOf), Without<StripLetters>>,
     mut holders: Query<(Entity, &mut Node), (With<StripLetters>, Without<Strip>)>,
     mut compass_nodes: Query<&mut Node, CompassNodes>,
+    letters: Query<(&StripDirection, &ChildOf)>,
+    mut lines: Query<&mut Visibility, With<crate::interface::GlowInk>>,
     mut drawn: Local<Option<(bool, u32)>>,
     parts: crate::hud_readability::PartScales,
 ) {
@@ -1545,7 +1558,7 @@ fn sharp_strip(
                         let name = DIRECTIONS[i % 8];
                         let middle = (i % 8) as f32 * STRIP.x / 8.0 + crate::vector_hud::LETTER_OFFSET + (i / 8) as f32 * STRIP.x;
                         let Some(line) = face.font.lines(name, None).into_iter().next() else { continue };
-                        crate::interface::set_marked(s, face, &line, middle - line.width / 2.0, crate::vector_hud::LETTER_BASE, amber(255.0), ());
+                        crate::interface::set_marked(s, face, &line, middle - line.width / 2.0, crate::vector_hud::LETTER_BASE, amber(255.0), StripDirection(middle));
                     }
                 });
             });
@@ -1555,6 +1568,13 @@ fn sharp_strip(
         return;
     }
     let left = strip_left(view.heading);
+    // Hide the line parent so the glow and shadow copies skip extraction too.
+    // Newly spawned lines keep the ordinary clip until the next update.
+    for (direction, parent) in &letters {
+        if let Ok(mut visible) = lines.get_mut(parent.parent()) {
+            visible.set_if_neq(if outside_strip(left + direction.0) { Visibility::Hidden } else { Visibility::Inherited });
+        }
+    }
     for (_, mut node) in &mut holders {
         if node.left != u(left) {
             node.left = u(left);
@@ -2299,6 +2319,26 @@ mod tests {
         assert_eq!(Sneak::of(true, true, true), Sneak::Danger);
         assert!(Sneak::Danger.warning() && Sneak::Caution.warning() && !Sneak::Detected.warning());
         assert_eq!(Sneak::Hidden.word(), "[HIDDEN]");
+    }
+
+    #[test]
+    fn the_compass_keeps_both_ends_of_every_letter_near_the_clip() {
+        let face = strip_face().unwrap();
+        let half = letter_halves(Some(&face));
+        for step in -720..=720 {
+            let left = strip_left(step as f32 * 0.5);
+            let mut kept = 0;
+            for i in 0..16 {
+                let x = left + (i % 8) as f32 * STRIP.x / 8.0 + crate::vector_hud::LETTER_OFFSET + (i / 8) as f32 * STRIP.x;
+                let extent = half[i % 8] + 16.0;
+                if outside_strip(x) {
+                    assert!(x + extent < 0.0 || x - extent > compass_width(true));
+                } else {
+                    kept += 1;
+                }
+            }
+            assert!((1..=6).contains(&kept));
+        }
     }
 
     #[test]
