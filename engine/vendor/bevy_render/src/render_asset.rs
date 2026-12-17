@@ -530,9 +530,10 @@ pub fn prepare_assets<A: RenderAsset>(
             removed_previous.as_ref()
         };
         // NVForever: small updates of drawn assets and marked replacements skip the budget.
+        // Not the updates of a type that stays drawn in its old form meanwhile.
         let size = A::byte_len(&extracted_asset);
         let at_once = nvf_is_at_once(id.untyped())
-            || (previous_asset.is_some() && size.is_some_and(|s| s <= nvf_update_at_once_bytes()));
+            || (removed_previous.is_some() && size.is_some_and(|s| s <= nvf_update_at_once_bytes()));
 
         let write_bytes = if let Some(size) = size {
             if bpf.exhausted() && !at_once {
