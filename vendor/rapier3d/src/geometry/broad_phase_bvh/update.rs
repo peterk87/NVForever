@@ -356,6 +356,18 @@ impl BroadPhaseBvh {
                         }
                     }
 
+                    // Query-only actors overlap many other leaves, including
+                    // each other. Their groups reject the pair without a hash
+                    // probe or either parent lookup. Keep the same predicate
+                    // for mixed And/Or filters and the same candidate order.
+                    if !collider1
+                        .flags
+                        .collision_groups
+                        .test(collider2.flags.collision_groups)
+                    {
+                        return None;
+                    }
+
                     if self.pairs.contains_key(&(handle1, handle2)) {
                         return None;
                     }
@@ -383,14 +395,6 @@ impl BroadPhaseBvh {
                             .flags
                             .active_collision_types
                             .test(rb_type1, rb_type2)
-                    {
-                        return None;
-                    }
-
-                    if !collider1
-                        .flags
-                        .collision_groups
-                        .test(collider2.flags.collision_groups)
                     {
                         return None;
                     }
