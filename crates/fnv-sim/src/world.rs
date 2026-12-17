@@ -1119,6 +1119,15 @@ impl<'a> World<'a> {
         self.sorted_refs.iter().map(|&k| (k, &self.refs[&k]))
     }
 
+    /// Append every materialised reference with the live open flag, in FormID
+    /// order. Scan the state table directly and sort only the (usually small)
+    /// result, leaving the caller's configured and default-open IDs intact.
+    pub fn append_open_ref_ids(&self, out: &mut Vec<u32>) {
+        let start = out.len();
+        out.extend(self.refs.iter().filter_map(|(&id, s)| s.open.then_some(id.0)));
+        out[start..].sort_unstable();
+    }
+
     /// Materialised references currently residing in `cell`, appended to `out` (unsorted;
     /// callers sort/dedup alongside placed refs). Uses an O(1) incremental cell index
     /// instead of scanning all materialised refs [design].
