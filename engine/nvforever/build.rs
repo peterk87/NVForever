@@ -23,6 +23,7 @@ const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?
 "#;
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(nvf_pgo_gen)");
     println!("cargo:rerun-if-changed=assets/nvforever.ico");
     apple_cfgs();
     let commit = commit_file();
