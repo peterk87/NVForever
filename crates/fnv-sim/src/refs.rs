@@ -498,16 +498,13 @@ pub struct RefTable {
     /// [design] Each base form's first reference (lowest FormID), built on first use
     /// ([`RefTable::first_of_base`]) and again when the table's size changed.
     first_by_base: std::sync::RwLock<Option<(usize, HashMap<FormId, FormId>)>>,
-    /// O(1) lookup mirror of [`Self::refs`], populated by [`Self::build_fast_index`]
-    /// once a table is frozen for runtime play (left empty in tests that mutate `refs`
-    /// directly so `get` falls back to `refs`).
-    fast_refs: FormMap<PlacedRef>,
-    /// Compact O(1) index of placed references that carry an `XESP` enable parent,
-    /// populated alongside `fast_refs` so enable-parent checks avoid probing the full
-    /// placed-reference table.
+    /// A frozen, nonempty table has the two secondary indices below.
+    /// PlacedRefs already indexes every FormID by slot. Keep just one copy
+    /// of each full record, including its strings and activation lists.
+    indexed: bool,
+    /// Placed references that carry an XESP enable parent.
     enable_parents: FormMap<EnableParent>,
-    /// Pre-filtered actor references (`ACHR`/`ACRE`) per cell in `by_cell` order,
-    /// populated alongside `fast_refs`.
+    /// Actor references (ACHR/ACRE) per cell in by_cell order.
     actors_by_cell: FormMap<Vec<FormId>>,
 }
 
@@ -752,21 +749,19 @@ impl RefTable {
     /// Populate O(1) lookup indices for a frozen table before runtime play. Synthetic
     /// tests that mutate [`Self::refs`] directly do not call this and keep reading `refs`.
     pub fn build_fast_index(&mut self) {
-        self.fast_refs.clear();
-        self.fast_refs.reserve(self.refs.len());
+        self.indexed = !self.refs.is_empty();
         self.enable_parents.clear();
         for (&id, pr) in &self.refs {
             if let Some(ep) = pr.enable_parent {
                 self.enable_parents.insert(id, ep);
             }
-            self.fast_refs.insert(id, pr.clone());
         }
         self.actors_by_cell.clear();
         for (&cell, ids) in &self.by_cell {
             let actors: Vec<FormId> = ids
                 .iter()
                 .copied()
-                .filter(|id| self.fast_refs.get(id).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE")))
+                .filter(|id| self.refs.get(id).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE")))
                 .collect();
             if !actors.is_empty() {
                 self.actors_by_cell.insert(cell, actors);
@@ -776,18 +771,14 @@ impl RefTable {
 
     #[inline]
     pub fn get(&self, id: FormId) -> Option<&PlacedRef> {
-        if !self.fast_refs.is_empty() {
-            self.fast_refs.get(&id)
-        } else {
-            self.refs.get(&id)
-        }
+        self.refs.get(&id)
     }
 
     /// Placed `XESP` enable parent of `id`, reading the compact `enable_parents` index
     /// when [`Self::build_fast_index`] has been run.
     #[inline]
     pub fn enable_parent_of(&self, id: FormId) -> Option<EnableParent> {
-        if !self.fast_refs.is_empty() {
+        if self.indexed {
             self.enable_parents.get(&id).copied()
         } else {
             self.refs.get(&id).and_then(|p| p.enable_parent)
@@ -798,7 +789,7 @@ impl RefTable {
     /// [`Self::build_fast_index`] has been run (`None` when unindexed).
     #[inline]
     pub fn fast_actors_in_cell(&self, cell: FormId) -> Option<&[FormId]> {
-        if !self.fast_refs.is_empty() {
+        if self.indexed {
             Some(self.actors_by_cell.get(&cell).map_or(&[][..], Vec::as_slice))
         } else {
             None
@@ -1092,6 +1083,36 @@ mod tests {
             open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, ignored_by_sandbox: false, prompt: None, radiation: None,
             radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
         }
+    }
+
+    #[test]
+    fn fast_indices_share_placement_rows_and_rebuild_the_cell_and_parent_lists() {
+        let mut table = RefTable::default();
+        let cell = FormId(10);
+        let (a, b, c) = (FormId(20), FormId(30), FormId(40));
+        table.build_fast_index();
+        assert_eq!(table.fast_actors_in_cell(cell), None);
+        let parent = EnableParent { reference: b, opposite: true, pop_in: false };
+        let npc = PlacedRef { sig: *b"ACHR", enable_parent: Some(parent), ..door(a.0, cell.0, None) };
+        table.refs.insert(a, npc);
+        table.refs.insert(b, door(b.0, cell.0, Some(a.0)));
+        table.refs.insert(c, PlacedRef { sig: *b"ACRE", ..door(c.0, cell.0, None) });
+        table.by_cell.insert(cell, vec![c, b, a]);
+        assert_eq!(table.enable_parent_of(a), Some(parent));
+        table.build_fast_index();
+        assert_eq!(table.fast_actors_in_cell(cell), Some([c, a].as_slice()));
+        assert_eq!(table.fast_actors_in_cell(FormId(99)), Some([].as_slice()));
+        assert_eq!(table.enable_parent_of(a), Some(parent));
+        for (&id, row) in table.iter() {
+            assert!(std::ptr::eq(table.get(id).unwrap(), row));
+        }
+        assert!(table.get(FormId(99)).is_none());
+
+        table.refs.get_mut(&a).unwrap().enable_parent = None;
+        table.refs.get_mut(&c).unwrap().sig = *b"REFR";
+        table.build_fast_index();
+        assert_eq!(table.fast_actors_in_cell(cell), Some([a].as_slice()));
+        assert_eq!(table.enable_parent_of(a), None);
     }
 
     /// #5771: every link kind, and a partner that leads elsewhere.
