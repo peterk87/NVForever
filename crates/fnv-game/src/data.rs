@@ -1142,7 +1142,7 @@ pub struct GameData {
     pub object_bounds: HashMap<FormId, [i16; 6]>,
     /// The name the player sees (FULL) of every winning record that has one.
     pub full_names: HashMap<FormId, String>,
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: fnv_sim::form::FormMap<[u8; 4]>,
     /// Lazy index for [`GameData::forms_of_type`]: every form type code's forms, gathered
     /// in one pass over `sigs` on the first query and each list put in order (`true`) when
     /// first asked for, with the size of `sigs` it was built from (a fixture that edits
@@ -2248,7 +2248,7 @@ impl GameData {
             object_bounds,
             form_flags,
             full_names: HashMap::new(),
-            sigs: HashMap::new(),
+            sigs: Default::default(),
             forms_by_type_cache: std::sync::RwLock::new(None),
             has_runtime_overlay: std::sync::atomic::AtomicBool::new(false),
             runtime_actor_rev: std::sync::atomic::AtomicU64::new(0),
