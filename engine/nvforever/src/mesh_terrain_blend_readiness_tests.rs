@@ -182,6 +182,36 @@ fn a_partial_coverage_walk_cannot_skip_a_return_to_the_old_mask() {
 }
 
 #[test]
+fn source_stamp_keeps_numeric_channels_and_flags_separate() {
+    let base = NifMaterial::default();
+    let mut seen = HashSet::from([SourceStamp::of(&base).0]);
+    let mut check = |edit: fn(&mut NifMaterial)| {
+        let mut changed = base.clone();
+        edit(&mut changed);
+        assert!(seen.insert(SourceStamp::of(&changed).0));
+    };
+    check(|m| m.base.emissive.green = 2.25);
+    check(|m| m.base.emissive.blue = 2.25);
+    check(|m| m.base.uv_transform.matrix2.x_axis.y = 2.25);
+    check(|m| m.base.uv_transform.matrix2.y_axis.x = 2.25);
+    check(|m| m.base.uv_transform.translation.y = 2.25);
+    check(|m| m.extension.metal_gain = 2.25);
+    check(|m| m.extension.terrain_repeat = 2.25);
+    check(|m| m.extension.emissive_rule.w = 2.25);
+    check(|m| m.extension.holes_edge.w = 2.25);
+    check(|m| m.extension.soft.w = 2.25);
+    check(|m| m.extension.blended_cutout = Some(2.25));
+    check(|m| m.base.alpha_mode = AlphaMode::Mask(2.25));
+    check(|m| m.base.alpha_mode = AlphaMode::Mask(2.5));
+    check(|m| m.base.flip_normal_map_y = !m.base.flip_normal_map_y);
+    check(|m| m.extension.depth_write = !m.extension.depth_write);
+    check(|m| m.extension.anti_tiling = !m.extension.anti_tiling);
+    check(|m| m.extension.skin = !m.extension.skin);
+    check(|m| m.extension.foliage = !m.extension.foliage);
+}
+
+
+#[test]
 fn source_stamp_tracks_texture_slot_order_and_normalizes_float_edits() {
     let mut images = Assets::<Image>::default();
     let choices = [None, Some(images.add(Image::default())), Some(images.add(Image::default())), Some(Handle::default())];
