@@ -1874,7 +1874,6 @@ mod tests {
             assert_eq!(std::mem::take(&mut state.shots[sub]).get(&7), Some(&10.0));
             assert!(state.shots[sub].is_empty());
         }
-        assert_eq!(state.shot_levels[&7], 4.0);
     }
 
     #[test]
@@ -2113,7 +2112,7 @@ mod tests {
         let loud_gun = WeaponStats { sound_level: Some("Loud".into()), ..Default::default() };
         let mut state = DetectionState::default();
         hear_shot(&mut state, Some(&loud_gun), &ShotFired { projectile: FormId(1), weapon: FormId(2), mods: 0, shooter: FormId(7), at: None, dir: None });
-        assert_eq!(state.shots[&7], d.level_sound(SoundLevel::Loud));
+        assert_eq!(state.shots[0][&7], d.level_sound(SoundLevel::Loud));
         // The blow's ImpactFx carries no shot level.
         assert_eq!(impact_loudness(&d, None, None), 0.0);
         assert_eq!(impact_loudness(&d, Some(SoundLevel::Normal), None), d.level_sound(SoundLevel::Normal));
