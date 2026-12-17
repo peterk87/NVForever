@@ -1845,6 +1845,17 @@ takes the pipeline as an `Option` (`None` for the list's builds, which are not c
 again when a shader changes). Tests: `a_module_asked_twice_at_once_is_made_once_and_a_stale_one_is_not_kept`,
 `a_build_dropped_unfinished_wakes_its_waiters`, `shaders_are_found_by_a_path_only_they_have`.
 
+## bevy_camera 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
+
+In `src/visibility/range.rs`, the CPU visibility range pass stores per-entity
+camera masks in a table indexed by entity index. A slot also records the full entity
+generation. The table is limited to 131072 slots (1 MiB) and higher indices keep
+the original hash map. In `src/visibility/mod.rs`, CPU culling resolves each camera's
+bit once per view. All cameras, shadow origins, fade ranges and culling tests are unchanged.
+
+Source archive SHA-256
+`bf4437e702d23468c52a80b5dab68409b41aad7e4973c09e15b2388530704704`.
+
 ## bevy_transform 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 Hierarchy transform propagation (`#4790`, `[design]`). One change in `src/systems.rs`
