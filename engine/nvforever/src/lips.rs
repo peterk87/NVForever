@@ -672,7 +672,11 @@ fn prepare(st: &mut LipState, rig: &LipRig, world: &ActorWorld, data: &GameData,
         mesh.asset_usage = RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD;
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, base.clone());
         count += morphs.len();
-        out.push(Moving { entity: s.entity, rest: s.rest.clone(), mesh: meshes.add(mesh), base, morphs, shown: [0.0; SLOTS] });
+        let mesh = meshes.add(mesh);
+        // It replaces a head part already drawn: upload it the frame it is made, not
+        // behind a streaming backlog (the face went missing for seconds after a load).
+        bevy::render::render_asset::nvf_prepare_at_once(mesh.id());
+        out.push(Moving { entity: s.entity, rest: s.rest.clone(), mesh, base, morphs, shown: [0.0; SLOTS] });
     }
     (out, count)
 }

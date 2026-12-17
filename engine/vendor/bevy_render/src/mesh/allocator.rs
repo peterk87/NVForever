@@ -794,6 +794,7 @@ impl MeshAllocator {
         for (id, mesh) in incoming {
             let is_immediate = Some(id) == fallback_id
                 || extracted_meshes.modified.contains(&id)
+                || crate::render_asset::nvf_is_at_once(id)
                 || mesh.get_vertex_buffer_size() == 0
                 || self.has_existing_allocation(id);
             if is_immediate {
