@@ -342,7 +342,7 @@ fn advance(world: &mut World) {
                 batch.resident_clock,
                 batch.walk_speed,
                 true,
-                refs,
+                || refs,
             )?;
             fresh.set_keep_apart(batch.keep_apart);
             world.insert_resource(fresh);

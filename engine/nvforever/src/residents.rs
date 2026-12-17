@@ -2169,20 +2169,31 @@ impl Residents {
     /// Resolve the named actors and, without `--play` (`shared` false), build the game
     /// state the package choice runs in.
     pub fn build(world: &WorldData, names: &[String], clock: Clock, walk_speed: f32, shared: bool) -> Result<Residents, String> {
-        let mut refs = RefTable::from_index(world.lo, world.schema, world.index);
-        refs.build_fast_index();
-        let refs: &'static RefTable = Box::leak(Box::new(refs));
-        Self::build_with_refs(world, names, clock, walk_speed, shared, refs)
+        Self::build_with_refs(world, names, clock, walk_speed, shared, || {
+            let mut refs = RefTable::from_index(world.lo, world.schema, world.index);
+            refs.build_fast_index();
+            Box::leak(Box::new(refs))
+        })
     }
 
-    pub(crate) fn build_with_refs(world: &WorldData, names: &[String], clock: Clock, walk_speed: f32, shared: bool, refs: &'static RefTable) -> Result<Residents, String> {
+    pub(crate) fn build_with_refs(
+        world: &WorldData,
+        names: &[String],
+        clock: Clock,
+        walk_speed: f32,
+        shared: bool,
+        load: impl FnOnce() -> &'static RefTable,
+    ) -> Result<Residents, String> {
+        // In ordinary --play, "all" takes its actors from the game's SimState later.
+        // Only a named actor, a probe or the standalone game needs a table here.
+        let refs = std::cell::LazyCell::new(load);
         let t0 = std::time::Instant::now();
         let mut all = false;
         let mut core = Core {
             // Test aid: conversations between NPCs anywhere in the loaded area.
             ai: Ai::new(AiConfig { walk_speed, chats_anywhere: std::env::var("NVF_PLAY_TEST_CHATS_ANYWHERE").is_ok_and(|v| v == "1"), find_buying: std::env::var("NVF_PLAY_TEST_FIND_BUYING").is_ok_and(|v| v == "1"), path_budget: crate::nav::ai_path_budget(), ..AiConfig::default() }),
-            sandbox_interrupt: sandbox_interrupt::Probe::from_env(refs),
-            guard_wander: guard_wander::Probe::from_env(refs),
+            sandbox_interrupt: sandbox_interrupt::Probe::from_env(|| *refs),
+            guard_wander: guard_wander::Probe::from_env(|| *refs),
             list: Vec::new(),
             known: HashSet::new(),
             flags_gen: 0,
@@ -2263,6 +2274,7 @@ impl Residents {
                 all = true;
                 continue;
             }
+            let refs = *refs;
             let id = refs
                 .by_edid(name)
                 .or_else(|| u32::from_str_radix(name.trim_start_matches("0x").trim_start_matches("0X"), 16).ok().map(FormId))
@@ -2275,6 +2287,7 @@ impl Residents {
             startup.push((true, format!("ai: {} named residents{}; the package choice is the game's (--play)", core.list.len(), if all { " and every actor of the loaded cells" } else { "" })));
             None
         } else {
+            let refs = *refs;
             let forms: &'static FormStore = Box::leak(Box::new(FormStore::build(world.lo, world.schema)));
             // The catalogue the scripts use: built in, or the explicit override (#7897).
             let (json, table) = nvf_play::script::function_catalogue()?;
@@ -5610,6 +5623,36 @@ mod start_clock_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn shared_residents_only_load_placements_on_demand() {
+        use super::{Clock, Residents};
+        use crate::outfits::tests::empty_world_data;
+
+        let world = empty_world_data();
+        let clock = Clock { hour: None, days_passed: None, rate: 0.0 };
+        let mut loaded = false;
+        let all = Residents::build_with_refs(&world, &[" ALL, ".into()], clock, 80.0, true, || {
+            loaded = true;
+            Box::leak(Box::new(fnv_sim::RefTable::default()))
+        }).unwrap();
+        assert!(all.all && all.own.is_none() && all.core.list.is_empty());
+        if std::env::var("NVF_PLAY_TEST_GUARD_WANDER").is_err() && std::env::var("NVF_PLAY_TEST_SANDBOX_INTERRUPT").is_err() {
+            assert!(!loaded, "the shared game will already build the full table");
+        }
+
+        let actor = FormId(0x11);
+        let other = FormId(0x12);
+        let named = Residents::build_with_refs(&world, &["all, walker, 0x12".into()], clock, 80.0, true, || {
+            let mut refs = fnv_sim::RefTable::default();
+            refs.edids.insert("walker".into(), actor);
+            refs.refs.insert(actor, placed_ref(actor, *b"ACHR", FormId(0x21), FormId(1), false, None));
+            refs.refs.insert(other, placed_ref(other, *b"ACRE", FormId(0x22), FormId(1), false, None));
+            Box::leak(Box::new(refs))
+        }).unwrap();
+        assert!(named.all && named.own.is_none());
+        assert_eq!(named.core.list.iter().map(|r| r.actor).collect::<Vec<_>>(), [actor, other]);
+    }
+
     pub(crate) fn with_test_walker(world: &crate::world::WorldData, game: &fnv_game::Game<'_>, actor: fnv_sim::FormId) -> super::Residents {
         use super::{Clock, Residents};
         let mut residents = Residents::build(world, &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
