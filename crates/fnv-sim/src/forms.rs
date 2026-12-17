@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::extract::{self, first, global, has_flag, int, local_fid, num, text, Decoded, Issues};
-use crate::form::FormId;
+use crate::form::{FormId, FormMap};
 use crate::inventory::Extra;
 use crate::settings::{unhex, Setting};
 
@@ -540,8 +540,8 @@ struct RuntimeFormOverlay {
     /// Reference-counted active runtime or layered-patched `BaseForm`s.
     /// Replacing or removing an entry drops only the overlay's `Arc`, so any
     /// caller holding a `FormRef`/`ItemRef`/`EntriesRef` stays memory-safe.
-    bases: HashMap<FormId, Arc<BaseForm>>,
-    sigs: HashMap<FormId, [u8; 4]>,
+    bases: FormMap<Arc<BaseForm>>,
+    sigs: FormMap<[u8; 4]>,
     edids: HashMap<String, FormId>,
     /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
     leveled_injections: HashMap<FormId, Vec<(u64, LeveledEntry)>>,
@@ -551,7 +551,7 @@ struct RuntimeFormOverlay {
 pub struct FormStore {
     pub bases: BTreeMap<FormId, BaseForm>,
     /// Signature of the winning record of every global FormID.
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: FormMap<[u8; 4]>,
     /// Lower-case Editor ID -> FormID, for the base forms and globals.
     pub edids: HashMap<String, FormId>,
     /// GLOB values as authored.

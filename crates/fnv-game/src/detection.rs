@@ -54,8 +54,8 @@ use crate::functions::{Args, Ctx};
 use crate::game::Game;
 use fnv_script::vm::Value;
 use fnv_sim::forms::{ArmorClass, ItemKind};
-use fnv_sim::FormId;
-use std::collections::{BTreeMap, HashMap};
+use fnv_sim::form::{FormId, FormMap, FormPairMap};
+use std::collections::BTreeMap;
 
 pub const INVISIBILITY: u16 = 48;
 pub const CHAMELEON: u16 = 49;
@@ -318,9 +318,9 @@ pub fn masked(noise: f64, cover: f64) -> bool {
 /// What a detection round keeps ([`Game::begin_detection_round`]).
 #[derive(Debug, Default)]
 pub struct Round {
-    sides: HashMap<FormId, Side>,
+    sides: FormMap<Side>,
     /// `hostile_to(actor, other)` by (actor, other), until [`Game::end_detection_hostility`].
-    pub(crate) hostile: Option<HashMap<(FormId, FormId), bool>>,
+    pub(crate) hostile: Option<FormPairMap<bool>>,
     /// Each actor's factions and how it stands towards others by them, for the whole
     /// round: they change only by script (AddToFaction and the like) and crimes, which
     /// forget them (`functions::actor::FactionKeep`).
@@ -330,8 +330,8 @@ pub struct Round {
     /// of a 50-a-side battle's measurement (5.6-9.4 ms of 14.5-18.4 for ~11,000 pairs),
     /// the Aggression a fifth [observed 2026-11-07, #1799]. Nothing the pairs do changes
     /// them; they go with the hostility at [`Game::end_detection_hostility`].
-    pub(crate) kin: HashMap<FormId, crate::awareness::KinFacts>,
-    pub(crate) aggression: HashMap<FormId, i64>,
+    pub(crate) kin: FormMap<crate::awareness::KinFacts>,
+    pub(crate) aggression: FormMap<i64>,
 }
 
 /// One actor's detection inputs ([`Pair`]'s detector and target fields).
@@ -709,7 +709,7 @@ impl Game<'_> {
         // (`Game::set_player_light`) and stays [design: as the sibling IsMoving and
         // IsSneaking forget the actors no longer measured, #7045].
         self.other.jip11.light.retain(|r, _| *r == FormId::PLAYER_REF);
-        self.detection_round = Some(Round { hostile: Some(HashMap::new()), ..Default::default() });
+        self.detection_round = Some(Round { hostile: Some(FormPairMap::default()), ..Default::default() });
     }
 
     /// Who would attack whom is worked out afresh from here on in the round: hits that

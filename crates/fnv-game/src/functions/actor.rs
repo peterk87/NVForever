@@ -1271,13 +1271,13 @@ pub fn factions_of(g: &Game, r: FormId) -> Vec<FormId> {
 /// threads at once (`Game::round_hostility`, #1799), and almost every ask is a read.
 #[derive(Debug, Default)]
 pub struct FactionKeep {
-    factions: std::sync::RwLock<std::collections::HashMap<FormId, Vec<FormId>>>,
-    relations: std::sync::RwLock<std::collections::HashMap<(FormId, FormId), i64>>,
+    factions: std::sync::RwLock<fnv_sim::form::FormMap<Vec<FormId>>>,
+    relations: std::sync::RwLock<fnv_sim::form::FormPairMap<i64>>,
     /// `Game::reaction_to` per ordered pair, for actors neither of them frenzied, past
     /// the teammate rules ([`kept_reaction`]); goes with the relations.
-    reactions: std::sync::RwLock<std::collections::HashMap<(FormId, FormId), i64>>,
+    reactions: std::sync::RwLock<fnv_sim::form::FormPairMap<i64>>,
     /// Whether an actor is frenzied, for the frame or round being run ([`frenzied_now`]).
-    frenzy: std::sync::RwLock<std::collections::HashMap<FormId, bool>>,
+    frenzy: std::sync::RwLock<fnv_sim::form::FormMap<bool>>,
     /// [`inputs_print`] when the lasting keep was last checked ([`keep_new_frame`]).
     inputs: std::sync::atomic::AtomicU64,
 }
