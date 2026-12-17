@@ -87,6 +87,7 @@ pub(super) fn reconcile_at<K: PartialEq + Clone>(
 ) -> bool {
     let mut had = std::mem::take(rows);
     had.retain(|r| ui.is_live(r.tile));
+    let list_id = find_or_resolve(ui, list);
     let mut ok = true;
     for (i, w) in wanted.iter().enumerate() {
         let row = match had.iter().position(|r| r.key == *w.key) {
@@ -94,7 +95,9 @@ pub(super) fn reconcile_at<K: PartialEq + Clone>(
             None => {
                 // The template's includes were spliced in when the file was read, so no
                 // files are needed to make a row (`super::menus::write_message`).
-                let Some(tile) = ui.add_code_tile_from_template(&fnv_ui::MemSource::default(), list, template, Some(w.name)) else {
+                let Some(tile) = list_id.and_then(|parent| {
+                    ui.add_code_tile_from_template_under(&fnv_ui::MemSource::default(), parent, template, Some(w.name))
+                }) else {
                     ok = false;
                     continue;
                 };

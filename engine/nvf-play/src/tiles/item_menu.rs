@@ -512,7 +512,7 @@ pub fn settle(ui: &mut Ui, s: &Snapshot, st: &mut MenuTiles, write_sizes: &mut d
         if st.windows[i].is_some() {
             continue;
         }
-        let Some(list_tile) = ui.find_tile(st.paths.lists[i]) else { continue };
+        let Some(list_tile) = st.list_tile(ui, side) else { continue };
         let shown = &s.lists[i];
         list::settle_list_sized(ui,list_tile,&st.rows[i],st.paths.row_text,&mut st.views[i],
             list::RowLayout {selected:shown.selected,group:shown.category as u32,pointer_pick:s.pointer_pick,navigated:s.navigated,text_scale:st.text_scale,minimum_height:51.0});
@@ -540,7 +540,7 @@ impl MenuTiles {
     pub fn rewrite(&self, ui: &mut Ui) {
         for side in SIDES {
             let i = side as usize;
-            let Some(list_tile) = ui.find_tile(self.paths.lists[i]) else { continue };
+            let Some(list_tile) = self.list_tile(ui, side) else { continue };
             self.views[i].rewrite(ui, list_tile);
         }
     }
@@ -675,7 +675,7 @@ impl MenuTiles {
     pub fn check_drawn(&mut self, ui: &Ui, log: &mut dyn FnMut(String)) {
         for side in SIDES {
             let i = side as usize;
-            let Some(list_tile) = ui.find_tile(self.paths.lists[i]) else { continue };
+            let Some(list_tile) = self.list_tile(ui, side) else { continue };
             let Some(v) = list::value_shown(ui, list_tile) else { continue };
             let n = |x: f64| Value::Num(x).text();
             let name = side_name(side);
@@ -721,8 +721,16 @@ pub(super) fn mark_menu(ui: &mut Ui, menu_name: &str, lists: &[&str]) {
         }
     }
     for list_path in lists {
-        set(ui, &format!("{list_path}/{}", list::HIGHLIGHT), HOTRECT_FILL, Value::Num(1.0));
-        if let Some(list_id) = ui.find_tile(list_path) {
+        if let Some(list_id) = list::find_or_resolve(ui, list_path) {
+            if let Some(hl) = ui
+                .tile(list_id)
+                .children
+                .iter()
+                .copied()
+                .find(|&c| ui.is_live(c) && ui.tile(c).name.eq_ignore_ascii_case(list::HIGHLIGHT))
+            {
+                ui.set_trait(hl, HOTRECT_FILL, Value::Num(1.0));
+            }
             let rows: Vec<TileId> = ui
                 .tile(list_id)
                 .children
