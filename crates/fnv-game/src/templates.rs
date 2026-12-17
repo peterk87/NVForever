@@ -625,6 +625,56 @@ mod runtime_overlay_template_tests {
     }
 
     #[test]
+    fn a_warm_template_observes_a_runtime_list_injection_and_its_removal() {
+        let (data, forms, refs) = empty_env();
+        let game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let check = |expected| {
+            let at = LevelAt::plain(1);
+            let group = |d: &ActorDef| d.template_inventory;
+            let fresh = data.template_source_at_with(AUTHORED_NPC, REF, at, group, &|_| None).map(|v| v.0);
+            assert_eq!(fresh, Some(expected));
+            assert_eq!(game.runtime_template_source(AUTHORED_NPC, REF, at, group).map(|v| v.0), fresh);
+        };
+        check(AUTHORED_NPC);
+        data.add_runtime_leveled_actor(LEVEL_LIST, 71, STATIC_TARGET, 1, 1);
+        check(STATIC_TARGET);
+        data.remove_runtime_leveled_actor(71);
+        check(AUTHORED_NPC);
+    }
+
+    #[test]
+    fn a_warm_template_observes_runtime_actor_edits_in_the_same_game() {
+        let (data, forms, refs) = empty_env();
+        data.add_runtime_leveled_actor(LEVEL_LIST, 72, RUNTIME_NPC, 1, 1);
+        let game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let check = |expected| {
+            let at = LevelAt::plain(1);
+            let group = |d: &ActorDef| d.template_inventory;
+            let fresh = data.template_source_at_with(AUTHORED_NPC, REF, at, group, &|_| None).map(|v| v.0);
+            assert_eq!(fresh, Some(expected));
+            assert_eq!(game.runtime_template_source(AUTHORED_NPC, REF, at, group).map(|v| v.0), fresh);
+        };
+        let define = |inherit| {
+            let actor = ActorDef {
+                sig: *b"NPC_",
+                template: Some(STATIC_TARGET),
+                template_inventory: inherit,
+                ..Default::default()
+            };
+            data.upsert_runtime_form_meta(RUNTIME_NPC, *b"NPC_", None, None, Some(actor));
+        };
+        check(AUTHORED_NPC);
+        define(true);
+        check(STATIC_TARGET);
+        define(false);
+        check(AUTHORED_NPC);
+        define(true);
+        check(STATIC_TARGET);
+        data.remove_runtime_form_meta(RUNTIME_NPC);
+        check(AUTHORED_NPC);
+    }
+
+    #[test]
     fn runtime_overlay_npc_as_sole_tplt_winner_resolves_inherited_inventory_without_panic() {
         let (data, forms, refs) = empty_env();
         data.upsert_runtime_form_meta(
