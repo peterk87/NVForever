@@ -27,6 +27,11 @@ pub struct Imposters {
     chosen: Option<(u32, Vec<usize>)>,
     /// Reference → the entity holding its model (a child of the world root).
     drawn: HashMap<u32, Entity>,
+    /// [engine choice] The set being drawn: its key, the references whose models are not
+    /// prepared yet (each spawns once its model is in the cache, prepared on a worker,
+    /// instead of every model being prepared on the main thread in one frame: 10-27 ms
+    /// each for the Strip's glows), and the counts for the log line.
+    pending: Option<((u32, Vec<usize>), Vec<(u32, fnv_world::Placement)>, usize, usize)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -50,43 +55,61 @@ pub fn update(
     };
     let key = (world.world, regions);
     if state.chosen.as_ref() == Some(&key) {
+        state.pending = None;
         return;
     }
     let rs = &world.imposters.regions;
-    let listed: BTreeSet<u32> = key.1.iter().flat_map(|&i| rs[i].refs.iter().copied()).collect();
-    // Only flagged references (the GECK draws a listed one only with the flag
-    // [documented: GECK wiki "Reference"]), enabled at the start; a script's Enable or
-    // Disable later is `RefVisual` sync's (nvf-play).
-    let want: Vec<(u32, fnv_world::Placement)> = listed
-        .iter()
-        .filter_map(|&r| Some((r, world.index.placement(world.lo, world.schema, r)?)))
-        .filter(|(_, p)| p.imposter && world.enabled(p, 0))
-        .collect();
-    let gone: Vec<u32> = state.drawn.keys().filter(|r| !listed.contains(r)).copied().collect();
-    for r in &gone {
-        if let Some(e) = state.drawn.remove(r) {
-            commands.entity(e).despawn();
+    let (want, mut added, gone) = match state.pending.take() {
+        Some((k, want, added, gone)) if k == key => (want, added, gone),
+        _ => {
+            let listed: BTreeSet<u32> = key.1.iter().flat_map(|&i| rs[i].refs.iter().copied()).collect();
+            // Only flagged references (the GECK draws a listed one only with the flag
+            // [documented: GECK wiki "Reference"]), enabled at the start; a script's Enable or
+            // Disable later is `RefVisual` sync's (nvf-play).
+            let want: Vec<(u32, fnv_world::Placement)> = listed
+                .iter()
+                .filter_map(|&r| Some((r, world.index.placement(world.lo, world.schema, r)?)))
+                .filter(|(_, p)| p.imposter && world.enabled(p, 0))
+                .collect();
+            let gone: Vec<u32> = state.drawn.keys().filter(|r| !listed.contains(r)).copied().collect();
+            for r in &gone {
+                if let Some(e) = state.drawn.remove(r) {
+                    commands.entity(e).despawn();
+                }
+            }
+            (want, 0, gone.len())
         }
-    }
+    };
     let s = &mut *streamer;
-    let mut added = 0;
-    for (r, p) in &want {
-        if state.drawn.contains_key(r) {
+    let mut waiting = Vec::new();
+    for (r, p) in want {
+        if state.drawn.contains_key(&r) {
             continue;
         }
         let Some(base) = p.base.and_then(|b| base_object(world.lo, world.schema, b)) else { continue };
+        if let Some(path) = base.world_model_path() {
+            if !models.models_ready([(path.as_str(), base.world_alt_textures.as_slice())]) {
+                waiting.push((r, p));
+                continue;
+            }
+        }
+        let (r, p) = (&r, &p);
         let holder = commands.spawn((Name::new(format!("Imposter {r:08X}")), Transform::IDENTITY, Visibility::default())).id();
         commands.entity(root).add_child(holder);
         spawn_model(&mut commands, holder, &world, p, *r, &base, ref_affine(p), &mut models, &mut emittance, &s.hide, &mut s.stats, crate::world::SpawnMode::Full);
         state.drawn.insert(*r, holder);
         added += 1;
     }
+    if !waiting.is_empty() {
+        state.pending = Some((key, waiting, added, gone));
+        return;
+    }
     let names: Vec<&str> = key.1.iter().map(|&i| rs[i].edid.as_deref().unwrap_or("?")).collect();
     info!(
         "imposters: {} drawn ({} added, {} removed) for regions [{}]",
         state.drawn.len(),
         added,
-        gone.len(),
+        gone,
         names.join(", ")
     );
     state.chosen = Some(key);

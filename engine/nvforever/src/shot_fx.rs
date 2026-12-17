@@ -195,6 +195,10 @@ pub struct ShotFxSet;
 
 #[derive(Resource, Default)]
 struct ShotFx {
+    /// [engine choice] The effect models used lately (muzzle flashes, projectiles,
+    /// casings), held so the model cache does not let them go between shots or fights:
+    /// each was prepared again on the main thread (2-4 ms). Emptied past 48.
+    kept: HashMap<String, Arc<PreparedModel>>,
     /// The model drawn for each projectile in flight (`ShotVisual::id`); `None`: it has
     /// none to draw. With the y its model's `BeamEnd` node is at, if it has one, and how
     /// far the model reaches behind its origin.
@@ -411,6 +415,14 @@ fn fade_beam(fx: &mut ShotFx, m: &mut RigMaterials, v: &ShotVisual) {
 fn load(models: &mut ModelCtx, fx: &mut ShotFx, what: &str, model: &str) -> Option<Arc<PreparedModel>> {
     let path = fnv_actor::resolve::mesh_path(model);
     let pm = models.model(&path);
+    if let Some(pm) = &pm {
+        if !fx.kept.contains_key(&path) {
+            if fx.kept.len() >= 48 {
+                fx.kept.clear();
+            }
+            fx.kept.insert(path.clone(), pm.clone());
+        }
+    }
     if fx.reported.insert(path.clone()) {
         match &pm {
             Some(pm) => info!(

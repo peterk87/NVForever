@@ -74,6 +74,11 @@ pub struct PreparedShape {
     /// The number of its block in the file, the same in every variant of the model
     /// ([`geometry`]).
     pub block: u32,
+    /// [engine choice] The mesh's bounds, worked out where the model is prepared (a
+    /// worker), so a placed shape spawns with its `Aabb`: Bevy's `calculate_bounds`
+    /// otherwise walks the new mesh's vertices on the main thread and inserts it later,
+    /// one more archetype move per shape. `None`: left to Bevy.
+    pub aabb: Option<bevy::camera::primitives::Aabb>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2228,6 +2233,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             }
             _ => None,
         };
+        let aabb = bevy::camera::primitives::MeshAabb::get_aabb(&mesh);
         let mesh = sink.mesh(mesh);
         if let Some(m) = &morph {
             sink.morph(mesh.id(), m.clone());
@@ -2269,6 +2275,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, firs
             },
             missing_diffuse,
             block: o.block as u32,
+            aabb,
         });
         out.triangles += tris;
     }
@@ -2469,6 +2476,7 @@ mod tests {
             look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block: 0,
+            aabb: None,
         };
         let mut cache = ModelCache::default();
         cache.map.insert("a.nif".into(), Some(Arc::new(PreparedModel { shapes: vec![shape.clone()], ..default() })));
