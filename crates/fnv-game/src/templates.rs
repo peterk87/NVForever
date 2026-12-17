@@ -625,6 +625,25 @@ mod runtime_overlay_template_tests {
     }
 
     #[test]
+    fn a_warm_template_observes_replaced_data_with_the_same_number_of_edits() {
+        let (a, forms, refs) = empty_env();
+        let (b, _, _) = empty_env();
+        let mut game = Game::new(&a, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let check = |game: &Game, expected| {
+            let at = LevelAt::plain(1);
+            let source = game.runtime_template_source(AUTHORED_NPC, REF, at, |d| d.template_inventory);
+            assert_eq!(source.map(|v| v.0), Some(expected));
+        };
+        a.add_runtime_leveled_actor(LEVEL_LIST, 1, STATIC_TARGET, 1, 1);
+        b.add_runtime_leveled_actor(LEVEL_LIST, 2, STATIC_TARGET, 20, 1);
+        check(&game, STATIC_TARGET);
+        game.data = &b;
+        check(&game, AUTHORED_NPC);
+        game.data = &a;
+        check(&game, STATIC_TARGET);
+    }
+
+    #[test]
     fn a_warm_template_observes_a_runtime_list_injection_and_its_removal() {
         let (data, forms, refs) = empty_env();
         let game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
