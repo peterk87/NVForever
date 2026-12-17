@@ -9477,10 +9477,26 @@ impl<'a> Game<'a> {
     /// their weapon (`fnv_sim::World::outfit`), dead ones too [hypothesis: a corpse
     /// placed dead wears its outfit as the living do].
     pub fn outfit_loaded_actors(&mut self) {
-        for a in self.package_actors() {
-            let _ = self.world.outfit(a);
-            self.maybe_apply_npc_weapon_mods(a);
+        // Reset scripts can have changed the running packages. Catch up a warm
+        // index now, before taking the same ordered snapshot as the periodic scan.
+        if self.use_script_cache() && self.extra.index.initialized {
+            self.extra.refresh_index();
         }
+        for a in self.package_actor_list() {
+            self.outfit_package_actor(a);
+        }
+    }
+
+    /// Used at cell load and at each actor's package scan. On an already dressed
+    /// placement, World::outfit only marks an unchanged state touched (and queues
+    /// it for the cell and effect indices). Keep that touch for host replication
+    /// and to reclassify dynamic references after a callback replaced their base.
+    #[inline]
+    pub(crate) fn outfit_package_actor(&mut self, a: FormId) {
+        if a >= FormId::FIRST_DYNAMIC || self.world.tracking() || !self.world.peek(a).is_some_and(|s| s.outfitted) {
+            let _ = self.world.outfit(a);
+        }
+        self.maybe_apply_npc_weapon_mods(a);
     }
 
     /// The player is now in `cell`: load it (and its neighbours outdoors).

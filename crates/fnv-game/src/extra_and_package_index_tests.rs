@@ -410,3 +410,46 @@ fn outfit_skips_dressed_placed_actors_but_keeps_dynamic_and_host_touches() {
     g.tick_packages();
     assert_eq!(g.world.take_touched_refs(), BTreeSet::from([A1, created]));
 }
+
+#[test]
+fn load_outfits_preserve_package_scope_host_touches_and_mod_rolls() {
+    let (data, forms, refs) = placed_actors_game();
+    for cached in [true, false] {
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        g.script_cache_enabled = Some(cached);
+        g.loaded_cells.insert(SCAN_CELL_A);
+        let created = g.create_at(SCAN_NPC, Some(SCAN_CELL_A), [0.0; 3], [0.0; 3]).unwrap();
+        for a in [A1, A2, created] {
+            g.world.get(a).unwrap().outfitted = true;
+        }
+        // A2 has left its authored cell but runs a package. B1 is an unloaded
+        // corpse. The dirty index lost B2 and gained B1 since the last scan.
+        g.world.get(A2).unwrap().cell = Some(SCAN_CELL_B);
+        for a in [A2, B2, THING] {
+            g.extra.entry(a).or_default().current_package = Some(SCAN_PACKAGE);
+        }
+        g.extra.refresh_index();
+        g.extra.remove(&B2);
+        g.extra.entry(B1).or_default().current_package = Some(SCAN_PACKAGE);
+        g.extra.entry(B1).or_default().dead = true;
+        g.extra.entry(A1).or_default().package_due = Some(99.0);
+        g.package_scan_due = 17.0;
+        let rev = g.extra.rev();
+        let _ = g.world.take_touched_refs();
+        g.outfit_loaded_actors();
+        assert_eq!(g.world.take_touched_refs(), BTreeSet::from([B1, created]));
+        assert_eq!(g.extra.rev(), rev);
+        assert_eq!(g.extra[&A1].package_due, Some(99.0));
+        assert_eq!(g.package_scan_due, 17.0);
+        assert!(g.world.peek(B2).is_none() && g.world.peek(THING).is_none());
+
+        g.world.set_tracking(true);
+        g.outfit_loaded_actors();
+        assert_eq!(g.world.take_touched(), BTreeSet::from([A1, A2, B1, created]));
+        g.world.set_tracking(false);
+        // Even dressed placements still get their first weapon-mod roll.
+        g.tweaks.npc_weapon_mods = true;
+        g.outfit_loaded_actors();
+        assert!(g.extra[&A1].npc_weapon_mods_rolled);
+    }
+}
