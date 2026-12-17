@@ -649,6 +649,7 @@ impl Plugin for PipBoyPlugin {
         app.init_resource::<scrollbar::ItemsScroll>().add_plugins(scrollbar::ScrollbarPlugin);
         app.init_resource::<PipBoy>()
             .init_resource::<KeysTaken>()
+            .init_resource::<crate::ui_sounds::HoverSoundGap>()
             .init_resource::<UsePipBoy>()
             .init_resource::<PipBoyAid>()
             .init_resource::<PointerMoved>()

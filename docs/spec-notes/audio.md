@@ -660,6 +660,20 @@ Added for the owner's list 5 (items 39, 41, 42, 47; their sources in each menu's
 | terminal | cursor or selection moved; entered; password right; wrong | `UIHackingCharScroll`; `UIHackingCharEnter`; `UIHackingPassGood`; `UIHackingPassBad` | [hypothesis] by the records' names (hacking.md) |
 | container | Take All | `UIItemTakeAll`, and the menu closes (owner, list 5 item 60) | |
 
+**Hover sounds keep a gap** [design, #8383]: the selection's sound (`UiEvent::Focus`, in
+every menu: `UIMenuFocus`, the inventory's `UIPipBoyScroll`, the terminal's, the Vigor
+Tester's, Caravan's) and the Pip-Boy's own list scroll and tab hover (`pipboy/sounds.rs`)
+start at most once every 70 ms of real time (`nvf_play::ui_sounds::HOVER_SOUND_GAP`, the
+same constant as the hacking screen's, hacking.md), counted from the last one that started,
+whatever the frame rate; real time because the menus stop the game clock. A single move
+sounds at once; the selection moves at once; a sound asked for within the gap is dropped,
+not played later. Why: a pointer swept over the settings page's rows asked for one each
+frame, and copies asked for within one output block start on the same sample and add up,
+two to five at once, up to +13.7 dB over one copy [observed: issue #8383, measured from a
+player's recording; hypothesis: the block is the output device's buffer, a 46.44 ms
+grid]. 70 ms is longer than `ui_menu_focus.wav` (55 ms) and that block. What the original
+does on a fast sweep is not known (observer check 8383-menu-hover-sound-sweep).
+
 All at the listener. The caps (MISC 0x0000000F `Caps001`) name no sound [observed in the
 run: a trade's caps fall back to `UIItemGenericUp` / `…Down`, §11.3]; `ITMBottlecapsUp`
 and `…Down` exist but nothing links them [observed].
@@ -668,7 +682,8 @@ and `…Down` exist but nothing links them [observed].
 
 Log: `ui sounds: <menu> <event>: <sound>` (moves of the selection at debug), at the end
 `ui sounds summary: …` (sounds played by Editor ID, events by menu, events without a
-sound and why, sounds not found, items held back for Take All). Smoke test in CLAUDE.md
+sound and why, sounds not found, items held back for Take All, hover sounds dropped
+within the gap). Smoke test in CLAUDE.md
 (Chet's barter, the cash register, the inventory, a stimpak, the Wait menu, the pause
 menu's settings) [observed 2026-10-11]: 24 played, 0 not found.
 

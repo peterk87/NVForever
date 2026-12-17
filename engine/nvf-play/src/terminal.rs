@@ -25,7 +25,9 @@
 //! pointer moves it and a click enters. The cursor follows the pointer at once, but its
 //! hover sound (`UiEvent::Focus`) is asked for at most once every [`HOVER_SOUND_GAP`] of
 //! real time (a sound whose file is still being read can start later); the moves in
-//! between are silent and their sounds are dropped, not played later (#2216) [design]. A key's move always sounds. In the menu Up / Down choose, Enter or E
+//! between are silent and their sounds are dropped, not played later (#2216) [design]. A key's move
+//! is not held here; `crate::ui_sounds` holds every menu's hover sound, keys' too, to the same
+//! gap (#8383) [design]. In the menu Up / Down choose, Enter or E
 //! (or a click) takes the item. Tab or Backspace go back: from a note to the list, from a
 //! sub menu to its parent, else out of the terminal; Esc leaves at once. [hypothesis: the
 //! original's PC keys beyond Tab are not captured]
@@ -85,8 +87,10 @@ pub const LOCKED_SECONDS: f32 = 1.5;
 
 /// The pointer's hover sound in the hacking game is asked for at most this often (real time):
 /// the hover record's file is a click 66.6 ms long (issue #2216), so this is that rounded
-/// up, whatever the frame rate [design]. Keys and the menu's rows are not held to it.
-pub const HOVER_SOUND_GAP: Duration = Duration::from_millis(70);
+/// up, whatever the frame rate [design]. The menus' own gap, one constant for both
+/// ([`crate::ui_sounds::HOVER_SOUND_GAP`], #8383): this one only decides which pointer
+/// moves the hacking screen asks a sound for (and counts the rest).
+pub const HOVER_SOUND_GAP: Duration = crate::ui_sounds::HOVER_SOUND_GAP;
 
 /// The game's word list [observed: `Fallout - Misc.bsa`].
 pub const DICTIONARY: &str = "menus\\falloutdict.txt";
