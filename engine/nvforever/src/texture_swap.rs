@@ -68,11 +68,9 @@ impl Swapped {
 /// the textures go with their models (issue #904). A reference drawn again is swapped
 /// again from the script's list.
 fn release_swapped(time: Res<Time<Real>>, mut swapped: ResMut<Swapped>, mut since: Local<f32>) {
-    *since += time.delta_secs();
-    if *since < nvf_assets::release::SWEEP_SECS {
+    if !nvf_assets::release::sweep_tick(&mut *since, time.delta_secs(), 0.3) {
         return;
     }
-    *since = 0.0;
     let s = &mut *swapped;
     if nvf_assets::release::retain_held(&mut s.made, 1) > 0 {
         let kept: std::collections::HashSet<AssetId<NifMaterial>> = s.made.values().map(Handle::id).collect();

@@ -1905,7 +1905,7 @@ impl PhysState {
         let elapsed = |since: f64| (self.world.stepped_secs() - since) as f32;
         for (&id, cb) in self.created.iter_mut() {
             let Some(local) = cb.local.filter(|_| cb.dynamic) else { continue };
-            let Some(b) = self.world.ref_bodies(id).first().copied() else { continue };
+            let Some(b) = self.world.ref_first_body(id) else { continue };
             let (pos, rot) = dropped::ref_pose_from_body(&b, &local, 1.0);
             if !b.sleeping && !cb.sank {
                 awake.push((id, b.linvel));
@@ -1925,6 +1925,23 @@ impl PhysState {
             }
             if pos[2] < cb.start[2] - CREATED_FELL_THROUGH {
                 lost.push(id);
+                continue;
+            }
+            // Asked read-only first: `get` counts as touching a created reference (a new
+            // created generation), which made the drawing and mines caches redo their
+            // whole pass every frame while any dropped item lay in a loaded cell.
+            let same = sim.peek(FormId(id)).is_some_and(|s| (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt() <= 0.01 && max_diff(&ref_rotation(s.rot), &rot) <= 1e-4);
+            if same {
+                if b.sleeping && !cb.settled {
+                    cb.settled = true;
+                    cb.rested_at = Some(now);
+                    info!("dropped 0x{id:08X} came to rest at ({:.1}, {:.1}, {:.2}), {:.1} below where its collision was added, {:.2} s after", pos[0], pos[1], pos[2], cb.start[2] - pos[2], elapsed(cb.added_at));
+                } else if !b.sleeping {
+                    if cb.settled {
+                        woke.push((id, cb.rested_at.map_or(0.0, |r| (now - r) as f32), pos));
+                    }
+                    cb.settled = false;
+                }
                 continue;
             }
             let Ok(s) = sim.get(FormId(id)) else { continue };
@@ -1994,7 +2011,7 @@ impl PhysState {
             if self.follow_only.contains(&id) {
                 continue;
             }
-            let Some(b) = self.world.ref_bodies(id).first().copied() else { continue };
+            let Some(b) = self.world.ref_first_body(id) else { continue };
             if b.sleeping && !p.moved {
                 continue;
             }
@@ -2013,6 +2030,10 @@ impl PhysState {
                     let from = (0..3).map(|i| (pos[i] - p.added.0[i]).powi(2)).sum::<f32>().sqrt();
                     debug!("placed {id:08X} came to rest at ({:.1}, {:.1}, {:.1}), {from:.1} from where it was added", pos[0], pos[1], pos[2]);
                 }
+            }
+            // Read-only first, as in `settle_created`.
+            if sim.peek(FormId(id)).is_some_and(|s| (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt() <= 0.01 && max_diff(&ref_rotation(s.rot), &rot) <= 1e-4) {
+                continue;
             }
             let Ok(s) = sim.get(FormId(id)) else { continue };
             let dist = (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt();

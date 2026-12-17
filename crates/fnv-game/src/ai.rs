@@ -549,6 +549,11 @@ impl<'a> Game<'a> {
         if self.in_player_conversation(actor) {
             return false;
         }
+        // Read first: `get_mut` marks the extras changed (a new `extra.rev`), and this is
+        // asked for every actor every AI step, which threw away every cache keyed on it.
+        if !self.extra.get(&actor).is_some_and(|e| e.ai_reset) {
+            return false;
+        }
         self.extra.get_mut(&actor).is_some_and(|e| std::mem::take(&mut e.ai_reset))
     }
 

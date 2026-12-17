@@ -739,6 +739,10 @@ fn watch_use(
     mut last: Local<f64>,
 ) {
     let now = real.elapsed_secs_f64();
+    if *last == 0.0 {
+        // Its own phase among the cache sweeps (`nvf_assets::release::sweep_tick`).
+        *last = 1.2;
+    }
     if now - *last < f64::from(nvf_assets::release::SWEEP_SECS) {
         return;
     }
