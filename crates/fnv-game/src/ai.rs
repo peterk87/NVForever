@@ -552,6 +552,9 @@ impl<'a> Game<'a> {
         // Read first: `get_mut` marks the extras changed (a new `extra.rev`), and this is
         // asked for every actor every AI step, which threw away every cache keyed on it.
         if !self.extra.get(&actor).is_some_and(|e| e.ai_reset) {
+            // The effects' sync reads what its key does not hold (a perk's conditions: a
+            // global, a need) and was kept current by those writes alone: it still runs.
+            self.effects_sync_cache = None;
             return false;
         }
         self.extra.get_mut(&actor).is_some_and(|e| std::mem::take(&mut e.ai_reset))
