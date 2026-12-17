@@ -290,6 +290,14 @@ fn source() -> Source {
             &record(b"STAT", 0, 0x301, &[sub(b"EDID", z("OwnedBase"))]),
         ),
         top(
+            b"WEAP",
+            &record(b"WEAP", 0, 0x501, &[sub(b"EDID", z("OwnedWeapon"))]),
+        ),
+        top(
+            b"NPC_",
+            &record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))]),
+        ),
+        top(
             b"CELL",
             &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell)),
         ),
@@ -1765,4 +1773,82 @@ fn cleanup_tolerates_a_foreign_child_despawned_before_its_detach_applies() {
     assert!(members(&mut app).is_empty());
     assert!(app.world().get_entity(survivor).is_ok());
     assert!(app.world().get_entity(root).is_ok());
+}
+
+#[test]
+fn base_weapon_attach_replay_survives_same_frame_player_body_rebuild() {
+    let (mut app, _files, _, _) = fixture(false);
+    fn player_rig_with_weapon(world: &mut World, root_name: &str) -> (Entity, ActorRig) {
+        let root = world.spawn((Name::new(root_name.to_string()), Transform::IDENTITY)).id();
+        let weapon = world.spawn((Transform::IDENTITY, ChildOf(root))).id();
+        let skel = nvf_assets::actor::PreparedSkeleton {
+            names: vec![Some(root_name.into()), Some("Weapon".into())],
+            parents: vec![None, Some(0)],
+            locals: vec![Transform::IDENTITY; 2],
+            ..Default::default()
+        };
+        (
+            root,
+            ActorRig {
+                reference: FormId::PLAYER_REF.0,
+                base: FormId::PLAYER_BASE.0,
+                body: FormId::PLAYER_BASE.0,
+                skeleton: "authored-player".into(),
+                skel: Arc::new(skel),
+                nodes: vec![root, weapon],
+                base_scale: 1.,
+            },
+        )
+    }
+
+    // 1. Mirror publishes the pre-rebuild player rigs into `game.scene.identified`.
+    let old_third = player_rig_with_weapon(app.world_mut(), "OldThirdRoot");
+    let old_first = player_rig_with_weapon(app.world_mut(), "OldFirstRoot");
+    let (old_third_root, old_first_root) = (old_third.0, old_first.0);
+    app.insert_resource(crate::player_body::PlayerBody::synthetic_script_models(
+        old_third,
+        Some(old_first),
+    ));
+    query(&mut app, "PlayerREF.GetChildBlocks \"\" 1");
+    query(&mut app, "PlayerREF.GetChildBlocks \"\" 2");
+    app.update();
+
+    // 2. Register a base-WEAP AttachModel (mode 1, bare path) before equipping.
+    let weapon_id = FormId(0x501);
+    {
+        let mut game = app.world_mut().resource_mut::<TestGame>();
+        game.0.world.add_item(FormId::PLAYER_REF, weapon_id, 1).unwrap();
+    }
+    query(&mut app, "AttachModel OwnedWeapon 1 \"owned\\unique.nif\"");
+    app.update();
+    assert!(meshes(&mut app).is_empty(), "must not attach before weapon is equipped");
+
+    // 3. Simulate hotkey equip (`PlaySet::Input`) followed by `ensure_body` rebuilding
+    //    `PlayerBody` (`PlaySet::Physics`, despawning old roots and spawning new roots)
+    //    BEFORE `PlaySet::Scripts` runs `Game::tick()` (`sync_weapon_attachments_for`).
+    {
+        let mut game = app.world_mut().resource_mut::<TestGame>();
+        game.0.world.equip(FormId::PLAYER_REF, weapon_id).unwrap();
+    }
+    app.world_mut().entity_mut(old_third_root).despawn();
+    app.world_mut().entity_mut(old_first_root).despawn();
+    let new_third = player_rig_with_weapon(app.world_mut(), "NewThirdRoot");
+    let new_first = player_rig_with_weapon(app.world_mut(), "NewFirstRoot");
+    let new_third_weapon = new_third.1.nodes[1];
+    let new_first_weapon = new_first.1.nodes[1];
+    app.insert_resource(crate::player_body::PlayerBody::synthetic_script_models(
+        new_third,
+        Some(new_first),
+    ));
+    {
+        let mut game = app.world_mut().resource_mut::<TestGame>();
+        game.0.tick();
+    }
+
+    // 4. `PostUpdate::nif_attachments::produce` must attach onto the rebuilt rigs rather
+    //    than marking the replay stale against the despawned pre-rebuild roots.
+    app.update();
+    assert_eq!(meshes(&mut app).len(), 2, "replayed base-WEAP attachment must spawn on both rebuilt player rigs");
+    assert_eq!(app.world().get::<Children>(new_third_weapon).unwrap().len(), 1);
+    assert_eq!(app.world().get::<Children>(new_first_weapon).unwrap().len(), 1);
 }

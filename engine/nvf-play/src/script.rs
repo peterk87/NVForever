@@ -332,6 +332,10 @@ pub struct ScriptState {
     /// Test aid `NVF_PLAY_TEST_MOD_LOG` (`crate::mod_log`): how the mods loaded and what
     /// their scripts met, in the log; none when the aid is off.
     pub mod_log: Option<crate::mod_log::ModLog>,
+    /// Host renders separate 1st/3rd-person player scene trees (`nvforever::nif_mirror`):
+    /// applied to every `Runtime` created or restored by `run_scripts` before
+    /// `Moment::Restart`, `files_wait` (#7900), and `Moment::Load` run [design].
+    separate_player_models: bool,
 }
 
 /// A save's game snapshot for the runtime to restore when it is made (`crate::save`).
@@ -372,6 +376,46 @@ impl ScriptState {
     /// A script message box owns pause/main-menu input through its answer frame.
     pub fn pause_message_has_input(&self) -> bool {
         self.rt.as_ref().is_some_and(Runtime::pause_message_has_input)
+    }
+
+    /// Record that the host renders separate 1st/3rd-person player scene trees
+    /// (`nvforever::nif_mirror`), applying it immediately to any active runtime and to
+    /// every runtime created later in `run_scripts` before `files_wait` (#7900) and
+    /// `Moment::Load` run [design].
+    pub fn set_separate_player_models(&mut self) {
+        self.separate_player_models = true;
+        if let Some(rt) = self.rt.as_mut() {
+            rt.game.scene.use_separate_player_models();
+        }
+    }
+
+    /// Whether the host has enabled separate 1st/3rd-person player scene trees on this
+    /// `ScriptState` [design].
+    pub fn separate_player_models_enabled(&self) -> bool {
+        self.separate_player_models
+    }
+
+    /// Construct a fresh [`Runtime`] inheriting the host flags recorded on `ScriptState`
+    /// (including `separate_player_models` so `restore_save`, `Moment::Restart`,
+    /// `files_wait` (#7900), and `Moment::Load` see separate 1st/3rd-person player trees
+    /// from the first frame) [design].
+    pub(crate) fn init_runtime(
+        &self,
+        data: &'static GameData,
+        sim: &mut SimState,
+        packages: bool,
+        tweaks: Option<&fnv_game::tweaks::Tweaks>,
+        fast_silent: bool,
+    ) -> Runtime {
+        let mut rt = Runtime::new(data, sim, self.new_game, packages, tweaks);
+        if self.separate_player_models {
+            rt.game.scene.use_separate_player_models();
+        }
+        // A save loaded later keeps the game's configuration (`Runtime::restore_save`).
+        rt.game.cfg.answer_ok_boxes = self.no_messages;
+        rt.game.cfg.fast_silent_voice = fast_silent;
+        rt.start = self.start.clone();
+        rt
     }
 }
 
@@ -520,7 +564,7 @@ impl ScriptState {
         let write = (!crate::benchmark_run() && (!unattended || own_home)).then(|| fnv_install::EngineHome::default_root().map(|r| fnv_install::EngineHome::new(r).mods())).flatten();
         fnv_game::mod_files::update_roots(|r| r.write = write);
         let loader = off.is_none().then(|| Mutex::new(start_loading(d, refs)));
-        ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), pending_game: None, held: false, mod_log: None }
+        ScriptState { loader, rt: None, off, trace, aids, aids_started: false, gates: HashMap::new(), auto_close, no_messages, on_screen: None, walks: Vec::new(), new_game, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: crate::query_job::QueryJob::from_env(), pending_game: None, held: false, mod_log: None, separate_player_models: false }
     }
 
     /// The player answers the script's open menu: `Some(b)` picks button b (0 = first) of
@@ -1046,6 +1090,13 @@ impl Runtime {
         let mut restored = Game::restore(data, world, cfg, &s)?;
         let session = self.game.take_session();
         restored.put_session(session);
+        // Preserve the host's separate-player-model mode across save restores so
+        // load-time `files_wait` (#7900) and `AttachModel Player` (`ln_*.txt`) do not
+        // collapse to single-tree `ModelView::Reference` before `PostUpdate::mirror` runs
+        // on the restored game [design].
+        if self.game.scene.uses_separate_player_models() {
+            restored.scene.use_separate_player_models();
+        }
         // Preserve the live window surface size across save loads so load-time scripts
         // calling `GetCursorPos` / `SetCursorPos` (`nvse_jip9::window`) see the current
         // window bounds immediately before the next frame's refresh [design].
@@ -2802,6 +2853,31 @@ pub(crate) fn run_restored_hooks_for_test(rt: &mut Runtime, path: PathBuf) {
     run_start_hooks(rt);
 }
 
+fn run_pending_script_runner_files(rt: &mut Runtime, allow_files: bool) {
+    if !(rt.new_game_files || rt.load_files) {
+        return;
+    }
+    let state = rt.game.scene.model_state(FormId::PLAYER_REF, fnv_game::nif_blocks::ModelView::FirstPerson);
+    let wait = files_wait(rt.game.scene.uses_separate_player_models(), state, rt.new_game_files_waited);
+    rt.new_game_files_waited += 1;
+    if wait != FilesWait::Wait {
+        if let FilesWait::RunWithout(why) = wait {
+            warn!(
+                "script runner: new game or load files run without the player's first-person model (reference {}): {why} (issue #7900); waited {} frames",
+                FormId::PLAYER_REF,
+                rt.new_game_files_waited
+            );
+        }
+        rt.new_game_files_waited = 0;
+        if std::mem::take(&mut rt.load_files) && allow_files {
+            log_script_runner(rt.game.run_script_runner(Moment::Load), Moment::Load);
+        }
+        if std::mem::take(&mut rt.new_game_files) && allow_files {
+            log_script_runner(rt.game.run_script_runner(Moment::NewGame), Moment::NewGame);
+        }
+    }
+}
+
 fn run_start_hooks(rt: &mut Runtime) {
     // The original's main menu is its start menu: its MenuMode 1013 blocks run there
     // before the game, where MCM mods add themselves to MCM's list; NVForever comes
@@ -2953,11 +3029,7 @@ pub(crate) fn run_scripts(
             Some(Ok((data, secs))) => {
                 st.loader = None;
                 let tweaks = tweak_settings.as_deref().map(|settings| &settings.game);
-                let mut rt = Runtime::new(data, &mut sim, st.new_game, play.0.packages, tweaks);
-                // A save loaded later keeps the game's configuration (`Runtime::restore_save`).
-                rt.game.cfg.answer_ok_boxes = st.no_messages;
-                rt.game.cfg.fast_silent_voice = voice.is_some_and(|settings| settings.fast_silent);
-                rt.start = st.start.clone();
+                let mut rt = st.init_runtime(data, &mut sim, play.0.packages, tweaks, voice.is_some_and(|settings| settings.fast_silent));
                 // Before any script runs, so the restart's and the load's questions count.
                 if crate::mod_log::on() {
                     crate::mod_log::keep_questions(&mut rt.game);
@@ -3345,28 +3417,7 @@ pub(crate) fn run_scripts(
         // log nvforever-20261125-152502-11852.log; from a save the same question reads 1,
         // log nvforever-20261125-153358-7876.log]. The wait ends on the model's load
         // state, not on a frame count (#7900, `files_wait`).
-        if rt.new_game_files || rt.load_files {
-            let state = rt.game.scene.model_state(FormId::PLAYER_REF, fnv_game::nif_blocks::ModelView::FirstPerson);
-            let wait = files_wait(rt.game.scene.uses_separate_player_models(), state, rt.new_game_files_waited);
-            rt.new_game_files_waited += 1;
-            if wait != FilesWait::Wait {
-                if let FilesWait::RunWithout(why) = wait {
-                    warn!(
-                        "script runner: new game or load files run without the player's first-person model (reference {}): {why} (issue #7900); waited {} frames",
-                        FormId::PLAYER_REF,
-                        rt.new_game_files_waited
-                    );
-                }
-                rt.new_game_files_waited = 0;
-                let files = !crate::benchmark_run();
-                if std::mem::take(&mut rt.load_files) && files {
-                    log_script_runner(rt.game.run_script_runner(Moment::Load), Moment::Load);
-                }
-                if std::mem::take(&mut rt.new_game_files) && files {
-                    log_script_runner(rt.game.run_script_runner(Moment::NewGame), Moment::NewGame);
-                }
-            }
-        }
+        run_pending_script_runner_files(rt, !crate::benchmark_run());
         if std::mem::take(&mut rt.opening_pending) {
             // The extender's NewGame event as the new game begins; a `--cell` start is
             // the console's CenterOnCell from the main menu, which runs none
@@ -4061,7 +4112,7 @@ impl ScriptState {
             choices_passed: None,
             activate_pick: None,
         };
-        ScriptState { loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, pending_game: None, held: false, mod_log: None }
+        ScriptState { loader: None, rt: Some(rt), off: None, trace: None, aids: Vec::new(), aids_started: false, gates: HashMap::new(), auto_close: None, no_messages: false, on_screen: None, walks: Vec::new(), new_game: false, start: GameStart::default(), used: Vec::new(), console: Vec::new(), console_out: Vec::new(), query_job: None, pending_game: None, held: false, mod_log: None, separate_player_models: false }
     }
 
     /// The player answered the open menu: it closes after this frame's scripts.

@@ -2020,8 +2020,9 @@ impl Combat {
         self.cycle = Some(cycle);
     }
 
-    #[cfg(test)]
-    pub(crate) fn for_test_sighted_gun(weapon: FormId, sight_fov: f32) -> Self {
+    /// Public but hidden for cross-crate tests because nvf-play has no test-only feature gate.
+    #[doc(hidden)]
+    pub fn for_test_sighted_gun(weapon: FormId, sight_fov: f32) -> Self {
         let mut forms = CombatForms::default();
         forms.weapons.insert(weapon, WeaponStats { sight_fov, ..Default::default() });
         let mut c = Self::from_forms(forms);

@@ -1443,15 +1443,23 @@ impl Rig {
             .map(|layer| (path.as_str(), layer.time))
     }
 
+    /// Whether the equipped weapon currently has a sighting node — either from its static
+    /// NIF path or resolved live under `Weapon` (e.g. after `RenameNifBlock` /
+    /// `AttachModel` swaps or adds `##SightingNode`) [design].
+    fn has_sighting(&self) -> bool {
+        self.sighting.is_some() || self.sighting_entity.is_some()
+    }
+
     /// Whether the rig plays the down-the-sights clips (`…aimis…`, `…attack…is`) while
     /// Block is held. The third-person body always does; the arms rig only with a weapon
-    /// model that has a sighting node (`iron_sights::SIGHTING_NODES`). Without one the
+    /// model that has a sighting node (`iron_sights::SIGHTING_NODES`), whether from the
+    /// static weapon NIF or resolved live via `sighting_entity` [design]. Without one the
     /// original keeps the hip pose and only narrows the view [observed: the owner's
     /// screenshots, 2026-10-24, Laser Rifle in first person at the hip and aimed: same
     /// pose, the view zoomed; the owner: "base game has no aim animation it literally
     /// just zooms the screen in", "third person is still animated"].
     fn sights_clips(&self, aiming: bool) -> bool {
-        aiming && (self.view != View::First || self.sighting.is_some())
+        aiming && (self.view != View::First || self.has_sighting())
     }
 
     /// Where the weapon's muzzle is in the last pose with the rig at `root` (game
@@ -1809,7 +1817,11 @@ impl Rig {
             Some(c) if measuring => info!("player {:?} rig: {key:?} read to measure the mirrored way: {}", self.view, c.path),
             Some(c) if key.limping() => info!("player {:?} rig: limping {key:?} plays {}", self.view, c.path),
             Some(c) if matches!(key, ClipKey::Grip(..)) => info!("player {:?} rig: hand grip {}", self.view, c.path),
-            Some(c) if matches!(key, ClipKey::Move(..) | ClipKey::PipBoy(_) | ClipKey::PipBoyCheck) => info!("player {:?} rig: {key:?} plays {}", self.view, c.path),
+            Some(c) if matches!(key, ClipKey::Move(..) | ClipKey::PipBoy(_) | ClipKey::PipBoyCheck)
+                || (self.view == View::First && matches!(key, ClipKey::Aim(_, _, Aim::Level, true) | ClipKey::Attack(_, _, _, true))) =>
+            {
+                info!("player {:?} rig: {key:?} plays {}", self.view, c.path)
+            }
             // Without it the arm never comes up (#1330): said where a player's log shows it.
             None if matches!(key, ClipKey::PipBoy(_)) => warn!("player {:?} rig: {key:?}: none of {:?} in {} could be read; the Pip-Boy cannot come up", self.view, key.candidates(), self.folder),
             Some(c) => debug!("player {:?} rig: {key:?} plays {} ({:.3} s, shot at {:?}, repeats to {:?})", self.view, c.path, c.clip.length(), c.keys.hit, c.keys.loop_end),
@@ -6730,7 +6742,17 @@ fn drive_body(
         f.use_lens = lens_aim;
         f.refresh_sighting_entity_gated(&sighting_nodes, !sighting_changed.is_empty());
     }
-    let sights_can = !third_view && idles.held.is_none() && !idles.first.covers() && pipboy.is_none() && combat.as_deref().is_some_and(|c| c.sight_fov().is_some()) && (lens_aim || (state.true_iron_sights && body.first.as_ref().is_some_and(|f| f.sighting.is_some() || f.sighting_entity.is_some())));
+    let sights_can = can_use_true_sights(
+        third_view,
+        idles.held.is_some(),
+        idles.first.covers(),
+        pipboy.is_some(),
+        combat.as_deref(),
+        game,
+        lens_aim,
+        state.true_iron_sights,
+        body.first.as_ref(),
+    );
     // With movement inertia the gun's way up to the eye takes the aim clips' cross-over time
     // (`Frame::aim_fade`).
     let aimed = zoom.as_deref().is_some_and(|z| z.aimed);
@@ -7090,6 +7112,29 @@ fn should_suppress_first_person(
     scope_overlay: Option<&crate::scope_view::ScopeCompositeTargets>,
 ) -> bool {
     scope.is_some_and(|s| s.on && !s.lens_3d) && !scope_overlay.is_some_and(|c| c.empty_model)
+}
+
+/// Whether true iron sights (or a 3D scope eyepiece) may align the first-person weapon
+/// onto the eye: honors live `SetSightFOV` overrides via `Combat::sight_fov_with` and
+/// live renamed/attached `##SightingNode` entities via `Rig::has_sighting` [design].
+#[allow(clippy::too_many_arguments)]
+fn can_use_true_sights(
+    third_view: bool,
+    held_idle: bool,
+    first_idle_covers: bool,
+    pipboy_up: bool,
+    combat: Option<&nvf_play::combat::Combat>,
+    game: Option<&fnv_game::Game<'_>>,
+    lens_aim: bool,
+    true_iron_sights: bool,
+    first_rig: Option<&Rig>,
+) -> bool {
+    !third_view
+        && !held_idle
+        && !first_idle_covers
+        && !pipboy_up
+        && combat.is_some_and(|c| c.sight_fov_with(game).is_some())
+        && (lens_aim || (true_iron_sights && first_rig.is_some_and(Rig::has_sighting)))
 }
 
 #[cfg(test)]
@@ -9031,6 +9076,180 @@ mod tests {
             .unwrap();
         assert_eq!(gated_ent, None, "steady frame (rescan_missing=false) must not walk subtree");
         assert_eq!(rescanned_ent, Some(alt_sight), "dirty frame (rescan_missing=true) discovers new sighting node");
+    }
+
+    #[test]
+    fn sights_clips_tracks_live_sighting_entity_after_rename_swap_and_attachment() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = World::new();
+        let parent_bone = world.spawn((Name::new("WeaponParent"), Transform::IDENTITY)).id();
+        let weapon_root = world.spawn((Name::new("Weapon"), Transform::IDENTITY, ChildOf(parent_bone))).id();
+        let old_sight = world.spawn((Name::new("##SightingNode"), Transform::IDENTITY, ChildOf(weapon_root))).id();
+        let alt_sight = world.spawn((Name::new("NewIS"), Transform::IDENTITY, ChildOf(weapon_root))).id();
+        let third_root = world.spawn(Transform::IDENTITY).id();
+
+        let mk_rig = |root: Entity, nodes: Vec<Entity>, parents: Vec<Option<usize>>| (root, crate::limbs::ActorRig {
+            reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, body: FormId::PLAYER_BASE.0,
+            skeleton: String::new(), skel: Arc::new(PreparedSkeleton { parents, ..Default::default() }), nodes, base_scale: 1.0,
+        });
+        let mut pb = PlayerBody::synthetic_script_models(
+            mk_rig(third_root, vec![third_root], vec![None]),
+            Some(mk_rig(parent_bone, vec![parent_bone, weapon_root], vec![None, Some(0)])),
+        );
+        {
+            let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+            rig.weapon_parent = Some(0);
+            rig.weapon_node = Some(1);
+            rig.animator.locals = vec![Transform::IDENTITY, Transform::IDENTITY];
+            // 1. Vanilla scoped weapon with static ##SightingNode: down-the-sights clips on.
+            rig.sighting = Some(vec![(None, Transform::IDENTITY)]);
+            rig.sighting_entity = Some(old_sight);
+            assert!(rig.sights_clips(true));
+            assert!(!rig.sights_clips(false));
+        }
+        world.insert_resource(pb);
+
+        // 2. Rename-swap (`##SightingNode -> OldIS`, `NewIS -> ##SightingNode`) clears stale
+        //    static `rig.sighting` while resolving live `rig.sighting_entity = Some(alt_sight)`.
+        //    `sights_clips(true)` must stay true so 1st person stays in AimIS/AttackIS clips.
+        world.entity_mut(old_sight).insert(Name::new("OldIS"));
+        world.entity_mut(alt_sight).insert(Name::new("##SightingNode"));
+        let (static_after_swap, entity_after_swap, clips_after_swap) = world
+            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
+                let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                rig.refresh_sighting_entity_gated(&nodes, true);
+                (rig.sighting.is_some(), rig.sighting_entity, rig.sights_clips(true))
+            })
+            .unwrap();
+        assert!(!static_after_swap);
+        assert_eq!(entity_after_swap, Some(alt_sight));
+        assert!(clips_after_swap, "live renamed sighting_entity must keep sights_clips enabled");
+
+        // 3. Weapon without any sighting node (e.g. unmodded Laser Rifle): sights_clips stays false.
+        world.entity_mut(alt_sight).insert(Name::new("NewIS"));
+        let (entity_none, clips_none) = world
+            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
+                let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                rig.refresh_sighting_entity_gated(&nodes, true);
+                (rig.sighting_entity, rig.sights_clips(true))
+            })
+            .unwrap();
+        assert_eq!(entity_none, None);
+        assert!(!clips_none, "weapon without static or live sighting node must keep hip clips");
+
+        // 4. Weapon lacking static sighting node gains a live ##SightingNode (e.g. attached lens):
+        //    sights_clips becomes true once discovered on the dirty rescan.
+        world.entity_mut(alt_sight).insert(Name::new("##SightingNode"));
+        let (entity_gained, clips_gained) = world
+            .run_system_once(|mut pb: ResMut<PlayerBody>, nodes: Query<(Option<&Name>, Option<&Children>)>| {
+                let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+                rig.refresh_sighting_entity_gated(&nodes, true);
+                (rig.sighting_entity, rig.sights_clips(true))
+            })
+            .unwrap();
+        assert_eq!(entity_gained, Some(alt_sight));
+        assert!(clips_gained, "live attached sighting_entity on weapon without static sighting node must enable sights_clips");
+    }
+
+    #[test]
+    fn sights_can_honors_runtime_sight_fov_override_and_live_sighting_entity() {
+        let weapon = FormId(0x0000_0801);
+        let mut world = World::new();
+        let parent_bone = world.spawn((Name::new("WeaponParent"), Transform::IDENTITY)).id();
+        let weapon_root = world.spawn((Name::new("Weapon"), Transform::IDENTITY, ChildOf(parent_bone))).id();
+        let live_sight = world.spawn((Name::new("##SightingNode"), Transform::IDENTITY, ChildOf(weapon_root))).id();
+        let third_root = world.spawn(Transform::IDENTITY).id();
+
+        let mk_rig = |root: Entity, nodes: Vec<Entity>, parents: Vec<Option<usize>>| (root, crate::limbs::ActorRig {
+            reference: FormId::PLAYER_REF.0, base: FormId::PLAYER_BASE.0, body: FormId::PLAYER_BASE.0,
+            skeleton: String::new(), skel: Arc::new(PreparedSkeleton { parents, ..Default::default() }), nodes, base_scale: 1.0,
+        });
+        let mut pb = PlayerBody::synthetic_script_models(
+            mk_rig(third_root, vec![third_root], vec![None]),
+            Some(mk_rig(parent_bone, vec![parent_bone, weapon_root], vec![None, Some(0)])),
+        );
+        let rig = pb.body.as_mut().unwrap().first.as_mut().unwrap();
+        rig.sighting = None;
+        rig.sighting_entity = Some(live_sight);
+
+        // Minimal synthetic plugin defining WEAP `TestOpticGun` (0x00000801).
+        let sub = |tag: &[u8; 4], body: &[u8]| {
+            let mut v = Vec::with_capacity(6 + body.len());
+            v.extend_from_slice(tag);
+            v.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let rec = |tag: &[u8; 4], id: u32, body: &[u8]| {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(tag);
+            v.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&id.to_le_bytes());
+            v.extend_from_slice(&0u64.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let grup = |label: &[u8; 4], body: &[u8]| {
+            let mut v = Vec::with_capacity(24 + body.len());
+            v.extend_from_slice(b"GRUP");
+            v.extend_from_slice(&((24 + body.len()) as u32).to_le_bytes());
+            v.extend_from_slice(label);
+            v.extend_from_slice(&0u32.to_le_bytes());
+            v.extend_from_slice(&0u64.to_le_bytes());
+            v.extend_from_slice(body);
+            v
+        };
+        let mut raw = Vec::new();
+        raw.extend(rec(b"TES4", 0, &sub(b"HEDR", &[0u8; 12])));
+        raw.extend(grup(b"WEAP", &rec(b"WEAP", weapon.0, &sub(b"EDID", b"TestOpticGun\0"))));
+        let plugin = fnv_esm::Plugin::parse(&raw, "TestOpticGun.esp".into()).unwrap();
+
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[plugin]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+
+        // 1. Weapon with base ESM sight_fov == 0.0 (disabled) gains a runtime SetSightFOV override.
+        let combat_zero = nvf_play::combat::Combat::for_test_sighted_gun(weapon, 0.0);
+        game.run_query(
+            "Begin Function {}\nSetSightFOV 45 TestOpticGun\nEnd\n",
+            fnv_game::game::RunCtx::default(),
+        )
+        .unwrap();
+        assert_eq!(game.weapon_sight_fov_override(weapon), Some(45.0));
+
+        assert!(
+            !can_use_true_sights(false, false, false, false, Some(&combat_zero), None, false, true, Some(rig)),
+            "without Game override lookup, base sight_fov == 0.0 stays disabled"
+        );
+        assert!(
+            can_use_true_sights(false, false, false, false, Some(&combat_zero), Some(game), false, true, Some(rig)),
+            "runtime SetSightFOV override > 0.0 must enable true iron sights with live sighting_entity"
+        );
+
+        // 2. Weapon with base ESM sight_fov == 60.0 overridden down to 0.0 disables true iron sights.
+        let combat_base = nvf_play::combat::Combat::for_test_sighted_gun(weapon, 60.0);
+        game.run_query(
+            "Begin Function {}\nSetSightFOV 0 TestOpticGun\nEnd\n",
+            fnv_game::game::RunCtx::default(),
+        )
+        .unwrap();
+        assert_eq!(game.weapon_sight_fov_override(weapon), Some(0.0));
+        assert!(
+            !can_use_true_sights(false, false, false, false, Some(&combat_base), Some(game), false, true, Some(rig)),
+            "runtime SetSightFOV override == 0.0 must disable true iron sights"
+        );
+
+        // 3. Unmodded weapon with no static sighting path and no live sighting_entity stays disabled.
+        game.run_query(
+            "Begin Function {}\nSetSightFOV 60 TestOpticGun\nEnd\n",
+            fnv_game::game::RunCtx::default(),
+        )
+        .unwrap();
+        rig.sighting_entity = None;
+        assert!(
+            !can_use_true_sights(false, false, false, false, Some(&combat_base), Some(game), false, true, Some(rig)),
+            "weapon without static or live sighting node must keep true iron sights off"
+        );
     }
 
     #[test]

@@ -274,6 +274,25 @@ impl SceneMirror {
         self.note_watched(r);
     }
 
+    /// Queue a base-form runtime attachment replay (e.g. a base-`WEAP` `AttachModel`
+    /// replayed onto `PLAYER_REF` when equipped) without pinning `captured` to whatever
+    /// pre-rebuild rig identity happened to be mirrored during `Update` [design].
+    /// Hotkey/input equips rebuild `PlayerBody` in `PlaySet::Physics` before
+    /// `PlaySet::Scripts` runs this replay, while `nif_mirror` publishes the new rig root
+    /// in `PostUpdate`; capturing the stale pre-rebuild root would make `nif_attachments`
+    /// mark the newly equipped weapon's attachment permanently `stale`.
+    pub(crate) fn replay_attachment_change(&mut self, r: FormId, view: ModelView, target: &str, model: &str, mode: u8) {
+        self.attachment_changes.push(AttachmentChange {
+            reference: r,
+            view: self.resolve_view(r, view),
+            target: target.into(),
+            model: model.into(),
+            mode,
+            captured: SceneTarget::Legacy,
+        });
+        self.note_watched(r);
+    }
+
     fn note_watched(&mut self, r: FormId) {
         if self.watched.insert(r) {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1699,7 +1718,22 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
                 || crate::nvse_jg_nif::is_camera_overlay_ref(f)
                 || g.world.placed.get(f).is_some()
                 || g.world.peek(f).is_some();
-            let published = if reference { g.scene.tree(f).map(|nodes| !want.is_empty() && nodes.iter().any(|node| node.name == want)) } else { None };
+            // On the player with separate 1st/3rd-person models, follow the active
+            // camera view (`g.senses.first_person`), matching omitted-`pcModel` JIP
+            // queries (`w4d_43_nif_selector_and_ui_entities`) so 1st-person scripts
+            // gating on `PC1st && ModelHasBlock Player "..."` after 1st-person renames
+            // (`pcModel = 2`) observe the 1st-person rig rather than untouched 3rd-person
+            // nodes [hypothesis: nif-player-model-selection.md].
+            let block_view = if f == FormId::PLAYER_REF && g.scene.uses_separate_player_models() {
+                if g.senses.first_person { ModelView::FirstPerson } else { ModelView::ThirdPerson }
+            } else {
+                ModelView::Reference
+            };
+            let published = if reference {
+                g.scene.tree_for(f, block_view).map(|nodes| !want.is_empty() && nodes.iter().any(|node| node.name == want))
+            } else {
+                None
+            };
             let found = published.unwrap_or_else(|| {
                 (!want.is_empty() && g.jippp.has_inserted_node(f, &want))
                     || model_of(g, f).is_some_and(|m| mesh_file_has_block(&format!("meshes\\{m}"), &want))
