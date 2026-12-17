@@ -735,9 +735,8 @@ fn walk_ref(root: Entity, nodes: &NodeQuery, rig: &RigNamesRef<'_>) -> Vec<(Enti
     out
 }
 
-fn name_of_ref<'a>(e: Entity, nodes: &'a NodeQuery, rig: &RigNamesRef<'a>) -> &'a str {
-    let node = nodes.get(e).ok();
-    if let Some(name) = node.as_ref().filter(|n| n.4).and_then(|n| n.0) {
+fn name_of_ref<'a>(e: Entity, name: Option<&'a Name>, renamed: bool, rig: &RigNamesRef<'a>) -> &'a str {
+    if let Some(name) = name.filter(|_| renamed) {
         return name.as_str();
     }
     if rig.root == Some(e) {
@@ -745,7 +744,7 @@ fn name_of_ref<'a>(e: Entity, nodes: &'a NodeQuery, rig: &RigNamesRef<'a>) -> &'
             return n;
         }
     }
-    node.and_then(|n| n.0.map(|n| n.as_str())).or_else(|| rig.names.get(&e).copied()).unwrap_or("")
+    name.map(|n| n.as_str()).or_else(|| rig.names.get(&e).copied()).unwrap_or("")
 }
 
 /// The node entities under `root`, depth first, with their parent's index; an actor's
@@ -1814,17 +1813,23 @@ fn mirror_game_impl(
                     }
                 }
             }
-            let mut seen: HashMap<CiStr<'_>, u32> = HashMap::with_capacity(walked.len());
-            let tree: Vec<SceneNode> = walked
-                .iter()
-                .enumerate()
-                .filter_map(|(k, &(e, parent))| {
-                    let base = name_of_ref(e, &nodes, &rig);
-                    let (_, t, _, hidden, _, attached) = nodes.get(e).ok()?;
+            let identified = game.scene.rebuild_tree_for(r, view, |tree| {
+                let mut seen: HashMap<CiStr<'_>, u32> = HashMap::with_capacity(walked.len());
+                let mut len = 0;
+                for (k, &(e, parent)) in walked.iter().enumerate() {
+                    let Ok((name, t, _, hidden, renamed, attached)) = nodes.get(e) else { continue };
+                    let base = name_of_ref(e, name, renamed, &rig);
                     let t = root_told.filter(|_| k == 0 && rig.root == Some(e)).unwrap_or(*t);
                     // A name seen before gets ":0", ":1" … [observed: "Object", "Object:0"].
                     let n = seen.entry(CiStr(base)).or_insert(0);
-                    let shown = if *n == 0 { base.to_string() } else { format!("{base}:{}", *n - 1) };
+                    let mut old = tree.get_mut(len);
+                    let mut shown = old.as_mut().map(|node| std::mem::take(&mut node.name)).unwrap_or_default();
+                    shown.clear();
+                    shown.push_str(base);
+                    if *n > 0 {
+                        use std::fmt::Write as _;
+                        let _ = write!(shown, ":{}", *n - 1);
+                    }
                     *n += 1;
                     // Told in the scripts' angles: the drawn rotation's inverse (`apply_value`).
                     let (z, y, x) = t.rotation.inverse().to_euler(EulerRot::ZYX);
@@ -1864,7 +1869,11 @@ fn mirror_game_impl(
                         systems.iter().find(|(n, o, _)| n.eq_ignore_ascii_case(base) || o.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(base))).map(|s| s.2)
                     };
                     let info = NodeInfo { identity: Some(SceneIdentity { model: root.to_bits(), node: e.to_bits() }), bound: bounds[k], emitter, alpha, stencil };
-                    Some(SceneNode {
+                    let info = match old.as_mut().and_then(|n| n.info.take()) {
+                        Some(mut reused) => { *reused = info; reused }
+                        None => Box::new(info),
+                    };
+                    let node = SceneNode {
                         name: shown,
                         parent,
                         translation: t.translation.to_array(),
@@ -1872,32 +1881,36 @@ fn mirror_game_impl(
                         scale: t.scale.x,
                         flags: attached.map_or(0, |n| n.source.flags & !1) | u32::from(hidden),
                         material,
-                        info: Some(Box::new(info)),
-                    })
-                })
-                .collect();
-            // A model drawn without its nodes' names, or without node entities (a cell model's,
-            // TestTraps' pitching machine, #3128), is told from its file instead, as
-            // a flat-drawn item is, so scripts and FireWeapon find its nodes by name.
-            let unnamed = tree.iter().all(|n| n.name.is_empty() || n.name.starts_with(':'));
-            if let (true, ModelView::Reference, Some(d), Some(model)) = (unnamed, view, data.as_deref(), model.as_deref()) {
-                let file = files.entry(model.to_string()).or_insert_with(|| file_tree(d, model));
-                if !file.is_empty() {
-                    let table = tables.entry(model.to_string()).or_insert_with(|| material_table(d, model));
-                    let tree = file_scene(r, file, table, held, materials);
-                    if logged.insert(r.0 ^ 0x2000_0000) {
-                        info!("nif mirror: {:08X} drawn without node names: told from its model file {model:?}, {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
+                        info: Some(info),
+                    };
+                    if let Some(slot) = old {
+                        *slot = node;
+                    } else {
+                        tree.push(node);
                     }
-                    published_models.remove(&(r.0, view));
-                    game.scene.set_tree(r, tree);
-                    continue;
+                    len += 1;
                 }
-            }
-            if logged.insert(r.0 | 0x8000_0000) {
-                info!("nif mirror: {:08X} told, {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
-            }
-            game.scene.set_identified_model_for(r, view, root.to_bits(), tree);
-            if has_placed_particles {
+                tree.truncate(len);
+                // A model drawn without its nodes' names, or without node entities (a cell model's,
+                // TestTraps' pitching machine, #3128), is told from its file instead, as
+                // a flat-drawn item is, so scripts and FireWeapon find its nodes by name.
+                let unnamed = tree.iter().all(|n| n.name.is_empty() || n.name.starts_with(':'));
+                if let (true, ModelView::Reference, Some(d), Some(model), Some(table)) = (unnamed, view, data.as_deref(), model.as_deref(), table) {
+                    let file = files.entry(model.to_string()).or_insert_with(|| file_tree(d, model));
+                    if !file.is_empty() {
+                        *tree = file_scene(r, file, table, held, materials);
+                        if logged.insert(r.0 ^ 0x2000_0000) {
+                            info!("nif mirror: {:08X} drawn without node names: told from its model file {model:?}, {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
+                        }
+                        return None;
+                    }
+                }
+                if logged.insert(r.0 | 0x8000_0000) {
+                    info!("nif mirror: {:08X} told, {} nodes, first {:?}", r.0, tree.len(), tree.iter().take(4).map(|n| n.name.as_str()).collect::<Vec<_>>());
+                }
+                Some(root.to_bits())
+            });
+            if !identified || has_placed_particles {
                 published_models.remove(&(r.0, view));
             } else {
                 published_models.insert((r.0, view), publish_key);
