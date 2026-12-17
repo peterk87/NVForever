@@ -750,9 +750,8 @@ impl Game<'_> {
         }
         let use_cache = self.use_script_cache();
         if use_cache && self.placed_effect_actors.is_some() {
-            let key = self.effects_sync_key();
             if let Some(cached) = self.effects_sync_cache.as_ref() {
-                if cached.key == key && cached.loaded_cells == self.loaded_cells {
+                if cached.loaded_cells == self.loaded_cells && cached.key == self.effects_sync_key() {
                     return;
                 }
             }
