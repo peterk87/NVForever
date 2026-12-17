@@ -303,6 +303,20 @@ Light stands under Actions after Menu Mode and Holster Weapon under Combat after
 (`controls:padbind:` in the layout table) [design: a split control is found where its
 original is].
 
+**Zooming the third-person camera on the stick (#8014).** Holding Toggle POV (LB) with the
+right stick: the hold's first push past a quarter of the stick decides what the stick does
+until it is let go. Mostly forward or back, it zooms the third-person camera as the mouse
+wheel does (`control::zoom`, at most 8 wheel lines a second at full push): forward closer,
+and from the nearest distance on to first person; back from first person to the nearest
+third-person distance, then farther out up to the usual maximum. Mostly to the side, it
+circles the camera as before. While it zooms the stick turns neither the camera nor the
+player, and letting go switches nothing; a tap with the stick at rest still switches the
+view. Not with Orbit Camera on a binding of its own (Toggle POV then switches the view as it
+is pressed), and not where the wheel's zoom is held back (a script's ToggleVanityWheel, the
+Pip-Boy glance, quick loot, V.A.T.S. holding the view). Keyboard and mouse are unchanged.
+[design: #8014, after the later games' hold-the-view-button zoom; `control::stick_zoom`]. The
+original has no zoom on a controller, as #8014 reports it [hypothesis: not checked here].
+
 **Old INIs.** A bare button name reads as a press. An INI written before the kinds
 (no `Binding Kinds=1` line in `[Controller]`) wrote `None` for Toggle Light and Holster
 Weapon, which then had no controller button: that `None` reads as `With …`, so their holds
@@ -324,9 +338,10 @@ modifier; each is taken once every button is up. A stick direction is taken at o
   controller stands in for them (`pad::menu_keys`), pressing a key only as its button
   goes down. On the pause menu LB and RB go from heading to heading of the settings
   page, LT and RT are F1 and Tab (the tab before and after), Y is F6 (the keys onto the
-  rail and back; there the D-pad passes over Search, which is typed and says "Keyboard
-  search", and the controller works the results a keyboard found) and X Delete [design:
-  #1953; settings-page.md §4, §6].
+  rail and back; there D-pad Up from the rail's first line puts the keys in the search's
+  box over the rows, which a keyboard or an on-screen keyboard types in, and the
+  controller works the results; D-pad Down, A or B leave the box) and X Delete [design:
+  #1953, #6625; settings-page.md §4, §6].
 - B on the pause menu goes back a step at a time: on the settings page from the rows (a
   tab's, a Tweaks group's, the Changed list's) to the rail on the tab's line, from the
   rail to the column, from the column to the game. The keyboard's Esc leaves the page at
@@ -350,7 +365,8 @@ modifier; each is taken once every button is up. A stick direction is taken at o
   | Repair services | X Repair All |
   | Level up, traits | Y Reset, X Continue, B Back |
   | Tag skills | Y Reset, X Done |
-  | Vigor Tester, SPECIAL page (1048), traits | the left stick is the D-pad: left / right lower / raise the attribute (the Vigor Tester's review row, the SPECIAL page's row), up / down the rows; a step a push past half way (`pad::STICK_PRESS`), no repeat while held (`pad::menu_stick`) [documented: `love_tester_menu.xml`, `specialbookmenu.xml` give `increase_value` / `decrease_value` the left stick's picture, `trait_select_menu.xml` its Navigate hint; hypothesis: the stick works their `xleft` / `xright`; design: the trait menu, whose file names no stick, #2313] |
+  | Vigor Tester, SPECIAL page (1048), traits | the left stick is the D-pad: left / right lower / raise the attribute (the Vigor Tester's review row, the SPECIAL page's row), up / down the rows; a step a push past half way (`pad::STICK_PRESS`), held up / down repeats as a held arrow key, left / right does not (`pad::menu_stick`, `key_repeat`) [documented: `love_tester_menu.xml`, `specialbookmenu.xml` give `increase_value` / `decrease_value` the left stick's picture, `trait_select_menu.xml` its Navigate hint; hypothesis: the stick works their `xleft` / `xright`; design: the trait menu, whose file names no stick, #2313] |
+  | List menus [design, #6521] | the left stick is the D-pad too, pressing what the D-pad presses there (the container's and barter menu's left / right their category): the Pip-Boy's STATS, ITEMS and DATA pages but the Local and World Maps (where it moves the highlight box), barter, container, crafting, repair, repair services, item mod, level up, sleep/wait, message, a conversation's topics, the pause menu, the "How many?" box; not the tutorial, the lockpick, VATS or the companion wheel, which read the stick themselves (`pad::menu_stick`). A step a push past half way; held up / down repeats as a held arrow key, left / right does not (`key_repeat`) |
   | Lockpicking | X Force Lock |
   | Blackjack | A Hit, Y Double/Deal, RT Split/Raise, LT Switch/Lower, X Surrender/Max Bet, B Stay/Exit |
   | Roulette | A Place, Y Remove, X Finish, LT Lower, RT Raise, B Exit |
@@ -401,15 +417,10 @@ modifier; each is taken once every button is up. A stick direction is taken at o
   original, issue #1667], a note window (385) a second at a full push [design: as far a
   second as one LB/RB page]; LB/RB (Page Up/Down) page it (`pipboy/data.rs`
   `scroll_pane`, docs/spec-notes/pipboy.md §5.3).
-- The prompt under the crosshair names the Activate control's own key ("[E]") or, with a
-  controller, its button ("[A]") (`Bindings::prompt`). The original shows the button's
+- The prompt under the crosshair names the Activate control's own key ("E)") or, with a
+  controller, its button ("A)") (`Bindings::prompt`). The original shows the button's
   picture there (`&xbuttona;`, `general_button_a.dds`): NVForever draws its own for the
   four face buttons under the PlayStation names (§3a), and letters stand in for the rest.
-- **Hint shape** (#4495): every key hint is the key's name in square brackets, "[E]",
-  "Take All [R]", "Close [B]", the shape NVForever's own labels for `sPCMenuHint*` use
-  [design: the original's "E)" shape was read from its screen, and strings seen only on the
-  screen are not transcribed (LEGAL.md)]. The "X)" examples below and in the spec notes
-  describe the original.
 - **Menu hints follow the device** (#1662). Every hint names the key its menu answers
   ("Take All R)", "Close [E]") or, with a controller, the button that presses that key
   there (`pad::hint`, looked up in the tables above through `pad::button_for`, the

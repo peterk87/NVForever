@@ -10,6 +10,12 @@
 //!   None for a player in another interior or worldspace (its `here`), so none through a
 //!   door. In full up to the setting `name-tag-near` ([`NEAR_DEFAULT`]), then smaller and
 //!   fainter, gone at `name-tag-far` ([`FAR_DEFAULT`]) [design: fade away, get smaller and then disappear; [`tag_fade`]].
+//! - **Chat bubbles** (`crate::coop_chat`): a player's public chat message stands just over
+//!   its head for a time ([`crate::coop_chat::bubble_seconds`]), wrapped to
+//!   [`crate::coop_chat::BUBBLE_WIDTH`] and at most [`crate::coop_chat::BUBBLE_LINES`] lines
+//!   (the rest as "..."), on a dark band, and its name tag stands above it while it shows
+//!   ([`crate::coop_chat::tag_lift`]). It fades and shrinks with distance as the tag does, and
+//!   shows with the name tags off too (then without the name) [design, #8124].
 //! - **Pings** (control Ping, unbound until the player binds it [design]): the point under the
 //!   crosshair, out to [`PING_REACH`], is marked for every player for [`PING_SECONDS`],
 //!   the pinger's name over it, with the thing pinged when it has a name ("Player 2:
@@ -33,7 +39,7 @@ use nvf_assets::GameData;
 use crate::bindings::{Control, ControlInput};
 use crate::coop_social::SocialMates;
 use crate::coop_tables::{game, Tables, R, W};
-use crate::interface::{amber, at, face, plain_font, set_line, u, Face, FONT_FILES};
+use crate::interface::{amber, at, plain_font, set_line, u, Face, FONT_FILES};
 use crate::settings::{add_setting, Setting};
 use crate::sim::SimState;
 use crate::{space, Location, PlayState, PlaySet, PlayerCamera};
@@ -245,6 +251,8 @@ struct Shown {
     focus: bool,
     /// A name tag's distance fade: its strength and size (1 for pings, [`tag_fade`]).
     fade: (f32, f32),
+    /// A name tag's chat bubble: the message showing over the player, if any.
+    bubble: Option<String>,
 }
 
 /// A mark's root node on the screen.
@@ -387,7 +395,7 @@ fn ping_input(
     let mut msg = PingMsg { world: loc.world, interior: loc.interior.unwrap_or(0), pos: hit.point, target, clear: false, actor };
     msg.clear = pings.undoes(me, hit.point, now);
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
-    let thing = sim.as_deref().filter(|_| target != 0).and_then(|s| s.ref_name(game, target)).map(str::to_string);
+    let thing = sim.as_deref().filter(|_| target != 0).and_then(|s| s.ref_name(game, target)).map(std::borrow::Cow::into_owned);
     if msg.clear {
         info!("world marks: ping taken away");
     } else {
@@ -458,7 +466,7 @@ fn take_pings(real: Res<Time<Real>>, mut pings: ResMut<Pings>, mut tables: ResMu
     let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
     for (from, table, blob) in actions {
         let Some(msg) = PingMsg::decode(&blob).filter(|_| table == EVERYONE) else { continue };
-        let thing = sim.as_deref().filter(|_| msg.target != 0).and_then(|s| s.ref_name(game, msg.target)).map(str::to_string);
+        let thing = sim.as_deref().filter(|_| msg.target != 0).and_then(|s| s.ref_name(game, msg.target)).map(std::borrow::Cow::into_owned);
         let name = tables.name(from);
         if msg.clear {
             info!("world marks: {name} took its ping away");
@@ -491,14 +499,30 @@ fn on_screen(cam: &Camera, t: &GlobalTransform, size: Vec2, p: [f32; 3]) -> Opti
     Some((s, in_front))
 }
 
-/// The name tags' switches: on, and the hidden ones.
-type TagParams<'w> = (Res<'w, NameTags>, Res<'w, HiddenTags>);
+/// The name tags' switches: on, the hidden ones, and the drinking contest's screen and stage.
+type TagParams<'w> = (Res<'w, NameTags>, Res<'w, HiddenTags>, Option<Res<'w, crate::drink_contest::DrinkScreen>>, Option<Res<'w, crate::drink_world::DrinkWorld>>);
+
+/// The local player has no stand-in to hang a tag on. Show the public text the host
+/// sent back, above the crosshair and below the top edge [design]. It goes through the
+/// same wrapping, lifetime and HUD safe-zone checks as the other players' bubbles.
+fn own_bubble(me: Option<u8>, chat: Option<&crate::coop_chat::Chat>, now: f64) -> Option<(Shown, Vec2)> {
+    let text = chat?.bubble(me?, now)?;
+    let shown = Shown {
+        kind: MarkKind::NameTag,
+        label: String::new(),
+        distance: None,
+        focus: true,
+        fade: (1.0, 1.0),
+        bubble: Some(text.to_owned()),
+    };
+    Some((shown, Vec2::new(0.5, 0.24)))
+}
 
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
-    (tags, hidden): TagParams,
-    pings: Res<Pings>,
+    (tags, hidden, drink, stage): TagParams,
+    (chat, real, pings): (Option<Res<crate::coop_chat::Chat>>, Res<Time<Real>>, Res<Pings>),
     mates: Res<SocialMates>,
     heads: Res<crate::emotes::MateHeads>,
     loc: Option<Res<Location>>,
@@ -510,7 +534,7 @@ fn draw(
     formats: Option<Res<CompressedImageFormatSupport>>,
     mut images: ResMut<Assets<Image>>,
     mut zone: ResMut<crate::safe_zone::SafeZone>,
-    mut kit: Local<Option<Kit>>,
+    mut kit: Local<crate::interface::Kept<Kit>>,
     mut last: Local<Vec<(Shown, Entity)>>,
 ) {
     // Not over a menu: the menus leave `Playing`.
@@ -529,8 +553,21 @@ fn draw(
             let d = Vec2::new((s.x - 0.5) * size.x / size.y.max(1.0), s.y - 0.5);
             d.length_squared() <= FOCUS_RADIUS * FOCUS_RADIUS
         };
-        if tags.on {
+        // Not over the drinking contest's screen (its roster names the drinkers; a tag lay over
+        // its result banner), nor under its win shot, which outlasts the loser's screen a moment.
+        let contest = drink.as_deref().is_some_and(|d| d.0.is_some()) || stage.as_deref().is_some_and(|w| w.stage.is_some());
+        let now = real.elapsed_secs_f64();
+        if !contest {
+            want.extend(own_bubble(mates.me, chat.as_deref(), now));
+        }
+        let bubble_of = |id: u8| chat.as_deref().and_then(|c| c.bubble(id, now)).map(str::to_string);
+        let any_bubble = mates.mates.iter().any(|m| bubble_of(m.id).is_some());
+        if (tags.on || any_bubble) && !contest {
             for m in mates.mates.iter().filter(|m| m.here && !m.lost && !hidden.0.contains(&m.reference)) {
+                let bubble = bubble_of(m.id);
+                if !tags.on && bubble.is_none() {
+                    continue;
+                }
                 // Over its drawn head (seated on furniture too); its feet
                 // until its puppet is drawn.
                 let top = head_top(heads.0.get(&m.reference), m.feet);
@@ -539,7 +576,8 @@ fn draw(
                 if !(0.0..=1.0).contains(&s.x) || !(0.0..=1.0).contains(&s.y) {
                     continue;
                 }
-                want.push((Shown { kind: MarkKind::NameTag, label: m.name.clone(), distance: None, focus: focus(s), fade }, s));
+                let label = if tags.on { m.name.clone() } else { String::new() };
+                want.push((Shown { kind: MarkKind::NameTag, label, distance: None, focus: focus(s), fade, bubble }, s));
             }
         }
         for p in pings.0.iter().filter(|p| p.msg.here(loc)) {
@@ -548,19 +586,22 @@ fn draw(
             let Some((s, _)) = on_screen(cam, ct, size, at) else { continue };
             let s = Vec2::new(s.x.clamp(EDGE.x, 1.0 - EDGE.x), s.y.clamp(EDGE.y, 1.0 - EDGE.y));
             let feet = (space::to_bevy(at).distance(eye) / UNITS_PER_FOOT).round() as i64;
-            want.push((Shown { kind: MarkKind::Ping, label: p.label.clone(), distance: Some(trf("{feet} ft", &[("feet", &feet)])), focus: focus(s), fade: (1.0, 1.0) }, s));
+            want.push((Shown { kind: MarkKind::Ping, label: p.label.clone(), distance: Some(trf("{feet} ft", &[("feet", &feet)])), focus: focus(s), fade: (1.0, 1.0), bubble: None }, s));
         }
     }
     let bc = crate::interface::bc_supported(formats.as_deref());
-    if !want.is_empty() && kit.is_none() {
-        let face = face(FONT_FILES[2], plain_font(20.0, 10.0), data.as_deref(), &mut images, bc);
-        *kit = Some(Kit { face });
+    // The Menu Font row changed the letters (`crate::interface::Kept`): the marks on screen
+    // are set out again in the new ones [design, docs/design/sharp-interface.md].
+    let relettered = kit.get().is_some() && kit.stale();
+    if !want.is_empty() {
+        // In the sharp letters while the Menu Font row says Sharp, else the game's font 3.
+        kit.get_or_make(|| Kit { face: crate::interface::screen_face(FONT_FILES[2], plain_font(20.0, 10.0), data.as_deref(), &mut images, bc) });
     }
     // Off the HUD's pieces (`crate::safe_zone`): each mark's box over its point.
     if !want.is_empty() {
         zone.want();
     }
-    if let Some(kit) = kit.as_ref() {
+    if let Some(kit) = kit.get() {
         for (shown, s) in want.iter_mut() {
             let area = mark_box(kit, shown);
             let p = *s * size;
@@ -568,7 +609,7 @@ fn draw(
             *s = (p + d) / size;
         }
     }
-    let same = want.len() == last.len() && want.iter().zip(last.iter()).all(|(a, b)| a.0 == b.0);
+    let same = !relettered && want.len() == last.len() && want.iter().zip(last.iter()).all(|(a, b)| a.0 == b.0);
     if same {
         // Only moved: place the roots again.
         for ((_, s), (_, e)) in want.iter().zip(last.iter()) {
@@ -582,7 +623,7 @@ fn draw(
     if want.is_empty() {
         return;
     }
-    let Some(kit) = kit.as_ref() else { return };
+    let Some(kit) = kit.get() else { return };
     for (shown, s) in &want {
         let alpha = if shown.focus { 1.0 } else { AWAY_ALPHA } * shown.fade.0;
         let color = amber(255.0).with_alpha(alpha);
@@ -596,7 +637,20 @@ fn draw(
                 p.spawn((at(-DIAMOND / 2.0, -DIAMOND * 1.3, DIAMOND, DIAMOND), BackgroundColor(color), UiTransform::from_rotation(Rot2::radians(std::f32::consts::FRAC_PI_4))));
                 top = -DIAMOND * 2.2;
             }
-            for text in shown.distance.iter().chain(std::iter::once(&shown.label)) {
+            // The chat bubble just over the head, in full whatever the crosshair, the name
+            // above it (`crate::coop_chat::tag_lift`).
+            let lines = bubble_lines(kit, shown);
+            if !lines.is_empty() {
+                let lift = crate::coop_chat::tag_lift(lines.len(), line_h);
+                let w = lines.iter().fold(0.0f32, |w, l| w.max(l.width)) + 2.0 * crate::coop_chat::BUBBLE_PAD;
+                top -= lift;
+                p.spawn((at(-w / 2.0, top, w, lift), BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55 * shown.fade.0))));
+                let text_color = amber(255.0).with_alpha(shown.fade.0);
+                for (i, line) in lines.iter().enumerate() {
+                    set_line(p, &kit.face, line, -line.width / 2.0, top + crate::coop_chat::BUBBLE_PAD + i as f32 * line_h + base, text_color);
+                }
+            }
+            for text in shown.distance.iter().chain(std::iter::once(&shown.label)).filter(|t| !t.is_empty()) {
                 let Some(line) = kit.face.font.lines(text.trim(), None).into_iter().next() else { continue };
                 top -= line_h;
                 set_line(p, &kit.face, &line, -line.width / 2.0, top + base, color);
@@ -614,13 +668,26 @@ fn mark_box(kit: &Kit, shown: &Shown) -> Rect {
         top = -DIAMOND * 2.2;
         half = DIAMOND / 2.0 * std::f32::consts::SQRT_2;
     }
-    for text in shown.distance.iter().chain(std::iter::once(&shown.label)) {
+    let lines = bubble_lines(kit, shown);
+    if !lines.is_empty() {
+        top -= crate::coop_chat::tag_lift(lines.len(), line_h);
+        half = half.max(lines.iter().fold(0.0f32, |w, l| w.max(l.width)) / 2.0 + crate::coop_chat::BUBBLE_PAD);
+    }
+    for text in shown.distance.iter().chain(std::iter::once(&shown.label)).filter(|t| !t.is_empty()) {
         let Some(line) = kit.face.font.lines(text.trim(), None).into_iter().next() else { continue };
         top -= line_h;
         half = half.max(line.width / 2.0);
     }
     let k = shown.fade.1;
     Rect { min: Vec2::new(-half, top) * k, max: Vec2::new(half, 0.0) * k }
+}
+
+/// A mark's chat bubble as drawn: its text wrapped to the bubble's width and lines
+/// (`crate::coop_chat::wrap`), each laid out in the marks' face; none without a bubble.
+fn bubble_lines(kit: &Kit, shown: &Shown) -> Vec<fnv_font::Line> {
+    let Some(text) = shown.bubble.as_deref() else { return Vec::new() };
+    let measure = |s: &str| kit.face.font.lines(s, None).first().map_or(0.0, |l| l.width);
+    crate::coop_chat::wrap(text, crate::coop_chat::BUBBLE_WIDTH, crate::coop_chat::BUBBLE_LINES, &measure).iter().filter_map(|l| kit.face.font.lines(l, None).into_iter().next()).collect()
 }
 
 /// Test aid `NVF_PLAY_TEST_MARKS_LOG` (any value): every [`TRACE_SECONDS`], each other
@@ -737,6 +804,27 @@ mod tests {
         let top = head_top(Some(&[10.0, 20.0, 130.0]), [10.0, 20.0, 0.0]);
         assert_eq!(top, [10.0, 20.0, 144.0]);
         assert_eq!(head_top(None, [10.0, 20.0, 0.0]), top, "a puppet not drawn yet: about the same");
+    }
+
+    #[test]
+    fn the_sender_sees_only_the_public_text_the_host_returned() {
+        use crate::coop_chat::{Chat, HostChat, Kind, Room};
+        let room = Room { players: vec![0, 1], ..Room::default() };
+        for me in [0, 1] {
+            let mut chat = Chat::default();
+            let mut host = HostChat::default();
+            let sent = chat.say("hello from a player", Kind::Public, None, 256);
+            assert!(own_bubble(Some(me), Some(&chat), 1.0).is_none());
+            let accepted = host.take(me, &sent[0].1, 1.0, 10, &room);
+            let echo = accepted.iter().find(|d| d.to == me).unwrap();
+            chat.receive(&echo.blobs[0], 1.0).unwrap();
+            let (mark, _) = own_bubble(Some(me), Some(&chat), 2.0).unwrap();
+            assert_eq!(mark.bubble.as_deref(), Some("hello from"));
+            assert!(mark.label.is_empty());
+            assert!(own_bubble(None, Some(&chat), 2.0).is_none());
+            assert!(own_bubble(Some(1 - me), Some(&chat), 2.0).is_none());
+            assert!(own_bubble(Some(me), Some(&chat), 20.0).is_none());
+        }
     }
 
     #[test]

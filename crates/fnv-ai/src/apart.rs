@@ -5,7 +5,8 @@
 //! (`nvf_play::blocking`), but the navmesh walker ([`fnv_nav::Walker`]) meets nobody: it
 //! walks the last stretch to every place, everything away from the player, and an actor
 //! the controller gave up on. So after each update ([`Ai::keep_apart`]) two living actors
-//! standing or walking closer than [`RADIUS`] each are moved apart, at no more than
+//! standing or walking closer than their widths ([`Body::radius`]: [`RADIUS`], or a
+//! wide creature's own, [`width`]) are moved apart, at no more than
 //! [`SPEED`], along the navmesh: each goes half the way, or all of it when the other may
 //! not be moved (walked by physics, rooted). Actors on furniture are left out: seats
 //! stand close together. An actor near the end of its path that touches another counts
@@ -14,6 +15,13 @@
 //!
 //! How the original keeps actors apart is not captured [hypothesis: a character
 //! controller per actor, physics.md §6.8]; nothing here depends on it.
+//!
+//! A creature as wide as a radscorpion is kept apart at its own width, the one its
+//! block has where the character controller walks it (`nvf_play::blocking::walking_radius`,
+//! the scaled skeleton BBX half-width) [design, #2535: with [`RADIUS`] for everyone, a
+//! radscorpion pair that had stopped, or was walked on the navmesh, closed to 7–39 units
+//! between their feet, physics.md §6.8]. The owner passes those widths to
+//! [`Ai::keep_apart`]; an actor without one keeps [`RADIUS`].
 
 use crate::carry::{Activity, Ai};
 use fnv_game::game::Game;
@@ -38,11 +46,19 @@ pub struct Body {
     pub feet: [f32; 3],
     /// May be moved here (else only others are moved away from it).
     pub movable: bool,
+    /// How wide it is kept, game units ([`width`]).
+    pub radius: f32,
 }
 
-/// Spatial grid cell edge for [`separate`], game units (`>= 2 * RADIUS`).
+/// The radius an actor is kept apart at: [`RADIUS`], or `wide` (a creature's own width,
+/// see the module) when that is larger [design, #2535].
+pub fn width(wide: Option<f32>) -> f32 {
+    wide.filter(|r| r.is_finite()).map_or(RADIUS, |r| r.max(RADIUS))
+}
+
+/// The smallest spatial grid cell edge for [`separate`], game units (`>= 2 * RADIUS`). A
+/// pass with a wider creature in it has cells as wide as two of its widest.
 const CELL_SIZE: f32 = 64.0;
-const INV_CELL_SIZE: f32 = 1.0 / CELL_SIZE;
 
 /// Reusable scratch storage for [`Ai::keep_apart`] so steady-state ticks allocate nothing.
 #[derive(Default)]
@@ -57,24 +73,24 @@ pub(crate) struct SeparateScratch {
 /// Apply one pair's overlap push, if `bodies[i]` and `bodies[j]` overlap.
 #[inline]
 fn separate_pair(bodies: &[Body], i: usize, j: usize, most: f32, moves: &mut [[f32; 2]], touched: &mut [bool]) {
-    const DIAMETER: f32 = 2.0 * RADIUS;
-    const DIAMETER_SQ: f32 = DIAMETER * DIAMETER;
     let a = &bodies[i];
     let b = &bodies[j];
+    // The two widths together: twice [`RADIUS`] for two people.
+    let diameter = a.radius + b.radius;
     // Different floors of one space are not in each other's way.
     if a.space != b.space || (a.feet[2] - b.feet[2]).abs() > 100.0 {
         return;
     }
     let d = [a.feet[0] - b.feet[0], a.feet[1] - b.feet[1]];
-    if d[0].abs() >= DIAMETER || d[1].abs() >= DIAMETER {
+    if d[0].abs() >= diameter || d[1].abs() >= diameter {
         return;
     }
     let dist_sq = d[0] * d[0] + d[1] * d[1];
-    if dist_sq >= DIAMETER_SQ {
+    if dist_sq >= diameter * diameter {
         return;
     }
     let dist = dist_sq.sqrt();
-    let overlap = DIAMETER - dist;
+    let overlap = diameter - dist;
     touched[i] = true;
     touched[j] = true;
     let (share_a, share_b) = match (a.movable, b.movable) {
@@ -137,6 +153,9 @@ fn separate_spatial_into(
         return 0;
     }
     let most = SPEED * dt;
+    // Two bodies that touch are at most one cell apart.
+    let widest = bodies.iter().map(|b| b.radius).fold(0.0f32, f32::max);
+    let per_unit = 1.0 / CELL_SIZE.max(2.0 * widest);
     grid.clear();
     next.clear();
     next.resize(bodies.len(), usize::MAX);
@@ -144,8 +163,8 @@ fn separate_spatial_into(
         if !b.feet[0].is_finite() || !b.feet[1].is_finite() {
             continue;
         }
-        let cx = (b.feet[0] * INV_CELL_SIZE).floor() as i32;
-        let cy = (b.feet[1] * INV_CELL_SIZE).floor() as i32;
+        let cx = (b.feet[0] * per_unit).floor() as i32;
+        let cy = (b.feet[1] * per_unit).floor() as i32;
         let prev = grid.insert((b.space, cx, cy), i).unwrap_or(usize::MAX);
         next[i] = prev;
     }
@@ -154,8 +173,8 @@ fn separate_spatial_into(
         if !a.feet[0].is_finite() || !a.feet[1].is_finite() {
             continue;
         }
-        let cx = (a.feet[0] * INV_CELL_SIZE).floor() as i32;
-        let cy = (a.feet[1] * INV_CELL_SIZE).floor() as i32;
+        let cx = (a.feet[0] * per_unit).floor() as i32;
+        let cy = (a.feet[1] * per_unit).floor() as i32;
         for dx in -1..=1 {
             for dy in -1..=1 {
                 let Some(&head) = grid.get(&(a.space, cx.wrapping_add(dx), cy.wrapping_add(dy))) else {
@@ -227,8 +246,13 @@ impl Ai {
     /// Move apart the actors that stand or walk inside each other (see the module).
     /// `fixed`: actors whose position another system decides this frame (the character
     /// controller's, those on or getting off furniture); they are kept clear of but not
-    /// moved. Returns how many actors were moved.
-    pub fn keep_apart(&mut self, game: &Game, nav: &NavGraph, dt: f32, fixed: &HashSet<u32>) -> usize {
+    /// moved. Actors with ACBS Not Pushable are kept clear of but not moved either
+    /// [documented: GECK wiki, Animation Tab]. A moved actor's new place is the game's too
+    /// (`Game::set_actor_place`): one standing still is not walked, so nothing else would
+    /// tell GetPos, trigger volumes or a save where it was pushed to (#7377). Returns how
+    /// many actors were moved. `widths`: the actors wider than [`RADIUS`] and how wide
+    /// ([`width`]); the others keep [`RADIUS`].
+    pub fn keep_apart(&mut self, game: &mut Game, nav: &NavGraph, dt: f32, fixed: &HashSet<u32>, widths: &HashMap<u32, f32>) -> usize {
         if !self.cfg.keep_apart || dt <= 0.0 {
             return 0;
         }
@@ -241,7 +265,8 @@ impl Ai {
                     id: id.0,
                     space: a.walker.space,
                     feet: a.walker.feet,
-                    movable: !a.rooted && !fixed.contains(&id.0) && !game.in_player_conversation(*id),
+                    movable: !a.rooted && !fixed.contains(&id.0) && !game.in_player_conversation(*id) && !game.not_pushable(*id),
+                    radius: width(widths.get(&id.0).copied()),
                 });
             }
         }
@@ -255,12 +280,14 @@ impl Ai {
         for ((b, &m), &t) in scratch.bodies.iter().zip(&scratch.moves).zip(&scratch.touched) {
             let a = self.agents.get_mut(&FormId(b.id)).expect("listed");
             if t && a.activity == Activity::Travelling {
-                // Near the end of its path and touching someone: arrived, beside them.
+                // Near the end of its path and touching someone: arrived, beside them. A
+                // wide creature touches further out: the reach grows by its own extra
+                // width on both sides, as two of a kind touch [design, #2535].
                 if let Some(f) = a.walker.follower.as_mut() {
                     let last = f.path.legs.len().checked_sub(1);
                     if let Some(leg) = last.filter(|&l| f.leg == l && f.path.legs[l].door.is_none()).map(|l| &f.path.legs[l]) {
                         let end = leg.points.last().copied().unwrap_or(b.feet);
-                        if (end[0] - b.feet[0]).hypot(end[1] - b.feet[1]) < ARRIVE_BESIDE {
+                        if (end[0] - b.feet[0]).hypot(end[1] - b.feet[1]) < ARRIVE_BESIDE + 2.0 * (b.radius - RADIUS) {
                             f.next = leg.points.len();
                         }
                     }
@@ -274,6 +301,9 @@ impl Ai {
             if let Some(tri) = nav.locate(b.space, to, 64.0) {
                 a.walker.feet = [to[0], to[1], nav.height_on(tri, to[0], to[1])];
                 a.walker.tri = tri;
+                let place = fnv_nav::Place { space: b.space, pos: a.walker.feet };
+                let cell = crate::goal::cell_of_place(game.world.placed, &place);
+                let _ = game.set_actor_place(FormId(b.id), cell, a.walker.feet, a.walker.heading);
                 moved += 1;
             }
         }
@@ -290,7 +320,7 @@ mod tests {
     const HERE: Space = Space::Interior(1);
 
     fn body(id: u32, x: f32, y: f32, movable: bool) -> Body {
-        Body { id, space: HERE, feet: [x, y, 0.0], movable }
+        Body { id, space: HERE, feet: [x, y, 0.0], movable, radius: RADIUS }
     }
 
     /// Run the rule for `steps` steps; the bodies' positions after.
@@ -349,6 +379,50 @@ mod tests {
         assert_eq!(touched, vec![false; 3]);
     }
 
+    /// The Radscorpion (BBX half-width 70.56 × scale 0.6) and the Giant Radscorpion (× 1.0),
+    /// as `nvf_play::hitvol` gives their widths (physics.md §6.8).
+    const RADSCORPION: f32 = 42.336;
+    const GIANT: f32 = 70.56;
+
+    fn wide(id: u32, x: f32, radius: f32) -> Body {
+        Body { radius, ..body(id, x, 0.0, true) }
+    }
+
+    #[test]
+    fn a_creature_is_as_wide_as_its_own_width_or_the_ordinary_radius() {
+        assert_eq!(width(None), RADIUS);
+        assert_eq!(width(Some(GIANT)), GIANT);
+        // A narrower width or a broken one keeps the ordinary radius.
+        assert_eq!(width(Some(5.0)), RADIUS);
+        assert_eq!(width(Some(f32::NAN)), RADIUS);
+    }
+
+    #[test]
+    fn two_radscorpions_on_one_spot_end_up_their_widths_apart() {
+        // #2535: with the ordinary radius they stopped 36 units apart, inside each other.
+        let b = run(vec![wide(0x10, 0.0, RADSCORPION), wide(0x11, 7.0, GIANT)], 240);
+        assert!((gap(&b[0], &b[1]) - (RADSCORPION + GIANT)).abs() < 0.5, "{}", gap(&b[0], &b[1]));
+    }
+
+    #[test]
+    fn a_wide_creature_overlaps_a_person_by_its_width_alone() {
+        // 60 units apart: clear of two people (36), inside a giant radscorpion and a
+        // person (70.56 + 18).
+        let (moves, touched) = separate(&[body(1, 0.0, 0.0, true), body(2, 60.0, 0.0, true)], DT);
+        assert_eq!((moves, touched), (vec![[0.0, 0.0]; 2], vec![false; 2]));
+        let b = run(vec![wide(1, 0.0, GIANT), body(2, 60.0, 0.0, true)], 120);
+        assert!((gap(&b[0], &b[1]) - (GIANT + RADIUS)).abs() < 0.5, "{}", gap(&b[0], &b[1]));
+    }
+
+    #[test]
+    fn a_fixed_creature_moves_a_wide_one_clear_of_its_width() {
+        // One the character controller walks stays; the standing one is moved all the way.
+        let fixed = Body { movable: false, ..wide(1, 0.0, GIANT) };
+        let b = run(vec![fixed, wide(2, 30.0, RADSCORPION)], 240);
+        assert_eq!(b[0].feet, [0.0, 0.0, 0.0]);
+        assert!((b[1].feet[0] - (GIANT + RADSCORPION)).abs() < 0.5, "{:?}", b[1].feet);
+    }
+
     #[test]
     fn a_crowd_spreads_out() {
         let crowd: Vec<Body> = (0..5).map(|i| body(0x20 + i, i as f32, 0.5 * i as f32, true)).collect();
@@ -379,15 +453,24 @@ mod tests {
         bodies.push(body(504, -128.0, -64.0, true));
         bodies.push(body(505, -128.0, -64.0, true));
         // Upper floor and other space at same x, y: must not interact.
-        bodies.push(Body { id: 506, space: HERE, feet: [64.0, 64.0, 150.0], movable: true });
-        bodies.push(Body { id: 507, space: Space::Interior(2), feet: [64.0, 64.0, 0.0], movable: true });
+        bodies.push(Body { id: 506, space: HERE, feet: [64.0, 64.0, 150.0], movable: true, radius: RADIUS });
+        bodies.push(Body { id: 507, space: Space::Interior(2), feet: [64.0, 64.0, 0.0], movable: true, radius: RADIUS });
+        spatial_matches_brute(&bodies);
+        // A wide creature reaches past a person's cell: its neighbours are still all found.
+        bodies.push(wide(600, 400.0, GIANT));
+        bodies.push(wide(601, 400.0 + 1.9 * GIANT, GIANT));
+        bodies.push(body(602, 400.0 - GIANT - 0.9 * RADIUS, 0.0, true));
+        spatial_matches_brute(&bodies);
+    }
 
+    /// The grid finds the same touching bodies as testing every pair, with far fewer tests.
+    fn spatial_matches_brute(bodies: &[Body]) {
         let (mut m_brute, mut t_brute) = (Vec::new(), Vec::new());
-        let brute_pairs = separate_brute_into(&bodies, DT, &mut m_brute, &mut t_brute);
+        let brute_pairs = separate_brute_into(bodies, DT, &mut m_brute, &mut t_brute);
 
         let (mut m_spatial, mut t_spatial) = (Vec::new(), Vec::new());
         let (mut grid, mut next) = (HashMap::new(), Vec::new());
-        let spatial_pairs = separate_spatial_into(&bodies, DT, &mut m_spatial, &mut t_spatial, &mut grid, &mut next);
+        let spatial_pairs = separate_spatial_into(bodies, DT, &mut m_spatial, &mut t_spatial, &mut grid, &mut next);
 
         assert_eq!(t_spatial, t_brute);
         for (i, (a, b)) in m_spatial.iter().zip(&m_brute).enumerate() {

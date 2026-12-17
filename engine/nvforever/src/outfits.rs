@@ -239,11 +239,12 @@ pub struct OutfitStats {
     pub deferred: usize,
 }
 
-/// On a drawn creature [`arm_creatures`] has looked at: the weapon it was given (or
-/// could not be given) last.
+/// On a drawn creature [`arm_creatures`] has looked at: the weapon (and its mod flags) it
+/// was given (or could not be given) last.
 #[derive(Component, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CreatureArms {
     pub weapon: Option<FormId>,
+    pub weapon_mods: u8,
 }
 
 /// A drawn NPC whose outfit follows the rules: its root, rig, outfit, clips (none in the
@@ -513,11 +514,12 @@ fn arm_creatures(
         let Some(p) = player.as_deref_mut() else { continue };
         let Some(items) = sim.world.equipment(FormId(rig.reference)) else { continue };
         let weapon = items.iter().copied().find(|i| world.actors.weapons.get(i).is_some_and(fnv_actor::weapon::drawable));
+        let mods = weapon.map_or(0, |w| sim.world.peek(FormId(rig.reference)).and_then(|s| s.inventory.as_ref()).map_or(0, |inv| inv.mods_in_use(w)));
         let before = arms.and_then(|a| a.weapon);
-        if !force_weapon && arms.is_some() && weapon == before {
+        if !force_weapon && arms.is_some_and(|a| a.weapon == weapon && a.weapon_mods == mods) {
             continue;
         }
-        commands.entity(entity).insert(CreatureArms { weapon });
+        commands.entity(entity).insert(CreatureArms { weapon, weapon_mods: mods });
         if !force_weapon && arms.is_none() && weapon.is_none() {
             continue;
         }
@@ -534,7 +536,6 @@ fn arm_creatures(
             info!("creature weapons: {:08X}: weapon {} no longer held", rig.reference, before.map_or(String::new(), |w| w.to_string()));
         }
         let Some(w) = weapon else { continue };
-        let mods = sim.world.peek(FormId(rig.reference)).and_then(|s| s.inventory.as_ref()).map_or(0, |inv| inv.mods_in_use(w));
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
         let spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new() };
         let mut st = ActorStats::default();
@@ -589,7 +590,7 @@ pub(crate) mod tests {
             dt: 0.0, dr_raw: 0, power_armor: false, ragdoll_template: None, addons: vec![],
         });
         actors.weapons.insert(WEAPON, Weapon {
-            edid: None, model: None, anim_type: None, damage: 0, projectile: None,
+            edid: None, model: None, anim_type: None, damage: 10, projectile: None,
             explosion_damage: 0.0, skill: None, embedded: false, non_playable: false, not_for_npcs: false,
             first_person: None, first_person_model: None, mod_models: Default::default(),
             mod_first_person: Default::default(), mod_first_person_models: Default::default(),
@@ -1066,7 +1067,7 @@ pub(crate) mod tests {
             in_persistent_group: false, pos: [0.0; 3], rot: [0.0; 3], scale: None, count: None, ammo: None,
             health: None, owner: None, lock: None, teleport: None, enable_parent: None, linked: None,
             patrol_idle: None, patrol_topic: None, merchant_container: None, marker_reputation: None,
-            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false,
+            open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, ignored_by_sandbox: false,
             prompt: None, radiation: None, radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
         }
     }
@@ -1415,5 +1416,208 @@ pub(crate) mod tests {
 
         app.update();
         assert_eq!(app.world().resource::<OutfitStats>().replacements, N, "no extra reloads on frame 3");
+    }
+
+    fn weapon_nif_with_muzzle(shape: &str) -> Vec<u8> {
+        let mut node = av_object(0);
+        words(&mut node, &[2, 1, 2, 0]); // two children (shape + ProjectileNode), 0 effects
+        let mut mesh = av_object(1);
+        words(&mut mesh, &[3, u32::MAX, 0, u32::MAX]); // data, skin, materials, active
+        mesh.push(0); // material needs update
+        let mut muzzle = av_object(2);
+        words(&mut muzzle, &[0, 0]); // children, effects
+        let mut data = vec![];
+        words(&mut data, &[0]); // group id
+        data.extend(4u16.to_le_bytes());
+        data.extend([0, 0, 1]); // keep, compress, has vertices
+        floats(&mut data, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, -2.0]);
+        data.extend(1u16.to_le_bytes()); // one UV set
+        data.push(0); // no normals
+        floats(&mut data, &[0.5, 0.5, 0.0, 1.0]); // bounding sphere
+        data.push(0); // no vertex colours
+        floats(&mut data, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0]);
+        data.extend(0u16.to_le_bytes()); // consistency
+        words(&mut data, &[u32::MAX]); // additional data
+        for v in [2u16, 1, 4] { data.extend(v.to_le_bytes()); } // triangles, strips, length
+        data.push(1); // has points
+        for v in [0u16, 1, 2, 3] { data.extend(v.to_le_bytes()); }
+        nif(&[("NiNode", node), ("NiTriStrips", mesh), ("NiNode", muzzle), ("NiTriStripsData", data)], &["Root", shape, "ProjectileNode"])
+    }
+
+    fn creature_arm_fixture() -> (App, Entity, FormId, TestFiles) {
+        use fnv_actor::records::Creature;
+        const CRITTER: FormId = FormId(8);
+        let (mut app, dir) = asset_fixture_with(|root| {
+            let creature_dir = root.join("meshes").join("creatures").join("testcritter");
+            std::fs::create_dir_all(&creature_dir).unwrap();
+            std::fs::write(creature_dir.join("skeleton.nif"), model_nif(None)).unwrap();
+            std::fs::write(creature_dir.join("mtidle.kf"), idle_kf()).unwrap();
+            std::fs::write(creature_dir.join("2hrholster.kf"), idle_kf()).unwrap();
+            std::fs::write(root.join("meshes").join("weapon.nif"), weapon_nif_with_muzzle("weapon")).unwrap();
+            std::fs::write(root.join("meshes").join("modded.nif"), weapon_nif_with_muzzle("modded")).unwrap();
+        });
+        {
+            let mut world = app.world_mut().resource_mut::<ActorWorld>();
+            world.actors.creatures.insert(CRITTER, Creature {
+                id: CRITTER, edid: None, template: None, template_flags: 0,
+                skeleton: Some("creatures\\testcritter\\skeleton.nif".into()),
+                models: vec!["bare.nif".into()], anims: vec![], base_scale: None, kind: None,
+            });
+        }
+        let mut form_store = actor_forms(vec![]);
+        form_store.sigs.insert(CRITTER, *b"CREA");
+        form_store.bases.insert(CRITTER, BaseForm {
+            id: CRITTER, sig: *b"CREA", edid: None, name: None, script: None, prompt: None,
+            voice_filter: false, data: BaseData::Actor(ActorBase { entries: vec![], attributes: None }),
+        });
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(form_store));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::default());
+        let mut sim = fnv_sim::World::new(forms, refs, Default::default());
+        let id = sim.place(CRITTER, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        let mut inv = Inventory::new();
+        inv.add(WEAPON, 1);
+        inv.set_equipped(WEAPON);
+        sim.get(id).unwrap().inventory = Some(inv);
+        app.insert_resource(SimState { forms, refs, world: sim });
+        let parent = app.world_mut().spawn_empty().id();
+        let creature = app.world_mut().run_system_once(move |mut commands: Commands, world: Res<ActorWorld>, mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+            let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+            let mut stats = ActorStats::default();
+            crate::actors::spawn_creature_body(&mut commands, parent, bevy::math::Affine3A::IDENTITY, id.0, CRITTER.0, &world, &mut ctx, &mut stats, false).unwrap()
+        }).unwrap();
+        assert!(app.world().get::<BlendPlayer>(creature).is_some());
+        app.init_resource::<PendingCreatureReloads>();
+        app.add_systems(Update, (follow_inventory, arm_creatures.after(follow_inventory)));
+        (app, creature, id, dir)
+    }
+
+    #[test]
+    fn creature_arms_rearms_when_weapon_mod_flags_change_without_reload() {
+        let (mut app, creature, id, _files) = creature_arm_fixture();
+
+        app.update();
+        assert_eq!(app.world().get::<CreatureArms>(creature), Some(&CreatureArms { weapon: Some(WEAPON), weapon_mods: 0 }));
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 1);
+        assert!(app.world().get::<WeaponHold>(creature).is_some());
+        let (first_held, first_shape) = {
+            let w = app.world_mut();
+            let (e, held, shape) = w.query::<(Entity, &HeldWeapon, &nvf_assets::actor::ShapeName)>().single(w).unwrap();
+            assert_eq!((held.reference, held.weapon, shape.0.as_str()), (id.0, WEAPON, "weapon"));
+            (e, shape.0.clone())
+        };
+        assert_eq!(first_shape, "weapon");
+        let first_muzzle = {
+            let w = app.world_mut();
+            w.query_filtered::<Entity, With<Muzzle>>().single(w).unwrap()
+        };
+
+        // Unchanged (weapon, weapon_mods) with force_weapon = false stays skipped.
+        app.update();
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 1);
+        assert_eq!(app.world().get::<CreatureArms>(creature), Some(&CreatureArms { weapon: Some(WEAPON), weapon_mods: 0 }));
+        {
+            let w = app.world_mut();
+            assert_eq!(w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap(), first_held);
+            assert_eq!(w.query_filtered::<Entity, With<Muzzle>>().single(w).unwrap(), first_muzzle);
+        }
+
+        // Changing inventory weapon mod flags (as SetEquippedWeaponModFlags does) without
+        // ReloadEquippedModels must despawn the old hold/muzzle and re-arm with the modded mesh.
+        {
+            let mut sim = app.world_mut().resource_mut::<SimState>();
+            let inv = sim.world.get(id).unwrap().inventory.as_mut().unwrap();
+            assert!(inv.set_mods_one(WEAPON, Extra { equipped: true, ..Default::default() }, 5));
+            assert_eq!(inv.mods_in_use(WEAPON), 5);
+        }
+        app.update();
+        assert!(app.world().get_entity(first_held).is_err(), "old HeldWeapon entity despawned");
+        assert!(app.world().get_entity(first_muzzle).is_err(), "old Muzzle entity despawned");
+        assert_eq!(app.world().get::<CreatureArms>(creature), Some(&CreatureArms { weapon: Some(WEAPON), weapon_mods: 5 }));
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 2);
+        let (modded_held, modded_muzzle) = {
+            let w = app.world_mut();
+            let (e, held, shape) = w.query::<(Entity, &HeldWeapon, &nvf_assets::actor::ShapeName)>().single(w).unwrap();
+            assert_ne!(e, first_held);
+            assert_eq!((held.reference, held.weapon, shape.0.as_str()), (id.0, WEAPON, "modded"));
+            let m = w.query_filtered::<Entity, With<Muzzle>>().single(w).unwrap();
+            assert_ne!(m, first_muzzle);
+            (e, m)
+        };
+
+        // Next frame with unchanged (weapon, weapon_mods = 5) stays skipped.
+        app.update();
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 2);
+        {
+            let w = app.world_mut();
+            assert_eq!(w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap(), modded_held);
+            assert_eq!(w.query_filtered::<Entity, With<Muzzle>>().single(w).unwrap(), modded_muzzle);
+        }
+    }
+
+    #[test]
+    fn creature_arms_reload_equipped_models_and_unequip_update_cache() {
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        let (mut app, creature, id, _files) = creature_arm_fixture();
+
+        app.update();
+        assert_eq!(app.world().get::<CreatureArms>(creature), Some(&CreatureArms { weapon: Some(WEAPON), weapon_mods: 0 }));
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 1);
+        let first_held = {
+            let w = app.world_mut();
+            w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap()
+        };
+        let first_muzzle = {
+            let w = app.world_mut();
+            w.query_filtered::<Entity, With<Muzzle>>().single(w).unwrap()
+        };
+
+        // ReloadEquippedModels 5 forces re-arming even when (weapon, weapon_mods) is unchanged.
+        let mut script = ScriptState::over_plugins(&[]);
+        assert_eq!(
+            script.rt.as_mut().unwrap().game.run_query(
+                "Begin Function {}\nSetFunctionValue (ReloadEquippedModels 5)\nEnd",
+                RunCtx { self_ref: Some(id), ..Default::default() },
+            ),
+            Ok(XVal::Num(0.0))
+        );
+        app.insert_resource(script);
+        app.update();
+        assert!(app.world().get_entity(first_held).is_err(), "old HeldWeapon entity despawned on ReloadEquippedModels");
+        assert!(app.world().get_entity(first_muzzle).is_err(), "old Muzzle entity despawned on ReloadEquippedModels");
+        assert_eq!(app.world().get::<CreatureArms>(creature), Some(&CreatureArms { weapon: Some(WEAPON), weapon_mods: 0 }));
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 2);
+        assert_eq!(app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.equipped_model_reload_mask(id), 0);
+        let reloaded_held = {
+            let w = app.world_mut();
+            let e = w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap();
+            assert_ne!(e, first_held);
+            e
+        };
+
+        // One-shot reload does not repeat next frame.
+        app.update();
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 2);
+        {
+            let w = app.world_mut();
+            assert_eq!(w.query_filtered::<Entity, With<HeldWeapon>>().single(w).unwrap(), reloaded_held);
+        }
+
+        // Unequipping resets CreatureArms to { weapon: None, weapon_mods: 0 } and clears the held weapon.
+        app.world_mut().resource_mut::<SimState>().world.get(id).unwrap().inventory = Some(Inventory::new());
+        app.update();
+        assert_eq!(app.world().get::<CreatureArms>(creature), Some(&CreatureArms { weapon: None, weapon_mods: 0 }));
+        assert!(app.world().get::<WeaponHold>(creature).is_none());
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 2);
+        {
+            let w = app.world_mut();
+            assert_eq!(w.query::<&HeldWeapon>().iter(w).count(), 0);
+            assert_eq!(w.query::<&Muzzle>().iter(w).count(), 0);
+        }
+
+        // Subsequent frame remains unarmed and skipped.
+        app.update();
+        assert_eq!(app.world().get::<CreatureArms>(creature), Some(&CreatureArms { weapon: None, weapon_mods: 0 }));
+        assert_eq!(app.world().resource::<OutfitStats>().creatures_armed, 2);
     }
 }

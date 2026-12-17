@@ -313,6 +313,15 @@ The names with no record in the vanilla masters, by spelling:
 `sVatsBodyPart`, `sVatsSelect`, `sVatsTarget`, `sWinLossText`, `sXPProgressMarker`,
 `squit`.
 
+**Mod-derived `BUILT_IN` addition (`sRadsPerSecond`)** [hypothesis]: outside the vanilla
+menu census above, mod HUD XML such as MAPMO - Main and Pause Menus Overhaul (Nexus
+`#74365`, preset `MAPMOVER=621`, `menus/prefabs/mapmo/hudmainmenu/rads_counter.xml`) reads
+unprefixed `<string>&sRadsPerSecond;</string>`. The `"RAD/SEC"` wording itself is
+[observed: `docs/spec-notes/hud.md §14.2` (`RadiationMeter/radiation_text`), `docs/spec-notes/radiation.md §5` (`+9 RAD/SEC`, issue #894)], while mapping `sRadsPerSecond`
+to `"RAD/SEC"` in `fnv_ui::strings::BUILT_IN` is [hypothesis] because no `GMST` record with
+that Editor ID appears in the vanilla masters or MAPMO plugins. Load-order `GMST` overrides
+still take precedence.
+
 ## 3. Traits
 
 - A trait holds a number or a string; in the original it is both at once [documented:
@@ -383,7 +392,16 @@ docs/handoff/ui-tile-tree-tasks.md]: `x` `y` `width` `height` `depth` `alpha` `v
   `layout_hud_overlay` (`Locus::ExplicitFalse`, fixing HUD overlays such as Loot Menu for
   FNV, Nexus `#61723`, `menus\prefabs\lootmenu\text_box.xml`, no DLL or source consulted)
   while leaving standard `layout()` (`Locus::Additive`) and `layout_by_locus()`
-  (`Locus::Full`) menus unchanged pending separate verification.
+  (`Locus::Full`) menus unchanged pending separate verification. With the whole
+  `HUDMainMenu` drawn from its tiles, the mods' tiles in it are laid out by
+  `layout_hud_overlay` too, the file's own tiles by `layout()` as before [design]: a mod
+  prompt (Dynamic Interaction Prompts, Nexus `#91449`, version 1.6,
+  `menus\prefabs\Naughtilus\DIP_Prompt.xml`, its `DIP_P` rect) whose `<rect>` sets
+  `<locus> &false;` and whose children copy that rect's `x` and
+  `y` (written for the screen's middle) stood at twice its place, off the screen, with
+  the whole menu drawn and at its place with only the mods' tiles drawn [hypothesis: the
+  original places such children from the nearest tile above with its locus on, as the
+  mod's files are written for it].
 - [hypothesis] A false `visible` hides the entire subtree; missing means true. A true
   child cannot override a hidden parent.
 - [hypothesis] True `clips` crops children to this tile's rectangle. Nested ancestor
@@ -917,7 +935,7 @@ marked]:
 | `me()` | 1798 | the tile itself |
 | `sibling(name)` | 1660 | the tile of that name under the same parent |
 | `sibling()` | 2 | the tile just before it under the same parent |
-| `screen()` | 451 | the view: traits `width`, `height`, `cropx`, `cropy`, `resolutionconverter`, set by the engine. Width is 960 × window width/height, height 960 and `resolutionconverter` 960 / window height [observed: hud_menus capture 2026-10-31, three window sizes] (1280 x 720, 1920 x 1080 and 1280 x 1024). NVForever uses those interface units only while `[UI] TileMenus` names a menu drawn from its file (`tiles::interface_screen`), and writes `cropx` and `cropy` only while `DialogMenu` draws a conversation (dialogue-menu.md §6.2); otherwise it keeps window pixels and no converter [design: preserve default play; applying the observed units unconditionally is a follow-up]. `fnvtool ui tree --screen` writes the size it is given [design] |
+| `screen()` | 451 | the view: traits `width`, `height`, `cropx`, `cropy`, `resolutionconverter`, set by the engine. Width is 960 × window width/height, height 960 and `resolutionconverter` 960 / window height [observed: hud_menus capture 2026-10-31, three window sizes] (1280 x 720, 1920 x 1080 and 1280 x 1024). NVForever writes those interface units while `[UI] TileMenus` names a menu drawn from its file (`tiles::interface_screen`); otherwise the HUD's view in its own units, 960 / HUD scale high and as wide by the window's shape, with the converter divided by the scale (`tiles::write_hud_screen`): the units the HUD's mod tiles are drawn in, so a mod window placed by `screen()` keeps its corner and size on any window [design: #5767; before it, window pixels put such a window past the right edge and half as large again at 3440 x 1440]. It writes `cropx` and `cropy` only while `DialogMenu` draws a conversation (dialogue-menu.md §6.2) [design]. `fnvtool ui tree --screen` writes the size it is given [design] |
 | `globals()` | 244 | `globals.xml`'s tile (`gloabls()`, once, read the same) |
 | `io()` | 242 | the menu the tile is in, whose traits the game's code reads and writes (barter reads `io()`'s `_IsContainerListSelected`, which its `<menu>` declares) |
 | `child(name)` | 148 | the child of that name; `child()` the first child |
@@ -1797,6 +1815,15 @@ power of two (`256`, `512`, `1024`, `2048`) [design], driving both the render-ta
 `Image` extent and the size published to `RuntimeImages`. When the INI is absent, omits
 `textureSize`, or specifies a non-finite / `< 1` / invalid value, NVForever defaults to
 `1024` so unmodded vanilla behavior is unchanged [design].
+
+Placement on wide windows [design, #5767]: the window is laid out as the HUD's other mod
+tiles, in the HUD's interface units, with `screen()` written in those units
+(`tiles::write_hud_screen`, §4.2's `screen()` row), so a window anchored to a corner by
+`screen()` stays in that corner at its size at 21:9 and 32:9 as at 16:9 (tested with a
+synthetic layout, not the mod's file). `nvforever::minimap_render` logs the window's box
+in interface units and pixels, and the window's size, whenever it changes ("modern
+minimap: window at …"). Open: that this is the fault in report R-JF4JSXE5 is a
+[hypothesis]; a run with the mod on an ultrawide window confirms it.
 
 [hypothesis] Realtime Pip-Boy Map's UIO override may change the Modern Minimap HUD
 tile's visibility and move it off-screen for a rendering path that depends on

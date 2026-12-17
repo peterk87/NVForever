@@ -121,8 +121,19 @@ at the left, three buttons one under the other about 50 apart, centred.
 - The menus scripts open for character creation, which are not built yet, are shown as
   a placeholder in the same box.
 
-Not built: the icon beside the text, the list's scrolling (ten long buttons under a
-long text would run off the screen), the two sounds, the blur of the world behind
+- [design: owner's request, #8267] A box with more than 5 buttons shows 5 at a time in
+  a list that scrolls, so the box stays on the screen (a mod's picker of twenty
+  choices ran off both edges). The list is as tall as the tallest run of 5 rows, so the
+  box keeps its size as it scrolls. The mouse wheel scrolls it (the choice moves only as
+  far as it must to stay shown); Up and Down past the shown rows scroll to keep the
+  chosen one in view, as a pointer's or a script's choice of a row out of sight does. A
+  bar in the room left of the list shows which part is shown. Clicks, Enter and the
+  number keys still answer with the button's place in the whole list. Boxes of 5 or
+  fewer buttons are set out as before. The box drawn from its tiles (§5a) falls back to
+  this one when its rows are taller than the file's 420; a tiled list of 6 or more
+  shorter rows shows them all.
+
+Not built: the icon beside the text, the two sounds, the blur of the world behind
 (the Wait menu note has the same gap), the player's own font and colour settings.
 
 ## 5a. Drawn from its file (T15a)

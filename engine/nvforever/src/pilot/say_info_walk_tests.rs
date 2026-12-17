@@ -99,7 +99,7 @@ fn with_speaker_on_mesh(closed: bool, mesh: Option<NavMeshRecord>, test: impl fo
         ..Default::default()
     });
     let mut nav = crate::nav::NavState::without_graph();
-    nav.graph = fnv_nav::NavGraph::assemble(&[(&mesh, Some(CELL.0), Some(SPACE))]);
+    nav.graph = std::sync::Arc::new(fnv_nav::NavGraph::assemble(&[(&mesh, Some(CELL.0), Some(SPACE))]));
     let mut closed_nav = crate::nav::NavState::without_graph();
     let island = NavMeshRecord {
         form_id: 0x80A,
@@ -107,7 +107,7 @@ fn with_speaker_on_mesh(closed: bool, mesh: Option<NavMeshRecord>, test: impl fo
         triangles: mesh.triangles.clone(),
         ..Default::default()
     };
-    closed_nav.graph = fnv_nav::NavGraph::assemble(&[(&island, Some(CELL.0), Some(SPACE))]);
+    closed_nav.graph = std::sync::Arc::new(fnv_nav::NavGraph::assemble(&[(&island, Some(CELL.0), Some(SPACE))]));
     let (forms, refs) = (game.world.forms, game.world.placed);
     let mut sim = SimState {
         forms,
@@ -165,6 +165,8 @@ fn with_speaker_on_mesh(closed: bool, mesh: Option<NavMeshRecord>, test: impl fo
         activated: &mut activated,
         combat: None,
         object_hits: None,
+        hud: None,
+        next_state: None,
         dt: 0.0,
     };
     let mut pilot = Pilot::new(vec![], None, true);

@@ -1100,7 +1100,7 @@ fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut
     }
     // Joint progression (`fnv_game::coop_joint`): a guest tells the host its choice and
     // character once; the host keeps the game's guest list current and sends its offers.
-    if p.role != Role::Guest {
+    if joint_choice_forgotten(p.role, p.my_id) {
         p.joint_sent = false;
         p.joint_sent_as = None;
         p.joint_sent_at = None;
@@ -1372,6 +1372,13 @@ fn alone_down(mut p: ResMut<CoopProgress>, time: Res<Time>, mut corner: Option<R
 /// `JOINT_RATE` is a burst of 2 and then one a second, and a message over it is dropped.
 const JOINT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// A guest tells the host its choice again after each join: the choice is forgotten while this
+/// game is not a guest, and while it has no player number (between leaving a lobby and being
+/// let into the next one, with the role never leaving Guest).
+fn joint_choice_forgotten(role: Role, my_id: Option<u8>) -> bool {
+    role != Role::Guest || my_id.is_none()
+}
+
 /// Whether a guest sends its joint choice now: it has not sent one, or the lobby changed
 /// what it last sent, and the last one went at least [`JOINT_EVERY`] ago. A change that
 /// comes sooner is held (the choice read each frame is the latest) and goes when due, so
@@ -1384,6 +1391,16 @@ fn joint_choice_due(sent: bool, sent_as: Option<(bool, u64)>, want: (bool, u64),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The join choice goes to the host again on every new join, even when the role stays Guest.
+    #[test]
+    fn a_guest_forgets_its_sent_choice_between_joins() {
+        assert!(joint_choice_forgotten(Role::Solo, Some(1)));
+        assert!(joint_choice_forgotten(Role::Host, Some(0)));
+        assert!(joint_choice_forgotten(Role::Guest, None), "between two lobbies");
+        assert!(!joint_choice_forgotten(Role::Guest, Some(1)));
+    }
+
 
     /// Fast toggles of the lobby's Quest Sync: the guest sends at most one a second, the
     /// latest one goes when due, and each is marked sent only when it goes.

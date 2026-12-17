@@ -17,8 +17,9 @@
 //!   5. after the ray leaves it (out of combat), for [`LINGER_SECONDS`] more, unless it
 //!      becomes the pick or a prompt comes up first, which ends the linger.
 //!   - Kept from before, not captured [hypothesis]: for [`HIT_SECONDS`] after the player
-//!     hits an actor, aimed at or not, prompt or not (now only while it is hurt). Never
-//!     for a dead actor [observed: hud_enemy5 b4].
+//!     hits an actor, aimed at or not, prompt or not (now only while it is hurt), counted
+//!     only while the game is played, not in a menu or a conversation [design, #7550;
+//!     [`Memory::age_hits`]]. Never for a dead actor [observed: hud_enemy5 b4].
 //!   - Never for an actor no longer here [design]: disabled, deleted or out of the
 //!     loaded cells ([`Case::gone`]), as a script's Disable or a load door leaves one the
 //!     bar held or the player hit. Behind a loading screen the bar forgets what it held
@@ -35,7 +36,8 @@
 //!   Health and DT values are displayed with their health bar" [documented: GECK wiki
 //!   Entry Point]: the actor's health, full health and DT (its armour's and its own,
 //!   `crate::combat::target_armor`) on a line of their own under its name,
-//!   "Health 250  DT 15.0" ([`TargetHealth::anatomy_line`], our own form, #2984), centred,
+//!   "HP:250 DT:15.00" ([`TargetHealth::anatomy_line`]) [observed: screen-strings-observed.md,
+//!   "Gecko" over "HP:60 DT:0.00", `o40i_target5.049.gecko_3`], centred,
 //!   in the same red and font [observed: the place, colour and font on the owner's
 //!   screenshot 2026-10-24 of the original].
 
@@ -94,15 +96,14 @@ pub struct TargetHealth {
 }
 
 impl TargetHealth {
-    /// With Living Anatomy, the line under the name: "Health <health>  DT <dt>", the health
-    /// whole and the DT to one place [design: NVForever's own form, #2984; "Health" as the
-    /// perk's own description says it (LivingAnatomy 0x00146099 DESC), DT as the built-in
-    /// label of `sInventoryDamageThreshold`].
+    /// With Living Anatomy, the line under the name: "HP:<health> DT:<dt>", the health
+    /// whole and the DT to two places [observed: screen-strings-observed.md, "HP:60
+    /// DT:0.00" under a gecko's name, `o40i_target5.049.gecko_3`].
     pub fn anatomy_line(&self) -> Option<String> {
         // The player's tweak adds the DR, whole [design: docs/design/tweaks.md].
         self.anatomy.map(|(h, dt)| match self.anatomy_dr {
-            Some(dr) => format!("Health {:.0}  DT {:.1}  DR {:.0}", h.max(0.0), dt, dr),
-            None => format!("Health {:.0}  DT {:.1}", h.max(0.0), dt),
+            Some(dr) => format!("HP:{:.0} DT:{:.2} DR:{:.0}", h.max(0.0), dt, dr),
+            None => format!("HP:{:.0} DT:{:.2}", h.max(0.0), dt),
         })
     }
 }
@@ -228,13 +229,55 @@ impl Memory {
             *self = Memory::default();
         }
     }
+
+    /// The hit clocks after a frame of `dt` seconds in `state`: they run only while the
+    /// game is played, so a menu or a conversation stops them [design: [`Memory::enter`]'s
+    /// rule]. Under `--menu-pause living` the virtual clock runs on in every menu but the
+    /// pause menu (`crate::pause::MenuPause`), so a hit's [`HIT_SECONDS`] once ran out in
+    /// a conversation, where `--menu-pause original` kept it (#7550).
+    pub fn age_hits(&mut self, state: PlayState, dt: f32) {
+        if state != PlayState::Playing {
+            return;
+        }
+        for t in self.hit_ago.values_mut() {
+            *t += dt;
+        }
+        self.hit_ago.retain(|_, t| *t < HIT_SECONDS);
+    }
+}
+
+/// The actor the bar went to in a frame and why (#7550).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Selected {
+    pub form_id: u32,
+    pub why: Why,
+    /// Seconds since the player hit it, while [`HIT_SECONDS`] counts it.
+    pub since_hit: Option<f32>,
+}
+
+/// What the bar's choice did, frame by frame (#7550): the last frame's [`Selected`], and
+/// the work of building the [`candidates`] (with the fighters sorted by distance) when the
+/// first of them already gets the bar and the rest go unused. Written only in frames the
+/// choice is made (`Playing`, with a runtime); a menu leaves it as it was.
+#[derive(Resource, Debug, Clone, PartialEq, Default)]
+pub struct SelectionTrace {
+    /// The last frame's choice: `None` when no actor got the bar.
+    pub last: Option<Selected>,
+    /// Frames in which the choice was made.
+    pub frames: u32,
+    /// Times the candidate list was built.
+    pub builds: u32,
+    /// Of those, frames in which the first candidate (or VATS' chosen target) got the bar.
+    pub builds_first_won: u32,
+    /// Fighters in range sorted into those lists, in all.
+    pub fighters_sorted: u64,
 }
 
 pub struct HudTargetPlugin;
 
 impl Plugin for HudTargetPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<HudTarget>().init_resource::<AimHostile>().add_systems(Update, aim.in_set(PlaySet::Ui).before(crate::hud::HudSet));
+        app.init_resource::<HudTarget>().init_resource::<AimHostile>().init_resource::<SelectionTrace>().add_systems(Update, aim.in_set(PlaySet::Ui).before(crate::hud::HudSet));
     }
 }
 
@@ -250,6 +293,7 @@ fn aim(
     mut hits: MessageReader<ActorHit>,
     mut target: ResMut<HudTarget>,
     mut aim_hostile: ResMut<AimHostile>,
+    mut trace: ResMut<SelectionTrace>,
     combat: Option<Res<Combat>>,
     (pick, locks, tweaks, vats): (Option<Res<crate::activate::Target>>, Option<Res<crate::control::ControlLocks>>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::vats_mode::VatsMode>>),
     mut memory: Local<Memory>,
@@ -263,11 +307,8 @@ fn aim(
     let in_sight = vats.as_deref().and_then(|v| v.expected_damage());
     let dt = time.delta_secs();
     memory.enter(*state.get());
+    memory.age_hits(*state.get(), dt);
     let Memory { held, lingering, hit_ago } = &mut *memory;
-    for t in hit_ago.values_mut() {
-        *t += dt;
-    }
-    hit_ago.retain(|_, t| *t < HIT_SECONDS);
     let mut latest = None;
     for h in hits.read() {
         if h.by == Some(FormId::PLAYER_REF) {
@@ -312,7 +353,7 @@ fn aim(
                 let av = |g: &mut fnv_game::Game, v: u16| fnv_game::functions::actor_value_capped(g, r, v);
                 av(g, fnv_game::detection::INVISIBILITY) >= 1.0 || av(g, fnv_game::detection::CHAMELEON) >= 1.0
             };
-            !cloaked && !g.is_dead(r) && (fighting || g.would_attack(r, FormId::PLAYER_REF))
+            !cloaked && !g.is_dead(r) && (fighting || g.would_attack_player_in_view(r))
         });
         // In order ([`candidates`]).
         let away = |at: Option<[f32; 3]>| at.map_or(f32::INFINITY, |p| ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt());
@@ -324,7 +365,11 @@ fn aim(
             .filter(|(id, a)| **id != FormId::PLAYER_REF && a.combat_target().is_some_and(|(t, _)| t == FormId::PLAYER_REF))
             .map(|(id, a)| (id.0, away(a.at)))
             .collect();
-        let found = chosen.into_iter().chain(candidates(aimed, hit_last, &fighters, kept.map(|h| h.0))).find_map(|id| {
+        let order = candidates(aimed, hit_last, &fighters, kept.map(|h| h.0));
+        trace.builds += 1;
+        trace.fighters_sorted += fighters.iter().filter(|f| f.1 <= AIM_RANGE).count() as u64;
+        let first = chosen.or(order.first().copied());
+        let found = chosen.into_iter().chain(order).find_map(|id| {
             let r = FormId(id);
             let g = &mut rt.game;
             // [design, #2659] Keep the playback victim's empty bar until playback ends.
@@ -339,7 +384,7 @@ fn aim(
             // bar's whole [design: docs/design/tweaks.md].
             let max = if g.tweaks.buffed_health_bars { max + fnv_game::functions::actor_value_temporary(g, r, fnv_game::actor_values::HEALTH).max(0.0) } else { max };
             let health = fnv_game::functions::actor_health(g, r).unwrap_or(max);
-            let hostile = fighting || g.would_attack(r, FormId::PLAYER_REF);
+            let hostile = fighting || g.would_attack_player_in_view(r);
             let case = Case {
                 hurt: health < max,
                 dead: false,
@@ -355,8 +400,20 @@ fn aim(
             Some((id, if max > 0.0 { (health / max).clamp(0.0, 1.0) as f32 } else { 0.0 }, health as f32, hostile, why))
         });
         let anatomy = found.is_some() && rt.game.player_has_entry(fnv_game::perks::SEE_ENEMY_HEALTH);
+        if found.is_some_and(|f| Some(f.0) == first) {
+            trace.builds_first_won += 1;
+        }
         (found, foe, anatomy)
     });
+    trace.frames += 1;
+    let selected = found.map(|f| Selected { form_id: f.0, why: f.4, since_hit: hit_ago.get(&f.0).copied() });
+    if selected.map(|s| (s.form_id, s.why)) != trace.last.map(|s| (s.form_id, s.why)) {
+        match selected {
+            Some(s) => debug!("hud: enemy health on 0x{:08X} for {:?} (hit {:?} s ago)", s.form_id, s.why, s.since_hit),
+            None => debug!("hud: enemy health on no one"),
+        }
+    }
+    trace.last = selected;
     // The player's tweak keeps the crosshair its own colour [design: docs/design/tweaks.md].
     let foe = foe && !tweaks.as_ref().is_some_and(|t| t.no_red_crosshair);
     aim_hostile.set_if_neq(AimHostile(foe));
@@ -403,17 +460,21 @@ fn aim(
 }
 
 #[cfg(test)]
+#[path = "hud_target_app_tests.rs"]
+mod app_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn living_anatomy_reads_as_the_original() {
         let t = |anatomy| TargetHealth { form_id: 1, name: "Deathclaw".into(), health: 1.0, hostile: true, anatomy, anatomy_dr: None, after: None };
-        assert_eq!(t(Some((250.0, 15.0))).anatomy_line().as_deref(), Some("Health 250  DT 15.0"));
-        assert_eq!(t(Some((-3.0, 0.5))).anatomy_line().as_deref(), Some("Health 0  DT 0.5"));
+        assert_eq!(t(Some((250.0, 15.0))).anatomy_line().as_deref(), Some("HP:250 DT:15.00"));
+        assert_eq!(t(Some((-3.0, 0.5))).anatomy_line().as_deref(), Some("HP:0 DT:0.50"));
         assert_eq!(t(None).anatomy_line(), None);
         let with_dr = TargetHealth { anatomy_dr: Some(20.4), ..t(Some((250.0, 15.0))) };
-        assert_eq!(with_dr.anatomy_line().as_deref(), Some("Health 250  DT 15.0  DR 20"), "the DR tweak");
+        assert_eq!(with_dr.anatomy_line().as_deref(), Some("HP:250 DT:15.00 DR:20"), "the DR tweak");
     }
 
     /// A hurt actor out of combat: nothing picked, no prompt, not hit, not held.

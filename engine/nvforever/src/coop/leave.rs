@@ -24,7 +24,9 @@
 //! - **A guest that quits the game, or loads another save**, autosaves the same way first
 //!   ([`guest_exit_hold`] holds the quit, `guest_leaves` holds the load), then quits or loads
 //!   that save [design]. A host's quit, and every game that is not a guest in the host's world,
-//!   goes as before.
+//!   goes as before. So does a guest still on its main menu, as split screen's player 2 picking
+//!   its character there: its load keeps the join (the new run joins again) and there is no
+//!   game of its own to save yet [design].
 //! - **The autosave is not held up** by a Pip-Boy or a message box left open, a conversation
 //!   or a script that turned saving off ([`nvf_play::save::LeaveSave`]): those would hold a
 //!   leaving guest's save for the whole of [`SAVE_WAIT`] and the experience it earned would
@@ -113,9 +115,11 @@ pub(super) fn wait(since: f64, now: f64, loading: bool) -> (f64, bool) {
 
 /// Whether a quit or a load of another save waits for the guest's autosave: only a guest
 /// whose own game is kept (`SoloBase`) has one to save; a host, a game that is no guest and a
-/// guest with nothing kept go as they always did.
-pub(super) fn waits_for_autosave(is_guest: bool, own_game_kept: bool) -> bool {
-    is_guest && own_game_kept
+/// guest with nothing kept go as they always did. A guest on its main menu (`at_main_menu`)
+/// is not in the host's world: split screen's player 2 picks its character there with a load
+/// whose new run joins again (`crate::split`), so the load is no leave and goes as before.
+pub(super) fn waits_for_autosave(is_guest: bool, own_game_kept: bool, at_main_menu: bool) -> bool {
+    is_guest && own_game_kept && !at_main_menu
 }
 
 /// A guest in the host's world that quits the game saves its own game first (module
@@ -126,8 +130,9 @@ pub(super) fn guest_exit_hold(
     mut coop: ResMut<Coop>,
     mut exit: ResMut<Messages<AppExit>>,
     solo: Option<Res<nvf_play::save::SoloBase>>,
+    menu: Option<Res<nvf_play::main_menu::MainMenu>>,
 ) {
-    if exit.is_empty() || !waits_for_autosave(coop.is_guest(), solo.as_deref().is_some_and(|s| s.0.is_some())) {
+    if exit.is_empty() || !waits_for_autosave(coop.is_guest(), solo.as_deref().is_some_and(|s| s.0.is_some()), super::at_main_menu(menu.as_deref())) {
         return;
     }
     let all: Vec<AppExit> = exit.drain().collect();
@@ -154,6 +159,7 @@ pub(super) fn guest_leaves(
     (mut saves, mut done): (MessageWriter<nvf_play::save::SaveRequest>, MessageReader<nvf_play::save::SaveDone>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
+    menu: Option<Res<nvf_play::main_menu::MainMenu>>,
 ) {
     let now = real.elapsed_secs_f64();
     let quit = to_menu.read().last().is_some();
@@ -162,7 +168,7 @@ pub(super) fn guest_leaves(
     let in_world = solo.as_deref().is_some_and(|s| s.0.is_some());
     // A load of another save asked while a guest in the host's world: its own game is saved
     // first, then that save loads (module notes). Taken out of the queue until then.
-    if waits_for_autosave(coop.is_guest(), in_world) {
+    if waits_for_autosave(coop.is_guest(), in_world, super::at_main_menu(menu.as_deref())) {
         if let Some(r) = loads.drain().last() {
             if matches!(coop.leaving, Leaving::No) {
                 info!("co-op: loading {} while a guest: autosaving this player's own game first", r.path.display());
@@ -288,10 +294,24 @@ mod tests {
 
     #[test]
     fn only_a_guest_with_its_own_game_kept_saves_before_a_quit_or_a_load() {
-        assert!(waits_for_autosave(true, true));
-        assert!(!waits_for_autosave(true, false), "nothing of its own to save");
-        assert!(!waits_for_autosave(false, true), "a host, or a game that is no guest, quits as before");
-        assert!(!waits_for_autosave(false, false));
+        assert!(waits_for_autosave(true, true, false));
+        assert!(!waits_for_autosave(true, false, false), "nothing of its own to save");
+        assert!(!waits_for_autosave(false, true, false), "a host, or a game that is no guest, quits as before");
+        assert!(!waits_for_autosave(false, false, false));
+    }
+
+    #[test]
+    fn a_guest_in_the_hosts_world_loading_another_save_still_autosaves_first() {
+        // #6688: a guest playing in the host's world (not on its main menu) that loads
+        // another save is held for its own game's autosave, then loads it.
+        assert!(waits_for_autosave(true, true, false));
+    }
+
+    #[test]
+    fn split_screen_player_2_picking_its_character_on_the_main_menu_keeps_its_join() {
+        // Player 2 joins from its main menu and picks a premade there (`crate::split`): the
+        // load is not held as a leave (no autosave, no lobby ended), so the new run joins again.
+        assert!(!waits_for_autosave(true, true, true));
     }
 
     #[test]

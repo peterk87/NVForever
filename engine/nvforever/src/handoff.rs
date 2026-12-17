@@ -9,8 +9,12 @@
 //! 1. This run brings a loading screen up (`nvf_play::loading::CoverRequest`, its picture
 //!    one for the save's place), which holds the game. Once it is drawn, the new run
 //!    starts with `--handoff <file>` and this window's place and size (`--window-at`,
-//!    `--size`, `--window-maximized`); this run then updates a few times a second only.
-//! 2. The new run opens its window hidden at that place ([`Hidden`]). A save it cannot
+//!    `--size`, `--window-maximized`), and its mode and the area it covers in physical
+//!    pixels (`--handoff-window`, [`OldWindow`]: in full screen the display's, #8040);
+//!    this run then updates a few times a second only.
+//! 2. The new run opens its window hidden at that place ([`Hidden`]), and shows it only
+//!    once it is in the old window's mode and place ([`placed_like`], at most
+//!    [`PLACE_WAIT_SECS`] more), so the cover goes to the same picture in the same place. A save it cannot
 //!    load (made with plugins that cannot be loaded now, damaged, of another format) opens
 //!    the main menu instead, and once the window is up a message box says why
 //!    ([`LoadFailed`]; owner 2026-11-01), as for `--load` given by hand. As soon as its own
@@ -84,13 +88,14 @@
 //! <file>)` (the new run's), `load: the new run (process <pid>) is running but <why> after
 //! <s> s; ending this one so one game runs`, `load:
 //! <why>; opening the main menu` (the new run's, a save it could not load), `handoff: window shown after <s>
-//! s` (`, before its screen was up` past the time limit), `load: the new run is up after
+//! s` (`, before its screen was up` past the time limit), `handoff: the window is as the
+//! old one was (<WxH> at <X,Y>, <mode>)` (or `is not ... : <how it is>`, #8040), `load: the new run is up after
 //! <s> s; ending this one`, `load: the new run ended (<status>) before it was ready[:
 //! <why>]; staying`.
 
 use bevy::ecs::system::NonSendMarker;
 use bevy::prelude::*;
-use bevy::window::PrimaryWindow;
+use bevy::window::{PrimaryWindow, WindowMode};
 use bevy::winit::WINIT_WINDOWS;
 #[cfg(not(target_os = "android"))]
 use bevy::winit::{UpdateMode, WinitSettings};
@@ -122,6 +127,20 @@ pub const SHOW_AFTER_SECS: f64 = 120.0;
 /// Frames the old run's loading screen is up before the new run starts
 /// [engineering choice: the screen is on screen before the long frame of starting it].
 const COVER_FRAMES: u32 = 3;
+
+/// Maximum frames `Leaving::Covered` waits for exclusive full screen to step down to
+/// borderless before spawning the new run (#3393) [design: prevents spawning the child
+/// while the old run still holds `CDS_FULLSCREEN`, without hanging if Windows refuses
+/// the mode restore].
+const LEAVE_FULLSCREEN_MAX_FRAMES: u32 = 30;
+
+/// Whether `Leaving::Covered` has waited long enough to spawn the new run: at least
+/// [`COVER_FRAMES`], and until exclusive full screen has been left (capped at
+/// [`LEAVE_FULLSCREEN_MAX_FRAMES`]) (#3393) [design].
+// Wait for the requested window mode, not an OS acknowledgement of presentation.
+fn cover_wait_done(frames: u32, exclusive_fullscreen: bool) -> bool {
+    frames >= COVER_FRAMES && (!exclusive_fullscreen || frames >= LEAVE_FULLSCREEN_MAX_FRAMES)
+}
 
 /// Seconds the old run waits for the new run's start marker ([`started_marker`]) before
 /// taking it for a run that is not taking part in the handoff, and ending itself so one
@@ -157,6 +176,9 @@ pub struct Placement {
     /// Its drawing area in pixels.
     pub size: UVec2,
     pub maximized: bool,
+    /// The old window's mode and the area it covers on the desktop, for the new run's
+    /// cover and for its window's place before the cover goes (#8040).
+    pub old: Option<OldWindow>,
 }
 
 impl Placement {
@@ -170,8 +192,165 @@ impl Placement {
         if self.maximized {
             out.push("--window-maximized".into());
         }
+        if let Some(old) = self.old {
+            out.push(format!("--handoff-window={}", old.text()));
+        }
         out
     }
+
+    /// The old window's placement from what it is now: `mode` (Bevy's), its outer rectangle
+    /// and drawing area as winit reads them, and its display ([`old_window`]). In full
+    /// screen the new run's hidden window opens on the display at the display's size, so it
+    /// is on that display when it goes full screen there (the window stepped down from
+    /// exclusive full screen, or one that did not, as well).
+    pub fn of(mode: WindowMode, outer: Option<(IVec2, UVec2)>, inner: UVec2, maximized: bool, display: Option<Display>) -> Placement {
+        let old = old_window(mode, outer, inner, display);
+        match old {
+            Some(o) if o.mode != ShownAs::Windowed => Placement { at: Some(o.at), size: o.size, maximized: false, old },
+            _ => Placement { at: outer.map(|(at, _)| at), size: inner, maximized, old },
+        }
+    }
+}
+
+/// How the old window was shown when the new run started (`--handoff-window`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownAs {
+    /// A window with a frame.
+    Windowed,
+    /// Borderless full screen on a display.
+    Borderless,
+    /// Exclusive full screen at a video mode of a display (it had not stepped down to
+    /// borderless, #3393).
+    Exclusive,
+}
+
+impl ShownAs {
+    fn word(self) -> &'static str {
+        match self {
+            ShownAs::Windowed => "windowed",
+            ShownAs::Borderless => "borderless",
+            ShownAs::Exclusive => "exclusive",
+        }
+    }
+
+    fn from_word(w: &str) -> Option<ShownAs> {
+        [ShownAs::Windowed, ShownAs::Borderless, ShownAs::Exclusive].into_iter().find(|s| s.word() == w)
+    }
+
+    /// For the log.
+    fn describe(self) -> &'static str {
+        match self {
+            ShownAs::Windowed => "windowed",
+            ShownAs::Borderless => "borderless full screen",
+            ShownAs::Exclusive => "exclusive full screen",
+        }
+    }
+
+    /// The shown mode of a Bevy window mode.
+    pub fn of(mode: WindowMode) -> ShownAs {
+        match mode {
+            WindowMode::Windowed => ShownAs::Windowed,
+            WindowMode::BorderlessFullscreen(_) => ShownAs::Borderless,
+            WindowMode::Fullscreen(..) => ShownAs::Exclusive,
+        }
+    }
+}
+
+/// A display as winit reads it: its top-left corner on the desktop and its size, both in
+/// physical pixels, and its scale factor (Windows' "Scale" setting, 1.5 at 150 %)
+/// [documented: winit 0.30 `MonitorHandle::position`, `size`, `scale_factor`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Display {
+    pub at: IVec2,
+    pub size: UVec2,
+    pub scale: f64,
+}
+
+/// The old window as the new run covers it (`--handoff-window`, #8040): its mode and the
+/// area it covers on the desktop in physical pixels, whatever the display's scale. A
+/// window's outer rectangle (frame included); in full screen its display's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OldWindow {
+    pub mode: ShownAs,
+    pub at: IVec2,
+    pub size: UVec2,
+}
+
+impl OldWindow {
+    /// `--handoff-window`'s value: `<mode>,<x>,<y>,<w>x<h>`.
+    pub fn text(&self) -> String {
+        format!("{},{},{},{}x{}", self.mode.word(), self.at.x, self.at.y, self.size.x, self.size.y)
+    }
+
+    /// From `--handoff-window`'s value ([`OldWindow::text`]); none for an empty area.
+    pub fn parse(s: &str) -> Option<OldWindow> {
+        let mut parts = s.splitn(4, ',');
+        let mode = ShownAs::from_word(parts.next()?.trim())?;
+        let at = IVec2::new(parts.next()?.trim().parse().ok()?, parts.next()?.trim().parse().ok()?);
+        let (w, h) = parts.next()?.trim().split_once(['x', 'X'])?;
+        let size = UVec2::new(w.trim().parse().ok()?, h.trim().parse().ok()?);
+        (size.x > 0 && size.y > 0).then_some(OldWindow { mode, at, size })
+    }
+
+    /// For the log: "1920x1080 at 0,0, borderless full screen".
+    pub fn describe(&self) -> String {
+        format!("{}x{} at {},{}, {}", self.size.x, self.size.y, self.at.x, self.at.y, self.mode.describe())
+    }
+}
+
+/// The area the old window covers ([`OldWindow`]), from what the old run knows of it:
+/// its Bevy mode, its outer rectangle (`None` where the system does not say, as on
+/// Wayland), its drawing area, and its display. All in physical pixels, never divided by
+/// the display's scale: a borderless window on a 1920x1080 display at 150 % covers
+/// 1920x1080, not 1280x720 (#8040). In full screen the display's rectangle; without a
+/// display, the window's own (its drawing area where no outer rectangle is known, as
+/// borderless has no frame). A window without a known place: none.
+pub fn old_window(mode: WindowMode, outer: Option<(IVec2, UVec2)>, inner: UVec2, display: Option<Display>) -> Option<OldWindow> {
+    let shown = ShownAs::of(mode);
+    let (at, size) = match (shown, display, outer) {
+        (ShownAs::Borderless | ShownAs::Exclusive, Some(d), _) => (d.at, d.size),
+        (ShownAs::Borderless | ShownAs::Exclusive, None, Some((at, _))) => (at, inner),
+        (ShownAs::Windowed, _, Some((at, size))) => (at, size),
+        (_, _, None) => return None,
+    };
+    (size.x > 0 && size.y > 0).then_some(OldWindow { mode: shown, at, size })
+}
+
+/// Pixels a new window's place may be off the old one's and still count as the same
+/// [engineering choice: a rounding of the frame's size at a scaled display].
+const PLACE_SLACK: i32 = 2;
+
+/// Whether the new run's window is shown as the old one was ([`OldWindow`]), so the cover
+/// leaves the same picture in the same place (#8040): in full screen (borderless; exclusive
+/// waits for the handoff to end, #3393) on the old window's display; in a window at its
+/// place and size (a maximized one is maximized when shown, so only its mode counts).
+/// `outer`: the new window's outer rectangle, `display_at`: its display's top-left; a
+/// place the system does not say counts as the same (nothing to wait for).
+pub fn placed_like(old: &OldWindow, maximize: bool, mode: WindowMode, outer: Option<(IVec2, UVec2)>, display_at: Option<IVec2>) -> bool {
+    let near = |a: IVec2, b: IVec2| (a - b).abs().max_element() <= PLACE_SLACK;
+    match (old.mode, ShownAs::of(mode)) {
+        (ShownAs::Windowed, ShownAs::Windowed) => {
+            maximize || outer.is_none_or(|(at, size)| near(at, old.at) && near(size.as_ivec2(), old.size.as_ivec2()))
+        }
+        (ShownAs::Borderless | ShownAs::Exclusive, ShownAs::Borderless | ShownAs::Exclusive) => display_at.is_none_or(|d| d == old.at),
+        _ => false,
+    }
+}
+
+/// Real seconds the new run's window waits, once its screen is up, to be placed as the old
+/// one was ([`placed_like`]) before it is shown anyway [engineering choice: the settings'
+/// mode and display are applied within a frame or two of the start].
+pub const PLACE_WAIT_SECS: f64 = 2.0;
+
+/// Whether a hidden new run's window, its screen up, is shown now: `Some(true)` it is placed
+/// as the old one was, `Some(false)` not after [`PLACE_WAIT_SECS`] (shown anyway), `None`
+/// it waits; `since` is when it started waiting.
+fn place_wait(placed: bool, since: &mut Option<Instant>, now: Instant) -> Option<bool> {
+    if placed {
+        return Some(true);
+    }
+    let t = *since.get_or_insert(now);
+    (now.duration_since(t).as_secs_f64() >= PLACE_WAIT_SECS).then_some(false)
 }
 
 /// `--window-at X,Y`.
@@ -196,12 +375,16 @@ struct Successor {
 #[cfg(not(target_os = "android"))]
 impl Drop for Successor {
     fn drop(&mut self) {
-        if !self.handed_over && matches!(self.child.try_wait(), Ok(None)) {
-            let _ = self.child.kill();
+        // After handover only end_now can release the markers safely. An abnormal
+        // exit before then leaves them behind until the successor times out.
+        if !self.handed_over {
+            if matches!(self.child.try_wait(), Ok(None)) {
+                let _ = self.child.kill();
+            }
+            let _ = std::fs::remove_file(&self.file);
+            let _ = std::fs::remove_file(gpu_file(&self.file));
+            let _ = std::fs::remove_file(started_marker(&self.file));
         }
-        let _ = std::fs::remove_file(&self.file);
-        let _ = std::fs::remove_file(gpu_file(&self.file));
-        let _ = std::fs::remove_file(started_marker(&self.file));
     }
 }
 
@@ -244,8 +427,10 @@ enum Leaving {
     Covered(Option<LoadRequest>, u32),
     #[cfg(not(target_os = "android"))]
     Waiting(Successor),
-    /// The new run is up: this one ends after this frame's `Last` ([`EndNow`]).
-    HandedOver,
+    /// The new run is up: this one ends after this frame's `Last` ([`EndNow`]), removing
+    /// the ready file right before exiting so the new run does not take exclusive full
+    /// screen or restore its save while shutdown (telemetry, DLSS) is still running (#3393).
+    HandedOver(Option<PathBuf>),
 }
 
 /// What this run is doing, and why the load it was started for was refused
@@ -256,10 +441,11 @@ pub struct Handoff(Leaving, Option<String>);
 impl Handoff {
     /// The screen is covered for a load or the main menu, and a new run takes over, or is
     /// about to start: what this run holds for others (the co-op host's port, `crate::coop`)
-    /// goes now. False again when the new run failed and this one stays.
+    /// and exclusive full screen (`crate::window_mode`, #3393) go now. False again when the
+    /// new run failed and this one stays.
     pub fn leaving(&self) -> bool {
         match &self.0 {
-            Leaving::Covered(..) | Leaving::HandedOver => true,
+            Leaving::Covered(..) | Leaving::HandedOver(..) => true,
             #[cfg(not(target_os = "android"))]
             Leaving::Waiting(_) => true,
             _ => false,
@@ -380,9 +566,30 @@ fn destination_of(r: &LoadRequest, here: nvf_play::Location) -> Option<fnv_world
 fn placement(window: &Window, entity: Entity) -> Placement {
     let size = UVec2::new(window.resolution.physical_width(), window.resolution.physical_height());
     WINIT_WINDOWS.with_borrow(|windows| match windows.get_window(entity) {
-        Some(w) => Placement { at: w.outer_position().ok().map(|p| IVec2::new(p.x, p.y)), size, maximized: w.is_maximized() },
-        None => Placement { at: None, size, maximized: false },
+        Some(w) => {
+            let (outer, screen) = winit_place(w);
+            let p = Placement::of(window.mode, outer, size, w.is_maximized(), screen);
+            if let Some(old) = p.old {
+                info!("load: the old window: {}{}", old.describe(), screen.map_or(String::new(), |d| format!(", its display's scale {:.0} %", d.scale * 100.0)));
+            }
+            p
+        }
+        None => Placement { at: None, size, maximized: false, old: None },
     })
+}
+
+/// A winit window's outer rectangle and display, in physical pixels (each `None` where the
+/// system does not say).
+fn winit_place(w: &winit::window::Window) -> (Option<(IVec2, UVec2)>, Option<Display>) {
+    let outer = w.outer_position().ok().map(|p| {
+        let s = w.outer_size();
+        (IVec2::new(p.x, p.y), UVec2::new(s.width, s.height))
+    });
+    let display = w.current_monitor().map(|m| {
+        let (p, s) = (m.position(), m.size());
+        Display { at: IVec2::new(p.x, p.y), size: UVec2::new(s.width, s.height), scale: m.scale_factor() }
+    });
+    (outer, display)
 }
 
 /// A message box saying why a load did not happen, on its own thread so the game goes on
@@ -444,7 +651,7 @@ pub fn leave(
     }
     match std::mem::take(h) {
         Leaving::No => {}
-        Leaving::HandedOver => *h = Leaving::HandedOver,
+        Leaving::HandedOver(file) => *h = Leaving::HandedOver(file),
         Leaving::Asked(r) if writes.busy() => *h = Leaving::Asked(r),
         // A co-op guest going to the main menu saves its own game first (`crate::coop`;
         // only a guest in a host's world holds).
@@ -453,14 +660,16 @@ pub fn leave(
             cover.write(CoverRequest { to: r.as_ref().and_then(|r| destination_of(r, *location)) });
             *h = Leaving::Covered(r, 0);
         }
-        Leaving::Covered(r, n) if n < COVER_FRAMES => *h = Leaving::Covered(r, n + 1),
+        Leaving::Covered(r, n) if !cover_wait_done(n, window.single().is_ok_and(|(_, w)| matches!(w.mode, WindowMode::Fullscreen(..)))) => {
+            *h = Leaving::Covered(r, n + 1);
+        }
         // A co-op follower (`--pilot-follow`, a test run) has nothing to play once its
         // lobby ends: the run ends instead of starting a new one at the main menu, which
         // stood there until its time ran out (the co-op pilot sweep, 2026-12-01 [observed]).
         #[cfg(not(target_os = "android"))]
         Leaving::Covered(None, _) if crate::command_line().iter().any(|a| a == "--pilot-follow") => {
             info!("load: a co-op follower going to the main menu: the run ends");
-            *h = Leaving::HandedOver;
+            *h = Leaving::HandedOver(None);
             exit.write(AppExit::Success);
         }
         // A timed run (`--run-seconds`) whose time is up ends instead of starting a new run
@@ -469,10 +678,13 @@ pub fn leave(
         #[cfg(not(target_os = "android"))]
         Leaving::Covered(r, _) if run_budget(&crate::command_line(), run_time.as_deref().map_or(0.0, |t| t.0), r.is_none()) == Budget::Over => {
             info!("load: the run's time (--run-seconds) is up: the run ends instead of handing over to a new run");
-            *h = Leaving::HandedOver;
+            *h = Leaving::HandedOver(None);
             exit.write(AppExit::Success);
         }
         Leaving::Covered(r, _) => {
+            if window.single().is_ok_and(|(_, w)| matches!(w.mode, WindowMode::Fullscreen(..))) {
+                warn!("load: exclusive full screen did not step down before handoff; starting the new run anyway");
+            }
             let file = ready_file();
             let _ = std::fs::remove_file(&file);
             let _ = std::fs::remove_file(started_marker(&file));
@@ -486,7 +698,7 @@ pub fn leave(
                 args.truncate(args.len() - 2);
                 args.extend(handoff.1.iter().map(|why| format!("--load-refused={why}")));
                 match crate::android::restart(&args) {
-                    Ok(()) => { *h = Leaving::HandedOver; }
+                    Ok(()) => { *h = Leaving::HandedOver(None); }
                     Err(error) => { warn!("load: {error}; staying"); uncover.write(Uncover); }
                 }
             }
@@ -530,16 +742,18 @@ pub fn leave(
             // is what ran a 4 GB card out of GPU memory.
             if gpu_file(&s.file).exists() && matches!(s.child.try_wait(), Ok(None)) {
                 info!("load: the new run is about to open its GPU device after {:.2} s; ending this one", s.started.elapsed().as_secs_f64());
+                let file = s.file.clone();
                 s.handed_over = true;
                 exit.write(AppExit::Success);
-                *h = Leaving::HandedOver;
+                *h = Leaving::HandedOver(Some(file));
                 return;
             }
             if s.file.exists() {
                 info!("load: the new run is up after {:.2} s; ending this one", s.started.elapsed().as_secs_f64());
+                let file = s.file.clone();
                 s.handed_over = true;
                 exit.write(AppExit::Success);
-                *h = Leaving::HandedOver;
+                *h = Leaving::HandedOver(Some(file));
                 return;
             }
             let ended = match s.child.try_wait() {
@@ -548,9 +762,10 @@ pub fn leave(
                     if let Some(why) = give_up(waited, started_marker(&s.file).exists()) {
                         // The new run plays on with its own window: one game is left (#1903).
                         warn!("load: the new run (process {}) is running but {why} after {waited:.0} s; ending this one so one game runs", s.child.id());
+                        let file = s.file.clone();
                         s.handed_over = true;
                         exit.write(AppExit::Success);
-                        *h = Leaving::HandedOver;
+                        *h = Leaving::HandedOver(Some(file));
                         return;
                     }
                     *h = Leaving::Waiting(s);
@@ -594,15 +809,31 @@ pub fn add_end_now(app: &mut App) {
 /// at `0xa0` in `libnvidia-glcore` and leaves this run's window and audio up, #1825, #3065);
 /// the process ends here, the system freeing its memory at once.
 fn end_now(world: &mut World) {
-    if matches!(world.resource::<Handoff>().0, Leaving::HandedOver) {
+    let handed_over = match &mut world.resource_mut::<Handoff>().0 {
+        Leaving::HandedOver(file) => Some(file.take()),
+        _ => None,
+    };
+    if let Some(file) = handed_over {
         crate::frame_telemetry::finish_for_exit(world);
         // Before Streamline's shutdown, as in `main`: no Vulkan call alongside it.
         crate::gpu_poll::stop();
         crate::dlss::end_now(world, "the run hands over to a new one");
-        // Android's private restart activity owns termination and relaunch ordering.
+        // Remove the ready file right before exiting so the new run does not take
+        // exclusive full screen or restore its save while this run is still shutting down
+        // (#3393).
+        if let Some(file) = file {
+            let _ = std::fs::remove_file(gpu_file(&file));
+            let _ = std::fs::remove_file(&file);
+            let _ = std::fs::remove_file(started_marker(&file));
+        }
         // The log lines still queued (log_queue.rs): the writer threads end with the process.
         crate::crash::flush_logs();
+        // Not `std::process::exit`: that runs the driver's teardown, which faults on NVIDIA
+        // and leaves this run's window up with its audio stream (#3065, #1825).
         #[cfg(not(target_os = "android"))]
+        crate::crash::exit_now(AppExit::Success);
+        // Android's private restart activity owns termination and relaunch ordering.
+        #[cfg(target_os = "android")]
         std::process::exit(0);
     }
 }
@@ -646,12 +877,29 @@ pub struct Hidden {
     told_at: Option<Instant>,
     /// The save may be put back: the old run has ended ([`ACK_WAIT_SECS`]).
     released: bool,
+    /// The old window's mode and place (`--handoff-window`): the window is shown once it
+    /// is placed the same way ([`placed_like`]), and since when it waits for that.
+    old: Option<OldWindow>,
+    place_since: Option<Instant>,
 }
 
 impl Hidden {
     pub fn new(file: PathBuf, maximize: bool) -> Self {
         let exit_after = std::env::var(EXIT_AID).is_ok_and(|v| v == "1");
-        Hidden { file, maximize, started: Instant::now(), ready: None, shown: None, exit_after, told: false, told_at: None, released: false }
+        Hidden { file, maximize, started: Instant::now(), ready: None, shown: None, exit_after, told: false, told_at: None, released: false, old: None, place_since: None }
+    }
+
+    /// The old window's mode and place (`--handoff-window`), for this one to take before
+    /// it shows (#8040).
+    pub fn with_old(mut self, old: Option<OldWindow>) -> Self {
+        self.old = old;
+        self
+    }
+
+    /// Whether the old run has finished handing over (or the ack wait expired), so the
+    /// new run owns the display alone (#3393).
+    pub fn is_released(&self) -> bool {
+        self.released
     }
 }
 
@@ -752,9 +1000,35 @@ fn open_process(pid: u32) -> Result<usize, bool> {
 
 #[cfg(not(windows))]
 fn open_process(pid: u32) -> Result<usize, bool> {
-    // Nothing can be waited on here, but a process that is not there is known to have ended
-    // (Linux lists processes under /proc); any other system knows nothing of it.
-    Err(cfg!(target_os = "linux") && !Path::new("/proc").join(pid.to_string()).exists())
+    // Nothing can be waited on here, but a process that is not there is known to have ended;
+    // any other system knows nothing of it.
+    Err(process_gone(pid))
+}
+
+/// Whether process `pid` is known not to exist. Linux lists processes under /proc.
+#[cfg(target_os = "linux")]
+fn process_gone(pid: u32) -> bool {
+    !Path::new("/proc").join(pid.to_string()).exists()
+}
+
+/// Whether process `pid` is known not to exist: `kill(pid, 0)` delivers no signal and fails
+/// with `ESRCH` when there is no such process [documented: POSIX kill(2), macOS kill(2)];
+/// `EPERM` (another user's process) means it exists. A number above `pid_t`'s range names
+/// no process; 0 is never sent (it names this process group) (#7433).
+#[cfg(target_os = "macos")]
+fn process_gone(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return true };
+    if pid <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists; nothing is delivered.
+    let r = unsafe { libc::kill(pid, 0) };
+    r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn process_gone(_pid: u32) -> bool {
+    false
 }
 
 /// Whether the process behind `handle` has ended.
@@ -803,13 +1077,14 @@ static BEFORE_GPU: std::sync::Mutex<Option<(bool, String)>> = std::sync::Mutex::
 /// card the old run, still holding 3 GB, lost its device while the new run opened its
 /// own and its main menu]. The old run's window goes when it ends, under the cover put up
 /// here first ([`cover`]); the new one shows once its loading screen (or main menu) is
-/// drawn, and the cover goes after ([`lower_cover`]).
-pub fn before_gpu(file: &Path) {
+/// drawn, and the cover goes after ([`lower_cover`]). `old`: the old window's mode and
+/// place as the old run gave it (`--handoff-window`), which the cover takes (#8040).
+pub fn before_gpu(file: &Path, old: Option<OldWindow>) {
     let note = match old_pid(file) {
         None => (true, "the old run had already ended; this run's GPU device opens".to_string()),
         Some(pid) => match open_process(pid) {
-            // No such process: it ended before this run got here (Windows only; elsewhere
-            // nothing can be waited on).
+            // No such process: it ended before this run got here (Windows only flags it;
+            // elsewhere nothing can be waited on).
             Err(true) => {
                 if cfg!(windows) {
                     OLD_RUN_ENDED.store(true, Ordering::Relaxed);
@@ -818,7 +1093,7 @@ pub fn before_gpu(file: &Path) {
             }
             opened => {
                 // The old window's picture goes up first, so its going is never seen (`cover`).
-                let covered = cover::up_over(pid);
+                let covered = cover::up_over(pid, old);
                 let started = Instant::now();
                 let handle = opened.ok();
                 let mut still_going = handle.is_some();
@@ -1025,7 +1300,8 @@ pub fn reveal(
     streamer: Res<crate::world::Streamer>,
     phys: Option<Res<nvf_play::phys::PhysState>>,
     restoring: Restoring,
-    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut windows: Query<(Entity, &mut Window), With<PrimaryWindow>>,
+    _main_thread: NonSendMarker,
 ) {
     let Some(mut h) = hidden else { return };
     // The save waits for the old run to end (module notes, step 2).
@@ -1038,15 +1314,39 @@ pub fn reveal(
             info!("handoff: {} after {:.2} s; the save goes back now", if gone { "the old run has ended" } else { "no word from the old run" }, t.elapsed().as_secs_f64());
         }
     }
-    let Ok(mut window) = windows.single_mut() else { return };
+    let Ok((entity, mut window)) = windows.single_mut() else { return };
     match h.shown {
         None => {
             if !loading.unseen {
                 loading.unseen = true;
             }
             let up = loading.active() || main_menu.is_some_and(|m| m.open);
-            let Some(late) = settle(&mut h, up, Instant::now()) else { return };
+            let now = Instant::now();
+            let Some(late) = settle(&mut h, up, now) else { return };
+            // Shown only once it is as the old window was, so the cover goes to the same
+            // picture in the same place (#8040): the settings' mode and display are applied
+            // while it is hidden (`crate::window_mode`). Only where there is a cover
+            // (Windows, `cover`); split screen places its windows itself (`crate::split`).
+            let wait_for_place = cfg!(windows) && !crate::split::is_p1() && std::env::var_os(crate::split::P2_ENV).is_none();
+            let old = h.old.filter(|_| wait_for_place);
+            let (outer, screen) = WINIT_WINDOWS.with_borrow(|ws| ws.get_window(entity).map(|w| winit_place(w)).unwrap_or((None, None)));
+            let placed = old.is_none_or(|old| placed_like(&old, h.maximize, window.mode, outer, screen.map(|d| d.at)));
+            let mut since = h.place_since;
+            let on_place = if late { Some(placed) } else { place_wait(placed, &mut since, now) };
+            h.place_since = since;
+            let Some(on_place) = on_place else { return };
             info!("handoff: window shown after {:.2} s{}", h.started.elapsed().as_secs_f64(), if late { ", before its screen was up" } else { "" });
+            match old {
+                None => {}
+                Some(old) if on_place => info!("handoff: the window is as the old one was ({})", old.describe()),
+                Some(old) => warn!(
+                    "handoff: the window is not as the old one was ({}){}: {} on the display at {}",
+                    old.describe(),
+                    if late { "" } else { " after waiting for it" },
+                    outer.map_or(ShownAs::of(window.mode).describe().to_string(), |(at, size)| format!("{}x{} at {},{}, {}", size.x, size.y, at.x, at.y, ShownAs::of(window.mode).describe())),
+                    screen.map_or("?".to_string(), |d| format!("{},{}", d.at.x, d.at.y)),
+                ),
+            }
             window.visible = true;
             if h.maximize {
                 window.set_maximized(true);
@@ -1122,7 +1422,7 @@ mod tests {
     fn the_new_run_waits_for_no_old_run_when_there_is_none() {
         // No such process: nothing to wait for, logged as ended.
         let f = std::env::temp_dir().join(format!("nvforever-handoff-{}-1.ready", u32::MAX - 1));
-        before_gpu(&f);
+        before_gpu(&f, None);
         let note = BEFORE_GPU.lock().unwrap().take();
         assert!(matches!(&note, Some((true, n)) if n.contains("already ended")), "{note:?}");
         assert!(!gpu_file(&f).exists());
@@ -1130,6 +1430,13 @@ mod tests {
         assert_eq!(old_run_ended(), cfg!(windows));
         assert!(OldRun::open(&f).is_none());
         OLD_RUN_ENDED.store(false, Ordering::Relaxed);
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_running_process_is_not_taken_for_ended() {
+        assert_eq!(open_process(std::process::id()), Err(false));
+        assert_eq!(open_process(u32::MAX - 1), Err(cfg!(any(target_os = "linux", target_os = "macos"))));
     }
 
     #[test]
@@ -1185,13 +1492,123 @@ mod tests {
     fn the_new_run_opens_where_the_old_window_is() {
         let keep = vec!["--play".to_string(), "--msaa".into(), "8".into()];
         let r = LoadRequest { path: PathBuf::from(r"C:\saves\quicksave.nvfsave") };
-        let p = Placement { at: Some(IVec2::new(-1910, 40)), size: UVec2::new(1600, 900), maximized: true };
+        let p = Placement { at: Some(IVec2::new(-1910, 40)), size: UVec2::new(1600, 900), maximized: true, old: None };
         let args = new_run_args(&keep, Some(&r), Some(p), Path::new("ready"));
         assert_eq!(args, ["--play", "--msaa", "8", "--load", r"C:\saves\quicksave.nvfsave", "--size", "1600x900", "--window-at=-1910,40", "--window-maximized", "--handoff", "ready"]);
         let args = new_run_args(&keep, None, None, Path::new("ready"));
         assert_eq!(args, ["--play", "--msaa", "8", "--menu", "--handoff", "ready"]);
         assert_eq!(parse_at("-1910,40"), Some(IVec2::new(-1910, 40)));
         assert_eq!(parse_at("12"), None);
+    }
+
+    const BORDERLESS: WindowMode = WindowMode::BorderlessFullscreen(bevy::window::MonitorSelection::Primary);
+
+    fn display(x: i32, y: i32, w: u32, h: u32, scale: f64) -> Option<Display> {
+        Some(Display { at: IVec2::new(x, y), size: UVec2::new(w, h), scale })
+    }
+
+    fn rect(x: i32, y: i32, w: u32, h: u32) -> Option<(IVec2, UVec2)> {
+        Some((IVec2::new(x, y), UVec2::new(w, h)))
+    }
+
+    /// #8040: a window on a display at 150 %: the cover is its outer rectangle, the new run's
+    /// window its drawing area at the same corner, in physical pixels.
+    #[test]
+    fn a_window_is_covered_at_its_outer_rectangle_whatever_the_scale() {
+        let p = Placement::of(WindowMode::Windowed, rect(-1910, 40, 1616, 939), UVec2::new(1600, 900), false, display(-1920, 0, 1920, 1080, 1.5));
+        let old = OldWindow { mode: ShownAs::Windowed, at: IVec2::new(-1910, 40), size: UVec2::new(1616, 939) };
+        assert_eq!(p, Placement { at: Some(IVec2::new(-1910, 40)), size: UVec2::new(1600, 900), maximized: false, old: Some(old) });
+        assert_eq!(p.args(), ["--size", "1600x900", "--window-at=-1910,40", "--handoff-window=windowed,-1910,40,1616x939"]);
+        // A maximized window stays so: the new one is maximized as it shows.
+        assert!(Placement::of(WindowMode::Windowed, rect(-8, -8, 1936, 1056), UVec2::new(1920, 1017), true, display(0, 0, 1920, 1080, 1.0)).maximized);
+        // No outer rectangle (Wayland): no place to cover.
+        assert_eq!(old_window(WindowMode::Windowed, None, UVec2::new(1600, 900), display(0, 0, 1920, 1080, 1.0)), None);
+    }
+
+    /// #8040: borderless full screen at 1920x1080 on a display at 150 % is covered at
+    /// 1920x1080, not 1280x720 (the size divided by the scale, as the report's log had it).
+    #[test]
+    fn borderless_full_screen_is_covered_at_its_displays_physical_size() {
+        let p = Placement::of(BORDERLESS, rect(0, 0, 1920, 1080), UVec2::new(1920, 1080), false, display(0, 0, 1920, 1080, 1.5));
+        let old = p.old.unwrap();
+        assert_eq!(old, OldWindow { mode: ShownAs::Borderless, at: IVec2::ZERO, size: UVec2::new(1920, 1080) });
+        assert_ne!(old.size, UVec2::new(1280, 720));
+        assert_eq!(p.args(), ["--size", "1920x1080", "--window-at=0,0", "--handoff-window=borderless,0,0,1920x1080"]);
+        // On a second display left of the main one, at 125 %, whatever winit says of the
+        // window's own rectangle: the display's.
+        let p = Placement::of(BORDERLESS, None, UVec2::new(2560, 1440), false, display(-2560, -200, 2560, 1440, 1.25));
+        assert_eq!(p.old, Some(OldWindow { mode: ShownAs::Borderless, at: IVec2::new(-2560, -200), size: UVec2::new(2560, 1440) }));
+        assert_eq!((p.at, p.size), (Some(IVec2::new(-2560, -200)), UVec2::new(2560, 1440)));
+        // No display known: the window's own corner and drawing area (no frame).
+        assert_eq!(old_window(BORDERLESS, rect(0, 0, 1920, 1080), UVec2::new(1920, 1080), None).map(|o| (o.at, o.size)), rect(0, 0, 1920, 1080));
+    }
+
+    /// Exclusive full screen that had not stepped down (#3393): the display at its video
+    /// mode, as winit reads the display then; the new window opens on that display.
+    #[test]
+    fn exclusive_full_screen_is_covered_at_the_displays_video_mode() {
+        let mode = WindowMode::Fullscreen(bevy::window::MonitorSelection::Primary, bevy::window::VideoModeSelection::Current);
+        let p = Placement::of(mode, rect(1920, 0, 1280, 720), UVec2::new(1280, 720), true, display(1920, 0, 1280, 720, 1.0));
+        assert_eq!(p.old, Some(OldWindow { mode: ShownAs::Exclusive, at: IVec2::new(1920, 0), size: UVec2::new(1280, 720) }));
+        assert!(!p.maximized);
+        assert_eq!(p.args(), ["--size", "1280x720", "--window-at=1920,0", "--handoff-window=exclusive,1920,0,1280x720"]);
+    }
+
+    #[test]
+    fn the_old_windows_argument_reads_back() {
+        for old in [
+            OldWindow { mode: ShownAs::Windowed, at: IVec2::new(-1910, 40), size: UVec2::new(1616, 939) },
+            OldWindow { mode: ShownAs::Borderless, at: IVec2::ZERO, size: UVec2::new(1920, 1080) },
+            OldWindow { mode: ShownAs::Exclusive, at: IVec2::new(1920, -300), size: UVec2::new(1280, 720) },
+        ] {
+            assert_eq!(OldWindow::parse(&old.text()), Some(old));
+        }
+        assert_eq!(OldWindow::parse("borderless,0,0,0x1080"), None);
+        assert_eq!(OldWindow::parse("fullscreen,0,0,1920x1080"), None);
+        assert_eq!(OldWindow::parse("borderless,0,1920x1080"), None);
+        assert_eq!(OldWindow::parse("borderless, 0, 0, 1920X1080").map(|o| o.size), Some(UVec2::new(1920, 1080)));
+        assert_eq!(OldWindow { mode: ShownAs::Borderless, at: IVec2::ZERO, size: UVec2::new(1920, 1080) }.describe(), "1920x1080 at 0,0, borderless full screen");
+    }
+
+    /// The new run's window shows once it is as the old one was (#8040).
+    #[test]
+    fn the_new_window_shows_once_placed_as_the_old_one() {
+        let borderless = OldWindow { mode: ShownAs::Borderless, at: IVec2::new(-2560, 0), size: UVec2::new(2560, 1440) };
+        // Still a window (the settings not applied yet), or full screen on another display: not yet.
+        assert!(!placed_like(&borderless, false, WindowMode::Windowed, rect(-2560, 0, 2576, 1479), Some(IVec2::new(-2560, 0))));
+        assert!(!placed_like(&borderless, false, BORDERLESS, rect(0, 0, 1920, 1080), Some(IVec2::ZERO)));
+        assert!(placed_like(&borderless, false, BORDERLESS, rect(-2560, 0, 2560, 1440), Some(IVec2::new(-2560, 0))));
+        // Exclusive waits for the handoff to end as borderless on the display (#3393).
+        let exclusive = OldWindow { mode: ShownAs::Exclusive, ..borderless };
+        assert!(placed_like(&exclusive, false, BORDERLESS, None, Some(IVec2::new(-2560, 0))));
+        // A display the system does not name: nothing to wait for.
+        assert!(placed_like(&borderless, false, BORDERLESS, None, None));
+        let windowed = OldWindow { mode: ShownAs::Windowed, at: IVec2::new(100, 50), size: UVec2::new(1616, 939) };
+        assert!(placed_like(&windowed, false, WindowMode::Windowed, rect(101, 50, 1616, 938), None));
+        assert!(!placed_like(&windowed, false, WindowMode::Windowed, rect(100, 50, 1296, 759), None));
+        assert!(!placed_like(&windowed, false, BORDERLESS, rect(0, 0, 1920, 1080), None));
+        assert!(placed_like(&windowed, true, WindowMode::Windowed, rect(0, 0, 800, 600), None));
+        // The wait: shown at once when placed, else at most PLACE_WAIT_SECS later.
+        let t0 = Instant::now();
+        let mut since = None;
+        assert_eq!(place_wait(false, &mut since, t0), None);
+        assert_eq!(place_wait(false, &mut since, t0 + Duration::from_secs_f64(PLACE_WAIT_SECS - 0.1)), None);
+        assert_eq!(place_wait(true, &mut since, t0 + Duration::from_secs_f64(0.5)), Some(true));
+        assert_eq!(place_wait(false, &mut since, t0 + Duration::from_secs_f64(PLACE_WAIT_SECS)), Some(false));
+    }
+
+    /// #8040: the cover takes the area the old run gave over one read here at 150 % in a
+    /// process that was not DPI aware, and says both in its log line.
+    #[test]
+    fn the_cover_takes_the_old_runs_area_over_a_scaled_read() {
+        let given = OldWindow { mode: ShownAs::Borderless, at: IVec2::ZERO, size: UVec2::new(1920, 1080) };
+        let (at, why) = cover::area(Some(given), rect(0, 0, 1280, 720)).unwrap();
+        assert_eq!(Some(at), rect(0, 0, 1920, 1080));
+        assert_eq!(why, "1920x1080 at 0,0, borderless full screen, as the old run gave it; its window read here as 1280x720 at 0,0");
+        assert_eq!(cover::area(Some(given), rect(0, 0, 1920, 1080)).unwrap().1, "1920x1080 at 0,0, borderless full screen, as the old run gave it");
+        // No area given: the one read; no old window showing: no cover.
+        assert_eq!(cover::area(None, rect(10, 20, 800, 600)), Some(((IVec2::new(10, 20), UVec2::new(800, 600)), "800x600 at 10,20, as its window read here".to_string())));
+        assert_eq!(cover::area(Some(given), None), None);
     }
 
     #[test]
@@ -1228,5 +1645,43 @@ mod tests {
         assert_eq!(give_up(SHOW_AFTER_SECS, true), None);
         assert!(give_up(SHOW_AFTER_SECS + GIVE_UP_MARGIN_SECS, true).is_some());
         assert_eq!(started_marker(Path::new("/tmp/nvforever-handoff-1-2.ready")), PathBuf::from("/tmp/nvforever-handoff-1-2.ready.started"));
+    }
+
+    #[test]
+    fn handoff_waits_for_exclusive_full_screen_to_step_down_within_cap() {
+        // Non-exclusive: spawns after COVER_FRAMES.
+        assert!(!cover_wait_done(COVER_FRAMES - 1, false));
+        assert!(cover_wait_done(COVER_FRAMES, false));
+        // Exclusive full screen: waits past COVER_FRAMES until stepped down or cap reached (#3393).
+        assert!(!cover_wait_done(COVER_FRAMES, true));
+        assert!(!cover_wait_done(LEAVE_FULLSCREEN_MAX_FRAMES - 1, true));
+        assert!(cover_wait_done(LEAVE_FULLSCREEN_MAX_FRAMES, true));
+    }
+
+    #[test]
+    fn leaving_and_released_reflect_handoff_state() {
+        let mut h = Handoff::default();
+        assert!(!h.leaving());
+        assert!(!h.loading());
+        // Asked waits for saves/co-op holds before covering the screen, so leaving() stays false.
+        h.0 = Leaving::Asked(None);
+        assert!(!h.leaving());
+        assert!(!h.loading());
+        h.0 = Leaving::Asked(Some(LoadRequest { path: PathBuf::from("save.nvfsave") }));
+        assert!(!h.leaving());
+        assert!(h.loading());
+        h.0 = Leaving::Covered(None, 0);
+        assert!(h.leaving());
+        assert!(!h.loading());
+        h.0 = Leaving::Covered(Some(LoadRequest { path: PathBuf::from("save.nvfsave") }), 0);
+        assert!(h.leaving());
+        assert!(h.loading());
+        h.0 = Leaving::HandedOver(None);
+        assert!(h.leaving());
+
+        let mut hidden = Hidden::new(PathBuf::new(), false);
+        assert!(!hidden.is_released());
+        hidden.released = true;
+        assert!(hidden.is_released());
     }
 }

@@ -1,9 +1,24 @@
 // Grass (grass.rs): vertex shader for the main pass and the prepass (depth), so both see
 // the same motion, and the main pass's fragment shader.
 //
-// A grass mesh holds every plant of one type in a quarter of a cell. UV_1 holds, per
-// vertex, the sway weight (the model's vertex alpha: 0 at the foot, more towards the
-// tips) and the height above the plant's foot (game units).
+// Two vertex entries, one for each way grass.rs draws (its module notes), ending in the same
+// code (`grass_vertex`):
+//
+// - Merged (no GRASS_INSTANCED): a mesh holds every plant of one type in a quarter of a
+//   cell, each plant's copy of the model placed, coloured and given its normal on the CPU.
+//   UV_1 holds, per vertex, the sway weight (the model's vertex alpha: 0 at the foot, more
+//   towards the tips) and the height above the plant's foot (game units); the colour's alpha
+//   the way to the plant's foot (`foot_of`).
+// - Instanced (GRASS_INSTANCED): a chunk of up to 256 plants of one shape is drawn with a
+//   shared index mesh whose one attribute names the plant within the chunk (high 16 bits)
+//   and the model vertex (low 16 bits). The chunk's mesh tag is where its plants' records
+//   start in `grass_plants`; the model's vertices are in `grass_proto`. The entry places the
+//   model vertex as grass.rs `plant_transform` does (scaled, turned about the vertical,
+//   leaned onto the slope where the type fits to it, moved to the plant's spot) and makes
+//   what the merged meshes carried: the same UV_1, the colour times the plant's shade, the
+//   ground's normal or (GRASS_TUFT_NORMALS, Physical lighting) the tuft's
+//   (`grass_canopy_normal`, grass.rs's), and the plant's foot. A record whose scales are both
+//   0 holds no plant: its vertices go outside the clip volume.
 //
 // Wind: a vertex moves along the wind by its sway weight × the wind's magnitude, in waves
 // that travel across the ground, so neighbouring plants move nearly together and distant
@@ -37,8 +52,12 @@ import bevy_pbr::{
     render::view_transformations::position_world_to_clip,
 };
 import bevy_render::globals::Globals;
-@if(PREPASS_PIPELINE) import bevy_pbr::prepass::io::{Vertex, VertexOutput};
-@if(!PREPASS_PIPELINE) import bevy_pbr::render::forward_io::{Vertex, VertexOutput, FragmentOutput};
+// The instanced entry has its own vertex input (`GrassVertex`): Bevy's `Vertex` declares a
+// position at location 0, which its bucket meshes do not have.
+@if(PREPASS_PIPELINE && !GRASS_INSTANCED) import bevy_pbr::prepass::io::Vertex;
+@if(PREPASS_PIPELINE) import bevy_pbr::prepass::io::VertexOutput;
+@if(!PREPASS_PIPELINE && !GRASS_INSTANCED) import bevy_pbr::render::forward_io::Vertex;
+@if(!PREPASS_PIPELINE) import bevy_pbr::render::forward_io::{VertexOutput, FragmentOutput};
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_view_bindings::globals;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::pbr_fragment::pbr_input_from_standard_material;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::pbr_functions::{nvf_apply_pbr_lighting, main_pass_post_lighting_processing};
@@ -66,17 +85,43 @@ struct GrassParams {
     // weight 1 moves (game units).
     wind: vec4<f32>,
     // x: wave angular speed (rad/s); y: distance at which the grass starts to go; z:
-    // distance over which it goes; w: unused.
+    // distance over which it goes; w: the shape's tuft height before the plant's scale.
     motion: vec4<f32>,
     // x: factor on the ambient light; y: factor on every other light (the sun).
     light: vec4<f32>,
     previous_wind: vec4<f32>,
     previous_motion: vec4<f32>,
     change_frame: vec4<u32>,
+    // x: the shape's reach across from its foot before the plant's scale (at least 4), for
+    // the instanced tuft normals; yzw unused.
+    shape: vec4<f32>,
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> grass: GrassParams;
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var burn_map: texture_2d<f32>;
+
+// A record of the instanced path (grass.rs `Record`). A model vertex (`grass_proto`, grass.rs
+// `proto_records`): a = (position xyz, sway weight), b = (uv, 0, 0), c = (linear colour rgb,
+// 0). A plant (`grass_plants`, grass.rs `plant_record`): a = (spot in cell space xyz, shade
+// factor), b = (the ground's unit normal xyz, scale across), c = (cos yaw, sin yaw, scale up,
+// 1 where it leans with the slope).
+@if(GRASS_INSTANCED)
+struct GrassRecord {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+}
+
+@if(GRASS_INSTANCED) @group(constants::MATERIAL_BIND_GROUP) @binding(102) var<storage, read> grass_proto: array<GrassRecord>;
+@if(GRASS_INSTANCED) @group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> grass_plants: array<GrassRecord>;
+
+// The instanced path's vertex input: the bucket mesh's one attribute (grass.rs
+// `ATTRIBUTE_GRASS_VERTEX`).
+@if(GRASS_INSTANCED)
+struct GrassVertex {
+    @builtin(instance_index) instance_index: u32,
+    @location(0) packed: u32,
+}
 
 // The burn map's patch size (game units) and size (patches); nvf_play grass_fire PATCH, MAP.
 const BURN_PATCH: f32 = 64.0;
@@ -126,32 +171,41 @@ fn deform(base: vec3<f32>, uv_b: vec2<f32>, wind: vec4<f32>, motion: vec4<f32>, 
     return world;
 }
 
-@vertex
-fn vertex(vertex: Vertex) -> VertexOutput {
+// What both vertex entries share, from the vertex in the mesh's own space (the cell's game
+// space, `position`) and what the mesh gives it: its normal (mesh space; read only where
+// the merged meshes' normal was), uv, uv_b (sway weight, height above the foot), colour, and
+// its plant's foot (Bevy world space), at which the whole plant reads the burn map, so it
+// chars and sinks as one.
+fn grass_vertex(
+    instance_index: u32,
+    position: vec3<f32>,
+    normal: vec3<f32>,
+    uv: vec2<f32>,
+    uv_b: vec2<f32>,
+    color: vec3<f32>,
+    foot: vec3<f32>,
+) -> VertexOutput {
     var out: VertexOutput;
-    let world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
-    var world = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0)).xyz;
+    let world_from_local = mesh_functions::get_world_from_local(instance_index);
+    var world = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(position, 1.0)).xyz;
 
-    // At the plant's foot, so the whole plant chars and sinks as one.
-    var foot = world;
-    @if(VERTEX_COLORS) foot = foot_of(world, vertex.color.a);
     let burn = burn_at(foot);
     @if(PREPASS_PIPELINE && VIEW_PROJECTION_ORTHOGRAPHIC) let distance_sink = false;
     @if(!PREPASS_PIPELINE || !VIEW_PROJECTION_ORTHOGRAPHIC) let distance_sink = true;
-    @if(VERTEX_UVS_B) world = deform(world, vertex.uv_b, grass.wind, grass.motion, globals.time, view.world_position.xyz, burn, distance_sink);
-    @if(VERTEX_UVS_B) out.uv_b = vertex.uv_b;
+    @if(VERTEX_UVS_B) world = deform(world, uv_b, grass.wind, grass.motion, globals.time, view.world_position.xyz, burn, distance_sink);
+    @if(VERTEX_UVS_B) out.uv_b = uv_b;
 
     out.world_position = vec4<f32>(world, 1.0);
     out.position = position_world_to_clip(world);
-    @if(VERTEX_UVS_A) out.uv = vertex.uv;
+    @if(VERTEX_UVS_A) out.uv = uv;
 
     @if(PREPASS_PIPELINE && UNCLIPPED_DEPTH_ORTHO_EMULATION) out.unclipped_depth = out.position.z;
     @if(PREPASS_PIPELINE && UNCLIPPED_DEPTH_ORTHO_EMULATION) out.position.z = min(out.position.z, 1.0);
-    @if(PREPASS_PIPELINE && NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) out.world_normal = mesh_functions::mesh_normal_local_to_world(vertex.normal, vertex.instance_index);
+    @if(PREPASS_PIPELINE && NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) out.world_normal = mesh_functions::mesh_normal_local_to_world(normal, instance_index);
     @if(PREPASS_PIPELINE && NORMAL_PREPASS_OR_DEFERRED_PREPASS && !VERTEX_NORMALS) out.world_normal = view.world_from_view[2].xyz;
     @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS) {
-        let previous_model = mesh_functions::get_previous_world_from_local(vertex.instance_index);
-        var previous_world = mesh_functions::mesh_position_local_to_world(previous_model, vec4(vertex.position, 1.0)).xyz;
+        let previous_model = mesh_functions::get_previous_world_from_local(instance_index);
+        var previous_world = mesh_functions::mesh_position_local_to_world(previous_model, vec4(position, 1.0)).xyz;
         @if(VERTEX_UVS_B) {
             // The view transform is rigid: its transposed rotation and translation
             // recover the previous camera position without a matrix inverse.
@@ -163,23 +217,23 @@ fn vertex(vertex: Vertex) -> VertexOutput {
             let motion = select(grass.motion, grass.previous_motion, changed);
             let previous_time_unwrapped = globals.time - globals.delta_time;
             let previous_time = select(previous_time_unwrapped, previous_time_unwrapped + 3600.0, previous_time_unwrapped < 0.0);
-            previous_world = deform(previous_world, vertex.uv_b, wind, motion, previous_time, camera, burn, distance_sink);
+            previous_world = deform(previous_world, uv_b, wind, motion, previous_time, camera, burn, distance_sink);
         }
         out.previous_world_position = vec4(previous_world, 1.0);
     }
     @if(!PREPASS_PIPELINE && VERTEX_NORMALS) {
-        var wn = mesh_functions::mesh_normal_local_to_world(vertex.normal, vertex.instance_index);
+        var wn = mesh_functions::mesh_normal_local_to_world(normal, instance_index);
         // Canopy shading (Physical lighting): the tuft's normal leans with the wind's push.
         @if(!PREPASS_PIPELINE && NVF_CANOPY && VERTEX_UVS_B) {
-            let bend = saturate(vertex.uv_b.x * grass.wind.w / 60.0) * 0.25;
+            let bend = saturate(uv_b.x * grass.wind.w / 60.0) * 0.25;
             wn = normalize(wn + grass.wind.xyz * bend);
         }
         out.world_normal = wn;
     }
 
-    // Opaque: the alpha held the way to the foot.
+    // Opaque: the merged meshes' alpha held the way to the foot.
     @if(VERTEX_COLORS) {
-        var vc = vertex.color.rgb * mix(1.0, CHARRED, saturate(burn * 2.0));
+        var vc = color * mix(1.0, CHARRED, saturate(burn * 2.0));
         // Canopy shading: each plant's brightness and hue varied a little by its foot
         // [design, tuned by eye on #3828's branch].
         @if(!PREPASS_PIPELINE && NVF_CANOPY) {
@@ -191,10 +245,92 @@ fn vertex(vertex: Vertex) -> VertexOutput {
         }
         out.color = vec4<f32>(vc, 1.0);
     }
-    @if(VERTEX_OUTPUT_INSTANCE_INDEX) out.instance_index = vertex.instance_index;
+    @if(VERTEX_OUTPUT_INSTANCE_INDEX) out.instance_index = instance_index;
     @if(VISIBILITY_RANGE_DITHER) out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(
-        vertex.instance_index, world_from_local[3]);
+        instance_index, world_from_local[3]);
     return out;
+}
+
+// The merged meshes: the mesh's attributes as they are.
+@if(!GRASS_INSTANCED) @vertex
+fn vertex(vertex: Vertex) -> VertexOutput {
+    let world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
+    var foot = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0)).xyz;
+    @if(VERTEX_COLORS) foot = foot_of(foot, vertex.color.a);
+    var normal = vec3<f32>(0.0, 0.0, 1.0);
+    @if(PREPASS_PIPELINE && NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS) normal = vertex.normal;
+    @if(!PREPASS_PIPELINE && VERTEX_NORMALS) normal = vertex.normal;
+    var uv = vec2<f32>(0.0, 0.0);
+    @if(VERTEX_UVS_A) uv = vertex.uv;
+    var uv_b = vec2<f32>(0.0, 0.0);
+    @if(VERTEX_UVS_B) uv_b = vertex.uv_b;
+    var color = vec3<f32>(1.0, 1.0, 1.0);
+    @if(VERTEX_COLORS) color = vertex.color.rgb;
+    return grass_vertex(vertex.instance_index, vertex.position, normal, uv, uv_b, color, foot);
+}
+
+// The rotation that takes +Z onto the unit `n`, applied to `v`: glam's
+// `Quat::from_rotation_arc(Vec3::Z, n)` (grass.rs `plant_transform`), as Rodrigues' formula
+// with the axis Z × n left unnormalised. Ground facing straight down (never placed) turns
+// half about y.
+@if(GRASS_INSTANCED)
+fn lean_onto(n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    let c = n.z;
+    if c < -0.9999 {
+        return vec3<f32>(-v.x, v.y, -v.z);
+    }
+    let a = vec3<f32>(-n.y, n.x, 0.0);
+    return v * c + cross(a, v) + a * (dot(a, v) / (1.0 + c));
+}
+
+// grass.rs `grass_canopy_normal`: a tuft's normal, from the ground's at its dense root out
+// to radial at the blade tips (cell space; `ground` unit).
+@if(GRASS_INSTANCED && GRASS_TUFT_NORMALS)
+fn grass_canopy_normal(w: vec3<f32>, foot: vec3<f32>, ground: vec3<f32>, max_h: f32, max_r: f32) -> vec3<f32> {
+    let offset = w - foot;
+    let height = max(dot(offset, ground), 0.0);
+    let horiz = offset - ground * dot(offset, ground);
+    let tip = clamp(height / max(max_h, 1.0), 0.0, 1.0);
+    let rad = clamp(length(horiz) / max(max_r, 1.0), 0.0, 1.0);
+    let horiz_scale = 0.55 + 0.65 * max(tip, rad * 0.7);
+    let up_scale = max(0.85 - 0.30 * tip, 0.40) * max(max_r, 6.0);
+    let n = horiz * horiz_scale + ground * up_scale;
+    let l = length(n);
+    return select(ground, n / l, l > 1e-6);
+}
+
+// The instanced plants: the plant's record and the model vertex make what the merged
+// meshes held (grass.rs `merged_mesh`).
+@if(GRASS_INSTANCED) @vertex
+fn vertex(vertex: GrassVertex) -> VertexOutput {
+    let plant = grass_plants[mesh_functions::get_tag(vertex.instance_index) + (vertex.packed >> 16u)];
+    let model = grass_proto[vertex.packed & 0xffffu];
+    let scale_xy = plant.b.w;
+    let scale_z = plant.c.z;
+    if scale_xy == 0.0 && scale_z == 0.0 {
+        // No plant in this record: outside the clip volume, so its triangles are dropped.
+        var out: VertexOutput;
+        out.position = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    // Model space → cell space: scaled, turned about the vertical, leaned onto the slope,
+    // moved to the plant's spot.
+    let scaled = vec3<f32>(model.a.xy * scale_xy, model.a.z * scale_z);
+    let yaw = plant.c.xy;
+    var turned = vec3<f32>(yaw.x * scaled.x - yaw.y * scaled.y, yaw.y * scaled.x + yaw.x * scaled.y, scaled.z);
+    let ground = plant.b.xyz;
+    if plant.c.w > 0.5 {
+        turned = lean_onto(ground, turned);
+    }
+    let at = plant.a.xyz;
+    let position = at + turned;
+    var normal = ground;
+    @if(GRASS_TUFT_NORMALS) normal = grass_canopy_normal(position, at, ground, max(grass.motion.w * scale_z, 6.0), max(grass.shape.x * scale_xy, 4.0));
+    let uv_b = vec2<f32>(model.a.w, max(turned.z, 0.0));
+    let color = model.c.rgb * plant.a.w;
+    let world_from_local = mesh_functions::get_world_from_local(vertex.instance_index);
+    let foot = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(at, 1.0)).xyz;
+    return grass_vertex(vertex.instance_index, position, normal, model.b.xy, uv_b, color, foot);
 }
 
 @if(!PREPASS_PIPELINE) @fragment
@@ -236,7 +372,7 @@ fn fragment(
     @if(!NVF_PHYSICAL_PBR) let grass_weights = pow(max(grass.light.xy, vec2(0.0)), vec2(1.0 / 2.2));
     var lit = nvf_apply_pbr_lighting(pbr_input, grass_weights).rgb;
     // Backlit desert scrub translucency fallback under Physical lighting when SSS is off
-    // (when SSS is on, GrassSway::specialize enables NVF_FOLIAGE_SSS for full multi-light
+    // (when SSS is on, grass.rs `specialize_grass` enables NVF_FOLIAGE_SSS for full multi-light
     // foliage transmission inside nvf_apply_pbr_lighting). Its sun is shaded as the light
     // loop shades the surface's own: the cascade shadow C (read past the blade, toward the
     // light), the contact shadows S (the occlusion pass's, Bevy's), then V = K * min(C, T)

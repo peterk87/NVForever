@@ -50,6 +50,10 @@ pieces with the character-creation menus (chargen.md).
   chems and other enhancers, and the points added; points that would pass 100 are kept
   aside and add nothing. Left/right held repeats on a row. The rows and arrows click
   `UIMenuPrevNext`.
+- [hypothesis, #8353; observer check 8353-levelup-boosted-skill] NVForever shows a row at
+  its current value (items and chems included) but lets its "+" and its points go by the
+  skill's permanent value: a skill at 90 with a +10 item shows 100 and still takes 10
+  points into its permanent value (a player's report says the original allows this).
 - Perk list: x −15, y 60, 470 × 676; a row's name at 45, 20 wrapping at 360 and a small
   square (25, at 15, 17.5) when taken; rows click `UIMenuPrevNext`.
 - The chosen row's picture: 400 square at 520, 0. A 64-square "badge" picture at 475,
@@ -146,7 +150,7 @@ pieces with the character-creation menus (chargen.md).
   skill sheet (spend, take back, 100, reset, Done), the perk sheet
   (`fnv_game::levelup`); the menu model (pages, scrolling), the test aid, the sounds
   (`nvf-play`).
-- Smoke test `levelup-menu` (tools/smoke/scenarios.toml): the test aid
+- Smoke test `levelup-menu` (tools/smoke/scenarios/): the test aid
   `NVF_PLAY_TEST_LEVELUP` levels to 2 and plays both pages (refusals, a faint perk
   refused, a perk taken, given back, Back, Done with Intense Training), then
   `NVF_PLAY_TEST_CHARGEN` plays the attributes page (Done refused, a point given, taken

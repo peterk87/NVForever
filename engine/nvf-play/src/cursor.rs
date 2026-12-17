@@ -28,7 +28,7 @@ pub struct CursorPlugin;
 
 impl Plugin for CursorPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (set_pointer.run_if(not(resource_exists::<PointerSet>)), apply_traits));
+        app.add_systems(Update, (set_pointer.run_if(not(resource_exists::<PointerSet>)), apply_traits.after(crate::PlaySet::Scripts)));
     }
 }
 

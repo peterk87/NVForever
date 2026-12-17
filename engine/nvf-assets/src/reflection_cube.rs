@@ -13,9 +13,9 @@
 //!   nif_material.wesl holds metallic at 0 in a view without a cube, so such views shade as
 //!   with the row off. The world camera's cube and its content are nvforever
 //!   reflection_sky.rs; the PBR reflection field (pbr_field/reflect.rs) fills its own camera's.
-//! - The gate's state ([`gate_state`]): nvforever lights.rs patches bevy_pbr's
-//!   `pbr_functions` so the view's environment map light reaches opted-in fragments only
-//!   (nvforever `lights/reflection_gate.rs`). Until it is installed no cube is attached; if it
+//! - The gate's state ([`gate_state`]): nvforever lights.rs turns on the gate in bevy_pbr's
+//!   vendored `pbr_functions` (`NVF_LIGHTS_DISPLAY`, #6219) so the view's environment map
+//!   light reaches opted-in fragments only. Until it is installed no cube is attached; if it
 //!   fails, none ever is, since an ungated `pbr_functions` would give the cube to every lit
 //!   shader.
 //! - [`ReflectionCube`]: a component holding the cube pair (a specular cube, RGBA16F 32x32
@@ -62,9 +62,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
-/// The shader def by which a fragment takes the view's environment map light (nvforever
-/// `lights/reflection_gate.rs` writes it into `pbr_functions`; a test there checks the two
-/// agree).
+/// The shader def by which a fragment takes the view's environment map light (bevy_pbr's
+/// vendored `pbr_functions.wesl` gates on it under `NVF_LIGHTS_DISPLAY`; a test in nvforever
+/// lights.rs checks the two agree).
 pub const REFLECT_DEF: &str = "NVF_PBR_REFLECT";
 
 /// The run's state of reflections on authored materials ([`set_enabled`]).

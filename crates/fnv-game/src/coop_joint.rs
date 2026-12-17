@@ -117,6 +117,79 @@ impl SessionPresence {
     }
 }
 
+/// Where a guest was in the host's world: a worldspace (`interior` false) or an interior cell
+/// (`cell` is its FormID), the feet and the compass heading in radians.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SavedPlace {
+    pub interior: bool,
+    /// Saved as a `"0x%08X"` string so the save remapper moves it with the load order.
+    #[serde(with = "hex_form")]
+    pub cell: u32,
+    pub feet: [f32; 3],
+    pub yaw: f32,
+}
+
+/// `u32` FormID <-> `"0x%08X"` text, the shape the save remapper rewrites.
+mod hex_form {
+    pub fn serialize<S: serde::Serializer>(v: &u32, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(&format_args!("0x{v:08X}"))
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+        let t = <String as serde::Deserialize>::deserialize(d)?;
+        let hex = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(&t);
+        u32::from_str_radix(hex, 16).map_err(serde::de::Error::custom)
+    }
+}
+
+impl SavedPlace {
+    /// Largest coordinate a place may hold (game units; the map is well inside it) [design].
+    pub const LIMIT: f32 = 1.0e6;
+
+    /// Whether the numbers are sane: finite and inside [`SavedPlace::LIMIT`] [design].
+    pub fn sane(&self) -> bool {
+        self.cell != 0 && self.feet.iter().all(|v| v.is_finite() && v.abs() <= Self::LIMIT) && self.yaw.is_finite()
+    }
+}
+
+/// Where each character that played in this host's world last was, kept in the host's save
+/// (shared progression on): a character that joins a session started from this save spawns
+/// there instead of beside the host [design: coop-shared-progress.md §5]. Absent in a solo
+/// save, in a save of a host that never had such a guest, and in older saves.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedPlaces {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub places: BTreeMap<CharacterId, SavedPlace>,
+}
+
+impl SavedPlaces {
+    /// Characters kept at most (a lobby holds far fewer); past it the lowest-numbered goes [design].
+    pub const MAX: usize = 64;
+
+    pub fn is_empty(&self) -> bool {
+        self.places.is_empty()
+    }
+
+    /// Keep `place` for `who`. Refused (false): character 0, or a place that is not
+    /// [`SavedPlace::sane`].
+    pub fn remember(&mut self, who: CharacterId, place: SavedPlace) -> bool {
+        if who == 0 || !place.sane() {
+            return false;
+        }
+        if !self.places.contains_key(&who) && self.places.len() >= Self::MAX {
+            let first = self.places.keys().next().copied();
+            if let Some(f) = first {
+                self.places.remove(&f);
+            }
+        }
+        self.places.insert(who, place);
+        true
+    }
+
+    pub fn get(&self, who: CharacterId) -> Option<SavedPlace> {
+        self.places.get(&who).copied()
+    }
+}
+
 /// The claimed stages of a ledger in the order they were claimed: `order` names the quest
 /// of each claim in turn, and what it does not cover (a ledger from before it) follows,
 /// quest by quest (module notes) [design].
@@ -166,8 +239,8 @@ pub struct ClaimLedger {
     /// axis (0 the one `crate::functions::crime_infamy` moves); replayed with the stages.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reputation: BTreeMap<FormId, [f64; 2]>,
-    /// Map markers this character found in another player's world while sharing quest
-    /// progress : found in its own save at its next load, without the notice.
+    /// Map markers this character found in another player's world: its own save's found
+    /// set gets them when it is written (`nvf-play` `save::guest_engine`), without the notice.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub markers: BTreeSet<FormId>,
 }

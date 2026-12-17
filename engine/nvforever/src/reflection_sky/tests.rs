@@ -395,9 +395,11 @@ fn the_summary_line() {
     s.slowest_gather_ms = 0.12;
     s.slowest_apply_ms = 0.03;
     s.discarded = 1;
+    s.probe_fills = 9;
+    s.probes_most = 8;
     assert_eq!(
         s.line(),
-        "4 fills (3 outdoors, 1 indoors), 40 checks skipped as unchanged; 1 room fills (1 marker, 0 rays, 0 default), 0 ground-lamp fills, slowest room or lamp fill 0.50 ms; refills: 0 mode, 2 cell, 0 room, 0 box, 0 moved, 0 lamps, 0 light, 0 profile; main thread slowest gather 0.12 ms, slowest apply 0.03 ms; 1 fills for a replaced camera or cube discarded"
+        "4 fills (3 outdoors, 1 indoors), 40 checks skipped as unchanged; 1 room fills (1 marker, 0 rays, 0 default), 0 ground-lamp fills, slowest room or lamp fill 0.50 ms; refills: 0 mode, 2 cell, 0 room, 0 box, 0 moved, 0 lamps, 0 light, 0 profile; main thread slowest gather 0.12 ms, slowest apply 0.03 ms; 1 fills for a replaced camera or cube discarded; room probes: 9 fills, at most 8 at once"
     );
 }
 
@@ -939,4 +941,377 @@ fn refills_of_the_same_place_fade_and_a_new_place_does_not() {
         assert!(!fades(r), "{r:?}");
     }
     assert!(FADE_SECONDS > CHECK_INTERVAL as f32, "walking keeps a fade going rather than stepping");
+}
+
+/// Two rooms joined at y = 0 (game space), as Hidden Valley's corridor (000E3498, north)
+/// and McNamara's command room (000E3499, south, larger) meet at the portal 000E34B0 (#6108).
+fn corridor_and_command_room() -> Vec<crate::rooms::RoomBox> {
+    vec![
+        crate::rooms::RoomBox { id: 0x000E_3498, center: Vec3::new(0.0, 400.0, 0.0), rot: Mat3::IDENTITY, half: Vec3::new(400.0, 400.0, 260.0) },
+        crate::rooms::RoomBox { id: 0x000E_3499, center: Vec3::new(0.0, -780.0, 150.0), rot: Mat3::IDENTITY, half: Vec3::new(780.0, 780.0, 410.0) },
+    ]
+}
+
+fn bevy_box(r: &crate::rooms::RoomBox) -> RoomBox {
+    box_from_game(r.center, r.rot, r.half)
+}
+
+/// A point given in game space, in Bevy space.
+fn bevy_at(game: Vec3) -> Vec3 {
+    crate::world::game_to_bevy().transform_point(game)
+}
+
+fn command_room_light() -> InteriorLight {
+    InteriorLight { cell: Some(0x000D_7505), ambient: Vec3::new(0.1, 0.12, 0.14), fog: Vec3::new(0.05, 0.06, 0.07), sun: Vec3::ZERO, sun_dir: Vec3::Y, fog_range: None }
+}
+
+#[test]
+fn room_probes_keep_both_rooms_whichever_the_eye_is_in() {
+    let rooms = corridor_and_command_room();
+    for eye in [Vec3::new(0.0, 200.0, 0.0), Vec3::new(0.0, 5.0, 0.0), Vec3::new(0.0, -5.0, 0.0), Vec3::new(0.0, -400.0, 0.0)] {
+        let picked = room_probes::probe_rooms(&rooms, eye);
+        assert_eq!(picked.len(), 2, "both rooms from {eye}");
+        let first = if eye.y > 0.0 { 0 } else { 1 };
+        assert_eq!(picked[0], first, "the room holding the eye comes first from {eye}");
+    }
+    // Far rooms are left out, and never more than Bevy's probes per view.
+    let mut many: Vec<crate::rooms::RoomBox> = (0..12).map(|i| crate::rooms::RoomBox { id: i, center: Vec3::new(i as f32 * 500.0, 0.0, 0.0), rot: Mat3::IDENTITY, half: Vec3::splat(400.0) }).collect();
+    many.push(crate::rooms::RoomBox { id: 99, center: Vec3::new(0.0, 2.0 * LAMP_DISTANCE, 0.0), rot: Mat3::IDENTITY, half: Vec3::splat(10.0) });
+    let picked = room_probes::probe_rooms(&many, Vec3::ZERO);
+    assert_eq!(picked, (0..room_probes::MAX_ROOM_PROBES).collect::<Vec<_>>());
+}
+
+#[test]
+fn a_room_probe_is_the_same_from_either_side_of_the_portal() {
+    let rooms = corridor_and_command_room();
+    let command = bevy_box(&rooms[1]);
+    let corridor_lamp = (1, warm_lamp(bevy_at(Vec3::new(0.0, 300.0, -100.0)), 384.0));
+    let room_lamp = (2, Lamp { colour: Vec3::new(0.0, 0.6, 0.8), ..warm_lamp(bevy_at(Vec3::new(0.0, -780.0, 300.0)), 900.0) });
+    let lamps = [corridor_lamp, room_lamp];
+    let eye = |y: f32| bevy_at(Vec3::new(0.0, y, 0.0));
+    let (outside, _) = room_probes::probe_inputs(&command_room_light(), rooms[1].id, command, eye(5.0), &lamps);
+    let (inside, _) = room_probes::probe_inputs(&command_room_light(), rooms[1].id, command, eye(-5.0), &lamps);
+    assert_eq!(inside.change(&outside), None, "one step through the portal does not change the command room's cube");
+    // From deep in the corridor the command room's probe is still the command room's box,
+    // seen from its nearest point, not the corridor around the eye.
+    let (far, reach) = room_probes::probe_inputs(&command_room_light(), rooms[1].id, command, eye(350.0), &lamps);
+    let Inputs::Indoors { room: Some(r), .. } = &far else { panic!("a marker's room: {far:?}") };
+    assert_eq!(r.source, BoxSource::Marker(0x000E_3499));
+    assert_eq!(r.room, command);
+    assert!(command.contains(r.eye, 1e-3), "the eye moved into the box: {}", r.eye);
+    assert!(r.eye.distance(eye(0.0)) < 1e-3, "at the portal: {}", r.eye);
+    assert_eq!(reach, 2, "both lamps reach the command room");
+    assert_eq!(far.change(&inside), None, "the same cube as from inside at the portal");
+    // The camera's own cube from the corridor is the corridor's: what the probe corrects.
+    let camera = room_inputs(eye(350.0), BoxSource::Marker(rooms[0].id), bevy_box(&rooms[0]), &lamps, Vec3::ZERO, Vec3::Y, None).expect("a marker's room");
+    assert_ne!(camera.room, command);
+}
+
+#[test]
+fn clamp_into_keeps_inside_points_and_moves_outside_ones_onto_the_box() {
+    let b = RoomBox::from_min_max(Vec3::new(-1.0, -2.0, -3.0), Vec3::new(1.0, 2.0, 3.0));
+    assert_eq!(room_probes::clamp_into(&b, Vec3::new(0.5, -1.0, 2.0)), Vec3::new(0.5, -1.0, 2.0));
+    assert_eq!(room_probes::clamp_into(&b, Vec3::new(5.0, -1.0, -9.0)), Vec3::new(1.0, -1.0, -3.0));
+    let t = room_probes::probe_transform(&b);
+    assert_eq!(t.scale, Vec3::new(2.0, 4.0, 6.0), "the probe's unit cube scaled to the box");
+    assert!(t.translation.length() < 1e-6);
+}
+
+/// The corridor and the command room as an interior's room markers (#6108).
+fn hidden_valley_rooms() -> crate::rooms::Rooms {
+    let mut rooms = crate::rooms::Rooms::default();
+    rooms.cell = Some(0x000D_7505);
+    rooms.rooms = corridor_and_command_room();
+    rooms
+}
+
+/// Main's probe list (#6108): the nearest rooms, whichever the eye is in.
+fn every_near_room(rooms: &crate::rooms::Rooms, eye: Vec3) -> Vec<(u32, RoomBox)> {
+    room_probes::probe_rooms(&rooms.rooms, crate::world::bevy_to_game(eye)).into_iter().map(|i| (rooms.rooms[i].id, bevy_box(&rooms.rooms[i]))).collect()
+}
+
+/// Under Scene (the scene cube installed) the room the bound capture is anchored to gets no
+/// probe, so that capture is seen there; every other near room keeps its own box, the eye's
+/// too. Stepping from the corridor into the command room, the command room keeps its probe
+/// while the corridor's capture is shown; once the command room's is shown, the corridor gets
+/// its probe back and the command room has none.
+#[test]
+fn under_scene_the_shown_captures_room_has_no_probe_and_the_others_keep_theirs() {
+    let rooms = hidden_valley_rooms();
+    let (corridor, command) = (rooms.rooms[0].id, rooms.rooms[1].id);
+    for (shown, other) in [(corridor, command), (command, corridor)] {
+        for y in [200.0, 5.0, -5.0, -400.0] {
+            let eye = bevy_at(Vec3::new(0.0, y, 0.0));
+            let (wanted, served) = wanted_probes(&rooms, eye, true, Some(shown));
+            assert_eq!(served, Some(shown), "the shown capture's room is left to it, eye at y {y}");
+            let ids: Vec<u32> = wanted.iter().map(|(id, _)| *id).collect();
+            assert_eq!(ids, vec![other], "the other room has its probe, the eye in it or not, y {y}");
+            let room = rooms.rooms.iter().find(|r| r.id == other).unwrap();
+            assert_eq!(wanted[0].1, bevy_box(room), "with its own box");
+        }
+    }
+    // The eye in the command room, the corridor's capture still shown (its capture not yet
+    // landed): the corridor is left out, the command room keeps its synthetic probe.
+    let in_command = bevy_at(Vec3::new(0.0, -400.0, 0.0));
+    assert_eq!(wanted_probes(&rooms, in_command, true, Some(corridor)), (vec![(command, bevy_box(&rooms.rooms[1]))], Some(corridor)));
+    // Its capture shown: the command room is left out, the corridor has one again.
+    assert_eq!(wanted_probes(&rooms, in_command, true, Some(command)), (vec![(corridor, bevy_box(&rooms.rooms[0]))], Some(command)));
+    // A room not of these markers (the interior left, read a frame late): nothing is left out.
+    assert_eq!(wanted_probes(&rooms, in_command, true, Some(0x0012_3456)), (every_near_room(&rooms, in_command), None));
+    // Many rooms: the shown one is left out and the list is not refilled past it (up to 7
+    // others); one beyond the nearest is named but leaves the list whole.
+    let mut many = crate::rooms::Rooms::default();
+    many.cell = Some(0x42);
+    many.rooms = (0..12).map(|i| crate::rooms::RoomBox { id: i, center: Vec3::new(i as f32 * 500.0, 0.0, 0.0), rot: Mat3::IDENTITY, half: Vec3::splat(400.0) }).collect();
+    let eye = bevy_at(Vec3::ZERO);
+    let (wanted, served) = wanted_probes(&many, eye, true, Some(0));
+    assert_eq!(served, Some(0));
+    assert_eq!(wanted.iter().map(|(id, _)| *id).collect::<Vec<_>>(), (1..room_probes::MAX_ROOM_PROBES as u32).collect::<Vec<_>>());
+    assert_eq!(wanted_probes(&many, eye, true, Some(11)), (every_near_room(&many, eye), Some(11)));
+}
+
+/// Under Scene with no capture bound (before the first, after an interior change or a
+/// fall-back to the synthetic cube) or one anchored by the rays, the eye or outdoors
+/// (scene_cube.rs publishes no room then): nobody is left out, main's list.
+#[test]
+fn under_scene_without_a_bound_marker_capture_every_near_room_keeps_its_probe() {
+    let rooms = hidden_valley_rooms();
+    for y in [200.0, 5.0, -5.0, -400.0, 900.0] {
+        let eye = bevy_at(Vec3::new(0.0, y, 0.0));
+        assert_eq!(wanted_probes(&rooms, eye, true, None), (every_near_room(&rooms, eye), None), "main's list at y {y}");
+    }
+}
+
+/// Without the scene cube (Off, Sky and room, or Scene not installed) the list is main's,
+/// whatever room is named.
+#[test]
+fn without_the_scene_cube_every_near_room_keeps_its_probe() {
+    let rooms = hidden_valley_rooms();
+    for y in [200.0, 5.0, -5.0, -400.0, 900.0] {
+        let eye = bevy_at(Vec3::new(0.0, y, 0.0));
+        for shown in [None, Some(rooms.rooms[0].id), Some(rooms.rooms[1].id)] {
+            let (wanted, served) = wanted_probes(&rooms, eye, false, shown);
+            assert_eq!(served, None);
+            assert_eq!(wanted, every_near_room(&rooms, eye), "main's list at y {y}");
+        }
+    }
+}
+
+/// Room probes carry `SlotAware` so `place_layers::follow` keeps them on the current place's
+/// slot, and initialize directly on Slot B or C when spawned there (#8334).
+#[test]
+fn room_probes_follow_the_current_slot_and_spawn_on_slots_b_and_c() {
+    use crate::place_layers::{follow, PlaceSlots, Slot, SlotAware};
+    use bevy::camera::visibility::RenderLayers;
+
+    let rooms = corridor_and_command_room();
+    let wanted = vec![(rooms[0].id, bevy_box(&rooms[0]))];
+    let light = command_room_light();
+    let profile = DomeProfile::fallback();
+
+    for slot in [Slot::A, Slot::B, Slot::C] {
+        let mut world = World::new();
+        world.insert_resource(ReflectionSky::default());
+        let mut schedule = Schedule::default();
+        let wanted = wanted.clone();
+        let light = light.clone();
+        let profile = profile.clone();
+        schedule.add_systems(move |mut commands: Commands, mut state: ResMut<ReflectionSky>, mut probes: Query<(Entity, &mut room_probes::RoomProbe)>| {
+            room_probes::update(&mut state, &mut commands, &mut probes, Some(&light), &wanted, None, Vec3::ZERO, &[], &profile, slot);
+        });
+        schedule.run(&mut world);
+
+        let mut q = world.query_filtered::<(Entity, Option<&RenderLayers>, Has<SlotAware>), With<room_probes::RoomProbe>>();
+        let (probe, layers, aware) = q.single(&world).expect("one room probe spawned");
+        assert!(aware, "RoomProbe carries SlotAware in {slot:?}");
+        let expected = (slot != Slot::A).then(|| RenderLayers::layer(slot.place()));
+        assert_eq!(layers.cloned(), expected, "initial RenderLayers on spawn in {slot:?}");
+
+        let mut follow_schedule = Schedule::default();
+        follow_schedule.add_systems(follow);
+        for next in [Slot::B, Slot::C, Slot::A] {
+            world.insert_resource(PlaceSlots { current: next, staged: None });
+            follow_schedule.run(&mut world);
+            assert_eq!(world.get::<RenderLayers>(probe), Some(&RenderLayers::layer(next.place())), "remapped to {next:?}");
+        }
+    }
+}
+
+/// Staged-place lamps (under a Slot B `PlaceRoot` while Slot A is current, under a Slot A
+/// `PlaceRoot` while Slot B is current, and across interior-to-interior Slot B <-> Slot C)
+/// are excluded from the gathered lamps (#8334).
+#[test]
+fn staged_place_lamps_are_excluded_from_gathered_lamps() {
+    use crate::place_layers::{tag, PlaceLayered, PlaceRoot, PlaceSlots, Slot};
+
+    let (mut app, _) = running_producer();
+    app.world_mut().resource_mut::<SkyState>().interior = Some(warm_interior());
+    app.insert_resource(PlaceSlots { current: Slot::A, staged: Some(Slot::B) });
+
+    let root_a = app.world_mut().spawn(PlaceRoot { slot: Slot::A }).id();
+    let root_b = app.world_mut().spawn(PlaceRoot { slot: Slot::B }).id();
+    let cell_a = app.world_mut().spawn(ChildOf(root_a)).id();
+    let cell_b = app.world_mut().spawn(ChildOf(root_b)).id();
+    let unit = crate::sky::light_unit();
+    let spawn_lamp = |world: &mut World, parent: Entity, pos: Vec3, rgb: [f32; 3]| {
+        world
+            .spawn((
+                crate::lights::SessionLight::test_stub(),
+                PointLight {
+                    color: crate::lights::display_color(rgb),
+                    intensity: crate::lights::lumens(2.0, unit),
+                    range: 400.0,
+                    ..default()
+                },
+                GlobalTransform::from_translation(pos),
+                InheritedVisibility::VISIBLE,
+                ChildOf(parent),
+            ))
+            .id()
+    };
+    let lamp_a = spawn_lamp(app.world_mut(), cell_a, Vec3::new(100.0, 50.0, 0.0), [1.0, 0.5, 0.2]);
+    let lamp_b = spawn_lamp(app.world_mut(), cell_b, Vec3::new(-100.0, 50.0, 0.0), [0.2, 0.6, 1.0]);
+
+    let lamp_ids = |app: &App| -> Vec<u64> {
+        match app.world().resource::<ReflectionSky>().last.as_ref() {
+            Some(Inputs::Indoors { room: Some(r), .. }) => r.lamps.iter().map(|l| l.id).collect(),
+            other => panic!("expected an interior room fill, got {other:?}"),
+        }
+    };
+
+    // Before `place_layers::tag` runs, `lamp_b` has no `PlaceLayered` yet and is excluded via
+    // its `PlaceRoot` ancestor.
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_a.to_bits()], "untagged staged Slot B lamp excluded while Slot A is current");
+
+    // Once `place_layers::tag` runs, `lamp_b` carries `PlaceLayered(Slot::B)`.
+    let mut tag_schedule = Schedule::default();
+    tag_schedule.add_systems(tag);
+    tag_schedule.run(app.world_mut());
+    assert_eq!(app.world().get::<PlaceLayered>(lamp_b), Some(&PlaceLayered(Slot::B)));
+    assert_eq!(app.world().get::<PlaceLayered>(lamp_a), None);
+
+    // Switch to Slot B current with Slot A staged: only `lamp_b` enters the cube.
+    app.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::A) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_b.to_bits()], "staged Slot A lamp excluded while Slot B is current");
+
+    // Switch back to Slot A current with Slot B staged: tagged `lamp_b` is excluded again.
+    app.insert_resource(PlaceSlots { current: Slot::A, staged: Some(Slot::B) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_a.to_bits()], "tagged staged Slot B lamp excluded while Slot A is current");
+
+    // Interior-to-interior: stage a Slot C place alongside Slot B and verify exclusion both ways.
+    let root_c = app.world_mut().spawn(PlaceRoot { slot: Slot::C }).id();
+    let cell_c = app.world_mut().spawn(ChildOf(root_c)).id();
+    let lamp_c = spawn_lamp(app.world_mut(), cell_c, Vec3::new(0.0, 50.0, 100.0), [0.3, 1.0, 0.4]);
+    tag_schedule.run(app.world_mut());
+    assert_eq!(app.world().get::<PlaceLayered>(lamp_c), Some(&PlaceLayered(Slot::C)));
+
+    app.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::C) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_b.to_bits()], "staged Slot C lamp excluded while Slot B is current");
+
+    app.insert_resource(PlaceSlots { current: Slot::C, staged: Some(Slot::B) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_c.to_bits()], "staged Slot B lamp excluded while Slot C is current");
+
+    app.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::C) });
+    app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp_b.to_bits()], "crossing back from Slot C to Slot B excludes Slot C lamp");
+}
+
+/// The frame a place is re-slotted (`place_layers::retag`: an interior started in on slot A
+/// moves to B when its exit door stages the exterior; `PlaceSlots::current` changes at once,
+/// `tag` runs only in PostUpdate): its lamps, marked `Retag` and not tagged yet, count by
+/// their root's new slot, and so does a lamp still tagged B after a retag back to A; the
+/// staged place's lamps and a released place's lamp (tagged, not marked) stay out (#8334).
+#[test]
+fn a_re_slotted_place_keeps_its_lamps_before_tag_runs() {
+    use crate::place_layers::{PlaceLayered, PlaceRoot, PlaceSlots, Retag, Slot};
+
+    let (mut app, _) = running_producer();
+    app.world_mut().resource_mut::<SkyState>().interior = Some(warm_interior());
+    app.insert_resource(PlaceSlots { current: Slot::A, staged: None });
+    let current = app.world_mut().spawn(PlaceRoot { slot: Slot::A }).id();
+    let staged = app.world_mut().spawn(PlaceRoot { slot: Slot::A }).id();
+    let cell = app.world_mut().spawn(ChildOf(current)).id();
+    let staged_cell = app.world_mut().spawn(ChildOf(staged)).id();
+    let unit = crate::sky::light_unit();
+    let spawn_lamp = |world: &mut World, parent: Entity, pos: Vec3, rgb: [f32; 3]| {
+        world
+            .spawn((
+                crate::lights::SessionLight::test_stub(),
+                PointLight {
+                    color: crate::lights::display_color(rgb),
+                    intensity: crate::lights::lumens(2.0, unit),
+                    range: 400.0,
+                    ..default()
+                },
+                GlobalTransform::from_translation(pos),
+                InheritedVisibility::VISIBLE,
+                ChildOf(parent),
+            ))
+            .id()
+    };
+    let lamp = spawn_lamp(app.world_mut(), cell, Vec3::new(100.0, 50.0, 0.0), [1.0, 0.5, 0.2]);
+    let lamp_ids = |app: &App| -> Vec<u64> {
+        match app.world().resource::<ReflectionSky>().last.as_ref() {
+            Some(Inputs::Indoors { room: Some(r), .. }) => r.lamps.iter().map(|l| l.id).collect(),
+            other => panic!("expected an interior room fill, got {other:?}"),
+        }
+    };
+    let recheck = |app: &mut App| {
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(1));
+        settle(app);
+    };
+    settle(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp.to_bits()], "one place in slot A");
+
+    // The retag frame: the root's new slot and the marks are in, `tag` has not run; the
+    // staged exterior's lamp is under the staged root in slot A.
+    app.world_mut().entity_mut(current).insert(PlaceRoot { slot: Slot::B });
+    app.world_mut().entity_mut(lamp).insert(Retag);
+    let outside = spawn_lamp(app.world_mut(), staged_cell, Vec3::new(-100.0, 50.0, 0.0), [0.2, 0.6, 1.0]);
+    app.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::A) });
+    recheck(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp.to_bits()], "the re-slotted place's untagged lamp stays, the staged exterior's is out");
+
+    // A retag back to A (a classic travel): a lamp still tagged B, marked, counts by its root.
+    app.world_mut().despawn(outside);
+    app.world_mut().entity_mut(lamp).insert((PlaceLayered(Slot::B), Retag));
+    app.world_mut().entity_mut(current).insert(PlaceRoot { slot: Slot::A });
+    app.insert_resource(PlaceSlots { current: Slot::A, staged: None });
+    recheck(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp.to_bits()], "a stale PlaceLayered(B) under a root back in A, marked: in");
+
+    // A released place's lamp under a staged root back in A keeps its slot until marked.
+    let released = spawn_lamp(app.world_mut(), staged_cell, Vec3::new(0.0, 50.0, 100.0), [0.3, 1.0, 0.4]);
+    app.world_mut().entity_mut(released).insert(PlaceLayered(Slot::B));
+    recheck(&mut app);
+    assert_eq!(lamp_ids(&app), vec![lamp.to_bits()], "a released place's tagged, unmarked lamp: out");
+}
+
+/// #5330: the interior reflection's fog takes the same straight line as the camera's fog
+/// (fog.rs `interior_power`), not the cell's stored power.
+#[test]
+fn interior_reflection_fog_ignores_the_stored_power() {
+    let room = fnv_world::lighting::CellLighting {
+        fog_color: [80, 64, 40],
+        fog_near: 0.0,
+        fog_far: 2000.0,
+        fog_power: 0.5,
+        directional_fade: 1.0,
+        ..Default::default()
+    };
+    let mut sky = SkyState::default();
+    sky.set_interior(Some(room));
+    let light = interior_light(&sky, None, None, false).expect("an interior");
+    assert_eq!(light.fog_range, Some([0.0, 2000.0, 1.0]));
+    assert_eq!(interior_light(&sky, None, None, true).expect("an interior").fog_range, None);
 }

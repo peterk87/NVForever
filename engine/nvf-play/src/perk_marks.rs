@@ -117,7 +117,7 @@ fn mark(
                         continue;
                     }
                     let fighting = g.awareness.get(r).and_then(|a| a.combat_target()).is_some_and(|(t, _)| t == FormId::PLAYER_REF);
-                    if fighting || g.would_attack(r, FormId::PLAYER_REF) {
+                    if fighting || g.would_attack_player_in_view(r) {
                         out.push((r, shader, "Spotter"));
                     }
                 }

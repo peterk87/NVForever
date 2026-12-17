@@ -26,9 +26,50 @@ pub(crate) const FRESNEL_EDIT: (&str, &str) = (
     let F = select(fresnel(F0, LdotH), F0, view_bindings::lights.ambient_color.a < 0.0);",
 );
 
+/// Distance from the player's flashlight, game units, from which it lights at its full
+/// brightness (about 5.7 m) [design, #5647]. Nearer, [`flashlight_near_factor`] takes it down.
+pub const FLASHLIGHT_NEAR_FULL: f32 = 400.0;
+/// What is left of the flashlight's brightness on a surface right at the light [design, #5647]:
+/// a wall a step away is still lit.
+pub const FLASHLIGHT_NEAR_FLOOR: f32 = 0.15;
+
+/// The player's flashlight's near ramp (#5647), the factor on its display-value brightness at
+/// `distance` game units from the light: [`FLASHLIGHT_NEAR_FLOOR`] at the light, rising by a
+/// smoothstep to 1 at [`FLASHLIGHT_NEAR_FULL`] and 1 beyond. The game's falloff
+/// ([`GAME_ATTENUATION`]) over the flashlight's 2800 units is flat near the light (99.5 % at
+/// 200 units), so a face at dialogue range took the full brightness 2.0 head-on, on top of
+/// the sun and ambient, and the display sum clipped skin channel by channel to flat orange
+/// and white; its highlight, taken as linear light (`nvf_light_colour`, brightness^2.2), went
+/// to white spots. CPU mirror of `nvf_flashlight_near` in [`SPECULAR_EDITS`] [design].
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn flashlight_near_factor(distance: f32) -> f32 {
+    let x = (distance.max(0.0) / FLASHLIGHT_NEAR_FULL).clamp(0.0, 1.0);
+    FLASHLIGHT_NEAR_FLOOR + (1.0 - FLASHLIGHT_NEAR_FLOOR) * (x * x * (3.0 - 2.0 * x))
+}
+
+/// The game's falloff ([`GAME_ATTENUATION`]) at `distance` from a light of `range`; CPU mirror.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn game_attenuation(distance: f32, range: f32) -> f32 {
+    (1.0 - (distance * distance) / (range * range).max(1e-6)).clamp(0.0, 1.0)
+}
+
+/// The display-value attenuation of a point or spot light on a world surface (not a
+/// first-person shape): the game's falloff, times [`flashlight_near_factor`] for the player's
+/// flashlight. CPU mirror of `nvf_point_display`'s attenuation.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn display_attenuation(distance: f32, range: f32, flashlight: bool) -> f32 {
+    game_attenuation(distance, range) * if flashlight { flashlight_near_factor(distance) } else { 1.0 }
+}
+
 /// Bevy's point and directional lights convert display-space light colour uniforms into linear
-/// light in world views.
-pub(crate) const SPECULAR_EDITS: [(&str, &str); 3] = [
+/// light in world views. The player's flashlight (`flashlight.rs`, known by its mark) takes its
+/// near ramp ([`flashlight_near_factor`]) on its display-value colour first, so its highlight
+/// falls with it as brightness^2.2; first-person shapes keep their own share instead (#3121).
+pub(crate) const SPECULAR_EDITS: [(&str, &str); 4] = [
+    (
+        "    render::mesh_view_types::{POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE, RectLight},",
+        "    render::mesh_view_types::{POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE, POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT, RectLight},",
+    ),
     (
         "fn getDistanceAttenuation(",
         "// NVForever (nvforever lights.rs SPECULAR_EDITS): a light's colour uniform as linear light;
@@ -41,12 +82,29 @@ fn nvf_light_colour(c: vec3<f32>) -> vec3<f32> {
     return pow(max(c * k, vec3(0.0)), vec3(2.2)) / k;
 }
 
+// NVForever (nvforever lights/display_shader.rs flashlight_near_factor, #5647): the player's
+// flashlight (the one light with the lightmapped-diffuse flag cleared) at 0.15 of its
+// brightness at the light, rising by a smoothstep to full at 400 units; 1 for every other
+// light, and on first-person shapes, which take their own share (#3121).
+fn nvf_flashlight_near(light_id: u32, distance_square: f32) -> f32 {
+    @if(FIRST_PERSON_DEPTH)
+    let nvf_fp = true;
+    @if(!FIRST_PERSON_DEPTH)
+    let nvf_fp = false;
+    let flashlight = (view_bindings::clustered_lights.data[light_id].flags & POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT) == 0u;
+    if nvf_fp || !flashlight {
+        return 1.0;
+    }
+    let x = saturate(sqrt(max(distance_square, 0.0)) / 400.0);
+    return 0.15 + 0.85 * (x * x * (3.0 - 2.0 * x));
+}
+
 fn getDistanceAttenuation(",
     ),
     (
         "    return color_times_NdotL * (*light).color_inverse_square_range.rgb *
         rangeAttenuation * texture_sample;",
-        "    return color_times_NdotL * nvf_light_colour((*light).color_inverse_square_range.rgb) *
+        "    return color_times_NdotL * nvf_light_colour((*light).color_inverse_square_range.rgb * nvf_flashlight_near(light_id, distance_square)) *
         rangeAttenuation * texture_sample;",
     ),
     ("color *= (*light).color.rgb * texture_sample;", "color *= nvf_light_colour((*light).color.rgb) * texture_sample;"),
@@ -58,7 +116,7 @@ const PHYSICAL_SPECULAR_EDITS: [(&str, &str); 2] = [
     (
         "fn getDistanceAttenuation(",
         "// NVForever (nvforever lights.rs PHYSICAL_SPECULAR_EDITS): the sRGB decode, kept above 1.
-// nvf_display_to_linear is the display-value sum's own (DISPLAY_HELPERS), put here by
+// nvf_display_to_linear is the display-value sum's own (pbr_functions.wesl), put here by
 // `lighting_patched`; pbr_functions' physical helpers read nvf_srgb_to_linear_hdr from here.
 NVF_DISPLAY_TO_LINEAR
 fn nvf_srgb_to_linear_hdr(c: vec3<f32>) -> vec3<f32> {
@@ -223,15 +281,6 @@ pub(crate) fn oren_nayar_patched(source: &str) -> Option<String> {
     Some(out.replace(BURLEY_CALL, OREN_NAYAR_CALL))
 }
 
-/// The display-value sum's `nvf_display_to_linear` ([`DISPLAY_HELPERS`]), one copy of the
-/// sRGB decode for both looks: Physical lighting's light colours and ambient read it from
-/// `pbr_lighting` (prepass shaders included, so without its `PREPASS_FRAGMENT` gate).
-fn display_to_linear_fn() -> Option<String> {
-    let start = DISPLAY_HELPERS.find("fn nvf_display_to_linear(")?;
-    let end = start + DISPLAY_HELPERS[start..].find("\n}\n")? + 3;
-    Some(DISPLAY_HELPERS[start..end].to_string())
-}
-
 /// Patches `bevy_pbr/render/pbr_lighting.wesl` for either physical PBR (`physical = true`)
 /// or display-value lighting (`physical = false`). Shared by `lights::tests` and
 /// `nvf-shader-tests`.
@@ -251,7 +300,7 @@ pub(crate) fn lighting_patched(source: &str, physical: bool) -> Option<String> {
         patched = patched.replace(from, to);
     }
     if physical {
-        patched = patched.replace("NVF_DISPLAY_TO_LINEAR\n", &display_to_linear_fn()?);
+        patched = patched.replace("NVF_DISPLAY_TO_LINEAR\n", DISPLAY_TO_LINEAR_FN);
         if patched.matches(ROUGHNESS_FLOOR_EDIT.0).count() != 1 {
             return None;
         }
@@ -287,325 +336,39 @@ pub const fn flashlight_specular_scale(first_person: bool, flashlight: bool) -> 
 }
 
 /// The display-value lighting sum (docs/spec-notes/world.md §8 "Light on surfaces in
-/// display values") [hypothesis, fitted to the original's frames]: the game adds its
-/// lights as display values (colour bytes / 255) — ambient + Σ sun and lights × fade ×
-/// attenuation × N·L — and multiplies the texture by the sum, where Bevy adds linear
-/// light. In a world view (marked by a negative ambient alpha, `lights::display_ambient`) the
-/// patched `apply_pbr_lighting` leaves Bevy's diffuse terms out (diffuse colour 0 for the
-/// lights and the ambient light, so only their specular parts stay), forms the sum from
-/// the same lights' colours, which hold display values there (`lights::display_color`), and
-/// adds, as light, the linear colour of the diffuse colour's display value × the sum, held
-/// to 1: both ways by the sRGB curve, the one the texture was read through and the frame is
-/// shown through, so the shown value is that product. (Until 2026-11-25 it added diffuse
-/// colour × sum^2.2. A 2.2 power and the sRGB curve part ways in the dark: a floor of display
-/// value 0.4 under an interior's ambient of 40 / 255 was shown as 8 / 255 where the product is
-/// 16 / 255, world.md §8 "Dark values of the sum".) Views without the mark
-/// (the minigame views) keep Bevy's sum. `nvf_apply_pbr_lighting` takes weights for the
-/// ambient and the direct part of the sum (grass.wesl); `apply_pbr_lighting` is it with
-/// weights 1. Each helper carries the condition Bevy puts on `apply_pbr_lighting`
-/// (`@if(!PREPASS_FRAGMENT)`), whose line the first edit takes in.
-const DISPLAY_HELPERS: &str = "// NVForever (nvforever lights.rs DISPLAY_HELPERS): the game's lighting sum in display values.
-@if(!PREPASS_FRAGMENT)
-fn nvf_display_lighting() -> bool {
-    return view_bindings::lights.ambient_color.a < 0.0;
-}
-
-// The sRGB transfer, both ways (the texture's and the frame's own curve, IEC 61966-2-1):
-// the display value of a linear colour, and back.
-@if(!PREPASS_FRAGMENT)
-fn nvf_linear_to_display(c: vec3<f32>) -> vec3<f32> {
-    let x = max(c, vec3(0.0));
-    return select(1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, x * 12.92, x <= vec3(0.0031308));
-}
-
-@if(!PREPASS_FRAGMENT)
-fn nvf_display_to_linear(c: vec3<f32>) -> vec3<f32> {
+/// display values") [hypothesis, fitted to the original's frames] and Physical lighting's
+/// light loop are hooks in the vendored `bevy_pbr/render/pbr_functions.wesl` under
+/// `NVF_LIGHTS_DISPLAY` and `NVF_LIGHTS_PHYSICAL` (lights.rs `pbr_functions_defs`; #6219).
+/// The game adds its lights as display values (colour bytes / 255) — ambient + Σ sun and
+/// lights × fade × attenuation × N·L — and multiplies the texture by the sum, where Bevy adds
+/// linear light. In a world view (marked by a negative ambient alpha,
+/// `lights::display_ambient`) the hooked `apply_pbr_lighting` leaves Bevy's diffuse terms out
+/// (diffuse colour 0 for the lights and the ambient light, so only their specular parts stay),
+/// forms the sum from the same lights' colours, which hold display values there
+/// (`lights::display_color`), and adds, as light, the linear colour of the diffuse colour's
+/// display value × the sum, held to 1: both ways by the sRGB curve, the one the texture was
+/// read through and the frame is shown through, so the shown value is that product. (Until
+/// 2026-11-25 it added diffuse colour × sum^2.2. A 2.2 power and the sRGB curve part ways in
+/// the dark: a floor of display value 0.4 under an interior's ambient of 40 / 255 was shown as
+/// 8 / 255 where the product is 16 / 255, world.md §8 "Dark values of the sum".) Views without
+/// the mark (the minigame views) keep Bevy's sum. `nvf_apply_pbr_lighting` takes weights for
+/// the ambient and the direct part of the sum (grass.wesl); `apply_pbr_lighting` is it with
+/// weights 1.
+///
+/// The sum's `nvf_display_to_linear`, which `pbr_lighting` takes too ([`lighting_patched`]:
+/// Physical lighting's light colours and ambient read it there, prepass shaders included, so
+/// without the `PREPASS_FRAGMENT` gate it has in `pbr_functions`). A test keeps it the same
+/// as the vendored file's.
+pub(crate) const DISPLAY_TO_LINEAR_FN: &str = "fn nvf_display_to_linear(c: vec3<f32>) -> vec3<f32> {
     let x = max(c, vec3(0.0));
     return select(pow((x + 0.055) / 1.055, vec3(2.4)), x / 12.92, x <= vec3(0.04045));
 }
-
-// Whether a clustered light is the player's flashlight: the one light with Bevy's
-// lightmapped-diffuse flag cleared (nvforever flashlight.rs `made`; no lightmaps are drawn).
-@if(!PREPASS_FRAGMENT)
-fn nvf_is_flashlight(light_id: u32) -> bool {
-    return (view_bindings::clustered_lights.data[light_id].flags & mesh_view_types::POINT_LIGHT_FLAGS_AFFECTS_LIGHTMAPPED_MESH_DIFFUSE_BIT) == 0u;
-}
-
-// First-person shapes (`FIRST_PERSON_DEPTH`: arms, weapon, Pip-Boy) sit inside the
-// flashlight's inner core when aimed in; the flashlight, spot or point, with shadows or
-// without, is scaled down there so bright weapons and hands do not wash out to white
-// (#3121, #3280). The diffuse scale for a light; 1 elsewhere.
-@if(!PREPASS_FRAGMENT)
-fn nvf_first_person_diffuse(light_id: u32) -> f32 {
-    @if(!FIRST_PERSON_DEPTH)
-    let nvf_fp_scale = 1.0;
-    @if(FIRST_PERSON_DEPTH)
-    let nvf_fp_scale = select(1.0, 0.15, nvf_is_flashlight(light_id));
-    return nvf_fp_scale;
-}
-
-// A clustered point or spot light's diffuse light on a surface at P facing N, as display
-// values: colour × fade × attenuation × N.L (the uniform holds colour × fade × pi × light
-// unit, nvforever lights.rs `lumens`), the flashlight's scaled on first-person shapes
-// (`nvf_first_person_diffuse`).
-@if(!PREPASS_FRAGMENT)
-fn nvf_point_display(light_id: u32, P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
-    let light = &view_bindings::clustered_lights.data[light_id];
-    let to_light = (*light).position_radius.xyz - P;
-    let d2 = dot(to_light, to_light);
-    let attenuation = lighting::getDistanceAttenuation(d2, (*light).color_inverse_square_range.w);
-    let n_dot_l = saturate(dot(N, to_light * inverseSqrt(max(d2, 0.0001))));
-    return (*light).color_inverse_square_range.rgb * (attenuation * n_dot_l * nvf_first_person_diffuse(light_id) * view_bindings::view.exposure / 3.14159265);
-}
-
-// The same for a spot light, with Bevy's cone falloff (bevy_pbr::lighting::spot_light).
-@if(!PREPASS_FRAGMENT)
-fn nvf_spot_display(light_id: u32, P: vec3<f32>, N: vec3<f32>) -> vec3<f32> {
-    let light = &view_bindings::clustered_lights.data[light_id];
-    var spot_dir = vec3<f32>((*light).light_custom_data.x, 0.0, (*light).light_custom_data.y);
-    spot_dir.y = sqrt(max(0.0, 1.0 - spot_dir.x * spot_dir.x - spot_dir.z * spot_dir.z));
-    if ((*light).flags & mesh_view_types::POINT_LIGHT_FLAGS_SPOT_LIGHT_Y_NEGATIVE) != 0u {
-        spot_dir.y = -spot_dir.y;
-    }
-    let cd = dot(-spot_dir, normalize((*light).position_radius.xyz - P));
-    let cone = saturate(cd * (*light).light_custom_data.z + (*light).light_custom_data.w);
-    return nvf_point_display(light_id, P, N) * (cone * cone);
-}
-
-// What is left of Bevy's ambient light in a world view, its highlight, takes the ambient
-// colour as linear light: the factor from the display value to it (a^2.2 / a).
-@if(!PREPASS_FRAGMENT)
-fn nvf_ambient_ratio() -> vec3<f32> {
-    return pow(max(view_bindings::lights.ambient_color.rgb * view_bindings::view.exposure, vec3(1e-6)), vec3(1.2));
-}
-
-// A directional light's diffuse light on a surface facing N, as display values.
-@if(!PREPASS_FRAGMENT)
-fn nvf_directional_display(i: u32, N: vec3<f32>) -> vec3<f32> {
-    let light = &view_bindings::lights.directional_lights[i];
-    return (*light).color.rgb * (saturate(dot(N, (*light).direction_to_light.xyz)) * view_bindings::view.exposure / 3.14159265);
-}
-
-@if(!PREPASS_FRAGMENT)
-fn apply_pbr_lighting(
-    in: pbr_types::PbrInput,
-) -> vec4<f32> {
-    return nvf_apply_pbr_lighting(in, vec2(1.0));
-}
-
-@if(!PREPASS_FRAGMENT)
-fn nvf_apply_pbr_lighting(
-    in: pbr_types::PbrInput,
-    nvf_weights: vec2<f32>,
-) -> vec4<f32> {";
-
-/// Replacements in `apply_pbr_lighting` [observed: bevy_pbr 0.20.1 `pbr_functions.wesl`],
-/// in order; the light loops' line occurs three times (point, spot, directional). A point
-/// or spot light's `shadow` may be under 0 (a held lamp's weight past 1, bevy_pbr
-/// shadows.wesl `nvf_weigh_shadow`): the display sum takes it as it is, Bevy's own sum
-/// (the highlights, in a world view) `max(shadow, 0.0)`.
-const DISPLAY_EDITS: [(&str, &str); 7] = [
-    ("@if(!PREPASS_FRAGMENT)\nfn apply_pbr_lighting(\n    in: pbr_types::PbrInput,\n) -> vec4<f32> {", DISPLAY_HELPERS),
-    (
-        "    lighting_input.diffuse_color = diffuse_color;",
-        "    let nvf_display = nvf_display_lighting();
-    var nvf_direct = vec3(0.0);
-    lighting_input.diffuse_color = select(diffuse_color, vec3(0.0), nvf_display);",
-    ),
-    (
-        "        direct_light += light_contrib * shadow;",
-        "        @if(!FIRST_PERSON_DEPTH)
-        direct_light += light_contrib * max(shadow, 0.0);
-        @if(FIRST_PERSON_DEPTH)
-        direct_light += light_contrib * (max(shadow, 0.0) * select(1.0, 0.10, nvf_is_flashlight(light_id)));
-        if nvf_display { nvf_direct += nvf_point_display(light_id, in.world_position.xyz, in.N) * shadow; }",
-    ),
-    (
-        "        direct_light += light_contrib * shadow;",
-        "        @if(!FIRST_PERSON_DEPTH)
-        direct_light += light_contrib * max(shadow, 0.0);
-        @if(FIRST_PERSON_DEPTH)
-        direct_light += light_contrib * (max(shadow, 0.0) * select(1.0, 0.10, nvf_is_flashlight(light_id)));
-        if nvf_display { nvf_direct += nvf_spot_display(light_id, in.world_position.xyz, in.N) * shadow; }",
-    ),
-    (
-        "        direct_light += light_contrib * shadow;",
-        "        direct_light += light_contrib * shadow;
-        if nvf_display { nvf_direct += nvf_directional_display(i, in.N) * shadow; }",
-    ),
-    (
-        "        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, diffuse_occlusion);",
-        "        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, select(diffuse_color, vec3(0.0), nvf_display), F0, perceptual_roughness, diffuse_occlusion) * select(vec3(1.0), nvf_ambient_ratio(), nvf_display);",
-    ),
-    (
-        "    // Total light\n",
-        "    if nvf_display {
-        let nvf_ambient = view_bindings::lights.ambient_color.rgb * view_bindings::view.exposure * diffuse_occlusion;
-        let nvf_sum = max(nvf_weights.x * nvf_ambient + nvf_weights.y * nvf_direct, vec3(0.0));
-        // Held to 1 per channel, as the original's lit colour is (lights.rs GAME_CLIP).
-        direct_light += nvf_display_to_linear(min(nvf_linear_to_display(diffuse_color) * nvf_sum, vec3(1.0))) / view_bindings::view.exposure;
-    }
-
-    // Total light\n",
-    ),
-];
-
-const PHYSICAL_HELPERS: &str = "// NVForever (nvforever lights.rs PHYSICAL_HELPERS): linear EON + Cook-Torrance PBR.
-@if(!PREPASS_FRAGMENT)
-fn nvf_display_lighting() -> bool {
-    return view_bindings::lights.ambient_color.a < 0.0;
-}
-
-// What is left of Bevy's ambient light in a fallback view without an environment cubemap,
-// taking the ambient colour as exact IEC sRGB linear light.
-@if(!PREPASS_FRAGMENT)
-fn nvf_ambient_ratio() -> vec3<f32> {
-    let scaled = max(view_bindings::lights.ambient_color.rgb * view_bindings::view.exposure, vec3(1e-6));
-    return lighting::nvf_srgb_to_linear_hdr(scaled) / scaled;
-}
-
-// Lagarde & de Rousiers (2014) Frostbite roughness-dependent specular AO.
-@if(!PREPASS_FRAGMENT)
-fn nvf_specular_ao(NdotV: f32, ao: f32, roughness: f32) -> f32 {
-    return saturate(pow(max(NdotV + ao, 1e-4), exp2(-16.0 * roughness - 1.0)) - 1.0 + ao);
-}
-
-NVF_FIRST_PERSON_HELPERS
-@if(!PREPASS_FRAGMENT)
-fn apply_pbr_lighting(
-    in: pbr_types::PbrInput,
-) -> vec4<f32> {
-    return nvf_apply_pbr_lighting(in, vec2(1.0));
-}
-
-@if(!PREPASS_FRAGMENT)
-fn nvf_apply_pbr_lighting(
-    in: pbr_types::PbrInput,
-    nvf_weights: vec2<f32>,
-) -> vec4<f32> {";
-
-/// Replacements in `apply_pbr_lighting` for Physical lighting: keeps Bevy's linear direct
-/// diffuse and specular loops active, routes world indirect lighting through procedural sky
-/// `ENVIRONMENT_MAP` IBL (without double-counting flat `ambient::ambient_light`), and keeps a
-/// fallback linear ambient path when `ENVIRONMENT_MAP` is absent.
-const PHYSICAL_EDITS: [(&str, &str); 8] = [
-    ("@if(!PREPASS_FRAGMENT)\nfn apply_pbr_lighting(\n    in: pbr_types::PbrInput,\n) -> vec4<f32> {", PHYSICAL_HELPERS),
-    (
-        "    lighting_input.diffuse_color = diffuse_color;",
-        "    let nvf_display = nvf_display_lighting();
-    lighting_input.diffuse_color = diffuse_color;",
-    ),
-    (
-        "    lighting_input.F_ab = F_ab;",
-        "    lighting_input.F_ab = F_ab;
-    lighting_input.nvf_eon_o_over_avg = lighting::nvf_eon_precompute(lighting_input.F0_dielectric, perceptual_roughness, F_ab);",
-    ),
-    (
-        "        direct_light += light_contrib * shadow;",
-        "        @if(!FIRST_PERSON_DEPTH)
-        direct_light += light_contrib * max(shadow, 0.0); // nvf_physical_point
-        @if(FIRST_PERSON_DEPTH)
-        var nvf_fp_contrib = light_contrib;
-        @if(FIRST_PERSON_DEPTH)
-        if nvf_is_flashlight(light_id) {
-            nvf_fp_contrib = nvf_first_person_physical(light_id, light_contrib, lighting::point_light(light_id, &lighting_input, false, true));
-        }
-        @if(FIRST_PERSON_DEPTH)
-        direct_light += nvf_fp_contrib * max(shadow, 0.0); // nvf_physical_point",
-    ),
-    (
-        "        direct_light += light_contrib * shadow;",
-        "        @if(!FIRST_PERSON_DEPTH)
-        direct_light += light_contrib * max(shadow, 0.0); // nvf_physical_spot
-        @if(FIRST_PERSON_DEPTH)
-        var nvf_fp_contrib = light_contrib;
-        @if(FIRST_PERSON_DEPTH)
-        if nvf_is_flashlight(light_id) {
-            nvf_fp_contrib = nvf_first_person_physical(light_id, light_contrib, lighting::spot_light(light_id, &lighting_input, false));
-        }
-        @if(FIRST_PERSON_DEPTH)
-        direct_light += nvf_fp_contrib * max(shadow, 0.0); // nvf_physical_spot",
-    ),
-    (
-        "    indirect_light += environment_light.diffuse * diffuse_occlusion;
-    if (!use_ssr) {
-        indirect_light += environment_light.specular * specular_occlusion;
-    }",
-        "    let nvf_ibl_diff_ao = diffuse_occlusion; // nvf_physical_ibl_diff_ao
-    let nvf_ibl_spec_ao = specular_occlusion; // nvf_physical_ibl_spec_ao
-    indirect_light += environment_light.diffuse * nvf_ibl_diff_ao;
-    if (!use_ssr) {
-        indirect_light += environment_light.specular * nvf_ibl_spec_ao;
-    }",
-    ),
-    (
-        "    if (enable_ambient) {
-        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, diffuse_occlusion);
-    }",
-        "@if(ENVIRONMENT_MAP)
-    if (enable_ambient && !nvf_display) {
-        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, diffuse_color, F0, perceptual_roughness, diffuse_occlusion);
-    }
-@if(!ENVIRONMENT_MAP)
-    if (enable_ambient) {
-        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, select(diffuse_color, vec3(0.0), nvf_display), F0, perceptual_roughness, diffuse_occlusion) * select(vec3(1.0), nvf_ambient_ratio(), nvf_display);
-    }",
-    ),
-    (
-        "    // Total light\n",
-        "    if nvf_display {
-        let nvf_w = pow(max(nvf_weights, vec2(0.0)), vec2(2.2));
-        direct_light *= nvf_w.y;
-        @if(ENVIRONMENT_MAP) {
-            indirect_light *= nvf_w.x;
-            if (view_bindings::light_probes.view_cubemap_index < 0) {
-                let nvf_env_fallback_lin = lighting::nvf_srgb_to_linear_hdr(view_bindings::lights.ambient_color.rgb * view_bindings::view.exposure) * diffuse_occlusion;
-                indirect_light += diffuse_color * nvf_env_fallback_lin * nvf_w.x / max(view_bindings::view.exposure, 1e-6);
-            }
-        }
-        @if(!ENVIRONMENT_MAP) {
-            let nvf_ambient_lin = lighting::nvf_srgb_to_linear_hdr(view_bindings::lights.ambient_color.rgb * view_bindings::view.exposure) * diffuse_occlusion; // nvf_physical_fallback_ambient
-            indirect_light = indirect_light * nvf_w.x + diffuse_color * nvf_ambient_lin * nvf_w.x / max(view_bindings::view.exposure, 1e-6);
-        }
-    }
-
-    // Total light\n",
-    ),
-];
-
-fn apply_sequential(source: &str, edits: &[(&str, &str)], extra_cap: usize) -> Option<String> {
-    let mut out = String::with_capacity(source.len() + extra_cap);
-    let mut rest = source;
-    for &(from, to) in edits {
-        let at = rest.find(from)?;
-        out.push_str(&rest[..at]);
-        out.push_str(to);
-        rest = &rest[at + from.len()..];
-    }
-    out.push_str(rest);
-    Some(out)
-}
-
-/// `source` with [`DISPLAY_EDITS`] made, each to the first occurrence after the last
-/// edit; `None` when one is missing (Bevy changed).
-pub(crate) fn display_patched(source: &str) -> Option<String> {
-    apply_sequential(source, &DISPLAY_EDITS, 4096)
-}
-
-/// `source` with [`PHYSICAL_EDITS`] made, each to the first occurrence after the last edit,
-/// and the display sum's first-person flashlight helpers ([`first_person_helpers`]) put in
-/// for `PHYSICAL_HELPERS`' mark; `None` when one is missing (Bevy changed).
-pub(crate) fn physical_patched(source: &str) -> Option<String> {
-    let patched = apply_sequential(source, &PHYSICAL_EDITS, 4096)?;
-    if patched.matches(FIRST_PERSON_MARK).count() != 1 {
-        return None;
-    }
-    Some(patched.replace(FIRST_PERSON_MARK, &first_person_helpers()?))
-}
+";
 
 /// Post-hook dead-work skip pass (`NVF_FAST_DISPLAY_LIGHTING`, default ON) applied to the
-/// patched `pbr_functions.wesl` after `sun_visibility`, `ssao_lighting`, `rtgi_volume`,
-/// `sss`, and `reflection_gate` hooks:
+/// vendored `pbr_functions.wesl`, whose hooks (the sun visibility's, the ambient
+/// occlusion's, the bounce light's, subsurface scattering's, the reflection gate) the run's
+/// defs turn on (lights.rs `pbr_functions_defs`):
 /// 1. Skips `lighting::point_light` and `lighting::spot_light` (plus AO specular subtraction
 ///    and physical first-person specular probe) whenever `shadow <= 0.0` (out of range,
 ///    back-facing, fully shadowed, or held-lamp shadow weight > 1 where specular is clamped
@@ -622,7 +385,6 @@ pub(crate) fn physical_patched(source: &str) -> Option<String> {
 ///    display mode when `NVF_PBR_METALLIC` is off), skips adding `ambient::ambient_light`'s
 ///    specular highlight so those shaders do not recompute and subtract it (identical within
 ///    float rounding noise / `< 2e-5` `f_ab_epsilon` clamp).
-#[allow(dead_code)]
 pub(crate) fn fast_lighting_patched(source: &str, physical: bool) -> Option<String> {
     const POINT_CALL: &str = "        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);\n";
     const SPOT_CALL: &str = "        let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);\n";
@@ -666,7 +428,7 @@ pub(crate) fn fast_lighting_patched(source: &str, physical: bool) -> Option<Stri
             "        if shadow > 0.0 && nvf_is_flashlight(light_id) {\n",
         );
     } else {
-        if out.matches(DIR_DISPLAY).count() != 1 || out.matches(DISPLAY_AMBIENT).count() != 1 {
+        if out.matches(DIR_DISPLAY).count() != 1 || out.matches(DISPLAY_AMBIENT).count() != 2 {
             return None;
         }
         out = out.replace(
@@ -686,6 +448,7 @@ pub(crate) fn fast_lighting_patched(source: &str, physical: bool) -> Option<Stri
             "        if nvf_display && nvf_dir_lit { nvf_direct += nvf_directional_display(i, in.N) * shadow; }\n",
             1,
         );
+        // The first of the two is the display-value sum's, the other Physical lighting's.
         out = out.replacen(
             DISPLAY_AMBIENT,
             "        @if(!NVF_NO_AMBIENT_SPEC)\n        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, select(diffuse_color, vec3(0.0), nvf_display), F0, perceptual_roughness, diffuse_occlusion) * select(vec3(1.0), nvf_ambient_ratio(), nvf_display);\n        @if(NVF_NO_AMBIENT_SPEC)\n        if !nvf_display {\n            indirect_light += lighting::EnvBRDFApprox(diffuse_color, lighting::F_AB(1.0, NdotV)) * view_bindings::lights.ambient_color.rgb * diffuse_occlusion;\n        }\n",
@@ -695,44 +458,147 @@ pub(crate) fn fast_lighting_patched(source: &str, physical: bool) -> Option<Stri
     Some(out)
 }
 
-/// Where [`first_person_helpers`] go in `PHYSICAL_HELPERS`.
-const FIRST_PERSON_MARK: &str = "NVF_FIRST_PERSON_HELPERS\n";
-
-/// The display sum's `nvf_is_flashlight` and `nvf_first_person_diffuse` ([`DISPLAY_HELPERS`],
-/// with their comments and `PREPASS_FRAGMENT` gates): one copy of the flashlight's mark and
-/// its first-person diffuse scale for both looks; then Physical lighting's
-/// `nvf_first_person_physical`, its specular scale [`FIRST_PERSON_FLASHLIGHT_SPECULAR`]
-/// (#5133).
-fn first_person_helpers() -> Option<String> {
-    let start = DISPLAY_HELPERS.find("// Whether a clustered light is the player's flashlight")?;
-    let func = start + DISPLAY_HELPERS[start..].find("fn nvf_first_person_diffuse(")?;
-    let end = func + DISPLAY_HELPERS[func..].find("\n}\n")? + 3;
-    Some(format!(
-        "{}
-// The player's flashlight on first-person shapes takes the display sum's share (#3121,
-// #3280, #5133): Bevy's light_contrib holds a light's diffuse and specular light together
-// here, so the flashlight's specular part is evaluated again alone (`specular`, diffuse
-// off) and the diffuse part takes nvf_first_person_diffuse, the specular part {specular:.2},
-// as DISPLAY_EDITS give them. 1 for every other light and shape.
-@if(!PREPASS_FRAGMENT)
-fn nvf_first_person_physical(light_id: u32, light_contrib: vec3<f32>, specular: vec3<f32>) -> vec3<f32> {{
-    @if(!FIRST_PERSON_DEPTH)
-    let nvf_fp_specular = 1.0;
-    @if(FIRST_PERSON_DEPTH)
-    let nvf_fp_specular = select(1.0, {specular:.2}, nvf_is_flashlight(light_id));
-    return max(light_contrib - specular, vec3(0.0)) * nvf_first_person_diffuse(light_id) + specular * nvf_fp_specular;
-}}
-
-",
-        &DISPLAY_HELPERS[start..end],
-        specular = FIRST_PERSON_FLASHLIGHT_SPECULAR,
-    ))
-}
-
 /// Bevy's shader text with Windows line ends made `\n`: the patches' anchors are written
 /// with `\n`. A checkout with git's `core.autocrlf` gave the bevy_pbr vendored until #939
 /// `\r\n` (issue #946: no patch matched, so grass lost `nvf_apply_pbr_lighting`); Bevy
 /// now comes from crates.io as published, and this stays as a guard for any patched copy.
 pub fn unix_lines(source: &str) -> String {
     source.replace("\r\n", "\n")
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// The flashlight's reach, brightness and colour (`flashlight.rs` `RANGE`, `BRIGHTNESS`,
+    /// `COLOUR_RGB`, which its tests hold to these; this file is also compiled alone, by
+    /// nvf-shader-tests, so it names no other module).
+    pub(crate) const RANGE: f32 = 2800.0;
+    pub(crate) const BRIGHTNESS: f32 = 2.0;
+    pub(crate) const COLOUR_RGB: [u8; 3] = [255, 242, 219];
+
+    #[test]
+    fn the_near_ramp_runs_from_its_floor_to_full() {
+        assert_eq!(flashlight_near_factor(0.0), FLASHLIGHT_NEAR_FLOOR);
+        assert_eq!(flashlight_near_factor(-5.0), FLASHLIGHT_NEAR_FLOOR, "a distance under 0 is the light's own");
+        assert_eq!(flashlight_near_factor(FLASHLIGHT_NEAR_FULL), 1.0);
+        for d in [FLASHLIGHT_NEAR_FULL + 1.0, 700.0, 1400.0, RANGE, 1.0e6] {
+            assert_eq!(flashlight_near_factor(d), 1.0, "{d}: full past the ramp");
+        }
+        // Rising, and smooth at both ends (a smoothstep: flat where it meets the floor and 1).
+        let mut last = flashlight_near_factor(0.0);
+        for i in 1..=400 {
+            let n = flashlight_near_factor(i as f32);
+            assert!(n >= last && n <= 1.0, "{i}: {n} after {last}");
+            assert!(n - last < 0.005, "{i}: no step ({last} to {n})");
+            last = n;
+        }
+        assert!(flashlight_near_factor(1.0) - FLASHLIGHT_NEAR_FLOOR < 1e-4);
+        assert!(1.0 - flashlight_near_factor(FLASHLIGHT_NEAR_FULL - 1.0) < 1e-4);
+    }
+
+    #[test]
+    fn the_game_falloff_is_the_shaders_and_flat_near_the_light() {
+        assert_eq!(GAME_ATTENUATION, "return saturate(1.0 - distanceSquare * inverseRangeSquared);");
+        assert_eq!(game_attenuation(0.0, RANGE), 1.0);
+        assert_eq!(game_attenuation(RANGE, RANGE), 0.0);
+        assert_eq!(game_attenuation(2.0 * RANGE, RANGE), 0.0);
+        assert!((game_attenuation(RANGE * 0.5, RANGE) - 0.75).abs() < 1e-6);
+        // The cause of #5647: over the flashlight's reach a face at dialogue range gets
+        // all but the whole of its brightness.
+        assert!(game_attenuation(150.0, RANGE) > 0.997);
+    }
+
+    #[test]
+    fn other_lights_keep_the_game_falloff() {
+        for range in [200.0, 512.0, RANGE] {
+            for d in [0.0, 50.0, 150.0, 300.0, 600.0, 1500.0] {
+                assert_eq!(display_attenuation(d, range, false), game_attenuation(d, range), "{range} {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_flashlight_is_as_bright_as_before_from_five_metres_out() {
+        // The issue's normal range, 5 to 20 m ahead (350 to 1400 units), and on to its reach.
+        for d in [350.0f32, 400.0, 500.0, 700.0, 1000.0, 1400.0, 2000.0, 2700.0] {
+            let before = game_attenuation(d, RANGE);
+            let after = display_attenuation(d, RANGE, true);
+            assert!(after <= before && after >= 0.95 * before, "{d}: {after} against {before}");
+            if d >= FLASHLIGHT_NEAR_FULL {
+                assert_eq!(after, before, "{d}: unchanged past the ramp");
+            }
+        }
+    }
+
+    /// The display value a surface of display albedo `albedo` (red, green, blue) shows under
+    /// `ambient` (sun and sky, display values) and the flashlight `distance` units away,
+    /// head-on, in the beam's lit core: the shader's sum, held to 1 per channel.
+    fn lit(albedo: [f32; 3], ambient: f32, distance: f32) -> [f32; 3] {
+        let colour = COLOUR_RGB.map(|c| f32::from(c) / 255.0);
+        let flash = BRIGHTNESS * display_attenuation(distance, RANGE, true);
+        [0, 1, 2].map(|c| (albedo[c] * (ambient + flash * colour[c])).min(1.0))
+    }
+
+    #[test]
+    fn a_face_at_dialogue_range_keeps_its_skin_tone_at_night() {
+        // Skin in display values, red over green over blue [hypothesis: a light face texture],
+        // a night's ambient, a face 100 to 150 units from the light (talking range: the
+        // 0.9.1 report activated Joe Cobb at 148).
+        let skin = [0.72, 0.52, 0.42];
+        for d in [100.0, 125.0, 150.0] {
+            let old = [0, 1, 2].map(|c| (skin[c] * (0.25 + BRIGHTNESS * game_attenuation(d, RANGE))).min(1.0));
+            assert_eq!(old[0], 1.0, "{d}: before, red clipped (the report)");
+            let now = lit(skin, 0.25, d);
+            assert!(now.iter().all(|&v| v < 1.0), "{d}: no channel clipped: {now:?}");
+            assert!(now[0] > now[1] && now[1] > now[2], "{d}: skin keeps its order: {now:?}");
+            assert!(now[0] > skin[0] * 0.25, "{d}: still lit by it");
+        }
+        // Farther out the ramp eases off toward the light's full strength, where a light face
+        // clips as it did before (as a bright wall 5 to 20 m ahead does): dimmer than before
+        // on the way.
+        for d in [200.0, 300.0] {
+            let old = [0, 1, 2].map(|c| (skin[c] * (0.25 + BRIGHTNESS * game_attenuation(d, RANGE))).min(1.0));
+            let now = lit(skin, 0.25, d);
+            assert!(now[1] < old[1] && now[2] < old[2], "{d}: {now:?} against {old:?}");
+        }
+    }
+
+    #[test]
+    fn the_highlight_falls_with_the_brightness() {
+        // The highlight takes the light's display colour as linear light (nvf_light_colour,
+        // a 2.2 power): at talking range it is a small part of what it was.
+        let before = (BRIGHTNESS * game_attenuation(150.0, RANGE)).powf(2.2);
+        let after = (BRIGHTNESS * flashlight_near_factor(150.0)).powf(2.2) * game_attenuation(150.0, RANGE);
+        assert!(after < 0.25 * before, "{after} against {before}");
+    }
+
+    /// The ramp's two lines as the shaders write them, from [`FLASHLIGHT_NEAR_FULL`] and
+    /// [`FLASHLIGHT_NEAR_FLOOR`] (the display sum's copy in the vendored `pbr_functions.wesl`
+    /// is checked by lights/hook_text.rs).
+    pub(crate) fn ramp_text() -> String {
+        format!(
+            "    let x = saturate(sqrt(max(distance_square, 0.0)) / {:.1});\n    return {:.2} + {:.2} * (x * x * (3.0 - 2.0 * x));",
+            FLASHLIGHT_NEAR_FULL,
+            FLASHLIGHT_NEAR_FLOOR,
+            1.0 - FLASHLIGHT_NEAR_FLOOR,
+        )
+    }
+
+    #[test]
+    fn the_shader_carries_the_ramps_constants() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../vendor/bevy_pbr/src/render/pbr_lighting.wesl");
+        let source = unix_lines(&std::fs::read_to_string(path).expect("vendored pbr_lighting.wesl"));
+        let display = lighting_patched(&source, false).expect("display lighting patches");
+        let ramp = ramp_text();
+        assert_eq!(display.matches(&ramp).count(), 1, "{ramp}");
+        assert_eq!(display.matches("fn nvf_flashlight_near(").count(), 1);
+        assert_eq!(display.matches("nvf_flashlight_near(light_id, distance_square)").count(), 1, "point_light's highlight, which spot_light goes through");
+        // Physical lighting is left as it was.
+        let physical = lighting_patched(&source, true).expect("physical lighting patches");
+        assert!(!physical.contains("nvf_flashlight_near"));
+        // The display sum's diffuse takes it too: its hook in the vendored pbr_functions.wesl
+        // (NVF_LIGHTS_DISPLAY, #6219) is checked in lights/hook_text.rs, as this file is also
+        // compiled alone (nvf-shader-tests) and names no other module.
+    }
 }

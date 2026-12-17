@@ -23,7 +23,9 @@ struct PhysicalAerialUniform {
     weather_range: vec4<f32>,
     // x: overcast [0, 1], y: rain [0, 1], z: mist extinction (km^-1), w: mist scale height (km).
     mist: vec4<f32>,
-    // x: a visual preset's sky brightness, y its sky saturation (both 1 unchanged); z, w unused.
+    // x: a visual preset's sky brightness, y its sky saturation (both 1 unchanged); z the
+    // twilight gate's lower edge for the half of the day (sky.rs `SkyState::twilight_gate_low`,
+    // #8403); w unused.
     preset: vec4<f32>,
 }
 
@@ -152,9 +154,13 @@ fn aerial_lut_compute(@builtin(global_invocation_id) gid: vec3<u32>) {
     let direct_vis = 1.0 - 0.70 * clamp(overcast_amt + 0.5 * rain_amt, 0.0, 1.0);
     let clear_air = phys_weight * (1.0 - overcast_amt);
     // The sun-elevation gate of sky.wesl's twilight glow (zero below a sun elevation sine of
-    // -0.11, about -6.3 degrees, and above 0.11; full from -0.01 to 0.015), times clearness
-    // and (1 - overcast). Gates the air's lean toward the horizon colour below [design].
-    let twilight = smoothstep(-0.11, -0.01, s.y) * (1.0 - smoothstep(0.015, 0.11, s.y)) * clearness * (1.0 - overcast_amt);
+    // `aerial.preset.z`, sky.rs `SkyState::twilight_gate_low`: -0.15, about -8.6 degrees, in
+    // the evening, -0.11 in the morning and before #8403, so this gate is unchanged before
+    // sunrise; the colour the air leans toward, `weather_fog_rgb`, is not: it takes the night
+    // floor's blend and the dawn hold's glow; zero above 0.11; full from -0.01 to 0.015), times
+    // clearness and (1 - overcast). Gates the air's lean toward the horizon colour below
+    // [design].
+    let twilight = smoothstep(aerial.preset.z, -0.01, s.y) * (1.0 - smoothstep(0.015, 0.11, s.y)) * clearness * (1.0 - overcast_amt);
     // A look choice, not physics [design]: only with a short authored weather fog (far under
     // 45,000 units fully, none from 110,000) does the weather fog's own cutoff still darken
     // far geometry below the physical transmittance (`base_t`, 0.85 of phys_weight as it was

@@ -1,7 +1,7 @@
 //! Android launcher requests. SAF and HTTPS use Android APIs; the launcher owns decisions and files.
 
 use crate::{catalog, display, launch, news, start, theme};
-use fnv_install::{ini_get, ini_pairs, ini_set, plugins, EngineHome, GameInstall};
+use fnv_install::{ini_get, ini_set, plugins, EngineHome, GameInstall};
 use nvf_settings_layout::menu;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -21,6 +21,8 @@ enum Request {
     Settings { edits: BTreeMap<String, String> },
     SaveSettings { edits: BTreeMap<String, String> },
     Mods,
+    ModFolder { name: String, change: PluginChange },
+    ImportMod { path: PathBuf, name: Option<String>, #[serde(default)] replace: bool },
     Plugin { name: String, change: PluginChange },
     SaveStart { fields: start::Fields },
     SetNews { enabled: bool },
@@ -91,8 +93,17 @@ fn handle(home: &EngineHome, req: Request, get: &mut impl FnMut(&str) -> Result<
             } else {
                 launch::Start::MainMenu
             };
+            let layers = mods::enabled_mod_layers(home, &ini);
             // This selects the platform defaults without recording them as explicit row overrides.
             let mut args = start.args();
+            if layers.is_empty() {
+                args.push("--no-mod-layers".into());
+            } else {
+                for layer in layers {
+                    args.push("--mod-layer".into());
+                    args.push(layer.display().to_string());
+                }
+            }
             args.push("--android-player-start".into());
             Ok(json!(args))
         }
@@ -111,13 +122,89 @@ fn handle(home: &EngineHome, req: Request, get: &mut impl FnMut(&str) -> Result<
             Ok(Value::Null)
         }
         Request::Mods => {
-            if let Some(game) = ready() {
-                plugins::sync(home, &game).map_err(|e| e.to_string())?;
+            let game = ready();
+            if let Some(game) = game.as_ref() {
+                plugins::sync(home, game).map_err(|e| e.to_string())?;
             }
+            let mod_rows = mods::load_mod_rows(home, &ini);
+            mods::deactivate_disabled_folder_plugins(home, game.as_ref(), &mod_rows)?;
             let list = plugin_list(home)?;
             let ttw = list.entries.iter().find(|p| p.name.eq_ignore_ascii_case(start::TTW_PLUGIN)).map(|p| p.active);
             let entries: Vec<_> = list.entries.iter().map(|p| json!({"name": p.name, "active": p.active})).collect();
-            Ok(json!({"fields": start::Fields::read(&ini), "ttw": ttw, "ttwDefaults": start::Fields::ttw(), "entries": entries}))
+            let mods_dir = home.mods();
+            let mod_folders: Vec<_> = mod_rows
+                .iter()
+                .filter(|r| !r.separator)
+                .map(|r| {
+                    let folder = mods_dir.join(&r.name);
+                    let count = plugins::plugins_in_tree(&folder).len();
+                    let kind = crate::mod_archive::folder_kind(&mods::folder_file_keys(&folder));
+                    json!({
+                        "name": r.name,
+                        "enabled": r.on,
+                        "pluginCount": count,
+                        "kind": kind,
+                    })
+                })
+                .collect();
+            Ok(json!({
+                "fields": start::Fields::read(&ini),
+                "ttw": ttw,
+                "ttwDefaults": start::Fields::ttw(),
+                "entries": entries,
+                "modFolders": mod_folders,
+            }))
+        }
+        Request::ModFolder { name, change } => {
+            let game = ready();
+            let mut rows = mods::load_mod_rows(home, &ini);
+            let Some(i) = rows.iter().position(|r| !r.separator && r.name.eq_ignore_ascii_case(&name)) else {
+                return Err("The mod folder list has changed.".into());
+            };
+            let folder_name = rows[i].name.clone();
+            let mut toggled_to: Option<bool> = None;
+            match change {
+                PluginChange::Toggle => {
+                    rows[i].on = !rows[i].on;
+                    toggled_to = Some(rows[i].on);
+                }
+                PluginChange::Up => {
+                    if let Some(prev) = (0..i).rev().find(|&j| !rows[j].separator) {
+                        rows.swap(prev, i);
+                    } else {
+                        return Ok(Value::Null);
+                    }
+                }
+                PluginChange::Down => {
+                    if let Some(next) = ((i + 1)..rows.len()).find(|&j| !rows[j].separator) {
+                        rows.swap(i, next);
+                    } else {
+                        return Ok(Value::Null);
+                    }
+                }
+            }
+            mods::write_mod_order(home, game.as_ref(), &rows)?;
+            match toggled_to {
+                Some(false) => {
+                    mods::deactivate_disabled_folder_plugins(home, game.as_ref(), &rows)?;
+                }
+                Some(true) => {
+                    if let Some(g) = game.as_ref() {
+                        plugins::sync(home, g).map_err(|e| e.to_string())?;
+                    }
+                    mods::activate_folder_plugins(home, game.as_ref(), &folder_name)?;
+                }
+                None => {}
+            }
+            Ok(Value::Null)
+        }
+        Request::ImportMod { path, name, replace } => {
+            let game = ready();
+            let (imported_name, imported_plugins) = mods::import_mod(home, game.as_ref(), &ini, &path, name.as_deref(), replace)?;
+            Ok(json!({
+                "name": imported_name,
+                "plugins": imported_plugins,
+            }))
         }
         Request::Plugin { name, change } => {
             let game = ready().ok_or(IMPORT_FIRST)?;
@@ -127,7 +214,13 @@ fn handle(home: &EngineHome, req: Request, get: &mut impl FnMut(&str) -> Result<
                 return Err("FalloutNV.esm always loads first.".into());
             }
             match change {
-                PluginChange::Toggle => list.entries[i].active = !list.entries[i].active,
+                PluginChange::Toggle => {
+                    let rows = mods::load_mod_rows(home, &ini);
+                    if !list.entries[i].active && mods::plugin_only_in_disabled_folder(home, Some(&game), &rows, &name) {
+                        return Err(format!("Enable the mod folder holding {name} before turning this plugin on."));
+                    }
+                    list.entries[i].active = !list.entries[i].active;
+                }
                 PluginChange::Up if i > 0 && !list.entries[i - 1].name.eq_ignore_ascii_case("FalloutNV.esm") => list.entries.swap(i - 1, i),
                 PluginChange::Down if i + 1 < list.entries.len() && !list.entries[i + 1].name.eq_ignore_ascii_case("FalloutNV.esm") => list.entries.swap(i, i + 1),
                 _ => return Ok(Value::Null),
@@ -389,8 +482,9 @@ fn safe_value(value: &str) -> bool {
 fn allowed_row(key: &str) -> bool {
     // Android has no player-report controls. Desktop controls and in-game
     // actions do not represent editable Android INI settings. Split screen
-    // (`split-layout`) shares a desktop screen between two windows: desktop only.
-    !matches!(key, "monitor" | "resolution" | "borderless" | "split-layout" | "dlss-model" | "frame-generation-frames"
+    // (`split-layout`) shares a desktop screen between two windows: desktop only. The GPU
+    // row (#6636) chooses among a desktop's graphics cards.
+    !matches!(key, "monitor" | "gpu" | "resolution" | "borderless" | "split-layout" | "dlss-model" | "frame-generation-frames"
         | "send-reports" | "reports-delete" | "touch-layout-editor-v1" | "touch-practice-v1"
         | "touch-tray-editor-v1" | "mobile-thermal-status")
 }
@@ -410,7 +504,7 @@ fn display_choices(key: &str, home: &Path) -> Option<Vec<display::Choice>> {
 fn settings(path: &Path, ini: &str, edits: &BTreeMap<String, String>) -> Value {
     let catalog = catalog::Catalog::load_mobile(Some(path), &TABS);
     let home = path.parent().unwrap_or(path);
-    let stored: BTreeMap<_, _> = ini_pairs(ini, "Settings").into_iter().collect();
+    let stored = catalog::stored_rows(ini);
     let current = |key: &str| edits.get(key).or_else(|| stored.get(key)).map(String::as_str);
     let holds = |rule: &menu::Rule| {
         let parent = catalog.rows.iter().find(|row| row.key == rule.parent);
@@ -488,5 +582,6 @@ fn control(row: &catalog::Row, value: &str, home: &Path) -> Value {
     }
 }
 
+mod mods;
 #[cfg(test)]
 mod tests;

@@ -98,10 +98,13 @@ fn production_mesh_and_prepass_positions_are_invariant() {
 fn production_grass_and_tree_positions_are_invariant_in_both_passes() {
     let mut compiler = Compiler::new(&[]);
     for (shader, shape) in [
-        ("nvforever/grass.wesl", None),
-        ("nvforever/tree.wesl", None),
-        ("nvforever/tree.wesl", Some("TREE_LEAVES")),
-        ("nvforever/tree.wesl", Some("TREE_BILLBOARD")),
+        ("nvforever/grass.wesl", &[][..]),
+        // The instanced plants (grass.rs module notes), with and without tuft normals.
+        ("nvforever/grass.wesl", &["GRASS_INSTANCED"][..]),
+        ("nvforever/grass.wesl", &["GRASS_INSTANCED", "GRASS_TUFT_NORMALS"][..]),
+        ("nvforever/tree.wesl", &[][..]),
+        ("nvforever/tree.wesl", &["TREE_LEAVES"][..]),
+        ("nvforever/tree.wesl", &["TREE_BILLBOARD"][..]),
     ] {
         for extra in [
             &[][..],
@@ -120,7 +123,7 @@ fn production_grass_and_tree_positions_are_invariant_in_both_passes() {
             ][..],
         ] {
             let mut features = extra.to_vec();
-            features.extend(shape);
+            features.extend(shape.iter().copied());
             let compiled = compiler.compile(shader, &features);
             invariant_position(&compiled)
                 .expect("moving geometry must be invariant in both passes");

@@ -120,7 +120,7 @@ fn with_fight(test: impl FnOnce(&mut Pilot, &mut Hands<'_, '_>)) {
         ..Default::default()
     };
     let mut nav = crate::nav::NavState::without_graph();
-    nav.graph = fnv_nav::NavGraph::assemble(&[(&mesh, Some(CELL.0), Some(space))]);
+    nav.graph = std::sync::Arc::new(fnv_nav::NavGraph::assemble(&[(&mesh, Some(CELL.0), Some(space))]));
     let mut index = fnv_world::WorldIndex::default();
     index.cells.insert(CELL.0, fnv_world::index::Cell { form_id: CELL.0, data_flags: 1, ..Default::default() });
     world.index = Box::leak(Box::new(index));
@@ -181,6 +181,8 @@ fn with_fight(test: impl FnOnce(&mut Pilot, &mut Hands<'_, '_>)) {
         activated: &mut activated,
         combat: None,
         object_hits: None,
+        hud: None,
+        next_state: None,
         dt: 1.0 / 60.0,
     };
     hands.phys.world.set_actor_volume(NPC.0, fnv_phys::HitVolume {

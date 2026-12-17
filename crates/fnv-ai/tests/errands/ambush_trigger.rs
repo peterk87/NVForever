@@ -187,3 +187,68 @@ fn moving_a_trigger_over_a_cached_sighting_requires_a_fresh_measurement() {
         assert!(s.goal_met(R_AMBUSHER));
     }
 }
+
+/// "Note that this will not force an actor to attack a friend/ally" [documented: GECK
+/// wiki Ambush Package]: an ambusher whose faction counts the target's as an Ally or a
+/// Friend lies on in wait when it detects the target inside its trigger, unless one of
+/// them is Frenzied (#7376).
+#[test]
+fn ambush_is_not_sprung_on_a_friend_or_ally() {
+    const BAND: u32 = 0xFA0;
+    for (reaction, frenzied, springs) in [(2, false, false), (3, false, false), (2, true, true), (0, false, true)] {
+        let f = fixture();
+        let mut s = sim(&f, &[R_AMBUSHER]);
+        let (actor, guest) = (FormId(R_AMBUSHER), FormId(R_GUEST));
+        for a in [actor, guest] {
+            s.game.extra.entry(a).or_default().factions.insert(FormId(BAND), 0);
+        }
+        s.game.forms.faction_reactions.entry(FormId(BAND)).or_default().insert(FormId(BAND), reaction);
+        if frenzied {
+            s.game.extra.entry(actor).or_default().av_permanent.insert(fnv_game::actor_values::AGGRESSION, 3.0);
+        }
+        s.run(10.0);
+        s.put(R_GUEST, [1000.0, 1550.0, 0.0]);
+        measure_guest(&mut s, Band::Detected);
+        s.run(0.5);
+        let sprung = s.events(R_AMBUSHER).iter().any(|e| matches!(e, AiEvent::AmbushSprung { .. }));
+        assert_eq!(sprung, springs, "reaction {reaction}, frenzied {frenzied}: {:?}", s.events(R_AMBUSHER));
+        assert_eq!(s.game.combat_target_of(actor) == Some(guest), springs, "reaction {reaction}, frenzied {frenzied}");
+        if !springs {
+            assert!(matches!(s.ai.agents[&actor].errand, Some(Errand::Ambush { lying: true, sprung: false })));
+            assert!(!s.goal_met(R_AMBUSHER));
+        }
+    }
+}
+
+/// Stationary ambush target whose live position and recorded detection sighting both graze
+/// the outer 22-unit capsule shell of a zero-radius `XPRM` trigger box (18u outside the
+/// box face): `errand.rs`'s `spring_ambush` callback must check `holds_actor` so the
+/// ambush springs cleanly, while staying un-sprung 23u outside.
+#[test]
+fn ambush_springs_when_stationary_target_grazes_trigger_box_outer_shell() {
+    use fnv_game::nvse_jip14::ScriptPrimitive;
+
+    let mut f = fixture();
+    // P_AMBUSH with zero radius relies solely on MARK_TRAP's primitive volume. Zero MARK_TRAP's
+    // test rotation so bounds [200, 100, 100] cover axis-aligned world y in [1600, 1800]:
+    // R_GUEST's 22u capsule stays outside at y = 1577 (23u away) and grazes at y = 1582 (18u away).
+    f.data.package_defs.get_mut(&FormId(P_AMBUSH)).unwrap().location2.as_mut().unwrap().radius = 0;
+    let mut s = sim(&f, &[R_AMBUSHER]);
+    let (actor, guest) = (FormId(R_AMBUSHER), FormId(R_GUEST));
+    s.game.world.get(FormId(MARK_TRAP)).unwrap().rot = [0.0; 3];
+    s.game.other.jip14.primitives.insert(FormId(MARK_TRAP), ScriptPrimitive { shape: 1, bounds: [200.0, 100.0, 100.0] });
+    s.run(10.0);
+
+    s.put(R_GUEST, [1000.0, 1577.0, 0.0]);
+    measure_guest(&mut s, Band::Detected);
+    s.run(0.5);
+    assert_eq!(s.game.awareness.state(actor), State::Normal);
+    assert!(!s.events(R_AMBUSHER).iter().any(|e| matches!(e, AiEvent::AmbushSprung { .. })));
+
+    s.put(R_GUEST, [1000.0, 1582.0, 0.0]);
+    measure_guest(&mut s, Band::Detected);
+    s.run(0.5);
+    assert_eq!(s.game.combat_target_of(actor), Some(guest), "{:?}", s.events(R_AMBUSHER));
+    assert!(s.goal_met(R_AMBUSHER));
+    assert!(s.events(R_AMBUSHER).iter().any(|e| matches!(e, AiEvent::AmbushSprung { enemy, .. } if *enemy == guest)));
+}

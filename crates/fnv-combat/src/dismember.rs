@@ -2,6 +2,7 @@
 //! (docs/spec-notes/dismemberment.md §4). Pure rules: the caller supplies the roll.
 
 use crate::data::{BodyPart, BodyPartData, CombatForms};
+use fnv_sim::FormId;
 use serde::Serialize;
 
 /// A weapon's On Hit choice (WEAP `DNAM`) [documented: GECK wiki Weapons].
@@ -194,6 +195,12 @@ pub fn decide(part: &BodyPart, b: &Blow, s: &Settings, roll: f32) -> Option<Fate
 /// The parts that go with part `index` (it and every severable or explodable part sharing
 /// its actor value), each with its own fate: an exploded part takes the others with it, and
 /// only the Explodable ones among them explode [documented: GECK wiki KillActor notes].
+///
+/// An exploded torso takes the whole body ([`takes_whole_body`]): for every other actor
+/// value, the severable or explodable part with the lowest location explodes with it
+/// (Head 1, Left/Right Arm 1, Left/Right Leg 1 for people; never the brain or a second or
+/// third segment, which share those actor values), so IsLimbGone agrees with a body drawn
+/// as gone (dismemberment.md §4.2 step 6, #7231).
 pub fn parts_gone(data: &BodyPartData, index: usize, fate: Fate) -> Vec<(usize, Fate)> {
     let Some(hit) = data.parts.get(index) else { return Vec::new() };
     let mut out = vec![(index, fate)];
@@ -205,7 +212,37 @@ pub fn parts_gone(data: &BodyPartData, index: usize, fate: Fate) -> Vec<(usize, 
             out.push((i, if fate == Fate::Explode && p.explodable() { Fate::Explode } else { Fate::Sever }));
         }
     }
+    if takes_whole_body(data, index, fate) {
+        // One part per actor value, the one with the lowest location: the original records
+        // torso, Head 1 and the first segment of each arm and leg, nothing else [observed:
+        // batch o41, #7739, `dismember_tally.py --rows` over the dismember_odds campaign,
+        // people; hypothesis: creatures alike].
+        let mut whole: Vec<usize> = Vec::new();
+        for (i, p) in data.parts.iter().enumerate() {
+            let location = p.location();
+            if location < 0 || p.actor_value.is_none() || !(p.severable() || p.explodable()) {
+                continue;
+            }
+            if out.iter().any(|&(j, _)| data.parts[j].actor_value == p.actor_value) {
+                continue;
+            }
+            match whole.iter_mut().find(|j| data.parts[**j].actor_value == p.actor_value) {
+                Some(j) if data.parts[*j].location() > location => *j = i,
+                Some(_) => {}
+                None => whole.push(i),
+            }
+        }
+        out.extend(whole.into_iter().map(|i| (i, Fate::Explode)));
+    }
     out
+}
+
+/// Whether part `index` going by `fate` takes the whole body: an exploded torso (location
+/// 0). NVForever draws none of an actor whose torso exploded (dismemberment.md §6) [design],
+/// so its other parts are recorded gone with it, as the original's IsLimbGone reads them
+/// [observed: batch o41, #7739, observer check 7231-torso-explosion-head-gone step 1].
+pub fn takes_whole_body(data: &BodyPartData, index: usize, fate: Fate) -> bool {
+    fate == Fate::Explode && data.parts.get(index).is_some_and(|p| p.location() == 0)
 }
 
 /// The part KillActor's dismember argument names: the first severable or explodable part at
@@ -213,6 +250,48 @@ pub fn parts_gone(data: &BodyPartData, index: usize, fate: Fate) -> Vec<(usize, 
 pub fn scripted(data: &BodyPartData, location: i32) -> Option<(usize, Fate)> {
     let (i, p) = data.parts.iter().enumerate().find(|(_, p)| p.location() == location && (p.severable() || p.explodable()))?;
     Some((i, if p.explodable() { Fate::Explode } else { Fate::Sever }))
+}
+
+/// What a turret's death throws (docs/spec-notes/turret-death.md, #8149): an explosion and
+/// `count` pieces of a debris, and where they come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct DeathBlast {
+    pub explosion: Option<FormId>,
+    pub debris: Option<FormId>,
+    pub count: u32,
+    pub from: BlastSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum BlastSource {
+    /// Its body part data's explodable torso (the ceiling turrets' `TurretCeilingBodyPartData`
+    /// [observed: FalloutNV.esm, dismemberment.md §2.6]).
+    BodyPart,
+    /// The robots' explosion and debris, by Editor ID: its body part data has no explodable
+    /// torso (the floor turrets' has no part that can go [observed: §2.6]).
+    RobotKind,
+}
+
+/// The robots' limb explosion and debris (dismemberment.md §2.6: `LimbExplosionRobot`
+/// 0xBB636, `RobotGoreBits01` 0xB8FF4) [observed: FalloutNV.esm], read by Editor ID.
+pub const ROBOT_EXPLOSION: &str = "LimbExplosionRobot";
+pub const ROBOT_DEBRIS: &str = "RobotGoreBits01";
+/// Pieces of robot debris a turret whose body part data names none throws [design: as many
+/// as most of the people's exploding parts throw, §2.2; not measured].
+pub const ROBOT_DEBRIS_COUNT: u32 = 4;
+
+/// The explosion and debris of a turret's death: its body part data's explodable torso
+/// (location 0) when it has one, with that part's explosion, debris and debris count
+/// [observed: the data names them]; else the robots' by Editor ID ([`ROBOT_EXPLOSION`],
+/// [`ROBOT_DEBRIS`], [`ROBOT_DEBRIS_COUNT`]) [hypothesis: the data names no explosion for a
+/// floor turret; the owner saw one explode, #8149]. `None` when neither gives anything.
+pub fn death_blast(data: Option<&BodyPartData>, forms: &CombatForms) -> Option<DeathBlast> {
+    let torso = data.and_then(|d| d.parts.iter().find(|p| p.location() == 0 && p.explodable()));
+    let blast = match torso {
+        Some(p) => DeathBlast { explosion: p.explodable_explosion, debris: p.explodable_debris, count: p.explodable_debris_count, from: BlastSource::BodyPart },
+        None => DeathBlast { explosion: forms.by_edid(ROBOT_EXPLOSION), debris: forms.by_edid(ROBOT_DEBRIS), count: ROBOT_DEBRIS_COUNT, from: BlastSource::RobotKind },
+    };
+    (blast.explosion.is_some() || blast.debris.is_some()).then_some(blast)
 }
 
 #[cfg(test)]
@@ -310,6 +389,84 @@ mod tests {
         assert_eq!(scripted(&data, 5), None);
     }
 
+    /// A human's parts: the torso, the head (and its brain, sharing its actor value), both
+    /// arms (the left with a second segment, sharing its actor value) and both legs, and a
+    /// weapon part that can go no way.
+    fn human() -> BodyPartData {
+        let brain = part("Brain", &["Severable"], 20, 0, "Perception Condition");
+        let limb = |kind: &str, av: &str| part(kind, &["Severable", "Explodable"], 15, 30, av);
+        let weapon = BodyPart { part_type: Some("Weapon".into()), ..BodyPart::default() };
+        BodyPartData {
+            edid: None,
+            model: None,
+            parts: vec![
+                torso(),
+                head(),
+                brain,
+                limb("Left Arm 2", "Left Attack Condition"),
+                limb("Left Arm 1", "Left Attack Condition"),
+                limb("Right Arm 1", "Right Attack Condition"),
+                limb("Left Leg 1", "Left Mobility Condition"),
+                limb("Right Leg 1", "Right Mobility Condition"),
+                weapon,
+            ],
+            ragdoll: None,
+        }
+    }
+
+    fn locations(data: &BodyPartData, gone: &[(usize, Fate)]) -> Vec<(i32, Fate)> {
+        gone.iter().map(|&(i, f)| (data.parts[i].location(), f)).collect()
+    }
+
+    /// #7231: an exploded torso takes the whole body (NVForever draws none of it): torso,
+    /// Head 1 and the first segment of each arm and leg, exploded, as the original records
+    /// [observed: batch o41, #7739]; the brain, the second arm segment (listed before the
+    /// first) and the weapon part stay.
+    #[test]
+    fn an_exploded_torso_takes_every_part_that_can_go() {
+        let data = human();
+        assert!(takes_whole_body(&data, 0, Fate::Explode));
+        let gone = parts_gone(&data, 0, Fate::Explode);
+        assert_eq!(gone[0], (0, Fate::Explode), "the torso first: its explosion is the one thrown");
+        assert_eq!(
+            locations(&data, &gone),
+            vec![(0, Fate::Explode), (1, Fate::Explode), (3, Fate::Explode), (5, Fate::Explode), (7, Fate::Explode), (10, Fate::Explode)]
+        );
+    }
+
+    /// Only an exploded torso does: a head or a limb takes its own actor value's parts, and
+    /// a torso that is not exploded (it cannot be severed; a scripted sever) takes nothing.
+    #[test]
+    fn only_an_exploded_torso_takes_the_whole_body() {
+        let data = human();
+        assert!(!takes_whole_body(&data, 1, Fate::Explode));
+        assert!(!takes_whole_body(&data, 0, Fate::Sever));
+        assert!(!takes_whole_body(&data, 99, Fate::Explode));
+        assert_eq!(locations(&data, &parts_gone(&data, 1, Fate::Explode)), vec![(1, Fate::Explode), (13, Fate::Sever)]);
+        // Left Arm 1 severed takes Left Arm 2, which shares its actor value (§2.2).
+        assert_eq!(locations(&data, &parts_gone(&data, 4, Fate::Sever)), vec![(3, Fate::Sever), (4, Fate::Sever)]);
+        assert_eq!(locations(&data, &parts_gone(&data, 0, Fate::Sever)), vec![(0, Fate::Sever)]);
+    }
+
+    /// One part per actor value: two parts on one actor value (a creature's) are one gone
+    /// limb.
+    #[test]
+    fn a_whole_body_explosion_takes_each_actor_value_once() {
+        let mut data = human();
+        data.parts.push(part("Left Arm 1", &["Severable"], 10, 0, "Left Attack Condition"));
+        let gone = parts_gone(&data, 0, Fate::Explode);
+        assert_eq!(gone.iter().filter(|&&(i, _)| data.parts[i].location() == 3).count(), 1);
+    }
+
+    /// KillActor's torso (`KillActor killer 0`) takes the whole body too: [`scripted`]
+    /// explodes an Explodable torso.
+    #[test]
+    fn a_scripted_torso_explosion_takes_the_whole_body() {
+        let data = human();
+        let (i, fate) = scripted(&data, 0).unwrap();
+        assert_eq!(parts_gone(&data, i, fate).len(), 6);
+    }
+
     /// #3435: a single-part non-severable torso flagged `Explodable` + `To Hit Chance -
     /// Absolute` at 100 % (matching `NVraven02`) explodes on Normal and Explode Only kills
     /// without Bloody Mess, while still honoring `No Dismember/Explode` and `Dismember Only`.
@@ -377,6 +534,37 @@ mod tests {
 
         // Ordinary sole torso without Absolute: still 0 % without Bloody Mess.
         assert_eq!(chances(&torso(), &sole_blow, &s), (0.0, 0.0));
+    }
+
+    /// #8149: a turret's death takes its body part data's explodable torso's explosion and
+    /// debris (ceiling turrets); with none (floor turrets), the robots' by Editor ID.
+    #[test]
+    fn a_turret_blows_up_with_its_torso_or_the_robot_kind() {
+        let mut forms = CombatForms::default();
+        forms.edids.insert(ROBOT_EXPLOSION.to_ascii_lowercase(), FormId(0xBB636));
+        forms.edids.insert(ROBOT_DEBRIS.to_ascii_lowercase(), FormId(0xB8FF4));
+        let hull = BodyPart {
+            explodable_explosion: Some(FormId(0x1111)),
+            explodable_debris: Some(FormId(0x2222)),
+            explodable_debris_count: 3,
+            ..part("Torso", &["Explodable", "To Hit Chance - Absolute"], 100, 100, "Endurance Condition")
+        };
+        let gun = part("Weapon", &[], 0, 0, "Endurance Condition");
+        let ceiling = BodyPartData { edid: None, model: None, parts: vec![hull, gun.clone()], ragdoll: None };
+        assert_eq!(
+            death_blast(Some(&ceiling), &forms),
+            Some(DeathBlast { explosion: Some(FormId(0x1111)), debris: Some(FormId(0x2222)), count: 3, from: BlastSource::BodyPart })
+        );
+        // Nothing that can go: the robot kind.
+        let floor = BodyPartData { edid: None, model: None, parts: vec![part("Torso", &[], 100, 0, "Endurance Condition"), gun], ragdoll: None };
+        let robot = Some(DeathBlast { explosion: Some(FormId(0xBB636)), debris: Some(FormId(0xB8FF4)), count: ROBOT_DEBRIS_COUNT, from: BlastSource::RobotKind });
+        assert_eq!(death_blast(Some(&floor), &forms), robot);
+        assert_eq!(death_blast(None, &forms), robot, "body part data not known");
+        // A severable head is no torso.
+        let headed = BodyPartData { edid: None, model: None, parts: vec![head()], ragdoll: None };
+        assert_eq!(death_blast(Some(&headed), &forms), robot);
+        // A load order without the robot forms gives nothing.
+        assert_eq!(death_blast(Some(&floor), &CombatForms::default()), None);
     }
 
     #[test]

@@ -41,10 +41,11 @@ use crate::world::{game_to_bevy, WorldData};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder, NotShadowCaster, NotShadowReceiver};
-use bevy::math::{Affine2, Vec3A};
+use bevy::math::Affine2;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::pbr::{DistanceFog, ExtendedMaterial, FogFalloff, MaterialExtension};
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 use bevy::prelude::*;
 use fnv_nif::scene::{mesh_data, scene_objects, Decoded};
@@ -249,8 +250,9 @@ const SUN_SOUTH: f32 = 9.0 * PI / 180.0;
 /// Elevation (radians) below which the directional light fades out towards the horizon.
 const HORIZON_FADE: f32 = 0.1;
 /// Game hours per real second at the default TimeScale of 30 [documented: GECK wiki
-/// TimeScale]: a weather's transition, given in real seconds
-/// (`Weather::transition_seconds`), fades over that many game hours.
+/// TimeScale]: a transition-time override, given in real seconds
+/// (SetWeatherTransitionTimeOverride), fades over that many game hours. A weather's own
+/// transition is in game hours already (`Weather::transition_hours`).
 const GAME_HOURS_PER_SECOND: f32 = 30.0 / 3600.0;
 /// Transparent sky parts are drawn before everything else. Bevy sorts transparent meshes
 /// by view-space z plus depth bias, ascending, and that value grows towards the camera
@@ -406,6 +408,256 @@ pub(crate) fn eval_physical_sky(dir: Vec3, sun_dir: Vec3, clearness: f32) -> Vec
     crate::atmo_luts::eval_physical_sky(dir, sun_dir, clearness)
 }
 
+/// Developer aid (#8403; docs/design/graphics-enhanced.md, "The glow's timing at dawn and
+/// dusk"), read once:
+/// - `NVF_PLAY_DEBUG_SKY_STEPS=old`: the Physical sky's dawn and dusk terms that #8403 changed
+///   are as before #8403 again, every CPU term bit for bit (the dawn hold on the clock, the
+///   twilight gate's lower edge, the archetype clouds' turn to the moon, its fade and the
+///   graze, and the horizon colour's night clause), so one executable shows before and after;
+/// - `NVF_PLAY_DEBUG_SKY_STEPS=rise=<y>`: the #8403 terms with the dawn hold's rise
+///   ([`DAWN_GLOW_RISE_Y`]) set to `<y>` for the run (a sun elevation sine from
+///   [`DAWN_GLOW_RISE_RANGE`]), for comparison stills without a rebuild.
+///
+/// Unset, and in every build without the developer aids ([`crate::dev_aids`]), the #8403
+/// terms with the shipped rise. Anything else warns and keeps the defaults.
+pub(crate) const SKY_STEPS_AID: &str = "NVF_PLAY_DEBUG_SKY_STEPS";
+
+/// The rises the developer aid's `rise=<y>` accepts ([`SKY_STEPS_AID`]).
+pub(crate) const DAWN_GLOW_RISE_RANGE: std::ops::RangeInclusive<f32> = 0.005..=0.3;
+
+/// Which of the two sets of dawn and dusk terms the Physical sky takes ([`SKY_STEPS_AID`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkySteps {
+    /// The terms as #8403 left them: the default.
+    Smooth,
+    /// The terms as they were before #8403 (the developer aid's `old`).
+    Old,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own choice of the aid ([`SkySteps::scoped`], [`SkyStepsAid::scoped`]), on its
+    /// thread alone.
+    static TEST_SKY_STEPS: std::cell::Cell<Option<SkyStepsAid>> = const { std::cell::Cell::new(None) };
+}
+
+/// What the developer aid [`SKY_STEPS_AID`] asked for: the set of terms and the dawn rise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SkyStepsAid {
+    pub(crate) steps: SkySteps,
+    pub(crate) rise: f32,
+}
+
+impl SkyStepsAid {
+    /// The defaults: the #8403 terms with the shipped rise.
+    pub(crate) const DEFAULT: Self = Self { steps: SkySteps::Smooth, rise: DAWN_GLOW_RISE_Y };
+
+    /// The aid's text, strictly: `old` (any case, spaces round it trimmed), or `rise=` and a
+    /// number within [`DAWN_GLOW_RISE_RANGE`] (nothing else after it); `Err` with the reason
+    /// for anything else. Unset or empty is the default.
+    pub(crate) fn parse(text: Option<&str>) -> Result<Self, String> {
+        let Some(t) = text.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(Self::DEFAULT) };
+        if t.eq_ignore_ascii_case("old") {
+            return Ok(Self { steps: SkySteps::Old, ..Self::DEFAULT });
+        }
+        let Some(number) = t.strip_prefix("rise=") else {
+            return Err("only \"old\" and \"rise=<y>\" are known".to_string());
+        };
+        match number.parse::<f32>() {
+            Ok(rise) if rise.is_finite() && DAWN_GLOW_RISE_RANGE.contains(&rise) => Ok(Self { rise, ..Self::DEFAULT }),
+            Ok(_) => Err(format!("the rise is outside {DAWN_GLOW_RISE_RANGE:?}")),
+            Err(e) => Err(format!("the rise is not a number ({e})")),
+        }
+    }
+
+    /// The run's aid, read once from [`SKY_STEPS_AID`]. In tests the test's own
+    /// ([`SkyStepsAid::scoped`], [`SkySteps::scoped`]) or the defaults, whatever the environment
+    /// says.
+    pub(crate) fn get() -> Self {
+        #[cfg(test)]
+        {
+            TEST_SKY_STEPS.with(std::cell::Cell::get).unwrap_or(Self::DEFAULT)
+        }
+        #[cfg(not(test))]
+        {
+            static AID: std::sync::OnceLock<SkyStepsAid> = std::sync::OnceLock::new();
+            *AID.get_or_init(|| {
+                let text = crate::dev_aids::var(SKY_STEPS_AID);
+                match Self::parse(text.as_deref()) {
+                    Ok(aid) => {
+                        if aid.steps == SkySteps::Old {
+                            info!("{SKY_STEPS_AID}=old: the Physical sky's dawn and dusk terms as before #8403");
+                        } else if aid.rise != DAWN_GLOW_RISE_Y {
+                            info!("{SKY_STEPS_AID}: the dawn glow rises over a sun height of {} (shipped {DAWN_GLOW_RISE_Y})", aid.rise);
+                        }
+                        aid
+                    }
+                    Err(why) => {
+                        warn!("{SKY_STEPS_AID}={:?}: {why}; the defaults are used", text.unwrap_or_default());
+                        Self::DEFAULT
+                    }
+                }
+            })
+        }
+    }
+}
+
+impl SkyStepsAid {
+    /// `f` run with `aid` as this thread's aid.
+    #[cfg(test)]
+    pub(crate) fn scoped<R>(aid: Self, f: impl FnOnce() -> R) -> R {
+        let before = TEST_SKY_STEPS.with(|c| c.replace(Some(aid)));
+        let out = f();
+        TEST_SKY_STEPS.with(|c| c.set(before));
+        out
+    }
+}
+
+impl SkySteps {
+    /// The set this run takes ([`SkyStepsAid::get`]).
+    pub(crate) fn get() -> Self {
+        SkyStepsAid::get().steps
+    }
+
+    /// `f` run with `steps` as this thread's set, the rest of the aid at its defaults (tests
+    /// compare both sets in one test).
+    #[cfg(test)]
+    pub(crate) fn scoped<R>(steps: Self, f: impl FnOnce() -> R) -> R {
+        SkyStepsAid::scoped(SkyStepsAid { steps, ..SkyStepsAid::DEFAULT }, f)
+    }
+}
+
+/// Game hours after the climate's sunrise begin over which the dawn glow came in before #8403
+/// ([`dawn_glow_share`] with [`SkySteps::Old`]): a few minutes, so it did not switch on in one
+/// sky step [design]. Kept for the developer aid [`SKY_STEPS_AID`] only.
+pub(crate) const DAWN_GLOW_RAMP_HOURS: f32 = 0.05;
+
+/// The sun's height (the Bevy y of the unit direction toward it) over which the morning glow
+/// comes in after the climate's sunrise begins ([`dawn_hold`], a smoothstep from the sun's
+/// height at sunrise begin, 0 there): about 3.4°, 06:00 to 06:16 in the Mojave [design,
+/// #8403]. With the gate's own fall (atmo_luts.rs `TWILIGHT_GATE`) the glow then peaks at 0.647
+/// of its full near 06:12:45 and moves at most 0.040 of it per half game minute.
+///
+/// The trade-off [design, #8403]: the sunrise glow is weaker than before #8403 in exchange for no
+/// step. The clock hold before #8403 gave the full glow from 06:03 to about 06:06; over 05:30-07:00
+/// the glow's time integral (gate times hold) falls from 0.257 to 0.152 gate-hours, 41 % less (the
+/// curves' arithmetic in the Mojave sampled every 1/1200 h, as the test `sky_steps_table_8403`
+/// prints them; the largest change per half game minute from samples half a minute apart). Smaller
+/// rises keep more of it at the cost of a steeper rise (0.03: peak 0.938, 0.215 gate-hours, 0.092 a
+/// step; 0.04: 0.851, 0.193, 0.067; 0.05: 0.749, 0.172, 0.051; the clock hold before #8403: 1.0,
+/// 0.257, 0.167); the developer aid's `rise=<y>` ([`SKY_STEPS_AID`]) sets another for a run. For
+/// timing, the original's red overtakes its blue only between 06:10 and 06:30 [observed in the
+/// original, #8279, observer job o45x3_dawn_horizon_5857].
+pub(crate) const DAWN_GLOW_RISE_Y: f32 = 0.06;
+
+/// The sun's height (the Bevy y of the unit direction toward it) on the climate's own path at
+/// `hour` ([`fnv_world::sky::sun_direction`], as [`SkyState::sun_dir`] gives it without a code
+/// mod's override).
+pub(crate) fn climate_sun_y(c: &fnv_world::sky::Climate, hour: f32) -> f32 {
+    (game_to_bevy().rotation * Vec3::from_array(sun_direction(c, hour, SUN_SOUTH))).normalize_or(Vec3::Y).y
+}
+
+/// Whether `hour` lies in the half of the climate's sun path in which the sun climbs: from its
+/// lowest point in the night to its highest at midday ([`fnv_world::sky::sun_direction`]'s
+/// angle from 3π/2 round through 0 to π/2). The morning half: the dawn hold
+/// ([`dawn_glow_share`]), the glow's sunrise colours and the gate's dawn edge
+/// (`SkyState::twilight_colours`) belong to it, the rest to the evening [design, #8403]. At
+/// both ends the sun stands 81° from the horizon for every climate (the path's tilt is 9°), so
+/// the glow's gate is 0 there with either edge and the switch shows nothing for the climate's
+/// own sun, whatever the climate's hours (until #8403 the switch was at 00:00 and 12:00,
+/// inside the gate for a climate whose sunrise is near noon). Known limit: a code mod that
+/// sets the sun's direction moves the gate's sun but not the halves, so a sun pinned between
+/// heights -0.15 and -0.11 sees the gate step at the turning points (13:00 and 01:00 in the
+/// Mojave), where it was 0 before #8403; such a sun stepped at 00:00 and 12:00 before #8403
+/// already (the hold).
+pub(crate) fn sun_climbing(c: &fnv_world::sky::Climate, hour: f32) -> bool {
+    let (rise, set) = (c.sunrise.0, c.sunset.1);
+    let day = (set - rise).clamp(1e-3, 24.0 - 1e-3);
+    let t = (hour - rise).rem_euclid(24.0);
+    t < 0.5 * day || t >= day + 0.5 * (24.0 - day)
+}
+
+/// The share of the physical sky's twilight glow shown at `hour` (`SkyState::twilight_colours`)
+/// with the developer aid's set ([`SkySteps::get`]): [`dawn_hold`] with the run's rise, or with
+/// `old` the share before #8403 (0 until the climate's sunrise begins, then rising on the clock
+/// over [`DAWN_GLOW_RAMP_HOURS`]; 1 from noon).
+pub(crate) fn dawn_glow_share(c: &fnv_world::sky::Climate, hour: f32) -> f32 {
+    let aid = SkyStepsAid::get();
+    match aid.steps {
+        SkySteps::Smooth => dawn_hold(c, hour, aid.rise),
+        SkySteps::Old => {
+            let h = hour.rem_euclid(24.0);
+            if h >= 12.0 || !h.is_finite() {
+                return 1.0;
+            }
+            let begin = c.sunrise.0;
+            if h < begin {
+                return 0.0;
+            }
+            ((h - begin) / DAWN_GLOW_RAMP_HOURS).clamp(0.0, 1.0)
+        }
+    }
+}
+
+/// The dawn hold of the twilight glow at `hour` under climate `c`, the sun rising over the
+/// height `rise` ([`DAWN_GLOW_RISE_Y`]): in the morning half of the sun's path
+/// ([`sun_climbing`]) 0 until the climate's sunrise begins, then a smoothstep of the sun's
+/// height on the climate's own path ([`climate_sun_y`]) from its height at sunrise begin up to
+/// `rise`; 1 in the evening half, so the evening glow after sunset end is kept.
+///
+/// Continuous everywhere the glow can show: at sunrise begin it is 0 (the smoothstep starts
+/// at the sun's height there, 0 in exact arithmetic for every climate and in f32 0 or within a
+/// few 1e-8 of it after the turn into Bevy's axes); at the top of the sun's path, where the
+/// evening half begins, the sun is 81° up, far above `rise`, so it is already 1; and where the
+/// morning half begins, at the bottom of the path, it drops from 1 to 0 with the gate 0 there.
+/// The sun's height is the climate's, not [`SkyState::sun_dir`]'s: a code mod that sets the
+/// sun's direction does not move the hold (it would hold the glow at 0 all morning with the
+/// sun pinned under the horizon).
+///
+/// Why a hold [documented: FalloutNV.esm CLMT NVDefaultClimate TNAM, sunrise begin 36 = 06:00;
+/// observed: observer job o35_uw_dawn, world.md §6 "Night key beyond sunrise and sunset":
+/// the original's sky 45° up over Lake Mead is (5, 6, 11) at night, (9, 10, 17) at 05:32 and
+/// (66, 60, 77) at 06:02, while at dusk it is still (59, 51, 59) at 20:06, after sunset end].
+/// The glow's gate (atmo_luts.rs `TWILIGHT_GATE`) opens with the sun well under the horizon,
+/// and at 05:53 it drew a bright sunrise band along the whole horizon while the climate still
+/// says night (#5857). Whether the original shows any glow in the minutes just before 06:00
+/// is an observer check (docs/handoff/observer-checks/5857-dawn-horizon-before-sunrise.md)
+/// [hypothesis: none].
+///
+/// Why on the sun's height and not the clock (#8403): the clock ramp put the whole glow in
+/// over 06:00-06:03 while its gate was already fully open, a sixth of it per half game minute,
+/// with the slope switching on and off at once; a developer build's time-lapse measured the
+/// dawn sky's step starting at exactly 06:00 [observed, docs/design/graphics-enhanced.md].
+pub(crate) fn dawn_hold(c: &fnv_world::sky::Climate, hour: f32, rise: f32) -> f32 {
+    if !hour.is_finite() || !sun_climbing(c, hour) {
+        return 1.0;
+    }
+    let begin = c.sunrise.0;
+    let day = (c.sunset.1 - begin).clamp(1e-3, 24.0 - 1e-3);
+    if (hour - begin).rem_euclid(24.0) >= day {
+        // The climbing part of the night: before sunrise begins.
+        return 0.0;
+    }
+    let at_begin = climate_sun_y(c, begin);
+    let from = if at_begin.is_finite() { at_begin.clamp(0.0, rise * 0.5) } else { 0.0 };
+    smoothstep(from, rise, climate_sun_y(c, hour))
+}
+
+/// How much of the night's floor ([`SkyState::physical_horizon_color`] kept at least the
+/// weather's Fog colour) applies with the sun at height `sun_y`: none above
+/// [`HORIZON_NIGHT_FLOOR_Y`]`[0]`, all below `[1]`, a smoothstep between, so the horizon colour
+/// is continuous in value and slope where the floor comes and goes [design, #8403].
+pub(crate) fn horizon_night_floor(sun_y: f32) -> f32 {
+    let [from, to] = HORIZON_NIGHT_FLOOR_Y;
+    smoothstep(from, to, sun_y)
+}
+
+/// The sun heights over which the horizon colour's night floor comes in ([`horizon_night_floor`]):
+/// from -0.03 (none) to -0.08 (all), about 05:44-05:54 at dawn and 20:06-20:16 at dusk in the
+/// Mojave, around the switch at -0.05 before #8403 (05:50, 20:10), which put the floor in or out in
+/// one sky step [design, #8403].
+pub(crate) const HORIZON_NIGHT_FLOOR_Y: [f32; 2] = [-0.03, -0.08];
+
 /// The physical sky's twilight glow in the weather's colours (`atmo_luts::twilight_glow`,
 /// sky.wesl `twilight_glow`), added to [`eval_physical_sky`].
 pub(crate) fn twilight_glow(dir: Vec3, sun_dir: Vec3, clearness: f32, colours: crate::atmo_luts::TwilightColours) -> Vec3 {
@@ -423,6 +675,19 @@ pub(crate) fn light_unit() -> f32 {
 /// Material of every sky part: unlit, with the colour mapped through the inverse of the
 /// camera's tonemapper so the display value reaches the image-space grade (sky.wesl).
 pub type SkyMaterial = ExtendedMaterial<StandardMaterial, SkyDisplay>;
+
+/// Shared storage buffer carrying the live per-frame sun direction (`xyz`, `w = 1` active)
+/// for every sky part (`SkyDisplay::smooth_sun`). Updated in place via `ShaderBuffer`
+/// (`queue.write_buffer`) so the visible sun disc, glare, and moon glow glide every frame
+/// without mutating `Assets<SkyMaterial>` or recreating GPU bind groups (#897, #6175).
+#[derive(Resource, Clone)]
+pub struct SmoothSkySun(pub Handle<ShaderBuffer>);
+
+/// Pack a Bevy-space sun direction into the `smooth_sun` `vec4<f32>` (`w = 1` when valid).
+pub(crate) fn smooth_sun_value(dir: Vec3) -> [f32; 4] {
+    let d = dir.normalize_or_zero();
+    if d == Vec3::ZERO { [0.0; 4] } else { [d.x, d.y, d.z, 1.0] }
+}
 
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone, Default)]
 pub struct SkyDisplay {
@@ -444,6 +709,9 @@ pub struct SkyDisplay {
     #[texture(105)]
     #[sampler(106)]
     pub atmo_lut: Option<Handle<Image>>,
+    /// Live per-frame sun direction (`xyz`, `w > 0.5` when active; [`SmoothSkySun`]).
+    #[storage(107, read_only, visibility(fragment))]
+    pub smooth_sun: Handle<ShaderBuffer>,
 }
 
 /// What the sky's parts take besides their own colour (sky.wesl): the sky level, linear
@@ -492,7 +760,8 @@ pub struct SkyLight {
     /// night's lunar scatter strength (`update_sky`; 0 by day and without a moon).
     pub twilight: Vec4,
     /// Physical lighting only (zero otherwise): rgb the twilight glow's arch colour
-    /// ([`SkyState::twilight_colours`] `upper`); w unused.
+    /// ([`SkyState::twilight_colours`] `upper`); w the twilight gate's lower edge for the half of
+    /// the day ([`SkyState::twilight_gate_low`], sky.wesl `twilight_glow`'s `gate_low`; #8403).
     pub twilight_upper: Vec4,
     /// Visual preset sky overrides (`tone_presets.rs`): x sky brightness scale (1 unchanged),
     /// y sky saturation multiplier (1 unchanged).
@@ -557,7 +826,38 @@ impl Plugin for SkyPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "sky.wesl");
         app.add_plugins(MaterialPlugin::<SkyMaterial>::default());
+        app.add_systems(Update, sync_smooth_sun.after(update_sky));
     }
+}
+
+/// Write the live per-frame sun direction into [`SmoothSkySun`] in place (zero material
+/// mutation or bind-group recreation, #897, #6175), holding still indoors and while photo
+/// mode holds the view.
+pub fn sync_smooth_sun(
+    sky: Option<Res<SkyState>>,
+    smooth: Option<Res<SmoothSkySun>>,
+    buffers: Option<ResMut<Assets<ShaderBuffer>>>,
+    photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
+    mut last: Local<Option<[f32; 4]>>,
+) {
+    if photo.as_deref().is_some_and(|p| p.holds_view()) {
+        return;
+    }
+    let (Some(sky), Some(smooth), Some(mut buffers)) = (sky, smooth, buffers) else {
+        return;
+    };
+    if sky.interior.is_some() {
+        return;
+    }
+    let next = smooth_sun_value(sky.sun_light_dir());
+    if *last == Some(next) {
+        return;
+    }
+    if let Some(mut buf) = buffers.get_mut(&smooth.0) {
+        buf.clear();
+        buf.extend_from_slice(&[next]);
+        *last = Some(next);
+    };
 }
 
 /// Live session weather visual overrides synced from `fnv_game::Game` by
@@ -574,6 +874,28 @@ pub struct WeatherVisualOverrides {
     pub adapters: HashMap<u32, [Option<Option<Adapter>>; 6]>,
     /// `SetWeatherTransitionTimeOverride` transition length in real seconds (`None`: weather's own).
     pub transition_seconds: Option<f32>,
+}
+
+/// The game calendar's date (GameYear, GameMonth from 0, GameDay from 1) as a count of days
+/// from year 0: 365 a year and the months of `fnv_sim::clock::days_in_month`, so it goes up by
+/// one at each day the simulation rolls (`Calendar::roll_days`), the ends of months and years
+/// included [design, #7797]. The parts are read as the roll reads them (`as i64`), and a date a
+/// script wrote that is not one counts as the roll goes on from it: a day past its month's end
+/// as the month's last day, a month past 11 as December, a month below 0 as 31-day months.
+pub(crate) fn calendar_day_count(year: i64, month: i64, day: i64) -> f64 {
+    use fnv_sim::clock::days_in_month;
+    let m = month.min(11);
+    let before: i64 = if m < 0 { m.saturating_mul(31) } else { (0..m).map(|k| days_in_month(year, k)).sum() };
+    year as f64 * 365.0 + before as f64 + day.min(days_in_month(year, m)) as f64 - 1.0
+}
+
+/// The game clock the clouds' time jumps read ([`SkyState::note_calendar`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DayClock {
+    /// `fnv_sim::World::instance_id` of the simulation's world it was read from.
+    world: u64,
+    /// [`calendar_day_count`] * 24 plus the hour.
+    hours: f64,
 }
 
 #[derive(Resource, Clone)]
@@ -655,6 +977,11 @@ pub struct SkyState {
     /// shadow jump about once a real second. `None` until the clock is seen, and again
     /// after the hour is set another way. [engineering choice]
     sun_hour: Option<f32>,
+    /// `--play`: the game's clock from the calendar's date, which turns at midnight, and the
+    /// hour ([`Self::note_calendar`], [`Self::clock_hours`]). `days_passed` is the whole part
+    /// of GameDaysPassed there, which turns at whatever hour the game began (noon in a new
+    /// game) [design, #7797]. `None` until the calendar is noted.
+    day_clock: Option<DayClock>,
     /// A weather fade moves with every clock reading, not with the half-minute steps: the
     /// volumetric clouds are drawn ([`fade_cadence`]). Off, the steps' cadence.
     pub(crate) smooth_fade: bool,
@@ -673,8 +1000,15 @@ pub struct SkyState {
     rolls: u64,
     /// The weather rolls' random state (splitmix64; `--weather-seed`, kept in saves).
     pub rng: u64,
-    /// The whole game hour of the last volatility check.
-    hour_index: Option<i64>,
+    /// The whole game hour of the last volatility check on [`Self::clock_hours`], with the
+    /// clock's source ([`Self::clock_source`]): hours of two sources are not compared
+    /// [design, #7924].
+    hour_index: Option<(Option<u64>, i64)>,
+    /// `--play`: GameDaysPassed as it stood when [`Self::follow_game_clock`] last moved the
+    /// sky's hour, for the whole-day wait. It runs on with the hours, so the turn of its whole
+    /// part (`days_passed`, at the hour the game began) is no day passing [design, #7924].
+    /// `None` until then, and while it is `days_passed` with the hour reads as before.
+    days_at_step: Option<f32>,
     /// Gating globals' values as the simulation has them (`--play`).
     live_globals: HashMap<u32, f32>,
     /// A loaded game's weather: kept, without a roll, by the first list it is eligible in.
@@ -700,6 +1034,20 @@ pub struct SkyState {
     /// The direct and ambient light in display values, as [`update_sky`] last wrote the lights
     /// (both lighting modes; [`DisplayLights`]).
     pub display_lights: DisplayLights,
+    /// Active Code Mods 0.2 `weather-sky` folded override (`None` = empty-layer fast path).
+    pub codemod_override: Option<Box<crate::codemod_weather::CodemodSkyOverride>>,
+    /// Saved game clock while a live tool (the Visual Preset Editor) previews another time
+    /// of day (`set_preview_hour` / `clear_preview_hour`) [design, #7524]. Never written back
+    /// to the game simulation (`sky_follows_game`) or saves.
+    preview_clock: Option<PreviewClock>,
+}
+
+/// Saved clock state during a live tool's temporary time-of-day preview [design, #7524].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PreviewClock {
+    hour: f32,
+    sun_hour: Option<f32>,
+    clock_running: bool,
 }
 
 /// An overriding weather region of the worldspace and its weathers.
@@ -769,7 +1117,14 @@ impl Choice {
 /// resource absent counts as not saying indoors; a caller that needs the sky to call it outdoors
 /// checks that the sky is there.
 pub fn indoors(streamer: Option<&crate::world::Streamer>, sky: Option<&SkyState>) -> bool {
-    streamer.is_some_and(|s| s.interior.is_some()) || sky.is_some_and(|s| s.interior.is_some())
+    let streamer_vanilla_interior = streamer.is_some_and(|s| {
+        s.interior.is_some_and(|id| {
+            !(nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_BASE
+                ..nvf_play::codemods::host_api::phase3b::CODEMOD_INTERIOR_CELL_FORM_END)
+                .contains(&id)
+        })
+    });
+    streamer_vanilla_interior || sky.is_some_and(|s| s.interior.is_some())
 }
 
 /// Value of a gating global at `hour`: the simulation's value when it runs, else the
@@ -910,6 +1265,7 @@ impl SkyState {
             region_cell: None,
             clock_seen: false,
             sun_hour: None,
+            day_clock: None,
             smooth_fade: false,
             fade_given: 0.0,
             clock_ahead: 0.0,
@@ -918,6 +1274,7 @@ impl SkyState {
             rolls: 0,
             rng: seed,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: start.map(|_| wid),
             flash: [0.0; 3],
@@ -927,6 +1284,8 @@ impl SkyState {
             moonlight: None,
             cloud_upgrade: None,
             display_lights: DisplayLights::default(),
+            codemod_override: None,
+            preview_clock: None,
         })
     }
 
@@ -937,7 +1296,7 @@ impl SkyState {
     /// including an unfinished fade, without importing the old climate's roll lists.
     pub(crate) fn carry_weather_from(&mut self, from: &SkyState) {
         // The clock goes on in the same step: what it has read of it, and given the fade.
-        if self.hour == from.hour {
+        if self.hour == from.real_hour() {
             (self.clock_ahead, self.fade_given) = (from.clock_ahead, from.fade_given);
         }
         // A script's weather not held is the weather system's to change: into a worldspace
@@ -1019,7 +1378,8 @@ impl SkyState {
         self.placed = true;
         // Said here, not in `new`, which runs before the log is set up.
         if first {
-            info!("weather: the sky starts on day {:.0} at {:02}:{:02}", self.days_passed, self.hour as u32 % 24, (self.hour.fract() * 60.0) as u32);
+            let real_hour = self.real_hour();
+            info!("weather: the sky starts on day {:.0} at {:02}:{:02}", self.days_passed, real_hour as u32 % 24, (real_hour.fract() * 60.0) as u32);
         }
         if first && !self.regions.is_empty() {
             let names: Vec<String> = self
@@ -1110,7 +1470,7 @@ impl SkyState {
     /// The entries of the list followed that a roll draws from now.
     fn eligible_now(&self) -> Vec<WeatherChoice> {
         let (list, _) = self.list();
-        let h = self.hour;
+        let h = self.real_hour();
         let entries: Vec<WeatherChoice> = list.iter().map(Choice::entry).collect();
         eligible(&entries, |g| {
             let gate = list.iter().find_map(|c| c.global.as_ref().filter(|x| x.id == g))?;
@@ -1126,6 +1486,7 @@ impl SkyState {
         if self.pinned || !self.placed {
             return;
         }
+        let real_hour = self.real_hour();
         let src = self.source.map(|i| self.regions[i].region.form_id);
         let el = self.eligible_now();
         let key = (src, el.iter().map(|w| w.weather).collect::<Vec<u32>>());
@@ -1135,7 +1496,7 @@ impl SkyState {
         if self.keep_once && self.clock_seen {
             self.keep_once = false;
             self.rolled_for = Some(key);
-            self.hour_index = Some((self.days_passed as f64 * 24.0 + self.hour as f64).floor() as i64);
+            self.hour_index = Some(self.hour_index_now());
             self.pick = self.weather.form_id;
             info!("weather: kept through a short fast travel (tweak)");
             return;
@@ -1155,9 +1516,9 @@ impl SkyState {
                 info!("weather: {} kept from the saved game ({})", self.name_of(p), self.list().1);
             }
         }
-        let idx = (self.days_passed as f64 * 24.0 + self.hour as f64).floor() as i64;
+        let (source, idx) = self.hour_index_now();
         if why.is_none() && self.climate.volatility > 0 {
-            if let Some(prev) = self.hour_index.filter(|&p| idx > p) {
+            if let Some((_, prev)) = self.hour_index.filter(|&(s, p)| s == source && idx > p) {
                 for _ in prev..idx.min(prev + 24) {
                     if roll_due(self.climate.volatility, next_unit(&mut self.rng)) {
                         why = Some("by the climate's volatility");
@@ -1166,7 +1527,7 @@ impl SkyState {
                 }
             }
         }
-        self.hour_index = Some(idx);
+        self.hour_index = Some((source, idx));
         if let Some(why) = why {
             let u = next_unit(&mut self.rng);
             if let Some(p) = roll(&el, u) {
@@ -1179,8 +1540,8 @@ impl SkyState {
                     self.name_of(p),
                     el.len(),
                     self.list().1,
-                    self.hour as u32 % 24,
-                    (self.hour.fract() * 60.0) as u32
+                    real_hour as u32 % 24,
+                    (real_hour.fract() * 60.0) as u32
                 );
             }
             self.rolled_for = Some(key);
@@ -1222,7 +1583,7 @@ impl SkyState {
     /// turns round where it stands; to a third one, it fades from whichever of the two
     /// shows more (crossing a region's edge and back mid-fade jumped the whole way).
     fn switch_to(&mut self, w: Weather, instant: bool) {
-        let h = self.hour;
+        let h = self.real_hour();
         self.fade_to(w, instant);
         info!("weather: {} at {:02}:{:02}", self.weather.edid.as_deref().unwrap_or("?"), h as u32, (h.fract() * 60.0) as u32);
         self.changed = true;
@@ -1315,6 +1676,108 @@ impl SkyState {
         self.changed = true;
     }
 
+    /// Whether a temporary live-tool time-of-day preview override is active [design, #7524].
+    pub fn is_previewing_hour(&self) -> bool {
+        self.preview_clock.is_some()
+    }
+
+    /// The original outdoor hour saved when the active temporary preview began, if any.
+    pub fn preview_saved_hour(&self) -> Option<f32> {
+        self.preview_clock.map(|c| c.hour)
+    }
+
+    /// The real (non-preview) game hour: the saved clock hour while a live tool previews
+    /// another time of day, or [`Self::hour`] otherwise [design, #7524]. Non-visual
+    /// observers (Code Mods weather ticks, cloud atmosphere jump tracking, worldspace
+    /// rebuilds) read this so preview scrubbing never perturbs simulation state.
+    pub fn real_hour(&self) -> f32 {
+        self.preview_clock.map_or(self.hour, |c| c.hour)
+    }
+
+    /// Carry the real (non-preview) clock state from `from` onto a rebuilt [`SkyState`]
+    /// (`worldspace.rs::carry_sky`) [design, #7524].
+    pub(crate) fn carry_clock_from(&mut self, from: &SkyState) {
+        self.clock_running = from.preview_clock.map_or(from.clock_running, |c| c.clock_running);
+        if self.hour == from.real_hour() {
+            self.sun_hour = from.preview_clock.map_or(from.sun_hour, |c| c.sun_hour);
+        }
+        // The game's clock as it stood, so a rebuild moves it by nothing [design, #7797].
+        self.day_clock = from.day_clock;
+        self.days_at_step = from.days_at_step;
+    }
+
+    /// `--play` (`sky_follows_game`): note the game's calendar, read from the simulation's
+    /// world `world` (`fnv_sim::World::instance_id`), for [`Self::clock_hours`]: the date's
+    /// [`calendar_day_count`] * 24 plus GameHour, so the same moment of a game gives the same
+    /// clock in any session [design, #7797]. GameHour is taken as `FineClock::advance` (the
+    /// clock of every frame) takes it: as stored, also outside 0..24 (a script can write 25 at
+    /// 23:00, and the date rolls only at the next advance; -1 counts up to 0 with no roll), so
+    /// the clock runs on through both; a GameHour that is not finite counts as 0, as there. A
+    /// part beyond ±1e7 (only an absurd value a script wrote) is not noted, and the clock holds.
+    pub(crate) fn note_calendar(&mut self, c: &fnv_sim::clock::Calendar, world: u64) {
+        const LIMIT: i64 = 10_000_000;
+        let (year, month, day) = (c.year as i64, c.month as i64, c.day as i64);
+        let hour = if c.hour.is_finite() { f64::from(c.hour) } else { 0.0 };
+        if [year, month, day].iter().any(|v| v.unsigned_abs() > LIMIT as u64) || hour.abs() > LIMIT as f64 {
+            return;
+        }
+        self.day_clock = Some(DayClock { world, hours: calendar_day_count(year, month, day) * 24.0 + hour });
+    }
+
+    /// The game clock in hours for the clouds' time jumps (cloud_archetypes.rs
+    /// `advance_cloud_atmosphere`), the climate's volatility hour ([`Self::follow_climate`])
+    /// and the code mods' weather tick (codemod_anim.rs `weather_clock_quantum`): continuous through noon and midnight in ordinary play, a
+    /// step for a wait, a sleep, a fast travel or a script setting the clock. From the noted
+    /// calendar ([`Self::note_calendar`]); before any note (and in the time-lapse, whose clock,
+    /// `update_sky`, turns `days_passed` at midnight itself) `days_passed` * 24 plus the hour
+    /// [design, #7797].
+    pub(crate) fn clock_hours(&self) -> f64 {
+        self.day_clock.map_or_else(|| f64::from(self.days_passed) * 24.0 + f64::from(self.real_hour()), |d| d.hours)
+    }
+
+    /// Which clock [`Self::clock_hours`] reads: `None` for `days_passed` * 24 plus the hour,
+    /// else the simulation world the calendar was noted from. Clocks of two sources are not
+    /// compared (cloud_archetypes.rs `CloudAtmosphereState::follow_clock_source`): the first
+    /// note, and a restored save, whose globals arrive in a new world under the loading screen
+    /// (nvf-play script.rs `restore_save`), are no time jump [design, #7797].
+    pub(crate) fn clock_source(&self) -> Option<u64> {
+        self.day_clock.map(|d| d.world)
+    }
+
+    /// The whole game hour the climate's volatility counts ([`Self::clock_hours`], which runs
+    /// on through noon and midnight) and the clock's source [design, #7924].
+    fn hour_index_now(&self) -> (Option<u64>, i64) {
+        (self.clock_source(), self.clock_hours().floor() as i64)
+    }
+
+    /// Temporarily preview `hour` outdoors without rolling weather, advancing `days_passed`,
+    /// or mutating the game simulation clock (`sky_follows_game` skips syncing while active)
+    /// [design, #7524]. Returns `false` indoors or on non-finite input.
+    pub fn set_preview_hour(&mut self, hour: f32) -> bool {
+        if self.interior.is_some() || !hour.is_finite() {
+            return false;
+        }
+        if self.preview_clock.is_none() {
+            self.preview_clock = Some(PreviewClock { hour: self.hour, sun_hour: self.sun_hour, clock_running: self.clock_running });
+            self.clock_running = false;
+        }
+        self.hour = hour.rem_euclid(24.0);
+        self.sun_hour = None;
+        self.changed = true;
+        true
+    }
+
+    /// End any temporary time-of-day preview and restore the saved `(hour, sun_hour,
+    /// clock_running)` [design, #7524]. Returns the restored hour if a preview was active.
+    pub fn clear_preview_hour(&mut self) -> Option<f32> {
+        let saved = self.preview_clock.take()?;
+        self.hour = saved.hour;
+        self.sun_hour = saved.sun_hour;
+        self.clock_running = saved.clock_running;
+        self.changed = true;
+        Some(saved.hour)
+    }
+
     /// Keep the weather through the next change the sky would make (the Improved Weather
     /// tweak's short trip).
     pub fn keep_weather_once(&mut self) {
@@ -1329,9 +1792,12 @@ impl SkyState {
         let h_now = hour.rem_euclid(24.0);
         let day = days_passed.floor();
         let ahead = (hour - self.hour).rem_euclid(24.0);
-        let total_forward = (day - self.days_passed) * 24.0 + (h_now - self.hour);
+        // The hours GameDaysPassed moved since the sky's last step: its whole part turns at
+        // the hour the game began while the hour wraps at midnight, so without the last
+        // step's GameDaysPassed (`days_at_step`) the two are added [design, #7924].
+        let total_forward = self.days_at_step.map_or((day - self.days_passed) * 24.0 + (h_now - self.hour), |at| (days_passed - at) * 24.0);
         // An exact whole-day wait (24h, 48h, ...) repeats `GameHour` so `ahead < 1/120`
-        // even though `days_passed` advanced by >= 1 full day [design, #5483].
+        // even though GameDaysPassed advanced by >= 1 full day [design, #5483].
         let whole_day_wait = ahead < 1.0 / 120.0 && total_forward >= 24.0 - 1.0 / 120.0;
         // While the volume is drawn an ongoing fade also moves between the steps, by the
         // interval since the last clock reading, so the cloud field and its cached sunlight
@@ -1346,15 +1812,18 @@ impl SkyState {
         }
         if whole_day_wait {
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.advance_fade((total_forward - self.fade_given).max(0.0));
             self.set_hour(hour, true);
         } else if (1.0 / 120.0..12.0).contains(&ahead) {
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.advance_fade((ahead - self.fade_given).max(0.0));
             self.set_hour(hour, false);
         } else if ahead >= 12.0 {
             // The game's clock was set back (or far on): a jump, not time passing.
             self.days_passed = day;
+            self.days_at_step = Some(days_passed);
             self.set_hour(hour, true);
         }
         // Between the steps the sun light still moves with the clock (`sun_hour`).
@@ -1371,7 +1840,15 @@ impl SkyState {
     /// Direction towards the sun light, in Bevy's axes (also below the horizon), from
     /// [`Self::sun_light_hour`]: what `update_sky` hands [`aim_sun`].
     pub(crate) fn sun_light_dir(&self) -> Vec3 {
+        if let Some(dir) = self.codemod_override.as_deref().and_then(|o| o.sun_direction_game) {
+            return game_to_bevy().rotation * Vec3::from_array(dir);
+        }
         game_to_bevy().rotation * Vec3::from_array(sun_direction(&self.climate, self.sun_light_hour(), SUN_SOUTH))
+    }
+
+    /// Sun elevation above the horizon in degrees at [`Self::sun_light_hour`].
+    pub(crate) fn sun_light_elevation(&self) -> f32 {
+        self.sun_elevation_at(self.sun_light_hour())
     }
 
     /// Physical lighting's gain on the directional light as `update_sky` sets it now
@@ -1384,11 +1861,10 @@ impl SkyState {
     /// Advance a weather fade by `hours` of game time.
     fn advance_fade(&mut self, hours: f32) {
         if self.prev.is_some() {
-            let secs = self
+            let length = self
                 .weather_visual_overrides
                 .transition_seconds
-                .unwrap_or_else(|| self.weather.transition_seconds());
-            let length = secs * GAME_HOURS_PER_SECOND;
+                .map_or_else(|| self.weather.transition_hours(), |secs| secs * GAME_HOURS_PER_SECOND);
             self.fade = if length > 0.0 { (self.fade + hours / length).min(1.0) } else { 1.0 };
             if self.fade >= 1.0 {
                 self.prev = None;
@@ -1407,11 +1883,26 @@ impl SkyState {
     /// A weather colour at the current hour, blended across a weather fade, with any
     /// live session `SetWeatherRGBColor` overrides applied.
     pub fn color(&self, ty: ColorType) -> [f32; 3] {
+        if let Some(ov) = self.codemod_override.as_deref() {
+            let overridden = match ty {
+                ColorType::SkyUpper => ov.sky_zenith,
+                ColorType::Horizon => ov.sky_horizon,
+                ColorType::SkyLower => ov.sky_lower,
+                ColorType::Sun => ov.sun_color,
+                ColorType::Ambient => ov.ambient_color,
+                ColorType::Sunlight => ov.directional_color,
+                ColorType::Fog => ov.fog_color,
+                _ => None,
+            };
+            if let Some(rgb) = overridden {
+                return rgb;
+            }
+        }
         self.color_at(ty, self.hour)
     }
 
-    /// [`Self::color`] at `hour` instead of the hour now (the same weathers, fade and session
-    /// overrides).
+    /// Weather color at `hour`, including weather session overrides but excluding the
+    /// current Code Mod layer. This also supplies the time-sampled sky lookup.
     pub fn color_at(&self, ty: ColorType, hour: f32) -> [f32; 3] {
         let of = |w: &Weather| w.color_with(&self.climate, ty, hour, self.weather_visual_overrides.colors.get(&w.form_id));
         let cur = of(&self.weather);
@@ -1426,9 +1917,12 @@ impl SkyState {
 
     /// A colour type now as stored (0..255 per channel, blended on the bytes;
     /// `fnv_world::sky::Weather::color_bytes`), blended across a weather fade, with any
-    /// live session `SetWeatherRGBColor` overrides applied.
+    /// live session `SetWeatherRGBColor` overrides applied. Reads [`Self::real_hour`] so
+    /// gameplay stealth detection and script `GetCurrentSkyColor` queries stay isolated from
+    /// a live tool's temporary time-of-day preview [design, #7524].
     pub fn color_bytes(&self, ty: ColorType) -> [f32; 3] {
-        let of = |w: &Weather| w.color_bytes_with(&self.climate, ty, self.hour, self.weather_visual_overrides.colors.get(&w.form_id));
+        let hour = self.real_hour();
+        let of = |w: &Weather| w.color_bytes_with(&self.climate, ty, hour, self.weather_visual_overrides.colors.get(&w.form_id));
         let cur = of(&self.weather);
         match &self.prev {
             Some(p) => {
@@ -1442,6 +1936,9 @@ impl SkyState {
     /// Cloud layer `layer`'s colour for `w` at the current hour, with any live session
     /// `SetWeatherRGBColor` type-2 (`PNAM`) overrides applied.
     pub fn cloud_color_for(&self, w: &Weather, layer: usize) -> [f32; 3] {
+        if let Some(tint) = self.codemod_override.as_deref().and_then(|o| o.cloud_tint) {
+            return tint;
+        }
         w.cloud_color_with(&self.climate, layer, self.hour, self.weather_visual_overrides.cloud_colors.get(&w.form_id))
     }
 
@@ -1506,17 +2003,29 @@ impl SkyState {
     pub fn fog(&self) -> Option<(f32, f32, f32)> {
         let fog_of = |w: &Weather| w.fog_at_with(&self.climate, self.hour, self.weather_fog_overrides.get(&w.form_id).copied());
         let cur = fog_of(&self.weather);
-        let prev = match &self.prev {
-            Some(p) => fog_of(p),
-            None => return cur.map(|(n, f)| (n, f, 1.0)),
+        let base = match &self.prev {
+            Some(p) => {
+                let prev = fog_of(p);
+                let t = self.fade;
+                match (prev, cur) {
+                    (Some((pn, pf)), Some((n, f))) => Some((pn + (n - pn) * t, pf + (f - pf) * t, 1.0)),
+                    (Some((n, f)), None) => Some((n, f, 1.0 - t)),
+                    (None, Some((n, f))) => Some((n, f, t)),
+                    (None, None) => None,
+                }
+            }
+            None => cur.map(|(n, f)| (n, f, 1.0)),
         };
-        let t = self.fade;
-        match (prev, cur) {
-            (Some((pn, pf)), Some((n, f))) => Some((pn + (n - pn) * t, pf + (f - pf) * t, 1.0)),
-            (Some((n, f)), None) => Some((n, f, 1.0 - t)),
-            (None, Some((n, f))) => Some((n, f, t)),
-            (None, None) => None,
+        if let Some(ov) = self.codemod_override.as_deref() {
+            if ov.fog_start.is_some() || ov.fog_end.is_some() || ov.fog_density.is_some() {
+                let (bn, bf, bs) = base.unwrap_or((500.0, 10_000.0, 1.0));
+                let near = ov.fog_start.unwrap_or(bn);
+                let far = ov.fog_end.unwrap_or(bf).max(near + 1.0);
+                let strength = ov.fog_density.map_or(bs, |d| d.clamp(0.0, 1.0));
+                return Some((near, far, strength));
+            }
         }
+        base
     }
 
     /// Fog power now (the weather's FNAM day/night power, blended across a weather fade;
@@ -1567,6 +2076,9 @@ impl SkyState {
 
     /// Switch between interior lighting (`Some`) and the worldspace's sky (`None`).
     pub fn set_interior(&mut self, lighting: Option<fnv_world::lighting::CellLighting>) {
+        if lighting.is_some() {
+            self.clear_preview_hour();
+        }
         self.interior = lighting;
         // Every Travel calls this, including same-cell exterior moves [design, #2531;
         // world.rs::travel]. Recheck the destination without repeating startup logs.
@@ -1691,14 +2203,65 @@ impl SkyState {
     /// gives a blue upper sky (hue 226-242, saturation 0.26-0.39) and Fog a pale lilac one
     /// (hue 262-272, saturation 0.09-0.13) [hypothesis: worked from that simulation of our
     /// own shader].
+    ///
+    /// Before the climate's sunrise begins the glow is held off ([`dawn_glow_share`]), so the
+    /// dawn sky shows no sunrise colours while the climate still says night (#5857); after it
+    /// the glow comes in with the sun's height (#8403).
+    ///
+    /// Morning and evening are the halves of the sun's path ([`sun_climbing`]; until #8403 the
+    /// split was at 00:00 and 12:00, which the developer aid's `old` keeps): the sunrise key, the
+    /// hold and the gate's dawn edge in the half in which the sun climbs, the sunset key and the
+    /// gate's evening edge in the other ([`Self::twilight_gate_low`]) [design, #8403].
     pub(crate) fn twilight_colours(&self) -> crate::atmo_luts::TwilightColours {
         let c = &self.climate;
-        let key = if self.hour.rem_euclid(24.0) < 12.0 { (c.sunrise.0 + c.sunrise.1) * 0.5 } else { (c.sunset.0 + c.sunset.1) * 0.5 };
-        let scale = self.sky_scale();
+        let morning = match SkySteps::get() {
+            SkySteps::Smooth => sun_climbing(c, self.hour),
+            SkySteps::Old => self.hour.rem_euclid(24.0) < 12.0,
+        };
+        let key = if morning { (c.sunrise.0 + c.sunrise.1) * 0.5 } else { (c.sunset.0 + c.sunset.1) * 0.5 };
+        let scale = self.sky_scale() * dawn_glow_share(c, self.hour);
         crate::atmo_luts::TwilightColours {
             horizon: Vec3::from_array(self.color_at(ColorType::Horizon, key)) * scale,
             upper: Vec3::from_array(self.color_at(ColorType::Fog, key)) * scale,
+            gate_low: self.twilight_gate_low(),
         }
+    }
+
+    /// The twilight gate's lower edge now (atmo_luts.rs `twilight_gate`; the dome, the aerial
+    /// perspective, the image-based light, the clouds' sky light and the log take it): in the
+    /// evening half of the sun's path ([`sun_climbing`] false) `TWILIGHT_GATE[0]` (-0.15), so the
+    /// dusk glow lasts to about 20:29 in the Mojave; in the morning half `TWILIGHT_GATE_LOW_DAWN`
+    /// (-0.11, as before #8403), so the gate of the air's lean before sunrise is unchanged (the
+    /// colour it leans toward, [`Self::physical_horizon_color`], still takes the night floor's
+    /// blend over 05:44-05:54 and, from 06:00, the dawn hold's glow); with the developer aid's
+    /// `old` -0.11 in both [design, #8403]. The switch falls where the climate's sun is 81° from
+    /// the horizon, so the gate is 0 there with either edge (not for a code mod's pinned sun:
+    /// [`sun_climbing`]).
+    pub(crate) fn twilight_gate_low(&self) -> f32 {
+        match SkySteps::get() {
+            SkySteps::Old => crate::atmo_luts::TWILIGHT_GATE_LOW_BEFORE_8403,
+            SkySteps::Smooth if sun_climbing(&self.climate, self.hour) => crate::atmo_luts::TWILIGHT_GATE_LOW_DAWN,
+            SkySteps::Smooth => crate::atmo_luts::TWILIGHT_GATE[0],
+        }
+    }
+
+    /// The physical sky's twilight glow at this hour, for the log (Physical lighting,
+    /// outdoors): `twilight glow x<g> (gate <a> with the sun at <e>°, dawn hold <d>, sunrise
+    /// begins hh:mm)`, g = a × d × the sky's clearness, the gate atmo_luts.rs
+    /// `twilight_gate` and the hold [`dawn_glow_share`] (#5857).
+    pub(crate) fn twilight_line(&self) -> String {
+        let sun_y = self.sun_dir().normalize_or(Vec3::Y).y;
+        let clearness = self.physical_sky_clearness();
+        let gate = crate::atmo_luts::twilight_gate(self.twilight_gate_low(), sun_y, 1.0);
+        let hold = dawn_glow_share(&self.climate, self.hour);
+        let begin = self.climate.sunrise.0.rem_euclid(24.0);
+        format!(
+            "twilight glow x{:.2} (gate {gate:.2} with the sun at {:.1}°, dawn hold {hold:.2}, sunrise begins {:02}:{:02})",
+            gate * hold * clearness.clamp(0.0, 1.0),
+            self.sun_elevation(),
+            begin as u32,
+            (begin.fract() * 60.0).round() as u32 % 60
+        )
     }
 
     /// The level direction at right angles to the sun's azimuth (Bevy axes; `sun_dir` the
@@ -1729,8 +2292,19 @@ impl SkyState {
         let phys_horizon = eval_physical_sky(horizon_ray, sun_dir, clearness) + twilight_glow(horizon_ray, sun_dir, clearness, self.twilight_colours());
         let weather_fog = Vec3::from_array(self.color(ColorType::Fog));
         let mut col = weather_fog.lerp(phys_horizon, phys_weight);
-        if sun_dir.y < -0.05 {
-            col = col.max(weather_fog);
+        match SkySteps::get() {
+            // Before #8403: the night's floor switched on at once at a sun height of -0.05.
+            SkySteps::Old => {
+                if sun_dir.y < -0.05 {
+                    col = col.max(weather_fog);
+                }
+            }
+            SkySteps::Smooth => {
+                let night = horizon_night_floor(sun_dir.y);
+                if night > 0.0 {
+                    col = col.lerp(col.max(weather_fog), night);
+                }
+            }
         }
         col.to_array()
     }
@@ -1770,7 +2344,8 @@ impl SkyState {
             night: Vec4::ZERO,
             // The twilight glow's colours, only where the physical sky is drawn.
             twilight: if clearness > 0.0 { twilight.horizon.extend(0.0) } else { Vec4::ZERO },
-            twilight_upper: if clearness > 0.0 { twilight.upper.extend(0.0) } else { Vec4::ZERO },
+            // w: the gate's lower edge, which the shader takes as a value (#8403).
+            twilight_upper: if clearness > 0.0 { twilight.upper.extend(twilight.gate_low) } else { Vec4::ZERO },
             preset: Vec4::new(1.0, 1.0, 0.0, 0.0),
         }
     }
@@ -1791,12 +2366,28 @@ impl SkyState {
 
     /// Direction towards the sun, in Bevy's axes (also below the horizon).
     pub fn sun_dir(&self) -> Vec3 {
+        if let Some(dir) = self.codemod_override.as_deref().and_then(|o| o.sun_direction_game) {
+            return game_to_bevy().rotation * Vec3::from_array(dir);
+        }
         game_to_bevy().rotation * Vec3::from_array(sun_direction(&self.climate, self.hour, SUN_SOUTH))
     }
 
     /// Direction towards the sun, in game axes (also below the horizon).
     pub fn sun_dir_game(&self) -> [f32; 3] {
+        if let Some(dir) = self.codemod_override.as_deref().and_then(|o| o.sun_direction_game) {
+            return dir;
+        }
         sun_direction(&self.climate, self.hour, SUN_SOUTH)
+    }
+
+    /// Direction towards the sun at [`Self::real_hour`], in game axes, so non-visual
+    /// gameplay checks (`detection.rs`) stay isolated from a live tool's temporary
+    /// time-of-day preview [design, #7524].
+    pub fn real_sun_dir_game(&self) -> [f32; 3] {
+        if let Some(dir) = self.codemod_override.as_deref().and_then(|o| o.sun_direction_game) {
+            return dir;
+        }
+        sun_direction(&self.climate, self.real_hour(), SUN_SOUTH)
     }
 
     /// Compass heading of the sun in degrees (0 north, 90 east).
@@ -1862,6 +2453,11 @@ impl SkyState {
     /// `Weather::cloud_offset` when `CloudUpgrade.ini` is absent, otherwise modulated
     /// by `CloudUpgradeConfig`.
     pub fn cloud_offset(&self, weather: &Weather, layer: usize, secs: f64) -> f32 {
+        if let Some(ov) = self.codemod_override.as_deref() {
+            if ov.cloud_speed.is_some() {
+                return ov.cloud_phase;
+            }
+        }
         match self.cloud_upgrade {
             Some(cfg) => cfg.cloud_offset(weather, layer, secs),
             None => weather.cloud_offset(layer, secs),
@@ -2080,10 +2676,24 @@ impl CloudLayer {
         self.layer
     }
 
+    /// The texture this shape shows now: set 0 the current weather's layer, set 1 the layer of
+    /// the weather fading out, as [`update_clouds`] picks them (volumetric_clouds.rs keeps a
+    /// backdrop the volume's cover left out on the main view by it).
+    pub(crate) fn texture<'a>(&self, sky: &'a SkyState) -> Option<&'a str> {
+        let w = if self.set == 0 { Some(&sky.weather) } else { sky.prev.as_ref() }?;
+        w.cloud_textures.get(self.layer)?.as_deref()
+    }
+
     /// A layer of set 0 showing nothing yet, for other modules' tests.
     #[cfg(test)]
     pub(crate) fn for_test(layer: usize) -> Self {
         CloudLayer { layer, set: 0, shows: None }
+    }
+
+    /// A layer of the given set showing nothing yet, for other modules' tests.
+    #[cfg(test)]
+    pub(crate) fn for_test_in(layer: usize, set: usize) -> Self {
+        CloudLayer { layer, set, shows: None }
     }
 }
 
@@ -2248,11 +2858,24 @@ pub fn setup_sky(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<SkyMaterial>>,
     mut images: ResMut<Assets<Image>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
     mut textures: ResMut<TextureCache>,
     data: Res<GameData>,
     sky: Res<SkyState>,
     map: Option<Res<bevy::light::DirectionalLightShadowMap>>,
+    existing_smooth: Option<Res<SmoothSkySun>>,
 ) {
+    let smooth_sun = match existing_smooth {
+        Some(existing) => existing.0.clone(),
+        None => {
+            let handle = buffers.add(ShaderBuffer::new(
+                vec![smooth_sun_value(sky.sun_light_dir())],
+                RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+            ));
+            commands.insert_resource(SmoothSkySun(handle.clone()));
+            handle
+        }
+    };
     let sun_tex = sky.climate.sun_texture.as_deref().and_then(|t| textures.get(t, true, &data, &mut images, None));
     let glare_tex = sky.climate.sun_glare_texture.as_deref().and_then(|t| textures.get(t, true, &data, &mut images, None));
     let atmosphere = sky_shapes(&data, "meshes\\sky\\atmosphere.nif").into_iter().next().unwrap_or_else(fallback_dome);
@@ -2271,6 +2894,7 @@ pub fn setup_sky(
             let mut m = sky_material(StandardMaterial::default(), 2.0);
             m.extension.sun_texture = sun_tex;
             m.extension.glare_texture = glare_tex.clone();
+            m.extension.smooth_sun = smooth_sun.clone();
             m
         })),
         sky_transform(Vec3::ZERO),
@@ -2292,6 +2916,7 @@ pub fn setup_sky(
                         1.0,
                     );
                     m.extension.glare_texture = glare_tex.clone();
+                    m.extension.smooth_sun = smooth_sun.clone();
                     m
                 })),
                 // Inside the atmosphere dome, which writes depth ([`CLOUD_INSET`]).
@@ -2329,6 +2954,7 @@ pub fn setup_sky(
                     // Additive (NiAlphaProperty ONE/ONE): the texture's alpha weighs the
                     // colour only where the shader flags set Alpha_Texture (sky.wesl).
                     m.extension.light.params.y = if shape.alpha_texture { 1.0 } else { 0.0 };
+                    m.extension.smooth_sun = smooth_sun.clone();
                     m
                 })),
                 Transform { rotation: game_to_bevy().rotation, scale: Vec3::splat(0.9 * SKY_INNER / radius), ..default() },
@@ -2351,7 +2977,11 @@ pub fn setup_sky(
             Name::new("Moon disc"),
             MoonDisc { phases, shown: None },
             Mesh3d(meshes.add(Mesh::from(Rectangle::new(MOON_SIZE, MOON_SIZE)))),
-            MeshMaterial3d(materials.add(moon_material())),
+            MeshMaterial3d(materials.add({
+                let mut m = moon_material();
+                m.extension.smooth_sun = smooth_sun.clone();
+                m
+            })),
             Transform::from_scale(Vec3::ZERO),
             NotShadowCaster,
             NotShadowReceiver,
@@ -2360,7 +2990,12 @@ pub fn setup_sky(
     let mut sun = commands.spawn((
         Name::new("Sun"),
         Sun,
-        DirectionalLight { illuminance: PI * light_unit(), shadow_maps_enabled: sky.shadows, ..default() },
+        DirectionalLight {
+            illuminance: PI * light_unit(),
+            shadow_maps_enabled: sky.shadows,
+            shadow_depth_bias: SUN_DEPTH_BIAS,
+            ..default()
+        },
         Transform::IDENTITY,
         // A light's shadow casters are the entities on its layers; it lights the views
         // whose layers meet its own, so the main and the reflection camera as before.
@@ -2372,6 +3007,13 @@ pub fn setup_sky(
         sun.insert(shadow_cascades(sky.shadow_distance, sky.shadow_reach, sky.shadow_layout, map_side(map.as_deref())));
     }
 }
+
+/// Depth bias for the sun's directional light, game units (#6216; the first-person arms shade has
+/// its own finer `player_body::ARMS_SHADE_DEPTH_BIAS`):
+/// Bevy's metre-scale default (`0.02` m) scaled by [`crate::flashlight::UNITS_PER_METRE`]
+/// (`70.0` units/m = `1.4` game units), matching `flashlight.rs` (`SPOT_DEPTH_BIAS`) [design].
+/// The normal bias (`1.8`) already scales by `cascade.texel_size` in Bevy's shader.
+pub const SUN_DEPTH_BIAS: f32 = DirectionalLight::DEFAULT_SHADOW_DEPTH_BIAS * crate::flashlight::UNITS_PER_METRE;
 
 /// How far toward the sun each of the sun's shadow cascades reaches before its casters
 /// are squashed onto its near plane, past the nearest of the view's slice (game units).
@@ -2415,6 +3057,84 @@ pub fn reach_toward_sun(mut suns: Query<&mut bevy::light::Cascades, With<Sun>>) 
     }
 }
 
+/// Project a caster's local AABB onto the sun's light-space `(lx, ly)` axes, returning its
+/// projected 2D centre and base half-extents (before adding any cascade-specific filter margin).
+#[inline]
+fn project_caster_bounds(
+    aabb: &bevy::camera::primitives::Aabb,
+    at: &GlobalTransform,
+    lx: Vec3,
+    ly: Vec3,
+) -> (Vec2, Vec2) {
+    let place = at.affine();
+    let world_c = Vec3::from(place.transform_point3a(aabb.center));
+    let centre = Vec2::new(lx.dot(world_c), ly.dot(world_c));
+    let c0 = Vec3::from(place.matrix3.x_axis);
+    let c1 = Vec3::from(place.matrix3.y_axis);
+    let c2 = Vec3::from(place.matrix3.z_axis);
+    let half = Vec3::from(aabb.half_extents);
+    let base_reach = Vec2::new(
+        Vec3::new(lx.dot(c0), lx.dot(c1), lx.dot(c2)).abs().dot(half),
+        Vec3::new(ly.dot(c0), ly.dot(c1), ly.dot(c2)).abs().dot(half),
+    );
+    (centre, base_reach)
+}
+
+/// Precompute each active sun cascade's 2D light-space frustum-slice convex hull before
+/// `SimulationLightSystems::CheckLightVisibility` so `check_dir_light_mesh_visibility`
+/// rejects out-of-slice casters *before* marking them `ViewVisibility::VISIBLE` (preventing
+/// ~5,500 trimmed meshes from flip-flopping visibility between drawn and held cascade
+/// frames and churning GPU mesh instance buffers) [design].
+#[allow(clippy::type_complexity)]
+pub fn prepare_sun_slice_hulls(
+    suns: Query<(Entity, &bevy::light::Cascades, &CascadeShadowConfig, &GlobalTransform), With<Sun>>,
+    views: Query<(&GlobalTransform, &Projection)>,
+    share: Option<Res<crate::shadow_rate::MirrorShadowShare>>,
+    hold: Option<Res<bevy::pbr::HoldDirectionalShadowMaps>>,
+    skip: Option<Res<bevy::light::NvfSkipDirLightShadowView>>,
+    slice_hulls: Option<ResMut<bevy::light::NvfDirLightSliceHulls>>,
+) {
+    let Some(mut slice_hulls) = slice_hulls else { return };
+    slice_hulls.entries.clear();
+    let shared_mirror = share.as_ref().and_then(|s| s.0).map(|(_, mirror)| mirror);
+    let held_mask = skip.as_ref().map_or(0, |s| s.held_mask) | hold.as_ref().map_or(0, |h| h.0);
+    for (light_entity, cascades, config, light) in &suns {
+        let light_from_world = Mat3::from_quat(light.rotation()).transpose();
+        let lx = bevy::math::Vec3A::from(light_from_world.row(0));
+        let ly = bevy::math::Vec3A::from(light_from_world.row(1));
+        let lx3 = light_from_world.row(0);
+        let ly3 = light_from_world.row(1);
+        let near_bounds = std::iter::once(config.minimum_distance).chain(config.bounds.iter().map(|b| b * (1.0 - config.overlap_proportion)));
+        let bounds: Vec<(f32, f32)> = near_bounds.zip(config.bounds.iter().copied()).collect();
+        for (view, cs) in &cascades.cascades {
+            if shared_mirror == Some(*view) || skip.as_ref().is_some_and(|s| s.skips(*view)) {
+                continue;
+            }
+            let Ok((at, projection)) = views.get(*view) else { continue };
+            let world_from_view = at.affine();
+            let mut per_cascade = Vec::with_capacity(cs.len());
+            for (cascade_idx, (c, &(near, far))) in cs.iter().zip(&bounds).enumerate() {
+                if cascade_idx < 32 && (held_mask & (1u32 << cascade_idx)) != 0 {
+                    per_cascade.push(None);
+                    continue;
+                }
+                let outline = hull(projection.get_frustum_corners(-near, -far).map(|p| {
+                    let wp = Vec3::from(world_from_view.transform_point3a(p));
+                    Vec2::new(lx3.dot(wp), ly3.dot(wp))
+                }));
+                let edges = outline_edges(&outline);
+                per_cascade.push(Some(bevy::light::NvfDirLightSliceHull {
+                    lx,
+                    ly,
+                    margin: SLICE_MARGIN_TEXELS * c.texel_size,
+                    edges,
+                }));
+            }
+            slice_hulls.entries.push((light_entity, *view, per_cascade));
+        }
+    }
+}
+
 /// Drop the sun's casters that cannot shade anything a cascade covers. Seen from the sun,
 /// a caster shades a receiver only if it covers it, and a cascade's receivers all lie in
 /// the slice of the camera's view it was fitted to; Bevy draws everything in the square
@@ -2423,28 +3143,75 @@ pub fn reach_toward_sun(mut suns: Query<&mut bevy::light::Cascades, With<Sun>>) 
 /// outline, for the shadow filter's reach.
 #[allow(clippy::type_complexity)]
 pub fn sun_casters_over_slice(
-    mut suns: Query<(&mut bevy::camera::visibility::CascadesVisibleEntities, &bevy::light::Cascades, &CascadeShadowConfig, &GlobalTransform), With<Sun>>,
+    mut suns: Query<(Entity, &mut bevy::camera::visibility::CascadesVisibleEntities, &bevy::light::Cascades, &CascadeShadowConfig, &GlobalTransform), With<Sun>>,
     views: Query<(&GlobalTransform, &Projection)>,
     casters: Query<(&bevy::camera::primitives::Aabb, &GlobalTransform, Has<crate::grass::GrassChunk>)>,
     share: Option<Res<crate::shadow_rate::MirrorShadowShare>>,
     hold: Option<Res<bevy::pbr::HoldDirectionalShadowMaps>>,
+    slice_hulls: Option<Res<bevy::light::NvfDirLightSliceHulls>>,
+    mut projected_cache: Local<bevy::ecs::entity::EntityHashMap<Option<(Vec2, Vec2, bool)>>>,
 ) {
     let shared_mirror = share.as_ref().and_then(|s| s.0).map(|(_, mirror)| mirror);
     let held_mask = hold.as_ref().map_or(0, |h| h.0);
-    for (mut visible, cascades, config, light) in &mut suns {
+    let slice_hulls = slice_hulls.as_deref();
+    for (light_entity, mut visible, cascades, config, light) in &mut suns {
         let light_from_world = Mat3::from_quat(light.rotation()).transpose();
-        let lx = Vec3A::from(light_from_world.row(0));
-        let ly = Vec3A::from(light_from_world.row(1));
+        let lx = light_from_world.row(0);
+        let ly = light_from_world.row(1);
         let near_bounds = std::iter::once(config.minimum_distance).chain(config.bounds.iter().map(|b| b * (1.0 - config.overlap_proportion)));
         let bounds: Vec<(f32, f32)> = near_bounds.zip(config.bounds.iter().copied()).collect();
-        let mut jobs: Vec<(&mut Vec<Entity>, Vec<(Vec2, Vec2, f32)>, Vec2, Vec2, f32, bool)> = Vec::new();
-        let mut total_entities = 0usize;
+        // Count active (non-shared, non-held, not already inline-culled) cascades so a
+        // zero/single-cascade frame avoids hash table insertion overhead while multi-cascade
+        // fallback frames reuse each caster's projected bounds across cascades [design].
+        let active_cascades: usize = visible
+            .entities
+            .iter()
+            .filter(|(view, _)| shared_mirror != Some(**view) && views.contains(**view))
+            .filter_map(|(view, lists)| cascades.cascades.get(view).map(|cs| (view, lists, cs)))
+            .map(|(view, lists, cs)| {
+                let pre_culled = slice_hulls.and_then(|h| {
+                    h.entries.iter().find(|(l, v, _)| *l == light_entity && *v == *view).map(|(_, _, list)| list.as_slice())
+                });
+                lists
+                    .iter()
+                    .zip(cs)
+                    .zip(&bounds)
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        !(*idx < 32 && (held_mask & (1u32 << *idx)) != 0)
+                            && !pre_culled.and_then(|p| p.get(*idx)).is_some_and(Option::is_some)
+                    })
+                    .count()
+            })
+            .sum();
+        let has_pre_culled_far = visible.entities.iter().any(|(view, lists)| {
+            shared_mirror != Some(*view)
+                && slice_hulls
+                    .and_then(|h| h.entries.iter().find(|(l, v, _)| *l == light_entity && *v == *view))
+                    .is_some_and(|(_, _, pre)| {
+                        lists.iter().enumerate().skip(1).any(|(idx, list)| {
+                            !list.entities.is_empty()
+                                && !(idx < 32 && (held_mask & (1u32 << idx)) != 0)
+                                && pre.get(idx).is_some_and(Option::is_some)
+                        })
+                    })
+        });
+        if active_cascades == 0 && !has_pre_culled_far {
+            continue;
+        }
+        let use_cache = active_cascades > 1;
+        if use_cache {
+            projected_cache.clear();
+        }
         for (view, lists) in visible.entities.iter_mut() {
             // `shadow_rate::share_mirror_casters` runs right after this system and replaces
             // the shared mirror's caster lists with the main camera's lists [design].
             if shared_mirror == Some(*view) {
                 continue;
             }
+            let pre_culled = slice_hulls.and_then(|h| {
+                h.entries.iter().find(|(l, v, _)| *l == light_entity && *v == *view).map(|(_, _, list)| list.as_slice())
+            });
             let (Ok((at, projection)), Some(cs)) = (views.get(*view), cascades.cascades.get(view)) else { continue };
             let world_from_view = at.affine();
             for (cascade_idx, ((list, c), (near, far))) in lists.iter_mut().zip(cs).zip(&bounds).enumerate() {
@@ -2452,75 +3219,51 @@ pub fn sun_casters_over_slice(
                 if cascade_idx < 32 && (held_mask & (1u32 << cascade_idx)) != 0 {
                     continue;
                 }
-                if list.entities.is_empty() {
+                // Already slice-culled inline during `check_dir_light_mesh_visibility` [design].
+                // Still strip grass chunks from Cascade 1+ so foreground grass only casts in Cascade 0.
+                if pre_culled.and_then(|p| p.get(cascade_idx)).is_some_and(Option::is_some) {
+                    if cascade_idx > 0 {
+                        list.entities.retain(|e| !casters.get(*e).is_ok_and(|(_, _, is_grass)| is_grass));
+                    }
                     continue;
                 }
                 let outline = hull(projection.get_frustum_corners(-near, -far).map(|p| {
-                    let wp = world_from_view.transform_point3a(p);
+                    let wp = Vec3::from(world_from_view.transform_point3a(p));
                     Vec2::new(lx.dot(wp), ly.dot(wp))
                 }));
-                let (mut min_p, mut max_p) = (Vec2::splat(f32::INFINITY), Vec2::splat(f32::NEG_INFINITY));
-                for &p in &outline {
-                    min_p = min_p.min(p);
-                    max_p = max_p.max(p);
-                }
                 let edges = outline_edges(&outline);
                 let margin = SLICE_MARGIN_TEXELS * c.texel_size;
-                total_entities += list.entities.len();
-                // Grass casts shadows only into near-field Cascade 0 (bounded shadow cost,
-                // crisp foreground tuft grounding under Physical lighting) [design, #6075].
-                jobs.push((&mut list.entities, edges, min_p, max_p, margin, cascade_idx > 0));
-            }
-        }
-        let casters_ref = &casters;
-        if jobs.len() >= 2 && total_entities >= 128 {
-            if let Some(pool) = bevy::tasks::ComputeTaskPool::try_get() {
-                pool.scope(|scope| {
-                    for (entities, edges, min_p, max_p, margin, no_grass) in jobs {
-                        scope.spawn(async move {
-                            cull_sun_cascade(casters_ref, lx, ly, entities, &edges, min_p, max_p, margin, no_grass);
+                if use_cache {
+                    list.entities.retain(|e| {
+                        let projected = *projected_cache.entry(*e).or_insert_with(|| {
+                            casters.get(*e).ok().map(|(aabb, at, is_grass)| {
+                                let (centre, base_reach) = project_caster_bounds(aabb, at, lx, ly);
+                                (centre, base_reach, is_grass)
+                            })
                         });
-                    }
-                });
-                continue;
+                        let Some((centre, base_reach, is_grass)) = projected else { return true };
+                        // Grass casts shadows only into near-field Cascade 0 (bounded shadow cost,
+                        // crisp foreground tuft grounding under Physical lighting) [design, #6075].
+                        if is_grass && cascade_idx > 0 {
+                            return false;
+                        }
+                        overlaps_edges(&edges, centre, base_reach + Vec2::splat(margin))
+                    });
+                } else {
+                    list.entities.retain(|e| {
+                        let Ok((aabb, at, is_grass)) = casters.get(*e) else { return true };
+                        // Grass casts shadows only into near-field Cascade 0 (bounded shadow cost,
+                        // crisp foreground tuft grounding under Physical lighting) [design, #6075].
+                        if is_grass && cascade_idx > 0 {
+                            return false;
+                        }
+                        let (centre, base_reach) = project_caster_bounds(aabb, at, lx, ly);
+                        overlaps_edges(&edges, centre, base_reach + Vec2::splat(margin))
+                    });
+                }
             }
-        }
-        for (entities, edges, min_p, max_p, margin, no_grass) in jobs {
-            cull_sun_cascade(casters_ref, lx, ly, entities, &edges, min_p, max_p, margin, no_grass);
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn cull_sun_cascade(
-    casters: &Query<(&bevy::camera::primitives::Aabb, &GlobalTransform, Has<crate::grass::GrassChunk>)>,
-    lx: Vec3A,
-    ly: Vec3A,
-    entities: &mut Vec<Entity>,
-    edges: &[(Vec2, Vec2, f32)],
-    min_p: Vec2,
-    max_p: Vec2,
-    margin: f32,
-    no_grass: bool,
-) {
-    entities.retain(|e| {
-        let Ok((aabb, at, is_grass)) = casters.get(*e) else { return true };
-        if is_grass && no_grass {
-            return false;
-        }
-        let place = at.affine();
-        let world_c = place.transform_point3a(aabb.center);
-        let centre = Vec2::new(lx.dot(world_c), ly.dot(world_c));
-        let half = aabb.half_extents;
-        let reach = Vec2::new(
-            Vec3A::new(lx.dot(place.matrix3.x_axis), lx.dot(place.matrix3.y_axis), lx.dot(place.matrix3.z_axis)).abs().dot(half) + margin,
-            Vec3A::new(ly.dot(place.matrix3.x_axis), ly.dot(place.matrix3.y_axis), ly.dot(place.matrix3.z_axis)).abs().dot(half) + margin,
-        );
-        if centre.x + reach.x < min_p.x || centre.x - reach.x > max_p.x || centre.y + reach.y < min_p.y || centre.y - reach.y > max_p.y {
-            return false;
-        }
-        overlaps_edges(edges, centre, reach)
-    });
 }
 
 /// How far past a slice's outline a caster still counts, in the cascade's shadow-map
@@ -2819,7 +3562,14 @@ pub fn update_clouds(
         };
         let new_texture = cl.shows != Some(w.form_id);
         let c = sky.cloud_color_for(w, cl.layer);
-        let color = LinearRgba::new(c[0], c[1], c[2], alpha);
+        let eff_alpha = if let Some(ov) = sky.codemod_override.as_deref() {
+            let op = ov.cloud_opacity.unwrap_or(1.0);
+            let cov = ov.cloud_coverage.unwrap_or(1.0);
+            (alpha * op * cov).clamp(0.0, 1.0)
+        } else {
+            alpha
+        };
+        let color = LinearRgba::new(c[0], c[1], c[2], eff_alpha);
         // Each set scrolls at its own weather's ONAM speeds (modulated when
         // `CloudUpgrade.ini` is present), so a fade blends the two weathers' layers each
         // moving at its own rate (fnv_world::sky::Weather::cloud_scroll).
@@ -2897,7 +3647,9 @@ pub fn update_night_sky(
         return;
     }
     let indoors = sky.interior.is_some();
-    let sun_dir = game_to_bevy().rotation * Vec3::from_array(sun_direction(&sky.climate, sky.hour, SUN_SOUTH));
+    // Move the moon disc smoothly every frame with the game clock (`sun_light_dir`),
+    // while keeping its texture/alpha material refresh on the sky's half-minute cadence (#6175).
+    let sun_dir = sky.sun_light_dir();
     let (star_vis, moon_vis) = if indoors { (0.0, 0.0) } else { sky.night_visibility() };
     let refresh = *last != Some((sky.hour, sky.days_passed));
     *last = Some((sky.hour, sky.days_passed));
@@ -3009,6 +3761,25 @@ pub fn interior_clip(sky: Res<SkyState>, mut cam: Query<&mut Projection, With<Fl
 /// [design: docs/design/tweaks.md].
 const NO_FOG_FAR: f32 = 1_000_000.0;
 
+/// Log where the outdoor light and grade come from (the climate, the weather, its adapters
+/// and the worldspace's image space, each with the plugins that carry it) whenever one of
+/// them changes outdoors: `sky: sources: ...` (`fnv_world::imagespace::grade_sources`). A
+/// player's report (#6054) showed a mod's climate and a weather whose fog and grade were
+/// not the record's, without the plugin that changed them.
+pub fn tell_grade_sources(world: Option<Res<WorldData>>, sky: Option<Res<SkyState>>, mut told: Local<Option<(u32, u32, Option<u32>)>>) {
+    let (Some(world), Some(sky)) = (world, sky) else { return };
+    if sky.interior.is_some() {
+        return;
+    }
+    let now = (sky.climate.form_id, sky.weather.form_id, sky.world_image_space_id);
+    if *told == Some(now) {
+        return;
+    }
+    *told = Some(now);
+    let climate = Some(now.0).filter(|&c| c != 0);
+    info!("sky: sources: {}", fnv_world::imagespace::grade_sources(world.lo, world.schema, climate, now.1, now.2));
+}
+
 /// The sky's colours now, for GetCurrentSkyColor (`fnv_game::nvse_jg9`); populated in
 /// interiors as well as exteriors [observed: `w6_t1_09_jg_sky_color_interior`,
 /// `docs/spec-notes/ext-jg9.md` §6].
@@ -3078,12 +3849,12 @@ pub(crate) fn apply_cell_fog_scaled(
             } else {
                 (l.fog_far * scale).max(near + 1.0)
             };
-            fog.falloff = crate::fog::falloff(near, far, l.fog_power, false, 1.0);
+            fog.falloff = crate::fog::falloff(near, far, crate::fog::interior_power(l.fog_power), false, 1.0);
         } else {
             // Unset interior fog range (e.g. 0..0) or preset cleared fog: disable fog via
             // alpha 0, matching exterior weathers (`Weather::fog_at`).
             fog.color = color.with_alpha(0.0);
-            fog.falloff = crate::fog::falloff(0.0, NO_FOG_FAR, l.fog_power, false, 1.0);
+            fog.falloff = crate::fog::falloff(0.0, NO_FOG_FAR, crate::fog::interior_power(l.fog_power), false, 1.0);
         }
     } else {
         let range = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog());
@@ -3140,8 +3911,10 @@ pub fn update_sky(
         Option<Res<nvf_play::creator::CreatorMenu>>,
         Option<Res<nvf_play::photo_mode::PhotoMode>>,
     ),
-    mut last_fair_sun: Local<([f32; 2], Option<[f32; 5]>)>,
+    mut last_fair_sun: Local<([f32; 2], Option<[f32; 6]>)>,
 ) {
+    let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::SkyNs);
+    crate::codemod_probe::add(crate::codemod_probe::K::SkyPasses, 1);
     let mut cam = cam;
     // What the image space modifiers on the screen do to the Sunlight Dimmer and the
     // Emissive Mult (image-modifiers.md §11), on top of the image space's.
@@ -3151,7 +3924,7 @@ pub fn update_sky(
     let cam_pos = cam_t.translation;
     let to_bevy = game_to_bevy();
     let unit = light_unit();
-    if sky.time_scale > 0.0 && sky.clock_running && sky.interior.is_none() {
+    if sky.time_scale > 0.0 && sky.clock_running && sky.interior.is_none() && !sky.is_previewing_hour() {
         sky.clock_seen = true;
         let dt = time.delta_secs() * sky.time_scale;
         let h = sky.hour + dt;
@@ -3175,14 +3948,12 @@ pub fn update_sky(
     let in_studio = volume.3.as_deref().is_some_and(nvf_play::creator::CreatorMenu::in_studio);
     let preset_vals = volume.2.as_deref().map_or_else(crate::tone_presets::SceneVisualValues::default, |t| t.effective_values(in_studio));
     let preset_light = preset_vals.lighting.resolve(sky.interior.is_some(), sky.sun_elevation());
-    let preset_atmo = preset_vals.atmosphere;
-    // What the refresh below applies from the preset. Outdoors the sun's multiplier is not in
-    // it: the exterior sun light is set every frame before the refresh's early return. Indoors
-    // the directional light is set only in the refresh, so there it is. (The blend follows
-    // `sun_elevation`, from the sky's hour: under --play that moves in the half-minute steps
-    // that set `sky.changed` anyway.)
-    let key_sun = if sky.interior.is_some() { preset_light.sun } else { 1.0 };
-    let preset_key = [key_sun, preset_light.sky, preset_light.ambient, preset_atmo.fog_density, preset_atmo.sky_saturation];
+    let preset_atmo = preset_vals.atmosphere.resolve(sky.interior.is_some(), sky.sun_elevation());
+    let active_curve = crate::lights::active_tone_curve(volume.2.as_deref(), in_studio);
+    // What the refresh below applies from the preset: sun (scales the exterior sun disc/glare
+    // and the interior directional light), sky, ambient, fog_density, sky_saturation, and the
+    // active tonemapping curve code (which selects the sky's inverse curve in `tone_input.wesl`).
+    let preset_key = [preset_light.sun, preset_light.sky, preset_light.ambient, preset_atmo.fog_density, preset_atmo.sky_saturation, active_curve.code()];
     let preset_changed = last_fair_sun.1.is_none_or(|prev| {
         prev.iter().zip(preset_key.iter()).any(|(a, b)| (a - b).abs() > 1e-4 || (*a == 1.0) != (*b == 1.0))
     });
@@ -3190,6 +3961,9 @@ pub fn update_sky(
         last_fair_sun.1 = Some(preset_key);
     }
     let changed = std::mem::take(&mut sky.changed) || preset_changed;
+    if changed {
+        crate::codemod_probe::add(crate::codemod_probe::K::SkyChanged, 1);
+    }
     if let Some(l) = sky.interior {
         if !changed {
             return;
@@ -3248,7 +4022,12 @@ pub fn update_sky(
     let light_dir = sky.sun_light_dir();
     let moon_mult = sky.moon_brightness_multiplier();
     if let Ok((mut light, mut t)) = sun.single_mut() {
-        let base_full = PI * unit * sky.sun_scale() * sun_mod;
+        let dir_mult = sky
+            .codemod_override
+            .as_deref()
+            .and_then(|o| o.directional_intensity)
+            .unwrap_or(1.0);
+        let base_full = PI * unit * sky.sun_scale() * sun_mod * dir_mult;
         let full = if preset_light.sun == 1.0 { base_full } else { base_full * preset_light.sun };
         aim_sun(&mut light, &mut t, light_dir, to_bevy.rotation * Vec3::Y, full, moon_mult);
         // The display lighting's illuminance, whatever the mode (DisplayLights).
@@ -3277,8 +4056,15 @@ pub fn update_sky(
 
     // Daylight on every sky part that takes it (see SkyLight).
     let mut light = sky.light(fair_sun, fair_disc);
+    light.glow.w = active_curve.code();
     let flash = Vec3::from_array(sky.flash);
     light.glow += flash.extend(0.0);
+    // Align the sky dome's sun disc and sun glare with `[lighting] sun` (bit-identical at 1.0)
+    // [design, #7524].
+    if preset_light.sun != 1.0 {
+        light.sun = (light.sun.truncate() * preset_light.sun).extend(light.sun.w);
+        light.glare = (light.glare.truncate() * preset_light.sun).extend(light.glare.w);
+    }
     // Physical lighting night lunar scatter strength (0 by day, on new/absent moon, or outside
     // Physical lighting), packed into `twilight.w` so SkyLight keeps its 11-vec4 std140 layout.
     let phys_moon = if nvf_assets::authored::physical_pbr() && !crate::lights::display_clip() && sky.climate.has_moon() {
@@ -3302,9 +4088,10 @@ pub fn update_sky(
         let old = m.extension.light;
         // The night sky detail's fields are night_sky.rs's own: kept as they are.
         let new = SkyLight { params: light.params.with_y(old.params.y).with_z(old.params.z).with_w(old.params.w), moon: old.moon, night: old.night, ..light };
-        let same = |a: Vec4, b: Vec4| if ended { a == b } else { a.abs_diff_eq(b, 1e-3) };
+        let exact = ended || preset_changed;
+        let same = |a: Vec4, b: Vec4| if exact { a == b } else { a.abs_diff_eq(b, 1e-3) };
         let same_preset = |a: Vec4, b: Vec4| {
-            if ended || (a.x == 1.0) != (b.x == 1.0) || (a.y == 1.0) != (b.y == 1.0) {
+            if exact || (a.x == 1.0) != (b.x == 1.0) || (a.y == 1.0) != (b.y == 1.0) {
                 a == b
             } else {
                 a.abs_diff_eq(b, 1e-3)
@@ -3359,8 +4146,13 @@ pub fn update_sky(
         sky.display_lights.sun_color = display_color;
     }
     let amb = sky.color(ColorType::Ambient);
+    let amb_mult = sky
+        .codemod_override
+        .as_deref()
+        .and_then(|o| o.ambient_intensity)
+        .unwrap_or(1.0);
     ambient.color = crate::lights::display_ambient([amb[0] + flash.x, amb[1] + flash.y, amb[2] + flash.z].map(crate::lights::linear_to_display));
-    ambient.brightness = if preset_light.ambient == 1.0 { unit * AMBIENT_SHARE } else { unit * AMBIENT_SHARE * preset_light.ambient };
+    ambient.brightness = if preset_light.ambient == 1.0 { unit * AMBIENT_SHARE * amb_mult } else { unit * AMBIENT_SHARE * preset_light.ambient * amb_mult };
     (sky.display_lights.ambient_color, sky.display_lights.ambient_brightness) = (ambient.color, ambient.brightness);
 
     // No fog: the fog colour's alpha scales the whole effect, so zero turns it off.
@@ -3390,6 +4182,9 @@ pub fn update_sky(
             g.tint[2],
             g.tint_amount
         );
+        if nvf_assets::authored::physical_pbr() && sky.interior.is_none() {
+            info!("sky: {}", sky.twilight_line());
+        }
     }
 }
 
@@ -3660,6 +4455,7 @@ mod tests {
             region_cell: None,
             clock_seen: false,
             sun_hour: None,
+            day_clock: None,
             smooth_fade: false,
             fade_given: 0.0,
             clock_ahead: 0.0,
@@ -3668,6 +4464,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(SAVED),
             flash: [0.0; 3],
@@ -3677,6 +4474,8 @@ mod tests {
             moonlight: None,
             cloud_upgrade: None,
             display_lights: DisplayLights::default(),
+            codemod_override: None,
+            preview_clock: None,
         };
         sky.place(Some(None), false);
         assert_eq!((sky.rolls, sky.pick), (0, SAVED), "the first look keeps the saved weather");
@@ -3737,6 +4536,7 @@ mod tests {
             region_cell: None,
             clock_seen: false,
             sun_hour: None,
+            day_clock: None,
             smooth_fade: false,
             fade_given: 0.0,
             clock_ahead: 0.0,
@@ -3745,6 +4545,7 @@ mod tests {
             rolls: 0,
             rng: DEFAULT_WEATHER_SEED,
             hour_index: None,
+            days_at_step: None,
             live_globals: HashMap::new(),
             resume: Some(HELD),
             flash: [0.0; 3],
@@ -3754,6 +4555,8 @@ mod tests {
             moonlight: None,
             cloud_upgrade: None,
             display_lights: DisplayLights::default(),
+            codemod_override: None,
+            preview_clock: None,
         }
     }
 
@@ -4030,6 +4833,20 @@ mod tests {
         let weather = Weather { form_id: 0x1234, trans_delta: Some(255), ..Default::default() };
         sky.script_weather(weather, [None; 6], false, true);
         sky
+    }
+
+    /// A weather of Trans Delta 0 is not at once: it fades over 0.01 game hours, 1.2 s at
+    /// TimeScale 30 [observed: #5491].
+    #[test]
+    fn a_trans_delta_0_weather_fades_over_a_hundredth_of_an_hour() {
+        let mut sky = sky_started_on_held();
+        sky.set_hour(12.0, true);
+        sky.script_weather(Weather { form_id: 0x1234, trans_delta: Some(0), ..Default::default() }, [None; 6], false, true);
+        assert!(sky.prev.is_some());
+        sky.advance_fade(0.005);
+        assert!((sky.fade - 0.5).abs() < 1e-4, "{}", sky.fade);
+        sky.advance_fade(0.005);
+        assert!(sky.prev.is_none());
     }
 
     #[test]
@@ -4754,6 +5571,31 @@ mod tests {
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
     }
 
+    /// #5330: an interior of Calvert Mansion's kind (made-up values: fog 0..2,000, power 0.5,
+    /// no template) gets a straight-line fog from 0 to 2,000; the stored power is not drawn.
+    #[test]
+    fn interior_fog_draws_a_straight_line_with_a_stored_power_under_one() {
+        let room = fnv_world::lighting::CellLighting {
+            fog_color: [80, 64, 40],
+            fog_near: 0.0,
+            fog_far: 2000.0,
+            fog_power: 0.5,
+            directional_fade: 1.0,
+            ..Default::default()
+        };
+        let mut sky = SkyState::default();
+        sky.set_interior(Some(room));
+        let mut fog = DistanceFog::default();
+        apply_cell_fog(&sky, &mut fog, 1.0, false);
+        assert_eq!(fog.color.alpha(), 1.0);
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.0, false, 1.0));
+        match fog.falloff {
+            FogFalloff::Atmospheric { extinction, .. } => assert_eq!(extinction, Vec3::new(0.0, 2000.0, 1.0)),
+            FogFalloff::Linear { start, end } => assert_eq!((start, end), (0.0, 2000.0)),
+            other => panic!("unexpected fog falloff {other:?}"),
+        }
+    }
+
     #[test]
     fn interior_zero_fog_range_disables_fog_instead_of_clamping_to_one_unit() {
         // Synthetic reproduction of #3038: an interior cell with no lighting template and
@@ -4836,7 +5678,8 @@ mod tests {
         sky.set_interior(Some(neg_near));
         apply_cell_fog(&sky, &mut fog, 1.0, false);
         assert_eq!(fog.color.alpha(), 1.0);
-        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.2, false, 1.0));
+        // The stored power 1.2 is not drawn indoors (#5330, fog.rs `interior_power`).
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(0.0, 2000.0, 1.0, false, 1.0));
 
         // No Interior Fog tweak on an active interior range keeps opaque colour with NO_FOG_FAR.
         let tweaked = fnv_world::lighting::CellLighting {
@@ -4849,7 +5692,7 @@ mod tests {
         sky.set_interior(Some(tweaked));
         apply_cell_fog(&sky, &mut fog, 1.0, true);
         assert_eq!(fog.color.alpha(), 1.0);
-        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(27.0, NO_FOG_FAR, 1.7, false, 1.0));
+        assert_fog_falloff(&fog.falloff, &crate::fog::falloff(27.0, NO_FOG_FAR, 1.0, false, 1.0));
     }
     #[test]
     fn physical_sun_pcss_size_is_none_off_physical_and_softens_at_golden_hour() {
@@ -4904,7 +5747,7 @@ mod tests {
         let branch = &body[no_blocker..];
         let branch = &branch[..branch.find('}').expect("the branch's end")];
         assert!(
-            branch.contains("return sample_shadow_map(light_local, depth, array_index, frag_coord_xy, texel_size);"),
+            branch.contains("return sample_shadow_map(light_local, depth, array_index, frag_coord_xy, texel_size, false);"),
             "the no-blocker branch filters: {branch}"
         );
         assert!(!branch.contains("return 1.0"), "never lit at once: {branch}");
@@ -4959,5 +5802,1005 @@ mod tests {
         assert!(near.is_finite() && far.is_finite() && far > near && far > 90_000.0 * 4_000.0, "{near} {far}");
         apply_cell_fog_scaled(&out, &mut fog, 1.0, false, 1e-35, 1.0, 1.0);
         assert_eq!(fog.color.alpha(), 0.0);
+    }
+
+    #[test]
+    fn sun_depth_bias_and_temporal_filter_are_scaled_to_game_units() {
+        const SPOT_SHADOW_TEXEL_SIZE: f32 = 0.013_427_734;
+        assert!((SUN_DEPTH_BIAS - 1.4).abs() < 1e-5, "0.02 m * 70 u/m = 1.4 u: {SUN_DEPTH_BIAS}");
+        const {
+            assert!(SUN_DEPTH_BIAS > DirectionalLight::DEFAULT_SHADOW_DEPTH_BIAS * 10.0);
+            assert!(
+                crate::player_body::ARMS_SHADE_DEPTH_BIAS > DirectionalLight::DEFAULT_SHADOW_DEPTH_BIAS * 5.0
+                    && crate::player_body::ARMS_SHADE_DEPTH_BIAS < SUN_DEPTH_BIAS * 0.5
+            );
+        }
+        // A Rust copy of the maths of `calculate_uv_offset_scale_jimenez_fourteen` in
+        // engine/vendor/bevy_pbr/src/render/shadow_sampling.wesl (#6216), with `blur_size` 1
+        // and the result in texels (not divided by the map's side). The maths is not compiled
+        // or run from the shader here, so a change to that function must be repeated in this
+        // closure by hand; `the_temporal_filter_takes_the_light_kind_from_its_caller` below
+        // reads the shader's source for the flag. Since #7061 the caller passes `is_spot`.
+        let temporal_texels = |texel_size: f32, world_view: bool, is_spot: bool| {
+            let is_world_dir = world_view && !is_spot;
+            let texel_m = if is_world_dir { (texel_size / crate::flashlight::UNITS_PER_METRE).max(0.00390625) } else { texel_size };
+            let f = 0.015 + (texel_m - 0.00390625) / (0.022949219 - 0.00390625) * (0.035 - 0.015);
+            f / texel_m
+        };
+        // Cascade 0 @ 2048 (~0.7 u/texel): restores Bevy's ~2.1 texel radius instead of ~1.05.
+        let c0 = temporal_texels(0.7, true, false);
+        assert!(c0 > 1.8 && c0 < 2.5, "C0 temporal radius: {c0}");
+        // Fine cascades (ArmsShade @ 4096 ~0.11 u/texel, zoomed ~0.05 u/texel) stay capped at ~3.84 texels.
+        for fine in [0.22, 0.11, 0.05] {
+            let r = temporal_texels(fine, true, false);
+            assert!((r - 3.84).abs() < 0.01, "fine cascade {fine} capped at Bevy max: {r}");
+        }
+        // Spot light and non-world views stay unchanged.
+        assert!(
+            (temporal_texels(SPOT_SHADOW_TEXEL_SIZE, true, true) - temporal_texels(SPOT_SHADOW_TEXEL_SIZE, false, true)).abs()
+                < 1e-6
+        );
+        // #7061: a cascade 55 units across on a 4096 map has the spot constant's texel size
+        // bit for bit [checked by arithmetic: 55/4096 = 0.013427734375]; it is filtered as a
+        // directional cascade (metres, clamped: ~3.84 texels), not as a spot light (~1.9).
+        let cascade_55 = 55.0_f32 / 4096.0;
+        assert_eq!(cascade_55, SPOT_SHADOW_TEXEL_SIZE);
+        let as_cascade = temporal_texels(cascade_55, true, false);
+        let as_spot = temporal_texels(cascade_55, true, true);
+        assert!((as_cascade - 3.84).abs() < 0.01, "55-unit cascade filtered as a cascade: {as_cascade}");
+        assert!(as_spot < 2.0, "the spot light's radius stays Bevy's: {as_spot}");
+    }
+
+    /// #7061: `calculate_uv_offset_scale_jimenez_fourteen` takes the light's kind from its
+    /// caller (`is_spot`), never from comparing `texel_size` with `SPOT_SHADOW_TEXEL_SIZE`,
+    /// and every spot call site passes `true`, every cascade call site `false`.
+    #[test]
+    fn the_temporal_filter_takes_the_light_kind_from_its_caller() {
+        let sampling = include_str!("../../vendor/bevy_pbr/src/render/shadow_sampling.wesl");
+        let start = sampling.find("fn calculate_uv_offset_scale_jimenez_fourteen(").expect("the function");
+        let body = &sampling[start..];
+        let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
+        assert!(body.contains("is_spot: bool"), "{body}");
+        assert!(body.contains("&& !is_spot;"), "{body}");
+        assert!(!body.contains("abs(texel_size - SPOT_SHADOW_TEXEL_SIZE)"), "{body}");
+
+        let shadows = include_str!("../../vendor/bevy_pbr/src/render/shadows.wesl");
+        let fog = include_str!("../../vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl");
+        let nif = include_str!("../../nvf-assets/src/nif_material.wesl");
+        // Spot lights: both of `shadows.wesl`'s spot calls and the volumetric fog's.
+        assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n            (*light).soft_shadow_size,\n            true,").count(), 1);
+        assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n        true,\n    );").count(), 1);
+        assert_eq!(fog.matches("SPOT_SHADOW_TEXEL_SIZE,\n        true,\n    );").count(), 1);
+        // Directional cascades.
+        assert_eq!(shadows.matches("        texel_size,\n        false,\n    );").count(), 1);
+        assert_eq!(nif.matches("(*cascade).texel_size, false);").count(), 1);
+        assert_eq!(sampling.matches("frag_coord_xy, texel_size, false);").count(), 2);
+    }
+
+    #[test]
+    fn smooth_sun_tracks_sub_step_clock_and_holds_in_photo_mode() {
+        let mut app = App::new();
+        app.init_resource::<Assets<ShaderBuffer>>();
+        let mut sky = SkyState::default();
+        sky.climate.sunrise = (6.0, 7.0);
+        sky.climate.sunset = (18.0, 19.0);
+        sky.set_hour(10.0, true);
+        let init = smooth_sun_value(sky.sun_light_dir());
+        let handle = app.world_mut().resource_mut::<Assets<ShaderBuffer>>().add(ShaderBuffer::new(
+            vec![init],
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        ));
+        app.insert_resource(sky)
+            .insert_resource(SmoothSkySun(handle.clone()))
+            .insert_resource(nvf_play::photo_mode::PhotoMode::default())
+            .add_systems(Update, sync_smooth_sun);
+
+        app.update();
+        let at_start = app.world().resource::<Assets<ShaderBuffer>>().get(&handle).unwrap().cast_slice::<[f32; 4]>().unwrap()[0];
+        assert_eq!(at_start, init);
+
+        // Advance less than a half-minute step: `sky.hour` stays at 10.0, `smooth_sun` advances.
+        // The day stays the sky's own (0): a later day would read as a whole-day wait (#5483)
+        // and step the sky's hour.
+        let sub_step = 10.0 + 1.0 / 360.0;
+        app.world_mut().resource_mut::<SkyState>().follow_game_clock(sub_step, 0.0);
+        assert_eq!(app.world().resource::<SkyState>().hour, 10.0);
+        let expected = smooth_sun_value(app.world().resource::<SkyState>().sun_light_dir());
+        assert_ne!(expected, at_start);
+        app.update();
+        let after_sub = app.world().resource::<Assets<ShaderBuffer>>().get(&handle).unwrap().cast_slice::<[f32; 4]>().unwrap()[0];
+        assert_eq!(after_sub, expected);
+
+        // Holding the view in photo mode freezes the smooth sun buffer until released.
+        {
+            let mut photo = app.world_mut().resource_mut::<nvf_play::photo_mode::PhotoMode>();
+            photo.on = true;
+            photo.coop = true;
+        }
+        let held_step = 10.0 + 2.0 / 360.0;
+        app.world_mut().resource_mut::<SkyState>().follow_game_clock(held_step, 0.0);
+        app.update();
+        let while_held = app.world().resource::<Assets<ShaderBuffer>>().get(&handle).unwrap().cast_slice::<[f32; 4]>().unwrap()[0];
+        assert_eq!(while_held, expected);
+
+        // Releasing photo mode catches up to the live clock immediately.
+        app.world_mut().resource_mut::<nvf_play::photo_mode::PhotoMode>().on = false;
+        let expected_released = smooth_sun_value(app.world().resource::<SkyState>().sun_light_dir());
+        assert_ne!(expected_released, expected);
+        app.update();
+        let after_release = app.world().resource::<Assets<ShaderBuffer>>().get(&handle).unwrap().cast_slice::<[f32; 4]>().unwrap()[0];
+        assert_eq!(after_release, expected_released);
+    }
+
+    #[test]
+    fn update_night_sky_moves_moon_between_half_minute_steps() {
+        let mut app = App::new();
+        app.init_resource::<Assets<SkyMaterial>>();
+        let mut sky = SkyState::default();
+        sky.climate.sunrise = (6.0, 7.0);
+        sky.climate.sunset = (18.0, 19.0);
+        sky.climate.moons = 64;
+        sky.set_hour(22.0, true);
+        let dir0 = -sky.sun_light_dir();
+        assert!(dir0.y > MOON_HIDDEN_Y);
+        let moon_mat = app.world_mut().resource_mut::<Assets<SkyMaterial>>().add(moon_material());
+        app.insert_resource(sky)
+            .insert_resource(nvf_play::photo_mode::PhotoMode::default())
+            .add_systems(Update, update_night_sky);
+        app.world_mut().spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, Transform::IDENTITY));
+        let moon = app
+            .world_mut()
+            .spawn((
+                MoonDisc { phases: vec![None; MOON_PHASES.len()], shown: None },
+                MeshMaterial3d(moon_mat),
+                Transform::IDENTITY,
+            ))
+            .id();
+
+        app.update();
+        let pos0 = app.world().entity(moon).get::<Transform>().unwrap().translation;
+        assert!((pos0 - dir0 * SUN_DISTANCE).length() < 1e-2);
+
+        // Sub-step advance (< 1/120 h): moon transform moves smoothly while `sky.hour` holds.
+        // Same day as the sky's (0), so it is not read as a whole-day wait (#5483).
+        app.world_mut().resource_mut::<SkyState>().follow_game_clock(22.0 + 1.0 / 360.0, 0.0);
+        assert_eq!(app.world().resource::<SkyState>().hour, 22.0);
+        let dir1 = -app.world().resource::<SkyState>().sun_light_dir();
+        app.update();
+        let pos1 = app.world().entity(moon).get::<Transform>().unwrap().translation;
+        assert!((pos1 - dir1 * SUN_DISTANCE).length() < 1e-2);
+        assert!((pos1 - pos0).length() > 1.0, "moon disc must advance between half-minute steps");
+    }
+
+    /// #5857: the Mojave's climate (NVDefaultClimate TNAM: sunrise 06:00-08:00, sunset
+    /// 18:00-20:00) with NVWastelandClear's Horizon and Fog columns (FalloutNV.esm WTHR NAM0,
+    /// sunrise, day, sunset, night, high noon, midnight).
+    fn mojave_dawn_sky(hour: f32) -> SkyState {
+        let mut colors = vec![vec![[0u8; 3]; 6]; fnv_world::sky::COLOR_TYPES];
+        colors[ColorType::Fog as usize] = vec![[137, 119, 150], [150, 168, 190], [175, 163, 184], [13, 11, 17], [150, 168, 190], [0, 0, 0]];
+        colors[ColorType::Horizon as usize] = vec![[184, 156, 157], [221, 233, 236], [219, 192, 174], [71, 71, 88], [221, 233, 236], [43, 200, 213]];
+        SkyState {
+            climate: Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() },
+            weather: Weather { colors, ..Default::default() },
+            hour,
+            ..Default::default()
+        }
+    }
+
+    /// A sky with climate `c` at `hour`, for its twilight gate's edge.
+    fn sky_at(c: &Climate, hour: f32) -> SkyState {
+        SkyState { climate: c.clone(), hour, ..Default::default() }
+    }
+
+    /// The twilight gate (clearness 1) at `hour` under `c`, with the edge the sky takes then.
+    fn gate_at(c: &Climate, hour: f32) -> f32 {
+        crate::atmo_luts::twilight_gate(sky_at(c, hour).twilight_gate_low(), climate_sun_y(c, hour), 1.0)
+    }
+
+    /// [`dawn_glow_share`] as it was before #8403, copied: the developer aid's `old` must give it.
+    fn hold_before_8403(c: &Climate, hour: f32) -> f32 {
+        let h = hour.rem_euclid(24.0);
+        if h >= 12.0 || !h.is_finite() {
+            return 1.0;
+        }
+        let begin = c.sunrise.0;
+        if h < begin {
+            return 0.0;
+        }
+        ((h - begin) / 0.05).clamp(0.0, 1.0)
+    }
+
+    /// The hours from `from` to `to` (both included) half a game minute apart, the steps the
+    /// normal clock and the issue's time-lapse samples take (#8403).
+    fn half_minutes(from: f64, to: f64) -> Vec<f32> {
+        let n = ((to - from) * 120.0).round() as usize;
+        (0..=n).map(|i| (from + i as f64 / 120.0) as f32).collect()
+    }
+
+    /// `hh:mm:ss` of a game hour, for messages.
+    fn clock(h: f32) -> String {
+        let s = (f64::from(h).rem_euclid(24.0) * 3600.0).round() as u32;
+        format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    }
+
+    /// The largest change from one sample to the next and the largest change of that change
+    /// (a kink), with the hours they fall at: `(|d|, hour, |dd|, hour)`; `dd` at the middle sample.
+    fn steps_of(hours: &[f32], v: &[f32]) -> (f32, f32, f32, f32) {
+        let d: Vec<f32> = v.windows(2).map(|w| w[1] - w[0]).collect();
+        let (mut big, mut big_at, mut kink, mut kink_at) = (0.0f32, hours[0], 0.0f32, hours[0]);
+        for (i, x) in d.iter().enumerate() {
+            if x.abs() > big {
+                (big, big_at) = (x.abs(), hours[i + 1]);
+            }
+            if i > 0 && (x - d[i - 1]).abs() > kink {
+                (kink, kink_at) = ((x - d[i - 1]).abs(), hours[i]);
+            }
+        }
+        (big, big_at, kink, kink_at)
+    }
+
+    /// The hour of the top (`top`) or bottom of the climate's sun path, where the morning and
+    /// evening halves meet ([`sun_climbing`]).
+    fn turning_hour(c: &Climate, top: bool) -> f32 {
+        let day = (c.sunset.1 - c.sunrise.0).clamp(1e-3, 24.0 - 1e-3);
+        let t = if top { 0.5 * day } else { day + 0.5 * (24.0 - day) };
+        (c.sunrise.0 + t).rem_euclid(24.0)
+    }
+
+    /// #5857: the dawn glow is held off until the climate's sunrise begins (05:53 showed a
+    /// bright band along the horizon while TNAM still said night); since #8403 it comes in with
+    /// the sun's height over [`DAWN_GLOW_RISE_Y`] (06:00 to about 06:16 in the Mojave), and the
+    /// evening's glow after sunset end is left as it was. Morning and evening are the halves of
+    /// the sun's path (the bottom at 01:00, the top at 13:00 in the Mojave).
+    #[test]
+    fn dawn_glow_waits_for_the_climates_sunrise() {
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        assert_eq!((turning_hour(&c, false), turning_hour(&c, true)), (1.0, 13.0));
+        for h in [1.0, 4.5, 5.65, 5.883, 5.999, 6.0] {
+            assert_eq!(dawn_glow_share(&c, h), 0.0, "{h}");
+        }
+        for h in [6.3, 6.5, 7.0, 11.9, 12.0, 13.5, 19.0, 20.0, 20.2, 23.9, 0.5, 24.0 + 20.1] {
+            assert_eq!(dawn_glow_share(&c, h), 1.0, "{h}");
+        }
+        assert_eq!(dawn_glow_share(&c, 5.883 - 24.0), 0.0, "the hour taken round the clock");
+        assert_eq!(dawn_glow_share(&c, f32::NAN), 1.0, "no hour: the glow's own gate decides");
+        // Half way up the rise, half the glow.
+        let mut a = 6.0f32;
+        while climate_sun_y(&c, a) < DAWN_GLOW_RISE_Y / 2.0 {
+            a += 1e-4;
+        }
+        assert!((dawn_glow_share(&c, a) - 0.5).abs() < 0.01, "{}", dawn_glow_share(&c, a));
+        // Rising: never a step back while the dawn comes in.
+        let mut last = 0.0;
+        for i in 0..=400 {
+            let v = dawn_glow_share(&c, 5.9 + i as f32 * 0.001);
+            assert!(v >= last, "{v} after {last}");
+            last = v;
+        }
+        // The developer aid's old hold: on the clock over three minutes, 0 from midnight.
+        SkySteps::scoped(SkySteps::Old, || {
+            assert!((dawn_glow_share(&c, 6.0 + DAWN_GLOW_RAMP_HOURS / 2.0) - 0.5).abs() < 1e-4);
+            assert_eq!(dawn_glow_share(&c, 6.0 + DAWN_GLOW_RAMP_HOURS), 1.0);
+            assert_eq!(dawn_glow_share(&c, 0.5), 0.0);
+        });
+        // The sky's glow colours: black at 05:53, the weather's sunrise colours from 06:18
+        // and its sunset colours at 20:10 (after sunset end, as the original's dusk sky).
+        let at = |h: f32| mojave_dawn_sky(h).twilight_colours();
+        assert_eq!(at(5.883).horizon, Vec3::ZERO);
+        assert_eq!(at(5.883).upper, Vec3::ZERO);
+        for h in [6.3, 20.17] {
+            assert!(at(h).horizon.min_element() > 0.1 && at(h).upper.min_element() > 0.05, "{h}: {:?}", at(h));
+        }
+        // So the physical sky draws no glow toward the dawn horizon at 05:53 (the sun 3° under
+        // it, inside the glow's own gate).
+        let sky = mojave_dawn_sky(5.883);
+        let sun = sky.sun_dir().normalize();
+        assert!(crate::atmo_luts::twilight_gate(sky.twilight_gate_low(), sun.y, 1.0) > 0.5, "the gate alone would draw it: {}", sun.y);
+        let east = Vec3::new(sun.x, 0.0, sun.z).normalize() + Vec3::Y * 0.02;
+        assert_eq!(twilight_glow(east, sun, 1.0, sky.twilight_colours()), Vec3::ZERO);
+        assert!(twilight_glow(east, sun, 1.0, mojave_dawn_sky(20.17).twilight_colours()).max_element() > 0.0);
+        // The log line the smoke scenarios read.
+        let line = sky.twilight_line();
+        assert!(line.starts_with("twilight glow x0.00 (gate 0.") && line.ends_with(", dawn hold 0.00, sunrise begins 06:00)"), "{line}");
+        let dusk = mojave_dawn_sky(20.17).twilight_line();
+        assert!(dusk.contains(", dawn hold 1.00, sunrise begins 06:00)") && !dusk.contains("(gate 0.00"), "{dusk}");
+    }
+
+    /// #8403: the sun stands at the horizon when the climate's sunrise begins, whatever the
+    /// climate (fnv_world::sky::sun_direction: the path's angle is 0 there), so the hold on the
+    /// sun's height starts from nothing there; from the bottom of the sun's path to sunrise
+    /// begin the hold is 0 in both sets of terms; and at both ends of the morning half the sun
+    /// is far from the horizon, so the gate is 0 there with either edge and gate times hold has
+    /// no step where the halves meet.
+    #[test]
+    fn dawn_hold_starts_at_sunrise_begin_for_any_climate() {
+        // Sunset end at 17:00 puts the path's lowest point before midnight (23:30).
+        assert_eq!(turning_hour(&Climate { sunrise: (6.0, 7.5), sunset: (15.5, 17.0), ..Default::default() }, false), 23.5);
+        use crate::atmo_luts::{twilight_gate, TWILIGHT_GATE, TWILIGHT_GATE_LOW_DAWN};
+        for (rise, set) in [((6.0, 8.0), (18.0, 20.0)), ((5.5, 7.0), (18.5, 21.0)), ((4.75, 6.5), (19.0, 20.5)), ((7.0, 9.0), (17.0, 19.0)), ((11.75, 13.0), (20.0, 22.0)), ((2.0, 3.0), (22.0, 23.5)), ((6.0, 7.5), (15.5, 17.0))] {
+            let c = Climate { sunrise: rise, sunset: set, ..Default::default() };
+            let begin = rise.0;
+            let y0 = climate_sun_y(&c, begin);
+            assert!(y0.abs() < 1e-6, "{rise:?}: the sun's height at sunrise begin is {y0:e}");
+            assert_eq!(dawn_glow_share(&c, begin), 0.0, "{rise:?}: nothing at sunrise begin");
+            let tick = 1.0 / 7200.0;
+            assert!(dawn_glow_share(&c, begin + tick) < 1e-4, "{rise:?}: half a game second later {}", dawn_glow_share(&c, begin + tick));
+            let bottom = turning_hour(&c, false);
+            let night_to = if begin >= bottom { f64::from(begin) } else { f64::from(begin) + 24.0 };
+            for h in half_minutes(f64::from(bottom) + 1.0 / 120.0, night_to - 1.0 / 120.0) {
+                assert_eq!(dawn_glow_share(&c, h), 0.0, "{rise:?}: {}", clock(h));
+            }
+            // Where the halves meet the sun is 81 degrees from the horizon: the gate is 0 there
+            // with either edge, so neither the hold's nor the edge's switch shows.
+            for top in [false, true] {
+                let h = turning_hour(&c, top);
+                for t in [h - 1.0 / 120.0, h, h + 1.0 / 120.0] {
+                    let y = climate_sun_y(&c, t);
+                    assert!(y.abs() > 0.95, "{rise:?} {}: {y}", clock(t));
+                    for low in [TWILIGHT_GATE[0], TWILIGHT_GATE_LOW_DAWN] {
+                        assert_eq!(twilight_gate(low, y, 1.0), 0.0, "{rise:?} {}", clock(t));
+                    }
+                }
+            }
+        }
+        // The Mojave at noon and midnight, as main split them: the gate is 0 with both edges.
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        for h in [0.0, 12.0] {
+            for low in [TWILIGHT_GATE[0], TWILIGHT_GATE_LOW_DAWN] {
+                assert_eq!(twilight_gate(low, climate_sun_y(&c, h), 1.0), 0.0, "{}", clock(h));
+            }
+        }
+        // Main's set: 0 from midnight to sunrise begin.
+        SkySteps::scoped(SkySteps::Old, || {
+            for h in half_minutes(0.0, 6.0 - 1.0 / 120.0) {
+                assert_eq!(dawn_glow_share(&c, h), 0.0, "old {}", clock(h));
+            }
+        });
+    }
+
+    /// #8403: the hold follows the climate's own sun path, not a code mod's sun direction (a
+    /// sun pinned under the horizon held the glow at 0 all morning and let it jump to 1 at
+    /// noon); and a climate whose sunrise begins at 11:45 has no step at 12:00 in the hold, the
+    /// glow's colours or the gate, half a game minute at a time from 11:30 to 13:30.
+    #[test]
+    fn dawn_hold_ignores_a_mods_sun_and_has_no_noon_step() {
+        let mut sky = mojave_dawn_sky(7.0);
+        let plain = sky.twilight_colours();
+        sky.codemod_override = Some(Box::new(crate::codemod_weather::CodemodSkyOverride { sun_direction_game: Some([1.0, 0.0, -0.05]), ..Default::default() }));
+        assert!(sky.sun_dir().normalize().y < 0.0, "the mod's sun is under the horizon");
+        let pinned = sky.twilight_colours();
+        assert_eq!((pinned.horizon, pinned.upper), (plain.horizon, plain.upper), "the mod's sun does not move the hold");
+        assert_eq!(dawn_glow_share(&sky.climate, 7.0), 1.0);
+
+        // Sunrise begins at 11:45 (the hold has reached 1 before noon) and at 11:54 (it is
+        // still rising at noon).
+        for (begin, rising_at_noon) in [(11.75f32, false), (11.9, true)] {
+            let c = Climate { sunrise: (begin, 13.0), sunset: (20.0, 22.0), ..Default::default() };
+            let hours = half_minutes(11.5, 13.5);
+            let hold: Vec<f32> = hours.iter().map(|&h| dawn_glow_share(&c, h)).collect();
+            let product: Vec<f32> = hours.iter().map(|&h| gate_at(&c, h) * dawn_glow_share(&c, h)).collect();
+            let colours: Vec<f32> = hours
+                .iter()
+                .map(|&h| {
+                    let mut s = mojave_dawn_sky(h);
+                    s.climate = c.clone();
+                    s.twilight_colours().horizon.x
+                })
+                .collect();
+            let noon = hours.iter().position(|&h| (h - 12.0).abs() < 1e-4).unwrap();
+            for (name, v) in [("hold", &hold), ("gate x hold", &product), ("glow colour", &colours)] {
+                let (big, big_at, _, _) = steps_of(&hours, v);
+                let d = |i: usize| (v[i + 1] - v[i]).abs();
+                let at_noon = d(noon - 1).max(d(noon));
+                let around = d(noon - 2).max(d(noon + 1));
+                assert!(at_noon <= 1.5 * around + 1e-6, "{begin} {name}: {at_noon} at noon against {around} either side");
+                let top = v.iter().copied().fold(0.0f32, f32::max).max(1.0);
+                assert!(big <= 0.08 * top, "{begin} {name}: {big} at {}", clock(big_at));
+            }
+            assert_eq!(hold[noon] < 1.0, rising_at_noon, "{begin}: the hold at noon {}", hold[noon]);
+            assert_eq!(*hold.last().unwrap(), 1.0);
+        }
+    }
+
+    /// #8403: half a game minute at a time through 05:30-06:45 and 19:45-20:45 (the steps the
+    /// normal clock and the issue's time-lapse take), the twilight glow's gate times the dawn
+    /// hold changes by at most 0.05 of the full glow per step and that change by at most 0.01
+    /// (no kink). The hold on the clock before #8403 (the developer aid's `old`) broke both at
+    /// 06:00 and 06:03, a sixth of the glow per step switched on and off at once.
+    #[test]
+    fn dawn_glow_comes_in_without_a_step_or_a_kink() {
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        let product = |hours: &[f32]| -> Vec<f32> { hours.iter().map(|&h| gate_at(&c, h) * dawn_glow_share(&c, h)).collect() };
+        for (from, to) in [(5.5, 6.75), (19.75, 20.75)] {
+            let hours = half_minutes(from, to);
+            let (big, big_at, kink, kink_at) = steps_of(&hours, &product(&hours));
+            assert!(big <= 0.05, "{} to {}: {big} in the step to {}", clock(hours[0]), clock(to as f32), clock(big_at));
+            assert!(kink <= 0.01, "{} to {}: a kink of {kink} at {}", clock(hours[0]), clock(to as f32), clock(kink_at));
+        }
+        // The dawn's glow peaks after sunrise, under its full (0.647 at the shipped rise, against
+        // 1.0 from 06:03 to 06:06 before #8403: a weaker sunrise glow).
+        let dawn = product(&half_minutes(5.5, 6.75));
+        let peak = dawn.iter().copied().fold(0.0f32, f32::max);
+        assert!((0.6..0.7).contains(&peak), "the dawn's peak {peak}");
+        assert_eq!(dawn[..=60].iter().copied().fold(0.0f32, f32::max), 0.0, "nothing before 06:00");
+        // The old hold: a sixth of the glow in the step after 06:00, the slope's switch at 06:00
+        // and again at 06:03.
+        let hours = half_minutes(5.5, 6.75);
+        let old = SkySteps::scoped(SkySteps::Old, || product(&hours));
+        let (big, _, kink, _) = steps_of(&hours, &old);
+        assert!(big > 0.15 && kink > 0.15, "old: {big} {kink}");
+        let at = |h: f64| hours.iter().position(|&x| (f64::from(x) - h).abs() < 1e-4).unwrap();
+        for h in [6.0, 6.05] {
+            let i = at(h);
+            let kink = (old[i + 1] - old[i]) - (old[i] - old[i - 1]);
+            assert!(kink.abs() > 0.15, "old: the slope switches at {}: {kink}", clock(h as f32));
+        }
+    }
+
+    /// #8403: in the evening the twilight gate's lower edge is -0.15: the dusk glow fades over
+    /// 20:02-20:29 in the Mojave by at most 0.03 of the glow per half game minute (the old edge,
+    /// -0.11, took 0.039 and ended at 20:21), a quarter of it is left at 20:20 and none at 20:30
+    /// (the original still has western light at 20:20 and is near night by 20:30, #8279). In the
+    /// morning the edge stays as before #8403, so the whole morning's gate (which the aerial
+    /// perspective's lean takes without a hold) is the old set's bit for bit, 05:20-06:00 among it.
+    /// Only the gate: the colour the air leans toward still takes the night floor's blend
+    /// (05:44-05:54) and, from 06:00, the dawn hold's glow.
+    #[test]
+    fn dusk_glow_fades_by_20_30() {
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        let gate = |h: f32| gate_at(&c, h);
+        let hours = half_minutes(20.0, 20.0 + 35.0 / 60.0);
+        let new: Vec<f32> = hours.iter().map(|&h| gate(h)).collect();
+        let old: Vec<f32> = SkySteps::scoped(SkySteps::Old, || hours.iter().map(|&h| gate(h)).collect());
+        let (big, big_at, _, _) = steps_of(&hours, &new);
+        assert!(big <= 0.03, "{big} in the step to {}", clock(big_at));
+        let (old_big, _, _, _) = steps_of(&hours, &old);
+        assert!(old_big > 0.035, "the old edge: {old_big}");
+        assert!(gate(20.5) < 0.02 && gate(20.0 + 20.0 / 60.0) > 0.2, "20:30 {} 20:20 {}", gate(20.5), gate(20.0 + 20.0 / 60.0));
+        assert!(SkySteps::scoped(SkySteps::Old, || gate(20.0 + 20.0 / 60.0)) < 0.05, "the old edge left almost nothing at 20:20");
+        for h in half_minutes(5.0 + 20.0 / 60.0, 6.0) {
+            assert_eq!(sky_at(&c, h).twilight_gate_low(), crate::atmo_luts::TWILIGHT_GATE_LOW_DAWN);
+            assert_eq!(gate(h).to_bits(), SkySteps::scoped(SkySteps::Old, || gate(h)).to_bits(), "the gate of the air's lean at {}", clock(h));
+        }
+        for h in half_minutes(1.0 + 1.0 / 120.0, 13.0 - 1.0 / 120.0) {
+            assert_eq!(gate(h).to_bits(), SkySteps::scoped(SkySteps::Old, || gate(h)).to_bits(), "the morning at {}", clock(h));
+        }
+        assert_eq!(sky_at(&c, 20.2).twilight_gate_low(), crate::atmo_luts::TWILIGHT_GATE[0]);
+    }
+
+    /// [`mojave_dawn_sky`] with the colours the clouds' Physical light reads too: SkyUpper a
+    /// deep blue at every hour (so the clearness stays 1 and its blueness switch at a sun height
+    /// of 0.08 stays out of the measurement) and Sunlight warm by day, cool at night. Both are
+    /// stand-ins for the test, not NVWastelandClear's values: the tests measure steps, not
+    /// colours (#8403).
+    fn mojave_full_sky(hour: f32) -> SkyState {
+        let mut sky = mojave_dawn_sky(hour);
+        sky.weather.colors[ColorType::SkyUpper as usize] = vec![[40, 46, 255]; 6];
+        sky.weather.colors[ColorType::Sunlight as usize] = vec![[255, 200, 150], [255, 240, 220], [255, 190, 130], [60, 70, 110], [255, 240, 220], [40, 50, 90]];
+        sky.weather.colors[ColorType::Sun as usize] = sky.weather.colors[ColorType::Sunlight as usize].clone();
+        sky
+    }
+
+    /// Rec. 709 luminance of a linear colour.
+    fn lum(c: [f32; 3]) -> f32 {
+        Vec3::from_array(c).dot(Vec3::new(0.2126, 0.7152, 0.0722))
+    }
+
+    /// #8403: the archetype clouds' light turns from the sun's side to the moon's at a sun height
+    /// of -0.085 with nothing shown there; the moon's side now comes in over 0.06 of height
+    /// (20:16.5-20:28.1 in the Mojave; at dawn it leaves over 05:31.9-05:43.5), so its light (the
+    /// moon branch: the clouds' night sun colour times the turn) changes by at most 0.07 of its
+    /// largest value per half game minute and the turn's change by at most 0.02 (no kink), at dusk
+    /// and at dawn. The old range, 0.03, broke both. The sun's side and the old set are bit for bit
+    /// as before.
+    #[test]
+    fn cloud_moonlight_turns_in_without_a_step() {
+        use crate::cloud_archetypes::{cloud_turn_fade, CLOUD_TURN_Y};
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        assert_eq!(cloud_turn_fade(CLOUD_TURN_Y), 0.0, "nothing at the flip");
+        assert_eq!(SkySteps::scoped(SkySteps::Old, || cloud_turn_fade(CLOUD_TURN_Y)), 0.0);
+        for i in 0..=3000 {
+            let y = -0.2 + i as f32 * 1e-4;
+            let main = smoothstep(0.0, 0.03, (y + 0.085).abs());
+            assert_eq!(SkySteps::scoped(SkySteps::Old, || cloud_turn_fade(y)).to_bits(), main.to_bits(), "old at {y}");
+            if y >= CLOUD_TURN_Y {
+                assert_eq!(cloud_turn_fade(y).to_bits(), main.to_bits(), "the sun's side at {y}");
+            }
+        }
+        let moon_side = |hours: &[f32]| -> Vec<f32> {
+            hours
+                .iter()
+                .map(|&h| {
+                    let y = climate_sun_y(&c, h);
+                    if y < CLOUD_TURN_Y { cloud_turn_fade(y) } else { 0.0 }
+                })
+                .collect()
+        };
+        for (from, to) in [(20.0 + 10.0 / 60.0, 20.0 + 35.0 / 60.0), (5.0 + 25.0 / 60.0, 5.0 + 50.0 / 60.0)] {
+            let hours = half_minutes(from, to);
+            let (big, big_at, kink, kink_at) = steps_of(&hours, &moon_side(&hours));
+            assert!(big <= 0.07 && kink <= 0.02, "{}: {big} at {}, a kink of {kink} at {}", clock(hours[0]), clock(big_at), clock(kink_at));
+            let (big, _, kink, _) = steps_of(&hours, &SkySteps::scoped(SkySteps::Old, || moon_side(&hours)));
+            assert!(big > 0.1 && kink > 0.03, "old {}: {big} {kink}", clock(hours[0]));
+        }
+        // The moon branch: the clouds' night sun colour (the weather's Sunlight below the
+        // horizon, times the moon's gain) times the turn.
+        let hours = half_minutes(20.0 + 10.0 / 60.0, 20.0 + 35.0 / 60.0);
+        let moon = |steps: SkySteps| -> (Vec<f32>, f32) {
+            SkySteps::scoped(steps, || {
+                let mut biggest = 0.0f32;
+                let v = hours
+                    .iter()
+                    .map(|&h| {
+                        let sky = mojave_full_sky(h);
+                        let y = sky.sun_dir().normalize_or(Vec3::Y).y;
+                        if y >= CLOUD_TURN_Y {
+                            return 0.0;
+                        }
+                        let light = lum(sky.physical_cloud_light().sun);
+                        biggest = biggest.max(light);
+                        cloud_turn_fade(y) * light
+                    })
+                    .collect();
+                (v, biggest)
+            })
+        };
+        let (new, full) = moon(SkySteps::Smooth);
+        assert!(full > 0.0);
+        let (big, big_at, _, _) = steps_of(&hours, &new);
+        assert!(big <= 0.07 * full, "{} of the moonlight at {}", big / full, clock(big_at));
+        let (old, full) = moon(SkySteps::Old);
+        let (big, _, _, _) = steps_of(&hours, &old);
+        assert!(big > 0.09 * full, "old: {}", big / full);
+    }
+
+    /// #8403: the archetype clouds' light direction is unchanged, bit for bit, at every hour of the
+    /// dusk and dawn windows and in both sets (it flips by 180 degrees at the turn, sun height
+    /// -0.085: a known limit, see cloud_archetypes.rs `cloud_light_dir`); the march's
+    /// `sunset_graze`, as the shader computes it from the direction's height times the uniform's
+    /// `wind.w` (clamped as the shader clamps it), has no step: 0 at the turn from both sides,
+    /// at most 0.012 per half game second and 0.3 per half game minute, where the old set jumps
+    /// from 0.38 to 0.54.
+    #[test]
+    fn cloud_light_direction_is_unchanged_and_the_graze_has_no_step() {
+        use crate::cloud_archetypes::{cloud_graze_fade, cloud_light_dir, CLOUD_TURN_Y};
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        let sun = |h: f32| sky_at(&c, h).sun_dir().normalize_or(Vec3::Y);
+        // The march's graze (cloud_archetype_march.wesl `sunset_graze`; the lab's `sunset` 1).
+        let graze = |h: f32| {
+            let ly = cloud_light_dir(sun(h)).y;
+            smoothstep(0.18, 0.0, ly) * smoothstep(-0.085, -0.025, ly) * (1.0 * cloud_graze_fade(sun(h).y)).clamp(0.0, 2.5)
+        };
+        // Main's direction, copied.
+        let main_dir = |s: Vec3| {
+            if s.y >= -0.085 {
+                Vec3::new(s.x, s.y.max(-0.06), s.z).normalize()
+            } else {
+                Vec3::new(-s.x, (-s.y).max(0.05), -s.z).normalize()
+            }
+        };
+        let bits = |v: Vec3| v.to_array().map(f32::to_bits);
+        for (from, to) in [(20.0 + 5.0 / 60.0, 20.0 + 35.0 / 60.0), (5.0 + 25.0 / 60.0, 5.0 + 55.0 / 60.0)] {
+            for (steps_per_hour, graze_bound) in [(7200.0, 0.012f32), (120.0, 0.3)] {
+                let n = ((to - from) * steps_per_hour) as usize;
+                let hours: Vec<f32> = (0..=n).map(|i| (from + i as f64 / steps_per_hour) as f32).collect();
+                for &h in &hours {
+                    let s = sun(h);
+                    assert_eq!(bits(cloud_light_dir(s)), bits(main_dir(s)), "{}", clock(h));
+                    assert_eq!(bits(SkySteps::scoped(SkySteps::Old, || cloud_light_dir(s))), bits(main_dir(s)), "old at {}", clock(h));
+                }
+                let g: Vec<f32> = hours.iter().map(|&h| graze(h)).collect();
+                let (big, big_at, _, _) = steps_of(&hours, &g);
+                assert!(big <= graze_bound, "graze every {} h: {big} at {}", 1.0 / steps_per_hour, clock(big_at));
+            }
+        }
+        // At the turn the graze is 0 from both sides; the old set jumps there.
+        let mut a = 20.25f32;
+        while sun(a).y >= CLOUD_TURN_Y {
+            a += 1.0 / 72000.0;
+        }
+        let (before, after) = (a - 2.0 / 72000.0, a + 1.0 / 72000.0);
+        assert!(graze(before) < 1e-3 && graze(after) < 1e-3, "{} {}", graze(before), graze(after));
+        let old_jump = SkySteps::scoped(SkySteps::Old, || (graze(after) - graze(before)).abs());
+        assert!(old_jump > 0.1, "the old set's graze jump {old_jump}");
+    }
+
+    /// `physical_horizon_color` without its night floor: the weather's Fog blended toward the
+    /// physical sky 4 degrees up across the sun plus its twilight glow; and the Fog itself.
+    fn horizon_without_floor(sky: &SkyState) -> (Vec3, Vec3) {
+        let sun = sky.sun_dir().normalize_or(Vec3::Y);
+        let clearness = sky.physical_sky_clearness();
+        let w = smoothstep(0.10, 0.85, clearness);
+        let perp = Vec3::new(-sun.z, 0.0, sun.x).normalize_or(Vec3::X);
+        let ray = (perp * 0.9975 + Vec3::Y * 0.07).normalize();
+        let phys = eval_physical_sky(ray, sun, clearness) + twilight_glow(ray, sun, clearness, sky.twilight_colours());
+        let fog = Vec3::from_array(sky.color(ColorType::Fog));
+        (fog.lerp(phys, w), fog)
+    }
+
+    /// #8403: the horizon colour's night floor (at least the weather's Fog) comes in over sun
+    /// heights -0.03 to -0.08 instead of switching at -0.05 in one sky step: continuous where
+    /// main's switched (05:50:18 and 20:09:42 in the Mojave), and over 05:30-06:00 and
+    /// 20:00-20:30 its change per half game minute and that change's change stay within what
+    /// the colour's own parts move plus a small share of the floor's gap. The developer aid's
+    /// `old` is main's switch, bit for bit. Prints the floor's gap at the switch.
+    #[test]
+    fn horizon_colour_night_floor_has_no_step() {
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        let colour = |h: f32| Vec3::from_array(mojave_full_sky(h).physical_horizon_color());
+        // Each set against its own formula, bit for bit.
+        for steps in [SkySteps::Smooth, SkySteps::Old] {
+            SkySteps::scoped(steps, || {
+                for h in half_minutes(5.5, 6.0).into_iter().chain(half_minutes(20.0, 20.5)) {
+                    let sky = mojave_full_sky(h);
+                    let (bare, fog) = horizon_without_floor(&sky);
+                    let y = sky.sun_dir().normalize_or(Vec3::Y).y;
+                    let want = match steps {
+                        SkySteps::Old if y < -0.05 => bare.max(fog),
+                        SkySteps::Old => bare,
+                        SkySteps::Smooth if horizon_night_floor(y) > 0.0 => bare.lerp(bare.max(fog), horizon_night_floor(y)),
+                        SkySteps::Smooth => bare,
+                    };
+                    assert_eq!(colour(h).to_array().map(f32::to_bits), want.to_array().map(f32::to_bits), "{steps:?} {}", clock(h));
+                }
+            });
+        }
+        // Where main switched: the hour the sun crosses -0.05 (bisected to the f32 hour's
+        // resolution), compared 0.036 game seconds either side.
+        for (lo, hi) in [(5.75f32, 5.95f32), (20.05, 20.25)] {
+            let (mut a, mut b) = (lo, hi);
+            for _ in 0..40 {
+                let m = 0.5 * (a + b);
+                if (climate_sun_y(&c, m) < -0.05) == (climate_sun_y(&c, a) < -0.05) {
+                    a = m;
+                } else {
+                    b = m;
+                }
+            }
+            let (before, after) = (a - 1e-5, b + 1e-5);
+            let jump = (colour(after) - colour(before)).abs().max_element();
+            assert!(jump < 1e-4, "{}: {jump}", clock(a));
+            let old_jump = SkySteps::scoped(SkySteps::Old, || (colour(after) - colour(before)).abs().max_element());
+            let (bare, fog) = SkySteps::scoped(SkySteps::Old, || horizon_without_floor(&mojave_full_sky(a)));
+            let gap = (fog - bare).max(Vec3::ZERO).max_element();
+            println!("horizon night floor at {}: main's switch moved the colour by {old_jump:.5} (the floor's gap {gap:.5}), now {jump:.6}", clock(a));
+            assert!((old_jump - gap).abs() < 1e-3 + 0.02 * gap, "main's switch is the gap: {old_jump} {gap}");
+        }
+        // Half a game minute at a time.
+        for (from, to) in [(5.5, 6.0), (20.0, 20.5)] {
+            let hours = half_minutes(from, to);
+            let parts: Vec<(Vec3, Vec3)> = hours.iter().map(|&h| horizon_without_floor(&mojave_full_sky(h))).collect();
+            let mut own = 0.0f32;
+            let mut gap = 0.0f32;
+            for (i, (bare, fog)) in parts.iter().enumerate() {
+                gap = gap.max((*fog - *bare).max(Vec3::ZERO).max_element());
+                if i > 0 {
+                    own = own.max((*bare - parts[i - 1].0).abs().max_element() + (*fog - parts[i - 1].1).abs().max_element());
+                }
+            }
+            println!("horizon night floor {} to {}: the floor's largest gap {gap:.5}, the parts' largest step {own:.6}", clock(hours[0]), clock(to as f32));
+            // At dawn the glow is held off, so the bare physical horizon is under the Fog and the
+            // floor has something to blend: the bounds below are not met by an empty floor. (At
+            // dusk the glow keeps the horizon above the Fog, so the gap there may be nothing.)
+            if from < 12.0 {
+                assert!(gap > 0.01, "the dawn floor's gap {gap}: the test would pass without a floor");
+            }
+            for ch in 0..3 {
+                let v: Vec<f32> = hours.iter().map(|&h| colour(h)[ch]).collect();
+                let (big, big_at, kink, kink_at) = steps_of(&hours, &v);
+                assert!(big <= 2.0 * own + 0.1 * gap + 1e-6, "{} ch {ch}: {big} at {} (own {own}, gap {gap})", clock(hours[0]), clock(big_at));
+                assert!(kink <= 5.0 * own + 0.05 * gap + 1e-6, "{} ch {ch}: a kink of {kink} at {} (own {own}, gap {gap})", clock(hours[0]), clock(kink_at));
+            }
+        }
+    }
+
+    /// #8403: a table for reading, not a check (it asserts only that every value is finite).
+    /// Run it with
+    /// `cargo test -p nvforever --release --lib sky_steps_table_8403 -- --nocapture`.
+    /// Per half game minute through 05:30-06:45 (the issue's dawn camera, heading 97 pitch 9)
+    /// and 19:30-20:45 (its dusk camera, heading 278 pitch 10), on the Mojave test sky (clearness
+    /// 1): the sun's height; the twilight gate, the dawn hold and their product; along the
+    /// camera's centre and 15 degrees above it (inside the upper rows the issue metered) the
+    /// physical sky's luminance split into single scattering, multiple scattering (the
+    /// multi-scatter table's share) and the night floor, the change of ln of the whole and of the
+    /// multiple part from the row before, and the twilight glow's luminance there; the clouds'
+    /// Physical light (horizon, overhead, their sun) with the turn and the moon branch (turn
+    /// times their sun, below the turn); the horizon colour's luminance; and the gate x hold and
+    /// the centre's glow with the developer aid's `old`. The multi-scatter table's knots (sun
+    /// height ±0.0323, ±0.0968) fall at 05:41.3, 05:53.8, 06:08.7, 06:26.2 and 19:51.3, 20:06.2,
+    /// 20:18.7, 20:31.3 in the Mojave: a kink in the `dlnMS` column there says the table's
+    /// interpolation shows.
+    #[test]
+    fn sky_steps_table_8403() {
+        use crate::cloud_archetypes::{cloud_turn_fade, CLOUD_TURN_Y};
+        let cam = |heading: f32, pitch: f32| Quat::from_euler(EulerRot::YXZ, -heading.to_radians(), pitch.to_radians(), 0.0) * Vec3::NEG_Z;
+        for (name, from, to, heading, pitch) in [("dawn", 5.5, 6.75, 97.0f32, 9.0f32), ("dusk", 19.5, 20.75, 278.0, 10.0)] {
+            let dirs = [cam(heading, pitch), cam(heading, pitch + 15.0)];
+            println!("\n#8403 {name}: heading {heading} pitch {pitch} (centre) and pitch {} (above); luminances linear", pitch + 15.0);
+            println!(
+                "{:>8} {:>8} | {:>5} {:>5} {:>5} | {:>9} {:>9} {:>9} {:>9} {:>7} {:>7} {:>8} | {:>9} {:>9} {:>9} {:>8} | {:>8} {:>8} {:>8} {:>5} {:>8} | {:>8} | {:>5} {:>8}",
+                "time", "sun_y", "gate", "hold", "g*h", "L", "L_ss", "L_ms", "L_night", "dlnL", "dlnMS", "glow", "L+15", "ss+15", "ms+15", "glow+15", "c_hor", "c_up", "c_sun", "turn", "moon", "horizon", "o_g*h", "o_glow"
+            );
+            let mut last: Option<(f32, f32)> = None;
+            for h in half_minutes(from, to) {
+                let sky = mojave_full_sky(h);
+                let sun = sky.sun_dir().normalize_or(Vec3::Y);
+                let clearness = sky.physical_sky_clearness();
+                let gate = crate::atmo_luts::twilight_gate(sky.twilight_gate_low(), sun.y, 1.0);
+                let hold = dawn_glow_share(&sky.climate, h);
+                let parts = |d: Vec3| crate::atmo_luts::eval_physical_sky_parts(d, sun, clearness).map(|v| lum(v.to_array()));
+                let glow = |d: Vec3, colours| lum(twilight_glow(d, sun, clearness, colours).to_array());
+                let [ss, ms, night] = parts(dirs[0]);
+                let whole = ss + ms + night;
+                let [ss_up, ms_up, night_up] = parts(dirs[1]);
+                let (dln, dln_ms) = last.map_or((0.0, 0.0), |(l, m)| ((whole / l).ln(), (ms / m.max(1e-12)).ln()));
+                last = Some((whole, ms.max(1e-12)));
+                let light = sky.physical_cloud_light();
+                let turn = cloud_turn_fade(sun.y);
+                let moon = if sun.y < CLOUD_TURN_Y { turn * lum(light.sun) } else { 0.0 };
+                let horizon = lum(sky.physical_horizon_color());
+                let colours = sky.twilight_colours();
+                let (old_gh, old_glow) = SkySteps::scoped(SkySteps::Old, || {
+                    (crate::atmo_luts::twilight_gate(sky.twilight_gate_low(), sun.y, 1.0) * dawn_glow_share(&sky.climate, h), glow(dirs[0], sky.twilight_colours()))
+                });
+                let row = [
+                    sun.y, gate, hold, gate * hold, whole, ss, ms, night, dln, dln_ms, glow(dirs[0], colours), ss_up + ms_up + night_up, ss_up, ms_up, glow(dirs[1], colours),
+                    lum(light.horizon), lum(light.upper), lum(light.sun), turn, moon, horizon, old_gh, old_glow,
+                ];
+                assert!(row.iter().all(|v| v.is_finite()), "{}: {row:?}", clock(h));
+                println!(
+                    "{:>8} {:>8.4} | {:>5.3} {:>5.3} {:>5.3} | {:>9.3e} {:>9.3e} {:>9.3e} {:>9.3e} {:>7.4} {:>7.4} {:>8.4} | {:>9.3e} {:>9.3e} {:>9.3e} {:>8.4} | {:>8.4} {:>8.4} {:>8.4} {:>5.3} {:>8.4} | {:>8.4} | {:>5.3} {:>8.4}",
+                    clock(h), row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9], row[10], row[11], row[12], row[13], row[14], row[15], row[16], row[17], row[18], row[19], row[20], row[21], row[22]
+                );
+            }
+        }
+        // The dawn glow's strength by rise: gate x hold's peak, when, its time integral over
+        // 05:30-07:00 (gate-hours, 1/1200 h steps) and its largest change per half game minute;
+        // main's clock hold for comparison.
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        println!("\n#8403 dawn glow by rise (gate x hold, Mojave): peak, at, integral 05:30-07:00 in gate-hours, largest step per half minute");
+        let main_c = c.clone();
+        type Row = (String, Box<dyn Fn(f32) -> f32>);
+        let mut rows: Vec<Row> = vec![("main (clock)".to_string(), Box::new(move |h| SkySteps::scoped(SkySteps::Old, || gate_at(&main_c, h) * dawn_glow_share(&main_c, h))))];
+        for rise in [0.03f32, 0.04, 0.05, 0.06] {
+            let c = c.clone();
+            rows.push((format!("rise {rise:.2}"), Box::new(move |h| gate_at(&c, h) * dawn_hold(&c, h, rise))));
+        }
+        for (name, f) in &rows {
+            let fine: Vec<f32> = (0..=1800).map(|i| (5.5 + f64::from(i) / 1200.0) as f32).collect();
+            let v: Vec<f32> = fine.iter().map(|&h| f(h)).collect();
+            let integral: f32 = v.iter().sum::<f32>() / 1200.0;
+            let (i, peak) = v.iter().copied().enumerate().fold((0, 0.0f32), |a, (i, x)| if x > a.1 { (i, x) } else { a });
+            let steps = half_minutes(5.5, 7.0);
+            let (big, _, _, _) = steps_of(&steps, &steps.iter().map(|&h| f(h)).collect::<Vec<f32>>());
+            assert!(peak.is_finite() && integral.is_finite() && big.is_finite());
+            println!("{name:>14}: peak {peak:.3} at {}, integral {integral:.4}, largest step {big:.4}", clock(fine[i]));
+        }
+    }
+
+    /// #8403: the developer aid's `old` gives the hold and the glow's colours as they were computed
+    /// them before #8403, bit for bit, at dawn and dusk and through the whole day (its
+    /// 00:00/12:00 key split); the evening's colours (20:17) are the same in both sets.
+    #[test]
+    fn sky_steps_old_gives_the_hold_and_colours_as_before() {
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        let bits = |t: crate::atmo_luts::TwilightColours| [t.horizon.to_array(), t.upper.to_array()].map(|v| v.map(f32::to_bits));
+        // The dawn and dusk half minute by half minute, and the whole day every quarter hour
+        // (main's morning and evening keys split at 00:00 and 12:00).
+        let day = (0..96).map(|i| i as f32 * 0.25);
+        for h in half_minutes(5.5, 6.75).into_iter().chain(half_minutes(19.75, 20.75)).chain(day).chain([11.999, 12.0, 23.999]) {
+            let sky = mojave_dawn_sky(h);
+            SkySteps::scoped(SkySteps::Old, || {
+                assert_eq!(dawn_glow_share(&c, h).to_bits(), hold_before_8403(&c, h).to_bits(), "{}", clock(h));
+                let key = if h < 12.0 { 7.0 } else { 19.0 };
+                let scale = sky.sky_scale() * hold_before_8403(&c, h);
+                let want = crate::atmo_luts::TwilightColours {
+                    horizon: Vec3::from_array(sky.color_at(ColorType::Horizon, key)) * scale,
+                    upper: Vec3::from_array(sky.color_at(ColorType::Fog, key)) * scale,
+                    gate_low: crate::atmo_luts::TWILIGHT_GATE_LOW_BEFORE_8403,
+                };
+                assert_eq!(bits(sky.twilight_colours()), bits(want), "{}", clock(h));
+                assert_eq!(sky.twilight_colours().gate_low, want.gate_low);
+            });
+        }
+        let dusk = mojave_dawn_sky(20.0 + 17.0 / 60.0);
+        let old = SkySteps::scoped(SkySteps::Old, || dusk.twilight_colours());
+        let new = SkySteps::scoped(SkySteps::Smooth, || dusk.twilight_colours());
+        assert_eq!(bits(old), bits(new), "the evening's glow colours at 20:17");
+        assert!(new.horizon.min_element() > 0.1, "{new:?}");
+    }
+
+    /// The developer aid's text, strictly: `old` (any case, spaces round it trimmed) or
+    /// `rise=<y>` with `<y>` a number in range; anything else is an error and the run keeps the
+    /// defaults.
+    #[test]
+    fn sky_steps_aid_reads_old_and_rise() {
+        assert_eq!(SKY_STEPS_AID, "NVF_PLAY_DEBUG_SKY_STEPS", "the name the docs and the time-lapse commands use");
+        let parse = SkyStepsAid::parse;
+        let old = SkyStepsAid { steps: SkySteps::Old, ..SkyStepsAid::DEFAULT };
+        let smooth = |rise: f32| SkyStepsAid { steps: SkySteps::Smooth, rise };
+        assert_eq!(parse(None), Ok(SkyStepsAid::DEFAULT));
+        assert_eq!(parse(Some("")), Ok(SkyStepsAid::DEFAULT));
+        assert_eq!(parse(Some("  ")), Ok(SkyStepsAid::DEFAULT));
+        assert_eq!(parse(Some(" OLD ")), Ok(old));
+        assert_eq!(parse(Some("old")), Ok(old));
+        assert_eq!(parse(Some("rise=0.04")), Ok(smooth(0.04)));
+        assert_eq!(parse(Some(" rise=0.3 ")), Ok(smooth(0.3)));
+        assert_eq!(parse(Some("rise=0.005")), Ok(smooth(0.005)));
+        for bad in ["1", "new", "rise", "rise=", "rise=x", "rise=0.04x", "rise= 0.04", "RISE=0.04", "rise=0", "rise=-0.04", "rise=0.31", "rise=NaN", "rise=inf", "old,rise=0.04", "rise=0.04,old",
+            "rise=0.04,0.05", "rise=0.04;", "rise=0.04,rise=0.05"] {
+            assert!(parse(Some(bad)).is_err(), "{bad:?} must be refused");
+        }
+        assert_eq!(SkyStepsAid::get(), SkyStepsAid::DEFAULT, "tests take the defaults");
+        // The rise moves the hold: a smaller rise brings the glow in sooner.
+        let c = Climate { sunrise: (6.0, 8.0), sunset: (18.0, 20.0), ..Default::default() };
+        assert!(dawn_hold(&c, 6.1, 0.04) > dawn_hold(&c, 6.1, DAWN_GLOW_RISE_Y));
+        assert_eq!(dawn_hold(&c, 6.1, DAWN_GLOW_RISE_Y).to_bits(), dawn_glow_share(&c, 6.1).to_bits());
+    }
+
+    /// #7797: the calendar's day count goes up by exactly one at every midnight the simulation
+    /// rolls: every real date (month and year ends included), and dates a script could write
+    /// that are not dates, NaN and infinite parts among them, read as the roll reads them.
+    #[test]
+    fn calendar_day_count_steps_one_at_every_midnight() {
+        use fnv_sim::clock::{days_in_month, Calendar};
+        let count = |c: &Calendar| calendar_day_count(c.year as i64, c.month as i64, c.day as i64);
+        let real = (0..12).flat_map(|m| (1..=days_in_month(2281, m)).map(move |d| (2281.0, m as f32, d as f32)));
+        let odd = [
+            (2281.0, 1.0, 31.0),
+            (2281.0, 11.0, 40.0),
+            (2281.0, 0.0, 0.0),
+            (2281.0, 12.0, 31.0),
+            (2281.0, -1.0, 31.0),
+            (2281.0, 9.0, f32::NAN),
+            (2281.0, f32::INFINITY, 18.0),
+            (2281.0, 9.0, f32::INFINITY),
+            (f32::NAN, 9.0, 18.0),
+        ];
+        for (year, month, day) in real.chain(odd) {
+            let c = Calendar { year, month, day, hour: 23.0, days_passed: 5.0 };
+            let n = c.advance(2.0);
+            assert_eq!(count(&n) - count(&c), 1.0, "{year} {month} {day} -> {} {} {}", n.year, n.month, n.day);
+        }
+        assert_eq!(calendar_day_count(2282, 0, 1) - calendar_day_count(2281, 11, 31), 1.0, "the end of a year");
+    }
+
+    /// #7797: the clock takes GameHour as the frame's `FineClock::advance` does: set to 25 at
+    /// 23:00 (the date rolls at the next advance) or to -1 (counted up to 0, no roll), it moves
+    /// by what was set and then by the frames' time only; an hour that is not finite counts as
+    /// 0; absurd parts are not noted.
+    #[test]
+    fn day_clock_takes_the_hour_as_the_frame_clock_does() {
+        use fnv_sim::clock::{Calendar, FineClock};
+        let at_23 = Calendar { year: 2281.0, month: 9.0, day: 18.0, hour: 23.0, days_passed: 5.0 };
+        let base = calendar_day_count(2281, 9, 18) * 24.0;
+        for set in [25.0f32, -1.0] {
+            let mut sky = SkyState::default();
+            sky.note_calendar(&at_23, 1);
+            assert_eq!(sky.clock_hours(), base + 23.0);
+            let mut c = Calendar { hour: set, ..at_23 };
+            sky.note_calendar(&c, 1);
+            assert_eq!(sky.clock_hours(), base + f64::from(set), "GameHour set to {set}");
+            let mut fine = FineClock::default();
+            for _ in 0..400 {
+                let prev = sky.clock_hours();
+                c = fine.advance(c, 0.005);
+                sky.note_calendar(&c, 1);
+                assert!((sky.clock_hours() - prev - 0.005).abs() < 1e-3, "set to {set}: {prev} -> {} at {} h on day {}", sky.clock_hours(), c.hour, c.day);
+            }
+            assert_eq!(c.day, if set > 24.0 { 19.0 } else { 18.0 }, "25 rolls the date at the next advance, -1 does not");
+        }
+        for hour in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut sky = SkyState::default();
+            sky.note_calendar(&at_23, 1);
+            assert_eq!(sky.clock_hours(), base + 23.0);
+            sky.note_calendar(&Calendar { hour, ..at_23 }, 1);
+            assert_eq!(sky.clock_hours(), base, "a GameHour of {hour} counts as 0");
+        }
+        let mut sky = SkyState::default();
+        sky.note_calendar(&at_23, 1);
+        sky.note_calendar(&Calendar { hour: 0.0, ..at_23 }, 1);
+        sky.note_calendar(&Calendar { year: 1e12, ..at_23 }, 1);
+        sky.note_calendar(&Calendar { hour: 1e12, ..at_23 }, 1);
+        assert_eq!(sky.clock_hours(), base, "absurd parts are not noted");
+    }
+
+    #[test]
+    fn preview_hour_saves_and_restores_without_rolling_weather() {
+        let mut sky = SkyState {
+            climate: Climate { volatility: 255, ..Default::default() },
+            hour: 12.25,
+            sun_hour: Some(12.26),
+            clock_running: true,
+            days_passed: 7.0,
+            rng: DEFAULT_WEATHER_SEED,
+            ..Default::default()
+        };
+        assert!(!sky.is_previewing_hour());
+        assert_eq!(sky.clear_preview_hour(), None);
+
+        // Non-finite input is rejected without entering preview mode.
+        assert!(!sky.set_preview_hour(f32::NAN));
+        assert!(!sky.is_previewing_hour());
+
+        // Outdoors preview scrubs live without rolling weather or mutating days_passed/rng.
+        assert!(sky.set_preview_hour(18.5));
+        assert!(sky.is_previewing_hour());
+        assert_eq!(sky.preview_saved_hour(), Some(12.25));
+        assert_eq!(sky.hour, 18.5);
+        assert_eq!(sky.sun_light_hour(), 18.5);
+        assert!(!sky.clock_running);
+        assert_eq!((sky.days_passed, sky.rolls, sky.rng), (7.0, 0, DEFAULT_WEATHER_SEED));
+
+        // Second scrub updates hour while preserving the original saved hour.
+        assert!(sky.set_preview_hour(23.25));
+        assert_eq!(sky.preview_saved_hour(), Some(12.25));
+        assert_eq!(sky.hour, 23.25);
+
+        // Clearing restores exact saved (hour, sun_hour, clock_running).
+        assert_eq!(sky.clear_preview_hour(), Some(12.25));
+        assert!(!sky.is_previewing_hour());
+        assert_eq!((sky.hour, sky.sun_hour, sky.clock_running), (12.25, Some(12.26), true));
+
+        // Rebuilding a sky mid-preview (`worldspace.rs::carry_sky`) keeps the real clock,
+        // sub-step `sun_hour`, and `(clock_ahead, fade_given)` intact.
+        sky.clock_ahead = 0.004;
+        sky.fade_given = 0.002;
+        assert!(sky.set_preview_hour(19.0));
+        assert_eq!(sky.real_hour(), 12.25);
+        let mut rebuilt = SkyState { hour: sky.real_hour(), ..Default::default() };
+        rebuilt.carry_weather_from(&sky);
+        rebuilt.carry_clock_from(&sky);
+        assert_eq!((rebuilt.clock_running, rebuilt.sun_hour, rebuilt.clock_ahead, rebuilt.fade_given), (true, Some(12.26), 0.004, 0.002));
+        assert!(rebuilt.set_preview_hour(sky.hour));
+        assert_eq!(rebuilt.clear_preview_hour(), Some(12.25));
+        assert_eq!((rebuilt.hour, rebuilt.sun_hour, rebuilt.clock_running), (12.25, Some(12.26), true));
+
+        // Entering an interior clears any active preview and refuses new ones.
+        assert!(sky.set_preview_hour(6.5));
+        sky.set_interior(Some(fnv_world::lighting::CellLighting::default()));
+        assert!(!sky.is_previewing_hour());
+        assert_eq!(sky.hour, 12.25);
+        assert!(!sky.set_preview_hour(20.0));
+        assert_eq!(sky.hour, 12.25);
+
+        // `follow_climate` / `eligible_now` read `real_hour()` during preview, so scrubbing
+        // daytime -> night never flips `VNight`-gated weathers or triggers volatility rolls.
+        let mut gated = SkyState {
+            climate: Climate { volatility: 255, ..Default::default() },
+            weather: Weather { form_id: 1, ..Default::default() },
+            hour: 12.25,
+            days_passed: 7.0,
+            choices: vec![
+                Choice { weather: Weather { form_id: 1, ..Default::default() }, chance: 100, global: None },
+                Choice {
+                    weather: Weather { form_id: 2, ..Default::default() },
+                    chance: 100,
+                    global: Some(Gate { id: 99, edid: Some("VNight".into()), stored: Some(0.0) }),
+                },
+            ],
+            pick: 1,
+            rng: DEFAULT_WEATHER_SEED,
+            ..Default::default()
+        };
+        gated.place(Some(None), true);
+        let (rolls_before, rng_before, idx_before) = (gated.rolls, gated.rng, gated.hour_index);
+        assert!(gated.set_preview_hour(23.0));
+        gated.set_live_global(100, 1.0);
+        gated.release_script_weather();
+        assert_eq!(
+            (gated.rolls, gated.rng, gated.hour_index, gated.pick),
+            (rolls_before, rng_before, idx_before, 1),
+            "previewing night must not flip VNight gates or advance volatility hour_index"
+        );
+
+        // Gameplay stealth detection & `GetCurrentSkyColor` read `real_hour()` during preview.
+        let mut lit = mojave_dawn_sky(12.25);
+        let day_sun_dir = lit.real_sun_dir_game();
+        let day_fog = lit.color_bytes(ColorType::Fog);
+        assert!(lit.set_preview_hour(23.0));
+        assert_eq!(lit.real_sun_dir_game(), day_sun_dir, "real_sun_dir_game stays at real hour");
+        assert_ne!(lit.sun_dir_game(), day_sun_dir, "visual sun_dir_game moves to preview hour");
+        assert_eq!(lit.color_bytes(ColorType::Fog), day_fog, "color_bytes stays at real hour");
     }
 }

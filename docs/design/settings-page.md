@@ -26,7 +26,8 @@ one is broken. Read §1–§4 for how the page works.
    tab with no heading (and a Tweaks row to the group Other); the layout tests list every
    row there is (`KNOWN`), so a new row fails them until it is placed.
 2. **Tabs**: Gameplay, Display, Audio, Controls, Graphics, NVF Features, Tweaks, Debug.
-   [design, M3b] The game adds Code Mods after Debug when packages are discovered.
+   [design, #7445] When Code Mod packages are discovered, Code Mods appears after Debug.
+   It lists player-wide asset limits, Legacy glTF import and shader limits before the package rows.
    Its package-driven rows use `config.toml` and `codemods.ini` (§5 and §8.9 of
    [code-mods.md](code-mods.md)), outside the game-wide settings registry and export.
    Display holds the screen, the frame rate, upscaling, anti-aliasing, frame generation and
@@ -56,7 +57,10 @@ one is broken. Read §1–§4 for how the page works.
    (the GPU, missing files, a run's command line); the launcher cannot follow those. The
    rows hidden so far, where the owner asked: the upscaler's own rows (Upscaling Mode, DLSS
    Model, FSR Library, Anti-Aliasing), Generated Frames, the colour channels unless Custom,
-   the controller rows, and Advanced Movement's categories while its Global Toggle is off.
+   the controller rows, Advanced Movement's categories while its Global Toggle is off, and
+   GPU with fewer than two graphics cards to choose between (#6636: `set_shown_when` in the
+   game, `nvf_settings_layout::gpu::shown`; the launcher lists the cards itself and hides it
+   by the same rule).
    The host's co-op choices (friendly fire, extra co-op games, killing NPCs in conversation,
    asking before players join, sharing quest progress) are not rows of this page or of the launcher:
    they are rows of the Lobby menu (`lobby_settings.rs`: a table, three tabs, a file of its own,
@@ -68,7 +72,14 @@ one is broken. Read §1–§4 for how the page works.
    On/Off. Under a category, leave out what the heading already says ("Mirrored reflections"
    under Water). The note: what the row does in one or two sentences, at most 200
    characters (§10).
-8. **Categories** are open by default and stay as the player leaves them (`[UI]
+8. **The Simple and Advanced views** (#7674, owner 2026-12-13): both list every row, so a
+   new row needs nothing for them. Simple is the single list beside the pause column;
+   Advanced lays the rows in columns beside the pause column (in its place) with the rail in
+   a row of framed buttons across the top, the rows spaced a little apart, their list boxes and
+   meters narrower so the names keep their room (two smaller lines before a name is cut). The Settings View row (Display › Interface) picks the view the page opens in; the View button,
+   at the top right apart from the tabs in the same place in both views (owner 2026-12-14),
+   or F2 switches. The launcher's page is not changed by it.
+9. **Categories** are open by default and stay as the player leaves them (`[UI]
    SettingsCategories`); the Tweaks tab's are closed by default and it shows one group at a
    time by its Category row.
 
@@ -159,24 +170,24 @@ Audio and Controls, observed in the original's pause menu, 2026-11-09].
 | Gameplay | Game | `difficulty`, `hardcore`, `kill-camera`, `vats-style`, `vats-slowdown`, `reload-slows`, `UsePipBoy`, `npc-weapon-mods` (#3876), `sneak-bounding-box` (#3845) |
 | Gameplay | Saving | `autosave-travel`, `autosave-fast-travel`, `autosave-wait`, `autosave-sleep`, `autosave-scripts` |
 | Gameplay | Combat | `localized-dt-dr` (#3843) |
-| Gameplay | Menus | `quantity-select-short-keys` (#3799) |
-| Gameplay | Dialogue | `menu-pause`, `dialogue-goodbye-hint`, `dialogue-look`, `dialogue-recentre`, `dialogue-zoom`, `lip-sync` |
+| Gameplay | Menus | `quantity-select-short-keys` (#3799), `restart-prompt` (#5091) |
+| Gameplay | Dialogue | `menu-pause`, `dialogue-goodbye-hint`, `dialogue-look`, `dialogue-recentre`, `dialogue-zoom`, `dialogue-free-camera`, `lip-sync` |
 | Gameplay | Camera | `detached-camera`, `detached-camera-sneak`, `detached-camera-weapon-out`, `detached-camera-idles`, `detached-camera-lean`, `detached-camera-turn`, `detached-camera-face-turn`, `holstered-camera`, `holstered-camera-x`, `holstered-camera-z`, `aim-shoulder-camera`, `aim-shoulder-camera-x`, `aim-shoulder-camera-z`, `aim-shoulder-camera-distance`, `vanity-camera-key`, `vanity-camera-swing-x`, `vanity-camera-swing-y`, `vanity-camera-distance`, `true-iron-sights`, `first-person-body`, `weapon-lower`, `gore-shake`, `field-of-view`, `viewmodel-field-of-view` |
 | Gameplay | World | `grass-fire` (#2662), `sound-cover` (#2688) |
 | Display | Screen | `resolution`, `borderless`, `monitor`, `display-sync`, `frame-cap`, `physics-rate`, `ui-scale`, `menu-scale` |
 | Display | Interface | `hud-colour`, `hud-red`, `hud-green`, `hud-blue`, `pipboy-colour`, `pipboy-red`, `pipboy-green`, `pipboy-blue`, `language`, `dynamic-crosshair`, `crosshair-style`, `sneak-gauges`, `location-load-screens` (#3844) |
-| Display | Performance | `fps-counter`, `fps-counter-fps`, `fps-counter-low`, `fps-counter-graph`, `fps-counter-split`, `fps-counter-cpu`, `fps-counter-gpu`, `fps-counter-vram`, `fps-counter-ram`, `fps-counter-loaded`, `fps-counter-upscaling` |
+| Display | Performance | `fps-counter`, `fps-counter-fps`, `fps-counter-low`, `fps-counter-graph`, `fps-counter-split`, `fps-counter-cpu`, `fps-counter-gpu`, `fps-counter-vram`, `fps-counter-ram`, `fps-counter-loaded`, `fps-counter-upscaling`, `fps-counter-version` (#5092) |
 | Audio | (none) | `volume-master`, `volume-music`, `volume-footstep`, `volume-voice`, `volume-effects`, `volume-radio`, `music`, `voice`, `reverb`, `voice-reverb`, `sound-occlusion` |
 | Controls | (none) | the Controls tab's own rows (§4), then `button-style`, `aim-assist`, `aim-slowdown`, `aim-lock` |
 | NVF Features | Advanced Movement | `advanced-movement` (the Global Toggle), `movement-weight` (a dropdown, 25-100 %) |
 | NVF Features | Gameplay (after an empty line) | `movement-inertia`, `weapon-handling`, `advanced-recoil`, `sprint` (#3000; not greyed under the Global Toggle, as its neighbours; its binding at the end of Controls › Movement, unbound by default and greyed while off; Run keeps Left Shift, the maintainer's decision on #3002), `poker-tables`, `PipBoyGlance` (the owner's word, 2026-11-27) |
 | NVF Features | Visual Only (after an empty line) | `weapon-inertia`, `animation-smoothing`, `camera-motion` (player-body.md §1.4a.3), then Third-person body motion (owner 2026-12-07, #6536, off by default): `third-person-motion` (its main switch), `third-person-head-look` (a list Off, Always, While moving), `third-person-diagonal`, `third-person-lean`, `third-person-lag`, `third-person-turn-sway`, `third-person-head-bob`, `third-person-interior-drop` (each greyed while the main switch is off) |
 | Graphics | Quality | `quality` (#1966; only when the install has its preset files: docs/spec-notes/quality-presets.md) |
-| Graphics | Picture | `enhanced` (#1966; removed by the overhaul), `grade`, `sun-shadows`, `upscaler`, `upscaler-quality`, `dlss-model`, `fsr-library`, `frame-generation`, `frame-generation-frames`, `anti-aliasing`, `latency-reduction`, `shadow-filter`, `ambient-occlusion`, `fine-shadows`, `cloud-shadows` (#2670), `terrain-shadows` (#2671), `light-shadows`, `bloom`, `glow`, `eye-adaptation`, `neon-glow`, `sharpen`, `anisotropic`, `terrain-height-blend` (#2550), `terrain-anti-tiling` (#2551), `terrain-parallax` (#3322; under Detail and Distance after `terrain-anti-tiling`, greyed while `authored-materials` is off), `light-shafts`, `heat-haze`, `desert-haze` (#2675; under Lighting and Effects since the overhaul), `aerial-perspective` (#2993, after `desert-haze`), `night-sky-detail` (#2995, after `aerial-perspective`), `water-reflections`, `water-mirror`, `smooth-terrain` (#2149) |
-| Graphics | Distance | `distant-lod`, `full-detail` (#2701; a list Off, 7 x 7, 9 x 9, after `distant-lod` in Detail and Distance; 7 x 7 in `enhanced`), `distant-objects` (#3014; a list, after `full-detail`), `grass`, `authored-materials` (#2981), `authored-reflections` (#2981 reflections; right after `authored-materials`, greyed while it is off), `object-distance`, `actor-distance`, `item-distance`, `shadow-distance`, `grass-distance`, `tree-distance` (#3016), `distant-lights` (#3013; the last row of Detail and Distance) |
+| Graphics | Picture | `enhanced` (#1966; removed by the overhaul), `grade`, `sun-shadows`, `upscaler`, `upscaler-quality`, `dlss-model`, `fsr-library`, `frame-generation`, `frame-generation-frames`, `anti-aliasing`, `latency-reduction`, `shadow-filter`, `ambient-occlusion`, `fine-shadows`, `cloud-shadows` (#2670), `terrain-shadows` (#2671), `light-shadows`, `bloom`, `glow`, `eye-adaptation`, `neon-glow`, `sharpen`, `anisotropic`, `terrain-height-blend` (#2550), `terrain-anti-tiling` (#2551), `terrain-parallax` (#3322; under Detail and Distance after `terrain-anti-tiling`, greyed while `authored-materials` is off), `terrain-parallax-depth` (#7342; right after it), `terrain-parallax-contrast` (#7403; right after the depth, greyed as it is), `light-shafts`, `heat-haze`, `desert-haze` (#2675; under Lighting and Effects since the overhaul), `aerial-perspective` (#2993, after `desert-haze`), `night-sky-detail` (#2995, after `aerial-perspective`), `water-reflections`, `water-mirror`, `smooth-terrain` (#2149) |
+| Graphics | Distance | `distant-lod`, `full-detail` (#2701; a list Off, 7 x 7, 9 x 9, after `distant-lod` in Detail and Distance; 7 x 7 in `enhanced`), `distant-objects` (#3014; a list, after `full-detail`), `grass`, `authored-materials` (#2981), `authored-reflections` (#2981 reflections; right after `authored-materials`, greyed while it is off; a list Off, Sky and room, Scene since #6035, Sky and room in both looks: graphics-enhanced.md §8.9), `object-distance`, `actor-distance`, `item-distance`, `shadow-distance`, `grass-distance`, `tree-distance` (#3016), `distant-lights` (#3013; the last row of Detail and Distance) |
 | Graphics | World | `head-tracking`, `foot-ik`, `npc-diagonal-movement` (#6536, owner 2026-12-08: off by default; under World and Animation with the other actors' animation rows), `sky-clock` |
 | Tweaks | (none) | none named yet |
-| Debug | (none) | `overlay`, `hit-markers`, `god-mode`, `navmesh`, `terrain-wireframe` (#2149), `scope-3d` |
+| Debug | (none) | `overlay`, `hit-markers`, `god-mode`, `navmesh`, `terrain-wireframe` (#2149), `phys-step-off-chain` (#2081) |
 
 The Smooth terrain row is a list, Off, 2 x 2, 4 x 4 (the default) and 4 x 4 near, and
 applies at the next start. Its recipe is detail, bound 8, thresholds 2:6: smooth height
@@ -191,24 +202,46 @@ matching `KNOWN` in `engine/nvf-play/src/settings_layout.rs` and the per-row ent
 `docs/settings-reference.md` (checked without building the engine by
 `tools/smoke/tests/test_settings_count.py`, and against `SECTIONS` by
 `settings_layout.rs::the_table_names_each_key_once_in_one_of_the_tabs`). The default-off
-`menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
+`child-world-door-handoff` switch follows `sneak-bounding-box` in Gameplay › Game (#4286).
+The default-off `menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
 Beyond the #1953
 table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#1966's `enhanced` is gone),
-#2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #2317's
-`frame-generation-frames`, #2550's `terrain-height-blend`, #2662's `grass-fire`, #2551's `terrain-anti-tiling`, #3322's `terrain-parallax`, #2688's `sound-cover`, the casino screens' `poker-tables` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27) and `caravan-tips` (Display › Interface, after `sneak-gauges`), #2670's `cloud-shadows`, #2671's `terrain-shadows`, `light-shadows` (ALC shadows, once Lamp shadows, Graphics › Shadows after `terrain-shadows`; light_shadows.rs), #2910's `gore-shake`, #2149's `smooth-terrain` and `terrain-wireframe`, the Advanced Movement rows, #2843's `shadow-resolution` (under Graphics › Shadows after `shadow-filter`), #2661's `mesh-terrain-blend` (Graphics › Detail and Distance, after the terrain rows), the six `quick-loot` rows (#2933, NVF Features › Quick Loot), the heat haze prototype's `heat-haze` (Graphics › Lighting and Effects, after `light-shafts`), #2675's `desert-haze` (after `heat-haze`), #3000's `sprint` (NVF Features › Gameplay), #2993's `aerial-perspective` (after `desert-haze`), #2995's `night-sky-detail` (after `aerial-perspective`), #3032's `volumetric-clouds`, `volumetric-light` and `volumetric-light-strength` (Graphics › Lighting and Effects), #3016's `tree-distance`, #2981's
+#2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #5092's `fps-counter-version` (after it, not greyed: the text overlay follows it too), #2317's
+`frame-generation-frames`, #2550's `terrain-height-blend`, #2662's `grass-fire`, #2551's `terrain-anti-tiling`, #3322's `terrain-parallax` and #7342's `terrain-parallax-depth` (right after it, greyed while it is off or greyed) and #7403's `terrain-parallax-contrast` (right after the depth, greyed as it is), #2688's `sound-cover`, the casino screens' `poker-tables` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27) and `caravan-tips` (Display › Interface, after `sneak-gauges`), #2670's `cloud-shadows`, #2671's `terrain-shadows`, `light-shadows` (ALC shadows, once Lamp shadows, Graphics › Shadows after `terrain-shadows`; light_shadows.rs), #2910's `gore-shake`, #2149's `smooth-terrain` and `terrain-wireframe`, the Advanced Movement rows, #2843's `shadow-resolution` (under Graphics › Shadows after `shadow-filter`), #2661's `mesh-terrain-blend` (Graphics › Detail and Distance, after the terrain rows), the six `quick-loot` rows (#2933, NVF Features › Quick Loot), the heat haze prototype's `heat-haze` (Graphics › Lighting and Effects, after `light-shafts`), #2675's `desert-haze` (after `heat-haze`), #3000's `sprint` (NVF Features › Gameplay), #2993's `aerial-perspective` (after `desert-haze`), #2995's `night-sky-detail` (after `aerial-perspective`), #3032's `volumetric-clouds`, `volumetric-light` and `volumetric-light-strength` (Graphics › Lighting and Effects), #3016's `tree-distance`, #2981's
 `authored-materials` and `authored-reflections` (Graphics › Detail and Distance, the second
-right after the first), #2701's `full-detail` and #3014's `distant-objects` (Graphics › Detail
+right after the first; the second a list since #6035), #6151's `screen-space-reflections` (right after
+`authored-reflections`, experimental, off in every preset, read at the next start; its
+`screen-space-reflections-reach` right after it; `water-reflections` relabelled Water reflections,
+its key unchanged), #2701's `full-detail` and #3014's `distant-objects` (Graphics › Detail
 and Distance, after `distant-lod`), #3013's `distant-lights` (Detail and Distance, the last
 row), #3569's `difficulty-player-damage`, `difficulty-npc-damage` and `difficulty-kill-xp`
 (Gameplay › Game, under `difficulty`, greyed unless Custom), #3280's ten `flashlight-*`
 rows (Tweaks › Quality of Life › Flashlight), #3348's `hdr-output` (Display › Screen,
 after `resolution`: a list, so before the switch `borderless`), #3783's `occlusion-culling`
 (Detail and Distance, after `mesh-terrain-blend`; read at the next start), #3776's
-`decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #3843's
+`decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #3780's
+`texture-size` (Detail and Distance, before `anisotropic`; read at the next start),
+`texture-streaming` (right after `texture-size`; a switch, read at the next start; not a
+benchmark's), #3843's
 `localized-dt-dr` (Gameplay › Combat), `physical-pbr` (Lighting and Effects, after
 `night-sky-detail`; read at the next start), `subsurface-scattering` (after
-`physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #4690's
-`tonemap-preset` (after `ssgi`, a list of the presets found at the start), split screen's `split-layout`
+`physical-pbr`; read at the next start), `ssgi` (after `subsurface-scattering`), #3009's ray-traced rows
+`rt-bounce-light`, `rt-bounce-light-outdoors`, `rt-bounce-look` and `rt-lamp-shadows`
+(after `ssgi`, before `tonemap-preset`, read at the next start).
+Every preset starts with bounce light, outdoors and lamp shadows off and the look set to Faithful.
+Outdoors is opt-in: turning the bounce light on leaves it off until the player turns it on (owner
+decision 2026-12-11 on #4992).
+The last three rows are greyed while the bounce light is off. The outdoors row and lamp shadows
+also require Physical lighting to be `Off`. Under Physical lighting the look sets the bounce gain.
+If the device refuses a feature, its row explains why for the rest of the run. A switch that is on
+can still be turned off. Once off, it is greyed. On AMD integrated graphics under Windows all four
+ray-traced rows say `Off on this graphics driver (known crash)` from the first start, on or off
+(#8069, docs/design/rtgi-entry.md "The device"), and their note names the file key
+`rt-ignore-known-crash` (`[Settings]`, no row of the page) that admits the adapter anyway at the
+player's own risk. Under this refusal that note replaces the row's own description, on or off.
+Turning the bounce light off while it is refused also turns off the rows that need it, so none is
+left on behind its greying. See `engine/nvforever/src/rt_settings.rs`.
+Other additions include #4690's `tonemap-preset` (after `rt-lamp-shadows`, a list of the presets found at the start), split screen's `split-layout`
 (Display › Screen, after `borderless`; greyed while Co-op is off), and the Pip-Boy glance's
 `PipBoyGlance` (NVF Features › Gameplay, after `sprint`: the owner's word, 2026-11-27). The
 original puts the HUD and Pip-Boy colours and the crosshair in its Display category
@@ -226,10 +259,11 @@ each other (a rebind swaps them, whatever the Duplicate Binds tweak says) [desig
 1. Each section takes the rows of its keys that are registered; a missing optional row
    (lip sync without lip data, the draw distances without `DrawDistances`, …) is left
    out, a section left with none is dropped.
-2. All eight tabs are there, an empty one too (Tweaks today).
+2. The eight standard tabs are always present, including empty tabs. Code Mods appears
+   after Debug when packages are discovered.
 3. **A row the table does not name** keeps the group it registered with as its tab, with
    no heading, after the tab's named rows, in registry order. A group that is none of the
-   eight becomes a tab of its own after Debug, in the order such groups first appear in
+   listed tabs becomes a tab of its own after the named tabs, in the order such groups first appear in
    the registry. No group is renamed: an unnamed `Sound` row shows under a `Sound` tab,
    not under Audio.
 4. Every registered row is listed exactly once.
@@ -322,15 +356,17 @@ and compatibility rows.
 | Tab before/after (round) | Shift+Tab or F1 / Tab | LT/RT | a click on a tab |
 | Keys onto the rail and back | F6 | Y | — |
 | On the rail: line before/after; take it | Up/Down; Enter | D-pad; A | a click |
+| Keys into the search box (any tab) | Ctrl+F, or Up from the rail's first line | Y, then D-pad Up | a click on the box |
+| Keys out of the search box | Down or Enter (to the rows), F6 (to the rail), Esc | D-pad Down or A, Y, B | a click elsewhere |
 | Act on the row | Enter, Space, Left/Right (A/D on sliders and lists), Delete | A, D-pad Left/Right, X | a click, the arrows, the meter |
 | Back | Esc, Backspace | B | Back |
 
 [design: #1953] The controller's keys are the pause menu's own in `pad.rs`
 (`menu_buttons(PAUSE_AT)`: X Delete, LT F1, RT Tab, Y F6; LB and RB the shared Page Up and
 Page Down). A tab without headings is one section: Page Up/Down go to its first row. The
-rail's lines are Search, Changed, the tabs, then Defaults and Back (those two keep their
-place at the bottom right); with a controller in use the rail's keys pass over Search.
-Ctrl+F opens the search (§6).
+rail's lines are Changed, the tabs, then Defaults and Back (those two keep their place at
+the bottom right); the search is no rail line since #6625: its box is over the rows on
+every tab (§6), and Up from the rail's first line puts the keys in it.
 
 **The window's lines** [design: #2377]: the original's options list shows nine items
 [documented: `options_container` `_number_of_visible_items` 9], and so did this page until
@@ -399,9 +435,10 @@ same `row_line`.
 
 [design, #2200; `settings_view.rs::ControlRow::rows`] The Controls tab lists Input Device,
 Automatic Input Switching (default ON), the 29 controls, Invert Y, the device's sensitivity,
-Vertical Sensitivity and Aim Sensitivity (the look while aiming down the sights or through a
-scope, following the aim's zoom; 100% as unzoomed; owner 2026-11-15), and with a controller
-Rumble, then the four controller rows.
+Vertical Sensitivity, Match Hip-Fire Speed (Monitor Distance 0% dead-center pixel velocity
+scaling while aiming, disabling Aim Sensitivity while on [design]), and Aim Sensitivity (the
+look while aiming down the sights or through a scope, following the aim's zoom; 100% as
+unzoomed; owner 2026-11-15), and with a controller Rumble, then the four controller rows.
 Automatic Input Switching selects and saves Input Device on fresh use only when the old
 device was idle at frame start and has no release in that frame. Release its buttons and
 return sticks/triggers to neutral, then press again on a later frame. Only the switching
@@ -469,18 +506,38 @@ the INI keeps the choice; the six channel keys keep the values; there is no new 
 Defaults loads the start's text (`Amber`) and so leaves Custom. A hidden slider keeps its
 key: the INI and a test aid (`pipboy-red=0.2`) set it as before.
 
-## 6. The search (#1953 point 5)
+## 6. The search (#1953 point 5; always shown, #6625)
 
-**Opening and closing** [design: #1953]: the rail's Search line (a click, or Enter on it
-with the keys on the rail), or Ctrl+F anywhere on the page. A key being awaited, an open
-dropdown and the keep question keep the keys until they are done, so Ctrl+F does nothing
-then. Esc (a controller's B), Back or the rail's Back closes the search, clears its text
-and shows what was listed before, with the same row chosen and the same first line; it
-goes no further (the settings page stays; only with the search closed does Back leave
-it). Taking a tab or the Changed list closes it too.
+**The box** [design: #6625, the owner's issue: "permanently visible ... usable directly
+from any tab, removing the need for a dedicated Search tab"]: the search's line is over the
+rows on every tab, the Changed list and the results alike (`SEARCH_TOP`, the place the
+search's line had over its results, so no line of the window is lost), "Search:" and the
+text, outlined while the keys are elsewhere and its words dim while it is empty, boxed with
+the caret while the keys are in it. The rail has no Search line any more, and so no
+"Keyboard search" either.
+
+**Reaching it and leaving it** [design: #6625]: Ctrl+F anywhere on the page, a click on the
+box, or Up from the rail's first line (the keys on the rail by F6; a controller's Y, then
+D-pad Up) put the keys in the box (`pause menu: the keys in the search box`); what is
+listed stays until a letter is typed. From the box Down or Enter (D-pad Down, A) give the
+keys to the rows (the results, or the tab's rows while the box is empty), F6 (Y) to the
+rail on the line of what is listed (on the results, of what the search came from), Esc (B)
+to the rows. A key being awaited, an open dropdown and the keep question keep the keys
+until they are done, so Ctrl+F does nothing then.
+
+**Live, and back to the tab** [design: #6625]: the first letter typed lists the results at
+once (`pause menu: search open`), noting what was listed (the tab or the Changed list, its
+chosen row and first line); each letter after works the results out again. Taking the last
+letter off (Backspace) shows that again, the same row chosen and the same first line, the
+keys still in the box (`pause menu: search closed`); Backspace in an empty box does nothing.
+Esc (a controller's B), Back or the rail's Back on the results clears the text and shows
+what was listed before with the keys on its rows; it goes no further (the settings page
+stays; only with no text does Back leave it). Taking a tab or the Changed list clears it
+too. A click on the pause column's entries with the keys in the box or the results listed
+clears it as Esc does, and that frame's keys reach no other page.
 
 **The text** is the window's (`KeyboardInput`), read every frame in `PreUpdate`, whether
-the search is open or not, so nothing typed before it opened comes in later
+the keys are in the box or not, so nothing typed before they were comes in later
 (`pause::collect_search_keys`). A pressed key's text goes in (repeats too) unless Ctrl,
 Alt or the logo key is held, or it is a control character, or the game's fonts cannot draw
 it (`fnv_util::text::encodable`, as the console); Backspace takes the last letter off.
@@ -491,15 +548,17 @@ come as keys without text (a controller's B, A and D-pad Down, the aids' `back`,
 `down`) are taken after that frame's text, never lost to it. A click on the pause column's
 entries from an open search closes it as Esc does, and that frame's keys reach no other
 page.
-Ctrl+F's F is not typed: the search opens after that frame's text was read.
+Ctrl+F's F is not typed: the keys go into the box after that frame's text was read.
 
-**Who has the keys**: while the search is open the letters are its own. On the pause menu
+**Who has the keys**: while the keys are in the box (on any tab) or the results are
+listed, the letters are its own. On the pause menu
 the search is looked at before every other key: what was typed goes into the text (and
 the keys back into it), Esc closes it; in its text Down or Enter put the keys on the
 results and every other key does nothing. W/S, A/D and Space are no keys of the page there
 (Up/Down, Left/Right and Enter are). The game's controls read no key while it is open
 (`bindings::KeyboardCapture`: `ControlInput::suppressed()` and `just_released()`), set in
-`PreUpdate` before the game's input and still on the frame the search closes.
+`PreUpdate` before the game's input whenever the keys are in the box or the results are
+listed, and still on the frame they leave it.
 
 **Matching** (`settings_view::search`) [design: #1953]: a row's words are its label and
 note in the language shown and in English, its INI key (a tweak's note names its
@@ -509,7 +568,7 @@ Stewie's Tweaks key) and its command-line switches (§1; `--msaa` finds Anti-ali
 the keyboard. The query is split at whitespace and lowercased (Unicode); a row is found
 when every word is somewhere in its words. No stemming, no ranking: the results are in the
 page's order (`catalogue`: tab by tab, the Controls tab's own rows first on it). An empty
-text lists every row. A row hidden where it lives is listed as the row that stands for it
+text lists no results: the page shows what the search came from (above). A row hidden where it lives is listed as the row that stands for it
 (`shown_as`: a colour's channel as its colour; a controller row, a control's binding or the
 sensitivity of the device not in use, and Rumble without a controller as Input Device),
 once, in the page's order of the rows shown. Its note then begins with what it stands for
@@ -518,17 +577,23 @@ once, in the page's order of the rows shown. Its note then begins with what it s
 edited through the device in use: acting on it switches the device, and the row is then
 listed as itself.
 
-The search's line takes the place of the "Previous Category" and "Next Category" links, the
-rows' whole width; Page Up/Down (LB/RB) still go from heading to heading of the results.
+The search's box is the rows' whole width, over them; Page Up/Down (LB/RB) still go from
+heading to heading of the results.
 
 **On the results** the keys act as on the row's own tab (Enter, Left/Right, Delete, a
 click, the dropdown, the keep question, a key's rebinding), Page Up/Down go from place to
 place, and the search stays open; typing goes back to the text, a click on the search's
 line too. Defaults on the search is the page's global one.
 
-**A controller** types nothing yet: the rail's keys pass over Search, which says
-"Keyboard search". A keyboard can still open it with a controller in use, and the
-controller then works its results (D-pad, A, B).
+**A controller** reaches and leaves the box (above) but has no keyboard of its own on the
+page: the text comes from a keyboard, the phone's soft keyboard (`soft_keyboard.rs`, shown
+while `KeyboardCapture` holds the keys) or the system's on-screen keyboard, whose keys come
+as the window's text. The controller then works the results (D-pad, A, B).
+
+**The launcher** [design: #6625]: its Settings page follows the shared layout table
+(`crates/nvf-settings-layout`: tabs, categories, `NEEDS`, `SHOWN_WITH`), but the search is
+the pause menu's own (`settings_view::search`, `pause.rs`) and the table never held a
+Search tab, so nothing in it changed and the launcher's page is as it was.
 
 ## 7. The Changed list (#1953 point 6)
 
@@ -576,7 +641,7 @@ list and the search are not kept across runs.
 
 **The rail under the pointer** [design: #1953; as the screen menu's page names,
 docs/design/screen-menu.md §3.1, and the original's lists' mouse-over sound,
-list_box_template.xml `mouseoversound`]: a rail line (Search, Changed, a tab) under the
+list_box_template.xml `mouseoversound`]: a rail line (Changed, a tab) under the
 pointer is drawn bright with the highlight box's line round it, unfilled, and the focus
 sound plays once as the pointer comes onto it (not again while it rests there). The line
 shown keeps its bright look, the keys' line on the rail its filled box; Defaults and Back
@@ -585,15 +650,16 @@ are as before. Resting on a line takes nothing: a click does.
 ## 9. Test aids and the log
 
 `NVF_PLAY_TEST_SETTINGS` adds `tab:<name>`, `select:<key>`, `layout`, `search:<text>`
-(the search open on that text, the keys on its results) and `changed`;
+(the search open on that text, the keys on its results; an empty text: the keys in the
+box, what is listed staying) and `changed`;
 `NVF_PLAY_TEST_PAUSE_MENU` adds `heading-down`, `heading-up`, `tab-down`, `tab-up`, `rail`,
 `left`, `right`, `pad:<button>` (the key the button presses on the pause menu), `search`
-(the rail's Search), `settings` (the column's Settings: the page where it was left) and
+(the keys in the search's box, as Ctrl+F), `settings` (the column's Settings: the page where it was left) and
 `inspect` (also the rail line hovered); they press the keys they stand for. Real input, the next
 frame: `type:<text>` (each character's key pressed with its text, as the window's
 `KeyboardInput` messages before Bevy reads them, so the keys' state has the letters too
 and the search's hold on them is tested), `backspace`, `ctrl-f`; `point:<target>` (the
-pointer onto the middle of what was drawn for `search`, `search-field`, `changed`,
+pointer onto the middle of what was drawn for `search` or `search-field` (both the box), `changed`,
 `defaults`, `back`, `heading-up`, `heading-down`, `tab:<name>`, `row:<key>`, `choice:<n>`),
 `press` and `release` (the left button, before the UI looks under the pointer, as the
 Wait menu's aid). The existing aids keep their grammar and their log lines. The new lines:
@@ -614,6 +680,7 @@ pause menu: settings list 1101 wide from 90 in a view 1707 wide, band 60-1257
 settings: 103 notes checked, 0 over the budget (200 characters)
 settings: 103 notes checked, 0 over the budget (200 characters, two lines)
 settings: 103 rows laid out, 0 cut to fit (a list 1036 units wide in a 16:9 view)
+pause menu: the keys in the search box
 pause menu: search open
 pause menu: search "menu-pause": 1 result(s); keys menu-pause
 pause menu: the keys on the results
@@ -635,7 +702,7 @@ Smoke scenarios: `settings-layout`, `settings-headings`, `settings-scroll-headin
 `settings-changed`, `settings-heading-pointer`, `settings-search-language`,
 `settings-reopen`, `settings-tab-write` and `settings-tab-read` (a pair), `settings-rail-hover`,
 `settings-note-budget`, `settings-layout-ultrawide`
-(tools/smoke/scenarios.toml).
+(tools/smoke/scenarios/).
 
 ## 10. The notes: short, within a budget (#2377)
 
@@ -660,6 +727,30 @@ three lines when one is longer (a translation, a narrow view: at 4:3 the list is
 units wide and a two-line note at 16:9 may take three or four).
 
 
+## 11. The restart question on leaving the page (#5091)
+
+[design: #5091] A row read once when the game starts (`settings::set_applies_at_start`;
+its note says "next start" or "restart") changes nothing in the running game. With the
+Gameplay › Menus row **Offer a restart after changes** on (`restart-prompt`, off by
+default), leaving the page after changing such a row asks once, over the pause menu's
+column or the main menu, in a form over the menu (`FormOver`):
+
+- **Save to a new slot and restart** (only in a game that can be saved now): a manual save
+  under the next free `Save <n>` name (`pause::new_save_name`), then a load of it, which
+  nvforever's hand-over (`handoff.rs`) carries out by starting the program again with this
+  run's arguments (`restart_args`: `--data` and the rest kept) and `--load`. A failed save
+  says why and the question stays without that choice.
+- **Restart without saving** (**Restart now** at the main menu): the return to the main
+  menu (`MainMenuRequest`), started again the same way with `--menu`; in a game the note
+  says what was not saved is lost.
+- **Later** (Esc): nothing; the same values do not ask again, a further change does.
+
+What is compared: those rows' values when the page was first opened this run against their
+values on leaving it, so a row changed and changed back asks nothing. The page left by
+closing the pause menu asks when the column is next shown. The question writes no file of
+its own: the save goes to the saves folder, the hand-over's marker to the temporary folder,
+never the game folder. Code and tests: `engine/nvf-play/src/pause/restart_prompt.rs`.
+
 ## Performance usage availability (#2249)
 
 [design, #2249: `engine/nvforever/src/perf_overlay/{usage,readings,mod}.rs`,
@@ -671,8 +762,8 @@ unavailable and game-GPU wording uses `lang/*.toml`.
 
 | Existing setting | Systems and scope [design: `perf_overlay/usage.rs`] |
 |---|---|
-| `fps-counter-cpu` | Windows PDH machine use and process time; Linux `/proc/stat` machine use and `/proc/self/stat` process time; macOS `host_statistics(HOST_CPU_LOAD_INFO)` machine use and `getrusage` process time. Other systems show Not available. |
-| `fps-counter-gpu` | Windows PDH busiest engine over all programs. Linux tries runtime NVML, readable amdgpu `gpu_busy_percent`, then DRM client nanosecond counters. macOS reads the first `IOAccelerator`'s `PerformanceStatistics` → `Device Utilization %`, the whole GPU over all programs [observed: Apple M5 Pro, macOS 27.2, `ioreg -r -c IOAccelerator`]. Unsupported telemetry shows Not available. |
+| `fps-counter-cpu` | Windows PDH machine use and process time; Linux `/proc/stat` machine use and `/proc/self/stat` process time; macOS `host_statistics(HOST_CPU_LOAD_INFO)` machine use and `getrusage` process time; Android `/proc/stat` where readable and its process CPU clock for game use. Other systems show Not available. |
+| `fps-counter-gpu` | Windows PDH busiest engine over all programs. Linux tries runtime NVML, readable amdgpu `gpu_busy_percent`, then DRM client nanosecond counters. macOS reads the first `IOAccelerator`'s `PerformanceStatistics` → `Device Utilization %`, the whole GPU over all programs [observed: Apple M5 Pro, macOS 27.2, `ioreg -r -c IOAccelerator`]. Android tries readable Adreno or Mali GPU counters for whole-device use. Unsupported telemetry shows Not available. |
 
 [design, #2249] `usage::linux::GPU_SOURCE_ORDER` prefers NVML then amdgpu to keep
 whole-device use where available; DRM is the fallback and shows **game 71%**, for
