@@ -11951,7 +11951,7 @@ impl<'a> Game<'a> {
                     InstKey::Ref { reference } | InstKey::Item { holder: reference, .. } => !self.world.is_transient_reference(reference),
                     _ => true,
                 }).map(|(k, v)| (*k, v.clone())).collect(),
-            extra: if omitted_misc.is_empty() {
+            extra: if omitted_misc.is_empty() && !self.world.has_transient_references() {
                 // No temporary references to drop. Clone the tree directly
                 // without first collecting its large values in a scratch Vec.
                 self.extra.refs.clone()

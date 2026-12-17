@@ -1282,7 +1282,6 @@ fn fragment(
             let n = min(counts.x, 6u);
             let flags = standard.flags;
             let tinted = tint * standard.base_color.rgb;
-            let two_comp = terrain_two_component(flags);
             let flip_y = terrain_flip_y(flags);
             var raw = array<vec3<f32>, 7>(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
             var w = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
@@ -1335,7 +1334,7 @@ fn fragment(
                     colour_sum += f[k + 1u] * raw[k + 1u] * tinted;
                     var layer_n = plain;
                     @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
-                        layer_n = terrain_world_normal(tbn, layer_normal_fast(k, in.instance_index, fast_taps, fp, two_comp, flip_y, fast_norm_cut), false);
+                        layer_n = terrain_world_normal(tbn, layer_normal_fast(k, in.instance_index, fast_taps, fp, layer_two_component(counts.y, k), flip_y, fast_norm_cut), false);
                     }
                     normal_sum += f[k + 1u] * layer_n;
                 }
