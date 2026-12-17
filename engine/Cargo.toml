@@ -85,6 +85,7 @@ opt-level = 3
 
 # Patched dependencies (engine/vendor/README.md says what was changed and why).
 [patch.crates-io]
+bevy_camera = { path = "vendor/bevy_camera" }
 winit = { path = "vendor/winit" }
 rapier3d = { path = "../vendor/rapier3d" }
 bevy_winit = { path = "vendor/bevy_winit" }
