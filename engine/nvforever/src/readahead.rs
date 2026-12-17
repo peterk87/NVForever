@@ -204,7 +204,7 @@ pub struct Plan {
     /// An NPC's FaceGen offset images (as `actors::part_uses` asks `FaceGenCache` for
     /// them: the face's, then the body's and the hands').
     pub offsets: Vec<PlanOffset>,
-    /// A creature's body weapons' stances (`body_weapons::attach`), sorted.
+    /// Body weapon stances, plus the held stance on read-ahead only, sorted.
     pub arms: Vec<&'static str>,
     /// Textures its materials take beyond its parts' own (`actors::part_uses`): a part's
     /// given texture and the race's body and hand skin, which worn models' skin shapes
@@ -223,7 +223,41 @@ pub struct Plan {
 /// read missing parts synchronously through `ActorCtx`, as before.
 pub fn actor_plan(world: &ActorWorld, sim: Option<&fnv_sim::World<'_>>, reference: u32, base: u32, creature: bool) -> Option<Plan> {
     let equipment = if creature { None } else { crate::outfits::Equipment::of(world, sim, reference) };
-    plan_wearing(world, sim, equipment, reference, base, creature)
+    let mut plan = plan_wearing(world, sim, equipment, reference, base, creature)?;
+    if creature && world.pose == ActorPose::Idle && world.weapon_mode != crate::weapons::WeaponMode::None
+        && plan.skeleton.to_ascii_lowercase().contains("creatures")
+    {
+        if let Some(sim) = sim {
+            prefetch_held(world, sim, fnv_sim::FormId(reference), &mut plan);
+        }
+    }
+    Some(plan)
+}
+
+/// A creature may carry a normal weapon as well as its embedded ones.
+/// Use the current equipment, as outfits::arm_creatures does. Keep this
+/// out of plan_wearing so a change of weapon cannot delay the actor.
+fn prefetch_held(world: &ActorWorld, sim: &fnv_sim::World<'_>, reference: fnv_sim::FormId, plan: &mut Plan) {
+    let Some(items) = sim.equipment(reference) else { return };
+    let Some(id) = items.into_iter().find(|i| world.actors.weapons.get(i).is_some_and(fnv_actor::weapon::drawable)) else { return };
+    let weapon = &world.actors.weapons[&id];
+    let mods = sim.peek(reference).and_then(|s| s.inventory.as_ref()).map_or(0, |inv| inv.mods_in_use(id));
+    let fine = nvf_play::tweaks::HI_RES_NPC_WEAPONS.load(Ordering::Relaxed);
+    let Some(model) = weapon.model_for(fine, mods) else { return };
+    let Some(anim) = weapon.anim_type.as_deref().and_then(AnimType::from_name) else { return };
+    if !plan.arms.contains(&anim.prefix()) {
+        plan.arms.push(anim.prefix());
+        plan.arms.sort_unstable();
+    }
+    if !fnv_actor::first_person::is_own_addon_model(&world.actors, weapon, model) {
+        let path = fnv_actor::resolve::mesh_path(model);
+        if !plan.parts.contains(&path) {
+            plan.parts.push(path);
+        }
+        if nvf_assets::actor::actor_texture_warm() {
+            plan.swaps = swap_textures(world.actors.weapon_alt_textures(id, false, mods));
+        }
+    }
 }
 
 /// The stances of the body weapons creature `reference` carries now: its embedded
@@ -1102,6 +1136,44 @@ pub fn report(mut exit: MessageReader<AppExit>, ahead: Res<ReadAhead>) {
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+
+    #[test]
+    fn a_creatures_held_weapon_is_prefetched_without_becoming_a_spawn_requirement() {
+        use crate::outfits::tests::{actor_forms, appearance_world, equipped, OTHER};
+        use fnv_actor::records::Creature;
+        use fnv_sim::FormId;
+        let mut world = appearance_world();
+        world.pose = ActorPose::Idle;
+        world.actors.weapons.get_mut(&FormId(2)).unwrap().anim_type = Some("Rifle - Ballistic (2 Hand)".into());
+        world.actors.creatures.insert(OTHER, Creature {
+            id: OTHER, edid: None, template: None, template_flags: 0, skeleton: Some(r"creatures\test\skeleton.nif".into()),
+            models: vec!["body.nif".into()], anims: vec![], base_scale: None, kind: None,
+        });
+        let forms = actor_forms(vec![]);
+        let refs = fnv_sim::RefTable::default();
+        let mut sim = fnv_sim::World::new(&forms, &refs, Default::default());
+        let id = sim.place(OTHER, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        let s = sim.get(id).unwrap();
+        s.inventory = Some(equipped());
+        s.outfitted = true;
+        let ready = plan_wearing(&world, Some(&sim), None, id.0, OTHER.0, true).unwrap();
+        assert_eq!(ready.parts.len(), 1);
+        assert!(ready.arms.is_empty());
+        let mut expected = ready.clone();
+        expected.parts.push(r"meshes\modded.nif".into());
+        expected.arms.push("2hr");
+        let before = sim.snapshot().rng_word_pos;
+        assert_eq!(actor_plan(&world, Some(&sim), id.0, OTHER.0, true), Some(expected));
+        assert_eq!(plan_wearing(&world, Some(&sim), None, id.0, OTHER.0, true), Some(ready.clone()));
+        assert_eq!(sim.snapshot().rng_word_pos, before);
+        world.weapon_mode = crate::weapons::WeaponMode::None;
+        assert_eq!(actor_plan(&world, Some(&sim), id.0, OTHER.0, true), Some(ready.clone()));
+        world.weapon_mode = crate::weapons::WeaponMode::Holstered;
+        sim.get(id).unwrap().inventory = Some(fnv_sim::inventory::Inventory::new());
+        assert_eq!(actor_plan(&world, Some(&sim), id.0, OTHER.0, true), Some(ready.clone()));
+        sim.get(id).unwrap().inventory = None;
+        assert_eq!(actor_plan(&world, Some(&sim), id.0, OTHER.0, true), Some(ready));
+    }
 
     #[test]
     fn animated_spawn_waits_for_clip_sets_and_warm_task_completion() {
