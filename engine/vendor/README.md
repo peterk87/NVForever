@@ -2217,6 +2217,20 @@ takes the pipeline as an `Option` (`None` for the list's builds, which are not c
 again when a shader changes). Tests: `a_module_asked_twice_at_once_is_made_once_and_a_stale_one_is_not_kept`,
 `a_build_dropped_unfinished_wakes_its_waiters`, `shaders_are_found_by_a_path_only_they_have`.
 
+## bevy_asset 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
+
+In `src/asset_changed.rs`, keep the last change tick of a densely allocated
+asset in the slot for its index. Check the generation on every lookup.
+The full-ID map still handles UUIDs, large gaps and a second live generation
+at the same index. Promotion of a formerly sparse asset removes its map entry.
+The slot limit and growth check prevent a high external index from forcing
+a large allocation. The `AssetChanged` query still uses Bevy's own change
+ticks, including for unchanged components whose underlying asset changed.
+
+This reduces the per-row cost of mesh bounds updates while assets are being
+modified or streamed. It does not alter which meshes receive new bounds.
+Drop this patch if Bevy implements an indexed change lookup upstream.
+
 ## bevy_camera 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 In `src/visibility/range.rs`, the CPU visibility range pass stores per-entity
