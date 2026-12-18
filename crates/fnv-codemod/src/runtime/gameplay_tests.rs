@@ -117,7 +117,7 @@ impl WorldFixture {
                     kind: ItemKind::Misc,
                     value: Some(12),
                     weight: Some(2.0),
-                    money: None,
+                    money: None, auto_worth: None,
                     slots: None,
                     projectile: None,
                     health: None,

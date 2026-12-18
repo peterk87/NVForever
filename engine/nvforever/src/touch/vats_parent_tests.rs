@@ -26,7 +26,7 @@ fn vats_base(id: FormId, sig: [u8; 4], data: BaseData) -> BaseForm {
         script: None, prompt: None, voice_filter: false, data }
 }
 fn vats_item(kind: ItemKind) -> BaseData {
-    BaseData::Item(Item { kind, value: Some(1), money: None, weight: Some(0.5), slots: None, projectile: None,
+    BaseData::Item(Item { kind, value: Some(1), money: None, auto_worth: None, weight: Some(0.5), slots: None, projectile: None,
         health: Some(100), non_playable: false, cant_drop: false, armor_class: default(), power_armor: false,
         armor_dr: None, armor_dt: None, weapon_damage: None, weight_mods: [0.0; 3], drawable: true,
         not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None,

@@ -8,7 +8,7 @@ const AID: FormId = FormId(0x100);
 fn sim_with_radaway(count: i32) -> crate::sim::SimState {
     let mut forms = FormStore::default();
     let item = Item {
-        kind: ItemKind::Aid, value: Some(1), money: None, weight: Some(0.1), slots: None,
+        kind: ItemKind::Aid, value: Some(1), money: None, auto_worth: None, weight: Some(0.1), slots: None,
         projectile: None, health: None, non_playable: false, cant_drop: false,
         armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None,
         weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false,
@@ -201,7 +201,7 @@ fn hardcore_use_hints_targets_selected_hurt_limb_and_refuses_unhurt_limb() {
     const DRBAG: FormId = FormId(0x101);
     let mut forms = FormStore::default();
     let item = Item {
-        kind: ItemKind::Aid, value: Some(55), money: None, weight: Some(1.0), slots: None,
+        kind: ItemKind::Aid, value: Some(55), money: None, auto_worth: None, weight: Some(1.0), slots: None,
         projectile: None, health: None, non_playable: false, cant_drop: false,
         armor_class: Default::default(), power_armor: false, armor_dr: None, armor_dt: None,
         weapon_damage: None, weight_mods: [0.0; 3], drawable: false, not_for_npcs: false,

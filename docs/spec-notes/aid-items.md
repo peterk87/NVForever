@@ -30,14 +30,28 @@ ALCH, as xEdit defines it [documented: xEdit ALCH, `schemas/fnv/objects.json`]:
 |---|---|
 | `ETYP` | equip type: 10 Chems, 11 Stimpak, 12 Food, 13 Alcohol (the hotkey icon) [documented: Equip Type] |
 | `DATA` | weight |
-| `ENIT` value | the base price ("Potion Value") |
-| `ENIT` flags | 1 No Auto-Calc (unused), 2 Food Item, 4 Medicine [documented: GetIngestibleFlag gives 2 Food, 4 Medicine] |
+| `ENIT` value | the base price ("Potion Value"), used when bit 1 is set (below) |
+| `ENIT` flags | 1 No Auto-Calc (xEdit adds "Unused"), 2 Food Item, 4 Medicine [documented: GetIngestibleFlag gives 2 Food, 4 Medicine] |
 | `ENIT` withdrawal effect | the actor effect (SPEL) an actor gets when it becomes addicted |
 | `ENIT` addiction chance | a number folded into the addiction formula (§5) |
 | `ENIT` sound - consume | the sound played on use (audio.md §12 plays it) |
 | `YNAM`, `ZNAM` | pick-up and drop sounds |
 | `EFID` + `EFIT` + `CTDA`… | the effects, each a base effect (MGEF) with magnitude, area, duration (seconds), range type and actor value, and the conditions that follow it |
 
+- **The value.** The editor's Auto-Calculate box: "if this box is checked, the cost will be
+  equal to the number of effects the Ingestible has, instead of the Potion Value field"
+  [documented: Ingestible]. The box is the `ENIT` No Auto-Calc bit cleared [observed:
+  o41a_aid_value_5461, ShowOff GetCalculatedItemValue, #5461]. In FalloutNV.esm every ALCH
+  with a price has the bit set (Stimpak 75, Nuka-Cola 20, RadAway 20), and the nine with it
+  clear all have value 0 [observed: `fnvtool esm decode --schema schemas/fnv`, ALCH ENIT]. Those nine are worth
+  their effect count: Sunset Sarsaparilla 3, Irradiated Sunset Sarsaparilla 4, Legate's
+  healing powder 2, human remains 2, Bitter Drink 1, Bleak Venom 1, Silver Sting 2,
+  Mother Darkness 3, Tremble 5 [observed: `fnvtool esm decode`, #5461]. The record's value
+  is kept as it is (`Item::value`, what `fnvtool sim items` and the lab's L4.sim.items
+  read); what an item is worth (`Item::worth`, the menus' VAL and barter) takes the count.
+  The original gives Sunset Sarsaparilla 3, Irradiated Sunset Sarsaparilla 4 and Tremble 5,
+  the effect count, while the record's value reads 0 [observed: o41a_aid_value_5461, ShowOff
+  GetCalculatedItemValue and JIP GetValueAlt, #5461].
 - Only base effects with "Self" may be used in ingestibles [documented: Ingestible].
 - An ingestible all of whose effects are Detrimental and Hostile is a poison [documented:
   Ingestible]; poisons are not modelled here.
