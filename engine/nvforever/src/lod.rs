@@ -52,7 +52,10 @@
 //! with the vertices inside sunk below the loaded terrain. LOD gives way to a cell only
 //! once the cell is actually loaded and has faded in (fade.rs), never ahead of it: cells
 //! stream in one per frame, and cutting the LOD for the cells merely wanted left holes at
-//! the edge of the loaded area until they arrived. In a square with loaded cells the
+//! the edge of the loaded area until they arrived. Nor ahead of its ground: a cell that
+//! faded in with its land meshes still queued for the GPU (gpu_ready.rs's cap) is not
+//! fully drawn for the terrain until they are in (full_detail.rs `gate_ground`), so each
+//! chunk is cut for it once, then, not into a hole. In a square with loaded cells the
 //! object block is split by cell, and each cell's part crossfades with the cell;
 //! elsewhere the block is drawn whole. The split is the block's own: its shape is a
 //! BSSegmentedTriShape whose segment i holds the objects of cell (i / 4, i mod 4) of the
@@ -765,6 +768,14 @@ fn chunks_overlap((la, xa, ya): Chunk, (lb, xb, yb): Chunk) -> bool {
 /// Depth by which LOD vertices inside the loaded square are sunk (game units).
 const SINK: f32 = 2000.0;
 
+/// The fully drawn cells (`full`, full_detail.rs `DrawnCells::full`) cut out of `chunk`, in
+/// order: the chunk is rebuilt when they change ([`TerrainKey`]).
+fn terrain_cut(full: &HashSet<Grid>, chunk: Chunk) -> Vec<Grid> {
+    let mut cut: Vec<Grid> = full.iter().filter(|&&c| in_chunk(c, chunk)).copied().collect();
+    cut.sort_unstable();
+    cut
+}
+
 /// The loaded cells to cut out of a chunk: chunk-to-world transform, fully drawn cells.
 type Trim<'a> = (&'a Affine3A, &'a HashSet<Grid>);
 
@@ -1079,7 +1090,8 @@ pub fn update_lod(
         }
     }
     // Which cells are drawn (loaded, or the full-detail ring's), and which are fully
-    // drawn, per level-4 square.
+    // drawn, per level-4 square. For the terrain a cell let go at gpu_ready.rs's cap is
+    // fully drawn only once its own ground is on the GPU.
     let full: HashSet<Grid> = drawn.full();
     let masks = block_masks(&drawn.cells(true), o);
     let mut changed = false;
@@ -1090,8 +1102,7 @@ pub fn update_lod(
     let over_budget = |rebuilt: usize| rebuilt > 0 && started.elapsed().as_secs_f32() * 1000.0 >= budget_ms;
     let chosen = std::mem::take(&mut lod.chosen);
     for &chunk in &chosen {
-        let mut cut: Vec<Grid> = full.iter().filter(|&&c| in_chunk(c, chunk)).copied().collect();
-        cut.sort_unstable();
+        let cut = terrain_cut(&full, chunk);
         let generated = chunk.0 == LEVEL
             && near_gen(&(chunk.1, chunk.2))
             && lod.gen.as_ref().is_some_and(|g| g.ready.contains_key(&(chunk.1, chunk.2)));
@@ -1682,6 +1693,35 @@ mod tests {
         partial.remove(&(2, 0));
         assert!(!inside(Vec3::new(2.5 * CELL_SIZE, 0.5 * CELL_SIZE, 0.0), &partial));
         assert!(!inside(Vec3::new(2.0 * CELL_SIZE, 0.5 * CELL_SIZE, 0.0), &partial));
+    }
+
+    /// The ground gate (gpu_ready.rs, full_detail.rs `gate_ground`) moves a chunk's cut to
+    /// when the cell's ground is on the GPU; it adds no rebuild: the chunk's key changes
+    /// once for the cell with the gate as without it, some frames later.
+    #[test]
+    fn the_ground_gate_moves_a_cut_and_adds_none() {
+        let chunk: Chunk = (4, 0, 0);
+        let cell = Entity::from_raw_u32(3).unwrap();
+        // Cell (1, 1) beside the loaded (0, 0) and (0, 1): fading in for 3 frames, at rest
+        // from frame 3; let go at the cap, its ground on the GPU from frame 6.
+        let rebuilds = |gate: bool| {
+            let mut keys: Vec<Vec<Grid>> = Vec::new();
+            for frame in 0..9 {
+                let mut full: HashSet<Grid> = HashSet::from([(0, 0), (0, 1), (9, 9)]);
+                if frame >= 3 {
+                    full.insert((1, 1));
+                }
+                if gate {
+                    crate::full_detail::gate_ground(&mut full, |c| (*c == (1, 1)).then_some((cell, frame >= 3)), None, |e| e == cell && frame < 6);
+                }
+                keys.push(terrain_cut(&full, chunk));
+            }
+            assert_eq!(keys[0], [(0, 0), (0, 1)], "only the chunk's own cells, in order");
+            assert_eq!(keys[8], [(0, 0), (0, 1), (1, 1)]);
+            (keys.windows(2).filter(|w| w[0] != w[1]).count(), keys.iter().position(|k| k.contains(&(1, 1))))
+        };
+        assert_eq!(rebuilds(false), (1, Some(3)), "as it was: cut when the cell is at rest");
+        assert_eq!(rebuilds(true), (1, Some(6)), "gated: cut once, when its ground is in");
     }
 
     #[test]

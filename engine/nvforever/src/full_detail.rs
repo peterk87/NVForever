@@ -43,7 +43,9 @@
 //!   hand-off with a loaded cell follows one rule ([`hand_off`]), under which the ideal
 //!   dither masks of the LOD segment, the ring cell and the loaded cell draw each pixel
 //!   once (tested); the LOD's budgeted rebuilds and its terrain under partly drawn full
-//!   terrain are outside that (docs/design/graphics-enhanced.md §3.20).
+//!   terrain are outside that (docs/design/graphics-enhanced.md §3.20). The LOD terrain
+//!   stays under a cell let go at gpu_ready.rs's cap until the cell's own ground is on the
+//!   GPU ([`gate_ground`]).
 //! - **Streaming** ([`stream`]): ring cells are the cells `r + 1 ..= R` steps from the
 //!   loaded grid's centre (`r` the loaded radius, `R` the ring's), faded out beyond
 //!   `R + 1` (and, when the row is turned off or made smaller, those out of its new
@@ -1111,6 +1113,7 @@ pub fn swap_outcome(ready: bool, drawn: Option<bool>) -> SwapOutcome {
 pub struct DrawnCells<'w> {
     pub streamer: Res<'w, Streamer>,
     ring: Option<Res<'w, FullDetailRing>>,
+    gpu: Option<Res<'w, crate::gpu_ready::GpuReady>>,
 }
 
 impl DrawnCells<'_> {
@@ -1125,9 +1128,18 @@ impl DrawnCells<'_> {
         drawn_cells(self.streamer.loaded.keys().map(|c| (*c, !self.streamer.fades.contains_key(c))), self.ring(), blocks)
     }
 
-    /// The cells fully drawn: the LOD terrain is cut out there.
+    /// The cells fully drawn: the LOD terrain is cut out there. A cell let go at
+    /// gpu_ready.rs's cap is left out until its own ground is on the GPU ([`gate_ground`]),
+    /// so the LOD terrain is not cut out under ground that is not drawn yet.
     pub fn full(&self) -> HashSet<Grid> {
-        self.cells(false).into_iter().filter(|(_, full)| *full).map(|(c, _)| c).collect()
+        let mut full: HashSet<Grid> = self.cells(false).into_iter().filter(|(_, full)| *full).map(|(c, _)| c).collect();
+        // [design] No gate while no cell waits for its ground (nearly always; never without
+        // a renderer or with `NVF_GPU_HOLD=0`): one atomic read, the set as it was.
+        if let Some(mut gate) = self.gpu.as_deref().and_then(|g| g.ground_gate()) {
+            let s = &*self.streamer;
+            gate_ground(&mut full, |c| s.loaded.get(c).map(|&e| (e, !s.fades.contains_key(c))), self.ring(), |e| gate.waits(e));
+        }
+        full
     }
 
     /// How much of cell `c` is drawn for its LOD segment's crossfade: the loaded cell's
@@ -1154,6 +1166,25 @@ pub fn drawn_cells(loaded: impl Iterator<Item = (Grid, bool)>, ring: Option<&Has
     let mut out: Vec<(Grid, bool)> = loaded.collect();
     out.extend(ring.into_iter().flatten().filter(|(_, s)| !(blocks && s.keep_segment())).map(|(c, s)| (*c, s.full())));
     out
+}
+
+/// Leave out of `full` ([`DrawnCells::full`]) the cells whose own ground is not on the GPU
+/// (`waits`: the cell entity was let go at gpu_ready.rs's cap and its land meshes are still
+/// queued), so the LOD terrain stays under them until it is [design; observed before: the
+/// distant ground blank under such a cell until its own was uploaded, gpu_ready.rs]:
+/// - a loaded cell that waits, whatever the ring draws in its square (a ring cell under a
+///   loaded cell draws only the complement of its fade, [`hand_off`]: nothing at rest);
+/// - a ring cell that waits, unless the loaded cell of its square is at rest (then that
+///   cell draws the ground, and has it).
+///
+/// `loaded`: the loaded cell in a square and whether it is at rest. Only the terrain's cut:
+/// the object LOD's segments ([`DrawnCells::cells`]) follow the fades as before.
+pub fn gate_ground(full: &mut HashSet<Grid>, loaded: impl Fn(&Grid) -> Option<(Entity, bool)>, ring: Option<&HashMap<Grid, RingCellState>>, mut waits: impl FnMut(Entity) -> bool) {
+    full.retain(|c| match loaded(c) {
+        Some((e, _)) if waits(e) => false,
+        Some((_, true)) => true,
+        _ => !ring.and_then(|r| r.get(c)).is_some_and(|s| waits(s.entity)),
+    });
 }
 
 /// [`DrawnCells::block_level`] from the loaded cell's level.
@@ -1672,6 +1703,73 @@ mod tests {
         assert_eq!(masks[&(0, 0)], (9, 139));
         assert_eq!(masks[&(4, 0)], (0, 1), "ring (4, 0) fading in");
         assert!(!masks.contains_key(&(-4, 0)));
+    }
+
+    /// The ground gate (gpu_ready.rs): the LOD terrain is not cut out under a cell let go
+    /// at the cap whose own ground is not on the GPU, loaded or ring; other cells, and
+    /// every cell while none waits, are cut as before.
+    #[test]
+    fn the_lod_is_not_cut_under_ground_that_is_not_drawn() {
+        let e = |k: u32| Entity::from_raw_u32(k).unwrap();
+        let on = |entity: Entity| RingCellState { entity, ..state(1.0, false, false) };
+        // Loaded at rest: (0, 0) and (1, 0); loaded and fading in: (2, 0), with a ring cell
+        // standing by under it; ring only: (3, 0) and (4, 0).
+        let loaded = |c: &Grid| match *c {
+            (0, 0) => Some((e(1), true)),
+            (1, 0) => Some((e(2), true)),
+            (2, 0) => Some((e(3), false)),
+            _ => None,
+        };
+        let ring = HashMap::from([((2, 0), on(e(13))), ((3, 0), on(e(14))), ((4, 0), on(e(15))), ((1, 0), on(e(12)))]);
+        let all: HashSet<Grid> = (0..5).map(|x| (x, 0)).collect();
+        let gated = |waiting: &[u32]| {
+            let mut full = all.clone();
+            gate_ground(&mut full, loaded, Some(&ring), |entity| waiting.iter().any(|&k| e(k) == entity));
+            let mut out: Vec<i32> = full.into_iter().map(|c| c.0).collect();
+            out.sort_unstable();
+            out
+        };
+        assert_eq!(gated(&[]), [0, 1, 2, 3, 4], "none waits: as before");
+        assert_eq!(gated(&[1]), [1, 2, 3, 4], "a loaded cell at rest without its ground");
+        assert_eq!(gated(&[14]), [0, 1, 2, 4], "a ring cell without its ground");
+        assert_eq!(gated(&[12]), [0, 1, 2, 3, 4], "the loaded cell over it is at rest and has its ground");
+        assert_eq!(gated(&[13]), [0, 1, 3, 4], "the ring cell draws the complement of the loaded cell's fade");
+        assert_eq!(gated(&[3]), [0, 1, 3, 4], "the loaded cell fading in over a ring cell has no ground");
+        // Without the ring.
+        let mut full: HashSet<Grid> = HashSet::from([(0, 0), (1, 0)]);
+        gate_ground(&mut full, loaded, None, |entity| entity == e(2));
+        assert_eq!(full, HashSet::from([(0, 0)]));
+    }
+
+    /// The same through gpu_ready.rs's own gate, over a cell's frames: held hidden and
+    /// fading in it is not fully drawn (as before); let go at the cap and at rest it is
+    /// left out while its ground is queued, and comes in once, for good, when the ground is
+    /// on the GPU. With no cell waiting there is no gate to ask.
+    #[test]
+    fn a_let_go_cell_is_fully_drawn_once_its_ground_is_in() {
+        let gpu = crate::gpu_ready::GpuReady::default();
+        let cell = Entity::from_raw_u32(7).unwrap();
+        let full_at = |rest: bool| {
+            // `DrawnCells::full`: the loaded cells not fading, then the gate if any waits.
+            let mut full: HashSet<Grid> = drawn_cells([((0, 0), rest), ((1, 0), true)].into_iter(), None, false).into_iter().filter(|(_, f)| *f).map(|(c, _)| c).collect();
+            if let Some(mut gate) = gpu.ground_gate() {
+                gate_ground(&mut full, |c| (*c == (0, 0)).then_some((cell, rest)), None, |e| gate.waits(e));
+            }
+            full.contains(&(0, 0))
+        };
+        assert!(gpu.ground_gate().is_none(), "no cell waits: no gate, no lock");
+        let mut frames = vec![full_at(false), full_at(false)];
+        gpu.let_go_for_test(cell);
+        frames.extend([full_at(false), full_at(true), full_at(true)]);
+        gpu.ground_in_for_test();
+        frames.extend([full_at(true), full_at(true)]);
+        assert_eq!(frames, [false, false, false, false, false, true, true]);
+        assert_eq!(frames.windows(2).filter(|w| w[0] != w[1]).count(), 1, "cut once");
+        assert!(gpu.ground_gate().is_none());
+        assert!(gpu.summary().contains("put off under 1 of those"), "{}", gpu.summary());
+        // A cell that never waited (no renderer, `NVF_GPU_HOLD=0`, or ready before the cap)
+        // is fully drawn as soon as it is at rest.
+        assert!(full_at(true) && crate::gpu_ready::GpuReady::default().ground_gate().is_none());
     }
 
     #[test]
