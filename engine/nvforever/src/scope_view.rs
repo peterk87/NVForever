@@ -9,7 +9,9 @@
 //!   filters/reticles such as Red Glare's `SuperRedFilter:0`, and `add` over black for
 //!   additive glare/filters) and composited over the post-graded zoomed world before the HUD
 //!   (`scope_composite_pass`, `scope_composite.wesl`) [design]. Black bars stand beyond the
-//!   mask's sides on wider screens, sized to the model's horizontal mask extent [design]. The
+//!   mask's sides on wider screens, sized to the model's horizontal mask extent, and above
+//!   and below its top and bottom edges so the 920-unit mask leaves no uncovered row at the
+//!   screen edge (#8653) [design]. The
 //!   materials are the model's own (additive shapes use linear add on the off-screen target;
 //!   lit shapes take no highlight from the cameras' ambient light, [`without_highlight`], #6517).
 //! - **The picture's memory** (#4781): the picture does not change while the scope is up
@@ -123,7 +125,7 @@ const RETICLE_LIFT: f32 = 0.02;
 /// Which off-screen pass draws a scope NIF shape [design, #3225].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScopePass {
-    /// Opaque masks, alpha-tested/alpha-blended reticles and rings, plus black side bars.
+    /// Opaque masks, alpha-tested/alpha-blended reticles and rings, plus black edge bars.
     Over,
     /// Multiply-blended tint filters, vignettes, and reticles (rendered onto white).
     Multiply,
@@ -631,7 +633,7 @@ fn keep(drawn_model: Option<&str>, drawn_lens: bool, drawn_size: UVec2, hidden: 
 
 /// What [`spawn_scope_overlay`] made.
 struct Overlay {
-    /// Everything spawned: shapes, side bars, cameras.
+    /// Everything spawned: shapes, edge bars, cameras.
     entities: Vec<Entity>,
     targets: ScopeCompositeTargets,
     counts: ScopePassCounts,
@@ -737,7 +739,7 @@ fn overlay_material(materials: &mut Assets<NifMaterial>, material: &Handle<NifMa
     }
 }
 
-/// Spawn the off-screen cameras, shapes and side bars of a full-screen scope overlay,
+/// Spawn the off-screen cameras, shapes and edge bars of a full-screen scope overlay,
 /// partitioned by blend mode (`Over`, `Multiply`, `Add`) [design, #3225].
 fn spawn_scope_overlay(
     commands: &mut Commands,
@@ -751,7 +753,7 @@ fn spawn_scope_overlay(
     let half_width = mask_half_width_from_bounds(model.bounds);
     if model.shapes.is_empty() {
         // An empty scope NIF (0 shapes, e.g. a script-installed blank sentinel via
-        // `SetScopeModelPath`) carries no mask or reticle; skip side bars, off-screen
+        // `SetScopeModelPath`) carries no mask or reticle; skip edge bars, off-screen
         // cameras, and render targets so nothing composites, leaks VRAM, or waits to
         // settle [design, #6757].
         return Overlay {
@@ -807,6 +809,17 @@ fn spawn_scope_overlay(
         let at = to(Vec3::new(side * (half_width + 2.0 * VIEW_HEIGHT - 1.0), 0.0, 0.0));
         let e = commands.spawn((Name::new("Scope side bar"), Mesh3d(bar.clone()), MeshMaterial3d(black.clone()), Transform::from_translation(at), over_layer.clone())).id();
         by_pass.push((ScopePass::Over, MainEntity::from(e), bar.id(), black.id().untyped()));
+        entities.push(e);
+    }
+    // Black above and below the mask's top and bottom edges, which sit exactly on the
+    // screen edges (`VIEW_HEIGHT`): otherwise a pixel row left uncovered by rasterisation,
+    // MSAA or upscaling shows the world (#8653). Each bar overlaps the mask vertically by
+    // 1 unit and the side bars horizontally by 3 units.
+    let h_bar = meshes.add(Rectangle::new(2.0 * (half_width + 2.0), 2.0 * VIEW_HEIGHT));
+    for (name, side) in [("Scope top bar", 1.0f32), ("Scope bottom bar", -1.0f32)] {
+        let at = to(Vec3::new(0.0, 0.0, side * (0.5 * VIEW_HEIGHT + VIEW_HEIGHT - 1.0)));
+        let e = commands.spawn((Name::new(name), Mesh3d(h_bar.clone()), MeshMaterial3d(black.clone()), Transform::from_translation(at), over_layer.clone())).id();
+        by_pass.push((ScopePass::Over, MainEntity::from(e), h_bar.id(), black.id().untyped()));
         entities.push(e);
     }
     let mut cameras = Vec::new();
@@ -1416,7 +1429,7 @@ mod tests {
         queue.apply(&mut world);
         assert_eq!(overlay.cameras.len(), 3);
         assert_eq!(overlay.images.len(), 3, "the over, multiply and add pictures are held");
-        assert_eq!(overlay.shapes.len(), 4 + 2, "4 shapes + 2 side bars");
+        assert_eq!(overlay.shapes.len(), 4 + 4, "4 shapes + 2 side bars + 2 top/bottom bars");
         for &camera in &overlay.cameras {
             let c = world.entity(camera);
             assert_eq!(c.get::<Msaa>(), Some(&Msaa::Off));
@@ -1461,13 +1474,15 @@ mod tests {
         assert_eq!(counts, ScopePassCounts { over: 2, multiply: 1, add: 2 });
         assert!((half_width - 674.52).abs() < 1e-3);
         assert!(targets.over.is_some() && targets.multiply.is_some() && targets.add.is_some());
-        assert_eq!(entities.len(), 5 + 2 + 3, "5 shapes + 2 side bars + 3 cameras");
+        assert_eq!(entities.len(), 5 + 4 + 3, "5 shapes + 2 side bars + 2 top/bottom bars + 3 cameras");
 
         // Verify SuperRedFilter:0 sits on SCOPE_MULTIPLY_LAYER and Scope multiply camera clears to white.
         let mut saw_mul_shape = false;
         let mut saw_mul_cam = false;
         let mut saw_add_linear = 0usize;
         let mut side_bar_xs = Vec::new();
+        let mut top_bar_ys = Vec::new();
+        let mut bottom_bar_ys = Vec::new();
         for &e in &entities {
             let er = world.entity(e);
             let name = er.get::<Name>().map(Name::as_str).unwrap_or("");
@@ -1493,6 +1508,12 @@ mod tests {
             if name == "Scope side bar" {
                 side_bar_xs.push(er.get::<Transform>().expect("transform").translation.x.abs());
             }
+            if name == "Scope top bar" {
+                top_bar_ys.push(er.get::<Transform>().expect("transform").translation.y);
+            }
+            if name == "Scope bottom bar" {
+                bottom_bar_ys.push(er.get::<Transform>().expect("transform").translation.y);
+            }
         }
         assert!(saw_mul_shape && saw_mul_cam && saw_add_linear == 2);
         assert_eq!(side_bar_xs.len(), 2);
@@ -1500,6 +1521,11 @@ mod tests {
         for x in side_bar_xs {
             assert!((x - expected_bar_x).abs() < 1e-2, "side bar at {x}, expected {expected_bar_x}");
         }
+        assert_eq!(top_bar_ys.len(), 1);
+        assert_eq!(bottom_bar_ys.len(), 1);
+        let expected_bar_y = 0.5 * VIEW_HEIGHT + VIEW_HEIGHT - 1.0;
+        assert!((top_bar_ys[0] - (PLACE.y + expected_bar_y)).abs() < 1e-2, "top bar at {}, expected {}", top_bar_ys[0], PLACE.y + expected_bar_y);
+        assert!((bottom_bar_ys[0] - (PLACE.y - expected_bar_y)).abs() < 1e-2, "bottom bar at {}, expected {}", bottom_bar_ys[0], PLACE.y - expected_bar_y);
     }
 
     #[test]
@@ -1550,7 +1576,7 @@ mod tests {
         assert!(targets.over.is_some());
         assert!(targets.multiply.is_none(), "base 4-shape scopes spawn no multiply camera");
         assert!(targets.add.is_some());
-        assert_eq!(entities.len(), 4 + 2 + 2, "4 shapes + 2 side bars + 2 cameras");
+        assert_eq!(entities.len(), 4 + 4 + 2, "4 shapes + 2 side bars + 2 top/bottom bars + 2 cameras");
     }
 
     #[test]
