@@ -2773,6 +2773,7 @@ const START_MENU_FRAMES: u32 = 60;
 type SeamlessScripts<'w> = (Option<ResMut<'w, crate::seamless::Staged>>, Option<Res<'w, crate::phys::StagedPhys>>, Option<Res<'w, Time<Real>>>);
 
 type ScreenAndMenus<'w, 's> = (
+    Option<Res<'w, crate::loading::StartCover>>,
     ResMut<'w, crate::loading::Loading>,
     Option<Res<'w, crate::bindings::Bindings>>,
     crate::tiles::MenuFiles<'w, 's>,
@@ -2998,7 +2999,7 @@ pub(crate) fn run_scripts(
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
     (paused, hold, (mut seamless, staged_phys, real)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts),
-    (mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
+    (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
 ) {
     // Items the player used up in the inventory menu (the menu already removed them),
     // kept until the runtime runs.
@@ -3244,7 +3245,10 @@ pub(crate) fn run_scripts(
     // The exception: the pause menu's Mods page (`crate::tiles::mods`, T11), under which
     // the start menu's MenuMode blocks run each frame, as under the original's start menu,
     // so a mod's script fills in its page; nothing else of the frame runs [design].
-    if crate::pause::mods_open(&paused, &page) && !screen.active() {
+    // Scripts precede begin_start in Sync. Finish installing the runtime above
+    // so the cover can become ready, but hold gameplay from the first frame [design].
+    let covered = cover.is_some() || screen.active();
+    if crate::pause::mods_open(&paused, &page) && !covered {
         if let Some(rt) = st.rt.as_mut() {
             rt.game.cfg.frame_seconds = time.delta_secs_f64();
             // In the played world, as every run of the game's scripts (`with_world`).
@@ -3271,7 +3275,7 @@ pub(crate) fn run_scripts(
         }
     }
     let door_holds = seamless.as_deref().is_some_and(|s| s.holds_world());
-    if (paused.0 && !hold.as_deref().is_some_and(|h| h.world_runs())) || screen.active() || door_holds {
+    if (paused.0 && !hold.as_deref().is_some_and(|h| h.world_runs())) || covered || door_holds {
         // Under a loading screen the game is held for everyone, not only for the
         // scripts: the AI (`nvforever` residents: packages, Dialogue packages' force
         // greets, hellos, combat) reads `Game::loading` and does nothing until the
@@ -3281,7 +3285,7 @@ pub(crate) fn run_scripts(
         // seamless door's black holds the game the same way (`seamless::Crossing::holds_world`):
         // no conversation starts and nobody greets or fights the player through it [owner
         // 2026-12-06, #5771].
-        if screen.active() || door_holds {
+        if covered || door_holds {
             if let Some(rt) = st.rt.as_mut() {
                 rt.game.loading = true;
             }
@@ -4497,22 +4501,9 @@ mod exit_script_tests {
         std::fs::remove_dir_all(&base).ok();
     }
 
-    #[test]
-    fn main_menu_run_scripts_advances_queued_message_boxes_and_clears_input_hold() {
-        use bevy::ecs::system::RunSystemOnce;
+    fn scripts_app(script: ScriptState) -> App {
         use crate::loading::Loading;
-
         let mut app = App::new();
-        let mut script = ScriptState::over_no_plugins();
-        {
-            let rt = script.rt.as_mut().unwrap();
-            for label in ["Startup Notice 1/3|Ok", "Startup Notice 2/3|Ok", "Startup Notice 3/3|Ok"] {
-                rt.game.run_source(&format!("MessageBoxEx \"{label}\"\n"), Default::default()).unwrap();
-            }
-            assert_eq!(rt.game.menu, Some(MENU_MESSAGE));
-            assert_eq!(rt.game.boxes.len(), 3);
-        }
-
         let lo = Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).unwrap()));
         let schema = Box::leak(Box::<fnv_esm::Schema>::default());
         let index = Box::leak(Box::<fnv_world::WorldIndex>::default());
@@ -4549,6 +4540,67 @@ mod exit_script_tests {
             .add_message::<crate::lockpick::OpenLockpick>()
             .add_message::<crate::save::LoadRefused>();
 
+        app
+    }
+
+    #[test]
+    fn ready_loader_restores_save_but_holds_load_hooks_under_start_cover() {
+        use bevy::ecs::system::RunSystemOnce;
+        use crate::loading::{Loading, StartCover};
+
+        let _guard = crate::mod_roots_test_lock();
+        let data = tempfile::tempdir().unwrap();
+        let scripts = data.path().join("NVSE/Plugins/Scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(scripts.join("gl_probe.txt"), "CallAfterFrames 1 (Begin Function { }\nMessageBoxEx \"Probe|Ok\"\nEnd)\n").unwrap();
+        set_roots(Roots { read: vec![data.path().to_owned()], ..Roots::default() });
+        let mut script = ScriptState::over_no_plugins();
+        let rt = script.rt.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(Ok((rt.game.data, 0.0))).unwrap();
+        script.loader = Some(Mutex::new(rx));
+        script.pending_game = Some(PendingGame(Box::new(rt.game.snapshot()), "test.sav".into(), Default::default()));
+        let mut app = scripts_app(script);
+        let world = app.world_mut();
+        world.resource_mut::<crate::pause::Paused>().0 = false;
+        world.resource_mut::<crate::main_menu::MainMenu>().open = false;
+        let mut phys = world.resource_mut::<PhysState>();
+        phys.player = Some(phys.world.add_character(0, fnv_phys::CharacterParams::default(), [0.0, 0.0, 2.0]));
+        world.insert_resource(StartCover);
+        assert!(!world.resource::<Loading>().active());
+        world.run_system_once(run_scripts).unwrap();
+        let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
+        assert!(rt.game.boxes.is_empty());
+        assert!(rt.game.loading);
+        assert!(!rt.came_through);
+        assert_eq!(rt.loaded_pending.as_deref(), Some(std::path::Path::new("test.sav")));
+        world.remove_resource::<StartCover>();
+        world.run_system_once(run_scripts).unwrap();
+        let rt = world.resource::<ScriptState>().rt.as_ref().unwrap();
+        assert!(rt.came_through && rt.loaded_pending.is_none());
+        // Let the two post-load MenuMode frames finish and the delayed call run.
+        for _ in 0..2 {
+            world.run_system_once(run_scripts).unwrap();
+        }
+        assert_eq!(world.resource::<ScriptState>().rt.as_ref().unwrap().game.boxes.len(), 1);
+        set_roots(Roots::default());
+    }
+
+    #[test]
+    fn main_menu_run_scripts_advances_queued_message_boxes_and_clears_input_hold() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut script = ScriptState::over_no_plugins();
+        {
+            let rt = script.rt.as_mut().unwrap();
+            for label in ["Startup Notice 1/3|Ok", "Startup Notice 2/3|Ok", "Startup Notice 3/3|Ok"] {
+                rt.game.run_source(&format!("MessageBoxEx \"{label}\"\n"), Default::default()).unwrap();
+            }
+            assert_eq!(rt.game.menu, Some(MENU_MESSAGE));
+            assert_eq!(rt.game.boxes.len(), 3);
+        }
+
+        let mut app = scripts_app(script);
         // Frame with box 1 open, unanswered: holds main-menu/pause input and keeps 3 boxes.
         app.world_mut().run_system_once(run_scripts).unwrap();
         {
