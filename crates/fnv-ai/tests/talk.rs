@@ -502,6 +502,37 @@ fn an_actor_walks_up_to_a_player_who_enters_its_trigger_box_and_greets() {
     assert_eq!(s.events().len(), 4, "{:?}", s.events());
 }
 
+/// A player who walks out of the actor's interior (a load door) while it is still on
+/// its way up to them is not followed: it goes back to its spot and waits for the
+/// trigger box again, and greets once the player is back in it. Sunny Smiles followed
+/// the player out of the Prospector Saloon into Goodsprings with seamless doors on
+/// (owner report 2026-12-15); the original's stood on her spot while the player was out.
+#[test]
+fn an_actor_walking_up_does_not_follow_a_player_who_leaves_its_interior() {
+    let f = fixture();
+    let mut s = sim(&f, R_GREET, [600.0, 200.0, 0.0]);
+    s.run(5.0);
+    s.player_to([600.0, 300.0, 0.0]);
+    s.run(2.5);
+    assert!(matches!(s.agent(R_GREET).talk, Some(Talking::Approaching { .. })), "{:?}", s.events());
+    let set_off = s.agent(R_GREET).walker.feet;
+    assert!(flat(set_off, GREETER) > 20.0, "it has walked: {set_off:?}");
+    // Out by the door, into another cell.
+    s.game.set_actor_place(FormId(PLAYER), Some(FormId(0x9999)), [0.0, 0.0, 0.0], 0.0).unwrap();
+    s.run(0.25);
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::TalkTargetLeft { package, target } if package.0 == P_GREET && target.0 == PLAYER)), "{:?}", s.events());
+    s.run(10.0);
+    assert_eq!(s.agent(R_GREET).talk, Some(Talking::Waiting), "{:?}", s.events());
+    assert_eq!(s.agent(R_GREET).walker.space, ROOM);
+    assert!(flat(s.agent(R_GREET).walker.feet, GREETER) < 20.0, "back on its spot: {:?}", s.agent(R_GREET).walker.feet);
+    assert_eq!(s.talks(), 0);
+    assert!(s.game.dialogue.is_none());
+    // Back in, in the box: it comes up and greets.
+    s.player_to([600.0, 300.0, 0.0]);
+    s.run(8.0);
+    assert_eq!(s.talks(), 1, "{:?}", s.events());
+}
+
 /// A co-op host with Party mode on: the package's force greet waits at the activate
 /// distance while another player is far, and starts once they are near (`fnv_game`'s
 /// `Game::story_gate_npc`) [design, 2026-12-11; Vulpes's Nipton greet, PACK
