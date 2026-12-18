@@ -53,6 +53,26 @@ fn with_flags(s: &RefState, enabled: bool, deleted: bool) -> RefState {
 }
 
 #[test]
+fn zero_esp_created_props_follow_render_and_physics_residency() {
+    use fnv_codemod::phase3b::{CODEMOD_INTERIOR_CELL_FORM_BASE as FIRST, CODEMOD_INTERIOR_CELL_FORM_END as END};
+
+    let ix = index();
+    for id in [FIRST, END - 1] {
+        let prop = state(Some(id), [1.0, 2.0, 3.0]);
+        let wanted = Placed::wanted(&ix, [(FormId(DROPPED), &prop)].into_iter());
+        let loaded = |cell| cell == RenderCell::Interior(id);
+        assert_eq!(plan(&wanted, &BTreeMap::new(), loaded).spawn, [DROPPED]);
+        assert_eq!(plan(&wanted, &wanted, |_| false).despawn, [DROPPED]);
+        assert_eq!(phys_cell(&ix, WORLD, Space::Interior(id), &prop), Some(PhysCell::Interior(id)));
+        assert_eq!(phys_cell(&ix, WORLD, Space::Interior(CELL_INT), &prop), None);
+        assert_eq!(phys_cell(&ix, WORLD, Space::Exterior, &prop), None);
+    }
+    for id in [FIRST - 1, END] {
+        assert_eq!(render_cell(&ix, &state(Some(id), [0.0; 3])), None);
+    }
+}
+
+#[test]
 fn cells_of_a_created_reference() {
     let ix = index();
     // Outdoors: the grid square containing it, whatever cell the drop recorded.

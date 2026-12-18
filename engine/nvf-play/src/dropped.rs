@@ -48,7 +48,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 /// grid square containing its position in its cell's worldspace (the rule render
 /// streaming assigns persistent references by). `None` when its cell is unknown.
 pub fn render_cell(index: &WorldIndex, s: &RefState) -> Option<RenderCell> {
-    let c = index.cells.get(&s.cell?.0)?;
+    use fnv_codemod::phase3b::{CODEMOD_INTERIOR_CELL_FORM_BASE, CODEMOD_INTERIOR_CELL_FORM_END};
+
+    let id = s.cell?.0;
+    let Some(c) = index.cells.get(&id) else {
+        // [design] Runtime interiors have no plugin record. The loaded render
+        // and physics cells still decide whether this reference is resident.
+        return (CODEMOD_INTERIOR_CELL_FORM_BASE..CODEMOD_INTERIOR_CELL_FORM_END)
+            .contains(&id)
+            .then_some(RenderCell::Interior(id));
+    };
     Some(match c.world {
         None => RenderCell::Interior(c.form_id),
         Some(world) => {
