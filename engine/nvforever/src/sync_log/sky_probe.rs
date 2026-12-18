@@ -1,4 +1,4 @@
-//! Optional I-15 diagnostic. NVF_SYNC_LOG and NVF_SYNC_SKY=1 only.
+//! Optional I-15 diagnostic. NVF_SYNC_LOG and NVF_SYNC_SKY=1 only (gate.rs: NVF_SKY_GATE=1).
 //! Copies three rows of the player camera after postprocessing, before UI.
 //! A callback reports RGB averages. There is no image file or synchronous GPU wait.
 use bevy::{
@@ -19,6 +19,8 @@ use std::sync::{
     Arc,
 };
 
+mod gate;
+
 #[derive(Resource, Default)]
 pub(super) struct Stamp(pub u32);
 
@@ -33,6 +35,7 @@ struct Input {
 }
 
 pub(super) fn install(app: &mut App) {
+    gate::install(app);
     if std::env::var("NVF_SYNC_SKY").as_deref() != Ok("1") {
         return;
     }
