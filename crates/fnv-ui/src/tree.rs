@@ -3105,14 +3105,27 @@ impl Ui {
             //   confirms `XPAmount` omits `<alpha>`/`<brightness>` and authors `<visible>`],
             //   `visible=1` [design: matches NVForever's visible-by-default rendering for
             //   unauthored `<text>` tiles]
-            // - `<menu>`: `brightness` missing (-999 -> 0) [observed: same catalog;
+            // - `<menu>`: `alpha` and `brightness` missing (-999 -> 0) [observed: same
+            //   catalog (`HUDMainMenu` `brightness=-999`) and
+            //   `tools/capture/nvse/catalogs/image_omitted_trait_defaults.json` (2026-12-17,
+            //   closed `InventoryMenu`: `im_menu=-999,-999,0`, `im_menu_rgb=-999,-999,-999`);
             //   `fnvtool bsa extract` confirms `HUDMainMenu` omits `<brightness>` and
-            //   authors `<alpha>`/`<visible>`]; omitted `alpha` and `visible` stay at 0
-            //   (absent) until a live `<menu>` omitted-trait probe runs
+            //   authors `<alpha>`/`<visible>`]; omitted `visible` stays at 0 (absent)
+            //   until a live `<menu>` omitted-`visible` probe runs (`im_menu=-999,-999,0`)
             // - `<rect>`: `visible=1`, `alpha`/`brightness` missing (-999 -> 0)
-            //   [observed: same catalog; `fnvtool bsa extract` confirms `HitPoints`,
-            //   `XPMeter`, `RadiationMeter`, and `IM_HeadlineRect` omit all three]
-            // - `<image>`: stays at 0 (absent) until an `<image>` omitted-trait probe runs
+            //   [observed: `wave4_ui_trait_defaults.json`; `fnvtool bsa extract` confirms
+            //   `HitPoints`, `XPMeter`, `RadiationMeter`, and `IM_HeadlineRect` omit all three]
+            // - `<image>`: `alpha=255`, `brightness=255`, `visible=1` [observed: Fallout:
+            //   New Vegas 1.4.0.525 (040020D0) + xNVSE 6.4.9 + JIP LN NVSE 57.30 +
+            //   JohnnyGuitarNVSE 528, 2026-12-17, GSDocMitchellHouse, FalloutNV.esm only,
+            //   isolated staging copy, read-only,
+            //   tools/capture/nvse/catalogs/image_omitted_trait_defaults.json:
+            //   `xpp=255,255,0`, `head=0,255,1`, `ddt=255,255,0`, `im_v1=255,255,1`,
+            //   `im_h1=255,255,1`, `im_rose=255,255,1`, `im_bg=255,90,1`, and RGB
+            //   `xpp_rgb=255,255,255`, `head_rgb=255,255,255`, `ddt_rgb=255,255,255`,
+            //   `im_v1_rgb=255,255,255`, `im_h1_rgb=255,255,255`, `im_rose_rgb=255,255,255`,
+            //   `im_bg_rgb=255,255,255`; `fnvtool bsa extract` on `Fallout - Misc.bsa`
+            //   confirms each queried omitted trait was unauthored in stock XML]
             // - `screen`/`strings`/`globals`: all missing (-999 -> 0) [observed: same catalog]
             // Keeps `red`/`green`/`blue` at 0 for `<systemcolor>` inheritance (#6742).
             None => {
@@ -3123,10 +3136,10 @@ impl Ui {
                 } else if ![self.screen, self.strings, self.globals].contains(&Some(t)) {
                     let kind = tile.kind.as_str();
                     let is_alpha_255 = name.eq_ignore_ascii_case("alpha")
-                        && kind.eq_ignore_ascii_case("text");
+                        && (kind.eq_ignore_ascii_case("text") || kind.eq_ignore_ascii_case("image"));
                     let is_brightness_255 = name.eq_ignore_ascii_case("brightness")
-                        && kind.eq_ignore_ascii_case("text");
-                    if kind.eq_ignore_ascii_case("image") || kind.eq_ignore_ascii_case("menu") {
+                        && (kind.eq_ignore_ascii_case("text") || kind.eq_ignore_ascii_case("image"));
+                    if kind.eq_ignore_ascii_case("menu") {
                         Value::default()
                     } else if is_alpha_255 || is_brightness_255 {
                         Value::Num(255.0)
