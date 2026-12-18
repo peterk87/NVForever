@@ -366,6 +366,7 @@ fn set_base_untold(g: &mut Game, actor: FormId, code: u16, v: f64) -> Result<(),
         }
     }
     g.extra.entry(actor).or_default().actor_values.insert(code, v);
+    g.invalidate_aggression(actor, code);
     sync_carry(g, actor, code);
     Ok(())
 }
