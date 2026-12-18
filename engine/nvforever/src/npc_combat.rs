@@ -426,7 +426,8 @@ impl ReachHide {
     /// is not its own: no way there); or, at most every [`tactics::HIDE_MOVE_GAP`], it was
     /// hurt (`health` lower than last frame), or at its place (`at_spot`) its target has had
     /// a line of fire on it ([`ReachHide::seen`]) for [`tactics::HIDE_SEEN_FOR`]. The place
-    /// given up is not taken again.
+    /// given up is not taken again. Hurt or seen it looks for another at once; with no way
+    /// there, after [`tactics::COVER_RETRY`].
     pub fn leave(&mut self, health: f64, posted: Option<PostKind>, at_spot: bool, clock: f32, dt: f32) -> Option<LeaveWhy> {
         let hurt = health < self.health - 0.5;
         self.health = health;
@@ -448,7 +449,11 @@ impl ReachHide {
         if self.given_up.len() > REACH_GIVEN_UP {
             self.given_up.remove(0);
         }
-        (self.moved_at, self.seen, self.seen_for, self.search_in) = (clock, false, 0.0, 0.0);
+        // Hurt or seen, it looks for another place at once; with no way there it waits
+        // [`tactics::COVER_RETRY`] first, so a fighter whose places the AI keeps finding no
+        // way to does not search (cover edges, sight rays, a path) every frame (#8764).
+        let search_in = if why == LeaveWhy::NoWay { tactics::COVER_RETRY } else { 0.0 };
+        (self.moved_at, self.seen, self.seen_for, self.search_in) = (clock, false, 0.0, search_in);
         Some(why)
     }
 }
@@ -2568,7 +2573,7 @@ pub(crate) fn fight(
                                 (!crate::detection::clear_sight(phys.as_deref_mut(), teyes, [spot[0], spot[1], spot[2] + chest])).then_some(spot)
                             })
                             .map(|at| (at, PostKind::Hide))
-                            .or_else(|| tactics::withdraw_point(nav, space, feet, tfeet, tactics::WITHDRAW_STEP).map(|at| (at, PostKind::Withdraw))),
+                            .or_else(|| tactics::withdraw_point(nav, space, feet, tfeet, tactics::WITHDRAW_STEP, &avoid).map(|at| (at, PostKind::Withdraw))),
                             _ => None,
                         };
                         match found {
@@ -4833,10 +4838,17 @@ mod tests {
         for i in 0..10 {
             assert_eq!(rh.leave(100.0, posted, false, 10.0 + i as f32 * 0.5, 0.5), None);
         }
-        // The AI found no way there: given up at once.
+        // The AI found no way there: given up at once, and the next search waits
+        // COVER_RETRY, not the same frame (#8764).
         let mut rh = hiding(10.0);
         assert_eq!(rh.leave(100.0, None, false, 10.0, 0.1), Some(LeaveWhy::NoWay));
         assert_eq!(rh.given_up, vec![post.at]);
+        assert_eq!(rh.search_in, tactics::COVER_RETRY);
+        // Hurt or seen, it looks for another at once.
+        let mut rh = hiding(10.0);
+        rh.search_in = tactics::COVER_RETRY;
+        assert_eq!(rh.leave(80.0, posted, true, 10.0 + tactics::HIDE_MOVE_GAP, 0.1), Some(LeaveWhy::Hurt));
+        assert_eq!(rh.search_in, 0.0);
         // Without a place, nothing to leave.
         let mut rh = ReachHide::new(100.0, 10.0);
         assert_eq!(rh.leave(10.0, None, false, 20.0, 0.1), None);

@@ -2498,12 +2498,15 @@ fighter or a creature had no answer at all.
   target having a line of fire on it (looked at every `HIDE_LOOK_EVERY`, 0.25 s) for
   `HIDE_SEEN_FOR` (1 s) in a row, it gives the place up and looks for another, at most
   every `HIDE_MOVE_GAP` (2 s) so a fighter hit on its way does not turn about at every hit.
-  A place the AI found no way to is given up at once. The latest 8 places given up are not
-  taken again. Log `… leaves its hiding place from …: hurt there` / `its target has a line of
+  A place the AI found no way to is given up at once, and the next search waits
+  `COVER_RETRY` (2 s) rather than running that frame (a fighter on a navmesh island with
+  every place out of its way searched every frame before, #8764). The latest 8 places given
+  up are not taken again. Log `… leaves its hiding place from …: hurt there` / `its target has a line of
   fire on it there` / `no way there`.
 - **Nowhere to hide** (`combat_tactics::withdraw_point`): it moves `WITHDRAW_STEP` (1,024)
   straight away from its target, turning up to 90° either way where the navmesh does not
-  go on (as a flight's last try, §12.2), to a place farther from the target; post
+  go on (as a flight's last try, §12.2), to a place farther from the target and not one
+  another fighter's post holds nor one it gave up (#8764); post
   `Withdraw`, log `… has nowhere to hide from …, out of its reach: it moves away`. Hurt or
   seen there it moves again. With nowhere to go either it stands and logs `… and nowhere to
   go` (the `Cornered` event's counterpart).

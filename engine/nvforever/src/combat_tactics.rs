@@ -586,8 +586,10 @@ pub fn find_hide(nav: &NavGraph, space: Space, feet: [f32; 3], from: [f32; 3], r
 /// With nowhere to hide from a target at `from` out of its reach, where a fighter at `feet`
 /// goes (docs/design/combat-ai.md §24) [design]: `step` units straight away from it,
 /// turning up to 90° either way where the navmesh does not go on, on the navmesh and
-/// farther from the target than it is (as a flight's last try, `fnv_ai::alert`).
-pub fn withdraw_point(nav: &NavGraph, space: Space, feet: [f32; 3], from: [f32; 3], step: f32) -> Option<[f32; 3]> {
+/// farther from the target than it is (as a flight's last try, `fnv_ai::alert`), not
+/// within [`TAKEN_RADIUS`] of a place in `avoid` (others' posts, places given up, as
+/// [`find_hide`]): a place the AI found no way to is not taken again (#8764).
+pub fn withdraw_point(nav: &NavGraph, space: Space, feet: [f32; 3], from: [f32; 3], step: f32, avoid: &[[f32; 3]]) -> Option<[f32; 3]> {
     let (dx, dy) = (feet[0] - from[0], feet[1] - from[1]);
     let base = if dx.hypot(dy) > 1.0 { dy.atan2(dx) } else { 0.0 };
     let now = flat(feet, from);
@@ -595,7 +597,7 @@ pub fn withdraw_point(nav: &NavGraph, space: Space, feet: [f32; 3], from: [f32; 
         let h = base + turn.to_radians();
         let want = [feet[0] + step * h.cos(), feet[1] + step * h.sin(), feet[2]];
         let (_, p) = nav.nearest(space, want, 512.0)?;
-        (flat(p, from) > now + step * 0.25 && flat(p, feet) > AT_POST).then_some(p)
+        (flat(p, from) > now + step * 0.25 && flat(p, feet) > AT_POST && !avoid.iter().any(|t| flat(*t, p) < TAKEN_RADIUS)).then_some(p)
     })
 }
 
@@ -944,16 +946,27 @@ mod tests {
         let nav = rock_nav();
         let target = [550.0, 950.0, 60.0];
         let feet = [250.0, 450.0, 0.0];
-        let p = withdraw_point(&nav, W, feet, target, 400.0).expect("away");
+        let p = withdraw_point(&nav, W, feet, target, 400.0, &[]).expect("away");
         assert!(flat(p, target) > flat(feet, target) + 100.0, "{p:?}");
         assert!(nav.nearest(W, p, 1.0).is_some(), "on the navmesh: {p:?}");
         // Against the navmesh's south edge: straight on is off it, so it turns.
         let edge = [550.0, 20.0, 0.0];
-        let q = withdraw_point(&nav, W, edge, [550.0, 400.0, 60.0], 400.0).expect("turned");
+        let q = withdraw_point(&nav, W, edge, [550.0, 400.0, 60.0], 400.0, &[]).expect("turned");
         assert!(flat(q, [550.0, 400.0, 0.0]) > flat(edge, [550.0, 400.0, 0.0]), "{q:?}");
         assert!((q[0] - edge[0]).abs() > 100.0, "sideways: {q:?}");
         // On the far side already, nothing farther: none.
-        assert_eq!(withdraw_point(&nav, W, [990.0, 10.0, 0.0], [10.0, 990.0, 60.0], 400.0), None);
+        assert_eq!(withdraw_point(&nav, W, [990.0, 10.0, 0.0], [10.0, 990.0, 60.0], 400.0, &[]), None);
+        // A place given up (no way there) is not taken again: it turns to another, and
+        // with every way given up there is none (#8764).
+        let mut avoid = vec![p];
+        let r = withdraw_point(&nav, W, feet, target, 400.0, &avoid).expect("another way");
+        assert!(flat(r, p) >= TAKEN_RADIUS, "{r:?} {p:?}");
+        assert!(flat(r, target) > flat(feet, target) + 100.0, "{r:?}");
+        while let Some(next) = withdraw_point(&nav, W, feet, target, 400.0, &avoid) {
+            assert!(avoid.iter().all(|a| flat(*a, next) >= TAKEN_RADIUS), "{next:?}");
+            avoid.push(next);
+            assert!(avoid.len() <= 7, "at most one place a turn: {avoid:?}");
+        }
     }
 
     #[test]
