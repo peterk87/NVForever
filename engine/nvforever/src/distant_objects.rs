@@ -2068,6 +2068,7 @@ fn game_position(e: Entity, cell: Entity, origin: Vec3, transforms: &Query<&Tran
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn fade_distant(
     mut commands: Commands,
+    gpu_trial: Option<Res<DistantGpuProbe>>,
     streamer: Res<Streamer>,
     ring: Res<FullDetailRing>,
     mut state: ResMut<DistantState>,
@@ -2100,6 +2101,7 @@ pub fn fade_distant(
     let reach = if st.reach > 0 { st.reach } else { st.fade_reach.max(1) };
     let mut changed = false;
     let mut watch = false;
+    let mut new_meshes = Vec::new();
     for (c, s) in &mut st.cells {
         let cover = (streamer.loaded.contains_key(c) || ring.cells.contains_key(c)).then(|| scenery_level(streamer.cell_level(*c), &ring.cells, *c));
         let want = distant_range(s.level, cover);
@@ -2124,6 +2126,9 @@ pub fn fade_distant(
                         None => 0.0,
                     };
                     commands.entity(e).insert(want.range(d, reach));
+                    if first && gpu_trial.is_some() {
+                        new_meshes.push(e);
+                    }
                 }
                 if first && matches!(casters.get(e), Ok(false)) {
                     commands.entity(e).insert(NotShadowCaster);
@@ -2147,6 +2152,9 @@ pub fn fade_distant(
                 }
             }
         }
+    }
+    if !new_meshes.is_empty() {
+        commands.queue(move |world: &mut World| tag_distant_group(world, new_meshes));
     }
     st.watch = watch;
     st.fade_dirty = changed || !st.quiet;
@@ -2175,9 +2183,141 @@ pub fn report(mut exit: MessageReader<AppExit>, state: Res<DistantState>) {
     );
 }
 
+/// Optional A/B for rigid, opaque, shadowless scenery in the distant ring only.
+/// Changing ViewVisibility semantics is intentional. Keep the default path with
+/// texture streaming, which reads the previous frame's per-object visibility.
+#[derive(Resource, Default)]
+pub struct DistantGpuProbe {
+    examined: usize,
+    tagged: usize,
+}
+
+fn install_distant_probe(app: &mut App) {
+    use bevy::render::{batching::gpu_preprocessing::GpuPreprocessingSupport, RenderApp};
+    if std::env::var("NVF_DISTANT_GPU_CULL").as_deref() != Ok("1") {
+        return;
+    }
+    let supported = app.get_sub_app(RenderApp)
+        .and_then(|render| render.world().get_resource::<GpuPreprocessingSupport>())
+        .is_some_and(GpuPreprocessingSupport::is_culling_supported);
+    if !supported {
+        info!("distant GPU trial skipped, indirect GPU culling unavailable");
+        return;
+    }
+    app.init_resource::<DistantGpuProbe>()
+        .add_systems(Last, report_distant_probe.in_set(nvf_assets::ExitReportSet));
+}
+
+fn report_distant_probe(mut exits: MessageReader<AppExit>, stats: Res<DistantGpuProbe>) {
+    if exits.read().last().is_some() {
+        info!("distant GPU trial, {} eligible meshes first tagged in {} visits", stats.tagged, stats.examined);
+    }
+}
+
+/// Called once per group of new cells after their ranges and NotShadowCaster
+/// inserts. Never scan all world shapes just to find the new ones.
+fn tag_distant_group(world: &mut World, batch: Vec<Entity>) {
+    use bevy::camera::visibility::{NoCpuCulling, NoFrustumCulling, RenderLayers};
+    use bevy::mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
+    use bevy::render::{batching::NoAutomaticBatching, view::NoIndirectDrawing};
+    world.resource_mut::<DistantGpuProbe>().examined += batch.len();
+    if world.contains_resource::<crate::texture_streaming::Streaming>() {
+        return;
+    }
+    // Direct-only layer-16 bake cameras never draw these layer-0 meshes.
+    let mut cameras = world.query_filtered::<(Option<&RenderLayers>, Has<NoIndirectDrawing>), With<Camera3d>>();
+    let mut world_view = false;
+    for (layers, direct) in cameras.iter(world) {
+        if layers.is_none_or(|l| l.intersects(&RenderLayers::default())) {
+            if direct {
+                return;
+            }
+            world_view = true;
+        }
+    }
+    if !world_view {
+        return;
+    }
+    let mut tagged = 0;
+    for id in batch {
+        let Ok(e) = world.get_entity(id) else { continue };
+        if !e.contains::<Mesh3d>() || !e.contains::<VisibilityRange>() || !e.contains::<NotShadowCaster>()
+            || e.contains::<NoCpuCulling>() || e.contains::<NoFrustumCulling>() || e.contains::<NoAutomaticBatching>()
+            || e.contains::<SkinnedMesh>() || e.contains::<MeshMorphWeights>()
+            || e.get::<RenderLayers>().is_some_and(|l| *l != RenderLayers::default())
+        {
+            continue;
+        }
+        let Some(mesh) = e.get::<MeshMaterial3d<nvf_assets::NifMaterial>>() else { continue };
+        let Some(m) = world.get_resource::<Assets<nvf_assets::NifMaterial>>().and_then(|a| a.get(&mesh.0)) else { continue };
+        if m.base.alpha_mode != AlphaMode::Opaque || m.base.specular_transmission > 0.0 || m.base.diffuse_transmission > 0.0
+            || m.extension.refract || m.extension.decal || m.extension.first_person
+            || m.extension.blended_cutout.is_some() || m.extension.solid_core.is_some()
+        {
+            continue;
+        }
+        world.entity_mut(id).insert(NoCpuCulling);
+        tagged += 1;
+    }
+    world.resource_mut::<DistantGpuProbe>().tagged += tagged;
+}
+
+#[cfg(test)]
+mod gpu_trial_tests {
+    use super::*;
+    use bevy::camera::visibility::{NoCpuCulling, NoFrustumCulling, RenderLayers};
+    use bevy::render::view::NoIndirectDrawing;
+
+    fn fixture() -> (World, Entity) {
+        let mut w = World::new();
+        w.init_resource::<DistantGpuProbe>();
+        let mut materials = Assets::<nvf_assets::NifMaterial>::default();
+        let mat = materials.add(nvf_assets::nif_material(StandardMaterial::default()));
+        w.insert_resource(materials);
+        let id = w.spawn((Mesh3d::default(), MeshMaterial3d(mat), fade::drawn(16), NotShadowCaster)).id();
+        (w, id)
+    }
+
+    #[test]
+    fn requires_a_world_camera_and_ignores_a_direct_bake_view_on_another_layer() {
+        let (mut w, id) = fixture();
+        tag_distant_group(&mut w, vec![id]);
+        assert!(w.get::<NoCpuCulling>(id).is_none());
+        let camera = w.spawn((Camera3d::default(), NoIndirectDrawing)).id();
+        tag_distant_group(&mut w, vec![id]);
+        assert!(w.get::<NoCpuCulling>(id).is_none());
+        w.entity_mut(camera).insert(RenderLayers::layer(16));
+        w.spawn(Camera3d::default());
+        tag_distant_group(&mut w, vec![id]);
+        tag_distant_group(&mut w, vec![id]);
+        assert_eq!(w.resource::<DistantGpuProbe>().tagged, 1);
+        assert!(w.get::<NoCpuCulling>(id).is_some());
+    }
+
+    #[test]
+    fn excludes_shadow_casters_exempt_meshes_and_translucency() {
+        let (mut w, id) = fixture();
+        w.spawn(Camera3d::default());
+        w.entity_mut(id).remove::<NotShadowCaster>();
+        tag_distant_group(&mut w, vec![id]);
+        w.entity_mut(id).insert((NoFrustumCulling, NotShadowCaster));
+        tag_distant_group(&mut w, vec![id]);
+        w.entity_mut(id).remove::<NoFrustumCulling>();
+        let mat = w.get::<MeshMaterial3d<nvf_assets::NifMaterial>>(id).unwrap().0.clone();
+        w.resource_mut::<Assets<nvf_assets::NifMaterial>>().get_mut(&mat).unwrap().base.alpha_mode = AlphaMode::Blend;
+        tag_distant_group(&mut w, vec![id]);
+        assert!(w.get::<NoCpuCulling>(id).is_none());
+        assert_eq!(w.resource::<DistantGpuProbe>().tagged, 0);
+    }
+}
+
 pub struct DistantObjectsPlugin;
 
 impl Plugin for DistantObjectsPlugin {
+    fn finish(&self, app: &mut App) {
+        install_distant_probe(app);
+    }
+
     fn build(&self, app: &mut App) {
         app.init_resource::<DistantState>()
             .add_systems(Update, (stream.run_if(world::world_not_held), fade_distant).chain().after(full_detail::fade_ring).before(fade::fade_cells))
