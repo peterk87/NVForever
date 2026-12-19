@@ -51,7 +51,20 @@
 //!   NellisArtilleryScript counts the actors in its field in and out, and a player who
 //!   fast-travelled out of the field stayed counted, so the barrage never stopped after
 //!   the Boomers took the player in; [`leave_reported`]].
-//! - **Saves** ([`SAVE_HOOK`], #7353): who is inside which trigger is kept with the save
+//! - **Away** ([`Triggers::away`], #8724): those actors are kept as inside while the
+//!   trigger's cell is out of reach. When it loads again, one still touching the volume
+//!   is not entered a second time, and one that is no longer there (its packages took it
+//!   elsewhere meanwhile, it died, it was disabled) leaves it then, with its
+//!   OnTriggerLeave [design; what the original does is not known, observer check 8724-trigger-cell-unloads].
+//!   Before, the pair was forgotten at the unload and the Leave never ran: Hidden
+//!   Valley's HVPaladinLockersScript (trigger 0x000E297E, the Paladins' dormitory) takes
+//!   a sleeping Paladin's power armour off in OnTriggerEnter and puts it back on in
+//!   OnTriggerLeave once it is no longer on a sleep package, so a Paladin that woke
+//!   while the player was on another floor walked the bunker in its underwear for good
+//!   [observed: `fnvtool script decompile`, `fnvtool esm decode`; docs/spec-notes/
+//!   trigger-occupancy.md]. A trigger disabled or deleted meanwhile is left without one.
+//! - **Saves** ([`SAVE_HOOK`], #7353): who is inside which trigger (and who is away,
+//!   above) is kept with the save
 //!   and put back on load, so an actor saved inside a trigger is not entered into it a
 //!   second time on the first frame after the load; one no longer touching it then
 //!   leaves it with a Leave [design, not the original's: there a player saved inside
@@ -215,6 +228,14 @@ pub struct Triggers {
     actors_scratch: Vec<(FormId, Capsule)>,
     /// (trigger, actor) pairs touching after the last frame.
     pub inside: BTreeSet<(FormId, FormId)>,
+    /// (trigger, actor) pairs that were inside when the trigger's cell unloaded, the
+    /// player's left out: still inside as far as the scripts know, judged again when the
+    /// cell loads (module notes, "Away").
+    pub away: BTreeSet<(FormId, FormId)>,
+    /// A save from before the away pairs were kept was loaded: once the first frame's
+    /// triggers have run, actors a lost Leave left undressed are dressed
+    /// (`fnv_game::Game::rewear_script_stripped`, #8724).
+    pub rewear_pending: bool,
     /// Of the candidates' volumes, those from Gas Trap-layer phantoms: the gas clouds
     /// shots, blasts and guns fired inside set off (`crate::gas_traps`, #2687). Built
     /// and dropped with [`Triggers::shapes`].
@@ -297,6 +318,7 @@ impl Triggers {
                 bevy::log::info!("script: triggers run again: no longer a co-op guest");
             }
             self.inside.clear();
+            self.away.clear();
         }
         guest
     }
@@ -974,7 +996,10 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
             }
         }
     }
-    let ch = trigger_changes(&rt.triggers.inside, &now);
+    // The pairs kept while their trigger's cell was out of reach count as inside before
+    // this frame: one still touching is not entered again, one gone leaves below.
+    let before: BTreeSet<(FormId, FormId)> = rt.triggers.inside.union(&rt.triggers.away).copied().collect();
+    let ch = trigger_changes(&before, &now);
     let g = &mut rt.game;
     let who = |g: &fnv_game::Game, a: FormId| if a == FormId::PLAYER_REF { "player".to_string() } else { g.data.name(a) };
     rt.triggers.entered += ch.entered.len() as u64;
@@ -997,18 +1022,36 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
         }
         g.ref_event(t, event::ON_TRIGGER, Some(Value::Ref(a.0)), Some(a));
     }
+    let mut away = BTreeSet::new();
     for &(t, a) in &ch.left {
         let loaded = g.cell_of(t).is_some_and(|c| g.loaded_cells.contains(&c));
-        if leave_reported(a, g.present(t), loaded) {
+        let present = g.present(t);
+        if leave_reported(a, present, loaded) {
             #[cfg(test)]
             {
                 rt.triggers.left += 1;
             }
             bevy::log::info!("script: {} left trigger {}", who(g, a), g.data.name(t));
             g.ref_event(t, event::ON_TRIGGER_LEAVE, Some(Value::Ref(a.0)), Some(a));
+        } else if kept_away(a, present, loaded) {
+            if !rt.triggers.away.contains(&(t, a)) {
+                bevy::log::info!("script: {} kept inside trigger {} while its cell is not loaded", who(g, a), g.data.name(t));
+            }
+            away.insert((t, a));
         }
     }
     rt.triggers.inside = now;
+    rt.triggers.away = away;
+    if std::mem::take(&mut rt.triggers.rewear_pending) {
+        let inside: BTreeSet<FormId> = rt.triggers.inside.iter().chain(&rt.triggers.away).map(|&(_, a)| a).collect();
+        for (actor, item) in rt.game.rewear_script_stripped(&inside) {
+            bevy::log::info!(
+                "script: {} wears {} again: a save from before triggers kept who was inside left it taken off (#8724)",
+                rt.game.data.name(actor),
+                rt.game.data.name(item)
+            );
+        }
+    }
 }
 
 /// The (trigger, actor) pairs inside, kept with the save (module notes, #7353).
@@ -1016,19 +1059,27 @@ pub const SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
     key: "triggers_inside",
     save: |w| {
         let rt = w.get_resource::<crate::script::ScriptState>()?.rt.as_ref()?;
-        serde_json::to_value(inside_to_save(&rt.triggers.inside)).ok()
+        Some(occupancy_to_save(&rt.triggers.inside, &rt.triggers.away))
     },
     load: |w, v| {
-        let pairs: Vec<[u32; 2]> = serde_json::from_value(v.clone()).unwrap_or_default();
+        let (inside, away) = occupancy_from_save(v);
         if let Some(rt) = w.get_resource_mut::<crate::script::ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
-            rt.triggers.inside = inside_from_save(&pairs);
-            bevy::log::info!("script: {} actor(s) inside triggers put back from the save", rt.triggers.inside.len());
+            // The away pairs came with #8724: a save without them may hold an actor whose
+            // Leave was lost ([`loading`] asked for the repair; a save with them needs none).
+            rt.triggers.rewear_pending = away.is_none();
+            rt.triggers.inside = inside;
+            rt.triggers.away = away.unwrap_or_default();
+            bevy::log::info!(
+                "script: {} actor(s) inside triggers put back from the save, {} more in triggers of cells not loaded",
+                rt.triggers.inside.len(),
+                rt.triggers.away.len()
+            );
         }
     },
     // Trigger and actor references by FormID: moved to the current load order, a pair
     // with either one's plugin gone dropped.
     remap: Some(|v, r| {
-        if let Some(a) = v.as_array_mut() {
+        let pairs = |a: &mut Vec<serde_json::Value>| {
             *a = a
                 .iter()
                 .filter_map(|p| {
@@ -1038,9 +1089,51 @@ pub const SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
                     Some(serde_json::json!([t, x]))
                 })
                 .collect();
+        };
+        match v {
+            serde_json::Value::Array(a) => pairs(a),
+            serde_json::Value::Object(o) => {
+                for k in ["inside", "away"] {
+                    if let Some(a) = o.get_mut(k).and_then(|a| a.as_array_mut()) {
+                        pairs(a);
+                    }
+                }
+            }
+            _ => {}
         }
     }),
 };
+
+/// A save is about to be put back (before its [`SAVE_HOOK`] part, if it has one): nobody
+/// is inside or away yet, and a save with no part at all (older than #7353) is repaired
+/// as one without the away pairs is ([`Triggers::rewear_pending`]).
+pub fn loading(w: &mut bevy::prelude::World) {
+    if let Some(rt) = w.get_resource_mut::<crate::script::ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
+        rt.triggers.inside.clear();
+        rt.triggers.away.clear();
+        rt.triggers.rewear_pending = true;
+    }
+}
+
+/// The save's part: `{"inside": [[trigger, actor], …], "away": […]}`. Before #8724 it
+/// was the inside pairs alone, as an array, which [`occupancy_from_save`] still reads.
+fn occupancy_to_save(inside: &BTreeSet<(FormId, FormId)>, away: &BTreeSet<(FormId, FormId)>) -> serde_json::Value {
+    serde_json::json!({ "inside": inside_to_save(inside), "away": inside_to_save(away) })
+}
+
+/// The inside pairs of a save's part and its away pairs; `None` for the away pairs of a
+/// save made before they were kept (the part is an array).
+#[allow(clippy::type_complexity)]
+fn occupancy_from_save(v: &serde_json::Value) -> (BTreeSet<(FormId, FormId)>, Option<BTreeSet<(FormId, FormId)>>) {
+    let pairs = |v: Option<&serde_json::Value>| -> Option<BTreeSet<(FormId, FormId)>> {
+        let p: Vec<[u32; 2]> = serde_json::from_value(v?.clone()).ok()?;
+        Some(inside_from_save(&p))
+    };
+    match v {
+        serde_json::Value::Object(o) => (pairs(o.get("inside")).unwrap_or_default(), Some(pairs(o.get("away")).unwrap_or_default())),
+        _ => (pairs(Some(v)).unwrap_or_default(), None),
+    }
+}
 
 fn inside_to_save(inside: &BTreeSet<(FormId, FormId)>) -> Vec<[u32; 2]> {
     inside.iter().map(|&(t, a)| [t.0, a.0]).collect()
@@ -1055,6 +1148,13 @@ fn inside_from_save(pairs: &[[u32; 2]]) -> BTreeSet<(FormId, FormId)> {
 /// longer loaded, only for the player, who is the one that went away (#2449).
 fn leave_reported(actor: FormId, present: bool, loaded: bool) -> bool {
     present && (loaded || actor == FormId::PLAYER_REF)
+}
+
+/// Whether `actor`, no longer touching trigger `t`, is kept as inside it
+/// ([`Triggers::away`]): the trigger is still there but its cell is not loaded, and the
+/// actor is not the player (who left it with a Leave, [`leave_reported`]).
+fn kept_away(actor: FormId, present: bool, loaded: bool) -> bool {
+    present && !loaded && actor != FormId::PLAYER_REF
 }
 
 #[cfg(test)]
@@ -1108,6 +1208,64 @@ mod tests {
         assert!(!leave_reported(npc, true, false), "an NPC in an unloaded cell stays inside");
         assert!(!leave_reported(FormId::PLAYER_REF, false, true), "a disabled trigger reports none");
         assert!(!leave_reported(FormId::PLAYER_REF, false, false));
+    }
+
+    /// #8724: an NPC inside a trigger whose cell unloads is kept as inside, so the Leave
+    /// it is owed runs when the cell is loaded again and it is not there any more, and
+    /// one still there is not entered twice. The player is not kept (it left with a
+    /// Leave), nor anyone in a trigger that was disabled.
+    #[test]
+    fn an_npc_in_a_trigger_whose_cell_unloads_leaves_it_when_the_cell_is_back() {
+        let (dorm, npc, stays) = (FormId(0x000E_297E), FormId(0x000E_2975), FormId(0x000E_2979));
+        assert!(kept_away(npc, true, false));
+        assert!(!kept_away(npc, true, true), "its cell loaded: it left, with a Leave");
+        assert!(!kept_away(npc, false, false), "a disabled trigger keeps no one");
+        assert!(!kept_away(FormId::PLAYER_REF, true, false), "the player left it with a Leave");
+        for (present, loaded) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert!(!(leave_reported(npc, present, loaded) && kept_away(npc, present, loaded)), "never both");
+        }
+        // The cell unloads with both inside: nobody touches anything, both are kept.
+        let inside = BTreeSet::from([(dorm, npc), (dorm, stays)]);
+        let ch = trigger_changes(&inside, &BTreeSet::new());
+        let away: BTreeSet<_> = ch.left.iter().copied().filter(|&(_, a)| kept_away(a, true, false)).collect();
+        assert_eq!(away, inside);
+        // The cell is back; one walked out meanwhile. Before: inside and away together.
+        let now = BTreeSet::from([(dorm, stays)]);
+        let ch = trigger_changes(&away, &now);
+        assert!(ch.entered.is_empty(), "the one still there is not entered again: {:?}", ch.entered);
+        assert_eq!(ch.left, vec![(dorm, npc)]);
+        assert!(leave_reported(npc, true, true), "its OnTriggerLeave runs now");
+        // What main did: the pairs dropped at the unload, so no Leave and a second Enter.
+        let ch = trigger_changes(&BTreeSet::new(), &now);
+        assert!(ch.left.is_empty());
+        assert_eq!(ch.entered, vec![(dorm, stays)]);
+    }
+
+    /// The save's part holds both sets; the part of a save from before #8724 (the inside
+    /// pairs as an array) still reads, with no away pairs: the sign to repair it.
+    #[test]
+    fn the_saves_part_keeps_the_away_pairs_and_reads_the_old_form() {
+        let (dorm, a, b) = (FormId(0x000E_297E), FormId(0x000E_2975), FormId(0x000E_2979));
+        let inside = BTreeSet::from([(dorm, a)]);
+        let away = BTreeSet::from([(dorm, b)]);
+        let v = occupancy_to_save(&inside, &away);
+        assert_eq!(occupancy_from_save(&v), (inside.clone(), Some(away)));
+        let old = serde_json::json!(inside_to_save(&inside));
+        assert_eq!(occupancy_from_save(&old), (inside, None));
+        assert_eq!(occupancy_from_save(&serde_json::json!({})), (BTreeSet::new(), Some(BTreeSet::new())));
+        // Moved to another load order: both sets' FormIDs go through the remap.
+        // Moved to another load order (a plugin now loads first): both sets' FormIDs go
+        // through the remap, in the new form and the old.
+        let entry = |name: &str| fnv_save::PluginEntry { name: name.into(), size: 0 };
+        let order = fnv_save::PluginRemap::new(&[entry("Game.esm")], &[entry("First.esm"), entry("Game.esm")]);
+        let up = |f: FormId| FormId(f.0 | 0x0100_0000);
+        let remap = SAVE_HOOK.remap.unwrap();
+        let mut v = occupancy_to_save(&BTreeSet::from([(dorm, a)]), &BTreeSet::from([(dorm, b)]));
+        remap(&mut v, &order);
+        assert_eq!(occupancy_from_save(&v), (BTreeSet::from([(up(dorm), up(a))]), Some(BTreeSet::from([(up(dorm), up(b))]))));
+        let mut old = serde_json::json!([[dorm.0, a.0]]);
+        remap(&mut old, &order);
+        assert_eq!(occupancy_from_save(&old), (BTreeSet::from([(up(dorm), up(a))]), None));
     }
 
     mod projectile_zone_cache_tests {

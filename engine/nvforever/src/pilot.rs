@@ -5391,8 +5391,9 @@ fn npc_trigger_sample(g: &Game, trigger: FormId, inside: bool) -> (bool, Option<
 /// Check the non-player trigger's occupancy after the runtime runs its scripts.
 fn npc_trigger_reached(leave: bool, seen_inside: &mut bool, inside: Option<bool>) -> bool {
     let Some(inside) = inside else {
-        // The runtime drops occupancy without firing NPC OnTriggerLeave when
-        // the trigger unloads or is disabled or deleted.
+        // The runtime fires no NPC OnTriggerLeave while the trigger is not loaded
+        // (the actor is kept as inside until it is, #8724), nor when it is disabled
+        // or deleted.
         *seen_inside = false;
         return false;
     };
