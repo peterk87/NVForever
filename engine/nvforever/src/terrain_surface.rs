@@ -564,6 +564,64 @@ struct BakeJob {
     baked: usize,
 }
 
+/// `NVF_TERRAIN_CACHE_GATE=0` rebuilds the surface cache's dependency set and resident
+/// keys every frame as before, to compare.
+fn terrain_cache_gate_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_TERRAIN_CACHE_GATE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Snapshot of the inputs [`update_cache`] depends on when the cache is quiet (no job,
+/// receipt, retirement, dirty stitch, removed image or settlement wait). While all of
+/// these stay equal and no `AssetEvent<Image>` touches `dependencies`, rebuilding the
+/// dependency set, `colour_missing` and sorted `CellKey`s produces the exact same
+/// `Request` and returns without changing anything.
+struct SteadyState {
+    dependencies: HashSet<AssetId<Image>>,
+    cells: Vec<(Entity, u32)>,
+    origin: (i32, i32),
+    window: [Option<Entity>; 9],
+    detail: bool,
+    layout: HeightLayout,
+    published_revision: Option<u64>,
+}
+
+fn window_slots(streamer: &Streamer, origin: (i32, i32)) -> [Option<Entity>; 9] {
+    std::array::from_fn(|i| streamer.loaded.get(&(origin.0 + (i % 3) as i32, origin.1 + (i / 3) as i32)).copied())
+}
+
+fn apply_image_event(
+    image_revisions: &mut HashMap<AssetId<Image>, u64>,
+    removed_images: &mut HashSet<AssetId<Image>>,
+    awaited_images: &mut HashSet<AssetId<Image>>,
+    event: AssetEvent<Image>,
+) {
+    match event {
+        AssetEvent::Modified { id } => {
+            *image_revisions.entry(id).or_default() += 1;
+            removed_images.remove(&id);
+            awaited_images.remove(&id);
+        }
+        AssetEvent::Removed { id } => {
+            *image_revisions.entry(id).or_default() += 1;
+            removed_images.insert(id);
+        }
+        // [design] Round 10a review (third round): an image that returns (added back
+        // after a removal) or arrives late (a replacement refused its quadrant,
+        // `image-not-loaded`) advances its revision, so the resident cell's request
+        // changes and the detail is rebuilt. Only the first of its Added /
+        // LoadedWithDependencies notifications does: it leaves both sets, so the
+        // second (in this frame or a later one) changes nothing.
+        AssetEvent::Added { id } | AssetEvent::LoadedWithDependencies { id } => {
+            let returned = removed_images.remove(&id);
+            if awaited_images.remove(&id) | returned {
+                *image_revisions.entry(id).or_default() += 1;
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Resource)]
 pub struct SurfaceCache {
     pub generation: u64,
@@ -602,6 +660,8 @@ pub struct SurfaceCache {
     pub layout: HeightLayout,
     /// Round 10a review: frames in a row the front's materials have not settled.
     unsettled_frames: u32,
+    /// Cached quiet-frame inputs for [`update_cache`] (`NVF_TERRAIN_CACHE_GATE`).
+    steady: Option<SteadyState>,
 }
 /// [design] Round 10a review: the longest the replacement guard waits for the front's
 /// materials to settle (frames in a row) before it starts the replacement anyway. Far
@@ -624,7 +684,7 @@ impl SurfaceCache {
         if self.context.is_none() { publication.coverage } else { retained_mask(publication, &self.current) }
     }
     pub fn with_resolution(resolution: u32) -> Self {
-        Self { generation: 0, signature: None, context: None, selected_centre: None, captured_inputs: default(), stitched_dirty: default(), epoch: 0, revision: 0, current: vec![], image_revisions: default(), removed_images: default(), awaited_images: default(), image_events: default(), retirement: 0, job: None, ready: None, submitted: default(), published: None, resolution, rejected: false, detail: false, layout: HeightLayout::STORED, unsettled_frames: 0 }
+        Self { generation: 0, signature: None, context: None, selected_centre: None, captured_inputs: default(), stitched_dirty: default(), epoch: 0, revision: 0, current: vec![], image_revisions: default(), removed_images: default(), awaited_images: default(), image_events: default(), retirement: 0, job: None, ready: None, submitted: default(), published: None, resolution, rejected: false, detail: false, layout: HeightLayout::STORED, unsettled_frames: 0, steady: None }
     }
 
     /// [design] Select independently of the immutable front, including while a job waits.
@@ -669,6 +729,7 @@ impl SurfaceCache {
         self.rejected = false;
         self.detail = detail;
         self.layout = layout;
+        self.steady = None;
         let Some(max) = max_texture_dimension_2d else { return };
         let width = atlas_width(resolution);
         if resolution_supported(resolution, max) {
@@ -702,6 +763,7 @@ impl SurfaceCache {
         self.ready = None;
         self.published = None;
         self.unsettled_frames = 0;
+        self.steady = None;
         *lock_or_recover(&self.submitted) = None;
     }
 }
@@ -1635,6 +1697,67 @@ pub fn update_cache(
     // here so direct callers cannot accept a receipt without context validation.
     cache.ensure_context(&mut commands, &world, &streamer);
     if cache.rejected || streamer.interior.is_some() { return; }
+    if terrain_cache_gate_on() {
+        let unsettled = cache.published.as_ref().is_some_and(|p| readiness.as_ref().is_some_and(|r| !r.settled(p.revision)));
+        if let Ok(cam) = camera.single() {
+            if cache.signature.is_some()
+                && cache.job.is_none()
+                && cache.ready.is_none()
+                && cache.retirement == 0
+                && cache.stitched_dirty.is_empty()
+                && cache.removed_images.is_empty()
+                && !unsettled
+                && cache.unsettled_frames == 0
+            {
+                let eye = bevy_to_game(cam.translation());
+                let origin = cache.selected_origin(eye.truncate());
+                let pub_rev = cache.published.as_ref().map(|p| p.revision);
+                let cache_mut = &mut *cache;
+                let epoch = cache_mut.epoch;
+                let still_steady = if let Some(steady) = cache_mut.steady.as_ref() {
+                    if steady.origin != origin
+                        || steady.detail != cache_mut.detail
+                        || steady.layout != cache_mut.layout
+                        || steady.published_revision != pub_rev
+                        || !cache_mut.signature.as_ref().is_some_and(|s| s.epoch == epoch && s.origin == origin)
+                        || window_slots(&streamer, origin) != steady.window
+                    {
+                        false
+                    } else {
+                        let mut seen = 0usize;
+                        let mut same = true;
+                        for (e, c) in &cells {
+                            if steady.cells.binary_search_by_key(&e, |&(ce, _)| ce).ok().is_none_or(|idx| steady.cells[idx].1 != c.last_changed().get()) {
+                                same = false;
+                                break;
+                            }
+                            seen += 1;
+                        }
+                        same && seen == steady.cells.len()
+                    }
+                } else {
+                    false
+                };
+                if still_steady {
+                    let mut image_hit = false;
+                    if let (Some(steady), Some(events)) = (cache_mut.steady.as_ref(), events.as_deref()) {
+                        for event in cache_mut.image_events.read(events).copied() {
+                            if let AssetEvent::Added { id } | AssetEvent::Modified { id } | AssetEvent::Removed { id } | AssetEvent::LoadedWithDependencies { id } = event {
+                                if steady.dependencies.contains(&id) {
+                                    apply_image_event(&mut cache_mut.image_revisions, &mut cache_mut.removed_images, &mut cache_mut.awaited_images, event);
+                                    image_hit = true;
+                                }
+                            }
+                        }
+                    }
+                    if !image_hit {
+                        return;
+                    }
+                }
+            }
+        }
+        cache.steady = None;
+    }
     let mut dependencies = HashSet::new();
     for (_, cell) in &cells { dependencies.extend(cell.image_dependencies().iter().copied()); }
     cache.image_revisions.retain(|id, _| dependencies.contains(id));
@@ -1646,21 +1769,8 @@ pub fn update_cache(
             _ => false,
         }).copied().collect();
         for event in changed {
-            match event {
-                AssetEvent::Modified { id } => { *cache.image_revisions.entry(id).or_default() += 1; cache.removed_images.remove(&id); cache.awaited_images.remove(&id); }
-                AssetEvent::Removed { id } => { *cache.image_revisions.entry(id).or_default() += 1; cache.removed_images.insert(id); }
-                // [design] Round 10a review (third round): an image that returns (added back
-                // after a removal) or arrives late (a replacement refused its quadrant,
-                // `image-not-loaded`) advances its revision, so the resident cell's request
-                // changes and the detail is rebuilt. Only the first of its Added /
-                // LoadedWithDependencies notifications does: it leaves both sets, so the
-                // second (in this frame or a later one) changes nothing.
-                AssetEvent::Added { id } | AssetEvent::LoadedWithDependencies { id } => {
-                    let returned = cache.removed_images.remove(&id);
-                    if cache.awaited_images.remove(&id) | returned { *cache.image_revisions.entry(id).or_default() += 1; }
-                }
-                _ => {}
-            }
+            let cache_mut = &mut *cache;
+            apply_image_event(&mut cache_mut.image_revisions, &mut cache_mut.removed_images, &mut cache_mut.awaited_images, event);
         }
     }
     // [design] Round 10a review (second round): a cell whose bake copies bind a colour image
@@ -1668,7 +1778,11 @@ pub fn update_cache(
     // resident (`missing-colour-image`): its copy could never be prepared, so a replacement
     // waiting for its draw would never receive a receipt. An image not loaded yet is still
     // waited for, as before. The cell returns (and bakes) when the image is added back.
-    let colour_missing: HashSet<Entity> = cells.iter().filter(|(_, c)| c.colour_images().any(|id| cache.removed_images.contains(&id) && !images.contains(id))).map(|(e, _)| e).collect();
+    let colour_missing: HashSet<Entity> = if terrain_cache_gate_on() && cache.removed_images.is_empty() {
+        HashSet::new()
+    } else {
+        cells.iter().filter(|(_, c)| c.colour_images().any(|id| cache.removed_images.contains(&id) && !images.contains(id))).map(|(e, _)| e).collect()
+    };
     let resolution = cache.resolution;
     let width = atlas_width(resolution);
     let layout = cache.layout;
@@ -1739,6 +1853,28 @@ pub fn update_cache(
             publication.revision = cache.revision;
             info!("{}", job.report);
             cache.published = Some(publication);
+        }
+        let unsettled_now = cache.published.as_ref().is_some_and(|p| readiness.as_ref().is_some_and(|r| !r.settled(p.revision)));
+        if terrain_cache_gate_on()
+            && cache.job.is_none()
+            && cache.ready.is_none()
+            && cache.retirement == 0
+            && cache.stitched_dirty.is_empty()
+            && cache.removed_images.is_empty()
+            && !unsettled_now
+            && cache.unsettled_frames == 0
+        {
+            let mut snapshot: Vec<(Entity, u32)> = cells.iter().map(|(e, c)| (e, c.last_changed().get())).collect();
+            snapshot.sort_unstable_by_key(|&(e, _)| e);
+            cache.steady = Some(SteadyState {
+                dependencies,
+                cells: snapshot,
+                origin,
+                window: window_slots(&streamer, origin),
+                detail: cache.detail,
+                layout: cache.layout,
+                published_revision: cache.published.as_ref().map(|p| p.revision),
+            });
         }
         return;
     }
@@ -4114,5 +4250,44 @@ pub(crate) mod tests {
         }).join();
         assert!(mutex.is_poisoned());
         assert_eq!(lock_or_recover(&mutex).take(), Some(42));
+    }
+
+    #[test]
+    fn steady_gate_caches_quiet_state_and_invalidates_on_cell_image_or_window_changes() {
+        let (mut app, _files) = cache_fixture();
+        // One quiet frame populates the steady snapshot; a second reuses it with no job.
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_some());
+        let generation = app.world().resource::<SurfaceCache>().generation;
+        tick(&mut app);
+        let cache = app.world().resource::<SurfaceCache>();
+        assert!(cache.steady.is_some());
+        assert_eq!(cache.generation, generation);
+        assert!(cache.job.is_none());
+
+        // An AssetEvent<Image> for a dependent image breaks out of the steady path and starts a bake.
+        let entity = app.world().resource::<Streamer>().loaded[&(0, 0)];
+        let dep = *app.world().get::<SurfaceCell>(entity).unwrap().image_dependencies().iter().next().unwrap();
+        app.world_mut().resource_mut::<Messages<AssetEvent<Image>>>().write(AssetEvent::Modified { id: dep });
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_none());
+        assert!(app.world().resource::<SurfaceCache>().job.is_some());
+        finish(&mut app);
+
+        // Quiet again: steady snapshot returns, then a SurfaceCell mutation invalidates it.
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_some());
+        app.world_mut().get_mut::<SurfaceCell>(entity).unwrap().heights[0] += 1.0;
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_none());
+        assert!(app.world().resource::<SurfaceCache>().job.is_some());
+        finish(&mut app);
+
+        // Quiet again: removing a cell from Streamer.loaded updates coverage instead of reusing steady.
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_some());
+        app.world_mut().resource_mut::<Streamer>().loaded.remove(&(1, 1));
+        tick(&mut app);
+        assert_eq!(app.world().resource::<SurfaceCache>().published.as_ref().unwrap().coverage.count_ones(), 8);
     }
 }
