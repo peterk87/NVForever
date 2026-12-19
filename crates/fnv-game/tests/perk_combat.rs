@@ -288,6 +288,25 @@ fn defender_dt_by_rank_and_by_the_attackers_weapon() {
 }
 
 #[test]
+fn actor_value_selectors_accept_integers_and_whole_floats_without_truncation() {
+    let resolve = |selector: [u8; 4], function| {
+        let raw = [selector, 0.25_f32.to_le_bytes()].concat();
+        let ep = EntryPointDef { function, raw, ..EntryPointDef::default() };
+        perks::resolve(&ep, &mut |code| if code == 37 { 12.0 } else { 2.0 }, &mut || unreachable!())
+    };
+    for selector in [37_u32.to_le_bytes(), 37_f32.to_le_bytes()] {
+        assert_eq!(resolve(selector, perks::ADD_ACTOR_VALUE_MULT), Some(Op::Add(3.0)));
+        assert_eq!(resolve(selector, perks::SET_TO_ACTOR_VALUE_MULT), Some(Op::Set(3.0)));
+        assert_eq!(resolve(selector, perks::MULTIPLY_ACTOR_VALUE_MULT), Some(Op::Mul(3.0)));
+        assert_eq!(resolve(selector, perks::MULTIPLY_1_PLUS_ACTOR_VALUE_MULT), Some(Op::Mul(4.0)));
+    }
+    assert_eq!(resolve([0; 4], perks::ADD_ACTOR_VALUE_MULT), Some(Op::Add(0.5)));
+    for invalid in [-1.0, 37.5, 65536.0, f32::INFINITY, f32::NAN] {
+        assert_eq!(resolve(invalid.to_le_bytes(), perks::ADD_ACTOR_VALUE_MULT), None);
+    }
+}
+
+#[test]
 fn entry_functions_resolve_to_numbers() {
     let ep = |function: u8, value: Option<f32>, raw: Vec<u8>| EntryPointDef { function, value, raw, ..EntryPointDef::default() };
     let two = |a: [u8; 4], b: f32| [a.to_vec(), b.to_le_bytes().to_vec()].concat();

@@ -194,9 +194,19 @@ impl Op {
 }
 
 /// The EPFD of Add Range To Value (low, high) and of the actor value functions (the
-/// actor value's code as an integer, the factor) [hypothesis: two 4-byte fields].
+/// actor value's code as an integer or integral float, the factor) [hypothesis: two 4-byte fields].
 fn two_fields(raw: &[u8]) -> Option<([u8; 4], [u8; 4])> {
     Some((<[u8; 4]>::try_from(raw.get(0..4)?).ok()?, <[u8; 4]>::try_from(raw.get(4..8)?).ok()?))
+}
+
+// Preserve integer selectors and accept integral floats from modded perks (#8899).
+// Narrowing float bits directly to u16 can turn the selector into Aggression.
+fn actor_value_code(bytes: [u8; 4]) -> Option<u16> {
+    if let Ok(code) = u16::try_from(u32::from_le_bytes(bytes)) {
+        return Some(code);
+    }
+    let code = f32::from_le_bytes(bytes);
+    (code.fract() == 0.0 && (0.0..=f32::from(u16::MAX)).contains(&code)).then_some(code as u16)
 }
 
 /// One entry's function as an [`Op`]: `av` reads the owner's actor value, `roll` gives a
@@ -219,7 +229,7 @@ pub fn resolve(ep: &crate::data::EntryPointDef, av: &mut dyn FnMut(u16) -> f64, 
         NEGATIVE_ABSOLUTE_VALUE => Op::NegAbs,
         ADD_ACTOR_VALUE_MULT | SET_TO_ACTOR_VALUE_MULT | MULTIPLY_ACTOR_VALUE_MULT | MULTIPLY_1_PLUS_ACTOR_VALUE_MULT => {
             let (code, k) = two_fields(&ep.raw)?;
-            let x = av(u32::from_le_bytes(code) as u16) * f32::from_le_bytes(k) as f64;
+            let x = av(actor_value_code(code)?) * f32::from_le_bytes(k) as f64;
             match ep.function {
                 ADD_ACTOR_VALUE_MULT => Op::Add(x),
                 SET_TO_ACTOR_VALUE_MULT => Op::Set(x),

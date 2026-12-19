@@ -27,11 +27,16 @@ Every perk of the masters and whether NVForever acts on it: [perk-audit-2026-10-
   Add Leveled List eighth and Add Activate Choice ninth as the data shows [hypothesis for
   every code and parameter layout below: no record of the masters uses them]:
   4 Add Range To Value (EPFD two floats, low and high: a number rolled between them is
-  added), 5 Add Actor Value Mult (EPFD the actor value code as a 4-byte integer, then a
+  added), 5 Add Actor Value Mult (EPFD the actor value code as a 4-byte integer or integral float, then a
   float factor: the owner's actor value × the factor is added), 6 Absolute Value, 7
   Negative Absolute Value, 12 Set to Actor Value Mult, 13 Multiply Actor Value Mult, 14
   Multiply 1 + Actor Value Mult. `fnv_game::perks::resolve` turns each into an `Op`
   (Set, Add, Mul, Abs, NegAbs) when it is used; Add Range rolls on the game's RNG.
+- [design, #8899] For the four actor value multiplier functions accept both encodings
+  of the selector. Preserve integer codes that fit in u16. Otherwise accept only finite
+  whole floats in the same range. Ignore invalid entries instead of truncating the
+  selector to its low bits, which can accidentally read Aggression. This does not
+  change Add Range or the multiplier itself.
 - Of a perk with several ranks only the highest owned rank's entries apply; entries apply
   by ascending priority, then perk FormID [hypothesis, as aid-items.md §10].
 - Only the player has perks (AddPerk on another actor is refused), so only the player's
