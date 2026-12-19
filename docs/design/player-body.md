@@ -94,7 +94,11 @@ step; the pace is `FIRST_PERSON_PISTOL_WALK_PACE` 1.23 walking and
 1.94 steps a second walking forward, 2.17 back, 2.05 sideways and 2.86 running, against
 the original's 1.94, 2.18, 1.88–2.06 and 2.81–2.91 [observed: animation.md §9.5; the
 reporter's video of 2026-11-29, 1.88 walking and 2.73–2.93 running]; the ground-speed match
-gave 1.68 and 2.38. A slower or faster player (armour, a sprint) steps in proportion. The
+gave 1.68 and 2.38. A slower or faster player (armour, perks) steps in proportion; over a
+sprint, `movement_rate` eases the rate out by `StanceMotion::sprint_share` from
+`first_person_pace` to the ground-speed match (`speed / expected_speed`, clamped to
+0.25–2.5), so the original's run pace does not multiply on top of the sprint's speed
+(#8380; at full sprint the pistol steps about 3.45 a second instead of 4.15). The
 constants are a fit [design]. The original's own ground speed with the pistol out is lower
 than ours and differs by direction (76.8 forward, 83.1 back, 62.3 sideways, 309.1 running,
 physics.md §6.3), but its step rates go as the clips' cycles in every direction. So at full

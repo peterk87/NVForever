@@ -4026,6 +4026,9 @@ struct Frame {
     /// Block held.
     aiming: bool,
     speed: f32,
+    /// Sprint share (0–1, `nvf_play::stance::StanceMotion::sprint_share`), so [`movement_rate`]
+    /// eases the first-person pistol pace out to the ground-speed match over a sprint (#8380).
+    sprint_share: f32,
     /// The attack and reload clips of the weapon, and whether each starts this frame.
     attack: Option<&'static str>,
     reload: Option<&'static str>,
@@ -4154,7 +4157,8 @@ const FIRST_PERSON_PISTOL_RUN_PACE: f32 = 1.144;
 /// holstered pistol plays the unarmed `mt` clips), standing, the adult's unhurt clips. It
 /// scales with `speed` over the gait's full speed that way (`MoveSpeeds::OBSERVED`, backwards
 /// `BACK_SPEED_FRACTION` of it by `back_share` as `nvf_play::player::velocity` does), so a
-/// slower or faster player (armour, a sprint) steps in proportion. `full` has to stay the
+/// slower or faster player (armour, perks) steps in proportion; over a sprint,
+/// [`movement_rate`] eases it out to the ground-speed match (#8380). `full` has to stay the
 /// player's own full speed: once `nvf_play` moves at the original's slower speeds with a
 /// weapon out, it follows them, or the bob slows with the speed. `None` elsewhere: third
 /// person, limping (no weapon is drawn then since #5116, so not with a pistol), the toddler, sneaking,
@@ -4168,6 +4172,33 @@ fn first_person_pace(first_person: bool, drawn: Option<&str>, stance: Stance, un
     let full = if fast { speeds.run } else { speeds.walk } * (1.0 - back);
     let pace = if fast { FIRST_PERSON_PISTOL_RUN_PACE } else { FIRST_PERSON_PISTOL_WALK_PACE };
     Some((pace * speed / full).clamp(0.25, 2.5))
+}
+
+/// The movement clips' playback rate: the ground-speed match (`speed / expected_speed`,
+/// clamped to `0.25..=2.5`), or [`first_person_pace`] where the original's first-person
+/// pistol pace differs (#4941). Over a sprint (`sprint_share` in `0..=1`), eases the
+/// first-person pistol pace out to the ground-speed match so the original's run multiplier
+/// does not stack on top of the sprint's speed (#8380) [design].
+fn movement_rate(speed: f32, expected_speed: f32, pace: Option<f32>, sprint_share: f32) -> f32 {
+    if !expected_speed.is_finite() || expected_speed <= 1.0 {
+        return 1.0;
+    }
+    let matched = if speed.is_finite() {
+        (speed / expected_speed).clamp(0.25, 2.5)
+    } else {
+        1.0
+    };
+    match pace {
+        Some(p) if p.is_finite() => {
+            let s = if sprint_share.is_finite() {
+                sprint_share.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            p * (1.0 - s) + matched * s
+        }
+        _ => matched,
+    }
 }
 
 /// The backward share of the movement as `nvf_play::player::velocity` takes it (the backward
@@ -4699,14 +4730,11 @@ fn pose_rig(rig: &mut Rig, f: &Frame, events: &[HandEvent], posed: Posed, ctx: &
     }
     a.end();
     // Movement clips play at the speed the character actually moves [hypothesis: the
-    // game matches the clip's root motion to the ground speed].
-    let matched = if expected_speed > 1.0 { (f.speed / expected_speed).clamp(0.25, 2.5) } else { 1.0 };
-    // First person, a pistol's movement clips step at the original's pace (#4941).
+    // game matches the clip's root motion to the ground speed]; in first person a drawn
+    // pistol steps at the original's pace (#4941), eased back to the ground-speed match
+    // over a sprint (#8380).
     let pace = first_person_pace(rig.view == View::First, f.drawn, f.stance, !f.limping && !f.toddler, f.fast, f.speed, back_share(f.dirs));
-    let rate = match pace {
-        Some(p) if expected_speed > 1.0 => p,
-        _ => matched,
-    };
+    let rate = movement_rate(f.speed, expected_speed, pace, f.sprint_share);
     let attack_time = |a: &Animator| {
         let (clip, _) = rig.attack_eject.as_ref()?;
         a.layers.iter().find(|l| l.tag == TAG_ATTACK && Arc::ptr_eq(&l.clip, clip)).map(|l| l.time)
@@ -6391,6 +6419,9 @@ fn drive_body(
             None
         };
     }
+    // Sprint (`sprint_view.rs`): its share (also eases the first-person pistol pace out to the
+    // ground-speed match, #8380) and how out of breath it left the player.
+    let (sprint_share, winded) = stance_motion.as_deref().map_or((0.0, 0.0), |s| (s.sprint_share, s.winded));
     let frame = Frame {
         inertia: smooth,
         pipboy_manual: pip.manual_pose(),
@@ -6426,6 +6457,7 @@ fn drive_body(
         upright: own_body && !third_view && body.first.is_some() && idles.held.is_none(),
         aiming: control.aiming,
         speed: m.speed,
+        sprint_share,
         attack: Some(attack),
         reload,
         jam,
@@ -6542,9 +6574,7 @@ fn drive_body(
             m.third_square = sights_up;
         }
     }
-    // Sprint (`sprint_view.rs`): its share, how out of breath it left the player, and in
-    // third person the body's lean about its feet.
-    let (sprint_share, winded) = stance_motion.as_deref().map_or((0.0, 0.0), |s| (s.sprint_share, s.winded));
+    // In third person the sprint's lean about the feet (`sprint_view.rs`).
     let lean = if third_view { crate::sprint_view::lean(sprint_share) } else { Quat::IDENTITY };
     // The body motion's lean and turns after the heading's turn and the sprint's lean, about
     // the feet, and its lag in the heading's frame.
@@ -7332,6 +7362,115 @@ mod tests {
         assert_eq!(first_person_pace(true, pistol, Stance::Stand, false, false, 74.0, 0.0), None, "limping keeps it");
         assert_eq!(first_person_pace(true, pistol, Stance::Sneak, true, false, 49.0, 0.0), None, "sneaking keeps it");
         assert_eq!(first_person_pace(true, pistol, Stance::Swim, true, false, 49.0, 0.0), None, "swimming keeps it");
+    }
+
+    #[test]
+    fn first_person_pistol_sprint_eases_to_ground_speed_match() {
+        let pistol = Some("1hp");
+        let speeds = nvf_play::player::MoveSpeeds::OBSERVED;
+        let sprint_mult = nvf_play::sprint::SPRINT_SPEED;
+        // Synthetic clip root speeds (not game-file values).
+        let walk_clip_speed = 80.0;
+        let run_clip_speed = 360.0;
+
+        // Walking and running at sprint_share = 0 keep the original pistol paces unchanged.
+        let walk_pace = first_person_pace(true, pistol, Stance::Stand, true, false, speeds.walk, 0.0);
+        let walk_rate = movement_rate(speeds.walk, walk_clip_speed, walk_pace, 0.0);
+        assert!((walk_rate - FIRST_PERSON_PISTOL_WALK_PACE).abs() < 1e-6, "walk rate: {walk_rate}");
+
+        let run_pace = first_person_pace(true, pistol, Stance::Stand, true, true, speeds.run, 0.0);
+        let run_rate = movement_rate(speeds.run, run_clip_speed, run_pace, 0.0);
+        assert!((run_rate - FIRST_PERSON_PISTOL_RUN_PACE).abs() < 1e-6, "run rate: {run_rate}");
+
+        // Full sprint eases completely to the ground-speed match, well below the un-eased
+        // run pace multiplied by sprint speed.
+        let sprint_speed = speeds.run * sprint_mult;
+        let sprint_pace = first_person_pace(true, pistol, Stance::Stand, true, true, sprint_speed, 0.0);
+        let full_sprint_rate = movement_rate(sprint_speed, run_clip_speed, sprint_pace, 1.0);
+        let expected_match = (sprint_speed / run_clip_speed).clamp(0.25, 2.5);
+        assert!((full_sprint_rate - expected_match).abs() < 1e-6, "full sprint rate {full_sprint_rate} vs match {expected_match}");
+        let uneased = FIRST_PERSON_PISTOL_RUN_PACE * sprint_mult;
+        assert!(full_sprint_rate < uneased, "full sprint rate {full_sprint_rate} should stay below un-eased {uneased}");
+
+        // Smooth monotonic ramp across sprint_share = 0.0, 0.25, 0.5, 0.75, 1.0 as speed
+        // rises from run to full sprint.
+        let rate_at = |s: f32| {
+            let speed = speeds.run * (1.0 + (sprint_mult - 1.0) * s);
+            let pace = first_person_pace(true, pistol, Stance::Stand, true, true, speed, 0.0);
+            movement_rate(speed, run_clip_speed, pace, s)
+        };
+        let samples = [0.0, 0.25, 0.5, 0.75, 1.0].map(rate_at);
+        for w in samples.windows(2) {
+            assert!(w[0] < w[1], "ramp must increase monotonically: {samples:?}");
+        }
+        assert!((samples[0] - run_rate).abs() < 1e-6);
+        assert!((samples[4] - full_sprint_rate).abs() < 1e-6);
+
+        // Continuity right at sprint onset near s = 0.0.
+        let near_zero = rate_at(1e-4);
+        assert!((near_zero - run_rate).abs() < 1e-3, "discontinuity near s = 0: {near_zero} vs {run_rate}");
+    }
+
+    #[test]
+    fn movement_rate_handles_modifiers_varying_sprint_speeds_clamps_and_fallbacks() {
+        let pistol = Some("1hp");
+        let speeds = nvf_play::player::MoveSpeeds::OBSERVED;
+        let sprint_mult = nvf_play::sprint::SPRINT_SPEED;
+        let run_clip_speed = 360.0;
+
+        // Varying synthetic sprint multipliers, including one hitting the 2.5 upper clamp.
+        for mult in [1.25_f32, 1.8, 3.0] {
+            let speed = speeds.run * mult;
+            let pace = first_person_pace(true, pistol, Stance::Stand, true, true, speed, 0.0);
+            let rate = movement_rate(speed, run_clip_speed, pace, 1.0);
+            let expected = (speed / run_clip_speed).clamp(0.25, 2.5);
+            assert!((rate - expected).abs() < 1e-6, "mult {mult}: got {rate}, expected {expected}");
+        }
+        let clamped_high = movement_rate(speeds.run * 3.0, run_clip_speed, first_person_pace(true, pistol, Stance::Stand, true, true, speeds.run * 3.0, 0.0), 1.0);
+        assert!((clamped_high - 2.5).abs() < 1e-6, "high clamp: {clamped_high}");
+        let clamped_low = movement_rate(10.0, run_clip_speed, first_person_pace(true, pistol, Stance::Stand, true, true, 10.0, 0.0), 1.0);
+        assert!((clamped_low - 0.25).abs() < 1e-6, "low clamp: {clamped_low}");
+
+        // Non-sprint speed modifier (0.75x): slowed run keeps proportional pistol pace;
+        // slowed sprint uses the slowed ground-speed match.
+        let modifier = 0.75;
+        let slow_run_speed = speeds.run * modifier;
+        let slow_run_pace = first_person_pace(true, pistol, Stance::Stand, true, true, slow_run_speed, 0.0);
+        let slow_run_rate = movement_rate(slow_run_speed, run_clip_speed, slow_run_pace, 0.0);
+        assert!((slow_run_rate - FIRST_PERSON_PISTOL_RUN_PACE * modifier).abs() < 1e-6, "slow run: {slow_run_rate}");
+
+        let slow_sprint_speed = slow_run_speed * sprint_mult;
+        let slow_sprint_pace = first_person_pace(true, pistol, Stance::Stand, true, true, slow_sprint_speed, 0.0);
+        let slow_sprint_rate = movement_rate(slow_sprint_speed, run_clip_speed, slow_sprint_pace, 1.0);
+        let expected_slow_sprint = (slow_sprint_speed / run_clip_speed).clamp(0.25, 2.5);
+        assert!((slow_sprint_rate - expected_slow_sprint).abs() < 1e-6, "slow sprint: {slow_sprint_rate}");
+        assert!(slow_sprint_rate > slow_run_rate, "slow sprint {slow_sprint_rate} should exceed slow run {slow_run_rate}");
+        assert!(slow_sprint_rate < slow_sprint_pace.unwrap(), "slow sprint {slow_sprint_rate} should stay below un-eased {}", slow_sprint_pace.unwrap());
+
+        // Out-of-range sprint_share clamps to [0.0, 1.0].
+        let sprint_speed = speeds.run * sprint_mult;
+        let sprint_pace = first_person_pace(true, pistol, Stance::Stand, true, true, sprint_speed, 0.0);
+        assert!((movement_rate(sprint_speed, run_clip_speed, sprint_pace, -0.5) - movement_rate(sprint_speed, run_clip_speed, sprint_pace, 0.0)).abs() < 1e-6);
+        assert!((movement_rate(sprint_speed, run_clip_speed, sprint_pace, 1.5) - movement_rate(sprint_speed, run_clip_speed, sprint_pace, 1.0)).abs() < 1e-6);
+
+        // Degenerate expected_speed <= 1.0 always falls back to 1.0.
+        for bad_expected in [-5.0, 0.0, 1.0] {
+            assert!((movement_rate(sprint_speed, bad_expected, sprint_pace, 0.0) - 1.0).abs() < 1e-6);
+            assert!((movement_rate(sprint_speed, bad_expected, sprint_pace, 1.0) - 1.0).abs() < 1e-6);
+            assert!((movement_rate(sprint_speed, bad_expected, None, 0.5) - 1.0).abs() < 1e-6);
+        }
+
+        // With pace = None (third person, non-pistol, sneaking, etc.), sprint_share has no effect.
+        let matched = (sprint_speed / run_clip_speed).clamp(0.25, 2.5);
+        for s in [-0.5, 0.0, 0.5, 1.0, 1.5] {
+            assert!((movement_rate(sprint_speed, run_clip_speed, None, s) - matched).abs() < 1e-6, "pace=None at s={s}");
+        }
+
+        // Non-finite inputs never poison the rate with NaN.
+        assert!((movement_rate(sprint_speed, f32::NAN, sprint_pace, 0.5) - 1.0).abs() < 1e-6);
+        assert!((movement_rate(f32::NAN, run_clip_speed, None, 0.5) - 1.0).abs() < 1e-6);
+        assert!((movement_rate(sprint_speed, run_clip_speed, sprint_pace, f32::NAN) - sprint_pace.unwrap()).abs() < 1e-6);
+        assert!((movement_rate(sprint_speed, run_clip_speed, Some(f32::NAN), 0.5) - matched).abs() < 1e-6);
     }
 
     #[test]
