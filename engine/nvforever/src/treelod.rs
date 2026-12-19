@@ -25,6 +25,7 @@
 //! once, so billboards beyond a shortened reach go and those within a lengthened one are
 //! built over the next frames, not at the next cell crossing.
 
+use nvf_assets::read_pool::ReadClass;
 use crate::draw_distance::DrawDistances;
 use crate::fade;
 use crate::lod::{square_distance, LodState};
@@ -360,7 +361,8 @@ pub fn update_distant_trees(
             if let std::collections::hash_map::Entry::Vacant(reading) = trees.reading.entry(g) {
                 if in_flight < READS_IN_FLIGHT {
                     let (lo, schema, index, refs) = (world.lo, world.schema, world.index, cell_refs(&world, g));
-                    reading.insert(nvf_assets::read_pool::spawn_measured(async move { trees_of(lo, schema, index, &refs) }));
+                    let steps = g.0.abs_diff(c.0).max(g.1.abs_diff(c.1));
+                    reading.insert(nvf_assets::read_pool::spawn_at(crate::world::behind_cells(ReadClass::Far, steps), async move { trees_of(lo, schema, index, &refs) }).0);
                 }
             }
         }
