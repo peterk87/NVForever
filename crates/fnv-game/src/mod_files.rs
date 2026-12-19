@@ -100,6 +100,12 @@ pub fn roots_generation() -> u64 {
     ROOTS_GEN.load(Ordering::Acquire)
 }
 
+/// What a memo of files looked up on disk stands on: it moves when the roots change, when
+/// NVForever writes, deletes or makes a file ([`DISK_WRITES`]) and on [`files_changed`].
+pub(crate) fn files_revision() -> (u64, u64) {
+    (roots_generation(), DISK_WRITES.load(Ordering::Acquire))
+}
+
 /// Set the roots for the games made after this (the engine, `fnvtool --config`).
 pub fn set_roots(r: Roots) {
     if let Ok(mut g) = ROOTS.lock() {
@@ -704,7 +710,7 @@ impl ModFiles {
         }
         // The stamp before the read: a change during it leaves an entry that the next
         // call's newer stamp drops.
-        let stamp = (roots_generation(), DISK_WRITES.load(Ordering::Acquire));
+        let stamp = files_revision();
         let key = rel.replace('/', "\\");
         {
             let mut c = self.ini_texts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);

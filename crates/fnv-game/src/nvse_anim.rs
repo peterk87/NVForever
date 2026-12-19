@@ -10,6 +10,7 @@ use crate::game::Game;
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
 
 /// What scripts asked of actors' and weapons' animations this session.
 #[derive(Debug, Default)]
@@ -106,8 +107,33 @@ pub(crate) fn path_key(path: &str) -> String {
 
 /// The KF files a path under meshes names: itself when it is a file, the `.kf` files
 /// directly in it when it is a folder [documented: SetActorAnimationPath, "Path may also
-/// be a folder containing KF files"], none otherwise.
+/// be a folder containing KF files"], none otherwise. Each path is looked up once for as
+/// long as the files stay as they are (`mod_files::files_revision`): the overrides in force
+/// are asked for every frame, and a folder named by a script was listed each time.
 pub fn kf_files(path: &str) -> Vec<String> {
+    let revision = crate::mod_files::files_revision();
+    if let Some((_, files)) = KF_FILES.lock().unwrap_or_else(PoisonError::into_inner).get(path).filter(|(at, _)| *at == revision) {
+        return files.clone();
+    }
+    let files = find_kf_files(path);
+    let mut kept = KF_FILES.lock().unwrap_or_else(PoisonError::into_inner);
+    if kept.len() >= KF_FILES_KEPT {
+        kept.clear();
+    }
+    kept.insert(path.to_string(), (revision, files.clone()));
+    files
+}
+
+/// [`kf_files`]' answers by the path as the script spells it (the answer keeps that
+/// spelling), each with the revision of the files read before it was looked up.
+static KF_FILES: Mutex<KfFiles> = Mutex::new(KfFiles::with_hasher(std::hash::BuildHasherDefault::new()));
+type KfFiles = HashMap<String, ((u64, u64), Vec<String>), std::hash::BuildHasherDefault<std::hash::DefaultHasher>>;
+
+/// How many paths are kept before they are forgotten together [engineering choice]: scripts
+/// name a few dozen; a script that builds names without end must not fill the memory.
+const KF_FILES_KEPT: usize = 1024;
+
+fn find_kf_files(path: &str) -> Vec<String> {
     let path = path.replace('/', "\\").trim_end_matches('\\').to_string();
     if file_exists(&path) {
         return vec![path];
