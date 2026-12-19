@@ -868,8 +868,7 @@ pub struct Trade {
     /// `2` hidden on player's side, `3` hidden on both) [documented: HideItemBarterEx].
     pub hidden: BTreeMap<FormId, i64>,
     /// Other containers whose goods the merchant sells beside its stock ([`owned_stock`],
-    /// #6167: owned by an Allow Sell faction of the merchant's, or by the merchant and moved
-    /// there by a script): listed in its column and bought from after the stock. What the player
+    /// #6167: owned by an Allow Sell faction of the merchant's, or its own shop's): listed in its column and bought from after the stock. What the player
     /// sells still goes into [`Trade::stock`].
     pub also_from: Vec<FormId>,
 }
@@ -1195,18 +1194,21 @@ pub fn owned_loose(world: &World<'_>, merchant: FormId) -> Vec<FormId> {
 /// - owned by one of `factions` (the merchant's factions with the Allow Sell flag)
 ///   [documented: GECK Category:Factions, Allow Sell, "vendors of the faction may sell
 ///   items the faction owns" (docs/spec-notes/actor-behaviour.md §3)]; or
-/// - owned by the merchant (its base or its reference) and in a cell other than the one
-///   the plugin places them in: a script moved them there (MoveTo), as Gun Runners'
-///   Arsenal moves Mick's chest (`NVDLC05VendorContainerMickAndRalphREF`, owned by
-///   VFSMick, placed in the holding cell `NVDLC05VendorChestsCell`) to his shop
-///   [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]. The cell now
-///   is the reference's saved state, so it holds after a save and load.
+/// - owned by the merchant (its base or its reference), and one that refills (the Respawns
+///   flag) or that a script moved there. Old World Blues keeps the Sink's goods in
+///   `NVDLC03SinkVendorOwnedContainerREF`, owned by the Sink CIU in its cell, its merchant
+///   container an empty footlocker; the container's script says "Vendors don't seem to use
+///   caps in owned containers". Contreras at Camp McCarran has no merchant container:
+///   `DanielConterasMerchantContainer` beside him is his, and a dialogue result opens his
+///   stash for sale by `SetOwnership` alone. Gun Runners' Arsenal moves Mick's chest to
+///   his shop [observed: the masters' records and scripts, 2026-12-06 and 2026-12-19].
 ///
-/// A container the merchant owns that is still in its authored cell (Blake's stand
-/// boxes) is not sold from: taking from it stays a theft [hypothesis: maintainer decision
-/// 2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
-/// answers]. The reach, the merchant's cell, is as for [`owned_loose`] [hypothesis: the
-/// same observer check].
+/// The vendor's other containers do neither and are not sold from, so taking from them stays
+/// a theft: Blake's stand boxes, Cliff Briscoe's cash register, Sarah Weintraub's dresser
+/// [observed: all 111 vendors of the masters, 2026-12-19, 18 shop containers against 11
+/// others; hypothesis: that the original tells them apart so, question 3 of observer check
+/// 6167-allow-sell-containers]. The reach, the merchant's cell, is as for [`owned_loose`]
+/// [hypothesis: the same observer check].
 pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions: &[FormId]) -> Vec<FormId> {
     let placed = world.placed;
     let (cell, base) = match world.peek(merchant) {
@@ -1233,8 +1235,8 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
             },
         };
         // Moved: its cell now is not the one the plugin places it in.
-        let moved = placed.get(r).is_some_and(|p| p.cell != Some(cell));
-        let sold = owner.is_some_and(|o| factions.contains(&o) || (moved && (o == base || o == merchant)));
+        let stocked = || world.container_respawns(item) || placed.get(r).is_some_and(|p| p.cell != Some(cell));
+        let sold = owner.is_some_and(|o| factions.contains(&o) || ((o == base || o == merchant) && stocked()));
         sold && !gone && world.forms.sig(item) == Some(*b"CONT") && world.is_enabled(r).unwrap_or(false)
     });
     here
@@ -2043,6 +2045,11 @@ impl MenuModel {
             }
             weights[i] = l.weight;
             t.purse[i] = world.item_count(t.holder(side), t.caps)?;
+            if side == Side::Container && t.merchant != t.stock {
+                // And what the merchant carries: the Sink CIU's 10,000 caps are its own, its
+                // merchant container is empty [observed: OldWorldBlues.esm].
+                t.purse[i] = t.purse[i].saturating_add(world.item_count(t.merchant, t.caps).unwrap_or(0));
+            }
             let mult = t.mult(side);
             let prices = t.prices;
             let mut withheld = Vec::new();
@@ -2872,7 +2879,15 @@ impl MenuModel {
         }
         let paid = t.paid();
         match paid {
-            p if p > 0 => world.transfer(t.stock, PLAYER, t.caps, p as i32)?,
+            p if p > 0 => {
+                // From the stock first, then what the merchant carries.
+                let n = world.transfer(t.stock, PLAYER, t.caps, p as i32)?;
+                if n < p as i32 && t.merchant != t.stock {
+                    n + world.transfer(t.merchant, PLAYER, t.caps, p as i32 - n).unwrap_or(0)
+                } else {
+                    n
+                }
+            }
             p if p < 0 => world.transfer(PLAYER, t.stock, t.caps, (-p) as i32)?,
             _ => 0,
         };

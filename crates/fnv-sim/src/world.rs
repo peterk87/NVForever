@@ -2917,6 +2917,9 @@ impl<'a> World<'a> {
             if let Some(t) = self.touched.as_mut() {
                 t.insert(*id);
             }
+            // An owner a script gave stays: Contreras's stash is for sale once a dialogue
+            // result made it his [hypothesis: as scripted ownership of a respawned actor].
+            let owner = self.refs.get(id).map(|s| s.extra.owner).filter(|o| *o != self.placed.get(*id).and_then(|p| p.owner));
             self.refs.remove(id);
             self.touched_refs.insert(*id);
             self.sorted_refs.remove(id);
@@ -2929,6 +2932,11 @@ impl<'a> World<'a> {
                 self.ref_levels_rev += 1;
             }
             self.note_dynamic_touch(*id, None);
+            if let Some(owner) = owner {
+                if let Ok(s) = self.get(*id) {
+                    s.extra.owner = owner;
+                }
+            }
         }
         reset
     }
