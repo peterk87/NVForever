@@ -59,7 +59,10 @@ gives them [observed unless marked]:
   "Complete challenges", 35 "Kill anything", 37 "Win at Caravan", 4 "Pick locks", 5 "Hack
   … terminals", 32 "Craft items", 1 "Discover locations" … all 41 fit.
 - **SNAM**: the victims' list (type 0), the victim's base NPC (1: Caesar 00121FEF,
-  Kimball 0013002D, Elijah), the marker reference (4), the item (5: RadAway, Rad-X,
+  Kimball 0013002D, Elijah; and one hit, type 3: Caesar again, GunRunnersArsenal.esm
+  01000A6A "Even a God-King Can Bleed", the only one of the masters' 18 type-3
+  challenges with an SNAM [observed: 2026-12-19, `fnvtool esm decode` over every CHAL of
+  the six masters]), the marker reference (4), the item (5: RadAway, Rad-X,
   Turbo), the item list (9, 10), the ingredient (12: the Sierra Madre chip).
 - **XNAM**: a weapon list (types 0, 1, 2, 3, 8), or a list of markers (type 4: "Visited
   every location in the Big MT").
@@ -71,7 +74,7 @@ Every count is the player's; others' deeds count nothing [design].
 | type | moves by | on | filters |
 |---|---|---|---|
 | 0, 1, 2 | 1 | `Game::kill` with the player the killer | victim (SNAM list, SNAM form against the reference or its base, creature type), weapon |
-| 3 | 1 | `Game::hit` by the player (damage > 0, critical, crippled), a knockdown by the player | body part, weapon (value3, XNAM; value2 is the hit kind) |
+| 3 | 1 | `Game::hit` by the player (damage > 0, critical, crippled), a knockdown by the player | victim when SNAM is set (against the reference or its base, as type 1; #8448), body part, weapon (value3, XNAM; value2 is the hit kind) |
 | 4 | 1 | the compass's discovery of a marker | SNAM, XNAM |
 | 5, 9 | 1 | `Game::ingest` by the player | SNAM, SNAM list |
 | 6, 10 | the count | every item added to the player (`ItemAdded`: AddItem, pick-ups, the loot and barter menus) | SNAM, SNAM list |
