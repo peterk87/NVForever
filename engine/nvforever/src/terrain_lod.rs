@@ -231,6 +231,8 @@ struct LodCell {
     source: Arc<TerrainSource>,
     /// Each quadrant's level by the rule (0 = 4 × 4, 1 = 2 × 2, 2 = 1 × 1).
     level: [u8; 4],
+    /// Distance rule result before 2:1 balance, at the last plan.
+    requested: [u8; 4],
     /// How each quadrant is drawn now, and its mesh entities.
     drawn: [QuadrantDraw; 4],
     entities: [Vec<Entity>; 4],
@@ -266,6 +268,9 @@ pub struct TerrainLod {
     rule: DistanceRule,
     cells: HashMap<Entity, LodCell>,
     by_grid: HashMap<(i32, i32), Entity>,
+    /// Tier mode of the last empty plan. Changes to membership, grid or
+    /// drawings invalidate it even when the number of cells did not change.
+    quiet_tier: Option<bool>,
     batch: Option<Batch>,
     total: Counts,
     since_log: Counts,
@@ -294,6 +299,7 @@ impl TerrainLod {
             rule,
             cells: HashMap::new(),
             by_grid: HashMap::new(),
+            quiet_tier: None,
             batch: None,
             total: Counts::default(),
             since_log: Counts::default(),
@@ -321,7 +327,8 @@ impl TerrainLod {
         if let Some(old) = self.by_grid.insert(grid, cell).filter(|old| *old != cell) {
             self.cells.remove(&old);
         }
-        self.cells.insert(cell, LodCell { grid, source, level: [level; 4], drawn: [draw; 4], entities });
+        self.quiet_tier = None;
+        self.cells.insert(cell, LodCell { grid, source, level: [level; 4], requested: [level; 4], drawn: [draw; 4], entities });
     }
 
     /// How a cell's quadrants are drawn now; `None`: not one of its cells.
@@ -375,9 +382,13 @@ impl TerrainLod {
 
     /// Forget the cells that are gone or retired (`alive` false).
     fn prune(&mut self, alive: impl Fn(Entity) -> bool) {
+        let before = (self.cells.len(), self.by_grid.len());
         self.cells.retain(|e, _| alive(*e));
         let cells = &self.cells;
         self.by_grid.retain(|_, e| cells.contains_key(e));
+        if before != (self.cells.len(), self.by_grid.len()) {
+            self.quiet_tier = None;
+        }
     }
 
     /// The quadrant across `side` of quadrant `q` of cell `e`, if loaded.
@@ -394,11 +405,39 @@ impl TerrainLod {
     /// neighbour balance so adjacent quadrants differ by at most 1 level, and list the
     /// quadrants whose wanted drawing differs from the drawn one.
     fn plan(&mut self, cam: Vec2) -> Vec<Job> {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let reuse = *KEEP.get_or_init(|| !std::env::var("NVF_KEEP_QUADRANTS").is_ok_and(|s| s.trim() == "0"));
+        self.plan_for_camera(cam, reuse)
+    }
+
+    fn plan_for_camera(&mut self, cam: Vec2, reuse: bool) -> Vec<Job> {
         let rule = self.rule;
-        for c in self.cells.values_mut() {
-            for q in 0..4u8 {
-                let d = quadrant_distance(c.source.origin, q, cam);
-                c.level[q as usize] = rule.level(d, c.level[q as usize]);
+        if reuse {
+            // Hysteresis reads the *balanced* level, even if this quadrant
+            // was promoted. Compare the raw requests before balancing again.
+            let mut unchanged = self.quiet_tier == Some(rule.tier3);
+            for c in self.cells.values_mut() {
+                for q in 0..4u8 {
+                    let i = q as usize;
+                    let raw = rule.level(quadrant_distance(c.source.origin, q, cam), c.level[i]);
+                    unchanged &= c.requested[i] == raw;
+                    c.requested[i] = raw;
+                }
+            }
+            if unchanged {
+                // Same requests and neighbours imply the same promotion
+                // set and side matches. Keep the previous balanced levels.
+                return Vec::new();
+            }
+            for c in self.cells.values_mut() {
+                c.level = c.requested;
+            }
+        } else {
+            for c in self.cells.values_mut() {
+                for q in 0..4u8 {
+                    let d = quadrant_distance(c.source.origin, q, cam);
+                    c.level[q as usize] = rule.level(d, c.level[q as usize]);
+                }
             }
         }
         if rule.tier3 {
@@ -433,6 +472,9 @@ impl TerrainLod {
                 }
             }
         }
+        // Repeat non-empty plans. A postponed batch can still need the
+        // same repairs next frame, even if none of the requests moved.
+        self.quiet_tier = (reuse && out.is_empty()).then_some(rule.tier3);
         out
     }
 
@@ -640,6 +682,7 @@ fn swap(commands: &mut Commands, lod: &mut TerrainLod, new: Vec<NewQuad>, starte
             commands.entity(m).insert(Visibility::Inherited);
         }
         c.drawn[q as usize] = draw;
+        lod.quiet_tier = None;
         swapped += 1;
     }
     let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -789,6 +832,52 @@ mod tests {
             lod.add_cell(Entity::from_raw_u32(e).unwrap(), source(g), QuadrantDraw::QUARTER, Default::default());
         }
         lod
+    }
+
+    #[test]
+    fn settled_plans_match_across_motion_dropped_batches_and_replacement() {
+        let grids = (-3..=3).flat_map(|x| (-3..=3).map(move |y| (x, y)));
+        let cells: Vec<_> = grids.enumerate().map(|(i, g)| (1 + i as u32, g)).collect();
+        for tier3 in [false, true] {
+            let make = || if tier3 { lod_tier3_with(&cells) } else { lod_with(&cells) };
+            let (mut plain, mut kept) = (make(), make());
+            let mut hits = 0;
+            for i in 0..220 {
+                let phase = (i / 5) as f32 * 0.24;
+                let cam = Vec2::new(2048.0 + 10240.0 * phase.sin() + (i % 5) as f32, 2048.0 + 4096.0 * phase.cos());
+                for lod in [&mut plain, &mut kept] {
+                    if i == 45 {
+                        lod.prune(|e| e != Entity::from_raw_u32(25).unwrap());
+                        assert_eq!(lod.quiet_tier, None);
+                    }
+                    if i == 75 || i == 105 {
+                        lod.add_cell(Entity::from_raw_u32(400 + i).unwrap(), source((0, 0)), QuadrantDraw::HALF, Default::default());
+                        assert_eq!(lod.quiet_tier, None);
+                    }
+                    if i == 155 {
+                        lod.rule = DistanceRule::with_near_tiers(2048.0, !tier3);
+                    }
+                }
+                let previous = kept.quiet_tier;
+                let mut a = plain.plan_for_camera(cam, false);
+                let mut b = kept.plan_for_camera(cam, true);
+                a.sort_by_key(|&(e, q, _)| (e, q));
+                b.sort_by_key(|&(e, q, _)| (e, q));
+                assert_eq!(a, b, "step {i}, tier3={tier3}");
+                assert_eq!(kept.quiet_tier, b.is_empty().then_some(kept.rule.tier3));
+                if b.is_empty() && kept.quiet_tier == previous {
+                    hits += 1;
+                }
+                assert!(plain.cells.iter().all(|(e, c)| c.level == kept.cells[e].level));
+                if i % 5 == 1 || i % 5 == 3 {
+                    for (e, q, d) in a {
+                        plain.cells.get_mut(&e).unwrap().drawn[q as usize] = d;
+                        kept.cells.get_mut(&e).unwrap().drawn[q as usize] = d;
+                    }
+                }
+            }
+            assert!(hits > 10);
+        }
     }
 
     /// Over the middle of cell (0, 0) of a 3 × 3 block: its four quadrants and the eight
