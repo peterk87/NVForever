@@ -1384,6 +1384,56 @@ pub fn set_marked(p: &mut ChildSpawnerCommands, face: &Face, line: &Line, x: f32
     set_scaled_bitmap_line(p, face, line, x, base, 1.0, color, mark);
 }
 
+/// Writes other words into a sharp line already drawn ([`set_line`], [`set_marked`]), for
+/// the HUD's numbers that change while playing [local perf, next3]: a sharp line is nine
+/// texts (its words and the copies of its glow), and drawing one again despawned and spawned
+/// them all.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct Rewrite<'w, 's> {
+    children: Query<'w, 's, &'static Children>,
+    lines: Query<'w, 's, &'static mut Node, With<GlowInk>>,
+    texts: Query<'w, 's, &'static mut Text>,
+}
+
+impl Rewrite<'_, '_> {
+    /// Whether lines are rewritten at all (`NVF_HUD_REWRITE`).
+    pub fn on(&self) -> bool {
+        rewrite_on()
+    }
+
+    /// The line that is `parent`'s child number `nth` says `line` from `x` on, in the face,
+    /// colour and height it was drawn in. False when it cannot (the game's font, a line with
+    /// pictured letters, not drawn yet): draw it again.
+    pub fn line(&mut self, parent: Entity, nth: usize, face: &Face, line: &Line, x: f32) -> bool {
+        let Some(v) = face.vector.as_ref().filter(|_| rewrite_on() && !needs_cjk_line(face, line)) else { return false };
+        let Some(root) = self.children.get(parent).ok().and_then(|c| c.get(nth).copied()) else { return false };
+        let (Ok(mut node), Ok(parts)) = (self.lines.get_mut(root), self.children.get(root)) else { return false };
+        let text = line.text_spaced(&face.font);
+        let text = if v.caps { text.to_uppercase() } else { text };
+        let left = u(x + v.shift);
+        if node.left != left {
+            node.left = left;
+        }
+        let mut there = false;
+        for part in parts.iter() {
+            if let Ok(mut t) = self.texts.get_mut(part) {
+                there = true;
+                if t.0 != text {
+                    t.0.clone_from(&text);
+                }
+            }
+        }
+        there
+    }
+}
+
+/// `NVF_HUD_REWRITE=0` draws the HUD's changed numbers and the counter's again as before,
+/// to compare.
+fn rewrite_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_HUD_REWRITE").map_or(true, |v| v.trim() != "0"))
+}
+
 type RedrawLine = Box<dyn Fn(&mut ChildSpawnerCommands) + Send + Sync>;
 
 #[derive(Component)]
@@ -1994,6 +2044,46 @@ pub(crate) mod tests {
         let index = atlas_index(text);
         assert_eq!(index.len(), 1);
         assert_eq!(index["icon_a.dds"], AtlasPiece { atlas: "shared0.dds".into(), rect: [0.25, 0.5, 0.125, 0.0625] });
+    }
+
+    /// A line rewritten is the line drawn anew: the same words in all nine texts at the
+    /// same place, in the entities it had; a line the game's font drew is left to redraw.
+    #[test]
+    fn a_sharp_line_rewritten_is_the_line_drawn_anew() {
+        use bevy::ecs::system::RunSystemOnce;
+        let sharp = |shift: Option<f32>| {
+            let vector = shift.map(|shift| VectorFace { font: Handle::default(), em: 36.0, weight: 400, base: 28.0, caps: true, shift });
+            Face { font: plain_font(36.0, 14.0), image: None, vector }
+        };
+        let line = |f: &Face, s: &str| f.font.lines(s, None).into_iter().next().unwrap();
+        // Each text under the line and where the line stands.
+        let seen = |world: &mut World, parent: Entity| {
+            let root = world.get::<Children>(parent).unwrap()[0];
+            let texts: Vec<String> = world.get::<Children>(root).unwrap().iter().map(|e| world.get::<Text>(e).unwrap().0.clone()).collect();
+            (root, world.get::<Node>(root).unwrap().left, texts)
+        };
+        let f = sharp(Some(3.0));
+        let mut world = World::new();
+        let draw = |world: &mut World, f: &Face, s: &str, x: f32| {
+            let parent = world.spawn_empty().id();
+            let (f, l) = (f.clone(), line(f, s));
+            world.commands().entity(parent).with_children(|p| set_line(p, &f, &l, x, 40.0, amber(255.0)));
+            world.flush();
+            parent
+        };
+        let (shown, fresh) = (draw(&mut world, &f, "24/310 rounds", 500.0), draw(&mut world, &f, "9/310 rounds", 514.0));
+        let before = seen(&mut world, shown);
+        let (g, l) = (f.clone(), line(&f, "9/310 rounds"));
+        assert!(world.run_system_once(move |mut r: Rewrite| r.line(shown, 0, &g, &l, 514.0)).unwrap());
+        let (after, anew) = (seen(&mut world, shown), seen(&mut world, fresh));
+        assert_eq!(after.0, before.0, "the same entities");
+        assert_eq!((after.1, &after.2), (anew.1, &anew.2));
+        assert_eq!(after.2, vec!["9/310 ROUNDS".to_string(); 9]);
+        // No second line there, and the game's letters: not rewritten.
+        let (g, l) = (f.clone(), line(&f, "8"));
+        assert!(!world.run_system_once(move |mut r: Rewrite| r.line(shown, 1, &g, &l, 0.0)).unwrap());
+        let (g, l) = (sharp(None), line(&f, "8"));
+        assert!(!world.run_system_once(move |mut r: Rewrite| r.line(shown, 0, &g, &l, 0.0)).unwrap());
     }
 
     #[test]
