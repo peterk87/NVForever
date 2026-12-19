@@ -973,38 +973,86 @@ pub struct TextGlow(pub Vec2);
 #[derive(Component, Clone, Copy)]
 pub struct GlowInk(pub f32);
 
+/// `NVF_GLOW_DIRTY=0` scans every [`Halo`] each frame as before, to compare.
+fn glow_dirty_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_GLOW_DIRTY").map_or(true, |v| v.trim() != "0"))
+}
+
+fn sync_halo(ring: f32, ink: f32, c: &mut Mut<TextColor>, s: &mut Mut<bevy::ui::widget::TextShadow>) {
+    let dark = Color::BLACK.with_alpha(ring * ink);
+    if c.0 != dark {
+        c.0 = dark;
+    }
+    if s.color.alpha() != dark.alpha() {
+        s.color.set_alpha(dark.alpha());
+    }
+}
+
 /// Each vector line whose words' alpha changed: its glow's copies and shadows, and the words'
 /// drop shadow, at that alpha (module notes of [`GLOW_RINGS`]); a copy a screen recoloured
 /// with its words (a recolouring of every text under a node) black again. After the screens'
 /// own systems.
 #[allow(clippy::type_complexity)]
 pub fn glow_follows_ink(
-    mut lines: Query<(&mut GlowInk, &Children)>,
+    mut lines: ParamSet<(
+        Query<(&mut GlowInk, &Children)>,
+        Query<(&GlowInk, &Children), Changed<GlowInk>>,
+    )>,
     words: Query<(&TextColor, &ChildOf), (Changed<TextColor>, Without<Halo>)>,
-    mut halos: Query<(&Halo, &mut TextColor, &mut bevy::ui::widget::TextShadow, &ChildOf)>,
+    mut halos: ParamSet<(
+        Query<(&Halo, &mut TextColor, &mut bevy::ui::widget::TextShadow, &ChildOf)>,
+        Query<
+            (&Halo, &mut TextColor, &mut bevy::ui::widget::TextShadow, &ChildOf),
+            Or<(
+                Changed<TextColor>,
+                Changed<bevy::ui::widget::TextShadow>,
+                Changed<Halo>,
+                Changed<ChildOf>,
+            )>,
+        >,
+    )>,
     mut shadows: Query<&mut bevy::ui::widget::TextShadow, Without<Halo>>,
 ) {
-    for (color, parent) in &words {
-        let Ok((mut glow, children)) = lines.get_mut(parent.parent()) else { continue };
-        let ink = color.0.alpha();
-        if (ink - glow.0).abs() < 1e-3 {
-            continue;
-        }
-        glow.0 = ink;
-        for child in children.iter() {
-            if let Ok(mut s) = shadows.get_mut(child) {
-                s.color.set_alpha(DROP_ALPHA * ink);
+    {
+        let mut all_lines = lines.p0();
+        for (color, parent) in &words {
+            let Ok((mut glow, children)) = all_lines.get_mut(parent.parent()) else { continue };
+            let ink = color.0.alpha();
+            if (ink - glow.0).abs() < 1e-3 {
+                continue;
+            }
+            glow.0 = ink;
+            for child in children.iter() {
+                if let Ok(mut s) = shadows.get_mut(child) {
+                    s.color.set_alpha(DROP_ALPHA * ink);
+                }
             }
         }
     }
-    for (ring, mut c, mut s, parent) in &mut halos {
-        let Ok((glow, _)) = lines.get(parent.parent()) else { continue };
-        let dark = Color::BLACK.with_alpha(ring.0 * glow.0);
-        if c.0 != dark {
-            c.0 = dark;
+    if !glow_dirty_on() {
+        let all_lines = lines.p0();
+        for (ring, mut c, mut s, parent) in &mut halos.p0() {
+            let Ok((glow, _)) = all_lines.get(parent.parent()) else { continue };
+            sync_halo(ring.0, glow.0, &mut c, &mut s);
         }
-        if s.color.alpha() != dark.alpha() {
-            s.color.set_alpha(dark.alpha());
+        return;
+    }
+    // Any halo recoloured, reparented or newly spawned: keep it black at its line's alpha.
+    {
+        let all_lines = lines.p0();
+        for (ring, mut c, mut s, parent) in &mut halos.p1() {
+            let Ok((glow, _)) = all_lines.get(parent.parent()) else { continue };
+            sync_halo(ring.0, glow.0, &mut c, &mut s);
+        }
+    }
+    // Any line whose `GlowInk` changed (above or externally): bring its halos into step.
+    let mut all_halos = halos.p0();
+    for (glow, children) in &lines.p1() {
+        for child in children.iter() {
+            if let Ok((ring, mut c, mut s, _)) = all_halos.get_mut(child) {
+                sync_halo(ring.0, glow.0, &mut c, &mut s);
+            }
         }
     }
 }
