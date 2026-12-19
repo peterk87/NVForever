@@ -118,6 +118,7 @@ struct Memory {
     held_nodes_now: HashSet<Entity>,
     /// Which of the watched references are looked at each frame.
     watch: WatchedDrawn,
+    player_publications: [Publication; 2],
 }
 
 /// The watched references worth a look in a frame. A load order's scripts may watch
@@ -309,6 +310,58 @@ fn property_table(data: &GameData, model: &str) -> HashMap<String, Props> {
         }
     }
     out
+}
+
+/// Each of the two player rigs republishes a long, usually unchanged list of
+/// names. A node's suffix depends only on that name and the names before it.
+/// Compare the input prefix, never a script's mutable copy of the tree.
+#[derive(Default)]
+struct Publication {
+    slots: Vec<NodeMemo>,
+}
+
+struct NodeMemo {
+    base: String,
+    repeats: u32,
+    quaternion: [u32; 4],
+    degrees: [f32; 3],
+}
+
+fn script_degrees(rotation: Quat) -> [f32; 3] {
+    let (z, y, x) = rotation.inverse().to_euler(EulerRot::ZYX);
+    [x.to_degrees(), y.to_degrees(), z.to_degrees()]
+}
+
+impl Publication {
+    /// Called in script order, starting at zero. Counts is empty at the start
+    /// of a walk and is populated only when the name sequence changes.
+    fn node(&mut self, i: usize, base: &str, q: Quat, counts: &mut HashMap<String, u32>) -> (u32, [f32; 3]) {
+        let quaternion = q.to_array().map(f32::to_bits);
+        if let Some(slot) = self.slots.get_mut(i).filter(|slot| slot.base == base) {
+            if slot.quaternion != quaternion {
+                slot.degrees = script_degrees(q);
+                slot.quaternion = quaternion;
+            }
+            return (slot.repeats, slot.degrees);
+        }
+        self.slots.truncate(i);
+        if counts.is_empty() {
+            for prev in &self.slots {
+                counts.insert(prev.base.to_ascii_lowercase(), prev.repeats + 1);
+            }
+        }
+        let count = counts.entry(base.to_ascii_lowercase()).or_default();
+        let repeats = *count;
+        *count += 1;
+        let degrees = script_degrees(q);
+        self.slots.push(NodeMemo { base: base.to_owned(), repeats, quaternion, degrees });
+        (repeats, degrees)
+    }
+}
+
+fn reuse_player_publication() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_MIRROR_CACHE").is_ok_and(|s| s.trim() == "0"))
 }
 
 /// Zero-allocation ASCII case-insensitive `&str` key for deduplicating sibling/node names
@@ -1264,6 +1317,7 @@ fn mirror_game_impl(
         held_nodes,
         held_nodes_now,
         watch,
+        player_publications,
     } = mem;
     game.scene.use_separate_player_models();
     let edits = game.scene.take_targeted_edits();
@@ -1813,26 +1867,32 @@ fn mirror_game_impl(
                     }
                 }
             }
+            let reuse = r == FormId::PLAYER_REF && reuse_player_publication();
             let identified = game.scene.rebuild_tree_for(r, view, |tree| {
-                let mut seen: HashMap<CiStr<'_>, u32> = HashMap::with_capacity(walked.len());
+                let mut publication = reuse.then(|| &mut player_publications[usize::from(view == ModelView::FirstPerson)]);
+                let mut seen: HashMap<CiStr<'_>, u32> = HashMap::with_capacity(if reuse { 0 } else { walked.len() });
+                let mut counts = HashMap::new();
                 let mut len = 0;
                 for (k, &(e, parent)) in walked.iter().enumerate() {
                     let Ok((name, t, _, hidden, renamed, attached)) = nodes.get(e) else { continue };
                     let base = name_of_ref(e, name, renamed, &rig);
                     let t = root_told.filter(|_| k == 0 && rig.root == Some(e)).unwrap_or(*t);
                     // A name seen before gets ":0", ":1" … [observed: "Object", "Object:0"].
-                    let n = seen.entry(CiStr(base)).or_insert(0);
+                    let (n, rotation) = if let Some(memo) = publication.as_deref_mut() {
+                        memo.node(len, base, t.rotation, &mut counts)
+                    } else {
+                        let n = seen.entry(CiStr(base)).or_insert(0);
+                        *n += 1;
+                        (*n - 1, script_degrees(t.rotation))
+                    };
                     let mut old = tree.get_mut(len);
                     let mut shown = old.as_mut().map(|node| std::mem::take(&mut node.name)).unwrap_or_default();
                     shown.clear();
                     shown.push_str(base);
-                    if *n > 0 {
+                    if n > 0 {
                         use std::fmt::Write as _;
-                        let _ = write!(shown, ":{}", *n - 1);
+                        let _ = write!(shown, ":{}", n - 1);
                     }
-                    *n += 1;
-                    // Told in the scripts' angles: the drawn rotation's inverse (`apply_value`).
-                    let (z, y, x) = t.rotation.inverse().to_euler(EulerRot::ZYX);
                     let material = if let Some(attached) = attached {
                         attachment_materials.get(&e).copied().or(attached.material)
                     } else if view == ModelView::FirstPerson {
@@ -1877,7 +1937,7 @@ fn mirror_game_impl(
                         name: shown,
                         parent,
                         translation: t.translation.to_array(),
-                        rotation: [x.to_degrees(), y.to_degrees(), z.to_degrees()],
+                        rotation,
                         scale: t.scale.x,
                         flags: attached.map_or(0, |n| n.source.flags & !1) | u32::from(hidden),
                         material,
@@ -1891,6 +1951,9 @@ fn mirror_game_impl(
                     len += 1;
                 }
                 tree.truncate(len);
+                if let Some(memo) = publication {
+                    memo.slots.truncate(len);
+                }
                 // A model drawn without its nodes' names, or without node entities (a cell model's,
                 // TestTraps' pitching machine, #3128), is told from its file instead, as
                 // a flat-drawn item is, so scripts and FireWeapon find its nodes by name.
@@ -2702,5 +2765,41 @@ mod tests {
                 assert_eq!(index.root_of(0x4200_0000 + i, ModelView::Reference), None);
             }
         }).unwrap();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn replayed_player_names_follow_the_entire_prefix_and_current_rotations() {
+    let mut memo = Publication::default();
+    let rotations = [
+        Quat::IDENTITY,
+        Quat::from_euler(EulerRot::ZYX, 0.5, std::f32::consts::FRAC_PI_2, 0.9),
+        Quat::from_xyzw(-0.0, 0.0, -0.0, 1.0),
+        Quat::from_rotation_x(1.34),
+    ];
+    let frames: &[&[&str]] = &[
+        &["Root", "Hand", "hand", "Hand", "Root"],
+        &["Root", "Hand", "hand", "Hand", "Root"],
+        &["Root", "Hand", "other", "Hand", "Root", "HAND"],
+        &["Root", "Hand"],
+        &["Root", "Hand", "OTHER", "hand", "ROOT", "hand"],
+        &["root", "", "HAND", "", "ä", "Ä", "Ä"],
+        &[],
+        &["", "", "Hand", "hand", "hand"],
+    ];
+    for (pass, frame) in frames.iter().chain(frames.iter().rev()).enumerate() {
+        let mut seen = HashMap::new();
+        let mut counts = HashMap::new();
+        for (i, name) in frame.iter().enumerate() {
+            let q = rotations[(pass / 2 + i) % rotations.len()];
+            let next = seen.entry(CiStr(name)).or_insert(0);
+            let (n, rot) = memo.node(i, name, q, &mut counts);
+            assert_eq!(n, *next);
+            *next += 1;
+            let (z, y, x) = q.inverse().to_euler(EulerRot::ZYX);
+            assert_eq!(rot.map(f32::to_bits), [x.to_degrees(), y.to_degrees(), z.to_degrees()].map(f32::to_bits));
+        }
+        memo.slots.truncate(frame.len());
     }
 }
