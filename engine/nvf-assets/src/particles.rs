@@ -703,14 +703,12 @@ impl Mover {
 
 /// The nearest node at or above block `anchor` that a sequence of the file moves (the
 /// first sequence with a keyed transform track for it).
-fn mover_of(file: &NifFile, dec: &Decoded, by_block: &HashMap<usize, &SceneObject>, anchor: i32, place: &dyn Fn(i32) -> Affine3A) -> Option<Mover> {
-    let mut seqs = fnv_nif::anim::sequences(file, dec);
-    seqs.sort_by_key(|q| (sequence_rank(&q.name.as_deref().unwrap_or_default().to_ascii_lowercase()), q.block));
+fn mover_of(seqs: &[fnv_nif::anim::Sequence], by_block: &HashMap<usize, &SceneObject>, anchor: i32, place: &dyn Fn(i32) -> Affine3A) -> Option<Mover> {
     let mut at = usize::try_from(anchor).ok().and_then(|b| by_block.get(&b)).copied();
     let mut depth = 0;
     while let Some(o) = at.filter(|o| o.parent.is_some()) {
         if let Some(name) = o.name.as_deref() {
-            for seq in &seqs {
+            for seq in seqs {
                 let track = seq.tracks.iter().find_map(|tr| match &tr.data {
                     TrackData::Transform(t) if tr.node_name.as_deref() == Some(name) && (t.translation.is_animated() || t.rotation.is_animated() || t.euler.is_some() || t.scale.is_animated()) => Some(t),
                     _ => None,
@@ -1308,6 +1306,9 @@ impl ModelCtx<'_> {
         let schema = self.data.schema.clone();
         let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
         let dec = Decoded::new(&file, &bytes, &schema);
+        // Every emitter searches the same ranked tracks in mover_of. Decode and
+        // sort once, and only for files with a particle system that reaches it.
+        let mut movers = None;
         let objects = scene_objects(&file, &dec);
         let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
         // A node's place in the file, the root's own transform left out.
@@ -1725,7 +1726,12 @@ impl ModelCtx<'_> {
                     def.loops = se.loops;
                 }
             }
-            def.mover = mover_of(&file, &dec, &by_block, anchor, &place);
+            let seqs = movers.get_or_insert_with(|| {
+                let mut seqs = fnv_nif::anim::sequences(&file, &dec);
+                seqs.sort_by_key(|q| (sequence_rank(&q.name.as_deref().unwrap_or_default().to_ascii_lowercase()), q.block));
+                seqs
+            });
+            def.mover = mover_of(seqs, &by_block, anchor, &place);
             // A particle fades out towards the surface behind it over a quarter of its
             // largest width, as an effect shape does over a quarter of its largest side
             // (the template quad is one unit across, so the particle's own size is used):
