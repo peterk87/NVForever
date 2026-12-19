@@ -713,17 +713,6 @@ fn start(
         let Some(root) = global(rig.nodes[0]) else { continue };
         let scale = root.affine().matrix3.x_axis.length();
         let stored = ragdolls.rest.get(&rig.reference).filter(|s| s.len() == c.bones.len());
-        // A corpse that came in with its cell, shown in its death pose, waits while cells
-        // are drawn and while others settle, until the player is nearer ([`starts_later`]).
-        if let (Some(busy), true, Some(p)) = (later, c.laid_out, player.as_deref()) {
-            let settles = stored.is_none() || ragdolls.settle_from_stored.contains(&rig.reference);
-            let at = space::to_game(root.translation());
-            let away = (at[0] - p.feet[0]).hypot(at[1] - p.feet[1]);
-            if settles && starts_later(away, busy, awake) && !pushes.iter().any(|p| p.form_id == rig.reference) {
-                ragdolls.late += 1;
-                continue;
-            }
-        }
         // NVFIM patch: an actor already dead when drawn (killed before a load, or before
         // its cell was last shown) gets its death pose at its end (`deaths.rs`, `Dying` at
         // `END`), sampled by `locomotion::drive` only on the next frame. Built now, its
@@ -760,6 +749,18 @@ fn start(
                 let at = space::to_game(at);
                 (at[0] - p.feet[0]).hypot(at[1] - p.feet[1]) > CORPSE_REST_DISTANCE
             });
+        // A corpse that came in with its cell, shown in its death pose, waits while cells
+        // are drawn and while others settle, until the player is nearer ([`starts_later`]).
+        // One that starts at rest costs the physics nothing and does not wait.
+        if let (Some(busy), true, false, Some(p)) = (later, c.laid_out, far_rest, player.as_deref()) {
+            let settles = stored.is_none() || ragdolls.settle_from_stored.contains(&rig.reference);
+            let at = space::to_game(root.translation());
+            let away = (at[0] - p.feet[0]).hypot(at[1] - p.feet[1]);
+            if settles && starts_later(away, busy, awake) && !pushes.iter().any(|p| p.form_id == rig.reference) {
+                ragdolls.late += 1;
+                continue;
+            }
+        }
         let lift = if stored.is_some() || far_rest { 0.0 } else { phys.drawn_sink_of(rig.reference) };
         let nodes = nodes.map(|n| n.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect::<Vec<_>>());
         let Some(nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
@@ -904,10 +905,10 @@ const LATE_LONGEST: f32 = 2.0;
 /// came in, waits to be built: while a crossing draws its cells (`busy`) or enough others
 /// settle (`awake`). [engine choice] A crossing into a battlefield's cell woke eight at
 /// once in the frames that also draw the cell: `player::step` then took the largest
-/// share of any system for 22 frames. One far
-/// enough to start at rest ([`CORPSE_REST_DISTANCE`]) does not settle and does not wait.
+/// share of any system for 22 frames. One that starts
+/// at rest (far away and lying flat, `far_rest` in [`start`]) is not asked about.
 fn starts_later(away: f32, busy: bool, awake: usize) -> bool {
-    (LATE_NEAR..=CORPSE_REST_DISTANCE).contains(&away) && (busy || awake >= LATE_AWAKE)
+    away >= LATE_NEAR && (busy || awake >= LATE_AWAKE)
 }
 
 /// The time since a cell was last being drawn, and how long that has gone on.
@@ -1799,7 +1800,7 @@ mod tests {
         assert!(starts_later(5000.0, true, 0) && starts_later(5000.0, false, LATE_AWAKE));
         assert!(!starts_later(5000.0, false, LATE_AWAKE - 1), "a quiet moment");
         assert!(!starts_later(LATE_NEAR - 1.0, true, 9), "near the player");
-        assert!(!starts_later(CORPSE_REST_DISTANCE + 1.0, true, 9), "it starts at rest");
+        assert!(starts_later(CORPSE_REST_DISTANCE + 1.0, true, 0), "far, but not lying flat");
         // The frames after the last cell count too; a long run of crossings does not.
         let mut c = Crossing::default();
         assert!(!c.busy());
