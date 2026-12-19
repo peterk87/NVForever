@@ -265,11 +265,17 @@ pub fn check_visibility_ranges(
     }
 
     // Keep every original camera and shadow-origin bit, including inactive cameras.
-    let mut views = vec![];
-    for (view, view_transform) in view_query.iter().take(32) {
-        let view_index = views.len() as u8;
-        visible_entity_ranges.views.insert(view, view_index);
-        views.push(view_transform.translation_vec3a());
+    // Distance ranges depend only on the eye, not orientation. Keep a
+    // distinct bit even for an inactive camera sharing another view's eye.
+    let mut views: Vec<(bevy_math::Vec3A, u32)> = Vec::new();
+    for (i, (view, transform)) in view_query.iter().take(32).enumerate() {
+        visible_entity_ranges.views.insert(view, i as u8);
+        let eye = transform.translation_vec3a();
+        if let Some((_, bits)) = views.iter_mut().find(|(p, _)| *p == eye) {
+            *bits |= 1 << i;
+        } else {
+            views.push((eye, 1 << i));
+        }
     }
     if views.is_empty() {
         return;
@@ -294,12 +300,14 @@ pub fn check_visibility_ranges(
                     .transform_point3a(model_aabb.center),
                 _ => entity_transform.translation_vec3a(),
             };
-            let mut visibility = 0;
-            for (view_index, &view_position) in views.iter().enumerate() {
-                if visibility_range.is_visible_at_all((view_position - model_position).length()) {
-                    visibility |= 1 << view_index;
-                }
-            }
+            let test = |&(p, mask): &(bevy_math::Vec3A, u32)| {
+                if visibility_range.is_visible_at_all((p - model_position).length()) { mask } else { 0 }
+            };
+            let visibility = match views.as_slice() {
+                [a] => test(a),
+                [a,b] => test(a) | test(b),
+                _ => views.iter().fold(0, |mask, v| mask | test(v)),
+            };
             if visibility != 0 {
                 if let Some(slot) = dense.get(entity.index_u32() as usize) {
                     let generation = u64::from(entity.generation().to_bits());
@@ -320,6 +328,32 @@ mod nvf_range_tests {
     use super::*;
     use bevy_app::TaskPoolPlugin;
     use bevy_ecs::system::{IntoSystem, System};
+
+    #[test]
+    fn each_coincident_eye_keeps_its_own_bit_when_one_moves() {
+        let mut app = App::new();
+        app.add_plugins(TaskPoolPlugin::default());
+        let w = app.world_mut();
+        w.init_resource::<VisibleEntityRanges>();
+        let a = w.spawn((Camera::default(), GlobalTransform::IDENTITY)).id();
+        let b = w.spawn((Camera { is_active: false, ..Default::default() }, GlobalTransform::IDENTITY)).id();
+        let c = w.spawn((ShadowLodOrigin, GlobalTransform::IDENTITY)).id();
+        let edge = w.spawn((VisibilityRange::abrupt(1., 2.), GlobalTransform::from_xyz(1., 0., 0.))).id();
+        let mut system = IntoSystem::into_system(check_visibility_ranges);
+        system.initialize(w);
+        system.run((), w).unwrap();
+        let r = w.resource::<VisibleEntityRanges>();
+        assert_eq!((r.view_mask(a) | r.view_mask(b) | r.view_mask(c)).count_ones(), 3);
+        for v in [a, b, c] {
+            assert!(r.entity_is_in_range_of_view(edge, v));
+        }
+        *w.get_mut::<GlobalTransform>(b).unwrap() = GlobalTransform::from_xyz(3., 0., 0.);
+        system.run((), w).unwrap();
+        let r = w.resource::<VisibleEntityRanges>();
+        assert!(r.entity_is_in_range_of_view(edge, a));
+        assert!(!r.entity_is_in_range_of_view(edge, b));
+        assert!(r.entity_is_in_range_of_view(edge, c));
+    }
 
     #[test]
     fn range_masks_cover_live_generations_and_high_indices() {
