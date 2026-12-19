@@ -3657,12 +3657,22 @@ impl Ai {
             game.npc_door_left(actor, FormId(left));
         }
         let Some(door) = ahead else { return true };
+        // [hypothesis, #2716] An already-open in-place door is no barrier, even with
+        // a cached script refusal (navmesh.md; observer check 206).
+        // [hypothesis, #8298] And it is not activated: an actor activates a door to open
+        // it, and this one stands open. Its OnActivate block does not run and the
+        // extender hears nothing. Mothership Zeta's force-field doors
+        // (DLC05MZDoorSmFieldSCRIPT, Zeta.esm SCPT 0x006B22) have a block that closes an
+        // open door and opens a closed one: run for each actor walking through the open
+        // field, it shut the holding cell the quest had just opened (doors.md §5.4).
+        let in_place = game.world.placed.get(FormId(door)).is_some_and(|r| r.teleport.is_none());
+        if in_place && game.world.get(FormId(door)).is_ok_and(|s| s.open) {
+            return true;
+        }
         a.asked_door = Some((door, a.package));
         let answer = game.npc_door(actor, FormId(door));
-        // [hypothesis, #2716] An already-open in-place door is no barrier, even with
-        // a cached or fresh script refusal (navmesh.md; observer check 206). [design]
-        // Ask first to preserve crossing events and use live state after the script.
-        let in_place = game.world.placed.get(FormId(door)).is_some_and(|r| r.teleport.is_none());
+        // [design] The block may have opened the door itself (SetOpenState): live state
+        // after the script decides.
         let open_in_place = in_place && game.world.get(FormId(door)).is_ok_and(|s| s.open);
         // [design, #2716] SetOpenState can close a door without changing its lock
         // (`Game::set_ref_open`). A path planned while open grants no permission to

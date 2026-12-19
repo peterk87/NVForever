@@ -1431,10 +1431,46 @@ fn open_locked_in_place_door_allows_arrival_despite_script_refusal() {
         assert_eq!(s.ai.agents[&actor].activity, Activity::There);
         assert_eq!(s.ai.agents[&actor].walker.space, B);
         assert!(dist(s.feet(R_TRAVEL), [5250.0, 5250.0, 50.0]) < 5.0);
-        assert!(s.game.refused_doors(actor).contains(&M1), "the refusal remains cached");
-        assert_eq!(s.game.world.global(FormId(0x807)).unwrap(), 1.0, "the refusal block ran once");
+        // [hypothesis, #8298] A door standing open is not activated by the actor walking
+        // through it: the block ran only for the cached case's own call above.
+        assert_eq!(s.game.refused_doors(actor).contains(&M1), cached, "a cached refusal remains; the open door is not asked");
+        assert_eq!(s.game.world.global(FormId(0x807)).unwrap(), if cached { 1.0 } else { 0.0 }, "the block does not run at the open door");
         assert!(s.game.world.peek(door).unwrap().open);
         assert!(s.game.world.lock_of(door).unwrap().locked);
+    }
+}
+
+/// #8298 (Mothership Zeta's holding cells): a door that opens in place whose OnActivate
+/// block closes it when open and opens it when closed (the shape of the force-field
+/// doors' script there; this source is the test's own). An actor walking through it
+/// while it stands open does not activate it, so it stays open for the next one; an
+/// actor coming to it closed activates it, and the block opens it.
+#[test]
+fn an_open_in_place_door_is_not_activated_by_an_actor_walking_through() {
+    let source = "scn ToggleDoor\nbegin OnActivate\nset TestGlobal to TestGlobal + 1\nif GetOpenState == 1\nSetOpenState 0\nelseif GetOpenState == 3\nSetOpenState 1\nendif\nend\n";
+    for open_at_start in [true, false] {
+        let mut f = fixture_with_locked_scripted_m1(source);
+        f.refs.refs.get_mut(&FormId(M1)).unwrap().lock = None;
+        let mut s = sim(&f, &[R_TRAVEL]);
+        let actor = FormId(R_TRAVEL);
+        let door = FormId(M1);
+        s.nav.set_in_place_doors(vec![fnv_nav::InPlaceDoor {
+            door: M1, space: A, position: [200.0, 200.0, 0.0],
+            rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0,
+            bounds: ([-4.0, -200.0, 0.0], [4.0, 200.0, 200.0]),
+        }], |_| None);
+        s.ai.apply_door_locks(&mut s.game, &mut s.nav);
+        if open_at_start {
+            s.game.set_ref_open(door, true).unwrap();
+        }
+        s.run(40.0);
+        let events = s.events(R_TRAVEL);
+        assert!(events.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "open_at_start={open_at_start}: {events:?}");
+        assert!(!events.iter().any(|e| matches!(e, AiEvent::DoorRefused { .. } | AiEvent::Unreachable { .. })), "open_at_start={open_at_start}: {events:?}");
+        assert_eq!(s.ai.agents[&actor].walker.space, B);
+        assert!(s.game.world.peek(door).unwrap().open, "open_at_start={open_at_start}: the door stands open behind the actor");
+        let runs = s.game.world.global(FormId(0x807)).unwrap();
+        assert_eq!(runs, if open_at_start { 0.0 } else { 1.0 }, "open_at_start={open_at_start}: the block runs only to open a closed door");
     }
 }
 

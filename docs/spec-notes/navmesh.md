@@ -277,8 +277,9 @@ the actor jumps or drops over them (actor-jumps.md §3).
   supplies live state to both triangle refusal and approach stops; `fnv_ai::Ai::path_params`
   includes script-opened and untouched default-open locked doors. [hypothesis, #2716]
   Runtime passage also permits an already-open in-place door despite a cached or fresh
-  activation refusal. [design / `fnv_ai::Ai::ask_door`] The activation attempt still runs
-  for crossing events; live state afterward decides whether a refusal cancels movement.
+  activation refusal. [hypothesis, #8298 / `fnv_ai::Ai::ask_door`] A door standing open
+  is not activated by the actor walking through it (doors.md §5.4); a closed one is, and
+  live state after its script decides whether a refusal cancels movement.
   [design, #2716 / `fnv_ai::Ai::ask_door`] A door closed after planning must pass
   its live lock permission check after activation: current inventory key or its own
   ownership, plus configured path permission overrides. Cell ownership does not

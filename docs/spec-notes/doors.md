@@ -195,7 +195,8 @@ to the player.
   MP through a gate in these runs; whether ours would route him through depends on the
   same variable (open in observer-checks.md item 21).
 - The extender's OnActivate event (first the door, second the actor) is dispatched as the
-  actor is asked, before the block runs, at every door: without a script or block,
+  actor is asked, before the block runs, at every door it is asked at (not one that opens
+  in place and stands open, §5.4): without a script or block,
   destroyed, refusing it, or with a block for the player only (#2123). The event "Runs
   BEFORE the OnActivate block occurs. Runs even if activation will be prevented"
   [documented: GECK wiki NVSE Event Handling, OnActivate row]; HVLevel1To2Door and
@@ -282,6 +283,42 @@ to the player.
   data): `crates/fnv-ai/tests/carry.rs`
   `a_locked_door_whose_script_admits_an_actor_by_name_lets_only_that_actor_through`,
   `door_script_admits_reads_the_guards_of_activate`.
+
+### 5.4 A door standing open is not activated (#8298)
+
+- The case [documented: Zeta.esm (Tale of Two Wastelands' copy) SCPT 0x006B22
+  `DLC05MZDoorSmFieldSCRIPT` on DOOR `DLC05MZDoorSmFieldDown` 0x006D9A and
+  `DLC05MZDoorSmFieldSide` 0x006B21, `fnvtool esm decode`; issue #8298]: the force-field
+  doors of Mothership Zeta open in place and their OnActivate block never calls
+  `Activate`. It reads `GetOpenState` and calls `SetOpenState`: an open field is closed,
+  a closed one opened. In the holding cells (CELL `DLC05HoldingCells` 0x00096F) the
+  player's cell has such a door (`DLC05PlayCellDoorREF` 0x006DEC), an activate child
+  (XAPR) of the release mechanism `DLC05PlayerHoldingCellActivatorREF` 0x003310. The
+  quest script (SCPT 0x00096D; TaleOfTwoWastelands.esm's override of it has the same
+  steps) activates the mechanism once guard
+  `DLC05MZ1AlienGuardRef1` 0x0040A3 is within 50 units of its linked marker and has said
+  its line; the mechanism's default activation sets off the field door, whose block opens
+  it; the two guards, made aggressive by the same script step, come in.
+- What went wrong [observed: NVForever run of 2026-12-18 on that data, log lines `door
+  0x0F006DEC opening`, `npc doors: DLC05SomahREF at door 0x0F006DEC
+  (DLC05MZDoorSmFieldDown): Refused`, `door 0x0F006DEC closing`]: §5.2 ran the block for
+  every actor that came up to the door, open or not. The first actor through the open
+  field closed it behind the quest's back: one guard was inside, the other was refused
+  and stood at the field, and the cell stayed shut (`GetOpenState` 3): the quest opens
+  it only that once.
+- The rule [hypothesis: an actor activates a door on its way in order to open it, so one
+  that stands open is walked through without an activation; no capture of the original
+  shows an activation event at an open door or the lack of one]: a door that opens in
+  place and stands open (the reference's open flag, set as soon as it starts to open) is
+  not asked. Its OnActivate block does not run for the actor, the extender's OnActivate
+  event is not dispatched, and no answer is kept. A closed one is asked as in §5.2; a
+  block that opens it itself with `SetOpenState` lets the actor through (the state is read
+  again after the block; navmesh.md "Open in-place doors"). Load doors are asked as before.
+- Open: whether the original fires the extender's OnActivate event for an actor walking
+  through an open door.
+- Code: `fnv_ai` `ask_door` (`crates/fnv-ai/src/carry.rs`). Test (synthetic data, the
+  test's own script): `crates/fnv-ai/tests/carry.rs`
+  `an_open_in_place_door_is_not_activated_by_an_actor_walking_through`.
 
 ## 6. A scripted load door and a player a script disabled (#2617)
 
