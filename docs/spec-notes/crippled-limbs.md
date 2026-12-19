@@ -265,7 +265,9 @@ them.
 
 - **Sleep** (built, `fnv_game::needs`): outside Hardcore, the first hour slept heals
   every crippled limb of the player [observed: HelpHealingLimbs; hypothesis: the first
-  hour]. In Hardcore sleep does not heal limbs. The owner's notes say an owned bed
+  hour]. It takes away the damage of every limb, the hurt but not crippled ones too
+  [hypothesis: the help names only crippled limbs; observer check
+  9002-sleep-mends-hurt-limbs]. In Hardcore sleep does not heal limbs. The owner's notes say an owned bed
   heals in Hardcore, but the game's help text says only Doctor's Bags and doctors do.
   NVForever follows the help text. Listed for the owner.
 - **A doctor** (already there, from the data): the doctors' limb service casts

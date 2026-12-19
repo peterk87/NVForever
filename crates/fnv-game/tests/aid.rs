@@ -8,6 +8,9 @@ use crate::common;
 #[path = "aid/threshold_reeval.rs"]
 mod threshold_reeval;
 
+#[path = "aid/healing_probe.rs"]
+mod healing_probe;
+
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::functions::{actor_value, actor_value_parts, actor_value_temporary, add_actor_value_damage, set_actor_value_current, Ctx};
@@ -81,6 +84,7 @@ const LOW_HP_NPC: u32 = 0x89B;
 const HIGH_HP_NPC: u32 = 0x89C;
 const STIM_ETYP11: u32 = 0x87A;
 const FOOD_ETYP_NONE: u32 = 0x87B;
+const DIRTY_WATER: u32 = 0x87C;
 
 const P: FormId = FormId::PLAYER_REF;
 const STRENGTH: u16 = 5;
@@ -263,6 +267,8 @@ fn plugin_bytes() -> Vec<u8> {
         ),
         // Non-chem food/drink (`ETYP -1`, FoodItem flag) HoT negative control.
         alch_etyp(FOOD_ETYP_NONE, "FoodEtypNone", -1, 2, 0, 0.0, vec![effect(RESTORE_HEALTH, 5, 6, 16)]),
+        // A drink as the masters' Dirty Water's shape: Health a second and rads (#9002's probe).
+        alch(DIRTY_WATER, "TestDirtyWater", 2, 0, 0.0, vec![effect(RESTORE_HEALTH, 1, 5, 16), effect(DAMAGE_RADS, 5, 0, 54)]),
     ]
     .concat();
     let spels = [

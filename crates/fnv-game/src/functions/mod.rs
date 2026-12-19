@@ -977,6 +977,17 @@ pub fn actor_health(g: &mut Game, actor: FormId) -> Result<f64, String> {
     actor::actor_value(g, actor, crate::combat::HEALTH)
 }
 
+/// An actor's Health as its bars show it: the value now and its whole, base + permanent
+/// modifiers + temporary modifiers, the most healing can give back (aid-items.md §3:
+/// restoration stops at the permanent value). The whole is not
+/// [`Game::max_health`]'s formula alone: a SetActorValue on Health puts its own base in
+/// the formula's place, and an ability's modifier (Life Giver's) raises it (#9002).
+pub fn health_and_whole(g: &mut Game, actor: FormId) -> Result<(f64, f64), String> {
+    let health = actor_health(g, actor)?;
+    let [base, modifier, _] = actor::actor_value_parts(g, actor, crate::combat::HEALTH)?;
+    Ok((health, base + modifier + actor::temporary(g, actor, crate::combat::HEALTH)))
+}
+
 /// The base form of a reference (moved or created ones included; the player's base for
 /// the player). A weapon's base form is its own base: a perk entry's Weapon tab runs its
 /// conditions (IsWeaponSkillType, IsInList) on the weapon itself, not on a reference

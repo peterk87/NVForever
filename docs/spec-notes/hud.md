@@ -255,8 +255,11 @@ original at 1920 x 1080 (`Target healthbar`, 1.125 pixels to the unit) `[observe
 
 ## 5. Where the numbers come from
 
-- **Health**: the player's current Health over its full value (`fnv_game`:
-  `actor_health`, `max_health`).
+- **Health**: the player's current Health over its whole, base + permanent modifiers +
+  temporary modifiers, as the Pip-Boy's HP reads it and where healing stops
+  (`fnv_game::functions::health_and_whole`) [design: before #9002 the whole was the
+  Health formula alone (`max_health`), which a SetActorValue's base or an ability's
+  Health modifier left behind, so the bar could stay short of full after healing].
 - **Action points**: the Action Points actor value, what is left of base and permanent
   modifier after damage. Nothing in NVForever spends action points yet (no V.A.T.S.,
   no sprinting), so the bar stays full unless a script changes the value.

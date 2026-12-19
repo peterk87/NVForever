@@ -689,8 +689,11 @@ fn gather(
             // An aid item's temporary modifier (Buffout's Health, Jet's Action Points) raises
             // the maximum with the value [hypothesis: the bar stays a share of the whole].
             let temporary = |g: &fnv_game::Game, code| fnv_game::functions::actor_value_temporary(g, FormId::PLAYER_REF, code);
-            let max = rt.game.max_health(FormId::PLAYER_REF) + temporary(&rt.game, fnv_game::actor_values::HEALTH);
-            let health = fnv_game::functions::actor_health(&mut rt.game, FormId::PLAYER_REF).unwrap_or(max);
+            // The whole is base + modifiers + temporary, as the Pip-Boy's HP and the most
+            // healing gives back: not the Health formula alone, which a SetActorValue's base
+            // or an ability's modifier leaves behind (#9002).
+            let fallback = rt.game.max_health(FormId::PLAYER_REF) + temporary(&rt.game, fnv_game::actor_values::HEALTH);
+            let (health, max) = fnv_game::functions::health_and_whole(&mut rt.game, FormId::PLAYER_REF).unwrap_or((fallback, fallback));
             let health_share = if max > 0.0 { (health / max) as f32 } else { 0.0 };
             // Log tick changes even under the console [design: smoke hud-bars-partial].
             let n = lit(health_share, PIPS);
