@@ -39,7 +39,9 @@
 //! programs' use counts): when the process uses over 85 % of the GPU budget, or the machine
 //! has under 10 % of its RAM free, the sweep keeps [`PRESSED`] (unused entries go after
 //! 30 s, at most 128 per cache, the longest unused first) until the GPU use is under 75 % and
-//! over 20 % of the RAM is free. Each change is logged. Each check's figures stay on
+//! over 20 % of the RAM is free. What the process uses is the allocator's blocks, which are
+//! never given back, so past 85 % what is in them counts instead ([`pressure_share`]), and
+//! unused textures may fill only the room left in them ([`idle_room`]). Each change is logged. Each check's figures stay on
 //! [`MemoryBudget`] (`vram_use_mb`, `ram_share`) for the performance overlay's VRAM and
 //! RAM rows (`perf_overlay`, issue #1868), which do not read them again.
 //!
@@ -234,6 +236,64 @@ fn door_stop(used: u64, budget: u64, filled: Option<u64>) -> bool {
     share(used) > DOOR_STOP.1 || filled.is_none_or(|f| share((f + OUTSIDE_BLOCKS_MB).min(used)) > DOOR_STOP.0)
 }
 
+/// With the blocks held over [`GPU_PRESSURE`]`.0`, the shares of the GPU budget really filled
+/// under which the caches let go and over which they are pressed after all ([`pressure_share`]).
+const FILLED_PRESSURE: (f64, f64) = (0.70, 0.80);
+/// The share really filled that unused textures may fill the blocks up to ([`idle_room`]).
+const FILLED_TARGET: f64 = 0.72;
+/// MB of unused textures over their room that go at one check [design: about 25 textures; 285
+/// at once took 39 ms, see [`DOOR_EASE`]].
+const IDLE_STEP_MB: u64 = 64;
+
+/// `NVF_PRESS_FILLED=0` judges the caches by the blocks held alone as before, to compare.
+fn press_filled_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::dev_aids::perf_switch("NVF_PRESS_FILLED"))
+}
+
+/// `NVF_PRESS_LOG=1` (measuring aid): every check's figures in the log.
+fn press_log_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PRESS_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The share of the GPU budget [`pressed`] is asked about: of `used` MB held of `budget`,
+/// `filled` are allocated. The allocator never gives a block back (#898), so once the blocks
+/// pass 85 % the share held stays there, whatever the caches drop [observed: four play
+/// sessions of 2026-12-18/19, pressed after 4 to 20 minutes and to the end, 9.4 GB held for
+/// 2.6 to 7 GB filled, 1.5 to 4 times the frames over 25 ms]. So past it what is filled
+/// counts, while the blocks have room for what comes in; near the budget's end (over
+/// [`DOOR_STOP`]`.1` held) twice the room, and over [`TELL_SHARE`] the share held again.
+fn pressure_share(used: u64, budget: u64, filled: Option<u64>) -> f64 {
+    let share = |mb: u64| mb as f64 / budget.max(1) as f64;
+    let held = share(used);
+    let Some(filled) = filled.filter(|_| held > GPU_PRESSURE.0 && held <= TELL_SHARE) else { return held };
+    let room = if held > DOOR_STOP.1 { 2 * DOOR_FREE_MB } else { DOOR_FREE_MB };
+    match share(filled + OUTSIDE_BLOCKS_MB) {
+        f if filled + room >= used || f > FILLED_PRESSURE.1 => held,
+        f if f < FILLED_PRESSURE.0 => f,
+        // Between the two: as it was.
+        _ => (GPU_PRESSURE.0 + GPU_PRESSURE.1) / 2.0,
+    }
+}
+
+/// The MB filled the caches are eased towards: [`FILLED_TARGET`], and short of the room
+/// [`pressure_share`] asks for, whichever is less.
+fn fill_target(used: u64, budget: u64) -> u64 {
+    let room = if used as f64 / budget.max(1) as f64 > DOOR_STOP.1 { 2 * DOOR_FREE_MB } else { DOOR_FREE_MB };
+    ((budget as f64 * FILLED_TARGET) as u64).saturating_sub(OUTSIDE_BLOCKS_MB).min(used.saturating_sub(room + 256))
+}
+
+/// With the caches let go by what is filled, the MB unused textures may hold (they hold
+/// `idle` now): up to [`fill_target`], so
+/// the sweep lets the longest unused go, [`IDLE_STEP_MB`] at a time, and the caches are not
+/// pressed again for what only they hold. `None`: the blocks held are under the press share.
+fn idle_room(used: u64, budget: u64, filled: Option<u64>, idle: u64) -> Option<u64> {
+    let held = used as f64 / budget.max(1) as f64;
+    let filled = filled.filter(|_| held > GPU_PRESSURE.0)?;
+    Some(fill_target(used, budget).saturating_sub(filled.saturating_sub(idle)).max(idle.saturating_sub(IDLE_STEP_MB)))
+}
+
 /// A step that gives GPU memory back (module notes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shed {
@@ -424,6 +484,10 @@ pub struct MemoryBudget {
     pub travel: TravelWatch,
     /// MB allocated in the allocator's blocks at the last look ([`watch_use`]).
     filled_mb: Option<u64>,
+    /// MB of those blocks at the same look.
+    blocks_mb: Option<u64>,
+    /// The blocks held are over the press share, and what is filled decides ([`pressure_share`]).
+    by_fill: bool,
     /// The worldspace and cell the player was last outdoors in ([`Self::leaving`]).
     outdoors: Option<(u32, (i32, i32))>,
     /// The entries kept now of what a door left ([`DOOR_KEEP`], [`DOOR_EASE`]).
@@ -431,10 +495,18 @@ pub struct MemoryBudget {
 }
 
 impl MemoryBudget {
+    /// MB of what this process holds that is filled: what is allocated in the blocks, and all
+    /// it holds outside them, which has no room in it. `None`: not looked yet.
+    fn filled_now(&self) -> Option<u64> {
+        let used = self.vram_use_mb.map_or(0, |u| u.0);
+        self.filled_mb.map(|f| f + self.blocks_mb.map_or(0, |b| used.saturating_sub(b)))
+    }
+
     /// True when the machine has generous RAM/VRAM (`BIG_LIMITS` active) and neither
-    /// memory budget is currently under pressure.
+    /// memory budget is currently under pressure. Not while the caches are let go only by what
+    /// is filled ([`pressure_share`]): what is read ahead is in no unused texture's room.
     pub fn wide_cache_ready(&self) -> bool {
-        !self.pressed && self.base.max > nvf_assets::release::KEEP_UNUSED_MAX
+        !self.pressed && !self.by_fill && self.base.max > nvf_assets::release::KEEP_UNUSED_MAX
     }
 
     /// A travel from cell `at` of worldspace `world` (`None` from indoors): remembered for
@@ -466,7 +538,7 @@ impl MemoryBudget {
     /// outdoors, nothing past the stop shares.
     fn ease_door(&mut self, indoors: bool) {
         let Some(max) = self.door else { return };
-        let stop = self.vram_use_mb.is_none_or(|(used, budget)| door_stop(used, budget, self.filled_mb));
+        let stop = self.vram_use_mb.is_none_or(|(used, budget)| door_stop(used, budget, self.filled_now()));
         self.door = if stop {
             None
         } else if indoors || self.travel.watching() {
@@ -711,7 +783,7 @@ pub fn at_travel(budget: Option<&mut MemoryBudget>, trim: Option<&mut nvf_assets
     };
     let tight = plan.tight();
     if tight && near && door_keep_on() {
-        if let Some(filled) = budget.filled_mb.filter(|&f| door_room(plan.used_mb, plan.budget_mb, f)) {
+        if let Some(filled) = budget.filled_now().filter(|&f| door_room(plan.used_mb, plan.budget_mb, f)) {
             budget.travel.start(plan.used_mb, true);
             budget.door = Some(DOOR_KEEP.max);
             if let Some(l) = limits {
@@ -1153,6 +1225,28 @@ fn gpu_for_pressure(gpu: Option<(u64, u64)>, use_gpu_pressure: bool) -> Option<(
     gpu.filter(|_| use_gpu_pressure)
 }
 
+/// Use the same totals as the full report, without cloning names under the
+/// allocator lock. Leave the original path for other backends and comparison.
+fn block_usage(d: &wgpu::Device) -> Option<(u64, u64)> {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *FAST.get_or_init(|| crate::dev_aids::perf_switch("NVF_PRESS_FAST")) {
+        // SAFETY: the guard keeps the hal device alive. Read-only, on the existing worker.
+        let totals = unsafe { d.as_hal::<wgpu::hal::api::Vulkan>() }.map(|hal| hal.nvf_block_totals());
+        if let Some(s) = totals {
+            if press_log_on() {
+                info!(
+                    "memory blocks MiB: all {} {}/{}, local {} {}/{}, mapped local {}/{}, empty local {} {}, sparse local {} {}/{}",
+                    s.blocks, s.filled / MB, s.held / MB, s.local_blocks, s.local_filled / MB, s.local_held / MB,
+                    s.mapped_local_filled / MB, s.mapped_local_held / MB, s.empty_local, s.empty_local_bytes / MB,
+                    s.sparse_local, s.sparse_local_filled / MB, s.sparse_local_held / MB
+                );
+            }
+            return Some((s.filled / MB, s.held / MB));
+        }
+    }
+    d.generate_allocator_report().map(|r| (r.total_allocated_bytes / MB, r.total_reserved_bytes / MB))
+}
+
 /// Every 2 s (every [`TRAVEL_CHECK_SECS`] while a travel's load is watched, and at once on
 /// the frame after a travel): this process's use of the GPU budget (both read again: other
 /// programs change the budget) and the machine's free RAM; press the caches near either.
@@ -1164,14 +1258,15 @@ fn watch_use(
     mut limits: ResMut<KeepLimits>,
     (mut corner, mut commands, loading): (Option<ResMut<nvf_play::corner_messages::CornerMessages>>, Commands, Option<Res<nvf_play::loading::Loading>>),
     (streamer, mut trim): (Option<Res<crate::world::Streamer>>, Option<ResMut<nvf_assets::release::TravelTrim>>),
+    (ledger, mut bound, mut ease): (Option<Res<nvf_assets::release::GpuLedger>>, Option<ResMut<nvf_assets::release::TextureByteBound>>, Option<ResMut<nvf_assets::release::EaseUnused>>),
     mut last: Local<f64>,
-    mut look: Local<Option<bevy::tasks::Task<Option<u64>>>>,
+    mut look: Local<Option<bevy::tasks::Task<Option<(u64, u64)>>>>,
 ) {
     let now = real.elapsed_secs_f64();
-    // What the blocks hold, summed on a worker: the report copies every allocation's name.
+    // Keep both paths on the worker. The full report copies every allocation name.
     if let Some(filled) = look.as_mut().and_then(bevy::tasks::futures::check_ready) {
         *look = None;
-        budget.filled_mb = filled;
+        (budget.filled_mb, budget.blocks_mb) = filled.unzip();
     }
     if *last == 0.0 {
         // Its own phase among the cache sweeps (`nvf_assets::release::sweep_tick`).
@@ -1191,9 +1286,9 @@ fn watch_use(
     }).and_then(|v| v.used_mb.map(|used| (capped(Some(v.budget_mb), budget.aid_vram).unwrap_or(v.budget_mb), used)));
     let ram = read_ram();
     budget.vram_use_mb = gpu.map(|(b, used)| (used, b));
-    if look.is_none() && door_keep_on() && gpu.is_some() {
+    if look.is_none() && (door_keep_on() || press_filled_on()) && gpu.is_some() {
         if let Some(d) = device.as_deref().map(|d| d.wgpu_device().clone()) {
-            *look = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { d.generate_allocator_report().map(|r| r.total_allocated_bytes / MB) }));
+            *look = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { block_usage(&d) }));
         }
     }
     // A door's place is kept only while there is room: past the stop shares the load that
@@ -1226,7 +1321,36 @@ fn watch_use(
     }
     if let Some((b, used)) = gpu_for_pressure(gpu, USE_GPU_PRESSURE) {
         let share = used as f64 / b.max(1) as f64;
-        shares.push((share, GPU_PRESSURE));
+        let filled = budget.filled_now().filter(|_| press_filled_on());
+        shares.push((pressure_share(used, b, filled), GPU_PRESSURE));
+        budget.by_fill = share > GPU_PRESSURE.0;
+        // A model kept holds its textures, which are then in use to the texture sweep: on a
+        // replay 1,537 models were kept with 7 MB of textures unused.
+        // They go only for what the unused textures do not cover. The place a door left is
+        // wanted again: its own limits and stop shares hold it ([`MemoryBudget::ease_door`]).
+        let idle = ledger.as_deref().map_or(0, |l| l.textures_idle / MB);
+        let by_fill = filled.filter(|_| budget.by_fill && budget.door.is_none());
+        let easing = by_fill.is_some_and(|f| f > fill_target(used, b) + idle);
+        if let Some(ease) = ease.as_mut() {
+            ease.set_if_neq(nvf_assets::release::EaseUnused { models: easing, textures: by_fill.map(|_| IDLE_STEP_MB * MB) });
+        }
+        if let Some(bound) = bound.as_mut() {
+            let whole = texture_bound_for(budget.vram_mb);
+            let now = match (whole.0, idle_room(used, b, by_fill, idle)) {
+                (Some(w), Some(mb)) => nvf_assets::release::TextureByteBound(Some(w.min(mb * MB))),
+                _ => whole,
+            };
+            bound.set_if_neq(now);
+            if press_log_on() {
+                info!(
+                    "memory budget look: held {used} of {b} MB, filled {:?} of {:?} MB of blocks, unused textures {idle} MB, their bound {:?} MB, pressed {}, models let go {easing}",
+                    budget.filled_mb,
+                    budget.blocks_mb,
+                    now.0.map(|n| n / MB),
+                    budget.pressed
+                );
+            }
+        }
         if share > TELL_SHARE && !budget.told {
             budget.told = true;
             warn!("memory budget: the GPU memory is almost full (this process holds {used} of {b} MB); the player is told once");
@@ -1267,7 +1391,7 @@ fn watch_use(
     if same {
         return;
     }
-    let gpu_text = gpu.map_or("?".to_string(), |(b, used)| format!("{used} of {b} MB"));
+    let gpu_text = gpu.map_or("?".to_string(), |(b, used)| format!("{used} of {b} MB, {} MB of it filled", budget.filled_mb.map_or("?".to_string(), |f| f.to_string())));
     let ram_text = ram.map_or("?".to_string(), |r| format!("{:.0} % in use", ram_share(r, budget.aid_ram) * 100.0));
     info!(
         "memory budget: {} (GPU: this process uses {gpu_text}; RAM: {ram_text}); caches keep unused {:.0} s, at most {} per cache",
@@ -1534,6 +1658,67 @@ mod tests {
         room.travel.most_growth_mb = Some(10_000);
         at_travel(Some(&mut room), Some(&mut trim), None, false);
         assert!(trim.busy() && room.pressed);
+    }
+
+    /// Blocks held past the press share, as after ten minutes of play: what is filled decides,
+    /// while they have room; nearer the budget's end it takes more room, and then none helps.
+    #[test]
+    fn empty_blocks_do_not_keep_the_caches_pressed() {
+        let now = |was: bool, used: u64, filled: Option<u64>| pressed(was, &[(pressure_share(used, 11_087, filled), GPU_PRESSURE)]);
+        assert!(!now(true, 9472, Some(6836)), "the session of 2026-12-19: let go");
+        assert!(now(true, 9472, None) && now(false, 9472, None), "not looked yet: as before");
+        assert!(now(true, 9472, Some(7400)) && !now(false, 9472, Some(7400)), "between: stays as it was");
+        assert!(now(false, 9472, Some(8000)), "no room in the blocks");
+        assert!(now(false, 10_300, Some(8600)), "filled over the share");
+        assert!(now(true, 10_300, Some(7300)) && !now(true, 10_300, Some(7100)), "over 92 % held");
+        assert!(now(false, 10_300, Some(7300)), "over 92 % held: twice the room");
+        assert!(now(true, 10_600, Some(3000)), "almost full");
+        assert_eq!(pressure_share(8000, 11_087, Some(2000)), 8000.0 / 11_087.0, "under the press share: what is held");
+    }
+
+    /// The unused models start to go before the caches are pressed, on any card: 9450 of
+    /// 11087 MB held, nearer the end, and on 8 and 6 GB.
+    #[test]
+    fn models_ease_before_the_caches_are_pressed() {
+        for (used, b) in [(9450, 11_087), (10_300, 11_087), (7040, 8192), (5300, 6144)] {
+            let t = fill_target(used, b);
+            for f in [t, t + 200] {
+                assert!(pressure_share(used, b, Some(f)) < GPU_PRESSURE.0, "{f} of {used} of {b}");
+            }
+        }
+    }
+
+    /// What is held outside the blocks counts as filled, at a door too.
+    #[test]
+    fn memory_outside_the_blocks_has_no_room_in_it() {
+        let b = |blocks_mb| MemoryBudget { vram_use_mb: Some((9472, 11_087)), filled_mb: Some(6400), blocks_mb, ..default() };
+        assert_eq!(b(Some(9472)).filled_now(), Some(6400));
+        assert_eq!(b(Some(6700)).filled_now(), Some(9172));
+        assert_eq!(b(None).filled_now(), Some(6400));
+        assert!(door_room(9472, 11_087, 6400) && !door_room(9472, 11_087, 9172));
+    }
+
+    /// Wider read-ahead stays off while only what is filled lets the caches go.
+    #[test]
+    fn caches_let_go_by_what_is_filled_read_no_further_ahead() {
+        let b = |by_fill| MemoryBudget { base: BIG_LIMITS, by_fill, ..default() };
+        assert!(b(false).wide_cache_ready() && !b(true).wide_cache_ready());
+    }
+
+    /// The room for unused textures ends short of the fill that presses the caches.
+    #[test]
+    fn unused_textures_fill_only_the_room_left() {
+        assert_eq!(idle_room(8000, 11_087, Some(7000), 500), None, "under the press share: the whole bound");
+        assert_eq!(idle_room(9472, 11_087, None, 0), None);
+        assert_eq!(idle_room(9472, 11_087, Some(6000), 0), Some(1470));
+        assert_eq!(idle_room(9472, 11_087, Some(7000), 1000), Some(1470), "what they hold now is not counted twice");
+        assert_eq!(idle_room(9472, 11_087, Some(8200), 40), Some(0), "full: none");
+        assert_eq!(idle_room(9472, 11_087, Some(8200), 1000), Some(936), "a step at a time");
+        assert_eq!(idle_room(9472, 11_087, Some(7500), 1000), Some(970), "and no further than needed");
+        for used in [9430, 9472, 10_000, 10_300] {
+            let filled = 5000 + idle_room(used, 11_087, Some(5000), 0).unwrap();
+            assert!(!pressed(false, &[(pressure_share(used, 11_087, Some(filled)), GPU_PRESSURE)]), "{used} held, {filled} filled");
+        }
     }
 
     /// A door with room in the blocks already held keeps the place left, pressed or not; a
