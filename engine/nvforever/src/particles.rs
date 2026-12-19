@@ -1107,17 +1107,26 @@ fn emit(
                     None => (d.on_time(age, age + dt), d.rate_at(age + dt * 0.5), age, None),
                 },
             };
+            if on <= 0.0 || (d.max_emitters > 0 && live.served >= d.max_emitters) {
+                continue;
+            }
+            live.served += 1;
+            *owed += rate * on;
+            // Births past the free slots are dropped (as the loop below would skip them);
+            // capping here keeps a broken file's huge or infinite rate from looping
+            // without end.
+            let free = d.max.saturating_sub(live.particles.len()) as f32;
+            *owed = if owed.is_finite() { owed.min(free + owed.fract()) } else { 0.0 };
+            // What follows only places births: most frames of a slow emitter have none.
+            if *owed < 1.0 {
+                continue;
+            }
             // The emitter's node as a sequence of its file moves it (a dust devil on its
             // path, particles.md §6.8): on the drawn model's sequence time when one drives
             // the system, else on the emitter's own (`t`, the same clock as the births).
             // Box emitters also take their object's place from the drawn rig below; the
             // mover adds the mesh emitters and the bombs under the moved node.
             let node = node * d.moved(t);
-            if on <= 0.0 || (d.max_emitters > 0 && live.served >= d.max_emitters) {
-                continue;
-            }
-            live.served += 1;
-            *owed += rate * on;
             // From its emitter object's node as the drawn model's sequence moves it.
             let moved = d.emitter.object.as_deref().filter(|_| d.emitter.mesh.is_none()).and_then(|name| {
                 rig.and_then(|r| r.node(name)).or_else(|| drive.as_ref().and_then(|dr| idle_rigs.get(dr.rig).ok()).and_then(|r| r.nodes.get(name).copied()))
@@ -1133,11 +1142,6 @@ fn emit(
                 Some(s) => d.emitter.values_in(t, s),
                 None => d.emitter.values(age),
             };
-            // Births past the free slots are dropped (as the loop below would skip them);
-            // capping here keeps a broken file's huge or infinite rate from looping
-            // without end.
-            let free = d.max.saturating_sub(live.particles.len()) as f32;
-            *owed = if owed.is_finite() { owed.min(free + owed.fract()) } else { 0.0 };
             while *owed >= 1.0 {
                 *owed -= 1.0;
                 if live.particles.len() >= d.max {
