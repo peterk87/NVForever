@@ -3727,10 +3727,91 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     exit
 }
 
-/// Gate `UiSystems::Layout`, `UiSystems::Stack`, and `UiSystems::PostLayout` on
-/// actual UI component/resource changes so Taffy layout, rounding, clipping, and stack
-/// walks are skipped on steady frames with unchanged UI trees.
+/// Gate `UiSystems::Prepare`, `UiSystems::Layout`, `UiSystems::Stack`, and
+/// `UiSystems::PostLayout` on actual UI component/resource changes so camera propagation,
+/// Taffy layout, rounding, clipping, and stack walks are skipped on steady frames with
+/// unchanged UI trees.
 struct SkipCleanUiLayoutPlugin;
+
+/// `NVF_UI_CAMERA_GATE=0` lets `UiSystems::Prepare` (`propagate_ui_target_cameras`) run
+/// every frame as before, to compare.
+fn ui_camera_gate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_UI_CAMERA_GATE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// True when `UiSystems::Prepare` (`propagate_ui_target_cameras`) has work to do: a UI
+/// root lacks its propagated camera or target info, a child node still carries a root's
+/// `Propagate` component, `UiScale` or any `UiTargetCamera` changed or was removed, the
+/// default UI camera changed, or any camera's scaling factor or physical viewport size
+/// changed. Skips the unconditional per-root `try_insert(Propagate(..))` on steady frames.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn ui_target_cameras_dirty(
+    mut warm: Local<u8>,
+    mut last_default: Local<Option<Option<Entity>>>,
+    mut last_cameras: Local<Vec<(Entity, Option<u32>, Option<UVec2>)>>,
+    mut cur_cameras: Local<Vec<(Entity, Option<u32>, Option<UVec2>)>>,
+    default_ui_camera: bevy::ui::DefaultUiCamera,
+    ui_scale: Res<bevy::ui::UiScale>,
+    cameras: Query<(Entity, &Camera)>,
+    missing_propagate: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Without<ChildOf>,
+            Or<(
+                Without<bevy::app::Propagate<bevy::ui::ComputedUiTargetCamera>>,
+                Without<bevy::app::Propagate<bevy::ui::ComputedUiRenderTargetInfo>>,
+            )>,
+        ),
+    >,
+    child_propagate: Query<
+        (),
+        (
+            With<ChildOf>,
+            Or<(
+                With<bevy::app::Propagate<bevy::ui::ComputedUiTargetCamera>>,
+                With<bevy::app::Propagate<bevy::ui::ComputedUiRenderTargetInfo>>,
+            )>,
+        ),
+    >,
+    changed_target_cam: Query<(), Changed<bevy::ui::UiTargetCamera>>,
+    mut removed_target_cam: RemovedComponents<bevy::ui::UiTargetCamera>,
+) -> bool {
+    let target_cam_removed = !removed_target_cam.is_empty();
+    removed_target_cam.clear();
+
+    let default_cam = default_ui_camera.get();
+    let default_changed = *last_default != Some(default_cam);
+    *last_default = Some(default_cam);
+
+    cur_cameras.clear();
+    cur_cameras.extend(cameras.iter().map(|(e, c)| {
+        (
+            e,
+            c.target_scaling_factor().map(f32::to_bits),
+            c.physical_viewport_size(),
+        )
+    }));
+    cur_cameras.sort_unstable_by_key(|&(e, _, _)| e);
+    let cameras_changed = *cur_cameras != *last_cameras;
+    if cameras_changed {
+        std::mem::swap(&mut *last_cameras, &mut *cur_cameras);
+    }
+
+    if *warm < 2 {
+        *warm += 1;
+        return true;
+    }
+
+    target_cam_removed
+        || default_changed
+        || cameras_changed
+        || ui_scale.is_changed()
+        || !missing_propagate.is_empty()
+        || !child_propagate.is_empty()
+        || !changed_target_cam.is_empty()
+}
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct UiLayoutRemovals<'w, 's> {
@@ -4113,6 +4194,12 @@ impl Plugin for SkipCleanUiLayoutPlugin {
                 log_ui_layout_dirty
                     .after(bevy::ui::UiSystems::Content)
                     .before(bevy::ui::UiSystems::Layout),
+            );
+        }
+        if ui_camera_gate_enabled() {
+            app.configure_sets(
+                PostUpdate,
+                bevy::ui::UiSystems::Prepare.run_if(ui_target_cameras_dirty),
             );
         }
         app.configure_sets(
@@ -5358,6 +5445,183 @@ End)"#, Default::default()).unwrap();
         assert!(s.slab_allocator_settings.max_slab_size <= 64 * 1024 * 1024);
         assert_eq!(s.slab_allocator_settings.max_slab_size, 64 * 1024 * 1024);
         assert!(s.slab_allocator_settings.large_threshold <= s.slab_allocator_settings.max_slab_size);
+    }
+
+    #[test]
+    fn ui_camera_gate_skips_steady_frames_and_wakes_on_camera_or_root_changes() {
+        use bevy::prelude::*;
+        use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+        use bevy::ui::{
+            update::propagate_ui_target_cameras, ComputedUiRenderTargetInfo,
+            ComputedUiTargetCamera, IsDefaultUiCamera, Node, UiScale, UiSystems, UiTargetCamera,
+        };
+
+        #[derive(Resource, Default)]
+        struct PrepareRuns(u32);
+
+        fn count_prepare(mut runs: ResMut<PrepareRuns>) {
+            runs.0 += 1;
+        }
+
+        let mut app = App::new();
+        app.init_resource::<UiScale>()
+            .init_resource::<PrepareRuns>()
+            .add_plugins((
+                HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+                HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+            ))
+            .configure_sets(
+                PostUpdate,
+                (
+                    UiSystems::Prepare.run_if(super::ui_target_cameras_dirty),
+                    UiSystems::Propagate,
+                )
+                    .chain(),
+            )
+            .configure_sets(
+                PostUpdate,
+                (
+                    PropagateSet::<ComputedUiTargetCamera>::default().in_set(UiSystems::Propagate),
+                    PropagateSet::<ComputedUiRenderTargetInfo>::default()
+                        .in_set(UiSystems::Propagate),
+                ),
+            )
+            .add_systems(
+                PostUpdate,
+                (propagate_ui_target_cameras, count_prepare).in_set(UiSystems::Prepare),
+            );
+
+        let cam_a = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                IsDefaultUiCamera,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(1920, 1080),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+        let cam_b = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(1280, 720),
+                            scale_factor: 2.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+        let root = app.world_mut().spawn(Node::default()).id();
+
+        // Two warm-up frames always run Prepare.
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 2);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(root).unwrap().get(),
+            Some(cam_a)
+        );
+        assert_eq!(
+            app.world().get::<ComputedUiRenderTargetInfo>(root).unwrap().physical_size(),
+            UVec2::new(1920, 1080)
+        );
+
+        // Steady frames skip Prepare.
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 2);
+
+        // Adding a child under an existing root propagates without running Prepare.
+        let child = app.world_mut().spawn((Node::default(), ChildOf(root))).id();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 2);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(child).unwrap().get(),
+            Some(cam_a)
+        );
+
+        // Resizing the camera wakes Prepare and updates target info.
+        app.world_mut()
+            .get_mut::<Camera>(cam_a)
+            .unwrap()
+            .computed
+            .target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(2560, 1440),
+            scale_factor: 1.5,
+        });
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 3);
+        assert_eq!(
+            app.world().get::<ComputedUiRenderTargetInfo>(child).unwrap().physical_size(),
+            UVec2::new(2560, 1440)
+        );
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 3);
+
+        // Switching UiTargetCamera and removing it both wake Prepare.
+        app.world_mut().entity_mut(root).insert(UiTargetCamera(cam_b));
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 4);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(child).unwrap().get(),
+            Some(cam_b)
+        );
+        app.world_mut().entity_mut(root).remove::<UiTargetCamera>();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 5);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(child).unwrap().get(),
+            Some(cam_a)
+        );
+
+        // Changing UiScale wakes Prepare.
+        app.world_mut().resource_mut::<UiScale>().0 = 1.25;
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 6);
+        assert_eq!(
+            app.world().get::<ComputedUiRenderTargetInfo>(root).unwrap().scale_factor(),
+            1.5 * 1.25
+        );
+
+        // Spawning a new root wakes Prepare, and reparenting it clears its root Propagate.
+        let second = app.world_mut().spawn((Node::default(), UiTargetCamera(cam_b))).id();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 7);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(second).unwrap().get(),
+            Some(cam_b)
+        );
+        app.world_mut().entity_mut(second).insert(ChildOf(root));
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 8);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(second).unwrap().get(),
+            Some(cam_a)
+        );
+
+        // Moving IsDefaultUiCamera wakes Prepare and reroutes default roots.
+        app.world_mut().entity_mut(cam_a).remove::<IsDefaultUiCamera>();
+        app.world_mut().entity_mut(cam_b).insert(IsDefaultUiCamera);
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 9);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(root).unwrap().get(),
+            Some(cam_b)
+        );
     }
 }
 
