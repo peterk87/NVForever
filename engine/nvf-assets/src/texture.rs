@@ -1524,20 +1524,13 @@ impl TextureCache {
     /// the worker list's copies of a handle as the cache's own ([`Self::worker_copies`]).
     pub fn release(&mut self, idle: &mut crate::release::Unused<(String, TextureUsage, bool)>, hints: &crate::release::ImageHints, now: f64, keep: crate::release::KeepLimits) -> usize {
         use crate::release::held_beyond;
-        let mut ids = HashMap::new();
-        let handles: Vec<_> = [(false, &self.map), (true, &self.clamped)]
-            .into_iter()
-            .flat_map(|(clamp, map)| map.iter().filter_map(move |((p, usage), h)| h.as_ref().map(|(h, _, _)| ((p.clone(), *usage, clamp), h))))
-            .inspect(|(k, h)| {
-                ids.insert(k.clone(), h.id());
-            })
-            .collect();
         self.ahead.retain(|_, (_, at)| now - *at < AHEAD_KEEP_SECS);
         // A worker may lose the canonical-key race while its distinct handle is
         // still sampled by a material. Keep that handle discoverable only while
         // an external owner holds it; canonical copies retain their usual grace
         // (none at a travel trim: the place left is gone, #5439).
-        let canonical: std::collections::HashSet<_> = ids.values().copied().collect();
+        let mut canonical = std::collections::HashSet::with_capacity(self.map.len() + self.clamped.len());
+        canonical.extend(self.handles().map(Handle::id));
         let worker_keep = if keep == crate::release::TRIM { 0.0 } else { WORKER_KEEP_SECS };
         let copies = {
             let mut workers = self.workers.entries.lock().expect("worker textures");
@@ -1547,10 +1540,28 @@ impl TextureCache {
             });
             worker_copies(&workers)
         };
-        let entries: Vec<_> = handles.into_iter().map(|(k, h)| (k, held_beyond(h, 1 + copies.get(&h.id()).copied().unwrap_or(0)))).collect();
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         self.mesh_normals.retain(|id, _| canonical.contains(id) || copies.contains_key(id));
-        let drop = idle.sweep_timed(now, entries, keep.secs, keep.max, |k| ids.get(k).and_then(|&id| hints.since(id)));
+        // Each (path, usage, clamped) occurs at most once. sweep_timed forgets
+        // absent keys, so omitting a live key clears its old idle time just as
+        // reporting it in use would. Only idle entries need an owned path.
+        let entries = [(false, &self.map), (true, &self.clamped)].into_iter().flat_map(|(clamp, map)| {
+            let copies = &copies;
+            map.iter().filter_map(move |((p, usage), entry)| {
+                let (h, ..) = entry.as_ref()?;
+                (!held_beyond(h, 1 + copies.get(&h.id()).copied().unwrap_or(0))).then(|| ((p.clone(), *usage, clamp), false))
+            })
+        });
+        // A first-idle note is rare. Resolve that one key on demand instead
+        // of cloning every path into another table on every sweep.
+        let drop = idle.sweep_timed(now, entries, keep.secs, keep.max, |(p, usage, clamp)| {
+            if hints.is_empty() {
+                return None;
+            }
+            let map = if *clamp { &self.clamped } else { &self.map };
+            let (h, ..) = map.get(&(p.clone(), *usage))?.as_ref()?;
+            hints.since(h.id())
+        });
         for ((p, usage, clamp), _) in &drop {
             (if *clamp { &mut self.clamped } else { &mut self.map }).remove(&(p.clone(), *usage));
         }
@@ -3809,6 +3820,33 @@ pub(crate) mod bc5_tests {
         let only_two = TextureCache::default();
         let _ = worker_texture("unsigned.dds", TextureUsage::NormalTwoChannel, &owned.data, &empty, &only_two.workers, &provider, true).unwrap();
         assert!(only_two.has_or_ahead("textures\\unsigned.dds"), "a two-channel load counts as loaded");
+    }
+
+    #[test]
+    fn a_live_texture_forgets_its_old_idle_time_and_a_clamped_one_uses_its_own_hint() {
+        use crate::release::{ImageHints, KeepLimits, Unused};
+        let owned = OwnedData::new();
+        let mut cache = TextureCache::default();
+        let mut images = Assets::default();
+        let plain = cache.get("old.dds", false, &owned.data, &mut images, None).unwrap();
+        let clamped = cache.get_clamped("old.dds", false, &owned.data, &mut images, None).unwrap();
+        let mut idle = Unused::default();
+        let mut hints = ImageHints::default();
+        let keep = KeepLimits { secs: 10.0, max: 2 };
+        drop(plain);
+        assert_eq!(cache.release(&mut idle, &hints, 2.0, keep), 0);
+        assert_eq!(idle.len(), 1);
+        let again = cache.get("old.dds", false, &owned.data, &mut images, None).unwrap();
+        assert_eq!(cache.release(&mut idle, &hints, 8.0, keep), 0);
+        assert!(idle.is_empty());
+        hints.note_image(clamped.id(), 2.0, 12.0);
+        drop(clamped);
+        drop(again);
+        assert_eq!(cache.release(&mut idle, &hints, 12.0, keep), 1);
+        assert_eq!(idle.len(), 1);
+        assert_eq!(cache.release(&mut idle, &hints, 21.9, keep), 0);
+        assert_eq!(cache.release(&mut idle, &hints, 22.0, keep), 1);
+        assert!(cache.is_empty());
     }
 
     #[test]
