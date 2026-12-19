@@ -235,6 +235,24 @@ fn share_actor_distance(distances: Res<DrawDistances>, mut shared: ResMut<nvf_pl
     }
 }
 
+/// NVF_DRAW_AT_SPAWN=0 turns this off: use the already resolved placement and base where the parent is known.
+pub(crate) fn class_at_spawn() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_DRAW_AT_SPAWN").is_ok_and(|s| s.trim() == "0"))
+}
+
+/// Same class as a plain placement directly under a loaded cell. A rig, an
+/// imposter and a dropped reference must still be classified by their parents.
+pub(crate) fn placed_class(sig: &[u8; 4], base: Option<&[u8; 4]>) -> DrawClass {
+    if matches!(sig, b"ACHR" | b"ACRE") {
+        DrawClass::Actor
+    } else if base.is_some_and(|s| ITEM_SIGS.contains(&s)) {
+        DrawClass::Item
+    } else {
+        DrawClass::Object
+    }
+}
+
 /// The class of a mesh: from its ancestors (an actor's rig, a dropped item, the cell it
 /// is in) and the reference's records, kept per reference.
 fn classify(e: Entity, r: u32, parents: &Query<&ChildOf>, marks: &Query<Marks>, world: Option<&WorldData>, known: &mut HashMap<u32, DrawClass>) -> DrawClass {
@@ -277,10 +295,8 @@ fn classify(e: Entity, r: u32, parents: &Query<&ChildOf>, marks: &Query<Marks>, 
         if matches!(&p.sig, b"ACHR" | b"ACRE") {
             return DrawClass::Actor;
         }
-        match p.base.and_then(|b| base_object(w.lo, w.schema, b)) {
-            Some(b) if ITEM_SIGS.contains(&&b.sig) => DrawClass::Item,
-            _ => DrawClass::Object,
-        }
+        let base = p.base.and_then(|b| base_object(w.lo, w.schema, b));
+        placed_class(&p.sig, base.as_ref().map(|b| &b.sig))
     })
 }
 
@@ -481,6 +497,17 @@ mod tests {
         app.world_mut().resource_mut::<DrawDistances>().objects = 0.75;
         app.update();
         assert!(app.world().get::<VisibilityRange>(e).unwrap() == &fade::drawn_within(Some(reach * 0.75), FADE));
+    }
+
+    #[test]
+    fn direct_placement_classes_keep_actor_precedence_and_all_pickups() {
+        for sig in ITEM_SIGS {
+            assert_eq!(placed_class(b"REFR", Some(sig)), DrawClass::Item);
+        }
+        assert_eq!(placed_class(b"REFR", Some(b"STAT")), DrawClass::Object);
+        assert_eq!(placed_class(b"REFR", None), DrawClass::Object);
+        assert_eq!(placed_class(b"ACHR", Some(b"MISC")), DrawClass::Actor);
+        assert_eq!(placed_class(b"ACRE", None), DrawClass::Actor);
     }
 
     fn distances() -> DrawDistances {
