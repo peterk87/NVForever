@@ -130,8 +130,8 @@ pieces with the character-creation menus (chargen.md).
   Continue, Back and Done `UIMenuOK` [documented]; the row moving and the pointer onto a
   button `UIMenuFocus`, Reset and anything refused `UIMenuCancel` [design, as the
   tag-skill menu]; opening `MUSSuccess` (`mus_success`) [owner, 2026-10-24; observed:
-  the record]; `UILevelUpText` plays with the XP meter's LEVEL UP, 5 s before the menu
-  opens (experience.md §6).
+  the record]; `UILevelUpText` plays with the XP meter's LEVEL UP word, 2.15 s before the
+  menu opens (#8579) (experience.md §6).
 
 ## 6. Not built, or guessed
 

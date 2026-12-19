@@ -364,6 +364,13 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **The level-up sound now starts with the LEVEL UP text, not at the filled XP bar
+  (#8579).** [observed: player report R-LYFN7XAV] Your rule of 2026-10-24 ("when the xp bar
+  is filled it should play the ui_leveluptext.wav") was made while LEVEL UP replaced the
+  amount during the meter; since LEVEL UP comes alone at 7.2 s it led the text by 3.2 s.
+  The menu still opens at 9.35 s. Rule otherwise and it goes back to 4.0 s, with "+n XP"
+  on screen ([experience.md](spec-notes/experience.md) §6; observer check
+  8579-level-up-sound-moment).
 - **Who follows you through a load door mid-fight, and how fast (#5580).** [observed: one
   Fiend came in 1.7 s after the player; the rest is design] A fighter that has you
   detected, in Combat, within `fCombatSearchCheckDoorDistance` (1,536) of the door runs to
