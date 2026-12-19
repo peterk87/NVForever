@@ -47,8 +47,8 @@ impl<'a> Game<'a> {
     /// Every line of `topic` for `speaker` talking to `listener`, as greetings, SayTo
     /// and Say choose them ([`Game::select_line`]): unlike the game, every line is
     /// judged, not just those up to the one taken. A topic the player picks from the
-    /// list also passes over follow-up lines while another can be said
-    /// (`select_choice_line`); that rule is not shown here.
+    /// list also passes over its own lines that carry on a chain inside it while another
+    /// can be said (`select_choice_line`); that rule is not shown here.
     pub fn explain_topic(&mut self, speaker: FormId, listener: Option<FormId>, topic: FormId) -> TopicExplained {
         let data = self.data;
         let dv = self.dialogue_view();

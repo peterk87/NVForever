@@ -14,7 +14,13 @@
 //!   line said through Dr. Klein (GetIsID on him), and the item comes in the end script of
 //!   its last line (here: TestOut 15 stands in for the item call).
 //!
-//! What the original does with each step is observer check 8178-think-tank-emitter.
+//! What OldWorldBlues.esm adds to that shape [observed: fnvtool dialogue lines --all,
+//! 2026-12-19]: the scene's opening line is also the follow-up (TCFU) of a line under
+//! another topic. A chosen topic used to pass such a line over while its fallback could
+//! be said, so the scene never played and the emitter was never handed over; now a line
+//! the topic shares is said whatever it follows (dialogue.md §3.4, the other shapes in
+//! chosen_topic_chain.rs). What the original does with each step is
+//! observer check 8178-think-tank-emitter.
 
 use super::*;
 
@@ -32,7 +38,7 @@ const X_EARLY: u32 = 0xC21;
 const X_SCENE: u32 = 0xC22;
 const X_SCENE_LAST: u32 = 0xC23;
 const X_FALLBACK: u32 = 0xC24;
-/// A line elsewhere that names the scene line as its follow-up (the variant of check 1).
+/// A line elsewhere that names the scene line as its follow-up (as the add-on's data has).
 const X_LEAD_IN: u32 = 0xC25;
 /// The hand-over chain: `CHAIN` lines from `Y_FIRST` on.
 const Y_FIRST: u32 = 0xC30;
@@ -158,22 +164,32 @@ fn once_the_scene_was_said_the_closing_choice_says_the_fallback() {
     assert_eq!(g.dialogue_choices()[0].info, FormId(X_FALLBACK));
 }
 
-/// What would turn the path off, rule by rule (observer check 8178-think-tank-emitter,
-/// steps 1 and 3): NVForever's behaviour pinned for each, so a session with the data can
-/// match it against OldWorldBlues.esm.
-///
-/// 1. A scene line that another line names as its follow-up is passed over by the choice
-///    while the fallback can be said (`Game::select_choice_line`, dialogue.md §3.4
-///    [hypothesis, observer check 37]): the scene would never play.
+/// The add-on's own shape: the scene line is the follow-up of a line under another topic.
+/// The closing choice still says it (it comes before the fallback in the topic's shared
+/// lines), the hand-over runs, and afterwards the fallback is said.
 #[test]
-fn a_scene_line_that_is_a_follow_up_elsewhere_loses_the_closing_choice_to_the_fallback() {
+fn a_scene_line_that_is_a_follow_up_elsewhere_is_still_said_by_the_closing_choice() {
     let f = emitter_fixture(true, |_| {});
-    let g = agreed(&f);
+    assert!(f.data.infos[&FormId(X_LEAD_IN)].follow_ups.contains(&FormId(X_SCENE)));
+    let mut g = agreed(&f);
+    assert_eq!(g.dialogue_choices()[0].info, FormId(X_SCENE));
+    assert_eq!(pick(&mut g, T_CLOSE), FormId(X_SCENE));
+    listen(&mut g);
+    assert_eq!(offered(&g), vec![T_GIVE, T_GIVE_B, T_GIVE_C]);
+    pick(&mut g, T_GIVE_B);
+    walk_to_the_end(&mut g);
+    assert_eq!(out(&g), GIVEN);
+    g.end_dialogue();
+    assert_eq!(g.start_dialogue(actor(), Some(FormId(T_HELP))), Ok(FormId(H_HELP)));
+    listen(&mut g);
     assert_eq!(g.dialogue_choices()[0].info, FormId(X_FALLBACK));
 }
 
-/// 3. A scene line with the Goodbye flag ends the talk when it is over, before its
-///    follow-ups (`Game::finish_line`): the hand-over choices never come.
+/// What would turn the path off (observer check 8178-think-tank-emitter, step 3; the
+/// add-on's scene line has no Goodbye flag): NVForever's behaviour pinned.
+///
+/// A scene line with the Goodbye flag ends the talk when it is over, before its
+/// follow-ups (`Game::finish_line`): the hand-over choices never come.
 #[test]
 fn a_goodbye_scene_line_ends_the_talk_before_the_hand_over_choices() {
     let f = emitter_fixture(false, |l| l.flags |= info_flag::GOODBYE);

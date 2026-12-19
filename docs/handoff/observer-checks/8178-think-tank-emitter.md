@@ -49,7 +49,53 @@ line); check them against the data first (no game run needed):
    choices or the closing choices) and talk to Dr. Klein again: is the scene still
    reachable, and from which choice?
 
-Report the answers to 1–3 in the issue; the rule that bites is the engine fix, with the
-real chain run by a headless walkthrough that checks the item count after the scene (the
-existing `old-world-blues*.actions.json` end the talk after Topic031 or give the emitter
-with `add_item`).
+## What the data answered (2026-12-19)
+
+Read with `fnvtool dialogue lines --all`, `dialogue topics --topic`, `esm decode` and
+`script run` over FalloutNV.esm + OldWorldBlues.esm (the FormIDs above are in that load
+order) [observed]:
+
+1. **Yes: 0x010153F9 is a follow-up.** INFO 0x010153DD (topic 0x010153D7, a question
+   about the radar fence) names it as its only follow-up. 0x0101356E is one too (of
+   0x01013570, under its own topic). So `Game::select_choice_line` passed 0x010153F9
+   over on every closing topic and said 0x01013559: the scene never played. This was
+   the break. A headless run and a game run of a build from before the fix picked the
+   closing topic 0x01014328 and got 0x01013559, with no emitter; with the fix (a shared
+   line, and a follow-up of another topic's line, is no longer passed over:
+   dialogue.md §3.4) the same runs get 0x010153F9, the scene, and after the chain's
+   last line one NVDLC03WeapSonicGunRevelation and 150 AmmoSmallEnergyCell
+   (`crates/fnv-game/walkthrough/old-world-blues-emitter-handover.actions.json`, smoke
+   `mq-old-world-blues-emitter-handover` and `owb-think-tank-emitter-handover`).
+2. **Priorities and indices do not come into it.** Every line on the path belongs to
+   NVDLC03DialogueKlein (0x01003256, priority 55), the only QSTI of the closing topics.
+   Ten topics share the scene line: 0x01014323, 0x01014324, 0x01014326, 0x01014327,
+   0x01014328, 0x01014329, 0x010153D7, 0x010153DC, 0x010153DF, 0x010153E0. Their pairs
+   put 0x0101356E, then 0x010153F9, then 0x01013559 (0x01014328: indices 1, 2, 3, and
+   0x0101432F at 6; 0x01014324 lists 0x01013559 first, so it never opens the scene).
+3. **No flag or condition is in the way.** 0x010153F9 is Say Once and not Goodbye; no
+   line from it to 0x0101540B has the Goodbye flag. Each line's only condition is
+   GetIsID NVDLC03DoctorKleinLVL (0x0100D628) on the subject, with fixed speakers Dr. O,
+   Klein, Borous, 8 and Dala. The scene is 0x010153F9 → 0x01012D13 → 0x01012D14 →
+   0x010153FA → 0x010153FB → 0x010153FC (choices 0x010153E8, 0x010153E6, 0x010153E7),
+   then 0x010153FD … 0x0101540B. The last line offers four topics; two of them
+   (0x010153E3, 0x010153E4) share 0x010153F2, whose chain ends in 0x010153F8 (Sonic
+   Emitter Upgrade 10).
+- **The technologies question.** Topic 0x01013544 stores the chain 0x01013555 …
+  0x01014330 first and 0x01013559 last. Its first line is the follow-up of another
+  topic's line, so the question is answered with the
+  chain, whose last line offers three topics that lead on to the closing topics; after
+  the scene a closing topic says 0x01013559, which offers the way to the Sink's chip
+  (the walkthrough `old-world-blues-sink.actions.json` now goes that way).
+- **Leaving early.** From agreeing to help to the first closing choice every line ends
+  on choices or a follow-up, and a player cannot leave a list of choices, so the scene
+  cannot be skipped by leaving. A game already past the first talk with no emitter
+  (made before the fix) does not get the scene back: later greetings do not lead to a
+  closing topic. What is left there is the emitter in X-8's dig spot container
+  NVDLC03X8CaveMoundSonicGun (0x0100AD02) [documented: #8178].
+- **Sound data found later.** The Sink jukebox's script only swaps an emitter the
+  player holds for another model (SCPT 0x0100D36B [documented: #8178]); its line for a
+  player with none (INFO 0x01014AA9) has no result script. No sound data pick-up gives
+  an emitter, in the data as in the report.
+
+Step 4 (the original, a person at the keyboard) is still open: it would confirm that the
+original says 0x010153F9 on the closing choice (observer check 37).

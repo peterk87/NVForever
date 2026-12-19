@@ -767,15 +767,25 @@ The numbers above stay put so links to them hold; each item here gives its own p
     follow-up line first and another line after it, e.g. the Think Tank's "Topic001"
     (`NVDLC03DialogueKleinNVDLC03DoctorOLVLTopic001`): 0x01013555 (the five-line
     technologies chain that Topic000's line 0x0101432E leads into) and 0x01013559
-    ("FINE. SO... YES."), whose choice Topic002 is the only way to the Sink's chip.
-    Ours now passes over follow-up lines of a topic the player chooses while another line
-    of it can be said (greetings and SayTo not: [dialogue §3.4](../spec-notes/dialogue.md))
-    [hypothesis]. To check: in the first
-    Think Tank talk, after agreeing to help, pick the technologies question and see which
-    line answers, and whether "a place to stay" is offered next. The others: Doc
+    (Klein's agreement), whose choice Topic002 is the only way to the Sink's chip.
+    Ours passes over the topic's own lines that carry on a chain inside it (a line of
+    the same topic names them as its follow-up) while another line can be said; a line
+    the topic shares, and a follow-up of another topic's line, is said like any other
+    ([dialogue §3.4](../spec-notes/dialogue.md)) [design, #8178]. From 2026-10-30 to
+    2026-12-19 it passed over every follow-up line, which kept the Think Tank from ever
+    opening its Sonic Emitter scene (the scene line 0x010153F9 is shared by the closing
+    topics and is the follow-up of a line elsewhere). To check: in the first Think Tank
+    talk, after agreeing to help, pick the technologies question and see which line
+    answers (ours: the technologies chain 0x01013555, then three choices); pick choices
+    until one that ends the talk and see whether Dr. O
+    interrupts and the emitter is handed over
+    ([8178-think-tank-emitter](observer-checks/8178-think-tank-emitter.md)); afterwards
+    whether the topic about lodging there is offered. The others: Doc
     Mitchell's VCG01DocMitchellTopic076 (never chosen), Mr. House's MrHouseTopic154,
-    VMS46 Diane's VRRCDianeTopic003, the Think Tank's OLVLTopic006 (Dala's 0x01011333 now
-    leads into Klein's 0x01011335) and Dr. O's OLVLTopic036.
+    VMS46 Diane's VRRCDianeTopic003 (which delivery is offered first), the Think Tank's
+    OLVLTopic006 (ours: Dala's 0x01011333, then Klein's 0x01011335), Dr. O's
+    OLVLTopic036, and Sergeant Cooper's VMS30 Topic003 with Nelson already retaken
+    (ours: 0x0014DFE2).
 
 38. **Does a block whose parameter is a form list run for any member?** (P3: Old World
     Blues' force fields.) `Begin OnHitWith NVDLC03SonicWeaponList` (SCPT 0x01016AB4,

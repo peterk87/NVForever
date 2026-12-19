@@ -1085,10 +1085,12 @@ pub struct GameData {
     /// (`Game::links_after`, dialogue.md §3.5). `ANY`, named by 431 links, has no line,
     /// so nothing follows it.
     pub linked_from: HashMap<FormId, Vec<FormId>>,
-    /// The lines some line names as a follow-up (TCFU, [`InfoDef::follow_ups`]). When a
-    /// topic is said, its lines that are not follow-ups are tried first
-    /// (`Game::select_line`, dialogue.md §3.4).
-    pub follow_up_targets: HashSet<FormId>,
+    /// The lines that carry on a chain inside their own topic: some line stored under the
+    /// same topic names them as a follow-up (TCFU, [`InfoDef::follow_ups`]). When the
+    /// player chooses that topic they are passed over while another of its lines can be
+    /// said (`Game::select_choice_line`, dialogue.md §3.4). A follow-up of lines under
+    /// other topics only is not one of them.
+    pub chain_continuations: HashSet<FormId>,
     /// Every topic (DIAL) from its winning record.
     pub topic_defs: HashMap<FormId, TopicDef>,
     /// The top-level topics of type Topic, in the order they are offered: priority,
@@ -2234,7 +2236,7 @@ impl GameData {
             lines_moved_by_previous: 0,
             shared_lines: HashMap::new(),
             linked_from: HashMap::new(),
-            follow_up_targets: HashSet::new(),
+            chain_continuations: HashSet::new(),
             topic_defs: HashMap::new(),
             top_level: Vec::new(),
             greeting: None,
@@ -2734,7 +2736,7 @@ impl GameData {
         }
         d.shared_lines = shared_lines(&d.topics, &d.topic_defs, &d.infos);
         d.linked_from = linked_from(&d.topic_defs, &d.infos);
-        d.follow_up_targets = d.infos.values().flat_map(|i| i.follow_ups.iter().copied()).collect();
+        d.chain_continuations = chain_continuations(&d.infos);
         let mut top: Vec<&TopicDef> = d.topic_defs.values().filter(|t| t.top_level() && t.topic_type == topic_type::TOPIC).collect();
         top.sort_by(|a, b| b.priority.total_cmp(&a.priority).then(a.order.cmp(&b.order)));
         d.top_level = top.into_iter().map(|t| t.form).collect();
@@ -3277,6 +3279,16 @@ impl GameData {
             None => self.topic_defs.get(&topic).and_then(|t| t.name.as_deref()).unwrap_or(""),
         }
     }
+}
+
+/// [`GameData::chain_continuations`]: the follow-ups of each line that are stored under
+/// that line's own topic.
+fn chain_continuations(infos: &HashMap<FormId, InfoDef>) -> HashSet<FormId> {
+    infos
+        .values()
+        .filter(|i| i.topic.is_some())
+        .flat_map(|i| i.follow_ups.iter().copied().filter(move |f| infos.get(f).is_some_and(|t| t.topic == i.topic)))
+        .collect()
 }
 
 /// [`GameData::shared_lines`]: for each topic whose INFC / INFX pairs name a line, its
