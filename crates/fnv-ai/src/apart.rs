@@ -256,6 +256,34 @@ pub mod probe {
     }
 }
 
+/// Suppress expensive game lookups only for bodies with no possible grid
+/// neighbour. In the nine-cell search, adjacent cells share at least one
+/// corner. Mark corners twice seen, allowing aliases across spaces and across
+/// the small repeating bit grid. Aliases only cause extra reads. Positions and
+/// the width of the widest body are from this invocation.
+fn resolve_movement(bodies: &mut [Body], can_move: impl Fn(u32) -> bool) {
+    let widest = bodies.iter().map(|b| b.radius).fold(0.0f32, f32::max);
+    let per_unit = 1.0 / CELL_SIZE.max(2.0 * widest);
+    let corners = |b: &Body| {
+        let x = (b.feet[0] * per_unit).floor() as i32;
+        let y = (b.feet[1] * per_unit).floor() as i32;
+        (3u64.rotate_left(x as u32), [y as usize & 255, y.wrapping_add(1) as usize & 255])
+    };
+    let mut occupied = [0u64; 256];
+    let mut shared = [0u64; 256];
+    for body in bodies.iter() {
+        let (bits, rows) = corners(body);
+        for row in rows {
+            shared[row] |= occupied[row] & bits;
+            occupied[row] |= bits;
+        }
+    }
+    for body in bodies.iter_mut().filter(|b| b.movable) {
+        let (bits, [a, b]) = corners(body);
+        body.movable = (shared[a] | shared[b]) & bits != 0 && can_move(body.id);
+    }
+}
+
 impl Ai {
     /// Move apart the actors that stand or walk inside each other (see the module).
     /// `fixed`: actors whose position another system decides this frame (the character
@@ -273,15 +301,26 @@ impl Ai {
         let optimize = crate::nvf_ai_optimize();
         let mut scratch = std::mem::take(&mut self.apart_scratch);
         scratch.bodies.clear();
+        let defer = optimize && self.agents.len() > 8;
+        let can_move = |id: u32| !fixed.contains(&id) && !game.in_player_conversation(FormId(id)) && !game.not_pushable(FormId(id));
         for (id, a) in &self.agents {
             if a.using.is_none() && game.present(*id) && !game.extra.get(id).is_some_and(|e| e.dead) {
                 scratch.bodies.push(Body {
                     id: id.0,
                     space: a.walker.space,
                     feet: a.walker.feet,
-                    movable: !a.rooted && !fixed.contains(&id.0) && !game.in_player_conversation(*id) && !game.not_pushable(*id),
+                    movable: !a.rooted && (defer || can_move(id.0)),
                     radius: width(widths.get(&id.0).copied()),
                 });
+            }
+        }
+        if defer {
+            if scratch.bodies.len() > 8 {
+                resolve_movement(&mut scratch.bodies, can_move);
+            } else {
+                for b in &mut scratch.bodies {
+                    b.movable = b.movable && can_move(b.id);
+                }
             }
         }
         let pairs = if optimize && scratch.bodies.len() > 8 {
@@ -292,6 +331,7 @@ impl Ai {
         probe::separated_pairs(scratch.bodies.len(), pairs);
         let mut moved = 0;
         for ((b, &m), &t) in scratch.bodies.iter().zip(&scratch.moves).zip(&scratch.touched) {
+            if !t && m == [0.0, 0.0] { continue; }
             let a = self.agents.get_mut(&FormId(b.id)).expect("listed");
             if t && a.activity == Activity::Travelling {
                 // Near the end of its path and touching someone: arrived, beside them. A
@@ -445,6 +485,52 @@ mod tests {
             for j in i + 1..b.len() {
                 assert!(gap(&b[i], &b[j]) > 2.0 * RADIUS - 1.0, "{i} {j}: {}", gap(&b[i], &b[j]));
             }
+        }
+    }
+
+    #[test]
+    fn sparse_movability_keeps_diagonals_wraparound_and_wide_pairs() {
+        let mut bodies = Vec::new();
+        for &(x, y) in &[(-1., -1.), (1., 1.), (4095., 16385.), (4097., 16383.), (123., 300.), (222., 300.)] {
+            let mut a = body(bodies.len() as u32, x, y, true);
+            a.radius = 60.0;
+            bodies.push(a);
+        }
+        let eligible = |id: u32| id != 2;
+        let mut expected = bodies.clone();
+        for b in &mut expected { b.movable = eligible(b.id); }
+        resolve_movement(&mut bodies, eligible);
+        assert_eq!(bodies, expected);
+        let mut isolated = [body(1, 0.0, 0.0, true), body(2, -333.0, 444.0, true)];
+        resolve_movement(&mut isolated, |_| panic!("isolated body was resolved"));
+        assert!(isolated.iter().all(|b| !b.movable));
+    }
+
+    #[test]
+    fn sparse_flags_match_all_reads_for_random_neighbourhoods() {
+        let mut seed = 7123u32;
+        let mut next = || { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); seed };
+        for round in 1..=500 {
+            let count = 9 + next() % 300;
+            let scale = [300, 7000, 120000, 200000][round % 4];
+            let mut bodies: Vec<_> = (0..count).map(|id| {
+                let x = (next() % scale) as f32 - (scale / 2) as f32;
+                let y = (next() % scale) as f32 - (scale / 2) as f32;
+                let mut b = body(id, x, y, next() % 4 != 0);
+                b.radius = 18.0 + (next() % 63) as f32;
+                if id % 7 == 2 { b.space = Space::Interior(33); }
+                b
+            }).collect();
+            let allow = |id: u32| !id.is_multiple_of(3);
+            let mut expected = bodies.clone();
+            for b in &mut expected { b.movable &= allow(b.id); }
+            resolve_movement(&mut bodies, allow);
+            let step = |list: &[Body]| {
+                let (mut m, mut t) = (Vec::new(), Vec::new());
+                let n = separate_spatial_into(list, DT, &mut m, &mut t, &mut Vec::new(), &mut Vec::new());
+                (m.iter().map(|x| x.map(f32::to_bits)).collect::<Vec<_>>(), t, n)
+            };
+            assert_eq!(step(&bodies), step(&expected));
         }
     }
 
