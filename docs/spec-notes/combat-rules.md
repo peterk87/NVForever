@@ -711,7 +711,10 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
     45, the Strip crowd 45, Violet 170; hand-set Cook-Cook 215 (level 14, Base 180,
     Endurance 8), Doc Mitchell 65, Trudy 75, the Geckoman 70, Ramos 25;
     npc-behaviour-compare.md §9]. Until 2026-10-19 this was Endurance × 5 + level × 5
-    for every NPC, 10 more for most and 75 more for Cook-Cook.
+    for every NPC, 10 more for most and 75 more for Cook-Cook. At runtime the
+    auto-calculated END input is unmodified; the hand-set input includes SetAV and
+    the permanent modifier [observed: [NPC natural Health](npc-natural-health.md),
+    #8400]. This is about the computed base, not when current Health refreshes.
   - Creature: its DATA Health.
   - Player: `fAVDHealthEnduranceOffset` + Endurance × 20 + (level − 1) × 5 + Base
     Health [hypothesis until captured].

@@ -1,6 +1,9 @@
 //! Actor values from records and formulas, and their pools, on a synthetic plugin (no
 //! game data). docs/spec-notes/actor-values.md.
 
+#[path = "actor_values/natural8400.rs"]
+mod natural8400;
+
 use crate::common;
 
 use common::*;

@@ -59,8 +59,9 @@ An actor value is a base value and three pools added to it [documented: ActorVal
   that way (`actor_values::capped`).
 - The formulas read the *current* value of the attribute or skill they use, so damage
   to Charisma lowers Barter while it lasts [hypothesis; the wiki does not say which
-  value feeds them]. Health's maximum is the exception: it reads permanent Endurance, as
-  it did before this note (combat-rules.md §9).
+  value feeds them]. Health's maximum is an exception: player and hand-set NPC Health
+  use permanent Endurance. Auto-calculated NPC Health uses the Stats supplier's
+  unmodified Endurance [observed: [NPC natural Health](npc-natural-health.md), #8400].
 - `SetActorValue` on a player skill sets the part beside the attributes' formula: the
   value and the base read the number given plus the formula's result. From the console
   and from a script alike; set twice it stays (no compounding); `SetAV 0` leaves the
