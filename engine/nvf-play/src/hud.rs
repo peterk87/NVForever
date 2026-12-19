@@ -1153,6 +1153,13 @@ pub struct CompassTicks;
 #[derive(Component)]
 struct ConditionRow;
 
+/// Whether the ammo counter's key `shown` (`label|count|under`) has this label in this
+/// place: only its count can differ.
+fn same_ammo_label(shown: &str, abbrev: &str, under: bool) -> bool {
+    let count = shown.strip_prefix(abbrev).and_then(|s| s.strip_prefix('|')).and_then(|s| s.strip_suffix(if under { "|true" } else { "|false" }));
+    count.is_some_and(|c| !c.contains('|'))
+}
+
 /// Holds the ammo counter's letters.
 #[derive(Component)]
 struct AmmoText;
@@ -1903,7 +1910,7 @@ fn texts(
     name: Query<Entity, With<EnemyName>>,
     stats: Query<Entity, With<EnemyStats>>,
     sneak: Query<Entity, With<SneakText>>,
-    (tweaks, mut rebuild): (Option<Res<crate::tweaks::TweakSettings>>, crate::interface::HudRebuild),
+    (tweaks, mut rebuild, mut rewrite): (Option<Res<crate::tweaks::TweakSettings>>, crate::interface::HudRebuild, crate::interface::Rewrite),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
@@ -1930,18 +1937,23 @@ fn texts(
     if shown.0.as_deref() != Some(key.as_str()) {
         if let Ok(e) = ammo.single() {
             let places = Places::new(font);
-            commands.entity(e).despawn_related::<Children>().with_children(|p| {
-                if let Some(line) = font.lines(&text, None).into_iter().next() {
-                    set_line(p, face_, &line, places.ammo_right - line.width, LOWER_BASE, amber(255.0));
-                    if let Some(label) = font.lines(abbrev, None).into_iter().next().filter(|_| !abbrev.is_empty()) {
-                        if under {
-                            set_line(p, face_, &label, places.ammo_right - label.width, LOWER_BASE + AMMO_LABEL_DROP, amber(255.0));
-                        } else {
-                            set_line(p, face_, &label, AMMO_LABEL_X, LOWER_BASE, amber(255.0));
+            // A shot changes the count alone: its line rewritten, the label left as it is.
+            let count = shown.0.as_deref().filter(|old| same_ammo_label(old, abbrev, under)).and_then(|_| font.lines(&text, None).into_iter().next());
+            let rewritten = count.is_some_and(|line| rewrite.line(e, 0, face_, &line, places.ammo_right - line.width));
+            if !rewritten {
+                commands.entity(e).despawn_related::<Children>().with_children(|p| {
+                    if let Some(line) = font.lines(&text, None).into_iter().next() {
+                        set_line(p, face_, &line, places.ammo_right - line.width, LOWER_BASE, amber(255.0));
+                        if let Some(label) = font.lines(abbrev, None).into_iter().next().filter(|_| !abbrev.is_empty()) {
+                            if under {
+                                set_line(p, face_, &label, places.ammo_right - label.width, LOWER_BASE + AMMO_LABEL_DROP, amber(255.0));
+                            } else {
+                                set_line(p, face_, &label, AMMO_LABEL_X, LOWER_BASE, amber(255.0));
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
             shown.0 = Some(key);
         }
     }
@@ -2032,6 +2044,15 @@ fn enemy_colours(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shot_changes_only_the_ammo_counts_text() {
+        assert!(same_ammo_label("5.56|24/310|false", "5.56", false));
+        assert!(same_ammo_label("|24/310|true", "", true));
+        assert!(!same_ammo_label("5.56|24/310|false", "5.56", true), "the label moved under the count");
+        assert!(!same_ammo_label("5.56|24/310|false", "5.56 AP", false), "other ammo");
+        assert!(!same_ammo_label("5.56 AP|24/310|false", "5.56", false), "other ammo, one name the start of the other");
+    }
 
     #[test]
     fn the_enemy_bar_stays_at_the_bottom_when_playback_hides_the_corners() {

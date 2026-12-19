@@ -23,7 +23,7 @@ use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use fnv_font::{code_of, Font, Line, Placed};
 use nvf_assets::GameData;
-use nvf_play::interface::{amber, bc_supported, face, font_units, line_base, plain_font, set_line, u, ui_scale, units_at, Face, FONT_FILES};
+use nvf_play::interface::{amber, bc_supported, face, font_units, line_base, plain_font, set_line, u, ui_scale, units_at, view_px, Face, GlowInk, Rewrite, FONT_FILES};
 
 use super::readings::Row;
 
@@ -70,6 +70,59 @@ const GRAPH_PX: (u32, u32) = (8, 2048);
 /// The panel's root, despawned with its rows when the panel is set again.
 #[derive(Component)]
 pub(super) struct PanelRoot;
+
+/// The room of row `.0`'s value in the panel: its text alone changes between two refreshes
+/// ([`rewrite_values`]).
+#[derive(Component)]
+pub(super) struct ValueCell(usize);
+
+/// What the panel drawn looks like but for its values: the same, and only the values that
+/// changed are written ([`rewrite_values`]).
+#[derive(PartialEq, Clone, Debug)]
+pub(super) struct Look {
+    rows: Vec<(&'static str, bool, bool)>,
+    width: f32,
+    offset_vh: (f32, f32),
+    rgb: [u8; 3],
+    view_size: Vec2,
+    /// The view in physical pixels, which the bracket's picture is made for.
+    view_px: (f32, f32),
+    scale: f32,
+    letters: u32,
+    graph: Option<AssetId<Image>>,
+}
+
+impl Look {
+    pub(super) fn new(kit: &Kit, rows: &[Row], width: f32, offset_vh: (f32, f32), rgb: [u8; 3], view_size: Vec2, graph: Option<&Handle<Image>>) -> Look {
+        Look { rows: rows.iter().map(|r| (r.label, r.warn, r.graph)).collect(), width, offset_vh, rgb, view_size, view_px: view_px(), scale: ui_scale(), letters: kit.letters, graph: graph.map(|g| g.id()) }
+    }
+}
+
+/// Write the values that differ from `old` into the panel already drawn, which looks as
+/// this one does ([`Look`]) [local perf, next3: the panel's every text was despawned and
+/// spawned again twice a second]. False when one cannot be: draw the panel again.
+pub(super) fn rewrite_values(kit: &Kit, rows: &[Row], measured: &Measured, old: &[String], cells: &mut Query<(Entity, &ValueCell, &mut Node), Without<GlowInk>>, lines: &mut Rewrite) -> bool {
+    if !lines.on() {
+        return false;
+    }
+    let _text = units_at(ui_scale() * TEXT_SCALE);
+    let mut left = rows.iter().zip(old).filter(|(r, o)| !r.graph && r.value != **o).count();
+    for (e, cell, mut node) in cells.iter_mut() {
+        let (Some(row), Some(old), Some(value)) = (rows.get(cell.0), old.get(cell.0), measured.values.get(cell.0)) else { return false };
+        if row.value == *old {
+            continue;
+        }
+        if !lines.line(e, 0, &kit.face, value, 0.0) {
+            return false;
+        }
+        let width = u(value.width);
+        if node.width != width {
+            node.width = width;
+        }
+        left = left.saturating_sub(1);
+    }
+    left == 0
+}
 
 /// What the panel is drawn with: font 7 (or its stand-in), in the sharp font while the Menu
 /// Font row says Sharp (`nvf_play::vector_font::screen_face`).
@@ -374,7 +427,7 @@ pub(super) fn spawn(
         } else {
             bracket(panel);
         }
-        for (row, value) in rows.iter().zip(values) {
+        for (i, (row, value)) in rows.iter().zip(values).enumerate() {
             if row.graph {
                 // Across the inner width, given outright: a percentage of the panel, whose
                 // width comes from its content, resolved against the whole view and
@@ -395,7 +448,7 @@ pub(super) fn spawn(
                         text(cell, kit, MARK, label_column - kit.mark_width, base, amber(VALUE));
                     }
                 });
-                line.spawn(Node { width: u(value.width), height: u(pitch), ..default() }).with_children(|cell| {
+                line.spawn((ValueCell(i), Node { width: u(value.width), height: u(pitch), ..default() })).with_children(|cell| {
                     if kit.set() {
                         set_line(cell, &kit.face, value, 0.0, base, amber(VALUE));
                     } else {
@@ -534,6 +587,55 @@ mod tests {
         assert_eq!(r[1], Rect::new(300.0 - arm, 0.0, 300.0, LINE), "the top arm into its corner");
         assert_eq!(r[2], Rect::new(300.0 - arm, h - LINE, 300.0, h), "the bottom arm into its corner");
         assert_eq!(d.fills, vec![Rect::new(0.0, 0.0, 300.0, h)]);
+    }
+
+    /// A refresh that changes two values writes those two lines in the entities they have,
+    /// as a panel drawn anew would have them; the rest is not touched.
+    #[test]
+    fn a_refresh_writes_only_the_values_that_changed() {
+        use bevy::ecs::system::RunSystemOnce;
+        let vector = nvf_play::interface::VectorFace { font: Handle::default(), em: 20.0, weight: 400, base: 15.0, caps: false, shift: 2.0 };
+        let kit = || Kit { face: Face { font: uneven(), image: None, vector: Some(vector.clone()) }, had_data: true, letters: 0, mark_width: 5.0, base: 15.0 };
+        let rows = |v: [&str; 3]| -> Vec<Row> { ["FPS", "CPU", "GPU"].iter().zip(v).map(|(&label, v)| Row { label, value: v.into(), warn: false, graph: false }).collect() };
+        let (old, new) = (rows(["88", "51", "97"]), rows(["101", "51", "9"]));
+        let spawn_panel = |world: &mut World, rows: &[Row]| {
+            let k = kit();
+            let mut width = 300.0;
+            let m = measure(&k, rows, &mut width);
+            let mut images = Assets::<Image>::default();
+            spawn(&mut world.commands(), &k, rows, &m, width, None, (1.0, 1.0), &mut images);
+            world.flush();
+        };
+        // Per row: the value cell, its width, its line and the line's words.
+        let seen = |world: &mut World| {
+            let mut cells: Vec<_> = world.query::<(Entity, &ValueCell, &Node)>().iter(world).map(|(e, c, n)| (c.0, e, n.width)).collect();
+            cells.sort_by_key(|c| c.0);
+            cells
+                .into_iter()
+                .map(|(_, e, width)| {
+                    let line = world.get::<Children>(e).unwrap()[0];
+                    let words: Vec<String> = world.get::<Children>(line).unwrap().iter().map(|t| world.get::<Text>(t).unwrap().0.clone()).collect();
+                    (line, width, words)
+                })
+                .collect::<Vec<_>>()
+        };
+        let (mut world, mut anew) = (World::new(), World::new());
+        spawn_panel(&mut world, &old);
+        spawn_panel(&mut anew, &new);
+        let before = seen(&mut world);
+        let (k, n) = (kit(), new.clone());
+        let values: Vec<String> = old.iter().map(|r| r.value.clone()).collect();
+        let written = world
+            .run_system_once(move |mut cells: Query<(Entity, &ValueCell, &mut Node), Without<GlowInk>>, mut lines: Rewrite| {
+                let m = measure(&k, &n, &mut 300.0);
+                rewrite_values(&k, &n, &m, &values, &mut cells, &mut lines)
+            })
+            .unwrap();
+        assert!(written);
+        let (after, anew) = (seen(&mut world), seen(&mut anew));
+        assert!(after.iter().zip(&before).all(|(a, b)| a.0 == b.0), "the same entities");
+        assert!(after.iter().zip(&anew).all(|(a, b)| (a.1, &a.2) == (b.1, &b.2)), "{after:?} against {anew:?}");
+        assert_eq!(after[1], before[1]);
     }
 
     #[test]
