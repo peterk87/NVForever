@@ -66,8 +66,8 @@ pub(crate) struct SeparateScratch {
     bodies: Vec<Body>,
     moves: Vec<[f32; 2]>,
     touched: Vec<bool>,
-    grid: HashMap<(Space, i32, i32), usize>,
-    next: Vec<usize>,
+    grid: Vec<usize>,
+    next: Vec<(i32, i32, usize)>,
 }
 
 /// Apply one pair's overlap push, if `bodies[i]` and `bodies[j]` overlap.
@@ -142,8 +142,8 @@ fn separate_spatial_into(
     dt: f32,
     moves: &mut Vec<[f32; 2]>,
     touched: &mut Vec<bool>,
-    grid: &mut HashMap<(Space, i32, i32), usize>,
-    next: &mut Vec<usize>,
+    grid: &mut Vec<usize>,
+    next: &mut Vec<(i32, i32, usize)>,
 ) -> u64 {
     moves.clear();
     moves.resize(bodies.len(), [0.0f32; 2]);
@@ -156,37 +156,51 @@ fn separate_spatial_into(
     // Two bodies that touch are at most one cell apart.
     let widest = bodies.iter().map(|b| b.radius).fold(0.0f32, f32::max);
     let per_unit = 1.0 / CELL_SIZE.max(2.0 * widest);
+    // The table only selects chains to scan. Each candidate is checked
+    // against the full cell key. A chain runs in decreasing body order,
+    // just like the linked list for that cell in the old map.
     grid.clear();
+    grid.resize(4 * bodies.len().next_power_of_two(), 0);
+    let mask = grid.len() - 1;
+    let bucket = |space: Space, x: i32, y: i32| {
+        let world = match space { Space::World(v) | Space::Interior(v) => v };
+        let h = (x as u32).wrapping_mul(0x9e37_79b1)
+            ^ (y as u32).wrapping_mul(0x85eb_ca77)
+            ^ world.wrapping_mul(0xc2b2_ae3d);
+        h.rotate_right(16) as usize & mask
+    };
+    // Links are one-based, 0 ends the chain. Each call rebuilds all links
+    // from today's positions and the width of the widest body.
     next.clear();
-    next.resize(bodies.len(), usize::MAX);
     for (i, b) in bodies.iter().enumerate() {
         if !b.feet[0].is_finite() || !b.feet[1].is_finite() {
+            next.push((0, 0, 0));
             continue;
         }
-        let cx = (b.feet[0] * per_unit).floor() as i32;
-        let cy = (b.feet[1] * per_unit).floor() as i32;
-        let prev = grid.insert((b.space, cx, cy), i).unwrap_or(usize::MAX);
-        next[i] = prev;
+        let x = (b.feet[0] * per_unit).floor() as i32;
+        let y = (b.feet[1] * per_unit).floor() as i32;
+        let link = &mut grid[bucket(b.space, x, y)];
+        next.push((x, y, *link));
+        *link = i + 1;
     }
     let mut pairs = 0u64;
     for (i, a) in bodies.iter().enumerate() {
         if !a.feet[0].is_finite() || !a.feet[1].is_finite() {
             continue;
         }
-        let cx = (a.feet[0] * per_unit).floor() as i32;
-        let cy = (a.feet[1] * per_unit).floor() as i32;
+        let (cx, cy, _) = next[i];
         for dx in -1..=1 {
             for dy in -1..=1 {
-                let Some(&head) = grid.get(&(a.space, cx.wrapping_add(dx), cy.wrapping_add(dy))) else {
-                    continue;
-                };
-                let mut j = head;
-                while j != usize::MAX {
-                    if j > i {
+                let (x, y) = (cx.wrapping_add(dx), cy.wrapping_add(dy));
+                let mut link = grid[bucket(a.space, x, y)];
+                while link > i + 1 {
+                    let j = link - 1;
+                    let (bx, by, prev) = next[j];
+                    if bx == x && by == y && bodies[j].space == a.space {
                         pairs += 1;
                         separate_pair(bodies, i, j, most, moves, touched);
                     }
-                    j = next[j];
+                    link = prev;
                 }
             }
         }
@@ -201,7 +215,7 @@ pub fn separate(bodies: &[Body], dt: f32) -> (Vec<[f32; 2]>, Vec<bool>) {
     let mut moves = Vec::new();
     let mut touched = Vec::new();
     if crate::nvf_ai_optimize() && bodies.len() > 8 {
-        let mut grid = HashMap::with_capacity(bodies.len());
+        let mut grid = Vec::new();
         let mut next = Vec::new();
         separate_spatial_into(bodies, dt, &mut moves, &mut touched, &mut grid, &mut next);
     } else {
@@ -435,6 +449,26 @@ mod tests {
     }
 
     #[test]
+    fn chains_count_only_the_matching_cell_and_space_and_clear_all_links() {
+        let mut same = body(1, -17.0, 13.0, true);
+        same.space = Space::World(42);
+        let mut other = same;
+        other.space = Space::Interior(42);
+        let b: Vec<Body> = (0..40).map(|id| Body { id, ..if id % 2 == 0 { same } else { other } }).collect();
+        let (mut m, mut t, mut grid, mut next) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        for &n in &[40, 10, 17, 40] {
+            let got = separate_spatial_into(&b[..n], DT, &mut m, &mut t, &mut grid, &mut next);
+            let pairs = |k: usize| (k * (k - 1) / 2) as u64;
+            assert_eq!(got, pairs(n / 2) + pairs(n - n / 2));
+            assert!(t.iter().all(|x| *x));
+        }
+        let mut far = same;
+        far.feet[0] = f32::NAN;
+        assert_eq!(separate_spatial_into(&[same, other, far], DT, &mut m, &mut t, &mut grid, &mut next), 0);
+        assert_eq!(t, [false; 3]);
+    }
+
+    #[test]
     fn spatial_separation_matches_brute_force_and_cuts_pairs() {
         let mut bodies = Vec::new();
         // Scattered bodies across positive and negative cells, plus overlapping clusters
@@ -469,7 +503,7 @@ mod tests {
         let brute_pairs = separate_brute_into(bodies, DT, &mut m_brute, &mut t_brute);
 
         let (mut m_spatial, mut t_spatial) = (Vec::new(), Vec::new());
-        let (mut grid, mut next) = (HashMap::new(), Vec::new());
+        let (mut grid, mut next) = (Vec::new(), Vec::new());
         let spatial_pairs = separate_spatial_into(bodies, DT, &mut m_spatial, &mut t_spatial, &mut grid, &mut next);
 
         assert_eq!(t_spatial, t_brute);
