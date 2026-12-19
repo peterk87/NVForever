@@ -489,6 +489,11 @@ fn cover(parts: &[&Part], snap: &Snap, w: usize, h: usize, scale: f32) -> Vec<f3
 /// sharp letters' rings of dark copies, each copy off one of eight ways, and the drop shadow
 /// down and right (`crate::interface::GLOW_RINGS`, `DROP`, at [`GLOW_EM`]).
 pub fn glow(ink: &Mask, scale: f32, wrap: bool) -> Vec<f32> {
+    glow_with(ink, scale, wrap, even_middle_on())
+}
+
+/// [`glow`], the even middle ([`even_middle`]) worked out once or at every pixel.
+fn glow_with(ink: &Mask, scale: f32, wrap: bool, once: bool) -> Vec<f32> {
     let em = GLOW_EM * scale;
     let mut copies: Vec<(Vec2, f32)> = Vec::new();
     for (r, alpha) in GLOW_RINGS {
@@ -513,6 +518,7 @@ pub fn glow(ink: &Mask, scale: f32, wrap: bool) -> Vec<f32> {
         let right = row.iter().rposition(|&v| v != 0.0).map_or(0, |x| x + 1);
         if right == 0 { (ink.width, 0) } else { (left.saturating_sub(reach), (right + reach).min(ink.width)) }
     }).collect();
+    let (even_from, even_to) = if wrap || !once { (0, 0) } else { even_middle(ink, reach) };
     let mut out = vec![0.0f32; ink.width * ink.height];
     for y in 0..ink.height {
         let rows = y.saturating_sub(reach)..(y + reach + 1).min(ink.height);
@@ -520,13 +526,56 @@ pub fn glow(ink: &Mask, scale: f32, wrap: bool) -> Vec<f32> {
             continue;
         }
         let (left, right) = spans[rows].iter().fold((ink.width, 0), |(l, r), &(a, b)| (l.min(a), r.max(b)));
-        for x in left..right {
+        let dark = |x: usize| -> f32 {
             let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
             let clear: f32 = copies.iter().map(|(off, a)| 1.0 - a * ink.sample(c.x - off.x, c.y - off.y, wrap)).product();
-            out[y * ink.width + x] = 1.0 - clear;
+            1.0 - clear
+        };
+        let out = &mut out[y * ink.width..(y + 1) * ink.width];
+        // The even middle: one pixel worked out, the rest of it the same.
+        let (from, to) = (left.max(even_from), right.min(even_to));
+        if from < to {
+            out[from..to].fill(dark(from));
+            for x in (left..from).chain(to..right) {
+                out[x] = dark(x);
+            }
+        } else {
+            for x in left..right {
+                out[x] = dark(x);
+            }
         }
     }
     out
+}
+
+/// The columns (from, to) whose glow is the same all along each row: `reach` inside the
+/// run of columns round the picture's middle that are alike in every row and wholly lit or
+/// clear (a box's straight lines between its end ticks). Empty when there is none.
+///
+/// Exactly the same, not nearly [local perf, next3]: both columns a copy is sampled between
+/// hold one value there, 0 or 1, and `(1 - t) + t` is 1 in `f32` for every `t` from 0 to 1,
+/// so where between them the sample falls does not matter. A box as wide as a Quick Loot
+/// panel's took its glow at every pixel of its long lines, on the main thread, in the frame
+/// its size first came up.
+fn even_middle(ink: &Mask, reach: usize) -> (usize, usize) {
+    let (mut from, mut to) = (0, ink.width);
+    let middle = ink.width / 2;
+    for row in ink.alpha.chunks_exact(ink.width.max(1)) {
+        let v = row[middle];
+        if v != 0.0 && v != 1.0 {
+            return (0, 0);
+        }
+        from = row[from..middle].iter().rposition(|&a| a != v).map_or(from, |i| from + i + 1);
+        to = row[middle..to].iter().position(|&a| a != v).map_or(to, |i| middle + i);
+    }
+    let (from, to) = (from + reach, to.saturating_sub(reach));
+    if from < to { (from, to) } else { (0, 0) }
+}
+
+/// `NVF_GLOW_MIDDLE=0` works out every pixel as before, to compare.
+fn even_middle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_GLOW_MIDDLE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// A linear value (0 to 1) as an sRGB byte.
@@ -1741,6 +1790,42 @@ mod tests {
             assert!((1..8).any(|i| clipped[i * mask.width + 16 - i] > 0.0));
             assert!((1..8).any(|i| clipped[(31 - i) * mask.width + 97 + i] > 0.0));
         }
+    }
+
+    #[test]
+    fn a_boxs_even_middle_has_the_glow_each_of_its_pixels_had() {
+        let m = glow_reach();
+        for s in SCALES.into_iter().chain([1.05, 1.5, 1.575, 2.0]) {
+            for (w, h) in [(493.0, 192.0), (493.0, 234.0), (611.3, 150.5), (60.0, 40.0), (12.0, 9.0)] {
+                // A Quick Loot box: lines at the top and bottom, ticks at their ends, a
+                // rule inside that stops short of the sides.
+                let tick = 10.0;
+                let mut parts = vec![rect(m, m, m + w, m + LINE), rect(m, m + h - LINE, m + w, m + h), rect(m + 8.0, m + h / 2.0, m + w - 8.0, m + h / 2.0 + LINE)];
+                for (x, y) in [(0.0, 0.0), (w - LINE, 0.0), (0.0, h - tick), (w - LINE, h - tick)] {
+                    parts.push(rect(m + x, m + y, m + x + LINE, m + y + tick));
+                }
+                let mask = ink(&Shape::new(Vec2::new(w, h) + 2.0 * m, parts), s);
+                // The same number at every pixel, not only the same byte.
+                assert!(glow_with(&mask, s, false, true) == glow_with(&mask, s, false, false), "{w} x {h} at {s}");
+                if w > 400.0 {
+                    let (from, to) = even_middle(&mask, 12);
+                    assert!(to - from > mask.width / 2, "{w} x {h} at {s}: the long lines are an even middle, {from}..{to}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_without_an_even_middle_has_none() {
+        // Half-strong in the middle, and a lone lit pixel there: every pixel worked out.
+        let mut mask = Mask { width: 200, height: 4, alpha: vec![0.5; 800] };
+        assert_eq!(even_middle(&mask, 5), (0, 0));
+        mask.alpha.fill(0.0);
+        mask.alpha[2 * 200 + 100] = 1.0;
+        assert_eq!(even_middle(&mask, 5), (0, 0));
+        mask.alpha[2 * 200 + 100] = 0.0;
+        mask.alpha[2 * 200 + 30] = 1.0;
+        assert_eq!(even_middle(&mask, 5), (36, 195));
     }
 
     #[test]
