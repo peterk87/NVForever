@@ -2823,6 +2823,16 @@ impl PhysState {
         [feet[0], feet[1], feet[2] - sink]
     }
 
+    /// Forget a remembered character leave spot ([`Self::left`]) once the actor's walker
+    /// moves off it while the actor is not drawn, so a later return to the same spot does
+    /// not reuse the old character's sink ([`PhysState::standing_drawn_feet`], #2149).
+    pub fn clear_left_if_moved(&mut self, id: u32, feet: [f32; 3]) {
+        if !self.left.is_empty() && self.left.get(&id).is_some_and(|(at, _)| *at != feet) {
+            self.left.remove(&id);
+            self.standing.remove(&id);
+        }
+    }
+
     /// [`PhysState::standing_drawn_feet`]'s sink for feet that did not come from a
     /// character: on the drawn ground when they rest on the collision; else, when
     /// `on_landscape` (not at furniture), on a fixed surface just over feet that stand on

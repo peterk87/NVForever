@@ -1436,6 +1436,35 @@ fn feet_a_character_left_are_drawn_as_the_character_was_on(make: fn(&Job) -> Pre
     assert!(!p.left.contains_key(&7));
 }
 
+/// While an actor is not drawn, `standing_drawn_feet` is skipped, but moving off its
+/// character-leave spot must still drop `left` (and any cached `standing` sink built from
+/// it) so a later return to that spot does not draw at the old character's height.
+#[test]
+fn clear_left_if_moved_drops_stale_sink_only_after_walking_off() {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = PhysState { fake: Some(SMOOTH_CELLS[0]), loader: loader::Loader::manual(), ..Default::default() };
+    p.stream(&ctx, centre(0, 0), CELLS_PER_FRAME);
+    let s = p.cells[&PhysCell::Exterior(0, 0)].surface.clone().expect("terrain");
+    let spots = lifted_spots(&s);
+    let (x, y) = spots[0];
+    let (stored, smooth) = (s.stored_height_at(x, y).unwrap(), s.height_at(x, y).unwrap());
+    let spot = [x, y, stored];
+    let stale_sink = 9.0;
+    p.left.insert(8, (spot, stale_sink));
+    assert_eq!(p.standing_drawn_feet(8, spot, true), [x, y, stored - stale_sink]);
+    // Still at the same spot while undrawn: both `left` and its cached sink stay.
+    p.clear_left_if_moved(8, spot);
+    assert!(p.left.contains_key(&8));
+    assert_eq!(p.standing_drawn_feet(8, spot, true), [x, y, stored - stale_sink]);
+    // Walked off while undrawn: `left` and the cached sink go, so returning recomputes.
+    p.clear_left_if_moved(8, [x + 50.0, y, stored]);
+    assert!(!p.left.contains_key(&8));
+    assert!(!p.standing.contains_key(&8));
+    let returned = p.standing_drawn_feet(8, spot, true);
+    assert!((returned[2] - smooth).abs() < 1e-3, "returned {returned:?}, expected smooth {smooth}");
+}
+
 /// A made-up exterior cell with no references and steep terrain: rising 0.4 units a unit
 /// eastwards (about 22 degrees), for the lifts out of the terrain (#2753).
 fn steep_cell(job: &Job) -> Prepared {

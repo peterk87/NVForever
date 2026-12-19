@@ -5171,6 +5171,16 @@ pub fn drive(
             // [design, #5771] The staged place's collision is not the current physics
             // world's: no character moves the resident, drawn at its walker's feet.
             w.feet
+        } else if !visible && feet_drawn_on() {
+            // Not drawn: no body needs a drawn ground height. Keep `left` invalidation so
+            // a walker that leaves its character's last spot does not reuse that sink if
+            // it later returns there (`PhysState::standing_drawn_feet`, #2149).
+            phys.as_deref_mut().map_or(w.feet, |p| {
+                p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| {
+                    p.clear_left_if_moved(r.actor.0, w.feet);
+                    w.feet
+                })
+            })
         } else {
             phys.as_deref_mut().map_or(w.feet, |p| p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| p.standing_drawn_feet(r.actor.0, w.feet, on_landscape)))
         };
@@ -5396,6 +5406,13 @@ pub fn drive(
         }
     }
     crate::profile::actor_spawns(spawn_stats.equipment_spawns, spawn_stats.record_spawns);
+}
+
+/// `NVF_FEET_DRAWN=0` works out [`nvf_play::phys::PhysState::standing_drawn_feet`] for
+/// undrawn residents as before, to compare.
+fn feet_drawn_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_FEET_DRAWN").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The residents' state when the app exits (smoke tests read it).
