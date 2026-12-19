@@ -30,6 +30,8 @@
 //! CPU times are the thread's own (`CLOCK_THREAD_CPUTIME_ID`, Linux only; elsewhere they read 0).
 //! Without the variable nothing is added to the app.
 
+mod parts;
+
 use bevy::prelude::*;
 use bevy::render::renderer::{render_system, RenderQueue};
 use bevy::render::{Render, RenderApp, RenderSystems};
@@ -180,6 +182,7 @@ impl Plugin for SyncLogPlugin {
         if !on() {
             return;
         }
+        parts::install(app.world_mut());
         // The render world's extract, on the main thread inside the hand-off: wrapped here,
         // before pipelined rendering's `cleanup` moves the render app to its thread.
         let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
@@ -193,6 +196,7 @@ impl Plugin for SyncLogPlugin {
 }
 
 fn main_begin(mut began: ResMut<MainBegan>) {
+    parts::begin();
     #[cfg(target_os = "linux")]
     if let Some(q) = &mut began.1.0 {
         q.begin();
@@ -259,6 +263,7 @@ fn report(
                 "sync slow frame: {ms:.1} ms (frame {}); main {main:.1} (cpu {main_cpu:.1}); hand-off {hand:.1} (cpu {hand_cpu:.1}), extract {ext:.1} (cpu {ext_cpu:.1}); render {render:.1} (cpu {render_cpu:.1}); image taken {acquire:.1}, presented {present:.1}; GPU {gpu:.1}",
                 frame.0
             );
+            parts::report(frame.0);
             #[cfg(target_os = "linux")]
             if let Some(q) = &began.1.0 {
                 if let Some(ns) = q.elapsed {
