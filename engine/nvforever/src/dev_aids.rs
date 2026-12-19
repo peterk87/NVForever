@@ -24,6 +24,12 @@ pub fn var(name: &str) -> Option<String> {
     if ON { std::env::var(name).ok() } else { None }
 }
 
+/// Whether a local performance switch is on: yes, unless its variable is `0`. Not an aid: it is
+/// read in release builds too, so that a change can be timed or turned off without a new build.
+pub(crate) fn perf_switch(name: &str) -> bool {
+    std::env::var(name).map_or(true, |v| v.trim() != "0")
+}
+
 /// A finite tuning value within the aid's range. Invalid inputs keep its default.
 pub(crate) fn bounded(name: &str, default: f32, range: std::ops::RangeInclusive<f32>) -> f32 {
     bounded_text(name, var(name).as_deref(), default, range)
