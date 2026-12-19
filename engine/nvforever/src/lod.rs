@@ -810,13 +810,23 @@ fn terrain_mesh(mesh: &Mesh, trim: Option<Trim>, skirt: f32) -> Option<Mesh> {
         }
     }
     let mut out = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-    for (id, values) in mesh.attributes() {
-        out.insert_attribute(*id, values.clone());
+    let indexed = index_skirts();
+    if !indexed {
+        for (id, values) in mesh.attributes() {
+            out.insert_attribute(*id, values.clone());
+        }
     }
     let first_skirt = new_pos.len();
     let mut copies: Vec<usize> = Vec::new();
     if skirt > 0.0 {
-        for (a, b) in open_edges(&idx) {
+        let edges = if indexed { indexed_edges(&idx, first_skirt) } else { None };
+        let edges = edges.unwrap_or_else(|| open_edges(&idx));
+        if indexed {
+            new_pos.reserve(2 * edges.len());
+            copies.reserve(2 * edges.len());
+            idx.reserve(6 * edges.len());
+        }
+        for (a, b) in edges {
             let (a2, b2) = ((new_pos.len()) as u32, (new_pos.len() + 1) as u32);
             for v in [a, b] {
                 let p = new_pos[v as usize];
@@ -827,11 +837,15 @@ fn terrain_mesh(mesh: &Mesh, trim: Option<Trim>, skirt: f32) -> Option<Mesh> {
             idx.extend_from_slice(&[a, a2, b2, a, b2, b]);
         }
     }
-    if !copies.is_empty() {
-        // The hanging vertices repeat their edge vertex's attributes (UVs).
-        let used: Vec<usize> = (0..first_skirt).chain(copies.iter().copied()).collect();
+    if indexed || !copies.is_empty() {
+        // Hanging vertices repeat the source UVs and any other custom attributes.
+        // Positions, normals and tangents are replaced below in their entirety.
+        let used = (!copies.is_empty()).then(|| (0..first_skirt).chain(copies).collect::<Vec<_>>());
         for (id, values) in mesh.attributes() {
-            out.insert_attribute(*id, gather(values, &used));
+            if indexed && [Mesh::ATTRIBUTE_POSITION.id, Mesh::ATTRIBUTE_NORMAL.id, Mesh::ATTRIBUTE_TANGENT.id].contains(&id.id) {
+                continue;
+            }
+            out.insert_attribute(*id, used.as_ref().map_or_else(|| values.clone(), |u| gather(values, u)));
         }
     }
     let n = new_pos.len();
@@ -842,6 +856,57 @@ fn terrain_mesh(mesh: &Mesh, trim: Option<Trim>, skirt: f32) -> Option<Mesh> {
     out.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1.0, 0.0, 0.0, 1.0]; n]);
     out.insert_indices(Indices::U32(idx));
     Some(out)
+}
+
+/// NVF_INDEX_SKIRTS=0 turns this off: use the low vertex as a short adjacency list.
+fn index_skirts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_INDEX_SKIRTS").is_ok_and(|s| s.trim() == "0"))
+}
+
+/// The edge list in triangle order. A skirt's vertex numbers depend on that order.
+/// A triangle here has three adjacent pairs with either orientation. Put each pair
+/// under its lower vertex, and remember whether it was encountered more than once.
+/// Fall back to the general counter on sparse or pathologically connected meshes.
+fn indexed_edges(idx: &[u32], vertices: usize) -> Option<Vec<(u32, u32)>> {
+    const END: u32 = u32::MAX;
+    struct Edge {
+        a: u32,
+        b: u32,
+        previous: u32,
+        shared: bool,
+    }
+
+    if vertices > idx.len().saturating_mul(2) || idx.len() >= END as usize {
+        return None;
+    }
+    let mut first = vec![END; vertices];
+    let mut edges: Vec<Edge> = Vec::with_capacity(idx.len() / 2 + idx.len() / 16 + 8);
+    for t in idx.as_chunks::<3>().0 {
+        'side: for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let head = first.get_mut(a.min(b) as usize)?;
+            let mut next = *head;
+            let mut visited = 0;
+            while next != END {
+                let edge = &mut edges[next as usize];
+                if edge.a.max(edge.b) == a.max(b) {
+                    edge.shared = true;
+                    continue 'side;
+                }
+                visited += 1;
+                // Recorded terrain has up to 60 different neighbours
+                // under a single endpoint. Bound malformed fans separately.
+                if visited == 64 {
+                    return None;
+                }
+                next = edge.previous;
+            }
+            let previous = *head;
+            *head = edges.len() as u32;
+            edges.push(Edge { a, b, previous, shared: false });
+        }
+    }
+    Some(edges.iter().filter(|e| !e.shared).map(|e| (e.a, e.b)).collect())
 }
 
 /// Edges used by one triangle only, in that triangle's winding order (the triangle on
@@ -2159,6 +2224,25 @@ mod tests {
         assert!(materials.get(&a).is_some_and(|m| m.base.base_color_texture.is_none() && m.base.base_color != Color::WHITE));
         assert!(describe_base(&materials.get(&a).unwrap().base).starts_with("base colour sRGB 0.45 0.42 0.38, no base texture"));
         assert!(fallback_for(&mut materials, &Handle::default()).is_none(), "no source material: none");
+    }
+
+    #[test]
+    fn indexed_skirts_keep_winding_and_order_across_cuts_and_repeated_edges() {
+        for idx in [
+            &[][..],
+            &[1, 0, 3],
+            &[3, 1, 4, 3, 4, 2, 0, 1, 4],
+            &[0, 2, 1, 2, 0, 3, 2, 0, 4],
+            &[1, 1, 1, 1, 0, 2, 2, 0, 1],
+            &[4, 2, 3, 1, 2, 3, 2, 4],
+        ] {
+            let n = idx.iter().max().map_or(0, |v| *v as usize + 1);
+            assert_eq!(indexed_edges(idx, n).unwrap(), open_edges(idx));
+        }
+        assert!(indexed_edges(&[0, 1, 2], 10_000).is_none());
+        let fan: Vec<u32> = (1..=64).flat_map(|x| [0, x, x + 1]).collect();
+        assert_eq!(indexed_edges(&fan[..63 * 3], 65).unwrap(), open_edges(&fan[..63 * 3]));
+        assert!(indexed_edges(&fan, 66).is_none());
     }
 
     #[test]
