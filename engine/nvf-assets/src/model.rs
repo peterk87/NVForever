@@ -1121,8 +1121,13 @@ impl ModelCache {
     pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits) -> usize {
         use crate::release::held_beyond;
         let copies = self.mesh_copies();
-        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m, &copies))));
-        let drop = s.models.sweep_timed(now, entries.collect::<Vec<_>>(), keep.secs, keep.max, |_| None);
+        // The map has unique keys. sweep_timed forgets a key we omit, so
+        // live models need no path copy and stop aging on the same sweep.
+        let entries = self.map.iter().filter_map(|(k, m)| {
+            let m = m.as_ref()?;
+            (!model_in_use(m, &copies)).then(|| (k.clone(), false))
+        });
+        let drop = s.models.sweep_timed(now, entries, keep.secs, keep.max, |_| None);
         for (k, since) in &drop {
             self.forget_geometry(k);
             if let Some(Some(m)) = self.map.remove(k) {
