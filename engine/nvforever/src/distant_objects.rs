@@ -854,6 +854,8 @@ pub struct DistantState {
     tris_of: HashMap<String, u64>,
     /// The one rebuilt cell allowed to count without its predecessor's share ([`admits`]).
     credit: Option<Grid>,
+    /// While only the replacement holding credit can make progress.
+    wait_for_fade: Option<FadeWait>,
     /// The cells in a stable order and where the re-judge scan goes on from
     /// ([`queue_rebuilds`]); `cells_rev` counts the changes of the cell set.
     scan: Vec<Grid>,
@@ -875,6 +877,8 @@ pub struct DistantState {
     settled: Settle,
     /// Why the last full pass was not `quiet` ([`DistantState::busy_reason`]).
     why_busy: &'static str,
+    /// Only between a one-fade advance and its range pass this frame.
+    one_fade: bool,
     fade_dirty: bool,
     /// Some cell's range depends on the eye's distance (fading or covered), and the eye at
     /// [`fade_distant`]'s last pass: while one does, a moved eye is a reason for a pass.
@@ -941,6 +945,7 @@ impl DistantState {
         }
         self.judged = None;
         self.credit = None;
+        self.wait_for_fade = None;
         self.want_for = None;
         self.cells_rev += 1;
         self.quiet = false;
@@ -1131,6 +1136,7 @@ pub fn stream(
     (children, refs): (Query<&Children>, Query<&nvf_play::RefVisual>),
 ) {
     let st = &mut *state;
+    st.one_fade = false;
     let reach = if lod.enabled { graphics.distant_objects.reach() } else { 0 };
     if reach == 0 && st.idle() {
         return;
@@ -1164,6 +1170,7 @@ pub fn stream(
         st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
         return;
     }
+    let waiting = st.wait_for_fade.take().filter(|_| st.settled == settle && changed.is_empty());
     st.settled = settle;
     st.quiet = false;
     st.fade_dirty = true;
@@ -1221,6 +1228,18 @@ pub fn stream(
         rate: if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 },
         clamp_reach: if reach > 0 { reach } else { st.fade_reach },
     };
+    if let Some(wait) = waiting.filter(|w| w.matches(&streamer, &ring, sim.is_some())) {
+        if advance_one_fade(st, &frame) {
+            // Keep the shared allowance's pressure signal. No queued work
+            // was executed. fade_distant still sees fade_dirty this frame.
+            if let Some(p) = pace.as_deref() { let _ = p.time(SPAWN_BUDGET); }
+            st.one_fade = true;
+            st.wait_for_fade = Some(wait);
+            st.want = want;
+            st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
+            return;
+        }
+    }
     advance_cells(&mut commands, st, &frame, &want, &cover, &cover_full);
     if reach == 0 {
         // Off: the cells fade out through the frames above; one line once the last is gone.
@@ -1317,6 +1336,9 @@ pub fn stream(
     let skip = |e: &Entry| streamer.model_overrides.contains_key(&e.p.form_id) || !full_detail::drawn_for_enable_state(e.enabled, e.p.deleted(), simulated);
     let mut waiting = 0usize;
     let mut stopped = false;
+    let queue_only = !progressed && !todo.is_empty();
+    let queued = todo.len();
+    let mut blocked = 0usize;
     for (c, replaces) in todo {
         if (progressed && Instant::now() >= deadline) || waiting >= PREFETCH_CELLS {
             stopped = true;
@@ -1344,6 +1366,7 @@ pub fn stream(
                 if st.credit.is_some_and(|held| held != c)
                     && s.credit_wait.as_ref().is_some_and(|w| w.matches(&list, now, segment, simulated, refused_fits)) {
                     st.rebuild.insert(c);
+                    blocked += 1;
                     continue;
                 }
             }
@@ -1408,6 +1431,15 @@ pub fn stream(
     // blocks, stamp, reach and cells now, every wanted cell drawn at rest and judged for
     // now, so the next frames with the same inputs need do nothing.
     let busy = stopped || settle.ring_moving || settle.loaded_fading || waiting > 0;
+    if queue_only && blocked == queued && !busy && !settle.streaming && wait_for_fade_enabled()
+        && only_fade_left(st, &want, now, &blocks)
+    {
+        st.wait_for_fade = Some(FadeWait {
+            simulated,
+            loaded: streamer.loaded.keys().copied().collect(),
+            ring: ring.cells.keys().copied().collect(),
+        });
+    }
     st.quiet = layer_quiet(st, busy, &want, now, &blocks);
     if !st.quiet {
         st.why_busy = busy_reason(st, (stopped, settle.ring_moving, settle.loaded_fading, waiting), &want, now, &blocks);
@@ -1572,6 +1604,76 @@ fn rejudge(commands: &mut Commands, st: &mut DistantState, now: Stamp, blocks: &
             drop_unlisted(commands, st, c, fading);
         }
     }
+}
+
+/// A complete pass found only replacements waiting for one predecessor to
+/// finish fading. Settle already checks world, centre, block revision, counts
+/// and whether any near cover is moving. A cover can move without changing
+/// its count, so keep its keys too. The lists and plans are owned by stream.
+struct FadeWait {
+    simulated: bool,
+    loaded: Vec<Grid>,
+    ring: Vec<Grid>,
+}
+
+impl FadeWait {
+    fn matches(&self, streamer: &Streamer, ring: &FullDetailRing, simulated: bool) -> bool {
+        self.simulated == simulated
+            && self.loaded.len() == streamer.loaded.len()
+            && self.ring.len() == ring.cells.len()
+            && self.loaded.iter().all(|c| streamer.loaded.contains_key(c))
+            && self.ring.iter().all(|c| ring.cells.contains_key(c))
+    }
+}
+
+fn wait_for_fade_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_DISTANT_WAIT_FADE").as_deref() == Ok("1"))
+}
+
+/// Only after an entire queue hit valid credit waits with no spawns or new
+/// plans. Check the cells outside the queue too. A completed scan alone
+/// cannot exclude another fade, a pending refusal or a cell with no list.
+fn only_fade_left(st: &DistantState, want: &[Grid], now: Stamp, blocks: &BlockContents) -> bool {
+    let Some(held) = st.credit else { return false };
+    let key = ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev };
+    st.spawning.is_empty()
+        && st.listing.is_empty()
+        && st.dying.is_empty()
+        && st.fitting.is_none()
+        && !st.fit_wanted
+        && !st.lists_changed
+        && scan_complete(st, key)
+        && st.cells.get(&held).is_some_and(|s| s.old.is_some() && !s.under && !s.leaving && s.level < 1.0)
+        && st.cells.iter().all(|(&c, s)| {
+            c == held || (!s.leaving && s.old.is_none() && s.level == 1.0
+                && (st.rebuild.contains(&c) || cell_settled(s, now, blocks.segment(c))))
+        })
+        && want.iter().all(|c| st.cells.contains_key(c) && st.listed.contains_key(c))
+}
+
+/// One step of advance_cells, with this frame's rate. Leave the final step
+/// entirely to advance_cells so the next replacement may start that frame.
+fn advance_one_fade(st: &mut DistantState, f: &CellFrame) -> bool {
+    let Some(c) = st.credit else { return false };
+    let Some(s) = st.cells.get_mut(&c) else { return false };
+    if !f.fading || s.old.is_none() || s.under || s.leaving || !crossfade_ok(c, f.centre, f.clamp_reach) {
+        return false;
+    }
+    let next = (s.level + f.rate).clamp(0.0, 1.0);
+    if next >= 1.0 || !next.is_finite() {
+        return false;
+    }
+    s.level = next;
+    true
+}
+
+/// Only in a one-fade frame. The cover keys were compared after an entire
+/// pass with all covers at rest. A reference that moved between the passes
+/// lost its applied range in fade_distant and must be visited again.
+fn unchanged_edge(s: &CellState, reach: i32) -> bool {
+    !s.under && s.old.is_none() && s.level == 1.0
+        && s.applied.is_some_and(|a| a.range == DistantRange::Edge && a.reach == reach && a.zone == 0)
 }
 
 /// Whether the layer can sleep after this frame ([`stream`]): not `busy` (the frame's
@@ -2101,8 +2203,12 @@ pub fn fade_distant(
     let reach = if st.reach > 0 { st.reach } else { st.fade_reach.max(1) };
     let mut changed = false;
     let mut watch = false;
+    let one_fade = std::mem::take(&mut st.one_fade);
     let mut new_meshes = Vec::new();
     for (c, s) in &mut st.cells {
+        if one_fade && unchanged_edge(s, reach) {
+            continue;
+        }
         let cover = (streamer.loaded.contains_key(c) || ring.cells.contains_key(c)).then(|| scenery_level(streamer.cell_level(*c), &ring.cells, *c));
         let want = distant_range(s.level, cover);
         // The eye a distance-dependent range is measured from ([`band_range`], [`under_range`]).
@@ -3174,6 +3280,138 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_paused_fade_releases_the_credit_on_exactly_the_same_frame() {
+        let c = (4, 1);
+        let make = || {
+            let mut st = DistantState { credit: Some(c), reach: REACH_NEAR, ..default() };
+            let mut s = drawn_cell(100, Some(40));
+            s.level = 0.0;
+            st.cells.insert(c, s);
+            st
+        };
+        let world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &world);
+        for rate in [0.0005, 0.019, 0.125, 0.333, 0.5, 1.0, 2.0] {
+            let (mut slow, mut fast) = (make(), make());
+            let mut steps = 0;
+            while slow.credit.is_some() {
+                steps += 1;
+                assert!(steps < 4096);
+                let f = CellFrame { centre: (0, 0), inner: 2, reach: REACH_NEAR, shrank: false, fading: true, rate, clamp_reach: REACH_NEAR };
+                advance_cells(&mut commands, &mut slow, &f, &[c], &|_| None, &|_| false);
+                let paused = advance_one_fade(&mut fast, &f);
+                assert_eq!(paused, slow.credit.is_some());
+                if !paused {
+                    advance_cells(&mut commands, &mut fast, &f, &[c], &|_| None, &|_| false);
+                }
+                assert_eq!(fast.credit, slow.credit);
+                assert_eq!(fast.cells[&c].level.to_bits(), slow.cells[&c].level.to_bits());
+                assert_eq!(fast.cells[&c].old.is_some(), slow.cells[&c].old.is_some());
+                assert_eq!(fast.budget(), slow.budget());
+                assert_eq!(fast.dying, slow.dying);
+            }
+        }
+    }
+
+    #[test]
+    fn one_credit_cannot_put_another_cells_work_to_sleep() {
+        let mut st = DistantState { reach: REACH_NEAR, ..default() };
+        let (a, b, c) = ((4, 0), (5, 0), (6, 0));
+        let want = [a, b, c];
+        let now = Stamp::default();
+        let mut blocks = BlockContents::default();
+        for p in want {
+            st.cells.insert(p, drawn_cell(1, (p == a).then_some(1)));
+            st.listed.insert(p, Arc::new(CellList::default()));
+        }
+        st.credit = Some(a);
+        st.cells.get_mut(&a).unwrap().level = 0.5;
+        st.rebuild.insert(b);
+        st.cells.get_mut(&b).unwrap().dirty = true;
+        st.scan_for = Some(ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev });
+        assert!(!only_fade_left(&st, &want, now, &blocks), "incomplete lap");
+        st.scan_seen = want.len();
+        assert!(only_fade_left(&st, &want, now, &blocks));
+        st.cells.get_mut(&c).unwrap().dirty = true;
+        assert!(!only_fade_left(&st, &want, now, &blocks), "unqueued work");
+        st.cells.get_mut(&c).unwrap().dirty = false;
+        st.cells.get_mut(&c).unwrap().level = 0.8;
+        assert!(!only_fade_left(&st, &want, now, &blocks), "another fade");
+        st.cells.get_mut(&c).unwrap().level = 1.0;
+        st.fit_wanted = true;
+        assert!(!only_fade_left(&st, &want, now, &blocks));
+        st.fit_wanted = false;
+        assert!(only_fade_left(&st, &want, now, &blocks));
+        blocks.set_for_test((4, 0), 1);
+        assert!(!only_fade_left(&st, &want, now, &blocks), "block change");
+    }
+
+    #[test]
+    fn a_change_of_cover_with_the_same_count_wakes_the_queue() {
+        let mut streamer = test_streamer();
+        streamer.loaded = HashMap::from([((1, 2), Entity::PLACEHOLDER)]);
+        let ring = FullDetailRing::default();
+        let wait = FadeWait { loaded: vec![(1, 2)], ring: Vec::new(), simulated: true };
+        assert!(wait.matches(&streamer, &ring, true));
+        assert!(!wait.matches(&streamer, &ring, false));
+        streamer.loaded = HashMap::from([((2, 1), Entity::PLACEHOLDER)]);
+        assert!(!wait.matches(&streamer, &ring, true));
+    }
+
+    #[test]
+    fn a_fade_wait_gives_back_a_disabled_or_released_fade_without_consuming_time() {
+        let c = (4, 1);
+        let mut st = DistantState { credit: Some(c), reach: REACH_NEAR, ..default() };
+        let mut replacement = drawn_cell(100, Some(40));
+        replacement.level = 0.25;
+        st.cells.insert(c, replacement);
+        let mut f = CellFrame { centre: (0, 0), inner: 2, reach: REACH_NEAR, shrank: false, fading: false, rate: 0.1, clamp_reach: REACH_NEAR };
+        assert!(!advance_one_fade(&mut st, &f));
+        f.fading = true;
+        f.clamp_reach = 3;
+        assert!(!advance_one_fade(&mut st, &f));
+        f.clamp_reach = REACH_NEAR;
+        f.rate = 0.75;
+        assert!(!advance_one_fade(&mut st, &f));
+        f.rate = f32::NAN;
+        assert!(!advance_one_fade(&mut st, &f));
+        f.rate = 0.1;
+        st.cells.get_mut(&c).unwrap().under = true;
+        assert!(!advance_one_fade(&mut st, &f));
+        st.cells.get_mut(&c).unwrap().under = false;
+        st.cells.get_mut(&c).unwrap().leaving = true;
+        assert!(!advance_one_fade(&mut st, &f));
+        st.cells.get_mut(&c).unwrap().leaving = false;
+        st.cells.get_mut(&c).unwrap().old = None;
+        assert!(!advance_one_fade(&mut st, &f));
+        assert_eq!(st.cells[&c].level.to_bits(), 0.25f32.to_bits());
+    }
+
+    #[test]
+    fn distance_fade_only_skips_unchanged_edges() {
+        let mut s = drawn_cell(1, None);
+        s.level = 1.0;
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.applied = Some(Applied { range: DistantRange::Edge, reach: REACH_NEAR, zone: 0, eye: None });
+        assert!(unchanged_edge(&s, REACH_NEAR));
+        assert!(!unchanged_edge(&s, REACH_NEAR + 1));
+        s.under = true;
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.under = false;
+        s.level = 0.98;
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.level = 1.0;
+        s.applied.as_mut().unwrap().range = DistantRange::Under(1);
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.applied.as_mut().unwrap().range = DistantRange::Own(1);
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.applied.as_mut().unwrap().range = DistantRange::Edge;
+        s.old = drawn_cell(1, Some(1)).old;
+        assert!(!unchanged_edge(&s, REACH_NEAR));
     }
 
     /// A drawn cell for the lifecycle tests, with its full models' triangles and those of
