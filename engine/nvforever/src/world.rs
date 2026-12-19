@@ -2599,7 +2599,12 @@ pub fn travel(
     // caches are pressed and the release sweep (`Last`, this frame: the despawns above are
     // applied at the end of `Update`) drops what the place left alone used, behind the
     // loading screen, before the place entered loads; the load is then watched.
-    crate::memory_budget::at_travel(budget.as_deref_mut(), trim.as_deref_mut(), limits.as_deref_mut());
+    // A door's place left stays next to the player and is kept while there is room.
+    let near = budget.as_deref_mut().is_some_and(|b| {
+        b.leaving(world.world, streamer.centre.filter(|_| streamer.interior.is_none()));
+        b.stays_near(t.world.unwrap_or(world.world), t.interior.is_none().then(|| cell_of(t.feet[0], t.feet[1])))
+    });
+    crate::memory_budget::at_travel(budget.as_deref_mut(), trim.as_deref_mut(), limits.as_deref_mut(), near);
     // The destination appears at once, as after a loading screen.
     streamer.fades.clear();
     streamer.settled = false;
