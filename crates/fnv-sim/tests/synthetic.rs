@@ -1841,6 +1841,23 @@ fn scripted_activation_leaves_placed_mines_alone() {
     assert!(matches!(w.activate(p, id(MINE_REF)).unwrap().outcome, Outcome::Disarmed { placed: Some(_), .. }));
 }
 
+/// An owner a script gave a container outlasts its reset (Contreras's stash); the rest of it
+/// is as authored, and so is a container no script gave one.
+#[test]
+fn a_scripted_owner_outlasts_a_containers_reset() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let authored = f.refs.get(id(SAFE_REF)).unwrap().owner;
+    w.remove_item(id(SAFE_REF), id(CAPS), 3).unwrap();
+    w.get(id(SAFE_REF)).unwrap().extra.owner = Some(id(PISTOL));
+    assert_eq!(w.reset_containers(id(CELL_A)), vec![id(SAFE_REF)]);
+    assert_eq!(w.get(id(SAFE_REF)).unwrap().extra.owner, Some(id(PISTOL)));
+    assert_eq!(w.item_count(id(SAFE_REF), id(CAPS)).unwrap(), 3);
+    w.get(id(SAFE_REF)).unwrap().extra.owner = authored;
+    w.reset_containers(id(CELL_A));
+    assert!(w.peek(id(SAFE_REF)).is_none());
+}
+
 #[test]
 fn respawning_containers_refill_after_the_delay() {
     // The cell respawn alone: the safe is also a merchant container in the fixture, and
