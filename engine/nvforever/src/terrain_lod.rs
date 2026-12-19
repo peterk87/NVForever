@@ -53,6 +53,7 @@
 //!   revision counts the swaps; [`TerrainLod::settled_revision`] tells the wireframe which
 //!   one it can say it outlined.
 
+use nvf_assets::read_pool::ReadClass;
 use crate::terrain::{build_quadrant, spawn_quadrant, QuadMeshes, TerrainCtx, TerrainMaterials, TerrainSource};
 use crate::fade;
 use crate::world::{bevy_to_game, Streamer, WorldData};
@@ -494,7 +495,8 @@ pub fn update_terrain_lod(
             if let Ok(cam) = camera.single() {
                 let g = bevy_to_game(cam.translation());
                 let started = nvf_play::perf_probe::on().then(Instant::now);
-                let plan = lod.plan(Vec2::new(g.x, g.y));
+                let cam = Vec2::new(g.x, g.y);
+                let plan = lod.plan(cam);
                 if let Some(t) = started {
                     use nvf_play::perf_probe::{add, K};
                     add(K::TerrainNs, t.elapsed().as_nanos() as u64);
@@ -504,11 +506,14 @@ pub fn update_terrain_lod(
                     add(K::TerrainJobs, plan.len() as u64);
                 }
                 if !plan.is_empty() {
+                    // The batch is swapped in as one: all of it at its nearest quadrant's place.
+                    let nearest = plan.iter().map(|(e, q, _)| quadrant_distance(lod.cells[e].source.origin, *q, cam)).fold(f32::INFINITY, f32::min);
+                    let place = crate::world::behind_cells(ReadClass::Near, (nearest / (2.0 * QUADRANT_SIZE)).ceil() as u32);
                     let jobs = plan
                         .into_iter()
                         .map(|(e, q, draw)| {
                             let src = lod.cells[&e].source.clone();
-                            let task = nvf_assets::read_pool::spawn_measured(async move { build_quadrant(&src.land, &src.surface, &src.layers, q, draw, src.origin, src.tile) });
+                            let (task, _) = nvf_assets::read_pool::spawn_at(place, async move { build_quadrant(&src.land, &src.surface, &src.layers, q, draw, src.origin, src.tile) });
                             ((e, q, draw), task)
                         })
                         .collect();

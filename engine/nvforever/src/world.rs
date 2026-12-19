@@ -1522,6 +1522,19 @@ pub(crate) fn cell_priority(c: (i32, i32), centre: (i32, i32), near: i32) -> Rea
     ReadPriority::new(class, steps.saturating_mul(1000).saturating_add(dx.saturating_add(dy)))
 }
 
+/// The read queue's place for work that only improves what is already drawn (`Near`: the
+/// near ground's redraws) or is far away (`Far`: distant objects and trees), behind the
+/// cells read at the same distance [local perf, next4]. Asked for without a place it went
+/// ahead of every cell but the player's own. `NVF_READ_ORDER=0` does that again, to compare.
+pub(crate) fn behind_cells(class: ReadClass, steps: u32) -> ReadPriority {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("NVF_READ_ORDER").map_or(true, |v| v.trim() != "0")) {
+        ReadPriority::new(class, steps.saturating_mul(1000).saturating_add(500))
+    } else {
+        ReadPriority::default()
+    }
+}
+
 /// Grid coordinates within `inner..=ring` Chebyshev steps of `centre`, ordered nearest
 /// first (Chebyshev ring then Manhattan distance, matching `stream`'s admission order) so
 /// arrival and inner cells are listed and their models queued ahead of outer rings.
