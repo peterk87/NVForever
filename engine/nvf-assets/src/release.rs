@@ -105,12 +105,27 @@ pub const BYTE_BOUND_MIN_AGE_SECS: f64 = 10.0;
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextureByteBound(pub Option<u64>);
 
+/// How GPU memory is let go little by little and not in one sweep (nvforever
+/// `memory_budget.rs` sets it).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EaseUnused {
+    /// Each sweep lets some unused models and actor parts go before their keep time
+    /// ([`EASE_STEP`]). Their textures follow as unused ones ([`TextureByteBound`]).
+    pub models: bool,
+    /// The byte bound lets no more than this many bytes go at a sweep (and one texture).
+    pub textures: Option<u64>,
+}
+
+/// Unused entries an easing sweep lets go at most beside the aged ones, and how many it
+/// leaves [design: as many as stay under pressure].
+pub const EASE_STEP: usize = 128;
+
 /// Adds the sweep (the game; the viewer keeps everything it loaded).
 pub struct AssetReleasePlugin;
 
 impl Plugin for AssetReleasePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Sweeps>().init_resource::<KeepLimits>().init_resource::<GpuLedger>().init_resource::<TravelTrim>().init_resource::<TextureByteBound>().add_systems(Last, release_unused);
+        app.init_resource::<Sweeps>().init_resource::<KeepLimits>().init_resource::<GpuLedger>().init_resource::<TravelTrim>().init_resource::<TextureByteBound>().init_resource::<EaseUnused>().add_systems(Last, release_unused);
     }
 }
 
@@ -118,6 +133,10 @@ impl Plugin for AssetReleasePlugin {
 #[derive(Debug, Default)]
 pub struct Unused<K> {
     since: HashMap<K, f64>,
+    /// [`EaseUnused::models`], for the cache these are of.
+    ease: bool,
+    /// [`EaseUnused::textures`], likewise.
+    step: Option<u64>,
 }
 
 impl<K: Hash + Eq + Clone> Unused<K> {
@@ -160,6 +179,7 @@ impl<K: Hash + Eq + Clone> Unused<K> {
         }
         // Keys no longer cached (dropped elsewhere) are forgotten.
         self.since.retain(|k, _| seen.contains_key(k));
+        let keep_max = if self.ease { keep_max.min(seen.len().saturating_sub(EASE_STEP).max(EASE_STEP)) } else { keep_max };
         // The usual sweep only updates ages. Sorting is useful only when
         // something must leave, by age or by count.
         if !expired && seen.len() <= keep_max {
@@ -183,6 +203,8 @@ impl<K: Hash + Eq + Clone> Unused<K> {
     /// One pass over the unused keys when under the bound; sorting only when over it.
     pub fn over_bytes(&mut self, now: f64, bound: u64, min_age: f64, mut bytes: impl FnMut(&K) -> u64) -> Vec<(K, u64)> {
         let mut total: u64 = self.since.keys().map(&mut bytes).sum();
+        // A step at a time: what a model let go is counted as unused only a sweep later.
+        let bound = self.step.map_or(bound, |s| bound.max(total.saturating_sub(s)));
         if total <= bound {
             return Vec::new();
         }
@@ -529,14 +551,15 @@ struct Sweeps {
 }
 
 /// What a sweep counts and is told beside the caches: the keep limits, the images (for
-/// the ledger's sizes and the byte bound's), the ledger, a travel trim asked for and the
-/// byte bound on unused textures.
+/// the ledger's sizes and the byte bound's), the ledger, a travel trim asked for, the
+/// byte bound on unused textures and whether unused models are eased out.
 type SweepAsks<'w> = (
     Option<Res<'w, KeepLimits>>,
     Option<Res<'w, Assets<Image>>>,
     Option<ResMut<'w, GpuLedger>>,
     Option<ResMut<'w, TravelTrim>>,
     Option<Res<'w, TextureByteBound>>,
+    Option<Res<'w, EaseUnused>>,
 );
 
 fn release_unused(
@@ -546,7 +569,7 @@ fn release_unused(
     mut parts: Option<ResMut<ActorParts>>,
     mut textures: Option<ResMut<TextureCache>>,
     materials: Option<Res<Assets<crate::NifMaterial>>>,
-    (limits, images, mut ledger, mut trim, bound): SweepAsks,
+    (limits, images, mut ledger, mut trim, bound, ease): SweepAsks,
 ) {
     s.since += time.delta_secs();
     // A travel trim's pass runs at once, whatever the time since the last sweep.
@@ -573,6 +596,8 @@ fn release_unused(
     // Models before textures: a dropped model's materials let go of their images, which
     // the texture sweep sees from the next sweep on, as unused since the model was.
     s.hints.prune(now);
+    let ease = ease.as_deref().copied().unwrap_or_default();
+    (s.models.models.ease, s.parts.ease, s.textures.step) = (ease.models, ease.models, ease.textures);
     // A trim's textures pass leaves the models and parts alone: what the place entered
     // has prepared since the first pass may wait unused for its cells, and stays.
     if !matches!(pass, Some(TrimPass::Textures(_))) {
@@ -639,6 +664,31 @@ fn release_unused(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With a step, the byte bound lets that much go at a sweep, the longest unused first.
+    #[test]
+    fn a_step_bounds_what_the_byte_bound_lets_go() {
+        let mut u = Unused { since: (0..10).map(|k| (k, f64::from(k))).collect(), step: Some(30), ..Default::default() };
+        let mut go = |bound| u.over_bytes(100.0, bound, 10.0, |_| 10).into_iter().map(|d| d.0).collect::<Vec<i32>>();
+        assert_eq!(go(0), [0, 1, 2]);
+        assert_eq!(go(60), [3], "no further than the bound");
+        assert!(go(60).is_empty());
+    }
+
+    /// Easing, a sweep lets the longest unused go a few at a time, down to a few.
+    #[test]
+    fn easing_lets_a_few_go_at_each_sweep() {
+        let mut u = Unused { ease: true, ..Default::default() };
+        let mut left: Vec<usize> = (0..400).collect();
+        let mut sizes = Vec::new();
+        for now in 0..4 {
+            let drop = u.sweep_timed(f64::from(now), left.iter().map(|&k| (k, false)), 300.0, 2048, |&k| Some(k as f64 - 400.0));
+            assert!(drop.iter().map(|d| d.0).eq(left.iter().copied().take(drop.len())), "the longest unused first");
+            left.drain(..drop.len());
+            sizes.push(drop.len());
+        }
+        assert_eq!(sizes, [128, 128, 16, 0]);
+    }
 
     /// #5134: a material wearing a set yields its legacy look's images too (the game's normal
     /// map, specular mask and height map, in no base slot while the set is on).
