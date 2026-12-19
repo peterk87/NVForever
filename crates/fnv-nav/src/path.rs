@@ -257,6 +257,13 @@ pub const SNAP_RADIUS: f32 = 512.0;
 /// #3785) [design: a frame's budget].
 const SLOW_SEARCH_MS: f64 = 16.0;
 
+/// `NVF_NAV_JOINED=0` plans every route with drops as before, to compare
+/// ([`NavGraph::areas_joined`]).
+fn joined_check_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_NAV_JOINED").map_or(true, |v| v.trim() != "0"))
+}
+
 /// A* expands this many triangles before the first, cheap backwards search: a goal on a
 /// small island is decided long before the search spends its 10,000 expansions.
 const REVERSE_PRE_AFTER: usize = 512;
@@ -632,6 +639,45 @@ impl NavGraph {
         out
     }
 
+    /// Whether the open doors (but `excluded`) and the drops `drops` lead from area `start`
+    /// to area `goal` at all: the links [`NavGraph::route_between_with`] plans over, each
+    /// area looked at once, so where this says no that has no route either. Looked for from
+    /// both ends in turn, an area each: an actor shut in, or a goal shut off, is known after
+    /// the few areas on its own side.
+    fn areas_joined(&self, start: u32, goal: u32, p: &PathParams, excluded: &[(u32, usize)], drops: &HashMap<u32, Vec<u32>>) -> bool {
+        let mut drops_into: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (&from, list) in drops {
+            for &to in list {
+                drops_into.entry(to).or_default().push(from);
+            }
+        }
+        let open = |&(f, i): &(u32, usize)| !excluded.contains(&(f, i)) && self.door_open(&self.doors[&f][i], p);
+        let (mut from_start, mut from_goal) = (HashSet::from([start]), HashSet::from([goal]));
+        let (mut onward, mut back) = (vec![start], vec![goal]);
+        loop {
+            let Some(area) = onward.pop() else { return false };
+            let doors = self.area_doors.get(&area).into_iter().flatten().filter(|d| open(d)).map(|&(f, i)| self.area[self.doors[&f][i].to as usize]);
+            for to in doors.chain(drops.get(&area).into_iter().flatten().copied()).filter(|&a| a != NONE) {
+                if from_goal.contains(&to) {
+                    return true;
+                }
+                if from_start.insert(to) {
+                    onward.push(to);
+                }
+            }
+            let Some(area) = back.pop() else { return false };
+            let doors = self.incoming_doors_by_area.get(&area).into_iter().flatten().filter(|d| open(d)).map(|&(f, _)| self.area[f as usize]);
+            for from in doors.chain(drops_into.get(&area).into_iter().flatten().copied()).filter(|&a| a != NONE) {
+                if from_start.contains(&from) {
+                    return true;
+                }
+                if from_goal.insert(from) {
+                    back.push(from);
+                }
+            }
+        }
+    }
+
     /// [`NavGraph::route_between`], with `drops` ([`NavGraph::drop_links`]) joining
     /// areas too: an area counts as every area its drops reach, so a route may walk
     /// off a drop within a leg. The legs searched for it stay within one space.
@@ -647,6 +693,18 @@ impl NavGraph {
         if !p.doors || !p.opens_doors || (drops.is_none() && !self.incoming_doors_by_area.contains_key(&a_g)) {
             return None;
         }
+        // [local perf, next3] With drops every door was tried, from each spot it is come out
+        // at, before a goal nothing leads to was given up.
+        if drops.is_some_and(|drops| joined_check_on() && !self.areas_joined(a_s, a_g, p, excluded, drops)) {
+            return None;
+        }
+        self.plan_between((a_s, s_at), (a_g, g_at), p, excluded, drops)
+    }
+
+    /// [`NavGraph::route_between_with`]'s search, between two areas (and the spots in them)
+    /// no drop alone joins.
+    #[allow(clippy::type_complexity)]
+    fn plan_between(&self, (a_s, s_at): (u32, [f32; 3]), (a_g, g_at): (u32, [f32; 3]), p: &PathParams, excluded: &[(u32, usize)], drops: Option<&HashMap<u32, Vec<u32>>>) -> Option<Vec<(u32, usize)>> {
 
         // Dijkstra over doors; the goal is the node `None`.
         let mut best: HashMap<DoorKey, (f32, DoorKey)> = HashMap::new();
@@ -750,15 +808,15 @@ impl NavGraph {
         probe::searched(found.is_ok());
         probe::spent(t0.elapsed());
         // A slow search (one that ran to its limit, or searched a whole area for an
-        // unreachable place) is said at debug level with its ends and outcome, so a caller
-        // repeating one can be found (#3785).
+        // unreachable place) is said with its ends and outcome, so a caller repeating one
+        // can be found (#3785) [local perf, next3: at info level, each is a long frame].
         let ms = t0.elapsed().as_secs_f64() * 1e3;
         if ms >= SLOW_SEARCH_MS {
             let outcome = match &found {
                 Ok(path) => format!("found, {:.0} units, {} triangles searched", path.length, path.expanded),
                 Err(e) => e.to_string(),
             };
-            tracing::debug!("nav: a path search from {:?} {:.0?} to {:?} {:.0?} took {ms:.1} ms: {outcome}", from.space, from.pos, to.space, to.pos);
+            tracing::info!("nav: a path search from {:?} {:.0?} to {:?} {:.0?} took {ms:.1} ms: {outcome}", from.space, from.pos, to.space, to.pos);
         }
         found
     }
@@ -1647,6 +1705,52 @@ mod tests {
             graph.doors_towards_area(graph.area[1], &params, &[]),
             HashMap::from([(graph.area[0], vec![(0, 0)])]),
         );
+    }
+
+    /// Areas joined at random by one-way doors (some locked, one left out) and drops: the
+    /// look from both ends says there is a way exactly where the search finds a route.
+    #[test]
+    fn areas_are_joined_exactly_where_a_route_with_drops_exists() {
+        let centre = [64.0, 64.0, 0.0];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) as u32 % n
+        };
+        let (mut ways, mut none) = (0, 0);
+        for _ in 0..60 {
+            let n = 4 + below(14);
+            let links: Vec<_> = (0..1 + below(n * 2)).map(|_| (below(n), below(n), centre)).filter(|l| l.0 != l.1).collect();
+            let mut graph = door_fixture(n, &links);
+            for door in 1..=links.len() as u32 {
+                if below(5) == 0 {
+                    graph.minimal_use_doors.insert(door);
+                }
+            }
+            let mut drops: HashMap<u32, Vec<u32>> = HashMap::new();
+            for _ in 0..below(n) {
+                let (a, b) = (graph.area[below(n) as usize], graph.area[below(n) as usize]);
+                if a != b && !drops.get(&a).is_some_and(|l| l.contains(&b)) {
+                    drops.entry(a).or_default().push(b);
+                }
+            }
+            let excluded: Vec<_> = graph.doors.keys().min().map(|&f| (f, 0)).into_iter().collect();
+            let p = PathParams::default();
+            for start in 0..n {
+                for goal in 0..n {
+                    let (a, b) = (graph.area[start as usize], graph.area[goal as usize]);
+                    if NavGraph::drop_reach(a, Some(&drops)).contains(&b) {
+                        continue;
+                    }
+                    let route = graph.plan_between((a, centre), (b, centre), &p, &excluded, Some(&drops));
+                    assert_eq!(graph.areas_joined(a, b, &p, &excluded, &drops), route.is_some(), "{start} to {goal} of {n}: {route:?}");
+                    if route.is_some() { ways += 1 } else { none += 1 }
+                }
+            }
+        }
+        assert!(ways > 200 && none > 200, "both answers came up: {ways} ways, {none} without");
     }
 
     #[test]
