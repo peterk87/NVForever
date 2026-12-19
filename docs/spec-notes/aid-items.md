@@ -174,6 +174,167 @@ What reads the temporary pool now: `GetActorValue` and conditions, the Pip-Boy's
 capacity the menus show (§12). Not yet: combat's limb pools (they read the permanent
 Health).
 
+### Temporary Health at low Health (#4345)
+
+[observed: 2026-12-13, Fallout: New Vegas 1.4.0.525 (`040020D0`), Linux x86_64,
+Steam Proton 11.0-3, xNVSE 6.4.9, JIP LN 57.30 and ShowOff 1.84; ten official
+masters (indices 0–9: FalloutNV, TribalPack, MercenaryPack, ClassicPack, CaravanPack,
+DeadMoney, HonestHearts, OldWorldBlues, LonesomeRoad, GunRunnersArsenal); isolated
+staging, a new save after leaving Doc Mitchell's house; probes in
+`tools/capture/nvse/catalogs/issue4345_health_modifier_observations.json`]. JIP's
+supplied `jip_nvse.ini` (56.24) was unchanged. The enabled `GamePatches` entries were
+`bIgnoreDTDRFix`, `bProjImpactDmgFix`, `bGameDaysPassedFix`,
+`bHardcoreNeedsFix`, `bNoFailedScriptLocks`, `bDoublePrecision`,
+`bQttSelectShortKeys`, `bVoiceModulationFix` and `bSneakBoundingBoxFix`. This is an
+extended runtime, not a measurement with those patches disabled.
+
+The local results below are **manual transcriptions from private console screenshots**,
+not text logs or automatic match expectations. Use only a disposable save. Call the
+individual functions from the console, **not** the generated loop: it neither reloads
+between controls nor waits for natural expiry. Its tick waits were not used.
+
+**NPC controls** [observed, setup above]. For each of the four controls below, reload the same save,
+enter `GSDocMitchellHouse`, place an NPC from `FalloutNV.esm:0002E29D`, set Health to 100 and
+have it consume Buffout. After about five seconds with the console closed, damage it to
+20 Health, dispel Buffout and then withdrawal, and read again after about five seconds
+with the console closed. The cases successively add withdrawal, the Toughness ability
+and an enchanted hat. `active` lists `IsSpellTarget` for Buffout, withdrawal and
+Toughness; it does not identify an individual Health effect. In `_state`, `active` is
+before damage and `dead` at low HP; in `_settled` both are after the second wait.
+Withdrawal was added, but its pre-dispel flag was still 0. The ShowOff damage getter
+can be capped (ext-showoff.md, `GetActorValueDamage`), so its readout does not prove
+the native internal damage representation.
+
+```text
+PROBE|i4345_baseline|start=160.0|perm=100.0|low=20.0|buff=16.0|wd=16.0
+PROBE|i4345_baseline_state|damage=0.0/140.0/84.0/84.0|dead=0|active=1/0/0|per=5.0
+PROBE|i4345_baseline_settled|hp=16.0|perm=100.0|damage=84.0|dead=0|active=0/0/0|per=5.0
+PROBE|i4345_withdrawal|start=160.0|perm=100.0|low=20.0|buff=16.0|wd=16.0
+PROBE|i4345_withdrawal_state|damage=0.0/140.0/84.0/84.0|dead=0|active=1/0/0|per=5.0
+PROBE|i4345_withdrawal_settled|hp=16.0|perm=100.0|damage=84.0|dead=0|active=0/0/0|per=5.0
+PROBE|i4345_ability|start=160.0|perm=100.0|low=20.0|buff=16.0|wd=16.0
+PROBE|i4345_ability_state|damage=0.0/140.0/84.0/84.0|dead=0|active=1/0/1|per=5.0
+PROBE|i4345_ability_settled|hp=16.0|perm=100.0|damage=84.0|dead=0|active=0/0/1|per=5.0
+PROBE|i4345_hat|start=160.0|perm=100.0|low=20.0|buff=16.0|wd=16.0
+PROBE|i4345_hat_state|damage=0.0/140.0/84.0/84.0|dead=0|active=1/0/1|per=6.0
+PROBE|i4345_hat_settled|hp=16.0|perm=100.0|damage=84.0|dead=0|active=0/0/1|per=6.0
+```
+
+[observed] A fifth reload repeated `i4345_hat` setup, substituting its two manual
+helpers `nvf4345_exact_transition.gek` and `nvf4345_exact_settled.gek` for the dispel
+and settled steps. This omitted the intermediate damage queries, **not** ShowOff:
+
+```text
+NVF4345EXACT hp=160.0/20.0/16.0 dead=0 wd=0 ability=1 per=6.0
+```
+
+[documented: jojokengly, [#4345](https://github.com/LootJunkieAzza/NVForever/issues/4345)
+and [#4346](https://github.com/LootJunkieAzza/NVForever/pull/4346)] The earlier report
+was for a **placed NPC**, not the player, on Windows 11 x86_64, same reported game,
+masters, xNVSE and JIP versions. The following is quoted from the issue, not a local run:
+
+```text
+PROBE|w6d7p2_17_buffout_low_hp_and_dispel_settled|bufLow(hp=160.0->20.0->1.0,dead=0)|wd(0->0)|da(tgh=1,per=6.0->6.0)|rmEnch(s=1,per=6.0)
+```
+
+Our independently written hat case used the same named extras and Buffout-then-withdrawal
+order, not the original save or callback ticks. We did not repeat the `DispelAllSpells`
+and `RemoveSpell` checks that followed the earlier Health read. Neither the reason for
+1 vs 16 nor a proportional rule can be inferred from these runs.
+
+**Player** [observed, same environment]. The `issue4345_player_*` cases followed a
+preliminary NPC test in one session without reloading between cases. Each setup used
+`ResetHealth` and `SetAV Health 100`. Call setup, damage and result in that order:
+
+- Buffout: dispel at 20 HP.
+- Natural expiry: the first wait was invalid (console open). After at least 255 seconds
+  with it closed, `IsSpellTarget` returned 0. Only the later result is quoted.
+- Black Blood Sausage (`OldWorldBlues.esm:0133B3`, file-local ID): wait 30 seconds
+  before damage, then dispel at 10 HP. The wait was intended to let a separate
+  restoration effect end; that end was not independently verified.
+
+`hp` is before use / buffed / after damage / at the later read; `damage` and `dead`
+are at low HP / at the later read. `active` is `IsSpellTarget` on the item, not a
+test of whether its Health modifier alone remains.
+
+```text
+PROBE|issue4345_player_buff_dispel|hp=100.0/160.0/20.0/1.0|perm=100.0|damage=140.0/99.0|dead=0/0|active=1
+PROBE|issue4345_player_buff_expire|hp=100.0/160.0/20.0/1.2|perm=100.0|damage=140.0/98.8|dead=0/0|active=0
+PROBE|issue4345_player_sausage_dispel|hp=100.0/125.0/10.0/1.0|perm=100.0|damage=115.0/99.0|dead=0/0|active=1
+```
+
+The delayed read cannot establish Health at the instant of expiry. Other player
+effects, perks and addictions were not controlled. No local comparison with JIP
+patches disabled, ShowOff absent or Windows was made.
+
+**NPC component readings** [observed: 2026-12-13, same staging, `i4345_avinfo`].
+Reload the original starting save per case, `coc GSDocMitchellHouse`, use `av4345.gek`
+(Wastelander) or `av4345b.gek` (Easy Pete), `prid` the printed reference. Use the
+catalog's manual console steps: `GetAVInfo Health` and `GetAVInfo Endurance` before
+use, with the bonus, at 20 HP, immediately after `Dispel` without unpausing, and
+again after about five seconds of play. For Buffout, dispel withdrawal **after** the
+immediate sample. The Damage column is the signed console component, not ShowOff's
+magnitude. Arrows in the last three columns run from low HP to immediate removal.
+
+| Case | NPC / Health override | Item | HP: before / active / low / immediate / settled | Health Temp | Health Damage | Endurance |
+|---|---|---|---|---|---|---|
+| A | Wastelander / 100 | Buffout | 100 / 160 / 20 / 16 / 16 | 60 → 0 | −140 → −84 | 8 → 5 |
+| B1 | Wastelander / none | Buffout | 25 / 85 / 20 / 1 / 1 | 60 → 0 | −65 → −24 | 8 → 5 |
+| B2 | Easy Pete / none | Buffout | 65 / 125 / 20 / 1 / 1 | 60 → 0 | −105 → −64 | 7 → 4 |
+| C1 | Wastelander / none | Black Blood Sausage | 25 / 50.06 / 20 / 1 / 1 | 25 → 0 | −30 → −24 | 5 → 5 |
+| C2 | Wastelander / 100 | Black Blood Sausage | 100 / 125.10 / 20 / 1 / 1 | 25 → 0 | −105 → −99 | 5 → 5 |
+
+[observed] All five had `GetDead = 0`. Health Computed Base stayed at the pre-use
+value, Perm at 0 and Derived at 15 (marked `Ignored` for Easy Pete). A and C2 had
+an explicit 100 override. A's first Endurance sample was 4 before the outfit bonus
+appeared; B1 already had 5. Their outfits differed. In C1/C2 `HasMagicEffect` read
+0 for `0000014E` and 1 for `00031D78` before damage. The displayed Damage remainders
+were +0.06/+0.10; `DamageAV Health 30.06`/`105.10` brought both to 20.00. These
+cases isolate removal, not how restoration above the nominal maximum works.
+
+**Matched pair** [observed: 2026-12-14, same staging, `i4345_pair25`]. Place one
+Wastelander as in B1. Before making a shared checkpoint, equip `0001CBDB`, use
+`ResetHealth` and settle. The display still read 25.01; `DamageAV Health 0.01`
+brought it to 25.00 (Damage −0.00, no override). Reload that checkpoint for **each**
+arm, not two fresh placements. On the same reference turn processing off (`tai`) to
+prevent autonomous eating, dispel the food effect `0008C551` and allow five seconds
+of play. `ShowInventory` matched before and after; `avfx.gek` (`GetActiveEffects 7`)
+showed only `00072E2D`, additionally `00015163` while buffed, then only `00072E2D`.
+Only the second arm issued `SetAV Health 25`. `GetAVInfo Health` explicitly printed
+`SetAV override: 25.00` through the final sample; the natural arm had no override
+line. Reference Base / Derived / Computed Base were 10 / 15 / 25 in both.
+
+[observed] Both reproduced **B1** at low HP and removal. Endurance was
+5 / 8 / 8 / 5 / 5 (Temp 1 / 4 / 4 / 1 / 1). Both used the same five-second waits
+with the console closed after equip and after withdrawal dispel, `DamageAV Health 65`
+and the same paused low and immediate reads. Both were alive immediately and later.
+The item flag still read 1 immediately despite Health Temp 0; it settled to 0.
+These are console samples, not frame-accurate timings. A is an earlier comparison,
+not a third arm of this pair: the pool, damage, equipment and setup also differed.
+
+[observed] Neither an override flag, 15 displayed Derived, nor losing three
+Endurance alone distinguishes A. Its 16 HP were already visible with no Health Temp
+and Damage −84, not a lingering bonus or a later heal. C1/C2 show a damage change
+without an Endurance drop. [hypothesis] A transient recalculation is possible;
+neither its existence nor an order of operations or scaling rule is established.
+
+**NVForever rule** [hypothesis]: a living actor with positive Health survives losing
+a positive, timed Health modifier from a self-applied ingestible. Apply this at release
+(including expiry or a condition ceasing to hold), not to damage, spells, equipment or
+permanent effects. The player dispels support 1 HP; expiry and other ingestibles are
+extrapolations. The natural NPCs, matched 25 override and C2 also support 1 HP
+at dispel. Only survival agrees across all reports.
+
+[design] Remove the full bonus. Only if native Health crosses from positive to **zero
+or less**, reduce stored damage just enough to retain 1 HP, never more than the actor
+had or more than the remaining pools support. Damage is stored as a positive magnitude.
+For A this gives **1 HP / 99 damage, not 16 / 84**. Keep the same bounded fallback;
+there is no separate override or Endurance rule. Do not adjust damage for positive
+results (including fractions), dead or knocked-out actors,
+already nonpositive Health or a guest's substituted Health. Commit the adjustment and
+release together before notifying value handlers. No residual bonus, separate healing
+event or change to the death state.
+
 ## 4. Potency
 
 The beneficial effects of an ingestible flagged Medicine or Food grow with the user's skill

@@ -629,7 +629,18 @@ impl Game<'_> {
         if applied == 0.0 {
             self.set_change(id, c);
         } else {
-            fa::change_effect_modifier(self, target, c, -applied, |g| g.set_change(id, c));
+            fa::change_effect_modifier(self, target, c, -applied, |g| {
+                g.set_change(id, c);
+                // #4345: only a timed, self-applied ingestible, not an ability, worn
+                // enchantment or suspended withdrawal (aid-items.md §3 [hypothesis]).
+                if c.code == crate::actor_values::HEALTH && applied > 0.0 && !c.permanent_pool
+                    && !g.is_dead(target) && g.knockout(target).is_none()
+                    && g.effects.iter().any(|e| e.id == id && !e.permanent && e.duration > 0.0
+                        && e.caster == Some(target) && g.data.sig(g.unclone(e.source)) == Some(*b"ALCH"))
+                {
+                    fa::keep_health_on_release(g, target, applied);
+                }
+            });
         }
     }
 

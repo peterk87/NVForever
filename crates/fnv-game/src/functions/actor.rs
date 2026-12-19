@@ -292,6 +292,21 @@ pub(crate) fn change_effect_modifier(
     });
 }
 
+/// Inside `change_effect_modifier`, after the full bonus is gone. Only repair a
+/// crossing of zero, without telling handlers of an intermediate value. Use native
+/// pools, not a guest's readback. The NPC fallback is a design choice (aid-items.md §3).
+pub(crate) fn keep_health_on_release(g: &mut Game, actor: FormId, applied: f64) {
+    use crate::actor_values::HEALTH;
+    if acting_value(g, actor, HEALTH).is_some() {
+        return;
+    }
+    let Ok(after) = underlying_current(g, actor, HEALTH) else { return };
+    let before = after + applied;
+    if before > 0.0 && after <= 0.0 {
+        set_damage_untold(g, actor, HEALTH, damage(g, actor, HEALTH) + after - before.min(1.0));
+    }
+}
+
 fn add_temporary_untold(g: &mut Game, actor: FormId, code: u16, d: f64) {
     let e = g.extra.entry(actor).or_default();
     let m = e.av_temporary.get(&code).copied().unwrap_or(0.0) + d;
