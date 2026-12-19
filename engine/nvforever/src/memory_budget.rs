@@ -267,7 +267,11 @@ fn press_log_on() -> bool {
 fn pressure_share(used: u64, budget: u64, filled: Option<u64>) -> f64 {
     let share = |mb: u64| mb as f64 / budget.max(1) as f64;
     let held = share(used);
-    let Some(filled) = filled.filter(|_| held > GPU_PRESSURE.0 && held <= TELL_SHARE) else { return held };
+    // While pressed, keep accepting a low fill through the hysteresis
+    // band. Giving back a block or a rise in budget can take the share
+    // held below 85% before the drop in fill is seen. Below 75% the
+    // share held alone already lets go. No new case starts pressure.
+    let Some(filled) = filled.filter(|_| held >= GPU_PRESSURE.1 && held <= TELL_SHARE) else { return held };
     let room = if held > DOOR_STOP.1 { 2 * DOOR_FREE_MB } else { DOOR_FREE_MB };
     match share(filled + OUTSIDE_BLOCKS_MB) {
         f if filled + room >= used || f > FILLED_PRESSURE.1 => held,
@@ -1674,6 +1678,21 @@ mod tests {
         assert!(now(false, 10_300, Some(7300)), "over 92 % held: twice the room");
         assert!(now(true, 10_600, Some(3000)), "almost full");
         assert_eq!(pressure_share(8000, 11_087, Some(2000)), 8000.0 / 11_087.0, "under the press share: what is held");
+    }
+
+    #[test]
+    fn returning_an_empty_block_does_not_prevent_recovery() {
+        let now = |was: bool, used: u64, b: u64, f: Option<u64>| pressed(was, &[(pressure_share(used, b, f), GPU_PRESSURE)]);
+        assert!(now(false, 9450, 11_087, Some(8537)));
+        // Same drop in live bytes, either with the empty block still
+        // held or after giving it back. Neither should stay pressed.
+        assert!(!now(true, 9450, 11_087, Some(5914)));
+        assert!(!now(true, 9194, 11_087, Some(5914)));
+        assert!(!now(true, 9450, 11_120, Some(5914)));
+        assert!(now(true, 9194, 11_087, Some(7500)));
+        assert!(now(true, 9194, 11_087, None));
+        assert!(!now(false, 9194, 11_087, Some(8150)));
+        assert!(pressed(true, &[(pressure_share(9194, 11_087, Some(5914)), GPU_PRESSURE), (0.85, RAM_PRESSURE)]));
     }
 
     /// The unused models start to go before the caches are pressed, on any card: 9450 of
