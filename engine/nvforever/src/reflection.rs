@@ -2012,4 +2012,53 @@ mod tests {
         let g = Vec3::new(10.0, 20.0, 30.0);
         assert_eq!(bevy_to_game(game_point(g)), g);
     }
+
+    #[test]
+    fn prepass_view_key_propagates_invert_culling_for_mirrored_camera() {
+        use bevy::core_pipeline::prepass::DepthPrepass;
+        use bevy::pbr::{
+            check_prepass_views_need_specialization, MeshPipelineKey, ViewKeyPrepassCache,
+        };
+        use bevy::render::camera::DirtySpecializations;
+        use bevy::render::render_resource::TextureFormat;
+        use bevy::render::view::{ColorGrading, ExtractedView, RetainedViewEntity};
+
+        let mut app = App::new();
+        app.init_resource::<ViewKeyPrepassCache>();
+        app.init_resource::<DirtySpecializations>();
+        app.add_systems(Update, check_prepass_views_need_specialization);
+
+        let spawn_view = |world: &mut World, id: u32, invert_culling: bool| {
+            let main_entity = world.spawn_empty().id();
+            let retained = RetainedViewEntity::new(main_entity.into(), None, id);
+            world.spawn((
+                ExtractedView {
+                    retained_view_entity: retained,
+                    clip_from_view: Mat4::IDENTITY,
+                    world_from_view: GlobalTransform::IDENTITY,
+                    clip_from_world: None,
+                    target_format: TextureFormat::Rgba16Float,
+                    viewport: UVec4::new(0, 0, 1280, 720),
+                    color_grading: ColorGrading::default(),
+                    invert_culling,
+                },
+                Msaa::Off,
+                DepthPrepass,
+            ));
+            retained
+        };
+
+        let normal = spawn_view(app.world_mut(), 0, false);
+        let mirrored = spawn_view(app.world_mut(), 1, true);
+        app.update();
+
+        let cache = app.world().resource::<ViewKeyPrepassCache>();
+        let normal_key = cache[&normal];
+        assert!(normal_key.contains(MeshPipelineKey::DEPTH_PREPASS));
+        assert!(!normal_key.contains(MeshPipelineKey::INVERT_CULLING));
+
+        let mirrored_key = cache[&mirrored];
+        assert!(mirrored_key.contains(MeshPipelineKey::DEPTH_PREPASS));
+        assert!(mirrored_key.contains(MeshPipelineKey::INVERT_CULLING));
+    }
 }
