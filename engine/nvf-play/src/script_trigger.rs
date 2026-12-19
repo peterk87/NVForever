@@ -208,6 +208,9 @@ pub struct Triggers {
     actors_cache_key: ActorsCacheKey,
     actors_cache_cells: BTreeSet<FormId>,
     cached_actors: Vec<(FormId, [f32; 3], f32)>,
+    /// Present actors in the loaded cells including dead ones. Positions
+    /// and scale here are the placement defaults, never values from extras.
+    present_actors: Vec<(FormId, [f32; 3], f32)>,
     /// Reusable scratch buffer for `actors_cached`.
     actors_scratch: Vec<(FormId, Capsule)>,
     /// (trigger, actor) pairs touching after the last frame.
@@ -417,6 +420,12 @@ pub fn model_shapes(objects: &[fnv_collide::CollisionObject], pos: [f32; 3], rot
 /// Fill `rt.triggers.actors_scratch` with the living present actors in loaded cells and
 /// their live capsules, caching the filtered actor list across steady frames [design].
 fn fill_actors_cached(rt: &mut Runtime, phys: &PhysState, player: Capsule) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| !std::env::var("NVF_TRIGGER_MEMBERS").is_ok_and(|s| s.trim() == "0"));
+    fill_actor_capsules(rt, phys, player, keep);
+}
+
+fn fill_actor_capsules(rt: &mut Runtime, phys: &PhysState, player: Capsule, keep: bool) {
     let g = &rt.game;
     let key = ActorsCacheKey {
         world_id: g.world.instance_id(),
@@ -426,34 +435,43 @@ fn fill_actors_cached(rt: &mut Runtime, phys: &PhysState, player: Capsule) {
         extra_rev: g.extra.rev(),
     };
     if !rt.triggers.actors_cache_valid || rt.triggers.actors_cache_key != key || rt.triggers.actors_cache_cells != g.loaded_cells {
-        let placed = g.world.placed;
-        let mut ids: BTreeSet<FormId> = BTreeSet::new();
-        for c in &g.loaded_cells {
-            let list = rt.triggers.actors_by_cell.entry(*c).or_insert_with(|| {
-                placed.by_cell.get(c).map_or_else(Vec::new, |v| v.iter().copied().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))).collect())
-            });
-            ids.extend(list.iter().copied());
-        }
-        let mut moved = Vec::new();
-        g.moved_in_cells(&g.loaded_cells, &mut moved);
-        ids.extend(moved.into_iter().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))));
-        rt.triggers.cached_actors.clear();
-        for r in ids {
-            if !g.present(r) || g.extra.get(&r).is_some_and(|e| e.dead) || !g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)) {
-                continue;
+        // Only death and fallback scale come from extra. When that is the
+        // only invalidation, reuse the exact sorted membership, even when
+        // someone died or came back to life. Game::present is covered by
+        // presence_serial, cell_of by cell_or_base_rev, and a moved actor
+        // arriving from another cell by moved_rev and loaded_cells.
+        let with_new_extra = ActorsCacheKey { extra_rev: key.extra_rev, ..rt.triggers.actors_cache_key };
+        if !keep || !rt.triggers.actors_cache_valid || with_new_extra != key || rt.triggers.actors_cache_cells != g.loaded_cells {
+            let placed = g.world.placed;
+            let mut ids: BTreeSet<FormId> = BTreeSet::new();
+            for c in &g.loaded_cells {
+                let list = rt.triggers.actors_by_cell.entry(*c).or_insert_with(|| {
+                    placed.by_cell.get(c).map_or_else(Vec::new, |v| v.iter().copied().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))).collect())
+                });
+                ids.extend(list.iter().copied());
             }
-            let Some(p) = placed.get(r) else { continue };
-            let fallback_scale = g
-                .extra
-                .get(&r)
-                .and_then(|e| e.scale)
-                .map(|s| s as f32)
-                .or(p.scale)
-                .unwrap_or(1.0);
-            rt.triggers.cached_actors.push((r, p.pos, fallback_scale));
+            let mut moved = Vec::new();
+            g.moved_in_cells(&g.loaded_cells, &mut moved);
+            ids.extend(moved.into_iter().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))));
+            rt.triggers.present_actors.clear();
+            for r in ids {
+                if g.present(r) && g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)) {
+                    if let Some(p) = placed.get(r) {
+                        rt.triggers.present_actors.push((r, p.pos, p.scale.unwrap_or(1.0)));
+                    }
+                }
+            }
+            rt.triggers.actors_cache_cells.clone_from(&g.loaded_cells);
+        }
+        rt.triggers.cached_actors.clear();
+        for &(r, pos, scale) in &rt.triggers.present_actors {
+            let extra = g.extra.get(&r);
+            if !extra.is_some_and(|e| e.dead) {
+                let fallback = extra.and_then(|e| e.scale).map_or(scale, |v| v as f32);
+                rt.triggers.cached_actors.push((r, pos, fallback));
+            }
         }
         rt.triggers.actors_cache_key = key;
-        rt.triggers.actors_cache_cells = g.loaded_cells.clone();
         rt.triggers.actors_cache_valid = true;
     }
     let npc = CharacterParams::default();
@@ -1243,6 +1261,33 @@ mod tests {
                 rt.game.player_entered(Some(CELL_A));
             });
             (state, sim, play, phys)
+        }
+
+        #[test]
+        fn actor_members_survive_revive_scale_change_and_cell_exit() {
+            let (mut state, mut sim, _, phys) = build_harness();
+            with_world(state.rt.as_mut().unwrap(), &mut sim, |rt| {
+                let read = |rt: &mut Runtime| {
+                    fill_actor_capsules(rt, &phys, still_player(), true);
+                    let got = rt.triggers.actors_scratch.clone();
+                    assert_eq!(got, actors(rt, &phys, still_player()));
+                    got.into_iter().find_map(|(r, cap)| (r == NPC_REF).then_some(cap))
+                };
+                let original = read(rt).unwrap();
+                rt.game.extra.entry(NPC_REF).or_default().dead = true;
+                assert!(read(rt).is_none());
+                let live = rt.game.extra.entry(NPC_REF).or_default();
+                live.dead = false;
+                live.scale = Some(2.0);
+                let large = read(rt).unwrap();
+                assert!(large.radius > original.radius);
+                rt.game.extra.entry(NPC_REF).or_default().scale = None;
+                assert_eq!(read(rt), Some(original));
+                rt.game.loaded_cells.remove(&CELL_A);
+                assert!(read(rt).is_none());
+                rt.game.loaded_cells.insert(CELL_A);
+                assert_eq!(read(rt), Some(original));
+            });
         }
 
         /// #3662 / PR #4101: moving scripted actors (`ACHR`/`ACRE`) and moving non-layer-23
