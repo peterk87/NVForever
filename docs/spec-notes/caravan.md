@@ -60,6 +60,10 @@ owner, 2026-10-19), 43 screenshots of a game against Ringo taken by the owner
   [hypothesis: the GECK wiki's OnAdd runs when the object is added to a container; until
   2026-10-23 NVForever ran none and the player owned 0 cards after Ringo's gift, owner's
   playtest list 7 item 8].
+- A load moves every card item the player carries into `PlayerState::caravan.cards` (one
+  entry per card form) and removes the items (`fnv_game::save_repairs`) [design: saves made
+  before 2026-10-23 still carry Ringo's cards as items, and each showed as its own barter and
+  Misc row instead of the original's deck].
 
 ### 2.1 The card's shape (2026-11-12)
 
