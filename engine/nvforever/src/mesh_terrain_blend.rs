@@ -618,6 +618,7 @@ const SHAPE_LINES: usize = 2048;
 
 #[derive(Resource, Default)]
 struct Variants {
+    window: BlendWindow,
     generation: u64,
     readiness: Option<BlendReadiness>,
     /// Copies of one immutable publication share its keys and detail tables. The
@@ -969,6 +970,9 @@ impl Plugin for MeshTerrainBlendPlugin {
             // accepting a bake receipt. Conversion consumes this publication next frame.
             .add_systems(PostUpdate, (crate::terrain_surface::refresh_captures, update_cache).chain()
                 .after(bevy::asset::AssetEventSystems).after(bevy::transform::TransformSystems::Propagate).run_if(active));
+        if nvf_blend_window() {
+            app.configure_sets(PostUpdate, BlendConversion.after(bevy::transform::TransformSystems::Propagate));
+        }
     }
 }
 
@@ -1150,13 +1154,96 @@ type Signals<'w, 's> = Query<'w, 's, (
 /// (typically empty in steady state once shapes are blended).
 type OrdinaryShapes<'w, 's> = Query<'w, 's, (Entity, Ref<'static, MeshMaterial3d<NifMaterial>>), With<BlendShape>>;
 
+/// The surface shader samples a 3 x 3 window. Leave ordinary materials on
+/// rigid shapes entirely outside it, even if the loaded ring extends farther.
+/// Keep diagnostic views on the original path, including their outside colours.
+fn nvf_blend_window() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_BLEND_WINDOW").as_deref() == Ok("1"))
+}
+
+type Bounds = bevy::camera::primitives::Aabb;
+type WindowData = (Entity, &'static GlobalTransform, &'static Bounds);
+type WindowShapes<'w, 's> = Query<'w, 's, WindowData, With<BlendShape>>;
+type WindowMoves<'w, 's> = Query<'w, 's, WindowData, (With<BlendShape>, Or<(
+    Changed<GlobalTransform>, Changed<Bounds>, Added<BlendShape>,
+)>)>;
+
+#[derive(Default)]
+struct BlendWindow {
+    origin: Option<(i32, i32)>,
+    outside: IdSet<Entity>,
+    #[cfg(test)]
+    force: bool,
+}
+
+fn misses_window(origin: (i32, i32), transform: &GlobalTransform, bounds: &Bounds) -> bool {
+    // Widen by one game unit on all sides. The lookup uses (world.x, -world.z).
+    // Take the absolute value of each column, including scale, before summing.
+    let affine = transform.affine();
+    let half = bounds.half_extents;
+    let center = affine.transform_point3a(bounds.center);
+    let extent = affine.matrix3.x_axis.abs() * half.x
+        + affine.matrix3.y_axis.abs() * half.y + affine.matrix3.z_axis.abs() * half.z;
+    if !center.is_finite() || !extent.is_finite() || half.min_element() < 0.0 {
+        return false;
+    }
+    let lo = Vec2::new(origin.0 as f32, origin.1 as f32) * 4096.0;
+    let hi = lo + Vec2::splat(3.0 * 4096.0);
+    let p = Vec2::new(center.x, -center.z);
+    let r = Vec2::new(extent.x, extent.z) + Vec2::ONE;
+    (p + r).cmplt(lo).any() || (p - r).cmpgt(hi).any()
+}
+
+impl BlendWindow {
+    fn refresh(&mut self, shapes: &mut ShapeQueries, removals: &mut Removals,
+               surface: Option<&crate::terrain_surface::PublishedSurface>, c: BlendConfig) -> bool {
+        let enabled = nvf_blend_window();
+        #[cfg(test)]
+        let enabled = enabled || self.force;
+        if !enabled { return false; }
+        let origin = surface.filter(|_| c.variant == Variant::Surface).map(|s| s.origin);
+        let reset = origin != self.origin;
+        self.origin = origin;
+        let mut changed = false;
+        for e in removals.bounds.read().chain(removals.poses.read()) {
+            changed |= self.outside.remove(&e);
+        }
+        if reset {
+            self.outside.clear();
+            if let Some(origin) = origin {
+                for (e, gt, aabb) in shapes.p5().iter() {
+                    if misses_window(origin, gt, aabb) { self.outside.insert(e); }
+                }
+            }
+            return true;
+        }
+        if let Some(origin) = origin {
+            for (e, gt, aabb) in shapes.p6().iter() {
+                changed |= if misses_window(origin, gt, aabb) {
+                    self.outside.insert(e)
+                } else {
+                    self.outside.remove(&e)
+                };
+            }
+        }
+        changed
+    }
+
+    fn excludes(&self, e: Entity) -> bool {
+        self.origin.is_some() && self.outside.contains(&e)
+    }
+}
+
 /// The conversion's shape queries; one at a time.
-type ShapeQueries<'w, 's> = ParamSet<'w, 's, (Tracked<'w, 's>, ShapeChanges<'w, 's>, CensusDrawn<'w, 's>, Signals<'w, 's>, OrdinaryShapes<'w, 's>)>;
+type ShapeQueries<'w, 's> = ParamSet<'w, 's, (Tracked<'w, 's>, ShapeChanges<'w, 's>, CensusDrawn<'w, 's>, Signals<'w, 's>, OrdinaryShapes<'w, 's>, WindowShapes<'w, 's>, WindowMoves<'w, 's>)>;
 
 /// [design] Removals the gate reads: the tracking components (spawned shapes streaming out,
 /// a despawn sends these too) count always, the others only on a shape still tracked.
 #[derive(bevy::ecs::system::SystemParam)]
 struct Removals<'w, 's> {
+    bounds: RemovedComponents<'w, 's, Bounds>,
+    poses: RemovedComponents<'w, 's, GlobalTransform>,
     shape: RemovedComponents<'w, 's, BlendShape>,
     census: RemovedComponents<'w, 's, BlendCensus>,
     ordinary: RemovedComponents<'w, 's, MeshMaterial3d<NifMaterial>>,
@@ -1199,9 +1286,13 @@ fn shape_mask(recorded: u32, temporary: bool, source: Option<&NifMaterial>) -> u
 /// [design] Whether any tracked shape's inputs changed since the conversion last ran
 /// ([`ShapeChanges`], [`CensusDrawn`], [`Removals`]), and which removal kinds fired (for
 /// the verify aid's counts). Every removal reader is drained each run.
-fn shapes_changed(shapes: &mut ShapeQueries, removals: &mut Removals, variants: &Variants) -> (bool, [bool; 5]) {
+fn shapes_changed(shapes: &mut ShapeQueries, removals: &mut Removals, variants: &mut Variants) -> (bool, [bool; 5]) {
     let mut removed = [!removals.shape.is_empty(), !removals.census.is_empty(), false, false, false];
-    removals.shape.clear();
+    if variants.window.origin.is_some() {
+        for e in removals.shape.read() { variants.window.outside.remove(&e); }
+    } else {
+        removals.shape.clear();
+    }
     removals.census.clear();
     {
         let tracked = shapes.p0();
@@ -1377,6 +1468,7 @@ fn apply_configured_variants(p: &mut Conversion, c: BlendConfig) {
     let cutouts_changed = cutouts.as_ref().is_some_and(|b| b.is_changed());
     let use_event_watch = asset_server.is_some() && material_events.is_some() && !variants.verify.on && !cutouts_changed;
     let (changed, removed) = shapes_changed(shapes, removals, variants);
+    let changed = variants.window.refresh(shapes, removals, cache.published.as_ref(), c) || changed;
     let needed = pass_needed(variants, c, published, changed, materials, use_event_watch, watched_event);
     if let Some(reason) = needed { variants.verify.reasons[reason] += 1; }
     if needed == Some(4) && variants.verify.on { count_shape_signals(shapes, variants, removed); }
@@ -1480,6 +1572,7 @@ fn full_pass(
     if fast_pass {
         variants.scratch_ordinary_live.clear();
         for (entity, drawn) in shapes.p4().iter() {
+            if variants.window.excludes(entity) { continue; }
             variants.scratch_ordinary_live.insert(entity);
             let tick = drawn.last_changed().get();
             if variants.ordinary_seen.insert(entity, tick) != Some(tick)
@@ -1540,8 +1633,9 @@ fn full_pass(
             shape.original = drawn.0.clone();
             o.edits += 1;
         }
+        let outside = variants.window.excludes(entity);
         let id = shape.original.id();
-        if fast_pass {
+        if fast_pass && !outside {
             variants.scratch_sources.insert(id);
         }
         let source = materials.get(&shape.original);
@@ -1550,7 +1644,7 @@ fn full_pass(
             // Once the clone budget is spent, an unmade source can neither
             // supply a handle nor be rebuilt this frame. Keep its reasons and
             // census current; hash its fields when we can actually use them.
-            let need_stamp = recorded == 0 && !temporary
+            let need_stamp = !outside && recorded == 0 && !temporary
                 && (o.created < create_budget || cache.published.is_none() || variants.materials.contains_key(&id));
             let (mat_reasons, stamp) = watch_lookup(&mut variants.watched, id, source, need_stamp);
             (recorded | owned | mat_reasons, stamp)
@@ -1574,6 +1668,23 @@ fn full_pass(
             }
             continue;
         };
+        if outside {
+            // A shape entering the window still follows the normal readiness gate.
+            // A departing one returns to its own strong handle with the same cap.
+            if let Some(enabled) = shape.enabled.as_ref() {
+                if swapped >= swap_budget && drawn.is_none() {
+                    o.pending = true;
+                    if fast_pass { variants.scratch_live.insert(enabled.id()); }
+                } else {
+                    commands.entity(entity).remove::<MeshMaterial3d<NifBlendMaterial>>().insert(MeshMaterial3d(shape.original.clone()));
+                    o.commands += 1;
+                    swapped += 1;
+                    shape.enabled = None;
+                    o.edits += 1;
+                }
+            }
+            continue;
+        }
         o.census.admit(source);
         let stamp = if fast_pass { cached_stamp } else { Some(SourceStamp::of(source)) };
         let handle = match stamp.and_then(|s| variants.materials.get(&id).filter(|(_, made)| *made == s)) {
@@ -2199,6 +2310,96 @@ mod tests {
             assert!(!eligible_material(&NifMaterial { base: default(), extension }));
         }
         assert!(!eligible_material(&NifMaterial { base: StandardMaterial { unlit: true, ..default() }, extension: NifSurface { decal: true, ..default() } }), "an unlit decal stays out");
+    }
+
+    #[test]
+    fn blend_window_rejects_only_complete_misses_in_game_axes() {
+        let origin = (-2, 3);
+        let bb = Bounds { center: Vec3::new(10.0, 0.0, -7.0).into(), half_extents: Vec3::new(5.0, 10.0, 3.0).into() };
+        let at = |x: f32, north: f32| GlobalTransform::from_translation(Vec3::new(x - 10.0, 500.0, 7.0 - north));
+        for (x, y) in [(-8198.0, 12288.0), (4102.0, 24576.0), (0.0, 12284.0), (0.0, 24580.0)] {
+            assert!(!misses_window(origin, &at(x, y), &bb));
+        }
+        for (x, y) in [(-8198.5, 12288.0), (4102.5, 24576.0), (0.0, 12283.5), (0.0, 24580.5)] {
+            assert!(misses_window(origin, &at(x, y), &bb));
+        }
+        let long = Bounds { center: Vec3::ZERO.into(), half_extents: Vec3::new(2.0, 10.0, 30.0).into() };
+        let rotated = Transform::from_xyz(4140.0, 0.0, -15000.0)
+            .with_scale(Vec3::new(1.0, 1.0, -2.0))
+            .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        assert!(!misses_window(origin, &GlobalTransform::from(rotated), &long));
+        assert!(!misses_window(origin, &at(f32::NAN, 0.0), &bb));
+    }
+
+    fn window_configured(mut conversion: Conversion) {
+        apply_configured_variants(&mut conversion, setting_config());
+    }
+
+    fn window_app() -> App {
+        let mut app = App::new();
+        app.init_resource::<Assets<NifMaterial>>().init_resource::<Assets<NifBlendMaterial>>()
+            .init_resource::<Assets<Image>>().init_resource::<Variants>().init_resource::<SurfaceCache>()
+            .add_systems(PostUpdate, conversion_order(window_configured));
+        app.world_mut().resource_mut::<Variants>().window.force = true;
+        publish(&mut app);
+        app
+    }
+
+    #[test]
+    fn blend_window_tracks_motion_bounds_loss_and_republication() {
+        let mut app = window_app();
+        let a = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        let pose = |cell: f32| GlobalTransform::from_translation(Vec3::new(4096.0 * cell, 0.0, 0.0));
+        let bb = Bounds { center: Vec3::ZERO.into(), half_extents: Vec3::ONE.into() };
+        let e = app.world_mut().spawn((tracked(0, 0), BlendShape::new(a.clone()), MeshMaterial3d(a.clone()), pose(-14.5), bb)).id();
+        app.update();
+        let ordinary = |app: &App| app.world().get::<MeshMaterial3d<NifMaterial>>(e).is_some_and(|d| d.0 == a)
+            && app.world().get::<MeshMaterial3d<NifBlendMaterial>>(e).is_none();
+        assert!(ordinary(&app));
+        assert!(app.world().resource::<Variants>().materials.is_empty());
+        go_quiet(&mut app);
+        assert_quiet(&mut app, 3, "stable outside the window");
+        app.world_mut().entity_mut(e).insert(pose(-15.5));
+        app.update();
+        assert!(blends_on(&app, e));
+        app.world_mut().entity_mut(e).insert(pose(-14.5));
+        app.update();
+        assert!(ordinary(&app));
+        app.world_mut().entity_mut(e).remove::<Bounds>();
+        app.update();
+        assert!(blends_on(&app, e));
+        app.world_mut().entity_mut(e).insert(bb);
+        app.update();
+        assert!(ordinary(&app));
+        app.world_mut().entity_mut(e).remove::<GlobalTransform>();
+        app.update();
+        assert!(blends_on(&app, e));
+        app.world_mut().entity_mut(e).insert(pose(-14.5));
+        app.update();
+        assert!(ordinary(&app));
+        {
+            let mut cache = app.world_mut().resource_mut::<SurfaceCache>();
+            let surface = cache.published.as_mut().unwrap();
+            surface.origin.0 += 1;
+            surface.revision += 1;
+            cache.generation += 1;
+        }
+        app.update();
+        assert!(blends_on(&app, e));
+        go_quiet(&mut app);
+        assert_quiet(&mut app, 3, "stable after window movement");
+    }
+
+    #[test]
+    fn blend_window_leaves_diagnostic_views_intact() {
+        let mut app = conversion_app();
+        app.world_mut().resource_mut::<Variants>().window.force = true;
+        publish(&mut app);
+        let a = app.world_mut().resource_mut::<Assets<NifMaterial>>().add(NifMaterial::default());
+        let bb = Bounds { center: Vec3::ZERO.into(), half_extents: Vec3::ONE.into() };
+        let e = app.world_mut().spawn((tracked(0, 0), BlendShape::new(a.clone()), MeshMaterial3d(a), GlobalTransform::IDENTITY, bb)).id();
+        app.update();
+        assert!(blends_on(&app, e), "the status view colours ground outside the atlas");
     }
 
     /// An app with the conversion and nothing else; the cache exists but is not published.
