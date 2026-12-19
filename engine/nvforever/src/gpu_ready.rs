@@ -709,3 +709,78 @@ mod tests {
         assert!(s.contains("put off under 1 of those") && s.ends_with(", 1 given up at the 30 s cap"), "{s}");
     }
 }
+
+/// The renderer's per-frame limit on new assets (vendor/bevy_render `render_asset.rs`,
+/// `RenderAsset::nvf_counted`), tested here: the vendored crate has no tests of its own.
+#[cfg(test)]
+mod upload_limit_tests {
+    use bevy::ecs::system::RunSystemOnce;
+    use bevy::prelude::*;
+    use bevy::render::render_asset::{prepare_assets, ExtractedAssets, PrepareAssetError, PrepareNextFrameAssets, RenderAsset, RenderAssetBytesPerFrameLimiter, RenderAssets};
+
+    #[derive(Asset, bevy::reflect::TypePath, Clone)]
+    struct Source {
+        bytes: usize,
+        counted: bool,
+    }
+    struct Prepared;
+
+    impl RenderAsset for Prepared {
+        type SourceAsset = Source;
+        type Param = ();
+
+        fn byte_len(source: &Source) -> Option<usize> {
+            Some(source.bytes)
+        }
+
+        fn nvf_counted(source: &Source) -> bool {
+            source.counted
+        }
+
+        fn prepare_asset(
+            _: Source,
+            _: AssetId<Source>,
+            _: &mut bevy::ecs::system::SystemParamItem<()>,
+            _: Option<&Self>,
+        ) -> Result<Self, PrepareAssetError<Source>> {
+            Ok(Prepared)
+        }
+    }
+
+    /// How many of `n` assets a frame prepares, frame after frame, with a byte limit that
+    /// textures have used up already.
+    fn frames(n: u128, counted: bool, limit: Option<usize>) -> Vec<usize> {
+        let mut world = World::new();
+        world.insert_resource(ExtractedAssets::<Prepared> {
+            extracted: (0..n)
+                .map(|i| (AssetId::Uuid { uuid: bevy::asset::uuid::Uuid::from_u128(i + 1) }, Source { bytes: 1000, counted }))
+                .collect(),
+            removed: Default::default(),
+            modified: Default::default(),
+            added: Default::default(),
+        });
+        world.init_resource::<RenderAssets<Prepared>>();
+        world.init_resource::<PrepareNextFrameAssets<Prepared>>();
+        let mut out = Vec::new();
+        let mut before = 0;
+        for _ in 0..4 {
+            world.insert_resource(RenderAssetBytesPerFrameLimiter {
+                max_bytes: limit,
+                bytes_written: std::sync::atomic::AtomicUsize::new(limit.unwrap_or(0)),
+            });
+            world.run_system_once(prepare_assets::<Prepared>).unwrap();
+            assert!(!counted || world.resource::<RenderAssetBytesPerFrameLimiter>().bytes_written.load(std::sync::atomic::Ordering::Relaxed) == limit.unwrap_or(0));
+            let now = world.resource::<RenderAssets<Prepared>>().iter().count();
+            out.push(now - before);
+            before = now;
+        }
+        out
+    }
+
+    #[test]
+    fn counted_assets_do_not_wait_behind_others_bytes() {
+        assert_eq!(frames(150, true, Some(4096)), [64, 64, 22, 0]);
+        assert_eq!(frames(150, false, Some(4096)), [0, 0, 0, 0]);
+        assert_eq!(frames(150, true, None), [150, 0, 0, 0], "no limit behind a loading screen");
+    }
+}
