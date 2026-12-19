@@ -1597,7 +1597,7 @@ const COPLANAR_CELL: f32 = 128.0;
 /// touching more than [`MAX_CELLS`] cells is kept once, by plane alone.
 #[derive(Default)]
 struct CoplanarTriangles {
-    cells: HashMap<(PlaneKey, [i32; 3]), Vec<Extent>>,
+    cells: HashMap<PlaneKey, PlaneCells>,
     large: HashMap<PlaneKey, Vec<Extent>>,
 }
 
@@ -1623,31 +1623,76 @@ fn extents_overlap(a: Extent, b: Extent) -> bool {
     o.min_element() > -0.01 && [o.x, o.y, o.z].iter().filter(|&&v| v > 0.5).count() >= 2
 }
 
+/// Small triangles on one plane. Most planes have only one or a handful.
+/// Keep dense floors and walls indexed by cell, as before.
+enum PlaneCells {
+    One(Extent),
+    Few(Vec<Extent>),
+    Grid(Box<HashMap<[i32; 3], Vec<Extent>>>),
+}
+
+impl PlaneCells {
+    fn insert(&mut self, e: Extent) {
+        match self {
+            Self::One(first) => *self = Self::Few(vec![*first, e]),
+            Self::Few(v) if v.len() < 32 => v.push(e),
+            Self::Few(v) => {
+                let mut grid = Box::new(HashMap::new());
+                for &extent in v.iter().chain(std::iter::once(&e)) {
+                    Self::file(&mut grid, extent);
+                }
+                *self = Self::Grid(grid);
+            }
+            Self::Grid(grid) => Self::file(grid, e),
+        }
+    }
+
+    fn file(grid: &mut HashMap<[i32; 3], Vec<Extent>>, e: Extent) {
+        if let Some(cells) = coplanar_cells(e.0, e.1) {
+            for c in cells {
+                grid.entry(c).or_default().push(e);
+            }
+        }
+    }
+
+    fn overlaps(&self, e: Extent) -> bool {
+        // Overlap tolerates a 0.01 gap. Two small extents just across a cell
+        // boundary still need a common cell. Large queries see the whole plane.
+        let hit = |x: Extent| {
+            extents_overlap(e, x)
+                && ((e.0.max(x.0) / COPLANAR_CELL).floor().as_ivec3().cmple((e.1.min(x.1) / COPLANAR_CELL).floor().as_ivec3()).all()
+                    || coplanar_cells(e.0, e.1).is_none())
+        };
+        match self {
+            Self::One(x) => hit(*x),
+            Self::Few(v) => v.iter().copied().any(hit),
+            Self::Grid(grid) => {
+                let any = |v: &Vec<Extent>| v.iter().any(|&x| extents_overlap(e, x));
+                match coplanar_cells(e.0, e.1) {
+                    Some(mut cells) => cells.any(|c| grid.get(&c).is_some_and(any)),
+                    None => grid.values().any(any),
+                }
+            }
+        }
+    }
+}
+
 impl CoplanarTriangles {
     /// Whether `tri` lies on a triangle taken before: the same plane and extents that
     /// overlap ([`extents_overlap`]).
     fn overlaps(&self, tri: &PlaneTriangle) -> bool {
         let e = (tri.min, tri.max);
-        let hit = |list: Option<&Vec<Extent>>| list.is_some_and(|l| l.iter().any(|&x| extents_overlap(e, x)));
-        if hit(self.large.get(&tri.plane)) {
-            return true;
-        }
-        match coplanar_cells(tri.min, tri.max) {
-            Some(mut cells) => cells.any(|cell| hit(self.cells.get(&(tri.plane, cell)))),
-            // A large triangle: against every filed one of its plane.
-            None => self.cells.iter().any(|((plane, _), l)| *plane == tri.plane && l.iter().any(|&x| extents_overlap(e, x))),
-        }
+        self.large.get(&tri.plane).is_some_and(|v| v.iter().any(|&x| extents_overlap(e, x)))
+            || self.cells.get(&tri.plane).is_some_and(|plane| plane.overlaps(e))
     }
 
     fn extend(&mut self, tris: Vec<PlaneTriangle>) {
         for t in tris {
-            match coplanar_cells(t.min, t.max) {
-                Some(cells) => {
-                    for cell in cells {
-                        self.cells.entry((t.plane, cell)).or_default().push((t.min, t.max));
-                    }
-                }
-                None => self.large.entry(t.plane).or_default().push((t.min, t.max)),
+            let e = (t.min, t.max);
+            if coplanar_cells(t.min, t.max).is_some() {
+                self.cells.entry(t.plane).and_modify(|plane| plane.insert(e)).or_insert(PlaneCells::One(e));
+            } else {
+                self.large.entry(t.plane).or_default().push(e);
             }
         }
     }
@@ -2876,6 +2921,50 @@ mod tests {
         large_first.extend(plane_triangles(&quad(21.6, false), big));
         assert!(!large_first.large.is_empty());
         assert_eq!(plane_triangles(&quad(21.6, false), Affine3A::IDENTITY).iter().filter(|tri| large_first.overlaps(tri)).count(), 2, "a small panel on a large one");
+    }
+
+    /// Triangles at random on a few planes, few and many to a plane: found where the index
+    /// of every cell of every plane found them, gaps at a cell's edge with them.
+    #[test]
+    fn the_index_by_plane_finds_what_the_index_by_cell_found() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) % n
+        };
+        let (mut hits, mut misses, mut grids) = (0, 0, 0);
+        for round in 0..40 {
+            let planes = [1, 3, 40][round % 3];
+            let mut index = CoplanarTriangles::default();
+            let mut cells: HashMap<(PlaneKey, [i32; 3]), Vec<Extent>> = HashMap::new();
+            let mut large: Vec<(PlaneKey, Extent)> = Vec::new();
+            for _ in 0..200 {
+                let size = if below(8) == 0 { 40.0 } else { 1.5 } * COPLANAR_CELL;
+                // Corners near the cells' edges too, some a hair to either side of one.
+                let at = Vec3::new(below(12) as f32, below(12) as f32, 0.0) * 0.5 * COPLANAR_CELL + Vec3::new(below(3) as f32 - 1.0, 0.0, below(3) as f32 - 1.0) * 0.004;
+                let min = at;
+                let max = at + Vec3::new(below(100) as f32 / 100.0 * size, below(100) as f32 / 100.0 * size, 0.0);
+                let tri = PlaneTriangle { plane: [below(planes) as i32, 0, 0, 0], min, max };
+                let e = (min, max);
+                let over = |x: &Extent| extents_overlap(e, *x);
+                let before = large.iter().any(|(p, x)| *p == tri.plane && over(x))
+                    || match coplanar_cells(min, max) {
+                        Some(mut c) => c.any(|c| cells.get(&(tri.plane, c)).is_some_and(|l| l.iter().any(over))),
+                        None => cells.iter().any(|((p, _), l)| *p == tri.plane && l.iter().any(over)),
+                    };
+                assert_eq!(index.overlaps(&tri), before, "{tri:?}");
+                if before { hits += 1 } else { misses += 1 }
+                match coplanar_cells(min, max) {
+                    Some(c) => c.for_each(|c| cells.entry((tri.plane, c)).or_default().push(e)),
+                    None => large.push((tri.plane, e)),
+                }
+                index.extend(vec![tri]);
+            }
+            grids += index.cells.values().filter(|c| matches!(c, PlaneCells::Grid(_))).count();
+        }
+        assert!(hits > 200 && misses > 200 && grids > 5, "{hits} found, {misses} not, {grids} planes by cell");
     }
 
     /// Only opaque and alpha-tested shapes take the bias (a blended one would move in the
