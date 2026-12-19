@@ -140,7 +140,8 @@ impl<K: Hash + Eq + Clone> Unused<K> {
         keep_max: usize,
         mut since: impl FnMut(&K) -> Option<f64>,
     ) -> Vec<(K, f64)> {
-        let mut seen = HashMap::new();
+        let mut seen = HashMap::with_capacity(self.since.len());
+        let mut expired = false;
         for (k, used) in entries {
             if used {
                 self.since.remove(&k);
@@ -153,11 +154,17 @@ impl<K: Hash + Eq + Clone> Unused<K> {
                         t
                     }
                 };
+                expired |= now - t >= keep_secs;
                 seen.insert(k, t);
             }
         }
         // Keys no longer cached (dropped elsewhere) are forgotten.
         self.since.retain(|k, _| seen.contains_key(k));
+        // The usual sweep only updates ages. Sorting is useful only when
+        // something must leave, by age or by count.
+        if !expired && seen.len() <= keep_max {
+            return Vec::new();
+        }
         let mut idle: Vec<(K, f64)> = seen.into_iter().collect();
         idle.sort_by(|a, b| a.1.total_cmp(&b.1));
         let over = idle.len().saturating_sub(keep_max);
