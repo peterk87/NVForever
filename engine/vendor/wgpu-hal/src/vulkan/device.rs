@@ -836,6 +836,18 @@ impl super::Device {
         self.shared.queue_index
     }
 
+    /// NVForever: like the allocator report, with just one counter read per block.
+    pub fn nvf_block_totals(&self) -> gpu_allocator::vulkan::NvfBlockTotals {
+        let (totals, batch) = {
+            let mut alloc = self.mem_allocator.lock();
+            (alloc.nvf_block_totals(), alloc.nvf_take_blocks())
+        };
+        if let Some(packet) = batch {
+            packet.save();
+        }
+        totals
+    }
+
     pub fn raw_device(&self) -> &ash::Device {
         &self.shared.raw
     }
