@@ -535,6 +535,36 @@ pub fn line_pixels(units: f32, scale: f32, view_px: f32) -> f32 {
     (units * scale / 960.0 * view_px).round().max(1.0)
 }
 
+/// `NVF_HUD_SNAP=0` writes sub-pixel crosshair and compass strip positions as before,
+/// to compare.
+pub fn hud_snap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_HUD_SNAP").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `units` snapped to whole physical pixels at `px_per_unit` pixels a unit, or unchanged
+/// when `px_per_unit` is not positive and finite. Moves by at most half a physical pixel.
+pub fn snap_units(units: f32, px_per_unit: f32) -> f32 {
+    if !px_per_unit.is_finite() || px_per_unit <= 0.0 {
+        return units;
+    }
+    (units * px_per_unit).round() / px_per_unit
+}
+
+/// `units` snapped to whole physical pixels at the active HUD scale ([`unit_scale`]) and
+/// view height ([`view_px`]), or unchanged when `NVF_HUD_SNAP=0` or before the view height
+/// is known.
+pub fn snap_hud_units(units: f32) -> f32 {
+    if !hud_snap_on() {
+        return units;
+    }
+    let (h, _) = view_px();
+    if h <= 0.0 {
+        return units;
+    }
+    snap_units(units, unit_scale() / 960.0 * h)
+}
+
 /// How dark the boxes behind the message boxes and the dialogue are (the Box Background
 /// row, 0 to 1), the bits of an `f32`: 0.7 by default, as Quick Loot's
 /// (`crate::quick_loot::backing`) [design: "the grey background is same as
@@ -2378,6 +2408,29 @@ pub(crate) mod tests {
         assert_eq!(slot_font_path(21, &extra).as_deref(), Some("textures\\fonts\\mapmo_hud_caps_font.fnt"));
         assert_eq!(slot_font_path(22, &extra).as_deref(), Some("textures\\fonts\\override_22.fnt"));
         assert_eq!(slot_font_path(42, &extra), None);
+    }
+
+    #[test]
+    fn snap_units_rounds_to_whole_physical_pixels_monotonically_within_half_a_pixel() {
+        for ppu in [0.75f32, 1.125, 1.5, 2.25] {
+            let mut prev = f32::NEG_INFINITY;
+            for step in -200..=200 {
+                let raw = step as f32 * 0.13;
+                let snapped = snap_units(raw, ppu);
+                let err_px = ((snapped - raw) * ppu).abs();
+                assert!(err_px <= 0.5 + 1e-4, "ppu={ppu} raw={raw} snapped={snapped} err_px={err_px}");
+                assert!(snapped >= prev, "monotonic: ppu={ppu} raw={raw} snapped={snapped} prev={prev}");
+                prev = snapped;
+                // Sub-pixel nudge inside the same physical pixel yields the exact same float.
+                let pixel = (raw * ppu).round();
+                let a = snap_units((pixel - 0.2) / ppu, ppu);
+                let b = snap_units((pixel + 0.2) / ppu, ppu);
+                assert_eq!(a, b, "unchanged pixel writes nothing: ppu={ppu} pixel={pixel}");
+            }
+        }
+        assert_eq!(snap_units(12.34, 0.0), 12.34);
+        assert_eq!(snap_units(12.34, -1.0), 12.34);
+        assert_eq!(snap_units(12.34, f32::NAN), 12.34);
     }
 }
 
