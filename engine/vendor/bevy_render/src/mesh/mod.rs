@@ -232,6 +232,18 @@ impl RenderAsset for RenderMesh {
         Some(vertex_size * vertex_count + index_bytes)
     }
 
+    /// NVForever: the mesh allocator sent the vertices and indices under its own budget;
+    /// only a morphed mesh may still have an image to send here.
+    fn nvf_counted(mesh: &Self::SourceAsset) -> bool {
+        #[cfg(feature = "morph")]
+        return mesh.morph_targets().is_none();
+        #[cfg(not(feature = "morph"))]
+        {
+            let _ = mesh;
+            true
+        }
+    }
+
     /// Converts the extracted mesh into a [`RenderMesh`].
     fn prepare_asset(
         mesh: Self::SourceAsset,

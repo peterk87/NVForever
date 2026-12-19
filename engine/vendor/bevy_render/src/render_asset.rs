@@ -104,6 +104,14 @@ pub trait RenderAsset: Send + Sync + 'static + Sized {
         Err(AssetExtractionError::NoExtractionImplementation)
     }
 
+    /// NVForever: whether this asset is limited by [`nvf_counted_per_frame`] a frame
+    /// instead of by its bytes, as one whose data another budget already sent
+    /// (a mesh's vertices and indices: the mesh allocator's).
+    #[inline]
+    fn nvf_counted(_source_asset: &Self::SourceAsset) -> bool {
+        false
+    }
+
     /// NVForever texture view swap: whether a changed asset keeps its previous
     /// prepared form in [`RenderAssets`] until the new one is prepared.
     ///
@@ -453,6 +461,20 @@ impl<A: RenderAsset> Default for PrepareNextFrameAssets<A> {
     }
 }
 
+/// NVForever: the assets [`RenderAsset::nvf_counted`] names prepared a frame at most while
+/// the byte limit is on: the mesh allocator's own count for new meshes. `NVF_MESH_META_COUNT=<n>`
+/// sets another, 0 holds them to the byte limit with the textures as before: meshes whose
+/// buffers were filled stood undrawn for seconds behind a town's textures.
+fn nvf_counted_per_frame() -> usize {
+    static COUNT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *COUNT.get_or_init(|| {
+        std::env::var("NVF_MESH_META_COUNT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(64)
+    })
+}
+
 /// This system prepares all assets of the corresponding [`RenderAsset::SourceAsset`] type
 /// which where extracted this frame for the GPU.
 pub fn prepare_assets<A: RenderAsset>(
@@ -463,6 +485,21 @@ pub fn prepare_assets<A: RenderAsset>(
     bpf: Res<RenderAssetBytesPerFrameLimiter>,
 ) {
     let mut wrote_asset_count = 0;
+    // NVForever: the bytes an asset counts for (none when it is counted by number), and
+    // whether the frame has no room left for it.
+    let per_frame = nvf_counted_per_frame();
+    let mut counted = 0;
+    let charge = |asset: &A::SourceAsset| match A::byte_len(asset) {
+        Some(_) if per_frame > 0 && A::nvf_counted(asset) => (0, true),
+        size => (size.unwrap_or(0), false),
+    };
+    let full = |by_count: bool, counted: usize| {
+        if by_count {
+            bpf.max_bytes.is_some() && counted >= per_frame
+        } else {
+            bpf.exhausted()
+        }
+    };
 
     let mut param = param.into_inner();
     let queued_assets = core::mem::take(&mut prepare_next_frame.assets);
@@ -472,12 +509,13 @@ pub fn prepare_assets<A: RenderAsset>(
             continue;
         }
 
-        let write_bytes = if let Some(size) = A::byte_len(&extracted_asset) {
+        let (size, by_count) = charge(&extracted_asset);
+        let write_bytes = if A::byte_len(&extracted_asset).is_some() {
             // we could check if available bytes > byte_len here, but we want to make some
             // forward progress even if the asset is larger than the max bytes per frame.
             // this way we always write at least one (sized) asset per frame.
             // in future we could also consider partial asset uploads.
-            if bpf.exhausted() {
+            if full(by_count, counted) {
                 prepare_next_frame.assets.push((id, extracted_asset));
                 continue;
             }
@@ -491,6 +529,7 @@ pub fn prepare_assets<A: RenderAsset>(
             Ok(prepared_asset) => {
                 render_assets.insert(id, prepared_asset);
                 bpf.write_bytes(write_bytes);
+                counted += usize::from(by_count);
                 wrote_asset_count += 1;
             }
             Err(PrepareAssetError::RetryNextUpdate(extracted_asset)) => {
@@ -535,12 +574,13 @@ pub fn prepare_assets<A: RenderAsset>(
         let at_once = nvf_is_at_once(id.untyped())
             || (removed_previous.is_some() && size.is_some_and(|s| s <= nvf_update_at_once_bytes()));
 
-        let write_bytes = if let Some(size) = size {
-            if bpf.exhausted() && !at_once {
+        let (charged, by_count) = charge(&extracted_asset);
+        let write_bytes = if size.is_some() {
+            if full(by_count, counted) && !at_once {
                 prepare_next_frame.assets.push((id, extracted_asset));
                 continue;
             }
-            size
+            charged
         } else {
             0
         };
@@ -552,6 +592,7 @@ pub fn prepare_assets<A: RenderAsset>(
                     nvf_at_once_done(id.untyped());
                 }
                 bpf.write_bytes(write_bytes);
+                counted += usize::from(by_count && !at_once);
                 wrote_asset_count += 1;
             }
             Err(PrepareAssetError::RetryNextUpdate(extracted_asset)) => {
