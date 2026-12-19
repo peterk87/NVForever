@@ -30,7 +30,7 @@
 //!   systems of placed actors (head tracking, hit volumes, outfits) leave it alone.
 
 use crate::actors::ActorWorld;
-use crate::limbs::{ActorRig, LimbRig};
+use crate::limbs::{ActorRig, BoneRadii, LimbRig, WarmRagdoll};
 use crate::locomotion::Dying;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
@@ -154,6 +154,8 @@ pub const LIFTED_SPIN: f32 = 20.0;
 pub struct Ragdolls {
     /// By skeleton path; `None` for a skeleton without a usable ragdoll.
     cache: HashMap<String, Option<Arc<Ragdoll>>>,
+    /// Shared skeleton ragdoll cache warmed on worker threads by `limbs::BoneRadii`.
+    warm: Option<BoneRadii>,
     /// Ragdoll Templates by path under `meshes\`; `None` for a path the data lacks.
     templates: HashMap<String, Option<Arc<RagdollTemplate>>>,
     /// Bone poses (game space, in the ragdoll's body order) of corpses by reference.
@@ -257,30 +259,25 @@ struct ProbeRow {
 
 impl Ragdolls {
     /// The ragdoll of the skeleton at `skeleton` (read once): at least two bodies and a
-    /// joint. A file that breaks the reader (a panic, caught) has no ragdoll.
+    /// joint. Reuses the worker's parse from [`BoneRadii`] when present and
+    /// `NVF_RAGDOLL_WARM` is on; falls back to reading `GameData` otherwise. A file that
+    /// breaks the reader (a panic, caught) has no ragdoll.
     fn data(&mut self, data: &GameData, skeleton: &str) -> Option<Arc<Ragdoll>> {
+        self.data_with_reader(skeleton, crate::limbs::ragdoll_warm_enabled(), |key| crate::limbs::read_ragdoll(data, key))
+    }
+
+    fn data_with_reader(&mut self, skeleton: &str, use_warm: bool, read_fallback: impl FnOnce(&str) -> WarmRagdoll) -> Option<Arc<Ragdoll>> {
         let key = fnv_vfs::normalize(skeleton);
-        self.cache
-            .entry(key.clone())
-            .or_insert_with(|| {
-                let bytes = data.read(&key)?;
-                let read = guarded(|| {
-                    let file = NifFile::parse(&bytes, Some(&data.schema)).map_err(|e| e.to_string())?;
-                    let dec = Decoded::new(&file, &bytes, &data.schema);
-                    Ok(fnv_collide::ragdoll::ragdoll(&file, &dec))
-                });
-                let r = match read {
-                    Ok(r) => r,
-                    Err(e) => {
-                        warn!("ragdoll: {key}: not read ({e}); no ragdoll for this skeleton");
-                        return None;
-                    }
-                };
-                let mass: f32 = r.bodies.iter().map(|b| b.object.mass).sum();
-                info!("ragdoll: {key}: {} bodies ({mass:.0} mass), {} joints{}", r.bodies.len(), r.joints.len(), if r.problems.is_empty() { String::new() } else { format!(", problems: {}", r.problems.join("; ")) });
-                (r.bodies.len() >= 2 && !r.joints.is_empty()).then(|| Arc::new(r))
-            })
-            .clone()
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        let read = use_warm
+            .then(|| self.warm.as_ref().and_then(|w| w.ragdoll(&key)))
+            .flatten()
+            .unwrap_or_else(|| read_fallback(&key));
+        let entry = finish_ragdoll(&key, read);
+        self.cache.insert(key, entry.clone());
+        entry
     }
 
     /// The Ragdoll Template at `path` (an ARMO's BMCT, relative to `meshes\`; read once):
@@ -364,6 +361,27 @@ impl Ragdolls {
         }
         Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
     }
+}
+
+/// Log a skeleton's parsed ragdoll outcome and keep it only when it has at least two bodies
+/// and a joint.
+fn finish_ragdoll(key: &str, read: WarmRagdoll) -> Option<Arc<Ragdoll>> {
+    let r = match read {
+        WarmRagdoll::Missing => return None,
+        WarmRagdoll::Failed(e) => {
+            warn!("ragdoll: {key}: not read ({e}); no ragdoll for this skeleton");
+            return None;
+        }
+        WarmRagdoll::Parsed(r) => r,
+    };
+    let mass: f32 = r.bodies.iter().map(|b| b.object.mass).sum();
+    info!(
+        "ragdoll: {key}: {} bodies ({mass:.0} mass), {} joints{}",
+        r.bodies.len(),
+        r.joints.len(),
+        if r.problems.is_empty() { String::new() } else { format!(", problems: {}", r.problems.join("; ")) }
+    );
+    (r.bodies.len() >= 2 && !r.joints.is_empty()).then_some(r)
 }
 
 /// The Ragdoll Templates (ARMO BMCT) of the armour in `worn`, in that order, each once.
@@ -509,12 +527,16 @@ pub struct RagdollPlugin;
 
 impl Plugin for RagdollPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Ragdolls>()
+        app.init_resource::<BoneRadii>()
+            .init_resource::<Ragdolls>()
             .add_systems(Update, pose.after(nvf_play::PlaySet::Physics).run_if(resource_exists::<PhysState>))
             .add_systems(PostUpdate, start.after(bevy::transform::TransformSystems::Propagate).run_if(resource_exists::<PhysState>))
             .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
-        app.world_mut().resource_mut::<Ragdolls>().fail = forced_failures(std::env::var("NVF_PLAY_TEST_RAGDOLL_FAIL").ok().as_deref());
-        app.world_mut().resource_mut::<Ragdolls>().probe_on = std::env::var("NVF_PLAY_TEST_RAGDOLL_PROBE").is_ok_and(|v| v == "1");
+        let warm = app.world().resource::<BoneRadii>().clone();
+        let mut ragdolls = app.world_mut().resource_mut::<Ragdolls>();
+        ragdolls.warm = Some(warm);
+        ragdolls.fail = forced_failures(std::env::var("NVF_PLAY_TEST_RAGDOLL_FAIL").ok().as_deref());
+        ragdolls.probe_on = std::env::var("NVF_PLAY_TEST_RAGDOLL_PROBE").is_ok_and(|v| v == "1");
     }
 }
 
@@ -1724,5 +1746,109 @@ mod tests {
         run_start(&mut world);
         assert!((up(&world, e) - Vec3::Z).length() < 1e-6);
         assert!(world.get::<Corpse>(e).unwrap().laid_out && world.get::<Dying>(e).unwrap().clip.is_none());
+    }
+
+    fn two_body_ragdoll() -> Arc<Ragdoll> {
+        use fnv_collide::ragdoll::{JointKind, RagdollBody, RagdollJoint};
+        use fnv_collide::{CollisionObject, Motion, Shape};
+
+        let body = |name: &str| RagdollBody {
+            object: CollisionObject {
+                node: Some(name.into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: fnv_phys::layers::BIPED,
+                mass: 10.0,
+                friction: 0.3,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 8.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.1,
+            angular_damping: 0.05,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let joint = RagdollJoint {
+            block: 1,
+            a: 0,
+            b: 1,
+            pivot_a: [0.0; 3],
+            pivot_b: [0.0; 3],
+            kind: JointKind::Ball,
+            max_friction: 0.0,
+            strength: None,
+        };
+        Arc::new(Ragdoll { bodies: vec![body("Bip01 Pelvis"), body("Bip01 Spine")], joints: vec![joint], problems: vec![] })
+    }
+
+    #[test]
+    fn warmed_ragdoll_is_reused_and_falls_back_when_absent_or_disabled() {
+        let rag = two_body_ragdoll();
+        let radii = BoneRadii::default();
+        radii.insert_warm_for_test(r"characters\_male\skeleton.nif", WarmRagdoll::Parsed(rag.clone()), true);
+
+        // Warm hit: exact same Arc returned, fallback never called.
+        let mut ragdolls = Ragdolls { warm: Some(radii.clone()), ..Default::default() };
+        let got = ragdolls.data_with_reader("characters/_male/Skeleton.NIF", true, |_| panic!("fallback should not run on warm hit")).unwrap();
+        assert!(Arc::ptr_eq(&got, &rag));
+        // Second lookup hits `self.cache`.
+        let got2 = ragdolls.data_with_reader(r"characters\_male\skeleton.nif", false, |_| panic!("cache should serve second lookup")).unwrap();
+        assert!(Arc::ptr_eq(&got2, &rag));
+
+        // Warm miss: falls back to reading, then caches.
+        let mut fallback_calls = 0usize;
+        let other = two_body_ragdoll();
+        let got3 = ragdolls
+            .data_with_reader(r"creatures\dog\skeleton.nif", true, |_| {
+                fallback_calls += 1;
+                WarmRagdoll::Parsed(other.clone())
+            })
+            .unwrap();
+        assert_eq!(fallback_calls, 1);
+        assert!(Arc::ptr_eq(&got3, &other));
+
+        // Off switch (`use_warm = false`): skips warm cache and runs fallback.
+        let mut ragdolls_off = Ragdolls { warm: Some(radii.clone()), ..Default::default() };
+        let fresh = two_body_ragdoll();
+        let got_off = ragdolls_off
+            .data_with_reader(r"characters\_male\skeleton.nif", false, |_| WarmRagdoll::Parsed(fresh.clone()))
+            .unwrap();
+        assert!(Arc::ptr_eq(&got_off, &fresh));
+        assert!(!Arc::ptr_eq(&got_off, &rag));
+
+        // Missing, failed, and unusable (< 2 bodies or no joints) warmed entries return None without fallback.
+        radii.insert_warm_for_test("missing.nif", WarmRagdoll::Missing, true);
+        radii.insert_warm_for_test("broken.nif", WarmRagdoll::Failed("bad nif".into()), true);
+        radii.insert_warm_for_test("empty.nif", WarmRagdoll::Parsed(Arc::new(Ragdoll::default())), true);
+        let mut ragdolls_err = Ragdolls { warm: Some(radii), ..Default::default() };
+        assert!(ragdolls_err.data_with_reader("missing.nif", true, |_| panic!("should not fall back")).is_none());
+        assert!(ragdolls_err.data_with_reader("broken.nif", true, |_| panic!("should not fall back")).is_none());
+        assert!(ragdolls_err.data_with_reader("empty.nif", true, |_| panic!("should not fall back")).is_none());
+    }
+
+    #[test]
+    fn ragdoll_plugin_shares_bone_radii_in_either_plugin_order() {
+        let rag = two_body_ragdoll();
+        for limbs_first in [true, false] {
+            let mut app = App::new();
+            if limbs_first {
+                app.add_plugins((crate::limbs::LimbsPlugin, RagdollPlugin));
+            } else {
+                app.add_plugins((RagdollPlugin, crate::limbs::LimbsPlugin));
+            }
+            app.world().resource::<BoneRadii>().insert_warm_for_test(r"characters\_male\skeleton.nif", WarmRagdoll::Parsed(rag.clone()), true);
+            let got = app
+                .world_mut()
+                .resource_mut::<Ragdolls>()
+                .data_with_reader(r"characters\_male\skeleton.nif", true, |_| panic!("plugin should share BoneRadii"))
+                .unwrap();
+            assert!(Arc::ptr_eq(&got, &rag));
+        }
     }
 }

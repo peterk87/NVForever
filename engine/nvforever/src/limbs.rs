@@ -312,6 +312,43 @@ fn rig_limbs(mut commands: Commands, combat: Res<Combat>, data: Option<Res<nvf_a
     }
 }
 
+/// `NVF_RAGDOLL_WARM=0` drops the parsed ragdoll after reading a skeleton's widths and
+/// lets `Ragdolls::data` parse `skeleton.nif` again on the main thread, as before.
+pub(crate) fn ragdoll_warm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_RAGDOLL_WARM").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The outcome of reading a skeleton's ragdoll, kept by [`BoneRadii`] so
+/// `crate::ragdoll::Ragdolls::data` can reuse the worker's parse instead of parsing
+/// `skeleton.nif` again on the main thread.
+#[derive(Clone)]
+pub(crate) enum WarmRagdoll {
+    /// The skeleton file was absent from `GameData`.
+    Missing,
+    /// Reading or parsing the skeleton failed (the error message from `guarded`).
+    Failed(String),
+    /// Parsed cleanly (may still have fewer than two bodies or no joints; `Ragdolls::data`
+    /// checks and logs it on first use so log wording and timing stay unchanged).
+    Parsed(Arc<fnv_collide::ragdoll::Ragdoll>),
+}
+
+/// Read and parse a skeleton's ragdoll from `data` at normalised path `key`.
+pub(crate) fn read_ragdoll(data: &nvf_assets::GameData, key: &str) -> WarmRagdoll {
+    let Some(bytes) = data.read(key) else {
+        return WarmRagdoll::Missing;
+    };
+    let read = nvf_assets::guard::guarded(|| {
+        let file = fnv_nif::NifFile::parse(&bytes, Some(&data.schema)).map_err(|e| e.to_string())?;
+        let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &data.schema);
+        Ok(fnv_collide::ragdoll::ragdoll(&file, &dec))
+    });
+    match read {
+        Ok(r) => WarmRagdoll::Parsed(Arc::new(r)),
+        Err(e) => WarmRagdoll::Failed(e),
+    }
+}
+
 /// The widest ragdoll shape on each bone of a skeleton (lower-case bone name → game
 /// units), read once per skeleton from its ragdoll bodies (`fnv_collide::ragdoll`): a
 /// capsule's or sphere's radius, a box's middle half-extent [design: the box's second
@@ -319,52 +356,76 @@ fn rig_limbs(mut commands: Commands, combat: Res<Combat>, data: Option<Res<nvf_a
 /// has none.
 ///
 /// Shared with the actor read-ahead (`readahead.rs`), which reads a skeleton's widths on a
-/// worker thread before its first actor is drawn. [design] #3072: parsing the skeleton
-/// here when a kind of creature was first drawn was 12-15 ms of that frame [observed
-/// 2026-11-19, `profile hitch`, stress tour Goodsprings → Primm].
+/// worker thread before its first actor is drawn, and with `ragdoll.rs`, which reuses the
+/// parsed ragdoll on the first death of that skeleton (`NVF_RAGDOLL_WARM=0` turns that
+/// reuse off). [design] #3072: parsing the skeleton here when a kind of creature was first
+/// drawn was 12-15 ms of that frame [observed 2026-11-19, `profile hitch`, stress tour
+/// Goodsprings → Primm].
 #[derive(Resource, Default, Clone)]
-pub struct BoneRadii(Arc<Mutex<HashMap<String, Widths>>>);
+pub struct BoneRadii(Arc<Mutex<HashMap<String, SkeletonData>>>);
 
 /// One skeleton's widths: lower-case bone name → game units.
 type Widths = Arc<HashMap<String, f32>>;
+
+/// One skeleton's ragdoll widths and, while [`ragdoll_warm_enabled`] is on, the parsed
+/// ragdoll kept for `crate::ragdoll::Ragdolls`.
+struct SkeletonData {
+    widths: Widths,
+    ragdoll: Option<WarmRagdoll>,
+}
 
 impl BoneRadii {
     /// The widths of `skeleton`, read now if no one has read them yet.
     fn of(&self, data: &nvf_assets::GameData, skeleton: &str) -> Arc<HashMap<String, f32>> {
         let key = fnv_vfs::normalize(skeleton);
-        if let Some(w) = self.0.lock().expect("bone radii").get(&key) {
-            return w.clone();
+        if let Some(entry) = self.0.lock().expect("bone radii").get(&key) {
+            return entry.widths.clone();
         }
         // Read without the lock held, so a worker reading another skeleton does not wait.
-        let widths = Arc::new(Self::read(data, &key));
-        self.0.lock().expect("bone radii").entry(key).or_insert(widths).clone()
+        let entry = Self::entry_from(read_ragdoll(data, &key), &key, ragdoll_warm_enabled());
+        self.0.lock().expect("bone radii").entry(key).or_insert(entry).widths.clone()
     }
 
-    /// Read the widths of `skeleton` ahead of its first actor (a worker thread).
+    /// Read the widths (and ragdoll) of `skeleton` ahead of its first actor (a worker thread).
     pub fn warm(&self, data: &nvf_assets::GameData, skeleton: &str) {
         self.of(data, skeleton);
     }
 
-    fn read(data: &nvf_assets::GameData, key: &str) -> HashMap<String, f32> {
-        let read = data.read(key).and_then(|bytes| {
-            nvf_assets::guard::guarded(|| {
-                let file = fnv_nif::NifFile::parse(&bytes, Some(&data.schema)).map_err(|e| e.to_string())?;
-                let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &data.schema);
-                Ok(fnv_collide::ragdoll::ragdoll(&file, &dec))
-            })
-            .ok()
-        });
-        let mut out = HashMap::new();
-        for b in read.map(|r| r.bodies).unwrap_or_default() {
-            let Some(bone) = b.object.node.as_deref() else { continue };
-            if let Some(w) = shape_width(&b.object.shape) {
-                let e = out.entry(bone.to_ascii_lowercase()).or_insert(0.0f32);
-                *e = e.max(w);
-            }
-        }
-        debug!("limbs: {key}: ragdoll widths {out:?}");
-        out
+    /// The ragdoll already parsed for `skeleton`, if [`BoneRadii`] has read and kept it.
+    pub(crate) fn ragdoll(&self, skeleton: &str) -> Option<WarmRagdoll> {
+        let key = fnv_vfs::normalize(skeleton);
+        self.0.lock().expect("bone radii").get(&key).and_then(|e| e.ragdoll.clone())
     }
+
+    fn entry_from(read: WarmRagdoll, key: &str, keep_ragdoll: bool) -> SkeletonData {
+        let out = match &read {
+            WarmRagdoll::Parsed(r) => widths_of(r),
+            WarmRagdoll::Missing | WarmRagdoll::Failed(_) => HashMap::new(),
+        };
+        debug!("limbs: {key}: ragdoll widths {out:?}");
+        SkeletonData { widths: Arc::new(out), ragdoll: keep_ragdoll.then_some(read) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_warm_for_test(&self, skeleton: &str, read: WarmRagdoll, keep_ragdoll: bool) -> Arc<HashMap<String, f32>> {
+        let key = fnv_vfs::normalize(skeleton);
+        let entry = Self::entry_from(read, &key, keep_ragdoll);
+        self.0.lock().expect("bone radii").entry(key).or_insert(entry).widths.clone()
+    }
+}
+
+/// Per-bone ragdoll widths extracted from a parsed ragdoll (lower-case bone name → game
+/// units).
+fn widths_of(r: &fnv_collide::ragdoll::Ragdoll) -> HashMap<String, f32> {
+    let mut out = HashMap::new();
+    for b in &r.bodies {
+        let Some(bone) = b.object.node.as_deref() else { continue };
+        if let Some(w) = shape_width(&b.object.shape) {
+            let e = out.entry(bone.to_ascii_lowercase()).or_insert(0.0f32);
+            *e = e.max(w);
+        }
+    }
+    out
 }
 
 /// A shape's width for [`BoneRadii`].
@@ -623,5 +684,55 @@ mod tests {
         assert!(!chains.is_empty() && chains.iter().all(|(part, chain)| *part == 0 && !chain.is_empty()), "{chains:?}");
         assert_eq!(chains[0].1.first().copied(), Some(3), "starts at Bip01 Pelvis");
         assert_eq!(chains[0].1.last().copied(), Some(5), "reaches Bip01 Head");
+    }
+
+    #[test]
+    fn bone_radii_keeps_parsed_ragdoll_when_warm_is_enabled() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+
+        let body = RagdollBody {
+            object: CollisionObject {
+                node: Some("Bip01 Pelvis".into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: fnv_phys::layers::BIPED,
+                mass: 10.0,
+                friction: 0.3,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 9.5 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.1,
+            angular_damping: 0.05,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let rag = Arc::new(Ragdoll { bodies: vec![body], joints: vec![], problems: vec![] });
+        let radii = BoneRadii::default();
+        let widths = radii.insert_warm_for_test("characters/_male/Skeleton.NIF", WarmRagdoll::Parsed(rag.clone()), true);
+        assert_eq!(widths.get("bip01 pelvis").copied(), Some(9.5));
+        match radii.ragdoll(r"characters\_male\skeleton.nif") {
+            Some(WarmRagdoll::Parsed(got)) => assert!(Arc::ptr_eq(&got, &rag)),
+            _ => panic!("expected warmed ragdoll under normalised key"),
+        }
+
+        // With NVF_RAGDOLL_WARM=0 (keep_ragdoll = false), widths stay cached while the ragdoll is dropped.
+        let radii_off = BoneRadii::default();
+        let widths_off = radii_off.insert_warm_for_test(r"characters\_male\skeleton.nif", WarmRagdoll::Parsed(rag), false);
+        assert_eq!(widths_off.get("bip01 pelvis").copied(), Some(9.5));
+        assert!(radii_off.ragdoll(r"characters\_male\skeleton.nif").is_none());
+
+        // Missing and failed outcomes keep empty widths and report themselves when enabled.
+        let radii_err = BoneRadii::default();
+        assert!(radii_err.insert_warm_for_test("missing.nif", WarmRagdoll::Missing, true).is_empty());
+        assert!(matches!(radii_err.ragdoll("missing.nif"), Some(WarmRagdoll::Missing)));
+        assert!(radii_err.insert_warm_for_test("bad.nif", WarmRagdoll::Failed("boom".into()), true).is_empty());
+        assert!(matches!(radii_err.ragdoll("bad.nif"), Some(WarmRagdoll::Failed(ref e)) if e == "boom"));
     }
 }
