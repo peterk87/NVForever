@@ -10967,12 +10967,48 @@ impl<'a> Game<'a> {
         brought
     }
 
-    /// The water an activator gives to drink (ACTI WNAM), when it names one.
+    /// The water drunk from `target`: an activator's (ACTI WNAM), a placed water's (PWAT
+    /// DNAM), or `target` itself when it is a water type (WATR), which stands for the cell
+    /// water the crosshair is on (it has no reference: GetCrosshairRefEx is "an invalid
+    /// reference if the crosshair ref is Cell Water" [documented: GECK wiki
+    /// GetCrosshairRefEx]) [design, #8372]. Water types "are used with Cells and
+    /// Activators as drinkable water sources" [documented: GECK wiki WaterType].
     pub fn drink_water(&self, target: FormId) -> Option<FormId> {
-        functions::base_of(self, target).and_then(|b| self.data.drink_waters.get(&b)).copied()
+        if let Some(b) = functions::base_of(self, target) {
+            return self.data.drink_waters.get(&b).or_else(|| self.data.placed_waters.get(&b)).copied();
+        }
+        (self.data.sig(target) == Some(*b"WATR")).then_some(target)
     }
 
-    /// `actor` drank from the activator `target`: its water's actor effect (WATR XNAM:
+    /// Whether `target` is water drunk without an activation: a placed water (PWAT) or
+    /// cell water (its water type, [`Game::drink_water`]), not an activator. Drink is
+    /// offered on it only when its water names an actor effect [design, #8372: a water
+    /// with none would offer a drink that does nothing].
+    pub fn open_water(&self, target: FormId) -> bool {
+        let activator = functions::base_of(self, target).is_some_and(|b| self.data.drink_waters.contains_key(&b));
+        !activator && self.drink_water(target).and_then(|w| self.water_effect(w)).is_some()
+    }
+
+    /// `actor` drinks from open water ([`Game::open_water`]: a placed water or cell water),
+    /// which has no activation of its own: it counts as what the actor is activating
+    /// (IsWaterObject, so the drinking idle is chosen as at a sink, #2349) and the drink
+    /// applies as from a water activator ([`Game::drink_from`]) [hypothesis: drinking
+    /// from a lake is the same act as from a sink; GECK wiki IsWaterObject names
+    /// "Placeable Water"]. Returns whether it was open water.
+    pub fn drink_open_water(&mut self, actor: FormId, target: FormId) -> bool {
+        if !self.open_water(target) {
+            return false;
+        }
+        self.note_activating(actor, target);
+        if actor == FormId::PLAYER_REF && !self.activate_idles.contains(&actor) {
+            self.activate_idles.push(actor);
+        }
+        self.drink_from(actor, target);
+        true
+    }
+
+    /// `actor` drank from the activator, placed water or cell water `target`
+    /// ([`Game::drink_water`]): its water's actor effect (WATR XNAM:
     /// the healing and the rads) applies to the drinker, as from the water itself
     /// [hypothesis: drinking applies the effect the water names; activators.md §9].
     /// Whether the activator's script ran too is the activation's business.

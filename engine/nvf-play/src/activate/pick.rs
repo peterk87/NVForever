@@ -65,6 +65,9 @@ pub enum Source {
     /// The ray picked a bed someone lies on, and the target is the sleeper
     /// ([`to_occupant`]); the distance is to the sleeper's body.
     Occupant,
+    /// The ray met a water surface before anything solid (a placed water or cell water,
+    /// drunk from: `fnv_phys::PhysWorld::water_on_ray`, #8372).
+    Water,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

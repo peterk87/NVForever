@@ -19,6 +19,7 @@ mod crosshair_bed_item_tests;
 mod crosshair_prompt_tests;
 mod crosshair_sleeper_tests;
 mod crosshair_water_tests;
+mod open_water_tests;
 mod perk_choice_tests;
 mod recipe_activation_tests;
 mod reticle_limb_tests;

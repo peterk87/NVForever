@@ -1445,6 +1445,14 @@ impl Runtime {
         if let Some(o) = self.game.player_drinks_owned_water(target) {
             info!("crime: the player drank from {} ({target}), owned by {}", self.game.data.name(target), self.game.data.name(o.owner));
         }
+        // Open water (a placed water, or the cell water the crosshair is on, #8372) has no
+        // activation of its own: the drink is all it does (`Game::drink_open_water`).
+        if self.game.open_water(target) {
+            self.observe_inventory();
+            self.game.drink_open_water(FormId::PLAYER_REF, target);
+            self.snapshot_inventory();
+            return Ok(ByHand::Default(Activation { outcome: Outcome::Activated, unlocked_with: None, script: None }));
+        }
         self.observe_inventory();
         let player = FormId::PLAYER_REF;
         let from = self.game.events.len();

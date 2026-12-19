@@ -597,6 +597,48 @@ controller type, with the models, bases and references whose sequences have one:
   [hypothesis: the pace and the hold; observer check 5896-drinking-pace].
 - Not built: a drinking sound (no record names one), NPCs drinking.
 
+### 9.1 Drinking from open water: placed water and cell water (#8372)
+
+- Water types "define drinking effects and are used with Cells and Activators as
+  drinkable water sources" [documented: GECK wiki WaterType]; the crosshair can be on
+  cell water (GetCrosshairRefEx gives "an invalid reference if the crosshair ref is Cell
+  Water") [documented: GECK wiki GetCrosshairRefEx]; IsWaterObject is 1 when what is
+  activated "is Placeable Water. Used in vanilla game for drinking animation"
+  [documented: GECK wiki IsWaterObject].
+- The waters players could not drink from all name an actor effect [observed, issue
+  #8372 with fnvtool]: Zion Canyon's cell water (the worldspace's NVDLC02Water,
+  WaterHeal1Purified), Megaton's bomb pool (MegatonPlaza's XCWT MegatonBombWater,
+  WaterHeal5Terrible), the Goodsprings troughs (placed NVCleanWater1x402, its PWAT DNAM
+  naming NVCleanWaterGS, WaterHeal1Purified; the troughs themselves are statics).
+- A placeable water's water type is PWAT DNAM's second u32, after the flags
+  [documented: xEdit PWAT DNAM] (`GameData::placed_waters`).
+- As built: the view ray is met against the water surfaces within activation reach
+  (`fnv_phys::PhysWorld::water_on_ray`): a placed volume's top, the cell's surface, by
+  the precedence the swimming check uses (a placed volume over the cell water hides it).
+  The water is drunk from when its surface comes before the first solid hit and before
+  the target the crosshair would otherwise pick, so what floats above the surface or
+  stands in front of it keeps the crosshair [hypothesis: an item sunk under the surface
+  yields to the water]. The water is the placed reference's (its PWAT's water type),
+  else the cell's XCWT, else the worldspace's NAM2 [documented: GECK wiki
+  GetCellWaterForm]. Cell water has no reference: the target is its water type
+  (`Game::drink_water` takes a WATR as itself) [design]. Drink is offered only when the
+  water names an actor effect [design: one with none would offer a drink that does
+  nothing]. GetCrosshairRef stays the collision hit.
+- The drink (`Game::drink_open_water`) is the activator drink without an activation:
+  the water's effect with the Adjust Drinking Radiation perks, IsWaterObject and so the
+  drinking idle, the sip pace and an owned placed water's crime as above [hypothesis:
+  drinking from a lake is the same act as from a sink]. No OnActivate runs (a PWAT has
+  no script).
+- An eye under the surface meets none of it: the player swimming with the head under
+  water is offered no drink; wading, or swimming with the eye above the surface, is
+  [hypothesis].
+- The prompt's name line is our own word, "Water" [design]: a PWAT has no FULL
+  [documented: xEdit PWAT], and a water type's FULL is not shown because several are
+  leftover test names ("TestGrantWater", MegatonBombWater's among them) [observed].
+- Open: the original's name line for such water, and whether it offers a drink while
+  wading or swimming: observer check
+  [8372-open-water-drink](../handoff/observer-checks/8372-open-water-drink.md).
+
 
 
 ### Object water under the crosshair
