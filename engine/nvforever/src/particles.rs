@@ -517,8 +517,62 @@ where
     false
 }
 
+/// Work eligible for a compact world-billboard stream. Count once when the
+/// draw actually rebuilds a system, regardless of how many views could see it.
+/// This counts submitted geometry, not surviving pixels or simulated particles.
+#[derive(Default)]
+struct WorldQuadCounts {
+    frames: u64,
+    systems: u64,
+    quads: u64,
+    peak_quads: usize,
+    systems_at_peak: usize,
+    peak_systems: usize,
+    at_least: [u64; 4],
+}
+
+impl WorldQuadCounts {
+    fn record(&mut self, systems: usize, quads: usize) {
+        self.frames += 1;
+        self.systems += systems as u64;
+        self.quads += quads as u64;
+        if quads > self.peak_quads {
+            self.peak_quads = quads;
+            self.systems_at_peak = systems;
+        }
+        self.peak_systems = self.peak_systems.max(systems);
+        for (n, threshold) in self.at_least.iter_mut().zip([24, 384, 1632, 6144]) {
+            *n += u64::from(quads >= threshold);
+        }
+    }
+
+    fn summary(&self) -> String {
+        let n = self.frames.max(1) as f64;
+        format!(
+            "world particle quads prepared, {} draw frames, mean {:.1} quads in {:.2} systems, peak {} quads in {} systems, max {} systems, frames with at least 24/384/1632/6144 quads {}/{}/{}/{}",
+            self.frames, self.quads as f64 / n, self.systems as f64 / n, self.peak_quads, self.systems_at_peak, self.peak_systems,
+            self.at_least[0], self.at_least[1], self.at_least[2], self.at_least[3]
+        )
+    }
+}
+
+#[test]
+fn world_quad_totals_count_empty_frames_thresholds_and_coincident_peaks() {
+    let mut m = WorldQuadCounts::default();
+    m.record(0, 0);
+    m.record(7, 383);
+    m.record(6, 384);
+    m.record(17, 1632);
+    m.record(16, 6144);
+    assert_eq!((m.frames, m.systems, m.quads), (5, 46, 8543));
+    assert_eq!((m.peak_quads, m.systems_at_peak, m.peak_systems), (6144, 16, 17));
+    assert_eq!(m.at_least, [4, 3, 2, 1]);
+    assert!(m.summary().contains("peak 6144 quads in 16 systems"));
+}
+
 #[derive(Resource)]
 pub struct Particles {
+    world_quads: WorldQuadCounts,
     /// The live systems of each ADDN index, shot effect model or placed model instance;
     /// `None`: none we can read.
     systems: HashMap<Key, Option<Vec<Live>>>,
@@ -584,6 +638,7 @@ impl Default for Particles {
             rng: SplitMix(0x2545_f491),
             born: 0,
             most_alive: 0,
+            world_quads: WorldQuadCounts::default(),
             basis: None,
         }
     }
@@ -1358,6 +1413,7 @@ fn draw(
     // camera-local overlay systems use the camera's local game-space basis directly.
     let world_basis = p.basis.take();
     let frame = views.frame();
+    let (mut systems, mut quads) = (0, 0);
     for live in p.systems.values_mut().flatten().flatten() {
         let Some([right, up, back]) = (if live.camera_local { Some([Vec3::X, Vec3::Z, -Vec3::Y]) } else { world_basis }) else { continue };
         let alive = !live.particles.is_empty();
@@ -1383,11 +1439,16 @@ fn draw(
             continue;
         }
         let Some(mut mesh) = meshes.get_mut(&live.mesh) else { continue };
+        if !live.camera_local && live.def.strip.is_none() {
+            systems += 1;
+            quads += live.particles.len();
+        }
         live.geometry.rebuild(&live.def, &live.particles, right, up, back);
         let matched = live.geometry.swap_into_mesh(&mut mesh);
         mesh.final_aabb = sort_bounds(live.sort_at);
         debug_assert!(matched, "particles: {}: mesh layout differs from particle_mesh's; geometry inserted", live.def.name);
     }
+    p.world_quads.record(systems, quads);
 }
 
 /// A game-space box holding every vertex [`ParticleGeometry::rebuild`] makes of
@@ -1515,6 +1576,7 @@ fn display_colour(c: [f32; 4]) -> [f32; 4] {
 fn report(mut exit: MessageReader<AppExit>, p: Res<Particles>) {
     if exit.read().last().is_some() && p.born > 0 {
         info!("particles: {} born in {} add-on systems, at most {} alive at once", p.born, p.systems.values().flatten().count(), p.most_alive);
+        info!("{}", p.world_quads.summary());
         // Each system that emitted, by its file (all instances of a placed model together).
         for (source, systems) in &p.tally {
             let born: Vec<String> = systems.iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{name} {n}")).collect();
@@ -2332,6 +2394,8 @@ mod tests {
         s.frame(0.1);
         s.frame(0.1);
         assert_eq!(s.world.resource::<crate::profile::ParticleCull>().totals(), ([1, 0], [2, 0]));
+        let counts = &s.world.resource::<Particles>().world_quads;
+        assert_eq!((counts.frames, counts.systems, counts.quads), (3, 1, 6));
     }
 
     // --- The real schedule: Bevy's transform, camera, visibility and asset plugins ---
