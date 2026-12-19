@@ -20,9 +20,12 @@
 //!   `t × 30 − start frame`, the two frames around it mixed. The frames a file has
 //!   before the sound starts are not shown [hypothesis]. When the line ends or is cut
 //!   the face eases back to rest over [`EASE_SECONDS`] [engine choice].
-//! - **Between lines** ([`IdleFace`], lipsync.md §5.3, a design): drawn living NPCs
-//!   within [`IDLE_RADIUS`] of the camera blink, their eyes make up what head tracking's
-//!   turn stops short of, and they glance a little.
+//! - **Between lines and while talking** ([`IdleFace`], lipsync.md §5.3, a design):
+//!   drawn living NPCs within [`IDLE_RADIUS`] of the camera blink, their eyes make up
+//!   what head tracking's turn stops short of, and they glance about; while one says a
+//!   line or listens in a conversation its eyes jump over the other's face
+//!   ([`FIXATIONS`]) and now and then look away, on top of the line's own Look and
+//!   Blink channels ([`layered_eyes`], #8645).
 //! - **How.** An actor with a moving face ([`Face`]) has each of its moving shapes drawn
 //!   from a mesh of its own whose positions are rewritten when the weights change
 //!   (normals are kept as they are); it gets its own meshes back when it is let go.
@@ -181,11 +184,37 @@ pub const EYE_DOWN: f32 = 22.0 * PI / 180.0;
 /// The largest Look weight the idle eyes use [design: about 13° to the side].
 pub const EYE_LIMIT: f32 = 0.6;
 /// Glances: a new one every this many seconds, within these Look weights, reached in
-/// [`GLANCE_MOVE`] seconds; a third of them go back to the middle [design].
+/// [`GLANCE_MOVE`] seconds; a third of them go back to the middle [design]. The sizes
+/// are about 3° to the side and 2–3° up and down: the first ones (0.06, 0.04: about 1°)
+/// moved the iris by a pixel or two on a face filling the dialogue view [observed: owner
+/// report, #8645] [design: a few degrees, to tune by eye in a dialogue close-up].
 pub const GLANCE_EVERY: (f64, f64) = (0.6, 2.5);
-pub const GLANCE_SIDE: f32 = 0.06;
-pub const GLANCE_UPDOWN: f32 = 0.04;
+pub const GLANCE_SIDE: f32 = 0.15;
+pub const GLANCE_UPDOWN: f32 = 0.12;
 pub const GLANCE_MOVE: f64 = 0.05;
+
+// ---- the eyes in a conversation [design, lipsync.md §5.3, #8645] ----------------------
+
+/// While an actor talks (says a line, or faces the player in a conversation and listens)
+/// its eyes jump between points on the face it talks to every this many seconds, and
+/// hold there between the jumps [design: people looking at a face move their eyes
+/// between its eyes and mouth a few times a second; the original's eye movement in
+/// dialogue was not measured].
+pub const SACCADE_EVERY: (f64, f64) = (0.3, 1.5);
+/// The points on the other face, as Look weights (`h` right, `v` up): its two eyes, then
+/// its mouth. At a conversation's distance (about 1 m) the other's eyes are about 2°
+/// to either side and its mouth about 4° below them; these are a little wider so the
+/// jump reads on screen [design].
+pub const FIXATIONS: [(f32, f32); 3] = [(-0.12, 0.0), (0.12, 0.0), (0.0, -0.15)];
+/// The share of jumps that go to the mouth; the rest go to one of the eyes [design].
+pub const MOUTH_SHARE: f64 = 0.3;
+/// The share of jumps that look away from the face instead: to the side by
+/// [`LOOK_AWAY_SIDE`] (at least half of it), up or down by up to [`LOOK_AWAY_UPDOWN`],
+/// held [`LOOK_AWAY_HOLD`] seconds, then back to the face [design].
+pub const LOOK_AWAY_SHARE: f64 = 0.12;
+pub const LOOK_AWAY_SIDE: f32 = 0.45;
+pub const LOOK_AWAY_UPDOWN: f32 = 0.15;
+pub const LOOK_AWAY_HOLD: (f64, f64) = (0.4, 1.0);
 
 /// The lids' weight `t` seconds into a blink.
 pub fn blink_weight(t: f64) -> f32 {
@@ -242,7 +271,9 @@ impl FaceRng {
     }
 }
 
-/// Blinks and glances of one face, on the game clock.
+/// Blinks and glances of one face, on the game clock: idle glances between lines, and
+/// jumps between the points of the other's face ([`FIXATIONS`]) with an odd look away
+/// while the actor talks ([`IdleFace::step`]'s `talking`).
 #[derive(Clone, Debug)]
 pub struct IdleFace {
     rng: FaceRng,
@@ -252,8 +283,14 @@ pub struct IdleFace {
     glance_to: (f32, f32),
     glance_at: f64,
     next_glance: f64,
+    /// Whether the last step was talking, and whether the eyes are looking away.
+    talking: bool,
+    away: bool,
     pub blinks: u32,
     pub glances: u32,
+    /// Of the glances, those made while talking, and of those the look-aways.
+    pub talk_glances: u32,
+    pub look_aways: u32,
 }
 
 impl IdleFace {
@@ -263,11 +300,26 @@ impl IdleFace {
         // blink together.
         let next_blink = now + rng.between((0.0, BLINK_EVERY.1));
         let next_glance = now + rng.between(GLANCE_EVERY);
-        IdleFace { rng, next_blink, blink_from: None, glance_from: (0.0, 0.0), glance_to: (0.0, 0.0), glance_at: now, next_glance, blinks: 0, glances: 0 }
+        IdleFace {
+            rng,
+            next_blink,
+            blink_from: None,
+            glance_from: (0.0, 0.0),
+            glance_to: (0.0, 0.0),
+            glance_at: now,
+            next_glance,
+            talking: false,
+            away: false,
+            blinks: 0,
+            glances: 0,
+            talk_glances: 0,
+            look_aways: 0,
+        }
     }
 
-    /// The lids' weight and the glance (Look weights, `h` right, `v` up) at `now`.
-    pub fn step(&mut self, now: f64) -> (f32, (f32, f32)) {
+    /// The lids' weight and the glance (Look weights, `h` right, `v` up) at `now`;
+    /// `talking`: the actor says a line or listens in a conversation.
+    pub fn step(&mut self, now: f64, talking: bool) -> (f32, (f32, f32)) {
         if self.blink_from.is_none() && now >= self.next_blink {
             self.blink_from = Some(now);
             self.blinks += 1;
@@ -280,18 +332,43 @@ impl IdleFace {
                 0.0
             }
         };
+        if talking && !self.talking {
+            // Starting to talk: the first jump within a saccade's spacing.
+            self.next_glance = self.next_glance.min(now + self.rng.between(SACCADE_EVERY));
+        }
+        self.talking = talking;
         if now >= self.next_glance {
             self.glance_from = self.glance(now);
-            self.glance_to = if self.rng.next() < 1.0 / 3.0 {
-                (0.0, 0.0)
+            let wait;
+            (self.glance_to, wait) = if talking {
+                self.talk_glances += 1;
+                if !self.away && self.rng.next() < LOOK_AWAY_SHARE {
+                    self.look_aways += 1;
+                    self.away = true;
+                    let side = if self.rng.next() < 0.5 { -1.0 } else { 1.0 };
+                    let h = side * LOOK_AWAY_SIDE * (0.5 + 0.5 * self.rng.next() as f32);
+                    let v = (self.rng.next() * 2.0 - 1.0) as f32 * LOOK_AWAY_UPDOWN;
+                    ((h, v), LOOK_AWAY_HOLD)
+                } else {
+                    self.away = false;
+                    let r = self.rng.next();
+                    let point = if r < MOUTH_SHARE { FIXATIONS[2] } else if r < MOUTH_SHARE + (1.0 - MOUTH_SHARE) / 2.0 { FIXATIONS[0] } else { FIXATIONS[1] };
+                    (point, SACCADE_EVERY)
+                }
             } else {
-                let h = (self.rng.next() * 2.0 - 1.0) as f32 * GLANCE_SIDE;
-                let v = (self.rng.next() * 2.0 - 1.0) as f32 * GLANCE_UPDOWN;
-                (h, v)
+                self.away = false;
+                let to = if self.rng.next() < 1.0 / 3.0 {
+                    (0.0, 0.0)
+                } else {
+                    let h = (self.rng.next() * 2.0 - 1.0) as f32 * GLANCE_SIDE;
+                    let v = (self.rng.next() * 2.0 - 1.0) as f32 * GLANCE_UPDOWN;
+                    (h, v)
+                };
+                (to, GLANCE_EVERY)
             };
             self.glance_at = now;
             self.glances += 1;
-            self.next_glance = now + self.rng.between(GLANCE_EVERY);
+            self.next_glance = now + self.rng.between(wait);
         }
         (lids, self.glance(now))
     }
@@ -299,7 +376,35 @@ impl IdleFace {
     fn glance(&self, now: f64) -> (f32, f32) {
         let k = ((now - self.glance_at) / GLANCE_MOVE).clamp(0.0, 1.0) as f32;
         let (a, b) = (self.glance_from, self.glance_to);
+        if k >= 1.0 {
+            // Arrived: exactly there.
+            return b;
+        }
         (a.0 + (b.0 - a.0) * k, a.1 + (b.1 - a.1) * k)
+    }
+}
+
+/// The engine's own eyes on top of what a line gives (`w`, the `.lip`'s weights, or none):
+/// `eyes` (Look weights, `h` right, `v` up) is added to the line's Look channels and the
+/// sum kept within [`EYE_LIMIT`] (or the line's own look, where that is wider: the
+/// `.lip` keeps what it asks); the lids' weight `lids` × `lid_share` is added to the
+/// blinks, which are kept within 1 (or the line's own). [design, #8645: the line's eyes
+/// were the only ones while it was said, and its Look channels reach 0.18 at most
+/// (lipsync.md §3.1), about 4°.]
+pub fn layered_eyes(w: &mut Weights, eyes: (f32, f32), lids: f32, lid_share: f32) {
+    let get = |w: &Weights, n: &str| channel(n).map_or(0.0, |c| w[c]);
+    let line = (get(w, "LookRight") - get(w, "LookLeft"), get(w, "LookUp") - get(w, "LookDown"));
+    let within = |x: f32, own: f32| {
+        let lim = EYE_LIMIT.max(own.abs());
+        x.clamp(-lim, lim)
+    };
+    let (h, v) = (within(line.0 + eyes.0, line.0), within(line.1 + eyes.1, line.1));
+    for c in ["LookLeft", "LookRight", "LookUp", "LookDown"].into_iter().filter_map(channel) {
+        w[c] = 0.0;
+    }
+    set_look(w, h, v);
+    for c in ["BlinkLeft", "BlinkRight"].into_iter().filter_map(channel) {
+        w[c] = (w[c] + lids * lid_share).min(w[c].max(1.0));
     }
 }
 
@@ -494,6 +599,9 @@ struct Speaking {
     /// following one of the same emotion starts where that one was).
     emotion: Option<(usize, f32)>,
     emotion_from: f32,
+    /// Whether the `.lip` blinks of its own (nearly every file does, lipsync.md §3.1):
+    /// the idle face's blinks are then left out while the line shows.
+    blinks: bool,
 }
 
 impl Speaking {
@@ -660,6 +768,8 @@ pub struct LipState {
     asked_shown: HashSet<u32>,
     blinks: u64,
     glances: u64,
+    talk_glances: u64,
+    look_aways: u64,
     logged_near: usize,
 }
 
@@ -698,6 +808,8 @@ impl LipState {
             asked_shown: HashSet::new(),
             blinks: 0,
             glances: 0,
+            talk_glances: 0,
+            look_aways: 0,
             logged_near: 0,
         }
     }
@@ -872,6 +984,8 @@ fn let_go(st: &mut LipState, commands: &mut Commands, meshes: &mut Assets<Mesh>,
     if let Some(f) = st.faces.remove(&reference) {
         st.blinks += u64::from(f.idle.blinks);
         st.glances += u64::from(f.idle.glances);
+        st.talk_glances += u64::from(f.idle.talk_glances);
+        st.look_aways += u64::from(f.idle.look_aways);
         restore(commands, meshes, &f.shapes);
     }
 }
@@ -933,6 +1047,7 @@ fn drive(
     rigs: Rigs,
     camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
     p2c: Option<Res<nvf_play::codemod_p2c::Phase2cBridge>>,
+    talk: Option<Res<crate::dialogue_look::Looks>>,
 ) {
     let st = &mut *state;
     st.collect_tris();
@@ -1125,7 +1240,17 @@ fn drive(
         );
         st.speaking.insert(
             *speaker,
-            Speaking { path: path.clone(), started_at: *started_at, ends_at: *ends_at, held_secs: 0.0, lip, released_at: None, emotion: shown, emotion_from },
+            Speaking {
+                path: path.clone(),
+                started_at: *started_at,
+                ends_at: *ends_at,
+                held_secs: 0.0,
+                released_at: None,
+                emotion: shown,
+                emotion_from,
+                blinks: ["BlinkLeft", "BlinkRight"].into_iter().filter_map(channel).any(|c| tracks.contains(&c)),
+                lip,
+            },
         );
     }
 
@@ -1200,6 +1325,8 @@ fn drive(
         };
         let mut w: Weights = [0.0; SLOTS];
         let mut speech = 0.0;
+        // How much of the lids a line leaves to the idle face's blinks.
+        let mut lid_share = 1.0;
         // How far a line's emotion has taken over the expressions asked for.
         let mut taken = 0.0;
         if let Some(h) = face.held {
@@ -1207,6 +1334,9 @@ fn drive(
             face.turn = head_turn(&h);
         } else if let Some(sp) = st.speaking.get(&FormId(reference)) {
             speech = sp.ease(now);
+            if sp.blinks {
+                lid_share = 1.0 - speech;
+            }
             let lip = weights_at(&sp.lip, now - sp.started_at - sp.held_secs, speech);
             w[..CHANNELS].copy_from_slice(&lip);
             face.turn = head_turn(&lip);
@@ -1239,9 +1369,12 @@ fn drive(
             face.turn *= head_turn(&head);
         }
         let idle_here = idle_on && !off && !far && face.held.is_none();
-        if idle_here && speech < 1.0 {
-            let share = 1.0 - speech;
-            let (lids, glance) = face.idle.step(clock);
+        if idle_here {
+            // The engine's own eyes go on while a line is said, on top of the line's
+            // (#8645); the actor talking, or listening in a conversation, looks over the
+            // other's face instead of glancing about.
+            let talking = speech > 0.0 || talk.as_ref().is_some_and(|t| t.turns_head(reference));
+            let (lids, glance) = face.idle.step(clock, talking);
             let target = look.and_then(HeadLook::off_target).map(eyes_onto);
             if target.is_some_and(|t| t.0.abs() > 0.01 || t.1.abs() > 0.01) {
                 st.followed.insert(reference);
@@ -1249,14 +1382,7 @@ fn drive(
             let (th, tv) = target.unwrap_or((0.0, 0.0));
             let h = (th + glance.0).clamp(-EYE_LIMIT, EYE_LIMIT);
             let v = (tv + glance.1).clamp(-EYE_LIMIT, EYE_LIMIT);
-            let mut idle: Weights = [0.0; SLOTS];
-            for c in ["BlinkLeft", "BlinkRight"].into_iter().filter_map(channel) {
-                idle[c] = lids;
-            }
-            set_look(&mut idle, h, v);
-            for (x, i) in w.iter_mut().zip(idle) {
-                *x += share * i;
-            }
+            layered_eyes(&mut w, (h, v), lids, lid_share);
         }
         if face.held.is_none() && !st.speaking.contains_key(&FormId(reference)) && !idle_here && !asks {
             gone.push(reference);
@@ -1347,8 +1473,10 @@ fn report(mut exit: MessageReader<AppExit>, state: Res<LipState>) {
     if st.idle && st.enabled {
         let blinks = st.blinks + st.faces.values().map(|f| u64::from(f.idle.blinks)).sum::<u64>();
         let glances = st.glances + st.faces.values().map(|f| u64::from(f.idle.glances)).sum::<u64>();
+        let talking = st.talk_glances + st.faces.values().map(|f| u64::from(f.idle.talk_glances)).sum::<u64>();
+        let away = st.look_aways + st.faces.values().map(|f| u64::from(f.idle.look_aways)).sum::<u64>();
         info!(
-            "face idle summary: {} actors had an idle face; {blinks} blinks, {glances} glances, eyes followed a head-tracking target on {} of them",
+            "face idle summary: {} actors had an idle face; {blinks} blinks, {glances} glances ({talking} while talking, {away} of them looking away), eyes followed a head-tracking target on {} of them",
             st.idle_actors.len(),
             st.followed.len()
         );
@@ -1710,7 +1838,7 @@ mod tests {
             let mut shut = 0;
             let mut widest = 0.0f32;
             for i in 0..(60 * 120) {
-                let (lids, (h, v)) = f.step(f64::from(i) / 120.0);
+                let (lids, (h, v)) = f.step(f64::from(i) / 120.0, false);
                 if lids > 0.0 {
                     shut += 1;
                 }
@@ -1725,6 +1853,146 @@ mod tests {
         assert!(widest <= 1.0 + 1e-6);
         assert_eq!(run(0x0010_4C7D), (blinks, glances, shut, widest));
         assert_ne!(run(7).0 * 1000 + run(7).1, blinks * 1000 + glances);
+    }
+
+    /// The net Look (`h` right, `v` up) of a set of weights.
+    fn look_of(w: &Weights) -> (f32, f32) {
+        let g = |n: &str| w[channel(n).unwrap()];
+        (g("LookRight") - g("LookLeft"), g("LookUp") - g("LookDown"))
+    }
+
+    #[test]
+    fn talking_eyes_jump_over_the_others_face_and_look_away_now_and_then() {
+        // Twenty seconds of talking at 120 frames a second, a fixed seed (#8645).
+        let run = |seed| {
+            let mut f = IdleFace::new(seed, 0.0);
+            let mut held = Vec::new();
+            let mut widest = 0.0f32;
+            for i in 0..(20 * 120) {
+                let t = f64::from(i) / 120.0;
+                let (_, g) = f.step(t, true);
+                widest = widest.max(g.0.abs()).max(g.1.abs());
+                // Where the eyes rest once a jump is over.
+                if held.last() != Some(&g) && i % 12 == 0 {
+                    held.push(g);
+                }
+            }
+            (f, held, widest)
+        };
+        let (f, held, widest) = run(0x0010_4C7D);
+        // A jump every 0.3 to 1.5 s (a look-away held 0.4 to 1 s): 13 to 67 in 20 s.
+        assert!((13..=67).contains(&f.talk_glances), "{}", f.talk_glances);
+        assert_eq!(f.glances, f.talk_glances);
+        // Both eyes and the mouth are looked at, and the eyes look away at least once.
+        for p in FIXATIONS {
+            assert!(held.contains(&p), "{p:?} never held: {held:?}");
+        }
+        assert!(f.look_aways >= 1 && f.look_aways < f.talk_glances / 3, "{} of {}", f.look_aways, f.talk_glances);
+        assert!((0.1..=LOOK_AWAY_SIDE + 1e-6).contains(&widest), "{widest}");
+        // The same seed, the same eyes.
+        let again = run(0x0010_4C7D);
+        assert_eq!((again.0.talk_glances, again.0.look_aways, again.1), (f.talk_glances, f.look_aways, held));
+    }
+
+    #[test]
+    fn a_look_away_comes_back_to_the_face() {
+        let mut f = IdleFace::new(3, 0.0);
+        let mut away_from = None;
+        let mut back = 0;
+        for i in 0..(120 * 120) {
+            let t = f64::from(i) / 120.0;
+            let (_, g) = f.step(t, true);
+            let on_face = FIXATIONS.contains(&g);
+            let far = g.0.abs() >= LOOK_AWAY_SIDE * 0.5 - 1e-6;
+            if far && away_from.is_none() {
+                away_from = Some(t);
+            }
+            if let Some(t0) = away_from.filter(|_| on_face) {
+                // Back after the hold, never two look-aways in a row.
+                assert!(t - t0 <= LOOK_AWAY_HOLD.1 + GLANCE_MOVE + 0.02, "{t0} -> {t}");
+                back += 1;
+                away_from = None;
+            }
+        }
+        assert!(back >= 3, "{back}");
+    }
+
+    #[test]
+    fn starting_to_talk_brings_the_first_jump_soon() {
+        // The idle face's next glance may be 2.5 s away; talking pulls it within a
+        // saccade's spacing.
+        for seed in 0..50 {
+            let mut f = IdleFace::new(seed, 0.0);
+            f.step(0.0, false);
+            let n = f.glances;
+            let mut t = 0.0;
+            while f.glances == n {
+                t += 1.0 / 120.0;
+                f.step(t, true);
+            }
+            assert!(t <= SACCADE_EVERY.1 + 0.01, "seed {seed}: {t}");
+        }
+    }
+
+    #[test]
+    fn the_eyes_move_through_a_spoken_line_on_top_of_its_own() {
+        // A four-second line whose `.lip` looks a little left the whole time and blinks
+        // once (as the files do: Look to 0.18, a blink every ~3 s; lipsync.md §3.1).
+        let (ll, bl, br) = (channel("LookLeft").unwrap(), channel("BlinkLeft").unwrap(), channel("BlinkRight").unwrap());
+        let frames: Vec<_> = (0..120).map(|i| if (60..66).contains(&i) { frame(&[(ll, 0.1), (bl, 1.0), (br, 1.0)]) } else { frame(&[(ll, 0.1)]) }).collect();
+        let line = lip(0, frames);
+        let mut f = IdleFace::new(0x0010_4C7D, 0.0);
+        let mut seen = Vec::new();
+        let mut lid_max = 0.0f32;
+        // To the line's last frame (119 / 30 s).
+        for i in 0..476 {
+            let t = f64::from(i) / 120.0;
+            let mut w: Weights = [0.0; SLOTS];
+            w[..CHANNELS].copy_from_slice(&weights_at(&line, t, 1.0));
+            let (lids, eyes) = f.step(t, true);
+            // The line blinks of its own: the idle face's blinks are left out (share 0).
+            layered_eyes(&mut w, eyes, lids, 0.0);
+            let (h, v) = look_of(&w);
+            assert!(h.abs() <= EYE_LIMIT + 1e-6 && v.abs() <= EYE_LIMIT + 1e-6);
+            // On top of the line's look: the idle part is all that differs from it.
+            assert!((h - (eyes.0 - 0.1)).abs() < 1e-5 && (v - eyes.1).abs() < 1e-5, "{h} {v} {eyes:?}");
+            lid_max = lid_max.max(w[bl]);
+            if seen.last() != Some(&(h, v)) {
+                seen.push((h, v));
+            }
+        }
+        // The iris moves during the line: several places, a few degrees apart.
+        let spread = seen.iter().fold((f32::MAX, f32::MIN), |(lo, hi), &(h, _)| (lo.min(h), hi.max(h)));
+        assert!((spread.1 - spread.0) * EYE_SIDE.to_degrees() >= 4.0, "{spread:?}");
+        assert!(f.talk_glances >= 3, "{}", f.talk_glances);
+        // The line's own blink shows, at its weight.
+        assert!((lid_max - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn layered_eyes_add_and_keep_within_the_limit() {
+        // Nothing from the line: the idle eyes as they are, the lids at their share.
+        let mut w = [0.0; SLOTS];
+        layered_eyes(&mut w, (0.2, -0.1), 0.8, 0.5);
+        assert_eq!(look_of(&w), (0.2, -0.1));
+        assert!((w[channel("BlinkLeft").unwrap()] - 0.4).abs() < 1e-6);
+        // A line looking right adds to a glance right, up to the limit.
+        let mut w = weights(&[(channel("LookRight").unwrap(), 0.15)]);
+        layered_eyes(&mut w, (0.55, 0.0), 0.0, 1.0);
+        assert_eq!(look_of(&w), (EYE_LIMIT, 0.0));
+        // A line that looks further than the limit keeps its own look.
+        let mut w = weights(&[(channel("LookUp").unwrap(), 0.9)]);
+        layered_eyes(&mut w, (0.0, 0.3), 0.0, 1.0);
+        assert!((look_of(&w).1 - 0.9).abs() < 1e-6);
+        // Opposite looks cancel instead of pulling both morphs.
+        let mut w = weights(&[(channel("LookLeft").unwrap(), 0.1)]);
+        layered_eyes(&mut w, (0.1, 0.0), 0.0, 1.0);
+        assert_eq!((w[channel("LookLeft").unwrap()], w[channel("LookRight").unwrap()]), (0.0, 0.0));
+        // A line's blink and an idle one together stay shut, not past it.
+        let (bl, br) = (channel("BlinkLeft").unwrap(), channel("BlinkRight").unwrap());
+        let mut w = weights(&[(bl, 0.9), (br, 0.9)]);
+        layered_eyes(&mut w, (0.0, 0.0), 1.0, 1.0);
+        assert_eq!((w[bl], w[br]), (1.0, 1.0));
     }
 
     #[test]
