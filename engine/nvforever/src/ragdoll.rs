@@ -173,6 +173,8 @@ pub struct Ragdolls {
     pub rested_far: usize,
     /// Frames in which [`ragdolls_per_frame`] held back a corpse's ragdoll to a later frame.
     pub capped_frames: usize,
+    /// Corpses passed over for a later frame, counted once a frame ([`starts_later`]).
+    late: usize,
     pub rested: usize,
     pub lifted: usize,
     pub pushes: usize,
@@ -667,7 +669,15 @@ fn start(
     globals: Query<&GlobalTransform>,
     visual_base: Option<Res<crate::codemod_visual::BaseGlobals>>,
     player: Option<Res<nvf_play::player::Player>>,
+    (streamer, time, mut crossing): (Option<Res<crate::world::Streamer>>, Option<Res<Time>>, Local<Crossing>),
 ) {
+    let pushes: Vec<&ActorPush> = pushes.read().collect();
+    let later = late_on().then(|| {
+        crossing.step(streamer.as_deref().is_some_and(|s| s.settled && !s.spawning.is_empty()), time.as_deref().map_or(0.0, |t| t.delta_secs()));
+        crossing.busy()
+    });
+    // The ragdolls falling or settling now.
+    let mut awake = if later.is_some() { corpses.iter().filter(|q| q.1.live && !q.1.settled).count() } else { 0 };
     let global = |entity| visual_base.as_deref().and_then(|poses| poses.get(entity))
         .or_else(|| globals.get(entity).ok());
     let cap = ragdolls_per_frame();
@@ -703,6 +713,17 @@ fn start(
         let Some(root) = global(rig.nodes[0]) else { continue };
         let scale = root.affine().matrix3.x_axis.length();
         let stored = ragdolls.rest.get(&rig.reference).filter(|s| s.len() == c.bones.len());
+        // A corpse that came in with its cell, shown in its death pose, waits while cells
+        // are drawn and while others settle, until the player is nearer ([`starts_later`]).
+        if let (Some(busy), true, Some(p)) = (later, c.laid_out, player.as_deref()) {
+            let settles = stored.is_none() || ragdolls.settle_from_stored.contains(&rig.reference);
+            let at = space::to_game(root.translation());
+            let away = (at[0] - p.feet[0]).hypot(at[1] - p.feet[1]);
+            if settles && starts_later(away, busy, awake) && !pushes.iter().any(|p| p.form_id == rig.reference) {
+                ragdolls.late += 1;
+                continue;
+            }
+        }
         // NVFIM patch: an actor already dead when drawn (killed before a load, or before
         // its cell was last shown) gets its death pose at its end (`deaths.rs`, `Dying` at
         // `END`), sampled by `locomotion::drive` only on the next frame. Built now, its
@@ -841,6 +862,7 @@ fn start(
             }
         } else {
             ragdolls.started += 1;
+            awake += 1;
         }
         // The ragdoll has the pose from here on.
         if let Some(mut d) = dying {
@@ -848,7 +870,7 @@ fn start(
         }
     }
     ragdolls.capped_frames += usize::from(held_back);
-    for p in pushes.read() {
+    for p in pushes {
         let at_rest = phys.world.ragdoll_asleep(p.form_id);
         if phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
             ragdolls.pushes += 1;
@@ -857,6 +879,54 @@ fn start(
                 ragdolls.shoved_at_rest.insert(p.form_id);
             }
         }
+    }
+}
+
+/// `NVF_RAGDOLL_LATE` (local perf switch, on unless `=0`): corpses that come in with a cell
+/// settle later and few at a time ([`starts_later`]); `=0`: as soon as their ground is in.
+fn late_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_RAGDOLL_LATE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Nearer than this (game units, level) a corpse never waits ([`starts_later`]).
+const LATE_NEAR: f32 = 3000.0;
+/// The ragdolls that may fall or settle at once before a corpse that came in with its cell
+/// waits for one to come to rest.
+const LATE_AWAKE: usize = 3;
+/// How long after the last cell was drawn the frames count as a crossing's: the full-detail
+/// ring's cells follow the near ones by about 0.1 s (seconds).
+const LATE_QUIET: f32 = 0.4;
+/// The longest a run of crossings holds corpses back (seconds).
+const LATE_LONGEST: f32 = 2.0;
+
+/// Whether a corpse `away` units from the player, shown in its death pose since its cell
+/// came in, waits to be built: while a crossing draws its cells (`busy`) or enough others
+/// settle (`awake`). [engine choice] A crossing into a battlefield's cell woke eight at
+/// once in the frames that also draw the cell: `player::step` then took the largest
+/// share of any system for 22 frames. One far
+/// enough to start at rest ([`CORPSE_REST_DISTANCE`]) does not settle and does not wait.
+fn starts_later(away: f32, busy: bool, awake: usize) -> bool {
+    (LATE_NEAR..=CORPSE_REST_DISTANCE).contains(&away) && (busy || awake >= LATE_AWAKE)
+}
+
+/// The time since a cell was last being drawn, and how long that has gone on.
+#[derive(Default)]
+struct Crossing {
+    /// Seconds left of the frames that count as the crossing's.
+    left: f32,
+    /// Seconds since they began.
+    since: f32,
+}
+
+impl Crossing {
+    fn step(&mut self, drawing: bool, dt: f32) {
+        self.left = if drawing { LATE_QUIET } else { (self.left - dt).max(0.0) };
+        self.since = if self.left > 0.0 { self.since + dt } else { 0.0 };
+    }
+
+    fn busy(&self) -> bool {
+        self.left > 0.0 && self.since < LATE_LONGEST
     }
 }
 
@@ -1469,11 +1539,12 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
     }
     let (live, asleep) = phys.as_deref().map_or((0, 0), |p| (p.world.ragdolls().count(), p.world.ragdolls().filter(|&id| p.world.ragdoll_asleep(id)).count()));
     info!(
-        "ragdolls: {} started, {} put back at rest ({} first seen far away, started at rest; ragdoll builds held back in {} frames), {} came to rest ({} held at their time limit after settling: {} still moving, {} of them crowded to {MAX_AWAKE_CROWDED} s, and {} calm by then; {} floating in water), {} shoved by hits ({} roused from rest), {} lifted back above the terrain; {live} in the world at exit ({asleep} at rest); {} laid in the pose their reference stores ({} stored poses did not fit)",
+        "ragdolls: {} started, {} put back at rest ({} first seen far away, started at rest; ragdoll builds held back in {} frames, {} corpse-frames waited for a quieter moment), {} came to rest ({} held at their time limit after settling: {} still moving, {} of them crowded to {MAX_AWAKE_CROWDED} s, and {} calm by then; {} floating in water), {} shoved by hits ({} roused from rest), {} lifted back above the terrain; {live} in the world at exit ({asleep} at rest); {} laid in the pose their reference stores ({} stored poses did not fit)",
         ragdolls.started,
         ragdolls.restored,
         ragdolls.rested_far,
         ragdolls.capped_frames,
+        ragdolls.late,
         ragdolls.rested,
         ragdolls.held + ragdolls.held_calm,
         ragdolls.held,
@@ -1721,6 +1792,62 @@ mod tests {
         run_start(&mut world);
         assert!((up(&world, e) - Vec3::Z).length() < 1e-6, "not turned a second time");
         assert_eq!(world.resource::<Ragdolls>().unbuilt, 0);
+    }
+
+    #[test]
+    fn a_corpse_that_came_with_its_cell_waits_for_the_crossing_and_for_others_to_settle() {
+        assert!(starts_later(5000.0, true, 0) && starts_later(5000.0, false, LATE_AWAKE));
+        assert!(!starts_later(5000.0, false, LATE_AWAKE - 1), "a quiet moment");
+        assert!(!starts_later(LATE_NEAR - 1.0, true, 9), "near the player");
+        assert!(!starts_later(CORPSE_REST_DISTANCE + 1.0, true, 9), "it starts at rest");
+        // The frames after the last cell count too; a long run of crossings does not.
+        let mut c = Crossing::default();
+        assert!(!c.busy());
+        c.step(true, 0.01);
+        assert!(c.busy());
+        c.step(false, LATE_QUIET / 2.0);
+        assert!(c.busy());
+        c.step(false, LATE_QUIET);
+        assert!(!c.busy());
+        for _ in 0..=(LATE_LONGEST / 0.1) as usize {
+            c.step(true, 0.1);
+        }
+        assert!(!c.busy());
+        c.step(false, 1.0);
+        c.step(true, 0.01);
+        assert!(c.busy(), "the next one counts afresh");
+    }
+
+    #[test]
+    fn only_a_corpse_laid_out_and_not_shoved_waits_its_turn() {
+        use nvf_play::player::Player;
+        let stand = |world: &mut World, away: f32| {
+            world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 100.0, feet: [away, 0.0, 0.0], body_eye: None, body_view: None, placed: None });
+            for _ in 0..LATE_AWAKE {
+                world.spawn((ActorRig { reference: 1, base: 1, body: 1, skeleton: String::new(), skel: Arc::default(), nodes: vec![], base_scale: 1.0 }, Corpse { live: true, ..Default::default() }, InheritedVisibility::VISIBLE, Transform::IDENTITY));
+            }
+        };
+        let built = |world: &World, e: Entity| world.get::<Corpse>(e).unwrap().live;
+        // Dying in sight: at once, however far and however many are falling.
+        let (mut world, e) = killed(false, false, false);
+        stand(&mut world, 5000.0);
+        run_start(&mut world);
+        assert!(built(&world, e));
+        // Come in with its cell: it waits, until the player is near or a shot strikes it.
+        let (mut world, e) = killed(false, false, false);
+        stand(&mut world, 5000.0);
+        world.get_mut::<Corpse>(e).unwrap().laid_out = true;
+        run_start(&mut world);
+        assert!(!built(&world, e) && world.resource::<Ragdolls>().late == 1);
+        world.resource_mut::<Player>().feet = [1000.0, 0.0, 0.0];
+        run_start(&mut world);
+        assert!(built(&world, e));
+        let (mut world, e) = killed(false, false, false);
+        stand(&mut world, 5000.0);
+        world.get_mut::<Corpse>(e).unwrap().laid_out = true;
+        world.write_message(ActorPush { form_id: KILLED, point: [0.0; 3], dv: [10.0, 0.0, 0.0] });
+        run_start(&mut world);
+        assert!(built(&world, e));
     }
 
     #[test]
