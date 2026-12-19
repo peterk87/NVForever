@@ -271,7 +271,7 @@ impl StripNode {
                 window.turn(heading, images);
             }
             StripNode::Moving => {
-                let left = u(strip_left(heading));
+                let left = u(crate::interface::snap_hud_units(strip_left(heading)));
                 if node.left != left {
                     node.left = left;
                 }

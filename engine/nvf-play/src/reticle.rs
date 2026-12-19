@@ -1032,14 +1032,15 @@ fn draw(
     // The player's tweaks: no crosshair in first or in third person (the prompt stays)
     // [design: docs/design/tweaks.md].
     let view_hidden = reticle_hidden || tweaks.as_ref().is_some_and(|t| if third { t.hide_crosshair_third } else { t.hide_crosshair_first });
+    let drawn_spread = crate::interface::snap_hud_units(*spread);
     for (d, mut v, mut node, mut fill, mut edge, children) in &mut bars {
-        let on = look::apply(d.0, plain, &look, *spread, colour, (&mut node, &mut fill, &mut edge), children, &mut rings);
+        let on = look::apply(d.0, plain, &look, drawn_spread, colour, (&mut node, &mut fill, &mut edge), children, &mut rings);
         v.set_if_neq(show(!view_hidden && !locks.movement && !aimed && on));
     }
     let arrows = matches!(plain, look::Shown::Arrows { .. });
     // The vector arrows' tips stand further from the middle (`crate::vector_hud::CHEVRON_TIP`).
     let tip = if crate::vector_font::sharp() { crate::vector_hud::CHEVRON_TIP } else { TIP };
-    let shift = if plain.spreads() { (*spread - tip).max(0.0) } else { 0.0 };
+    let shift = if plain.spreads() { crate::interface::snap_hud_units((*spread - tip).max(0.0)) } else { 0.0 };
     for (c, mut v, mut node, image) in &mut crosses {
         v.set_if_neq(show(!view_hidden && !locks.movement && c.filled == aimed && (c.filled || arrows)));
         if let Some(mut image) = image.filter(|i| i.color != colour) {

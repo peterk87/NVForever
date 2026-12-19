@@ -1526,6 +1526,16 @@ fn sharp_strip(
     // under the part's transform it covers its own pixels rather than the view's stretched.
     let part = if sharp { strips.iter().next().map_or(1.0, |(e, ..)| parts.of(e)) } else { 1.0 };
     let scale = crate::vector_hud::hud_scale(window.physical_height() as f32) * part;
+    // Snap the letter strip to whole physical pixels (matching the rail's texel step) so
+    // sub-pixel heading motion does not dirty UI layout.
+    let strip_at = |heading: f32| {
+        let raw = strip_left(heading);
+        if window.physical_height() > 0 && crate::interface::hud_snap_on() {
+            crate::interface::snap_units(raw, scale)
+        } else {
+            raw
+        }
+    };
     // Original at a new size, or first seen in Original: the game's strip as spawned.
     let key = (sharp, if sharp { scale.to_bits() } else { 0 });
     if drawn.is_none() && !sharp {
@@ -1559,8 +1569,9 @@ fn sharp_strip(
             node.height = u(size.y);
             strip.0 = StripNode::Baked(baked);
             let Some(face) = face.as_ref() else { continue };
+            let left = strip_at(view.heading);
             commands.entity(parent.parent()).with_children(|w| {
-                w.spawn((StripLetters, at(strip_left(view.heading), 0.0, 2.0 * STRIP.x, STRIP.y), Pickable::IGNORE)).with_children(|s| {
+                w.spawn((StripLetters, at(left, 0.0, 2.0 * STRIP.x, STRIP.y), Pickable::IGNORE)).with_children(|s| {
                     for i in 0..16 {
                         let name = DIRECTIONS[i % 8];
                         let middle = (i % 8) as f32 * STRIP.x / 8.0 + crate::vector_hud::LETTER_OFFSET + (i / 8) as f32 * STRIP.x;
@@ -1574,7 +1585,7 @@ fn sharp_strip(
     if !sharp {
         return;
     }
-    let left = strip_left(view.heading);
+    let left = strip_at(view.heading);
     // Hide the line parent so the glow and shadow copies skip extraction too.
     // Newly spawned lines keep the ordinary clip until the next update.
     for (direction, parent) in &letters {
