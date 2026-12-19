@@ -135,6 +135,13 @@ is done and was destroyed at once. An Nsight Systems capture of the owner's game
 about 285 blocks of 128 MiB made and freed a second, each zeroed and paged in by Windows,
 and the render thread stalling 100-800 ms in the driver meanwhile.
 
+NVForever's cache probe (`NVF_PRESS_FAST=0`: the full report). The Vulkan allocator and
+`wgpu-hal/src/vulkan/device.rs` expose a read-only `nvf_block_totals`. It adds
+the same padded allocations and capacities as the full report, one counter per block.
+`NVF_PRESS_LOG=1` also shows device-local, host-visible local (a subset), empty local
+and nonempty local blocks at most 10% full. The last category is pinned. Its unused
+space may still be reusable. Only the all-heaps totals feed the pressure policy.
+
 Second change (#1429), in `src/vulkan/mod.rs` `MemoryBlock::new` and `src/lib.rs`: a
 `vkAllocateMemory` that takes 1 ms or more logs `gpu memory: vkAllocateMemory of <n> MiB
 (memory type <t>, host-visible|device-local, a general block|dedicated) took <ms> ms`, so a
