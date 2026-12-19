@@ -1072,6 +1072,35 @@ pub(crate) fn block_masks(cells: &[(Grid, bool)], o: Grid) -> HashMap<Grid, (u16
     masks
 }
 
+/// Only the current selection is kept. The cut of a chunk depends solely
+/// on its coordinates and the exact set of fully drawn cells. Readiness of
+/// generated data and jobs waiting on meshes are still checked every frame.
+#[derive(Default)]
+pub struct TerrainCuts {
+    full: HashSet<Grid>,
+    chosen: Vec<Chunk>,
+    cuts: Vec<Vec<Grid>>,
+}
+
+impl TerrainCuts {
+    fn update(&mut self, full: &HashSet<Grid>, chosen: &[Chunk]) {
+        if self.chosen == chosen && self.full == *full {
+            return;
+        }
+        self.full.clone_from(full);
+        self.chosen.clear();
+        self.chosen.extend_from_slice(chosen);
+        self.cuts.clear();
+        self.cuts.extend(chosen.iter().map(|&ch| terrain_cut(full, ch)));
+    }
+}
+
+/// Cuts are reused until either input changes; NVF_TERRAIN_CUT_CACHE=0 turns it off.
+fn keep_terrain_cuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_TERRAIN_CUT_CACHE").is_ok_and(|s| s.trim() == "0"))
+}
+
 /// Distant LOD each frame. The cells it gives way to are the loaded ones and, with the
 /// full-detail ring on, the ring's (`crate::full_detail::DrawnCells`): both cut the LOD
 /// terrain out and hide their object-block segments alike.
@@ -1085,6 +1114,7 @@ pub fn update_lod(
     mut models: ModelCtx,
     pace: Res<crate::stream_pace::StreamPace>,
     mut contents: ResMut<BlockContents>,
+    mut cuts: Local<TerrainCuts>,
     budget: Option<Res<crate::memory_budget::MemoryBudget>>,
 ) {
     if !lod.enabled {
@@ -1166,15 +1196,23 @@ pub fn update_lod(
     let budget_ms = pace.time(std::time::Duration::from_secs_f32(REBUILD_BUDGET_MS / 1000.0)).as_secs_f32() * 1000.0;
     let over_budget = |rebuilt: usize| rebuilt > 0 && started.elapsed().as_secs_f32() * 1000.0 >= budget_ms;
     let chosen = std::mem::take(&mut lod.chosen);
-    for &chunk in &chosen {
-        let cut = terrain_cut(&full, chunk);
+    let reuse = keep_terrain_cuts();
+    if reuse {
+        cuts.update(&full, &chosen);
+    }
+    for (i, &chunk) in chosen.iter().enumerate() {
+        let cut: std::borrow::Cow<'_, [Grid]> = if reuse {
+            std::borrow::Cow::Borrowed(&cuts.cuts[i])
+        } else {
+            std::borrow::Cow::Owned(terrain_cut(&full, chunk))
+        };
         let generated = chunk.0 == LEVEL
             && near_gen(&(chunk.1, chunk.2))
             && lod.gen.as_ref().is_some_and(|g| g.ready.contains_key(&(chunk.1, chunk.2)));
-        let key = TerrainKey { full: cut, generated };
-        if lod.terrain.get(&chunk).is_some_and(|t| t.key == key) {
+        if lod.terrain.get(&chunk).is_some_and(|t| t.key.generated == generated && t.key.full.as_slice() == cut.as_ref()) {
             continue;
         }
+        let key = TerrainKey { full: cut.into_owned(), generated };
         // The game's chunk model is prepared on a worker thread, as object blocks' are
         // (below), and its diffuse textures must be in the image store (#3096); the old
         // chunk stays drawn until they are. A missing diffuse is drawn with the fallback
@@ -1915,6 +1953,19 @@ mod tests {
         // Object blocks gone (`far` 0), the terrain stays.
         assert!(!select_chunks(p, &LodSettings { far: 0.0, ..s }, (0, 0)).is_empty());
         assert!(block_squares(p, &LodSettings { far: 0.0, ..s }, (0, 0)).is_empty());
+    }
+
+    #[test]
+    fn cut_cache_follows_cell_replacement_chunk_order_and_an_empty_view() {
+        let mut c = TerrainCuts::default();
+        let a = (4, -4, 0);
+        let b = (8, 0, -8);
+        for full in [HashSet::from([(-4, 0), (3, -1)]), HashSet::from([(-1, 2), (3, -8)]), HashSet::new()] {
+            for chunks in [&[a, b][..], &[b, a], &[b, a], &[b], &[]] {
+                c.update(&full, chunks);
+                assert_eq!(c.cuts, chunks.iter().map(|&ch| terrain_cut(&full, ch)).collect::<Vec<_>>());
+            }
+        }
     }
 
     /// Object blocks stop at `far` (125,000) though the terrain reaches 250,000: exactly
