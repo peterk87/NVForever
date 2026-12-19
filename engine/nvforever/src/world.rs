@@ -3385,7 +3385,7 @@ fn spawn_ref(
         None => base,
     };
     // The reference transform replaces the model root's own (world.md §4).
-    spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::Full);
+    spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::LoadedCell);
 }
 
 /// A placeable water reference (PWAT): the shapes of its model (a flat square, e.g.
@@ -3436,6 +3436,11 @@ pub enum SpawnMode {
     /// As the loaded cells draw it: rigs for what moves, stored poses, emitters, the mesh
     /// terrain blend's census, the error marker for a model that did not load.
     Full,
+    /// As Full, directly under a loaded CellEntity with the placement's resolved base.
+    LoadedCell,
+    /// As Scenery, directly in a full-detail ring cell. Other scenery, including
+    /// distant objects, has different slider rules and keeps its usual path.
+    Ring,
     /// Drawn only, for the full-detail ring (full_detail.rs, #2701): the static model's
     /// shapes baked as the file stores them (billboard nodes still turn, damage stages
     /// still follow the game), a moveable static's idle sequence playing, every entity
@@ -3464,7 +3469,7 @@ pub fn spawn_model(
     stats: &mut StreamStats,
     mode: SpawnMode,
 ) -> bool {
-    let scenery = mode == SpawnMode::Scenery;
+    let scenery = matches!(mode, SpawnMode::Scenery | SpawnMode::Ring);
     // Armour only ever worn (Non-Playable, no world model): its biped model would hang in
     // the air at the reference (the Fort's slave backpacks, #2439; `fnv_world::placed::worn_only`).
     if base.worn_only {
@@ -3625,6 +3630,17 @@ pub fn spawn_model(
     stats.refs_posed += usize::from(posed.is_some());
     // [design] Census of every STAT and SCOL shape while the blend is on, before any
     // selection (#2661).
+    // Only the non-rig path from these two callers has a known ancestor class.
+    // Leave staged meshes on the usual path when they become RefVisuals.
+    let class = if crate::draw_distance::class_at_spawn() {
+        match mode {
+            SpawnMode::LoadedCell => Some(crate::draw_distance::placed_class(&p.sig, Some(&base.sig))),
+            SpawnMode::Ring => Some(crate::draw_distance::DrawClass::Unranged),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let census = if scenery { None } else { blend_census(world, p, r, base, &path, &model, posed.is_some()) };
     // Shapes below a billboard node go under an entity for it that turns to the camera
     // (#2549: a torch's glow card, else a flat sheet); a posed model stays as posed. Its
@@ -3671,11 +3687,15 @@ pub fn spawn_model(
                 // [engine choice] One spawn with the mark, the extras and the bounds (each
                 // insert after a spawn is an archetype move; a cell brings thousands).
                 let base = (Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent));
-                match (scenery, s.aabb) {
-                    (true, Some(a)) => commands.spawn((base, nvf_play::DrawOnly, a)).id(),
-                    (true, None) => commands.spawn((base, nvf_play::DrawOnly)).id(),
-                    (false, Some(a)) => commands.spawn((base, crate::codemod_visual::ModelExtras::placed(r, &model.extra_data), a)).id(),
-                    (false, None) => commands.spawn((base, crate::codemod_visual::ModelExtras::placed(r, &model.extra_data))).id(),
+                match (scenery, s.aabb, class) {
+                    (true, Some(a), Some(c)) => commands.spawn((base, nvf_play::DrawOnly, a, c)).id(),
+                    (true, Some(a), None) => commands.spawn((base, nvf_play::DrawOnly, a)).id(),
+                    (true, None, Some(c)) => commands.spawn((base, nvf_play::DrawOnly, c)).id(),
+                    (true, None, None) => commands.spawn((base, nvf_play::DrawOnly)).id(),
+                    (false, Some(a), Some(c)) => commands.spawn((base, crate::codemod_visual::ModelExtras::placed(r, &model.extra_data), a, c)).id(),
+                    (false, Some(a), None) => commands.spawn((base, crate::codemod_visual::ModelExtras::placed(r, &model.extra_data), a)).id(),
+                    (false, None, Some(c)) => commands.spawn((base, crate::codemod_visual::ModelExtras::placed(r, &model.extra_data), c)).id(),
+                    (false, None, None) => commands.spawn((base, crate::codemod_visual::ModelExtras::placed(r, &model.extra_data))).id(),
                 }
             }
         };
