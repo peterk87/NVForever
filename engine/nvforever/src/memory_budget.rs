@@ -195,6 +195,45 @@ pub const TRAVEL_WATCH_SECS: f64 = 10.0;
 /// lets nothing go younger than `BYTE_BOUND_MIN_AGE_SECS`].
 pub const TEXTURE_IDLE_SHARE: f64 = 0.25;
 
+/// What the caches keep, where they would be pressed, of a place left by a door and still
+/// next to the player ([`MemoryBudget::limits_now`]) [design, local perf, next4: the
+/// allocator keeps its blocks, so after an hour the use read is 3 GB more than is in them,
+/// and every door dropped and read again the town outside it].
+pub const DOOR_KEEP: KeepLimits = KeepLimits { secs: 3600.0, max: 4096 };
+/// Outdoors again the limit falls from `.0` entries by `.1` a check, so what the place
+/// behind the door alone used goes a few at a time [design: 285 textures at once took 39 ms,
+/// 767 took 87 ms, behind the screen so far].
+const DOOR_EASE: (usize, usize) = (1024, 64);
+/// MB this process is taken to hold outside the allocator's blocks (the window's images).
+const OUTSIDE_BLOCKS_MB: u64 = 512;
+/// MB the blocks must have free for a door's load, so the load does not ask for new ones.
+const DOOR_FREE_MB: u64 = 1536;
+/// The share of the GPU budget really filled under which a door lets nothing go first, and
+/// the shares (really filled, held) over which its load still drops what is not used.
+const DOOR_SHARE: f64 = 0.70;
+const DOOR_STOP: (f64, f64) = (0.80, 0.92);
+/// Grid steps from the cell the player was last outdoors in that still count as that place.
+const DOOR_STEPS: u32 = 3;
+
+/// `NVF_DOOR_KEEP=0` drops the place left at every door as before, to compare.
+fn door_keep_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_DOOR_KEEP").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Whether a door's load has room beside the place left: of `used` MB held of `budget`,
+/// `filled` are allocated (host memory counted with them, so never too few).
+fn door_room(used: u64, budget: u64, filled: u64) -> bool {
+    let share = |mb: u64| mb as f64 / budget.max(1) as f64;
+    share(filled + OUTSIDE_BLOCKS_MB) < DOOR_SHARE && (share(used) < GPU_PRESSURE.1 || filled + DOOR_FREE_MB < used)
+}
+
+/// Whether a door's load came too near the budget: drop what is not used after all.
+fn door_stop(used: u64, budget: u64, filled: Option<u64>) -> bool {
+    let share = |mb: u64| mb as f64 / budget.max(1) as f64;
+    share(used) > DOOR_STOP.1 || filled.is_none_or(|f| share((f + OUTSIDE_BLOCKS_MB).min(used)) > DOOR_STOP.0)
+}
+
 /// A step that gives GPU memory back (module notes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shed {
@@ -383,6 +422,12 @@ pub struct MemoryBudget {
     shed_before: Option<(Shed, u64)>,
     /// A travel's load watched, and the most one added (#7877).
     pub travel: TravelWatch,
+    /// MB allocated in the allocator's blocks at the last look ([`watch_use`]).
+    filled_mb: Option<u64>,
+    /// The worldspace and cell the player was last outdoors in ([`Self::leaving`]).
+    outdoors: Option<(u32, (i32, i32))>,
+    /// The entries kept now of what a door left ([`DOOR_KEEP`], [`DOOR_EASE`]).
+    door: Option<usize>,
 }
 
 impl MemoryBudget {
@@ -390,6 +435,46 @@ impl MemoryBudget {
     /// memory budget is currently under pressure.
     pub fn wide_cache_ready(&self) -> bool {
         !self.pressed && self.base.max > nvf_assets::release::KEEP_UNUSED_MAX
+    }
+
+    /// A travel from cell `at` of worldspace `world` (`None` from indoors): remembered for
+    /// the way back.
+    pub fn leaving(&mut self, world: u32, at: Option<(i32, i32)>) {
+        if let Some(c) = at {
+            self.outdoors = Some((world, c));
+        }
+    }
+
+    /// Whether a travel to cell `to` of worldspace `world` (`None` into an interior) stays at
+    /// the place left: what it used is wanted again.
+    pub fn stays_near(&self, world: u32, to: Option<(i32, i32)>) -> bool {
+        let Some(to) = to else { return true };
+        self.outdoors.is_some_and(|(w, c)| w == world && c.0.abs_diff(to.0).max(c.1.abs_diff(to.1)) <= DOOR_STEPS)
+    }
+
+    /// The limits now: the machine's own, or pressed; pressed with a door's place kept, that
+    /// many of it.
+    fn limits_now(&self) -> KeepLimits {
+        match self.door {
+            _ if !self.pressed => self.base,
+            Some(max) => KeepLimits { max, ..DOOR_KEEP },
+            None => PRESSED,
+        }
+    }
+
+    /// A check's step of what a door left is kept: all of it `indoors`, less and less
+    /// outdoors, nothing past the stop shares.
+    fn ease_door(&mut self, indoors: bool) {
+        let Some(max) = self.door else { return };
+        let stop = self.vram_use_mb.is_none_or(|(used, budget)| door_stop(used, budget, self.filled_mb));
+        self.door = if stop {
+            None
+        } else if indoors || self.travel.watching() {
+            Some(max)
+        } else {
+            let max = max.min(DOOR_EASE.0 + DOOR_EASE.1).saturating_sub(DOOR_EASE.1);
+            (max > PRESSED.max).then_some(max)
+        };
     }
 }
 
@@ -608,7 +693,11 @@ impl TravelWatch {
 /// ([`travel_plan`]) and, when its peak would pass [`TRAVEL_PEAK_SHARE`] of the GPU budget,
 /// press the caches ([`PRESSED`]) and ask the release sweep for a travel trim, both before
 /// the place entered loads; then watch the load ([`TravelWatch`]). One line says the plan.
-pub fn at_travel(budget: Option<&mut MemoryBudget>, trim: Option<&mut nvf_assets::release::TravelTrim>, limits: Option<&mut KeepLimits>) {
+///
+/// `near`: a door's travel, whose place left stays next to the player
+/// ([`MemoryBudget::stays_near`]): with room in the blocks already held ([`door_room`])
+/// nothing is let go first; [`watch_use`] does it if the load needs it.
+pub fn at_travel(budget: Option<&mut MemoryBudget>, trim: Option<&mut nvf_assets::release::TravelTrim>, limits: Option<&mut KeepLimits>, near: bool) {
     let Some(budget) = budget else { return };
     if !USE_GPU_PRESSURE {
         // Where the GPU figures do not drive pressure (Android's unified heap), they do not
@@ -621,6 +710,21 @@ pub fn at_travel(budget: Option<&mut MemoryBudget>, trim: Option<&mut nvf_assets
         return;
     };
     let tight = plan.tight();
+    if tight && near && door_keep_on() {
+        if let Some(filled) = budget.filled_mb.filter(|&f| door_room(plan.used_mb, plan.budget_mb, f)) {
+            budget.travel.start(plan.used_mb, true);
+            budget.door = Some(DOOR_KEEP.max);
+            if let Some(l) = limits {
+                *l = budget.limits_now();
+            }
+            info!(
+                "memory budget: a travel by a door: this process holds {} of {} MB of the GPU budget, {filled} MB of it filled: the place left is kept",
+                plan.used_mb, plan.budget_mb
+            );
+            return;
+        }
+    }
+    budget.door = None;
     budget.travel.start(plan.used_mb, tight);
     if !tight {
         info!("memory budget: a travel: {}: room enough, nothing let go first", plan.text());
@@ -1059,9 +1163,16 @@ fn watch_use(
     mut budget: ResMut<MemoryBudget>,
     mut limits: ResMut<KeepLimits>,
     (mut corner, mut commands, loading): (Option<ResMut<nvf_play::corner_messages::CornerMessages>>, Commands, Option<Res<nvf_play::loading::Loading>>),
+    (streamer, mut trim): (Option<Res<crate::world::Streamer>>, Option<ResMut<nvf_assets::release::TravelTrim>>),
     mut last: Local<f64>,
+    mut look: Local<Option<bevy::tasks::Task<Option<u64>>>>,
 ) {
     let now = real.elapsed_secs_f64();
+    // What the blocks hold, summed on a worker: the report copies every allocation's name.
+    if let Some(filled) = look.as_mut().and_then(bevy::tasks::futures::check_ready) {
+        *look = None;
+        budget.filled_mb = filled;
+    }
     if *last == 0.0 {
         // Its own phase among the cache sweeps (`nvf_assets::release::sweep_tick`).
         *last = 1.2;
@@ -1080,6 +1191,21 @@ fn watch_use(
     }).and_then(|v| v.used_mb.map(|used| (capped(Some(v.budget_mb), budget.aid_vram).unwrap_or(v.budget_mb), used)));
     let ram = read_ram();
     budget.vram_use_mb = gpu.map(|(b, used)| (used, b));
+    if look.is_none() && door_keep_on() && gpu.is_some() {
+        if let Some(d) = device.as_deref().map(|d| d.wgpu_device().clone()) {
+            *look = Some(bevy::tasks::AsyncComputeTaskPool::get().spawn(async move { d.generate_allocator_report().map(|r| r.total_allocated_bytes / MB) }));
+        }
+    }
+    // A door's place is kept only while there is room: past the stop shares the load that
+    // passed them drops what is not used, as it would have before it began.
+    let kept = budget.door;
+    budget.ease_door(streamer.as_deref().is_some_and(|s| s.interior.is_some()));
+    if kept.is_some() && budget.door.is_none() && budget.travel.watching() {
+        info!("memory budget: a door's load came near the budget ({:?} MB, {:?} MB filled): the place left is dropped after all", budget.vram_use_mb, budget.filled_mb);
+        if let Some(t) = trim.as_mut() {
+            t.request("a door's load came near the GPU budget".to_string());
+        }
+    }
     let tight_travel = budget.travel.tight();
     if let Some(end) = budget.travel.check(now, gpu.map(|(_, used)| used), loading_now) {
         let b = gpu.map_or(budget.vram_mb.unwrap_or(0), |(b, _)| b);
@@ -1131,12 +1257,16 @@ fn watch_use(
         shares.push((ram_share(r, budget.aid_ram), RAM_PRESSURE));
     }
     // A tight travel's load keeps the caches pressed until its watch ends (`at_travel`).
-    let now_pressed = budget.travel.tight() || pressed(budget.pressed, &shares);
-    if now_pressed == budget.pressed {
+    let now_pressed = (budget.travel.tight() && budget.door.is_none()) || pressed(budget.pressed, &shares);
+    let same = now_pressed == budget.pressed;
+    budget.pressed = now_pressed;
+    let limits_now = budget.limits_now();
+    if *limits != limits_now {
+        *limits = limits_now;
+    }
+    if same {
         return;
     }
-    budget.pressed = now_pressed;
-    *limits = if now_pressed { PRESSED } else { budget.base };
     let gpu_text = gpu.map_or("?".to_string(), |(b, used)| format!("{used} of {b} MB"));
     let ram_text = ram.map_or("?".to_string(), |r| format!("{:.0} % in use", ram_share(r, budget.aid_ram) * 100.0));
     info!(
@@ -1388,22 +1518,75 @@ mod tests {
         let mut trim = nvf_assets::release::TravelTrim::default();
         let mut limits = KeepLimits::default();
         let mut room = MemoryBudget { vram_use_mb: Some((3000, 12_000)), ..default() };
-        at_travel(Some(&mut room), Some(&mut trim), Some(&mut limits));
+        at_travel(Some(&mut room), Some(&mut trim), Some(&mut limits), false);
         assert!(!trim.busy() && !room.pressed && limits == KeepLimits::default(), "room: nothing let go");
         assert!(room.travel.watching() && !room.travel.tight(), "but the load is watched");
         let mut unread = MemoryBudget::default();
-        at_travel(Some(&mut unread), Some(&mut trim), Some(&mut limits));
+        at_travel(Some(&mut unread), Some(&mut trim), Some(&mut limits), false);
         assert!(!trim.busy() && !unread.travel.watching(), "no reading: nothing");
         let mut tight = MemoryBudget { vram_use_mb: Some((4000, 6000)), ..default() };
-        at_travel(Some(&mut tight), Some(&mut trim), Some(&mut limits));
+        at_travel(Some(&mut tight), Some(&mut trim), Some(&mut limits), false);
         assert!(trim.busy(), "tight: a trim asked");
         assert!(tight.pressed && limits == PRESSED, "and the caches pressed before the load");
         assert!(tight.travel.tight() && tight.travel.fresh(), "the watch's first check is due at once");
         // Measured: the room case's 3 GB held with a 10 GB load before is tight now.
         let mut trim = nvf_assets::release::TravelTrim::default();
         room.travel.most_growth_mb = Some(10_000);
-        at_travel(Some(&mut room), Some(&mut trim), None);
+        at_travel(Some(&mut room), Some(&mut trim), None, false);
         assert!(trim.busy() && room.pressed);
+    }
+
+    /// A door with room in the blocks already held keeps the place left, pressed or not; a
+    /// travel farther, a look not taken yet and a full card let it go first as before.
+    #[test]
+    fn a_door_keeps_the_place_left_while_the_blocks_have_room() {
+        let go = |used: u64, filled: Option<u64>, near: bool| {
+            let mut trim = nvf_assets::release::TravelTrim::default();
+            let mut limits = PRESSED;
+            let mut b = MemoryBudget { vram_use_mb: Some((used, 10_700)), filled_mb: filled, pressed: true, ..default() };
+            at_travel(Some(&mut b), Some(&mut trim), Some(&mut limits), near);
+            assert!(b.travel.watching() && b.travel.tight(), "the load is watched as closely either way");
+            (trim.busy(), limits)
+        };
+        assert_eq!(go(9300, Some(6000), true), (false, DOOR_KEEP), "an hour in: 3 GB of the blocks empty");
+        assert_eq!(go(9300, Some(6000), false), (true, PRESSED), "a fast travel");
+        assert_eq!(go(9300, None, true), (true, PRESSED), "not looked yet");
+        assert_eq!(go(9300, Some(8000), true), (true, PRESSED), "little room");
+        assert_eq!(go(6000, Some(5800), true), (false, DOOR_KEEP), "full blocks, room for more");
+    }
+
+    /// Which travels stay at the place left.
+    #[test]
+    fn a_door_and_the_way_back_stay_near() {
+        let mut b = MemoryBudget::default();
+        assert!(!b.stays_near(1, Some((0, 0))), "never outdoors yet");
+        b.leaving(1, Some((-10, -16)));
+        assert!(b.stays_near(1, None), "into a house");
+        b.leaving(1, None);
+        assert!(b.stays_near(1, Some((-9, -16))) && b.stays_near(1, Some((-7, -13))), "out again");
+        assert!(!b.stays_near(1, Some((-6, -16))) && !b.stays_near(2, Some((-10, -16))), "far off, another worldspace");
+    }
+
+    /// Indoors all of it is kept; outdoors less at each check after the load's watch, down to
+    /// the pressed limits; a load too near the budget ends it at once.
+    #[test]
+    fn what_a_door_left_goes_a_little_at_a_time() {
+        let mut b = MemoryBudget { vram_use_mb: Some((9300, 10_700)), filled_mb: Some(7000), pressed: true, door: Some(DOOR_KEEP.max), ..default() };
+        b.ease_door(true);
+        assert_eq!(b.limits_now(), DOOR_KEEP);
+        let mut seen = Vec::new();
+        while b.door.is_some() {
+            b.ease_door(false);
+            seen.push(b.limits_now().max);
+        }
+        assert_eq!((seen[0], seen[1]), (1024, 960));
+        assert!(seen.windows(2).all(|w| w[0] > w[1] && w[0] - w[1] <= 64), "{seen:?}");
+        assert_eq!(b.limits_now(), PRESSED);
+        for full in [(9300, Some(8500)), (9900, Some(7000)), (9300, None)] {
+            let mut b = MemoryBudget { vram_use_mb: Some((full.0, 10_700)), filled_mb: full.1, pressed: true, door: Some(DOOR_KEEP.max), ..default() };
+            b.ease_door(true);
+            assert_eq!(b.limits_now(), PRESSED, "{full:?}");
+        }
     }
 
     /// #7877: the watch keeps the load's peak through the loading screen and at least
