@@ -446,13 +446,16 @@ fn walk_files(dir: &Path, prefix: &str, deep: bool, open: &mut Vec<PathBuf>, see
         let name = e.file_name().to_string_lossy().to_string();
         let rel = if prefix.is_empty() { name } else { format!("{prefix}\\{name}") };
         let path = e.path();
-        if path.is_dir() {
+        // The listing already says what a plain file or folder is; only a link's target
+        // has to be asked (a system call each).
+        let kind = e.file_type().ok();
+        let linked = kind.is_none_or(|t| !t.is_dir());
+        if kind.filter(|t| t.is_dir() || t.is_file()).map_or_else(|| path.is_dir(), |t| t.is_dir()) {
             if !deep {
                 continue;
             }
             // A plain folder's real path is its parent's with its name; only a link is
             // resolved (a system call each).
-            let linked = e.file_type().map_or(true, |t| !t.is_dir());
             let real = match open.last() {
                 Some(parent) if !linked => parent.join(e.file_name()),
                 _ => match path.canonicalize() {
