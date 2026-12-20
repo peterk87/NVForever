@@ -4,8 +4,8 @@
 //! - **Weapon and ammo.** The equipped weapon (simulation) and its loaded ammo: the
 //!   first of the weapon's ammo list the player carries (`CombatForms::ammo_for`). The
 //!   magazine is part of the carried count, as rounds in the inventory; a shot removes
-//!   `ammo_use` rounds from the inventory. A weapon with no ammo of its own but a
-//!   projectile (grenades, thrown weapons) spends itself. A newly equipped weapon starts
+//!   `ammo_use` rounds from the inventory. A thrown or laid weapon with a
+//!   projectile and no ammo of its own spends itself. A newly equipped weapon starts
 //!   loaded with what is carried [design].
 //! - **The cycle** (`fnv_combat::attack::Cycle`): Use is the trigger, a Ready Item tap
 //!   reloads, Ammo Swap moves down the ammo list and reloads [design]. It runs only once
@@ -4020,7 +4020,8 @@ fn sync_equipment(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, kee
     let chain = c.forms.chain_with(id, &w, ammo);
     let melee = AttackKind::of(&w) != AttackKind::Gun;
     c.melee = melee && chain.projectile.is_none();
-    c.self_ammo = !melee && chain.ammo_choices.is_empty() && chain.projectile.is_some();
+    // An empty ammo list can also mean a held launcher with unsupported ammo (#8891).
+    c.self_ammo = !melee && chain.ammo_choices.is_empty() && chain.projectile.is_some() && c.player_weapon_is_throwable();
     c.ammo = chain.ammo;
     let carried = player_count(sim, c.ammo);
     let timing = Timing::of(&w, &anim.timing, &c.tuning);
@@ -11112,6 +11113,25 @@ mod tests {
                 localized_dt_dr: false,
             };
             (sim, combat)
+        }
+
+        #[test]
+        fn only_thrown_or_laid_weapons_spend_themselves_without_ammo() {
+            for kind in ["Handle (2 Hand)", "Launcher (2 Hand)"].into_iter().chain(fnv_sim::forms::THROWN_ANIM_TYPES) {
+                let (mut sim, mut combat) = make_sim_and_combat();
+                let w = combat.forms.weapons.get_mut(&PISTOL).unwrap();
+                w.anim_type = Some(kind.into());
+                w.ammo = None;
+                sim.world.equip(FormId::PLAYER_REF, PISTOL).unwrap();
+                equip_sync_step(&mut combat, &mut sim, &mut WeaponAnim::default(), false);
+                let thrown = fnv_sim::forms::THROWN_ANIM_TYPES.contains(&kind);
+                assert_eq!(combat.self_ammo, thrown, "{kind}");
+                let cycle = combat.cycle.as_ref().unwrap();
+                assert_eq!(cycle.no_ammo, thrown, "{kind}");
+                if !thrown {
+                    assert_eq!(cycle.magazine, 0);
+                }
+            }
         }
 
         #[test]

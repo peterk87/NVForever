@@ -2431,3 +2431,12 @@ PROBE|w6d6_43_limb_damage_formula_and_small_frame|torso(loc=0,h=16.50,l=0.37,ec=
 [design] After difficulty, immunity and conversation checks, before health and hit
 processing, `DamageInput { target: u32, attacker: option<u32>, weapon: option<u32>,
 base: f64 }` yields `DamageOutput { damage: f64 }`. Damage is nonnegative health points.
+
+### Held projectile weapons without ammunition (#8891)
+
+[design] Use the same thrown and laid animation families as
+`Combat::player_weapon_is_throwable` and `fnv_sim::forms::THROWN_ANIM_TYPES`
+when deciding whether a player's shot spends the weapon itself. An empty set
+of ammunition choices alone cannot distinguish a grenade from a held launcher
+whose special ammunition is unavailable. Keep the latter on the normal empty
+magazine path. This safeguard does not implement junk selection or loading.
