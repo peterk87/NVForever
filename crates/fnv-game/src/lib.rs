@@ -54,6 +54,7 @@ pub mod borders;
 pub mod breath;
 pub mod camera_paths;
 pub mod books;
+pub mod bounded_queue;
 pub mod caravan;
 pub mod challenges;
 pub mod casino;

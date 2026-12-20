@@ -138,18 +138,9 @@ const MAX_ENTRIES: usize = 16;
 const MAX_RULES: usize = 32;
 /// Gesture's actors at once [documented: "Up to 32 actors"].
 const MAX_GESTURES: usize = 32;
-/// The most asks kept in each engine queue (ForceReload, FakeImpact, Ragdoll); the
-/// oldest goes first [decision: no consumer takes them yet, so a script calling every
-/// frame must not grow them for the whole session].
-const MAX_QUEUED: usize = 64;
-
-/// `x` at the back of an engine queue of at most [`MAX_QUEUED`].
-fn queue<T>(q: &mut Vec<T>, x: T) {
-    if q.len() >= MAX_QUEUED {
-        q.remove(0);
-    }
-    q.push(x);
-}
+// The engine queues (ForceReload, FakeImpact, Ragdoll, temporary particles) are kept to
+// the newest `crate::bounded_queue::MAX_QUEUED` asks [decision: no consumer takes them yet].
+use crate::bounded_queue::push_bounded as queue;
 /// The cover functions' largest radius [documented: "no greater than 8192"] and
 /// GetCoverPointsInRadius's most points [documented: "limited to 128 points"].
 const MAX_COVER_RADIUS: f64 = 8192.0;

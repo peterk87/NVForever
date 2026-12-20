@@ -2878,6 +2878,14 @@ fn fallout_3_functions_cells_screen_and_faces() {
     call(&mut g, 0x1205, None, &[n(10.0)]);
     assert_eq!(g.ui.hit_shaders, [1.0, 4.0]);
     assert_eq!(g.ui.sfx_fades, [4.0]);
+    // Both queues keep only the newest calls when nothing takes them (#9206).
+    for i in 0..1000 {
+        call(&mut g, 0x1144, None, &[n(i as f64)]);
+        call(&mut g, 0x1227, None, &[n(i as f64)]);
+    }
+    let newest: Vec<f32> = (1000 - fnv_game::bounded_queue::MAX_QUEUED..1000).map(|i| i as f32).collect();
+    assert_eq!(g.ui.hit_shaders, newest);
+    assert_eq!(g.ui.sfx_fades, newest);
     assert_eq!(g.ui.splatter.triggers.iter().map(|t| t.count).collect::<Vec<_>>(), [10]);
     // GetLastPlayerAction: nothing done.
     assert_eq!(call(&mut g, 0x116F, None, &[]), 0.0);
