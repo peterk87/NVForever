@@ -41,6 +41,7 @@ mod console_call_words_nested_error;
 mod container_anim_playing;
 mod container_sound_getters;
 mod contested_rules;
+mod creature_level_health;
 mod crime;
 mod itr_crime_events;
 mod critical_player_state;

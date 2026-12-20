@@ -715,12 +715,26 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
     auto-calculated END input is unmodified; the hand-set input includes SetAV and
     the permanent modifier [observed: [NPC natural Health](npc-natural-health.md),
     #8400]. This is about the computed base, not when current Health refreshes.
-  - Creature: its DATA Health.
+  - Creature: its DATA Health; for a creature whose ACBS has "PC Level Mult", its DATA
+    Health × its level (ED-E: 18, so 180 at level 10, 720 at 40) [hypothesis, #8386: the
+    45 such creatures in FalloutNV.esm hold about a tenth of the fixed-level ones of their
+    kind (the Black Mountain nightkin 18 at levels 14 to 18, the fixed nightkin 175, 250
+    and 360 at levels 6, 9 and 12; BMRoadblock1Mutant 20 at 10 to 16), and one companion
+    guide's figures for Lily (240, 528, 888 at levels 10, 22, 37) are 24 × the level each
+    time; the GECK wiki's Stats Tab - Creatures calls Health "the amount of health the
+    creature has" and names no level; the caravan brahmin (100 at levels 5 to 15, ordinary
+    brahmin 40) fit less well; observer check 8386-creature-level-health]. A Health of 0
+    stays a corpse on spawn. Until #8386 every creature had its DATA Health as it stood,
+    so ED-E had 18 at every level. Health's damage is kept apart from the maximum, so a save
+    from before has a creature at full health at the new full health.
   - Player: `fAVDHealthEnduranceOffset` + Endurance × 20 + (level − 1) × 5 + Base
     Health [hypothesis until captured].
   - The settings' names and values are observed (combat-data.md §3).
   - Level comes from ACBS, or for "PC Level Mult" the player's level × the multiplier
-    within the calculated bounds [documented: Stats Tab pages].
+    within the calculated bounds [documented: Stats Tab pages], rounded to the nearest
+    whole number [hypothesis: one companion guide's levels (ED-E or Lily 22 at player level
+    30, 37 at 50) suggest the fraction is cut off instead; observer check
+    8386-creature-level-health].
   - A template with the "Stats" flag supplies the stats.
 - **A hit** (`Game::hit`):
   - Health's damage part grows (as `DamageAV`).
