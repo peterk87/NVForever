@@ -5359,6 +5359,28 @@ fn console_functions_run_their_commands() {
     assert_eq!(num(&mut g), Ok(XVal::Num(75.0)), "the files' value again");
 }
 
+/// #9048: the console's own GetINISetting / SetINISetting use the INI store the
+/// extender's `con_` functions use: Get, Set, then Get again shows the new value.
+#[test]
+fn console_ini_setting_commands_use_the_ini_store() {
+    use fnv_game::functions::console::{lookup, ConsoleCtx};
+    let mut f = udf_fixture();
+    f.data.ini_texts = vec!["[Display]\niSize W=1280\n".into()];
+    let mut g = game(&f);
+    let ctx = ConsoleCtx::default();
+    let words = |ws: &[&str]| ws.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+    let get = lookup("GetINISetting").expect("GetINISetting registered");
+    let set = lookup("SetINISetting").expect("SetINISetting registered");
+    assert_eq!(get(&mut g, &ctx, &words(&["\"iSize W:Display\""])), Ok(vec!["iSize W:Display = 1280".to_string()]));
+    assert_eq!(set(&mut g, &ctx, &words(&["\"iSize W:Display\"", "1920"])), Ok(Vec::new()));
+    assert_eq!(get(&mut g, &ctx, &words(&["\"iSize W:Display\""])), Ok(vec!["iSize W:Display = 1920".to_string()]));
+    // The same store the extender's line reads.
+    g.run_query("Begin Function { }\nSetConsoleEcho 1\ncon_GetINISetting \"iSize W:Display\"\nEnd\n", fnv_game::game::RunCtx::default()).unwrap();
+    assert_eq!(g.console_out, ["iSize W:Display = 1920"]);
+    assert_eq!(get(&mut g, &ctx, &words(&["\"fNoSuch:Display\""])), Ok(vec!["No INI setting fNoSuch:Display".to_string()]));
+    assert!(set(&mut g, &ctx, &words(&["\"iSize W:Display\""])).is_err(), "a value is needed");
+}
+
 /// #6144: a script that shows a menu and closes every menu in the same frame (the Pip-Boy
 /// 2500 mod's `ShowRepairMenu`, `EquipItem`, `con_CloseAllMenus`) leaves no menu for the
 /// engine to draw.

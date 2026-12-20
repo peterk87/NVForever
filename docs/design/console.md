@@ -166,9 +166,14 @@ KillAllActors is a vanilla function the catalogue gives neither an opcode nor th
 category, so the table does not number it; the console finds such a function by name or
 alias among the table's unnumbered functions (`console::lookup_word`).
 
-Not built: `GetINISetting` / `SetINISetting` (the engine keeps no store of the original's
-INI values; they are constants in the code that uses them: the commands say so), the
-other console-only functions not listed here or in the camera/toggle tables (see "What
+`GetINISetting "<setting:section>"` / `SetINISetting "<setting:section>" <value>` use the
+INI store the extender's `con_GetINISetting` / `con_SetINISetting` use (`nvse_settings`:
+the game's INI text, then the session's changes; `nvse_console::ini_get` / `ini_set`):
+Get prints `name = value` or `No INI setting <name>` [design: the console's line is not
+documented], Set prints nothing and never writes the game's INI files [decision];
+`RefreshINI` reads the files again (#9048).
+
+Not built: the other console-only functions not listed here or in the camera/toggle tables (see "What
 the console does not handle").
 
 ## What the console does not handle

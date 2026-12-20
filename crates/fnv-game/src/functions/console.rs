@@ -140,8 +140,8 @@ pub fn registry() -> &'static [(&'static str, ConsoleImpl)] {
         ("PickRefByID", pick_ref_by_id),
         ("SetGameSetting", set_game_setting),
         ("SetStringSetting", set_string_setting),
-        ("GetINISetting", no_ini),
-        ("SetINISetting", no_ini),
+        ("GetINISetting", get_ini_setting),
+        ("SetINISetting", set_ini_setting),
         ("QuitGame", quit_game),
         ("CloseAllMenus", close_all_menus),
         ("SaveGame", save_game),
@@ -542,10 +542,28 @@ pub fn set_string_setting(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Resul
     }
 }
 
-/// `GetINISetting` / `SetINISetting`: the engine keeps no INI settings store (the values
-/// it takes from the original's INIs are written into the code where they are used).
-pub fn no_ini(_g: &mut Game, _ctx: &ConsoleCtx, _a: &[String]) -> Result<Vec<String>, String> {
-    Err("INI settings are not built: the engine keeps no store of the original's INI values".into())
+/// A console line's words as the extender's arguments: each a string, its quotes gone.
+fn ini_args(a: &[String]) -> Vec<fnv_script::vm::XVal> {
+    a.iter().map(|w| fnv_script::vm::XVal::Str(w.trim_matches('"').to_string())).collect()
+}
+
+/// `GetINISetting "<setting:section>"`: the INI store the extender's `con_GetINISetting`
+/// reads (`nvse_console::ini_get`), the same line.
+pub fn get_ini_setting(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
+    if a.is_empty() {
+        return Err("GetINISetting \"<setting:section>\"".into());
+    }
+    Ok(crate::nvse_console::ini_get(g, &ini_args(a)))
+}
+
+/// `SetINISetting "<setting:section>" <value>`: the store `con_SetINISetting` changes
+/// (`nvse_console::ini_set`); nothing printed, as the extender's.
+pub fn set_ini_setting(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
+    if a.len() < 2 {
+        return Err("SetINISetting \"<setting:section>\" <value>".into());
+    }
+    crate::nvse_console::ini_set(g, &ini_args(a));
+    Ok(Vec::new())
 }
 
 // ---- the game ----------------------------------------------------------------------------
