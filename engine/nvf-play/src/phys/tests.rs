@@ -1334,6 +1334,10 @@ fn an_actor_standing_on_the_landscape_follows(make: fn(&Job) -> Prepared) {
     // A navmesh height 6 units over the stored ground: 6 over the smoothed.
     let drawn = p.standing_drawn_feet(1, [x, y, stored + 6.0], true);
     assert!((drawn[2] - (smooth + 6.0)).abs() < 1e-3, "{drawn:?}");
+    // A navmesh height 27 units under the stored ground (a coarse triangle across a
+    // slope, #8354): on the smoothed ground, not in it.
+    let drawn = p.standing_drawn_feet(1, [x, y, stored - 27.0], true);
+    assert!((drawn[2] - smooth).abs() < 1e-3, "{drawn:?}, ground {smooth}");
     // At furniture: where its feet are.
     assert_eq!(p.standing_drawn_feet(1, [x, y, stored], false), [x, y, stored]);
     // Far above the ground (on something the collision does not know): where its feet are.
