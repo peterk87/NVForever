@@ -501,6 +501,35 @@ meshes were baked by a tool that composed the root]. Reproduce with
 blocks and chunks) keeps the root transform [hypothesis: their roots are identity in
 practice].
 
+**Tilted waterfall effects in Zion (#8970).** `HDWaterJet01`
+(`meshes\effects\nv\hdwaterjet01.nif`, Fallout - Meshes.bsa) is one rigid model: the
+falling jet strips (`WaterJet:0`, `WaterJet01:0`), and at the jet's foot a flat splash disc
+(`Cylinder02:0`: unlit, `textures\vehicles\b29\b29Water01.dds` scrolled along V, blended,
+material alpha 0.5, vertex alpha 0 at the inner and outer rims, normals straight up, local
+z −4064 to −4002) and four flat spray squares (`Plane01`–`Plane04`, `WaterSpray.dds`,
+local z −3984 to −3872) [observed: decoded with `fnvtool nif decode`]. Honest Hearts
+places it four times in Zion Canyon at scale 0.11, the worldspace's water at 5000
+[observed: `fnvtool world refs` / `world list`]. The FormIDs below are given with mod index
+01, as a load order of FalloutNV.esm then HonestHearts.esm numbers them. The first byte is
+the file's slot in the load order in use (02 with Dead Money loaded before it, for
+instance); the last six digits stay the same:
+
+| Reference | Cell | Rotation (x, y, z) | Disc z | Squares z |
+|---|---|---|---|---|
+| 0x0100CE52 | (1, 8) | (0, 0, 4.998) | 4997 | 5008 |
+| 0x0100CE53 | (1, 8) | (−0.232, −0.665, 5.078) | 4777–5135 | 4782–5135 |
+| 0x0100CE4B | (2, 8) | (0, 0, 3.142) | 4993 | 5004 |
+| 0x0100CE49 | (2, 8) | (0.698, 0, 3.142) | 4773–5131 | 4778–5131 |
+
+(heights by the convention above; every other ordering of the angles leaves the tilted
+discs as steep or steeper.) The two level ones lay disc and squares on the pool's surface;
+the two tilted ones (their jets tilted to follow the rock) stand disc and squares up to
+135 units out of the water at an angle, through the rubble pile at the foot of the falls.
+NVForever draws those parts as a flat, light-grey slanted sheet cutting the rocks: the
+"grey faceted rocks past the waterfall" of #8970 [observed: `--hide waterjet` removes
+them; LOD on or off changes nothing]. Whether the original draws the same parts there is
+not known (observer check `8970-zion-waterjet-splash-tilt`).
+
 ## 5. Field layouts used by the world commands
 
 All little-endian; text is Windows-1252, NUL-terminated (esm.md). FormIDs inside a record
