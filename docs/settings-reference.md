@@ -237,14 +237,15 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 ### `detached-camera-weapon-out`: 360 with the weapon out
 
 - On the page: Experimental. On: with your weapon out you turn to run whichever way you push
-  too, and face the camera's way to aim. Off: you face where the camera looks.
+  too, and face the camera's way to aim or fire. Off: you face where the camera looks.
 - In full: Experimental, off by default. On: standing with your weapon out you also turn to
   walk or run whichever way you push, the weapon pointing the way you go; aiming turns you
   to face where the camera looks first, and letting go turns you back to the way you go.
-  The original's clips for a drawn weapon are made for facing the aim, so this can look
-  odd, and firing without aiming does not turn you. Off: with the weapon out you face where
-  the camera looks and walk sideways and back as in the original. Greyed while Detached
-  third-person camera is off.
+  Firing turns you to face where the camera looks too, and you keep facing it for 2 seconds
+  after the last shot (each shot starts the 2 seconds again) before you turn back to the
+  way you go. The original's clips for a drawn weapon are made for facing the aim, so this
+  can look odd. Off: with the weapon out you face where the camera looks and walk sideways
+  and back as in the original. Greyed while Detached third-person camera is off.
 - Registered in `engine/nvf-play/src/control.rs`
 
 ### `detached-camera-idles`: Pause 360 during special idles

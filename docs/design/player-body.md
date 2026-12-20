@@ -142,7 +142,13 @@ point].
   too) while the keys keep their meaning (`keys_for_body`), and once within half a degree
   the camera is behind the player again; while a special idle plays on the player (the
   game's IsIdlePlaying, `Game::idle_playing`) and Pause 360 during special idles is on (the
-  default), the body keeps its heading and moves the way the keys push. First person or the
+  default), the body keeps its heading and moves the way the keys push. Firing with the
+  weapon out (Use held: shots, melee swings and throws) turns it to the camera's heading the
+  same way, whatever the rows, while the trigger is held and for 2 s after it is let go
+  (`FIRE_HOLD`, `control::fire_hold`; a held automatic counts from its last frame held, and a
+  new pull restarts the 2 s), then 360-degree movement resumes, so with 360 with the weapon
+  out on a shot from the hip goes where the crosshair points [design: owner 2026-12-16,
+  #8374]. First person or the
   switch off turns the player to the camera's heading at once. The crosshair follows the
   camera's line meanwhile. The log says `detached camera: …` when what it does changes, how
   long each turn to the camera took, and an exit summary (`detached camera summary: …`)

@@ -39,7 +39,10 @@
 //!   person with your weapon holstered"; 2026-12-07, #6536, its rows; not in the original].
 //!   With the weapon out (unless its experimental row says otherwise), aiming, or a posture
 //!   its sneaking row leaves out, the player turns to where the camera looks and the camera
-//!   is behind them again; a special idle pauses the turning ([`free_mode`]).
+//!   is behind them again; a special idle pauses the turning ([`free_mode`]). Firing (Use
+//!   held with the weapon out: shots, melee swings, throws) does so too, while the trigger is
+//!   held and for [`FIRE_HOLD`] seconds after, so the shot goes where the crosshair points
+//!   [design: owner 2026-12-16, #8374].
 //! - VATS (V) is VATS mode's (`crate::vats_mode`, docs/design/vats-mode.md), which also
 //!   takes Use, Block and Activate while it is on.
 //! - Grab (Z) held picks up what is under the crosshair and carries it (`crate::grab`,
@@ -1275,6 +1278,9 @@ pub const TRAVEL_SHARE: f32 = 0.1;
 /// `detached-camera-face-turn`'s default: a fifth each 60th of a second, a half turn within 3
 /// degrees in 0.33 s [design: owner 2026-12-07, #6536: 0.2 a frame].
 pub const FACE_SHARE: f32 = 0.2;
+/// How long after the trigger is let go the detached camera keeps the body facing the
+/// camera's way ([`fire_hold`]) [design: owner 2026-12-16, #8374: 2 s; not in the original].
+pub const FIRE_HOLD: f32 = 2.0;
 /// The turn rows' least share and their step [engineering choice: below a fiftieth the body
 /// takes seconds to turn round].
 pub const MIN_SHARE: f32 = 0.02;
@@ -1391,10 +1397,12 @@ pub enum FreeMode {
 }
 
 /// What the detached camera does with the body while it applies: by the rows, the player's
-/// posture and weapon, and whether a special idle pauses it (`idle`, the row's switch already
-/// taken into account) [design: owner 2026-12-07, #6536: with the weapon out the body stays as
-/// the original has it unless the experimental row is on; aiming faces the camera's way].
-pub fn free_mode(settings: &DetachedCamera, c: &PlayerControl, idle: bool) -> FreeMode {
+/// posture and weapon, whether a special idle pauses it (`idle`, the row's switch already
+/// taken into account) and whether the player fired lately (`fired`: [`fire_hold`] left)
+/// [design: owner 2026-12-07, #6536: with the weapon out the body stays as the original has
+/// it unless the experimental row is on; aiming faces the camera's way; owner 2026-12-16,
+/// #8374: so does firing, for [`FIRE_HOLD`] after the last shot].
+pub fn free_mode(settings: &DetachedCamera, c: &PlayerControl, idle: bool, fired: bool) -> FreeMode {
     if idle {
         return FreeMode::Paused;
     }
@@ -1407,11 +1415,20 @@ pub fn free_mode(settings: &DetachedCamera, c: &PlayerControl, idle: bool) -> Fr
     } else {
         !c.weapon_out || settings.weapon_out
     };
-    if travels && !(c.aiming && c.weapon_out) {
+    if travels && !(c.weapon_out && (c.aiming || fired)) {
         FreeMode::Travel
     } else {
         FreeMode::Face
     }
+}
+
+/// One frame of the fire hold: the seconds left of it, from `left` last frame. Use held with
+/// the weapon out ([`PlayerControl::trigger`]) fills it, every frame it is held, so a held
+/// automatic counts from its last shot; let go, it runs down over [`FIRE_HOLD`] [design:
+/// owner 2026-12-16, #8374: each new shot restarts the 2 s; melee swings and throws, which
+/// the same trigger drives, count too].
+pub fn fire_hold(left: f32, trigger: bool, dt: f32) -> f32 {
+    if trigger { FIRE_HOLD } else { (left - dt).max(0.0) }
 }
 
 /// Whether a special idle plays on the player: what the game's IsIdlePlaying answers for them
@@ -1428,6 +1445,8 @@ pub struct FreeTurn {
     pub mode: FreeMode,
     /// Radians a second.
     pub spin: f32,
+    /// Seconds left of the fire hold ([`fire_hold`]).
+    pub fired: f32,
 }
 
 /// What the detached camera did this run, for the exit summary ([`report_free_turn`], a smoke
@@ -1481,6 +1500,8 @@ fn posture(c: &PlayerControl) -> String {
     s.push_str(if c.weapon_out { ", weapon out" } else { ", weapon away" });
     if c.aiming && c.weapon_out {
         s.push_str(", aiming");
+    } else if c.trigger && c.weapon_out {
+        s.push_str(", firing");
     }
     if c.auto_move {
         s.push_str(", Auto Move");
@@ -1523,8 +1544,12 @@ pub fn detach_camera(
         return;
     }
     let c = *control;
+    let dt = time.delta_secs();
     let applies = settings.on && c.pov == Pov::Third && c.portrait.is_none() && !c.cinematic && seat.hold.is_none() && !driven.is_some_and(|d| d.0);
-    let want = if applies { free_mode(&settings, &c, settings.pause_for_idles && special_idle(script.as_deref())) } else { FreeMode::Behind };
+    // The hold ends with the weapon put away or the detached camera not applying: a quick
+    // redraw or a return to third person starts without it.
+    turn.fired = if applies && c.weapon_out { fire_hold(turn.fired, c.trigger, dt) } else { 0.0 };
+    let want = if applies { free_mode(&settings, &c, settings.pause_for_idles && special_idle(script.as_deref()), turn.fired > 0.0) } else { FreeMode::Behind };
     // Detached while it turns to travel, and while a face turn or a pause began detached.
     let free = match want {
         FreeMode::Travel => true,
@@ -1552,7 +1577,6 @@ pub fn detach_camera(
         turn.mode = mode;
     }
     let moving = intent.forward != 0.0 || intent.right != 0.0;
-    let dt = time.delta_secs();
     match mode {
         FreeMode::Behind => turn.spin = 0.0,
         FreeMode::Travel => {
@@ -1691,7 +1715,7 @@ pub(crate) fn add_detached_camera(app: &mut App) {
         switch(
             "detached-camera-weapon-out",
             "360 with the weapon out",
-            "Experimental. On: with your weapon out you turn to run whichever way you push too, and face the camera's way to aim. Off: you face where the camera looks.",
+            "Experimental. On: with your weapon out you turn to run whichever way you push too, and face the camera's way to aim or fire. Off: you face where the camera looks.",
             |w| w.resource::<DetachedCamera>().weapon_out,
             |w, on| w.resource_mut::<DetachedCamera>().weapon_out = on,
         ),
@@ -2229,24 +2253,30 @@ mod tests {
         let c = |sneak: bool, weapon_out: bool, aiming: bool| PlayerControl { pov: Pov::Third, sneak, weapon_out, aiming, ..default() };
         // By default: 360 with the weapon away, standing or sneaking, and sneaking with it out
         // too; standing with it out the body faces where the camera looks.
-        assert_eq!(free_mode(&on, &c(false, false, false), false), FreeMode::Travel);
-        assert_eq!(free_mode(&on, &c(false, true, false), false), FreeMode::Face);
-        assert_eq!(free_mode(&on, &c(true, false, false), false), FreeMode::Travel);
-        assert_eq!(free_mode(&on, &c(true, true, false), false), FreeMode::Travel);
+        assert_eq!(free_mode(&on, &c(false, false, false), false, false), FreeMode::Travel);
+        assert_eq!(free_mode(&on, &c(false, true, false), false, false), FreeMode::Face);
+        assert_eq!(free_mode(&on, &c(true, false, false), false, false), FreeMode::Travel);
+        assert_eq!(free_mode(&on, &c(true, true, false), false, false), FreeMode::Travel);
         // Aiming faces the camera's way, whatever the rows.
-        assert_eq!(free_mode(&on, &c(true, true, true), false), FreeMode::Face);
+        assert_eq!(free_mode(&on, &c(true, true, true), false, false), FreeMode::Face);
         let out = DetachedCamera { weapon_out: true, ..on };
-        assert_eq!(free_mode(&out, &c(false, true, false), false), FreeMode::Travel);
-        assert_eq!(free_mode(&out, &c(false, true, true), false), FreeMode::Face);
+        assert_eq!(free_mode(&out, &c(false, true, false), false, false), FreeMode::Travel);
+        assert_eq!(free_mode(&out, &c(false, true, true), false, false), FreeMode::Face);
         // Sneaking's list.
         let away = DetachedCamera { sneak: SneakTurn::WeaponAway, ..on };
-        assert_eq!(free_mode(&away, &c(true, false, false), false), FreeMode::Travel);
-        assert_eq!(free_mode(&away, &c(true, true, false), false), FreeMode::Face);
+        assert_eq!(free_mode(&away, &c(true, false, false), false, false), FreeMode::Travel);
+        assert_eq!(free_mode(&away, &c(true, true, false), false, false), FreeMode::Face);
         let off = DetachedCamera { sneak: SneakTurn::Off, ..on };
-        assert_eq!(free_mode(&off, &c(true, false, false), false), FreeMode::Face);
-        assert_eq!(free_mode(&off, &c(false, false, false), false), FreeMode::Travel, "standing is not sneaking");
+        assert_eq!(free_mode(&off, &c(true, false, false), false, false), FreeMode::Face);
+        assert_eq!(free_mode(&off, &c(false, false, false), false, false), FreeMode::Travel, "standing is not sneaking");
         // A special idle pauses it.
-        assert_eq!(free_mode(&on, &c(false, false, false), true), FreeMode::Paused);
+        assert_eq!(free_mode(&on, &c(false, false, false), true, false), FreeMode::Paused);
+        // Firing lately with the weapon out faces the camera's way too, whatever the rows
+        // (#8374); with the weapon away there is nothing to fire.
+        assert_eq!(free_mode(&out, &c(false, true, false), false, true), FreeMode::Face);
+        assert_eq!(free_mode(&on, &c(true, true, false), false, true), FreeMode::Face);
+        assert_eq!(free_mode(&out, &c(false, false, false), false, true), FreeMode::Travel);
+        assert_eq!(free_mode(&on, &c(false, true, false), true, true), FreeMode::Paused, "a special idle still pauses it");
         // The INI keeps the choice by its name.
         for s in SneakTurn::ALL {
             assert_eq!(SneakTurn::by_name(s.name()), Some(s));
@@ -2322,6 +2352,135 @@ mod tests {
         let s = app.world().resource::<FreeTurnStats>();
         assert!(s.travel[0] > 0 && s.face > 0 && s.behind[1] > 0 && s.travel[2] == 0, "{s:?}");
         assert!(s.away[0] > 170f32.to_radians() && s.away[2] < 1e-3, "{s:?}");
+    }
+
+    /// The fire hold (#8374): fire, the hold is full; held (an automatic), it stays full; let
+    /// go, it runs down and is out after [`FIRE_HOLD`]; a new shot fills it again.
+    #[test]
+    fn the_fire_hold_lasts_two_seconds_after_the_last_shot() {
+        let out = DetachedCamera { on: true, weapon_out: true, ..default() };
+        let c = PlayerControl { pov: Pov::Third, weapon_out: true, ..default() };
+        let dt = 1.0 / 60.0;
+        let mut left = 0.0;
+        assert_eq!(free_mode(&out, &c, false, left > 0.0), FreeMode::Travel, "before the shot");
+        for _ in 0..90 {
+            left = fire_hold(left, true, dt);
+            assert_eq!(free_mode(&out, &c, false, left > 0.0), FreeMode::Face, "the trigger held");
+        }
+        assert_eq!(left, FIRE_HOLD);
+        // 1.9 s after: still facing; past 2 s: 360 again.
+        for _ in 0..114 {
+            left = fire_hold(left, false, dt);
+        }
+        assert_eq!(free_mode(&out, &c, false, left > 0.0), FreeMode::Face, "1.9 s after the last shot: {left}");
+        // A new shot restarts the 2 s.
+        left = fire_hold(left, true, dt);
+        assert_eq!(left, FIRE_HOLD);
+        for _ in 0..114 {
+            left = fire_hold(left, false, dt);
+        }
+        assert_eq!(free_mode(&out, &c, false, left > 0.0), FreeMode::Face, "1.9 s after the new shot: {left}");
+        for _ in 0..7 {
+            left = fire_hold(left, false, dt);
+        }
+        assert_eq!(left, 0.0);
+        assert_eq!(free_mode(&out, &c, false, left > 0.0), FreeMode::Travel, "over 2 s after the last shot");
+    }
+
+    /// The fire hold ends when the weapon is put away (#8374 review): a shot, the weapon put
+    /// away and drawn again at once, and the body runs the way it goes, not to the camera.
+    #[test]
+    fn holstering_ends_the_fire_hold() {
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .init_resource::<Time>()
+            .init_resource::<crate::furniture::PlayerSeat>()
+            .init_resource::<MoveIntent>()
+            .init_resource::<FreeTurn>()
+            .init_resource::<FreeTurnStats>()
+            .insert_resource(DetachedCamera { on: true, weapon_out: true, ..default() })
+            .insert_resource(PlayerControl { pov: Pov::Third, weapon_out: true, ..default() })
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .add_systems(Update, detach_camera);
+        let frame = |app: &mut App, trigger: bool, out: bool| {
+            *app.world_mut().resource_mut::<MoveIntent>() = MoveIntent { forward: -1.0, ..default() };
+            {
+                let mut c = app.world_mut().resource_mut::<PlayerControl>();
+                (c.trigger, c.weapon_out) = (trigger, out);
+            }
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+            app.update();
+        };
+        frame(&mut app, false, true);
+        frame(&mut app, true, true);
+        assert_eq!(app.world().resource::<FreeTurn>().mode, FreeMode::Face, "the shot");
+        frame(&mut app, false, false);
+        assert_eq!(app.world().resource::<FreeTurn>().fired, 0.0, "put away");
+        frame(&mut app, false, true);
+        assert_eq!(app.world().resource::<FreeTurn>().mode, FreeMode::Travel, "drawn again: no hold left");
+    }
+
+    /// The detached camera with 360 with the weapon out on, through a shot (#8374): running
+    /// back to the camera the body faces it; firing turns it to where the camera looks and
+    /// the camera goes behind it, the keys keeping their meaning; it stays so for 2 s after
+    /// the last shot, a new shot restarting them; then it turns to the way it runs again.
+    #[test]
+    fn firing_turns_the_body_to_the_camera_for_two_seconds_after_the_last_shot() {
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .init_resource::<Time>()
+            .init_resource::<crate::furniture::PlayerSeat>()
+            .init_resource::<MoveIntent>()
+            .init_resource::<FreeTurn>()
+            .init_resource::<FreeTurnStats>()
+            .insert_resource(DetachedCamera { on: true, weapon_out: true, ..default() })
+            .insert_resource(PlayerControl { pov: Pov::Third, weapon_out: true, ..default() })
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .add_systems(Update, detach_camera);
+        // Frames of 60th of a second with Back held, and Use as given.
+        let frames = |app: &mut App, n: usize, trigger: bool| {
+            for _ in 0..n {
+                *app.world_mut().resource_mut::<MoveIntent>() = MoveIntent { forward: -1.0, ..default() };
+                app.world_mut().resource_mut::<PlayerControl>().trigger = trigger;
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(1.0 / 60.0));
+                app.update();
+            }
+        };
+        let heading = |app: &App| app.world().resource::<Player>().heading;
+        let view = |app: &App| control(app).view_heading(heading(app));
+        let facing_camera = |app: &App| !control(app).orbit.free && wrap_angle(heading(app)).abs() < 1f32.to_radians();
+        let running_back = |app: &App| control(app).orbit.free && wrap_angle(heading(app) - std::f32::consts::PI).abs() < 3f32.to_radians();
+        // Before: the weapon out, 360 as the row says; the body runs to the camera.
+        frames(&mut app, 60, false);
+        assert!(running_back(&app), "{}", heading(&app));
+        assert_eq!(app.world().resource::<FreeTurn>().mode, FreeMode::Travel);
+        // The shot: the body turns to where the camera looks; the view stays.
+        frames(&mut app, 1, true);
+        assert_eq!(app.world().resource::<FreeTurn>().mode, FreeMode::Face);
+        assert!(wrap_angle(view(&app)).abs() < 1e-4, "the view does not move while the body turns");
+        // Held (an automatic), it ends facing the camera's way, the camera behind it, backing
+        // towards the camera.
+        frames(&mut app, 30, true);
+        assert!(facing_camera(&app), "{} {:?}", heading(&app), control(&app).orbit);
+        assert_eq!(*app.world().resource::<MoveIntent>(), MoveIntent { forward: -1.0, ..default() }, "backing towards the camera");
+        // Let go: 1.9 s on it still faces the camera's way.
+        frames(&mut app, 114, false);
+        assert!(facing_camera(&app), "1.9 s after the last shot: {}", heading(&app));
+        assert_ne!(app.world().resource::<FreeTurn>().mode, FreeMode::Travel);
+        // A new shot restarts the 2 s: 1.9 s after it, still facing.
+        frames(&mut app, 1, true);
+        frames(&mut app, 114, false);
+        assert!(facing_camera(&app), "1.9 s after the new shot: {}", heading(&app));
+        // Past 2 s it is 360 again: the body turns to run to the camera.
+        frames(&mut app, 7, false);
+        assert_eq!(app.world().resource::<FreeTurn>().mode, FreeMode::Travel);
+        assert!(control(&app).orbit.free);
+        frames(&mut app, 60, false);
+        assert!(running_back(&app), "{}", heading(&app));
+        let s = app.world().resource::<FreeTurnStats>();
+        assert!(s.face > 0 && s.behind[1] > 0 && s.travel[2] > 0, "{s:?}");
     }
 
     #[test]
