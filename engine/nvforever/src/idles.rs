@@ -1050,6 +1050,76 @@ pub(crate) fn install_inspect_cancellation(app: &mut App) {
         .before(nvf_play::player::BodySet));
 }
 
+/// The control groups the player's activation idle (drinking from placeable water) holds
+/// while it plays, in first and in third person: moving (and activating) and turning the
+/// view [observed: 2026-12-19, Fallout: New Vegas 1.4.0.525 (Steam), Doc Mitchell's sink
+/// 00103E58, `coc GSDocMitchellHouse` from the main menu, E tapped or held, then W and the
+/// mouse: the character stands and drinks and neither walks nor turns until the drink is
+/// over, in both views; #8582, observer check 131]. Not the Pip-Boy, fighting, POV or
+/// sneaking, which the observation did not test [design].
+const ACTIVATE_IDLE_HELD: nvf_play::control::ControlLocks = nvf_play::control::ControlLocks {
+    movement: true,
+    pipboy: false,
+    fighting: false,
+    pov: false,
+    looking: true,
+    rollover: false,
+    sneaking: false,
+};
+
+/// The groups [`hold_activate_idle`] turned on this frame, which scripts had left on, for
+/// [`release_activate_idle`] to turn off again; and whether a drink holds the player, for
+/// the log.
+#[derive(Resource, Default)]
+pub(crate) struct ActivateIdleHold {
+    added: Option<nvf_play::control::ControlLocks>,
+    holding: bool,
+}
+
+/// Install the activation idle's hold (#8582): the groups held beside the scripts' own after
+/// the scripts' frame, and taken off again before the next one compares its locks with
+/// `ControlLocks`, as a seamless door's crossing does (`nvf_play::seamless::fade`), so the
+/// scripts' locks and their log stay as without it.
+pub(crate) fn install_activate_idle_hold(app: &mut App) {
+    app.init_resource::<ActivateIdleHold>()
+        .add_systems(Update, release_activate_idle.after(nvf_play::PlaySet::Activation).before(nvf_play::PlaySet::Scripts))
+        .add_systems(Update, hold_activate_idle.after(nvf_play::PlaySet::Scripts).before(nvf_play::PlaySet::Ui));
+}
+
+/// The player's activation idle plays and has not begun to end, on either rig.
+fn activate_idle_plays(pi: &PlayerIdles) -> bool {
+    [pi.first.playing(), pi.third.playing()].into_iter().flatten().any(|p| p.source == IdleSource::Activate && !p.play.ended())
+}
+
+fn hold_activate_idle(pi: Option<Res<PlayerIdles>>, mut hold: ResMut<ActivateIdleHold>, locks: Option<ResMut<nvf_play::control::ControlLocks>>) {
+    let plays = pi.as_deref().is_some_and(activate_idle_plays);
+    if plays != hold.holding {
+        hold.holding = plays;
+        if plays {
+            info!("idle: the player's drink holds movement and look until it ends (Activate)");
+        } else {
+            info!("idle: the player's drink lets go of movement and look");
+        }
+    }
+    let (Some(mut locks), true, None) = (locks, plays, hold.added) else { return };
+    let (own, held) = (locks.flags(), ACTIVATE_IDLE_HELD.flags());
+    hold.added = Some(nvf_play::control::ControlLocks::from_flags(std::array::from_fn(|i| held[i] && !own[i])));
+    let both = nvf_play::control::ControlLocks::from_flags(std::array::from_fn(|i| own[i] || held[i]));
+    if both != *locks {
+        *locks = both;
+    }
+}
+
+fn release_activate_idle(mut hold: ResMut<ActivateIdleHold>, locks: Option<ResMut<nvf_play::control::ControlLocks>>) {
+    let Some(added) = hold.added.take() else { return };
+    let Some(mut locks) = locks else { return };
+    let (own, added) = (locks.flags(), added.flags());
+    let back = nvf_play::control::ControlLocks::from_flags(std::array::from_fn(|i| own[i] && !added[i]));
+    if back != *locks {
+        *locks = back;
+    }
+}
+
 fn cancel_inspect(
     mut player_idles: ResMut<PlayerIdles>,
     control: Res<PlayerControl>,
@@ -3134,6 +3204,52 @@ mod tests {
             install_inspect_cancellation(&mut app);
             app.update();
         }
+    }
+
+    /// #8582: the player's drink holds movement and look beside the scripts' own locks,
+    /// which the scripts' frame sees unchanged, and lets go once it ends.
+    #[test]
+    fn a_drink_holds_movement_and_look_until_it_ends() {
+        use nvf_play::control::ControlLocks;
+        use nvf_play::PlaySet;
+        let clip = Arc::new(Clip {
+            name: "Drink".into(), start: 0.0, stop: 1.0, frequency: 1.0, cycle_type: 0,
+            tracks: Vec::new(), priorities: Vec::new(), skipped: 0, accum_root: None,
+            text_keys: Vec::new(), visibility: Vec::new(), emitters: Vec::new(), materials: Vec::new(),
+            free: Vec::new(), free_visibility: Vec::new(), lights: Vec::new(),
+        });
+        let mut p = PlayerIdles::default();
+        p.third.start(1, IdleSource::Activate, None, clip.clone(), play(1.0, 0.0, None));
+        let mut app = App::new();
+        // A script holds the Pip-Boy throughout.
+        let scripts = ControlLocks { pipboy: true, ..ControlLocks::default() };
+        app.insert_resource(p)
+            .insert_resource(scripts)
+            .configure_sets(Update, (PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui).chain())
+            .add_systems(Update, (|l: Res<ControlLocks>| assert_eq!(*l, ControlLocks { pipboy: true, ..ControlLocks::default() }, "the scripts see their own")).in_set(PlaySet::Scripts));
+        install_activate_idle_hold(&mut app);
+        app.update();
+        let held = *app.world().resource::<ControlLocks>();
+        assert!(held.movement && held.looking && held.pipboy, "{held:?}");
+        assert!(!held.fighting && !held.pov && !held.sneaking);
+        app.update();
+        assert_eq!(*app.world().resource::<ControlLocks>(), held, "held again each frame");
+        // The drink ends: next frame the scripts' locks alone.
+        app.world_mut().resource_mut::<PlayerIdles>().third.cur.as_mut().unwrap().play.stop();
+        app.update();
+        assert_eq!(*app.world().resource::<ControlLocks>(), scripts);
+        // A script that locks movement itself keeps it when the drink lets go.
+        let mut p = PlayerIdles::default();
+        p.first.start(2, IdleSource::Activate, None, clip, play(1.0, 0.0, None));
+        let mut app2 = App::new();
+        let moving_locked = ControlLocks { movement: true, ..ControlLocks::default() };
+        app2.insert_resource(p).insert_resource(moving_locked).configure_sets(Update, (PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui).chain());
+        install_activate_idle_hold(&mut app2);
+        app2.update();
+        assert!(app2.world().resource::<ControlLocks>().looking);
+        app2.world_mut().resource_mut::<PlayerIdles>().first.cur.as_mut().unwrap().play.stop();
+        app2.update();
+        assert_eq!(*app2.world().resource::<ControlLocks>(), moving_locked, "the script's movement lock stays");
     }
 
     #[test]

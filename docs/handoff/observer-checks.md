@@ -2094,6 +2094,11 @@ heading 75) with NVFExtProbe.esp loaded, as the jip-probes sets run.
      when the healing and the rads apply (ours: at the activation, before the animation),
      read from the health bar and the RAD meter frame by frame. Ours until then:
      [design, #2349].
+     **Partly answered 2026-12-19** (#8582): movement and mouse look are held while the
+     drink plays, in first and in third person [observed: Fallout: New Vegas 1.4.0.525
+     (Steam), Doc Mitchell's sink 00103E58, E tapped or held, then W and the mouse, at
+     `sgtm 0.25`]; built (idles.md §16.2). Still open: the length and when the healing
+     and the rads apply.
 
 ## Added 2026-11-14 (a script moving the clock, issue #2353)
 

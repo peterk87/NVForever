@@ -1150,10 +1150,21 @@ the original plays one. The tree holds it under a root of its own that nothing a
 - **Playing**: asked as `IdleSource::Activate` and played like any idle asked for:
   `1stPersonActWater` in first person on the first-person rig, `3rdPersonActWater` in
   third person on the body.
-- **Nothing held** [design, #2349; observer check 131]: unlike a scripted idle that
-  drives the camera node (§4), an activation's idle does not hold the player
-  (`PlayerIdles::held` stays empty): mouse look, movement and the HUD stay; the camera
-  node moves the view from where the player looks.
+- **Movement and look held** (#8582): while the drink plays, in first and in third
+  person, the player neither walks nor turns the view until it is over [observed:
+  2026-12-19, Fallout: New Vegas 1.4.0.525 (Steam), Doc Mitchell's sink 00103E58 after
+  `coc GSDocMitchellHouse` from the main menu, `sgtm 0.25`; E tapped then W held, and E
+  held then W, in third person; the mouse moved during the drink; the same in first
+  person: the character stood and drank and nothing moved or turned until the drink was
+  over]. So the control groups movement (which also holds activation) and looking are held
+  beside the scripts' own locks while an `IdleSource::Activate` idle plays and has not
+  begun to end (`idles.rs` `ACTIVATE_IDLE_HELD`, `hold_activate_idle`), put on after the
+  scripts' frame and taken off before the next, as a seamless door's crossing holds them;
+  the Pip-Boy, fighting, POV and sneaking are not held [design: not observed]. The log
+  says `idle: the player's drink holds movement and look until it ends (Activate)` and
+  `… lets go of movement and look`. Unlike a scripted idle that drives the camera node
+  (§4), it does not hold the position (`PlayerIdles::held` stays empty): the camera node
+  moves the view from where the player looked when it began, and the HUD stays.
 - **The effect** [design, #2349; observer check 131]: the water's actor effect still
   applies at the activation (activators.md §9), not at the idle's start or end.
 - **Log**: `activate idle: the player activating 0x…: 1stPersonActWater by
@@ -1162,8 +1173,8 @@ the original plays one. The tree holds it under a root of its own that nothing a
 
 ### 16.3 Open
 
-- Observer check 131: the idle's length in the original, whether movement and looking
-  are held while it plays, and when the healing and the rads apply.
+- Observer check 131: the idle's length in the original and when the healing and the rads
+  apply (whether movement and looking are held: answered 2026-12-19, held, above).
 - NPCs drinking (no package makes them drink from placeable water here).
 
 ## First-person gameplay overlays (#5469)
