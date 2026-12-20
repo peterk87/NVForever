@@ -236,6 +236,8 @@ fn spawn_rig(
         layers: vec![],
         meshes: vec![],
         hidden_shapes: vec![],
+        hidden_indices: vec![],
+        allow_partial_skin: false,
         by_ancestor: false,
         no_shadow: false,
     }];
