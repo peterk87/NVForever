@@ -833,7 +833,7 @@ impl Game<'_> {
                     continue;
                 }
                 let (about, at) = if receiver == starter || self.comrades(receiver, starter) { (about, at) } else { (starter, starter_at) };
-                let relation = self.reaction_to(receiver, c.actor);
+                let relation = self.help_reaction(receiver, c.actor);
                 let assistance = actor_value(self, receiver, crate::actor_values::ASSISTANCE).unwrap_or(0.0) as i64;
                 // Its own kind (a faction or base in common) always hears it [design];
                 // allies and friends by their Assistance [documented: GetFactionCombatReaction].
@@ -843,7 +843,9 @@ impl Game<'_> {
                 // "Unaggressive: will not initiate combat", Assistance "Helps Nobody";
                 // #5018: Vault 3's caged captives share FiendFriendFaction with the Fiends,
                 // took their alarms about Boone and the player and were killed by Boone].
-                let kin = self.kin(receiver, c.actor);
+                // Kin only by factions that are no side of a fight, one of the two with a
+                // faction that names reactions, do not hear it (`Game::kin_takes_no_side`, #8576).
+                let kin = self.kin(receiver, c.actor) && !self.kin_takes_no_side(receiver, c.actor);
                 let keeps_out = assistance == 0 && actor_value(self, receiver, crate::actor_values::AGGRESSION).unwrap_or(0.0) as i64 == 0;
                 if (!kin || keeps_out) && !crate::provocation::helps(assistance, relation) {
                     continue;

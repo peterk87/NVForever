@@ -4425,3 +4425,4 @@ capture setup, so every part of a check that needs an interior is still open.
      10 % health (`SetEquippedCurrentHealth <points> 5`): the card's DAM and DPS. Ours
      moves the card to the heading's figure if (a) shows the card falling below half
      condition [hypothesis: the issue's "done when"].
+

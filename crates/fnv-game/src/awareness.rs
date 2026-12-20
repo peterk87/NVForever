@@ -2075,6 +2075,26 @@ impl Game<'_> {
         self.data.faction_reactions.get(f).is_some_and(|v| !v.is_empty())
     }
 
+    /// Whether [`Game::kin`] holds for the two only by factions in common that are no
+    /// side of a fight (`GameData::divided_faction`: they name no reactions and the
+    /// records put them on enemies of each other) while just one of the two has a
+    /// faction that names reactions: the other's records take no side. Such kin never
+    /// fight each other, but neither takes up the other's fights
+    /// (`Game::help_reaction`) [engineering choice, #8576: NVDLC02TribalsFaction
+    /// 0x0100F675 names no reactions and holds White Legs, Dead Horses and Sorrows
+    /// alike; a Sorrow in it alone took up a White Leg's fight against the player
+    /// (observed: fnvtool esm decode, a run of 2026-12-18)].
+    pub fn kin_takes_no_side(&self, a: FormId, b: FormId) -> bool {
+        if !self.kin(a, b) {
+            return false;
+        }
+        let (fa, fb) = (self.kin_facts(a), self.kin_facts(b));
+        if (fa.base.is_some() && fa.base == fb.base) || fa.fights == fb.fights {
+            return false;
+        }
+        fa.factions.iter().filter(|f| fb.factions.contains(f)).all(|f| self.data.divided_faction(*f))
+    }
+
     fn kin_with(&self, a: FormId, b: FormId, fa: &KinFacts, fb: &KinFacts) -> bool {
         if self.relation_in_round(a, b) == 1 || self.relation_in_round(b, a) == 1 {
             return false;

@@ -55,7 +55,10 @@
 //!   itself an ally or friend of that actor. It holds a grudge as an assaulted actor does
 //!   and is alarmed at the attacker's position. Actors sharing a faction, or placed from
 //!   the same base form, count as allies [engineering choice, as `would_attack` never
-//!   lets them fight each other]. Only a fight the ally did not start alone is taken
+//!   lets them fight each other], except kin only by factions that are no side of a
+//!   fight, where just one of the two has a faction that names reactions
+//!   (`Game::help_reaction`, `GameData::divided_faction`, #8576:
+//!   they take no side for each other). Only a fight the ally did not start alone is taken
 //!   up: not one a script gave it (StartCombat) against a player who has not hit it and
 //!   whom it would leave alone otherwise (`Game::unprovoked_scripted_fight`; no alarm
 //!   either, `crate::combat_group`) [hypothesis: Assistance answers an ally being
@@ -408,6 +411,19 @@ impl Game<'_> {
         NEUTRAL
     }
 
+    /// How `helper` stands to `victim` for taking up its fights (Assistance, and the
+    /// alarms of `crate::combat_group`): [`Game::reaction_to`], except that kin only by
+    /// factions that are no side of a fight, where just one of the two has a faction
+    /// that names reactions, are Neutral here (`Game::kin_takes_no_side`)
+    /// [engineering choice, #8576].
+    pub fn help_reaction(&self, helper: FormId, victim: FormId) -> i64 {
+        let relation = self.reaction_to(helper, victim);
+        if relation == ALLY && self.kin_takes_no_side(self.as_player(helper), self.as_player(victim)) && faction_relation(self, helper, victim) == NEUTRAL && !(self.is_teammate(helper) && self.is_teammate(victim)) {
+            return NEUTRAL;
+        }
+        relation
+    }
+
     /// Whether `helper` stays out of `victim`'s fight (a Cowardly helper, module notes);
     /// the first time for the pair it is noted ([`Note::StaysOut`]).
     pub fn stays_out(&mut self, helper: FormId, victim: FormId) -> bool {
@@ -724,7 +740,7 @@ impl Game<'_> {
                         a
                     }
                 };
-                if !helps(assistance, self.reaction_to(helper, victim)) {
+                if !helps(assistance, self.help_reaction(helper, victim)) {
                     continue;
                 }
                 if self.stays_out(helper, victim) {

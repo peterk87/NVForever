@@ -823,6 +823,19 @@ on again. This is in addition to §10.3 (an ally that sees a fight joins it). Lo
   never kin when either's factions name the other's an enemy, and a faction in common that
   names no reactions counts only when one of them has no faction that does [design]. So
   Very Aggressive Fiends attack NCR troopers on sight, as neutrals.
+- **Kin that take no side** (#8576): a faction that names no reactions and that the
+  records put on enemies of each other is no side of a fight (`GameData::divided_faction`:
+  two actor records that list it have factions one of which names the other's Enemy;
+  15 of the 275 factions without reactions in the six masters, among them
+  GeneralIdleFaction, SmokerFaction, CreatureFaction, the Mojave civilians' dialogue
+  faction and Honest Hearts' NVDLC02TribalsFaction [observed]). Kin only by such
+  factions, where one of the two has a faction that names reactions and the other has
+  none, still never fight each other, but neither takes up the other's fights: no
+  Assistance (§10.3) and no alarm heard (§12.3) (`Game::kin_takes_no_side`,
+  `Game::help_reaction`) [engineering choice]. NVDLC02TribalsFaction holds White Legs,
+  Dead Horses and Sorrows alike; a Sorrow in it alone joined a White Leg's fight
+  against the player (docs/spec-notes/factions.md §9). All other kin help each other
+  as before.
 
 ### 12.5 Searching together [documented: GECK wiki Combat Search; design for the split]
 

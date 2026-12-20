@@ -1338,6 +1338,8 @@ pub struct GameData {
     camera_path_tree: OnceLock<crate::camera_paths::CameraPathTree>,
     /// [`GameData::attached_models`], found the first time it is asked.
     attached_models: OnceLock<Vec<String>>,
+    /// [`GameData::divided_faction`]'s factions, found the first time it is asked.
+    divided_factions: OnceLock<HashSet<FormId>>,
 }
 
 /// An idle animation (IDLE) as far as playing it goes: the file it names and how often
@@ -2338,6 +2340,7 @@ impl GameData {
             source_units: Vec::new(),
             nif_block_scripts: OnceLock::new(),
             story_reads: OnceLock::new(),
+            divided_factions: OnceLock::new(),
             camera_path_tree: OnceLock::new(),
             attached_models: OnceLock::new(),
         };
@@ -2795,6 +2798,33 @@ impl GameData {
     /// first time it is asked.
     pub fn story_reads(&self) -> &crate::coop::StoryReads {
         self.story_reads.get_or_init(|| crate::coop::story_reads(self))
+    }
+
+    /// Whether `faction` names no reactions and the records put it on actors whose other
+    /// factions are at war: two actor records that list it (their own SNAM lists; a
+    /// record that takes its factions from a template is left to the template's) have
+    /// factions one of which names the other's Enemy. Such a faction is no side of a
+    /// fight (`Game::kin_takes_no_side`) [engineering choice, #8576:
+    /// NVDLC02TribalsFaction on White Legs, Dead Horses and Sorrows; GeneralIdleFaction
+    /// on NCR troopers and Fiends: observed]. Found once, from the records; reactions
+    /// and memberships scripts change later do not count. A SNAM entry of a negative rank
+    /// is no membership, as everywhere else (`functions::actor::factions_of`, GetInFaction:
+    /// a rank below 0 is not in the faction, factions.md §1) [design, peer review on #8814].
+    pub fn divided_faction(&self, faction: FormId) -> bool {
+        self.divided_factions
+            .get_or_init(|| {
+                let names_none = |f: &FormId| self.faction_reactions.get(f).is_none_or(|v| v.is_empty());
+                let mut beside: HashMap<FormId, HashSet<FormId>> = HashMap::new();
+                for a in self.actors.values().filter(|a| !a.template_factions) {
+                    let member = || a.factions.iter().filter(|(_, rank)| *rank >= 0);
+                    for (f, _) in member().filter(|(f, _)| names_none(f)) {
+                        beside.entry(*f).or_default().extend(member().map(|x| x.0).filter(|o| o != f));
+                    }
+                }
+                let enemy = |a: &FormId, b: &FormId| self.faction_reactions.get(a).is_some_and(|v| v.iter().any(|x| x.0 == *b && x.1 == 1));
+                beside.into_iter().filter(|(_, others)| others.iter().any(|a| others.iter().any(|b| a != b && enemy(a, b)))).map(|(f, _)| f).collect()
+            })
+            .contains(&faction)
     }
 
     /// The camera path tree (`crate::camera_paths::CameraPathTree`), built once the first

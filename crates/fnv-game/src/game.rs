@@ -5227,7 +5227,17 @@ impl<'a> Game<'a> {
     ///   script immediately, nested in the caller [documented: wiki, "resolves any of the
     ///   attached stage items that pass their conditions"], then applies its Complete /
     ///   Fail flag [hypothesis on the order]. Completing does not stop the quest
-    ///   [observed: VMS22 ran on after its complete stage].
+    ///   [observed: VMS22 ran on after its complete stage];
+    /// - a Fail Quest stage set on a quest that was already completed (and not failed)
+    ///   when the call came does not make it failed: it stays completed, and no failure
+    ///   is told [observed: a player's account of the original, #8576: Bighorners of the
+    ///   Eastern Virgin, turned in, stays completed when Crush the White Legs begins;
+    ///   hypothesis that the fail flag is what the original leaves out: its complete
+    ///   stage 100 has no StopQuest, GetQuestRunning reads 1 on such a quest (VMS22,
+    ///   layer5-captures.md §5.3), so the `if GetQuestRunning … SetStage … 255` of
+    ///   NVDLC02MQ04's stage 10 does reach the fail stage; the same shape fails the
+    ///   finished House quests at VMQHouse's 200; docs/spec-notes/scripts.md §5,
+    ///   observer check 8576-fail-stage-after-complete].
     pub fn set_stage(&mut self, q: FormId, stage: i32) -> bool {
         let data = self.data;
         let Some(def) = data.quests.get(&q) else { return false };
@@ -5239,6 +5249,9 @@ impl<'a> Game<'a> {
             self.emit(EventKind::StageIgnored { quest: q, stage, reason: "already_done" });
             return false;
         }
+        // Completed before this call, and not by a fail: a Fail Quest flag of this stage
+        // leaves it so (above, #8576).
+        let was_completed = self.quests.get(&q).is_some_and(|s| s.completed && !s.failed);
         if !self.quest(q).completed {
             self.start_quest(q);
         }
@@ -5293,7 +5306,9 @@ impl<'a> Game<'a> {
                     self.refresh_current_objective();
                 }
             }
-            if e.flags & STAGE_FAIL != 0 {
+            if e.flags & STAGE_FAIL != 0 && was_completed {
+                tracing::info!("quest: {q} stage {stage} has the Fail Quest flag, but the quest was already completed: it stays completed");
+            } else if e.flags & STAGE_FAIL != 0 {
                 // A Fail Quest stage also reads as completed (GetQuestCompleted 1)
                 // [observed: VMS16's fail stage 110, `L5.quest.stage_order`].
                 let s = self.quest(q);

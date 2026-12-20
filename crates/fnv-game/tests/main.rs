@@ -72,6 +72,7 @@ mod player_source_commands;
 mod pipboy_mode;
 mod extender_conditions;
 mod factions;
+mod fail_after_complete;
 mod fixtures_data;
 mod first_person_menu_clock;
 mod friend_hit_condition;
