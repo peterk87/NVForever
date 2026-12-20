@@ -867,7 +867,11 @@ off while `NVF_PLAY_TEST_TEXTURE_SWAP` is set. What it does: a texture a world m
 asks for first loads two levels blurrier than the Texture size setting allows (at most down
 to its last three levels), a sixteenth of the memory; every round of the drawn NIF shapes
 gives each of its textures the level its object's size on screen calls for (two texels of
-the file's largest side per pixel of the bounding sphere, a deliberately crude rule), and
+the file's largest side per pixel of the bounding sphere, a deliberately crude rule; the
+largest size over the 3D views that draw the shape, the player's camera and any other
+active one, such as a game table's or the 3D scope lens's, but not the water mirror's or
+the scene cube's, which draw the main view's world for it; without the player's view,
+a minimised window for one, nothing is sized, #9019), and
 `TextureCache::reload_at` reloads it straight to that level once it has been wanted for
 0.5 s, at most 4 reloads in flight and 2 started a frame, none behind a loading screen. A
 texture goes one level blurrier only while the caches are pressed or the texture cache's
