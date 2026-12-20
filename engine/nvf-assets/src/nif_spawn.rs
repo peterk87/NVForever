@@ -2436,8 +2436,10 @@ impl SpawnCtx<'_, '_> {
         // Pass 1: one entity per node or shape, with its local transform.
         let mut entity_of: HashMap<usize, Entity> = HashMap::new();
         let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+        // A mesh a particle emitter starts its particles on is not drawn (#8787).
+        let emitter_meshes = crate::particles::emitter_mesh_blocks(&dec);
         for o in &objects {
-            let flags = dec.blocks[o.block].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0);
+            let flags = dec.blocks[o.block].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) | i64::from(emitter_meshes.contains(&o.block));
             let mut e = self.commands.spawn((
                 Name::new(o.name.clone().unwrap_or_else(|| o.type_name.clone())),
                 to_bevy(&o.transform),

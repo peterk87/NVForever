@@ -2328,9 +2328,16 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     crate::texture_namers::note_mesh(&game, path, &file, &dec);
     let objects = scene_objects(&file, &dec);
     let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
+    // A mesh a particle emitter starts its particles on is not drawn (#8787).
+    let emitter_meshes = crate::particles::emitter_mesh_blocks(&dec);
+    let shown_emitters = emitter_meshes.iter().filter(|&&b| dec.blocks.get(b).and_then(|s| s.as_ref().ok()).and_then(|s| s.int("flags")).unwrap_or(0) & 1 == 0).count();
+    if shown_emitters > 0 {
+        bevy::log::info!("model: {path}: {shown_emitters} particle emitter mesh(es) without the hidden flag not drawn");
+    }
     let hidden_self = |b: usize| {
         dec.blocks[b].as_ref().ok().and_then(|s| s.int("flags")).unwrap_or(0) & 1 != 0
             || is_editor_marker(by_block.get(&b).and_then(|o| o.name.as_deref()))
+            || emitter_meshes.contains(&b)
     };
 
     let mut out = PreparedModel {

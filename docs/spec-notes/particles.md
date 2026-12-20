@@ -203,6 +203,17 @@ names [hypothesis] unless tagged otherwise.
   declination and planar angle as a box emitter's +z is; 1 any way at random; 2 along
   `emission_axis` in the mesh's frame. All in the mesh's place in the file times the
   model's place in the world.
+- Drawn or not [observed: `fnvtool nif decode` of every mesh-emitter model in the base
+  and DLC archives; the original not checked]: most emitter meshes carry the hidden flag.
+  Of those that do not, some name a texture and are made to be seen (the projector's
+  beam `ProjectorLightFX01`, the waterfalls' sheets in `nv_waterfall.nif` and
+  `nvdlc03waterfall.nif`, Mothership Zeta's `BurningEdges`); the rest name none: a
+  bare material, or a shader with an empty texture name (`fxfallingrocks01/02.nif`'s
+  `eFallingDebris`, the Lonesome Road nuke's emitters, Point Lookout's crash dust,
+  Mothership Zeta's ring fireballs, the Helios laser's shock wave). [hypothesis, #8787]
+  An emitter mesh that names no texture is a placeholder and is not drawn; one with a
+  texture is drawn. Particles start on both. Drawn, the falling rocks' mesh showed as
+  plain white triangles by a Zion cliff (player report).
 - No meshes [design]: `explosionfiresmall01.nif` (the ADDN FireSmall01) and two DLC
   proton explosions list none. These emit from the system's parent node, which in
   these files and the box emitters' is named `<system>-Emitter` (`Flame-Emitter`)
