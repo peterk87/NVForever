@@ -202,6 +202,19 @@ pub(crate) struct Props {
     /// The caller keeps the shape off authored sets (#2981): particle systems, object LOD
     /// (`crate::authored::shape_eligible`).
     pub(crate) no_authored: bool,
+    /// The shape is under a billboard node of its model (`crate::model::ModelNode::billboard`,
+    /// whether or not the path that draws it turns the node); set by the model loader only
+    /// ([`billboard_glow_card`], #8385).
+    pub(crate) billboard: bool,
+    /// A clip of the model animates the scale of the shape, a node above it or the root
+    /// (set by the model loader, `crate::model::clip_scales_node`): a drawn scale that is
+    /// not only the reference's, so its fade keeps the model-size distance
+    /// (`NifSurface::soft`, #8385).
+    pub(crate) scale_animated: bool,
+    /// The shape is skinned (set by the model loader): its joints move it, which the
+    /// shader's instance transform does not show, so its fade keeps the model-size
+    /// distance (#8385).
+    pub(crate) skinned: bool,
     /// Some property is attached (to the shape or an ancestor).
     has_properties: bool,
     /// One of them derives from BSShaderProperty.
@@ -1144,11 +1157,42 @@ pub(crate) fn shape_falloff(props: &Props, alpha_mode: AlphaMode) -> Option<Fall
     props.falloff.filter(|_| matches!(alpha_mode, AlphaMode::Blend | AlphaMode::Add | AlphaMode::Multiply | AlphaMode::Premultiplied))
 }
 
-/// Whether a shape's emitted light is over white: emissive colour × multiplier over 1 in
-/// its brightest channel (neon, glowing signs; [`crate::nif_material::soft_intersections`]).
+/// The emitted light (emissive colour × multiplier, brightest channel) up to which a
+/// billboard card over white still fades ([`billboard_glow_card`], #8385): twice white
+/// [design]. Brighter billboards keep the burning exemption, as every shape over white
+/// did before #8385.
+pub(crate) const BURN_LIMIT: f32 = 2.0;
+
+/// Whether a shape's emitted light burns: emissive colour × multiplier over 1 in its
+/// brightest channel (neon, glowing signs; [`crate::nif_material::soft_intersections`]),
+/// except a billboard glow card ([`billboard_glow_card`]). For every shape that is not
+/// under a billboard node this is the rule as it was before #8385.
 pub(crate) fn burns(props: &Props) -> bool {
+    emitted_brightness(props) > 1.0 && !billboard_glow_card(props)
+}
+
+/// Emissive colour × multiplier in its brightest channel: what [`burns`] and
+/// [`billboard_glow_card`] compare.
+fn emitted_brightness(props: &Props) -> f32 {
     let (e, m) = props.emissive_parts();
-    e.iter().fold(0.0f32, |a, &c| a.max(c)) * m > 1.0
+    e.iter().fold(0.0f32, |a, &c| a.max(c)) * m
+}
+
+/// A billboard glow card (#8385): a shape under a billboard node of its model
+/// (`Props::billboard`, whether or not the path that draws it turns the node) whose
+/// emitted light is over white and not over [`BURN_LIMIT`]. It does not burn, so it fades
+/// where it passes into a surface: a table lantern's halo card at white × 1.2 was cut
+/// along a hard line by the tabletop.
+/// Brightness alone cannot pick these out [design]: among the base game's models, 1,332
+/// soft shapes are over white and up to twice white, 707 of them not under a billboard
+/// node, many mounted flat on a surface (screen and armour glows, lit window panes, an
+/// indicator light at × 1.125, below the halo's × 1.2), which a fade would dim against
+/// what they sit on [taken from the survey in #8385's comment].
+/// Callers without a node tree (actor parts, particles, the viewer) never set the flag,
+/// so their shapes keep the rule as it was.
+pub(crate) fn billboard_glow_card(props: &Props) -> bool {
+    let b = emitted_brightness(props);
+    props.billboard && b > 1.0 && b <= BURN_LIMIT
 }
 
 /// An opaque unlit surface without External Emittance is a picture, including House's
@@ -1883,8 +1927,14 @@ fn shape_material_inner(props: &Props, mesh: &mut Mesh, textures: &mut impl Text
     }
     // A baked shadow patch lies on the surface behind it: no fade where they meet
     // ([`baked_vertex_alpha`]).
+    // A billboard glow card's largest side goes with its fade distance, so the shader can
+    // scale it by the reference's scale (`NifSurface::soft`; the model's own scale of the
+    // shape, z, is the model loader's to give), unless a clip animates its scale or it is
+    // skinned. Every other soft shape stores no side and keeps its distance at every scale.
     if !props.shadow_patch && crate::nif_material::soft_intersections(alpha_mode, props.unlit, props.refraction.is_some(), burns(props)) {
-        material.extension.soft.x = crate::nif_material::soft_distance(mesh_extent(mesh));
+        let extent = mesh_extent(mesh);
+        let side = if billboard_glow_card(props) && !props.scale_animated && !props.skinned { extent } else { 0.0 };
+        material.extension.soft = Vec4::new(crate::nif_material::soft_distance(extent), side, 0.0, 0.0);
     }
     if let Some(strength) = props.refraction {
         refraction_material(&mut material, strength, props.fire_period);
@@ -2649,6 +2699,103 @@ mod tests {
         let lit = Props { textures: vec![String::new()], ..Default::default() };
         let (m, _) = shape_material_with(&lit, &mut Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()), &mut NoTextures, Tangents::Generate);
         assert_eq!(m.extension.emissive_rule.z, 0.0);
+    }
+
+    /// A flat square card `side` units across, in its own units.
+    fn card(side: f32) -> Mesh {
+        let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32, 0.0, 0.0], [side, 0.0, 0.0], [0.0, side, 0.0], [side, side, 0.0]]);
+        m.insert_indices(Indices::U32(vec![0, 1, 2, 2, 1, 3]));
+        m
+    }
+
+    /// An unlit additive shape with a white emissive colour × `mult`.
+    fn white_glow(mult: f32) -> Props {
+        Props { unlit: true, alpha: Some((0x1001, 0)), textures: vec![String::new()], emissive: Some([1.0; 3]), emissive_mult: Some(mult), ..Default::default() }
+    }
+
+    /// The same shape under a billboard node of its model.
+    fn billboard(props: Props) -> Props {
+        Props { billboard: true, ..props }
+    }
+
+    #[test]
+    fn a_billboard_glow_card_fades_and_follows_the_reference_scale() {
+        use crate::nif_material::placed_soft_distance;
+        // A card under a billboard node a little over white (white x 1.2), and one at the
+        // limit: not burning, so they fade where they pass into a surface (#8385), over a
+        // quarter of their largest side, which is stored for the shader.
+        for card_props in [billboard(white_glow(1.2)), billboard(white_glow(BURN_LIMIT))] {
+            assert!(billboard_glow_card(&card_props) && !burns(&card_props), "{card_props:?}");
+            let (m, _) = shape_material_with(&card_props, &mut card(64.0), &mut NoTextures, Tangents::Generate);
+            assert_eq!(m.base.alpha_mode, AlphaMode::Add);
+            assert_eq!(m.extension.soft, Vec4::new(16.0, 64.0, 0.0, 0.0), "{card_props:?}");
+            // With its model's scale 1 (model.rs), placed at a fifth it fades over a fifth.
+            let placed = m.extension.soft.with_z(1.0);
+            assert!((placed_soft_distance(placed, Mat3::from_diagonal(Vec3::splat(0.2))) - 3.2).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn shapes_off_a_billboard_burn_and_fade_as_before() {
+        // Not under a billboard node: over white burns (soft all zero), up to white fades
+        // over a quarter of its side with no side stored, whatever else is set: the rule and
+        // the material as they were before #8385.
+        for b in [0.0, 0.5, 1.0, 1.1, 1.2, 1.7, BURN_LIMIT, 15.0] {
+            for props in [white_glow(b), Props { scale_animated: true, ..white_glow(b) }] {
+                assert!(!billboard_glow_card(&props));
+                assert_eq!(burns(&props), b > 1.0, "{props:?}");
+                let (m, _) = shape_material_with(&props, &mut card(64.0), &mut NoTextures, Tangents::Generate);
+                let before = if b > 1.0 { Vec4::ZERO } else { Vec4::new(16.0, 0.0, 0.0, 0.0) };
+                assert_eq!(m.extension.soft, before, "{props:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_bright_billboard_burns_and_a_dim_one_fades_as_before() {
+        // A billboard at white x 15 (and a coloured one over the limit): burning, not faded.
+        for tube in [billboard(white_glow(15.0)), billboard(Props { emissive: Some([0.1, 0.4, 1.0]), emissive_mult: Some(6.0), ..white_glow(1.0) })] {
+            assert!(burns(&tube) && !billboard_glow_card(&tube), "{tube:?}");
+            let (m, _) = shape_material_with(&tube, &mut card(10.0), &mut NoTextures, Tangents::Generate);
+            assert_eq!(m.extension.soft, Vec4::ZERO, "{tube:?}");
+        }
+        // A billboard up to white faded before #8385 and still does, with no side stored.
+        let dim = billboard(white_glow(1.0));
+        assert!(!billboard_glow_card(&dim));
+        let (m, _) = shape_material_with(&dim, &mut card(64.0), &mut NoTextures, Tangents::Generate);
+        assert_eq!(m.extension.soft, Vec4::new(16.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_billboard_card_with_an_animated_scale_keeps_its_model_size_distance() {
+        use crate::nif_material::placed_soft_distance;
+        // A clip scales the card or a node above it: it fades, but stores no side, so the
+        // shader keeps the model-size distance at every drawn scale.
+        let animated = Props { scale_animated: true, ..billboard(white_glow(1.2)) };
+        assert!(billboard_glow_card(&animated) && !burns(&animated));
+        let (m, _) = shape_material_with(&animated, &mut card(64.0), &mut NoTextures, Tangents::Generate);
+        assert_eq!(m.extension.soft, Vec4::new(16.0, 0.0, 0.0, 0.0));
+        for scale in [0.2, 1.0, 3.0] {
+            assert_eq!(placed_soft_distance(m.extension.soft.with_z(1.0), Mat3::from_diagonal(Vec3::splat(scale))), 16.0);
+        }
+    }
+
+    #[test]
+    fn a_skinned_billboard_card_keeps_its_model_size_distance() {
+        use crate::nif_material::placed_soft_distance;
+        // Its joints move it, which the instance transform does not show: it fades with no
+        // side stored, as an animated card does.
+        let skinned = Props { skinned: true, ..billboard(white_glow(1.2)) };
+        assert!(billboard_glow_card(&skinned) && !burns(&skinned));
+        let (m, _) = shape_material_with(&skinned, &mut card(64.0), &mut NoTextures, Tangents::Generate);
+        assert_eq!(m.extension.soft, Vec4::new(16.0, 0.0, 0.0, 0.0));
+        for scale in [0.2, 3.0] {
+            assert_eq!(placed_soft_distance(m.extension.soft.with_z(1.0), Mat3::from_diagonal(Vec3::splat(scale))), 16.0);
+        }
+        // Off a billboard a skinned shape is as before.
+        let (m, _) = shape_material_with(&Props { skinned: true, ..white_glow(1.2) }, &mut card(64.0), &mut NoTextures, Tangents::Generate);
+        assert_eq!(m.extension.soft, Vec4::ZERO);
     }
 
     #[test]

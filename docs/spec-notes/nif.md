@@ -1016,12 +1016,89 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   halo (owner's frames). Whether the original pulses it is not known: its frames show it
   bright.
 
+  Billboard glow cards fade (#8385) [design]: a shape under a billboard node of its model
+  (nvf-assets `model::ModelNode::billboard`; the flag holds on paths that never turn the
+  node: a ragdoll pose, object LOD, an attachment) whose
+  brightness is over 1 and not over 2 (`nif_spawn::billboard_glow_card`,
+  `nif_spawn::BURN_LIMIT`) does not burn. The Prospector Saloon's table lanterns carry a
+  separate billboard glow card (`FXBasicGlowBillboard`, white × 1.2, placed at scale 0.2,
+  its lower part inside the tabletop [taken from issue #8385, which reports it as
+  observed with `fnvtool world refs` and `nif decode`: base 0x0004EEDC, references
+  0x00109745 and 0x00109743; not read again for this change]), which counted as burning
+  and, per the player report in #8385, was cut along a hard line by the table. Every
+  shape not under a billboard node keeps the rule above, and billboards over 2 keep the
+  exemption. Brightness alone cannot pick the cards out [taken from the survey in
+  #8385's comment, over `Fallout -
+  Meshes.bsa` and `Update.bsa`]: of 3,306 visible shapes the fade would reach if they did
+  not burn, 1,332 (in 240 models) are over 1 and up to 2; 625 of those are under a
+  billboard node (109 models: halo cards, explosions, muzzle flashes, beams) and 707 are
+  not, many of them glows mounted flat on a surface (the Pip-Boy's screen glows at 1.8,
+  power armour lights and a lit window pane at 2.0, weapon energy planes at 1.5, terminal
+  screens, an indicator light at 1.125, below the halo's 1.2), which a fade would dim
+  against what they sit on. 850 of the 1,332 have a scale animated somewhere above them.
+  The cards that now fade include first-person and other muzzle flashes, explosions and
+  impacts drawn from a model with such a card: their look near surfaces changes, and a
+  part within 32 units of the eye is thinned by the near fade (gone within 8; nif_material.rs
+  module notes "Soft intersections") [hypothesis: not yet compared in pictures].
+
+  The fade distance: a quarter of the shape's own largest side (in the shape's own
+  units), at most `SOFT_DISTANCE` and at least 1 unit [engineering choice, nif_material.rs
+  `soft_distance`]. A billboard glow card has that side times the reference's scale
+  (`placed_soft_distance`, #8385); every other soft shape keeps its distance unchanged at
+  every reference scale [design: a fade that follows the placed size for every shape
+  changed the look of scaled light rays (a room's window beams placed at about a third
+  of their size grew brighter across the room, seen in before/after stills of #8385's
+  branch), so it is left for a change of its own]. The card's material stores the side in
+  its own units, and the model loader stores beside it the scale its model gives the
+  shape (the nodes from below the root down to the shape); the shader multiplies the side
+  by the shape's drawn scale over that model scale, which for a placed model is the
+  reference's scale. Node scales inside the model stay out of the distance: a 64-unit
+  card under a node of scale 0.5, placed at scale 1, fades over 16 units, not 8. The
+  saloon's card (128 units across in its own units, no node scale above it, 25.6 as
+  placed) would fade over 32 units by its own size, longer than it is tall as placed; at
+  the reference's scale 0.2 it fades over 6.4 [hypothesis: arithmetic from #8385's
+  reading of the model and records].
+
+  A card keeps the model-size distance, the one dimmer effect cards (up to 1) already
+  have, where the shader cannot take its drawn scale for a reference's [design: the
+  shader sees only the drawn scale]:
+  - the model loader stores no side when the model's own clips or free-running
+    controllers scale the shape, a node above it or the root (`Props::scale_animated`,
+    `model::clip_scales_node`: a scale channel with keys, or a pose scale that differs
+    from the node's stored one; on the root any scale channel, a pose equal to the stored
+    scale included, since the pose replaces the reference's transform), and when the
+    shape is skinned (`Props::skinned`: its joints move it, which the instance transform
+    the shader reads does not show);
+  - drawn with a scale that is not uniform: its shortest axis more than 1% short of its
+    longest (`SOFT_SCALE_UNIFORM`: a beam stretched to its length by nvforever
+    shot_fx.rs), or its volume (the size of the determinant) more than 3% short of the
+    longest axis cubed (a sheared one: a turned card under a node stretched along one
+    axis can have three equal axes). A mirrored uniform scale counts as uniform.
+
+  A world reference at scale 1 keeps the unscaled distance exactly (within
+  `SOFT_SCALE_SAME`). What the check above does not see acts like a reference's scale, so
+  the fade follows the drawn size, held to 1..160: a scale applied to the whole drawn
+  model from outside its own clips. That is an animation from a separate file played on
+  the model, a script's node scale (nif_mirror.rs), the root node's own transform where a
+  path draws it with a depth prepass (object LOD, lod.rs; the debris and gore pieces,
+  dismember.rs), and attachment and holder paths that place the model under a scaled
+  node or bone (anim_objects.rs, a creature's parts on a bone in actors.rs,
+  codemod_anim.rs, nif_attachments.rs, the grass-fire holder that grows its flames in
+  grass_fire_fx.rs). Weapons (weapons.rs) also multiply in a root, but they are actor
+  parts, whose materials never mark a billboard; the dialogue Pip-Boy clears the soft
+  fade; the terminal, roulette and scope overlay cameras have no depth prepass, so no
+  distance fade runs there, only the near fade (the scope's lens camera has one, but
+  draws the world's references). Shapes built outside the model loader (particles, which
+  take their distance from the emitter's radius, actor parts, the viewer's spawn) are
+  never billboard glow cards and keep the rule and distance they had.
+
   What the renderers do [engineering choice, nif_material.rs module notes "Soft
   intersections"]: every unlit shape that adds or blends (additive SRC_ALPHA / ONE and
   ONE / ONE, SRC_ALPHA / INV_SRC_ALPHA; light beams, glows, smoke and dust sheets and all
   particle systems, and since 2026-10-23 decal-flagged ones; not multiply shapes or
   refracting shells) fades out linearly
-  over `SOFT_DISTANCE` (160 units, view depth) in front of the opaque surface behind it,
+  over `SOFT_DISTANCE` (160 units, view depth; less for small shapes, the fade distance
+  above) in front of the opaque surface behind it,
   read from the view's depth prepass. Where the shape lies along that surface (the
   shape's and the surface's facings, both from screen derivatives, within about 25°;
   full fade-out from 18° to 32°) it is not faded, so light spots and haze cards laid on

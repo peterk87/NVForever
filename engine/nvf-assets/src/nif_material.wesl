@@ -553,8 +553,33 @@ fn blend_colour_scale(a: f32) -> f32 {
 // some 40 to 60 units out, keeps all of itself].
 const NEAR_FADE_GONE: f32 = 8.0;
 const NEAR_FADE_FULL: f32 = 32.0;
+// nif_material.rs SOFT_DISTANCE, SOFT_SIZE_SHARE, SOFT_SCALE_SAME, SOFT_SCALE_UNIFORM.
+const SOFT_DISTANCE: f32 = 160.0;
+const SOFT_SIZE_SHARE: f32 = 0.25;
+const SOFT_SCALE_SAME: f32 = 0.001;
+const SOFT_SCALE_UNIFORM: f32 = 0.01;
 
-@if(!PREPASS_PIPELINE) fn soft_fade(frag_coord: vec4<f32>, world_pos: vec3<f32>, distance: f32) -> f32 {
+// The fade distance of the soft shape drawn as instance `ii` (nif_material.rs
+// `placed_soft_distance`, #8385): `soft.x` at the size its model gives it; with its largest
+// side (`soft.y`) and its model's own scale of it (`soft.z`) known, a quarter of that side
+// times the drawn scale over the model's scale, held to 1..SOFT_DISTANCE. Within
+// SOFT_SCALE_SAME of the model's scale (a reference placed at scale 1), or drawn with
+// axes that differ by more than SOFT_SCALE_UNIFORM (a stretched beam) or a volume short of
+// the longest axis cubed (a sheared one), `soft.x` as it is.
+@if(!PREPASS_PIPELINE && NVF_SOFT_FADE) fn placed_soft_distance(soft: vec4<f32>, ii: u32) -> f32 {
+    let m = get_world_from_local(ii);
+    let axes = vec3(length(m[0].xyz), length(m[1].xyz), length(m[2].xyz));
+    let scale = max(axes.x, max(axes.y, axes.z));
+    let volume = abs(determinant(mat3x3(m[0].xyz, m[1].xyz, m[2].xyz)));
+    let uniform = min(axes.x, min(axes.y, axes.z)) >= scale * (1.0 - SOFT_SCALE_UNIFORM) && volume >= scale * scale * scale * (1.0 - 3.0 * SOFT_SCALE_UNIFORM);
+    let ratio = scale / max(soft.z, 1e-6);
+    let placed = clamp(soft.y * ratio * SOFT_SIZE_SHARE, 1.0, SOFT_DISTANCE);
+    return select(soft.x, placed, soft.x > 0.0 && soft.y > 0.0 && soft.z > 0.0 && uniform && abs(ratio - 1.0) > SOFT_SCALE_SAME);
+}
+
+@if(!PREPASS_PIPELINE) fn soft_fade(frag_coord: vec4<f32>, world_pos: vec3<f32>, soft: vec4<f32>, ii: u32) -> f32 {
+    // The distance as drawn (`placed_soft_distance`).
+    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE) let distance = placed_soft_distance(soft, ii);
     // A first-person shape's depth as it was before it was squeezed, so the fade is
     // measured against where it is (nif_material.rs "First-person depth").
     @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let depth = first_person_depth::unsqueeze(prepass_utils::prepass_depth(frag_coord, 0u));
@@ -1374,7 +1399,7 @@ fn nif_fragment(
     // shapes; abs() also covers single-sided ones seen edge-on.
     let cos_angle = abs(dot(normalize(pbr_input.world_normal), pbr_input.V));
     @if(PREPASS_PIPELINE) let falloff = falloff_opacity(cos_angle, surface.falloff);
-    @if(!PREPASS_PIPELINE) let falloff = falloff_opacity(cos_angle, surface.falloff) * soft_fade(in.position, pbr_input.world_position.xyz, surface.soft.x);
+    @if(!PREPASS_PIPELINE) let falloff = falloff_opacity(cos_angle, surface.falloff) * soft_fade(in.position, pbr_input.world_position.xyz, surface.soft, in.instance_index);
     // The alpha before the falloff, as the depth prepass tests it (nif_prepass.wesl leaves
     // the view-angle falloff out): the PREPASS_COVERAGE drop below must agree with the
     // samples the prepass wrote.

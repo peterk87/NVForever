@@ -243,6 +243,19 @@ pub fn billboard_above(nodes: &[ModelNode], n: Option<usize>) -> Option<usize> {
     None
 }
 
+/// Whether a clip of the model scales node `name` (stored scale `stored`; `root`: the
+/// model's root) so that its drawn scale is not the reference's scale alone (#8385,
+/// `nif_spawn::Props::scale_animated`): a scale channel with keys (`keyed`, names in lower
+/// case); a pose scale (`posed`) that differs from the stored one by more than
+/// `nif_material::SOFT_SCALE_SAME`; and on the root any scale channel at all, a pose
+/// equal to the stored scale included: a reference's transform replaces the root's, and
+/// the pose then replaces that.
+fn clip_scales_node(keyed: &HashSet<String>, posed: &[(String, f32)], name: Option<&str>, stored: f32, root: bool) -> bool {
+    name.map(str::to_ascii_lowercase).is_some_and(|n| {
+        keyed.contains(&n) || posed.iter().any(|(m, v)| *m == n && (root || (v - stored).abs() > crate::nif_material::SOFT_SCALE_SAME))
+    })
+}
+
 /// Node `n`'s transform from the model's root (the root's own excluded, as in
 /// [`PreparedShape::transform`]); `None`: the root, the identity.
 pub fn node_from_root(nodes: &[ModelNode], n: Option<usize>) -> Affine3A {
@@ -2525,6 +2538,26 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         .chain(effect.iter())
         .flat_map(|c| c.visibility.iter().map(|(n, ..)| n.clone()).chain(c.free_visibility.iter().map(|(n, ..)| n.clone())))
         .collect();
+    // Nodes a clip of the rig scales (#8385), by name in lower case: a scale channel that
+    // moves (keys, a spline, a path), and the pose scales of the others (`Static`)
+    // ([`clip_scales_node`]). A soft shape at or below such a node keeps its model-size
+    // fade distance (`Props::scale_animated`). Only the model's own clips and free-running
+    // controllers are seen: an animation from a separate file played on the model, or a
+    // script's node scale, acts like a reference's scale.
+    let mut scale_keyed: HashSet<String> = HashSet::new();
+    let mut scale_posed: Vec<(String, f32)> = Vec::new();
+    for c in idle.iter().chain(door.iter().flat_map(|d| [&d.open, &d.close])).chain(groups.iter()).chain(effect.iter()) {
+        for (n, track) in c.tracks.iter().map(|(n, t)| (n, t)).chain(c.free.iter().map(|(n, t, _)| (n, t))) {
+            match &track.scale {
+                Channel::Static(None) => {}
+                Channel::Static(Some([v])) => scale_posed.push((n.to_ascii_lowercase(), *v)),
+                _ => {
+                    scale_keyed.insert(n.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    let scale_animated = |x: &SceneObject| clip_scales_node(&scale_keyed, &scale_posed, x.name.as_deref(), x.transform.scale, x.parent.is_none());
     // The light a clip of the rig drives.
     out.light = first_light.filter(|l| idle.iter().chain(groups.iter()).any(|c| c.lights.iter().any(|t| t.light == l.name)));
     // Rig nodes: the root first, then every object reachable from it.
@@ -2613,6 +2646,12 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         let mut hidden = hidden_self(o.block);
         let mut for_good = hidden && !shown_by_track(o.block);
         let mut ancestors = Vec::new();
+        // Under a billboard node (`ModelNode::billboard`, below the root as `billboard_above`
+        // asks; the flag holds on paths that never turn the node, a ragdoll pose, LOD, an
+        // attachment), and whether a clip scales the shape or a node above it, the root
+        // included (#8385, `nif_spawn::billboard_glow_card`).
+        let mut billboard = false;
+        let mut scaled = scale_animated(o);
         let mut cur = o.parent;
         let mut depth = 0;
         while let Some(p) = cur {
@@ -2620,7 +2659,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             if po.parent.is_some() {
                 t = affine(&po.transform) * t;
                 ancestors.extend(po.name.clone());
+                billboard |= node_index.get(&p).is_some_and(|&i| out.nodes[i].billboard.is_some());
             }
+            scaled |= scale_animated(po);
             hidden |= hidden_self(p);
             for_good |= hidden_self(p) && !shown_by_track(p);
             cur = po.parent;
@@ -2642,6 +2683,8 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         props.animated_emissive = emissive_shapes.contains(&shape_name)
             || crate::nif_spawn::material_emissive_controlled(&file, &dec, o.block);
         props.animated_alpha = alpha_shapes.contains(&shape_name);
+        props.billboard = billboard;
+        props.scale_animated = scaled;
         if props.is_helper(shaded) {
             if props.is_bare() {
                 editor_shapes.push(shape_name);
@@ -2658,6 +2701,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             first_worn += props.first_person_texture_count();
         }
         let Some(AdmittedShape { mut mesh, triangles: tris, skin, stored }) = rejected.admit(o.block, &dec, shape, data) else { continue };
+        // A skinned shape is moved by its joints, which the shader's instance transform does
+        // not show: it keeps its model-size fade distance (#8385).
+        props.skinned = skin.is_some();
         let managed_morph = managed_morphs.get(&o.block).filter(|m| m.num_vertices() == mesh.count_vertices()).cloned();
         if managed_morph.is_some() {
             // [design, #2685] Keep the source available for private rig mesh copies.
@@ -2678,6 +2724,13 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
         });
         // The normal map's tangents: those the file stores (crate::tangents).
         let (mut material, missing_diffuse) = shape_material_with(&props, &mut mesh, sink, crate::tangents::Tangents::Stored(&stored, crate::tangents::Shapes::Models));
+        // A billboard glow card's scale in its model (from below the root, which a placed
+        // reference replaces): its fade then follows the reference's scale (#8385,
+        // `nif_material::placed_soft_distance`). Only where a side is stored, so every other
+        // shape's material is what it was before #8385.
+        if material.extension.soft.y > 0.0 {
+            material.extension.soft.z = crate::nif_material::largest_axis_scale(&t);
+        }
         if !rejected.accept_mesh(o.block, &mesh) {
             continue;
         }
@@ -2815,6 +2868,23 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
 mod tests {
     use super::*;
     use fnv_nif::scene::Transform as NifTransform;
+
+    #[test]
+    fn a_clip_scales_a_node_by_keys_a_changed_pose_or_any_root_channel() {
+        let keyed: HashSet<String> = HashSet::from(["glow".to_string()]);
+        let posed = vec![("card".to_string(), 0.5f32), ("top".to_string(), 0.5f32)];
+        // Scale keys, whatever the stored scale.
+        assert!(clip_scales_node(&keyed, &posed, Some("Glow"), 1.0, false));
+        // A pose that differs from the stored scale, and one that equals it.
+        assert!(clip_scales_node(&keyed, &posed, Some("Card"), 1.0, false));
+        assert!(!clip_scales_node(&keyed, &posed, Some("Card"), 0.5, false));
+        // On the root any scale channel counts, a pose equal to the stored scale included:
+        // the reference's transform replaces the root's and the pose replaces that.
+        assert!(clip_scales_node(&keyed, &posed, Some("Top"), 0.5, true));
+        // No channel: not scaled, root or not; unnamed nodes are never named by a clip.
+        assert!(!clip_scales_node(&keyed, &posed, Some("Other"), 0.5, true));
+        assert!(!clip_scales_node(&keyed, &posed, None, 0.5, true));
+    }
 
     fn psys_track(system: &str, controller: &str) -> fnv_nif::anim::Track {
         fnv_nif::anim::Track {

@@ -228,7 +228,12 @@ fn faithful_keeps_its_composed_text() {
     // and for #8437, where a shader with the ray-traced lighting compiled in (every set here has NVF_RTGI_VOLUME) no longer calls #8261's rebuild:
     // its Jacobian takes the derivatives of `in.world_position` again),
     // and for the performance branch, whose `nif_material.wesl` and `nif_surface_bindings.wesl` have more conditions (opaque shapes without
-    // a discard, the 1 x 1 transmission texture, the simple mesh terrain blend), with the four sets of definitions
+    // a discard, the 1 x 1 transmission texture, the simple mesh terrain blend),
+    // and for #8385, whose `soft_fade` in `nif_material.wesl` takes the surface's `soft` vector and the instance: these sets have no
+    // NVF_SOFT_FADE, so `placed_soft_distance` itself is stripped from the hashed text; what moves the hashes is `soft_fade`'s new
+    // signature, its call and the four constants SOFT_DISTANCE, SOFT_SIZE_SHARE, SOFT_SCALE_SAME, SOFT_SCALE_UNIFORM where the composer keeps unused
+    // constants (the soft-fade variant is compiled
+    // by `blended_discard.rs`)), with the four sets of definitions
     // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();

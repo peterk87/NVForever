@@ -26,7 +26,15 @@
 //!
 //! Soft intersections: an unlit effect shape that adds or blends (light beams, glows,
 //! smoke and dust sheets, particles; [`soft_intersections`]) fades out over
-//! [`SOFT_DISTANCE`] towards the opaque surface behind it (the view's depth prepass), so
+//! [`SOFT_DISTANCE`], or a quarter of its own largest side (in the shape's own units)
+//! when that is less ([`soft_distance`]), towards the opaque surface behind it (the
+//! view's depth prepass). Only a billboard glow card (`nif_spawn::billboard_glow_card`:
+//! under a billboard node, emitted light over white and up to twice white; the shapes
+//! #8385 lets fade) has that side times the reference's scale ([`placed_soft_distance`]),
+//! and only for a plain uniform reference scale with no clip scaling it; every other soft
+//! shape keeps its distance at every reference scale [design: a fade that follows the
+//! placed size for all shapes changed the look of scaled light rays, left for a change of
+//! its own]. So
 //! a beam's panels end softly where they pass into a road or a wall instead of along a
 //! hard line, the way they blend in the game's frames [engineering choice: the game's
 //! own rule is not known; docs/spec-notes/nif.md §6 "Soft intersections"]. Where the
@@ -985,7 +993,12 @@ pub struct NifSurface {
     pub holes_edge: Vec4,
     /// Soft intersections (module notes, "Soft intersections"): x the distance in game
     /// units over which the shape fades out towards the opaque surface behind it, 0 for
-    /// none; y, z, w unused.
+    /// none; y the shape's largest side in its own units ([`soft_distance`]'s extent),
+    /// stored only for a billboard glow card whose scale no clip animates
+    /// (`nif_spawn::billboard_glow_card`), 0 for every other shape; z the scale its model
+    /// gives the shape, from the model's root, stored by the model loader where y is (0
+    /// otherwise). With y and z the shader scales the fade by the reference's scale
+    /// ([`placed_soft_distance`]); without them x is used as it is. w unused.
     pub soft: Vec4,
     /// The holes texture; `None` with no holes.
     #[texture(51)]
@@ -1153,17 +1166,98 @@ pub fn soft_distance(extent: f32) -> f32 {
     (extent * SOFT_SIZE_SHARE).clamp(1.0, SOFT_DISTANCE)
 }
 
+/// How far the scale a shape is drawn at may be from the scale its model gives it and
+/// still count as the same: within it the stored distance is used as it is, so a world
+/// reference placed at scale 1 keeps its fade distance exactly, whatever the rounding of
+/// its transforms on the way to the shader.
+pub const SOFT_SCALE_SAME: f32 = 1e-3;
+
+/// How far a drawn shape's shortest axis may fall short of its longest and the drawn
+/// scale still count as uniform: a shape stretched along one axis (a beam, scaled to its
+/// length by nvforever shot_fx.rs) keeps its model-size fade distance [design, #8385].
+pub const SOFT_SCALE_UNIFORM: f32 = 0.01;
+
+/// The fade distance of a soft shape drawn with the upper 3x3 `m` of its world transform
+/// (the reference's scale times what its model gives it): [`soft_distance`] of its own
+/// largest side (`soft.y`, in the shape's own units) times the largest axis over the
+/// model's own scale of the shape (`soft.z`), that is its own side times the reference's
+/// scale. Node scales inside the model stay out (a 64-unit card under a node of scale 0.5,
+/// placed at scale 1, fades over 16, not 8). A card placed at 0.2 fades over a fifth of
+/// the distance it has at scale 1 (#8385: the model's own size gave a lantern's halo a
+/// fade longer than the halo is tall as placed).
+///
+/// Only a billboard glow card stores a side (`nif_spawn::billboard_glow_card`: a shape
+/// under a billboard node, whether or not the path that draws it turns the node), and the
+/// model loader stores `soft.z` only beside it; every other soft shape keeps `soft.x` at
+/// every scale [design: following the placed size for all shapes changed the look of
+/// scaled light rays, left for a change of its own]. A card keeps `soft.x` too, the
+/// model-size distance dimmer effect cards (up to white) already have, when the shader
+/// cannot take its drawn scale for a reference's [design]:
+/// - no side is stored when the model's own clips or free-running controllers scale the
+///   shape, a node above it or the root (any scale channel on the root, a pose equal to
+///   the stored scale included: the pose replaces the reference's transform), or when the
+///   shape is skinned (its joints move it; model.rs `clip_scales_node`,
+///   `Props::scale_animated`, `Props::skinned`);
+/// - drawn with axes that differ by more than [`SOFT_SCALE_UNIFORM`] (stretched: a beam),
+///   or with a volume (|det m|) short of the longest axis cubed by more than three times
+///   that (sheared: a turned card under a node stretched along one axis can have three
+///   equal axes);
+/// - drawn within [`SOFT_SCALE_SAME`] of its model's scale (a world reference at scale 1).
+///
+/// A mirrored uniform scale (a negative determinant) counts as uniform: the volume test
+/// takes its size.
+///
+/// What the check does not see acts like a reference's scale, so the fade follows the
+/// drawn size, held to 1..[`SOFT_DISTANCE`]: a scale applied from outside the model's own
+/// clips, to the whole drawn model or to a node of it. That is an animation from a separate file played on the
+/// model, a script's node scale (nvforever nif_mirror.rs), the root node's own transform
+/// where a path draws `model.root * s.transform` with a depth prepass (object LOD,
+/// lod.rs; the debris and gore pieces, dismember.rs), and attachment and holder paths
+/// that place the model under a scaled node or bone (anim_objects.rs, a creature's parts
+/// on a bone in actors.rs, codemod_anim.rs, nif_attachments.rs, the grass-fire holder
+/// that grows its flames in grass_fire_fx.rs). No placed fade there: weapons
+/// (weapons.rs) and other actor parts, whose materials (actor.rs) never mark a billboard;
+/// the dialogue Pip-Boy (dialogue_pipboy.rs) clears `soft`; the terminal, roulette and
+/// scope overlay cameras have no depth prepass, so only the near fade runs there (the
+/// scope's lens camera has one, but draws the world's references).
+///
+/// The shader's `placed_soft_distance` (nif_material.wesl) is this rule, computed in the
+/// same order (the axes, the volume, the uniform test, the model scale's floor, the clamp,
+/// then the choice), so the two agree at every scale, 0 included.
+pub fn placed_soft_distance(soft: Vec4, m: Mat3) -> f32 {
+    let axes = Vec3::new(m.x_axis.length(), m.y_axis.length(), m.z_axis.length());
+    let scale = axes.x.max(axes.y.max(axes.z));
+    let volume = m.determinant().abs();
+    let uniform = axes.x.min(axes.y.min(axes.z)) >= scale * (1.0 - SOFT_SCALE_UNIFORM) && volume >= scale * scale * scale * (1.0 - 3.0 * SOFT_SCALE_UNIFORM);
+    let ratio = scale / soft.z.max(1e-6);
+    let placed = (soft.y * ratio * SOFT_SIZE_SHARE).clamp(1.0, SOFT_DISTANCE);
+    if soft.x > 0.0 && soft.y > 0.0 && soft.z > 0.0 && uniform && (ratio - 1.0).abs() > SOFT_SCALE_SAME {
+        placed
+    } else {
+        soft.x
+    }
+}
+
+/// The largest scale of a transform's axes: the shader's measure of a drawn shape's scale
+/// (`placed_soft_distance` in nif_material.wesl), and so the model's own scale of a shape
+/// that [`NifSurface::soft`]'s z stores.
+pub fn largest_axis_scale(t: &bevy::math::Affine3A) -> f32 {
+    t.matrix3.x_axis.length().max(t.matrix3.y_axis.length()).max(t.matrix3.z_axis.length())
+}
+
 /// Whether a shape of this alpha mode fades out where it meets the surface behind it
 /// (module notes, "Soft intersections"): unlit, added or blended (not multiplied: those
 /// darken what they lie on), and not refracting. Shapes with the decal flags are
 /// included: a decal laid on a surface lies along it and is not faded, while Dead Money's
 /// lantern glow (three crossed discs through the glass, decal flags set) must fade where
 /// it comes out of a pane, or the pane shows a hard seam (nif.md §6 "Soft intersections
-/// of small shapes"). Not burning shapes either (emissive colour × multiplier over 1 in
-/// its brightest channel: neon tubes and glowing signs mounted on a building): Gomorrah's
-/// porch tube (`OverHangGlow`, × 15) is tilted 45° a few units off the fascia and faded
-/// almost to nothing, where the original burns it bright with a halo (owner's frames
-/// 2026-10-25, nif.md §6 "Soft intersections").
+/// of small shapes"). Not burning shapes either (`nif_spawn::burns`: emissive colour ×
+/// multiplier over 1 in its brightest channel: neon tubes and glowing signs mounted on a
+/// building): Gomorrah's porch tube (`OverHangGlow`, × 15) is tilted 45° a few units off
+/// the fascia and faded almost to nothing, where the original burns it bright with a halo
+/// (owner's frames 2026-10-25, nif.md §6 "Soft intersections"). A billboard glow card (a
+/// card under a billboard node, over white and up to twice white,
+/// `nif_spawn::billboard_glow_card`) is not burning and fades (#8385).
 pub fn soft_intersections(alpha_mode: AlphaMode, unlit: bool, refracts: bool, burning: bool) -> bool {
     unlit && !refracts && !burning && matches!(alpha_mode, AlphaMode::Add | AlphaMode::Blend | AlphaMode::Premultiplied)
 }
@@ -2895,6 +2989,129 @@ mod tests {
         assert_eq!(soft_distance(2_000.0), SOFT_DISTANCE);
         assert!((soft_distance(58.5) - 14.625).abs() < 1e-4);
         assert_eq!(soft_distance(1.0), 1.0);
+    }
+
+    #[test]
+    fn a_card_placed_at_a_fifth_fades_over_a_fifth() {
+        // A glow card 64 units across in its model, the model's own scale of it 1.
+        let soft = Vec4::new(soft_distance(64.0), 64.0, 1.0, 0.0);
+        assert_eq!(soft.x, 16.0);
+        // Placed at scale 1: the stored distance, exactly.
+        assert_eq!(placed_soft_distance(soft, Mat3::from_diagonal(Vec3::splat(1.0))), soft.x);
+        // Rounding on the way to the shader changes nothing.
+        assert_eq!(placed_soft_distance(soft, Mat3::from_diagonal(Vec3::splat(1.0 + SOFT_SCALE_SAME / 2.0))), soft.x);
+        // Placed at 0.2 the card is 12.8 units across and fades over a quarter of that.
+        assert!((placed_soft_distance(soft, Mat3::from_diagonal(Vec3::splat(0.2))) - 3.2).abs() < 1e-4);
+        // Placed at 2 it is 128 across.
+        assert!((placed_soft_distance(soft, Mat3::from_diagonal(Vec3::splat(2.0))) - 32.0).abs() < 1e-4);
+        // The same card scaled by its model (0.5) and placed at scale 1 keeps the stored
+        // distance; placed at 0.2 it is drawn at a fifth of its model's size.
+        let in_model = Vec4::new(soft_distance(64.0), 64.0, 0.5, 0.0);
+        assert_eq!(placed_soft_distance(in_model, Mat3::from_diagonal(Vec3::splat(0.5))), in_model.x);
+        assert!((placed_soft_distance(in_model, Mat3::from_diagonal(Vec3::splat(0.1))) - 3.2).abs() < 1e-4);
+        // The limits hold as drawn: a large sheet placed small is not held at the most,
+        // a tiny one placed large is not held at the least.
+        let sheet = Vec4::new(soft_distance(1_000.0), 1_000.0, 1.0, 0.0);
+        assert_eq!(sheet.x, SOFT_DISTANCE);
+        assert!((placed_soft_distance(sheet, Mat3::from_diagonal(Vec3::splat(0.5))) - 125.0).abs() < 1e-3);
+        assert_eq!(placed_soft_distance(sheet, Mat3::from_diagonal(Vec3::splat(2.0))), SOFT_DISTANCE);
+        let speck = Vec4::new(soft_distance(2.0), 2.0, 1.0, 0.0);
+        assert_eq!(placed_soft_distance(speck, Mat3::from_diagonal(Vec3::splat(0.5))), 1.0);
+        assert!((placed_soft_distance(speck, Mat3::from_diagonal(Vec3::splat(10.0))) - 5.0).abs() < 1e-4);
+        // Drawn at scale 0 (a node animated to nothing): the shader's clamp gives the
+        // least distance, 1 unit, and so does the mirror (not the most, as a side of 0
+        // would give through `soft_distance`).
+        assert_eq!(placed_soft_distance(soft, Mat3::from_diagonal(Vec3::splat(0.0))), 1.0);
+        assert_eq!(placed_soft_distance(sheet, Mat3::from_diagonal(Vec3::splat(0.0))), 1.0);
+    }
+
+    #[test]
+    fn a_stretched_card_keeps_its_model_size_distance() {
+        let soft = Vec4::new(soft_distance(64.0), 64.0, 1.0, 0.0);
+        // Stretched along one axis (a beam drawn to its length): the stored distance.
+        assert_eq!(placed_soft_distance(soft, Mat3::from_diagonal(Vec3::new(0.5, 40.0, 0.5))), soft.x);
+        assert_eq!(placed_soft_distance(soft, Mat3::from_diagonal(Vec3::new(0.2, 0.2, 0.3))), soft.x);
+        // Axes within SOFT_SCALE_UNIFORM of each other (rounding of a uniform scale) still
+        // count as uniform.
+        let nearly = Vec3::new(0.2, 0.2 * (1.0 - SOFT_SCALE_UNIFORM / 2.0), 0.2);
+        assert!((placed_soft_distance(soft, Mat3::from_diagonal(nearly)) - 3.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_sheared_card_keeps_its_model_size_distance() {
+        let soft = Vec4::new(soft_distance(64.0), 64.0, 1.0, 0.0);
+        // A card turned so that each of its axes leans equally on y, under a node stretched
+        // (1, 10, 1): the stretch times the turn, whose three columns are all sqrt(34) long.
+        let turn = Mat3::from_cols(
+            Vec3::new(1.0, -1.0, 0.0) / 2.0f32.sqrt(),
+            Vec3::new(1.0, 1.0, 1.0) / 3.0f32.sqrt(),
+            Vec3::new(1.0, 1.0, -2.0) / 6.0f32.sqrt(),
+        )
+        .transpose();
+        let sheared = Mat3::from_diagonal(Vec3::new(1.0, 10.0, 1.0)) * turn;
+        let axes = [sheared.x_axis.length(), sheared.y_axis.length(), sheared.z_axis.length()];
+        for a in axes {
+            assert!((a - 34.0f32.sqrt()).abs() < 1e-4, "{axes:?}");
+        }
+        // The axis test alone takes it for uniform; the volume (10, not 34^1.5) does not.
+        assert!((sheared.determinant().abs() - 10.0).abs() < 1e-3);
+        assert_eq!(placed_soft_distance(soft, sheared), soft.x);
+        // A mirrored uniform scale counts as uniform: placed at a fifth, a fifth.
+        let mirrored = Mat3::from_diagonal(Vec3::new(-0.2, 0.2, 0.2));
+        assert!(mirrored.determinant() < 0.0);
+        assert!((placed_soft_distance(soft, mirrored) - 3.2).abs() < 1e-4);
+        // And a turned uniform scale.
+        let turned = Mat3::from_quat(Quat::from_rotation_z(1.0)) * 0.2;
+        assert!((placed_soft_distance(soft, turned) - 3.2).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_soft_shape_without_its_size_or_model_scale_keeps_its_distance() {
+        // Every soft shape but a billboard glow card, particles and shapes built outside a
+        // model (actor parts, the viewer) store no side, or no model scale.
+        assert_eq!(placed_soft_distance(Vec4::new(30.0, 0.0, 0.0, 0.0), Mat3::from_diagonal(Vec3::splat(0.2))), 30.0);
+        assert_eq!(placed_soft_distance(Vec4::new(16.0, 64.0, 0.0, 0.0), Mat3::from_diagonal(Vec3::splat(0.2))), 16.0);
+        // A shape that faded before #8385, with its model scale stored but no side.
+        for scale in [0.2, 0.4, 3.0] {
+            assert_eq!(placed_soft_distance(Vec4::new(16.0, 0.0, 1.0, 0.0), Mat3::from_diagonal(Vec3::splat(scale))), 16.0);
+        }
+        // Not soft: stays 0.
+        assert_eq!(placed_soft_distance(Vec4::ZERO, Mat3::from_diagonal(Vec3::splat(0.2))), 0.0);
+    }
+
+    #[test]
+    fn largest_axis_scale_reads_a_placed_scale() {
+        use bevy::math::Affine3A;
+        let t = Affine3A::from_scale_rotation_translation(Vec3::splat(0.2), Quat::from_rotation_z(1.0), Vec3::new(10.0, 64.0, 0.0));
+        assert!((largest_axis_scale(&t) - 0.2).abs() < 1e-6);
+        assert_eq!(largest_axis_scale(&Affine3A::IDENTITY), 1.0);
+    }
+
+    #[test]
+    fn the_shader_places_the_soft_distance_by_the_same_numbers() {
+        let wesl = include_str!("nif_material.wesl");
+        for line in [
+            format!("const SOFT_DISTANCE: f32 = {SOFT_DISTANCE:?};"),
+            format!("const SOFT_SIZE_SHARE: f32 = {SOFT_SIZE_SHARE:?};"),
+            format!("const SOFT_SCALE_SAME: f32 = {SOFT_SCALE_SAME:?};"),
+            format!("const SOFT_SCALE_UNIFORM: f32 = {SOFT_SCALE_UNIFORM:?};"),
+        ] {
+            assert!(wesl.contains(&line), "nif_material.wesl lacks `{line}`");
+        }
+        // The formula, line by line (trimmed, so CRLF and LF checkouts read alike).
+        let lines: Vec<&str> = wesl.lines().map(str::trim).collect();
+        for line in [
+            "let axes = vec3(length(m[0].xyz), length(m[1].xyz), length(m[2].xyz));",
+            "let scale = max(axes.x, max(axes.y, axes.z));",
+            "let volume = abs(determinant(mat3x3(m[0].xyz, m[1].xyz, m[2].xyz)));",
+            "let uniform = min(axes.x, min(axes.y, axes.z)) >= scale * (1.0 - SOFT_SCALE_UNIFORM) && volume >= scale * scale * scale * (1.0 - 3.0 * SOFT_SCALE_UNIFORM);",
+            "let ratio = scale / max(soft.z, 1e-6);",
+            "let placed = clamp(soft.y * ratio * SOFT_SIZE_SHARE, 1.0, SOFT_DISTANCE);",
+            "return select(soft.x, placed, soft.x > 0.0 && soft.y > 0.0 && soft.z > 0.0 && uniform && abs(ratio - 1.0) > SOFT_SCALE_SAME);",
+            "@if(!PREPASS_PIPELINE && NVF_SOFT_FADE) let distance = placed_soft_distance(soft, ii);",
+        ] {
+            assert!(lines.contains(&line), "nif_material.wesl lacks the line `{line}`");
+        }
     }
 
     #[test]
