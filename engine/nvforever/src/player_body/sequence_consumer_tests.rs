@@ -186,7 +186,7 @@ fn authored_rig(world: &mut World, view: View, root_x: f32) -> OwnedRig {
         weapon_emitter: None,
         weapon_materials: None,
         weapon_parts: vec![],
-        idle_logged: false,
+        idle_logged: false, crouch_kept: false,
         sights_turned: None,
         muzzle: None,
         muzzle_entity: None,

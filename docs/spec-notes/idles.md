@@ -1200,6 +1200,35 @@ own clock when Inspect is interrupted during the blend.
 [hypothesis] Original-game Inspect cancellation timing and blending remain
 unprobed and may differ for these three interruptions.
 
+## A first-person idle while sneaking (#8917)
+
+- **The report** [observed: player report R-CSSYCXFY, 0.10.0, a TTW install with B42
+  Interact, Inject and Loot]: those mods' idles, played by script on the first-person
+  rig while the player sneaked, stood the view up "abruptly before crouching back down".
+  The log has no sneak press inside either idle.
+- **Why** [observed: the code, `player_body.rs` `pose_rig`]: once an idle covers the rig
+  (faded in in full, `IdleSlot::covers`) the rig's own clips are no longer played. The
+  sneaking clips are among them, and they are what puts `Bip01 NonAccum` 40 units down
+  (animation.md §9.5), so the view rose to standing height at the end of the idle's
+  blend-in and came down again as it faded out. The sneaking itself was never changed: no
+  idle writes the controls' sneak, which is what detection reads.
+- **The crouch is kept** [design; observer check 8917-idle-while-crouched]: while the
+  player sneaks in first person and an idle on the first-person rig that does not hold
+  the view shows (a script's, an activation's), the sneaking idle's `Bip01 NonAccum`
+  track alone is laid over it, its priority lifted over every other clip's, so even an
+  idle that keys the node stands it no higher (`crouch_under_idle`, `ClipKey::Crouch`). It
+  stays after the idle until the idle has faded out and the stance's own idle has faded
+  back in, and goes when the player stops sneaking. A scene that holds the view (movement
+  locked, the opening's wake-up) places the view itself and is left as it was.
+- **The reload in the log**: the third-person rig's `kNVSE replacement file(s)` lines at
+  the idle's start and end are a script's `RefreshAnimData` on the player
+  (`apply_anim_overrides`, forced). It clears the rigs' clip choices, but the clips come
+  back as the same copies (`Rig::clip_info_by_path`), so the layers playing go on; it did
+  not move the view [observed: the code]. The crouch's own clip is kept by its path the
+  same way, so a refresh during the idle does not start it again.
+- **Log**: `player First rig: sneaking under an idle: the crouch is kept`, and `… the
+  crouch is the stance's own again` after it.
+
 ## 17. Other players' item use on their stand-ins (co-op)
 
 The original has no other players, so what a stand-in shows when its player uses an item

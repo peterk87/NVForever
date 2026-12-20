@@ -299,7 +299,7 @@ impl<C> IdleSlot<C> {
     }
 
     /// Advance by `dt` seconds.
-    fn advance(&mut self, dt: f32) {
+    pub(crate) fn advance(&mut self, dt: f32) {
         if let Some(c) = self.cur.as_mut() {
             c.play.advance(dt);
         }
