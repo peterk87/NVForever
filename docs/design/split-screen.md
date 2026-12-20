@@ -17,6 +17,15 @@ needs the Co-op switch (Gameplay, Co-op), and a game that never turns it on is u
   window is borderless on its half and never takes the focus. It plays the character its
   player picks on the Load Game page of its black main menu: one of four premades (Ranger,
   Bruiser, Talker, Scout), a copy of player 1's current character, or a save of its own.
+- **When player 2's game cannot start** or stops with an error, split screen ends and
+  player 1's corner says so; the reason is in player 1's log. When the reason is a write
+  refused in NVForever's home (the session folder `split`, player 2's home and saves under
+  it, its console file), the corner names the home folder (the player's own folder shown
+  as `%USERPROFILE%`) and what may refuse it: Windows Security's Controlled folder access,
+  the folder's permissions or OneDrive [hypothesis, #9225: a player's report, "Access is
+  denied. (os error 5)" opening `split\p2-console.txt` while the same home was read]. It
+  stays 8 seconds [design]. Nothing is written elsewhere instead: player 1's own saves and
+  settings are in the same home, so the folder has to be allowed either way [design].
 
 ## Player 2's saves
 

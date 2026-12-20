@@ -1413,9 +1413,12 @@ fn p1_session(
                     match start_p2(&p1.dir, p2_half, game.as_ref()) {
                         Ok(child) => p1.p2_child = Some(child),
                         Err(e) => {
-                            warn!("split: player 2's game not started: {e}");
+                            warn!("split: player 2's game not started: {}", e.why);
                             if let Some(c) = corner.as_mut() {
-                                c.push(fnv_util::words::tr(P2_STOPPED).to_string().into());
+                                let home = p1.dir.parent().unwrap_or(&p1.dir);
+                                let text = p2_not_started_text(e.kind, &crate::crash::redact(&home.display().to_string()));
+                                // Long enough to read the folder and what to allow.
+                                c.push(nvf_play::script_events::Note { text, seconds: Some(P2_REFUSED_SECONDS), ..Default::default() });
                             }
                             split.ask = Some(false);
                             return;
@@ -1574,11 +1577,11 @@ struct PremadeData {
 /// ([`p2_join`]), in its own home on player 2's half. Its saves are the four premades
 /// ([`premade_saves`]), and it starts on its main menu, black, with the Load Game page up
 /// ([`p2_picker`]), so player 2 picks one there.
-fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) -> Result<std::process::Child, String> {
+fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) -> Result<std::process::Child, NotStarted> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let home = dir.join("p2-home");
-    std::fs::create_dir_all(home.join("saves")).map_err(|e| e.to_string())?;
-    let mine = fnv_install::EngineHome::user().ok_or("no home folder")?;
+    std::fs::create_dir_all(home.join("saves")).map_err(|e| NotStarted::io(&home.join("saves"), e))?;
+    let mine = fnv_install::EngineHome::user().ok_or_else(|| NotStarted::from("no home folder".to_string()))?;
     let theirs = fnv_install::EngineHome::new(&home);
     // Player 2 plays with player 1's settings (the game's folder among them) and load order.
     let _ = std::fs::copy(mine.config_file(), theirs.config_file());
@@ -1593,8 +1596,8 @@ fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) 
     let console_path = dir.join(P2_CONSOLE);
     // Appended to, so [`trim_console`] can cut it down while player 2's game writes it.
     let _ = std::fs::write(&console_path, b"");
-    let console = std::fs::OpenOptions::new().create(true).append(true).open(&console_path).map_err(|e| format!("{}: {e}", console_path.display()))?;
-    let console2 = console.try_clone().map_err(|e| e.to_string())?;
+    let console = std::fs::OpenOptions::new().create(true).append(true).open(&console_path).map_err(|e| NotStarted::io(&console_path, e))?;
+    let console2 = console.try_clone().map_err(|e| NotStarted::io(&console_path, e))?;
     info!("split: player 2's command line: {} {}", exe.display(), args.join(" "));
     let mut cmd = std::process::Command::new(exe);
     cmd.stdin(std::process::Stdio::null()).stdout(console).stderr(console2);
@@ -1614,7 +1617,7 @@ fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) 
         .env_remove(SECRET_ENV)
         .env_remove(test_pads::ENV)
         .spawn()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| NotStarted { kind: Some(e.kind()), why: e.to_string() })?;
     info!("split: player 2's game started (pid {}) to pick from {made}", child.id());
     write_file(&dir.join("p2.txt"), &format!("pid={}\n{}", child.id(), started_line(child.id())));
     Ok(child)
@@ -1647,6 +1650,62 @@ fn trim_console(path: &Path, max: u64, keep: u64) -> bool {
 /// What player 1 is told when player 2's game could not start or stopped (its corner
 /// messages; the reason is in the log).
 const P2_STOPPED: &str = "Player 2's game stopped. Split screen ended; the log says why.";
+
+/// What player 1 is told when player 2's game could not start because a file it needs in
+/// NVForever's home could not be written (#9225: a player's `p2-console.txt` open was
+/// refused, "Access is denied. (os error 5)", while the same home was read). `{folder}` is
+/// the home, with the player's own folder as `%USERPROFILE%` ([`crate::crash::redact`]).
+/// What may refuse it is a [hypothesis] from that report: Windows Security's Controlled
+/// Folder Access, the folder's permissions, or a OneDrive-kept Documents folder.
+const P2_WRITE_REFUSED: &str = "Player 2's game could not start: Windows refused writing to {folder}. Allow NVForever in Windows Security's Controlled folder access, or check the folder's permissions or OneDrive, then try again.";
+
+/// The seconds [`P2_WRITE_REFUSED`] and [`P2_STOPPED`] stay when player 2's game did not
+/// start [design: long enough to read a folder and what to allow].
+const P2_REFUSED_SECONDS: f32 = 8.0;
+
+/// Why player 2's game did not start ([`start_p2`]): what the log says, and the kind of
+/// the file error behind it when there was one, which chooses the corner message
+/// ([`p2_not_started_text`]).
+#[derive(Debug)]
+struct NotStarted {
+    why: String,
+    kind: Option<std::io::ErrorKind>,
+}
+
+impl NotStarted {
+    /// A file error on `path`.
+    fn io(path: &Path, e: std::io::Error) -> NotStarted {
+        NotStarted { kind: Some(e.kind()), why: format!("{}: {e}", path.display()) }
+    }
+}
+
+impl From<String> for NotStarted {
+    fn from(why: String) -> NotStarted {
+        NotStarted { why, kind: None }
+    }
+}
+
+/// A save that could not be written keeps its file error's kind.
+impl From<fnv_save::SaveError> for NotStarted {
+    fn from(e: fnv_save::SaveError) -> NotStarted {
+        let kind = match &e {
+            fnv_save::SaveError::Io(_, io) => Some(io.kind()),
+            _ => None,
+        };
+        NotStarted { why: e.to_string(), kind }
+    }
+}
+
+/// Player 1's corner message when player 2's game did not start: a refused write
+/// (`PermissionDenied`, and `ReadOnlyFilesystem`) says which folder and what to allow
+/// ([`P2_WRITE_REFUSED`]); anything else is [`P2_STOPPED`], its reason in the log.
+fn p2_not_started_text(kind: Option<std::io::ErrorKind>, folder: &str) -> String {
+    use std::io::ErrorKind;
+    match kind {
+        Some(ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem) => fnv_util::words::tr(P2_WRITE_REFUSED).replace("{folder}", folder),
+        _ => fnv_util::words::tr(P2_STOPPED).to_string(),
+    }
+}
 
 /// Player 2's command line, from this game's as acted on (`line`: main.rs `command_line`,
 /// with the mode a start without one gets, `--play --menu`): without this game's load,
@@ -1765,13 +1824,13 @@ struct Generated {
 /// Writes `saves` into `dir` (each over its own last session's file) and nothing else:
 /// player 2's own saves in `dir` stay where they are. Errors if a stem is not a name a
 /// save may be written under, or does not carry [`GENERATED_PREFIX`].
-fn write_generated(dir: &Path, saves: &[Generated]) -> Result<(), String> {
+fn write_generated(dir: &Path, saves: &[Generated]) -> Result<(), NotStarted> {
     for g in saves {
         if !g.stem.starts_with(GENERATED_PREFIX) {
-            return Err(format!("{}: not a reserved name", g.stem));
+            return Err(format!("{}: not a reserved name", g.stem).into());
         }
-        let to = fnv_save::path_of(dir, &g.stem).map_err(|e| e.to_string())?;
-        fnv_save::write(&to, &g.header, &g.shot, &g.body, false).map_err(|e| e.to_string())?;
+        let to = fnv_save::path_of(dir, &g.stem)?;
+        fnv_save::write(&to, &g.header, &g.shot, &g.body, false)?;
     }
     Ok(())
 }
@@ -1786,10 +1845,10 @@ fn write_generated(dir: &Path, saves: &[Generated]) -> Result<(), String> {
 /// Player 2's own saves in that folder (those its game made, including any made from these)
 /// are not touched: they show on the Load Game page beside the generated ones. Returns what
 /// was made, for the log.
-fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) -> Result<String, String> {
+fn premade_saves(host_saves: &Path, p2_home: &Path, game: Option<&PremadeData>) -> Result<String, NotStarted> {
     use fnv_game::split_premade::{premade_snapshot, resolve, PREMADES};
     let saves = p2_home.join("saves");
-    let Some(game) = game else { return Err("the game's data is not loaded yet".into()) };
+    let Some(game) = game else { return Err("the game's data is not loaded yet".to_string().into()) };
     // The base of them all: this game's newest save, read once.
     let b = read_base(host_saves, &game.plugins)?;
     let mut made = Vec::new();
@@ -2586,6 +2645,27 @@ pub(crate) mod test_pads {
 
 #[cfg(test)]
 mod tests {
+    /// Player 2's game not started for a refused write (#9225): the corner message names
+    /// the folder and what to allow; for any other reason it is the plain one, the reason
+    /// in the log.
+    #[test]
+    fn a_refused_write_names_the_folder_and_what_to_allow() {
+        use std::io::ErrorKind;
+        let folder = r"%USERPROFILE%\Documents\My Games\NVForever";
+        for kind in [ErrorKind::PermissionDenied, ErrorKind::ReadOnlyFilesystem] {
+            let text = p2_not_started_text(Some(kind), folder);
+            assert!(text.contains(folder) && text.contains("Controlled folder access") && !text.contains("{folder}"), "{kind:?}: {text}");
+        }
+        for kind in [None, Some(ErrorKind::NotFound), Some(ErrorKind::Other), Some(ErrorKind::StorageFull)] {
+            assert_eq!(p2_not_started_text(kind, folder), P2_STOPPED, "{kind:?}");
+        }
+        // The kind is kept from a file error, and from a save's.
+        let denied = || std::io::Error::from(ErrorKind::PermissionDenied);
+        assert_eq!(NotStarted::io(Path::new("p2-console.txt"), denied()).kind, Some(ErrorKind::PermissionDenied));
+        assert_eq!(NotStarted::from(fnv_save::SaveError::Io("a.fos".into(), denied())).kind, Some(ErrorKind::PermissionDenied));
+        assert_eq!(NotStarted::from("no save yet".to_string()).kind, None);
+    }
+
     /// A single player's frames never run the backdrop's system; split screen's do, and
     /// the frame after it ends runs it once more (the backdrop comes down), then never.
     #[test]

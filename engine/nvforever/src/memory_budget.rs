@@ -56,7 +56,8 @@
 //! 1,520 MB at ten minutes. So on a card with less than [`LARGE_BLOCKS_VRAM_MB`] of budget
 //! the small blocks are asked for ([`hints_for`]). The hint is given when the device is
 //! made, before any budget can be read, so the budget is the one **the run before** read,
-//! kept in `<home>\cache\gpu-budget.txt` (a number of MB); a first run, which has none,
+//! kept in the cache's `gpu-budget.txt` (a number of MB; the local data folder's
+//! `NVForever\cache` on Windows with the default home, else `<home>\cache`); a first run, which has none,
 //! takes the small blocks [design: a card that turns out large gets the large blocks from
 //! its second run]. `NVF_GPU_BLOCKS=large` or `small` says which instead, and
 //! `NVF_PLAY_TEST_VRAM_MB` counts as the remembered budget.
@@ -419,10 +420,12 @@ pub fn hints_for(vram_mb: Option<u64>, said: Option<&str>) -> Blocks {
     }
 }
 
-/// Where the GPU budget is kept from run to run, in NVForever's home.
+/// Where the GPU budget is kept from run to run: in NVForever's cache, which on Windows
+/// with the default home is the local data folder, not Documents (`EngineHome::user`), as
+/// the rest of the cache is (#9225: a Documents folder Windows refused writes to kept it
+/// from being written).
 fn remembered_file() -> Option<std::path::PathBuf> {
-    let root = fnv_install::EngineHome::default_root()?;
-    Some(fnv_install::EngineHome::new(root).cache().join("gpu-budget.txt"))
+    Some(fnv_install::EngineHome::user()?.cache().join("gpu-budget.txt"))
 }
 
 /// A remembered budget's text: a number of MB over 0.
