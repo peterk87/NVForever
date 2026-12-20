@@ -639,7 +639,7 @@ mod tests {
             let plain = materials.get(&worn(&app, body)).unwrap();
             assert!(!plain.extension.refract);
             assert_eq!(plain.base.emissive.red, if stop_while_cloaked { 1.0 } else { 2.0 });
-            assert_eq!(plain.base.uv_transform.translation.x, if stop_while_cloaked { 0.0 } else { 0.25 });
+            assert_eq!(plain.base.uv_transform.translation.x, if stop_while_cloaked { 0.0 } else { -0.25 });
             assert_eq!(materials.get(&original).unwrap().base.emissive.red, 0.0);
             assert_eq!(materials.get(&original).unwrap().base.uv_transform.translation.x, 0.0);
             app.update();
@@ -696,7 +696,7 @@ mod tests {
                 let materials = app.world().resource::<Assets<NifMaterial>>();
                 for handle in [&source, &copy] {
                     let m = materials.get(handle).unwrap();
-                    assert_eq!(m.base.uv_transform.translation.x, time * 0.75);
+                    assert_eq!(m.base.uv_transform.translation.x, -(time * 0.75));
                     assert_eq!(m.base.base_color.alpha(), 1.0 - time * 0.75);
                 }
                 assert!(!materials.get(&source).unwrap().extension.refract);
@@ -718,14 +718,14 @@ mod tests {
             assert_eq!(app.world().get::<RigMaterials>(rig).unwrap().slots[0].handle, source);
             let materials = app.world().resource::<Assets<NifMaterial>>();
             assert_eq!(materials.get(&worn(&app, body)).unwrap().base.uv_transform.translation.x, 0.0);
-            assert_eq!(materials.get(&source).unwrap().base.uv_transform.translation.x, 0.875 * 0.75);
+            assert_eq!(materials.get(&source).unwrap().base.uv_transform.translation.x, -(0.875 * 0.75));
             assert!(!materials.get(&source).unwrap().extension.refract);
             assert!(!materials.contains(copy.id()));
             // [design, #2557] A producer restoring the rig's source gets its latest
             // animation, without rig publication taking over that producer's material.
             app.world_mut().entity_mut(body).insert(MeshMaterial3d(source.clone()));
             app.update();
-            assert_eq!(app.world().resource::<Assets<NifMaterial>>().get(&worn(&app, body)).unwrap().base.uv_transform.translation.x, 0.875 * 0.75);
+            assert_eq!(app.world().resource::<Assets<NifMaterial>>().get(&worn(&app, body)).unwrap().base.uv_transform.translation.x, -(0.875 * 0.75));
             app.world_mut().resource_mut::<Targets>().0[0].chameleon = 0.0;
             for time in [0.875, 1.0] {
                 app.world_mut().get_mut::<Playing>(rig).unwrap().time = time;
@@ -734,7 +734,7 @@ mod tests {
                 let materials = app.world().resource::<Assets<NifMaterial>>();
                 let m = materials.get(&source).unwrap();
                 assert!(!m.extension.refract);
-                assert_eq!(m.base.uv_transform.translation.x, time * 0.75);
+                assert_eq!(m.base.uv_transform.translation.x, -(time * 0.75));
                 assert_eq!(m.base.base_color.alpha(), 1.0 - time * 0.75);
                 for handle in [&original, &replacement] {
                     let shared = materials.get(handle).unwrap();

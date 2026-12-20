@@ -219,6 +219,24 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
 - **Winding**: triangles (and unrolled strips, alternate triangles reversed) are
   counter-clockwise seen from the side their vertex normals point to: 44,932 of 44,960
   triangles in 40 random meshes [observed].
+- **Texture scroll direction** (`TT_TRANSLATE_U/V` of an `NiTextureTransformController`,
+  #9072) [hypothesis]. nif.xml names the parts of the texture transform and the order
+  of the Max method (`Center * Scale * Rotation * Translate * Back`, transform method 1)
+  but not whether the transform moves the picture or the lookup, nor in which frame
+  [documented: nif.xml TransformMethod, TransformMember]. NVForever's rule: the offset
+  moves the picture by its value in 3ds Max's UV frame, whose V runs up while the
+  file's V runs down (UVs are drawn as stored, "Up axis" below). In the file's UVs the
+  lookup is `(u − offset_u, v + offset_v)`: a U key that falls carries the picture
+  toward lower U, a V key that rises carries it toward lower V. Evidence, both from
+  how scrolls look: the Old World Blues waterfall `nvdlc03\effects\nvdlc03waterfall.nif`
+  (Idle: `FXWaterFallMesh01:0` U 0 → −11 and `FXWaterFallMesh02:1` U 0 → −5 over
+  6.67 s, transform method 1, stored transform identity) was drawn running up toward its
+  source with the lookup `u + offset` [observed: player report R-7NDXUS6G, 0.10.0]; the
+  ground smoke (V 0 → 1, foot at V 0.84–1.0, "Controllers outside sequences" below)
+  rises with `v + offset`. A single sign for both axes fits one of the two, not both.
+  Scale and rotation keep their earlier sense (`material_anim.rs` module notes). Built:
+  `nvf_assets::material_anim::Look::uv_transform`. Open: observer check
+  9072-texture-scroll-direction.
 - **Up axis**: Z is up [observed: rendered with Z mapped to up, bottles, weapons, creatures
   and bodies stand upright and label text reads correctly, so UVs need no flip].
 - **Texture paths** in meshes [observed, `fnvtool nif textures`, 137,908 references in
@@ -1207,8 +1225,8 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   the base texture or drives a `NiMaterialProperty`'s alpha becomes a material track
   with its own cycle (`model::free_material_tracks`, `anim_play::OwnCycle`); a model
   with no Idle sequence gets a clip of its own for them, which loops over the longest
-  cycle while each track keeps its own time. The texture moves by `uv + value`, as for
-  the sequences' offset tracks (activators.md §2); with the ground smoke's UVs (V about
+  cycle while each track keeps its own time. The texture moves as for the sequences'
+  offset tracks ("Texture scroll direction" below); with the ground smoke's UVs (V about
   0.84–1.0 at the foot) the pattern rises. Effect models (explosions, impacts,
   muzzle flashes) play all of these, active or not: explosion-effects.md §2. Placed
   objects play moving transform controllers (effects-animation-audit.md §3) and

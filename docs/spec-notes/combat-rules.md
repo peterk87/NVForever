@@ -1829,7 +1829,7 @@ animation.md §9.9.
   §2; the green laser's and pulse gun's alpha fades are shaped as the beam's own short
   life), each material controller on its own cycle (`OwnCycle`), so the beams' looping
   scrolls keep scrolling while the beam shows; a texture offset moves the texture by its
-  value (`uv + offset`, as for placed models, activators.md §2). The game stretches the
+  value, as for placed models (nif.md §6 "Texture scroll direction", #9072). The game stretches the
   beam's model as we do, so the texture and its scroll along the beam stretch with it (a
   500-unit beam shows the same 1.9 repeats as a 2048-unit one, and scrolls 0.24 times as
   fast in units per second); whether the game rescales the UVs to keep the texture's

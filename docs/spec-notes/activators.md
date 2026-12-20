@@ -100,8 +100,9 @@ groups FalloutNV.esm's scripts play on which objects.
 - **Material tracks are played** [design, from §2]: a clip's SELF_ILLUM, emittance
   multiplier and base-texture TT_TRANSLATE_U/V tracks pose the shape's material: drawn
   emissive = colour × multiplier (× glow map), a track replacing the member it drives
-  [hypothesis, as nif.md §6]; a texture offset moves the texture by its value (`uv +
-  offset`) [hypothesis: the direction is not documented]. Each reference whose clip
+  [hypothesis, as nif.md §6]; a texture offset moves the texture by its value, U and V
+  as nif.md §6 "Texture scroll direction" says (#9072) [hypothesis: the direction is not
+  documented]. Each reference whose clip
   drives a material gets its own copy of it. A clip that drives only materials now
   counts as animating its model, so models with such an **Idle** (or SpecialIdle when
   there is no Idle) play it from load like transform idles (nif.md §6), whatever their
