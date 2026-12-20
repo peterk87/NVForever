@@ -1652,6 +1652,38 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     the third face). The lookup direction is the game-space reflection (x, y, z) taken as
     (x, z, y) [hypothesis: unverified against the original; on a blurry 32-texel cube it
     only places the streaks].
+  - The normal of a window's reflection (#8729). Vault 22's Oxygen Recycling (`Vault22b`)
+    has a window onto the plant room: reference 0x000EB4CF, base `VRmWallWindowR01` at
+    (1440, 960, 8048) turned a quarter, so its pane lies at x 1312, y 877 to 1043, facing
+    east [observed: `fnvtool world refs`]. Its model
+    `dungeons\vaultruined\room\vrmwallwindowr01.nif` has the pane as the shape `window`:
+    20 vertices, a 165 × 76 sheet, every normal +Y, vertex alpha 0.3; NiAlphaProperty
+    0x10ED (blend, no test); NiMaterialProperty glossiness 80, black specular and emissive;
+    BSShaderPPLightingProperty flags 0x82200080 (Environment_Mapping, Window_Environment_Mapping,
+    Remappable_Textures, ZBuffer_Test), `environment_map_scale` 1.0; textures 0
+    `textures\dungeons\vaultruined\VGlassR01.dds`, 1 `VGlassR01_n.dds`, 4
+    `textures\effects\ShinyDull_e.dds`, no slot-5 mask [observed: `fnvtool nif decode`].
+    Both 2D textures are 512 × 256 DXT5 with 10 mip levels. The diffuse is brown grime
+    (mean RGB ≈ (78, 70, 47), alpha mean 81 of 255). Unlike McCarran's flat `VGlass01_n.dds`,
+    the normal map is bumpy: the normal's tilt from the surface's is over 7.7 degrees on half
+    the texels, over 18.2 on a tenth and over 31.6 on a hundredth [observed: the textures].
+    Read at the normal-mapped normal (#2669's lookup), the full-strength, unscaled reflection
+    of the 32-texel cube swung with each bump, and the pane drew as pale, hard-edged
+    blotches over the plant room. They were strongest where the pane is seen at a slant
+    [observed: player report R-VTCKUKA4 (AMD, RADV on Linux), and the same picture on an
+    NVIDIA card in NVForever's frame at the reporter's spot, smoke `glass-vault22-oxygen`].
+    With the reflection off (`NVF_PLAY_DEBUG_ENV_STRENGTH=0`) the pane was clean. Scaled
+    by the scene light (`NVF_PLAY_DEBUG_ENV_LIGHT_WINDOW=scene`) the blotches only dimmed.
+    Read at the interpolated normal (`NVF_PLAY_DEBUG_ENV_NORMAL_WINDOW=vertex`), the pane
+    showed a smooth sheen over its grime [observed: the same frames]. So window shapes now
+    read the cube at the interpolated normal by default, as the other shapes have since
+    #4392 [hypothesis: #4392 saw the original's camper body reflect in broad areas that do
+    not follow its normal map's dents; no window was captured; observer check
+    `docs/handoff/observer-checks/8729-grimy-glass-reflection.md`]. Flat-mapped panes such
+    as McCarran's look the same either way. The screen-space reflections and the
+    reflections on authored materials were not involved. Those settings act only on
+    authored (pack) materials (`settings_layout::NEEDS`), and the install the frames were
+    taken with has no material pack (`textures\pbr\`) [observed].
   - Shapes with Environment_Mapping alone (metal, most bottles: 1,663 PP files carry bit
     7 in all) were left as they were by #2462 [design: its scope]; since #2841 they reflect
     too (next bullet), and the distance fade described there applies to window shapes as
@@ -1789,7 +1821,9 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
     normal, and the cube is looked up by the game-space direction (x, y, z) as it is, not as
     (x, z, y) [hypothesis: the pair comes closest of the variants tried, judged by eye, at one
     model; the strength was not compared, as the sun and sky differ there].
-  - Window shapes keep the lookup of #2669 [design: not captured again].
+  - Window shapes keep the cube orientation of #2669 [design: not captured again]; since
+    #8729 they too read it at the interpolated normal ("The normal of a window's
+    reflection" under "Window glass and environment maps").
 
   What the renderers draw (nvf_assets `env_map.rs`, `nif_spawn::shape_env`): a lit shape
   with Environment_Mapping, a slot-4 file that loads as a cube map and a scale above 0
