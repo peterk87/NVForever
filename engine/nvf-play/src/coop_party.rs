@@ -444,7 +444,10 @@ fn talks(
 }
 
 fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &mut Held) {
-    g.party.on = party;
+    if g.party.on != party {
+        info!("party mode: {} for this host: another player's hit or kill is the player's in a world actor's OnHit and OnDeath blocks", if party { "on" } else { "off" });
+        g.party.on = party;
+    }
     g.party.spots = tables.spots.iter().map(|(&id, &(space, feet))| (id, (FormId(space), feet))).collect();
     // A guest that left takes its talk with it; turning party mode off clears all open host boxes.
     g.party.talks.retain(|id, _| tables.names.contains_key(id));
@@ -804,6 +807,7 @@ mod tests {
         // 1. Missing item snapshot for seq 1: host answers Busy (retryable), not NotAvailable.
         tables.actions_in.push((1, 0, game::PARTY, Msg::Pick { seq: 1, index: 0, info: 42 }.encode()));
         host_talks(&mut g, &mut tables, true, &mut held);
+        assert!(g.party.on);
         assert_eq!(tables.actions_out.len(), 1);
         let (table, kind, blob) = tables.actions_out.remove(0);
         assert_eq!((table, kind), (1, game::PARTY));
@@ -824,6 +828,9 @@ mod tests {
         assert_eq!(tables.actions_out.len(), 1);
         let (_, _, blob) = tables.actions_out.remove(0);
         assert_eq!(Msg::decode(&blob), Some(Msg::Reply { seq: 3, reply: Reply::refused(Refusal::Busy) }));
+
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert!(!g.party.on);
     }
 
     #[test]

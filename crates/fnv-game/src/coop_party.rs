@@ -276,7 +276,8 @@ pub struct PartyState {
     pub remote: bool,
     /// The host: party mode is on (its own lobby row). Set by the engine
     /// (`nvf_play::coop_party`); an NPC's own greet of the host then waits for every player
-    /// ([`Game::story_gate_npc`]).
+    /// ([`Game::story_gate_npc`]), and another player's hit or kill is the player's in a
+    /// world actor's own `OnHit player` and `OnDeath player` blocks ([`Game::party_hit_counts`]).
     pub on: bool,
     /// The host: a guest's items stand for the player's while this is set.
     pub acting: Option<u8>,

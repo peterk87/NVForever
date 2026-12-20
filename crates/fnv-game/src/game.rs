@@ -7655,7 +7655,8 @@ impl<'a> Game<'a> {
         let trigger_event = matches!(event, crate::game::event::ON_TRIGGER_ENTER | crate::game::event::ON_TRIGGER);
         let perk_trigger = trigger_event && self.coop_perk_trigger(r);
         let mut acting = None;
-        if self.coop_encounter(r) || perk_trigger {
+        // In Party mode a guest's hit or kill counts as the player's on any world actor.
+        if self.coop_encounter(r) || perk_trigger || self.party_hit_counts(event) {
             if let Some(Value::Ref(a)) = subject {
                 if self.is_coop_actor(FormId(a)) {
                     if perk_trigger {
