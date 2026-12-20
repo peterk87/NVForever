@@ -12,10 +12,16 @@ the crosshair. The game does not stop for it.
 
 | Key (the player's binding) | What it does |
 |---|---|
-| Activate (E) | takes the selected stack (a pocket: steals it, rolling its chance) |
+| Activate (E) | takes the selected stack (a pocket: steals it, rolling its chance); on an empty list, opens the full menu as Wait does (#9163) |
 | Ready Item (R) | takes everything; not from a pocket, where each item is its own roll |
 | Wait (T) | opens the full container or pickpocket menu, as Activate would without Quick Loot |
 | mouse wheel | moves the selection (up moves it up) |
+
+Activate on an empty list opens the full container or pickpocket menu, as it does without
+Quick Loot [design, #9163]: an empty, owned dresser in TTW's Andale took no key at all
+before, and to a player it looked like one that could not be opened (player report
+R-8W95B72J). The menu shows it holds nothing and lets the player put items in. Ready Item on
+an empty list still does nothing.
 
 While the list shows, those keys do nothing else: no reload or holster, no Wait menu, no
 camera zoom, scope zoom or hotkey step, no grab (`quick_loot::holds_input`, read by

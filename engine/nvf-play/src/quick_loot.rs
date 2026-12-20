@@ -13,7 +13,8 @@
 //!   E while sneaking, which picks it past an OnActivate block (#6530).
 //! - **Keys** (the player's bindings): Activate (E) takes the selected stack, Ready Item (R)
 //!   takes everything (not from a pocket: each item is its own roll), Wait (T) opens the
-//!   full container or pickpocket menu as Activate would without Quick Loot, and the mouse
+//!   full container or pickpocket menu as Activate would without Quick Loot (so does
+//!   Activate on an empty list [design, #9163]: [`press`]), and the mouse
 //!   wheel moves the selection [design, #2933: fifth look, R and T swapped]. With a
 //!   controller, Hotkey 1 and Hotkey 3 (the D-pad's up and down) move it [design, #5904:
 //!   the wheel has no button there]. While the list shows, those keys do nothing else:
@@ -828,6 +829,30 @@ pub(crate) fn mod_quick_loot_active(ui: &fnv_ui::Ui, rest_blocked: bool) -> bool
     rest_blocked && ui.get_float("HUDMainMenu/JLM/_JLMExists").is_some_and(|v| v > 0.0)
 }
 
+/// What a key pressed while the list shows does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Press {
+    /// A take through the list (`Command::Stack` or `Command::TakeAll`).
+    Take(Command),
+    /// The full container or pickpocket menu, activated as Activate would ([`FULL`]).
+    Full,
+}
+
+/// What the keys pressed this frame do with the list on a `kind` holding nothing (`empty`)
+/// or something. Activate takes the selected stack; on an empty list it opens the full
+/// menu instead, as Activate does without Quick Loot, so an empty dresser does not look
+/// like one that cannot be opened [design, #9163]. Ready Item takes everything (not from
+/// a pocket, and nothing on an empty list); Wait opens the full menu [design, #2933].
+fn press(activate: bool, ready_item: bool, rest: bool, kind: Kind, empty: bool) -> Option<Press> {
+    if activate {
+        Some(if empty { Press::Full } else { Press::Take(Command::Stack) })
+    } else if ready_item && kind != Kind::Pocket {
+        (!empty).then_some(Press::Take(Command::TakeAll))
+    } else {
+        rest.then_some(Press::Full)
+    }
+}
+
 /// Follows the target, reads the keys: in `PlaySet::Activation`, after the target is found
 /// and before `crate::activate::activate` reads Activate.
 #[allow(clippy::too_many_arguments)]
@@ -913,21 +938,23 @@ pub(crate) fn follow(
         s.model.apply(&mut sim.world, Command::Scroll(steps));
         info!("quick loot: the controller moves the selection {} to row {}", if steps < 0 { "up" } else { "down" }, s.selected() + 1);
     }
-    let cmd = if input.just_pressed(Control::Activate) {
-        Some(Command::Stack)
-    } else if input.just_pressed(Control::ReadyItem) && s.kind != Kind::Pocket {
-        Some(Command::TakeAll)
-    } else {
-        if input.just_pressed(Control::Rest) {
-            info!("quick loot: the full menu on 0x{:08X} \"{}\"", s.target, s.title);
+    let pressed = press(
+        input.just_pressed(Control::Activate),
+        input.just_pressed(Control::ReadyItem),
+        input.just_pressed(Control::Rest),
+        s.kind,
+        s.rows().is_empty(),
+    );
+    let cmd = match pressed {
+        None => return,
+        Some(Press::Full) => {
+            let why = if input.just_pressed(Control::Activate) { " (Activate on an empty list)" } else { "" };
+            info!("quick loot: the full menu on 0x{:08X} \"{}\"{why}", s.target, s.title);
             FULL.store(true, Ordering::Relaxed);
+            return;
         }
-        None
+        Some(Press::Take(cmd)) => cmd,
     };
-    let Some(cmd) = cmd else { return };
-    if s.rows().is_empty() {
-        return;
-    }
     s.model.focus = Side::Container;
     let a = s.model.apply(&mut sim.world, cmd);
     if !a.taken.is_empty() || !a.picked.is_empty() {
@@ -1264,6 +1291,29 @@ mod tests {
         let access = access.to_filtered_access_set();
         let combined = access.combined_access();
         assert!(!combined.has_write(corner) && !combined.has_read(corner), "Quick Loot's take path touches the corner messages");
+    }
+
+    /// #9163: Activate on an empty list opens the full menu (as without Quick Loot);
+    /// on a list with rows it takes the selected stack as before.
+    #[test]
+    fn activate_on_an_empty_list_opens_the_full_menu() {
+        for kind in [Kind::Container, Kind::Body, Kind::Pocket] {
+            assert_eq!(press(true, false, false, kind, true), Some(Press::Full), "{kind:?}");
+            assert_eq!(press(true, false, false, kind, false), Some(Press::Take(Command::Stack)), "{kind:?}");
+            // Activate wins over the other keys pressed in the same frame.
+            assert_eq!(press(true, true, true, kind, false), Some(Press::Take(Command::Stack)), "{kind:?}");
+            assert_eq!(press(true, true, true, kind, true), Some(Press::Full), "{kind:?}");
+            // Wait opens the full menu, empty or not.
+            assert_eq!(press(false, false, true, kind, true), Some(Press::Full), "{kind:?}");
+            assert_eq!(press(false, false, true, kind, false), Some(Press::Full), "{kind:?}");
+            assert_eq!(press(false, false, false, kind, true), None, "{kind:?}");
+        }
+        // Ready Item takes everything, but nothing from an empty list and never from a pocket.
+        assert_eq!(press(false, true, false, Kind::Container, false), Some(Press::Take(Command::TakeAll)));
+        assert_eq!(press(false, true, false, Kind::Body, false), Some(Press::Take(Command::TakeAll)));
+        assert_eq!(press(false, true, false, Kind::Container, true), None);
+        assert_eq!(press(false, true, false, Kind::Pocket, false), None);
+        assert_eq!(press(false, true, true, Kind::Pocket, false), Some(Press::Full));
     }
 
     #[test]
