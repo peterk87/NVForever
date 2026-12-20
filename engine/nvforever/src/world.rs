@@ -4102,9 +4102,14 @@ pub fn draw_waiting_actors(
     }
 }
 
-/// Water surface of a cell: cells flagged "has water" get a plane at XCLW, or at the
-/// worldspace's default water height when XCLW is absent or the 3.4e38 sentinel
+/// Water surface of a cell: exterior cells flagged "has water" get a plane at XCLW, or at
+/// the worldspace's default water height when XCLW is absent or the 3.4e38 sentinel
 /// [hypothesis, world.md §1]; the water type is CELL XCWT, else the worldspace's NAM2.
+/// An interior's XCLW draws nothing: its water is the placed water references
+/// [hypothesis, #8305, world.md §8 "Interior XCLW is not water": the original swims only
+/// in placed water indoors (physics.md §6.6), and Point Lookout's Bog Entrance, whose
+/// placed swamp water lies at its XCLW, showed the plane as a dark sheet over the cave
+/// path where the floor dips below it].
 fn spawn_water(
     commands: &mut Commands,
     cell_e: Entity,
@@ -4115,6 +4120,12 @@ fn spawn_water(
     stats: &mut StreamStats,
 ) {
     if !c.has_water() {
+        return;
+    }
+    if c.is_interior() {
+        if c.water_surface(None).is_some() {
+            info!("water: interior {:08X}: its XCLW plane is not drawn (the placed water is its water)", c.form_id);
+        }
         return;
     }
     // A worldspace missing from the index (not expected): the cell's own XCLW and XCWT.

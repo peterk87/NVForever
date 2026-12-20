@@ -2451,7 +2451,8 @@ swimmer meets the shore and how fast it walks up a 27° bank out of water.
   (water at an interior's XCLW) is **reverted**: interiors have no water in `fnv-phys`
   until placed water is modelled (its extent from the model, its height from the
   reference: [hypothesis], one interior). Exterior cell water is unaffected (four places
-  agree). The renderer still draws interior water planes at XCLW (Layer 3, unchanged).
+  agree). The renderer drew interior water planes at XCLW until #8305 (2026-12-20); it
+  no longer does (world.md §8 "Interior XCLW is not water").
 
 **Should `phys walk` apply the stroke cycle by default?** (decision 2026-10-08) No: a
 segment swims at its `swim_velocity` unless it names a `stroke`. The game's speed follows a

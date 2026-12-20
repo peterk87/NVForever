@@ -2473,8 +2473,14 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   lighting is unchanged: ambient (46, 36, 27) from their template StatesmanHotelTemplate
   (LNAM bit 0), the 13th floor's fog (74, 57, 43) 512..6,000 power 1 and clip 8,000, the
   suite's fog (32, 47, 81) 64..6,500 (template) power 0.8 and clip 2,048 [observed: `esm
-  decode`]. Still drawn: the renderer's interior water plane at XCLW (above the ceiling
-  in these cells). Against the original [observed: capture `tops_suite_door`,
+  decode`]. The renderer's interior water plane at XCLW is no longer drawn either
+  (#8305, 2026-12-20) [hypothesis: the original's drawing not checked; it swims only in
+  placed water]: Point Lookout's Bog Entrance (`DLC04BogEntrance`, XCLW 6,414, its placed
+  swamp water `DLC04SeaCaveWater` at the same height) showed the plane as a dark sheet
+  over the cave path where the floor dips below it. Of 1,017 interiors with an XCLW in
+  the TTW load order, 32 hold it within the height of their references and 27 of those
+  have placed water; the other five are `OVWestSewers03`/`03c`, `NVDLC03SLBloatFlyCave`
+  and TTW's two train stations [observed: `world refs --interiors`]. Against the original [observed: capture `tops_suite_door`,
   2026-11-06 21:55, save nvfairport, hour 21, from (1990, 1216, 8040) heading 90; frame
   private]: the original lights the suite evenly to its far wall (bar, pillars, the
   wall's bands of light, posters, sofa and rug); ours from the same spot showed the rug
