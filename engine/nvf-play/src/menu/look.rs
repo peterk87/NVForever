@@ -255,6 +255,13 @@ pub fn half_figure(m: &MenuModel, side: Side) -> Option<String> {
         (Mode::Container(_), Side::Player, _) => {
             m.encumbrance.as_ref().ok().map(|e| format!("{}  {:.0}/{:.0}", weight_word(), e.weight, e.capacity))
         }
+        // A teammate's load against its Carry Weight, worded as the player's (#7358): its
+        // inventory's total with its own perks (`model::listing`), the figure the companion
+        // wheel's Inventory slice shows [design; what the original shows there: observer
+        // check 7358-teammate-container-weight]. Other containers show none.
+        (Mode::Container(_), Side::Container, _) => {
+            m.teammate_capacity.map(|cap| format!("{}  {:.0}/{cap:.0}", weight_word(), m.list(Side::Container).weight))
+        }
         _ => None,
     }
 }
@@ -1491,6 +1498,21 @@ mod tests {
             assert_eq!(pick_hint(mode, Side::Player, Labels::Keys), None);
         }
         assert_eq!(pick_hint(Mode::Inventory, Side::Player, Labels::Xbox), None);
+    }
+
+    /// #7358: a teammate's half shows its load against its Carry Weight, worded as the
+    /// player's figure; any other container's half shows none.
+    #[test]
+    fn a_teammates_half_shows_its_load_and_capacity() {
+        use fnv_sim::FormId;
+        let mut m = MenuModel::test_empty(Mode::Container(FormId(0x1732D1)));
+        m.lists[Side::Container as usize].weight = 95.25;
+        assert_eq!(half_figure(&m, Side::Container), None);
+        m.teammate_capacity = Some(200.0);
+        assert_eq!(half_figure(&m, Side::Container), Some(format!("{}  95/200", weight_word())));
+        let mut b = MenuModel::test_empty(Mode::Barter(FormId(0x1732D1)));
+        b.teammate_capacity = Some(200.0);
+        assert!(half_figure(&b, Side::Container).is_none_or(|f| !f.starts_with(weight_word())));
     }
 
     #[test]

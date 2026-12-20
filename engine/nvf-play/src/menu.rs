@@ -379,6 +379,19 @@ mod merchant_clear_tests {
         assert_eq!(merchant_stock(Some(&mut script), &mut sim, merchant), merchant);
         assert_eq!(merchant_stock(None, &mut sim, merchant), stock);
     }
+
+    /// #7358: a container menu learns a Carry Weight only when it is a teammate's, so the
+    /// companion's load shows while trading with it and no other container's does.
+    #[test]
+    fn only_a_teammates_container_gets_its_carry_weight() {
+        let companion = FormId(0x301);
+        let mut sim = SimState::over_placed([crate::sim::placed_ref(companion.0)]);
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        assert_eq!(teammate_capacity(Some(&mut script), &mut sim, companion), None);
+        assert_eq!(teammate_capacity(None, &mut sim, companion), None);
+        script.rt.as_mut().unwrap().game.extra.entry(companion).or_default().teammate = true;
+        assert!(teammate_capacity(Some(&mut script), &mut sim, companion).is_some());
+    }
 }
 
 #[cfg(test)]
@@ -411,6 +424,12 @@ fn vendor_sells(script: Option<&mut crate::script::ScriptState>, sim: &mut SimSt
 fn barter_skill(script: Option<&mut crate::script::ScriptState>, sim: &mut SimState) -> f32 {
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return DEFAULT_BARTER_SKILL };
     crate::script::with_world(rt, sim, |rt| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::BARTER)) as f32
+}
+
+/// `c`'s Carry Weight when it is the player's teammate, else `None` (#7067, #7358).
+fn teammate_capacity(script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, c: FormId) -> Option<f32> {
+    let rt = script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.is_teammate(c))?;
+    Some(crate::script::with_world(rt, sim, |rt| fnv_game::functions::actor_value(&mut rt.game, c, fnv_game::actor_values::CARRY_WEIGHT).unwrap_or(0.0)) as f32)
 }
 
 /// What the No Pip-Boy In Combat tweak reads: the fight, the tweak, the corner line.
@@ -541,11 +560,15 @@ pub(crate) fn open_menus(
             })
         }
         (None, Some(c)) => {
+            // A teammate's Carry Weight from the start, so its menu shows its load against it
+            // (`look::half_figure`, #7358).
+            let capacity = teammate_capacity(script.as_deref_mut(), &mut sim, FormId(c.container));
             // A co-op guest's container: the host's quest items are not listed.
             let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
             let guest = game.is_some_and(|g| g.coop_guest);
             MenuModel::open_container(&mut sim.world, FormId(c.container)).and_then(|mut m| {
                 m.respawn_warning = container_respawn_warning(&sim.world, FormId(c.container), game.map(|g| &g.mod_files));
+                m.teammate_capacity = capacity;
                 if guest {
                     m.guest = true;
                     m.refresh(&mut sim.world)?;
@@ -1476,9 +1499,7 @@ fn apply_input(
             // A teammate's Carry Weight, before every command that moves items: what the
             // player gives it stops there, tweak or not (#7067).
             if let (true, Mode::Container(c)) = (moves_items, m.mode) {
-                let cap = script.as_mut().and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.is_teammate(c)).map(|rt| {
-                    crate::script::with_world(rt, &mut sim, |rt| fnv_game::functions::actor_value(&mut rt.game, c, fnv_game::actor_values::CARRY_WEIGHT).unwrap_or(0.0)) as f32
-                });
+                let cap = teammate_capacity(script.as_deref_mut(), &mut sim, c);
                 m.teammate_capacity = cap;
                 if matches!(cmd, Command::One | Command::Select(..)) {
                     let tweak = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.quantity_companion_cap);
