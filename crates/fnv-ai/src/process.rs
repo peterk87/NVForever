@@ -76,7 +76,7 @@
 //! spread over the interval (each starts with a share of it owed, by its FormID), so a
 //! crowd leaving the loaded area is not updated in one frame.
 
-use crate::carry::{Activity, Ai, Mover};
+use crate::carry::{Activity, Ai, Mover, StepMode};
 use crate::social::Chat;
 use fnv_game::game::Game;
 use fnv_nav::{NavGraph, Space};
@@ -451,7 +451,7 @@ impl Ai {
                 a.walker.speed = kept.min(walk);
                 (kept, a.walker.speed)
             });
-            self.step_actor(game, nav, actor, step, &mut Low, true);
+            self.step_actor(game, nav, actor, step, &mut Low, StepMode::Quiet);
             self.process_stats.low_steps += 1;
             left -= step;
             let Some(a) = self.agents.get_mut(&actor) else { break };

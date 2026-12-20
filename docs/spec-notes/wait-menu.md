@@ -250,10 +250,16 @@ In the interface file [documented: `menus\sleep_wait_menu.xml` and the files it 
     the menu they change place from one hour to the next (a sleep's screen is black).
     An actor that sat on furniture and is to be elsewhere is off it at once, without
     the getting-up animation.
+  - [design] During Wait the sandbox checks scheduled sleep and meals against the
+    advanced calendar. It releases furniture when a window expires, preserves an
+    active window, and uses the normal sandbox furniture selection and walking
+    rules when the new hour calls for a bed or a meal seat. An expired approach
+    releases its furniture reservation. Load-door crossings update the resident's
+    location and visual handoff without emitting door audio.
   - What does not happen during a wait: nobody starts a conversation or says a Say To
     line (a Dialogue package goes as far as its wait location and starts when the game
-    goes on); a sandboxing actor keeps what it was doing and a patrol stays at the
-    point it waits at (both count seconds of play, which stand still in a menu); a
+    goes on); casual sandbox choices and patrol pauses count seconds of play,
+    which stand still in a menu; a
     message box a script shows waits for the menu to close (the runtime's rule for any
     open menu).
   - When the menu closes, the game goes on at the new hour, the actors from where the

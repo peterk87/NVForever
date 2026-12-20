@@ -41,7 +41,7 @@
 //! land beside them); one following, escorting, searching, fleeing or in a
 //! conversation (those walks depend on someone else, and go on as they do now).
 
-use crate::carry::{Activity, Ai, Passed, Talking};
+use crate::carry::{Activity, Ai, Passed, StepMode, Talking};
 use crate::goal::{self, Goal};
 use fnv_game::game::Game;
 use fnv_game::package::{LocationKind, PackageDef, PackageType};
@@ -121,7 +121,7 @@ impl Ai {
         let mut limit = ARRIVE_WALKS;
         while walks < limit {
             // Takes up the package (its goal and walk), as an update in a menu does.
-            self.step_actor(game, nav, actor, 0.0, &mut Passed, true);
+            self.step_actor(game, nav, actor, 0.0, &mut Passed, StepMode::Quiet);
             let a = &self.agents[&actor];
             // At the place of a sandbox: what it does there, chosen now.
             if a.activity == Activity::There && a.sandbox.as_ref().is_some_and(|s| s.pending.is_none()) {
