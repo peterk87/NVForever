@@ -249,6 +249,32 @@ impl<'g> DoorWays<'g> {
     }
 }
 
+/// The ways [`DoorGraph::path`] gave from the player's place, kept while nothing they
+/// depend on changes: the doors' locks ([`World::lock_serial`]), which references are
+/// there ([`World::presence_serial`]), the destroyed references and the place the ways
+/// start from. The compass keeps its first doors by the same rule (nvf-play compass.rs
+/// `QuestDoorCache`).
+#[derive(Debug, Default)]
+pub(crate) struct DoorRoutes {
+    of: Option<(u64, u64, Place)>,
+    destroyed: HashSet<FormId>,
+    ways: std::collections::HashMap<(Place, bool), Option<Vec<FormId>>>,
+}
+
+impl DoorRoutes {
+    /// [`DoorGraph::path`] from `from` to `to`, searched for only when it is not known.
+    /// `graph` must be the same one on every call.
+    pub(crate) fn path(&mut self, graph: &DoorGraph, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<&[FormId]> {
+        let now = Some((world.lock_serial(), world.presence_serial(), from));
+        if self.of != now || self.destroyed != *destroyed {
+            self.of = now;
+            self.destroyed.clone_from(destroyed);
+            self.ways.clear();
+        }
+        self.ways.entry((to, ignores_locks)).or_insert_with(|| DoorWays::new(graph, from).path(world, destroyed, to, ignores_locks)).as_deref()
+    }
+}
+
 impl DoorGraph {
     /// The complete door sequence for an objective, including an empty sequence
     /// when both references are in the same place. Use the marker's existing

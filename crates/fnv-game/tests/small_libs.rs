@@ -680,6 +680,22 @@ fn objective_links_are_nested_paths_while_alt_is_a_flat_marker_list() {
     assert_eq!(query(&mut g, "array_var paths\nBegin Function {}\nlet paths := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue (Ar_Size paths[0])\nEnd"), n(3.0));
     assert_eq!(query(&mut g, "array_var paths\nBegin Function {}\nlet paths := GetCurrentQuestObjectiveTeleportLinks\nSetFunctionValue paths[0][2]\nEnd"), XVal::Ref(BOX_REF));
     assert_eq!(query(&mut g, "array_var markers\nBegin Function {}\nlet markers := GetCurrentQuestObjectiveTeleportLinksAlt\nSetFunctionValue markers[0]\nEnd"), XVal::Ref(0x900));
+    // The ways are kept between calls; each change they depend on is seen at once.
+    let found = |g: &mut Game| q(g, "SetFunctionValue (Ar_Size (GetCurrentQuestObjectiveTeleportLinks))");
+    assert_eq!(found(&mut g), n(1.0));
+    g.world.set_enabled(FormId(0x901), false).unwrap();
+    assert_eq!(found(&mut g), n(0.0), "a door that is not there is on no way");
+    g.world.set_enabled(FormId(0x901), true).unwrap();
+    assert_eq!(found(&mut g), n(1.0));
+    g.extra.entry(FormId(0x900)).or_default().destroyed = true;
+    assert_eq!(found(&mut g), n(0.0), "nor is a destroyed one");
+    g.extra.entry(FormId(0x900)).or_default().destroyed = false;
+    assert_eq!(found(&mut g), n(1.0));
+    g.world.lock(FormId(0x900), Some(50)).unwrap();
+    assert_eq!(found(&mut g), n(1.0), "a locked door is taken when there is no other way");
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(OUTSIDE));
+    assert_eq!(query(&mut g, "array_var markers\nBegin Function {}\nlet markers := GetCurrentQuestObjectiveTeleportLinksAlt\nSetFunctionValue markers[0]\nEnd"), XVal::Ref(BOX_REF), "the player is there now");
+    g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(INSIDE));
     g.quests.get_mut(&FormId(QUEST)).unwrap().objectives.get_mut(&10).unwrap().completed = true;
     assert_eq!(q(&mut g, "SetFunctionValue (Ar_Size (GetCurrentQuestObjectiveTeleportLinks))"), n(0.0));
 }

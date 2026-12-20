@@ -13,12 +13,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 ///
 /// The targets share one search of the door graph from the player's place
 /// ([`crate::quest_targets::DoorWays`]), with the same paths as one search per target
-/// gives, and the quest's state is read in place instead of copied [observed:
+/// gives. The ways found are kept until something they depend on changes
+/// ([`crate::quest_targets::DoorRoutes`]): HUD scripts ask on every frame. The quest's state is read in place instead of copied [observed:
 /// 2026-12-12, the script profiler, 244 plugins: about 540 µs a call on average, up to
 /// 31 ms; hypothesis: the 31 ms is the first call, which builds the door graph from
 /// every placed reference once].
 pub(crate) fn objective_teleport_links(g: &mut Game, flat: bool) -> XVal {
-    use crate::quest_targets::{DoorGraph, DoorWays, Place};
+    use crate::quest_targets::{DoorGraph, Place};
     let mut paths = Vec::new();
     if let Some(quest) = g.ui.active_quest {
         let current = g.quests.get(&quest).and_then(|s| s.objectives.iter()
@@ -27,13 +28,15 @@ pub(crate) fn objective_teleport_links(g: &mut Game, flat: bool) -> XVal {
         if let (Some(current), Some(here)) = (current, here) {
             let targets = g.check_quest_targets(quest);
             let destroyed = g.destroyed_refs();
-            g.other.objective_doors.get_or_insert_with(|| DoorGraph::build(g.world.placed));
-            let graph = g.other.objective_doors.as_ref().expect("initialized above");
-            let mut ways = DoorWays::new(graph, here);
-            for target in targets.into_iter().filter(|t| t.objective == current && t.shown) {
-                let Some(there) = g.cell_of(target.target).map(|c| Place::of_cell(g.world.placed, c)) else { continue; };
-                let Some(mut path) = ways.path(&g.world, &destroyed, there, target.ignores_locks) else { continue; };
-                path.push(target.target);
+            let wanted: Vec<(FormId, Place, bool)> = targets.into_iter().filter(|t| t.objective == current && t.shown)
+                .filter_map(|t| Some((t.target, Place::of_cell(g.world.placed, g.cell_of(t.target)?), t.ignores_locks)))
+                .collect();
+            let other = &mut g.other;
+            let graph = &*other.objective_doors.get_or_insert_with(|| DoorGraph::build(g.world.placed));
+            for (target, there, ignores_locks) in wanted {
+                let Some(way) = other.objective_routes.path(graph, &g.world, &destroyed, here, there, ignores_locks) else { continue; };
+                let mut path = way.to_vec();
+                path.push(target);
                 paths.push(path);
             }
         }
@@ -64,6 +67,8 @@ pub struct OtherState {
     /// The immutable placed-door graph, built lazily; run-time lock state is read
     /// for every route. Not persisted or rebuilt on each minimap callback.
     pub objective_doors: Option<crate::quest_targets::DoorGraph>,
+    /// The ways found through it, as long as they hold. Not saved.
+    pub(crate) objective_routes: crate::quest_targets::DoorRoutes,
     /// Last objective index returned by GetCurrentObjective (0 initially, retained after
     /// completion or ClearActiveQuest until another active quest has an open objective)
     /// [observed: 2026-11-25, FNV 1.4.0.525 + JIP LN 57.30, w6d9p2_05_getcurrentobjective_details].
