@@ -867,7 +867,12 @@ on again. This is in addition to §10.3 (an ally that sees a fight joins it). Lo
   there, **hides** for the style's Wait Timer (no shots), steps out to the peek point and
   **waits to fire** for the Wait To Fire Timer, **fires** for the Fire Timer once it sees
   its target, and hides again [documented: the three timers]. Cover whose edge no longer
-  faces the target, or out of the weapon's range, is given up. Log: `takes cover … (a peek
+  faces the target, or out of the weapon's range, is given up; so is cover the one it
+  hides from has come within 256 units of (the edge's middle, `COVER_LEAVE_NEAR`) [design,
+  #8979: the player put 100 units in front of Cook-Cook, beyond the cover he hid behind
+  from the player's far start, was out of his sight at 130 units, and he went between
+  that cover and steps back for 25 s without a shot]. Log: `gives up its cover: … is at
+  it (… units from its edge)`. Log: `takes cover … (a peek
   … from it)`, `leaves its cover`, `gives up its cover`. Since §16 the edge is looked for
   within the weapon's reach less the 64-unit peek, and a fighter at its cover whose
   target is beyond its weapon's reach leaves it to close in (`leaves its cover to close in
@@ -909,7 +914,10 @@ on again. This is in addition to §10.3 (an ally that sees a fight joins it). Lo
   gunman whose target is nearer than 256 units (`BACK_OFF_WITHIN`) steps 192 units
   straight back from it, walking, and
   takes another step each time it gets there until the target is 64 units beyond that
-  distance. It comes before cover and flanks (the target is on top of it). Log:
+  distance. It comes before cover and flanks (the target is on top of it). Only from a
+  target it sees (`combat_tactics::steps_back`) [design, #8979]: a step straight back
+  from one it does not see keeps whatever hides it between them, and a post comes
+  before closing in, so it never saw it again; blind, it closes in instead. Log:
   `steps back from … , … units away (within …)`; the summary counts `steps back`. The
   weapon's Min Range is not used: it "tells combat AI they don't need to be closer than
   this value" [documented: GECK wiki Weapons], and the service rifle's 768 had the

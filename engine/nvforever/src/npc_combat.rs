@@ -2633,9 +2633,18 @@ pub(crate) fn fight(
                 }
                 if let Some(cv) = t.cover {
                     let from_chest = shooters.iter().find(|(k, _)| *k == cv.from).map_or(tchest, |(_, p)| *p);
-                    if !cv.edge.faces(from_chest) || (cv.edge.mid[0] - tfeet[0]).hypot(cv.edge.mid[1] - tfeet[1]) > want.1 {
+                    let hidden_from = || if cv.from == target.0 { target_name.clone() } else { tactics::who(g, FormId(cv.from)) };
+                    if let Some(end) = tactics::cover_ends(&cv, from_chest, tfeet, want.1) {
                         t.cover = None;
-                        info!("npc combat: {name} gives up its cover: {} is no longer behind it", if cv.from == target.0 { target_name.clone() } else { tactics::who(g, FormId(cv.from)) });
+                        match end {
+                            tactics::CoverEnd::NotBehind => info!("npc combat: {name} gives up its cover: {} is no longer behind it", hidden_from()),
+                            tactics::CoverEnd::AtCover => {
+                                // The one it hides from, or its target if that is nearer.
+                                let off = |p: [f32; 3]| (cv.edge.mid[0] - p[0]).hypot(cv.edge.mid[1] - p[1]);
+                                let (who, d) = if off(tfeet) < off(from_chest) { (target_name.clone(), off(tfeet)) } else { (hidden_from(), off(from_chest)) };
+                                info!("npc combat: {name} gives up its cover: {who} is at it ({d:.0} units from its edge)");
+                            }
+                        }
                     } else if range_hold == Some(RangeHold::Far) && !matches!(cv.phase, Phase::Going) {
                         // Out of reach from its cover: it leaves it to close in (§16).
                         t.cover = None;
@@ -2727,7 +2736,8 @@ pub(crate) fn fight(
                     // A creature with a melee arm strikes instead, unless its style is
                     // Ranged Only (`body_weapons`: it takes up no melee arm then).
                     let strikes = strikes_near.contains(&id) && !ranged_only;
-                    if near && !barred(t, PostKind::BackOff) && !strikes {
+                    // Only from a target it sees (`tactics::steps_back`, #8979).
+                    if tactics::steps_back(near, sees) && !barred(t, PostKind::BackOff) && !strikes {
                         // On to the step it is taking; reached, another one.
                         let at = match current.filter(|p| (p.at[0] - feet[0]).hypot(p.at[1] - feet[1]) >= tactics::AT_POST) {
                             Some(p) => p.at,
