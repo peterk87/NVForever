@@ -893,6 +893,8 @@ name = "Italiano"
 "Top and bottom" = "Sopra e sotto"
 "Side by side" = "Affiancati"
 "Player 2's game stopped. Split screen ended; the log says why." = "La partita del giocatore 2 si è fermata. Schermo diviso terminato; il registro ne dice il motivo."
+"Split screen needs an X11 window here: start it from the main menu's Split Screen entry." = "Lo schermo diviso qui ha bisogno di una finestra X11: avvialo dalla voce Schermo diviso del menu principale."
+"Split screen needs X11 or XWayland, which this desktop doesn't have." = "Lo schermo diviso ha bisogno di X11 o XWayland, e questo desktop non ha nessuno dei due."
 "Player 2 is joining…" = "Il giocatore 2 sta entrando…"
 "end split screen to turn it off" = "termina lo schermo diviso per disattivare la modalità cooperativa"
 # [design; engine/nvforever/src/split.rs and coop.rs] Split screen: the corner messages that say who has which controller, and the join screen's message when player 2 has no port on this PC.

@@ -2127,6 +2127,8 @@ name = "简体中文"
 "Top and bottom" = "上下"
 "Side by side" = "左右"
 "Player 2's game stopped. Split screen ended; the log says why." = "玩家 2 的游戏已停止。分屏已结束；日志中有原因。"
+"Split screen needs an X11 window here: start it from the main menu's Split Screen entry." = "此处分屏需要 X11 窗口：请从主菜单的“分屏”项启动。"
+"Split screen needs X11 or XWayland, which this desktop doesn't have." = "分屏需要 X11 或 XWayland，而此桌面两者都没有。"
 "Player 2 is joining…" = "玩家 2 正在加入…"
 "end split screen to turn it off" = "结束分屏后才能关闭合作模式"
 # [design; engine/nvforever/src/split.rs and coop.rs] Split screen: the corner messages that say who has which controller, and the join screen's message when player 2 has no port on this PC.

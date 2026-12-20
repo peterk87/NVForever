@@ -36,6 +36,14 @@ PC's keyboard and mouse are player 1's, whichever window has the focus, while in
 app writes as messages itself (test aids) still arrives. Off by default; nothing else
 changes.
 
+Third change (split screen on Linux), `src/window_system.rs` and two lines in `src/lib.rs`
+(`WinitPlugin::build`): `window_system::set_x11(true)` makes the event loop X11's (winit's
+`EventLoopBuilderExtX11::with_x11`), XWayland under a Wayland desktop, though
+`WAYLAND_DISPLAY` is set. Split screen's games ask for it on Linux where X11 is there
+(nvforever `split.rs`, `window_system_at_start`): each window goes on its half of the
+screen, and under Wayland a program cannot place its own windows. Off by default; other
+systems ignore it.
+
 Source: crates.io `bevy_winit` 0.20.1, archive SHA-256
 `397c685e6ab6d4d87b89fb4ce11993c223d0e3c7b34c415cb4b9f69f213d85b6`.
 

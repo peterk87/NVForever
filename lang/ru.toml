@@ -916,6 +916,8 @@ name = "Русский"
 "Top and bottom" = "Сверху и снизу"
 "Side by side" = "Рядом"
 "Player 2's game stopped. Split screen ended; the log says why." = "Игра игрока 2 остановилась. Разделение экрана закончено; причина в журнале."
+"Split screen needs an X11 window here: start it from the main menu's Split Screen entry." = "Здесь разделению экрана нужно окно X11: запустите его через пункт «Разделённый экран» в главном меню."
+"Split screen needs X11 or XWayland, which this desktop doesn't have." = "Разделению экрана нужен X11 или XWayland, а на этом рабочем столе нет ни того, ни другого."
 "Player 2 is joining…" = "Игрок 2 подключается…"
 "end split screen to turn it off" = "закончите разделение экрана, чтобы выключить кооператив"
 # [design; engine/nvforever/src/split.rs and coop.rs] Split screen: the corner messages that say who has which controller, and the join screen's message when player 2 has no port on this PC.

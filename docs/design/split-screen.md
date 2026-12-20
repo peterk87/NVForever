@@ -120,6 +120,17 @@ screen layout), player 2's the other, owned by player 1's so they move and minim
 together. A black backdrop under both covers the monitor while split screen is on. The
 taskbar is lowered by marking player 1's window full screen for it.
 
+On Linux the windows are X11 ones: Wayland lets no program place its own windows, so
+split screen's games (`--split`, `--split-p2`, a load's restart of player 1's) ask the event
+loop for X11, XWayland under a Wayland desktop (`split::window_system_at_start`, the
+`window_system` patch of the vendored bevy_winit). Add Player 2 in a game already on a
+Wayland window sends the player to the main menu's Split Screen entry, whose load restarts
+the game with split screen on; a desktop with no X11 at all cannot run it, and says so
+[design]. Whether the other game is still running is read from `/proc/<pid>/stat` (its state
+and start time [documented: proc(5)]), so player 2's game quits once player 1's is gone. The
+owning, stacking, focus hand-back and black backdrop are Windows' only for now: on Linux the
+halves are two placed borderless windows.
+
 ## What is drawn
 
 - The HUD and menus are scaled for the half (`nvf_play::interface::split_ui_factors`); the
@@ -140,3 +151,5 @@ taskbar is lowered by marking player 1's window full screen for it.
 - The XP catch-up and the premades' progress kept with the host save.
 - A cover over the windows while a load restarts: the backdrop's black shows meanwhile.
 - A memory budget for player 2's game.
+- On Linux: one X11 container window holding both halves (the black backdrop, over the
+  panels, the keyboard kept with player 1's half).

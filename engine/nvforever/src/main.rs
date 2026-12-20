@@ -2732,6 +2732,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if startup.loads_streamline() {
         app.add_plugins(dlss::DlssInitPlugin);
     }
+    // Split screen's games on Linux ask for an X11 window before the window plugin builds
+    // its event loop (split.rs `window_system_at_start`); logged once the log is up.
+    let window_system_note = split::window_system_at_start(args.split || args.split_p2.is_some() || split::is_p1());
     let default_plugins = DefaultPlugins
         .set(task_pools(cpu_placed.pool_threads))
         // Bevy's own renderer plugin, with the GPU the DLSS loader checked asked for by
@@ -3084,6 +3087,9 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(Startup, move || {
         if let Some(w) = &known_crash_warning {
             warn!("{w}");
+        }
+        if let Some(n) = &window_system_note {
+            info!("{n}");
         }
     })
     .add_plugins(start_times::StartTimesPlugin);

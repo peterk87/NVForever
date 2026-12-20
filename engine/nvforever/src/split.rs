@@ -26,6 +26,13 @@
 //!   first frames, before its save is in, and the run handing over names it there as it
 //!   starts it: [`name_in_p1_file`]). It joins the lobby `p1.txt` names (`join=127.0.0.1:<port>#<secret>`,
 //!   [`p2_join`]) under the name [`P2_NAME`], as any guest does.
+//! - **Linux**: each window is placed on its half, which X11 allows and Wayland does not,
+//!   so split screen's games (`--split`, `--split-p2`, a load's restart of player 1's) take
+//!   an X11 window, XWayland under a Wayland desktop ([`window_system_at_start`]). Add
+//!   Player 2 in a game already on a Wayland window, or a desktop with no X11 at all, does
+//!   not start it and says why ([`split_refused`]). Whether a game is still running is read
+//!   from `/proc` ([`process_alive`]). Owning, stacking, the focus hand-back and the black
+//!   backdrop are Windows' only so far: on Linux the halves are two placed borderless windows.
 //! - **Characters**: player 2 plays one of four premades (`fnv_game::split_premade`) or a
 //!   copy of player 1's current character. Player 1's game writes those five saves into
 //!   player 2's home ([`premade_saves`], fresh each session, under the reserved names
@@ -750,6 +757,77 @@ pub(crate) fn is_p1() -> bool {
 /// The variable [`is_p1`] reads.
 const P1_ENV: &str = "NVF_SPLIT_P1";
 
+/// The window system a game runs on, where it matters (Linux): split screen places each
+/// game's window on its half, which X11 allows and Wayland does not [documented: Wayland's
+/// xdg-shell has no request for a window's position on the screen; X11 windows are moved
+/// with ConfigureWindow].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WindowSystem {
+    /// Not Linux, or neither is there (winit then builds no window).
+    Other = 0,
+    X11 = 1,
+    Wayland = 2,
+}
+
+/// This run's [`WindowSystem`], decided before its window is made ([`window_system_at_start`]).
+static WINDOW_SYSTEM: AtomicU8 = AtomicU8::new(WindowSystem::Other as u8);
+
+fn window_system() -> WindowSystem {
+    match WINDOW_SYSTEM.load(Ordering::Relaxed) {
+        1 => WindowSystem::X11,
+        2 => WindowSystem::Wayland,
+        _ => WindowSystem::Other,
+    }
+}
+
+/// The window system a Linux game takes, from whether Wayland (`WAYLAND_DISPLAY` or
+/// `WAYLAND_SOCKET`) and X11 (`DISPLAY`) are there, read as winit reads them (set and not
+/// empty; vendor/winit `platform_impl/linux` `EventLoop::new`): winit takes Wayland first.
+/// A split screen game (`split`) takes X11 where it is there, which under a Wayland desktop
+/// is XWayland, so its window can be placed on its half [design: split screen keeps two
+/// placed windows; on Linux they are X11 windows].
+fn window_system_for(split: bool, wayland: bool, x11: bool) -> WindowSystem {
+    match (wayland, x11) {
+        (_, true) if split => WindowSystem::X11,
+        (true, _) => WindowSystem::Wayland,
+        (false, true) => WindowSystem::X11,
+        (false, false) => WindowSystem::Other,
+    }
+}
+
+/// Decides this game's window system before Bevy's window plugin builds its event loop
+/// (main.rs, before Bevy's plugins are added): on Linux a split screen game (`split`:
+/// `--split`, `--split-p2`, or [`is_p1`] kept by a load's restart) asks for X11 where
+/// Wayland would be taken (`bevy::winit::window_system`). The line for the log once it is
+/// up, when X11 was asked for. Other systems: nothing.
+pub fn window_system_at_start(split: bool) -> Option<String> {
+    let set = |name: &str| cfg!(target_os = "linux") && std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let wayland = set("WAYLAND_DISPLAY") || set("WAYLAND_SOCKET");
+    let picked = window_system_for(split, wayland, set("DISPLAY"));
+    WINDOW_SYSTEM.store(picked as u8, Ordering::Relaxed);
+    (picked == WindowSystem::X11 && wayland).then(|| {
+        bevy::winit::window_system::set_x11(true);
+        "split: this game's window is an X11 one (XWayland): under Wayland split screen cannot place its windows".to_string()
+    })
+}
+
+/// Why split screen cannot start in this run, if it cannot: on Linux, a game whose window
+/// is a Wayland one (`run`) cannot place it on its half. Where X11 is there too (`x11`, XWayland), a
+/// run started with split screen on gets an X11 window ([`window_system_at_start`]): the
+/// main menu's Split Screen entry starts one (its load restarts the game with `--split`).
+fn split_refused(run: WindowSystem, x11: bool) -> Option<&'static str> {
+    match run {
+        WindowSystem::Wayland if x11 => Some(WAYLAND_RUN),
+        WindowSystem::Wayland => Some(NO_X11),
+        _ => None,
+    }
+}
+
+/// Shown when Add Player 2 is asked in a Linux game on a Wayland window [design].
+const WAYLAND_RUN: &str = "Split screen needs an X11 window here: start it from the main menu's Split Screen entry.";
+/// Shown when a Linux desktop has Wayland and no XWayland [design].
+const NO_X11: &str = "Split screen needs X11 or XWayland, which this desktop doesn't have.";
+
 /// A lobby for this PC only as `p1.txt` names it: `127.0.0.1:<port>#<secret in hex>`.
 pub(crate) fn join_text(port: u16, secret: u64) -> String {
     format!("127.0.0.1:{port}#{secret:x}")
@@ -816,6 +894,7 @@ fn split_asks(
     layout: Res<SplitLayout>,
     mut to_menu: MessageReader<nvf_play::pause::MainMenuRequest>,
     (mut lobby, mut switch, coop): (MessageWriter<nvf_play::lobby::LobbyRequest>, ResMut<nvf_play::lobby::CoopSwitch>, Option<Res<crate::coop::Coop>>),
+    mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
 ) {
     // Quit to Main Menu ends split screen: player 2's game closes and the main menu's run
     // starts without `--split` [design: quitting to the main menu ends split screen; before, the main menu came back in player 1's half with player 2's
@@ -837,8 +916,16 @@ fn split_asks(
     if split.available == elsewhere {
         split.available = !elsewhere;
     }
+    let refused = split_refused(window_system(), std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()));
     match split.ask.take() {
         Some(true) if elsewhere => warn!("split: this game is in a network lobby (a guest, or its host): no split screen here"),
+        Some(true) if p1.is_none() && refused.is_some() => {
+            let why = refused.unwrap_or_default();
+            warn!("split: not started: this game's window is a Wayland one, which cannot be placed on its half ({why})");
+            if let Some(c) = corner.as_mut() {
+                c.push(fnv_util::words::tr(why).to_string().into());
+            }
+        }
         Some(true) if p1.is_none() => {
             // Co-op is off by default: starting split screen from the command line turns
             // it on for this run (not kept).
@@ -2480,9 +2567,39 @@ fn process_started(pid: u32) -> Option<u64> {
     }
 }
 
-#[cfg(not(windows))]
+/// When process `pid` began (Linux: clock ticks after boot, `/proc/<pid>/stat`); `None` for
+/// one that is gone or has ended (a zombie).
+#[cfg(target_os = "linux")]
+fn process_started(pid: u32) -> Option<u64> {
+    proc_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?).filter(|s| s.running).map(|s| s.started)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn process_started(_pid: u32) -> Option<u64> {
     None
+}
+
+/// What split screen reads of a Linux process's `/proc/<pid>/stat` line.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ProcStat {
+    /// Not ended: a zombie (`Z`, ended but not yet waited for, as player 2's game is to
+    /// player 1's until it is reaped) or dead (`X`) process is not running.
+    running: bool,
+    /// Field 22, `starttime`: when it began, in clock ticks after boot.
+    started: u64,
+}
+
+/// A `/proc/<pid>/stat` line read [documented: proc(5), /proc/pid/stat: field 3 `state`,
+/// field 22 `starttime`]. Field 2 is the program's name in parentheses, which may itself
+/// hold spaces and parentheses, so the fields after it are counted from its last `)`.
+#[cfg(any(target_os = "linux", test))]
+fn proc_stat(text: &str) -> Option<ProcStat> {
+    let mut rest = text[text.rfind(')')? + 1..].split_ascii_whitespace();
+    let state = rest.next()?;
+    // Fields 4 to 21, then 22.
+    let started = rest.nth(18)?.parse().ok()?;
+    Some(ProcStat { running: !matches!(state, "Z" | "X" | "x"), started })
 }
 
 /// Whether process `pid` is running.
@@ -2503,7 +2620,15 @@ fn process_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(windows))]
+/// Whether process `pid` is running (Linux: its `/proc` entry is there and it has not
+/// ended). Before, this was always true on Linux, so a player 2 whose player 1 had gone
+/// never quit ([`P1_GONE`]) and player 1 never saw player 2's game gone ([`P2_GONE`]).
+#[cfg(target_os = "linux")]
+fn process_alive(pid: u32) -> bool {
+    process_started(pid).is_some()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn process_alive(_pid: u32) -> bool {
     true
 }
@@ -2890,12 +3015,80 @@ mod tests {
         assert_eq!(live_pid(&format!("pid={me}\n{}", started_line(me))), Some(me));
         assert_eq!(live_pid("pid=nope\n"), None);
         assert_eq!(live_pid("hwnd=1\n"), None);
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let began = process_started(me).expect("start time");
             assert_eq!(live_pid(&format!("pid={me}\nstarted={}\n", began + 10_000_000)), None, "a reused number");
             assert_eq!(live_pid(&format!("pid={me}\nstarted={began}\n")), Some(me));
         }
+    }
+
+    /// A Linux `/proc/<pid>/stat` line: the state and start time are counted from the
+    /// name's last `)`, so a name with spaces and parentheses reads right; an ended
+    /// (zombie or dead) process is not running; a cut or garbled line reads as nothing.
+    #[test]
+    fn a_linux_process_line_gives_its_state_and_start() {
+        let line = |name: &str, state: &str| format!("4242 ({name}) {state} 1 4242 4242 0 -1 4194560 100 0 0 0 5 3 0 0 20 0 9 0 123456 1000000 300 18446744073709551615 1 1 0 0 0 0 0 4096 0 0 0 17 3 0 0 0 0 0\n");
+        assert_eq!(proc_stat(&line("nvforever", "S")), Some(ProcStat { running: true, started: 123456 }));
+        assert_eq!(proc_stat(&line("nv forever) (x", "R")), Some(ProcStat { running: true, started: 123456 }), "a name with spaces and parentheses");
+        assert_eq!(proc_stat(&line("nvforever", "Z")), Some(ProcStat { running: false, started: 123456 }), "ended, not yet waited for");
+        assert_eq!(proc_stat(&line("nvforever", "X")).map(|s| s.running), Some(false));
+        assert_eq!(proc_stat("4242 (nvforever) S 1 2 3"), None, "cut short");
+        assert_eq!(proc_stat("no name here"), None);
+        assert_eq!(proc_stat(&line("nvforever", "S").replace("123456", "soon")), None);
+    }
+
+    /// On Linux a split screen game takes X11 wherever it is there (XWayland under a
+    /// Wayland desktop), so its window can be placed; any other game keeps winit's own
+    /// pick (Wayland first). Without X11 a split screen game is on Wayland too.
+    #[test]
+    fn a_split_screen_game_takes_x11_where_there_is_one() {
+        use WindowSystem::*;
+        for (split, wayland, x11, want) in [
+            (true, true, true, X11),
+            (true, false, true, X11),
+            (true, true, false, Wayland),
+            (true, false, false, Other),
+            (false, true, true, Wayland),
+            (false, false, true, X11),
+            (false, true, false, Wayland),
+            (false, false, false, Other),
+        ] {
+            assert_eq!(window_system_for(split, wayland, x11), want, "split {split}, Wayland {wayland}, X11 {x11}");
+        }
+    }
+
+    /// Split screen does not start on a Wayland window: where XWayland is there the player
+    /// is sent to the main menu's entry (whose restart gets an X11 window), else told there
+    /// is no X11. Any other window starts it.
+    #[test]
+    fn split_screen_is_refused_only_on_a_wayland_window() {
+        assert_eq!(split_refused(WindowSystem::Wayland, true), Some(WAYLAND_RUN));
+        assert_eq!(split_refused(WindowSystem::Wayland, false), Some(NO_X11));
+        for x11 in [true, false] {
+            assert_eq!(split_refused(WindowSystem::X11, x11), None);
+            assert_eq!(split_refused(WindowSystem::Other, x11), None);
+        }
+    }
+
+    /// Linux: a process that has ended is not running, even before its parent has waited
+    /// for it (a zombie, as player 2's game is to player 1's until reaped), and its number
+    /// then names nothing; this game's own process is running and has a start time.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_ended_linux_process_is_not_running() {
+        let me = std::process::id();
+        assert!(process_alive(me) && process_started(me).is_some());
+        let mut child = std::process::Command::new("true").spawn().expect("a child that ends at once");
+        let pid = child.id();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while process_alive(pid) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!process_alive(pid), "ended, not yet waited for");
+        assert_eq!(live_pid(&format!("pid={pid}\n")), None);
+        child.wait().expect("reaped");
+        assert!(!process_alive(pid), "reaped");
     }
 
     /// Player 2's console never grows without bound: past the limit it keeps its last lines.
