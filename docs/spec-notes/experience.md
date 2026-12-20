@@ -56,7 +56,7 @@ original does there is not known]. The other rewards:
 | --- | --- | --- |
 | Picked lock | `iXPRewardPickLock<class>` 20, 30, 40, 50, 60 by the lock's level [observed; documented: wiki] | `lockpick::opened` |
 | Hacked terminal | `iXPRewardHackComputer<class>` 20 to 60 [observed; documented: wiki]; the class is the first whose `iXPLevelHackComputer<class>` (0 to 4 by the wiki, not in the master) the terminal's difficulty code does not pass [documented: wiki] | `terminal::hacked`, on success only |
-| Disarmed mine | `iMineDisarmExperience` 5 [observed]; given "on a successful deactivation" of a projectile that Can be Disabled [documented: wiki Projectile] | `Game::default_activation`, the player's Disarmed outcome, and the engine's hand activation (`nvf_play::script`, which skipped it until playtest list 7 item 23); trap scripts give theirs by `RewardXP` (traps.md §3) |
+| Disarmed mine | `iMineDisarmExperience` 5 [observed]; given "on a successful deactivation" of a projectile that Can be Disabled [documented: wiki Projectile] | `Game::default_activation`, the player's Disarmed outcome, and the engine's hand activation (`nvf_play::script`, which skipped it until playtest list 7 item 23); trap scripts give theirs by `RewardXP` (traps.md §3). A mine the player put down (its reference's owner is the player) gives no XP, no Mines Disarmed and so no challenge progress when the player disarms it, so mines cannot be farmed [hypothesis, #9239; observer check 9239-own-mine-disarm-xp] |
 | Speech challenge | `iXPRewardSpeechChallenge<class>` by the line's DNAM (1 Very Easy … 5 Very Hard): only VeryEasy (5) is in any master, and the wiki lists none [observed]; a class without a setting gives nothing [design] | `Game::choose`, a line with the Speech Challenge flag |
 | You have discovered | `iXPRewardDiscoverMapMarker` 10 [observed; documented: wiki] | the engine's compass |
 | Scripts | `RewardXP <n>` (quests, challenges, dialogue result scripts) | `functions::player::reward_xp` |
@@ -246,6 +246,9 @@ XP factor on every load with `RewardXP -1000` and gives it back (#6977). Logged
   Vegas skill checks is [hypothesis: no, as their scripts carry RewardXP].
 - The mine's Explosives check and the chance to set it off are not built (disarming always
   succeeds), and the projectile's Can be Disabled flag is not read.
+- Whether the original credits the player's own mine is not known (#9239, observer check
+  9239-own-mine-disarm-xp); ours gives nothing [hypothesis]. A co-op guest's disarm that the
+  host confirms is still credited without this check (not built).
 - [observed: private job hud_xp_limbs2, x9_level_up_long] The meter's timing is now
   measured (§6); exact interpolation and concurrent gains remain open [hypothesis].
 

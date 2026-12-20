@@ -364,6 +364,12 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
+- **Disarming a mine you put down yourself gives no XP, Mines Disarmed or challenge
+  progress (#9239).** [hypothesis; player report R-PX6P2Z7Q] Placing a Bottlecap Mine,
+  disarming it and picking it up again farmed XP and the Disarming Personality challenge.
+  Mines an NPC or a plugin placed still give all three. Ruling otherwise: drop the placer
+  check in `Game::run_default_activation`. Observer check 9239-own-mine-disarm-xp asks the
+  original ([experience §2](spec-notes/experience.md)).
 - **The level-up sound now starts with the LEVEL UP text, not at the filled XP bar
   (#8579).** [observed: player report R-LYFN7XAV] Your rule of 2026-10-24 ("when the xp bar
   is filled it should play the ui_leveluptext.wav") was made while LEVEL UP replaced the
