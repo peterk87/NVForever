@@ -48,6 +48,7 @@ mod itr_crime_events;
 mod critical_player_state;
 mod csty_session;
 mod crippled_limbs_data;
+mod danger_in_combat;
 mod dead_on_spawn;
 mod delayed_calls;
 mod death_items;

@@ -496,6 +496,13 @@ and level-up menu at the Mojave Pit Stop (#3139, dead-on-spawn.md §4.1), counts
 [hypothesis: the original's word leaves it out too; observer check
 3139-caution-from-calm-searchers]. A fight is still a fight: an actor in Combat with
 the player gives `[DANGER]` whether or not the rule would make it hostile now.
+Its target is the one `Game::fighting_target_of` reads (the player reports' snapshot):
+ITR's ForceCombatTarget first, then its own choice [design, #9137: one rule for the word,
+the snapshot and GetPCDetectionState]. Where it stands: outdoors in the player's
+worldspace, the grid cell at its position must be loaded, not the cell it was last given,
+which can lag behind it [design, #9137: a Lobotomite fighting the player 385 units off
+kept a cell that was not loaded, and the word stayed `[DETECTED]`; observer check
+9137-danger-while-fighting].
 Logged as `hud: sneak [WORD]` on each change. (`fnv_game::detection::Band::meter`
 names the bands HIDDEN, CAUTION, DANGER for the detection log; that older mapping is not
 what the HUD shows.)
