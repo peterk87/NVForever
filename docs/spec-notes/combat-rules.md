@@ -1307,18 +1307,34 @@ the player puts down. Code: `fnv_combat::mine` (rules), `nvf_play::mines` (in pl
   "floor projectiles like mines do not get triggered"]: cazadors, bloatflies, eyebots and
   Mister Gutsies, ED-E among them, the flag read through a leveled list's pick or a "Use
   Model/Animation" template (`Game::flies`; `functions::sets_off_mine`, #7360).
-- **Fuse** [owner 2026-10-19: the player's Explosives skill sets how long you have, about
-  3 s nominal]: the PROJ timer × (0.35 + 0.65 × the Explosives of whoever set it off ÷
-  100), never below `fMinesDelayMin` [design, #1659]. For the frag mine (timer 3) that is
-  1.05 s at Explosives 0, 1.44 s at 20, 2.03 s at 50 and 3 s at 100.
-  - Why: the curve before, timer × Explosives ÷ 100 [hypothesis: linear], gave a starting
-    character (Explosives 10–20) 0.3–0.6 s, about two blinks of the light: less than a
-    human reaction and a step back, so a mine could not be escaped or disarmed once it
-    beeped. A third of the timer at 0 gives about a second; the skill still adds the rest,
-    up to the whole timer at 100. How the original scales it is not known.
+- **Fuse**: the curve depends on who set the mine off (#6156; `fnv_combat::mine::MineRules::fuse_by`).
+  - **An NPC**: `fMinesDelayMin` + the PROJ timer × its Explosives ÷ 100 [documented: GECK
+    wiki, Projectile, Alt. Trigger > Timer: "If Proximity is > 0, the timer will be modified
+    by the triggering actor's skill in Explosives: FMinesDelayMin + (Timer * Explosives
+    skill / 100)"]. For the frag mine (timer 3, `fMinesDelayMin` 0.2): 0.2 s at Explosives
+    0, 0.65 s at 15, 1.7 s at 50 and 3.2 s at 100.
+  - **A creature**: the same with Explosives 0, so `fMinesDelayMin` alone (0.2 s) [documented:
+    the same page, "the game considers creatures to have no skill score for this"]. This is
+    the mine timer only: elsewhere a creature's Combat Skill stands for its Explosives
+    (`fnv_game::actor_values`). A player report from the original agrees:
+    enemies walking onto a frag mine blew up "nearly instantly regardless of skill level".
+  - **The player** (and a co-op guest's stand-in) [owner 2026-10-19: the player's Explosives
+    skill sets how long you have, about 3 s nominal]: the PROJ timer × (0.35 + 0.65 × the
+    player's Explosives ÷ 100), never below `fMinesDelayMin` [design, #1659; kept for the
+    player only by #6156]. For the frag mine that is 1.05 s at Explosives 0, 1.44 s at 20,
+    2.03 s at 50 and 3 s at 100. Under the documented formula the player would have 0.2 s
+    at 0 and 3.2 s at 100; whether the original's player takes that formula too is
+    observer check 6156-mine-fuse-by-who-sets-it-off.
+  - Why the player's curve: the linear timer × Explosives ÷ 100 [hypothesis] it replaced
+    gave a starting character (Explosives 10–20) 0.3–0.6 s, about two blinks of the light:
+    less than a human reaction and a step back, so a mine could not be escaped or disarmed
+    once it beeped. A third of the timer at 0 gives about a second; the skill adds the rest,
+    up to the whole timer at 100. That reason is about the player's reaction, so it does
+    not apply to NPCs or creatures.
   - The capture `cl_d_mines_live` (simulation.md §1), where a mine went off between 0.5
-    and 1.5 s after the player stepped on it, still fits at Explosives up to 23. That
-    save's Explosives was not recorded.
+    and 1.5 s after the player stepped on it, fits the player's curve at Explosives up to
+    23, and the documented formula at Explosives 10 to 43. That save's Explosives was not
+    recorded.
   - Once started, the fuse burns even if the actor leaves [design], and the light blinks
     and the countdown ticks for all of it.
 - **Tick and light** [owner 2026-10-19: live mines show the red-orange light; it blinks
