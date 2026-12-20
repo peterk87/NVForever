@@ -581,10 +581,27 @@ impl WorkerTextures {
 }
 
 /// The archive path a NIF texture path loads from: normalised, the PC's own form of it if
-/// any ([`pc_texture`]).
+/// any ([`pc_texture`]), and the `1stperson` twin when the named file is in no archive or
+/// loose folder and the twin is ([`missing_texture_twin`]).
 pub fn resolved_path(raw_path: &str, exists: impl Fn(&str) -> bool) -> String {
     let path = fnv_vfs::texture_path(raw_path);
-    pc_texture(&path, exists).unwrap_or(path)
+    let path = pc_texture(&path, &exists).unwrap_or(path);
+    missing_texture_twin(&path, &exists).unwrap_or(path)
+}
+
+/// The `1stperson` twin ([`first_person_texture`]) of a texture a model names, when the named
+/// file itself exists nowhere and the twin does; `None` when the named file exists (it is
+/// used) or neither does (the name stays, and fails to load as before). [observed (#9133):
+/// `OldWorldBlues - Main.bsa` holds only `1stpersonnvdlc03handteleporter.dds` and its
+/// maps, while the Transportalponder's world model names `nvdlc03handteleporter.dds`;
+/// hypothesis: the original draws the third-person and world model with the twin;
+/// docs/spec-notes/first-person-textures.md §5]
+pub fn missing_texture_twin(path: &str, exists: impl Fn(&str) -> bool) -> Option<String> {
+    let path = fnv_vfs::texture_path(path);
+    if exists(&path) {
+        return None;
+    }
+    first_person_texture(&path, exists)
 }
 
 fn resolved_texture_key(raw_path: &str, exists: impl Fn(&str) -> bool) -> String {
@@ -3201,6 +3218,27 @@ mod tests {
         assert_eq!(first_person_texture(r"textures\weapons\2handrifle\LaserRifle02.dds", exists), None);
         // Already a first-person texture: kept.
         assert_eq!(first_person_texture(r"textures\weapons\2handrifle\1stPersonLaserRifle01.dds", |_| true), None);
+    }
+
+    #[test]
+    fn a_missing_texture_falls_back_to_its_first_person_twin() {
+        use super::{missing_texture_twin, resolved_path};
+        let plain = r"textures\nvdlc03\weapons\1handpistol\nvdlc03handteleporter.dds";
+        let twin = r"textures\nvdlc03\weapons\1handpistol\1stpersonnvdlc03handteleporter.dds";
+        let named = r"NVDLC03\Weapons\1handpistol\NVDLC03HandTeleporter.dds";
+        // Plain present (twin too): the plain file is used.
+        let both = |p: &str| p == plain || p == twin;
+        assert_eq!(missing_texture_twin(named, both), None);
+        assert_eq!(resolved_path(named, both), plain);
+        // Plain missing, twin present: the twin.
+        let twin_only = |p: &str| p == twin;
+        assert_eq!(missing_texture_twin(named, twin_only).as_deref(), Some(twin));
+        assert_eq!(resolved_path(named, twin_only), twin);
+        // Both missing: the name is unchanged.
+        assert_eq!(missing_texture_twin(named, |_| false), None);
+        assert_eq!(resolved_path(named, |_| false), plain);
+        // A missing first-person name has no twin of its own.
+        assert_eq!(resolved_path(twin, |_| false), twin);
     }
     // Authored BC blocks, not game data: colour index zero selects the first RGB565
     // endpoint. DXT3 uses explicit 8/15 alpha, DXT5 endpoint96, DXT1 opaque colour.
