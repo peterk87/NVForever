@@ -2332,6 +2332,48 @@ fn a_patrol_walks_its_linked_references_in_order_once() {
     assert!(s.game.extra[&actor].package_goal_met);
 }
 
+/// #9092: a patrol that does not repeat and ends at an xMarkerHeading turns to its heading
+/// there (Sierra Petrovita's tour stops in Girdershade); at the points it walks on from it
+/// does not stop to turn.
+#[test]
+fn a_patrol_ending_at_an_xmarkerheading_turns_to_its_heading() {
+    let mut f = fixture();
+    for m in [M1, M3] {
+        let r = f.refs.refs.get_mut(&FormId(m)).unwrap();
+        r.base = FormId(0x34);
+        r.rot[2] = 2.0;
+    }
+    let mut s = sim(&f, &[R_PATROL]);
+    s.run(60.0);
+    let facings: Vec<f32> = s.events(R_PATROL).iter().filter_map(|e| match e {
+        AiEvent::ArrivalFacing { heading } => Some(*heading),
+        _ => None,
+    }).collect();
+    assert_eq!(facings, vec![2.0], "once, at the last point");
+    let a = &s.ai.agents[&FormId(R_PATROL)];
+    assert_eq!(a.activity, Activity::There);
+    assert!(a.face_to == Some(2.0) || (a.walker.heading - 2.0).abs() < 1e-3, "{:?} {}", a.face_to, a.walker.heading);
+    assert!(s.game.extra[&FormId(R_PATROL)].package_goal_met);
+}
+
+/// #9092: a patrol that waits out an idle time at an xMarkerHeading faces its heading
+/// while it waits (Sierra Petrovita's tour: one package, 8 s at each heading marker).
+#[test]
+fn a_patrol_waiting_at_an_xmarkerheading_faces_its_heading() {
+    let mut f = fixture();
+    {
+        let r = f.refs.refs.get_mut(&FormId(M2)).unwrap();
+        r.base = FormId(0x34);
+        r.rot[2] = 1.5;
+        r.patrol_idle = Some(5.0);
+    }
+    let mut s = sim(&f, &[R_PATROL]);
+    s.run(60.0);
+    let events = s.events(R_PATROL);
+    let wait = events.iter().position(|e| matches!(e, AiEvent::PatrolWait { patrol_point, .. } if patrol_point.0 == M2)).expect("waits at M2");
+    assert!(matches!(events.get(wait + 1), Some(AiEvent::ArrivalFacing { heading }) if *heading == 1.5), "{events:?}");
+}
+
 /// #5912: a patrol that does not repeat and ends at furniture with no idle time sits there
 /// (Pvt. Morales and her bench at Camp McCarran) and stays; furniture at a point it walks
 /// on from without an idle time is passed by.

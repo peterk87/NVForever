@@ -304,6 +304,12 @@ location, in cell (radius ignored), near reference; the radius is editable.
     Brotch at `CG03MrBrotchTeachMarker` (heading 22°, towards the desks) faced the lab
     bench, the heading he walked in with. Whether the original turns for a radius other
     than 0 (his `CG03MrBrotchGiveGOAT` has 20) is not known; ours turns for any.
+    A **Patrol** turns the same way at a heading-marker point where it **ends** (a patrol
+    that goes once) or **waits** out an idle time (`carry::patrol_on`, `arrived`;
+    #9092) [design]: Sierra Petrovita's Nuka-Cola tour (TTW, MS05, GirderShadeSierraHouse)
+    is a chain of one-point patrols to `XMarkerHeading` references 0x0A03A557-0x0A03A55A
+    [observed: `fnvtool world refs`]; she gave each stop's talk with her back to the
+    visitor. At a point it walks on from without waiting it does not stop to turn.
     [design, #2526: `fnv_ai::goal::location_reference`, `carry::marker_heading`]
     Near reference, near linked reference, near object ID and near object type share
     the destination-reference resolver. `Goal::Near` retains the selected reference
