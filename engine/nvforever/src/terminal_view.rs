@@ -150,7 +150,7 @@ fn show(
     if !drawn.entities.is_empty() || drawn.failed {
         return;
     }
-    let Some(model) = models.model_with_cpu(MONITOR_MODEL) else {
+    let Some(model) = models.model_with_cpu_pinned(MONITOR_MODEL) else {
         if !drawn.warned {
             warn!("terminal view: {MONITOR_MODEL} not loaded; the screen is drawn flat");
             drawn.warned = true;

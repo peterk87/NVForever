@@ -1250,7 +1250,7 @@ pub(crate) type GeometryKey = (u32, u64);
 type DrawnGeometry = Vec<(GeometryKey, AssetId<Mesh>)>;
 
 /// The path part of a cache key: the marks of the variants follow it (`model_key`, `|cpu`,
-/// `|swap…`, `|1stperson`, `|attachment`, `|actor-idle-…`). Archive paths hold no `|`.
+/// `|swap…`, `|1stperson`, `|attachment`, `|overlay`, `|actor-idle-…`). Archive paths hold no `|`.
 fn path_of_key(key: &str) -> &str {
     key.split_once('|').map_or(key, |(path, _)| path)
 }
@@ -1960,7 +1960,7 @@ impl ModelCtx<'_> {
     /// one (`crate::texture::first_person_texture`): the weapon in the arms rig's hands.
     #[track_caller]
     pub fn model_first_person(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
-        self.load_as(path, false, true, &[])
+        self.load_as(path, Asked { first_person: true, ..default() })
     }
 
     /// Like [`Self::model`] (or [`Self::model_first_person`]), with a record's alternate
@@ -1968,20 +1968,31 @@ impl ModelCtx<'_> {
     /// a copy of the model of its own, cached by the list. No list: the plain model.
     #[track_caller]
     pub fn model_swapped(&mut self, path: &str, first_person: bool, swaps: &[AltTexture]) -> Option<Arc<PreparedModel>> {
-        self.load_as(path, false, first_person, swaps)
+        self.load_as(path, Asked { first_person, swaps, ..default() })
     }
 
     #[track_caller]
     fn load(&mut self, path: &str, keep_cpu: bool) -> Option<Arc<PreparedModel>> {
-        self.load_as(path, keep_cpu, false, &[])
+        self.load_as(path, Asked { keep_cpu, ..default() })
+    }
+
+    /// [design] Close-up overlays have their own near camera, far from the player
+    /// camera that drives streaming. Pin their textures at the configured floor.
+    #[track_caller]
+    pub fn model_pinned(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
+        self.load_as(path, Asked { overlay: true, ..default() })
+    }
+
+    /// Like [`Self::model_pinned`], retaining CPU meshes for the monitor screen.
+    #[track_caller]
+    pub fn model_with_cpu_pinned(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
+        self.load_as(path, Asked { overlay: true, keep_cpu: true, ..default() })
     }
 
     #[track_caller]
-    fn load_as(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture]) -> Option<Arc<PreparedModel>> {
+    fn load_as(&mut self, path: &str, asked: Asked<'_>) -> Option<Arc<PreparedModel>> {
         let path = fnv_vfs::normalize(path);
-        // The first-person copy is kept apart from the model's own, and so is each
-        // retextured copy (by its list's hash).
-        let key = model_key(&path, keep_cpu, first_person, swaps);
+        let key = asked.cache_key(&path);
         if let Some(m) = self.cache.map.get(&key) {
             return m.clone();
         }
@@ -2002,7 +2013,7 @@ impl ModelCtx<'_> {
         let mut share = self.cache.shared_geometry(&path);
         let caller = std::panic::Location::caller();
         let started = std::time::Instant::now();
-        let prepared = self.prepare(&path, keep_cpu, first_person, swaps, &mut share);
+        let prepared = self.prepare(&path, asked, &mut share);
         note_main_thread_prepare(&path, caller, started.elapsed());
         let m = match prepared {
             Ok(m) => Some(Arc::new(m)),
@@ -2110,7 +2121,7 @@ impl ModelCtx<'_> {
         let mut share = self.cache.shared_geometry(&path);
         let asked = std::time::Instant::now();
         let (task, ticket) = crate::read_pool::spawn_at(priority, async move {
-            let m = prepare_into(&mut sink, &path, keep_cpu, first_person, &swaps, &mut share);
+            let m = prepare_into(&mut sink, &path, Asked { keep_cpu, first_person, swaps: &swaps, ..default() }, &mut share);
             crate::read_pool::record_ready(asked);
             (m, sink.out, share.drawn)
         });
@@ -2281,7 +2292,7 @@ impl ModelCtx<'_> {
         model
     }
 
-    fn prepare(&mut self, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture], share: &mut SharedGeometry) -> Result<PreparedModel, String> {
+    fn prepare(&mut self, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
         let mut stores = Stores {
             textures: StoreTextures { textures: &mut self.textures, data: &self.data, images: &mut self.images, formats: self.formats.as_deref() },
             meshes: &mut self.meshes,
@@ -2289,7 +2300,7 @@ impl ModelCtx<'_> {
             bindposes: &mut self.bindposes,
             morphs: &mut self.cache.morphs,
         };
-        prepare_into(&mut stores, path, keep_cpu, first_person, swaps, share)
+        prepare_into(&mut stores, path, asked, share)
     }
 }
 
@@ -2297,8 +2308,8 @@ impl ModelCtx<'_> {
 /// thread ([`Stores`]) or on a worker thread ([`Deferred`]), taking the meshes `share`
 /// offers where they are the same ([`SharedGeometry`]).
 /// A panic while preparing is that model's failure, not the game's (guard.rs).
-fn prepare_into(sink: &mut impl ModelSink, path: &str, keep_cpu: bool, first_person: bool, swaps: &[AltTexture], share: &mut SharedGeometry) -> Result<PreparedModel, String> {
-    crate::guard::guarded(|| prepare_unguarded(sink, path, Asked { keep_cpu, first_person, swaps, ..default() }, share))
+fn prepare_into(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
+    crate::guard::guarded(|| prepare_unguarded(sink, path, asked, share))
 }
 
 /// Which variant of a model [`prepare_unguarded`] makes: the marks of its cache key
@@ -2309,6 +2320,7 @@ struct Asked<'a> {
     keep_cpu: bool,
     /// The first-person form of the textures.
     first_person: bool,
+    overlay: bool,
     /// A record's alternate textures.
     swaps: &'a [AltTexture],
     /// Capture the scene graph for [`ModelCtx::model_for_attachment`].
@@ -2320,11 +2332,23 @@ struct Asked<'a> {
     bytes: Option<&'a [u8]>,
 }
 
+impl Asked<'_> {
+    fn cache_key(self, path: &str) -> String {
+        let mut key = model_key(path, self.keep_cpu, self.first_person, self.swaps);
+        // A world cache hit would bypass the texture requests that pin shared
+        // images and queue already-low ones for restoration in stream_census.
+        if self.overlay { key.push_str("|overlay"); }
+        key
+    }
+
+    fn texture_scope(self) -> crate::texture::StreamScope {
+        crate::texture::stream_scope(!self.first_person && !self.overlay)
+    }
+}
+
 fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, share: &mut SharedGeometry) -> Result<PreparedModel, String> {
-    let Asked { keep_cpu, first_person, swaps, attachments, external, bytes: given } = asked;
-    // Texture streaming (texture.rs `stream_scope`): a world model's textures may start low;
-    // a first-person model's are pinned at their floor. Nothing while streaming is off.
-    let _streams = crate::texture::stream_scope(!first_person);
+    let Asked { keep_cpu, first_person, swaps, attachments, external, bytes: given, .. } = asked;
+    let _streams = asked.texture_scope();
 
     let game = sink.data().clone();
     // Where this file's time goes, for the exit's summary (#3149).
@@ -3385,6 +3409,46 @@ mod bc5_model_tests {
     use crate::tangents::Tangents;
     use crate::texture::bc5_tests::{OwnedData, triangle};
     use bevy::render::render_resource::TextureFormat;
+
+    #[test]
+    fn overlay_pins_new_and_previously_streamed_textures() {
+        use crate::texture::{self, TextureUsage, bc5_tests::dds};
+        let _streaming = texture::streaming_for_test(true);
+        let owned = OwnedData::new();
+        let bytes = dds(b"DXT5", 64, 64, 7, &[255; 5488]);
+        std::fs::write(owned.root().join("textures/old.dds"), bytes).unwrap();
+        let path = r"textures\old.dds";
+        for keep_cpu in [false, true] {
+            let world = Asked { keep_cpu, ..default() };
+            let overlay = Asked { overlay: true, ..world };
+            assert_ne!(world.cache_key("a.nif"), overlay.cache_key("a.nif"));
+            for shared in [false, true] {
+                let mut cache = TextureCache::default();
+                let mut images = Assets::default();
+                let load = |cache: &mut TextureCache, images: &mut Assets<Image>, asked: Asked<'_>| {
+                    let _scope = asked.texture_scope();
+                    cache.get(path, true, &owned.data, images, None).unwrap()
+                };
+                if shared {
+                    load(&mut cache, &mut images, world);
+                    let r = cache.residency(path, TextureUsage::Color).unwrap();
+                    assert!(r.streamed);
+                    assert_eq!(r.top_level, r.floor + 2);
+                }
+                let handle = load(&mut cache, &mut images, overlay);
+                let census = cache.stream_census(&images);
+                let r = cache.residency(path, TextureUsage::Color).unwrap();
+                assert!(!r.streamed);
+                assert_eq!(census.restore.len(), usize::from(shared));
+                if shared {
+                    assert_eq!(census.restore[0].id, handle.id());
+                    assert_eq!(census.restore[0].floor, r.floor);
+                } else {
+                    assert_eq!(r.top_level, r.floor);
+                }
+            }
+        }
+    }
 
     #[test]
     fn deferred_and_store_model_sinks_select_the_same_normal_role() {

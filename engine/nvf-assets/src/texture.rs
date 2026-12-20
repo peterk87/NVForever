@@ -653,6 +653,28 @@ pub fn set_streaming(on: bool) {
     STREAMING.store(on, Ordering::Relaxed);
 }
 
+/// Serialize changes to the process-wide setting and restore it before unlocking.
+#[cfg(test)]
+pub(crate) fn streaming_for_test(on: bool) -> impl Drop {
+    use std::sync::{MutexGuard, PoisonError};
+
+    static STREAMING_LOCK: Mutex<()> = Mutex::new(());
+    struct Restore {
+        prev: bool,
+        _lock: MutexGuard<'static, ()>,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_streaming(self.prev);
+        }
+    }
+
+    let lock = STREAMING_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let restore = Restore { prev: streaming(), _lock: lock };
+    set_streaming(on);
+    restore
+}
+
 /// Whether texture streaming's start rule is on ([`set_streaming`]).
 pub fn streaming() -> bool {
     STREAMING.load(Ordering::Relaxed)
