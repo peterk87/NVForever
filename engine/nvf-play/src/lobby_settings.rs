@@ -215,7 +215,7 @@ lobby_rows! {
     "Progression" {
         own_switch "quest-sync" {
             label: "Share quest progress with the host",
-            note: "On: joining a lobby shares the host's quest progress with your character without asking. Off: it does not. Asked until you answer once.",
+            note: "On: joining a lobby shares the host's quest progress with your character without asking. Off: stages and objectives stay out of your save, but you still get quest rewards. Asked until you answer once.",
             default: false,
             requires: []
         }

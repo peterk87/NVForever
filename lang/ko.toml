@@ -3060,7 +3060,7 @@ name = "한국어"
 "Friendly fire" = "아군 피해"
 "On: players' hits hurt other players and their companions. Off: they do not. The host's choice counts for all." = "켜면 플레이어의 공격이 다른 플레이어와 그 동료에게 피해를 줍니다. 끄면 피해를 주지 않습니다. 호스트의 설정을 모두에게 적용합니다."
 "Share quest progress with the host" = "호스트와 퀘스트 진행 공유"
-"On: joining a lobby shares the host's quest progress with your character without asking. Off: it does not. Asked until you answer once." = "켜면 로비에 참가할 때 확인 없이 호스트의 퀘스트 진행 상황을 내 캐릭터에 반영합니다. 끄면 반영하지 않습니다. 한 번 응답할 때까지 확인 메시지를 표시합니다."
+"On: joining a lobby shares the host's quest progress with your character without asking. Off: stages and objectives stay out of your save, but you still get quest rewards. Asked until you answer once." = "켜면 로비에 참가할 때 확인 없이 호스트의 퀘스트 진행 상황을 내 캐릭터에 반영합니다. 끄면 단계와 목표는 내 저장에 반영하지 않지만 퀘스트 보상은 그대로 받습니다. 한 번 응답할 때까지 확인 메시지를 표시합니다."
 "Set by the host." = "호스트가 설정합니다."
 "Only a guest's game uses this." = "게스트의 게임에서만 사용합니다."
 

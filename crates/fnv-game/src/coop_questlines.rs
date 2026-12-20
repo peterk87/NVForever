@@ -369,6 +369,18 @@ impl crate::game::Game<'_> {
         sync.takes(lines)
     }
 
+    /// Whether this character takes the host's quest completion reward (XP, caps, and the
+    /// "Quest completed" line) for `q` (`None`: loose script XP that names no quest) by its
+    /// [`QuestSync`] (design §3). Sync off still takes every quest's reward and loose script
+    /// XP; otherwise this matches [`Self::coop_takes_quest`] (a sat-out line with sync on
+    /// gets none).
+    pub fn coop_takes_quest_reward(&self, q: Option<FormId>) -> bool {
+        if self.player.quest_sync.on == Some(false) {
+            return true;
+        }
+        self.coop_takes_quest(q)
+    }
+
     /// The shown names of this character's shared quests part way through, in its lines
     /// `within` (0: every quest) (design §4). `own` is its own game's quests (at join).
     pub fn coop_sync_in_progress(&self, own: &BTreeMap<FormId, QuestState>, within: Mask) -> Vec<String> {

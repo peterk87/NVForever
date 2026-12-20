@@ -447,6 +447,38 @@ fn a_guests_quest_sync_choice_filters_per_line_and_saves_with_its_character() {
     assert_eq!(other.player.quest_sync, guest.player.quest_sync);
 }
 
+/// Quest sharing off still takes completion rewards (XP, caps, "Quest completed") and loose
+/// script XP, while stages and hand-outs stay off; a sat-out line with sharing on still gets
+/// none of it (docs/design/coop-quest-sync.md §3).
+#[test]
+fn quest_sharing_off_still_takes_completion_rewards_but_a_sat_out_line_does_not() {
+    use fnv_game::coop_questlines::index;
+    let f = fixture();
+    let mut guest = game(&f);
+    let main = index("main").unwrap();
+    // Not chosen yet: rewards follow coop_takes_quest.
+    assert!(guest.coop_takes_quest_reward(Some(FormId(MAIN))));
+    assert!(guest.coop_takes_quest_reward(Some(FormId(SIDE))));
+    assert!(guest.coop_takes_quest_reward(None));
+    // Sharing on, main line sat out: sat-out line gets no reward; normal quest and loose
+    // script XP do.
+    guest.player.quest_sync.on = Some(true);
+    guest.player.quest_sync.set_sat_out(main, true);
+    assert!(!guest.coop_takes_quest_reward(Some(FormId(MAIN))), "sat-out line with sync on");
+    assert!(guest.coop_takes_quest_reward(Some(FormId(SIDE))), "normal synced quest");
+    assert!(guest.coop_takes_quest_reward(None), "loose script XP with sync on");
+    // Sharing off: completion rewards and loose script XP are taken for every quest (even
+    // lines marked sat_out, which apply only when sync is on), while coop_takes_quest stays
+    // false for stages and hand-outs.
+    guest.player.quest_sync.on = Some(false);
+    assert!(guest.coop_takes_quest_reward(Some(FormId(SIDE))), "sync off still takes quest rewards");
+    assert!(guest.coop_takes_quest_reward(Some(FormId(MAIN))), "sat_out waits for sync on");
+    assert!(guest.coop_takes_quest_reward(None), "sync off still takes loose script XP");
+    assert!(!guest.coop_takes_quest(Some(FormId(SIDE))), "sync off still skips stages and hand-outs");
+    assert!(!guest.coop_takes_quest(Some(FormId(MAIN))));
+    assert!(!guest.coop_takes_quest(None));
+}
+
 /// The host's record of where each guest character was (shared progression): kept per
 /// character, refused for no character or a place that is not a place, and it replaces the
 /// character's own earlier place only.

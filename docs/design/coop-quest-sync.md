@@ -95,20 +95,27 @@ a guest that wants it host only sits out `main` and the four branches.
 
 ## 3. What a sat-out line (or sync off) means
 
-For a quest whose lines are sat out, or every quest while sync is off, the guest:
+For a quest whose lines are sat out (while sync is on), or every quest while sync is off,
+the guest:
 
 - claims no stage (the host leaves it out of the offer, and the guest turns down any that
-  still comes: `StageResult` not taken), so its own save keeps its own stage;
-- takes no quest XP, caps or hand-outs the host's quest brings (`Progress::Reward`,
-  `Progress::Gift` naming that quest; with sync off, also the host's script XP and
-  hand-outs that name no quest), and no "Quest completed / failed" line;
+  still comes: `StageResult` not taken), so its own save keeps its own stage and objectives,
+  and takes no hand-outs (`Progress::Gift`, including plain hand-outs that name no quest
+  when sync is off);
+- with **sync off**, still takes the host's quest completion XP, caps, loose script XP
+  (`Progress::Reward`), and the "Quest completed" line (`Progress::QuestEnded`, completed
+  only — not "Quest failed"), each exactly once when the host gets them (`Game::coop_takes_quest_reward`);
+  for a **sat-out line** (sync on), takes none of it (no quest XP, caps, hand-outs, or
+  "Quest completed / failed" line);
 - keeps the quest in its Pip-Boy list as the host's world shows it (it plays that world);
   a quest of a sat-out line (sync on) has "Sitting out: not shared with your own save"
   under its objectives instead of the shared line.
 
-**Change from before:** answering No to the join question used to stop only the stage
-claims; the host's quest XP and caps still came. Off now means off for all quest
-progress (the toggle's meaning). Kill XP and hit credit are not quest progress and still
+**Change from before:** turning sync off keeps the guest's own save free of the host's
+stages, objectives and hand-outs while still giving the guest the host's quest completion
+XP, caps, loose script XP and "Quest completed" line, each exactly once as the host gets
+them. Sitting a line out while sync is on still skips all of it (stages, hand-outs, XP,
+caps and completed/failed lines). Kill XP and hit credit are not quest progress and still
 come.
 
 Stages already claimed before the choice stay in the ledger and replay at the next load

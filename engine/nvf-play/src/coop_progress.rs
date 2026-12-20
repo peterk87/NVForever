@@ -659,8 +659,9 @@ fn take_inbox(
                 };
                 let name = rt.game.data.name(FormId(quest));
                 let host = host_name.as_deref().unwrap_or("The host").to_string();
-                // Sync off, or the quest's line sat out (docs/design/coop-quest-sync.md §3).
-                if !rt.game.coop_takes_quest((FormId(quest) != fnv_game::coop_rewards::SCRIPT_XP).then_some(FormId(quest))) {
+                // A sat-out line (sync on) skips the reward; sync off still takes completion
+                // XP, caps and loose script XP (docs/design/coop-quest-sync.md §3).
+                if !rt.game.coop_takes_quest_reward((FormId(quest) != fnv_game::coop_rewards::SCRIPT_XP).then_some(FormId(quest))) {
                     info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): not taken, this player does not sync it");
                     continue;
                 }
@@ -742,9 +743,11 @@ fn take_inbox(
                     info!("co-op: the host {how} {name}: told already");
                     continue;
                 }
-                // Listed as the host's world has it, but not this player's quest to be told
-                // of (docs/design/coop-quest-sync.md §3).
-                if !rt.game.coop_takes_quest(Some(FormId(quest))) {
+                // Listed as the host's world has it; sync off still gets the "Quest completed"
+                // line (not "Quest failed"), while a sat-out line gets neither
+                // (docs/design/coop-quest-sync.md §3).
+                let takes = if failed { rt.game.coop_takes_quest(Some(FormId(quest))) } else { rt.game.coop_takes_quest_reward(Some(FormId(quest))) };
+                if !takes {
                     info!("co-op: the host {how} {name}: no line, this player does not sync it");
                     continue;
                 }
