@@ -140,7 +140,13 @@ screen's height):
 - **The merchant's goods and caps** are its merchant container's (the XMRC of its
   reference) [observed: Chet's `VendorContainerChet` holds his stock and two vendor caps
   lists of 300; his own inventory holds a few items and pocket change]. The merchant's
-  own inventory is not offered [hypothesis]. Without a merchant container, the actor's
+  own inventory is not offered [hypothesis]. Its own **caps** count, though: the merchant
+  pays from its container's caps first, then its own, and caps it is paid go into its
+  container [hypothesis, #9033: the Sink CIU (Old World Blues, NPC_ 0x0100F061) carries
+  CNTO Caps001 × 10000 in its own inventory and its merchant container
+  `NVDLC03SinkVendorContainerREF` is a `Footlocker01Empty` with no CNTO, so it could never
+  pay; caravan already counts an actor's own caps and its container's (caravan.md §3).
+  Whether the original adds the two for every vendor: observer check 9033-merchant-own-caps]. Without a merchant container, the actor's
   own inventory is used [design], less what the actor has equipped (the weapon in its
   hands, the armour it wears; a stack with one unit equipped is left out whole)
   [design, #6941: the Traveling Merchant `VES09Merchant01REF` near Boulder City has no

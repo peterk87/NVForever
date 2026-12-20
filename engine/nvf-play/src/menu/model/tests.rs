@@ -831,6 +831,44 @@ fn barter_offers_the_merchants_owned_loose_items() {
     assert!(!rows.iter().any(|(n, _)| *n == "Platinum Chip" || *n == "Paradise Lost"), "{rows:?}");
 }
 
+/// A merchant pays from its merchant container's caps, then its own: the Sink CIU's 10000
+/// caps are in its own inventory and its container is an empty footlocker (#9033). Caps it
+/// is paid go into its stock.
+#[test]
+fn barter_merchant_pays_from_its_own_caps_when_its_stock_has_none() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    // A second box stands in for the merchant (its own 200 caps); the stock is emptied.
+    let (merchant, stock) = (FormId(OWNED_BOX_REF), FormId(BOX_REF));
+    w.remove_item(stock, FormId(CAPS), 200).unwrap();
+    assert_eq!((count(&mut w, BOX_REF, CAPS), count(&mut w, OWNED_BOX_REF, CAPS)), (0, 200));
+    let mut m = MenuModel::open_barter(&mut w, merchant, stock, FormId(CAPS), 100.0, 0).unwrap();
+    assert_eq!(m.trade.as_ref().unwrap().purse[Side::Container as usize], 200, "its own caps count");
+    let before = count(&mut w, 0x14, CAPS);
+    select(&mut m, Side::Player, "Pistol");
+    m.apply(&mut w, Command::One);
+    m.apply(&mut w, Command::Accept);
+    let got = count(&mut w, 0x14, CAPS) - before;
+    assert!(got > 0, "the merchant paid: {:?}", m.status);
+    assert_eq!((count(&mut w, BOX_REF, CAPS), count(&mut w, OWNED_BOX_REF, CAPS)), (0, 200 - got), "from its own caps");
+    // The stock's caps are spent first; its own only for the rest.
+    w.add_item(stock, FormId(CAPS), 1).unwrap();
+    let mut m = MenuModel::open_barter(&mut w, merchant, stock, FormId(CAPS), 100.0, 0).unwrap();
+    assert_eq!(m.trade.as_ref().unwrap().purse[Side::Container as usize], 201 - got);
+    select(&mut m, Side::Player, "Aid");
+    m.apply(&mut w, Command::One);
+    m.apply(&mut w, Command::Accept);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 0, "the stock's cap went first: {:?}", m.status);
+    // What the player pays goes into the stock.
+    let mut m = MenuModel::open_barter(&mut w, merchant, stock, FormId(CAPS), 100.0, 0).unwrap();
+    let own = count(&mut w, OWNED_BOX_REF, CAPS);
+    select(&mut m, Side::Container, "tin can");
+    m.apply(&mut w, Command::One);
+    m.apply(&mut w, Command::Accept);
+    assert!(count(&mut w, BOX_REF, CAPS) > 0, "{:?}", m.status);
+    assert_eq!(count(&mut w, OWNED_BOX_REF, CAPS), own);
+}
+
 /// A merchant also sells the goods of the containers in its cell that a faction of it
 /// with Allow Sell owns, or that it owns and a script moved there from the cell they were
 /// authored in (#6167: Gun Runners' Arsenal's vendor chests); bought from its stock
