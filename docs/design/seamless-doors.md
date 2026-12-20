@@ -152,6 +152,13 @@ teleport leads to a third door: REPCONMainDoor 0x00087A6B and 0x000CAEB5. [obser
 
 ## 5. Activation
 
+Set `NVF_DOOR_PREWARM=0` before launch to keep the original door pipeline behaviour
+[design, #8317]. This leaves the Seamless doors setting alone. The game makes this
+choice once when building the schedules. Restart after changing it.
+On macOS, iOS and iPadOS (`apple_metal`), the game keeps the original path even with
+`NVF_DOOR_PREWARM=1` because Metal can block the render thread while creating pipelines.
+Other platforms enable the optimization by default in play mode.
+
 E on a load door, with the row on and no co-op session, goes one of three ways [design,
 #5771]:
 
@@ -186,9 +193,15 @@ conversation or greeting starts and nobody fights (`seamless::world_runs`, nvfor
 hold, the staging) is real time, as the loading screen's, so it goes on. [owner
 2026-12-06, #5771: hostiles shot the player during the fade]
 
+While an unseen interior is staged, `door_prewarm.rs` requests the material, depth and
+shadow pipelines its meshes will need [design, #8317]. It uses the player's view with
+the indoor layout and gives late uploads up to eight attempts once the place is ready.
+It draws nothing and leaves `seen` and the wait below alone. With prewarming disabled
+the game installs no request system.
+
 After the swap the place entered must be drawn before it is seen [design, #5771; the owner,
 2026-12-05: "sometimes when loading inside a building or walking out, everything is still
-grey"]. A place never drawn in this run has its meshes' pipelines made as it first shows,
+grey"]. A place never drawn in this run can still need pipelines as it first shows,
 and until then the view keeps the clear colour [observed 2026-12-05: 47 pipelines asked as
 the Prospector Saloon first showed after a cut, the view a flat grey for over a second; 86
 out of the General Store, the ground missing for 2.5 s]. Drawn means what a loading screen
