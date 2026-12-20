@@ -1173,6 +1173,7 @@ fn adding_an_actor_reads_the_drawn_ground_without_a_query_rebuild() {
 /// #3428: a placed item of several dynamic bodies (the teddy bear) becomes one dynamic
 /// body, which the grab key can hold; a fixture of several (a hanging lamp, base STAT or
 /// ACTI) is left for `hold_jointed`; an item of one body or with a fixed part is left too.
+/// #9037: so is a moveable static of exactly two.
 #[test]
 fn a_jointed_item_is_joined_and_a_jointed_fixture_is_not() {
     let part = |x: f32, motion: Motion| CollisionObject { node_transform: Iso { translation: [x, 0.0, 0.0], rotation: Iso::IDENTITY.rotation }, mass: 1.0, ..object(2.0, motion) };
@@ -1187,13 +1188,25 @@ fn a_jointed_item_is_joined_and_a_jointed_fixture_is_not() {
         prepare::join_jointed_item(Some(sig), &mut fixture, &mut tallies);
         assert_eq!(fixture.len(), 3, "{}", String::from_utf8_lossy(&sig));
     }
+    // #9037: a moveable static of two dynamic bodies (the bucket and its handle) is joined;
+    // one of three (a skeleton's limb) or with a fixed part is not.
+    let mut bucket = vec![part(0.0, Motion::Dynamic), part(5.0, Motion::Dynamic)];
+    prepare::join_jointed_item(Some(*b"MSTT"), &mut bucket, &mut tallies);
+    assert_eq!((bucket.len(), bucket[0].motion), (1, Motion::Dynamic));
+    let mut lamp = vec![part(0.0, Motion::Dynamic), part(5.0, Motion::Static)];
+    prepare::join_jointed_item(Some(*b"MSTT"), &mut lamp, &mut tallies);
+    assert_eq!(lamp.len(), 2);
+    let mut pair_stat = vec![part(0.0, Motion::Dynamic), part(5.0, Motion::Dynamic)];
+    prepare::join_jointed_item(Some(*b"STAT"), &mut pair_stat, &mut tallies);
+    assert_eq!(pair_stat.len(), 2, "only a moveable static's pair");
+    assert_eq!(tallies, vec!["jointed_item_joined", "jointed_pair_joined"]);
     let mut no_base = bear();
     prepare::join_jointed_item(None, &mut no_base, &mut tallies);
     assert_eq!(no_base.len(), 3);
     let mut with_fixed = vec![part(0.0, Motion::Dynamic), part(5.0, Motion::Static)];
     prepare::join_jointed_item(Some(*b"MISC"), &mut with_fixed, &mut tallies);
     assert_eq!(with_fixed.len(), 2);
-    assert_eq!(tallies.len(), 1);
+    assert_eq!(tallies.len(), 2);
 }
 
 #[test]

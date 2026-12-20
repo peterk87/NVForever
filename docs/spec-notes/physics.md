@@ -734,6 +734,16 @@ display case, and a resting dropped item not woken by `SetPos` (§4.3, `pc_drop_
   the grab key holds it, and shots and blasts move it (#3428). One posed from its XRGD
   (the bear south of Goodsprings, 00172D8B, lying as its designer left it) is joined in
   that pose.
+- A placed **moveable static of exactly two dynamic bodies** and nothing else is joined
+  the same way (tallied `jointed_pair_joined`, #9037) [design]: the bucket and its handle
+  (`clutter\junk\bucket01.nif`), the flat mop (`flatmop01.nif`), the globe on its stand
+  (`globe01.nif`) and the gory spine pieces (`gorycorpseparts.nif`, `…02`). Held, TTW's
+  Jury Street bucket (0x0A0CC329, `zJuryStreetGrocer`, stacked on a pot on a milk crate)
+  stayed in the air once the pot was gone and the trap's balls could not knock it over
+  (player report). Moveable statics of three or more (skeletons, gore) stay held below
+  [observed: `fnvtool collide objects` over `Fallout - Meshes.bsa` and
+  `Fallout3 - Meshes.bsa`, matched with every placed MSTT of FalloutNV.esm and of TTW's
+  interiors whose model is only dynamic bodies, 2026-12-20].
 - Any other placed reference with **two or more dynamic bodies keeps them keyframed** at its
   placement (`hold_jointed` in `phys/prepare.rs`; tallied `jointed_held`): solid where it
   is drawn, never moving [engineering choice until constraints are modelled for placed
