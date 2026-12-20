@@ -185,3 +185,16 @@ nif.xml NiCamera, its frustum fields (`schemas/nif/scene.json` NiCamera); observ
 horizontal angle of a 4:3 view, the vertical angle kept at other aspects ("Hor+", §3)
 [hypothesis: the observed 75° equals the default FOV setting, which §3 measured as 4:3
 horizontal]. It holds the angle to 15–120° [design: #6909].
+
+## 6. Explosion shake: overlapping shakes
+
+An explosion near the player shakes the view for a moment (`nvf-play` `shake`; its
+strength and length are ours [design], the original's not measured). When several shakes
+overlap, the view shakes as hard as the strongest of them is at that moment; they do not
+add up [hypothesis: #9055; observer check 9055-overlapping-explosion-shakes]. Until
+#9055 they added up, capped at twice one full shake. A script that places an explosion
+on every frame then held the view at that cap: Mothership Zeta's ship battle
+(`DLC05BridgeStarSpinSCRIPT`) places `DLC05FF01cartShake` on every frame for 60 s
+[documented: Zeta.esm, the script's source text; observed: player report R-J3Q8V88R].
+With the strongest-one rule the same explosion placed again and again holds one steady
+shake of that explosion's strength.
