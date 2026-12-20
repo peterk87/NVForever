@@ -82,6 +82,7 @@ mod game_clock;
 mod title_menu_group;
 mod jip_remove_filters;
 mod itr_eligible_perks_ex;
+mod add_perk_rank;
 mod key_button_events;
 mod itr_jump_start;
 mod itr_weapon_events;

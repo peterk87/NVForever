@@ -37,6 +37,19 @@ Animal Control, Bug Stomper, Lord Death …) with a ShowMessage, `UnlockChalleng
 next tier, `RemoveRecurringFromChallenge` once a perk's last rank is given, or
 `AddAchievement`.
 
+**The rank in a challenge perk's message (#9168).** A perk-giving reward script stores
+AddPerk's result in a local variable and passes that variable to the ShowMessage whose
+text names the perk's rank, after a HasPerk check against the last rank [observed:
+FalloutNV.esm SCPT 0x0015EABB, Animal Control, decompiled with `fnvtool script
+decompile`; AddPerk's result stored the same way in SCPT 0x0015EAB4, 0x0015EABA-0x0015EABD,
+0x0015EAC0, 0x0015EACC, 0x0016577E, 0x00167721 and two in TaleOfTwoWastelands.esm]. So
+AddPerk returns the rank the actor holds after the call: 1, 2, 3 as each rank is given,
+the last rank again when there is none left to give, the rank held (0 if none) when a
+co-op guest is refused a companion perk, and 1 for a teammate perk (`forTeammates`
+nonzero, no ranks) [hypothesis: from the scripts' use; the GECK wiki gives AddPerk no return
+value. Until #9168 ours returned 0 and every such message said Rank 0 (a player's report)].
+The original's message not read yet: observer check 9168-challenge-perk-rank-message.
+
 The value meanings are read off the records against their descriptions; no document
 gives them [observed unless marked]:
 

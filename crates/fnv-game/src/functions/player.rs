@@ -54,41 +54,52 @@ pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     yes(g.player.perks.contains_key(&perk))
 }
 
+/// AddPerk gives one rank more, up to the perk's last, and returns the rank the target
+/// holds after the call (at its last rank already: that rank; a perk not given: the rank
+/// held, 0 when none) [hypothesis: from the scripts' use, #9168: the challenge reward
+/// scripts (FalloutNV.esm SCPT 0x0015EABB and ten more) store AddPerk's result and pass
+/// it to the ShowMessage that names the rank; the GECK wiki names no return
+/// value; the original's message not yet read: observer check 9168].
 pub fn add_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let perk = a.form(0)?;
     if r != FormId::PLAYER_REF {
         let max = g.data.perks.get(&perk).map_or(1, |p| p.ranks.max(1));
         let rank = g.extra.entry(r).or_default().perks.entry(perk).or_default();
-        if *rank >= max {
-            return none();
+        if *rank < max {
+            *rank += 1;
+            tracing::info!("perks: {} gains {} (rank {rank})", g.data.name(r), g.data.name(perk));
         }
-        *rank += 1;
-        tracing::info!("perks: {} gains {} (rank {rank})", g.data.name(r), g.data.name(perk));
-        return none();
+        return rank_value(*rank);
     }
     // A companion perk (a personal quest's) is the host's alone [design]: a co-op guest's game never
     // gives it, nor its own world replaying what it claimed as a guest (`crate::coop_uniques`).
     let teammates = a.num_or(1, 0.0) != 0.0;
     if !teammates && (g.coop_guest || g.coop_replaying) && g.coop_uniques().is_companion_perk(perk) {
         tracing::info!("co-op: {} is a companion perk, the host's alone: not given to this guest", g.data.name(perk));
-        return none();
+        return rank_value(g.player.perks.get(&perk).copied().unwrap_or(0));
     }
     if teammates {
         g.player.teammate_perks.insert(perk);
-    } else {
-        let before = g.player.perks.get(&perk).copied().unwrap_or(0);
-        crate::perks::gain_rank(g, perk);
-        let after = g.player.perks.get(&perk).copied().unwrap_or(0);
-        if after != before {
-            if g.story_counts(ctx) {
-                g.coop_story.record_perk(perk, before);
-                tracing::info!("co-op story: {} gave the player perk {}", ctx.unit, g.data.name(perk));
-            }
-            g.perk_event(perk, true, before, after);
-        }
+        // The teammate perks have no ranks: held is rank 1 [hypothesis].
+        return rank_value(1);
     }
-    none()
+    let before = g.player.perks.get(&perk).copied().unwrap_or(0);
+    crate::perks::gain_rank(g, perk);
+    let after = g.player.perks.get(&perk).copied().unwrap_or(0);
+    if after != before {
+        if g.story_counts(ctx) {
+            g.coop_story.record_perk(perk, before);
+            tracing::info!("co-op story: {} gave the player perk {}", ctx.unit, g.data.name(perk));
+        }
+        g.perk_event(perk, true, before, after);
+    }
+    rank_value(after)
+}
+
+/// A perk's rank as a script value.
+fn rank_value(rank: u8) -> Result<Value, String> {
+    Ok(Value::Num(rank.into()))
 }
 
 pub fn remove_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
