@@ -236,6 +236,13 @@ conditions are run on.
   current position, heard by the station's template, while it is enabled and in the
   player's cell or worldspace. The filter on lines the actor is not the speaker of
   [documented: SetNPCRadio] is not built.
+- A dead actor made a radio is silent (#8292) [hypothesis: the original not checked].
+  The Enclave eyebots (`CrEyebotEnclave`, Fallout3.esm/TTW) broadcast through an
+  ability whose effect script `EnclaveBroadcastEffectSCRIPT` runs `SetNPCRadio 1
+  RadioEnclaveREF` on ScriptEffectStart when `GetDead == 0`, and `SetNPCRadio 0` only
+  on ScriptEffectFinish [observed: fnvtool]. A death does not end an ability here, so
+  the station would play on from the corpse; the engine skips dead actors instead, and
+  keeps the actor's station, so one brought back plays again.
 - One programme per station, shared by its receivers; it starts when one of its
   receivers is first heard and runs on from then, heard or not [design]. A receiver that
   starts while a line is under way joins at the point reached (the file is sought to it)

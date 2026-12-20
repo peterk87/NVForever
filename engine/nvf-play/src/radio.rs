@@ -492,6 +492,8 @@ pub struct Radio {
     loudness: [(f64, u64); 2],
     pub heard: BTreeSet<u32>,
     pub npc_heard: BTreeSet<u32>,
+    /// Actors whose SetNPCRadio station fell silent at their death, logged once (#8292).
+    pub npc_silent: BTreeSet<u32>,
     pub songs: u32,
     pub dj_lines: u32,
     pub silent_lines: u32,
@@ -968,6 +970,16 @@ fn play(
         for (&actor, &station_ref) in &rt.game.radio.npc_radios {
             let Some(base) = places.base_of(station_ref.0) else { continue };
             let Some(s) = sim.world.peek(actor) else { continue };
+            // A dead actor broadcasts nothing (#8292): the Enclave eyebots' radio is an
+            // ability (EnclaveBroadcastEffectSCRIPT) that starts it while not dead and
+            // stops it only when the effect ends, which a death does not do here
+            // [hypothesis: the original's eyebots fall silent; docs/spec-notes/radio.md].
+            if rt.game.is_dead(actor) {
+                if radio.npc_silent.insert(actor.0) {
+                    info!("radio: {actor} is dead: its {} (SetNPCRadio) is silent", name(&places, base));
+                }
+                continue;
+            }
             let here = match (space, s.cell) {
                 (Space::Interior(c), Some(cell)) => c == cell.0,
                 (Space::World(w), Some(cell)) => pw.index.cells.get(&cell.0).and_then(|c| c.world) == Some(w),
