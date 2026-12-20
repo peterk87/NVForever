@@ -48,7 +48,8 @@ pub struct Lu3State {
     /// CopyFaceGenFrom's backup of an actor's look before its first copy, to undo it:
     /// its race, its sex and how many face matches it had.
     pub face_backup: HashMap<FormId, (Option<FormId>, bool, usize)>,
-    /// The player's cell at the last frame, for OnCellEnter and OnCellExit.
+    /// The player's cell at the last frame, for OnCellEnter and OnCellExit; `None` in a
+    /// game just started or loaded, so its first cell is entered (`Game::lu3_tick`).
     pub last_cell: Option<FormId>,
 }
 
@@ -72,12 +73,18 @@ impl Game<'_> {
     /// Each frame (`Game::tick`): the player's cell changed, so OnCellExit with the cell
     /// left, then OnCellEnter with the cell entered [documented: the pages, "when the
     /// player changes cells"; hypothesis: the exit first]. Exterior cells count when the
-    /// player crosses their borders [documented: OnCellEnter's note]. Nothing the first
-    /// frame (no cell left yet) [hypothesis].
+    /// player crosses their borders [documented: OnCellEnter's note]. The first frame the
+    /// player is in a cell after a game starts or a save loads (`last_cell` is not carried
+    /// across a load, `Game::take_session`) sends OnCellEnter with that cell and no
+    /// OnCellExit, as the player came from no cell [hypothesis, #8969: Desert Natural
+    /// Weathers sets its quest's worldspace only from its OnCellEnter handler, registered
+    /// in MenuMode 4 under GetGameRestarted, and its weather shuffle reads it; with nothing
+    /// sent there the shuffle did nothing until the player crossed a cell border. Observer
+    /// check 8969-cell-enter-after-load].
     pub(crate) fn lu3_tick(&mut self) {
         let now = self.cell_of(FormId::PLAYER_REF);
         let was = std::mem::replace(&mut self.lu3.last_cell, now);
-        if now == was || was.is_none() {
+        if now == was {
             return;
         }
         if let Some(c) = was {

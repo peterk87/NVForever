@@ -294,11 +294,15 @@ fn world_and_deprecated() {
 fn cell_events_follow_the_player() {
     let f = fixture();
     let mut g = game(&f);
-    q(&mut g, "SetEventHandler \"OnCellEnter\" (Begin Function {ref rCell}\nPlayerREF.AuxVarSetRef \"*enter\" rCell\nEnd)\nSetEventHandler \"OnCellExit\" (Begin Function {ref rCell}\nPlayerREF.AuxVarSetRef \"*exit\" rCell\nEnd)");
-    // The first frame in a cell sends nothing.
+    q(&mut g, "SetEventHandler \"OnCellEnter\" (Begin Function {ref rCell}\nPlayerREF.AuxVarSetRef \"*enter\" rCell\nPlayerREF.AuxVarSetFlt \"*entered\" ((PlayerREF.AuxVarGetFlt \"*entered\") + 1)\nEnd)\nSetEventHandler \"OnCellExit\" (Begin Function {ref rCell}\nPlayerREF.AuxVarSetRef \"*exit\" rCell\nEnd)");
+    // The first frame in a cell enters it, with no cell left (#8969) [hypothesis].
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(ROOM));
     g.tick();
-    assert_eq!(n(&mut g, "PlayerREF.AuxVarGetRef \"*enter\""), 0.0);
+    assert_eq!(n(&mut g, "PlayerREF.AuxVarGetRef \"*enter\""), f64::from(ROOM));
+    assert_eq!(n(&mut g, "PlayerREF.AuxVarGetRef \"*exit\""), 0.0);
+    // Staying in it sends nothing again.
+    g.tick();
+    assert_eq!(n(&mut g, "PlayerREF.AuxVarGetFlt \"*entered\""), 1.0);
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(HALL));
     g.tick();
     assert_eq!(n(&mut g, "PlayerREF.AuxVarGetRef \"*enter\""), f64::from(HALL));

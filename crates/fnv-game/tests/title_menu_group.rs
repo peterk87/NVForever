@@ -710,3 +710,112 @@ End"#,
     clean(&save_a);
     clean(&save_b);
 }
+
+/// Desert Natural Weathers' shape (#8969): a Start Game Enabled quest registers an
+/// OnCellEnter handler in `Begin MenuMode 4` under GetGameRestarted, the handler sets a
+/// quest variable, and the mod's weather shuffle reads it. After a cold load (the start
+/// menu's frames, then the save restored and the session handed over) the handler is
+/// registered once and runs for the cell the save loads into, without the player leaving
+/// it [hypothesis: observer check 8969-cell-enter-after-load].
+#[test]
+fn menumode4_cell_enter_handler_runs_for_the_cell_a_save_loads_into() {
+    const ENTER_HITS: u32 = 0xA40;
+    const BOOTS: u32 = 0xA41;
+    const LOAD_CELL: u32 = 0xE40;
+    const NEXT_CELL: u32 = 0xE41;
+    let globals = [(ENTER_HITS, "CellEnterHits"), (BOOTS, "CellEnterBoots")]
+        .into_iter()
+        .map(|(id, name)| {
+            record(b"GLOB", 0, id, &[sub(b"EDID", z(name)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())])
+        })
+        .collect::<Vec<_>>()
+        .concat();
+    let sources = [
+        // The quest's variable is declared in the record (SLSD/SCVR), as a compiled
+        // plugin's is, so the handler's script can name it.
+        {
+            let mut fields = vec![sub(b"EDID", z("CellEnterMainScript"))];
+            fields.extend(unit(1, &script(&[(0, None, Vec::new())]), &[(1, "CurrentCell", 1)], &[]));
+            fields.push(sub(
+                b"SCTX",
+                b"scn CellEnterMainScript\nstring_var sourceMarker\nref CurrentCell\nBegin MenuMode 4\n  if GetGameRestarted\n    set CellEnterBoots to CellEnterBoots + 1\n    SetEventHandler \"OnCellEnter\" CellEnterUdf\n  endif\nEnd\n".to_vec(),
+            ));
+            record(b"SCPT", 0, 0xB40, &fields)
+        },
+        source_record(
+            0xB41,
+            "CellEnterUdf",
+            0,
+            r#"
+ref rCell
+Begin Function {rCell}
+  set CellEnterQuest.CurrentCell to rCell
+  set CellEnterHits to CellEnterHits + 1
+End"#,
+        ),
+    ]
+    .concat();
+    let quest = record(
+        b"QUST",
+        0,
+        0xC40,
+        &[
+            sub(b"EDID", z("CellEnterQuest")),
+            sub(b"SCRI", 0xB40u32.to_le_bytes().to_vec()),
+            sub(b"DATA", [vec![fnv_game::quest::START_GAME_ENABLED, 0, 0, 0], 0.1f32.to_le_bytes().to_vec()].concat()),
+        ],
+    );
+    let player = record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    let bytes = [tes4(), top(b"NPC_", &player), top(b"GLOB", &globals), top(b"SCPT", &sources), top(b"QUST", &quest)].concat();
+    let plugins = [Plugin::parse(&bytes, "CellEnterAfterLoad.esm".into()).unwrap()];
+    let order = LoadOrder::new(&plugins).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+    let schema = Schema::load_dir(root.join("fnv")).unwrap();
+    let functions = root.join("script/functions.json");
+    let catalogue = serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap();
+    let forms = FormStore::build(&order, &schema);
+    let refs = RefTable::build(&order, &schema);
+    let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
+    let f = Fixture { data, forms, refs };
+
+    // The save, made in a game whose player stands in LOAD_CELL.
+    let mut saved = game(&f);
+    saved.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(LOAD_CELL));
+    let bytes = serde_json::to_vec(&saved.checked_snapshot().unwrap()).unwrap();
+    let snapshot: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
+
+    // Cold load: the start menu's frames run MenuMode 4 (GetGameRestarted true once),
+    // then the save is restored and the session handed over.
+    let mut startup = game(&f);
+    startup.came_through_start_menu(4, 0.02);
+    assert_eq!(value(&startup, BOOTS), 1.0, "MenuMode 4 ran its GetGameRestarted init once");
+    assert_eq!(value(&startup, ENTER_HITS), 0.0, "no cell is entered under the start menu");
+    let session = startup.take_session();
+    let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
+    let mut restored = Game::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
+    restored.put_session(session);
+    assert_eq!(restored.cell_of(FormId::PLAYER_REF), Some(FormId(LOAD_CELL)));
+
+    let current = |g: &mut Game<'_>| match g.run_query("Begin Function {}\nSetFunctionValue CellEnterQuest.CurrentCell\nEnd\n", RunCtx::default()).unwrap() {
+        XVal::Ref(r) => r,
+        XVal::Num(x) => x as u32,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(current(&mut restored), 0, "the save holds no cell yet");
+
+    // The first frame after the load enters the cell loaded into; the player never moved.
+    restored.tick();
+    assert_eq!(value(&restored, ENTER_HITS), 1.0, "OnCellEnter ran once for the cell the save loads into");
+    assert_eq!(current(&mut restored), LOAD_CELL, "the handler set the quest variable");
+    restored.tick();
+    assert_eq!(value(&restored, ENTER_HITS), 1.0, "staying in the cell sends nothing more");
+    assert_eq!(value(&restored, BOOTS), 0.0, "the save's value: the init did not run again after the load");
+
+    // Crossing into another cell enters it as before.
+    restored.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(NEXT_CELL));
+    restored.tick();
+    assert_eq!(value(&restored, ENTER_HITS), 2.0);
+    assert_eq!(current(&mut restored), NEXT_CELL);
+    clean(&startup);
+    clean(&restored);
+}
