@@ -5907,6 +5907,14 @@ pub fn wear_weapon(
     if forms.weapons.get(&item).is_some_and(|w| w.embedded) {
         return None;
     }
+    // The player's weapon in use is the one equipped (`sync_equipment`): one not equipped
+    // does not wear, and the wear never marks it equipped (`condition::wear_item` does
+    // that for an NPC's unmarked weapon in hand). Marked so beside the weapon in hand, a
+    // weapon a hotkey swap put away would come back in hand, past `World::equip` (#9038).
+    if actor == FormId::PLAYER_REF && !player_equips(sim, item) {
+        debug!("combat: the player's {} ({item}) is not equipped: it does not wear", item_name(sim, item));
+        return None;
+    }
     let health = forms.item_health(item);
     let w = condition::wear_item(sim.world.inventory_mut(actor).ok()?, item, points, health)?;
     if actor == FormId::PLAYER_REF {
@@ -6008,6 +6016,11 @@ fn wear_actor_weapon(
 /// Weapon Mult ([`wear_actor_weapon`]).
 pub fn npc_weapon_wears(forms: &CombatForms, weapon: FormId) -> bool {
     forms.weapons.get(&weapon).is_some_and(|w| w.damage_to_weapon_mult.is_some())
+}
+
+/// Whether the player has `item` equipped.
+fn player_equips(sim: &SimState, item: FormId) -> bool {
+    sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.is_equipped(item))
 }
 
 /// A hit landed on the weapon `target` holds (§17): the hit's damage comes off the
@@ -10852,16 +10865,69 @@ mod tests {
         }
     }
 
+    /// A hotkey or wheel swap followed, the next frame, by wear named for the weapon it
+    /// put away (#9038). The report's timing: the swap's equip, `combat: weapon` for the
+    /// new weapon, then the frame after.
+    mod swap_then_wear_on_the_old_weapon {
+        use super::keep_chosen_ammo::{make_sim_and_combat, KNIFE, PISTOL};
+        use super::*;
+
+        /// Pistol drawn, then slot n's knife equipped as the swap's last step
+        /// (`weapon_wheel::SwapStep::Equip`), and combat following it the next frame.
+        fn swapped() -> (SimState, Combat, WeaponAnim) {
+            let (mut sim, mut c) = make_sim_and_combat();
+            for w in [PISTOL, KNIFE] {
+                c.forms.weapons.get_mut(&w).unwrap().health = 100;
+            }
+            let mut anim = WeaponAnim::default();
+            sim.world.equip(FormId::PLAYER_REF, PISTOL).unwrap();
+            equip_sync_step(&mut c, &mut sim, &mut anim, false);
+            assert_eq!(c.weapon, Some(PISTOL));
+            let slot = Some(crate::hotkeys::Slot::new(KNIFE.0, 0));
+            assert_eq!(crate::hotkeys::use_slot(&mut sim.world, slot), crate::hotkeys::Used::Equipped);
+            equip_sync_step(&mut c, &mut sim, &mut anim, false);
+            assert_eq!(c.weapon, Some(KNIFE), "combat: weapon WeapKnife");
+            (sim, c, anim)
+        }
+
+        fn equipped_weapons(sim: &SimState) -> Vec<FormId> {
+            let inv = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap();
+            inv.equipped().into_iter().filter(|i| *i == PISTOL || *i == KNIFE).collect()
+        }
+
+        fn condition(sim: &SimState, item: FormId) -> Option<f32> {
+            sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).and_then(|i| i.condition_in_use(item))
+        }
+
+        #[test]
+        fn wear_on_the_weapon_put_away_does_not_put_it_back_in_hand() {
+            let (mut sim, mut c, mut anim) = swapped();
+            let worn = wear_weapon(&c.forms, &mut sim, &mut CombatStats::default(), None, None, None, FormId::PLAYER_REF, PISTOL, 10.0, None);
+            assert!(worn.is_none(), "the pistol is not in use: it does not wear");
+            assert_eq!(equipped_weapons(&sim), vec![KNIFE], "the pistol stays put away");
+            equip_sync_step(&mut c, &mut sim, &mut anim, false);
+            assert_eq!(c.weapon, Some(KNIFE), "the knife stays in hand the frame after");
+            assert!(player_equips(&sim, KNIFE) && !player_equips(&sim, PISTOL));
+            // The weapon in hand wears as before (not while another test has god mode on:
+            // the switch is global).
+            let worn = wear_weapon(&c.forms, &mut sim, &mut CombatStats::default(), None, None, None, FormId::PLAYER_REF, KNIFE, 10.0, None);
+            if !god_mode() {
+                assert!(worn.is_some_and(|w| w.after < w.before), "{worn:?}");
+                assert!(condition(&sim, KNIFE).is_some_and(|k| k < 1.0));
+            }
+        }
+    }
+
     /// Keep Chosen Ammo tweak (#3305): per-weapon remembered ammo across switching,
     /// unequipping, dropping/picking up, out-of-ammo fallback + return, save/load, and
     /// unchanged behavior when off.
-    mod keep_chosen_ammo {
+    pub(super) mod keep_chosen_ammo {
         use super::*;
         use fnv_combat::data::{AmmoStats, ProjectileStats};
         use fnv_sim::forms::{BaseData, BaseForm, Item, ItemKind};
 
-        const PISTOL: FormId = FormId(0x0000_9001);
-        const KNIFE: FormId = FormId(0x0000_9002);
+        pub(super) const PISTOL: FormId = FormId(0x0000_9001);
+        pub(super) const KNIFE: FormId = FormId(0x0000_9002);
         const AMMO_LIST: FormId = FormId(0x0000_9003);
         const AMMO_PLAIN: FormId = FormId(0x0000_9010);
         const AMMO_JHP: FormId = FormId(0x0000_9011);
@@ -10908,7 +10974,7 @@ mod tests {
             }
         }
 
-        fn make_sim_and_combat() -> (SimState, Combat) {
+        pub(super) fn make_sim_and_combat() -> (SimState, Combat) {
             let mut sim = crate::sim::test_world::sim(
                 vec![
                     item(PISTOL, *b"WEAP", ItemKind::Weapon),

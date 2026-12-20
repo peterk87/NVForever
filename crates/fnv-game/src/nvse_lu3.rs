@@ -490,6 +490,10 @@ fn equip(g: &mut Game, a: FormId, item: FormId, health: f64, mods: Option<u8>, l
     let pick = fnv_sim::Pick { condition, mods };
     g.itr_before_weapon_equip(a, item, pick, false);
     let Ok(e) = g.world.equip_at(a, item, pick) else { return };
+    // Named in the log, as EquipItem's (`crate::functions::items::equip_item`, #9038).
+    if a == FormId::PLAYER_REF && g.world.resolve_item(item).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon) {
+        tracing::info!("script: EquipItemData or SetEquippedData equips {} ({item}) on the player, taking off {:?}", g.data.name(item), e.unequipped);
+    }
     if !e.consumed && lock {
         let _ = g.world.lock_equip(a, item, Some(fnv_sim::world::EquipLock::NoUnequip));
     }

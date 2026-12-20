@@ -284,6 +284,12 @@ pub fn equip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     }
     if !e.consumed && actor == FormId::PLAYER_REF {
         g.script_worn.insert(item, hide_flag(a, 1));
+        // A script that puts a weapon in the player's hand is named in the log: after a
+        // hotkey swap, a mod's equip handler putting the old weapon back reads as the
+        // engine's own otherwise (#9038).
+        if g.world.resolve_item(item).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon) {
+            tracing::info!("script: {} equips {} ({item}) on the player (EquipItem), taking off {:?}", ctx.unit, g.data.name(item), e.unequipped);
+        }
     }
     for u in e.unequipped {
         g.item_event(actor, u, event::ON_UNEQUIP, Some(Value::Ref(actor.0)));
