@@ -369,6 +369,13 @@ after each adjustment:
   E or a click anywhere on the screen turns to the next page (the line after the last one
   shown; the last page shows the note's last lines), and on the last page does nothing.
   Tab goes back to the list.
+- The way back from a note (#8728) [design; observer check 8728-terminal-note-back]: an
+  open note names it at the right of the bottom line, after the result text: the key or
+  button that goes back a page, in brackets, and "Back" ("[Tab] Back"; "[Backspace] Back"
+  while the Tab Closes Terminals tweak is on, since Tab then closes the terminal; "[B]
+  Back" with a controller, which B goes back a page, #8304). The words are our own; the
+  original's prompt, if it has one, is not captured. Esc and the power button still leave
+  the whole terminal.
 - Times [design]: 2 s of the wait message before the menu; 1.5 s before the lockout screen.
 - Typing out (#3327) [hypothesis: the original types a page's text out as it comes up
   (the player's report and video); its rate and order are not measured, observer check

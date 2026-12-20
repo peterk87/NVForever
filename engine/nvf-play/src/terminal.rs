@@ -30,7 +30,10 @@
 //! gap (#8383) [design]. In the menu Up / Down choose, Enter or E
 //! (or a click) takes the item. Tab or Backspace go back: from a note to the list, from a
 //! sub menu to its parent, else out of the terminal; Esc leaves at once. [hypothesis: the
-//! original's PC keys beyond Tab are not captured]
+//! original's PC keys beyond Tab are not captured] An open note names its way back at the
+//! right of the bottom line ([`back_hint`]: "[Tab] Back", "[B] Back" with a controller),
+//! since a player who did not know it left notes by closing the terminal (#8728) [design;
+//! observer check 8728].
 //!
 //! A terminal whose model has "Open" and "Close" sequences (the wall terminal
 //! `Terminals\Terminal01.NIF`: the keyboard slides out, then the screen; its "Open" is
@@ -892,7 +895,7 @@ fn keys(keys: crate::pad::ActionButtons<KeyCode>, screen: Res<TerminalScreen>, m
         send(TerminalInput::Exit);
         return;
     }
-    if keys.any_just_pressed([Tab, Backspace]) {
+    if keys.any_just_pressed(back_keys(false).iter().copied()) {
         send(TerminalInput::Back);
         return;
     }
@@ -922,6 +925,26 @@ fn keys(keys: crate::pad::ActionButtons<KeyCode>, screen: Res<TerminalScreen>, m
     if hacking && keys.any_just_pressed([ArrowRight, KeyD]) {
         send(TerminalInput::Step(1, 0));
     }
+}
+
+/// The words an open note shows for going back to the list (#8728), for the device in use:
+/// the key that goes back ("[Tab] Back"; "[Backspace] Back" while the player's tweak makes
+/// Tab close the terminal) or the controller's button for it ("[B] Back", #8304), in the
+/// bracket shape of the dialogue's Goodbye hint [design: our own words, LEGAL.md].
+pub fn back_hint(tab_closes: bool) -> String {
+    back_hint_as(tab_closes, crate::pad::labels())
+}
+
+/// The keys that go back a page from a note ([`keys`]): Tab or Backspace, Backspace alone
+/// under the tweak; the first is the one named.
+fn back_keys(tab_closes: bool) -> &'static [KeyCode] {
+    if tab_closes { &[KeyCode::Backspace] } else { &[KeyCode::Tab, KeyCode::Backspace] }
+}
+
+/// [`back_hint`] with the labels `l`.
+fn back_hint_as(tab_closes: bool, l: crate::pad::Labels) -> String {
+    let key = crate::pad::hint_name_as(back_keys(tab_closes), crate::pad::at_menu(MENU_TERMINAL), l);
+    format!("[{key}] {}", fnv_util::words::tr("Back"))
 }
 
 /// The pointer on the screen's canvas ([`TerminalPointer`]) puts the cursor on the dump
@@ -1363,7 +1386,7 @@ fn draw(
     mut typed: Query<(&screen::Typed, &mut Node)>,
     time: Res<Time<Real>>,
     image: Option<Res<TerminalImage>>,
-    (mut rows, read): (ResMut<MenuRows>, Res<ReadEntries>),
+    (mut rows, read, tweaks): (ResMut<MenuRows>, Res<ReadEntries>, Option<Res<crate::tweaks::TweakSettings>>),
     mut faces: Local<Option<screen::Faces>>,
     mut shown: Local<Option<(String, u32)>>,
     (mut page, mut logged): (Local<Option<PageShown>>, Local<Option<String>>),
@@ -1372,7 +1395,13 @@ fn draw(
     // picture of it on the window scales (`screen::spawn_backdrop`, #1631).
     let _canvas = crate::interface::original_units();
     let grey = grey_read();
-    let key = screen.0.as_ref().map(|s| (format!("{}:{grey}", view_key(s)), crate::cjk_font::revision()));
+    // The way back from a note names the device in use: a change of it draws a note's page
+    // again (only a note's: no other page shows it, peer review on #8932).
+    let back = back_hint(tweaks.as_ref().is_some_and(|t| t.tab_closes_terminals));
+    let key = screen.0.as_ref().map(|s| {
+        let on_note = matches!(&s.page, Page::Menu(m) if m.note.is_some());
+        (format!("{}:{grey}:{}", view_key(s), if on_note { back.as_str() } else { "" }), crate::cjk_font::revision())
+    });
     // A closing screen keeps its picture while it fades (`fade_out`); one opened meanwhile
     // takes its place at once.
     if !fading.is_empty() {
@@ -1429,7 +1458,7 @@ fn draw(
         }
         loaded
     });
-    rows.0 = screen::spawn(&mut commands, image.camera, faces, s, &rt.game, on, grey.then_some(&*read), typed_for, picture.as_ref());
+    rows.0 = screen::spawn(&mut commands, image.camera, faces, s, &rt.game, on, grey.then_some(&*read), typed_for, picture.as_ref(), &back);
 }
 
 /// How long the screen fades out as it closes, seconds [documented:
@@ -1567,6 +1596,23 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<TerminalStats>) {
 mod tests {
     use super::*;
     use fnv_game::hacking::{Word, ATTEMPTS, DUMP_CHARS};
+
+    /// #8728: an open note names its way back for the device in use, a key that goes back a
+    /// page and not one that closes the terminal.
+    #[test]
+    fn a_note_names_its_way_back() {
+        use crate::pad::Labels;
+        assert_eq!(back_hint_as(false, Labels::Keys), "[Tab] Back");
+        assert_eq!(back_hint_as(false, Labels::Xbox), "[B] Back", "B goes back a page (#8304)");
+        // The tweak makes Tab close the terminal: Backspace still goes back, and is named.
+        assert_eq!(back_hint_as(true, Labels::Keys), "[Backspace] Back");
+        assert_eq!(back_hint_as(true, Labels::Xbox), "[B] Back");
+        for tab_closes in [false, true] {
+            let named = back_keys(tab_closes)[0];
+            assert!(named != KeyCode::Escape && !(tab_closes && named == KeyCode::Tab), "{tab_closes}: {named:?}");
+            assert!(back_keys(false).contains(&named), "the key named goes back in `keys`");
+        }
+    }
 
     #[test]
     fn read_entries_are_kept_by_terminal_and_item() {
