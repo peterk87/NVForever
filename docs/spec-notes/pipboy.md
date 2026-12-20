@@ -1391,6 +1391,15 @@ fonts) and the owner's five DATA screenshots (§1), compared at 1280 × 720 with
   ("Travel Enter)", "Set Active Enter)", "Tune In Enter)", "Place Marker X)"), Misc "Notes
   R)" while the challenges showed, and the hints were whole boxes right-aligned 10 short
   of 855.
+  - **Show Location** (#9044): opens the World Map centred on the selected quest's first
+    objective target shown and not done (the selected row, not the active quest), with
+    that quest's markers drawn beside the active quest's until the Pip-Boy goes down, and
+    the highlight box on the target; a target indoors is shown at the door outdoors into
+    its interior, as the active quest's marker is; a quest with no target on this map
+    family leaves the map as it was (`pipboy data: Show Location: quest … has no target
+    on this world map`) [hypothesis: the owner's play of the original; which objective is
+    "current" with several, and whether the quest also becomes the one marked, are
+    observer check 9044-show-location]. Before 2026-12-19 it only turned to the World Map.
   - **Dim** [design]: what does nothing now: Travel with no Travel target (below), Next
     Challenge (not built; X logs `pipboy data: NextChallenge is not built`), the
     make-active hint on a quest done or with none selected. Place Marker was dim until
