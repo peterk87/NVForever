@@ -3787,8 +3787,12 @@ pub struct GameSnapshot {
     /// a save made before the field, which cannot tell them apart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extender_saved: Option<Vec<String>>,
-    /// Explicit SetPersistent overrides, including clears of authored persistence.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    /// The persistence overrides (SetPersistent and the other writers of the persistent
+    /// bit) that saves from #3705 until #9128 carry. Read so that such a save still loads,
+    /// and never applied or written: the original keeps no SetPersistent change across a
+    /// save and cold load [observed: o46e_setpersistent_7902,
+    /// o46e2_setpersistent_reload_7902] (nvse-stubs-persistent-fall-spread-unique.md §1).
+    #[serde(default, skip_serializing)]
     pub persistent_overrides: BTreeMap<FormId, bool>,
     pub sim: Snapshot,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -4109,9 +4113,6 @@ impl GameSnapshot {
         let dropped: BTreeSet<FormId> = self.sim.refs.iter().filter(|(_, r)| gone(r.base) || r.cell.is_some_and(&gone)).map(|(&id, _)| id).collect();
         self.sim.refs.retain(|id, _| !dropped.contains(id));
         n += dropped.len();
-        let before = self.persistent_overrides.len();
-        self.persistent_overrides.retain(|id, _| !gone(*id) && !dropped.contains(id));
-        n += before - self.persistent_overrides.len();
         let before = self.planted.len();
         self.planted.retain(|p| !gone(p.victim) && !dropped.contains(&p.victim) && !gone(p.item) && !p.blast.enchantment.is_some_and(&gone));
         n += before - self.planted.len();
@@ -12268,12 +12269,8 @@ impl<'a> Game<'a> {
             // used again, so they could never be read.
             nx: crate::nvse_nx::NxVars(self.nx.0.iter().filter(|(id, _)| !sim.deleted_created.contains_key(id) && !self.world.is_transient_reference(**id)).map(|(k, v)| (*k, v.clone())).collect()),
             extender_saved: None,
-            // Inventory handles are live-only. Save authored refs, the player, and
-            // created refs that the simulation snapshot will restore.
-            persistent_overrides: self.other.persistent_overrides.iter()
-                .filter(|&(&id, _)| id == FormId::PLAYER_REF
-                    || self.world.placed.get(id).is_some() || sim.refs.contains_key(&id))
-                .map(|(&id, &on)| (id, on)).collect(),
+            // Persistence changes are session only [observed: o46e2_setpersistent_reload_7902].
+            persistent_overrides: BTreeMap::new(),
             sim,
             quests: self.quests.to_map(),
             instances: self.instances.iter()
@@ -12393,7 +12390,8 @@ impl<'a> Game<'a> {
             g.lambdas.push(LambdaDef { handle, unit, key: l.unit.clone(), lambda: Arc::clone(&l.lambda), inst: l.inst, capture_slot: None });
         }
         g.nx = s.nx.clone();
-        g.other.persistent_overrides = s.persistent_overrides.iter().map(|(&id, &on)| (id, on)).collect();
+        // An older save's `persistent_overrides` is not applied: a load reads the authored
+        // persistence again, as the original's does [observed: o46e2_setpersistent_reload_7902].
         g.quests = QuestMap::from_map(s.quests.clone());
         g.instances = s.instances.iter().cloned().collect();
         // A start-game-enabled quest the save has no entry for came with a plugin added

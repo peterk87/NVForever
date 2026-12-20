@@ -1096,16 +1096,17 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // `persistent:0/1`: sets or clears the persistent record flag (0x400) on the
         // calling reference (including `FormId::PLAYER_REF`)
-        // [documented: GECK wiki SetPersistent]. The zero return is a [hypothesis]
-        // retained from legacy pre-catalog gaps6 (tools/capture/jip_probes.py,
-        // persistent.doc); no committed catalog print probe verifies that return.
+        // [documented: GECK wiki SetPersistent], and returns 0 [observed: o46e_setpersistent_7902].
         // [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-24, `GSDocMitchellHouse`
         // (`0x00103DF9`), 10 official base masters, `w4d_06_player_setpersistent_0`
         // (`tools/capture/nvse/catalogs/wave4d_extenders.json`, #3679):
         // `PROBE|w4d_06_player_setpersistent_0|p0=1,after0=0,after1=1`; no DLL or source
-        // consulted]. The explicit override belongs to the save [design, #3705].
+        // consulted]. The change is for the session only: a save and cold load read the
+        // authored persistence again, set on a placed crate and cleared on Doc Mitchell
+        // alike [observed: o46e2_setpersistent_reload_7902, #9128], so the save keeps no
+        // override (`GameSnapshot::persistent_overrides` is read and ignored).
         // Contested rule, docs/handoff/contested-rules.md (#7902): change it only with newer evidence there.
-        // contested-rule: set-persistent [observed: w4d_06_player_setpersistent_0] [hypothesis: the save keeps the change; the return value 0]
+        // contested-rule: set-persistent [observed: w4d_06_player_setpersistent_0, o46e_setpersistent_7902, o46e2_setpersistent_reload_7902]
         "setpersistent" => {
             if let Some(r) = subject {
                 g.set_record_flag_bits(r, fnv_sim::refs::FLAG_PERSISTENT, num(args, 0, 0.0) != 0.0);

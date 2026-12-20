@@ -131,11 +131,11 @@ the reading is not captured (7902-is-in-chargen-new-game).
 What `SetPersistent 0/1` changes, on whom, and whether the change outlives a save and load
 (nvse-stubs-persistent-fall-spread-unique.md §1).
 
-- Evidence: [observed: w4d_06_player_setpersistent_0] [hypothesis: the save keeps the change; the return value 0]
+- Evidence: [observed: w4d_06_player_setpersistent_0, o46e_setpersistent_7902, o46e2_setpersistent_reload_7902]
 - Check: 7902-set-persistent-across-save
 - Code: crates/fnv-game/src/nvse_gaps.rs
-- Pinned: crates/fnv-game/tests/nvse_stubs_batch2.rs player_set_persistent_zero_preserves_all_consumers 2474872bba8553f1
-- Pinned: crates/fnv-game/tests/nvse_stubs_batch2/setpersistent_save.rs explicit_set_and_clear_follow_the_save_across_loads 6111871192ba6208
+- Pinned: crates/fnv-game/tests/nvse_stubs_batch2.rs player_set_persistent_zero_preserves_all_consumers 0a1de3e18c11867f
+- Pinned: crates/fnv-game/tests/nvse_stubs_batch2/setpersistent_save.rs explicit_set_and_clear_last_the_session_only 2764c45630b1bffa
 
 | Date | Commit | Rule | Evidence it had |
 |---|---|---|---|
@@ -146,9 +146,13 @@ What `SetPersistent 0/1` changes, on whom, and whether the change outlives a sav
 | 2026-11-24 | 428e43f27 | the save part reverted: session only again | the catalog behind it was gone [hypothesis] |
 | 2026-12-03 | df73b5856 (#3705) | saved with the game again, as an explicit override | [design, #3705]; the original not captured |
 | 2026-12-14 | #7902 | unchanged; registered and pinned | as above |
+| 2026-12-20 | #9128 | session only: the save keeps no override (an older save's is read and not applied), for SetPersistent and the other writers of the bit; returns 0 | [observed: o46e_setpersistent_7902 (returns 0, the session change), o46e2_setpersistent_reload_7902 (a cold load reads a set crate 0 and a cleared Doc Mitchell 1 again)] |
 
-Open: does the original keep a SetPersistent change across a save and load, for a placed
-reference and for the player? What does the call return (7902-set-persistent-across-save)?
+Answered 2026-12-19 [observed: o46e_setpersistent_7902, o46e2_setpersistent_reload_7902]:
+the call returns 0; the change holds for the session and a cold load of the save reads the
+authored values again (session only). The code and the pinned tests follow it since #9128.
+Not captured, and taken to follow the same rule: the player across a save, a load in the
+same process (the check's step 3) and a cell reset (step 5).
 
 ## interior-fog-power: the curve an interior's stored fog power gives
 

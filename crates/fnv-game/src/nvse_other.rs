@@ -117,7 +117,8 @@ pub struct OtherState {
     flags: HashMap<FormId, u32>,
     /// Explicit `SetPersistent` session overrides (separate from `flags` so unrelated
     /// `SetReferenceFlag` / `SetFlagsLow` writes do not clear persistent-group refs whose
-    /// static record lacks bit `0x400`) [design].
+    /// static record lacks bit `0x400`) [design]. Not saved, like `flags`: a load reads
+    /// the authored persistence again [observed: o46e2_setpersistent_reload_7902].
     pub persistent_overrides: HashMap<FormId, bool>,
     /// SetActorBaseFlagsLow/High's 32-bit ACBS flags, by actor base form.
     pub acbs_flags: HashMap<FormId, u32>,
@@ -274,7 +275,7 @@ impl<'a> Game<'a> {
     ///   for an NPC (1288).
     fn record_flags(&self, f: FormId) -> u32 {
         let flags = self.other.flags.get(&f).copied().unwrap_or_else(|| self.base_record_flags(f));
-        // A saved or live persistence override is authoritative for this bit.
+        // A live (session) persistence override is authoritative for this bit.
         let bit = fnv_sim::refs::FLAG_PERSISTENT;
         match self.other.persistent_overrides.get(&f) {
             Some(true) => flags | bit,
