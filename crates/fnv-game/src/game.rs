@@ -1973,6 +1973,8 @@ pub(crate) struct ExtraIndex {
     pub(crate) teammates: BTreeSet<FormId>,
     pub(crate) marked_for_delete: BTreeSet<FormId>,
     pub(crate) burning: BTreeSet<FormId>,
+    /// `RefExtra::destroyed`, for [`Game::destroyed_refs`]: the compass asks every frame.
+    pub(crate) destroyed: BTreeSet<FormId>,
     /// The references whose `RefExtra::current_package` is set, by that package, so
     /// `Game::followers_of` (GetFollowers) visits only the actors on a Follow or Accompany
     /// package instead of every `RefExtra` [observed: 2026-12-12, the script profiler on
@@ -2133,6 +2135,7 @@ impl ExtraIndex {
         set(&mut self.teammates, r, r != FormId::PLAYER_REF && e.is_some_and(|e| e.teammate));
         set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
         set(&mut self.burning, r, e.is_some_and(|e| e.burning.is_some()));
+        set(&mut self.destroyed, r, e.is_some_and(|e| e.destroyed));
         let package = e.and_then(|e| e.current_package);
         let filed = self.package_of.get(&r).copied();
         if filed != package {

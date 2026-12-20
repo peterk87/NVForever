@@ -70,8 +70,17 @@ impl Game<'_> {
     /// The references marked destroyed (`SetDestroyed 1`, a destruction stage with the
     /// Destroy flag, a save's destroyed form): the doors among them are left out of a
     /// marker's way ([`door_there`]).
+    ///
+    /// While the lazy `ExtraIndex` is up (`ExtraState::refresh_index`), only the references
+    /// it lists as destroyed and those written since it was refreshed are read, with the
+    /// same answer as the walk of every `RefExtra` that is left for when it is not
+    /// [design].
     pub fn destroyed_refs(&self) -> HashSet<FormId> {
-        self.extra.iter().filter(|(_, e)| e.destroyed).map(|(&r, _)| r).collect()
+        if !self.extra.index.initialized {
+            return self.extra.iter().filter(|(_, e)| e.destroyed).map(|(&r, _)| r).collect();
+        }
+        let dirty = self.extra.dirty_refs();
+        self.extra.index.destroyed.iter().chain(dirty).copied().filter(|r| self.extra.get(r).is_some_and(|e| e.destroyed)).collect()
     }
 
     /// The doors outdoors (in an exterior cell) that lead into the interior `cell`, in
