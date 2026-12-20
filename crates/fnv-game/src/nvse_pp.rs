@@ -369,6 +369,15 @@ impl Game<'_> {
         out
     }
 
+    /// The multiplier a script set for `weapon`'s base with SetWeaponDegradationMult, if
+    /// any: what `fnv_combat::condition::weapon_wear_with` puts in place of the record's
+    /// and the setting's when the weapon wears [documented: SetWeaponDegradationMult, it
+    /// "overrides the fDamageToWeaponValue when calculating the per shot degradation"]. A
+    /// temporary clone answers for its parent, as the setter stores it.
+    pub fn pp_degradation_override(&self, weapon: FormId) -> Option<f64> {
+        self.pp.degradation.get(&self.unclone(weapon)).copied()
+    }
+
     /// The degradation multiplier of a weapon: SetWeaponDegradationMult's, else the
     /// record's override when its flag is on, else fDamageToWeaponValue (0.2) [documented:
     /// SetWeaponDegradationMult, it "overrides the fDamageToWeaponValue"; the record's
@@ -829,8 +838,8 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "getcurrentsightingnode" => XVal::Str(g.pp_sighting_node()),
         // `multiplier [weapon]` on a weapon reference, or `weapon multiplier` as the
         // example passes them [documented: SetWeaponDegradationMult]: the weapon's base.
-        // GetWeaponDegradationMult (catalogued under the setter's name) reads it.
-        // Follow-up: the engine's weapon wear does not read it yet (ext-pp.md §5).
+        // GetWeaponDegradationMult (catalogued under the setter's name) reads it, and so
+        // does the weapon's wear (`pp_degradation_override`, nvf-play's combat).
         "setweapondegradationmult" | "getweapondegradationmult" => {
             let w = args.iter().find_map(|a| if let XVal::Ref(r) = a { (*r != 0).then_some(FormId(*r)) } else { None }).or(subject).map(|f| g.unclone(g.pp_base(f)));
             let m = args.iter().find_map(|a| if let XVal::Num(x) = a { Some(*x) } else { None });

@@ -328,8 +328,11 @@ fn the_player_the_sights_and_the_rest() {
     // The degradation multiplier: fDamageToWeaponValue until set.
     let XVal::Num(d) = val(&mut g, "SetWeaponDegradationMult Gun") else { panic!() };
     assert!((d - 0.2).abs() < 1e-6, "{d}");
+    // The weapon's wear sees no script's value until one is set (#9157).
+    assert_eq!(g.pp_degradation_override(FormId(WEAP)), None);
     query(&mut g, "SetWeaponDegradationMult Gun 0.5");
     assert_eq!(val(&mut g, "SetWeaponDegradationMult Gun"), x(0.5));
+    assert_eq!(g.pp_degradation_override(FormId(WEAP)), Some(0.5));
     // EvaluateString [documented: its example].
     assert_eq!(val(&mut g, "EvaluateString \"IsFormValid Gun\""), x(1.0));
     assert_eq!(val(&mut g, "EvaluateString \"Counter > 3\""), x(0.0));

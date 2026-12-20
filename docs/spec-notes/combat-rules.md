@@ -2016,7 +2016,14 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
   two we use are read by `Rules` like the other settings.
 - **Weapon wear.** Each attack takes `fDamageToWeaponValue` health points, or the
   record's Damage to Weapon Mult in its place when its override flag is set, with the
-  ammunition's Weapon Condition effects applied (`condition::weapon_wear`).
+  ammunition's Weapon Condition effects applied (`condition::weapon_wear`). A script's
+  SetWeaponDegradationMult for the weapon's base takes the place of both (since
+  2026-12-20, #9157; `condition::weapon_wear_with`, `Game::pp_degradation_override`)
+  [documented: the page, it "overrides the fDamageToWeaponValue"; hypothesis: that it
+  also wins over the record's override, and that the ammunition's effects still scale it;
+  docs/handoff/observer-checks/9157-weapon-degradation-mult.md]. It changes how much a
+  weapon wears, not whether an NPC's weapon wears at all, which the record still decides
+  (below) [hypothesis].
   - [documented: GECK wiki SetWeaponDegradationMult (ppNVSE): the record's value
     "overrides the fDamageToWeaponValue when calculating the per shot degradation", and
     its example's 0.5 "will degrade 0.5 per shot".] Until 2026-10-20 ours multiplied the

@@ -5493,7 +5493,7 @@ pub(crate) fn fire(
                     // The player's tweak: no jams in god mode [design: docs/design/tweaks.md].
                     let no_jam = god && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.god_mode_no_jams);
                     let jams = !no_jam && !fresh && vats_shot.is_none() && c.ammo.is_some() && c.rng.next_f32() < condition::jam_chance(&c.tuning, item_condition(&sim, FormId::PLAYER_REF, id));
-                    let points = condition::weapon_wear(&c.rules, &w, &effects);
+                    let points = weapon_wear(&c.rules, script.as_deref(), id, &w, &effects);
                     if wear_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), None, script.as_deref_mut(), FormId::PLAYER_REF, id, points, None).is_some_and(|w| w.broke) {
                         break;
                     }
@@ -5874,6 +5874,15 @@ fn wear_armor(c: &Combat, script: Option<&mut ScriptState>, sim: &mut SimState, 
             }
         }
     }
+}
+
+/// Health points `weapon` loses for one attack: `condition::weapon_wear`, with the
+/// multiplier a script set for its base (SetWeaponDegradationMult,
+/// `fnv_game::Game::pp_degradation_override`) in place of the record's and the setting's
+/// (combat-rules.md §17; docs/spec-notes/ext-pp.md).
+fn weapon_wear(rules: &Rules, script: Option<&ScriptState>, weapon: FormId, w: &WeaponStats, effects: &[&AmmoEffect]) -> f32 {
+    let mult = script.and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.pp_degradation_override(weapon)).map(|m| m as f32);
+    condition::weapon_wear_with(rules, w, effects, mult)
 }
 
 /// Take `points` health points from the weapon `item` that `actor` uses (§17). At zero
@@ -7166,7 +7175,8 @@ fn melee(
         // The player's tweak: blows that land only on the dead do not wear the weapon [design: docs/design/tweaks.md].
         let only_dead = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.no_wear_on_dead && hits.iter().all(|h| rt.game.is_dead(FormId(h.0 as u32))));
         if !hits.is_empty() && !only_dead {
-            wear_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), None, script.as_deref_mut(), FormId::PLAYER_REF, id, condition::weapon_wear(&c.rules, &w, &[]), None);
+            let points = weapon_wear(&c.rules, script.as_deref(), id, &w, &[]);
+            wear_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), None, script.as_deref_mut(), FormId::PLAYER_REF, id, points, None);
         }
         // A blow that meets no actor but strikes a placed object within reach (a locked
         // safe, a door, a bottle) runs the object's OnHit and OnHitWith blocks and the
@@ -7697,7 +7707,7 @@ fn actor_attacks(
         if !scripted {
             if let Some(w) = c.forms.weapons.get(&s.weapon) {
                 let effects: Vec<&AmmoEffect> = chain.ammo_effects.iter().filter_map(|e| c.forms.ammo_effects.get(e)).collect();
-                let points = condition::weapon_wear(&c.rules, w, &effects);
+                let points = weapon_wear(&c.rules, script.as_deref(), s.weapon, w, &effects);
                 wear_actor_weapon(&c.forms, &mut sim, &mut stats, &mut broken, script.as_deref_mut(), s.shooter, s.weapon, points, seen_from);
             }
         }
@@ -7831,7 +7841,7 @@ fn actor_attacks(
         // A blow that lands wears the weapon once, as the player's (§17); the Fists and
         // a creature's own attack are no item and do not wear.
         if let (Some(weapon), true) = (b.weapon, b.creature_damage.is_none()) {
-            let points = condition::weapon_wear(&c.rules, &w, &[]);
+            let points = weapon_wear(&c.rules, script.as_deref(), weapon, &w, &[]);
             wear_actor_weapon(&c.forms, &mut sim, &mut stats, &mut broken, script.as_deref_mut(), b.attacker, weapon, points, b.point);
         }
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, b.attacker, b.weapon, b.anim);
@@ -9492,6 +9502,33 @@ fn sound_edid(sfx: Option<&Sfx>, sound: FormId) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_scripts_degradation_mult_sets_a_shots_wear() {
+        // SetWeaponDegradationMult (#9157): the wear the combat code takes off a weapon
+        // follows the script's multiplier for its base, and nothing changes unset.
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        let rules = Rules::defaults();
+        let gun = FormId(0x800);
+        let other = FormId(0x801);
+        let w = WeaponStats { health: 80, clip_size: 12, ..WeaponStats::default() };
+        let record = WeaponStats { damage_to_weapon_mult: Some(0.005), ..w.clone() };
+        let mut script = ScriptState::over_no_plugins();
+        let base = rules.damage_to_weapon_value;
+        assert_eq!(weapon_wear(&rules, None, gun, &w, &[]), base);
+        assert_eq!(weapon_wear(&rules, Some(&script), gun, &w, &[]), base);
+        assert_eq!(weapon_wear(&rules, Some(&script), gun, &record, &[]), 0.005);
+        let game = &mut script.rt.as_mut().expect("runtime").game;
+        let args = [XVal::Ref(gun.0), XVal::Num(0.5)];
+        fnv_game::nvse::call(game, &RunCtx::default(), "setweapondegradationmult", None, &args).expect("known").expect("runs");
+        assert_eq!(weapon_wear(&rules, Some(&script), gun, &w, &[]), 0.5);
+        assert_eq!(weapon_wear(&rules, Some(&script), gun, &record, &[]), 0.5);
+        let hot = AmmoEffect { kind: Some("Weapon Condition Mod".into()), operation: Some("Multiply".into()), value: 2.0, ..AmmoEffect::default() };
+        assert_eq!(weapon_wear(&rules, Some(&script), gun, &w, &[&hot]), 1.0);
+        // Another weapon keeps the setting's value.
+        assert_eq!(weapon_wear(&rules, Some(&script), other, &w, &[]), base);
+    }
+
     #[test]
     fn projectile_push_tracks_native_setting_at_impact() {
         use fnv_game::game::{GameConfig, RunCtx};
