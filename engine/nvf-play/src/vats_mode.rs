@@ -5444,6 +5444,57 @@ fn vats_drawn(vats: Res<VatsMode>, mut was: Local<bool>) -> bool {
     run
 }
 
+/// The controller buttons the classic style's target screen reads as its own in
+/// [`read_keys`], whatever the game's controls are bound to [documented: vats_menu.xml,
+/// `_xbox_button`: A accepts, B returns, Y is the special attack; the right trigger
+/// selects].
+pub const SCREEN_BUTTONS: [GamepadButton; 4] = [GamepadButton::South, GamepadButton::East, GamepadButton::North, GamepadButton::RightTrigger2];
+
+/// The screen's buttons ([`SCREEN_BUTTONS`]) held from the game's controls
+/// ([`ControlInput`]): those down while the controller's classic target screen is up,
+/// and after it goes until they are let go. A press the screen takes (B its Return)
+/// is then no Sneak, Jump or other control bound to the same button as well, nor is
+/// its release [design, #9251: B left the screen and stood the player up, Sneak being
+/// bound to B; #2311 the same for Menu Mode]. V.A.T.S. itself is not held: it is the
+/// mode's own control.
+#[derive(Resource, Default, Debug)]
+pub struct ScreenButtons {
+    held: Vec<GamepadButton>,
+}
+
+impl ScreenButtons {
+    /// Whether the game's control `c` is held back now: a controller works the controls
+    /// and `c`'s button is one the screen holds.
+    pub fn holds(&self, b: &crate::bindings::Bindings, c: Control) -> bool {
+        !self.held.is_empty()
+            && c != Control::Vats
+            && b.device == crate::bindings::InputDevice::Controller
+            && matches!(b.pad(c), Some(crate::pad::PadInput::Button(p)) if self.held.contains(&p))
+    }
+}
+
+/// Works out [`ScreenButtons`] at the start of the frame, before any control is read:
+/// the screen is up as the frame before left it (its presses are read in [`read_keys`],
+/// after the game's controls). A button is held through the frame it is let go, so its
+/// release reaches no control either.
+pub(crate) fn settle_screen_buttons(
+    vats: Option<Res<VatsMode>>,
+    bindings: Option<Res<crate::bindings::Bindings>>,
+    pads: crate::pad::ActionPads,
+    mut hold: ResMut<ScreenButtons>,
+) {
+    let controller = bindings.is_some_and(|b| b.device == crate::bindings::InputDevice::Controller);
+    let screen = controller && vats.is_some_and(|v| v.phase == Phase::Marking && v.style == VatsStyle::Classic);
+    let before = std::mem::take(&mut hold.held);
+    hold.held = SCREEN_BUTTONS
+        .into_iter()
+        .filter(|&b| (screen || before.contains(&b)) && pads.iter().any(|g| g.pressed(b) || g.just_released(b)))
+        .collect();
+    if hold.held != before && !hold.held.is_empty() {
+        debug!("vats mode: the screen's buttons {:?} are held from the game's controls", hold.held);
+    }
+}
+
 pub struct VatsModePlugin;
 
 impl Plugin for VatsModePlugin {
@@ -5452,6 +5503,8 @@ impl Plugin for VatsModePlugin {
         classic::register(app);
         touch::install(app);
         app.init_resource::<VatsMode>()
+            .init_resource::<ScreenButtons>()
+            .add_systems(PreUpdate, settle_screen_buttons.after(bevy::input::InputSystems).after(crate::pad::device::automatic).after(crate::bindings::settle_ask_hold))
             .add_systems(Startup, spawn_marks)
             .add_systems(Update, read_keys.in_set(VatsReadKeys).in_set(crate::player::MoveStep::Vats).after(crate::control::enforce_locks).after(crate::player::encumbered_walks))
             .add_systems(Update, update.in_set(PlaySet::Activation).in_set(VatsUpdate).after(crate::activate::activate).before(crate::combat::CombatSteps).before(crate::combat::fire))
@@ -5623,6 +5676,59 @@ mod tests {
             assert_eq!(opens, 0, "{frames} frames: no Pip-Boy on the release");
             assert_eq!(app.world().resource::<Flashlight>().toggles, 0, "{frames} frames: no light");
         }
+    }
+
+    #[test]
+    fn b_returning_on_the_controllers_classic_screen_is_no_sneak() {
+        use crate::bindings::{Bindings, InputDevice};
+        use crate::pad::{device::tests::control_button, PadInput};
+        // #9251: Sneak bound to B, the classic screen's Return. The press leaves the
+        // screen (unmarks; with nothing marked the mode ends, in `update`) and does not
+        // stand the sneaking player up, nor does its release after the mode is gone.
+        let device = InputDevice::Controller;
+        for sneaking in [true, false] {
+            let (mut app, pad) = menu_key_app(device, VatsMode { phase: Phase::Marking, style: VatsStyle::Classic, ..default() });
+            app.init_resource::<ScreenButtons>().add_systems(PreUpdate, settle_screen_buttons.after(bevy::input::InputSystems));
+            app.world_mut().resource_mut::<Bindings>().rebind_pad(Control::CrouchSneak, PadInput::Button(GamepadButton::East));
+            app.world_mut().resource_mut::<PlayerControl>().sneak = sneaking;
+            app.update();
+            let sneak = |app: &App| app.world().resource::<PlayerControl>().sneak;
+            control_button(&mut app, pad, device, Control::CrouchSneak, true);
+            app.update();
+            assert!(app.world().resource::<VatsMode>().keys.unmark, "sneaking {sneaking}: B is the screen's Return");
+            assert_eq!(sneak(&app), sneaking, "sneaking {sneaking}: B on the screen is no Sneak");
+            // The mode ends while B is still down; the release reaches no control either.
+            app.world_mut().resource_mut::<VatsMode>().phase = Phase::Off;
+            app.update();
+            control_button(&mut app, pad, device, Control::CrouchSneak, false);
+            app.update();
+            app.update();
+            assert_eq!(sneak(&app), sneaking, "sneaking {sneaking}: B let go after the mode");
+            assert!(app.world().resource::<ScreenButtons>().held.is_empty(), "sneaking {sneaking}: B let go is held no more");
+            // Out of the mode B is Sneak again.
+            control_button(&mut app, pad, device, Control::CrouchSneak, true);
+            app.update();
+            assert_eq!(sneak(&app), !sneaking, "sneaking {sneaking}: B out of the mode toggles sneaking");
+            control_button(&mut app, pad, device, Control::CrouchSneak, false);
+            app.update();
+        }
+        // The hold is the controller's alone: the same press on the keyboard's classic
+        // screen is no screen button (its Return is Aim / Block or the screen's button).
+        let b = {
+            let mut b = Bindings::game_defaults();
+            b.device = InputDevice::Controller;
+            b.rebind_pad(Control::CrouchSneak, PadInput::Button(GamepadButton::East));
+            b
+        };
+        let hold = ScreenButtons { held: vec![GamepadButton::East] };
+        assert!(hold.holds(&b, Control::CrouchSneak));
+        assert!(!hold.holds(&b, Control::Forward), "a control on another input");
+        let mut v = b.clone();
+        v.rebind_pad(Control::Vats, PadInput::Button(GamepadButton::East));
+        assert!(!hold.holds(&v, Control::Vats), "V.A.T.S. is the mode's own control");
+        let mut k = b.clone();
+        k.device = InputDevice::KeyboardMouse;
+        assert!(!hold.holds(&k, Control::CrouchSneak), "the keyboard's presses");
     }
 
     #[test]

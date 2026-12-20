@@ -2076,6 +2076,9 @@ pub struct ControlInput<'w, 's> {
     pub ask: (Option<Res<'w, AskHold>>, Option<Res<'w, crate::codemod_p2b::ControlConsumeState>>),
     /// The vanity camera's double tap on the keyboard ([`KeyTaps`]).
     pub taps: Option<Res<'w, KeyTaps>>,
+    /// The controller's classic V.A.T.S. screen holds its own buttons
+    /// (`crate::vats_mode::ScreenButtons`, #9251).
+    pub screen: Option<Res<'w, crate::vats_mode::ScreenButtons>>,
 }
 
 /// A screen in the world (a co-op question: an invitation, shared progress, the story
@@ -2407,6 +2410,8 @@ impl ControlInput<'_, '_> {
             // The glance's own buttons on a controller ([`ControlHold`]).
             || self.hold.as_ref().is_some_and(|h| h.holds(c, self.controller()))
             || self.ask.0.as_ref().is_some_and(|a| a.holds(&self.bindings, c))
+            // The controller's classic V.A.T.S. screen's own buttons (#9251).
+            || self.screen.as_ref().is_some_and(|s| s.holds(&self.bindings, c))
     }
 
     /// A controller works the controls.

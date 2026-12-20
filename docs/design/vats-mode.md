@@ -529,7 +529,16 @@ marks) or if he dies. i dont want the player to get stuck in vats" [design].
   the controller's classic screen, where B is also the screen's Return, only returns; its
   release opens no Pip-Boy and its hold switches no flashlight, and the next press out
   of the mode opens the Pip-Boy as usual [design, #2311: B, a controller's back button,
-  left Dead Eye and opened the Pip-Boy on its release; Tab the same]. The
+  left Dead Eye and opened the Pip-Boy on its release; Tab the same]. On the
+  controller's classic screen its own buttons (A accepts, B returns, Y is the special
+  attack, the right trigger marks; `vats_mode::SCREEN_BUTTONS`) are the screen's alone:
+  while it is up, and after it goes until let go, no other control bound to one of
+  them acts, so B leaving the screen with Sneak bound to B keeps the player crouched;
+  only V.A.T.S. itself still reads its button (`vats_mode::ScreenButtons`, held in
+  `ControlInput`, worked out in `PreUpdate` before any control is read) [design,
+  #9251: B left the screen and stood a sneaking player up; how the original treats a
+  control bound to the screen's buttons is not known, observer check
+  `docs/handoff/observer-checks/9251-vats-b-and-sneak.md`]. The
   check runs in `read_keys`, before activation, so the same frame's E
   reaches the target. Use, Block, V, movement, looking and Toggle POV stay the mode's
   or go on as before. Log: `vats mode: off (…; Wait pressed)`, the control's name from
