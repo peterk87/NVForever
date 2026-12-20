@@ -46,6 +46,10 @@ pub struct Texts {
     /// hud_main_menu.xml, HardcoreMode; hud.md §13].
     pub needs: [String; 5],
     pub sneak: Option<String>,
+    /// The sneak word is a warning (`[CAUTION]`, `[DANGER]`): drawn in the HUD's
+    /// alternative colour, the calm words in its own [observed: hud.md §9]. Written with
+    /// [`Texts::sneak`], ignored when that is absent.
+    pub sneak_warning: bool,
     pub prompt_key: Option<String>,
     pub prompt_verb: Option<String>,
     /// Code-made tiles' changing inputs; defaults need no engine types [design].
@@ -202,6 +206,16 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
             if let Some(tile) = ui.find_child_path(root, path) {
                 ui.set_trait_str(tile, "string", value);
             }
+        }
+    }
+    // The sneak word's colour goes with its string: `systemcolor` 2 (`&hudalt;`) for the
+    // warnings, 1 (`&hudmain;`) for the calm words, as the original draws them [observed:
+    // hud.md §9, the colours]. That the original does it through this trait is NVForever's
+    // reading: the trait's value while a warning shows was not captured [hypothesis:
+    // docs/handoff/observer-checks/9054-sneak-word-systemcolor.md].
+    if texts.sneak.is_some() {
+        if let Some(tile) = ui.find_child_path(root, "SneakMeter/sneak_nif") {
+            ui.set_trait(tile, "systemcolor", Value::Num(if texts.sneak_warning { 2.0 } else { 1.0 }));
         }
     }
     if let Some(info) = find_info(ui, root) {

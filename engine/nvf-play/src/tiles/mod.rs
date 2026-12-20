@@ -585,13 +585,16 @@ impl HudTiles<'_> {
                     .collect()
             }),
         };
+        // One reading for the word and its colour (#9054).
+        let sneak = shown.sneak.then(|| crate::hud::sneak_now(game));
         fnv_game::ui_hud::Texts {
             radiation_word: crate::radiation::WORD.into(),
             radiation_value: crate::radiation::value_text(game.radiation().resisted),
             xp_label: crate::xp_meter::XP_WORD.into(),
             xp_level_up: crate::xp_meter::LEVEL_UP_WORD.into(),
             needs: crate::hud_needs::texts(&self.sim),
-            sneak: shown.sneak.then(|| crate::hud::sneak_now(game).word().to_string()),
+            sneak: sneak.map(|s| s.word().to_string()),
+            sneak_warning: sneak.is_some_and(crate::hud::Sneak::warning),
             prompt_key: prompt.as_ref().map(|p| p.key_text().to_string()),
             prompt_verb: prompt.map(|p| if frame.prompt.as_ref().is_some_and(|p| p.locked) { "Open".into() } else { p.action }),
             frame,

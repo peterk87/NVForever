@@ -329,6 +329,7 @@ fn hud_snapshot(app: &mut App, tiled: bool, stats: Option<(&str, &str, bool)>) {
         xp_level_up: String::new(),
         needs: Default::default(),
         sneak: None,
+        sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
         frame: Frame {

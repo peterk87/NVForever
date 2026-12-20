@@ -549,7 +549,7 @@ fn inspection_flushes_only_for_the_resolved_hud_tile() {
     let texts = Texts {
         radiation_word: String::new(), radiation_value: String::new(),
         xp_label: String::new(), xp_level_up: String::new(),
-        needs: Default::default(), sneak: None, prompt_key: None, prompt_verb: None,
+        needs: Default::default(), sneak: None, sneak_warning: false, prompt_key: None, prompt_verb: None,
         frame: Default::default(),
     };
     ui_hud::defer(&mut g, Shown { root: true, ..Default::default() }, texts, None);
@@ -572,7 +572,7 @@ fn inspection_flushes_only_for_the_resolved_hud_tile() {
         let texts = Texts {
             radiation_word: String::new(), radiation_value: String::new(),
             xp_label: String::new(), xp_level_up: String::new(),
-            needs: Default::default(), sneak: None, prompt_key: None, prompt_verb: None,
+            needs: Default::default(), sneak: None, sneak_warning: false, prompt_key: None, prompt_verb: None,
             frame: Default::default(),
         };
         ui_hud::defer(&mut g, Shown { root: true, ..Default::default() }, texts, None);

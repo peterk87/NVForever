@@ -49,7 +49,7 @@ fn write(state: &mut ScriptState, shown: bool) {
             xp_label: String::new(),
             xp_level_up: String::new(),
             needs: std::array::from_fn(|_| String::new()),
-            sneak: None,
+            sneak: None, sneak_warning: false,
             prompt_key: None,
             prompt_verb: None,
             frame: ui_hud::Frame {

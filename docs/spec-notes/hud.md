@@ -463,6 +463,10 @@ warnings in its alternative red. The words are not in `FalloutNV.esm`'s settings
 (they would be the program's defaults). NVForever shows the words the original shows
 [observed: docs/spec-notes/screen-strings-observed.md, capture o39 of 2026-12-03, under the rule of #5560; #5566]:
 `[HIDDEN]` and `[DETECTED]` in the HUD's colour, `[CAUTION]` and `[DANGER]` in red.
+With the HUD drawn from its tiles the word's tile takes the colour with its string:
+`SneakMeter/sneak_nif` `systemcolor` 2 (`&hudalt;`) for the warnings, 1 (`&hudmain;`) for
+the calm words, kept with the string after standing (#9054) [hypothesis: the trait the
+original uses is not captured; observer check 9054-sneak-word-systemcolor].
 (From #2984 until #5566 NVForever wrote its own: `[UNSEEN]`, `[SPOTTED]`, `[ALERT]`,
 `[COMBAT]`.)
 
@@ -1242,8 +1246,7 @@ hidden only where the tree's tiles are filled enough to draw it. Off, nothing ch
   ground, the tile row 255 and alpha 64. Both draw the original's since T12e (the fill's
   and the ground's `brightness` 175 and 100, the ground at alpha 255).
 - [design] Differences still to compare: the crosshair does not spread (the original's
-  look, §14.4); the warning sneak words are
-  the HUD's colour; the corners show whenever the root does (the hand-built HUD also
+  look, §14.4); the corners show whenever the root does (the hand-built HUD also
   hides them under a movement lock, a portrait, a held camera and the weapon wheel).
 
 ### 14.8 T12b part A: captured rules for the tile HUD (2026-10-29)

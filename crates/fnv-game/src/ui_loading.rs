@@ -51,7 +51,7 @@ fn headless_hud(game: &mut Game<'_>) {
         xp_label: text("XPMeter/XPLabel"),
         xp_level_up: text("XPMeter/XPLevelUp"),
         needs,
-        sneak: None,
+        sneak: None, sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
         frame: Default::default(),
