@@ -1158,11 +1158,15 @@ pub(crate) fn own_texture_size(path: &str, data: &GameData, bc: bool) -> Option<
 /// same picture; modded bitmap fonts often ship `.fnt` + `.tex`/`.Tex` without a sibling
 /// `.dds` [design]. None, with a warning for a broken file, when there is none.
 pub fn font_tex(font: &Font, data: &GameData) -> Option<fnv_font::Tex> {
-    let path = font.tex_path();
-    match fnv_font::Tex::parse(&data.read(&path)?) {
+    page_tex(&font.tex_path(), &font.texture_path(), data)
+}
+
+/// [`font_tex`] for a page's `.tex` at `path`, its `.dds` at `dds`.
+fn page_tex(path: &str, dds: &str, data: &GameData) -> Option<fnv_font::Tex> {
+    match fnv_font::Tex::parse(&data.read(path)?) {
         Ok(t) => Some(t),
         Err(e) => {
-            if data.vfs.exists(&font.texture_path()) {
+            if data.vfs.exists(dds) {
                 warn!("interface: {path}: {e}; the .dds is drawn instead");
             } else {
                 warn!("interface: {path}: {e}");
@@ -1170,6 +1174,51 @@ pub fn font_tex(font: &Font, data: &GameData) -> Option<fnv_font::Tex> {
             None
         }
     }
+}
+
+/// One page of a font's picture by its name in the font file, four bytes a texel: its
+/// `.tex`, else its `.dds`'s largest level decoded (docs/spec-notes/fonts.md §2.2, §2.4).
+pub fn font_page(name: &str, data: &GameData) -> Option<fnv_font::Tex> {
+    let dds = fnv_font::page_dds_path(name);
+    if let Some(t) = page_tex(&fnv_font::page_tex_path(name), &dds, data) {
+        return Some(t);
+    }
+    let rgba = dds_rgba(&data.read(&dds)?);
+    if rgba.is_none() {
+        warn!("interface: {dds}: not decoded");
+    }
+    rgba
+}
+
+/// A `.dds`'s largest level as four bytes a texel.
+fn dds_rgba(bytes: &[u8]) -> Option<fnv_font::Tex> {
+    let bytes = fnv_dds::normalize_dds(bytes).ok()?;
+    let dds = fnv_dds::Dds::parse(&bytes).ok()?;
+    let (width, height) = (dds.header.width, dds.header.height);
+    let top = dds.levels.first()?.first()?;
+    let rgba = fnv_dds::to_rgba8(dds.format, top).or_else(|| fnv_dds::decode_blocks(dds.format, width, height, top))?;
+    (rgba.len() == width as usize * height as usize * 4).then_some(fnv_font::Tex { width, height, rgba })
+}
+
+/// A font's glyphs and its picture, four bytes a texel: a one-page font's own picture, a
+/// font of more pages (#8612) its pages stacked top to bottom with its glyphs moved onto
+/// them (`fnv_font::Paged::stack`, docs/spec-notes/fonts.md §2.4). None when a page cannot
+/// be read.
+pub fn font_picture(paged: &fnv_font::Paged, data: &GameData) -> Option<(Font, fnv_font::Tex)> {
+    let mut pages = Vec::with_capacity(paged.pages.len());
+    for name in &paged.pages {
+        let Some(page) = font_page(name, data) else {
+            if paged.pages.len() > 1 {
+                warn!("interface: font page {name} ({} of {}) cannot be read", pages.len() + 1, paged.pages.len());
+            }
+            return None;
+        };
+        pages.push(page);
+    }
+    let sizes: Vec<(u32, u32)> = pages.iter().map(|p| (p.width, p.height)).collect();
+    let font = paged.stack(&sizes)?;
+    let picture = if pages.len() == 1 { pages.pop()? } else { fnv_font::stack_pages(&pages)? };
+    Some((font, picture))
 }
 
 /// A `.tex` picture as an interface image, made as [`font_texture`] makes a `.dds` one.
@@ -1260,13 +1309,21 @@ pub fn face(path: &str, stand_in: Font, data: Option<&GameData>, images: &mut As
         return Face { font: stand_in, image: None, vector: None };
     }
     let read = data.and_then(|d| {
-        let font = match Font::parse(&d.read(path)?) {
+        let paged = match fnv_font::Paged::parse(&d.read(path)?) {
             Ok(f) => f,
             Err(e) => {
                 warn!("interface: {path}: {e}");
                 return None;
             }
         };
+        if paged.pages.len() > 1 {
+            // A font of more textures (#8612): drawn from its pages stacked in one picture.
+            let (font, picture) = font_picture(&paged, d)?;
+            debug!("interface: {path}: {} textures drawn from one {}x{} picture", paged.pages.len(), picture.width, picture.height);
+            let image = tex_image(path, picture, images)?;
+            return Some(Face { font, image: Some(image), vector: None });
+        }
+        let font = paged.font;
         let image = font_tex(&font, d).and_then(|t| tex_image(&font.tex_path(), t, images)).or_else(|| font_texture(&font.texture_path(), d, images, bc))?;
         Some(Face { font, image: Some(image), vector: None })
     });

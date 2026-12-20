@@ -68,8 +68,8 @@ fn tell(
             sup.fonts = crate::interface::FONT_FILES
                 .iter()
                 .map(|f| {
-                    let font = data.vfs.read(&crate::interface::font_file(f)).and_then(|r| r.ok()).and_then(|b| fnv_font::Font::parse(&b).ok());
-                    font.map_or(0.0, |f| f64::from(f.size))
+                    let font = data.vfs.read(&crate::interface::font_file(f)).and_then(|r| r.ok()).and_then(|b| fnv_font::Paged::parse(&b).ok());
+                    font.map_or(0.0, |f| f64::from(f.font.size))
                 })
                 .collect();
         }
