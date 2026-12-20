@@ -1325,7 +1325,7 @@ fn goto_and_look(
     mut aids: ResMut<Aids>,
     mut phys: ResMut<PhysState>,
     mut player: ResMut<Player>,
-    locks: Res<crate::control::ControlLocks>,
+    (locks, crossing, idle_hold): (Res<crate::control::ControlLocks>, Option<Res<crate::seamless::fade::Held>>, Option<Res<crate::control::IdleHold>>),
     mut stats: ResMut<crate::control::LockStats>,
     (driven, kill_cam): (Option<Res<crate::player::ViewDriven>>, Option<Res<crate::kill_cam::KillCam>>),
     (state, zoom): (Res<State<crate::PlayState>>, Option<Res<crate::dialogue_zoom::DialogueZoom>>),
@@ -1362,8 +1362,13 @@ fn goto_and_look(
         }
         // The aid stands in for the mouse, which a script's lock holds (control.rs).
         if locks.looking {
-            info!("test aid: look heading {:.1} pitch {:.1} ignored: a script has disabled looking", h.to_degrees(), p.to_degrees());
-            stats.held[crate::control::group::LOOKING] += 1;
+            let by = crate::seamless::fade::lock_holder(crossing.as_deref(), idle_hold.as_deref(), crate::control::group::LOOKING);
+            if by == crate::seamless::fade::LockHolder::Script {
+                info!("test aid: look heading {:.1} pitch {:.1} ignored: a script has disabled looking", h.to_degrees(), p.to_degrees());
+                stats.held[crate::control::group::LOOKING] += 1;
+            } else {
+                info!("test aid: look heading {:.1} pitch {:.1} ignored: {} (looking)", h.to_degrees(), p.to_degrees(), by.why());
+            }
             continue;
         }
         // As the mouse, held while an animation drives the view (`ViewDriven`).

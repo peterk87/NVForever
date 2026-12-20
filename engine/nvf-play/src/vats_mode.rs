@@ -417,6 +417,8 @@ pub struct VatsStats {
 #[derive(Resource, Default)]
 pub struct VatsMode {
     pub phase: Phase,
+    #[cfg(test)]
+    last_end_reason: Option<String>,
     queue: MarkQueue,
     spots: Vec<Spot>,
     run: Option<Run>,
@@ -1693,7 +1695,7 @@ fn read_keys(
     input: ControlInput,
     real: Res<Time<Real>>,
     (state, style): (Res<State<PlayState>>, Option<Res<VatsStyle>>),
-    locks: Res<ControlLocks>,
+    (locks, idle_hold): (Res<ControlLocks>, Option<Res<crate::control::IdleHold>>),
     mut vats: ResMut<VatsMode>,
     mut control: ResMut<PlayerControl>,
     (player, mut intent): (Res<Player>, ResMut<MoveIntent>),
@@ -1709,19 +1711,23 @@ fn read_keys(
     if vats.phase == Phase::Off {
         vats.aimed_before = control.aiming;
     }
+    // [design, #8933] The drink owns weapon, view and aim after enforce_locks.
+    // Discard pending changes here so they cannot replay when the drink ends.
+    let drinking = crate::control::drink_frozen(idle_hold.as_deref());
     // The player's tweak: a weapon the mode drew goes away again when nothing was fired
     // [design: docs/design/tweaks.md].
-    if std::mem::take(&mut vats.put_away) && tweaks.as_ref().is_some_and(|t| t.vats_keeps_holstered) && vats.phase == Phase::Off {
+    if std::mem::take(&mut vats.put_away) && !drinking && tweaks.as_ref().is_some_and(|t| t.vats_keeps_holstered) && vats.phase == Phase::Off {
         control.weapon_out = false;
         info!("vats mode: the weapon it drew is put away again, nothing was fired (tweak)");
     }
     // The player's tweak: the firing in first person, the view given back after [design: docs/design/tweaks.md].
     let first_person = tweaks.as_ref().is_some_and(|t| t.first_person_vats);
-    if first_person && vats.phase == Phase::Firing && vats.pov_before.is_none() {
+    if drinking {
+        vats.pov_before = None;
+    } else if first_person && vats.phase == Phase::Firing && vats.pov_before.is_none() {
         vats.pov_before = Some(control.pov);
         control.pov = crate::control::Pov::First;
-    }
-    if vats.phase == Phase::Off {
+    } else if vats.phase == Phase::Off {
         if let Some(p) = vats.pov_before.take() {
             control.pov = p;
         }
@@ -1738,7 +1744,7 @@ fn read_keys(
     let mut clicked_return = false;
     // The classic style (vats-classic.md §4, §5): the movement controls choose, left and
     // right the target, forward and back the part; the player stands still.
-    if vats.holds_view() {
+    if !drinking && vats.holds_view() {
         if vats.phase == Phase::Marking && vats.pad {
             // A controller: the menu file's own buttons [documented: vats_menu.xml,
             // `_xbox_button`: A accepts, B returns, Y is the special attack, the right
@@ -1870,25 +1876,29 @@ fn read_keys(
     // ends VATS via `!playing` in `update`, and Quick Save ends playback unless a kill
     // camera is playing.
     let kill_playing = input.kill_cam.as_deref().is_some_and(|k| k.kill_playing());
-    if !kill_playing && !vats.classic_firing() {
-        if vats.phase != Phase::Off && pressed(Control::MenuMode) {
-            if let Some(mut hold) = menu_key {
-                hold.consume();
-            }
+    if !kill_playing && !vats.classic_firing() && vats.phase != Phase::Off && pressed(Control::MenuMode) {
+        if let Some(mut hold) = menu_key {
+            hold.consume();
         }
-        if let Some(c) = leaving_press(vats.phase, vats.queue.len(), |c| pressed(c) && !pad_screen && !(classic_marking && c == Control::ReadyItem)) {
-            vats.now = now;
-            vats.keys = Keys::default();
-            end(&mut vats, &format!("{} pressed", crate::bindings::label(c)), &mut sounds);
-        }
-    } else if !kill_playing && vats.classic_firing() && pressed(Control::QuickSave) {
+    }
+    // A drink leaves the exit to update, even on a frame with a leaving key.
+    let leave = if drinking || kill_playing {
+        None
+    } else if vats.classic_firing() {
+        pressed(Control::QuickSave).then_some(Control::QuickSave)
+    } else {
+        leaving_press(vats.phase, vats.queue.len(), |c| pressed(c) && !pad_screen && !(classic_marking && c == Control::ReadyItem))
+    };
+    if let Some(c) = leave {
         vats.now = now;
         vats.keys = Keys::default();
-        end(&mut vats, &format!("{} pressed", crate::bindings::label(Control::QuickSave)), &mut sounds);
+        end(&mut vats, &format!("{} pressed", crate::bindings::label(c)), &mut sounds);
     }
     // Block while marking: a tap unmarks, a hold aims (the aim waits out the tap). The
     // classic style has no aiming: the press takes the last attack back at once.
-    if vats.phase == Phase::Marking && vats.style == VatsStyle::Classic {
+    if drinking {
+        vats.block_at = None;
+    } else if vats.phase == Phase::Marking && vats.style == VatsStyle::Classic {
         vats.keys.unmark = if vats.pad { pad_return } else { pressed(Control::Block) || clicked_return };
         vats.block_at = None;
         control.aiming = false;
@@ -1914,7 +1924,7 @@ fn read_keys(
     // (`vats.draw_weapon`); Dead Eye draws at once.
     let requested_draw = std::mem::take(&mut vats.draw_weapon);
     let draw_now = requested_draw || (vats.keys.toggle && style.as_deref().copied().unwrap_or_default() != VatsStyle::Classic);
-    if vats.phase == Phase::Off && playing && draw_now && !control.weapon_out && !locks.fighting {
+    if vats.phase == Phase::Off && playing && draw_now && !control.weapon_out && !locks.fighting && !drinking {
         control.weapon_out = true;
         vats.drew_weapon = true;
         vats.phase = Phase::Drawing;
@@ -1939,6 +1949,10 @@ fn read_keys(
         if vats.classic_firing() {
             control.ready_held = None;
         }
+    }
+    if drinking {
+        vats.sights_up = None;
+        return;
     }
     match vats.phase {
         Phase::Drawing => control.aiming = false,
@@ -2012,7 +2026,7 @@ fn update(
     mut phys: ResMut<PhysState>,
     mut player: ResMut<Player>,
     (control, stance): (Res<PlayerControl>, Option<Res<crate::stance::StanceMotion>>),
-    locks: Res<ControlLocks>,
+    (locks, idle_hold): (Res<ControlLocks>, Option<Res<crate::control::IdleHold>>),
     mut hud: ResMut<HudMessage>,
     mut sounds: Sounds,
     (mut touch, place): (touch::Consumer, crate::script::ScriptPlace),
@@ -2069,6 +2083,7 @@ fn update(
         Ok(wait) => (wait, None),
         Err(why) => (false, Some(why)),
     };
+    let drinking = crate::control::drink_frozen(idle_hold.as_deref());
     // What ends the mode whatever it is doing (§9.3, §11.6, §11.8).
     let stop = if !playing {
         Some("a menu opened")
@@ -2082,6 +2097,8 @@ fn update(
         Some("the weapon did not come out")
     } else if locks.fighting {
         Some("a script disabled fighting")
+    } else if drinking {
+        Some(crate::seamless::fade::LockHolder::Drink.why())
     } else if v.active()
         && !v.run.as_ref().is_some_and(Run::all_fired)
         && v.weapon.as_ref().map(|w| w.id) != combat.player_weapon().filter(|_| control.weapon_out)
@@ -2113,28 +2130,32 @@ fn update(
                 v.regen_mult = Some(m);
             }
             if keys.toggle {
-                (v.style, v.classic.scale) = (*style, classic::clock_scale(slowdown.0));
                 let allowed = playing && !dead && !held && !locks.fighting;
-                if !control.weapon_out && *style == VatsStyle::Classic {
-                    // Classic VATS while holstered: confirm weapon, rounds, and at least one
-                    // target in sight BEFORE requesting a draw (`v.draw_weapon`).
-                    match validate_enter(*style, &combat, script.as_deref_mut(), &mut sim, phys.world.params.gravity, allowed) {
-                        Ok(ready) => {
-                            let melee = ready.weapon.style == AttackStyle::Melee;
-                            let (_, first, missed) = classic_targets_for(ready.weapon.reach, melee, classic_entry_dir(&control, &player), frustum, &combat, mines.as_deref(), p4b.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, player.eye());
-                            if first.is_some() {
-                                v.draw_weapon = true;
-                            } else {
-                                v.stats.refused += 1;
-                                sounds.play(v, "UIVATSEnterFail");
-                                info!("vats mode: refused: no target in sight (classic): {}", missed.text(CLASSIC_FRONT));
-                            }
-                        }
-                        Err(why) => refuse_enter(v, why, &mut hud, &mut sounds),
-                    }
+                if allowed && drinking {
+                    info!("vats mode: turned down, {}", crate::seamless::fade::LockHolder::Drink.why());
                 } else {
-                    let entry_ap = try_enter(v, &combat, script.as_deref_mut(), &mut sim, phys.world.params.gravity, allowed, &mut hud, &mut sounds);
-                    classic_enter(v, &combat, &parts, mines.as_deref(), p4b.as_deref(), frustum, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, entry_ap, &mut sounds);
+                    (v.style, v.classic.scale) = (*style, classic::clock_scale(slowdown.0));
+                    if !control.weapon_out && *style == VatsStyle::Classic {
+                        // Classic VATS while holstered: confirm weapon, rounds, and at least one
+                        // target in sight BEFORE requesting a draw (`v.draw_weapon`).
+                        match validate_enter(*style, &combat, script.as_deref_mut(), &mut sim, phys.world.params.gravity, allowed) {
+                            Ok(ready) => {
+                                let melee = ready.weapon.style == AttackStyle::Melee;
+                                let (_, first, missed) = classic_targets_for(ready.weapon.reach, melee, classic_entry_dir(&control, &player), frustum, &combat, mines.as_deref(), p4b.as_deref(), script.as_deref_mut(), &mut sim, &mut phys, player.eye());
+                                if first.is_some() {
+                                    v.draw_weapon = true;
+                                } else {
+                                    v.stats.refused += 1;
+                                    sounds.play(v, "UIVATSEnterFail");
+                                    info!("vats mode: refused: no target in sight (classic): {}", missed.text(CLASSIC_FRONT));
+                                }
+                            }
+                            Err(why) => refuse_enter(v, why, &mut hud, &mut sounds),
+                        }
+                    } else {
+                        let entry_ap = try_enter(v, &combat, script.as_deref_mut(), &mut sim, phys.world.params.gravity, allowed, &mut hud, &mut sounds);
+                        classic_enter(v, &combat, &parts, mines.as_deref(), p4b.as_deref(), frustum, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, entry_ap, &mut sounds);
+                    }
                 }
             }
         }
@@ -2351,6 +2372,13 @@ fn update(
                 }
             }
         }
+    }
+    // [design, #8933] On the first frozen frame, end() here can queue put_away
+    // after read_keys took it. Discard exit overrides before the next frame,
+    // which may already be unfrozen.
+    if drinking {
+        v.put_away = false;
+        v.pov_before = None;
     }
     tick_helper(v, time.delta_secs(), script.as_deref_mut(), &mut sim, &mut phys, &mut sounds);
     let exit = v.firing_exit.take();
@@ -2573,6 +2601,10 @@ struct FiringExit {
 
 /// Leave the mode (§2): marks dropped, reservations freed, the look fading out.
 fn end(v: &mut VatsMode, why: &str, sounds: &mut Sounds) {
+    #[cfg(test)]
+    {
+        v.last_end_reason = Some(why.to_owned());
+    }
     let was = v.phase;
     v.phase = Phase::Off;
     v.put_away = std::mem::take(&mut v.drew_weapon) && v.fired == 0;
@@ -9038,5 +9070,283 @@ End)"#,
         let evs1 = bridge.drain_events();
         assert!(evs1.iter().any(|e| matches!(e, EventV04::VatsPartHit { .. })));
         assert!(evs1.iter().any(|e| matches!(e, EventV04::VatsPartDestroyed { .. })));
+    }
+
+    fn freeze_for_drink(app: &mut App) {
+        use crate::control::{FrozenState, IdleHold};
+        let frozen = FrozenState::from_control(app.world().resource::<PlayerControl>(), Some(app.world().resource::<MoveIntent>()));
+        app.world_mut().resource_mut::<IdleHold>().frozen = Some(frozen);
+    }
+
+    /// [design, #8933] Drinking silently blocks entry and cancels active VATS
+    /// without changing the weapon, view or aim during or after the drink.
+    #[test]
+    fn vats_refuses_entry_and_draw_while_drinking() {
+        use crate::control::{enforce_locks, IdleHold, LockStats, Pov};
+        use crate::pad::device::tests::{control_button, playing_app};
+        use crate::{bindings::InputDevice, furniture::PlayerSeat, sim::test_world, tweaks::TweakSettings};
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_combat::fx::{FxForms, Sound};
+        use fnv_phys::HitVolume;
+
+        const GUN: FormId = FormId(0x690);
+        const AMMO: FormId = FormId(0x691);
+        const PROJ: FormId = FormId(0x692);
+        const ACTOR_BASE: FormId = FormId(0x693);
+        const TARGET: u32 = 0x590;
+
+        let build_app = |style: VatsStyle, weapon_out: bool| {
+            let mut weapon = test_world::item_base(GUN.0);
+            weapon.sig = *b"WEAP";
+            if let fnv_sim::forms::BaseData::Item(item) = &mut weapon.data {
+                item.kind = fnv_sim::forms::ItemKind::Weapon;
+                item.health = Some(100);
+            }
+            let mut ammo = test_world::item_base(AMMO.0);
+            ammo.sig = *b"AMMO";
+            if let fnv_sim::forms::BaseData::Item(item) = &mut ammo.data {
+                item.kind = fnv_sim::forms::ItemKind::Ammo;
+            }
+            let mut actor = test_world::item_base(ACTOR_BASE.0);
+            actor.sig = *b"NPC_";
+            actor.data = fnv_sim::forms::BaseData::Actor(fnv_sim::forms::ActorBase { entries: Vec::new(), attributes: None });
+            let mut target_ref = test_world::placed(TARGET, ACTOR_BASE.0);
+            target_ref.sig = *b"ACHR";
+            let mut sim = test_world::sim(vec![weapon, ammo, actor], vec![target_ref]);
+            sim.world.add_item(FormId::PLAYER_REF, GUN, 1).unwrap();
+            sim.world.add_item(FormId::PLAYER_REF, AMMO, 12).unwrap();
+            sim.world.equip(FormId::PLAYER_REF, GUN).unwrap();
+
+            let mut script = ScriptState::over_no_plugins();
+            with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
+                fnv_game::functions::set_actor_value_current(&mut rt.game, FormId::PLAYER_REF, ACTION_POINTS, 100.0).unwrap();
+            });
+
+            let mut forms = fnv_combat::CombatForms::default();
+            forms.weapons.insert(
+                GUN,
+                fnv_combat::data::WeaponStats {
+                    edid: Some("DrinkTestPistol".into()),
+                    health: 100,
+                    clip_size: 6,
+                    ammo_use: 1,
+                    anim_type: Some("Pistol - Ballistic (1 Hand)".into()),
+                    ammo: Some(AMMO),
+                    projectile: Some(PROJ),
+                    projectile_count: 1,
+                    action_points: Some(20.0),
+                    ..Default::default()
+                },
+            );
+            forms.ammo.insert(AMMO, fnv_combat::data::AmmoStats { clip_rounds: 1, ..Default::default() });
+            forms.projectiles.insert(PROJ, fnv_combat::data::ProjectileStats { kind: Some("Missile".into()), speed: 2000.0, range: 4000.0, ..Default::default() });
+
+            let mut phys = PhysState::default();
+            phys.world.set_actor_volume(TARGET, HitVolume { feet: [200.0, 0.0, 0.0], radius: 20.0, height: 160.0, dead: false });
+            phys.world.update_queries();
+
+            let (mut app, pad) = playing_app(InputDevice::KeyboardMouse);
+            app.world_mut().resource_mut::<PlayerControl>().weapon_out = weapon_out;
+            app.insert_resource(style)
+                .insert_resource(TweakSettings { vats_keeps_holstered: true, ..Default::default() })
+                .init_resource::<VatsSlowdown>()
+                .init_resource::<VatsMode>()
+                .insert_resource(Combat::from_forms(forms))
+                .insert_resource(WeaponAnim { ready: weapon_out, ..Default::default() })
+                .init_resource::<ActorParts>()
+                .insert_resource(sim)
+                .insert_resource(script)
+                .insert_resource(phys)
+                .insert_resource(Player { heading: std::f32::consts::FRAC_PI_2, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+                .init_resource::<ControlLocks>()
+                .init_resource::<IdleHold>()
+                .init_resource::<LockStats>()
+                .init_resource::<PlayerSeat>()
+                .init_resource::<MoveIntent>()
+                .init_resource::<HudMessage>()
+                .add_message::<PlaySound>()
+                .add_message::<LoopSound>()
+                .add_message::<ActorFire>()
+                .add_systems(Update, (enforce_locks, read_keys, update).chain().after(crate::control::read_controls));
+            app.world_mut().run_system_once(crate::combat::equip_sync).unwrap();
+            (app, pad)
+        };
+
+        for style in [VatsStyle::DeadEye, VatsStyle::Classic] {
+            for weapon_out in [true, false] {
+                let (mut app, pad) = build_app(style, weapon_out);
+                let mut fx = FxForms::default();
+                fx.sounds.insert(FormId(0x694), Sound { edid: Some("UIVATSEnterFail".into()), ..Default::default() });
+                app.insert_resource(Sfx::new(fx));
+                freeze_for_drink(&mut app);
+                control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Vats, true);
+                app.update();
+                let v = app.world().resource::<VatsMode>();
+                assert_eq!(v.phase, Phase::Off, "style={style:?} weapon_out={weapon_out}: no entry while drinking");
+                assert_eq!(v.stats.entered, 0);
+                assert!(!v.draw_weapon && !v.drew_weapon, "style={style:?} weapon_out={weapon_out}: no draw while drinking");
+                assert_eq!(v.stats.refused, 0, "style={style:?} weapon_out={weapon_out}: turned down silently, not refused");
+                assert_eq!(app.world().resource::<PlayerControl>().weapon_out, weapon_out);
+                assert!(app.world().resource::<HudMessage>().text().is_empty(), "no HUD message");
+                assert!(app.world().resource::<Messages<PlaySound>>().is_empty(), "no fail sound");
+            }
+        }
+
+        // [design, #8933] A drink between Classic target confirmation and the draw cancels the request.
+        let (mut app, pad) = build_app(VatsStyle::Classic, false);
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Vats, true);
+        app.update();
+        assert!(app.world().resource::<VatsMode>().draw_weapon, "target confirmed");
+        assert!(!app.world().resource::<PlayerControl>().weapon_out);
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Vats, false);
+        freeze_for_drink(&mut app);
+        app.update();
+        let v = app.world().resource::<VatsMode>();
+        assert_eq!(v.phase, Phase::Off);
+        assert!(!v.draw_weapon && !v.drew_weapon, "pending draw consumed");
+        assert!(!app.world().resource::<PlayerControl>().weapon_out);
+        app.world_mut().resource_mut::<IdleHold>().frozen = None;
+        app.update();
+        assert_eq!(app.world().resource::<VatsMode>().phase, Phase::Off);
+        assert!(!app.world().resource::<PlayerControl>().weapon_out, "pending draw must not replay");
+
+        // [design, #8933] Let VATS draw the gun so an unfired exit would normally holster it.
+        let (mut app, pad) = build_app(VatsStyle::DeadEye, false);
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Vats, true);
+        app.update();
+        assert_eq!(app.world().resource::<VatsMode>().phase, Phase::Drawing);
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Vats, false);
+        app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+        app.update();
+        let v = app.world().resource::<VatsMode>();
+        assert_eq!(v.phase, Phase::Marking);
+        assert_eq!(v.weapon.as_ref().map(|w| w.id), Some(GUN));
+        assert!(v.drew_weapon);
+        app.update();
+        assert_eq!(app.world().resource::<VatsMode>().phase, Phase::Marking, "stays active without a drink");
+        assert!(app.world().resource::<PlayerControl>().weapon_out);
+        freeze_for_drink(&mut app);
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Jump, true);
+        app.update();
+        let v = app.world().resource::<VatsMode>();
+        assert_eq!(v.phase, Phase::Off);
+        assert_eq!(v.last_end_reason.as_deref(), Some("the player is drinking"));
+        let queued_holster = v.put_away;
+        assert!(app.world().resource::<PlayerControl>().weapon_out);
+        // A second frozen read_keys would silently consume a queued holster.
+        app.world_mut().resource_mut::<IdleHold>().frozen = None;
+        app.update();
+        assert!(app.world().resource::<PlayerControl>().weapon_out, "no delayed holster");
+        assert!(!queued_holster, "the drink must not queue a holster on exit");
+
+        // Freeze during first-person playback with a return to third person pending.
+        // Also exercise update alone so read_keys cannot mask a missing POV clear.
+        for update_only in [false, true] {
+            let (mut app, pad) = build_app(VatsStyle::Classic, true);
+            app.world_mut().resource_mut::<TweakSettings>().first_person_vats = true;
+            app.world_mut().resource_mut::<PlayerControl>().pov = Pov::First;
+            let mut v = VatsMode::for_test_classic(Phase::Firing, None);
+            v.pov_before = Some(Pov::Third);
+            app.insert_resource(v);
+            freeze_for_drink(&mut app);
+            if update_only {
+                app.world_mut().run_system_once(update).unwrap();
+            } else {
+                control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::QuickSave, true);
+                app.update();
+            }
+            let v = app.world().resource::<VatsMode>();
+            assert_eq!(v.phase, Phase::Off);
+            assert_eq!(v.last_end_reason.as_deref(), Some("the player is drinking"));
+            assert!(v.pov_before.is_none(), "pending POV discarded, update_only={update_only}");
+            app.world_mut().resource_mut::<IdleHold>().frozen = None;
+            app.update();
+            assert_eq!(app.world().resource::<PlayerControl>().pov, Pov::First, "no delayed POV change");
+        }
+    }
+
+    // Stop after read_keys so update cannot take the keys before the assertions.
+    fn drink_keys_app(vats: VatsMode) -> (App, Entity) {
+        use crate::control::{enforce_locks, IdleHold, LockStats};
+        let (mut app, pad) = menu_key_app(crate::bindings::InputDevice::KeyboardMouse, vats);
+        app.init_resource::<IdleHold>()
+            .init_resource::<LockStats>()
+            .init_resource::<crate::furniture::PlayerSeat>()
+            .add_systems(Update, enforce_locks.after(crate::control::read_controls).before(read_keys));
+        (app, pad)
+    }
+
+    #[test]
+    fn drinking_discards_vats_block_and_target_input() {
+        use crate::{bindings::InputDevice, pad::device::tests::control_button};
+
+        // Check both a held Block and a release inside the unmark tap window.
+        for release in [false, true] {
+            let (mut app, pad) = drink_keys_app(VatsMode::for_test_dead_eye(Phase::Marking));
+            control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Block, true);
+            app.update();
+            assert!(app.world().resource::<VatsMode>().block_at.is_some());
+            freeze_for_drink(&mut app);
+            if release {
+                control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Block, false);
+            }
+            app.update();
+            let v = app.world().resource::<VatsMode>();
+            assert!(v.block_at.is_none());
+            assert!(!v.keys.unmark);
+        }
+
+        let (mut app, pad) = drink_keys_app(VatsMode::for_test_classic(Phase::Marking, None));
+        freeze_for_drink(&mut app);
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::SlideRight, true);
+        app.update();
+        assert_eq!(app.world().resource::<VatsMode>().keys.target_step, 0);
+    }
+
+    /// [design, #8933] A drink can catch the firing tweaks either on the way in or on the way out.
+    #[test]
+    fn drinking_discards_vats_firing_and_exit_overrides() {
+        use crate::{control::{IdleHold, Pov}, tweaks::TweakSettings};
+        use bevy::ecs::system::RunSystemOnce;
+
+        let (mut app, _) = drink_keys_app(VatsMode::default());
+        app.insert_resource(TweakSettings { first_person_vats: true, vats_keeps_holstered: true, ..Default::default() });
+        let mut v = VatsMode::for_test_classic(Phase::Firing, None);
+        v.weapon = Some(InHand { id: FormId(1), reach: REACH, style: AttackStyle::Single, melee_reach: 0.0, sight_fov: 55.0, skill: 50.0, hit: HitTuning::default(), special: None });
+        v.drew_weapon = true;
+        app.insert_resource(v);
+        let mut control = app.world_mut().resource_mut::<PlayerControl>();
+        control.weapon_out = true;
+        control.pov = Pov::Third;
+        freeze_for_drink(&mut app);
+        app.update();
+        let control = app.world().resource::<PlayerControl>();
+        assert_eq!(control.pov, Pov::Third);
+        assert!(!control.aiming);
+        assert!(app.world().resource::<VatsMode>().pov_before.is_none());
+
+        app.world_mut().resource_mut::<IdleHold>().frozen = None;
+        app.update();
+        let control = app.world().resource::<PlayerControl>();
+        assert_eq!(control.pov, Pov::First);
+        assert!(control.aiming);
+        app.world_mut().run_system_once(|mut v: ResMut<VatsMode>, mut s: Sounds| end(&mut v, "done", &mut s)).unwrap();
+        let v = app.world().resource::<VatsMode>();
+        assert!(v.put_away);
+        assert_eq!(v.pov_before, Some(Pov::Third));
+        assert_eq!(v.sights_up, Some(true));
+        freeze_for_drink(&mut app);
+        app.update();
+        let v = app.world().resource::<VatsMode>();
+        assert!(!v.put_away && v.pov_before.is_none());
+        assert!(v.sights_up.is_none());
+        let control = app.world().resource::<PlayerControl>();
+        assert!(control.weapon_out);
+        assert_eq!(control.pov, Pov::First);
+        app.world_mut().resource_mut::<IdleHold>().frozen = None;
+        app.update();
+        let control = app.world().resource::<PlayerControl>();
+        assert!(control.weapon_out);
+        assert_eq!(control.pov, Pov::First);
     }
 }

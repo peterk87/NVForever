@@ -2457,7 +2457,15 @@ fn trigger_dead_zones(tweaks: Res<TweakSettings>, mut pads: Query<&mut bevy::inp
 /// The Last Weapon key: the weapon the player held before the one now is equipped
 /// again (put away, as a hotkey's new weapon is) [design: docs/design/tweaks.md]. The weapons are followed
 /// each frame: `(now, before)`.
-fn last_weapon(input: crate::bindings::ControlInput, state: Res<State<crate::PlayState>>, mut sim: ResMut<crate::sim::SimState>, mut control: ResMut<crate::control::PlayerControl>, mut seen: Local<(Option<fnv_sim::FormId>, Option<fnv_sim::FormId>)>, mut script: Option<ResMut<crate::script::ScriptState>>) {
+fn last_weapon(
+    input: crate::bindings::ControlInput,
+    state: Res<State<crate::PlayState>>,
+    idle_hold: Option<Res<crate::control::IdleHold>>,
+    mut sim: ResMut<crate::sim::SimState>,
+    mut control: ResMut<crate::control::PlayerControl>,
+    mut seen: Local<(Option<fnv_sim::FormId>, Option<fnv_sim::FormId>)>,
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+) {
     use fnv_sim::FormId;
     let forms = sim.forms;
     let equipped = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.equipped()).unwrap_or_default();
@@ -2468,7 +2476,8 @@ fn last_weapon(input: crate::bindings::ControlInput, state: Res<State<crate::Pla
         }
         seen.0 = now;
     }
-    if *state.get() != crate::PlayState::Playing || !input.just_pressed(crate::bindings::Control::LastWeapon) {
+    // Drinking freezes weapon state, so Last Weapon does nothing while a drink holds the player [design, #8933].
+    if *state.get() != crate::PlayState::Playing || crate::control::drink_frozen(idle_hold.as_deref()) || !input.just_pressed(crate::bindings::Control::LastWeapon) {
         return;
     }
     let Some(before) = seen.1.filter(|&w| sim.world.item_count(FormId::PLAYER_REF, w).is_ok_and(|n| n > 0)) else {
@@ -2508,9 +2517,17 @@ fn radio_volume_keys(input: crate::bindings::ControlInput, volumes: Option<Res<c
 /// The Drop Weapon key: the equipped weapon falls in front of the player as the
 /// Pip-Boy's Drop puts it (a new reference turned as the player faces, `RefChanged`)
 /// [design: docs/design/tweaks.md]. Not one that can't be dropped (a quest's).
-fn drop_weapon(input: crate::bindings::ControlInput, state: Res<State<crate::PlayState>>, mut sim: ResMut<crate::sim::SimState>, mut changed: MessageWriter<crate::RefChanged>, mut script: Option<ResMut<crate::script::ScriptState>>) {
+fn drop_weapon(
+    input: crate::bindings::ControlInput,
+    state: Res<State<crate::PlayState>>,
+    idle_hold: Option<Res<crate::control::IdleHold>>,
+    mut sim: ResMut<crate::sim::SimState>,
+    mut changed: MessageWriter<crate::RefChanged>,
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+) {
     use fnv_sim::FormId;
-    if *state.get() != crate::PlayState::Playing || !input.just_pressed(crate::bindings::Control::DropWeapon) {
+    // Drinking freezes weapon state, so Drop Weapon does nothing while a drink holds the player [design, #8933].
+    if *state.get() != crate::PlayState::Playing || crate::control::drink_frozen(idle_hold.as_deref()) || !input.just_pressed(crate::bindings::Control::DropWeapon) {
         return;
     }
     let forms = sim.forms;
@@ -4143,5 +4160,133 @@ mod tests {
         let idx = app.world().resource::<crate::settings::Settings>().index("tweak-discovered-sound").unwrap();
         assert!(crate::settings::pick(app.world_mut(), idx, "UILockpickingCylinderSqueakA"));
         assert_eq!(app.world().resource::<TweakSettings>().discovered_sound, "UILockpickingCylinderSqueakA");
+    }
+
+    /// Build a playing app with two carried weapons (`W1` equipped, `W2` carried) and
+    /// bindings for `LastWeapon` (X) and `DropWeapon` (G).
+    fn drink_tweak_app() -> (App, fnv_sim::FormId, fnv_sim::FormId) {
+        use crate::bindings::{Binding, Bindings, Control};
+        use crate::control::PlayerControl;
+        use crate::sim::test_world;
+        use fnv_sim::FormId;
+
+        const W1: FormId = FormId(0x701);
+        const W2: FormId = FormId(0x702);
+        let mk_weap = |id: u32| {
+            let mut b = test_world::item_base(id);
+            b.sig = *b"WEAP";
+            if let fnv_sim::forms::BaseData::Item(item) = &mut b.data {
+                item.kind = fnv_sim::forms::ItemKind::Weapon;
+                item.health = Some(100);
+            }
+            b
+        };
+        let mut sim = test_world::sim(vec![mk_weap(W1.0), mk_weap(W2.0)], vec![]);
+        sim.world.add_item(FormId::PLAYER_REF, W1, 1).unwrap();
+        sim.world.add_item(FormId::PLAYER_REF, W2, 1).unwrap();
+        sim.world.equip(FormId::PLAYER_REF, W1).unwrap();
+
+        let mut bindings = Bindings::default();
+        bindings.set(Control::LastWeapon, Binding { key: Some(KeyCode::KeyX), mouse: None });
+        bindings.set(Control::DropWeapon, Binding { key: Some(KeyCode::KeyG), mouse: None });
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::input::InputPlugin, bevy::state::app::StatesPlugin))
+            .insert_state(crate::PlayState::Playing)
+            .insert_resource(bindings)
+            .insert_resource(PlayerControl { weapon_out: true, ..default() })
+            .insert_resource(sim)
+            .add_message::<crate::RefChanged>();
+        (app, W1, W2)
+    }
+
+    /// Last Weapon does nothing while drinking and swaps back to the prior weapon once the
+    /// drink is removed [design, #8933].
+    #[test]
+    fn last_weapon_does_nothing_while_drinking_and_works_after() {
+        use crate::bindings::{Control, InputDevice};
+        use crate::control::{FrozenState, IdleHold, PlayerControl, Pov};
+        use crate::pad::device::tests::control_button;
+        use fnv_sim::FormId;
+
+        let (mut app, w1, w2) = drink_tweak_app();
+        app.add_systems(Update, last_weapon);
+
+        // Frame 1: record w1, then switch to w2 so Last Weapon has a previous weapon to go back to.
+        app.update();
+        app.world_mut().resource_mut::<crate::sim::SimState>().world.equip(FormId::PLAYER_REF, w2).unwrap();
+        app.update();
+
+        // While drinking, pressing Last Weapon does nothing.
+        app.insert_resource(IdleHold {
+            added: None,
+            frozen: Some(FrozenState { weapon_out: true, lowered: false, pov: Pov::First, sneak: false, intent_sneak: false }),
+        });
+        control_button(&mut app, Entity::PLACEHOLDER, InputDevice::KeyboardMouse, Control::LastWeapon, true);
+        app.update();
+        {
+            let sim = app.world().resource::<crate::sim::SimState>();
+            let equipped = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().equipped();
+            assert!(equipped.contains(&w2), "w2 stays equipped while drinking");
+            assert!(!equipped.contains(&w1), "Last Weapon must not swap while drinking");
+        }
+        assert!(app.world().resource::<PlayerControl>().weapon_out, "weapon_out unchanged while drinking");
+
+        // Release the key and remove the drink; a fresh press now swaps back to w1.
+        control_button(&mut app, Entity::PLACEHOLDER, InputDevice::KeyboardMouse, Control::LastWeapon, false);
+        app.update();
+        *app.world_mut().resource_mut::<IdleHold>() = IdleHold::default();
+        control_button(&mut app, Entity::PLACEHOLDER, InputDevice::KeyboardMouse, Control::LastWeapon, true);
+        app.update();
+        {
+            let sim = app.world().resource::<crate::sim::SimState>();
+            let equipped = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().equipped();
+            assert!(equipped.contains(&w1), "Last Weapon swaps back to w1 after drink ends");
+            assert!(!equipped.contains(&w2), "w2 unequipped after Last Weapon swaps back");
+        }
+        assert!(!app.world().resource::<PlayerControl>().weapon_out, "Last Weapon puts the newly equipped weapon away");
+    }
+
+    /// Drop Weapon does nothing while drinking and drops the equipped weapon once the drink
+    /// is removed [design, #8933].
+    #[test]
+    fn drop_weapon_does_nothing_while_drinking_and_works_after() {
+        use crate::bindings::{Control, InputDevice};
+        use crate::control::{FrozenState, IdleHold, Pov};
+        use crate::pad::device::tests::control_button;
+        use fnv_sim::FormId;
+
+        let (mut app, w1, _w2) = drink_tweak_app();
+        app.add_systems(Update, drop_weapon);
+        app.update();
+
+        // While drinking, pressing Drop Weapon does nothing.
+        app.insert_resource(IdleHold {
+            added: None,
+            frozen: Some(FrozenState { weapon_out: true, lowered: false, pov: Pov::First, sneak: false, intent_sneak: false }),
+        });
+        control_button(&mut app, Entity::PLACEHOLDER, InputDevice::KeyboardMouse, Control::DropWeapon, true);
+        app.update();
+        {
+            let mut sim = app.world_mut().resource_mut::<crate::sim::SimState>();
+            let worn = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().equipped().contains(&w1);
+            assert!(worn, "w1 stays equipped while drinking");
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, w1).unwrap(), 1, "Drop Weapon must not drop while drinking");
+        }
+        assert!(app.world().resource::<Messages<crate::RefChanged>>().is_empty(), "no dropped ref while drinking");
+
+        // Release the key and remove the drink; a fresh press now drops w1.
+        control_button(&mut app, Entity::PLACEHOLDER, InputDevice::KeyboardMouse, Control::DropWeapon, false);
+        app.update();
+        *app.world_mut().resource_mut::<IdleHold>() = IdleHold::default();
+        control_button(&mut app, Entity::PLACEHOLDER, InputDevice::KeyboardMouse, Control::DropWeapon, true);
+        app.update();
+        {
+            let mut sim = app.world_mut().resource_mut::<crate::sim::SimState>();
+            let worn = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).unwrap().equipped().contains(&w1);
+            assert!(!worn, "w1 no longer equipped after Drop Weapon");
+            assert_eq!(sim.world.item_count(FormId::PLAYER_REF, w1).unwrap(), 0, "w1 removed from inventory when dropped");
+        }
+        assert!(!app.world().resource::<Messages<crate::RefChanged>>().is_empty(), "dropped weapon emits RefChanged");
     }
 }

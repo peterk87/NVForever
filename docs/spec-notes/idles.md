@@ -1150,21 +1150,48 @@ the original plays one. The tree holds it under a root of its own that nothing a
 - **Playing**: asked as `IdleSource::Activate` and played like any idle asked for:
   `1stPersonActWater` in first person on the first-person rig, `3rdPersonActWater` in
   third person on the body.
-- **Movement and look held** (#8582): while the drink plays, in first and in third
-  person, the player neither walks nor turns the view until it is over [observed:
-  2026-12-19, Fallout: New Vegas 1.4.0.525 (Steam), Doc Mitchell's sink 00103E58 after
-  `coc GSDocMitchellHouse` from the main menu, `sgtm 0.25`; E tapped then W held, and E
-  held then W, in third person; the mouse moved during the drink; the same in first
-  person: the character stood and drank and nothing moved or turned until the drink was
-  over]. So the control groups movement (which also holds activation) and looking are held
-  beside the scripts' own locks while an `IdleSource::Activate` idle plays and has not
-  begun to end (`idles.rs` `ACTIVATE_IDLE_HELD`, `hold_activate_idle`), put on after the
-  scripts' frame and taken off before the next, as a seamless door's crossing holds them;
-  the Pip-Boy, fighting, POV and sneaking are not held [design: not observed]. The log
-  says `idle: the player's drink holds movement and look until it ends (Activate)` and
-  `… lets go of movement and look`. Unlike a scripted idle that drives the camera node
-  (§4), it does not hold the position (`PlayerIdles::held` stays empty): the camera node
-  moves the view from where the player looked when it began, and the HUD stays.
+- **Controls held while drinking** (#8582, #8933): while the drink plays, in first and in
+  third person, the player can do nothing until the drink ends: no walking or turning the
+  view [observed: 2026-12-19, Fallout: New Vegas 1.4.0.525 (Steam), Doc Mitchell's sink
+  00103E58 after `coc GSDocMitchellHouse` from the main menu, `sgtm 0.25`; E tapped then W
+  held, and E held then W, in third person; the mouse moved during the drink; the same in
+  first person: the character stood and drank and nothing moved or turned until the drink
+  was over], and no firing, aiming, drawing or holstering, Pip-Boy, view switch with F
+  (both directions), or crouch/stand with Ctrl; the weapon is never holstered or unequipped
+  (drawn stays drawn), and the view and stance stay as they were [observed: 2026-12-19,
+  Fallout: New Vegas 1.4.0.525 (Steam), owner, first and third person, crouched and
+  standing, several weapon types].
+  - Movement (which also holds activation), looking and the Pip-Boy (`menu.rs`, `wait.rs`)
+    are held beside the scripts' own locks while an `IdleSource::Activate` idle plays and
+    has not begun to end (`idles.rs` `ACTIVATE_IDLE_HELD`, `hold_activate_idle`), put on
+    after the scripts' frame and taken off before the next, as a seamless door's crossing
+    holds them; what the drink added is recorded in `control::IdleHold::added`, so refusals
+    name the drink (`seamless::fade::LockHolder::Drink`, logged as `… ignored, the player
+    is drinking (movement)` / `… stays shut, the player is drinking (Pip-Boy)`) and
+    `control::LockStats::held` does not count what the drink added [design, #8933].
+  - Weapon, view and stance are NOT locked through `ControlLocks::fighting`, `pov` or
+    `sneaking`, because `ControlLocks::apply` holsters the weapon, forces first person and
+    stands the player up. Instead `hold_activate_idle` captures `weapon_out`, `lowered`,
+    `pov` and `sneak` when the drink begins (`control::FrozenState` in `IdleHold::frozen`),
+    and `control::enforce_locks` holds those values (`PlayerControl.weapon_out`, `.lowered`,
+    `.pov`, `.sneak` and `MoveIntent.sneak`) while striking fire, aim, reload, pending
+    double-tap reload, ammo-swap, ready-hold, holster and view-switch requests (`trigger`,
+    `aiming`, `aim_latched`, `reload`, `reload_wait`, `ammo_swap`, `ready_held`,
+    `holstered_by_input`, `orbit.held`/`zooming`), logging once per edge as `controls:
+    <weapon|view|sneaking> turned down, the player is drinking` [design, #8933]. A script's
+    own fighting/POV/sneaking lock still wins.
+  - VATS, the hotkeys and weapon wheel (cancelling any pending weapon swap), Last Weapon
+    and Drop Weapon are turned down too [hypothesis: the owner's test covered firing,
+    aiming, drawing, holstering, Pip-Boy, view and crouch; these are the same weapon
+    actions], and the drink's hold nests inside a seamless crossing's (`fade::CrossingLocks`),
+    so the crossing's snapshot holds the drink's bits, `release_ended` keeps them while the
+    drink goes on, and `lock_holder` still names the crossing first for overlapping groups
+    [design].
+  - The log says `idle: the player's drink holds controls until it ends (Activate)` and
+    `idle: the player's drink lets go of controls`. Unlike a scripted idle that drives the
+    camera node (§4), it does not hold the position (`PlayerIdles::held` stays empty): the
+    camera node moves the view from where the player looked when it began, and the HUD
+    stays.
 - **The effect** [design, #2349; observer check 131]: the water's actor effect still
   applies at the activation (activators.md §9), not at the idle's start or end.
 - **Log**: `activate idle: the player activating 0x…: 1stPersonActWater by

@@ -56,7 +56,7 @@
 pub mod model;
 
 use crate::bindings::{Control, ControlInput};
-use crate::control::{group, ControlLocks, LockStats};
+use crate::control::{group, LockStats};
 use crate::furniture::PlayerSeat;
 use crate::menu::ActiveMenu;
 use crate::pause::{AidTime, Paused};
@@ -559,7 +559,7 @@ fn open(
     (words, refusals): (Res<Words>, Res<RefusalWords>),
     mut stats: ResMut<WaitStats>,
     mut script: Option<ResMut<ScriptState>>,
-    (locks, crossing): (Option<Res<ControlLocks>>, Option<Res<crate::seamless::fade::Held>>),
+    (locks, crossing, idle_hold): crate::seamless::fade::LockSources,
     lock_stats: Option<ResMut<LockStats>>,
     (phys, location, actors, mut corner): (Res<crate::phys::PhysState>, Res<crate::Location>, Res<crate::hitvol::HitVolumes>, Option<ResMut<crate::corner_messages::CornerMessages>>),
 ) {
@@ -568,7 +568,7 @@ fn open(
     let by_script = asked.sleep.is_some();
     if !by_script && locks.is_some_and(|l| l.pipboy) {
         // The crossing's own hold (`seamless::fade::HELD`) is not a script's lock (#5771).
-        let by = crate::seamless::fade::lock_holder(crossing.as_deref(), group::PIPBOY);
+        let by = crate::seamless::fade::lock_holder(crossing.as_deref(), idle_hold.as_deref(), group::PIPBOY);
         info!("wait menu: stays shut, {} (Pip-Boy)", by.why());
         stats.refused += 1;
         if let (Some(mut s), crate::seamless::fade::LockHolder::Script) = (lock_stats, by) {

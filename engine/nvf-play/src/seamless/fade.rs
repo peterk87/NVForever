@@ -85,11 +85,22 @@ pub const LATE_BLACK_FROM: u32 = 8;
 /// weapon away, go back to first person or stand the player up.
 pub const HELD: ControlLocks = ControlLocks { movement: true, pipboy: true, fighting: false, pov: false, looking: true, rollover: true, sneaking: false };
 
+/// System sets for the crossing's control-lock bracket around [`PlaySet::Scripts`]:
+/// inner holds (such as the player's drink, `nvforever` `idles.rs`) release after
+/// [`CrossingLocks::Release`] and hold before [`CrossingLocks::Hold`], so the crossing's
+/// snapshot holds their bits and [`release_ended`] keeps them while the inner hold goes on
+/// [design, #8933].
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CrossingLocks {
+    Release,
+    Hold,
+}
+
 pub(super) fn build(app: &mut App) {
     app.init_resource::<Held>()
         .add_systems(Update, (run, release_ended).chain().in_set(PlaySet::Physics).after(super::stage::stage))
-        .add_systems(Update, release_controls.after(PlaySet::Activation).before(PlaySet::Scripts))
-        .add_systems(Update, hold_controls.after(PlaySet::Scripts).before(PlaySet::Ui));
+        .add_systems(Update, release_controls.in_set(CrossingLocks::Release).after(PlaySet::Activation).before(PlaySet::Scripts))
+        .add_systems(Update, hold_controls.in_set(CrossingLocks::Hold).after(PlaySet::Scripts).before(PlaySet::Ui));
 }
 
 /// How black a held crossing's screen is `t` seconds after E, before the swap: up in a
@@ -175,7 +186,8 @@ enum Frame {
     Black(f32),
 }
 
-/// The scripts' own locks while a crossing holds the controls.
+/// The locks held before the crossing added [`HELD`] (the scripts' own locks, plus any
+/// inner hold such as the player's drink ordered before [`CrossingLocks::Hold`]).
 #[derive(Resource, Default)]
 pub struct Held(Option<ControlLocks>);
 
@@ -186,6 +198,8 @@ pub enum LockHolder {
     Script,
     /// A seamless door's crossing ([`HELD`]).
     Crossing,
+    /// The player's drink, while its activation idle plays (`control::IdleHold`, #8933).
+    Drink,
 }
 
 impl LockHolder {
@@ -194,15 +208,24 @@ impl LockHolder {
         match self {
             LockHolder::Script => "a script has disabled the player's controls",
             LockHolder::Crossing => "a seamless door is moving the player",
+            LockHolder::Drink => "the player is drinking",
         }
     }
 }
 
+/// What a system that turns down a locked control reads to say who locked it: the controls'
+/// locks, the crossing's hold and the drink's hold ([`lock_holder`]).
+pub type LockSources<'w> = (Option<Res<'w, ControlLocks>>, Option<Res<'w, Held>>, Option<Res<'w, crate::control::IdleHold>>);
+
 /// Who holds `group` (`control::group`), locked now: the crossing, when it holds the controls
-/// (`hold`) and the scripts' own locks leave the group free; else a script.
-pub fn lock_holder(hold: Option<&Held>, group: usize) -> LockHolder {
+/// (`hold`), `group` is in [`HELD`], and either the pre-crossing snapshot left `group` free
+/// or the player's drink added it (since the drink nests inside the crossing's snapshot);
+/// else the player's drink, when it added the group (`idle`, #8933); else a script.
+pub fn lock_holder(hold: Option<&Held>, idle: Option<&crate::control::IdleHold>, group: usize) -> LockHolder {
+    let drink_added = idle.and_then(|i| i.added).is_some_and(|added| added.flags()[group]);
     match hold.and_then(|h| h.0) {
-        Some(own) if !own.flags()[group] => LockHolder::Crossing,
+        Some(own) if HELD.flags()[group] && (!own.flags()[group] || drink_added) => LockHolder::Crossing,
+        _ if drink_added => LockHolder::Drink,
         _ => LockHolder::Script,
     }
 }
@@ -314,9 +337,10 @@ pub fn run(
     }
 }
 
-/// The crossing's groups held beside the scripts' own, after the scripts' frame put theirs in
-/// `ControlLocks`: what the next frame's input, activation and the menus read.
-fn hold_controls(staged: Res<Staged>, mut held: ResMut<Held>, mut locks: ResMut<ControlLocks>) {
+/// The crossing's groups held beside the scripts' own (and any inner hold ordered before
+/// [`CrossingLocks::Hold`]), after the scripts' frame put theirs in `ControlLocks`: what the
+/// next frame's input, activation and the menus read.
+pub fn hold_controls(staged: Res<Staged>, mut held: ResMut<Held>, mut locks: ResMut<ControlLocks>) {
     if !staged.crossing() {
         return;
     }
@@ -328,8 +352,9 @@ fn hold_controls(staged: Res<Staged>, mut held: ResMut<Held>, mut locks: ResMut<
     }
 }
 
-/// The scripts' own locks back before the scripts' frame compares its own with them.
-fn release_controls(mut held: ResMut<Held>, mut locks: ResMut<ControlLocks>) {
+/// The pre-crossing locks back before inner holds release (after [`CrossingLocks::Release`])
+/// and the scripts' frame compares its own with them.
+pub fn release_controls(mut held: ResMut<Held>, mut locks: ResMut<ControlLocks>) {
     let Some(own) = held.0 else { return };
     held.0 = None;
     if *locks != own {
@@ -337,9 +362,10 @@ fn release_controls(mut held: ResMut<Held>, mut locks: ResMut<ControlLocks>) {
     }
 }
 
-/// The crossing over (this frame's [`run`]): the scripts' own locks back at once, so the
-/// activation and the menus of this frame read them, not the crossing's.
-fn release_ended(staged: Res<Staged>, held: ResMut<Held>, locks: ResMut<ControlLocks>) {
+/// The crossing over (this frame's [`run`]): the pre-crossing locks back at once, so the
+/// activation and the menus of this frame read them (keeping any inner hold such as a drink),
+/// not the crossing's.
+pub fn release_ended(staged: Res<Staged>, held: ResMut<Held>, locks: ResMut<ControlLocks>) {
     if !staged.crossing() {
         release_controls(held, locks);
     }
@@ -677,14 +703,47 @@ mod tests {
         use crate::control::group::{MOVEMENT, PIPBOY};
         let own = ControlLocks { movement: true, ..ControlLocks::default() };
         let hold = Held(Some(own));
-        assert_eq!(lock_holder(Some(&hold), PIPBOY), LockHolder::Crossing);
-        assert_eq!(lock_holder(Some(&hold), MOVEMENT), LockHolder::Script, "the scripts lock it too");
-        assert_eq!(lock_holder(Some(&Held(None)), PIPBOY), LockHolder::Script, "no crossing holds the controls");
-        assert_eq!(lock_holder(None, PIPBOY), LockHolder::Script);
+        assert_eq!(lock_holder(Some(&hold), None, PIPBOY), LockHolder::Crossing);
+        assert_eq!(lock_holder(Some(&hold), None, MOVEMENT), LockHolder::Script, "the scripts lock it too");
+        assert_eq!(lock_holder(Some(&Held(None)), None, PIPBOY), LockHolder::Script, "no crossing holds the controls");
+        assert_eq!(lock_holder(None, None, PIPBOY), LockHolder::Script);
         let mut app = App::new();
         app.init_resource::<Staged>().insert_resource(hold).insert_resource(with_held(own)).add_systems(Update, release_ended);
         app.update();
         assert_eq!(*app.world().resource::<ControlLocks>(), own, "the crossing over: the scripts' own locks back");
         assert!(app.world().resource::<Held>().0.is_none());
+    }
+
+    /// #8933: a group the player's drink added is the drink's to turn down; one a script
+    /// locks itself stays the script's, and the crossing comes first for groups it holds,
+    /// including when the drink nests inside the crossing's snapshot.
+    #[test]
+    fn what_the_drink_holds_is_turned_down_as_its_own() {
+        use crate::control::group::{FIGHTING, LOOKING, MOVEMENT, PIPBOY, ROLLOVER};
+        use crate::control::IdleHold;
+        let drink_bits = ControlLocks { movement: true, pipboy: true, looking: true, ..ControlLocks::default() };
+        let drink = IdleHold { added: Some(drink_bits), frozen: None };
+        assert_eq!(lock_holder(None, Some(&drink), MOVEMENT), LockHolder::Drink);
+        assert_eq!(lock_holder(None, Some(&drink), PIPBOY), LockHolder::Drink);
+        assert_eq!(lock_holder(None, Some(&drink), LOOKING), LockHolder::Drink);
+        assert_eq!(lock_holder(None, Some(&drink), ROLLOVER), LockHolder::Script, "not one the drink holds");
+        // A script locked movement itself: the drink added only looking and Pip-Boy.
+        let only_look = IdleHold { added: Some(ControlLocks { looking: true, ..ControlLocks::default() }), frozen: None };
+        assert_eq!(lock_holder(None, Some(&only_look), MOVEMENT), LockHolder::Script);
+        assert_eq!(lock_holder(None, Some(&IdleHold::default()), MOVEMENT), LockHolder::Script, "no drink");
+        // Overlapping crossing and drink: crossing's snapshot holds the drink's bits (plus any
+        // script-owned bits), yet the crossing still comes first for groups in HELD that the
+        // drink added, while script-owned bits stay Script and non-HELD groups stay Script.
+        let crossing_over_drink = Held(Some(drink_bits));
+        assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink), MOVEMENT), LockHolder::Crossing);
+        assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink), PIPBOY), LockHolder::Crossing);
+        assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink), LOOKING), LockHolder::Crossing);
+        assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink), ROLLOVER), LockHolder::Crossing);
+        assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink), FIGHTING), LockHolder::Script, "not in HELD");
+        // With a script-owned Pip-Boy bit: drink added only movement and looking, so Pip-Boy is Script.
+        let drink_no_pipboy = IdleHold { added: Some(ControlLocks { movement: true, looking: true, ..ControlLocks::default() }), frozen: None };
+        assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink_no_pipboy), MOVEMENT), LockHolder::Crossing);
+        assert_eq!(lock_holder(Some(&crossing_over_drink), Some(&drink_no_pipboy), PIPBOY), LockHolder::Script);
+        assert_eq!(LockHolder::Drink.why(), "the player is drinking");
     }
 }
