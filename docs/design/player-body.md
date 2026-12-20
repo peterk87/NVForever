@@ -774,7 +774,11 @@ by eye; the speed and the AP rate the request's in #3000].
 - **First person**: the gun goes into a sprint pose by the share (`sprint_view::pose`: the
   Lower Weapon pose's kind, further: 14° down, 16° in, 14° of cant, 1.5 units lower; rifles
   0.8 of it, heavy weapons and launchers 0.35, fists 0.5), faded through its own 0.3 s spring
-  under the Pip-Boy or an idle. The head bob grows to 1.4 × the run's (Camera Motion) and the
+  under the Pip-Boy or an idle. Upright melee weapons (`1hm`, `2hm`) take it, and the Lower
+  Weapon pose near a wall, without the turn in (`weapon_lower::turns_in`, #8382): the clip
+  holds the machete upright on the right, and the turn carried its blade across the middle
+  of the view (from about 0.35 right of the middle to 0; without it, about 0.2–0.4 right,
+  next to a wall too) [design; `2hm` held the same way: hypothesis until looked at in game]. The head bob grows to 1.4 × the run's (Camera Motion) and the
   gun's bob to 1.6 × (Weapon Inertia).
 - **Side sway** (the request in #3000: "make the camera shake/rotate to the sides also but only
   a little"; Camera Motion): the first-person view rolls up to 0.6° each way once a stride,
