@@ -11308,9 +11308,15 @@ impl<'a> Game<'a> {
                     .iter_mut()
                     .find(|x| !x.permanent && x.target == target && x.source == source && x.index == index);
                 if let Some(x) = active {
+                    let before = x.duration;
                     if mods.hit {
-                        // A hit's effect starts its time again (hit-effects.md §2).
-                        x.duration = x.duration.max(x.elapsed + seconds);
+                        // A hit's effect starts its time again, but a Script effect keeps
+                        // its own: its Finish (the Repellent Stick's head explosion) comes
+                        // its duration after the hit that started it, however often the
+                        // target is hit again (#9071; hit-effects.md §2).
+                        if x.script.is_none() {
+                            x.duration = x.duration.max(x.elapsed + seconds);
+                        }
                     } else {
                         x.duration += seconds;
                     }
@@ -11319,7 +11325,9 @@ impl<'a> Game<'a> {
                         x.usage += e.magnitude as f64;
                     }
                     let (id, duration, change) = (x.id, x.duration, x.change);
-                    self.emit(EventKind::EffectExtended { id, target, source, duration });
+                    if duration != before {
+                        self.emit(EventKind::EffectExtended { id, target, source, duration });
+                    }
                     started.push(crate::aid::Applied { id, effect: e.effect, change, duration, extended: true, inactive: false });
                     continue;
                 }

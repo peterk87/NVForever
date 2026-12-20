@@ -247,8 +247,8 @@ pub struct Mods {
     pub health: f64,
     /// Applied by a hit (a weapon's, a creature's or a blast's effect,
     /// [`Game::apply_hit_effect`]): the target's resistances cut the harmful magnitudes,
-    /// and the same item's active effect is refreshed rather than lengthened
-    /// (docs/spec-notes/hit-effects.md §2, §3).
+    /// and the same item's active effect is refreshed rather than lengthened, a Script
+    /// effect left to run out (docs/spec-notes/hit-effects.md §2, §3).
     pub hit: bool,
     /// A worn enchantment: the equipped item it comes from (`crate::abilities`).
     pub worn: Option<FormId>,
