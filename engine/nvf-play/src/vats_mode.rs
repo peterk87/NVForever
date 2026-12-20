@@ -769,6 +769,28 @@ impl VatsMode {
         self.style == VatsStyle::Classic && (self.active() || self.classic.restore.is_some())
     }
 
+    /// The player is held where they stand unless they walk on purpose (#8919,
+    /// `crate::player`'s step, §11.9): the classic style while it chooses targets
+    /// [documented: the player cannot move or dodge, vats-classic.md §5], and either style
+    /// while the attacks play [design: the hit chance was worked out from where the player
+    /// stood]. What is held is what would move them with no movement key: the inertia's
+    /// glide, a sprint's run-out, walking actors' pushes, a blow's knockback and a ranged
+    /// attack's clip travel.
+    pub fn holds_player(&self) -> bool {
+        self.phase == Phase::Firing || (self.style == VatsStyle::Classic && self.phase == Phase::Marking)
+    }
+
+    /// The attacks playing are melee swings: their approach and their clips' carry are the
+    /// attack's own and are not held ([`VatsMode::holds_player`]).
+    pub fn melee_playing(&self) -> bool {
+        self.phase == Phase::Firing && self.weapon.as_ref().is_some_and(|w| w.style == AttackStyle::Melee)
+    }
+
+    /// The shots (and swings) this stay has fired so far.
+    pub fn shots_fired(&self) -> u32 {
+        self.fired
+    }
+
     /// The queued attacks play (either style): the corner HUD is hidden meanwhile
     /// [design: the fork owner 2026-11-10, "when the vats animation plays ... no hud
     /// element should be visible", and for Dead Eye "port all the fixes we put in vats

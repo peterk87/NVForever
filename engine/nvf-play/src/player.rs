@@ -28,6 +28,9 @@ mod control_event_tests;
 #[cfg(test)]
 mod rate_feel_tests;
 
+#[cfg(test)]
+mod vats_hold_tests;
+
 use crate::bindings::{Bindings, Control, ControlInput};
 use crate::control::PlayerControl;
 use crate::phys::cells::Space;
@@ -1223,6 +1226,15 @@ type StepHooks<'w> = (
     Option<Res<'w, crate::codemod_p4a::RootMotionOverride>>,
 );
 
+/// The step's blocks, collision switch and inertia, and what VATS holds (#8919).
+type StepHolds<'w, 's> = (
+    Option<ResMut<'w, crate::blocking::ActorBlocks>>,
+    Res<'w, NoClip>,
+    ResMut<'w, crate::inertia::MovementInertia>,
+    Option<Res<'w, crate::vats_mode::VatsMode>>,
+    Local<'s, VatsWatch>,
+);
+
 type StepSettings<'w> = (
     Option<Res<'w, crate::tweaks::TweakSettings>>,
     Option<ResMut<'w, PlayerControl>>,
@@ -1295,6 +1307,65 @@ pub struct Lunge {
     /// A melee blow's knockback on the player and its seconds left
     /// (`crate::combat::Knockback`), with where the feet were when it began.
     knock: Option<(crate::combat::Knockback, f32, Option<[f32; 3]>)>,
+}
+
+/// What VATS holds of the player's ground movement this frame (#8919, docs/design/
+/// vats-mode.md §11.9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct VatsHold {
+    /// Held where they stand: no glide, push, knockback or ranged attack clip moves them.
+    pub on: bool,
+    /// An attack clip's travel still carries them (melee swings, whose approach is theirs).
+    pub carry: bool,
+}
+
+/// [`VatsHold`] for the frame: held while the mode holds the player
+/// ([`crate::vats_mode::VatsMode::holds_player`]) and no movement key is asked for (the
+/// Dead Eye style lets the player walk on purpose; the classic style clears the keys
+/// itself).
+pub(crate) fn vats_hold(vats: Option<&crate::vats_mode::VatsMode>, intent: &MoveIntent) -> VatsHold {
+    let Some(v) = vats.filter(|v| v.holds_player()) else { return VatsHold { on: false, carry: true } };
+    let keyed = intent.forward != 0.0 || intent.right != 0.0;
+    VatsHold { on: !keyed, carry: keyed || v.melee_playing() }
+}
+
+/// Where the player stood when VATS opened, and the shots logged since (#8919): one line
+/// at opening, at each shot and at closing with the player's place and speed.
+#[derive(Debug, Default)]
+pub(crate) struct VatsWatch {
+    from: Option<[f32; 3]>,
+    shots: u32,
+}
+
+impl VatsWatch {
+    /// Log what changed since the last frame: `feet` and `velocity` (horizontal, units/s)
+    /// are the character's before this frame's steps.
+    fn see(&mut self, vats: Option<&crate::vats_mode::VatsMode>, feet: [f32; 3], velocity: [f32; 2], held: bool) {
+        let on = vats.is_some_and(crate::vats_mode::VatsMode::active);
+        let speed = velocity[0].hypot(velocity[1]);
+        match (self.from, on) {
+            (None, true) => {
+                self.from = Some(feet);
+                self.shots = 0;
+                let how = if held { "held still" } else { "free to walk" };
+                info!("vats mode: the player at ({:.0}, {:.0}, {:.0}), moving {speed:.0} units/s on opening ({how})", feet[0], feet[1], feet[2]);
+            }
+            (Some(from), true) => {
+                let shots = vats.map_or(0, crate::vats_mode::VatsMode::shots_fired);
+                if shots > self.shots {
+                    self.shots = shots;
+                    let moved = (feet[0] - from[0]).hypot(feet[1] - from[1]);
+                    info!("vats mode: shot {shots}: the player {moved:.0} units from where VATS opened, moving {speed:.0} units/s");
+                }
+            }
+            (Some(from), false) => {
+                self.from = None;
+                let moved = (feet[0] - from[0]).hypot(feet[1] - from[1]);
+                info!("vats mode: closing: the player at ({:.0}, {:.0}, {:.0}), {moved:.0} units from where VATS opened, moving {speed:.0} units/s", feet[0], feet[1], feet[2]);
+            }
+            (None, false) => {}
+        }
+    }
 }
 
 impl Lunge {
@@ -1948,7 +2019,7 @@ fn step(
     (limbs, pace, perk_pace, reload_pace, stat_pace, toddler, sprinting): Paces,
     (turbo, mut load, mut rate): Meters,
     (mut seat, mut landed, mut p2b_hooks, root_motion): StepHooks,
-    (mut blocks, noclip, mut inertia): (Option<ResMut<crate::blocking::ActorBlocks>>, Res<NoClip>, ResMut<crate::inertia::MovementInertia>),
+    (mut blocks, noclip, mut inertia, vats, mut watch): StepHolds,
     (mut falls, mut fell, mut lunge): (Option<ResMut<crate::falls::Falls>>, MessageWriter<crate::falls::Fell>, ResMut<Lunge>),
     (tweaks, mut control, hold, off_chain): StepSettings,
     mut jump_events: jump_event::JumpEvents,
@@ -2125,6 +2196,22 @@ fn step(
     let c = p.player.as_mut().expect("placed");
     inertia.check_game_placed(player.placed);
     inertia.check_placed(c.feet);
+    // VATS holds the player where they stand (#8919, `VatsMode::holds_player`).
+    let held = vats_hold(vats.as_deref(), &intent);
+    watch.see(vats.as_deref(), c.feet, c.velocity, held.on);
+    if held.on {
+        // No glide left from the speed VATS was opened at, no knockback; a ranged
+        // attack's clip carries nobody.
+        if inertia.velocity() != [0.0; 2] {
+            inertia.reset();
+        }
+        if lunge.knock.take().is_some() {
+            info!("vats mode: a knockback on the player is dropped: VATS holds the player still");
+        }
+        if !held.carry {
+            lunge.owed = [0.0; 2];
+        }
+    }
     // The clip's travel owed, spread over this frame's steps (none: kept for the next).
     let carry = if n > 0 { lunge.owed.map(|o| o / (n as f32 * dt)) } else { [0.0; 2] };
     if n > 0 {
@@ -2246,7 +2333,8 @@ fn step(
         if let Some(b) = blocks.as_deref_mut() {
             use crate::blocking::{clip, Block, Push, PLAYER};
             b.player_held = (b.player_held - dt).max(0.0);
-            let standing = go == [0.0, 0.0] && c.grounded && !c.swimming && b.player_held <= dt * 0.5;
+            // Held by VATS, the player does not give way: the actors walk round them.
+            let standing = !held.on && go == [0.0, 0.0] && c.grounded && !c.swimming && b.player_held <= dt * 0.5;
             let placed = b.list.len();
             let mut all = std::mem::take(&mut b.list);
             all.extend(p.npcs.values().map(|n| Block::character(n.ch.id, n.ch.feet, crate::blocking::walking_radius(n.ch.params.radius, p.actor_block_radii.get(&n.ch.id).copied()), n.ch.params.height, false)));
@@ -2270,7 +2358,7 @@ fn step(
                 stopped |= *v != asked;
             }
             b.steps_actor_blocked += u64::from(stopped);
-            for push in pushes.iter().filter(|p| p.actor == PLAYER) {
+            for push in pushes.iter().filter(|p| p.actor == PLAYER && !held.on) {
                 pushed = [pushed[0] + push.by[0], pushed[1] + push.by[1]];
             }
             pushes.retain(|p| p.actor != PLAYER);

@@ -535,6 +535,34 @@ marks) or if he dies. i dont want the player to get stuck in vats" [design].
   not out within `DRAW_LIMIT` = 3 real seconds [design]. Log: `vats mode: entering
   cancelled (the weapon did not come out)`.
 
+### 11.9 The player stays where they stood (#8919)
+
+A player report (R-FYJWPM6N) had the player moving on their own while the attacks played,
+so that shots missed or hit scenery [observed: report R-FYJWPM6N]. The keys were already
+cleared (the classic style in `read_keys`, a kill camera in `kill_cam::hold_input`), but
+the player's step (`player::step`) still moved them with no key held: Movement Inertia's
+glide from the speed VATS was opened at (slowed with the world's clock, so it lasted
+through the attacks), a walking actor pushing a player who stands still (a standing
+player gives way, `crate::blocking`), a blow's knockback and an attack clip's travel
+(`Lunge`).
+
+- **Held** (`VatsMode::holds_player`, `player::vats_hold`): the classic style while it
+  chooses targets [documented: vats-classic.md §5, the player cannot move or dodge], and
+  either style while the attacks play [design: the hit chance was worked out from where
+  the player stood], as long as no movement key is asked for (Dead Eye's walk while
+  firing is the player's own, §11.5). Then the inertia comes to rest at once, the
+  player's block does not give way to walking actors and is not pushed, a knockback is
+  dropped (log `vats mode: a knockback on the player is dropped …`) and a ranged
+  attack's clip travel is dropped. Melee keeps its teleport and its swing's carry, which
+  are the attack's own. Falling and swimming keep their own rules [hypothesis: the
+  original lets a fall go on; observer check 8919].
+- **Log** (`player::VatsWatch`, the frame after each): `vats mode: the player at (x, y, z),
+  moving N units/s on opening (held still | free to walk)`, `vats mode: shot K: the player
+  D units from where VATS opened, moving N units/s`, and `vats mode: closing: the player
+  at (x, y, z), D units from where VATS opened, moving N units/s`.
+- What the original does with a knockback, a push or a fall during the attacks:
+  `docs/handoff/observer-checks/8919-vats-player-still.md`.
+
 ## 12. Script functions
 
 | Function | Opcode | Conditions in the masters | Returns with VATS mode |
