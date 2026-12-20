@@ -60,7 +60,7 @@ use crate::attack_anims::{AttackTimes, Move, PlayAttack, SwingClip, SwingPick, D
 use crate::combat_tactics as tactics;
 use crate::limbs::ActorRig;
 use crate::locomotion::Dying;
-use crate::npc_combat::{aim_pitch, aims_down_sights, creature_reach, creature_spacing, engage, facing_off, is_gun, melee_spacing, next_unit, CombatBodies, Fighters, UserPose, CHEST, CREATURE_REACH, MUZZLE_AHEAD, STRIKE_SECONDS};
+use crate::npc_combat::{aim_pitch, aims_down_sights, creature_reach, creature_spacing, embedded_node_index, engage, facing_off, is_gun, melee_spacing, next_unit, CombatBodies, Fighters, UserPose, CHEST, CREATURE_REACH, MUZZLE_AHEAD, STRIKE_SECONDS};
 use crate::ragdoll::Corpse;
 use crate::weapons::{HeldWeapon, Muzzle, WeaponHold};
 use crate::world::bevy_to_game;
@@ -80,7 +80,7 @@ use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, EYE_HEIGHT};
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod targets;
 pub(crate) use targets::target_place;
@@ -165,6 +165,31 @@ const THROWN_STANCE: &str = "1gt";
 fn thrown(ws: &WeaponStats) -> bool {
     ws.anim_type.as_deref().and_then(fnv_actor::weapon::AnimType::from_name).is_some_and(|t| t.prefix() == THROWN_STANCE)
 }
+
+/// The skeleton node a use's shot is drawn from when its weapon has no [`Muzzle`]: an
+/// embedded weapon's node (WEAP `NNAM`) where the skeleton has it, as `npc_combat` draws
+/// a fight's shots; else, for a thrown weapon, the `Weapon` node the hand holds it by
+/// (its model has no `ProjectileNode`). `None` otherwise: drawn from the eyes [design,
+/// #8287: Liberty Prime's laser (`LibertyPrimeLaser`, NNAM `ProjectileNode_Laser`, a
+/// node of `creatures\libertyprime\skeleton.nif` under `Bip01 Head`) and his thrown
+/// bombs (`LibertyPrimeWeapBomb`, `libertyprimeweapbomb.nif` with `Prn` `Weapon` and no
+/// projectile node) left from a man's eye height over his feet, 112 units up a body
+/// several hundred tall, in TTW's Take It Back! (the owner's run, 2026-12-15) [observed:
+/// `fnvtool nif decode`, `fnvtool esm decode`]].
+fn shot_node<'a>(rig: &ActorRig, ws: &'a WeaponStats) -> Option<(usize, &'a str)> {
+    if let Some(node) = ws.embedded_node.as_deref().filter(|_| ws.embedded) {
+        if let Some(i) = embedded_node_index(&rig.skel.names, node) {
+            return Some((i, node));
+        }
+    }
+    if thrown(ws) {
+        return rig.skel.by_name.get(WEAPON_NODE).map(|&i| (i, WEAPON_NODE));
+    }
+    None
+}
+
+/// The skeleton node a held weapon hangs from (`Prn` `Weapon`).
+const WEAPON_NODE: &str = "Weapon";
 
 /// How long an actor between two uses keeps its gun's cycle: the time left before its
 /// next shot and what its magazine holds [design: chosen; the original's is not known].
@@ -402,9 +427,12 @@ fn takes_up(w: &fnv_game::use_weapon::WeaponUse, arm: Arm, carries: impl Fn(Form
 pub struct Shooters {
     by: HashMap<u32, Shooter>,
     swingers: HashMap<u32, Swinger>,
-    /// Throws under way: seconds until each leaves the hand ([`thrown`]). They go on when
-    /// the use that asked for them is over.
-    throws: Vec<(f32, ActorFire)>,
+    /// Throws under way: seconds until each leaves the hand ([`thrown`]), and the node it
+    /// leaves from ([`shot_node`]), read again at the release. They go on when the use
+    /// that asked for them is over.
+    throws: Vec<(f32, ActorFire, Option<Entity>)>,
+    /// (shooter, weapon) pairs whose drawn shot origin has been logged.
+    origin_told: BTreeSet<(u32, FormId)>,
     stats: Stats,
     rng: u64,
 }
@@ -530,13 +558,17 @@ pub(crate) fn shoot(
     // How each of them aims this frame (`Fighters::set_users`).
     let mut aims: Vec<(u32, UserPose)> = Vec::new();
     // Throws whose clip reached its release leave the hand, unless their thrower fell.
-    s.throws.retain(|(_, f)| places.contains_key(&f.shooter.0));
-    for (left, _) in &mut s.throws {
+    s.throws.retain(|(_, f, _)| places.contains_key(&f.shooter.0));
+    for (left, ..) in &mut s.throws {
         *left -= dt;
     }
     let (due, winding): (Vec<_>, Vec<_>) = std::mem::take(&mut s.throws).into_iter().partition(|t| t.0 <= 0.0);
     s.throws = winding;
-    for (_, f) in due {
+    for (_, mut f, node) in due {
+        // From where the hand is at the release, not where it was at the wind-up.
+        if let Some(g) = node.and_then(|e| bones.get(e).ok()) {
+            f.muzzle = Some(bevy_to_game(g.translation()).to_array());
+        }
         fire.write(f);
     }
     with_world(rt, &mut sim, |rt| {
@@ -747,7 +779,17 @@ pub(crate) fn shoot(
                             }
                         }
                         shooter.last_shot = Some(clock);
-                        let muzzle = muzzle_at.get(&id).copied();
+                        // Drawn from the weapon's muzzle; else from the skeleton's node for
+                        // it ([`shot_node`]); else from the eyes.
+                        let node = if muzzle_at.contains_key(&id) { None } else { shot_node(rig, ws).and_then(|(i, n)| Some((*rig.nodes.get(i)?, n))) };
+                        let muzzle = muzzle_at.get(&id).copied().or_else(|| node.and_then(|(e, _)| bones.get(e).ok()).map(|g| bevy_to_game(g.translation()).to_array()));
+                        if s.origin_told.insert((id, gun)) {
+                            match (muzzle, node) {
+                                (Some(m), Some((_, n))) => info!("use weapon: {name} {me} draws its {weapon_name}'s shots from its node {n}, {:.0} units over its feet", m[2] - feet[2]),
+                                (Some(m), None) => info!("use weapon: {name} {me} draws its {weapon_name}'s shots from the weapon's muzzle, {:.0} units over its feet", m[2] - feet[2]),
+                                (None, _) => info!("use weapon: {name} {me} draws its {weapon_name}'s shots from its eyes, {:.0} units over its feet (no muzzle or node)", eyes[2] - feet[2]),
+                            }
+                        }
                         let to = vec::sub(tchest, eyes);
                         let straight = vec::scale(to, 1.0 / vec::len(to).max(1.0));
                         let origin = vec::add(eyes, vec::scale(straight, MUZZLE_AHEAD));
@@ -766,7 +808,7 @@ pub(crate) fn shoot(
                         match times.release(id, gun).filter(|_| thrown(ws)) {
                             Some(t) => {
                                 info!("use weapon: {name} {me} throws its {weapon_name}: it leaves the hand in {t:.2} s");
-                                s.throws.push((t, shot));
+                                s.throws.push((t, shot, node.map(|(e, _)| e)));
                             }
                             None => {
                                 fire.write(shot);
