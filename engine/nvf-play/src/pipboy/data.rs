@@ -465,6 +465,8 @@ pub struct DataState {
     codemod_markers: Vec<read::Marker>,
     notes: HashMap<u32, Option<read::Note>>,
     maps: HashMap<u32, Option<WorldMap>>,
+    /// The SetWorldspaceMapBounds cells put into a `maps` entry, by worldspace ([`cached_map`]).
+    map_bounds: HashMap<u32, [i32; 4]>,
     places: HashMap<PlaceKey, String>,
     doors: HashMap<DoorKey, Vec<read::Door>>,
     /// What was drawn last.
@@ -2675,13 +2677,43 @@ fn map_of(st: &mut DataState, game: &Game) -> Option<WorldMap> {
     map_for(st, game, world)
 }
 
-/// The root's picture and this worldspace's own projection [design: read::world_map].
+/// The root's picture and this worldspace's own projection [design: read::world_map], with
+/// the root's map cells as SetWorldspaceMapBounds left them (#9195).
 fn map_for(st: &mut DataState, game: &Game, world: u32) -> Option<WorldMap> {
-    if let Entry::Vacant(e) = st.maps.entry(world) {
+    let rt = game.script.as_ref().and_then(|s| s.rt.as_ref());
+    let bounds = |root: u32| rt.and_then(|rt| rt.game.world_map_bounds_override(FormId(root)));
+    cached_map(st, world, bounds, || {
         let w = game.world.as_ref()?;
-        e.insert(read::world_map(w.lo, w.schema, world));
+        read::world_map(w.lo, w.schema, world)
+    })
+}
+
+/// [`map_for`] without the game: the map of `world` from the cache, else `read`, with the
+/// root's map cells `bounds` gives (WRLD MNAM after SetWorldspaceMapBounds) put in its
+/// place. The cache entry is patched when the cells change, so every reader of
+/// `st.maps` (Place Marker's [`DataState::refit_map`] too) sees the same projection, and
+/// dropped and read again when an override it carried is gone (another game loaded)
+/// [design].
+fn cached_map(st: &mut DataState, world: u32, bounds: impl Fn(u32) -> Option<[i32; 4]>, read: impl FnOnce() -> Option<WorldMap>) -> Option<WorldMap> {
+    let wanted = |m: &Option<WorldMap>| m.as_ref().and_then(|m| bounds(m.root));
+    // An override this entry carried that no longer holds: the record's own cells again.
+    if st.map_bounds.contains_key(&world) && st.maps.get(&world).is_some_and(|m| wanted(m).is_none()) {
+        st.maps.remove(&world);
+        st.map_bounds.remove(&world);
     }
-    st.maps.get(&world).cloned().flatten()
+    if let Entry::Vacant(e) = st.maps.entry(world) {
+        e.insert(read());
+    }
+    let entry = st.maps.get_mut(&world)?;
+    if let Some(b @ [nw_x, nw_y, se_x, se_y]) = wanted(entry) {
+        if st.map_bounds.get(&world) != Some(&b) {
+            if let Some(m) = entry.as_mut() {
+                (m.nw, m.se) = ([nw_x, nw_y], [se_x, se_y]);
+            }
+            st.map_bounds.insert(world, b);
+        }
+    }
+    entry.clone()
 }
 
 /// Gather what the page shows.
@@ -5465,6 +5497,56 @@ mod tests {
         st.discovered.insert(30);
         assert_eq!(st.unmapped_of(1, None), [10].into_iter().collect());
         assert_eq!(st.unmapped_of(2, None), [40].into_iter().collect());
+    }
+
+    #[test]
+    fn set_worldspace_map_bounds_reaches_the_map_and_a_map_already_cached() {
+        use model::MapTransform;
+
+        // A child worldspace (2) drawn on its root's (1) picture; the override is on the root.
+        let record = WorldMap { root: 1, transform: MapTransform::default(), texture: "root.dds".into(), usable: [2048.0; 2], nw: [-2, 3], se: [1, 0] };
+        let mut st = DataState::default();
+        let reads = std::cell::Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Some(record.clone())
+        };
+        let mut over: Option<(u32, [i32; 4])> = None;
+        let bounds = |o: Option<(u32, [i32; 4])>| move |root: u32| o.filter(|(w, _)| *w == root).map(|(_, b)| b);
+
+        // No override: the record's cells.
+        assert_eq!(cached_map(&mut st, 2, bounds(over), read), Some(record.clone()));
+        // An override on another worldspace leaves this map alone.
+        over = Some((7, [0, 0, 0, 0]));
+        assert_eq!(cached_map(&mut st, 2, bounds(over), read).map(|m| (m.nw, m.se)), Some(([-2, 3], [1, 0])));
+
+        // The root's override: its cells, and the projection follows them.
+        over = Some((1, [-10, 20, 30, -40]));
+        let m = cached_map(&mut st, 2, bounds(over), read).unwrap();
+        assert_eq!((m.nw, m.se), ([-10, 20], [30, -40]));
+        let before = record.uv(0.0, 0.0);
+        let after = m.uv(0.0, 0.0);
+        let cells = [(0.0 - -10.0) / 41.0, (21.0 - 0.0) / 61.0];
+        assert_eq!(after, [0.5 + model::MAP_SPAN * (cells[0] - 0.5), 0.5 + model::MAP_SPAN * (cells[1] - 0.5)]);
+        assert_ne!(after, before);
+        // The cache holds the overridden map for every other reader (Place Marker).
+        assert_eq!(st.maps.get(&2).cloned().flatten().map(|m| (m.nw, m.se)), Some(([-10, 20], [30, -40])));
+
+        // A second override reaches the map already cached, without reading the record again.
+        over = Some((1, [-5, 5, 5, -5]));
+        let m = cached_map(&mut st, 2, bounds(over), read).unwrap();
+        assert_eq!((m.nw, m.se), ([-5, 5], [5, -5]));
+        assert_eq!(st.maps.get(&2).cloned().flatten().map(|m| (m.nw, m.se)), Some(([-5, 5], [5, -5])));
+        assert_eq!(reads.get(), 1, "patched in place");
+
+        // The override gone (another game loaded): the record's cells again.
+        assert_eq!(cached_map(&mut st, 2, bounds(None), read), Some(record.clone()));
+        assert_eq!(reads.get(), 2, "dropped and read again");
+
+        // A hand-built cache entry with no record to read takes an override too.
+        let mut st = DataState { maps: [(1, Some(record.clone()))].into_iter().collect(), ..DataState::default() };
+        let m = cached_map(&mut st, 1, bounds(Some((1, [-10, 20, 30, -40]))), || None).unwrap();
+        assert_eq!((m.nw, m.se, m.texture.as_str()), ([-10, 20], [30, -40], "root.dds"));
     }
 
     #[test]
