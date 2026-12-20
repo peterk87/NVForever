@@ -1038,6 +1038,20 @@ sessions; the frame rate was lower, the clock normal):
 - Coyote at 300-560 of 1024: it took up the warning's Guard package within 0.6 s, then
   lost sight of the player and stood without warning or fighting for 28 s.
 
+### 14.4 The Ghost People's hops (#8449) [observed: DeadMoney.esm, `fnvtool esm decode`; DeadMoney - Main.bsa]
+
+- `NVDLC01GhostCombatIdles` 0x0100FE57 wants what the gecko's node wants (`IsMoving != 1`
+  AND (`GetIsAlerted == 1` OR `GetCurrentAIProcedure == 13` OR `== 16`)). Its children:
+  `…HopLeft` 0x0100FE59 (`idleanims\combatidle_hopleft.kf`, `GetCurrentAIProcedure != 16`,
+  GetRandomPercent < 50, "No attacking") and `…HopRight` 0x0100FE58
+  (`combatidle_hopright.kf`, "No attacking"); each clip lasts 1.27 s.
+- They play under §14.2's rule with no change: a Ghost standing in a fight hops every
+  check or so and holds its attacks meanwhile (`npc combat: … holds its attacks while its
+  idle … plays (No attacking)`). They are the only "jumping" clips the folder has; it has
+  no dodge clip, so the combat style's dodges are drawn with the walking clips
+  (docs/design/combat-ai.md §17.1). How often the original's Ghosts hop, and whether a
+  hop moves them, is observer check 8449-ghost-people-dodges-and-throws.
+
 ## 15. Idles that hold their actor in place (issue #1072, 2026-10-31)
 
 **The case** [observed in the data, `fnvtool esm decode`, FalloutNV.esm]: Oliver Swanick

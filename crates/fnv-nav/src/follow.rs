@@ -662,6 +662,12 @@ pub struct Walker {
     pub spot_turn_start: f32,
     /// Turning on the spot before walking on.
     pub turning: bool,
+    /// Its walk is a sidestep: it keeps its heading and steps along its way, neither
+    /// turning on the spot first nor turning as it goes (a fighter's dodge, facing its
+    /// target; whoever sets it draws the legs stepping sideways or back). Cleared by
+    /// every [`Walker::go_to`]: set it after the one it is for. [design]
+    #[serde(skip)]
+    pub sidestep: bool,
     /// Moved in the last update (a walker that did not is standing).
     pub moving: bool,
     pub follower: Option<Follower>,
@@ -796,6 +802,7 @@ impl Walker {
             spot_turn_rate: SPOT_TURN_RATE,
             spot_turn_start: SPOT_TURN_START,
             turning: false,
+            sidestep: false,
             moving: false,
             follower: None,
             travelled: 0.0,
@@ -847,6 +854,7 @@ impl Walker {
     pub fn go_to(&mut self, nav: &NavGraph, to: Place, params: &PathParams) -> Result<&Path, PathError> {
         let path = nav.find_path(Place { space: self.space, pos: self.feet }, to, params)?;
         let walking = self.follower.is_some();
+        self.sidestep = false;
         self.follower = Some(Follower::new(path));
         let same = self.trip.as_ref().filter(|t| walking && t.to.space == to.space && (0..3).map(|i| (t.to.pos[i] - to.pos[i]).powi(2)).sum::<f32>() <= SAME_TRIP * SAME_TRIP);
         let (replans, waived) = same.map_or((0, false), |t| (t.replans, t.waived));
@@ -996,14 +1004,17 @@ impl Walker {
                     // first (the turn clips play, actors.md §8.9), then set off.
                     let want = heading_of(dir);
                     let standing = !self.moving && !moved;
-                    if dir != [0.0, 0.0] && (self.turning || (standing && heading_delta(self.heading, want).abs() > self.spot_turn_start)) {
+                    // (A sidestep keeps its heading and sets off at once, [`Self::sidestep`].)
+                    if !self.sidestep && dir != [0.0, 0.0] && (self.turning || (standing && heading_delta(self.heading, want).abs() > self.spot_turn_start)) {
                         self.turning = !self.face(want, dt);
                         return WalkEvent::Turned;
                     }
-                    self.heading = turn_towards(self.heading, want, self.turn_rate * dt);
+                    if !self.sidestep {
+                        self.heading = turn_towards(self.heading, want, self.turn_rate * dt);
+                    }
                     // It slows while its heading catches up (on the navmesh it keeps
                     // to the path itself; the character controller walks the arc).
-                    let slow = turn_slowdown(heading_delta(self.heading, want).abs());
+                    let slow = if self.sidestep { 1.0 } else { turn_slowdown(heading_delta(self.heading, want).abs()) };
                     // Towards the end of a way whose goal radius a caller widened, it stops
                     // at that radius, not past it: a long step (a wait's time passing)
                     // would otherwise end inside it, on the spot of the actor it was

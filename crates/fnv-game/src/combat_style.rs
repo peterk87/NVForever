@@ -204,9 +204,29 @@ pub enum Maneuver {
     Dodge(DodgeDir, f32),
 }
 
+/// The encumbered walking speed of an actor nothing slows, as the Encumbered Speed
+/// Modifier counts it [documented: GECK wiki Combat Style, "Encumbered Speed is usually
+/// somewhere around 110"; the styles of the masters keep a base of −110 and a mult of 1,
+/// so such an actor's modifier is about 0, observed].
+pub const USUAL_ENCUMBERED_SPEED: f32 = 110.0;
+
+/// The encumbered walking speed the Encumbered Speed Modifier reads for one of the Ghost
+/// People (`Game::dodge_speed`; everyone else's is its walking speed, owner decision
+/// 2026-12-19) that keeps `share` of its speed (1: nothing slows it; `Awarenesses::pace_of`: crippled
+/// legs, a two-handed weapon drawn): [`USUAL_ENCUMBERED_SPEED`] times the share [design,
+/// #8449: the speed was the actor's walking speed in game units a second, 72 to 87, so
+/// the masters' base of −110 took 23 to 38 points off every dodge chance and a style
+/// with Dodge % 25 (the Ghost People's ranged style) never dodged; the page's 110 is
+/// the scale the styles were written on, and what that scale measures in the original
+/// is not known: observer check #8449].
+pub fn encumbered_speed(share: f32) -> f32 {
+    USUAL_ENCUMBERED_SPEED * share.clamp(0.0, 1.0)
+}
+
 /// The maneuver decision's chance to dodge, 0 and up (§17.1): Dodge % + the fatigue
-/// modifier (`fatigue`, 0–1) + the encumbered speed modifier (`walk_speed`, units/s), times
-/// the under-attack multiplier or not [documented: GECK wiki Combat Style].
+/// modifier (`fatigue`, 0–1) + the encumbered speed modifier (`walk_speed`,
+/// `Game::dodge_speed`), times the under-attack multiplier or not [documented: GECK wiki
+/// Combat Style].
 pub fn dodge_chance(cs: &CombatStyleDef, fatigue: f32, walk_speed: f32, under_attack: bool) -> f32 {
     let base = cs.dodge_chance + cs.dodge_fatigue_mod.0 + cs.dodge_fatigue_mod.1 * fatigue + cs.encumbered_speed_mod.0 + cs.encumbered_speed_mod.1 * walk_speed;
     (base * if under_attack { cs.dodge_mult.0 } else { cs.dodge_mult.1 }).max(0.0)
@@ -562,6 +582,25 @@ mod tests {
             combat_radius: 10000.0,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn an_actor_nothing_slows_dodges_at_its_styles_chance() {
+        // #8449: the masters' styles keep an Encumbered Speed Modifier of −110 + 1 × the
+        // speed, and the speed of an actor nothing slows counts as the documented usual
+        // 110. A style of Dodge % 25 (the Ghost People's ranged style) then dodges; with
+        // a walking speed of 72 units a second for it, it never did.
+        let ranged = CombatStyleDef { dodge_chance: 25.0, dodge_fatigue_mod: (0.0, -20.0), encumbered_speed_mod: (-110.0, 1.0), dodge_mult: (1.0, 0.75), ..Default::default() };
+        let melee = CombatStyleDef { dodge_chance: 75.0, ..ranged.clone() };
+        assert_eq!(encumbered_speed(1.0), USUAL_ENCUMBERED_SPEED);
+        assert_eq!(dodge_chance(&ranged, 0.0, 72.1, true), 0.0, "as it was");
+        assert!((dodge_chance(&ranged, 0.0, encumbered_speed(1.0), true) - 25.0).abs() < 1e-3);
+        assert!((dodge_chance(&ranged, 0.0, encumbered_speed(1.0), false) - 18.75).abs() < 1e-3);
+        assert!((dodge_chance(&melee, 0.0, encumbered_speed(1.0), true) - 75.0).abs() < 1e-3);
+        assert!((dodge_chance(&melee, 0.0, encumbered_speed(1.0), false) - 56.25).abs() < 1e-3);
+        // What slows it still tells: crippled legs or a two-handed weapon's share.
+        assert!((dodge_chance(&melee, 0.0, encumbered_speed(0.9), true) - 64.0).abs() < 1e-3);
+        assert_eq!(encumbered_speed(3.0), USUAL_ENCUMBERED_SPEED);
     }
 
     #[test]

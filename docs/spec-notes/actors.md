@@ -3158,8 +3158,21 @@ vvoid` rows are the "void" creature of spawn lists (VSpawn…50: a
   `ghost-people-armed` (harvesters and a seeker take up their spears in
   NVDLC01stealthTest and fight with them) and `ghost-trapper-armed` (a lobby trapper
   wears its bear-trap fist).
-- Not built: throwing (grenades, throwing spears, gas bombs) by NPCs and creatures,
-  and switching between a thrown and a hand weapon by range.
+- **Gas bombs are thrown** (#8449): one of the Ghost People (a creature on the
+  `nvdlc01\creatures\ghosts` skeleton, `fnv_game::ghost_people`; no other creature,
+  owner decision 2026-12-19) whose weapon list holds a grenade it carries holds it for a
+  far target and its hand weapon for a near one, and throws it as people throw
+  (docs/design/combat-ai.md §20, "The Ghost People"; smoke
+  `ghost-seeker-throws-gas-tank`). [observed: DeadMoney.esm, `fnvtool esm decode`] The
+  placed Seekers (`NVDLC01CrGhostSeekerWT`/`ET`) take all but their packages from
+  `NVDLC01CrGhostSeeker`, whose own inventory is the knife spear list and one
+  `NVDLC01WeapGhostGasBomb` "Gas Tank"; that record takes Traits and Stats from the
+  leveled `NVDLC01EncGhostSeeker`, whose `NVDLC01CrGhostSeekerHealthNN` carry the
+  ranged combat style and the weapon list `NVDLC01GhostWeapons` (6 throwing spears, 6
+  knife spears, 6 bear-trap fists, the Gas Tank). The folder's `1gt` stance has
+  `1gtattackthrow.kf` (2.5 s) and `1gtattackthrow7.kf` (1.9 s).
+- Not built: throwing spears and other Thrown (1 Hand) weapons (the Harvesters' 10
+  throwing spears stay carried), and swapping a gun for a grenade.
 
 ## 11. Actors not enabled at the start
 

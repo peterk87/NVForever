@@ -3134,6 +3134,15 @@ pub(crate) fn fight(
             // target through every phase of the attack [observed 2026-10-25, observer
             // campaign fiend_facing]. Not while it flees ([`runs_off`]).
             let running_off = runs_off(flight);
+            // One of the Ghost People dodges with a sidestep (§17.1; `Residents::sidesteps`:
+            // its folder has the steps left, right and back) and faces its target for the
+            // dodge, its legs stepping, as a person's do [design, #8449].
+            // The same for its step back from a target too near (a grenade's blast):
+            // turned away to walk, it lost sight of its target and came back.
+            let stepping = fighter.dodge.is_some() || g.awareness.tactics.posts.get(&me).is_some_and(|p| p.kind == PostKind::BackOff);
+            if !person && stepping && sees && residents.as_deref().is_some_and(|r| r.runs(id) && r.sidesteps(me)) {
+                f.locks.insert(id, (target.0, tfeet));
+            }
             // Who the AI does not run stands as it was put (and fires as it stands, above).
             if person && sees && !running_off && !reacting && residents.as_deref().is_some_and(|r| r.runs(id)) {
                 f.locks.insert(id, (target.0, tfeet));
@@ -3366,7 +3375,10 @@ pub(crate) fn fight(
                     // cannot fall through to a firearm cycle or its pending shots.
                     let previous = f.grenade_at.get(&id).copied();
                     let mut deadline = previous;
-                    let input = ThrowInput { target, clock, ready: ready && !fleeing && person, origin: eyes, target_at: tfeet, gravity };
+                    // People, and of the creatures the Ghost People alone (#8449; owner
+                    // decision 2026-12-19: `fnv_game::ghost_people`); a Ghost holds a
+                    // grenade where its folder has the stance (`outfits::arm_creatures`).
+                    let input = ThrowInput { target, clock, ready: ready && !fleeing && (person || g.is_ghost_people(me)), origin: eyes, target_at: tfeet, gravity };
                     let decision = npc_grenades::plan(
                         &mut deadline,
                         input,
@@ -3863,8 +3875,13 @@ pub(crate) fn fight(
                         if let (Some(s), true) = (style, clock >= fighter.maneuver_until && !fleeing) {
                             let walk = residents.as_deref().map_or(DEFAULT_WALK, |r| r.alert_speeds(me).walk) * g.awareness.pace_of(me);
                             let rolls = [(); 5].map(|_| next_unit(&mut f.maneuver_rng));
-                            let chance = fnv_game::combat_style::dodge_chance(s, fatigue, walk, under_attack);
-                            match fnv_game::combat_style::maneuver(s, fatigue, walk, under_attack, !fighter.blows.is_empty(), rolls) {
+                            // The speed its Encumbered Speed Modifier reads: for the
+                            // Ghost People the usual 110 when nothing slows them
+                            // (`Game::dodge_speed`, #8449), for everyone else its
+                            // walking speed as before (owner decision 2026-12-19).
+                            let encumbered = g.dodge_speed(me, walk);
+                            let chance = fnv_game::combat_style::dodge_chance(s, fatigue, encumbered, under_attack);
+                            match fnv_game::combat_style::maneuver(s, fatigue, encumbered, under_attack, !fighter.blows.is_empty(), rolls) {
                                 fnv_game::combat_style::Maneuver::Dodge(dir, secs) => match dodge_point(feet, tfeet, dir, walk * secs, want.0) {
                                     Some(at) => {
                                         fighter.maneuver_until = clock + secs;

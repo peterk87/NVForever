@@ -102,6 +102,7 @@ pub mod coverage;
 pub mod connections;
 pub mod crafting;
 pub mod creature_weapons;
+pub mod ghost_people;
 pub mod crime;
 pub mod armwrestle;
 pub mod armwrestle_table;

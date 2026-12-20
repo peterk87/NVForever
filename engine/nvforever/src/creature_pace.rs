@@ -398,6 +398,7 @@ fn give_speeds(
     let default = res.default_speeds();
     // Without the simulation there is no worn armour to read (as in `refresh_speeds`).
     let have_sim = sim.is_some();
+    let mut steppers = Vec::new();
     let given = on_game(script.as_deref_mut(), sim.as_deref_mut(), res, |game, world| {
         let mut given = Vec::new();
         for (e, rig, mut lo, global) in &mut actors {
@@ -409,6 +410,13 @@ fn give_speeds(
             let scale = global.affine().transform_vector3(Vec3::Z).length().max(0.01);
             let (paced, s) = first_pace(game, base, id, &rig.skeleton, scale, have_sim.then_some(world), &mut lo, default, &mut stats);
             if matches!(paced.kind, PaceKind::Creature { .. }) {
+                // One of the Ghost People, whose folder has the steps to the left, to
+                // the right and back, dodges facing its target (`sidesteps`); other
+                // creatures turn to the way they go (owner decision 2026-12-19, #8905).
+                if game.is_ghost_people(id) && sidesteps(&lo.stand) {
+                    info!("creature pace: {} {id} steps left, right and back: its dodges are sidesteps", game.data.name(base));
+                    steppers.push(id);
+                }
                 commands.entity(e).insert((paced, PacedCreature));
             } else {
                 commands.entity(e).insert(paced);
@@ -422,6 +430,21 @@ fn give_speeds(
     for (id, s) in given {
         res.set_speeds(id, s);
     }
+    for id in steppers {
+        res.set_sidesteps(id, true);
+    }
+}
+
+/// Whether a creature's movement clips have a walk to the left, to the right and
+/// backward (`Left`, `Right`, `Backward`: the Ghost People's `mtleft.kf`, `mtright.kf`,
+/// `mtbackward.kf` [observed: `fnvtool bsa list` of DeadMoney - Main.bsa,
+/// `nvdlc01\creatures\ghosts\locomotion`]): with them one of the Ghost People
+/// (`fnv_game::ghost_people`) dodges with a step facing its target
+/// (docs/design/combat-ai.md §17.1). Other creatures with the clips (radscorpions, super
+/// mutants, robots) and those without turn to the way they dodge and walk, as they go to
+/// any post (owner decision 2026-12-19, #8905) [design].
+pub fn sidesteps(set: &ClipSet) -> bool {
+    [Move::Left, Move::Right, Move::Backward].iter().all(|m| set.clips.contains_key(m))
 }
 
 /// Paced actors are given their speeds again when their current Speed Mult changes
@@ -695,6 +718,21 @@ mod tests {
             s.clips.insert(Move::FastForward, clip(r));
         }
         s
+    }
+
+    #[test]
+    fn a_creature_with_the_steps_left_right_and_back_sidesteps() {
+        // #8449: the Ghost People's folder has mtleft, mtright and mtbackward; a
+        // creature with only its forward clips (a cazador) turns to the way it dodges.
+        let forward = set(75.0, Some(300.0));
+        assert!(!sidesteps(&forward));
+        let mut ghost = forward.clone();
+        for m in [Move::Left, Move::Right] {
+            ghost.clips.insert(m, forward.clips[&Move::Forward].clone());
+        }
+        assert!(!sidesteps(&ghost), "no step back yet");
+        ghost.clips.insert(Move::Backward, forward.clips[&Move::Forward].clone());
+        assert!(sidesteps(&ghost));
     }
 
     #[test]

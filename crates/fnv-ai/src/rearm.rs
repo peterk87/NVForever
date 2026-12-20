@@ -18,7 +18,10 @@
 //!   looking, a weapon that does not fire at its target's distance gives way to a
 //!   carried one of its class that does (`Game::take_up_for_distance`); an explosive
 //!   weapon with its target too close for its blast, after a while, to one of any class
-//!   or to the fists (no fetch while it fights with them).
+//!   or to the fists (no fetch while it fights with them). A creature whose weapon list
+//!   holds a grenade it carries holds it for a far target and its hand weapon for a near
+//!   one (`Game::take_up_thrown`, #8449), whether it re-arms or not; no fetch while it
+//!   holds the grenade.
 //! - The fetch: it runs to each stop in turn (the nearer first), stands there for the
 //!   pick-up idle ([`PICKUP_SECONDS`]) and takes or copies the item (`Game::take_leg`);
 //!   after the last it holds the weapon it went for. A stop it has no way to, that is
@@ -111,7 +114,10 @@ impl Ai {
     /// One update of re-arming for an actor in a combat state. Returns whether a fetch
     /// moves it now (the fight's own moves wait).
     pub(crate) fn rearm_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32) -> bool {
-        if !game.rearms(actor) {
+        // Who re-arms, and who only swaps between a hand weapon and a grenade by its
+        // target's distance (`Game::take_up_thrown`: creatures, #8449).
+        let rearms = game.rearms(actor);
+        if !rearms && !game.throws_by_range(actor) {
             return false;
         }
         if let Some(f) = game.rearms.fetches.get(&actor).cloned() {
@@ -130,9 +136,11 @@ impl Ai {
         game.rearms.next_look.insert(actor, next);
         // A held weapon its combat style rules out is the style rule's to swap
         // (`fnv_game::style_weapon`, #1721); then an empty hand takes the best carried.
-        game.arm_restricted_by_style(actor);
-        if let Some(weapon) = game.take_up_best_carried(actor) {
-            self.log(game, actor, AiEvent::Rearmed { weapon, from: None });
+        if rearms {
+            game.arm_restricted_by_style(actor);
+            if let Some(weapon) = game.take_up_best_carried(actor) {
+                self.log(game, actor, AiEvent::Rearmed { weapon, from: None });
+            }
         }
         // A weapon that does not fire at its target's distance gives way to one it carries
         // that does (`Game::take_up_for_distance`).
@@ -140,11 +148,19 @@ impl Ai {
         let target_at = target_at(game, actor);
         if let Some(at) = target_at {
             let distance = goal::dist(feet, at);
-            match game.take_up_for_distance(actor, distance) {
+            // A grenade for a far target and the hand weapon for a near one first
+            // (`Game::take_up_thrown`); a creature's grenade put away with no hand
+            // weapon to take up tells nothing (it fights with its own attack).
+            let thrown = game.take_up_thrown(actor, distance);
+            match thrown.or_else(|| if rearms { game.take_up_for_distance(actor, distance) } else { None }) {
                 Some(fnv_game::rearm::RangeSwap::Took(weapon)) => self.log(game, actor, AiEvent::RangeSwap { weapon, distance }),
-                Some(fnv_game::rearm::RangeSwap::PutAway(weapon)) => self.log(game, actor, AiEvent::RangeFists { weapon, distance }),
-                None => {}
+                Some(fnv_game::rearm::RangeSwap::PutAway(weapon)) if thrown.is_none() => self.log(game, actor, AiEvent::RangeFists { weapon, distance }),
+                _ => {}
             }
+        }
+        // The rest is re-arming's; no fetch while it holds a grenade to throw.
+        if !rearms || game.rearms.thrown.contains_key(&actor) {
+            return false;
         }
         // Its fists by choice, for an explosive weapon put away (`Game::take_up_for_distance`):
         // no fetch meanwhile, which would take it away from its target for another weapon.
