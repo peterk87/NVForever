@@ -158,6 +158,26 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
     hits the player under it: 40 damage, knocked down) and `swing-trap-look` (frames).
   - Not built: the other TrapMaceSCRIPT bases were not run (same code); jointed
     references other than activators (hanging lamps) stay held.
+- **Let go by `Unequip`** (#9160, 2026-12-20): a jointed activator a script asks to play
+  `Unequip` is let go too, without `trapUpdate` [hypothesis: TrapMaceSCRIPT plays it in
+  its OnActivate block just before its `trapUpdate` calls, and it moves nothing itself].
+  TTW's sidewalk grates (TrapSidewalk, `traps\swtrapgrate01.nif`, TTW SCPT 0x0003A531)
+  play only `Unequip` and a sound on OnTriggerEnter or activation [observed: decompiled].
+  - The grate is a box body stored **keyframed** (motion system 6) **with mass 10** and an
+    inertia tensor, on a bhkLimitedHingeConstraint (−90° to 180° about x) to its frame,
+    a fixed body (motion system 7, mass 0); the `Unequip` sequence (0.03 s) has one
+    interpolator, on node "Grate", with no keys [observed: `fnvtool nif decode`].
+  - When let go, a body stored keyframed with a mass becomes dynamic [hypothesis: a body
+    that only ever holds still needs no mass; the swinging log's anchors are fixed with
+    mass 0 and keep holding]. The grate swings down on its hinge and the player falls
+    into the pit beneath it.
+  - The `swings:` log gives the heaviest moving body's turn since it was let go
+    (`turned N°`): the grate's node lies on the hinge axis, so its place never changes.
+  - Checks: nvforever `a_keyframed_body_with_mass_moves_once_let_go`,
+    `a_turn_about_x_is_measured_in_degrees`; smoke `ttw-sidewalk-grate-drops` (Fairfax,
+    0x0A03C946: turned 63-65°, the player in the pit, the hole open above).
+  - Not checked: what the original does with a shot at the grate (its script reacts
+    only to the trigger and to activation).
 
 ## 5. Checked
 
