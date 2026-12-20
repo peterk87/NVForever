@@ -173,7 +173,7 @@ impl Game<'_> {
             return false;
         }
         let indoors = cell.is_some_and(|c| self.world.placed.world_of(c).is_none());
-        let distance = crate::combat::setting(self, ["fHostileActorExteriorDistance", "fHostileActorInteriorDistance"][usize::from(indoors)], [2048.0, 1024.0][usize::from(indoors)]);
+        let distance = f64::from(crate::rest::hostile_distance(&self.world, indoors));
         let near: Vec<FormId> = self.package_actors().into_iter().filter(|&a| distance_between(self, p, a).is_some_and(|d| d <= distance)).collect();
         if near.into_iter().any(|a| !self.is_dead(a) && crate::rest::hostile_to_player(self, a)) {
             return false;

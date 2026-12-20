@@ -150,8 +150,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // ...InteriorDistance) of the player [documented: IsHostilesNearby].
         "ishostilesnearby" => {
             let inside = g.cell_of(FormId::PLAYER_REF).is_some_and(|c| g.world.placed.world_of(c).is_none());
-            let key = if inside { "fHostileActorInteriorDistance" } else { "fHostileActorExteriorDistance" };
-            let reach = g.world.setting_f32(key).unwrap_or(0.0);
+            let reach = crate::rest::hostile_distance(&g.world, inside);
             yes(g.compass_hostiles().iter().any(|(_, d)| *d <= reach))
         }
         // `quest`: failed, as a Fail Quest stage leaves it (also read as completed)

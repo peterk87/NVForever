@@ -122,14 +122,6 @@ pub struct OpenWait {
     pub hours: Option<u32>,
 }
 
-/// Outdoors and indoors, how near a hostile actor refuses a wait or a sleep, game units.
-/// The original reads the game settings `fHostileActorExteriorDistance` and
-/// `fHostileActorInteriorDistance` [documented: GECK wiki IsHostilesNearby]; neither has
-/// a record in FalloutNV.esm and no source read gives their values, so these two numbers
-/// are NVForever's [engineering choice] until someone reads them off the original
-/// (`GetGS` in its console). A plugin that sets the settings is followed.
-pub const HOSTILE_DISTANCE: [f32; 2] = [2048.0, 1024.0];
-
 /// An accepted hour has passed: the calendar is one hour on (whoever moves the world's
 /// people moves them on, `nvforever`'s residents).
 #[derive(Message, Clone, Copy, Debug)]
@@ -422,8 +414,7 @@ fn refusal(
     crate::script::with_world(rt, sim, |rt| {
         let g = &mut rt.game;
         if let Some(feet) = feet {
-            let near = |p: &[f32; 3]| (0..3).map(|k| (p[k] - feet[k]).powi(2)).sum::<f32>() <= distance * distance;
-            let close: Vec<FormId> = actors.iter().filter(|(_, p)| near(p)).map(|(id, _)| FormId(*id)).collect();
+            let close: Vec<FormId> = actors_within(actors, feet, distance).into_iter().map(FormId).collect();
             let hostile = close.iter().copied().find(|&a| fnv_game::rest::hostile_to_player(g, a));
             info!("wait menu: {} living actors drawn, {} within {distance:.0} units, {}", actors.len(), close.len(), if hostile.is_some() { "one of them hostile" } else { "none hostile" });
             if let Some(a) = hostile {
@@ -445,6 +436,15 @@ fn refusal(
         let owner = bed.filter(|_| sleep && !g.tweaks.sleep_in_owned_beds).and_then(|b| fnv_game::rest::bed_owned_by_another(g, FormId(b)))?;
         Some((Refusal::OwnedBed, format!("the bed belongs to {}", g.data.name(owner))))
     })
+}
+
+/// The living actors (`crate::hitvol::HitVolumes::living`) within `distance` of the
+/// player's `feet`: the ones the Wait menu and fast travel ask about (§9 rule 5;
+/// fast-travel.md rule 5), `distance` being `fnv_game::rest::hostile_distance`'s. The
+/// distance itself is compared, not its square, so a negative setting matches no one, as
+/// in `IsHostilesNearby` and the fast-travel check (`d <= distance`).
+pub(crate) fn actors_within(actors: &[(u32, [f32; 3])], feet: [f32; 3], distance: f32) -> Vec<u32> {
+    actors.iter().filter(|(_, p)| (0..3).map(|k| (p[k] - feet[k]).powi(2)).sum::<f32>().sqrt() <= distance).map(|(id, _)| *id).collect()
 }
 
 /// Whether the player takes radiation damage now: rads from the world (radiation
@@ -587,11 +587,9 @@ fn open(
     if !asked.unchecked {
         let player = phys.player.as_ref();
         let indoors = location.interior.is_some();
-        let distance = ["fHostileActorExteriorDistance", "fHostileActorInteriorDistance"].map(|name| match sim.forms.settings.get(&name.to_ascii_lowercase()) {
-            Some(fnv_sim::settings::Setting::Float(v)) => Some(*v),
-            _ => None,
-        })[usize::from(indoors)]
-        .unwrap_or(HOSTILE_DISTANCE[usize::from(indoors)]);
+        // fHostileActorExteriorDistance / InteriorDistance: 3000 / 2000 unless a plugin
+        // or a script set them (`fnv_game::rest::hostile_distance`, #8957).
+        let distance = fnv_game::rest::hostile_distance(&sim.world, indoors);
         let rt = script.as_mut().and_then(|s| s.rt.as_mut());
         // Furniture holds the player off the ground's rules (a bed, a chair).
         let airborne = seat.on.is_none() && player.is_some_and(|c| !c.grounded && !c.swimming);
@@ -1403,6 +1401,40 @@ mod tests {
         app.update();
         assert!(app.world().resource::<WaitMenu>().is_open(), "Sleep must open when Combat hostile is beyond hostile radius");
         assert_eq!(app.world().resource::<WaitStats>().turned_down[Refusal::HostilesNear as usize], 1);
+    }
+
+    /// #8957: a hostile within fHostileActorExteriorDistance (3000) outdoors or
+    /// fHostileActorInteriorDistance (2000) indoors refuses Wait; one beyond does not; a
+    /// value set for the setting this run is followed.
+    #[test]
+    fn the_hostile_distances_are_3000_outdoors_and_2000_indoors() {
+        let player = FormId::PLAYER_REF;
+        let fighter = FormId(0x301);
+        let verdict = |indoors: bool, at: f32, set: Option<f32>| {
+            let (mut script, mut sim) = crate::menu::classic_dialogue_tests::classic_merchant_world();
+            script.rt.as_mut().unwrap().game.start_combat(fighter, player);
+            if let Some(v) = set {
+                let name = if indoors { "fHostileActorInteriorDistance" } else { "fHostileActorExteriorDistance" };
+                sim.world.change_setting(name, fnv_sim::settings::Setting::Float(v)).unwrap();
+            }
+            let distance = fnv_game::rest::hostile_distance(&sim.world, indoors);
+            let actors = [(fighter.0, [at, 0.0, 0.0])];
+            let no = refusal(false, None, script.rt.as_mut(), &mut sim, false, false, Some([0.0; 3]), indoors, &actors, distance, false);
+            (distance, no.map(|(why, _)| why))
+        };
+        assert_eq!(verdict(false, 2500.0, None), (3000.0, Some(Refusal::HostilesNear)));
+        assert_eq!(verdict(false, 3100.0, None), (3000.0, None));
+        assert_eq!(verdict(true, 1500.0, None), (2000.0, Some(Refusal::HostilesNear)));
+        assert_eq!(verdict(true, 2100.0, None), (2000.0, None));
+        // A plugin's or a script's value wins over the default.
+        assert_eq!(verdict(false, 2500.0, Some(2048.0)), (2048.0, None));
+        assert_eq!(verdict(true, 2100.0, Some(4000.0)), (4000.0, Some(Refusal::HostilesNear)));
+        // Fast travel asks about the same actors (`actors_within`, travel.rs).
+        let living = [(1, [2500.0, 0.0, 0.0]), (2, [0.0, 3100.0, 0.0]), (3, [1500.0, 0.0, 0.0]), (4, [0.0, 0.0, 2100.0])];
+        assert_eq!(actors_within(&living, [0.0; 3], 3000.0), vec![1, 3, 4]);
+        assert_eq!(actors_within(&living, [0.0; 3], 2000.0), vec![3]);
+        // A negative setting matches no one, not the actors within its absolute value.
+        assert!(actors_within(&living, [0.0; 3], -3000.0).is_empty());
     }
 
     #[test]

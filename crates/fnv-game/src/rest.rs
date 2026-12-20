@@ -147,6 +147,18 @@ pub fn hostile_to_player(g: &mut Game, actor: FormId) -> bool {
     hostile
 }
 
+/// How near, in game units, a hostile actor refuses Wait, Sleep and fast travel
+/// (wait-menu.md §9 rule 5, fast-travel.md rule 5) and makes `IsHostilesNearby` true:
+/// the game setting `fHostileActorExteriorDistance` outdoors,
+/// `fHostileActorInteriorDistance` indoors [documented: GECK wiki IsHostilesNearby]. A
+/// value a script set this run or a plugin's record wins; else the built-in default,
+/// 3000 / 2000 (`fnv_sim::settings::BUILTIN_DEFAULTS`, #8957).
+pub fn hostile_distance(world: &fnv_sim::World, indoors: bool) -> f32 {
+    let name = if indoors { "fHostileActorInteriorDistance" } else { "fHostileActorExteriorDistance" };
+    // A record of the wrong size (`Setting::Raw`) falls back to the default as well.
+    world.setting_f32(name).or_else(|| fnv_sim::settings::builtin_default(name)?.as_f32()).unwrap_or_default()
+}
+
 /// Whether the player may not sleep in `bed` because of who owns it, and the owner. The
 /// original has a refusal text for an owned bed (`sNoSleepInOwnedBed`) and no source read
 /// gives its rule (wait-menu.md §9). [hypothesis: the bed reference's own owner counts,

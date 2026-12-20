@@ -123,9 +123,9 @@ are tried in, are NVForever's reading [hypothesis unless marked]:
    test (`crate::music`, `MusicCues::combat`) [hypothesis: the player's own combat state
    is not modelled apart from it]. Text `sNoFastTravelCombat`.
 5. **Enemies near**: a living hostile actor (`fnv_game::rest::hostile_to_player`)
-   within `fHostileActorExteriorDistance` / `fHostileActorInteriorDistance` — the Wait
-   menu's test and its distances (wait-menu.md §9) [hypothesis: the same settings serve
-   both]. Text `sNoFastTravelHostileActorsNear`.
+   within `fHostileActorExteriorDistance` / `fHostileActorInteriorDistance` (3000 / 2000
+   unless a plugin sets them, #8957) — the Wait menu's test and its distances
+   (wait-menu.md §9) [hypothesis: the same settings serve both]. Text `sNoFastTravelHostileActorsNear`.
 6. **Over-encumbered** [documented: GECK wiki EnableFastTravel, "if they are
    over-encumbered … they will still be not permitted to fast travel"]: the carried
    weight over the limit, outside god mode (as `crate::player::encumbered_walks`). Text

@@ -23,7 +23,7 @@ use crate::music::MusicCues;
 use crate::phys::PhysState;
 use crate::script::ScriptState;
 use crate::sim::SimState;
-use crate::wait::{HourPassed, HOSTILE_DISTANCE};
+use crate::wait::HourPassed;
 use crate::{Location, PlayState, PlayWorld, Travel};
 use bevy::prelude::*;
 use fnv_sim::settings::Setting;
@@ -265,13 +265,6 @@ fn setting_str(sim: &SimState, name: &str) -> Option<String> {
     }
 }
 
-fn setting_f32(sim: &SimState, name: &str) -> Option<f32> {
-    match sim.forms.settings.get(&name.to_ascii_lowercase()) {
-        Some(Setting::Float(v)) => Some(*v),
-        _ => None,
-    }
-}
-
 /// Whether the player may travel to `m` by the scripts' and the markers' word: found,
 /// flagged Can Travel To, or made a target by ShowMap or ShowAllMapMarkers.
 fn travel_target(st: &DataState, script: Option<&ScriptState>, m: &read::Marker) -> bool {
@@ -339,11 +332,11 @@ pub fn answer(
             outdoors.map(|w| read::world_flags(world.lo, world.schema, w).into()),
         ),
     };
-    let distance = setting_f32(&sim, ["fHostileActorExteriorDistance", "fHostileActorInteriorDistance"][usize::from(indoors)]).unwrap_or(HOSTILE_DISTANCE[usize::from(indoors)]);
+    let distance = fnv_game::rest::hostile_distance(&sim.world, indoors);
     let script_block = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.player.fast_travel.travel_disabled);
     let mut hostile = None;
     if let (Some(rt), Some(feet)) = (script.as_mut().and_then(|s| s.rt.as_mut()), feet) {
-        let near: Vec<u32> = actors.living.iter().filter(|(_, p)| (0..3).map(|k| (p[k] - feet[k]).powi(2)).sum::<f32>() <= distance * distance).map(|(id, _)| *id).collect();
+        let near = crate::wait::actors_within(&actors.living, feet, distance);
         hostile = crate::script::with_world(rt, &mut sim, |rt| {
             near.iter().copied().find(|&a| fnv_game::rest::hostile_to_player(&mut rt.game, FormId(a))).map(|a| rt.game.data.name(FormId(a)))
         });

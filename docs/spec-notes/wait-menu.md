@@ -379,9 +379,14 @@ screen instead of the menu, in this order [engineering choice: the order]:
    Aggressive and the player is an enemy of its factions; Very Aggressive and the
    player is not an ally or a friend of its factions [documented rule of who attacks
    whom, applied to the player as the one seen]; Frenzied [hypothesis: attacks
-   anyone]. Near is within 2048 units outdoors and 1024 indoors [engineering choice:
-   the two settings have no record and no source gives their values]; a plugin that
-   sets `fHostileActorExteriorDistance` or `fHostileActorInteriorDistance` is followed.
+   anyone]. Near is within `fHostileActorExteriorDistance` outdoors and
+   `fHostileActorInteriorDistance` indoors [documented: GECK wiki IsHostilesNearby]:
+   neither has a record in the masters, so their defaults hold, 3000 and 2000
+   [documented: GECK wiki "Complete List of GameSettings"; observed: probe w6d10_45,
+   builtin-gmst-defaults.md, Wave 6D-10] (#8957; NVForever used 2048 and 1024 before).
+   A plugin's record or a script's `SetNumericGameSetting` is followed
+   (`fnv_game::rest::hostile_distance`, also for fast travel, `GetPCCanFastTravel` and
+   `IsHostilesNearby`).
    NVForever's actors do not fight on their own yet, so this is "would attack", not "is
    attacking".
 6. **Trespassing** [owner request 2026-10-17]: the player is in an owned cell, not
@@ -506,7 +511,7 @@ Unattended runs (`NVF_PLAY_TEST_WAIT`, wait.rs), each expecting exit 0:
   …".
 - Enemies near: `NVF_PLAY_TEST_WAIT=20:open,22:open,24:open,26:open` with `--cell
   Goodsprings --play --pos -46700,64897,4600 --hour 12 --run-seconds 29` (beside the
-  Fiend Violet): "wait menu: refused (wait): FiendVioletRef is hostile and within 2048
+  Fiend Violet): "wait menu: refused (wait): FiendVioletRef is hostile and within 3000
   units (outdoors); on screen: …" with the text of FalloutNV.esm, and "refused (… enemies
   near)" in the wait summary.
 - The people through a wait: `NVF_PLAY_TEST_WAIT=30:open,31:hours=4,32:accept` with
