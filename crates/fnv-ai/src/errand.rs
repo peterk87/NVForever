@@ -329,19 +329,22 @@ impl Ai {
                         self.find_look(game, nav, actor, package, &f);
                         return;
                     };
+                    if self.agents[&actor].follow_no_way.is_some_and(|r| r.package != package || r.target != object) {
+                        self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
+                    }
                     let feet = self.feet(actor);
                     if t.space == feet.space && hdist(t.pos, feet.pos) <= f.distance.max(self.cfg.arrive * 3.0) {
                         let a = self.agents.get_mut(&actor).expect("listed");
-                        (a.walker.follower, a.activity) = (None, Activity::There);
+                        (a.walker.follower, a.activity, a.follow_no_way) = (None, Activity::There, None);
                         self.find_reached(game, nav, actor, package, &f, object);
-                    } else if !travelling && !self.no_way_pending(game, actor, object) {
+                    } else if !travelling && !self.no_way_pending(game, actor, package, object) {
                         // Without a way after it, it waits and tries again shortly
                         // (`Ai::find_chases`, #7047); a way found again starts the waits
                         // over.
                         self.plan(game, nav, actor, package, t, None);
                         let a = self.agents.get_mut(&actor).expect("listed");
-                        if a.activity == Activity::Travelling && a.no_way_to.is_some_and(|(r, _, _)| r == object) {
-                            (a.no_way_to, a.no_way_since) = (None, None);
+                        if a.activity == Activity::Travelling {
+                            a.follow_no_way = None;
                         }
                     }
                 }
@@ -559,6 +562,7 @@ impl Ai {
                 continue;
             };
             a.errand = Some(Errand::Find { centre: Some(centre), looking: true, at: Some(object), found, given_up, next_look: 0.0 });
+            a.follow_no_way = None;
             if near {
                 a.walker.follower = None;
                 a.activity = Activity::There;
@@ -582,6 +586,7 @@ impl Ai {
         let first = matches!(self.agents[&actor].errand, Some(Errand::Find { looking: false, .. }) | Some(Errand::Find { at: Some(_), .. }));
         let a = self.agents.get_mut(&actor).expect("listed");
         a.activity = Activity::There;
+        a.follow_no_way = None;
         a.errand = Some(Errand::Find { centre: Some(centre), looking: true, at: None, found, given_up, next_look: game.time + LOOK_SECONDS });
         if first {
             self.log(game, actor, AiEvent::NothingFound { package, found });

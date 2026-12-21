@@ -306,6 +306,7 @@ impl Ai {
             self.far.remove(&actor);
             self.coming.remove(&actor);
             self.process_stats.came_back += 1;
+            self.sync_combat_reach_retry(game, actor);
             return true;
         }
         // Spread over the interval [design]: a share of it is owed already. "No Low Level
@@ -315,16 +316,25 @@ impl Ai {
         self.process_stats.frozen += usize::from(owed.is_none());
         self.low.insert(actor, owed);
         self.process_stats.left += 1;
-        self.leave_loaded_area(actor);
+        self.leave_loaded_area(game, actor);
         true
     }
 
     /// What needs the loaded area ends: a random conversation (the partner, or the
-    /// starter walking up to it, goes back to its package at its next update), a search.
-    fn leave_loaded_area(&mut self, actor: FormId) {
+    /// starter walking up to it, goes back to its package at its next update), a search,
+    /// and any pending non-combat follow retry. Combat reach-retry state is only cleared
+    /// when the actor is already in `State::Normal` [design].
+    fn leave_loaded_area(&mut self, game: &Game, actor: FormId) {
+        let in_combat = game.awareness.state(actor).in_combat();
         let Some(a) = self.agents.get_mut(&actor) else { return };
         let chat = a.chat.take();
         let search = a.search.take();
+        a.follow_no_way = None;
+        a.was_in_combat = in_combat;
+        if !in_combat {
+            a.no_way_to = None;
+            a.reach_fails = None;
+        }
         if search.is_some() && a.activity == Activity::Travelling {
             a.walker.follower = None;
             a.activity = Activity::None;

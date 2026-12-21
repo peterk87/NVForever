@@ -783,6 +783,21 @@ pub(crate) struct Passed;
 
 impl Mover for Passed {}
 
+/// Retry state for a moving non-combat package target (Follow, Accompany, Dialogue
+/// approach, Find) whose walk found no way ([`Ai::follow_no_way`], [`FOLLOW_NO_WAY_GIVE_UP`])
+/// [design: keyed by `(package, target)` and kept separate from combat `no_way_to` so
+/// temporary combat interruptions and `State::Normal` resets never clobber an active
+/// package retry while package/target switches, rooting, relocation, and loaded-area
+/// departures invalidate stale retries].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct FollowNoWay {
+    pub(crate) package: FormId,
+    pub(crate) target: FormId,
+    pub(crate) until: f64,
+    pub(crate) wait: f64,
+    pub(crate) since: f64,
+}
+
 /// One actor the AI moves.
 pub struct Agent {
     /// Off-screen handovers share the 18-second interval for their first low update.
@@ -821,17 +836,23 @@ pub struct Agent {
     /// What it does in a combat state (`crate::alert`): its package's own doings wait
     /// meanwhile.
     pub search: Option<crate::alert::Search>,
-    /// A target it found no way to (`Ai::close_in`), when it may look for one again and
-    /// how long it waited this time: until then it holds its ground without a new search
-    /// (#3785).
+    /// A target a combat chase or door pursuit found no way to (`Ai::close_in`,
+    /// `Ai::door_pursuit_step`), when it may look for one again and how long it waited this
+    /// time: until then it holds its ground without a new search (#3785). Cleared when
+    /// returning to `State::Normal` so a new fight starts fresh [design].
     pub(crate) no_way_to: Option<(FormId, f64, f64)>,
-    /// The one a walk after someone found no way after, and when the first of its
-    /// failures in a row was (`Game::time`; [`Ai::follow_no_way`], [`FOLLOW_NO_WAY_GIVE_UP`]).
-    pub(crate) no_way_since: Option<(FormId, f64)>,
+    /// A moving non-combat package target that a walk found no way after
+    /// ([`Ai::follow_no_way`], [`FOLLOW_NO_WAY_GIVE_UP`]).
+    pub(crate) follow_no_way: Option<FollowNoWay>,
     /// A target its chase found out of its reach on its last tries in a row, and how many
     /// (`Ai::close_in`; `fnv_game::combat_group::OutOfReach` at
-    /// [`crate::alert::REACH_TRIES`]).
+    /// [`crate::alert::REACH_TRIES`]). Cleared when returning to `State::Normal` [design].
     pub(crate) reach_fails: Option<(FormId, u8)>,
+    /// Whether the actor was in a combat awareness state (`Alert`, `Combat`, `Lost`) at its
+    /// last update, so returning to `State::Normal` clears combat reach-retry state once on
+    /// the transition even under early returns, without wiping a continuing scripted melee
+    /// order's own `no_way_to` while staying in `State::Normal` [design].
+    pub(crate) was_in_combat: bool,
     /// It cannot walk (a creature without movement animations, a raven): it stays where
     /// it is, whatever its packages say ([`Ai::root`]).
     pub rooted: bool,
@@ -1781,7 +1802,8 @@ impl Ai {
             own_turning(&mut walker, s);
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
-        self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, no_way_since: None, reach_fails: None, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None });
+        let was_in_combat = game.awareness.state(actor).in_combat();
+        self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, reach_fails: None, was_in_combat, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None });
         Ok(())
     }
 
@@ -1853,6 +1875,13 @@ impl Ai {
         a.pushed_at = None;
         a.chat = None;
         a.search = None;
+        // Physical relocation moves the actor to a new cell or coordinates, invalidating
+        // prior pathability and reach-retry backoff from the old location regardless of
+        // awareness state [design].
+        a.no_way_to = None;
+        a.follow_no_way = None;
+        a.reach_fails = None;
+        a.was_in_combat = game.awareness.state(actor).in_combat();
         a.following = None;
         a.errand = None;
         // A script's weapon use is seen afresh too: `weapon_step` plans the way to its
@@ -1866,6 +1895,7 @@ impl Ai {
     /// no search (an actor that cannot walk, e.g. a creature without movement
     /// animations; the engine decides who). Its scripts still run.
     pub fn root(&mut self, game: &Game, actor: FormId) {
+        let in_combat = game.awareness.state(actor).in_combat();
         let Some(a) = self.agents.get_mut(&actor) else { return };
         a.rooted = true;
         a.goal = None;
@@ -1873,6 +1903,12 @@ impl Ai {
         a.activity = Activity::None;
         a.sandbox = None;
         a.search = None;
+        a.follow_no_way = None;
+        a.was_in_combat = in_combat;
+        if !in_combat {
+            a.no_way_to = None;
+            a.reach_fails = None;
+        }
         a.chat = None;
         a.errand = None;
         self.set_using(game, actor, None);
@@ -2346,6 +2382,7 @@ impl Ai {
         // bed and stay there (docs/spec-notes/unconscious.md §5.1, §5.2 rule 6)
         // [hypothesis, from those scripts]. Before, a dead or disabled sitter kept its
         // seat from every other actor for good (#7043).
+        self.sync_combat_reach_retry(game, actor);
         self.let_go_if_fallen(game, actor);
         let held = game.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold());
         if !game.present(actor) || held {
@@ -2495,6 +2532,7 @@ impl Ai {
             // one go).
             a.chat = None;
             a.search = None;
+            a.follow_no_way = None;
             a.face_to = None;
             a.following = None;
             a.errand = None;
@@ -2752,6 +2790,9 @@ impl Ai {
             }
             return;
         };
+        if self.agents[&actor].follow_no_way.is_some_and(|r| r.package != package || r.target != talk.target) {
+            self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
+        }
         let away = if feet.space == target.space { goal::dist(feet.pos, target.pos) } else { f32::INFINITY };
         let near = away <= talk.distance.max(self.cfg.arrive);
         match phase {
@@ -2788,7 +2829,7 @@ impl Ai {
                     }
                 } else if near && on_the_spot {
                     self.talk_start(game, actor, package, &talk, away);
-                } else if triggered && !stays && !self.no_way_pending(game, actor, talk.target) {
+                } else if triggered && !stays && !self.no_way_pending(game, actor, package, talk.target) {
                     // Not while it waits to try again after a way not found (#7047).
                     self.approach(game, nav, actor, package, &talk, target, true);
                 }
@@ -2833,12 +2874,15 @@ impl Ai {
         let Some(target) = goal::place_of_ref(game, talk.target).filter(|_| game.present(talk.target) && !game.extra.get(&talk.target).is_some_and(|e| e.dead)) else {
             return;
         };
+        if self.agents[&actor].follow_no_way.is_some_and(|r| r.package != package || r.target != talk.target) {
+            self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
+        }
         let away = if feet.space == target.space { goal::dist(feet.pos, target.pos) } else { f32::INFINITY };
         if away <= talk.distance.max(self.cfg.arrive) {
             return;
         }
         match phase {
-            Talking::Waiting if talk.trigger.holds_actor(game, feet, talk.target, target) && !self.no_way_pending(game, actor, talk.target) => self.approach(game, nav, actor, package, &talk, target, true),
+            Talking::Waiting if talk.trigger.holds_actor(game, feet, talk.target, target) && !self.no_way_pending(game, actor, package, talk.target) => self.approach(game, nav, actor, package, &talk, target, true),
             Talking::Approaching { to, .. } if left_the_trigger_space(&talk, feet, to, target) => self.talk_target_left(game, nav, actor, package, &talk, feet),
             Talking::Approaching { to, .. } if !travelling => {
                 let moved = to.space != target.space || goal::dist(to.pos, target.pos) > REPLAN_DISTANCE;
@@ -2902,6 +2946,9 @@ impl Ai {
             }
             return;
         };
+        if self.agents[&actor].follow_no_way.is_some_and(|r| r.package != package || r.target != f.target) {
+            self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
+        }
         let away = if feet.space == target.space { hdist(feet.pos, target.pos) } else { f32::INFINITY };
         let keep = f.distance.max(self.cfg.arrive);
         if travelling {
@@ -2913,7 +2960,7 @@ impl Ai {
             let stop_at = follow_stop_at(keep, self.cfg.arrive, in_step, ahead.is_some());
             if away <= stop_at && (feet.pos[2] - target.pos[2]).abs() <= 256.0 {
                 let a = self.agents.get_mut(&actor).expect("listed");
-                (a.walker.follower, a.activity, a.following) = (None, Activity::There, None);
+                (a.walker.follower, a.activity, a.following, a.follow_no_way) = (None, Activity::There, None, None);
                 self.log(game, actor, AiEvent::CaughtUp { package, target: f.target, away, stop_at });
                 return;
             }
@@ -2932,8 +2979,18 @@ impl Ai {
             }
             return;
         }
+        // Stationary follower whose leader came back within following distance and height
+        // band: clear prior unreachable retry state so a later departure starts fresh
+        // [design].
+        if self.agents[&actor].activity == Activity::There
+            && away <= keep + FOLLOW_SLACK
+            && (feet.pos[2] - target.pos[2]).abs() <= 256.0
+        {
+            self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
+            return;
+        }
         // No way after it a moment ago: it stands until the retry is due (#7047).
-        let retry_later = self.agents[&actor].no_way_to.is_some_and(|(t, until, _)| t == f.target && game.time < until);
+        let retry_later = self.no_way_pending(game, actor, package, f.target);
         if self.agents[&actor].activity == Activity::There && away > keep + FOLLOW_SLACK && !retry_later {
             self.follow_plan(game, nav, actor, package, f, target, away, lead_away, None, true);
         }
@@ -3008,10 +3065,9 @@ impl Ai {
                 }
                 a.activity = Activity::Travelling;
                 a.following = Some((target, game.time + REPLAN_SECONDS, target_pace));
-                // A way found again: the next failure waits the shortest time.
-                if a.no_way_to.is_some_and(|(t, _, _)| t == f.target) {
-                    (a.no_way_to, a.no_way_since) = (None, None);
-                }
+                // A way found again: any prior follow retry is cleared so the next failure
+                // starts fresh.
+                a.follow_no_way = None;
                 if first {
                     let away = away.is_finite().then_some(away);
                     self.log(game, actor, AiEvent::Follow { package, target: f.target, away, length, doors, running });
@@ -3030,11 +3086,11 @@ impl Ai {
     /// navmesh island, from more than `fnv_nav::path::SNAP_RADIUS` off the navmesh, or
     /// from behind a closed door). The actor stands, keeps the package, and tries again
     /// after [`crate::alert::NO_WAY_RETRY_SECONDS`], doubled at each failure in a row up
-    /// to [`crate::alert::NO_WAY_RETRY_MAX`] (`Agent::no_way_to`, as `Ai::close_in` does),
-    /// so a way that cannot be found is not searched for at every update (#4788). After
-    /// [`FOLLOW_NO_WAY_GIVE_UP`] seconds of failures in a row (`Agent::no_way_since`; a way
-    /// found starts the count again) it gives up and the package is set aside
-    /// ([`AiEvent::Unreachable`]) [design: review of #7182]. Other
+    /// to [`crate::alert::NO_WAY_RETRY_MAX`] (`Agent::follow_no_way`, matching
+    /// [`Ai::close_in`]'s `no_way_to` backoff), so a way that cannot be found is not
+    /// searched for at every update (#4788). After [`FOLLOW_NO_WAY_GIVE_UP`] seconds of
+    /// failures in a row (a way found starts the count again) it gives up and the package
+    /// is set aside ([`AiEvent::Unreachable`]) [design: review of #7182]. Other
     /// packages without a way are set aside for `AiConfig::retry_hours` ([`Ai::set_aside`])
     /// [hypothesis, as `Game::block_package`'s: the original's handling is not documented].
     /// A creature that cannot open doors, the way needing one, has the package set aside
@@ -3055,20 +3111,14 @@ impl Ai {
         let (why, _) = why_unreachable(game, nav, from, to, &params, &e);
         let a = self.agents.get_mut(&actor).expect("listed");
         // The first failure of this run of them; a way found in between started it again.
-        let since = match (a.no_way_to, a.no_way_since) {
-            (Some((t, _, _)), Some((s, at))) if t == after && s == after => at,
-            _ => now,
-        };
+        let same = a.follow_no_way.filter(|r| r.package == package && r.target == after);
+        let since = same.map_or(now, |r| r.since);
         if now - since >= FOLLOW_NO_WAY_GIVE_UP {
-            (a.no_way_to, a.no_way_since) = (None, None);
+            a.follow_no_way = None;
             return self.unreachable_why(game, nav, actor, package, from, to, &params, &e);
         }
-        a.no_way_since = Some((after, since));
-        let retry = match a.no_way_to {
-            Some((t, _, wait)) if t == after => (wait * 2.0).min(NO_WAY_RETRY_MAX),
-            _ => NO_WAY_RETRY_SECONDS,
-        };
-        a.no_way_to = Some((after, now + retry, retry));
+        let retry = same.map_or(NO_WAY_RETRY_SECONDS, |r| (r.wait * 2.0).min(NO_WAY_RETRY_MAX));
+        a.follow_no_way = Some(FollowNoWay { package, target: after, until: now + retry, wait: retry, since });
         (a.walker.follower, a.activity) = (None, Activity::There);
         self.log(game, actor, AiEvent::FollowNoWay { package, target: after, why, retry });
     }
@@ -3080,10 +3130,10 @@ impl Ai {
         r == FormId::PLAYER_REF || self.agents.contains_key(&r) || game.world.placed.get(r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"))
     }
 
-    /// Whether `actor` found no way after `after` a moment ago and is not to look for
-    /// one again yet ([`Ai::follow_no_way`], #7047).
-    pub(crate) fn no_way_pending(&self, game: &Game, actor: FormId, after: FormId) -> bool {
-        self.agents[&actor].no_way_to.is_some_and(|(t, until, _)| t == after && game.time < until)
+    /// Whether `actor` found no way after `after` for `package` a moment ago and is not to
+    /// look for one again yet ([`Ai::follow_no_way`], #7047).
+    pub(crate) fn no_way_pending(&self, game: &Game, actor: FormId, package: FormId, after: FormId) -> bool {
+        self.agents[&actor].follow_no_way.is_some_and(|r| r.package == package && r.target == after && game.time < r.until)
     }
 
     /// `actor`'s target left the space it was going up to it in ([`left_the_trigger_space`]):
@@ -3146,10 +3196,9 @@ impl Ai {
                 }
                 a.activity = Activity::Travelling;
                 a.talk = Some(Talking::Approaching { to: target, replan: game.time + REPLAN_SECONDS });
-                // A way found again: the next failure waits the shortest time.
-                if a.no_way_to.is_some_and(|(t, _, _)| t == talk.target) {
-                    (a.no_way_to, a.no_way_since) = (None, None);
-                }
+                // A way found again: any prior follow retry is cleared so the next failure
+                // starts fresh.
+                a.follow_no_way = None;
                 if first {
                     let away = (from.space == target.space).then(|| goal::dist(from.pos, target.pos));
                     self.log(game, actor, AiEvent::Approach { package, target: talk.target, away, length, doors, running });
@@ -3172,6 +3221,7 @@ impl Ai {
     /// conversation that cannot start now because the game is held (another
     /// conversation, a menu) starts when it can.
     fn talk_start(&mut self, game: &mut Game, actor: FormId, package: FormId, talk: &Talk, away: f32) {
+        self.agents.get_mut(&actor).expect("listed").follow_no_way = None;
         // A force greet needs a clear line to the target: not through a wall or a closed
         // door (`Game::greet_sight`). So does a Say To line to the player: Officer
         // Kendall's "There he is!" (TTW, CG04Security02Ambush, activate distance 1500)
@@ -3392,6 +3442,7 @@ impl Ai {
         self.interrupt_sandbox(game, actor);
         self.set_using(game, actor, None);
         self.release(actor);
+        self.sync_combat_reach_retry(game, actor);
     }
 
     /// What `actor` had kept for it, furniture and idle markers, is free again.
@@ -4203,6 +4254,7 @@ impl Ai {
         match (script, order) {
             (None, None) => {}
             (None, Some(_)) => {
+                let in_combat = game.awareness.state(actor).in_combat();
                 let a = self.agents.get_mut(&actor).expect("listed");
                 a.weapon_order = None;
                 a.walker.follower = None;
@@ -4210,6 +4262,10 @@ impl Ai {
                 // A melee use's closing in ends with it.
                 if matches!(a.search, Some(Search::Closing { .. } | Search::Holding { .. })) {
                     a.search = None;
+                }
+                if !in_combat {
+                    a.no_way_to = None;
+                    a.reach_fails = None;
                 }
                 self.log(game, actor, AiEvent::WeaponUseOver);
                 if let Some(p) = self.agents[&actor].package {
@@ -4226,8 +4282,13 @@ impl Ai {
                 let params = self.path_params(game, actor);
                 let speed = self.pace(game, actor, false);
                 let arrive = self.cfg.arrive;
+                let in_combat = game.awareness.state(actor).in_combat();
                 let a = self.agents.get_mut(&actor).expect("listed");
                 (a.weapon_order, a.search, a.sandbox, a.talk, a.face_to, a.following) = (Some(seq), None, None, None, None, None);
+                if !in_combat {
+                    a.no_way_to = None;
+                    a.reach_fails = None;
+                }
                 let feet = Place { space: a.walker.space, pos: a.walker.feet };
                 let to = stand.and_then(|s| goal::place_of_ref(game, s)).filter(|t| t.space != feet.space || hdist(t.pos, feet.pos) > arrive);
                 (a.walker.speed, a.walk_pace) = (speed, None);
@@ -5077,5 +5138,269 @@ mod tests {
             assert!(v >= last && v - last <= 0.34, "{gap}: {last} to {v}");
             last = v;
         }
+    }
+
+    #[test]
+    fn alert_step_clears_combat_reach_retry_only_on_normal_and_preserves_follow_retry() {
+        const ACTOR: FormId = FormId(0x100);
+        const ENEMY: FormId = FormId(0x200);
+        const LEADER: FormId = FormId(0x300);
+        const FOLLOW_PKG: FormId = FormId(0x400);
+        with_forms(fnv_sim::FormStore::default(), |game| {
+            let nav = NavGraph::default();
+            let mut ai = Ai::new(AiConfig::default());
+            let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
+            ai.agents.insert(ACTOR, Agent {
+                first_low: false,
+                walker,
+                activity: Activity::None,
+                package: Some(FOLLOW_PKG),
+                goal: None,
+                route_at: 0,
+                route_back: false,
+                trip_started: 0.0,
+                trip_from: 0.0,
+                waiting_at: None,
+                using: None,
+                held_seat: None,
+                sandbox: None,
+                wait_until: None,
+                talk: None,
+                pushed_at: None,
+                chat: None,
+                search: Some(crate::alert::Search::Holding { target: ENEMY }),
+                no_way_to: Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)),
+                follow_no_way: Some(FollowNoWay { package: FOLLOW_PKG, target: LEADER, until: 20.0, wait: 8.0, since: 2.0 }),
+                reach_fails: Some((ENEMY, 1)),
+                was_in_combat: true,
+                face_to: None,
+                following: None,
+                rooted: false,
+                fixed: false,
+                asked_door: None,
+                weapon_order: None,
+                errand: None,
+                backing: None,
+                walk_up: None,
+                walk_pace: None,
+                restarts: 0,
+                calm_at: None,
+                held: false,
+                seat: None,
+                linger: None,
+            });
+
+            // Active search/combat state (State::Lost) preserves combat retry timer and failure count.
+            game.awareness.actors.entry(ACTOR).or_default().state = fnv_game::awareness::State::Lost;
+            assert!(ai.alert_step(game, &nav, ACTOR, 0.1));
+            assert_eq!(ai.agents[&ACTOR].no_way_to, Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)));
+            assert_eq!(ai.agents[&ACTOR].reach_fails, Some((ENEMY, 1)));
+
+            // Returning to State::Normal clears combat retry fields even if `search` is already None,
+            // while leaving non-combat `follow_no_way` untouched.
+            ai.agents.get_mut(&ACTOR).unwrap().search = None;
+            game.awareness.actors.get_mut(&ACTOR).unwrap().state = fnv_game::awareness::State::Normal;
+            assert!(!ai.alert_step(game, &nav, ACTOR, 0.1));
+            let a = &ai.agents[&ACTOR];
+            assert_eq!(a.no_way_to, None);
+            assert_eq!(a.reach_fails, None);
+            assert_eq!(a.follow_no_way, Some(FollowNoWay { package: FOLLOW_PKG, target: LEADER, until: 20.0, wait: 8.0, since: 2.0 }));
+        });
+    }
+
+    #[test]
+    fn alert_step_does_not_clear_retry_state_when_already_normal_without_combat_transition() {
+        const ACTOR: FormId = FormId(0x100);
+        const ENEMY: FormId = FormId(0x200);
+        with_forms(fnv_sim::FormStore::default(), |game| {
+            let nav = NavGraph::default();
+            let mut ai = Ai::new(AiConfig::default());
+            let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
+            ai.agents.insert(ACTOR, Agent {
+                first_low: false,
+                walker,
+                activity: Activity::None,
+                package: None,
+                goal: None,
+                route_at: 0,
+                route_back: false,
+                trip_started: 0.0,
+                trip_from: 0.0,
+                waiting_at: None,
+                using: None,
+                held_seat: None,
+                sandbox: None,
+                wait_until: None,
+                talk: None,
+                pushed_at: None,
+                chat: None,
+                search: None,
+                no_way_to: Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS)),
+                follow_no_way: None,
+                reach_fails: Some((ENEMY, 1)),
+                was_in_combat: false,
+                face_to: None,
+                following: None,
+                rooted: false,
+                fixed: false,
+                asked_door: None,
+                weapon_order: None,
+                errand: None,
+                backing: None,
+                walk_up: None,
+                walk_pace: None,
+                restarts: 0,
+                calm_at: None,
+                held: false,
+                seat: None,
+                linger: None,
+            });
+            game.awareness.actors.entry(ACTOR).or_default().state = fnv_game::awareness::State::Normal;
+            assert!(!ai.alert_step(game, &nav, ACTOR, 0.1));
+            let a = &ai.agents[&ACTOR];
+            assert_eq!(a.no_way_to, Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS)));
+            assert_eq!(a.reach_fails, Some((ENEMY, 1)));
+            assert!(!a.was_in_combat);
+        });
+    }
+
+    #[test]
+    fn step_actor_clears_combat_reach_retry_on_normal_even_under_early_returns() {
+        const ACTOR: FormId = FormId(0x100);
+        const ENEMY: FormId = FormId(0x200);
+        const LEADER: FormId = FormId(0x300);
+        const FOLLOW_PKG: FormId = FormId(0x400);
+        let follow = FollowNoWay { package: FOLLOW_PKG, target: LEADER, until: 20.0, wait: 8.0, since: 2.0 };
+        let seed = |ai: &mut Ai, game: &mut Game, rooted: bool| {
+            let walker = Walker::new(Space::Interior(0x1), [0.0; 3], 0.0, 100.0);
+            ai.agents.insert(ACTOR, Agent {
+                first_low: false,
+                walker,
+                activity: Activity::None,
+                package: Some(FOLLOW_PKG),
+                goal: None,
+                route_at: 0,
+                route_back: false,
+                trip_started: 0.0,
+                trip_from: 0.0,
+                waiting_at: None,
+                using: None,
+                held_seat: None,
+                sandbox: None,
+                wait_until: None,
+                talk: None,
+                pushed_at: None,
+                chat: None,
+                search: None,
+                no_way_to: Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)),
+                follow_no_way: Some(follow),
+                reach_fails: Some((ENEMY, 1)),
+                was_in_combat: true,
+                face_to: None,
+                following: None,
+                rooted,
+                fixed: false,
+                asked_door: None,
+                weapon_order: None,
+                errand: None,
+                backing: None,
+                walk_up: None,
+                walk_pace: None,
+                restarts: 0,
+                calm_at: None,
+                held: false,
+                seat: None,
+                linger: None,
+            });
+            game.awareness.actors.entry(ACTOR).or_default().state = fnv_game::awareness::State::Combat;
+        };
+
+        // 1) Rooted, AI-off, code-mod directive, and quiet + active weapon use preserve
+        // combat retry while in Combat, and clear it once on transition to Normal without
+        // wiping unrelated `follow_no_way`.
+        for mode in 0..4u8 {
+            with_forms(fnv_sim::FormStore::default(), |game| {
+                let nav = NavGraph::default();
+                let mut ai = Ai::new(AiConfig::default());
+                seed(&mut ai, game, mode == 0);
+                if mode == 1 {
+                    game.toggles.actors_ai_off = true;
+                } else if mode == 2 {
+                    ai.set_codemod_directive(
+                        ACTOR,
+                        CodemodDirective {
+                            handle_token: 1,
+                            kind: CodemodDirectiveKind::MoveTo {
+                                pos: [100.0, 0.0, 0.0],
+                                speed: CodemodMoveSpeed::Walk,
+                            },
+                        },
+                    );
+                } else if mode == 3 {
+                    game.give_weapon_use(
+                        ACTOR,
+                        fnv_game::use_weapon::WeaponUse::of_script(None, None, ENEMY, 1, false, false, true, true, None),
+                    );
+                }
+                let step_mode = if mode == 3 { StepMode::Wait } else { StepMode::Live };
+                let mut open = Passed;
+                // Still in Combat: early return preserves combat backoff and failure count.
+                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, step_mode);
+                assert_eq!(ai.agents[&ACTOR].no_way_to, Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)), "mode {mode}");
+                assert_eq!(ai.agents[&ACTOR].reach_fails, Some((ENEMY, 1)), "mode {mode}");
+                assert_eq!(ai.agents[&ACTOR].follow_no_way, Some(follow), "mode {mode}");
+
+                // Transition to Normal under the same early return: clears combat retry once.
+                game.awareness.actors.get_mut(&ACTOR).unwrap().state = fnv_game::awareness::State::Normal;
+                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, step_mode);
+                assert_eq!(ai.agents[&ACTOR].no_way_to, None, "mode {mode}");
+                assert_eq!(ai.agents[&ACTOR].reach_fails, None, "mode {mode}");
+                assert!(!ai.agents[&ACTOR].was_in_combat, "mode {mode}");
+                assert_eq!(ai.agents[&ACTOR].follow_no_way, Some(follow), "mode {mode}");
+
+                // Staying in Normal afterwards preserves scripted melee `no_way_to` across
+                // subsequent updates (no repeated unconditional wipe).
+                ai.agents.get_mut(&ACTOR).unwrap().no_way_to = Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS));
+                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, step_mode);
+                assert_eq!(ai.agents[&ACTOR].no_way_to, Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS)), "mode {mode}");
+            });
+        }
+
+        // 2) `root` and `set_high(..., false)` while in Combat preserve combat retry state
+        // while clearing non-combat `follow_no_way`.
+        with_forms(fnv_sim::FormStore::default(), |game| {
+            let mut ai = Ai::new(AiConfig::default());
+            seed(&mut ai, game, false);
+            ai.root(game, ACTOR);
+            let a = &ai.agents[&ACTOR];
+            assert_eq!(a.no_way_to, Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)));
+            assert_eq!(a.reach_fails, Some((ENEMY, 1)));
+            assert_eq!(a.follow_no_way, None);
+
+            seed(&mut ai, game, false);
+            assert!(ai.set_high(game, ACTOR, false));
+            let a = &ai.agents[&ACTOR];
+            assert_eq!(a.no_way_to, Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)));
+            assert_eq!(a.reach_fails, Some((ENEMY, 1)));
+            assert_eq!(a.follow_no_way, None);
+
+            // While in Normal, `root` and `set_high(..., false)` clear both combat and follow retries.
+            seed(&mut ai, game, false);
+            game.awareness.actors.get_mut(&ACTOR).unwrap().state = fnv_game::awareness::State::Normal;
+            ai.root(game, ACTOR);
+            let a = &ai.agents[&ACTOR];
+            assert_eq!(a.no_way_to, None);
+            assert_eq!(a.reach_fails, None);
+            assert_eq!(a.follow_no_way, None);
+
+            seed(&mut ai, game, false);
+            ai.set_high(game, ACTOR, true);
+            game.awareness.actors.get_mut(&ACTOR).unwrap().state = fnv_game::awareness::State::Normal;
+            assert!(ai.set_high(game, ACTOR, false));
+            let a = &ai.agents[&ACTOR];
+            assert_eq!(a.no_way_to, None);
+            assert_eq!(a.reach_fails, None);
+            assert_eq!(a.follow_no_way, None);
+        });
     }
 }

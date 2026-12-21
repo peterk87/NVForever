@@ -493,9 +493,28 @@ impl Ai {
         at.space == post.space && flat(post.pos, at.pos) > game.guard_combat_radius(def)
     }
 
+    /// Track awareness transitions into and out of combat (`was_in_combat`) and clear
+    /// `no_way_to` / `reach_fails` once on entering `State::Normal` from a combat state
+    /// (`Alert`, `Combat`, `Lost`). Running this before early returns ensures overriding
+    /// states (rooted, AI disabled, code-mod directive, restrained, quiet update, walk-up,
+    /// continuing scripted weapon order) never skip combat-to-`Normal` cleanup, while
+    /// preserving a continuing scripted melee order's own `no_way_to` backoff across
+    /// subsequent `State::Normal` updates [design].
+    pub(crate) fn sync_combat_reach_retry(&mut self, game: &Game, actor: FormId) {
+        let in_combat = game.awareness.state(actor).in_combat();
+        if let Some(a) = self.agents.get_mut(&actor) {
+            if !in_combat && a.was_in_combat {
+                a.no_way_to = None;
+                a.reach_fails = None;
+            }
+            a.was_in_combat = in_combat;
+        }
+    }
+
     /// One update of an actor in a combat state (module notes). Returns whether the state
     /// holds the actor: its package's own doings wait meanwhile.
     pub(crate) fn alert_step(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32) -> bool {
+        self.sync_combat_reach_retry(game, actor);
         let state = game.awareness.state(actor);
         let held = state.in_combat() && self.package_holds(game, actor);
         let a = self.agents.get_mut(&actor).expect("listed");
@@ -825,7 +844,11 @@ impl Ai {
         }
         let params = self.path_params(game, actor);
         let speed = self.alert_speeds(actor).run * game.awareness.pace_of(actor);
+        let in_combat = game.awareness.state(actor).in_combat();
         let a = self.agents.get_mut(&actor).expect("listed");
+        if in_combat {
+            a.was_in_combat = true;
+        }
         (a.walker.speed, a.walk_pace) = (speed, None);
         let point = nav.nearest(space, door, 512.0).map(|(_, p)| p);
         let path = point.and_then(|p| a.walker.go_to(nav, Place { space, pos: p }, &params).ok());
@@ -928,7 +951,11 @@ impl Ai {
         // (smoke `ncr-fiends`) kept theirs about 190 units above the rock they stood on,
         // and a fiend counted them out of its reach on open ground (#7316).
         let target_walks = self.agents.contains_key(&target);
+        let in_combat = game.awareness.state(actor).in_combat();
         let a = self.agents.get_mut(&actor).expect("listed");
+        if in_combat {
+            a.was_in_combat = true;
+        }
         let space = a.walker.space;
         // A target on the move: where it will be shortly (`lead`).
         let drift = match a.search {

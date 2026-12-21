@@ -2446,7 +2446,21 @@ fighter or a creature had no answer at all.
   reach: `fnv_game::combat_group::Tactics::out_of_reach`, log `cannot reach …: no way to
   it` / `its way ends beyond its reach, twice; it closes in no more (aimed at …, its way
   ends at …)`. A way that reaches resets the count, so a target running about on the same
-  ground never counts. A way that ends short of where it aimed (the target's place, led
+  ground never counts. Returning from a combat/alert state (`Alert`, `Combat`, `Lost`) to
+  `State::Normal` clears the combat reach-retry timer (`no_way_to`) and consecutive failure
+  count (`reach_fails`) once on the transition (tracked via `was_in_combat` before early
+  returns such as rooted, AI-off, code-mod directive, restrained, quiet update, walk-up, or
+  continuing scripted weapon order) so a later fight starts fresh, while active combat/lost
+  states (including mid-combat `root`, scripted weapon orders, and loaded-area departures)
+  and a continuing scripted melee order staying in `State::Normal` preserve their own
+  backoff; physical relocation (`Ai::relocate`) still clears retry state unconditionally
+  because the actor moved to a new cell/position. Non-combat moving-package retries
+  (`follow_no_way`, keyed by `(package, target)`) stay separate from combat retries so
+  temporary combat interruptions preserve an active package retry, while package/target
+  changes, successful walks, regaining follow proximity (within horizontal and vertical
+  bounds while stationary or travelling), rooting, relocation, and loaded-area departures
+  invalidate it `[design]`. A way that ends short of where it
+  aimed (the target's place, led
   ahead of a running target) is tried once more to where the target stands now, unled
   (`reaches_unled`, searched without walking it): a lead past a wall or off the navmesh is
   no reason to count a target on open ground out of reach (a gecko chasing a running
@@ -2500,7 +2514,12 @@ fighter or a creature had no answer at all.
 - **Checks**: unit tests in `crates/fnv-ai/tests/carry.rs` (a target off the navmesh and one
   on a roof over it: out of reach only on the second try, no more closing in, a hiding post
   walked to, a new one taken, attacked once it comes down; a target running about on the
-  ground is never out of reach), `combat_tactics` (hiding places behind a rock on a
+  ground is never out of reach; returning to `State::Normal` clears combat `no_way_to` and
+  `reach_fails` once on the transition even under overriding activities/early returns while
+  mid-combat `root`, scripted weapon orders, loaded-area departures, and active combat/lost
+  searches preserve backoff, `relocate` clears backoff on physical move, and non-combat
+  `follow_no_way` retries survive temporary combat interruption of the same package while
+  invalidating on package/target switch, unload, and root), `combat_tactics` (hiding places behind a rock on a
   synthetic navmesh, a move away where there is none) and `npc_combat` (when a hiding place
   is given up; `hides_out_of_reach`: a gunman in range with a line of fire does not hide).
   Smoke `combat-out-of-reach-roof-melee` (the player on the roof of Goodsprings' general
