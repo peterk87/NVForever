@@ -721,7 +721,47 @@ impl Default for Idles {
 pub struct NpcSequence {
     actor: u32,
     path: String,
+    /// The path's key ([`sequence_key`]), worked out once when it started (#9316).
+    key: String,
     serial: u32,
+}
+
+/// A sequence path as `AnimPaths::sequences` keys it: back slashes, lower case. Two paths
+/// name the same sequence when their keys are equal.
+fn sequence_key(path: &str) -> String {
+    #[cfg(test)]
+    SEQUENCE_KEYS.with(|n| n.set(n.get() + 1));
+    path.replace('/', "\\").to_ascii_lowercase()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many paths [`sequence_key`] has keyed on this thread (the tests of #9316).
+    static SEQUENCE_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A sequence a script played on an NPC, by [`wanted_sequences`].
+#[derive(Debug, Clone, PartialEq)]
+struct WantedSequence {
+    actor: u32,
+    path: String,
+    key: String,
+}
+
+/// The sequences scripts played on NPCs (not `me`) that run as idles: every played path
+/// but ActivateAnim's requests (`auto_finish` false), which are layered sequences. Each
+/// path is keyed once (#9316).
+fn wanted_sequences(played: &HashMap<FormId, Vec<String>>, sequences: &HashMap<(FormId, bool, String), fnv_game::nvse_anim::ScriptSequence>, me: FormId) -> Vec<WantedSequence> {
+    played
+        .iter()
+        .filter(|(a, _)| **a != me)
+        .flat_map(|(a, ps)| ps.iter().map(move |p| (*a, p)))
+        .filter_map(|(a, p)| {
+            let k = (a, false, sequence_key(p));
+            let layered = sequences.get(&k).is_some_and(|s| !s.auto_finish);
+            (!layered).then(|| WantedSequence { actor: a.0, path: p.clone(), key: k.2 })
+        })
+        .collect()
 }
 
 /// What [`play_npc_sequences`] reads and writes of a drawn NPC.
@@ -762,17 +802,9 @@ pub fn play_npc_sequences(
     let Some(game) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game) else { return };
     let dt = if game.menu.is_some() && !game.world_runs_in_menu { 0.0 } else { time.delta_secs().min(0.1) };
     let me = FormId::PLAYER_REF;
-    let same = |a: &str, b: &str| a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\"));
-    let wanted: Vec<(u32, String)> = game
-        .anim_paths
-        .played
-        .iter()
-        .filter(|(a, _)| **a != me)
-        .flat_map(|(a, ps)| ps.iter().map(move |p| (a.0, p.clone())))
-        // ActivateAnim's requests (they stay until taken back, `auto_finish` false) are
-        // layered sequences driven on `BlendPlayer::script_layers` below, not idles.
-        .filter(|(a, p)| !game.anim_paths.sequences.get(&(FormId(*a), false, p.replace('/', "\\").to_ascii_lowercase())).is_some_and(|s| !s.auto_finish))
-        .collect();
+    // ActivateAnim's requests (they stay until taken back, `auto_finish` false) are
+    // layered sequences driven on `BlendPlayer::script_layers` below, not idles.
+    let wanted = wanted_sequences(&game.anim_paths.played, &game.anim_paths.sequences, me);
     let mut layered: Vec<(FormId, fnv_game::nvse_anim::ScriptSequence)> = game
         .anim_paths
         .sequences
@@ -786,8 +818,9 @@ pub fn play_npc_sequences(
     }
     let drawn: HashMap<u32, Entity> = actors.iter().map(|(e, v, ..)| (v.0, e)).collect();
     // Taken back: its idle stops; out of view: forgotten, so it starts again when drawn.
+    let wanted_keys: HashSet<(u32, &str)> = wanted.iter().map(|w| (w.actor, w.key.as_str())).collect();
     started.retain(|s| {
-        let kept = wanted.iter().any(|(a, p)| *a == s.actor && same(p, &s.path));
+        let kept = wanted_keys.contains(&(s.actor, s.key.as_str()));
         let Some(&e) = drawn.get(&s.actor) else { return false };
         if kept {
             return true;
@@ -801,8 +834,15 @@ pub fn play_npc_sequences(
         false
     });
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
-    for (actor, p) in &wanted {
-        if started.iter().any(|s| s.actor == *actor && same(&s.path, p)) {
+    // The wanted sequences already started, by key: one look-up each, not a walk of
+    // `started` with two new strings a comparison (#9316).
+    let mut running: HashSet<(u32, &str)> = {
+        let had: HashSet<(u32, &str)> = started.iter().map(|s| (s.actor, s.key.as_str())).collect();
+        wanted.iter().map(|w| (w.actor, w.key.as_str())).filter(|k| had.contains(k)).collect()
+    };
+    for w in &wanted {
+        let (actor, p) = (&w.actor, &w.path);
+        if !running.insert((w.actor, w.key.as_str())) {
             continue;
         }
         let Some(&e) = drawn.get(actor) else { continue };
@@ -814,7 +854,7 @@ pub fn play_npc_sequences(
         let bound = ctx.clip(&path).map(|clip| (bind_clip(&rig.skel, clip.clone()), clip));
         let Some((bound, clip)) = bound.filter(|(b, _)| !b.tracks.is_empty()) else {
             warn!("anim sequence: {actor:08X}'s {p} does not load or drives no node of its skeleton");
-            started.push(NpcSequence { actor: *actor, path: p.clone(), serial: 0 });
+            started.push(NpcSequence { actor: *actor, path: p.clone(), key: w.key.clone(), serial: 0 });
             continue;
         };
         game.set_sequence_info(p, sequence_info(&clip));
@@ -836,7 +876,7 @@ pub fn play_npc_sequences(
             }
         };
         info!("anim sequence: {actor:08X} plays {p} ({})", if once { "once" } else { "looping" });
-        started.push(NpcSequence { actor: *actor, path: p.clone(), serial });
+        started.push(NpcSequence { actor: *actor, path: p.clone(), key: w.key.clone(), serial });
     }
     // Clear previous frame's layered NPC script sequences before rebuilding active ones.
     for (_, _, _, _, player) in &mut actors {
@@ -855,11 +895,11 @@ pub fn play_npc_sequences(
         }
         let Some(clip) = ctx.clip(&path) else {
             warn!("anim sequence: {:08X}'s {:?} could not load; not rendered", actor.0, request.path);
-            let norm = request.path.replace('/', "\\").to_ascii_lowercase();
-            game.anim_paths.sequences.remove(&(actor, false, norm));
+            let norm = sequence_key(&request.path);
             if let Some(paths) = game.anim_paths.played.get_mut(&actor) {
-                paths.retain(|p| !same(p, &request.path));
+                paths.retain(|p| sequence_key(p) != norm);
             }
+            game.anim_paths.sequences.remove(&(actor, false, norm));
             continue;
         };
         game.set_sequence_info(&request.path, sequence_info(&clip));
@@ -2369,6 +2409,55 @@ mod tests {
         for source in [IdleSource::Script, IdleSource::Picked] {
             assert!(!stops_when_fallen(source), "{source:?}");
         }
+    }
+
+    #[test]
+    fn script_sequences_start_and_stop_as_the_path_comparisons_did() {
+        use fnv_game::nvse_anim::ScriptSequence;
+        let seq = |path: &str, auto_finish| ScriptSequence { path: path.into(), first: false, serial: 1, priority: 0, weight: 1.0, ease_in: None, ease_out: 0.2, stopped: None, auto_finish, clock_offset: 0.0 };
+        let mut played: HashMap<FormId, Vec<String>> = HashMap::new();
+        let mut sequences = HashMap::new();
+        let n = 40u32;
+        for a in 1..=n {
+            let actor = FormId(0x1000 + a);
+            let paths: Vec<String> = (0..3).map(|i| if (a + i) % 2 == 0 { format!("Characters/_Male/Seq{a}_{i}.KF") } else { format!("characters\\_male\\seq{a}_{i}.kf") }).collect();
+            // Every fifth actor's second path is an ActivateAnim request (layered).
+            if a % 5 == 0 {
+                sequences.insert((actor, false, paths[1].replace('/', "\\").to_ascii_lowercase()), seq(&paths[1], false));
+            }
+            played.insert(actor, paths);
+        }
+        played.insert(FormId::PLAYER_REF, vec!["characters\\_male\\mine.kf".into()]);
+        // Started last frame, in another case and slash: some still wanted, some taken back.
+        let started: Vec<NpcSequence> = (1..=n)
+            .flat_map(|a| [(a, format!("CHARACTERS\\_MALE\\SEQ{a}_0.kf")), (a, format!("characters/_male/gone{a}.kf"))])
+            .map(|(a, path)| NpcSequence { actor: 0x1000 + a, key: sequence_key(&path), path, serial: 1 })
+            .collect();
+
+        // As play_npc_sequences compared them before #9316: two new strings a comparison.
+        let same = |a: &str, b: &str| a.replace('/', "\\").eq_ignore_ascii_case(&b.replace('/', "\\"));
+        let me = FormId::PLAYER_REF;
+        let old_wanted: Vec<(u32, String)> = played
+            .iter()
+            .filter(|(a, _)| **a != me)
+            .flat_map(|(a, ps)| ps.iter().map(move |p| (a.0, p.clone())))
+            .filter(|(a, p)| !sequences.get(&(FormId(*a), false, p.replace('/', "\\").to_ascii_lowercase())).is_some_and(|s| !s.auto_finish))
+            .collect();
+        let old_kept: Vec<bool> = started.iter().map(|s| old_wanted.iter().any(|(a, p)| *a == s.actor && same(p, &s.path))).collect();
+        let old_new: Vec<(u32, String)> = old_wanted.iter().filter(|(a, p)| !started.iter().any(|s| s.actor == *a && same(&s.path, p))).cloned().collect();
+
+        let before = SEQUENCE_KEYS.with(|k| k.get());
+        let wanted = wanted_sequences(&played, &sequences, me);
+        // Each played path keyed once: linear in the paths.
+        assert_eq!(SEQUENCE_KEYS.with(|k| k.get()) - before, played.values().map(Vec::len).sum::<usize>() - 1);
+        assert_eq!(wanted.iter().map(|w| (w.actor, w.path.clone())).collect::<Vec<_>>(), old_wanted);
+        let keys: HashSet<(u32, &str)> = wanted.iter().map(|w| (w.actor, w.key.as_str())).collect();
+        assert_eq!(started.iter().map(|s| keys.contains(&(s.actor, s.key.as_str()))).collect::<Vec<_>>(), old_kept);
+        let had: HashSet<(u32, &str)> = started.iter().map(|s| (s.actor, s.key.as_str())).collect();
+        let new: Vec<(u32, String)> = wanted.iter().filter(|w| !had.contains(&(w.actor, w.key.as_str()))).map(|w| (w.actor, w.path.clone())).collect();
+        assert_eq!(new, old_new);
+        assert_eq!(old_kept.iter().filter(|k| **k).count(), n as usize);
+        assert_eq!(new.len(), old_wanted.len() - n as usize);
     }
 
     #[test]

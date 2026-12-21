@@ -35,6 +35,10 @@ pub struct TraitState {
     /// `SetWeatherImageSpaceMod`, or `SetWeatherTransitionTimeOverride` changes a live
     /// weather visual override.
     pub weather_visual_revision: u64,
+    /// Monotonic revision bumped whenever a sound's source file (`sources`) or one of its
+    /// numeric traits (`SOUND` values) is set: the sound sync rebuilds only when it moved
+    /// (#9315).
+    pub sound_revision: u64,
 }
 
 impl Default for TraitState {
@@ -47,6 +51,7 @@ impl Default for TraitState {
             image_space_revision: 0,
             weather_fog_revision: 0,
             weather_visual_revision: 0,
+            sound_revision: 0,
         }
     }
 }
@@ -112,10 +117,12 @@ impl Game<'_> {
     pub(crate) fn snapshot_sound_traits(&mut self, source: FormId, clone: FormId) {
         if let Some(path) = self.traits.sources.get(&source).cloned() {
             self.traits.sources.insert(clone, path);
+            self.traits.sound_revision += 1;
         }
         for slot in 0..=12 {
             if let Some(&v) = self.traits.values.get(&(source, SOUND, slot)) {
                 self.traits.values.insert((clone, SOUND, slot), v);
+                self.traits.sound_revision += 1;
             }
         }
     }
@@ -431,6 +438,7 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
                     _ => v.trunc(),
                 };
                 g.traits.values.insert((x, SOUND, t), kept);
+                g.traits.sound_revision += 1;
             }
             zero
         }
@@ -439,6 +447,7 @@ pub(crate) fn call(g: &mut Game, name: &str, args: &[XVal]) -> Option<Result<XVa
             if g.data.sig(g.unclone(x)) == Some(*b"SOUN") {
                 if let Some(XVal::Str(p)) = args.get(1) {
                     g.traits.sources.insert(x, p.clone());
+                    g.traits.sound_revision += 1;
                 }
             }
             zero

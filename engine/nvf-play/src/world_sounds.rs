@@ -1138,6 +1138,21 @@ struct ScriptSoundSync {
     seen_clones: HashMap<FormId, FormId>,
     originals: HashMap<FormId, fnv_combat::fx::Sound>,
     active_clones: HashSet<FormId>,
+    /// The game's trait instance, sound revision and clone revision when last looked at:
+    /// while they stand still nothing is walked (#9315).
+    seen_revision: Option<(u64, u64, u64)>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Walks of `Game::clones` by the script sound syncs on this thread (#9315's tests).
+    static CLONE_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count a walk of `Game::clones` (tests only).
+fn clone_walk() {
+    #[cfg(test)]
+    CLONE_WALKS.with(|n| n.set(n.get() + 1));
 }
 
 /// Apply the direct `SetSoundSourceFile` and `SetSoundTraitNumeric` (`0..=11`) overrides
@@ -1170,6 +1185,14 @@ fn apply_sound_overrides(game: &fnv_game::Game, id: FormId, sound: &mut fnv_comb
 /// from `game` into `sounds`. Returns `true` when any entry changed.
 fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_combat::fx::Sound>, state: &mut ScriptSoundSync) -> bool {
     let family = fnv_game::nvse_traits::SOUND_TRAIT_FAMILY;
+    // Nothing a sound reads moved since the last look: no walk at all (#9315). Every
+    // write of a sound's source or trait and every change of the clone list moves one of
+    // these, and a new game has a trait instance of its own.
+    let revision = (game.traits.instance_id, game.traits.sound_revision, game.clones_revision());
+    if state.seen_revision == Some(revision) {
+        return false;
+    }
+    state.seen_revision = Some(revision);
     let sources_same = game.traits.sources.len() == state.seen_sources.len()
         && game.traits.sources.iter().all(|(k, v)| state.seen_sources.get(k) == Some(v));
     let mut sound_trait_count = 0usize;
@@ -1187,6 +1210,7 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
 
     let mut sound_clone_count = 0usize;
     let mut clones_same = true;
+    clone_walk();
     for (&clone_id, &parent) in game.clones() {
         let origin = game.unclone(clone_id);
         let is_sound = !game.clones().contains_key(&origin)
@@ -1252,6 +1276,7 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
     // Materialize/update every TempCloneForm SOUN alias from its authored origin's base Sound,
     // clearing `edid` so EDID-based lookups never accidentally pick a clone over the original.
     let mut next_clones: HashMap<FormId, FormId> = HashMap::new();
+    clone_walk();
     for (&clone_id, &parent) in game.clones() {
         let origin = game.unclone(clone_id);
         if game.clones().contains_key(&origin) || state.active_clones.contains(&origin) {
@@ -1329,22 +1354,6 @@ pub struct WeaponSoundSync {
     items: WeaponItemSoundSync,
 }
 
-/// Order-independent digest of `game.clones()`, so adding, removing, or reassigning a
-/// `TempCloneForm` entry invalidates weapon-sound sync even when no sound slot changed yet.
-fn weapon_clones_stamp(game: &fnv_game::Game) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut n = 0u64;
-    let mut sum = 0u64;
-    for (&clone_id, &parent) in game.clones() {
-        let origin = game.unclone(clone_id);
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        (clone_id.0, parent.0, origin.0).hash(&mut h);
-        sum = sum.wrapping_add(h.finish());
-        n += 1;
-    }
-    sum ^ n.rotate_left(32)
-}
-
 /// Apply JIP `SetWeaponSound` slots `0..=11` onto `fx`, preserving untouched slots and
 /// non-sound fields (`shell_casing_model`, `impact_dataset`) [documented: GECK wiki
 /// SetWeaponSound; design: docs/spec-notes/weapon-sound-bridge.md].
@@ -1378,7 +1387,9 @@ fn sync_script_weapon_fx(
     weapons: &mut HashMap<FormId, fnv_combat::fx::WeaponFx>,
     state: &mut WeaponFxSync,
 ) -> bool {
-    let key = (game.weapon_sound_stamp(), weapon_clones_stamp(game));
+    // The clone list's revision, not a digest of it: adding, removing or reassigning a
+    // `TempCloneForm` entry moves it without a walk of every clone (#9315).
+    let key = (game.weapon_sound_stamp(), game.clones_revision());
     if state.stamp == Some(key) {
         return false;
     }
@@ -1423,6 +1434,7 @@ fn sync_script_weapon_fx(
 
     // Materialize every TempCloneForm WEAP alias from its authored origin's base WeaponFx
     // plus its own (or snapshotted) weapon-sound overrides.
+    clone_walk();
     for &clone_id in game.clones().keys() {
         let origin = game.unclone(clone_id);
         if game.clones().contains_key(&origin) || state.active_clones.contains(&origin) || state.inserted.contains(&origin) {
@@ -1449,7 +1461,9 @@ fn sync_script_weapon_items(
     items: &mut HashMap<FormId, (Option<FormId>, Option<FormId>)>,
     state: &mut WeaponItemSoundSync,
 ) -> bool {
-    let key = (game.weapon_sound_stamp(), weapon_clones_stamp(game));
+    // The clone list's revision, not a digest of it: adding, removing or reassigning a
+    // `TempCloneForm` entry moves it without a walk of every clone (#9315).
+    let key = (game.weapon_sound_stamp(), game.clones_revision());
     if state.stamp == Some(key) {
         return false;
     }
@@ -1491,6 +1505,7 @@ fn sync_script_weapon_items(
 
     // Materialize TempCloneForm WEAP entries into items (checking WEAP signature so non-weapon
     // clones stay untouched).
+    clone_walk();
     for &clone_id in game.clones().keys() {
         let origin = game.unclone(clone_id);
         if game.clones().contains_key(&origin)
@@ -2560,4 +2575,133 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// A map's entries in order, by their Debug form (the sound types have no `PartialEq`).
+    fn sorted<V: std::fmt::Debug>(m: &HashMap<FormId, V>) -> Vec<String> {
+        let mut v: Vec<String> = m.iter().map(|(k, v)| format!("{k:?} {v:?}")).collect();
+        v.sort();
+        v
+    }
+
+    fn clone_walks() -> usize {
+        CLONE_WALKS.with(|n| n.get())
+    }
+
+    #[test]
+    fn the_script_sound_syncs_match_a_full_rebuild_and_walk_no_clone_while_nothing_changes() {
+        use fnv_combat::fx::{Sound, WeaponFx};
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+
+        // Sounds (#9315): after every kind of change the kept sync equals one from nothing.
+        let (data, forms, refs) = test_sound_game();
+        let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let orig = FormId(0x0000_0D60);
+        let non_sound = FormId(0x0000_0D61);
+        let base: HashMap<FormId, Sound> = HashMap::from([(orig, Sound { edid: Some("OwnedMenuFocus".into()), file: Some("fx\\ui\\owned_focus.wav".into()), min_distance: 100.0, ..Sound::default() })]);
+        let mut sounds = base.clone();
+        let mut sync = ScriptSoundSync::default();
+        let call = |g: &mut fnv_game::Game, f: &str, args: &[XVal]| fnv_game::nvse::call(g, &Default::default(), f, None, args).unwrap().unwrap();
+        let mut last_clone = orig;
+        for step in 0..6 {
+            match step {
+                0 => {}
+                1 => {
+                    let XVal::Ref(c) = call(&mut game, "tempcloneform", &[XVal::Ref(orig.0), XVal::Num(1.0)]) else { panic!() };
+                    last_clone = FormId(c);
+                }
+                2 => {
+                    call(&mut game, "tempcloneform", &[XVal::Ref(non_sound.0), XVal::Num(1.0)]);
+                }
+                3 => {
+                    call(&mut game, "setsoundsourcefile", &[XVal::Ref(orig.0), XVal::Str("fx\\owned\\silence.wav".into())]);
+                }
+                4 => {
+                    call(&mut game, "setsoundtraitnumeric", &[XVal::Ref(last_clone.0), XVal::Num(1.0), XVal::Num(3200.0)]);
+                }
+                _ => {
+                    let XVal::Ref(c) = call(&mut game, "tempcloneform", &[XVal::Ref(last_clone.0), XVal::Num(1.0)]) else { panic!() };
+                    last_clone = FormId(c);
+                }
+            }
+            sync_script_sounds(&game, &mut sounds, &mut sync);
+            let mut rebuilt = base.clone();
+            sync_script_sounds(&game, &mut rebuilt, &mut ScriptSoundSync::default());
+            assert_eq!(sorted(&sounds), sorted(&rebuilt), "sounds after step {step}");
+            // Nothing changed: no clone is walked.
+            let walks = clone_walks();
+            assert!(!sync_script_sounds(&game, &mut sounds, &mut sync));
+            assert_eq!(clone_walks(), walks, "a walk with nothing changed after step {step}");
+        }
+
+        // Weapons: the same for both weapon tables.
+        let (data, forms, refs, _) = test_weapon_sound_game();
+        let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let weap = FormId(0x0000_0E50);
+        let non_weap = FormId(0x0000_0E51);
+        let base_fx: HashMap<FormId, WeaponFx> = HashMap::from([(weap, WeaponFx { shoot_3d: Some(FormId(0x0E00)), idle: Some(FormId(0x0E06)), ..WeaponFx::default() })]);
+        let base_items: HashMap<FormId, (Option<FormId>, Option<FormId>)> = HashMap::from([(weap, (Some(FormId(0x0E0C)), Some(FormId(0x0E0D))))]);
+        let (mut fx, mut items) = (base_fx.clone(), base_items.clone());
+        let mut sync = WeaponSoundSync::default();
+        for step in 0..4 {
+            match step {
+                0 => {}
+                1 => {
+                    call(&mut game, "tempcloneform", &[XVal::Ref(weap.0), XVal::Num(1.0)]);
+                }
+                2 => {
+                    call(&mut game, "tempcloneform", &[XVal::Ref(non_weap.0), XVal::Num(1.0)]);
+                }
+                _ => {
+                    game.run_query("Begin Function {}\nSetWeaponSound OwnedWeap 0 NewS0\nSetPickupSound OwnedWeap NewUp\nEnd", RunCtx::default()).unwrap();
+                    call(&mut game, "tempcloneform", &[XVal::Ref(weap.0), XVal::Num(1.0)]);
+                }
+            }
+            sync_script_weapon_fx(&game, &mut fx, &mut sync.weapons);
+            sync_script_weapon_items(&game, &mut items, &mut sync.items);
+            let (mut fx2, mut items2) = (base_fx.clone(), base_items.clone());
+            let mut fresh = WeaponSoundSync::default();
+            sync_script_weapon_fx(&game, &mut fx2, &mut fresh.weapons);
+            sync_script_weapon_items(&game, &mut items2, &mut fresh.items);
+            assert_eq!(sorted(&fx), sorted(&fx2), "weapon fx after step {step}");
+            assert_eq!(sorted(&items), sorted(&items2), "weapon items after step {step}");
+            let walks = clone_walks();
+            assert!(!sync_script_weapon_fx(&game, &mut fx, &mut sync.weapons));
+            assert!(!sync_script_weapon_items(&game, &mut items, &mut sync.items));
+            assert_eq!(clone_walks(), walks, "a weapon walk with nothing changed after step {step}");
+        }
+    }
+
+    /// The three syncs on 5,000 clones, a frame with nothing changed: run with
+    /// `--ignored --nocapture` to see the time (#9315).
+    #[test]
+    #[ignore = "timing, by hand"]
+    fn script_sound_syncs_on_five_thousand_clones_time() {
+        use fnv_combat::fx::Sound;
+        use fnv_script::vm::XVal;
+        let (data, forms, refs) = test_sound_game();
+        let mut game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let orig = FormId(0x0000_0D60);
+        for _ in 0..5000 {
+            fnv_game::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap();
+        }
+        let mut sounds: HashMap<FormId, Sound> = HashMap::from([(orig, Sound { file: Some("fx\\a.wav".into()), ..Sound::default() })]);
+        let (mut fx, mut items) = (HashMap::new(), HashMap::new());
+        let (mut s, mut w) = (ScriptSoundSync::default(), WeaponSoundSync::default());
+        let frame = |sounds: &mut _, fx: &mut _, items: &mut _, s: &mut _, w: &mut WeaponSoundSync| {
+            sync_script_sounds(&game, sounds, s);
+            for _ in 0..2 {
+                sync_script_weapon_fx(&game, fx, &mut w.weapons);
+                sync_script_weapon_items(&game, items, &mut w.items);
+            }
+        };
+        frame(&mut sounds, &mut fx, &mut items, &mut s, &mut w);
+        let frames = 1000;
+        let t = std::time::Instant::now();
+        for _ in 0..frames {
+            frame(&mut sounds, &mut fx, &mut items, &mut s, &mut w);
+        }
+        println!("5,000 clones, nothing changed: {:.4} ms a frame", t.elapsed().as_secs_f64() * 1000.0 / f64::from(frames));
+    }
 }
+

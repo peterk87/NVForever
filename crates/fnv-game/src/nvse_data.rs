@@ -31,6 +31,13 @@ fn yes(b: bool) -> XVal {
     XVal::Num(f64::from(u8::from(b)))
 }
 
+
+/// A new revision number, never handed out before in this process ([`Game::clones_revision`]).
+pub(crate) fn next_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Game<'_> {
     /// The original a clone was made from, through clones of clones; the form itself
     /// otherwise.
@@ -42,6 +49,12 @@ impl Game<'_> {
     }
 
     /// Read-only view of active `TempCloneForm` alias -> parent mappings.
+    /// A number that changes whenever the clone list does and is never the same in two
+    /// games: a reader keyed on it walks `clones` only when it changed (#9315).
+    pub fn clones_revision(&self) -> u64 {
+        self.clones_revision
+    }
+
     pub fn clones(&self) -> &std::collections::HashMap<FormId, FormId> {
         &self.clones
     }
@@ -160,6 +173,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             g.snapshot_weapon_crit_damage(f, id);
             g.snapshot_model_path(f, id);
             g.clones.insert(id, f);
+            g.clones_revision = next_revision();
             // A clone of an item goes into containers (MCM's list of mods, `World`).
             g.world.add_clone_item(id, f);
             g.snapshot_armor_overrides(f, id);
