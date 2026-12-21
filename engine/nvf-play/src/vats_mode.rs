@@ -1923,7 +1923,17 @@ fn read_keys(
         info!("vats mode: drawing the weapon first");
     }
     if vats.holds_input() {
-        control.trigger = false;
+        // Held back, not let go: a Use still held when the mode ends fires (#9034). Only a
+        // trigger held before the mode took Use for itself: while it chooses targets (or
+        // draws the weapon first), a new Use is its mark key, and a mark press still held
+        // when the mode ends another way is no shot (peer review on #9076). During the
+        // playback any press is held back.
+        if vats.phase != Phase::Firing && input.just_pressed(Control::Use) {
+            control.trigger = false;
+            control.trigger_suspended = false;
+        } else {
+            control.suspend_trigger();
+        }
         control.reload = false;
         control.ammo_swap = false;
         if vats.classic_firing() {
@@ -6286,6 +6296,100 @@ mod tests {
         // Dead Eye in third person keeps the 20 m (1,400 units) hip-fire / sights cutoff.
         assert!(!run(VatsStyle::DeadEye, weapon(AttackStyle::Single, 55.0), 300.0, Pov::Third, false));
         assert!(run(VatsStyle::DeadEye, weapon(AttackStyle::Single, 55.0), 2000.0, Pov::Third, false));
+    }
+
+    /// #9034: a Use (the left mouse button, a controller's right trigger) held through the
+    /// mode's end fires without a new press, so an automatic weapon keeps firing; one let go
+    /// meanwhile does not, and a new press after it does.
+    #[test]
+    fn a_trigger_held_through_the_mode_s_end_fires_without_a_new_press() {
+        use crate::{bindings::{Bindings, Control, InputDevice}, pad::device::tests::{control_button, playing_app}};
+        use bevy::ecs::system::RunSystemOnce;
+        for device in [InputDevice::KeyboardMouse, InputDevice::Controller] {
+            for let_go in [false, true] {
+                let (mut app, pad) = playing_app(device);
+                app.world_mut().resource_mut::<Bindings>().automatic_input_switching = false;
+                app.insert_resource(VatsMode::for_test_classic(Phase::Firing, None))
+                    .init_resource::<ControlLocks>()
+                    .init_resource::<MoveIntent>()
+                    .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+                    .add_message::<PlaySound>()
+                    .add_message::<LoopSound>()
+                    .add_message::<ActorFire>()
+                    .add_systems(Update, read_keys.after(crate::control::read_controls));
+                app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+                // Pressed during the playback and held: the mode holds the trigger back.
+                control_button(&mut app, pad, device, Control::Use, true);
+                for _ in 0..4 {
+                    app.update();
+                    assert!(!app.world().resource::<PlayerControl>().trigger, "{device:?}: the mode holds the trigger");
+                }
+                if let_go {
+                    control_button(&mut app, pad, device, Control::Use, false);
+                    app.update();
+                }
+                app.world_mut().run_system_once(|mut v: ResMut<VatsMode>, mut s: Sounds| end(&mut v, "all shots fired", &mut s)).unwrap();
+                for frame in 0..3 {
+                    app.update();
+                    assert_eq!(app.world().resource::<PlayerControl>().trigger, !let_go, "{device:?} let_go={let_go} frame {frame}");
+                }
+                if let_go {
+                    control_button(&mut app, pad, device, Control::Use, true);
+                    app.update();
+                    assert!(app.world().resource::<PlayerControl>().trigger, "{device:?}: a new press fires");
+                } else {
+                    control_button(&mut app, pad, device, Control::Use, false);
+                    app.update();
+                    assert!(!app.world().resource::<PlayerControl>().trigger, "{device:?}: let go, it stops");
+                }
+            }
+        }
+    }
+
+    /// Peer review on #9076: a Use pressed to mark while the mode chooses targets, still held
+    /// when the mode ends another way (V), fires no shot; a trigger held from before the
+    /// mode, with no mark press, is still carried through and fires when it ends (#9034).
+    #[test]
+    fn a_mark_press_held_through_the_mode_s_end_fires_nothing() {
+        use crate::{bindings::{Bindings, Control, InputDevice}, pad::device::tests::{control_button, playing_app}};
+        use bevy::ecs::system::RunSystemOnce;
+        for device in [InputDevice::KeyboardMouse, InputDevice::Controller] {
+            for style in [VatsStyle::Classic, VatsStyle::DeadEye] {
+                for held_before in [false, true] {
+                    let (mut app, pad) = playing_app(device);
+                    app.world_mut().resource_mut::<Bindings>().automatic_input_switching = false;
+                    app.insert_resource(VatsMode::default())
+                        .init_resource::<ControlLocks>()
+                        .init_resource::<MoveIntent>()
+                        .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+                        .add_message::<PlaySound>()
+                        .add_message::<LoopSound>()
+                        .add_message::<ActorFire>()
+                        .add_systems(Update, read_keys.after(crate::control::read_controls));
+                    app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+                    if held_before {
+                        // Firing before the mode: the trigger is down when it starts.
+                        control_button(&mut app, pad, device, Control::Use, true);
+                        app.update();
+                        assert!(app.world().resource::<PlayerControl>().trigger, "{device:?} {style:?}: firing before the mode");
+                    }
+                    app.insert_resource(VatsMode { phase: Phase::Marking, style, ..default() });
+                    if !held_before {
+                        // The mark press, held.
+                        control_button(&mut app, pad, device, Control::Use, true);
+                    }
+                    for _ in 0..3 {
+                        app.update();
+                        assert!(!app.world().resource::<PlayerControl>().trigger, "{device:?} {style:?} held_before={held_before}: the mode has Use");
+                    }
+                    app.world_mut().run_system_once(|mut v: ResMut<VatsMode>, mut s: Sounds| end(&mut v, "V pressed", &mut s)).unwrap();
+                    for frame in 0..3 {
+                        app.update();
+                        assert_eq!(app.world().resource::<PlayerControl>().trigger, held_before, "{device:?} {style:?} held_before={held_before} frame {frame}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

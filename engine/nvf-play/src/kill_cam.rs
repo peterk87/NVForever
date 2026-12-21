@@ -1616,7 +1616,10 @@ pub fn hold_input(mut cam: ResMut<KillCam>, mut intent: ResMut<MoveIntent>, mut 
     } else {
         (i.forward, i.right, i.jump) = (0.0, 0.0, false);
     }
-    (c.trigger, c.aiming, c.reload, c.ammo_swap, c.ready_held) = (false, false, false, false, None);
+    // The trigger is held back, not let go: a Use still held when the camera ends fires
+    // (#9034).
+    c.suspend_trigger();
+    (c.aiming, c.reload, c.ammo_swap, c.ready_held) = (false, false, false, None);
     if (i, c) != (*intent, *control) {
         show.held += 1;
     }
@@ -1810,6 +1813,30 @@ mod tests {
         }
         assert_eq!(KillCamSetting::by_name(" every KILL "), Some(KillCamSetting::EveryKill));
         assert_eq!(KillCamSetting::by_name("On"), None);
+    }
+
+    /// #9034: a Use held through a kill camera fires when the camera ends, without a new
+    /// press; while it plays, nothing fires.
+    #[test]
+    fn a_trigger_held_through_a_kill_camera_fires_when_it_ends() {
+        use crate::{bindings::{Bindings, Control, InputDevice}, pad::device::tests::{control_button, playing_app}};
+        for device in [InputDevice::KeyboardMouse, InputDevice::Controller] {
+            let (mut app, pad) = playing_app(device);
+            app.world_mut().resource_mut::<Bindings>().automatic_input_switching = false;
+            app.init_resource::<KillCam>().init_resource::<MoveIntent>().add_systems(Update, hold_input.after(crate::control::read_controls));
+            app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+            control_button(&mut app, pad, device, Control::Use, true);
+            app.update();
+            assert!(app.world().resource::<PlayerControl>().trigger, "{device:?}: held, it fires");
+            app.world_mut().resource_mut::<KillCam>().show = Some(Show { kind: Kind::Kill, target: FormId(0x1234), shots: Vec::new(), next: 0, playing: None, real: 0.0, held: 0, angle: None, fallback: None, seen: None, focus: 0.0, moved: TargetMoved::default(), first_attack: false, last_placed: None, projectile: None, last_projectile: None });
+            for _ in 0..3 {
+                app.update();
+                assert!(!app.world().resource::<PlayerControl>().trigger, "{device:?}: the camera holds it");
+            }
+            app.world_mut().resource_mut::<KillCam>().show = None;
+            app.update();
+            assert!(app.world().resource::<PlayerControl>().trigger, "{device:?}: still held, it fires again");
+        }
     }
 
     #[test]

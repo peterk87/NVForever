@@ -189,6 +189,11 @@ pub struct PlayerControl {
     pub reload_wait: Option<f32>,
     /// Use held with the weapon out (the trigger; `crate::combat` reads it).
     pub trigger: bool,
+    /// The VATS mode or a kill camera struck a held [`Self::trigger`] this frame
+    /// ([`Self::suspend_trigger`]): a Use still held when they give the controls back fires
+    /// without a new press, so an automatic weapon keeps firing (#9034) [design: the
+    /// player's report; the original's behaviour is not captured].
+    pub trigger_suspended: bool,
     /// A reload was asked for (Ready Item tapped with the weapon out); `crate::combat`
     /// clears it.
     pub reload: bool,
@@ -242,6 +247,7 @@ impl Default for PlayerControl {
             ready_held: None,
             reload_wait: None,
             trigger: false,
+            trigger_suspended: false,
             reload: false,
             lowered: false,
             ammo_swap: false,
@@ -276,7 +282,18 @@ impl PlayerControl {
         self.reload_wait = None;
         self.drop_aim();
         self.trigger = false;
+        self.trigger_suspended = false;
         self.sprint_held = false;
+    }
+
+    /// Holds the trigger back for a mode that has Use for itself (the VATS mode, a kill
+    /// camera): it does not fire, but a Use held through is still the trigger when the mode
+    /// gives the controls back ([`Self::trigger_suspended`], #9034).
+    pub fn suspend_trigger(&mut self) {
+        if self.trigger {
+            self.trigger = false;
+            self.trigger_suspended = true;
+        }
     }
 
     /// Whether the player's own view is from outside (third person, or circling), whatever a
@@ -914,6 +931,7 @@ pub fn read_controls(
         }
         control.drop_aim();
         control.trigger = false;
+        control.trigger_suspended = false;
         control.ready_held = None;
         control.reload_wait = None;
         control.orbit = control.orbit.released();
@@ -1022,13 +1040,21 @@ pub fn read_controls(
     // press that draws does not fire. A pending hotkey swap owns the holster until
     // the next weapon is equipped. Ready Item can still explicitly draw and cancel it.
     let swapping = weapon_wheel.as_deref().is_some_and(crate::weapon_wheel::WeaponWheel::swap_pending);
-    if c.wheel || swapping {
+    // A trigger the VATS mode or a kill camera held back last frame is still latched
+    // (#9034): held through, it fires when they let go of it.
+    let latched = c.trigger || std::mem::take(&mut c.trigger_suspended);
+    if input.kill_cam.as_ref().is_some_and(|k| k.active()) {
+        // A playing kill camera hides Use from the frame (`ControlInput::held`): the latch
+        // waits it out, and Use still held when it ends fires (#9034).
+        c.trigger = false;
+        c.trigger_suspended = latched;
+    } else if c.wheel || swapping {
         c.trigger = false;
     } else if input.just_pressed(Control::Use) && !c.weapon_out {
         c.weapon_out = true;
         c.trigger = false;
     } else {
-        c.trigger = c.weapon_out && input.pressed(Control::Use) && (c.trigger || input.just_pressed(Control::Use));
+        c.trigger = c.weapon_out && input.pressed(Control::Use) && (latched || input.just_pressed(Control::Use));
     }
     for ctl in NOT_BUILT {
         if input.just_pressed(ctl) {
