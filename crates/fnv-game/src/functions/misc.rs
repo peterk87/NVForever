@@ -156,18 +156,14 @@ pub fn get_random_percent(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, 
     Ok(Value::Num((g.rng.next_u32() % 100) as f64))
 }
 
-/// The resolution of the game clock GetSecondsPassed reads: 1/64 s [observed: every
-/// drop in the delay captures is a multiple of 0.015625 s, layer5-captures.md §5.4;
-/// hypothesis: the clock, not the frame, is quantised].
-pub const CLOCK_TICK: f64 = 1.0 / 64.0;
-
-/// The game clock in 1/64 s steps.
-pub fn clock_now(t: f64) -> f64 {
-    (t / CLOCK_TICK + 1e-9).floor() * CLOCK_TICK
-}
-
-/// The clock time between the start of this instance's previous per-frame run
+/// The game time between the start of this instance's previous per-frame run
 /// (GameMode, ScriptEffectUpdate) and the start of the current one; 0 on the first run.
+/// The time is not rounded to a clock tick: a countdown from 1 by these values does not
+/// land on exactly 0, which is neither `> 0` nor `< 0` and stalled the proximity traps
+/// [observed: the mailbox bomb 0x000FF606 (TrapMailboxSCRIPT) went off in 4 of 4 tries,
+/// o48c_mailbox_trap_try1_9145 … try4, observer check 9145; under a 1/64 s clock a
+/// countdown from 1 at a steady 60 fps lands on 64/64 exactly (#9145); the 1/64 s steps
+/// of layer5-captures.md §5.4 are a hypothesis read there, see its §5.4 note].
 /// Every call in one run gives the same value [documented: GECK wiki GetSecondsPassed],
 /// and the value does not depend on when the script last called the function
 /// [observed: VCG01's countdowns restarted after a pause in its calls ran their full
@@ -178,7 +174,7 @@ pub fn get_seconds_passed(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, S
     let Some(key) = ctx.inst else { return none() };
     // Under a page, its own clock (`Game::page_time`).
     let page = g.in_page();
-    let now = clock_now(if page { g.page_time } else { g.time });
+    let now = if page { g.page_time } else { g.time };
     let Some(inst) = g.instances.get(&key) else { return none() };
     let (last, prev) = if page { (inst.page_last, inst.page_prev) } else { (inst.run_last, inst.run_prev) };
     let v = match (last, prev) {

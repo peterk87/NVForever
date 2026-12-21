@@ -90,7 +90,7 @@ impl Game<'_> {
         // observed: mods_reference ln_B42Leaning.txt]. A clock that went back (another
         // session) gives 0.
         let seconds = (ev == JgEvent::RenderUpdate).then(|| {
-            let now = crate::functions::clock_now(self.time);
+            let now = self.time;
             let last = self.gaps.jip3.render_clock.replace(now);
             last.map_or(0.0, |l| (now - l).max(0.0))
         });

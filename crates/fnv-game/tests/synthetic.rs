@@ -683,7 +683,6 @@ fn get_seconds_passed_counts_frames_in_a_trigger_script_without_game_mode() {
     let elapsed = g.time - first;
     let Value::Num(sum) = g.var(InstKey::Ref { reference: t }, 1) else { panic!("fSum is not a number") };
     assert!(elapsed > 0.5, "{elapsed}");
-    // The clock is read in 1/64 s steps.
     assert!((sum - elapsed).abs() <= 2.0 / 64.0, "sum {sum}, elapsed {elapsed}");
 }
 

@@ -730,8 +730,9 @@ in the 5C captures (layer5-captures.md §5) unless tagged:
   supply drop; observer check 66].
 - **GetSecondsPassed** returns the game time between the start of the instance's
   previous per-frame run (GameMode, ScriptEffectUpdate) and the start of this one, read
-  from a clock with 1/64 s resolution [observed: every drop is a multiple of 0.015625 s;
-  hypothesis that the clock, not the frame, is quantised], 0 on the first run, and the
+  unrounded: the 1/64 s clock steps read from layer5-captures.md §5.4 made a countdown
+  from 1 land on exactly 0 and stall, where the original's mailbox bomb went off in 4 of
+  4 tries [observed: o48c, observer check 9145, #9145], 0 on the first run, and the
   same value for every call in one run [documented: GECK wiki GetSecondsPassed]. It does
   **not** depend on when the script last called it [observed: VCG01's countdowns,
   restarted by a stage after a pause in which the script had not called it (the
