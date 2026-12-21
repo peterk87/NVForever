@@ -629,12 +629,31 @@ fn secs(since: Instant) -> f64 {
 /// The container or inventory menu opened (menu.rs): it is the runtime's open menu
 /// (`Game::open_menu`), MenuMode 1008 / 1002 from the next frame.
 pub fn engine_menu_opened(script: Option<&mut ScriptState>, mode: Mode) {
+    engine_menu_opened_in_world(script, None, mode);
+}
+
+/// Like [`engine_menu_opened`], running `OnMenuOpen` handlers against the live simulation
+/// world when `sim` is provided so equipment queries and session overrides (`GetEquipped`,
+/// `EquipItem`, `SetEquipmentSlotsMask`) read and persist on the real world [design].
+/// On a fresh Pip-Boy open (`Mode::Inventory` while no Pip-Boy menu is open yet), publishes
+/// `GetPipBoyMode == 2` (raising) before dispatching `OnMenuOpen 1002` so Pip-Boy animation
+/// and Power Armor holo-panel handlers guarding on `GetPipBoyMode == 3` execute cleanly.
+pub fn engine_menu_opened_in_world(script: Option<&mut ScriptState>, sim: Option<&mut crate::sim::SimState>, mode: Mode) {
     if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
         let code = menu_code(mode);
-        rt.game.open_menu(code);
-        // The container's OnOpen, next frame with the world in place (`Game::queue_ref_event`).
-        if let Mode::Container(c) = mode {
-            rt.game.queue_ref_event(c, event::ON_OPEN, Some(FormId::PLAYER_REF));
+        let run = |rt: &mut Runtime| {
+            if matches!(mode, Mode::Inventory) && !rt.game.menu_open(fnv_game::game::menus::PIPBOY) {
+                rt.game.ui.pipboy_mode = Some(2);
+            }
+            rt.game.open_menu(code);
+            // The container's OnOpen, next frame with the world in place (`Game::queue_ref_event`).
+            if let Mode::Container(c) = mode {
+                rt.game.queue_ref_event(c, event::ON_OPEN, Some(FormId::PLAYER_REF));
+            }
+        };
+        match sim {
+            Some(sim) => with_world(rt, sim, run),
+            None => run(rt),
         }
     }
 }
@@ -644,10 +663,28 @@ pub fn engine_menu_opened(script: Option<&mut ScriptState>, mode: Mode) {
 /// meanwhile then opens), or forgotten when it waits under the tutorial menu
 /// (`Game::engine_menu_closed`).
 pub fn engine_menu_closed(script: Option<&mut ScriptState>, mode: Mode) {
+    engine_menu_closed_in_world(script, None, mode);
+}
+
+/// Like [`engine_menu_closed`], running `OnMenuClose` handlers against the live simulation
+/// world when `sim` is provided and publishing `GetPipBoyMode == 4` (lowering) when closing
+/// an open Pip-Boy menu so dismissal handlers (e.g. `GetPipBoyMode <= 3` guards) observe
+/// the lowering phase rather than `0` [design].
+pub fn engine_menu_closed_in_world(script: Option<&mut ScriptState>, sim: Option<&mut crate::sim::SimState>, mode: Mode) {
     if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
-        rt.game.engine_menu_closed(menu_code(mode));
-        if let Mode::Container(c) = mode {
-            rt.game.queue_ref_event(c, event::ON_CLOSE, Some(FormId::PLAYER_REF));
+        let code = menu_code(mode);
+        let run = |rt: &mut Runtime| {
+            if matches!(mode, Mode::Inventory) && rt.game.menu_open(fnv_game::game::menus::PIPBOY) {
+                rt.game.ui.pipboy_mode = Some(4);
+            }
+            rt.game.engine_menu_closed(code);
+            if let Mode::Container(c) = mode {
+                rt.game.queue_ref_event(c, event::ON_CLOSE, Some(FormId::PLAYER_REF));
+            }
+        };
+        match sim {
+            Some(sim) => with_world(rt, sim, run),
+            None => run(rt),
         }
     }
 }

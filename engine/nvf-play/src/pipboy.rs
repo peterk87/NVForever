@@ -318,10 +318,23 @@ pub fn frame_for(on_screen: bool, wears_pipboy: bool) -> Frame {
 /// bit as `fnv_actor::resolve::slot::PIPBOY`, which the body draws on the arm].
 const PIPBOY_SLOT: u32 = 1 << 6;
 
+/// Whether `id` belongs to the Pip-Boy body slot: uses the live session slot override when
+/// non-zero (`SetEquipmentSlotsMask`), falling back to the authored ESM slot mask when the
+/// live mask was temporarily zeroed (`SetEquipmentSlotsMask 0`, e.g. Power Armor Pip-Boy
+/// hiding/holo-panel mods that restore bit 6 on open) [design].
+fn is_pipboy_slot(sim: &crate::sim::SimState, id: fnv_sim::FormId) -> bool {
+    let slots = sim
+        .world
+        .effective_slots(id)
+        .filter(|&s| s != 0)
+        .or_else(|| sim.forms.item(id).and_then(|i| i.slots));
+    slots.is_some_and(|s| s & PIPBOY_SLOT != 0)
+}
+
 /// Whether the player wears a Pip-Boy: an equipped item in the Pip-Boy's body slot.
 pub fn wears_pipboy(sim: &crate::sim::SimState) -> bool {
     let Some(inv) = sim.world.peek(fnv_sim::FormId::PLAYER_REF).and_then(|r| r.inventory.as_ref()) else { return false };
-    inv.equipped().into_iter().any(|id| sim.forms.item(id).and_then(|i| i.slots).is_some_and(|s| s & PIPBOY_SLOT != 0))
+    inv.equipped().into_iter().any(|id| is_pipboy_slot(sim, id))
 }
 
 /// Where the Pip-Boy is.
@@ -1129,7 +1142,7 @@ fn apply_use(mut use_pipboy: ResMut<UsePipBoy>, mut pip: ResMut<PipBoy>, sim: Op
     }
     let worn = inv.equipped();
     let carried: Vec<fnv_sim::FormId> = if use_pipboy.on { inv.iter().filter(|&(_, n)| n > 0).map(|(id, _)| id).collect() } else { Vec::new() };
-    let changes = use_changes(use_pipboy.on, changed, &worn, &carried, |id| sim.forms.item(id).and_then(|i| i.slots).is_some_and(|s| s & PIPBOY_SLOT != 0));
+    let changes = use_changes(use_pipboy.on, changed, &worn, &carried, |id| is_pipboy_slot(&sim, id));
     if changed {
         refused.clear();
     }

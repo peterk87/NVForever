@@ -378,7 +378,7 @@ fn allowed(glance: &Glance, state: PlayState, paused: bool, use_pipboy: &UsePipB
 pub(super) fn update(
     input: ControlInput,
     gate: Gate,
-    sim: Option<ResMut<SimState>>,
+    mut sim: Option<ResMut<SimState>>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     (mut active, mut fresh, mut live): (ResMut<ActiveMenu>, ResMut<FreshMenu>, ResMut<LiveMenu>),
     mut pip: ResMut<PipBoy>,
@@ -424,7 +424,7 @@ pub(super) fn update(
             taken.take();
             // The scripts see the Pip-Boy as a menu now, as when it is opened the usual way.
             if let Some(m) = active.0.as_ref().map(|m| m.mode) {
-                crate::script::engine_menu_opened(script.as_deref_mut(), m);
+                crate::script::engine_menu_opened_in_world(script.as_deref_mut(), sim.as_deref_mut(), m);
             }
             // A glance kept in third person (`super::keeps_view`): the full Pip-Boy is on the arm in first person,
             // as from Tab, and the view goes back to third person when it is put down.
@@ -1367,5 +1367,98 @@ mod tests {
         let mut live = LiveMenu(true);
         live.0 = false;
         assert_eq!(live, LiveMenu::default());
+    }
+
+    /// Promoting the live Pip-Boy to the full Pip-Boy with Tab dispatches `OnMenuOpen 1002`
+    /// against the live simulation world so Power Armor holo-panel scripts can restore the
+    /// Pip-Boy slot mask.
+    #[test]
+    fn promoting_glance_to_full_pipboy_runs_menu_open_in_live_world() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_esm::{
+            raw::{write_subrecords, Subrecord},
+            Plugin,
+        };
+        use fnv_game::game::RunCtx;
+        use fnv_sim::World as SimWorld;
+
+        const TEST_PIPBOY: FormId = FormId(0x0001_5038);
+        let sub = |sig: &[u8; 4], data: Vec<u8>| Subrecord { sig: *sig, data, extended: false };
+        let z = |text: &str| [text.as_bytes(), &[0]].concat();
+        let rec = |sig: &[u8; 4], id: u32, subs: &[Subrecord]| {
+            let body = write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &[0; 4], &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        };
+        let top = |sig: &[u8; 4], body: &[u8]| {
+            [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &sig[..], &0i32.to_le_bytes(), &[0; 8], body].concat()
+        };
+        let mut bmdt = Vec::with_capacity(8);
+        bmdt.extend(super::super::PIPBOY_SLOT.to_le_bytes());
+        bmdt.extend([0u8; 4]);
+        let plugin_bytes = [
+            rec(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
+            top(b"NPC_", &rec(b"NPC_", FormId::PLAYER_BASE.0, &[sub(b"EDID", z("Player"))])),
+            top(
+                b"ARMO",
+                &rec(
+                    b"ARMO",
+                    TEST_PIPBOY.0,
+                    &[sub(b"EDID", z("PipBoy")), sub(b"FULL", z("Pip-Boy 3000")), sub(b"BMDT", bmdt)],
+                ),
+            ),
+        ]
+        .concat();
+        let plugins = [Plugin::parse(&plugin_bytes, "PipBoyGlancePromoteTest.esm".into()).unwrap()];
+        let mut script = crate::script::ScriptState::over_plugins(&plugins);
+        let forms = script.rt.as_ref().unwrap().game.world.forms;
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::default());
+        let mut sim_world = SimWorld::new(forms, refs, Default::default());
+        sim_world.add_item(FormId::PLAYER_REF, TEST_PIPBOY, 1).unwrap();
+        sim_world.equip_scripted(FormId::PLAYER_REF, TEST_PIPBOY).unwrap();
+        sim_world.mutate_item_override(TEST_PIPBOY, |o| o.slots = Some(0));
+        let mut sim = SimState { forms, refs, world: sim_world };
+        {
+            let rt = script.rt.as_mut().unwrap();
+            let setup = r#"Begin Function {}
+SetOnMenuOpenEventHandler (Begin Function {int iMenu}
+    if Player.GetEquipped PipBoy
+        SetEquipmentSlotsMask 64 PipBoy
+    endif
+End) 1 1002
+End"#;
+            crate::script::with_world(rt, &mut sim, |rt| {
+                rt.game.run_query(setup, RunCtx::default()).unwrap();
+            });
+        }
+        let model = MenuModel::open_inventory(&mut sim.world).unwrap();
+
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::Tab);
+        let mut app = App::new();
+        app.insert_resource(keys)
+            .init_resource::<ButtonInput<MouseButton>>()
+            .insert_resource(Bindings::game_defaults())
+            .insert_resource(State::new(PlayState::Playing))
+            .insert_resource(NextState::<PlayState>::default())
+            .insert_resource(crate::pause::Paused(false))
+            .init_resource::<UsePipBoy>()
+            .insert_resource(sim)
+            .insert_resource(script)
+            .insert_resource(ActiveMenu(Some(model)))
+            .insert_resource(FreshMenu(false))
+            .insert_resource(LiveMenu(true))
+            .insert_resource(PipBoy { live: true, phase: Phase::Up, clip_time: GLANCE_HOLD, ..default() })
+            .insert_resource(PlayerControl::default())
+            .insert_resource(Glance { on: true, ..default() })
+            .init_resource::<super::super::KeysTaken>();
+        app.world_mut().run_system_once(update).unwrap();
+
+        assert!(!app.world().resource::<LiveMenu>().0);
+        assert!(!app.world().resource::<PipBoy>().live);
+        assert_eq!(
+            app.world().resource::<SimState>().world.effective_slots(TEST_PIPBOY),
+            Some(super::super::PIPBOY_SLOT),
+            "Tab promotion from Glance must run OnMenuOpen 1002 with the live simulation world"
+        );
     }
 }
