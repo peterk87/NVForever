@@ -1362,9 +1362,19 @@ this change.
    descendants pass `mod_tile_drawn` without an archived name comparison, including
    name collisions; the archived baseline is built without UIO [design].
 
+   A menu entry whose file the menu's own content already includes (directly, through
+   nested includes, or inside a template body) is skipped with the reason "already
+   included by the menu": MCM's `start_menu.xml` includes `includes_StartMenu.xml`,
+   which includes `MCM\MCM.xml`, while UIO's `supported.txt` lists
+   `mcm\mcm.xml:startmenu` too, and adding it twice builds two `MCM` tiles and runs
+   its prefab entries twice (#9269). [hypothesis: UIO itself does not add such a file
+   a second time; the original builds one MCM; UIO's code not read.] Only the menu's
+   file counts, not another UIO entry's addition, so two entries may add one file to
+   two tiles [design].
+
    [design] Reports distinguish unique applied entries from application counts
    (prefabs can be read repeatedly), and skip reasons condition false, file missing,
-   target missing. Target missing also means not loaded yet in the current tree.
+   target missing, already included by the menu. Target missing also means not loaded yet in the current tree.
    The game uses `GameData::load_order` and logs decisions at startup and new
    applications during menu lifetime sync. `fnvtool ui menus|tree|mod-tiles` includes
    a `uio` report; it discovers top-level .esm/.esp names in Data and overlays for

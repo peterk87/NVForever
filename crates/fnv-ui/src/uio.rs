@@ -543,6 +543,51 @@ mod tests {
     }
 
     #[test]
+    fn menu_entry_for_a_file_the_menu_already_includes_is_not_included_again() {
+        // #9269: MCM's start_menu.xml includes includes_StartMenu.xml, which includes
+        // MCM\MCM.xml; UIO's supported.txt lists the same file for StartMenu.
+        let src = MemSource::default()
+            .with("menus/options/start_menu.xml", r#"<menu name="StartMenu"><rect name="Vanilla"/><include src="includes_StartMenu.xml"/></menu>"#)
+            .with("menus/prefabs/includes_StartMenu.xml", r#"<include src="MCM\MCM.xml"/>"#)
+            .with("menus/prefabs/MCM/MCM.xml", r#"<rect name="MCM"><rect name="ModList"/></rect>"#)
+            .with("menus/prefabs/patch.xml", r#"<rect name="Patch"/>"#)
+            // [observed: UIO - User Interface Organizer/uio/supported.txt]
+            .with("uio/supported.txt", "mcm\\mcm.xml:startmenu\n?The Mod Configuration Menu.esp")
+            .with("uio/public/test.txt", "patch.xml::@Prefabs\\MCM\\MCM.xml::MCM\ntrue");
+        let mut ui = Ui::new();
+        ui.configure_uio(&src, |p| p.eq_ignore_ascii_case("The Mod Configuration Menu.esp"));
+        for _ in 0..2 {
+            let root = ui.load_menu(&src, "menus/options/start_menu.xml").unwrap();
+            let names: Vec<_> = ui.tile(root).children.iter().map(|&c| ui.tile(c).name.clone()).collect();
+            assert_eq!(names, ["Vanilla", "MCM"]);
+            let mcm = ui.find_tile("StartMenu/MCM").unwrap();
+            let names: Vec<_> = ui.tile(mcm).children.iter().map(|&c| ui.tile(c).name.clone()).collect();
+            assert_eq!(names, ["ModList", "Patch"]);
+        }
+        let menu = ui.uio.decisions.iter().find(|d| matches!(&d.entry.target, Target::Menu(_))).unwrap();
+        assert!(menu.enabled);
+        assert_eq!(menu.applied, 0);
+        assert_eq!(menu.reason, "already included by the menu");
+        // The prefab patch ran once per build (two builds), not twice per build.
+        let prefab = ui.uio.decisions.iter().find(|d| matches!(&d.entry.target, Target::Prefab(_))).unwrap();
+        assert_eq!(prefab.applied, 2);
+    }
+
+    #[test]
+    fn menu_entry_for_a_file_the_menu_does_not_include_is_still_added() {
+        let src = MemSource::default()
+            .with("menus/options/start_menu.xml", r#"<menu name="StartMenu"><rect name="Vanilla"/></menu>"#)
+            .with("menus/prefabs/MCM/MCM.xml", r#"<rect name="MCM"/>"#)
+            .with("uio/supported.txt", "mcm\\mcm.xml:startmenu\ntrue");
+        let mut ui = Ui::new();
+        ui.configure_uio(&src, |_| false);
+        let root = ui.load_menu(&src, "menus/options/start_menu.xml").unwrap();
+        let names: Vec<_> = ui.tile(root).children.iter().map(|&c| ui.tile(c).name.clone()).collect();
+        assert_eq!(names, ["Vanilla", "MCM"]);
+        assert_eq!(ui.uio.applied(), 1);
+    }
+
+    #[test]
     fn recursive_uio_includes_are_bounded_and_archived_ones_stay_hidden() {
         let src = MemSource::default()
             .with("menus/hud.xml", "<menu name=\"HUD\"/>")
@@ -559,12 +604,15 @@ mod tests {
 
     #[test]
     fn renderer_tracks_the_addition_not_every_use_of_its_filename() {
-        // [design] A loose prefab may be included normally and by UIO in the same menu.
+        // [design] One archived prefab may be included by the menu and, through a loose
+        // file, by UIO in the same menu. (UIO naming the very file the menu includes adds
+        // nothing, #9269.)
         let src = MemSource::default()
             .with("menus/hud.xml", "<menu name=\"HUD\"><include src=\"same.xml\"/></menu>")
             .with_loose("menus/prefabs/same.xml", "<include src=\"archived.xml\"/>")
+            .with_loose("menus/prefabs/added.xml", "<include src=\"archived.xml\"/>")
             .with("menus/prefabs/archived.xml", "<rect name=\"Same\"/>")
-            .with("uio/public/test.txt", "same.xml::HUD\ntrue");
+            .with("uio/public/test.txt", "added.xml::HUD\ntrue");
         let mut ui = Ui::new();
         ui.configure_uio(&src, |_| false);
         let root = ui.load_menu(&src, "menus/hud.xml").unwrap();

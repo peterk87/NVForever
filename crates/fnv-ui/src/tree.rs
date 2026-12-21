@@ -691,6 +691,10 @@ pub struct Ui {
     /// [design] Evaluated list entries and cumulative outcomes for this tree's lifetime.
     pub uio: crate::uio::Report,
     uio_tiles: IndexSet<TileId>,
+    /// While [`Ui::load_menu`] builds a menu: the normalized prefab paths its content
+    /// included so far, so a `Target::Menu` UIO entry naming one of them is not
+    /// included a second time (#9269).
+    menu_includes: Option<HashSet<String>>,
     /// The tiles by slot; an unloaded tile's slot holds a dead tile until it is used again.
     tiles: Vec<Tile>,
     /// Each slot's generation, one up each time its tile is unloaded.
@@ -1208,7 +1212,10 @@ impl Ui {
         let origin = Origin::file(src, path);
         let id = self.new_tile("menu", &name, None, origin.clone());
         self.roots.push(id);
+        self.menu_includes = Some(HashSet::new());
         self.fill(src, id, &menu.children, 0, &origin);
+        // Only the menu's own content counts: two entries may add one file to two tiles.
+        let menu_includes = self.menu_includes.take().unwrap_or_default();
         let entries: Vec<_> = self
             .uio
             .decisions
@@ -1218,6 +1225,15 @@ impl Ui {
             .map(|(i, d)| (i, d.entry.clone()))
             .collect();
         for (i, entry) in entries {
+            // [hypothesis] UIO adds a file to a menu only when the menu does not include
+            // it already: MCM's start_menu.xml includes MCM\MCM.xml itself and UIO's
+            // supported.txt lists `mcm\mcm.xml:startmenu` too, and the original builds
+            // one MCM (#9269; UIO's code not read).
+            let include = norm(&prefab_path(&entry.include));
+            if menu_includes.contains(&include) {
+                self.uio.decisions[i].reason = "already included by the menu".into();
+                continue;
+            }
             let target = match entry.tile {
                 Some(ref name) => self.descendant_named(id, name),
                 None => Some(id),
@@ -1330,6 +1346,9 @@ impl Ui {
                     continue;
                 }
                 let path = prefab_path(file);
+                if let Some(seen) = &mut self.menu_includes {
+                    seen.insert(norm(&path));
+                }
                 let included_origin = match origin {
                     Origin::File { .. } => Origin::file(src, &path),
                     other => other.clone(),
@@ -1369,7 +1388,11 @@ impl Ui {
             match n {
                 Node::Element(e) if e.is("include") && depth < MAX_INCLUDE_DEPTH => {
                     let file = e.attr("src").unwrap_or("");
-                    match self.read_doc(src, &prefab_path(file)) {
+                    let path = prefab_path(file);
+                    if let Some(seen) = &mut self.menu_includes {
+                        seen.insert(norm(&path));
+                    }
+                    match self.read_doc(src, &path) {
                         Some(doc) => out.extend(self.expand_includes(src, &doc.nodes, depth + 1)),
                         None => self.warnings.push(format!("include {file}: not found")),
                     }
