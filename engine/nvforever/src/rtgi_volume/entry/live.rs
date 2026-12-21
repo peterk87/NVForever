@@ -513,10 +513,10 @@ fn keep_away(live: Res<LiveLight>, mut inherited: Query<&mut InheritedVisibility
 
 /// [`TRAVEL_AID`]: the console's travel, once, while the render world says a round is on after its
 /// first batch.
-fn travel_in_round(mut aid: ResMut<TravelAid>, entry: Res<Entry>, sim: Option<Res<nvf_play::sim::SimState>>, mut travel: MessageWriter<nvf_play::loading::TravelRequest>) {
-    let (Some(cell), Some(sim)) = (aid.0.as_deref(), sim) else { return };
+fn travel_in_round(mut aid: ResMut<TravelAid>, entry: Res<Entry>, sim: Option<Res<nvf_play::sim::SimState>>, play: Option<Res<nvf_play::PlayWorld>>, mut travel: MessageWriter<nvf_play::loading::TravelRequest>) {
+    let (Some(cell), Some(sim), Some(play)) = (aid.0.as_deref(), sim, play) else { return };
     let Some((place, round)) = entry.link.lock().round_on else { return };
-    match nvf_play::console::coc(&sim, cell) {
+    match nvf_play::console::coc(&sim, &play.0, cell) {
         Ok((t, name)) => {
             info!("rtgi live: test aid {TRAVEL_AID}: {:08X} visit {}: round {round} on after its first batch: travelling to {name}", place.cell, place.travels);
             travel.write(nvf_play::loading::TravelRequest(t));
