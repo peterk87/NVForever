@@ -147,6 +147,7 @@ mod jip_provenance;
 mod handler_diagnostics_tests;
 pub mod nvse;
 pub mod npc_weapon_mods;
+pub mod player_weapon_mods;
 mod nvse_faction_modifiers;
 pub mod nvse_ttw;
 pub mod nvse_unlisted;

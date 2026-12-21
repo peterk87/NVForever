@@ -432,7 +432,14 @@ pub fn keys(
                 // The slot's flag goes on, or off for an attached mod.
                 let flags = o.extra.mods ^ mod_flag(ch.slot);
                 let sign = if ch.attached { '-' } else { '+' };
-                let done = sim.world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|inv| if ch.attached { detach(inv, o.item, o.extra, ch.item, flags) } else { attach(inv, o.item, o.extra, ch.item, flags) });
+                // Through the game, which counts a Weapon Modifications for an attach
+                // (#9231); without a script runtime the inventory alone changes.
+                let done = match script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                    Some(rt) => crate::script::with_world(rt, &mut sim, |rt| {
+                        if ch.attached { rt.game.player_detach_weapon_mod(o.item, o.extra, ch.item, flags) } else { rt.game.player_attach_weapon_mod(o.item, o.extra, ch.item, flags) }
+                    }),
+                    None => sim.world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|inv| if ch.attached { detach(inv, o.item, o.extra, ch.item, flags) } else { attach(inv, o.item, o.extra, ch.item, flags) }),
+                };
                 if done {
                     info!("pipboy mod: {} {sign} {} (slot {}, flags {flags})", o.name, ch.name, ch.slot);
                     sounds.write(UiSound { menu: UiMenu::Repair, event: UiEvent::Picked });
@@ -466,25 +473,7 @@ pub fn keys(
     }
 }
 
-/// Attach: one unit of the mod leaves the inventory (no script of it runs [documented:
-/// GECK wiki Weapon Mods]) and the weapon's unit `unit` gets the flags. Nothing changes
-/// unless both are there.
-pub fn attach(inv: &mut fnv_sim::inventory::Inventory, weapon: FormId, unit: Extra, item_mod: FormId, flags: u8) -> bool {
-    if inv.count(item_mod) < 1 || !inv.set_mods_one(weapon, unit, flags) {
-        return false;
-    }
-    inv.remove(item_mod, 1) == 1
-}
-
-/// Remove: the weapon's unit `unit` gets the flags `flags` (the mod's taken away) and one
-/// unit of the mod comes back to the inventory. Nothing changes unless the unit is there.
-pub fn detach(inv: &mut fnv_sim::inventory::Inventory, weapon: FormId, unit: Extra, item_mod: FormId, flags: u8) -> bool {
-    if !inv.set_mods_one(weapon, unit, flags) {
-        return false;
-    }
-    inv.add(item_mod, 1);
-    true
-}
+pub use fnv_game::player_weapon_mods::{attach, detach};
 
 /// The figure a mod's effect changes, as a card's title and value, and as a number for
 /// the gain (`None` for one without: Silence).
@@ -663,7 +652,6 @@ mod tests {
     use super::*;
     use fnv_combat::data::WeaponMod;
     use fnv_sim::forms::{BaseData, BaseForm, Item, ItemKind};
-    use fnv_sim::inventory::Inventory;
 
     const GUN: FormId = FormId(0x100);
     const MAGS: FormId = FormId(0x201);
@@ -724,41 +712,6 @@ mod tests {
         let keys: Vec<String> = menu_hints(&s).iter().map(|h| h.key.clone()).collect();
         crate::pad::set_labels(crate::pad::Labels::Keys);
         assert_eq!(keys, ["A)", "B)"]);
-    }
-
-    #[test]
-    fn attaching_uses_the_mod_up_and_marks_the_weapon() {
-        let mut inv = Inventory::new();
-        inv.add(GUN, 1);
-        assert!(inv.set_equipped(GUN));
-        inv.add(MAGS, 2);
-        let on = Extra { equipped: true, ..Extra::default() };
-        assert!(attach(&mut inv, GUN, on, MAGS, 1));
-        assert_eq!((inv.count(MAGS), inv.equipped_mods(GUN), inv.count(GUN)), (1, 1, 1));
-        // A second time with the old unit: it is gone, nothing changes.
-        assert!(!attach(&mut inv, GUN, on, MAGS, 1));
-        assert_eq!(inv.count(MAGS), 1);
-        // No mod carried: nothing changes.
-        let now = Extra { mods: 1, ..on };
-        assert!(!attach(&mut inv, GUN, now, SIGHT, 3));
-        assert_eq!(inv.equipped_mods(GUN), 1);
-    }
-
-    #[test]
-    fn removing_gives_the_mod_back_and_clears_the_flag() {
-        let mut inv = Inventory::new();
-        inv.add(GUN, 1);
-        assert!(inv.set_equipped(GUN));
-        inv.add(MAGS, 1);
-        let on = Extra { equipped: true, ..Extra::default() };
-        assert!(attach(&mut inv, GUN, on, MAGS, 1));
-        assert_eq!(inv.count(MAGS), 0);
-        let modded = Extra { mods: 1, ..on };
-        assert!(detach(&mut inv, GUN, modded, MAGS, 0));
-        assert_eq!((inv.count(MAGS), inv.equipped_mods(GUN), inv.count(GUN)), (1, 0, 1));
-        // The modded unit is gone: nothing changes.
-        assert!(!detach(&mut inv, GUN, modded, MAGS, 0));
-        assert_eq!(inv.count(MAGS), 1);
     }
 
     #[test]
