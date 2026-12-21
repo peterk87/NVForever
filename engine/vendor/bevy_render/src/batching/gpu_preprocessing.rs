@@ -1481,6 +1481,31 @@ impl Default for SceneUnpackingClassBuffers {
     }
 }
 
+/// Allocate mesh uniforms during bin unpacking unless disabled at startup.
+/// The CPU pack, both bind group layouts and both dispatches must agree.
+pub fn nvf_packed_bins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NVF_PLAY_TEST_PACKED_BINS").ok().is_none_or(|v| v.trim() == "1");
+        if on {
+            info_once!("NVForever: allocate mesh uniforms during bin unpacking");
+        }
+        on
+    })
+}
+
+// The original CPU table still needs bin_index for swap removal. In the
+// temporary GPU copy only, use its spare word for the exclusive prefix.
+// Keep it job-relative so moving a job need not dirty the bin table.
+fn nvf_pack_bin_offsets(dst: &mut Vec<GpuBinMetadata>, bins: &[GpuBinMetadata]) {
+    let mut relative = 0u32;
+    dst.extend(bins.iter().map(|bin| {
+        let bin_index = relative;
+        relative = relative.wrapping_add(bin.instance_count);
+        GpuBinMetadata { bin_index, ..*bin }
+    }));
+}
+
 impl SceneUnpackingClassBuffers {
     /// Empties the CPU side for a new frame (GPU buffers and the bytes last
     /// written are kept, so an unchanged repack uploads nothing).
@@ -1527,12 +1552,24 @@ impl SceneUnpackingClassBuffers {
         job.first_unpacking_workgroup = self.unpacking_workgroup_count();
         job.first_allocation_workgroup = self.allocation_workgroup_count();
         self.instances.values_mut().extend_from_slice(instances);
-        self.bin_metadata.values_mut().extend_from_slice(bin_metadata);
+        let packed = nvf_packed_bins();
+        if packed {
+            nvf_pack_bin_offsets(self.bin_metadata.values_mut(), bin_metadata);
+        } else {
+            self.bin_metadata.values_mut().extend_from_slice(bin_metadata);
+        }
         self.bin_indices.values_mut().extend_from_slice(bin_indices);
-        let unpacking = job.binned_mesh_instance_count.div_ceil(BIN_UNPACKING_WORKGROUP_SIZE);
-        let allocation = job
-            .bin_count
-            .div_ceil(crate::render_phase::UNIFORM_ALLOCATION_WORKGROUP_SIZE);
+        // Bins with no instances still need their counts initialized.
+        let (lanes, allocation) = if packed {
+            (job.binned_mesh_instance_count.max(job.bin_count), 0)
+        } else {
+            (
+                job.binned_mesh_instance_count,
+                job.bin_count
+                    .div_ceil(crate::render_phase::UNIFORM_ALLOCATION_WORKGROUP_SIZE),
+            )
+        };
+        let unpacking = lanes.div_ceil(BIN_UNPACKING_WORKGROUP_SIZE);
         self.unpacking_workgroup_jobs
             .values_mut()
             .extend(core::iter::repeat_n(index, unpacking as usize));
@@ -1573,8 +1610,11 @@ impl SceneUnpackingClassBuffers {
         // class whose batch sets have no bins.
         let (unpacking, allocation) = (self.unpacking_workgroup_count(), self.allocation_workgroup_count());
         upload(&mut self.unpacking_workgroup_jobs, render_device, render_queue);
-        upload(&mut self.allocation_workgroup_jobs, render_device, render_queue);
         self.unpacking_workgroup_jobs.truncate(unpacking as usize);
+        if nvf_packed_bins() {
+            return;
+        }
+        upload(&mut self.allocation_workgroup_jobs, render_device, render_queue);
         self.allocation_workgroup_jobs.truncate(allocation as usize);
         if self.fan.is_empty() {
             self.fan.add();
@@ -3244,14 +3284,15 @@ pub fn clear_indirect_parameters_buffers(
 // NVForever experiment: a small phase table can cost more to fan out than to write.
 // NVF_PLAY_TEST_INDIRECT_KIB is a conservative ceiling, in KiB, for inline writes.
 // The metadata length includes space filled on the GPU. Count that space too.
-// An unset, zero or invalid limit keeps the original worker jobs.
+// The Mac release uses 128 KiB unless set. Zero or invalid keeps the worker jobs.
 fn nvf_inline_indirect(buffers: &IndirectParametersBuffers) -> bool {
     static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
-        std::env::var("NVF_PLAY_TEST_INDIRECT_KIB")
-            .ok()
-            .and_then(|s| s.trim().parse::<usize>().ok())
-            .and_then(|kib| kib.checked_mul(1024))
+        std::env::var_os("NVF_PLAY_TEST_INDIRECT_KIB")
+            .map_or(Some(128 * 1024), |raw| {
+                raw.to_str().and_then(|s| s.trim().parse::<usize>().ok())
+                    .and_then(|kib| kib.checked_mul(1024))
+            })
             .unwrap_or(0)
     });
     if limit == 0 {
@@ -3364,6 +3405,27 @@ pub fn write_indirect_parameters_build_jobs(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed_bin_offsets_reset_per_job_and_keep_cpu_indices() {
+        use super::{nvf_pack_bin_offsets, GpuBinMetadata};
+        let bins = [(2, 13, 4), (0, 2, 0), (1, 4, 5)].map(
+            |(indirect_parameters_offset, bin_index, instance_count)| GpuBinMetadata {
+                indirect_parameters_offset, bin_index, instance_count,
+            },
+        );
+        let mut dst = Vec::new();
+        nvf_pack_bin_offsets(&mut dst, &bins);
+        nvf_pack_bin_offsets(&mut dst, &[]);
+        nvf_pack_bin_offsets(&mut dst, &bins);
+        assert_eq!(dst.len(), 6);
+        assert_eq!(bins.map(|b| b.bin_index), [13, 2, 4]);
+        for (i, b) in dst.iter().enumerate() {
+            assert_eq!(b.bin_index, [0, 4, 4][i % 3]);
+            assert_eq!(b.indirect_parameters_offset, bins[i % 3].indirect_parameters_offset);
+            assert_eq!(b.instance_count, bins[i % 3].instance_count);
+        }
+    }
+
     use bytemuck::{Pod, Zeroable};
 
     use crate::impl_atomic_pod;

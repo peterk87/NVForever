@@ -112,6 +112,8 @@ pub struct EaseUnused {
     /// Each sweep lets some unused models and actor parts go before their keep time
     /// ([`EASE_STEP`]). Their textures follow as unused ones ([`TextureByteBound`]).
     pub models: bool,
+    /// Minimum unused age for the extra model and part batch only.
+    pub recent_secs: u32,
     /// The byte bound lets no more than this many bytes go at a sweep (and one texture).
     pub textures: Option<u64>,
 }
@@ -135,6 +137,7 @@ pub struct Unused<K> {
     since: HashMap<K, f64>,
     /// [`EaseUnused::models`], for the cache these are of.
     ease: bool,
+    recent_secs: u32,
     /// [`EaseUnused::textures`], likewise.
     step: Option<u64>,
 }
@@ -179,7 +182,18 @@ impl<K: Hash + Eq + Clone> Unused<K> {
         }
         // Keys no longer cached (dropped elsewhere) are forgotten.
         self.since.retain(|k, _| seen.contains_key(k));
-        let keep_max = if self.ease { keep_max.min(seen.len().saturating_sub(EASE_STEP).max(EASE_STEP)) } else { keep_max };
+        // The extra batch is oldest first. Limit its size to the number
+        // old enough. The normal age, count and travel limits still win.
+        let keep_max = if self.ease {
+            let step = if self.recent_secs == 0 {
+                EASE_STEP
+            } else {
+                seen.values().filter(|&&t| now - t >= f64::from(self.recent_secs)).take(EASE_STEP).count()
+            };
+            keep_max.min(seen.len().saturating_sub(step).max(EASE_STEP))
+        } else {
+            keep_max
+        };
         // The usual sweep only updates ages. Sorting is useful only when
         // something must leave, by age or by count.
         if !expired && seen.len() <= keep_max {
@@ -193,6 +207,44 @@ impl<K: Hash + Eq + Clone> Unused<K> {
             self.since.remove(k);
         }
         drop
+    }
+
+    /// Like sweep_timed without backdating, for the model map's unique idle keys.
+    /// A missing key is live again or no longer cached. Only new idle periods
+    /// need an owned path. Keep the existing release path for every actual drop.
+    pub(crate) fn sweep_idle<'a>(
+        &mut self,
+        now: f64,
+        keys: impl IntoIterator<Item = &'a K>,
+        keep_secs: f64,
+        keep_max: usize,
+    ) -> Vec<(K, f64)>
+    where
+        K: 'a,
+    {
+        if self.ease || keep_secs <= 0.0 || self.since.len() > keep_max {
+            return self.sweep_timed(now, keys.into_iter().map(|k| (k.clone(), false)), keep_secs, keep_max, |_| None);
+        }
+        let mut idle = Vec::with_capacity(self.since.len());
+        let mut expired = false;
+        for key in keys {
+            if let Some(&t) = self.since.get(key) {
+                expired |= now - t >= keep_secs;
+            } else {
+                self.since.insert(key.clone(), now);
+            }
+            idle.push(key);
+        }
+        if expired || idle.len() > keep_max {
+            return self.sweep_timed(now, idle.into_iter().map(|k| (k.clone(), false)), keep_secs, keep_max, |_| None);
+        }
+        // The unique keys in idle are a subset of since. Equal sizes imply
+        // the sets are identical, even if this sweep inserted some new keys.
+        if idle.len() != self.since.len() {
+            let current: std::collections::HashSet<_> = idle.into_iter().collect();
+            self.since.retain(|key, _| current.contains(key));
+        }
+        Vec::new()
     }
 
     /// The unused keys to drop so that what they hold comes to `bound` bytes or less, the
@@ -284,19 +336,64 @@ impl ImageHints {
 /// The strong handles inside one cached entry: per handle, the copies in the entry and the
 /// strong holders all told. The entry is in use when any handle has a holder beyond its
 /// own copies.
+///
+/// Count the few handles in an ordinary shape without allocating a table.
+/// A rig with more distinct handles uses the same map for the overflow.
 #[derive(Default)]
-pub struct Holders(HashMap<usize, (usize, usize)>);
+pub struct Holders {
+    // Strong handles are backed by a non-null Arc. Zero marks the first empty slot.
+    inline: [(usize, usize, usize); 4],
+    more: HashMap<usize, (usize, usize)>,
+}
 
 impl Holders {
     pub fn add<A: Asset>(&mut self, h: &Handle<A>) {
-        if let Handle::Strong(a) = h {
-            let e = self.0.entry(Arc::as_ptr(a) as usize).or_insert((0, Arc::strong_count(a)));
-            e.0 += 1;
+        let Handle::Strong(a) = h else { return };
+        let key = Arc::as_ptr(a) as usize;
+        for entry in &mut self.inline {
+            if entry.0 == key {
+                entry.1 += 1;
+                return;
+            }
+            if entry.0 == 0 {
+                *entry = (key, 1, Arc::strong_count(a));
+                return;
+            }
         }
+        self.more.entry(key).or_insert_with(|| (0, Arc::strong_count(a))).0 += 1;
     }
 
     pub fn held_elsewhere(&self) -> bool {
-        self.0.values().any(|&(own, all)| all > own)
+        self.inline.iter().any(|&(_, own, all)| all > own) || self.more.values().any(|&(own, all)| all > own)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn counts_shared_handles_across_the_small_table_boundary() {
+    let assets = Assets::<Image>::default();
+    for size in [0usize, 1, 3, 4, 5, 8, 64] {
+        let images: Vec<_> = (0..size).map(|_| assets.reserve_handle()).collect();
+        let aliases = images.clone();
+        let mut held = Holders::default();
+        held.add(&Handle::<Image>::default());
+        for h in &images {
+            held.add(h);
+        }
+        assert_eq!(held.held_elsewhere(), size != 0);
+        for h in aliases.iter().rev() {
+            held.add(h);
+        }
+        assert!(!held.held_elsewhere());
+        for extra in &images {
+            let outside = extra.clone();
+            let mut again = Holders::default();
+            for h in images.iter().chain(&aliases) {
+                again.add(h);
+            }
+            assert!(again.held_elsewhere());
+            drop(outside);
+        }
     }
 }
 
@@ -463,9 +560,12 @@ impl GpuLedger {
     /// more copies the cache holds of an image beside `handles` (its worker list's,
     /// [`TextureCache::worker_copies`]), counted as its own; images only there are not counted.
     pub fn count_textures<'a>(&mut self, handles: impl IntoIterator<Item = &'a Handle<Image>>, extra: &HashMap<AssetId<Image>, usize>, images: &Assets<Image>) {
-        let mut own: HashMap<AssetId<Image>, (usize, &Handle<Image>)> = HashMap::new();
+        // Count by Bevy-issued ID only. The table never chooses an eviction order.
+        let handles = handles.into_iter();
+        let reserve = handles.size_hint().1.unwrap_or(images.len()).min(images.len());
+        let mut own = bevy::platform::collections::HashMap::with_capacity(reserve);
         for h in handles {
-            own.entry(h.id()).or_insert((extra.get(&h.id()).copied().unwrap_or(0), h)).0 += 1;
+            own.entry(h.id()).or_insert_with(|| (extra.get(&h.id()).copied().unwrap_or(0), h)).0 += 1;
         }
         let (mut used, mut idle, mut no_size) = (0u64, 0u64, 0usize);
         for &(copies, h) in own.values() {
@@ -598,6 +698,8 @@ fn release_unused(
     s.hints.prune(now);
     let ease = ease.as_deref().copied().unwrap_or_default();
     (s.models.models.ease, s.parts.ease, s.textures.step) = (ease.models, ease.models, ease.textures);
+    s.models.models.recent_secs = ease.recent_secs;
+    s.parts.recent_secs = ease.recent_secs;
     // A trim's textures pass leaves the models and parts alone: what the place entered
     // has prepared since the first pass may wait unused for its cells, and stays.
     if !matches!(pass, Some(TrimPass::Textures(_))) {
@@ -664,6 +766,40 @@ fn release_unused(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn easing_alone_waits_for_a_recently_unused_model() {
+        let mut state = Unused { ease: true, recent_secs: 90, ..Default::default() };
+        // 128 old, 200 recently idle. A model used again gets a fresh age.
+        let pass = |a: &mut Unused<u32>, now, k, max| a.sweep(now, (k..328).map(|i| (i, false)), 600.0, max);
+        assert!(state.sweep(0.0, (0..128u32).map(|i| (i, false)), 600.0, 4096).is_empty());
+        assert!(pass(&mut state, 60.0, 0, 4096).is_empty());
+        state.sweep(62.0, (0..328u32).map(|i| (i, i == 127)), 600.0, 4096);
+        assert!(pass(&mut state, 64.0, 0, 4096).is_empty());
+        let mut drop = pass(&mut state, 90.0, 0, 4096);
+        drop.sort_unstable();
+        assert_eq!(drop, (0..127).collect::<Vec<_>>());
+        assert!(pass(&mut state, 149.0, 127, 4096).is_empty());
+        // A real count limit takes precedence even while all entries are young.
+        let drop = pass(&mut state, 149.0, 127, 128);
+        assert_eq!(drop.len(), 73);
+        assert!(!drop.contains(&127));
+    }
+
+    #[test]
+    fn grace_never_extends_a_hard_deadline_or_a_trim() {
+        for (now, secs) in [(30.0, 30.0), (0.0, 0.0)] {
+            let mut state = Unused { ease: true, recent_secs: 90, ..Default::default() };
+            let entries = || (0..500).map(|i| (i, false));
+            assert!(state.sweep(0.0, entries(), 3600.0, 4096).is_empty());
+            assert_eq!(state.sweep(now, entries(), secs, 128).len(), 500);
+        }
+        let mut state = Unused { ease: true, recent_secs: 90, ..Default::default() };
+        let entries = || (0..500).map(|i| (i, false));
+        assert!(state.sweep(0.0, entries(), 3600.0, 4096).is_empty());
+        state.recent_secs = 0;
+        assert_eq!(state.sweep(1.0, entries(), 3600.0, 4096).len(), EASE_STEP);
+    }
 
     /// With a step, the byte bound lets that much go at a sweep, the longest unused first.
     #[test]
@@ -859,6 +995,42 @@ mod tests {
         world.run_system_once(release_unused).unwrap();
         assert_eq!(len(&world), 1);
         assert_eq!(world.resource::<GpuLedger>().textures_in_use, 0, "the ledger saw it go unused");
+    }
+
+    #[test]
+    fn borrowed_idle_models_reset_on_use_and_still_follow_every_limit() {
+        let keys: Vec<_> = (0..300).map(|i| format!("model-{i}")).collect();
+        let mut u = Unused::default();
+        let mut old = Unused::default();
+        for (t, a, b, secs, keep, ease) in [
+            (0.0, 0, 1, 60.0, 2048, false),
+            (1.0, 0, 2, 60.0, 2048, false),
+            (3.0, 1, 2, 60.0, 2048, false),
+            (5.0, 0, 2, 60.0, 2048, false),
+            (6.0, 0, 2, 60.0, 2048, false),
+            (7.0, 0, 3, 60.0, 2, false),
+            (66.0, 0, 1, 60.0, 2, false),
+            (70.0, 0, 300, 300.0, 2048, false),
+            (71.0, 0, 300, 300.0, 2048, true),
+            (74.0, 0, 0, 300.0, 2048, false),
+            (75.0, 0, 300, 0.0, 0, false),
+        ] {
+            u.ease = ease;
+            old.ease = ease;
+            let mut actual = u.sweep_idle(t, &keys[a..b], secs, keep);
+            let mut expected = old.sweep_timed(t, keys[a..b].iter().map(|k| (k.clone(), false)), secs, keep, |_| None);
+            if ease {
+                // Equal ages use the map's random tie order.
+                assert_eq!(actual.len(), EASE_STEP);
+                assert!(actual.iter().all(|(_, since)| *since == 70.0));
+                assert_eq!(u.len(), old.len());
+            } else {
+                actual.sort_by(|a, b| a.0.cmp(&b.0));
+                expected.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(actual, expected);
+                assert_eq!(u.since, old.since);
+            }
+        }
     }
 
     #[test]

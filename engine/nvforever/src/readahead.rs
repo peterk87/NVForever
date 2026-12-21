@@ -648,8 +648,8 @@ impl ReadAhead {
         if off {
             info!("test aid NVF_PLAY_TEST_NO_READ_AHEAD: actors are not read ahead");
         }
-        let start_ring = std::env::var("NVF_PLAY_TEST_START_RING").is_ok_and(|v| v.trim() == "1");
-        let start_room = std::env::var("NVF_PLAY_TEST_START_ROOM").is_ok_and(|v| v.trim() == "1");
+        let start_ring = std::env::var("NVF_PLAY_TEST_START_RING").ok().is_none_or(|v| v.trim() == "1");
+        let start_room = std::env::var("NVF_PLAY_TEST_START_ROOM").ok().is_none_or(|v| v.trim() == "1");
         if start_ring || start_room {
             info!("actor read-ahead start trials: hold exterior ring {start_ring}, retain room actors {start_room}");
         }

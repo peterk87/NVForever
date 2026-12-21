@@ -66,6 +66,9 @@ version = "0.20.1"
 [dependencies.bevy_mesh]
 version = "0.20.1"
 
+[dependencies.bevy_platform]
+version = "0.20.1"
+
 [dependencies.bevy_reflect]
 version = "0.20.1"
 features = ["wgpu-types"]

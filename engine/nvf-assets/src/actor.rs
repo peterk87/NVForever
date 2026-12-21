@@ -856,32 +856,42 @@ impl ActorParts {
         keep: crate::release::KeepLimits,
     ) -> (usize, usize) {
         use crate::release::Holders;
+        // Both maps have unique keys. sweep_timed forgets absent keys, so a
+        // live entry can end its idle time without copying the path.
         let own_material = |k: &(String, usize, String)| self.parts.get(&k.0).and_then(|p| p.as_ref()).and_then(|p| p.shapes.get(k.1)).map(|s| &s.material);
-        let entries: Vec<_> = self
+        let entries = self
             .materials
             .iter()
-            .map(|(k, m)| {
+            .filter_map(|(k, m)| {
                 let mut h = Holders::default();
                 h.add(m);
                 if let Some(o) = own_material(k).filter(|o| *o == m) {
                     h.add(o);
                 }
-                (k.clone(), h.held_elsewhere())
-            })
-            .collect();
+                (!h.held_elsewhere()).then(|| (k.clone(), false))
+            });
         let gone = materials.sweep_timed(now, entries, keep.secs, keep.max, |_| None);
         for (k, since) in &gone {
             if let Some(m) = self.materials.remove(k) {
                 hints.note(stores, &m, *since, now);
             }
         }
-        let entries: Vec<_> = self
+        // Count only fallback copies left after dropping old material keys.
+        // Borrow the handles so the index itself adds no strong references.
+        let mut fallback: bevy::platform::collections::HashMap<&str, Vec<&Handle<NifMaterial>>> = Default::default();
+        for (k, m) in &self.materials {
+            let own = self.parts.get(&k.0).and_then(Option::as_ref).and_then(|p| p.shapes.get(k.1));
+            if own.is_some_and(|s| s.material == *m) {
+                fallback.entry(&k.0).or_default().push(m);
+            }
+        }
+        let entries = self
             .parts
             .iter()
             .filter_map(|(k, p)| p.as_ref().map(|p| (k, p)))
-            .map(|(k, p)| {
+            .filter_map(|(k, p)| {
                 if Arc::strong_count(p) > 1 {
-                    return (k.clone(), true);
+                    return None;
                 }
                 let mut h = Holders::default();
                 for s in &p.shapes {
@@ -891,14 +901,13 @@ impl ActorParts {
                         h.add(b);
                     }
                 }
-                for (mk, m) in &self.materials {
-                    if mk.0 == *k && p.shapes.get(mk.1).is_some_and(|s| s.material == *m) {
+                if let Some(copies) = fallback.get(k.as_str()) {
+                    for &m in copies {
                         h.add(m);
                     }
                 }
-                (k.clone(), h.held_elsewhere())
-            })
-            .collect();
+                (!h.held_elsewhere()).then(|| (k.clone(), false))
+            });
         let drop = parts.sweep_timed(now, entries, keep.secs, keep.max, |_| None);
         for (k, since) in &drop {
             if let Some(Some(p)) = self.parts.remove(k) {
@@ -1966,6 +1975,44 @@ mod tests {
             props: Props::default(), cpu: Arc::new(mesh), skin: None, skin_blocks: Vec::new(),
             transform: Affine3A::IDENTITY, cap: false, partitions: Arc::default(),
             ancestors: Vec::new(), own: Affine3A::IDENTITY, geometry_index: 0,
+        }
+    }
+
+    #[test]
+    fn part_release_counts_only_the_surviving_fallbacks_of_its_shape() {
+        use crate::release::{ImageHints, KeepLimits, Unused};
+        let store = Assets::<NifMaterial>::default();
+        for copies in [1usize, 3, 12] {
+            let mut cache = ActorParts::default();
+            let mut s = head_shape(vec![[0.0; 3]]);
+            s.material = store.reserve_handle();
+            let external = s.material.clone();
+            for i in 0..copies {
+                cache.materials.insert(("helmet".into(), 0, format!("helmet-{i}")), s.material.clone());
+            }
+            let wrong = ("helmet".into(), 7, "other".into());
+            cache.materials.insert(wrong.clone(), s.material.clone());
+            cache.parts.insert("helmet".into(), Some(Arc::new(PreparedPart { shapes: vec![s], ..Default::default() })));
+            let mut parts = Unused::default();
+            let mut mats = Unused::default();
+            let mut hints = ImageHints::default();
+            let mut sweep = |c: &mut ActorParts, p: &mut Unused<String>, at| {
+                c.release(p, &mut mats, &mut hints, &store, at, KeepLimits::default())
+            };
+            sweep(&mut cache, &mut parts, 1.0);
+            assert!(parts.is_empty());
+            drop(external);
+            sweep(&mut cache, &mut parts, 2.0);
+            assert!(parts.is_empty());
+            cache.materials.remove(&wrong);
+            sweep(&mut cache, &mut parts, 3.0);
+            assert_eq!(parts.len(), 1);
+            let drawn = cache.parts["helmet"].clone();
+            sweep(&mut cache, &mut parts, 4.0);
+            assert!(parts.is_empty());
+            drop(drawn);
+            sweep(&mut cache, &mut parts, 5.0);
+            assert_eq!(parts.len(), 1);
         }
     }
 

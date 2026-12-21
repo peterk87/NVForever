@@ -44,7 +44,7 @@ pub use render_layers::*;
 
 use bevy_app::{Plugin, PostUpdate, ValidateParentHasComponentPlugin};
 use bevy_asset::prelude::AssetChanged;
-use bevy_asset::{AssetEventSystems, Assets};
+use bevy_asset::{AssetEvent, AssetEventSystems, AssetId, Assets};
 use bevy_ecs::prelude::*;
 use bevy_reflect::{std_traits::ReflectDefault, Reflect};
 use bevy_transform::{components::GlobalTransform, TransformSystems};
@@ -550,6 +550,121 @@ impl Plugin for VisibilityPlugin {
 #[derive(Component, Clone, Debug, Default, Reflect)]
 pub struct NoAutoAabb;
 
+/// Optional NVForever reverse mesh index, maintained by MeshAssetSyncPlugin.
+/// The plugin publishes a change tick on each completed indexing pass.
+#[derive(Resource, Default)]
+pub struct NvfMeshOwners {
+    pub initialized: bool,
+    /// Prefer the original parallel query during a large replacement.
+    pub many_changes: bool,
+    entity_mesh: EntityHashMap<AssetId<Mesh>>,
+    pub by_mesh: bevy_platform::collections::HashMap<AssetId<Mesh>, Vec<Entity>>,
+}
+
+impl NvfMeshOwners {
+    fn remove_from_mesh(&mut self, mesh_id: AssetId<Mesh>, entity: Entity) {
+        if let Some(list) = self.by_mesh.get_mut(&mesh_id) {
+            if let Some(pos) = list.iter().position(|&e| e == entity) {
+                list.swap_remove(pos);
+            }
+            if list.is_empty() {
+                self.by_mesh.remove(&mesh_id);
+            }
+        }
+    }
+
+    pub fn upsert(&mut self, entity: Entity, mesh_id: AssetId<Mesh>) {
+        if let Some(&old) = self.entity_mesh.get(&entity) {
+            if old == mesh_id {
+                return;
+            }
+            self.remove_from_mesh(old, entity);
+        }
+        self.entity_mesh.insert(entity, mesh_id);
+        self.by_mesh.entry(mesh_id).or_default().push(entity);
+    }
+
+    pub fn remove(&mut self, entity: Entity) {
+        if let Some(old) = self.entity_mesh.remove(&entity) {
+            self.remove_from_mesh(old, entity);
+        }
+    }
+}
+
+/// Select candidates with the same change window as calculate_bounds. The
+/// owner snapshot covers all handles at one point since our preceding run.
+/// A handle written after that point is covered by Changed<Mesh3d>. Check
+/// every candidate with the original filter, including stale entity IDs.
+#[derive(bevy_ecs::system::SystemParam)]
+pub struct NvfBoundsCandidates<'w, 's> {
+    owners: Option<Res<'w, NvfMeshOwners>>,
+    events: Option<Res<'w, Messages<AssetEvent<Mesh>>>>,
+    cursor: Local<'s, bevy_ecs::message::MessageCursor<AssetEvent<Mesh>>>,
+    dirty: Query<'w, 's, Entity, (
+        Changed<Mesh3d>, With<Aabb>, Without<NoFrustumCulling>, Without<NoAutoAabb>,
+    )>,
+    todo: Local<'s, Vec<Entity>>,
+}
+
+impl NvfBoundsCandidates<'_, '_> {
+    fn prepare(&mut self) -> Option<&[Entity]> {
+        let events = self.events.as_deref()?;
+        // Large streaming bursts favour the original parallel query.
+        const MAX: usize = 384;
+        if !self.owners.as_ref().is_some_and(|v| v.initialized && !v.many_changes && v.is_changed())
+            || self.cursor.missed_messages(events) != 0
+            || self.cursor.len(events) > 48
+        {
+            self.cursor.clear(events);
+            return None;
+        }
+        let owners = self.owners.as_deref()?;
+        let list = &mut *self.todo;
+        list.clear();
+        let mut overflow = false;
+        for ev in self.cursor.read(events) {
+            match ev {
+                AssetEvent::Added { id }
+                | AssetEvent::Modified { id }
+                | AssetEvent::LoadedWithDependencies { id } => {
+                    if let Some(users) = owners.by_mesh.get(id) {
+                        if list.len() + users.len() > MAX {
+                            // Keep consuming messages when we take the full path.
+                            overflow = true;
+                            break;
+                        }
+                        list.extend_from_slice(users);
+                    }
+                }
+                AssetEvent::Unused { .. } | AssetEvent::Removed { .. } => (),
+            }
+        }
+        if overflow {
+            self.cursor.clear(events);
+            return None;
+        }
+        // QueryIter::fold runs each matching table directly. Keep the
+        // scratch allocation bounded on unusually large replacement frames.
+        self.dirty.iter().for_each(|entity| {
+            if list.len() <= MAX {
+                list.push(entity);
+            }
+        });
+        if list.len() > MAX {
+            return None;
+        }
+        // Several events may refer to the same handle. Do not write twice.
+        list.sort_unstable();
+        list.dedup();
+        Some(list)
+    }
+}
+
+fn nvf_indexed_bounds() -> bool {
+    static INDEX: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *INDEX.get_or_init(|| std::env::var("NVF_INDEX_BOUNDS").ok().is_none_or(|v| v.trim() == "1"))
+}
+
 /// Computes and adds an [`Aabb`] component to entities with a
 /// [`Mesh3d`] component and without a [`NoFrustumCulling`] component.
 ///
@@ -565,6 +680,7 @@ pub fn calculate_bounds(
             Without<NoAutoAabb>,
         ),
     >,
+    mut shortlist: NvfBoundsCandidates,
     mut update_aabb: Query<
         (&Mesh3d, &mut Aabb),
         (
@@ -580,6 +696,17 @@ pub fn calculate_bounds(
         {
             commands.entity(entity).try_insert(aabb);
         }
+    }
+
+    if nvf_indexed_bounds() && let Some(list) = shortlist.prepare() {
+        for &entity in list {
+            if let Ok((mesh_handle, mut old_aabb)) = update_aabb.get_mut(entity)
+                && let Some(aabb) = meshes.get(mesh_handle).and_then(MeshAabb::get_aabb)
+            {
+                *old_aabb = aabb;
+            }
+        }
+        return;
     }
 
     update_aabb
@@ -647,7 +774,7 @@ fn visibility_propagate_system(
     children_query: Query<&Children, (With<Visibility>, With<InheritedVisibility>)>,
     mut removed_child_of: RemovedComponents<ChildOf>,
 ) {
-    for (entity, visibility, child_of, children) in &changed {
+    changed.iter().for_each(|(entity, visibility, child_of, children)| {
         let is_visible = match visibility {
             Visibility::Visible => true,
             Visibility::Hidden => false,
@@ -672,7 +799,7 @@ fn visibility_propagate_system(
                     propagate_recursive(is_visible, child, &mut visibility_query, &children_query);
             }
         }
-    }
+    });
 
     // Previous loop did not consider entities who just had their ChildOf component removed.
     for entity in removed_child_of.read() {

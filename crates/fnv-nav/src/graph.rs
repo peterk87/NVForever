@@ -1088,14 +1088,20 @@ impl NavGraph {
 
     /// The usable triangle of `space` under or over `p` whose surface is closest to `p`
     /// vertically, within `max_dz`.
+    /// Only examine obstacle and mesh state for triangles covering the
+    /// point. The strict comparison below keeps the first triangle on a
+    /// tie. An exact height match therefore cannot be improved.
     pub fn locate(&self, space: Space, p: [f32; 3], max_dz: f32) -> Option<u32> {
         let mut best: Option<(f32, u32)> = None;
         for &t in self.candidates(space, p[0], p[1]) {
-            if !self.usable(t) || !self.contains_xy(t, p[0], p[1]) {
+            if !self.contains_xy(t, p[0], p[1]) || !self.usable(t) {
                 continue;
             }
             let dz = (self.height_on(t, p[0], p[1]) - p[2]).abs();
             if dz <= max_dz && best.is_none_or(|(d, _)| dz < d) {
+                if dz == 0.0 {
+                    return Some(t);
+                }
                 best = Some((dz, t));
             }
         }

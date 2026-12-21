@@ -289,29 +289,18 @@ pub fn gain_rank(g: &mut Game, perk: FormId) -> u8 {
 /// PerkActionBoy2, +30, the whole bonus, so the ranks do not add up; hypothesis: as the
 /// entry points' ranks above].
 pub fn rank_abilities(def: &crate::data::PerkDef, rank: u8) -> Vec<FormId> {
-    let at = |e: &&PerkEntry| matches!(e.effect, PerkEffect::Ability(s) if s != FormId(0)) && e.rank < rank;
-    let Some(top) = def.entries.iter().filter(at).map(|e| e.rank).max() else { return Vec::new() };
-    def.entries
-        .iter()
-        .filter(at)
-        .filter(|e| e.rank == top)
-        .filter_map(|e| match e.effect {
-            PerkEffect::Ability(s) => Some(s),
-            _ => None,
-        })
-        .collect()
+    rank_ability_iter(def, rank).collect()
 }
 
-/// Whether `def` gives at least one Ability at `rank` matching `pred`, without
-/// allocating a `Vec` (mirrors [`rank_abilities`]).
-fn has_rank_ability(def: &crate::data::PerkDef, rank: u8, mut pred: impl FnMut(FormId) -> bool) -> bool {
-    let at = |e: &&PerkEntry| matches!(e.effect, PerkEffect::Ability(s) if s != FormId(0)) && e.rank < rank;
-    let Some(top) = def.entries.iter().filter(at).map(|e| e.rank).max() else { return false };
-    def.entries
-        .iter()
-        .filter(at)
-        .filter(|e| e.rank == top)
-        .any(|e| matches!(e.effect, PerkEffect::Ability(s) if pred(s)))
+// Only one rank is possible for a first-rank perk, including all teammate perks.
+// Otherwise replay the same entries at their highest eligible rank in record order.
+fn rank_ability_iter(def: &crate::data::PerkDef, rank: u8) -> impl Iterator<Item = FormId> + '_ {
+    let eligible = def.entries.iter().filter_map(move |e| match e.effect {
+        PerkEffect::Ability(s) if s != FormId(0) && e.rank < rank => Some((e.rank, s)),
+        _ => None,
+    });
+    let top = if rank == 1 { 0 } else { eligible.clone().map(|(r, _)| r).max().unwrap_or(0) };
+    eligible.filter_map(move |(r, s)| (r == top).then_some(s))
 }
 
 impl Game<'_> {
@@ -346,9 +335,19 @@ impl Game<'_> {
     pub fn perk_abilities_of(&self, actor: FormId) -> Vec<(FormId, FormId)> {
         let data = self.data;
         let mut out = Vec::new();
-        for (perk, rank) in self.held_perks(actor) {
-            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perks.get(&perk)) else { continue };
-            out.extend(rank_abilities(def, rank.max(1)).into_iter().map(|s| (perk, s)));
+        let mut add = |perk: FormId, rank: u8| {
+            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perks.get(&perk)) else { return };
+            out.extend(rank_ability_iter(def, rank.max(1)).map(|s| (perk, s)));
+        };
+        if actor == FormId::PLAYER_REF {
+            // Same ordered iteration as held_perks, without collecting it first.
+            for (&perk, &rank) in &self.player.perks {
+                add(perk, rank);
+            }
+        } else {
+            for (perk, rank) in self.held_perks(actor) {
+                add(perk, rank);
+            }
         }
         out
     }
@@ -368,7 +367,11 @@ impl Game<'_> {
     /// back from the player; the masters remove Companion Suite from each companion,
     /// which needs nothing here].
     pub(crate) fn wants_perk_sync(&self, actor: FormId) -> bool {
-        if actor == FormId::PLAYER_REF || self.extra.get(&actor).is_some_and(|x| !x.perks.is_empty()) {
+        if actor == FormId::PLAYER_REF {
+            return true;
+        }
+        let extra = self.extra.get(&actor);
+        if extra.is_some_and(|x| !x.perks.is_empty()) {
             return true;
         }
         if self.player.teammate_perks.is_empty() {
@@ -377,9 +380,13 @@ impl Game<'_> {
         if self.is_teammate(actor) {
             return true;
         }
-        let Some(spells) = self.extra.get(&actor).map(|x| &x.spells).filter(|s| !s.is_empty()) else { return false };
+        // Mod companions can have the teammate flag without a RefExtra.
+        // Only the former-teammate branch requires the actor's spells.
+        let Some(x) = extra.filter(|x| !x.spells.is_empty()) else { return false };
         let data = self.data;
-        self.player.teammate_perks.iter().filter_map(|p| data.perks.get(p)).any(|d| has_rank_ability(d, 1, |a| spells.contains(&a)))
+        self.player.teammate_perks.iter().filter_map(|p| data.perks.get(p)).any(|d| {
+            rank_ability_iter(d, 1).any(|a| x.spells.contains(&a))
+        })
     }
 
     /// The player's perks' abilities follow the perks: an ability of a perk the player

@@ -295,8 +295,23 @@ impl BroadPhaseBvh {
             #[cfg(not(feature = "parallel"))]
             self.tree.refit(&mut self.workspace);
         } else {
-            self.tree
-                .refit_partial(&self.prev_updated_leaves, &self.curr_updated_leaves);
+            #[cfg(feature = "std")]
+            let shared = {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| std::env::var("NVF_SHARED_REFIT").ok().is_none_or(|v| v == "1"))
+            };
+            #[cfg(not(feature = "std"))]
+            let shared = false;
+            if shared {
+                self.tree.refit_partial_shared(
+                    &self.prev_updated_leaves,
+                    &self.curr_updated_leaves,
+                    &mut self.workspace,
+                );
+            } else {
+                self.tree
+                    .refit_partial(&self.prev_updated_leaves, &self.curr_updated_leaves);
+            }
         }
         core::mem::swap(&mut self.prev_updated_leaves, &mut self.curr_updated_leaves);
 

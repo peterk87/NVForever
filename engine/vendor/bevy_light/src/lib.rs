@@ -447,6 +447,19 @@ pub fn check_dir_light_mesh_visibility(
             ),
         >,
         Query<&mut ViewVisibility, (Without<DirectionalLight>, With<Mesh3d>)>,
+        Query<
+            (
+                &InheritedVisibility,
+                Option<&mut ViewVisibility>,
+                Option<&RenderLayers>,
+            ),
+            (
+                Without<NotShadowCaster>,
+                Without<DirectionalLight>,
+                Without<NoCpuCulling>,
+                With<Mesh3d>,
+            ),
+        >,
     )>,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
     skip_shadow_view: Option<Res<NvfSkipDirLightShadowView>>,
@@ -712,7 +725,6 @@ pub fn check_dir_light_mesh_visibility(
                 );
             }
             // collect entities from parallel queue (keeping held cascades' lists intact)
-            let mut held_defer = defer_visible_entities_queue.borrow_local_mut();
             for (view_dest_index, view_dest) in visible_entities
                 .entities
                 .get_mut(view)
@@ -722,13 +734,18 @@ pub fn check_dir_light_mesh_visibility(
             {
                 if view_dest_index < 32 && (view_held_mask & (1u32 << view_dest_index)) != 0 {
                     // The texture is held, but its backing entities can leave this frame.
-                    let meshes = mesh_queries.p0();
+                    let mut meshes = mesh_queries.p2();
                     view_dest.entities.retain(|&entity| {
-                        meshes.get(entity).is_ok_and(|(_, visibility, _, layers, ..)| {
-                            visibility.get() && view_mask.intersects(layers.unwrap_or_default())
+                        meshes.get_mut(entity).is_ok_and(|(visibility, view_visibility, layers)| {
+                            if !visibility.get() || !view_mask.intersects(layers.unwrap_or_default()) {
+                                return false;
+                            }
+                            if let Some(mut view_visibility) = view_visibility {
+                                view_visibility.set_visible();
+                            }
+                            true
                         })
                     });
-                    held_defer.extend_from_slice(&view_dest.entities);
                     continue;
                 }
                 view_dest.entities.clear();

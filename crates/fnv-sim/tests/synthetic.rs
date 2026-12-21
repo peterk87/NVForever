@@ -1930,6 +1930,38 @@ fn a_scripted_owner_outlasts_a_containers_reset() {
 }
 
 #[test]
+fn live_open_index_observes_resets_rematerialisation_and_dynamic_refs() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let cell = id(CELL_A);
+    let safe = id(SAFE_REF);
+    let check = |world: &World<'_>| {
+        let mut got = vec![SAFE_REF];
+        world.append_open_ref_ids(&mut got);
+        let mut expected = vec![SAFE_REF];
+        expected.extend(world.changed().filter(|(_, r)| r.open).map(|(k, _)| k.0));
+        assert_eq!(got, expected);
+    };
+    w.get(safe).unwrap().open = true;
+    w.cell_or_base_rev();
+    check(&w);
+    let made = w.place(id(SAFE), Some(cell), [0.0; 3], [0.0; 3], 1).unwrap();
+    w.get(made).unwrap().open = true;
+    check(&w);
+    assert_eq!(w.reset_containers(cell), vec![safe]);
+    check(&w);
+    w.cell_or_base_rev();
+    check(&w);
+    w.get(safe).unwrap().open = true;
+    w.cell_or_base_rev();
+    assert_eq!(w.reset_containers(cell), vec![safe]);
+    w.get(safe).unwrap().open = false;
+    check(&w);
+    w.cell_or_base_rev();
+    check(&w);
+}
+
+#[test]
 fn respawning_containers_refill_after_the_delay() {
     // The cell respawn alone: the safe is also a merchant container in the fixture, and
     // merchant restock days would refill it too.

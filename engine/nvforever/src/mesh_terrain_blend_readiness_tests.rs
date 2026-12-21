@@ -239,3 +239,38 @@ fn source_stamp_tracks_texture_slot_order_and_normalizes_float_edits() {
     assert_eq!(depth(f32::NAN), depth(f32::from_bits(0xffd0_0000)));
     assert_ne!(depth(1.0), depth(f32::from_bits(1.0f32.to_bits() + 1)));
 }
+
+#[test]
+fn a_retired_material_loses_both_its_age_and_its_first_hold_step() {
+    use bevy::render::erased_render_asset::ErasedRenderAssets;
+    use bevy::render::material_bind_groups::MaterialBindGroupAllocators;
+    let mut app = App::new();
+    let shared = BlendReadiness::default();
+    app.insert_resource(shared.clone())
+        .init_resource::<ReadinessInput>()
+        .init_resource::<ErasedRenderAssets<bevy::pbr::PreparedMaterial>>()
+        .init_resource::<MaterialBindGroupAllocators>()
+        .add_systems(Update, acknowledge_materials);
+    let blends = Assets::<NifBlendMaterial>::default();
+    let a = blends.reserve_handle();
+    let b = blends.reserve_handle();
+    for (step, ids, a_seen, b_seen) in [
+        (3, vec![a.id()], Some((1, 3)), None),
+        (4, vec![a.id(), b.id()], Some((2, 3)), Some((1, 4))),
+        (4, vec![b.id()], None, Some((2, 4))),
+        (5, vec![a.id()], Some((1, 5)), None),
+    ] {
+        shared.hold(step);
+        {
+            let mut input = app.world_mut().resource_mut::<ReadinessInput>();
+            input.ids = ids.into_iter().collect();
+            input.ids_rev += 1;
+            input.source_rev = step + 10;
+        }
+        app.update();
+        assert_eq!(shared.checked.load(Ordering::Acquire), step + 10);
+        let seen = &app.world().resource::<ReadinessInput>().observations;
+        assert_eq!(seen.get(&a.id()).copied(), a_seen);
+        assert_eq!(seen.get(&b.id()).copied(), b_seen);
+    }
+}

@@ -277,7 +277,7 @@ const WORKER_KEEP_SECS: f64 = 30.0;
 
 /// The worker entries' copies of each handle, by image.
 fn worker_copies(entries: &HashMap<(String, TextureUsage), WorkerTexture>) -> HashMap<AssetId<Image>, usize> {
-    let mut n = HashMap::new();
+    let mut n = HashMap::with_capacity(entries.len());
     for w in entries.values() {
         *n.entry(w.handle.id()).or_insert(0) += 1;
     }
@@ -778,6 +778,21 @@ fn terrain_bc1(levels: &[&[u8]]) -> Vec<u8> {
     data
 }
 
+/// Optional launch test for the largest authored occlusion, roughness and
+/// metallic maps only. Leave other roles and the streamer's floor alone.
+fn orm_candidate(file: &str, cube: bool, usage: TextureUsage, skip: u8, stream: bool) -> bool {
+    !cube && !stream && skip == 0 && usage == TextureUsage::Linear
+        && file.starts_with("textures\\pbr\\") && file.ends_with("_orm.dds")
+        // The road surface occupies most of a downward view. Preserve its authored roughness.
+        && file != r"textures\pbr\landscape\roads\roadwasteland01_orm.dds"
+        && !keeps_full_size(file) && !is_first_person_texture(file)
+}
+
+fn orm_trial() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_ORM_1K").ok().is_none_or(|v| v.trim() == "1"))
+}
+
 /// Which of a flat texture's largest levels a load leaves out: the Texture size setting's
 /// request, which [`skip_levels`] turns into a count per texture, or an exact count, for a
 /// texture changed in place to another level ([`TextureCache::reload_at`]). Only the cache's
@@ -786,6 +801,8 @@ fn terrain_bc1(levels: &[&[u8]]) -> Vec<u8> {
 enum LevelsOut {
     /// The setting's request (0 Full, 1 Half, 2 Quarter).
     Setting(u8),
+    /// Try to keep at most 1024 texels on the longer side of large authored ORM maps.
+    Orm1k,
     /// Exactly this many of the file's largest levels (the caller checked that the levels
     /// left are enough: [`TextureCache::reload_at`]).
     Exact(u32),
@@ -801,6 +818,11 @@ impl LevelsOut {
         match self {
             LevelsOut::Setting(requested) => skip_levels(width, height, levels, requested, blocks),
             LevelsOut::Exact(n) => n as usize,
+            LevelsOut::Orm1k => {
+                let side = width.max(height);
+                let request = if !blocks || side <= 1024 { 0 } else if side <= 2048 { 1 } else { 2 };
+                skip_levels(width, height, levels, request, blocks)
+            }
             LevelsOut::Start(floor) => stream_start_level(u32::from(floor), levels).map_or_else(|| skip_levels(width, height, levels, floor, blocks), |l| l as usize),
         }
     }
@@ -810,7 +832,7 @@ impl LevelsOut {
         match self {
             LevelsOut::Setting(requested) => requested > 0,
             LevelsOut::Exact(n) => n > 0,
-            LevelsOut::Start(_) => true,
+            LevelsOut::Start(_) | LevelsOut::Orm1k => true,
         }
     }
 }
@@ -1171,7 +1193,13 @@ fn load_file_as(data: &GameData, file: &str, cube: bool, usage: TextureUsage, bc
     let stream = stream && !cube;
     // The menus' pictures keep their full size ([`keeps_full_size`]).
     let skip = if keeps_full_size(file) { 0 } else { skip };
-    let out = if stream { LevelsOut::Start(skip) } else { LevelsOut::Setting(skip) };
+    let out = if stream {
+        LevelsOut::Start(skip)
+    } else if orm_trial() && !streaming() && orm_candidate(file, cube, usage, skip, stream) {
+        LevelsOut::Orm1k
+    } else {
+        LevelsOut::Setting(skip)
+    };
     let mut decoded = load_levels(data, file, cube, usage, bc_supported, ahead, out, &mut ReadTimes::default())?;
     if !cube {
         decoded.residency = Some(Residency {
@@ -1179,7 +1207,7 @@ fn load_file_as(data: &GameData, file: &str, cube: bool, usage: TextureUsage, bc
             source: data.vfs.source_kind(file),
             file_levels: decoded.file_levels,
             top_level: decoded.top_level,
-            floor: u32::from(skip),
+            floor: if out == LevelsOut::Orm1k { decoded.top_level } else { u32::from(skip) },
             streamed: stream && stream_start_level(u32::from(skip), decoded.file_levels).is_some(),
         });
     }
@@ -1529,7 +1557,7 @@ impl TextureCache {
         // still sampled by a material. Keep that handle discoverable only while
         // an external owner holds it; canonical copies retain their usual grace
         // (none at a travel trim: the place left is gone, #5439).
-        let mut canonical = std::collections::HashSet::with_capacity(self.map.len() + self.clamped.len());
+        let mut canonical = bevy::platform::collections::HashSet::with_capacity(self.map.len() + self.clamped.len());
         canonical.extend(self.handles().map(Handle::id));
         let worker_keep = if keep == crate::release::TRIM { 0.0 } else { WORKER_KEEP_SECS };
         let copies = {
@@ -4523,6 +4551,47 @@ mod kept_level_tests {
         }
         out.extend(pattern(total));
         out
+    }
+
+    #[test]
+    fn orm_trial_uses_the_same_bc7_tail_from_disk_and_memory() {
+        let file = r"textures\pbr\architecture\wall_orm.dds";
+        let lin = TextureUsage::Linear;
+        assert!(orm_candidate(file, false, lin, 0, false));
+        assert!(!orm_candidate(file, false, lin, 1, false));
+        assert!(!orm_candidate(file, true, lin, 0, false));
+        assert!(!orm_candidate(file, false, lin, 0, true));
+        for usage in [TextureUsage::Color, TextureUsage::Normal, TextureUsage::NormalTwoChannel] {
+            assert!(!orm_candidate(file, false, usage, 0, false));
+        }
+        assert!(orm_candidate(r"textures\pbr\landscape\roads\guardrail_orm.dds", false, lin, 0, false));
+        for path in [
+            r"textures\pbr\landscape\roads\roadwasteland01_orm.dds",
+            r"textures\pbr\x_n.dds", r"textures\pbr\x_p.dds", r"textures\x_orm.dds",
+            r"textures\pbr\interface\wall_orm.dds", r"textures\pbr\weapons\1stpersonrifle_orm.dds",
+        ] {
+            assert!(!orm_candidate(path, false, lin, 0, false));
+        }
+        let out = LevelsOut::Orm1k;
+        for (w, h, mips, blocks, expected) in [
+            (2048, 2048, 12, true, 1), (1024, 512, 11, true, 0),
+            (2048, 4, 12, true, 0), (2048, 2048, 3, true, 0),
+            (2048, 1024, 12, false, 0), (4096, 2048, 13, true, 2),
+        ] {
+            assert_eq!(out.count(w, h, mips, blocks), expected);
+        }
+        let dir = Folder::new("orm");
+        let bytes = bc7(2048);
+        dir.write("wall_orm.dds", &bytes);
+        let data = dir.data();
+        let whole = decode(&bytes, false, lin, true, out).unwrap();
+        let partial = read_levels(&data, r"textures\wall_orm.dds", lin, true, out, &mut ReadTimes::default()).unwrap();
+        let exact = decode(&bytes, false, lin, true, LevelsOut::Exact(1)).unwrap();
+        same(&partial, &whole, "ranged vs memory");
+        same(&whole, &exact, "selected level");
+        assert_eq!((whole.image.width(), whole.top_level), (1024, 1));
+        assert_eq!(whole.image.texture_descriptor.format, TextureFormat::Bc7RgbaUnorm);
+        assert_eq!(whole.image.data.as_deref(), Some(&bytes[148 + 4 * 1024 * 1024..]));
     }
 
     /// The same image, size, format, levels and classification.

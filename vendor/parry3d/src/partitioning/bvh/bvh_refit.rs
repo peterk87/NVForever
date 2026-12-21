@@ -684,6 +684,81 @@ impl Bvh {
     /// Unlike [`Self::refit`], this runs in `O(changed * tree_height)` instead of
     /// `O(node_count)`, but doesn't reorder nodes in memory.
     pub fn refit_partial(&mut self, previously_changed: &[u32], newly_changed: &[u32]) {
+        self.resolve_partial_leaves(previously_changed, newly_changed);
+        for leaf in previously_changed.iter().chain(newly_changed) {
+            let Some(leaf_node_id) = self.leaf_node_indices.get(*leaf as usize).copied() else {
+                continue;
+            };
+            self.refit_path(leaf_node_id);
+        }
+    }
+
+    /// Same changes as [`Self::refit_partial`], reusing the touched paths.
+    /// Useful when many leaves or both lists share the same ancestors.
+    pub fn refit_partial_shared(
+        &mut self,
+        previously_changed: &[u32],
+        newly_changed: &[u32],
+        workspace: &mut BvhWorkspace,
+    ) {
+        if previously_changed.len() + newly_changed.len() < 8 {
+            self.refit_partial(previously_changed, newly_changed);
+            return;
+        }
+        self.resolve_partial_leaves(previously_changed, newly_changed);
+        let pending = &mut workspace.refit_pending;
+        pending.resize(self.nodes.len(), 0);
+        let starts = &mut workspace.traversal_stack;
+        starts.clear();
+
+        // For each wide node, 0 means untouched, 1 means ready, and 2 or 3
+        // means waiting for one or two affected internal children. As soon
+        // as two paths meet we already know all the ancestors above them.
+        for &leaf in previously_changed.iter().chain(newly_changed) {
+            let Some(index) = self.leaf_node_indices.get(leaf as usize) else {
+                continue;
+            };
+            let (mut id, _) = index.decompose();
+            if id == 0 || pending[id] != 0 {
+                continue;
+            }
+            pending[id] = 1;
+            starts.push(id as u32);
+            loop {
+                (id, _) = self.parents[id].decompose();
+                if id == 0 {
+                    break;
+                }
+                if pending[id] != 0 {
+                    pending[id] += 1;
+                    break;
+                }
+                pending[id] = 2;
+            }
+        }
+        // Every affected path still reaches the root. Recompute each node
+        // only after both affected children have their final values. This
+        // normalizes transient flags left by insertion even when bounds match.
+        for &start in starts.iter() {
+            let mut id = start as usize;
+            while pending[id] == 1 {
+                pending[id] = 0;
+                let parent = self.parents[id];
+                let wide = &self.nodes[id];
+                let mut recomputed = wide.left.merged(&wide.right, id as u32);
+                recomputed.data.normalize_change_flag();
+                self.nodes[parent] = recomputed;
+                (id, _) = parent.decompose();
+                if id == 0 {
+                    break;
+                }
+                pending[id] -= 1;
+            }
+        }
+        starts.clear();
+    }
+
+    fn resolve_partial_leaves(&mut self, previously_changed: &[u32], newly_changed: &[u32]) {
         // First resolve the change flags of every impacted leaf, and only then walk
         // their ancestor paths. Walking while some leaves still hold an unresolved
         // pending flag would propagate that transient state into internal nodes
@@ -713,13 +788,6 @@ impl Bvh {
             if data.is_change_pending() {
                 data.resolve_pending_change();
             }
-        }
-
-        for leaf in previously_changed.iter().chain(newly_changed) {
-            let Some(leaf_node_id) = self.leaf_node_indices.get(*leaf as usize).copied() else {
-                continue;
-            };
-            self.refit_path(leaf_node_id);
         }
     }
 

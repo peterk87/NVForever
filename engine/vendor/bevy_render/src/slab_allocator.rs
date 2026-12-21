@@ -1266,10 +1266,18 @@ where
                 .buffer_usages()
                 .intersects(BufferUsages::VERTEX | BufferUsages::INDEX)
         {
-            let floor_slots = (settings
-                .first_growth_min_size
-                .div_ceil(self.element_layout.slot_size()) as u32)
-                .min(max_slots);
+            static LIMIT_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let limit = *LIMIT_MB.get_or_init(|| {
+                nvf_mesh_limit_mb(std::env::var("NVF_MESH_SLIM_MB").ok().as_deref().or(Some("112")))
+            });
+            let floor = nvf_mesh_first_size(
+                settings.first_growth_min_size,
+                self.element_layout.buffer_usages(),
+                self.element_layout.size(),
+                limit,
+            );
+            let floor_slots =
+                (floor.div_ceil(self.element_layout.slot_size()) as u32).min(max_slots);
             if floor_slots > target_slot_capacity {
                 target_slot_capacity = floor_slots;
             }
@@ -1303,6 +1311,30 @@ where
     }
 }
 
+// NVForever: the 32-bit index and 72-byte vertex buffers occupied much less
+// than the two busiest layouts on the exterior drives. Give just
+// those two a lower first step. A later growth still doubles as usual.
+fn nvf_mesh_limit_mb(value: Option<&str>) -> Option<u64> {
+    value
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|v| (96..=256).contains(v))
+}
+
+fn nvf_mesh_first_size(
+    usual: u64,
+    usage: BufferUsages,
+    stride: u64,
+    limit_mb: Option<u64>,
+) -> u64 {
+    if (usage == BufferUsages::INDEX && stride == 4)
+        || (usage == BufferUsages::VERTEX && stride == 72)
+    {
+        limit_mb.map_or(usual, |mb| usual.min(mb << 20))
+    } else {
+        usual
+    }
+}
+
 /// Returns a string describing the given buffer usages.
 fn buffer_usages_to_str(buffer_usages: BufferUsages) -> &'static str {
     if buffer_usages.contains(BufferUsages::VERTEX) {
@@ -1320,6 +1352,27 @@ fn buffer_usages_to_str(buffer_usages: BufferUsages) -> &'static str {
 mod tests {
     use super::*;
     use crate::test_utils::create_dummy_device;
+
+    #[test]
+    fn nvf_mesh_limit_only_lowers_the_two_selected_first_steps() {
+        let limit = nvf_mesh_limit_mb(Some(" 112 "));
+        assert_eq!(limit, Some(112));
+        for value in [None, Some("95"), Some("257"), Some("0"), Some("112MiB")] {
+            assert_eq!(nvf_mesh_limit_mb(value), None);
+        }
+        let v = BufferUsages::VERTEX;
+        let i = BufferUsages::INDEX;
+        for (usage, stride) in [(i, 4), (v, 72)] {
+            let first = |size: u64, mb| nvf_mesh_first_size(size << 20, usage, stride, mb);
+            assert_eq!(first(192, None), 192 << 20);
+            assert_eq!(first(192, limit), 112 << 20);
+            assert_eq!(first(96, limit), 96 << 20);
+            assert_eq!(first(0, limit), 0);
+        }
+        for (usage, stride) in [(v, 48), (v, 56), (v, 64), (i, 2), (v, 4), (BufferUsages::STORAGE, 72)] {
+            assert_eq!(nvf_mesh_first_size(192 << 20, usage, stride, limit), 192 << 20);
+        }
+    }
 
     /// A [`SlabItem`] for tests, keyed by a plain integer.
     struct TestItem;

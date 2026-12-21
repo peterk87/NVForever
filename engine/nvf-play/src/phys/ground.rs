@@ -59,7 +59,7 @@ pub(super) struct Arrivals(Vec<Ready>);
 impl Arrivals {
     pub(super) fn remember(&mut self, params: &PhysParams, p: &super::Prepared) {
         static KEEP: OnceLock<bool> = OnceLock::new();
-        if !*KEEP.get_or_init(|| std::env::var("NVF_PLAY_TEST_KEEP_GROUND").is_ok_and(|s| s.trim() == "1")) {
+        if !*KEEP.get_or_init(|| std::env::var("NVF_PLAY_TEST_KEEP_GROUND").ok().is_none_or(|s| s.trim() == "1")) {
             return;
         }
         let (PhysCell::Exterior(x, y), Some(s), Some(t)) = (p.cell, &p.surface, &p.terrain) else { return };

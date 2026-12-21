@@ -111,7 +111,8 @@ impl StaticTransformOptimizations {
 pub fn mark_dirty_trees(
     changed: Query<Entity, Or<(Changed<Transform>, Changed<ChildOf>, Added<GlobalTransform>)>>,
     mut orphaned: RemovedComponents<ChildOf>,
-    mut transforms: Query<&mut TransformTreeChanged>,
+    #[cfg(not(feature = "multi_threaded"))] mut transforms: Query<&mut TransformTreeChanged>,
+    #[cfg(feature = "multi_threaded")] mut transforms: Query<(&mut TransformTreeChanged, Option<&ChildOf>)>,
     parents: Query<&ChildOf>,
     static_optimizations: Res<StaticTransformOptimizations>,
     // Cached allocations for multi-threaded parallel implementation
@@ -173,9 +174,9 @@ pub fn mark_dirty_trees(
         // channels per leaf. The query upper bound includes every matching
         // table row before change filtering, without inspecting any ticks.
         let pending = changed.iter();
-        if pending.size_hint().1.is_some_and(|rows| rows <= 24_576) {
+        if pending.size_hint().1.is_some_and(|rows| rows <= 30_000) {
             for entity in orphaned.read() {
-                if let Ok(mut tree) = transforms.get_mut(entity) {
+                if let Ok((mut tree, _)) = transforms.get_mut(entity) {
                     tree.set_changed();
                 }
             }
@@ -191,12 +192,14 @@ pub fn mark_dirty_trees(
                     break;
                 }
                 *visited |= bit;
-                if let Ok(mut tree) = transforms.get_mut(entity) {
-                    tree.set_changed();
-                }
-                let Ok(parent) = parents.get(entity) else {
-                    break;
+                let parent = match transforms.get_mut(entity) {
+                    Ok((mut tree, parent)) => {
+                        tree.set_changed();
+                        parent
+                    }
+                    Err(_) => parents.get(entity).ok(),
                 };
+                let Some(parent) = parent else { break };
                 entity = parent.parent();
             });
             for word in shared_bitset.iter_mut() {
@@ -219,7 +222,7 @@ pub fn mark_dirty_trees(
                 let fut = async move {
                     while let Ok(mut chunk) = consumer_rx.recv().await {
                         for entity in chunk.drain() {
-                            if let Ok(mut tree) = transforms.get_mut(entity) {
+                            if let Ok((mut tree, _)) = transforms.get_mut(entity) {
                                 tree.set_changed();
                             }
                         }
@@ -245,18 +248,12 @@ pub fn mark_dirty_trees(
                                     let word = idx / 64;
                                     let bit = 1u64 << (idx % 64);
 
-                                    #[expect(
-                                        clippy::redundant_else,
-                                        reason = "Without the else, fails to compile due to async"
-                                    )]
-                                    if word < shared_bitset.len()
-                                        && shared_bitset[word].fetch_or(bit, Ordering::Relaxed)
-                                            & bit
-                                            != 0
-                                    {
-                                        // Common path: atomic OR into the shared bitset.
-                                        // If the entity was already visited, we can stop climbing.
-                                        break 'traverse_hierarchy;
+                                    if word < shared_bitset.len() {
+                                        let previous =
+                                            shared_bitset[word].fetch_or(bit, Ordering::Relaxed);
+                                        if previous & bit != 0 {
+                                            break 'traverse_hierarchy;
+                                        }
                                     } else {
                                         // Overflow: entity index exceeds shared bitset capacity.
                                         // Use a per-task local bitset for intra-task early exit.

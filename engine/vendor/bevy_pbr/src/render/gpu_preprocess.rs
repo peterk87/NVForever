@@ -42,7 +42,7 @@ use bevy_render::{
         IndirectParametersBuildJob, IndirectParametersBuildJobs, IndirectParametersIndexed,
         IndirectParametersMetadata, IndirectParametersNonIndexed,
         LatePreprocessWorkItemIndirectParameters, PreprocessWorkItem, PreprocessWorkItemBuffers,
-        SceneUnpackingBuffers, SceneUnpackingBuffersKey, SceneUnpackingClassBuffers,
+        nvf_packed_bins, SceneUnpackingBuffers, SceneUnpackingBuffersKey, SceneUnpackingClassBuffers,
         UntypedPhaseBatchedInstanceBuffers,
         UntypedPhaseIndirectParametersBuffers,
     },
@@ -431,9 +431,9 @@ pub struct ViewPhaseBinUnpackingBindGroups {
     /// none).
     non_indexed: Vec<ViewPhaseBinUnpackingBindGroup>,
     /// The cached bind groups for the indexed meshes, keyed by bound buffers.
-    indexed_cache: SceneUnpackingBindGroupCache<6>,
+    indexed_cache: SceneUnpackingBindGroupCache<7>,
     /// The cached bind groups for the non-indexed meshes, keyed by bound buffers.
-    non_indexed_cache: SceneUnpackingBindGroupCache<6>,
+    non_indexed_cache: SceneUnpackingBindGroupCache<7>,
 }
 
 /// The bind group for the `unpack_bins` shader for a single combination of
@@ -611,7 +611,7 @@ mod scene_unpacking_cache_tests {
 
     #[test]
     fn bin_unpacking_cache_reuses_invalidates_and_evicts() {
-        exercise_cache::<6>();
+        exercise_cache::<7>();
     }
 
     #[test]
@@ -889,6 +889,9 @@ pub fn allocate_uniforms(
     nvf_preprocessing_support: Res<GpuPreprocessingSupport>,
     mut render_context: RenderContext,
 ) {
+    if nvf_packed_bins() {
+        return;
+    }
     // NVForever: run only once the whole preprocessing chain exists (`pipelines_are_loaded`).
     if !preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &nvf_preprocessing_support) {
         return;
@@ -1575,7 +1578,7 @@ pub(crate) enum NvfIndirectPass {
 
 fn nvf_draw_phases() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NVF_PLAY_TEST_DRAW_PHASES").is_ok_and(|v| v.trim() == "1"))
+    *ON.get_or_init(|| std::env::var("NVF_PLAY_TEST_DRAW_PHASES").ok().is_none_or(|v| v.trim() == "1"))
 }
 
 fn nvf_needs_indirect(pass: NvfIndirectPass, phase: core::any::TypeId) -> bool {
@@ -2100,7 +2103,7 @@ impl FromWorld for PreprocessPipelines {
         );
         let bin_unpacking_bind_group_layout = BindGroupLayoutDescriptor::new(
             "bin unpacking bind group layout",
-            &bin_unpacking_bind_group_layout_entries,
+            &bin_unpacking_bind_group_layout_entries[..if nvf_packed_bins() { 7 } else { 6 }],
         );
         let uniform_allocation_bind_group_layout = BindGroupLayoutDescriptor::new(
             "uniform allocation bind group layout",
@@ -2284,7 +2287,7 @@ fn gpu_occlusion_culling_bind_group_layout_entries() -> DynamicBindGroupLayoutEn
 
 /// Creates and returns bind group layout entries for the GPU bin unpacking
 /// shader (`unpack_bins`).
-fn bin_unpacking_bind_group_layout_entries() -> BindGroupLayoutEntries<6> {
+fn bin_unpacking_bind_group_layout_entries() -> BindGroupLayoutEntries<7> {
     // NVForever merged scene unpacking: the batch sets are read from a storage
     // array of jobs and a workgroup-to-job table instead of a uniform with a
     // dynamic offset per batch set.
@@ -2308,6 +2311,8 @@ fn bin_unpacking_bind_group_layout_entries() -> BindGroupLayoutEntries<6> {
             // @group(0) @binding(5) var<storage>
             // bin_index_to_bin_metadata_index: array<u32>;
             storage_buffer_read_only::<u32>(false),
+            // @binding(6) is included only for packed offsets.
+            storage_buffer::<IndirectParametersMetadata>(false),
         ),
     )
 }
@@ -2575,7 +2580,11 @@ impl SpecializedComputePipeline for BinUnpackingPipeline {
             label: Some("bin unpacking".into()),
             layout: vec![self.bind_group_layout.clone()],
             shader: self.shader.clone(),
-            shader_defs: vec![],
+            shader_defs: if nvf_packed_bins() {
+                vec!["NVF_PACKED_BINS".into()]
+            } else {
+                vec![]
+            },
             ..default()
         }
     }
@@ -4148,7 +4157,7 @@ fn create_bin_unpacking_bind_groups(
     view_entity: &RetainedViewEntity,
 ) {
     // We run the bin unpacking shader once per phase, so loop over all phases.
-    for phase_type_id in indirect_parameters_buffers.keys() {
+    for (phase_type_id, phase) in indirect_parameters_buffers.iter() {
         // Fetch the buffers we need.
         let Some(phase_batched_instance_buffers) = phase_instance_buffers.get(phase_type_id) else {
             continue;
@@ -4203,6 +4212,18 @@ fn create_bin_unpacking_bind_groups(
                 false,
             ),
         ] {
+            let metadata = if nvf_packed_bins() {
+                let Some(buffer) = (if indexed {
+                    phase.indexed.metadata_buffer()
+                } else {
+                    phase.non_indexed.metadata_buffer()
+                }) else {
+                    continue;
+                };
+                Some(buffer)
+            } else {
+                None
+            };
             if let Some(work_items) = work_items
                 && let Some(bind_group) = create_bin_unpacking_bind_group(
                     render_device,
@@ -4210,6 +4231,7 @@ fn create_bin_unpacking_bind_groups(
                     pipeline_cache,
                     class,
                     work_items,
+                    metadata,
                     indexed,
                     cache,
                 )
@@ -4228,8 +4250,9 @@ fn create_bin_unpacking_bind_group(
     pipeline_cache: &PipelineCache,
     class: &SceneUnpackingClassBuffers,
     work_item_buffer: &Buffer,
+    metadata: Option<&Buffer>,
     indexed: bool,
-    cache: &mut SceneUnpackingBindGroupCache<6>,
+    cache: &mut SceneUnpackingBindGroupCache<7>,
 ) -> Option<ViewPhaseBinUnpackingBindGroup> {
     if class.is_empty() {
         return None;
@@ -4257,6 +4280,8 @@ fn create_bin_unpacking_bind_group(
         work_item_buffer.id(),
         bin_metadata.id(),
         bin_indices.id(),
+        // The disabled variant has six bindings for the whole process.
+        metadata.unwrap_or(work_item_buffer).id(),
     ];
     let bind_group = cache.get_or_create(buffers, || {
         render_device.create_bind_group(
@@ -4286,7 +4311,9 @@ fn create_bin_unpacking_bind_group(
                 // @group(0) @binding(5) var<storage>
                 // bin_index_to_bin_metadata_index: array<u32>;
                 bin_indices.as_entire_binding(),
-            )),
+                // @binding(6) is only present in the packed pipeline.
+                metadata.unwrap_or(work_item_buffer).as_entire_binding(),
+            ))[..if metadata.is_some() { 7 } else { 6 }],
         )
     });
     Some(ViewPhaseBinUnpackingBindGroup {
@@ -4306,6 +4333,9 @@ fn create_uniform_allocation_bind_groups(
     scene_unpacking_buffers: &SceneUnpackingBuffers,
     view_entity: &RetainedViewEntity,
 ) {
+    if nvf_packed_bins() {
+        return;
+    }
     for (phase_type_id, phase_indirect_parameters_buffers) in indirect_parameters_buffers.iter() {
         let Some(view_phase_bin_unpacking_buffers) = scene_unpacking_buffers
             .view_phase_buffers
