@@ -948,6 +948,9 @@ decides what the next query refresh costs.
   `PhysState::add_npc` reads the drawn ground with the same vertical ray as before, but
   before `add_character`: adding marks `DirtyBy::Bodies`, so the ray used to rebuild the
   whole broad and narrow phase inside the add for a ground that leaves characters out.
+  Stand and reach probes (`player/safe.rs`) use `queries_no_hitvol` with their existing
+  layer filter; terrain and land-texture script casts query past actors and dynamic
+  bodies (`no_actors`, `no_dynamic`) and select the first terrain hit (#5401).
   [design: `engine/nvf-play/src/phys.rs`, `crates/fnv-phys/src/world.rs`; observed: test
   `adding_an_actor_reads_the_drawn_ground_without_a_query_rebuild` counts the refreshes,
   and the same ray after the add does rebuild the world.]

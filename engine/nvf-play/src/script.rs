@@ -849,7 +849,8 @@ fn with_ray_and_p2b<R>(
             }),
             // The terrain's own hit, past anything standing on it.
             fnv_game::ray::CastKind::Terrain | fnv_game::ray::CastKind::LandTexture => {
-                w.queries().ray_all(a, d, len, &fnv_phys::world::Filter::default()).into_iter().find(|h| matches!(h.owner, fnv_phys::world::Owner::Terrain { .. }))
+                let terrain = fnv_phys::world::Filter { no_actors: true, no_dynamic: true, ..Default::default() };
+                w.queries_no_hitvol().ray_all(a, d, len, &terrain).into_iter().find(|h| matches!(h.owner, fnv_phys::world::Owner::Terrain { .. }))
             }
         };
         if kind == fnv_game::ray::CastKind::LandTexture {
