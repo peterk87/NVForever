@@ -371,9 +371,10 @@ the bullet and note the ruling in the spec it links to.
   at 300 units/s; not again for 3 s; put on the marker, or 64 units beside it when taken.
   A Guard that continues during combat, a creature that cannot open doors, a fleeing or
   Alert/Lost actor stays behind. Rule otherwise and the delay, the reach or who is
-  eligible changes; e.g. only melee fighters, or no follower past a short reach. Across a
-  seamless door (the NVF row) fighters still stay behind, as smoke `seamless-door-chase`
-  holds: should they follow there too?
+  eligible changes; e.g. only melee fighters, or no follower past a short reach. Seamless
+  doors (the NVF row) now follow the same pursuit rule as classic load doors (moving the
+  pursuer out of the staged place into the current place, cancelling immediately if you
+  step back before it crosses).
   ([combat-door-pursuit.md](spec-notes/combat-door-pursuit.md) §2).
 - **A save made inside a trigger does not enter the trigger again on load (#7353).**
   [design] Ours keeps who is inside each trigger with the save

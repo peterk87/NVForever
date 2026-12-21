@@ -10915,7 +10915,7 @@ impl<'a> Game<'a> {
                 if enter_cell {
                     self.player_entered(cell);
                 }
-                self.bring_through_door(Some(target), from);
+                self.bring_through_door(target, from, false);
             }
             Outcome::Teleported { cell, pos, .. } => self.note_relocated(actor, cell, pos),
             // A placed mine disarmed by the player gives its XP (`crate::experience`).
@@ -10939,26 +10939,26 @@ impl<'a> Game<'a> {
     /// (docs/design/seamless-doors.md) [design, #5771]: what its activation left out
     /// ([`Game::default_activation_by_hand_with`], `defer_door`) happens now that the
     /// engine has moved the player: the door's arrival ([`Game::arrived_through`], its own
-    /// XTEL's No Alarm), the cell entered ([`Game::player_entered`]) and the teammates and
+    /// XTEL's No Alarm), the cell entered ([`Game::player_entered`]), the teammates and
     /// followers who come along from `from` ([`Game::bring_teammates`]: the player's cell and
-    /// position before the crossing), as through a door behind a loading screen. Returns how
-    /// many came along.
+    /// position before the crossing), and the fighters pursuing the player near `door`
+    /// ([`Game::note_door_pursuers`], #5580), as through a door behind a loading screen.
+    /// Returns how many teammates/followers came along.
     pub fn complete_door_crossing(&mut self, door: FormId, cell: Option<FormId>, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
         self.arrived_through(door, cell);
         self.player_entered(cell);
-        // No fighter follows across a seamless door yet: the place left stays staged
-        // behind it, and its fighters stay there (smoke `seamless-door-chase`;
-        // docs/spec-notes/combat-door-pursuit.md §3) [design, #5580].
-        self.bring_through_door(None, from)
+        self.bring_through_door(door, from, true)
     }
 
     /// [`Game::bring_teammates`] after the player went through a door, logged: how many
-    /// came. Through the load door `door` (behind a loading screen), the fighters pursuing
-    /// the player near it are noted to follow after a delay ([`Game::note_door_pursuers`],
-    /// #5580).
-    fn bring_through_door(&mut self, door: Option<FormId>, from: Option<(Option<FormId>, [f32; 3])>) -> usize {
+    /// came. Through the load door `door` (classic loading screen or seamless crossing), the
+    /// fighters pursuing the player near it are noted to follow after a delay
+    /// ([`Game::note_door_pursuers`] / [`Game::note_seamless_door_pursuers`], #5580).
+    fn bring_through_door(&mut self, door: FormId, from: Option<(Option<FormId>, [f32; 3])>, seamless: bool) -> usize {
         let brought = self.bring_teammates(from).len();
-        if let Some(door) = door {
+        if seamless {
+            self.note_seamless_door_pursuers(door, from);
+        } else {
             self.note_door_pursuers(door, from);
         }
         if brought > 0 {

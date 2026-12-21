@@ -2402,6 +2402,52 @@ fn hand_off_body(commands: &mut Commands, (spawned, root): (&mut bool, &mut Opti
     faded
 }
 
+/// [design, #5771 / #5580] If a resident's spawned body hangs under `other` (the other live
+/// place's root across a seamless door), despawn it and clear `(spawned, root)` so the next
+/// [`nav::show_actor`] call draws a single fresh body under the resident's new place root
+/// with that root's `PlaceLayered` slot and `RenderLayers`. Returns `true` when handed off.
+fn clear_other_place_body(
+    commands: &mut Commands,
+    other: Entity,
+    roots: &Query<(Entity, &RefVisual, &ChildOf)>,
+    (spawned, root): (&mut bool, &mut Option<Entity>),
+) -> bool {
+    let Some(body) = (*root).filter(|_| *spawned) else { return false };
+    if !roots.get(body).is_ok_and(|(_, _, p)| p.parent() == other) {
+        return false;
+    }
+    commands.entity(body).despawn();
+    *spawned = false;
+    *root = None;
+    true
+}
+
+/// Update the turn-rate diagnostic (`fastest_turn`, `snaps`) from the previous frame's
+/// `last_drawn` pose and this frame's AI pose when `drawn_now` holds.
+fn record_turn_rate(
+    fastest_turn: &mut (f32, String),
+    snaps: &mut usize,
+    label: &str,
+    last_drawn: &mut Option<(f32, [f32; 3])>,
+    drawn_now: bool,
+    (feet, heading, dt): ([f32; 3], f32, f32),
+) {
+    *last_drawn = match (*last_drawn, drawn_now) {
+        (Some((h, at)), true) => {
+            if dt > 0.0 && (at[0] - feet[0]).hypot(at[1] - feet[1]) < 100.0 {
+                let rate = fnv_nav::follow::heading_delta(h, heading).abs() / dt;
+                if rate > fastest_turn.0 {
+                    *fastest_turn = (rate, label.to_string());
+                }
+                *snaps += usize::from(rate > SNAP_TURN);
+            }
+            Some((heading, feet))
+        }
+        (None, true) => Some((heading, feet)),
+        (_, false) => None,
+    };
+}
+
 /// A conversation, a SayTo line between two actors or a greeting holds `actor` where it
 /// stands (`Core::think`).
 fn held_by_talk(game: &Game, ai: &Ai, actor: FormId) -> bool {
@@ -2837,9 +2883,11 @@ impl Core {
             let place = game.world.peek(id).map(|s| (s.cell, s.pos));
             let cell = place.and_then(|p| p.0).map_or_else(|| "no cell".to_string(), |c| game.data.name(c));
             let pos = place.map_or([0.0; 3], |p| p.1);
-            // A teammate the player's change of cells brought along (`fnv_game::followers`).
+            // A teammate, follower, or door pursuer brought along (`fnv_game::followers`,
+            // `fnv_game::door_pursuit`).
             let why = match game.brought_along.remove(&id) {
                 true if game.is_teammate(id) => "with the player (teammate)",
+                true if game.door_pursuits.came_through.contains_key(&id) => "following the player through a door",
                 true => "with the player (follower)",
                 false => "by a script (MoveTo)",
             };
@@ -5213,23 +5261,21 @@ pub fn drive(
         if !visible {
             door_fades.fade_in.remove(&r.actor.0);
         }
+        // [design, #5771 / #5580] Its body under the other place's root (a script moved it
+        // across a door both of whose places are drawn, or a pursuer followed through a
+        // seamless door): drop that body and reset `last_drawn` BEFORE the turn diagnostic
+        // so a cross-place handoff at shared coordinates (e.g. Bison Steve floors) cannot
+        // contaminate `fastest_turn` or `snaps`; `show_actor` below draws the fresh body.
+        if let Some((staged_e, _)) = staged_place {
+            let other = if place_root == root { staged_e } else { root };
+            if clear_other_place_body(&mut commands, other, &roots, (&mut r.spawned, &mut r.root)) {
+                r.last_drawn = None;
+            }
+        }
         // How fast its drawn body turns (the turn summary): the AI's heading of an actor
         // drawn in this frame and the last, not on furniture, not through a door.
         let drawn_now = visible && r.spawned && !on;
-        r.last_drawn = match (r.last_drawn, drawn_now) {
-            (Some((h, at)), true) => {
-                if dt > 0.0 && (at[0] - w.feet[0]).hypot(at[1] - w.feet[1]) < 100.0 {
-                    let rate = fnv_nav::follow::heading_delta(h, w.heading).abs() / dt;
-                    if rate > core.fastest_turn.0 {
-                        core.fastest_turn = (rate, r.label.clone());
-                    }
-                    core.snaps += usize::from(rate > SNAP_TURN);
-                }
-                Some((w.heading, w.feet))
-            }
-            (None, true) => Some((w.heading, w.feet)),
-            (_, false) => None,
-        };
+        record_turn_rate(&mut core.fastest_turn, &mut core.snaps, &r.label, &mut r.last_drawn, drawn_now, (w.feet, w.heading, dt));
         // A fighter is drawn turning to face its target (its legs walk the way it goes
         // in its own axes: strafing, backing away); afterwards it turns back to its
         // walker's heading, at twice the walking turn rate. Locked on a target it sees
@@ -5258,15 +5304,6 @@ pub fn drive(
                 if off <= FRAC_PI_4 {
                     core.cover_moves[1] += dt;
                 }
-            }
-        }
-        // [design, #5771] Its body under the other place's root (a script moved it across a
-        // door both of whose places are drawn): that body goes, drawn anew under its own.
-        if let (Some((staged_e, _)), Some(body)) = (staged_place, r.root.filter(|_| r.spawned)) {
-            let other = if place_root == root { staged_e } else { root };
-            if roots.get(body).is_ok_and(|(_, _, p)| p.parent() == other) {
-                let who = nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe: false, air: false, jumped: false, at_once: r.at_once };
-                let _ = nav::show_actor(&mut commands, root, false, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut r.spawned, &mut r.root), (feet, heading), false, dt);
             }
         }
         if time_budget.is_some() && wanted {
@@ -6523,6 +6560,169 @@ pub(crate) mod tests {
         assert_eq!(state, (true, Some(stray)));
         assert_eq!(app.world().get::<Transform>(stray).unwrap().translation, Vec3::from_array(feet));
         assert_eq!(bodies(&mut app, world_root), (vec![stray], vec![stray]));
+    }
+
+    /// #5580 / #5771: a pursuing actor moving out of a still-staged place (`StagedRoot`,
+    /// slot B) into the current place (`WorldRoot`, slot C) despawns its staged-slot body,
+    /// spawns one fresh body under `WorldRoot`, updates `PlaceLayered` to the current slot
+    /// (zero stale-slot ghosts), and leaves `StagedActors` so combat/hitvols/detection pick
+    /// it up cleanly with zero duplicates.
+    #[test]
+    fn a_pursuer_crossing_from_staged_to_current_place_updates_root_slot_and_staged_actors() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::prelude::*;
+        use crate::place_layers::{self, PlaceLayered, PlaceRoot, PlaceSlots, Slot};
+        use crate::world::{self, StagedRoot, StagedStreamer, Streamer, WorldRoot};
+        use nvf_play::RefVisual;
+
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.init_resource::<crate::readahead::ReadAhead>()
+            .init_resource::<nvf_play::seamless::StagedActors>()
+            .insert_resource(PlaceSlots { current: Slot::C, staged: Some(Slot::B) })
+            .insert_resource(StagedStreamer(Streamer {
+                radius: 1, loaded: default(), fades: default(), fade_secs: 0.0,
+                settled: true, arrival: None, per_frame: 1, spawning: default(), dying: default(),
+                ahead: default(), hide: default(), interior: None, light_scale: 1.0, managed: default(),
+                manage_actors: false, stats: default(), buffer: default(), centre: None,
+                waiting: default(), model_overrides: default(), travels: 0, coop_areas: default(),
+            }));
+        let current_root = app.world_mut().spawn((WorldRoot, PlaceRoot { slot: Slot::C }, Transform::default())).id();
+        let staged_root = app.world_mut().spawn((StagedRoot, PlaceRoot { slot: Slot::B }, Transform::default())).id();
+
+        let drive_one = |app: &mut App, place_root: Entity, other_root: Entity, state: (bool, Option<Entity>), feet: [f32; 3]| {
+            let next = app
+                .world_mut()
+                .run_system_once(
+                    move |mut commands: Commands,
+                          aw: Res<crate::actors::ActorWorld>,
+                          mut ahead: ResMut<crate::readahead::ReadAhead>,
+                          mut parts: ResMut<nvf_assets::actor::ActorParts>,
+                          mut models: nvf_assets::model::ModelCtx,
+                          roots: Query<(Entity, &RefVisual, &ChildOf)>,
+                          mut actors: Query<(&mut Transform, Option<&mut crate::locomotion::Locomotion>), Without<crate::furniture::OnFurniture>>| {
+                        let (mut spawned, mut root) = state;
+                        super::clear_other_place_body(&mut commands, other_root, &roots, (&mut spawned, &mut root));
+                        let mut stats = crate::actors::ActorStats::default();
+                        let who = crate::nav::Who { reference: bodies::BOYD, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: true, at_once: true };
+                        crate::nav::show_actor(&mut commands, place_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), (feet, 0.0), false, 1.0 / 60.0).unwrap();
+                        (spawned, root)
+                    },
+                )
+                .unwrap();
+            app.world_mut().run_system_once(place_layers::tag).unwrap();
+            app.world_mut().run_system_once(world::staged_actors).unwrap();
+            next
+        };
+
+        // 1. Actor stands in the staged place (Slot::B) while walking to the door.
+        let state = drive_one(&mut app, staged_root, current_root, (false, None), [100.0, 200.0, 0.0]);
+        let (true, Some(staged_body)) = state else { panic!("not drawn in staged place: {state:?}") };
+        assert_eq!(bodies::bodies(&mut app, staged_root), (vec![staged_body], vec![staged_body]));
+        assert_eq!(bodies::bodies(&mut app, current_root), (vec![staged_body], vec![]));
+        assert!(app.world().resource::<nvf_play::seamless::StagedActors>().0.contains(&bodies::BOYD), "in StagedActors while staged");
+        let staged_slots: Vec<Option<PlaceLayered>> = {
+            let w = app.world_mut();
+            w.query_filtered::<Option<&PlaceLayered>, With<Mesh3d>>().iter(w).map(|p| p.copied()).collect()
+        };
+        assert!(!staged_slots.is_empty() && staged_slots.iter().all(|s| *s == Some(PlaceLayered(Slot::B))), "meshes tagged Slot::B: {staged_slots:?}");
+
+        // 2. Door pursuit moves the actor into the current place (Slot::C).
+        let state = drive_one(&mut app, current_root, staged_root, state, [500.0, 600.0, 0.0]);
+        let (true, Some(current_body)) = state else { panic!("not redrawn in current place: {state:?}") };
+        assert_ne!(current_body, staged_body, "fresh body spawned under WorldRoot");
+        assert!(app.world().get_entity(staged_body).is_err(), "old staged-slot body despawned");
+        assert_eq!(bodies::bodies(&mut app, current_root), (vec![current_body], vec![current_body]), "single body under WorldRoot");
+        assert_eq!(bodies::bodies(&mut app, staged_root), (vec![current_body], vec![]), "no body left under StagedRoot");
+        assert!(!app.world().resource::<nvf_play::seamless::StagedActors>().0.contains(&bodies::BOYD), "removed from StagedActors");
+        let current_slots: Vec<Option<PlaceLayered>> = {
+            let w = app.world_mut();
+            w.query_filtered::<Option<&PlaceLayered>, With<Mesh3d>>().iter(w).map(|p| p.copied()).collect()
+        };
+        assert!(!current_slots.is_empty() && current_slots.iter().all(|s| *s == Some(PlaceLayered(Slot::C))), "meshes tagged Slot::C with no Slot::B ghosts: {current_slots:?}");
+    }
+
+    /// #5580 / #5771: handing a resident from `StagedRoot` to `WorldRoot` at coincident
+    /// coordinates (e.g. Bison Steve floors sharing XY) with a 180° heading change must
+    /// clear `last_drawn` before the turn diagnostic runs so `snaps` and `fastest_turn`
+    /// stay untouched.
+    #[test]
+    fn cross_place_handoff_at_coincident_coordinates_does_not_record_a_turn_snap() {
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::prelude::*;
+        use crate::place_layers::{PlaceRoot, PlaceSlots, Slot};
+        use crate::world::{StagedRoot, WorldRoot};
+        use nvf_play::RefVisual;
+
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.init_resource::<crate::readahead::ReadAhead>()
+            .insert_resource(PlaceSlots { current: Slot::C, staged: Some(Slot::B) });
+        let current_root = app.world_mut().spawn((WorldRoot, PlaceRoot { slot: Slot::C }, Transform::default())).id();
+        let staged_root = app.world_mut().spawn((StagedRoot, PlaceRoot { slot: Slot::B }, Transform::default())).id();
+
+        let shared_xy = [100.0, 200.0, 0.0];
+        let dt = 1.0 / 60.0;
+        let mut fastest_turn = (0.0f32, String::new());
+        let mut snaps = 0usize;
+        let mut last_drawn: Option<(f32, [f32; 3])> = None;
+
+        let step = |app: &mut App,
+                    place_root: Entity,
+                    other_root: Entity,
+                    state: (bool, Option<Entity>),
+                    heading: f32,
+                    last_drawn: &mut Option<(f32, [f32; 3])>,
+                    fastest_turn: &mut (f32, String),
+                    snaps: &mut usize| {
+            let mut next_last = *last_drawn;
+            let init_fastest = fastest_turn.clone();
+            let mut next_snaps = *snaps;
+            let next_state = app
+                .world_mut()
+                .run_system_once(
+                    move |mut commands: Commands,
+                          aw: Res<crate::actors::ActorWorld>,
+                          mut ahead: ResMut<crate::readahead::ReadAhead>,
+                          mut parts: ResMut<nvf_assets::actor::ActorParts>,
+                          mut models: nvf_assets::model::ModelCtx,
+                          roots: Query<(Entity, &RefVisual, &ChildOf)>,
+                          mut actors: Query<(&mut Transform, Option<&mut crate::locomotion::Locomotion>), Without<crate::furniture::OnFurniture>>| {
+                        let (mut spawned, mut root) = state;
+                        if super::clear_other_place_body(&mut commands, other_root, &roots, (&mut spawned, &mut root)) {
+                            next_last = None;
+                        }
+                        let mut next_fastest = init_fastest.clone();
+                        super::record_turn_rate(&mut next_fastest, &mut next_snaps, "Ganger", &mut next_last, spawned, (shared_xy, heading, dt));
+                        let mut stats = crate::actors::ActorStats::default();
+                        let who = crate::nav::Who { reference: bodies::BOYD, base: crate::outfits::tests::OTHER.0, creature: false, scale: 1.0, strafe: false, air: false, jumped: true, at_once: true };
+                        crate::nav::show_actor(&mut commands, place_root, true, Some(&aw), None, &mut ahead, &mut stats, &mut parts, &mut models, &roots, &mut actors, who, (&mut spawned, &mut root), (shared_xy, heading), false, dt).unwrap();
+                        (spawned, root, next_last, next_fastest, next_snaps)
+                    },
+                )
+                .unwrap();
+            *last_drawn = next_state.2;
+            *fastest_turn = next_state.3;
+            *snaps = next_state.4;
+            (next_state.0, next_state.1)
+        };
+
+        // Frame 1 & 2: spawn and draw in StagedRoot at shared_xy facing 0 rad.
+        let state = step(&mut app, staged_root, current_root, (false, None), 0.0, &mut last_drawn, &mut fastest_turn, &mut snaps);
+        let state = step(&mut app, staged_root, current_root, state, 0.0, &mut last_drawn, &mut fastest_turn, &mut snaps);
+        assert_eq!(last_drawn, Some((0.0, shared_xy)));
+        assert_eq!((snaps, fastest_turn.0), (0, 0.0));
+
+        // Frame 3 & 4: cross-place handoff to WorldRoot at the exact same coordinates facing PI rad.
+        let state = step(&mut app, current_root, staged_root, state, std::f32::consts::PI, &mut last_drawn, &mut fastest_turn, &mut snaps);
+        assert_eq!(last_drawn, None, "last_drawn cleared before turn diagnostic on handoff frame");
+        assert_eq!((snaps, fastest_turn.0), (0, 0.0), "cross-place handoff must not increment snaps or fastest_turn");
+        let _state = step(&mut app, current_root, staged_root, state, std::f32::consts::PI, &mut last_drawn, &mut fastest_turn, &mut snaps);
+        assert_eq!(last_drawn, Some((std::f32::consts::PI, shared_xy)), "fresh baseline established in WorldRoot");
+        assert_eq!((snaps, fastest_turn.0), (0, 0.0), "steady heading in WorldRoot keeps snaps and fastest_turn at zero");
+
+        // Control: the same 180° flip within the same place DOES register a snap.
+        super::record_turn_rate(&mut fastest_turn, &mut snaps, "Ganger", &mut last_drawn, true, (shared_xy, 0.0, dt));
+        assert_eq!(snaps, 1);
+        assert!(fastest_turn.0 > super::SNAP_TURN);
     }
 
     /// On a co-op host, another player's stand-in (a created actor of this world,

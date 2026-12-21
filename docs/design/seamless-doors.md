@@ -163,7 +163,7 @@ E on a load door, with the row on and no co-op session, goes one of three ways [
   temporal history (TAA, upscalers, motion) is cut (`SwapCount`). The player stands at the
   door's XTEL with its heading, the pitch kept; the game then completes the arrival
   (`Game::complete_door_crossing`: the door's arrival, the cell entered, teammates and
-  followers brought along).
+  followers brought along, and pursuing fighters noted to follow after a delay, #5580).
 - **Held**: the door loads ahead (§3) but its far side is not ready (nothing staged,
   another door staged, or still loading), or it is a place never drawn in this run. Its
   teleport is deferred too; its far side is staged at once, replacing anything else staged.

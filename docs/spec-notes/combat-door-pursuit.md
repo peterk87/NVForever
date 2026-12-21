@@ -33,10 +33,11 @@ code: `crates/fnv-game/src/door_pursuit.rs` (the bookkeeping and the move) and
 
 ## 2. What NVForever does
 
-When the player goes through a load door behind a loading screen (by hand or by a script's
-Activate: where `Game::bring_teammates` brings the teammates and followers along),
-each actor that is **pursuing the player** is noted as a **door pursuer** of that door
-(`Game::note_door_pursuers`). A pursuer:
+When the player goes through a load door — behind a loading screen or across a seamless
+door (by hand, `Game::complete_door_crossing`, or by a script's Activate: wherever
+`Game::bring_teammates` brings the teammates and followers along) — each actor that is
+**pursuing the player** is noted as a **door pursuer** of that door
+(`Game::note_door_pursuers`) [design]. A pursuer:
 
 1. is in the Combat state (not Alert or Lost), its combat target the player, and had the
    player **detected** at the crossing (the latest measurement in the Detected band): it
@@ -72,23 +73,28 @@ Then:
 - **It arrives fighting.** It keeps its awareness: the player stays its target, and its
   foes left in the other space are forgotten as a brought-along teammate's are
   (`Game::leave_foes_behind`). The engine takes it up as it takes up a teammate brought
-  along (`Game::brought_along`), and moves it onto the navmesh near the player if the
-  marker is off it (`brought_onto_navmesh`, #5860) [design].
+  along (`Game::brought_along`), moves it onto the navmesh near the player if the marker
+  is off it (`brought_onto_navmesh`, #5860), and across a seamless door where the place
+  left is still staged, despawns its staged-root body and spawns one fresh body under the
+  current place's root (`residents::clear_other_place_body`) so its `PlaceLayered` slot
+  and `StagedActors` membership update with no duplicates or stale-slot ghosts [design].
 - **No stacking.** It is put on the marker when nobody stands within
   `DOOR_PURSUIT_APART` (64 units) of it; otherwise beside the marker, to the left, then
   the right, one step of 64 units further for each, as teammates are put beside the
   player (`followers::BESIDE`'s pattern) [our choice: about two bodies' width, as
   `BROUGHT_APART`].
-- **Called off.** A noted pursuit is dropped when, at its due time, the player is no
-  longer in the destination's space (the player came back, or went on), the pursuer died,
-  was disabled, left combat or no longer has the player among its targets [design].
+- **Called off.** At a classic load door, a noted pursuit is checked at its due time and
+  dropped when the player is no longer in the destination's space (the player came back, or
+  went on), or the pursuer died, was disabled, restrained, left combat, already entered the
+  destination space, or no longer has the player among its targets [design]. Across a
+  seamless door (`DoorPursuit::seamless`, where the place left stays staged behind the door),
+  stale pursuits are dropped immediately (`Game::cancel_stale_door_pursuits`, checked on
+  crossings and every `Game::door_pursuit_tick`, without waiting for `earliest` or `latest`,
+  and also when the pursuer starts fleeing) so a staged fighter resumes fighting right away
+  if the player steps back [design].
 
 ## 3. Not built
 
-- Seamless doors (the NVF Seamless doors row, docs/design/seamless-doors.md): a fighter
-  still stays behind in the place left, staged behind the door (smoke
-  `seamless-door-chase` holds this). Following there needs the staged place's actor moved
-  out of it; it is for the owner (owner-review.md) [design].
 - A fighter that did **not** see the player go through (Lost, or Alert) searching nearby
   doors (`fCombatSearchCheckDoorMovingDistance`, `fCombatSearchCheckDoorMovingTime`,
   `iCombatSearchMaxSearchDoorFailure`): what the original does is not known [hypothesis

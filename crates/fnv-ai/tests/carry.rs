@@ -9846,3 +9846,133 @@ fn a_fighter_held_by_its_guard_package_does_not_follow_through_a_door() {
     run_taking_moves(&mut s, 4.0);
     assert_eq!(s.game.cell_of(loner), Some(FormId(CELL_A)));
 }
+
+/// Helper: simulate a seamless door crossing (`Game::complete_door_crossing`) from the
+/// player's current cell into `to_cell` at `to_pos` through `door`, leaving the old cell
+/// staged in the AI's high process.
+fn seamless_cross(s: &mut Sim, door: u32, to_cell: u32, to_pos: [f32; 3]) -> f64 {
+    let player = FormId::PLAYER_REF;
+    let from = s.game.world.peek(player).map(|p| (p.cell, p.pos));
+    {
+        let p = s.game.world.get(player).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(to_cell)), to_pos, [0.0; 3]);
+    }
+    s.game.complete_door_crossing(FormId(door), Some(FormId(to_cell)), from);
+    s.game.time
+}
+
+/// Seamless doors (#5580, #5771): a fighter fighting the player in the place left follows
+/// through a seamless crossing (`Game::complete_door_crossing`) after `DOOR_PURSUIT_DELAY`,
+/// runs to the door on the staged place's navmesh (`AiEvent::ToDoor`), arrives beside the
+/// player with `brought_along` set, and continues fighting in the destination cell.
+#[test]
+fn a_fighter_follows_the_player_through_a_seamless_door_after_a_delay() {
+    use fnv_game::door_pursuit::{DOOR_PURSUIT_APART, DOOR_PURSUIT_DELAY, DOOR_PURSUIT_RUN_SPEED};
+    const START_LONER: [f32; 3] = [350.0, 50.0, 0.0];
+    let f = fixture();
+    let mut s = sim(&f, &[R_LONER]);
+    let (loner, player) = (FormId(R_LONER), FormId::PLAYER_REF);
+    {
+        let p = s.game.world.get(player).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_A)), [60.0, 60.0, 0.0], [0.0; 3]);
+    }
+    assert!(s.game.start_combat(loner, player));
+    s.run(0.5);
+
+    let crossed = seamless_cross(&mut s, SCRIPT_DOOR, CELL_B, SCRIPT_DEST);
+    assert_eq!(s.game.door_pursuit(loner), Some(FormId(SCRIPT_DOOR)));
+    let mut came = None;
+    for _ in 0..12 {
+        run_taking_moves(&mut s, 0.5);
+        if came.is_none() && s.game.cell_of(loner) == Some(FormId(CELL_B)) {
+            came = Some(s.game.time - crossed);
+        }
+    }
+    let came = came.expect("the fighter followed through the seamless door into cell B");
+    let latest = DOOR_PURSUIT_DELAY + f64::from(dist(START_LONER, [0.0; 3]) / DOOR_PURSUIT_RUN_SPEED) + 0.5;
+    assert!(came >= DOOR_PURSUIT_DELAY && came <= latest, "came through {came:.1} s after crossing");
+    assert!(s.events(R_LONER).iter().any(|e| matches!(e, AiEvent::ToDoor { target, .. } if *target == player)), "ran to the door");
+    assert!(s.game.brought_along.contains(&loner));
+    assert!(s.game.awareness.state(loner).in_combat());
+    assert!(s.game.awareness.get(loner).is_some_and(|a| a.targets.contains_key(&player)));
+    assert_eq!(s.game.door_pursuit(loner), None);
+    let (at, pp) = (s.game.world.peek(loner).unwrap().pos, s.game.world.peek(player).unwrap().pos);
+    assert!(dist(at, pp) >= DOOR_PURSUIT_APART - 0.5, "{at:?} against the player at {pp:?}");
+}
+
+/// Stepping back across a seamless door into the staged place before `earliest`/`latest`
+/// cancels the pending pursuit immediately so the fighter does not keep running to the door
+/// past the player.
+#[test]
+fn a_seamless_door_pursuit_is_cancelled_immediately_when_the_player_steps_back() {
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(SCRIPT_DEST_DOOR)).unwrap().teleport = Some(fnv_sim::refs::Teleport {
+        door: FormId(SCRIPT_DOOR),
+        pos: [60.0, 60.0, 0.0],
+        rot: [0.0; 3],
+        no_alarm: false,
+    });
+    let mut s = sim(&f, &[R_LONER]);
+    let (loner, player) = (FormId(R_LONER), FormId::PLAYER_REF);
+    {
+        let p = s.game.world.get(player).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_A)), [60.0, 60.0, 0.0], [0.0; 3]);
+    }
+    assert!(s.game.start_combat(loner, player));
+    s.run(0.5);
+
+    seamless_cross(&mut s, SCRIPT_DOOR, CELL_B, SCRIPT_DEST);
+    assert_eq!(s.game.door_pursuit(loner), Some(FormId(SCRIPT_DOOR)));
+    run_taking_moves(&mut s, 0.5);
+    assert_eq!(s.game.cell_of(loner), Some(FormId(CELL_A)), "still on the staged side before delay");
+
+    // Step back across the partner door well before DOOR_PURSUIT_DELAY (1.7 s).
+    seamless_cross(&mut s, SCRIPT_DEST_DOOR, CELL_A, [60.0, 60.0, 0.0]);
+    assert_eq!(s.game.door_pursuit(loner), None, "cancelled immediately at step-back");
+    run_taking_moves(&mut s, 3.0);
+    assert_eq!(s.game.cell_of(loner), Some(FormId(CELL_A)), "stays fighting in cell A");
+    assert!(!s.game.brought_along.contains(&loner));
+    assert!(s.game.awareness.state(loner).in_combat());
+}
+
+/// A pursuer that just came through a seamless door is not dragged right back within
+/// `DOOR_PURSUIT_COOLDOWN`, and becomes eligible again once the cooldown elapses.
+#[test]
+fn a_seamless_door_pursuit_cooldown_prevents_door_thrashing() {
+    use fnv_game::door_pursuit::DOOR_PURSUIT_COOLDOWN;
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(SCRIPT_DEST_DOOR)).unwrap().teleport = Some(fnv_sim::refs::Teleport {
+        door: FormId(SCRIPT_DOOR),
+        pos: [60.0, 60.0, 0.0],
+        rot: [0.0; 3],
+        no_alarm: false,
+    });
+    let mut s = sim(&f, &[R_LONER]);
+    let (loner, player) = (FormId(R_LONER), FormId::PLAYER_REF);
+    {
+        let p = s.game.world.get(player).unwrap();
+        (p.cell, p.pos, p.rot) = (Some(FormId(CELL_A)), [60.0, 60.0, 0.0], [0.0; 3]);
+    }
+    assert!(s.game.start_combat(loner, player));
+    s.run(0.5);
+
+    seamless_cross(&mut s, SCRIPT_DOOR, CELL_B, SCRIPT_DEST);
+    run_taking_moves(&mut s, 4.0);
+    assert_eq!(s.game.cell_of(loner), Some(FormId(CELL_B)));
+
+    // Step back immediately while still inside DOOR_PURSUIT_COOLDOWN.
+    seamless_cross(&mut s, SCRIPT_DEST_DOOR, CELL_A, [60.0, 60.0, 0.0]);
+    assert_eq!(s.game.door_pursuit(loner), None, "cooldown blocks immediate re-pursuit");
+    run_taking_moves(&mut s, DOOR_PURSUIT_COOLDOWN + 0.5);
+    assert_eq!(s.game.cell_of(loner), Some(FormId(CELL_B)), "did not follow during cooldown");
+
+    // Return to CELL_B, re-engage, then cross back to CELL_A after cooldown has expired.
+    {
+        let p = s.game.world.get(player).unwrap();
+        (p.cell, p.pos) = (Some(FormId(CELL_B)), SCRIPT_DEST);
+    }
+    assert!(s.game.start_combat(loner, player));
+    s.run(0.2);
+    seamless_cross(&mut s, SCRIPT_DEST_DOOR, CELL_A, [60.0, 60.0, 0.0]);
+    assert_eq!(s.game.door_pursuit(loner), Some(FormId(SCRIPT_DEST_DOOR)), "eligible again after cooldown");
+}
