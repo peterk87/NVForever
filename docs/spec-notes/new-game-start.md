@@ -67,3 +67,14 @@ so the written lines match a fresh game (code: `GameStart::parse` in
 - #3229 asked the launcher to clear or flag those lines. The card flags them
   (`start::ttw_missing` in `crates/nvf-launcher/src/start.rs`), and TTW off clears them in
   one step: it writes the base game's two values above over TTW's.
+
+## A co-op guest's game (#9353)
+
+- A co-op guest's game, or one the host is welcoming, never starts the start quest, whatever
+  `sCharGenQuest` names [design: a guest plays the host's world with a character of its own].
+  The NewGame event still runs (code: `opening_starts` in `engine/nvf-play/src/script.rs`).
+- Why it matters: split screen's player 2 opens on its main menu over a held new game, joins
+  the host's lobby there, and gets a copy of the host's `NVForever.ini`. Its scripts run under
+  that menu while the host plays. With TTW's `001FFFF8`, TTW's start quest moved player 2 to
+  TTW's start and opened its message boxes over the character picker [observed:
+  TaleOfTwoWastelands.esm with the TTW masters, player 2's run log, 2026-12-21].
