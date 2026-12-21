@@ -341,6 +341,33 @@ struct HudTiles<'w> {
     bars: Option<Res<'w, crate::hud::HudView>>,
     compass: Option<Res<'w, crate::compass::CompassView>>,
     glance: Option<Res<'w, crate::pipboy::glance::Glance>>,
+    menus_hidden: Option<Res<'w, crate::free_cam::MenusHidden>>,
+}
+
+/// `tm` (ToggleMenus, `crate::free_cam::MenusHidden`) on the tile HUD: what
+/// `free_cam::hide_menus` hides of the hand-built HUD is not shown, the corners with the
+/// compass, the crippled limbs, the need words and the meters, the crosshair and its
+/// prompt, the enemy's bar, the corner and quest messages; the subtitles stay, as the
+/// hand-built ones do [design, #9271].
+pub(crate) fn menus_hidden(shown: fnv_game::ui_hud::Shown) -> fnv_game::ui_hud::Shown {
+    fnv_game::ui_hud::Shown {
+        corners: false,
+        sneak: false,
+        reticle: false,
+        enemy: false,
+        quests: false,
+        messages: false,
+        info: false,
+        location: false,
+        xp: false,
+        radiation: false,
+        breath: false,
+        limbs: false,
+        needs: false,
+        ammo_label: false,
+        condition: false,
+        ..shown
+    }
 }
 
 impl HudTiles<'_> {
@@ -390,7 +417,7 @@ impl HudTiles<'_> {
         let needs = need(RAD_LEVEL)
             || (hardcore && [DEHYDRATION, HUNGER, SLEEP_DEPRIVATION].into_iter().any(need))
             || self.player_limbs.as_ref().is_some_and(|l| (25..=30).any(|code| l.crippled(code)));
-        fnv_game::ui_hud::Shown {
+        let shown = fnv_game::ui_hud::Shown {
             root,
             aiming: playing && self.zoom.as_ref().is_some_and(|z| z.aimed),
             corners,
@@ -412,6 +439,11 @@ impl HudTiles<'_> {
             needs: corners && needs,
             ammo_label: corners && weapon.ammo.is_some() && weapon.abbrev.as_ref().is_some_and(|s| !s.is_empty()),
             condition: corners && weapon.condition.is_some(),
+        };
+        if self.menus_hidden.as_ref().is_some_and(|h| h.0) {
+            menus_hidden(shown)
+        } else {
+            shown
         }
     }
 
@@ -1322,6 +1354,37 @@ pub(crate) fn install_quantity_writer_for_touch_tests(app:&mut App) {
 mod tests {
     use super::*;
     use fnv_ui::{MemSource, Ui};
+
+    /// `tm` hides the crippled limbs and the need words of the tile HUD with the rest of
+    /// what the hand-built `tm` hides; the menu root and the subtitles stay (#9271).
+    #[test]
+    fn tm_hides_the_tile_limbs_and_need_words() {
+        let all = fnv_game::ui_hud::Shown {
+            root: true,
+            aiming: true,
+            corners: true,
+            sneak: true,
+            reticle: true,
+            enemy: true,
+            quests: true,
+            messages: true,
+            subtitles: true,
+            info: true,
+            location: true,
+            xp: true,
+            radiation: true,
+            breath: true,
+            limbs: true,
+            needs: true,
+            ammo_label: true,
+            condition: true,
+        };
+        let hidden = menus_hidden(all);
+        assert!(!hidden.limbs && !hidden.needs);
+        assert!(!hidden.corners && !hidden.reticle && !hidden.info && !hidden.enemy && !hidden.messages && !hidden.quests && !hidden.location);
+        assert!(!hidden.xp && !hidden.radiation && !hidden.breath && !hidden.sneak && !hidden.ammo_label && !hidden.condition);
+        assert!(hidden.root && hidden.subtitles && hidden.aiming);
+    }
 
     #[test]
     fn string_metrics_install_when_source_arrives_and_again_after_restore() {

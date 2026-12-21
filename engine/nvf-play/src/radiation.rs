@@ -346,7 +346,7 @@ fn geiger(
 }
 
 #[derive(Component)]
-struct MeterRoot;
+pub(crate) struct MeterRoot;
 #[derive(Component)]
 struct Texts;
 #[derive(Component)]
