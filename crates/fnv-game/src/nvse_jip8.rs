@@ -341,6 +341,30 @@ impl Game<'_> {
         Some(group.iter().find(|(s, _)| s == sub.as_bytes()).and_then(|(_, v)| v.as_str()).unwrap_or_default().to_string())
     }
 
+    /// The body-part data (PNAM) of creature `actor`'s base: the creature its leveled
+    /// list picked for it, or its Model/Animation template's, for a placed one; `None` for
+    /// an NPC, whose parts come from its race [documented: xEdit CREA PNAM Body Part
+    /// Data; GECK wiki Category:NPC, Template Data, Model/Animation].
+    pub fn creature_body_part_data(&self, actor: FormId) -> Option<FormId> {
+        let base = self.source_following(actor, |d| d.template_model).map(|(id, _)| id).or_else(|| crate::functions::base_of(self, actor))?;
+        match crate::nvse::record_value(self, base, "PNAM", "") {
+            Some(XVal::Ref(b)) if self.data.sig(base) == Some(*b"CREA") => Some(FormId(b)),
+            _ => None,
+        }
+    }
+
+    /// The name (BPTN) of creature `actor`'s part at hit `location` (GetHitLocation's
+    /// numbering, the part's BPND part_type), SetBodyPartName's change first; `None`
+    /// for an NPC, an unknown location or a part without a name (#9476: a
+    /// radscorpion's Stinger lowers the head's condition but is named "Stinger").
+    pub fn creature_part_name(&self, actor: FormId, location: i32) -> Option<String> {
+        if location < 0 {
+            return None;
+        }
+        let bptd = self.creature_body_part_data(actor)?;
+        self.body_part_text(bptd, i64::from(location), "BPTN").filter(|s| !s.is_empty())
+    }
+
     /// The subrecords of one part of body-part data, BPTN (or BPNN) to the next.
     fn body_part_group(&self, bptd: FormId, part: i64) -> Option<Vec<([u8; 4], &Json)>> {
         let subs = self.data.record_fields.get(&bptd)?;

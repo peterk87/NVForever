@@ -6597,9 +6597,14 @@ fn hit_actor_inner(
     // another `glow_message_vaultboy_*` face on criticals / sneak criticals is not yet
     // observed [hypothesis]. The words are ours (the original's are not in the master
     // data [design]); the player's Critical Hit Messages Name the Limb tweak adds the
-    // part struck [design: docs/design/tweaks.md].
+    // part struck [design: docs/design/tweaks.md]: a creature's part by its own name
+    // in its body-part data (BPTN), since several of a creature's parts can lower one
+    // human limb's condition (#9476: a radscorpion's Stinger lowers the head's); an
+    // NPC's, and a part without a name, by its limb condition.
+    // Inside the world: the reference's base is read from it.
+    let struck_part = with_world(rt, sim, |rt| rt.game.creature_part_name(target, info.location));
     if mine && info.critical && !r.immune {
-        let limb = r.limb.map(|(code, _)| limb_name(code)).filter(|_| rt.game.tweaks.crit_message_limb);
+        let limb = struck_part.as_deref().or_else(|| r.limb.map(|(code, _)| limb_name(code))).filter(|_| rt.game.tweaks.crit_message_limb);
         rt.game.emit(critical_hit_note(&name, limb));
     }
     if mine {
@@ -6648,7 +6653,11 @@ fn hit_actor_inner(
         feedback.disarms.push(target);
     }
     for &code in &crippled {
-        let limb = limb_name(code);
+        // The part struck by its own name when it is the one crippled (#9476).
+        let limb = match (r.limb, struck_part.as_deref()) {
+            (Some((struck, _)), Some(part)) if struck == code => part,
+            _ => limb_name(code),
+        };
         info!("combat: {name} {target}: {limb} crippled");
         if let Some(h) = hud.as_deref_mut().filter(|_| !r.died && mine) {
             h.show(format!("{name}: {limb} crippled"));
