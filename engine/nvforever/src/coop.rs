@@ -1252,11 +1252,13 @@ impl Coop {
     /// with the password typed.
     fn start_joining(&mut self, at: &str) {
         if let Some((addr, secret)) = crate::split::parse_join(at) {
+            // One token for every run of player 2's game in this lobby (`split::p2_token`).
+            let token = crate::split::p2_token(secret);
             let (Some(secret), Ok(transport)) = (SharedSecret::new(secret), loopback::Udp::guest()) else {
                 self.fail("No loopback port to join from.");
                 return;
             };
-            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, net::new_token())) {
+            match Link::new(Session::join_on(Box::new(transport), Box::new(secret), &[addr], 0, &self.name, token)) {
                 Ok(link) => {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
                     self.progress.places.reset_guest();

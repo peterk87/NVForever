@@ -843,6 +843,28 @@ pub(crate) fn parse_join(text: &str) -> Option<(SocketAddr, u64)> {
     Some((at, secret))
 }
 
+/// The token player 2's game says Hello with to the lobby whose secret is `secret`: the
+/// same for every run of player 2's game in that lobby, so a run started again (a pick or a
+/// load hands over to a new process, on a new loopback port, without a goodbye) takes back
+/// the slot the last run held, as a known token does (`nvf_coop::net`, a known token is a
+/// guest coming back). A token of its own each run made the host, still holding the last
+/// run's slot, give the new run the next one: player 2's game said `co-op: Joined the
+/// host's game as player 3` [observed: split screen with TTW, a pick from the Load page, logs
+/// nvforever-20261221-053404-23968.log (player 1) and nvforever-20261221-053515-73776.log
+/// (player 2)]. A guest over the network keeps its key's token across runs in the same way
+/// (`coop::connect`). Any join by a loopback code (`127.0.0.1:port#secret`) takes it, which on
+/// this PC is only ever player 2's game; a second game joining by the same code would share
+/// player 2's slot. The token tells the host nothing the Hello's proof does not already carry,
+/// and the host sees the same run's next process by its new loopback port (`Event::Restarted`),
+/// so it forgets the last run's trades and duels [design].
+pub(crate) fn p2_token(secret: u64) -> u64 {
+    // SplitMix64's finaliser over the secret and a constant of this use.
+    let mut z = secret ^ 0x5049_4C41_5945_5232;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    (z ^ (z >> 31)).max(1)
+}
+
 /// The lobby player 2's game joins, from player 1's session file in `dir`.
 pub(crate) fn p2_join(dir: &Path) -> Option<(SocketAddr, u64)> {
     read_kv(&dir.join("p1.txt"), "join").and_then(|v| parse_join(&v))
@@ -3231,6 +3253,20 @@ mod tests {
         for bad in ["192.168.1.2:47960#abc", "10.0.0.1:1#1", "8.8.8.8:53#1", "127.0.0.1:0#1", "[::1]:5000#1", "127.0.0.2:5000#1", "127.255.255.254:5000#1", "localhost:5000#1", "127.0.0.1:5#0", "127.0.0.1:5", "127.0.0.1:5#zz", "#1", "ABCD-EFGH", "", " "] {
             assert_eq!(parse_join(bad), None, "{bad:?}");
         }
+    }
+
+    /// Every run of player 2's game in one lobby says Hello with one token, so a run started
+    /// again takes back its slot; another lobby's token differs, none is 0 and none is the
+    /// secret.
+    #[test]
+    fn player_twos_runs_in_one_lobby_share_a_token() {
+        for secret in [1u64, 0xabc, 0x5049_4C41_5945_5232, u64::MAX] {
+            assert_ne!(p2_token(secret), 0, "{secret:#x}");
+            assert_ne!(p2_token(secret), secret, "{secret:#x}");
+        }
+        assert_ne!(p2_token(0xabc), p2_token(0xabd));
+        let (_, secret) = parse_join(&join_text(51_234, 0xfeed)).unwrap();
+        assert_eq!(p2_token(secret), p2_token(0xfeed), "the token follows the join text's secret");
     }
 
     /// What `split_ui` asks for with neither player's resource and no ask: the run's own scales.

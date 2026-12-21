@@ -2041,7 +2041,13 @@ impl Session {
                 let slot = self.peers.iter().position(|p| p.token == token).or_else(|| peer.and_then(|id| self.peers.iter().position(|p| p.id == id)));
                 if let Some(p) = slot.map(|i| &mut self.peers[i]) {
                     p.agreed = Some(agreed.clone());
-                    let restarted = p.token != token;
+                    // A known token from another port on this PC is the same game's next
+                    // run: split screen's player 2 hands over to a new process with its
+                    // lobby's token (`split::p2_token` in nvforever), and a process keeps
+                    // its port. A network guest at a new address may be the same game a
+                    // router moved, so only a new token says so there [design].
+                    let next_run = p.token == token && from.ip().is_loopback() && p.addr.is_some_and(|a| a != from);
+                    let restarted = p.token != token || next_run;
                     p.token = token;
                     p.addr = Some(from);
                     p.last_heard = now;
@@ -4173,6 +4179,38 @@ mod tests {
         assert!(seen.contains(&Event::Restarted { id: 1 }), "a game started again: {seen:?}");
     }
 
+    /// A known token from another port on this PC is the same game's next run (split
+    /// screen's player 2 handing over to a new process): it keeps its slot and is a game
+    /// started again, so the host forgets the last run's trades. From the same port it is
+    /// the same run, and a network guest at a new address keeps its session.
+    #[test]
+    fn a_known_token_from_a_new_local_port_is_a_restarted_game() {
+        let local = |port| SocketAddr::from(([127, 0, 0, 1], port));
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(local(47_960))), Box::new(secret()));
+        let mut a = Session::join_on(Box::new(hub.endpoint(local(50_001))), Box::new(secret()), &[local(47_960)], 0, "A", 7);
+        let mut clock = Instant::now();
+        a.set_state(state(1.0));
+        run(&mut [&mut host, &mut a], &mut clock, Duration::from_millis(10), |seen| welcomed(&seen[1]) && seen[0].iter().any(|e| matches!(e, Event::State { id: 1, .. })));
+        host.take_events();
+        let hello = encode(&Msg::Hello { token: 7, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() });
+        let mut say = |from: SocketAddr| {
+            hub.endpoint(from).send_to(&hello, local(47_960)).unwrap();
+            clock += Duration::from_millis(10);
+            host.tick(clock);
+            host.take_events()
+        };
+        let seen = say(local(50_001));
+        assert!(seen.contains(&Event::RelReset { id: 1 }));
+        assert!(!seen.iter().any(|e| matches!(e, Event::Restarted { .. })), "the same run: {seen:?}");
+        let seen = say(local(50_002));
+        assert!(seen.contains(&Event::Restarted { id: 1 }), "the next run: {seen:?}");
+        assert!(!seen.iter().any(|e| matches!(e, Event::Joined { .. })), "no new guest: {seen:?}");
+        let seen = say(addr(3));
+        assert!(seen.contains(&Event::RelReset { id: 1 }));
+        assert!(!seen.iter().any(|e| matches!(e, Event::Restarted { .. })), "a guest a router moved: {seen:?}");
+    }
+
     /// Ten steps of every session, with what each heard.
     fn settle(sessions: &mut [&mut Session], clock: &mut Instant, step: Duration) -> Vec<Vec<Event>> {
         let mut seen = vec![Vec::new(); sessions.len()];
@@ -5144,6 +5182,37 @@ mod tests {
         let seen = run(&mut [&mut host, &mut back], &mut clock, step, |seen| seen[0].contains(&Event::Back(id)) && seen[0].contains(&Event::State { id, state: state(2.0) }));
         assert_eq!(back.id(), Some(id), "same slot");
         assert!(!seen[0].iter().any(|e| matches!(e, Event::Joined { .. })), "not a new guest: {:?}", seen[0]);
+    }
+
+    /// A guest's game started again (a new process on a new socket) with its token takes its
+    /// slot over while the host still holds the last run's, not yet missed: no new guest and
+    /// no second slot. Split screen's player 2 hands over to a new run this way on a pick or a
+    /// load (`split::p2_token` in nvforever). The same game with a new token is a new guest
+    /// in the next slot, what player 2 got before.
+    #[test]
+    fn a_guests_next_run_with_its_token_takes_the_held_slot() {
+        let (mut host, mut g, addr) = host_and(1);
+        let mut a = g.pop().unwrap();
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        a.set_state(state(1.0));
+        run(&mut [&mut host, &mut a], &mut clock, step, |seen| seen[0].iter().any(|e| matches!(e, Event::State { .. })));
+        let id = a.id().unwrap();
+        let Role::Guest { token, .. } = a.role else { unreachable!() };
+
+        // The next run says Hello at once: the last run's slot is still held, not lost.
+        let mut next = Session::join(&[addr], 0, secret(), "G0", token).unwrap();
+        next.set_state(state(2.0));
+        let seen = run(&mut [&mut host, &mut next], &mut clock, step, |seen| seen[0].contains(&Event::State { id, state: state(2.0) }));
+        assert_eq!(next.id(), Some(id), "the held slot");
+        assert!(!seen[0].iter().any(|e| matches!(e, Event::Joined { .. } | Event::Lost(_))), "{:?}", seen[0]);
+        assert!(seen[0].contains(&Event::Restarted { id }), "a new run, on a new local port: {:?}", seen[0]);
+        drop(a);
+
+        // A run with a token of its own is another guest.
+        let mut other = Session::join(&[addr], 0, secret(), "G0", token ^ 0x5555).unwrap();
+        run(&mut [&mut host, &mut next, &mut other], &mut clock, step, |seen| welcomed(&seen[2]));
+        assert_ne!(other.id(), Some(id));
     }
 
     /// The host's game closed and started again (a new session on the same port, with

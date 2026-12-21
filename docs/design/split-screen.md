@@ -55,6 +55,14 @@ port, no firewall prompt. Player 2's join, state and every later message go thro
 host's checks (`nvf_coop::guard`, `crate::coop::checks`) like any guest's. When player 1's
 game restarts for a load it opens the lobby again with the same secret; player 2's game
 sees the new port in `p1.txt` and follows it (`Session::move_host`).
+Player 2's game says Hello with one token for every run in the lobby, a mix of the secret
+(`split::p2_token`), as a network guest keeps its key's token across runs. A pick or a load
+hands player 2 over to a new process on a new loopback port with no goodbye, and the host
+still holds the last run's slot then: with that token the new run takes the slot back. With
+a new token each run it was given the next slot, and player 2's game said it joined as player
+3 [observed: split screen with TTW, a pick from the Load page; design for the fix]. The host still
+tells the new run from the last one by its new loopback port, a game started again
+(`Event::Restarted`), and forgets the last run's trades and duels [design].
 
 The lobby ends with split screen. It sits beside the network lobbies of
 docs/design/coop-networking.md (`crate::coop::connect`, the encrypted `nvf_coop::stack::Stack`):
