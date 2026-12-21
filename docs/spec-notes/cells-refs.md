@@ -312,9 +312,23 @@ read/refusal evidence [design: evidence boundary, #2538].
 [design, #2538: `World::lock_source`, `World::lock_of` in `crates/fnv-sim/src/world.rs`]
 A DOOR reference with XTEL and no own lock uses the direct partner's lock, including
 its runtime state, level and key. All readers use that lookup: activation (hand or
-script), HUD prompt, script queries, picking, package doors, quest routes and NPC
-navigation. Read-only lookup does not materialise either reference. No extra lock
-is saved: the partner remains the source. Existing snapshots keep their format.
+script), HUD prompt, script queries, picking, package doors and quest routes. Read-only
+lookup does not materialise either reference. No extra lock is saved: the partner
+remains the source. Existing snapshots keep their format.
+
+[hypothesis, #9013] NPC navigation is the exception: path planning, the check at the
+door and the "closed by door" log line read each side's own lock only
+(`World::own_lock`), so an actor walks out through a load door with no lock of its own
+though its partner is locked. Coming in through the locked side stays closed to it, as
+before (key, ownership and the configured overrides). Evidence [observed: Fallout3.esm
+records, read for #9013]: `MechanistRef` is placed in Forge03, whose only way out,
+`ElevatorForge03to01REF` (0x0003D811), has no XLOC; its partner `ElevatorForge01to03REF`
+(0x0003D3DF) is locked, level 75, and is unlocked only by a player trigger in Forge01,
+the MS02 raid stage and a later package. MS02's battle at the start of the game expects
+him to walk out to Canterbury Commons. The partner rule made his battle package
+unreachable, the next package disabled him and the battle repeated a line forever.
+Whether the original lets actors past that way, or TTW gives the Forge03 side a lock
+of its own, is observer check 9013.
 
 [hypothesis, #2538: not tested in capture run15b_a] A key, pick or script `Unlock`
 through either side unlocks that one source lock. `Lock` on the lockless side creates
@@ -336,7 +350,8 @@ so NPC navigation refreshes its door keys; no partner lock is copied locally.
 [design: synthetic tests, #2538] `load_door_lock` tests in fnv-sim, fnv-game,
 fnv-ai and nvf-play cover refusal without movement, key/pick/script unlock, source
 identity, script key replacement without changing access or level, own-lock
-precedence, save restoration, prompts and navigation. Smoke
+precedence, save restoration, prompts and navigation (fnv-ai's
+`a_load_door_with_no_lock_of_its_own_lets_actors_out_past_its_partners_lock`, #9013). Smoke
 `repconn-load-door-lock` exercises the reported tunnel door; it was written without
 running the game.
 

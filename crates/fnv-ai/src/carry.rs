@@ -135,7 +135,7 @@ fn why_unreachable(game: &Game, nav: &NavGraph, from: Place, to: Place, params: 
             let named: Vec<String> = doors
                 .iter()
                 .map(|&d| {
-                    let what = match game.world.lock_of(FormId(d)).filter(|l| l.locked) {
+                    let what = match game.world.own_lock(FormId(d)).filter(|l| l.locked) {
                         Some(l) if l.key.is_some() => format!("locked, level {}, a key it lacks", l.level),
                         Some(l) => format!("locked, level {}", l.level),
                         None if params.refused_doors.contains(&d) => "its script refused it".to_string(),
@@ -1448,7 +1448,7 @@ impl Ai {
                     let mut states = Vec::with_capacity(relevant.len());
                     for id in relevant {
                         let there = game.world.present_or(FormId(id), true);
-                        let lock = game.world.lock_of(FormId(id)).filter(|l| l.locked);
+                        let lock = game.world.own_lock(FormId(id)).filter(|l| l.locked);
                         if lock.is_some() && !there {
                             if !self.withheld_locks.contains(&id) {
                                 self.withheld_locks.push(id);
@@ -1489,8 +1489,10 @@ impl Ai {
                 }
             }
         }
-        // [design, #2538] Include cold load doors: their applicable lock can live on
-        // the other side, even when this side has never been materialised.
+        // Every door the graph knows, cold load doors included [design, #2538]. Each
+        // side reads its own lock only (`World::own_lock`): an actor leaves through a
+        // load door with no lock of its own though its partner is locked, which the
+        // player's activation does not [hypothesis, #9013].
         let doors: Vec<u32> = if locks_moved {
             nav.door_refs()
         } else {
@@ -1505,7 +1507,7 @@ impl Ai {
             .map(|id| {
                 // A door the world does not know (no placed reference) is taken as there.
                 let there = game.world.present_or(FormId(id), true);
-                let lock = game.world.lock_of(FormId(id)).filter(|l| l.locked);
+                let lock = game.world.own_lock(FormId(id)).filter(|l| l.locked);
                 if lock.is_some() && !there {
                     withheld.push(id);
                 }
@@ -3735,7 +3737,7 @@ impl Ai {
         // A block that let it through by name opens the lock for it (`path_params`,
         // `Game::door_script_admits`, #8055).
         let admitted = answer == fnv_game::npc_doors::DoorAnswer::Let && game.door_script_admits(actor, FormId(door));
-        let locked_out = in_place && !open_in_place && !admitted && game.world.lock_of(FormId(door)).is_some_and(|lock| {
+        let locked_out = in_place && !open_in_place && !admitted && game.world.own_lock(FormId(door)).is_some_and(|lock| {
             lock.locked
                 && !p.open_locked
                 && !p.owned_doors.contains(&door)

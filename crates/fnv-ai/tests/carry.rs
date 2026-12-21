@@ -8532,9 +8532,12 @@ fn continue_during_combat_guard_pursues_only_inside_its_radius() {
 }
 
 
-/// [design, #2538] A cold load door inherits the authored lock across its XTEL.
+/// [hypothesis, #9013] A load door with no lock of its own lets an actor out though its
+/// partner is locked (the Mechanist leaving Forge03, whose elevator's Forge01 side is
+/// locked): each side of the graph holds its own lock only. The other way stays closed
+/// until the lock is opened, through either side (#2538: an unlock changes the source).
 #[test]
-fn load_door_lock_reaches_both_nav_directions_and_resyncs() {
+fn a_load_door_with_no_lock_of_its_own_lets_actors_out_past_its_partners_lock() {
     use fnv_sim::refs::{Lock, Teleport};
     let mut f = fixture();
     let mut a = f.refs.get(FormId(DOOR_A)).unwrap().clone();
@@ -8549,19 +8552,17 @@ fn load_door_lock_reaches_both_nav_directions_and_resyncs() {
     f.refs.refs.insert(b.id, b);
     let mut s = sim(&f, &[R_TRAVEL]);
     assert!(s.game.world.peek(FormId(DOOR_A)).is_none());
-    assert!(s.ai.apply_door_locks(&mut s.game, &mut s.nav).is_some());
-    for d in [DOOR_A, DOOR_B] {
-        assert_eq!(s.nav.door_locks[&d], DoorLock { level: 255, key: None });
-    }
-    s.run(30.0);
-    assert_eq!(s.feet(R_TRAVEL), START);
+    assert!(s.game.world.lock_of(FormId(DOOR_A)).is_some_and(|l| l.locked), "the player's activation still reads the partner's lock");
+    s.ai.apply_door_locks(&mut s.game, &mut s.nav);
+    assert!(!s.nav.door_locks.contains_key(&DOOR_A), "no lock of its own on this side");
+    assert_eq!(s.nav.door_locks[&DOOR_B], DoorLock { level: 255, key: None });
+    s.run(40.0);
+    assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].walker.space, B, "it walked out through the side with no lock");
     s.game.world.unlock(FormId(DOOR_A)).unwrap();
     assert!(s.ai.apply_door_locks(&mut s.game, &mut s.nav).is_some());
     for d in [DOOR_A, DOOR_B] {
-        assert!(!s.nav.door_locks.contains_key(&d));
+        assert!(!s.nav.door_locks.contains_key(&d), "unlocked through the side with none");
     }
-    s.run(40.0);
-    assert_eq!(s.ai.agents[&FormId(R_TRAVEL)].walker.space, B);
 }
 
 #[test]
