@@ -55,6 +55,36 @@ pub fn recipe<'a>(g: &'a Game, r: FormId) -> Option<&'a RecipeDef> {
     g.other.lutana.recipes.get(&r).or_else(|| g.data.recipes.get(&r))
 }
 
+/// GetFormRecipes can be asked once for every loaded item on a single menu open.
+/// Sort the authored keys once and keep the same order within each ingredient list.
+/// The borrow identifies the immutable data even when tests replace Game::data.
+pub(crate) struct RecipeInputs<'a> {
+    source: &'a crate::GameData,
+    by_item: HashMap<FormId, Vec<FormId>>,
+}
+
+fn ordered_recipe_ids(data: &crate::GameData) -> Vec<FormId> {
+    let mut ids: Vec<_> = data.recipes.keys().copied().collect();
+    ids.sort_by_key(|f| (std::cmp::Reverse(f.0 >> 24), f.0));
+    ids
+}
+
+impl<'a> RecipeInputs<'a> {
+    fn new(source: &'a crate::GameData) -> Self {
+        let mut by_item: HashMap<FormId, Vec<FormId>> = HashMap::new();
+        for id in ordered_recipe_ids(source) {
+            for &(input, _) in &source.recipes[&id].ingredients {
+                let list = by_item.entry(input).or_default();
+                // The reference walk used any(), even for repeated ingredient rows.
+                if list.last() != Some(&id) {
+                    list.push(id);
+                }
+            }
+        }
+        Self { source, by_item }
+    }
+}
+
 /// The default display time of the corner messages: SetDefaultMessageTime's, else 2
 /// seconds [documented: GetMessageDisplayTime, "defaults to 2.0"].
 pub fn message_time(g: &Game) -> f64 {
@@ -430,8 +460,18 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 // [hypothesis: GetFormRecipeOutputs on null arg 0 returns ar_Null]
                 return Some(Ok(if is_outputs { XVal::Array(0) } else { list(g, std::iter::empty()) }));
             };
-            let mut ids: Vec<FormId> = g.data.recipes.keys().copied().collect();
-            ids.sort_by_key(|f| (std::cmp::Reverse(f.0 >> 24), f.0));
+            // The index covers authored recipes only. A script may add a new
+            // ingredient at any time, so fall back on any live recipe override.
+            let all;
+            let ids: &[FormId] = if g.use_script_cache() && g.other.lutana.recipes.is_empty() {
+                if g.recipe_inputs.as_ref().is_none_or(|i| !std::ptr::eq(i.source, g.data)) {
+                    g.recipe_inputs = Some(Box::new(RecipeInputs::new(g.data)));
+                }
+                g.recipe_inputs.as_ref().and_then(|i| i.by_item.get(&item)).map_or(&[], Vec::as_slice)
+            } else {
+                all = ordered_recipe_ids(g.data);
+                &all
+            };
             let using: Vec<&RecipeDef> = ids.iter().filter_map(|&id| recipe(g, id)).filter(|r| r.ingredients.iter().any(|e| e.0 == item) && cat.is_none_or(|c| r.listed_under(c))).collect();
             let out: Vec<FormId> = if !is_outputs {
                 using.iter().map(|r| r.form).collect()

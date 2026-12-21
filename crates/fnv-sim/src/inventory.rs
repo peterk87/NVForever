@@ -612,6 +612,12 @@ impl Inventory {
         self.items.iter().flat_map(|(&k, s)| s.groups.iter().map(move |&(e, n)| (k, e, n)))
     }
 
+    /// Groups for one base form, including live units, in the same order as
+    /// filtering [`Self::groups`]. Look up just that stack for per-row scripts.
+    pub fn groups_for(&self, item: FormId) -> impl Iterator<Item = (Extra, i32)> + '_ {
+        self.items.get(&item).into_iter().flat_map(|stack| stack.groups.iter().copied())
+    }
+
     /// Zero-allocation iterator over equipped item base FormIDs (in FormID then group order).
     #[inline]
     pub fn equipped_iter(&self) -> impl Iterator<Item = FormId> + '_ {

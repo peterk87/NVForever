@@ -100,19 +100,21 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "getinvrefsforitem" => {
             let item = form(args, 0).unwrap_or(FormId(0));
             let c = subject.unwrap_or(FormId(0));
-            let has = g.world.inventory_mut(c).map(|inv| inv.iter().any(|(i, n)| i == item && n > 0)).unwrap_or(false);
             // NVFIM patch: one reference per group of units that differ in condition or
             // mods (the original gives one per extra data list); a stack whose units are
             // all alike keeps its single whole-stack reference.
             let mut kinds: Vec<(f32, u8)> = Vec::new();
-            if let Ok(inv) = g.world.inventory_mut(c) {
-                for (_, e, _) in inv.groups().filter(|(i, e, n)| *i == item && *n > 0 && !e.live) {
+            let has = if let Ok(inv) = g.world.inventory_mut(c) {
+                for (e, _) in inv.groups_for(item).filter(|(e, n)| *n > 0 && !e.live) {
                     let k = (e.condition_or_whole(), e.mods);
                     if !kinds.iter().any(|x| x.0.to_bits() == k.0.to_bits() && x.1 == k.1) {
                         kinds.push(k);
                     }
                 }
-            }
+                inv.count(item) > 0
+            } else {
+                false
+            };
             let refs = if !has {
                 Vec::new()
             } else if kinds.len() <= 1 {
@@ -127,7 +129,7 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         // inventory reference: its item is worn by its container.
         "isequipped" => match subject.and_then(|r| g.temp_item(r).map(|t| (t, g.temp_pick(r)))) {
             // NVFIM patch: a group's reference reads whether a unit of that group is worn.
-            Some(((c, item), pick)) if pick != fnv_sim::Pick::ANY => yes(g.world.inventory_mut(c).is_ok_and(|inv| inv.groups().any(|(i, e, _)| i == item && e.equipped && e.picked(pick)))),
+            Some(((c, item), pick)) if pick != fnv_sim::Pick::ANY => yes(g.world.inventory_mut(c).is_ok_and(|inv| inv.groups_for(item).any(|(e, _)| e.equipped && e.picked(pick)))),
             Some(((c, item), _)) => yes(g.world.inventory_mut(c).is_ok_and(|inv| inv.is_equipped(item))),
             None => XVal::Num(0.0),
         },
