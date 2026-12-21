@@ -327,7 +327,9 @@ fn plugin_bytes() -> Vec<u8> {
         pack(P_STEADY, "TravelToBInCombat", flags::MUST_REACH_LOCATION | flags::CONTINUE_DURING_COMBAT, TRAVEL, (0, MARK_B, 0), None),
         pack(P_SB_D, "SandboxInD", 0, SANDBOX, (0, MARK_D, 450), None),
         pack(P_TO_LINKED, "TravelNearLinked", 0, TRAVEL, (6, 0, 64), None),
-        pack(P_EAT_D, "EatWhereItStands", 0, EAT, (3, 0, 64), None),
+        // Both chairs (or the cross in its own corner) must be within the authored
+        // radius so the tests exercise eligibility among in-range candidates.
+        pack(P_EAT_D, "EatWhereItStands", 0, EAT, (3, 0, 256), None),
         accompany(P_ACCOMPANY, "AccompanyTheTraveller", R_TRAVEL, 128),
         accompany(P_WITH_PLAYER, "AccompanyThePlayer", 0x14, 256),
         shoot(P_SHOOT, "ShootAtTheLoner", MARK_A, R_LONER),
