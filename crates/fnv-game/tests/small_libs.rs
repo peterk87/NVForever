@@ -337,6 +337,7 @@ fn jippp_runtime_nodes_effects_and_wear() {
         usage: 0.0,
         worn: None,
         inactive: false,
+        aid_state: Default::default(),
     });
     let info = "array_var a\narray_var e\nlet a := PlayerREF.GetActiveEffectsInfo";
     assert_eq!(q(&mut g, &format!("{info}\nSetFunctionValue (ar_Size a)")), n(1.0));

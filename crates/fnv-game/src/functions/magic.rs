@@ -176,7 +176,8 @@ pub fn dispel(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         .filter(|e| e.target == r && e.source == s && (!e.permanent || e.worn.is_some() || g.is_ability_effect(e)))
         .map(|e| e.id)
         .collect();
-    g.dispel(r, ctx.inst, |e| drop_ids.contains(&e.id));
+    g.settle_named_aid_dispel(r, s, &drop_ids);
+    g.finish_dispel_selection(&drop_ids, ctx.inst);
     none()
 }
 

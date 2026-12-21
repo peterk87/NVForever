@@ -352,6 +352,9 @@ fn av(g: &mut Game, code: u16) -> f64 {
     actor_value(g, P, code).unwrap()
 }
 
+#[path = "aid/health_endurance.rs"]
+mod health_endurance;
+
 fn near(a: f64, b: f64) -> bool {
     (a - b).abs() < 1e-6
 }

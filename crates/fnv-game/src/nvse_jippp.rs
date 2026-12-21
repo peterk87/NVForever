@@ -515,7 +515,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                     }
                     e.magnitude = new;
                 }
-                if !e.permanent {
+                if !e.permanent && !e.teardown_reserved() {
                     if let Some(d) = dur {
                         e.duration = d.max(0.0);
                     }

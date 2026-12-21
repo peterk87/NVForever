@@ -754,10 +754,9 @@ fn apply(mut input: MessageReader<WaitInput>, mut menu: ResMut<WaitMenu>, mut ne
 /// [`HOUR_SECONDS`], a log line for each, and the menu closes after the last. The time
 /// is the aids' clock, which goes on while a menu holds the picture (`crate::pause`).
 ///
-/// Each hour also passes for the player's body (`fnv_game::Game::pass_hours`): active
-/// effects advance by the seconds of play an hour stands for, Hardcore's needs rise, a
-/// sleep lowers sleep deprivation (docs/spec-notes/aid-items.md §6, §11); a line says
-/// what changed.
+/// Each hour also advances effects and needs (`crate::aid::hour_passed`): active
+/// effects advance by the seconds of play an hour stands for, Hardcore's needs rise,
+/// and a sleep lowers sleep deprivation (docs/spec-notes/aid-items.md §6, §11).
 #[allow(clippy::too_many_arguments)]
 fn pass_hours(
     time: AidTime,

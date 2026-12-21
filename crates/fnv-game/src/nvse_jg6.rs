@@ -262,10 +262,13 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let list = temp_effects(g, a);
             match (k >= 0.0 && k.fract() == 0.0).then(|| list.get(k as usize)).flatten() {
                 Some(&i) => {
-                    g.effects[i].elapsed -= num(args, 1, 0.0);
-                    if g.effects[i].elapsed >= g.effects[i].duration {
-                        let id = g.effects[i].id;
-                        g.dispel(a, None, |e| e.id == id);
+                    // A released modifier remains listed until its own teardown.
+                    if !g.effects[i].teardown_reserved() {
+                        g.effects[i].elapsed -= num(args, 1, 0.0);
+                        if g.effects[i].elapsed >= g.effects[i].duration {
+                            let id = g.effects[i].id;
+                            g.dispel(a, None, |e| e.id == id);
+                        }
                     }
                     XVal::Num(1.0)
                 }

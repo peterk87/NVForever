@@ -342,8 +342,9 @@ at dispel. Only survival agrees across all reports.
 [design] Remove the full bonus. Only if native Health crosses from positive to **zero
 or less**, reduce stored damage just enough to retain 1 HP, never more than the actor
 had or more than the remaining pools support. Damage is stored as a positive magnitude.
-For A this gives **1 HP / 99 damage, not 16 / 84**. Keep the same bounded fallback;
-there is no separate override or Endurance rule. Do not adjust damage for positive
+For A the Health-only fallback gives **1 HP / 99 damage, not 16 / 84**.
+[Timed Health/Endurance settlement](aid-endurance-release.md) describes the separate
+eligible Endurance release and joint cases. Do not adjust this fallback for positive
 results (including fractions), dead or knocked-out actors,
 already nonpositive Health or a guest's substituted Health. Commit the adjustment and
 release together before notifying value handlers. No residual bonus, separate healing
