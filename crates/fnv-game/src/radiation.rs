@@ -225,6 +225,17 @@ pub fn taken(level: f64, resist: f64, accumulation: f64) -> f64 {
     (level * accumulation * (1.0 - resist.clamp(0.0, RESIST_CAP) / 100.0)).max(0.0)
 }
 
+thread_local! {
+    static EDITED_MARKER_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has built a space's edited marker list
+/// (`Game::edited_markers`): a counter for the tests of #9318, never read in play.
+#[doc(hidden)]
+pub fn edited_marker_builds() -> u64 {
+    EDITED_MARKER_BUILDS.with(|n| n.get())
+}
+
 impl Game<'_> {
     /// The engine tells what water the player is in (`None`: out of water).
     pub fn set_player_water(&mut self, water: Option<WaterContact>) {
@@ -298,6 +309,7 @@ impl Game<'_> {
     /// SetRadiationExtraData override replaces its level (<= 0 takes the marker away),
     /// and a reference that had no XRAD gets one at its live XRDS radius (`ref_radius`).
     pub(crate) fn edited_markers(&self, list: &[RadMarker], space: FormId) -> Vec<RadMarker> {
+        EDITED_MARKER_BUILDS.with(|n| n.set(n.get() + 1));
         let mut out: Vec<RadMarker> = list
             .iter()
             .filter(|m| !self.showoff.radiation.contains_key(&m.id))
@@ -387,15 +399,34 @@ impl Game<'_> {
     fn tick_actor_radiation(&mut self, dt: f64) {
         let accumulation = setting(self, "fRadiationAccumulationRate", 1.0);
         let actors: Vec<FormId> = self.awareness.actors.keys().copied().filter(|&a| a != FormId::PLAYER_REF).collect();
+        // Each space's marker list is worked out once for the whole call: the actors share
+        // one or two spaces, and with a script's edits present `radiation_markers_in` builds
+        // a new list each time (#9318). An edit a stage's effect makes during this loop
+        // counts from the next frame [design].
+        let data = self.data;
+        let edited = !self.showoff.radiation.is_empty() || !self.other.lutana.ref_radius.is_empty();
+        let mut built: Vec<(FormId, Vec<RadMarker>)> = Vec::new();
         for a in actors {
             if self.is_dead(a) {
                 continue;
             }
             let Some((Some(cell), pos)) = self.world.peek(a).map(|s| (s.cell, s.pos)) else { continue };
             let space = self.world.placed.world_of(cell).unwrap_or(cell);
-            let list = self.radiation_markers_in(space);
+            let authored = data.radiation_markers.get(&space).map(Vec::as_slice).unwrap_or_default();
+            let list: &[RadMarker] = if !edited {
+                authored
+            } else {
+                let at = match built.iter().position(|(s, _)| *s == space) {
+                    Some(at) => at,
+                    None => {
+                        built.push((space, self.edited_markers(authored, space)));
+                        built.len() - 1
+                    }
+                };
+                &built[at].1
+            };
             let world = &self.world;
-            let (m, _) = marker_level(&list, pos, |id| world.is_enabled(id).unwrap_or(true));
+            let (m, _) = marker_level(list, pos, |id| world.is_enabled(id).unwrap_or(true));
             let (z, _) = zone_level(&self.senses.rad_zones, space, pos);
             let level = m.max(z);
             let rate = if level > 0.0 {

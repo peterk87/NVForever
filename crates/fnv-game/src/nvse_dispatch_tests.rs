@@ -220,3 +220,47 @@ mod fast_getters {
         assert_eq!(model(&mut g), XVal::Str("fast_m1.nif".into()));
     }
 }
+
+#[test]
+fn inventory_order_handles_alternating_owners_clones_and_equal_length_edits() {
+    let mut index = InventoryOrder::default();
+    let mut a = fnv_sim::Inventory::new();
+    for id in [90, 6, 4, 18] {
+        a.add(FormId(id), 2);
+    }
+    let mut b = a.clone();
+    let mut check = |inv: &fnv_sim::Inventory| {
+        let expected: Vec<_> = inv.iter().filter(|&(_, n)| n > 0).map(|(id, _)| id).collect();
+        for i in (0..=expected.len()).rev() {
+            assert_eq!(index.get(inv, i), expected.get(i).copied());
+        }
+        assert_eq!(index.get(inv, usize::MAX), None);
+    };
+    check(&a);
+    check(&b);
+    b.remove(FormId(6), 2);
+    b.add(FormId(37), 1);
+    check(&b);
+    check(&a);
+    let restored: fnv_sim::Inventory = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+    check(&restored);
+    a.remove(FormId(90), 2);
+    check(&a);
+    check(&b);
+    check(&fnv_sim::Inventory::new());
+}
+
+#[test]
+fn single_stack_groups_preserve_order_live_and_condition() {
+    use fnv_sim::inventory::Extra;
+    let mut inv = fnv_sim::Inventory::new();
+    inv.add(FormId(7), 1);
+    inv.add(FormId(12), 2);
+    inv.add_extra(FormId(12), 1, Extra { mods: 3, condition: Some(0.25), ..Default::default() });
+    inv.mark_live(FormId(12));
+    inv.add(FormId(19), 3);
+    for item in [FormId(0), FormId(7), FormId(12), FormId(19)] {
+        let all: Vec<_> = inv.groups().filter(|(id, _, _)| *id == item).map(|(_, e, n)| (e, n)).collect();
+        assert_eq!(inv.groups_for(item).collect::<Vec<_>>(), all);
+    }
+}

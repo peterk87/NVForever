@@ -2581,6 +2581,8 @@ pub struct Game<'a> {
     /// by [`Game::temp_ref`]), else one condition and set of mods (GetInvRefsForItem gives
     /// one reference per such group, as the original gives one per extra data list).
     pub(crate) temp_ref_picks: Vec<fnv_sim::Pick>,
+    // Scratch for GetInventoryObject. Contains base IDs only, never a temporary reference.
+    pub(crate) inventory_order: crate::nvse::InventoryOrder,
     /// Form lists as ListAddForm and the ListRemove… functions left them, for the
     /// session only [documented: ListAddForm, its changes are not saved]: a load keeps
     /// them ([`Game::take_session`]), as the original keeps the edited form in memory
@@ -3267,6 +3269,8 @@ pub struct Game<'a> {
     pub loaded_cells: BTreeSet<FormId>,
     pub(crate) placed_effect_actors: Option<crate::abilities::PlacedEffectActors<'a>>,
     pub(crate) package_door_lists: crate::ai::PackageDoorLists<'a>,
+    /// Authored ingredient → recipe IDs. Lazy scratch, never carried through a load.
+    pub(crate) recipe_inputs: Option<Box<crate::nvse_lutana::RecipeInputs<'a>>>,
     /// Scripted references a script moved (they may have left their authored cell).
     pub moved: MovedSet,
     /// Incremental cell index over `moved` so per-frame scans stay O(loaded) [design].
@@ -4574,6 +4578,7 @@ impl<'a> Game<'a> {
             debug_plugins: BTreeSet::new(),
             temp_refs: Vec::new(),
             temp_ref_picks: Vec::new(),
+            inventory_order: Default::default(),
             list_edits: std::collections::HashMap::new(),
             delayed: Vec::new(),
             ref_walk: Vec::new(),
@@ -4817,6 +4822,7 @@ impl<'a> Game<'a> {
             loaded_cells: BTreeSet::new(),
             placed_effect_actors: None,
             package_door_lists: Default::default(),
+            recipe_inputs: None,
             moved: MovedSet::default(),
             moved_cell_index: Mutex::new(MovedCellIndex::default()),
             script_cache_enabled: None,
@@ -6952,7 +6958,7 @@ impl<'a> Game<'a> {
         let pick = self.temp_pick(r);
         let any = pick == fnv_sim::Pick::ANY;
         let inv = self.world.inventory_mut(c).ok()?;
-        inv.groups().find(|(i, e, _)| *i == item && (any || e.picked(pick))).map(|(_, e, _)| e)
+        inv.groups_for(item).find(|(e, _)| any || e.picked(pick)).map(|(e, _)| e)
     }
 
     fn temp_pick_at(&self, i: usize) -> fnv_sim::Pick {

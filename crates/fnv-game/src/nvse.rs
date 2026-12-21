@@ -854,6 +854,35 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::with_capacity(256));
 }
 
+/// A menu typically enumerates two inventories by numeric index. Rebuild once per
+/// inventory revision, preserving positive counts and FormID order. Revisions are
+/// global across inventories. A clone retains its revision until either side mutates.
+/// Store no UI, equipment details or script-visible temporary references here.
+#[derive(Default)]
+pub(crate) struct InventoryOrder {
+    recent: [Option<(u64, Vec<FormId>)>; 2],
+}
+
+impl InventoryOrder {
+    fn get(&mut self, inv: &fnv_sim::Inventory, n: usize) -> Option<FormId> {
+        if n >= inv.len() {
+            return None;
+        }
+        let positive = || inv.iter().filter(|&(_, count)| count > 0).map(|(id, _)| id);
+        if !crate::game::nvf_script_cache() {
+            return positive().nth(n);
+        }
+        let rev = inv.revision();
+        if let Some(pos) = self.recent.iter().position(|slot| slot.as_ref().is_some_and(|(key, _)| *key == rev)) {
+            self.recent.swap(0, pos);
+        } else {
+            self.recent.swap(0, 1);
+            self.recent[0] = Some((rev, positive().collect()));
+        }
+        self.recent[0].as_ref()?.1.get(n).copied()
+    }
+}
+
 /// Names [`call`]'s own arms answer (below the dispatchers) and that no dispatcher of
 /// [`NVSE_DISPATCHERS`] takes, so [`call`] skips the dispatcher walk for them. The
 /// [`NVSE_DISPATCH_CACHE`] only remembers a dispatcher that answered, so before this each
@@ -864,7 +893,11 @@ thread_local! {
 /// hypothesis: the walk was most of their time, the arms themselves read a field]. A name
 /// may only be listed while no dispatcher answers it (`nvse_dispatch_tests` checks each
 /// against every dispatcher); skipping a walk that ends in `None` changes nothing.
-const OWN_NAMES: [&str; 12] = [
+const OWN_NAMES: [&str; 16] = [
+    "getinventoryobject",
+    "getweight",
+    "getbasehealth",
+    "getitemvalue",
     "getequippedobject",
     "getvariable",
     "getrefvariable",
@@ -1076,8 +1109,9 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
         "getinventoryobject" => {
             let c = subject.unwrap_or(FormId(0));
             let n = int_of(args.first(), 0);
-            let items: Vec<FormId> = g.world.inventory_mut(c).map(|inv| inv.iter().filter(|(_, k)| *k > 0).map(|(i, _)| i).collect()).unwrap_or_default();
-            XVal::Ref(usize::try_from(n).ok().and_then(|n| items.get(n)).map_or(0, |f| f.0))
+            // Keep the lazy inventory materialization even for a negative index.
+            let item = g.world.inventory_mut(c).ok().and_then(|inv| g.inventory_order.get(inv, usize::try_from(n).ok()?));
+            XVal::Ref(item.map_or(0, |f| f.0))
         }
         // [documented: GetEquippedObject] the item in an equipment slot: 5 the weapon,
         // otherwise the worn item whose biped flags (BMDT) include the slot.
