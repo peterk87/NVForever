@@ -563,6 +563,10 @@ struct Args {
     /// LOD chunks (docs/design/generated-lod.md).
     #[arg(long)]
     no_lodgen: bool,
+    /// Generate distant terrain even where a mod ships its own; by default the mod's is
+    /// drawn there (docs/design/generated-lod.md).
+    #[arg(long)]
+    lodgen_over_mods: bool,
     /// Generated terrain replaces the game's level-4 LOD within this many 4-cell chunks.
     #[arg(long, default_value_t = 4)]
     lodgen_radius: i32,
@@ -1415,6 +1419,7 @@ fn lodgen_job(args: &Args, world: &WorldData, game: &GameData) -> Result<lodgen:
         params,
         cache,
         mips: Default::default(),
+        over_mods: args.lodgen_over_mods,
     })
 }
 

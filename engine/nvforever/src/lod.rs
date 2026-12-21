@@ -588,8 +588,11 @@ pub struct GenState {
     /// Chunks handed to the baker whose results have not been taken.
     pending: HashSet<Grid>,
     ready: HashMap<Grid, GenChunk>,
-    /// Chunks without LAND or whose bake failed: the game's chunk is drawn.
+    /// Chunks without LAND, whose bake failed or that a mod ships its own ground for: the
+    /// game's (or the mod's) chunk is drawn.
     skip: HashSet<Grid>,
+    /// Whether a chunk has been left to a mod's ground (logged once).
+    told_of_mod: bool,
     /// Chunks baked this run, and read from the cache.
     pub baked: usize,
     pub cached: usize,
@@ -598,7 +601,7 @@ pub struct GenState {
 impl GenState {
     pub fn new(job: GenJob, radius: i32) -> GenState {
         let baker = Baker::new(job.clone(), BAKE_THREADS);
-        GenState { job, radius, baker, pending: HashSet::new(), ready: HashMap::new(), skip: HashSet::new(), baked: 0, cached: 0 }
+        GenState { job, radius, baker, pending: HashSet::new(), ready: HashMap::new(), skip: HashSet::new(), told_of_mod: false, baked: 0, cached: 0 }
     }
 
     pub fn pending(&self) -> usize {
@@ -1691,6 +1694,15 @@ fn schedule_generated(lod: &mut LodState, centre_chunk: Grid, want: &[Grid]) {
         (x - centre_chunk.0).abs().max((y - centre_chunk.1).abs())
     };
     gen.ready.retain(|ch, _| dist(ch) <= gr + 2);
+    for &ch in want {
+        if !gen.ready.contains_key(&ch) && !gen.skip.contains(&ch) && gen.job.left_to_mod(ch) {
+            gen.skip.insert(ch);
+            if !gen.told_of_mod {
+                gen.told_of_mod = true;
+                info!("lodgen: a mod ships its own distant ground (e.g. chunk {ch:?}); leaving those chunks to it (--lodgen-over-mods generates over them)");
+            }
+        }
+    }
     let mut order: Vec<(i32, Grid)> = want
         .iter()
         .map(|&ch| {
