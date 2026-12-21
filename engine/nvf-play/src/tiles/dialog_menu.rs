@@ -23,9 +23,9 @@
 //!   the same before its scripts, for what the model changes outside a transition. Each trait is
 //!   written only when the model's value for it changed: a script's change to a label, an alpha
 //!   or a flag stands until the model changes that very thing, and a new selection changes none
-//!   of them. [`write_system`], after the scripts, measures, places and decides readiness, and
-//!   `super::update` works the tree out to be drawn. A conversation that starts this frame
-//!   builds the menu there at the latest, so its first frame is the tiles' too. Placement
+//!   of them. [`write_system`] measures and places after the scripts. Once `super::update`
+//!   steps gradients and evaluates the tree, [`finish_frame`] checks what will actually
+//!   be drawn and reports a new placement only if that check succeeds. Placement
 //!   ([`place`]) reads the file's evaluated numbers, so they are part of what makes it run
 //!   again ([`Placement`]).
 //! - **The scroll** ([`place`]) goes by whole rows, as the hand-built menu's [owner choice
@@ -482,6 +482,7 @@ impl Written {
         release_crop(ui, self);
         self.published = None;
         self.placed = None;
+        self.moved = false;
         self.sizes.clear();
         self.scroll = RowScroll::default();
     }
@@ -807,7 +808,6 @@ fn settle(ui: &mut Ui, now: &Shown, written: &mut Written, round: &mut dyn FnMut
     fnv_ui::input::mark_clip_windows(ui, now.menu);
     if written.moved {
         evaluate(ui, written);
-        check_drawn(ui, &now.view, now.menu)?;
     }
     Ok(())
 }
@@ -815,6 +815,14 @@ fn settle(ui: &mut Ui, now: &Shown, written: &mut Written, round: &mut dyn FnMut
 /// A frame of the menu shown, with what the first step does (a conversation that started in
 /// the scripts has had none), then [`settle`].
 pub fn write(ui: &mut Ui, now: &Shown, written: &mut Written, round: &mut dyn FnMut(&mut Ui, &[TileId], &mut SizesWritten) -> usize) -> Result<(), String> {
+    write_layout(ui, now, written, round)?;
+    if written.moved {
+        check_drawn(ui, &now.view, now.menu)?;
+    }
+    Ok(())
+}
+
+fn write_layout(ui: &mut Ui, now: &Shown, written: &mut Written, round: &mut dyn FnMut(&mut Ui, &[TileId], &mut SizesWritten) -> usize) -> Result<(), String> {
     if let Tiled::No(reason) = prepare(ui, written) {
         return Err(reason);
     }
@@ -1046,12 +1054,18 @@ fn finish_frame(ui: &mut Ui, state: &mut DialogTiles, written: &mut Written) {
     if !state.drawn() {
         return;
     }
+    let moved = std::mem::take(&mut written.moved);
     let checked = match (state.menu, written.published.as_ref()) {
         (Some(menu), Some(p)) => check_drawn(ui, &p.view, menu),
         _ => Ok(()),
     };
     match checked {
-        Ok(()) => state.take_hits(ui),
+        Ok(()) => {
+            if let Some(placed) = written.placed.as_ref().filter(|_| moved) {
+                info!("{}", describe(ui, &placed.shown));
+            }
+            state.take_hits(ui);
+        }
         Err(reason) => {
             written.warn(&Tiled::No(reason));
             written.fall_back(ui);
@@ -1264,19 +1278,25 @@ pub(crate) fn write_system(
         let size = fonts.menu_measure(&menus::fonts_of(ui, texts));
         menus::write_text_sizes_of(ui, texts, sizes, &size)
     };
-    match write(ui, &now, written, &mut round) {
+    let next = stage_frame(ui, &now, written, &mut state, &mut round);
+    state.set_if_neq(next);
+}
+
+// [design] The frame's gradients step between placement and finish_frame. Only the
+// latter sees whether an opening fade actually paints in time for drawing.
+fn stage_frame(ui: &mut Ui, now: &Shown, written: &mut Written, state: &mut DialogTiles, round: &mut dyn FnMut(&mut Ui, &[TileId], &mut SizesWritten) -> usize) -> DialogTiles {
+    match write_layout(ui, now, written, round) {
         Ok(()) => {
             if written.moved {
                 ui.update();
-                info!("{}", describe(ui, &now));
             }
             let (hits, hit_screen) = (std::mem::take(&mut state.hits), state.hit_screen);
-            state.set_if_neq(DialogTiles { menu: Some(menu), shown: true, list: Some(list), hits, hit_screen });
+            DialogTiles { menu: Some(now.menu), shown: true, list: Some(now.list.clone()), hits, hit_screen }
         }
         Err(reason) => {
             written.warn(&Tiled::No(reason));
             written.fall_back(ui);
-            state.set_if_neq(DialogTiles::default());
+            DialogTiles::default()
         }
     }
 }
@@ -2068,6 +2088,54 @@ mod tests {
         let line = MenuView { speaker: "Nora".into(), line: Some("Well.".into()), choices: Vec::new(), goodbye: false };
         let now = shown(&ui, line, 1, 0);
         assert_eq!(write(&mut ui, &now, &mut fresh(), &mut round), Err(format!("{LINE} draws nothing")));
+    }
+
+    #[test]
+    fn opening_band_is_checked_after_the_first_gradient_step() {
+        use fnv_game::ui_gradients::{Gradient, Gradients, Kind, Owner};
+        for fade in [true, false] {
+            let mut ui = tree(&[BAND], ROW_XML);
+            ui.inject_text(&MemSource::default(), "DialogMenu/NOGLOW_BRANCH", r#"<image name="DM_TextBackground">
+                <filename>p.dds</filename><width>800</width><_fade>0</_fade>
+                <visible><copy src="me()" trait="_fade"/></visible></image>"#);
+            assert!(own_tiles(&mut ui));
+            let mut gradients = Gradients::default();
+            let tile = ui.find_tile(BAND).unwrap();
+            if fade {
+                gradients.start(&mut ui, Gradient {
+                    owner: Owner::Jip, tile, name: "_fade".into(), kind: Kind::Float { start: Some(0.0), end: 1.0, mode: 0 },
+                    duration: 1.0, elapsed: 0.0, delay: 0.0, lock: false, watch: None, yields: false,
+                });
+            }
+            let now = shown(&ui, choosing(vec![row("A.")]), 1, 0);
+            let mut written = fresh();
+            let mut state = stage_frame(&mut ui, &now, &mut written, &mut DialogTiles::default(), &mut round);
+            assert_eq!(check_drawn(&ui, &now.view, now.menu), Err(format!("{BAND} draws nothing")));
+            assert!(written.moved);
+            gradients.step(&mut ui, 0.016);
+            ui.update();
+            finish_frame(&mut ui, &mut state, &mut written);
+            assert!(!written.moved, "placement consumed on success or fallback");
+            assert_eq!(state.drawn(), fade);
+            assert_eq!(state.by_tiles(), fade);
+            assert_eq!(written.warned.contains(&format!("{BAND} draws nothing")), !fade);
+        }
+    }
+
+    #[test]
+    fn plain_band_keeps_its_layout_from_the_first_frame() {
+        let mut ui = menu();
+        let now = shown(&ui, choosing(vec![row("A.")]), 1, 0);
+        let mut written = fresh();
+        let mut state = DialogTiles::default();
+        for _ in 0..2 {
+            state = stage_frame(&mut ui, &now, &mut written, &mut state, &mut round);
+            ui.update();
+            finish_frame(&mut ui, &mut state, &mut written);
+            assert!(state.by_tiles() && state.drawn());
+            assert_eq!((f(&ui, BAND, "x"), f(&ui, BAND, "width"), f(&ui, BAND, "alpha")), (40.0, 800.0, 193.8));
+            assert_eq!(num(&ui, rows(&ui)[0], "y"), 0.0);
+        }
     }
 
     #[test]
