@@ -720,16 +720,6 @@ pub struct StatusHint {
     pub shown: bool,
 }
 
-/// The figure beside a meter: none below half a unit [design], as the original's rads read empty
-/// at 0 [observed: run07].
-fn meter_figure(v: f64) -> String {
-    if v >= 0.5 {
-        crate::pipboy::stats::model::whole(v)
-    } else {
-        String::new()
-    }
-}
-
 impl StatusShown {
     fn of(snap: &Snapshot, at: At, words: &PageWords) -> StatusShown {
         use crate::pipboy::stats::model::whole;
@@ -751,8 +741,8 @@ impl StatusShown {
             resist: snap.rad_resist.map_or("--".to_string(), |r| format!("{}%", whole(r))),
             meter: snap.rads,
             need_meters: snap.needs,
-            rads: meter_figure(snap.rads),
-            needs: snap.needs.map(meter_figure),
+            rads: stats::model::meter_figure(snap.rads),
+            needs: snap.needs.map(stats::model::meter_figure),
             hardcore: snap.hardcore,
             no_effects: at.status == 2 && snap.effects.is_empty(),
             switch_limbs: snap.switch_limbs.clone(),
@@ -963,11 +953,11 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
         ui.write_changed(h.button, "target", flag(line.lit));
     }
     ui.write_changed(st.resist, "string", Value::Str(s.resist.clone()));
-    ui.write_changed(st.rads, "string", Value::Str(s.rads.clone()));
+    write_figure(ui, st.rads, &s.rads);
     ui.write_changed(st.rads_mid, "string", Value::Str(whole(stats::RAD_MAX / 2.0)));
     ui.write_changed(st.rads_max, "string", Value::Str(whole(stats::RAD_MAX)));
     for (tiles, figure) in st.needs.iter().zip(&s.needs) {
-        ui.write_changed(tiles[0], "string", Value::Str(figure.clone()));
+        write_figure(ui, tiles[0], figure);
         ui.write_changed(tiles[1], "string", Value::Str(whole(stats::RAD_MAX / 2.0)));
         ui.write_changed(tiles[2], "string", Value::Str(whole(stats::RAD_MAX)));
     }
@@ -983,6 +973,22 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
             ui.write_changed(words, "string", Value::Str(" ".to_string()));
         }
     }
+}
+
+/// A meter's figure, the code's own words. The file binds each figure's `string` to the root's
+/// trait its arrow reads (`stats_player_rads` to `StatsMenu/user1`, `stats_player_h20`,
+/// `_hunger` and `_sleep` to `user11`..`user13`) [observed: `stats_menu.xml`, #9273], and those
+/// hold the live fraction for the arrow's place, so the copy printed it with its decimals on every
+/// tick. The binding is taken off the first time and the figure written in its place: the arrows
+/// keep the fraction, the figure is the whole number ([`stats::model::meter_figure`]). Taken off
+/// before the first write, so that the code's last word and the trait never part.
+fn write_figure(ui: &mut Ui, tile: TileId, figure: &str) {
+    let t = ui.tile(tile);
+    if t.trait_index("string").is_some_and(|k| t.traits[k].expr.is_some()) {
+        ui.remove_trait(tile, "string");
+        ui.set_trait(tile, "string", Value::Str(figure.to_string()));
+    }
+    ui.write_changed(tile, "string", Value::Str(figure.to_string()));
 }
 
 /// What the screen menu changed of the file, to give back on the device.
@@ -2564,9 +2570,11 @@ mod tests {
         for (i, name) in LIMB_TILES.iter().enumerate() {
             x += &format!(r#"<image name="stats_player_{name}"><x>{}</x><y>130</y><image name="stats_player_{name}_pct"><width>18</width><height>18</height><rect name="stats_player_{name}_pct_meter"/></image><text name="stats_player_{name}_crippled"><y>20</y><string>W</string></text></image>"#, i * 20);
         }
-        x += r#"<hotrect name="stats_healing_mode"><visible>0</visible><text name="button_text"/></hotrect><image name="stats_player_face"/><text name="stats_player_name"/><text name="stats_rad_resist_level"/><text name="stats_player_rads"/><text name="stats_rads_mid"/><text name="stats_rads_max"/>"#;
-        for names in NEEDS {
-            for name in names {
+        x += r#"<hotrect name="stats_healing_mode"><visible>0</visible><text name="button_text"/></hotrect><image name="stats_player_face"/><text name="stats_player_name"/><text name="stats_rad_resist_level"/><text name="stats_player_rads"><string><copy src="StatsMenu" trait="user1"/></string></text><text name="stats_rads_mid"/><text name="stats_rads_max"/>"#;
+        // Each figure copies its arrow's root trait, as the file does (#9273).
+        for (need, names) in NEEDS.iter().enumerate() {
+            x += &format!(r#"<text name="{}"><string><copy src="StatsMenu" trait="user1{}"/></string></text>"#, names[0], need + 1);
+            for name in &names[1..] {
                 x += &format!(r#"<text name="{name}"/>"#);
             }
         }
@@ -3503,6 +3511,32 @@ mod tests {
         run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).unwrap();
         assert_eq!(v.status, 2);
         assert_eq!(num(&ui, st.subs[3], "visible"), 0.0);
+    }
+
+    /// The figures read whole numbers while the arrows' traits hold the live fraction, the file's
+    /// `<copy>` of those traits notwithstanding, and stay whole on a tick that leaves the whole
+    /// number as it was (#9273).
+    #[test]
+    fn meter_figures_stay_whole_while_the_values_tick() {
+        let (mut ui, mut v, mut t) = (tree(), view(), status_tiles());
+        let mut s = status_snap();
+        s.hardcore = true;
+        let figures = |ui: &Ui, st: &StatusPaths| [st.rads, st.needs[0][0], st.needs[1][0], st.needs[2][0]].map(|f| text(ui, f, "string"));
+        for (rads, needs, want) in [
+            (12.34, [99.5, 0.49, 250.6], ["12", "100", "", "251"]),
+            (12.41, [99.61, 0.2, 250.71], ["12", "100", "", "251"]),
+            (12.5, [100.4, 0.5, 251.49], ["13", "100", "1", "251"]),
+            (0.3, [1.49, 999.99, 0.0], ["", "1", "1000", ""]),
+        ] {
+            s.rads = rads;
+            s.needs = needs;
+            let menu = run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).unwrap();
+            ui.update();
+            let st = status_paths(&ui);
+            assert_eq!(figures(&ui, &st), want.map(str::to_string), "at {rads} and {needs:?}");
+            // The arrows keep the fraction.
+            assert_eq!([num(&ui, menu, "user1"), num(&ui, menu, "user11"), num(&ui, menu, "user12"), num(&ui, menu, "user13")], [rads, needs[0], needs[1], needs[2]]);
+        }
     }
 
     #[test]

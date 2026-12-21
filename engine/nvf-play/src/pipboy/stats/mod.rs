@@ -1049,8 +1049,9 @@ fn radiation(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Snapshot) {
     let arrow = Vec2::new(RAD_ARROW.0, RAD_ARROW.1) * z;
     let ax = mx + zero - arrow.x / 2.0 + (full - zero) * (s.rads.min(RAD_MAX) / RAD_MAX) as f32;
     c.image_cut(p, "Interface\\Shared\\Arrow\\pointer_tail.dds", ax, top + RAD_ARROW.2, arrow.x, arrow.y, z, c.bright());
-    if s.rads >= 0.5 {
-        c.text(p, 2, &model::whole(s.rads), ax, top + RAD_ARROW.2 + arrow.y - 24.0, Align::Right, c.bright());
+    let figure = model::meter_figure(s.rads);
+    if !figure.is_empty() {
+        c.text(p, 2, &figure, ax, top + RAD_ARROW.2 + arrow.y - 24.0, Align::Right, c.bright());
     }
 }
 
