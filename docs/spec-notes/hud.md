@@ -507,6 +507,13 @@ worldspace, the grid cell at its position must be loaded, not the cell it was la
 which can lag behind it [design, #9137: a Lobotomite fighting the player 385 units off
 kept a cell that was not loaded, and the word stayed `[DETECTED]`; observer check
 9137-danger-while-fighting].
+Indoors, an actor with no cell counts only when its own placement is the player's
+interior and it stands within `CELLESS_FIGHT_REACH` of the player: its position is then
+in that cell's frame [hypothesis, #9285: a persistent, initially disabled super mutant of
+the player's cell, enabled by a script, fought the player "in no cell" and the word stayed
+`[HIDDEN]` (player report R-F2K2KYA3); why it had no game-side cell is not known; observer
+check 9285-danger-from-script-enabled-foes]. A cell-less actor of another cell, or one
+far off, does not count (#8268 kept).
 Logged as `hud: sneak [WORD]` on each change. (`fnv_game::detection::Band::meter`
 names the bands HIDDEN, CAUTION, DANGER for the detection log; that older mapping is not
 what the HUD shows.)

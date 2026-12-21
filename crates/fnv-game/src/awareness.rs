@@ -1828,7 +1828,10 @@ impl Game<'_> {
     /// cell" held the sneak word on `[COMBAT]` at Black Mountain]. An actor in no cell
     /// that stands within [`CELLESS_FIGHT_REACH`] of a player outdoors (or in no cell
     /// either) does reach it: PlaceAtMe copies the player's cell, which can be none
-    /// outdoors, so a foe placed beside the player can have none [hypothesis]. An actor
+    /// outdoors, so a foe placed beside the player can have none [hypothesis]. So does one
+    /// in no cell within that reach of a player indoors when its own placement is the
+    /// player's interior [hypothesis: #9285, a script-enabled persistent super mutant of
+    /// the player's cell fought it "in no cell" and the word stayed `[HIDDEN]`]. An actor
     /// outdoors in the player's worldspace is where its position is: the grid cell at its
     /// position must be loaded, not the cell it was last given, which can lag behind it
     /// [design: #9137, a Lobotomite fighting the player 385 units off kept a cell that was
@@ -1859,9 +1862,15 @@ impl Game<'_> {
         if !self.present(actor) {
             return false;
         }
-        // The player indoors: a cell-less actor's position says nothing about that cell.
-        if self.cell_of(player).is_some_and(|c| self.world.placed.world_of(c).is_none()) {
-            return false;
+        // The player indoors: a cell-less actor's position is in that cell's frame only
+        // when the actor belongs there, its own placement is the player's interior (a
+        // persistent, initially disabled foe a script enabled there had no game-side cell
+        // while it fought the player, #9285 [observed: report log]; why it had none is not
+        // known). Any other cell-less actor's position says nothing about that cell.
+        if let Some(here) = self.cell_of(player).filter(|&c| self.world.placed.world_of(c).is_none()) {
+            if self.world.placed.get(actor).and_then(|p| p.cell) != Some(here) {
+                return false;
+            }
         }
         let (Some(a), Some(p)) = (pos(actor), pos(player)) else { return false };
         (a[0] - p[0]).hypot(a[1] - p[1]) <= CELLESS_FIGHT_REACH
