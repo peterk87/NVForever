@@ -1475,11 +1475,14 @@ impl<'a> Game<'a> {
     /// GOODBYE topic is offered last, if it has one [documented: Quest and Dialogue
     /// Tutorial: the generic GOODBYE of the Conversation tab appears when no listed
     /// topic says goodbye; Conversation Tab: the topic is also what NPCs say when the
-    /// player leaves the menu]. A listed Goodbye line with an end script does not count:
-    /// it ends the conversation to do something else (start a game of Caravan, hire a
-    /// follower), not to say goodbye [hypothesis, owner playtest 2026-10-12: Johnson
-    /// Nash's list, whose only Goodbye line is CaravanOffer's, should end with a
-    /// Goodbye].
+    /// player leaves the menu]. A listed Goodbye line with a result script that does
+    /// something, begin or end, does not count: it ends the conversation to do something
+    /// else (start a game of Caravan, hire a follower, tell a companion to wait), not to say
+    /// goodbye [hypothesis, owner playtest 2026-10-12: Johnson Nash's list, whose only
+    /// Goodbye line is CaravanOffer's (end script), should end with a Goodbye; #8956: Fallout
+    /// 3's MS15TLSydneyWaitHere (0x0001D524), a wait order given in its begin script: she follows
+    /// again only through her GOODBYE lines' scripts, which Tab says and runs
+    /// ([`Game::choice_only_leaves`])].
     pub fn build_choices(&mut self, actor: FormId, topic: FormId, def: &InfoDef) -> Vec<Choice> {
         let data = self.data;
         let dv = self.dialogue_view();
@@ -1511,7 +1514,7 @@ impl<'a> Game<'a> {
             listed.sort_by(|a, b| key(&a.topic).list_cmp(&key(&b.topic)));
         }
         let mut out = self.offer(actor, &listed);
-        if !out.iter().any(|c| c.goodbye && dv.info(&c.info).is_some_and(|d| d.end.is_none())) {
+        if !out.iter().any(|c| c.goodbye && dv.info(&c.info).is_some_and(|d| d.begin.into_iter().chain(d.end).all(|u| self.unit_is_empty(u)))) {
             if let Some(bye) = data.goodbye.filter(|b| !out.iter().any(|c| c.topic == *b)) {
                 out.extend(self.offer(actor, &[Link { topic: bye, from: None }]));
             }
@@ -1665,16 +1668,19 @@ impl<'a> Game<'a> {
     /// What Tab picks.
     pub fn choice_only_leaves(&self, c: &Choice) -> bool {
         let data = self.data;
-        let empty = |u: crate::data::UnitId| {
-            let mut n = 0usize;
-            data.unit(u).program.walk(&mut |_| n += 1);
-            n == 0
-        };
         let goodbye_topic = data.goodbye == Some(c.topic);
         c.goodbye
             && data.infos.get(&c.info).is_some_and(|d| {
-                d.choices.is_empty() && d.follow_ups.is_empty() && d.add_topics.is_empty() && (goodbye_topic || d.begin.into_iter().chain(d.end).all(empty))
+                d.choices.is_empty() && d.follow_ups.is_empty() && d.add_topics.is_empty() && (goodbye_topic || d.begin.into_iter().chain(d.end).all(|u| self.unit_is_empty(u)))
             })
+    }
+
+    /// Whether a result script has no statement in it (an empty begin or end script does
+    /// nothing).
+    fn unit_is_empty(&self, u: crate::data::UnitId) -> bool {
+        let mut n = 0usize;
+        self.data.unit(u).program.walk(&mut |_| n += 1);
+        n == 0
     }
 
     /// Whether the player is dim: Intelligence at or below

@@ -2113,6 +2113,41 @@ fn a_goodbye_line_ends_the_conversation() {
     assert!(h.speech.iter().any(|s| s.farewell && s.info == FormId(I_BYE)));
 }
 
+const T_WAIT: u32 = 0x9B1;
+const W_WAIT: u32 = 0xFB3;
+
+/// The fixture with one more top-level topic, "Wait here", whose line has the Goodbye
+/// flag and, as Sydney's in Fallout 3 (#8956), gives its order in its begin script
+/// (`set TestOut to 3`) with an end script that does nothing; `order: false` takes the
+/// order out, leaving a Goodbye line that only says goodbye.
+fn wait_here_fixture(order: bool) -> Fixture {
+    let line = L { id: W_WAIT, quest: QA, flags: info_flag::GOODBYE, speaker: Some(NPC1), responses: vec![(1, "I'll wait", 0)], begin: order.then_some("3"), end_raw: Some(result(None)), ..L::default() };
+    let extra = topic(T_WAIT, "TopicWaitHere", "Wait here", topic_type::TOPIC, 2, 50.0, vec![line]);
+    fixture_bytes(&[plugin_bytes(), top(b"DIAL", &extra)].concat())
+}
+
+/// #8956: a listed Goodbye line whose begin script gives an order is not the list's
+/// goodbye: the actor's GOODBYE line is offered beside it, and Tab (the Goodbye that only
+/// leaves) picks GOODBYE, never the order. A Goodbye line that only leaves is the list's
+/// goodbye, as before: no GOODBYE then.
+#[test]
+fn a_goodbye_order_in_a_begin_script_leaves_the_goodbye_topic_offered() {
+    let f = wait_here_fixture(true);
+    let mut g = at_topic_list(&f);
+    let list = offered(&g);
+    assert!(list.contains(&T_WAIT) && list.last() == Some(&GOODBYE), "{list:X?}");
+    let tab: Vec<u32> = g.dialogue_choices().iter().filter(|c| g.choice_only_leaves(c)).map(|c| c.topic.0).collect();
+    assert_eq!(tab, vec![GOODBYE], "Tab says goodbye, it does not give the order");
+    let before = out(&g);
+    assert_eq!(pick(&mut g, GOODBYE), FormId(I_BYE));
+    assert_eq!(out(&g), before, "the order's begin script did not run");
+
+    let plain = wait_here_fixture(false);
+    let g = at_topic_list(&plain);
+    let list = offered(&g);
+    assert!(list.contains(&T_WAIT) && !list.contains(&GOODBYE), "a Goodbye that only leaves is the list's goodbye: {list:X?}");
+}
+
 /// The fixture with the GOODBYE topic's line as Pronto's in Fallout 3 (#3477): no Goodbye
 /// flag.
 fn unflagged_goodbye() -> Fixture {

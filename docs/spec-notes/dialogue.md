@@ -920,7 +920,15 @@ All of it is in `GameSnapshot`.
   Refusal; always with Always Darken [documented: Category:Dialogue flags].
 - **GOODBYE.** When the topic list holds no Goodbye line, the actor's line of the
   GOODBYE topic is offered last, if it has one [documented: Quest and Dialogue Tutorial;
-  Conversation Tab]. **Its line ends the conversation when it is over, with or without
+  Conversation Tab]. A listed Goodbye line whose begin or end script has a
+  statement in it does not count as the list's goodbye: it ends the conversation to do
+  something (start Caravan, hire a follower, tell a companion to wait) [hypothesis, owner
+  playtest 2026-10-12 for end scripts; #8956 for begin scripts: Fallout 3's topic DIAL
+  MS15TLSydneyWaitHere (0x0001D524), the companion's wait order, gives its order in its begin script
+  with an empty end script, and only her GOODBYE lines (0x00029D78-7B and others) set
+  MS15.SydneyFollow back to 1 [observed: Fallout3.esm, as #8956 reports it]]. Her GOODBYE
+  line is then offered beside it, and Tab picks GOODBYE (below), so she follows again
+  when the player leaves. An empty script counts as none, as in `Game::choice_only_leaves`. **Its line ends the conversation when it is over, with or without
   the Goodbye flag, unless it leads on: the actor can say a line of one of its own links
   now, a follow-up, a choice, or a player topic whose line names GOODBYE in its Link
   From (§3.5)** (`Game::ends_conversation`, issue #3477). The topic list is no link of
