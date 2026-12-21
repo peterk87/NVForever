@@ -706,25 +706,47 @@ fn titles_rows(entries: &[ViewEntry], k: usize) -> bool {
 
 /// The first line of a window of `shown` from `first` keeping line `s` in view, and the row
 /// after it too when `s` titles it (so `s` is not the window's dropped last line).
-fn keep(entries: &[ViewEntry], first: usize, s: usize, shown: usize) -> usize {
-    let n = entries.len();
-    let first = crate::menu::model::keep_in_view(first, s, n, shown);
+/// The window starts no later than `last`.
+fn keep(entries: &[ViewEntry], first: usize, s: usize, shown: usize, last: usize) -> usize {
+    let in_view = |first: usize, k: usize| first.max((k + 1).saturating_sub(shown)).min(k).min(last);
+    let first = in_view(first, s);
     if shown > 1 && titles_rows(entries, s) {
-        crate::menu::model::keep_in_view(first, s + 1, n, shown)
+        in_view(first, s + 1)
     } else {
         first
     }
+}
+
+/// The last first line a window of `shown` (at least 1) in columns of `per` lines may start
+/// on (#7674, #8312): the window moves a column at a time, so in columns (`per` less than
+/// `shown`) the list's last column start that still shows its last line, which can leave the
+/// last column part empty; in one list, the last full window. Every step that places the
+/// window takes this one limit: a step clamping to the last full window while another rounds
+/// it on to the next column's start moved the window back and forth every frame (#8312).
+pub fn last_first(len: usize, shown: usize, per: usize) -> usize {
+    let shown = shown.max(1);
+    let last = len.saturating_sub(shown);
+    if per >= shown {
+        return last;
+    }
+    let per = per.max(1);
+    last.div_ceil(per) * per
 }
 
 /// The first line shown of `entries` from `first`, `shown` (at least 1) at once, moved as
 /// little as keeps the chosen line `selected` in view, and its heading too when it is the
 /// category's first row and the window has room for both.
 pub fn follow(entries: &[ViewEntry], first: usize, selected: Option<usize>, shown: usize) -> usize {
+    follow_in(entries, first, selected, shown, shown)
+}
+
+/// [`follow`] for a window in columns of `per` lines: it may start as late as [`last_first`].
+pub fn follow_in(entries: &[ViewEntry], first: usize, selected: Option<usize>, shown: usize, per: usize) -> usize {
     let shown = shown.max(1);
     let n = entries.len();
-    let last = n.saturating_sub(shown);
+    let last = last_first(n, shown, per);
     let Some(s) = selected.filter(|s| *s < n) else { return first.min(last) };
-    let mut first = keep(entries, first, s, shown);
+    let mut first = keep(entries, first, s, shown, last);
     // A row's title, not a heading's (the closed heading over it is another category).
     if shown > 1 && s > 0 && entries[s - 1].titles() && matches!(entries[s], ViewEntry::Row(_)) {
         first = first.min(s - 1);
@@ -738,15 +760,21 @@ pub fn follow(entries: &[ViewEntry], first: usize, selected: Option<usize>, show
 /// moved stays where they put it and is not pulled back to the heading over the chosen
 /// row [design: #1953].
 pub fn window_first(entries: &[ViewEntry], first: usize, selected: Option<RowId>, followed: Option<RowId>, shown: usize) -> usize {
+    window_first_in(entries, first, selected, followed, shown, shown)
+}
+
+/// [`window_first`] for a window in columns of `per` lines: it may start as late as
+/// [`last_first`].
+pub fn window_first_in(entries: &[ViewEntry], first: usize, selected: Option<RowId>, followed: Option<RowId>, shown: usize, per: usize) -> usize {
     let shown = shown.max(1);
     let at = selected.and_then(|id| slot_of(entries, id));
     if selected != followed {
-        return follow(entries, first, at, shown);
+        return follow_in(entries, first, at, shown, per);
     }
     let n = entries.len();
-    let last = n.saturating_sub(shown);
+    let last = last_first(n, shown, per);
     match at.filter(|s| *s < n) {
-        Some(s) => keep(entries, first, s, shown).min(last),
+        Some(s) => keep(entries, first, s, shown, last),
         None => first.min(last),
     }
 }

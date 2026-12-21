@@ -1869,7 +1869,7 @@ impl PauseView {
     /// column's start, so the last column may be part-filled and every line reachable (#7958).
     fn window_last(&self, len: usize) -> usize {
         let (lines, cols) = (self.lines(), self.columns());
-        if cols > 1 { column_last(len, lines, lines / cols) } else { len.saturating_sub(lines) }
+        crate::settings_view::last_first(len, lines, if cols > 1 { lines / cols } else { lines })
     }
 
     /// The settings page's scale from the menu's (`base`): smaller in Advanced's columns.
@@ -2236,9 +2236,15 @@ impl Window {
 
     /// The first row shown with the marker's middle at `y` down the track (0 its top, 1
     /// its bottom); with no room for the marker to move, `y` as a part of the list.
+    #[cfg(test)]
     fn first_at(self, rows: usize, y: f32) -> usize {
+        self.first_at_upto(rows, y, rows.saturating_sub(self.shown))
+    }
+
+    /// [`Window::first_at`] onto `0..=last`: the list's own last first row, which in columns
+    /// is [`sv::last_first`], past `rows - shown` (#8312, peer review on #8315).
+    fn first_at_upto(self, rows: usize, y: f32, last: usize) -> usize {
         let Some((_, h)) = self.marker(rows, 0) else { return 0 };
-        let last = rows - self.shown;
         let track = self.track().max(0.0);
         let travel = track - h;
         let at = if travel > 0.0 { (y * track - h / 2.0) / travel } else { y };
@@ -4239,6 +4245,21 @@ struct ControlState {
     hold_time: f32,
     double_tap: f32,
     combo_window: f32,
+}
+
+/// The first row shown with the scroll bar's track touched or dragged at `y` ([`Window::first_at`])
+/// for a list of `rows` whose last first row is `last`: in `cols` columns of `per` lines onto
+/// the nearest column's start, so a pointer held still keeps the window still (#8312, peer
+/// review on #8315; `settle_columns` rounds by the way the window moved, which swings
+/// between two column starts frame after frame while the pointer stays).
+fn track_first(w: Window, rows: usize, y: f32, last: usize, cols: usize, per: usize) -> usize {
+    let at = w.first_at_upto(rows, y, last);
+    if cols > 1 {
+        let per = per.max(1);
+        ((at + per / 2) / per * per).min(last)
+    } else {
+        at
+    }
 }
 
 /// Whether row `id` takes A and D as Left and Right (a slider, a list; a switch takes the
@@ -6534,22 +6555,23 @@ fn choose(
         if cols > 1 {
             by *= per as i64;
         }
-        let last = if cols > 1 { column_last(n, w.shown, per) } else { n.saturating_sub(w.shown) };
+        let last = if cols > 1 { sv::last_first(n, w.shown, per) } else { n.saturating_sub(w.shown) };
         let mut first = view.scroll.min(last);
         let mut scrolled = by != 0;
         if let Some(next) = touch_action.first {
             by = next as i64 - first as i64;
             scrolled = true;
         }
+        let on_track = |y: f32| track_first(w, n, y, last, cols, per);
         if let Some(track_y) = touch_action.track {
-            first = w.first_at(n, track_y);
+            first = on_track(track_y);
             by = 0;
             scrolled = true;
         }
         if view.bar_dragging {
             if mouse.pressed(MouseButton::Left) {
                 if let Some(p) = meters.iter().find(|(b, _)| **b == PauseButton::ScrollTrack).and_then(|(_, at)| at.normalized) {
-                    first = w.first_at(n, p.y + 0.5);
+                    first = on_track(p.y + 0.5);
                     scrolled = true;
                 }
             } else {
@@ -6566,13 +6588,7 @@ fn choose(
                 view.followed = *selected;
             }
             Page::Settings { selected } => {
-                let kept = sv::window_first(&rows, first, *selected, view.followed, w.shown);
-                // In columns the last window may run past the list's end (its last column
-                // part-filled): `window_first` would pull it back to a full window and the
-                // part-filled column out of reach (#7958). Kept while the choice is in it.
-                let past_end = cols > 1 && first > kept && kept == n.saturating_sub(w.shown);
-                let at = selected.and_then(|id| sv::slot_of(&rows, id));
-                first = if past_end && at.is_none_or(|k| sv::drawn_slots(&rows, first, w.shown).contains(&k)) { first } else { kept };
+                first = sv::window_first_in(&rows, first, *selected, view.followed, w.shown, per);
                 view.followed = *selected;
             }
             Page::Save { selected } | Page::Load { selected } if scrolled => *selected = (*selected).clamp(first, (first + w.shown).min(n) - 1),
@@ -6826,14 +6842,11 @@ fn settings_now(world: &mut World, list: &[Setting], selected: Option<RowId>) ->
     view.set_lines(settings_scale);
     let lines = view.lines();
     let at = sel.and_then(|id| sv::slot_of(&entries, id));
-    // In columns the window may end past the list (its last column part-filled, #7958).
+    // In columns the window moves a column at a time, so a row keeps its column (#7674), and
+    // may start past the last full window, on the last column's start (#8312).
     let cols = view.columns();
-    let first = view.scroll.min(view.window_last(entries.len()));
-    view.scroll = if at.is_some_and(|k| !sv::drawn_slots(&entries, first, lines).contains(&k)) { sv::follow(&entries, first, at, lines) } else { first };
-    // In columns the window moves a column at a time, so a row keeps its column (#7674).
-    if cols > 1 {
-        view.scroll = settle_columns(view.scroll, view.settled, at, lines / cols, lines, entries.len());
-    }
+    let per = if cols > 1 { (lines / cols).max(1) } else { lines.max(1) };
+    view.scroll = settings_first(&entries, view.scroll, view.settled, at, lines, per);
     view.settled = view.scroll;
     if view.dropdown.is_some_and(|o| sv::slot_of(&entries, list_row_id(o.row)).is_none()) {
         view.dropdown = None;
@@ -6851,6 +6864,21 @@ fn settings_now(world: &mut World, list: &[Setting], selected: Option<RowId>) ->
         *world.resource_mut::<Page>() = Page::Settings { selected: sel };
     }
     (sel, entries, rail)
+}
+
+/// The settings page's first line this frame (`settings_now`), from the window's `scroll` and
+/// where it last settled (`settled`), with the chosen line `at`, `lines` shown in columns of
+/// `per` (`per` equal to `lines`: one list). The window follows the choice when it is not
+/// drawn; in columns it then settles on a column's start [`settle_columns`]. Every step takes
+/// [`crate::settings_view::last_first`] as the window's last start, so a window there stays (#8312).
+fn settings_first(entries: &[crate::settings_view::ViewEntry], scroll: usize, settled: usize, at: Option<usize>, lines: usize, per: usize) -> usize {
+    let first = scroll.min(crate::settings_view::last_first(entries.len(), lines, per));
+    let first = if at.is_some_and(|k| !crate::settings_view::drawn_slots(entries, first, lines).contains(&k)) { crate::settings_view::follow_in(entries, first, at, lines, per) } else { first };
+    if per < lines.max(1) {
+        settle_columns(first, settled, at, per, lines, entries.len())
+    } else {
+        first
+    }
 }
 
 /// The first line of a window of `lines` lines in columns of `per` (#7674): `first` moved to
@@ -6872,15 +6900,7 @@ fn settle_columns(first: usize, before: usize, at: Option<usize>, per: usize, li
             first = ((k / per + 1) * per).saturating_sub(lines);
         }
     }
-    first.min(column_last(len, lines, per))
-}
-
-/// The last first line of a window of `lines` lines in columns of `per` over a list of `len`:
-/// a column's start, so the window's last column may be part-filled and every line reachable
-/// (#7958).
-fn column_last(len: usize, lines: usize, per: usize) -> usize {
-    let per = per.max(1);
-    len.saturating_sub(lines).div_ceil(per) * per
+    first.min(crate::settings_view::last_first(len, lines, per))
 }
 
 /// What the page shows now.
@@ -7797,15 +7817,91 @@ mod tests {
         assert_eq!(settle_columns(0, 0, None, 10, 20, 5), 0, "a short list stays at its start");
     }
 
+    /// #8312: at the foot of a list whose length is not a whole number of columns, the window
+    /// stays on the last column's start frame after frame, as the wheel, the scroll bar and the
+    /// keys put it there; before, one step clamped it to the last full window and the next
+    /// rounded it on to the next column's start, so it flickered between the two.
+    #[test]
+    fn columns_stay_put_at_the_foot_of_the_list() {
+        use crate::settings_view::{last_first, window_first_in};
+        // Two columns of ten lines over 55 rows: the last start is 40 (rows 40-54, the second
+        // column part empty), past the last full window's 35.
+        let (lines, per) = (20, 10);
+        let e: Vec<ViewEntry> = (0..55).map(|i| ViewEntry::Row(RowId::Setting(i))).collect();
+        assert_eq!(last_first(e.len(), lines, per), 40);
+        assert_eq!(last_first(e.len(), lines, lines), 35, "one list: the last full window");
+        assert_eq!(last_first(50, lines, per), 30, "a whole number of columns: the last full window");
+        assert_eq!(last_first(5, lines, per), 0);
+        for at in [None, Some(54), Some(45), Some(40)] {
+            let selected = at.map(RowId::Setting);
+            let (mut scroll, mut settled) = (40, 40);
+            for frame in 0..6 {
+                // The input system's frame (nothing scrolled), then the page's.
+                scroll = window_first_in(&e, scroll, selected, selected, lines, per);
+                scroll = settings_first(&e, scroll, settled, at, lines, per);
+                settled = scroll;
+                assert_eq!(scroll, 40, "choice {at:?}, frame {frame}");
+            }
+        }
+        // Keys down to the last row from the top: on to the last column's start and kept there.
+        let (mut scroll, mut settled) = (0, 0);
+        let mut seen = Vec::new();
+        for k in 0..55usize {
+            let sel = Some(RowId::Setting(k));
+            for _ in 0..2 {
+                scroll = window_first_in(&e, scroll, sel, sel, lines, per);
+                scroll = settings_first(&e, scroll, settled, Some(k), lines, per);
+                settled = scroll;
+                assert!(scroll.is_multiple_of(per) && (scroll..scroll + lines).contains(&k), "row {k}: window from {scroll}");
+            }
+            seen.push(scroll);
+        }
+        assert!(seen.windows(2).all(|w| w[0] <= w[1]), "the window only moves down: {seen:?}");
+        assert_eq!(seen.last(), Some(&40));
+        // One list: unchanged, the last full window.
+        let at = Some(54);
+        assert_eq!(settings_first(&e, 40, 40, at, lines, lines), 35);
+    }
+
+    /// Peer review on #8315: the scroll bar's marker held still in columns keeps the window
+    /// still. Held at the track's foot it lands on the last column's start (40 for 55 rows in
+    /// two columns of ten), not on `rows - shown` (35), which `settle_columns` rounded to 30
+    /// and 40 by turns; held part-way down it stays on one column's start.
+    #[test]
+    fn a_held_scroll_bar_in_columns_keeps_the_window_still() {
+        let (n, lines, cols, per) = (55, 20, 2, 10);
+        let w = settings_window_in(lines, cols, OPTION_ROW);
+        let last = crate::settings_view::last_first(n, lines, per);
+        assert_eq!(w.first_at_upto(n, 1.0, last), 40, "the foot of the track: the last start");
+        for y in [1.0, 0.9, 0.5, 0.31, 0.3, 0.29, 0.0] {
+            let mut seen = Vec::new();
+            for start in [0, 40] {
+                let mut scroll = start;
+                for _ in 0..4 {
+                    let first = settle_columns(track_first(w, n, y, last, cols, per), scroll, None, per, lines, n);
+                    scroll = first;
+                    seen.push(scroll);
+                }
+            }
+            assert!(seen.windows(2).all(|p| p[0] == p[1]), "held at {y}: {seen:?}");
+            assert!(seen[0].is_multiple_of(per) && seen[0] <= last, "held at {y}: {seen:?}");
+        }
+        assert_eq!(track_first(w, n, 1.0, last, cols, per), 40);
+        assert_eq!(track_first(w, n, 0.0, last, cols, per), 0);
+        // One list: as before, the last full window.
+        let one = settings_window_in(lines, 1, OPTION_ROW);
+        assert_eq!(track_first(one, n, 1.0, n - lines, 1, lines), 35);
+    }
+
     /// #7958: a list that ends part-way down a column: the window scrolls on to show that last
     /// column (past the list's end), never stops a whole window from the end with its lines
     /// out of reach, and stays there with the choice in it.
     #[test]
     fn columns_reach_a_part_filled_last_column() {
         // 45 lines in two columns of ten: the last window starts at 30, lines 31-45 shown.
-        assert_eq!(column_last(45, 20, 10), 30);
-        assert_eq!(column_last(50, 20, 10), 30);
-        assert_eq!(column_last(15, 20, 10), 0);
+        assert_eq!(crate::settings_view::last_first(45, 20, 10), 30);
+        assert_eq!(crate::settings_view::last_first(50, 20, 10), 30);
+        assert_eq!(crate::settings_view::last_first(15, 20, 10), 0);
         assert_eq!(settle_columns(25, 20, None, 10, 20, 45), 30, "down to the end: on to the last column");
         assert_eq!(settle_columns(30, 30, Some(44), 10, 20, 45), 30, "kept there with the choice in it");
         assert_eq!(settle_columns(25, 30, Some(44), 10, 20, 45), 30, "a window pulled back to a full one goes on again");
