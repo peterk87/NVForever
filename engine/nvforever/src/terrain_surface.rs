@@ -662,6 +662,7 @@ pub struct SurfaceCache {
     unsettled_frames: u32,
     /// Cached quiet-frame inputs for [`update_cache`] (`NVF_TERRAIN_CACHE_GATE`).
     steady: Option<SteadyState>,
+    parked: Option<ParkedSurface>,
 }
 /// [design] Round 10a review: the longest the replacement guard waits for the front's
 /// materials to settle (frames in a row) before it starts the replacement anyway. Far
@@ -684,7 +685,7 @@ impl SurfaceCache {
         if self.context.is_none() { publication.coverage } else { retained_mask(publication, &self.current) }
     }
     pub fn with_resolution(resolution: u32) -> Self {
-        Self { generation: 0, signature: None, context: None, selected_centre: None, captured_inputs: default(), stitched_dirty: default(), epoch: 0, revision: 0, current: vec![], image_revisions: default(), removed_images: default(), awaited_images: default(), image_events: default(), retirement: 0, job: None, ready: None, submitted: default(), published: None, resolution, rejected: false, detail: false, layout: HeightLayout::STORED, unsettled_frames: 0, steady: None }
+        Self { generation: 0, signature: None, context: None, selected_centre: None, captured_inputs: default(), stitched_dirty: default(), epoch: 0, revision: 0, current: vec![], image_revisions: default(), removed_images: default(), awaited_images: default(), image_events: default(), retirement: 0, job: None, ready: None, submitted: default(), published: None, resolution, rejected: false, detail: false, layout: HeightLayout::STORED, unsettled_frames: 0, steady: None, parked: None }
     }
 
     /// [design] Select independently of the immutable front, including while a job waits.
@@ -764,6 +765,7 @@ impl SurfaceCache {
         self.published = None;
         self.unsettled_frames = 0;
         self.steady = None;
+        self.parked = None;
         *lock_or_recover(&self.submitted) = None;
     }
 }
@@ -1517,6 +1519,9 @@ pub fn backfill_cells(
     mut models: nvf_assets::model::ModelCtx,
     mut state: ResMut<crate::mesh_terrain_blend::BlendState>,
 ) {
+    // PostUpdate validates the retained exterior before conversion. The
+    // current camera may still refer to the room on the swap frame.
+    if cache.parked.is_some() || (streamer.interior.is_some() && surface_parking()) { return; }
     cache.ensure_context(&mut commands, &world, &streamer);
     if streamer.interior.is_some() { return; }
     cache.track_stitched_inputs(streamer.loaded.iter().filter_map(|(grid, entity)| {
@@ -1538,6 +1543,122 @@ pub fn backfill_cells(
             commands.entity(cell).try_insert(cache.refreshed_capture(cell, existing, surface));
         }
     }
+}
+
+/// Keep one settled exterior surface for a cut through a reversible door.
+/// Never hold a bake, a partial window or a second cache. No change to the
+/// stage's lifetime or ownership. At 512 the colour chain alone is 24 MiB.
+pub(crate) fn surface_parking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PLAY_TEST_SURFACE_PARK").as_deref() == Ok("1") && terrain_cache_gate_on())
+}
+
+#[derive(Clone, Copy)]
+struct ParkedSurface {
+    via: nvf_play::seamless::PlaceSwap,
+    travel: u64,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct SurfaceDoor<'w, 's> {
+    staged: Option<Res<'w, crate::world::StagedStreamer>>,
+    slots: Option<Res<'w, crate::place_layers::PlaceSlots>>,
+    swaps: Option<MessageReader<'w, 's, nvf_play::seamless::PlaceSwap>>,
+    events: Option<Res<'w, Messages<AssetEvent<Image>>>>,
+    images: Res<'w, Assets<Image>>,
+    readiness: Option<Res<'w, crate::mesh_terrain_blend::BlendReadiness>>,
+    cells: Query<'w, 's, (Entity, Ref<'static, SurfaceCell>)>,
+}
+
+impl SurfaceDoor<'_, '_> {
+    fn unchanged(&self, cache: &mut SurfaceCache, world: &WorldData, outside: &Streamer) -> bool {
+        let (Some(steady), Some(p), Some(events)) = (&cache.steady, &cache.published, self.events.as_deref()) else { return false };
+        if cache.context != Some((world.world, false, cache.resolution, std::ptr::from_ref(world.lo) as usize))
+            || outside.interior.is_some() || cache.resolution > 512 || cache.rejected
+            || cache.job.is_some() || cache.ready.is_some() || cache.retirement != 0
+            || cache.unsettled_frames != 0 || !cache.stitched_dirty.is_empty()
+            || !cache.removed_images.is_empty() || !cache.awaited_images.is_empty()
+            || p.coverage != 0x1ff || p.cells != 9 || p.resolution != cache.resolution
+            || p.origin != steady.origin || steady.detail != cache.detail || steady.layout != cache.layout
+            || steady.published_revision != Some(p.revision)
+            || !cache.signature.as_ref().is_some_and(|s| s.epoch == cache.epoch && s.origin == p.origin)
+            || self.readiness.as_ref().is_some_and(|r| !r.settled(p.revision))
+            || !self.images.contains(p.colour.id()) || !self.images.contains(p.height.id())
+            || window_slots(outside, p.origin) != steady.window
+            || cache.image_events.missed_messages(events) != 0
+        {
+            return false;
+        }
+        // Validate *all* captures used by the steady gate, including possible
+        // stitching neighbours. Count plus lookup checks despawn / recycling too.
+        if self.cells.iter().count() != steady.cells.len() || steady.cells.iter().any(|&(e, tick)| {
+            !self.cells.get(e).is_ok_and(|(_, cell)| cell.last_changed().get() == tick)
+        }) {
+            return false;
+        }
+        // Read every indoor frame. Leave events for normal invalidation on a miss.
+        let mut cursor = cache.image_events.clone();
+        for event in cursor.read(events) {
+            let (AssetEvent::Added { id } | AssetEvent::Modified { id } | AssetEvent::Removed { id }
+                | AssetEvent::LoadedWithDependencies { id }) = event else { continue };
+            if steady.dependencies.contains(id) || *id == p.colour.id() || *id == p.height.id() {
+                return false;
+            }
+        }
+        cache.image_events = cursor;
+        true
+    }
+
+    fn retain(&mut self, cache: &mut SurfaceCache, world: &WorldData, streamer: &Streamer) -> bool {
+        use crate::place_layers::Slot;
+        use nvf_play::seamless::SwapMode::Cut;
+        let (Some(swaps), Some(slots)) = (self.swaps.as_mut(), self.slots.as_deref()) else { return false };
+        let mut read = swaps.read();
+        let swap = read.next().copied();
+        if read.count() != 0 { return false; }
+        if let Some(room) = streamer.interior {
+            let Some(staged) = self.staged.as_deref() else { return false };
+            if slots.current == Slot::A || slots.staged != Some(Slot::A) { return false; }
+            let parked = match (cache.parked, swap) {
+                (None, Some(via)) if via.mode == Cut && via.from.world == world.world && via.from.interior.is_none()
+                    && via.to.world == world.world && via.to.interior == Some(room) => {
+                    if lock_or_recover(&cache.submitted).is_some() { return false; }
+                    ParkedSurface { via, travel: streamer.travels }
+                }
+                (Some(p), None) if p.travel == streamer.travels && p.via.to.interior == Some(room) => p,
+                _ => return false,
+            };
+            if !self.unchanged(cache, world, &staged.0) { return false; }
+            if cache.parked.is_none() { info!("mesh terrain blend: parked exterior on travel {}", parked.travel); }
+            cache.parked = Some(parked);
+            return true;
+        }
+        let (Some(p), Some(back), Some(front)) = (cache.parked, swap, cache.published.as_ref()) else { return false };
+        if back.mode != Cut || slots.current != Slot::A || p.travel.checked_add(1) != Some(streamer.travels)
+            || back.from != p.via.to || back.to != p.via.from || back.door != p.via.partner || back.partner != p.via.door
+            || !back.feet.iter().all(|v| v.is_finite())
+            || fnv_world::cell_of(back.feet[0], back.feet[1]) != (front.origin.0 + 1, front.origin.1 + 1)
+            || !self.unchanged(cache, world, streamer)
+        {
+            return false;
+        }
+        info!("mesh terrain blend: resumed exterior on travel {}", streamer.travels);
+        cache.parked = None;
+        true
+    }
+}
+
+/// Runs instead of invalidate_context, in the same position before conversion.
+pub(crate) fn park_context(
+    mut commands: Commands, mut cache: ResMut<SurfaceCache>, world: Res<WorldData>, streamer: Res<Streamer>, mut door: SurfaceDoor,
+) {
+    if door.retain(&mut cache, &world, &streamer) { return; }
+    if cache.parked.is_some() {
+        info!("mesh terrain blend: discarded parked exterior on travel {}", streamer.travels);
+        // Even if we came back to the same exterior, require a fresh request.
+        cache.context = None;
+    }
+    cache.ensure_context(&mut commands, &world, &streamer);
 }
 
 /// [design] Epoch changes clear publications before conversion, even with no camera.
@@ -1693,6 +1814,9 @@ pub fn update_cache(
     mut materials: ResMut<Assets<TerrainMaterial>>,
     mut captures: ResMut<Assets<SurfaceCaptureMaterial>>,
 ) {
+    // Validated by park_context before conversion. No pending job or
+    // receipt is allowed into a parked cache.
+    if streamer.interior.is_some() && cache.parked.is_some() { return; }
     // Also done before material conversion in the production schedule. Keep the guard
     // here so direct callers cannot accept a receipt without context validation.
     cache.ensure_context(&mut commands, &world, &streamer);
@@ -4250,6 +4374,74 @@ pub(crate) mod tests {
         }).join();
         assert!(mutex.is_poisoned());
         assert_eq!(lock_or_recover(&mutex).take(), Some(42));
+    }
+
+    #[test]
+    fn parked_exterior_requires_the_same_door_cells_and_texture_stream() {
+        use crate::place_layers::{PlaceSlots, Slot};
+        use crate::world::StagedStreamer;
+        use nvf_play::{Location, seamless::{PlaceSwap, SwapMode}};
+        for miss in ["none", "other door", "cell", "image", "lost stage", "lost messages"] {
+            let (mut app, _files) = cache_fixture();
+            tick(&mut app);
+            let w = app.world_mut();
+            let world = w.resource::<WorldData>().world;
+            let ext = Location { world, interior: None };
+            let room = Location { world, interior: Some(72) };
+            let via = PlaceSwap { from: ext, to: room, door: 1, partner: 2, cell: 72,
+                feet: [1024., 1024., 0.], heading_deg: 0., mode: SwapMode::Cut };
+            let before = w.resource::<SurfaceCache>().generation;
+            let entity = w.resource::<Streamer>().loaded[&(0, 0)];
+            let dep = *w.get::<SurfaceCell>(entity).unwrap().image_dependencies().iter().next().unwrap();
+            let mut stage = w.resource::<Streamer>().staged_copy();
+            stage.interior = room.interior;
+            let mut s = w.resource_mut::<Streamer>();
+            s.swap_place(&mut stage);
+            s.travels += 1;
+            w.insert_resource(StagedStreamer(stage));
+            w.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::A) });
+            w.init_resource::<Messages<PlaceSwap>>();
+            w.write_message(via);
+            let check = w.register_system(park_context);
+            w.run_system(check).unwrap();
+            assert!(w.resource::<SurfaceCache>().parked.is_some());
+            tick(&mut app);
+            let w = app.world_mut();
+            match miss {
+                "cell" => w.get_mut::<SurfaceCell>(entity).unwrap().set_changed(),
+                "image" => { w.write_message(AssetEvent::<Image>::Modified { id: dep }); }
+                "lost stage" => w.resource_mut::<PlaceSlots>().staged = None,
+                "lost messages" => {
+                    let mut events = w.resource_mut::<Messages<AssetEvent<Image>>>();
+                    events.write(AssetEvent::Modified { id: dep });
+                    events.update();
+                    events.update();
+                }
+                _ => {}
+            }
+            w.run_system(check).unwrap();
+            if !matches!(miss, "none" | "other door") {
+                assert!(w.resource::<SurfaceCache>().published.is_none(), "{miss}");
+                continue;
+            }
+            let mut stage = w.remove_resource::<StagedStreamer>().unwrap().0;
+            let mut s = w.resource_mut::<Streamer>();
+            s.swap_place(&mut stage);
+            s.travels += 1;
+            w.insert_resource(StagedStreamer(stage));
+            w.insert_resource(PlaceSlots { current: Slot::A, staged: Some(Slot::B) });
+            w.write_message(PlaceSwap { from: room, to: ext, door: if miss == "none" { 2 } else { 22 }, partner: 1, ..via });
+            w.run_system(check).unwrap();
+            let cache = w.resource::<SurfaceCache>();
+            assert!(cache.parked.is_none());
+            if miss == "none" {
+                assert!(cache.published.is_some());
+                tick(&mut app);
+                assert_eq!(app.world().resource::<SurfaceCache>().generation, before);
+            } else {
+                assert!(cache.published.is_none());
+            }
+        }
     }
 
     #[test]

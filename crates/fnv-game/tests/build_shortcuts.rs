@@ -335,3 +335,46 @@ fn the_shortcuts_give_what_the_long_way_gives() {
     }
     set_mode(Mode::Auto);
 }
+
+#[test]
+fn plain_land_is_specific_to_the_checked_definition() {
+    use fnv_script::compile::{env::LoadOrderIndex, Env};
+    use std::collections::HashMap;
+
+    let hedr = [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat();
+    let master = cat(&[
+        record(b"TES4", 1, 0, &[sub(b"HEDR", hedr.clone())]),
+        top(b"LAND", &compressed(b"LAND", 0, 0x820, &[sub(b"EDID", z("EarlierLand"))])),
+    ]);
+    let later = cat(&[
+        record(b"TES4", 0, 0, &[sub(b"HEDR", hedr), sub(b"MAST", z("Base.esm")), sub(b"DATA", vec![0; 8])]),
+        top(b"LAND", &cat(&[
+            compressed(b"LAND", 0, 0x820, &[sub(b"DATA", vec![1; 4])]),
+            // A duplicate FormID in the same file need not be the record that was checked.
+            compressed(b"LAND", 0, 0x820, &[sub(b"EDID", z("OtherLand"))]),
+            raw_record(b"LAND", COMPRESSED, 0x0100_0821, &[1, 2]),
+            compressed(b"LAND", 0, 0x0100_0822, &[sub(b"DATA", vec![4; 4])]),
+        ])),
+    ]);
+    let plugins = [Plugin::parse(&master, "Base.esm".into()).unwrap(), Plugin::parse(&later, "Later.esp".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let mut checked = HashMap::new();
+    for form in [0x820, 0x0100_0822] {
+        checked.insert(form, lo.winner(form).unwrap().1);
+    }
+    let full = LoadOrderIndex::build(&lo, &[]);
+    let shared = LoadOrderIndex::build_with_plain_land(&lo, &[], &checked);
+    assert_eq!(shared.env(0).form("EarlierLand").unwrap().form, 0x820);
+    assert_eq!(shared.env(1).form("OtherLand").unwrap().form, 0x820);
+    assert!(shared.env(1).info(0x0100_0821).is_none());
+    assert_eq!(shared.env(1).info(0x0100_0822).unwrap().sig, *b"LAND");
+    for i in 0..2 {
+        for name in ["EarlierLand", "OtherLand"] {
+            assert_eq!(shared.env(i).form(name), full.env(i).form(name));
+        }
+        for id in [0x820, 0x0100_0821, 0x0100_0822] {
+            assert_eq!(shared.env(i).info(id), full.env(i).info(id));
+            assert_eq!(shared.env(i).editor_id(id), full.env(i).editor_id(id));
+        }
+    }
+}

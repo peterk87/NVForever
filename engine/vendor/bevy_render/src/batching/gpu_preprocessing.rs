@@ -3241,6 +3241,45 @@ pub fn clear_indirect_parameters_buffers(
     }
 }
 
+// NVForever experiment: a small phase table can cost more to fan out than to write.
+// NVF_PLAY_TEST_INDIRECT_KIB is a conservative ceiling, in KiB, for inline writes.
+// The metadata length includes space filled on the GPU. Count that space too.
+// An unset, zero or invalid limit keeps the original worker jobs.
+fn nvf_inline_indirect(buffers: &IndirectParametersBuffers) -> bool {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("NVF_PLAY_TEST_INDIRECT_KIB")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .and_then(|kib| kib.checked_mul(1024))
+            .unwrap_or(0)
+    });
+    if limit == 0 {
+        return false;
+    }
+    let mut bytes = 0;
+    for phase in buffers.values() {
+        bytes += (phase.indexed.metadata.len() + phase.non_indexed.metadata.len())
+            * size_of::<IndirectParametersMetadata>();
+        bytes += (phase.indexed.batch_sets.len() + phase.non_indexed.batch_sets.len())
+            * size_of::<IndirectBatchSet>();
+        if bytes > limit {
+            return false;
+        }
+    }
+    true
+}
+
+fn nvf_write_indirect_class<IP: MeshClassIndirectParameters>(
+    buffers: &mut MeshClassIndirectParametersBuffers<IP>,
+    device: &RenderDevice,
+    queue: &RenderQueue,
+) {
+    buffers.indirect_draw_parameters.write_buffer(device);
+    buffers.metadata.write_buffer(device, queue);
+    buffers.batch_sets.write_buffer(device, queue);
+}
+
 pub fn write_indirect_parameters_buffers(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -3248,6 +3287,13 @@ pub fn write_indirect_parameters_buffers(
 ) {
     let render_device = &*render_device;
     let render_queue = &*render_queue;
+    if nvf_inline_indirect(&indirect_parameters_buffers) {
+        for phase in indirect_parameters_buffers.values_mut() {
+            nvf_write_indirect_class(&mut phase.indexed, render_device, render_queue);
+            nvf_write_indirect_class(&mut phase.non_indexed, render_device, render_queue);
+        }
+        return;
+    }
     ComputeTaskPool::get().scope(|scope| {
         for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
             scope.spawn(async {

@@ -226,6 +226,8 @@ pub struct PhysState {
     loader: loader::Loader,
     /// Speculative LAND colliders only. The loader still owns every real request.
     ground: ground::Ahead,
+    /// Optional saved arrival collision. Survives a same-world travel.
+    arrivals: ground::Arrivals,
     /// The arrival a staged place's cells stream around ([`PhysState::stream_ahead`],
     /// seamless doors, #5771); `None` for the current place's state and for the place a
     /// crossing just left until it streams around its new arrival ([`staged_ready`]).
@@ -358,6 +360,7 @@ impl PhysState {
             models: Arc::default(),
             loader: loader::Loader::default(),
             ground: ground::Ahead::default(),
+            arrivals: ground::Arrivals::default(),
             staged_at: None,
             ref_gravity_layers: BTreeMap::new(),
             #[cfg(test)]
@@ -914,7 +917,7 @@ pub struct LoadCtx<'a> {
 /// its only chance). A placed type the simulation's table leaves out, which
 /// `SimState::present` takes for enabled, goes by its own flag.
 pub fn in_world(sim: &SimState, pl: &Placement) -> bool {
-    !pl.deleted() && sim.present(pl.form_id) && sim.world.is_enabled(FormId(pl.form_id)).unwrap_or(!pl.initially_disabled())
+    !pl.deleted() && sim.world.present_or(FormId(pl.form_id), !pl.initially_disabled())
 }
 
 impl PhysState {
@@ -938,6 +941,9 @@ impl PhysState {
     /// (seamless doors, #5771). What that costs in time and memory is [hypothesis: tens to
     /// hundreds of milliseconds for WastelandNV, not measured yet]; the log line below says.
     pub fn set_world(&mut self, d: &PlayData, world: u32) {
+        if self.worldspace != world {
+            self.arrivals = ground::Arrivals::default();
+        }
         self.worldspace = world;
         let known = self.reach_by_world.lock().unwrap_or_else(|e| e.into_inner()).get(&world).cloned();
         self.reach = match known {
@@ -1719,18 +1725,25 @@ impl PhysState {
             return Box::new(move || prepare::guarded_cell(cell, || fake(&job)));
         }
         let src = self.source(ctx);
-        let ground = self.ground.take(cell);
+        let ground = self.ground.take(cell).or_else(|| self.arrivals.take(cell));
         Box::new(move || prepare::guarded_cell(cell, || prepare::cell_with_ground(&src, &job, ground)))
     }
 
     /// Load one cell now, on this thread: terrain, then its references' collision by
     /// FormID (forgetting a request for it on the loader thread).
     pub fn load(&mut self, ctx: &LoadCtx, cell: PhysCell) {
+        self.load_now(ctx, cell, false);
+    }
+
+    fn load_now(&mut self, ctx: &LoadCtx, cell: PhysCell, arrival: bool) {
         if self.cells.contains_key(&cell) {
             return;
         }
         self.loader.cancel(cell);
         let p = self.work(ctx, cell)();
+        if arrival {
+            self.arrivals.remember(&self.world.params, &p);
+        }
         self.insert(ctx, p);
     }
 
@@ -1746,6 +1759,9 @@ impl PhysState {
         let work = cells::wanted((cx, cy)).into_iter().map(|(x, y)| self.work(ctx, PhysCell::Exterior(x, y))).collect();
         let ready = prepare::arrival(work);
         for cell in ready {
+            if cell.cell == centre {
+                self.arrivals.remember(&self.world.params, &cell);
+            }
             self.insert(ctx, cell);
         }
         debug!("physics: prepared and installed arrival collision in {:.1} ms", ms_since(start));
@@ -2931,7 +2947,7 @@ impl PhysState {
                 self.stats.loaded_inline += 1;
                 info!("physics cell {own:?} under the player was not ready: loading it now");
             }
-            self.load(ctx, own);
+            self.load_now(ctx, own, true);
         }
         self.loader.poll();
         for _ in 0..budget {

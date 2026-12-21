@@ -8,7 +8,7 @@ use crate::quest::{Objective, QuestDef, StageEntry, Target};
 use fnv_esm::decode::{decode_sub, DecodeCtx};
 use fnv_esm::schema::TypeDef;
 use fnv_esm::{LoadOrder, Record, Schema};
-use fnv_script::unit::{read_record, ReadIssues, ScriptUnit, UnitOwner, VarType};
+use fnv_script::unit::{read_record, read_record_parts, ReadIssues, ScriptUnit, UnitOwner, UnitReader, VarType};
 use fnv_script::{decode, FunctionTable, Program};
 use fnv_sim::extract::Issues;
 use fnv_sim::{FormId, RefTable};
@@ -2149,7 +2149,10 @@ impl GameData {
         let mut unit_reads: Vec<(u32, Box<Read>)> = winners
             .par_iter()
             .filter(|w| if long_way { carries_units_copying(w.2) } else { carries_units(w.2) })
-            .map(|&(g, pi, r)| (g, Box::new(read_one(lo, schema, &param_types, g, pi, r))))
+            .map_init(
+                || (!long_way).then(|| UnitReader::new(schema)),
+                |reader, &(g, pi, r)| (g, Box::new(read_one_with_units(lo, schema, &param_types, g, pi, r, reader.as_mut()))),
+            )
             .collect();
         clock.lap(&format!("{} records with script units read", unit_reads.len()));
         let item_order: HashMap<FormId, (u8, u32)> = lo
@@ -2361,11 +2364,31 @@ impl GameData {
         // of a unit only what `source_compile::apply` leaves alone.
         let table = std::mem::take(&mut d.table);
         if long_way {
-            let recompiled = crate::source_compile::compile_picked(lo, schema, &table, &units);
+            let recompiled = crate::source_compile::compile_picked(lo, schema, &table, &units, &HashMap::new());
             d.source_units.extend(crate::source_compile::apply(&mut units, recompiled, &mut d.issues));
         }
+        // Both readers would inflate the same compressed terrain to look
+        // for script fields. Only share a successful negative result. The
+        // compiler also reads nonwinning versions, so retain record identity.
+        let plain_land: HashMap<u32, &Record> = if long_way {
+            HashMap::new()
+        } else {
+            // Compressed terrain clusters in FormID order. Bound the chunks
+            // so that a worker hitting one such cluster can share its work.
+            winners.par_iter().with_max_len(1024)
+                .filter(|(_, _, r)| r.header.sig == *b"LAND" && reads_nothing(r))
+                .map(|&(id, _, r)| (id, r))
+                .collect()
+        };
+        clock.lap("terrain checked for script fields");
         let recompiled = std::thread::scope(|scope| {
-            let compile = scope.spawn(|| if long_way { crate::source_compile::Recompiled::none() } else { crate::source_compile::compile_picked(lo, schema, &table, &units) });
+            let compile = scope.spawn(|| {
+                if long_way {
+                    crate::source_compile::Recompiled::none()
+                } else {
+                    crate::source_compile::compile_picked(lo, schema, &table, &units, &plain_land)
+                }
+            });
             // In form order, as one list read all at once was.
             let mut unit_reads: HashMap<u32, Box<Read>> = unit_reads.into_iter().collect();
             // The reads run a slice at a time inside the loop below: their time is summed here,
@@ -2380,7 +2403,8 @@ impl GameData {
                         if unit_reads.contains_key(&g) {
                             return None;
                         }
-                        (long_way || !reads_nothing(r)).then(|| Box::new(read_one(lo, schema, &param_types, g, pi, r)))
+                        let skip = !long_way && if r.header.sig == *b"LAND" { plain_land.contains_key(&g) } else { reads_nothing(r) };
+                        (!skip).then(|| Box::new(read_one(lo, schema, &param_types, g, pi, r)))
                     })
                     .collect();
                 read_time.set(read_time.get() + read_start.elapsed());
@@ -3453,6 +3477,18 @@ fn topic_lines(lo: &LoadOrder) -> TopicLines {
 }
 
 fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usize, r: &Record) -> Read {
+    read_one_with_units(lo, schema, types, g, pi, r, None)
+}
+
+fn read_one_with_units(
+    lo: &LoadOrder,
+    schema: &Schema,
+    types: &ParamTypes,
+    g: u32,
+    pi: usize,
+    r: &Record,
+    reader: Option<&mut UnitReader<'_>>,
+) -> Read {
     let mut out = Read::default();
     let sig = r.header.sig;
     let subs = match r.subrecords() {
@@ -3657,16 +3693,27 @@ fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usi
         }
         _ => {}
     }
+    let project_info = reader.is_some() && &sig == b"INFO";
     // A patrol point's result script (REFR with XPPA) is a unit too.
     if UNIT_SIGS.contains(&&sig) || (&sig == b"REFR" && subs.iter().any(|s| &s.sig == b"XPPA")) {
         let plugin = &lo.plugins[pi].name;
         let to_global = |l: u32| lo.to_global(pi, l);
-        out.units = read_record(r, plugin, &to_global, schema, &mut out.read_issues);
+        out.units = match reader {
+            Some(reader) => read_record_parts(r, &subs, plugin, &to_global, reader, &mut out.read_issues),
+            None => read_record(r, plugin, &to_global, schema, &mut out.read_issues),
+        };
     }
     if !wanted {
         return out;
     }
-    let decoded: Vec<(&[u8; 4], Option<Json>)> = subs.iter().map(|s| (&s.sig, val(s))).collect();
+    // INFO dialogue and destruction use none of the embedded script
+    // fields. Their owner, bytes, text and diagnostics were all read above.
+    // Keep NEXT, CTDA and all other fields (including unexpected ones).
+    let decoded: Vec<(&[u8; 4], Option<Json>)> = subs
+        .iter()
+        .filter(|s| !project_info || !matches!(&s.sig, b"SCHR" | b"SCDA" | b"SCTX" | b"SLSD" | b"SCVR" | b"SCRO" | b"SCRV"))
+        .map(|s| (&s.sig, val(s)))
+        .collect();
     if let Some((_, Some(h))) = decoded.iter().find(|(s, _)| *s == b"DEST") {
         let mut dd = DestructionDef { health: h.get("health").and_then(Json::as_i64).unwrap_or(0) as i32, vats_targetable: flag_bits(h.get("flags")) & 1 != 0, stages: Vec::new() };
         for (sig, v) in decoded.iter() {

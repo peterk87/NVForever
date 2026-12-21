@@ -417,18 +417,38 @@ fn offset_planes(egt: &Egt, fgts: &[f64]) -> [Vec<f32>; 3] {
     planes
 }
 
+/// Convert a colour plane in small contiguous slices so the half crate can
+/// use its vector conversion. Keep the three converted blocks in L1 before
+/// interleaving. The alpha channel of an offset image is always zero.
+fn offset_bytes(n: usize, planes: &[Vec<f32>; 3]) -> Vec<u8> {
+    use half::{f16, slice::HalfFloatSliceExt};
+
+    const BLOCK: usize = 256;
+    // As in the zipped scalar loop, stop at the shortest plane. The image
+    // constructor below still rejects an incomplete texture.
+    let len = n.min(planes[0].len()).min(planes[1].len()).min(planes[2].len());
+    let mut data = vec![0u8; len * 8];
+    let mut temp = [[f16::ZERO; BLOCK]; 3];
+    for (i, dst) in data.chunks_mut(8 * BLOCK).enumerate() {
+        let count = dst.len() / 8;
+        for (channel, src) in temp.iter_mut().zip(planes) {
+            channel[..count].convert_from_f32_slice(&src[i * BLOCK..][..count]);
+        }
+        let [r, g, b] = &temp;
+        for (j, px) in dst.chunks_exact_mut(8).enumerate() {
+            let rgb = u64::from(r[j].to_bits()) | (u64::from(g[j].to_bits()) << 16) | (u64::from(b[j].to_bits()) << 32);
+            px.copy_from_slice(&rgb.to_le_bytes());
+        }
+    }
+    data
+}
+
 /// The texture holding a FaceGen offset (`rows` × `columns` colour offsets per plane, the
 /// file's first row first) for the shader, which reads it unfiltered: 16-bit floats,
 /// which keep an offset of the observed −60…+20 units (actors.md §4) to 1/32 of a unit.
 /// `Err`: sizes the GPU would refuse (a broken file).
 fn offset_image(columns: usize, rows: usize, planes: &[Vec<f32>; 3]) -> Result<Image, String> {
-    let n = rows * columns;
-    let mut data = Vec::with_capacity(n * 8);
-    for ((&r, &g), &b) in planes[0].iter().zip(&planes[1]).zip(&planes[2]).take(n) {
-        for v in [r, g, b, 0.0] {
-            data.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
-        }
-    }
+    let data = offset_bytes(rows * columns, planes);
     let side = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
     nvf_assets::texture::checked_image(side(columns), side(rows), 1, TextureFormat::Rgba16Float, data)
 }
@@ -625,6 +645,24 @@ mod tests {
                         assert_eq!(planes[k][i].to_bits(), texel[k].to_bits());
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn an_offset_block_and_a_partial_block_match_scalar_half_bytes() {
+        let values = [-0.0, 0.0, -63.5, 1.0004883, 0.00003, 1e-9, 65504.0, f32::INFINITY, f32::NEG_INFINITY];
+        for n in [0usize, 1, 7, 255, 256, 257, 511, 512, 513] {
+            let mut planes: [Vec<f32>; 3] = std::array::from_fn(|c| (0..n).map(|j| values[(j + c * 3) % values.len()]).collect());
+            for _ in 0..2 {
+                let mut expected = Vec::new();
+                for ((&r, &g), &b) in planes[0].iter().zip(&planes[1]).zip(&planes[2]).take(n) {
+                    for v in [r, g, b, 0.0] {
+                        expected.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                    }
+                }
+                assert_eq!(offset_bytes(n, &planes), expected);
+                planes[1].pop();
             }
         }
     }

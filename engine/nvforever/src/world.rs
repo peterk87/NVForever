@@ -10,7 +10,7 @@ use bevy::prelude::*;
 use bevy::tasks::{futures::check_ready, Task};
 use fnv_esm::{LoadOrder, Plugin as EsmPlugin, Schema as EsmSchema};
 use fnv_world::imposter::ImposterRegions;
-use fnv_world::placed::{base_object, placement, BaseObject, Placement};
+use fnv_world::placed::{placement, BaseObject, Placement};
 use fnv_world::transform::ref_rotation;
 use fnv_world::alt_textures::AltTexture;
 use fnv_world::{cell_of, WorldIndex, CELL_SIZE};
@@ -1218,6 +1218,90 @@ fn retire(commands: &mut Commands, dying: &mut Vec<Entity>, e: Entity) {
     dying.push(e);
 }
 
+/// Temporary draw-only cells left by a visible seamless cut. Each of the
+/// two streamers has its own queue. No gameplay or loaded cell enters it.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct DoorCleanup<'w, 's> {
+    swaps: Option<MessageReader<'w, 's, PlaceSwap>>,
+    pub(crate) children: Query<'w, 's, &'static Children>,
+    visibility: Query<'w, 's, &'static Visibility>,
+    pending: Local<'s, Vec<Entity>>,
+    staged: Option<Res<'w, nvf_play::seamless::Staged>>,
+    saves: Option<Res<'w, nvf_play::save::SaveConfig>>,
+    spare: Local<'s, bool>,
+}
+
+impl DoorCleanup<'_, '_> {
+    /// Service the queue before even the idle returns. A second crossing
+    /// or travel must clear the old roots before any exterior is drawn.
+    pub(crate) fn step(
+        &mut self,
+        commands: &mut Commands,
+        old: (u32, u64),
+        world: u32,
+        streamer: &Streamer,
+    ) -> bool {
+        let swap = self.swaps.as_mut().and_then(|r| r.read().last().copied());
+        if !self.pending.is_empty() {
+            if swap.is_some() || old != (world, streamer.travels) || streamer.interior.is_none() {
+                despawn_all_dying(commands, &mut self.pending);
+            } else if *self.spare && !self.staged.as_ref().is_some_and(|s| s.crossing()) {
+                // The fade ended in Physics. This is the first frame the
+                // travel autosave can take its snapshot. Give it this frame.
+                *self.spare = false;
+            } else {
+                despawn_dying_up_to(commands, &mut self.pending, &self.children, DESPAWN_PER_FRAME / 2);
+            }
+        }
+        let Some(swap) = swap else { return false };
+        let cut = swap.mode == nvf_play::seamless::SwapMode::Cut
+            && old.0 == world && old.1.checked_add(1) == Some(streamer.travels)
+            && swap.from.world == world && swap.to.world == world
+            && swap.from.interior.is_none() && swap.to.interior.is_some()
+            && swap.to.interior == streamer.interior
+            && std::env::var_os("NVF_PLAY_TEST_CUT_CLEANUP").is_some_and(|v| v == "1");
+        *self.spare = cut && self.saves.as_ref().is_some_and(|s| s.autosave_travel)
+            && self.staged.as_ref().is_some_and(|s| s.crossing());
+        cut
+    }
+
+    pub(crate) fn hide(&mut self, commands: &mut Commands, cells: impl IntoIterator<Item = Entity>) {
+        hide_for_cut(commands, &mut self.pending, &self.children, &self.visibility, cells);
+    }
+}
+
+// Visible crossings cannot rely on a black frame. A child that overrides
+// visibility or breaks the inheritance chain requires immediate removal.
+fn hide_for_cut(
+    commands: &mut Commands,
+    dying: &mut Vec<Entity>,
+    children: &Query<&Children>,
+    visibility: &Query<&Visibility>,
+    cells: impl IntoIterator<Item = Entity>,
+) {
+    let mut stack = Vec::new();
+    for root in cells {
+        stack.clear();
+        stack.push(root);
+        let mut safe = true;
+        while let Some(entity) = stack.pop() {
+            if !matches!(visibility.get(entity), Ok(Visibility::Inherited | Visibility::Hidden)) {
+                safe = false;
+                break;
+            }
+            if let Ok(kids) = children.get(entity) {
+                stack.extend(kids.iter());
+            }
+        }
+        if safe {
+            commands.entity(root).try_insert(Visibility::Hidden);
+            dying.push(root);
+        } else {
+            commands.entity(root).try_despawn();
+        }
+    }
+}
+
 /// Despawn up to [`DESPAWN_PER_FRAME`] children of retired cells, and the cells left
 /// empty.
 pub(crate) fn despawn_dying(commands: &mut Commands, dying: &mut Vec<Entity>, children: &Query<&Children>) {
@@ -1733,8 +1817,8 @@ fn warm_cell_textures(
 /// Respects destroyed-reference `overrides` so replacement models are prepared instead of
 /// unused base models. Runs on a worker thread.
 fn cell_plan(
-    lo: &LoadOrder,
-    schema: &EsmSchema,
+    lo: &'static LoadOrder<'static>,
+    schema: &'static EsmSchema,
     index: &WorldIndex,
     refs: &[u32],
     hide: &[String],
@@ -1749,7 +1833,9 @@ fn cell_plan(
         if !drawn_with_cell(&p) || !enabled(lo, schema, &p, 0) {
             continue;
         }
-        let Some(base) = p.base.and_then(|b| base_object(lo, schema, b)) else { continue };
+        // The model spawner reads this immutable base again. Warm the same
+        // per-load-order cache here, before applying any reference override.
+        let Some(base) = p.base.and_then(|b| fnv_world::placed::base_object_cached(lo, schema, b)) else { continue };
         if !filter(lo, &p, &base) {
             continue;
         }
@@ -4161,6 +4247,32 @@ fn is_marker(path: &str) -> bool {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn a_visible_cut_only_holds_cells_that_really_hide_their_whole_hierarchy() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let mut w = World::new();
+        let safe = w.spawn(Visibility::Inherited).id();
+        w.spawn((ChildOf(safe), Visibility::Inherited));
+        let forced = w.spawn(Visibility::Inherited).id();
+        let branch = w.spawn((ChildOf(forced), Visibility::Inherited)).id();
+        w.spawn((ChildOf(branch), Visibility::Visible));
+        let gap = w.spawn(Visibility::Inherited).id();
+        let missing = w.spawn(ChildOf(gap)).id();
+        w.spawn((ChildOf(missing), Visibility::Inherited));
+
+        let pending = w.run_system_once(move |mut commands: Commands, kids: Query<&Children>, visibility: Query<&Visibility>| {
+            let mut pending = Vec::new();
+            hide_for_cut(&mut commands, &mut pending, &kids, &visibility, [safe, forced, gap]);
+            pending
+        }).unwrap();
+        assert_eq!(pending, [safe]);
+        assert_eq!(w.get::<Visibility>(safe), Some(&Visibility::Hidden));
+        for gone in [forced, branch, gap, missing] {
+            assert!(w.get_entity(gone).is_err());
+        }
+    }
+
     #[test]
     fn covered_interior_admits_one_ready_actor_even_when_its_reference_slice_is_spent() {
         use bevy::ecs::system::RunSystemOnce;

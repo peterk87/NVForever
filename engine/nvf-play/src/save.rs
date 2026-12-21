@@ -367,10 +367,93 @@ enum UnwrittenBody {
     Bytes(Vec<u8>),
 }
 
+// Use only on the background writer, where the complete output is compact
+// serde_json. Never alter what other serializers see. The formatter owns
+// every row including the handle, and a failed shape check falls back.
+fn save_bytes(body: &mut SaveBody) -> serde_json::Result<Vec<u8>> {
+    if body.game.lambdas.len() >= 128 {
+        if let Some(bytes) = expanded_bytes(body) {
+            return Ok(bytes);
+        }
+    }
+    serde_json::to_vec(body)
+}
+
+fn expanded_bytes(body: &mut SaveBody) -> Option<Vec<u8>> {
+    use fnv_game::game::SavedLambda;
+    use std::collections::HashMap;
+    const BEGIN: &[u8] = br#""lambdas":["#;
+    const HANDLE: &[u8] = br#"{"handle":"#;
+    let rows = &body.game.lambdas;
+    let mut ids = HashMap::new();
+    let mut examples = Vec::new();
+    let mut order = Vec::with_capacity(rows.len());
+    for (index, SavedLambda { handle, unit, lambda, inst }) in rows.iter().enumerate() {
+        let key = (unit.as_str(), std::sync::Arc::as_ptr(lambda), *inst);
+        let n = *ids.entry(key).or_insert_with(|| {
+            examples.push(index);
+            examples.len() - 1
+        });
+        order.push(((*handle)?, n));
+    }
+    if examples.len() > rows.len() / 2 {
+        return None;
+    }
+    let mut data = Vec::new();
+    let mut tails = Vec::new();
+    for i in examples {
+        let start = data.len();
+        serde_json::to_writer(&mut data, &rows[i]).ok()?;
+        let handle = rows[i].handle?;
+        let mut key = HANDLE.to_vec();
+        serde_json::to_writer(&mut key, &handle).ok()?;
+        let rest = data[start..].strip_prefix(&*key)?;
+        if !rest.starts_with(b",") {
+            return None;
+        }
+        tails.push(start + key.len()..data.len());
+    }
+    let first = data.get(..tails.first()?.end)?;
+    let mut len = 0usize;
+    for &(_, i) in &order {
+        len = len.checked_add(HANDLE.len() + 11 + tails[i].len())?;
+    }
+    // Let serde locate the field relative to optional sections. Check
+    // that the prefix ends exactly at game.lambdas, not a nested property.
+    let rest = body.game.lambdas.split_off(1);
+    let compact = serde_json::to_vec(&body);
+    body.game.lambdas.extend(rest);
+    let mut bytes = compact.ok()?;
+    let start = bytes.windows(BEGIN.len()).position(|w| w == BEGIN)? + BEGIN.len();
+    let last = bytes[start..].strip_prefix(first)?.strip_prefix(b"]")?;
+    let end = bytes.len() - last.len() - 1;
+    #[derive(serde::Deserialize)]
+    struct Prefix { game: GamePrefix }
+    #[derive(serde::Deserialize)]
+    struct GamePrefix { lambdas: [(); 0] }
+    let mut probe = bytes[..start].to_vec();
+    probe.extend_from_slice(b"]}}");
+    let Prefix { game: GamePrefix { lambdas: [] } } = serde_json::from_slice(&probe).ok()?;
+
+    let suffix = bytes.split_off(end);
+    bytes.truncate(start);
+    bytes.try_reserve_exact(len.checked_add(suffix.len())?).ok()?;
+    for (handle, i) in order {
+        if bytes.len() > start {
+            bytes.push(b',');
+        }
+        bytes.extend_from_slice(HANDLE);
+        serde_json::to_writer(&mut bytes, &handle).ok()?;
+        bytes.extend_from_slice(&data[tails[i].clone()]);
+    }
+    bytes.extend(suffix);
+    Some(bytes)
+}
+
 impl UnwrittenBody {
     fn into_bytes(self) -> Result<Vec<u8>, String> {
         match self {
-            Self::Pending(body) => serde_json::to_vec(&body).map_err(|e| e.to_string()),
+            Self::Pending(mut body) => save_bytes(&mut body).map_err(|e| e.to_string()),
             #[cfg(test)]
             Self::Bytes(bytes) => Ok(bytes),
         }
@@ -1652,6 +1735,103 @@ fn extender_gaps_said(path: &std::path::Path, gaps: &[String]) {
     }
 }
 
+// The engine writes one row per handle. Repeated scripts can yield
+// thousands of distinct handles for the same immutable expression.
+fn read_rows(bytes: &mut [u8], repaired: &mut Vec<String>) -> Result<SaveBody, String> {
+    if bytes.len() >= 1024 * 1024 {
+        if let Some(body) = repeated_rows(bytes) {
+            return Ok(body);
+        }
+    }
+    // Keep exact path and repair reporting on the original bytes for all
+    // errors, including invalid numbers saved as null.
+    serde_json::from_slice(bytes).or_else(|_| null_floats::from_slice(bytes, repaired))
+}
+
+fn repeated_rows(bytes: &[u8]) -> Option<SaveBody> {
+    // Verify the array belongs directly to game, even if this name also
+    // occurs in a map, string, optional section or unrecognised property.
+    #[derive(serde::Deserialize)]
+    struct Prefix {
+        game: GamePrefix,
+    }
+    #[derive(serde::Deserialize)]
+    struct GamePrefix {
+        lambdas: [(); 0],
+    }
+    const BEGIN: &[u8] = br#""lambdas":["#;
+    const HANDLE: &[u8] = br#"{"handle":"#;
+    const RECENT: usize = 128;
+    let mut at = bytes.windows(BEGIN.len()).position(|w| w == BEGIN)? + BEGIN.len();
+    let mut compact = bytes[..at].to_vec();
+    compact.extend_from_slice(b"]}}");
+    let Prefix { game: GamePrefix { lambdas: [] } } = serde_json::from_slice(&compact).ok()?;
+    compact.truncate(at);
+
+    let mut recent: Vec<(&[u8], usize)> = Vec::new();
+    let mut order = Vec::new();
+    let mut kept = 0;
+    loop {
+        // Match only the ordinary writer's explicit-handle form. Keep the
+        // original array position and decode each handle with serde_json.
+        let row = bytes.get(at..)?;
+        let rest = row.strip_prefix(HANDLE)?;
+        let comma = rest.iter().take(11).position(|&b| b == b',')?;
+        let handle: u32 = serde_json::from_slice(&rest[..comma]).ok()?;
+        let tail = &rest[comma..];
+        // Compare through the closing brace, including the unit, instance,
+        // expression and any other fields. Bound the search for distinct code.
+        if let Some(&(same, index)) = recent.iter().find(|(prior, _)| tail.starts_with(prior)) {
+            order.push((index, handle));
+            at += HANDLE.len() + comma + same.len();
+        } else {
+            let mut cursor = serde_json::Deserializer::from_slice(row).into_iter::<serde::de::IgnoredAny>();
+            cursor.next()?.ok()?;
+            let len = cursor.byte_offset();
+            let suffix = row.get(HANDLE.len() + comma..len)?;
+            if kept > 0 {
+                compact.push(b',');
+            }
+            compact.extend_from_slice(row.get(..len)?);
+            if recent.len() == RECENT {
+                recent[kept % RECENT] = (suffix, kept);
+            } else {
+                recent.push((suffix, kept));
+            }
+            order.push((kept, handle));
+            kept += 1;
+            at += len;
+            if kept == RECENT && order.len() == kept {
+                return None;
+            }
+        }
+        match bytes.get(at)? {
+            b',' => at += 1,
+            b']' => break,
+            _ => return None,
+        }
+    }
+    if order.len() == kept {
+        return None;
+    }
+    compact.extend_from_slice(&bytes[at..]);
+    // The complete first copy goes through the real typed decoder at
+    // its original nesting depth. Failure retries the unmodified input.
+    let mut body: SaveBody = serde_json::from_slice(&compact).ok()?;
+    let rows = &mut body.game.lambdas;
+    if rows.len() != kept {
+        return None;
+    }
+    let unique = std::mem::take(rows);
+    rows.reserve(order.len());
+    for (index, handle) in order {
+        let mut entry = unique[index].clone();
+        entry.handle = Some(handle);
+        rows.push(entry);
+    }
+    Some(body)
+}
+
 /// Read a save for `--load`: its header (to start the world at its place) and its body,
 /// refused here when the runtime could not restore it ([`check_body`]), before anything
 /// starts from it. A save made with another load order is remapped by plugin name (design §4.1): every
@@ -1683,7 +1863,7 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         if let fnv_save::PluginCheck::Appended { added } = fnv_save::check_plugins(&f.header.plugins, current) {
             eprintln!("load: plugins added since the save, after its own: {}", added.join(", "));
         }
-        let body: SaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        let body = read_rows(&mut f.body, &mut repaired).map_err(with_path)?;
         said(&repaired);
         extender_gaps_said(path, &body.game.extender_gaps());
         return Ok((f.header, checked(body)?, None));

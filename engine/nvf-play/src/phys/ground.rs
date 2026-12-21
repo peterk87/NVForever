@@ -49,6 +49,50 @@ impl Ready {
     }
 }
 
+/// The two most recent outdoor travel centres or emergency underfoot loads.
+/// Keep no reference state. Cloning the builder shares its immutable triangle
+/// mesh with the live collider. Once unloaded, two 129-wide meshes plus heights
+/// retain about 9 MiB per place at most. Off by default.
+#[derive(Default)]
+pub(super) struct Arrivals(Vec<Ready>);
+
+impl Arrivals {
+    pub(super) fn remember(&mut self, params: &PhysParams, p: &super::Prepared) {
+        static KEEP: OnceLock<bool> = OnceLock::new();
+        if !*KEEP.get_or_init(|| std::env::var("NVF_PLAY_TEST_KEEP_GROUND").is_ok_and(|s| s.trim() == "1")) {
+            return;
+        }
+        let (PhysCell::Exterior(x, y), Some(s), Some(t)) = (p.cell, &p.surface, &p.terrain) else { return };
+        if t.grid == (x, y) {
+            self.save(params, s, t);
+        }
+    }
+
+    fn save(&mut self, params: &PhysParams, s: &Surface, t: &PreparedTerrain) {
+        if s.side() > 129 {
+            return;
+        }
+        self.0.retain(|r| r.terrain.grid != t.grid);
+        if self.0.len() == 2 {
+            self.0.remove(0);
+        }
+        self.0.push(Ready {
+            side: s.side(),
+            heights: s.heights().to_vec(),
+            units: params.units_per_metre.to_bits(),
+            terrain: t.clone(),
+        });
+    }
+
+    /// One use. The ordinary loader reconstructs the current surface and
+    /// Ready::checked rejects stale heights, resolution, units or coordinates.
+    pub(super) fn take(&mut self, cell: PhysCell) -> Option<Ready> {
+        let PhysCell::Exterior(x, y) = cell else { return None };
+        let at = self.0.iter().position(|r| r.terrain.grid == (x, y))?;
+        Some(self.0.remove(at))
+    }
+}
+
 /// A movement towards the nearest border. Ignore a teleport and leave the
 /// last part of the approach to urgent loading. Ties choose the x edge.
 fn direction(c: Grid, last: [f32; 3], feet: [f32; 3]) -> Option<Grid> {
@@ -186,6 +230,28 @@ mod tests {
         assert_eq!(direction(c,point(-256.),point(-239.)),None);
         assert_eq!(direction(c,point(-700.),point(-704.)),None);
         assert_eq!(direction(c,point(-700.),point(-698.)),Some((1,0)));
+    }
+
+    #[test]
+    fn arrival_land_is_bounded_consumed_and_checked_again() {
+        let params = PhysParams::default();
+        let mut cache = Arrivals::default();
+        let mut heights = vec![0.; fnv_world::land::SIDE.pow(2)];
+        let s = Surface::stored(&heights);
+        for x in [5, 6, 5, 7] {
+            let t = PreparedTerrain::from_surface(&params, (x, -8), &s);
+            cache.save(&params, &s, &t);
+        }
+        assert_eq!(cache.0.len(), 2);
+        assert!(cache.take(PhysCell::Interior(5)).is_none());
+        assert!(cache.take(PhysCell::Exterior(6, -8)).is_none());
+        let hit = cache.take(PhysCell::Exterior(5, -8)).unwrap();
+        assert!(hit.checked(&params, (5, -8), &s).is_some());
+        assert!(cache.take(PhysCell::Exterior(5, -8)).is_none());
+        heights[25] = -0.0;
+        let last = cache.take(PhysCell::Exterior(7, -8)).unwrap();
+        assert!(last.checked(&params, (7, -8), &Surface::stored(&heights)).is_none());
+        assert!(cache.0.is_empty());
     }
 
     #[test]

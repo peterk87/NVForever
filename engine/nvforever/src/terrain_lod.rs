@@ -54,7 +54,7 @@
 //!   one it can say it outlined.
 
 use nvf_assets::read_pool::ReadClass;
-use crate::terrain::{build_quadrant, spawn_quadrant, QuadMeshes, TerrainCtx, TerrainMaterials, TerrainSource};
+use crate::terrain::{redraw_quadrant, spawn_quadrant, QuadMeshes, TerrainCtx, TerrainMaterials, TerrainSource};
 use crate::fade;
 use crate::world::{bevy_to_game, Streamer, WorldData};
 use bevy::camera::visibility::VisibilityRange;
@@ -555,7 +555,7 @@ pub fn update_terrain_lod(
                         .into_iter()
                         .map(|(e, q, draw)| {
                             let src = lod.cells[&e].source.clone();
-                            let (task, _) = nvf_assets::read_pool::spawn_at(place, async move { build_quadrant(&src.land, &src.surface, &src.layers, q, draw, src.origin, src.tile) });
+                            let (task, _) = nvf_assets::read_pool::spawn_at(place, async move { redraw_quadrant(&src, q, draw) });
                             ((e, q, draw), task)
                         })
                         .collect();
@@ -815,7 +815,7 @@ mod tests {
         let heights = vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE];
         let land = fnv_world::land::Land { heights: Some(heights.clone()), ..Default::default() };
         let surface = fnv_world::land_surface::Surface::stored(&heights);
-        Arc::new(TerrainSource { land, surface, layers: Vec::new(), origin: Vec2::new(grid.0 as f32, grid.1 as f32) * fnv_world::CELL_SIZE, tile: 256.0 })
+        Arc::new(TerrainSource { land, surface, layers: Vec::new(), folded: [false; 4], origin: Vec2::new(grid.0 as f32, grid.1 as f32) * fnv_world::CELL_SIZE, tile: 256.0 })
     }
 
     fn lod_with(cells: &[(u32, (i32, i32))]) -> TerrainLod {

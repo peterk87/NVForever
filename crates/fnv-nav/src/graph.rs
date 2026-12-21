@@ -386,7 +386,9 @@ impl NavGraph {
                 (m, cell, space_of(cell))
             })
             .collect();
-        let mut g = NavGraph::assemble(&input);
+        // join_doors labels every area after installing the links. Its
+        // arrival lookup only needs the geometry and triangle enablement.
+        let mut g = NavGraph::geometry(&input);
         g.join_doors(&input, |door| {
             let (to_door, arrival, heading) = door_teleport(lo, schema, door)?;
             let space = ix.refs.get(&to_door).and_then(|r| space_of(Some(r.cell)))?;
@@ -399,7 +401,9 @@ impl NavGraph {
                 g.door_locks.insert(d, l);
             }
         }
-        g.learn_in_place_doors(lo, schema, ix);
+        let objects = crate::load::object_refs(lo, schema, ix);
+        let in_place = crate::doors::from_refs(lo, schema, ix, objects.doors);
+        g.set_in_place_doors(in_place, |d| door_lock(lo, schema, d));
         // Load doors and doors that open in place alike (#2405): one disabled as placed
         // is not there.
         let doors = g.door_refs();
@@ -415,12 +419,19 @@ impl NavGraph {
             })
             .collect();
         g.minimal_use_doors = g.minimal_use_authored.clone();
-        g.learn_obstacles(lo, schema, ix);
+        let obstacles = crate::obstacles::from_refs(lo, schema, ix, objects.obstacles);
+        g.set_obstacles(obstacles, |o| authored_enabled(lo, schema, o.reference));
         g
     }
 
     /// The graph of these navmeshes (each with its cell and space), without doors.
     pub fn assemble(input: &[(&NavMeshRecord, Option<u32>, Option<Space>)]) -> NavGraph {
+        let mut g = Self::geometry(input);
+        g.compute_areas();
+        g
+    }
+
+    fn geometry(input: &[(&NavMeshRecord, Option<u32>, Option<Space>)]) -> NavGraph {
         let mut g = NavGraph::default();
         let recs: Vec<&NavMeshRecord> = input.iter().map(|i| i.0).collect();
         // Meshes, vertices and triangles (edges resolved below).
@@ -560,7 +571,6 @@ impl NavGraph {
         g.stats.triangles = g.tris.len();
         g.stats.vertices = g.vertices.len();
         g.up = (0..g.tris.len() as u32).map(|t| slope_cos(g.corners(t))).collect();
-        g.compute_areas();
         g
     }
 
@@ -1289,6 +1299,32 @@ mod area_tests {
     use crate::path::{PathParams, Place};
     use crate::record::{DoorLink, Triangle};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn joining_a_door_can_locate_its_unlinked_arrival_before_area_labelling() {
+        let a = NavMeshRecord {
+            form_id: 1,
+            vertices: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]],
+            triangles: vec![Triangle { v: [0, 1, 2], edges: [-1; 3], flags: 0, cover: 0 }],
+            door_links: vec![DoorLink { door: 10, triangle: 0 }],
+            ..Default::default()
+        };
+        let b = NavMeshRecord { form_id: 2, door_links: Vec::new(), ..a.clone() };
+        let to = Space::Interior(2);
+        let input = [(&a, Some(1), Some(Space::Interior(1))), (&b, Some(2), Some(to))];
+        let mut full = NavGraph::assemble(&input);
+        assert_eq!(full.area.len(), 2);
+        let mut once = NavGraph::geometry(&input);
+        let transfer = |_| Some((20, [25.0, 25.0, 0.0], 0.0, to));
+        for graph in [&mut full, &mut once] {
+            graph.join_doors(&input, transfer);
+            assert_eq!(graph.doors[&0][0].to, 1);
+        }
+        assert_eq!(full.area, once.area);
+        assert_eq!(full.area_space, once.area_space);
+        assert_eq!(full.area_doors, once.area_doors);
+        assert_eq!(full.incoming_doors_by_area, once.incoming_doors_by_area);
+    }
 
     #[test]
     fn dirty_areas_match_full_rebuild_across_cuts_switches_and_load_doors() {

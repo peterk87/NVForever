@@ -40,45 +40,61 @@ impl Bvh {
         }
 
         workspace.traversal_stack.clear();
-        self.self_intersect_node::<CHANGE_DETECTION>(&include, &mut workspace.traversal_stack, 0, f)
+        let _ = self.self_intersect_node::<CHANGE_DETECTION>(
+            &include,
+            &mut workspace.traversal_stack,
+            0,
+            f,
+        );
     }
 
     // Traverses overlaps of a single node with itself.
     // This as special case to:
     // - Ensure we don’t traverse the same branch twice.
     // - Only check the left/right overlap. Left/left and right/right checks trivially pass.
-    // TODO: take change detection into account.
+    // Return whether a changed, included leaf was reached. Every emitted
+    // pair needs such a leaf on at least one side. As with the original
+    // change checks this is a property of the refitted tree. Compute it
+    // during the existing left-then-right walk, without changing tree flags.
     fn self_intersect_node<const CHANGE_DETECTION: bool>(
         &self,
         include: &impl Fn(u32) -> bool,
         stack: &mut Vec<u32>,
         id: u32,
         f: &mut impl FnMut(u32, u32),
-    ) {
+    ) -> bool {
         let node = &self.nodes[id as usize];
 
         if CHANGE_DETECTION && !node.right.is_changed() && !node.left.is_changed() {
-            return;
+            return false;
         }
 
-        let left_right_intersect = node.left.intersects(&node.right);
         let left_child = node.left.children;
         let right_child = node.right.children;
         let left_is_leaf = node.left.is_leaf();
         let right_is_leaf = node.right.is_leaf();
 
-        if (!CHANGE_DETECTION || node.left.is_changed()) && !left_is_leaf {
-            self.self_intersect_node::<CHANGE_DETECTION>(include, stack, left_child, f);
+        let left_active = (!CHANGE_DETECTION || node.left.is_changed())
+            && if left_is_leaf {
+                include(left_child)
+            } else {
+                self.self_intersect_node::<CHANGE_DETECTION>(include, stack, left_child, f)
+            };
+        let right_active = (!CHANGE_DETECTION || node.right.is_changed())
+            && if right_is_leaf {
+                include(right_child)
+            } else {
+                self.self_intersect_node::<CHANGE_DETECTION>(include, stack, right_child, f)
+            };
+        if !left_active && !right_active {
+            return false;
         }
-
-        if (!CHANGE_DETECTION || node.right.is_changed()) && !right_is_leaf {
-            self.self_intersect_node::<CHANGE_DETECTION>(include, stack, right_child, f);
-        }
-
-        if left_right_intersect {
+        if node.left.intersects(&node.right) {
             match (left_is_leaf, right_is_leaf) {
                 (true, true) => {
-                    if include(left_child) && include(right_child) {
+                    if (left_active || include(left_child))
+                        && (right_active || include(right_child))
+                    {
                         f(left_child, right_child)
                     }
                 }
@@ -105,6 +121,7 @@ impl Bvh {
                 ),
             }
         }
+        true
     }
 
     fn traverse_two_branches<const CHANGE_DETECTION: bool>(
@@ -278,9 +295,12 @@ impl Bvh {
         if depth == 0 || node.left.leaf_count() + node.right.leaf_count() <= SEQ_LEAF_THRESHOLD {
             let mut out = Vec::new();
             let mut stack = Vec::new();
-            self.self_intersect_node::<CHANGE_DETECTION>(&|_| true, &mut stack, id, &mut |a, b| {
-                out.push((a, b))
-            });
+            let _ = self.self_intersect_node::<CHANGE_DETECTION>(
+                &|_| true,
+                &mut stack,
+                id,
+                &mut |a, b| out.push((a, b)),
+            );
             return out;
         }
 

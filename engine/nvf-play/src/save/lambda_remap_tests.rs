@@ -33,6 +33,40 @@ fn saved(lambda: bool) -> (Vec<PluginEntry>, SaveBody, Option<u32>) {
     (vec![PluginEntry { name: "Test.esm".into(), size: 0 }], body, token)
 }
 
+#[test]
+fn a_shared_expression_writes_the_original_bytes_for_every_handle_unit_and_instance() {
+    let (_, mut body, _) = saved(true);
+    let first = body.game.lambdas[0].clone();
+    body.game.lambdas = (0u32..300).map(|i| {
+        let mut row = first.clone();
+        row.handle = Some(if i == 3 { u32::MAX } else { i });
+        if i % 3 == 0 {
+            row.unit = "embedded \\ \"lambdas\":[\n".into();
+        }
+        row.inst = (i % 2 == 0).then_some(InstKey::Effect { id: 4 });
+        row
+    }).collect();
+    let expected = serde_json::to_vec(&body).unwrap();
+    assert!(expanded_bytes(&mut body).is_some_and(|v| v == expected));
+    assert_eq!(serde_json::to_vec(&body).unwrap(), expected, "the input stays intact");
+    assert_eq!(UnwrittenBody::Pending(Box::new(body)).into_bytes().unwrap(), expected);
+}
+
+#[test]
+fn the_writer_keeps_implicit_handles_and_independent_expression_allocations() {
+    let (_, mut body, _) = saved(true);
+    body.game.lambdas.resize(160, body.game.lambdas[0].clone());
+    body.game.lambdas[79].handle = None;
+    assert!(expanded_bytes(&mut body).is_none());
+    assert_eq!(save_bytes(&mut body).unwrap(), serde_json::to_vec(&body).unwrap());
+    for (i, row) in body.game.lambdas.iter_mut().enumerate() {
+        row.handle = Some(i as u32);
+        row.lambda = Arc::new((*row.lambda).clone());
+    }
+    assert!(expanded_bytes(&mut body).is_none());
+    assert_eq!(save_bytes(&mut body).unwrap(), serde_json::to_vec(&body).unwrap());
+}
+
 fn write(label: &str, plugins: &[PluginEntry], body: &SaveBody) -> (OwnedDir, PathBuf) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let sequence = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -186,4 +220,56 @@ fn a_lambda_free_save_still_remaps_with_a_reordered_plugin_list() {
     let (_, read, order) = read_for_load(&path, &rotated).unwrap();
     assert!(order.is_some());
     assert_eq!(ref_tokens(&read), vec![0x0100_0000 | PLACED_BASE]);
+}
+
+#[test]
+fn repeated_rows_preserve_order_handles_and_instance_keys() {
+    let (_, mut body, _) = saved(true);
+    let row = body.game.lambdas[0].clone();
+    for n in 1..=6 {
+        let mut added = row.clone();
+        added.handle = Some(row.handle.unwrap() + n);
+        if n == 2 {
+            added.inst = Some(InstKey::Ref { reference: FormId(0x1234) });
+        } else if n == 3 {
+            added.unit.push_str("_other");
+        }
+        body.game.lambdas.push(added);
+    }
+    let bytes = serde_json::to_vec(&body).unwrap();
+    let original: SaveBody = serde_json::from_slice(&bytes).unwrap();
+    let decoded = repeated_rows(&bytes).unwrap();
+    let rows = &decoded.game.lambdas;
+    assert!(Arc::ptr_eq(&rows[0].lambda, &rows[1].lambda));
+    assert!(!Arc::ptr_eq(&rows[0].lambda, &rows[2].lambda));
+    assert!(!Arc::ptr_eq(&rows[0].lambda, &rows[3].lambda));
+    assert!(Arc::ptr_eq(&rows[0].lambda, &rows[6].lambda));
+    assert_eq!(rows, &original.game.lambdas);
+    assert_eq!(serde_json::to_vec(&decoded).unwrap(), serde_json::to_vec(&original).unwrap());
+    assert!(repeated_rows(&bytes[..bytes.len() - 1]).is_none());
+    for entry in &mut body.game.lambdas {
+        entry.handle = None;
+    }
+    let mut legacy = serde_json::to_vec(&body).unwrap();
+    assert!(repeated_rows(&legacy).is_none());
+    let decoded = read_rows(&mut legacy, &mut Vec::new()).unwrap();
+    assert_eq!(decoded.game.lambdas, body.game.lambdas);
+}
+
+#[test]
+fn a_large_repeated_expression_still_reports_an_invalid_handle_on_its_own_row() {
+    let (_, mut body, _) = saved(true);
+    let first = &mut body.game.lambdas[0];
+    first.unit = "x".repeat(600_000);
+    let mut second = first.clone();
+    second.handle = Some(first.handle.unwrap() + 1);
+    body.game.lambdas.push(second);
+    let mut bytes = serde_json::to_vec(&body).unwrap();
+    let loaded = read_rows(&mut bytes, &mut Vec::new()).unwrap();
+    let rows = &loaded.game.lambdas;
+    assert!(Arc::ptr_eq(&rows[0].lambda, &rows[1].lambda));
+    let handle = format!("\"handle\":{}", rows[1].handle.unwrap());
+    let mut bad = String::from_utf8(bytes).unwrap().replace(&handle, "\"handle\":4294967296").into_bytes();
+    let old = null_floats::from_slice::<SaveBody>(&mut bad.clone(), &mut Vec::new()).unwrap_err();
+    assert_eq!(read_rows(&mut bad, &mut Vec::new()).unwrap_err(), old);
 }

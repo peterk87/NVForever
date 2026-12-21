@@ -957,6 +957,11 @@ impl Plugin for MeshTerrainBlendPlugin {
         let gate = MaterialGate::new();
         install_readiness(app, gate.clone());
         crate::terrain_surface::install_continuity_probe(app);
+        let validate = if crate::terrain_surface::surface_parking() {
+            crate::terrain_surface::park_context.run_if(active)
+        } else {
+            crate::terrain_surface::invalidate_context.run_if(active)
+        };
         app.add_plugins((MaterialPlugin::<NifBlendMaterial>::gated(gate.clone()), crate::terrain_surface::SurfaceBakePlugin { gate: gate.clone() }))
             .insert_resource(BlendGate(gate))
             .init_resource::<SurfaceCache>().init_resource::<Variants>().init_resource::<BlendState>()
@@ -965,7 +970,7 @@ impl Plugin for MeshTerrainBlendPlugin {
                 close_gate.after(follow_setting).run_if(draining),
                 (crate::world::blend_backfill, crate::terrain_surface::backfill_cells).after(follow_setting).run_if(active),
             ))
-            .add_systems(PostUpdate, conversion_order((crate::terrain_surface::invalidate_context.run_if(active), stop.run_if(stopping), apply_variants.run_if(active)).chain().in_set(BlendConversion)))
+            .add_systems(PostUpdate, conversion_order((validate, stop.run_if(stopping), apply_variants.run_if(active)).chain().in_set(BlendConversion)))
             // Source edits (including this frame's producers) must be versioned before
             // accepting a bake receipt. Conversion consumes this publication next frame.
             .add_systems(PostUpdate, (crate::terrain_surface::refresh_captures, update_cache).chain()

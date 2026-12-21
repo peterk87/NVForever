@@ -446,7 +446,8 @@ type AnimsKey = (String, Body, Option<&'static str>, Vec<&'static str>);
 enum Job {
     /// Resolve the actor and start reading what it is drawn from; `tries`: times it was
     /// listed again before ([`Waits::replan`]).
-    Actor { reference: u32, base: u32, creature: bool, tries: u8 },
+    /// Only a start in this very room may retain a tagged actor across indoor cleanup.
+    Actor { reference: u32, base: u32, creature: bool, tries: u8, room: Option<u32> },
     /// Prepare the part (or with `true` the skeleton) at this path once it has been read.
     Prepare(String, bool),
     /// Read the FaceGen file (`.egm`, `.egt`) at this path on a worker thread.
@@ -463,6 +464,9 @@ enum Job {
 pub struct ReadAhead {
     /// Off (`NVF_PLAY_TEST_NO_READ_AHEAD`): actors are read only when they are drawn.
     off: bool,
+    /// Independent, opt-in trials. Never delay an actor that asks to draw.
+    start_ring: bool,
+    start_room: bool,
     /// A frame would not be seen (a loading screen is up, `Loading::unseen_frames`; set
     /// by [`read_ahead`] each frame): an actor whose parts are read may be drawn and its
     /// parts prepared in that frame. Otherwise it waits until the budgeted queue has
@@ -582,14 +586,15 @@ impl ReadAhead {
     /// interior's own, or one drawn behind the loading screen). A dropped path or clip
     /// set is no longer marked queued, so a later ask queues it again rather than waiting
     /// on a job that is gone [design]. Tasks already started finish.
-    fn drop_exterior_work(&mut self) -> usize {
+    fn drop_exterior_work(&mut self, start: Option<u32>) -> usize {
         let before = self.jobs.len();
         let (wanted, anims_wanted) = (&self.wanted, &self.anims_wanted);
         let (queued, anims_queued, offsets_queued) = (&mut self.queued, &mut self.anims_queued, &mut self.offsets_queued);
         self.jobs.retain(|j| {
             let keep = match j {
                 // An actor waiting to be drawn asks for its offsets again every frame.
-                Job::Actor { .. } | Job::Offset(..) => false,
+                Job::Actor { room, .. } => room.is_some() && *room == start,
+                Job::Offset(..) => false,
                 Job::Prepare(path, _) | Job::FaceGen(path) => wanted.contains(path),
                 Job::Anims { skeleton, body, prefix, arms, .. } => anims_wanted.contains(&(skeleton.clone(), *body, *prefix, arms.clone())),
             };
@@ -612,12 +617,43 @@ impl ReadAhead {
         before - self.jobs.len()
     }
 
+    /// A partial queue may span several frames. Only the starting room's own
+    /// actors may cross the indoor filter, and only while its screen is still up.
+    fn prune_ring(&mut self, indoors: bool, start: Option<u32>) {
+        if indoors && !self.indoors {
+            let dropped = self.drop_exterior_work(start);
+            if dropped > 0 {
+                debug!("actor read-ahead: indoors: {dropped} job(s) queued for the exterior ring dropped");
+            }
+        } else if indoors {
+            self.jobs.retain(|j| !matches!(j, Job::Actor { room, .. } if room.is_none() || *room != start));
+        } else if self.indoors && self.start_room {
+            self.jobs.retain(|j| !matches!(j, Job::Actor { room: Some(_), .. }));
+        }
+        if indoors {
+            self.replans.clear();
+        }
+        self.indoors = indoors;
+    }
+
+    /// Keep the last *listed* centre during the busy part of a start. That way
+    /// the current band is listed once when settling starts, or at screen down
+    /// if settling was skipped. An invalid centre still resets the band.
+    fn ring_centre(&self, current: Option<(i32, i32)>, starting: bool, settling: bool) -> Option<(i32, i32)> {
+        if self.start_ring && starting && !settling && current.is_some() { self.centre } else { current }
+    }
+
     pub fn from_env() -> ReadAhead {
         let off = std::env::var("NVF_PLAY_TEST_NO_READ_AHEAD").is_ok_and(|v| v.trim() == "1");
         if off {
             info!("test aid NVF_PLAY_TEST_NO_READ_AHEAD: actors are not read ahead");
         }
-        ReadAhead { off, ..default() }
+        let start_ring = std::env::var("NVF_PLAY_TEST_START_RING").is_ok_and(|v| v.trim() == "1");
+        let start_room = std::env::var("NVF_PLAY_TEST_START_ROOM").is_ok_and(|v| v.trim() == "1");
+        if start_ring || start_room {
+            info!("actor read-ahead start trials: hold exterior ring {start_ring}, retain room actors {start_room}");
+        }
+        ReadAhead { off, start_ring, start_room, ..default() }
     }
 
     /// Refresh every dependency of the appearance wanted now, not just the models
@@ -864,7 +900,9 @@ pub fn read_ahead(
     // only residents handed to the AI) [#3081 review]. `ready_to_draw` asks again with
     // the game's equipment when they are drawn, so a plan from the placed records that
     // turns out stale costs nothing but its reads [design].
-    if !ahead.start_listed && streamer.settled && loading.as_deref().is_some_and(|l| l.starting()) {
+    let starting = loading.as_deref().is_some_and(|l| l.starting());
+    let start = streamer.interior.filter(|_| starting && ahead.start_room);
+    if !ahead.start_listed && streamer.settled && starting {
         ahead.start_listed = true;
         let mut listed = HashSet::new();
         let actors: Vec<(u32, u32, bool)> = match streamer.interior {
@@ -877,7 +915,7 @@ pub fn read_ahead(
         };
         for (r, base, creature) in actors {
             if listed.insert(r) {
-                ahead.jobs.push_back(Job::Actor { reference: r, base, creature, tries: 0 });
+                ahead.jobs.push_back(Job::Actor { reference: r, base, creature, tries: 0, room: start });
             }
         }
         ahead.actors_listed += listed.len();
@@ -885,6 +923,7 @@ pub fn read_ahead(
     }
     // Outdoors, once the start's cells are in.
     let centre = streamer.centre.filter(|_| streamer.interior.is_none() && streamer.settled);
+    let centre = ahead.ring_centre(centre, starting, starting && loading.as_deref().is_some_and(|l| l.settling()));
     if centre.is_some() && centre != ahead.centre {
         let _span = info_span!("readahead::list_ring").entered();
         let extra = if crate::world::wide_prefetch_enabled() && mem_budget.as_deref().is_some_and(|b| b.wide_cache_ready()) { 2 } else { 1 };
@@ -894,13 +933,13 @@ pub fn read_ahead(
             let actors = ahead.cell_actors.1.entry(g).or_insert_with(|| grid_actors(&world, g));
             for &(r, base, creature) in actors.iter() {
                 if listed.insert(r) {
-                    ahead.jobs.push_back(Job::Actor { reference: r, base, creature, tries: 0 });
+                    ahead.jobs.push_back(Job::Actor { reference: r, base, creature, tries: 0, room: None });
                 }
             }
         }
         for (r, base, creature) in residents.as_deref().map(|res| res.undrawn_in(world.world, &cells)).unwrap_or_default() {
             if listed.insert(r) {
-                ahead.jobs.push_back(Job::Actor { reference: r, base, creature, tries: 0 });
+                ahead.jobs.push_back(Job::Actor { reference: r, base, creature, tries: 0, room: None });
             }
         }
         ahead.rings += 1;
@@ -908,19 +947,7 @@ pub fn read_ahead(
         let (x, y) = centre.unwrap_or_default();
         debug!("actor read-ahead: around cell {x},{y}: {} actors in the {} cells of the ring", listed.len(), cells.len());
     }
-    let indoors = streamer.interior.is_some();
-    if indoors && !ahead.indoors {
-        let dropped = ahead.drop_exterior_work();
-        if dropped > 0 {
-            debug!("actor read-ahead: indoors: {dropped} job(s) queued for the exterior ring dropped");
-        }
-    } else if indoors {
-        // Unresolved exterior actors listed since (none are listed indoors).
-        ahead.jobs.retain(|j| !matches!(j, Job::Actor { .. }));
-    }
-    if indoors {
-        ahead.replans.clear();
-    }
+    ahead.prune_ring(streamer.interior.is_some(), start);
     // Actors listed again now that their parts may be prepared ([`Waits::replan`]).
     if !ahead.replans.is_empty() {
         let now = Instant::now();
@@ -928,13 +955,12 @@ pub fn read_ahead(
         ahead.replans.retain(|&(at, reference, base, creature, tries)| {
             let is_due = at <= now;
             if is_due {
-                due.push(Job::Actor { reference, base, creature, tries });
+                due.push(Job::Actor { reference, base, creature, tries, room: None });
             }
             !is_due
         });
         ahead.jobs.extend(due);
     }
-    ahead.indoors = indoors;
     ahead.wanted.clear();
     ahead.anims_wanted.clear();
     // Waiting actors ask every frame; one not asked for in a few frames was drawn or left view.
@@ -1000,7 +1026,7 @@ pub fn read_ahead(
         left -= 1;
         let Some(job) = ahead.jobs.pop_front() else { break };
         match job {
-            Job::Actor { reference, base, creature, tries } => {
+            Job::Actor { reference, base, creature, tries, .. } => {
                 let _span = info_span!("readahead::plan").entered();
                 let shared = sim.as_deref().map(|s| &s.world);
                 let equipment_world = residents.as_deref().map_or(shared, |r| r.prefetch_world(reference, shared));
@@ -1266,6 +1292,43 @@ mod tests {
     }
 
     #[test]
+    fn hold_only_the_speculative_band_until_the_start_settles() {
+        let mut ahead = ReadAhead::default();
+        let a = Some((3, -1));
+        let b = Some((4, -1));
+        assert_eq!(ahead.ring_centre(a, true, false), a);
+        ahead.start_ring = true;
+        assert_eq!(ahead.ring_centre(a, true, false), None);
+        assert_eq!(ahead.ring_centre(a, true, true), a);
+        assert_eq!(ahead.ring_centre(a, false, false), a);
+        ahead.centre = a;
+        assert_eq!(ahead.ring_centre(b, true, false), a);
+        assert_eq!(ahead.ring_centre(b, true, true), b);
+        assert_eq!(ahead.ring_centre(b, false, false), b);
+        assert_eq!(ahead.ring_centre(None, true, false), None);
+    }
+
+    #[test]
+    fn a_rooms_start_list_survives_its_own_indoor_cleanup_only() {
+        let mut ahead = ReadAhead { start_room: true, ..Default::default() };
+        let actor = |room| Job::Actor { reference: 7, base: 8, creature: false, tries: 0, room };
+        ahead.jobs.extend([actor(None), actor(Some(1)), actor(Some(2))]);
+        ahead.prune_ring(true, Some(1));
+        ahead.prune_ring(true, Some(1));
+        assert_eq!(ahead.jobs.len(), 1);
+        assert!(matches!(ahead.jobs.front(), Some(Job::Actor { room: Some(1), .. })));
+        ahead.prune_ring(true, Some(2));
+        assert!(ahead.jobs.is_empty());
+        ahead.jobs.push_back(actor(Some(2)));
+        ahead.prune_ring(true, None);
+        assert!(ahead.jobs.is_empty());
+        ahead.jobs.extend([actor(None), actor(Some(2))]);
+        ahead.prune_ring(false, None);
+        assert_eq!(ahead.jobs.len(), 1);
+        assert!(matches!(ahead.jobs.front(), Some(Job::Actor { room: None, .. })));
+    }
+
+    #[test]
     fn the_ring_is_the_band_outside_the_loaded_grid() {
         let r = ring((10, -3), 2);
         assert_eq!(r.len(), 49 - 25);
@@ -1303,12 +1366,12 @@ mod tests {
         let waiting = Plan { parts: vec!["inside.nif".into()], skeleton: "inside_skel.nif".into(),
             prefix: Some("2hr"), facegen: vec!["inside.egm".into()], ..ring.clone() };
         let mut ahead = ReadAhead::default();
-        ahead.jobs.push_back(Job::Actor { reference: 7, base: 8, creature: false, tries: 0 });
+        ahead.jobs.push_back(Job::Actor { reference: 7, base: 8, creature: false, tries: 0, room: None });
         assert!(!ahead.queue_plan(&ring, false, true, false, |_| PartState::Reading, |_| false));
         assert!(!ahead.queue_plan(&waiting, false, true, false, |_| PartState::Reading, |_| false));
         ahead.want(&waiting);
         let jobs = ahead.jobs.len();
-        assert_eq!(ahead.drop_exterior_work(), 1 + 4, "the ring's actor, part, skeleton, FaceGen file and clip sets");
+        assert_eq!(ahead.drop_exterior_work(None), 1 + 4, "the ring's actor, part, skeleton, FaceGen file and clip sets");
         assert_eq!(ahead.jobs.len(), jobs - 5);
         assert!(ahead.jobs.iter().all(|j| match j {
             Job::Prepare(p, _) | Job::FaceGen(p) => p.contains("inside"),
@@ -1328,7 +1391,7 @@ mod tests {
         let mut ahead = ReadAhead::default();
         ahead.offsets_queued.insert(key.clone());
         ahead.jobs.push_back(Job::Offset(key.clone()));
-        assert_eq!(ahead.drop_exterior_work(), 1);
+        assert_eq!(ahead.drop_exterior_work(None), 1);
         assert!(ahead.jobs.is_empty());
         assert!(!ahead.offsets_queued.contains(&key), "not stranded as queued with no job");
     }

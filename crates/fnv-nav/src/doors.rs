@@ -225,20 +225,10 @@ pub const LINE_HALF_THICKNESS: f32 = 1.0;
 /// cell (deleted references left out). Which of them can actually open (their model has
 /// "Open" and "Close" sequences) is for the caller to say: fnv-nav does not read models.
 pub fn in_place_doors(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex) -> Vec<InPlaceDoor> {
-    use rayon::prelude::*;
-    use fnv_world::fields::{winner, Fields};
-    let mut ids: Vec<(u32, u32)> = ix.refs.iter().filter(|(_, e)| &e.sig == b"REFR").map(|(&r, e)| (r, e.cell)).collect();
-    ids.sort_unstable();
-    // Cheap test first: the base's record signature and XTEL, without decoding the rest.
-    let doors: Vec<(u32, u32, u32)> = ids
-        .par_iter()
-        .filter_map(|&(r, cell)| {
-            let (pi, rec) = winner(lo, r)?;
-            let f = Fields::new(rec, pi, schema).ok()?;
-            let base = f.formid(b"NAME", lo)?;
-            (&winner(lo, base)?.1.header.sig == b"DOOR" && f.raw(b"XTEL").is_none()).then_some((r, cell, base))
-        })
-        .collect();
+    from_refs(lo, schema, ix, crate::load::object_refs(lo, schema, ix).doors)
+}
+
+pub(crate) fn from_refs(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex, doors: Vec<crate::load::Placed>) -> Vec<InPlaceDoor> {
     let mut bases: HashMap<u32, Option<Bounds>> = HashMap::new();
     let mut out = Vec::new();
     for (r, cell, base) in doors {

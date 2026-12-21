@@ -763,7 +763,7 @@ pub(crate) fn root_of_cached(
 #[derive(Default)]
 struct RigNamesRef<'a> {
     root: Option<Entity>,
-    names: HashMap<Entity, &'a str>,
+    names: bevy::ecs::entity::EntityHashMap<&'a str>,
 }
 
 fn walk_ref(root: Entity, nodes: &NodeQuery, rig: &RigNamesRef<'_>) -> Vec<(Entity, Option<usize>)> {
@@ -894,6 +894,32 @@ pub(crate) fn bound_entity(root: Entity, identity: SceneIdentity, nodes: &NodeQu
     if identity.model != root.to_bits() || nodes.get(root).is_err() { return None; }
     walk(root, nodes, rig).into_iter().map(|(e, _)| e)
         .find(|e| e.to_bits() == identity.node && nodes.get(*e).is_ok())
+}
+
+/// An identity already names one entity, so no skeleton strings are needed.
+/// A short chain of live parent/child edges proves the same membership as
+/// a walk from the root. Fall back to that walk for deep or incomplete links.
+fn resolve_bound_node(
+    root: Entity,
+    identity: SceneIdentity,
+    nodes: &NodeQuery,
+    parents: &Query<&ChildOf>,
+    rig_root: Option<Entity>,
+) -> Option<Entity> {
+    if identity.model != root.to_bits() { return None; }
+    let target = Entity::try_from_bits(identity.node)?;
+    if target.to_bits() != identity.node || nodes.get(target).is_err() { return None; }
+    if target == root { return (rig_root == Some(root)).then_some(target); }
+    let mut child = target;
+    for _ in 0..32 {
+        let Ok(link) = parents.get(child) else { break };
+        let parent = link.parent();
+        let Ok((_, _, Some(children), ..)) = nodes.get(parent) else { break };
+        if !children.iter().any(|e| e == child) { break; }
+        if parent == root { return Some(target); }
+        child = parent;
+    }
+    bound_entity(root, identity, nodes, &RigNames { root: rig_root, ..Default::default() })
 }
 
 fn hold_value(edit: &SceneEdit, held: &mut OrderedHeld, order: u64) -> bool {
@@ -1119,7 +1145,7 @@ impl<'a> MirrorIndex<'a> {
     fn rig_names_ref(&self, r: u32, view: ModelView) -> RigNamesRef<'_> {
         self.rig_of(r, view)
             .map(|(root, a)| {
-                let mut names = HashMap::with_capacity(a.nodes.len());
+                let mut names = bevy::ecs::entity::EntityHashMap::with_capacity(a.nodes.len());
                 for (e, n) in a.nodes.iter().zip(&a.skel.names) {
                     if let Some(n) = n.as_deref() {
                         names.insert(*e, n);
@@ -1432,10 +1458,10 @@ fn mirror_game_impl(
             continue;
         }
         let Some(root) = root else { continue };
-        let rig = index.rig_names(r.0, view);
+        let rig_root = index.rig_of(r.0, view).map(|(e, _)| e);
         let entity = match queued.target {
             SceneTarget::Node(identity) => {
-                let Some(entity) = bound_entity(root, identity, &nodes, &rig) else { continue };
+                let Some(entity) = resolve_bound_node(root, identity, &nodes, &parents, rig_root) else { continue };
                 if matches!(&edit, SceneEdit::Translation { .. } | SceneEdit::Rotation { .. } | SceneEdit::Scale { .. }) {
                     hold_value(&edit, bound_held.entry((r.0, view, identity)).or_default(), order);
                     continue;
@@ -1697,8 +1723,8 @@ fn mirror_game_impl(
     // disappearance, immediate root replacement, child ABA or subtree departure expires it.
     bound_held.retain(|&(r, view, identity), value| {
         let Some(root) = index.root_of(r, view) else { return false };
-        let rig = index.rig_names(r, view);
-        let Some(entity) = bound_entity(root, identity, &nodes, &rig) else { return false };
+        let rig_root = index.rig_of(r, view).map(|(e, _)| e);
+        let Some(entity) = resolve_bound_node(root, identity, &nodes, &parents, rig_root) else { return false };
         apply_value(entity, value.value, &mut nodes, &mut commands);
         if value.value.translation.is_some() || value.value.rotation.is_some() {
             held_nodes_now.insert(entity);
@@ -1855,18 +1881,9 @@ fn mirror_game_impl(
                 .unwrap_or_default() };
             let bounds = compute_node_bounds(&walked, &globals, &boxes, bounds_scratch);
             let mut attached_emitters: HashMap<Entity, Vec<EmitterSummary>> = HashMap::new();
-            if let Some(p) = particles.as_deref_mut() {
-                for &(e, _) in &walked {
-                    if let Some(owner) = nodes.get(e).ok().and_then(|n| n.5).and_then(|a| a.emitter_owner) {
-                        attached_emitters.entry(owner).or_insert_with(|| {
-                            crate::particles::instance_systems(p, owner)
-                                .into_iter()
-                                .map(|d| (d.name.clone(), d.emitter.object.clone(), crate::particles::script_values(d)))
-                                .collect()
-                        });
-                    }
-                }
-            }
+            // Look up each emitter on the first attached node that needs it. The
+            // node query below already visits the whole tree in this order.
+            let mut emitter_particles = particles.as_deref_mut();
             let reuse = r == FormId::PLAYER_REF && reuse_player_publication();
             let identified = game.scene.rebuild_tree_for(r, view, |tree| {
                 let mut publication = reuse.then(|| &mut player_publications[usize::from(view == ModelView::FirstPerson)]);
@@ -1922,9 +1939,16 @@ fn mirror_game_impl(
                         )
                     };
                     let emitter = if let Some(attached) = attached {
-                        attached.emitter_owner
-                            .and_then(|owner| attached_emitters.get(&owner))
-                            .and_then(|list| list.iter().find(|(n, o, _)| n.eq_ignore_ascii_case(base) || o.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(base))).map(|s| s.2))
+                        attached.emitter_owner.and_then(|owner| {
+                            let p = emitter_particles.as_deref_mut()?;
+                            let list = attached_emitters.entry(owner).or_insert_with(|| {
+                                crate::particles::instance_systems(p, owner)
+                                    .into_iter()
+                                    .map(|d| (d.name.clone(), d.emitter.object.clone(), crate::particles::script_values(d)))
+                                    .collect()
+                            });
+                            list.iter().find(|(n, o, _)| n.eq_ignore_ascii_case(base) || o.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(base))).map(|s| s.2)
+                        })
                     } else {
                         systems.iter().find(|(n, o, _)| n.eq_ignore_ascii_case(base) || o.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(base))).map(|s| s.2)
                     };

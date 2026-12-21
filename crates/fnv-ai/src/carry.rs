@@ -298,6 +298,10 @@ pub struct PathBudgetStats {
 /// is updated for): those of `waiting` still listed first, in the order they were put
 /// off, each with the time it is owed added to `dt`; then the others in `actors`' order.
 fn budget_order(actors: &[FormId], waiting: &[(FormId, f32)], dt: f32) -> Vec<(FormId, f32)> {
+    // Most frames nobody has waited. The actor list already has the required order.
+    if waiting.is_empty() {
+        return actors.iter().map(|&actor| (actor, dt)).collect();
+    }
     let listed: std::collections::BTreeSet<FormId> = actors.iter().copied().collect();
     let mut first: Vec<(FormId, f32)> = waiting.iter().filter(|(a, _)| listed.contains(a)).map(|&(a, owed)| (a, owed + dt)).collect();
     let mut seen: std::collections::BTreeSet<FormId> = std::collections::BTreeSet::new();
@@ -1382,7 +1386,7 @@ impl Ai {
                     }
                     let mut states = Vec::with_capacity(relevant.len());
                     for id in relevant {
-                        let there = game.world.is_enabled(FormId(id)).is_err() || game.present(FormId(id));
+                        let there = game.world.present_or(FormId(id), true);
                         let lock = game.world.lock_of(FormId(id)).filter(|l| l.locked);
                         if lock.is_some() && !there {
                             if !self.withheld_locks.contains(&id) {
@@ -1439,7 +1443,7 @@ impl Ai {
             .into_iter()
             .map(|id| {
                 // A door the world does not know (no placed reference) is taken as there.
-                let there = game.world.is_enabled(FormId(id)).is_err() || game.present(FormId(id));
+                let there = game.world.present_or(FormId(id), true);
                 let lock = game.world.lock_of(FormId(id)).filter(|l| l.locked);
                 if lock.is_some() && !there {
                     withheld.push(id);
@@ -1540,7 +1544,7 @@ impl Ai {
         };
         // A door the world does not know (no placed reference) is left as the graph has it.
         // Doors that open in place too (#2405): one not there bars nothing.
-        let states: Vec<(u32, bool)> = doors_to_check.into_iter().filter(|&d| game.world.is_enabled(FormId(d)).is_ok()).map(|d| (d, game.present(FormId(d)))).collect();
+        let states: Vec<(u32, bool)> = doors_to_check.into_iter().filter_map(|d| game.world.present_if_known(FormId(d)).map(|there| (d, there))).collect();
         if states.is_empty() {
             return None;
         }
@@ -2235,7 +2239,13 @@ impl Ai {
         for a in fallen {
             self.let_go_if_fallen(game, a);
         }
-        let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
+        // The two maps visit actors in the same order. Advance the low-process
+        // cursor through any actors no longer in the public agent list.
+        let mut low = self.low.iter().peekable();
+        let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| {
+            while low.next_if(|(id, _)| *id < a).is_some() {}
+            low.next_if(|(id, _)| *id == a).is_none_or(|(_, owed)| quiet && owed.is_some())
+        }).collect();
         let budget = self.cfg.path_budget.filter(|_| !quiet);
         let Some(budget) = budget else {
             for actor in actors {

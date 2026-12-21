@@ -187,6 +187,8 @@ impl<'a> From<&'a Clusters> for ExtractedClusterConfig {
 enum ExtractedClusterableObjectElement {
     /// Marks the beginning of a new cluster.
     ClusterHeader(ClusterableObjectCounts),
+    /// Additional copies of the previous cluster (CPU clustering with SSBOs).
+    Repeat(usize),
     /// Represents a light.
     ///
     /// The given entity is the render-world entity.
@@ -419,8 +421,27 @@ pub fn extract_clusters_for_cpu_clustering(
             }
         };
 
-        let mut data = vec![];
-        for cluster_objects in clusterable_objects {
+        // Adjacent clusters frequently list the same lights in the same order.
+        // Resolve each such run once in this read-only query. The uniform path
+        // still processes individual records for its per-index capacity limit.
+        // This is the same device capability that selects the storage layout
+        // in MeshPipeline. No view is reused as a source across frames.
+        let storage = global_cluster_settings.supports_storage_buffers;
+        // Sample a few independent pairs before spending comparisons on a
+        // highly irregular grid. This never decides equality for the encoder.
+        let group = storage && clusterable_objects.windows(2)
+            .step_by((clusterable_objects.len() / 24).max(1))
+            .filter(|pair| pair[0] == pair[1])
+            .nth(2).is_some();
+        let mut data = Vec::with_capacity(if group { 64 } else { clusterable_objects.len() });
+        let mut rest = clusterable_objects.as_slice();
+        while let Some((cluster_objects, tail)) = rest.split_first() {
+            let copies = if group {
+                tail.iter().take_while(|&other| other == cluster_objects).count()
+            } else {
+                0
+            };
+            rest = &tail[copies..];
             data.push(ExtractedClusterableObjectElement::ClusterHeader(
                 cluster_objects.counts,
             ));
@@ -462,6 +483,9 @@ pub fn extract_clusters_for_cpu_clustering(
                     ));
                 }
             }
+            if copies != 0 {
+                data.push(ExtractedClusterableObjectElement::Repeat(copies));
+            }
         }
 
         entity_commands.insert((
@@ -473,10 +497,97 @@ pub fn extract_clusters_for_cpu_clustering(
     commands.insert_resource(global_cluster_settings.clone());
 }
 
+/// Only cache compact CPU storage grids. Compare exactly what affects the
+/// packed bytes, including the current GPU index for each light and decal.
+/// A probe resolving late, a missing index, or a long record stream goes
+/// through the regular writer. Empty keys never authorize an upload skip.
+#[derive(Clone, Copy, PartialEq)]
+enum CpuClusterRecord {
+    Header(ClusterableObjectCounts),
+    Copies(usize),
+    Index(usize),
+}
+
+#[inline(never)]
+fn same_cpu_cluster_grid(
+    previous: &mut Vec<CpuClusterRecord>,
+    data: &[ExtractedClusterableObjectElement],
+    indices: &EntityHashMap<usize>,
+) -> bool {
+    use ExtractedClusterableObjectElement::*;
+    let mut same = previous.len() == data.len();
+    if !same {
+        previous.clear();
+        previous.reserve(data.len());
+    }
+    for (i, entry) in data.iter().enumerate() {
+        let current = match entry {
+            Repeat(n) => CpuClusterRecord::Copies(*n),
+            ClusterHeader(c) => CpuClusterRecord::Header(*c),
+            Light(e) | Decal(e) => match indices.get(e) {
+                Some(&index) => CpuClusterRecord::Index(index),
+                None => {
+                    previous.clear();
+                    return false;
+                }
+            },
+            ReflectionProbe(_) | IrradianceVolume(_) => {
+                previous.clear();
+                return false;
+            }
+        };
+        if same && previous[i] == current {
+            continue;
+        }
+        if same {
+            same = false;
+            previous.truncate(i);
+        }
+        previous.push(current);
+    }
+    same
+}
+
+/// Last frame's compact CPU inputs, held by the preparation system. Only
+/// successive views with the same unchanged bindings can skip an upload.
+#[derive(Default)]
+pub struct CpuClusterHistory {
+    previous: EntityHashMap<Vec<CpuClusterRecord>>,
+    current: EntityHashMap<Vec<CpuClusterRecord>>,
+}
+
+impl CpuClusterHistory {
+    fn unchanged(
+        &mut self,
+        view: Entity,
+        bindings_unchanged: bool,
+        data: &[ExtractedClusterableObjectElement],
+        indices: &EntityHashMap<usize>,
+    ) -> bool {
+        if data.is_empty() || data.len() > 1024 {
+            return false;
+        }
+        let mut key = self.previous.remove(&view).unwrap_or_default();
+        let matched = same_cpu_cluster_grid(&mut key, data, indices);
+        if !key.is_empty() {
+            self.current.insert(view, key);
+        }
+        matched && bindings_unchanged
+    }
+
+    fn finish_frame(&mut self) {
+        // Drop a key immediately if its view disappears, goes through a
+        // different clustering mode, or no longer has compact inputs.
+        self.previous.clear();
+        core::mem::swap(&mut self.previous, &mut self.current);
+    }
+}
+
 /// Creates and populates the GPU buffers that store clusters when CPU
 /// clustering is being used.
 pub fn prepare_clusters_for_cpu_clustering(
     mut commands: Commands,
+    mut history: Local<CpuClusterHistory>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mesh_pipeline: Res<MeshPipeline>,
@@ -503,6 +614,9 @@ pub fn prepare_clusters_for_cpu_clustering(
     ) in &mut views
     {
         // NVForever (#5873): Reuse existing ViewClusterBindings in place to avoid per-frame reallocation.
+        let bindings_unchanged = existing_bindings
+            .as_ref()
+            .is_some_and(|bindings| !bindings.is_changed());
         let mut new_bindings = None;
         let view_clusters_bindings = match existing_bindings {
             Some(bindings) => bindings.into_inner(),
@@ -510,10 +624,21 @@ pub fn prepare_clusters_for_cpu_clustering(
                 mesh_pipeline.clustered_forward_buffer_binding_type,
             )),
         };
+        if supports_storage_buffers && history.unchanged(
+            entity,
+            bindings_unchanged,
+            &extracted_clusters.data,
+            &global_clusterable_object_meta.entity_to_index,
+        ) {
+            continue;
+        }
         view_clusters_bindings.clear();
 
         for record in &extracted_clusters.data {
             match record {
+                ExtractedClusterableObjectElement::Repeat(copies) => {
+                    view_clusters_bindings.repeat_cluster(*copies);
+                }
                 ExtractedClusterableObjectElement::ClusterHeader(counts) => {
                     let offset = view_clusters_bindings.n_indices();
                     view_clusters_bindings.push_offset_and_counts(offset, counts);
@@ -595,6 +720,7 @@ pub fn prepare_clusters_for_cpu_clustering(
             commands.entity(entity).insert(view_clusters_bindings);
         }
     }
+    history.finish_frame();
 }
 
 impl ViewClusterBindings {
@@ -631,6 +757,43 @@ impl ViewClusterBindings {
                 cluster_offsets_and_counts.clear();
             }
         }
+    }
+
+    /// Append copies of the preceding cluster. The offsets advance by the number
+    /// of indices actually emitted, including any placeholders for probes.
+    fn repeat_cluster(&mut self, copies: usize) {
+        let ViewClusterBuffers::Storage {
+            clusterable_object_index_lists: indices,
+            cluster_offsets_and_counts: offsets,
+        } = &mut self.buffers else {
+            unreachable!("Uniform clusters are never grouped");
+        };
+        let offsets = offsets.values_mut();
+        let mut header = *offsets.last().expect("a repeated cluster has a header");
+        let start = header[0].x as usize;
+        let count = self.n_indices - start;
+        if count == 0 {
+            offsets.extend(iter::repeat_n(header, copies));
+        } else {
+            let indices = indices.values_mut();
+            if count == 1 {
+                indices.extend(iter::repeat_n(indices[start], copies));
+            } else {
+                indices.reserve(count * copies);
+                let end = indices.len() + count * copies;
+                // Double from the populated prefix of this run on each copy.
+                while indices.len() < end {
+                    let n = (indices.len() - start).min(end - indices.len());
+                    indices.extend_from_within(start..start + n);
+                }
+            }
+            self.n_indices = indices.len();
+            offsets.extend((0..copies).map(|_| {
+                header[0].x = header[0].x.wrapping_add(count as u32);
+                header
+            }));
+        }
+        self.n_offsets += copies;
     }
 
     fn push_offset_and_counts(&mut self, offset: usize, counts: &ClusterableObjectCounts) {
@@ -931,6 +1094,71 @@ impl Default for GpuClusterOffsetsAndCountsUniform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_clusters_advance_offsets_and_preserve_missing_probes() {
+        let mut bindings = ViewClusterBindings::new(BufferBindingType::Storage { read_only: true });
+        let point = ClusterableObjectCounts { point_lights: 1, ..Default::default() };
+        bindings.push_offset_and_counts(0, &point);
+        bindings.push_index(9);
+        bindings.repeat_cluster(2);
+        bindings.push_offset_and_counts(3, &ClusterableObjectCounts::default());
+        bindings.repeat_cluster(3);
+        let pair = ClusterableObjectCounts { reflection_probes: 2, ..Default::default() };
+        bindings.push_offset_and_counts(3, &pair);
+        bindings.push_dummy_index();
+        bindings.push_index(5);
+        bindings.repeat_cluster(3);
+        assert_eq!((bindings.n_offsets, bindings.n_indices()), (11, 11));
+        let ViewClusterBuffers::Storage { clusterable_object_index_lists, cluster_offsets_and_counts } = &bindings.buffers else {
+            unreachable!();
+        };
+        assert_eq!(clusterable_object_index_lists.values(), &[9, 9, 9, !0, 5, !0, 5, !0, 5, !0, 5]);
+        let headers = cluster_offsets_and_counts.values();
+        let offsets: Vec<_> = headers.iter().map(|entry| entry[0].x).collect();
+        assert_eq!(offsets, [0, 1, 2, 3, 3, 3, 3, 3, 5, 7, 9]);
+        assert_eq!(headers[2][0].y, 1);
+        assert_eq!(headers[6][0].y, 0);
+        assert_eq!(headers[10][1].x, 2);
+    }
+
+    #[test]
+    fn compact_grid_tracks_all_live_indices_and_counts() {
+        use ExtractedClusterableObjectElement::{ClusterHeader, Light, ReflectionProbe, Repeat};
+        let mut history = CpuClusterHistory::default();
+        let light = Entity::PLACEHOLDER;
+        let object = MainEntity::from(light);
+        let mut indices = EntityHashMap::default();
+        indices.insert(light, 41);
+        let point = ClusterableObjectCounts { point_lights: 1, ..Default::default() };
+        let rows = [ClusterHeader(point), Light(light), Repeat(6)];
+        let step = |cache: &mut CpuClusterHistory, valid, rows: &[_], indices: &_| {
+            let previous = cache.unchanged(light, valid, rows, indices);
+            cache.finish_frame();
+            previous
+        };
+        assert!(!step(&mut history, true, &rows, &indices));
+        assert!(step(&mut history, true, &rows, &indices));
+        indices.insert(light, 42);
+        assert!(!step(&mut history, true, &rows, &indices));
+        assert!(step(&mut history, true, &rows, &indices));
+        assert!(!step(&mut history, false, &rows, &indices));
+        assert!(step(&mut history, true, &rows, &indices));
+        let shifted = [ClusterHeader(point), Light(light), Repeat(7)];
+        assert!(!step(&mut history, true, &shifted, &indices));
+        let empty = [ClusterHeader(ClusterableObjectCounts::default()), Repeat(7)];
+        assert!(!step(&mut history, true, &empty, &indices));
+        assert!(step(&mut history, true, &empty, &indices));
+        history.finish_frame();
+        assert!(!step(&mut history, true, &empty, &indices));
+        let probe = [ReflectionProbe(object)];
+        assert!(!step(&mut history, true, &probe, &indices));
+        assert!(!step(&mut history, true, &probe, &indices));
+        assert!(!step(&mut history, true, &rows, &indices));
+        indices.clear();
+        assert!(!step(&mut history, true, &rows, &indices));
+        assert!(!step(&mut history, true, &rows, &indices));
+    }
 
     #[test]
     fn storage_cluster_capacity_is_nonzero_power_of_two() {

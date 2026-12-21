@@ -569,6 +569,23 @@ pub struct FormStore {
 }
 
 impl FormStore {
+    /// Independent copy of the static tables. Take this before applying game
+    /// setting overrides. Runtime patches and injected entries are never copied.
+    pub fn clone_authored(&self) -> Self {
+        Self {
+            bases: self.bases.clone(),
+            sigs: self.sigs.clone(),
+            edids: self.edids.clone(),
+            globals: self.globals.clone(),
+            settings: self.settings.clone(),
+            setting_names: self.setting_names.clone(),
+            zones: self.zones.clone(),
+            issues: self.issues.clone(),
+            has_runtime_overlay: AtomicBool::new(false),
+            runtime_overlay: RwLock::default(),
+        }
+    }
+
     pub fn build(lo: &LoadOrder, schema: &Schema) -> FormStore {
         let mut store = FormStore::default();
         let mut wanted: Vec<(FormId, usize, &Record)> = Vec::new();

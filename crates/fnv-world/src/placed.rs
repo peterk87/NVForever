@@ -101,19 +101,110 @@ impl Placement {
     }
 }
 
+/// Recognize the exact schema, including every member name and order.
+/// A different type, renamed member, optional field or extension stays
+/// with the full decoder. Additional subrecords always use that decoder.
+fn plain_layout(schema: &Schema) -> bool {
+    use fnv_esm::schema::{Prim, TypeDef};
+    let ty = |sig| schema.lookup(b"REFR", sig).map(|d| schema.resolve(&d.ty));
+    if !matches!(ty(b"NAME"), Some(TypeDef::Prim(Prim::FormId)))
+        || !matches!(ty(b"XSCL"), Some(TypeDef::Prim(Prim::F32)))
+    {
+        return false;
+    }
+    let Some(TypeDef::Struct(pose)) = ty(b"DATA") else { return false };
+    pose.len() == 2 && pose.iter().zip(["position", "rotation_radians"]).all(|(part, name)| {
+        let TypeDef::Struct(xyz) = schema.resolve(&part.ty) else { return false };
+        !part.optional && part.name == name && xyz.len() == 3
+            && xyz.iter().zip(["x", "y", "z"]).all(|(axis, name)| {
+                !axis.optional && axis.name == name && matches!(schema.resolve(&axis.ty), TypeDef::Prim(Prim::F32))
+            })
+    })
+}
+
+/// Resolve the schema once for a batch of REFRs. Unrecognized layouts,
+/// duplicate common fields and nonfinite poses retain the full decoder.
+pub struct PlacementDecoder<'a> {
+    schema: &'a Schema,
+    typed: bool,
+}
+
+/// The common subrecords, plus all other fields in their original order.
+pub struct PlacementData<'a> {
+    pub base: u32,
+    pub position: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: Option<f32>,
+    pub other: Fields<'a>,
+}
+
+impl<'a> PlacementDecoder<'a> {
+    pub fn new(schema: &'a Schema) -> Self {
+        Self { schema, typed: plain_layout(schema) }
+    }
+
+    pub fn read(&self, lo: &LoadOrder, pi: usize, r: &fnv_esm::Record) -> Option<PlacementData<'a>> {
+        if !self.typed || &r.header.sig != b"REFR" {
+            return None;
+        }
+        let data = r.payload().ok()?;
+        let (mut base, mut pose, mut scale) = (None, None, None);
+        let mut extra = false;
+        let mut valid = true;
+        // Always check the complete subrecord envelope, including the tail.
+        fnv_esm::raw::visit_subrecords(&data, |sig, bytes| match sig {
+            b"NAME" if bytes.len() == 4 && base.is_none() => {
+                base = Some(u32::from_le_bytes(bytes.try_into().unwrap()));
+            }
+            b"DATA" if bytes.len() == 24 && pose.is_none() => {
+                let words = bytes.as_chunks::<4>().0;
+                let values: [f32; 6] = std::array::from_fn(|i| f32::from_le_bytes(words[i]));
+                valid &= values.iter().all(|x| x.is_finite());
+                pose = Some(values);
+            }
+            b"XSCL" if bytes.len() == 4 && scale.is_none() => {
+                let s = f32::from_le_bytes(bytes.try_into().unwrap());
+                valid &= s.is_finite();
+                scale = Some(s);
+            }
+            b"NAME" | b"DATA" | b"XSCL" => valid = false,
+            _ => extra = true,
+        }).ok()?;
+        if !valid {
+            return None;
+        }
+        let base = global(lo, pi, base?)?;
+        let [x, y, z, rx, ry, rz] = pose?;
+        // Most placements have no other fields. For the rest, keep all
+        // metadata and reuse the same payload even on compressed records.
+        let mut subs = Vec::new();
+        if extra {
+            subs = fnv_esm::raw::parse_subrecords(&data).ok()?;
+            subs.retain(|s| !matches!(&s.sig, b"NAME" | b"DATA" | b"XSCL"));
+        }
+        let other = Fields::from_subrecords(r, pi, self.schema, subs);
+        Some(PlacementData { base, position: [x, y, z], rotation: [rx, ry, rz], scale, other })
+    }
+}
+
 /// The winning definition of a placed reference.
 pub fn placement(lo: &LoadOrder, schema: &Schema, fid: u32) -> Option<Placement> {
     let (pi, r) = winner(lo, fid)?;
-    let f = Fields::new(r, pi, schema).ok()?;
-    let base = f.formid(b"NAME", lo);
-    let (position, rotation) = match f.get(b"DATA") {
-        Some(d) => (
-            d.get("position").and_then(vec3).unwrap_or_default(),
-            d.get("rotation_radians").and_then(vec3).unwrap_or_default(),
-        ),
-        None => ([0.0; 3], [0.0; 3]),
+    let (f, base, position, rotation, scale) = if let Some(p) = PlacementDecoder::new(schema).read(lo, pi, r) {
+        (p.other, Some(p.base), p.position, p.rotation, p.scale.unwrap_or(1.0))
+    } else {
+        let f = Fields::new(r, pi, schema).ok()?;
+        let base = f.formid(b"NAME", lo);
+        let (position, rotation) = match f.get(b"DATA") {
+            Some(d) => (
+                d.get("position").and_then(vec3).unwrap_or_default(),
+                d.get("rotation_radians").and_then(vec3).unwrap_or_default(),
+            ),
+            None => ([0.0; 3], [0.0; 3]),
+        };
+        let scale = f.get(b"XSCL").and_then(|v| v.as_f64()).map_or(1.0, |v| v as f32);
+        (f, base, position, rotation, scale)
     };
-    let scale = f.get(b"XSCL").and_then(|v| v.as_f64()).map_or(1.0, |v| v as f32);
     let enable_parent = f.get(b"XESP").and_then(|v| {
         let parent = global(lo, pi, crate::fields::formid_of(v.get("reference")?)?)?;
         let opposite = v.get("flags").and_then(|f| num(f, "value")).is_some_and(|b| b as u32 & 1 != 0);

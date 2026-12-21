@@ -177,7 +177,13 @@ impl Recompiled {
 /// Compile from source the units the mode picks, changing nothing yet, so the rest of the
 /// build can run meanwhile ([`apply`] puts the results in). The build's other steps read
 /// only what this leaves alone (see [`crate::data::Compiled::new`]).
-pub(crate) fn compile_picked(lo: &LoadOrder<'_>, schema: &Schema, table: &FunctionTable, units: &[Compiled]) -> Recompiled {
+pub(crate) fn compile_picked(
+    lo: &LoadOrder<'_>,
+    schema: &Schema,
+    table: &FunctionTable,
+    units: &[Compiled],
+    plain_land: &std::collections::HashMap<u32, &fnv_esm::Record>,
+) -> Recompiled {
     let m = mode();
     if m == Mode::Never {
         return Recompiled(Vec::new());
@@ -229,7 +235,7 @@ pub(crate) fn compile_picked(lo: &LoadOrder<'_>, schema: &Schema, table: &Functi
             .collect();
         scripts.extend(versions);
     }
-    let ix = LoadOrderIndex::build(lo, &scripts);
+    let ix = LoadOrderIndex::build_with_plain_land(lo, &scripts, plain_land);
     tracing::info!("script build: source compile: load order indexed: {:.0} ms", clock.elapsed().as_secs_f64() * 1e3);
     let results = picked
         .par_iter()

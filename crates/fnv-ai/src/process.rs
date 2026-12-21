@@ -359,25 +359,36 @@ impl Ai {
     /// The low-process updates due after `dt` more seconds ([`Ai::update_moved`] calls
     /// this after the high-process update).
     pub(crate) fn update_low(&mut self, game: &mut Game, nav: &NavGraph, dt: f32) {
-        let (high, low) = self.process_counts();
-        self.process_stats.most_high = self.process_stats.most_high.max(high);
-        self.process_stats.most_low = self.process_stats.most_low.max(low);
-        self.process_stats.most_far = self.process_stats.most_far.max(self.far_count());
+        // Both sets and the low-process clocks are ordered by FormID, like
+        // the agents. Count only live entries and leave an absent actor's
+        // clock alone. Still finish deciding who is due before any callbacks.
+        let mut clocks = self.low.iter_mut().peekable();
+        let mut distant = self.far.iter().copied().peekable();
+        let (mut low, mut far) = (0, 0);
         let mut due = Vec::new();
-        for (actor, owed) in self.low.iter_mut().filter_map(|(a, o)| Some((a, o.as_mut()?))) {
-            let Some(agent) = self.agents.get(actor) else { continue };
+        for (&actor, agent) in &self.agents {
+            while distant.next_if(|&id| id < actor).is_some() {}
+            let is_far = distant.next_if_eq(&actor).is_some();
+            far += usize::from(is_far);
+            while clocks.next_if(|(id, _)| **id < actor).is_some() {}
+            let Some((_, clock)) = clocks.next_if(|(id, _)| **id == actor) else { continue };
+            low += 1;
+            let Some(owed) = clock else { continue };
             *owed += dt;
-            let every = if self.coming.contains(actor) {
+            let every = if self.coming.contains(&actor) {
                 0.0
-            } else if self.far.contains(actor) && !agent.first_low {
+            } else if is_far && !agent.first_low {
                 FAR_PROCESS_SECONDS
             } else {
                 LOW_PROCESS_SECONDS
             };
             if *owed >= every {
-                due.push((*actor, std::mem::take(owed)));
+                due.push((actor, std::mem::take(owed)));
             }
         }
+        self.process_stats.most_high = self.process_stats.most_high.max(self.agents.len() - low);
+        self.process_stats.most_low = self.process_stats.most_low.max(low);
+        self.process_stats.most_far = self.process_stats.most_far.max(far);
         for (actor, owed) in due {
             if let Some(agent) = self.agents.get_mut(&actor) {
                 agent.first_low = false;

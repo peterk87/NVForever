@@ -25,7 +25,7 @@ pub enum LevelNews {
 
 /// `NVF_TEMPLATE_CACHE` (local perf round 7, on unless `=0`): [`Game::runtime_template_source`]
 /// answers from a per-thread cache keyed by session list edits and runtime actor edits.
-fn template_cache_on() -> bool {
+pub(crate) fn template_cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("NVF_TEMPLATE_CACHE").map_or(true, |v| v.trim() != "0"))
 }
@@ -39,8 +39,6 @@ pub(crate) fn next_actor_lists_gen() -> u64 {
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct TemplateKey {
-    gen: u64,
-    overlay_gen: u64,
     base: FormId,
     seed: FormId,
     level: u16,
@@ -53,8 +51,55 @@ struct TemplateKey {
 /// Entries a thread keeps before it starts again [our choice: a few MB at most].
 const TEMPLATE_CACHE_MAX: usize = 1 << 16;
 
+type Generation = (u64, u64);
+type Answers = std::collections::HashMap<TemplateKey, Option<FormId>>;
+
+/// Keep recent games separate so growth never copies answers from a
+/// previous game. Multiple active games can share a thread. A miss must
+/// still release the borrow before computing the answer.
+#[derive(Default)]
+struct TemplateCache {
+    tables: Vec<(Generation, Answers)>,
+}
+
+impl TemplateCache {
+    // Keep the most recently populated generation first. Swapping between
+    // games on hits only searches this short list and moves no tables.
+    fn get(&self, generation: Generation, key: &TemplateKey) -> Option<Option<FormId>> {
+        self.tables.iter().find(|(g, _)| *g == generation)?.1.get(key).copied()
+    }
+
+    fn insert(&mut self, generation: Generation, key: TemplateKey, answer: Option<FormId>) {
+        const KEEP: usize = 4;
+        if let Some(i) = self.tables.iter().position(|(g, _)| *g == generation) {
+            self.tables[..=i].rotate_right(1);
+        } else {
+            let entries = if self.tables.len() == KEEP {
+                let (_, mut oldest) = self.tables.pop().unwrap();
+                if oldest.capacity() > TEMPLATE_CACHE_MAX / KEEP {
+                    Answers::new()
+                } else {
+                    oldest.clear();
+                    oldest
+                }
+            } else {
+                Answers::new()
+            };
+            self.tables.insert(0, (generation, entries));
+        }
+        // The previous per-thread limit applies across the tables together.
+        if self.tables.iter().map(|(_, m)| m.len()).sum::<usize>() >= TEMPLATE_CACHE_MAX {
+            self.tables.truncate(1);
+            if self.tables[0].1.len() >= TEMPLATE_CACHE_MAX {
+                self.tables[0].1.clear();
+            }
+        }
+        self.tables[0].1.insert(key, answer);
+    }
+}
+
 thread_local! {
-    static TEMPLATE_CACHE: std::cell::RefCell<std::collections::HashMap<TemplateKey, Option<FormId>>> = Default::default();
+    static TEMPLATE_CACHE: std::cell::RefCell<TemplateCache> = Default::default();
 }
 
 /// News kept untaken at most.
@@ -128,27 +173,20 @@ impl<'a> Game<'a> {
         // Keep their revision separate from script list edits. Per-thread caching (the hostility
         // rounds read it on the compute pool) lets a fight's thousands of reads per frame
         // walk the leveled picks (a seeded ChaCha8 and the lists) once per actor.
+        let generation = (self.actor_lists_gen, data.runtime_actor_rev());
         let key = TemplateKey {
-            gen: self.actor_lists_gen,
-            overlay_gen: data.runtime_actor_rev(),
             base,
             seed,
             level: at.level,
             all_levels: at.all_levels,
             group: from_template as usize,
         };
-        let hit = TEMPLATE_CACHE.with(|c| c.borrow().get(&key).copied());
+        let hit = TEMPLATE_CACHE.with(|c| c.borrow().get(generation, &key));
         let id = match hit {
             Some(id) => id,
             None => {
                 let id = data.template_source_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id)).map(|(id, _)| id);
-                TEMPLATE_CACHE.with(|c| {
-                    let mut c = c.borrow_mut();
-                    if c.len() >= TEMPLATE_CACHE_MAX {
-                        c.clear();
-                    }
-                    c.insert(key, id);
-                });
+                TEMPLATE_CACHE.with(|c| c.borrow_mut().insert(generation, key, id));
                 id
             }
         };
@@ -316,5 +354,47 @@ impl<'a> Game<'a> {
     /// The zone levels set and leveled actors fixed since the last call.
     pub fn take_level_news(&mut self) -> Vec<LevelNews> {
         std::mem::take(&mut self.level_news)
+    }
+}
+
+#[cfg(test)]
+mod template_cache_tests {
+    use super::*;
+
+    fn key(seed: u32) -> TemplateKey {
+        TemplateKey { base: FormId(42), seed: FormId(seed), level: 9, all_levels: false, group: 1 }
+    }
+
+    #[test]
+    fn template_answers_stay_with_their_game_and_runtime_overlay() {
+        let mut c = TemplateCache::default();
+        let key = key(14);
+        for gen in 1..=4 {
+            c.insert((gen, 7), key, Some(FormId(gen as u32)));
+        }
+        for gen in 1..=4 {
+            assert_eq!(c.get((gen, 7), &key), Some(Some(FormId(gen as u32))));
+            assert_eq!(c.get((gen, 8), &key), None);
+            assert_eq!(c.get((gen, 7), &TemplateKey { all_levels: true, ..key }), None);
+            assert_eq!(c.get((gen, 7), &TemplateKey { group: 2, ..key }), None);
+        }
+        c.insert((4, 8), key, None);
+        assert_eq!(c.get((1, 7), &key), None);
+        assert_eq!(c.get((4, 7), &key), Some(Some(FormId(4))));
+        assert_eq!(c.get((4, 8), &key), Some(None));
+    }
+
+    #[test]
+    fn template_tables_share_one_entry_limit() {
+        let mut c = TemplateCache::default();
+        for i in 0..(TEMPLATE_CACHE_MAX * 3 / 2) {
+            c.insert(((i % 4) as u64, 1), key(i as u32), None);
+            assert!(c.tables.iter().map(|(_, m)| m.len()).sum::<usize>() <= TEMPLATE_CACHE_MAX);
+        }
+        for i in 0..=TEMPLATE_CACHE_MAX {
+            c.insert((10, 2), key(i as u32), Some(FormId(123)));
+        }
+        assert_eq!(c.get((10, 2), &key(TEMPLATE_CACHE_MAX as u32)), Some(Some(FormId(123))));
+        assert!(c.tables.iter().map(|(_, m)| m.len()).sum::<usize>() <= TEMPLATE_CACHE_MAX);
     }
 }

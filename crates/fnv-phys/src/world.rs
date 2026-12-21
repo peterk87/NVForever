@@ -357,6 +357,7 @@ impl PreparedRef {
 
 /// The terrain collider of an exterior cell, built but not in a world yet (see
 /// [`PreparedRef`]; added by [`PhysWorld::insert_terrain`]).
+#[derive(Clone)]
 pub struct PreparedTerrain {
     pub grid: (i32, i32),
     collider: ColliderBuilder,

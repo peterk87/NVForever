@@ -99,6 +99,41 @@ mod tests {
     }
 
     #[test]
+    fn binned_collision_trees_keep_their_leaves_and_change_flags() {
+        use rapier3d::parry::{
+            bounding_volume::Aabb,
+            partitioning::{Bvh, BvhBuildStrategy, BvhWorkspace},
+        };
+
+        for n in [3, 4, 17, 128, 129, 2048] {
+            for spread in [0.0, 1.0, 1024.0] {
+                let aabbs: Vec<_> = (0..n)
+                    .map(|i| {
+                        let p = Vector::new((i % 7) as f32, (i / 7) as f32, ((i * 83) % 19) as f32) * spread;
+                        Aabb::new(p, p + Vector::splat(2.0))
+                    })
+                    .collect();
+                for stride in [1, 3] {
+                    let ids = aabbs.iter().enumerate().map(|(i, aabb)| (stride * i, *aabb));
+                    let mut tree = Bvh::from_iter(BvhBuildStrategy::Binned, ids);
+                    tree.assert_well_formed();
+                    tree.assert_is_depth_first();
+                    assert_eq!(tree.changed_leaf_count(0), n as u32);
+                    for (i, expected) in aabbs.iter().enumerate() {
+                        let key = (i * stride) as u32;
+                        let leaf = tree.leaf_node(key).unwrap();
+                        assert_eq!(leaf.leaf_data(), Some(key));
+                        assert_eq!(leaf.aabb(), *expected);
+                    }
+                    tree.refit(&mut BvhWorkspace::default());
+                    tree.assert_well_formed();
+                    assert_eq!(tree.changed_leaf_count(0), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_fixed_xy_layout_rebuilds_all_terrain_normals_and_the_same_bvh() {
         use rapier3d::parry::shape::{TriMesh, TriMeshHeightLayout};
         let make = |h: &[f32]| {
@@ -120,6 +155,32 @@ mod tests {
             assert!(a.vertices_pseudo_normal.iter().map(bits).eq(b.vertices_pseudo_normal.iter().map(bits)));
             assert!(a.edges_pseudo_normal.iter().flatten().map(bits).eq(b.edges_pseudo_normal.iter().flatten().map(bits)));
             assert!(format!("{:?}", got.bvh()) == format!("{:?}", expected.bvh()));
+        }
+    }
+
+    #[test]
+    fn height_pairs_keep_vertical_splits_and_nonstandard_triangle_orders() {
+        use rapier3d::parry::shape::{TriMesh, TriMeshHeightLayout};
+        let triangles = grid_triangles(9);
+        let mut reordered = triangles.clone();
+        reordered.swap(121, 127);
+        for faces in [triangles.clone(), reordered, triangles[..127].to_vec(), triangles[..60].to_vec()] {
+            for scale in [0.0, 0.1, 1.0, 500.0] {
+                let vertices = (0..81).map(|i| {
+                    let h = ((i * 23 + i * i) % 17) as f32 - 8.0;
+                    Vector::new((i % 9) as f32, (i / 9) as f32, scale * h)
+                }).collect::<Vec<_>>();
+                let layout = TriMeshHeightLayout::new(&vertices, &faces).unwrap();
+                let result = layout.build(&vertices).unwrap();
+                let reference = TriMesh::with_flags(vertices, faces.clone(), TriMeshFlags::FIX_INTERNAL_EDGES).unwrap();
+                assert_eq!(result.indices(), reference.indices());
+                assert!(format!("{:?}", result.bvh()) == format!("{:?}", reference.bvh()));
+                let bits = |v: &Vector| v.to_array().map(f32::to_bits);
+                let a = result.pseudo_normals().unwrap();
+                let b = reference.pseudo_normals().unwrap();
+                assert!(a.vertices_pseudo_normal.iter().map(bits).eq(b.vertices_pseudo_normal.iter().map(bits)));
+                assert!(a.edges_pseudo_normal.iter().flatten().map(bits).eq(b.edges_pseudo_normal.iter().flatten().map(bits)));
+            }
         }
     }
 

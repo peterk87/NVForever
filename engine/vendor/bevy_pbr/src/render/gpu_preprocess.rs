@@ -1495,6 +1495,7 @@ pub fn early_prepass_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.early_phase,
+        NvfIndirectPass::Prepass,
         "early_prepass_indirect_parameters_building",
     );
 }
@@ -1527,6 +1528,7 @@ pub fn late_prepass_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.late_phase,
+        NvfIndirectPass::Prepass,
         "late_prepass_indirect_parameters_building",
     );
 }
@@ -1556,8 +1558,45 @@ pub fn main_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.main_phase,
+        NvfIndirectPass::Main,
         "main_indirect_parameters_building",
     );
+}
+
+// NVForever: 3D opaque and alpha-mask draws and their depth/deferred passes
+// use separate phase buffers (DrawMesh looks them up by TypeId). Build each
+// only for its consumers. Preserve every build for other and custom phases.
+#[derive(Clone, Copy)]
+pub(crate) enum NvfIndirectPass {
+    Prepass,
+    Main,
+    Shadow,
+}
+
+fn nvf_draw_phases() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PLAY_TEST_DRAW_PHASES").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn nvf_needs_indirect(pass: NvfIndirectPass, phase: core::any::TypeId) -> bool {
+    use bevy_core_pipeline::{
+        core_3d::{AlphaMask3d, Opaque3d},
+        deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
+        prepass::{AlphaMask3dPrepass, Opaque3dPrepass},
+    };
+    use core::any::TypeId;
+    match pass {
+        NvfIndirectPass::Prepass => {
+            phase != TypeId::of::<Opaque3d>() && phase != TypeId::of::<AlphaMask3d>()
+        }
+        NvfIndirectPass::Main => {
+            phase != TypeId::of::<Opaque3dPrepass>()
+                && phase != TypeId::of::<AlphaMask3dPrepass>()
+                && phase != TypeId::of::<Opaque3dDeferred>()
+                && phase != TypeId::of::<AlphaMask3dDeferred>()
+        }
+        NvfIndirectPass::Shadow => true,
+    }
 }
 
 /// Shared logic common to all render graph systems that build indirect
@@ -1570,6 +1609,7 @@ pub(crate) fn run_build_indirect_parameters(
     indirect_parameters_buffers: Option<&IndirectParametersBuffers>,
     build_indirect_parameters_uniform_indices: &BuildIndirectParametersMetadata,
     preprocess_phase_pipelines: &PreprocessPhasePipelines,
+    nvf_pass: NvfIndirectPass,
     label: &'static str,
 ) {
     let Some(build_indirect_params_bind_groups) = build_indirect_params_bind_groups else {
@@ -1626,6 +1666,7 @@ pub(crate) fn run_build_indirect_parameters(
         return;
     };
 
+    let filter = !matches!(nvf_pass, NvfIndirectPass::Shadow) && nvf_draw_phases();
     // Loop over each phase. As each has as separate set of buffers, we need to
     // build indirect parameters individually for each phase.
     for (phase_type_id, phase_build_indirect_params_bind_groups) in
@@ -1641,6 +1682,9 @@ pub(crate) fn run_build_indirect_parameters(
         else {
             continue;
         };
+        if filter && !nvf_needs_indirect(nvf_pass, *phase_type_id) {
+            continue;
+        }
 
         // Build indexed indirect parameters.
         if let (

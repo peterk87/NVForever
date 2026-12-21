@@ -145,3 +145,25 @@ fn warmed_hot_cache_tracks_parent_slot_moves_across_remove_and_reinsert() {
     assert!(world.is_enabled(leaf).unwrap());
     assert!(world.present(leaf));
 }
+
+#[test]
+fn presence_distinguishes_untracked_and_deleted_even_with_an_enable_parent() {
+    let [parent, child, unknown] = [1, 2, 3].map(FormId);
+    let mut refs = RefTable::default();
+    refs.refs.insert(parent, placement(parent, 0, None));
+    refs.refs.insert(child, placement(child, crate::refs::FLAG_INITIALLY_DISABLED, Some((parent, false))));
+    let mut forms = FormStore::default();
+    forms.sigs.insert(FormId(0x100), *b"MISC");
+    let mut w = World::new(&forms, &refs, SimConfig::default());
+    assert_eq!(w.present_if_known(unknown), None);
+    assert!(w.present_or(unknown, true));
+    assert!(!w.present_or(unknown, false));
+    assert_eq!(w.present_if_known(child), Some(true));
+    w.set_enabled(parent, false).unwrap();
+    assert_eq!(w.present_if_known(child), Some(false));
+    w.set_enabled(parent, true).unwrap();
+    w.set_deleted(child, true).unwrap();
+    assert!(w.is_enabled(child).unwrap());
+    assert_eq!(w.present_if_known(child), Some(false));
+    assert!(!w.present_or(child, true));
+}

@@ -17,7 +17,10 @@ pub struct SimState {
 impl SimState {
     /// Build the simulation's tables from the plugins (they live for the whole run).
     pub fn new(lo: &LoadOrder, schema: &Schema, index: &WorldIndex) -> SimState {
-        let mut forms = FormStore::build(lo, schema);
+        Self::from_authored(lo, schema, index, FormStore::build(lo, schema))
+    }
+
+    pub(crate) fn from_authored(lo: &LoadOrder, schema: &Schema, index: &WorldIndex, mut forms: FormStore) -> SimState {
         let (files, applied) = fnv_game::stewie_inis::apply_modular_game_settings_to_forms(&mut forms);
         if files > 0 {
             info!("stewie: applied {applied} GMST override(s) from {files} modular GameSettings INI file(s)");
@@ -189,8 +192,7 @@ impl SimState {
 
     /// Whether a placed reference is in the world now (not taken or deleted, enabled).
     pub fn present(&self, form_id: u32) -> bool {
-        let id = FormId(form_id);
-        !self.world.peek(id).is_some_and(|s| s.deleted()) && self.world.is_enabled(id).unwrap_or(true)
+        self.world.present_or(FormId(form_id), true)
     }
 }
 

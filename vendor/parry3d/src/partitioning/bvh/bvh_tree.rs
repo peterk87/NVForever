@@ -1921,7 +1921,9 @@ impl Bvh {
         workspace.rebuild_leaves.reserve(capacity);
         result.leaf_node_indices.reserve_len(capacity);
 
+        let mut dense = true;
         for (leaf_id, leaf_aabb) in leaves {
+            dense &= leaf_id == workspace.rebuild_leaves.len();
             workspace
                 .rebuild_leaves
                 .push(BvhNode::leaf(leaf_aabb, leaf_id as u32));
@@ -1951,7 +1953,13 @@ impl Bvh {
                 result.leaf_node_indices[1] = BvhNodeIndex::right(0);
             }
             _ => {
-                result.nodes.reserve(capacity);
+                let already_ordered = dense && matches!(strategy, BvhBuildStrategy::Binned);
+                let node_capacity = if already_ordered {
+                    workspace.rebuild_leaves.len() - 1
+                } else {
+                    capacity
+                };
+                result.nodes.reserve(node_capacity);
                 result.parents.reserve(capacity);
                 result.parents.clear();
                 result.nodes.push(BvhNodeWide::zeros());
@@ -1962,7 +1970,21 @@ impl Bvh {
                         result.rebuild_range_ploc(0, &mut workspace.rebuild_leaves)
                     }
                     BvhBuildStrategy::Binned => {
-                        result.rebuild_range_binned(0, &mut workspace.rebuild_leaves)
+                        // The binned builder already emits parents, child links, leaf
+                        // locations and merged bounds in left-first depth-first order.
+                        // For numbered leaves (including triangle meshes) the only
+                        // outstanding job of refit is to resolve the pending changes.
+                        // Do this before merging so parents inherit the same flags.
+                        // Preserve the old path for arbitrary IDs and tiny trees.
+                        if already_ordered {
+                            for leaf in &mut workspace.rebuild_leaves {
+                                leaf.data.resolve_pending_change();
+                            }
+                        }
+                        result.rebuild_range_binned(0, &mut workspace.rebuild_leaves);
+                        if already_ordered {
+                            return result;
+                        }
                     }
                 }
 

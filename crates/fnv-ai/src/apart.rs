@@ -66,13 +66,22 @@ pub(crate) struct SeparateScratch {
     bodies: Vec<Body>,
     moves: Vec<[f32; 2]>,
     touched: Vec<bool>,
+    pushable: Vec<bool>,
     grid: Vec<usize>,
     next: Vec<(i32, i32, usize)>,
 }
 
 /// Apply one pair's overlap push, if `bodies[i]` and `bodies[j]` overlap.
 #[inline]
-fn separate_pair(bodies: &[Body], i: usize, j: usize, most: f32, moves: &mut [[f32; 2]], touched: &mut [bool]) {
+fn separate_pair(
+    bodies: &[Body],
+    i: usize,
+    j: usize,
+    most: f32,
+    moves: &mut [[f32; 2]],
+    touched: &mut [bool],
+    movable: &mut impl FnMut(usize, bool) -> bool,
+) {
     let a = &bodies[i];
     let b = &bodies[j];
     // The two widths together: twice [`RADIUS`] for two people.
@@ -91,9 +100,10 @@ fn separate_pair(bodies: &[Body], i: usize, j: usize, most: f32, moves: &mut [[f
     }
     let dist = dist_sq.sqrt();
     let overlap = diameter - dist;
+    let movement = (movable(i, touched[i]), movable(j, touched[j]));
     touched[i] = true;
     touched[j] = true;
-    let (share_a, share_b) = match (a.movable, b.movable) {
+    let (share_a, share_b) = match movement {
         (true, true) => (0.5, 0.5),
         (true, false) => (1.0, 0.0),
         (false, true) => (0.0, 1.0),
@@ -129,7 +139,7 @@ fn separate_brute_into(bodies: &[Body], dt: f32, moves: &mut Vec<[f32; 2]>, touc
     let most = SPEED * dt;
     for i in 0..bodies.len() {
         for j in i + 1..bodies.len() {
-            separate_pair(bodies, i, j, most, moves, touched);
+            separate_pair(bodies, i, j, most, moves, touched, &mut |k, _| bodies[k].movable);
         }
     }
     clamp_moves(moves, most);
@@ -144,6 +154,18 @@ fn separate_spatial_into(
     touched: &mut Vec<bool>,
     grid: &mut Vec<usize>,
     next: &mut Vec<(i32, i32, usize)>,
+) -> u64 {
+    separate_spatial_with(bodies, dt, moves, touched, grid, next, |k, _| bodies[k].movable)
+}
+
+fn separate_spatial_with(
+    bodies: &[Body],
+    dt: f32,
+    moves: &mut Vec<[f32; 2]>,
+    touched: &mut Vec<bool>,
+    grid: &mut Vec<usize>,
+    next: &mut Vec<(i32, i32, usize)>,
+    mut movable: impl FnMut(usize, bool) -> bool,
 ) -> u64 {
     moves.clear();
     moves.resize(bodies.len(), [0.0f32; 2]);
@@ -198,7 +220,7 @@ fn separate_spatial_into(
                     let (bx, by, prev) = next[j];
                     if bx == x && by == y && bodies[j].space == a.space {
                         pairs += 1;
-                        separate_pair(bodies, i, j, most, moves, touched);
+                        separate_pair(bodies, i, j, most, moves, touched, &mut movable);
                     }
                     link = prev;
                 }
@@ -256,31 +278,22 @@ pub mod probe {
     }
 }
 
-/// Suppress expensive game lookups only for bodies with no possible grid
-/// neighbour. In the nine-cell search, adjacent cells share at least one
-/// corner. Mark corners twice seen, allowing aliases across spaces and across
-/// the small repeating bit grid. Aliases only cause extra reads. Positions and
-/// the width of the widest body are from this invocation.
-fn resolve_movement(bodies: &mut [Body], can_move: impl Fn(u32) -> bool) {
-    let widest = bodies.iter().map(|b| b.radius).fold(0.0f32, f32::max);
-    let per_unit = 1.0 / CELL_SIZE.max(2.0 * widest);
-    let corners = |b: &Body| {
-        let x = (b.feet[0] * per_unit).floor() as i32;
-        let y = (b.feet[1] * per_unit).floor() as i32;
-        (3u64.rotate_left(x as u32), [y as usize & 255, y.wrapping_add(1) as usize & 255])
-    };
-    let mut occupied = [0u64; 256];
-    let mut shared = [0u64; 256];
-    for body in bodies.iter() {
-        let (bits, rows) = corners(body);
-        for row in rows {
-            shared[row] |= occupied[row] & bits;
-            occupied[row] |= bits;
+/// A body can affect a push only after all the geometric checks pass.
+/// Resolve the live game flags at that point. The solver marks both bodies
+/// touched even if neither moves, so each answer is read at most once and
+/// is never reused between frames.
+fn first_contact<'a>(
+    bodies: &'a [Body],
+    answers: &'a mut Vec<bool>,
+    mut can_move: impl FnMut(u32) -> bool + 'a,
+) -> impl FnMut(usize, bool) -> bool + 'a {
+    answers.resize(bodies.len(), false);
+    move |index, touched| {
+        if !touched {
+            let body = &bodies[index];
+            answers[index] = body.movable && can_move(body.id);
         }
-    }
-    for body in bodies.iter_mut().filter(|b| b.movable) {
-        let (bits, [a, b]) = corners(body);
-        body.movable = (shared[a] | shared[b]) & bits != 0 && can_move(body.id);
+        answers[index]
     }
 }
 
@@ -314,18 +327,22 @@ impl Ai {
                 });
             }
         }
-        if defer {
-            if scratch.bodies.len() > 8 {
-                resolve_movement(&mut scratch.bodies, can_move);
-            } else {
+        let pairs = if optimize && scratch.bodies.len() > 8 {
+            separate_spatial_with(
+                &scratch.bodies,
+                dt,
+                &mut scratch.moves,
+                &mut scratch.touched,
+                &mut scratch.grid,
+                &mut scratch.next,
+                first_contact(&scratch.bodies, &mut scratch.pushable, can_move),
+            )
+        } else {
+            if defer {
                 for b in &mut scratch.bodies {
                     b.movable = b.movable && can_move(b.id);
                 }
             }
-        }
-        let pairs = if optimize && scratch.bodies.len() > 8 {
-            separate_spatial_into(&scratch.bodies, dt, &mut scratch.moves, &mut scratch.touched, &mut scratch.grid, &mut scratch.next)
-        } else {
             separate_brute_into(&scratch.bodies, dt, &mut scratch.moves, &mut scratch.touched)
         };
         probe::separated_pairs(scratch.bodies.len(), pairs);
@@ -489,6 +506,37 @@ mod tests {
     }
 
     #[test]
+    fn only_contacts_request_push_flags_and_never_carry_them_over() {
+        let mut bodies: Vec<_> = (0..10).map(|id| body(id, (id as f32) * 30.0, 0.0, true)).collect();
+        bodies[5].movable = false;
+        // Same cell or a neighbouring cell, but not in contact.
+        bodies.push(body(10, 0.0, 45.0, true));
+        bodies.push(body(11, 0.0, 0.0, true));
+        bodies[11].feet[2] = 150.0;
+        let mut answers = Vec::new();
+        for fixed in [3, 1, 7] {
+            let mut read = [0; 12];
+            let mut live = |id: u32| {
+                read[id as usize] += 1;
+                id != fixed
+            };
+            let (mut moves, mut touched) = (Vec::new(), Vec::new());
+            let count = separate_spatial_with(
+                &bodies, DT, &mut moves, &mut touched, &mut Vec::new(), &mut Vec::new(),
+                first_contact(&bodies, &mut answers, &mut live),
+            );
+            assert_eq!(read, [1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 0, 0]);
+            let mut control = bodies.clone();
+            control[fixed as usize].movable = false;
+            let (mut expected, mut hit) = (Vec::new(), Vec::new());
+            let checks = separate_spatial_into(&control, DT, &mut expected, &mut hit, &mut Vec::new(), &mut Vec::new());
+            assert_eq!(count, checks);
+            assert_eq!(moves, expected);
+            assert_eq!(touched, hit);
+        }
+    }
+
+    #[test]
     fn sparse_movability_keeps_diagonals_wraparound_and_wide_pairs() {
         let mut bodies = Vec::new();
         for &(x, y) in &[(-1., -1.), (1., 1.), (4095., 16385.), (4097., 16383.), (123., 300.), (222., 300.)] {
@@ -499,11 +547,15 @@ mod tests {
         let eligible = |id: u32| id != 2;
         let mut expected = bodies.clone();
         for b in &mut expected { b.movable = eligible(b.id); }
-        resolve_movement(&mut bodies, eligible);
-        assert_eq!(bodies, expected);
-        let mut isolated = [body(1, 0.0, 0.0, true), body(2, -333.0, 444.0, true)];
-        resolve_movement(&mut isolated, |_| panic!("isolated body was resolved"));
-        assert!(isolated.iter().all(|b| !b.movable));
+        let (mut m, mut t) = (Vec::new(), Vec::new());
+        separate_spatial_with(
+            &bodies, DT, &mut m, &mut t, &mut Vec::new(), &mut Vec::new(),
+            first_contact(&bodies, &mut Vec::new(), eligible),
+        );
+        let mut all = Vec::new();
+        let mut touched = Vec::new();
+        separate_spatial_into(&expected, DT, &mut all, &mut touched, &mut Vec::new(), &mut Vec::new());
+        assert_eq!((m, t), (all, touched));
     }
 
     #[test]
@@ -513,7 +565,7 @@ mod tests {
         for round in 1..=500 {
             let count = 9 + next() % 300;
             let scale = [300, 7000, 120000, 200000][round % 4];
-            let mut bodies: Vec<_> = (0..count).map(|id| {
+            let bodies: Vec<_> = (0..count).map(|id| {
                 let x = (next() % scale) as f32 - (scale / 2) as f32;
                 let y = (next() % scale) as f32 - (scale / 2) as f32;
                 let mut b = body(id, x, y, next() % 4 != 0);
@@ -524,13 +576,16 @@ mod tests {
             let allow = |id: u32| !id.is_multiple_of(3);
             let mut expected = bodies.clone();
             for b in &mut expected { b.movable &= allow(b.id); }
-            resolve_movement(&mut bodies, allow);
-            let step = |list: &[Body]| {
-                let (mut m, mut t) = (Vec::new(), Vec::new());
-                let n = separate_spatial_into(list, DT, &mut m, &mut t, &mut Vec::new(), &mut Vec::new());
-                (m.iter().map(|x| x.map(f32::to_bits)).collect::<Vec<_>>(), t, n)
-            };
-            assert_eq!(step(&bodies), step(&expected));
+            let (mut m, mut t) = (Vec::new(), Vec::new());
+            let n = separate_spatial_with(
+                &bodies, DT, &mut m, &mut t, &mut Vec::new(), &mut Vec::new(),
+                first_contact(&bodies, &mut Vec::new(), allow),
+            );
+            let (mut all, mut touched) = (Vec::new(), Vec::new());
+            let count = separate_spatial_into(&expected, DT, &mut all, &mut touched, &mut Vec::new(), &mut Vec::new());
+            assert_eq!((t, n), (touched, count));
+            let bits = |row: [f32; 2]| row.map(f32::to_bits);
+            assert!(m.into_iter().map(bits).eq(all.into_iter().map(bits)));
         }
     }
 

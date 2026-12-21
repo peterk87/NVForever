@@ -397,9 +397,14 @@ fn grid_hash<'a>(cells: impl Iterator<Item = &'a Grid>) -> u64 {
 impl FullDetailRing {
     /// Drop every ring cell and every reading now: a door's travel, a change of
     /// worldspace, going indoors (the loaded cells go at once then too).
-    fn clear(&mut self, commands: &mut Commands) {
-        for e in self.cells.drain().map(|(_, s)| s.entity).chain(self.spawning.drain().map(|(_, s)| s.entity)).chain(self.dying.drain(..)) {
-            commands.entity(e).try_despawn();
+    fn clear(&mut self, commands: &mut Commands, cut: Option<&mut world::DoorCleanup>) {
+        let roots = self.cells.drain().map(|(_, s)| s.entity).chain(self.spawning.drain().map(|(_, s)| s.entity)).chain(self.dying.drain(..));
+        if let Some(cut) = cut {
+            cut.hide(commands, roots);
+        } else {
+            for e in roots {
+                commands.entity(e).try_despawn();
+            }
         }
         self.ahead = ReadAhead::default();
         self.pending_swaps.clear();
@@ -585,21 +590,22 @@ pub fn stream(
     mut terrain: TerrainMaterials,
     mut emittance: ResMut<EmittanceState>,
     (sim, loading, gpu, pace): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::gpu_ready::GpuReady>>, Option<Res<crate::stream_pace::StreamPace>>),
-    children: Query<&Children>,
+    mut door: world::DoorCleanup,
     mut trees: crate::tree::TreeCtx,
 ) {
     let ring = &mut *ring;
+    let cut = door.step(&mut commands, (ring.world, ring.travels), world.world, &streamer);
     let choice = graphics.full_detail;
     if choice.radius() == 0 && ring.radius == 0 && ring.cells.is_empty() && ring.spawning.is_empty() && ring.dying.is_empty() {
         return;
     }
     let started = Instant::now();
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
-    world::despawn_dying(&mut commands, &mut ring.dying, &children);
+    world::despawn_dying(&mut commands, &mut ring.dying, &door.children);
     // Gone at once with the loaded cells: a travel, another worldspace, an interior.
     let centre = streamer.centre.filter(|_| streamer.interior.is_none());
     if ring.world != world.world || ring.travels != streamer.travels || centre.is_none() {
-        ring.clear(&mut commands);
+        ring.clear(&mut commands, cut.then_some(&mut door));
         ring.world = world.world;
         ring.travels = streamer.travels;
     }
@@ -1051,9 +1057,7 @@ pub fn fade_ring(
             let was = s.applied.replace(want);
             if fading {
                 let range = want.range();
-                for e in children.iter_descendants(s.entity).filter(|&e| meshes.contains(e)) {
-                    commands.entity(e).insert(range.clone());
-                }
+                fade::queue_range(&mut commands, &children, &meshes, s.entity, range);
             } else if was.is_none_or(|w| w.hidden() != want.hidden()) {
                 commands.entity(s.entity).insert(if want.hidden() { Visibility::Hidden } else { Visibility::Inherited });
             }

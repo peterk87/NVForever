@@ -1274,15 +1274,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let on = |r: &FormId| g.world.is_enabled(*r).unwrap_or(false);
             let actors: Vec<XVal> = match level {
                 0 => loaded_processing_actors(g).into_iter().filter(|r| on(r)).map(|r| XVal::Ref(r.0)).collect(),
-                // The placed actors from the index by type, in FormID order as a walk of
+                // The placed actors together, in FormID order as a walk of
                 // every placed reference lists them [observed: 2026-12-12, the script
                 // profiler, 244 plugins: about 330 µs a call with the walks].
                 3 => {
                     let high = loaded_processing_actors(g);
                     let placed = &g.world.placed.refs;
-                    let mut ids: Vec<FormId> = placed.of_sig(b"ACHR").iter().chain(placed.of_sig(b"ACRE")).copied().filter(|r| !high.contains(r) && on(r)).collect();
-                    ids.sort_unstable();
-                    ids.into_iter().map(|r| XVal::Ref(r.0)).collect()
+                    placed.actor_bases().iter().map(|&(r, _)| r)
+                        .filter(|r| !high.contains(r) && on(r))
+                        .map(|r| XVal::Ref(r.0)).collect()
                 }
                 _ => Vec::new(),
             };

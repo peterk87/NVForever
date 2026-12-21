@@ -2610,6 +2610,12 @@ impl<'a> World<'a> {
         self.enabled_inner(id, true).unwrap_or(untracked)
     }
 
+    /// Like [Self::present], but distinguish an unknown reference from a known
+    /// absent one. For example, navigation must leave untracked doors alone.
+    pub fn present_if_known(&self, id: FormId) -> Option<bool> {
+        self.enabled_inner(id, true).ok()
+    }
+
     fn enabled_inner(&self, id: FormId, require_present: bool) -> Result<bool, SimError> {
         let state = self.refs.get(&id);
         if require_present && state.is_some_and(RefState::deleted) {
@@ -3245,6 +3251,11 @@ impl<'a> World<'a> {
 
     pub fn temporary_scene_base(&self, base: FormId) -> Option<&TemporarySceneBase> {
         self.temporary_scene_bases.get(&base)
+    }
+
+    /// Whether any call to [World::temporary_scene_base] could return a descriptor.
+    pub fn has_temporary_scene_bases(&self) -> bool {
+        !self.temporary_scene_bases.is_empty()
     }
 
     /// Definition used for activation and targeting. An admitted MISC alias borrows

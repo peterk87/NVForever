@@ -308,6 +308,35 @@ fn mirror_published_cache_clears_stale_emitter_when_placed_particles_disappear()
         alpha_keys: None,
         soft: 0.0,
     };
+    // Two nodes on one attached emitter, one matched by name, the other
+    // by object. Keep the placed system above independent of both.
+    let owner = app.world_mut().spawn_empty().id();
+    let mut spark = def.clone();
+    spark.name = "Spark".into();
+    spark.emitter.object = Some("anchor".into());
+    spark.rate = 17.0;
+    let expected = crate::particles::script_values(&spark);
+    for name in ["sPark", "Anchor"] {
+        let attached = crate::nif_attachments::AttachedNode {
+            source: nvf_assets::model::ModelObject {
+                block: 1,
+                name: Some(name.into()),
+                parent: None,
+                local: Transform::IDENTITY,
+                flags: 0,
+                material: None,
+                alpha: None,
+                stencil: None,
+                shape: None,
+                rig_node: None,
+            },
+            material: None,
+            emitter_owner: Some(owner),
+        };
+        app.world_mut().spawn((Name::new(name), Transform::IDENTITY, GlobalTransform::IDENTITY, ChildOf(root), attached));
+    }
+    let entity = app.world_mut().spawn_empty().id();
+    crate::particles::seed_test_system(&mut particles, owner, R, true, "spark.nif", spark, Handle::default(), entity);
     crate::particles::seed_test_system(&mut particles, placed_owner, R, false, "a.nif", def, Handle::default(), particle_entity);
 
     app.insert_resource(CacheTestGame(game))
@@ -319,6 +348,10 @@ fn mirror_published_cache_clears_stale_emitter_when_placed_particles_disappear()
     app.update();
     let node_with = app.world_mut().resource_mut::<CacheTestGame>().0.scene.node_for_model(FormId(R), ModelView::Reference, "NodeA").expect("NodeA published");
     assert!(node_with.info.as_ref().and_then(|i| i.emitter).is_some());
+    for name in ["sPark", "Anchor"] {
+        let node = app.world_mut().resource_mut::<CacheTestGame>().0.scene.node_for_model(FormId(R), ModelView::Reference, name).unwrap();
+        assert_eq!(node.info.as_ref().and_then(|i| i.emitter), Some(expected));
+    }
     assert!(!app.world().resource::<CacheTestMemory>().0.published_models.contains_key(&(R, ModelView::Reference)));
 
     // Frame 2: placed particle disappears without any ECS node change -> must republish with emitter == None.
@@ -326,6 +359,10 @@ fn mirror_published_cache_clears_stale_emitter_when_placed_particles_disappear()
     app.update();
     let node_without = app.world_mut().resource_mut::<CacheTestGame>().0.scene.node_for_model(FormId(R), ModelView::Reference, "NodeA").expect("NodeA republished");
     assert!(node_without.info.as_ref().and_then(|i| i.emitter).is_none());
+    for name in ["sPark", "Anchor"] {
+        let node = app.world_mut().resource_mut::<CacheTestGame>().0.scene.node_for_model(FormId(R), ModelView::Reference, name).unwrap();
+        assert_eq!(node.info.as_ref().and_then(|i| i.emitter), None);
+    }
     assert!(app.world().resource::<CacheTestMemory>().0.published_models.contains_key(&(R, ModelView::Reference)));
 }
 
@@ -544,4 +581,43 @@ fn a_watched_reference_is_told_when_it_is_drawn_later_and_forgotten_when_it_goes
     app.update();
     assert!(told(&mut app, DRAWN) && told(&mut app, LATER) && told(&mut app, 0x0012_4004));
     let _ = later;
+}
+
+#[test]
+fn bound_lookup_preserves_root_rules_and_rejects_stale_identities() {
+    let mut world = World::new();
+    let root = world.spawn(Transform::default()).id();
+    let other = world.spawn(Transform::default()).id();
+    let middle = world.spawn((Transform::default(), ChildOf(root))).id();
+    let bone = world.spawn((Transform::default(), ChildOf(middle))).id();
+    let mut deep = middle;
+    for _ in 0..40 {
+        deep = world.spawn((Transform::default(), ChildOf(deep))).id();
+    }
+    let lookup = |world: &mut World, model: Entity, node: Entity, rig: Option<Entity>| {
+        world.run_system_once(move |nodes: NodeQuery, parents: Query<&ChildOf>| {
+            let identity = SceneIdentity { model: model.to_bits(), node: node.to_bits() };
+            let found = resolve_bound_node(root, identity, &nodes, &parents, rig);
+            assert_eq!(found, bound_entity(root, identity, &nodes, &RigNames { root: rig, ..Default::default() }));
+            found
+        }).unwrap()
+    };
+    assert_eq!(lookup(&mut world, root, root, Some(root)), Some(root));
+    assert_eq!(lookup(&mut world, root, root, None), None);
+    assert_eq!(lookup(&mut world, root, bone, None), Some(bone));
+    assert_eq!(lookup(&mut world, other, bone, Some(root)), None);
+    assert_eq!(lookup(&mut world, root, deep, Some(root)), Some(deep));
+    world.entity_mut(middle).remove::<Transform>();
+    assert_eq!(lookup(&mut world, root, bone, Some(root)), None);
+    world.entity_mut(middle).insert(Transform::default());
+    world.entity_mut(bone).insert(ChildOf(other));
+    assert_eq!(lookup(&mut world, root, bone, Some(root)), None);
+    world.entity_mut(bone).insert(ChildOf(root));
+    assert_eq!(lookup(&mut world, root, bone, Some(root)), Some(bone));
+    let new = world.despawn_no_free(bone).unwrap();
+    world.spawn_at(new, (Transform::default(), ChildOf(root))).unwrap();
+    assert_eq!(new.index(), bone.index());
+    assert_ne!(new, bone);
+    assert_eq!(lookup(&mut world, root, bone, Some(root)), None);
+    assert_eq!(lookup(&mut world, root, new, Some(root)), Some(new));
 }
