@@ -1271,6 +1271,38 @@ impl Ai {
         held
     }
 
+    /// Furniture another actor's current package names as its place, with that actor:
+    /// the package's location is that reference, or the actor's linked reference, and it is
+    /// furniture (`goal::package_furniture` gives it to the actor once it arrives). Sandbox
+    /// and Wander packages choose for themselves and name nothing here. Only actors present
+    /// (enabled, not deleted), alive and free to walk there (not [`Ai::root`]ed: no package
+    /// moves a rooted actor, so its seat is free to others, #2011's meal) count. A sandbox passes over such a seat as over one
+    /// held (#8373: Colin Moriarty's bar sandbox took Billy Creel's stool,
+    /// MegMoriartysBillysChairRef, which Billy's Eat package names, and Billy, arriving,
+    /// stood inside him) [design; whether the original's sandbox avoids it is not known].
+    /// Not part of [`Ai::held`]: two packages naming one seat would each see the other
+    /// holding it, and neither would sit.
+    pub fn spoken_for(&self, game: &Game, actor: FormId) -> Vec<(FormId, FormId)> {
+        use fnv_game::package::LocationKind;
+        self.agents
+            .iter()
+            .filter(|(u, a)| **u != actor && !a.rooted && game.present(**u) && !game.is_dead(**u))
+            .filter_map(|(u, a)| {
+                let def = a.package.and_then(|p| game.package_def(&p))?;
+                if matches!(def.ty, PackageType::Sandbox | PackageType::Wander) {
+                    return None;
+                }
+                let r = match def.location?.kind {
+                    LocationKind::NearReference(Some(r)) => r,
+                    LocationKind::NearLinked => game.linked_ref(*u)?,
+                    _ => return None,
+                };
+                let base = game.world.placed.get(r)?.base;
+                game.data.furniture.contains_key(&base).then_some((r, *u))
+            })
+            .collect()
+    }
+
     /// The idle marker `actor` stands at with nothing else to do, whose idles may play
     /// (the engine's `idles.rs`): the one its sandbox chose; the patrol point it waits
     /// out its idle time at, when that point is an idle marker; what its Use Item At
@@ -3733,8 +3765,11 @@ impl Ai {
         }
         let at = Place { space: a.walker.space, pos: a.walker.feet };
         // Furniture and idle markers held by others are passed over alike, and what the
-        // player is on (#5544).
-        let held = self.held(game, actor);
+        // player is on (#5544), and a seat another actor's package names (#8373).
+        let mut held = self.held(game, actor);
+        for (seat, user) in self.spoken_for(game, actor) {
+            held.add(seat, user);
+        }
         let a = self.agents.get_mut(&actor).expect("listed");
         let sb = a.sandbox.as_mut().expect("checked");
         let choice = sb.next(game, nav, &held, actor, at, &mut self.furniture);

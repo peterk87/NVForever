@@ -3451,6 +3451,40 @@ fn an_idle_marker_turns_the_actor_its_way() {
     assert!(at_marker);
 }
 
+/// #8373: a chair another actor's package names (R_TO_CHAIR's, to CHAIR_C) is spoken for:
+/// a sandboxer passes over it, before that actor has got there as after, so the two never
+/// stand or sit in one spot (Colin Moriarty's sandbox took Billy Creel's stool). The
+/// sandboxer still uses its idle marker, and the chair once that actor is rooted.
+#[test]
+fn a_sandboxer_leaves_a_chair_another_actors_package_names() {
+    // Billy was still on his way when Moriarty's sandbox chose the stool: R_TO_CHAIR is put
+    // back at the far corner of the room every second, so it is always on its way; the
+    // sandboxer starts beside the chair.
+    let mut f = fixture();
+    f.refs.refs.get_mut(&FormId(R_SB_OBJECTS)).expect("the sandboxer").pos = [10650.0, 10450.0, 0.0];
+    let mut s = sim(&f, &[R_SB_OBJECTS, R_TO_CHAIR]);
+    let held_back = |s: &mut Sim| s.ai.agents.get_mut(&FormId(R_TO_CHAIR)).expect("listed").walker.feet = [10050.0, 10950.0, 0.0];
+    for _ in 0..600 {
+        held_back(&mut s);
+        s.run(1.0);
+        assert_ne!(s.ai.agents[&FormId(R_SB_OBJECTS)].using, Some(FormId(CHAIR_C)), "the sandboxer took the spoken-for chair");
+    }
+    let did = doings(&s, R_SB_OBJECTS);
+    assert!(!did.iter().any(|d| matches!(d, Doing::Sitting(c) if c.0 == CHAIR_C)), "{did:?}");
+    assert!(did.iter().any(|d| matches!(d, Doing::AtIdleMarker(m) if m.0 == IDLE_C)), "{did:?}");
+    assert_eq!(s.ai.spoken_for(&s.game, FormId(R_SB_OBJECTS)), vec![(FormId(CHAIR_C), FormId(R_TO_CHAIR))]);
+    assert!(s.ai.spoken_for(&s.game, FormId(R_TO_CHAIR)).is_empty(), "its own package does not hold it from itself");
+    // Rooted, its package moves it nowhere: the chair is the sandbox's again.
+    s.ai.root(&s.game, FormId(R_TO_CHAIR));
+    assert!(s.ai.spoken_for(&s.game, FormId(R_SB_OBJECTS)).is_empty());
+    let mut sat = false;
+    for _ in 0..600 {
+        s.run(1.0);
+        sat |= s.ai.agents[&FormId(R_SB_OBJECTS)].using == Some(FormId(CHAIR_C));
+    }
+    assert!(sat, "{:?}", doings(&s, R_SB_OBJECTS));
+}
+
 #[test]
 fn two_sandboxers_do_not_share_a_chair() {
     let f = fixture();

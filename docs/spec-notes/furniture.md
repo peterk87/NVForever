@@ -361,6 +361,18 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
     the second gets no furniture and no `SitOn`, so nothing here happens for it, and it
     does not reconsider while its activity lasts. A resident blocked for good also keeps
     its AI reservation until its AI's intent changes.
+  - **A seat another package names** (#8373, `fnv_ai::Ai::spoken_for`) [design]: a sandbox
+    passes over furniture that another present, living, unrooted actor's current package
+    (not a Sandbox or Wander) names as its place, directly or as its linked reference, as
+    it passes over furniture held. So it is kept for that actor while it walks there:
+    Colin Moriarty's bar sandbox (Fallout 3's MegMoriartyWatchBarPackage13x1) took Billy
+    Creel's stool (MegMoriartysBillysChairRef), which Billy's Eat package names, and Billy
+    then stood inside him [observed: a player's log and screenshots, TTW, as #8373
+    reports them]. Not part of `Ai::held`, so two packages naming one seat do not each
+    keep it from the other. Whether the original's sandbox avoids such a seat is not
+    known [hypothesis]. Still open (#8373 part 2): an actor whose named seat someone
+    already sits on stands at its place rather than beside it, and does not take the seat
+    once it is freed.
   The 5 s spacing and the eligible frame are proved by the unit tests of
   `crates/fnv-actor/src/furniture_retry.rs`. Smoke `resident-furniture-refusal-retry` shows
   the recovery in the running engine; its range of repeats catches excess retries and does
