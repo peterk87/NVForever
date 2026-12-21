@@ -606,9 +606,24 @@ impl TriMeshHeightLayout {
             let [a, b, c] = idx.map(|i| i as usize);
             let tri = Triangle::new(vertices[a], vertices[b], vertices[c]);
             if let Some(n) = tri.normal() {
-                let ang1 = (tri.b - tri.a).angle(tri.c - tri.a);
-                let ang2 = (tri.a - tri.b).angle(tri.c - tri.b);
-                let ang3 = (tri.b - tri.c).angle(tri.a - tri.c);
+                // As in VectorExt::angle, including its zero-length case.
+                // Reversing an edge leaves its squared length unchanged. Keep
+                // the original directed dot products and accumulation order.
+                #[cfg(not(feature = "std"))]
+                use simba::scalar::ComplexField;
+                let ab = (tri.b - tri.a).length();
+                let ac = (tri.c - tri.a).length();
+                let bc = (tri.c - tri.b).length();
+                let angle = |u: Vector, v: Vector, x: crate::math::Real, y: crate::math::Real| {
+                    if x > 0.0 && y > 0.0 {
+                        (u.dot(v) / (x * y)).clamp(-1.0, 1.0).acos()
+                    } else {
+                        0.0
+                    }
+                };
+                let ang1 = angle(tri.b - tri.a, tri.c - tri.a, ab, ac);
+                let ang2 = angle(tri.a - tri.b, tri.c - tri.b, ab, bc);
+                let ang3 = angle(tri.b - tri.c, tri.a - tri.c, bc, ac);
                 vertices_pseudo_normal[a] += n * ang1;
                 vertices_pseudo_normal[b] += n * ang2;
                 vertices_pseudo_normal[c] += n * ang3;
@@ -627,7 +642,14 @@ impl TriMeshHeightLayout {
             connected_components: None,
             flags: TriMeshFlags::FIX_INTERNAL_EDGES,
         };
-        result.rebuild_bvh();
+        if let Some(tree) = Bvh::from_height_pairs(result.indices.len(), |i| {
+            let [a, b, c] = result.indices[i].map(|v| v as usize);
+            Triangle::new(result.vertices[a], result.vertices[b], result.vertices[c]).local_aabb()
+        }) {
+            result.bvh = tree;
+        } else {
+            result.rebuild_bvh();
+        }
         Some(result)
     }
 }

@@ -216,7 +216,8 @@ pub fn extract_visibility_ranges(
 ) {
     // Keep upstream's wake condition and cursor, including its short circuit
     // and one removal per quiet frame. Drain all removals on a separate cursor.
-    if changed.is_empty() && gate.read().next().is_none() {
+    let unchanged = changed.is_empty();
+    if unchanged && gate.read().next().is_none() {
         return;
     }
 
@@ -245,9 +246,11 @@ pub fn extract_visibility_ranges(
         }
         // Both queries iterate the same storage in the same order. Keeping
         // that order on new ranges preserves the slot numbers baked into meshes.
-        changed.iter().for_each(|(entity, range)| {
-            ranges.insert(entity.into(), range);
-        });
+        if !unchanged {
+            changed.iter().for_each(|(entity, range)| {
+                ranges.insert(entity.into(), range);
+            });
+        }
     }
     // Count is cheap for the unfiltered query. A missed removal (e.g. skipped
     // extraction for two world updates) leaves an extra row. Rebuild then and

@@ -1965,8 +1965,8 @@ pub(crate) struct ExtraIndex {
     pub(crate) initialized: bool,
     pub(crate) package_ends: BTreeSet<FormId>,
     /// References running a package (`RefExtra::current_package`), loaded or not.
-    /// The value: whether the NPC's weapon mod roll is done, from the same RefExtra.
-    pub(crate) packaged: BTreeMap<FormId, bool>,
+    /// Store the weapon-mod roll status and the current leveled pick counter together.
+    pub(crate) packaged: BTreeMap<FormId, (bool, u32)>,
     pub(crate) knocked_out: BTreeSet<FormId>,
     pub(crate) fatigue_damaged: BTreeSet<FormId>,
     pub(crate) head_crippled: BTreeSet<FormId>,
@@ -2091,7 +2091,7 @@ impl ExtraState {
     /// every write so far: built, and nothing written since the last
     /// [`ExtraState::refresh_index`]. `None` otherwise; the caller then reads the map
     /// itself, as a `&self` query cannot bring the index up to date.
-    pub(crate) fn packaged_refs(&self) -> Option<&BTreeMap<FormId, bool>> {
+    pub(crate) fn packaged_refs(&self) -> Option<&BTreeMap<FormId, (bool, u32)>> {
         (self.index.initialized && self.dirty.is_empty()).then_some(&self.index.packaged)
     }
 
@@ -2123,7 +2123,7 @@ impl ExtraIndex {
 
         set(&mut self.package_ends, r, e.is_some_and(|e| e.package_ends.is_some()));
         if let Some(e) = e.filter(|e| e.current_package.is_some()) {
-            self.packaged.insert(r, e.npc_weapon_mods_rolled);
+            self.packaged.insert(r, (e.npc_weapon_mods_rolled, e.rolls));
         } else if !self.packaged.is_empty() {
             self.packaged.remove(&r);
         }
@@ -3671,6 +3671,8 @@ pub struct Game<'a> {
     empty_ref_traced: BTreeSet<(u32, u16)>,
     /// Game time of the next scan for actors whose package choice is due (`crate::ai`).
     pub(crate) package_scan_due: f64,
+    /// Last periodic scan's fixed-level template answers, never saved.
+    pub(crate) package_sources: crate::ai::PackageSources<'a>,
     /// Actors choosing their package now (`Game::select_package`): a condition of one
     /// of their packages that asks for the current package gets the one they had
     /// rather than starting the choice again (`Game::current_package`). Not saved.
@@ -4944,6 +4946,7 @@ impl<'a> Game<'a> {
             stop_run: false,
             empty_ref_traced: BTreeSet::new(),
             package_scan_due: 0.0,
+            package_sources: Default::default(),
             choosing_package: Vec::new(),
             softlock_seen: Default::default(),
         };
@@ -9946,7 +9949,7 @@ impl<'a> Game<'a> {
     /// a script's Say or SayTo that would fail it is refused before a line is chosen
     /// ([`Game::say_by_script`], #7075) [hypothesis].
     pub(crate) fn may_speak(&self, speaker: FormId, place: FormId, topic: FormId, death: Option<FormId>) -> bool {
-        let here = self.world.peek(place).is_none_or(|w| !w.deleted()) && self.world.is_enabled(place).unwrap_or(false);
+        let here = self.present(place);
         here && !(self.is_dead(speaker) && Some(topic) != death)
     }
 
@@ -10084,7 +10087,7 @@ impl<'a> Game<'a> {
     /// `fnv_sim::World::presence_serial` (the AI's obstacle poll relies on that,
     /// `fnv_ai::Ai::obstacles_in_line`): keep it so, or key that poll on the new input.
     pub fn present(&self, r: FormId) -> bool {
-        self.world.peek(r).is_none_or(|s| !s.deleted()) && self.world.is_enabled(r).unwrap_or(false)
+        self.world.present(r)
     }
 
     /// Whether a reference's critical stage culls it (GooEnd, DisintegrateEnd): the
@@ -11850,19 +11853,23 @@ impl<'a> Game<'a> {
         let t0 = std::time::Instant::now();
         let snapshot = self.snapshot();
         let taken = t0.elapsed();
-        let unsupported = snapshot
-            .sim
-            .refs
-            .iter()
-            .map(|(&id, state)| (id, state.base))
-            .chain(snapshot.sim.deleted_created.iter().map(|(&id, &base)| (id, base)))
-            .find(|(id, base)| {
-                (self.clones.contains_key(base) || self.world.temporary_scene_base(*base).is_some() || self.retired_scene_bases.contains_key(base))
-                    && (snapshot.sim.refs.contains_key(id) || !snapshot.retired_scene_bases.contains_key(base))
-            });
-        if let Some((reference, base)) = unsupported {
-            let original = self.unclone(base);
-            return Err(format!("saving reference {reference} of temporary cloned base {base} (clone of {original}) is not supported yet"));
+        // With no live, placed or retired aliases, no base can match the
+        // unsupported-clone predicate. The rest of the checks still run.
+        if !self.clones.is_empty() || self.world.has_temporary_scene_bases() || !self.retired_scene_bases.is_empty() {
+            let unsupported = snapshot
+                .sim
+                .refs
+                .iter()
+                .map(|(&id, state)| (id, state.base))
+                .chain(snapshot.sim.deleted_created.iter().map(|(&id, &base)| (id, base)))
+                .find(|(id, base)| {
+                    (self.clones.contains_key(base) || self.world.temporary_scene_base(*base).is_some() || self.retired_scene_bases.contains_key(base))
+                        && (snapshot.sim.refs.contains_key(id) || !snapshot.retired_scene_bases.contains_key(base))
+                });
+            if let Some((reference, base)) = unsupported {
+                let original = self.unclone(base);
+                return Err(format!("saving reference {reference} of temporary cloned base {base} (clone of {original}) is not supported yet"));
+            }
         }
         snapshot.check()?;
         self.log_temporary_scene_omission(&snapshot);
@@ -11882,7 +11889,28 @@ impl<'a> Game<'a> {
     }
 
     pub fn snapshot(&self) -> GameSnapshot {
-        let mut sim = self.world.snapshot();
+        // Large saves can copy the extender and reference extras alongside
+        // the simulation. Both borrows end before the game can advance. No
+        // clone means omit_temporary_scene_refs cannot drop an extra below.
+        // Do not wait behind queued work in a shared pool during a crossing.
+        let (mut sim, copies) = if self.world.changed().len() >= 4096 && self.extra.refs.len() >= 512
+            && self.clones.is_empty() && !self.world.has_transient_references()
+            && std::env::var_os("NVF_PLAY_TEST_SAVE_COPY").is_some_and(|v| v == "1")
+        {
+            let ext = &self.ext;
+            let extras = &self.extra.refs;
+            std::thread::scope(|scope| {
+                let helper = std::thread::Builder::new().name("nvf-save-copy".into())
+                    .spawn_scoped(scope, || (ext.clone(), extras.clone())).ok();
+                let sim = self.world.snapshot();
+                // Failure to start a thread takes the serial path. A panic
+                // inside a copy is still a panic, as on the serial path.
+                (sim, helper.map(|h| h.join().expect("copying save state")))
+            })
+        } else {
+            (self.world.snapshot(), None)
+        };
+        let (ext, extra) = copies.unzip();
         // The other players' actors belong to the game being played (`coop_actors`).
         for r in self.coop_actors.keys() {
             if let Some(s) = sim.refs.remove(r) {
@@ -11932,7 +11960,7 @@ impl<'a> Game<'a> {
             }.into(),
             retired_scene_bases,
             clone_sequence_floor,
-            ext: self.ext.clone(),
+            ext: ext.unwrap_or_else(|| self.ext.clone()),
             lambdas: self.lambdas.iter().map(|d| SavedLambda { handle: Some(d.handle), unit: d.key.clone(), lambda: Arc::clone(&d.lambda), inst: d.inst }).collect(),
             // A created reference deleted since keeps no variables: its FormID is not
             // used again, so they could never be read.
@@ -11951,13 +11979,13 @@ impl<'a> Game<'a> {
                     InstKey::Ref { reference } | InstKey::Item { holder: reference, .. } => !self.world.is_transient_reference(reference),
                     _ => true,
                 }).map(|(k, v)| (*k, v.clone())).collect(),
-            extra: if omitted_misc.is_empty() && !self.world.has_transient_references() {
+            extra: extra.unwrap_or_else(|| if omitted_misc.is_empty() && !self.world.has_transient_references() {
                 // No temporary references to drop. Clone the tree directly
                 // without first collecting its large values in a scratch Vec.
                 self.extra.refs.clone()
             } else {
                 self.extra.refs.iter().filter(|(id, _)| !omitted_misc.contains(*id) && !self.world.is_transient_reference(**id)).map(|(&id, e)| (id, e.clone())).collect()
-            },
+            }),
             player: self.player.clone(),
             form_lists: self.form_lists.clone(),
             loaded_cells: self.loaded_cells.clone(),

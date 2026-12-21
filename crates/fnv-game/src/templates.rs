@@ -347,13 +347,10 @@ impl GameData {
     /// and the level its leveled lists are read at.
     pub fn inventory_sources_at(&self, placed: &fnv_sim::RefTable, pick: impl Fn(FormId) -> (FormId, LevelAt)) -> std::collections::BTreeMap<FormId, FormId> {
         let mut out = std::collections::BTreeMap::new();
-        for (&r, p) in &placed.refs {
-            if !matches!(&p.sig, b"ACHR" | b"ACRE") {
-                continue;
-            }
+        for &(r, base) in placed.refs.actor_bases() {
             let (seed, at) = pick(r);
-            if let Some(source) = self.template_source_id_at_with(p.base, seed, at, |d| d.template_inventory, &|_| None) {
-                if source != p.base {
+            if let Some(source) = self.template_source_id_at_with(base, seed, at, |d| d.template_inventory, &|_| None) {
+                if source != base {
                     out.insert(r, source);
                 }
             }

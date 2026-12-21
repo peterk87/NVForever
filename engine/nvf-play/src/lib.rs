@@ -607,6 +607,22 @@ pub fn benchmark_run() -> bool {
     BENCHMARK_RUN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// Consumed during registration. Kept private so there is no reusable
+// process cache and no state carried to another app or load order.
+#[derive(Resource)]
+struct InitialForms(fnv_sim::FormStore);
+
+impl PlayPlugin {
+    /// Install with the actor loader's unmodified tables from this same
+    /// load order and schema, when present. Each side keeps its own store.
+    pub fn install<'a>(self, app: &'a mut App, authored: Option<&fnv_sim::FormStore>) -> &'a mut App {
+        if let Some(forms) = authored {
+            app.insert_resource(InitialForms(forms.clone_authored()));
+        }
+        app.add_plugins(self)
+    }
+}
+
 impl Plugin for PlayPlugin {
     fn build(&self, app: &mut App) {
         let d = self.0;
@@ -627,9 +643,13 @@ impl Plugin for PlayPlugin {
         }
         // Whose record names a file that is not there (game_files.rs, #2757).
         game_files::note_load_order(d.lo);
+        let sim = match app.world_mut().remove_resource::<InitialForms>() {
+            Some(InitialForms(forms)) => sim::SimState::from_authored(d.lo, d.schema, d.index, forms),
+            None => sim::SimState::new(d.lo, d.schema, d.index),
+        };
         app.insert_resource(PlayWorld(d))
             .insert_resource(Location { world: d.world, interior: d.interior })
-            .insert_resource(sim::SimState::new(d.lo, d.schema, d.index))
+            .insert_resource(sim)
             .init_state::<PlayState>()
             .add_message::<Travel>()
             .add_message::<OpenContainer>()

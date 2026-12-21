@@ -311,42 +311,24 @@ pub(crate) fn apply_ranges(
     mut commands: Commands,
     distances: Res<DrawDistances>,
     world: Option<Res<WorldData>>,
-    changed: Query<Entity, (With<RefVisual>, Or<(With<MeshMaterial3d<NifMaterial>>, With<MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>)>, Or<(Added<RefVisual>, Changed<VisibilityRange>)>)>,
-    all: Query<Entity, (With<RefVisual>, Or<(With<MeshMaterial3d<NifMaterial>>, With<MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>)>)>,
-    mut meshes: Query<(&RefVisual, Option<&mut MeshMaterial3d<NifMaterial>>, Option<&mut MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>, Option<&VisibilityRange>, Option<&DrawClass>)>,
+    changed: Query<(Entity, Option<&VisibilityRange>, Option<&DrawClass>), (With<RefVisual>, Or<(With<MeshMaterial3d<NifMaterial>>, With<MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>)>, Or<(Added<RefVisual>, Changed<VisibilityRange>)>)>,
+    all: Query<(Entity, Option<&VisibilityRange>, Option<&DrawClass>), (With<RefVisual>, Or<(With<MeshMaterial3d<NifMaterial>>, With<MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>)>)>,
+    mut materials: Query<(&RefVisual, Option<&mut MeshMaterial3d<NifMaterial>>, Option<&mut MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>)>,
     parents: Query<&ChildOf>,
     marks: Query<Marks>,
     mut known: Local<HashMap<u32, DrawClass>>,
     mut work: Option<ResMut<crate::quality_probe::Work>>,
 ) {
-    let entities: Vec<Entity> = if distances.is_changed() { all.iter().collect() } else { changed.iter().collect() };
-    if !entities.is_empty() {
-        use nvf_play::perf_probe::{add, K};
-        add(K::DrawPasses, 1);
-        add(K::DrawAll, distances.is_changed() as u64);
-        add(K::DrawMeshes, entities.len() as u64);
-    }
-    if let Some(work) = work.as_mut().filter(|_| distances.is_changed()) {
-        work.ranges += 1;
-        work.range_meshes += entities.len() as u64;
-    }
-    if distances.is_changed() && !distances.is_added() {
-        // The parts in use (the split profile's, while split).
-        let u = distances.in_use();
-        info!(
-            "draw distances: objects {:.0}%, actors {:.0}%, items {:.0}% of {:.0} units ({} meshes)",
-            u.objects * 100.0,
-            u.actors * 100.0,
-            u.items * 100.0,
-            distances.reach,
-            entities.len()
-        );
-    }
-    for e in entities {
-        let Ok((r, material, blend, range, class)) = meshes.get_mut(e) else { continue };
+    // Keep RefVisual as a filter. Requiring it in the query data can
+    // change Bevy's table order and the order of queued inserts. Only
+    // new classification or a first dither range needs a second lookup.
+    let mut count = 0usize;
+    let visit = |(e, range, class): (Entity, Option<&VisibilityRange>, Option<&DrawClass>)| {
+        count += 1;
         let class = match class {
             Some(c) => *c,
             None => {
+                let Ok((r, _, _)) = materials.get(e) else { return };
                 let c = classify(e, r.0, &parents, &marks, world.as_deref(), &mut known);
                 commands.entity(e).insert(c);
                 c
@@ -354,7 +336,7 @@ pub(crate) fn apply_ranges(
         };
         // The distant objects give their meshes their ranges themselves (#3014).
         if class == DrawClass::Distant {
-            continue;
+            return;
         }
         let want = distances.distance(class);
         match range {
@@ -364,8 +346,10 @@ pub(crate) fn apply_ranges(
                     commands.entity(e).insert(fade::drawn_within(Some(d), FADE));
                     nvf_play::perf_probe::add(nvf_play::perf_probe::K::DrawInserts, 1);
                     // Its pipeline is chosen again, with the dither (fade.rs notes).
-                    if let Some(mut material) = material { material.set_changed(); }
-                    if let Some(mut blend) = blend { blend.set_changed(); }
+                    if let Ok((_, material, blend)) = materials.get_mut(e) {
+                        if let Some(mut material) = material { material.set_changed(); }
+                        if let Some(mut blend) = blend { blend.set_changed(); }
+                    }
                     if let Some(work) = work.as_mut() {
                         work.range_materials += 1;
                     }
@@ -381,6 +365,33 @@ pub(crate) fn apply_ranges(
                 }
             }
         }
+    };
+    if distances.is_changed() {
+        all.iter().for_each(visit);
+    } else {
+        changed.iter().for_each(visit);
+    }
+    if count != 0 {
+        use nvf_play::perf_probe::{add, K};
+        add(K::DrawPasses, 1);
+        add(K::DrawAll, distances.is_changed() as u64);
+        add(K::DrawMeshes, count as u64);
+    }
+    if let Some(work) = work.as_mut().filter(|_| distances.is_changed()) {
+        work.ranges += 1;
+        work.range_meshes += count as u64;
+    }
+    if distances.is_changed() && !distances.is_added() {
+        // The parts in use (the split profile's, while split).
+        let u = distances.in_use();
+        info!(
+            "draw distances: objects {:.0}%, actors {:.0}%, items {:.0}% of {:.0} units ({} meshes)",
+            u.objects * 100.0,
+            u.actors * 100.0,
+            u.items * 100.0,
+            distances.reach,
+            count
+        );
     }
 }
 
@@ -676,5 +687,38 @@ mod tests {
         assert_eq!(tree_distance_text(0.32), "40,000 units");
         assert_eq!(tree_distance_text(0.08), "10,000 units");
         assert_eq!(tree_distance_text(1.0), "125,000 units");
+    }
+
+    #[test]
+    fn a_first_range_dirties_both_materials_once() {
+        let mut app = App::new();
+        let mut d = distances();
+        d.objects = 0.5;
+        let reach = d.reach;
+        app.insert_resource(d).add_systems(Update, apply_ranges);
+        let cell = app.world_mut().spawn(CellEntity).id();
+        type Plain = MeshMaterial3d<NifMaterial>;
+        type Blend = MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>;
+        let e = app.world_mut().spawn((
+            RefVisual(7), Plain::default(), Blend::default(), ChildOf(cell),
+        )).id();
+        let ticks = |world: &World| {
+            let mesh = world.entity(e);
+            let plain = mesh.get_ref::<Plain>().unwrap();
+            let blend = mesh.get_ref::<Blend>().unwrap();
+            (plain.last_changed(), blend.last_changed())
+        };
+        let initial = ticks(app.world());
+        app.update();
+        let marked = ticks(app.world());
+        assert_ne!(initial.0, marked.0);
+        assert_ne!(initial.1, marked.1);
+        assert_eq!(app.world().get::<DrawClass>(e), Some(&DrawClass::Object));
+        assert!(app.world().get::<VisibilityRange>(e).unwrap() == &fade::drawn_within(Some(reach * 0.5), FADE));
+        app.update();
+        app.world_mut().resource_mut::<DrawDistances>().objects = 0.25;
+        app.update();
+        assert!(app.world().get::<VisibilityRange>(e).unwrap() == &fade::drawn_within(Some(reach * 0.25), FADE));
+        assert_eq!(ticks(app.world()), marked);
     }
 }

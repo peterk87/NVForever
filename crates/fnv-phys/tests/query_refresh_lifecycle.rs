@@ -86,3 +86,46 @@ fn newly_inserted_jointed_object_refresh_preserves_bind_pose_and_later_joint_con
     let arm=w.ragdoll_nodes(5).unwrap()[1].unwrap();
     assert!((arm.translation[0]-20.).abs()<1.,"real ball joint holds its center against the initial outward velocity: {arm:?}");
 }
+
+// A full refit of an already ordered tree must resolve pending leaves
+// once, clearing the previous frame's changed bits. Compare a sequence
+// with partial refits (different implementation, same unmoved topology).
+#[test]
+fn ordered_refit_keeps_bounds_changes_and_leaf_lookup() {
+    use rapier3d::math::Vector;
+    use rapier3d::parry::bounding_volume::Aabb;
+    use rapier3d::parry::partitioning::{Bvh, BvhBuildStrategy, BvhWorkspace};
+
+    let bounds = |i: u32, t: u32| {
+        let p = Vector::new((i % 9) as f32, (i / 9) as f32, (t % 4) as f32);
+        let r = Vector::splat(0.7);
+        Aabb::new(p - r, p + r)
+    };
+    for strategy in [BvhBuildStrategy::Binned, BvhBuildStrategy::Ploc] {
+        let mut tree = Bvh::from_iter(strategy, (0..127).map(|i| ((3 * i) as usize, bounds(i, 0))));
+        let mut scratch = BvhWorkspace::default();
+        tree.refit(&mut scratch);
+        let mut other = tree.clone();
+        let mut previous: Vec<_> = (0..127).map(|i| 3 * i).collect();
+        for t in 1..20u32 {
+            let mut changed = Vec::new();
+            for i in (0..127).filter(|i| (t + i) % 5 == 0 && t % 3 != 0) {
+                for b in [&mut tree, &mut other] {
+                    b.insert_or_update_partially(bounds(i, t), 3 * i, 0.04);
+                }
+                changed.push(3 * i);
+            }
+            tree.refit(&mut scratch);
+            other.refit_partial(&previous, &changed);
+            previous = changed;
+            let observe = |b: &Bvh, work: &mut BvhWorkspace| {
+                let mut pairs = Vec::new();
+                b.traverse_bvtt_single_tree::<true>(work, &mut |a, b| pairs.push((a, b)));
+                let hits: Vec<_> = b.intersect_aabb(&bounds(t, 0)).collect();
+                let flags: Vec<_> = (0..127).map(|i| b.leaf_node(3 * i).unwrap().is_changed()).collect();
+                (b.root_aabb(), pairs, hits, flags)
+            };
+            assert_eq!(observe(&tree, &mut scratch), observe(&other, &mut scratch));
+        }
+    }
+}

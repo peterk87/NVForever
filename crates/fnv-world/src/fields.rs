@@ -20,7 +20,11 @@ pub struct Fields<'a> {
 
 impl<'a> Fields<'a> {
     pub fn new(r: &Record, plugin: usize, schema: &'a Schema) -> Result<Fields<'a>, EsmError> {
-        Ok(Fields { sig: r.header.sig, plugin, flags: r.header.flags, subs: r.subrecords()?, schema })
+        Ok(Self::from_subrecords(r, plugin, schema, r.subrecords()?))
+    }
+
+    pub(crate) fn from_subrecords(r: &Record, plugin: usize, schema: &'a Schema, subs: Vec<Subrecord>) -> Self {
+        Fields { sig: r.header.sig, plugin, flags: r.header.flags, subs, schema }
     }
 
     /// First subrecord with this signature.

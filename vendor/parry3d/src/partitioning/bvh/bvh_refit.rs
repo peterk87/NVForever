@@ -184,6 +184,9 @@ impl Bvh {
     /// [`remove`]: Bvh::remove
     /// [`optimize_incremental`]: Bvh::optimize_incremental
     pub fn refit(&mut self, workspace: &mut BvhWorkspace) {
+        if self.refit_ordered() {
+            return;
+        }
         Self::refit_buffers::<true>(
             &mut self.nodes,
             &mut workspace.refit_tmp,
@@ -458,6 +461,45 @@ impl Bvh {
         // The refit rebuilt the node array in depth-first order, dropping the
         // orphaned slots the free list pointed to.
         self.free_wide_nodes.clear();
+    }
+
+    // In left-first depth-first order a branch with L leaves consumes
+    // L - 1 wide nodes. If every child is already at the position a full
+    // refit would assign, all leaf and parent indices remain unchanged.
+    // Recompute the bounds in reverse order (children before parents).
+    fn refit_ordered(&mut self) -> bool {
+        let nodes = &self.nodes;
+        let len = nodes.len();
+        if len < 3
+            || !self.free_wide_nodes.is_empty()
+            || self.parents.len() != len
+            || nodes[0].leaf_count() as usize != len + 1
+        {
+            return false;
+        }
+        // Check the complete layout before touching any change flags. The
+        // boolean reductions avoid data-dependent branches in this scan.
+        let mut fits = true;
+        for (i, node) in nodes.iter().enumerate() {
+            let left = node.left.leaf_count();
+            fits &= (left == 1) | (node.left.children == i as u32 + 1);
+            fits &= node.right.is_leaf() | (node.right.children == i as u32 + left);
+        }
+        if !fits {
+            return false;
+        }
+        for id in (0..len).rev() {
+            let mut pair = self.nodes[id];
+            for node in pair.as_array_mut() {
+                if node.is_leaf() {
+                    node.data.resolve_pending_change();
+                } else {
+                    *node = self.nodes[node.children as usize].merged(node.children);
+                }
+            }
+            self.nodes[id] = pair;
+        }
+        true
     }
 
     pub(super) fn refit_buffers<const RESOLVE: bool>(

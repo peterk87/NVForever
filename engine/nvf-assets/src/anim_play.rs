@@ -872,36 +872,64 @@ impl Mix {
 /// Blend one node's samples by priority (docs/spec-notes/actors.md §9.4): from the highest
 /// priority down, each priority group takes its summed weight, at most what is left of 1,
 /// shared by weight within the group; the rest goes to `bind`.
-fn blend_by_priority(c: &mut [Contrib], bind: Transform) -> Transform {
+fn blend_by_priority(c: &mut [Contrib], bind: Transform, fast_nlerp: bool) -> Transform {
     // [design: BlendPlayer::add] Highest priority first, at most MAX_POSE_LAYERS entries.
-    for i in 1..c.len() {
-        let mut j = i;
-        while j > 0 && c[j - 1].p < c[j].p {
-            c.swap(j - 1, j);
-            j -= 1;
-        }
-    }
     let mut mix = Mix::EMPTY;
     let mut left = 1.0f32;
-    let mut k = 0;
-    while k < c.len() && left > 1e-6 {
-        let end = (k..c.len()).find(|&e| c[e].p != c[k].p).unwrap_or(c.len());
-        let group: f32 = c[k..end].iter().map(|x| x.w).sum();
-        if group > 0.0 {
+    // The player only enqueues positive finite weights. A priority
+    // occupied by just one sample gives it the entire clamped share.
+    if let [a] = c {
+        let share = a.w.min(left);
+        mix.add(a.t, a.r, a.s, share);
+        left -= share;
+    } else if let [a, b] = c {
+        if a.p == b.p {
+            // Equal priority preserves input order and both divisions,
+            // even for weights whose sum overflows.
+            let group = a.w + b.w;
             let share = group.min(left);
-            for x in &c[k..end] {
-                mix.add(x.t, x.r, x.s, x.w / group * share);
-            }
+            mix.add(a.t, a.r, a.s, a.w / group * share);
+            mix.add(b.t, b.r, b.s, b.w / group * share);
             left -= share;
+        } else {
+            let (first, second) = if a.p > b.p { (a, b) } else { (b, a) };
+            let first_share = first.w.min(left);
+            mix.add(first.t, first.r, first.s, first_share);
+            left -= first_share;
+            if left > 1e-6 {
+                let share = second.w.min(left);
+                mix.add(second.t, second.r, second.s, share);
+                left -= share;
+            }
         }
-        k = end;
+    } else {
+        for i in 1..c.len() {
+            let mut j = i;
+            while j > 0 && c[j - 1].p < c[j].p {
+                c.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let mut k = 0;
+        while k < c.len() && left > 1e-6 {
+            let end = (k..c.len()).find(|&e| c[e].p != c[k].p).unwrap_or(c.len());
+            let group: f32 = c[k..end].iter().map(|x| x.w).sum();
+            if group > 0.0 {
+                let share = group.min(left);
+                for x in &c[k..end] {
+                    mix.add(x.t, x.r, x.s, x.w / group * share);
+                }
+                left -= share;
+            }
+            k = end;
+        }
     }
     if left > 1e-3 {
         mix.add(bind.translation, bind.rotation, bind.scale.x, left);
     }
     // Single-contributor tracks under `NVF_ANIM_NLERP` already come normalized from
     // `rotation_after_with_cursor`, avoiding a redundant normalize per bone.
-    let single_unit = fnv_nif::anim::nvf_anim_nlerp() && c.len() == 1 && left <= 1e-3;
+    let single_unit = fast_nlerp && c.len() == 1 && left <= 1e-3;
     let rotation = if single_unit { mix.r } else { mix.r.normalize() };
     let out = Transform { translation: mix.t, rotation, scale: Vec3::splat(mix.s) };
     // Finite samples far enough apart can still overflow the mix: the rest pose then.
@@ -1248,7 +1276,7 @@ impl BlendPlayer {
             let rest = self.rest_of(i);
             let (slots, n) = &mut self.contribs[i];
             lift_over_movement(&mut slots[..*n as usize], self.over_movement);
-            out.push((i, blend_by_priority(&mut slots[..*n as usize], rest)));
+            out.push((i, blend_by_priority(&mut slots[..*n as usize], rest, fast_nlerp)));
             *n = 0;
             self.driven[i] = true;
         }
@@ -2667,6 +2695,32 @@ mod tests {
         p.layers = [layer(&base), None, layer(&weapon), None, layer(&idle), None, None, None];
         p.sample(&mut out);
         assert_eq!(get(&out, 3).x, 9.0, "a higher weapon slot is not overridden");
+    }
+
+    #[test]
+    fn one_and_two_layers_match_the_longer_priority_path() {
+        // Trailing priority groups of zero weight take nothing, keeping the
+        // general path available as a reference for the small cases.
+        let rest = Transform::from_translation(Vec3::new(2.0, 0.5, -1.0));
+        let empty = Contrib { p: i32::MIN, ..CONTRIB_NONE };
+        let weights = [1e-8, 0.125, 0.999, 1.0, 1.5, f32::MAX];
+        for w in weights {
+            let a = Contrib { t: Vec3::X, r: Quat::from_rotation_x(1.0), s: 1.25, p: 2, w, k: 0 };
+            assert_eq!(blend_by_priority(&mut [a], rest, false), blend_by_priority(&mut [a, empty, empty], rest, false));
+            assert_eq!(blend_by_priority(&mut [a], rest, true).rotation, if 1.0 - w <= 1e-3 {
+                a.r
+            } else {
+                blend_by_priority(&mut [a, empty, empty], rest, true).rotation
+            });
+            for other in weights {
+                for p in [1, 2, 3] {
+                    let b = Contrib { t: Vec3::Z, r: -Quat::from_rotation_z(0.4), s: 0.8, p, w: other, k: 1 };
+                    for fast in [false, true] {
+                        assert_eq!(blend_by_priority(&mut [a, b], rest, fast), blend_by_priority(&mut [a, b, empty], rest, fast));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

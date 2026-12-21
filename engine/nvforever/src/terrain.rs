@@ -1998,8 +1998,21 @@ fn refine_quad(grid: &[f32], sub: usize) -> Vec<f32> {
     if sub == 1 {
         return grid.to_vec();
     }
+    // These are the same three LAND vertices and weights for every
+    // opacity layer drawn at a given resolution. Only the values differ.
+    type Weights = [(u16, f32); 3];
+    const { assert!(QUAD_SIDE * QUAD_SIDE <= u16::MAX as usize) };
+    static TWO: std::sync::OnceLock<Vec<Weights>> = std::sync::OnceLock::new();
+    static FOUR: std::sync::OnceLock<Vec<Weights>> = std::sync::OnceLock::new();
     let qs = quad_side(sub);
-    (0..qs * qs).map(|v| stored_weights(v / qs, v % qs, sub, QUAD_SIDE).iter().map(|&(k, w)| w * grid[k]).sum()).collect()
+    let weights = |v| stored_weights(v / qs, v % qs, sub, QUAD_SIDE).map(|(k, w)| (k as u16, w));
+    let apply = |sample: &Weights| sample.iter().map(|&(k, w)| w * grid[k as usize]).sum();
+    let table = match sub {
+        2 => &TWO,
+        4 => &FOUR,
+        _ => return (0..qs * qs).map(|v| apply(&weights(v))).collect(),
+    };
+    table.get_or_init(|| (0..qs * qs).map(weights).collect()).iter().map(apply).collect()
 }
 
 /// Mesh of one quadrant in cell-local game space, on `surface` (17 × 17 vertices as
@@ -2027,7 +2040,7 @@ fn quadrant_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw
     let grid = surface.drawn_quadrant(q, draw);
     let qs = grid.side;
     let n = qs * qs;
-    let (mut pos, mut nor, mut uv, mut col) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    let (mut nor, mut uv, mut col) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
     let mut tan = Vec::with_capacity(n);
     // Smoothed: the vertex colours in linear light at the LAND vertices, interpolated below.
     let linear: Option<Vec<[f32; 3]>> = if sub > 1 { land.colors.as_ref().map(|v| v.iter().map(|c| c.map(srgb_to_linear)).collect()) } else { None };
@@ -2038,7 +2051,6 @@ fn quadrant_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw
             let v = r * qs + c;
             let p = grid.positions[v];
             let (x, y) = (p[0], p[1]);
-            pos.push(p);
             let normal = match &grid.normals {
                 Some(nm) => Vec3::from_array(nm[v]).normalize_or(Vec3::Z),
                 // As stored the surface is the LAND grid: vertex i is LAND vertex i.
@@ -2087,7 +2099,7 @@ fn quadrant_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw
         return None;
     }
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, grid.positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nor);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
     mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tan);
@@ -2290,6 +2302,9 @@ fn quadrant_layers(layers: &[Layer], q: u8) -> Vec<(usize, &Layer)> {
 pub struct QuadMeshes {
     base: Option<Mesh>,
     layers: HashMap<usize, Mesh>,
+    // Only on redraw of an already-folded quadrant. A material failure
+    // can still recover the exact separately blended meshes from these.
+    deferred: Vec<(usize, Vec<f32>)>,
     folded: Option<Mesh>,
 }
 
@@ -2297,12 +2312,34 @@ pub struct QuadMeshes {
 /// cell is read ahead, or when 4 × 4 near redraws a quadrant at another level,
 /// `crate::terrain_lod`).
 pub fn build_quadrant(land: &Land, surface: &Surface, layers: &[Layer], q: u8, draw: QuadrantDraw, origin: Vec2, tile: f32) -> QuadMeshes {
+    prepare_quadrant(land, surface, layers, q, draw, (origin, tile), false)
+}
+
+/// The initial spawn resolved these same textures and materials. A successful
+/// fold is a hint only. The render-side choice remains in quadrant_draws.
+pub(crate) fn redraw_quadrant(src: &TerrainSource, q: u8, draw: QuadrantDraw) -> QuadMeshes {
+    prepare_quadrant(&src.land, &src.surface, &src.layers, q, draw, (src.origin, src.tile), src.folded[q as usize])
+}
+
+fn restore_layers(base: &Mesh, layers: &mut HashMap<usize, Mesh>, deferred: Vec<(usize, Vec<f32>)>) {
+    for (i, alpha) in deferred {
+        if let Some(mesh) = paint_base(base, &alpha) {
+            layers.insert(i, mesh);
+        }
+    }
+}
+
+fn prepare_quadrant(land: &Land, surface: &Surface, layers: &[Layer], q: u8, draw: QuadrantDraw, (origin, tile): (Vec2, f32), was_folded: bool) -> QuadMeshes {
     let mut out = QuadMeshes { base: quadrant_mesh_drawn(land, surface, q, draw, None, origin, tile), ..default() };
     let Some(base) = &out.base else { return out };
     let quad = quadrant_layers(layers, q);
     let sub = drawn_sub(surface, draw);
-    let alphas: Vec<Vec<f32>> = quad.iter().map(|(_, l)| refine_quad(&alpha_grid(l), sub)).collect();
-    for ((i, _), alpha) in quad.iter().zip(&alphas) {
+    let alphas: Vec<Vec<f32>> = quad.iter().map(|(_, l)| {
+        let grid = alpha_grid(l);
+        if sub == 1 { grid } else { refine_quad(&grid, sub) }
+    }).collect();
+    let deferred = if was_folded { folded_layers(tile).min(quad.len()) } else { 0 };
+    for ((i, _), alpha) in quad.iter().zip(&alphas).skip(deferred) {
         if let Some(mesh) = paint_base(base, alpha) {
             out.layers.insert(*i, mesh);
         }
@@ -2310,6 +2347,9 @@ pub fn build_quadrant(land: &Land, surface: &Surface, layers: &[Layer], q: u8, d
     if !alphas.is_empty() {
         let first: Vec<&[f32]> = alphas.iter().take(folded_layers(tile)).map(Vec::as_slice).collect();
         out.folded = Some(fold_base(base.clone(), &first, tile));
+        if deferred > 0 {
+            out.deferred = quad.iter().zip(alphas).take(deferred).map(|((i, _), alpha)| (*i, alpha)).collect();
+        }
     }
     out
 }
@@ -2431,6 +2471,8 @@ pub struct TerrainSource {
     pub land: Land,
     pub surface: Surface,
     pub layers: Vec<Layer>,
+    /// Which quadrants folded painted layers into their first draw.
+    pub folded: [bool; 4],
     pub origin: Vec2,
     pub tile: f32,
 }
@@ -2489,6 +2531,7 @@ pub struct TerrainSpawn {
     counted: bool,
     captured: Option<crate::terrain_surface::SurfaceCell>,
     overflow: usize,
+    folded: [bool; 4],
     entities: [Vec<Entity>; 4],
 }
 
@@ -2511,7 +2554,7 @@ impl TerrainSpawn {
         }
         let captured = capture.then(|| surface_cell(world, grid, &surface));
         let quads: Vec<(usize, QuadMeshes)> = quads.into_iter().enumerate().collect();
-        Self { grid, land, surface, drawn, quads: quads.into_iter(), draw, origin, tile, folds, counted, captured, overflow: 0, entities: Default::default() }
+        Self { grid, land, surface, drawn, quads: quads.into_iter(), draw, origin, tile, folds, counted, captured, overflow: 0, folded: [false; 4], entities: Default::default() }
     }
 
     /// The landscape and the cell's grid square (for the grass, world.rs).
@@ -2523,6 +2566,7 @@ impl TerrainSpawn {
         let near = NearDraw { commands: &mut *commands, cell, visibility: Visibility::Inherited, count: self.counted };
         let spawned = quadrant_draws(Some(near), world, &self.drawn, q as u8, meshes, self.tile, tm, self.folds, self.captured.as_mut());
         self.overflow += spawned.overflow;
+        self.folded[q] = spawned.folded;
         self.entities[q] = spawned.entities;
         self.quads.len() == 0
     }
@@ -2530,7 +2574,7 @@ impl TerrainSpawn {
     /// Every quadrant is in ([`TerrainSpawn::step`] said so): the capture, the 4 × 4 near
     /// hand-over and the landscape and surface for the grass.
     pub fn finish(self, commands: &mut Commands, cell: Entity, tm: &mut TerrainCtx) -> (Land, Surface) {
-        let Self { land, surface, drawn, draw, origin, tile, counted, captured, overflow, entities, quads, .. } = self;
+        let Self { land, surface, drawn, draw, origin, tile, counted, captured, overflow, folded, entities, quads, .. } = self;
         debug_assert_eq!(quads.len(), 0, "finished with quadrants left");
         // The first cell with layers past a folded group says how many it drew blended over
         // them (once a run; the smoke check that such layer draws exist at all).
@@ -2548,7 +2592,7 @@ impl TerrainSpawn {
         // 4 x 4 near (the run's choice, fixed before the first cell): the cell's quadrants are
         // redrawn by distance from what they were built from.
         if let Some(rule) = nvf_play::smooth_terrain::distance_rule().filter(|_| counted) {
-            let source = TerrainSource { land: land.clone(), surface: surface.clone(), layers: drawn, origin, tile };
+            let source = TerrainSource { land: land.clone(), surface: surface.clone(), layers: drawn, folded, origin, tile };
             tm.tm.cache.lod.get_or_insert_with(|| crate::terrain_lod::TerrainLod::new(rule)).add_cell(cell, std::sync::Arc::new(source), draw, entities);
         }
         (land, surface)
@@ -2720,6 +2764,7 @@ pub struct SpawnedQuadrant {
     /// Their meshes (for the swap's readiness check, `crate::terrain_lod`).
     pub meshes: Vec<AssetId<Mesh>>,
     pub overflow: usize,
+    folded: bool,
 }
 
 /// Spawn quadrant `q`'s meshes under `cell` with `visibility`; `count`: add them to the
@@ -2762,13 +2807,13 @@ impl NearDraw<'_, '_, '_> {
 #[allow(clippy::too_many_arguments)]
 fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer], q: u8, meshes: QuadMeshes, tile: f32, tm: &mut TerrainCtx, folds: bool, mut capture: Option<&mut crate::terrain_surface::SurfaceCell>) -> SpawnedQuadrant {
     use crate::terrain_surface::{CaptureDraw, CapturePath, CaptureSource, DetailBase, DetailCapture, SurfaceCaptureMaterial};
-    let QuadMeshes { base: mut base_mesh, layers: mut layer_meshes, folded } = meshes;
+    let QuadMeshes { base: mut base_mesh, layers: mut layer_meshes, deferred, folded } = meshes;
     let count = near.as_ref().is_some_and(|n| n.count);
     let most = folded_layers(tile);
     // The repeat for the shader to work the texture coordinate out with, 0 when the mesh
     // carries the coordinate.
     let shader_tile = if most == FOLDED_LAYERS { tile } else { 0.0 };
-    let mut out = SpawnedQuadrant { entities: Vec::new(), meshes: Vec::new(), overflow: 0 };
+    let mut out = SpawnedQuadrant { entities: Vec::new(), meshes: Vec::new(), overflow: 0, folded: false };
     let base = drawn.iter().rev().find(|l| l.base && l.quadrant == q);
     if base.is_none() && count {
         tm.tm.cache.quadrants_without_base += 1;
@@ -2817,7 +2862,11 @@ fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer]
             }
         }
         blended_from = n;
+        out.folded = n > 0;
     } else {
+        if let Some(base) = &base_mesh {
+            restore_layers(base, &mut layer_meshes, deferred);
+        }
         let mat = tm.base_material(tex);
         if let Some(mesh) = base_mesh {
             if let Some(surface) = capture.as_deref_mut() {
@@ -5162,6 +5211,44 @@ mod tests {
                 assert_eq!(paint_base(&base, &fine), layer);
                 assert!(paint_base(&base, &vec![0.0; fine.len()]).is_none());
                 assert_eq!(base, quadrant_mesh_drawn(&land, &surface, q, draw, None, origin, 256.0).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn redrawing_folded_paint_keeps_overflow_and_can_restore_every_layer() {
+        let land = hilly_land();
+        let surface = smoothed_with(&land, fnv_world::land_surface::SmoothParams::DEFAULT);
+        let layers: Vec<_> = (0..9).map(|layer| Layer {
+            quadrant: 1, texture: Some(layer as u32), layer, base: false,
+            alpha: if layer == 2 { Vec::new() } else { vec![(2 + layer as u16, 0.8), (51, 0.25)] },
+        }).collect();
+        for tile in [256.0, 300.0] {
+            for draw in [QuadrantDraw::FULL, QuadrantDraw::HALF, QuadrantDraw::QUARTER] {
+                let expected = build_quadrant(&land, &surface, &layers, 1, draw, Vec2::ZERO, tile);
+                let mut got = prepare_quadrant(&land, &surface, &layers, 1, draw, (Vec2::ZERO, tile), true);
+                assert_eq!(got.base, expected.base);
+                assert_eq!(got.folded, expected.folded);
+                assert_eq!(got.deferred.len(), folded_layers(tile));
+                for (k, v) in &expected.layers {
+                    assert_eq!(got.layers.get(k), (*k >= folded_layers(tile)).then_some(v));
+                }
+                restore_layers(got.base.as_ref().unwrap(), &mut got.layers, got.deferred);
+                assert_eq!(got.layers, expected.layers);
+            }
+        }
+    }
+
+    #[test]
+    fn opacity_tables_match_the_stored_triangles_at_every_vertex() {
+        let grid: Vec<_> = (0..QUAD_SIDE * QUAD_SIDE).map(|k| (k * 83 % 257) as f32 / 256.0).collect();
+        for sub in [1, 2, 3, 4] {
+            let qs = quad_side(sub);
+            let refined = refine_quad(&grid, sub);
+            assert_eq!(refined.len(), qs * qs);
+            for (v, &sample) in refined.iter().enumerate() {
+                let expected: f32 = stored_weights(v / qs, v % qs, sub, QUAD_SIDE).iter().map(|&(k, w)| w * grid[k]).sum();
+                assert_eq!(sample.to_bits(), expected.to_bits());
             }
         }
     }

@@ -182,7 +182,7 @@ pub enum ClusterableObjects {
 pub struct ClusterVisibilityClass;
 
 /// All objects that potentially intersect a single cluster.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct ObjectsInClusterCpu {
     /// A list of all clusterable objects that are potentially visible from this
     /// view.
@@ -196,7 +196,7 @@ pub struct ObjectsInClusterCpu {
 ///
 /// Note that `reflection_probes` and `irradiance_volumes` won't be clustered if
 /// fewer than 3 SSBOs are available, which usually means on WebGL 2.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct ClusterableObjectCounts {
     /// The number of point lights in the cluster.
     pub point_lights: u32,

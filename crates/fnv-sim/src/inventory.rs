@@ -150,7 +150,9 @@ impl Pick {
 /// plain group (if any) first.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Stack {
-    groups: Vec<(Extra, i32)>,
+    // A stack usually has just one distinct set of extra data.
+    // Spill to a vector on the second group, preserving arrival order.
+    groups: smallvec::SmallVec<[(Extra, i32); 1]>,
 }
 
 impl Stack {
@@ -168,6 +170,18 @@ impl Stack {
 
     /// Take up to `n` of the units `pick` names, in removal order; returns what was taken.
     fn take(&mut self, mut n: i32, pick: Pick) -> Vec<(Extra, i32)> {
+        // No index list or sort is needed when there is only one choice.
+        if let [g] = self.groups.as_mut_slice() {
+            if n <= 0 || !g.0.picked(pick) {
+                if g.1 <= 0 { self.groups.clear(); }
+                return Vec::new();
+            }
+            let t = g.1.min(n);
+            let result = (g.0, t);
+            g.1 -= t;
+            if g.1 == 0 { self.groups.clear(); }
+            return vec![result];
+        }
         let mut order: Vec<usize> = (0..self.groups.len()).filter(|&i| self.groups[i].0.picked(pick)).collect();
         order.sort_by_key(|&i| (self.groups[i].0.equipped, !self.groups[i].0.is_plain()));
         let mut out = Vec::new();
@@ -186,8 +200,8 @@ impl Stack {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(into = "BTreeMap<FormId, StackRepr>", from = "BTreeMap<FormId, StackRepr>")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "BTreeMap<FormId, StackRepr>")]
 pub struct Inventory {
     items: BTreeMap<FormId, Stack>,
     /// Sorted list of equipped item base FormIDs (one entry per equipped group, in FormID
@@ -234,21 +248,20 @@ struct GroupRepr {
     extra: Extra,
 }
 
-impl From<Inventory> for BTreeMap<FormId, StackRepr> {
-    fn from(inv: Inventory) -> Self {
-        inv.items
-            .into_iter()
-            .map(|(id, s)| {
-                let r = match s.groups.as_slice() {
-                    [(e, n)] if e.is_plain() => StackRepr::Plain(*n),
-                    g => StackRepr::Detailed {
-                        count: s.total(),
-                        groups: g.iter().map(|&(extra, count)| GroupRepr { count, extra }).collect(),
-                    },
-                };
-                (id, r)
-            })
-            .collect()
+/// Emit the same ordered map and per-stack representation directly. Serde's
+/// `into` path cloned every group and built a second map on the save worker.
+impl Serialize for Inventory {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.items.iter().map(|(&id, s)| {
+            let repr = match s.groups.as_slice() {
+                [(e, n)] if e.is_plain() => StackRepr::Plain(*n),
+                groups => StackRepr::Detailed {
+                    count: s.total(),
+                    groups: groups.iter().map(|&(extra, count)| GroupRepr { count, extra }).collect(),
+                },
+            };
+            (id, repr)
+        }))
     }
 }
 
@@ -843,6 +856,56 @@ pub fn unequipped(groups: Vec<(Extra, i32)>) -> Vec<(Extra, i32)> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn single_group_matches_spilled_stacks_and_keeps_the_saved_copy_independent() {
+        let key = FormId(7);
+        let mut game = Inventory::new();
+        game.add(key, 2);
+        assert!(!game.items[&key].groups.spilled());
+        let wire = serde_json::to_vec(&game).unwrap();
+        assert_eq!(wire, serde_json::to_vec(&BTreeMap::from([(key, 2)])).unwrap());
+        let saved = game.clone();
+        let worn = Extra { condition: Some(0.5), equipped: true, ..Default::default() };
+        game.add_extra(key, 1, worn);
+        assert!(game.items[&key].groups.spilled());
+        assert_eq!(game.take(key, 2), vec![(Extra::default(), 2)]);
+        let revs = (game.revision(), game.equipped_revision());
+        assert!(game.take_at(key, 1, Pick::at(Some(0.6))).is_empty());
+        assert!(game.take(key, 0).is_empty());
+        assert_eq!((game.revision(), game.equipped_revision()), revs);
+        assert!(game.is_equipped(key));
+        assert_eq!(game.take(key, 9), vec![(worn, 1)]);
+        assert!(game.is_empty());
+        assert!(!game.is_equipped(key));
+        assert_eq!(serde_json::to_vec(&saved).unwrap(), wire);
+        let mut planted = Inventory::new();
+        planted.add_extra(key, 1, Extra { live: true, ..Default::default() });
+        assert!(planted.take(key, 1).is_empty());
+        assert_eq!(planted.live_count(key), 1);
+    }
+
+    #[test]
+    fn compact_inventory_encoding_preserves_order_and_legacy_group_details() {
+        let key = FormId(12);
+        let other = FormId(4);
+        let owned = Extra { condition: Some(0.75), owner: Some(FormId(90)), mods: 3, magazine: Some(0), ..Default::default() };
+        let mut game = Inventory::new();
+        game.add_extra(key, 1, owned);
+        game.add(other, 2);
+        game.add(key, 5);
+        let expected = BTreeMap::from([
+            (other, StackRepr::Plain(2)),
+            (key, StackRepr::Detailed { count: 6, groups: vec![
+                GroupRepr { count: 5, extra: Extra::default() },
+                GroupRepr { count: 1, extra: owned },
+            ] }),
+        ]);
+        let bytes = serde_json::to_vec(&expected).unwrap();
+        assert_eq!(serde_json::to_vec(&game).unwrap(), bytes);
+        assert_eq!(serde_json::from_slice::<Inventory>(&bytes).unwrap(), game);
+    }
+
 
     #[test]
     fn perk_weight_rules_halve_light_items_and_heavy_weapons() {

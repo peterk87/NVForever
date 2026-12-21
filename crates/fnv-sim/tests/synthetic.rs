@@ -455,6 +455,36 @@ fn id(x: u32) -> FormId {
 // ---- loaders --------------------------------------------------------------------
 
 #[test]
+fn a_copy_of_the_authored_forms_keeps_the_tables_but_not_runtime_patches() {
+    let source = fixture().forms;
+    let mut patched = source.bases[&id(STIMPAK)].clone();
+    patched.edid = Some("PatchedStim".to_string());
+    source.upsert_runtime_base(patched);
+    source.add_runtime_leveled_item(id(LL_LOOT), 7, source.leveled(id(LL_LOOT)).unwrap().entries[0]);
+    let mut copy = source.clone_authored();
+    let expected = fixture().forms;
+    assert_eq!(copy.sigs, expected.sigs);
+    assert_eq!(copy.edids, expected.edids);
+    assert_eq!(copy.bases, expected.bases);
+    assert_eq!(copy.globals, expected.globals);
+    assert_eq!(copy.settings, expected.settings);
+    assert_eq!(copy.setting_names, expected.setting_names);
+    assert_eq!(copy.zones, expected.zones);
+    assert_eq!(copy.issues.to_json(), expected.issues.to_json());
+    assert_eq!(copy.by_edid("PatchedStim"), None);
+    assert_eq!(source.by_edid("PatchedStim"), Some(id(STIMPAK)));
+    assert!(copy.runtime_leveled_entries(id(LL_LOOT)).is_empty());
+    assert_eq!(source.runtime_leveled_entries(id(LL_LOOT)).len(), 1);
+    copy.globals.insert(id(0x150), 17.0);
+    assert_eq!(source.globals[&id(0x150)], 42.0);
+    let mut local = copy.bases[&id(CAPS)].clone();
+    local.edid = Some("PrivateCaps".to_string());
+    copy.upsert_runtime_base(local);
+    assert_eq!(source.by_edid("PrivateCaps"), None);
+    assert_eq!(copy.by_edid("PrivateCaps"), Some(id(CAPS)));
+}
+
+#[test]
 fn forms_load_through_the_schema() {
     let f = fixture();
     assert!(f.forms.issues.is_empty(), "{:?}", f.forms.issues.to_json());
@@ -475,6 +505,47 @@ fn forms_load_through_the_schema() {
     assert!(matches!(f.forms.get(id(0x7)).unwrap().data, BaseData::Actor(_)));
     assert_eq!(f.forms.setting_f32("FAVDCARRYWEIGHTSBASE"), Some(150.0));
     assert_eq!(f.forms.settings["soverencumbered"], fnv_sim::settings::Setting::Str("Too heavy".into()));
+}
+
+#[test]
+fn placement_projection_keeps_extra_fields_and_defers_to_changed_schemas() {
+    use fnv_esm::schema::TypeDef;
+    use fnv_world::placed::{placement, PlacementDecoder};
+
+    let pos = [-0.0, 13.5, -99.0];
+    let scale = 0.75_f32;
+    let other = Subrecord { sig: *b"XOWN", data: STIMPAK.to_le_bytes().to_vec(), extended: true };
+    let rot = [0.5, 0.0, 1.0];
+    let pose = sub(b"DATA", posrot(pos, rot));
+    let name = sub(b"NAME", STIMPAK.to_le_bytes().to_vec());
+    let bytes = [
+        tes4(),
+        record(b"REFR", 0, 0x1010, &[pose.clone(), other.clone(), name.clone(), sub(b"XSCL", scale.to_le_bytes().to_vec())]),
+        record(b"REFR", 0, 0x1011, &[name.clone(), pose.clone()]),
+        record(b"REFR", 0, 0x1012, &[name.clone(), pose.clone(), name.clone()]),
+        record(b"REFR", 0, 0x1013, &[name.clone(), sub(b"DATA", posrot([f32::NAN; 3], rot))]),
+        record(b"REFR", 0, 0x1014, &[name, sub(b"DATA", vec![0; 23])]),
+    ].concat();
+    let plugins = [Plugin::parse(&bytes, "Test.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let mut s = schema();
+    let decoder = PlacementDecoder::new(&s);
+    let read = |fid| decoder.read(&lo, 0, lo.winner(fid).unwrap().1);
+    let p = read(0x1010).unwrap();
+    assert_eq!(p.base, STIMPAK);
+    assert_eq!(p.position.map(f32::to_bits), pos.map(f32::to_bits));
+    assert_eq!(p.rotation, rot);
+    assert_eq!(p.scale, Some(scale));
+    assert_eq!(p.other.subs, [other]);
+    assert_eq!(read(0x1011).unwrap().scale, None);
+    assert_eq!(placement(&lo, &s, 0x1011).unwrap().scale, 1.0);
+    for id in 0x1012..=0x1014 {
+        assert!(read(id).is_none());
+    }
+    let TypeDef::Struct(axes) = s.types.get_mut("Vec3f").unwrap() else { panic!() };
+    axes.swap(0, 1);
+    assert!(PlacementDecoder::new(&s).read(&lo, 0, lo.winner(0x1010).unwrap().1).is_none());
+    assert_eq!(placement(&lo, &s, 0x1010).unwrap().position, [pos[1], pos[0], pos[2]]);
 }
 
 #[test]

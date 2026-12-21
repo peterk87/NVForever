@@ -447,7 +447,7 @@ impl Game<'_> {
     /// The placed actors that start dead, in FormID order.
     fn placed_corpses(&self) -> Vec<FormId> {
         let placed = self.world.placed;
-        placed.refs.keys().copied().filter(|&r| self.starts_dead(r)).collect()
+        placed.refs.actor_bases().iter().map(|&(r, _)| r).filter(|&r| self.starts_dead(r)).collect()
     }
 
     /// [`Game::lay_out_corpses`] for the placed corpses a loaded save does not know

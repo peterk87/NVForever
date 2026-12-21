@@ -4891,6 +4891,12 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             continue;
         };
 
+        // NVForever: a late pass has no draw without occlusion culling
+        // (see view_shadow_pass). Skip its indirect build and counter reset too.
+        if IS_LATE && !occlusion_culling {
+            continue;
+        }
+
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root
         // views, and this shadow view isn't a root view.
@@ -4912,6 +4918,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
                 } else {
                     &preprocess_pipelines.early_phase
                 },
+                NvfIndirectPass::Shadow,
                 if IS_LATE {
                     "late_view_shadow_indirect_parameters_building"
                 } else {
@@ -4976,6 +4983,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
                     indirect_parameters_buffers.as_deref(),
                     build_indirect_parameters_metadata,
                     &preprocess_pipelines.early_phase,
+                    NvfIndirectPass::Shadow,
                     "early_hosted_shadow_indirect_parameters_building",
                 );
             }

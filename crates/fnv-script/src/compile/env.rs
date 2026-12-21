@@ -13,6 +13,8 @@ use std::collections::HashMap;
 #[derive(Debug, Clone)]
 struct Def {
     plugin: usize,
+    /// Earlier definition in this form's chain, or usize::MAX.
+    previous: usize,
     sig: [u8; 4],
     edid: Option<String>,
     /// `SCRI` (global).
@@ -43,7 +45,10 @@ const ENGINE_FORM_LIMIT: u32 = 0x0000_0800;
 pub struct LoadOrderIndex<'a> {
     lo: &'a LoadOrder<'a>,
     visible: Vec<Vec<bool>>,
-    defs: HashMap<u32, Vec<Def>>,
+    /// Most forms have only one definition. Link the exceptions in
+    /// reverse load order, with no separate allocation per FormID.
+    defs: Vec<Def>,
+    latest: HashMap<u32, usize>,
     /// Lower-case Editor ID → FormIDs that carry it, in load order.
     edids: HashMap<String, Vec<u32>>,
     /// Script FormID → (plugin, variables), in load order.
@@ -62,6 +67,18 @@ fn acbs_template_script(data: &[u8]) -> bool {
 
 impl<'a> LoadOrderIndex<'a> {
     pub fn build(lo: &'a LoadOrder<'a>, units: &[ScriptUnit]) -> LoadOrderIndex<'a> {
+        Self::build_with_plain_land(lo, units, &HashMap::new())
+    }
+
+    /// Like Self::build, with previously checked LAND records. A supplied
+    /// record must parse successfully and contain neither EDID nor SCRI.
+    /// Keep its type and visibility. An override or duplicate with the
+    /// same FormID may have a different name, script or parse result.
+    pub fn build_with_plain_land(
+        lo: &'a LoadOrder<'a>,
+        units: &[ScriptUnit],
+        plain_land: &HashMap<u32, &fnv_esm::Record>,
+    ) -> LoadOrderIndex<'a> {
         let n = lo.plugins.len();
         let visible = (0..n)
             .map(|i| {
@@ -73,15 +90,18 @@ impl<'a> LoadOrderIndex<'a> {
                 v
             })
             .collect();
-        let read: Vec<(u32, Def)> = (0..n)
+        let read: Vec<Vec<(u32, Def)>> = (0..n)
             .into_par_iter()
-            .flat_map_iter(|pi| {
+            .map(|pi| {
                 lo.records[pi]
                     .par_iter()
                     .filter_map(|r| {
                         let form = lo.to_global(pi, r.header.form_id)?;
+                        let mut d = Def { plugin: pi, previous: usize::MAX, sig: r.header.sig, edid: None, script: None, base: None, template: None, template_script: false };
+                        if r.header.sig == *b"LAND" && plain_land.get(&form).is_some_and(|&p| std::ptr::eq(p, *r)) {
+                            return Some((form, d));
+                        }
                         let actor = matches!(&r.header.sig, b"NPC_" | b"CREA");
-                        let mut d = Def { plugin: pi, sig: r.header.sig, edid: None, script: None, base: None, template: None, template_script: false };
                         r.visit_subrecords(|sig, data| match sig {
                             b"EDID" if d.edid.is_none() => d.edid = Some(fnv_util::text::decode_z(data)),
                             b"SCRI" if d.script.is_none() => d.script = formid(data).and_then(|l| lo.to_global(pi, l)),
@@ -98,19 +118,22 @@ impl<'a> LoadOrderIndex<'a> {
                     .collect::<Vec<_>>()
             })
             .collect();
-        let mut defs: HashMap<u32, Vec<Def>> = HashMap::new();
+        // The outer parallel map is indexed, so these lists are in
+        // plugin order. Preserve file order for same-plugin duplicates.
+        let mut defs = Vec::with_capacity(read.iter().map(Vec::len).sum());
+        let mut latest = HashMap::with_capacity(lo.index.len());
         let mut edids: HashMap<String, Vec<u32>> = HashMap::new();
-        for (form, d) in read {
+        for (form, mut d) in read.into_iter().flatten() {
             if let Some(e) = &d.edid {
                 let v = edids.entry(e.to_ascii_lowercase()).or_default();
                 if !v.contains(&form) {
                     v.push(form);
                 }
             }
-            defs.entry(form).or_default().push(d);
-        }
-        for v in defs.values_mut() {
-            v.sort_by_key(|d| d.plugin);
+            if let Some(prev) = latest.insert(form, defs.len()) {
+                d.previous = prev;
+            }
+            defs.push(d);
         }
         let mut scripts: HashMap<u32, Vec<(usize, Vec<VarDecl>)>> = HashMap::new();
         for u in units {
@@ -118,7 +141,7 @@ impl<'a> LoadOrderIndex<'a> {
                 scripts.entry(*form).or_default().push((pi, u.variables.clone()));
             }
         }
-        LoadOrderIndex { lo, visible, defs, edids, scripts }
+        LoadOrderIndex { lo, visible, defs, latest, edids, scripts }
     }
 
     /// The names as plugin `plugin` (an index into the load order) sees them.
@@ -130,8 +153,13 @@ impl<'a> LoadOrderIndex<'a> {
         self.lo.plugins.iter().position(|p| p.name == name)
     }
 
+    fn versions(&self, form: u32) -> impl Iterator<Item = &Def> {
+        let last = self.latest.get(&form).map(|&i| &self.defs[i]);
+        std::iter::successors(last, |d| self.defs.get(d.previous))
+    }
+
     fn def(&self, form: u32, viewer: usize) -> Option<&Def> {
-        self.defs.get(&form)?.iter().rev().find(|d| self.visible[viewer][d.plugin] || (form < ENGINE_FORM_LIMIT && d.plugin == 0))
+        self.versions(form).find(|d| self.visible[viewer][d.plugin] || (form < ENGINE_FORM_LIMIT && d.plugin == 0))
     }
 
     /// Every record the winning plugin holds under `form`, last first. A plugin can hold
@@ -142,7 +170,7 @@ impl<'a> LoadOrderIndex<'a> {
     /// name and the script through the record that carries them, not only the last.
     fn defs_here(&self, form: u32, viewer: usize) -> impl Iterator<Item = &Def> {
         let last = self.def(form, viewer).map(|d| d.plugin);
-        self.defs.get(&form).into_iter().flat_map(|v| v.iter().rev()).filter(move |d| Some(d.plugin) == last)
+        self.versions(form).filter(move |d| Some(d.plugin) == last)
     }
 
     /// The script an actor base (`NPC_`/`CREA`) runs as `viewer` sees it: follow `TPLT`

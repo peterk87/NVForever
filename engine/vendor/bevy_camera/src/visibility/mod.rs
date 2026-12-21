@@ -736,6 +736,61 @@ fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoC
     });
 }
 
+// Entity::Ord in Bevy 0.20 compares the complete to_bits() value. A counting
+// pass is useful when the range is narrow enough, as in exterior camera lists.
+fn order_visible(entities: &mut [Entity], scratch: &mut Vec<Entity>) {
+    if entities.len() < 768 || entities.len() > usize::from(u16::MAX) {
+        entities.sort_unstable();
+        return;
+    }
+    const BUCKETS: usize = 2048;
+    let low = |bits: u64| (bits as usize) & (BUCKETS - 1);
+    let high = |bits: u64| {
+        let generation = bits >> 32;
+        let prefix = (generation << 5) | ((bits >> 11) & 31);
+        prefix.min((BUCKETS - 1) as u64) as usize
+    };
+    let mut first = [0u16; BUCKETS];
+    let mut second = [0u16; BUCKETS];
+    let start = entities[0].to_bits();
+    // Only omit constant bits of the index. Use Bevy's regular sort for
+    // wide worlds or a list dominated by very large generation numbers.
+    if entities.iter().any(|e| (e.to_bits() ^ start) & 0xffff_0000 != 0)
+        || (start >> 32 >= 64 && entities[entities.len() / 2].to_bits() >> 32 >= 64)
+    {
+        entities.sort_unstable();
+        return;
+    }
+    for entity in entities.iter() {
+        let bits = entity.to_bits();
+        first[low(bits)] += 1;
+        second[high(bits)] += 1;
+    }
+    let (mut a, mut b) = (0, 0);
+    for (left, right) in first.iter_mut().zip(&mut second) {
+        let left_end = a + *left;
+        let right_end = b + *right;
+        *left = a;
+        *right = b;
+        (a, b) = (left_end, right_end);
+    }
+    let tail = usize::from(second[BUCKETS - 1]);
+    scratch.resize(entities.len(), Entity::PLACEHOLDER);
+    for &entity in entities.iter() {
+        let slot = &mut first[low(entity.to_bits())];
+        scratch[usize::from(*slot)] = entity;
+        *slot += 1;
+    }
+    for &entity in scratch.iter() {
+        let slot = &mut second[high(entity.to_bits())];
+        entities[usize::from(*slot)] = entity;
+        *slot += 1;
+    }
+    // Generations >= 64 share the final bucket with generation 63's
+    // final index block. Restore the full order inside that bucket.
+    entities[tail..].sort_unstable();
+}
+
 /// System updating the visibility of entities, other than those that have opted
 /// out of CPU culling, each frame.
 ///
@@ -746,7 +801,8 @@ fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoC
 /// To ensure that an entity is checked for visibility, make sure that it has a
 /// [`VisibilityClass`] component and that that component is nonempty.
 pub fn check_visibility_cpu_culling(
-    mut thread_queues: Local<Parallel<TypeIdHashMap<Vec<Entity>>>>,
+    mut thread_queues: Local<Parallel<(TypeIdHashMap<Vec<Entity>>, Vec<Entity>)>>,
+    mut scratch: Local<Vec<Entity>>,
     mut view_query: Query<(
         Entity,
         &mut VisibleEntities,
@@ -822,17 +878,7 @@ pub fn check_visibility_cpu_culling(
                 // If we have an aabb or a bounding sphere, do frustum culling
                 if !no_frustum_culling && !no_cpu_culling_camera {
                     if let Some(model_aabb) = maybe_model_aabb {
-                        let world_from_local = transform.affine();
-                        let model_sphere = Sphere {
-                            center: world_from_local.transform_point3a(model_aabb.center),
-                            radius: transform.radius_vec3a(model_aabb.half_extents),
-                        };
-                        // Do quick sphere-based frustum culling
-                        if !frustum.intersects_sphere(&model_sphere, false) {
-                            return;
-                        }
-                        // Do aabb-based frustum culling
-                        if !frustum.intersects_obb(model_aabb, &world_from_local, true, false) {
+                        if !camera_accepts_box(frustum, model_aabb, transform) {
                             return;
                         }
                     } else if let Some(model_sphere) = maybe_model_sphere
@@ -852,7 +898,13 @@ pub fn check_visibility_cpu_culling(
                 if let Some(visibility_class) = visibility_class {
                     // Add the entity to the queue for all visibility classes the entity is in.
                     for visibility_class_id in visibility_class.iter() {
-                        queue.entry(*visibility_class_id).or_default().push(entity);
+                        // 3D meshes normally account for the entire camera list.
+                        // Retain the per-class map for all other renderables.
+                        if *visibility_class_id == TypeId::of::<Mesh3d>() {
+                            queue.1.push(entity);
+                        } else {
+                            queue.0.entry(*visibility_class_id).or_default().push(entity);
+                        }
                     }
                 }
             },
@@ -861,7 +913,8 @@ pub fn check_visibility_cpu_culling(
         visible_entities.clear_all();
 
         // Drain all the thread queues into the `visible_entities` list.
-        for class_queues in thread_queues.iter_mut() {
+        for (class_queues, meshes) in thread_queues.iter_mut() {
+            visible_entities.get_mut(TypeId::of::<Mesh3d>()).append(meshes);
             for (class, entities) in class_queues {
                 visible_entities.get_mut(*class).append(entities);
             }
@@ -870,9 +923,42 @@ pub fn check_visibility_cpu_culling(
         // The list must be sorted in order for the O(n) diffing algorithm that
         // visibility determination uses to work, so do that now.
         for visible_entities in visible_entities.entities.values_mut() {
-            visible_entities.sort_unstable();
+            order_visible(visible_entities, &mut scratch);
         }
     }
+}
+
+/// The same five planes and two inclusive rejection tests used by the camera.
+/// With nonnegative half extents, both radii are nonnegative. A plane whose
+/// centre distance is positive cannot reject the box. Only compute the radii
+/// at a plane that could still reject. Keep both tests, including the sphere
+/// test for scaled and sheared input where the radii need not agree.
+#[inline]
+fn camera_accepts_box(frustum: &Frustum, aabb: &Aabb, transform: &GlobalTransform) -> bool {
+    let world_from_local = transform.affine();
+    let center = world_from_local.transform_point3a(aabb.center);
+    if !aabb.half_extents.cmpge(bevy_math::Vec3A::ZERO).all() {
+        // Preserve the old behavior for nonstandard input.
+        let sphere = Sphere {
+            center,
+            radius: transform.radius_vec3a(aabb.half_extents),
+        };
+        return frustum.intersects_sphere(&sphere, false)
+            && frustum.intersects_obb(aabb, &world_from_local, true, false);
+    }
+
+    let center = center.extend(1.0);
+    // Camera culling includes the near plane and omits the far plane.
+    for plane in &frustum.half_spaces[..5] {
+        let d = plane.normal_d().dot(center);
+        if d <= 0.0
+            && (d + transform.radius_vec3a(aabb.half_extents) <= 0.0
+                || d + aabb.relative_radius(&plane.normal(), &world_from_local.matrix3) <= 0.0)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Updates the visibility of entities marked with [`NoCpuCulling`].
@@ -945,6 +1031,83 @@ pub fn add_visibility_class<C>(
 mod test {
     use super::*;
     use bevy_app::prelude::*;
+
+    #[test]
+    fn lazy_radii_preserve_the_sphere_and_box_boundaries() {
+        use bevy_math::{Mat4, Vec3A, Vec4};
+        use bevy_shape::{HalfSpace, ViewFrustum};
+
+        let equations = [
+            Vec4::new(1.0, 0.0, 0.0, 4.0),
+            Vec4::new(-1.0, 0.0, 0.0, 4.0),
+            Vec4::new(0.0, 1.0, 0.0, 3.0),
+            Vec4::new(0.0, -1.0, 0.0, 3.0),
+            Vec4::new(0.0, 0.0, -1.0, 1.0),
+            Vec4::new(0.0, 0.0, 1.0, 1.0),
+        ];
+        let frustum = Frustum(ViewFrustum { half_spaces: equations.map(HalfSpace::new) });
+        for x in [-5.00001, -5.0, -4.99999, -4.0, 0.0, 4.0, 4.99999, 5.0, 5.00001] {
+            for z in [-100.0, 0.0, 1.0, 2.0, 2.00001] {
+                for skew in [-1.0, 0.0, 0.75] {
+                    let t = GlobalTransform::from(Mat4::from_cols(
+                        Vec4::X, Vec4::new(skew, 1.0, 0.0, 0.0), -Vec4::Z, Vec4::new(x, 0.0, z, 1.0),
+                    ));
+                    for h in [Vec3A::ONE, Vec3A::ZERO, Vec3A::new(-1.0, 1.0, 1.0)] {
+                        let aabb = Aabb { center: Vec3A::ZERO, half_extents: h };
+                        let m = t.affine();
+                        let sphere = Sphere { center: m.transform_point3a(aabb.center), radius: t.radius_vec3a(h) };
+                        let previous = frustum.intersects_sphere(&sphere, false)
+                            && frustum.intersects_obb(&aabb, &m, true, false);
+                        assert_eq!(camera_accepts_box(&frustum, &aabb, &t), previous);
+                    }
+                }
+            }
+        }
+    }
+
+
+    #[test]
+    fn camera_order_matches_entity_ord_with_recycled_and_wide_ids() {
+        use bevy_ecs::entity::{EntityGeneration, EntityIndex};
+        let mut scratch = Vec::new();
+        let mut state = 0x8765_0123u32;
+        for n in [0, 1, 767, 768, 4097, 12_999, 65_535, 65_536] {
+            for (max_index, max_generation) in [
+                (65535, 0),
+                (65535, 63),
+                (65535, 71),
+                (131071, 11),
+                (65535, u32::MAX),
+            ] {
+                let mut list = Vec::new();
+                for i in 0..n {
+                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let index = EntityIndex::from_raw_u32((state >> 7) & max_index).unwrap();
+                    let generation = if max_generation == u32::MAX {
+                        state
+                    } else {
+                        (state >> 12) % (max_generation + 1)
+                    };
+                    let entity = Entity::from_index_and_generation(
+                        index,
+                        EntityGeneration::from_bits(generation),
+                    );
+                    if i > 0 && i % 29 == 0 {
+                        list.push(list[i - 1]);
+                    } else {
+                        list.push(entity);
+                    }
+                }
+                let mut expected = list.clone();
+                expected.sort_unstable();
+                order_visible(&mut list, &mut scratch);
+                assert_eq!(list, expected);
+                list.reverse();
+                order_visible(&mut list, &mut scratch);
+                assert_eq!(list, expected);
+            }
+        }
+    }
 
     #[test]
     fn visibility_propagation() {

@@ -227,6 +227,19 @@ struct OwnerState {
     ordinal: u32,
 }
 
+/// A reader for one schema. One clean SCHR can be reused for the same
+/// record type and bytes. No form mapping or owner data lives in the header.
+pub struct UnitReader<'s> {
+    schema: &'s Schema,
+    last: Option<([u8; 4], [u8; 20], Header, ScriptKind)>,
+}
+
+impl<'s> UnitReader<'s> {
+    pub fn new(schema: &'s Schema) -> Self {
+        Self { schema, last: None }
+    }
+}
+
 /// Read every unit embedded in one record. `to_global` maps a FormID local to the
 /// record's plugin into the load order.
 pub fn read_record(
@@ -244,6 +257,20 @@ pub fn read_record(
             return Vec::new();
         }
     };
+    read_record_parts(r, &subs, plugin, to_global, &mut UnitReader::new(schema), issues)
+}
+
+/// Read script units from a record's already parsed subrecords, in file order.
+pub fn read_record_parts(
+    r: &Record,
+    subs: &[fnv_esm::Subrecord],
+    plugin: &str,
+    to_global: &dyn Fn(u32) -> Option<u32>,
+    reader: &mut UnitReader<'_>,
+    issues: &mut ReadIssues,
+) -> Vec<ScriptUnit> {
+    let sig = r.header.sig;
+    let schema = reader.schema;
     if !subs.iter().any(|s| &s.sig == b"SCHR") {
         return Vec::new();
     }
@@ -311,7 +338,13 @@ pub fn read_record(
             bytes: Vec::new(),
             source: None,
         };
-        if let Some(h) = val(s, issues) {
+        // 20 is a cache key size, not an assumption about a plugin's schema.
+        // Longer and shorter headers take the normal decoder on every read.
+        let key = <[u8; 20]>::try_from(s.data.as_slice()).ok();
+        if let Some((_, _, header, kind)) = reader.last.filter(|(record, bytes, _, _)| *record == sig && Some(*bytes) == key) {
+            u.header = header;
+            u.kind = kind;
+        } else if let Some(h) = val(s, issues) {
             let n = |k: &str| h.get(k).and_then(Value::as_u64).unwrap_or(0) as u32;
             u.header = Header {
                 ref_count: n("ref_count"),
@@ -326,6 +359,11 @@ pub fn read_record(
                 Some(v) => ScriptKind::Other(v.as_u64().unwrap_or(0xFFFF) as u16),
                 None => ScriptKind::Other(0xFFFF),
             };
+            // A failed decode or one reporting trailing data must repeat its
+            // diagnostics with the correct unit owner at every occurrence.
+            if let Some(bytes) = key.filter(|_| issues.is_empty()) {
+                reader.last = Some((sig, bytes, u.header, u.kind));
+            }
         }
         i += 1;
         while i < subs.len() && UNIT_SUBS.contains(&&subs[i].sig) && &subs[i].sig != b"SCHR" {
@@ -412,4 +450,51 @@ pub fn read_load_order(lo: &LoadOrder<'_>, schema: &Schema) -> (Vec<ScriptUnit>,
         }
     }
     (all, issues)
+}
+
+#[cfg(test)]
+mod reuse_tests {
+    use super::*;
+    use fnv_esm::raw::{write_subrecords, RecordHeader, Subrecord};
+    use fnv_esm::schema::{Prim, TypeDef};
+
+    #[test]
+    fn reused_headers_preserve_owners_schema_overrides_and_diagnostics() {
+        let mut schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+        let mut override_header = schema.lookup(b"INFO", b"SCHR").unwrap().clone();
+        override_header.ty = TypeDef::Prim(Prim::U8);
+        schema.records.get_mut(b"INFO").unwrap().subrecords.insert(*b"SCHR", override_header);
+        let mut reader = UnitReader::new(&schema);
+        let mut header = [0u8; 20];
+        header[18] = 1;
+        for (index, sig) in [*b"SCPT", *b"SCPT", *b"INFO", *b"INFO", *b"SCPT", *b"SCPT"].into_iter().enumerate() {
+            if index == 4 {
+                header[4] = 1;
+            }
+            let sub = |sig: [u8; 4], data| Subrecord { sig, data, extended: false };
+            let mut parts = vec![sub(*b"SCHR", header.to_vec()), sub(*b"SCRO", 42u32.to_le_bytes().to_vec())];
+            if index == 5 {
+                parts.push(sub(*b"SCHR", vec![0; 3]));
+            }
+            let bytes = write_subrecords(&parts);
+            let form_id = index as u32 + 1;
+            let record = Record {
+                header: RecordHeader { sig, data_size: bytes.len() as u32, flags: 0, form_id, vc_info: 0, form_version: 15, vc_info2: 0 },
+                raw: bytes.into(),
+                offset: 0,
+            };
+            let map = |local| Some(local + 100 * form_id);
+            let mut single = ReadIssues::default();
+            let mut reused = ReadIssues::default();
+            let expected = read_record(&record, "Test.esp", &map, &schema, &mut single);
+            let actual = read_record_parts(&record, &parts, "Test.esp", &map, &mut reader, &mut reused);
+            assert_eq!(expected, actual);
+            assert_eq!(single.counts, reused.counts);
+            assert_eq!(single.samples, reused.samples);
+            assert_eq!(actual[0].refs, [RefSlot::Form(42 + 100 * form_id)]);
+            if sig == *b"INFO" || index == 5 {
+                assert!(!reused.is_empty());
+            }
+        }
+    }
 }

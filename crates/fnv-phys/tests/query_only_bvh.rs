@@ -87,3 +87,59 @@ fn a_group_with_no_members_and_no_mask_never_interacts() {
         }
     }
 }
+
+// An unchanged included leaf opposite a changed included one is still
+// eligible. A whole branch can be quiet for contacts even when most of
+// its leaves moved. Check this after both kinds of refit and re-insertion.
+#[test]
+fn changed_query_only_subtrees_do_not_hide_mixed_contacts() {
+    let mut tree = Bvh::new();
+    let mut work = BvhWorkspace::default();
+    let mut previous = Vec::new();
+    let mut kept = 0;
+    for round in 0..64u32 {
+        let mut current = Vec::new();
+        for i in 0..128u32 {
+            // The left group is mostly query-only. Move one contact leaf
+            // across both groups periodically, keeping other partners still.
+            if round != 0 && i >= 88 && i != 100 {
+                continue;
+            }
+            let x = if i == 100 {
+                (round % 20) as f32
+            } else {
+                (i / 8) as f32
+            };
+            let y = ((i + round) % 7) as f32 * 0.3;
+            let p = Vector::new(x, y, 0.0);
+            let r = Vector::splat(0.7);
+            let bounds = Aabb::new(p - r, p + r);
+            if round % 5 == 4 {
+                tree.reinsert_or_update_with_change_detection(bounds, i, 0.04);
+            } else {
+                tree.insert_or_update_partially(bounds, i, 0.04);
+            }
+            current.push(i);
+        }
+        if round % 8 == 0 {
+            tree.refit(&mut work);
+        } else {
+            tree.refit_partial(&previous, &current);
+        }
+        previous = current;
+        let include = |i: u32| i >= 88 || i == round;
+        let mut expected = Vec::new();
+        tree.traverse_bvtt_single_tree::<true>(&mut work, &mut |a, b| {
+            if include(a) && include(b) {
+                expected.push((a, b));
+            }
+        });
+        let mut filtered = Vec::new();
+        tree.traverse_bvtt_single_tree_filtered::<true>(&mut work, include, &mut |a, b| {
+            filtered.push((a, b))
+        });
+        assert_eq!(filtered, expected, "round {round}");
+        kept += filtered.len();
+    }
+    assert!(kept > 0);
+}

@@ -106,8 +106,34 @@ pub(super) unsafe fn solve_pass(
         // overflow stage) touch bodies no other concurrent constraint touches.
         let vs = unsafe { &mut *ctx.velocity_solver };
         let joints = unsafe { &mut *ctx.joint_constraints };
-        for row in ctx.joint_rows[joint_id].clone() {
-            let c = &mut joints.velocity_constraints[row];
+        let rows = &mut joints.velocity_constraints[ctx.joint_rows[joint_id].clone()];
+        // Each scalar builder emits consecutive rows for the same body pair. Keep
+        // those velocities local through the rows, in their original PGS order.
+        // A world attachment discards each write, and an aliased pair writes twice
+        // to one slot. Retain the per-row path for both and for one-row joints.
+        if rows.len() > 1 {
+            let a = rows[0].solver_vel1[0];
+            let b = rows[0].solver_vel2[0];
+            let count = vs.solver_bodies.vels.len();
+            if a != b && (a as usize) < count && (b as usize) < count {
+                let mut u = vs.solver_bodies.get_vel(a);
+                let mut v = vs.solver_bodies.get_vel(b);
+                for c in rows {
+                    debug_assert_eq!((c.solver_vel1[0], c.solver_vel2[0]), (a, b));
+                    if wo_bias {
+                        c.remove_bias_from_rhs();
+                    }
+                    if warmstart_joints {
+                        c.warmstart_generic(&mut u, &mut v);
+                    }
+                    c.solve_generic(&mut u, &mut v);
+                }
+                vs.solver_bodies.set_vel(a, u);
+                vs.solver_bodies.set_vel(b, v);
+                return;
+            }
+        }
+        for c in rows {
             if wo_bias {
                 c.remove_bias_from_rhs();
             }

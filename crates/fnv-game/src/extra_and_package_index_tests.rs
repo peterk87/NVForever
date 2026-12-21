@@ -403,8 +403,8 @@ fn check_package_actors(g: &mut Game, at: &str) {
     let expected = package_actors_by_definition(g);
     assert_eq!(g.package_actors(), expected, "{at}: as the extras stand");
     g.extra.refresh_index();
-    let packaged: std::collections::BTreeMap<FormId, bool> = g.extra.iter()
-        .filter_map(|(&r, e)| e.current_package.map(|_| (r, e.npc_weapon_mods_rolled))).collect();
+    let packaged: std::collections::BTreeMap<FormId, (bool, u32)> = g.extra.iter()
+        .filter_map(|(&r, e)| e.current_package.map(|_| (r, (e.npc_weapon_mods_rolled, e.rolls)))).collect();
     assert_eq!(g.extra.packaged_refs(), Some(&packaged), "{at}: the index");
     assert_eq!(g.package_actors(), expected, "{at}: with the index up to date");
 }
@@ -868,4 +868,147 @@ fn package_door_list_respects_location_on_a_repeat_visit() {
         assert_eq!(g.package_location_doors(A1, SCAN_PACKAGE), 1);
         assert!(!g.world.lock_of(THING).unwrap().locked);
     }
+}
+
+#[test]
+fn periodic_sources_follow_rolls_levels_lists_and_actor_overrides() {
+    use crate::data::{ActorDef, LeveledActorDef};
+    use fnv_script::vm::XVal;
+    use fnv_sim::zones::LevelAt;
+
+    let (mut data, forms, refs) = placed_actors_game();
+    let list = FormId(0x724);
+    let ordinary = FormId(0x725);
+    let restricted = FormId(0x726);
+    let npc = |no_low_level| ActorDef { sig: *b"NPC_", no_low_level, ..Default::default() };
+    data.actors.insert(ordinary, npc(false));
+    data.actors.insert(restricted, npc(true));
+    let child = data.actors.get_mut(&SCAN_NPC).unwrap();
+    child.template = Some(list);
+    child.template_base = true;
+    data.leveled_actors.insert(list, LeveledActorDef {
+        entries: vec![(1, ordinary), (5, restricted)],
+        counts: vec![1, 1],
+        ..Default::default()
+    });
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.script_cache_enabled = Some(true);
+    g.loaded_cells.clear();
+    g.extra.entry(B1).or_default().current_package = Some(SCAN_PACKAGE);
+    fn agrees(g: &mut Game) -> bool {
+        g.extra.refresh_index();
+        let expected = g.package_actors();
+        let first = g.periodic_actor_list();
+        assert_eq!(first, expected.into_iter().collect::<Vec<_>>());
+        assert_eq!(g.periodic_actor_list(), first);
+        first.contains(&B1)
+    }
+    g.world.set_level(B1, LevelAt::plain(1));
+    assert!(agrees(&mut g));
+    g.world.set_level(B1, LevelAt::plain(5));
+    assert!(!agrees(&mut g));
+    g.set_actor_base_flags(restricted, false, 0);
+    assert!(agrees(&mut g));
+    g.set_actor_base_flags(restricted, false, 1 << crate::actor_values::acbs::NO_LOW_LEVEL);
+    assert!(!agrees(&mut g));
+    g.world.set_level(B1, LevelAt { level: 5, all_levels: true });
+    let mut results = BTreeSet::new();
+    for roll in 0..64 {
+        g.extra.entry(B1).or_default().rolls = roll;
+        results.insert(agrees(&mut g));
+    }
+    assert_eq!(results.len(), 2);
+    g.world.set_level(B1, LevelAt::plain(5));
+    assert!(!agrees(&mut g));
+    for chance in [100, 0] {
+        crate::nvse_leveled::call(&mut g, "setchancenone", &[XVal::Ref(list.0), XVal::Num(f64::from(chance))]).unwrap().unwrap();
+        assert_eq!(agrees(&mut g), chance == 100);
+    }
+    // Replace a runtime definition while the actor, list, seed and level stay the same.
+    data.upsert_runtime_form_meta(SCAN_NPC, *b"NPC_", None, None, Some(ActorDef {
+        template: Some(ordinary), template_base: true, ..npc(false)
+    }));
+    assert!(agrees(&mut g));
+    g.world.unfix_level(B1);
+    assert!(agrees(&mut g));
+}
+
+#[test]
+fn periodic_sources_follow_actor_order_loaded_cells_and_changed_bases() {
+    use crate::data::ActorDef;
+    use fnv_sim::zones::LevelAt;
+
+    let (mut data, forms, refs) = placed_actors_game();
+    let restricted = FormId(0x727);
+    data.actors.insert(restricted, ActorDef { sig: *b"NPC_", no_low_level: true, ..Default::default() });
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.script_cache_enabled = Some(true);
+    g.loaded_cells.clear();
+    for id in [A2, B1, B2, B3] {
+        g.world.set_level(id, LevelAt::plain(1));
+        g.extra.entry(id).or_default().current_package = Some(SCAN_PACKAGE);
+    }
+    g.extra.refresh_index();
+    assert_eq!(g.periodic_actor_list(), [A2, B1, B2, B3]);
+    g.world.get(B1).unwrap().base = restricted;
+    assert_eq!(g.periodic_actor_list(), [A2, B2, B3]);
+    g.extra.remove(&A2);
+    g.extra.refresh_index();
+    assert_eq!(g.periodic_actor_list(), [B2, B3]);
+    g.loaded_cells.insert(SCAN_CELL_B);
+    assert_eq!(g.periodic_actor_list(), [B1, B2, B3]);
+    g.loaded_cells.clear();
+    for i in 0..80 {
+        g.world.set_level(FormId(0x3000 + i), LevelAt::plain(2));
+    }
+    assert_eq!(g.periodic_actor_list(), [B2, B3]);
+    g.script_cache_enabled = Some(false);
+    assert_eq!(g.periodic_actor_list(), [B2, B3]);
+}
+
+#[test]
+fn periodic_sources_track_materialized_cells_and_replaced_tables() {
+    use fnv_sim::zones::LevelAt;
+    let (mut data, forms, refs) = placed_actors_game();
+    let (other, _, _) = placed_actors_game();
+    let no_refs = RefTable::default();
+    data.actors.get_mut(&SCAN_NPC).unwrap().no_low_level = true;
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.script_cache_enabled = Some(true);
+    g.loaded_cells.clear();
+    g.world.set_level(B1, LevelAt::plain(4));
+    g.extra.entry(B1).or_default().current_package = Some(SCAN_PACKAGE);
+    g.extra.refresh_index();
+    fn contains(g: &mut Game) -> bool {
+        let live = g.package_actors();
+        let current = g.periodic_actor_list();
+        assert_eq!(current, live.into_iter().collect::<Vec<_>>());
+        assert_eq!(g.periodic_actor_list(), current);
+        current.contains(&B1)
+    }
+    assert!(!contains(&mut g));
+    // No materialized record, no revision change. Replacing immutable
+    // sources can change both the definition and the placement.
+    g.data = &other;
+    assert!(contains(&mut g));
+    g.world.placed = &no_refs;
+    assert!(!contains(&mut g));
+    g.world.placed = &refs;
+    g.data = &data;
+    assert!(!contains(&mut g));
+    g.world.get(B1).unwrap().cell = None;
+    assert!(contains(&mut g));
+    g.world.get(B1).unwrap().cell = Some(SCAN_CELL_B);
+    assert!(!contains(&mut g));
+    g.loaded_cells.insert(SCAN_CELL_A);
+    assert!(!contains(&mut g));
+    g.world.get(B1).unwrap().cell = Some(SCAN_CELL_A);
+    assert!(contains(&mut g));
+    g.loaded_cells.clear();
+    assert!(!contains(&mut g));
+    let mut next = World::new(&forms, &refs, SimConfig::default());
+    next.set_level(B1, LevelAt::plain(4));
+    next.get(B1).unwrap().cell = None;
+    g.world = next;
+    assert!(contains(&mut g));
 }

@@ -488,7 +488,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let high = g.package_actors();
             let mut actors: Vec<FormId> = match num(args, 1, -1.0) as i64 {
                 0 => high.into_iter().collect(),
-                3 => g.world.placed.refs.iter().filter(|(r, p)| matches!(&p.sig, b"ACHR" | b"ACRE") && !high.contains(r)).map(|(&r, _)| r).collect(),
+                3 => g.world.placed.refs.actor_bases().iter().map(|&(r, _)| r).filter(|r| !high.contains(r)).collect(),
                 _ => Vec::new(),
             };
             actors.sort();
