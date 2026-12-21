@@ -245,7 +245,12 @@ Off, everything above and the guest's limits are as they were.
    The host's Pip-Boy holds no guest: while one of its pages is open (inventory, stats, data,
    repair, weapon mods) the host's game sets it aside for the length of the guest's request and
    puts it back, sending no menu event, so the guest's lines are said through
-   (`Game::party_held`, `party_swap`). Any other host menu (a container, barter, wait, message
+   (`Game::party_held`, `party_swap`). When the guest's run leaves another menu open on the host
+   (a campfire's recipe menu, #8569), that menu replaces the Pip-Boy as a second menu does and
+   the Pip-Boy is closed for the host with its close event, so the arm lowers and the new menu
+   takes input; a message box, tutorial or book waits over it as it does outside Party mode
+   [design, #9274: closing is simpler than holding the guest's menu until the host leaves the
+   Pip-Boy, and the host can always leave the new menu]. Any other host menu (a container, barter, wait, message
    box) or a loading screen holds the request: the host answers `HostBusy` (refusal code 8,
    declared as the required wire feature 8167 in `engine/nvf-coop/features/party-host-busy.wire`),
    which the guest shows as "The host is busy. Try again in a moment." and may ask again; a pick

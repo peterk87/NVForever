@@ -483,7 +483,8 @@ impl Game<'_> {
         let hook = self.ui_dialogue_hook.take();
         // The host's Pip-Boy is the host's screen, not the guest's: it is set aside for the
         // run, so the guest's lines are said through ([`Game::skip_response`] stops under
-        // any menu) (#8167). No menu event is sent: nothing opens or closes for the host.
+        // any menu) (#8167). No menu event is sent while it is aside: it is back after, or
+        // closed for the host when the run left another menu open (#9274).
         let host_menu = self.menu.take_if(|m| crate::game::menus::is_pipboy(*m));
         let mark = self.events.len();
         let mut inv = fnv_sim::inventory::Inventory::default();
@@ -533,12 +534,32 @@ impl Game<'_> {
         });
         let conv = std::mem::replace(&mut self.dialogue, host_talk);
         self.ui_dialogue_hook = hook;
-        // A menu the run opened stays (it replaces the Pip-Boy as any second menu does);
-        // otherwise the host's Pip-Boy is back as it was.
-        if self.menu.is_none() {
-            self.menu = host_menu;
-        }
+        self.party_restore_host_menu(host_menu);
         (r, conv, delta(items, &after))
+    }
+
+    /// The host's Pip-Boy put aside by [`Game::party_swap`] (`host_menu`) after the guest's
+    /// run. Nothing opened: it is back as it was. A message box, tutorial or book the run
+    /// opened: it waits under that menu, as it does when one opens over the Pip-Boy outside
+    /// Party mode ([`Game::pipboy_under_message`]). Any other menu (a guest's campfire
+    /// opening the recipe menu, #8569) replaces it as a second menu does, and the Pip-Boy is
+    /// closed for the host with its close event, so the engine lowers the arm and the run's
+    /// menu takes input; it is never dropped silently while the arm stays up (#9274)
+    /// [design: closing is the simpler of closing it and holding the run's menu until the
+    /// host leaves the Pip-Boy, and the host can always leave the run's menu as any other].
+    fn party_restore_host_menu(&mut self, host_menu: Option<u16>) {
+        use crate::game::menus;
+        let Some(host) = host_menu else { return };
+        match self.menu {
+            None => self.menu = Some(host),
+            // The run opened a Pip-Boy page itself: the Pip-Boy is still up, as the open menu.
+            Some(m) if menus::is_pipboy(m) => {}
+            Some(menus::MESSAGE | menus::TUTORIAL | menus::BOOK) if self.menu_under.is_none() => self.menu_under = Some(host),
+            Some(_) => {
+                self.emit(EventKind::MenuClosed { menu: host });
+                self.jip_menu_event("menuclose", host);
+            }
+        }
     }
 
     /// Say the running conversation's lines to their end (a request's whole run): each
@@ -1174,3 +1195,7 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "coop_party_perk_tests.rs"]
 mod coop_party_perk_tests;
+
+#[cfg(test)]
+#[path = "coop_party_menu_swap_tests.rs"]
+mod coop_party_menu_swap_tests;
