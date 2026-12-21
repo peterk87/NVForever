@@ -876,6 +876,13 @@ cone   = the VATS actor spread (below) and the weapon's Min Spread, in degrees, 
   melee share.
 - The distance is from the eye to the mark's point now. The chance is worked out again
   every frame while marking and firing, so it changes as the actor and the player move.
+- **The cone with the weapon away** (#9286): the gun's VATS cone is worked out every frame
+  a gun is in hand, drawn or still holstered, with no attack cycle yet, so a mode entered
+  before the weapon is out marks at the chance its shots roll once it is. Before, the cone
+  was set only on a frame with the weapon out, and marking without one showed the chance
+  with no cone (the 95 % cap) while the shots rolled at about 20 % [observed: report
+  R-ALX5682N]. The VATS actor spread does not depend on drawing the weapon (it leaves the
+  stance out, above), so the cone is the same either way [design].
 - **perks**: the player's Calculate To Hit Chance entries with the tabs Weapon and
   Target (the conditions of each tab as for the other entry points,
   perk-entry-points.md §3), read when the mark is made, with GetVATSValue answering for

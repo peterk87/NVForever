@@ -1827,7 +1827,8 @@ pub struct Combat {
     special_swing: Option<SpecialMove>,
     /// The cone (half-angle, degrees) VATS mode's hit chance reads for the gun in hand
     /// (docs/design/vats-mode.md §17.2): the spread with the sights up, no bloom, before
-    /// `fVATSSpreadMult`; kept from the last frame a gun was ready, `None` without one.
+    /// `fVATSSpreadMult`; set every frame a gun is in hand, out or still away (#9286),
+    /// `None` without one.
     pub vats_cone: Option<f32>,
     /// VATS mode's explosives in flight and gone off ([`VatsBlast`]).
     pub vats_blast: VatsBlast,
@@ -3828,6 +3829,25 @@ pub fn init_combat(mut commands: Commands, d: Res<PlayWorld>) {
     commands.insert_resource(combat);
 }
 
+/// VATS mode's cone for the player's gun `id`, degrees (vats-mode.md §17.2): its own
+/// actor spread from the player's stance (skill, Strength, crippled limbs, the spread
+/// perks), the Calculate Gun Spread perks, no bloom, the ammo's Spread Mod. `fire` sets it
+/// whether the weapon is out or not, so the chance shown while marking is the one rolled.
+#[allow(clippy::too_many_arguments)]
+fn player_vats_cone(c: &mut Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, control: &PlayerControl, phys: &PhysState, limbs: &PlayerLimbs, id: FormId, w: &WeaponStats) -> f32 {
+    if c.no_spread {
+        return 0.0;
+    }
+    let shooter = attacker(script.as_deref_mut(), sim, &c.rules, FormId::PLAYER_REF, w, false);
+    let sp = spread_perks(&mut c.spread_perks_logged, script.as_deref_mut(), sim, id);
+    let stance = player_stance(control, phys, limbs, shooter.skill, shooter.strength, sp);
+    let chain = c.forms.chain_with(id, w, c.ammo);
+    let effects: Vec<&AmmoEffect> = chain.ammo_effects.iter().filter_map(|e| c.forms.ammo_effects.get(e)).collect();
+    let vats_spread = spread::vats_actor_spread(&c.rules, &c.tuning, w, &stance);
+    let (vats_spread, _) = player_weapon_perk(script, sim, fnv_game::perks::CALCULATE_GUN_SPREAD, id, vats_spread);
+    spread::cone_deg(vats_spread.max(0.0), 0.0, w, &effects)
+}
+
 /// The player's spread perks for the weapon `id`: Modify Weapon Strength Req (points off
 /// the requirement, from 0: Weapon Handling 2) and Modify Aiming Move Speed (the moving
 /// penalty's divisor, from 1: Run 'n Gun × 2) [documented: GECK wiki Gun Spread Formula
@@ -4964,11 +4984,15 @@ pub(crate) fn fire(
         c.vats_cone = None;
         return;
     }
-    let Some(w) = c.weapon.and_then(|id| c.player_stats(id)) else {
+    let Some((id, w)) = c.weapon.and_then(|id| c.player_stats(id).map(|w| (id, w))) else {
         c.vats_cone = None;
         return;
     };
-    let (Some(id), Some(cycle)) = (c.weapon, c.cycle.as_mut()) else { return };
+    // VATS mode's cone is set before the weapon's readiness: entering the mode with the
+    // weapon still away (or with no cycle yet), its marks show the chance the shots roll
+    // once it is out, not one with no cone (#9286).
+    c.vats_cone = Some(player_vats_cone(c, script.as_deref_mut(), &mut sim, &control, &phys, &limbs, id, &w));
+    let Some(cycle) = c.cycle.as_mut() else { return };
     let god = god_mode();
     // Before the weapon's readiness: a holstered gun, the HUD and VATS mode see the same count.
     cycle.magazine = magazine_in_hand(cycle.magazine, player_count(&sim, c.ammo), cycle.no_ammo, cycle.regen.is_some(), god);
@@ -5172,10 +5196,6 @@ pub(crate) fn fire(
             );
         }
         c.player_spread = Some(if c.no_spread { 0.0 } else { actor_spread.max(0.0) });
-        // VATS mode's hit chance: its own actor spread, no bloom (vats-mode.md §17.2).
-        let vats_spread = spread::vats_actor_spread(&c.rules, &c.tuning, &w, &stance);
-        let (vats_spread, _) = player_weapon_perk(script.as_deref_mut(), &mut sim, fnv_game::perks::CALCULATE_GUN_SPREAD, id, vats_spread);
-        c.vats_cone = Some(if c.no_spread { 0.0 } else { spread::cone_deg(vats_spread.max(0.0), 0.0, &w, &effects) });
     }
     let weapon_fx = sfx.as_deref().and_then(|s| s.forms.weapons.get(&id));
     if eject_now && anim.ejects_on_key {

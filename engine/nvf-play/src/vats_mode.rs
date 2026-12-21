@@ -5764,6 +5764,97 @@ mod tests {
         assert!((chance_of(&cf, &gun, [0.0; 3], Some(2.0)) - (near + 10.0)).abs() < 1e-3);
     }
 
+    /// #9286: VATS mode entered with the gun still away marks at the chance its shots roll
+    /// once the gun is out: the cone is set with the weapon away, a crippled arm included.
+    #[test]
+    fn the_marking_chance_with_the_weapon_away_is_the_rolled_chance() {
+        use crate::{combat::{CasingFx, CombatStats, PlayerLimbs, ShotFired}, sfx::ScaledSound, sim::test_world};
+        use bevy::ecs::system::RunSystemOnce;
+
+        const GUN: FormId = FormId(0x650);
+        const AMMO: FormId = FormId(0x651);
+        const PROJ: FormId = FormId(0x652);
+
+        let mut weapon = test_world::item_base(GUN.0);
+        weapon.sig = *b"WEAP";
+        if let fnv_sim::forms::BaseData::Item(item) = &mut weapon.data {
+            item.kind = fnv_sim::forms::ItemKind::Weapon;
+            item.health = Some(100);
+        }
+        let mut ammo = test_world::item_base(AMMO.0);
+        ammo.sig = *b"AMMO";
+        if let fnv_sim::forms::BaseData::Item(item) = &mut ammo.data {
+            item.kind = fnv_sim::forms::ItemKind::Ammo;
+        }
+        let mut sim = test_world::sim(vec![weapon, ammo], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, GUN, 1).unwrap();
+        sim.world.add_item(FormId::PLAYER_REF, AMMO, 12).unwrap();
+        sim.world.equip(FormId::PLAYER_REF, GUN).unwrap();
+
+        let mut forms = fnv_combat::CombatForms::default();
+        forms.weapons.insert(
+            GUN,
+            fnv_combat::data::WeaponStats {
+                edid: Some("TestLaserRifle".into()),
+                health: 100,
+                clip_size: 12,
+                ammo_use: 1,
+                anim_type: Some("Rifle - Ballistic (2 Hand)".into()),
+                ammo: Some(AMMO),
+                projectile: Some(PROJ),
+                projectile_count: 1,
+                min_spread: 0.5,
+                ..Default::default()
+            },
+        );
+        forms.ammo.insert(AMMO, fnv_combat::data::AmmoStats::default());
+        forms.projectiles.insert(PROJ, fnv_combat::data::ProjectileStats { speed: 2000.0, range: 4000.0, ..Default::default() });
+
+        // A crippled arm, as in the report: it widens the VATS cone.
+        let mut limbs = PlayerLimbs::default();
+        limbs.condition[3] = 0.0;
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(Combat::from_forms(forms))
+            .insert_resource(sim)
+            .insert_resource(ScriptState::over_no_plugins())
+            .init_resource::<PhysState>()
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .init_resource::<PlayerControl>()
+            .insert_resource(WeaponAnim { ready: false, ..Default::default() })
+            .init_resource::<CombatStats>()
+            .insert_resource(limbs)
+            .add_message::<ShotFired>()
+            .add_message::<PlaySound>()
+            .add_message::<CasingFx>()
+            .add_message::<LoopSound>()
+            .add_message::<ScaledSound>()
+            .add_systems(Update, crate::combat::fire);
+        app.world_mut().run_system_once(crate::combat::equip_sync).unwrap();
+        // equip_sync leaves the gun away: no cone was set this visit.
+        app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+        assert_eq!(app.world().resource::<Combat>().vats_cone, None);
+
+        let gun = InHand { id: GUN, reach: REACH, style: AttackStyle::Single, melee_reach: 0.0, sight_fov: 0.0, skill: 35.0, hit: HitTuning::default(), special: None };
+        let head = Spot { point: [653.0, 0.0, 112.0], part: "Head".into(), base: 30.0, size: 0.89, ..Default::default() };
+        let eye = [0.0, 0.0, 112.0];
+
+        // Marking, the gun still away.
+        app.update();
+        let marking_cone = app.world().resource::<Combat>().vats_cone;
+        assert!(marking_cone.is_some_and(|c| c > 0.0), "the gun's cone is set with the weapon away: {marking_cone:?}");
+        let shown = chance_of(&head, &gun, eye, marking_cone);
+        assert!(shown < gun.hit.max_chance, "not the cap a missing cone gives: {shown}");
+
+        // Playback: the gun is out, the shot rolls with the cone of that frame.
+        app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+        app.update();
+        let rolled_cone = app.world().resource::<Combat>().vats_cone;
+        let rolled = chance_of(&head, &gun, eye, rolled_cone);
+        assert_eq!(marking_cone, rolled_cone);
+        assert_eq!(shown, rolled, "the chance shown while marking is the chance rolled");
+    }
+
     #[test]
     fn a_preview_figure_is_the_marks_chance() {
         let gun = InHand { id: FormId(1), reach: REACH, style: AttackStyle::Single, melee_reach: 0.0, sight_fov: 0.0, skill: 45.0, hit: HitTuning::default(), special: None };
