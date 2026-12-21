@@ -1,8 +1,9 @@
 //! A creature's maximum health by its level (#8386): one whose level follows the
 //! player's (ACBS "PC Level Mult") holds its DATA Health per level, so ED-E's 18 is 180 at
-//! level 10 [hypothesis: docs/spec-notes/combat-rules.md §9; check
-//! docs/handoff/observer-checks/8386-creature-level-health.md]; a fixed-level creature
-//! keeps its DATA Health.
+//! level 10; a fixed-level creature keeps its DATA Health. Its level is the player's ×
+//! the multiplier with the fraction cut off, within the calculated bounds [observed:
+//! capture jobs o47a_*_8386, 2026-12-20, ED-E, Rex and Lily; docs/spec-notes/combat-rules.md
+//! §9; docs/handoff/observer-checks/8386-creature-level-health.md; #9255].
 
 use crate::common;
 
@@ -111,8 +112,9 @@ fn pc_level_mult_creature_health_is_per_level() {
     let f = fixture();
     let mut g = game(&f);
     // (player level, the creature's level, its maximum health): the minimum (0.75 is
-    // under 10), between (15), and the maximum (45 is over 40).
-    for (player, level, health) in [(1, 10.0, 180.0), (20, 15.0, 270.0), (60, 40.0, 720.0)] {
+    // under 10), between (15), and the maximum (45 is over 40). ED-E's figures in the
+    // original: 22.5 is cut to 22 (396), 10.5 to 10 (180), 37.5 to 37 (666), not rounded.
+    for (player, level, health) in [(1, 10.0, 180.0), (20, 15.0, 270.0), (60, 40.0, 720.0), (30, 22.0, 396.0), (14, 10.0, 180.0), (50, 37.0, 666.0)] {
         g.player.level = Some(player);
         assert_eq!(g.actor_level(SCALED_REF), level, "player level {player}");
         assert_eq!(g.max_health(SCALED_REF), health, "player level {player}");

@@ -648,10 +648,13 @@ in the 5C captures (layer5-captures.md §5) unless tagged:
   GetQuestRunning guard, 9 have a complete stage whose own script has no StopQuest:
   NVDLC02MS02 and the eight House quests (VMQHouse1 to VMQHouse8, failed at 66, 110 or
   200 when the player turns on Mr. House). `Game::set_stage`: the stage is marked done
-  and its script runs (MS02's 255 stops the quest), but a quest that was completed and
-  not failed when the call came is not made failed and no failure is told. What the
-  original records (the Pip-Boy's status of such a quest, GetQuestCompleted being 1
-  either way) is observer check
+  and its script runs, but a quest that was completed and not failed when the call came
+  is not made failed and no failure is told. `set_stage` itself never stops a quest:
+  MS02's stage 255 script (0x0100A3B9: it clears `bLostCalfFollowPlayer` and re-evaluates
+  a package) has no StopQuest, so the quest goes on running, as the original's did
+  [observed: o47b_fail_after_complete_8576, GetQuestRunning 1 after stage 255; #9255
+  corrected this note, which said ours stopped it, and the test, whose fixture gave that
+  stage a StopQuest]. The Pip-Boy's status of such a quest was not seen: observer check
   [8576-fail-stage-after-complete](../handoff/observer-checks/8576-fail-stage-after-complete.md).
 - **SetObjectiveDisplayed 1 on a hidden objective clears its completed flag;
   SetObjectiveCompleted does not display** (VMS16 objectives 5 and 10). On an objective

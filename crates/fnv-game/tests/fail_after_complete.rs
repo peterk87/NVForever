@@ -3,7 +3,9 @@
 //! the game still reports as running. A side quest whose complete stage
 //! has no StopQuest (NVDLC02MS02's 100) reads running 1 there [observed: VMS22,
 //! docs/spec-notes/layer5-captures.md §5.3], so its fail stage is set; the quest stays
-//! completed [observed: a player's account of the original; hypothesis: `Game::set_stage`].
+//! completed and, as its fail stage has no StopQuest either, running [observed: capture
+//! job o47b_fail_after_complete_8576, 2026-12-20: NVDLC02MS02 read GetQuestRunning 1,
+//! GetQuestCompleted 1, GetQuestFailed 0 after NVDLC02MQ04's stage 10; #9255].
 
 use crate::common;
 
@@ -18,9 +20,10 @@ use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 use serde_json::Value as Json;
 
-/// Turned in: complete stage 100 without StopQuest, fail stage 255 with one.
+/// Turned in: complete stage 100 and fail stage 255, neither with StopQuest (the shape
+/// of NVDLC02MS02, whose 255 only clears a variable and re-evaluates a package).
 const TURNED_IN: u32 = 0x810;
-/// Begun and not finished: the same stages.
+/// Begun and not finished: the same stages, but its fail stage stops it.
 const OPEN: u32 = 0x811;
 /// The quest whose stage 10 fails the others "still running".
 const NEXT: u32 = 0x812;
@@ -77,11 +80,11 @@ fn stage(table: &FunctionTable, index: i16, flags: u8, src: &str) -> Vec<fnv_esm
 }
 
 fn plugin_bytes(table: &FunctionTable) -> Vec<u8> {
-    let side = |fid: u32, edid: &str| {
+    let side = |fid: u32, edid: &str, fail_script: &str| {
         let mut q = vec![sub(b"EDID", z(edid)), sub(b"DATA", [vec![0u8, 0, 0, 0], 0f32.to_le_bytes().to_vec()].concat())];
         q.extend(stage(table, 10, 0, ""));
         q.extend(stage(table, 100, STAGE_COMPLETE, ""));
-        q.extend(stage(table, 255, STAGE_FAIL, &format!("StopQuest {edid}\n")));
+        q.extend(stage(table, 255, STAGE_FAIL, fail_script));
         record(b"QUST", 0, fid, &q)
     };
     let mut next = vec![sub(b"EDID", z("NextQ")), sub(b"DATA", [vec![0u8, 0, 0, 0], 0f32.to_le_bytes().to_vec()].concat())];
@@ -91,7 +94,7 @@ fn plugin_bytes(table: &FunctionTable) -> Vec<u8> {
         0,
         "if GetQuestRunning TurnedInQ\nSetStage TurnedInQ 255\nendif\nif GetQuestRunning OpenQ\nSetStage OpenQ 255\nendif\n",
     ));
-    [tes4(), top(b"QUST", &[side(TURNED_IN, "TurnedInQ"), side(OPEN, "OpenQ"), record(b"QUST", 0, NEXT, &next)].concat())].concat()
+    [tes4(), top(b"QUST", &[side(TURNED_IN, "TurnedInQ", ""), side(OPEN, "OpenQ", "StopQuest OpenQ\n"), record(b"QUST", 0, NEXT, &next)].concat())].concat()
 }
 
 struct Fixture {
@@ -130,11 +133,12 @@ fn a_turned_in_quest_is_not_failed_by_a_later_fail_stage() {
 
     g.set_stage(next, 10);
 
-    // The turned-in quest: its fail stage was set and its script ran (StopQuest), but it
-    // is not failed and no failure is told.
+    // The turned-in quest: its fail stage was set, but it is not failed, no failure is
+    // told, and it still runs: setting a stage never stops a quest, only a StopQuest in
+    // its script does (the original's MS02 read GetQuestRunning 1 here).
     let s = g.quest_state(turned_in);
     assert!(s.stages_done.contains(&255), "the guarded SetStage reached the fail stage");
-    assert!(!s.running, "the fail stage's script stopped it");
+    assert!(s.running, "a fail stage without StopQuest leaves it running");
     assert!(s.completed && !s.failed, "it stays completed");
     assert_eq!(failed_events(&g, TURNED_IN), 0, "no failure is told");
     // The quest still open fails as before.

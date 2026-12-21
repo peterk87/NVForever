@@ -384,7 +384,11 @@ impl Game<'_> {
         }
         let Some((id, d)) = self.stats_source(r) else { return 1.0 };
         if self.acbs_flag(id, d, crate::actor_values::acbs::PC_LEVEL_MULT, |d| d.pc_level_mult) {
-            let l = (self.player_level() * d.level_raw as f64 / 1000.0).round().max(d.calc_min as f64);
+            // The fraction is cut off, then the calculated bounds apply [observed: capture
+            // jobs o47a_lv30/lv14/lv50_8386, 2026-12-20: ED-E, Rex and Lily (× 0.75) read
+            // level 22 at player level 30, 10 at 14, 37 at 50; observer check
+            // 8386-creature-level-health, #9255].
+            let l = (self.player_level() * d.level_raw as f64 / 1000.0).floor().max(d.calc_min as f64);
             if d.calc_max > 0 {
                 l.min(d.calc_max as f64)
             } else {
@@ -411,13 +415,11 @@ impl Game<'_> {
         }
         if &d.sig == b"CREA" {
             // A creature whose level follows the player's (ACBS "PC Level Mult") holds its
-            // Health per level: ED-E's 18 is 180 at level 10 [hypothesis, #8386: such
-            // creatures hold about a tenth of the fixed-level ones of their kind in
-            // FalloutNV.esm (Black Mountain nightkin 18 at levels 14-18 against 175-360),
-            // and one companion guide's figures for Lily are 24 × her level; the GECK wiki
-            // says nothing of a level; docs/spec-notes/combat-rules.md §9; check
-            // docs/handoff/observer-checks/8386-creature-level-health.md]. A fixed-level
-            // creature keeps its DATA Health.
+            // Health per level: ED-E's 18 is 180 at level 10 [observed: capture jobs
+            // o47a_*_8386, 2026-12-20: ED-E, Rex and Lily read exactly DATA Health × their
+            // level at player levels 2 to 50; docs/spec-notes/combat-rules.md §9; observer
+            // check 8386-creature-level-health]. A fixed-level creature keeps its DATA
+            // Health.
             let per_level = if self.acbs_flag(id, d, crate::actor_values::acbs::PC_LEVEL_MULT, |d| d.pc_level_mult) { level } else { 1.0 };
             return (d.base_health as f64 * per_level).max(1.0);
         }
