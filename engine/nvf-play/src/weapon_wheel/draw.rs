@@ -134,7 +134,8 @@ struct SliceView {
     count: Option<String>,
     /// Nothing in it.
     empty: bool,
-    /// Its item is not carried.
+    /// Its item is not carried: drawn at half strength for the frame it went, before
+    /// `crate::hotkeys::ClearGone` empties the slot at the frame's end (#9283).
     gone: bool,
     /// The slot is Ammo Swap (`Hotkeys::is_ammo_swap`).
     swap: bool,
