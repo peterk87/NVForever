@@ -796,6 +796,19 @@ fn open(t: &crate::activate::Targeted, kind: Kind, sim: &mut SimState, rt: &mut 
     }
 }
 
+/// A take from a container or a body is the player's activation of it, without the menu:
+/// the extender's OnActivate and ShowOff:OnPreActivate run as for E's full menu, so a mod that
+/// plays a loot animation on them (B42 Loot) hears each take [design, #9036;
+/// `fnv_game::Game::quick_loot_activation`]. `false`: a pre-activation handler vetoed it.
+/// A pocket's take sends none, as E's pickpocket menu sends none (`activate::activate` opens
+/// it before any script runs).
+fn take_allowed(kind: Kind, target: u32, sim: &mut SimState, rt: Option<&mut crate::script::Runtime>) -> bool {
+    match rt {
+        Some(rt) if kind != Kind::Pocket => crate::script::with_world(rt, sim, |rt| rt.game.quick_loot_activation(FormId(target))),
+        _ => true,
+    }
+}
+
 type Overlays<'w> = (
     Option<Res<'w, crate::weapon_wheel::WeaponWheel>>,
     Option<Res<'w, crate::vats_mode::VatsMode>>,
@@ -955,6 +968,10 @@ pub(crate) fn follow(
         }
         Some(Press::Take(cmd)) => cmd,
     };
+    if !take_allowed(s.kind, s.target, &mut sim, script.as_mut().and_then(|st| st.rt.as_mut())) {
+        info!("quick loot: {cmd:?} on 0x{:08X} \"{}\": the activation was prevented", s.target, s.title);
+        return;
+    }
     s.model.focus = Side::Container;
     let a = s.model.apply(&mut sim.world, cmd);
     if !a.taken.is_empty() || !a.picked.is_empty() {
@@ -1522,6 +1539,42 @@ End");
         });
         assert_eq!(lid, None, "the menu plays the lid the script waits for");
         assert_eq!(plain, Some(Kind::Container));
+    }
+
+    /// #9036: a take through the list is the player's activation of the container, so a
+    /// loot-animation mod's handlers (B42 Loot) hear it: the extender's OnActivate with the
+    /// container and the player, then ShowOff:OnPreActivate, whose veto stops the take. A
+    /// pocket's take sends neither, as E's pickpocket menu does not.
+    #[test]
+    fn a_take_sends_the_players_activation_events() {
+        use crate::script::ScriptState;
+        use crate::script_draw::tests::{play_over, record, sub, top};
+        use fnv_script::vm::XVal;
+        let text = |sig: &[u8; 4], s: &str| sub(sig, [s.as_bytes(), &[0]].concat());
+        let play = play_over(&[
+            top(b"NPC_", &[record(b"NPC_", 0, 7, &[text(b"EDID", "Player")]), record(b"NPC_", 0, 0x811, &[text(b"EDID", "QuickLootMark")])].concat()),
+            top(b"CONT", &record(b"CONT", 0, 0x810, &[text(b"EDID", "QuickLootLootTrunk")])),
+        ]);
+        let mut scripts = ScriptState::over_plugins(play.lo.plugins);
+        let mut sim = SimState::new(play.lo, play.schema, play.index);
+        let rt = scripts.rt.as_mut().unwrap();
+        let query = |rt: &mut crate::script::Runtime, sim: &mut SimState, body: &str| crate::script::with_world(rt, sim, |rt| rt.game.run_query(&format!("ref r\nBegin Function {{}}\n{body}\nEnd"), default()).unwrap());
+        let XVal::Ref(trunk) = query(rt, &mut sim, "let r := player.PlaceAtMe QuickLootLootTrunk\nSetFunctionValue r") else { panic!("trunk") };
+        let XVal::Ref(mark) = query(rt, &mut sim, "let r := player.PlaceAtMe QuickLootMark\nSetFunctionValue r") else { panic!("mark") };
+        // The handlers a loot-animation mod would register (its idle stood in by a record).
+        query(rt, &mut sim, "SetEventHandler \"OnActivate\" (Begin Function {ref object, ref actor}\nSetModLocalData \"loot.object\" object\nSetModLocalData \"loot.actor\" actor\nSetModLocalData \"loot.heard\" ((GetModLocalData \"loot.heard\") + 1)\nEnd)\nSetEventHandlerAlt \"ShowOff:OnPreActivate\" (Begin Function {ref actor, int allowed}\nSetModLocalData \"loot.pre\" ThisAlt\nif ThisAlt == (GetModLocalData \"loot.veto\")\nSetFunctionValue 0\nendif\nEnd)");
+        let read = |rt: &mut crate::script::Runtime, sim: &mut SimState, key: &str| query(rt, sim, &format!("SetFunctionValue (GetModLocalData \"{key}\")"));
+        assert!(take_allowed(Kind::Container, trunk, &mut sim, Some(&mut *rt)));
+        assert_eq!(read(rt, &mut sim, "loot.object"), XVal::Ref(trunk));
+        assert_eq!(read(rt, &mut sim, "loot.actor"), XVal::Ref(FormId::PLAYER_REF.0));
+        assert_eq!(read(rt, &mut sim, "loot.pre"), XVal::Ref(trunk));
+        // A pocket's take sends nothing.
+        assert!(take_allowed(Kind::Pocket, mark, &mut sim, Some(&mut *rt)));
+        assert_eq!(read(rt, &mut sim, "loot.heard"), XVal::Num(1.0));
+        // A veto stops the take; the activation was still heard.
+        query(rt, &mut sim, "SetModLocalData \"loot.veto\" (GetModLocalData \"loot.pre\")");
+        assert!(!take_allowed(Kind::Body, trunk, &mut sim, Some(&mut *rt)));
+        assert_eq!(read(rt, &mut sim, "loot.heard"), XVal::Num(2.0));
     }
 
     #[test]

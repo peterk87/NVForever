@@ -115,5 +115,11 @@ or what overlaps; the unit tests run it for every combination of columns in both
 
 - A controller has no wheel: its D-pad still steps the hotkeys; the selection moves with the
   mouse only.
-- MenuMode 1008 scripts (GetMenuTargetRef) and a container's open animation and sounds do not
-  run for the list; T's full menu runs them.
+- MenuMode 1008 scripts (GetMenuTargetRef), the menu's open and close events and a
+  container's open animation and sounds do not run for the list; T's full menu runs them.
+  Each take from a container or a body (E or R) is the player's activation of it without
+  the menu: the extender's OnActivate and ShowOff:OnPreActivate run first, as for E's full
+  menu, and a veto from the latter stops that take (`Game::quick_loot_activation`) [design,
+  #9036: so that loot-animation mods such as B42 Loot hear a take; which event B42 Loot uses
+  is [hypothesis], observer check 9036-b42-loot-container-hook]. A pocket's take sends none,
+  as E's pickpocket menu sends none.
