@@ -41,6 +41,16 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
   behind switches; parents are 37 tripwires, 6 pressure plates, 2 bear traps, 3 switches
   and 20 other references. Delays: 0 for 63 links, 0.25 s for three, 1.1 and 3.2 s for the
   Sulphur cave's grenades. Every XAPD present reads 0 [observed: plugin scan 2026-10-21].
+- **XAPD is a byte of flags; "Parent Activate Only" is bit 0** (`byte & 1`), not the byte
+  being non-zero [documented: GECK wiki, Reference, Activate Parents, as cited in #9266:
+  "Parent Activate Only" prevents direct activation when checked; the bit number is the
+  issue's reading, no copy of that page is in the repository]. FalloutNV.esm and its DLCs
+  hold only 0, so the two readings agree there; Fallout3.esm (Tale of Two Wastelands) holds
+  0x00 (224 references), 0x01 (34), 0xcc (9) and 0xcd (4) [observed: #9266]. 0xcc has bit
+  0 clear: the tunnel-side switch (`0x0003BCC8`, RooseveltHS02) is one, and
+  the player's hand on it must work; 0xcd (the hatch `0x0003BCB1` it drives) is parent
+  activate only. The other bits are unnamed [hypothesis: editor fill] and not read.
+  `crates/fnv-sim/src/refs.rs`; schema `common.json` XAPD.
 - **What sets the children off** [hypothesis]: the parent's *default* activation — a
   script's `Activate` without the OnActivate flag (the tripwire's `activate self`, the
   pressure plate's `activate`) or the player's hand on a parent without an OnActivate

@@ -23,6 +23,9 @@ const WIRE_REF: FormId = FormId(0x400);
 const GUN_NOW: FormId = FormId(0x401);
 const GUN_LATER: FormId = FormId(0x402);
 const LONE_REF: FormId = FormId(0x403);
+/// XAPD 0xcc and 0xcd: Fallout3.esm's bytes (TTW), bit 0 clear and set (#9266).
+const FILL_CLEAR_REF: FormId = FormId(0x404);
+const FILL_SET_REF: FormId = FormId(0x405);
 const P: FormId = FormId::PLAYER_REF;
 const GLOBAL: u32 = 0x800;
 
@@ -53,6 +56,8 @@ fn plugin_bytes() -> Vec<u8> {
         placed(GUN_NOW, GUN, vec![xapr(WIRE_REF, 0.0), sub(b"XAPD", vec![0])]),
         placed(GUN_LATER, GUN, vec![xapr(WIRE_REF, 1.0)]),
         placed(LONE_REF, GUN, vec![sub(b"XAPD", vec![1])]),
+        placed(FILL_CLEAR_REF, GUN, vec![sub(b"XAPD", vec![0xcc])]),
+        placed(FILL_SET_REF, GUN, vec![sub(b"XAPD", vec![0xcd])]),
     ]
     .concat();
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs));
@@ -103,6 +108,17 @@ fn xapr_and_xapd_are_read() {
     let g = game(&f);
     assert!(g.parent_activate_only(LONE_REF));
     assert!(!g.parent_activate_only(GUN_NOW));
+}
+
+/// #9266: "Parent Activate Only" is bit 0 of the XAPD byte, not the byte being non-zero.
+#[test]
+fn xapd_is_bit_0() {
+    let f = fixture();
+    let only = |r: FormId| f.refs.get(r).unwrap().parent_activate_only;
+    assert!(only(LONE_REF), "0x01");
+    assert!(only(FILL_SET_REF), "0xcd");
+    assert!(!only(FILL_CLEAR_REF), "0xcc");
+    assert!(!only(GUN_NOW), "0x00");
 }
 
 #[test]
