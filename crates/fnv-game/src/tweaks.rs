@@ -584,6 +584,14 @@ pub struct Tweaks {
     pub travel_costs_bottle: bool,
     /// `bAllowUnsafeFastTravel`: fast travel from places that forbid it (indoors).
     pub unsafe_fast_travel: bool,
+    /// `bDisableFastTravel`: fast travel is always refused.
+    pub disable_fast_travel: bool,
+    /// `bMidairFastTravel`: fast travel is not refused for being in the air.
+    pub midair_fast_travel: bool,
+    /// `bFastTravelWithEnemiesNearby`: fast travel is not refused for enemies nearby.
+    pub fast_travel_enemies_nearby: bool,
+    /// `bFastTravelOverencumbered`: fast travel is not refused for carrying too much.
+    pub fast_travel_overencumbered: bool,
     /// `bArmorCausesSinking`: medium and heavy body armour pull a swimmer down.
     pub armor_sinks: bool,
     /// `bRememberBobbyPinHealth`: the bobby pin keeps its wear from lock to lock.
@@ -1130,6 +1138,10 @@ impl Default for Tweaks {
             planting_needs_skill: false,
             travel_costs_bottle: false,
             unsafe_fast_travel: false,
+            disable_fast_travel: false,
+            midair_fast_travel: false,
+            fast_travel_enemies_nearby: false,
+            fast_travel_overencumbered: false,
             armor_sinks: false,
             remember_pin_health: false,
             force_spares_lock: false,

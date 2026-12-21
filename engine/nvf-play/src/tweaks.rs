@@ -75,14 +75,6 @@ pub struct TweakSettings {
     pub no_location_popup: bool,
     /// `bRemoveQuestObjectiveAddedText`: no list of new objectives on the HUD.
     pub no_objective_popup: bool,
-    /// `bDisableFastTravel`: fast travel is always refused.
-    pub disable_fast_travel: bool,
-    /// `bMidairFastTravel`: fast travel is not refused for being in the air.
-    pub midair_fast_travel: bool,
-    /// `bFastTravelWithEnemiesNearby`: fast travel is not refused for enemies nearby.
-    pub fast_travel_enemies_nearby: bool,
-    /// `bFastTravelOverencumbered`: fast travel is not refused for carrying too much.
-    pub fast_travel_overencumbered: bool,
     /// `bNoRedCrosshairOnEnemies`: the crosshair does not turn red over a hostile actor.
     pub no_red_crosshair: bool,
     /// `bHideEnemyMarkers`: hostile actors are not shown on the compass.
@@ -840,10 +832,6 @@ impl Default for TweakSettings {
             no_quest_failed_popup: false,
             no_location_popup: false,
             no_objective_popup: false,
-            disable_fast_travel: false,
-            midair_fast_travel: false,
-            fast_travel_enemies_nearby: false,
-            fast_travel_overencumbered: false,
             no_red_crosshair: false,
             hide_enemy_markers: false,
             no_combat_music: false,
@@ -1346,10 +1334,10 @@ impl Plugin for TweaksPlugin {
         switch!(app, "no-location-popup", "No Location Banner", "Discovering a place puts up no banner; it is still marked on the map. (Stewie's Tweaks bNoLocationPopup)", no_location_popup);
         switch!(app, "no-objective-popup", "No Objective List", "New and completed quest objectives are not listed on the HUD. (Stewie's Tweaks bRemoveQuestObjectiveAddedText)", no_objective_popup);
         // ---- fast travel ----
-        switch!(app, "disable-fast-travel", "No Fast Travel", "Fast travel is always refused. (Stewie's Tweaks bDisableFastTravel)", disable_fast_travel);
-        switch!(app, "midair-fast-travel", "Fast Travel in the Air", "Being in the air does not stop fast travel. (Stewie's Tweaks bMidairFastTravel)", midair_fast_travel);
-        switch!(app, "fast-travel-enemies", "Fast Travel Near Enemies", "Enemies nearby do not stop fast travel. (Stewie's Tweaks bFastTravelWithEnemiesNearby)", fast_travel_enemies_nearby);
-        switch!(app, "fast-travel-encumbered", "Fast Travel Encumbered", "Carrying too much does not stop fast travel, as with Long Haul. (Stewie's Tweaks bFastTravelOverencumbered)", fast_travel_overencumbered);
+        switch!(app, "disable-fast-travel", "No Fast Travel", "Fast travel is always refused. (Stewie's Tweaks bDisableFastTravel)", game.disable_fast_travel);
+        switch!(app, "midair-fast-travel", "Fast Travel in the Air", "Being in the air does not stop fast travel. (Stewie's Tweaks bMidairFastTravel)", game.midair_fast_travel);
+        switch!(app, "fast-travel-enemies", "Fast Travel Near Enemies", "Enemies nearby do not stop fast travel. (Stewie's Tweaks bFastTravelWithEnemiesNearby)", game.fast_travel_enemies_nearby);
+        switch!(app, "fast-travel-encumbered", "Fast Travel Encumbered", "Carrying too much does not stop fast travel, as with Long Haul. (Stewie's Tweaks bFastTravelOverencumbered)", game.fast_travel_overencumbered);
         // ---- HUD ----
         switch!(app, "no-red-crosshair", "No Red Crosshair", "The crosshair keeps its colour over hostile actors. (Stewie's Tweaks bNoRedCrosshairOnEnemies)", no_red_crosshair);
         switch!(app, "hide-enemy-markers", "No Enemies on the Compass", "Hostile actors are left off the compass. (Stewie's Tweaks bHideEnemyMarkers)", hide_enemy_markers);
@@ -3210,10 +3198,6 @@ pub fn apply_modular_overrides_to_settings(overrides: &fnv_game::stewie_inis::St
     bool_tweak!("bNoQuestFailedPopup", no_quest_failed_popup);
     bool_tweak!("bNoLocationPopup", no_location_popup);
     bool_tweak!("bRemoveQuestObjectiveAddedText", no_objective_popup);
-    bool_tweak!("bDisableFastTravel", disable_fast_travel);
-    bool_tweak!("bMidairFastTravel", midair_fast_travel);
-    bool_tweak!("bFastTravelWithEnemiesNearby", fast_travel_enemies_nearby);
-    bool_tweak!("bFastTravelOverencumbered", fast_travel_overencumbered);
     bool_tweak!("bNoRedCrosshairOnEnemies", no_red_crosshair);
     bool_tweak!("bHideEnemyMarkers", hide_enemy_markers);
     bool_tweak!("bDisableCombatMusic", no_combat_music);
@@ -3631,7 +3615,7 @@ mod tests {
         assert_eq!(t.game, Tweaks::default());
         assert!(!t.game.npc_weapon_mods);
         assert_eq!(t.game.xp_multiplier, 1.0);
-        assert!(!t.no_karma_messages && !t.disable_fast_travel && !t.keep_chosen_ammo);
+        assert!(!t.no_karma_messages && !t.game.disable_fast_travel && !t.keep_chosen_ammo);
         assert!(!t.breath_activate && !t.jump_ap_danger_only && !t.jump_without_enough_ap);
         assert!(!t.game.sync_categories && t.game.prevent_switch_when_emptying_category);
         assert!(!t.game.no_lock_encounter_zone_levels);

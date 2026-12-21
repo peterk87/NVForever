@@ -40,8 +40,8 @@ settings (2026-11-08, #1891).
   the experience multiplier in `experience::award`, power armour training in the
   frame's `set_power_armor_training`. Not saved with a game: settings.
 - `nvf_play::tweaks::TweakSettings`: every value, with the game's part inside; the engine's
-  modules read the rest (the karma messages in `crime`, the fast-travel refusals in
-  `pipboy::data::travel`, the quest lines in `quest_messages::Hidden`, the XP meter).
+  modules read the rest (the karma messages in `crime`, the crippled-leg and Nuka-Cola
+  travel refusals in `pipboy::data::travel`, the quest lines in `quest_messages::Hidden`, the XP meter).
   `sync` hands the game's part to the running game each frame, as the difficulty is
   handed over, and pushes the quest-line choices into `QuestMessages`.
 - Each tweak is a row of the Tweaks tab, kept in `NVForever.ini` `[Settings]` under a
@@ -68,10 +68,10 @@ settings (2026-11-08, #1891).
 | No Quest Failed Banner | `bNoQuestFailedPopup` | `QuestMessages::push` |
 | No Location Banner | `bNoLocationPopup` | `QuestMessages::push` (the place is still discovered and its XP given) |
 | No Objective List | `bRemoveQuestObjectiveAddedText` | `QuestMessages::push` |
-| No Fast Travel | `bDisableFastTravel` | `travel::tweak_checks`: refused with the script block's text |
-| Fast Travel in the Air | `bMidairFastTravel` | `travel::tweak_checks` |
-| Fast Travel Near Enemies | `bFastTravelWithEnemiesNearby` | `travel::tweak_checks` (combat itself still refuses) |
-| Fast Travel Encumbered | `bFastTravelOverencumbered` | `travel::tweak_checks` |
+| No Fast Travel | `bDisableFastTravel` | `fnv_game::fast_travel::Tweakable::apply`, for the map (`travel::tweak_checks`: refused with the script block's text) and GetPCCanFastTravel alike (#9232) |
+| Fast Travel in the Air | `bMidairFastTravel` | `Tweakable::apply` (map and GetPCCanFastTravel) |
+| Fast Travel Near Enemies | `bFastTravelWithEnemiesNearby` | `Tweakable::apply` (map and GetPCCanFastTravel; combat itself still refuses) |
+| Fast Travel Encumbered | `bFastTravelOverencumbered` | `Tweakable::apply` (map and GetPCCanFastTravel) |
 | Power Armor Without Training | `bPowerArmorNeedsNoTraining` | `Game` frame tick and `SetPCCanUsePowerArmor` |
 | No Red Crosshair | `bNoRedCrosshairOnEnemies` | `hud_target::aim` (`AimHostile`, read by both HUDs) |
 | No Enemies on the Compass | `bHideEnemyMarkers` | `compass::gather` |
@@ -468,7 +468,7 @@ unless the player binds them, so nothing changes until then.
 | Console Key | `iConsoleKey` | a key binding, `bindings::Control::Console` (`` ` `` by default, rebound on Controls > Additional Features like any control) read by `console::toggle` [design: owner 2026-11-16] |
 | Tab Closes Terminals | `bTabClosesTerminals` | `terminal::keys` sends Exit on Tab |
 | Tab Goes Back in the Pause Menu | `bTabBackInStartMenu` | `pause::choose`: Tab is Back on the main page's question and the load list; Settings and Controls keep Tab for their tabs |
-| Fast Travel From Anywhere | `bAllowUnsafeFastTravel` | `pipboy::data::travel::tweak_checks` drops the place refusal (an interior, Can't Fast Travel), as does `Game::can_fast_travel` |
+| Fast Travel From Anywhere | `bAllowUnsafeFastTravel` | `fnv_game::fast_travel::Tweakable::apply` drops the place refusal (an interior, Can't Fast Travel) for the map and `Game::can_fast_travel` alike |
 | V.A.T.S. Burst Stops on a Kill | `bVATSStopBurstIfTargetDead` | `vats_mode`: a burst's later rounds are held once the mark's target is dead |
 | Repair Needs the Weapon's Skill | `bRepairRequiresWeaponSkill` | `pipboy::repair::keys` refuses to open the list for a weapon whose `skill_req` is above the player's Repair |
 | Date Format | `iDateFormat` | `wait::model::DATE_STYLES` (as the game, day first, month first, year first; ours), set from `tweaks::sync` and read by the wait menu and the Pip-Boy heading |

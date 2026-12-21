@@ -155,31 +155,25 @@ impl Game<'_> {
     /// hostiles near, over-encumbered without Long Haul [documented: GetPCCanFastTravel,
     /// "the same check that the game does"]. In the air is the player's IsInAir;
     /// "in combat" the player's combat state, where the map reads the battle music
-    /// [hypothesis: the same moments].
+    /// [hypothesis: the same moments]. The player's fast-travel tweaks change it as they
+    /// change the map's answer, by the same rule (`crate::fast_travel::Tweakable::apply`)
+    /// [design: docs/design/tweaks.md]; No Travel on a Crippled Leg and Costs a Nuka-Cola
+    /// do not (docs/spec-notes/fast-travel.md §2).
     pub(crate) fn can_fast_travel(&mut self, ctx: &RunCtx) -> bool {
         let p = FormId::PLAYER_REF;
-        if self.player.fast_travel.travel_disabled {
-            return false;
-        }
         let cell = self.world.peek(p).and_then(|s| s.cell);
-        // The player's Fast Travel From Anywhere lifts it, as on the map [design: docs/design/tweaks.md].
-        if !self.tweaks.unsafe_fast_travel && cell.is_some_and(|c| self.place_forbids_travel(Some(c), self.world.placed.world_of(c))) {
-            return false;
-        }
-        if matches!(crate::nvse::call(self, ctx, "isinair", Some(p), &[]), Some(Ok(XVal::Num(x))) if x != 0.0) {
-            return false;
-        }
-        if self.awareness.get(p).is_some_and(|a| a.state.in_combat()) {
-            return false;
-        }
         let indoors = cell.is_some_and(|c| self.world.placed.world_of(c).is_none());
         let distance = f64::from(crate::rest::hostile_distance(&self.world, indoors));
         let near: Vec<FormId> = self.package_actors().into_iter().filter(|&a| distance_between(self, p, a).is_some_and(|d| d <= distance)).collect();
-        if near.into_iter().any(|a| !self.is_dead(a) && crate::rest::hostile_to_player(self, a)) {
-            return false;
-        }
-        let over = self.world.encumbrance(p).is_ok_and(|e| e.over);
-        !(over && !self.player_has_entry(crate::perks::HAS_FAST_TRAVEL_ALWAYS))
+        let mut checks = crate::fast_travel::Tweakable {
+            script_block: self.player.fast_travel.travel_disabled,
+            place: cell.is_some_and(|c| self.place_forbids_travel(Some(c), self.world.placed.world_of(c))),
+            in_air: matches!(crate::nvse::call(self, ctx, "isinair", Some(p), &[]), Some(Ok(XVal::Num(x))) if x != 0.0),
+            hostiles_near: near.into_iter().any(|a| !self.is_dead(a) && crate::rest::hostile_to_player(self, a)),
+            encumbered: self.world.encumbrance(p).is_ok_and(|e| e.over) && !self.player_has_entry(crate::perks::HAS_FAST_TRAVEL_ALWAYS),
+        };
+        checks.apply(&self.tweaks);
+        !checks.refuses() && !self.awareness.get(p).is_some_and(|a| a.state.in_combat())
     }
 
     /// Whether the player sees `a` as invisible: Invisibility or Chameleon above 0 and no

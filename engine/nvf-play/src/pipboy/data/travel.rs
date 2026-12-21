@@ -131,14 +131,13 @@ pub struct Checks {
     pub no_bottle: bool,
 }
 
-/// The player's fast-travel tweaks [design: docs/design/tweaks.md]: No Fast Travel
+/// The player's fast-travel tweaks [design: docs/design/tweaks.md], by the rule
+/// GetPCCanFastTravel shares (`fnv_game::fast_travel::Tweakable::apply`): No Fast Travel
 /// refuses as a script's block does; the others drop their refusal.
 pub fn tweak_checks(c: &mut Checks, t: &crate::tweaks::TweakSettings) {
-    c.script_block |= t.disable_fast_travel;
-    c.in_air &= !t.midair_fast_travel;
-    c.hostiles_near &= !t.fast_travel_enemies_nearby;
-    c.encumbered &= !t.fast_travel_overencumbered;
-    c.place &= !t.game.unsafe_fast_travel;
+    let mut k = fnv_game::fast_travel::Tweakable { script_block: c.script_block, place: c.place, in_air: c.in_air, hostiles_near: c.hostiles_near, encumbered: c.encumbered };
+    k.apply(&t.game);
+    (c.script_block, c.place, c.in_air, c.hostiles_near, c.encumbered) = (k.script_block, k.place, k.in_air, k.hostiles_near, k.encumbered);
 }
 
 /// The first refusal that applies, if any.
@@ -749,7 +748,8 @@ end)"#,
         let mut c = all;
         tweak_checks(&mut c, &crate::tweaks::TweakSettings::default());
         assert_eq!(c, all, "no tweak changes nothing");
-        let t = crate::tweaks::TweakSettings { midair_fast_travel: true, fast_travel_enemies_nearby: true, fast_travel_overencumbered: true, ..Default::default() };
+        let lifts = fnv_game::tweaks::Tweaks { midair_fast_travel: true, fast_travel_enemies_nearby: true, fast_travel_overencumbered: true, ..Default::default() };
+        let t = crate::tweaks::TweakSettings { game: lifts, ..Default::default() };
         tweak_checks(&mut c, &t);
         assert_eq!(refusal(&c), Some(Refusal::Combat), "combat itself still refuses");
         let mut indoors = Checks { target: true, place: true, ..Checks::default() };
@@ -759,7 +759,8 @@ end)"#,
         tweak_checks(&mut indoors, &crate::tweaks::TweakSettings { game: anywhere, ..Default::default() });
         assert_eq!(refusal(&indoors), None, "Fast Travel From Anywhere");
         let mut open = Checks { target: true, ..Checks::default() };
-        tweak_checks(&mut open, &crate::tweaks::TweakSettings { disable_fast_travel: true, ..Default::default() });
+        let none = fnv_game::tweaks::Tweaks { disable_fast_travel: true, ..Default::default() };
+        tweak_checks(&mut open, &crate::tweaks::TweakSettings { game: none, ..Default::default() });
         assert_eq!(refusal(&open), Some(Refusal::Script));
     }
 
