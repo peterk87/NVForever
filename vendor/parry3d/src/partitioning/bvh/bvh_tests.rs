@@ -458,3 +458,43 @@ mod parallel_matches_sequential {
         );
     }
 }
+
+#[test]
+fn shared_paths_keep_the_exact_partial_refit() {
+    let mut workspace = BvhWorkspace::default();
+    let mut build = BvhWorkspace::default();
+    let mut sequential = Bvh::from_leaves(BvhBuildStrategy::Binned,
+        &(0..256).map(make_test_aabb).collect::<Vec<_>>());
+    let mut shared = sequential.clone();
+    let mut previous = Vec::new();
+    for tick in 0..250 {
+        let mut next = Vec::new();
+        for i in 0..(tick % 57) {
+            let id = ((37 * i + (tick / 3) * 89) % 288) as u32;
+            let aabb = make_test_aabb((tick * 11 + i) % 512);
+            for tree in [&mut sequential, &mut shared] {
+                if tick % 4 == 0 {
+                    let _ = tree.reinsert_or_update_with_change_detection(aabb, id, 0.15);
+                } else {
+                    let _ = tree.insert_with_change_detection(aabb, id, 0.15);
+                }
+            }
+            next.push(id);
+            if i % 3 == 0 {
+                next.push(id);
+            }
+        }
+        sequential.refit_partial(&previous, &next);
+        shared.refit_partial_shared(&previous, &next, &mut workspace);
+        assert_eq!(sequential.nodes.len(), shared.nodes.len());
+        for (a, b) in sequential.nodes.iter().zip(shared.nodes.iter()) {
+            assert_eq!(a.left, b.left);
+            assert_eq!(a.right, b.right);
+        }
+        if tick % 29 == 28 {
+            sequential.refit(&mut build);
+            shared.refit(&mut workspace);
+        }
+        previous = next;
+    }
+}

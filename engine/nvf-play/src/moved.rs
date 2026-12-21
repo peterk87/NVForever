@@ -101,12 +101,15 @@ fn follow(
     let mut ids: BTreeSet<u32> = phys.moved_now.iter().copied().collect();
     ids.extend(script.rt.iter().flat_map(|rt| rt.game.turned.iter().map(|r| r.0)));
     ids.extend(repose.read().map(|m| m.form_id));
-    ids.extend(added.iter().map(|r| r.0).filter(|&id| sim.moved_pose(id).is_some() || sim.script_scale(id).is_some()));
+    // Invalidate the cached entity list on the same pass over new visuals.
+    added.iter().for_each(|&RefVisual(id)| {
+        if sim.moved_pose(id).is_some() || sim.script_scale(id).is_some() {
+            ids.insert(id);
+        }
+        found.0.remove(&id);
+    });
     // Clutter drawn between physics steps, every frame while it moves and once after.
     ids.extend(phys.between.redraw.iter().copied());
-    for r in &added {
-        found.0.remove(&r.0);
-    }
     if ids.is_empty() {
         return;
     }

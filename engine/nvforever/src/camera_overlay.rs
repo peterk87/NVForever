@@ -111,14 +111,13 @@ pub(crate) fn install(app: &mut App) {
 }
 
 fn new_target_image(images: &mut Assets<Image>, size: UVec2) -> Handle<Image> {
-    let mut image = Image::new_fill(
+    let mut image = Image::new_uninit(
         Extent3d {
             width: size.x.max(1),
             height: size.y.max(1),
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
-        &[0, 0, 0, 0],
         TextureFormat::Bgra8UnormSrgb,
         RenderAssetUsages::default(),
     );

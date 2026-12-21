@@ -673,31 +673,34 @@ impl MemoryType {
     fn free(&mut self, allocation: Allocation, device: &ash::Device) -> Result<()> {
         let block_idx = allocation.memory_block_index;
 
-        // NVForever patch (engine/vendor/README.md): an emptied general block is also kept
-        // while fewer than KEEP_EMPTY_GENERAL_BLOCKS other empty general blocks of this
-        // memory type exist. Upstream destroys it at once, so a frame whose short-lived
-        // staging spilled out of the kept block made and freed a fresh 128 MiB block every
-        // frame (about 285 a second in a capture), each zeroed and paged in by Windows,
-        // stalling frames by 100-800 ms late in long sessions.
-        let empty_general_others = self
-            .memory_blocks
-            .iter()
-            .enumerate()
-            .filter(|(i, b)| *i != block_idx && b.as_ref().is_some_and(|b| b.sub_allocator.supports_general_allocations() && b.sub_allocator.is_empty()))
-            .count();
-
         let mem_block = self.memory_blocks[block_idx]
             .as_mut()
             .ok_or_else(|| AllocationError::Internal("Memory block must be Some.".into()))?;
 
         mem_block.sub_allocator.free(allocation.chunk_id)?;
 
-        // We only want to destroy this now-empty block if it is either a dedicated/personal
-        // allocation, or a block supporting sub-allocations that is not the last one (ensuring
-        // there's always at least one block/allocator readily available).
-        let is_dedicated_or_not_last_general_block = !mem_block.sub_allocator.supports_general_allocations()
-            || (self.active_general_blocks > 1 && empty_general_others >= KEEP_EMPTY_GENERAL_BLOCKS);
-        if mem_block.sub_allocator.is_empty() && is_dedicated_or_not_last_general_block {
+        // NVForever patch (engine/vendor/README.md): an emptied general block is also kept
+        // while fewer than KEEP_EMPTY_GENERAL_BLOCKS other empty general blocks of this
+        // memory type exist. Upstream destroys it at once, so a frame whose short-lived
+        // staging spilled out of the kept block made and freed a fresh 128 MiB block every
+        // frame (about 285 a second in a capture), each zeroed and paged in by Windows,
+        // stalling frames by 100-800 ms late in long sessions.
+        // Other blocks matter only if this general block emptied.
+        // The staging reserve is unchanged. Count at most the required number.
+        if !mem_block.sub_allocator.is_empty() {
+            return Ok(());
+        }
+        let destroy = !mem_block.sub_allocator.supports_general_allocations()
+            || (self.active_general_blocks > 1
+                && self
+                    .memory_blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, b)| *i != block_idx && b.as_ref().is_some_and(|b| b.sub_allocator.supports_general_allocations() && b.sub_allocator.is_empty()))
+                    .take(KEEP_EMPTY_GENERAL_BLOCKS)
+                    .count()
+                    == KEEP_EMPTY_GENERAL_BLOCKS);
+        if destroy {
             let block = self.memory_blocks[block_idx]
                 .take()
                 .ok_or_else(|| AllocationError::Internal("Memory block must be Some.".into()))?;

@@ -416,7 +416,7 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         }
         let since = |t: Option<f64>, secs: f64| t.is_some_and(|t| now - t >= secs);
         // (rank, levels missing, size on screen): restores, then promotions, then demotions.
-        let mut picks: Vec<(u8, u32, f32, Pick<K>)> = self
+        let candidates = self
             .tracked
             .iter()
             .filter(|&(k, t)| {
@@ -436,10 +436,19 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
                 } else {
                     None
                 }
-            })
-            .collect();
-        picks.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.total_cmp(&a.2)));
-        picks.into_iter().take(slots).map(|(.., p)| p).collect()
+            });
+        // Only two slots. Keep the first candidates on ties, as in the stable sort.
+        let mut picks: Vec<(u8, u32, f32, Pick<K>)> = Vec::new();
+        for item in candidates {
+            let place = picks.partition_point(|v| !item.0.cmp(&v.0).then(v.1.cmp(&item.1)).then(v.2.total_cmp(&item.2)).is_lt());
+            if place < slots {
+                if picks.len() == slots {
+                    picks.pop();
+                }
+                picks.insert(place, item);
+            }
+        }
+        picks.into_iter().map(|(.., p)| p).collect()
     }
 
     /// The texture's path and role, for asking its reload.

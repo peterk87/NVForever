@@ -351,3 +351,28 @@ fn actor_cell_buckets_match_full_scan_as_cells_and_presence_change() {
     g.extra.get_mut(&ACTOR_B).unwrap().current_package = None;
     check(&mut g, ACTOR_B, true);
 }
+
+#[test]
+fn local_effect_reads_keep_unloaded_indexed_targets_only_while_active() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.loaded_cells.insert(CELL_A);
+    let mut abilities = super::ActiveAbilitiesMap::default();
+    let mut worn = super::ActiveWornMap::default();
+    let live = BTreeSet::from([FormId::PLAYER_REF, ACTOR_A]);
+    let all = BTreeSet::from([FormId::PLAYER_REF, ACTOR_A, ACTOR_B]);
+    assert_eq!(g.effects_actors_with_indexed(&abilities, &worn), live);
+    g.world.get(ACTOR_A).unwrap().cell = Some(CELL_B);
+    assert!(!g.effects_loaded(ACTOR_A));
+    abilities.insert(ACTOR_A, vec![ABIL_DT]);
+    worn.insert(ACTOR_B, vec![(HAT_ENCH, ENCH_APPAREL)]);
+    assert_eq!(g.effects_actors_with_indexed(&abilities, &worn), all);
+    worn.insert(ACTOR_A, vec![(HAT_ENCH, ENCH_APPAREL)]);
+    assert_eq!(g.effects_actors_with_indexed(&abilities, &worn), all);
+    abilities.clear();
+    assert_eq!(g.effects_actors_with_indexed(&abilities, &worn), all);
+    worn.clear();
+    assert_eq!(g.effects_actors_with_indexed(&abilities, &worn), BTreeSet::from([FormId::PLAYER_REF]));
+    g.world.get(ACTOR_A).unwrap().cell = Some(CELL_A);
+    assert_eq!(g.effects_actors_with_indexed(&abilities, &worn), live);
+}

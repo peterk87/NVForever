@@ -11,14 +11,13 @@
 //! intact.
 
 use bevy::asset::{AssetEvent, AssetEventSystems, AssetId};
-use bevy::ecs::entity::EntityHashMap;
+use bevy::camera::visibility::NvfMeshOwners;
 use bevy::ecs::system::ParamSet;
 use bevy::mesh::{
     mark_2d_meshes_as_changed_if_their_assets_changed,
     mark_3d_meshes_as_changed_if_their_assets_changed, skinning::SkinnedMeshInverseBindposes, Mesh,
     Mesh3d,
 };
-use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
 /// Drop-in replacement for [`bevy::mesh::MeshPlugin`] [design].
@@ -32,7 +31,8 @@ pub struct MeshAssetSyncPlugin;
 
 impl Plugin for MeshAssetSyncPlugin {
     fn build(&self, app: &mut App) {
-        app.init_asset::<Mesh>()
+        app.init_resource::<NvfMeshOwners>()
+            .init_asset::<Mesh>()
             .init_asset::<SkinnedMeshInverseBindposes>()
             .register_asset_reflect::<Mesh>()
             .add_systems(
@@ -50,43 +50,6 @@ impl Plugin for MeshAssetSyncPlugin {
     }
 }
 
-#[derive(Default)]
-struct MeshAssetIndex {
-    initialized: bool,
-    entity_mesh: EntityHashMap<AssetId<Mesh>>,
-    by_mesh: HashMap<AssetId<Mesh>, Vec<Entity>>,
-}
-
-impl MeshAssetIndex {
-    fn remove_from_mesh(&mut self, mesh_id: AssetId<Mesh>, entity: Entity) {
-        if let Some(list) = self.by_mesh.get_mut(&mesh_id) {
-            if let Some(pos) = list.iter().position(|&e| e == entity) {
-                list.swap_remove(pos);
-            }
-            if list.is_empty() {
-                self.by_mesh.remove(&mesh_id);
-            }
-        }
-    }
-
-    fn upsert(&mut self, entity: Entity, mesh_id: AssetId<Mesh>) {
-        if let Some(&old) = self.entity_mesh.get(&entity) {
-            if old == mesh_id {
-                return;
-            }
-            self.remove_from_mesh(old, entity);
-        }
-        self.entity_mesh.insert(entity, mesh_id);
-        self.by_mesh.entry(mesh_id).or_default().push(entity);
-    }
-
-    fn remove(&mut self, entity: Entity) {
-        if let Some(old) = self.entity_mesh.remove(&entity) {
-            self.remove_from_mesh(old, entity);
-        }
-    }
-}
-
 #[allow(clippy::type_complexity)]
 fn mark_3d_meshes_as_changed_indexed(
     mut queries: ParamSet<(
@@ -96,32 +59,43 @@ fn mark_3d_meshes_as_changed_indexed(
     )>,
     mut removed: RemovedComponents<Mesh3d>,
     mut mesh_events: MessageReader<AssetEvent<Mesh>>,
-    mut index: Local<MeshAssetIndex>,
+    mut index: ResMut<NvfMeshOwners>,
     mut modified: Local<Vec<AssetId<Mesh>>>,
     mut stale: Local<Vec<Entity>>,
 ) {
+    // Publish this snapshot even if no handles changed. No ordering edge
+    // to visibility is necessary. The reader falls back on a stale tick.
+    index.many_changes = removed.len() > 256;
     if !index.initialized {
         index.initialized = true;
         for _ in removed.read() {}
-        for (entity, mesh) in &queries.p1() {
+        queries.p1().iter().for_each(|(entity, mesh)| {
             index.upsert(entity, mesh.0.id());
-        }
+        });
     } else {
         for entity in removed.read() {
             index.remove(entity);
         }
-        for (entity, mesh) in &queries.p0() {
+        queries.p0().iter().for_each(|(entity, mesh)| {
             index.upsert(entity, mesh.0.id());
-        }
+        });
     }
 
     modified.clear();
     for event in mesh_events.read() {
         if let AssetEvent::Modified { id } = event {
-            if !modified.contains(id) {
+            // Maintain uniqueness directly when a few assets change
+            // repeatedly. Switch to a batch sort for many distinct IDs.
+            if modified.len() >= 8 || !modified.contains(id) {
                 modified.push(*id);
             }
         }
+    }
+    // Every entity has just one mesh. These set_changed writes use a
+    // single tick. De-duplicate IDs once, including large batch edits.
+    if modified.len() > 8 {
+        modified.sort_unstable();
+        modified.dedup();
     }
     if modified.is_empty() {
         return;

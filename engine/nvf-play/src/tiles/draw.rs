@@ -1922,6 +1922,94 @@ pub fn menu_anchor(dialog: bool) -> Vec2 {
     }
 }
 
+/// Bounds relative to the unscaled first baseline for the bitmap path in
+/// interface::set_glyph. The baseline of the last line is included later.
+#[derive(Clone, Copy)]
+struct BitmapRows {
+    first: f64,
+    bottom: f64,
+    step: f64,
+}
+
+impl BitmapRows {
+    fn bounds(font: &Font, number: u8) -> Option<Self> {
+        let base = text_base_for(number, font);
+        let pitch = line_pitch(number, font);
+        if !base.is_finite() || !(0.0..=1024.0).contains(&pitch) || font.glyphs.len() != 256 {
+            return None;
+        }
+        let (mut first, mut bottom) = (0.0_f32, 0.0_f32);
+        for glyph in font.glyphs.iter().filter(|g| g.drawn()) {
+            let top = base - glyph.ascent;
+            let end = top + glyph.height;
+            if !(-4096.0..=4096.0).contains(&top) || !(-4096.0..=4096.0).contains(&end) {
+                return None;
+            }
+            first = first.min(top);
+            bottom = bottom.max(end);
+        }
+        Some(Self { first: f64::from(first), bottom: f64::from(bottom), step: f64::from(pitch) })
+    }
+
+    fn outside(self, y: f64, height: f64, string: &str, wrap: bool, zoom: f32) -> bool {
+        if !(0.01..=2.0).contains(&zoom) || string.len() >= 480 || !string.is_ascii() || crate::pad::has_glyph(string) {
+            return false;
+        }
+        // Font::lines breaks ASCII only at newlines and, with wrap, spaces.
+        // Even counting every such position is cheaper than laying out a
+        // second copy of every row. Leave room for line-anchor rounding.
+        let factor = f64::from(zoom);
+        if y + self.first * factor > height + 32.0 {
+            return true;
+        }
+        let breaks = string.bytes().filter(|&b| b == b'\n' || (wrap && b == b' ')).count();
+        y + (self.bottom + self.step * breaks as f64) * factor < -32.0
+    }
+}
+
+/// Keep the full tile tree and layout for mods and input. Trim only final
+/// painting of distant clipped container rows, retaining a wide scroll margin.
+/// Models, turned pieces and pictures still follow their usual loading path.
+fn trim_container_paint(pieces: &mut Vec<Piece>, fonts: &TileFonts, scale: f32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if pieces.len() < 80 || !(0.25..=5.0).contains(&scale)
+        || !*ON.get_or_init(|| std::env::var("NVF_CLIP_CONTAINER").ok().is_none_or(|s| s.trim() == "1"))
+    {
+        return;
+    }
+    let mut rows = HashMap::<u8, Option<BitmapRows>>::new();
+    pieces.retain(|p| {
+        let Some(clip) = p.clip else { return true };
+        let r = p.rect;
+        if p.turn.is_some() || p.tex.is_some() || p.head || p.crop.is_some()
+            || !(-1.0e6..=1.0e6).contains(&r.top) || !(-1.0e6..=1.0e6).contains(&clip.top)
+            || !(0.0..=1.0e6).contains(&r.height) || !(0.0..=1.0e6).contains(&clip.height)
+        {
+            return true;
+        }
+        let y = r.top - clip.top;
+        if y <= clip.height + 320.0 && y + r.height >= -320.0 {
+            return true;
+        }
+        match &p.look {
+            Look::Box => false,
+            Look::Text { font, string, wrap, scale, .. } => {
+                // Only the ordinary container menu uses this filter. Its
+                // text_size is 1 and it requests the bitmap face.
+                let ink = rows.entry(*font).or_insert_with(|| {
+                    let face = fonts.text_face(*font, false)?;
+                    if face.image.is_none() || face.vector.is_some() {
+                        return None;
+                    }
+                    BitmapRows::bounds(&face.font, *font)
+                });
+                !ink.is_some_and(|v| v.outside(y, clip.height, string, wrap.is_some(), *scale))
+            }
+            _ => true,
+        }
+    });
+}
+
 /// Whether the window menu `name` drawn from tiles sets its texts in the sharp font
 /// ([`Target::sharp`]) while the Menu Font row says Sharp (`sharp`): the quantity prompt
 /// [design] and the VATS target screen, its chances, part names, queue and
@@ -2151,6 +2239,9 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
                 {
                     let _units = interface::units_at(interface::menu_scale());
                     super::runtime_images::present(&mut pieces, kit.runtime.as_deref(), Some(ui));
+                }
+                if name == super::container_menu::CONTAINER_MENU {
+                    trim_container_paint(&mut pieces, &kit.fonts, scale * interface::menu_scale());
                 }
                 if name == super::dialog_menu::DIALOG_MENU && pieces != drawn.pieces {
                     info!("{}", super::dialog_menu::painted(ui, &pieces));
@@ -3316,6 +3407,27 @@ mod tests {
         assert_eq!(drawn[3].clip, Some(TileRect { left: 0.0, top: 0.0, width: 40.0, height: 40.0 }));
         assert_eq!(drawn[1].clip, None);
         assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: 1.0 });
+    }
+
+    #[test]
+    fn clipped_bitmap_rows_cover_wraps_tall_mod_fonts_and_scaled_offsets() {
+        let mut font = crate::interface::plain_font(20.0, 10.0);
+        let glyph = &mut font.glyphs[b'A' as usize];
+        glyph.width = 10.0;
+        glyph.height = 40.0;
+        glyph.ascent = 31.0;
+        let ink = BitmapRows::bounds(&font, 1).unwrap();
+        assert!(ink.outside(550.0, 100.0, "A A", true, 1.0));
+        assert!(ink.outside(-600.0, 100.0, "A A", false, 1.0));
+        assert!(!ink.outside(-370.0, 100.0, &"A ".repeat(20), true, 1.0));
+        assert!(!ink.outside(-370.0, 100.0, &"A\n".repeat(7), false, 2.0));
+        assert!(!ink.outside(550.0, 100.0, "日本語", false, 1.0));
+        assert!(!ink.outside(550.0, 100.0, "A", false, f32::NAN));
+        font.glyphs[b'A' as usize].ascent = 500.0;
+        let tall = BitmapRows::bounds(&font, 1).unwrap();
+        assert!(!tall.outside(550.0, 100.0, "A", false, 1.0));
+        font.glyphs[b'A' as usize].ascent = f32::NAN;
+        assert!(BitmapRows::bounds(&font, 1).is_none());
     }
 
     #[test]

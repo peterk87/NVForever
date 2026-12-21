@@ -112,6 +112,19 @@ pub trait RenderAsset: Send + Sync + 'static + Sized {
         false
     }
 
+    /// NVForever: prepare at most one deferred upload in the background.
+    /// The staged item must be charged by bytes and keep its original id.
+    #[doc(hidden)]
+    #[inline]
+    fn nvf_stage(
+        _assets: &mut [(AssetId<Self::SourceAsset>, Self::SourceAsset)],
+        _prepared: &RenderAssets<Self>,
+        _limit: Option<usize>,
+        _param: &mut SystemParamItem<Self::Param>,
+    ) -> Option<NvfStaged<Self>> {
+        None
+    }
+
     /// NVForever texture view swap: whether a changed asset keeps its previous
     /// prepared form in [`RenderAssets`] until the new one is prepared.
     ///
@@ -305,6 +318,7 @@ fn collect_render_assets_to_reextract<A: RenderAsset>(
 ) {
     let ids: Vec<_> = render_assets.0.drain().map(|(id, _)| id).collect();
     prepare_next_frame.assets.clear();
+    prepare_next_frame.staged = None;
     if !ids.is_empty() {
         commands.insert_resource(RenderAssetsToReExtract::<A> { ids });
     }
@@ -446,17 +460,35 @@ fn nvf_at_once_done(id: UntypedAssetId) {
     }
 }
 
+/// NVForever: CPU preparation of a single deferred asset. The queue entry owns
+/// the token until its normal turn. Invalidating the entry also cancels the
+/// result. Preparation, admission, charging and visibility still happen in FIFO
+/// order on the render thread.
+#[doc(hidden)]
+pub struct NvfStaged<A: RenderAsset> {
+    pub(crate) id: AssetId<A::SourceAsset>,
+    pub(crate) bytes: usize,
+    pub(crate) finish: NvfFinish<A>,
+}
+
+type NvfFinish<A> = Box<dyn FnOnce(
+    &mut <A as RenderAsset>::SourceAsset,
+    &mut SystemParamItem<<A as RenderAsset>::Param>,
+) + Send + Sync>;
+
 // TODO: consider storing inside system?
 /// All assets that should be prepared next frame.
 #[derive(Resource)]
 pub struct PrepareNextFrameAssets<A: RenderAsset> {
     assets: Vec<(AssetId<A::SourceAsset>, A::SourceAsset)>,
+    staged: Option<NvfStaged<A>>,
 }
 
 impl<A: RenderAsset> Default for PrepareNextFrameAssets<A> {
     fn default() -> Self {
         Self {
             assets: Default::default(),
+            staged: None,
         }
     }
 }
@@ -503,19 +535,26 @@ pub fn prepare_assets<A: RenderAsset>(
 
     let mut param = param.into_inner();
     let queued_assets = core::mem::take(&mut prepare_next_frame.assets);
-    for (id, extracted_asset) in queued_assets {
+    let mut stage = prepare_next_frame.staged.take();
+    for (id, mut extracted_asset) in queued_assets {
         if extracted_assets.removed.contains(&id) || extracted_assets.added.contains(&id) {
             // skip previous frame's assets that have been removed or updated
             continue;
         }
 
-        let (size, by_count) = charge(&extracted_asset);
-        let write_bytes = if A::byte_len(&extracted_asset).is_some() {
-            // we could check if available bytes > byte_len here, but we want to make some
-            // forward progress even if the asset is larger than the max bytes per frame.
-            // this way we always write at least one (sized) asset per frame.
-            // in future we could also consider partial asset uploads.
+        let staged = stage.as_ref().is_some_and(|job| job.id == id);
+        let (size, by_count) = if let Some(job) = stage.as_ref().filter(|_| staged) {
+            (job.bytes, false)
+        } else {
+            charge(&extracted_asset)
+        };
+        let write_bytes = if staged || A::byte_len(&extracted_asset).is_some() {
+            // Admit whole assets to guarantee forward progress even if one
+            // asset alone exceeds the budget.
             if full(by_count, counted) {
+                if staged {
+                    prepare_next_frame.staged = stage.take();
+                }
                 prepare_next_frame.assets.push((id, extracted_asset));
                 continue;
             }
@@ -524,6 +563,10 @@ pub fn prepare_assets<A: RenderAsset>(
             0
         };
 
+        if staged {
+            let job = stage.take().expect("staged queue entry");
+            (job.finish)(&mut extracted_asset, &mut param);
+        }
         let previous_asset = render_assets.get(id);
         match A::prepare_asset(extracted_asset, id, &mut param, previous_asset) {
             Ok(prepared_asset) => {
@@ -605,6 +648,15 @@ pub fn prepare_assets<A: RenderAsset>(
                 );
             }
         }
+    }
+
+    // The previous head can be superseded or removed. Never pass its staging
+    // data to a newly extracted version, even if the asset id was reused.
+    drop(stage);
+    if prepare_next_frame.staged.is_none() {
+        prepare_next_frame.staged = A::nvf_stage(
+            &mut prepare_next_frame.assets, &render_assets, bpf.max_bytes, &mut param,
+        );
     }
 
     if bpf.exhausted() && !prepare_next_frame.assets.is_empty() {

@@ -2492,3 +2492,46 @@ fn a_goal_inside_a_locked_doors_swing_is_held_by_the_door() {
     assert!(near[0].abs() < 1e-3 && (near[1] - 152.0).abs() < 1e-3, "{near:?}");
     assert!(far[0].abs() < 1e-3 && (far[1] + 38.0).abs() < 1e-3, "{far:?}");
 }
+
+#[test]
+fn locate_keeps_first_ties_blocked_triangles_and_overlapping_floors() {
+    let lower = grid(0x10, [-64.0; 2], 5, 5, 32.0, &[], |_, _| 0.0);
+    let upper = grid(0x11, [-64.0; 2], 5, 5, 32.0, &[], |_, _| 32.0);
+    let ramp = grid(0x12, [-64.0; 2], 5, 5, 32.0, &[], |x, y| x * 0.4 + y * 0.1);
+    let mut g = graph(&[(lower, W), (upper, W), (ramp, W)]);
+    let expected = |g: &NavGraph, p: [f32; 3], limit: f32| {
+        let mut best: Option<(f32, u32)> = None;
+        for &t in g.candidates(W, p[0], p[1]) {
+            if !g.usable(t) || !g.contains_xy(t, p[0], p[1]) {
+                continue;
+            }
+            let dz = (g.height_on(t, p[0], p[1]) - p[2]).abs();
+            if dz <= limit && best.is_none_or(|(d, _)| dz < d) {
+                best = Some((dz, t));
+            }
+        }
+        best.map(|(_, t)| t)
+    };
+    for pass in 0..4 {
+        if pass == 1 {
+            g.cut.resize(g.tris.len(), 0);
+            for t in g.cut.iter_mut().step_by(3) {
+                *t = 1;
+            }
+        } else if pass == 2 {
+            assert!(g.set_enabled(0x10, false));
+        } else if pass == 3 {
+            assert!(g.set_enabled(0x11, false));
+        }
+        for x in [-64., -63.99, -10., 0., 31.999, 32., 63., 96., 100., f32::NAN] {
+            for y in [-63., -32., 0., 1., 32., 79., 96.] {
+                for z in [-0., 16., 32., x * 0.4 + y * 0.1, f32::INFINITY, f32::NAN] {
+                    for limit in [-1., -0., 16., 64., f32::NAN] {
+                        let p = [x, y, z];
+                        assert_eq!(g.locate(W, p, limit), expected(&g, p, limit), "{p:?} {limit}");
+                    }
+                }
+            }
+        }
+    }
+}

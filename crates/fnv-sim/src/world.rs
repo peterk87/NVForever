@@ -606,9 +606,11 @@ impl TemporarySceneBase {
 struct ChangedCellIndex {
     built: bool,
     by_cell: FormMap<Vec<FormId>>,
-    /// Per-materialised-ref `(cell, base, equipped_rev)` (where `equipped_rev` is `0`
+    /// Materialised refs with the live open flag at the last sync.
+    open_refs: BTreeSet<FormId>,
+    /// Per-materialised-ref `(cell, base, equipped_rev, open)` (where `equipped_rev` is `0`
     /// when `inventory` is `None`, else `inv.equipped_revision()`).
-    ref_meta: FormMap<(Option<FormId>, FormId, u64)>,
+    ref_meta: FormMap<(Option<FormId>, FormId, u64, bool)>,
     dirty: Vec<FormId>,
     cell_or_base_rev: u64,
     equipped_rev: u64,
@@ -621,6 +623,7 @@ impl ChangedCellIndex {
         Self {
             built: false,
             by_cell: FormMap::default(),
+            open_refs: BTreeSet::new(),
             ref_meta: FormMap::default(),
             dirty: Vec::new(),
             cell_or_base_rev: serial,
@@ -640,12 +643,16 @@ impl ChangedCellIndex {
     fn sync(&mut self, refs: &FormMap<RefState>) {
         if !self.built {
             self.by_cell.clear();
+            self.open_refs.clear();
             self.ref_meta.clear();
             self.dirty.clear();
             self.cell_change_log.clear();
             for (&id, s) in refs {
                 let eq = s.inventory.as_ref().map_or(0, Inventory::equipped_revision);
-                self.ref_meta.insert(id, (s.cell, s.base, eq));
+                self.ref_meta.insert(id, (s.cell, s.base, eq, s.open));
+                if s.open {
+                    self.open_refs.insert(id);
+                }
                 if let Some(c) = s.cell {
                     self.by_cell.entry(c).or_default().push(id);
                 }
@@ -660,10 +667,20 @@ impl ChangedCellIndex {
             return;
         }
         for id in self.dirty.drain(..) {
-            let new_meta = refs.get(&id).map(|s| (s.cell, s.base, s.inventory.as_ref().map_or(0, Inventory::equipped_revision)));
+            let new_meta = refs.get(&id).map(|s| {
+                (s.cell, s.base, s.inventory.as_ref().map_or(0, Inventory::equipped_revision), s.open)
+            });
             let old_meta = self.ref_meta.get(&id).copied();
             if old_meta == new_meta {
                 continue;
+            }
+            let open = new_meta.is_some_and(|m| m.3);
+            if open != old_meta.is_some_and(|m| m.3) {
+                if open {
+                    self.open_refs.insert(id);
+                } else {
+                    self.open_refs.remove(&id);
+                }
             }
             let old_cell = old_meta.and_then(|m| m.0);
             let new_cell = new_meta.and_then(|m| m.0);
@@ -1164,10 +1181,27 @@ impl<'a> World<'a> {
     }
 
     /// Append every materialised reference with the live open flag, in FormID
-    /// order. Scan the state table directly and sort only the (usually small)
-    /// result, leaving the caller's configured and default-open IDs intact.
+    /// order. Leave the caller's configured and default-open IDs intact.
     pub fn append_open_ref_ids(&self, out: &mut Vec<u32>) {
         let start = out.len();
+        let idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        // A path query must never sync transient cell or equipment changes
+        // into their revision counters. Overlay live edits on the sorted suffix
+        // alone. Repeated dirty IDs all see the same final state.
+        if idx.built && idx.dirty.len() <= (self.refs.len() / 8).clamp(32, 512) {
+            out.extend(idx.open_refs.iter().map(|id| id.0));
+            for &id in &idx.dirty {
+                let open = self.refs.get(&id).is_some_and(|s| s.open);
+                match (open, out[start..].binary_search(&id.0)) {
+                    (true, Err(i)) => out.insert(start + i, id.0),
+                    (false, Ok(i)) => { out.remove(start + i); }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        drop(idx);
+        // Before the index is built, or for a large pending batch, scan once.
         out.extend(self.refs.iter().filter_map(|(&id, s)| s.open.then_some(id.0)));
         out[start..].sort_unstable();
     }

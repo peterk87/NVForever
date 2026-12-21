@@ -281,6 +281,22 @@ fn pressure_share(used: u64, budget: u64, filled: Option<u64>) -> f64 {
     }
 }
 
+/// Age protects the return through a seamless door or a change of direction,
+/// even when no travel is announced. Stop protecting near either hard limit.
+fn recent_secs(used: u64, budget: u64, filled: Option<u64>) -> u32 {
+    if filled.is_some_and(|f| pressure_share(used, budget, Some(f.saturating_add(96))) <= GPU_PRESSURE.0) {
+        90
+    } else {
+        0
+    }
+}
+
+/// Enable the trial with `NVF_PRESS_RECENT=1`.
+fn recent_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PRESS_RECENT").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The MB filled the caches are eased towards: [`FILLED_TARGET`], and short of the room
 /// [`pressure_share`] asks for, whichever is less.
 fn fill_target(used: u64, budget: u64) -> u64 {
@@ -554,6 +570,82 @@ impl MemoryBudget {
     }
 }
 
+/// A slightly larger starting size may keep a small layout from growing
+/// into a much larger buffer. Only used on the existing large-card path.
+fn first_mesh_start_mb(value: Option<&str>) -> u64 {
+    value.and_then(|s| s.trim().parse().ok()).filter(|n| (2..=16).contains(n)).unwrap_or(2)
+}
+
+/// No change to the maximum or the doubling rule after the first growth.
+fn first_mesh_growth_mb(value: Option<&str>) -> u64 {
+    value.and_then(|s| s.trim().parse().ok()).filter(|n| (32..=256).contains(n)).unwrap_or(256)
+}
+
+/// `NVF_SLAB_CENSUS=1` samples the render assets once a second. Use off the clock.
+/// The largest live offset, not just the sum of bytes, must fit in the slab.
+/// The regular mesh counters still tell about buffers made between these samples.
+fn mesh_slab_census(
+    allocator: Res<bevy::render::mesh::allocator::MeshAllocator>,
+    meshes: Res<bevy::render::render_asset::RenderAssets<bevy::render::mesh::RenderMesh>>,
+    mut last: Local<Option<std::time::Instant>>,
+) {
+    if last.is_some_and(|t| t.elapsed().as_secs() == 0) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    let mut slabs = std::collections::BTreeMap::new();
+    let mut missing = 0;
+    let mut count = 0;
+    let mut add = |id: u32, kind: char, stride: u64, capacity: u64, range: std::ops::Range<u32>| {
+        let entry = slabs.entry((id, kind, stride)).or_insert([capacity, 0, 0, 0]);
+        entry[1] += 1;
+        entry[2] += u64::from(range.end - range.start) * stride;
+        entry[3] = entry[3].max(u64::from(range.end) * stride);
+    };
+    for (id, mesh) in meshes.iter() {
+        count += 1;
+        let Some(allocated) = allocator.mesh_slabs(&id) else {
+            missing += 1;
+            continue;
+        };
+        if let Some(s) = allocator.mesh_vertex_slice(&id) {
+            add(allocated.vertex_slab_id.id.get(), 'v', mesh.layout.0.layout().array_stride, s.buffer.size(), s.range);
+        } else {
+            missing += 1;
+        }
+        if let (Some(index), Some(format)) = (allocated.index_slab_id, mesh.index_format()) {
+            if let Some(s) = allocator.mesh_index_slice(&id) {
+                add(index.id.get(), 'i', format.byte_size() as u64, s.buffer.size(), s.range);
+            } else {
+                missing += 1;
+            }
+        }
+    }
+    let mut line = String::new();
+    for ((id, kind, stride), [bytes, owners, live, end]) in slabs {
+        use std::fmt::Write as _;
+        let _ = write!(line, " {id},{kind},{stride},{bytes},{owners},{live},{end}");
+    }
+    info!("mesh slab census: {count} meshes, {missing} missing slices; id,kind,stride,capacity,owners,live,end:{line}");
+}
+
+#[cfg(test)]
+#[test]
+fn mesh_growth_override_is_bounded_and_optional() {
+    for invalid in [None, Some(""), Some("-1"), Some("0"), Some("31"), Some("257"), Some("128M")] {
+        assert_eq!(first_mesh_growth_mb(invalid), 256);
+    }
+    for invalid in [None, Some(""), Some("-1"), Some("0"), Some("1"), Some("17"), Some("4M")] {
+        assert_eq!(first_mesh_start_mb(invalid), 2);
+    }
+    for n in 2..=16 {
+        assert_eq!(first_mesh_start_mb(Some(&format!(" {n} "))), n);
+    }
+    for n in 32..=256 {
+        assert_eq!(first_mesh_growth_mb(Some(&format!(" {n} "))), n);
+    }
+}
+
 pub struct MemoryBudgetPlugin;
 
 impl Plugin for MemoryBudgetPlugin {
@@ -562,8 +654,8 @@ impl Plugin for MemoryBudgetPlugin {
     }
 
     /// Tune `MeshAllocatorSettings` on high-VRAM GPUs before the first frame allocates
-    /// mesh slabs. Starting tiny slabs at 2 MiB keeps single-mesh layouts small while
-    /// jumping hot vertex/index slabs directly to 256 MiB on their first growth (and 2x
+    /// mesh slabs. Starting tiny slabs at 4 MiB by default keeps single-mesh layouts small while
+    /// jumping hot vertex/index slabs to 192 MiB or 112 MiB for two less busy layouts on their first growth (and 2x
     /// thereafter), avoiding 50+ startup slab copies (~835 MiB) and mid-play 130->195->293
     /// MiB slab resize hitches. `NVF_LARGE_MESH_SLABS=0` keeps upstream defaults.
     fn finish(&self, app: &mut App) {
@@ -586,13 +678,19 @@ impl Plugin for MemoryBudgetPlugin {
             return;
         }
         if let Some(mut settings) = world.get_resource_mut::<bevy::render::mesh::allocator::MeshAllocatorSettings>() {
-            settings.min_slab_size = 2 << 20;
-            settings.first_growth_min_size = 256 << 20;
+            let start = first_mesh_start_mb(std::env::var("NVF_MESH_START_MB").ok().as_deref().or(Some("4")));
+            let growth = first_mesh_growth_mb(std::env::var("NVF_MESH_GROWTH_MB").ok().as_deref().or(Some("192")));
+            settings.min_slab_size = start << 20;
+            settings.first_growth_min_size = growth << 20;
             settings.growth_factor = 2.0;
             info!(
-                "mesh allocator: large-VRAM slab sizing on (VRAM budget {} MB; min 2 MiB, first-growth floor 256 MiB, growth 2.0x; NVF_LARGE_MESH_SLABS=0 disables)",
+                "mesh allocator: large-VRAM slab sizing on (VRAM budget {} MB; min {start} MiB, first-growth floor {growth} MiB, growth 2.0x; NVF_LARGE_MESH_SLABS=0 disables)",
                 vram_mb.unwrap_or(0)
             );
+        }
+        if std::env::var("NVF_SLAB_CENSUS").is_ok_and(|s| s.trim() == "1") {
+            use bevy::render::{Render, RenderSystems};
+            render_app.add_systems(Render, mesh_slab_census.in_set(RenderSystems::Cleanup));
         }
     }
 }
@@ -1336,7 +1434,8 @@ fn watch_use(
         let by_fill = filled.filter(|_| budget.by_fill && budget.door.is_none());
         let easing = by_fill.is_some_and(|f| f > fill_target(used, b) + idle);
         if let Some(ease) = ease.as_mut() {
-            ease.set_if_neq(nvf_assets::release::EaseUnused { models: easing, textures: by_fill.map(|_| IDLE_STEP_MB * MB) });
+            let recent_secs = if easing && recent_on() { recent_secs(used, b, by_fill) } else { 0 };
+            ease.set_if_neq(nvf_assets::release::EaseUnused { models: easing, recent_secs, textures: by_fill.map(|_| IDLE_STEP_MB * MB) });
         }
         if let Some(bound) = bound.as_mut() {
             let whole = texture_bound_for(budget.vram_mb);
@@ -1693,6 +1792,16 @@ mod tests {
         assert!(now(true, 9194, 11_087, None));
         assert!(!now(false, 9194, 11_087, Some(8150)));
         assert!(pressed(true, &[(pressure_share(9194, 11_087, Some(5914)), GPU_PRESSURE), (0.85, RAM_PRESSURE)]));
+    }
+
+    #[test]
+    fn recent_models_lose_protection_before_an_emergency() {
+        assert_eq!(recent_secs(9450, 11_087, None), 0);
+        for (used, b) in [(9450, 11_087), (10_300, 11_087), (7040, 8192), (5300, 6144)] {
+            let presses = (0..=used).find(|&f| pressure_share(used, b, Some(f)) > GPU_PRESSURE.0).unwrap();
+            assert_eq!(recent_secs(used, b, Some(presses - 96 - 1)), 90);
+            assert_eq!(recent_secs(used, b, Some(presses - 96)), 0);
+        }
     }
 
     /// The unused models start to go before the caches are pressed, on any card: 9450 of

@@ -450,8 +450,70 @@ impl SurfaceCell {
     }
 }
 
+/// Upper bounds for the height contact shader. Each 256-unit square takes
+/// every vertex of both triangles, including the north and east edges. The
+/// cells are in atlas order and never follow an older material's origin.
+#[derive(Default)]
+pub(crate) struct HeightCaps {
+    cells: [Option<Arc<[f32; 256]>>; 9],
+}
+
+impl HeightCaps {
+    fn index((x, y): (i32, i32)) -> Option<usize> {
+        ((0..3).contains(&x) && (0..3).contains(&y)).then(|| (y * 3 + x) as usize)
+    }
+
+    /// Copy only when the bake has already matched the whole cell key.
+    pub(crate) fn fill(&mut self, slot: (i32, i32), grid: usize, heights: &[f32],
+                       reuse: Option<(&Self, (i32, i32))>) {
+        let Some(index) = Self::index(slot) else { return };
+        let dst = &mut self.cells[index];
+        if let Some(cell) = reuse.and_then(|(old, at)| old.cells[Self::index(at)?].as_ref()) {
+            *dst = Some(cell.clone());
+            return;
+        }
+        *dst = None;
+        if !matches!(grid, 32 | 64 | 96 | 128) { return; }
+        let side = grid + 1;
+        if heights.len() != side * side || !heights.iter().all(|h| h.abs() <= 524288.0) { return; }
+        let step = grid / 16;
+        let mut out = [f32::NEG_INFINITY; 256];
+        for (q, top) in out.iter_mut().enumerate() {
+            let start = (q / 16 * side + q % 16) * step;
+            for row in 0..=step {
+                let i = start + row * side;
+                for &h in &heights[i..=i + step] { *top = top.max(h); }
+            }
+        }
+        *dst = Some(Arc::new(out));
+    }
+
+    /// X and north are relative to the current window. The extra two units
+    /// horizontally and four vertically cover rounding at cell and plane
+    /// edges. Uncertain or very large spans stay on the ordinary blend path.
+    pub(crate) fn above(&self, min: [f32; 2], max: [f32; 2], bottom: f32, band: f32) -> bool {
+        if !(band > 0.0 && band.is_finite() && bottom.abs() <= 524288.0) { return false; }
+        let span = |a: f32, b: f32| {
+            if !(a <= b && a <= 12290.0 && b >= -2.0 && a >= -524288.0 && b <= 524288.0) { return None; }
+            let tile = |v: f32| ((v * (1.0 / 256.0)) as usize).min(47);
+            Some((tile(a - 2.0), tile(b + 2.0)))
+        };
+        let (Some((x0, x1)), Some((y0, y1))) = (span(min[0], max[0]), span(min[1], max[1])) else { return false };
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 128 { return false; }
+        let limit = bottom - band - 4.0;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let Some(cell) = &self.cells[(y / 16) * 3 + x / 16] else { return false };
+                if limit <= cell[(y % 16) * 16 + x % 16] { return false; }
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PublishedSurface {
+    pub(crate) caps: Option<Arc<HeightCaps>>,
     pub colour: Handle<Image>,
     pub height: Handle<Image>,
     pub origin: (i32, i32),
@@ -680,6 +742,17 @@ impl SurfaceCache {
         self.release(commands);
         self.retirement = if retire { 3 } else { 0 };
         self.context = Some(context);
+    }
+    /// A one-cell camera step has masked one edge of the immutable old atlas.
+    /// Retain the original behavior when images were removed or on a diagonal.
+    pub(crate) fn is_masked_step(&self, front: &PublishedSurface) -> bool {
+        let Some((x, y)) = self.selected_centre else { return false };
+        if !self.removed_images.is_empty() { return false; }
+        let (west, south) = front.origin;
+        let delta = (i64::from(x) - i64::from(west) - 1, i64::from(y) - i64::from(south) - 1);
+        matches!((delta, front.coverage),
+            ((1, 0), 0b110_110_110) | ((-1, 0), 0b011_011_011)
+            | ((0, 1), 0b111_111_000) | ((0, -1), 0b000_111_111))
     }
     pub fn coverage_for(&self, publication: &PublishedSurface) -> u32 {
         if self.context.is_none() { publication.coverage } else { retained_mask(publication, &self.current) }
@@ -1550,7 +1623,7 @@ pub fn backfill_cells(
 /// stage's lifetime or ownership. At 512 the colour chain alone is 24 MiB.
 pub(crate) fn surface_parking() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("NVF_PLAY_TEST_SURFACE_PARK").as_deref() == Ok("1") && terrain_cache_gate_on())
+    *ON.get_or_init(|| std::env::var_os("NVF_PLAY_TEST_SURFACE_PARK").is_none_or(|v| v == "1") && terrain_cache_gate_on())
 }
 
 #[derive(Clone, Copy)]
@@ -2037,6 +2110,7 @@ pub fn update_cache(
     // [design] Round 10a: with landscape detail the height atlas carries the detail rows.
     let rows = height_atlas_rows(layout, cache.detail);
     let mut heights = empty_height_atlas_rows(layout, rows);
+    let mut caps = crate::mesh_terrain_blend::nvf_blend_above().then(HeightCaps::default);
     let mut expected = HashSet::new();
     // [design] #2551: the bake's copies and camera sit at the cells' true world places (the
     // slots' offsets from the publication's origin, under a root moved to that origin), so
@@ -2047,6 +2121,11 @@ pub fn update_cache(
     for (_, cell) in &resident {
         let slot = (cell.grid.0 - origin.0, cell.grid.1 - origin.1);
         encode_surface_cell(layout, &mut heights, slot, cell, &slots);
+        if let Some(caps) = &mut caps {
+            let reuse = cache.published.as_ref().filter(|p| p.layout == layout && copied.contains(&cell.grid))
+                .and_then(|p| Some((p.caps.as_deref()?, (cell.grid.0 - p.origin.0, cell.grid.1 - p.origin.1))));
+            caps.fill(slot, layout.grid(), &cell.heights, reuse);
+        }
         if copied.contains(&cell.grid) { continue; }
         for (mesh, draw) in &cell.quadrants {
             let Some(handle) = mesh.upload(&mut meshes) else { continue };
@@ -2156,7 +2235,7 @@ pub fn update_cache(
         root, receipt, copied: copied.len(), baked,
         publication: PublishedSurface { colour, height, origin, cells: resident.len(), resolution, revision: 0,
             coverage: signature.cells.iter().fold(0, |m, k| m | (1 << ((k.grid.1-origin.1)*3+k.grid.0-origin.0))), keys: signature.cells,
-            layout, palette, detail, palette_use },
+            layout, palette, detail, palette_use, caps: caps.map(Arc::new) },
         report,
     });
 }
@@ -3309,7 +3388,7 @@ pub(crate) mod tests {
         assert!(cache.job.is_none() && cache.published.is_none() && cache.generation == 1);
         assert!(app.world().resource::<Assets<Image>>().is_empty());
     }
-    fn cache_fixture() -> (App, impl Sized) { cache_fixture_with_tracking(false) }
+    pub(crate) fn cache_fixture() -> (App, impl Sized) { cache_fixture_with_tracking(false) }
     fn cache_fixture_with_tracking(tracking: bool) -> (App, impl Sized) {
         let (app, files, _) = fixture(tracking, false);
         (app, files)
@@ -3458,7 +3537,7 @@ pub(crate) mod tests {
         tick(app);
         assert!(app.world().resource::<SurfaceCache>().job.is_none());
     }
-    fn move_camera(app: &mut App, cell: (i32, i32)) {
+    pub(crate) fn move_camera(app: &mut App, cell: (i32, i32)) {
         move_camera_point(app, Vec2::new(cell.0 as f32 * 4096.0 + 1024.0, cell.1 as f32 * 4096.0 + 1024.0));
     }
     fn move_camera_point(app: &mut App, point: Vec2) {
@@ -4481,5 +4560,57 @@ pub(crate) mod tests {
         app.world_mut().resource_mut::<Streamer>().loaded.remove(&(1, 1));
         tick(&mut app);
         assert_eq!(app.world().resource::<SurfaceCache>().published.as_ref().unwrap().coverage.count_ones(), 8);
+    }
+}
+
+#[cfg(test)]
+mod height_cap_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_only_complete_misses_on_each_subdivision() {
+        for grid in [32, 64, 96, 128] {
+            let mut a = HeightCaps::default();
+            let mut h = vec![-100.0; (grid + 1) * (grid + 1)];
+            // The common corner of four tiles affects all four.
+            h[(grid + 1) * (grid / 16) + grid / 16] = 99.0;
+            h[grid * (grid + 1) + grid] = 300.0;
+            a.fill((0, 0), grid, &h, None);
+            for x in [100.0, 280.0] {
+                for y in [100.0, 270.0] {
+                    assert!(!a.above([x, y], [x, y], 111.0, 8.0));
+                    assert!(a.above([x, y], [x, y], 111.1, 8.0));
+                }
+            }
+            assert!(!a.above([100.0; 2], [4080.0; 2], 1000.0, 8.0));
+            assert!(!a.above([4070.0; 2], [4080.0; 2], 290.0, 8.0));
+            assert!(!a.above([510.0; 2], [580.0; 2], -25.0, 8.0));
+            assert!(a.above([515.0; 2], [580.0; 2], -25.0, 8.0));
+            assert!(!a.above([4095.0, 300.0], [4096.0, 380.0], 480.0, 8.0));
+            let mut b = HeightCaps::default();
+            b.fill((1, 0), grid, &[], Some((&a, (0, 0))));
+            assert!(b.above([4099.0, 300.0], [4120.0, 380.0], 480.0, 8.0));
+            assert!(!b.above([4099.0, 300.0], [4120.0, 380.0], 60.0, 8.0));
+            h[0] = f32::NAN;
+            b.fill((1, 0), grid, &h, None);
+            assert!(!b.above([4099.0, 300.0], [4120.0, 380.0], 480.0, 8.0));
+        }
+    }
+
+    #[test]
+    fn malformed_and_uncertain_spans_keep_the_blend() {
+        let mut a = HeightCaps::default();
+        a.fill((0, 0), 32, &[2.0; 1089], None);
+        let p = [300.0; 2];
+        for v in [f32::NAN, f32::INFINITY, -f32::INFINITY, 1e6] {
+            assert!(!a.above([v, 200.0], p, 42.0, 8.0));
+            assert!(!a.above(p, [400.0, v], 42.0, 8.0));
+            assert!(!a.above(p, p, v, 8.0));
+            assert!(!a.above(p, p, 42.0, v));
+        }
+        assert!(!a.above(p, p, -100.0, 8.0));
+        assert!(!a.above(p, p, 42.0, 0.0));
+        assert!(!a.above(p, p, 42.0, 64.0));
+        assert!(a.above(p, p, 42.0, 8.0));
     }
 }

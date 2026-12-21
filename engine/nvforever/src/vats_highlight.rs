@@ -642,7 +642,7 @@ fn view(
             return;
         }
         let extent = Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 };
-        let mut image = Image::new_fill(extent, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+        let mut image = Image::new_uninit(extent, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
         image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
         let image = images.add(image);
         let camera = mask_camera(&mut commands, eye, projection, &image);

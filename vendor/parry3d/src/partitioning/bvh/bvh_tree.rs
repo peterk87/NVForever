@@ -141,6 +141,7 @@ pub struct BvhWorkspace {
     pub(super) queue: BinaryHeap<BvhOptimizationHeapEntry>,
     pub(super) dequeue: VecDeque<u32>,
     pub(super) traversal_stack: Vec<u32>,
+    pub(super) refit_pending: Vec<u8>,
 }
 
 /// A piece of data packing state flags as well as leaf counts for a BVH tree node.

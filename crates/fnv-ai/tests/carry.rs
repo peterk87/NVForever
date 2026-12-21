@@ -1559,7 +1559,53 @@ fn path_open_ids_match_changed_order_after_live_changes() {
         expected.extend(w.changed().filter(|(_, state)| state.open).map(|(r, _)| r.0));
         w.append_open_ref_ids(&mut got);
         assert_eq!(got, expected);
+        // Also exercise the built index with no pending changes.
+        w.cell_or_base_rev();
+        got.truncate(3);
+        w.append_open_ref_ids(&mut got);
+        assert_eq!(got, expected);
     }
+}
+
+#[test]
+fn path_open_ids_preserve_transient_changes_and_repeated_edits() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let id = FormId(M1);
+    let cell = w.get(id).unwrap().cell;
+    assert!(cell.is_some());
+    let rev = w.cell_or_base_rev();
+    let eq = w.equipped_rev();
+    let check = |world: &World<'_>| {
+        let mut got = vec![M2, M1, M1];
+        let mut expected = got.clone();
+        expected.extend(world.changed().filter(|(_, s)| s.open).map(|(r, _)| r.0));
+        world.append_open_ref_ids(&mut got);
+        assert_eq!(got, expected);
+    };
+    w.get(id).unwrap().cell = None;
+    for open in [true, true, false, true] {
+        w.get(id).unwrap().open = open;
+        check(&w);
+    }
+    w.get(id).unwrap().cell = cell;
+    assert_eq!(w.cell_or_base_rev(), rev);
+    assert_eq!(w.equipped_rev(), eq);
+    check(&w);
+    for open in [false, false, true, false] {
+        w.get(id).unwrap().open = open;
+        check(&w);
+    }
+    assert_eq!(w.cell_or_base_rev(), rev);
+    check(&w);
+    for _ in 0..513 {
+        w.get(id).unwrap().open = true;
+    }
+    check(&w);
+    let restored = World::restore(&f.forms, &f.refs, &w.snapshot()).unwrap();
+    check(&restored);
+    restored.cell_or_base_rev();
+    check(&restored);
 }
 
 #[test]

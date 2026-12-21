@@ -11895,7 +11895,7 @@ impl<'a> Game<'a> {
         // Do not wait behind queued work in a shared pool during a crossing.
         let (mut sim, copies) = if self.world.changed().len() >= 4096 && self.extra.refs.len() >= 512
             && self.clones.is_empty() && !self.world.has_transient_references()
-            && std::env::var_os("NVF_PLAY_TEST_SAVE_COPY").is_some_and(|v| v == "1")
+            && std::env::var_os("NVF_PLAY_TEST_SAVE_COPY").is_none_or(|v| v == "1")
         {
             let ext = &self.ext;
             let extras = &self.extra.refs;

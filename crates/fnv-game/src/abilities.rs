@@ -905,7 +905,7 @@ impl Game<'_> {
                         if self.data.sig(orig) != Some(*b"ARMO") {
                             continue;
                         }
-                        let ench = match self.object_effect_override(item) {
+                        let ench = match self.object_effect_override_with_orig(item, orig) {
                             Some(override_effect) => override_effect,
                             None => self.data.armor_enchantments.get(&orig).copied(),
                         };
@@ -996,7 +996,13 @@ impl Game<'_> {
         actors.extend(cache.bucket_actors_in(&self.loaded_cells).filter(|&r| {
             r >= FormId::FIRST_DYNAMIC || self.extra.get(&r).is_some_and(|e| e.current_package.is_some())
         }));
-        actors.retain(|r| self.effects_loaded(*r));
+        // Both indexes are unconditionally unioned in below, even for absent
+        // actors. Skip the read-only presence walk for these known targets.
+        // The later, post-callback loaded check in the effects loop still runs.
+        actors.retain(|r| {
+            indexed.is_some_and(|(abilities, worn)| abilities.contains_key(r) || worn.contains_key(r))
+                || self.effects_loaded(*r)
+        });
         actors.insert(FormId::PLAYER_REF);
         if let Some((active_abilities, active_worn)) = indexed {
             actors.extend(active_abilities.keys().copied());

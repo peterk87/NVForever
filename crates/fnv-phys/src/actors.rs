@@ -112,6 +112,8 @@ pub(crate) struct ActorBody {
     /// Its colliders belong to no body ([`PhysWorld::set_standalone_hit_volumes`] when the
     /// actor's body was made).
     standalone: bool,
+    /// Only the rejection box. A possible hit still runs the ordinary query.
+    ray_box: Option<Aabb>,
 }
 
 /// Whether two volumes are the same to the bit (`PartialEq` would take -0.0 for 0.0).
@@ -145,7 +147,7 @@ impl PhysWorld {
         let owner = Owner::Actor { form_id, layer: v.layer(), part: WHOLE };
         let body = self.insert_body(RigidBodyBuilder::kinematic_position_based().translation(f).user_data(owner.encode()));
         let standalone = self.standalone_hit_volumes;
-        self.actors.insert(form_id, ActorBody { body, volume: v, colliders: Vec::new(), parts: Vec::new(), standalone });
+        self.actors.insert(form_id, ActorBody { body, volume: v, colliders: Vec::new(), parts: Vec::new(), standalone, ray_box: None });
         body
     }
 
@@ -206,6 +208,7 @@ impl PhysWorld {
         let a = self.actors.get_mut(&form_id).expect("added");
         a.volume = v;
         a.parts.clear();
+        a.ray_box = None;
         let (body, standalone) = (a.body, a.standalone);
         let (h, _, old_half, old_r) = a.colliders[0];
         a.colliders[0].2 = half;
@@ -268,6 +271,7 @@ impl PhysWorld {
         let write_owner = !same_layout || a.volume.layer() != layer;
         a.volume = v;
         a.parts.clear();
+        a.ray_box = None;
         a.parts.extend_from_slice(parts);
         let (body, standalone) = (a.body, a.standalone);
         for (i, p) in parts.iter().enumerate() {
@@ -305,30 +309,50 @@ impl PhysWorld {
     /// Whether this ray (in Rapier world units) can intersect any current query-only actor
     /// hit volume, evaluated directly from the latest submitted actor bounds even before
     /// pending hit-volume poses are flushed into the Rapier query tree [design].
-    pub(crate) fn ray_may_hit_volume(&self, ray: &Ray, reach: f32, filter: &crate::Filter) -> bool {
+    pub(crate) fn ray_may_hit_volume(&mut self, ray: &Ray, reach: f32, filter: &crate::Filter) -> bool {
+        static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_cache = *CACHE.get_or_init(|| std::env::var("NVF_ACTOR_RAY_BOX").ok().is_none_or(|v| v == "1"));
+        self.ray_may_hit_volume_in(ray, reach, filter, use_cache)
+    }
+
+    fn volume_bounds(a: &ActorBody, k: f32) -> Aabb {
+        let f = a.volume.feet;
+        let r = a.volume.radius.max(1.0);
+        let h = a.volume.height.max(2.0 * r);
+        let mut mins = Vector::new(f[0] - r, f[1] - r, f[2]) * k;
+        let mut maxs = Vector::new(f[0] + r, f[1] + r, f[2] + h) * k;
+        for p in &a.parts {
+            let pr = p.radius.max(1.0);
+            let pa = Vector::new(p.a[0], p.a[1], p.a[2]);
+            let pb = Vector::new(p.b[0], p.b[1], p.b[2]);
+            let lo = (pa.min(pb) - Vector::splat(pr)) * k;
+            let hi = (pa.max(pb) + Vector::splat(pr)) * k;
+            mins = mins.min(lo);
+            maxs = maxs.max(hi);
+        }
+        let margin = mins.abs().max(maxs.abs()) * (8.0 * f32::EPSILON) + Vector::splat(0.001);
+        Aabb::new(mins - margin, maxs + margin)
+    }
+
+    fn ray_may_hit_volume_in(&mut self, ray: &Ray, reach: f32, filter: &crate::Filter, use_cache: bool) -> bool {
         let k = self.k;
-        self.actors.iter().any(|(&id, a)| {
+        self.actors.iter_mut().any(|(&id, a)| {
             if filter.exclude_layers.contains(a.volume.layer())
                 || filter.exclude.contains(&Owner::Actor { form_id: id, layer: a.volume.layer(), part: WHOLE }.key())
             {
                 return false;
             }
-            let f = a.volume.feet;
-            let r = a.volume.radius.max(1.0);
-            let h = a.volume.height.max(2.0 * r);
-            let mut mins = Vector::new(f[0] - r, f[1] - r, f[2]) * k;
-            let mut maxs = Vector::new(f[0] + r, f[1] + r, f[2] + h) * k;
-            for p in &a.parts {
-                let pr = p.radius.max(1.0);
-                let pa = Vector::new(p.a[0], p.a[1], p.a[2]);
-                let pb = Vector::new(p.b[0], p.b[1], p.b[2]);
-                let lo = (pa.min(pb) - Vector::splat(pr)) * k;
-                let hi = (pa.max(pb) + Vector::splat(pr)) * k;
-                mins = mins.min(lo);
-                maxs = maxs.max(hi);
-            }
-            let margin = mins.abs().max(maxs.abs()) * (8.0 * f32::EPSILON) + Vector::splat(0.001);
-            Aabb::new(mins - margin, maxs + margin).intersects_local_ray(ray, reach)
+            let bounds = match a.ray_box.filter(|_| use_cache) {
+                Some(bounds) => bounds,
+                None => {
+                    let bounds = Self::volume_bounds(a, k);
+                    if use_cache {
+                        a.ray_box = Some(bounds);
+                    }
+                    bounds
+                }
+            };
+            bounds.intersects_local_ray(ray, reach)
         })
     }
 
@@ -484,6 +508,38 @@ impl PhysWorld {
 mod tests {
     use super::*;
     use crate::PhysParams;
+
+    #[test]
+    fn candidate_ray_bounds_follow_every_part_and_return_to_a_single_body() {
+        let mut w = PhysWorld::new(PhysParams::default());
+        let v = HitVolume { feet: [200.0, 0.0, 0.0], radius: 10.0, height: 80.0, dead: false };
+        let mut p = PartCapsule { part: 1, a: [200.0, 0.0, 40.0], b: [200.0, 0.0, 50.0], radius: 5.0 };
+        let sees = |w: &mut PhysWorld, y: f32| {
+            let ray = Ray::new(Vector::new(0.0, y, 45.0) * w.k, Vector::X);
+            let reach = 450.0 * w.k;
+            let filter = crate::Filter::default();
+            let a = w.ray_may_hit_volume_in(&ray, reach, &filter, false);
+            assert_eq!(w.ray_may_hit_volume_in(&ray, reach, &filter, true), a);
+            assert_eq!(w.ray_may_hit_volume_in(&ray, reach, &filter, true), a);
+            a
+        };
+        for i in 0..4 {
+            let y = 60.0 + 50.0 * i as f32;
+            w.set_actor_volume(31, v);
+            assert!(sees(&mut w, 0.0));
+            assert!(!sees(&mut w, y));
+            p.a[1] = y;
+            p.b[1] = y;
+            w.set_actor_parts(31, v, &[p]);
+            assert!(sees(&mut w, y));
+            p.a[1] = 0.0;
+            p.b[1] = 0.0;
+            w.set_actor_parts(31, v, &[p]);
+            assert!(!sees(&mut w, y));
+        }
+        assert!(w.remove_actor_volume(31));
+        assert!(!sees(&mut w, 0.0));
+    }
 
     #[test]
     fn stable_layout_keeps_resize_history_segment_order_and_layer_changes() {

@@ -4,7 +4,7 @@
 use super::VisibilityRange;
 use bevy_app::{App, Plugin};
 use bevy_ecs::{
-    entity::Entity,
+    entity::{Entity, EntityGeneration},
     lifecycle::RemovedComponents,
     query::Changed,
     resource::Resource,
@@ -62,7 +62,7 @@ impl Plugin for RenderVisibilityRangePlugin {
 #[derive(Resource)]
 pub struct RenderVisibilityRanges {
     /// Information corresponding to each entity.
-    entities: MainEntityHashMap<RenderVisibilityEntityInfo>,
+    entities: MeshRanges,
 
     /// Maps a [`VisibilityRange`] to its index within the `buffer`.
     ///
@@ -87,6 +87,102 @@ struct RenderVisibilityEntityInfo {
     buffer_index: NonMaxU16,
     /// True if the range is abrupt: i.e. has no crossfade.
     is_abrupt: bool,
+}
+
+/// NVForever uses the same index range as the camera's view masks. Store the
+/// generation as well as the index. Higher IDs use the original hash table.
+#[derive(Default)]
+struct MeshRanges {
+    rows: Vec<Option<(EntityGeneration, RenderVisibilityEntityInfo)>>,
+    live: usize,
+    high: MainEntityHashMap<RenderVisibilityEntityInfo>,
+    reused: bool,
+}
+
+impl MeshRanges {
+    // Eight bytes per slot on the supported targets, capped at 1 MiB.
+    const LIMIT: usize = 1 << 17;
+
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.live = 0;
+        self.high.clear();
+        self.reused = false;
+    }
+
+    fn len(&self) -> usize {
+        self.live + self.high.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    fn get(&self, entity: &MainEntity) -> Option<&RenderVisibilityEntityInfo> {
+        let i = entity.id().index_u32() as usize;
+        if i >= Self::LIMIT {
+            return self.high.get(entity);
+        }
+        let (generation, info) = self.rows.get(i)?.as_ref()?;
+        (*generation == entity.id().generation()).then_some(info)
+    }
+
+    fn insert(&mut self, entity: MainEntity, info: RenderVisibilityEntityInfo) {
+        let i = entity.id().index_u32() as usize;
+        if i >= Self::LIMIT {
+            self.high.insert(entity, info);
+            return;
+        }
+        if i >= self.rows.len() {
+            self.rows.resize_with((i + 1).next_power_of_two(), || None);
+        }
+        let generation = entity.id().generation();
+        let slot = &mut self.rows[i];
+        if let Some((previous, _)) = slot {
+            // A missed removal can collide with a new generation at the
+            // same index. The count alone would no longer detect the loss.
+            self.reused |= *previous != generation;
+        } else {
+            self.live += 1;
+        }
+        *slot = Some((generation, info));
+    }
+
+    fn remove(&mut self, entity: &MainEntity) {
+        let i = entity.id().index_u32() as usize;
+        if i >= Self::LIMIT {
+            self.high.remove(entity);
+        } else if let Some(slot) = self.rows.get_mut(i) {
+            if matches!(slot, Some((g, _)) if *g == entity.id().generation()) {
+                *slot = None;
+                self.live -= 1;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn get_mut(&mut self, entity: &MainEntity) -> Option<&mut RenderVisibilityEntityInfo> {
+        let i = entity.id().index_u32() as usize;
+        if i >= Self::LIMIT {
+            return self.high.get_mut(entity);
+        }
+        let (generation, info) = self.rows.get_mut(i)?.as_mut()?;
+        (*generation == entity.id().generation()).then_some(info)
+    }
+
+    #[cfg(test)]
+    fn iter(&self) -> impl Iterator<Item = (MainEntity, &RenderVisibilityEntityInfo)> {
+        let rows = self.rows.iter().enumerate().filter_map(|(i, row)| {
+            let (generation, info) = row.as_ref()?;
+            let e = Entity::from_index_and_generation(
+                bevy_ecs::entity::EntityIndex::from_raw_u32(i as u32)?,
+                *generation,
+            );
+            Some((MainEntity::from(e), info))
+        });
+        rows.chain(self.high.iter().map(|(e, info)| (*e, info)))
+    }
 }
 
 impl Default for RenderVisibilityRanges {
@@ -255,7 +351,11 @@ pub fn extract_visibility_ranges(
     // Count is cheap for the unfiltered query. A missed removal (e.g. skipped
     // extraction for two world updates) leaves an extra row. Rebuild then and
     // whenever the table is empty, including a new GPU resource.
-    if filtered || ranges.entities.is_empty() || ranges.entities.len() != all.iter().len() {
+    if filtered
+        || ranges.entities.reused
+        || ranges.entities.is_empty()
+        || ranges.entities.len() != all.iter().len()
+    {
         ranges.clear();
         for (entity, range) in all.iter() {
             ranges.insert(entity.into(), range);
@@ -545,5 +645,46 @@ mod nvf_kept_ranges_tests {
         let mut expected = RenderVisibilityRanges::default();
         read_every_range(&mut f.main, &mut expected);
         assert_eq!(contents(&f.table()), contents(&expected));
+    }
+
+    #[test]
+    fn released_and_reused_mesh_indices_never_alias() {
+        assert_eq!(
+            core::mem::size_of::<Option<(EntityGeneration, RenderVisibilityEntityInfo)>>(),
+            8
+        );
+        let mut table = MeshRanges::default();
+        let info = |i| RenderVisibilityEntityInfo {
+            buffer_index: NonMaxU16::try_from(i).unwrap(),
+            is_abrupt: false,
+        };
+        let id = |i: usize, age: u32| MainEntity::from(Entity::from_index_and_generation(
+            bevy_ecs::entity::EntityIndex::from_raw_u32(i as u32).unwrap(),
+            EntityGeneration::FIRST.after_versions(age),
+        ));
+        for i in [0, MeshRanges::LIMIT - 1, MeshRanges::LIMIT, 10_000_000] {
+            let old = id(i, 7);
+            let new = id(i, 8);
+            table.insert(old, info(1u16));
+            assert!(table.get(&new).is_none());
+            table.remove(&old);
+            table.insert(new, info(2u16));
+            table.remove(&old);
+            assert_eq!(table.get(&new).unwrap().buffer_index.get(), 2);
+            assert!(table.get(&old).is_none());
+            assert_eq!(table.len(), 1);
+            assert!(table.rows.len() <= MeshRanges::LIMIT);
+            assert!(!table.reused);
+            table.remove(&new);
+            assert!(table.is_empty());
+        }
+        table.insert(id(0, 3), info(3u16));
+        table.insert(id(0, 4), info(4u16));
+        assert!(table.reused);
+        assert!(table.get(&id(0, 3)).is_none());
+        assert_eq!(table.get(&id(0, 4)).unwrap().buffer_index.get(), 4);
+        table.clear();
+        assert!(!table.reused);
+        assert!(table.is_empty());
     }
 }

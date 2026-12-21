@@ -1677,7 +1677,7 @@ impl FadeWait {
 
 fn wait_for_fade_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("NVF_DISTANT_WAIT_FADE").as_deref() == Ok("1"))
+    *ENABLED.get_or_init(|| std::env::var("NVF_DISTANT_WAIT_FADE").ok().is_none_or(|v| v == "1"))
 }
 
 /// Only after an entire queue hit valid credit waits with no spawns or new

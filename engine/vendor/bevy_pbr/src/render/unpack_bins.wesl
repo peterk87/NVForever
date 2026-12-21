@@ -13,7 +13,7 @@
 //! workgroup belongs to one batch set (`workgroup_jobs`), whose `first_*` offsets
 //! turn its batch-local indices into indices of the packed buffers.
 
-import bevy_render::occlusion_culling::mesh_preprocess_types::{BinMetadata, PreprocessWorkItem};
+import bevy_render::occlusion_culling::mesh_preprocess_types::{BinMetadata, IndirectParametersMetadata, PreprocessWorkItem};
 
 /// One batch set (`GpuSceneUnpackingJob` on the CPU).
 struct SceneUnpackingJob {
@@ -80,6 +80,11 @@ struct BinnedMeshInstance {
 /// buffer.
 @group(0) @binding(5) var<storage> bin_index_to_bin_metadata_index: array<u32>;
 
+// Optional fused allocation uses the same destination as allocate_uniforms.
+@if(NVF_PACKED_BINS)
+@group(0) @binding(6) var<storage, read_write> indirect_parameters_metadata:
+    array<IndirectParametersMetadata>;
+
 @compute
 @workgroup_size(64)
 fn main(
@@ -89,6 +94,17 @@ fn main(
     // Figure out which batch set and which of its instances we're looking at.
     let job = jobs[workgroup_jobs[workgroup_id.x]];
     let local_id = (workgroup_id.x - job.first_unpacking_workgroup) * 64u + local_index;
+    // Only the packed copy has the exclusive instance prefix in bin_index.
+    // Each bin has a unique destination. The following work-item path reads
+    // only the original offset, so these writes need no cross-group barrier.
+    @if(NVF_PACKED_BINS)
+    if (local_id < job.bin_count) {
+        let record = bin_metadata[job.first_bin_metadata + local_id];
+        let dst = job.first_indirect_parameters_index + record.indirect_parameters_offset;
+        indirect_parameters_metadata[dst] = IndirectParametersMetadata(
+            job.first_output_mesh_uniform_index + record.bin_index, job.batch_set_index, 0u, 0u, 0u
+        );
+    }
     if (local_id >= job.binned_mesh_instance_count) {
         return;
     }

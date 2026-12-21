@@ -1024,6 +1024,10 @@ pub type MeshAndMaterial = (Handle<Mesh>, Handle<NifMaterial>);
 #[derive(Resource, Default)]
 pub struct ModelCache {
     map: HashMap<String, Option<Arc<PreparedModel>>>,
+    /// Only handles held inside immutable cached models. Shared pointer counts
+    /// from outside the cache are still read afresh by model_in_use. Invalidate
+    /// on put (including replacement) and on any model removed by release.
+    sweep_meshes: Option<bevy::platform::collections::HashMap<usize, usize>>,
     /// The particle systems of files by archive path (`particles.rs`).
     pub(crate) particles: HashMap<String, Option<Arc<crate::particles::PreparedParticles>>>,
     /// The meshes of morphing shapes (`morph.rs`), rewritten every frame.
@@ -1120,14 +1124,16 @@ impl ModelCache {
     /// time (`crate::release`); the number dropped.
     pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits) -> usize {
         use crate::release::held_beyond;
-        let copies = self.mesh_copies();
-        // The map has unique keys. sweep_timed forgets a key we omit, so
-        // live models need no path copy and stop aging on the same sweep.
+        let copies = self.sweep_meshes.take().unwrap_or_else(|| self.mesh_copies());
+        // The model map supplies each idle key exactly once.
         let entries = self.map.iter().filter_map(|(k, m)| {
             let m = m.as_ref()?;
-            (!model_in_use(m, &copies)).then(|| (k.clone(), false))
+            (!model_in_use(m, &copies)).then_some(k)
         });
-        let drop = s.models.sweep_timed(now, entries, keep.secs, keep.max, |_| None);
+        let drop = s.models.sweep_idle(now, entries, keep.secs, keep.max);
+        if drop.is_empty() {
+            self.sweep_meshes = Some(copies);
+        }
         for (k, since) in &drop {
             self.forget_geometry(k);
             if let Some(Some(m)) = self.map.remove(k) {
@@ -1196,14 +1202,16 @@ impl ModelCache {
 /// of a shared mesh cannot be told apart by variant, so every variant sharing it stays
 /// while it is drawn (they go together once nothing draws it); materials and skins are
 /// never shared and count per entry as before.
-fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &HashMap<usize, usize>) -> bool {
+fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &bevy::platform::collections::HashMap<usize, usize>) -> bool {
     if Arc::strong_count(m) > 1 {
         return true;
     }
     let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
     for mesh in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
         if let Handle::Strong(a) = mesh {
-            if Arc::strong_count(a) > mesh_copies.get(&(Arc::as_ptr(a) as usize)).copied().unwrap_or(0) {
+            // The model being checked owns at least this handle.
+            let owners = Arc::strong_count(a);
+            if owners > 1 && owners > mesh_copies.get(&(Arc::as_ptr(a) as usize)).copied().unwrap_or(0) {
                 return true;
             }
         }
@@ -1325,6 +1333,7 @@ impl ModelCache {
         if m.is_some() && !drawn.is_empty() {
             self.geometry.entry(path_of_key(&key).to_string()).or_default().insert(key.clone(), drawn);
         }
+        self.sweep_meshes = None;
         self.map.insert(key, m);
     }
 
@@ -1360,8 +1369,9 @@ impl ModelCache {
 
     /// The copies of each mesh handle the cached models hold, all entries told, by the
     /// handle's shared pointer (as `release::Holders` tells them): for [`model_in_use`].
-    fn mesh_copies(&self) -> HashMap<usize, usize> {
-        let mut out = HashMap::new();
+    fn mesh_copies(&self) -> bevy::platform::collections::HashMap<usize, usize> {
+        // A reserve estimate only. Models often have several shapes.
+        let mut out = bevy::platform::collections::HashMap::with_capacity(self.map.len().saturating_mul(3));
         for m in self.map.values().flatten() {
             let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
             for h in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
@@ -3143,6 +3153,41 @@ mod tests {
             block,
             aabb: None,
         }
+    }
+
+    #[test]
+    fn cached_owners_follow_put_replace_release_and_external_clones() {
+        use crate::release::{ImageHints, ModelSweeps, TRIM};
+        let materials = Assets::<NifMaterial>::default();
+        let meshes = Assets::<Mesh>::default();
+        let mut cache = ModelCache::default();
+        let mut sweeps = ModelSweeps::default();
+        let mut hints = ImageHints::default();
+        let mut pass = |cache: &mut ModelCache, t| cache.release(&mut sweeps, &mut hints, &materials, t, TRIM);
+        let held = meshes.reserve_handle();
+        let model = |h| {
+            let s = shape_of(h, materials.reserve_handle(), 0);
+            Some(Arc::new(PreparedModel { shapes: vec![s], ..default() }))
+        };
+        cache.put("base".into(), model(&held), vec![]);
+        assert_eq!(pass(&mut cache, 1.0), 0);
+        assert_eq!(cache.sweep_meshes.as_ref(), Some(&cache.mesh_copies()));
+        cache.put("copy".into(), model(&held), vec![]);
+        assert!(cache.sweep_meshes.is_none());
+        assert_eq!(pass(&mut cache, 2.0), 0);
+        assert_eq!(cache.sweep_meshes.as_ref(), Some(&cache.mesh_copies()));
+        // A stale count of two would free base while held is still alive.
+        cache.put("copy".into(), model(&meshes.reserve_handle()), vec![]);
+        assert!(cache.sweep_meshes.is_none());
+        assert_eq!(pass(&mut cache, 3.0), 1);
+        assert!(cache.map.contains_key("base"));
+        assert!(cache.sweep_meshes.is_none());
+        assert_eq!(pass(&mut cache, 4.0), 0);
+        assert_eq!(cache.sweep_meshes.as_ref(), Some(&cache.mesh_copies()));
+        drop(held);
+        assert_eq!(pass(&mut cache, 5.0), 1);
+        assert!(cache.sweep_meshes.is_none());
+        assert!(cache.is_empty());
     }
 
     /// Two variants of a file that share a mesh (`SharedGeometry`): each counts the other's

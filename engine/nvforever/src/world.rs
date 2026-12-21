@@ -1259,7 +1259,7 @@ impl DoorCleanup<'_, '_> {
             && swap.from.world == world && swap.to.world == world
             && swap.from.interior.is_none() && swap.to.interior.is_some()
             && swap.to.interior == streamer.interior
-            && std::env::var_os("NVF_PLAY_TEST_CUT_CLEANUP").is_some_and(|v| v == "1");
+            && std::env::var_os("NVF_PLAY_TEST_CUT_CLEANUP").is_none_or(|v| v == "1");
         *self.spare = cut && self.saves.as_ref().is_some_and(|s| s.autosave_travel)
             && self.staged.as_ref().is_some_and(|s| s.crossing());
         cut
@@ -2508,7 +2508,7 @@ pub fn face_camera(
     boards: Query<(Entity, &nvf_assets::model::Billboard, &ChildOf)>,
     parents: Query<&ChildOf>,
     mut transforms: Query<&mut Transform>,
-    mut placed: Local<bevy::ecs::entity::EntityHashMap<Affine3A>>,
+    mut placed: Local<bevy::ecs::entity::EntityHashMap<Vec3>>,
 ) {
     let Ok(cam) = camera.single() else { return };
     // An entity's place in the world from this frame's transforms: the propagated ones
@@ -2526,23 +2526,26 @@ pub fn face_camera(
         m
     };
     let eye = Vec3::from(world(&transforms, cam).translation);
-    // Boards share parents (a model's glow cards): each parent's place worked out once.
+    // The camera in a parent's own frame.
+    let eye_in = |transforms: &Query<&mut Transform>, p: Entity| world(transforms, p).inverse().transform_point3(eye);
+    // Glow cards sharing a parent use the same eye position, including
+    // its inverse transform. A moving parent is still recomputed below.
     placed.clear();
     for (e, b, parent) in &boards {
         let p = parent.parent();
         // A board under a board is turned in this loop: its place is not kept.
-        let m = match placed.get(&p) {
-            Some(m) => *m,
-            None if boards.contains(p) => world(&transforms, p),
+        let at = match placed.get(&p) {
+            Some(at) => *at,
+            None if boards.contains(p) => eye_in(&transforms, p),
             None => {
-                let m = world(&transforms, p);
-                placed.insert(p, m);
-                m
+                let at = eye_in(&transforms, p);
+                placed.insert(p, at);
+                at
             }
         };
         let Ok(mut t) = transforms.get_mut(e) else { continue };
         // The way to the camera in the node's own frame as the file has it.
-        let d = b.bind.inverse() * (m.inverse().transform_point3(eye) - t.translation);
+        let d = b.bind.inverse() * (at - t.translation);
         let turn = match b.mode {
             1 | 9 => Quat::from_rotation_y(d.x.atan2(d.z)),
             // About the node's z, its +y towards the camera (#2549: the torch's flame
@@ -4951,6 +4954,72 @@ pub(crate) mod tests {
         assert!((r * Vec3::Z).abs_diff_eq(Vec3::Z, 1e-5), "upright: {}", r * Vec3::Z);
         let level = Vec3::new(eye.x, eye.y, 0.0).normalize();
         assert!((r * Vec3::Y).dot(level) > 0.9999, "+y to the camera: {}", r * Vec3::Y);
+    }
+
+    /// Boards under one parent (a model's glow cards) share the camera's place in that
+    /// parent's frame, worked out once a frame: each still turns from its own place and
+    /// bind exactly as it would alone, a still camera writes nothing (so nothing is dirtied
+    /// for transform propagation), and a parent or a camera that moves is followed in the
+    /// same frame (nothing is kept between frames).
+    #[test]
+    fn boards_sharing_a_parent_turn_as_each_would_alone() {
+        use nvf_assets::model::Billboard;
+        #[derive(Resource, Default)]
+        struct Turned(usize);
+        let mut app = App::new();
+        app.init_resource::<Turned>().add_systems(Update, (
+            face_camera,
+            |changed: Query<(), (With<Billboard>, Changed<Transform>)>, mut turned: ResMut<Turned>| turned.0 = changed.iter().count(),
+        ).chain());
+        let cam = app.world_mut().spawn((Camera3d::default(), Transform::from_xyz(300.0, -300.0, 500.0), crate::fly::FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 })).id();
+        let cell = app.world_mut().spawn(Transform::from_xyz(4096.0, -8192.0, 0.0)).id();
+        let holder = app.world_mut().spawn((Transform { translation: Vec3::new(50.0, 60.0, 70.0), rotation: Quat::from_rotation_z(2.1) * Quat::from_rotation_x(0.3), scale: Vec3::splat(1.3) }, ChildOf(cell))).id();
+        // (mode, place, bind): the last two at one place with different binds.
+        let bind = Quat::from_rotation_x(0.4);
+        let cards = [(4, Vec3::new(0.0, 0.0, 106.3), Quat::IDENTITY), (5, Vec3::new(12.0, -7.0, 40.0), Quat::IDENTITY), (1, Vec3::new(-30.0, 5.0, 2.0), bind), (4, Vec3::new(0.0, 0.0, 106.3), bind)];
+        let boards: Vec<Entity> = cards.iter().map(|&(mode, at, bind)| app.world_mut().spawn((Transform::from_translation(at).with_rotation(bind), Billboard { mode, bind }, ChildOf(holder))).id()).collect();
+        // Each board alone: its parent's place from this frame's transforms, then its own turn.
+        let alone = |w: &World| -> Vec<Quat> {
+            let eye = w.get::<Transform>(cam).unwrap().translation;
+            let m = w.get::<Transform>(cell).unwrap().compute_affine() * (w.get::<Transform>(holder).unwrap().compute_affine() * Affine3A::IDENTITY);
+            cards
+                .iter()
+                .map(|&(mode, at, bind)| {
+                    let d = bind.inverse() * (m.inverse().transform_point3(eye) - at);
+                    bind * match mode {
+                        1 => Quat::from_rotation_y(d.x.atan2(d.z)),
+                        5 => Quat::from_rotation_z((-d.x).atan2(d.y)),
+                        _ => Quat::from_rotation_arc(Vec3::Z, d.normalize_or(Vec3::Z)),
+                    }
+                })
+                .collect()
+        };
+        let turned = |w: &World| -> Vec<Quat> { boards.iter().map(|&e| w.get::<Transform>(e).unwrap().rotation).collect() };
+        app.update();
+        assert_eq!(turned(app.world()), alone(app.world()), "each from its own place and bind");
+        assert_eq!(app.world().resource::<Turned>().0, 4);
+        let (a, b) = (turned(app.world())[0], turned(app.world())[3]);
+        assert!((a * Vec3::Z).abs_diff_eq(b * Vec3::Z, 1e-5), "one place, one way to the camera: {} {}", a * Vec3::Z, b * Vec3::Z);
+        // A still camera and still parents: nothing is written.
+        for _ in 0..2 {
+            app.update();
+            assert_eq!(app.world().resource::<Turned>().0, 0);
+        }
+        // The parent moves: followed in the same frame.
+        let before = turned(app.world());
+        {
+            let mut t = app.world_mut().get_mut::<Transform>(holder).unwrap();
+            t.translation += Vec3::new(400.0, 0.0, -30.0);
+            t.rotation = Quat::from_rotation_y(1.0) * t.rotation;
+        }
+        app.update();
+        assert_eq!(turned(app.world()), alone(app.world()), "after the parent moved");
+        assert!(turned(app.world()).iter().zip(&before).all(|(now, was)| now != was));
+        // The camera moves.
+        app.world_mut().get_mut::<Transform>(cam).unwrap().translation = Vec3::new(-900.0, 250.0, 40.0);
+        app.update();
+        assert_eq!(turned(app.world()), alone(app.world()), "after the camera moved");
+        assert_eq!(app.world().resource::<Turned>().0, 4);
     }
 
     /// #5771: the staged streamer starts with the current one's settings and no place, and

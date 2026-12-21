@@ -110,6 +110,7 @@ impl RenderAsset for GpuImage {
         SRes<RenderQueue>,
         SRes<DefaultImageSampler>,
         Local<'static, GpuImageSamplerCache>,
+        Local<'static, NvfImageStage>,
     );
 
     #[inline]
@@ -150,16 +151,40 @@ impl RenderAsset for GpuImage {
         true
     }
 
+    fn nvf_stage(
+        next: &mut [(AssetId<Image>, Image)],
+        prepared: &crate::render_asset::RenderAssets<Self>,
+        limit: Option<usize>,
+        param: &mut SystemParamItem<Self::Param>,
+    ) -> Option<crate::render_asset::NvfStaged<Self>> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            ahead::plan(next, prepared, limit, param)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            let _ = (next, prepared, limit, param);
+            None
+        }
+    }
+
     /// Converts the extracted image into a [`GpuImage`].
     fn prepare_asset(
         image: Self::SourceAsset,
         _: AssetId<Self::SourceAsset>,
-        (render_device, render_queue, default_sampler, sampler_cache): &mut SystemParamItem<
+        (render_device, render_queue, default_sampler, sampler_cache, _next): &mut SystemParamItem<
             Self::Param,
         >,
         previous_asset: Option<&Self>,
     ) -> Result<Self, PrepareAssetError<Self::SourceAsset>> {
-        let had_data = image.data.is_some();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let staged = _next.prepared.take();
+        let upload = image.data.as_deref();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let shared = _next.shared.take();
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let upload = upload.or_else(|| shared.as_deref().map(Vec::as_slice));
+        let had_data = upload.is_some();
         let texture = if let Some(prev) = previous_asset
             && prev.texture_descriptor == image.texture_descriptor
             && (!had_data
@@ -169,7 +194,7 @@ impl RenderAsset for GpuImage {
                     .contains(TextureUsages::COPY_DST))
             && let Some(block_bytes) = image.texture_descriptor.format.block_copy_size(None)
         {
-            if let Some(ref data) = image.data {
+            if let Some(data) = upload {
                 let (block_width, block_height) =
                     image.texture_descriptor.format.block_dimensions();
 
@@ -193,13 +218,20 @@ impl RenderAsset for GpuImage {
 
             // reuse previous texture
             prev.texture.clone()
-        } else if let Some(ref data) = image.data {
-            render_device.create_texture_with_data(
+        } else if let Some(data) = upload {
+            let standard = || render_device.create_texture_with_data(
                 render_queue,
                 &image.texture_descriptor,
                 image.data_order,
                 data,
-            )
+            );
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let result = staged.map_or_else(standard, |job| {
+                job.submit(render_device, render_queue, &image)
+            });
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let result = standard();
+            result
         } else {
             let new_texture = render_device.create_texture(&image.texture_descriptor);
             if image.copy_on_resize {
@@ -548,5 +580,461 @@ mod tests {
         let fresh = cache.get_or_create(SamplerId::new(), &device, &descriptor);
         assert_ne!(fresh.id(), shared.id());
         assert_eq!(cache.samplers.len(), 1);
+    }
+}
+
+/// Render-system local state. No device allocation or worker unless requested.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct NvfImageStage {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pool: Option<ahead::Pool>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    prepared: Option<ahead::Ticket>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    shared: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+/// Optional pre-staging for *already deferred* large BC images. No extra
+/// upload budget. The worker never submits to the shared queue, never needs
+/// the ECS, and never waits on the render thread. One mapped buffer per device.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod ahead {
+    use super::*;
+    use crate::render_asset::{NvfStaged, RenderAssets};
+    use std::{
+        sync::{
+            Arc, Mutex, OnceLock,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        thread,
+    };
+    use wgpu::{Buffer, BufferUsages, CommandEncoderDescriptor, MapMode, TexelCopyBufferInfo};
+
+    const CAPACITY: usize = 24 << 20;
+    const MINIMUM: usize = 4 << 20;
+
+    fn enabled() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("NVF_STAGE_AHEAD").ok().is_none_or(|v| v.trim() == "1"))
+    }
+
+    #[derive(Debug)]
+    struct Level {
+        mip: u32,
+        size: Extent3d,
+        start: usize,
+        offset: usize,
+        width: usize,
+        rows: usize,
+        stride: usize,
+    }
+
+    // Only one tightly packed, flat BC chain. Views, arrays, cubes, odd-size
+    // levels, replacements, unrecognised formats and mismatched lengths use
+    // Bevy's path. Physical compressed tails include at least one full block.
+    fn layout(image: &Image) -> Option<Vec<Level>> {
+        let desc = &image.texture_descriptor;
+        let label = desc.label?;
+        let len = image.data.as_ref()?.len();
+        if !label.starts_with("textures\\")
+            || matches!(
+                label,
+                "textures\\interface" | "textures\\menus" | "textures\\pipboy3000"
+            )
+            || !(MINIMUM..=CAPACITY).contains(&len)
+            || image.copy_on_resize
+            || image.texture_view_descriptor.is_some()
+            || desc.dimension != wgpu::TextureDimension::D2
+            || desc.size.depth_or_array_layers != 1
+            || desc.sample_count != 1
+            || !(1..=13).contains(&desc.mip_level_count)
+            || ![desc.size.width, desc.size.height]
+                .iter()
+                .all(|v| v.is_power_of_two() && (4..=4096).contains(v))
+        {
+            return None;
+        }
+        let block = match desc.format {
+            TextureFormat::Bc1RgbaUnorm | TextureFormat::Bc1RgbaUnormSrgb => 8,
+            TextureFormat::Bc3RgbaUnorm
+            | TextureFormat::Bc3RgbaUnormSrgb
+            | TextureFormat::Bc7RgbaUnorm
+            | TextureFormat::Bc7RgbaUnormSrgb => 16,
+            _ => return None,
+        };
+        if desc.mip_level_count > desc.size.width.max(desc.size.height).ilog2() + 1 {
+            return None;
+        }
+        let (mut start, mut offset) = (0, 0);
+        let mut levels = Vec::with_capacity(desc.mip_level_count as usize);
+        for mip in 0..desc.mip_level_count {
+            let size = Extent3d {
+                width: (desc.size.width >> mip).max(4),
+                height: (desc.size.height >> mip).max(4),
+                depth_or_array_layers: 1,
+            };
+            let width = size.width as usize / 4 * block;
+            let rows = size.height as usize / 4;
+            let stride = width.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+            levels.push(Level {
+                mip,
+                size,
+                start,
+                offset,
+                width,
+                rows,
+                stride,
+            });
+            start += width * rows;
+            offset += stride * rows;
+        }
+        (start == len && offset <= CAPACITY).then_some(levels)
+    }
+
+    // Split only the host copy. The renderer may claim the unfinished suffix
+    // at its normal turn, without queueing any partial GPU operation. Progress
+    // is in whole, tightly packed input rows (padding is never uploaded).
+    fn write(
+        buffer: &Buffer,
+        levels: &[Level],
+        bytes: &[u8],
+        mut filled: usize,
+        stop: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        const CHUNK: usize = 512 << 10;
+        let mut mapped = buffer.slice(..).get_mapped_range_mut().ok()?;
+        for level in levels {
+            let Level {
+                start,
+                offset,
+                width,
+                rows,
+                stride,
+                ..
+            } = *level;
+            let end = start + rows * width;
+            if end <= filled {
+                continue;
+            }
+            debug_assert!(filled >= start && (filled - start).is_multiple_of(width));
+            while filled < end {
+                if stop(filled) {
+                    return Some(filled);
+                }
+                let row = (filled - start) / width;
+                let to = offset + row * stride;
+                let n = if width == stride {
+                    (end - filled).min(CHUNK)
+                } else {
+                    width
+                };
+                debug_assert!(n.is_multiple_of(width));
+                mapped
+                    .slice(to..to + n)
+                    .copy_from_slice(&bytes[filled..filled + n]);
+                filled += n;
+            }
+        }
+        debug_assert_eq!(filled, bytes.len());
+        Some(filled)
+    }
+
+    // On cancellation, the successful write still owns a mapped buffer.
+    // Recycle it immediately. Once submitted, only a completed remap can
+    // publish it again. The callback holds no device or buffer reference.
+    pub(super) struct Ticket {
+        buffer: Option<Buffer>,
+        levels: Vec<Level>,
+        filled: usize,
+        idle: Arc<AtomicBool>,
+    }
+
+    impl Drop for Ticket {
+        fn drop(&mut self) {
+            if self.buffer.is_some() {
+                self.idle.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    impl Ticket {
+        fn complete(mut self, bytes: &[u8]) -> Option<Self> {
+            if self.filled < bytes.len() {
+                let result = write(
+                    self.buffer.as_ref()?,
+                    &self.levels,
+                    bytes,
+                    self.filled,
+                    |_| false,
+                );
+                if result != Some(bytes.len()) {
+                    // Do not return a broken mapping to the worker.
+                    self.buffer = None;
+                    return None;
+                }
+            }
+            Some(self)
+        }
+
+        pub(super) fn submit(
+            mut self,
+            device: &RenderDevice,
+            queue: &RenderQueue,
+            image: &Image,
+        ) -> Texture {
+            let buffer = self.buffer.take().expect("one upload");
+            buffer.unmap();
+            let mut desc = image.texture_descriptor.clone();
+            desc.usage |= TextureUsages::COPY_DST;
+            let texture = device.create_texture(&desc);
+            let mut cmd = device
+                .wgpu_device()
+                .create_command_encoder(&CommandEncoderDescriptor::default());
+            for level in &self.levels {
+                let mut dest = texture.as_image_copy();
+                dest.mip_level = level.mip;
+                cmd.copy_buffer_to_texture(
+                    TexelCopyBufferInfo {
+                        buffer: &buffer,
+                        layout: TexelCopyBufferLayout {
+                            offset: level.offset as u64,
+                            bytes_per_row: Some(level.stride as u32),
+                            rows_per_image: Some(level.rows as u32),
+                        },
+                    },
+                    dest,
+                    level.size,
+                );
+            }
+            queue.submit([cmd.finish()]);
+            let idle = self.idle.clone();
+            buffer.slice(..).map_async(MapMode::Write, move |r| {
+                if r.is_ok() {
+                    idle.store(true, Ordering::Release);
+                }
+            });
+            texture
+        }
+    }
+
+    struct Work {
+        bytes: Arc<Vec<u8>>,
+        levels: Vec<Level>,
+        reclaim: Arc<AtomicBool>,
+        reply: mpsc::Sender<Option<Ticket>>,
+    }
+
+    pub(super) struct Pool {
+        epoch: SamplerId,
+        idle: Arc<AtomicBool>,
+        send: mpsc::Sender<Work>,
+    }
+
+    impl Pool {
+        fn new(device: &RenderDevice, epoch: SamplerId) -> Option<Self> {
+            if device.wgpu_device().limits().max_buffer_size < CAPACITY as u64
+                || !device
+                    .wgpu_device()
+                    .features()
+                    .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            {
+                return None;
+            }
+            let device = device.wgpu_device().clone();
+            let (send, input) = mpsc::channel::<Work>();
+            let idle = Arc::new(AtomicBool::new(false));
+            let free = idle.clone();
+            // Initialise off the render thread. Dropping the sole sender on
+            // device recovery or shutdown terminates this worker.
+            thread::Builder::new()
+                .name("NVF texture staging".into())
+                .spawn(move || {
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("NVF deferred BC upload"),
+                        size: CAPACITY as u64,
+                        usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
+                        mapped_at_creation: true,
+                    });
+                    drop(device);
+                    free.store(true, Ordering::Release);
+                    for Work {
+                        bytes,
+                        levels,
+                        reclaim,
+                        reply,
+                    } in input
+                    {
+                        let ticket = write(&buffer, &levels, &bytes, 0, |_| {
+                            reclaim.load(Ordering::Acquire)
+                        })
+                        .map(|filled| Ticket {
+                            buffer: Some(buffer.clone()),
+                            levels,
+                            filled,
+                            idle: free.clone(),
+                        });
+                        drop(bytes);
+                        // A cancelled receiver drops this ticket without unmapping.
+                        let _ = reply.send(ticket);
+                    }
+                })
+                .ok()?;
+            Some(Self { epoch, idle, send })
+        }
+    }
+
+    pub(super) fn plan(
+        next: &mut [(AssetId<Image>, Image)],
+        prepared: &RenderAssets<GpuImage>,
+        limit: Option<usize>,
+        param: &mut SystemParamItem<<GpuImage as RenderAsset>::Param>,
+    ) -> Option<NvfStaged<GpuImage>> {
+        if !enabled() {
+            return None;
+        }
+        let epoch = param.2.id();
+        let state = &mut *param.4;
+        if state.pool.as_ref().is_none_or(|p| p.epoch != epoch) {
+            state.pool = Pool::new(&param.0, epoch);
+        }
+        let pool = state.pool.as_ref()?;
+        let limit = limit?;
+        if next.is_empty() || !pool.idle.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut prefix: usize = 0;
+        for (key, image) in next {
+            if prefix >= limit {
+                break;
+            }
+            let len = image.data.as_ref().map_or(0, Vec::len);
+            prefix = prefix.saturating_add(len);
+            let id = *key;
+            if len < MINIMUM || prepared.get(id).is_some() {
+                continue;
+            }
+            let Some(levels) = layout(image) else {
+                continue;
+            };
+            let (reply, response) = mpsc::channel();
+            let bytes = Arc::new(image.data.take()?);
+            let reclaim = Arc::new(AtomicBool::new(false));
+            pool.idle.store(false, Ordering::Release);
+            if pool
+                .send
+                .send(Work {
+                    bytes: bytes.clone(),
+                    levels,
+                    reclaim: reclaim.clone(),
+                    reply,
+                })
+                .is_err()
+            {
+                // Worker exited. The failed send has already dropped the other Arc.
+                image.data = Some(Arc::unwrap_or_clone(bytes));
+                return None;
+            }
+            let receiver = Mutex::new(response);
+            return Some(NvfStaged {
+                id,
+                bytes: len,
+                finish: Box::new(move |source, args| {
+                    // A late worker yields at a row/chunk boundary. A stalled or
+                    // disconnected worker cannot hold up the renderer indefinitely.
+                    // On timeout the shared source is still available, even if
+                    // the worker has its own reference to it.
+                    reclaim.store(true, Ordering::Release);
+                    let response = receiver.into_inner().unwrap_or_else(|e| e.into_inner());
+                    if args.2.id() == epoch
+                        && let Ok(Some(ticket)) =
+                            response.recv_timeout(std::time::Duration::from_micros(750))
+                    {
+                        args.4.prepared = ticket.complete(&bytes);
+                    }
+                    match Arc::try_unwrap(bytes) {
+                        Ok(data) => source.data = Some(data),
+                        Err(shared) => args.4.shared = Some(shared),
+                    }
+                }),
+            });
+        }
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn flat() -> Image {
+            let mut image = Image::default();
+            let desc = &mut image.texture_descriptor;
+            desc.label = Some(r"textures\architecture");
+            desc.format = TextureFormat::Bc7RgbaUnorm;
+            desc.size = Extent3d {
+                width: 2048,
+                height: 2048,
+                depth_or_array_layers: 1,
+            };
+            desc.mip_level_count = 12;
+            image.data = Some(vec![0; 5_592_432]);
+            image
+        }
+
+        #[test]
+        fn staging_preserves_packed_offsets_and_aligns_physical_tails() {
+            let levels = layout(&flat()).unwrap();
+            assert_eq!(levels.len(), 12);
+            let mut packed = 0;
+            let mut aligned = 0;
+            for l in levels {
+                assert_eq!((l.start, l.offset), (packed, aligned));
+                assert_eq!(l.stride % wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize, 0);
+                assert!(l.stride >= l.width);
+                assert_eq!(l.size.width, (2048 >> l.mip).max(4));
+                assert_eq!(l.rows, l.size.height as usize / 4);
+                packed += l.width * l.rows;
+                aligned += l.stride * l.rows;
+            }
+            assert_eq!(packed, 5_592_432);
+            assert!(aligned > packed && aligned <= CAPACITY);
+        }
+
+        #[test]
+        fn staging_excludes_unsafe_or_unsupported_images() {
+            let mut im = flat();
+            for label in [
+                r"textures\interface",
+                r"textures\menus",
+                r"textures\pipboy3000",
+                "rt",
+            ] {
+                im.texture_descriptor.label = Some(label);
+                assert!(layout(&im).is_none());
+            }
+            im.texture_descriptor.label = Some(r"textures\pbr");
+            assert!(layout(&im).is_some());
+            im.texture_descriptor.size.depth_or_array_layers = 6;
+            assert!(layout(&im).is_none());
+            im.texture_descriptor.size.depth_or_array_layers = 1;
+            im.copy_on_resize = true;
+            assert!(layout(&im).is_none());
+            im.copy_on_resize = false;
+            im.texture_descriptor.mip_level_count = u32::MAX;
+            assert!(layout(&im).is_none());
+            im.texture_descriptor.mip_level_count = 12;
+            im.texture_descriptor.size.width = 2047;
+            assert!(layout(&im).is_none());
+            im.texture_descriptor.size.width = 2048;
+            im.texture_descriptor.format = TextureFormat::Bc5RgUnorm;
+            assert!(layout(&im).is_none());
+            im.texture_descriptor.format = TextureFormat::Bc3RgbaUnormSrgb;
+            assert!(layout(&im).is_some());
+            im.data.as_mut().unwrap().pop();
+            assert!(layout(&im).is_none());
+            im.data = None;
+            assert!(layout(&im).is_none());
+        }
     }
 }

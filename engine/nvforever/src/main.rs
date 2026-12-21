@@ -3813,8 +3813,14 @@ fn ui_target_cameras_dirty(
         || !changed_target_cam.is_empty()
 }
 
+fn ui_only_removals_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_UI_OWNERS").ok().is_none_or(|v| v.trim() == "1"))
+}
+
 #[derive(bevy::ecs::system::SystemParam)]
 struct UiLayoutRemovals<'w, 's> {
+    nodes: Query<'w, 's, (), With<bevy::ui::Node>>,
     node: RemovedComponents<'w, 's, bevy::ui::Node>,
     children: RemovedComponents<'w, 's, Children>,
     child_of: RemovedComponents<'w, 's, ChildOf>,
@@ -3828,13 +3834,18 @@ struct UiLayoutRemovals<'w, 's> {
 impl UiLayoutRemovals<'_, '_> {
     fn drain_any(&mut self) -> bool {
         let any = !self.node.is_empty()
-            | !self.children.is_empty()
-            | !self.child_of.is_empty()
             | !self.fixed.is_empty()
             | !self.layout_cfg.is_empty()
             | !self.outline.is_empty()
             | !self.scroll.is_empty()
             | !self.ignore_scroll.is_empty();
+        let active = ui_only_removals_enabled();
+        // A removed UI node already wakes this pass. Otherwise a removed
+        // hierarchy edge matters only if its owner still has a Node. Large
+        // removal batches keep the original answer in bounded time.
+        let count = self.children.len() + self.child_of.len();
+        let any = any || (count != 0 && (!active || count > 512
+            || self.children.read().chain(self.child_of.read()).any(|entity| self.nodes.contains(entity))));
         self.node.clear();
         self.children.clear();
         self.child_of.clear();
@@ -3931,6 +3942,7 @@ fn ui_layout_dirty(
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct UiStackRemovals<'w, 's> {
+    nodes: Query<'w, 's, (), With<bevy::ui::Node>>,
     node: RemovedComponents<'w, 's, bevy::ui::Node>,
     children: RemovedComponents<'w, 's, Children>,
     child_of: RemovedComponents<'w, 's, ChildOf>,
@@ -3941,10 +3953,15 @@ struct UiStackRemovals<'w, 's> {
 impl UiStackRemovals<'_, '_> {
     fn drain_any(&mut self) -> bool {
         let any = !self.node.is_empty()
-            | !self.children.is_empty()
-            | !self.child_of.is_empty()
             | !self.global_z.is_empty()
             | !self.local_z.is_empty();
+        let active = ui_only_removals_enabled();
+        // A removed UI node already wakes this pass. Otherwise a removed
+        // hierarchy edge matters only if its owner still has a Node. Large
+        // removal batches keep the original answer in bounded time.
+        let count = self.children.len() + self.child_of.len();
+        let any = any || (count != 0 && (!active || count > 512
+            || self.children.read().chain(self.child_of.read()).any(|entity| self.nodes.contains(entity))));
         self.node.clear();
         self.children.clear();
         self.child_of.clear();
@@ -3982,6 +3999,7 @@ fn ui_stack_dirty(
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct UiPostLayoutRemovals<'w, 's> {
+    nodes: Query<'w, 's, (), With<bevy::ui::Node>>,
     node: RemovedComponents<'w, 's, bevy::ui::Node>,
     children: RemovedComponents<'w, 's, Children>,
     override_clip: RemovedComponents<'w, 's, bevy::ui::OverrideClip>,
@@ -3991,9 +4009,15 @@ struct UiPostLayoutRemovals<'w, 's> {
 impl UiPostLayoutRemovals<'_, '_> {
     fn drain_any(&mut self) -> bool {
         let any = !self.node.is_empty()
-            | !self.children.is_empty()
             | !self.override_clip.is_empty()
             | !self.fixed.is_empty();
+        let active = ui_only_removals_enabled();
+        // A removed UI node already wakes this pass. Otherwise a removed
+        // hierarchy edge matters only if its owner still has a Node. Large
+        // removal batches keep the original answer in bounded time.
+        let count = self.children.len();
+        let any = any || (count != 0 && (!active || count > 512
+            || self.children.read().any(|entity| self.nodes.contains(entity))));
         self.node.clear();
         self.children.clear();
         self.override_clip.clear();
@@ -4037,6 +4061,73 @@ fn ui_post_layout_dirty(
         || !changed.is_empty()
         || !editable.is_empty()
         || !text_flags.is_empty()
+}
+
+#[cfg(test)]
+mod removal_cases {
+    use super::*;
+
+    fn removal_flags(
+        mut layout: UiLayoutRemovals, mut stack: UiStackRemovals, mut post: UiPostLayoutRemovals,
+    ) -> [bool; 3] {
+        [layout.drain_any(), stack.drain_any(), post.drain_any()]
+    }
+
+    fn sample(w: &mut World) -> [bool; 3] {
+        w.run_system_cached(removal_flags).unwrap()
+    }
+
+    #[test]
+    fn ui_hierarchy_removals_are_distinct_from_a_scenery_despawn() {
+        let mut w = World::new();
+        let root = w.spawn(Node::default()).id();
+        let other = w.spawn_empty().id();
+        assert_eq!(sample(&mut w), [false; 3]);
+        let scenery = w.spawn(ChildOf(other)).id();
+        w.despawn(scenery);
+        assert_eq!(sample(&mut w), [!ui_only_removals_enabled(); 3]);
+        assert_eq!(sample(&mut w), [false; 3]);
+
+        // The last child belongs to a UI node, even if it has no Node.
+        let child = w.spawn(ChildOf(root)).id();
+        w.despawn(child);
+        assert_eq!(sample(&mut w), [true; 3]);
+
+        // The former parent has no Node. Losing ChildOf creates a UI root.
+        let ui = w.spawn((Node::default(), ChildOf(other))).id();
+        w.entity_mut(ui).remove::<ChildOf>();
+        assert_eq!(sample(&mut w), [true, true, !ui_only_removals_enabled()]);
+
+        // The owner is gone before the queries run. Node removal wakes all three.
+        w.despawn(ui);
+        assert_eq!(sample(&mut w), [true; 3]);
+        assert_eq!(sample(&mut w), [false; 3]);
+    }
+
+    #[test]
+    fn ui_hierarchy_drain_is_bounded_but_never_loses_a_real_update() {
+        let mut w = World::new();
+        let root = w.spawn(Node::default()).id();
+        let ui = w.spawn((Node::default(), ChildOf(root))).id();
+        let arm = w.spawn_empty().id();
+        assert_eq!(sample(&mut w), [false; 3]);
+        for _ in 0..100 {
+            let e = w.spawn(ChildOf(arm)).id();
+            w.despawn(e);
+        }
+        w.entity_mut(ui).remove::<ChildOf>();
+        assert_eq!(sample(&mut w), [true; 3]);
+        assert_eq!(sample(&mut w), [false; 3]);
+        for _ in 0..520 {
+            let e = w.spawn(ChildOf(arm)).id();
+            w.despawn(e);
+        }
+        assert_eq!(sample(&mut w), [true; 3]);
+        assert_eq!(sample(&mut w), [false; 3]);
+        w.entity_mut(ui).insert(ChildOf(root));
+        w.entity_mut(ui).remove::<Node>();
+        assert_eq!(sample(&mut w), [true; 3]);
+    }
 }
 
 fn ui_dirty_log_enabled() -> bool {

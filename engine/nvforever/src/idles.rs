@@ -1176,10 +1176,14 @@ pub fn drive(
     // Scripts' StopIdle and ForceStopIdle (`fnv_game::nvse_plugins`).
     let stops = std::mem::take(&mut game.gaps.idle_stops);
     let pov_stops = std::mem::take(&mut game.gaps.idle_stop_pov);
-    // The actors whose fidgets with the weapon away end now (`away_fidget_ends`): the
-    // one playing, and one still waiting for its clip.
+    // Only a playing or waiting weapon-away fidget can end here.
+    let away_asked = away_fidget_candidates(
+        actors.iter().map(|(_, v, _, idle, ..)| (v.0, idle.and_then(|i| i.0.cur.as_ref()).map(|c| c.source))),
+        &st.waiting,
+    );
     let away_off: HashSet<u32> = actors
         .iter()
+        .filter(|(_, v, ..)| away_asked.contains(&v.0))
         .filter(|(_, v, _, _, lo, hold)| {
             let moving = lo.is_some_and(|l| l.velocity != [0.0; 2]);
             let talking = talk_parts.iter().any(|p| p.actor.0 == v.0);
@@ -1189,17 +1193,20 @@ pub fn drive(
         .collect();
     drop_holstered_waits(&mut st.waiting, &away_off);
     // Drop queued talking gestures whose actor started moving, left the conversation,
-    // or entered a furniture transition while the clip was loading (#3407).
-    let stale_gestures: HashSet<u32> = actors
-        .iter()
-        .filter(|(_, v, _, _, lo, _)| {
-            let moving = lo.is_some_and(|l| l.velocity != [0.0; 2]);
-            let talking = talk_parts.iter().any(|p| p.actor.0 == v.0);
-            moving || !talking || in_furniture_transition(game, v.0)
-        })
-        .map(|(_, v, ..)| v.0)
-        .collect();
-    drop_stale_gesture_waits(&mut st.waiting, &stale_gestures);
+    // or entered a furniture transition while the clip was loading (#3407). With no
+    // gesture waiting there is nothing to drop, and nobody is looked at.
+    if st.waiting.iter().any(|(r, _)| r.source == IdleSource::Gesture) {
+        let stale_gestures: HashSet<u32> = actors
+            .iter()
+            .filter(|(_, v, _, _, lo, _)| {
+                let moving = lo.is_some_and(|l| l.velocity != [0.0; 2]);
+                let talking = talk_parts.iter().any(|p| p.actor.0 == v.0);
+                moving || !talking || in_furniture_transition(game, v.0)
+            })
+            .map(|(_, v, ..)| v.0)
+            .collect();
+        drop_stale_gesture_waits(&mut st.waiting, &stale_gestures);
+    }
     // The NPCs whose fidget on furniture ends now (`furniture_fidget_ends`): the one
     // playing, and one still waiting for its clip (#7413).
     let furniture_off: HashSet<u32> = actors
@@ -1555,14 +1562,15 @@ pub fn drive(
     // Standing looks: creatures standing still and calm play the tree's Idle-section leaf
     // their state calls for in place of their base idle (Mr. House's screen, #1542). The
     // look is asked again now and then: a changed state changes it, none ends it.
+    // Check movement and the skeleton path before consulting the actor's rules.
     let calm: Vec<(u32, String, Option<u32>)> = actors
         .iter()
-        .filter(|(_, v, ..)| !live.contains(&v.0) && !out_cold(game, v.0) && !game.draws_weapon(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none())
-        .filter(|(_, v, ..)| !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
         .filter(|(_, _, _, _, lo, _)| lo.is_none_or(|l| l.velocity == [0.0; 2]))
+        .filter(|(_, v, ..)| !live.contains(&v.0) && !talk_parts.iter().any(|p| p.actor.0 == v.0) && !cowering.iter().any(|(c, _)| *c == v.0))
         .filter_map(|(_, v, rig, slot, ..)| {
-            let folder = skeleton_folder(&rig.skeleton).filter(|f| f.split('\\').any(|p| p == "creatures"))?;
-            Some((v.0, folder, slot.and_then(|s| s.0.playing()).filter(|p| p.source == IdleSource::Standing).map(|p| p.idle)))
+            let folder = creature_skeleton_folder(&rig.skeleton)?;
+            let is_calm = !out_cold(game, v.0) && !game.draws_weapon(FormId(v.0)) && game.furniture_use(FormId(v.0)).is_none();
+            is_calm.then(|| (v.0, folder, slot.and_then(|s| s.0.playing()).filter(|p| p.source == IdleSource::Standing).map(|p| p.idle)))
         })
         .collect();
     st.standing_check.retain(|a, _| calm.iter().any(|(c, ..)| c == a));
@@ -2103,6 +2111,16 @@ fn end_holstered<C>(slot: &mut IdleSlot<C>, ends: bool) -> bool {
     }
 }
 
+/// Both waiting and fading fidgets matter. Keep every matching actor ID, even
+/// when the same reference has multiple drawn entities.
+fn away_fidget_candidates(current: impl Iterator<Item = (u32, Option<IdleSource>)>, waiting: &[(IdleRequest, std::time::Instant)]) -> HashSet<u32> {
+    current
+        .filter(|(_, source)| *source == Some(IdleSource::HolsteredFidget))
+        .map(|(actor, _)| actor)
+        .chain(waiting.iter().filter(|(r, _)| r.source == IdleSource::HolsteredFidget).map(|(r, _)| r.actor.0))
+        .collect()
+}
+
 /// Fidgets with the weapon away still waiting for their clip, of the actors in `off`,
 /// are dropped: what took over is not held up behind them.
 fn drop_holstered_waits(waiting: &mut Vec<(IdleRequest, std::time::Instant)>, off: &HashSet<u32>) {
@@ -2190,12 +2208,30 @@ fn foreign_creature_clip(skeleton: &str, clip: &str) -> Option<String> {
     (own != theirs).then_some(theirs)
 }
 
+/// Match the directory component before allocating a normalized string.
+/// A filename equal to 'creatures' does not count as a directory.
+fn creature_skeleton_folder(skeleton: &str) -> Option<String> {
+    let (dirs, _) = skeleton.rsplit_once(['/', '\\'])?;
+    if !dirs.split(['/', '\\']).any(|segment| segment.eq_ignore_ascii_case("creatures")) {
+        return None;
+    }
+    skeleton_folder(skeleton)
+}
+
 /// The animation folder of a skeleton below `meshes\`
 /// (`meshes\characters\_male\skeleton.nif` → `characters\_male`).
 fn skeleton_folder(skeleton: &str) -> Option<String> {
-    let s = skeleton.to_ascii_lowercase().replace('/', "\\");
-    let s = s.strip_prefix("meshes\\").unwrap_or(&s);
-    Some(s.rsplit_once('\\')?.0.to_string())
+    let (dirs, _) = skeleton.rsplit_once(['/', '\\'])?;
+    if dirs.eq_ignore_ascii_case("meshes") {
+        return None;
+    }
+    let dirs = match dirs.split_once(['/', '\\']) {
+        Some((top, rest)) if top.eq_ignore_ascii_case("meshes") => rest,
+        _ => dirs,
+    };
+    let mut folder = dirs.replace('/', "\\");
+    folder.make_ascii_lowercase();
+    Some(folder)
 }
 
 /// The idle line of the run summary.
@@ -2425,6 +2461,62 @@ mod tests {
         drop_holstered_waits(&mut waiting, &HashSet::from([7]));
         let left: Vec<(u32, IdleSource)> = waiting.iter().map(|(r, _)| (r.actor.0, r.source)).collect();
         assert_eq!(left, [(7, IdleSource::Script), (8, IdleSource::HolsteredFidget)]);
+    }
+
+    #[test]
+    fn creature_directory_matches_the_normalized_folder() {
+        for path in [
+            r"Meshes\CREATURES/Gecko\Skeleton.nif", "CREATURES/anim.nif",
+            "meshes/characters/creatures", "meshes/notcreatures/a.nif",
+            "characters/CREATURES//", "/CrEAtures/É/a.NIF", "creatures", "",
+        ] {
+            let normalized = path.to_ascii_lowercase().replace('/', "\\");
+            let normalized = normalized.strip_prefix("meshes\\").unwrap_or(&normalized);
+            let old = normalized.rsplit_once('\\').map(|(dir, _)| dir.to_string());
+            assert_eq!(skeleton_folder(path), old, "{path}");
+            let old = old.filter(|f| f.split('\\').any(|part| part == "creatures"));
+            assert_eq!(creature_skeleton_folder(path), old, "{path}");
+        }
+    }
+
+    /// `drive` judges `holstered_off` only for the actors `away_fidget_candidates` names.
+    /// Whoever is judged off, the waits dropped and the fidgets ended are those of
+    /// judging every drawn actor, as `drive` did before.
+    #[test]
+    fn judging_only_the_actors_with_a_holstered_fidget_ends_the_same_fidgets() {
+        let now = std::time::Instant::now();
+        let req = |actor: u32, source: IdleSource| (IdleRequest { actor: FormId(actor), idle: FormId(5), source, pov: None }, now);
+        // Each drawn actor's current idle: 1 fidgets with the weapon away, 2 with it out,
+        // 4 plays a script's idle, 3 and 5 play none.
+        let current: [(u32, Option<IdleSource>); 5] = [(1, Some(IdleSource::HolsteredFidget)), (2, Some(IdleSource::Fidget)), (3, None), (4, Some(IdleSource::Script)), (5, None)];
+        // Waiting for their clips: 3's fidget with the weapon away, and others' idles.
+        let waits = || vec![req(3, IdleSource::HolsteredFidget), req(4, IdleSource::Script), req(5, IdleSource::Gesture)];
+        let asked = away_fidget_candidates(current.iter().copied(), &waits());
+        assert_eq!(asked, HashSet::from([1, 3]), "the one playing and the one waiting");
+        let outcome = |off: &HashSet<u32>| {
+            let mut waiting = waits();
+            drop_holstered_waits(&mut waiting, off);
+            let left: Vec<(u32, IdleSource)> = waiting.iter().map(|(r, _)| (r.actor.0, r.source)).collect();
+            let ended: Vec<bool> = current
+                .iter()
+                .map(|(actor, source)| {
+                    let mut s: IdleSlot<u8> = IdleSlot::default();
+                    if let Some(source) = source {
+                        s.start(5, *source, None, 5, play(8.4, 0.3, Some(4)));
+                    }
+                    end_holstered(&mut s, off.contains(actor))
+                })
+                .collect();
+            (left, ended)
+        };
+        // Every set of actors `holstered_off` could say yes for.
+        for bits in 0u32..32 {
+            let everyone: HashSet<u32> = (1u32..=5).filter(|a| (bits >> (a - 1)) & 1 == 1).collect();
+            let narrowed: HashSet<u32> = everyone.intersection(&asked).copied().collect();
+            assert_eq!(outcome(&everyone), outcome(&narrowed), "judged off: {everyone:?}");
+        }
+        // Nobody fidgets with the weapon away: nobody is judged.
+        assert!(away_fidget_candidates([(2, Some(IdleSource::Fidget)), (3, None)].into_iter(), &[req(4, IdleSource::Script)]).is_empty());
     }
 
     #[test]

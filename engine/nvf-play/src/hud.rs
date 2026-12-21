@@ -1829,14 +1829,20 @@ fn pips(
     // In VATS the ticks the damage in sight would take are faint (`TargetHealth::after`):
     // the bar empties towards its middle, so they are its outer lit ticks.
     let after = target.0.as_ref().and_then(|t| t.after).map(|a| lit_middle(a, ENEMY_PIPS));
-    for (pip, mut v, mut image, mut fill) in &mut ticks {
+    for (pip, mut v, image, fill) in &mut ticks {
         let red = match pip.bar {
             Bar::Health => Some(hp_red),
             Bar::ActionPoints => Some(ap_red),
             Bar::Enemy => None,
         };
         if let Some(red) = red {
-            set_tick_colour(image.as_deref_mut(), fill.as_deref_mut(), if red { crime_colour() } else { amber(METER_BRIGHTNESS) });
+            // Passing the wrappers intact keeps unchanged ticks out of UI extraction.
+            set_tick_colour(image, fill, if red { crime_colour() } else { amber(METER_BRIGHTNESS) });
+        } else {
+            // They blink, from faint to whole and back, in real time (the world may stand
+            // still).
+            let alpha = if after.is_some_and(|(from, to)| !(from..to).contains(&pip.index)) { sight_alpha(real.elapsed_secs()) } else { 1.0 };
+            set_tick_alpha(image, fill, alpha);
         }
         let on = match pip.bar {
             Bar::Health => pip.index < lit(view.health, PIPS),
@@ -1847,12 +1853,6 @@ fn pips(
             }
         };
         v.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden });
-        if pip.bar == Bar::Enemy {
-            // They blink, from faint to whole and back, in real time (the world may stand
-            // still).
-            let alpha = if after.is_some_and(|(from, to)| !(from..to).contains(&pip.index)) { sight_alpha(real.elapsed_secs()) } else { 1.0 };
-            set_tick_alpha(image, fill, alpha);
-        }
     }
 }
 
@@ -1890,14 +1890,14 @@ fn set_tick_alpha(image: Option<impl DerefMut<Target = ImageNode>>, fill: Option
 /// [`set_tick_alpha`]. Painting a pictured tick's transparent background too made a solid
 /// block that hid `hud_tick_mark.dds`'s fade towards the top [observed: owner's
 /// screenshot 2026-11-18, #2951; from #1892 on].
-fn set_tick_colour(image: Option<&mut ImageNode>, fill: Option<&mut BackgroundColor>, colour: Color) {
+fn set_tick_colour(image: Option<impl DerefMut<Target = ImageNode>>, fill: Option<impl DerefMut<Target = BackgroundColor>>, colour: Color) {
     match (image, fill) {
-        (Some(image), _) => {
+        (Some(mut image), _) => {
             if image.color != colour {
                 image.color = colour;
             }
         }
-        (None, Some(fill)) => {
+        (None, Some(mut fill)) => {
             if fill.0 != colour {
                 fill.0 = colour;
             }
@@ -2198,8 +2198,23 @@ mod tests {
             assert_eq!(image.color, colour);
             assert_eq!(fill.0, Color::NONE);
             let mut block = BackgroundColor(Color::WHITE);
-            set_tick_colour(None, Some(&mut block), colour);
+            set_tick_colour(None::<&mut ImageNode>, Some(&mut block), colour);
             assert_eq!(block.0, colour);
+        }
+    }
+
+
+    #[test]
+    fn unchanged_meter_colours_do_not_mark_ui_nodes_changed() {
+        let mut world = World::new();
+        let picture = world.spawn(ImageNode::default()).id();
+        let block = world.spawn(BackgroundColor(Color::WHITE)).id();
+        for changed in [true, false] {
+            world.clear_trackers();
+            set_tick_colour(world.get_mut::<ImageNode>(picture), None::<&mut BackgroundColor>, Color::BLACK);
+            set_tick_colour(None::<&mut ImageNode>, world.get_mut::<BackgroundColor>(block), Color::BLACK);
+            assert_eq!(world.entity(picture).get_ref::<ImageNode>().unwrap().is_changed(), changed);
+            assert_eq!(world.entity(block).get_ref::<BackgroundColor>().unwrap().is_changed(), changed);
         }
     }
 

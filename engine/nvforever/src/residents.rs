@@ -4129,7 +4129,7 @@ impl Core {
 
     /// Count and log what the AI did since the last call.
     fn tell(&mut self, game: &Game, world: &WorldData) {
-        let hour = clock_text(game);
+        let hour = std::cell::LazyCell::new(|| clock_text(game));
         for e in &self.ai.events {
             // For anyone, not only those told in full; once per actor and piece.
             if let AiEvent::FurnitureEligibility { furniture, decision, reason } = e.event {
@@ -4243,9 +4243,9 @@ impl Core {
                 )
                 || matches!(e.event, AiEvent::Post { post, .. } if post != fnv_game::combat_group::PostKind::Sidestep);
             if is_info {
-                info!("ai [{hour}] {}: {}", r.label, describe(game.data, world, &e.event));
+                info!("ai [{}] {}: {}", hour.as_str(), r.label, describe(game.data, world, &e.event));
             } else {
-                debug!("ai [{hour}] {}: {}", r.label, describe(game.data, world, &e.event));
+                debug!("ai [{}] {}: {}", hour.as_str(), r.label, describe(game.data, world, &e.event));
             }
         }
         self.ai.events.clear();
@@ -4334,7 +4334,7 @@ impl Core {
 
     /// Each resident's state for whoever draws and seats it, after the AI's update.
     fn note(&mut self, game: &Game, mut blocks: Option<&mut ActorBlocks>, held: &HashSet<u32>, now: f32) {
-        let hour = clock_text(game);
+        let hour = std::cell::LazyCell::new(|| clock_text(game));
         self.note_presence(game);
         for r in self.list.iter_mut() {
             let Some(agent) = self.ai.agents.get(&r.actor) else { continue };
@@ -4369,11 +4369,11 @@ impl Core {
             // Doors that open in place: when it starts waiting and when it walks on.
             match (agent.waiting_at, r.waiting) {
                 (Some(d), w) if w.is_none_or(|w| w.0 != d) => {
-                    info!("ai [{hour}] {}: opens door {d:08X} and waits", r.label);
+                    info!("ai [{}] {}: opens door {d:08X} and waits", hour.as_str(), r.label);
                     r.waiting = Some((d, now));
                 }
                 (None, Some((d, since))) => {
-                    info!("ai [{hour}] {}: walks through door {d:08X} after waiting {:.2}s", r.label, now - since);
+                    info!("ai [{}] {}: walks through door {d:08X} after waiting {:.2}s", hour.as_str(), r.label, now - since);
                     r.doors_opened += 1;
                     r.waiting = None;
                 }
