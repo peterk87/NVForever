@@ -344,7 +344,7 @@ pub(crate) fn run(args: &Args, selection: &str, line: &[String]) -> Result<(), S
     if stored && torture::selection(selection) {
         return Err("torture scenes bring their own graphics; --benchmark-settings stored is for world routes".into());
     }
-    let install = crate::setup::game_install(args.data.as_deref(), true)?;
+    let install = crate::setup::game_install(args.data.as_deref(), true, &|_| {})?;
     let quality = quality_job(
         args.benchmark_quality,
         stored,

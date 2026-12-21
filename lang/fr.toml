@@ -3754,3 +3754,6 @@ name = "Français"
 "{n} degrees" = "{n} degrés"
 "{n} unit" = "{n} unité"
 "{n} units" = "{n} unités"
+# Start-up: a home folder that refuses writes (#9225)
+"NVForever could not start: it was not allowed to make its folder {folder}. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever n'a pas pu démarrer : il n'a pas été autorisé à créer son dossier {folder}. Vérifiez les autorisations du dossier (sous Windows, aussi l'accès contrôlé aux dossiers dans Sécurité Windows, et OneDrive), puis relancez NVForever."
+"NVForever is not allowed to write to {folder}. Until it can, saves, settings and logs are not kept and split screen cannot start. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever n'est pas autorisé à écrire dans {folder}. Tant que ce n'est pas possible, les sauvegardes, les réglages et les journaux ne sont pas conservés et l'écran partagé ne peut pas démarrer. Vérifiez les autorisations du dossier (sous Windows, aussi l'accès contrôlé aux dossiers dans Sécurité Windows, et OneDrive), puis relancez NVForever."

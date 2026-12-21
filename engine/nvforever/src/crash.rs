@@ -854,8 +854,9 @@ pub fn early_exit(why: &str) {
     });
 }
 
-/// A reason the game stops at the start that the player must see (a damaged archive): a
-/// message box before the game ends, as there is no window yet. None in unattended runs
+/// A reason at the start that the player must see (a damaged archive, which stops it; a
+/// home folder Windows refuses writes to, setup.rs, #9225): a message box, as there is no
+/// window yet. None in unattended runs
 /// (a test aid drives them; they would wait on it) or in a handoff's new run, whose old
 /// run shows the reason it reads from this run's log (handoff.rs).
 pub fn tell_player_at_start(text: &str, handoff: bool) {

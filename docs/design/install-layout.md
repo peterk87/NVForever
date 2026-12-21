@@ -58,6 +58,15 @@ The game's folder comes from, in order:
 A stored folder that no longer works (moved, files missing) brings back the picker with the
 reason. Saving the INI changes only `Path` and keeps other lines and comments.
 
+Before that, the home and its folders are made and each is checked with a small file
+written and removed (#9225): a folder that exists can still refuse writes (Windows
+Security's Controlled folder access lets the game read `Documents` and refuses the write
+[hypothesis, from a player's report]). A refused write (`PermissionDenied`,
+`ReadOnlyFilesystem`) shows a message box naming the folder and what to allow (Controlled
+folder access, the folder's permissions, OneDrive); the start goes on without keeping what
+it writes there, or ends when the folder could not be made at all. Other errors are in the
+log only. Unattended runs and a handoff's new run show no box (`crash::tell_player_at_start`).
+
 A player's start is `nvforever.exe` with no arguments (double-clicked, or through
 `tools/release/nvforever.cmd` / `.sh`): the folder comes from step 2 or 3, then the game
 opens on its main menu, as `--play --menu` (the rule and its list of world and mode

@@ -3696,3 +3696,6 @@ name = "한국어"
 "{n} degrees" = "{n}도"
 "{n} unit" = "{n}단위"
 "{n} units" = "{n}단위"
+# Start-up: a home folder that refuses writes (#9225)
+"NVForever could not start: it was not allowed to make its folder {folder}. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever를 시작할 수 없습니다: 폴더 {folder}을(를) 만들 권한이 없습니다. 폴더 권한을 확인한 뒤(Windows에서는 Windows 보안의 제어된 폴더 액세스와 OneDrive도 확인) NVForever를 다시 시작하세요."
+"NVForever is not allowed to write to {folder}. Until it can, saves, settings and logs are not kept and split screen cannot start. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever에 {folder}에 쓸 권한이 없습니다. 쓸 수 있게 될 때까지 저장, 설정, 로그가 보존되지 않으며 화면 분할을 시작할 수 없습니다. 폴더 권한을 확인한 뒤(Windows에서는 Windows 보안의 제어된 폴더 액세스와 OneDrive도 확인) NVForever를 다시 시작하세요."

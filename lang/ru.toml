@@ -3755,3 +3755,6 @@ name = "Русский"
 "{n} degrees" = "{n} градусов"
 "{n} unit" = "{n} единица"
 "{n} units" = "{n} единиц"
+# Start-up: a home folder that refuses writes (#9225)
+"NVForever could not start: it was not allowed to make its folder {folder}. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever не удалось запуститься: не было разрешения создать папку {folder}. Проверьте права доступа к папке (в Windows также контролируемый доступ к папкам в «Безопасности Windows» и OneDrive), затем снова запустите NVForever."
+"NVForever is not allowed to write to {folder}. Until it can, saves, settings and logs are not kept and split screen cannot start. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever не разрешено записывать в {folder}. Пока это так, сохранения, настройки и журналы не сохраняются, а разделённый экран не может запуститься. Проверьте права доступа к папке (в Windows также контролируемый доступ к папкам в «Безопасности Windows» и OneDrive), затем снова запустите NVForever."

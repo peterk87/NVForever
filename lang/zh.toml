@@ -3744,3 +3744,6 @@ name = "简体中文"
 "{n} degrees" = "{n} 度"
 "{n} unit" = "{n} 单位"
 "{n} units" = "{n} 单位"
+# Start-up: a home folder that refuses writes (#9225)
+"NVForever could not start: it was not allowed to make its folder {folder}. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever 无法启动：没有权限创建其文件夹 {folder}。请检查该文件夹的权限（在 Windows 上还需检查“Windows 安全中心”中的受控文件夹访问和 OneDrive），然后重新启动 NVForever。"
+"NVForever is not allowed to write to {folder}. Until it can, saves, settings and logs are not kept and split screen cannot start. Check the folder's permissions (on Windows also Controlled folder access in Windows Security, and OneDrive), then start NVForever again." = "NVForever 没有权限写入 {folder}。在此之前，存档、设置和日志都不会保存，分屏也无法启动。请检查该文件夹的权限（在 Windows 上还需检查“Windows 安全中心”中的受控文件夹访问和 OneDrive），然后重新启动 NVForever。"
