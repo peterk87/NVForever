@@ -10266,10 +10266,54 @@ impl<'a> Game<'a> {
         out
     }
 
-    /// Make `cells` the loaded set; scripted references now in newly loaded cells get
-    /// OnLoad, disabled ones included [hypothesis: OnLoad runs when the cell a reference
-    /// is in now is loaded; observed for a disabled one, below; a moved one was not seen
-    /// in the original].
+    /// Whether `r` is an actor reference (`ACHR`/`ACRE`) that is disabled — by its own flag
+    /// or through an enable parent ([`World::is_enabled`] walks both). Disabled actors do not
+    /// run their `OnLoad` when their cell loads (#6018) [documented: GECK wiki `OnLoad`,
+    /// "OnLoad blocks won't run on most disabled objects, because their 3D data isn't
+    /// loaded"]; their `OnLoad` runs when they are enabled (`Game::note_enabled`). A disabled
+    /// non-actor (an activator such as VMS15's rising plane, layer5-captures.md §8.3 d) still
+    /// runs it here, as the capture observed.
+    fn is_disabled_actor(&self, r: FormId) -> bool {
+        let base = self
+            .world
+            .peek(r)
+            .map(|s| s.base)
+            .or_else(|| self.world.placed.get(r).map(|p| p.base))
+            .unwrap_or(r);
+        let is_actor = self
+            .data
+            .sig(base)
+            .is_some_and(|s| matches!(&s, b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"));
+        is_actor && !self.world.is_enabled(r).unwrap_or(true)
+    }
+
+    /// `r` and every reference below it through enable parents, with whether each is
+    /// effectively enabled now, in a stable order. Captured before toggling `r` so that
+    /// descendants whose effective state turns enabled get their queued OnLoad (#6018).
+    pub(crate) fn enable_descendants(&self, r: FormId) -> Vec<(FormId, bool)> {
+        let mut seen = BTreeSet::from([r]);
+        let mut stack = self.world.enable_children(r);
+        let mut out = Vec::new();
+        while let Some(c) = stack.pop() {
+            if !seen.insert(c) {
+                continue;
+            }
+            out.push((c, self.world.is_enabled(c).unwrap_or(false)));
+            stack.extend(self.world.enable_children(c));
+        }
+        out
+    }
+
+    /// Queue the missed OnLoad of each descendant that was disabled in `before` and is
+    /// enabled now (through an enable parent's toggle, #6018).
+    pub(crate) fn note_newly_enabled(&mut self, before: &[(FormId, bool)]) {
+        for &(r, was) in before {
+            if !was && self.world.is_enabled(r).unwrap_or(false) {
+                self.note_enabled(r);
+            }
+        }
+    }
+
     /// End the `Disable 1` hold of `r` (`functions::refs::disable`): it is disabled now,
     /// with the extender's OnDisable, and left for the engine to take
     /// (`ScriptLooks::disabled_after_fade`).
@@ -10296,6 +10340,10 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// Make `cells` the loaded set; scripted references now in newly loaded cells get
+    /// OnLoad, disabled actors except (#6018) [hypothesis: OnLoad runs when the cell a
+    /// reference is in now is loaded; observed for a disabled non-actor, below; a moved one
+    /// was not seen in the original].
     pub fn set_loaded(&mut self, cells: BTreeSet<FormId>) {
         let new: Vec<FormId> = cells.difference(&self.loaded_cells).copied().collect();
         let left: Vec<FormId> = self.loaded_cells.difference(&cells).copied().collect();
@@ -10341,12 +10389,15 @@ impl<'a> Game<'a> {
         // Actors of the new cells choose their package at the next tick, and dress now.
         self.package_scan_due = 0.0;
         self.outfit_loaded_actors();
-        // Disabled references run OnLoad here too [observed: VMS15's rising plane,
-        // disabled, read `bLoaded` 0 before its cell loaded and 1 on the line after its
-        // Enable; only its OnLoad sets it, so that OnLoad had run at the cell load,
-        // layer5-captures.md §8.3 d]. Their Enable queues OnLoad again
-        // (`Game::note_enabled`). References disabled through an enable parent are
-        // treated the same [hypothesis: the plane was disabled by its own flag].
+        // Disabled references run OnLoad here too, with one exception: a disabled *actor*
+        // does not (#6018) [documented: GECK wiki `OnLoad`, "OnLoad blocks won't run on most
+        // disabled objects, because their 3D data isn't loaded"]. The capture that put every
+        // disabled reference here was VMS15's rising plane — a disabled `ACTI`, not an actor
+        // (layer5-captures.md §8.3 d: it read `bLoaded` 0 before its cell loaded and 1 on the
+        // line after its Enable) — so the activator keeps running OnLoad at the cell load, and
+        // only `ACHR`/`ACRE` references are skipped. An enabled actor's Enable queues OnLoad
+        // again (`Game::note_enabled`); a reference disabled through an enable parent counts as
+        // disabled too (`World::is_enabled` walks the parents).
         let all = self.handled("onload");
         // A replication guest runs no world reference's OnLoad (`Game::world_logic_off`).
         let attached = self.code_mod_events.is_some().then(|| new.clone());
@@ -10371,11 +10422,21 @@ impl<'a> Game<'a> {
             .collect();
         for (refs, others) in chosen {
             for r in refs {
+                // A disabled actor runs no OnLoad here (#6018); Enable queues one
+                // (`Game::note_enabled`). Other references, disabled or not, run it.
+                if self.is_disabled_actor(r) {
+                    continue;
+                }
                 if self.world.peek(r).is_none_or(|s| !s.deleted()) {
                     self.ref_event(r, event::ON_LOAD, None, None);
                 }
             }
             for r in others {
+                // A disabled actor's 3D is not loaded, so its extender OnLoad handlers
+                // wait for Enable too (#6018).
+                if self.is_disabled_actor(r) {
+                    continue;
+                }
                 if self.world.peek(r).is_none_or(|s| !s.deleted()) {
                     self.ext_event(event::ON_LOAD, r, None);
                 }

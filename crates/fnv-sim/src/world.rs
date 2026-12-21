@@ -2743,6 +2743,21 @@ impl<'a> World<'a> {
         })
     }
 
+    /// Direct enable-parent children of `parent` (record XESP or a session
+    /// SetEnableParent edit), in FormID order.
+    pub fn enable_children(&self, parent: FormId) -> Vec<FormId> {
+        let mut out: Vec<FormId> = self.placed.refs.enable_children(parent).to_vec();
+        for (&id, edit) in &self.enable_parent_edits {
+            if edit.is_some_and(|e| e.reference == parent) {
+                out.push(id);
+            }
+        }
+        out.retain(|&id| self.enable_parent(id).is_some_and(|e| e.reference == parent));
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     /// SetEnableParent: `parent` (none: no parent) in place of the record's, not
     /// opposite, for the session; the reference follows it again even after DisableAlt
     /// or EnableAlt [hypothesis].

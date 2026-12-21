@@ -43,10 +43,12 @@ pub fn enable_ref(g: &mut Game, r: FormId, fade: bool) -> Result<Value, String> 
         g.enable_event_active.remove(&r);
     }
     let still_disabled = !g.world.get(r).map_err(|e| e.to_string())?.enabled();
+    let descendants = g.enable_descendants(r);
     g.world.set_enabled(r, true).map_err(|e| e.to_string())?;
     if still_disabled {
         g.emit(EventKind::RefEnabled { reference: r, fade });
         g.note_enabled(r);
+        g.note_newly_enabled(&descendants);
     }
     none()
 }

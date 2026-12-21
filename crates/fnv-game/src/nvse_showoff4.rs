@@ -334,6 +334,7 @@ impl Game<'_> {
     fn enable_change(&mut self, r: FormId, change: impl FnOnce(&mut Game) -> Result<(), String>) -> Result<(), String> {
         let before = self.world.is_enabled(r).map_err(|e| e.to_string())?;
         let own_before = self.world.get(r).map_err(|e| e.to_string())?.enabled();
+        let descendants = self.enable_descendants(r);
         change(self)?;
         let after = self.world.is_enabled(r).map_err(|e| e.to_string())?;
         let own_after = self.world.get(r).map_err(|e| e.to_string())?.enabled();
@@ -342,6 +343,7 @@ impl Game<'_> {
             self.emit(if after { EventKind::RefEnabled { reference: r, fade: false } } else { EventKind::RefDisabled { reference: r, fade: false } });
             if after {
                 self.note_enabled(r);
+                self.note_newly_enabled(&descendants);
             }
             self.dispatch_event(event, vec![XVal::Ref(r.0), XVal::Num(0.0)], None);
         }
