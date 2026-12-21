@@ -487,7 +487,7 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
             .filter(|_| r.kind == Some(ItemKind::Aid))
             .map(|rt| crate::script::with_world(rt, sim, |rt| (rt.game.aid_preview(FormId::PLAYER_REF, r.item), rt.game.aid_preview_names(FormId::PLAYER_REF, r.item))));
         if let Some((lines, named)) = preview {
-            let changes: Vec<super::stats::model::Change> = lines.into_iter().filter(|(_, amount)| amount.abs() >= 0.5).map(|(code, amount)| super::stats::model::Change { value: forms.short_name(code), amount: amount.abs(), detrimental: amount < 0.0 }).collect();
+            let changes: Vec<super::stats::model::Change> = lines.into_iter().filter(|(_, amount)| amount.abs() >= 0.5).map(|(code, amount)| super::stats::model::Change { value: if code == fnv_game::item_text::ALL_LIMBS { fnv_game::item_text::ALL_LIMBS_LABEL.into() } else { forms.short_name(code) }, amount: amount.abs(), detrimental: amount < 0.0 }).collect();
             // Script effects shown by name (Psycho's "Damage +25%", Cateye's "Low-Light
             // Vision") after the values (#3119).
             let text = super::stats::read::with_names(super::stats::model::changes_text(&changes), named.iter().map(|m| forms.text(m.0).name.clone()));

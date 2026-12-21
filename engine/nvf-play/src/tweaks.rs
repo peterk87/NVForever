@@ -3166,7 +3166,7 @@ pub fn healing_barred(rt: &mut crate::script::Runtime, sim: &mut crate::sim::Sim
         return false;
     }
     let gains = crate::script::with_world(rt, sim, |rt| rt.game.aid_preview(fnv_sim::FormId::PLAYER_REF, item));
-    gains.iter().any(|&(av, amount)| amount > 0.0 && (av == fnv_game::actor_values::HEALTH || fnv_game::actor_values::LIMB_CONDITIONS.contains(&av)))
+    gains.iter().any(|&(av, amount)| amount > 0.0 && (av == fnv_game::actor_values::HEALTH || av == fnv_game::item_text::ALL_LIMBS || fnv_game::actor_values::LIMB_CONDITIONS.contains(&av)))
 }
 
 /// Apply recognized modular Stewie Tweaks overrides (`Data\NVSE\Plugins\Tweaks\INIs\*.ini`)

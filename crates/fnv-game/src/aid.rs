@@ -350,7 +350,8 @@ impl Game<'_> {
     /// order the effects name them: only the effects whose conditions pass now (the perk
     /// checks of skill magazines, Stimpaks and Blood Packs, Hardcore), with the potency
     /// [`Game::ingest`] would use; an effect over time counted whole (its amount a second
-    /// times its seconds); effects on the same value added up. Each amount is signed the
+    /// times its seconds); effects on the same value added up; a Limb Condition effect
+    /// (every limb) under [`crate::item_text::ALL_LIMBS`]. Each amount is signed the
     /// way the value moves: a value that grows ([`grows`]: rads, Hardcore's needs) is
     /// positive for a "Damage" effect, which raises it, and negative for a "Restore"
     /// (#6599). The rads an item gives carry the perks' Modify Radiation Consumed, as
@@ -388,9 +389,12 @@ impl Game<'_> {
             };
             // `Game::change_value` takes a growing value's amount the other way round.
             let amount = if grows(c.code) { -amount } else { amount };
-            match out.iter_mut().find(|(code, _)| *code == c.code) {
+            // A Limb Condition effect restores every limb: its own line, not the first
+            // limb's (#9272).
+            let code = if m.as_ref().is_some_and(|m| m.archetype == ARCHETYPE_LIMB_CONDITION) { crate::item_text::ALL_LIMBS } else { c.code };
+            match out.iter_mut().find(|(line, _)| *line == code) {
                 Some(line) => line.1 += amount,
-                None => out.push((c.code, amount)),
+                None => out.push((code, amount)),
             }
         }
         out

@@ -866,6 +866,12 @@ An aid item's EFFECTS card (pipboy.md §5) is what using it would do to the play
   Radiation Consumed as the use does (§10) [design: the card says what the value will
   do; a player read the earlier "Rads -10" on a Nuka-Cola as rads taken away, report
   R-8E5EREHW, #6599; hypothesis: the original's card is not captured for these].
+- A Limb Condition effect (§3: the Doctor's Bag, Hydra), which restores every limb and
+  names no actor value, is one line of its own, "Limbs +N" (`fnv_game::item_text::ALL_LIMBS`,
+  `ALL_LIMBS_LABEL`) [hypothesis: the original's text is not captured, observer check
+  9272-doctors-bag-effect-text; the label is our own words: no game data was at hand to
+  look for a setting or shown text of the masters naming every limb]. Before #9272 the
+  card wrote the first limb's short name, "Head +54" [observed: player report, #9272].
 - Without the scripts' game the record's effects are listed as before (no conditions),
   with the same signs.
 
