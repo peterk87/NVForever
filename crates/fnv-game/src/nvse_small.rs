@@ -897,7 +897,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // - Metadata trait names (`"template"`, `"systemcolor"`, `"category"`, `"name"`,
         //   `"tab"`, `"count"`) return `""` on `ySIGetTrait` and `0` (rejected no-op) on
         //   `ySISetTrait` (`w4e_02_ysi_metadata_traits`).
-        "ysigettrait" | "ysisettrait" => {
+        "ysigettagtrait" | "ysigettrait" | "ysisettrait" => {
             const UNMATCHED_ICON: &str = "interface\\icons\\Misc_Unknown.dds";
             let set = name == "ysisettrait";
             let trait_name = text(args, 0).to_ascii_lowercase();
@@ -971,7 +971,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                     // loaded-JSON Misc_Unknown.dds / absent-JSON "" fallback.
                     "icon" | "filename" => {
                         let fallback = |g: &mut Game<'_>| {
-                            if crate::ysi_filename::has_loaded_book(g) {
+                            // [design] Quick Loot needs an empty result on a miss.
+                            if name != "ysigettagtrait" && crate::ysi_filename::has_loaded_book(g) {
                                 UNMATCHED_ICON.to_string()
                             } else {
                                 String::new()

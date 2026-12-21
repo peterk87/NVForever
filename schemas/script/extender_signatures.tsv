@@ -3145,5 +3145,6 @@ WriteArrayToFile	JIP	-	0x263C	filePath:string/string; append:0/1/int; sourceArra
 WriteStringToFile	JIP	-	0x263D	filePath:string/string; append:0/1/int; sourceString:formattedString/string; formatVars(up to 20):None/unknown?
 WriteToJSON	ShowOff	-	-	toWrite:anyType/other; filepath:string/string; jsonPointer:string/string?; parserMode:int/int?; useCache:bool/int?; saveFile:bool/int?; compactFormatting:bool/int?
 WriteToXML	CacheUI	-	-	filepath:string/string; componentPath:string/string; value:float/float
+ySIGetTagTrait	NVForever	-	-	Trait:String/string; Form:AnyForm/form?
 ySIGetTrait	yUI	-	-	Trait:String/string; Form:AnyForm/form?
 ySISetTrait	yUI	-	-	trait:String/string; newValue:String/string; Form:AnyForm/form?

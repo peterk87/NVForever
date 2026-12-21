@@ -193,6 +193,47 @@ fn certain(filename: &str) -> String {
 }
 
 #[test]
+fn ysi_get_tag_trait_resolves_quick_loot_forms_and_receivers() {
+    let files = Files::new();
+    let f = fixture();
+    let filename = r#"SetFunctionValue (ySIGetTagTrait "filename" OwnYsiItem)"#;
+    let tag = r#"SetFunctionValue (OwnYsiPlaced.ySIGetTagTrait "string")"#;
+    let mut vanilla = game(&f);
+    for call in [filename, tag] {
+        assert_eq!(success(&mut vanilla, call), XVal::Str(String::new()));
+    }
+
+    files.write("ySI.json", &certain("Owned/loot.dds"));
+    let mut g = game(&f);
+    let icon = XVal::Str("Owned/loot.dds".into());
+    assert_eq!(success(&mut g, filename), icon);
+    assert_eq!(
+        success(&mut g, r#"SetFunctionValue (ySIGetTagTrait "FILENAME" OwnYsiItem)"#),
+        icon
+    );
+    assert_eq!(success(&mut g, tag), XVal::Str("OwnedTag".into()));
+    assert_eq!(
+        success(&mut g, "let pair := ar_List OwnYsiItem\nSetFunctionValue (pair[0].ySIGetTagTrait \"filename\")"),
+        icon
+    );
+    assert_eq!(
+        success(&mut g, "let pair := ar_List OwnYsiItem\nSetFunctionValue (ySIGetTagTrait \"string\" (pair[0]))"),
+        XVal::Str("OwnedTag".into())
+    );
+    for call in [
+        r#"SetFunctionValue (ySIGetTagTrait "filename" Player)"#,
+        r#"SetFunctionValue (ySIGetTagTrait "string" Player)"#,
+        r#"SetFunctionValue (ySIGetTagTrait "color" OwnYsiItem)"#,
+        r#"SetFunctionValue (OwnYsiPlaced.ySIGetTagTrait "unknown")"#,
+    ] {
+        assert_eq!(success(&mut g, call), XVal::Str(String::new()), "{call}");
+    }
+
+    success(&mut g, r#"SetFunctionValue (ySISetTrait "icon" "Owned/session.dds" OwnYsiItem)"#);
+    assert_eq!(success(&mut g, filename), XVal::Str("Owned/session.dds".into()));
+}
+
+#[test]
 fn required_filename_calls_reach_real_inventory_and_the_existing_ui_image_trait() {
     let files = Files::new();
     files.write("ySI.json", &certain("Owned/matched.dds"));
