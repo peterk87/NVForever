@@ -423,7 +423,8 @@ impl Trait {
 #[derive(Clone, Debug)]
 pub struct Template {
     pub name: String,
-    pub body: Vec<Node>,
+    /// Rows read the same expanded XML. A UIO edit detaches it before writing.
+    pub body: Arc<Vec<Node>>,
 }
 
 #[derive(Clone, Debug)]
@@ -1236,7 +1237,7 @@ impl Ui {
                     let node = uio_include(&entry.include);
                     let expanded = self.expand_includes(src, &[node], 0);
                     let slot = self.slot(owner).expect("a loaded tile");
-                    if let Some(nodes) = named_nodes(&mut self.tiles[slot].templates[tmpl_idx].body, tile_name) {
+                    if let Some(nodes) = named_nodes(Arc::make_mut(&mut self.tiles[slot].templates[tmpl_idx].body).as_mut_slice(), tile_name) {
                         nodes.extend(expanded);
                         self.bump_shape(owner);
                         self.uio.decisions[i].applied += 1;
@@ -1301,10 +1302,17 @@ impl Ui {
     /// Puts content into a tile: child tiles, templates, traits, and the content of
     /// included files where they are included.
     fn fill(&mut self, src: &dyn Source, tile: TileId, nodes: &[Node], depth: usize, origin: &Origin) {
+        self.fill_named(src, tile, nodes, depth, origin, None);
+    }
+
+    /// A name supplied by the caller replaces only the first direct tile's
+    /// name. Pass it to new_tile so the saved template never needs rewriting.
+    fn fill_named(&mut self, src: &dyn Source, tile: TileId, nodes: &[Node], depth: usize, origin: &Origin, mut first: Option<&str>) {
         for n in nodes {
             let Node::Element(e) = n else { continue };
             if is_tile(e) {
-                let child = self.new_tile(&e.name, e.attr("name").unwrap_or(""), Some(tile), origin.clone());
+                let name = first.take().or_else(|| e.attr("name")).unwrap_or("");
+                let child = self.new_tile(&e.name, name, Some(tile), origin.clone());
                 self.fill(src, child, &e.children, depth, origin);
             } else if e.is("template") {
                 let name = e.attr("name").unwrap_or("").to_string();
@@ -1312,7 +1320,7 @@ impl Ui {
                 let slot = self.slot(tile).expect("a loaded tile");
                 // Re-injecting an identical template is a no-op [design].
                 if !self.tiles[slot].templates.iter().any(|tp| tp.name.eq_ignore_ascii_case(&name) && nodes_same(&tp.body, &body, true)) {
-                    self.tiles[slot].templates.push(Template { name, body });
+                    self.tiles[slot].templates.push(Template { name, body: Arc::new(body) });
                     self.bump_shape(tile);
                 }
             } else if e.is("include") {
@@ -2477,24 +2485,15 @@ impl Ui {
             return None;
         }
         let mut look = Some(parent);
-        let mut body = loop {
+        let body = loop {
             let t = look?;
             if let Some(tp) = self.tile(t).templates.iter().find(|tp| tp.name.eq_ignore_ascii_case(template)) {
-                break tp.body.clone();
+                break Arc::clone(&tp.body);
             }
             look = self.tile(t).parent;
         };
-        if let Some(n) = name {
-            if let Some(Node::Element(first)) = body.iter_mut().find(|node| matches!(node, Node::Element(e) if is_tile(e))) {
-                if let Some((_, val)) = first.attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("name")) {
-                    *val = n.to_string();
-                } else {
-                    first.attrs.push(("name".into(), n.to_string()));
-                }
-            }
-        }
         let before = self.tile(parent).children.len();
-        self.fill(src, parent, &body, 0, &origin);
+        self.fill_named(src, parent, &body, 0, &origin, name);
         let made = *self.tile(parent).children.get(before)?;
         Some(made)
     }
