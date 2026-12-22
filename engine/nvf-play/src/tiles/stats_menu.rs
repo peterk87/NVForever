@@ -1150,7 +1150,8 @@ fn geometry_from_heights(ui: &Ui, p: &Paths, list: TileId, heights: &[f64], sele
         }
         _ => list_window(ui, list, base_row),
     };
-    let scrolls = (heights.len() > visible || y > height + 0.5) && !matches!(p.tab, TabPaths::Status(_));
+    let status = matches!(p.tab, TabPaths::Status(_));
+    let scrolls = (heights.len() > visible || y > height + 0.5) && !status;
     let counts = scrolls
         .then(|| list::counts(heights, height))
         .filter(|c| c.delta.is_some());
@@ -1158,8 +1159,12 @@ fn geometry_from_heights(ui: &Ui, p: &Paths, list: TileId, heights: &[f64], sele
     let most = counts.map_or(0, |c| c.most().round() as usize);
     let top = if counts.is_some() { top.min(most) } else { top.min(heights.len().saturating_sub(visible)) };
     let delta = counts.and_then(|c| c.delta).unwrap_or(0.0);
-    let scroll_px = top as f64 * delta;
-    let shown = if counts.is_none() {
+    let scroll_px = if status { places.get(top).map_or(0.0, |r| r.1) } else { top as f64 * delta };
+    // The EFF list has no scroll bar of its own; the model's first line (`top[0]`, the wheel and
+    // the right stick, #9475) moves its rows up by whole rows, the rest cut as below it.
+    let shown = if status {
+        top..(top + visible).min(heights.len())
+    } else if counts.is_none() {
         0..heights.len().min(visible)
     } else if uniform {
         top..(top + visible).min(heights.len())
@@ -1186,14 +1191,17 @@ fn geometry_from_heights(ui: &Ui, p: &Paths, list: TileId, heights: &[f64], sele
         .get(selected)
         .filter(|&&(h, ry)| {
             highlight
-                && if counts.is_none() || uniform {
+                && if status {
+                    shown.contains(&selected)
+                } else if counts.is_none() || uniform {
                     (top..top + visible).contains(&selected)
                 } else {
                     ry + h > scroll_px + 0.5 && ry < scroll_px + height - 0.5
                 }
         })
         .map_or((-1.0, 0.0), |&(h, ry)| (ry - scroll_px, h));
-    Ok(Geometry { rows: places, list: height, highlight: box_at, desc_bound, visible, top, shown, counts })
+    let rows = if status { places.iter().map(|&(h, y)| (h, y - scroll_px)).collect() } else { places };
+    Ok(Geometry { rows, list: height, highlight: box_at, desc_bound, visible, top, shown, counts })
 }
 
 fn write_geometry(ui: &mut Ui, p: &Paths, list: TileId, rows: &[MadeRow], g: &Geometry, counted: &mut Vec<(TileId, f64)>) {
@@ -1203,6 +1211,10 @@ fn write_geometry(ui: &mut Ui, p: &Paths, list: TileId, rows: &[MadeRow], g: &Ge
             ui.write_changed(row.tile, "height", Value::Num(h));
         }
         ui.write_changed(row.tile, "_y", Value::Num(y));
+        // An EFF line scrolled out of the window, above or below, is not drawn (#9475).
+        if matches!(p.tab, TabPaths::Status(_)) {
+            ui.write_changed(row.tile, "visible", flag(g.shown.contains(&row.index)));
+        }
     }
     // A height the file gives stands.
     if num(ui, list, "height") != g.list {
@@ -3091,6 +3103,35 @@ mod tests {
         run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).expect("VUI+ EFF rows stay on tiles");
         assert!(t.pieces.iter().any(|p| matches!(&p.look, Look::Text { string, .. } if string == "Well Rested")));
         assert!(t.pieces.iter().any(|p| matches!(&p.look, Look::Text { string, .. } if string == "+10% XP")));
+    }
+
+    /// #9475: the EFF list scrolls by the model's first line (the wheel's and the right stick's,
+    /// `StatsView::scroll_effects`): the lines from it are placed from the list's top and those
+    /// out of the window are not drawn.
+    #[test]
+    fn the_eff_list_scrolls_by_whole_lines() {
+        let (mut ui, mut v, mut t) = (tree(), view(), status_tiles());
+        let mut s = status_snap();
+        s.effects = (0..4).map(|i| crate::pipboy::stats::model::EffectLine { name: format!("Effect {i}"), text: "+1 LCK".into() }).collect();
+        v.status = 2;
+        v.set_effects(4);
+        let names = |t: &StatsTiles| -> Vec<String> {
+            let mut v: Vec<String> = t.pieces.iter().filter_map(|p| match &p.look { Look::Text { string, .. } if string.starts_with("Effect ") => Some(string.clone()), _ => None }).collect();
+            v.sort();
+            v
+        };
+        run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).expect("EFF on tiles");
+        let g = t.written.geometry.clone().unwrap();
+        assert_eq!((g.top, g.shown.clone()), (0, 0..g.visible), "from the top first");
+        assert!(g.visible < 4, "the fixture's area holds fewer than four lines: {}", g.visible);
+        assert_eq!(names(&t), (0..g.visible).map(|i| format!("Effect {i}")).collect::<Vec<_>>());
+        v.scroll_effects(10);
+        assert_eq!(v.top[0], 4 - g.visible, "held at the last line");
+        run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).expect("EFF scrolled on tiles");
+        let g = t.written.geometry.clone().unwrap();
+        assert_eq!(g.shown, 4 - g.visible..4);
+        assert_eq!(g.rows[4 - g.visible].1, 0.0, "the first line shown stands at the list's top");
+        assert_eq!(names(&t), (4 - g.visible..4).map(|i| format!("Effect {i}")).collect::<Vec<_>>());
     }
 
     /// Modded 13-row Skills list (e.g. Vanilla UI Plus) sized to fit all 13 rows (`13 * row_h`)

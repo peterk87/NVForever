@@ -529,3 +529,66 @@ fn the_item_card_leaves_out_an_effect_whose_condition_fails() {
     set_luck(&mut sim, &mut script, 5.0);
     assert_eq!(info_of(&row(GLASSES), None, &mut sim, Some(&mut forms), None).effects, shown);
 }
+
+const REDUCE_AGL: u32 = 0x960;
+const REDUCE_CHR: u32 = 0x961;
+const ADDICTION_MARK: u32 = 0x962;
+const WITHDRAWAL: u32 = 0x970;
+const CHARISMA: u16 = 8;
+const VARIABLE10: u16 = 71;
+
+/// #9518: a withdrawal shaped as Jet Withdrawal (Agility -1, Charisma -1 and the
+/// addiction marker AddictionEFFECT, a Value Modifier on Variable10 of magnitude 0) lists
+/// only its real changes, "AGL -1, CHR -1": no "Variable 10 +0".
+#[test]
+fn a_withdrawal_lists_no_hidden_variable_or_zero_change() {
+    let mgefs = [
+        mgef_of(REDUCE_AGL, "AddictRedAG", "", 2 | 4, 0, AGILITY as i32),
+        mgef_of(REDUCE_CHR, "AddictRedCH", "", 2 | 4, 0, CHARISMA as i32),
+        mgef_of(ADDICTION_MARK, "AddictionEFFECT", "Addiction", 0, 0, VARIABLE10 as i32),
+    ]
+    .concat();
+    // Cast as an actor effect lasting a while, as `spells_game`'s (how the game puts an
+    // addiction on the player is not what is tested here).
+    let effects = vec![lasting(REDUCE_AGL, 1, 600, AGILITY as i32, vec![]), lasting(REDUCE_CHR, 1, 600, CHARISMA as i32, vec![]), lasting(ADDICTION_MARK, 0, 600, VARIABLE10 as i32, vec![])];
+    let spels = spel(WITHDRAWAL, "WithdrawalJet", "Jet Withdrawal", 0, effects);
+    let player = record(b"NPC_", 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    // The two values' AVIF records with their short names (ANAM), as FalloutNV.esm's.
+    let avif = |code: u16, edid: &str, full: &str, anam: &str| record(b"AVIF", model::avif_form(code).unwrap(), &[sub(b"EDID", z(edid)), sub(b"FULL", z(full)), sub(b"ANAM", z(anam))]);
+    let avifs = [avif(AGILITY, "Agility", "Agility", "AGL"), avif(CHARISMA, "Charisma", "Charisma", "CHR")].concat();
+    let bytes = [tes4(), top(b"MGEF", &mgefs), top(b"SPEL", &spels), top(b"AVIF", &avifs), top(b"NPC_", &player)].concat();
+    let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes, "Withdrawal.esm".into()).unwrap()]));
+    let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).unwrap()));
+    let schema: &'static Schema = Box::leak(Box::new(Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+    let mut forms = Forms::new(lo, schema);
+    let mut sim = SimState::new(lo, schema, &fnv_world::WorldIndex::default());
+    let mut script = ScriptState::over_plugins(plugins);
+    {
+        let g = &mut script.rt.as_mut().unwrap().game;
+        for code in [AGILITY, CHARISMA] {
+            gf::set_actor_value_current(g, P, code, 5.0).unwrap();
+        }
+        g.apply_magic_item(P, FormId(WITHDRAWAL), Some(P), false);
+        assert!(g.effects.iter().any(|e| e.target == P && e.source == FormId(WITHDRAWAL) && e.effect == FormId(ADDICTION_MARK)), "the marker is on the player: {:?}", g.effects);
+    }
+    let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
+    let lines: Vec<(&str, &str)> = snap.effects.iter().map(|l| (l.name.as_str(), l.text.as_str())).collect();
+    let changes = [
+        Change { value: forms.short_name(AGILITY), amount: 1.0, detrimental: true },
+        Change { value: forms.short_name(CHARISMA), amount: 1.0, detrimental: true },
+    ];
+    let text = model::changes_text(&changes);
+    assert_eq!(lines, vec![("Jet Withdrawal", text.as_str())]);
+    assert_eq!(text, "AGL -1, CHR -1");
+}
+
+#[test]
+fn zero_and_hidden_variable_changes_are_not_shown() {
+    assert!(shown_change(AGILITY, -1.0));
+    assert!(!shown_change(AGILITY, 0.0));
+    for code in 62..=71 {
+        assert!(!shown_change(code, 5.0), "Variable{:02}", code - 61);
+    }
+    assert!(shown_change(61, 5.0), "EMP Resistance is shown");
+    assert!(shown_change(72, 1.0), "Ignore Crippled Limbs is shown");
+}

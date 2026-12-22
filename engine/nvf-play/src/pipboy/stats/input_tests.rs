@@ -359,3 +359,71 @@ fn physical_mouse_and_wheel_keep_their_description_target_and_a_later_pure_touch
         assert_eq!(app.world().resource::<StatsView>().desc,if cause==4||cause==6 {9}else{10});
     }
 }
+
+/// #9475: on a controller the right stick scrolls the EFF list on Status and a long
+/// description on Perks (and S.P.E.C.I.A.L., Skills) while held; up goes back to the top.
+/// With the keyboard and mouse it scrolls nothing.
+#[test]
+fn the_right_stick_scrolls_eff_and_the_description() {
+    use bevy::input::gamepad::{Gamepad, GamepadAxis};
+    use crate::bindings::{Bindings, InputDevice};
+    for (status, tab) in [(2, 0), (0, 3)] {
+        for controller in [true, false] {
+            let mut app = input_app(status, tab);
+            let mut bindings = Bindings::default();
+            bindings.device = if controller { InputDevice::Controller } else { InputDevice::KeyboardMouse };
+            app.insert_resource(bindings);
+            {
+                let mut v = app.world_mut().resource_mut::<StatsView>();
+                v.set_effects(20);
+                v.set_rows_shown(0, 5);
+                v.set_desc_bound(30);
+            }
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(250));
+            let mut pad = Gamepad::default();
+            pad.analog_mut().set(GamepadAxis::RightStickY, -1.0);
+            let pad = app.world_mut().spawn(pad).id();
+            app.update();
+            let at = |app: &App| {
+                let v = app.world().resource::<StatsView>();
+                if status == 2 && tab == 0 { v.top[0] } else { v.desc }
+            };
+            if !controller {
+                assert_eq!(at(&app), 0, "status {status} tab {tab}: no scroll off a controller");
+                continue;
+            }
+            let down = at(&app);
+            assert!(down > 0, "status {status} tab {tab}: down scrolls");
+            app.world_mut().get_mut::<Gamepad>(pad).unwrap().analog_mut().set(GamepadAxis::RightStickY, 1.0);
+            for _ in 0..20 {
+                app.update();
+            }
+            assert_eq!(at(&app), 0, "status {status} tab {tab}: up goes back to the top");
+        }
+    }
+}
+
+#[test]
+fn stick_steps_carry_what_is_short_of_a_step() {
+    let mut carry = 0.0;
+    // A full push down for a tenth of a second: 38.5 units, one whole step of 20 and the rest carried.
+    assert_eq!(stick_steps(&mut carry, -1.0, 0.1, 20.0), 1);
+    assert_eq!(stick_steps(&mut carry, -1.0, 0.1, 20.0), 2);
+    // Up for a second, 19.25 steps back from 0.85 carried down: 18 whole.
+    assert_eq!(stick_steps(&mut carry, 1.0, 1.0, 20.0), -18);
+    assert_eq!(stick_steps(&mut carry, 0.0, 1.0, 20.0), 0);
+    assert_eq!(carry, 0.0, "let go, the carry is dropped");
+}
+
+#[test]
+fn the_eff_list_scrolls_within_its_lines() {
+    let mut v = StatsView::default();
+    v.set_effects(12);
+    v.set_rows_shown(0, 8);
+    v.scroll_effects(10);
+    assert_eq!(v.top[0], 4);
+    v.set_effects(6);
+    assert_eq!(v.top[0], 0, "fewer lines than fit: back at the top");
+    v.scroll_effects(-3);
+    assert_eq!(v.top[0], 0);
+}
