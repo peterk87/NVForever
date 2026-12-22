@@ -440,6 +440,13 @@ Food:      fMagicSurvivalSkillBase + fMagicSurvivalSkillMult × Survival / 100  
   [observed], so RemoveSpell (scripts.md §7.6) does it.
 - The Cure Addiction archetype (31) removes every addiction of the target [hypothesis
   from its name]; no aid item of the masters uses it [observed].
+- `Dispel` of an addiction takes it off as RemoveSpell does: its effects end, it leaves the
+  spell list and the Pip-Boy, and its withdrawal does not come back (#9321) [hypothesis:
+  Tale of Two Wastelands' doctors cure with a script function that only calls
+  `player.Dispel` on each addiction of a form list (observed: SCPT 0x0C01CA02's source,
+  its load order's numbering), so the original must end one; observer check
+  9321-dispel-an-addiction]. Until #9321 Dispel left addictions alone. DispelAllSpells
+  still does, as it does abilities [hypothesis].
 
 ## 6. Effect timers
 

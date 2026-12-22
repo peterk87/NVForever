@@ -614,7 +614,13 @@ menu's (`dialogue_menu.rs`).
   interior, another worldspace) at the door of the player's place that starts the
   shortest way to it through load doors, up to 8, avoiding locked doors unless the target
   "Ignores Locks" (`fnv_game::quest_targets::DoorGraph`, 2026-10-25) [hypothesis: the
-  shortest way; one step of doors before]. No distance figure: the icon file sets
+  shortest way; one step of doors before]. The mark stands on the middle of the door's
+  bounds (the DOOR record's OBND, turned and scaled as the door is placed), at the height
+  of their lowest point, and at the reference's origin when the record has none (#9314)
+  [design; hypothesis: that the original marks the door that is seen. In a player's report
+  the mark for a Tale of Two Wastelands door stood about 860 units from where that door
+  sets the player down, out on the floor; that its model's offset is the cause was not
+  checked against the data]. No distance figure: the icon file sets
   `_Distance` "set by code, distance to this object in game" and no trait reads it, so the
   original's compass shows none [documented: `menus/prefabs/compassicon.xml`, Fallout -
   Misc.bsa].
