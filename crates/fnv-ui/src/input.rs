@@ -168,6 +168,14 @@ pub fn clips_children(tile: &Tile) -> bool {
 /// (`list_box.xml` in the message box) and in mods' tiles the default game draws, so the
 /// reading reaches only a menu that asks for it].
 pub fn mark_clip_windows(ui: &mut Ui, root: TileId) {
+    mark_windows_and_tiles(ui, root, None);
+}
+
+/// As [`mark_clip_windows`], then enable the menu marker on each tile missing it.
+/// Find the tiles during the window walk. Keep the original order of writes and
+/// their serials by applying the second set of marks only after the last window.
+pub fn mark_windows_and_tiles(ui: &mut Ui, root: TileId, marker: Option<&str>) {
+    let mut pending = Vec::new();
     let mut stack = vec![root];
     while let Some(t) = stack.pop() {
         if !ui.is_live(t) {
@@ -175,9 +183,19 @@ pub fn mark_clip_windows(ui: &mut Ui, root: TileId) {
         }
         let tile = ui.tile(t);
         let window = tile.get("clipwindow").is_some_and(Value::truthy) && !tile.get(CLIP_WINDOW_ON).is_some_and(Value::truthy);
+        if let Some(name) = marker {
+            if !tile.get(name).is_some_and(Value::truthy) && !(window && name.eq_ignore_ascii_case(CLIP_WINDOW_ON)) {
+                pending.push(t);
+            }
+        }
         stack.extend(tile.children.iter().copied());
         if window {
             ui.set_trait(t, CLIP_WINDOW_ON, Value::Num(1.0));
+        }
+    }
+    if let Some(name) = marker {
+        for tile in pending {
+            ui.set_trait(tile, name, Value::Num(1.0));
         }
     }
 }
@@ -950,6 +968,42 @@ mod tests {
         ui.update();
         let menu = ui.menu("ClipMenu").unwrap();
         (ui, menu)
+    }
+
+    #[test]
+    fn combined_marks_keep_the_serials_of_two_ordered_walks() {
+        let (mut both, root) = clip_window("&true;");
+        let (mut old, old_root) = clip_window("&true;");
+        let alpha = "_NVFOwnAlpha";
+        for step in 0..4 {
+            for ui in [&mut both, &mut old] {
+                let window = id(ui, "ClipMenu/Window");
+                let child = id(ui, "ClipMenu/Window/Long");
+                if step == 2 {
+                    ui.set_trait(window, CLIP_WINDOW_ON, Value::Num(0.0));
+                    ui.set_trait(child, alpha, Value::Num(0.0));
+                    ui.set_trait(child, "clipwindow", Value::Num(1.0));
+                }
+            }
+            mark_windows_and_tiles(&mut both, root, Some(alpha));
+            mark_clip_windows(&mut old, old_root);
+            let mut stack = vec![old_root];
+            while let Some(t) = stack.pop() {
+                stack.extend(old.tile(t).children.iter().copied());
+                if !old.tile(t).get(alpha).is_some_and(Value::truthy) {
+                    old.set_trait(t, alpha, Value::Num(1.0));
+                }
+            }
+            for path in ["ClipMenu", "ClipMenu/Window", "ClipMenu/Window/Long"] {
+                for key in [CLIP_WINDOW_ON, alpha] {
+                    let a = id(&both, path);
+                    let b = id(&old, path);
+                    assert_eq!(both.trait_write_serial(a, key), old.trait_write_serial(b, key));
+                    assert_eq!(both.tile(a).get(key), old.tile(b).get(key));
+                }
+            }
+            assert_eq!(both.trait_write_counts(), old.trait_write_counts());
+        }
     }
 
     #[test]

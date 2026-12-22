@@ -59,6 +59,40 @@ impl Host for HostState {
     }
 }
 
+#[test]
+fn named_calls_preserve_argument_order_and_stop_on_error_across_the_inline_boundary() {
+    use fnv_script::ir::{FuncId, XExpr};
+    let t = table();
+    let call = |name: &str, args| XExpr::Call { call: XCall { on: None, func: FuncId::Name(name.into()), args } };
+    let args = [
+        XExpr::Axis { c: 'Z' },
+        call("FirstProbe", vec![]),
+        XExpr::Str { s: "tail".into() },
+        call("LastProbe", vec![]),
+    ];
+    let expected = [XVal::Str("Z".into()), XVal::Ref(0x1234), XVal::Str("tail".into()), XVal::Ref(0x1234)];
+    for n in 0..=4 {
+        let mut h = HostState::default();
+        Vm::new(&t, &mut h, RunOpts::default()).xeval(&call("Probe", args[..n].to_vec())).unwrap();
+        let names = match n {
+            0 | 1 => vec!["probe"],
+            2 | 3 => vec!["firstprobe", "probe"],
+            _ => vec!["firstprobe", "lastprobe", "probe"],
+        };
+        assert_eq!(h.call_names, names);
+        assert_eq!(h.calls.last().unwrap().1, expected[..n]);
+    }
+
+    for n in [3, 4] {
+        let mut h = HostState::default();
+        let mut a = vec![call("Before", vec![]), XExpr::Ref { r: RefIndex(1) }, call("After", vec![])];
+        a.resize(n, XExpr::Axis { c: 'X' });
+        let r = Vm::new(&t, &mut h, RunOpts { strict: true, ..RunOpts::default() }).xeval(&call("Probe", a));
+        assert!(matches!(r, Err(VmError::Host(_))));
+        assert_eq!(h.call_names, ["before"]);
+    }
+}
+
 fn table() -> FunctionTable {
     FunctionTable::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json")).unwrap()
 }

@@ -2039,6 +2039,41 @@ impl GlyphRun {
     }
 }
 
+// Unlike an unclipped run, a clipped one may emit any number of vertices.
+// Only reuse its recorded end when both the text and all clip inputs still
+// match at the same starting offsets. Keep the two run lists independent.
+#[derive(Default)]
+struct ClippedRun {
+    text: GlyphRun,
+    rects: Vec<[u32; 10]>,
+    end: (usize, usize),
+}
+
+impl ClippedRun {
+    fn keep(
+        &mut self,
+        at: (usize, usize),
+        transform: Affine2,
+        extent: Vec2,
+        glyphs: &[ExtractedGlyph],
+        rects: &[bevy_ui::CalculatedClipRect],
+    ) -> bool {
+        let same_text = self.text.keep(at, transform, extent, glyphs);
+        let shapes = rects.iter().map(|region| {
+            let [a, b, c, d, x, y] = region.world_to_clip_local.to_cols_array();
+            let [l, t] = region.rect.min.to_array();
+            let [r, bottom] = region.rect.max.to_array();
+            [a, b, c, d, x, y, l, t, r, bottom].map(f32::to_bits)
+        });
+        if self.rects.iter().copied().eq(shapes.clone()) {
+            return same_text;
+        }
+        self.rects.clear();
+        self.rects.extend(shapes);
+        false
+    }
+}
+
 // The UI owns these two buffers exclusively. Keep old bytes intact until the
 // cursor reaches them. A reallocation always uploads the entire live prefix.
 struct UiStream<'a, T: Pod> {
@@ -2148,6 +2183,7 @@ fn write_polygon<T: Copy>(
 #[derive(Resource)]
 pub struct UiMeta {
     runs: Vec<GlyphRun>,
+    clipped_runs: Vec<ClippedRun>,
     vertices: RawBufferVec<UiVertex>,
     indices: RawBufferVec<u32>,
     view_bind_group: Option<BindGroup>,
@@ -2157,6 +2193,7 @@ impl Default for UiMeta {
     fn default() -> Self {
         Self {
             runs: Vec::new(),
+            clipped_runs: Vec::new(),
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
             indices: RawBufferVec::new(BufferUsages::INDEX),
             view_bind_group: None,
@@ -2325,11 +2362,13 @@ pub fn prepare_uinodes(
             vertices,
             indices,
             runs,
+            clipped_runs,
             ..
         } = &mut *ui_meta;
         let mut verts = UiStream::new(vertices);
         let mut elems = UiStream::new(indices);
         let mut run = 0;
+        let mut clipped_run = 0;
 
         for ui_phase in phases.values_mut() {
             let mut batch_item_index = 0;
@@ -2505,7 +2544,9 @@ pub fn prepare_uinodes(
                                 point: point.into(),
                             };
                         let clipped;
-                        let vertices = if let Some(clip) = &extracted_uinode.clip {
+                        let vertices = if let Some(clip) = &extracted_uinode.clip
+                            && !inside_clip(clip, positions)
+                        {
                             clipped = clip_polygon(Some(clip), &corners, |a, b, t| {
                                 (a.0.lerp(b.0, t), a.1.lerp(b.1, t))
                             });
@@ -2526,7 +2567,30 @@ pub fn prepare_uinodes(
                         let atlas_extent = image.size_2d().as_vec2();
 
                         let mut glyphs = glyphs.as_slice();
-                        if extracted_uinode.clip.is_none() {
+                        let mut rebuilt = None;
+                        if let Some(clip) = &extracted_uinode.clip {
+                            if let Some(rects) = clip.rects() {
+                                if clipped_run == clipped_runs.len() {
+                                    clipped_runs.push(ClippedRun::default());
+                                }
+                                let cache = &mut clipped_runs[clipped_run];
+                                clipped_run += 1;
+                                if cache.keep(
+                                    (verts.cursor, elems.cursor),
+                                    extracted_uinode.transform,
+                                    atlas_extent,
+                                    glyphs,
+                                    rects,
+                                ) {
+                                    (verts.cursor, elems.cursor) = cache.end;
+                                    glyphs = &[];
+                                } else {
+                                    rebuilt = Some(cache);
+                                }
+                            } else {
+                                glyphs = &[];
+                            }
+                        } else {
                             if run == runs.len() {
                                 runs.push(GlyphRun::default());
                             }
@@ -2588,6 +2652,9 @@ pub fn prepare_uinodes(
                             let vertices = clip_polygon(Some(clip), &corners, Vec2::lerp);
                             write_polygon(&mut verts, &mut elems, &vertices, make_vertex);
                         }
+                        if let Some(cache) = rebuilt {
+                            cache.end = (verts.cursor, elems.cursor);
+                        }
                     }
                 }
                 existing_batch.unwrap().1.range.end = elems.cursor as u32;
@@ -2596,6 +2663,7 @@ pub fn prepare_uinodes(
         }
 
         runs.truncate(run);
+        clipped_runs.truncate(clipped_run);
         verts.finish(&render_device, &render_queue);
         elems.finish(&render_device, &render_queue);
         *previous_len = batches.len();
@@ -2652,6 +2720,32 @@ mod stream_tests {
         let rotated = Affine2::from_angle(0.42);
         assert!(!check(&g, p, rotated, 256.0));
         assert!(check(&g, p, rotated, 256.0));
+    }
+
+    #[test]
+    fn a_clipped_run_requires_the_same_ordered_rects_and_offsets() {
+        use bevy_ui::CalculatedClipRect;
+
+        let mut run = ClippedRun::default();
+        let mut region = CalculatedClipRect {
+            rect: Rect::from_corners(Vec2::ZERO, Vec2::ONE),
+            world_to_clip_local: Affine2::IDENTITY,
+        };
+        let mut check = |at, regions: &[CalculatedClipRect]| {
+            run.keep(at, Affine2::IDENTITY, Vec2::ONE, &[], regions)
+        };
+        assert!(!check((0, 0), &[region]));
+        assert!(check((0, 0), &[region]));
+        region.rect.min.x = -0.0;
+        assert!(!check((0, 0), &[region]));
+        let first = region;
+        region.world_to_clip_local = Affine2::from_angle(0.5);
+        assert!(!check((0, 0), &[region]));
+        assert!(!check((0, 0), &[region, first]));
+        assert!(!check((0, 0), &[first, region]));
+        assert!(check((0, 0), &[first, region]));
+        assert!(!check((4, 6), &[first, region]));
+        assert!(!check((4, 6), &[]));
     }
 
     #[test]

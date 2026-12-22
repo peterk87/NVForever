@@ -172,9 +172,13 @@ const WARMING_FILE: &str = "warming";
 
 /// This build, as the cache folder's stamp says it: NVForever's build (the version, a
 /// nightly's id with it: docs/design/nightly-channel.md §3), and its commit when the build
-/// carries one (`NVF_GIT_COMMIT`, as the player reports).
+/// carries one. The executable also embeds the Git ref resolved by build.rs.
 fn this_build() -> String {
-    match nvf_build::commit() {
+    build_stamp(nvf_build::commit(), crate::BUILT_FROM.get().copied().flatten())
+}
+
+fn build_stamp(explicit: Option<&str>, embedded: Option<&str>) -> String {
+    match explicit.or(embedded) {
         Some(commit) => format!("{} {commit}", nvf_build::describe()),
         None => nvf_build::describe().to_string(),
     }
@@ -514,8 +518,13 @@ fn read_composed(file: PathBuf) -> (Arc<ComposedStore>, PathBuf) {
 
 fn read_driver(path: PathBuf) -> DriverFile {
     let began = Instant::now();
-    let data = std::fs::read(&path).ok().and_then(|bytes| match driver_body(&bytes) {
-        Ok(body) => Some(body.to_vec()),
+    let data = std::fs::read(&path).ok().and_then(|mut bytes| match driver_body(&bytes) {
+        Ok(body) => {
+            // Keep the verified bytes in their original allocation. Only the trailer goes.
+            let len = body.len();
+            bytes.truncate(len);
+            Some(bytes)
+        }
         Err(why) => {
             info!("pipeline cache: {} bytes at {}, {why}: starting a new one", bytes.len(), path.display());
             None
@@ -617,7 +626,7 @@ fn driver_body(file: &[u8]) -> Result<&[u8], &'static str> {
     Ok(body)
 }
 
-/// The body of a file written with its trailer ([`driver_file`]: the driver cache and the
+/// The body of a file written with its trailer ([`write_trailed`]: the driver cache and the
 /// composed shaders), when the trailer matches it, or why not.
 fn trailed_body(file: &[u8]) -> Result<&[u8], &'static str> {
     let Some(at) = file.len().checked_sub(TRAILER_LEN) else { return Err("too short for its trailer") };
@@ -632,7 +641,13 @@ fn trailed_body(file: &[u8]) -> Result<&[u8], &'static str> {
     Ok(body)
 }
 
-/// A driver cache file (or the composed shaders'): the body, then its trailer.
+/// Write the verified-file layout without a second allocation the size of the cache.
+fn write_trailed(file: &Path, body: &[u8], hash: u64) -> std::io::Result<()> {
+    write_parts_replacing(file, &[body, TRAILER_MAGIC, &hash.to_le_bytes()])
+}
+
+/// The original contiguous representation, also used to make damaged test files.
+#[cfg(test)]
 fn driver_file(body: &[u8], hash: u64) -> Vec<u8> {
     let mut out = Vec::with_capacity(body.len() + TRAILER_LEN);
     out.extend_from_slice(body);
@@ -735,12 +750,12 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
         if let Some((store, file)) = composed {
             let began = Instant::now();
             let body = store.to_bytes();
-            let bytes = driver_file(&body, bevy::shader::nvf_composed::source_hash(&body));
-            match write_replacing(&file, &bytes) {
+            let hash = bevy::shader::nvf_composed::source_hash(&body);
+            match write_trailed(&file, &body, hash) {
                 Ok(()) => info!(
                     "composed shaders: saved {} ({} bytes; {} used again and {} composed this run) in {:.0} ms to {}",
                     store.len(),
-                    bytes.len(),
+                    body.len() + TRAILER_LEN,
                     store.hits.load(Relaxed),
                     store.misses.load(Relaxed),
                     began.elapsed().as_secs_f64() * 1000.0,
@@ -794,7 +809,7 @@ fn save_driver_capped(data: &[u8], file: &Path, saved: &AtomicU64, asked: u32, m
         return;
     }
     let began = Instant::now();
-    match write_replacing(file, &driver_file(data, hash)) {
+    match write_trailed(file, data, hash) {
         Ok(()) => {
             saved.store(hash, Relaxed);
             info!("pipeline cache: saved {} bytes ({asked} pipelines asked) in {:.0} ms to {}", data.len(), began.elapsed().as_secs_f64() * 1000.0, file.display());
@@ -831,16 +846,30 @@ fn save_list(
     }
 }
 
-/// Write `data` to a temporary file beside `file`, then rename it over `file`. The temporary
+fn write_replacing(file: &Path, data: &[u8]) -> std::io::Result<()> {
+    write_parts_replacing(file, &[data])
+}
+
+/// Write all parts to a temporary file beside `file`, then rename it over `file`. The temporary
 /// name carries this process's id and a count, so two instances (or two saves) on one home
 /// never write the same temporary file.
-fn write_replacing(file: &Path, data: &[u8]) -> std::io::Result<()> {
+fn write_parts_replacing(file: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
+    use std::io::Write;
+
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir)?;
     }
     let tmp = file.with_extension(format!("bin.{}-{}.tmp", std::process::id(), COUNT.fetch_add(1, Relaxed)));
-    let written = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, file));
+    // Drop the handle before renaming, including on Windows.
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut out| {
+            for part in parts {
+                out.write_all(part)?;
+            }
+            Ok(())
+        })
+        .and_then(|()| std::fs::rename(&tmp, file));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1071,6 +1100,19 @@ mod tests {
     }
 
     #[test]
+    fn local_commit_changes_invalidate_even_same_version_recipes() {
+        let dir = scratch("local-stamp");
+        let old = build_stamp(None, Some("1234567"));
+        let new = build_stamp(None, Some("abcdef0"));
+        assert_eq!(build_stamp(Some("1234567"), Some("abcdef0")), old);
+        assert_eq!(build_stamp(None, None), nvf_build::describe());
+        left_by(&dir, &old);
+        assert_eq!(prepare_dir(&dir, &new), (Found::OtherBuild(Some(old)), 3, 0));
+        assert_eq!(std::fs::read_to_string(dir.join(STAMP_FILE)).unwrap(), new);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn another_builds_or_a_crashed_warm_ups_cache_is_emptied_before_it_is_read() {
         let dir = std::env::temp_dir().join(format!("nvf-pipeline-cache-stamp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1248,6 +1290,25 @@ mod tests {
         save_driver(&data, &file, &run_two, 11);
         assert!(!written(&file));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn separate_cache_writes_keep_the_old_bytes_and_drop_failed_temps() {
+        let dir = scratch("parts");
+        let file = dir.join("cache.bin");
+        for body in [b"first cache".as_slice(), b"", b"new"] {
+            let hash = bevy::shader::nvf_composed::source_hash(body);
+            write_trailed(&file, body, hash).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), driver_file(body, hash));
+            assert_eq!(read_driver(file.clone()).data.as_deref(), Some(body));
+        }
+        write_trailed(&file, b"bad", bevy::shader::nvf_composed::source_hash(b"old")).unwrap();
+        assert!(read_driver(file).data.is_none());
+        let blocked = dir.join("folder");
+        std::fs::create_dir_all(&blocked).unwrap();
+        assert!(write_trailed(&blocked, b"no", 0).is_err());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

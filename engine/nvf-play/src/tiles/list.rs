@@ -127,8 +127,9 @@ pub fn unclip_row_children(ui: &mut Ui, list: TileId, rows: impl IntoIterator<It
         if !ui.is_live(row) || !ui.tile(row).get("clips").is_some_and(Value::truthy) {
             continue;
         }
-        let children = ui.tile(row).children.clone();
-        for child in children {
+        // A trait write cannot add, remove or reorder the row's children.
+        for i in 0..ui.tile(row).children.len() {
+            let child = ui.tile(row).children[i];
             if ui.is_live(child) {
                 ui.write_changed(child, fnv_ui::input::OUTSIDE_CLIP, Value::Num(1.0));
             }

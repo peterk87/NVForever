@@ -708,18 +708,7 @@ pub fn mark_tiles(ui: &mut Ui, paths: &Paths) {
 /// [`mark_tiles`] by the menu's name and its lists' paths: for an adapter without [`Paths`].
 pub(super) fn mark_menu(ui: &mut Ui, menu_name: &str, lists: &[&str]) {
     let Some(menu) = ui.menu(menu_name) else { return };
-    fnv_ui::input::mark_clip_windows(ui, menu);
-    let mut stack = vec![menu];
-    while let Some(t) = stack.pop() {
-        if !ui.is_live(t) {
-            continue;
-        }
-        let tile = ui.tile(t);
-        stack.extend(tile.children.iter().copied());
-        if !tile.get(OWN_ALPHA).is_some_and(Value::truthy) {
-            ui.set_trait(t, OWN_ALPHA, Value::Num(1.0));
-        }
-    }
+    fnv_ui::input::mark_windows_and_tiles(ui, menu, Some(OWN_ALPHA));
     for list_path in lists {
         set(ui, &format!("{list_path}/{}", list::HIGHLIGHT), HOTRECT_FILL, Value::Num(1.0));
         if let Some(list_id) = ui.find_tile(list_path) {

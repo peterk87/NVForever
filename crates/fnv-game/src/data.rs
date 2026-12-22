@@ -1031,6 +1031,26 @@ pub use crate::package::PackageDef;
 /// is in the game's order yet.
 type FormsByType = HashMap<i32, (bool, Vec<FormId>)>;
 
+/// Bucket each winning form once. Only a requested list needs sorting.
+#[derive(Default)]
+struct TypeLists(Vec<Vec<FormId>>);
+
+impl TypeLists {
+    fn add(&mut self, id: FormId, sig: &[u8; 4]) {
+        if let Some(code) = loaded_type_code(sig) {
+            let i = code as usize;
+            if i >= self.0.len() {
+                self.0.resize_with(i + 1, Vec::new);
+            }
+            self.0[i].push(id);
+        }
+    }
+
+    fn finish(self) -> FormsByType {
+        self.0.into_iter().enumerate().filter(|(_, list)| !list.is_empty()).map(|(i, list)| (i as i32, (false, list))).collect()
+    }
+}
+
 /// Interior-mutable runtime overlay on [`GameData`] for Code Mods 0.2 `content.define`.
 #[derive(Default)]
 struct GameDataRuntimeOverlay {
@@ -2102,7 +2122,14 @@ impl GameData {
     /// Build from a load order. `functions` is the parsed `functions.json` (for the
     /// condition parameter types); `table` the function table built from it.
     pub fn build(lo: &LoadOrder, schema: &Schema, table: FunctionTable, functions: &Json, refs: &RefTable) -> GameData {
-        Self::build_with(lo, schema, table, functions, refs, false)
+        Self::build_with(lo, schema, table, functions, refs, false, None)
+    }
+
+    /// For the background loader. Group signatures as the winning records go
+    /// into the game, before scripts can ask for the first loaded type list.
+    /// Callers editing the signature table after loading should use [Self::build].
+    pub fn build_for_play(lo: &LoadOrder, schema: &Schema, table: FunctionTable, functions: &Json, refs: &RefTable) -> GameData {
+        Self::build_with(lo, schema, table, functions, refs, false, Some(TypeLists::default()))
     }
 
     /// Enable `hNVSE.ini` `[Main] bMergeRegionLists=1` merging and compute
@@ -2147,10 +2174,18 @@ impl GameData {
     /// label are checked against those found by owner. Not for the game: it is slower.
     #[doc(hidden)]
     pub fn build_the_long_way(lo: &LoadOrder, schema: &Schema, table: FunctionTable, functions: &Json, refs: &RefTable) -> GameData {
-        Self::build_with(lo, schema, table, functions, refs, true)
+        Self::build_with(lo, schema, table, functions, refs, true, None)
     }
 
-    fn build_with(lo: &LoadOrder, schema: &Schema, table: FunctionTable, functions: &Json, refs: &RefTable, long_way: bool) -> GameData {
+    fn build_with(
+        lo: &LoadOrder,
+        schema: &Schema,
+        table: FunctionTable,
+        functions: &Json,
+        refs: &RefTable,
+        long_way: bool,
+        mut types: Option<TypeLists>,
+    ) -> GameData {
         let build_start = std::time::Instant::now();
         let mut clock = StepClock::new();
         let param_types = ParamTypes::from_catalogue(functions);
@@ -2426,6 +2461,9 @@ impl GameData {
             });
             for (id, sig, r) in reads {
                 d.sigs.insert(id, sig);
+                if let Some(lists) = types.as_mut() {
+                    lists.add(id, &sig);
+                }
                 let Some(r) = r else { continue };
                 if let Some(e) = r.edid {
                     d.edids.entry(e.to_ascii_lowercase()).or_insert(id);
@@ -2703,6 +2741,9 @@ impl GameData {
             clock.lap("waited for the source compile");
             recompiled
         });
+        if let Some(lists) = types {
+            d.forms_by_type_cache = std::sync::RwLock::new(Some((d.sigs.len(), lists.finish())));
+        }
         d.table = table;
         d.source_units.extend(crate::source_compile::apply(&mut units, recompiled, &mut d.issues));
         d.units = units;
@@ -2926,7 +2967,8 @@ impl GameData {
     /// Fists 1F4, then FalloutNV.esm's WEAP records as the file has them, the last
     /// plugin's last; hypothesis: the low forms' order].
     ///
-    /// The first call sorts the forms into their types in one pass over `sigs`; each type
+    /// The play loader groups forms by type while reading them. Otherwise
+    /// the first call groups all signatures in one pass. Each type
     /// is put in order the first time it is asked for, and later calls only copy the list
     /// out. Before, each new type walked all of `sigs` (every record of the load order)
     /// again: GetLoadedTypeArray cost 4.5 to 7.3 ms a call on average, up to 48 ms, as
@@ -2966,20 +3008,11 @@ impl GameData {
             return sorted(&mut forms);
         };
         if cache.as_ref().is_none_or(|(n, _)| *n != size) {
-            // Form type codes fit in a small dense range. Build the buckets by
-            // number and only create one hash entry per nonempty type.
-            let mut lists: Vec<Vec<FormId>> = Vec::new();
-            for (&f, s) in &self.sigs {
-                if let Some(c) = loaded_type_code(s) {
-                    let i = c as usize;
-                    if i >= lists.len() {
-                        lists.resize_with(i + 1, Vec::new);
-                    }
-                    lists[i].push(f);
-                }
+            let mut lists = TypeLists::default();
+            for (&id, sig) in &self.sigs {
+                lists.add(id, sig);
             }
-            let index = lists.into_iter().enumerate().filter(|(_, list)| !list.is_empty()).map(|(i, list)| (i as i32, (false, list))).collect();
-            *cache = Some((size, index));
+            *cache = Some((size, lists.finish()));
         }
         match cache.as_mut().and_then(|(_, index)| index.get_mut(&code)) {
             None => Vec::new(),
