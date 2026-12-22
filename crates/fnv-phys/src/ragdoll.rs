@@ -9,8 +9,10 @@
 //!   hit volume.
 //! - **Joints.** The stored constraints with their limits ([`joint`]): a ragdoll
 //!   constraint is a ball joint limited about its twist axis, with two more joints for its
-//!   cone and its plane cones ([`cone_joints`]); a hinge is a revolute joint [design]. An
-//!   actor's joints hold their stored friction ([`joint_friction`]), an object's are damped.
+//!   cone and its plane cones ([`cone_joints`]); a hinge is a revolute joint; a prismatic
+//!   constraint is a prismatic joint along its sliding axis (or a fixed joint when its
+//!   range is zero-width or inverted) [design]. An actor's joints hold their stored
+//!   friction ([`joint_friction`]), an object's are damped.
 //! - **Contacts** [design]: with the world (terrain, references, other ragdolls); not
 //!   between two small ragdolls ([`SMALL_RAGDOLL_SPAN`]: a heap of small corpses would
 //!   cost the solver for nothing the eye sees; hypothesis that the original allows it); not
@@ -346,14 +348,16 @@ pub fn widest_joint_gap(data: &Ragdoll, scale: f32, cut: &[usize], nodes: &[Opti
         .max_by(|x, y| x.1.total_cmp(&y.1))
 }
 
-/// Whether a stored constraint's pivots (and a spring's length) are finite once scaled
-/// by `s`: a NaN pivot in a joint would poison every body of the ragdoll.
+/// Whether a stored constraint's pivots (and a spring's length or prismatic limits) are
+/// finite once scaled by `s`: a NaN pivot or limit in a joint would poison every body of
+/// the ragdoll.
 pub fn joint_is_finite(j: &RagdollJoint, s: f32) -> bool {
-    let spring = match j.kind {
+    let extra = match j.kind {
         JointKind::Spring { length } => (length * s).is_finite(),
+        JointKind::Prismatic { min_distance, max_distance, .. } => (min_distance * s).is_finite() && (max_distance * s).is_finite(),
         _ => true,
     };
-    spring && (vec3(j.pivot_a) * s).is_finite() && (vec3(j.pivot_b) * s).is_finite()
+    extra && (vec3(j.pivot_a) * s).is_finite() && (vec3(j.pivot_b) * s).is_finite()
 }
 
 /// The rapier joint for a stored constraint: body 1 is the constraint's `b` (the body
@@ -393,6 +397,35 @@ pub fn joint(j: &RagdollJoint, s: f32, friction: bool) -> GenericJoint {
             }
             _ => ball(),
         },
+        JointKind::Prismatic { sliding_a, rotation_a, sliding_b, rotation_b, min_distance, max_distance } => {
+            match (frame(sliding_a, rotation_a), frame(sliding_b, rotation_b)) {
+                (Some(fa), Some(fb)) => {
+                    let (lo, hi) = (min_distance * s, max_distance * s);
+                    if !(lo.is_finite() && hi.is_finite()) {
+                        GenericJointBuilder::new(JointAxesMask::LOCKED_FIXED_AXES)
+                            .local_frame1(Pose::from_parts(pb, fb))
+                            .local_frame2(Pose::from_parts(pa, fa))
+                            .build()
+                    } else if hi - lo < 1e-4 {
+                        // Zero-width or inverted limits: lock rigidly at the midpoint along body b's sliding axis.
+                        let mid = 0.5 * (lo + hi);
+                        let pb = pb + (fb * Vector::X) * mid;
+                        GenericJointBuilder::new(JointAxesMask::LOCKED_FIXED_AXES)
+                            .local_frame1(Pose::from_parts(pb, fb))
+                            .local_frame2(Pose::from_parts(pa, fa))
+                            .build()
+                    } else {
+                        let mut g = GenericJointBuilder::new(JointAxesMask::LOCKED_PRISMATIC_AXES)
+                            .local_frame1(Pose::from_parts(pb, fb))
+                            .local_frame2(Pose::from_parts(pa, fa))
+                            .build();
+                        g.set_limits(JointAxis::LinX, [lo, hi]);
+                        g
+                    }
+                }
+                _ => ball(),
+            }
+        }
         JointKind::Spring { length } => RopeJointBuilder::new((length * s).max(1e-4)).local_anchor1(pb).local_anchor2(pa).build().into(),
         JointKind::Ball | JointKind::Other { .. } => ball(),
     };
@@ -414,6 +447,14 @@ pub fn joint(j: &RagdollJoint, s: f32, friction: bool) -> GenericJoint {
                 out.set_motor_velocity(axis, 0.0, JOINT_DAMPING);
             }
         }
+    }
+    if matches!(j.kind, JointKind::Prismatic { .. }) && !out.locked_axes.contains(JointAxesMask::LIN_X) {
+        // Damped, not held by the constraint's stored friction: its unit is not known, and
+        // read as a force the way the angular friction is read as a torque it holds a light
+        // slider still (`prismatic_slides_along_axis_within_limits_without_rotating` at
+        // twice the scale) [design: jojokengly's review of #8906; the decoded value stays in
+        // `RagdollJoint::max_friction` for a later reading].
+        out.set_motor_velocity(JointAxis::LinX, 0.0, JOINT_DAMPING);
     }
     out
 }

@@ -1442,3 +1442,219 @@ fn a_dropped_person_comes_to_rest_by_itself() {
     eprintln!("calm by 3 s: {} of 16, by 4 s: {}; {times:?}", by(3.0), by(4.0));
     assert!(by(3.0) >= 10, "calm by 3 s: {} of 16 ({times:?})", by(3.0));
 }
+
+fn rot_angle(a: &Iso, b: &Iso) -> f32 {
+    let trace: f32 = a.rotation.iter().zip(&b.rotation).map(|(x, y)| x * y).sum();
+    ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos()
+}
+
+/// Displacement of body a's pivot from body b's pivot, split into the signed component along
+/// body b's world sliding axis and the perpendicular lateral drift (game units).
+fn prismatic_offset(a: &Iso, b: &Iso, j: &RagdollJoint, scale: f32, sliding_b: [f32; 3]) -> (f32, f32) {
+    let pa = a.apply(j.pivot_a.map(|v| v * scale));
+    let pb = b.apply(j.pivot_b.map(|v| v * scale));
+    let axis = b.rotate(sliding_b);
+    let d = [pa[0] - pb[0], pa[1] - pb[1], pa[2] - pb[2]];
+    let along = d[0] * axis[0] + d[1] * axis[1] + d[2] * axis[2];
+    let lat = [d[0] - along * axis[0], d[1] - along * axis[1], d[2] - along * axis[2]];
+    let lateral = (lat[0] * lat[0] + lat[1] * lat[1] + lat[2] * lat[2]).sqrt();
+    (along, lateral)
+}
+
+#[test]
+fn prismatic_zero_limits_locks_rotation_and_translation() {
+    use rapier3d::prelude::JointAxesMask;
+
+    // 90 degrees about +Z: local +X -> world +Y, local -Y -> world +X, local +Z -> world +Z.
+    let rot_z_90 = [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+    let cases = [
+        (
+            "aligned",
+            ID,
+            Shape::Capsule { a: [0.0, 4.0, 0.0], b: [0.0, 26.0, 0.0], radius: 3.0 },
+            JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: 0.0, max_distance: 0.0 },
+        ),
+        (
+            "rotated_90",
+            rot_z_90,
+            Shape::Capsule { a: [4.0, 0.0, 0.0], b: [26.0, 0.0, 0.0], radius: 3.0 },
+            JointKind::Prismatic { sliding_a: Z, rotation_a: [0.0, -1.0, 0.0], sliding_b: Z, rotation_b: X, min_distance: 0.0, max_distance: 0.0 },
+        ),
+    ];
+
+    for (label, rot_a, shape_a, kind) in cases {
+        let j = joint(0, 1, [0.0; 3], [0.0, 25.0, 15.0], kind);
+        let built = fnv_phys::ragdoll::joint(&j, 1.0 / 70.0, true);
+        assert_eq!(built.locked_axes, JointAxesMask::LOCKED_FIXED_AXES, "{label}: zero limits must lock all 6 axes");
+
+        let mut w = ground();
+        let mut head = body("upper", shape_a, 2.0, [0.0, 25.0, 39.0]);
+        head.object.node_transform.rotation = rot_a;
+        let base = body("base", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]);
+        let rag = Arc::new(Ragdoll { bodies: vec![head, base], joints: vec![j], problems: vec![] });
+        let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+        let rel0 = rest[1].inverse().compose(&rest[0]);
+        let r = w.add_ragdoll(&start(11, &rag, &rest));
+        assert_eq!((r.bodies, r.joints, r.errors.len()), (2, 1, 0), "{label}");
+        for _ in 0..120 {
+            w.step();
+        }
+        let n = nodes(&w, 11);
+        let gap = rag.joints[0].pivot_gap(&n[0], &n[1]);
+        let rel = n[1].inverse().compose(&n[0]);
+        let turn = rot_angle(&rel, &rel0);
+        assert!(gap < 0.5, "{label}: pivot gap drifted to {gap}");
+        assert!(turn < 0.05, "{label}: relative orientation rotated by {turn} rad");
+    }
+}
+
+#[test]
+fn prismatic_slides_along_axis_within_limits_without_rotating() {
+    use rapier3d::prelude::JointAxesMask;
+
+    let run = |sliding: [f32; 3], min_distance: f32, max_distance: f32, scale: f32| {
+        let kind = JointKind::Prismatic { sliding_a: sliding, rotation_a: X, sliding_b: sliding, rotation_b: X, min_distance, max_distance };
+        let j = joint(0, 1, [0.0; 3], [0.0, 25.0, 15.0], kind);
+        let built = fnv_phys::ragdoll::joint(&j, scale / 70.0, true);
+        assert_eq!(built.locked_axes, JointAxesMask::LOCKED_PRISMATIC_AXES);
+
+        let mut w = ground();
+        // Off-centre capsule puts torque on the joint so any unlocked rotation shows up immediately.
+        let slider = body("slider", Shape::Capsule { a: [0.0, 4.0, 0.0], b: [0.0, 20.0, 0.0], radius: 3.0 }, 2.0, [0.0, 25.0, 39.0]);
+        let base = body("base", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]);
+        let rag = Arc::new(Ragdoll { bodies: vec![slider, base], joints: vec![j], problems: vec![] });
+        let base_pos = [0.0, 0.0, 20.0 * scale + 4.0];
+        let pivot_world = [base_pos[0], base_pos[1] + 25.0 * scale, base_pos[2] + 15.0 * scale];
+        let start_nodes = [at(pivot_world), at(base_pos)];
+        let rel0 = start_nodes[1].inverse().compose(&start_nodes[0]);
+        let r = w.add_ragdoll(&RagdollStart { scale, ..start(12, &rag, &start_nodes) });
+        assert_eq!((r.bodies, r.joints, r.errors.len()), (2, 1, 0));
+        for _ in 0..120 {
+            w.step();
+        }
+        let n = nodes(&w, 12);
+        let (along, lateral) = prismatic_offset(&n[0], &n[1], &rag.joints[0], scale, sliding);
+        let turn = rot_angle(&n[1].inverse().compose(&n[0]), &rel0);
+        (along, lateral, turn)
+    };
+
+    // Gravity along -Z slides in the negative direction along +Z to min_distance.
+    let (along_neg, lat_neg, turn_neg) = run(Z, -14.0, 0.0, 1.0);
+    assert!((along_neg - (-14.0)).abs() < 0.8, "negative travel: {along_neg}");
+    assert!(lat_neg < 0.5 && turn_neg < 0.05, "lateral {lat_neg}, turn {turn_neg}");
+
+    // Flipping the sliding axis to -Z makes gravity slide in the positive direction to max_distance.
+    let (along_pos, lat_pos, turn_pos) = run([0.0, 0.0, -1.0], 0.0, 14.0, 1.0);
+    assert!((along_pos - 14.0).abs() < 0.8, "positive travel: {along_pos}");
+    assert!(lat_pos < 0.5 && turn_pos < 0.05, "lateral {lat_pos}, turn {turn_pos}");
+
+    // Actor scale 2.0 doubles the travel distance along the sliding axis.
+    let (along_2x, lat_2x, turn_2x) = run(Z, -14.0, 0.0, 2.0);
+    assert!((along_2x - (-28.0)).abs() < 1.2, "scaled travel: {along_2x}");
+    assert!(lat_2x < 1.0 && turn_2x < 0.05, "scaled lateral {lat_2x}, turn {turn_2x}");
+}
+
+#[test]
+fn prismatic_edge_cases_equal_nonzero_inverted_degenerate_nonfinite() {
+    use rapier3d::prelude::JointAxesMask;
+
+    let step_locked = |min_distance: f32, max_distance: f32, expected_mid: f32| {
+        let kind = JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance, max_distance };
+        let j = joint(0, 1, [0.0; 3], [0.0, 25.0, 15.0], kind);
+        assert_eq!(fnv_phys::ragdoll::joint(&j, 1.0 / 70.0, true).locked_axes, JointAxesMask::LOCKED_FIXED_AXES);
+
+        let mut w = ground();
+        let slider = body("slider", Shape::Capsule { a: [0.0, 4.0, 0.0], b: [0.0, 20.0, 0.0], radius: 3.0 }, 2.0, [0.0, 25.0, 39.0 + expected_mid]);
+        let base = body("base", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]);
+        let rag = Arc::new(Ragdoll { bodies: vec![slider, base], joints: vec![j], problems: vec![] });
+        let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+        let rel0 = rest[1].inverse().compose(&rest[0]);
+        let r = w.add_ragdoll(&start(13, &rag, &rest));
+        assert_eq!((r.bodies, r.joints, r.errors.len()), (2, 1, 0));
+        for _ in 0..120 {
+            w.step();
+        }
+        let n = nodes(&w, 13);
+        assert!(n.iter().all(|p| p.translation.iter().all(|v| v.is_finite())));
+        let (along, lateral) = prismatic_offset(&n[0], &n[1], &rag.joints[0], 1.0, Z);
+        let turn = rot_angle(&n[1].inverse().compose(&n[0]), &rel0);
+        assert!((along - expected_mid).abs() < 0.6, "locked offset {along} vs expected {expected_mid}");
+        assert!(lateral < 0.5 && turn < 0.05, "lateral {lateral}, turn {turn}");
+    };
+
+    // Equal non-zero limits lock rigidly at that offset.
+    step_locked(10.5, 10.5, 10.5);
+    // Inverted limits lock stably at the midpoint without blowing up.
+    step_locked(12.0, 4.0, 8.0);
+
+    // Degenerate axes fall back to a ball joint.
+    let zero_sliding = joint(
+        0,
+        1,
+        [0.0; 3],
+        [0.0; 3],
+        JointKind::Prismatic { sliding_a: [0.0; 3], rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: 0.0, max_distance: 5.0 },
+    );
+    let collinear_rot = joint(
+        0,
+        1,
+        [0.0; 3],
+        [0.0; 3],
+        JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: [0.0, 0.0, -3.0], min_distance: 0.0, max_distance: 5.0 },
+    );
+    assert_eq!(fnv_phys::ragdoll::joint(&zero_sliding, 1.0 / 70.0, true).locked_axes, JointAxesMask::LOCKED_SPHERICAL_AXES);
+    assert_eq!(fnv_phys::ragdoll::joint(&collinear_rot, 1.0 / 70.0, true).locked_axes, JointAxesMask::LOCKED_SPHERICAL_AXES);
+
+    // Non-finite limits are rejected by joint_is_finite and skipped with ConvertError::BadDimension.
+    let nan_min = joint(
+        0,
+        1,
+        [0.0; 3],
+        [0.0, 25.0, 15.0],
+        JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: f32::NAN, max_distance: 5.0 },
+    );
+    let inf_max = joint(
+        0,
+        1,
+        [0.0; 3],
+        [0.0, 25.0, 15.0],
+        JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: 0.0, max_distance: f32::INFINITY },
+    );
+    assert!(!fnv_phys::ragdoll::joint_is_finite(&nan_min, 1.0 / 70.0));
+    assert!(!fnv_phys::ragdoll::joint_is_finite(&inf_max, 1.0 / 70.0));
+    assert_eq!(fnv_phys::ragdoll::joint(&nan_min, 1.0 / 70.0, true).locked_axes, JointAxesMask::LOCKED_FIXED_AXES);
+
+    let mut w = ground();
+    let rag = Arc::new(Ragdoll {
+        bodies: vec![
+            body("a", Shape::Sphere { radius: 4.0 }, 2.0, [0.0, 25.0, 39.0]),
+            body("b", Shape::Box { half_extents: [20.0, 20.0, 20.0] }, 2000.0, [0.0, 0.0, 24.0]),
+        ],
+        joints: vec![nan_min, inf_max],
+        problems: vec![],
+    });
+    let rest: Vec<Iso> = rag.bodies.iter().map(|b| b.rest()).collect();
+    let r = w.add_ragdoll(&start(14, &rag, &rest));
+    assert_eq!((r.bodies, r.joints), (2, 0));
+    assert_eq!(r.errors, vec![ConvertError::BadDimension, ConvertError::BadDimension]);
+    for _ in 0..60 {
+        w.step();
+    }
+    assert!(nodes(&w, 14).iter().all(|n| n.translation.iter().all(|v| v.is_finite())));
+}
+
+/// A prismatic joint's sliding axis is damped, never held by the stored friction, on an
+/// actor's ragdoll and a placed object's alike (ragdoll.md, Prismatic).
+#[test]
+fn prismatic_sliding_axis_is_damped_not_held() {
+    use rapier3d::prelude::JointAxis;
+    let kind = JointKind::Prismatic { sliding_a: Z, rotation_a: X, sliding_b: Z, rotation_b: X, min_distance: -1.0, max_distance: 1.0 };
+    let lin_x = JointAxis::LinX as usize;
+    let j = joint(0, 1, [0.0; 3], [0.0; 3], kind);
+    assert_eq!(j.max_friction, 100.0);
+    for friction in [true, false] {
+        let built = fnv_phys::ragdoll::joint(&j, 2.0 / 70.0, friction);
+        assert_eq!(built.motors[lin_x].damping, fnv_phys::ragdoll::JOINT_DAMPING, "friction {friction}");
+        assert_eq!(built.motors[lin_x].max_force, f32::MAX, "friction {friction}");
+    }
+}
