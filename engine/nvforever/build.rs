@@ -36,6 +36,7 @@ fn main() {
     // Official release builds may send player reports to the project's server (reports/mod.rs).
     // (Read in nvf-build, `nvf_build::OFFICIAL`, which Cargo rebuilds when it changes.)
     println!("cargo:rerun-if-env-changed=NVF_OFFICIAL_BUILD");
+    optimus_exports();
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/nvforever.ico");
@@ -52,6 +53,23 @@ fn main() {
         // (docs/design/streaming-hitches.md section 3.6). Nothing else changes.
         res.set_manifest(MANIFEST);
         res.compile().expect("embedding the program icon (needs the Windows SDK's rc.exe)");
+    }
+}
+
+/// The GPU-switching drivers' requests (#9135): `src/bin/nvforever.rs` declares
+/// `NvOptimusEnablement` and `AmdPowerXpressRequestHighPerformance` as 1, and the drivers look
+/// for them among the executable's exports, which a Rust executable has none of on its own:
+/// MSVC's linker exports them on `/EXPORT`, as the launcher's build.rs does (#7986). Only the
+/// `nvforever` bin; other Windows targets (GNU) are not built for players.
+const GPU_SWITCH_EXPORTS: [&str; 2] = ["NvOptimusEnablement", "AmdPowerXpressRequestHighPerformance"];
+
+fn optimus_exports() {
+    let msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    if windows && msvc {
+        for name in GPU_SWITCH_EXPORTS {
+            println!("cargo:rustc-link-arg-bin=nvforever=/EXPORT:{name}");
+        }
     }
 }
 

@@ -829,7 +829,11 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - In full: Shown only with two or more graphics cards to choose between (#6636). Auto leaves
   the pick to the renderer, as before the row. A chosen card is kept by its vendor and device
   ID and name (`gpu=10de:2786:NVIDIA GeForce RTX 4070`); when it is gone at a start, the game
-  logs it and starts on Auto, keeping the choice. `WGPU_ADAPTER_NAME`, when set, wins.
+  logs it and starts on Auto, keeping the choice; on Windows the line asks for High
+  performance for nvforever.exe in Windows' graphics setting or the NVIDIA Control Panel
+  (#9135). `nvforever.exe` asks a laptop's switchable-graphics driver for the discrete GPU
+  itself (`NvOptimusEnablement`, `AmdPowerXpressRequestHighPerformance`, #9135), so on such a
+  laptop the dedicated card is listed. `WGPU_ADAPTER_NAME`, when set, wins.
 - Registered in `engine/nvforever/src/gpu_choice.rs`
 
 ### `resolution`: Resolution

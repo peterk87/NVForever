@@ -13,7 +13,8 @@ home's `logs/` folder. See [Windows launch console](../spec-notes/windows-launch
 
 On a Windows laptop with an NVIDIA GPU beside the integrated one (Optimus), the launcher
 asks to run on the NVIDIA GPU, as the game does (#7986): `nvforever-launcher.exe` exports
-`NvOptimusEnablement = 1` (`src/main.rs`, exported by `build.rs`) [documented: NVIDIA
+`NvOptimusEnablement = 1` (`src/main.rs`, exported by `build.rs`; `nvforever.exe` the same
+and AMD's `AmdPowerXpressRequestHighPerformance` since #9135, `engine/nvforever/build.rs`) [documented: NVIDIA
 GameWorks, "NVIDIA Optimus", driver release 302 and later]. Its window is OpenGL, and an
 integrated GPU's OpenGL driver can draw nothing: on a Radeon 780M with AMD Software 26.11.2
 the window stayed white, and so did a bare WGL window [observed: 2026-12-13]. With a second
