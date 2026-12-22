@@ -2315,6 +2315,8 @@ pub struct Filter {
     pub no_terrain: bool,
     /// Ignore dynamic bodies.
     pub no_dynamic: bool,
+    /// Ignore everything but dynamic bodies (loose objects on a trap's plate).
+    pub only_dynamic: bool,
     /// Ignore every actor: characters' capsules, hit volumes and body parts, ragdolls.
     pub no_actors: bool,
     /// Ignore reference colliders on these Havok layers (`crate::layers`).
@@ -2339,6 +2341,9 @@ impl Filter {
             return false;
         }
         if self.no_dynamic && c.parent().is_some_and(|b| bodies[b].is_dynamic()) {
+            return false;
+        }
+        if self.only_dynamic && !c.parent().is_some_and(|b| bodies[b].is_dynamic()) {
             return false;
         }
         if self.no_actors && matches!(owner, Owner::Character { .. } | Owner::Actor { .. }) {

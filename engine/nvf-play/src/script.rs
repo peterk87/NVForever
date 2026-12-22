@@ -3732,7 +3732,8 @@ pub(crate) fn run_scripts(
         rt.game.player.live_capsule = player_capsule.map(|c| [c.radius, c.height]);
         if !rt.game.paused() {
             let _span = bevy::log::info_span!("run_scripts::triggers").entered();
-            crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some());
+            let objects = crate::script_trigger::objects_on_traps(&rt.triggers, &rt.game, &mut phys);
+            crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some(), &objects);
             if let Some(contacts) = crate::phys::itr_contacts::collect(&rt.game, &mut phys, &rt.triggers.inside) {
                 with_ray_caster(&mut phys, &play.0, location.world, || rt.game.update_itr_contacts(contacts));
             } else {

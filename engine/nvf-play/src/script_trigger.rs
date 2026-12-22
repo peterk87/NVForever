@@ -30,8 +30,13 @@
 //!   cells that are present and alive, at their physics body's feet (else the
 //!   simulation's position, else their placed one). The runtime matches the
 //!   block parameter against the subject, which is the actor; the action reference is
-//!   the actor too. Non-actors (thrown items, projectiles) do not fire them here
-//!   [hypothesis for the default; the ActorZone / Projectile flags are not read, T5].
+//!   the actor too. Non-actors (thrown items, projectiles) do not fire the placed
+//!   volumes [hypothesis for the default; the ActorZone / Projectile flags are not read,
+//!   T5]. A trap's volumes from its model (a pressure plate, a tripwire, a bear trap; not
+//!   a gas cloud) are fired by loose objects too: a dynamic body overlapping the volume
+//!   enters it, the object the subject and action reference ([`objects_on_traps`])
+//!   [hypothesis, #9035: TTW's Jury Street grocery chains its traps through drums falling
+//!   on its second plate].
 //! - **How**: the actor's collision capsule against the volume ([`Capsule`],
 //!   [`crate::script_events::TriggerShape::touches`]) [documented: a collision check of
 //!   the object against the volume, T2; hypothesis: the capsule sizes, the player's
@@ -638,7 +643,50 @@ pub fn crossed_projectile_zones(vols: &[(FormId, TriggerShape)], from: [f32; 3],
 /// is the player's capsule; `None` when the player has no position yet: the volumes are
 /// looked up but nobody enters or leaves. `assets`: the archives a model not read yet
 /// is read from (none: such a model has no volumes).
-pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Option<&nvf_assets::GameData>, player: Option<Capsule>, joining: bool) {
+/// Loose objects (dynamic bodies of references) in a trap's trigger volumes from its model
+/// (pressure plates, tripwires, bear traps; not the gas clouds, nor the placed primitives,
+/// the level designers' story triggers): (trigger, object) pairs, from the volumes built
+/// by the last [`update`] [hypothesis, #9035: a trap's plate is pressed by what falls on
+/// it. TTW's Jury Street grocery sets its second plate (0x0A0CC323,
+/// `TrapGenericPressurePlateSCRIPT`, whose OnTriggerEnter turns away only creatures with
+/// base flag 5, a Light Step perk and the owner) beside drums its swing trap knocks over;
+/// drums carried there and dropped did not set it off].
+pub fn objects_on_traps(t: &Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
+    if t.guest {
+        return Vec::new();
+    }
+    let traps: Vec<(FormId, TriggerShape)> = t
+        .shapes
+        .iter()
+        .filter(|(r, _)| t.from_model.contains(r) && !t.gas.contains_key(r) && game.present(**r))
+        .flat_map(|(r, (_, _, v))| v.iter().map(move |s| (*r, *s)))
+        .collect();
+    if traps.is_empty() {
+        return Vec::new();
+    }
+    let filter = fnv_phys::world::Filter { no_actors: true, only_dynamic: true, ..Default::default() };
+    let q = phys.world.queries();
+    let mut out = Vec::new();
+    for (trap, s) in traps {
+        let k = s.scale_or_one();
+        let shape = match s.kind {
+            TriggerKind::Box { half_extents: h } => fnv_collide::Shape::Box { half_extents: h.map(|v| v * k) },
+            TriggerKind::Sphere { radius } => fnv_collide::Shape::Sphere { radius: radius * k },
+        };
+        let at = fnv_collide::Iso { translation: s.pos, rotation: s.rot };
+        for o in q.overlap(&shape, &at, &filter).unwrap_or_default() {
+            if let fnv_phys::world::Owner::Ref { form_id, .. } = o {
+                let r = FormId(form_id);
+                if r != trap && !out.contains(&(trap, r)) {
+                    out.push((trap, r));
+                }
+            }
+        }
+    }
+    out
+}
+
+pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Option<&nvf_assets::GameData>, player: Option<Capsule>, joining: bool, objects: &[(FormId, FormId)]) {
     rt.game.player.live_capsule = player.map(|c| [c.radius, c.height]);
     let guest = rt.triggers.held_for_guest(rt.game.coop_guest, joining);
     let use_cache = fnv_game::game::nvf_script_cache();
@@ -994,6 +1042,10 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
                     now.insert((*t, a));
                 }
             }
+        }
+        // Loose objects on the traps' plates ([`objects_on_traps`]).
+        if !guest {
+            now.extend(objects.iter().copied().filter(|(t, o)| rt.triggers.from_model.contains(t) && rt.game.present(*o)));
         }
     }
     // The pairs kept while their trigger's cell was out of reach count as inside before
@@ -1461,7 +1513,7 @@ mod tests {
             assert!(cell_scripted.contains(&OTHER_LAYER_REF));
             assert!(cell_scripted.contains(&PLAIN_REFR));
 
-            with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false));
+            with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false, &[]));
             assert_eq!(rt.triggers.projectile_zone_decodes, 3, "only the 3 non-actor REFRs decode XPRM once; ACHR/ACRE are skipped");
             assert!(!rt.triggers.projectile_zones.contains_key(&NPC_REF), "ACHR is skipped");
             assert!(!rt.triggers.projectile_zones.contains_key(&CREA_REF), "ACRE is skipped");
@@ -1476,7 +1528,7 @@ mod tests {
                     s.pos = [base_x + dx, 200.0 + dx, 64.0];
                     s.rot = [0.0, 0.0, step as f32 * 0.25];
                 }
-                with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false));
+                with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false, &[]));
             }
             assert_eq!(rt.triggers.projectile_zone_decodes, 3, "pose changes on actors and non-layer-23 REFRs must not re-decode XPRM");
         }
@@ -1519,7 +1571,7 @@ mod tests {
         fn moving_layer23_projectile_zone_updates_pose_without_redecoding() {
             let (mut state, mut sim, play, phys) = build_harness();
             let rt = state.rt.as_mut().unwrap();
-            with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false));
+            with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false, &[]));
             assert_eq!(rt.triggers.projectile_zone_decodes, 3);
 
             let vols = with_world(rt, &mut sim, |rt| projectile_zones(rt));
@@ -1528,7 +1580,7 @@ mod tests {
 
             // Move the layer-23 zone to X = 600 and run update again.
             sim.world.get(ZONE_REF).unwrap().pos = [600.0, 200.0, 64.0];
-            with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false));
+            with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false, &[]));
             assert_eq!(rt.triggers.projectile_zone_decodes, 3, "moving a cached layer-23 zone updates pose in place without re-decoding XPRM");
 
             let vols = with_world(rt, &mut sim, |rt| projectile_zones(rt));
@@ -1542,7 +1594,7 @@ mod tests {
         fn unloading_cell_prunes_projectile_zones_cache() {
             let (mut state, mut sim, play, phys) = build_harness();
             let rt = state.rt.as_mut().unwrap();
-            with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false));
+            with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, None, false, &[]));
             assert_eq!(rt.triggers.projectile_zones.len(), 3, "Zone + 2 NotZone entries cached for loaded CELL_A");
 
             // Unload CELL_A by moving the player into CELL_B; pruning removes all CELL_A entries.
@@ -1557,14 +1609,14 @@ mod tests {
             with_world(rt, &mut sim, |rt| {
                 rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(CELL_A);
                 rt.game.player_entered(Some(CELL_A));
-                update(rt, &play, &phys, None, None, false);
+                update(rt, &play, &phys, None, None, false, &[]);
             });
             assert_eq!(rt.triggers.projectile_zones.len(), 3, "re-entering CELL_A re-populates cache");
 
             with_world(rt, &mut sim, |rt| {
                 rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = Some(CELL_B);
                 rt.game.player_entered(Some(CELL_B));
-                update(rt, &play, &phys, None, None, false);
+                update(rt, &play, &phys, None, None, false, &[]);
             });
             assert!(rt.triggers.projectile_zones.is_empty(), "update() prunes unloaded cell entries");
         }
@@ -1578,7 +1630,7 @@ mod tests {
         /// One update with the player still: the frame's (entered, left) counts.
         fn frame(rt: &mut Runtime, sim: &mut SimState, play: &PlayWorld, phys: &PhysState) -> (u64, u64) {
             let (e, l) = (rt.triggers.entered, rt.triggers.left);
-            with_world(rt, sim, |rt| update(rt, play, phys, None, Some(still_player()), false));
+            with_world(rt, sim, |rt| update(rt, play, phys, None, Some(still_player()), false, &[]));
             (rt.triggers.entered - e, rt.triggers.left - l)
         }
 
