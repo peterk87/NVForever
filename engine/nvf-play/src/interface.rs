@@ -1849,6 +1849,35 @@ pub struct Located {
 /// A picture with its size in texels (the atlas piece's, or the whole texture's).
 pub type SizedPicture = (Handle<Image>, Option<Rect>, Vec2);
 
+/// Priority for small item pictures the first time a menu paints them. The
+/// render budget still accounts for their bytes. Bound both bytes and calls,
+/// including when a mod generates many uniquely named, tiny images.
+#[derive(Default)]
+pub(crate) struct IconUploads {
+    left: usize,
+    count: u8,
+}
+
+impl IconUploads {
+    pub(crate) fn for_paint(to_image: bool) -> Self {
+        if to_image { Self { left: 768 << 10, count: 12 } } else { Self::default() }
+    }
+
+    fn take(&mut self, path: &str, bytes: usize) -> bool {
+        // own_texture has already folded ASCII case.
+        if self.count == 0 || bytes == 0 || bytes > 256 << 10 || bytes > self.left {
+            return false;
+        }
+        let mut parts = path.split(['\\', '/']);
+        if !["textures", "interface", "icons", "pipboyimages"].iter().all(|&p| parts.next() == Some(p)) {
+            return false;
+        }
+        self.count -= 1;
+        self.left -= bytes;
+        true
+    }
+}
+
 /// The interface's pictures as its files name them, read when first asked for.
 #[derive(Default)]
 pub struct Pictures {
@@ -1920,7 +1949,22 @@ impl Pictures {
     /// A picture read from its own file only, with its size in texels: no atlas looked in
     /// (a whole menu's image without `texatlas`, `crate::tiles::draw::Source::Own`).
     pub fn own_sized(&mut self, path: &str, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Option<SizedPicture> {
-        self.texture(own_texture(path), data?, images, bc).map(|(image, size)| (image, None, size))
+        self.own_sized_for_paint(path, data, images, bc, &mut IconUploads::default())
+    }
+
+    pub(crate) fn own_sized_for_paint(&mut self, path: &str, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, uploads: &mut IconUploads) -> Option<SizedPicture> {
+        let data = data?;
+        self.textures.entry(own_texture(path)).or_insert_with_key(|p| {
+            let (image, size) = texture(p, data, images, bc)?;
+            // Only a cache miss can create a newly extracted image. A marker on an
+            // existing handle would wait for a future modification or removal.
+            if uploads.count > 0
+                && images.get(&image).and_then(|i| i.data.as_ref()).is_some_and(|b| uploads.take(p, b.len()))
+            {
+                bevy::render::render_asset::nvf_prepare_at_once(image.id());
+            }
+            Some((image, size))
+        }).clone().map(|(image, size)| (image, None, size))
     }
 
     /// A texture by the full game path a model names it by (`textures\…`), read once and
@@ -2162,6 +2206,26 @@ pub(crate) mod tests {
         assert!(!world.run_system_once(move |mut r: Rewrite| r.line(shown, 1, &g, &l, 0.0)).unwrap());
         let (g, l) = (sharp(None), line(&f, "8"));
         assert!(!world.run_system_once(move |mut r: Rewrite| r.line(shown, 0, &g, &l, 0.0)).unwrap());
+    }
+
+    #[test]
+    fn urgent_item_images_are_limited_in_count_and_bytes() {
+        let path = own_texture(r"\Interface/Icons\PipboyImages/weapons/item.dds");
+        assert!(!IconUploads::for_paint(false).take(&path, 64 << 10));
+        let mut uploads = IconUploads::for_paint(true);
+        assert!(!uploads.take(&own_texture(r"interface\icons\pipboyimages2\x.dds"), 1024));
+        assert!(!uploads.take(&own_texture(r"interface\map\x.dds"), 1024));
+        assert!(!uploads.take(&path, 0));
+        assert!(!uploads.take(&path, (256 << 10) + 1));
+        for _ in 0..3 {
+            assert!(uploads.take(&path, 256 << 10));
+        }
+        assert!(!uploads.take(&path, 1));
+        let mut uploads = IconUploads::for_paint(true);
+        for _ in 0..12 {
+            assert!(uploads.take(&path, 16));
+        }
+        assert!(!uploads.take(&path, 16));
     }
 
     #[test]
