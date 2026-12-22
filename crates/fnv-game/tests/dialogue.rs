@@ -4839,6 +4839,33 @@ fn fo3_speech_challenge_formula_matches_documented_terms() {
     approx(g.speech_challenge_chance(actor(), 1), 0.945);
 }
 
+/// #9148: the AntAgonizer report's player (karma 3852.5 given by rewards, Speech 110,
+/// Charisma 6) against an actor of Responsibility 0. Karma stops at 1000, so the Karma
+/// Value is -100 and not -385.25, and the Disposition Value is (base - 20) / 100: an actor
+/// of Disposition Base 35 gives a chance again, one of 20 or less still gives 0%. The
+/// AntAgonizer's own base is not known here (no TTW data).
+#[test]
+fn a_high_karma_no_longer_sinks_every_speech_challenge() {
+    use fnv_game::actor_values::{CHARISMA, KARMA, SPEECH};
+    for (base, difficulty, want) in
+        [(35, 1, 0.27), (35, 2, 0.18), (35, 3, 0.135), (35, 4, 0.09), (35, 5, 0.06), (50, 3, 0.27), (20, 1, 0.0), (0, 1, 0.0)]
+    {
+        let mut f = fixture();
+        let npc = f.data.actors.get_mut(&FormId(NPC1)).unwrap();
+        npc.disposition_base = base;
+        npc.responsibility = Some(0);
+        let mut g = game(&f);
+        g.change_karma(3852.5, "a test");
+        fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, SPEECH, 110.0).unwrap();
+        g.extra.entry(FormId::PLAYER_REF).or_default().actor_values.insert(CHARISMA, 6.0);
+        let chance = g.speech_challenge_chance(actor(), difficulty);
+        assert!((chance - want).abs() < 1e-6, "base {base}, difficulty {difficulty}: got {chance}, expected {want}");
+        // The karma of the report itself: 0% whatever the base.
+        fnv_game::functions::set_actor_value_current(&mut g, FormId::PLAYER_REF, KARMA, 3852.5).unwrap();
+        assert_eq!(g.speech_challenge_chance(actor(), difficulty), 0.0);
+    }
+}
+
 /// #7059: the speech challenge's disposition starts from the Disposition Base of the
 /// actor supplying the traits (template flag "Traits"), not of the one supplying the base
 /// data.
