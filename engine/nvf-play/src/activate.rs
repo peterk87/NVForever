@@ -755,12 +755,7 @@ impl TargetPicker<'_,'_,'_>{
     let ray_origin = Vec3::from_array(eye);
     let ray_dir = Vec3::from_array(dir);
     let body_ray_distance = |actor: u32| {
-        let posed = parts.and_then(|p| p.by_ref.get(&actor)).filter(|p| !p.segments.is_empty())?;
-        posed
-            .segments
-            .iter()
-            .map(|s| pick::ray_segment_distance(ray_origin, ray_dir, rough_limit, Vec3::from_array(s.a), Vec3::from_array(s.b)))
-            .reduce(f32::min)
+        crate::hitvol::ray_miss(&parts?.by_ref.get(&actor)?.segments, ray_origin, ray_dir, rough_limit)
     };
     let picked = pick::choose_inside_with_body(hit, raw_hit, kept, REACH, yields, body_ray_distance, |id| describe_once(id).is_some());
     // How far the sleeper's body is from the eye: its posed bones (`crate::hitvol::ActorParts`,
