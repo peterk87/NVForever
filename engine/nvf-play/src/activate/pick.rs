@@ -1027,9 +1027,12 @@ mod tests {
         let p = choose_inside_with_body(None, None, [(FRED, 125.0, 165.0, true)], REACH, |_, _| false, |_| None, ANY).unwrap();
         assert_eq!(p, Pick { form_id: FRED, distance: 125.0, source: Source::Bounds });
 
-        // Rejected nearer-body actor does not block the other body.
-        let p = choose_inside_with_body(None, None, boxes, REACH, |_, _| false, body_miss(to_fred), |id| id != FRED).unwrap();
+        // Rejected nearer-body actor does not block the other body, when the ray passes near
+        // that one too; aimed at Fred alone, the ant off to the side is no target (#9604).
+        let near_both = |id: u32| Some(if id == FRED { 1.0 } else { 6.0 });
+        let p = choose_inside_with_body(None, None, boxes, REACH, |_, _| false, near_both, |id| id != FRED).unwrap();
         assert_eq!(p, Pick { form_id: ANT, distance: 83.0, source: Source::Bounds });
+        assert_eq!(choose_inside_with_body(None, None, boxes, REACH, |_, _| false, body_miss(to_fred), |id| id != FRED), None);
     }
 
     /// #9604: a lone rough box is a target only near the body posed in it.
