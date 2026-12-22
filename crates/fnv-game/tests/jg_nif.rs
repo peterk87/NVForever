@@ -330,7 +330,8 @@ fn nif_translation_world_flag_composes_reference_and_parent_instead_of_returning
     g.scene.set_tree(P,vec![root,node("OwnedHand",Some(0),[1.0,2.0,3.0],NodeInfo::default())]);
     let sum = |world|format!("let aR := PlayerREF.GetNifBlockTranslation \"OwnedHand\" {world}\nSetFunctionValue aR[0] * 10000 + aR[1] * 100 + aR[2]");
     assert_eq!(n(&mut g,&sum(0)),10203.0);
-    assert!((n(&mut g,&sum(1))-(76.0*10000.0-188.0*100.0+336.0)).abs()<0.5,"getWorld1 must compose the owning reference and parent scale");
+    // (12, 24, 36) in the reference, drawn at Z 90 (clockwise from above): (24, -12, 36) (#9109).
+    assert!((n(&mut g,&sum(1))-(124.0*10000.0-212.0*100.0+336.0)).abs()<0.5,"getWorld1 must compose the owning reference and parent scale");
     assert_eq!(n(&mut g,"let aR := PlayerREF.GetNifBlockTranslation \"OwnedHand\"\nSetFunctionValue aR[0]*10000+aR[1]*100+aR[2]"),10203.0);
     assert_eq!(n(&mut g,"ar_Size (PlayerREF.GetNifBlockTranslation \"MissingOwnedNode\" 1)"),-1.0);
     let axis=fnv_game::nvse::call(&mut g,&Default::default(),"getnifblocktranslation",Some(P),&[XVal::Str("OwnedHand".into()),XVal::Str("Z".into()),XVal::Num(1.0)]).unwrap().unwrap();

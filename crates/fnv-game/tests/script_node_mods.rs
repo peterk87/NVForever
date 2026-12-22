@@ -649,12 +649,13 @@ end) 0 4
             }
         });
         query(g, "PlayerREF.SetAngle Z 90");
-        // Mirror root rotation for East-facing player (`posed_root` = Rz(-90 deg), matching
-        // `nif_mirror` `root_told` = Rz(-90) * Rz(-90) = Rz(-180) stored as transpose +180),
+        // Mirror root rotation for East-facing player (`posed_root` = Rz(-90 deg), which is
+        // how a reference at Z 90 is drawn, so `nif_mirror::root_in_reference` tells it
+        // unturned, #9109),
         // published under a new model identity (101) so `insert_runtime_nodes` also exercises
         // re-inserting the lean nodes after a player-body rebuild.
         let east_nodes = vec![
-            SceneNode { name: "Scene Root".into(), parent: None, translation: [0.0; 3], rotation: [0.0, 0.0, 180.0], scale: 1.0, flags: 0, material: None, info: None },
+            SceneNode { name: "Scene Root".into(), parent: None, translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None },
             SceneNode { name: "Bip01".into(), parent: Some(0), translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None },
             SceneNode { name: "Bip01 NonAccum".into(), parent: Some(1), translation: [0.0; 3], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None },
             SceneNode { name: "Bip01 Looking".into(), parent: Some(2), translation: [0.0, 0.0, 118.0], rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None },

@@ -12,7 +12,7 @@
 //! ([`Game::take_phys_requests`]).
 
 use crate::game::{Game, RunCtx};
-use crate::nif_blocks::{apply, extrinsic_angles, mul, node_place, rotation, transpose, Mat};
+use crate::nif_blocks::{apply, drawn, drawn_angles, extrinsic_angles, mul, node_place, rotation, transpose, Mat};
 use crate::package::{Location, LocationKind, PackageDef, PackageType};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -200,9 +200,9 @@ fn intrinsic(a: [f32; 3]) -> Mat {
     mul(&rotation([a[0], 0.0, 0.0]), &mul(&rotation([0.0, a[1], 0.0]), &rotation([0.0, 0.0, a[2]])))
 }
 
-/// The angles a reference keeps (radians) for a rotation.
+/// The angles a reference keeps (radians) for the rotation it is drawn with.
 fn angles_of(m: &Mat) -> [f32; 3] {
-    extrinsic_angles(m).map(f32::to_radians)
+    drawn_angles(m).map(f32::to_radians)
 }
 
 /// The material code's place in JIP's table, 0 stone, 1 dirt, 2 grass, 3 glass, 4 metal,
@@ -701,31 +701,37 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             reff(last)
         }
         // About the point by the angles (degrees, taken about the world axes), the
-        // reference's place and angles both [documented; hypothesis: the axes' order as
-        // its angles are kept].
+        // reference's place and angles both [documented; hypothesis: the axes' order and
+        // sense as its angles are kept, so a positive Z goes clockwise from above, as a
+        // reference is drawn (docs/spec-notes/world.md §4), and it keeps its side to the
+        // point].
         "rotatearoundpoint" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
             let v: Vec<f32> = (0..6).map(|k| num(args, k).unwrap_or(0.0) as f32).collect();
             let Some((pos, rot)) = g.ref_pos_rot(r) else { return Some(Ok(zero)) };
-            let turn = rotation([v[3], v[4], v[5]].map(f32::to_radians));
+            let turn = drawn([v[3], v[4], v[5]].map(f32::to_radians));
             let p = [v[0], v[1], v[2]];
             let d = apply(&turn, [pos[0] - p[0], pos[1] - p[1], pos[2] - p[2]]);
-            let angles = angles_of(&mul(&turn, &rotation(rot)));
+            let angles = angles_of(&mul(&turn, &drawn(rot)));
             let cell = g.cell_of(r);
             crate::functions::refs::put_ref(g, r, cell, [p[0] + d[0], p[1] + d[1], p[2] + d[2]], Some(angles));
             zero
         }
         // 0 set the global angles, 1 the local ones, 2 turn by local, 3 by global, 4 face
-        // the point given [documented].
+        // the point given [documented]. A turn by local angles is about the axes the
+        // reference is drawn with, one by global angles about the world's, both in the
+        // order and sense its angles are kept [hypothesis]. The local angles set (1) are
+        // taken about the turning axes X, Y, Z in the stored sense [hypothesis:
+        // GetAngleEx's local angles have the other sign].
         "setangleex" => {
             let (Some(r), Some(x), Some(y), Some(z)) = (subject, num(args, 0), num(args, 1), num(args, 2)) else { return Some(Ok(zero)) };
             let Some((pos, rot)) = g.ref_pos_rot(r) else { return Some(Ok(zero)) };
             let a = [x as f32, y as f32, z as f32];
             let rad = a.map(f32::to_radians);
             let angles = match num(args, 3).unwrap_or(0.0) as i32 {
-                1 => angles_of(&intrinsic(rad)),
-                2 => angles_of(&mul(&rotation(rot), &intrinsic(rad))),
-                3 => angles_of(&mul(&rotation(rad), &rotation(rot))),
+                1 => extrinsic_angles(&intrinsic(rad)).map(f32::to_radians),
+                2 => angles_of(&mul(&drawn(rot), &drawn(rad))),
+                3 => angles_of(&mul(&drawn(rad), &drawn(rot))),
                 4 => {
                     let d = [a[0] - pos[0], a[1] - pos[1], a[2] - pos[2]];
                     let flat = (d[0] * d[0] + d[1] * d[1]).sqrt();

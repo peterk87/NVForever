@@ -1093,3 +1093,18 @@ fn pipboy_glow_preserves_script_nif_hidden_change_via_nif_mirror() {
     assert!(app.world().get::<NifHidden>(data_node).is_some());
     assert_eq!(*app.world().get::<Visibility>(data_node).unwrap(), Visibility::Hidden);
 }
+
+/// The root told in the reference's frame comes back to its pose through the rotation the
+/// reference is drawn with, as `node_place` composes it (#9109).
+#[test]
+fn root_in_reference_is_undone_by_the_drawn_turn() {
+    let posed = Transform { translation: Vec3::new(410.0, 840.0, 60.0), rotation: Quat::from_euler(EulerRot::ZYX, 0.4, -0.2, 0.9), scale: Vec3::splat(1.5) };
+    let (pos, angles) = ([407.0, 850.0, 1.0], [0.1f32, -0.3, 268f32.to_radians()]);
+    let told = root_in_reference(posed, pos, angles);
+    let turn = Quat::from_mat3(&Mat3::from_cols_array(&fnv_world::transform::ref_rotation(angles)).transpose()); // row-major
+    assert!((turn * told.translation + Vec3::from(pos)).abs_diff_eq(posed.translation, 1e-3));
+    assert!((turn * told.rotation).angle_between(posed.rotation) < 1e-3);
+    // A root standing as the reference is drawn is told unturned, at its origin.
+    let still = root_in_reference(Transform { translation: Vec3::from(pos), rotation: turn, scale: Vec3::ONE }, pos, angles);
+    assert!(still.translation.length() < 1e-3 && still.rotation.angle_between(Quat::IDENTITY) < 1e-3);
+}
