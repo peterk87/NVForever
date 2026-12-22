@@ -90,7 +90,8 @@ Another is read at start only and never written: `rt-ignore-known-crash`, off wh
 read only by a run that reads the INI (a `--play` run, or a benchmark with stored settings),
 as the GPU row; a value other than a switch word is warned of and off. Set to `1`, it admits
 AMD integrated graphics on Windows to the ray-traced rows, which a known-crash rule otherwise
-refuses (#8069), at the player's own risk: the graphics device may be lost. On any other
+refuses (#8069), at the player's own risk: the graphics device may be lost. It admits the
+adapters Blend meshes into ground is refused on (#8607) in the same way. On any other
 adapter it changes nothing. The rule and the key: docs/design/rtgi-entry.md "The device"
 (`engine/nvforever/src/rtgi_volume/admit.rs`).
 

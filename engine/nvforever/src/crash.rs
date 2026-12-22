@@ -536,6 +536,20 @@ fn lost_message(what: &str) -> String {
     format!("graphics device lost: {what}")
 }
 
+/// [`lost_message`] as the report gives it: with the words of a known crash that was possible as the
+/// device was lost (mesh_blend_rule.rs, #8607), so that those losses are grouped apart from the rest
+/// (the message is what a crash's signature is made of, player-reports.md §3.2).
+fn lost_report_message(what: &str) -> String {
+    with_known_crash(lost_message(what), crate::mesh_blend_rule::loss_note())
+}
+
+fn with_known_crash(message: String, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("{message}; {note}"),
+        None => message,
+    }
+}
+
 /// A crash report's backtrace part for a lost device: the panic that followed, then its
 /// backtrace.
 fn lost_backtrace(thread: &str, location: &str, message: &str, backtrace: &str) -> String {
@@ -943,7 +957,7 @@ fn set_hook() {
         }
         let text = match &lost {
             Some(what) => {
-                report_text("the graphics driver", &lost_message(what), "reported by wgpu", &place, COMMAND.get().map_or("", |s| s.as_str()), run_log_path(), &lost_backtrace(&thread, &location, &message, &backtrace))
+                report_text("the graphics driver", &lost_report_message(what), "reported by wgpu", &place, COMMAND.get().map_or("", |s| s.as_str()), run_log_path(), &lost_backtrace(&thread, &location, &message, &backtrace))
             }
             None => report_text(&thread, &message, &location, &place, COMMAND.get().map_or("", |s| s.as_str()), run_log_path(), &backtrace),
         };
@@ -1087,7 +1101,7 @@ const GPU_MEMORY_TEXT: &str = "The graphics card ran out of memory, so NVForever
 fn report_device_loss(description: &str) {
     let what = device_lost().unwrap_or_else(|| description.to_owned());
     crate::rtgi_volume::entry::lost::device_lost();
-    write_gpu_report(&lost_message(&what), "none: no panic followed the loss");
+    write_gpu_report(&lost_report_message(&what), "none: no panic followed the loss");
 }
 
 /// What the game does on a GPU error. Bevy's own choice is to close the game on any;
@@ -1326,6 +1340,19 @@ mod tests {
         // The panic is kept under it.
         assert!(a.contains("the panic that followed the loss, on thread 'Compute Task Pool (7)' at device.rs:72:18:\nFailed to get mapped range for buffer\n\nframes"));
         assert!(DEVICE_LOST_TEXT.contains("graphics driver stopped responding") && DEVICE_LOST_TEXT.contains("Update the graphics driver"));
+    }
+
+    /// #8607: a loss with Blend meshes into ground on, on a card of its known-crash rule, has a
+    /// message of its own; any other keeps the one it had, and both keep the start the launcher
+    /// looks for.
+    #[test]
+    fn a_loss_with_the_mesh_blend_on_is_named_apart() {
+        let plain = with_known_crash(lost_message("Unknown Device is lost"), None);
+        assert_eq!(plain, "graphics device lost: Unknown Device is lost");
+        let note = crate::mesh_blend_rule::LOSS_NOTE;
+        let blend = with_known_crash(lost_message("Unknown Device is lost"), Some(note));
+        assert_eq!(blend, format!("{plain}; {note}"));
+        assert!(note.contains("#8607") && !note.contains('\n'), "one line, naming the issue");
     }
 
     #[test]

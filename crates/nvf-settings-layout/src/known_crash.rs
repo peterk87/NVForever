@@ -9,6 +9,10 @@
 //! is integrated [design, #8367]: so the hint is a condition ("on AMD integrated graphics"), and it
 //! also shows for a discrete AMD card that is the only card, where the game does not apply the
 //! rule. The rows are not greyed.
+//!
+//! Blend meshes into ground has a rule of its own, with the same key: [`mesh_blend`] (#8607).
+
+pub mod mesh_blend;
 
 use crate::gpu::{self, Choice, Gpu};
 
@@ -46,6 +50,15 @@ pub fn hint_applies(windows: bool, wine: bool, key_on: bool, gpus: &[Gpu], choic
         Some(i) => list[i].vendor == AMD,
         None => all_amd,
     }
+}
+
+/// The line the launcher shows under row `key`, or none: [`hint`] on the ray-traced [`ROWS`],
+/// [`mesh_blend::hint`] on Blend meshes into ground, each where its own rule may apply.
+pub fn hint_for(key: &str, windows: bool, wine: bool, key_on: bool, gpus: &[Gpu], choice: &str) -> Option<String> {
+    if ROWS.contains(&key) {
+        return hint_applies(windows, wine, key_on, gpus, choice).then(hint);
+    }
+    (key == mesh_blend::ROW && mesh_blend::hint_applies(windows, wine, key_on, gpus, choice)).then(mesh_blend::hint)
 }
 
 #[cfg(test)]
@@ -89,6 +102,20 @@ mod tests {
         for key in ROWS {
             assert!(crate::SECTIONS.iter().any(|s| s.keys.contains(&key)), "{key} is not in SECTIONS");
         }
+    }
+
+    /// Each row has its own rule's line: a card the ray-traced rule alone may name (an RX 6600, which
+    /// the launcher cannot tell from integrated graphics) has none on the blend's row.
+    #[test]
+    fn each_row_has_its_own_rules_line() {
+        let on = |key: &str, gpu: Gpu| hint_for(key, true, false, false, &[gpu], "Auto");
+        for key in ROWS {
+            assert_eq!(on(key, radeon()), Some(hint()));
+        }
+        assert_eq!(on(mesh_blend::ROW, radeon()), Some(mesh_blend::hint()));
+        assert_eq!(on(mesh_blend::ROW, Gpu::new("AMD Radeon RX 6600", AMD, 0x73ff)), None);
+        assert_eq!(on(mesh_blend::ROW, rtx()), None);
+        assert_eq!(on("terrain-parallax", radeon()), None, "no other row");
     }
 
     #[test]

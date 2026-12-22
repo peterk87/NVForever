@@ -61,7 +61,10 @@ Graphics, the launcher on High performance [design].
   `rt-ignore-known-crash` where it may apply, the rows not greyed
   (`nvf_settings_layout::known_crash::hint_applies`: a Windows build not under Wine, the key
   off, the card the game will use AMD's). The launcher lists cards by PCI IDs and cannot tell
-  integrated from discrete, so the line also shows for a lone discrete AMD card; a choice that is an action, not a value (Download DLSS… on
+  integrated from discrete, so the line also shows for a lone discrete AMD card. Blend meshes
+  into ground has a line of its own in the same way (#8607, `known_crash::mesh_blend`), shown for
+  the cards its rule lists by device ID; the launcher does not know the driver's version, so the
+  line names the versions; a choice that is an action, not a value (Download DLSS… on
   the Upscaler row), is not in it. A row whose INI value the game's row takes is drawn from the
   game's row before the launcher's own lists (`src/display.rs`), which stay for the rows the INI
   keeps by another word than the choice's name (Display sync `variable`, Language `en`, …). Before the game has written one (a first start, a game

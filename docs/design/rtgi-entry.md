@@ -85,7 +85,8 @@ same cell is another visit, and so is a load.
    entry: the device: the known-crash rule (issue #8069) names this adapter, admitted anyway by the
    player's rt-ignore-known-crash=1 in NVForever.ini, at their own risk (the device may be lost)`
    (the window's and the RT effects' the same way, and once at the start `ray-traced lighting: ...;
-   the rows are not greyed for it`). On any other adapter the key changes nothing. Without it, the
+   On any other adapter the key changes nothing here (Blend
+   meshes into ground has a rule of its own with the same key, #8607, graphics-enhanced.md §3.14). it, the
    rule's rows name it in their note, in place of the row's own description: greyed (off), `Off for
    a known crash on this graphics driver. At your own risk (the game may crash),
    rt-ignore-known-crash=1 under [Settings] in NVForever.ini allows it from the next start.`

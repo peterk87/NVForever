@@ -1818,6 +1818,28 @@ change), with each ready line, every 600 skipped frames and at the stop; at most
 `verify shape-trigger` lines per signal name the model, shape index and reasons of a shape
 that fired it.
 
+**The known-crash rule (#8607)** [design, a stopgap until the pass that hangs is found:
+`mesh_blend_rule.rs`; the cards and versions: nvf_settings_layout `known_crash::mesh_blend`]:
+the row turns nothing on where the adapter is an RDNA3 or RDNA4 card by its PCI device ID, the
+build is Windows' (not under Wine or Proton) and the driver's text names AMD's LLPC compiler
+and a version from 26.10.44 to 26.12.1. It is asked once, before the row can start the blend.
+The row is greyed with the ray-traced rows' words (#8069, rtgi-entry.md "The device"), and
+the same key, `rt-ignore-known-crash=1`, admits the adapter; the test aid does too.
+- [observed: #8607, player logs and a Radeon 780M, 17 and 22 Dec 2026] The device was lost
+  0.4 to 22 s after the blend was ready, on an RX 9070 XT (26.10.44, 26.11.2), an RX 7900 GRE
+  (26.11.2), an RX 7600 (26.12.1) and the 780M (26.11.2; this row alone on: a time-out every
+  frame). An RX 6600, an RX 5600 XT and NVIDIA cards ran with it.
+- [hypothesis] The other cards of the two generations and the versions in between fail alike,
+  and the 26.10.44 run's compiler was LLPC (the issue does not say).
+- Not covered: later drivers (none seen yet), RDNA 3.5, and Linux, where one loss on an
+  RX 6800 XT under RADV is only weakly linked to the blend.
+- [observed: #9542] Two RX 9070 XT runs that stayed on FSR kept the blend on for 3.5 and 5 h
+  with no loss, so 4x multisampling may be a condition [hypothesis]. The rule does not ask it.
+- A device lost while the blend is on, on a card of the two generations and any driver, has
+  `Blend meshes into ground was on, on a card with a known crash (issue #8607)` in its crash
+  report's message, so it is grouped apart from other losses (player-reports.md §3.2). It
+  says that the blend was on, not that it was the cause.
+
 **Off** [design: `mesh_terrain_blend.rs::BlendGate`, `close_gate`;
 `terrain_surface.rs::SurfaceBakePlugin`; vendored bevy_pbr `MaterialGate` and bevy_render
 `ErasedRenderAssetPlugin::gated`, engine/vendor/README.md]: both material types, the
@@ -1830,7 +1852,7 @@ fallback buffer exists for them, the bake view is not extracted, the draw functi
 Bevy's own, round 10b's mip pipeline does not exist, and the receipt and span systems do not run (they need a bake view in the
 render world). Nothing is captured, baked, allocated or logged. What still runs that main
 does not have, every frame: `follow_setting` (the aid and the row compared with what is
-drawn); the run conditions themselves, an atomic load for each gated system or group, a
+drawn); the resource check that keeps the known-crash rule's question to one frame; the run conditions themselves, an atomic load for each gated system or group, a
 resource check for each material type's opening and closing and for putting the draw
 functions back, and an empty-query check for the receipt and span systems (the span
 systems' once per view); and bevy_asset's tracking systems of the two asset types, whose
