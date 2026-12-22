@@ -249,6 +249,38 @@ pub enum RepairServicesInput {
 
 /// The sentence for an item beyond the vendor's skill: NVForever's own, the original sets this
 /// text in its code [documented: repair.md §3].
+/// Repair All's words with the total: the load order's text may carry the total's place as
+/// a C-style placeholder (`%d`, also `%i`, `%u` or `%s`), as the masters' own count texts do
+/// (`sTraitMenuTitleText`'s "%d", `crate::chargen::lists::trait_title`), and then the total
+/// goes there; otherwise it follows in brackets [observed: the total in brackets after the
+/// words, as the buttons below say]. A player on a Spanish install saw "(%d)" beside Repair
+/// All (#9142); that a localized master's text carries the placeholder is [hypothesis].
+/// Only the first placeholder is filled; `%%` stands for a percent sign.
+pub(crate) fn with_total(words: &str, total: u32) -> String {
+    let mut out = String::with_capacity(words.len() + 8);
+    let mut filled = false;
+    let mut chars = words.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (c, chars.peek()) {
+            ('%', Some('%')) => {
+                chars.next();
+                out.push('%');
+            }
+            ('%', Some('d' | 'i' | 'u' | 's')) if !filled => {
+                chars.next();
+                out.push_str(&total.to_string());
+                filled = true;
+            }
+            _ => out.push(c),
+        }
+    }
+    if filled {
+        out
+    } else {
+        format!("{words} ({total})")
+    }
+}
+
 pub(crate) const BEYOND_WORDS: &str = "The vendor's skill is too low to repair this.";
 
 #[derive(Component)]
@@ -904,9 +936,9 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, presentation:(&View,cra
             // The player's Repair All Confirmation tweak: asking, the button says so [design:
             // our own words].
             let all = if v.confirming {
-                format!("{} ({})? Again to confirm  {}", word("sRepairAllItems"), v.total, crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels))
+                format!("{}? Again to confirm  {}", with_total(word("sRepairAllItems"), v.total), crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels))
             } else {
-                format!("{} ({})  {}", word("sRepairAllItems"), v.total, crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels))
+                format!("{}  {}", with_total(word("sRepairAllItems"), v.total), crate::pad::hint_as(&[KeyCode::KeyA], hint_at, v.labels))
             };
             let done = format!("{}  {}", word("sDone"), crate::pad::hint_as(&[KeyCode::KeyE, KeyCode::Escape], hint_at, v.labels));
             let button_h = (48.0 * look.row.scale).max(48.0);
@@ -1079,6 +1111,15 @@ mod tests {
 
     fn open() -> Open {
         Open { vendor: FormId(1), selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false }
+    }
+
+    #[test]
+    fn repair_all_fills_a_placeholder_in_its_words_or_brackets_the_total() {
+        assert_eq!(with_total("Repair All", 8), "Repair All (8)");
+        assert_eq!(with_total("Reparar todo (%d)", 8), "Reparar todo (8)", "#9142: no literal %d, no second bracket");
+        assert_eq!(with_total("Tout réparer (%s)", 120), "Tout réparer (120)");
+        assert_eq!(with_total("%d%% off: all (%d)", 3), "3% off: all (%d)", "only the first placeholder is filled");
+        assert_eq!(with_total("100%% (%i)", 0), "100% (0)");
     }
 
     #[test]
