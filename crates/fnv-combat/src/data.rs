@@ -787,6 +787,7 @@ pub struct CombatForms {
     /// Every FLST (weapons name their ammo through them).
     pub form_lists: HashMap<FormId, Vec<FormId>>,
     pub armor: HashMap<FormId, ArmorStats>,
+    pub(crate) script_armor: crate::script_armor::ScriptArmor,
     /// DEBR: gore and other debris models (docs/spec-notes/dismemberment.md §2.3).
     pub debris: HashMap<FormId, Vec<DebrisModel>>,
     /// CREA `PNAM`: a creature's body part data (step C8) [documented: xEdit CREA].
@@ -939,7 +940,7 @@ impl CombatForms {
     pub fn original_armor(&self, id: FormId) -> Option<&ArmorStats> {
         match self.runtime_originals.armor.get(&id) {
             Some(orig) => orig.as_ref(),
-            None => self.armor.get(&id),
+            None => self.unscripted_armor(id),
         }
     }
 
@@ -981,6 +982,7 @@ impl CombatForms {
 
     /// Insert or patch armor in place, snapshotting any original vanilla entry on first write.
     pub fn upsert_runtime_armor(&mut self, id: FormId, stats: ArmorStats) {
+        self.unscript_armor(id);
         self.runtime_originals
             .armor
             .entry(id)
@@ -1017,14 +1019,8 @@ impl CombatForms {
             }
         }
         if let Some(orig) = self.runtime_originals.armor.remove(&id) {
-            match orig {
-                Some(a) => {
-                    self.armor.insert(id, a);
-                }
-                None => {
-                    self.armor.remove(&id);
-                }
-            }
+            self.unscript_armor(id);
+            self.put_armor(id, orig);
         }
         if let Some(orig) = self.runtime_originals.sigs.remove(&id) {
             match orig {

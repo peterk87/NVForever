@@ -160,6 +160,7 @@ pub mod held_grenade_probe;
 mod projectile_launch;
 mod turret_death;
 mod projectile_launch_probe;
+mod script_armor_stats;
 #[cfg(test)]
 mod hasscope_override_tests;
 #[cfg(test)]
@@ -2888,6 +2889,10 @@ impl Plugin for CombatPlugin {
             .add_message::<crate::dismember::Dismembered>()
             .add_systems(Startup, init_combat)
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Input).run_if(resource_exists::<Combat>))
+            // Before Activation, so the hits see what the console, a load or the last frame's
+            // scripts set; after Scripts, so the menus show this frame's.
+            .add_systems(Update, script_armor_stats::sync.after(PlaySet::Physics).before(PlaySet::Activation).run_if(resource_exists::<Combat>))
+            .add_systems(Update, script_armor_stats::sync.after(PlaySet::Scripts).before(PlaySet::Ui).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
                 (track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(CombatSteps).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
