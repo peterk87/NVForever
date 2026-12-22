@@ -1,9 +1,10 @@
 //! A script's MoveTo of an actor on furniture is not undone by that furniture (#9249).
 use super::*;
-use crate::outfits::tests::{actor_forms, empty_world_data, game, OTHER};
+use crate::outfits::tests::{actor_forms, empty_world_data, game, placed_ref, OTHER};
 
 const SEAT: u32 = 0x0000_0405;
 const CELL: FormId = FormId(0x200);
+const ACTOR: FormId = FormId(0x401);
 /// Where it sits, and a place far beyond any walk up to a seat (made up).
 const AT_SEAT: [f32; 3] = [1000.0, 20000.0, 50.0];
 const FAR: [f32; 3] = [1200.0, 6000.0, 80.0];
@@ -11,7 +12,6 @@ const FAR: [f32; 3] = [1200.0, 6000.0, 80.0];
 struct Scene {
     game: Game<'static>,
     residents: Residents,
-    actor: FormId,
 }
 
 /// What a frame has of the drawn body: drawn at all, and on its furniture.
@@ -29,13 +29,13 @@ impl Scene {
     /// An actor sitting on [`SEAT`] where its package has it.
     fn seated() -> Scene {
         let forms = Box::leak(Box::new(actor_forms(vec![])));
-        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
-        let mut game = game(fnv_sim::World::new(forms, refs, Default::default()));
-        let actor = game.world.place(OTHER, Some(CELL), AT_SEAT, [0.0; 3], 1).unwrap();
+        let mut refs = fnv_sim::RefTable::default();
+        refs.refs.insert(ACTOR, fnv_sim::refs::PlacedRef { cell: Some(CELL), pos: AT_SEAT, ..placed_ref(ACTOR.0, *b"ACHR") });
+        let game = game(fnv_sim::World::new(forms, Box::leak(Box::new(refs)), Default::default()));
         let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(20.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
-        residents.core.add_resident(actor, OTHER.0, false, 1.0, AT_SEAT, "sitter".into(), false);
-        residents.core.ai.add(&game, actor).unwrap();
-        let mut s = Scene { game, residents, actor };
+        residents.core.add_resident(ACTOR, OTHER.0, false, 1.0, AT_SEAT, "sitter".into(), false);
+        residents.core.ai.add(&game, ACTOR).unwrap();
+        let mut s = Scene { game, residents };
         s.package_seats_it();
         let r = s.resident();
         (r.joined, r.spawned, r.seat) = (true, true, Seat::Ordered(SEAT, true));
@@ -49,7 +49,7 @@ impl Scene {
 
     /// The AI has it on [`SEAT`] where it stands, noted as after any update.
     fn package_seats_it(&mut self) {
-        let a = self.residents.core.ai.agents.get_mut(&self.actor).unwrap();
+        let a = self.residents.core.ai.agents.get_mut(&ACTOR).unwrap();
         (a.using, a.activity) = (Some(FormId(SEAT)), Activity::There);
         self.residents.core.note(&self.game, None, &HashSet::new(), 0.0);
         assert_eq!(self.resident().wants, Some(SEAT));
@@ -57,10 +57,10 @@ impl Scene {
 
     /// The script's MoveTo, taken up by the residents at the start of a frame.
     fn move_to(&mut self, to: [f32; 3]) {
-        self.game.set_actor_place(self.actor, Some(CELL), to, 0.0).unwrap();
-        self.game.teleported.insert(self.actor);
+        self.game.set_actor_place(ACTOR, Some(CELL), to, 0.0).unwrap();
+        self.game.teleported.insert(ACTOR);
         self.residents.core.take_moved(&mut self.game, false, &NavGraph::default(), None);
-        assert_eq!(self.residents.core.ai.agents[&self.actor].walker.feet, to);
+        assert_eq!(self.residents.core.ai.agents[&ACTOR].walker.feet, to);
     }
 
     /// The seat's part of a frame of `drive`: what the furniture is told.
@@ -131,10 +131,10 @@ fn a_move_while_getting_up_leaves_the_furniture_at_once() {
 #[test]
 fn a_move_before_it_is_handed_to_the_ai_ends_the_saves_seat() {
     let mut s = Scene::seated();
-    s.residents.core.ai.agents.remove(&s.actor);
-    s.residents.core.saved_seats.insert(s.actor.0, SEAT);
+    s.residents.core.ai.agents.remove(&ACTOR);
+    s.residents.core.saved_seats.insert(ACTOR.0, SEAT);
     s.resident().seat = Seat::Wanted(SEAT, true);
-    s.game.teleported.insert(s.actor);
+    s.game.teleported.insert(ACTOR);
     s.residents.core.take_moved(&mut s.game, false, &NavGraph::default(), None);
     assert_eq!(s.resident().seat, Seat::None);
     assert!(s.residents.core.saved_seats.is_empty());
