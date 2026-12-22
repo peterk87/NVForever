@@ -98,8 +98,7 @@ pub struct Snapshot {
 /// The rows of a listing with their keys.
 pub fn rows_shown(rows: &[Row]) -> Vec<RowShown> {
     let mut out: Vec<RowShown> = Vec::with_capacity(rows.len());
-    for (index, r) in rows.iter().enumerate() {
-        let Some(key) = RowKey::at(rows, index) else { continue };
+    for (r, key) in rows.iter().zip(RowKey::for_list(rows)) {
         out.push(RowShown { key, name: r.name.clone(), text: look::row_text(r), equipped: r.equipped || r.loaded, dim: r.dim, ysi: r.ysi.clone() });
     }
     out
@@ -400,6 +399,7 @@ fn refresh_rows(ui: &mut Ui, s: &Snapshot, st: &mut MenuTiles) -> bool {
                 Default::default()
             };
             let wanted: Vec<Wanted<'_, RowKey>> = next_rows.iter().map(|r| Wanted { key: &r.key, name: &r.name }).collect();
+            list::align_reordered(&mut st.rows[i], &wanted);
             list::reconcile_at(ui, st.paths.lists[i], st.paths.template, &mut st.rows[i], &wanted, start);
             for (row, shown) in st.rows[i].iter().zip(next_rows) {
                 // Assign built-in tile ID 29 to `InventoryMenu` list rows when the XML template omits
@@ -417,7 +417,7 @@ fn refresh_rows(ui: &mut Ui, s: &Snapshot, st: &mut MenuTiles) -> bool {
                     continue;
                 }
                 if let Some(t) = list::child(ui, row.tile, st.paths.row_text) {
-                    ui.set_trait(t, "string", Value::Str(shown.text.clone()));
+                    ui.set_trait_str(t, "string", &shown.text);
                     ui.set_trait(t, "alpha", Value::Num(if shown.dim { 128.0 } else { 255.0 }));
                 }
                 if let Some(t) = list::child(ui, row.tile, st.paths.row_mark) {

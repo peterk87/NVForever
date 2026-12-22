@@ -322,10 +322,10 @@ pub fn write<const CODE: u16>(ui: &mut Ui, s: &Snapshot, st: &mut SelectionTiles
         }
         if CODE == fnv_game::game::menus::TAG_SKILLS {
             let Some(value) = list::child(ui, row.tile, super::tag_menu::ROW_VALUE) else { return false };
-            ui.set_trait(value, "string", Value::Str(shown.value.clone().unwrap_or_default()));
+            ui.set_trait_str(value, "string", shown.value.as_deref().unwrap_or_default());
         }
         ui.set_trait(row.tile, "id", Value::Num(ROW_ID));
-        ui.set_trait(row.tile, "string", Value::Str(shown.name.clone()));
+        ui.set_trait_str(row.tile, "string", &shown.name);
         ui.set_trait(row.tile, "_selected", flag(shown.taken));
         ui.set_trait(
             row.tile,

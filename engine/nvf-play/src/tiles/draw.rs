@@ -2010,6 +2010,41 @@ fn trim_container_paint(pieces: &mut Vec<Piece>, fonts: &TileFonts, scale: f32) 
     });
 }
 
+/// Inventory's checked layout, tile names and hit targets must stay intact for
+/// script clicks and scrolling. Empty only the painter's private copy of a
+/// distant bitmap label. Its slot, clip wrapper and Z index keep their places.
+/// When the label comes back, the string change respawns the glyphs even if
+/// the only other change is a move. Keep 320 units of overscan on both sides.
+fn trim_inventory_labels(pieces: &mut [Piece], ui: &Ui, fonts: &TileFonts, target: &Target) {
+    if pieces.len() < 80 || target.camera.is_none() || target.sharp || target.text_scale != 1.0
+        || target.unit_scale.is_some() || !(0.5..=5.0).contains(&target.image_scale)
+    {
+        return;
+    }
+    let mut bounds = HashMap::<u8, Option<BitmapRows>>::new();
+    for p in pieces {
+        let Look::Text { font, string, wrap, scale, .. } = &mut p.look else { continue };
+        let Some(clip) = p.clip else { continue };
+        if p.turn.is_some() || p.head || p.tex.is_some() || p.crop.is_some()
+            || !(-1.0e6..=1.0e6).contains(&p.rect.top) || !(-1.0e6..=1.0e6).contains(&clip.top)
+            || !(0.0..=1.0e6).contains(&p.rect.height) || !(0.0..=1.0e6).contains(&clip.height)
+        {
+            continue;
+        }
+        let y = p.rect.top - clip.top;
+        if y <= clip.height + 320.0 && y + p.rect.height >= -320.0 { continue; }
+        if !ui.is_live(p.tile) || !ui.tile(p.tile).name.eq_ignore_ascii_case("ListItemText") { continue; }
+        let ink = bounds.entry(*font).or_insert_with(|| {
+            let face = fonts.text_face(*font, false)?;
+            if face.image.is_none() || face.vector.is_some() { return None; }
+            BitmapRows::bounds(&face.font, *font)
+        });
+        if ink.is_some_and(|v| v.outside(y, clip.height, string, wrap.is_some(), *scale)) {
+            string.clear();
+        }
+    }
+}
+
 /// Whether the window menu `name` drawn from tiles sets its texts in the sharp font
 /// ([`Target::sharp`]) while the Menu Font row says Sharp (`sharp`): the quantity prompt
 /// [design] and the VATS target screen, its chances, part names, queue and
@@ -2338,7 +2373,7 @@ fn pipboy_pages(commands: &mut Commands, game: Option<&fnv_game::Game<'_>>, view
 /// Logged when it changes: how many pieces go to the painter, and how many of them are the rows'
 /// names. That is structure, before painting: it says nothing of the pixels, which only shots can.
 #[allow(clippy::too_many_arguments)]
-fn pipboy_page(commands: &mut Commands, ui: Option<&Ui>, name: &str, menu: Option<TileId>, pieces: Vec<Piece>, (target, brightness): (Target, Brightness), kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, heading: f32, glyphs: &crate::pad::PadGlyphs) {
+fn pipboy_page(commands: &mut Commands, ui: Option<&Ui>, name: &str, menu: Option<TileId>, mut pieces: Vec<Piece>, (target, brightness): (Target, Brightness), kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, heading: f32, glyphs: &crate::pad::PadGlyphs) {
     match ui.zip(menu) {
         Some((ui, menu)) => {
             // The STATS page is told once its rows are there, on whichever tab first has some:
@@ -2358,6 +2393,12 @@ fn pipboy_page(commands: &mut Commands, ui: Option<&Ui>, name: &str, menu: Optio
             }
         }
         None => drawn.counts = (0, 0),
+    }
+    if name == super::inventory_menu::INVENTORY_MENU && !pieces.is_empty() {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("NVF_CLIP_INVENTORY").map_or(true, |v| v.trim() != "0")) {
+            if let Some(ui) = ui { trim_inventory_labels(&mut pieces, ui, &kit.fonts, &target); }
+        }
     }
     paint(commands, drawn, pieces, target, brightness, heading, ui, kit, nodes, glyphs);
 }
@@ -3429,6 +3470,50 @@ mod tests {
         assert!(!tall.outside(550.0, 100.0, "A", false, 1.0));
         font.glyphs[b'A' as usize].ascent = f32::NAN;
         assert!(BitmapRows::bounds(&font, 1).is_none());
+    }
+
+    #[test]
+    fn inventory_labels_keep_their_tiles_slots_and_scroll_back_into_view() {
+        let (mut ui, src) = hud();
+        assert!(ui.inject_text(&src, "HUDMainMenu/Piece", r#"<text name="ListItemText"><string>ABC</string></text>"#));
+        ui.update();
+        let tile = ui.find_tile("HUDMainMenu/Piece/ListItemText").unwrap();
+        let mut fonts = TileFonts::default();
+        let mut font = crate::interface::plain_font(20.0, 10.0);
+        let glyph = &mut font.glyphs[b'A' as usize];
+        glyph.width = 10.0;
+        glyph.height = 40.0;
+        glyph.ascent = 31.0;
+        fonts.faces.insert(1, Face { font, image: Some((Handle::default(), Vec2::splat(256.0))), vector: None });
+        let target = Target::image(Entity::PLACEHOLDER, crate::pipboy::CANVAS, 1.75, PIPBOY_TILES_Z);
+        let piece = Piece {
+            tile, look: Look::Text { string: "ABC".into(), font: 1, wrap: Some(12.0), alignment: Alignment::Left, scale: 1.0 },
+            rect: TileRect { left: 0.0, top: 800.0, width: 100.0, height: 24.0 },
+            clip: Some(TileRect { left: 0.0, top: 50.0, width: 120.0, height: 200.0 }),
+            colour: [1.0; 4], depth: 0.0, tex: None, turn: None, crop: None, head: false,
+        };
+        let mut full = vec![piece; 90];
+        full[0].rect.top = 60.0;
+        full[1].rect.top = 560.0;
+        full[2].clip = None;
+        full[3].rect.top = -560.0;
+        if let Look::Text { string, .. } = &mut full[3].look { *string = "A ".repeat(32); }
+        if let Look::Text { string, .. } = &mut full[4].look { *string = "日本語".into(); }
+        full[5].tile = ui.menu(HUD_MENU).unwrap();
+        full[6].head = true;
+        full[7].rect.top = -610.0;
+        let mut painted = full.clone();
+        trim_inventory_labels(&mut painted, &ui, &fonts, &target);
+        assert_eq!(keys(&full), keys(&painted));
+        assert_eq!(painted[..7], full[..7]);
+        for p in &painted[7..] {
+            assert!(matches!(&p.look, Look::Text { string, .. } if string.is_empty()));
+        }
+        assert_eq!(ui.get_string("HUDMainMenu/Piece/ListItemText/string").as_deref(), Some("ABC"));
+        full[8].rect.top = 100.0;
+        trim_inventory_labels(&mut full, &ui, &fonts, &target);
+        assert_eq!(change(&painted[8], &full[8]), Change::Spawn);
+        assert_eq!(change(&painted[9], &full[9]), Change::Same);
     }
 
     #[test]

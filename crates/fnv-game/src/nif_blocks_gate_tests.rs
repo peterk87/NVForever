@@ -81,6 +81,25 @@ fn every_nif_block_function_is_a_catalogued_name() {
 }
 
 #[test]
+fn runtime_units_reuse_the_catalogue_and_notice_a_replacement() {
+    let (_, mut plain) = catalogue();
+    let (&op, f) = plain.functions.iter_mut().next().unwrap();
+    f.name = "PlainFunction".into();
+    f.aliases.clear();
+    let mut other = plain.clone();
+    other.functions.get_mut(&op).unwrap().aliases.push("gEtChIlDbLoCkS".into());
+    let numbered = program_letting(XExpr::Call {
+        call: XCall { on: None, func: FuncId::Opcode(op), args: Vec::new() },
+    });
+    let mut slot = None;
+    for (table, expected) in [(&plain, false), (&other, true), (&plain, false)] {
+        assert_eq!(NifCallFinder::runtime(&mut slot, table, &numbered), expected);
+        assert!(!NifCallFinder::runtime(&mut slot, table, &plain_program()));
+        assert!(NifCallFinder::runtime(&mut slot, table, &nif_program()));
+    }
+}
+
+#[test]
 fn finder_reaches_calls_in_loops_lambdas_and_aliases() {
     let (_, table) = catalogue();
     let finder = NifCallFinder::new(&table);

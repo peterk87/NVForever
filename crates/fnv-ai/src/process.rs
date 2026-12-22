@@ -197,11 +197,14 @@ impl Ai {
 
     /// The process level of `actor` (an actor the AI does not look after is high).
     pub fn level(&self, actor: FormId) -> ProcessLevel {
-        match (self.is_high(actor), self.far.contains(&actor), self.coming.contains(&actor)) {
-            (true, _, _) => ProcessLevel::High,
-            (false, _, true) => ProcessLevel::Coming,
-            (false, false, false) => ProcessLevel::MidHigh,
-            (false, true, false) => ProcessLevel::Low,
+        if self.is_high(actor) {
+            ProcessLevel::High
+        } else if self.coming.contains(&actor) {
+            ProcessLevel::Coming
+        } else if self.far.contains(&actor) {
+            ProcessLevel::Low
+        } else {
+            ProcessLevel::MidHigh
         }
     }
 
@@ -209,18 +212,24 @@ impl Ai {
     /// area is processed at least as often as its leader, up to Mid-High [design,
     /// coordinator 2026-10-12: teleports (fast travel, MoveTo) can leave a follower
     /// beyond the cell buffer while its leader is near: Cheyenne after Sunny Smiles].
-    fn with_leader(&self, actor: FormId, level: ProcessLevel) -> ProcessLevel {
-        let Some(leader) = self.leader_of(actor) else { return level };
-        match (level, self.level(leader)) {
-            (ProcessLevel::Low, ProcessLevel::High | ProcessLevel::MidHigh | ProcessLevel::Coming) => ProcessLevel::MidHigh,
+    ///
+    /// Pass the actor already borrowed from this AI's agents. Recheck on each
+    /// visit, because an earlier actor can have changed level in this pass.
+    #[inline]
+    pub fn level_with_leader(&self, agent: &crate::Agent, level: ProcessLevel) -> ProcessLevel {
+        if level != ProcessLevel::Low {
+            return level;
+        }
+        match self.leader_of(agent) {
+            Some(leader) if self.level(leader) != ProcessLevel::Low => ProcessLevel::MidHigh,
             _ => level,
         }
     }
 
-    /// The one `actor` follows on a Follow or Accompany package, when the AI looks
-    /// after it.
-    fn leader_of(&self, actor: FormId) -> Option<FormId> {
-        match self.agents.get(&actor).and_then(|a| a.goal.as_ref()) {
+    /// The target of an active Follow or Accompany goal, if the AI knows it.
+    #[inline]
+    fn leader_of(&self, agent: &crate::Agent) -> Option<FormId> {
+        match agent.goal.as_ref() {
             Some(crate::goal::Goal::Follow(f)) if self.agents.contains_key(&f.target) => Some(f.target),
             _ => None,
         }
@@ -233,7 +242,7 @@ impl Ai {
     /// buffer in the saloon, took about 20 game minutes to come out after Sunny Smiles,
     /// who had gone on to the wells].
     pub fn follows_near_leader(&self, actor: FormId) -> bool {
-        self.leader_of(actor).is_some_and(|l| matches!(self.level(l), ProcessLevel::High | ProcessLevel::Coming))
+        self.agents.get(&actor).and_then(|a| self.leader_of(a)).is_some_and(|l| matches!(self.level(l), ProcessLevel::High | ProcessLevel::Coming))
     }
 
     /// How many of the actors the AI looks after are at the Low level.
@@ -245,8 +254,9 @@ impl Ai {
     /// levels out of the loaded area only the rate changes, and the share of its
     /// interval it is owed.
     pub fn set_level(&mut self, game: &Game, actor: FormId, level: ProcessLevel) -> bool {
-        let level = self.with_leader(actor, level);
-        if !self.agents.contains_key(&actor) || level == self.level(actor) {
+        let Some(agent) = self.agents.get(&actor) else { return false };
+        let level = self.level_with_leader(agent, level);
+        if level == self.level(actor) {
             return false;
         }
         self.set_high(game, actor, level == ProcessLevel::High);

@@ -1128,7 +1128,7 @@ impl<'t, 'h> Vm<'t, 'h> {
                 // with the next line [documented: Let; NVSE Error]; strict runs (tests)
                 // stop.
                 Stmt::Let { expr } | Stmt::Eval { expr } => {
-                    match self.xeval(expr) {
+                    match self.xeval_result(expr, self.capture_last) {
                         Ok(v) => {
                             if self.capture_last {
                                 self.record_last(v);
@@ -1559,7 +1559,7 @@ impl ExtStore {
 }
 
 fn clip(mut s: String) -> String {
-    if s.chars().count() > MAX_STRING {
+    if s.len() > MAX_STRING && s.chars().count() > MAX_STRING {
         s = s.chars().take(MAX_STRING).collect();
     }
     s
@@ -2237,12 +2237,14 @@ impl Vm<'_, '_> {
                 };
                 let id = self.host.get_var(var).map_err(VmError::Host)?.num() as u32;
                 let store = self.store()?;
-                if id != 0 && store.text(id).is_some() {
-                    store.set_text(id, text);
-                } else {
-                    let id = store.new_string(text);
-                    self.host.set_var(var, Value::Num(id as f64)).map_err(VmError::Host)?;
+                if id != 0 {
+                    if let Some(slot) = store.strings.get_mut(&id) {
+                        *slot = clip(text);
+                        return Ok(());
+                    }
                 }
+                let id = store.new_string(text);
+                self.host.set_var(var, Value::Num(id as f64)).map_err(VmError::Host)?;
                 Ok(())
             }
         }
@@ -2284,16 +2286,22 @@ impl Vm<'_, '_> {
     /// Arrays and the extender's own functions are tasks B3 and D, and stop the statement
     /// with `NotBuilt`.
     pub fn xeval(&mut self, e: &XExpr) -> Result<XVal, VmError> {
+        self.xeval_result(e, true)
+    }
+
+    // Only a complete let/eval statement may discard its value. Every operand
+    // (including a nested assignment) still goes through xeval and keeps it.
+    fn xeval_result(&mut self, e: &XExpr, keep: bool) -> Result<XVal, VmError> {
         if self.nest >= VM_NESTING {
             return Err(VmError::TooDeep("an expression nested too deep"));
         }
         self.nest += 1;
-        let v = self.xeval_in(e);
+        let v = self.xeval_in(e, keep);
         self.nest -= 1;
         v
     }
 
-    fn xeval_in(&mut self, e: &XExpr) -> Result<XVal, VmError> {
+    fn xeval_in(&mut self, e: &XExpr, keep: bool) -> Result<XVal, VmError> {
         Ok(match e {
             XExpr::Num { value, text } => XVal::Num(literal(text, *value)),
             XExpr::Str { s } => XVal::Str(literal_codes(s)),
@@ -2455,6 +2463,10 @@ impl Vm<'_, '_> {
                         xbinary(assign_op(*other), cur, v)?
                     }
                 };
+                if !keep {
+                    self.set_element(&holder, &key, v)?;
+                    return Ok(XVal::Num(0.0));
+                }
                 self.set_element(&holder, &key, v.clone())?;
                 v
             }
@@ -2468,6 +2480,10 @@ impl Vm<'_, '_> {
                         xbinary(assign_op(*other), cur, v)?
                     }
                 };
+                if !keep {
+                    self.write_var(var, v)?;
+                    return Ok(XVal::Num(0.0));
+                }
                 self.write_var(var, v.clone())?;
                 // The value of an assignment is its right-most operand
                 // [documented: NVSE Expressions].

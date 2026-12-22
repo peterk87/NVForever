@@ -5072,6 +5072,30 @@ fn an_actor_out_of_the_cell_buffer_is_updated_every_two_minutes() {
 }
 
 #[test]
+fn effective_level_tracks_leader_changes_and_removal_on_the_same_pass() {
+    use fnv_ai::ProcessLevel::{Coming, High, Low, MidHigh};
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL, R_DOG]);
+    s.run(1.0);
+    let (leader, dog) = (FormId(R_TRAVEL), FormId(R_DOG));
+    for (priority, expected) in [(High, MidHigh), (Low, Low), (Coming, MidHigh), (MidHigh, MidHigh), (Low, Low), (High, MidHigh)] {
+        s.ai.set_level(&s.game, leader, priority);
+        let agent = &s.ai.agents[&dog];
+        for request in [High, Coming, MidHigh] {
+            assert_eq!(s.ai.level_with_leader(agent, request), request);
+        }
+        assert_eq!(s.ai.level_with_leader(agent, Low), expected);
+        let before = s.ai.level(dog);
+        assert_eq!(s.ai.set_level(&s.game, dog, Low), before != expected);
+        assert_eq!(s.ai.level(dog), expected);
+    }
+    s.ai.agents.remove(&leader);
+    assert_eq!(s.ai.level_with_leader(&s.ai.agents[&dog], Low), Low);
+    assert!(s.ai.set_level(&s.game, dog, Low));
+    assert!(!s.ai.set_level(&s.game, leader, Low));
+}
+
+#[test]
 fn a_follower_is_processed_at_least_as_often_as_its_leader() {
     let f = fixture();
     let mut s = sim(&f, &[R_TRAVEL, R_DOG]);

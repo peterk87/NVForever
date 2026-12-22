@@ -3066,9 +3066,9 @@ impl Core {
                     })
                 });
             let level = level_for(high, coming, buffered);
-            // Only Low can be promoted in Ai::with_leader. Always give it
-            // that chance, even if the previous level was also Low.
-            if previous == level && level != fnv_ai::ProcessLevel::Low {
+            // Compare the effective level with the agent already in hand. Even
+            // an unchanged Low request can change priority as a leader moves.
+            if previous == self.ai.level_with_leader(a, level) {
                 continue;
             }
             let was_high = previous == fnv_ai::ProcessLevel::High;
@@ -4352,9 +4352,8 @@ impl Core {
             // knocked out, also before the AI has let go of it (an update it skipped): a
             // body that fell is not seated (#7043). SetUnconscious alone keeps it (a
             // sleeper in bed, `RefExtra::fallen`).
-            let extra = game.extra.get(&r.actor);
-            let fallen = extra.is_some_and(|e| e.fallen());
-            r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0) && !fallen).map(|f| f.0);
+            let extra = std::cell::LazyCell::new(|| game.extra.get(&r.actor));
+            r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0) && !extra.is_some_and(|e| e.fallen())).map(|f| f.0);
             if agent.restarts != r.restarts {
                 r.restarts = agent.restarts;
                 r.restart = true;
@@ -4365,7 +4364,7 @@ impl Core {
             let still = agent.activity != Activity::Travelling && agent.walker.follower.is_none() && agent.using.is_none() && agent.talk.is_none() && !extra.is_some_and(|e| e.dead || e.out_cold());
             // The idle marker it stands at: a sandbox's, a Patrol point's it waits at, a
             // Use Item At's (`Ai::idle_marker`, #5544).
-            r.stand = still.then(|| self.ai.idle_marker(game, r.actor).and_then(|m| game.world.placed.get(m).map(|p| p.base)));
+            r.stand = still.then(|| agent.idle_marker(game).and_then(|m| game.world.placed.get(m).map(|p| p.base)));
             // Doors that open in place: when it starts waiting and when it walks on.
             match (agent.waiting_at, r.waiting) {
                 (Some(d), w) if w.is_none_or(|w| w.0 != d) => {

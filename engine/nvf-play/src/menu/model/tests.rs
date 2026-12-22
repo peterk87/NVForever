@@ -2205,3 +2205,33 @@ fn quantity_select_short_keys_setting_defaults_off_syncs_and_round_trips_ini() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn shown_row_keys_match_guarded_clicks_including_references_and_folders() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    let mut rows = vec![m.list(Side::Container).rows[1].clone(); 513];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.mods = (i % 3) as u8;
+        row.at = [None, Some(0.0), Some(-0.0), Some(f32::from_bits(0x7fc0_0001))][i % 4];
+        row.reference = (i % 7 == 0).then_some(FormId(BOX_REF));
+        row.folder = match i % 11 {
+            0 => Some(FolderRow::Open(Folder::Ysi(i as u32))),
+            1 => Some(FolderRow::Open(Folder::Keys)),
+            2 => Some(FolderRow::Back),
+            _ => None,
+        };
+    }
+    for n in [0, 1, 10, 47, 48, 49, 129, 513] {
+        let batch: Vec<_> = RowKey::for_list(&rows[..n]).collect();
+        assert_eq!(batch.len(), n);
+        for (i, key) in batch.iter().copied().enumerate() {
+            assert_eq!(Some(key), RowKey::at(&rows[..n], i));
+            assert_eq!(key.position_in(&rows[..n]), batch.iter().position(|&other| other == key));
+        }
+        let mut absent = RowKey::at(&rows, 1).unwrap();
+        absent.nth = 99_999;
+        assert_eq!(absent.position_in(&rows[..n]), None);
+    }
+}

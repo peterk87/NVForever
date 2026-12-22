@@ -670,7 +670,7 @@ pub enum Mode {
 
 /// What a row stands for: its units, the reference a corpse's dropped weapon is, and which of
 /// rows alike it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RowKey {
     pub units: Units,
     pub reference: Option<FormId>,
@@ -681,19 +681,54 @@ impl RowKey {
     /// The key of `rows[index]`.
     pub fn at(rows: &[Row], index: usize) -> Option<RowKey> {
         let row = rows.get(index)?;
+        Some(Self::for_row(row, |units, reference| {
+            rows[..index]
+                .iter()
+                .filter(|r| r.units() == units && r.reference == reference && !matches!(r.folder, Some(FolderRow::Open(Folder::Ysi(_)))))
+                .count() as u32
+        }))
+    }
+
+    fn for_row(row: &Row, occurrence: impl FnOnce(Units, Option<FormId>) -> u32) -> RowKey {
         let (units, reference) = (row.units(), row.reference);
         let nth = match row.folder {
             Some(FolderRow::Open(Folder::Ysi(id))) => 0x8000_0000 | id,
-            _ => rows[..index]
-                .iter()
-                .filter(|r| {
-                    r.units() == units
-                        && r.reference == reference
-                        && !matches!(r.folder, Some(FolderRow::Open(Folder::Ysi(_))))
-                })
-                .count() as u32,
+            _ => occurrence(units, reference),
         };
-        Some(RowKey { units, reference, nth })
+        RowKey { units, reference, nth }
+    }
+
+    /// First occurrence of this bookmark. Other keys never contribute to
+    /// its ordinal. A ySI folder gets its explicit number in for_row.
+    pub(crate) fn position_in(self, rows: &[Row]) -> Option<usize> {
+        let mut next = 0_u32;
+        rows.iter().position(|row| {
+            Self::for_row(row, |units, reference| {
+                let nth = next;
+                if units == self.units && reference == self.reference {
+                    next = next.wrapping_add(1);
+                }
+                nth
+            }) == self
+        })
+    }
+
+    /// Count equal rows once per list. A ySI folder has its own key and does
+    /// not consume a number. Small lists use the same scan as a single click.
+    pub(crate) fn for_list(rows: &[Row]) -> impl Iterator<Item = RowKey> + '_ {
+        let many = rows.len() >= 48;
+        let mut seen = bevy::platform::collections::HashMap::with_capacity(if many { rows.len() } else { 0 });
+        rows.iter().enumerate().map(move |(i, row)| {
+            if !many {
+                return Self::at(rows, i).expect("row from this slice");
+            }
+            Self::for_row(row, |units, reference| {
+                let next = seen.entry((units, reference)).or_insert(0_u32);
+                let nth = *next;
+                *next = nth.wrapping_add(1);
+                nth
+            })
+        })
     }
 }
 
