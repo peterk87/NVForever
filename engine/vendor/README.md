@@ -2092,9 +2092,17 @@ spaces from `SurfaceCapabilities::color_spaces`), that format is chosen and conf
 configured format and colour space are logged. Upstream prefers an sRGB format.
 `SurfaceData` keeps the SDR format and whether fp16 in scRGB is offered; `nvf_hdr_changed`
 compares the asked-for output with the configured format each frame, and a change
-reconfigures the surface at once (no restart). Test aids `NVF_PLAY_TEST_SDR_SURFACE=1`: the
+reconfigures the surface at once (no restart). Every reconfigure reads the surface's formats
+again (#9326: another screen may offer no fp16, or offer it again): `nvf_surface_formats` picks
+the format, `nvf_set_format` writes it into the configuration with its colour space and view
+format. `NVF_SURFACE_RECHECK` (set by nvforever when the window's monitor changes) and a change
+of `NVF_HDR_SURFACE` have the formats read again without a size change; `extract_windows` takes
+both once a frame into `ExtractedWindow::nvf_recheck` and `nvf_hdr_asked`, and
+`SurfaceData::reconfigure_pending` counts them, so DLSS-G is off first. `prepare_windows` marks
+an outdated surface whose format has to change instead of configuring it as it was. Test aids `NVF_PLAY_TEST_SDR_SURFACE=1`: the
 surface counts as offering no `Rgba16Float`; `NVF_PLAY_TEST_NO_SCRGB=1`: it offers
-`Rgba16Float` in plain sRGB only. The two functions' tests are in nvforever `hdr.rs`.
+`Rgba16Float` in plain sRGB only; `NVF_TEST_SDR_SURFACE` is the first aid switched during a run
+(nvforever `hdr.rs`). The functions' tests are in nvforever `hdr.rs`.
 
 MeshAllocator in-place reuse and dense index cache (`#4792`, `[design]`), marked
 `NVForever (#4792)` in `src/mesh/allocator.rs` and `src/slab_allocator.rs`:

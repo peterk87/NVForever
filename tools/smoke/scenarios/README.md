@@ -56,6 +56,7 @@ smoke command refuses to run.
   are set (NVIDIA's files: NVF_DLSS_DIR); `"!VAR"` skips it when that one is set.
   NVF_SMOKE_NVIDIA=1 says the machine runs NVIDIA's driver: checks of a known failure in
   that driver require it (a pass elsewhere would wrongly say the mark can go).
+  NVF_SMOKE_HDR=1 says the game's screen has HDR on, for checks that need an HDR surface.
 - `exit_known_failing` with `known_exit = <code>`: that exit code is a known bug (KNOWN,
   same syntax as `known_failing`); any other wrong code still fails (#5282).
 - `xpass_note = "…"`: printed beside each "now passes, drop its known_failing" line, for a
