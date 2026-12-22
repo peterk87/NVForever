@@ -27,8 +27,15 @@ Not built, and why:
 
 - **Short Burst / Long Burst** (flags 2 bits 9 and 11; 0 and 13 weapons): how many shots a
   burst is, is not documented; VATS mode's bursts come from the fire rate (vats-mode.md).
-- **Don't Use 1st / 3rd Person IS Animations** (63 and 44 weapons): which clip plays
-  instead is not documented; the aim clips are chosen by weapon type (animation.md).
+- **Don't Use 1st Person IS Animations** (63 weapons): built 2026-12-19 (#8381). It decides
+  whether the first-person arms play the down-the-sights clips while aimed; with it they
+  keep the hip clips and the view only zooms (camera.md §4.1) [documented: GECK wiki
+  Weapons, "the player will not use the weapon's iron sight animation in 1st person
+  mode"; hypothesis: that the flag, not the model's sighting node, is what decides;
+  observer check 8381]. Read as `fnv_actor::records::Weapon::no_first_person_is`.
+- **Don't Use 3rd Person IS Animations** (44 weapons): which clip plays instead is not
+  documented; the third-person body always plays the down-the-sights clips (camera.md
+  §4.1).
 - **Hide Backpack** (16 weapons over the masters): built 2026-10-24 (weapon-data-fields.md
   §7). This note said there was nothing to hide; 4 ARMO and 7 ARMA use the Backpack slot
   (the power armours' backpack addons, the flamer and Rock-It hoses, `NVSlaveBackpack`)
