@@ -4141,6 +4141,34 @@ impl GameSnapshot {
         Ok(())
     }
 
+    /// Drop the references of explosions (`EXPL` base) made at run time, live or deleted,
+    /// with what is kept by their FormIDs: no blast outlives a load, and saves from before
+    /// #9550 hold every one a script ever placed, tens of thousands in a player's save. A
+    /// script variable still holding one then names no reference. A load calls it before
+    /// `World::restore`. Returns how many went.
+    pub fn drop_explosions(&mut self, forms: &fnv_sim::FormStore) -> usize {
+        let blast = |id: FormId, base: FormId| id.is_dynamic() && forms.sig(base) == Some(*b"EXPL");
+        let sim = &mut self.sim;
+        let gone: BTreeSet<FormId> = sim.refs.iter().map(|(&id, r)| (id, r.base))
+            .chain(sim.deleted_created.iter().map(|(&id, &base)| (id, base)))
+            .filter(|&(id, base)| blast(id, base)).map(|(id, _)| id).collect();
+        if gone.is_empty() {
+            return 0;
+        }
+        sim.refs.retain(|id, _| !gone.contains(id));
+        sim.deleted_created.retain(|id, _| !gone.contains(id));
+        sim.ref_levels.retain(|id, _| !gone.contains(id));
+        self.extra.retain(|id, _| !gone.contains(id));
+        self.nx.0.retain(|id, _| !gone.contains(id));
+        self.moved.retain(|id| !gone.contains(id));
+        self.pending_onload.retain(|id| !gone.contains(id));
+        self.restored_onload.retain(|id| !gone.contains(id));
+        self.queued_ref_events.retain(|(id, ..)| !gone.contains(id));
+        self.fade_moves.retain(|id, _| !gone.contains(id));
+        self.fading_out.retain(|id| !gone.contains(id));
+        gone.len()
+    }
+
     /// After a save made with another load order was remapped (`fnv_save::remap_json`,
     /// docs/design/save-load.md §4.1): drop what stands on forms of plugins no longer
     /// loaded (`gone`), where a field and not a key names them. References whose base form
@@ -12451,7 +12479,7 @@ impl<'a> Game<'a> {
             lambdas: self.lambdas.iter().map(|d| SavedLambda { handle: Some(d.handle), unit: d.key.clone(), lambda: Arc::clone(&d.lambda), inst: d.inst }).collect(),
             // A created reference deleted since keeps no variables: its FormID is not
             // used again, so they could never be read.
-            nx: crate::nvse_nx::NxVars(self.nx.0.iter().filter(|(id, _)| !sim.deleted_created.contains_key(id) && !self.world.is_transient_reference(**id)).map(|(k, v)| (*k, v.clone())).collect()),
+            nx: crate::nvse_nx::NxVars(self.nx.0.iter().filter(|(id, _)| !sim.deleted_created.contains_key(id) && !self.world.is_transient_reference(**id) && !self.world.spent_explosion(**id)).map(|(k, v)| (*k, v.clone())).collect()),
             extender_saved: None,
             // Persistence changes are session only [observed: o46e2_setpersistent_reload_7902].
             persistent_overrides: BTreeMap::new(),
@@ -12462,12 +12490,12 @@ impl<'a> Game<'a> {
                     InstKey::Ref { reference } | InstKey::Item { holder: reference, .. } => !self.world.is_transient_reference(reference),
                     _ => true,
                 }).map(|(k, v)| (*k, v.clone())).collect(),
-            extra: extra.unwrap_or_else(|| if omitted_misc.is_empty() && !self.world.has_transient_references() {
+            extra: extra.unwrap_or_else(|| if omitted_misc.is_empty() && !self.world.has_transient_references() && !self.extra.refs.keys().any(|id| self.world.spent_explosion(*id)) {
                 // No temporary references to drop. Clone the tree directly
                 // without first collecting its large values in a scratch Vec.
                 self.extra.refs.clone()
             } else {
-                self.extra.refs.iter().filter(|(id, _)| !omitted_misc.contains(*id) && !self.world.is_transient_reference(**id)).map(|(&id, e)| (id, e.clone())).collect()
+                self.extra.refs.iter().filter(|(id, _)| !omitted_misc.contains(*id) && !self.world.is_transient_reference(**id) && !self.world.spent_explosion(**id)).map(|(&id, e)| (id, e.clone())).collect()
             }),
             player: self.player.clone(),
             form_lists: self.form_lists.clone(),

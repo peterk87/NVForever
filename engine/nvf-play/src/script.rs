@@ -1103,6 +1103,10 @@ impl Runtime {
                 *pos = p.wrapping_add(jump).to_string();
             }
         }
+        let blasts = s.drop_explosions(sim.forms);
+        if blasts > 0 {
+            info!("load: {blasts} references of explosions long over left out");
+        }
         let world = World::restore(sim.forms, sim.refs, &s.sim)?;
         // Moves the save caught during their fade are made as the game restores: those
         // references are redrawn too, changed by the save or not.

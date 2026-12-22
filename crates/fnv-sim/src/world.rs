@@ -470,7 +470,9 @@ pub struct Snapshot {
     /// keep the whole entries in `refs`). It still grows by one small entry (about 26
     /// bytes of JSON against about 148 for a whole entry) per created reference deleted
     /// over a playthrough: the FormIDs are never given again, and a script variable may
-    /// still hold one [decision: kept rather than forgotten, #1002].
+    /// still hold one [decision: kept rather than forgotten, #1002]. An explosion's
+    /// (`EXPL` base) is forgotten: a script can set one off every frame, thousands in a few
+    /// minutes, and a blast that is over has nothing left to answer for [design, #9550].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deleted_created: BTreeMap<FormId, FormId>,
     /// The inventory sources of references created at run time ([`World::give_items_of`]:
@@ -3671,13 +3673,15 @@ impl<'a> World<'a> {
     /// shot that is over) is kept as its FormID and base form only, not its whole state,
     /// so saves do not grow with every item dropped and picked up (#1002) [hypothesis: the
     /// original drops them too; its save M held 574 created forms while its next created
-    /// FormID was 0xFF00155E, save-files.md §6.3].
+    /// FormID was 0xFF00155E, save-files.md §6.3]. A blast that is over leaves nothing
+    /// (`Snapshot::deleted_created`, #9550).
     pub fn snapshot(&self) -> Snapshot {
         let gone = |id: &FormId, s: &RefState| id.is_dynamic() && s.deleted();
         let mut deleted_created = self.deleted_created.clone();
         deleted_created.retain(|id, _| !self.transient_refs.contains(id));
         deleted_created.extend(self.created().filter(|(id, s)| !self.transient_refs.contains(id) && gone(id, s)).map(|(id, s)| (id, s.base)));
-        let kept = |id: &FormId| !self.transient_refs.contains(id) && !deleted_created.contains_key(id);
+        deleted_created.retain(|_, base| self.forms.sig(*base) != Some(*b"EXPL"));
+        let kept = |id: &FormId| !self.transient_refs.contains(id) && !deleted_created.contains_key(id) && !self.refs.get(id).is_some_and(|s| gone(id, s));
         let (clock_hour, clock_days_passed) = self.fine_clock.saved();
         // changed() already walks the FormID index in order. Let BTreeMap
         // bulk-load sorted input instead of sorting large, cloned RefStates.
@@ -3708,6 +3712,12 @@ impl<'a> World<'a> {
             default_open: self.default_open.iter().filter(|(id, _)| kept(id)).map(|(&k, &v)| (k, v)).collect(),
             deleted_created,
         }
+    }
+
+    /// Whether `id` is the reference of an explosion that is over: made at run time from
+    /// an `EXPL` base, and deleted. A save keeps nothing of it ([`World::snapshot`]).
+    pub fn spent_explosion(&self, id: FormId) -> bool {
+        id.is_dynamic() && self.refs.get(&id).is_some_and(|s| s.deleted() && self.forms.sig(s.base) == Some(*b"EXPL"))
     }
 
     /// Take what lasts for the session and not in a save ([`WorldSession`]), to hand it

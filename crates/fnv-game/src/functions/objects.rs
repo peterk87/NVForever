@@ -113,14 +113,14 @@ pub fn place_at_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let (refs, each) = if is_item(g, base) { (1, count) } else { (count, 1) };
     // A placed explosion goes off where it is placed [observed: jip-hits and showoff1, a
     // MineFragExplosion PlaceAtMe'd at the player hit the player; hypothesis: that it is
-    // nobody's blast].
+    // nobody's blast]. Its reference is the blast's own and goes with it (#9550).
     let explodes = g.data.sig(base) == Some(*b"EXPL");
     let mut last = None;
     for _ in 0..refs {
         let r = g.place_scene_base(base, cell, pos, rot, each)?;
         note_created(g, r);
         if explodes {
-            g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at: pos, source: Some(at) });
+            g.combat_requests.push(crate::combat::CombatRequest::Explode { explosion: base, at: pos, source: Some(at), placed: r });
         }
         last = Some(r);
     }

@@ -76,6 +76,9 @@ pub struct LiveExplosion {
     pub radius: f32,
     /// `Game::time` it goes at.
     pub until: f64,
+    /// PlaceAtMe made it, and told the engine of it, which is told when it goes too
+    /// ([`Game::remove_placed_explosion`]).
+    pub placed: bool,
 }
 
 /// This batch's session state (not saved).
@@ -87,6 +90,8 @@ pub struct State {
     pub pause_asks: u64,
     pub pause_mode: u8,
     pub explosions: HashMap<FormId, LiveExplosion>,
+    /// [`Game::take_removed_explosions`].
+    pub(crate) removed: Vec<FormId>,
     /// SetForceDrawHitscanProjectiles: hitscan shots drawn as in VATS.
     pub force_draw_hitscan: bool,
     /// SetProjectileTracerChanceOverride: `Some(false)` never a tracer, `Some(true)` always
@@ -114,10 +119,43 @@ impl Game<'_> {
         let cell = source.and_then(|s| self.cell_of(s)).or_else(|| self.cell_of(FormId::PLAYER_REF));
         let place_base = self.unclone(base);
         let r = self.world.place(place_base, cell, at, [0.0; 3], 1).ok()?;
+        self.note_live_explosion(r, base, source, radius, false);
+        Some(r)
+    }
+
+    fn note_live_explosion(&mut self, r: FormId, base: FormId, source: Option<FormId>, radius: f32, placed: bool) {
         let radius = self.explosion_radius_override(base).unwrap_or(radius);
         let until = self.time + self.cfg.frame_seconds;
-        self.showoff.b5.explosions.insert(r, LiveExplosion { source, radius, until });
-        Some(r)
+        self.showoff.b5.explosions.insert(r, LiveExplosion { source, radius, until, placed });
+    }
+
+    /// The blast of an explosion a script placed (`CombatRequest::Explode`): the reference
+    /// `placed`, which PlaceAtMe returned, is the blast's live reference, and goes after the
+    /// blast's frame as any blast's does [hypothesis, observer check
+    /// 9550-placed-explosion-reference: that the two are one, and when it goes]. When the
+    /// script has removed it since, the blast gets one of its own ([`Game::explosion_placed`]).
+    pub fn placed_explosion_goes_off(&mut self, placed: FormId, base: FormId, source: Option<FormId>, at: [f32; 3], radius: f32) -> Option<FormId> {
+        if self.world.peek(placed).is_none_or(|s| s.deleted()) {
+            return self.explosion_placed(base, source, at, radius);
+        }
+        self.note_live_explosion(placed, base, source, radius, true);
+        Some(placed)
+    }
+
+    /// The reference PlaceAtMe made for an explosion goes: its blast is over, or was
+    /// dropped before it went off. The value a script holds still names it (deleted) until
+    /// a load. The engine is told ([`Game::take_removed_explosions`]).
+    pub fn remove_placed_explosion(&mut self, r: FormId) {
+        self.showoff.b5.explosions.remove(&r);
+        if self.world.peek(r).is_some_and(|s| !s.deleted()) && self.world.set_deleted(r, true).is_ok() {
+            self.showoff.b5.removed.push(r);
+        }
+    }
+
+    /// The placed explosions' references removed since the last call, for the engine to
+    /// take away any collision it made for them when they were placed.
+    pub fn take_removed_explosions(&mut self) -> Vec<FormId> {
+        std::mem::take(&mut self.showoff.b5.removed)
     }
 
     /// A live explosion's radius as a script left it.
@@ -137,10 +175,16 @@ impl Game<'_> {
         // With no live explosions nothing can be past its frame, so the list of those
         // to remove is only built when there is one to build.
         if !self.showoff.b5.explosions.is_empty() {
-            let gone: Vec<FormId> = self.showoff.b5.explosions.iter().filter(|(_, e)| e.until <= now).map(|(r, _)| *r).collect();
-            for r in gone {
-                self.showoff.b5.explosions.remove(&r);
-                let _ = self.world.set_deleted(r, true);
+            // In FormID order: a removal can be told to the engine, and a map's order varies.
+            let mut gone: Vec<(FormId, bool)> = self.showoff.b5.explosions.iter().filter(|(_, e)| e.until <= now).map(|(r, e)| (*r, e.placed)).collect();
+            gone.sort_unstable();
+            for (r, placed) in gone {
+                if placed {
+                    self.remove_placed_explosion(r);
+                } else {
+                    self.showoff.b5.explosions.remove(&r);
+                    let _ = self.world.set_deleted(r, true);
+                }
             }
         }
         let rot = self.world.peek(FormId::PLAYER_REF).map(|s| s.rot);
