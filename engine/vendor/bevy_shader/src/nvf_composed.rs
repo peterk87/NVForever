@@ -137,7 +137,16 @@ impl ComposedStore {
             total += wgsl.len();
             total <= MAX_BYTES
         });
-        let mut out = Vec::with_capacity(total + 1024);
+        // Reserve the kept entries, including keys and dependencies. Even a small
+        // set of dependencies can otherwise double a multi-megabyte allocation.
+        let mut size = MAGIC.len() + 4 + PRODUCER.len() + 8 + 4;
+        for (key, wgsl, _, deps) in &kept {
+            size += 4 + key.len() + 4 + wgsl.len() + 8 + 4;
+            for (path, hash) in deps.iter() {
+                size += 4 + path.len() + 1 + if hash.is_some() { 8 } else { 0 };
+            }
+        }
+        let mut out = Vec::with_capacity(size);
         out.extend_from_slice(MAGIC);
         put_str(&mut out, PRODUCER);
         out.extend_from_slice(&self.run.to_le_bytes());
@@ -158,6 +167,7 @@ impl ComposedStore {
                 }
             }
         }
+        debug_assert_eq!(out.len(), size);
         out
     }
 
@@ -251,9 +261,9 @@ impl<'a> Reader<'a> {
     fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
-    fn str(&mut self) -> Option<String> {
+    fn str(&mut self) -> Option<&'a str> {
         let n = self.u32()? as usize;
-        String::from_utf8(self.take(n)?.to_vec()).ok()
+        core::str::from_utf8(self.take(n)?).ok()
     }
 }
 
@@ -266,13 +276,14 @@ fn decode(bytes: &[u8]) -> Option<(HashMap<String, Vec<Entry>>, u64)> {
     let count = r.u32()?;
     let mut entries = HashMap::default();
     for _ in 0..count {
-        let key = r.str()?;
+        let key = String::from(r.str()?);
+        // Arc::from copies the validated slice directly into its shared allocation.
         let wgsl = r.str()?;
         let used = r.u64()?;
         let n = r.u32()?;
         let mut deps = Vec::new();
         for _ in 0..n {
-            let path = r.str()?;
+            let path = String::from(r.str()?);
             let hash = match r.take(1)?[0] {
                 1 => Some(r.u64()?),
                 0 => None,
@@ -354,6 +365,23 @@ mod tests {
                 .is_some()
         );
         assert!(next.changed(), "using an entry marks it for the next save");
+    }
+
+    #[test]
+    fn a_large_dependency_table_round_trips_without_growing_the_output() {
+        let store = ComposedStore::default();
+        let deps: ComposedDeps = (0..1024)
+            .map(|i| (alloc::format!("dir/模块_{i}"), (i % 2 == 0).then_some(i)))
+            .collect();
+        store.put("k".into(), "shader_body".into(), deps);
+        let bytes = store.to_bytes();
+        assert_eq!(bytes.len(), bytes.capacity());
+        let copy = ComposedStore::from_bytes(&bytes);
+        assert_eq!(copy.len(), 1);
+        let mut corrupt = bytes;
+        let pos = corrupt.windows(11).position(|s| s == b"shader_body").unwrap();
+        corrupt[pos] = 0xff;
+        assert!(ComposedStore::from_bytes(&corrupt).is_empty());
     }
 
     #[test]

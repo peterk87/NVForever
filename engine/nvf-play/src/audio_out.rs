@@ -446,7 +446,25 @@ impl Iterator for Gain {
     }
 }
 
-impl Source for Gain {
+/// The five permanent buses already have the mixer's rate and stereo layout.
+/// Route them through one rodio adapter. Keep the category order and the
+/// per-sample gain and meter updates, including during silence.
+struct CategoryMix(Vec<Gain>);
+
+impl Iterator for CategoryMix {
+    type Item = rodio::Sample;
+
+    #[inline]
+    fn next(&mut self) -> Option<rodio::Sample> {
+        let mut sum = 0.0;
+        for gain in &mut self.0 {
+            sum += gain.next().unwrap_or(0.0);
+        }
+        Some(sum)
+    }
+}
+
+impl Source for CategoryMix {
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -718,11 +736,13 @@ impl AudioOut {
     fn new(volumes: &SoundVolumes) -> (AudioOut, std::sync::mpsc::Receiver<Command>) {
         let new_mixer = || rodio::mixer::mixer(NonZero::new(CHANNELS).unwrap(), NonZero::new(RATE).unwrap());
         let (mixer, source) = new_mixer();
+        let mut gains = Vec::with_capacity(SoundCategory::ALL.len());
         let categories = SoundCategory::ALL.map(|c| {
             let (m, s) = new_mixer();
-            mixer.add(Gain::new(s, volumes.clone(), c));
+            gains.push(Gain::new(s, volumes.clone(), c));
             m
         });
+        mixer.add(CategoryMix(gains));
         let (tx, rx) = channel();
         let bus = Arc::new(Mutex::new(MixBus::new(source)));
         (AudioOut { mixer, categories, watcher: tx, stats: Arc::new(Stats::default()), bus, muted: false }, rx)
@@ -2218,6 +2238,23 @@ mod tests {
         assert_eq!(volumes.master(), 1.0);
         assert_eq!(SoundCategory::ALL.map(|c| volumes.get(c)), [0.6, 0.5, 0.6, 1.0, 0.5], "music, footstep, voice, effects, radio");
         assert!((volumes.gain(SoundCategory::Music) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn categories_stay_in_order_and_accept_sounds_after_silence() {
+        let volumes = SoundVolumes::default();
+        let (out, _rx) = AudioOut::new(&volumes);
+        let mut bus = out.bus.lock().unwrap();
+        assert!(bus.source.by_ref().take(512).all(|s| s == 0.0));
+        let mut expected = 0.0_f32;
+        for c in SoundCategory::ALL {
+            let x = [0.1, -0.25, 0.11, -0.13, 0.14][c.index()];
+            let stereo = vec![x, -x];
+            out.category_mixer(c).add(SamplesBuffer::new(NonZero::new(CHANNELS).unwrap(), NonZero::new(RATE).unwrap(), stereo));
+            expected += x * volumes.gain(c);
+        }
+        let output: Vec<_> = bus.source.by_ref().take(4).collect();
+        assert_eq!(output, [expected, -expected, 0.0, 0.0]);
     }
 
     #[test]

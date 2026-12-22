@@ -1869,7 +1869,19 @@ impl IconUploads {
             return false;
         }
         let mut parts = path.split(['\\', '/']);
-        if !["textures", "interface", "icons", "pipboyimages"].iter().all(|&p| parts.next() == Some(p)) {
+        // The five expansions put their DDS files directly in a separate
+        // icons folder. The four pre-order packs prefix the stock layout.
+        let item = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("textures"), Some("interface"), Some("icons"), Some("pipboyimages")) => true,
+            (Some("textures"), Some("nvdlc01" | "nvdlc02" | "nvdlc03" | "nvdlc04" | "nvdlc05"), Some("interface"), Some("icons")) => {
+                parts.next().is_some_and(|file| file.ends_with(".dds")) && parts.next().is_none()
+            }
+            (Some("textures"), Some("nvdlcpre1" | "nvdlcpre2" | "nvdlcpre3" | "nvdlcpre4"), Some("interface"), Some("icons")) => {
+                parts.next() == Some("pipboyimages")
+            }
+            _ => false,
+        };
+        if !item {
             return false;
         }
         self.count -= 1;
@@ -2206,6 +2218,28 @@ pub(crate) mod tests {
         assert!(!world.run_system_once(move |mut r: Rewrite| r.line(shown, 1, &g, &l, 0.0)).unwrap());
         let (g, l) = (sharp(None), line(&f, "8"));
         assert!(!world.run_system_once(move |mut r: Rewrite| r.line(shown, 0, &g, &l, 0.0)).unwrap());
+    }
+
+    #[test]
+    fn dlc_item_icons_share_the_same_paint_allowance() {
+        let mut uploads = IconUploads::for_paint(true);
+        for path in [
+            r"NVDLC05\interface\map\large.dds",
+            r"NVDLC05\interface\icons\map\large.dds",
+            r"NVDLC05\interface\icons\not_a_texture.txt",
+            r"NVDLC05extra\interface\icons\large.dds",
+            r"NVDLCPre2\interface\icons\pipboyimages2\other.dds",
+        ] {
+            assert!(!uploads.take(&own_texture(path), 64 << 10));
+        }
+        for path in [
+            r"NVDLC05\interface\icons\NVDLC05weapons_lil_devil.dds",
+            r"nvdlc03/interface/icons/NVDLC03apparel_patient_gown.dds",
+            r"NVDLCPre2\interface\icons\pipboyimages\weapons\item.dds",
+        ] {
+            assert!(uploads.take(&own_texture(path), 256 << 10));
+        }
+        assert!(!uploads.take(&own_texture(r"interface\icons\pipboyimages\weapons\item.dds"), 1));
     }
 
     #[test]

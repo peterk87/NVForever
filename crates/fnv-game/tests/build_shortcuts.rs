@@ -324,6 +324,12 @@ fn the_shortcuts_give_what_the_long_way_gives() {
         let fast = GameData::build(&lo, &schema, table.clone(), &j, &refs);
         let slow = GameData::build_the_long_way(&lo, &schema, table.clone(), &j, &refs);
         assert_fixture(&fast);
+        let play = GameData::build_for_play(&lo, &schema, table.clone(), &j, &refs);
+        for code in -1..=132 {
+            let want = fast.forms_of_type(code);
+            assert_eq!(play.forms_of_type(code), want, "{mode:?}: type {code}");
+            assert_eq!(play.forms_of_type(code), want, "{mode:?}: repeated type {code}");
+        }
         assert_eq!(fast.issues.count("script_compiled_from_source"), from_source, "{mode:?}");
         assert_eq!(fast.issues.count("script_source_does_not_compile"), not_compiled, "{mode:?}");
         let (a, b) = (digest::lines(&fast), digest::lines(&slow));

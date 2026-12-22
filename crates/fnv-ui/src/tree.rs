@@ -807,7 +807,9 @@ pub struct Ui {
     pub game_strings_read: BTreeMap<String, bool>,
     /// What the game's own code last wrote to a tile's trait, for the writes it makes only
     /// when its value changes, so a script's value in between lasts (`Ui::write_changed`).
-    code_written: HashMap<(TileId, String), Value>,
+    /// Look up the borrowed name first. A list can repeat the same marker on hundreds
+    /// of tiles every frame. Keep the exact spelling, including for case aliases.
+    code_written: HashMap<String, IndexMap<TileId, Value>>,
     /// Traits seeded at menu build time before the first [`Ui::write_changed`] runs: maps
     /// `(tile, trait)` to the write serial of the seed so a startup script override written
     /// before the first frame is preserved when `write_changed` runs for the first time [design].
@@ -877,18 +879,24 @@ impl Ui {
         if !self.is_live(tile) {
             return;
         }
-        let key = (tile, name.to_string());
-        if self.code_written.get(&key) == Some(&v) {
+        if self.code_written.get(name).and_then(|rows| rows.get(&tile)) == Some(&v) {
             return;
         }
-        if let Some(seed_serial) = self.code_seeded.remove(&key) {
-            if self.trait_write_serial(tile, name) != Some(seed_serial) {
-                self.code_written.insert(key, v);
-                return;
-            }
+        let may_write = self.code_seeded.is_empty()
+            || self
+                .code_seeded
+                .remove(&(tile, name.to_string()))
+                .is_none_or(|serial| self.trait_write_serial(tile, name) == Some(serial));
+        if may_write {
+            self.set_trait(tile, name, v.clone());
         }
-        self.set_trait(tile, name, v.clone());
-        self.code_written.insert(key, v);
+        if let Some(rows) = self.code_written.get_mut(name) {
+            rows.insert(tile, v);
+        } else {
+            let mut rows = IndexMap::default();
+            rows.insert(tile, v);
+            self.code_written.insert(name.to_string(), rows);
+        }
     }
 
     /// The tile; for an id kept past its tile's unloading a dead tile (not `live`, no
@@ -1577,7 +1585,18 @@ impl Ui {
         if !self.uio_tiles.is_empty() || !self.code_written.is_empty() || !self.code_seeded.is_empty() {
             let gone: IndexSet<TileId> = gone.into_iter().collect();
             self.uio_tiles.retain(|t| !gone.contains(t));
-            self.code_written.retain(|(t, _), _| !gone.contains(t));
+            self.code_written.retain(|_, rows| {
+                // Removing one list row should visit its few children, not every
+                // surviving row. Still scan once when unloading a whole menu.
+                if gone.len() < rows.len() {
+                    for t in &gone {
+                        rows.remove(t);
+                    }
+                } else {
+                    rows.retain(|t, _| !gone.contains(t));
+                }
+                !rows.is_empty()
+            });
             self.code_seeded.retain(|(t, _), _| !gone.contains(t));
         }
         self.gen += 1;
@@ -3543,6 +3562,25 @@ mod write_serial_tests {
         assert_eq!(ui.trait_write_serial(screen, "y"), None);
         assert_eq!(ui.last_write_serial, u64::MAX);
     }
+    #[test]
+    fn changed_only_writes_keep_their_exact_spelling_and_respect_seed_overrides() {
+        let mut ui = Ui::new();
+        let tile = ui.screen();
+        ui.seed_code_trait(tile, "_mark", Value::Num(1.0));
+        ui.set_trait(tile, "_mark", Value::Num(9.0));
+        let script = ui.trait_write_serial(tile, "_mark");
+        ui.write_changed(tile, "_mark", Value::Num(1.0));
+        ui.write_changed(tile, "_mark", Value::Num(1.0));
+        assert_eq!(ui.trait_write_serial(tile, "_mark"), script);
+        assert_eq!(ui.tile(tile).get("_mark"), Some(&Value::Num(9.0)));
+        ui.write_changed(tile, "_Mark", Value::Num(1.0));
+        assert_ne!(ui.trait_write_serial(tile, "_mark"), script);
+        assert_eq!(ui.tile(tile).get("_mark"), Some(&Value::Num(1.0)));
+        ui.set_trait(tile, "_mark", Value::Num(7.0));
+        ui.write_changed(tile, "_mark", Value::Num(1.0));
+        assert_eq!(ui.tile(tile).get("_mark"), Some(&Value::Num(7.0)));
+    }
+
     #[test]
     fn conditional_batch_rejects_an_equal_external_writer_without_partial_values() {
         let mut ui=Ui::new();let tile=ui.screen();

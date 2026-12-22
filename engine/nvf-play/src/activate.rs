@@ -1834,10 +1834,12 @@ pub fn sync_visuals(
     index: Option<Res<VisualRootCache>>,
 ) {
     let script = script.as_deref();
-    let mut present: HashMap<u32, bool> = HashMap::new();
-    for (r, mut v) in &mut visuals.p0() {
-        if !*present.entry(r.0).or_insert_with(|| drawn(&sim, script, r.0)) {
-            v.set_if_neq(Visibility::Hidden);
+    if crate::visual_root_cache::may_have_additions(index.as_ref()) {
+        let mut present: HashMap<u32, bool> = HashMap::new();
+        for (r, mut v) in &mut visuals.p0() {
+            if !*present.entry(r.0).or_insert_with(|| drawn(&sim, script, r.0)) {
+                v.set_if_neq(Visibility::Hidden);
+            }
         }
     }
     let mut changed: HashMap<u32, (usize, bool)> = HashMap::new();

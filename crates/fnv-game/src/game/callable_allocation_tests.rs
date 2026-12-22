@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn shared_locals_preserve_absent_zero_sparse_and_restored_slots_in_order() {
+    let mut expected = BTreeMap::from([(0u16, Value::Num(0.0)), (127, Value::Num(1.0)), (128, Value::Num(2.0)), (u16::MAX, Value::Num(3.0))]);
+    let mut actual = CaptureVars::from(expected.clone());
+    assert_eq!(actual.get(1), None);
+    assert_eq!(actual.get(0), Some(Value::Num(0.0)));
+    for step in 0..2048 {
+        let i = [0, 1, 17, 101, 126, 127, 128, 129, 300, 50000, u16::MAX][step % 11];
+        assert_eq!(actual.get(i), expected.get(&i).copied());
+        if step % 3 == 0 {
+            actual.remove(i);
+            expected.remove(&i);
+        } else {
+            let v = Value::Num(step as f64);
+            actual.insert(i, v);
+            expected.insert(i, v);
+        }
+        assert!(actual.iter().eq(expected.iter().map(|(&k, &v)| (k, v))));
+    }
+    let mut empty = CaptureVars::default();
+    empty.insert(u16::MAX, Value::Num(0.0));
+    assert!(empty.slots.is_empty());
+}
+
+#[test]
 fn exhausted_callable_regions_return_no_handle_before_adding_units_or_lambdas() {
     let (forms, refs, data) = fixture();
     let mut g = Game::new(
@@ -261,6 +285,49 @@ fn set_package_flag_uses_package_overrides_and_survives_same_run_session_only() 
     assert!(same_run.package_def(&p).unwrap().has(flags::ALWAYS_RUN));
     assert_eq!(same_run.package_def(&p).unwrap().location.map(|l| l.radius), Some(512));
     assert!(same_run.package_def(&made).is_none());
+}
+
+#[test]
+fn temporary_reference_index_checks_the_whole_pick_and_expires_with_the_handles() {
+    use fnv_sim::Pick;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let c = FormId::PLAYER_REF;
+    let item = FormId(0x1234);
+    let mut rows = Vec::new();
+    // Collide in the index, including across the transition from linear lookup.
+    for n in 0..40 {
+        let it = FormId(item.0 + n * 256);
+        rows.push((it, g.temp_ref(c, it)));
+    }
+    let picks = [
+        Pick::ANY,
+        Pick::row(None, 0),
+        Pick::row(Some(0.0), 0),
+        Pick::row(Some(-0.0), 0),
+        Pick::row(Some(f32::from_bits(0x7fc0_0001)), 9),
+        Pick::row(Some(f32::from_bits(0x7fc0_0002)), 9),
+        Pick::row(Some(0.0), 3),
+    ];
+    let ids = picks.map(|p| g.temp_ref_at(c, item, p));
+    assert_eq!(ids[0], rows[0].1);
+    for (i, &pick) in picks.iter().enumerate() {
+        assert!(!ids[..i].contains(&ids[i]));
+        assert_eq!(g.temp_ref_at(c, item, pick), ids[i]);
+    }
+    for &(it, id) in rows.iter().rev() {
+        assert_eq!(g.temp_ref(c, it), id);
+        assert_ne!(g.temp_ref(FormId(c.0 + 256), it), id);
+    }
+    g.expire_temp_refs();
+    for &(_, id) in &rows {
+        assert_eq!(g.temp_item(id), None);
+    }
+    for (n, &(it, _)) in rows.iter().rev().enumerate() {
+        let id = g.temp_ref(c, it);
+        assert_eq!(id, rows[n].1);
+        assert_eq!(g.temp_item(id), Some((c, it)));
+    }
 }
 
 #[test]

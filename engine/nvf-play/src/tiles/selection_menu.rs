@@ -992,18 +992,7 @@ pub fn mark_tiles<const CODE: u16>(ui: &mut Ui) {
     let Some(menu) = ui.menu(TRAIT_MENU) else {
         return;
     };
-    fnv_ui::input::mark_clip_windows(ui, menu);
-    let mut stack = vec![menu];
-    while let Some(t) = stack.pop() {
-        if !ui.is_live(t) {
-            continue;
-        }
-        let tile = ui.tile(t);
-        stack.extend(tile.children.iter().copied());
-        if !tile.get(OWN_ALPHA).is_some_and(Value::truthy) {
-            ui.set_trait(t, OWN_ALPHA, Value::Num(1.0));
-        }
-    }
+    fnv_ui::input::mark_windows_and_tiles(ui, menu, Some(OWN_ALPHA));
     set(
         ui,
         &format!("{LIST}/{}", list::HIGHLIGHT),

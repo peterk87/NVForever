@@ -2582,6 +2582,9 @@ pub struct Game<'a> {
     /// and item for each. Handles expire at the next frame [observed: probe
     /// loops/02, valid after the loop, invalid a frame later].
     temp_refs: Vec<(FormId, (FormId, FormId))>,
+    // Scratch for looking up an already issued handle. The vectors above
+    // and below remain the only owners of the handle and its pick.
+    temp_ref_index: TempRefIndex,
     /// NVFIM patch: which units each temporary reference stands for, by index with
     /// [`Game::temp_refs`]: [`fnv_sim::Pick::ANY`] for the whole stack (every reference made
     /// by [`Game::temp_ref`]), else one condition and set of mods (GetInvRefsForItem gives
@@ -4282,9 +4285,66 @@ struct LambdaDef<'a> {
     capture_slot: Option<usize>,
 }
 
+/// Mutable locals shared by sibling lambdas. Hot callbacks read and write
+/// the same small slot numbers thousands of times. Store the low slots
+/// directly, retaining an ordered map for higher or sparse indices.
+#[derive(Default)]
+struct CaptureVars {
+    slots: Vec<Option<Value>>,
+    high: BTreeMap<u16, Value>,
+}
+
+impl CaptureVars {
+    const DENSE_END: usize = 128;
+
+    fn get(&self, index: u16) -> Option<Value> {
+        let i = usize::from(index);
+        if i < Self::DENSE_END {
+            self.slots.get(i).copied().flatten()
+        } else {
+            self.high.get(&index).copied()
+        }
+    }
+
+    fn insert(&mut self, index: u16, value: Value) {
+        let i = usize::from(index);
+        if i < Self::DENSE_END {
+            if i >= self.slots.len() {
+                self.slots.resize(i + 1, None);
+            }
+            self.slots[i] = Some(value);
+        } else {
+            self.high.insert(index, value);
+        }
+    }
+
+    fn remove(&mut self, index: u16) {
+        if let Some(slot) = self.slots.get_mut(usize::from(index)) {
+            *slot = None;
+        } else {
+            self.high.remove(&index);
+        }
+    }
+
+    // Keep the same order when releasing arrays or restoring console locals.
+    fn iter(&self) -> impl Iterator<Item = (u16, Value)> + '_ {
+        self.slots.iter().enumerate().filter_map(|(i, v)| v.map(|v| (i as u16, v))).chain(self.high.iter().map(|(&i, &v)| (i, v)))
+    }
+}
+
+impl From<BTreeMap<u16, Value>> for CaptureVars {
+    fn from(vars: BTreeMap<u16, Value>) -> Self {
+        let mut result = Self::default();
+        for (i, v) in vars {
+            result.insert(i, v);
+        }
+        result
+    }
+}
+
 /// One shared capture slot in `Game::lambda_captures`.
 struct LambdaCapture<'a> {
-    vars: BTreeMap<u16, Value>,
+    vars: CaptureVars,
     /// Owning compiled unit for promoted `Locals::Temp` / stateless lambda captures,
     /// used to destroy `string_var` and release `array_var` locals when this slot is
     /// reclaimed. `None` for console snapshots whose locals remain owned by
@@ -4442,6 +4502,44 @@ pub struct RunCtx {
     pub quest: Option<FormId>,
 }
 
+/// With hundreds of inventory groups in one menu tick a full scan on
+/// every new reference is quadratic. Keep short chains of indices, adding
+/// each issued handle once. Sharing a bucket never implies the picks match.
+#[derive(Default)]
+struct TempRefIndex {
+    heads: Vec<u32>,
+    previous: Vec<u32>,
+}
+
+impl TempRefIndex {
+    fn bucket((container, item): (FormId, FormId)) -> usize {
+        ((container.0.rotate_left(3) ^ item.0) & 255) as usize
+    }
+
+    fn extend(&mut self, refs: &[(FormId, (FormId, FormId))]) {
+        self.heads.resize(256, 0);
+        for (i, &(_, pair)) in refs.iter().enumerate().skip(self.previous.len()) {
+            // One-based links, bounded by the temporary FormID range.
+            let head = &mut self.heads[Self::bucket(pair)];
+            self.previous.push(std::mem::replace(head, (i + 1) as u32));
+        }
+    }
+
+    fn candidates(&self, pair: (FormId, FormId)) -> impl Iterator<Item = usize> + '_ {
+        let mut link = self.heads[Self::bucket(pair)];
+        std::iter::from_fn(move || {
+            let i = link.checked_sub(1)? as usize;
+            link = self.previous[i];
+            Some(i)
+        })
+    }
+
+    fn clear(&mut self) {
+        self.heads.clear();
+        self.previous.clear();
+    }
+}
+
 type ConsoleSource<'a> = Result<(&'a Compiled, Vec<String>), String>;
 
 /// Maximum size in bytes of a trimmed KF ScriptLine [design].
@@ -4589,6 +4687,7 @@ impl<'a> Game<'a> {
             jip: Default::default(),
             debug_plugins: BTreeSet::new(),
             temp_refs: Vec::new(),
+            temp_ref_index: TempRefIndex::default(),
             temp_ref_picks: Vec::new(),
             inventory_order: Default::default(),
             list_edits: std::collections::HashMap::new(),
@@ -6660,7 +6759,7 @@ impl<'a> Game<'a> {
                             })
                         })
                         .map(|index| {
-                            let prev = self.lambda_captures.get(*slot).and_then(Option::as_ref).and_then(|c| c.vars.get(&index).copied());
+                            let prev = self.lambda_captures.get(*slot).and_then(Option::as_ref).and_then(|c| c.vars.get(index));
                             (index, prev)
                         })
                         .collect();
@@ -6726,7 +6825,7 @@ impl<'a> Game<'a> {
                             c.vars.insert(index, v);
                         }
                         None => {
-                            c.vars.remove(&index);
+                            c.vars.remove(index);
                         }
                     }
                 }
@@ -6943,9 +7042,26 @@ impl<'a> Game<'a> {
     /// NVFIM patch: [`Game::temp_ref`] for only the units `pick` names (one condition and
     /// set of mods), so scripts can read and move each group of a stack on its own.
     pub(crate) fn temp_ref_at(&mut self, container: FormId, item: FormId, pick: fnv_sim::Pick) -> FormId {
-        let same = |p: &fnv_sim::Pick| p.condition.map(f32::to_bits) == pick.condition.map(f32::to_bits) && p.mods == pick.mods;
-        if let Some((_, &(id, _))) = self.temp_refs.iter().enumerate().find(|&(i, (_, pair))| *pair == (container, item) && same(&self.temp_pick_at(i))) {
-            return id;
+        let pair = (container, item);
+        let indexed = self.temp_refs.len() >= 16;
+        if indexed {
+            self.temp_ref_index.extend(&self.temp_refs);
+        }
+        let same = |i| {
+            let p = self.temp_pick_at(i);
+            p.condition.map(f32::to_bits) == pick.condition.map(f32::to_bits) && p.mods == pick.mods
+        };
+        if !indexed {
+            if let Some((_, &(id, _))) = self.temp_refs.iter().enumerate().find(|&(i, (_, p))| *p == pair && same(i)) {
+                return id;
+            }
+        } else {
+            for i in self.temp_ref_index.candidates(pair) {
+                let (id, p) = self.temp_refs[i];
+                if p == pair && same(i) {
+                    return id;
+                }
+            }
         }
         let start = self.temp_refs.last().map_or(TEMP_REF_BASE, |(id, _)| id.0 + 1);
         let id = (start..BULLET_SNAP_SOUND_BASE)
@@ -6965,6 +7081,7 @@ impl<'a> Game<'a> {
             self.clear_reference_flag_overrides(self.temp_refs[index].0);
         }
         self.temp_refs.clear();
+        self.temp_ref_index.clear();
         self.temp_ref_picks.clear();
     }
 
@@ -12627,7 +12744,7 @@ impl<'a> Game<'a> {
     /// Deterministically allocate a capture slot for stateless lambdas, reusing the lowest
     /// free slot index (reclaiming unreferenced slots first) so `lambda_captures` stays bounded.
     fn alloc_lambda_capture(&mut self, vars: BTreeMap<u16, Value>, unit: Option<&'a Compiled>) -> usize {
-        let capture = LambdaCapture { vars, unit };
+        let capture = LambdaCapture { vars: vars.into(), unit };
         if let Some(slot) = self.lambda_captures.iter().position(Option::is_none) {
             self.lambda_captures[slot] = Some(capture);
             return slot;
@@ -12644,7 +12761,7 @@ impl<'a> Game<'a> {
 
     fn release_lambda_capture(&mut self, capture: LambdaCapture<'a>) {
         if let Some(unit) = capture.unit {
-            for (index, v) in capture.vars {
+            for (index, v) in capture.vars.iter() {
                 match unit.var_type(index) {
                     Some(VarType::Other(t)) if t == "string_var" => self.ext.destroy(v.num() as u32),
                     Some(VarType::Other(t)) if t == "array_var" => self.ext.release(&fnv_script::vm::XVal::Array(v.num() as u32)),
@@ -13042,7 +13159,7 @@ impl Host for Exec<'_, '_> {
             }
             (None, VarSlot::Local { index, .. }) => Ok(match &self.locals {
                 Locals::Temp(m) => m.get(&index).copied().unwrap_or_default(),
-                Locals::Shared(slot) => self.game.lambda_captures.get(*slot).and_then(Option::as_ref).and_then(|c| c.vars.get(&index)).copied().unwrap_or_default(),
+                Locals::Shared(slot) => self.game.lambda_captures.get(*slot).and_then(Option::as_ref).and_then(|c| c.vars.get(index)).unwrap_or_default(),
                 Locals::Console => self.game.console_locals.values.get(&index).copied().unwrap_or_default(),
                 Locals::Instance(k) => self.game.var(*k, index),
             }),
@@ -13412,7 +13529,7 @@ impl Host for Exec<'_, '_> {
                     Some(d) if d.inst.is_none() && d.unit.is_some_and(|u| std::ptr::eq(u, unit)) => {
                         if let Some(slot) = d.capture_slot {
                             if let Some(c) = self.game.lambda_captures.get_mut(slot).and_then(Option::as_mut) {
-                                c.vars = snap;
+                                c.vars = snap.into();
                             }
                             self.game.pin_lambda_capture(slot);
                             Some(slot)
@@ -13427,7 +13544,7 @@ impl Host for Exec<'_, '_> {
         };
         let r = self.game.run_function_with_seconds(f, on, args, caller, (ctx, self.seconds));
         if let Some(slot) = console_slot {
-            if let Some(c) = self.game.lambda_captures.get(slot).and_then(Option::as_ref).map(|c| c.vars.clone()) {
+            if let Some(c) = self.game.lambda_captures.get(slot).and_then(Option::as_ref).map(|c| c.vars.iter().collect()) {
                 self.game.console_locals.values = c;
             }
             self.game.unpin_lambda_capture(slot);

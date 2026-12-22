@@ -592,7 +592,57 @@ type LabelPath = Vec<(usize, usize)>;
 /// Dynamically visited `(label_number, path)` entries within a single block or loop-body scope.
 type LabelTable = Vec<(i32, LabelPath)>;
 
+/// Dispatch metadata borrowed from this VM's immutable function table.
+/// A bucket only proposes a key. Every hit checks the full name, ignoring
+/// ASCII case just as dispatch_name does. Nothing here holds a call result.
+#[derive(Clone, Copy)]
+struct CallRoute<'t> {
+    key: &'t str,
+    origin: &'t str,
+    stages: route::Stage,
+}
+
+#[derive(Default)]
+struct CallRoutes<'t>(Vec<Option<CallRoute<'t>>>);
+
+impl<'t> CallRoutes<'t> {
+    const SLOTS: usize = 64;
+
+    fn bucket(name: &str) -> usize {
+        let bytes = name.as_bytes();
+        let first = bytes.first().copied().unwrap_or(0).to_ascii_lowercase();
+        let last = bytes.last().copied().unwrap_or(0).to_ascii_lowercase();
+        (name.len().wrapping_mul(13) ^ usize::from(first) ^ (usize::from(last) << 1)) & (Self::SLOTS - 1)
+    }
+
+    fn resolve<'a>(&mut self, table: &'t FunctionTable, name: &str, buf: &'a mut [u8; 64], cache: bool)
+        -> (std::borrow::Cow<'a, str>, route::Stage, &'t str)
+    where
+        't: 'a,
+    {
+        let i = Self::bucket(name);
+        if let Some(Some(r)) = self.0.get(i) {
+            if r.key.eq_ignore_ascii_case(name) {
+                return (std::borrow::Cow::Borrowed(r.key), r.stages, r.origin);
+            }
+        }
+        let lower = dispatch_name(name, buf);
+        let stages = route::route(&lower);
+        let Some((key, row)) = table.unnumbered.get_key_value(lower.as_ref()) else {
+            return (lower, stages, "");
+        };
+        if cache {
+            if self.0.is_empty() {
+                self.0.resize(Self::SLOTS, None);
+            }
+            self.0[i] = Some(CallRoute { key, origin: &row.origin, stages });
+        }
+        (std::borrow::Cow::Borrowed(key), stages, &row.origin)
+    }
+}
+
 pub struct Vm<'t, 'h> {
+    routes: CallRoutes<'t>,
     table: &'t FunctionTable,
     host: &'h mut dyn Host,
     opts: RunOpts,
@@ -611,9 +661,12 @@ pub struct Vm<'t, 'h> {
     capture_last: bool,
     last_value: Option<XVal>,
     /// Current descent path of enclosing `Stmt::If` arms `(stmt_idx, arm_idx)` from the
-    /// active root (block root or active loop body root, where `arm_idx == arms.len()` means
+    /// block root (where `arm_idx == arms.len()` means
     /// `otherwise`), used to record the exact runtime-visited location of each `Stmt::Label`.
     if_path: LabelPath,
+    /// Labels in a loop use the suffix starting here. Reuse the path's
+    /// allocation across iterations without recording any outer arms.
+    if_root: usize,
     /// Dynamically visited `Label n` locations for the current block invocation: populated
     /// only when execution actually passes over `Stmt::Label { n }` (or seeded from the
     /// linear prefix of a `ScriptWait` resume point) [observed: 2026-12-08, xNVSE 6.4.9,
@@ -634,6 +687,7 @@ pub struct Vm<'t, 'h> {
 impl<'t, 'h> Vm<'t, 'h> {
     pub fn new(table: &'t FunctionTable, host: &'h mut dyn Host, opts: RunOpts) -> Self {
         Vm {
+            routes: CallRoutes::default(),
             table,
             host,
             opts,
@@ -645,6 +699,7 @@ impl<'t, 'h> Vm<'t, 'h> {
             capture_last: false,
             last_value: None,
             if_path: Vec::new(),
+            if_root: 0,
             labels: Vec::new(),
             loop_labels: Vec::new(),
             in_stray_arm: 0,
@@ -837,7 +892,8 @@ impl<'t, 'h> Vm<'t, 'h> {
     /// Jumps targeting a label visited inside this loop body trampoline iteratively within
     /// `body`; jumps targeting an outer loop or block label bubble up as `Flow::GoTo(n)`.
     fn run_loop_body(&mut self, body: &[Stmt]) -> Result<Flow, VmError> {
-        let prev_if_path = std::mem::take(&mut self.if_path);
+        let depth = self.if_path.len();
+        let prev_root = std::mem::replace(&mut self.if_root, depth);
         let prev_stray = std::mem::replace(&mut self.in_stray_arm, 0);
         self.loop_labels.push(Vec::new());
         let mut flow = self.list_from(body, false, 0);
@@ -845,12 +901,13 @@ impl<'t, 'h> Vm<'t, 'h> {
             let Some(path) = self.lookup_loop_label(n) else {
                 break;
             };
-            self.if_path.clear();
+            self.if_path.truncate(depth);
             flow = self.list_jump(body, false, &path);
         }
         self.loop_labels.pop();
         self.in_stray_arm = prev_stray;
-        self.if_path = prev_if_path;
+        self.if_path.truncate(depth);
+        self.if_root = prev_root;
         flow
     }
 
@@ -1127,7 +1184,7 @@ impl<'t, 'h> Vm<'t, 'h> {
                 }
                 Stmt::Label { n } => {
                     if self.in_stray_arm == 0 {
-                        let mut path = self.if_path.clone();
+                        let mut path = self.if_path[self.if_root..].to_vec();
                         path.push((i, 0));
                         self.record_label(*n, path);
                     }
@@ -1580,6 +1637,15 @@ impl XArray {
         self.entries.binary_search_by(|(e, _)| e.cmp(k))
     }
     pub fn get(&self, k: &XKey) -> Option<&XVal> {
+        // Lists are numbered from zero. Check the actual key, since float
+        // casts also accept fractions and saturate out-of-range numbers.
+        if let (ArrayKind::List, XKey::Num(n)) = (self.kind, k) {
+            if let Some((XKey::Num(key), value)) = self.entries.get(*n as usize) {
+                if key == n {
+                    return Some(value);
+                }
+            }
+        }
         self.find(k).ok().map(|i| &self.entries[i].1)
     }
     fn renumber(&mut self) {
@@ -2016,36 +2082,20 @@ fn literal_codes(s: &str) -> String {
     if !s.contains('%') {
         return s.to_string();
     }
-    let cs: Vec<char> = s.chars().collect();
+    let mut cs = s.chars().peekable();
     let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < cs.len() {
-        if cs[i] == '%' {
-            match cs.get(i + 1) {
-                Some('%') => {
-                    out.push_str("%%");
-                    i += 2;
-                    continue;
-                }
-                Some('q') => {
-                    out.push('"');
-                    i += 2;
-                    continue;
-                }
-                Some('r') => {
-                    out.push('\n');
-                    i += 2;
-                    continue;
-                }
-                Some('e') => {
-                    i += 2;
-                    continue;
-                }
-                _ => {}
+    while let Some(c) = cs.next() {
+        match (c, cs.peek()) {
+            ('%', Some('%')) => out.push_str("%%"),
+            ('%', Some('q')) => out.push('"'),
+            ('%', Some('r')) => out.push('\n'),
+            ('%', Some('e')) => {}
+            _ => {
+                out.push(c);
+                continue;
             }
         }
-        out.push(cs[i]);
-        i += 1;
+        cs.next();
     }
     out
 }
@@ -2614,6 +2664,10 @@ impl Vm<'_, '_> {
     /// string map [documented: Ar Map]; a list's key is a whole position.
     fn key_for(&mut self, id: u32, k: &XVal) -> Result<XKey, VmError> {
         let kind = self.store()?.array(id).map(|a| a.kind).ok_or_else(|| VmError::Type("[] of an empty array variable".into()))?;
+        Self::array_key(kind, k)
+    }
+
+    fn array_key(kind: ArrayKind, k: &XVal) -> Result<XKey, VmError> {
         Ok(match (kind, k) {
             (ArrayKind::StringMap, XVal::Str(s)) => XKey::Str(s.clone()),
             (ArrayKind::StringMap, _) => return Err(VmError::Type("a string map takes string keys".into())),
@@ -2626,9 +2680,8 @@ impl Vm<'_, '_> {
     /// `a[k]`, `m->k`: a missing key is an error [documented: NVSE Error; TestExpr].
     fn element(&mut self, holder: &XVal, k: &XVal) -> Result<XVal, VmError> {
         let XVal::Array(id) = holder else { return Err(VmError::Type("[] of something that is not an array".into())) };
-        let key = self.key_for(*id, k)?;
-        let store = self.store()?;
-        let a = store.array(*id).ok_or_else(|| VmError::Type("[] of an empty array variable".into()))?;
+        let a = self.store()?.array(*id).ok_or_else(|| VmError::Type("[] of an empty array variable".into()))?;
+        let key = Self::array_key(a.kind, k)?;
         a.get(&key).cloned().ok_or_else(|| VmError::MissingElement(key_text(&key)))
     }
 
@@ -2637,14 +2690,15 @@ impl Vm<'_, '_> {
     /// for beyond; appending at the size hypothesis].
     fn set_element(&mut self, holder: &XVal, k: &XVal, v: XVal) -> Result<(), VmError> {
         let XVal::Array(id) = holder else { return Err(VmError::Type("[] of something that is not an array".into())) };
-        let key = self.key_for(*id, k)?;
         let store = self.store()?;
-        // Held once the array is there: an empty array variable left `v` held for good [#1990].
-        if store.array(*id).is_none() {
-            return Err(VmError::Type("[] of an empty array variable".into()));
+        let mut a = store.array_mut(*id).ok_or_else(|| VmError::Type("[] of an empty array variable".into()))?;
+        let key = Self::array_key(a.kind, k)?;
+        // Validate the array and key before retaining a child (#1990).
+        // Only a nested array needs a second borrow of the store.
+        if matches!(v, XVal::Array(_)) {
+            store.retain(&v);
+            a = store.array_mut(*id).expect("retaining never removes an array");
         }
-        store.retain(&v);
-        let a = store.array_mut(*id).expect("looked up just above");
         let old = match (a.kind, &key) {
             (ArrayKind::List, XKey::Num(x)) => {
                 let len = a.entries.len();
@@ -2922,8 +2976,9 @@ impl Vm<'_, '_> {
             "ar_haskey" => {
                 let (a, k) = (val(self, 0)?, val(self, 1)?);
                 let Some(id) = array_of(&a) else { return num(0.0) };
-                let key = self.key_for(id, &k)?;
-                num(if self.store()?.array(id).is_some_and(|a| a.get(&key).is_some()) { 1.0 } else { 0.0 })
+                let arr = self.store()?.array(id).ok_or_else(|| VmError::Type("[] of an empty array variable".into()))?;
+                let key = Self::array_key(arr.kind, &k)?;
+                num(if arr.get(&key).is_some() { 1.0 } else { 0.0 })
             }
             "ar_keys" => {
                 let a = val(self, 0)?;
@@ -2958,8 +3013,13 @@ impl Vm<'_, '_> {
             "ar_append" => {
                 let (a, v) = (val(self, 0)?, val(self, 1)?);
                 let id = array_of(&a).ok_or_else(|| VmError::Type("Ar_Append to an empty array variable".into()))?;
-                let len = self.store()?.array(id).filter(|a| a.kind == ArrayKind::List).map(|a| a.entries.len()).ok_or_else(|| VmError::Type("Ar_Append takes a list".into()))?;
-                self.set_element(&a, &XVal::Num(len as f64), v)?;
+                let store = self.store()?;
+                let mut arr = store.array_mut(id).filter(|a| a.kind == ArrayKind::List).ok_or_else(|| VmError::Type("Ar_Append takes a list".into()))?;
+                if matches!(v, XVal::Array(_)) {
+                    store.retain(&v);
+                    arr = store.array_mut(id).expect("retaining never removes an array");
+                }
+                arr.entries.push((XKey::Num(arr.entries.len() as f64), v));
                 num(0.0)
             }
             "ar_insert" => {
@@ -3347,29 +3407,26 @@ impl Vm<'_, '_> {
     /// How many values a format string takes: one per code that takes one
     /// [documented: String Formatting, the count must match exactly].
     fn format_values(fmt: &str) -> usize {
-        let cs: Vec<char> = fmt.chars().collect();
+        let mut cs = fmt.chars().peekable();
         let mut n = 0;
-        let mut i = 0;
-        while i < cs.len() {
-            if cs[i] != '%' {
-                i += 1;
+        while let Some(c) = cs.next() {
+            if c != '%' {
                 continue;
             }
-            i += 1;
-            while i < cs.len() && "+- 0123456789.".contains(cs[i]) {
-                i += 1;
+            let mut has_spec = false;
+            while cs.next_if(|c| "+- 0123456789.".contains(*c)).is_some() {
+                has_spec = true;
             }
-            match cs.get(i) {
+            match cs.next() {
                 Some('f' | 'g' | 'G' | 'a' | 'i' | 'k' | 'n' | 'v' | 'x' | 'z' | '{') => n += 1,
                 Some('c') => n += 2,
                 Some('p') => {
                     n += 1;
-                    i += 1;
+                    cs.next();
                 }
-                Some('e' | 'E') if cs[i - 1] != '%' => n += 1,
+                Some('e' | 'E') if has_spec => n += 1,
                 _ => {}
             }
-            i += 1;
         }
         n
     }
@@ -3380,38 +3437,33 @@ impl Vm<'_, '_> {
     /// table is in the export]; `%c` and the `%p` pronouns need form data (task D4) and
     /// write nothing yet.
     fn format(&mut self, fmt: &str, values: &[XVal]) -> Result<String, VmError> {
-        let cs: Vec<char> = fmt.chars().collect();
+        let mut cs = fmt.chars();
         let mut out = String::new();
         let mut vals = values.iter();
         let mut next = |what: &str| vals.next().cloned().ok_or_else(|| VmError::Type(format!("a format string's {what} has no value")));
         let mut skip_depth = 0usize;
-        let mut i = 0;
-        while i < cs.len() {
-            let c = cs[i];
+        while let Some(c) = cs.next() {
             if c != '%' {
                 if skip_depth == 0 {
                     out.push(c);
                 }
-                i += 1;
                 continue;
             }
-            i += 1;
-            let start = i;
-            while i < cs.len() && "+- 0123456789.".contains(cs[i]) {
-                i += 1;
-            }
-            let spec: String = cs[start..i].iter().collect();
-            let Some(&code) = cs.get(i) else {
+            // Borrow the flags and field width. The cursor is always on
+            // a character boundary, including before an unknown code.
+            let rest = cs.as_str();
+            let Some((end, code)) = rest.char_indices().find(|(_, c)| !"+- 0123456789.".contains(*c)) else {
                 return Err(VmError::Type("a format string ends with %".into()));
             };
-            i += 1;
+            let spec = &rest[..end];
+            cs = rest[end + code.len_utf8()..].chars();
             let text = match code {
                 '%' => "%".to_string(),
                 'q' => "\"".to_string(),
                 'r' => "\n".to_string(),
                 'B' | 'b' => String::new(),
                 'e' | 'E' if spec.is_empty() => String::new(),
-                'f' | 'g' | 'e' | 'G' | 'E' => printf_number(&spec, code, next("number")?.num()?),
+                'f' | 'g' | 'e' | 'G' | 'E' => printf_number(spec, code, next("number")?.num()?),
                 'a' => char::from_u32(next("character")?.num()? as u32).map(String::from).unwrap_or_default(),
                 'i' => {
                     let v = next("form")?;
@@ -3438,9 +3490,9 @@ impl Vm<'_, '_> {
                 'x' => {
                     // `%x4`: the digit after the code is the width [documented].
                     let mut width = 0;
-                    if let Some(d) = cs.get(i).and_then(|d| d.to_digit(10)) {
+                    if let Some(d) = cs.clone().next().and_then(|d| d.to_digit(10)) {
                         width = d as usize;
-                        i += 1;
+                        cs.next();
                     }
                     format!("{:0width$X}", next("number")?.num()? as i64)
                 }
@@ -3458,8 +3510,7 @@ impl Vm<'_, '_> {
                     self.host.format_name_component(form, idx).unwrap_or_default()
                 }
                 'p' => {
-                    let kind = cs.get(i).copied().map(|ch| ch.to_ascii_lowercase()).unwrap_or('\0');
-                    i += 1;
+                    let kind = cs.next().map(|ch| ch.to_ascii_lowercase()).unwrap_or('\0');
                     let form = next("form")?.value()?.as_form().unwrap_or(0);
                     self.host.format_pronoun(form, kind).to_string()
                 }
@@ -3477,6 +3528,9 @@ impl Vm<'_, '_> {
                 other => format!("%{spec}{other}"),
             };
             if skip_depth == 0 {
+                if out.is_empty() && cs.as_str().is_empty() {
+                    return Ok(text);
+                }
                 out.push_str(&text);
             }
         }
@@ -3493,7 +3547,16 @@ impl Vm<'_, '_> {
             XVal::Str(s) => s,
             other => self.text_of(&other)?,
         };
+        // Without a percent sign, expansion returns the original text.
+        if !fmt.contains('%') {
+            return Ok((fmt, k + 1));
+        }
         let n = Self::format_values(&fmt);
+        // A single value is the common case for names and quantities.
+        if let (1, Some(arg)) = (n, c.args.get(k + 1)) {
+            let value = self.xeval(arg)?;
+            return Ok((self.format(&fmt, &[value])?, k + 2));
+        }
         let mut vals = Vec::with_capacity(n);
         for j in 0..n {
             match c.args.get(k + 1 + j) {
@@ -4074,17 +4137,15 @@ impl Vm<'_, '_> {
     /// GetModelPath 3 µs a call, GetVariable 5 µs, though their bodies are field reads;
     /// hypothesis: the arm comparisons, about 210 for such a name, were part of that].
     fn ext_function(&mut self, name: &str, c: &XCall) -> Result<XVal, VmError> {
-        let lname = name.to_ascii_lowercase();
-        let stages = route::route(&lname);
+        let mut buf = [0; 64];
+        // Keep short scripts allocation-free here. Long loops issue the
+        // same named calls repeatedly without changing the catalogue.
+        let (lname, stages, origin) = self.routes.resolve(self.table, name, &mut buf, self.steps >= 256);
         if stages & route::STRING != 0 {
             if let Some(v) = self.string_function(&lname, c)? {
                 return Ok(v);
             }
         }
-        // JIP LN's and lutana's functions (catalogue origins JIP, LU). Borrowed from the
-        // table (which outlives the VM), not copied: one `String` per named call saved.
-        let table = self.table;
-        let origin: &str = table.unnumbered.get(&lname).map_or("", |u| u.origin.as_str());
         if lname == "validateregex" {
             return self.regex_function(&lname, c);
         }
@@ -4185,7 +4246,7 @@ impl Vm<'_, '_> {
         };
         // `lname` is already the lowered name: no second copy per call.
         // ext-route: the own arms begin (`route::OWN_ARM_NAMES` lists them; a test reads them here).
-        match lname.as_str() {
+        match lname.as_ref() {
             // `(eval Expression)` inside an expression: coerces string and array results
             // to `1.0`/`0.0` via `xeval_truthy` [observed: 2026-11-23 & 2026-11-24,
             // GSDocMitchellHouse (0x00103DF9), Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9
@@ -4298,7 +4359,6 @@ impl Vm<'_, '_> {
             // The event functions [documented: SetEventHandler; SetEventHandlerAlt;
             // RemoveEventHandler; DispatchEvent; DispatchEventAlt; GetCurrentEventName].
             "seteventhandler" | "seteventhandleralt" | "removeeventhandler" | "dispatchevent" | "dispatcheventalt" | "getcurrenteventname" => {
-                let lname = name.to_ascii_lowercase();
                 if lname == "getcurrenteventname" {
                     return self.host.event_call(EventCall::CurrentName).map_err(VmError::Host);
                 }
@@ -4306,7 +4366,7 @@ impl Vm<'_, '_> {
                     XVal::Str(s) => s,
                     other => self.text_of(&other)?,
                 };
-                let call = match lname.as_str() {
+                let call = match lname.as_ref() {
                     "dispatchevent" => {
                         let map = c.args.get(1).map(|a| self.xeval(a)).transpose()?;
                         let sender = match c.args.get(2).map(|a| self.xeval(a)).transpose()? {
@@ -4468,7 +4528,7 @@ impl Vm<'_, '_> {
                     Some(e) => Some(self.xeval(e)?.value()?),
                     None => None,
                 };
-                let to = match lname.as_str() {
+                let to = match lname.as_ref() {
                     "setnameex" => "setname",
                     "setnthfactionranknameex" => "setnthfactionranknameex",
                     other => other.strip_suffix("ex").unwrap_or(other),
@@ -4592,14 +4652,27 @@ impl Vm<'_, '_> {
             }
             return Err(VmError::NoReference(lname.to_string()));
         }
-        let mut args = Vec::with_capacity(c.args.len());
-        for a in &c.args {
-            args.push(match a {
-                XExpr::Axis { c } => XVal::Str(c.to_string()),
-                other => self.xeval(other)?,
-            });
-        }
-        match self.host.ext_call(lname, on, &args) {
+        let mut value = |a: &XExpr| match a {
+            XExpr::Axis { c } => Ok(XVal::Str(c.to_string())),
+            other => self.xeval(other),
+        };
+        // The host only borrows the arguments. Keep the common short calls
+        // on the stack and evaluate every argument once, from left to right.
+        let mut rest;
+        let args: &[XVal] = match c.args.as_slice() {
+            [] => &[],
+            [a] => &[value(a)?],
+            [a, b] => &[value(a)?, value(b)?],
+            [a, b, d] => &[value(a)?, value(b)?, value(d)?],
+            many => {
+                rest = Vec::with_capacity(many.len());
+                for a in many {
+                    rest.push(value(a)?);
+                }
+                &rest
+            }
+        };
+        match self.host.ext_call(lname, on, args) {
             // The host words a calling object that is no reference (a base form) as
             // NoReference does: that stops the script too [observed: jipppln clamp.base,
             // "script call failed"].
@@ -4613,6 +4686,17 @@ impl Vm<'_, '_> {
             None => Ok(None),
         }
     }
+}
+
+/// Use a short buffer for an extender name, keeping the original spelling
+/// for diagnostics. Longer names keep the allocating path.
+fn dispatch_name<'a>(name: &str, buf: &'a mut [u8; 64]) -> std::borrow::Cow<'a, str> {
+    let Some(bytes) = buf.get_mut(..name.len()) else {
+        return std::borrow::Cow::Owned(name.to_ascii_lowercase());
+    };
+    bytes.copy_from_slice(name.as_bytes());
+    bytes.make_ascii_lowercase();
+    std::borrow::Cow::Borrowed(std::str::from_utf8(bytes).expect("ASCII folding preserves UTF-8"))
 }
 
 /// The argument holding the format string of a function whose text the host gets
@@ -4742,20 +4826,23 @@ fn as_operand(v: &XVal, truthy: bool) -> f64 {
 /// `>=`; the bitwise operators and shifts demote their operands to integers; `^` raises to
 /// a power]. `==`/`!=` on strings ignore case too [hypothesis: ext-values.md §4 leaves it
 /// open]. Division by zero is an error [documented: NVSE Error], unlike vanilla's.
-fn xbinary(op: XOp, a: XVal, b: XVal) -> Result<XVal, VmError> {
-    if let (XVal::Str(x), XVal::Str(y)) = (&a, &b) {
-        let (lx, ly) = (x.to_lowercase(), y.to_lowercase());
-        let t = |c: bool| XVal::Num(if c { 1.0 } else { 0.0 });
-        return Ok(match op {
-            XOp::Add => XVal::Str(format!("{x}{y}")),
-            XOp::Eq => t(lx == ly),
-            XOp::Ne => t(lx != ly),
-            XOp::Lt => t(lx < ly),
-            XOp::Le => t(lx <= ly),
-            XOp::Gt => t(lx > ly),
-            XOp::Ge => t(lx >= ly),
+fn xbinary(op: XOp, mut a: XVal, b: XVal) -> Result<XVal, VmError> {
+    if let (XVal::Str(x), XVal::Str(y)) = (&mut a, &b) {
+        if op == XOp::Add {
+            x.push_str(y);
+            return Ok(a);
+        }
+        let order = cmp_lowercase(x, y);
+        let yes = match op {
+            XOp::Eq => order.is_eq(),
+            XOp::Ne => order.is_ne(),
+            XOp::Lt => order.is_lt(),
+            XOp::Le => order.is_le(),
+            XOp::Gt => order.is_gt(),
+            XOp::Ge => order.is_ge(),
             _ => return Err(VmError::Type(format!("{op:?} on strings"))),
-        });
+        };
+        return Ok(XVal::Num(if yes { 1.0 } else { 0.0 }));
     }
     if matches!(a, XVal::Str(_)) || matches!(b, XVal::Str(_)) {
         return Err(VmError::Type(format!("{op:?} of a string and a number (use $ or #)")));
@@ -4855,6 +4942,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn list_reads_match_search_even_for_non_index_numeric_keys() {
+        for len in [0, 1, 2, 17, 300] {
+            let entries = (0..len).map(|i| (XKey::Num(i as f64), XVal::Ref(i + 1))).collect();
+            let a = XArray { kind: ArrayKind::List, entries, refs: 1 };
+            let other = [-0.0, -1.0, 0.25, 1.9, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::NAN];
+            for n in other.into_iter().chain((0..=len).map(f64::from)) {
+                let k = XKey::Num(n);
+                let expected = a.find(&k).ok().map(|i| &a.entries[i].1);
+                assert_eq!(a.get(&k), expected);
+            }
+            assert_eq!(a.get(&XKey::Str("0".into())), None);
+        }
+    }
+
     /// `%` of a huge operand by -1 (i64::MIN % -1 overflows) gives 0, not a panic.
     #[test]
     fn remainder_never_overflows() {
@@ -4866,6 +4968,65 @@ mod tests {
 
     /// The allocation-free key order is the order of the lowered copies it replaced, for
     /// ASCII and non-ASCII text alike (final sigma, multi-character lowercase, mixed).
+    #[test]
+    fn string_operators_compare_lowered_text_but_preserve_originals_on_add() {
+        let strings = ["", "e", "E", "George", "GEORGe", "Σ", "ΑΣ", "ας", "İ", "i\u{307}", "🦀"];
+        for a in strings {
+            for b in strings {
+                let x = a.to_lowercase();
+                let y = b.to_lowercase();
+                let run = |op| xbinary(op, XVal::Str(a.into()), XVal::Str(b.into())).unwrap();
+                assert_eq!(run(XOp::Add), XVal::Str(format!("{a}{b}")));
+                for (op, yes) in [
+                    (XOp::Eq, x == y), (XOp::Ne, x != y), (XOp::Lt, x < y),
+                    (XOp::Le, x <= y), (XOp::Gt, x > y), (XOp::Ge, x >= y),
+                ] {
+                    assert_eq!(run(op), XVal::Num(if yes { 1.0 } else { 0.0 }));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn format_counts_pronoun_suffixes_escaped_percent_and_number_specs() {
+        assert_eq!(Vm::format_values("plain"), 0);
+        assert_eq!(Vm::format_values("%%%e%E%1.2E%+.2e"), 2);
+        assert_eq!(Vm::format_values("%p🐾%c%p%n"), 4);
+        assert_eq!(Vm::format_values("%% %p"), 1);
+        assert_eq!(Vm::format_values("%{hello%n%}%a%"), 3);
+    }
+
+    #[test]
+    fn extender_names_keep_ascii_folding_across_the_inline_boundary() {
+        let mut buf = [0; 64];
+        for name in ["GetInvRefsForItem", "Foo_ÅÜΣ", "", &"Y".repeat(63), &"Å".repeat(32), &"Z".repeat(65)] {
+            assert_eq!(dispatch_name(name, &mut buf), name.to_ascii_lowercase());
+        }
+    }
+
+    #[test]
+    fn repeated_routes_verify_names_and_keep_origins_even_on_collisions() {
+        let mut table = FunctionTable::default();
+        let mut routes = CallRoutes::default();
+        let mut buf = [0; 64];
+        let make = |name: &str, origin: &str| crate::table::Unnumbered {
+            name: name.into(), origin: origin.into(), params: vec![], aware: false, own_page: false,
+        };
+        table.unnumbered.insert("ar_size".into(), make("Ar_Size", "NVSE"));
+        table.unnumbered.insert("another".into(), make("Another", "JIP"));
+        table.unnumbered.insert("abcdeee".into(), make("Abcdeee", "LU"));
+        assert_eq!(CallRoutes::bucket("ar_size"), CallRoutes::bucket("abcdeee"));
+        let _ = routes.resolve(&table, "Ar_Size", &mut buf, false);
+        assert!(routes.0.is_empty());
+        for n in ["ar_size", "AR_SIZE", "Abcdeee", "another", "abcdeee", "Ar_Size", "aaabbee", ""] {
+            let want = n.to_ascii_lowercase();
+            let (key, stages, origin) = routes.resolve(&table, n, &mut buf, true);
+            assert_eq!(key, want);
+            assert_eq!(stages, route::route(&want));
+            assert_eq!(origin, table.unnumbered.get(&want).map_or("", |u| u.origin.as_str()));
+        }
+    }
+
     #[test]
     fn cmp_lowercase_matches_lowered_copies() {
         let words = [
