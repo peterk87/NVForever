@@ -795,7 +795,8 @@ mod tests {
     #[test]
     fn wakers_let_go_of_are_handed_back() {
         struct Nothing;
-        // A waker that is not Waker::noop(), so the two can be told apart.
+        // Give the two tasks distinct identities and compare each with the exact
+        // waker we passed. Separate noop() expressions need not share a vtable.
         #[allow(clippy::manual_noop_waker)]
         impl std::task::Wake for Nothing {
             fn wake(self: std::sync::Arc<Self>) {}
@@ -810,9 +811,10 @@ mod tests {
         assert!(!begun && replaced.is_none(), "nothing kept before");
         let (_, replaced) = q.begin(b, &first);
         assert!(replaced.is_none(), "the same waker is kept");
-        let (_, replaced) = q.begin(b, Waker::noop());
+        let second = Waker::from(std::sync::Arc::new(Nothing));
+        let (_, replaced) = q.begin(b, &second);
         assert!(replaced.is_some_and(|w| w.will_wake(&first)), "the first waker handed back");
-        assert!(q.give_up(b).is_some_and(|w| w.is_some_and(|w| w.will_wake(Waker::noop()))), "the waker it held");
+        assert!(q.give_up(b).is_some_and(|w| w.is_some_and(|w| w.will_wake(&second))), "the waker it held");
     }
 
     #[test]
