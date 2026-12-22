@@ -3480,6 +3480,9 @@ pub struct Game<'a> {
     /// said has finished ([`Game::break_off_after_line`]: the player walked away); taken
     /// when the line ends or the conversation does. Not saved.
     pub(crate) break_after_line: Option<&'static str>,
+    /// The actor that last answered the player's own talk with its Goodbye greeting, and
+    /// the package it was in then ([`Game::greeted_in`]). Not saved.
+    pub(crate) greeted_in: Option<(FormId, Option<FormId>)>,
     /// Co-op, the host's setting "Players can kill NPCs in conversation" (on by default).
     pub coop_talk_kill: bool,
     /// The hello and idle chatter lines said of late, with when (`Game::time`): no actor
@@ -4158,7 +4161,7 @@ pub(crate) const LAMBDA_SNAPSHOT_FORMAT: &str = "fnv.game.state/2-lambda-handles
 /// `fnv_save::remap_json_with`: in a save's JSON such a tuple looks like a list of form
 /// IDs, and the remap must not shorten it when a plugin is gone (#1981). Every such
 /// field is listed, saved or not (`tests/save_pairs.rs` reads the sources for them).
-pub const SAVE_PAIR_FIELDS: [&str; 13] = ["coop_trigger_run", "trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu"];
+pub const SAVE_PAIR_FIELDS: [&str; 14] = ["coop_trigger_run", "trespassing", "then", "tape_playing", "talking_through", "farewell_then", "farewell_said", "set_climate", "recipe_menu", "item_running", "poison_asked", "set_aside", "line_after_menu", "greeted_in"];
 
 /// What the default action of the player's own activation did
 /// ([`Game::default_activation_by_hand`]).
@@ -4894,6 +4897,7 @@ impl<'a> Game<'a> {
             conversation_restarts: BTreeMap::new(),
             last_line_said: None,
             break_after_line: None,
+            greeted_in: None,
             coop_talk_kill: true,
             idle_said: BTreeMap::new(),
             said: SaidLines::default(),
@@ -9909,6 +9913,12 @@ impl<'a> Game<'a> {
     pub fn greets_player(&self, actor: FormId) -> bool {
         self.awareness.state(actor) != crate::awareness::State::Combat
             && self.speech.iter().any(|s| s.speaker == actor && s.greeting && s.target == Some(FormId::PLAYER_REF))
+    }
+
+    /// Whether `actor` is saying the Goodbye greeting the player's own talk drew from it
+    /// while it was in `package`: a line begun in an earlier package does not count.
+    pub fn greeted_in(&self, actor: FormId, package: FormId) -> bool {
+        self.greeted_in == Some((actor, Some(package))) && self.greets_player(actor)
     }
 
     /// One frame of dialogue (game time only, like script time [hypothesis: a line does

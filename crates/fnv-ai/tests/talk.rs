@@ -799,6 +799,29 @@ fn without_a_trigger_location_the_actor_comes_to_the_player_at_once() {
     assert_eq!(s.talks(), 1);
 }
 
+/// #9512: the player talks to an actor on its way over to greet the player, and its
+/// greeting is a Goodbye line (said with no conversation): that is its package's talk.
+/// It stops, says the line once, and its package is done; no conversation repeats it.
+#[test]
+fn a_goodbye_greeting_drawn_by_the_player_is_the_approaching_actors_talk() {
+    let f = fixture_with(GOODBYE);
+    let mut s = sim(&f, R_COME, [1000.0, 1000.0, 0.0]);
+    s.run(1.0);
+    assert!(matches!(s.agent(R_COME).talk, Some(Talking::Approaching { .. })));
+    assert_eq!(s.game.start_dialogue(FormId(R_COME), None), Ok(FormId(I_HELLO)));
+    assert!(s.game.dialogue.is_none(), "a Goodbye greeting opens no conversation");
+    s.run(0.25);
+    assert_eq!(s.agent(R_COME).talk, Some(Talking::Speaking));
+    assert!(!s.game.extra[&FormId(R_COME)].package_goal_met, "not before the line is over");
+    let at = s.agent(R_COME).walker.feet;
+    s.run(30.0);
+    assert_eq!(s.agent(R_COME).talk, Some(Talking::Done));
+    assert!(s.game.extra[&FormId(R_COME)].package_goal_met);
+    assert_eq!(s.agent(R_COME).walker.feet, at, "it walks no farther");
+    assert_eq!(s.talks(), 0, "no conversation with the same line: {:?}", s.events());
+    assert!(s.game.dialogue.is_none());
+}
+
 /// An actor going up to the player while the player stands off the navmesh, farther
 /// than a way can end (`fnv_nav::path::SNAP_RADIUS`), keeps its Dialogue package: it
 /// waits where it stands and looks for a way again only every few seconds; once the

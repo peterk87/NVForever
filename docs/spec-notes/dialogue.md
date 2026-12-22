@@ -756,6 +756,13 @@ All of it is in `GameSnapshot`.
   [hypothesis]), so the explorers stay (smoke `nelson-explorers-stay`). The settler's
   walk-up gave up on its first step in ours until #4935 (smoke
   `start-conversation-walks-up`, now on that settler).
+- **The player talks first to an actor on its way over to greet the player** (its Dialogue
+  package, not Say To, with no topic but the greeting): the Goodbye greeting it says is
+  that package's talk, and the package is over with the line (`Game::greeted_in`,
+  `fnv_ai::carry` `talk_step`) [documented: GECK wiki, Dialogue Package, a Must Complete
+  one lasts until the actor "has engaged in dialogue with the target"; hypothesis: that
+  this counts as engaging]. Before #9512 it walked on and opened a conversation with the
+  line it was still saying (TTW, Fawkes freed).
 - **The rule above is for the player talking to the actor. When the actor starts the
   conversation** (a force greet: StartConversation with the player, or the actor's
   Dialogue package that is not Say To), a greeting with the Goodbye flag **opens a

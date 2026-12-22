@@ -873,6 +873,7 @@ impl<'a> Game<'a> {
         if !forced && through.is_none() && Some(topic) == data.greeting && dv.info(&info).is_some_and(|d| d.goodbye) {
             self.consume_wake_talk(actor);
             self.extra.entry(actor).or_default().talked_to_pc = true;
+            self.greeted_in = Some((actor, self.extra.get(&actor).and_then(|e| e.current_package)));
             self.say_line(actor, listener, topic, info, LineKind::Greeting);
             return Ok((info, None));
         }
