@@ -118,19 +118,26 @@ impl Sockets {
     /// is IPv6 and is needed only then; IPv4 is always
     /// opened unless every candidate is IPv6.
     pub fn guest(candidates: &[SocketAddr]) -> io::Result<Self> {
+        Self::guest_on(candidates, 0, 0)
+    }
+
+    /// A guest's sockets on local ports of its choosing (0: any free one): the run a load
+    /// started takes the ports the run before it held, so the routers on the way still
+    /// know the path to the host (`crate::stack::Resume`). An error when a port is taken.
+    pub fn guest_on(candidates: &[SocketAddr], v4_port: u16, v6_port: u16) -> io::Result<Self> {
         let real: Vec<SocketAddr> = candidates.iter().map(|c| canonical(*c)).collect();
         let want_v6 = real.iter().any(SocketAddr::is_ipv6);
         let want_v4 = real.iter().any(SocketAddr::is_ipv4) || !want_v6;
         let local = !real.is_empty() && real.iter().all(|c| c.ip().is_loopback());
         let v4 = if want_v4 {
-            let s = bind_v4(if local { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED }, 0)?;
+            let s = bind_v4(if local { Ipv4Addr::LOCALHOST } else { Ipv4Addr::UNSPECIFIED }, v4_port)?;
             let _ = s.set_broadcast(true);
             Some(s)
         } else {
             None
         };
         let v6 = if want_v6 {
-            match bind_v6(if local { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED }, 0) {
+            match bind_v6(if local { Ipv6Addr::LOCALHOST } else { Ipv6Addr::UNSPECIFIED }, v6_port) {
                 Ok(s) => Some(s),
                 // With IPv4 to fall back on, a PC without IPv6 still joins.
                 Err(_) if v4.is_some() => None,

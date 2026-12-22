@@ -239,6 +239,36 @@ pub const SYNC_ENV: &str = "NVF_COOP_SYNC_SCREEN";
 /// ([`carry_join`]): a join from the main menu, or a guest's load while joined.
 pub const JOIN_ENV: &str = "NVF_COOP_JOIN";
 pub const JOIN_PASSWORD_ENV: &str = "NVF_COOP_JOIN_PASSWORD";
+/// Env var: where a guest's run that a load started finds the host the run before it was
+/// with (`nvf_coop::stack::Resume::to_text`): it goes straight back there before it asks
+/// by the lobby's code again ([`carry_join`], [`GoBack`]).
+pub const RESUME_ENV: &str = "NVF_COOP_RESUME";
+/// A guest's run that a load started asks at the host's address for this long (seconds)
+/// before it joins by the lobby's code again [design: a host that is there answers within
+/// a second; an address that no longer leads to it (a router that forgot the path) never
+/// does, and the join by code then takes its usual time].
+const GO_BACK_FOR: f32 = 5.0;
+
+/// What a guest's run that a load started does about the host it asked at its address:
+/// `found` is whether the host welcomed it, `waited` how long it has asked (seconds).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoBack {
+    Wait,
+    /// Welcomed: with the host again, the matchmaking service not asked.
+    Back,
+    /// No answer for [`GO_BACK_FOR`]: join by the lobby's code, as a new guest does.
+    ByCode,
+}
+
+fn going_back_step(found: bool, waited: f32) -> GoBack {
+    if found {
+        GoBack::Back
+    } else if waited >= GO_BACK_FOR {
+        GoBack::ByCode
+    } else {
+        GoBack::Wait
+    }
+}
 
 /// A load restarts the game (`crate::handoff`), and a guest's link does not go across:
 /// the lobby's code and password go in the environment the new run starts with, which
@@ -248,6 +278,23 @@ fn carry_join(code: &str, password: &str) {
     std::env::set_var(JOIN_ENV, code);
     std::env::set_var(JOIN_PASSWORD_ENV, password);
     std::env::set_var(SYNC_ENV, "1");
+}
+
+/// The way straight back to the host goes to the run a load starts (None: there is none,
+/// and that run joins by the code alone).
+fn carry_resume(resume: Option<nvf_coop::stack::Resume>) {
+    match resume {
+        Some(r) => std::env::set_var(RESUME_ENV, r.to_text()),
+        None => std::env::remove_var(RESUME_ENV),
+    }
+}
+
+/// The way back a load carried to this run ([`carry_resume`]), taken out of the
+/// environment.
+fn carried_resume() -> Option<nvf_coop::stack::Resume> {
+    let text = std::env::var(RESUME_ENV).ok();
+    std::env::remove_var(RESUME_ENV);
+    nvf_coop::stack::Resume::parse(&text?)
 }
 
 /// What a join from the main menu does this frame (pure).
@@ -362,6 +409,9 @@ pub(crate) struct Coop {
     /// The code this guest joined (not split screen's loopback lobby): carried to the run
     /// a load starts ([`carry_join`]).
     joined_code: Option<String>,
+    /// A guest's run that a load started is asking at its host's address ([`GoBack`]):
+    /// the lobby's code to join by when nothing answers, and the address.
+    going_back: Option<(String, std::net::SocketAddr)>,
     browse_job: Option<browse::BrowseJob>,
     browse: Browse,
     browse_at: f32,
@@ -537,6 +587,7 @@ impl Coop {
             host_options: HostOptions::default(),
             join_password: String::new(),
             joined_code: None,
+            going_back: None,
             browse_job: None,
             browse: Browse::Idle,
             browse_at: f32::NEG_INFINITY,
@@ -666,9 +717,14 @@ impl Plugin for CoopPlugin {
         } else if let Some(join) = c.join.as_deref() {
             coop.start_joining(join);
         } else if let Some((code, password)) = carried_join() {
-            info!("co-op: joining {code} again (a load restarted the game)");
             coop.join_password = password;
-            coop.start_joining(&code);
+            match carried_resume() {
+                Some(r) => coop.start_going_back(&code, &r),
+                None => {
+                    info!("co-op: joining {code} again (a load restarted the game)");
+                    coop.start_joining(&code);
+                }
+            }
         }
         // The command line's lobby turns the switch on for this run (not kept).
         let on = coop.link.is_some();
@@ -1288,6 +1344,28 @@ impl Coop {
         }
     }
 
+    /// A guest's run that a load started goes straight back to the host the run before it
+    /// was with (`r`), as guests do after a host's own load: no matchmaking service, so the
+    /// host is not asked about this game again. `code` is the lobby's, joined by when the
+    /// host does not answer there ([`GoBack`]).
+    fn start_going_back(&mut self, code: &str, r: &nvf_coop::stack::Resume) {
+        match connect::guest_link_again(r, &self.name) {
+            Ok((link, control)) => {
+                self.joined_code = Some(code.to_string());
+                self.link = Some(link);
+                self.control = Some(control);
+                self.joining = Joining::Finding;
+                self.finding_since = None;
+                self.awaiting_host = false;
+                self.going_back = Some((code.to_string(), r.host));
+            }
+            Err(why) => {
+                info!("co-op: cannot go straight back to the host at {} ({why}): joining {code} again", r.host);
+                self.start_joining(code);
+            }
+        }
+    }
+
     /// A join that did not happen: what the join screen says (in the chosen language where it has a line), logged too.
     fn fail(&mut self, why: &str) {
         info!("co-op: not joined: {why}");
@@ -1306,6 +1384,7 @@ impl Coop {
 
     fn stop_joining(&mut self) {
         self.joined_code = None;
+        self.going_back = None;
         self.link = None;
         self.control = None;
         self.awaiting_host = false;
@@ -1610,6 +1689,28 @@ fn lobby(
             coop.listing_sent = Some(now_listing);
         }
     }
+    // A guest's run that a load started, asking at its host's address: welcomed there, or
+    // on to the join by code.
+    if let Some((code, host)) = coop.going_back.clone() {
+        let since = *coop.finding_since.get_or_insert(now);
+        let found = coop.joining == Joining::Found || coop.link.as_ref().is_some_and(|l| l.id().is_some());
+        match matches!(coop.joining, Joining::Finding | Joining::Found).then(|| going_back_step(found, now - since)) {
+            Some(GoBack::Wait) => {}
+            Some(GoBack::Back) => {
+                info!("co-op: back with the host at {host} after {:.1} s: straight to its address, the matchmaking service was not asked", now - since);
+                coop.going_back = None;
+            }
+            Some(GoBack::ByCode) => {
+                info!("co-op: no answer from the host at {host} in {GO_BACK_FOR:.0} s: joining {code} again");
+                coop.going_back = None;
+                coop.link = None;
+                coop.control = None;
+                coop.start_joining(&code);
+            }
+            // The join ended some other way (left, failed).
+            None => coop.going_back = None,
+        }
+    }
     // A guest's search: answered (`take_events`), or given up.
     if coop.joining == Joining::Finding {
         let since = *coop.finding_since.get_or_insert(now);
@@ -1773,8 +1874,13 @@ fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff:
         // A guest's load: the new run joins the same lobby (the link is let go without a
         // goodbye, as a host's is, so the host keeps its place a while).
         if let Some(code) = coop.joined_code.clone() {
-            info!("co-op: a load restarts the game: the new run joins {code} again");
+            let resume = coop.control.as_ref().and_then(nvf_coop::stack::Control::resume);
+            match &resume {
+                Some(r) => info!("co-op: a load restarts the game: the new run goes straight back to the host at {} (or joins {code} again)", r.host),
+                None => info!("co-op: a load restarts the game: the new run joins {code} again"),
+            }
             carry_join(&code, &coop.join_password);
+            carry_resume(resume);
             if let Some(link) = coop.link.take() {
                 link.abandon();
             }
@@ -1785,6 +1891,7 @@ fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff:
         // The new run did not take over: this one joins again.
         coop.handed_off = false;
         let _ = carried_join();
+        let _ = carried_resume();
         let code = coop.joined_code.clone().unwrap_or_default();
         info!("co-op: the new run did not take over: joining {code} again");
         coop.start_joining(&code);
@@ -5360,6 +5467,30 @@ fn state_line(id: u8, s: &PlayerState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A guest's run that a load started asks at its host's address first: welcomed there
+    /// it is back at once; an address that never answers sends it on to the join by code,
+    /// where the host is asked as for any guest.
+    #[test]
+    fn a_reloaded_guest_goes_back_by_address_and_falls_back_to_the_code() {
+        assert_eq!(going_back_step(false, 0.0), GoBack::Wait);
+        assert_eq!(going_back_step(false, GO_BACK_FOR - 0.1), GoBack::Wait);
+        assert_eq!(going_back_step(true, 0.4), GoBack::Back);
+        assert_eq!(going_back_step(false, GO_BACK_FOR), GoBack::ByCode, "no answer: by the code");
+        assert_eq!(going_back_step(true, GO_BACK_FOR + 1.0), GoBack::Back, "an answer, however late, is an answer");
+    }
+
+    /// The way back goes to the next run through its environment and is read once.
+    #[test]
+    fn the_way_back_to_the_host_is_handed_to_the_next_run_once() {
+        let r = nvf_coop::stack::Resume { host: "203.0.113.7:27015".parse().unwrap(), host_key: [0xAB; 32], v4: Some(50123), v6: None };
+        carry_resume(Some(r));
+        assert_eq!(carried_resume(), Some(r));
+        assert_eq!(carried_resume(), None, "taken out: a later run does not go there by itself");
+        carry_resume(Some(r));
+        carry_resume(None);
+        assert_eq!(carried_resume(), None, "a link with no way back clears an older one");
+    }
 
     /// #6070: one body per other player. A rig of `reference`, as `actors::spawn_body`
     /// puts on a body's root.

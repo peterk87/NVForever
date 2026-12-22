@@ -444,6 +444,15 @@ Each phase is its own pull request with an issue first (CLAUDE.md), once this le
    `nvf-relay` for self-hosters (section 9).
 2. ~~Join approval on by default?~~ **Decided 2026-11-24: on** for online codes (players on the
    host's network join at once); the Ask before players join row turns it off.
+   A guest whose load restarts its game is not asked about again (issue #5972): the run the
+   load starts does not go through the matchmaking service. The old run hands it the host's
+   address, the key the host proved and its own local ports (`nvf_coop::stack::Resume`), and the
+   new run shakes hands with that address again from the same port, as guests do after a host's
+   own load; only a host that proves the same key is taken, and the host knows the player by its
+   key and gives it its place back. When nothing answers there within 5 s (a router that forgot
+   the path, or a host reached through another player or a relay, which is no address to go
+   back to) the new run joins by the lobby's code as before, and the host is asked. The host
+   never skips its question on a key that is only claimed. Wire format unchanged.
 3. ~~Where the Worker lives~~ **Decided 2026-11-24:** a repository of its own, like the other
    Cloudflare applications.
 4. ~~Peer relay default~~ **Decided 2026-11-24: on** (the Relay for other players row).
