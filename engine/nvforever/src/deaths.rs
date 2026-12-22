@@ -196,6 +196,10 @@ fn show_hits_and_deaths(
             if clip.is_none() && !falls {
                 lay_on_back(&mut t);
             }
+            // Killed where its ragdoll cannot start (no physics under it yet, #9144).
+            if died_now && !falls && corpse.is_some() {
+                info!("death: {:08X} killed where physics is not loaded: {} until its ragdoll can start", r.0, if clip.is_some() { "its death pose" } else { "laid on its back" });
+            }
             // Laid out by a new game, with the pose its designer left it in: at rest in it.
             if let (false, Some(c), Some(w)) = (died_now, corpse.as_ref(), world.as_deref()) {
                 authored(&mut ragdolls, script.as_deref(), w, c, rig, gt);

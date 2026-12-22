@@ -6,7 +6,9 @@
 //! - `deaths.rs` marks a dead actor whose skeleton has a ragdoll with [`Corpse`].
 //! - [`start`] puts the ragdoll in the world once the physics cell under the actor is
 //!   loaded (until then the actor shows its death pose as before), and passes on the
-//!   shoves of hits (`nvf_play::combat::ActorPush`), the killing one included.
+//!   shoves of hits (`nvf_play::combat::ActorPush`), the killing one included. A fresh
+//!   corpse left to its ragdoll that finds no physics under it is laid down meanwhile
+//!   ([`waits_unloaded`], #9144): its death pose from its first frame, or on its back.
 //! - [`pose`] writes the bodies' poses to the bones every frame, drawn between the last
 //!   two physics steps while they move (`fnv_phys::drawn`, `PhysState::draw_alpha`). Bones
 //!   without a body (fingers, clavicles, twist bones) keep the pose they died in under
@@ -206,6 +208,8 @@ pub struct Ragdolls {
     pub floated: usize,
     /// Corpses shown dead without their ragdoll ([`unbuilt`]).
     pub unbuilt: usize,
+    /// Fresh corpses laid down while they wait for physics under them ([`waits_unloaded`]).
+    pub waited: usize,
     /// References whose ragdoll build is refused, as if it had failed: the test aid
     /// `NVF_PLAY_TEST_RAGDOLL_FAIL=<hex FormIDs>` ([`forced_failures`]).
     pub(crate) fail: HashSet<u32>,
@@ -765,6 +769,15 @@ fn start(
         let nodes = nodes.map(|n| n.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect::<Vec<_>>());
         let Some(nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
         if !phys.ready_at(nodes[0].translation) {
+            // No physics under it yet: a fresh corpse left to its ragdoll is laid down
+            // until it loads, not held standing (#9144); it is built from that pose then.
+            if actor && waits_unloaded(c.laid_out, c.ragdolled, stored.is_some()) {
+                if let Some(how) = show_unbuilt(&mut c, dying.as_deref_mut(), lo, &mut t, rig.reference) {
+                    ragdolls.waited += 1;
+                    let p = nodes[0].translation;
+                    info!("ragdoll: actor {:08X}: no physics under it at ({:.0}, {:.0}, {:.0}) yet; shown dead without its ragdoll until it loads: {}", rig.reference, p[0], p[1], p[2], unbuilt_label(how));
+                }
+            }
             continue;
         }
         // Taken out of the world still falling: it goes on falling, and is not laid at
@@ -981,17 +994,35 @@ fn laid_flat(n: &[Iso], scale: f32) -> bool {
 /// two cells [design, round 4 A5].
 const CORPSE_REST_DISTANCE: f32 = 2.0 * 4096.0;
 
-/// [`show_unbuilt`] with its log line and count.
-fn unbuilt_now(ragdolls: &mut Ragdolls, c: &mut Corpse, dying: Option<&mut Dying>, lo: Option<&crate::locomotion::Locomotion>, t: &mut Transform, id: u32, why: &str) {
-    let Some(how) = show_unbuilt(c, dying, lo, t, id) else { return };
-    ragdolls.unbuilt += 1;
-    let how = match how {
+/// Whether a corpse whose ragdoll waits for physics under it is laid down meanwhile
+/// ([`show_unbuilt`]) [design, #9144]: one the death handling left to its ragdoll
+/// (`deaths.rs` found its ground loaded, `laid_out` false) that its ragdoll never posed and
+/// that has no resting pose to be put back in. Killed out where physics is not loaded
+/// (outdoors the player's square and one ring, `nvf_play::phys::cells::RADIUS`, while
+/// actors are drawn and shot further out), such a corpse kept the pose it died in,
+/// standing, until the player came near (player report R-GUZKVBD6). It is laid down in
+/// its death pose from its first frame, or on its back; once physics loads [`start`]
+/// builds its ragdoll from that pose, as for any corpse `deaths.rs` laid out. A corpse
+/// already shown dead, or that its ragdoll posed (set aside where it lay), is left as it is.
+pub(crate) fn waits_unloaded(laid_out: bool, ragdolled: bool, stored: bool) -> bool {
+    !laid_out && !ragdolled && !stored
+}
+
+/// How [`show_unbuilt`] showed a corpse, for the log.
+fn unbuilt_label(how: Unbuilt) -> &'static str {
+    match how {
         Unbuilt::DeathPose { from_start: true } => "its death pose, from its first frame",
         Unbuilt::DeathPose { from_start: false } => "its death pose, at its end",
         Unbuilt::OnItsBack => "laid on its back",
         Unbuilt::AsItLay | Unbuilt::AsShown => "the pose it last lay in",
-    };
-    info!("ragdoll: actor {id:08X}: {why}; shown dead without it: {how}");
+    }
+}
+
+/// [`show_unbuilt`] with its log line and count.
+fn unbuilt_now(ragdolls: &mut Ragdolls, c: &mut Corpse, dying: Option<&mut Dying>, lo: Option<&crate::locomotion::Locomotion>, t: &mut Transform, id: u32, why: &str) {
+    let Some(how) = show_unbuilt(c, dying, lo, t, id) else { return };
+    ragdolls.unbuilt += 1;
+    info!("ragdoll: actor {id:08X}: {why}; shown dead without it: {}", unbuilt_label(how));
 }
 
 /// A falling corpse's pose ([`Ragdolls::falling`]) whose lowest bone is more than
@@ -1532,8 +1563,11 @@ pub(crate) fn write_bones(rig: &ActorRig, c: &Corpse, bodies: &[Option<BodyState
 }
 
 fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Option<Res<PhysState>>) {
-    if exit.read().last().is_none() || ragdolls.started + ragdolls.restored + ragdolls.unbuilt == 0 {
+    if exit.read().last().is_none() || ragdolls.started + ragdolls.restored + ragdolls.unbuilt + ragdolls.waited == 0 {
         return;
+    }
+    if ragdolls.waited > 0 {
+        info!("ragdolls: {} fresh corpse(s) laid down while they waited for physics under them", ragdolls.waited);
     }
     if ragdolls.unbuilt > 0 {
         info!("ragdolls: {} corpse(s) shown dead without their ragdoll (not built, or fallen through the ground too often)", ragdolls.unbuilt);
@@ -1793,6 +1827,89 @@ mod tests {
         run_start(&mut world);
         assert!((up(&world, e) - Vec3::Z).length() < 1e-6, "not turned a second time");
         assert_eq!(world.resource::<Ragdolls>().unbuilt, 0);
+    }
+
+    /// Its physics cell unloaded: killed out where physics does not reach (#9144).
+    fn unload(world: &mut World) {
+        let mut phys = world.resource_mut::<PhysState>();
+        let cell = phys.cell_at([0.0; 3]);
+        phys.cells.remove(&cell);
+    }
+
+    /// Its physics cell loaded again: the player came near.
+    fn reload(world: &mut World) {
+        let mut phys = world.resource_mut::<PhysState>();
+        let cell = phys.cell_at([0.0; 3]);
+        phys.cells.insert(cell, nvf_play::phys::LoadedCell::default());
+    }
+
+    #[test]
+    fn only_a_fresh_corpse_left_to_its_ragdoll_is_laid_down_while_it_waits() {
+        // #9144: left to its ragdoll, never posed by it, no resting pose to be put back in.
+        assert!(waits_unloaded(false, false, false));
+        assert!(!waits_unloaded(true, false, false), "already shown dead by deaths.rs");
+        assert!(!waits_unloaded(false, true, false), "set aside where its ragdoll laid it");
+        assert!(!waits_unloaded(false, false, true), "put back at rest from its stored pose");
+    }
+
+    #[test]
+    fn killed_where_physics_is_not_loaded_it_falls_in_its_death_pose_and_its_ragdoll_takes_over_later() {
+        // #9144: killed two squares off, it stood in the pose it died in until the player
+        // came near.
+        let (mut world, e) = killed(false, true, false);
+        unload(&mut world);
+        run_start(&mut world);
+        let d = world.get::<Dying>(e).unwrap();
+        assert!(d.clip.is_some() && d.t == 0.0, "its death pose plays from its first frame");
+        let c = world.get::<Corpse>(e).unwrap();
+        assert!(!c.live && c.laid_out && c.lifts == 0, "waiting, not given up on");
+        assert!(!world.resource::<PhysState>().world.has_ragdoll(KILLED));
+        assert_eq!((world.resource::<Ragdolls>().waited, world.resource::<Ragdolls>().unbuilt), (1, 0));
+        // Not shown again, nor counted, on the frames after.
+        world.get_mut::<Dying>(e).unwrap().t = 0.5;
+        run_start(&mut world);
+        assert_eq!(world.get::<Dying>(e).unwrap().t, 0.5, "the clip is not restarted");
+        assert_eq!(world.resource::<Ragdolls>().waited, 1);
+        // Physics reaches it: its ragdoll is built and has the pose from there on.
+        reload(&mut world);
+        run_start(&mut world);
+        let c = world.get::<Corpse>(e).unwrap();
+        assert!(c.live && !c.laid_out && c.ragdolled);
+        assert!(world.resource::<PhysState>().world.has_ragdoll(KILLED));
+        assert!(world.get::<Dying>(e).unwrap().clip.is_none(), "the ragdoll poses the bones now");
+        assert_eq!(world.resource::<Ragdolls>().started, 1);
+    }
+
+    #[test]
+    fn killed_where_physics_is_not_loaded_without_a_death_pose_it_is_laid_on_its_back_until_it_loads() {
+        let (mut world, e) = killed(false, false, false);
+        unload(&mut world);
+        run_start(&mut world);
+        assert!(up(&world, e).z.abs() < 1e-5, "laid on its back: up {:?}", up(&world, e));
+        let before = world.get::<Transform>(e).unwrap().rotation;
+        run_start(&mut world);
+        assert!(world.get::<Transform>(e).unwrap().rotation.abs_diff_eq(before, 1e-6), "turned once");
+        reload(&mut world);
+        run_start(&mut world);
+        assert!(world.get::<Corpse>(e).unwrap().live && world.resource::<PhysState>().world.has_ragdoll(KILLED));
+    }
+
+    #[test]
+    fn a_corpse_set_aside_or_already_shown_dead_is_left_as_it_is_while_physics_is_away() {
+        // Its ragdoll laid it down and was set aside when its ground unloaded (`pose`).
+        let (mut world, e) = killed(false, true, false);
+        world.get_mut::<Corpse>(e).unwrap().ragdolled = true;
+        unload(&mut world);
+        run_start(&mut world);
+        assert!(world.get::<Dying>(e).unwrap().clip.is_none(), "it keeps the pose it lay in");
+        assert!(!world.get::<Corpse>(e).unwrap().laid_out);
+        // Shown dead by `deaths.rs` (its ground was not loaded when it died): left so.
+        let (mut world, e) = killed(false, false, false);
+        world.get_mut::<Corpse>(e).unwrap().laid_out = true;
+        unload(&mut world);
+        run_start(&mut world);
+        assert!((up(&world, e) - Vec3::Z).length() < 1e-6, "not turned");
+        assert_eq!(world.resource::<Ragdolls>().waited, 0);
     }
 
     #[test]

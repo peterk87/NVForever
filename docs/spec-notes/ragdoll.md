@@ -139,6 +139,26 @@ until the ground is there, then its ragdoll starts from that pose. Skeletons wit
 ragdoll keep the earlier presentation. [hypothesis: the original also drops placed
 corpses when their cell loads.]
 
+**Killed out where physics does not reach** (#9144). Outdoors physics is loaded in the
+player's square and one ring around it (`nvf_play::phys::cells::RADIUS`, an engineering
+choice), while actors are drawn and shot in the wider loaded grid. A corpse the death
+handling left to its ragdoll (its ground read as loaded) that `ragdoll::start` then finds
+with no physics under its first body is laid down while it waits
+(`ragdoll::waits_unloaded`) [design, #9144]: its death pose from its first frame, or on its
+back about its feet, as a corpse without a ragdoll is shown (below). Once physics loads
+there its ragdoll is built from that pose, as for any corpse the death handling laid out.
+One its ragdoll already posed (set aside where it lay) or that has a resting pose to be put
+back in is left as it is. Logged once as `ragdoll: actor <id>: no physics under it at (x, y,
+z) yet; shown dead without its ragdoll until it loads: <how>`, counted at exit (`ragdolls:
+<n> fresh corpse(s) laid down while they waited for physics under them`). Before, such a
+corpse kept the pose it died in, standing, until the player came within a square of it
+[observed: player report R-GUZKVBD6, 0.10.0: a sentry bot killed 6,942 units off had no
+`ragdoll:` line and stood]. Why the death handling read that corpse's ground as loaded is
+not confirmed [hypothesis: `deaths.rs` asks about the cell under the actor's root, `start`
+about the cell under the ragdoll's first body, a few units apart, and a square kept loaded
+by the hysteresis can drop in between]. What the original does with a corpse killed this
+far off: observer check 9144-far-kill-falls.
+
 **Bodies** (`PhysWorld::add_ragdoll`). One dynamic body per ragdoll body with the stored
 shape (scaled by the actor's scale), mass, inertia tensor (§2; actors' ragdolls, since
 2026-11-13, below; a Ragdoll Template's mass scales it; without a usable one rapier's from
