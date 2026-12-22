@@ -327,7 +327,8 @@ plays the run clip faster to match (up to its 2.5 rate limit), so the feet do no
   `Ai::moved_by_scripts`, since 2026-10-11): the walker starts again where the game has
   the actor now, facing the marker's way, and takes up its package afresh (its walk,
   furniture, sandbox, search or random conversation are given up) [design]. In the
-  engine the resident gets off its furniture at once and loses its character; with
+  engine the resident gets off its furniture at once, whatever its package wants (#9249,
+  furniture.md §7), and loses its character; with
   `--play` an actor moved into a cell from one that was never loaded becomes a resident
   there (`residents.rs` `take_moved`). Log: `ai [h] <actor>: put at (x, y, z) in <cell>
   by a script (MoveTo): goes on from there` (or `: a resident from there`). Before, the

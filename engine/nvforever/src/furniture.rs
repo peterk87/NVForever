@@ -707,9 +707,9 @@ pub fn seat_orders(mut commands: Commands, mut f: ResMut<Furnishings>, nav: Opti
     }
 }
 
-/// The actor is off its furniture at once, without the getting-off clip: game time
-/// passed in the Wait menu and its package has it elsewhere (`residents.rs`), which is
-/// where its owner puts it.
+/// The actor is off its furniture at once, without the getting-off clip: a script moved it
+/// (MoveTo, #9249), or game time passed in the Wait menu and its package has it elsewhere
+/// (`residents.rs`), which is where its owner puts it.
 #[derive(Component)]
 pub struct LeaveNow;
 
@@ -906,7 +906,7 @@ pub fn drive_actors(
                 info!("furniture: {:08X} is off {:08X} at once (dead or knocked out)", on.who.reference, on.plan.furniture);
             } else {
                 f.stats.stood += 1;
-                info!("furniture: {:08X} is off {:08X} at once (hours passed in the wait menu)", on.who.reference, on.plan.furniture);
+                info!("furniture: {:08X} is off {:08X} at once (moved by a script, or hours passed)", on.who.reference, on.plan.furniture);
             }
             tell_scripts(&mut script, on.who.reference, None);
             commands.entity(e).remove::<(OnFurniture, SitOn, GetUp, LeaveNow, crate::dialogue_look::BodyHeld)>();

@@ -1255,6 +1255,34 @@ enum SeatOrder {
     Cancel,
 }
 
+impl Resident {
+    /// Whether it was put somewhere since the last frame (a script's MoveTo, a jump of the
+    /// clock) and whether it is to be off its furniture at once, its seat forgotten. `on`:
+    /// it is on furniture; `waited`: hours passed in the Wait menu; `guest`: the host of a
+    /// co-op game says where it is and what it sits on.
+    ///
+    /// A script's MoveTo ends the seat whatever its package wants, also when that is the
+    /// same furniture again (a Sleep package searching the whole cell gives it back in the
+    /// same frame): kept, it had the actor put back on it at once however far the script
+    /// had moved it (#9249). It may be told to use it again, from where it now stands
+    /// [design]. After hours passed or a jump of the clock, only a seat its package no
+    /// longer has it use goes ([`stale_seat`]).
+    fn leaves_seat(&mut self, on: bool, waited: bool, guest: bool) -> (bool, bool) {
+        let put = std::mem::take(&mut self.moved);
+        if put {
+            self.first_steps = Some(FirstSteps::new("its move by a script"));
+        }
+        // Or it was put at its package's place after a script moved the clock.
+        let moved = std::mem::take(&mut self.jumped) || put;
+        let ended = put && !guest && (on || self.seat != Seat::None);
+        let off = ended || stale_seat(self.seat, self.wants, waited || moved).is_some();
+        if off {
+            self.seat = Seat::None;
+        }
+        (moved, off)
+    }
+}
+
 /// One frame of a resident's seat: the next state and what to tell the furniture.
 /// `drawn`: its body is there to be told; `on`: it is on furniture (`OnFurniture`);
 /// `restart`: ResetAI took its package up afresh since the last frame (`fnv_ai::Agent::
@@ -1315,9 +1343,10 @@ fn seat_after_jump(seat: Seat, furniture: Option<u32>) -> (Option<u32>, Seat) {
     }
 }
 
-/// After hours passed in the Wait menu, a script's MoveTo or a jump of the clock
-/// (`changed`): the furniture of `seat` the resident is to be off at once, when its AI
-/// no longer has it use that one (`wants`).
+/// After hours passed in the Wait menu or a jump of the clock (`changed`; a co-op guest's
+/// actor moved by a script too): the furniture of `seat` the resident is to be off at once,
+/// when its AI no longer has it use that one (`wants`). A script's MoveTo ends any seat
+/// ([`Resident::leaves_seat`]).
 fn stale_seat(seat: Seat, wants: Option<u32>, changed: bool) -> Option<u32> {
     seat.furniture().filter(|f| changed && wants != Some(*f))
 }
@@ -1370,7 +1399,8 @@ struct Resident {
     stand: Option<Option<FormId>>,
     /// The heading it was drawn with last frame (drawn, not on furniture), and where.
     last_drawn: Option<(f32, [f32; 3])>,
-    /// A script put it somewhere (MoveTo) this frame: off its furniture at once.
+    /// A script put it somewhere (MoveTo) this frame: off its furniture at once
+    /// ([`Resident::leaves_seat`]).
     moved: bool,
     /// Put at its package's place this frame after a script moved the clock
     /// ([`Core::after_hour_jump`]): off its furniture at once, as `moved`.
@@ -2998,6 +3028,8 @@ impl Core {
                 true => "with the player (follower)",
                 false => "by a script (MoveTo)",
             };
+            // A seat the save had it on, not taken up yet, is not where the script put it.
+            self.saved_seats.remove(&id.0);
             if ours {
                 if let Some(p) = phys.as_deref_mut() {
                     p.remove_npc(id.0);
@@ -3007,8 +3039,15 @@ impl Core {
                 self.skip_refusals.forget(id.0);
                 if let Some(r) = self.list.iter_mut().find(|r| r.actor == id) {
                     r.moved = true;
+                    // The AI has given up its furniture (`Ai::relocate`). While a loading
+                    // screen, a menu or a conversation holds the game, `note` does not run
+                    // to say so, and the old wish would sit it back on its seat (#9249).
+                    r.wants = None;
                     info!("ai [{}] {}: put at ({:.0}, {:.0}, {:.0}) in {cell} {why}: goes on from there", self.clock_text, r.label, pos[0], pos[1], pos[2]);
                 }
+            } else if let Some(r) = self.list.iter_mut().find(|r| r.actor == id) {
+                // Not handed to the AI yet: it begins where it is now.
+                r.seat = Seat::None;
             } else if all && !self.known.contains(&id.0) {
                 self.add(refs, id, None);
                 let label = self.list.last().map_or_else(|| id.to_string(), |r| r.label.clone());
@@ -5223,17 +5262,11 @@ pub fn drive(
         let entity = r.root.filter(|_| r.spawned);
         let wants = r.wants;
         let restart = std::mem::take(&mut r.restart);
-        // Hours passed in the Wait menu, or a script moved it (MoveTo), and its package
-        // has it elsewhere: it is off its furniture at once (the AI has walked or put it
-        // on already).
-        let moved = std::mem::take(&mut r.moved);
-        if moved {
-            r.first_steps = Some(FirstSteps::new("its move by a script"));
-        }
-        // Or it was put at its package's place after a script moved the clock.
-        let moved = moved || std::mem::take(&mut r.jumped);
-        if stale_seat(r.seat, wants, waited > 0 || moved).is_some() {
-            r.seat = Seat::None;
+        // Hours passed in the Wait menu and its package has it elsewhere, or a script moved
+        // it (MoveTo): it is off its furniture at once (the AI has walked or put it on
+        // already).
+        let (moved, off) = r.leaves_seat(on, waited > 0, remote.is_some());
+        if off {
             match entity {
                 Some(e) if on => {
                     commands.entity(e).insert(LeaveNow);
@@ -7397,3 +7430,7 @@ mod spawn_budget_tests {
 #[cfg(test)]
 #[path = "residents/brought_tests.rs"]
 mod brought_tests;
+
+#[cfg(test)]
+#[path = "residents/moved_seat_tests.rs"]
+mod moved_seat_tests;
