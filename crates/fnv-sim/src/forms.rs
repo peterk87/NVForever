@@ -688,6 +688,18 @@ impl FormStore {
         }
     }
 
+    /// Whether the load order defines `id` as something that is not an inventory item: a
+    /// record of another type, or a LIGH without "Can be Carried" (one that does not
+    /// decode included), which has no base form here but keeps its signature
+    /// ([`ItemKind::from_sig`]). A form it does not define at all is unknown, not this
+    /// (#9520).
+    pub fn is_not_an_item(&self, id: FormId) -> bool {
+        match self.get(id) {
+            Some(b) => !matches!(b.data, BaseData::Item(_)),
+            None => self.sig(id).is_some_and(|s| ItemKind::from_sig(&s).is_none_or(|k| k == ItemKind::Light)),
+        }
+    }
+
     /// The value the attached mods add to a weapon: the IMOD DATA value of each slot whose
     /// flag (1, 2, 4 for slots 1-3) is in `mods`. Condition does not lower it [observed:
     /// o26_value, 2026-11-06: a Varmint Rifle (75) with Extended Mags (75), Night Scope
@@ -1573,5 +1585,30 @@ mod disarm_tests {
         // Several from there: the lowest FormID.
         assert_eq!(disarmed_weapon(proj, &[FormId(0x0000_5000), nv, fo3]), Some(nv));
         assert_eq!(disarmed_weapon(proj, &[]), None);
+    }
+}
+
+#[cfg(test)]
+mod not_an_item_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_defined_record_can_be_no_item() {
+        // #9520: a light that cannot be carried has a signature here and no base form.
+        let mut forms = FormStore::default();
+        let (light, wall, weapon, chest, lantern, unknown) = (FormId(1), FormId(2), FormId(3), FormId(4), FormId(5), FormId(6));
+        for (id, sig) in [(light, b"LIGH"), (wall, b"STAT"), (weapon, b"WEAP"), (chest, b"CONT"), (lantern, b"LIGH")] {
+            forms.sigs.insert(id, *sig);
+        }
+        let base = |id, sig: &[u8; 4], data| BaseForm { id, sig: *sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data };
+        forms.bases.insert(chest, base(chest, b"CONT", BaseData::Container(Container { respawns: false, entries: Vec::new() })));
+        let carried = Decoded {
+            sig: *b"DATA",
+            status: fnv_esm::decode::SubStatus::Ok,
+            value: Some(serde_json::json!({ "value": 7, "weight": 1.0, "flags": { "value": 2, "set": ["Can be Carried"] } })),
+        };
+        forms.bases.insert(lantern, base(lantern, b"LIGH", BaseData::Item(item(ItemKind::Light, &[carried]).unwrap())));
+        let not_items: Vec<FormId> = [light, wall, weapon, chest, lantern, unknown].into_iter().filter(|&id| forms.is_not_an_item(id)).collect();
+        assert_eq!(not_items, [light, wall, chest]);
     }
 }

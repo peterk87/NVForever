@@ -1449,6 +1449,45 @@ mod tests {
         ]
     }
 
+    /// #9520: an Omerta thug's body listed its ambient light. An entry that is no item has
+    /// no row and is not in the "1/2" of the heading, on a body, a container and a pocket.
+    #[test]
+    fn an_entry_that_is_no_item_has_no_row_and_no_count() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        use fnv_sim::forms::Container;
+
+        let (holder, loot, lamp, unknown) = (FormId(0x811), FormId(0x810), FormId(0x813), FormId(0xABC));
+        let mut base = item_base(0x812);
+        base.sig = *b"CONT";
+        base.data = BaseData::Container(Container { entries: Vec::new(), respawns: false });
+        let mut named = item_base(loot.0);
+        named.name = Some("Loot".into());
+        let mut sim = sim(vec![base, named], vec![placed(holder.0, 0x812)]);
+        // As the store has a light that cannot be carried: its signature and no base form.
+        let mut forms = fnv_sim::FormStore::default();
+        forms.bases = sim.forms.bases.clone();
+        forms.sigs = sim.forms.sigs.clone();
+        forms.sigs.insert(lamp, *b"LIGH");
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(forms));
+        sim = SimState { forms, refs: sim.refs, world: fnv_sim::World::new(forms, sim.refs, fnv_sim::SimConfig::default()) };
+        for item in [loot, lamp, unknown] {
+            sim.world.inventory_mut(holder).unwrap().add(item, 1);
+        }
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        let rt = script.rt.as_mut().unwrap();
+        for (kind, action) in [(Kind::Body, Action::Search), (Kind::Container, Action::Open), (Kind::Pocket, Action::Steal)] {
+            let target = crate::activate::Targeted {
+                form_id: holder.0, name: "Thug".into(), action, distance: 50.0,
+                source: crate::activate::pick::Source::Collision, crime: false, empty: false, through: None,
+            };
+            let shown = open(&target, kind, &mut sim, rt).unwrap();
+            let spec = Spec::of(&shown, Columns::default(), |_| "E".into());
+            let names: Vec<&str> = spec.rows.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, [unknown.to_string().as_str(), "Loot"], "{kind:?}");
+            assert_eq!(spec.position, "1/2", "{kind:?}");
+        }
+    }
+
     /// The faces the list is drawn in: the stand-ins of the game's fonts 7 and 3, and the
     /// sharp font as the Menu Font row's Sharp makes them.
     fn both_fonts() -> Vec<(&'static str, Fonts)> {

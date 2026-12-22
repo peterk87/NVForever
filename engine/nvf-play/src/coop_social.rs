@@ -647,10 +647,11 @@ fn caps_of(sim: &SimState) -> u32 {
 fn my_stock(sim: &SimState) -> Vec<Line> {
     let Some(inv) = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()) else { return Vec::new() };
     // One line per row of the barter menu (an item's units at one condition and mods,
-    // `menu::model::listing`), a worn group and a planted charge left out.
+    // `menu::model::listing`), a worn group, a planted charge and an entry that is no item
+    // (#9520) left out.
     let items = inv
         .groups()
-        .filter(|(f, e, _)| !e.equipped && !e.live && !sim.forms.item(*f).is_some_and(|i| i.quest_item))
+        .filter(|(f, e, _)| !e.equipped && !e.live && !sim.forms.is_not_an_item(*f) && !sim.forms.item(*f).is_some_and(|i| i.quest_item))
         .map(|(f, e, n)| (f.0, units_of(sim, f, &e), n))
         .collect::<Vec<_>>();
     let mut out = trade::tradeable(items, fnv_game::caravan::CAPS.0);
@@ -1482,6 +1483,19 @@ mod tests {
 
     fn gun_groups(sim: &SimState) -> Vec<(fnv_sim::inventory::Extra, i32)> {
         sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map_or_else(Vec::new, |i| i.groups().filter(|g| g.0 == FormId(GUN)).map(|g| (g.1, g.2)).collect())
+    }
+
+    /// #9520: a carried entry naming a record that is no item (the player's NPC_ here) is not
+    /// offered; one the load order does not define is, as in the other menus.
+    #[test]
+    fn a_trade_offers_no_entry_that_is_no_item() {
+        let mut sim = gun_sim();
+        for id in [GUN, 7, 0xABC] {
+            sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().add(FormId(id), 1);
+        }
+        let mut offered: Vec<u32> = my_stock(&sim).iter().map(|l| l.0).collect();
+        offered.sort_unstable();
+        assert_eq!(offered, [fnv_game::caravan::CAPS.0, 0xABC, GUN]);
     }
 
     /// What the host would drop is not committed by the owner: a sale of units whose owner

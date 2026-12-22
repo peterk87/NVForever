@@ -347,6 +347,16 @@ not visible in the data and stays **[hypothesis]** until the in-game captures of
   player wearing them and `World::remove_all_items` / `transfer_all` (the same script
   function with a target) keep non-playable items [observed for the player and these two
   items; hypothesis for other holders and items]. Both weigh 0 (ARMO DATA) [observed].
+- **Carried entries that are not items** (#9520): the Omerta thug `VGOMBouncer02`
+  0x0011D21F and its template `vGOMBouncer01` 0x001164B5 name `GomorrahLightAmbWarm`
+  0x0011995F in a CNTO, a LIGH whose "Can be Carried" flag is not set and that has no FULL
+  [observed: `fnvtool esm decode`]. Such an entry, or one naming a record of a type that is
+  no inventory item, is not listed or counted in the loot, quick-loot, pickpocket, barter
+  or inventory menus, does not keep a body from reading "[Empty]", and stays with its
+  holder (`FormStore::is_not_an_item`, `menu::model::shown`) [hypothesis: observer check
+  9520-light-in-an-inventory]. An entry naming a form the load order does not define is
+  still listed, by its FormID [design]. Whether the light lights its carrier in the
+  original is open; ours does not.
 - **Non-playable weapons and ammo; Can't Drop.** WEAP DNAM flags 1 bit 7 and AMMO DATA
   flags bit 1 are "Non-Playable", WEAP DNAM flags 1 bit 3 is "Can't Drop" [documented:
   xEdit `wbDefinitionsFNV.pas`, `schemas/fnv/objects.json`]. Boone's rifle

@@ -33,6 +33,12 @@
 //! [hypothesis: mods use nameless items as hidden tokens because the original's menus
 //! leave them out; observer check in docs/handoff/observer-checks.md].
 //!
+//! Carried entries that are not items are not listed in any inventory either, nor counted
+//! in the rows (#9520: the Omerta thugs' inventories name GomorrahLightAmbWarm 0x0011995F,
+//! a LIGH without "Can be Carried" [observed: `fnvtool esm decode`], which read as its
+//! FormID) [hypothesis: the original leaves them out; observer check
+//! 9520-light-in-an-inventory]. They stay with their holder.
+//!
 //! Quest items (`World::is_quest_item`: the record's "Quest Item" header flag, or a
 //! script's SetQuestObject) are listed and marked; dropping one is refused by the
 //! simulation and the status line says so [documented: GECK wiki Category:Items, the
@@ -293,9 +299,13 @@ pub fn modded_name(name: String, mods: u8) -> String {
 }
 
 /// Whether a menu lists `item` in an inventory, the player's (`players`) or another
-/// holder's: a playable item by `Item::listed`, and one with a name (module notes). A form
-/// the store does not know is listed, by its FormID.
+/// holder's: a playable item by `Item::listed`, and one with a name (module notes). A
+/// record that is not an item (`FormStore::is_not_an_item`) is not; a form the load order
+/// does not define is listed, by its FormID.
 pub fn shown(forms: &FormStore, item: FormId, players: bool) -> bool {
+    if forms.is_not_an_item(item) {
+        return false;
+    }
     let Some(b) = forms.get(item) else { return true };
     b.name.as_deref().is_some_and(|n| !n.trim().is_empty()) && forms.item(item).is_none_or(|i| i.listed(players))
 }

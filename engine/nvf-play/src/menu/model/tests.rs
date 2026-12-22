@@ -600,6 +600,112 @@ fn nameless_items_are_listed_nowhere() {
     assert!(crate::menu::model::shown(w.forms, FormId(RIFLE), false), "a named item is shown");
 }
 
+const LAMP: u32 = 0x1A0; // LIGH, not "Can be Carried", no name (as GomorrahLightAmbWarm)
+const LANTERN: u32 = 0x1A1; // LIGH "Lantern", "Can be Carried"
+const WALL: u32 = 0x1A2; // STAT: never an item
+const LAMP_REF: u32 = 0x309; // LAMP lying loose in CELL, owned by CAN
+const UNKNOWN: u32 = 0xABC; // no record at all
+
+/// [`fixture`] with the lights, the static and [`LAMP_REF`] added.
+fn fixture_with_lights() -> Fixture {
+    // DATA: time, radius, colour, flags (bit 1 "Can be Carried"), falloff, FOV, value, weight.
+    let data = |flags: u32| {
+        cat(&[&(-1i32).to_le_bytes(), &200u32.to_le_bytes(), &[255u8, 200, 150, 0], &flags.to_le_bytes(), &1f32.to_le_bytes(), &90f32.to_le_bytes(), &7u32.to_le_bytes(), &1f32.to_le_bytes()])
+    };
+    let [e, f] = named("TestLantern", "Lantern");
+    let lights = cat(&[
+        &record(b"LIGH", 0, LAMP, &[sub(b"EDID", z("TestLamp")), sub(b"DATA", data(0))]),
+        &record(b"LIGH", 0, LANTERN, &[e, f, sub(b"DATA", data(2))]),
+    ]);
+    let wall = record(b"STAT", 0, WALL, &[sub(b"EDID", z("TestWall"))]);
+    let bytes = cat(&[&plugin_bytes(), &top(b"LIGH", &lights), &top(b"STAT", &wall)]);
+    let plugins = vec![Plugin::parse(&bytes, "Test.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let s = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let mut refs = RefTable::build(&lo, &s);
+    let mut lamp = refs.refs[&FormId(BOOK_LOOSE_REF)].clone();
+    (lamp.id, lamp.base) = (FormId(LAMP_REF), FormId(LAMP));
+    refs.refs.insert(FormId(LAMP_REF), lamp);
+    refs.by_cell.get_mut(&FormId(CELL)).unwrap().push(FormId(LAMP_REF));
+    Fixture { forms: FormStore::build(&lo, &s), refs }
+}
+
+/// The box and the player each carry the lamp, the static, the lantern and an unknown form.
+fn give_lights(w: &mut World<'_>) {
+    for holder in [FormId(BOX_REF), PLAYER] {
+        for item in [LAMP, WALL, LANTERN, UNKNOWN] {
+            w.inventory_mut(holder).unwrap().add(FormId(item), 1);
+        }
+    }
+}
+
+#[test]
+fn only_a_record_that_is_no_item_is_left_out() {
+    // #9520: an Omerta thug's body listed its ambient light as "0x0011995F".
+    let f = fixture_with_lights();
+    assert!(f.forms.issues.is_empty(), "{:?}", f.forms.issues.to_json());
+    let shown = |id: u32| [true, false].map(|players| super::shown(&f.forms, FormId(id), players));
+    assert_eq!(shown(LAMP), [false; 2], "a light that cannot be carried");
+    assert_eq!(shown(WALL), [false; 2], "a type that is never an item");
+    assert_eq!(shown(BOX), [false; 2], "a named base form that is no item");
+    assert_eq!(shown(LANTERN), [true; 2], "a light that can be carried");
+    assert_eq!(shown(CAN), [true; 2]);
+    assert_eq!(shown(UNKNOWN), [true; 2], "no record at all: by its FormID, as before");
+}
+
+#[test]
+fn a_body_or_container_lists_no_carried_light() {
+    let f = fixture_with_lights();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    give_lights(&mut w);
+    // The quick-loot box draws this model's rows and counts them too.
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    let unknown = FormId(UNKNOWN).to_string();
+    let box_rows = [(unknown.as_str(), 1), ("Bottle Cap", 200), ("Lantern", 1), ("Varmint Rifle", 1), ("anvil", 1), ("tin can", 2)];
+    assert_eq!(names(m.list(Side::Container)), box_rows);
+    assert_eq!(m.list(Side::Container).hidden, 2, "the lamp and the static");
+    let own_rows = [(unknown.as_str(), 1), ("Aid", 2), ("Ammo", 10), ("Bottle Cap", 5), ("Lantern", 1), ("Pistol", 1)];
+    assert_eq!(names(m.list(Side::Player)), own_rows);
+    m.apply(&mut w, Command::TakeAll);
+    assert_eq!(m.status.as_deref(), Some("Took everything (206 items)"));
+    assert!(m.list(Side::Container).rows.is_empty());
+    assert_eq!((count(&mut w, BOX_REF, LAMP), count(&mut w, BOX_REF, WALL)), (1, 1), "they stay with their holder");
+    assert_eq!((count(&mut w, 0x14, LAMP), count(&mut w, 0x14, WALL)), (1, 1), "the player's own alone");
+    let inv = MenuModel::open_inventory(&mut w).unwrap();
+    assert!(inv.list(Side::Player).rows.iter().all(|r| ![FormId(LAMP), FormId(WALL)].contains(&r.item)));
+}
+
+#[test]
+fn a_pocket_lists_no_carried_light() {
+    let f = fixture_with_lights();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    give_lights(&mut w);
+    let mut m = pocket(&mut w, true);
+    m.refresh(&mut w).unwrap();
+    for side in [Side::Container, Side::Player] {
+        let rows = &m.list(side).rows;
+        assert_eq!(rows.len(), 6, "{:?}", names(m.list(side)));
+        assert!(rows.iter().all(|r| ![FormId(LAMP), FormId(WALL)].contains(&r.item)));
+        assert!(rows.iter().any(|r| r.item == FormId(UNKNOWN)));
+    }
+}
+
+#[test]
+fn barter_lists_no_carried_or_loose_light() {
+    let f = fixture_with_lights();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    give_lights(&mut w);
+    // The tin can owns the loose lamp, as in barter_offers_the_merchants_owned_loose_items.
+    let loose = owned_loose(&w, FormId(CAN_REF));
+    assert!(loose.contains(&FormId(BOOK_LOOSE_REF)) && !loose.contains(&FormId(LAMP_REF)), "{loose:?}");
+    let m = MenuModel::open_barter(&mut w, FormId(CAN_REF), FormId(BOX_REF), FormId(CAPS), 100.0, 0).unwrap();
+    let unknown = FormId(UNKNOWN).to_string();
+    let stock = [(unknown.as_str(), 1), ("Lantern", 1), ("Paradise Lost", 2), ("Platinum Chip", 1), ("Varmint Rifle", 1), ("anvil", 1), ("tin can", 2)];
+    assert_eq!(names(m.list(Side::Container)), stock);
+    let own = [(unknown.as_str(), 1), ("Aid", 2), ("Ammo", 10), ("Lantern", 1), ("Pistol", 1)];
+    assert_eq!(names(m.list(Side::Player)), own);
+}
+
 #[test]
 fn non_playable_weapons_show_only_in_the_players_inventory() {
     let mut f = fixture();
