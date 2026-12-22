@@ -347,6 +347,7 @@ fn codemod_cape_runs_in_production_mirror_and_bone_override_schedule() {
                 None,
             )],
             radii: vec![],
+            models: vec![],
         },
     ));
     app.init_resource::<HitParts>();

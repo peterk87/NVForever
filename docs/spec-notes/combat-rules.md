@@ -1472,6 +1472,22 @@ From the ESM audit (gap 5). Code: `fnv_combat::data::ProjectileStats::lands_as_w
   joints. Without this, the torso's top cap covered the lower head and took head shots
   [observed]. The torso's lower end is not pulled in: pulled, it left a band at the hips
   that no capsule covered [observed].
+- **A model on a creature's head bone** (#9131, nvforever `limbs::model_capsule`,
+  `hitvol::part_capsules`) [hypothesis: the original hits the dome as the head; observer
+  check 9131-protectron-dome-head-hits]: a creature whose head part's bones carry an
+  unskinned model of their own that is drawn (the protectron's glass dome
+  `blowawaydome.nif` on `Bip01 Head`, 60 placed protectrons; dog eyes and the cyberdogs'
+  skull caps; actors.md §10.2) gets one more head capsule, fitted to the box around that
+  model: along the box's longest side through its middle, as wide as the wider of its
+  other two sides, ending with its caps at the box's ends. A torso capsule whose far end
+  points at that capsule (its middle past the torso's middle, within the two radii of
+  the torso's line) is shortened so its cap stops where the model's capsule starts
+  [design]. Before, a protectron's head was 0.065 of its size around the head bone and
+  its torso, as wide as its ragdoll body (18 units), covered the dome: a player's 7 hits
+  on two protectrons were all Torso or Right Arm [observed: player report R-S6NKX678].
+  Only meshes that hang from the head bones themselves count (not those of a skeleton
+  node below them, skinned shapes or hidden ones, so a dome blown away gives none). NPCs
+  are not affected: their head models (hair, hats) are left out.
 - **The player's capsule** (`nvf_play::combat::player_hit_condition`, issue #1345)
   [design]: first and third person use the character controller's feet, height and
   radius, and the player's heading. A hit above 86 % of its height selects the head;

@@ -77,8 +77,8 @@ mod tests {
             PosedParts {
                 data: FormId(0x900),
                 segments: vec![
-                    PartSegment { part: 0, limb: Limb::Torso, a: [0.0, 0.0, 100.0], b: [0.0, 0.0, 60.0], radius: None },
-                    PartSegment { part: 1, limb: Limb::Torso, a: [20.0, 0.0, 60.0], b: [20.0, 0.0, 20.0], radius: None },
+                    PartSegment { part: 0, limb: Limb::Torso, a: [0.0, 0.0, 100.0], b: [0.0, 0.0, 60.0], radius: None, fitted: false },
+                    PartSegment { part: 1, limb: Limb::Torso, a: [20.0, 0.0, 60.0], b: [20.0, 0.0, 20.0], radius: None, fitted: false },
                 ],
                 weapon: None,
             },
