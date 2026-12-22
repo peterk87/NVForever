@@ -77,7 +77,7 @@ three things [design]:
 
 The object occluders come from the Level-4 object LOD blocks the game already draws
 (`lod.rs`: `meshes\landscape\lod\<world>\blocks\<world>.level4.x<X>.y<Y>.nif`, the square
-found from the worldspace's LOD grid origin, `lod::align`, `lod::named_grid_origin`; a child
+found from the worldspace's LOD grid origin, `lod::align`, `lod::named_lod_grids`; a child
 worldspace with Use LOD Data reads its parent's, as `lod.rs` does). A block is rasterised
 top-down into a max-height grid at T0's texel (128 × 128 texels for the 4 × 4 cells of a
 square at 128 units) by `rasterize_lod_block_heights`: every shape's triangles are moved to

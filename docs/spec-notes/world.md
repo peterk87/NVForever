@@ -2204,6 +2204,13 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   u32 4, u32 32, u32 128, i16 −64, i16 −64, i16 63, i16 63, u32 4 [observed], read as
   smallest and largest level, grid size in cells, south-west and north-east cells, and
   object LOD level [hypothesis: matches the files present].
+  The object blocks need not stand on that grid: Tale of Two Wastelands ships blocks for
+  `WashMonTop` at x 11, 15, 19, 23, 27, 31 and y −25 … 3, while the settings file
+  (Fallout 3's) names (4, −25) [observed: the archives' file names and the settings file,
+  #9322]. Ours: when no level-4 block file stands on the settings file's grid, the blocks
+  are looked for on the grid most of the files are on; the terrain keeps the settings
+  file's grid. What the original does with such a set is not known [hypothesis: it draws
+  them; observer check 9322-blocks-off-the-lod-grid].
 - **Coarser levels** [observed: level4.x12.y8, level8.x8.y8, level16.x0.y0,
   level32.x0.y0 and level32.x−32.y−32 decoded]: every level is laid out like level 4 —
   the root translated to the chunk's south-west corner (level32.x−32.y−32 → −131,072,

@@ -3583,12 +3583,16 @@ behaviour; the code is `engine/nvforever/src/full_detail.rs`.
   on the same route; with the ring at 9 x 9 they must match the ring-off run's.
 - **Drawn**: STAT, SCOL and MSTT references (a moveable static with its idle sequence
   playing, nothing else of its rig, its pose never published to physics), SpeedTrees
-  (their generated geometry, else their billboard), and every other reference with a
+  (their generated geometry, else their billboard), DOOR references (#9487: a full
+  building without its door shows an empty doorway; never left out by the size cut of the
+  outermost cells, `may_cut`), and every other reference with a
   model flagged visible when distant (REFR record flag 0x8000 [documented: GECK wiki
   "Reference", GetReferenceFlag]), as plain static scenery: the model's shapes as stored,
   no rig, light source, emitter, stored pose or collision. A moveable static's idle stands
   still while its ring cell draws nothing (spawning, standing by fully under a loaded
-  cell). Trees: the ring draws exactly the trees the distant billboards draw, by one shared
+  cell). A door is drawn as its model is stored, shut for nearly every door
+  ([doors.md](../spec-notes/doors.md) §1): one standing open is drawn shut until its cell
+  loads. Trees: the ring draws exactly the trees the distant billboards draw, by one shared
   rule (treelod.rs `distant_tree_ref`: a TREE with a SpeedTree, no imposter, no primitive,
   enabled at the start, at its authored place), and the billboards crossfade with ring
   cells' trees as with loaded cells' (treelod.rs reads `DrawnCells`). Sharing the rule
@@ -3621,7 +3625,7 @@ behaviour; the code is `engine/nvforever/src/full_detail.rs`.
   shape) leaves the old copy in place.
 - **Left out** [design]: imposters (drawn by region), primitives, markers, deleted
   references, actors, light sources, sounds, placed and cell water (distant water keeps
-  covering ring cells), grass, and non-flagged activators, doors, containers, furniture,
+  covering ring cells), grass, and non-flagged activators, containers, furniture,
   terminals and items.
 - **Kept segments**: a cell keeps its LOD segment while a flagged reference in it is not
   drawn here: an actor, placed water (types the ring never draws, kept for good and never

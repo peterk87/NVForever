@@ -227,7 +227,7 @@ pub(crate) fn switch_to<S: Into<Option<SkyState>>>(
             }
         }
     };
-    *lod = LodState::new(world, crate::lod_settings(args), !args.no_lod, gen).with_origin(crate::lod::grid_origin(game, world));
+    *lod = LodState::new(world, crate::lod_settings(args), !args.no_lod, gen).with_grids(crate::lod::lod_grids(game, world));
 
     water.clear(commands);
     Ok(())

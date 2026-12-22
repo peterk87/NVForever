@@ -2410,7 +2410,7 @@ graphics preset leaves the switch off. Enhanced turns it on.
   not distant forms. Costs GPU time. Not in the original.
 - In full: [design, #2701] A list: Off, 7 x 7, 9 x 9; Off by default and in the vanilla
   preset, 7 x 7 in the enhanced preset (maintainer decision 2026-11-21, #3048).
-  Outdoors, the full models of statics, static collections, moveable statics and trees,
+  Outdoors, the full models of statics, static collections, moveable statics, doors and trees,
   and of every other reference flagged visible when distant, are drawn in the cells 3
   (7 x 7) or 4 (9 x 9) grid steps from yours, with their landscape at full resolution,
   where the distant LOD blocks stood. Draw-only: the game still loads the 5 x 5 cells it

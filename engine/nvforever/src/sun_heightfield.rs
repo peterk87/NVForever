@@ -953,12 +953,12 @@ pub trait HeightSource: Send + Sync {
 struct LodWorldMeta {
     /// The LOD world's name (`lod::lod_world_name`).
     name: String,
-    /// Its LOD grid origin (`lod::named_grid_origin`).
+    /// Its object blocks' grid origin (`lod::LodGrids::blocks`).
     origin: Cell,
 }
 
 /// The south-west cell of the Level-4 object LOD square holding `cell`, on the LOD grid
-/// starting at `origin` (`lod::grid_origin`; not always a multiple of 4: Freeside's is
+/// starting at `origin` (`lod::LodGrids::blocks`; not always a multiple of 4: Freeside's is
 /// (-10, -8)).
 pub fn lod_square_of(cell: Cell, origin: Cell) -> Cell {
     (crate::lod::align(cell.0, origin.0, crate::lod::LEVEL), crate::lod::align(cell.1, origin.1, crate::lod::LEVEL))
@@ -1579,7 +1579,7 @@ impl RecordSource {
         }
         let name = crate::lod::lod_world_name(self.index, world);
         let meta = (!name.is_empty()).then(|| {
-            let origin = crate::lod::named_grid_origin(game, &name);
+            let origin = crate::lod::named_lod_grids(game, &name).blocks;
             LodWorldMeta { name, origin }
         });
         cache.insert(world, meta.clone());
