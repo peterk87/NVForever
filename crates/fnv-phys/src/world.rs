@@ -561,6 +561,15 @@ pub struct PhysWorld {
     pub(crate) vehicle_joints_broken: Vec<crate::vehicles::VehicleJointBroken>,
 }
 
+/// A box about a body ([`PhysWorld::ref_keyframed_boxes`]), game units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StandingBox {
+    /// Its corners seen from above, in order round it.
+    pub corners: [[f32; 2]; 4],
+    /// Its lowest and highest heights.
+    pub z: (f32, f32),
+}
+
 impl PhysWorld {
     pub fn new(params: PhysParams) -> PhysWorld {
         let k = 1.0 / params.units_per_metre;
@@ -1059,6 +1068,30 @@ impl PhysWorld {
         self.keyframed.get(&form_id).is_some_and(|bodies| {
             bodies.iter().any(|&b| matches!(Owner::decode(self.w.bodies[b].user_data), Some(Owner::Ref { form_id: f, object: o, .. }) if f == form_id && o == object))
         })
+    }
+
+    /// The boxes about a reference's keyframed bodies as they stand now, one per collider in
+    /// the collider's own frame: a door's leaf seen from above (#9287).
+    pub fn ref_keyframed_boxes(&self, form_id: u32) -> Vec<StandingBox> {
+        let mut out = Vec::new();
+        let bodies = self.keyframed.get(&form_id).into_iter().flatten().map(|&b| &self.w.bodies[b]);
+        for (body, co) in bodies.flat_map(|b| b.colliders().iter().map(move |&c| (b, &self.w.colliders[c]))) {
+            // By the body: the collider's own position follows a posed body only at the
+            // next query or step.
+            let at = *body.position() * co.position_wrt_parent().copied().unwrap_or(Pose::IDENTITY);
+            let local = co.shape().compute_local_aabb();
+            let c = at.transform_point(local.center()) / self.k;
+            let half = local.half_extents() / self.k;
+            let axis = |v: Vec3| at.rotation * v;
+            let mut axes = [axis(Vec3::new(half.x, 0.0, 0.0)), axis(Vec3::new(0.0, half.y, 0.0)), axis(Vec3::new(0.0, 0.0, half.z))];
+            let tall: f32 = axes.iter().map(|a| a.z.abs()).sum();
+            // The most upright axis last: the other two are its outline from above.
+            axes.sort_by(|a, b| (a.z.abs() * b.length()).total_cmp(&(b.z.abs() * a.length())));
+            let [u, v, _] = axes;
+            let corner = |su: f32, sv: f32| [c.x + su * u.x + sv * v.x, c.y + su * u.y + sv * v.y];
+            out.push(StandingBox { corners: [corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0)], z: (c.z - tall, c.z + tall) });
+        }
+        out
     }
 
     /// Make a reference's keyframed bodies solid or not: when not, their colliders take

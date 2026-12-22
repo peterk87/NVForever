@@ -3853,3 +3853,25 @@ fn a_way_is_walked_all_along_and_names_what_stops_it() {
     assert!(w.character_way(&c, from, to).is_err());
     assert!(w.character_way(&c, from, [f32::NAN, 0.0, 0.0]).is_err());
 }
+
+/// #9287: a turned, scaled leaf seen from above where it stands, not where it was built.
+#[test]
+fn a_keyframed_leafs_box_is_where_the_leaf_stands() {
+    let mut w = ground();
+    let mut pose = at(70, [100.0, 0.0, 60.0]);
+    pose.scale = 0.5;
+    w.add_ref(&pose, &[object(boxed([100.0, 4.0, 60.0]), Motion::Keyframed), object(boxed([5.0, 5.0, 5.0]), Motion::Static)]);
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let ends = |b: &fnv_phys::world::StandingBox, k: usize| b.corners.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), c| (l.min(c[k]), h.max(c[k])));
+    let b = w.ref_keyframed_boxes(70);
+    assert_eq!(b.len(), 1, "the frame is no leaf");
+    let ((x0, x1), (y0, y1)) = (ends(&b[0], 0), ends(&b[0], 1));
+    assert!(near(x0, 50.0) && near(x1, 150.0) && near(y0, -2.0) && near(y1, 2.0) && near(b[0].z.0, 30.0) && near(b[0].z.1, 90.0), "{b:?}");
+    // Swung a quarter turn about the upright.
+    let node = Iso { rotation: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], translation: [0.0, 100.0, 0.0] };
+    assert!(w.pose_ref_object(&pose, 0, &node, &Iso::IDENTITY));
+    let b = w.ref_keyframed_boxes(70);
+    let ((x0, x1), (y0, y1)) = (ends(&b[0], 0), ends(&b[0], 1));
+    assert!(near(x0, 98.0) && near(x1, 102.0) && near(y0, 0.0) && near(y1, 100.0), "{b:?}");
+    assert!(w.ref_keyframed_boxes(71).is_empty());
+}

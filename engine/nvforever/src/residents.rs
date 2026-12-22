@@ -80,6 +80,7 @@ use std::f32::consts::FRAC_PI_4;
 
 mod guard_wander;
 mod knock_run;
+mod leaf_round;
 pub(crate) mod melee_knockback;
 mod sandbox_interrupt;
 
@@ -682,6 +683,8 @@ struct PhysMover<'a> {
     held: &'a HashSet<u32>,
     /// Stuck actors there was nowhere to move on to ([`skip_spot`]).
     refusals: &'a mut SkipRefusals,
+    /// Walks round the open leaves of doors.
+    rounds: &'a mut leaf_round::LeafRounds,
     /// Actors walking on with their AI off ([`Mover::coast`]).
     coasting: &'a mut HashMap<u32, Coasting>,
     /// People in combat (`Core::aims`, from the last update): physics walks them to the
@@ -851,8 +854,13 @@ impl Mover for PhysMover<'_> {
             return None;
         }
         let span = fnv_sim::detail_spans::on().then(|| info_span!("ai::steer").entered());
-        let steer = f.steer(feet);
+        let mut steer = f.steer(feet);
         drop(span);
+        // On its way round a door's open leaf: along that, not along the path.
+        let round = matches!(steer, Steer::Walk { .. }).then(|| self.rounds.way(&leaf_round::Asks { id, feet, walker, now: self.now }, self.doors, &mut f)).flatten();
+        if let (Some((way, left)), Steer::Walk { dir, remaining, .. }) = (round, &mut steer) {
+            (*dir, *remaining) = (way, left.max(LAST_STRETCH));
+        }
         let (event, velocity) = match steer {
             // Not at the goal's height: a new path from here, if it has one left.
             Steer::OffPath if let Some(new) = judged.then(|| walker.off_path(nav, feet, &f)).flatten() => {
@@ -870,6 +878,7 @@ impl Mover for PhysMover<'_> {
             Steer::OpenDoor { door, .. } => {
                 if open_door(self.doors, door) {
                     f.door_opened();
+                    self.rounds.opened(id, door);
                     (WalkEvent::Moved, [0.0, 0.0])
                 } else {
                     (WalkEvent::WaitingForDoor(door), [0.0, 0.0])
@@ -944,13 +953,15 @@ impl Mover for PhysMover<'_> {
                 walker.turning = !walker.face(heading_of(dir), dt);
                 (WalkEvent::Turned, [0.0, 0.0])
             }
-            Steer::Walk { dir, remaining, .. } => match stuck_rule(self.unstuck, id, walker.moving_speed()).map_or(Advice::Head(dir), |u| u.advise_moved(feet, dir, dt)) {
+            Steer::Walk { dir, remaining, .. } => match self.rounds.advise(&leaf_round::Asks { id, feet, walker, now: self.now }, stuck_rule(self.unstuck, id, walker.moving_speed()), dir, dt, &f, nav, self.doors, phys) {
                 Advice::Head(h) => {
                     // The heading turns at the walking rate and the actor walks along it
                     // (an arc round a corner), slowing while it is off the way to go
                     // (fnv_nav::follow::arc_step).
                     walker.heading = turn_towards(walker.heading, heading_of(h), walker.turn_rate * dt);
+                    // Round a leaf it keeps to its way: an arc would cut its corners.
                     let (along, slow) = arc_step(walker.heading, h);
+                    let along = if round.is_some() { h } else { along };
                     let speed = walker.moving_speed().min(remaining / dt.max(1e-3)) * slow;
                     let want = [along[0] * speed, along[1] * speed];
                     // Over a ledge link, or jumping what it walks into.
@@ -1611,6 +1622,8 @@ struct Core {
     barred: HashMap<u32, u32>,
     coasting: HashMap<u32, Coasting>,
     skip_refusals: SkipRefusals,
+    /// Walks round the open leaves of doors (`leaf_round`).
+    leaf_rounds: leaf_round::LeafRounds,
     /// Followers brought along through a door, to be given room for their bodies.
     brought: BroughtAlong,
     /// Updates in which an actor was moved by physics; times physics gave up; the most
@@ -2224,6 +2237,7 @@ impl Residents {
             barred: HashMap::new(),
             coasting: HashMap::new(),
             skip_refusals: SkipRefusals::default(),
+            leaf_rounds: Default::default(),
             brought: BroughtAlong::default(),
             physics: [0; 4],
             jumps: [0; 3],
@@ -4007,7 +4021,7 @@ impl Core {
         let mut moved = [0usize; 6];
         let searching: HashSet<u32> = self.ai.agents.iter().filter(|(_, a)| a.search.is_some()).map(|(f, _)| f.0).collect();
         let creatures_fighting: HashSet<u32> = self.list.iter().filter(|r| r.creature && game.awareness.get(r.actor).is_some_and(|x| x.state == fnv_game::awareness::State::Combat)).map(|r| r.actor.0).collect();
-        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting };
+        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, rounds: &mut self.leaf_rounds, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting };
         {
             // Every high-process actor's update and the low-process ones due (package,
             // goal and walk; path searches are `nav::find_path` inside).

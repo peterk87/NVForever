@@ -2765,6 +2765,16 @@ impl PhysState {
         })
     }
 
+    /// [`PhysWorld::character_way`] for actor `id`'s character; `Err` with nothing in the way
+    /// where the collision is not loaded or it has no character.
+    pub fn npc_way(&mut self, id: u32, from: [f32; 3], to: [f32; 3]) -> Result<[f32; 3], Vec<fnv_phys::world::Owner>> {
+        if !self.ready_near(from, NPC_SPOT_MARGIN) || !self.ready_near(to, NPC_SPOT_MARGIN) {
+            return Err(Vec::new());
+        }
+        let Some(b) = self.npcs.get(&id) else { return Err(Vec::new()) };
+        self.world.character_way(&b.ch, from, to)
+    }
+
     /// `ask` the world about actor `id`'s character, or about one made at `feet` for the
     /// question alone.
     fn with_npc_character<T>(&mut self, id: u32, feet: [f32; 3], ask: impl FnOnce(&mut PhysWorld, &Character) -> T) -> T {
