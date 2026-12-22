@@ -1152,14 +1152,19 @@ flag!(set_unconscious_flag, get_unconscious, unconscious);
 /// animation [documented: GECK wiki SetUnconscious notes, "Using this on dead actors will
 /// cause them to be resurrected, but will not cause them to play a "get up" animation"];
 /// that it then lies unconscious under a flag of 1 is [hypothesis]. Unconscious, it
-/// detects no one from this call on (`Game::forget_detected_by`).
+/// detects no one from this call on (`Game::forget_detected_by`). Set by the actor's own
+/// OnLoad block it is noted as such (`RefExtra::unconscious_on_load`, #9541); a later 1
+/// from elsewhere keeps the note, a 0 from anywhere ends it.
 pub fn set_unconscious(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     if g.is_dead(r) {
         g.resurrect(r, false);
     }
     let done = set_unconscious_flag(g, ctx, a)?;
-    if g.extra.get(&r).is_some_and(|e| e.unconscious) {
+    let own_onload = g.onload_of == Some(r);
+    let e = g.extra.entry(r).or_default();
+    e.unconscious_on_load = e.unconscious && (e.unconscious_on_load || own_onload);
+    if e.unconscious {
         g.forget_detected_by(r);
     }
     Ok(done)

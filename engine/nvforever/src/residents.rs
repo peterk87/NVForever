@@ -1337,6 +1337,17 @@ fn next_seat(seat: Seat, drawn: bool, on: bool, frame: &retry::Now, restart: boo
     }
 }
 
+/// The seat of a resident its AI has on furniture (`wants`) while SetUnconscious holds it
+/// (`unconscious`) and it is not on it yet: put on at once, since an unconscious actor does
+/// not walk up and lie down (Sarah Lyons, #9541: `fnv_ai::Ai`'s `lay_unconscious`).
+fn seat_out_cold(seat: Seat, wants: Option<u32>, unconscious: bool) -> Seat {
+    match (seat, wants) {
+        (Seat::None, Some(f)) if unconscious => Seat::Wanted(f, true),
+        (Seat::Wanted(s, false), Some(f)) if unconscious && s == f => Seat::Wanted(f, true),
+        _ => seat,
+    }
+}
+
 /// The seat of a resident put at its package's place after a script moved the clock
 /// ([`Core::after_hour_jump`]): the furniture it is to use now (`None` at a standing
 /// place) and its seat. On new furniture it is sat on at once (no walk up, no sitting-down
@@ -4566,6 +4577,7 @@ impl Core {
             // sleeper in bed, `RefExtra::fallen`).
             let extra = std::cell::LazyCell::new(|| game.extra.get(&r.actor));
             r.wants = agent.using.filter(|_| agent.activity == Activity::There && !self.scripted.contains_key(&r.actor.0) && !extra.is_some_and(|e| e.fallen())).map(|f| f.0);
+            r.seat = seat_out_cold(r.seat, r.wants, extra.is_some_and(|e| e.unconscious));
             if agent.restarts != r.restarts {
                 r.restarts = agent.restarts;
                 r.restart = true;
@@ -6121,6 +6133,22 @@ pub(crate) mod tests {
         let (seat, order) = next_seat(seat, true, false, &now, false);
         assert_eq!((seat, order), (Seat::Wanted(7, false), None));
         assert_eq!(next_seat(seat, true, false, &now, false), (Seat::Ordered(7, false), Some(SeatOrder::Sit(7, false))));
+    }
+
+    /// An unconscious actor its AI has on a bed is put on it at once, neither walking up
+    /// nor lying down (#9541); a conscious one gets on as usual, and what is already under
+    /// way or refused is left alone.
+    #[test]
+    fn an_unconscious_resident_is_put_on_its_bed_at_once() {
+        use super::{seat_out_cold, Seat};
+        assert_eq!(seat_out_cold(Seat::None, Some(7), true), Seat::Wanted(7, true));
+        assert_eq!(seat_out_cold(Seat::Wanted(7, false), Some(7), true), Seat::Wanted(7, true));
+        assert_eq!(seat_out_cold(Seat::None, Some(7), false), Seat::None);
+        assert_eq!(seat_out_cold(Seat::Wanted(7, false), Some(7), false), Seat::Wanted(7, false));
+        assert_eq!(seat_out_cold(Seat::None, None, true), Seat::None);
+        for seat in [Seat::Ordered(7, true), Seat::GettingUp(7), Seat::Waiting(7, 1.0), Seat::Unavailable(7), Seat::Wanted(8, false)] {
+            assert_eq!(seat_out_cold(seat, Some(7), true), seat);
+        }
     }
 
     /// A reset of an actor not yet on its chair takes the order back (it is given again

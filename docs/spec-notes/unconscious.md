@@ -366,6 +366,26 @@ Code: `crates/fnv-game/src/unconscious.rs` (`Game::push_actor_away`, `Game::knoc
    knockdown gets up, whatever its time; once cleared, it gets up at its next frame if its
    time is past [hypothesis: the fake-death thugs, §5.1]. SetUnconscious alone lays nobody
    down (pods, sleepers) [hypothesis, same scripts].
+6a. **Unconscious on load, beside its bed** (#9541). DLC03's Sarah Lyons (`DLC03SarahREF`)
+   is placed about 45 units from a bed marker (FURN `FloorSleepL`, placed as
+   `DLC03SarahComaMarker`), 60 units below it; her package `DLC03SarahComa` is a Sleep near
+   that marker, radius 0; and her script's OnLoad block makes her unconscious [observed:
+   TTW `BrokenSteel.esm` and FalloutNV.esm records, issue #9541]. An unconscious actor runs
+   no package, so she stood beside the bed. Now an actor that its **own OnLoad block** made
+   unconscious (`RefExtra::unconscious_on_load`, saved; `Game::onload_of` while the block
+   runs), whose current package is a Sleep, and which has both the package's place and the
+   furniture the package gives it within 256 units (`RESTRAINED_REACH`, a restrained
+   actor's reach) [design], is on that furniture without a walk or a getting-on clip
+   (`Ai::lay_unconscious`), when the AI first finds it so, behind a loading screen too, and
+   again after a load [hypothesis: the data means her to lie there; whether the original
+   takes up the package's furniture before OnLoad or in spite of it is not known, observer
+   check 9541-unconscious-sleeper-on-load]. The AI looks once, not again when the package
+   changes while the actor is unconscious; a script's MoveTo has it look once more
+   [design]. Conscious again it sleeps on until its package changes. An actor made
+   unconscious in any other way (another block, another reference's script, a result
+   script) stays where it is, as before, and so do the robots in their pods, whose
+   packages are no Sleep (§5.1). A save made before this rule has no such note: the actor
+   lies down once its OnLoad block runs again.
 7. **Searching**: activating an actor that lies pushed down opens its inventory, as a
    corpse's does, until it begins to get up [documented: §5.1].
 

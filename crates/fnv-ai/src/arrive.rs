@@ -39,7 +39,9 @@
 //! somewhere by a script (MoveTo, [`SCRIPT_MOVE_HOLD`]); one whose
 //! package's place is the player or another actor (a hunter sent after the player would
 //! land beside them); one following, escorting, searching, fleeing or in a
-//! conversation (those walks depend on someone else, and go on as they do now).
+//! conversation (those walks depend on someone else, and go on as they do now). An actor
+//! its own OnLoad block made unconscious beside the bed its Sleep package gives it does not
+//! walk, but it is on that bed, here as in any update ([`Ai::lay_unconscious`], #9541).
 
 use crate::carry::{Activity, Ai, Passed, StepMode, Talking};
 use crate::goal::{self, Goal};
@@ -101,7 +103,10 @@ impl Ai {
     /// [`Ai::arrive`]'s work: walks that start where `near` holds and end where `lands`
     /// does are skipped.
     fn arrive_where(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, near: &dyn Fn(Place) -> bool, lands: &dyn Fn(Place) -> bool) -> Option<Arrival> {
-        let a = self.agents.get(&actor)?;
+        self.agents.get(&actor)?;
+        // One its OnLoad made unconscious beside its bed is on it already (#9541).
+        self.lay_unconscious(game, nav, actor);
+        let a = &self.agents[&actor];
         let held = game.extra.get(&actor).is_some_and(|e| e.dead || e.out_cold() || e.restrained);
         let put = self.script_moved.get(&actor).is_some_and(|t| game.time - t < SCRIPT_MOVE_HOLD);
         if a.rooted || held || put || !game.present(actor) || game.ai_off(actor) || game.awareness.state(actor).in_combat() {

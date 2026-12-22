@@ -333,6 +333,11 @@ pub struct RefExtra {
     pub woken_until: Option<f64>,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub unconscious: bool,
+    /// Its own OnLoad block set `unconscious` (SetUnconscious 1), until it is cleared: an
+    /// actor whose package is a Sleep on furniture beside it then lies on that furniture
+    /// (`fnv_ai`, docs/spec-notes/unconscious.md §5.2 rule 6a, #9541).
+    #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+    pub unconscious_on_load: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub marked_for_delete: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
@@ -3603,6 +3608,9 @@ pub struct Game<'a> {
     /// script runs it); not saved. A count for the engine's game digest test aid
     /// (nvforever game_digest.rs).
     pub onload_runs: u64,
+    /// The reference whose own OnLoad block is running now, if any (the innermost);
+    /// not saved. SetUnconscious reads it (`RefExtra::unconscious_on_load`).
+    pub onload_of: Option<FormId>,
     /// Encounter zones given their level so far (`crate::zones`, when a cell loads: the
     /// zone's first entry); not saved. For the game digest test aid.
     pub zone_levels_set: u64,
@@ -5104,6 +5112,7 @@ impl<'a> Game<'a> {
             pending_onload: Vec::new(),
             restored_onload: Vec::new(),
             onload_runs: 0,
+            onload_of: None,
             zone_levels_set: 0,
             scripts_held: BTreeSet::new(),
             door_gates: Default::default(),
@@ -7646,13 +7655,16 @@ impl<'a> Game<'a> {
             self.instance(key, Some(script));
             self.cover_block(|| unit.key(), i);
             ran = true;
-            if event == event::ON_LOAD && matches!(key, InstKey::Ref { .. }) {
+            let outer_onload = self.onload_of;
+            if let (event::ON_LOAD, InstKey::Ref { reference }) = (event, key) {
                 self.onload_runs += 1;
+                self.onload_of = Some(reference);
             }
             let outer = self.jip.wait_depth.replace(self.depth + 1);
             let cast_block = defer_self_cast.then_some((self.depth + 1, event));
             let outer_cast_block = std::mem::replace(&mut self.quest_self_cast_block, cast_block);
             let (returned, wait) = self.exec_at(unit, &b.body, Locals::Instance(key), ctx, resume.as_deref());
+            self.onload_of = outer_onload;
             self.jip.wait_depth = outer;
             self.quest_self_cast_block = outer_cast_block;
             // One waiting block per script: a new wait ends the old one [documented].

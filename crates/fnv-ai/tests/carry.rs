@@ -28,6 +28,9 @@ mod wait_sandbox;
 #[path = "carry/use_weapon_heading.rs"]
 mod use_weapon_heading;
 
+#[path = "carry/unconscious_sleep.rs"]
+mod unconscious_sleep;
+
 #[path = "carry/door_swing_goal.rs"]
 mod door_swing_goal;
 

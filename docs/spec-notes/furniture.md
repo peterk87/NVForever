@@ -353,7 +353,9 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   package's progress across a knockout is not observed, hypothesis]. A Use Weapon
   package whose place is furniture would start its weapon use afresh; no such package
   is known [hypothesis]. SetUnconscious alone does none of this: the scheduled sleepers set it while
-  lying in bed (unconscious.md §5.1) [hypothesis].
+  lying in bed (unconscious.md §5.1) [hypothesis]. One its own OnLoad block made unconscious
+  beside the bed its Sleep package gives it is put on that bed at once (unconscious.md §5.2
+  rule 6a, #9541) [hypothesis].
 - **A refused resident** [design, #1506; an NVForever choice, not checked against the
   original game]. `Furnishings::plan` says why it refuses (`furniture_retry::Refusal`);
   the words stay those of the log and the player's message. `drive_actors` takes the

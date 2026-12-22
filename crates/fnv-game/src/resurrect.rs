@@ -161,7 +161,7 @@ impl Game<'_> {
         self.dying.retain(|d| d.0 != r);
         let e = self.extra.entry(r).or_default();
         e.dead = false;
-        e.unconscious = false;
+        (e.unconscious, e.unconscious_on_load) = (false, false);
         e.knocked_out = None;
         e.killer = None;
         e.death_cause = None;
