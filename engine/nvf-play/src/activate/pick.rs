@@ -139,6 +139,12 @@ pub fn choose(
 /// clothes) stay easy to aim at].
 pub const BODY_MARGIN: f32 = 12.0;
 
+/// How far the crosshair ray is followed to see whether it passes a posed body, game units
+/// [design, #9604]: past [`REACH`], since a body whose box starts within reach may itself
+/// lie a little beyond it, and stopping at the reach would count a ray aimed straight at it
+/// as a miss.
+pub const BODY_RAY: f32 = 2.0 * REACH;
+
 /// [`choose`] for the crosshair, with some boxes only rough (`rough`: an actor's render
 /// box, its skinned mesh's bind-pose bounds, which do not follow a body lying on the
 /// floor [hypothesis]). Any precise candidate — a precise box entered before the
@@ -1007,8 +1013,8 @@ mod tests {
 
         let body_miss = |dir: Vec3| {
             move |id: u32| match id {
-                FRED => Some(ray_segment_distance(eye, dir, REACH, fred_hip.0, fred_hip.1)),
-                ANT => Some(ray_segment_distance(eye, dir, REACH, ant_torso.0, ant_torso.1)),
+                FRED => Some(ray_segment_distance(eye, dir, BODY_RAY, fred_hip.0, fred_hip.1)),
+                ANT => Some(ray_segment_distance(eye, dir, BODY_RAY, ant_torso.0, ant_torso.1)),
                 _ => None,
             }
         };

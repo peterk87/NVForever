@@ -751,11 +751,12 @@ impl TargetPicker<'_,'_,'_>{
     // rough actor boxes remain, prefer the actor whose posed body segments are nearest the
     // crosshair ray (#3664).
     let kept: Vec<pick::BoxSpan> = bounds.iter().filter(|b| kept.iter().any(|k| k.0 == b.0)).copied().collect();
-    let rough_limit = hit.map_or(REACH, |h| (h.distance + pick::SURFACE_SLACK).min(REACH));
+    // As far as what the ray hits, and past the reach (`pick::BODY_RAY`).
+    let body_ray = hit.map_or(pick::BODY_RAY, |h| h.distance + pick::SURFACE_SLACK);
     let ray_origin = Vec3::from_array(eye);
     let ray_dir = Vec3::from_array(dir);
     let body_ray_distance = |actor: u32| {
-        crate::hitvol::ray_miss(&parts?.by_ref.get(&actor)?.segments, ray_origin, ray_dir, rough_limit)
+        crate::hitvol::ray_miss(&parts?.by_ref.get(&actor)?.segments, ray_origin, ray_dir, body_ray)
     };
     let picked = pick::choose_inside_with_body(hit, raw_hit, kept, REACH, yields, body_ray_distance, |id| describe_once(id).is_some());
     // How far the sleeper's body is from the eye: its posed bones (`crate::hitvol::ActorParts`,
