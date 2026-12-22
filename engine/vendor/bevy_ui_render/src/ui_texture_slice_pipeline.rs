@@ -101,6 +101,8 @@ impl Default for UiTextureSliceMeta {
 #[derive(Resource, Default)]
 pub struct UiTextureSliceImageBindGroups {
     pub values: HashMap<AssetId<Image>, BindGroup>,
+    /// NVForever: the texture view each of `values` was made with.
+    pub nvf_views: HashMap<AssetId<Image>, TextureViewId>,
 }
 
 #[derive(Resource)]
@@ -499,6 +501,20 @@ pub fn prepare_ui_slices(
             }
         };
     }
+    // NVForever: an image changed in place can wait frames for its upload while its previous
+    // texture stays in `gpu_images`. The bind group remade on the event is then made with that
+    // previous texture, and no event tells when the new one arrives: the node kept drawing the
+    // old texture until the image changed again. So a bind group goes when its view is not the
+    // image's any more.
+    let image_bind_groups = &mut *image_bind_groups;
+    image_bind_groups.values.retain(|id, _| {
+        gpu_images
+            .get(*id)
+            .is_some_and(|i| image_bind_groups.nvf_views.get(id) == Some(&i.texture_view.id()))
+    });
+    image_bind_groups
+        .nvf_views
+        .retain(|id, _| image_bind_groups.values.contains_key(id));
 
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
         let mut batches: Vec<(Entity, UiTextureSlicerBatch)> = Vec::with_capacity(*previous_len);
@@ -555,6 +571,9 @@ pub fn prepare_ui_slices(
                                 .values
                                 .entry(texture_slices.image)
                                 .or_insert_with(|| {
+                                    image_bind_groups
+                                        .nvf_views
+                                        .insert(texture_slices.image, gpu_image.texture_view.id());
                                     render_device.create_bind_group(
                                         "ui_texture_slice_image_layout",
                                         &pipeline_cache.get_bind_group_layout(
@@ -584,6 +603,9 @@ pub fn prepare_ui_slices(
                                 .values
                                 .entry(texture_slices.image)
                                 .or_insert_with(|| {
+                                    image_bind_groups
+                                        .nvf_views
+                                        .insert(texture_slices.image, gpu_image.texture_view.id());
                                     render_device.create_bind_group(
                                         "ui_texture_slice_image_layout",
                                         &pipeline_cache.get_bind_group_layout(

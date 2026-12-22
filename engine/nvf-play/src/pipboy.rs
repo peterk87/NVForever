@@ -982,12 +982,11 @@ mod reset_tests {
 fn setup_screen(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     let size = Extent3d { width: TARGET.x, height: TARGET.y, ..default() };
     // No pixels kept on the CPU: the camera clears and draws the whole image, so it is a
-    // render target only. With pixels, every `image_scale` resize (1280x960 to 2240x1680
-    // at 1.75, 15 MB) was an upload in the per-frame texture budget, queued behind the
-    // world's streaming backlog (seconds after a worldspace change, e.g. into Big MT):
-    // the old, smaller texture stayed meanwhile, and the Pip-Boy froze or showed a 2x2
-    // grid until it was closed and opened again [observed: in play, 2026-12-21].
-    // Without pixels the resize has no bytes to send and is prepared the frame it is made.
+    // render target only. With pixels, each `image_scale` resize (1280x960 to 2240x1680
+    // at 1.75, 15 MB) was an upload that could wait in the per-frame texture budget behind
+    // the world's streaming. Meanwhile the crop for the new size was laid over the old,
+    // smaller texture, which repeats (a grid of small copies). Without pixels the resize
+    // is prepared the frame it is made.
     let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = images.add(image);

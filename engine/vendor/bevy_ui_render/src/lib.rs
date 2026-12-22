@@ -2265,6 +2265,8 @@ pub fn queue_uinodes(
 #[derive(Resource, Default)]
 pub struct ImageNodeBindGroups {
     pub values: HashMap<AssetId<Image>, BindGroup>,
+    /// NVForever: the texture view each of `values` was made with.
+    pub nvf_views: HashMap<AssetId<Image>, TextureViewId>,
 }
 
 pub fn prepare_uinodes(
@@ -2294,6 +2296,20 @@ pub fn prepare_uinodes(
             }
         };
     }
+    // NVForever: an image changed in place can wait frames for its upload while its previous
+    // texture stays in `gpu_images`. The bind group remade on the event is then made with that
+    // previous texture, and no event tells when the new one arrives: the node kept drawing the
+    // old texture until the image changed again. So a bind group goes when its view is not the
+    // image's any more.
+    let image_bind_groups = &mut *image_bind_groups;
+    image_bind_groups.values.retain(|id, _| {
+        gpu_images
+            .get(*id)
+            .is_some_and(|i| image_bind_groups.nvf_views.get(id) == Some(&i.texture_view.id()))
+    });
+    image_bind_groups
+        .nvf_views
+        .retain(|id, _| image_bind_groups.values.contains_key(id));
 
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
         let mut batches: Vec<(Entity, UiBatch)> = Vec::with_capacity(*previous_len);
@@ -2355,6 +2371,9 @@ pub fn prepare_uinodes(
                             .values
                             .entry(extracted_uinode.image)
                             .or_insert_with(|| {
+                                image_bind_groups
+                                    .nvf_views
+                                    .insert(extracted_uinode.image, gpu_image.texture_view.id());
                                 render_device.create_bind_group(
                                     "ui_material_bind_group",
                                     &pipeline_cache
@@ -2383,6 +2402,9 @@ pub fn prepare_uinodes(
                             .values
                             .entry(extracted_uinode.image)
                             .or_insert_with(|| {
+                                image_bind_groups
+                                    .nvf_views
+                                    .insert(extracted_uinode.image, gpu_image.texture_view.id());
                                 render_device.create_bind_group(
                                     "ui_material_bind_group",
                                     &pipeline_cache
