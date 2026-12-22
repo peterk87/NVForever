@@ -798,10 +798,22 @@ pub const FOREIGN_THREAD: &str = "native crash on a thread that ran no NVForever
 /// Modules named in that line at most [design].
 const THREAD_MODULES_AT_MOST: usize = 8;
 
+/// The graphics drivers' user-mode modules, lower case: a driver's worker thread runs no
+/// NVForever code by design (#9503) [documented: `nvoglv64.dll` is NVIDIA's Vulkan driver
+/// (#5441, #5855); hypothesis: `nvgpucomp64.dll` NVIDIA's shader compiler, `amdvlk64.dll`
+/// AMD's and `igvk64.dll` Intel's Vulkan drivers].
+const GPU_DRIVER_MODULES: &[&str] = &["nvoglv64.dll", "nvgpucomp64.dll", "amdvlk64.dll", "igvk64.dll"];
+
+/// Windows' own modules that every thread's stack ends in, lower case [design].
+const WINDOWS_MODULES: &[&str] = &["kernel32.dll", "kernelbase.dll", "ntdll.dll", "ucrtbase.dll"];
+
+/// The end of the line for a crash on the graphics driver's own thread (#9503).
+const DRIVER_THREAD: &str = "It crashed in the graphics driver: update the graphics driver; if it happens again, lower the graphics settings (resolution, shadows, draw distances)";
+
 /// The run log's lines for a native crash: the exception, the dump and where the code was;
 /// then, when that was in a known overlay, which and what the player can do; then, when
 /// none of the crashing thread's frames were NVForever's, the modules they were in.
-fn native_lines(code: u32, dump: Option<&str>, at: Option<&FaultAt<'_>>, thread: Option<&ThreadFrames<'_>>) -> Vec<String> {
+fn native_lines(code: u32, dump: Option<&str>, at: Option<&FaultAt<'_>>, thread: Option<&ThreadFrames<'_>>, foreign_said: bool) -> Vec<String> {
     let dump = dump.map_or_else(|| "no dump written".to_string(), |p| format!("dump written to {p}"));
     let mut line = format!("native crash, exception 0x{code:08X}; {dump}");
     if let Some(at) = at {
@@ -815,9 +827,16 @@ fn native_lines(code: u32, dump: Option<&str>, at: Option<&FaultAt<'_>>, thread:
         let shown = t.modules.iter().take(THREAD_MODULES_AT_MOST).cloned().collect::<Vec<_>>().join(", ");
         let more = t.modules.len().saturating_sub(THREAD_MODULES_AT_MOST);
         let more = if more > 0 { format!(" and {more} more") } else { String::new() };
-        lines.push(format!(
-            "{FOREIGN_THREAD}its frames were in {shown}{more}. Code another program put into the game (see the \"foreign modules\" line) is the likely cause: test without it"
-        ));
+        let is = |list: &[&str], m: &String| list.iter().any(|l| m.eq_ignore_ascii_case(l));
+        let driver = t.modules.iter().any(|m| is(GPU_DRIVER_MODULES, m)) && t.modules.iter().all(|m| is(GPU_DRIVER_MODULES, m) || is(WINDOWS_MODULES, m));
+        let advice = if driver {
+            DRIVER_THREAD.to_string()
+        } else if foreign_said {
+            "Code another program put into the game (see the \"foreign modules\" line) is the likely cause: test without it".to_string()
+        } else {
+            "Code another program put into the game is the likely cause: test without it".to_string()
+        };
+        lines.push(format!("{FOREIGN_THREAD}its frames were in {shown}{more}. {advice}"));
     }
     lines
 }
@@ -830,7 +849,7 @@ fn native_lines(code: u32, dump: Option<&str>, at: Option<&FaultAt<'_>>, thread:
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn native_crash_line(code: u32, dump: Option<&Path>, at: Option<&FaultAt<'_>>, thread: Option<&ThreadFrames<'_>>) {
     let dump = dump.map(|p| redact(&p.display().to_string()).into_owned());
-    let lines = native_lines(code, dump.as_deref(), at, thread);
+    let lines = native_lines(code, dump.as_deref(), at, thread, crate::foreign_modules::line_written());
     // The console too, after its queued lines when they can be had at once: the smoke runner
     // reads it.
     let to_console = |e: &mut dyn Write| {
@@ -1273,15 +1292,15 @@ mod tests {
     #[test]
     fn a_native_crash_names_its_module_and_a_known_overlay() {
         let at = FaultAt { address: 0x7FFA_1234_271E, module: "RTSSHooks64.dll", offset: 0x7271E };
-        let lines = native_lines(0xC000_0005, Some("<home>\\logs\\crash-1.dmp"), Some(&at), None);
+        let lines = native_lines(0xC000_0005, Some("<home>\\logs\\crash-1.dmp"), Some(&at), None, true);
         assert_eq!(lines[0], "native crash, exception 0xC0000005; dump written to <home>\\logs\\crash-1.dmp; at 0x7FFA1234271E RTSSHooks64.dll+0x7271E");
         assert!(lines[1].starts_with(OVERLAY_CRASH) && lines[1].contains("RivaTuner Statistics Server") && lines[1].contains("exclude nvforever.exe"), "{lines:?}");
         let log = format!("20261128-213823 ERROR nvforever::crash: {}\n", lines.join("\n20261128-213823 ERROR nvforever::crash: "));
         assert!(overlay_said(&log).is_some_and(|s| s.starts_with("RivaTuner Statistics Server")), "{log}");
         // Our own code, or no module found: no overlay line.
         let ours = FaultAt { address: 0x10, module: "nvforever.exe", offset: 0x10 };
-        assert_eq!(native_lines(0xC000_0005, None, Some(&ours), None).len(), 1);
-        assert_eq!(native_lines(0xC000_0005, None, None, None), ["native crash, exception 0xC0000005; no dump written"]);
+        assert_eq!(native_lines(0xC000_0005, None, Some(&ours), None, true).len(), 1);
+        assert_eq!(native_lines(0xC000_0005, None, None, None, true), ["native crash, exception 0xC0000005; no dump written"]);
         assert_eq!(overlay_of("C:\\Program Files (x86)\\RivaTuner Statistics Server\\RTSSHooks64.dll"), overlay_of("rtsshooks64.dll"));
         assert!(overlay_said("no such line\n").is_none());
     }
@@ -1291,16 +1310,34 @@ mod tests {
         // #6058: an access violation in bcrypt.dll called from OptiScaler's runtime.
         let at = FaultAt { address: 0x7FFA_0000_6A5B, module: "bcrypt.dll", offset: 0x6A5B };
         let modules: Vec<String> = ["bcrypt.dll", "MochizukiNrRuntime.dll", "D3D12Core.dll", "D3D12.dll", "KERNEL32.DLL", "ntdll.dll"].map(String::from).to_vec();
-        let lines = native_lines(0xC000_0005, None, Some(&at), Some(&ThreadFrames { ours: false, modules: &modules }));
+        let lines = native_lines(0xC000_0005, None, Some(&at), Some(&ThreadFrames { ours: false, modules: &modules }), true);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[1].starts_with(FOREIGN_THREAD) && lines[1].contains("its frames were in bcrypt.dll, MochizukiNrRuntime.dll, D3D12Core.dll, D3D12.dll, KERNEL32.DLL, ntdll.dll."), "{lines:?}");
         // A frame of our own: nothing more said; nor with no frames found.
-        assert_eq!(native_lines(0xC000_0005, None, Some(&at), Some(&ThreadFrames { ours: true, modules: &modules })).len(), 1);
-        assert_eq!(native_lines(0xC000_0005, None, Some(&at), Some(&ThreadFrames { ours: false, modules: &[] })).len(), 1);
+        assert_eq!(native_lines(0xC000_0005, None, Some(&at), Some(&ThreadFrames { ours: true, modules: &modules }), true).len(), 1);
+        assert_eq!(native_lines(0xC000_0005, None, Some(&at), Some(&ThreadFrames { ours: false, modules: &[] }), true).len(), 1);
         // A long stack is cut and counted.
         let many: Vec<String> = (0..11).map(|i| format!("m{i}.dll")).collect();
-        let lines = native_lines(0xC000_0005, None, None, Some(&ThreadFrames { ours: false, modules: &many }));
+        let lines = native_lines(0xC000_0005, None, None, Some(&ThreadFrames { ours: false, modules: &many }), true);
         assert!(lines[1].contains("m7.dll and 3 more."), "{lines:?}");
+    }
+
+    #[test]
+    fn a_crash_on_the_graphics_drivers_thread_gives_driver_advice() {
+        // #9503: NVIDIA's Vulkan driver's own thread, with no foreign module in the run.
+        let at = FaultAt { address: 0x7FF9_0151_493C, module: "nvoglv64.dll", offset: 0x151_493C };
+        let modules: Vec<String> = ["nvoglv64.dll", "KERNEL32.DLL", "ntdll.dll"].map(String::from).to_vec();
+        let lines = native_lines(0xC000_0005, None, Some(&at), Some(&ThreadFrames { ours: false, modules: &modules }), false);
+        assert!(lines[1].starts_with(FOREIGN_THREAD) && lines[1].ends_with(DRIVER_THREAD), "{lines:?}");
+        assert!(!lines[1].contains("another program") && !lines[1].contains("foreign modules"), "{lines:?}");
+        // A driver frame beside foreign code is still the other program's.
+        let mixed: Vec<String> = ["nvoglv64.dll", "OptiScaler.dll", "ntdll.dll"].map(String::from).to_vec();
+        let lines = native_lines(0xC000_0005, None, None, Some(&ThreadFrames { ours: false, modules: &mixed }), false);
+        assert!(lines[1].contains("another program") && !lines[1].contains("foreign modules"), "{lines:?}");
+        // Windows' modules alone are no driver.
+        let windows: Vec<String> = ["KERNEL32.DLL", "ntdll.dll"].map(String::from).to_vec();
+        let lines = native_lines(0xC000_0005, None, None, Some(&ThreadFrames { ours: false, modules: &windows }), true);
+        assert!(lines[1].contains("see the \"foreign modules\" line"), "{lines:?}");
     }
 
     struct ReportDir(PathBuf);

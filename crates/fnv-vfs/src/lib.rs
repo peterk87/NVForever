@@ -354,6 +354,8 @@ pub struct Vfs {
     /// broken mod must not stop the game). Kept so a caller whose log is not up yet can
     /// report them later.
     skipped: Vec<(String, String)>,
+    /// What each of `skipped` was, in the same order ([`Vfs::skipped_lines`], #9486).
+    skipped_from: Vec<SkippedFrom>,
     /// Archives that cannot be opened or whose tables are damaged ([`fnv_bsa::check`]),
     /// with why. The game will not start with one (engine `main.rs`); tools go on with
     /// what reads.
@@ -534,15 +536,21 @@ impl Vfs {
             under_loose: HashMap::new(),
             by_hash: HashMap::new(),
             skipped: Vec::new(),
+            skipped_from: Vec::new(),
             broken: Vec::new(),
         };
         for (name, file) in archives {
+            // An empty name is no archive: it is never tried (#9486).
+            if name.trim().is_empty() {
+                continue;
+            }
             // A bad or wrong-version archive is skipped; the others still load.
             let mut a = match Archive::open(file) {
                 Ok(a) => a,
                 Err(e) => {
                     tracing::warn!(archive = %name, path = %file.display(), error = %e, "archive skipped: cannot be read");
                     vfs.skipped.push((name.clone(), e.to_string()));
+                    vfs.skipped_from.push(SkippedFrom::Archive(file.display().to_string()));
                     vfs.broken.push((name.clone(), e.to_string()));
                     continue;
                 }
@@ -625,7 +633,10 @@ impl Vfs {
     /// first. What could not be read is reported (log line and [`Vfs::skipped`]) here too,
     /// in the order the one-at-a-time walk reported it.
     fn index_loose_layers(&mut self, layers: &[(&Path, &[String])]) {
-        let walked = walk_layers(layers);
+        // An empty root is no folder: it is never walked, so it is neither a layer nor a
+        // skipped entry without a name (#9486; `read_dir("")` fails on Windows).
+        let layers: Vec<(&Path, &[String])> = layers.iter().copied().filter(|(root, _)| !root.as_os_str().is_empty()).collect();
+        let walked = walk_layers(&layers);
         for (&(root, _), walked) in layers.iter().zip(walked) {
             if !self.loose_roots.iter().any(|r| r == root) {
                 self.loose_roots.push(root.to_path_buf());
@@ -633,6 +644,7 @@ impl Vfs {
             for (path, why) in walked.skipped {
                 tracing::warn!(path = %path, error = %why, "loose files skipped: cannot be read");
                 self.skipped.push((path, why));
+                self.skipped_from.push(SkippedFrom::Loose(root.display().to_string()));
             }
             for (key, file) in walked.files {
                 // Plugins and archives at the top level are not part of the asset namespace.
@@ -852,6 +864,19 @@ impl Vfs {
     /// Archives and loose folders skipped because they could not be read: (name, why).
     pub fn skipped(&self) -> &[(String, String)] {
         &self.skipped
+    }
+
+    /// [`Vfs::skipped`] as lines a log can show: what each was (an archive, with its file,
+    /// or a folder of loose files, with the layer it is in) and why (#9486).
+    pub fn skipped_lines(&self) -> Vec<String> {
+        self.skipped
+            .iter()
+            .zip(&self.skipped_from)
+            .map(|((name, why), from)| match from {
+                SkippedFrom::Archive(file) => format!("archive {name} ({file}) skipped: cannot be read: {why}"),
+                SkippedFrom::Loose(root) => format!("loose files at {name} (in the folder {root}) skipped: cannot be read: {why}"),
+            })
+            .collect()
     }
 
     /// Archives that cannot be opened or whose header or tables are damaged: (name, why).
@@ -1231,6 +1256,15 @@ fn top_archives(dir: &Path) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Where a skipped entry came from ([`Vfs::skipped_lines`]).
+#[derive(Debug, Clone)]
+enum SkippedFrom {
+    /// An archive in the load's list, with the file tried.
+    Archive(String),
+    /// A folder or file under this loose layer's root.
+    Loose(String),
 }
 
 /// What a walk of loose folders found, in the order it met them.
@@ -1721,6 +1755,25 @@ mod tests {
         let broken: Vec<&str> = vfs.broken_archives().iter().map(|(n, _)| n.as_str()).collect();
         assert_eq!(broken, ["Broken.bsa", "Missing.bsa"]);
         assert!(vfs.broken_archives()[0].1.contains("0 bytes"), "{:?}", vfs.broken_archives());
+        assert!(vfs.exists("meshes/a.nif"));
+        // Each line says what was skipped and its file (#9486).
+        let lines = vfs.skipped_lines();
+        assert!(lines[0].starts_with("archive Broken.bsa (") && lines[0].contains("Broken.bsa) skipped: cannot be read: "), "{lines:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #9486: an empty archive name or an empty loose root is never tried, so no skipped
+    /// entry without a name; a real unreadable folder is named with its layer.
+    #[test]
+    fn an_empty_archive_name_or_loose_root_is_not_tried() {
+        let dir = std::env::temp_dir().join(format!("nvf-vfs-empty-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("Meshes")).unwrap();
+        std::fs::write(dir.join("Meshes/A.nif"), b"loose").unwrap();
+        let vfs = Vfs::open(&dir, &[String::new(), " ".to_string()]).unwrap();
+        assert!(vfs.skipped().is_empty(), "{:?}", vfs.skipped());
+        let vfs = Vfs::open_launcher_mods(&dir, Path::new(""), &[PathBuf::new()], &[] as &[&str]).unwrap();
+        assert!(vfs.skipped().is_empty(), "{:?}", vfs.skipped());
+        assert!(!vfs.loose_roots().iter().any(|r| r.as_os_str().is_empty()));
         assert!(vfs.exists("meshes/a.nif"));
         std::fs::remove_dir_all(&dir).unwrap();
     }

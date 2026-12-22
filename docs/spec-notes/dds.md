@@ -59,6 +59,12 @@ A FourCC file may also set `DDPF_ALPHAPIXELS` (flags 0x5): it reads as the 0x4 r
 its FourCC, the bit adds nothing [observed: Honest Hearts' tree textures, e.g.
 `textures\nvdlc02\landscape\trees\nvdlc02treebark.dds`, `DXT5`/`DXT1` with flags 0x5,
 which the original draws textured; refused, they drew white (#4488)].
+The high bit `0x80000000`, which is no flag of the format [documented: MS
+"DDS_PIXELFORMAT"], is ignored beside a FourCC the same way: flags 0x80000004 read as the
+0x4 row [observed: texture packs' DXT5 normal maps such as
+`textures\clutter\signs\streetsignsurban_n.dds`, refused in 0.10.0 player logs (#9472);
+hypothesis: some writers set it to mark a normal map, and the original reads the FourCC].
+Beside RGB or alone it still names no row.
 
 ## 3. Sizes [observed: exact for all 26,907 files]
 

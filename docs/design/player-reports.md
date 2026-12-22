@@ -204,6 +204,12 @@ collection is still attempted when writing the text fails.
   `engine/nvforever/src/foreign_modules.rs`). A report from a game with an upscaler or
   overlay mod in its folder is told apart at once.
 
+  When those frames are only a graphics driver's and Windows' own modules (NVIDIA's
+  `nvoglv64.dll`, `KERNEL32.DLL`, `ntdll.dll`), the line says it crashed in the graphics
+  driver and gives the driver advice instead, as a driver's worker thread runs no NVForever
+  code by design; it points at the `foreign modules` line only when that line was written
+  in the run (#9503, `crash.rs` `GPU_DRIVER_MODULES`).
+
   Linux [documented: `engine/nvforever/src/native_crash_unix.rs`, #2167]: there is no
   minidump; a `sigaction` handler for `SIGSEGV`, `SIGBUS`, `SIGABRT`, `SIGFPE` and
   `SIGILL`, on a `sigaltstack` of its own (so a stack overflow is covered too), writes the

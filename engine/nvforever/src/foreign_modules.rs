@@ -79,6 +79,15 @@ pub fn foreign(dir: &Path, paths: &[std::path::PathBuf]) -> Vec<String> {
         .collect()
 }
 
+/// Whether this run has written a `foreign modules` line (the native crash lines point at
+/// it only then, crash.rs, #9503).
+static WRITTEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a `foreign modules` line is in this run's log.
+pub fn line_written() -> bool {
+    WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The run log's line for newly seen foreign modules.
 pub fn line(names: &[String]) -> String {
     let shown = names.iter().take(LIST_AT_MOST).cloned().collect::<Vec<_>>().join(", ");
@@ -97,6 +106,7 @@ fn watch(time: Res<Time<Real>>, mut next: Local<f32>, mut seen: Local<HashSet<St
     let new: Vec<String> = foreign(&dir, &loaded()).into_iter().filter(|n| seen.insert(n.clone())).collect();
     if !new.is_empty() {
         warn!("{}", line(&new));
+        WRITTEN.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
