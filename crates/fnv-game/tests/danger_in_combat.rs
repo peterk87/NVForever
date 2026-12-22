@@ -7,7 +7,7 @@
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::awareness::{State, Target};
-use fnv_game::detection::{Band, Detection};
+use fnv_game::detection::{Band, Detection, SneakState};
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::GameData;
 use fnv_script::FunctionTable;
@@ -177,4 +177,40 @@ fn a_forced_target_decides_the_danger_as_the_snapshot_reads_it() {
     assert_eq!(g.fighting_target_of(OTHER), Some(FORCED));
     assert!(!g.fights_player(OTHER), "forced onto another actor: not the player's fight");
     assert_eq!(pc_detection_state(&mut g), 2.0, "GetPCDetectionState agrees: detected, no danger");
+}
+
+/// #9519: a neutral that half-hears the player (band Noticed) and searches for nobody is
+/// neither the sneak word's caution nor GetPCDetectionState's: both read hidden.
+#[test]
+fn a_neutral_that_only_notices_the_player_is_no_caution() {
+    let f = fixture();
+    let mut g = game(&f);
+    let t = g.time;
+    g.detection.record(OTHER, FormId::PLAYER_REF, Detection { value: -18.8, band: Band::Noticed, ..Detection::default() }, t);
+    assert_eq!(g.awareness.state(OTHER), State::Normal);
+    assert_eq!(g.player_sneak_state(), (SneakState::Hidden, None));
+    assert_eq!(pc_detection_state(&mut g), 0.0);
+}
+
+/// GetPCDetectionState reads the sneak word's state in each of the four, the worst first,
+/// and caution is a search, whatever the band now (observed in the original: it stays 1
+/// with the player hidden again until the Alert ends, npc-behaviour-compare.md §17.2).
+#[test]
+fn get_pc_detection_state_reads_the_sneak_words_state() {
+    let f = fixture();
+    let mut g = game(&f);
+    let both = |g: &mut Game, state: SneakState, who: Option<FormId>, code: f64| {
+        assert_eq!(g.player_sneak_state(), (state, who));
+        assert_eq!(pc_detection_state(g), code, "{state:?}");
+    };
+    both(&mut g, SneakState::Hidden, None, 0.0);
+    detects_player(&mut g, OTHER);
+    both(&mut g, SneakState::Detected, Some(OTHER), 2.0);
+    let t = g.time;
+    let a = g.awareness.actors.entry(FORCED).or_default();
+    a.state = State::Alert;
+    a.targets.insert(FormId::PLAYER_REF, Target { band: Band::Hidden, value: -100.0, at: [0.0; 3], detected: None, hidden_since: Some(t) });
+    both(&mut g, SneakState::Caution, Some(FORCED), 1.0);
+    fights(&mut g, OTHER, FormId::PLAYER_REF);
+    both(&mut g, SneakState::Danger, Some(OTHER), 3.0);
 }

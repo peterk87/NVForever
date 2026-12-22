@@ -488,7 +488,8 @@ not checked in the original, observer-checks.md P3 16]. An actor with the player
 is in Combat with the player still gives `[DANGER]` [design].
 Who counts for `[DANGER]` and `[CAUTION]` (`Game::fights_player`,
 `Game::searches_for_player`; the level-up gate, `fnv_game::experience::hunters`, by the
-same rule) [design, #3139]: only an actor alive, present (enabled, not deleted), with its
+same rule and one more: hostiles near in a companion's fight or called to the fight,
+`Game::in_players_fight`, #9444) [design, #3139]: only an actor alive, present (enabled, not deleted), with its
 AI running (not SetActorsAI 0, not `tai`: such an actor detects nothing and searches for
 nobody [documented: GECK wiki SetActorsAI]) and neither a fixture nor combat-disabled
 (`Game::is_fixture`, `Game::combat_disabled`). A searcher must also be one that would
@@ -514,6 +515,9 @@ the player's cell, enabled by a script, fought the player "in no cell" and the w
 `[HIDDEN]` (player report R-F2K2KYA3); why it had no game-side cell is not known; observer
 check 9285-danger-from-script-enabled-foes]. A cell-less actor of another cell, or one
 far off, does not count (#8268 kept).
+The whole rule is `Game::player_sneak_state`, which GetPCDetectionState reads too (#9519:
+Modern Minimap's red for caution showed under `[HIDDEN]`, from a neutral that only noticed
+the player; jip-traits-4.md §10).
 Logged as `hud: sneak [WORD]` on each change. (`fnv_game::detection::Band::meter`
 names the bands HIDDEN, CAUTION, DANGER for the detection log; that older mapping is not
 what the HUD shows.)

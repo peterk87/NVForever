@@ -71,6 +71,7 @@ mod explosion_overrides;
 mod drivables_rides;
 mod extra_camera;
 mod player_source_commands;
+mod players_fight;
 mod pipboy_mode;
 mod extender_conditions;
 mod factions;

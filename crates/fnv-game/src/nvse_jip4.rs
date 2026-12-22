@@ -425,20 +425,13 @@ impl Game<'_> {
     }
 
     /// GetPCDetectionState [documented: its page, 0 hidden, 1 caution, 2 detected, 3
-    /// danger]: the highest band any actor has the player in (`detection::Detections`);
-    /// detected by an actor fighting the player is danger [hypothesis: the split of 2 and
-    /// 3], whichever detector scores highest: a friend surer of the player than the enemy
-    /// does not hide the fight (#7052); no measure reads 0.
+    /// danger]: the state the HUD's sneak word shows, by the same rule
+    /// ([`Game::player_sneak_state`], #9519) [hypothesis: the page names the word's four
+    /// states]. Caution is an actor's Alert, not its detection band [observed:
+    /// alert_quick_drop_10, npc-behaviour-compare.md §17.2: with the player hidden again it
+    /// stayed 1 for 10.36 s, until the Alert ended].
     fn jip4_pc_detection(&self) -> f64 {
-        use crate::detection::Band;
-        let fights_player = |who: FormId| self.combat_target_of(who) == Some(FormId::PLAYER_REF);
-        match self.detection.highest(FormId::PLAYER_REF) {
-            None => 0.0,
-            Some((_, d)) if d.band == Band::Hidden => 0.0,
-            Some((_, d)) if d.band == Band::Noticed => 1.0,
-            Some(_) if !self.detection.detected_by(FormId::PLAYER_REF, fights_player).is_empty() => 3.0,
-            Some(_) => 2.0,
-        }
+        f64::from(self.player_sneak_state().0.code())
     }
 
     /// Whether the actor has an active poison or hostile+detrimental timed SPEL magic effect

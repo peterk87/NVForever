@@ -589,7 +589,56 @@ impl Detections {
     }
 }
 
+/// What the HUD's sneak word says of the player, and with it `GetPCDetectionState`
+/// ([`Game::player_sneak_state`], docs/spec-notes/hud.md §9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SneakState {
+    /// `[HIDDEN]`
+    Hidden,
+    /// `[CAUTION]`
+    Caution,
+    /// `[DETECTED]`
+    Detected,
+    /// `[DANGER]`
+    Danger,
+}
+
+impl SneakState {
+    /// `GetPCDetectionState`'s number [documented: JIP LN's page of the function, 0 hidden,
+    /// 1 caution, 2 detected, 3 danger; docs/spec-notes/jip-traits-4.md §10].
+    pub fn code(self) -> u8 {
+        match self {
+            SneakState::Hidden => 0,
+            SneakState::Caution => 1,
+            SneakState::Detected => 2,
+            SneakState::Danger => 3,
+        }
+    }
+}
+
 impl Game<'_> {
+    /// The player's sneak state, and an actor behind it: `Danger` with one fighting the
+    /// player ([`Game::fights_player`]); else `Caution` with one searching for the player
+    /// ([`Game::searches_for_player`]); else `Detected` with the most sure detector
+    /// ([`Game::player_detectors_for_sneak`]); else `Hidden` with none [hypothesis: the
+    /// words' meaning as players describe them; the original's rule is not documented].
+    /// The one rule for the HUD's sneak word and `GetPCDetectionState` (#9519): an actor
+    /// that only half-notices the player and does not search for it is neither's caution.
+    pub fn player_sneak_state(&self) -> (SneakState, Option<FormId>) {
+        // The table is ordered by FormID: the first of each is the lowest.
+        let actors = || self.awareness.actors.keys().copied();
+        if let Some(who) = actors().find(|&id| self.fights_player(id)) {
+            return (SneakState::Danger, Some(who));
+        }
+        if let Some(who) = actors().find(|&id| self.searches_for_player(id)) {
+            return (SneakState::Caution, Some(who));
+        }
+        match self.player_detectors_for_sneak().first() {
+            Some(&who) => (SneakState::Detected, Some(who)),
+            None => (SneakState::Hidden, None),
+        }
+    }
+
     /// Whether an actor not with the player ([`Game::with_player`]) has the player in the
     /// detected band at its latest measurement: the sneak word's `[DETECTED]`
     /// (docs/spec-notes/hud.md §9). A companion's own detection is kept for its AI (#1159).

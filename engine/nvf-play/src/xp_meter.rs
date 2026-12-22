@@ -376,7 +376,8 @@ fn play_sound(sfx: Option<&Sfx>, cache: &mut HashMap<&'static str, Option<FormId
 /// For an earned level: the level-up sound on the frame the LEVEL UP word comes up (or at
 /// once when no bar is up, as for the second of two levels earned together), then the level-up menu
 /// [`LEVEL_UP_DELAY`] seconds later once the player can take it: in the world, out of
-/// every menu, nobody drawn fighting or searching for them (the owner's rule; counted over
+/// every menu, nobody drawn in their fight (`Game::in_players_fight`: fighting or searching
+/// for them, or an enemy near in a companion's fight, #9444; the owner's rule; counted over
 /// the drawn actors as `crate::after_combat` counts them, since an actor left in an
 /// unloaded cell keeps its combat state, #3030), and the last fight over for a while
 /// (`crate::after_combat`, #1050). The wait counts only while the HUD is up. Each new
@@ -498,7 +499,7 @@ fn held_before_sound(state: PlayState, view: &HudView, g: &fnv_game::Game) -> Op
 /// open: drawn actors hunting the player, or the last fight not over for long enough.
 fn level_up_wait(hunters: usize, after: Option<&crate::after_combat::AfterCombat>) -> Option<String> {
     if hunters > 0 {
-        return Some(format!("{hunters} actors fighting or searching for the player"));
+        return Some(format!("{hunters} actors in the player's fight (fighting or searching)"));
     }
     if after.is_some_and(|a| !a.settled()) {
         return Some(format!("the last fight is not over for {:.1} s of play yet", crate::after_combat::AFTER_COMBAT_DELAY));
@@ -1244,6 +1245,60 @@ mod tests {
         assert!(!app.world().resource::<Meter>().idle());
         let at = run_watching_level_up_sound(&mut app, 7.5).expect("the level-up sound with LEVEL UP");
         assert!((at + 1.0 / 60.0 - LEVEL_UP_START).abs() < 0.05);
+    }
+
+    /// #9444: two enemies fight the player and one dies: the menu stays shut while the
+    /// other still fights, then searches, and opens only once the fight has been over for
+    /// the delay.
+    #[test]
+    fn an_enemy_left_in_the_fight_holds_the_level_up_menu_when_another_dies() {
+        use crate::after_combat::{AfterCombat, AfterCombatPlugin, AFTER_COMBAT_DELAY};
+        use fnv_game::awareness::{State as Aware, Target};
+        let mut app = sync_app_over(150.0, &[foe_plugin()]);
+        app.add_plugins(AfterCombatPlugin);
+        let foes = {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let g = &mut script.rt.as_mut().unwrap().game;
+            let foes = [0, 1].map(|_| g.world.place(FOE_BASE, None, [0.0; 3], [0.0; 3], 1).expect("the foe is placed"));
+            for foe in foes {
+                let a = g.awareness.actors.entry(foe).or_default();
+                a.state = Aware::Combat;
+                a.targets.insert(FormId::PLAYER_REF, Target { band: fnv_game::detection::Band::Detected, value: 100.0, at: [0.0; 3], detected: Some(0.0), hidden_since: None });
+            }
+            g.player.xp = 210.0;
+            foes
+        };
+        let living = |foes: &[FormId]| crate::hitvol::HitVolumes { living: foes.iter().map(|f| (f.0, [0.0; 3])).collect(), ..default() };
+        app.insert_resource(living(&foes));
+        // The sound has played and the menu would open but for the fight.
+        step_many(&mut app, 12.0);
+        let game = |app: &mut App, f: &dyn Fn(&mut fnv_game::Game)| f(&mut app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game);
+        // Each frame: no menu, and the fight not over even for a frame.
+        let held = |app: &mut App, seconds: f32| {
+            for _ in 0..(seconds * 60.0) as usize {
+                step_app(app, 1.0 / 60.0);
+                assert!(app.world().resource::<AfterCombat>().fighting, "a gap in the fight");
+                assert!(!app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.in_menu(), "the menu opened in the fight");
+            }
+        };
+        held(&mut app, 0.5);
+        // The first dies: dropped from the drawn list, and from the table at the settle.
+        game(&mut app, &|g| {
+            g.kill(foes[0], Some(FormId::PLAYER_REF));
+            g.awareness.actors.remove(&foes[0]);
+        });
+        app.insert_resource(living(&foes[1..]));
+        held(&mut app, AFTER_COMBAT_DELAY + 1.0);
+        // The second loses the player and searches.
+        game(&mut app, &|g| g.awareness.actors.get_mut(&foes[1]).unwrap().state = Aware::Lost);
+        held(&mut app, AFTER_COMBAT_DELAY + 1.0);
+        // It gives up: the menu comes after the delay, not before.
+        game(&mut app, &|g| g.awareness.actors.clear());
+        step_many(&mut app, AFTER_COMBAT_DELAY - 0.2);
+        let open = |app: &App| app.world().resource::<ScriptState>().rt.as_ref().unwrap().game.in_menu();
+        assert!(!open(&app));
+        step_many(&mut app, 0.4);
+        assert!(open(&app));
     }
 
     #[test]
