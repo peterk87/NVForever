@@ -2050,25 +2050,57 @@ fn literal_codes(s: &str) -> String {
     out
 }
 
+const FORM_TYPES: [&[u8; 4]; 121] = [
+    b"NONE", b"TES4", b"GRUP", b"GMST", b"TXST", b"MICN", b"GLOB", b"CLAS", b"FACT", b"HDPT", b"HAIR", b"EYES", b"RACE", b"SOUN", b"ASPC", b"SKIL",
+    b"MGEF", b"SCPT", b"LTEX", b"ENCH", b"SPEL", b"ACTI", b"TACT", b"TERM", b"ARMO", b"BOOK", b"CLOT", b"CONT", b"DOOR", b"INGR", b"LIGH", b"MISC",
+    b"STAT", b"SCOL", b"MSTT", b"PWAT", b"GRAS", b"TREE", b"FLOR", b"FURN", b"WEAP", b"AMMO", b"NPC_", b"CREA", b"LVLC", b"LVLN", b"KEYM", b"ALCH",
+    b"IDLM", b"NOTE", b"COBJ", b"PROJ", b"LVLI", b"WTHR", b"CLMT", b"REGN", b"NAVI", b"CELL", b"REFR", b"ACHR", b"ACRE", b"PMIS", b"PGRE", b"PBEA",
+    b"PFLA", b"WRLD", b"LAND", b"NAVM", b"TLOD", b"DIAL", b"INFO", b"QUST", b"IDLE", b"PACK", b"CSTY", b"LSCR", b"LVSP", b"ANIO", b"WATR", b"EFSH",
+    b"TOFT", b"EXPL", b"DEBR", b"IMGS", b"IMAD", b"FLST", b"PERK", b"BPTD", b"ADDN", b"AVIF", b"RADS", b"CAMS", b"CPTH", b"VTYP", b"IPCT", b"IPDS",
+    b"ARMA", b"ECZN", b"MESG", b"RGDL", b"DOBJ", b"LGTM", b"MUSC", b"IMOD", b"REPU", b"PCBE", b"RCPE", b"RCCT", b"CHIP", b"CSNO", b"LSCT", b"MSET",
+    b"ALOC", b"CHAL", b"AMEF", b"CCRD", b"CMNY", b"CDCK", b"DEHY", b"HUNG", b"SLPD",
+];
+
 /// The form-type code of a record type [documented: Form Type IDs, docs/spec-notes/ext-forms.md
 /// appendix].
 pub fn form_type_code(sig: &[u8; 4]) -> Option<u16> {
-    const CODES: [&[u8; 4]; 121] = [
-        b"NONE", b"TES4", b"GRUP", b"GMST", b"TXST", b"MICN", b"GLOB", b"CLAS", b"FACT", b"HDPT", b"HAIR", b"EYES", b"RACE", b"SOUN", b"ASPC", b"SKIL",
-        b"MGEF", b"SCPT", b"LTEX", b"ENCH", b"SPEL", b"ACTI", b"TACT", b"TERM", b"ARMO", b"BOOK", b"CLOT", b"CONT", b"DOOR", b"INGR", b"LIGH", b"MISC",
-        b"STAT", b"SCOL", b"MSTT", b"PWAT", b"GRAS", b"TREE", b"FLOR", b"FURN", b"WEAP", b"AMMO", b"NPC_", b"CREA", b"LVLC", b"LVLN", b"KEYM", b"ALCH",
-        b"IDLM", b"NOTE", b"COBJ", b"PROJ", b"LVLI", b"WTHR", b"CLMT", b"REGN", b"NAVI", b"CELL", b"REFR", b"ACHR", b"ACRE", b"PMIS", b"PGRE", b"PBEA",
-        b"PFLA", b"WRLD", b"LAND", b"NAVM", b"TLOD", b"DIAL", b"INFO", b"QUST", b"IDLE", b"PACK", b"CSTY", b"LSCR", b"LVSP", b"ANIO", b"WATR", b"EFSH",
-        b"TOFT", b"EXPL", b"DEBR", b"IMGS", b"IMAD", b"FLST", b"PERK", b"BPTD", b"ADDN", b"AVIF", b"RADS", b"CAMS", b"CPTH", b"VTYP", b"IPCT", b"IPDS",
-        b"ARMA", b"ECZN", b"MESG", b"RGDL", b"DOBJ", b"LGTM", b"MUSC", b"IMOD", b"REPU", b"PCBE", b"RCPE", b"RCCT", b"CHIP", b"CSNO", b"LSCT", b"MSET",
-        b"ALOC", b"CHAL", b"AMEF", b"CCRD", b"CMNY", b"CDCK", b"DEHY", b"HUNG", b"SLPD",
-    ];
     // Armor addons (`ARMA`) report `ARMO` (24), not 96 [documented: Form Type IDs;
     // observed: w6d5p4_gettype_arma, GetType/GetObjectType on ARMA 0x1649DF -> 24/24].
     if sig == b"ARMA" {
         return Some(24);
     }
-    CODES.iter().position(|c| *c == sig).map(|i| i as u16)
+    // The first GetLoadedTypeArray can classify hundreds of thousands of
+    // records. Index the table at compile time. A prime number of slots
+    // spreads the four ASCII bytes. Compare the entire signature on a hit.
+    const SLOTS: usize = 509;
+    const fn slot(sig: &[u8; 4]) -> usize {
+        u32::from_le_bytes(*sig) as usize % SLOTS
+    }
+    const INDEX: [u8; SLOTS] = {
+        assert!(FORM_TYPES.len() < u8::MAX as usize);
+        let mut index = [u8::MAX; SLOTS];
+        let mut i = 0;
+        while i < FORM_TYPES.len() {
+            let mut j = slot(FORM_TYPES[i]);
+            while index[j] != u8::MAX {
+                j = (j + 1) % SLOTS;
+            }
+            index[j] = i as u8;
+            i += 1;
+        }
+        index
+    };
+    let mut j = slot(sig);
+    loop {
+        let i = INDEX[j];
+        if i == u8::MAX {
+            return None;
+        }
+        if FORM_TYPES[i as usize] == sig {
+            return Some(u16::from(i));
+        }
+        j = (j + 1) % SLOTS;
+    }
 }
 
 /// A position in a string: from the end when negative [documented: NVSE Expressions,
@@ -4800,6 +4832,28 @@ pub fn blocks(p: &Program, event: u16) -> impl Iterator<Item = &Block> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_form_type_and_unknown_signature_keep_the_table_result() {
+        let expected = |sig: &[u8; 4]| {
+            if sig == b"ARMA" {
+                Some(24)
+            } else {
+                FORM_TYPES.iter().position(|s| *s == sig).map(|i| i as u16)
+            }
+        };
+        for &sig in &FORM_TYPES {
+            assert_eq!(form_type_code(sig), expected(sig));
+            // Exercise hits and misses with shared prefixes and colliding slots.
+            for i in 0..4 {
+                for byte in [0, b'A', b'_', b'Z', 255] {
+                    let mut other = *sig;
+                    other[i] = byte;
+                    assert_eq!(form_type_code(&other), expected(&other), "{other:?}");
+                }
+            }
+        }
+    }
 
     /// `%` of a huge operand by -1 (i64::MIN % -1 overflows) gives 0, not a panic.
     #[test]
