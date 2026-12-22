@@ -12547,10 +12547,36 @@ impl<'a> Game<'a> {
     }
 }
 
+/// The VM asks for a local's declaration on each read and write. The usual
+/// script numbers locals 1, 2, ... in order. Verify only as far as this run
+/// needs, once per slot. The unit is borrowed for the lifetime of one Exec.
+#[derive(Default)]
+struct LocalTypes {
+    dense: usize,
+}
+
+impl LocalTypes {
+    fn get<'a>(&mut self, unit: &'a Compiled, index: u16) -> Option<&'a VarType> {
+        let n = usize::from(index);
+        let vars = &unit.unit.variables;
+        if n != 0 && n <= vars.len() {
+            while self.dense < n && vars[self.dense].index as usize == self.dense + 1 {
+                self.dense += 1;
+            }
+            if n <= self.dense {
+                return Some(&vars[n - 1].ty);
+            }
+        }
+        // Zero, a gap, out of order or a duplicate. Keep first-match semantics.
+        unit.var_type(index)
+    }
+}
+
 /// The host the VM runs against for one script run.
 struct Exec<'g, 'a> {
     game: &'g mut Game<'a>,
     unit: &'a Compiled,
+    local_types: LocalTypes,
     locals: Locals,
     ctx: RunCtx,
     seconds: Option<f64>,
@@ -12563,7 +12589,7 @@ impl<'g, 'a> Exec<'g, 'a> {
         if let Locals::Shared(slot) = locals {
             game.pin_lambda_capture(slot);
         }
-        Self { game, unit, locals, ctx, seconds, profiled: None }
+        Self { game, unit, local_types: LocalTypes::default(), locals, ctx, seconds, profiled: None }
     }
 
     /// This Exec runs the VM over the unit: the script profiler, when on, counts it as a
@@ -12721,7 +12747,7 @@ impl Host for Exec<'_, '_> {
         use fnv_script::vm::VarKind;
         let VarSlot::Local { index, .. } = var.var else { return VarKind::Value };
         let ty: Option<&VarType> = match var.on {
-            None => self.unit.var_type(index),
+            None => self.local_types.get(self.unit, index),
             Some(r) => match self.remote(r) {
                 Ok((_, s)) => {
                     let data = self.game.data;
@@ -12895,12 +12921,12 @@ impl Host for Exec<'_, '_> {
             // per statement in scripts of plain math and variables].
             (None, VarSlot::Local { index, letter }) => match &mut self.locals {
                 Locals::Temp(m) => {
-                    let ty = self.unit.var_type(index);
+                    let ty = self.local_types.get(self.unit, index);
                     let int = matches!(ty, Some(VarType::Int)) || (ty.is_none() && short(letter));
                     m.insert(index, if int { Value::Num(to_int_storage(value.num()) as f64) } else { value });
                 }
                 Locals::Shared(slot) => {
-                    let ty = self.unit.var_type(index);
+                    let ty = self.local_types.get(self.unit, index);
                     let int = matches!(ty, Some(VarType::Int)) || (ty.is_none() && short(letter));
                     let stored = if int { Value::Num(to_int_storage(value.num()) as f64) } else { value };
                     if let Some(c) = self.game.lambda_captures.get_mut(*slot).and_then(Option::as_mut) {
@@ -12908,7 +12934,7 @@ impl Host for Exec<'_, '_> {
                     }
                 }
                 Locals::Console => {
-                    let ty = self.unit.var_type(index);
+                    let ty = self.local_types.get(self.unit, index);
                     let int = matches!(ty, Some(VarType::Int)) || (ty.is_none() && short(letter));
                     self.game.console_locals.values.insert(index, if int { Value::Num(to_int_storage(value.num()) as f64) } else { value });
                 }
