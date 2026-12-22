@@ -31,7 +31,6 @@ use bevy_reflect::Reflect;
 use bevy_render::camera::{extract_cameras, CameraMainPassTextureFormats};
 use bevy_render::sync_world::{MainEntityHashMap, MainEntityHashSet};
 use bevy_shader::load_shader_library;
-use bevy_sprite_render::SpriteAssetEvents;
 use bevy_ui::widget::{
     ImageNode, ImageNodeSize, InlineImage, NodeImageMode, Text, TextShadow, ViewportNode,
 };
@@ -42,7 +41,7 @@ use bevy_ui::{
 };
 
 use bevy_app::prelude::*;
-use bevy_asset::{AssetEvent, AssetEventSystems, AssetId, Assets};
+use bevy_asset::{AssetEventSystems, AssetId, Assets};
 use bevy_color::{Alpha, ColorToComponents, LinearRgba};
 use bevy_core_pipeline::schedule::{Core2d, Core2dSystems, Core3d, Core3dSystems};
 use bevy_core_pipeline::upscaling::upscaling;
@@ -2265,8 +2264,31 @@ pub fn queue_uinodes(
 #[derive(Resource, Default)]
 pub struct ImageNodeBindGroups {
     pub values: HashMap<AssetId<Image>, BindGroup>,
-    /// NVForever: the texture view each of `values` was made with.
-    pub nvf_views: HashMap<AssetId<Image>, TextureViewId>,
+    /// NVForever: the texture view and sampler used by each bind group.
+    pub nvf_views: HashMap<AssetId<Image>, (TextureViewId, SamplerId)>,
+}
+
+// NVForever keeps old images drawable until an upload can replace them.
+// The main-world Modified event can be early, and an in-place pixel update
+// can leave both bindings intact. Check the GPU objects on a change to their
+// store, including replacements with just a different sampler.
+fn nvf_prune_ui_bindings(
+    groups: &mut HashMap<AssetId<Image>, BindGroup>,
+    bound: &mut HashMap<AssetId<Image>, (TextureViewId, SamplerId)>,
+    images: &Res<RenderAssets<GpuImage>>,
+) {
+    if !images.is_changed() {
+        return;
+    }
+    bound.retain(|id, &mut objects| {
+        let keep = images
+            .get(*id)
+            .is_some_and(|i| objects == (i.texture_view.id(), i.sampler.id()));
+        if !keep {
+            groups.remove(id);
+        }
+        keep
+    });
 }
 
 pub fn prepare_uinodes(
@@ -2281,35 +2303,14 @@ pub fn prepare_uinodes(
     mut image_bind_groups: ResMut<ImageNodeBindGroups>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
-    events: Res<SpriteAssetEvents>,
     mut previous_len: Local<usize>,
 ) {
-    // If an image has changed, the GpuImage has (probably) changed
-    for event in &events.images {
-        match event {
-            AssetEvent::Added { .. } |
-            AssetEvent::Unused { .. } |
-            // Images don't have dependencies
-            AssetEvent::LoadedWithDependencies { .. } => {}
-            AssetEvent::Modified { id } | AssetEvent::Removed { id } => {
-                image_bind_groups.values.remove(id);
-            }
-        };
-    }
-    // NVForever: an image changed in place can wait frames for its upload while its previous
-    // texture stays in `gpu_images`. The bind group remade on the event is then made with that
-    // previous texture, and no event tells when the new one arrives: the node kept drawing the
-    // old texture until the image changed again. So a bind group goes when its view is not the
-    // image's any more.
     let image_bind_groups = &mut *image_bind_groups;
-    image_bind_groups.values.retain(|id, _| {
-        gpu_images
-            .get(*id)
-            .is_some_and(|i| image_bind_groups.nvf_views.get(id) == Some(&i.texture_view.id()))
-    });
-    image_bind_groups
-        .nvf_views
-        .retain(|id, _| image_bind_groups.values.contains_key(id));
+    nvf_prune_ui_bindings(
+        &mut image_bind_groups.values,
+        &mut image_bind_groups.nvf_views,
+        &gpu_images,
+    );
 
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
         let mut batches: Vec<(Entity, UiBatch)> = Vec::with_capacity(*previous_len);
@@ -2373,7 +2374,7 @@ pub fn prepare_uinodes(
                             .or_insert_with(|| {
                                 image_bind_groups
                                     .nvf_views
-                                    .insert(extracted_uinode.image, gpu_image.texture_view.id());
+                                    .insert(extracted_uinode.image, (gpu_image.texture_view.id(), gpu_image.sampler.id()));
                                 render_device.create_bind_group(
                                     "ui_material_bind_group",
                                     &pipeline_cache
@@ -2404,7 +2405,7 @@ pub fn prepare_uinodes(
                             .or_insert_with(|| {
                                 image_bind_groups
                                     .nvf_views
-                                    .insert(extracted_uinode.image, gpu_image.texture_view.id());
+                                    .insert(extracted_uinode.image, (gpu_image.texture_view.id(), gpu_image.sampler.id()));
                                 render_device.create_bind_group(
                                     "ui_material_bind_group",
                                     &pipeline_cache

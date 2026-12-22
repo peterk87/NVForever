@@ -27,7 +27,6 @@ use bevy_render::{
 use bevy_render::{sync_world::MainEntity, GpuResourceAppExt, RenderStartup};
 use bevy_shader::Shader;
 use bevy_sprite::{SliceScaleMode, SpriteImageMode, TextureSlicer};
-use bevy_sprite_render::SpriteAssetEvents;
 use bevy_ui::widget::NodeImageMode;
 use bevy_ui::{ComputedStackIndex, VisualBox};
 use bevy_utils::default;
@@ -101,8 +100,8 @@ impl Default for UiTextureSliceMeta {
 #[derive(Resource, Default)]
 pub struct UiTextureSliceImageBindGroups {
     pub values: HashMap<AssetId<Image>, BindGroup>,
-    /// NVForever: the texture view each of `values` was made with.
-    pub nvf_views: HashMap<AssetId<Image>, TextureViewId>,
+    /// NVForever: the texture view and sampler used by each bind group.
+    pub nvf_views: HashMap<AssetId<Image>, (TextureViewId, SamplerId)>,
 }
 
 #[derive(Resource)]
@@ -486,35 +485,14 @@ pub fn prepare_ui_slices(
     mut image_bind_groups: ResMut<UiTextureSliceImageBindGroups>,
     gpu_images: Res<RenderAssets<GpuImage>>,
     mut phases: ResMut<ViewSortedRenderPhases<TransparentUi>>,
-    events: Res<SpriteAssetEvents>,
     mut previous_len: Local<usize>,
 ) {
-    // If an image has changed, the GpuImage has (probably) changed
-    for event in &events.images {
-        match event {
-            AssetEvent::Added { .. } |
-            AssetEvent::Unused { .. } |
-            // Images don't have dependencies
-            AssetEvent::LoadedWithDependencies { .. } => {}
-            AssetEvent::Modified { id } | AssetEvent::Removed { id } => {
-                image_bind_groups.values.remove(id);
-            }
-        };
-    }
-    // NVForever: an image changed in place can wait frames for its upload while its previous
-    // texture stays in `gpu_images`. The bind group remade on the event is then made with that
-    // previous texture, and no event tells when the new one arrives: the node kept drawing the
-    // old texture until the image changed again. So a bind group goes when its view is not the
-    // image's any more.
     let image_bind_groups = &mut *image_bind_groups;
-    image_bind_groups.values.retain(|id, _| {
-        gpu_images
-            .get(*id)
-            .is_some_and(|i| image_bind_groups.nvf_views.get(id) == Some(&i.texture_view.id()))
-    });
-    image_bind_groups
-        .nvf_views
-        .retain(|id, _| image_bind_groups.values.contains_key(id));
+    nvf_prune_ui_bindings(
+        &mut image_bind_groups.values,
+        &mut image_bind_groups.nvf_views,
+        &gpu_images,
+    );
 
     if let Some(view_binding) = view_uniforms.uniforms.binding() {
         let mut batches: Vec<(Entity, UiTextureSlicerBatch)> = Vec::with_capacity(*previous_len);
@@ -573,7 +551,7 @@ pub fn prepare_ui_slices(
                                 .or_insert_with(|| {
                                     image_bind_groups
                                         .nvf_views
-                                        .insert(texture_slices.image, gpu_image.texture_view.id());
+                                        .insert(texture_slices.image, (gpu_image.texture_view.id(), gpu_image.sampler.id()));
                                     render_device.create_bind_group(
                                         "ui_texture_slice_image_layout",
                                         &pipeline_cache.get_bind_group_layout(
@@ -605,7 +583,7 @@ pub fn prepare_ui_slices(
                                 .or_insert_with(|| {
                                     image_bind_groups
                                         .nvf_views
-                                        .insert(texture_slices.image, gpu_image.texture_view.id());
+                                        .insert(texture_slices.image, (gpu_image.texture_view.id(), gpu_image.sampler.id()));
                                     render_device.create_bind_group(
                                         "ui_texture_slice_image_layout",
                                         &pipeline_cache.get_bind_group_layout(
