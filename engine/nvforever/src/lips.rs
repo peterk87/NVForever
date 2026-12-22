@@ -430,7 +430,30 @@ pub struct LipRig {
     pub facegen: Option<FaceGen>,
 }
 
-/// The rig of a freshly spawned actor (`actors::spawn`): `uses[i]` is part
+impl LipRig {
+    /// Whether its shapes are exactly `entities`, in order.
+    pub fn is_of(&self, entities: &[Entity]) -> bool {
+        self.shapes.iter().map(|s| s.entity).eq(entities.iter().copied())
+    }
+}
+
+/// The rig of an actor dressed again (`outfits.rs`, #9539): `old`'s shapes that are still
+/// drawn (`kept`), then `added`, the rig of the parts just put on ([`rig`]). `None` when
+/// no drawn part has a `.tri` any more (a closed helmet went on).
+pub fn redressed(old: Option<&LipRig>, kept: impl Fn(Entity) -> bool, added: Option<LipRig>) -> Option<LipRig> {
+    let mut shapes: Vec<LipShape> = old.map_or(&[][..], |r| &r.shapes).iter().filter(|s| kept(s.entity)).cloned().collect();
+    let facegen = match added {
+        Some(a) => {
+            shapes.extend(a.shapes);
+            a.facegen
+        }
+        None => old.and_then(|r| r.facegen.clone()),
+    };
+    (!shapes.is_empty()).then_some(LipRig { shapes, facegen })
+}
+
+/// The rig of parts just spawned on an actor (`actors::spawn`, and `outfits.rs` for the
+/// parts a new outfit puts on, see [`redressed`]): `uses[i]` is part
 /// `a.parts[part_index[i]]`, and `spawned` names the part and shape of each shape
 /// `spawn_actor` drew (`part_of`, `shape_of`; caps are drawn too, with no triangles).
 /// `None` when no part has a `.tri`. `facegen` is what shaped the face
@@ -572,6 +595,9 @@ struct HeadBone {
 /// and its idle state.
 struct Face {
     root: Entity,
+    /// The shapes of the [`LipRig`] it was made from, to see that the actor was dressed
+    /// again ([`follow_rigs`]).
+    rigged: Vec<Entity>,
     shapes: Vec<Moving>,
     head: Option<HeadBone>,
     /// The weights last written to the meshes.
@@ -963,15 +989,43 @@ fn ensure_face(st: &mut LipState, commands: &mut Commands, root: Entity, actor: 
     if shapes.is_empty() {
         return FaceReady::Empty;
     }
-    for m in &shapes {
+    draw_moving(commands, &shapes);
+    let n = shapes.len();
+    let face = Face { root, rigged: rig.shapes.iter().map(|s| s.entity).collect(), shapes, head: head_bone(actor), last: [0.0; SLOTS], idle: IdleFace::new(actor.reference, now), turn: Quat::IDENTITY, held: None };
+    st.faces.insert(actor.reference, face);
+    FaceReady::Ready(n, morphs)
+}
+
+/// Draw the shapes from the meshes their face moves.
+fn draw_moving(commands: &mut Commands, shapes: &[Moving]) {
+    for m in shapes {
         if let Ok(mut e) = commands.get_entity(m.entity) {
             e.try_insert(Mesh3d(m.mesh.clone()));
         }
     }
-    let n = shapes.len();
-    let face = Face { root, shapes, head: head_bone(actor), last: [0.0; SLOTS], idle: IdleFace::new(actor.reference, now), turn: Quat::IDENTITY, held: None };
-    st.faces.insert(actor.reference, face);
-    FaceReady::Ready(n, morphs)
+}
+
+/// The faces of actors dressed again since (`outfits.rs`, #9539) move the shapes drawn
+/// now: the old ones may be despawned. The face's idle state goes on; one whose new shapes
+/// have no morphs is let go.
+fn follow_rigs(st: &mut LipState, commands: &mut Commands, rigs: &Rigs, world: &ActorWorld, data: &GameData, meshes: &mut Assets<Mesh>) {
+    let changed: Vec<(u32, Entity)> = st.faces.iter().filter(|(_, f)| rigs.get(f.root).is_ok_and(|r| !r.2.is_of(&f.rigged))).map(|(&reference, f)| (reference, f.root)).collect();
+    for (reference, root) in changed {
+        let Ok((_, _, rig, ..)) = rigs.get(root) else { continue };
+        let (shapes, _) = prepare(st, rig, world, data, meshes);
+        if shapes.is_empty() {
+            let_go(st, commands, meshes, reference);
+            continue;
+        }
+        let Some(face) = st.faces.get_mut(&reference) else { continue };
+        // A shape still drawn gets its own mesh back first, then its new moving one.
+        restore(commands, meshes, &face.shapes);
+        draw_moving(commands, &shapes);
+        face.shapes = shapes;
+        face.rigged = rig.shapes.iter().map(|s| s.entity).collect();
+        // The new meshes are at rest: this frame's weights are written to them.
+        face.last = [0.0; SLOTS];
+    }
 }
 
 /// Give the shapes their own meshes back.
@@ -1080,6 +1134,7 @@ fn drive(
             return;
         }
     }
+    follow_rigs(st, &mut commands, &rigs, &world, &data, &mut meshes);
     // With each response, how long its sound has been held so far (a menu that holds the
     // line, the pause menu): the mouth holds and goes on with the sound.
     // Switched off while a face moves (the settings page): no response counts as said, so
@@ -1627,6 +1682,35 @@ impl Plugin for LipsPlugin {
         } else if !self.idle {
             info!("face idle: off (--no-face-idle)");
         }
+    }
+}
+
+/// For the tests of `outfits.rs`: faces that hold weights (as `NVF_LIP_TEST_HOLD`) on
+/// synthetic heads.
+#[cfg(test)]
+pub(crate) mod test_faces {
+    use super::*;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// What [`drive`] reads, every rig holding `hold`.
+    pub(crate) fn insert(app: &mut App, hold: &str) {
+        app.insert_resource(LipState::new(false, true, Some(parse_hold(hold).unwrap()))).init_resource::<VoiceState>().init_resource::<Time<Real>>().init_resource::<Time>();
+    }
+
+    pub(crate) fn drive_once(app: &mut App) {
+        app.world_mut().run_system_once(drive).unwrap();
+    }
+
+    /// The shapes the faces move now.
+    pub(crate) fn moved(app: &App) -> Vec<Entity> {
+        app.world().resource::<LipState>().faces.values().flat_map(|f| f.shapes.iter().map(|m| m.entity)).collect()
+    }
+
+    /// How far the mesh `shape` is drawn from is from the model's, per vertex.
+    pub(crate) fn offsets(app: &App, shape: &LipShape) -> Vec<[f32; 3]> {
+        let mesh = &app.world().get::<Mesh3d>(shape.entity).unwrap().0;
+        let drawn = positions(app.world().resource::<Assets<Mesh>>().get(mesh).unwrap()).unwrap();
+        drawn.iter().zip(positions(&shape.cpu).unwrap()).map(|(d, r)| [d[0] - r[0], d[1] - r[1], d[2] - r[2]]).collect()
     }
 }
 

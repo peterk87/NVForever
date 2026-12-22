@@ -392,15 +392,18 @@ the speaker is a drawn NPC with head parts:
   first frame and rest while the menu was up (#9143, `voice::sound_position`). What the
   original does with such a line is not known (observer check
   9143-line-whose-begin-script-opens-barter);
-- normals are not recomputed [engine choice].
+- normals are not recomputed [engine choice];
+- the face rig is made when the actor is drawn and follows its outfit (`outfits.rs`,
+  `lips::redressed`): a head that comes out of a closed helmet gets one, and head parts
+  taken off leave it (#9539) [engineering].
 
 One log line per response: `lip: animating <path> (<tracks> tracks, <applied> applied;
 <frames> frames, <seconds> s from <start> s) speaker <who>: <shapes> shapes, <morphs>
 morphs; head turn up to <degrees>° (pitch <p>, roll <r>, yaw <y>); emotion <type>
 <value>` (the emotion part only for a response that has one, `emotion <type> <value>
 (no morph)` when its face has no morph for it), or `lip: skipped <path>: <reason>` (no
-`.lip`, or the speaker has no face rig: a creature, a robot, a talking activator, or an
-actor not drawn), and `lip: cut <path> …` when a response is skipped or interrupted
+`.lip`, or the speaker has no face rig: a creature, a robot, a talking activator, an
+actor whose head a closed helmet covers, or one not drawn), and `lip: cut <path> …` when a response is skipped or interrupted
 before its sound is over. At the end of a run: `lip summary: <n> responses animated,
 <n> skipped, <n> cut; head turned on <n> (largest <degrees>°); emotions shown on <n>
 (<type> <count>, …)`. `--no-lip` turns all of it off, and the idle face (§5.3) with it.

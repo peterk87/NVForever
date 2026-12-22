@@ -51,6 +51,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use crate::actors::{part_uses, ActorStats, ActorWorld};
 use crate::limbs::ActorRig;
+use crate::lips::LipRig;
 use crate::ragdoll::Corpse;
 use crate::weapons::{HeldWeapon, Muzzle, WeaponHold};
 
@@ -248,8 +249,8 @@ pub struct CreatureArms {
 }
 
 /// A drawn NPC whose outfit follows the rules: its root, rig, outfit, clips (none in the
-/// bind pose) and whether it is a corpse.
-type Followed<'w> = (Entity, &'w ActorRig, &'w mut Dressed, Option<&'w mut BlendPlayer>, Has<Corpse>, Option<&'w PuppetEquipment>);
+/// bind pose), whether it is a corpse, and its face rig (none under a closed helmet).
+type Followed<'w> = (Entity, &'w ActorRig, &'w mut Dressed, Option<&'w mut BlendPlayer>, Has<Corpse>, Option<&'w PuppetEquipment>, Option<&'w LipRig>);
 
 /// At most this many drawn NPCs are dressed again in one frame (#1359): a mass change
 /// of equipment (a script equipping a crowd, a battle's looting) spreads over frames,
@@ -324,7 +325,7 @@ fn follow_inventory(
     let profiling = crate::profile::interval().is_some();
     let (mut replacements, mut replacement_ms) = (0, 0.0);
     let mut deferred = 0;
-    for (entity, rig, mut dressed, mut player, dead, puppet) in &mut actors {
+    for (entity, rig, mut dressed, mut player, dead, puppet, lip_rig) in &mut actors {
         let reload_mask = batch.remove(&FormId(rig.reference)).unwrap_or(0);
         let Some(equipment) = puppet.map(|p| p.0.clone()).or_else(|| Equipment::of(&world, Some(&sim.world), rig.reference)) else { continue };
         let Equipment { ref worn, weapon, weapon_mods: mods } = equipment;
@@ -446,6 +447,19 @@ fn follow_inventory(
             let part = &put_on.parts[part_index[i]];
             world.actors.armors.contains_key(&part.form).then_some(part.form)
         });
+        // The face rig follows the head parts taken off and put on (#9539): a head that
+        // comes out of a closed helmet can speak, and no rig keeps a despawned shape.
+        let facegen = new.shape_facegen(world.race_facegen).filter(|_| world.facegen_enabled);
+        let face = crate::lips::rig(&put_on, &part_index, &uses, &spawned, &ctx.models.data, facegen);
+        match crate::lips::redressed(lip_rig, |e| kept.iter().any(|(_, shapes)| shapes.contains(&e)), face) {
+            Some(face) => {
+                commands.entity(entity).insert(face);
+            }
+            None if lip_rig.is_some() => {
+                commands.entity(entity).remove::<LipRig>();
+            }
+            None => {}
+        }
         let added = grouped(&put_on, &part_index, &spawned, pipboy);
         stats.parts_on += added.len();
         kept.extend(added);
@@ -850,14 +864,19 @@ pub(crate) mod tests {
     /// [`spawn_fixture`] with a change to the actor forms first. The simulation is there
     /// while the actor spawns, as in a game: the hit-volume marks are told from it.
     fn spawn_fixture_as(dead: bool, change: impl FnOnce(&mut ActorWorld)) -> (App, Entity, TestFiles) {
-        let (mut app, dir) = asset_fixture();
+        spawn_fixture_with(dead, equipped(), |_| {}, change)
+    }
+
+    /// [`spawn_fixture_as`] with what the actor carries and files of the test's own.
+    fn spawn_fixture_with(dead: bool, inventory: Inventory, add_files: impl FnOnce(&std::path::Path), change: impl FnOnce(&mut ActorWorld)) -> (App, Entity, TestFiles) {
+        let (mut app, dir) = asset_fixture_with(add_files);
         change(&mut app.world_mut().resource_mut::<ActorWorld>());
         let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(actor_forms(vec![])));
         let refs: &'static fnv_sim::RefTable = Box::leak(Box::default());
         app.insert_resource(SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) });
         let mut game = game(fnv_sim::World::new(forms, refs, Default::default()));
         let id = game.world.place(OTHER, None, [0.0; 3], [0.0; 3], 1).unwrap();
-        game.world.get(id).unwrap().inventory = Some(equipped());
+        game.world.get(id).unwrap().inventory = Some(inventory);
         // Death belongs to Game, not World. Spawn reads only World's equipment;
         // this actor is already dead before that read, rather than killed afterwards.
         game.extra.entry(id).or_default().dead = dead;
@@ -1043,6 +1062,125 @@ pub(crate) mod tests {
         assert!(new_shapes_refer_to(&app, actor, reference, &bare) > 0);
         let w = app.world_mut();
         assert_eq!(w.query_filtered::<(), (With<HeldWeapon>, With<ActorBoundsCandidate>)>().iter(w).count(), 1);
+    }
+
+    /// A closed helmet (it covers the head) and an open hat.
+    const HELMET: FormId = FormId(20);
+    const HAT: FormId = FormId(21);
+
+    /// [`equipped`], with `headgear` on too.
+    fn equipped_with(headgear: Option<FormId>) -> Inventory {
+        let mut inv = equipped();
+        if let Some(h) = headgear {
+            inv.add(h, 1);
+            inv.set_equipped(h);
+        }
+        inv
+    }
+
+    /// A synthetic `.tri` for [`model_nif`]'s four vertices: `Aah` moves the first by 1
+    /// along z, `Happy` the second by 1 along x.
+    fn face_tri() -> Vec<u8> {
+        let mut b = b"FRTRI003".to_vec();
+        words(&mut b, &[4, 0, 0, 0, 0, 0, 0, 2, 0, 0]); // vertices ... difference morphs, statistical
+        b.extend([0; 16]);
+        floats(&mut b, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0, -2.0]);
+        for (label, moved) in [("Aah", 2), ("Happy", 3)] {
+            words(&mut b, &[label.len() as u32 + 1]);
+            b.extend(label.as_bytes());
+            b.push(0);
+            floats(&mut b, &[0.5]);
+            for i in 0..12 {
+                b.extend((if i == moved { 2i16 } else { 0 }).to_le_bytes());
+            }
+        }
+        b
+    }
+
+    /// An actor with a head that has morphs, spawned with `headgear` on, its face (once it
+    /// has one) holding an open mouth and a smile.
+    fn faced_fixture(headgear: Option<FormId>) -> (App, Entity, TestFiles) {
+        let (mut app, actor, files) = spawn_fixture_with(
+            false,
+            equipped_with(headgear),
+            |dir| std::fs::write(dir.join("meshes/headpart.tri"), face_tri()).unwrap(),
+            |world| {
+                use fnv_actor::resolve::slot;
+                world.actors.races.get_mut(&OTHER).unwrap().head[0] = vec![RacePart { index: 0, model: Some("headpart.nif".into()), icon: None }];
+                for (id, slots) in [(HELMET, slot::HEAD | slot::HAIR), (HAT, slot::HAT)] {
+                    let mut a = world.actors.armors[&ARMOUR].clone();
+                    a.slots = slots;
+                    a.addons.clear();
+                    world.actors.armors.insert(id, a);
+                }
+            },
+        );
+        crate::lips::test_faces::insert(&mut app, "Aah=1,Happy=1");
+        crate::lips::test_faces::drive_once(&mut app);
+        (app, actor, files)
+    }
+
+    fn wear(app: &mut App, actor: Entity, headgear: Option<FormId>) {
+        let reference = app.world().get::<ActorRig>(actor).unwrap().reference;
+        app.world_mut().resource_mut::<SimState>().world.get(FormId(reference)).unwrap().inventory = Some(equipped_with(headgear));
+        app.world_mut().run_system_once(follow_inventory).unwrap();
+    }
+
+    /// The rig names the head shapes drawn now, and the face moves them: mouth and smile.
+    fn assert_face_moves(app: &App, actor: Entity) {
+        let head = dressed_part(app, actor, "head:head");
+        assert_eq!(head.len(), 1, "the head is drawn");
+        let rig = app.world().get::<LipRig>(actor).expect("a drawn head has a face rig");
+        assert!(rig.is_of(head));
+        assert_eq!(crate::lips::test_faces::moved(app), head);
+        let off = crate::lips::test_faces::offsets(app, &rig.shapes[0]);
+        assert_eq!(off, [[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0; 3], [0.0; 3]]);
+    }
+
+    fn assert_no_face(app: &App, actor: Entity) {
+        assert!(dressed_part(app, actor, "head:head").is_empty(), "the helmet covers the head");
+        assert!(app.world().get::<LipRig>(actor).is_none());
+        assert!(crate::lips::test_faces::moved(app).is_empty());
+    }
+
+    /// #9539: Sarah Lyons, drawn with her helmet on, took it off to talk and had no face rig.
+    #[test]
+    fn a_head_out_of_a_closed_helmet_gets_a_face_that_moves() {
+        let (mut app, actor, _files) = faced_fixture(Some(HELMET));
+        assert_no_face(&app, actor);
+        wear(&mut app, actor, None);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, actor);
+    }
+
+    /// #9539: a face rig never names head shapes that were taken off.
+    #[test]
+    fn a_face_rig_follows_the_headgear() {
+        let (mut app, actor, _files) = faced_fixture(None);
+        assert_face_moves(&app, actor);
+        let first = dressed_part(&app, actor, "head:head").to_vec();
+        // An open hat leaves the head as it is, and its face.
+        wear(&mut app, actor, Some(HAT));
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_eq!(dressed_part(&app, actor, "head:head"), first);
+        assert_face_moves(&app, actor);
+        // A closed helmet in its place: no head, no rig.
+        wear(&mut app, actor, Some(HELMET));
+        assert!(app.world().get_entity(first[0]).is_err());
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_no_face(&app, actor);
+        // The hat again: a new head.
+        wear(&mut app, actor, Some(HAT));
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, actor);
+        // On and off before the faces are looked at (they stand still in photo mode): the
+        // face made from the old head moves the new one.
+        let second = dressed_part(&app, actor, "head:head").to_vec();
+        wear(&mut app, actor, Some(HELMET));
+        wear(&mut app, actor, None);
+        assert_ne!(dressed_part(&app, actor, "head:head"), second);
+        crate::lips::test_faces::drive_once(&mut app);
+        assert_face_moves(&app, actor);
     }
 
     #[test]
