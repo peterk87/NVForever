@@ -191,6 +191,24 @@ fn eval_num(g: &mut Game<'_>, body: &str) -> f64 {
 }
 
 #[test]
+fn dense_locals_agree_with_first_declaration_for_sparse_and_duplicate_slots() {
+    use fnv_script::unit::{VarDecl, VarType};
+    let mut f = fixture();
+    let unit = &mut f.data.units[0];
+    for indices in [vec![], vec![1, 2, 3, 4], vec![1, 3, 3, 2], vec![2, 1, 2], vec![0, 1, 2, 0], vec![1, 1, 3, 65_535, 65_536]] {
+        unit.unit.variables = indices
+            .into_iter()
+            .enumerate()
+            .map(|(i, index)| VarDecl { index, name: format!("v{i}"), ty: VarType::Other(i.to_string()) })
+            .collect();
+        let mut types = super::LocalTypes::default();
+        for i in [2, 1, 3, 0, 4, 2, 65_535, 1, 0, 3] {
+            assert_eq!(types.get(unit, i), unit.var_type(i));
+        }
+    }
+}
+
+#[test]
 fn recursive_udf_and_reentrant_lambdas_work_without_ast_cloning() {
     let f = fixture();
     let mut g = game(&f);
