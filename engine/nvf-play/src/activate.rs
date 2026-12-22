@@ -738,7 +738,9 @@ impl TargetPicker<'_,'_,'_>{
         format!("pick: raw hit {:?}; boxes [{}]; set aside [{}]", hit.map(|h| (h.form_id.map(|id| format!("0x{id:08X}")), h.distance)), boxes.join(", "), aside.join(", "))
     });
     let raw_hit = hit;
-    let hit = pick::door_behind(hit, behind, |id| describe_once(id).is_some());
+    // Not through a barricade standing before the door: only a door inside the first
+    // hit's render box is promoted (#9056).
+    let hit = pick::door_behind(hit, behind, pick::box_exit(hit.and_then(|h| h.form_id), &bounds), |id| describe_once(id).is_some());
     // What is inside a container wins over it (an open locker's shelves, #3351), an item
     // over the activator it lies on (#3937), among the boxes the bed rule kept. When only
     // rough actor boxes remain, prefer the actor whose posed body segments are nearest the

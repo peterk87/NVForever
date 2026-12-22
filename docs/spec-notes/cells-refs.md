@@ -92,7 +92,13 @@ slab of its outside door (0x00130CFF), so the crosshair ray stopped on the build
 door could never be used [observed 2026-11-01, #1339]. When the ray's first hit cannot be
 activated, a door within 16 units behind it is the target (`pick::door_behind`) [design:
 the reach; the original's picking rule is not known]. Only doors are looked for, so items
-behind a wall stay out of reach. This may also be why the 2026-10-22 doors above were never
+behind a wall stay out of reach. And only a door inside the first hit's render box along
+the ray: the building encloses its own doorway, while boards nailed across a doorway are a
+reference of their own the ray leaves before it reaches the door, so a barricaded door is
+not offered through them (#9056, Evergreen Mills under Tale of Two Wastelands) [design;
+what the original offers there is [hypothesis], observer check
+9056-door-behind-barricade]. A first hit without a render box the ray enters (none drawn,
+or the eye inside it) promotes the door as before. This may also be why the 2026-10-22 doors above were never
 targeted; not retried.
 
 **Invisible walls do not take the crosshair.** The activation ray passes collision on
@@ -227,7 +233,8 @@ no game data was inspected for this change.
 entry distances even when that collision reference is not activatable. Before
 bounds selection, a usable DOOR collider within `DOOR_SLACK` (16 units) behind
 an unusable first collision can replace it, which also moves the bounds limit
-to that collider. Only the first different collision reference behind the face
+to that collider, provided the door's hit lies inside the first collision
+reference's render box along the ray (#9056). Only the first different collision reference behind the face
 is considered for that exception. XTEL does not bypass either limit. Therefore
 a DOOR with XTEL whose eligible bounds lie wholly behind a floor cannot be
 picked through that floor by the bounds fallback. It can still win through the

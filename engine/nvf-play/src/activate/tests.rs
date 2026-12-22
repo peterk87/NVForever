@@ -15,6 +15,7 @@ use fnv_world::{Cell, WorldIndex};
 
 mod creature_onactivate_tests;
 mod crosshair_bars_tests;
+mod crosshair_barricade_tests;
 mod crosshair_bed_item_tests;
 mod crosshair_prompt_tests;
 mod crosshair_sleeper_tests;

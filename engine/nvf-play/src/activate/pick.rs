@@ -50,12 +50,38 @@ pub const SURFACE_SLACK: f32 = 2.0;
 
 /// The collision hit the target is chosen from: the first hit, or a door found within
 /// [`DOOR_SLACK`] behind it when the first hit is not something the player can
-/// activate (`activatable`) and the door is.
-pub fn door_behind(first: Option<RayHit>, behind: Option<RayHit>, mut activatable: impl FnMut(u32) -> bool) -> Option<RayHit> {
+/// activate (`activatable`) and the door is, and the door lies inside the first hit's
+/// render box along the ray.
+///
+/// `first_exit` is where the ray leaves the first hit's render box (the farthest exit of
+/// its boxes), `None` when it has none the ray enters (no reference, no visual, or the eye
+/// inside the box). A building whose face stands before its own doorway encloses the door:
+/// the ray is still inside the building's box when it reaches the slab (#1339). Boards
+/// nailed across a doorway are a reference of their own, a few units deep, standing
+/// before the door: the ray has left their box before it reaches the door, and the door
+/// stays behind them (#9056: Evergreen Mills, a barricaded door offered Close through
+/// the boards) [design; that the original refuses the pick through a barricade is
+/// [hypothesis], observer check docs/handoff/observer-checks/9056-door-behind-barricade.md].
+/// Without a box to judge by, the door is promoted as before.
+pub fn door_behind(first: Option<RayHit>, behind: Option<RayHit>, first_exit: Option<f32>, mut activatable: impl FnMut(u32) -> bool) -> Option<RayHit> {
     match (first, behind) {
-        (Some(f), Some(b)) if b.distance <= f.distance + DOOR_SLACK && !f.form_id.is_some_and(&mut activatable) && b.form_id.is_some_and(&mut activatable) => Some(b),
+        (Some(f), Some(b))
+            if b.distance <= f.distance + DOOR_SLACK
+                && first_exit.is_none_or(|exit| b.distance <= exit)
+                && !f.form_id.is_some_and(&mut activatable)
+                && b.form_id.is_some_and(&mut activatable) =>
+        {
+            Some(b)
+        }
         (f, _) => f,
     }
+}
+
+/// Where the ray leaves `id`'s render boxes (the farthest exit among them), for
+/// [`door_behind`]; `None` when the ray enters none of them.
+pub fn box_exit(id: Option<u32>, boxes: &[BoxSpan]) -> Option<f32> {
+    let id = id?;
+    boxes.iter().filter(|b| b.0 == id).map(|b| b.2).reduce(f32::max)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -887,13 +913,38 @@ mod tests {
         let at = |id: u32, distance: f32| Some(RayHit { form_id: Some(id), distance });
         let usable = |id: u32| id != wall;
         // The Nipton town hall: its mesh at 89.2, the door 8.5 behind it.
-        assert_eq!(door_behind(at(wall, 89.2), at(door, 97.7), usable), at(door, 97.7));
+        assert_eq!(door_behind(at(wall, 89.2), at(door, 97.7), None, usable), at(door, 97.7));
         // Too far behind, or the first hit is usable itself: the first hit stands.
-        assert_eq!(door_behind(at(wall, 50.0), at(door, 50.0 + DOOR_SLACK + 1.0), usable), at(wall, 50.0));
-        assert_eq!(door_behind(at(crate_, 40.0), at(door, 45.0), usable), at(crate_, 40.0));
+        assert_eq!(door_behind(at(wall, 50.0), at(door, 50.0 + DOOR_SLACK + 1.0), None, usable), at(wall, 50.0));
+        assert_eq!(door_behind(at(crate_, 40.0), at(door, 45.0), None, usable), at(crate_, 40.0));
         // Ground (no reference) counts as not usable; nothing behind leaves it.
-        assert_eq!(door_behind(Some(RayHit { form_id: None, distance: 30.0 }), at(door, 35.0), usable), at(door, 35.0));
-        assert_eq!(door_behind(at(wall, 89.2), None, usable), at(wall, 89.2));
+        assert_eq!(door_behind(Some(RayHit { form_id: None, distance: 30.0 }), at(door, 35.0), None, usable), at(door, 35.0));
+        assert_eq!(door_behind(at(wall, 89.2), None, None, usable), at(wall, 89.2));
+    }
+
+    /// #9056 and #1339 together: a building's box encloses the doorway behind its face,
+    /// so the door is promoted; boards nailed before a door are a box of their own that
+    /// the ray leaves before it reaches the door, so the boards stand and the door is not
+    /// offered through them.
+    #[test]
+    fn a_door_behind_a_barricade_is_not_picked_through_it() {
+        let (building, boards, door) = (1, 4, 2);
+        let at = |id: u32, distance: f32| Some(RayHit { form_id: Some(id), distance });
+        let usable = |id: u32| id == door;
+        // The building: its box entered at 60, left far behind the door (at 400).
+        let boxes = [(building, 60.0, 400.0, false), (door, 96.0, 99.0, false)];
+        assert_eq!(box_exit(Some(building), &boxes), Some(400.0));
+        assert_eq!(door_behind(at(building, 89.2), at(door, 97.7), box_exit(Some(building), &boxes), usable), at(door, 97.7));
+        // Evergreen Mills: boards hit at 135, their box 133-137, the door's slab at 145.
+        let boxes = [(boards, 133.0, 137.0, false), (door, 144.0, 150.0, false)];
+        assert_eq!(door_behind(at(boards, 135.0), at(door, 145.0), box_exit(Some(boards), &boxes), usable), at(boards, 135.0));
+        // The boards drawn as two meshes: the farther exit counts.
+        let boxes = [(boards, 133.0, 137.0, false), (boards, 134.0, 146.0, false)];
+        assert_eq!(box_exit(Some(boards), &boxes), Some(146.0));
+        assert_eq!(door_behind(at(boards, 135.0), at(door, 145.0), box_exit(Some(boards), &boxes), usable), at(door, 145.0));
+        // No box for the first hit (none, or no reference): promoted as before.
+        assert_eq!(box_exit(Some(boards), &[]), None);
+        assert_eq!(box_exit(None, &boxes), None);
     }
 
     /// #3664: a collision hit on body A behind body B's rough render box picks A, while
