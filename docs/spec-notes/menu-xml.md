@@ -85,6 +85,14 @@ own rules are not known]:
   `include` or `template`), those trailing elements are hoisted onto the enclosing parent
   so they are not dropped as unknown operators (explicitly closed traits keep unknown
   inner tags inside the trait and still warn);
+- [hypothesis] an element that is no operator (a trait, tile, `include` or `template`)
+  written inside an operator that stands directly in a tile, or at the top of a prefab,
+  rather than inside a trait, is kept on that tile after the operator, with a warning; the
+  operator itself stays as it was (`xml::take_traits_out_of_tile_operator`). Kill Feed
+  (ESPless)'s `combatlog.xml` puts a `<_KF_Attacker>` inside such an `<add>` in each of its
+  ten feed rows [observed: player report R-WKRV6QE8 log, #9042]; dropping it left the rows
+  without that trait. Inside a trait an operator's non-operator element is still dropped
+  with `is no operator`. Observer check 9042-trait-in-tile-level-operator;
 - what is still open at the end of a file is closed there (each included file is read
   on its own, so this stays inside the include);
 - a start tag cut short by `<` ends there: open when the cutting tag is its own closing

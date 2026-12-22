@@ -2904,3 +2904,24 @@ fn missing_builtin_string_trait_target_matches_standard_omitted_string_traits_on
         assert_eq!(ui.missing_builtin_string_trait_target("globals()/string", count), None);
     }
 }
+
+#[test]
+fn a_feed_rows_trait_inside_a_tile_level_add_is_kept_on_the_row() {
+    // Synthetic, shaped like Kill Feed (ESPless)'s `combatlog.xml` rows (#9042): the row's
+    // `<_KF_Attacker>` is written inside an `<add>` that stands in the tile, in no trait.
+    let src = MemSource::default().with("feed.xml", r#"<menu name="Feed">
+      <rect name="Row1">
+        <add>
+          <_KF_Attacker>Raider</_KF_Attacker>
+        </add>
+        <text name="Attacker"><string><copy src="parent()" trait="_KF_Attacker"/></string></text>
+      </rect>
+    </menu>"#);
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "feed.xml").unwrap();
+    ui.update();
+    assert_eq!(ui.get_string("Feed/Row1/_KF_Attacker").as_deref(), Some("Raider"));
+    assert_eq!(ui.get_string("Feed/Row1/Attacker/string").as_deref(), Some("Raider"));
+    assert!(!ui.warnings.iter().any(|w| w.contains("is no operator")), "{:?}", ui.warnings);
+    assert!(ui.warnings.iter().any(|w| w.contains("<_KF_Attacker> inside <add>")), "{:?}", ui.warnings);
+}
