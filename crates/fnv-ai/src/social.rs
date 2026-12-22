@@ -833,7 +833,7 @@ impl Ai {
 
     /// `starter` and `partner` are close: the conversation starts.
     fn chat_start(&mut self, game: &mut Game, starter: FormId, partner: FormId, away: f32) -> bool {
-        let Ok(line) = game.start_actor_conversation(starter, partner, None) else { return false };
+        let Ok(line) = game.start_ai_conversation(starter, partner, None) else { return false };
         for (who, with) in [(starter, partner), (partner, starter)] {
             if let Some(a) = self.agents.get_mut(&who) {
                 a.chat = Some(Chat::Talking { with });

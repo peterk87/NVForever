@@ -1163,6 +1163,19 @@ stage +1), and only Tom's answer from that topic (INFO 0A0574FE, Goodbye, at atr
 stage 1) sets the stage 3 his CG04TomHoldenDeathRun needs; before, Tom never answered
 and never ran].
 
+- **The player's talk ends the AI's conversations** [hypothesis, #9090]: a conversation
+  between actors that the AI started (a Dialogue package's, `Game::start_ai_conversation`
+  or `say_package_line`; a chat, §5.2) ends when the player talks to either side: the line
+  being said is cut without its end script (`ended::CUT`, `Game::open_dialogue`). Talking
+  to the side that speaks did so already, as its greeting cuts its own line; the listener
+  did not. TTW's water standoff (FFEU03, `FFEU03NPC1Dialogue`): the player talked one
+  settler into sharing while the other spoke, and their talk went on to its seventh line
+  ("You're not taking our water!", INFO 0x0A0320FB), whose end script starts the fight. The
+  persuasion's `EvaluatePackage` cannot end it: the package's conditions (GetStage,
+  `enc3Scene == 1`) do not read the outcome [observed: `fnvtool esm decode`, Fallout3.esm].
+  A script's conversation (StartConversation) goes on: a quest may wait on its lines' end
+  scripts. Not checked against the original.
+
 ### 5.2 Actors who talk on their own (`fnv_ai::social`)
 
 Two behaviours, each allowed by the actor's current package ("Enable Fallout Behavior":

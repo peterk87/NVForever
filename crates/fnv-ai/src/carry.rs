@@ -3351,7 +3351,7 @@ impl Ai {
         // A conversation with another actor, or with a talking activator, which speaks
         // for its talking actor (`Game::start_actor_conversation`): said in the world.
         if talk.target != FormId::PLAYER_REF {
-            match game.start_actor_conversation(actor, talk.target, talk.topic) {
+            match game.start_ai_conversation(actor, talk.target, talk.topic) {
                 Ok(line) => {
                     self.agents.get_mut(&actor).expect("listed").talk = Some(Talking::Speaking);
                     self.log(game, actor, AiEvent::Talk { package, target: talk.target, line, away, say_to: false, greeting: false });

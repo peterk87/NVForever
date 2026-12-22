@@ -3362,6 +3362,52 @@ fn a_package_say_to_line_leads_on_to_the_reply() {
     assert_eq!(said(&h), vec![(a, K_OPEN)], "a scripted SayTo is one line");
 }
 
+/// #9090: the player's talk with the listener of a conversation between actors that the AI
+/// started ends it (TTW's water standoff: the player talked to one settler while the other
+/// spoke, and their Dialogue package talk went on to its fight line after the player had
+/// settled it), the line cut without its end script; a script's conversation
+/// (StartConversation) goes on. (Talking to the speaker cut its line before: its greeting
+/// is a line of its own.)
+#[test]
+fn the_players_talk_ends_an_ai_conversation_but_not_a_scripts() {
+    let f = fixture();
+    let (a, b) = (actor(), FormId(NPC2_REF));
+    let mut g = game(&f);
+    assert_eq!(g.start_ai_conversation(a, b, Some(FormId(T_ARGUE))), Ok(FormId(K_OPEN)));
+    assert!(g.start_dialogue(b, None).is_ok());
+    assert!(!g.in_actor_conversation(a), "{:?}", g.speech);
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { reason: "cut", .. })));
+    g.end_dialogue();
+    for _ in 0..2_000 {
+        g.tick();
+    }
+    assert!(!g.events.iter().any(|e| matches!(e.kind, EventKind::LineStarted { info, .. } if info == FormId(K_REPLY))), "the talk does not go on");
+
+    let mut h = game(&f);
+    assert_eq!(h.start_actor_conversation(a, b, Some(FormId(T_ARGUE))), Ok(FormId(K_OPEN)));
+    assert!(h.start_dialogue(b, None).is_ok());
+    assert!(h.in_actor_conversation(a), "a script's conversation goes on");
+}
+
+/// #9090: an AI conversation that ends on its own leaves no talker behind in
+/// `Game::ai_talkers`, so the set does not grow with every chat that ran to its end.
+#[test]
+fn an_ai_conversation_that_ends_on_its_own_leaves_no_talkers() {
+    let f = fixture();
+    let (a, b) = (actor(), FormId(NPC2_REF));
+    let mut g = game(&f);
+    assert_eq!(g.start_ai_conversation(a, b, Some(FormId(T_ARGUE))), Ok(FormId(K_OPEN)));
+    assert!(g.ai_talkers.contains(&a) && g.ai_talkers.contains(&b));
+    for _ in 0..4_000 {
+        g.tick();
+        if !g.in_actor_conversation(a) {
+            break;
+        }
+    }
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { .. })), "{:?}", g.speech);
+    assert!(g.ai_talkers.is_empty(), "{:?}", g.ai_talkers);
+}
+
 #[test]
 fn actors_talk_to_each_other_only_with_conversation_lines() {
     let f = fixture();

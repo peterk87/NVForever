@@ -3466,6 +3466,11 @@ pub struct Game<'a> {
     /// Actors a script's StartConversation with allowMovement 1 lets go on moving while
     /// they talk to each other ([`Game::conversation_moves`]); not saved.
     pub moving_talkers: BTreeSet<FormId>,
+    /// Actors in a conversation between actors that the AI started (a Dialogue package, a
+    /// chat: [`Game::start_ai_conversation`], [`Game::say_package_line`]), not a script:
+    /// the player's talk with either side ends it ([`Game::open_dialogue`], #9090); not
+    /// saved.
+    pub ai_talkers: BTreeSet<FormId>,
     /// Co-op: the actors in a conversation with any player now (the engine sets it each
     /// frame, nvf-play `coop_talk`; empty outside a session). Only the players' hits
     /// hurt them meanwhile, or nobody's ([`Game::coop_talk_kill`]; `combat::talk_guard`).
@@ -5000,6 +5005,7 @@ impl<'a> Game<'a> {
             conversation_result_line: None,
             say_to_unsaid: Vec::new(),
             moving_talkers: BTreeSet::new(),
+            ai_talkers: BTreeSet::new(),
             coop_talking: BTreeSet::new(),
             coop_host_talks: BTreeMap::new(),
             conversation_held: BTreeMap::new(),
@@ -9917,7 +9923,7 @@ impl<'a> Game<'a> {
                 let s = self.speech.remove(k);
                 self.emit(EventKind::LineEnded { speaker, info: s.info, cut: true });
                 if let (Some(lines), Some(target)) = (s.conversation, s.target) {
-                    self.emit(EventKind::ActorConversationEnded { speaker, target, reason: crate::dialogue::ended::CUT, lines });
+                    self.actor_conversation_ended(speaker, target, crate::dialogue::ended::CUT, lines);
                 }
             }
         }
@@ -10011,7 +10017,7 @@ impl<'a> Game<'a> {
                 }
             }
             if let (Some(lines), Some(target)) = (s.conversation, s.target) {
-                self.emit(EventKind::ActorConversationEnded { speaker, target, reason: crate::dialogue::ended::CUT, lines });
+                self.actor_conversation_ended(speaker, target, crate::dialogue::ended::CUT, lines);
             }
         }
     }
@@ -10215,6 +10221,7 @@ impl<'a> Game<'a> {
             if let Some(s) = self.speech.iter_mut().find(|s| s.speaker == speaker && s.info == info) {
                 s.leads_on = true;
             }
+            self.ai_talkers.extend([speaker, target]);
         }
         Some(info)
     }
