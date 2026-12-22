@@ -603,7 +603,10 @@ struct Said {
 fn said_now(g: &Game, sim: &SimState) -> Vec<Said> {
     let hosts: Vec<FormId> = g.speech.iter().filter(|s| s.remote).map(|s| s.speaker).collect();
     let mut out: Vec<Said> =
-        g.speech.iter().filter(|s| s.remote || !hosts.contains(&s.speaker)).map(|s| Said { speaker: s.speaker, place: s.place(), through: s.through.is_some(), intercom: s.through.is_some(), info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d }).collect();
+        g.speech.iter().filter(|s| s.remote || !hosts.contains(&s.speaker)).map(|s| {
+            let through = said_through_activator(g, s);
+            Said { speaker: s.speaker, place: s.place(), through, intercom: through, info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d }
+        }).collect();
     if let Some((c, line)) = g.dialogue.as_ref().and_then(|c| Some((c, c.line.as_ref()?))) {
         let order = g.data.infos.get(&line.info).map(|d| d.response_order()).unwrap_or_default();
         if let Some(&r) = order.get(line.response) {
@@ -611,6 +614,15 @@ fn said_now(g: &Game, sim: &SimState) -> Vec<Said> {
         }
     }
     out
+}
+
+/// Whether a Say or SayTo line is heard through a talking activator: said through one
+/// (`Speech::through`), or said by one itself (a script's `IntercomRef.Say …`, issue
+/// #9497: Dad's lines over Project Purity's intercoms and its pipe loudspeaker, TTW). Such
+/// a line has no distance attenuation ([`line_gain`]) and plays through the intercom EQ,
+/// as a line said through one does.
+pub fn said_through_activator(g: &Game, s: &Speech) -> bool {
+    s.through.is_some() || g.is_talking_activator(s.speaker)
 }
 
 /// What to do about one speaker's sound this frame.
@@ -1726,6 +1738,63 @@ end
 
         let vs = app.world().resource::<VoiceState>();
         (reported_gain, pan_gains, mod_db, vs.started, vs.unheard)
+    }
+
+    /// A talking activator that says a line itself (TTW's Project Purity intercoms and
+    /// pipe loudspeaker, issue #9497) is heard as a line said through one: no distance
+    /// fall-off and the intercom EQ. An actor's own line is not.
+    #[test]
+    fn a_talking_activator_saying_a_line_itself_is_heard_through_it() {
+        use fnv_esm::raw::{write_subrecords, Subrecord};
+        use fnv_game::game::LineLook;
+        fn sub(sig: &[u8; 4], data: impl Into<Vec<u8>>) -> Subrecord {
+            Subrecord { sig: *sig, data: data.into(), extended: false }
+        }
+        fn record(sig: &[u8; 4], id: u32, subs: &[Subrecord]) -> Vec<u8> {
+            let body = write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &0u32.to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        }
+        fn top(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), sig, &[0; 4], &[0; 8], body].concat()
+        }
+        let header = [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat();
+        let bytes = [
+            record(b"TES4", 0, &[sub(b"HEDR", header)]),
+            top(b"NPC_", &[record(b"NPC_", 7, &[sub(b"EDID", b"Player\0")]), record(b"NPC_", 0x801, &[sub(b"EDID", b"Dad\0")])].concat()),
+            top(b"TACT", &record(b"TACT", 0x800, &[sub(b"EDID", b"MQ05PipeSpeakerActivator\0")])),
+        ]
+        .concat();
+        let plugin = fnv_esm::Plugin::parse(&bytes, "TactTest.esm".into()).unwrap();
+        let mut state = ScriptState::over_plugins(&[plugin]);
+        let game = &mut state.rt.as_mut().unwrap().game;
+        let (speaker_ref, actor_ref) = (FormId(0xff00_0201), FormId(0xff00_0202));
+        game.world.place_as(speaker_ref, FormId(0x800), None, [0.0; 3], [0.0; 3]).unwrap();
+        game.world.place_as(actor_ref, FormId(0x801), None, [0.0; 3], [0.0; 3]).unwrap();
+        let line = |speaker: FormId, through: Option<FormId>| Speech {
+            speaker,
+            target: None,
+            topic: FormId(0x400),
+            info: FormId(0x401),
+            remaining: 1.0,
+            say_to: false,
+            greeting: false,
+            farewell: false,
+            conversation: None,
+            earlier_topics: Vec::new(),
+            hello: false,
+            look: LineLook::Both,
+            response: 0,
+            force_subtitles: false,
+            two_d: false,
+            end_ran: false,
+            remote: false,
+            leads_on: false,
+            through,
+        };
+        assert!(game.is_talking_activator(speaker_ref));
+        assert!(said_through_activator(game, &line(speaker_ref, None)), "the activator speaking itself");
+        assert!(said_through_activator(game, &line(actor_ref, Some(speaker_ref))), "an actor through the activator");
+        assert!(!said_through_activator(game, &line(actor_ref, None)), "an actor in the room");
     }
 
     #[test]

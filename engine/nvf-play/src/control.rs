@@ -1874,7 +1874,7 @@ pub(crate) fn add_detached_camera(app: &mut App) {
         switch(
             "detached-camera-weapon-out",
             "360 with the weapon out",
-            "Experimental. On: with your weapon out you turn to run whichever way you push too, and face the camera's way to aim or fire. Off: you face where the camera looks.",
+            "Experimental. On: weapon out, you run the way you push and face the camera's way to aim or fire. Off: you face where the camera looks.",
             |w| w.resource::<DetachedCamera>().weapon_out,
             |w, on| w.resource_mut::<DetachedCamera>().weapon_out = on,
         ),

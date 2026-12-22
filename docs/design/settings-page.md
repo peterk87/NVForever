@@ -678,7 +678,7 @@ pause menu: inspect: window 12 lines, 12 drawn
 pause menu: settings window of 12 lines
 pause menu: settings list 1101 wide from 90 in a view 1707 wide, band 60-1257
 settings: 103 notes checked, 0 over the budget (200 characters)
-settings: 103 notes checked, 0 over the budget (200 characters, two lines)
+settings: 103 notes checked, 0 over the budget (200 characters, two lines; language en)
 settings: 103 rows laid out, 0 cut to fit (a list 1036 units wide in a 16:9 view)
 pause menu: the keys in the search box
 pause menu: search open

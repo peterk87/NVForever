@@ -1433,6 +1433,38 @@ fn write(path: &Path, states: &[(&str, String)]) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Every shipped language's words keep the notes' budget (#9471): a translation of English
+    /// within [`NOTE_BUDGET`] characters stays within it too. Translations are written to the
+    /// English text's meaning, not its length, and the English notes are already near the
+    /// budget; the pause menu checks the two lines at the page's width in its fonts, which are
+    /// game data (the smoke scenario `settings-note-budget-languages`).
+    #[test]
+    fn every_languages_translations_keep_the_notes_budget() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lang");
+        let mut over = Vec::new();
+        let mut files = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "toml") {
+                continue;
+            }
+            files += 1;
+            let text = std::fs::read_to_string(&path).unwrap();
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            let Some(words) = table.get("words").and_then(|w| w.as_table()) else { continue };
+            for (english, shown) in words {
+                let Some(shown) = shown.as_str() else { continue };
+                if english.chars().count() <= NOTE_BUDGET {
+                    if let Some(reason) = note_over_budget(shown).filter(|r| r.contains("characters")) {
+                        over.push(format!("{}: \"{english}\": {reason}", path.file_name().unwrap().to_string_lossy()));
+                    }
+                }
+            }
+        }
+        assert!(files >= 8, "the shipped languages are in {}", dir.display());
+        assert!(over.is_empty(), "{} translations over the notes' budget:\n{}", over.len(), over.join("\n"));
+    }
+
     #[derive(Resource, Default)]
     struct ProbeEvents(Vec<(String, bool, bool)>);
 

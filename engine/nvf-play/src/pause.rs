@@ -7259,7 +7259,9 @@ fn check_page_text(world: &mut World, f: &Faces) {
             warn!("settings: note of `{}` over the budget: {reason}", s.key);
         }
     }
-    info!("settings: {} notes checked, {bad} over the budget ({} characters, two lines)", list.len(), crate::settings::NOTE_BUDGET);
+    // The language measured, so a check run per language (settings-note-budget-languages, #9471)
+    // can tell its lines apart.
+    info!("settings: {} notes checked, {bad} over the budget ({} characters, two lines; language {})", list.len(), crate::settings::NOTE_BUDGET, fnv_util::words::language());
 }
 
 /// The settings list's place, logged when it changes (a new window size, a translated rail):

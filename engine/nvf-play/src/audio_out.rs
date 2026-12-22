@@ -2280,6 +2280,58 @@ mod tests {
         assert_eq!(volumes.0.meters.heard[SoundCategory::Voice.index()].load(Ordering::Relaxed), 0);
     }
 
+    /// Issue #9522 (a crash right after the music volume was dragged in the pause menu): every
+    /// volume row of the settings page moved across its whole range and back, a step at a time
+    /// as a drag moves it, while music and every other category mix on another thread, as the
+    /// audio thread does. Each value lands in [`SoundVolumes`], the mix stays finite and within
+    /// [0, 1], and nothing panics on either side.
+    #[test]
+    fn volume_rows_swept_across_their_range_while_music_plays() {
+        let mut app = App::new();
+        let volumes = SoundVolumes::default();
+        app.insert_resource(volumes.clone());
+        register_settings(&mut app);
+        let mut mixers = Vec::new();
+        let mut gains = Vec::new();
+        for c in SoundCategory::ALL {
+            let (mixer, source) = rodio::mixer::mixer(NonZero::new(CHANNELS).unwrap(), NonZero::new(RATE).unwrap());
+            mixer.add(ones(RATE as usize * 4));
+            mixers.push(mixer);
+            gains.push(Gain::new(source, volumes.clone(), c));
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mixing = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                let mut frames = 0u64;
+                while !stop.load(Ordering::Relaxed) || frames < 4096 {
+                    for g in &mut gains {
+                        let s = g.next().expect("a category's mixer never ends");
+                        assert!(s.is_finite() && (0.0..=1.0).contains(&s), "{s}");
+                    }
+                    frames += 1;
+                }
+                frames
+            })
+        };
+        let keys = ["volume-master", "volume-music", "volume-footstep", "volume-voice", "volume-effects", "volume-radio"];
+        for key in keys {
+            let i = app.world().resource::<crate::settings::Settings>().index(key).unwrap_or_else(|| panic!("{key} is a row"));
+            let up = (0..=20).map(|k| k as f32 * 0.05);
+            let down = (0..=20).rev().map(|k| k as f32 * 0.05);
+            for v in up.chain(down).chain([0.6, 1.0]) {
+                let set = crate::settings::set_slider(app.world_mut(), i, v).unwrap_or_else(|| panic!("{key} takes {v}"));
+                assert!((set - v).abs() < 1e-4, "{key}: {set} for {v}");
+                let s = app.world().resource::<crate::settings::Settings>().list()[i];
+                assert!(((s.slider.unwrap().get)(app.world()) - v).abs() < 1e-4, "{key} holds {v}");
+            }
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(mixing.join().expect("the mixing thread never panics") >= 4096);
+        assert_eq!(volumes.get(SoundCategory::Music), 1.0);
+        drop(mixers);
+    }
+
     #[test]
     fn a_category_turned_down_is_heard_but_not_audible() {
         let volumes = SoundVolumes::default();

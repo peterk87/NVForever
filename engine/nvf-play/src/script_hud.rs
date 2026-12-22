@@ -354,7 +354,7 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
         let reach = g.tweaks.subtitle_distance;
         // Heard where it is said: through a talking activator, at the activator, with no
         // distance attenuation (`crate::voice::subtitle_in_reach`).
-        let heard = crate::voice::audible_line(sim, player, s.place(), s.through.is_some(), (reach > 0.0).then_some(reach));
+        let heard = crate::voice::audible_line(sim, player, s.place(), crate::voice::said_through_activator(g, s), (reach > 0.0).then_some(reach));
         let forced = g.always_subtitles(s.speaker) || s.force_subtitles;
         if !heard && !forced && !s.two_d {
             continue;
@@ -393,12 +393,19 @@ fn subtitles(hud: &ScriptHud, g: &fnv_game::Game<'_>, sim: &SimState, player: Op
         crate::hud_probe::add(crate::hud_probe::K::SubStrings, 1);
         crate::hud_probe::add(crate::hud_probe::K::SubBytes, subs.last().map_or(0, String::len) as u64);
         if !talking && drawn {
-            if g.tweaks.subtitle_names {
-                crate::hud_probe::add(crate::hud_probe::K::SubStrings, 1);
-                crate::hud_probe::add(crate::hud_probe::K::SubBytes, (who.len() + 2 + text.len()) as u64);
-            }
-            // The player's tweak names the speaker [design: docs/design/tweaks.md].
-            on_screen.push(if g.tweaks.subtitle_names { format!("{who}: {text}") } else { text });
+            // The player's tweak names the speaker [design: docs/design/tweaks.md], by the
+            // name the data or a script gives it, never its Editor ID: a nameless speaker
+            // (TTW's `MQ05PipeSpeakerActivator`, a talking activator with no FULL, #9497)
+            // is drawn without a name.
+            let named = if g.tweaks.subtitle_names { sim.ref_shown_name(Some(g), s.speaker.0) } else { None };
+            on_screen.push(match named {
+                Some(name) => {
+                    crate::hud_probe::add(crate::hud_probe::K::SubStrings, 1);
+                    crate::hud_probe::add(crate::hud_probe::K::SubBytes, (name.len() + 2 + text.len()) as u64);
+                    format!("{name}: {text}")
+                }
+                None => text,
+            });
         }
     }
     // The response being said in the conversation with the player: drawn by the dialogue
