@@ -309,13 +309,17 @@ pub fn ops_of(nodes: &[Node], string: &dyn Fn(&str) -> Option<String>, warn: &mu
 }
 
 pub(crate) fn ops_of_with(nodes: &[Node], string: &dyn Fn(&str, bool) -> Option<String>, warn: &mut dyn FnMut(String), string_trait: bool) -> Vec<Op> {
-    let mut ops = Vec::new();
     let first_op = nodes.iter().position(|n| matches!(n, Node::Element(_))).unwrap_or(nodes.len());
     let (lead, rest) = nodes.split_at(first_op);
-    if lead.iter().any(|n| match n {
+    let has_lead = lead.iter().any(|n| match n {
         Node::Text(t) => !t.trim().is_empty(),
         _ => true,
-    }) {
+    });
+    // Many menu traits have just one operator. Keep the backing storage
+    // proportional to the expression, even on a heavily repeated template.
+    let n = (rest.len() + usize::from(has_lead)).min(4);
+    let mut ops = Vec::with_capacity(n);
+    if has_lead {
         ops.push(Op { kind: OpKind::Copy, arg: literal_arg(lead, string, string_trait) });
     }
     for n in rest {

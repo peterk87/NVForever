@@ -95,63 +95,84 @@ pub(super) fn spanned_tokens(line: &str) -> (Vec<Tok>, Vec<std::ops::Range<usize
     (toks, spans)
 }
 
+// Word characters are all ASCII. These byte counts always end at a character
+// boundary, even when followed by non-ASCII punctuation or an accented letter.
+fn word_len(s: &str) -> usize {
+    s.bytes().take_while(|&b| word_char(char::from(b))).count()
+}
+
+// The input starts with the opening quote. An unterminated string consumes the
+// rest of its line, just as it does in both source grammars.
+fn quoted(s: &str) -> (&str, usize) {
+    let body = &s[1..];
+    match body.find('"') {
+        Some(end) => (&body[..end], end + 2),
+        None => (body, s.len()),
+    }
+}
+
 fn tokens_at(line: &str, mut spans: Option<&mut Vec<std::ops::Range<usize>>>) -> Vec<Tok> {
-    let cs: Vec<char> = line.chars().collect();
     let mut out: Vec<Tok> = Vec::new();
     let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
+    while i < line.len() {
+        let rest = &line[i..];
+        let c = rest.chars().next().unwrap();
         if c.is_whitespace() || c == ',' {
-            i += 1;
+            i += c.len_utf8();
             continue;
         }
         let start = i;
-        let two: String = cs[i..(i + 2).min(cs.len())].iter().collect();
-        let (kind, len) = if c == '"' {
-            let end = cs[i + 1..].iter().position(|&q| q == '"').map(|p| i + 1 + p);
-            let text: String = cs[i + 1..end.unwrap_or(cs.len())].iter().collect();
-            i = end.map(|e| e + 1).unwrap_or(cs.len());
-            // `"Name".Function`: a quoted name right before a dot is the call's reference,
-            // one word that keeps the quotes (`Gen::form` reads them) [observed: Veronica
-            // Outfit Replacer.esp ships `"E32A9".GetItemCount …` with compiled bytes calling
-            // it on 0x000E32A9, #2275].
-            if end.is_some() && cs.get(i) == Some(&'.') && cs.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
-                let n = cs[i..].iter().take_while(|&&w| word_char(w)).count();
-                let rest: String = cs[i..i + n].iter().collect();
-                out.push(Tok { kind: Kind::Word, text: format!("\"{text}\"{rest}") });
-                i += n;
-                if let Some(spans) = spans.as_mut() { spans.push(start..i); }
-                continue;
+        let (kind, text) = if c == '"' {
+            let (body, n) = quoted(rest);
+            i += n;
+            // Keep the quotes on a reference such as "E32A9".GetItemCount (#2275).
+            let tail = &line[i..];
+            if tail.starts_with('.') && tail.as_bytes().get(1).is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_') {
+                i += word_len(tail);
+                (Kind::Word, &line[start..i])
+            } else {
+                (Kind::Str, body)
             }
-            out.push(Tok { kind: Kind::Str, text });
-            if let Some(spans) = spans.as_mut() { spans.push(start..i); }
-            continue;
-        } else if matches!(two.as_str(), "==" | "!=" | "<=" | ">=" | "&&" | "||") {
-            (Kind::Op, 2)
-        } else if "<>+-*/%".contains(c) {
-            (Kind::Op, 1)
-        } else if c == '(' {
-            (Kind::Open, 1)
-        } else if c == ')' {
-            (Kind::Close, 1)
+        } else if matches!(rest.get(..2), Some("==" | "!=" | "<=" | ">=" | "&&" | "||")) {
+            i += 2;
+            (Kind::Op, &line[start..i])
         } else if word_char(c) {
-            let n = cs[i..].iter().take_while(|&&w| word_char(w)).count();
-            let text: String = cs[i..i + n].iter().collect();
+            i += word_len(rest);
+            let text = &line[start..i];
             if let Some(prev) = out.last_mut() {
                 if prev.kind == Kind::Word && prev.text.ends_with('.') && !is_number(&prev.text) && (c.is_ascii_alphabetic() || c == '_') {
-                    prev.text.push_str(&text);
-                    i += n;
+                    prev.text.push_str(text);
                     if let Some(spans) = spans.as_mut() { spans.last_mut().unwrap().end = i; }
                     continue;
                 }
             }
-            (Kind::Word, n)
+            (Kind::Word, text)
         } else {
-            (Kind::Punct, 1)
+            let kind = match c {
+                '<' | '>' | '+' | '-' | '*' | '/' | '%' => Kind::Op,
+                '(' => Kind::Open,
+                ')' => Kind::Close,
+                _ => Kind::Punct,
+            };
+            i += c.len_utf8();
+            (kind, &line[start..i])
         };
-        out.push(Tok { kind, text: cs[i..i + len].iter().collect() });
-        i += len;
+        out.push(Tok { kind, text: text.to_owned() });
         if let Some(spans) = spans.as_mut() { spans.push(start..i); }
+    }
+    // The caller slices the original line by character offsets. Convert in one
+    // forward pass only for callers requesting spans on a non-ASCII line.
+    if let Some(spans) = spans {
+        if !line.is_ascii() {
+            let (mut pos, mut chars) = (0, 0);
+            for span in spans {
+                chars += line[pos..span.start].chars().count();
+                let start = chars;
+                chars += line[span.clone()].chars().count();
+                pos = span.end;
+                *span = start..chars;
+            }
+        }
     }
     out
 }
@@ -200,8 +221,13 @@ pub fn lines(src: &str, long: &mut Vec<usize>) -> Vec<Line> {
     let mut in_block = false;
     for (n, raw) in src.split('\n').enumerate() {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
-        let owned = block_comments(raw, &mut in_block);
-        let raw = owned.as_str();
+        let owned;
+        let raw = if in_block || raw.contains("/*") {
+            owned = block_comments(raw, &mut in_block);
+            owned.as_str()
+        } else {
+            raw
+        };
         if raw.chars().count() > MAX_LINE {
             long.push(n + 1);
         }
@@ -234,14 +260,15 @@ pub fn join_open_conditions(lines: Vec<Line>) -> Vec<Line> {
         let starts = |p: &str| l.text.starts_with(p);
         if open > 0 && (starts("||") || starts("&&") || starts(")")) {
             if let Some(prev) = out.last_mut() {
-                prev.text = format!("{} {}", prev.text, l.text);
+                prev.text.push(' ');
+                prev.text.push_str(&l.text);
                 prev.toks = tokens(&prev.text);
                 open += depth(&l.text);
                 continue;
             }
         }
-        let head = l.toks.first().map(|t| t.text.to_ascii_lowercase());
-        open = if matches!(head.as_deref(), Some("if" | "elseif")) { depth(&l.text) } else { 0 };
+        let condition = l.toks.first().is_some_and(|t| t.text.eq_ignore_ascii_case("if") || t.text.eq_ignore_ascii_case("elseif"));
+        open = if condition { depth(&l.text) } else { 0 };
         out.push(l);
     }
     out
@@ -313,54 +340,62 @@ impl XTok {
 /// `Error: Too many operators.` and assign RHS `2`; binary `3 << 2 = 12`, `20 >> 2 = 5`);
 /// design: NVForever rejects `let x <<= y` / `let x >>= y` at compile time rather than
 /// assigning the RHS].
-const XOPS: [&str; 33] = [
-    "<-", "=>", ":=", "+=", "-=", "*=", "/=", "^=", "|=", "&=", "%=", "::", "->", "<<", ">>", "==", "!=", "<=", ">=", "&&", "||", ":", "|",
-    "&", "+", "-", "*", "/", "%", "^", "<", ">", "=",
-];
+// The 21 two-character operators have priority over a one-character prefix.
+fn xop_len(rest: &str) -> usize {
+    match rest.as_bytes() {
+        [b'<', b'-' | b'<', ..] | [b'=' | b'-' | b'>', b'>', ..]
+        | [b':', b':', ..] | [b'&', b'&', ..] | [b'|', b'|', ..] => 2,
+        [b':' | b'+' | b'-' | b'*' | b'/' | b'^' | b'|' | b'&' | b'%' | b'=' | b'!' | b'<' | b'>', b'=', ..] => 2,
+        [b':' | b'|' | b'&' | b'+' | b'-' | b'*' | b'/' | b'%' | b'^' | b'<' | b'>' | b'=', ..] => 1,
+        _ => 0,
+    }
+}
 
 /// Tokens of a line in the extender's grammar. Words and numbers as in [`tokens`]; `!`,
 /// `$`, `#` and `~` are operators too.
 pub fn xtokens(line: &str) -> Vec<XTok> {
-    let cs: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
     let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
+    while i < line.len() {
+        let rest = &line[i..];
+        let c = rest.chars().next().unwrap();
         if c.is_whitespace() {
-            i += 1;
+            i += c.len_utf8();
             continue;
         }
         if c == '"' {
-            let end = cs[i + 1..].iter().position(|&q| q == '"').map(|p| i + 1 + p);
-            out.push(XTok { kind: XKind::Str, text: cs[i + 1..end.unwrap_or(cs.len())].iter().collect(), sign: false });
-            i = end.map(|e| e + 1).unwrap_or(cs.len());
-            continue;
-        }
-        if word_char(c) {
-            let n = cs[i..].iter().take_while(|&&w| word_char(w)).count();
-            let text: String = cs[i..i + n].iter().collect();
-            if let Some(prev) = out.last_mut() {
-                if prev.kind == XKind::Word && prev.text.ends_with('.') && !is_number(&prev.text) && (c.is_ascii_alphabetic() || c == '_') {
-                    prev.text.push_str(&text);
-                    i += n;
-                    continue;
-                }
-            }
-            let kind = if is_number(&text) { XKind::Num } else { XKind::Word };
-            out.push(XTok { kind, text, sign: false });
+            let (s, n) = quoted(rest);
+            out.push(XTok { kind: XKind::Str, text: s.to_owned(), sign: false });
             i += n;
             continue;
         }
-        let rest: String = cs[i..(i + 2).min(cs.len())].iter().collect();
-        if let Some(op) = XOPS.iter().find(|o| rest.starts_with(**o)) {
-            let spaced = i > 0 && cs[i - 1].is_whitespace();
-            // `*` and `&` with a space before and a name or `(` right after are the unbox
-            // and box prefixes (`Ar_Size *aKeybinds`, keybinder's ConstructModAddedJson.gek)
-            // [hypothesis: the only reading in which the line works].
-            let sign = (*op == "-" && spaced && cs.get(i + 1).is_some_and(|d| d.is_ascii_digit() || *d == '.'))
-                || (matches!(*op, "*" | "&") && spaced && cs.get(i + 1).is_some_and(|d| d.is_alphabetic() || *d == '_' || *d == '('));
-            out.push(XTok { kind: XKind::Op, text: op.to_string(), sign });
-            i += op.chars().count();
+        if word_char(c) {
+            let n = word_len(rest);
+            let text = &rest[..n];
+            i += n;
+            if let Some(prev) = out.last_mut() {
+                if prev.kind == XKind::Word && prev.text.ends_with('.') && !is_number(&prev.text) && (c.is_ascii_alphabetic() || c == '_') {
+                    prev.text.push_str(text);
+                    continue;
+                }
+            }
+            let kind = if is_number(text) { XKind::Num } else { XKind::Word };
+            out.push(XTok { kind, text: text.to_owned(), sign: false });
+            continue;
+        }
+        let n = xop_len(rest);
+        if n != 0 {
+            let op = &rest[..n];
+            // A sign or box/unbox prefix needs a space before it and the
+            // appropriate character immediately after it, including Unicode.
+            let sign = matches!(op, "-" | "*" | "&")
+                && line[..i].ends_with(char::is_whitespace)
+                && rest[n..].starts_with(|d: char| match op {
+                    "-" => d.is_ascii_digit() || d == '.',
+                    _ => d.is_alphabetic() || d == '_' || d == '(',
+                });
+            out.push(XTok { kind: XKind::Op, text: op.to_owned(), sign });
+            i += n;
             continue;
         }
         let kind = match c {
@@ -375,7 +410,7 @@ pub fn xtokens(line: &str) -> Vec<XTok> {
             _ => XKind::Other,
         };
         out.push(XTok { kind, text: c.to_string(), sign: false });
-        i += 1;
+        i += c.len_utf8();
     }
     out
 }
@@ -383,6 +418,44 @@ pub fn xtokens(line: &str) -> Vec<XTok> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extender_operators_keep_the_longest_match() {
+        const XOPS: [&str; 33] = [
+            "<-", "=>", ":=", "+=", "-=", "*=", "/=", "^=", "|=", "&=", "%=", "::", "->", "<<", ">>", "==", "!=", "<=", ">=", "&&", "||", ":", "|",
+            "&", "+", "-", "*", "/", "%", "^", "<", ">", "=",
+        ];
+        for a in 0u8..128 {
+            for b in 0u8..128 {
+                let bytes = [a, b];
+                let pair = std::str::from_utf8(&bytes).unwrap();
+                for s in [pair, &pair[..1]] {
+                    let n = XOPS.iter().find(|op| s.starts_with(**op)).map_or(0, |op| op.len());
+                    assert_eq!(xop_len(s), n, "{s:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spans_signs_and_joined_words_count_unicode_characters() {
+        let line = "雪\u{2003}\"Café\".GetX a.\u{2003}b \"é😀\"";
+        let (toks, spans) = spanned_tokens(line);
+        assert_eq!(toks.iter().map(|t| t.text.as_str()).collect::<Vec<_>>(), ["雪", "\"Café\".GetX", "a.b", "é😀"]);
+        let text: Vec<char> = line.chars().collect();
+        let pieces: Vec<String> = spans.into_iter().map(|r| text[r].iter().collect()).collect();
+        assert_eq!(pieces, ["雪", "\"Café\".GetX", "a.\u{2003}b", "\"é😀\""]);
+        let signs = xtokens("é\u{2003}-1\u{2003}*猫 &α x-y");
+        assert_eq!(signs.iter().filter(|x| x.sign).map(|x| x.text.as_str()).collect::<Vec<_>>(), ["-", "*", "&"]);
+    }
+
+    #[test]
+    fn blocked_comments_carry_across_plain_and_quoted_lines() {
+        let source = "say \"/*\" ; /*\na /* x\nignored\n*/ b\n/*gone*/ c";
+        let parsed = lines(source, &mut Vec::new());
+        let rows: Vec<_> = parsed.iter().map(|l| (l.no, l.text.as_str())).collect();
+        assert_eq!(rows, [(1, "say \"/*\""), (2, "a"), (4, "b"), (5, "c")]);
+    }
 
     fn texts(l: &str) -> Vec<String> {
         tokens(l).into_iter().map(|t| t.text).collect()

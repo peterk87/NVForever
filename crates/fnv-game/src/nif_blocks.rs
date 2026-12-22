@@ -1303,6 +1303,16 @@ impl<'t> NifCallFinder<'t> {
         NifCallFinder { table, opcodes }
     }
 
+    /// Each unit still walks its own program. Build the opcode set only once
+    /// for the same table, including its aliases. The borrow keeps the old
+    /// table alive if the game is given a replacement.
+    pub(crate) fn runtime(slot: &mut Option<Self>, table: &'t fnv_script::FunctionTable, program: &fnv_script::Program) -> bool {
+        if slot.as_ref().is_some_and(|finder| !std::ptr::eq(finder.table, table)) {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| Self::new(table)).program(program)
+    }
+
     fn opcode(&self, op: u16) -> bool {
         self.opcodes.contains(&op)
     }
@@ -1312,7 +1322,8 @@ impl<'t> NifCallFinder<'t> {
             return true;
         }
         let low = name.to_ascii_lowercase();
-        self.table.unnumbered.get(&low).is_some_and(|u| is_nif_block_function(&u.name)) || self.table.by_name(&low).is_some_and(|op| self.opcode(op))
+        self.table.unnumbered.get(&low).is_some_and(|u| is_nif_block_function(&u.name))
+            || (!self.opcodes.is_empty() && self.table.by_name(&low).is_some_and(|op| self.opcode(op)))
     }
 
     /// Whether the program calls one anywhere: in its blocks' statements (user-defined

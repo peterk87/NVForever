@@ -131,6 +131,37 @@ impl ClusterableObjectType {
     }
 }
 
+/// Bounding spheres for spotlight cone tests depend on the view-space grid
+/// alone. Retain one grid in place of the old scratch vector. Only a spotlight
+/// that reaches a view can initialise it or displace the previous grid.
+#[derive(Default)]
+pub(crate) struct SpotGrid {
+    last: Option<GridInputs>,
+    spheres: Vec<Option<Sphere>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct GridInputs {
+    screen: bevy_math::UVec2,
+    tile: bevy_math::UVec2,
+    dimensions: UVec3,
+    near: u32,
+    far: u32,
+    orthographic: bool,
+    view_from_clip: [u32; 16],
+}
+
+impl SpotGrid {
+    fn prepare(&mut self, inputs: GridInputs, count: usize) {
+        if self.last.as_ref() == Some(&inputs) && self.spheres.len() == count {
+            return;
+        }
+        self.spheres.clear();
+        self.spheres.resize(count, None);
+        self.last = Some(inputs);
+    }
+}
+
 /// Clusters point lights, spot lights, light probes, and decals.
 ///
 /// NOTE: Run this before `update_point_light_frusta`!
@@ -177,7 +208,7 @@ pub(crate) fn assign_objects_to_clusters(
     >,
     decals_query: Query<(Entity, &GlobalTransform, &ViewVisibility), With<ClusteredDecal>>,
     mut clusterable_objects: Local<Vec<ClusterableObjectAssignmentData>>,
-    mut cluster_aabb_spheres: Local<Vec<Option<Sphere>>>,
+    mut spot_grid: Local<SpotGrid>,
     mut max_clusterable_objects_warning_emitted: Local<bool>,
     global_cluster_settings: Option<Res<GlobalClusterSettings>>,
 ) {
@@ -424,9 +455,7 @@ pub(crate) fn assign_objects_to_clusters(
         let view_from_world_row_2 = view_from_world.row(2);
 
         if matches!(clusters.clusterable_objects, ClusterableObjects::Cpu(..)) {
-            // initialize empty cluster bounding spheres
-            cluster_aabb_spheres.clear();
-            cluster_aabb_spheres.extend(core::iter::repeat_n(None, cluster_count));
+            let mut grid_ready = false;
 
             // Calculate the x/y/z cluster frustum planes in view space
             let mut x_planes = Vec::with_capacity(clusters.dimensions.x as usize + 1);
@@ -564,6 +593,25 @@ pub(crate) fn assign_objects_to_clusters(
 
                 let spot_light_dir_sin_cos = match clusterable_object.object_type {
                     ClusterableObjectType::SpotLight { outer_angle, .. } => {
+                        if !grid_ready {
+                            // Match all inputs to compute_aabb_for_cluster except
+                            // the index itself. Compare float bits, including signed zero.
+                            spot_grid.prepare(
+                                GridInputs {
+                                    screen: screen_size,
+                                    tile: clusters.tile_size,
+                                    dimensions: clusters.dimensions,
+                                    near: first_slice_depth.to_bits(),
+                                    far: far_z.to_bits(),
+                                    orthographic: is_orthographic,
+                                    view_from_clip: view_from_clip
+                                        .to_cols_array()
+                                        .map(f32::to_bits),
+                                },
+                                cluster_count,
+                            );
+                            grid_ready = true;
+                        }
                         let (angle_sin, angle_cos) = sin_cos(outer_angle);
                         Some((
                             (view_from_world * clusterable_object.transform.back().extend(0.0))
@@ -606,6 +654,7 @@ pub(crate) fn assign_objects_to_clusters(
                     Some(cluster_coordinates.y)
                 };
                 for z in min_cluster.z..=max_cluster.z {
+                    let mut depths = None;
                     let mut z_object = view_clusterable_object_sphere;
                     if z_center.is_none() || z != z_center.unwrap() {
                         // The z plane closer to the clusterable object has the
@@ -686,8 +735,7 @@ pub(crate) fn assign_objects_to_clusters(
                                 for x in min_x..=max_x {
                                     // further culling for spot lights
                                     // get or initialize cluster bounding sphere
-                                    let cluster_aabb_sphere =
-                                        &mut cluster_aabb_spheres[cluster_index];
+                                    let cluster_aabb_sphere = &mut spot_grid.spheres[cluster_index];
                                     let cluster_aabb_sphere =
                                         if let Some(sphere) = cluster_aabb_sphere {
                                             &*sphere
@@ -701,6 +749,18 @@ pub(crate) fn assign_objects_to_clusters(
                                                 is_orthographic,
                                                 clusters.dimensions,
                                                 UVec3::new(x, y, z),
+                                                if is_orthographic {
+                                                    (0.0, 0.0)
+                                                } else {
+                                                    *depths.get_or_insert_with(|| {
+                                                        cell_depths(
+                                                            first_slice_depth,
+                                                            far_z,
+                                                            clusters.dimensions,
+                                                            z as f32,
+                                                        )
+                                                    })
+                                                },
                                             );
                                             let sphere = Sphere {
                                                 center: aabb.center,
@@ -833,6 +893,27 @@ pub fn calculate_cluster_factors(
     }
 }
 
+/// For perspective lights, each cell in the same z slice has the same
+/// two planes. Calculate them once, on the first sphere cache miss in the slice.
+fn cell_depths(z_near: f32, z_far: f32, cluster_dimensions: UVec3, z: f32) -> (f32, f32) {
+    let z_far_over_z_near = -z_far / -z_near;
+    let cluster_near = if z == 0.0 {
+        0.0
+    } else {
+        -z_near
+            * ops::powf(
+                z_far_over_z_near,
+                (z - 1.0) / (cluster_dimensions.z - 1) as f32,
+            )
+    };
+    let cluster_far = if cluster_dimensions.z == 1 {
+        -z_far
+    } else {
+        -z_near * ops::powf(z_far_over_z_near, z / (cluster_dimensions.z - 1) as f32)
+    };
+    (cluster_near, cluster_far)
+}
+
 fn compute_aabb_for_cluster(
     z_near: f32,
     z_far: f32,
@@ -842,6 +923,7 @@ fn compute_aabb_for_cluster(
     is_orthographic: bool,
     cluster_dimensions: UVec3,
     ijk: UVec3,
+    planes: (f32, f32),
 ) -> Aabb {
     let ijk = ijk.as_vec3();
 
@@ -868,23 +950,7 @@ fn compute_aabb_for_cluster(
         let p_min = screen_to_view(screen_size, view_from_clip, p_min, 1.0);
         let p_max = screen_to_view(screen_size, view_from_clip, p_max, 1.0);
 
-        let z_far_over_z_near = -z_far / -z_near;
-        let cluster_near = if ijk.z == 0.0 {
-            0.0
-        } else {
-            -z_near
-                * ops::powf(
-                    z_far_over_z_near,
-                    (ijk.z - 1.0) / (cluster_dimensions.z - 1) as f32,
-                )
-        };
-        // NOTE: This could be simplified to:
-        // cluster_far = cluster_near * z_far_over_z_near;
-        let cluster_far = if cluster_dimensions.z == 1 {
-            -z_far
-        } else {
-            -z_near * ops::powf(z_far_over_z_near, ijk.z / (cluster_dimensions.z - 1) as f32)
-        };
+        let (cluster_near, cluster_far) = planes;
 
         // Calculate the four intersection points of the min and max points with the cluster near and far planes
         let p_min_near = line_intersection_to_z_plane(Vec3::ZERO, p_min.xyz(), cluster_near);
@@ -1133,4 +1199,69 @@ fn project_to_plane_y(
         center: y_object.center + distance_to_plane * y_plane.normal(),
         radius: (y_object.radius * y_object.radius - distance_to_plane * distance_to_plane).sqrt(),
     })
+}
+
+#[cfg(test)]
+mod spot_grid_tests {
+    use super::*;
+
+    fn example() -> GridInputs {
+        GridInputs {
+            screen: bevy_math::UVec2::new(1920, 1080),
+            tile: bevy_math::UVec2::new(960, 1080),
+            dimensions: UVec3::new(2, 1, 1),
+            near: 4.0f32.to_bits(),
+            far: 720.0f32.to_bits(),
+            orthographic: false,
+            view_from_clip: Mat4::IDENTITY.to_cols_array().map(f32::to_bits),
+        }
+    }
+
+    #[test]
+    fn spot_bounds_follow_the_grid_even_when_the_cell_count_stays_fixed() {
+        let mut grid = SpotGrid::default();
+        let mut matrix = example().view_from_clip;
+        matrix[1] = (-0.0f32).to_bits();
+        for altered in [
+            GridInputs {
+                tile: bevy_math::UVec2::new(961, 1080),
+                ..example()
+            },
+            GridInputs {
+                screen: bevy_math::UVec2::new(1919, 1080),
+                ..example()
+            },
+            GridInputs {
+                dimensions: UVec3::new(1, 1, 2),
+                ..example()
+            },
+            GridInputs {
+                near: 3.0f32.to_bits(),
+                ..example()
+            },
+            GridInputs {
+                far: 719.0f32.to_bits(),
+                ..example()
+            },
+            GridInputs {
+                orthographic: true,
+                ..example()
+            },
+            GridInputs {
+                view_from_clip: matrix,
+                ..example()
+            },
+        ] {
+            grid.prepare(example(), 2);
+            grid.spheres[1] = Some(Sphere {
+                center: Vec3A::ZERO,
+                radius: 3.0,
+            });
+            grid.prepare(example(), 2);
+            assert!(grid.spheres[1].is_some());
+            grid.prepare(altered, 2);
+            assert_eq!(grid.spheres.len(), 2);
+            assert!(grid.spheres.iter().all(Option::is_none));
+        }
+    }
 }

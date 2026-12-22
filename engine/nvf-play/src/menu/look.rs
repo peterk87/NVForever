@@ -344,14 +344,35 @@ pub fn first_shown(heights: &[f32], first: usize, selected: usize) -> usize {
     first
 }
 
-/// The lines of each row of a list as drawn, and the rows' heights.
-fn row_lines(m: &MenuModel, side: Side, kit: &Kit) -> (Vec<Vec<Line>>, Vec<f32>) {
-    let rows = &m.list(side).rows;
-    let icon_advance = if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
+fn wrapped_row(m: &MenuModel, row: &Row, kit: &Kit, icon_advance: f32) -> (Vec<Line>, f32) {
     let wrap = (if matches!(m.mode, Mode::Barter(_)) { WRAP_BARTER } else { WRAP_CONTAINER }) - icon_advance;
-    let texts: Vec<Vec<Line>> = rows.iter().map(|r| kit.body.font.lines(&row_text(r), Some(wrap/kit.text_size))).collect();
-    let heights = texts.iter().map(|t| (row_height(t.len())*kit.text_size).max(ROW_H)).collect();
-    (texts, heights)
+    let lines = kit.body.font.lines(&row_text(row), Some(wrap / kit.text_size));
+    let height = (row_height(lines.len()) * kit.text_size).max(ROW_H);
+    (lines, height)
+}
+
+/// Every row is at least ROW_H tall. A longer prefix cannot affect the first row
+/// that fits with the selection. Keep the sums in first_shown in their original
+/// order so fractional text sizes round exactly as before.
+fn first_in_view(
+    len: usize,
+    first: usize,
+    selected: usize,
+    pointer_pick: bool,
+    mut height: impl FnMut(usize) -> f32,
+) -> usize {
+    let first = first.min(len);
+    if pointer_pick || first >= selected || first == len {
+        return first;
+    }
+    const LIMIT: usize = (LIST_H / ROW_H) as usize + 1;
+    let end = selected.saturating_add(1).min(len);
+    let start = first.max(end.saturating_sub(LIMIT));
+    let mut heights = [0.0; LIMIT];
+    for (i, h) in heights[..end - start].iter_mut().enumerate() {
+        *h = height(start + i);
+    }
+    start + first_shown(&heights[..end - start], 0, selected - start)
 }
 
 /// Where a row's mark stands in the row (Sharp): left, top, side. [`MARK_SHARP`] square, as
@@ -377,20 +398,20 @@ fn mark_drawing(w: f32, h: f32, filled: bool) -> Drawing {
 /// The first row drawn from the list's own first row: a selection the pointer made stays
 /// where it is (only the wheel and the keys scroll; owner's playtest list 7, item 11), any
 /// other is brought into the list ([`first_shown`]).
-fn shown_from(m: &MenuModel, side: Side, heights: &[f32], first: usize) -> usize {
-    if m.pointer_pick {
-        first.min(heights.len())
-    } else {
-        first_shown(heights, first, m.selected[side as usize])
-    }
+fn shown_from(m: &MenuModel, side: Side, kit: &Kit, first: usize, icon_advance: f32) -> usize {
+    let rows = &m.list(side).rows;
+    first_in_view(rows.len(), first, m.selected[side as usize], m.pointer_pick, |i| {
+        wrapped_row(m, &rows[i], kit, icon_advance).1
+    })
 }
 
 /// The first row each list will draw, for the menu to keep as its scroll position (so a
 /// row the pointer picks later does not move the list back to where the model last
 /// scrolled it).
 pub fn drawn_first(m: &MenuModel, side: Side, kit: &Kit) -> usize {
-    let (_, heights) = row_lines(m, side, kit);
-    shown_from(m, side, &heights, m.scroll[side as usize])
+    let rows = &m.list(side).rows;
+    let icons = if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
+    shown_from(m, side, kit, m.scroll[side as usize], icons)
 }
 
 /// The scroll bar's marker: its top and height inside the bar's track, `track` high (the
@@ -746,16 +767,15 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, side: Side, x0
     p.spawn(node).with_children(|l| {
         scroll_bar(l, c, (0.0, 0.0, LIST_H), |track| marker(rows.len(), first, track));
         let row_w = width - BAR_W - 5.0;
-        let name_x = NAME_X + if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
-        let (texts, heights) = row_lines(m, side, c.kit);
-        let first = shown_from(m, side, &heights, first);
+        let icons = if rows.iter().any(|r| r.ysi.is_some()) { YSI_ICON_ADVANCE } else { 0.0 };
+        let name_x = NAME_X + icons;
+        let first = shown_from(m, side, c.kit, first, icons);
         let mut y = 0.0;
-        for i in first..rows.len() {
+        for (i, r) in rows.iter().enumerate().skip(first) {
             if y >= LIST_H {
                 break;
             }
-            let r = &rows[i];
-            let row_h = heights[i];
+            let (texts, row_h) = wrapped_row(m, r, c.kit, icons);
             let row_y = y;
             y += row_h;
             let mut entity=l.spawn((Button, RowButton(side, i), at(BAR_W, row_y, row_w, row_h)));
@@ -796,7 +816,7 @@ fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, side: Side, x0
                 if let Some(icon) = r.ysi.as_ref().and_then(|d| d.icon.as_deref()) {
                     c.image(row, icon, at(NAME_X, MARK_AT, 24.0, 24.0), bright);
                 }
-                for (k, line) in texts[i].iter().enumerate() {
+                for (k, line) in texts.iter().enumerate() {
                     super::readability::line(row,&c.kit.body,line,
                         Vec2::new(name_x,(TEXT_Y+BODY_BASE+LINE_PITCH*k as f32)*c.kit.text_size),c.kit.text_size,bright);
                 }
@@ -1522,6 +1542,27 @@ mod tests {
         assert_eq!(quantity_ticks(0.5), 25);
         assert_eq!(quantity_ticks(0.0), 0);
         assert_eq!(quantity_ticks(2.0), 49);
+    }
+
+    #[test]
+    fn wrapped_names_only_need_one_page_to_find_the_same_scroll() {
+        let rows: Vec<f32> = (0..79).map(|i| {
+            if i == 30 { 403.25 } else if i % 11 == 5 { 90.5 } else { ROW_H }
+        }).collect();
+        for first in 0..=rows.len() + 1 {
+            for selected in 0..=rows.len() + 1 {
+                let mut reads = 0;
+                let new = first_in_view(rows.len(), first, selected, false, |i| {
+                    reads += 1;
+                    rows[i]
+                });
+                assert_eq!(new, first_shown(&rows, first, selected));
+                assert!(reads <= 8);
+                let pointer = first_in_view(rows.len(), first, selected, true, |_| unreachable!());
+                assert_eq!(pointer, first.min(rows.len()));
+            }
+        }
+        assert_eq!(first_in_view(0, 0, 0, false, |_| unreachable!()), 0);
     }
 
     #[test]

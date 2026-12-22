@@ -551,7 +551,7 @@ impl TargetPicker<'_,'_,'_>{
     // REACH, tested on squared lengths without a square root.
     let o_a = bevy::math::Vec3A::from(o);
     let reach_sq = REACH * REACH;
-    let bounds = visuals.iter().filter(|(r, _, _, v)| v.get() && place.is_none_or(|p| p.holds(r.0))).filter_map(|(r, aabb, gt, _)| {
+    let bounds = visuals.iter().filter(|(_, _, _, v)| v.get()).filter_map(|(r, aabb, gt, _)| {
         let t = gt.affine();
         let sc = t.transform_point3a(aabb.center);
         let d2 = (sc - o_a).length_squared();
@@ -563,6 +563,11 @@ impl TargetPicker<'_,'_,'_>{
             if rem > 0.0 && rem * rem > 4.0 * reach_sq * sr_sq {
                 return None;
             }
+        }
+        // The same place filter as before, after the cheap reach test. With a
+        // second place staged, avoid looking up each distant mesh's cell.
+        if place.is_some_and(|p| !p.holds(r.0)) {
+            return None;
         }
         let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
         let (entry, exit) = pick::ray_box_span(o, d, &t, c, h)?;

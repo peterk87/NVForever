@@ -1237,6 +1237,27 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
     hdist(from, to) >= 1.0
 }
 
+impl Agent {
+    /// Like [`Ai::idle_marker`] when the caller already has this agent.
+    pub fn idle_marker(&self, game: &Game) -> Option<FormId> {
+        if let Some(sb) = &self.sandbox {
+            return match sb.doing {
+                crate::sandbox::Doing::AtIdleMarker(m) => Some(m),
+                _ => None,
+            };
+        }
+        if self.activity != Activity::There || self.using.is_some() {
+            return None;
+        }
+        let at = match (&self.goal, &self.errand) {
+            (Some(Goal::Route(r)), _) if self.wait_until.is_some() => r.points.get(self.route_at)?.0,
+            (_, Some(crate::errand::Errand::UseAt { thing: Some(t) })) => *t,
+            _ => return None,
+        };
+        is_idle_marker(game, at).then_some(at)
+    }
+}
+
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
         Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), path_waiting: Vec::new(), path_budget_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new(), apart_scratch: Default::default() }
@@ -1314,21 +1335,7 @@ impl Ai {
     /// showed, and an actor waiting at a patrol's or a Use Item At's marker stood still.
     pub fn idle_marker(&self, game: &Game, actor: FormId) -> Option<FormId> {
         let a = self.agents.get(&actor)?;
-        if let Some(sb) = &a.sandbox {
-            return match sb.doing {
-                crate::sandbox::Doing::AtIdleMarker(m) => Some(m),
-                _ => None,
-            };
-        }
-        if a.activity != Activity::There || a.using.is_some() {
-            return None;
-        }
-        let at = match (&a.goal, &a.errand) {
-            (Some(Goal::Route(r)), _) if a.wait_until.is_some() => r.points.get(a.route_at)?.0,
-            (_, Some(crate::errand::Errand::UseAt { thing: Some(t) })) => *t,
-            _ => return None,
-        };
-        is_idle_marker(game, at).then_some(at)
+        a.idle_marker(game)
     }
 
     /// Whether `actor` may have `object` (furniture or an idle marker): fewer than its

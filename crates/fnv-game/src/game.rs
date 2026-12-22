@@ -2701,6 +2701,8 @@ pub struct Game<'a> {
     pub small: crate::nvse_small::SmallState,
     /// The node trees scripts asked about, as the engine tells them (`crate::nif_blocks`).
     pub scene: crate::nif_blocks::SceneMirror,
+    /// Runtime scripts refer to the same immutable catalogue for this game.
+    runtime_nif: Option<crate::nif_blocks::NifCallFinder<'a>>,
     /// The xNVSE "other" functions' and the control locks' session state.
     pub other: crate::nvse_other::OtherState,
     pub(crate) repair_entry_events: std::sync::Mutex<Vec<(FormId, FormId)>>,
@@ -4752,6 +4754,7 @@ impl<'a> Game<'a> {
             small: Default::default(),
             // Created references' trees are told from the first frame when the load
             // order's scripts use NIF block functions (docs/design/nif-blocks.md, #5247).
+            runtime_nif: None,
             scene: {
                 let mut scene = crate::nif_blocks::SceneMirror::for_load_order(data.scripts_use_nif_blocks());
                 for m in data.attached_models() {
@@ -5926,7 +5929,7 @@ impl<'a> Game<'a> {
     /// references' trees from now on, as a load order with such a script does from the
     /// start (`SceneMirror::tells_created_trees`, docs/design/nif-blocks.md).
     pub(crate) fn note_runtime_unit(&mut self, unit: &Compiled) {
-        if !self.scene.tells_created_trees() && crate::nif_blocks::NifCallFinder::new(&self.data.table).program(&unit.program) {
+        if !self.scene.tells_created_trees() && crate::nif_blocks::NifCallFinder::runtime(&mut self.runtime_nif, &self.data.table, &unit.program) {
             self.scene.set_nif_scripts();
         }
     }
