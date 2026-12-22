@@ -4,6 +4,32 @@
 use crate::tree::{MemSource, Origin, Source, Ui};
 use crate::value::Value;
 
+#[test]
+fn each_template_name_applies_only_to_its_first_direct_tile() {
+    let src = MemSource::default().with("rows.xml", r#"
+        <menu name="M"><rect name="List"/>
+          <template name="Row"><_prefix>5</_prefix>
+            <rect name="Default"><text name="Child"/></rect><rect name="Second"/>
+          </template>
+          <template name="Blank"><rect><text name="Child"/></rect></template>
+        </menu>"#);
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "rows.xml").unwrap();
+    let a = ui.add_code_tile_from_template(&src, "M/List", "Row", Some("One")).unwrap();
+    let b = ui.add_from_template(&src, "M/List", "Row", Some("Two")).unwrap();
+    let c = ui.add_from_template(&src, "M/List", "Row", None).unwrap();
+    let d = ui.add_from_template(&src, "M/List", "Blank", Some("Four")).unwrap();
+    assert_eq!(ui.find_tile("M/List/One"), Some(a));
+    assert_eq!(ui.find_tile("M/List/Two"), Some(b));
+    assert_eq!(ui.find_tile("M/List/Default"), Some(c));
+    assert_eq!(ui.find_tile("M/List/Four"), Some(d));
+    assert!(ui.find_tile("M/List/One/Child").is_some());
+    assert!(ui.find_tile("M/List/Four/Child").is_some());
+    let list = ui.find_tile("M/List").unwrap();
+    let names: Vec<_> = ui.tile(list).children.iter().map(|&t| ui.tile(t).name.as_str()).collect();
+    assert_eq!(names, ["One", "Second", "Two", "Second", "Default", "Second", "Four"]);
+}
+
 fn named_source_menu(rows: usize) -> MemSource {
     let mut xml = String::from(r#"<menu name="NamedWork"><width>400</width>"#);
     for i in 0..rows {
