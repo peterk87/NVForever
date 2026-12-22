@@ -2072,6 +2072,32 @@ impl StepClock {
     }
 }
 
+type FormOrder = HashMap<FormId, (u8, u32)>;
+
+fn form_orders(lo: &LoadOrder) -> (FormOrder, FormOrder) {
+    // Visit records in file order. Only the relatively few items and
+    // actors need an index lookup. Require the very first definition,
+    // including when an override or duplicate changes the signature.
+    let mut item_order = HashMap::new();
+    let mut actor_order = HashMap::new();
+    for (plugin, records) in lo.records.iter().enumerate() {
+        for (ordinal, record) in records.iter().enumerate() {
+            let sig = &record.header.sig;
+            let actor = matches!(sig, b"NPC_" | b"CREA");
+            if !actor && crate::functions::items::form_type_code(sig).is_none() {
+                continue;
+            }
+            let Some(g) = lo.to_global(plugin, record.header.form_id) else { continue };
+            let pos = (plugin as u8, ordinal as u32);
+            if lo.index.get(&g).and_then(|defs| defs.first()).is_some_and(|d| (d.plugin, d.ordinal) == pos) {
+                let order = if actor { &mut actor_order } else { &mut item_order };
+                order.insert(FormId(g), pos);
+            }
+        }
+    }
+    (item_order, actor_order)
+}
+
 impl GameData {
     /// Build from a load order. `functions` is the parsed `functions.json` (for the
     /// condition parameter types); `table` the function table built from it.
@@ -2155,25 +2181,8 @@ impl GameData {
             )
             .collect();
         clock.lap(&format!("{} records with script units read", unit_reads.len()));
-        let item_order: HashMap<FormId, (u8, u32)> = lo
-            .index
-            .iter()
-            .filter_map(|(&g, defs)| {
-                let first = defs.first()?;
-                let r = lo.records[first.plugin as usize][first.ordinal as usize];
-                crate::functions::items::form_type_code(&r.header.sig).map(|_| (FormId(g), (first.plugin, first.ordinal)))
-            })
-            .collect();
-        clock.lap("item order");
-        let actor_order: HashMap<FormId, (u8, u32)> = lo
-            .index
-            .iter()
-            .filter_map(|(&g, defs)| {
-                let first = defs.first()?;
-                let r = lo.records[first.plugin as usize][first.ordinal as usize];
-                matches!(&r.header.sig, b"NPC_" | b"CREA").then_some((FormId(g), (first.plugin, first.ordinal)))
-            })
-            .collect();
+        let (item_order, actor_order) = form_orders(lo);
+        clock.lap("item and actor order");
         let object_bounds: HashMap<FormId, [i16; 6]> = winners
             .par_iter()
             .filter(|(_, _, r)| BOUNDS_SIGS.contains(&r.header.sig))
@@ -4688,6 +4697,30 @@ mod reads_nothing_tests {
         let body = records.concat();
         let group = [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), b"REFR", &0i32.to_le_bytes(), &[0; 8], &body].concat();
         Plugin::parse(&[tes4, group].concat(), "T.esm".into()).unwrap()
+    }
+
+    #[test]
+    fn form_order_uses_the_first_definition_even_if_the_signature_changes() {
+        let master = plugin(&[
+            record(b"WEAP", 1, &[]),
+            record(b"NPC_", 2, &[]),
+            record(b"STAT", 3, &[]),
+            record(b"BOOK", 3, &[]),
+            record(b"CREA", 4, &[]),
+        ]);
+        let mut patch = plugin(&[
+            record(b"CREA", 1, &[]),
+            record(b"AMMO", 2, &[]),
+            record(b"NPC_", 3, &[]),
+            record(b"KEYM", 0x0100_0800, &[]),
+        ]);
+        patch.name = "P.esp".into();
+        patch.header.masters.push(fnv_esm::plugin::MasterRef { name: master.name.clone(), data: None });
+        let plugins = [master, patch];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let (items, actors) = form_orders(&lo);
+        assert_eq!(items, HashMap::from([(FormId(1), (0, 0)), (FormId(0x0100_0800), (1, 3))]));
+        assert_eq!(actors, HashMap::from([(FormId(2), (0, 1)), (FormId(4), (0, 4))]));
     }
 
     /// Each record's [`reads_nothing`], [`carries_units`] and [`read_one`] (as text), checked
