@@ -478,6 +478,12 @@ radio.md §5):
   topic list) is said with any of its lines, as before. Examples: a child answers a
   hello between actors with "Hi." (Link From HELLO, Goodbye), not with its own opener;
   Michael Angelo's 031 after his 034 is his line naming 034.
+- Between actors, a line whose Link From names its own topic does not answer itself:
+  another line of the topic that names it may follow, else the conversation ends. TTW's
+  Doctor Li ends the talk over Project Purity's intercom with such a line (INFO
+  0x06037817, no Link To, quest with Allow Repeated Conversation Topics) and said it over
+  and over (#9540) [hypothesis: the author's end of the chain is the missing Link To; what
+  the original does is not checked].
 - Which lines count follows who is talking: in player dialogue only player lines
   (type Topic) of topics of type Topic, as before the three shared the links; between
   actors only Conversation lines (§5.1, the owner's 2026-10-11 ruling); on the radio

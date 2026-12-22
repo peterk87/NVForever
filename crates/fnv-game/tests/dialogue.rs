@@ -5033,3 +5033,23 @@ fn fo3_speech_challenge_intermediate_chance_rolls_probabilistically() {
     assert_eq!(passes + failures, 64);
     assert!(passes >= 15 && failures >= 15, "expected ~47% passes across 64 seeds, got {passes} passes / {failures} failures");
 }
+
+/// #9540: between actors a line whose Link From names its own topic leads to the topic's
+/// other lines that do, but never back to itself: the conversation ends there. Doctor Li's
+/// last intercom line (TTW) was said again and again, in a quest that allows repeats.
+#[test]
+fn a_line_that_links_from_its_own_topic_does_not_answer_itself() {
+    const T_OWN: u32 = 0x983;
+    let line = |id: u32, flags: u16| L { id, quest: QREP, ty: CONV, next: 1, flags, responses: vec![(1, "Own", 0)], link_from: vec![T_OWN], ..L::default() };
+    let extra = topic(T_OWN, "OwnTopic", "Own", topic_type::CONVERSATION, 0, 50.0, vec![line(0xF83, info_flag::SAY_ONCE), line(0xF84, 0)]);
+    let f = fixture_bytes(&[plugin_bytes(), top(b"DIAL", &extra)].concat());
+    let r = |id: u32| ArgValue::Value(Value::Ref(id));
+    let mut g = game(&f);
+    call(&mut g, 0x1056, NPC1_REF, &[r(NPC2_REF), r(T_OWN)]);
+    for _ in 0..5_000 {
+        g.tick();
+    }
+    let lines: Vec<u32> = g.events.iter().filter_map(|e| if let EventKind::LineStarted { info, .. } = e.kind { Some(info.0) } else { None }).collect();
+    assert_eq!(lines, vec![0xF83, 0xF84], "the chain runs to its last line, said once");
+    assert!(g.events.iter().any(|e| matches!(e.kind, EventKind::ActorConversationEnded { reason: "no_links", lines: 2, .. })));
+}

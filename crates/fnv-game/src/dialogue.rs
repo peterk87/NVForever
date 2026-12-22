@@ -2373,7 +2373,13 @@ impl<'a> Game<'a> {
             let (who, through) = self.talker(who);
             self.talking_through = through.map(|t| (who, t));
             for link in self.links_after(said.topic, def) {
-                if let Some(i) = self.link_line_where(who, Some(to), link, between_actors, Says::Actor) {
+                // A line whose Link From names its own topic does not answer itself: another
+                // line of the topic may follow, else the conversation ends. Doctor Li's
+                // last intercom line (TTW, INFO 0x06037817, no Link To, Link From its own
+                // topic 0x0003780F) was said over and over (#9540) [hypothesis: the missing
+                // Link To is the author's end of the chain; not checked in the original].
+                let keep = |d: &InfoDef| between_actors(d) && !(link.from.is_some() && std::ptr::eq(d, def));
+                if let Some(i) = self.link_line_where(who, Some(to), link, keep, Says::Actor) {
                     let repeats_ok = dv.info(&i).and_then(|d| d.quest).and_then(|q| data.quests.get(&q)).is_some_and(|q| q.repeated_topics());
                     if earlier.contains(&link.topic) && !repeats_ok {
                         continue;
