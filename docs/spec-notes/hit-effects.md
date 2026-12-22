@@ -28,7 +28,10 @@ aid items' (`crate::aid`, aid-items.md §3); the look is the effect shader's
   variants (`VCrTier4CazadorMed` 0x0014F3FE, `VCrTier1RadscorpionSmall` 0x0014F482) carry
   the same EITM and EAMT themselves, with the template flag "Actor Effect List" set.
 - Ammunition: no AMEF of the masters holds a damage over time; `.50 MG, Incendiary` and
-  `40mm Grenade, Incendiary` carry no effects [observed]; not covered here.
+  `40mm Grenade, Incendiary` carry no AMEF effects [observed]. `.50 MG, Incendiary`
+  instead carries an Impact Script (`AMMO` `SCRI`) that casts a flamer enchantment on the
+  struck actor; impact scripts run in `Game::hit` (combat-rules.md, "Ammo impact scripts
+  (#8295)").
 
 Rules here:
 

@@ -225,8 +225,9 @@ pub struct HitInfo {
     /// The body part's limb damage, when the hit is on a part with a condition.
     pub limb: Option<LimbHit>,
     /// The ammunition the shot was loaded with (`AMMO`), when the hit is a shot's and
-    /// the engine knows it. No script function reads it: co-op carries it to the host,
-    /// whose world gives the hit what that ammunition does [design].
+    /// the engine knows it: [`Game::hit`] runs its impact script (`SCRI`) when present
+    /// (`#8295`), and co-op carries it to the host, whose world gives the hit what that
+    /// ammunition does [design].
     pub ammo: Option<FormId>,
     /// The explosion (`EXPL`) whose blast this hit is (`explosion`), when the engine
     /// knows it; carried to a co-op host as `ammo` is [design].
@@ -1007,6 +1008,45 @@ impl Game<'_> {
         }
     }
 
+    /// Run the `SCRI` impact script of `info.ammo` on a live actor target (`#8295`).
+    ///
+    /// [documented: GECK wiki, page "Ammo", section Fallout: New Vegas, field "Impact
+    /// Script"]: runs on an actor hit by a projectile fired from a weapon using this
+    /// ammo; must be an Effect-type script (`ScriptKind::Effect`); runs after the
+    /// weapon's Object Effects and before the ammo's Ammo Effects; does not run when
+    /// the projectile hits something that is not an actor (`Game::hit_object` does not
+    /// call this); `GetHitAttacker`, `GetHitHealthDamage`, `GetHitLimbDamage`,
+    /// `GetHitProjectile` and `GetHitWeapon` report this hit inside its
+    /// `ScriptEffectStart` block.
+    ///
+    /// [hypothesis]: only `ScriptEffectStart` runs (whether `ScriptEffectUpdate` or
+    /// `ScriptEffectFinish` run is not documented), and explosion hits
+    /// (`info.explosion`) do not run it (the wiki speaks of the projectile's hit).
+    fn run_ammo_impact_script(&mut self, target: FormId, info: &HitInfo) {
+        if info.explosion {
+            return;
+        }
+        let Some(ammo) = info.ammo else { return };
+        let ammo_key = if self.other.scripts.contains_key(&ammo) { ammo } else { self.unclone(ammo) };
+        let Some(script) = self.base_script(ammo_key) else { return };
+        let is_effect = self.data.enabled_script(script).is_some_and(|u| {
+            u.unit.kind == fnv_script::unit::ScriptKind::Effect && u.has_block(event::SCRIPT_EFFECT_START)
+        });
+        if !is_effect {
+            return;
+        }
+        let who = base_of(self, target).map_or_else(|| target.to_string(), |b| format!("{} ({target})", self.data.name(b)));
+        tracing::info!(
+            "combat: ammo impact script {} ({script}) of {} ({ammo}) on {who}",
+            self.data.name(script),
+            self.data.name(ammo),
+        );
+        let key = crate::game::InstKey::AmmoImpact { ammo, target };
+        let ctx = crate::game::RunCtx { self_ref: Some(target), action_ref: info.attacker, quest: None };
+        self.run_event(key, script, event::SCRIPT_EFFECT_START, None, ctx);
+        self.instances.remove(&key);
+    }
+
     /// Apply `damage` health damage to `target` (see the module notes).
     pub fn hit(&mut self, target: FormId, damage: f64, mut info: HitInfo) -> HitResult {
         // The difficulty scales the player's hits and the hits on the player, limb damage
@@ -1107,6 +1147,7 @@ impl Game<'_> {
             hit_dir,
         };
         self.jip.hits.insert(target, rec);
+        self.run_ammo_impact_script(target, &info);
         self.jip_event("hit", Some(target), Vec::new());
         // xNVSE's OnHit and OnHitWith events (SetEventHandler) run before the damage too,
         // unlike the OnHit and OnHitWith blocks below [documented: SetEventHandler's event
@@ -1767,5 +1808,283 @@ impl Game<'_> {
             return xp;
         }
         xp * (1.0 + per * (level - self.player_level())).max(0.0)
+    }
+}
+
+#[cfg(test)]
+mod ammo_impact_tests {
+    use super::*;
+    use crate::common::*;
+    use crate::game::{GameConfig, InstKey};
+    use crate::GameData;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+    use serde_json::Value as Json;
+
+    const ATTACKER_BASE: u32 = 0x801;
+    const TARGET_BASE: u32 = 0x802;
+    const CONT_BASE: u32 = 0x803;
+    const AMMO_EFFECT: FormId = FormId(0x810);
+    const AMMO_OBJECT: FormId = FormId(0x811);
+    const AMMO_PLAIN: FormId = FormId(0x812);
+    const WEAPON: FormId = FormId(0x820);
+    const PROJ_BASE: u32 = 0x821;
+    const MGEF_BURN: u32 = 0x830;
+    const ENCH_BURN: FormId = FormId(0x831);
+    const SCRIPT_EFFECT: u32 = 0x901;
+    const SCRIPT_OBJECT: u32 = 0x902;
+    const GLOB_RUNS: FormId = FormId(0xA00);
+    const GLOB_OBJ_RUNS: FormId = FormId(0xA01);
+    const GLOB_ATTACKER_OK: FormId = FormId(0xA02);
+    const GLOB_WEAPON_OK: FormId = FormId(0xA03);
+    const GLOB_PROJ_OK: FormId = FormId(0xA04);
+    const GLOB_HEALTH_DMG: FormId = FormId(0xA05);
+    const GLOB_LIMB_DMG: FormId = FormId(0xA06);
+    const CELL: u32 = 0x200;
+    const ATTACKER_REF: FormId = FormId(0x301);
+    const TARGET_REF: FormId = FormId(0x302);
+    const PROJ_REF: FormId = FormId(0x303);
+    const BOX_REF: FormId = FormId(0x304);
+
+    struct Fixture {
+        data: GameData,
+        forms: FormStore,
+        refs: RefTable,
+    }
+
+    fn glob(fid: FormId, edid: &str) -> Vec<u8> {
+        record(
+            b"GLOB",
+            0,
+            fid.0,
+            &[sub(b"EDID", z(edid)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", 0f32.to_le_bytes().to_vec())],
+        )
+    }
+
+    fn npc(fid: u32, edid: &str) -> Vec<u8> {
+        let mut acbs = vec![0u8; 24];
+        acbs[12..14].copy_from_slice(&1u16.to_le_bytes()); // level 1
+        let data = [100i32.to_le_bytes().to_vec(), vec![5u8; 7]].concat();
+        record(b"NPC_", 0, fid, &[sub(b"EDID", z(edid)), sub(b"ACBS", acbs), sub(b"DATA", data)])
+    }
+
+    fn scpt(fid: u32, edid: &str, kind: u16, src: &str) -> Vec<u8> {
+        let mut subs = vec![sub(b"EDID", z(edid))];
+        subs.extend(unit(kind, &script(&[(event::SCRIPT_EFFECT_START, None, Vec::new())]), &[], &[]));
+        subs.push(sub(b"SCTX", src.as_bytes().to_vec()));
+        record(b"SCPT", 0, fid, &subs)
+    }
+
+    fn fixture() -> Fixture {
+        let mut mdata = vec![0u8; 72];
+        mdata[0..4].copy_from_slice(&0x0000_0005u32.to_le_bytes()); // Hostile | Detrimental
+        mdata[68..72].copy_from_slice(&16i32.to_le_bytes()); // Health
+        let enit = [2u32.to_le_bytes().as_slice(), &[0u8; 12]].concat(); // Weapon enchantment
+        let efit = [u32s(&[2, 0, 5, 0]), 16i32.to_le_bytes().to_vec()].concat(); // 2/s for 5s
+
+        let effect_src = "\
+scn TestAmmoImpactEffect
+string_var _src
+ref rAttacker
+ref rWeapon
+ref rProj
+Begin ScriptEffectStart
+  set ImpactRuns to ImpactRuns + 1
+  set rAttacker to GetHitAttacker
+  if rAttacker == AttackerRef
+    set AttackerOk to 1
+  endif
+  set rWeapon to GetHitWeapon
+  if rWeapon == TestRifle
+    set WeaponOk to 1
+  endif
+  set rProj to GetHitProjectile
+  if rProj == TestProjRef
+    set ProjOk to 1
+  endif
+  set HitHealthDmg to GetHitHealthDamage
+  set HitLimbDmg to GetHitLimbDamage
+  CastImmediateOnSelf TestBurnEnch
+End
+";
+        let object_src = "\
+scn TestAmmoImpactObject
+string_var _src
+Begin ScriptEffectStart
+  set ObjRuns to ObjRuns + 1
+End
+";
+        let ammo_effect = record(
+            b"AMMO",
+            0,
+            AMMO_EFFECT.0,
+            &[sub(b"EDID", z("AmmoIncendiary")), sub(b"SCRI", SCRIPT_EFFECT.to_le_bytes().to_vec())],
+        );
+        let ammo_object = record(
+            b"AMMO",
+            0,
+            AMMO_OBJECT.0,
+            &[sub(b"EDID", z("AmmoBadScript")), sub(b"SCRI", SCRIPT_OBJECT.to_le_bytes().to_vec())],
+        );
+        let ammo_plain = record(b"AMMO", 0, AMMO_PLAIN.0, &[sub(b"EDID", z("AmmoPlain"))]);
+
+        let placed = |sig: &[u8; 4], fid: FormId, base: u32, edid: &str| {
+            record(
+                sig,
+                0,
+                fid.0,
+                &[sub(b"EDID", z(edid)), sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0u8; 24])],
+            )
+        };
+        let refs = [
+            placed(b"ACHR", ATTACKER_REF, ATTACKER_BASE, "AttackerRef"),
+            placed(b"ACHR", TARGET_REF, TARGET_BASE, "TargetRef"),
+            placed(b"REFR", PROJ_REF, PROJ_BASE, "TestProjRef"),
+            placed(b"REFR", BOX_REF, CONT_BASE, "TestBoxRef"),
+        ]
+        .concat();
+        let cell = [
+            record(b"CELL", 0, CELL, &[sub(b"EDID", z("ImpactCell")), sub(b"DATA", vec![1])]),
+            group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs)),
+        ]
+        .concat();
+
+        let bytes = [
+            tes4(),
+            top(
+                b"GLOB",
+                &[
+                    glob(GLOB_RUNS, "ImpactRuns"),
+                    glob(GLOB_OBJ_RUNS, "ObjRuns"),
+                    glob(GLOB_ATTACKER_OK, "AttackerOk"),
+                    glob(GLOB_WEAPON_OK, "WeaponOk"),
+                    glob(GLOB_PROJ_OK, "ProjOk"),
+                    glob(GLOB_HEALTH_DMG, "HitHealthDmg"),
+                    glob(GLOB_LIMB_DMG, "HitLimbDmg"),
+                ]
+                .concat(),
+            ),
+            top(b"MGEF", &record(b"MGEF", 0, MGEF_BURN, &[sub(b"EDID", z("TestBurnEff")), sub(b"DATA", mdata)])),
+            top(
+                b"ENCH",
+                &record(
+                    b"ENCH",
+                    0,
+                    ENCH_BURN.0,
+                    &[
+                        sub(b"EDID", z("TestBurnEnch")),
+                        sub(b"ENIT", enit),
+                        sub(b"EFID", u32s(&[MGEF_BURN])),
+                        sub(b"EFIT", efit),
+                    ],
+                ),
+            ),
+            top(
+                b"SCPT",
+                &[
+                    scpt(SCRIPT_EFFECT, "TestAmmoImpactEffect", 256, effect_src),
+                    scpt(SCRIPT_OBJECT, "TestAmmoImpactObject", 0, object_src),
+                ]
+                .concat(),
+            ),
+            top(b"AMMO", &[ammo_effect, ammo_object, ammo_plain].concat()),
+            top(b"WEAP", &record(b"WEAP", 0, WEAPON.0, &[sub(b"EDID", z("TestRifle"))])),
+            top(b"PROJ", &record(b"PROJ", 0, PROJ_BASE, &[sub(b"EDID", z("TestProj"))])),
+            top(b"CONT", &record(b"CONT", 0, CONT_BASE, &[sub(b"EDID", z("TestBox"))])),
+            top(
+                b"NPC_",
+                &[
+                    record(b"NPC_", 0, FormId::PLAYER_BASE.0, &[sub(b"EDID", z("Player"))]),
+                    npc(ATTACKER_BASE, "TestAttacker"),
+                    npc(TARGET_BASE, "TestTarget"),
+                ]
+                .concat(),
+            ),
+            top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell))),
+        ]
+        .concat();
+
+        let plugins = [Plugin::parse(&bytes, "AmmoImpact.esm".into()).unwrap()];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let j: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &j, &refs);
+        Fixture { data, forms, refs }
+    }
+
+    fn game(f: &Fixture) -> Game<'_> {
+        let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
+        g.player_entered(Some(FormId(CELL)));
+        g
+    }
+
+    #[test]
+    fn ammo_impact_effect_script_runs_on_actor_hit_and_sees_gethit_values() {
+        let f = fixture();
+        let mut g = game(&f);
+        let info = HitInfo {
+            attacker: Some(ATTACKER_REF),
+            weapon: Some(WEAPON),
+            projectile: Some(PROJ_REF),
+            ammo: Some(AMMO_EFFECT),
+            limb: Some(LimbHit { condition: TORSO, health_percent: 100.0, damage: 7.5, points: false }),
+            ..HitInfo::default()
+        };
+        g.hit(TARGET_REF, 12.0, info);
+
+        assert_eq!(g.world.global(GLOB_RUNS).unwrap(), 1.0, "Effect impact script must run once");
+        assert_eq!(g.world.global(GLOB_ATTACKER_OK).unwrap(), 1.0, "GetHitAttacker inside ScriptEffectStart must report the attacker");
+        assert_eq!(g.world.global(GLOB_WEAPON_OK).unwrap(), 1.0, "GetHitWeapon inside ScriptEffectStart must report the weapon");
+        assert_eq!(g.world.global(GLOB_PROJ_OK).unwrap(), 1.0, "GetHitProjectile inside ScriptEffectStart must report the projectile");
+        assert_eq!(g.world.global(GLOB_HEALTH_DMG).unwrap(), 12.0, "GetHitHealthDamage inside ScriptEffectStart must report this hit's damage");
+        assert_eq!(g.world.global(GLOB_LIMB_DMG).unwrap(), 7.5, "GetHitLimbDamage inside ScriptEffectStart must report this hit's limb damage");
+        assert!(
+            g.effects.iter().any(|e| e.target == TARGET_REF && e.source == ENCH_BURN),
+            "CastImmediateOnSelf inside the impact script must apply the burn enchantment to the target"
+        );
+        assert!(
+            !g.instances.contains_key(&InstKey::AmmoImpact { ammo: AMMO_EFFECT, target: TARGET_REF }),
+            "transient impact script instance must be removed after ScriptEffectStart"
+        );
+    }
+
+    #[test]
+    fn ammo_impact_script_skipped_without_ammo_or_for_non_effect_script() {
+        let f = fixture();
+        let mut g = game(&f);
+
+        // No ammo on HitInfo: nothing runs.
+        g.hit(TARGET_REF, 5.0, HitInfo { attacker: Some(ATTACKER_REF), ammo: None, ..HitInfo::default() });
+        // Ammo with no SCRI: nothing runs.
+        g.hit(TARGET_REF, 5.0, HitInfo { attacker: Some(ATTACKER_REF), ammo: Some(AMMO_PLAIN), ..HitInfo::default() });
+        // Ammo whose SCRI is an Object-type script (not Effect): must not run.
+        g.hit(TARGET_REF, 5.0, HitInfo { attacker: Some(ATTACKER_REF), ammo: Some(AMMO_OBJECT), ..HitInfo::default() });
+
+        assert_eq!(g.world.global(GLOB_RUNS).unwrap(), 0.0);
+        assert_eq!(g.world.global(GLOB_OBJ_RUNS).unwrap(), 0.0);
+        assert!(g.effects.is_empty());
+    }
+
+    #[test]
+    fn ammo_impact_script_skipped_for_explosions_corpses_and_non_actors() {
+        let f = fixture();
+        let mut g = game(&f);
+
+        // Explosion hit: skipped [hypothesis].
+        g.hit(TARGET_REF, 5.0, HitInfo { attacker: Some(ATTACKER_REF), ammo: Some(AMMO_EFFECT), explosion: true, ..HitInfo::default() });
+        // Non-actor reference hit: skipped [documented].
+        g.hit_object(BOX_REF, HitInfo { attacker: Some(ATTACKER_REF), ammo: Some(AMMO_EFFECT), ..HitInfo::default() });
+        assert_eq!(g.world.global(GLOB_RUNS).unwrap(), 0.0);
+
+        // Kill target with plain hit, then hit corpse with incendiary ammo: skipped.
+        g.hit(TARGET_REF, 10_000.0, HitInfo { attacker: Some(ATTACKER_REF), ammo: None, ..HitInfo::default() });
+        assert!(g.is_dead(TARGET_REF));
+        g.hit(TARGET_REF, 10.0, HitInfo { attacker: Some(ATTACKER_REF), ammo: Some(AMMO_EFFECT), ..HitInfo::default() });
+        assert_eq!(g.world.global(GLOB_RUNS).unwrap(), 0.0);
     }
 }
