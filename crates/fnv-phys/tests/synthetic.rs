@@ -3826,3 +3826,30 @@ fn ray_blocked_agrees_with_ray() {
         }
     }
 }
+/// #9224, #9287: a way is one the body can walk the whole length of, whoever stands on it.
+#[test]
+fn a_way_is_walked_all_along_and_names_what_stops_it() {
+    let mut w = ground();
+    let c = spot_character(&mut w);
+    let from = [0.0, 0.0, 0.0];
+    let to = [300.0, 0.0, 0.0];
+    let feet = w.character_way(&c, from, to).expect("open ground");
+    assert!((feet[2] - TERRAIN_SHELL).abs() < 1e-3 && feet[0] == 300.0, "{feet:?}");
+    // Another character on the way is no wall, but it takes up the end.
+    let other = w.add_character(2, CharacterParams::default(), [150.0, 0.0, 10.0]);
+    assert!(w.character_way(&c, from, to).is_ok());
+    assert_eq!(w.character_way(&c, from, [150.0, 0.0, 0.0]), Err(vec![Owner::Character { id: 2 }]));
+    w.remove_character(other);
+    // A thin wall, whose far side has room.
+    w.add_ref(&at(60, [150.0, 0.0, 80.0]), &[object(boxed([0.5, 200.0, 80.0]), Motion::Static)]);
+    let by = w.character_way(&c, from, to).unwrap_err();
+    assert!(matches!(by[..], [Owner::Ref { form_id: 60, .. }]), "{by:?}");
+    assert!(w.character_spot(&c, to).is_ok());
+    // A stair's riser is walked up, a ledge is not.
+    w.add_ref(&at(60, [250.0, 0.0, 0.0]), &[object(boxed([100.0, 200.0, 16.0]), Motion::Static)]);
+    let feet = w.character_way(&c, from, to).expect("a riser of 16");
+    assert!(feet[2] > 15.0, "{feet:?}");
+    w.add_ref(&at(60, [250.0, 0.0, 0.0]), &[object(boxed([100.0, 200.0, 45.0]), Motion::Static)]);
+    assert!(w.character_way(&c, from, to).is_err());
+    assert!(w.character_way(&c, from, [f32::NAN, 0.0, 0.0]).is_err());
+}
