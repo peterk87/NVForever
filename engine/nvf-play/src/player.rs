@@ -2005,6 +2005,19 @@ fn move_player_with_tracking(
     world.move_character(character, input)
 }
 
+/// A menu or a conversation is open: the player stands, so no glide is left from the speed
+/// it opened at, once the picture goes on under it (`--menu-pause living`: `elapsed` > 0).
+/// Kept, the speed never eased off (only a played step moves its springs), and
+/// `MovementInertia::clip_intent` had the body run and step on the spot until the menu
+/// closed (#9451). With the clock held the body does not move either, and the player goes
+/// on at the speed it had.
+fn stand_in_menu(inertia: &mut crate::inertia::MovementInertia, elapsed: f32) {
+    if elapsed > 0.0 && inertia.velocity() != [0.0; 2] {
+        info!("movement inertia: a menu or a conversation is open: the player stands");
+        inertia.reset();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn step(
     mut stroke_time: Local<f32>,
@@ -2042,7 +2055,11 @@ fn step(
         // nothing drawn between steps shifts when a menu opens or closes. (Zeroed, it drew
         // every actor, corpse and moved clutter at its pose before the last step under a
         // menu, and a frame later back where it was.)
+        stand_in_menu(&mut inertia, time.delta_secs());
         return;
+    }
+    if *state.get() != PlayState::Playing {
+        stand_in_menu(&mut inertia, time.delta_secs());
     }
     // Measuring: the frame's time, always, for the physics rate's guard (`PhysRate`); with
     // `--log-frame-times` each step's time and the counts too, into `PhysLoad`.
@@ -3239,6 +3256,58 @@ mod tests {
             let p = app.world().resource::<PhysState>();
             assert_eq!(p.draw_alpha(), before, "{state:?}");
             assert!((before - 0.4).abs() < 1e-5);
+        }
+    }
+
+    /// The step system alone in `state`, over `phys` (no frame time: nothing steps).
+    fn step_app(state: PlayState, phys: PhysState) -> App {
+        let mut app = App::new();
+        let player = Player { heading: 0.0, pitch: 0.0, eye_height: 120.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        app.insert_resource(State::new(state))
+            .insert_resource(crate::script_draw::tests::play_over(&[]))
+            .insert_resource(SPEEDS)
+            .insert_resource(player)
+            .insert_resource(phys)
+            .init_resource::<Time>()
+            .init_resource::<MoveIntent>()
+            .init_resource::<Status>()
+            .init_resource::<crate::furniture::PlayerSeat>()
+            .init_resource::<NoClip>()
+            .init_resource::<Lunge>()
+            .init_resource::<crate::inertia::MovementInertia>()
+            .add_message::<crate::rumble::Landed>()
+            .add_message::<crate::falls::Fell>()
+            .add_message::<jump_event::JumpStarted>()
+            .add_systems(Update, step);
+        app
+    }
+
+    /// #9451: running with Movement Inertia on, a menu or a conversation over a world that
+    /// goes on leaves no glide for the clips to play; with the clock held the speed is kept.
+    #[test]
+    fn a_menu_over_a_living_world_leaves_no_glide() {
+        for (state, clock_runs) in [(PlayState::Menu, true), (PlayState::Dialogue, true), (PlayState::Menu, false)] {
+            let mut phys = PhysState::default();
+            phys.player = Some(phys.world.add_character(FormId::PLAYER_REF.0, fnv_phys::CharacterParams::default(), [0.0, 0.0, 10.0]));
+            phys.space = crate::phys::cells::Space::Interior(7);
+            phys.cells.insert(crate::phys::cells::PhysCell::Interior(7), crate::phys::LoadedCell::default());
+            let dt = phys.world.params.dt;
+            let feet = phys.player.as_ref().unwrap().feet;
+            let mut app = step_app(state, phys);
+            {
+                let mut m = app.world_mut().resource_mut::<crate::inertia::MovementInertia>();
+                (m.advanced, m.on) = (true, true);
+                m.follow([0.0, 344.0]);
+                m.end_frame(feet, true);
+                assert_eq!(m.clip_intent(0.0, 0.0, false, 0.0).0, 1.0, "no key held: the clips glide on");
+            }
+            if clock_runs {
+                app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt * 1.5));
+            }
+            app.update();
+            let m = app.world().resource::<crate::inertia::MovementInertia>();
+            let clips = m.clip_intent(0.0, 0.0, false, 0.0);
+            assert_eq!((clips.0, clips.1), (if clock_runs { 0.0 } else { 1.0 }, 0.0), "{state:?}, clock runs: {clock_runs}");
         }
     }
 
