@@ -294,7 +294,7 @@ fn forms_of_type_by_walk(d: &GameData, code: i32) -> Vec<FormId> {
 #[test]
 fn loaded_type_lists_from_the_index_match_a_walk_per_type() {
     let mut f = fixture();
-    let codes: Vec<i32> = (-1..=130).collect();
+    let codes: Vec<i32> = (-1..=130).chain([i32::MIN, i32::MAX]).collect();
     for &code in codes.iter().chain(codes.iter().rev()) {
         assert_eq!(f.data.forms_of_type(code), forms_of_type_by_walk(&f.data, code), "type {code}");
     }

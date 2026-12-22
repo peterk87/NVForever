@@ -2947,7 +2947,8 @@ impl GameData {
             }
         };
         let sorted = |forms: &mut Vec<FormId>| {
-            forms.sort_by_key(&order);
+            // Resolve item and actor order once per form instead of on each comparison.
+            forms.sort_by_cached_key(&order);
             forms.clone()
         };
         let Ok(mut cache) = self.forms_by_type_cache.write() else {
@@ -2956,12 +2957,19 @@ impl GameData {
             return sorted(&mut forms);
         };
         if cache.as_ref().is_none_or(|(n, _)| *n != size) {
-            let mut index = FormsByType::new();
+            // Form type codes fit in a small dense range. Build the buckets by
+            // number and only create one hash entry per nonempty type.
+            let mut lists: Vec<Vec<FormId>> = Vec::new();
             for (&f, s) in &self.sigs {
                 if let Some(c) = loaded_type_code(s) {
-                    index.entry(c).or_default().1.push(f);
+                    let i = c as usize;
+                    if i >= lists.len() {
+                        lists.resize_with(i + 1, Vec::new);
+                    }
+                    lists[i].push(f);
                 }
             }
+            let index = lists.into_iter().enumerate().filter(|(_, list)| !list.is_empty()).map(|(i, list)| (i as i32, (false, list))).collect();
             *cache = Some((size, index));
         }
         match cache.as_mut().and_then(|(_, index)| index.get_mut(&code)) {
