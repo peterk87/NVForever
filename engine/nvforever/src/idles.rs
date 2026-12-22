@@ -1938,7 +1938,7 @@ pub fn drive(
                 st.stats.no_clip += 1;
                 st.stats.foreign_clips += 1;
                 info!("idle: {name} does not play {} ({source:?}): its clip is made for the skeleton in {theirs}, not this actor's", game.data.name(idle));
-                failed(st, "its clip is another creature's");
+                failed(st, "its clip is made for another skeleton");
                 continue;
             }
             let section = game.idle_def(idle).map_or(0, |d| d.section);
@@ -2252,8 +2252,9 @@ fn weapon_out(game: &Game, actor: u32) -> bool {
     game.extra.get(&FormId(actor)).is_some_and(|e| e.weapon_out)
 }
 
-/// The creature folder (`creatures\<name>`) a clip lives in, when it is not the folder
-/// of `skeleton`, the creature skeleton that would play it (#2747).
+/// The folder a clip is made for (`creatures\<name>`, or `characters\_male` for a
+/// person's), when it is not that of `skeleton`, the creature skeleton that would play it
+/// (#2747, #9488, #9545).
 ///
 /// An idle names its clip by path, and a dialogue response can name any idle for its
 /// speaker. Mr. House's lines about Ranger Grant (INFO 0x001418A1) give his penthouse
@@ -2264,17 +2265,26 @@ fn weapon_out(game: &Game, actor: u32) -> bool {
 /// skeleton's own rest pose for those bones; the screen's skeleton has bones of the same
 /// names resting at no turn, so played there the screen swung 90° and tipped. A
 /// creature's clips are made for the skeleton of their folder, so a creature plays only
-/// its own folder's clips [design; the owner: the monitors never move]. People
-/// (`characters\`) and clips outside `creatures\` are not judged here.
+/// its own folder's clips [design; the owner: the monitors never move].
+///
+/// A person's clip is no creature's either: it keys the `Bip01` bones the two skeletons
+/// share by name to a person's pose. Vault 112's robobrain fell on its side with
+/// `LooseNPCGiving` (TTW's INFO 0x0609296B names it for the speaker, #9488) and the Mister
+/// Gutsy Sawbones folded up with `LooseDoctorHealPlayer` (his package
+/// `DoctorHoldPosition`, #9545) [observed: player reports; hypothesis: that the original
+/// plays neither]. In FalloutNV.esm that package is the only one of a creature's with a
+/// person's idle [observed]. What a person plays is not judged here, nor a clip outside
+/// `creatures\` and `characters\`.
 fn foreign_creature_clip(skeleton: &str, clip: &str) -> Option<String> {
-    let creature = |p: &str| -> Option<String> {
+    let folder = |p: &str| -> Option<String> {
         let p = p.to_ascii_lowercase().replace('/', "\\");
         let p = p.strip_prefix("meshes\\").unwrap_or(&p).to_string();
         let mut parts = p.split('\\');
-        (parts.next()? == "creatures").then(|| parts.next().map(|n| format!("creatures\\{n}"))).flatten()
+        let top = parts.next().filter(|t| matches!(*t, "creatures" | "characters"))?;
+        parts.next().map(|n| format!("{top}\\{n}"))
     };
-    let own = creature(&skeleton_folder(skeleton)?)?;
-    let theirs = creature(clip)?;
+    let own = folder(&skeleton_folder(skeleton)?).filter(|f| f.starts_with("creatures\\"))?;
+    let theirs = folder(clip)?;
     (own != theirs).then_some(theirs)
 }
 
@@ -2369,9 +2379,14 @@ mod tests {
         // The screen's own clips, in a subfolder or not, in any case and either slash.
         assert_eq!(foreign_creature_clip(screen, r"meshes\creatures\nvpenthouemaincomputer\idleanims\specialidle_housetalk01.kf"), None);
         assert_eq!(foreign_creature_clip(screen, "meshes/Creatures/NVPenthoueMainComputer/talking.kf"), None);
-        // People and clips outside creatures\ are not judged.
+        // A person's clip on a robot (#9488, #9545), in any case and either slash.
+        let person = Some(r"characters\_male");
+        assert_eq!(foreign_creature_clip(r"meshes\creatures\robobrain\skeleton.nif", r"meshes\Characters\_Male\IdleAnims\NPCGiving.kf").as_deref(), person);
+        assert_eq!(foreign_creature_clip(r"meshes\Creatures\MisterGutsy\Skeleton.nif", "meshes/characters/_male/idleanims/doctorheal.kf").as_deref(), person);
+        // What a person plays is not judged, nor a clip in neither folder.
         assert_eq!(foreign_creature_clip(r"meshes\characters\_male\skeleton.nif", r"meshes\creatures\nvmrhouse\idleanims\specialidle_talka.kf"), None);
-        assert_eq!(foreign_creature_clip(screen, r"meshes\characters\_male\idleanims\talk.kf"), None);
+        assert_eq!(foreign_creature_clip(r"meshes\characters\_male\skeleton.nif", r"meshes\characters\_male\idleanims\talk.kf"), None);
+        assert_eq!(foreign_creature_clip(screen, r"meshes\mymod\talk.kf"), None);
     }
 
     #[test]
