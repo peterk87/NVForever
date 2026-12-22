@@ -788,6 +788,26 @@ pub(crate) fn show_screen(
 #[derive(Component, Clone)]
 pub struct PartMesh(pub Arc<Mesh>);
 
+/// The model a Pip-Boy part's shape is of, for the log ([`model_from`]).
+#[derive(Component, Clone)]
+pub struct PartModel(pub Arc<str>);
+
+/// `model` and what provides it: a replacement mostly has the game's own path, so the path
+/// alone does not tell one. An archive's name, or for a loose file the name of the folder it
+/// is in (a mod manager's folder of the mod, or `Data`), without where on the disk that is:
+/// the log goes into player reports.
+pub fn model_from(vfs: &fnv_vfs::Vfs, model: &str) -> String {
+    if let Some(file) = vfs.loose_path(model) {
+        let depth = model.split(['\\', '/']).filter(|p| !p.is_empty()).count();
+        let folder = file.ancestors().nth(depth).and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        return format!("{model}, a loose file in {}", folder.as_deref().unwrap_or("the data folder"));
+    }
+    match vfs.source_of(model) {
+        Some(archive) => format!("{model} from {archive}"),
+        None => model.to_string(),
+    }
+}
+
 /// A shape posed in the world: its triangles' corners and texture coordinates.
 pub struct Posed {
     pub points: Vec<Vec3>,
@@ -1322,6 +1342,18 @@ pub(crate) mod tests {
 
     /// A rebuilt arm (clothes put on from ITEMS > Apparel while the glance is up, or any model swap) gives the screen
     /// a new entity: it is not measured for `FaceSettle::FRAMES` posed frames, so the turn found so far holds.
+    #[test]
+    fn a_parts_model_is_named_with_the_mod_folder_it_is_in_and_no_more() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("Some Pip-Boy");
+        std::fs::create_dir_all(folder.join("Meshes").join("pipboy3000")).unwrap();
+        std::fs::write(folder.join("Meshes").join("pipboy3000").join("PipBoyArm.nif"), b"x").unwrap();
+        let vfs = fnv_vfs::Vfs::open(&folder, &[]).unwrap();
+        let model = "meshes\\pipboy3000\\pipboyarm.nif";
+        assert_eq!(model_from(&vfs, model), format!("{model}, a loose file in Some Pip-Boy"));
+        assert_eq!(model_from(&vfs, "meshes\\none.nif"), "meshes\\none.nif");
+    }
+
     #[test]
     fn a_rebuilt_arms_screen_is_left_alone_until_posed() {
         let mut world = World::new();
