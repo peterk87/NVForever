@@ -2067,6 +2067,15 @@ pub struct RemotePose {
 }
 
 impl RemotePose {
+    /// [design, docs/spec-notes/guest-npc-gait.md] The last interval of a
+    /// walk and catch-up can both move the body after MOVING goes false.
+    /// Ignore small corrections and placements outside the catch-up range.
+    /// While the host says it moves, one long frame of a run is still a run, up to a jump.
+    pub(crate) fn walks(&self, distance: f32, dt: f32) -> bool {
+        let reach = if self.moving { crate::nav::JUMP_STEP } else { CATCH_UP_MAX };
+        self.furniture.is_none() && dt > 0.0 && distance >= 15.0 * dt && distance <= reach
+    }
+
     /// What a guest takes the actor to be doing: there (its furniture wanted, so kept on
     /// it) when standing, or whenever the host has it on furniture (going to it, getting
     /// on, seated) even as its feet move: getting on moves the body, and taken as a walk
@@ -5403,7 +5412,8 @@ pub fn drive(
         let on_landscape = !on;
         // A co-op guest's actor the host draws: where the host draws it, a short jump
         // caught up at a run's pace ([`catch_up`]), a long one (a script's move) at once.
-        let feet = if remote.is_some_and(|m| m.contains_key(&r.actor.0)) {
+        let host_pose = remote.and_then(|m| m.get(&r.actor.0));
+        let feet = if host_pose.is_some() {
             let top = if core.ai.agents.contains_key(&r.actor) { core.ai.alert_speeds(r.actor).run.max(core.ai.calm_speeds(r.actor).run) } else { CATCH_UP_SPEED };
             if r.spawned && visible && !on {
                 catch_up(r.drawn_feet, w.feet, top, dt)
@@ -5428,7 +5438,10 @@ pub fn drive(
             phys.as_deref_mut().map_or(w.feet, |p| p.npc_drawn_feet(r.actor.0).unwrap_or_else(|| p.standing_drawn_feet(r.actor.0, w.feet, on_landscape)))
         };
         let step = [feet[0] - r.drawn_feet[0], feet[1] - r.drawn_feet[1]];
-        let moving = agent.activity == Activity::Travelling && step[0].hypot(step[1]) > 1e-4;
+        let moving = match host_pose {
+            Some(pose) => pose.walks(step[0].hypot(step[1]), dt),
+            None => agent.activity == Activity::Travelling && step[0].hypot(step[1]) > 1e-4,
+        };
         if visible && r.spawned && !on && !core.held_now && agent.activity == Activity::Travelling {
             let unmoved = (w.feet[0] - r.last_feet[0]).hypot(w.feet[1] - r.last_feet[1]) <= 1e-4;
             core.walk_frames[0] += 1;

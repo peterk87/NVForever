@@ -6585,6 +6585,57 @@ mod tests {
         net::NpcState { reference: EDE, feet, heading: 0.0, pitch: 0.0, flags, weapon: 0, attacks: 0, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 7 }
     }
 
+    fn guest_step(track: &NpcTrack, t: f32) -> (RemotePose, f32) {
+        let (before, ..) = track.pose(t - 0.05, 400.0).unwrap();
+        let (feet, heading, moving) = track.pose(t, 400.0).unwrap();
+        let distance = (feet[0] - before[0]).hypot(feet[1] - before[1]);
+        (RemotePose { feet, heading, moving, furniture: None, space: 7 }, distance)
+    }
+
+    #[test]
+    fn guest_npc_walks_into_a_stop_even_when_the_new_pose_says_idle() {
+        let mut track = NpcTrack::default();
+        track.heard(0.0, ede_state([0.0; 3], npc_flag::MOVING));
+        track.heard(0.1, ede_state([3.0, 0.0, 0.0], 0));
+        let (pose, distance) = guest_step(&track, 0.075);
+        assert!(!pose.moving);
+        assert!(pose.walks(distance, 0.05));
+        assert!(!pose.walks(0.0, 0.05));
+    }
+
+    #[test]
+    fn guest_npc_follows_again_after_leaving_view_without_walking_the_placement() {
+        let mut track = NpcTrack::default();
+        track.heard(0.0, ede_state([0.0; 3], npc_flag::MOVING));
+        track.samples.clear();
+        track.heard(5.0, ede_state([600.0, 0.0, 0.0], 0));
+        let (first, _) = guest_step(&track, 5.0);
+        assert!(!first.walks(600.0, 0.05));
+        track.heard(5.1, ede_state([606.0, 0.0, 0.0], 0));
+        let (next, distance) = guest_step(&track, 5.075);
+        assert!(next.walks(distance, 0.05));
+    }
+
+    #[test]
+    fn guest_npc_runs_on_through_a_long_frame() {
+        let pose = RemotePose { feet: [0.0; 3], heading: 0.0, moving: true, furniture: None, space: 7 };
+        assert!(pose.walks(955.0 * 0.2, 0.2));
+        assert!(!pose.walks(600.0, 0.2));
+        assert!(!RemotePose { moving: false, ..pose }.walks(955.0 * 0.2, 0.2));
+    }
+
+    #[test]
+    fn guest_npc_small_corrections_stay_idle_even_with_the_moving_flag() {
+        for speed in [5.0, 10.0] {
+            let mut track = NpcTrack::default();
+            track.heard(0.0, ede_state([0.0; 3], npc_flag::MOVING));
+            track.heard(0.1, ede_state([speed * 0.1, 0.0, 0.0], npc_flag::MOVING));
+            let (pose, distance) = guest_step(&track, 0.075);
+            assert!(pose.moving);
+            assert!(!pose.walks(distance, 0.05));
+        }
+    }
+
     fn lying(g: &fnv_game::Game, r: u32) -> bool {
         g.knockout(FormId(r)).is_some_and(|k| k.lying())
     }
