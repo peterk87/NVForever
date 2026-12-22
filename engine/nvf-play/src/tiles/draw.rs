@@ -2846,6 +2846,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
         }
         let bc = bc_supported(kit.formats.as_deref());
         let data = kit.data.as_deref();
+        let mut uploads = interface::IconUploads::for_paint(target.camera.is_some());
         let pictures = drawn.pictures.get_or_insert_with(|| Pictures::load(data));
         let mut made = Vec::with_capacity(spawn.len());
         // The pieces drawn in vector ([`Target::vector`]).
@@ -2856,7 +2857,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                 Look::Picture { name, source, .. } => match source {
                     Source::Shared => pictures.picture_sized(name, None, data, &mut kit.images, bc),
                     Source::Index(atlas) => pictures.picture_sized(name, Some(atlas), data, &mut kit.images, bc),
-                    Source::Own => pictures.own_sized(name, data, &mut kit.images, bc),
+                    Source::Own => pictures.own_sized_for_paint(name, data, &mut kit.images, bc, &mut uploads),
                     Source::Runtime(_) => super::runtime_images::picture(kit.runtime.as_deref(), name, &mut drawn.runtime_told),
                 },
                 _ => None,
