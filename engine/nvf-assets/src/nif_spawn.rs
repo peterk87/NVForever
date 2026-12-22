@@ -136,7 +136,7 @@ pub(crate) struct Props {
     /// BSShaderFlags bit 0 "Specular" of the shader property [documented: nif.xml].
     specular: bool,
     /// BSShaderFlags bit 3 "Vertex_Alpha" [documented: nif.xml]: vertex colour alpha is
-    /// used only with it (`fix_vertex_colors`).
+    /// used for flagged shaders and some untextured blended shapes ([baked_vertex_alpha]).
     vertex_alpha: bool,
     /// NiStencilProperty draw mode DRAW_BOTH; also set on dismemberment caps (actor.rs).
     pub(crate) double_sided: bool,
@@ -206,7 +206,7 @@ pub(crate) struct Props {
     has_properties: bool,
     /// One of them derives from BSShaderProperty.
     shader: bool,
-    /// The shape is a shadow patch baked into its model ([`baked_shadow_patch`]).
+    /// The shape is a shadow patch baked into its model ([`baked_vertex_alpha`]).
     pub(crate) shadow_patch: bool,
 }
 
@@ -770,9 +770,7 @@ pub(crate) fn shape_props(file: &NifFile, dec: &Decoded, o: &SceneObject, by_blo
         }
     }
     props.vertex_faded = props.vertex_faded && props.unlit && props.alpha.is_none() && vertex_alpha_below_one(dec, o.block);
-    props.shadow_patch = baked_shadow_patch(&props, dec, o.block);
-    // A shadow patch takes its vertex alpha whatever the flag ([`baked_shadow_patch`]).
-    props.vertex_alpha |= props.shadow_patch;
+    baked_vertex_alpha(&mut props, dec, o.block);
     props
 }
 
@@ -797,7 +795,29 @@ pub(crate) fn shadow_colours(colours: &[[f32; 4]]) -> bool {
 /// patches store exact black].
 pub(crate) const SHADOW_BLACK: f32 = 0.02;
 
-/// Whether a shape is a shadow patch baked into its model: the dark polygon the game's
+/// An untextured light with one non-grey tint fading to clear. The Sink vent's
+/// inner skirt has the same teal at all eight vertices, alpha 0.5 below and 0
+/// above. Its shader omits Vertex_Alpha. Ignoring those values makes it solid.
+/// Leave neutral shadows, uniform opacity and fully opaque vertices alone.
+fn tinted_fade(colours: &[[f32; 4]]) -> bool {
+    let Some(&[r, g, b, _]) = colours.first() else { return false };
+    if (r == g && g == b) || ![r, g, b].iter().all(|v| (0.0..=1.0).contains(v)) {
+        return false;
+    }
+    let mut clear = false;
+    let mut visible = false;
+    for &[x, y, z, a] in colours {
+        if [x, y, z] != [r, g, b] || !(0.0..1.0).contains(&a) {
+            return false;
+        }
+        clear |= a == 0.0;
+        visible |= a > 0.0;
+    }
+    clear && visible
+}
+
+/// Apply the stored opacity to untextured blended shadows and tinted fades.
+/// A shadow patch baked into a model is the dark polygon the game's
 /// furniture carries on the floor under it. An unlit shape (BSShaderNoLightingProperty)
 /// that names no texture, blends SRC_ALPHA / INV_SRC_ALPHA ([`blends_over`]) and whose
 /// vertex colours are black with an alpha that varies ([`shadow_colours`]) [observed:
@@ -820,12 +840,21 @@ pub(crate) const SHADOW_BLACK: f32 = 0.02;
 /// `crates/fnv-nif/examples/baked_shadow_survey.rs`]: the patches under furniture (alpha
 /// 0.4 to 0.8), and 196 that are black in full somewhere, the dark of recessed ceiling
 /// lights, tunnel mouths, doorways and wall holes.
-pub(crate) fn baked_shadow_patch(props: &Props, dec: &Decoded, shape: usize) -> bool {
-    if !props.unlit || !props.textures.iter().all(|t| t.is_empty()) || !props.alpha.is_some_and(|(flags, _)| blends_over(flags)) {
-        return false;
+fn baked_vertex_alpha(props: &mut Props, dec: &Decoded, shape: usize) {
+    let Some((flags, _)) = props.alpha else { return };
+    if !props.unlit || !props.textures.iter().all(|t| t.is_empty()) || !blends_over(flags) {
+        return;
     }
     let data = dec.blocks.get(shape).and_then(|b| b.as_ref().ok()).and_then(|s| s.block_ref("data")).and_then(|r| dec.get(r));
-    data.and_then(|d| d.floats("vertex_colors")).is_some_and(|c| shadow_colours(c.as_chunks::<4>().0))
+    let Some(raw) = data.and_then(|d| d.floats("vertex_colors")) else { return };
+    let colours = raw.as_chunks::<4>().0;
+    props.shadow_patch = shadow_colours(colours);
+    props.vertex_alpha |= props.shadow_patch;
+    // 0x10ED is ordinary source-over, with no alpha test. A glow keeps its
+    // soft intersections and lighting rules, unlike a baked floor shadow.
+    if !props.vertex_alpha && flags == 0x10ED && tinted_fade(colours) {
+        props.vertex_alpha = true;
+    }
 }
 
 /// Perceptual roughness for a NiMaterialProperty glossiness, read as a Blinn-Phong
@@ -1847,7 +1876,7 @@ fn shape_material_inner(props: &Props, mesh: &mut Mesh, textures: &mut impl Text
         material.base.clearcoat_perceptual_roughness = EYE_CORNEA_ROUGHNESS;
     }
     // A baked shadow patch lies on the surface behind it: no fade where they meet
-    // ([`baked_shadow_patch`]).
+    // ([`baked_vertex_alpha`]).
     if !props.shadow_patch && crate::nif_material::soft_intersections(alpha_mode, props.unlit, props.refraction.is_some(), burns(props)) {
         material.extension.soft.x = crate::nif_material::soft_distance(mesh_extent(mesh));
     }
@@ -3119,6 +3148,22 @@ mod tests {
         let screen = Props { animated_alpha: false, alpha_gated: true, ..card };
         assert!(matches!(shape_alpha_mode(&screen), AlphaMode::Mask(t) if t == 0.5));
         assert!(matches!(shape_alpha_mode(&Props { dynamic_alpha: false, ..screen }), AlphaMode::Opaque));
+    }
+
+    #[test]
+    fn only_a_uniform_tint_fading_to_clear_gets_the_extra_alpha() {
+        let top = [0.37, 0.67, 0.69, 0.0];
+        let base = [0.37, 0.67, 0.69, 0.5];
+        assert!(tinted_fade(&[top, base, top, base]));
+        assert!(!shadow_colours(&[top, base]));
+        assert!(!tinted_fade(&[]));
+        assert!(!tinted_fade(&[top, top]));
+        assert!(!tinted_fade(&[base, base]));
+        assert!(!tinted_fade(&[[0.5, 0.5, 0.5, 0.0], [0.5, 0.5, 0.5, 0.25]]));
+        assert!(!tinted_fade(&[top, [0.37, 0.67, 0.75, 0.5]]));
+        for a in [1.0, -0.1, f32::NAN, f32::INFINITY] {
+            assert!(!tinted_fade(&[top, [0.37, 0.67, 0.69, a]]));
+        }
     }
 
     #[test]
