@@ -402,6 +402,11 @@ pub fn within(a: Option<(FormId, [f32; 3])>, b: Option<(FormId, [f32; 3])>, reac
 /// itself ([`Game::guest_lines`]).
 const SCREEN_MENUS: [u16; 11] = [0x117A, 0x1250, 0x1254, 0x1256, 0x1252, 0x11F1, 0x11F2, 0x1245, 0x10DA, 0x1268, 0x11EE];
 
+/// Whether a program with these `calls` (`crate::intro::calls`) opens one of [`SCREEN_MENUS`].
+pub(crate) fn opens_screen_menu(calls: &BTreeMap<u16, u64>) -> bool {
+    SCREEN_MENUS.iter().any(|o| calls.contains_key(o))
+}
+
 /// [`Game::party_host_only`]: the lines whose scripts call one of [`SCREEN_MENUS`], and the
 /// doctors' service lines.
 fn host_only_lines(game: &Game) -> BTreeSet<FormId> {
@@ -409,7 +414,7 @@ fn host_only_lines(game: &Game) -> BTreeSet<FormId> {
     let opens_menu = |u: crate::data::UnitId| {
         let mut n = BTreeMap::new();
         crate::intro::calls(&data.unit(u).program, &mut n);
-        SCREEN_MENUS.iter().any(|o| n.contains_key(o))
+        opens_screen_menu(&n)
     };
     let mut out: BTreeSet<FormId> = data.infos.iter().filter(|(_, d)| d.begin.into_iter().chain(d.end).any(opens_menu)).map(|(i, _)| *i).collect();
     out.extend(game.coop_services().lines.iter().copied());

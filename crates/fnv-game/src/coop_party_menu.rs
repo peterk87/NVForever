@@ -113,7 +113,25 @@ impl Game<'_> {
         }
         let mut calls = BTreeMap::new();
         crate::intro::calls(&unit.program, &mut calls);
-        calls.contains_key(&GET_BUTTON_PRESSED)
+        // A script that opens a menu on the screen (a campfire's or a workbench's recipe menu)
+        // is the user's own to run: the menu is drawn on, and reads the items of, the game that
+        // runs it ([`Game::party_own_menu_script`]).
+        calls.contains_key(&GET_BUTTON_PRESSED) && !crate::coop_party::opens_screen_menu(&calls)
+    }
+
+    /// `script` shows a box, reads its button and opens a menu on the screen
+    /// ([`Game::party_menu_object`] leaves it to the game of the player who used it): a
+    /// campfire, a workbench, a reloading bench. A guest's own game runs its GameMode block
+    /// for a while after the guest used it, so the guest's button is read and its menu opens
+    /// on its own screen with its own items (`Game::guest_own_refs`).
+    pub(crate) fn party_own_menu_script(&self, script: FormId) -> bool {
+        let Some(unit) = self.data.script(script) else { return false };
+        if !unit.has_block(event::ON_ACTIVATE) || !unit.has_block(event::GAME_MODE) {
+            return false;
+        }
+        let mut calls = BTreeMap::new();
+        crate::intro::calls(&unit.program, &mut calls);
+        calls.contains_key(&GET_BUTTON_PRESSED) && crate::coop_party::opens_screen_menu(&calls)
     }
 
     /// This game's player used `target` and the host runs it: the request goes out. A request

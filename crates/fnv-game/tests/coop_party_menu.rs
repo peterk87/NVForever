@@ -29,6 +29,10 @@ const B_RADIO: u32 = 0xA00;
 const B_SIGN: u32 = 0xA01;
 const R_RADIO: u32 = 0xB00;
 const R_SIGN: u32 = 0xB01;
+const S_BENCH: u32 = 0x902;
+const B_BENCH: u32 = 0xA02;
+const R_BENCH: u32 = 0xB02;
+const CATEGORY: u32 = 0x310;
 
 /// A script compiled from its source at load, its record listing its variables (index, name,
 /// type: 1 integer) so a test reads them by name.
@@ -59,6 +63,14 @@ fn plugin_bytes() -> Vec<u8> {
              begin GameMode\nif iBox == 1\nset iButton to GetButtonPressed\nif iButton == 2\nset iSmashed to 1\nplayer.AddItem TestScrap 1\nShowMessage TestRadioDoneMsg\nset iBox to 2\nelseif iButton == 0\nset iLeft to 1\nset iBox to 0\nendif\nelseif iBox == 2\nif GetButtonPressed == 0\nset iDone to 1\nset iBox to 0\nendif\nendif\nend\n",
             RADIO_VARS,
         ),
+        // A campfire's pattern: a box, its button read in GameMode, then a menu on the screen.
+        source_script(
+            S_BENCH,
+            "TestBenchScript",
+            "short iBox\nshort iButton\nbegin OnActivate\nif IsActionRef player\nShowMessage TestRadioMsg\nset iBox to 1\nendif\nend\n\
+             begin GameMode\nif iBox == 1\nset iButton to GetButtonPressed\nif iButton == 2\nplayer.ShowRecipeMenu TestBenchRecipes\nset iBox to 0\nelseif iButton == 0\nset iBox to 0\nendif\nendif\nend\n",
+            &[(1, "sSource", 0), (2, "iBox", 1), (3, "iButton", 1)],
+        ),
         // An object that reads no button: its use stays the guest's own.
         source_script(S_SIGN, "TestSignScript", "short iRead\nbegin OnActivate\nset iRead to 1\nend\n", &[(1, "sSource", 0), (2, "iRead", 1)]),
     ]
@@ -74,14 +86,16 @@ fn plugin_bytes() -> Vec<u8> {
     let misc = record(b"MISC", 0, SCRAP, &[sub(b"EDID", z("TestScrap"))]);
     // The player's base: the player's inventory (`World::inventory`).
     let npc = record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]);
-    let actis = [acti(B_RADIO, "TestRadio", S_RADIO), acti(B_SIGN, "TestSign", S_SIGN)].concat();
-    let refs = [placed(R_RADIO, "TestRadioRef", B_RADIO, 0.0), placed(R_SIGN, "TestSignRef", B_SIGN, 100.0)].concat();
+    let actis = [acti(B_RADIO, "TestRadio", S_RADIO), acti(B_SIGN, "TestSign", S_SIGN), acti(B_BENCH, "TestBench", S_BENCH)].concat();
+    let category = record(b"RCCT", 0, CATEGORY, &[sub(b"EDID", z("TestBenchRecipes")), sub(b"FULL", z("Bench")), sub(b"DATA", vec![0])]);
+    let refs = [placed(R_RADIO, "TestRadioRef", B_RADIO, 0.0), placed(R_SIGN, "TestSignRef", B_SIGN, 100.0), placed(R_BENCH, "TestBenchRef", B_BENCH, 200.0)].concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestCell"))]);
     let cells = [cell, group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
     [
         tes4(),
         top(b"MESG", &[mesg, done].concat()),
         top(b"MISC", &misc),
+        top(b"RCCT", &category),
         top(b"ACTI", &actis),
         top(b"NPC_", &npc),
         top(b"SCPT", &scripts),
@@ -313,4 +327,52 @@ fn party_off_clears_host_box_and_waiting_without_button_relays_preserving_unrela
     assert_eq!(g.message_box.as_ref().and_then(|b| b.owner.as_deref()), Some("local"));
     assert_eq!(g.boxes, vec![FormId(DONE_MSG)]);
     assert_eq!(count(&mut g, SCRAP), 2);
+}
+
+/// #8569: a campfire's script shows a box, reads its button in GameMode and then opens the
+/// recipe menu. The menu is drawn on, and lists the items of, the game that runs it, so a
+/// guest's use of it is the guest's own: it was left to the host, whose screen it opened on.
+#[test]
+fn a_guests_use_of_a_crafting_station_runs_here_and_opens_the_menu_on_its_own_screen() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_guest = true;
+    g.party.remote = true;
+    g.activate(FormId::PLAYER_REF, FormId(R_BENCH), ActMode::Hand).unwrap();
+    assert!(g.party.out.is_empty(), "not asked of the host: {:?}", g.party.out);
+    assert_eq!(var(&g, R_BENCH, "iBox"), 1.0, "the station's OnActivate ran in the guest's game");
+    assert_eq!(g.boxes, vec![FormId(MSG)], "its box is on the guest's screen");
+    g.press_button(2).unwrap();
+    for _ in 0..5 {
+        g.tick();
+    }
+    assert_eq!(g.recipe_requests.len(), 1, "the recipe menu opened on the guest's screen");
+    assert_eq!(g.recipe_requests[0].category, FormId(CATEGORY));
+    // The host's own game runs the station as it always did, and never takes a guest's use of it.
+    let mut host = host(&f, 0.0);
+    let none = BTreeMap::new();
+    assert_eq!(host.party_activate(1, None, &none, FormId(R_BENCH)), MenuReply::refused(Refusal::NotAvailable));
+    assert!(host.recipe_requests.is_empty() && host.menu.is_none());
+}
+
+/// #8569: the guest browses a box or a menu for as long as it likes; the station is not
+/// handed back to the host while it does.
+#[test]
+fn a_guests_own_station_run_waits_for_the_box_however_long_it_stays_up() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_guest = true;
+    g.party.remote = true;
+    g.cfg.frame_seconds = 30.0;
+    g.activate(FormId::PLAYER_REF, FormId(R_BENCH), ActMode::Hand).unwrap();
+    assert_eq!(g.boxes, vec![FormId(MSG)]);
+    for _ in 0..8 {
+        g.tick();
+    }
+    assert!(g.guest_own_refs.contains_key(&FormId(R_BENCH)), "four minutes at the box: still the guest's own");
+    g.press_button(2).unwrap();
+    for _ in 0..3 {
+        g.tick();
+    }
+    assert_eq!(g.recipe_requests.len(), 1, "the button was read when the guest pressed it");
 }
