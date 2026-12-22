@@ -256,7 +256,9 @@ pub struct Weapon {
 
 /// A WEAP's `MOD4` "World Model" when the third-person view holds it in place of `MODL`:
 /// when it differs from `MODL` and is not a ground object (a file named `…go.nif`,
-/// `…_go.nif` or `…worldobject.nif`) [documented: xEdit WEAP MOD4 "World Model";
+/// `…_go.nif`, `…go_<variant>.nif` or `…worldobject.nif`; the variant form is Old World
+/// Blues' heated Saturnite Fist, `NVDLC03SaturniteFistsGO_Heat.NIF`, the one such name in
+/// the official masters, #9482) [documented: xEdit WEAP MOD4 "World Model";
 /// observed: in FalloutNV.esm 42 weapons' MOD4 differs from their MODL, 41 of them such
 /// ground objects; the 42nd, Lucky's (`WeapNV357RevolverUnique`), is
 /// `357revolvercustom.nif`, the same nodes as its MODL `357revolver.nif` with the
@@ -267,7 +269,9 @@ pub fn held_world_model(model: Option<&str>, world: Option<&str>) -> Option<Stri
     let w = world?.trim();
     let l = w.to_ascii_lowercase();
     let stem = l.strip_suffix(".nif")?;
-    if model.is_some_and(|m| m.trim().eq_ignore_ascii_case(w)) || stem.ends_with("go") || stem.ends_with("worldobject") {
+    let ground = |s: &str| s.ends_with("go") || s.ends_with("worldobject");
+    let variant_of_ground = stem.rsplit_once('_').is_some_and(|(head, _)| head.ends_with("go"));
+    if model.is_some_and(|m| m.trim().eq_ignore_ascii_case(w)) || ground(stem) || variant_of_ground {
         return None;
     }
     Some(w.to_string())
@@ -1008,5 +1012,11 @@ mod tests {
         assert_eq!(held(None, Some(r"weapons\hand2hand\powerfistworldobject.nif")), None);
         assert_eq!(held(Some(r"w\a.nif"), Some(r"W\A.NIF")), None);
         assert_eq!(held(Some("a.nif"), None), None);
+        // #9482: the heated Saturnite Fist's ground object, a variant after the GO.
+        let rigid = r"NVDLC03\Weapons\Hand2Hand\NVDLC03SaturniteFistsRigid_Heat.NIF";
+        assert_eq!(held(Some(rigid), Some(r"NVDLC03\Weapons\Hand2Hand\NVDLC03SaturniteFistsGO_Heat.NIF")), None);
+        assert_eq!(held(Some(r"NVDLC03\Weapons\Hand2Hand\NVDLC03SaturniteFistsRigid.NIF"), Some(r"NVDLC03\Weapons\Hand2Hand\NVDLC03SaturniteFistsGO.NIF")), None);
+        // An underscore with no GO before it is no ground object.
+        assert_eq!(held(Some("a.nif"), Some(r"weapons\x\gun_heat.nif")).as_deref(), Some(r"weapons\x\gun_heat.nif"));
     }
 }
