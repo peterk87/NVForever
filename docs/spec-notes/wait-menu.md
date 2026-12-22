@@ -245,6 +245,19 @@ In the interface file [documented: `menus\sleep_wait_menu.xml` and the files it 
        over the TimeScale global, two real minutes at 30. The walk is headless, on the
        navmesh, doors passed as if open (`fnv_ai::Ai::pass_time`); it ends as soon as
        nobody is on the way. An arrival runs the package's end script.
+    Before step 2, the actors' detection ages by the same seconds, with nothing measured
+    in between (`fnv_game::Game::pass_awareness_time`, #8958): an alarm older than its
+    time (20 s) has run out and the Alert it held ends; a fighter whose targets went
+    undetected goes Lost, and the Lost search gives up as one out of the loaded area
+    does, since the hour's walk carries out no search. Only what is still alert after
+    that searches during the walk (a wait shorter than the alarm's time). Why: the clock
+    that times alarms is the running game clock, which stands in the menu, so searchers
+    walked the whole hour to the spot they searched, the player's, still alert, and
+    fought on the first frame after the menu [observed: a player's log at Grayditch,
+    0.10.0, fire ants searching 4,000-7,900 units away detected the player at 63-259
+    units right after an hour's wait, #8958] [hypothesis: the original's detection
+    during a wait is not documented; observer check 8958-alert-through-a-wait]. A
+    script's StartCombat not measured since stays as it is.
     So after a wait the actors are where their schedules have them, or as far on the
     way as an hour took them, and scripts ran hour by hour in the order of play. Behind
     the menu they change place from one hour to the next (a sleep's screen is black).

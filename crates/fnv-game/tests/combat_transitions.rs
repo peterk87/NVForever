@@ -11,6 +11,9 @@ mod start_combat;
 #[path = "combat_transitions/unloaded_search.rs"]
 mod unloaded_search;
 
+#[path = "combat_transitions/waited_hour.rs"]
+mod waited_hour;
+
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::awareness::State;

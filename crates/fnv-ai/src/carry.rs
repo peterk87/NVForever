@@ -2298,10 +2298,14 @@ impl Ai {
     /// patrol does not leave the point it waits at. Casual sandbox activities and patrol
     /// pauses run on [`Game::time`], which stands still in a menu; scheduled sleep and
     /// meals follow the advanced calendar.
+    /// Before anyone walks, the actors' awareness ages by `seconds`
+    /// ([`Game::pass_awareness_time`]): an alert that ran out in the hour sends its actor
+    /// back to its package, and nobody walks a search to where the player waits (#8958).
     /// Returns how many actors walked. [engineering choice: nothing read says what the
     /// original's actors do while the player waits.]
     pub fn pass_time(&mut self, game: &mut Game, nav: &NavGraph, seconds: f32, step: f32) -> usize {
         let step = step.max(1e-3);
+        game.pass_awareness_time(f64::from(seconds));
         // The actors processed out of the loaded cells run their scripts once in the
         // hour, as at a low-process update (`Game::run_far_frame`) [design: the loaded
         // cells' scripts wait for the game to go on; issue #2445, Chauncey's warp to the
