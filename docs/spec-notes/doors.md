@@ -384,6 +384,25 @@ to the player.
   there is observer check `docs/handoff/observer-checks/6249-bison-steve-elevator.md`].
   Smoke `bison-steve-elevator-repair` repairs and rides down and up at once.
 
+## 8. A door's script that takes the controls and nobody gives them back (#9468)
+
+Gomorrah's street doors (`GomorrahHotelDoorScript`, 0x00127959) run
+`DisablePlayerControls` as the player goes in, unless the entrance guard is dead or his
+faction the player's enemy; his greeting (INFO 0x0012793D) gives the controls back. The
+Tops' (`TopsExteriorDoorSCRIPT`, 0x00129016) does the same for its greeter [observed:
+SCTX]. Neither asks whether the greeter can greet: a guard in a fight with the player
+shoots instead, and the controls stay off [observed: smoke `softlock-gomorrah-guard-fights`
+before the fix].
+
+- The player who reported it says the original locks up the same way [hypothesis: not
+  checked]. Ending the hold is NVForever's own [design]: 10 s of a fight with no
+  conversation, or 30 s with no conversation, line, menu or quest stage.
+- Only while every hold on the movement controls is a load door's own script. Doors take
+  the controls for scenes too (16 door scripts in the masters and TTW, Hoover Dam's and
+  the add-ons' endings among them [observed: survey of SCPT and DOOR]), hence what starts
+  the wait again. Any other script's hold is only reported
+  (`fnv_game::softlock::DoorWatch`).
+
 ## Wave 6D-9 Live Observation (2026-11-25)
 
 - **Load door teleport getters & `SetDoorTeleport` degrees / omitted coords** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_28_load_door_teleport_coords_cell_and_setteleport`: `PROBE|w6d9_28_load_door_teleport_coords_cell_and_setteleport|ext(is=1,lk=1,c=0,r=72.8)|int(is=1,lk=1,c=1)|set(0->1,lk=1,c=1,xyz=100.5:200.2:300.0)|r=90.00|om(lk=1,x=2430.0)`]: confirms `GetTeleportCell` returns null (`0`) on an exterior-bound load door (`0x00103E61`) and the interior cell (`1`) on an interior-to-interior load door (`0x000840AC`), confirms `GetDoorTeleportRot` returns **degrees** (`r=90.00` after `SetDoorTeleport ... 90.0`), and confirms omitted coordinates default to the target reference's position (`om(lk=1,x=2430.0)`).
