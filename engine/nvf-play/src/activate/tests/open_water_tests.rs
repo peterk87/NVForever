@@ -86,3 +86,16 @@ fn water_out_of_reach_or_behind_something_solid_is_not_the_target() {
     a.update();
     assert_eq!(target(&a), Some((STIM_REF, Source::Collision)));
 }
+
+/// #9450: water at the player's feet is in reach at an ordinary downward look, though
+/// more than the reach along the view: the eye 110 over the surface looking down 45°
+/// meets it 155.6 along the view, 110 across the ground (Megaton's bomb pool, wading).
+#[test]
+fn water_at_the_feet_is_in_reach_across_the_ground() {
+    let mut a = over_water(WATER);
+    a.world_mut().resource_mut::<Player>().feet = [0.0, 100.0, 50.0];
+    a.update();
+    let t = a.world().resource::<Target>().0.clone().expect("the water at the feet is the target");
+    assert_eq!((t.form_id, &t.action), (WATER, &Action::Drink));
+    assert!((t.distance - 110.0 * std::f32::consts::SQRT_2).abs() < 0.01, "{}", t.distance);
+}
