@@ -258,10 +258,11 @@ mod tests {
             raw.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = native;
             let mut applied = Vec::new();
             let mut drawn_at = 0.0;
-            let _ = ctx.run_ui(raw, |ui| {
+            let mut output = ctx.run_ui(raw, |ui| {
                 applied.push(keep(ui.ctx(), 1080.0, last));
                 drawn_at = ui.ctx().pixels_per_point();
             });
+            output.textures_delta.clear();
             (applied[0], drawn_at)
         };
         let (applied, drawn_at) = frame(None, &mut last);
