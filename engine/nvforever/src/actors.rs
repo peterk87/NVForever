@@ -869,6 +869,24 @@ pub fn spawn_creature_body(
         let meshes = vec![None; part.shapes.len()];
         uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: true, no_shadow: false });
     }
+    // A creature with no body-part models (an empty NIFZ) whose skeleton file holds its
+    // skinned body is drawn from that file (#9511: Vault 87's FEVSubject, CREA
+    // 0x0004C67D, MODL `failedfevsubject.nif`, one skinned shape beside the bones and no
+    // NIFZ) [observed: fnvtool nif decode; hypothesis: the original draws a skeleton's own
+    // skinned shapes]. A file with no skinned shape is not a body: the other creatures
+    // with a model of their own and no NIFZ name the editor's `marker_creature.nif`
+    // (LvlTurretCeiling1024Securitron 0x0013A2AD, Zeta's DLC05TESTLvlAlienGun) [observed:
+    // a survey of the ten game masters, TTW and YUPTTW].
+    if c.parts.is_empty() {
+        if let Some(part) = ctx.part(&c.skeleton).filter(|p| p.shapes.iter().any(|s| s.skin.is_some())) {
+            if first_creature_report(base, &c.skeleton) {
+                info!("creature parts: {} ({base:08X}): no body-part models; {} shape(s) drawn from its skeleton {}", c.edid.as_deref().unwrap_or(""), part.shapes.len(), c.skeleton);
+            }
+            let materials = part.shapes.iter().map(|s| s.material.clone()).collect();
+            let meshes = vec![None; part.shapes.len()];
+            uses.push(PartUse { meshes, part, materials, layers: Vec::new(), hidden_shapes: Vec::new(), hidden_indices: Vec::new(), allow_partial_skin: false, by_ancestor: true, no_shadow: false });
+        }
+    }
     // The creature's base scale (BNAM) on top of the reference's [hypothesis, §10.1].
     drop(parts_span);
     let rt = rt * Affine3A::from_scale(Vec3::splat(c.base_scale as f32));
