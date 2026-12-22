@@ -210,6 +210,10 @@ pub const ORIGIN: &str = match option_env!("NVF_BUILD_ORIGIN") {
 /// `nvf_signal::wire::OFFICIAL_ORIGIN` is the same; a test in nvf-coop keeps them equal).
 pub const MAIN_ORIGIN: &str = "lootjunkieazza/nvforever";
 
+/// The same repository once it has moved to its organisation (#9647;
+/// `nvf_signal::wire::MOVED_ORIGIN` is the same).
+pub const MOVED_ORIGIN: &str = "forever-engine/nvforever";
+
 /// What made a build: the project's release or nightly workflow, a fork's copy of them, or
 /// anything else (a local build, which may hold changes of its own) [design: #5092].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,7 +238,7 @@ impl Provenance {
             return Provenance::Local;
         }
         match origin.map(str::trim) {
-            Some(o) if !o.eq_ignore_ascii_case(MAIN_ORIGIN) => {
+            Some(o) if !o.eq_ignore_ascii_case(MAIN_ORIGIN) && !o.eq_ignore_ascii_case(MOVED_ORIGIN) => {
                 let safe = !o.is_empty() && o.len() <= 64 && o.bytes().all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b));
                 Provenance::Fork(if safe { o.to_string() } else { String::new() })
             }
@@ -348,6 +352,8 @@ mod tests {
         assert_eq!(Provenance::of(false, None, Channel::Stable), Local);
         assert_eq!(Provenance::of(false, Some(MAIN_ORIGIN), Channel::Nightly), Local, "the origin alone makes nothing official");
         assert_eq!(Provenance::of(true, Some("LootJunkieAzza/NVForever"), Channel::Stable), Release);
+        assert_eq!(Provenance::of(true, Some("Forever-Engine/NVForever"), Channel::Stable), Release, "after the move (#9647)");
+        assert_eq!(Provenance::of(true, Some(MOVED_ORIGIN), Channel::Nightly), Nightly);
         assert_eq!(Provenance::of(true, None, Channel::Stable), Release, "from before NVF_BUILD_ORIGIN");
         assert_eq!(Provenance::of(true, Some(MAIN_ORIGIN), Channel::Nightly), Nightly);
         assert_eq!(Provenance::of(true, Some("someone/nvforever"), Channel::Nightly), Fork("someone/nvforever".into()));

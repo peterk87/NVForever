@@ -132,6 +132,9 @@ pub fn from_wire(cands: &[WireCandidate]) -> Vec<Candidate> {
 /// The origin the main repository's release builds report (lowercased, as the service keeps it).
 pub const OFFICIAL_ORIGIN: &str = "lootjunkieazza/nvforever";
 
+/// What they report once the repository has moved to its organisation (#9647).
+pub const MOVED_ORIGIN: &str = "forever-engine/nvforever";
+
 /// The origin of a build that sent none (one from before the field, #4939).
 pub const UNKNOWN_ORIGIN: &str = "unknown";
 

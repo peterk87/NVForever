@@ -24,7 +24,7 @@ concurrency:
 
 jobs:
   mirror:
-    if: github.repository == 'LootJunkieAzza/NVForever'
+    if: contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository)
     runs-on: ubuntu-latest
     steps:
       - name: Clone bare

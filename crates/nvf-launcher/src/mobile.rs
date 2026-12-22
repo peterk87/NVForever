@@ -269,7 +269,6 @@ fn handle(home: &EngineHome, req: Request, get: &mut impl FnMut(&str) -> Result<
     }
 }
 
-const REPO_DOWNLOADS: &str = "https://github.com/LootJunkieAzza/NVForever/releases/download/";
 const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 
 fn safe_component(s: &str) -> bool {
@@ -279,10 +278,12 @@ fn safe_component(s: &str) -> bool {
 fn repo_asset_url(url: &str, tag: &str, name: &str) -> bool {
     safe_component(tag)
         && safe_component(name)
-        && url.strip_prefix(REPO_DOWNLOADS)
-            .and_then(|rest| rest.strip_prefix(tag))
-            .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|file| file == name)
+        && news::REPO_DOWNLOADS.iter().any(|base| {
+            url.strip_prefix(base)
+                .and_then(|rest| rest.strip_prefix(tag))
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|file| file == name)
+        })
 }
 
 fn checksum_for(sums: &str, name: &str) -> Option<String> {

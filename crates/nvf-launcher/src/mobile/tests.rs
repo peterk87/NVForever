@@ -185,6 +185,33 @@ fn mods_edit_the_real_plugin_list_and_shared_new_game_fields() {
     assert_eq!(fields, start::Fields::ttw());
 }
 
+/// The release list names its files under the new owner once the repository has moved (#9647).
+#[test]
+fn check_update_takes_the_apk_from_the_organisation_and_from_no_other_owner() {
+    let fixture = Fixture::new();
+    let apk = "NVForever-v0.9.0-android-arm64.apk";
+    for (owner, taken) in [("LootJunkieAzza", true), ("Forever-Engine", true), ("someone", false)] {
+        let base = format!("https://github.com/{owner}/NVForever/releases/download/v0.9.0");
+        let releases = json!([{
+            "tag_name": "v0.9.0",
+            "draft": false,
+            "html_url": "https://github.com/Forever-Engine/NVForever/releases/tag/v0.9.0",
+            "body": "",
+            "assets": [
+                {"name": apk, "browser_download_url": format!("{base}/{apk}"), "size": 1},
+                {"name": "SHA256SUMS.txt", "browser_download_url": format!("{base}/SHA256SUMS.txt"), "size": 1}
+            ]
+        }]).to_string();
+        let reply: Value = serde_json::from_str(&request(
+            &fixture.home(),
+            &json!({"action": "check_update", "current": "0.8.1"}).to_string(),
+            |url| if url == news::RELEASES { Ok(releases.clone()) } else { Ok(format!("{}  {apk}\n", "a".repeat(64))) },
+        )).unwrap();
+        assert_eq!(reply["data"]["available"], true, "{owner}");
+        assert_eq!(!reply["data"]["asset"].is_null(), taken, "{owner}");
+    }
+}
+
 #[test]
 fn check_update_selects_signed_arm64_apk_verifies_url_and_extracts_checksum() {
     let fixture = Fixture::new();
