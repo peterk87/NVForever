@@ -48,6 +48,8 @@ pub(super) enum Route {
     Create,
     Update,
     Staged,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Direct,
 }
 
 impl Probe {
@@ -105,6 +107,13 @@ impl Probe {
                 f.creates += 1;
                 f.ordinary += bytes;
                 'c'
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Route::Direct => {
+                // Render-thread bytes. Keep the existing payload and worker totals valid.
+                f.creates += 1;
+                f.ordinary += bytes;
+                'd'
             }
             Route::Update => {
                 f.update_calls += 1;

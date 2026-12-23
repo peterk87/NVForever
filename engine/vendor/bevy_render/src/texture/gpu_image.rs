@@ -155,6 +155,10 @@ impl RenderAsset for GpuImage {
         param: &mut SystemParamItem<Self::Param>,
         event: crate::render_asset::NvfUploadPhase,
     ) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let crate::render_asset::NvfUploadPhase::Begin(limit) = event {
+            param.4.limited = limit.is_some();
+        }
         param.4.probe.phase(event);
     }
 
@@ -232,8 +236,21 @@ impl RenderAsset for GpuImage {
             prev.texture.clone()
         } else if let Some(data) = upload {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let direct = if staged.is_none()
+                && previous_asset.is_none()
+                && _next.limited
+                && shared.is_none()
+                && data.len() >= 4 << 20
+            {
+                _next.pool.as_ref().and_then(|pool| pool.direct(default_sampler.id(), &image))
+            } else {
+                None
+            };
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             let mode = if staged.is_some() {
                 upload_probe::Route::Staged
+            } else if direct.is_some() {
+                upload_probe::Route::Direct
             } else {
                 upload_probe::Route::Create
             };
@@ -247,7 +264,7 @@ impl RenderAsset for GpuImage {
                 data,
             );
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            let result = staged.map_or_else(standard, |job| {
+            let result = staged.or(direct).map_or_else(standard, |job| {
                 job.submit(render_device, render_queue, &image)
             });
             #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -617,6 +634,8 @@ pub struct NvfImageStage {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pool: Option<ahead::Pool>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
+    limited: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     prepared: Option<ahead::Ticket>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     shared: Option<std::sync::Arc<Vec<u8>>>,
@@ -866,6 +885,7 @@ mod ahead {
     pub(super) struct Pool {
         epoch: SamplerId,
         idle: Vec<Arc<AtomicBool>>,
+        direct: Option<Arc<OnceLock<Vec<Buffer>>>>,
         send: mpsc::Sender<Work>,
     }
 
@@ -884,6 +904,10 @@ mod ahead {
             let count = buffer_count(std::env::var("NVF_STAGE_BUFFERS").ok().as_deref());
             let idle: Vec<_> = (0..count).map(|_| Arc::new(AtomicBool::new(false))).collect();
             let free = idle.clone();
+            let direct = std::env::var("NVF_STAGE_DIRECT")
+                .is_ok_and(|v| v.trim() == "1")
+                .then(|| Arc::new(OnceLock::new()));
+            let publish = direct.clone();
             // Initialise off the render thread. Dropping the sole sender on
             // device recovery or shutdown terminates this worker.
             thread::Builder::new()
@@ -902,6 +926,10 @@ mod ahead {
                             buffer
                         })
                         .collect();
+                    if let Some(publish) = publish {
+                        // References only. Both paths use the same mapped buffers and flags.
+                        let _ = publish.set(buffers.clone());
+                    }
                     drop(device);
                     for Work {
                         bytes,
@@ -927,7 +955,32 @@ mod ahead {
                     }
                 })
                 .ok()?;
-            Some(Self { epoch, idle, send })
+            Some(Self { epoch, idle, direct, send })
+        }
+
+        /// NVF_STAGE_DIRECT=1. The renderer may use an idle mapped buffer for a
+        /// new image already admitted this pass. No waiting, no extra GPU storage,
+        /// no change to the FIFO, the budget or the worker's outstanding ticket.
+        /// On a device change or any miss use the standard upload immediately.
+        pub(super) fn direct(&self, epoch: SamplerId, image: &Image) -> Option<Ticket> {
+            let buffers = self.direct.as_ref()?.get()?;
+            if epoch != self.epoch {
+                return None;
+            }
+            let levels = layout(image)?;
+            let bytes = image.data.as_deref()?;
+            // Both claimants run serially in prepare_assets. A completion
+            // callback only publishes a slot after a successful remap.
+            let i = self.idle.iter().rposition(|flag| {
+                flag.compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            })?;
+            Ticket {
+                buffer: Some(buffers[i].clone()),
+                levels,
+                filled: 0,
+                idle: self.idle[i].clone(),
+            }
+            .complete(bytes)
         }
     }
 
