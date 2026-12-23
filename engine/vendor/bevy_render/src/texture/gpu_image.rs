@@ -624,7 +624,8 @@ pub struct NvfImageStage {
 
 /// Optional pre-staging for *already deferred* large BC images. No extra
 /// upload budget. The worker never submits to the shared queue, never needs
-/// the ECS, and never waits on the render thread. One mapped buffer per device.
+/// the ECS, and never waits on the render thread. One mapped buffer per device,
+/// or up to three with `NVF_STAGE_BUFFERS`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod ahead {
     use super::*;
@@ -645,6 +646,14 @@ mod ahead {
     fn enabled() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var("NVF_STAGE_AHEAD").ok().is_none_or(|v| v.trim() == "1"))
+    }
+
+    /// Mapped buffers the worker rotates through. `plan` runs at the end of the pass
+    /// that submitted the last ticket, so with one buffer it is always still in use
+    /// there, and the next large image in a run is copied by the renderer. One ticket
+    /// is still outstanding at most. `NVF_STAGE_BUFFERS=1..=3`, [`CAPACITY`] each.
+    fn buffer_count(value: Option<&str>) -> usize {
+        value.and_then(|v| v.trim().parse().ok()).filter(|n| (1..=3).contains(n)).unwrap_or(1)
     }
 
     #[derive(Debug)]
@@ -849,13 +858,14 @@ mod ahead {
     struct Work {
         bytes: Arc<Vec<u8>>,
         levels: Vec<Level>,
+        slot: usize,
         reclaim: Arc<AtomicBool>,
         reply: mpsc::Sender<Option<Ticket>>,
     }
 
     pub(super) struct Pool {
         epoch: SamplerId,
-        idle: Arc<AtomicBool>,
+        idle: Vec<Arc<AtomicBool>>,
         send: mpsc::Sender<Work>,
     }
 
@@ -871,36 +881,45 @@ mod ahead {
             }
             let device = device.wgpu_device().clone();
             let (send, input) = mpsc::channel::<Work>();
-            let idle = Arc::new(AtomicBool::new(false));
+            let count = buffer_count(std::env::var("NVF_STAGE_BUFFERS").ok().as_deref());
+            let idle: Vec<_> = (0..count).map(|_| Arc::new(AtomicBool::new(false))).collect();
             let free = idle.clone();
             // Initialise off the render thread. Dropping the sole sender on
             // device recovery or shutdown terminates this worker.
             thread::Builder::new()
                 .name("NVF texture staging".into())
                 .spawn(move || {
-                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: Some("NVF deferred BC upload"),
-                        size: CAPACITY as u64,
-                        usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
-                        mapped_at_creation: true,
-                    });
+                    let buffers: Vec<_> = free
+                        .iter()
+                        .map(|free| {
+                            let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("NVF deferred BC upload"),
+                                size: CAPACITY as u64,
+                                usage: BufferUsages::COPY_SRC | BufferUsages::MAP_WRITE,
+                                mapped_at_creation: true,
+                            });
+                            free.store(true, Ordering::Release);
+                            buffer
+                        })
+                        .collect();
                     drop(device);
-                    free.store(true, Ordering::Release);
                     for Work {
                         bytes,
                         levels,
+                        slot,
                         reclaim,
                         reply,
                     } in input
                     {
-                        let ticket = write(&buffer, &levels, &bytes, 0, |_| {
+                        let buffer = &buffers[slot];
+                        let ticket = write(buffer, &levels, &bytes, 0, |_| {
                             reclaim.load(Ordering::Acquire)
                         })
                         .map(|filled| Ticket {
                             buffer: Some(buffer.clone()),
                             levels,
                             filled,
-                            idle: free.clone(),
+                            idle: free[slot].clone(),
                         });
                         drop(bytes);
                         // A cancelled receiver drops this ticket without unmapping.
@@ -928,12 +947,14 @@ mod ahead {
         }
         let pool = state.pool.as_ref()?;
         let limit = limit?;
-        if next.is_empty() || !pool.idle.load(Ordering::Acquire) {
+        // The flag of a buffer is set only once the GPU has finished with it and it is mapped.
+        let slot = pool.idle.iter().position(|idle| idle.load(Ordering::Acquire));
+        let Some(slot) = slot.filter(|_| !next.is_empty()) else {
             if let Some(f) = &mut state.probe.line {
                 f.busy = !next.is_empty();
             }
             return None;
-        }
+        };
         let mut prefix: usize = 0;
         for (key, image) in next {
             if prefix >= limit {
@@ -951,12 +972,13 @@ mod ahead {
             let (reply, response) = mpsc::channel();
             let bytes = Arc::new(image.data.take()?);
             let reclaim = Arc::new(AtomicBool::new(false));
-            pool.idle.store(false, Ordering::Release);
+            pool.idle[slot].store(false, Ordering::Release);
             if pool
                 .send
                 .send(Work {
                     bytes: bytes.clone(),
                     levels,
+                    slot,
                     reclaim: reclaim.clone(),
                     reply,
                 })
@@ -1061,6 +1083,13 @@ mod ahead {
             }
             assert_eq!(packed, 5_592_432);
             assert!(aligned > packed && aligned <= CAPACITY);
+        }
+
+        #[test]
+        fn staging_buffer_count_defaults_to_one_and_is_bounded() {
+            for (value, count) in [(None, 1), (Some("2"), 2), (Some(" 3 "), 3), (Some("0"), 1), (Some("4"), 1), (Some("x"), 1)] {
+                assert_eq!(buffer_count(value), count);
+            }
         }
 
         #[test]
