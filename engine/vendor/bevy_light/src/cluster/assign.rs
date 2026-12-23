@@ -225,6 +225,7 @@ pub(crate) fn assign_objects_to_clusters(
         return;
     };
 
+    let room_box = probe_clip_mode();
     clusterable_objects.clear();
 
     // Collect clusterable objects if GPU clustering is disabled.
@@ -662,7 +663,25 @@ pub(crate) fn assign_objects_to_clusters(
                 } else {
                     Some(cluster_coordinates.y)
                 };
-                for z in min_cluster.z..=max_cluster.z {
+                // Clip only reflection probes. Keep Bevy's sphere refinement and
+                // original depth history for lights, probes, decals and spot grids.
+                let (clip_low, clip_high) = if room_box > 0
+                    && !is_orthographic
+                    && matches!(clusterable_object.object_type, ClusterableObjectType::ReflectionProbe)
+                {
+                    probe_bounds(
+                        view_from_world * clusterable_object.transform.to_matrix(),
+                        camera.clip_from_view(),
+                        cluster_factors,
+                        clusters.dimensions,
+                        room_box,
+                        min_cluster,
+                        max_cluster,
+                    )
+                } else {
+                    (min_cluster, max_cluster)
+                };
+                for z in clip_low.z..=clip_high.z {
                     let mut depths = None;
                     let mut z_object = view_clusterable_object_sphere;
                     if z_center.is_none() || z != z_center.unwrap() {
@@ -682,7 +701,7 @@ pub(crate) fn assign_objects_to_clusters(
                             continue;
                         }
                     }
-                    for y in min_cluster.y..=max_cluster.y {
+                    for y in clip_low.y..=clip_high.y {
                         let mut y_object = z_object;
                         if y_center.is_none() || y != y_center.unwrap() {
                             // The y plane closer to the clusterable object has
@@ -829,11 +848,15 @@ pub(crate) fn assign_objects_to_clusters(
                             }
 
                             ClusterableObjectType::ReflectionProbe => {
-                                // Reflection probes currently affect all
-                                // clusters in their bounding sphere.
-                                //
-                                // TODO: Cull more aggressively based on the
-                                // probe's OBB.
+                                // Intersect after refinement. Starting Bevy's search
+                                // inside the clipped row could add its last cell by default.
+                                let first = min_x.max(clip_low.x);
+                                let max_x = max_x.min(clip_high.x);
+                                if first > max_x {
+                                    continue;
+                                }
+                                cluster_index += ((first - min_x) * clusters.dimensions.z) as usize;
+                                let min_x = first;
                                 for _ in min_x..=max_x {
                                     clusterable_objects[cluster_index]
                                         .add_reflection_probe(clusterable_object.entity);
@@ -880,6 +903,209 @@ pub(crate) fn assign_objects_to_clusters(
         // heuristics on the next frame.
         clusters.last_frame_total_cluster_index_count = Some(total_cluster_index_count);
         clusters.last_frame_farthest_z = Some(farthest_z);
+    }
+}
+
+// NVForever room probes affect only the local cube [-0.5, 0.5]^3.
+// The fallback sphere is intentionally unchanged for the visibility test
+// and the next frame's far plane. This narrows only the index write loops.
+fn probe_clip_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("NVF_PROBE_BOUNDS").as_deref() {
+        Ok("1") => 1, // depth interval only
+        Ok("2") => 2, // depth and screen rectangle
+        _ => 0,
+    })
+}
+
+fn probe_bounds(
+    view_from_probe: Mat4,
+    clip_from_view: Mat4,
+    factors: Vec2,
+    dims: UVec3,
+    mode: u8,
+    mut lo: UVec3,
+    mut hi: UVec3,
+) -> (UVec3, UVec3) {
+    // The caller handles only perspective views. Any non-finite input keeps
+    // the existing range. Include a margin for quantisation and matrix inversion.
+    if !view_from_probe.is_finite()
+        || !clip_from_view.is_finite()
+        || !factors.is_finite()
+        || factors.x <= 0.
+        || dims.min_element() == 0
+    {
+        return (lo, hi);
+    }
+    let z = view_from_probe.row(2);
+    let half = z.truncate().abs().element_sum() * 0.502 + 2.0;
+    let first = -z.w - half;
+    let end = -z.w + half;
+    if !first.is_finite() || !end.is_finite() {
+        return (lo, hi);
+    }
+    if first > 0. {
+        lo.z = lo.z.max(view_z_to_z_slice(factors, dims.z, -first, false));
+    }
+    if end > 0. {
+        hi.z = hi.z.min(view_z_to_z_slice(factors, dims.z, -end, false));
+    }
+    if mode > 1 {
+        // For each screen boundary, project its homogeneous plane into
+        // probe space. On the unit cube the interval of dot(p,[xyz,1])
+        // has centre p.w and half-width (|px| + |py| + |pz|)/2. Avoid a
+        // perspective divide for boxes which straddle the eye. Include one
+        // adjacent tile on each side for jitter and integer tile edges.
+        let clip = clip_from_view * view_from_probe;
+        let w = clip.row(3);
+        if clip.is_finite() {
+            (lo.x, hi.x) = probe_axis(clip.row(0), w, dims.x, lo.x, hi.x);
+            (lo.y, hi.y) = probe_axis(-clip.row(1), w, dims.y, lo.y, hi.y);
+        }
+    }
+    (lo, hi)
+}
+
+fn probe_axis(axis: Vec4, w: Vec4, count: u32, lo: u32, hi: u32) -> (u32, u32) {
+    let step = 2.0 / count as f32;
+    let plane = |edge: u32| {
+        let p = axis - w * (edge as f32 * step - 1.0);
+        (p.w, p.truncate().abs().element_sum() * 0.502 + 2.0)
+    };
+    let (mut l, mut h) = (lo, hi);
+    while l < h {
+        let (c, r) = plane(l + 1);
+        if !c.is_finite() || c - r <= 0.0 {
+            break;
+        }
+        l += 1;
+    }
+    while h > l {
+        let (c, r) = plane(h);
+        if !c.is_finite() || c + r >= 0.0 {
+            break;
+        }
+        h -= 1;
+    }
+    (lo.max(l.saturating_sub(1)), hi.min(h + 1))
+}
+
+#[cfg(test)]
+mod probe_bounds_tests {
+    use super::*;
+    use bevy_math::Quat;
+
+    #[test]
+    fn both_screen_edges_and_boxes_straddling_the_eye_are_conservative() {
+        let dims = UVec3::new(17, 9, 24);
+        let factors = calculate_cluster_factors(5., 4000., 24., false);
+        let clip = bevy_math::proj::perspective_infinite_reverse(1.03, 16. / 9., 4.);
+        for x in [-240., 0., 240.] {
+            let m = Mat4::from_scale_rotation_translation(
+                Vec3::splat(40.),
+                Quat::IDENTITY,
+                Vec3::new(x, 0., -300.),
+            );
+            let (lo, hi) = probe_bounds(m, clip, factors, dims, 2, UVec3::ZERO, dims - UVec3::ONE);
+            if x < 0. {
+                assert_eq!(lo.x, 0);
+                assert!(hi.x < dims.x / 2);
+            }
+            if x > 0. {
+                assert!(lo.x > dims.x / 2);
+                assert_eq!(hi.x, dims.x - 1);
+            }
+            assert!(lo.z > 0 && hi.z < dims.z - 1);
+        }
+        let eye = Mat4::from_scale(Vec3::splat(300.));
+        let (lo, hi) = probe_bounds(eye, clip, factors, dims, 2, UVec3::ZERO, dims - UVec3::ONE);
+        assert_eq!(lo, UVec3::ZERO);
+        assert_eq!((hi.x, hi.y), (16, 8));
+        let bad = Mat4::from_scale(Vec3::splat(f32::NAN));
+        let all = (UVec3::ZERO, dims - UVec3::ONE);
+        assert_eq!(probe_bounds(bad, clip, factors, dims, 2, all.0, all.1), all);
+        assert_eq!(
+            probe_bounds(eye, clip, Vec2::NAN, dims, 2, all.0, all.1),
+            all
+        );
+    }
+
+    #[test]
+    fn fragments_inside_transformed_probe_boxes_survive_each_axis() {
+        let mut seed = 87u32;
+        let mut f = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / 16777216.0
+        };
+        let mut verified = 0;
+        for i in 0..2048 {
+            let dims = match i % 4 {
+                0 => UVec3::new(17, 9, 24),
+                1 => UVec3::new(4, 5, 8),
+                2 => UVec3::new(1, 1, 16),
+                _ => UVec3::new(32, 8, 16),
+            };
+            let factors = calculate_cluster_factors(5., 2500. + 1200. * f(), dims.z as f32, false);
+            let mut clip =
+                bevy_math::proj::perspective_infinite_reverse(0.5 + 1.4 * f(), 0.45 + f() * 2., 2.);
+            clip.z_axis.x = 0.12 * (f() - 0.5);
+            clip.z_axis.y = 0.12 * (f() - 0.5);
+            let scale = Vec3::new(
+                (10. + 1500. * f()) * if i % 2 == 0 { 1. } else { -1. },
+                20. + 750. * f(),
+                10. + 4000. * f(),
+            );
+            let rot = Quat::from_rotation_z(f() * 5.)
+                * Quat::from_rotation_y(f() * 5.)
+                * Quat::from_rotation_x(f() * 5.);
+            let pos = Vec3::new((f() - 0.5) * 2500., (f() - 0.5) * 1500., 300. - 5000. * f());
+            let mut model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+            model.x_axis.y += f() * 50.;
+            let (lo, hi) = probe_bounds(
+                model,
+                clip,
+                factors,
+                dims,
+                2,
+                UVec3::ZERO,
+                dims - UVec3::ONE,
+            );
+            let (depth_lo, depth_hi) = probe_bounds(
+                model,
+                clip,
+                factors,
+                dims,
+                1,
+                UVec3::ZERO,
+                dims - UVec3::ONE,
+            );
+            assert_eq!((lo.z, hi.z), (depth_lo.z, depth_hi.z));
+            for k in 0..64 {
+                let pt = if k < 8 {
+                    Vec3::new((k & 1) as f32, ((k >> 1) & 1) as f32, ((k >> 2) & 1) as f32)
+                } else {
+                    Vec3::new(f(), f(), f())
+                } - Vec3::splat(0.5);
+                let view = model * pt.extend(1.);
+                if view.z >= -2. {
+                    continue;
+                }
+                let q = clip * view;
+                let ndc = q.truncate() / q.w;
+                if ndc.x.abs() > 1. || ndc.y.abs() > 1. {
+                    continue;
+                }
+                let cell = ndc_position_to_cluster(dims, factors, false, ndc, view.z);
+                assert!(
+                    cell.cmpge(lo).all() && cell.cmple(hi).all(),
+                    "{cell:?} outside {lo:?}..{hi:?}"
+                );
+                verified += 1;
+            }
+        }
+        assert!(verified > 45000);
     }
 }
 
