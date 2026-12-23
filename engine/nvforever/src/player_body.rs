@@ -109,6 +109,7 @@ use nvf_assets::material_anim::StoredLook;
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::NifMaterial;
+use nvf_assets::read_pool::ReadPriority;
 use nvf_play::combat::WeaponAnim;
 use nvf_play::control::{BodyView, PlayerControl};
 use nvf_play::phys::PhysState;
@@ -3001,21 +3002,29 @@ fn default_eye(skel: &PreparedSkeleton, head: usize) -> Vec3 {
     bind.inverse().transform_point3(world.into())
 }
 
-/// The models the hotkeys' weapons are drawn with: path, whether the first-person one, and
-/// the weapon's alternate textures for the view, as [`ensure_body`] asks for them.
-fn hotkey_models<'a>(actors: &'a fnv_actor::ActorForms, hotkeys: &nvf_play::hotkeys::Hotkeys) -> Vec<(String, bool, &'a [fnv_world::alt_textures::AltTexture])> {
-    let mut out = Vec::new();
-    for slot in hotkeys.0.iter().flatten() {
-        let id = FormId(slot.item);
-        let Some(w) = actors.weapons.get(&id) else { continue };
-        for first in [false, true] {
-            let Some(model) = w.model_for(first, slot.mods) else { continue };
-            if !first_person::is_own_addon_model(actors, w, model) {
-                out.push((fnv_actor::resolve::mesh_path(model), first, actors.weapon_alt_textures(id, first, slot.mods)));
-            }
-        }
-    }
-    out
+/// Seconds the player's weapon change waits for the weapon's models to be prepared on a worker
+/// thread before they are read on this one, as before [design: a model takes 3-32 ms, and its
+/// read goes before the streaming ones; the old weapon in the hands for longer would be seen].
+const WEAPON_WAIT: f32 = 0.5;
+
+/// A model a weapon is drawn with: path, whether the first-person one, and the weapon's
+/// alternate textures for the view, as [`ensure_body`] asks for it.
+type WeaponModel<'a> = (String, bool, &'a [fnv_world::alt_textures::AltTexture]);
+
+/// The models weapon `id` with the mods `mods` is drawn with, one a view (none for an item
+/// that is no weapon, or a view that wears its model as an addon).
+fn weapon_models(actors: &fnv_actor::ActorForms, id: FormId, mods: u8) -> impl Iterator<Item = WeaponModel<'_>> {
+    let w = actors.weapons.get(&id);
+    [false, true].into_iter().filter_map(move |first| {
+        let w = w?;
+        let model = w.model_for(first, mods).filter(|m| !first_person::is_own_addon_model(actors, w, m))?;
+        Some((fnv_actor::resolve::mesh_path(model), first, actors.weapon_alt_textures(id, first, mods)))
+    })
+}
+
+/// The models the hotkeys' weapons are drawn with ([`weapon_models`]).
+fn hotkey_models<'a>(actors: &'a fnv_actor::ActorForms, hotkeys: &nvf_play::hotkeys::Hotkeys) -> Vec<WeaponModel<'a>> {
+    hotkeys.0.iter().flatten().flat_map(|slot| weapon_models(actors, FormId(slot.item), slot.mods)).collect()
 }
 
 /// Once a second: the weapons on the hotkeys have their models prepared on worker threads
@@ -3043,7 +3052,7 @@ fn ensure_body(
     (parents, children): (Query<&ChildOf>, Query<&Children>),
     layered: Query<(), crate::place_layers::Layered>,
     (death, knock): (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
-    (mut script, real, mut last_look, mut kept): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<f32>, Local<Vec<Arc<nvf_assets::model::PreparedModel>>>),
+    (mut script, real, mut last_look, mut kept, mut weapon_since): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<f32>, Local<Vec<Arc<nvf_assets::model::PreparedModel>>>, Local<Option<f32>>),
 ) {
     let (Some(world), Ok(world_root)) = (world, root.single()) else { return };
     // [design, #5771] A seamless door's crossing makes the other world root the current one
@@ -3070,6 +3079,23 @@ fn ensure_body(
     // The look chosen in the character creator (docs/spec-notes/character-creator.md §5).
     let look = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.player.look.as_ref()).map(nvf_play::creator::actor_look);
     let state = &mut *state;
+    // A weapon change waits until the weapon's models are prepared on a worker thread, the old
+    // weapon in the hands meanwhile, as an NPC's does (`arm_ahead`): read here, the change took
+    // 3-32 ms of a frame. The whole update waits, as the weapon can dress the body too
+    // ([`equipped`]: "Hide Backpack", a hand model). A script's reload does not wait.
+    let changed = state.body.is_some() && (state.motion.weapon != weapon || state.motion.weapon_mods != weapon_mods);
+    if changed && !update_3d && equip_mask == 0 && crate::arm_ahead::on() {
+        // Every model is asked for, so both views' are under way at once.
+        let missing = weapon.into_iter().flat_map(|id| weapon_models(&world.actors, id, weapon_mods)).filter(|(path, first, swaps)| models.model_view_ready_at(path, *first, swaps, ReadPriority::NOW).is_none()).count();
+        if missing > 0 {
+            let now = real.elapsed_secs();
+            if now - *weapon_since.get_or_insert(now) < WEAPON_WAIT {
+                return;
+            }
+            warn!("player weapon: its models were not in after {WEAPON_WAIT} s: read on this thread");
+        }
+    }
+    *weapon_since = None;
     let force_body = update_3d || (equip_mask & !fnv_game::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
     let force_weapon = update_3d || (equip_mask & fnv_game::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
     if update_3d {
@@ -9031,6 +9057,69 @@ mod tests {
         let body2 = app.world().resource::<PlayerBody>().body.as_ref().unwrap();
         assert_eq!(body2.third.root, after_root);
         assert_eq!(body2.third.weapon_model, Some(after_weapon));
+    }
+
+    /// The player takes up weapon 5 (`weapon.nif`, which nothing has read yet) for the one
+    /// in hand.
+    fn take_up_another_weapon(app: &mut App) -> FormId {
+        let (old, new) = (FormId(2), FormId(5));
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        let inv = sim.world.get(FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap();
+        inv.remove(old, 1);
+        inv.add(new, 1);
+        inv.set_equipped(new);
+        new
+    }
+
+    /// The weapon the player's rigs hold and its model in third person, and the body's root.
+    fn in_hand(app: &App) -> (Option<FormId>, Option<Entity>, Entity) {
+        let player = app.world().resource::<PlayerBody>();
+        let third = &player.body.as_ref().unwrap().third;
+        (player.motion.weapon, third.weapon_model, third.root)
+    }
+
+    #[test]
+    fn a_new_weapon_is_prepared_off_this_thread_with_the_old_one_still_in_hand() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, _files) = player_refresh_fixture();
+        let before = in_hand(&app);
+        let new = take_up_another_weapon(&mut app);
+        app.update();
+        assert_eq!(in_hand(&app), before, "neither the weapon nor the body changes before the model is prepared");
+        let began = std::time::Instant::now();
+        while in_hand(&app) == before {
+            assert!(began.elapsed().as_secs() < 30, "the model came in");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            app.world_mut().run_system_once(|mut models: ModelCtx| models.take_fetched(0.0, None)).unwrap();
+            app.update();
+        }
+        let after = in_hand(&app);
+        assert_eq!(after.0, Some(new));
+        assert!(after.1.is_some_and(|e| Some(e) != before.1), "{after:?}");
+        // Fists need no model: no wait.
+        app.world_mut().resource_mut::<SimState>().world.get(FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap().remove(new, 1);
+        app.update();
+        assert_eq!((in_hand(&app).0, in_hand(&app).1), (None, None));
+    }
+
+    #[test]
+    fn a_new_weapon_whose_model_does_not_come_in_is_read_here_at_the_limit() {
+        let (mut app, _files) = player_refresh_fixture();
+        let pass = |app: &mut App, secs: f32| {
+            app.world_mut().resource_mut::<Time<Real>>().update_with_duration(std::time::Duration::from_secs_f32(secs));
+            app.update();
+        };
+        pass(&mut app, 0.0);
+        let before = in_hand(&app);
+        // What the worker prepares is never taken in here.
+        let new = take_up_another_weapon(&mut app);
+        pass(&mut app, 0.0);
+        pass(&mut app, WEAPON_WAIT - 0.1);
+        assert_eq!(in_hand(&app), before);
+        pass(&mut app, 0.2);
+        let after = in_hand(&app);
+        assert_eq!(after.0, Some(new));
+        assert!(after.1.is_some_and(|e| Some(e) != before.1), "{after:?}");
     }
 
     #[test]
