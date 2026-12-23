@@ -333,3 +333,30 @@ fn identical_row_programs_have_independent_state_and_edits() {
     ui.update();
     assert_eq!(ui.tile(b).get("user1"), Some(&Value::Num(11.0)));
 }
+
+#[test]
+fn initial_changes_and_discovered_dependencies_keep_slot_order() {
+    // B dirties A (already visited) and C (still to come). C also already
+    // has its own change. D must observe C's new value in the same pass.
+    let xml = r#"<menu name="M">
+      <rect name="A"><user0>10</user0><user1><copy src="sibling(B)" trait="user1"/><add src="me()" trait="user0"/></user1></rect>
+      <rect name="B"><user0>11</user0><user1><copy src="me()" trait="user0"/><add>2</add></user1></rect>
+      <rect name="C"><user0>12</user0><user1><copy src="sibling(B)" trait="user1"/><add src="me()" trait="user0"/></user1></rect>
+      <rect name="D"><user1><copy src="sibling(C)" trait="user1"/><mul>3</mul></user1></rect>
+    </menu>"#;
+    let mut ui = Ui::new();
+    ui.load_menu(&MemSource::default().with("m.xml", xml), "m.xml").unwrap();
+    ui.update();
+    assert_eq!(ui.get_float("M/D/user1"), Some(75.0));
+    assert!(ui.set_float("M/C/user0", 20.0));
+    assert!(ui.set_float("M/A/user0", 3.0));
+    assert!(ui.set_float("M/B/user0", 5.0));
+    ui.dirty_exprs.extend_from_within(..);
+    assert_eq!(ui.update_values(), 5);
+    assert_eq!(ui.passes, 3);
+    assert_eq!(ui.get_float("M/A/user1"), Some(10.0));
+    assert_eq!(ui.get_float("M/C/user1"), Some(27.0));
+    assert_eq!(ui.get_float("M/D/user1"), Some(81.0));
+    assert!(ui.dirty_exprs.is_empty());
+    assert_eq!(ui.update_values(), 0);
+}

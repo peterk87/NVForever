@@ -2978,6 +2978,7 @@ impl Ui {
         }
         self.queue_structural_changes();
         let mut next_wave = std::mem::take(&mut self.dirty_exprs);
+        let mut initial = Vec::new();
         let mut current: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
         let roots_shape = self.roots_shape;
         for _ in 0..MAX_PASSES {
@@ -2990,10 +2991,22 @@ impl Ui {
                     }));
                 }
             }
-            current.extend(next_wave.drain(..).map(Reverse));
+            // Most row inserts already arrive in slot order. Sort these once and
+            // merge in the dependencies discovered during the pass, always taking
+            // the earliest slot. A dependency behind the cursor waits as before.
+            initial.clear();
+            std::mem::swap(&mut initial, &mut next_wave);
+            initial.sort_unstable();
+            let mut pending = initial.iter().copied().peekable();
             let mut this_pass = 0;
             let mut last = None;
-            while let Some(Reverse((id, k))) = current.pop() {
+            loop {
+                let (id, k) = match (pending.peek(), current.peek()) {
+                    (None, None) => break,
+                    (Some(a), Some(Reverse(b))) if a <= b => pending.next().unwrap(),
+                    (_, Some(_)) => current.pop().unwrap().0,
+                    (Some(_), None) => pending.next().unwrap(),
+                };
                 if last == Some((id, k)) {
                     continue;
                 }
@@ -3010,6 +3023,10 @@ impl Ui {
                         }
                     }
                 }
+            }
+            if next_wave.is_empty() && next_wave.capacity() < initial.capacity() {
+                initial.clear();
+                std::mem::swap(&mut initial, &mut next_wave);
             }
             changed += this_pass;
             if this_pass == 0 {
