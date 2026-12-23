@@ -74,7 +74,7 @@ Then:
   foes left in the other space are forgotten as a brought-along teammate's are
   (`Game::leave_foes_behind`). The engine takes it up as it takes up a teammate brought
   along (`Game::brought_along`), moves it onto the navmesh near the player if the marker
-  is off it (`brought_onto_navmesh`, #5860), and across a seamless door where the place
+  is off it (`brought_onto_navmesh`, #5860; its body is not tried there as a follower's is, #9224), and across a seamless door where the place
   left is still staged, despawns its staged-root body and spawns one fresh body under the
   current place's root (`residents::clear_other_place_body`) so its `PlaceLayered` slot
   and `StagedActors` membership update with no duplicates or stale-slot ghosts [design].

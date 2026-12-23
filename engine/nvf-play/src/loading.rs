@@ -171,6 +171,8 @@ pub struct Loading {
     /// The next screen is the plain one (set for one [`spawn_screen`]).
     plain_once: bool,
     waiting_click: bool,
+    /// That screen was a travel's, not the start's ([`Loading::moves_player`]).
+    clicked_after_travel: bool,
     trip: Option<Trip>,
     /// The start of the run, held until the world can be played ([`StartCover`]).
     start: Option<StartHold>,
@@ -377,6 +379,13 @@ impl Loading {
         self.trip.is_some()
     }
 
+    /// Whether the screen that is up only takes the player to another place, in the game
+    /// that goes on: a travel's, its wait for a press too ([`Loading::click_to_exit`]); not
+    /// the start's, nor a [`CoverRequest`]'s, which end the game being played or begin one.
+    /// The Pip-Boy radio plays on behind it (`crate::radio`).
+    pub fn moves_player(&self) -> bool {
+        !self.cover && self.start.is_none() && (self.trip.is_some() || (self.waiting_click && self.clicked_after_travel))
+    }
     /// Whether the travel up goes on behind black ([`Loading::black_next`]).
     pub fn behind_black(&self) -> bool {
         self.trip.is_some_and(|t| t.black)
@@ -1098,6 +1107,7 @@ fn finish(
     // (A door's black clears by itself, `black_fade`: no press waited for.)
     if loading.click_to_exit && !black {
         loading.waiting_click = true;
+        loading.clicked_after_travel = sent;
         for e in &roots {
             commands.entity(e).with_children(|p| {
                 let node = Node { position_type: PositionType::Absolute, bottom: Val::Percent(6.0), width: Val::Percent(100.0), justify_content: JustifyContent::Center, ..default() };
@@ -1307,6 +1317,19 @@ mod tests {
             assert_eq!(app.world_mut().query::<&LoadingRoot>().iter(app.world()).count(), 1);
             assert_eq!(app.world_mut().query::<&look::Tip>().iter(app.world()).count(), tips, "{text:?}");
         }
+    }
+
+    /// The screens that only take the player elsewhere, behind which the Pip-Boy radio plays
+    /// on: a travel's, its wait for a press too; not the start's nor a cover's (#8039).
+    #[test]
+    fn only_a_travels_screen_moves_the_player() {
+        let trip = || Trip { travel: Travel { world: None, interior: None, feet: [0.0; 3], heading_deg: 0.0, pitch_deg: None }, sent: true, frames: 0, started: 0.0, ready: None, black: false, told: 0.0 };
+        assert!(!Loading::default().moves_player(), "no screen");
+        assert!(Loading { trip: Some(trip()), ..default() }.moves_player());
+        assert!(Loading { waiting_click: true, clicked_after_travel: true, ..default() }.moves_player());
+        assert!(!Loading { waiting_click: true, ..default() }.moves_player(), "the start's wait for a press");
+        assert!(!Loading { trip: Some(trip()), ..Loading::starting_for_test(false) }.moves_player(), "a travel under the start's screen");
+        assert!(!Loading { cover: true, ..default() }.moves_player(), "a save loading, the main menu");
     }
 
     fn sent(app: &mut App) -> usize {

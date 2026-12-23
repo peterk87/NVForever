@@ -320,9 +320,9 @@ the bullet and note the ruling in the spec it links to.
     and its tweak waits. (`engine/nvf-play/src/key_repeat.rs`, `shake.rs`)
 66. **A grenade indicator on the HUD (#1891).** NVForever had none; it now draws the
     menu files' own explosive indicator for every live grenade whose blast would reach
-    you, on the grenade or on the view's edge pointing at it, for everyone. Where the
-    original puts it is a guess (observer check 190). The Tweaks tab's Hide Grenade
-    Indicator turns it off. (`engine/nvf-play/src/grenade_indicator.rs`)
+    you, for everyone. It stays round the crosshair and turns to point at the grenade
+    (your word, 2026-12-22, #9664); how near a grenade must be is a guess (observer check
+    190). The Tweaks tab's Hide Grenade Indicator turns it off. (`engine/nvf-play/src/grenade_indicator.rs`)
 67. **An idle vanity camera (#1891).** After 120 s with no input (the master's
     `fVanityModeAutoDelay`), the camera goes to third person and slowly circles you (a
     turn in about 42 s, our number); any input ends it and the view stays third person,
@@ -440,6 +440,15 @@ the bullet and note the ruling in the spec it links to.
   (b) a Neutral NPC already fighting the player when it dies is no murder, whoever
   started the fight, which keeps the cost for shooting bystanders; (c) Neutral kills give
   no karma at all, as HelpKarma's rule reads. Until you rule, (a) stays
+  ([crime-karma §4](spec-notes/crime-karma.md)).
+- **Karma now stops at −1000 and +1000, and an older save's karma drops to that (#9148).**
+  The original stops there [observed: `RewardKarma`, probe `w6d8_29`]; ours had no limit, so
+  long games hold more (a player's report: 3852.5). [design] Such a save comes to the limit
+  once, just after it is loaded, with a log line and no message on screen. Players will see
+  their karma number drop; the title and alignment stay, since Very Good starts at 750.
+  A mod that widens the limits keeps the karma. Choices: (a) keep it; (b) also say it in a
+  corner message; (c) leave the saved number until the next karma change, which would then
+  cut it and show as karma lost. Until you rule, (a) stays
   ([crime-karma §4](spec-notes/crime-karma.md)).
 - **Chinese and other multi-byte game text, and a bundled font (#1443 step 4).** [design,
   #1443] NVForever's own words have a Simplified Chinese file (`lang/zh.toml`) and the
@@ -1058,6 +1067,16 @@ the bullet and note the ruling in the spec it links to.
 
 - **Co-op hosts whose skills already climbed from a guest's Skilled are not repaired (#8166).** The fix stops a Party-mode guest's traits being cast on the host's player, but a host save that already took the extra +5s keeps them; the save records them per ability (`ability_mods` under NVDLC03TraitSkilledAE, a trait the host does not hold). Chosen: no repair, since the original keeps Skilled's +5 after a plain RemovePerk and the record cannot tell the two apart. Ruled otherwise: on load, take back a held-by-no-perk ability's recorded mods for co-op hosts ([coop-quest-sync.md](design/coop-quest-sync.md), `crate::revision::take_back_trait_mods`).
 
+- **Quick Loot on a scripted body: its OnActivate block runs at the first take, once per
+  showing of the list (#9700).** [design, #9700] A body or container whose OnActivate block
+  always reaches a bare `Activate` (Primm's residents) now gets its list. Chosen: looking
+  runs nothing; the first take of each showing runs the block as E would, without the menu;
+  later takes from the same list do not run it again. *Rule otherwise on:* (1) every take
+  runs it (as the extender's events do, #9036): a block that shows a message or counts would
+  do so per item; (2) showing the list runs it (the nearest to "E was pressed"): a quest
+  could then move on by looking at a body. (3) The rule is narrow: `Activate` on a condition
+  only still keeps its prompt, since that block may refuse the search; widening it would
+  show lists a script meant to keep shut ([quick-loot.md](design/quick-loot.md) §2).
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 
 
@@ -1144,6 +1163,9 @@ by runtime-compiled queries (tools/capture/jip_probes.py), results in the jip-* 
   - DisableKey/DisableControl hide a key from the player's controls (the engine's
     ControlInput) and from IsKeyPressed. GetControl of an unbound control gives 255
     (the INI's "none"). Neither is observed.
+  - Armour's DT, DR, full health and slots set by scripts reach combat, the Pip-Boy and the
+    repair menu, for the session only (docs/spec-notes/armor-stat-bridge.md, #2272), unlike
+    what the first entry of this list says of the other setters.
   - The delayed calls count game seconds, which stop while a menu is open, so a
     CallAfterSeconds with runWhen 1 does not count down in a menu. The page says
     the time counts there too.

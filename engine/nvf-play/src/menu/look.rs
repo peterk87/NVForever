@@ -337,8 +337,10 @@ pub fn row_height(lines: usize) -> f32 {
 /// The first row to draw: the list's own first row, or a later one when rows of two
 /// lines above the selection would push it out of the list.
 pub fn first_shown(heights: &[f32], first: usize, selected: usize) -> usize {
+    // An emptied list with a selection left over has nothing to index (#9597).
+    let Some(last) = heights.len().checked_sub(1).map(|n| selected.min(n)) else { return 0 };
     let mut first = first.min(heights.len());
-    while first < selected && heights[first..=selected.min(heights.len().saturating_sub(1))].iter().sum::<f32>() > LIST_H {
+    while first < last && heights[first..=last].iter().sum::<f32>() > LIST_H {
         first += 1;
     }
     first
@@ -1571,6 +1573,9 @@ mod tests {
         // Seven rows of one line fit; two-line rows above the selection push the first
         // drawn row down until the selection fits.
         assert_eq!(first_shown(&[51.0; 10], 0, 6), 0);
+        // A list that emptied under its selection (#9597), or is shorter than it.
+        assert_eq!((first_shown(&[], 0, 6), first_shown(&[], 3, 0)), (0, 0));
+        assert_eq!(first_shown(&[51.0; 2], 0, 6), 0);
         let mut h = vec![51.0; 10];
         h[1] = 86.0;
         h[2] = 86.0;

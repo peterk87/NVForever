@@ -922,6 +922,19 @@ on again. This is in addition to §10.3 (an ally that sees a fight joins it). Lo
   weapon's Min Range is not used: it "tells combat AI they don't need to be closer than
   this value" [documented: GECK wiki Weapons], and the service rifle's 768 had the
   troopers backing away most of the fight (first run, 2026-10-16).
+  **Who stands instead** [design, #9221; `combat_tactics::stands_ground`]: a gunman that
+  would step back stands and fires when its target fights in close combat (melee, bare
+  hands or a creature's own attacks) and it is Foolhardy (Confidence 4), a robot (CREA
+  type 6), or a creature that runs no faster than a person walks (85.3 units/s,
+  `SLOW_RUN`). While it stands it takes no cover and no flank place either. It still
+  steps back from a gunman, and out of its own weapon's blast, where it could not fire.
+  A Foolhardy protectron had walked backwards at a crawl from a mutant with a bat until
+  it died, which looked like fleeing [observed: player report R-EB9TP39G's log]. The
+  original's rule is not known: observer check 9221-foolhardy-gunman-against-melee. Log:
+  `stands and fires at … , in melee … units away: no step back`; the battle summary
+  counts `stood instead`.
+  Accepted as built, Foolhardy people included (owner decision 2026-12-22, #9623): an exception to the
+  rule of 2026-10-16 that every gunman steps back.
   **Short-reach guns** [design, #2351; `combat_tactics::back_off_band`]: the step back
   must end no farther than where the gun stops closing in (§16), or it steps back past
   that and closes in again for ever: a bloatfly (Bloatfly1HP: Max Range 250, Min Range

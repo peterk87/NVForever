@@ -71,12 +71,24 @@
 //! - **No subtitles**: a station's talk lines are heard, never subtitled (owner, list 5
 //!   item 27).
 //! - The Esc pause menu and a loading screen hold the radios and the programmes, as for
-//!   the placed loops (`crate::ambient`).
+//!   the placed loops (`crate::ambient`), but for the Pip-Boy's own:
+//! - **The Pip-Boy radio goes on through a travel's loading screen** (a door, fast travel,
+//!   a script moving the player; `Loading::moves_player`) while its station is received
+//!   [hypothesis: the original does, by a player's memory (#8039); observer check
+//!   8039-pipboy-radio-through-loading-screens]. The line, song or static playing is not
+//!   touched, in the new place either. The radios' clock runs with it to the end of that
+//!   line and no further ([`Radio::run_through_travel`]): the line's end script, what the
+//!   station says next and conversations scripts asked for wait for the screen to come
+//!   down, as every script does, so a line that ends behind it is followed by silence
+//!   until then [design]. Every other station's programme stands still meanwhile, and
+//!   placed radios are held as before; those on the Pip-Boy's station stop and join it
+//!   again after the screen. A save loading, the return to the main menu and the start's
+//!   screen hold the Pip-Boy too.
 //! - Test aid: `NVF_PLAY_TEST_RADIO=<seconds>:<next|previous|on|off|tune=<station>>[,...]`
 //!   presses `]` or `[`, turns the Pip-Boy radio on or off, or tunes it as a script's
 //!   `PipBoyRadio 1 <station>` does (a placed station or its base, by Editor ID or hex
-//!   FormID). Seconds of the radios' clock: from the first frame the scripts run, less
-//!   pauses and loading screens.
+//!   FormID). Seconds from the first frame the scripts run, less pauses and loading
+//!   screens (the Pip-Boy's going on through one does not count).
 //! - **A radio's sound stopped** (another place, a track replaced, a receiver no longer
 //!   wanted) fades out over `audio_out::DECLICK_FADE` (#2217) [design], not cut
 //!   mid-waveform (`audio_out::stop_sound`, counted as radio stops in `sfx declicks:
@@ -445,8 +457,13 @@ pub struct CodemodPipboyStation {
 
 #[derive(Resource, Default)]
 pub struct Radio {
-    /// Seconds the programmes have run (stands still while held).
+    /// Seconds the programmes have run (stands still while held, but for the Pip-Boy's
+    /// line behind a travel's loading screen: [`Radio::run_through_travel`]).
     clock: f64,
+    /// Seconds played with nothing held, for the test aid's times.
+    aid_clock: f64,
+    /// The Pip-Boy goes on behind the loading screen that is up, for the log.
+    through_travel: bool,
     programmes: HashMap<u32, Programme>,
     playing: HashMap<u32, Playing>,
     pub files: crate::file_bytes::FileBytes,
@@ -518,6 +535,37 @@ pub struct Radio {
 }
 
 impl Radio {
+    /// Run the clock `dt` seconds on for the line station `base` (the Pip-Boy's) is saying
+    /// behind a travel's loading screen, to that line's end at most: ending it runs scripts,
+    /// which wait for the screen to come down, and the clock then goes on from there, so
+    /// nothing of the next line is skipped. Not at all while it says nothing. The other
+    /// stations' times move with the clock: they stand still.
+    fn run_through_travel(&mut self, base: u32, dt: f64) {
+        let Some(on) = self.programmes.get(&base).and_then(|p| p.on_air.as_ref()) else { return };
+        let end = on.started + on.parts[on.part..].iter().map(|p| p.seconds).sum::<f64>();
+        let step = dt.min(end - self.clock).max(0.0);
+        self.clock += step;
+        for (&station, p) in &mut self.programmes {
+            if station != base {
+                p.wait_until += step;
+                if let Some(on) = p.on_air.as_mut() {
+                    on.started += step;
+                }
+            } else if let Some(on) = p.on_air.as_mut() {
+                while on.part + 1 < on.parts.len() && self.clock >= on.started + on.parts[on.part].seconds {
+                    on.started += on.parts[on.part].seconds;
+                    on.part += 1;
+                }
+            }
+        }
+    }
+
+    /// Whether `sound` is one of the Pip-Boy's: its station, its static or a Code Mod's
+    /// station.
+    fn is_pipboys(&self, sound: Entity) -> bool {
+        [PIPBOY, PIPBOY_STATIC].iter().any(|k| self.playing.get(k).is_some_and(|p| p.entity == sound)) || self.codemod_playing.as_ref().is_some_and(|c| c.2 == sound)
+    }
+
     /// How loud the Pip-Boy radio's sound is now (its station, else its static; 0 while
     /// it plays nothing), for the waveform panel.
     pub fn pipboy_loudness(&self) -> f32 {
@@ -749,7 +797,7 @@ fn pipboy_controls(
         }
     }
     while let Some((t, _)) = radio.aids.front() {
-        if *t as f64 > radio.clock {
+        if *t as f64 > radio.aid_clock {
             break;
         }
         if let Some((_, aid)) = radio.aids.pop_front() {
@@ -823,12 +871,12 @@ fn play(
     voice: Res<VoiceState>,
     mut script: ResMut<ScriptState>,
     mut sim: ResMut<SimState>,
-    (loc, state, paused, pw, table): (Res<Location>, Res<State<PlayState>>, Res<Paused>, Res<PlayWorld>, Res<TableStation>),
+    (loc, state, paused, pw, table, loading): (Res<Location>, Res<State<PlayState>>, Res<Paused>, Res<PlayWorld>, Res<TableStation>, Option<Res<crate::loading::Loading>>),
     (player, intro, mut cover, volumes): (Option<Res<Player>>, Option<Res<crate::intro::Intro>>, Option<ResMut<crate::sound_cover::SoundCover>>, Option<Res<crate::audio_out::SoundVolumes>>),
     data: Option<Res<nvf_assets::GameData>>,
     (mut assets, mut panned): (ResMut<Assets<RadioSound>>, ResMut<Assets<Panned<RadioSound>>>),
     // The sinks held with the radios: not those fading out after a stop (audio_out).
-    (sinks, mut placed): (Query<&AudioSink, (With<RadioEntity>, Without<Retiring>)>, Query<&mut SoundAt, With<RadioEntity>>),
+    (sinks, mut placed): (Query<(Entity, &AudioSink), (With<RadioEntity>, Without<Retiring>)>, Query<&mut SoundAt, With<RadioEntity>>),
     (tweaks, second): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<SecondListener>>),
     mut pipeline: Option<ResMut<crate::audio_decide::AudioPipeline>>,
 ) {
@@ -841,26 +889,33 @@ fn play(
     let radio = &mut *radio;
     // A film with `muteAudio 0` leaves the world's radios playing (`crate::intro`).
     let film_keeps = intro.as_deref().and_then(|i| i.film_keeps_world_sound());
-    let held = crate::intro::world_sound_held(paused.0, film_keeps) || *state.get() == PlayState::Loading;
+    let menu_held = crate::intro::world_sound_held(paused.0, film_keeps);
+    let held = menu_held || *state.get() == PlayState::Loading;
     if !held {
         radio.clock += time.delta_secs_f64();
+        radio.aid_clock += time.delta_secs_f64();
     }
-    let now = radio.clock;
+    // Held by a travel's loading screen alone: the Pip-Boy's own sounds go on.
+    let travelling = held && !menu_held && loading.as_ref().is_some_and(|l| l.moves_player());
     let eye = player.eye();
     let space = Space::of(&loc);
     if radio.space != Some(space) {
-        for (_, p) in radio.playing.drain() {
+        // The Pip-Boy goes with the player.
+        for (_, p) in radio.playing.extract_if(|&k, _| k != PIPBOY && k != PIPBOY_STATIC) {
             stop_sound(&mut commands, p.entity, StopReason::Radio);
         }
         radio.space = Some(space);
     }
+    // Received at the player's place, not at the body's eye: that is still the place left's
+    // in the frame a travel arrives, and a station would be lost for it.
+    let here = [player.feet[0], player.feet[1], player.feet[2] + player.eye_height];
     if loc.interior.is_none() {
-        radio.outdoors = Some((loc.world, eye));
+        radio.outdoors = Some((loc.world, here));
     }
     let listener = Listener {
         world: loc.world,
         interior: loc.interior,
-        position: radio.outdoors.filter(|(w, _)| *w == loc.world).map_or(eye, |(_, p)| p),
+        position: radio.outdoors.filter(|(w, _)| *w == loc.world).map_or(here, |(_, p)| p),
         // Tale of Two Wastelands' radio fix: a child worldspace hears its parent's stations.
         parent: rt.game.small.ttw_radio_fix.then(|| pw.index.worldspaces.get(&loc.world).and_then(|w| w.parent)).flatten(),
     };
@@ -930,6 +985,18 @@ fn play(
         }
         radio.logged_pipboy = Some(logged);
     }
+    // The station the Pip-Boy goes on with behind a travel's loading screen.
+    let carried = pip_station.filter(|_| travelling && settings.play && table.0.is_none() && pip_share.is_some()).map(|(_, base)| base);
+    if let Some(base) = carried {
+        radio.run_through_travel(base, time.delta_secs_f64());
+    }
+    if radio.through_travel != carried.is_some() {
+        radio.through_travel = carried.is_some();
+        if let Some(base) = carried {
+            info!("pipboy radio: {} goes on through the loading screen", name(&places, base));
+        }
+    }
+    let now = radio.clock;
 
     // Everything that plays a station now: (key, station base, gain by distance, Pip-Boy,
     // where it is: `None` for the Pip-Boy, which is not panned).
@@ -1118,6 +1185,11 @@ fn play(
     let mut wants: Vec<Want> = Vec::new();
     let loop_of = |st: u32| places.forms.stations.get(&st).and_then(|s| s.looping).and_then(|id| sfx.forms.sounds.get(&FormId(id))).cloned();
     for &(key, st, dgain, pipboy, at) in &heard {
+        // The station runs on behind the loading screen, a held receiver of it does not: it
+        // stops, and joins the station again where that has got to.
+        if carried == Some(st) && !pipboy {
+            continue;
+        }
         let p = radio.programmes.get(&st);
         match p.and_then(|p| p.on_air.as_ref()) {
             Some(on) => {
@@ -1177,7 +1249,7 @@ fn play(
             stop_sound(&mut commands, p.entity, StopReason::Radio);
             radio.playing.remove(&w.key);
         }
-        if held {
+        if held && !(carried.is_some() && matches!(w.key, PIPBOY | PIPBOY_STATIC)) {
             continue;
         }
         let looping = matches!(w.track, Track::Loop(_));
@@ -1285,9 +1357,9 @@ fn play(
     });
     // The Pip-Boy plays its station for the music while one of that station's lines or
     // songs is heard (not static alone, not a line without a file, not one at no level),
-    // bridged over the gaps; not while the radios are held (the Esc menu, a loading
-    // screen), whose clock stands still. Read after what no longer sounds was let go, so
-    // a line of the station tuned away from is not credited to the new one.
+    // bridged over the gaps; not while it is held (the Esc menu, a loading screen it does
+    // not go on through), its clock standing still. Read after what no longer sounds was
+    // let go, so a line of the station tuned away from is not credited to the new one.
     let tuned = pip_station.filter(|_| pip_heard);
     // Muted outright even between lines: no sound, the Radio volume or the conversation
     // tweak at 0, or the station all static.
@@ -1303,9 +1375,9 @@ fn play(
         with_world(rt, &mut sim, |rt| rt.game.report_itr_radio_track(track));
     }
     radio.pipboy_line_at = pipboy_line_seen(radio.pipboy_line_at, tuned.map(|(s, _)| s), line_gain, muted, now);
-    radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), held, radio_volume, radio.pipboy_line_at, now);
-    for sink in &sinks {
-        match (held, sink.is_paused()) {
+    radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), held && carried.is_none(), radio_volume, radio.pipboy_line_at, now);
+    for (e, sink) in &sinks {
+        match (held && !(travelling && radio.is_pipboys(e)), sink.is_paused()) {
             (true, false) => sink.pause(),
             (false, true) => sink.play(),
             _ => {}
@@ -1381,9 +1453,10 @@ pub fn pipboy_line_seen(last: Option<(FormId, f64)>, tuned: Option<FormId>, line
 }
 
 /// Whether the Pip-Boy radio counts as playing for the music (#3311): tuned to a station
-/// it plays (`tuned`, as for [`pipboy_line_seen`]), the radios not held (`held`: the Esc
-/// menu, a loading screen), the player's Radio volume above 0, and a line or song of that
-/// station heard within [`MUSIC_HOLD`] seconds (`line`, on the radios' clock `now`).
+/// it plays (`tuned`, as for [`pipboy_line_seen`]), the Pip-Boy not held (`held`: the Esc
+/// menu, a loading screen but a travel's), the player's Radio volume above 0, and a line
+/// or song of that station heard within [`MUSIC_HOLD`] seconds (`line`, on the radios'
+/// clock `now`).
 /// Static alone and a station with nothing to play leave the music alone [design].
 pub fn pipboy_holds_music(tuned: Option<FormId>, held: bool, radio_volume: f32, line: Option<(FormId, f64)>, now: f64) -> bool {
     !held && radio_volume > 0.0 && tuned.is_some_and(|st| line.is_some_and(|(s, t)| s == st && now - t < MUSIC_HOLD))
@@ -1708,6 +1781,7 @@ pub const RECEIVED_SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
 #[cfg(test)]
 mod tests {
     mod itr_track_tests;
+    mod travel_tests;
 
     use super::*;
 

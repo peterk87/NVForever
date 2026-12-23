@@ -1692,6 +1692,58 @@ fn spectators_run_only_from_a_real_fight_and_not_the_players_side() {
     assert!(!ev.iter().any(|e| matches!(e, AiEvent::SpectatorFlee { fighter, .. } if *fighter == FormId::PLAYER_REF)), "the player fights nobody: {ev:?}");
 }
 
+/// #9221: an actor made a helper in a fight is no spectator of it. It does not run from
+/// either side, also while its own combat state has not begun; a helper in some other
+/// fight still runs from this one, and one already running stops once it is made a helper.
+#[test]
+fn a_helper_does_not_run_from_its_own_fight() {
+    use fnv_game::awareness::{Cause, State, Timers};
+    use fnv_game::combat_group::GroupSettings;
+    use fnv_game::provocation::{Grudge, Why};
+    let (idler, fighter, foe, stranger) = (FormId(R_IDLE), FormId(R_GREET), FormId(0xF00), FormId(0xF01));
+    let f = fixture();
+    let start = || {
+        let mut s = sim(&f, R_IDLE, [CORNER[0] + 1000.0, CORNER[1] + 1000.0, 0.0]);
+        s.game.awareness.tactics.settings = Some(GroupSettings { flee_normal: 700.0, ..GroupSettings::default() });
+        s.run_social(1.0);
+        let feet = s.agent(R_IDLE).walker.feet;
+        s.game.set_actor_place(fighter, Some(FormId(CELL)), [feet[0] + 150.0, feet[1], 0.0], 0.0).unwrap();
+        s.ai.add(&s.game, fighter).unwrap();
+        s.game.awareness.actors.entry(fighter).or_default().state = State::Combat;
+        s
+    };
+    let runs = |s: &Sim| s.events().iter().any(|e| matches!(e, AiEvent::SpectatorFlee { .. }));
+    let grudge = |s: &mut Sim, against: FormId, victim: FormId| {
+        let since = s.game.time;
+        s.game.provocations.grudges.insert((idler, against), Grudge { why: Why::Assist { victim }, since });
+    };
+    // It helps someone against the fighter (the report's mutant and protectron), or helps
+    // the fighter: it stays.
+    for (against, victim) in [(fighter, foe), (foe, fighter)] {
+        let mut s = start();
+        grudge(&mut s, against, victim);
+        s.run_social(1.0);
+        assert!(!runs(&s), "helps {victim} against {against}: {:?}", s.events());
+    }
+    // An ally's call against a foe it is hostile to anyway leaves no grudge: it stays too.
+    let mut s = start();
+    let (now, t) = (s.game.time, Timers::default());
+    s.game.awareness.actors.entry(idler).or_default().alarm(fighter, [0.0; 3], 0.0, Cause::Ally, now, &t);
+    s.run_social(0.5);
+    assert!(!runs(&s), "{:?}", s.events());
+    // A helper in another fight is a spectator of this one.
+    let mut s = start();
+    grudge(&mut s, foe, stranger);
+    s.run_social(0.5);
+    assert!(runs(&s), "{:?}", s.events());
+    // Made a helper of this one while it runs: it stops running.
+    assert!(s.agent(R_IDLE).search.is_some());
+    grudge(&mut s, fighter, stranger);
+    s.run_social(0.5);
+    assert!(s.agent(R_IDLE).search.is_none());
+    assert!(s.events().iter().any(|e| matches!(e, AiEvent::SearchOver { why } if why.contains("takes a side"))), "{:?}", s.events());
+}
+
 /// A wait location that is furniture: the actor sits on it and stays seated. Without a
 /// trigger location (case 3) it does not go up to the player, but greets the player
 /// from its seat once within the activate distance, and its body does not turn

@@ -1602,6 +1602,32 @@ fn a_talked_package_is_left_out_until_its_conditions_fail() {
     assert_eq!(g.check_package(actor, package), PackageCheck::Valid);
 }
 
+/// #9605: the end of a conversation is a periodic choice for an actor that runs anything but a
+/// Dialogue package, so what its last line made valid starts at once; a Must Complete
+/// package still holds it.
+#[test]
+fn a_conversations_end_takes_up_the_package_its_last_line_made_valid() {
+    use fnv_game::dialogue::Conversation;
+    let f = fixture();
+    let mut g = game(&f, Some(10.0));
+    let (a, e) = (id(REF_A), id(REF_E));
+    let talk = |actor| Some(Conversation { actor, through: None, line: None, choices: Vec::new(), topic_list: false, lines: 1, then: None, ending: false });
+    g.frames(2);
+    assert_eq!(g.extra[&a].current_package, Some(id(P_DEFAULT)));
+    g.dialogue = talk(a);
+    // The line's end script, with no EvaluatePackage.
+    set(&mut g, G_SWITCH, 1.0);
+    assert_eq!(g.extra[&a].current_package, Some(id(P_DEFAULT)));
+    assert!(g.end_dialogue());
+    assert_eq!(g.extra[&a].current_package, Some(id(P_COND)));
+    // Must Complete, its conditions failing as the talk ends.
+    assert_eq!(g.update_package(e), Some(id(P_MUST)));
+    g.dialogue = talk(e);
+    set(&mut g, G_SWITCH, 0.0);
+    assert!(g.end_dialogue());
+    assert_eq!(g.extra[&e].current_package, Some(id(P_MUST)));
+}
+
 /// An unloaded actor flagged No Low Level Processing (`ACBS` bit 9) neither chooses a
 /// package when asked nor in the periodic choice; an unflagged one does, and so does a
 /// flagged one in a loaded cell (#7417; docs/spec-notes/packages.md §3, "No Low Level

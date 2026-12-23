@@ -238,6 +238,18 @@ behavior remains observer check 214.
   one skip cost 7.4 s per 160 units otherwise (Boone just past his room's door, smoke
   follower-boone, 2026-10-17: 16.7 s to reach the player, against 9.5 s with the walker
   fallback before the skip).
+- **Round an open leaf** (nvforever `residents/leaf_round.rs`) [design, #9287]. The navmesh
+  does not know where a door's leaf stands once open. A resident that finds itself stuck
+  (the stuck rule's first detour, a second in) with an open door's leaf within 64 units of
+  the straight way to its path 240, 160 or 80 units further on first looks for a walk round
+  it: over the leaf's corners (from its collision, `PhysWorld::ref_keyframed_boxes`) and the
+  middle of the opening, the shortest whose every stretch its body can walk
+  (`PhysWorld::character_way`), 800 units at most. The leaf of a door it has just opened is
+  looked at straight away, and gone round if it came to rest across the way. The walk is kept
+  beside the path, so a Follow package's new path every half second does not end it. No
+  walk, or one that gets stuck itself, and the detours and the skip above go on as before.
+  Log: `actor … walks round the open leaf of …`. How the original's actors get round a leaf
+  is not known: observer check 9287-npc-round-an-open-gate.
 - `Walker` moves an actor along the path on the navmesh surface (height from the
   triangle under it), turning at up to 180°/s (`WALK_TURN_RATE`; 720°/s before
   2026-10-11) and slowing while its heading is off the way (`turn_slowdown`; actors.md

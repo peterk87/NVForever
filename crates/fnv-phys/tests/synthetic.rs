@@ -3826,3 +3826,52 @@ fn ray_blocked_agrees_with_ray() {
         }
     }
 }
+/// #9224, #9287: a way is one the body can walk the whole length of, whoever stands on it.
+#[test]
+fn a_way_is_walked_all_along_and_names_what_stops_it() {
+    let mut w = ground();
+    let c = spot_character(&mut w);
+    let from = [0.0, 0.0, 0.0];
+    let to = [300.0, 0.0, 0.0];
+    let feet = w.character_way(&c, from, to).expect("open ground");
+    assert!((feet[2] - TERRAIN_SHELL).abs() < 1e-3 && feet[0] == 300.0, "{feet:?}");
+    // Another character on the way is no wall, but it takes up the end.
+    let other = w.add_character(2, CharacterParams::default(), [150.0, 0.0, 10.0]);
+    assert!(w.character_way(&c, from, to).is_ok());
+    assert_eq!(w.character_way(&c, from, [150.0, 0.0, 0.0]), Err(vec![Owner::Character { id: 2 }]));
+    w.remove_character(other);
+    // A thin wall, whose far side has room.
+    w.add_ref(&at(60, [150.0, 0.0, 80.0]), &[object(boxed([0.5, 200.0, 80.0]), Motion::Static)]);
+    let by = w.character_way(&c, from, to).unwrap_err();
+    assert!(matches!(by[..], [Owner::Ref { form_id: 60, .. }]), "{by:?}");
+    assert!(w.character_spot(&c, to).is_ok());
+    // A stair's riser is walked up, a ledge is not.
+    w.add_ref(&at(60, [250.0, 0.0, 0.0]), &[object(boxed([100.0, 200.0, 16.0]), Motion::Static)]);
+    let feet = w.character_way(&c, from, to).expect("a riser of 16");
+    assert!(feet[2] > 15.0, "{feet:?}");
+    w.add_ref(&at(60, [250.0, 0.0, 0.0]), &[object(boxed([100.0, 200.0, 45.0]), Motion::Static)]);
+    assert!(w.character_way(&c, from, to).is_err());
+    assert!(w.character_way(&c, from, [f32::NAN, 0.0, 0.0]).is_err());
+}
+
+/// #9287: a turned, scaled leaf seen from above where it stands, not where it was built.
+#[test]
+fn a_keyframed_leafs_box_is_where_the_leaf_stands() {
+    let mut w = ground();
+    let mut pose = at(70, [100.0, 0.0, 60.0]);
+    pose.scale = 0.5;
+    w.add_ref(&pose, &[object(boxed([100.0, 4.0, 60.0]), Motion::Keyframed), object(boxed([5.0, 5.0, 5.0]), Motion::Static)]);
+    let near = |a: f32, b: f32| (a - b).abs() < 0.01;
+    let ends = |b: &fnv_phys::world::StandingBox, k: usize| b.corners.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(l, h), c| (l.min(c[k]), h.max(c[k])));
+    let b = w.ref_keyframed_boxes(70);
+    assert_eq!(b.len(), 1, "the frame is no leaf");
+    let ((x0, x1), (y0, y1)) = (ends(&b[0], 0), ends(&b[0], 1));
+    assert!(near(x0, 50.0) && near(x1, 150.0) && near(y0, -2.0) && near(y1, 2.0) && near(b[0].z.0, 30.0) && near(b[0].z.1, 90.0), "{b:?}");
+    // Swung a quarter turn about the upright.
+    let node = Iso { rotation: [0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], translation: [0.0, 100.0, 0.0] };
+    assert!(w.pose_ref_object(&pose, 0, &node, &Iso::IDENTITY));
+    let b = w.ref_keyframed_boxes(70);
+    let ((x0, x1), (y0, y1)) = (ends(&b[0], 0), ends(&b[0], 1));
+    assert!(near(x0, 98.0) && near(x1, 102.0) && near(y0, 0.0) && near(y1, 100.0), "{b:?}");
+    assert!(w.ref_keyframed_boxes(71).is_empty());
+}

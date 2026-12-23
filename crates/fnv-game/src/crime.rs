@@ -494,19 +494,43 @@ impl Game<'_> {
         }
     }
 
-    /// Change the player's karma by `change`, within iKarmaMin and iKarmaMax when a
-    /// plugin defines them [documented: GECK wiki RewardKarma]; leaves a note for the
-    /// corner message. Returns the karma after.
+    /// `v` within iKarmaMin and iKarmaMax: a script's change of them, else the load
+    /// order's, else -1000 and 1000 [observed: crime-karma.md §4, probe w6d8p3_31b].
+    fn within_karma_limits(&self, mut v: f64) -> f64 {
+        if let Some(max) = self.world.setting_f32("iKarmaMax") {
+            v = v.min(f64::from(max));
+        }
+        if let Some(min) = self.world.setting_f32("iKarmaMin") {
+            v = v.max(f64::from(min));
+        }
+        v
+    }
+
+    /// A save from a build without the default karma limits can hold a karma beyond them
+    /// (#9148: 3852.5): it is brought to the limit, once, with a log line and no corner
+    /// message [design: crime-karma.md §4]. Not at the load itself but at the first crime
+    /// tick after it, when the scripts have run, so that a mod that widens the limits by
+    /// script keeps the karma it allowed.
+    fn limit_saved_karma(&mut self) {
+        if std::mem::replace(&mut self.player.karma_limited, true) {
+            return;
+        }
+        let p = FormId::PLAYER_REF;
+        let Ok(before) = actor_value(self, p, KARMA) else { return };
+        let v = self.within_karma_limits(before);
+        if v != before && crate::functions::actor::shift_base(self, p, KARMA, v - before).is_ok() {
+            tracing::info!("load: the save's karma {before} is beyond the limits (iKarmaMin, iKarmaMax): it is {v} now (#9148)");
+        }
+    }
+
+    /// Change the player's karma by `change`, within iKarmaMin and iKarmaMax [documented:
+    /// GECK wiki RewardKarma; observed for RewardKarma and RewardKarmaAlt: crime-karma.md
+    /// §4, probe w6d8_29; hypothesis for kills, thefts and locks, observer check
+    /// 9148-karma-limits]; leaves a note for the corner message. Returns the karma after.
     pub fn change_karma(&mut self, change: f64, why: impl Into<String>) -> f64 {
         let p = FormId::PLAYER_REF;
         let before = actor_value(self, p, KARMA).unwrap_or(0.0);
-        let mut v = before + change;
-        if let Some(max) = self.world.setting_f32("iKarmaMax") {
-            v = v.min(max as f64);
-        }
-        if let Some(min) = self.world.setting_f32("iKarmaMin") {
-            v = v.max(min as f64);
-        }
+        let v = self.within_karma_limits(before + change);
         if v != before {
             let _ = crate::functions::actor::shift_base(self, p, KARMA, v - before);
         }
@@ -1405,6 +1429,7 @@ impl Game<'_> {
     /// After a round of detection measurements: trespass warnings and attacks (module
     /// notes). Returns how many actors turned on the player.
     pub fn crime_tick(&mut self) -> usize {
+        self.limit_saved_karma();
         self.expire_crimes();
         let took_back = self.take_back_tick();
         let s = self.crime_settings();

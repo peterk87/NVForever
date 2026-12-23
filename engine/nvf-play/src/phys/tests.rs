@@ -1850,3 +1850,22 @@ fn a_ragdoll_started_straddling_a_road_deck_rises_onto_it() {
     let through_shelf = [(0, [3500.0, 3500.0, GNG_TERRAIN + 5.0]), (1, [3505.0, 3500.0, GNG_TERRAIN + 60.0])];
     assert_eq!(p.lift_onto_deck(&through_shelf, 0.0), None);
 }
+/// #9267 (additional finding 1): a script's move of the player is not a landing on another
+/// actor: `arrive_player`'s ray leaves other actors' capsules and hit volumes out, so a
+/// `SetPos` into a creature's body leaves the player at the asked place instead of on top
+/// of it (and a ghosted or `tcl` actor never holds the player up).
+#[test]
+fn arrive_player_ignores_other_actors() {
+    let mut p = PhysState::default();
+    let npc = 0x7701;
+    let ch = p.world.add_character(npc, fnv_phys::CharacterParams::default(), [100.0, 0.0, 10.0]);
+    let top = ch.feet[2] + ch.params.height;
+    let asked = [100.0, 0.0, top - 20.0];
+    // The bare arrival rule over the same world does find the capsule: the fixture holds
+    // what the player's arrival leaves out.
+    let plain = p.world.arrival(asked, &fnv_phys::CharacterParams::default(), &fnv_phys::Filter { exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() });
+    assert!(plain.support.is_some_and(|h| matches!(h.owner, fnv_phys::Owner::Character { id } if id == npc)), "the fixture: the ray finds the NPC's capsule: {plain:?}");
+    let a = p.arrive_player(asked);
+    assert!(a.support.is_none(), "actors are no floor for a script's move: {a:?}");
+    assert_eq!(a.feet, asked, "the player stays where the script put them");
+}

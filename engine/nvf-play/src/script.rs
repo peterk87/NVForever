@@ -1409,6 +1409,48 @@ impl Runtime {
         Some(r)
     }
 
+    /// Quick Loot's take from a container or body whose OnActivate block passes the
+    /// activation on (`fnv_game::data::Compiled::on_activate_passes_on`, #9700): the
+    /// player's activation of `target` as E makes it ([`Game::activate`], `ActMode::Hand`:
+    /// the extender's events, then the block with what it does), except that the default
+    /// action the block's own `Activate` reaches opens no menu: its
+    /// `Outcome::OpenedContainer` on `target` is skipped, as the list is what the player
+    /// takes from. Whether the take goes on: the block reached that default action
+    /// (`false`: refused, vetoed by a pre-activation handler, or not opened after all).
+    pub(crate) fn quick_loot_block(&mut self, target: FormId) -> bool {
+        if self.game.activation_refused(target) || self.game.parent_activate_only(target) {
+            return false;
+        }
+        self.observe_inventory();
+        let player = FormId::PLAYER_REF;
+        let from = self.game.events.len();
+        info!("script: a Quick Loot take from {target} runs its OnActivate block; the block's own Activate opens no menu");
+        let done = self.game.activate(player, target, ActMode::Hand);
+        let opened: Vec<usize> = self
+            .game
+            .events
+            .iter()
+            .enumerate()
+            .skip(from)
+            .filter_map(|(i, e)| match &e.kind {
+                EventKind::Activated { reference, by, outcome: Some(o) } if *reference == target && *by == player => {
+                    matches!(script_events::activation_from_json(o)?.outcome, Outcome::OpenedContainer { .. }).then_some(i)
+                }
+                _ => None,
+            })
+            .collect();
+        let reached = !opened.is_empty();
+        self.skip.extend(opened);
+        self.snapshot_inventory();
+        match done {
+            Ok(_) => reached,
+            Err(e) => {
+                warn!("script: the OnActivate block of {target} failed in a Quick Loot take: {e}");
+                false
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn is_event_skipped(&self, index: usize) -> bool {
         self.skip.contains(&index)

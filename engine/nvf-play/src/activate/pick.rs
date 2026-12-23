@@ -134,6 +134,17 @@ pub fn choose(
     best
 }
 
+/// How far outside a posed body the crosshair may pass and still pick it by its rough box,
+/// game units [design, #9604: thin limbs and what the capsules leave out (hands, antennae,
+/// clothes) stay easy to aim at].
+pub const BODY_MARGIN: f32 = 12.0;
+
+/// How far the crosshair ray is followed to see whether it passes a posed body, game units
+/// [design, #9604]: past [`REACH`], since a body whose box starts within reach may itself
+/// lie a little beyond it, and stopping at the reach would count a ray aimed straight at it
+/// as a miss.
+pub const BODY_RAY: f32 = 2.0 * REACH;
+
 /// [`choose`] for the crosshair, with some boxes only rough (`rough`: an actor's render
 /// box, its skinned mesh's bind-pose bounds, which do not follow a body lying on the
 /// floor [hypothesis]). Any precise candidate — a precise box entered before the
@@ -158,6 +169,11 @@ pub fn choose_precise_first(
 /// ([design, #3664]: two nearby ragdolls both picked by bounds where one's oversized
 /// bind-pose box reaches over the other). Without posed segments, the nearest rough box
 /// entry wins as before, so a body without collision or posed segments stays searchable.
+///
+/// `body_distance` counts from the body's surface ([`crate::hitvol::ray_miss`]): a ray
+/// that passes more than [`BODY_MARGIN`] outside it aims at empty ground in the box, and that
+/// box is no target, alone or not [design, #9604: a fire ant's bind-pose box reached far
+/// over the bare floor beside its corpse].
 pub fn choose_precise_or_rough(
     hit: Option<RayHit>,
     bounds: impl IntoIterator<Item = (u32, f32, bool)>,
@@ -188,6 +204,9 @@ pub fn choose_precise_or_rough(
             continue;
         }
         let miss = body_distance(id);
+        if miss.is_some_and(|m| m > BODY_MARGIN) {
+            continue;
+        }
         let better = match best {
             None => true,
             Some((_, best_entry, best_miss)) => match (miss, best_miss) {
@@ -994,8 +1013,8 @@ mod tests {
 
         let body_miss = |dir: Vec3| {
             move |id: u32| match id {
-                FRED => Some(ray_segment_distance(eye, dir, REACH, fred_hip.0, fred_hip.1)),
-                ANT => Some(ray_segment_distance(eye, dir, REACH, ant_torso.0, ant_torso.1)),
+                FRED => Some(ray_segment_distance(eye, dir, BODY_RAY, fred_hip.0, fred_hip.1)),
+                ANT => Some(ray_segment_distance(eye, dir, BODY_RAY, ant_torso.0, ant_torso.1)),
                 _ => None,
             }
         };
@@ -1014,9 +1033,35 @@ mod tests {
         let p = choose_inside_with_body(None, None, [(FRED, 125.0, 165.0, true)], REACH, |_, _| false, |_| None, ANY).unwrap();
         assert_eq!(p, Pick { form_id: FRED, distance: 125.0, source: Source::Bounds });
 
-        // Rejected nearer-body actor does not block the other body.
-        let p = choose_inside_with_body(None, None, boxes, REACH, |_, _| false, body_miss(to_fred), |id| id != FRED).unwrap();
+        // Rejected nearer-body actor does not block the other body, when the ray passes near
+        // that one too; aimed at Fred alone, the ant off to the side is no target (#9604).
+        let near_both = |id: u32| Some(if id == FRED { 1.0 } else { 6.0 });
+        let p = choose_inside_with_body(None, None, boxes, REACH, |_, _| false, near_both, |id| id != FRED).unwrap();
         assert_eq!(p, Pick { form_id: ANT, distance: 83.0, source: Source::Bounds });
+        assert_eq!(choose_inside_with_body(None, None, boxes, REACH, |_, _| false, body_miss(to_fred), |id| id != FRED), None);
+    }
+
+    /// #9604: a lone rough box is a target only near the body posed in it.
+    #[test]
+    fn a_rough_box_away_from_its_body_is_no_target() {
+        const ANT: u32 = 0x0605_F11B;
+        const ITEM: u32 = 4;
+        let boxes = [(ANT, 82.0, 200.0, true)];
+        let pick = |miss: Option<f32>| choose_inside_with_body(None, None, boxes, REACH, |_, _| false, |_| miss, ANY);
+        assert_eq!(pick(Some(60.0)), None, "bare ground beside it");
+        assert_eq!(pick(Some(BODY_MARGIN + 0.1)), None);
+        let ant = Some(Pick { form_id: ANT, distance: 82.0, source: Source::Bounds });
+        assert_eq!(pick(Some(BODY_MARGIN)), ant);
+        assert_eq!(pick(Some(-5.0)), ant, "through the body");
+        assert_eq!(pick(None), ant, "no posed body: the box is all there is");
+        // The body's own collision still picks it, whatever the miss, and an item in the box
+        // is still found.
+        let hit = Some(RayHit { form_id: Some(ANT), distance: 120.0 });
+        let p = choose_inside_with_body(hit, hit, boxes, REACH, |_, _| false, |_| Some(60.0), ANY).unwrap();
+        assert_eq!(p.source, Source::Collision);
+        let with_item = [(ANT, 82.0, 200.0, true), (ITEM, 110.0, 115.0, false)];
+        let p = choose_inside_with_body(None, None, with_item, REACH, |_, _| false, |_| Some(60.0), ANY).unwrap();
+        assert_eq!(p.form_id, ITEM);
     }
 
     #[test]

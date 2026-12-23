@@ -37,9 +37,37 @@ The activation target (`activate::Target`) is:
 - a pocket the player may pick (`Action::Steal` with no refusal,
   `fnv_game::Game::pickpocket_refusal`). One that has caught the player keeps its prompt.
 
-Not on a container or body whose script has an OnActivate block, one set off by its activate
-parents only, or one that cannot be activated: the game's own activation decides those, so
-their prompt stays and E acts as it always did. A pocket follows what E does while sneaking:
+Not on a container or body whose script's OnActivate block replaces or may block the search,
+one set off by its activate parents only, or one that cannot be activated: the game's own
+activation decides those, so their prompt stays and E acts as it always did.
+
+An OnActivate block that **passes the activation on** only adds to the search, so the list
+shows (#9700, player report: Quick Loot never opened on the bodies of Primm's residents).
+`PrimmResidentScript` (FalloutNV.esm SCPT 0x000E4490, on Johnson Nash, Ruby Nash and the
+Primm Residents) notes the citizen for the sheriff petition on a condition and then calls a
+bare `Activate`, the default action for whoever activated it [observed: `fnvtool script
+decompile`; documented: GECK wiki Activate]. The rule is read from the compiled block, never
+from a name (`fnv_game::data::Compiled::on_activate_passes_on`) [design, #9700: the narrow
+rule]:
+
+- the block reaches a bare `Activate` (no reference before it, no arguments) whatever its
+  conditions come to: one in the block's own list of statements, or in every arm of an `If`
+  that has an `Else`;
+- a `Return` that may run before it, a `GoTo`, a loop as the only place it is called, or a
+  statement the decoder could not explain make the answer no. So does `Activate` on a
+  condition only (a trunk that opens once a quest allows it): that block may refuse the
+  search, and what it shows in the search's place is its own.
+
+Looking at the body runs nothing. The block runs at the **first take of each showing of the
+list**, with everything it does, as E's activation runs it (the extender's OnActivate and
+ShowOff:OnPreActivate first, whose veto stops the take); the block's own `Activate` opens no
+menu, the list being what the player takes from (`script::Runtime::quick_loot_block`). Once
+per showing and not per take: one search with E runs the block once however many items are
+then taken, and a block that counts or shows a message would do so for every item otherwise
+[design, #9700]. The list is shown anew when the crosshair comes back to the target or play
+resumes, as the menu is opened anew. T's full menu is E's activation, block and all.
+
+A pocket follows what E does while sneaking:
 `activate::activate` opens the pickpocket menu for `Action::Steal` before any script runs,
 asking only `pickpocket_refusal`, so a living actor whose script has an OnActivate block
 (Fallout 3's Lucas Simms, `LucasSimmsScript`, as #6530 read `Fallout3.esm`) gets its list [design: matches our E;
@@ -122,4 +150,6 @@ or what overlaps; the unit tests run it for every combination of columns in both
   menu, and a veto from the latter stops that take (`Game::quick_loot_activation`) [design,
   #9036: so that loot-animation mods such as B42 Loot hear a take; which event B42 Loot uses
   is [hypothesis], observer check 9036-b42-loot-container-hook]. A pocket's take sends none,
-  as E's pickpocket menu sends none.
+  as E's pickpocket menu sends none. On a target whose OnActivate block passes the
+  activation on (§2, #9700) the first take of a showing is the whole activation, block
+  included; the later ones send the events only.
