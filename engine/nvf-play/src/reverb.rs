@@ -342,36 +342,55 @@ fn ftz(x: f32) -> f32 {
     }
 }
 
-struct Comb {
-    buf: Vec<f32>,
+struct CombBank {
+    delay: [usize; 8],
     at: usize,
-    feedback: f32,
-    damp: f32,
-    one_minus_damp: f32,
-    store: f32,
-    input_gain: f32,
+    lines: Box<[[f32; 8]]>,
+    feedback: [f32; 8],
+    damp: [f32; 8],
+    one_minus_damp: [f32; 8],
+    store: [f32; 8],
+    input_gain: [f32; 8],
 }
 
-impl Comb {
-    fn new(len: usize, preset: &Preset, rate: f32, count: usize) -> Comb {
-        let len = len.max(1);
-        let t60 = preset.decay_time.max(0.05);
-        let feedback = 10f32.powf(-3.0 * len as f32 / (t60 * rate));
-        let hf_feedback = 10f32.powf(-3.0 * len as f32 / (t60 * preset.decay_hf_ratio.clamp(0.05, 1.0) * rate));
-        let damp = lowpass_coefficient(hf_feedback / feedback, preset.hf_reference, rate);
-        let input_gain = ((1.0 - feedback * feedback) / count as f32).sqrt();
-        Comb { buf: vec![0.0; len], at: 0, feedback, damp, one_minus_damp: 1.0 - damp, store: 0.0, input_gain }
+impl CombBank {
+    fn new(preset: &Preset, rate: f32, scale: f32, density: f32, spread: usize) -> Self {
+        let mut feedback = [0.0; 8];
+        let mut damp = [0.0; 8];
+        let mut input_gain = [0.0; 8];
+        let delay = std::array::from_fn(|i| {
+            let len = ((((COMBS[i] + spread) as f32) * scale * density).round() as usize).max(1);
+            let t60 = preset.decay_time.max(0.05);
+            feedback[i] = 10f32.powf(-3.0 * len as f32 / (t60 * rate));
+            let hf_feedback = 10f32.powf(-3.0 * len as f32 / (t60 * preset.decay_hf_ratio.clamp(0.05, 1.0) * rate));
+            damp[i] = lowpass_coefficient(hf_feedback / feedback[i], preset.hf_reference, rate);
+            input_gain[i] = ((1.0 - feedback[i] * feedback[i]) / COMBS.len() as f32).sqrt();
+            len
+        });
+        let length = delay.into_iter().max().unwrap().next_power_of_two();
+        let lines = vec![[0.0; 8]; length].into_boxed_slice();
+        Self { lines, delay, at: 0, feedback, damp, one_minus_damp: damp.map(|d| 1.0 - d), store: [0.0; 8], input_gain }
     }
 
     #[inline(always)]
     fn run(&mut self, x: f32) -> f32 {
-        let at = self.at;
-        let out = self.buf[at];
-        self.store = ftz(out * self.one_minus_damp + self.store * self.damp);
-        self.buf[at] = ftz(x * self.input_gain + self.store * self.feedback);
-        let next = at + 1;
-        self.at = if next < self.buf.len() { next } else { 0 };
-        out
+        // Only the independent feedback taps run side by side. In particular,
+        // do not reduce the outputs with a reassociating horizontal sum.
+        let out: [f32; 8] = std::array::from_fn(|i| {
+            self.lines[self.at.wrapping_sub(self.delay[i]) & (self.lines.len() - 1)][i]
+        });
+        let mut next = [0.0; 8];
+        for i in 0..8 {
+            self.store[i] = ftz(out[i] * self.one_minus_damp[i] + self.store[i] * self.damp[i]);
+            next[i] = ftz(x * self.input_gain[i] + self.store[i] * self.feedback[i]);
+        }
+        self.lines[self.at] = next;
+        self.at = (self.at + 1) & (self.lines.len() - 1);
+        let mut sum = 0.0;
+        for x in out {
+            sum += x;
+        }
+        sum
     }
 }
 
@@ -407,7 +426,7 @@ pub struct Reverb {
     hf_a: f32,
     one_minus_hf_a: f32,
     hf_store: f32,
-    combs: [[Comb; 8]; 2],
+    combs: [CombBank; 2],
     allpasses: [[Allpass; 4]; 2],
     /// Frames of tail still to play once the input has ended.
     tail: usize,
@@ -494,9 +513,7 @@ impl Reverb {
         let early_delay = (preset.reflections_delay * r).round() as usize;
         let late_delay = ((preset.reflections_delay + preset.reverb_delay) * r).round() as usize;
         let density = 0.5 + 0.5 * (preset.density / 100.0).clamp(0.0, 1.0);
-        let combs = [0, SPREAD].map(|spread| {
-            std::array::from_fn(|i| Comb::new((((COMBS[i] + spread) as f32) * scale * density).round() as usize, preset, r, COMBS.len()))
-        });
+        let combs = [0, SPREAD].map(|spread| CombBank::new(preset, r, scale, density, spread));
         let ap_gain = ALLPASS_GAIN * (preset.diffusion / 100.0).clamp(0.0, 1.0);
         let allpasses = [0, SPREAD].map(|spread| {
             std::array::from_fn(|i| Allpass { buf: vec![0.0; ((((ALLPASSES[i] + spread) as f32) * scale).round() as usize).max(1)], at: 0, gain: ap_gain })
@@ -547,10 +564,7 @@ impl Reverb {
         self.at = if next < n { next } else { 0 };
         let mut out = [0.0f32; 2];
         for (ear, o) in out.iter_mut().enumerate() {
-            let mut s = 0.0f32;
-            for c in &mut self.combs[ear] {
-                s += c.run(late_in);
-            }
+            let mut s = self.combs[ear].run(late_in);
             for a in &mut self.allpasses[ear] {
                 s = a.run(s);
             }
@@ -861,6 +875,44 @@ pub(crate) fn build(app: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eight_comb_taps_keep_their_exact_delays_and_sum() {
+        // Compare the shared clock with eight independent circular cursors.
+        // Include unequal lengths, repeated wraps and the fractional-rate rounding.
+        for rate in [8_000.0f32, 11_025.0, 22_050.0, 44_100.0, 48_000.0, 192_000.0] {
+            for spread in [0, SPREAD] {
+                for density in [0.5, 0.83, 1.0] {
+                    let p = &PRESETS[0];
+                    let scale = rate / 44_100.0;
+                    let mut bank = CombBank::new(p, rate, scale, density, spread);
+                    let mut taps = COMBS.map(|n| {
+                        let len = ((((n + spread) as f32) * scale * density).round() as usize).max(1);
+                        let decay = p.decay_time.max(0.05);
+                        let feedback = 10f32.powf(-3.0 * len as f32 / (decay * rate));
+                        let hf = 10f32.powf(-3.0 * len as f32 / (decay * p.decay_hf_ratio.clamp(0.05, 1.0) * rate));
+                        let damp = lowpass_coefficient(hf / feedback, p.hf_reference, rate);
+                        let gain = ((1.0 - feedback * feedback) / COMBS.len() as f32).sqrt();
+                        (vec![0.0; len], 0, feedback, damp, gain, 0.0)
+                    });
+                    let mut seed = 127u32;
+                    for i in 0..=26_000 {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let x = if i < 9_123 { (seed as i32) as f32 / 2_147_483_648.0 } else { 0.0 };
+                        let mut sum = 0.0;
+                        for (buf, at, feedback, damp, gain, store) in &mut taps {
+                            let y = buf[*at];
+                            *store = ftz(y * (1.0 - *damp) + *store * *damp);
+                            buf[*at] = ftz(x * *gain + *store * *feedback);
+                            *at = (*at + 1) % buf.len();
+                            sum += y;
+                        }
+                        assert_eq!(bank.run(x).to_bits(), sum.to_bits(), "{rate} Hz, spread {spread}, frame {i}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn presets_by_name() {
