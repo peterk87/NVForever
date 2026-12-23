@@ -2228,7 +2228,18 @@ pub(crate) mod tests {
         let (after, anew) = (seen(&mut world, shown), seen(&mut world, fresh));
         assert_eq!(after.0, before.0, "the same entities");
         assert_eq!((after.1, &after.2), (anew.1, &anew.2));
-        assert_eq!(after.2, vec!["9/310 ROUNDS".to_string(); 9]);
+        let ink = *world.get::<Children>(after.0).unwrap().last().unwrap();
+        let halo = world.get::<bevy::ui_render::NvfTextHalo>(ink);
+        if shared_halo_glyphs() {
+            assert_eq!(after.2, vec!["9/310 ROUNDS".to_string()]);
+            let halo = halo.expect("the rewritten glyphs must still supply both rings");
+            assert_eq!(halo.rings, GLOW_RINGS.map(|(r, a)| (r, a / DROP_ALPHA)));
+            assert_eq!(halo.em_vh, 36.0 * unit_scale() / 9.6);
+            assert!(world.get::<bevy::ui::widget::TextShadow>(ink).is_some());
+        } else {
+            assert!(halo.is_none());
+            assert_eq!(after.2, vec!["9/310 ROUNDS".to_string(); 9]);
+        }
         // No second line there, and the game's letters: not rewritten.
         let (g, l) = (f.clone(), line(&f, "8"));
         assert!(!world.run_system_once(move |mut r: Rewrite| r.line(shown, 1, &g, &l, 0.0)).unwrap());
