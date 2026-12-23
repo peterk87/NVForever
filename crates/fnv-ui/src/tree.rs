@@ -394,11 +394,21 @@ pub struct Trait {
     /// the structural conditions relied on: while all of them still hold and none of the
     /// trait sources changed since `evaluated`, [`Ui::update`] skips it without working it
     /// out [design: #1039].
-    sources: Vec<(TileId, u32)>,
-    struct_deps: Vec<StructDep>,
+    sources: Box<[(TileId, u32)]>,
+    struct_deps: Box<[StructDep]>,
     seen_valid: bool,
     seen_root_shape: u64,
     seen_roots_shape: u64,
+}
+
+// These lists are recorded whole on expression evaluation. Store the exact
+// length between evaluations and reuse the allocation when the length holds.
+fn remember_inputs<T: Copy>(target: &mut Box<[T]>, inputs: &[T]) {
+    if target.len() == inputs.len() {
+        target.copy_from_slice(inputs);
+    } else {
+        *target = inputs.into();
+    }
 }
 
 impl Trait {
@@ -411,8 +421,8 @@ impl Trait {
             write_serial: None,
             evaluated: 0,
             built_in_label: None,
-            sources: Vec::new(),
-            struct_deps: Vec::new(),
+            sources: Box::default(),
+            struct_deps: Box::default(),
             seen_valid: false,
             seen_root_shape: 0,
             seen_roots_shape: 0,
@@ -1496,8 +1506,8 @@ impl Ui {
                     old.write_serial = write_serial;
                     old.evaluated = 0;
                     old.built_in_label = built_in_label;
-                    old.sources.clear();
-                    old.struct_deps.clear();
+                    old.sources = Box::default();
+                    old.struct_deps = Box::default();
                     old.seen_valid = false;
                     self.tiles[slot].mark_expr_trait(k as u32);
                     self.value_gen += 1;
@@ -1513,8 +1523,8 @@ impl Ui {
                     old.write_serial = write_serial;
                     old.evaluated = 0;
                     old.built_in_label = built_in_label;
-                    old.sources.clear();
-                    old.struct_deps.clear();
+                    old.sources = Box::default();
+                    old.struct_deps = Box::default();
                     old.seen_valid = false;
                     self.tiles[slot].unmark_expr_trait(k as u32);
                     if differs {
@@ -2167,8 +2177,8 @@ impl Ui {
         self.forget_expression(t, k as u32);
         let tr = &mut self.tiles[slot].traits[k];
         tr.expr = None;
-        tr.sources.clear();
-        tr.struct_deps.clear();
+        tr.sources = Box::default();
+        tr.struct_deps = Box::default();
         tr.seen_valid = false;
         self.tiles[slot].unmark_expr_trait(k as u32);
         let key = (t.index, k as u32);
@@ -2268,8 +2278,8 @@ impl Ui {
         tr.write_serial = write_serial;
         tr.evaluated = 0;
         tr.built_in_label = None;
-        tr.sources.clear();
-        tr.struct_deps.clear();
+        tr.sources = Box::default();
+        tr.struct_deps = Box::default();
         tr.seen_valid = false;
         self.tiles[slot].mark_expr_trait(k as u32);
         self.value_gen += 1;
@@ -2503,7 +2513,8 @@ impl Ui {
     fn drop_removed_source(&mut self, tile: TileId, k32: u32, id: usize, index: usize) {
         let tr = &mut self.tiles[id].traits[index];
         let mut read = false;
-        tr.sources.retain_mut(|source| {
+        let mut sources = std::mem::take(&mut tr.sources).into_vec();
+        sources.retain_mut(|source| {
             if source.0 != tile {
                 return true;
             }
@@ -2516,6 +2527,7 @@ impl Ui {
             }
             true
         });
+        tr.sources = sources.into_boxed_slice();
         if read {
             tr.evaluated = 0;
             let index = index as u32;
@@ -2909,16 +2921,16 @@ impl Ui {
             self.tiles[r].root_evaluated = true;
         }
         let tr = &self.tiles[id].traits[k];
-        let sources_changed = tr.sources != *sources;
-        let bindings_changed = sources_changed || tr.struct_deps != *struct_deps;
+        let sources_changed = tr.sources.as_ref() != sources.as_slice();
+        let bindings_changed = sources_changed || tr.struct_deps.as_ref() != struct_deps.as_slice();
         if bindings_changed {
             self.forget_expression(tid, k as u32);
         }
         let tr = &mut self.tiles[id].traits[k];
         if sources_changed {
-            tr.sources.clone_from(sources);
+            remember_inputs(&mut tr.sources, sources);
         }
-        tr.struct_deps.clone_from(struct_deps);
+        remember_inputs(&mut tr.struct_deps, struct_deps);
         let seen_valid = tr.seen_valid;
         tr.seen_valid = true;
         tr.seen_root_shape = root_shape;
