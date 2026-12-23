@@ -18,8 +18,8 @@ use crate::prepass::background_motion_vectors::{
 };
 
 use super::{
-    AlphaMask3dPrepass, DeferredPrepass, Opaque3dPrepass, PreviousViewUniformOffset,
-    ViewPrepassTextures,
+    nvf_late_draws::NvfLateDraws, AlphaMask3dPrepass, DeferredPrepass, Opaque3dPrepass,
+    PreviousViewUniformOffset, ViewPrepassTextures,
 };
 
 /// Type alias for the prepass view query.
@@ -38,7 +38,7 @@ type PrepassViewQueryData = (
         Option<&'static PreviousViewUniformOffset>,
         Option<&'static MainPassResolutionOverride>,
     ),
-    (Has<OcclusionCulling>, Has<NoIndirectDrawing>),
+    (Has<OcclusionCulling>, Has<NoIndirectDrawing>, NvfLateDraws),
 );
 
 pub fn early_prepass(
@@ -59,7 +59,7 @@ pub fn early_prepass(
             view_prev_uniform_offset,
             resolution_override,
         ),
-        (_, _),
+        (_, _, _),
     ) = view.into_inner();
 
     run_prepass_system(
@@ -101,10 +101,14 @@ pub fn late_prepass(
             view_prev_uniform_offset,
             resolution_override,
         ),
-        (occlusion_culling, no_indirect_drawing),
+        (occlusion_culling, no_indirect_drawing, late_draws),
     ) = view.into_inner();
 
     if !occlusion_culling || no_indirect_drawing {
+        return;
+    }
+    // NVForever: the main pass draws this frame's newly visible meshes by itself.
+    if late_draws.in_main_pass(extracted_view) {
         return;
     }
 

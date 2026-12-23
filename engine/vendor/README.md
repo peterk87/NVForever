@@ -249,6 +249,15 @@ point.
 Source: crates.io `bevy_core_pipeline` 0.20.1, archive SHA-256
 `2463cf477b683bfe8567c43142295d00ed980f8e2a293c0a69e2f9e10e9c0aaf`.
 
+Occlusion culling without the late prepass (`src/prepass/nvf_late_draws.rs`, new; used in
+`src/prepass/node.rs` and in bevy_pbr below): Bevy records the whole depth prepass a second
+time for the meshes that came into view this frame, which is nearly all the culling costs the
+CPU. In views that allow it (no multisampling, a depth-only prepass, no cut of the camera since
+last frame) that pass is left out and the main pass, which draws those meshes anyway, tests
+"nearer or equal" and writes depth, as Bevy's own does (nvf-assets `depth_equal`). Off until
+nvforever's gpu_occlusion.rs turns it on; `NVF_OCCLUSION_LATE_PREPASS=1` keeps the late prepass.
+Test: `nvf-assets/tests/occlusion_late_draws.rs` (needs a GPU).
+
 Prepass texture scratch reuse and depth-downsample bind-group caching ([design, #5873 / #5969]):
 `src/core_3d/mod.rs` adds `PrepassTextureScratch` so `prepare_core_3d_depth_textures` and
 `prepare_prepass_textures` reuse `Local` `CachedTexture` maps (cleared at start and end of
@@ -1153,6 +1162,13 @@ Graphics pass 2026-11-23, four more changes:
 - `src/render/mesh_preprocess.wesl`, comment `NVForever: meshes that opt out of frustum
   culling`: a mesh with `NoFrustumCulling` is never occlusion culled either (first-person
   shapes write a squeezed depth their boxes do not describe; nvforever gpu_occlusion.rs).
+- Occlusion culling: `src/render/gpu_preprocess.rs` leaves out the late work for a prepass that
+  is not drawn (bevy_core_pipeline `nvf_late_draws` above). `src/render/occlusion_culling.wesl`
+  `nvf_occluder_depth` leaves out the part of a mesh's box that is off screen and reads every
+  texel of the depth pyramid under the rest two levels finer than upstream's two by two
+  (`NVF_OCCLUSION_FINE=0` for those). `src/render/nvf_cull_stats.rs`: `NVF_OCCLUSION_STATS=1`
+  logs how many meshes are hidden, read back every 120 frames (the counted buffers get
+  `COPY_SRC` for it in bevy_render's `batching/gpu_preprocessing.rs`).
 - bevy#26239 (open upstream; the `src/render/light.rs` and `src/meshlet/` parts): the
   depth pyramid covers the main pass's region of the depth buffer (with bevy_core_pipeline
   and bevy_render below).

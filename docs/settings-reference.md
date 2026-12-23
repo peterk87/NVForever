@@ -2702,6 +2702,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
   the frame rate and costs a little where the CPU does (docs/design/frame-rate-audit.md
   §13). Off by default. Read once at the start, so a change applies at the next start. The
   test aid `NVF_OCCLUSION_CULLING` (`1` on, `0` off) overrides the saved row for a run.
+  `NVF_OCCLUSION_LATE_PREPASS=1` brings Bevy's second depth prepass back, `NVF_OCCLUSION_FINE=0`
+  its coarser hidden test, and `NVF_OCCLUSION_STATS=1` logs how much is hidden.
 - Registered in `engine/nvforever/src/gpu_occlusion.rs`
 
 ### `smooth-terrain`: Smooth terrain

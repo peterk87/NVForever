@@ -15,6 +15,7 @@ use bevy_core_pipeline::{
     mip_generation::experimental::depth::{early_downsample_depth, ViewDepthPyramid},
     prepass::{
         node::{early_prepass, late_prepass},
+        nvf_late_draws::NvfLateDraws,
         DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass, PreviousViewData,
         PreviousViewUniformOffset, PreviousViewUniforms,
     },
@@ -41,7 +42,7 @@ use bevy_render::{
         GpuPreprocessingSupport, GpuSceneUnpackingJob, IndirectBatchSet, IndirectParametersBuffers,
         IndirectParametersBuildJob, IndirectParametersBuildJobs, IndirectParametersIndexed,
         IndirectParametersMetadata, IndirectParametersNonIndexed,
-        LatePreprocessWorkItemIndirectParameters, PreprocessWorkItem, PreprocessWorkItemBuffers,
+        LatePreprocessWorkItemIndirectParameters, nvf_cull_stats, PreprocessWorkItem, PreprocessWorkItemBuffers,
         nvf_packed_bins, SceneUnpackingBuffers, SceneUnpackingBuffersKey, SceneUnpackingClassBuffers,
         UntypedPhaseBatchedInstanceBuffers,
         UntypedPhaseIndirectParametersBuffers,
@@ -865,6 +866,15 @@ impl Plugin for GpuMeshPreprocessPlugin {
                         .before(Core3dSystems::MainPass),
                 ),
             );
+
+        if nvf_cull_stats() {
+            render_app.add_systems(
+                Core3d,
+                super::nvf_cull_stats::log_cull_stats
+                    .after(main_build_indirect_parameters)
+                    .before(Core3dSystems::MainPass),
+            );
+        }
     }
 }
 
@@ -1334,7 +1344,12 @@ fn gather_shadow_cascades_for_view(
 
 pub fn late_gpu_preprocess(
     current_view: ViewQuery<
-        (&ExtractedView, &PreprocessBindGroups, &ViewUniformOffset),
+        (
+            &ExtractedView,
+            &PreprocessBindGroups,
+            &ViewUniformOffset,
+            NvfLateDraws,
+        ),
         (
             Without<SkipGpuPreprocess>,
             Without<NoIndirectDrawing>,
@@ -1352,7 +1367,10 @@ pub fn late_gpu_preprocess(
     if !preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &nvf_preprocessing_support) {
         return;
     }
-    let (view, bind_groups, view_uniform_offset) = current_view.into_inner();
+    let (view, bind_groups, view_uniform_offset, late_draws) = current_view.into_inner();
+
+    // NVForever: no late prepass, so nothing draws what this finds for the prepass's phases.
+    let main_pass_only = late_draws.in_main_pass(view);
 
     // Fetch the pipeline BEFORE starting diagnostic spans to avoid panic on early return
     let maybe_pipeline_id = preprocess_pipelines
@@ -1389,6 +1407,9 @@ pub fn late_gpu_preprocess(
     for (phase_type_id, batched_phase_instance_buffers) in
         &batched_instance_buffers.phase_instance_buffers
     {
+        if main_pass_only && !nvf_needs_indirect(NvfIndirectPass::Main, *phase_type_id) {
+            continue;
+        }
         let UntypedPhaseBatchedInstanceBuffers {
             ref work_item_buffers,
             ref late_indexed_indirect_parameters_buffer,
@@ -1510,7 +1531,7 @@ pub fn early_prepass_build_indirect_parameters(
 /// the previous frame but became visible this frame (disocclusions). It'll be
 /// skipped if occlusion culling is disabled.
 pub fn late_prepass_build_indirect_parameters(
-    current_view: ViewQuery<&ExtractedView>,
+    current_view: ViewQuery<(&ExtractedView, NvfLateDraws, Has<OcclusionCulling>)>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     pipeline_cache: Res<PipelineCache>,
@@ -1523,9 +1544,14 @@ pub fn late_prepass_build_indirect_parameters(
     if !preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &nvf_preprocessing_support) {
         return;
     }
+    let (view, late_draws, occlusion_culling) = current_view.into_inner();
+    // NVForever: no late prepass to build for; `main_build_indirect_parameters` follows.
+    if occlusion_culling && late_draws.in_main_pass(view) {
+        return;
+    }
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        view.retained_view_entity,
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
@@ -1976,6 +2002,13 @@ mod nvf_chain_gate_tests {
     }
 }
 
+/// NVForever: whether the occlusion culling reads every texel of the depth pyramid under a
+/// box (occlusion_culling.wesl `nvf_occluder_depth`); `NVF_OCCLUSION_FINE=0` for upstream's
+/// two by two, to compare.
+fn nvf_fine_occlusion() -> bool {
+    std::env::var("NVF_OCCLUSION_FINE").map_or(true, |v| v.trim() != "0")
+}
+
 impl SpecializedComputePipeline for PreprocessPipeline {
     type Key = PreprocessPipelineKey;
 
@@ -1987,6 +2020,9 @@ impl SpecializedComputePipeline for PreprocessPipeline {
         }
         if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
             shader_defs.push("OCCLUSION_CULLING".into());
+            if nvf_fine_occlusion() {
+                shader_defs.push("NVF_FINE_OCCLUSION".into());
+            }
             if key.contains(PreprocessPipelineKey::EARLY_PHASE) {
                 shader_defs.push("EARLY_PHASE".into());
             } else {

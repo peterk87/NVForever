@@ -311,7 +311,17 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
 
     // Figure out the depth of the occluder, and compare it to our own depth.
 
+    // NVForever: every texel under the box, two levels finer (`nvf_occluder_depth`). Last
+    // frame's depth says nothing about a box that was off its screen: that one is drawn.
+@if(NVF_FINE_OCCLUSION)
+    var occluder_depth_ndc = occlusion_culling::nvf_occluder_depth(aabb, depth_pyramid);
+@if(NVF_FINE_OCCLUSION && EARLY_PHASE)
+    if (any(aabb.xy >= vec2(1.0)) || any(aabb.zw <= vec2(0.0))) {
+        occluder_depth_ndc = 0.0;
+    }
+@if(!NVF_FINE_OCCLUSION)
     let aabb_pixel_size = occlusion_culling::get_aabb_size_in_pixels(aabb, depth_pyramid);
+@if(!NVF_FINE_OCCLUSION)
     let occluder_depth_ndc =
         occlusion_culling::get_occluder_depth(aabb, aabb_pixel_size, depth_pyramid);
 

@@ -172,6 +172,7 @@
 //! frame's value).
 
 use bevy::asset::{load_internal_asset, uuid_handle};
+use bevy::core_pipeline::prepass::nvf_late_draws::nvf_main_pass_draws_late;
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MaterialPlugin, MeshPipelineKey};
 use bevy::prelude::*;
@@ -449,10 +450,17 @@ fn prepass_coverage(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPip
 /// 9.32 -> 9.03 ms; docs/design/frame-rate-audit.md section 9, change 1].
 ///
 /// Left alone: prepass and shadow pipelines, blended pipelines, pipelines with alpha to
-/// coverage (their soft edge lies outside what the prepass wrote), and views without a
-/// depth prepass.
+/// coverage (their soft edge lies outside what the prepass wrote), views without a
+/// depth prepass, and, with occlusion culling, views whose main pass also draws the shapes
+/// that came into view this frame, which are not in the prepass (vendored bevy_core_pipeline
+/// `nvf_late_draws`). Those test "nearer or equal" and write depth, as upstream: what the
+/// prepass holds still hides everything behind it, and the new shapes sort themselves out.
 pub fn depth_equal(descriptor: &mut RenderPipelineDescriptor, mesh_key: MeshPipelineKey) {
     if !mesh_key.contains(MeshPipelineKey::DEPTH_PREPASS) || descriptor.multisample.alpha_to_coverage_enabled {
+        return;
+    }
+    let depth_only = !mesh_key.intersects(MeshPipelineKey::NORMAL_PREPASS | MeshPipelineKey::MOTION_VECTOR_PREPASS | MeshPipelineKey::DEFERRED_PREPASS);
+    if nvf_main_pass_draws_late(descriptor.multisample.count, depth_only) {
         return;
     }
     if descriptor.vertex.shader_defs.contains(&ShaderDefVal::from("PREPASS_PIPELINE")) {

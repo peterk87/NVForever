@@ -5,6 +5,7 @@ pub(crate) mod mesh;
 mod mesh_bindings;
 mod mesh_view_bindings;
 mod morph;
+mod nvf_cull_stats;
 pub(crate) mod skin;
 
 pub use fog::*;

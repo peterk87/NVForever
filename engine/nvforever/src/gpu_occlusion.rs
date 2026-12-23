@@ -9,10 +9,13 @@
 //!
 //! **Where it pays** [observed 2026-11-24, docs/design/frame-rate-audit.md §13]: it skips
 //! meshes hidden behind nearer ones before they are drawn (Novac's GPU time 4.96 → 4.31 ms
-//! at 4K), but its second culling phase costs render-thread time (Novac's frame 6.96 → 7.18
-//! ms on a 9950X3D + RTX 5090, a machine the CPU holds). So it helps where the GPU limits
-//! the frame rate (high resolutions, slower GPUs, dense towns) and costs a little where the
-//! CPU does.
+//! at 4K), but its second culling phase cost render-thread time (Novac's frame 6.96 → 7.18
+//! ms on a 9950X3D + RTX 5090, a machine the CPU holds): Bevy records the depth prepass a
+//! second time for the shapes that came into view. The main pass now draws those by itself
+//! where the view allows it ([`LATE_PREPASS_ENV`]; vendored bevy_core_pipeline
+//! `nvf_late_draws`), so what is left for the CPU is a few compute dispatches.
+//!
+//! `NVF_OCCLUSION_STATS=1` logs how much is hidden (vendored bevy_pbr `nvf_cull_stats`).
 //!
 //! The camera already has a depth prepass, which is all Bevy asks for. What it needs here:
 //! first-person shapes (the arms, the held weapon, the seen body) write a depth squeezed
@@ -22,6 +25,7 @@
 //! as "never occlusion culled" (engine/vendor/README.md).
 
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::core_pipeline::prepass::nvf_late_draws::nvf_set_main_pass_draws_late;
 use bevy::prelude::*;
 use std::sync::OnceLock;
 
@@ -36,6 +40,9 @@ pub const NOTE: &str = "On: hidden objects are skipped before drawing. Helps whe
 
 /// The test aid that overrides the saved row for a run (`1` on, `0` off).
 pub const ENV: &str = "NVF_OCCLUSION_CULLING";
+
+/// The test aid that keeps Bevy's late prepass (`1`), to compare.
+pub const LATE_PREPASS_ENV: &str = "NVF_OCCLUSION_LATE_PREPASS";
 
 /// The run's state (module notes), decided once.
 static RUN: OnceLock<bool> = OnceLock::new();
@@ -93,8 +100,15 @@ pub struct GpuOcclusionPlugin {
 impl Plugin for GpuOcclusionPlugin {
     fn build(&self, app: &mut App) {
         let on = wanted(self.read_ini);
+        let late_prepass = std::env::var(LATE_PREPASS_ENV).is_ok_and(|v| v.trim() == "1");
+        // Before any pipeline is made: the materials' depth test depends on it.
+        nvf_set_main_pass_draws_late(on && !late_prepass);
         app.add_systems(Startup, move || {
-            info!("occlusion culling: {}", if on { "on for the main camera" } else { "off" })
+            info!("occlusion culling: {}", match (on, late_prepass) {
+                (false, _) => "off",
+                (true, false) => "on for the main camera",
+                (true, true) => "on for the main camera, with the late prepass",
+            })
         });
         if on {
             app.add_systems(PostUpdate, (add_to_main_camera, keep_first_person_unculled));

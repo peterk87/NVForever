@@ -602,6 +602,22 @@ pub struct GpuOcclusionCullingWorkItemBuffers {
     pub late_indirect_parameters_non_indexed_offset: u32,
 }
 
+/// NVForever: whether the occlusion culling's counts are read back and logged
+/// (`NVF_OCCLUSION_STATS=1`; bevy_pbr `nvf_cull_stats`).
+pub fn nvf_cull_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_OCCLUSION_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What the buffers with those counts need besides: a copy out of them.
+fn nvf_cull_stats_usage() -> BufferUsages {
+    if nvf_cull_stats() {
+        BufferUsages::COPY_SRC
+    } else {
+        BufferUsages::empty()
+    }
+}
+
 /// A GPU-side data structure that stores the number of workgroups to dispatch
 /// for the second phase of GPU occlusion culling.
 ///
@@ -1717,7 +1733,7 @@ where
         MeshClassIndirectParametersBuffers {
             indirect_draw_parameters: UninitBufferVec::new(indirect_parameter_buffer_usages),
             metadata: PartialBufferVec::new(
-                BufferUsages::STORAGE,
+                BufferUsages::STORAGE | nvf_cull_stats_usage(),
                 format!("{} indirect parameters metadata buffer", IP::debug_label()),
             ),
             batch_sets: RawBufferVec::new(indirect_parameter_buffer_usages),
@@ -1881,10 +1897,10 @@ where
             data_buffer: UninitBufferVec::new(BufferUsages::STORAGE),
             work_item_buffers: HashMap::default(),
             late_indexed_indirect_parameters_buffer: RawBufferVec::new(
-                BufferUsages::STORAGE | BufferUsages::INDIRECT,
+                BufferUsages::STORAGE | BufferUsages::INDIRECT | nvf_cull_stats_usage(),
             ),
             late_non_indexed_indirect_parameters_buffer: RawBufferVec::new(
-                BufferUsages::STORAGE | BufferUsages::INDIRECT,
+                BufferUsages::STORAGE | BufferUsages::INDIRECT | nvf_cull_stats_usage(),
             ),
         }
     }

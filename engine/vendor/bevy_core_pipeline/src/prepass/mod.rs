@@ -27,6 +27,7 @@
 
 pub mod background_motion_vectors;
 pub mod node;
+pub mod nvf_late_draws;
 
 pub use background_motion_vectors::{
     BackgroundMotionVectorsBindGroup, BackgroundMotionVectorsPipelineId,
