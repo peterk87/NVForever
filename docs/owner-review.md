@@ -1058,6 +1058,16 @@ the bullet and note the ruling in the spec it links to.
 
 - **Co-op hosts whose skills already climbed from a guest's Skilled are not repaired (#8166).** The fix stops a Party-mode guest's traits being cast on the host's player, but a host save that already took the extra +5s keeps them; the save records them per ability (`ability_mods` under NVDLC03TraitSkilledAE, a trait the host does not hold). Chosen: no repair, since the original keeps Skilled's +5 after a plain RemovePerk and the record cannot tell the two apart. Ruled otherwise: on load, take back a held-by-no-perk ability's recorded mods for co-op hosts ([coop-quest-sync.md](design/coop-quest-sync.md), `crate::revision::take_back_trait_mods`).
 
+- **Quick Loot on a scripted body: its OnActivate block runs at the first take, once per
+  showing of the list (#9700).** [design, #9700] A body or container whose OnActivate block
+  always reaches a bare `Activate` (Primm's residents) now gets its list. Chosen: looking
+  runs nothing; the first take of each showing runs the block as E would, without the menu;
+  later takes from the same list do not run it again. *Rule otherwise on:* (1) every take
+  runs it (as the extender's events do, #9036): a block that shows a message or counts would
+  do so per item; (2) showing the list runs it (the nearest to "E was pressed"): a quest
+  could then move on by looking at a body. (3) The rule is narrow: `Activate` on a condition
+  only still keeps its prompt, since that block may refuse the search; widening it would
+  show lists a script meant to keep shut ([quick-loot.md](design/quick-loot.md) §2).
 ## Not a gameplay decision: what the extender work needs from you (2026-10-25)
 
 
