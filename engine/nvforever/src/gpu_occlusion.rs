@@ -170,7 +170,7 @@ mod tests {
         let spawned = app.world_mut().spawn((Mesh3d::default(), arms())).id();
         let moved = app.world_mut().spawn((Mesh3d::default(), RenderLayers::layer(0))).id();
         let world = app.world_mut().spawn(Mesh3d::default()).id();
-        let unculled = |app: &App, e| app.world().entity(e).contains::<NoFrustumCulling>();
+        let unculled = |app: &App, e: Entity| app.world().entity(e).contains::<NoFrustumCulling>();
         app.update();
         assert!(unculled(&app, spawned) && !unculled(&app, moved) && !unculled(&app, world));
         app.world_mut().entity_mut(moved).insert(arms());
