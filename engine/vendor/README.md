@@ -1792,10 +1792,11 @@ allocation 1,365 ms of their 1,730 ms) and of 8 after (longest 4.4 ms). Mean fra
 
 Startup pipeline cache reads (Part of #5054) [design], in
 `bevy_render/src/lib.rs`: the cache plugin can ask for the selected adapter's
-driver-cache key during plugin readiness. The lookup uses the initialized
+driver-cache key (`startup_pipeline_cache_key`) and PCI vendor id
+(`startup_adapter_vendor`) during plugin readiness. The lookup uses the initialized
 resources when available and reports pending initialization without waiting.
-The cache plugin uses that key to read and verify the file on the I/O pool
-before installing it for the first pipeline request.
+The cache plugin uses them to apply its cross-build cache policy and to read and
+verify the files on the I/O pool before installing them for the first pipeline request.
 
 A measuring aid for the encoder spans (`NVF_PLAY_TEST_PROFILE_ENCODERS=1`, `enc:<system>`, #2060),
 in `src/diagnostic/internal.rs` (marked `NVForever encoder gaps`), adds

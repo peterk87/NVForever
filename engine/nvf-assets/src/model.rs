@@ -1905,6 +1905,12 @@ impl ModelCtx<'_> {
 
     /// [`Self::model_swapped_ready`] for either view, as [`Self::model_swapped`] takes it.
     pub fn model_view_ready(&mut self, path: &str, first_person: bool, swaps: &[AltTexture]) -> Option<Option<Arc<PreparedModel>>> {
+        self.model_view_ready_at(path, first_person, swaps, ReadPriority::default())
+    }
+
+    /// [`Self::model_view_ready`], asked for at `priority`; one still waiting for a worker
+    /// is moved up to `priority` if it comes first.
+    pub fn model_view_ready_at(&mut self, path: &str, first_person: bool, swaps: &[AltTexture], priority: ReadPriority) -> Option<Option<Arc<PreparedModel>>> {
         let path = fnv_vfs::normalize(path);
         let key = model_key(&path, false, first_person, swaps);
         if let Some(m) = self.cache.map.get(&key) {
@@ -1913,9 +1919,16 @@ impl ModelCtx<'_> {
         if let Some(f) = self.cache.fetched.remove(&key) {
             return Some(self.take_in(key, f));
         }
-        if !self.cache.fetching.contains_key(&key) {
-            self.fetch(key, path, false, first_person, swaps.to_vec(), &mut None, ReadPriority::default());
+        if self.cache.fetching.contains_key(&key) {
+            if let Some((ticket, last)) = self.cache.tickets.get_mut(&key) {
+                if priority.before(*last) {
+                    ticket.raise(priority);
+                    *last = priority;
+                }
+            }
+            return None;
         }
+        self.fetch(key, path, false, first_person, swaps.to_vec(), &mut None, priority);
         None
     }
 
