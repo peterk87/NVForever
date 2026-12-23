@@ -39,6 +39,8 @@ fnv-save = { path = "../fnv-save" }
 # Finds the game data for the game-data tests: a counted skip line without it, a failure
 # with NVF_REQUIRE_GAME_DATA=1 (docs/game-data-tests.md).
 nvf-test-data = { path = "../nvf-test-data" }
+# Writes the synthetic archive of the menu document test (tests/ui_loading.rs).
+fnv-bsa = { path = "../fnv-bsa" }
 proptest = "1"
 tracing-subscriber = "0.3"
 

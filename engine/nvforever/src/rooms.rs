@@ -231,6 +231,33 @@ impl InRooms {
     }
 }
 
+/// Reuse the flag array across frames. Most meshes need just one indexed read.
+/// A mesh or link left over during a transition can name a room outside this
+/// cell. Keep the original answer for those indices without growing the array.
+struct SeenSpaces<'a> {
+    visible: &'a HashSet<Space>,
+    rooms: &'a [bool],
+    unbounded: bool,
+}
+
+impl<'a> SeenSpaces<'a> {
+    fn new(visible: &'a HashSet<Space>, count: usize, flags: &'a mut Vec<bool>) -> Self {
+        flags.clear();
+        flags.resize(count, false);
+        for &index in visible.iter().flatten() {
+            if let Some(flag) = flags.get_mut(index) {
+                *flag = true;
+            }
+        }
+        Self { visible, rooms: flags, unbounded: visible.contains(&None) }
+    }
+
+    fn sees(&self, mesh: &InRooms) -> bool {
+        (mesh.1 && self.unbounded)
+            || mesh.0.iter().any(|&index| self.rooms.get(index).copied().unwrap_or_else(|| self.visible.contains(&Some(index))))
+    }
+}
+
 /// A mesh's bounds in game space (axis-aligned), kept up as it moves.
 #[derive(Component, Debug, Clone, Copy)]
 pub struct GameBounds(pub Vec3, pub Vec3);
@@ -586,6 +613,7 @@ fn cull(
     time: Res<Time<Real>>,
     mut rooms: ResMut<Rooms>,
     camera: Query<(&Camera, &GlobalTransform), With<nvf_play::PlayerCamera>>,
+    mut flags: Local<Vec<bool>>,
     mut meshes: Query<(Entity, &mut InRooms, &mut GameBounds, Ref<GlobalTransform>, &Aabb, Option<&RoomHidden>, Option<&RenderLayers>, Option<&PlaceLayered>)>,
 ) {
     let rooms = &mut *rooms;
@@ -629,6 +657,9 @@ fn cull(
         }
         _ => None,
     };
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_flags = *ENABLED.get_or_init(|| std::env::var("NVF_ROOM_FLAGS").is_ok_and(|v| v.trim() == "1"));
+    let seen = visible.as_ref().filter(|_| use_flags).map(|v| SeenSpaces::new(v, rooms.rooms.len(), &mut flags));
     let mut hidden = 0usize;
     let mut by_planes = 0usize;
     let mut total = 0usize;
@@ -641,7 +672,10 @@ fn cull(
                 *in_rooms = InRooms::of(&rooms.rooms, min, max);
             }
         }
-        let in_view = visible.as_ref().is_none_or(|v| in_rooms.seen_in(v));
+        let in_view = match &seen {
+            Some(s) => s.sees(&in_rooms),
+            None => visible.as_ref().is_none_or(|v| in_rooms.seen_in(v)),
+        };
         let behind_plane = in_view && shadows.iter().any(|s| s.hides_box(bounds.0, bounds.1));
         let show = in_view && !behind_plane;
         if !show {
@@ -740,6 +774,24 @@ mod tests {
         let t = RoomBox { rot: Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2), ..r };
         assert!(t.contains(Vec3::new(0.0, 99.0, 0.0), 0.0) && !t.contains(Vec3::new(99.0, 0.0, 0.0), 0.0));
         assert!(!t.touches(Vec3::new(60.0, 0.0, 0.0), Vec3::new(70.0, 1.0, 1.0), 0.0));
+    }
+
+    #[test]
+    fn reused_room_flags_match_the_visible_set_across_cell_changes() {
+        let spaces = [Some(0), Some(1), Some(63), Some(64), Some(65), Some(usize::MAX), None];
+        let mut flags = Vec::new();
+        for count in [66, 0, 3, 64, 65] {
+            for subset in 0..1usize << spaces.len() {
+                let visible: HashSet<_> = spaces.iter().enumerate().filter_map(|(i, s)| (subset & (1 << i) != 0).then_some(*s)).collect();
+                let seen = SeenSpaces::new(&visible, count, &mut flags);
+                assert_eq!(seen.rooms.len(), count);
+                for touched in 0..1usize << spaces.len() {
+                    let rooms: Vec<_> = spaces.iter().enumerate().filter_map(|(i, s)| if touched & (1 << i) != 0 { *s } else { None }).collect();
+                    let mesh = InRooms(rooms, touched & (1 << (spaces.len() - 1)) != 0);
+                    assert_eq!(seen.sees(&mesh), mesh.seen_in(&visible), "{visible:?} {mesh:?} of {count}");
+                }
+            }
+        }
     }
 
     #[test]

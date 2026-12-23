@@ -1292,8 +1292,12 @@ impl Ui {
         None
     }
 
-    fn read_doc(&mut self, src: &dyn Source, path: &str) -> Option<xml::Doc> {
-        let mut doc = src.read_doc(path)?;
+    fn read_doc(&mut self, src: &dyn Source, path: &str) -> Option<Arc<xml::Doc>> {
+        // [design] A prepared document is shared, and copied only when a rule edits it.
+        let mut doc = match src.parsed_doc(path) {
+            Some(prepared) => prepared,
+            None => Arc::new(src.read_doc(path)?),
+        };
         for w in &doc.warnings {
             self.warnings.push(format!("{path}: {w}"));
         }
@@ -1306,6 +1310,7 @@ impl Ui {
             if !decision.enabled || !matches!(&decision.entry.target, crate::uio::Target::Prefab(p) if *p == norm(path)) {
                 continue;
             }
+            let doc = Arc::make_mut(&mut doc);
             let target = match &decision.entry.tile {
                 Some(name) => named_nodes(&mut doc.nodes, name),
                 None => untargeted_nodes(&mut doc.nodes),

@@ -588,6 +588,43 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_prepared_document_is_not_changed_by_a_prefab_edit() {
+        // [design] A source that keeps its parsed documents: each load adds the rule's
+        // include once and repeats the document's warnings, as a fresh parse does.
+        struct Prepared(MemSource, std::sync::Arc<crate::xml::Doc>);
+        impl Source for Prepared {
+            fn read(&self, path: &str) -> Option<Vec<u8>> {
+                self.0.read(path)
+            }
+            fn list(&self, dir: &str) -> Vec<String> {
+                self.0.list(dir)
+            }
+            fn parsed_doc(&self, path: &str) -> Option<std::sync::Arc<crate::xml::Doc>> {
+                path.ends_with("base.xml").then(|| self.1.clone())
+            }
+        }
+        let base = r#"<rect name="Base"/></wrong>"#;
+        let files = MemSource::default()
+            .with("menus/hud.xml", r#"<menu name="HUD"><include src="base.xml"/></menu>"#)
+            .with("menus/prefabs/base.xml", base)
+            .with("menus/prefabs/added.xml", r#"<rect name="Added"/>"#)
+            .with("uio/public/test.txt", "added.xml::@Prefabs\\base.xml\ntrue");
+        let doc = std::sync::Arc::new(crate::xml::parse(base));
+        let before = doc.nodes.clone();
+        let src = Prepared(files, doc);
+        let mut ui = Ui::new();
+        ui.configure_uio(&src, |_| false);
+        for load in 1..=2 {
+            let root = ui.load_menu(&src, "menus/hud.xml").unwrap();
+            let names: Vec<_> = ui.tile(root).children.iter().map(|&c| ui.tile(c).name.clone()).collect();
+            assert_eq!(names, ["Base", "Added"]);
+            assert_eq!(ui.uio.decisions[0].applied, load);
+            assert_eq!(ui.warnings.iter().filter(|w| w.contains("base.xml")).count(), load);
+        }
+        assert_eq!(src.1.nodes, before);
+    }
+
+    #[test]
     fn recursive_uio_includes_are_bounded_and_archived_ones_stay_hidden() {
         let src = MemSource::default()
             .with("menus/hud.xml", "<menu name=\"HUD\"/>")

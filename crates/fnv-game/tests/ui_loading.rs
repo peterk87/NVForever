@@ -493,6 +493,50 @@ fn vfs_source_owns_strings_and_reads_files() {
     std::fs::remove_dir(dir).unwrap();
 }
 
+/// A menu file of an archive is parsed once, however often its menu is built; a loose one
+/// is read at every build, so an edit on disk shows [design].
+#[test]
+fn archived_menu_documents_are_parsed_once_and_loose_ones_reread() {
+    use fnv_bsa::{encode_block, flags, write_archive, WriteFile, WriteFolder};
+    let f = fixture();
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    // Only these synthetic files under the repository's target directory [design].
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../target/ui-docs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Menus/prefabs")).unwrap();
+    let menu = br#"<menu name="ContainerMenu"><rect name="Archived"/><include src="part.xml"/></menu>"#;
+    let folder = WriteFolder {
+        name: b"menus".to_vec(),
+        files: vec![WriteFile { name: b"container_menu.xml".to_vec(), size_flag_bits: 0, data: encode_block(menu, false, None) }],
+    };
+    let mut bsa = Vec::new();
+    write_archive(&mut bsa, flags::DIR_NAMES | flags::FILE_NAMES, 0x1, 0, &[folder]).unwrap();
+    std::fs::write(dir.join("Menus.bsa"), bsa).unwrap();
+    let part = dir.join("Menus/prefabs/part.xml");
+    std::fs::write(&part, r#"<rect name="First"/>"#).unwrap();
+    let src = UiFiles::new(Arc::new(Vfs::open(&dir, &["Menus.bsa".to_owned()]).unwrap()), &world);
+
+    if std::env::var("NVF_ARCHIVE_MENUS").is_ok_and(|v| v.trim() == "1") {
+        let doc = src.parsed_doc("menus/container_menu.xml").unwrap();
+        assert!(Arc::ptr_eq(&doc, &src.parsed_doc("MENUS\\Container_Menu.XML").unwrap()));
+    } else {
+        assert!(src.parsed_doc("menus/container_menu.xml").is_none());
+    }
+    assert!(src.parsed_doc("menus/prefabs/part.xml").is_none(), "a loose file is not kept");
+    assert!(src.parsed_doc("menus/missing.xml").is_none());
+
+    let mut ui = fnv_ui::Ui::new();
+    let mut built = || {
+        let root = ui.load_menu(&src, "menus/container_menu.xml").unwrap();
+        ui.tile(root).children.iter().map(|&c| ui.tile(c).name.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(built(), ["Archived", "First"]);
+    std::fs::write(&part, r#"<rect name="Edited"/>"#).unwrap();
+    assert_eq!(built(), ["Archived", "Edited"]);
+    drop(src);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn menu_search_bar_tiles_are_gated_by_b_menu_search_tweak() {
     use fnv_game::{

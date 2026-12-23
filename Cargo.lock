@@ -1536,6 +1536,7 @@ dependencies = [
 name = "fnv-game"
 version = "0.10.0"
 dependencies = [
+ "fnv-bsa",
  "fnv-esm",
  "fnv-install",
  "fnv-nav",
