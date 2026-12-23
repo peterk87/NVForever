@@ -7,7 +7,7 @@ use bevy_camera::{
 };
 use bevy_ecs::{
     entity::Entity,
-    query::{Has, With},
+    query::{Has, Or, With},
     system::{Local, Query, Res},
 };
 use bevy_math::{
@@ -20,8 +20,8 @@ use tracing::{error, warn};
 
 use super::{ClusterConfig, ClusterFarZMode, ClusteredDecal, Clusters, GlobalClusterSettings};
 use crate::{
-    cluster::ClusterableObjects, EnvironmentMapLight, LightProbe, PointLight, RectLight, SpotLight,
-    VolumetricLight,
+    cluster::ClusterableObjects, EnvironmentMapLight, IrradianceVolume, LightProbe, PointLight,
+    RectLight, SpotLight, VolumetricLight,
 };
 
 const NDC_MIN: Vec2 = Vec2::NEG_ONE;
@@ -162,6 +162,15 @@ impl SpotGrid {
     }
 }
 
+// NVForever spawns a room probe before its first cube reaches the GPU.
+// Until a lighting component arrives, extraction has no index for it.
+// Counting the empty probe as an irradiance volume would also leave the
+// cluster header one index longer than the payload.
+type ReadyLightProbe = (
+    With<LightProbe>,
+    Or<(With<EnvironmentMapLight>, With<IrradianceVolume>)>,
+);
+
 /// Clusters point lights, spot lights, light probes, and decals.
 ///
 /// NOTE: Run this before `update_point_light_frusta`!
@@ -204,7 +213,7 @@ pub(crate) fn assign_objects_to_clusters(
             &ViewVisibility,
             Has<EnvironmentMapLight>,
         ),
-        With<LightProbe>,
+        ReadyLightProbe,
     >,
     decals_query: Query<(Entity, &GlobalTransform, &ViewVisibility), With<ClusteredDecal>>,
     mut clusterable_objects: Local<Vec<ClusterableObjectAssignmentData>>,
@@ -1199,6 +1208,30 @@ fn project_to_plane_y(
         center: y_object.center + distance_to_plane * y_plane.normal(),
         radius: (y_object.radius * y_object.radius - distance_to_plane * distance_to_plane).sqrt(),
     })
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use bevy_ecs::world::World;
+
+    #[test]
+    fn pending_room_probes_enter_the_cluster_query_when_lighting_arrives() {
+        let mut world = World::new();
+        let room = world.spawn(LightProbe::default()).id();
+        let camera = world.spawn(EnvironmentMapLight::default()).id();
+        let mut probes = world.query_filtered::<(Entity, Has<EnvironmentMapLight>), ReadyLightProbe>();
+        assert_eq!(probes.iter(&world).count(), 0);
+        world.entity_mut(room).insert(EnvironmentMapLight::default());
+        assert_eq!(probes.single(&world).unwrap(), (room, true));
+        world.entity_mut(room).remove::<EnvironmentMapLight>();
+        assert_eq!(probes.iter(&world).count(), 0);
+        world.entity_mut(room).insert(IrradianceVolume::default());
+        assert_eq!(probes.single(&world).unwrap(), (room, false));
+        world.entity_mut(room).remove::<LightProbe>();
+        assert!(probes.get(&world, room).is_err());
+        assert!(probes.get(&world, camera).is_err());
+    }
 }
 
 #[cfg(test)]
