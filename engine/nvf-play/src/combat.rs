@@ -185,6 +185,9 @@ mod steady_sights_tests;
 
 /// The shooter's id for projectiles (the player has no hit volume).
 const PLAYER: ActorId = u64::MAX;
+/// The damage multiplier of the player's own standing power attack (`NVF_PLAYER_STAND_POWER`).
+static PLAYER_STAND_POWER: std::sync::LazyLock<f32> =
+    std::sync::LazyLock::new(|| std::env::var("NVF_PLAYER_STAND_POWER").ok().and_then(|v| v.trim().parse().ok()).filter(|v: &f32| *v > 0.0).unwrap_or(3.0));
 
 /// What the player body and the combat systems tell each other.
 #[derive(Resource, Default, Debug, Clone)]
@@ -7046,7 +7049,10 @@ fn melee(
     if let Some(power) = strike {
         // The special move chosen as the swing started (its clip is playing).
         let special = c.special_swing.take();
-        let power_mult = power.map_or(1.0, |d| d.damage(&c.rules));
+        // The player's own standing power attack keeps the 3.0 it always had here: the one
+        // multiplier of #7064 is not checked in the original [design: this build's choice;
+        // `NVF_PLAYER_STAND_POWER=2` is the enemies' rule].
+        let power_mult = power.map_or(1.0, |d| if d == fnv_combat::melee::PowerDir::Stand { *PLAYER_STAND_POWER } else { d.damage(&c.rules) });
         // The reach is from the body; the rays start at the eye, the capsule's middle.
         // The player's tweak scales the reach [design: docs/design/tweaks.md].
         let reach_mult = script.as_ref().and_then(|s| s.rt.as_ref()).map_or(1.0, |rt| rt.game.tweaks.melee_reach_mult);

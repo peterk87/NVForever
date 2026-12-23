@@ -1309,6 +1309,13 @@ pub const RUN_ATTACK_SPEED: f32 = 100.0;
 /// leap of about 3 m (at 300 a Goodsprings dog lunged from 419 units); the measured closing speed is also capped at the creature's own
 /// running speed, as a frame's step after a MoveTo or a physics snap is no run].
 pub const RUN_ATTACK_MAX: f32 = 200.0;
+/// Whether an ordinary blow on the run rolls the combat style's attack chance: yes, unless
+/// `NVF_RUN_ATTACK_ROLL=0` (then every charge ends in a blow, as upstream).
+fn run_attack_rolls() -> bool {
+    static ROLLS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| !std::env::var("NVF_RUN_ATTACK_ROLL").is_ok_and(|v| v.trim() == "0"));
+    *ROLLS
+}
+
 /// A creature still short of its target this long after its attack on the run was rolled
 /// may begin another, seconds [design: owner's playtest 2026-11-11, #2163: rolled once an
 /// approach, a creature chasing a player who backed away within [`RUN_ATTACK_MAX`] of
@@ -3761,10 +3768,16 @@ pub(crate) fn fight(
                             fighter.lunge_at = clock;
                             let lunge = forward.filter(|_| away <= strike_at + band_forward).into_iter().collect::<Vec<_>>();
                             let ordinary_ok = away <= strike_at + band_normal;
-                            // No attack-chance roll on the run: a creature running in
-                            // means to strike (owner: creatures were not aggressive
-                            // enough); only a lunge rolls, by the power attack chance.
-                            let wants = true;
+                            // An ordinary blow on the run rolls the style's attack chance,
+                            // as one in reach does; a lunge rolls its power attack chance
+                            // [design: this build's choice, upstream always strikes;
+                            // `run_attack_rolls`]. Rolled again after `RUN_ATTACK_AGAIN`.
+                            let wants = !ordinary_ok
+                                || !run_attack_rolls()
+                                || style.is_none_or(|s| {
+                                    let skill = fnv_game::functions::av_by_name("Melee Weapons").map_or(50.0, |code| fnv_game::functions::actor_value_capped(g, me, code)) as f32;
+                                    next_unit(&mut f.lunge_rng) * 100.0 < melee_attack_chance(s, skill, true, opponent)
+                                });
                             // Beyond the ordinary blow's band only a lunge goes: its power
                             // attack chance is rolled now.
                             let lunge_only = !ordinary_ok;
