@@ -444,6 +444,12 @@ impl Game<'_> {
         if self.provocations.holds(actor, by) || self.would_attack(actor, by) {
             return false;
         }
+        // One that attacks the player on sight by its records, hit while it can attack
+        // nobody (knocked down, out cold: `would_attack` is false then): no assault and
+        // no grudge, it fights the player anyway once it is up [design, #9702].
+        if self.attacks_player_on_sight(actor) {
+            return false;
+        }
         let s = self.provocation_settings();
         let now = self.time;
         let state = self.awareness.state(actor);

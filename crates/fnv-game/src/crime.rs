@@ -287,6 +287,11 @@ pub enum Note {
     /// out and `actor` turned on the player (`attacked`), or neither (it died, was knocked
     /// out or came to ignore crime meanwhile).
     TakeBackEnded { actor: FormId, given_back: bool, attacked: bool },
+    /// The player killed the NPC `victim` (creatures leave none): whether it was a
+    /// `murder`, the karma the kill earns (`alignment`: the one the karma reads) and the
+    /// reason for the verdict in words, for the log: a player's report of karma lost on
+    /// kills could not be read without it (#9702).
+    KillJudged { victim: FormId, alignment: Alignment, murder: bool, karma: f64, why: String },
 }
 
 /// Seconds a witness of a theft spends trying to take the item back before it attacks:
@@ -995,7 +1000,8 @@ impl Game<'_> {
 
     /// The player is about to kill `victim` (`Game::kill`, before it is dead): karma by
     /// its alignment, and murder when it is a non-Evil NPC that was not fighting the
-    /// player of its own accord (§3.4, §4).
+    /// player of its own accord (§3.4, §4). One that attacks the player on sight by its
+    /// records (`Game::attacks_player_on_sight`) is never murdered [design, #9702].
     pub fn player_kills(&mut self, victim: FormId) {
         self.player_kills_karma(victim, true);
     }
@@ -1017,8 +1023,42 @@ impl Game<'_> {
         // One fighting the player without a grudge chose that fight (item 22) [design].
         let grudge = self.provocations.holds(victim, FormId::PLAYER_REF);
         let fights_player = self.awareness.get(victim).is_some_and(|a| a.state.in_combat() && a.targets.contains_key(&FormId::PLAYER_REF));
-        let aggressor = self.awareness.forced.contains(&(victim, FormId::PLAYER_REF)) || (!grudge && (fights_player || self.would_attack(victim, FormId::PLAYER_REF)));
-        let murder = npc && !alignment.evil() && (!aggressor || self.player.crime_enemies.contains(&victim));
+        let forced = self.awareness.forced.contains(&(victim, FormId::PLAYER_REF));
+        let would_attack = self.would_attack(victim, FormId::PLAYER_REF);
+        let on_sight = self.on_sight_rule(victim);
+        let crime_enemy = self.player.crime_enemies.contains(&victim);
+        // One that attacks the player on sight by its records is the aggressor whatever
+        // else holds: a grudge from a hit it took while knocked down (when it can attack
+        // nobody, so `would_attack` is false), or a crime it saw and turned for (#9702).
+        // Before, each made its kill a murder, and the allies that saw that murder
+        // became crime enemies in turn, so every later kill of them cost karma too.
+        let aggressor = forced || on_sight.is_some() || (!grudge && (fights_player || would_attack));
+        let murder = npc && !alignment.evil() && (!aggressor || (crime_enemy && on_sight.is_none()));
+        // The verdict in words, for the log (#9702).
+        let verdict = if !npc {
+            None
+        } else if alignment.evil() {
+            Some(format!("no murder: it is {}", alignment.name()))
+        } else if murder {
+            let why = match self.provocations.grudges.get(&(victim, FormId::PLAYER_REF)).map(|g| g.why) {
+                _ if aggressor => "it fought the player for the player's crimes (a crime enemy)".to_string(),
+                Some(crate::provocation::Why::Assault) => "the player attacked it first (it held an assault grudge)".to_string(),
+                Some(crate::provocation::Why::Assist { victim: helped }) => format!("it fought the player only to help {}", self.data.name(helped)),
+                Some(crate::provocation::Why::Aggro) => "it fought the player only for staying inside its aggro radius".to_string(),
+                Some(crate::provocation::Why::Ambush) => "it fought the player only by its Ambush package".to_string(),
+                None => "it was not attacking the player".to_string(),
+            };
+            Some(format!("murder: {why}"))
+        } else if let Some((aggression, relation)) = on_sight {
+            Some(format!("no murder: it attacks the player on sight (Aggression {aggression}, faction relation {relation})"))
+        } else if forced {
+            Some("no murder: a script set it on the player (StartCombat)".to_string())
+        } else if fights_player {
+            Some("no murder: it was fighting the player, with no grudge for a hit of the player's".to_string())
+        } else {
+            let text = self.hostility_text(victim, FormId::PLAYER_REF).unwrap_or_else(|| "?".to_string());
+            Some(format!("no murder: it would attack the player ({text})"))
+        };
         // Its Evil faction's members in the area turn on the player (`crate::provocation`),
         // after the self-defence above is judged: the alert's own faction flag must not
         // make the victim look like the aggressor (a flag outranks a disguise's friendship
@@ -1040,6 +1080,9 @@ impl Game<'_> {
         let change = kill_karma(judged, murder, npc, &s);
         if change != 0.0 && apply_karma {
             self.change_karma(change, format!("killing {name} ({})", judged.name()));
+        }
+        if let Some(why) = verdict {
+            self.crimes.notes.push(Note::KillJudged { victim, alignment: judged, murder, karma: change, why });
         }
         // Any kill of a reputation's people while someone (the victim too) sees the
         // player, fighting or not [documented: Fallout wiki "Reputation (Fallout: New

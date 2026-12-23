@@ -283,6 +283,10 @@ fn show_notes(
                 let how = if given_back { "the player gave the item up" } else if attacked { "it turned on the player" } else { "it can no longer try" };
                 info!("crime: {}'s take-back ended: {how}", name(g, actor));
             }
+            // Every NPC the player kills, karma or not: the verdict and its reason (#9702).
+            Note::KillJudged { victim, alignment, karma, why, .. } => {
+                info!("crime: the player killed {} ({}), karma {karma:+}: {why}", name(g, victim), alignment.name());
+            }
             Note::NoAlarm { door, cell } => info!("crime: the player came through {door}, a No Alarm door, into {}: no trespass alarm there", g.data.name(cell)),
         }
     }

@@ -970,6 +970,32 @@ impl Game<'_> {
         self.coop_hostile.contains(&actor) || self.would_attack(actor, FormId::PLAYER_REF)
     }
 
+    /// Whether `actor`'s records alone set it on the player on sight: its Aggression
+    /// against its factions' relation to the player's, the last rule of
+    /// [`Game::would_attack`] [documented: GECK wiki GetFactionCombatReaction, as there].
+    /// Not asked: grudges, the player's crimes, StartCombat, and whether it can attack at
+    /// this moment (knocked down, out cold, restrained, the player a ghost). For judging a
+    /// kill (`crate::crime`, #9702): `would_attack` answers for now, and is false for a
+    /// Very Aggressive enemy lying knocked down. Never a teammate, a fixture, a
+    /// combat-disabled actor or another player's actor.
+    pub fn attacks_player_on_sight(&mut self, actor: FormId) -> bool {
+        self.on_sight_rule(actor).is_some()
+    }
+
+    /// [`Game::attacks_player_on_sight`]'s Aggression and relation, when they make
+    /// `actor` attack the player on sight.
+    pub(crate) fn on_sight_rule(&mut self, actor: FormId) -> Option<(i64, i64)> {
+        let player = FormId::PLAYER_REF;
+        if actor == player || self.is_coop_actor(actor) || self.has_teammate_flag(actor) || self.is_fixture(actor) || self.combat_disabled(actor) {
+            return None;
+        }
+        let of_actor = self.aggression_kept(actor);
+        match self.by_aggression(actor, player, &|r| (r == actor).then_some(of_actor), None) {
+            Some(Hostile::Aggression { aggression, relation }) => Some((aggression, relation)),
+            _ => None,
+        }
+    }
+
     /// Whether `r` is a ghost now: SetGhost 1, or its base is flagged Is Ghost (CREA ACBS
     /// bit 29, from the definition supplying its base data) and no SetGhost 0 cleared it
     /// (docs/spec-notes/actor-flags.md §3).
@@ -1267,6 +1293,12 @@ impl Game<'_> {
                 return Some(Hostile::No);
             }
         }
+        self.by_aggression(actor, other, aggression, worn)
+    }
+
+    /// The last rule of [`Game::hostility`]: `actor`'s Aggression against its faction
+    /// relation to `other`, nothing else asked.
+    fn by_aggression(&self, actor: FormId, other: FormId, aggression: &dyn Fn(FormId) -> Option<i64>, worn: Option<crate::coop_standing::Worn>) -> Option<Hostile> {
         let mut relation = match worn {
             Some(w) if other == FormId::PLAYER_REF => self.relation_wearing(actor, w),
             _ => self.relation_in_round(actor, other),
