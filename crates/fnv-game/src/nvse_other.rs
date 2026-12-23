@@ -92,8 +92,12 @@ pub struct OtherState {
     /// RemoveScript's and SetScript's changes: a base form's script, `None` when taken
     /// away [observed: nvse-fifth, Doc's reference has no script after RemoveScript].
     pub scripts: HashMap<FormId, Option<FormId>>,
-    /// The hotkeys 1–8 (SetHotkeyItem).
+    /// The hotkeys 1–8 (SetHotkeyItem); bumped in [`Self::hotkeys_rev`] on every script
+    /// write so the engine's `Hotkeys` bridge syncs only on change.
     pub hotkeys: [Option<FormId>; 8],
+    /// Monotonic revision bumped whenever a script writes [`Self::hotkeys`] or
+    /// `lutana.lu2.hotkey_data` (0 while no script has written hotkeys in this runtime).
+    pub hotkeys_rev: u64,
     /// Keys SetIsControl made custom controls.
     pub custom_controls: HashSet<u16>,
     /// SetNthFactionRankNameEx's titles: (faction, rank, female).
@@ -774,18 +778,23 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             yes(locked.iter().zip(which).any(|(l, w)| *l && w))
         }
         // [documented: GetHotkeyItem; SetHotkeyItem, an item the player carries;
-        // ClearHotkey] hotkeys 1–8 [hypothesis: NVForever has no hotkey wheel yet; these
-        // keep the table].
+        // ClearHotkey] hotkeys 1–8 (bridged both ways to `nvf_play::hotkeys::Hotkeys`).
         "gethotkeyitem" | "sethotkeyitem" | "clearhotkey" => {
             let Some(k) = usize::try_from(num(args, 0, 0.0) as i64 - 1).ok().filter(|&k| k < 8) else { return Some(Ok(zero)) };
             match name {
                 "gethotkeyitem" => return Some(Ok(XVal::Ref(g.other.hotkeys[k].map_or(0, |f| f.0)))),
-                "clearhotkey" => g.other.hotkeys[k] = None,
+                "clearhotkey" => {
+                    g.other.hotkeys[k] = None;
+                    g.other.lutana.lu2.hotkey_data[k] = None;
+                    g.other.hotkeys_rev = g.other.hotkeys_rev.wrapping_add(1).max(1);
+                }
                 _ => {
                     let item = form(args, 1).map(|f| base(g, f));
                     let carried = item.is_some_and(|i| g.world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|inv| inv.count(i) > 0));
                     if carried {
                         g.other.hotkeys[k] = item;
+                        g.other.lutana.lu2.hotkey_data[k] = None;
+                        g.other.hotkeys_rev = g.other.hotkeys_rev.wrapping_add(1).max(1);
                     }
                 }
             }
