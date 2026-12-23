@@ -1,17 +1,16 @@
-//! A dead turret blows up and is removed (docs/spec-notes/turret-death.md, #8149): the game
-//! asks at the death (`CombatRequest::BlowUp`, `fnv_game::turret_death`); here its
-//! explosion goes off and its debris flies from the middle of its body, then it is removed
-//! (`Game::remove_blown_up`), so no ragdoll is built and no corpse is left. The explosion
-//! and debris are its body part data's explodable torso's, else the robots'
-//! (`fnv_combat::dismember::death_blast`).
+//! A creature killed by a hit sets off its destruction stage (docs/spec-notes/turret-death.md,
+//! #8149, #9129): the game asks at the death (`CombatRequest::BlowUp`,
+//! `fnv_game::turret_death`); here `Game::blow_up` reaches the stages of its destruction
+//! data (a turret's one 0 % stage disables it, so no ragdoll is built and no corpse is
+//! left), and the stages' explosions go off and their debris flies from the middle of its
+//! body.
 //!
-//! Log: `turret death: <name> <id> blew up: explosion <id>, <n> pieces of debris <id> (from
-//! its body part data | the robot kind); removed`.
+//! Log: `turret death: <name> <id> blew up: explosion <id>, <n> pieces of debris <id> (its
+//! destruction stage); removed | left standing`.
 
 use super::*;
 use crate::hitvol::ActorParts;
 use crate::script::Runtime;
-use fnv_combat::dismember::{death_blast, BlastSource};
 
 /// Where a turret's explosion goes off: the middle of its drawn body parts (a ceiling
 /// turret hangs below its reference's spot), else its reference's spot [design].
@@ -24,43 +23,32 @@ pub(super) fn blast_point(parts: &ActorParts, sim: &SimState, actor: FormId) -> 
     sim.world.peek(actor).map(|s| s.pos)
 }
 
-/// The body part data of `actor`: the drawn one, else its base creature's (CREA `PNAM`).
-fn body_parts_of(c: &Combat, parts: &ActorParts, sim: &SimState, actor: FormId) -> Option<FormId> {
-    parts.data_of(actor.0).or_else(|| sim.base_of(actor.0).and_then(|b| c.forms.creature_body_parts.get(&b).copied()))
-}
-
-/// `CombatRequest::BlowUp`: set off the turret's explosion, throw its debris, remove it.
-/// Returns whether it was removed.
+/// `CombatRequest::BlowUp`: set off the creature's destruction stages, their explosions
+/// and debris. Returns whether it was removed (a stage's Disable).
 pub(super) fn blow_up(c: &mut Combat, parts: &ActorParts, sim: &mut SimState, rt: &mut Runtime, actor: FormId) -> bool {
     let name = sim.ref_name(Some(&rt.game), actor.0).map_or_else(|| actor.to_string(), |n| n.into_owned());
     if !rt.game.is_dead(actor) {
         info!("turret death: {name} {actor} is alive again: not blown up");
         return false;
     }
+    // Where it is, read before its stage may disable it.
     let at = blast_point(parts, sim, actor);
-    let data = body_parts_of(c, parts, sim, actor);
-    let blast = death_blast(data.and_then(|d| c.forms.body_parts.get(&d)), &c.forms);
-    let what = match (blast, at) {
-        (Some(b), Some(at)) => {
-            if let Some(x) = b.explosion {
-                c.boom.push(QueuedBlast { id: x, at, cause: None, normal: None, source: Some(actor), emitter: None });
-            }
-            if let Some(d) = b.debris.filter(|_| b.count > 0) {
-                c.debris.push(ObjectDebris { reference: actor, at, debris: d, count: b.count as i32, outlives: true });
-            }
-            let from = match b.from {
-                BlastSource::BodyPart => "from its body part data",
-                BlastSource::RobotKind => "the robot kind",
-            };
-            let id = |f: Option<FormId>| f.map_or_else(|| "none".to_string(), |f| f.to_string());
-            format!("explosion {}, {} pieces of debris {} ({from})", id(b.explosion), b.count, id(b.debris))
-        }
-        (None, _) => "no explosion or debris in the load order".to_string(),
-        (_, None) => "nowhere in the world to explode".to_string(),
+    let Some(ch) = with_world(rt, sim, |rt| rt.game.blow_up(actor)) else {
+        info!("turret death: {name} {actor}: no destruction stage left to go off");
+        return false;
     };
-    let removed = with_world(rt, sim, |rt| rt.game.remove_blown_up(actor));
-    info!("turret death: {name} {actor} blew up: {what}; {}", if removed { "removed" } else { "already gone" });
-    removed
+    let id = |f: Option<FormId>| f.map_or_else(|| "none".to_string(), |f| f.to_string());
+    let pieces: i32 = ch.debris.iter().map(|&(_, n)| n).sum();
+    let what = format!("explosion {}, {pieces} pieces of debris {} (its destruction stage)", id(ch.explosions.first().copied()), id(ch.debris.first().map(|&(d, _)| d)));
+    match at {
+        Some(at) => {
+            c.boom.extend(ch.explosions.iter().map(|&x| QueuedBlast { id: x, at, cause: None, normal: None, source: Some(actor), emitter: None }));
+            c.debris.extend(ch.debris.iter().filter(|&&(_, n)| n > 0).map(|&(d, n)| ObjectDebris { reference: actor, at, debris: d, count: n, outlives: true }));
+        }
+        None => info!("turret death: {name} {actor}: nowhere in the world to explode"),
+    }
+    info!("turret death: {name} {actor} blew up: {what}; {}", if ch.disabled { "removed" } else { "left standing" });
+    ch.disabled
 }
 
 #[cfg(test)]

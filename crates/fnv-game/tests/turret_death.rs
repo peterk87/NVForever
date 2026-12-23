@@ -1,14 +1,16 @@
-//! Turrets blow up on death (docs/spec-notes/turret-death.md, #8149): an Immobile Robot
-//! creature that carries a weapon asks the engine to blow it up when it dies
-//! (`CombatRequest::BlowUp`) and is removed once it has (`Game::remove_blown_up`); an
-//! unarmed Immobile robot (Mr. House's chamber, Festus), a robot that moves (Mr. Gutsy)
-//! and an armed Immobile creature that is no robot (the spore plant) die as bodies.
+//! A creature's destruction stage on death (docs/spec-notes/turret-death.md, #8149, #9129):
+//! a creature whose record carries a destruction stage (a turret: one 0 % stage, Disable,
+//! an explosion and debris) and is killed by a hit asks the engine to set it off
+//! (`CombatRequest::BlowUp`), and `Game::blow_up` then reaches the stage: its explosion and
+//! debris come back and its Disable removes it. Killed by a script (`Kill`), it stays
+//! standing, dead and enabled [observed: batch o46]. A turret whose `DEST` has no stage and
+//! a creature with no destruction data die as bodies.
 
 use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::combat::CombatRequest;
+use fnv_game::combat::{CombatRequest, HitInfo};
 use fnv_game::game::{Game, GameConfig};
 use fnv_game::GameData;
 use fnv_script::FunctionTable;
@@ -18,14 +20,22 @@ use serde_json::Value as Json;
 const CELL: u32 = 0x200;
 const GUN: u32 = 0x600;
 const TURRET: u32 = 0x801;
-const CHAMBER: u32 = 0x802;
+const STAGELESS: u32 = 0x802;
 const GUTSY: u32 = 0x803;
 const SPORE: u32 = 0x804;
+const SHOT: u32 = 0x805;
 
 const TURRET_REF: FormId = FormId(0x301);
-const CHAMBER_REF: FormId = FormId(0x302);
+const STAGELESS_REF: FormId = FormId(0x302);
 const GUTSY_REF: FormId = FormId(0x303);
 const SPORE_REF: FormId = FormId(0x304);
+const SHOT_REF: FormId = FormId(0x305);
+
+/// The stage's explosion and debris (a turret's `EyebotExplosion`, `RobotGoreBits01`).
+const EXPLOSION: FormId = FormId(0x700);
+const DEBRIS: FormId = FormId(0x701);
+/// DSTD flag Disable [documented: xEdit wbDEST].
+const DISABLE: u8 = 2;
 
 /// ACBS "Immobile" (bit 23) [documented: schema `gameplay.json`].
 const IMMOBILE: u32 = 1 << 23;
@@ -48,7 +58,24 @@ fn acbs(flags: u32) -> fnv_esm::raw::Subrecord {
     sub(b"ACBS", d)
 }
 
-fn crea(fid: u32, edid: &str, kind: u8, flags: u32, armed: bool) -> Vec<u8> {
+/// DEST (health, stage count, flags) and, per stage, DSTD (health %, index, damage stage,
+/// flags, self-damage, explosion, debris, debris count) then DSTF [documented: xEdit
+/// wbDEST, schema `common.json`].
+fn dest(health: i32, stages: &[(u8, u8, u32, u32, i32)]) -> Vec<fnv_esm::raw::Subrecord> {
+    let mut out = vec![sub(b"DEST", [health.to_le_bytes().to_vec(), vec![stages.len() as u8, 0, 0, 0]].concat())];
+    for (i, &(pct, flags, explosion, debris, count)) in stages.iter().enumerate() {
+        let mut d = vec![pct, i as u8, 0, flags];
+        d.extend(0i32.to_le_bytes());
+        d.extend(explosion.to_le_bytes());
+        d.extend(debris.to_le_bytes());
+        d.extend(count.to_le_bytes());
+        out.push(sub(b"DSTD", d));
+        out.push(sub(b"DSTF", Vec::new()));
+    }
+    out
+}
+
+fn crea(fid: u32, edid: &str, kind: u8, flags: u32, armed: bool, destruction: Vec<fnv_esm::raw::Subrecord>) -> Vec<u8> {
     let mut data = vec![kind, 50, 0, 0];
     data.extend(10i16.to_le_bytes()); // health
     data.extend([0, 0]);
@@ -58,6 +85,7 @@ fn crea(fid: u32, edid: &str, kind: u8, flags: u32, armed: bool) -> Vec<u8> {
     if armed {
         subs.push(sub(b"CNTO", [GUN.to_le_bytes(), 1i32.to_le_bytes()].concat()));
     }
+    subs.extend(destruction);
     record(b"CREA", 0, fid, &subs)
 }
 
@@ -68,14 +96,23 @@ fn placed(fid: FormId, base: u32, x: f32) -> Vec<u8> {
 
 fn plugin_bytes() -> Vec<u8> {
     let weap = record(b"WEAP", 0, GUN, &[sub(b"EDID", z("TestTurretGun")), sub(b"DATA", vec![0; 15])]);
+    let turret = || dest(10, &[(0, DISABLE, EXPLOSION.0, DEBRIS.0, 3)]);
     let creas = [
-        crea(TURRET, "TestTurret", ROBOT, IMMOBILE, true),
-        crea(CHAMBER, "TestChamber", ROBOT, IMMOBILE, false),
-        crea(GUTSY, "TestGutsy", ROBOT, 0, true),
-        crea(SPORE, "TestSporePlant", ABOMINATION, IMMOBILE, true),
+        crea(TURRET, "TestTurret", ROBOT, IMMOBILE, true, turret()),
+        crea(STAGELESS, "TestTurretSteel", ROBOT, IMMOBILE, true, dest(10, &[])),
+        crea(GUTSY, "TestGutsy", ROBOT, 0, true, Vec::new()),
+        crea(SPORE, "TestSporePlant", ABOMINATION, IMMOBILE, false, dest(10, &[(0, 0, EXPLOSION.0, DEBRIS.0, 5)])),
+        crea(SHOT, "TestTurretShot", ROBOT, IMMOBILE, true, turret()),
     ]
     .concat();
-    let refs = [placed(TURRET_REF, TURRET, 100.0), placed(CHAMBER_REF, CHAMBER, 200.0), placed(GUTSY_REF, GUTSY, 300.0), placed(SPORE_REF, SPORE, 400.0)].concat();
+    let refs = [
+        placed(TURRET_REF, TURRET, 100.0),
+        placed(STAGELESS_REF, STAGELESS, 200.0),
+        placed(GUTSY_REF, GUTSY, 300.0),
+        placed(SPORE_REF, SPORE, 400.0),
+        placed(SHOT_REF, SHOT, 500.0),
+    ]
+    .concat();
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("TestTurretCell"))]);
     let cells = [cell, group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
     [tes4(), top(b"WEAP", &weap), top(b"CREA", &creas), top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells)))].concat()
@@ -114,36 +151,71 @@ fn blow_ups(g: &Game) -> Vec<FormId> {
     }).collect()
 }
 
-#[test]
-fn only_an_immobile_armed_robot_blows_up_on_death() {
-    let f = fixture();
-    let g = game(&f);
-    assert!(g.blows_up_on_death(TURRET_REF), "the turret");
-    assert!(!g.blows_up_on_death(CHAMBER_REF), "an unarmed Immobile robot (House's chamber, Festus)");
-    assert!(!g.blows_up_on_death(GUTSY_REF), "a robot that moves");
-    assert!(!g.blows_up_on_death(SPORE_REF), "an armed Immobile creature that is no robot");
-    assert!(!g.blows_up_on_death(FormId::PLAYER_REF));
+fn shoot_dead(g: &mut Game, r: FormId) {
+    let hit = g.hit(r, 500.0, HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: Some(FormId(GUN)), location: 0, ..HitInfo::default() });
+    assert!(hit.died, "{r} shot dead");
 }
 
 #[test]
-fn a_killed_turret_asks_to_blow_up_and_is_removed_once_it_has() {
+fn a_creature_with_a_destruction_stage_blows_up_on_death() {
+    let f = fixture();
+    let g = game(&f);
+    assert!(g.blows_up_on_death(TURRET_REF), "the turret: a stage");
+    assert!(g.blows_up_on_death(SPORE_REF), "any creature with a stage, an unarmed one that is no robot too");
+    assert!(!g.blows_up_on_death(STAGELESS_REF), "a DEST with no stage (CrTurret02Steel)");
+    assert!(!g.blows_up_on_death(GUTSY_REF), "no destruction data");
+    assert!(!g.blows_up_on_death(FormId::PLAYER_REF));
+}
+
+/// [observed: batch o46, capture o46d] `Kill` and `DamageAV Health` leave the turret
+/// standing, dead and enabled, with no explosion or debris.
+#[test]
+fn a_turret_killed_by_a_script_stays_standing() {
     let f = fixture();
     let mut g = game(&f);
     g.combat_requests.clear();
-    for r in [CHAMBER_REF, GUTSY_REF, SPORE_REF] {
-        assert!(g.kill(r, Some(FormId::PLAYER_REF)));
-    }
-    assert!(blow_ups(&g).is_empty(), "the others die as bodies: {:?}", g.combat_requests);
-
-    assert!(!g.remove_blown_up(TURRET_REF), "a living turret is not removed");
     assert!(g.kill(TURRET_REF, Some(FormId::PLAYER_REF)));
-    assert_eq!(blow_ups(&g), vec![TURRET_REF]);
-    assert!(g.combat_requests.contains(&CombatRequest::BlowUp { actor: TURRET_REF, by: Some(FormId::PLAYER_REF) }));
+    assert!(blow_ups(&g).is_empty(), "no hit, no blast: {:?}", g.combat_requests);
+    assert!(g.is_dead(TURRET_REF));
+    assert!(!g.blew_up(TURRET_REF));
+    assert!(!g.blast_replaces_dismemberment(TURRET_REF));
+    assert!(g.world.is_enabled(TURRET_REF).unwrap(), "still there");
+}
 
-    let died = g.extra.get(&TURRET_REF).and_then(|e| e.died_day);
-    assert!(g.remove_blown_up(TURRET_REF));
-    assert!(!g.world.is_enabled(TURRET_REF).unwrap(), "removed");
-    assert!(g.is_dead(TURRET_REF), "still dead");
-    assert_eq!(g.extra.get(&TURRET_REF).and_then(|e| e.died_day), died, "keeps its time of death");
-    assert!(!g.remove_blown_up(TURRET_REF), "already gone");
+/// A hit that kills sets the stage off [hypothesis: observer check 8149 steps 1-4]: the
+/// engine is asked, `blow_up` gives the stage's explosion and debris, and its Disable
+/// removes the turret, which stays dead and keeps its time of death.
+#[test]
+fn a_turret_shot_dead_sets_off_its_stage_and_is_removed() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.combat_requests.clear();
+    assert_eq!(g.blow_up(SHOT_REF), None, "a living turret does not blow up");
+    shoot_dead(&mut g, SHOT_REF);
+    shoot_dead(&mut g, GUTSY_REF);
+    assert_eq!(blow_ups(&g), vec![SHOT_REF], "only the turret: {:?}", g.combat_requests);
+    assert!(g.combat_requests.contains(&CombatRequest::BlowUp { actor: SHOT_REF, by: Some(FormId::PLAYER_REF) }));
+    assert!(g.blew_up(SHOT_REF));
+    assert!(g.blast_replaces_dismemberment(SHOT_REF), "its stage explodes");
+
+    let died = g.extra.get(&SHOT_REF).and_then(|e| e.died_day);
+    let c = g.blow_up(SHOT_REF).expect("its stage goes off");
+    assert_eq!(c.explosions, vec![EXPLOSION]);
+    assert_eq!(c.debris, vec![(DEBRIS, 3)]);
+    assert!(c.disabled);
+    assert!(!g.world.is_enabled(SHOT_REF).unwrap(), "removed");
+    assert!(g.is_dead(SHOT_REF), "still dead");
+    assert_eq!(g.extra.get(&SHOT_REF).and_then(|e| e.died_day), died, "keeps its time of death");
+    assert_eq!(g.blow_up(SHOT_REF), None, "its stage has gone off");
+}
+
+/// A stage without Disable (the Vault 22 spore plant's) explodes and leaves the body.
+#[test]
+fn a_stage_without_disable_leaves_the_body() {
+    let f = fixture();
+    let mut g = game(&f);
+    shoot_dead(&mut g, SPORE_REF);
+    let c = g.blow_up(SPORE_REF).expect("its stage goes off");
+    assert_eq!((c.explosions, c.debris, c.disabled), (vec![EXPLOSION], vec![(DEBRIS, 5)], false));
+    assert!(g.world.is_enabled(SPORE_REF).unwrap(), "the body stays");
 }

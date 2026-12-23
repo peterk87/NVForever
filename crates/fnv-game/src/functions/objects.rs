@@ -265,7 +265,7 @@ pub fn set_cell_public_flag(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value,
 /// stage; −1 without destruction data or damage [documented: GECK wiki
 /// GetDestructionStage for −1; hypothesis for the rest].
 pub fn destruction_stage(g: &Game, r: FormId) -> i32 {
-    let Some(def) = base_of(g, r).and_then(|b| g.destruction(b)) else { return -1 };
+    let Some(def) = g.ref_destruction(r) else { return -1 };
     let Some(d) = g.extra.get(&r).and_then(|e| e.damage) else { return -1 };
     if def.health <= 0 {
         return def.stages.iter().map(|s| s.index as i32).max().unwrap_or(0);
@@ -324,7 +324,7 @@ pub fn get_destruction_stage(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value
 /// observer check 247 tells them apart]. The rules' own stage numbers stay indices
 /// ([`destruction_stage`]), as OnDestructionStageChange's parameter is index + 1 already.
 pub fn script_destruction_stage(g: &Game, r: FormId) -> i32 {
-    let Some(def) = base_of(g, r).and_then(|b| g.destruction(b)) else { return -1 };
+    let Some(def) = g.ref_destruction(r) else { return -1 };
     let Some(d) = g.extra.get(&r).and_then(|e| e.damage) else { return -1 };
     let reached = if def.health <= 0 {
         def.stages.iter().map(|s| i32::from(s.index)).max()

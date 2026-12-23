@@ -3570,8 +3570,9 @@ fn death_drops(
         let undrawn = undrawn_death_drops(&fresh, |id| parts.by_ref.contains_key(&id) || drawn_died.contains(&id), player_actor, weapon_of);
         died.extend(undrawn);
     }
-    // A turret blows up whole and is removed with what it carried: it drops no weapon
-    // (`turret_death`, #8149) [hypothesis: observer check 8149-turret-death].
+    // A creature with a destruction stage (a turret) drops no weapon: shot dead, its stage
+    // removes it with what it carried; killed by a script, it stays standing with its gun
+    // (`turret_death`, #8149, #9129) [hypothesis: observer check 8149-turret-death].
     died.retain(|(actor, _)| !rt.game.blows_up_on_death(*actor));
     if died.is_empty() {
         return;
@@ -8116,8 +8117,9 @@ fn fly(
                     c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None });
                     continue;
                 }
-                // A dead turret blows up and is gone (#8149).
-                // Removed as a script's Disable is: its RefDisabled event redraws it.
+                // A creature shot dead sets off its destruction stage (#8149, #9129); a
+                // stage's Disable removes it as a script's Disable does: its RefDisabled
+                // event redraws it.
                 CombatRequest::BlowUp { actor, .. } => {
                     turret_death::blow_up(c, &parts, &mut sim, rt, actor);
                     continue;
