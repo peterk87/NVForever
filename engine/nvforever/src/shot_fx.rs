@@ -197,7 +197,7 @@ pub struct ShotFxSet;
 /// How many effect models [`ShotFx::kept`] holds before dropping the oldest [engine choice:
 /// holds flashes, projectiles, casings and warmed impact models across a session without
 /// clearing the whole map at once].
-const KEPT_MAX: usize = 96;
+const KEPT_MAX: usize = 160;
 
 /// Lowest read-pool priority for impact model warming, behind every streaming cell.
 const IMPACT_PRIORITY: ReadPriority = ReadPriority::new(ReadClass::Far, u32::MAX);
@@ -235,7 +235,7 @@ struct ShotFx {
     actor_impact_weapons_loaded: HashSet<FormId>,
     /// Impact data sets (IPDS) whose impact models were queued for warming.
     impact_sets_loaded: HashSet<FormId>,
-    /// Normalized impact model paths already queued for warming.
+    /// Normalized effect model paths already queued for warming.
     impact_models_queued: HashSet<String>,
     projectiles: u32,
     no_model: u32,
@@ -502,25 +502,32 @@ fn queue_impact_set(sfx: &Sfx, fx: &mut ShotFx, pending: &mut VecDeque<String>, 
     let Some(slots) = sfx.forms.impact_sets.get(&set) else { return };
     for ipct_id in slots.iter().flatten() {
         let Some(model) = sfx.forms.impacts.get(ipct_id).and_then(|i| i.model.as_deref()) else { continue };
-        let path = fnv_actor::resolve::mesh_path(model);
-        if !fx.kept.contains_key(&path) && fx.impact_models_queued.insert(path) {
-            pending.push_back(model.to_string());
-        }
+        queue_model(fx, pending, model);
     }
 }
 
-/// Queue the impact models of `weapon`'s IPDS (if any) and of `projectile`'s explosion IPDS
-/// (if any).
-fn queue_weapon_impacts(combat: &Combat, sfx: &Sfx, fx: &mut ShotFx, pending: &mut VecDeque<String>, weapon: Option<FormId>, projectile: Option<FormId>) {
+/// Queue one effect model into `pending` (once per normalized mesh path).
+fn queue_model(fx: &mut ShotFx, pending: &mut VecDeque<String>, model: &str) {
+    let path = fnv_actor::resolve::mesh_path(model);
+    if !fx.kept.contains_key(&path) && fx.impact_models_queued.insert(path) {
+        pending.push_back(model.to_string());
+    }
+}
+
+/// Queue the effect models a shot of `weapon` may show: `projectile`'s flash and flying model,
+/// the weapon's casing, the explosion's own model, then the impact models of the weapon's IPDS
+/// and of the explosion's.
+fn queue_weapon_effects(combat: &Combat, sfx: &Sfx, fx: &mut ShotFx, pending: &mut VecDeque<String>, weapon: Option<FormId>, projectile: Option<FormId>) {
+    let shot = projectile.and_then(|p| combat.forms.projectiles.get(&p));
+    let blast = shot.and_then(|p| p.explosion).and_then(|ex| sfx.forms.explosions.get(&ex));
+    let flash = shot.filter(|p| p.has("Muzzle Flash")).and_then(|p| p.muzzle_flash_model.as_deref());
+    let casing = weapon.and_then(|w| sfx.forms.weapons.get(&w)).and_then(|w| w.shell_casing_model.as_deref());
+    let own = [flash, shot.and_then(|p| p.model.as_deref()), casing, blast.and_then(|b| b.model.as_deref())];
+    own.into_iter().flatten().for_each(|m| queue_model(fx, pending, m));
     if let Some(set) = weapon.and_then(|w| sfx.forms.weapons.get(&w)).and_then(|w| w.impact_dataset) {
         queue_impact_set(sfx, fx, pending, set);
     }
-    if let Some(set) = projectile
-        .and_then(|p| combat.forms.projectiles.get(&p))
-        .and_then(|p| p.explosion)
-        .and_then(|ex| sfx.forms.explosions.get(&ex))
-        .and_then(|e| e.impact_dataset)
-    {
+    if let Some(set) = blast.and_then(|b| b.impact_dataset) {
         queue_impact_set(sfx, fx, pending, set);
     }
 }
@@ -530,9 +537,10 @@ fn queue_weapon_impacts(combat: &Combat, sfx: &Sfx, fx: &mut ShotFx, pending: &m
 /// whole of a 0.04 s flash. The same for each weapon drawn on another actor, once per
 /// weapon: its default ammo's (a creature's body weapon too, `body_weapons.rs`).
 /// Prepared on worker threads ([`load_ahead`]): a flash and a projectile took 2-8 ms of the
-/// frame the weapon was taken up in. Impact models for those weapons (and the player's
-/// hotkeys) are warmed in the background one at a time ([`warm_impacts`]), at low priority
-/// and spaced out so world streaming does not wait on a single file-loading thread.
+/// frame the weapon was taken up in. The casing, explosion and impact models of those weapons
+/// (and all the effect models of the player's hotkeys' weapons) are warmed in the background
+/// one at a time ([`warm_impacts`]), at low priority and spaced out so world streaming does
+/// not wait on a single file-loading thread.
 #[allow(clippy::too_many_arguments)]
 fn preload(
     combat: Res<Combat>,
@@ -567,7 +575,7 @@ fn preload(
         }
         if let Some(sfx) = sfx.as_deref() {
             if fx.actor_impact_weapons_loaded.insert(w) {
-                queue_weapon_impacts(&combat, sfx, fx, &mut impact_warm.pending, Some(w), proj);
+                queue_weapon_effects(&combat, sfx, fx, &mut impact_warm.pending, Some(w), proj);
             }
         }
     }
@@ -583,7 +591,7 @@ fn preload(
         if impact_warm.last_weapon != player_weapon || impact_warm.last_explosion_proj != now {
             impact_warm.last_weapon = player_weapon;
             impact_warm.last_explosion_proj = now;
-            queue_weapon_impacts(&combat, sfx, fx, &mut impact_warm.pending, player_weapon, now);
+            queue_weapon_effects(&combat, sfx, fx, &mut impact_warm.pending, player_weapon, now);
         }
         if let Some(hotkeys) = hotkeys.as_deref() {
             let slots = hotkeys.0.map(|s| s.map(|s| s.item));
@@ -592,7 +600,7 @@ fn preload(
                 for id in slots.into_iter().flatten() {
                     let w = FormId(id);
                     let proj = combat.forms.chain(w, None).and_then(|c| c.projectile);
-                    queue_weapon_impacts(&combat, sfx, fx, &mut impact_warm.pending, Some(w), proj);
+                    queue_weapon_effects(&combat, sfx, fx, &mut impact_warm.pending, Some(w), proj);
                 }
             }
         }
@@ -617,7 +625,7 @@ fn load_ahead(models: &mut ModelCtx, fx: &mut ShotFx, wanted: &mut Vec<(&'static
     });
 }
 
-/// Prepare queued impact models off the main thread, at most one in flight at a time, at
+/// Prepare queued effect models off the main thread, at most one in flight at a time, at
 /// [`IMPACT_PRIORITY`], only once the world streamer has settled, and spaced by
 /// [`IMPACT_IDLE_GAP`] / [`IMPACT_BUSY_GAP`]. A shot landing before its impact model is warm
 /// still prepares and spawns it immediately in [`impacts`].
@@ -631,7 +639,7 @@ fn warm_impacts(models: &mut ModelCtx, fx: &mut ShotFx, warm: &mut ImpactWarm, s
             return;
         }
         let done = warm.in_flight.take().expect("checked above");
-        load(models, fx, "impact", &done);
+        load(models, fx, "effect read ahead", &done);
         let gap = if models.cache.in_flight() > 0 { IMPACT_BUSY_GAP } else { IMPACT_IDLE_GAP };
         warm.next_at = now + gap;
         return;
@@ -646,7 +654,7 @@ fn warm_impacts(models: &mut ModelCtx, fx: &mut ShotFx, warm: &mut ImpactWarm, s
         }
         match models.model_view_ready_at(&path, false, &[], IMPACT_PRIORITY) {
             Some(_) => {
-                load(models, fx, "impact", &model);
+                load(models, fx, "effect read ahead", &model);
                 return;
             }
             None => {
