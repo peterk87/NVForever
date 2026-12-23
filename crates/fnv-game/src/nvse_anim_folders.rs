@@ -779,7 +779,8 @@ fn load(g: &Game) -> Vec<FolderEntry> {
     // and priority then hold [design].
     let named: HashSet<String> = known_folders.clone();
     let mut by_plugin = Vec::new();
-    for (folder, form) in form_folders(&crate::mod_files::entries_in(&root), &g.data.load_order, |plugin| {
+    let top = crate::mod_files::entries_in(&root);
+    for (folder, form) in form_folders(&top, &g.data.load_order, |plugin| {
         crate::mod_files::entries_in(&format!("{root}\\{plugin}"))
     }) {
         let key = norm_folder(&folder);
