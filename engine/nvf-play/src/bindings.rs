@@ -294,9 +294,11 @@ pub const GAME_CONTROLS: [(Control, &str, u32); 74] = [
     (Control::PlaceMarkerHere, "Place Marker Here", 0xFFFFFFFF),
     (Control::HideHud, "Hide HUD", 0xFFFFFFFF),
     (Control::SkipRadioSong, "Skip Radio Song", 0xFFFFFFFF),
-    // The controller's split holds ([`SPLITS`], [`PAD_ONLY`]): no key, never in [Controls].
+    // The controller's split holds ([`SPLITS`], [`PAD_ONLY`]): Orbit Camera and Activate
+    // Grab have no key (never in [Controls]); Weapon Wheel has C on keyboard/mouse and
+    // stays a split hold on controller.
     (Control::OrbitCamera, "Orbit Camera", 0xFFFFFFFF),
-    (Control::WeaponWheel, "Weapon Wheel", 0xFFFFFFFF),
+    (Control::WeaponWheel, "Weapon Wheel", 0x002EFFFF),
     (Control::ActivateGrab, "Activate Grab", 0xFFFFFFFF),
     (Control::Ping, "Ping", 0xFFFFFFFF),
     (Control::Emote, "Emote", 0xFFFFFFFF),
@@ -468,7 +470,7 @@ pub const SPLITS: [(Control, &str, Option<Control>); 5] = [
 
 /// The split controls with no key of their own: controller rows only, never written to
 /// `[Controls]` (the keyboard keeps the built-in holds).
-pub const PAD_ONLY: [Control; 3] = [Control::OrbitCamera, Control::WeaponWheel, Control::ActivateGrab];
+pub const PAD_ONLY: [Control; 2] = [Control::OrbitCamera, Control::ActivateGrab];
 
 /// The split controls, whose controller row stands beside its original control on the
 /// Controls tab (`controls:padbind:` in the layout table) rather than with the Tweaks
@@ -1265,9 +1267,10 @@ pub fn read_controls(text: &str, b: &mut Bindings, bad: &mut Vec<String>) -> (us
     // An INI from before the voice chat has no Push to Talk line, so the control keeps its
     // default key (B). If a control of that INI already holds the key, Push to Talk stays
     // unbound: the chat's microphone must never open on a key the player uses for
-    // something else (the lines above are applied without a swap). The co-op Chat (Y) is
-    // kept the same way, so its line never opens on a key the player gave to another control.
-    for control in [Control::VoicePushToTalk, Control::Chat] {
+    // something else (the lines above are applied without a swap). The co-op Chat (Y) and
+    // Weapon Wheel (C) are kept the same way, so an older INI never clashes with a key the
+    // player gave to another control.
+    for control in [Control::VoicePushToTalk, Control::Chat, Control::WeaponWheel] {
         if ini_get(text, SECTION, Bindings::name(control)).is_some() {
             continue;
         }
@@ -1686,8 +1689,9 @@ pub fn cancel_input_holds(world: &mut World) {
         // The grab key's key-up may never come either: what is held is let go (#6943).
         grab.let_go();
     }
-    if let Some(mut wheel) = world.get_resource_mut::<crate::weapon_wheel::WeaponWheel>() {
-        wheel.cancel_input_hold();
+    let saved_hotkeys = world.get_resource_mut::<crate::weapon_wheel::WeaponWheel>().and_then(|mut wheel| wheel.cancel_input_hold());
+    if let (Some(saved), Some(mut hotkeys)) = (saved_hotkeys, world.get_resource_mut::<crate::hotkeys::Hotkeys>()) {
+        hotkeys.0 = saved;
     }
     let mut pointers = world.query::<&mut crate::ui_pointer::PointerState>();
     for mut pointer in pointers.iter_mut(world) {
@@ -2972,11 +2976,12 @@ mod tests {
             assert!(x.key.is_some() || x.mouse.is_some(), "{c:?}");
         }
         let extra = GAME_CONTROLS.len() - MODE_CONTROLS - BOUND_EXTRA_CONTROLS;
-        // Push to Talk, the voice chat's, starts on B and the co-op Chat on Y (keys no other
+        // Weapon Wheel starts on C, Push to Talk on B, and co-op Chat on Y (keys no other
         // default binding uses).
-        for (c, _, _) in GAME_CONTROLS[TWEAK_CONTROLS..extra].iter().filter(|(c, _, _)| !matches!(c, Control::VoicePushToTalk | Control::Chat)) {
+        for (c, _, _) in GAME_CONTROLS[TWEAK_CONTROLS..extra].iter().filter(|(c, _, _)| !matches!(c, Control::WeaponWheel | Control::VoicePushToTalk | Control::Chat)) {
             assert_eq!(b.get(*c), Binding { key: None, mouse: None }, "{c:?}");
         }
+        assert_eq!(b.get(Control::WeaponWheel), Binding { key: Some(KeyCode::KeyC), mouse: None });
         assert_eq!(b.get(Control::VoicePushToTalk), Binding { key: Some(KeyCode::KeyB), mouse: None });
         assert_eq!(b.get(Control::Chat), Binding { key: Some(KeyCode::KeyY), mouse: None });
         assert_eq!(b.get(Control::Console), Binding { key: Some(KeyCode::Backquote), mouse: None });
@@ -3031,6 +3036,33 @@ mod tests {
         let mut back = Bindings::game_defaults();
         read_controls(&free, &mut back, &mut vec![]);
         assert_eq!(back.get(Control::Chat), y);
+    }
+
+    /// Weapon Wheel starts on C on keyboard/mouse; an older INI without a Weapon Wheel
+    /// line keeps C when free and leaves Weapon Wheel unbound when another control uses C.
+    #[test]
+    fn weapon_wheel_default_loads_from_old_ini_without_clashing() {
+        let c = Binding { key: Some(KeyCode::KeyC), mouse: None };
+        let mut taken = Bindings::game_defaults();
+        taken.set(Control::Jump, c);
+        let old: String = with_controls("", &taken).lines().filter(|l| !l.starts_with("Weapon Wheel=")).map(|l| format!("{l}\n")).collect();
+        let mut back = Bindings::game_defaults();
+        assert_eq!(back.get(Control::WeaponWheel), c);
+        read_controls(&old, &mut back, &mut vec![]);
+        assert_eq!(back.get(Control::Jump), c);
+        assert_eq!(back.get(Control::WeaponWheel), Binding { key: None, mouse: None });
+        let free: String = with_controls("", &Bindings::game_defaults()).lines().filter(|l| !l.starts_with("Weapon Wheel=")).map(|l| format!("{l}\n")).collect();
+        let mut back = Bindings::game_defaults();
+        read_controls(&free, &mut back, &mut vec![]);
+        assert_eq!(back.get(Control::WeaponWheel), c);
+        // Explicit binding round-trips in [Controls].
+        let mut custom = Bindings::game_defaults();
+        custom.rebind(Control::WeaponWheel, Input::Key(KeyCode::KeyK));
+        let text = with_controls("", &custom);
+        assert!(text.contains("Weapon Wheel=K"), "{text}");
+        let mut back = Bindings::game_defaults();
+        read_controls(&text, &mut back, &mut vec![]);
+        assert_eq!(back.get(Control::WeaponWheel), Binding { key: Some(KeyCode::KeyK), mouse: None });
     }
 
     /// Photo Mode's one binding, its opener (#3634, the maintainer's decision): no key and no
