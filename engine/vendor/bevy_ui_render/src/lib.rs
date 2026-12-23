@@ -30,6 +30,9 @@ use bevy_reflect::prelude::ReflectDefault;
 use bevy_reflect::Reflect;
 use bevy_render::camera::{extract_cameras, CameraMainPassTextureFormats};
 use bevy_render::sync_world::{MainEntityHashMap, MainEntityHashSet};
+mod nvf_text_halo;
+pub use nvf_text_halo::NvfTextHalo;
+
 use bevy_shader::load_shader_library;
 use bevy_ui::widget::{
     ImageNode, ImageNodeSize, InlineImage, NodeImageMode, Text, TextShadow, ViewportNode,
@@ -475,7 +478,7 @@ pub fn extract_uinode_changes(
                         Changed<Underline>,
                         Changed<Strikethrough>,
                     )>,
-                    Or<(Changed<StrikethroughColor>, Changed<UnderlineColor>)>,
+                    Or<(Changed<StrikethroughColor>, Changed<UnderlineColor>, Changed<NvfTextHalo>)>,
                 )>,
             ),
         >,
@@ -563,10 +566,12 @@ pub fn extract_uinode_changes(
         mut removed_strikethrough_color_query,
         mut removed_underline_color_query,
         mut removed_inline_image_query,
+        mut removed_nvf_halo_query,
     ): (
         Extract<RemovedComponents<StrikethroughColor>>,
         Extract<RemovedComponents<UnderlineColor>>,
         Extract<RemovedComponents<InlineImage>>,
+        Extract<RemovedComponents<NvfTextHalo>>,
     ),
     #[cfg(feature = "bevy_ui_debug")] mut removed_debug_options_query: Extract<
         RemovedComponents<UiDebugOptions>,
@@ -628,6 +633,7 @@ pub fn extract_uinode_changes(
             .chain(removed_strikethrough_color_query.read())
             .chain(removed_underline_color_query.read())
             .chain(removed_inline_image_query.read())
+            .chain(removed_nvf_halo_query.read())
         {
             process_changed_entity(
                 main_entity.into(),
@@ -1622,11 +1628,14 @@ pub fn extract_text_shadows(
             Option<&CalculatedClip>,
             &TextLayoutInfo,
             &TextShadow,
+            Option<(&NvfTextHalo, &bevy_ui::ComputedUiRenderTargetInfo)>,
             &ComputedTextBlock,
             Option<&EditableText>,
         )>,
     >,
     text_decoration_query: Extract<Query<(Has<Strikethrough>, Has<Underline>)>>,
+    ui_parents: Extract<bevy_ui::experimental::UiChildren>,
+    layout_configs: Extract<Query<&bevy_ui::LayoutConfig>>,
     camera_map: Extract<UiCameraMap>,
 ) {
     let extracted_uinodes = extracted_uinodes.into_inner();
@@ -1644,6 +1653,7 @@ pub fn extract_text_shadows(
         maybe_clip,
         text_layout_info,
         shadow,
+        nvf_halo,
         computed_block,
         editable_text,
     ) in extracted_uinodes
@@ -1667,6 +1677,30 @@ pub fn extract_text_shadows(
             );
 
         let clip = calculate_text_scroll_clip(editable_text, maybe_clip, uinode, global_transform);
+        let copies = nvf_halo.map(|(halo, target)| {
+            // Match ui_layout_system's inherited rounding, including turned
+            // menu pieces and nested unrounded canvases.
+            let mut current = Some(entity);
+            let mut rounded = true;
+            while let Some(node) = current {
+                if let Ok(layout) = layout_configs.get(node) {
+                    rounded = layout.use_rounding;
+                    break;
+                }
+                current = ui_parents.get_parent(node);
+            }
+            halo.copies(
+                rounded,
+                target.physical_size().y as f32,
+                uinode.size().y,
+                shadow.offset / uinode.inverse_scale_factor(),
+                shadow.color.alpha(),
+            )
+        });
+        if copies.is_some() {
+            glyphs.reserve(text_layout_info.glyphs.len() * 17);
+        }
+
 
         for (
             i,
@@ -1678,6 +1712,15 @@ pub fn extract_text_shadows(
             },
         ) in text_layout_info.glyphs.iter().enumerate()
         {
+            if let Some(copies) = copies.as_ref() {
+                for &(offset, color) in copies {
+                    glyphs.push(ExtractedGlyph {
+                        color,
+                        translation: *position + offset,
+                        rect: atlas_info.rect,
+                    });
+                }
+            }
             glyphs.push(ExtractedGlyph {
                 color: shadow.color.into(),
                 translation: *position,

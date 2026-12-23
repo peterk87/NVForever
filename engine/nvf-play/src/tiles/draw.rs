@@ -1377,6 +1377,77 @@ impl Target {
     }
 }
 
+// Spawn on the same table that camera propagation will need. Keep the
+// normal observers and propagation systems in charge of the actual values.
+// This is only for the menu roots and their newly created UI descendants.
+fn spawn_with_targets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_TILE_TARGETS").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn target_columns() -> impl Bundle {
+    use bevy::{app::Inherited, ui::{ComputedUiRenderTargetInfo, ComputedUiTargetCamera}};
+    (Inherited(ComputedUiTargetCamera::default()), Inherited(ComputedUiRenderTargetInfo::default()))
+}
+
+fn tile_child<'a>(parent: &'a mut ChildSpawnerCommands, bundle: impl Bundle) -> bevy::ecs::system::EntityCommands<'a> {
+    if spawn_with_targets() {
+        parent.spawn((bundle, target_columns()))
+    } else {
+        parent.spawn(bundle)
+    }
+}
+
+#[cfg(test)]
+mod tile_target_tests {
+    use super::*;
+    use bevy::{app::HierarchyPropagatePlugin, camera::{ComputedCameraValues, RenderTargetInfo},
+        ui::{ComputedUiTargetCamera as TargetCam, ComputedUiRenderTargetInfo as Info, UiScale, update::propagate_ui_target_cameras}};
+
+    #[test]
+    fn tile_nodes_get_the_right_camera_on_spawn_replacement_and_resize() {
+        let mut app = App::new();
+        app.init_resource::<UiScale>()
+            .add_plugins(HierarchyPropagatePlugin::<TargetCam>::new(PostUpdate))
+            .add_plugins(HierarchyPropagatePlugin::<Info>::new(PostUpdate))
+            .add_systems(Update, propagate_ui_target_cameras);
+        let camera = |width| Camera {
+            computed: ComputedCameraValues {
+                target_info: Some(RenderTargetInfo { physical_size: UVec2::new(width, 960), scale_factor: 1.5 }),
+                ..default()
+            },
+            ..default()
+        };
+        let a = app.world_mut().spawn((Camera2d, camera(1200))).id();
+        let b = app.world_mut().spawn((Camera2d, camera(1600))).id();
+        let target = Target { camera: Some(a), ..Target::window(1.0, 0) };
+        let root = spawn_root(&mut app.world_mut().commands(), &target);
+        let mut nodes = vec![root];
+        app.world_mut().commands().entity(root).with_children(|parent| {
+            let mut slot = tile_child(parent, Node::default());
+            nodes.push(slot.id());
+            slot.with_children(|q| {
+                let mut wrapped = tile_child(q, (Node::default(), Pickable::IGNORE));
+                nodes.push(wrapped.id());
+                wrapped.with_children(|p| nodes.push(p.spawn(Node::default()).id()));
+            });
+        });
+        for (i, (id, width)) in [(a, 1200), (b, 1600), (b, 1700), (b, 1700)].into_iter().enumerate() {
+            if i == 1 { app.world_mut().entity_mut(root).insert(UiTargetCamera(b)); }
+            if i == 2 { app.world_mut().entity_mut(b).insert(camera(1700)); }
+            if i == 3 {
+                app.world_mut().commands().entity(nodes[1]).with_children(|q| nodes.push(tile_child(q, Node::default()).id()));
+            }
+            app.update();
+            for &e in &nodes {
+                assert_eq!(app.world().get::<TargetCam>(e).unwrap().get(), Some(id));
+                assert_eq!(app.world().get::<Info>(e).unwrap().physical_size(), UVec2::new(width, 960));
+            }
+        }
+    }
+}
+
+
 /// The root node of a menu's pieces on `target`.
 fn spawn_root(commands: &mut Commands, target: &Target) -> Entity {
     let node = match target.canvas {
@@ -1384,7 +1455,8 @@ fn spawn_root(commands: &mut Commands, target: &Target) -> Entity {
         None => Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() },
     };
     let node = target.frame.map_or(node.clone(), |anchor| interface::framed_root(node, anchor));
-    let mut root = commands.spawn((TileRoot, node, GlobalZIndex(target.z), Pickable::IGNORE));
+    let bundle = (TileRoot, node, GlobalZIndex(target.z), Pickable::IGNORE);
+    let mut root = if spawn_with_targets() { commands.spawn((bundle, target_columns())) } else { commands.spawn(bundle) };
     if let Some(camera) = target.camera {
         root.insert(UiTargetCamera(camera));
     }
@@ -1681,7 +1753,7 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
     };
     let node = at(f(r.left - dx), f(r.top - dy), f(w), f(h));
     match &piece.look {
-        Look::Box => Some(p.spawn((node, BackgroundColor(colour), Ink::Fill, Pickable::IGNORE)).id()),
+        Look::Box => Some(tile_child(p, (node, BackgroundColor(colour), Ink::Fill, Pickable::IGNORE)).id()),
         Look::Picture { fit, .. } => {
             let (image, rect, size) = picture?;
             // A co-op player's head on the maps: its face stretched over the marker's box,
@@ -1692,18 +1764,17 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
             let picture = |image_mode| ImageNode { color: colour, rect, image_mode, ..ImageNode::new(image.clone()) };
             if head {
                 // Over the whole box: the template's crop offset and zoom are the marker icons'.
-                return Some(p.spawn((node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id());
+                return Some(tile_child(p, (node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id());
             }
             let mut cut = node.clone();
             cut.overflow = Overflow::clip();
             Some(match placed(*fit, rect.is_some(), (f64::from(size.x), f64::from(size.y))) {
-                Placed::Fill => p.spawn((node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id(),
+                Placed::Fill => tile_child(p, (node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id(),
                 Placed::Repeat { width, .. } => match baked {
                     // One image of the repeats, stretched [design: `crate::repeat`].
-                    Some((strip, w, h)) => p
-                        .spawn((cut, Pickable::IGNORE))
+                    Some((strip, w, h)) => tile_child(p, (cut, Pickable::IGNORE))
                         .with_children(|c| {
-                            c.spawn((at(0.0, 0.0, w, h), ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(strip) }, Ink::Drawn, Pickable::IGNORE));
+                            tile_child(c, (at(0.0, 0.0, w, h), ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(strip) }, Ink::Drawn, Pickable::IGNORE));
                         })
                         .id(),
                     // Without the picture's texels or for a box too large to bake: Bevy's
@@ -1712,32 +1783,31 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
                     None => {
                         let per_texel = if size.x > 0.0 { f(width) / size.x } else { 1.0 };
                         let mode = NodeImageMode::Tiled { tile_x: true, tile_y: true, stretch_value: ctx.scale * per_texel };
-                        p.spawn((node, picture(mode), Ink::Drawn, Pickable::IGNORE)).id()
+                        tile_child(p, (node, picture(mode), Ink::Drawn, Pickable::IGNORE)).id()
                     }
                 },
                 Placed::At { width, height } => {
                     let (cx, cy) = piece_crop(piece);
-                    p.spawn((cut, Pickable::IGNORE))
+                    tile_child(p, (cut, Pickable::IGNORE))
                         .with_children(|c| {
-                            c.spawn((at(f(-cx), f(-cy), f(width), f(height)), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
+                            tile_child(c, (at(f(-cx), f(-cy), f(width), f(height)), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
                         })
                         .id()
                 }
                 // One image of the window's strip, its right end faded as the original's
                 // (`crate::compass_strip`, T12e); without the strip's texels the doubled
                 // strip moved by the heading, unfaded.
-                Placed::Strip => p
-                    .spawn((cut, Pickable::IGNORE))
+                Placed::Strip => tile_child(p, (cut, Pickable::IGNORE))
                     .with_children(|c| match strip {
                         Some(window) => {
                             let size = window.size();
                             let image = ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(window.image()) };
-                            c.spawn((TileStrip(StripNode::Baked(window)), at(0.0, 0.0, size.x, size.y), image, Ink::Drawn, Pickable::IGNORE));
+                            tile_child(c, (TileStrip(StripNode::Baked(window)), at(0.0, 0.0, size.x, size.y), image, Ink::Drawn, Pickable::IGNORE));
                         }
                         None => {
-                            c.spawn((TileStrip(StripNode::Moving), at(strip_left(ctx.heading), 0.0, 2.0 * STRIP.x, STRIP.y), Pickable::IGNORE)).with_children(|s| {
+                            tile_child(c, (TileStrip(StripNode::Moving), at(strip_left(ctx.heading), 0.0, 2.0 * STRIP.x, STRIP.y), Pickable::IGNORE)).with_children(|s| {
                                 for i in 0..2 {
-                                    s.spawn((at(i as f32 * STRIP.x, 0.0, STRIP.x, STRIP.y), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
+                                    tile_child(s, (at(i as f32 * STRIP.x, 0.0, STRIP.x, STRIP.y), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
                                 }
                             });
                         }
@@ -1752,8 +1822,7 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
                 return None;
             }
             let face = ctx.fonts.text_face(*font, ctx.sharp)?;
-            let id = p
-                .spawn((node, Pickable::IGNORE))
+            let id = tile_child(p, (node, Pickable::IGNORE))
                 .with_children(|t| {
                     let _units = interface::units_at(interface::unit_scale() * factor);
                     let wrap=wrap.map(|w|w/f64::from(factor));
@@ -2158,7 +2227,7 @@ fn fill_vector(s: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, images
             let mut wrapper = at(f(c.left), f(c.top), f(c.width), f(c.height));
             wrapper.overflow = Overflow::clip();
             let mut outer = None;
-            let id = s.spawn((wrapper, Pickable::IGNORE)).with_children(|w| outer = Some(spawn_vector(w, piece, v, images))).id();
+            let id = tile_child(s, (wrapper, Pickable::IGNORE)).with_children(|w| outer = Some(spawn_vector(w, piece, v, images))).id();
             (Some(id), outer)
         }
         None => (None, Some(spawn_vector(s, piece, v, images))),
@@ -2184,8 +2253,7 @@ fn spawn_vector(p: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, image
         }
         Vectored::Drawing(d, offset, least) => {
             let shade = crate::vector_menu::shade_at_least(least.unwrap_or(0.0));
-            return p
-                .spawn((outer, Pickable::IGNORE))
+            return tile_child(p, (outer, Pickable::IGNORE))
                 .with_children(|c| {
                     let lines = crate::vector_menu::spawn_shaded(c, d, offset.x, offset.y, colour, shade, images);
                     c.commands().entity(lines).insert(Ink::Drawn);
@@ -2200,9 +2268,9 @@ fn spawn_vector(p: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, image
         picture.width = Val::Px(v.px.x as f32 / v.pixel_ratio);
         picture.height = Val::Px(v.px.y as f32 / v.pixel_ratio);
     }
-    p.spawn((outer, Pickable::IGNORE))
+    tile_child(p, (outer, Pickable::IGNORE))
         .with_children(|c| {
-            c.spawn((picture, ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(v.image.clone()) }, Ink::Drawn, Pickable::IGNORE));
+            tile_child(c, (picture, ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(v.image.clone()) }, Ink::Drawn, Pickable::IGNORE));
         })
         .id()
 }
@@ -3014,7 +3082,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                         let mut slot = None;
                         commands.entity(root).with_children(|r| {
                             let mut nodes = (None, None);
-                            let node = r.spawn((full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill_vector(s, piece, &v, &mut kit.images)).id();
+                            let node = tile_child(r, (full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill_vector(s, piece, &v, &mut kit.images)).id();
                             slot = Some(Slot { node, order: i, wrapper: nodes.0, outer: nodes.1, hud_size: None, hud_size_shape: (0, 0) });
                         });
                         drawn.slots.extend(slot.map(|s| (key, s)));
@@ -3033,7 +3101,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                     let mut slot = None;
                     commands.entity(root).with_children(|r| {
                         let mut nodes = (None, None);
-                        let node = r.spawn((full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill(s, piece, &ctx, picture, baked, strip, model)).id();
+                        let node = tile_child(r, (full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill(s, piece, &ctx, picture, baked, strip, model)).id();
                         slot = Some(Slot { node, order: i, wrapper: nodes.0, outer: nodes.1, hud_size: None, hud_size_shape: (0, 0) });
                     });
                     drawn.slots.extend(slot.map(|s| (key, s)));
@@ -3072,7 +3140,7 @@ fn fill(s: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, picture: Opt
             let mut wrapper = at(f(c.left), f(c.top), f(c.width), f(c.height));
             wrapper.overflow = Overflow::clip();
             let mut outer = None;
-            let id = s.spawn((wrapper, Pickable::IGNORE)).with_children(|w| outer = spawn_piece(w, piece, ctx, picture, baked, strip, model)).id();
+            let id = tile_child(s, (wrapper, Pickable::IGNORE)).with_children(|w| outer = spawn_piece(w, piece, ctx, picture, baked, strip, model)).id();
             // A turned piece's wrapper unrounded with it ([`UNROUNDED`]); others as before.
             if piece.turn.is_some() {
                 s.commands().entity(id).insert(UNROUNDED);

@@ -1635,6 +1635,12 @@ fn draw_marked(
     flush(p, &mut run, start);
 }
 
+// Keep the original path as the comparison until the desktop image checks pass.
+fn shared_halo_glyphs() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_SHARED_HALO").is_ok_and(|s| s.trim() == "1"))
+}
+
 fn set_bevy_line(
     p: &mut ChildSpawnerCommands,
     face: &Face,
@@ -1657,6 +1663,16 @@ fn set_bevy_line(
             // Dark words (black on a lit bar) have no dark glow round them.
             if dark_ink(color) {
                 n.spawn((Text::new(text), font, layout, TextColor(color), mark));
+                return;
+            }
+            // Each line has the same glyphs, font and wrapping as all eight
+            // dark layers. Derive those layers from the one final layout.
+            if shared_halo_glyphs() {
+                let halo = bevy::ui_render::NvfTextHalo {
+                    rings: GLOW_RINGS.map(|(radius, opacity)| (radius, opacity / DROP_ALPHA)),
+                    em_vh: v.em * unit_scale() / 9.6,
+                };
+                n.spawn((Text::new(text), font, layout, TextColor(color), shadow(DROP, DROP_ALPHA * ink), halo, mark));
                 return;
             }
             // The glow (module notes of `GLOW_RINGS`): each copy off one way, its shadow the
@@ -2583,3 +2599,57 @@ pub(crate) mod tests {
 #[cfg(test)]
 #[path = "interface/hud_scale_extended_tests.rs"]
 mod hud_scale_extended_tests;
+
+#[cfg(test)]
+mod shared_halo_tests {
+    use super::*;
+    use bevy::ui::widget::TextShadow;
+    use bevy::ui_render::NvfTextHalo;
+
+    #[derive(Component, Clone)]
+    struct Foreground;
+
+    #[test]
+    fn a_sharp_lines_mark_ink_and_drop_survive_both_halo_paths() {
+        let face = Face {
+            font: plain_font(24.0, 12.0),
+            image: None,
+            vector: Some(VectorFace { font: Handle::default(), em: 24.0, weight: 500, base: 18.0, caps: true, shift: 0.0 }),
+        };
+        let mut app = App::new();
+        app.add_systems(Update, glow_follows_ink);
+        let root = app.world_mut().spawn_empty().id();
+        {
+            let _units = units_at(1.25);
+            app.world_mut().commands().entity(root).with_children(|p| {
+                set_bevy_line(p, &face, "Item".to_owned(), 2.0, 7.0, Color::WHITE, Foreground);
+                set_bevy_line(p, &face, "Dark".to_owned(), 2.0, 7.0, Color::BLACK, Foreground);
+            });
+        }
+        app.update();
+        let mut labels = app.world_mut().query_filtered::<(Entity, &Text), With<Foreground>>();
+        let bright = labels.iter(app.world()).find(|(_, t)| t.0 == "ITEM").unwrap().0;
+        let dark = labels.iter(app.world()).find(|(_, t)| t.0 == "DARK").unwrap().0;
+        assert_eq!(labels.iter(app.world()).count(), 2);
+        assert!(app.world().get::<TextShadow>(dark).is_none());
+        assert!(app.world().get::<NvfTextHalo>(dark).is_none());
+        let parent = app.world().get::<ChildOf>(bright).unwrap().parent();
+        let children = app.world().get::<Children>(parent).unwrap();
+        let copies = children.iter().filter(|e| app.world().get::<Halo>(*e).is_some()).count();
+        if shared_halo_glyphs() {
+            assert_eq!((children.len(), copies), (1, 0));
+            let halo = app.world().get::<NvfTextHalo>(bright).unwrap();
+            assert_eq!(halo.em_vh, 24.0 * 1.25 / 9.6);
+            assert_eq!(halo.rings, GLOW_RINGS.map(|(r, a)| (r, a / DROP_ALPHA)));
+        } else {
+            assert_eq!((children.len(), copies), (9, 8));
+            assert!(app.world().get::<NvfTextHalo>(bright).is_none());
+        }
+        for ink in [0.37, 0.0, 0.8, 1.0] {
+            app.world_mut().get_mut::<TextColor>(bright).unwrap().0.set_alpha(ink);
+            app.update();
+            assert_eq!(app.world().get::<GlowInk>(parent).unwrap().0, ink);
+            assert_eq!(app.world().get::<TextShadow>(bright).unwrap().color.alpha(), DROP_ALPHA * ink);
+        }
+    }
+}
