@@ -86,6 +86,8 @@ opt-level = 3
 
 # Patched dependencies (engine/vendor/README.md says what was changed and why).
 [patch.crates-io]
+bevy_ecs = { path = "vendor/bevy_ecs" }
+bevy_ui = { path = "vendor/bevy_ui" }
 bevy_asset = { path = "vendor/bevy_asset" }
 parry3d = { path = "../vendor/parry3d" }
 bevy_camera = { path = "vendor/bevy_camera" }

@@ -2609,3 +2609,26 @@ geometry or replaces the CPU expansion path.
 Source archive SHA-256 for crates.io `bevy_ui_render` 0.20.1
 `f32b47795aa1e5c465246cbf43e010cd75127eeb5ec0c0d0faaf23e98879e1ef`.
 The manifest uses `readme = false` because the upstream readme is omitted.
+
+## bevy_ecs 0.20.1 (MIT OR Apache-2.0, Bevy)
+
+The crate is from Cargo.lock (SHA-256 9c546460b4e5dbe72a5e8fce733e9306f747d9a74fd0cd67842ee10831d09aa3).
+Both licenses are included. In a std build without hotpatching, set
+`NVF_ECS_PLAN=1` to precompute first visits to run conditions and avoid dynamic
+barrier checks for plain functions. Level `2` also skips final apply calls
+known to be empty for built-in parameters. Unset or `0` uses the original
+schedule traversal. All other system types retain the dynamic fallback.
+Use known resource storage types in system parameters. Recheck the live
+entity, generation, sparse row and ticks on every access.
+
+With stress sampling on, `NVF_RESOURCE_CENSUS=1` logs active resources and the
+span of single-entry indices in each world. These are index bytes, excluding
+spare capacity and allocator overhead. This diagnostic is off by default.
+
+## bevy_ui 0.20.1 (MIT OR Apache-2.0, Bevy)
+
+The crate is from Cargo.lock (SHA-256 64c375f27a61de095e49bd0426a5249b91bf72e2ab749680097f4419d5a7f255).
+Both licenses are included. With NVF_UI_PASSES set to 1, skip focus scans
+when no legacy Interaction or visible relative cursor can receive a write.
+Use 2 for single-pointer early exit below a blocking UI hit, 3 for both.
+With no setting the original focus and picking rules apply.
