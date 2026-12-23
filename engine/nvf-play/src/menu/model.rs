@@ -836,7 +836,8 @@ pub struct Quantity {
     /// The row it is for.
     pub side: Side,
     pub row: usize,
-    /// Stable item identity when the list can reorder while the prompt is open (co-op barter).
+    /// Stable item identity: the list can be listed anew while the prompt is open (a co-op
+    /// barter, a script's RefreshItemsList, #9597).
     pub item: Option<FormId>,
     /// Stable row-units identity when multiple rows share `item` (condition/mods in co-op barter).
     pub units: Option<Units>,
@@ -2589,8 +2590,8 @@ impl MenuModel {
             cmd,
             side: self.focus,
             row: self.selected[self.focus as usize],
-            item: None,
-            units: None,
+            item: Some(r.item),
+            units: Some(r.units()),
             max,
             amount: max,
             label: None,
@@ -2599,12 +2600,23 @@ impl MenuModel {
 
     /// The live row a quantity prompt targets, preferring its stable unit/item identity when set.
     pub fn quantity_row(&self, q: &Quantity) -> Option<&Row> {
+        self.list(q.side).rows.get(self.quantity_index(q)?)
+    }
+
+    /// Where [`MenuModel::quantity_row`] stands in its list: its own place while the row there
+    /// is still the one asked for (a barter can list the same units twice, as stock and as
+    /// put up), else the first row that is.
+    fn quantity_index(&self, q: &Quantity) -> Option<usize> {
         let rows = &self.list(q.side).rows;
-        match (q.units, q.item) {
-            (Some(units), _) => rows.iter().find(|r| r.units() == units),
-            (None, Some(item)) => rows.iter().find(|r| r.item == item),
-            (None, None) => rows.get(q.row),
+        let is = |r: &Row| match (q.units, q.item) {
+            (Some(units), _) => r.units() == units,
+            (None, Some(item)) => r.item == item,
+            (None, None) => true,
+        };
+        if rows.get(q.row).is_some_and(is) {
+            return Some(q.row);
         }
+        rows.iter().position(is).filter(|_| q.units.is_some() || q.item.is_some())
     }
 
     /// The weapon units an inventory drop is about to commit, if any.
@@ -2616,7 +2628,7 @@ impl MenuModel {
             if cmd != Command::AmountOk || q.cmd != Command::Drop {
                 return None;
             }
-            (self.lists[q.side as usize].rows.get(q.row)?, q.amount)
+            (self.quantity_row(&q)?, q.amount)
         } else {
             if !matches!(cmd, Command::Drop | Command::DropSingle | Command::DropStack)
                 || self.asks_quantity(world, cmd).is_some()
@@ -2640,10 +2652,15 @@ impl MenuModel {
             Command::AmountOk => {
                 let q = *q;
                 self.quantity = None;
-                // The rows stand still while the prompt is open.
+                // The rows can have been listed anew under the prompt: the item it was opened
+                // for is what moves, as many as are left, or nothing (#9597).
+                let Some((row, left)) = self.quantity_index(&q).map(|i| (i, self.list(q.side).rows[i].count)) else {
+                    self.status = Some("Nothing selected".into());
+                    return Applied::default();
+                };
                 self.focus = q.side;
-                self.selected[q.side as usize] = q.row;
-                self.amount = Some(q.amount);
+                self.selected[q.side as usize] = row;
+                self.amount = Some(q.amount.min(left));
                 return self.apply(world, q.cmd);
             }
             _ => {}

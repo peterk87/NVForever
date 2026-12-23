@@ -1284,7 +1284,12 @@ packages, packages in no list, placed actors whose base lists packages).
   `Game::let_go_talked_package` [hypothesis, from the data: Camp McCarran's
   V22AngelaWilliamsTalkTrigger, SCPT 0x0017B776, takes the controls every frame
   Angela's Dialogue package is current and only her greeting gives them back; REPCONN's
-  HarlandResetTrigger uses ResetAI to have Harland greet again; #6807]), and whether "radius 0" tests the reference's box (the
+  HarlandResetTrigger uses ResetAI to have Harland greet again; #6807]), whether an actor
+  running any other package chooses again as the conversation ends (NVForever: yes, by the
+  periodic choice's rules, so a Must Complete package still holds it, and only when some
+  package is valid [hypothesis, from the
+  data: Doctor Lesko's injection in Fallout 3's MS04 has no EvaluatePackage and a timer that
+  leaves room for it only if he starts at once; #9605]), and whether "radius 0" tests the reference's box (the
   data says so, §2; the documentation does not).
 - The sandbox and ambush settings' values in the game (capture with `GetGameSetting`).
 - Low-level processing: whether and how unloaded actors advance their packages (the
@@ -1473,7 +1478,10 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   is a resident in Combat, or the player while someone in Combat (not Alert or Lost: a
   search is no fight) fights it within 1,500 units of it. The player's teammates, those
   following someone (Follow, Accompany) and allies or friends of the fighter by faction
-  take a side and do not run. It runs from the middle of the fighters within 1,500
+  take a side and do not run. Nor does an actor made a helper in that fight (an assist
+  grudge or an ally's call, `social::helps_in`), from that moment, before its own combat
+  state starts; one made a helper while it runs stops running [design, #9221: a super
+  mutant ran from a protectron in the frame it took up the fight against it]. It runs from the middle of the fighters within 1,500
   units, not only the nearest, so as not to run into the fight's far side [design for
   each: review of #1216; tests `spectators_run_only_from_a_real_fight_and_not_the_players_side`].
   While it runs from the fight or watches it from its spot, GetCurrentAIProcedure reads 9

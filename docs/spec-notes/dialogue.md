@@ -310,6 +310,11 @@ GameSettings; observed: `iSpeechChallengeDifficultyVeryEasy` 10, `Easy` 40, `Ave
 
 - `Pass Chance = Disposition Value × Speech Value × Difficulty Value`, clamped to `0.0..=1.0`,
   with each factor floored at `0.0` before multiplication [design: avoids negative × negative].
+- The formula's karma is the player's, which stops at −1000 and 1000 (#9148,
+  [crime-karma](crime-karma.md) §4). At 1000 an actor of Responsibility 0 has a Karma Value
+  of −100: with Charisma 5 and the default settings, one of Disposition Base 30 or less has
+  no chance at all, whatever the Speech [computed from the formula]. Whether the original
+  shows 0% there is not known (observer check 9148-karma-limits).
 - When `SetDisposition`/`ModDisposition` overrode the actor's disposition toward the
   player, that value replaces `Actor Disposition + Charisma Value` so Charisma is not
   counted twice [design, matching `functions::actor::get_disposition`].

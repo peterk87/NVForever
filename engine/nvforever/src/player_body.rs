@@ -1107,6 +1107,8 @@ type Overrides = Arc<HashMap<String, Vec<String>>>;
 #[cfg(test)]
 mod override_prefetch_tests;
 
+mod weapon_clips_ahead;
+
 #[derive(Default)]
 struct PlayerOverrides {
     paths: Vec<String>,
@@ -2717,6 +2719,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
             .add_systems(Update, keep_hotkey_weapons.run_if(bevy::time::common_conditions::on_real_timer(std::time::Duration::from_secs(1))))
+            .add_systems(Update, weapon_clips_ahead::read_ahead.run_if(bevy::time::common_conditions::on_real_timer(weapon_clips_ahead::GAP)))
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
             .add_systems(
@@ -3052,7 +3055,7 @@ fn ensure_body(
     (parents, children): (Query<&ChildOf>, Query<&Children>),
     layered: Query<(), crate::place_layers::Layered>,
     (death, knock): (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
-    (mut script, real, mut last_look, mut kept, mut weapon_since): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<f32>, Local<Vec<Arc<nvf_assets::model::PreparedModel>>>, Local<Option<f32>>),
+    (mut script, real, mut last_look, mut kept, mut weapon_since): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<f32>, Local<Vec<Arc<nvf_assets::model::PreparedModel>>>, Local<Option<(Option<FormId>, u8, f32)>>),
 ) {
     let (Some(world), Ok(world_root)) = (world, root.single()) else { return };
     // [design, #5771] A seamless door's crossing makes the other world root the current one
@@ -3070,6 +3073,7 @@ fn ensure_body(
     // The dead or knocked-down player's body lies as its ragdoll left it: it is not
     // rebuilt.
     if state.failed.is_some() || death.down() || knock.ragdolled() {
+        *weapon_since = None;
         return;
     }
     let (worn, weapon, weapon_mods) = equipped(&sim, &world);
@@ -3089,7 +3093,10 @@ fn ensure_body(
         let missing = weapon.into_iter().flat_map(|id| weapon_models(&world.actors, id, weapon_mods)).filter(|(path, first, swaps)| models.model_view_ready_at(path, *first, swaps, ReadPriority::NOW).is_none()).count();
         if missing > 0 {
             let now = real.elapsed_secs();
-            if now - *weapon_since.get_or_insert(now) < WEAPON_WAIT {
+            // Each weapon has its own wait: another picked meanwhile starts anew.
+            let since = weapon_since.filter(|&(w, m, _)| w == weapon && m == weapon_mods).map_or(now, |(.., t)| t);
+            *weapon_since = Some((weapon, weapon_mods, since));
+            if now - since < WEAPON_WAIT {
                 return;
             }
             warn!("player weapon: its models were not in after {WEAPON_WAIT} s: read on this thread");

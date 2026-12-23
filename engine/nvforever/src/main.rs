@@ -3070,11 +3070,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes.run_if(world::legacy_late_mesh_respecialize)).chain())
     .add_systems(Last, world::report.in_set(nvf_assets::ExitReportSet))
     .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
-    // Clips that drive actors' part materials (the Securitron screens), once posed.
-    .add_systems(Update, actor_materials::pose.after(locomotion::drive).run_if(nvf_play::photo_mode::view_live))
-    .add_systems(Update, actor_materials::pose_own.run_if(nvf_play::photo_mode::view_live))
-    .init_resource::<actor_materials::PlayerRigMaterials>()
-    .add_systems(Update, actor_materials::pose_player.after(nvf_play::player::BodySet))
+    .add_plugins(actor_materials::plugin)
     .add_systems(Update, timelapse.after(sky::update_sky).in_set(TimelapseSet))
     // Only the sun's casters that can shade the view's slice of each cascade (#1378).
     // Placed models' and effect models' billboard nodes face the camera (#2549).

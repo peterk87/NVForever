@@ -298,6 +298,15 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   0x0010618E activated at 14 s and ProspectorSaloonDoor at 24 s; `--cell Goodsprings
   --play --hour 11.9` with Pete on 0010634A, the saloon entered, two hours waited inside
   and the saloon left].
+  A script's MoveTo ends the seat: the actor is off its furniture at once wherever its
+  package has it, also when the move comes while a loading screen, a menu or a
+  conversation holds the game and nobody has thought since. If the package still gives it
+  that furniture it goes there as anyone does, from where the script put it, and is not
+  put on at once [design, #9249]. Before, the furniture noted at the last update before
+  the hold still counted as wanted, so the move left the seat and the redrawn actor was
+  put `back on` it: Joshua Graham, moved beside the player for Crush the White Legs, sat
+  again at The Narrows 14,373 units away [observed: player report R-6DT2NKAC's log].
+  What the original does with an actor moved right beside its own seat is not observed.
   Put back on at once, the loop does not start at its beginning but at the actor's own
   place in it, from its reference (`fnv_actor::furniture::stay_offset`; log: `starts its
   … loop N% in (on at once)`), so two actors drawn on like furniture in one frame do not

@@ -141,6 +141,18 @@ pub struct ItemOverride {
     pub health: Option<i32>,
 }
 
+impl ItemOverride {
+    /// What of it a hit on worn armour reads: slots, DT, DR and full health.
+    fn armor_figures(&self) -> (Option<u32>, Option<f32>, Option<f32>, Option<i32>) {
+        (self.slots, self.armor_dt, self.armor_dr, self.health)
+    }
+}
+
+fn next_armor_override_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The offset across the ground, from the player's position, of place `slot` around a
 /// player facing `heading` (z rotation): ring `slot / PLAYER_DROP_RING`, in it straight
 /// ahead first, then alternately right and left of it a step further round, the last one
@@ -783,6 +795,8 @@ pub struct World<'a> {
     /// `SetArmorClass`, `SetIsPowerArmor`, `SetIsPlayable`, `SetArmorDT`,
     /// `SetArmorArmorRating`, `SetWeight`, `SetObjectHealth`). Not saved.
     item_overrides: BTreeMap<FormId, ItemOverride>,
+    /// [`World::armor_override_revision`].
+    armor_override_rev: u64,
     /// Game settings changed at run time (the console's `SetGameSetting`), by lower-case
     /// Editor ID; they replace the record's value for [`World::setting_value`] readers.
     /// Kept for the session, not saved ([`WorldSession`]).
@@ -927,6 +941,7 @@ impl<'a> World<'a> {
             created_inventory_sources: BTreeMap::new(),
             clone_items: BTreeMap::new(),
             item_overrides: BTreeMap::new(),
+            armor_override_rev: 0,
             setting_changes: BTreeMap::new(),
             settings_generation: 0,
             power_armor_training: false,
@@ -1759,12 +1774,29 @@ impl<'a> World<'a> {
 
     /// Replace `item`'s session-only [`ItemOverride`].
     pub fn set_item_override(&mut self, item: FormId, ov: ItemOverride) {
-        self.item_overrides.insert(item, ov);
+        self.mutate_item_override(item, |o| *o = ov);
     }
 
     /// Mutate `item`'s session-only [`ItemOverride`], creating a default entry if needed.
     pub fn mutate_item_override(&mut self, item: FormId, f: impl FnOnce(&mut ItemOverride)) {
-        f(self.item_overrides.entry(item).or_default());
+        let o = self.item_overrides.entry(item).or_default();
+        let before = o.armor_figures();
+        f(o);
+        if o.armor_figures() != before {
+            self.armor_override_rev = next_armor_override_revision();
+        }
+    }
+
+    /// Changes whenever an item override gives armour another slot mask, DT, DR or full
+    /// health (never the same in two worlds; 0 while none did), so a reader can poll it
+    /// every frame.
+    pub fn armor_override_revision(&self) -> u64 {
+        self.armor_override_rev
+    }
+
+    /// Every session-only [`ItemOverride`], by item (`TempCloneForm` copies by their own ID).
+    pub fn item_overrides(&self) -> impl Iterator<Item = (FormId, &ItemOverride)> {
+        self.item_overrides.iter().map(|(id, o)| (*id, o))
     }
 
     /// Effective biped slot mask (`BMDT/biped_flags`) for `item`, honoring session overrides.

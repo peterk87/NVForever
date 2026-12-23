@@ -68,6 +68,66 @@ impl Compiled {
         calls.contains_key(&IS_ANIM_PLAYING)
     }
 
+    /// Whether every OnActivate block of the script passes the activation on: whatever
+    /// its conditions come to, the block reaches a bare `Activate` (no reference before
+    /// it, no arguments: the default action for whoever activated it [documented: GECK
+    /// wiki Activate]), so the block adds to the default action and never replaces or
+    /// blocks it (`PrimmResidentScript`, FalloutNV.esm SCPT 0x000E4490: notes the
+    /// citizen, then `Activate` [observed: `fnvtool script decompile`], #9700). `false`
+    /// without an OnActivate block.
+    ///
+    /// Read from the program, top to bottom [design, #9700: the narrow rule]: a bare
+    /// `Activate` in the block's own list of statements is reached unless something
+    /// before it may end the block; an `If` reaches it when it has an `Else` and every
+    /// arm does; a loop's body may never run, so it does not count. A `Return` that can
+    /// run first, a `GoTo`, a stray branch marker or a statement the decoder could not
+    /// explain make the answer no: where the block goes is not known.
+    pub fn on_activate_passes_on(&self) -> bool {
+        use fnv_script::ir::Stmt;
+        const ACTIVATE: u16 = 0x100D;
+        #[derive(PartialEq)]
+        enum Reach {
+            /// A bare `Activate` ran on every path.
+            Always,
+            /// The list ended without one; what follows it decides.
+            Falls,
+            /// The block may end, or go somewhere unknown, without one.
+            Never,
+        }
+        fn reach(body: &[Stmt]) -> Reach {
+            for st in body {
+                match st {
+                    Stmt::Call { call } if call.opcode == ACTIVATE && call.on.is_none() && call.args.is_empty() => return Reach::Always,
+                    Stmt::Return | Stmt::GoTo { .. } | Stmt::GoToExpr { .. } | Stmt::Unmatched { .. } | Stmt::Raw { .. } => return Reach::Never,
+                    // The rest of a loop's round is left; the loop itself is judged below.
+                    Stmt::Break | Stmt::Continue => return Reach::Falls,
+                    Stmt::If { arms, otherwise } => {
+                        let mut all = otherwise.is_some();
+                        for arm in arms.iter().map(|a| a.body.as_slice()).chain(otherwise.as_deref()) {
+                            match reach(arm) {
+                                Reach::Never => return Reach::Never,
+                                Reach::Falls => all = false,
+                                Reach::Always => {}
+                            }
+                        }
+                        if all {
+                            return Reach::Always;
+                        }
+                    }
+                    Stmt::While { body, .. } | Stmt::ForEach { body, .. } => {
+                        if reach(body) == Reach::Never {
+                            return Reach::Never;
+                        }
+                    }
+                    Stmt::Set { .. } | Stmt::Call { .. } | Stmt::Let { .. } | Stmt::Eval { .. } | Stmt::Label { .. } => {}
+                }
+            }
+            Reach::Falls
+        }
+        let mut blocks = self.program.blocks.iter().filter(|b| b.event == crate::game::event::ON_ACTIVATE).peekable();
+        blocks.peek().is_some() && blocks.all(|b| reach(&b.body) == Reach::Always)
+    }
+
     /// Whether a GameMode block of the script tests that a reference is not in the
     /// player's cell: an If condition with `GetInSameCell … 0 ==` or `GetInSameCell … 1 !=`
     /// (`Game::run_far_frame`'s rule). Such a branch can only do anything while the

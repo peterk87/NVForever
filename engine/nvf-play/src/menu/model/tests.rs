@@ -1042,6 +1042,34 @@ fn stacks_of_more_than_five_ask_how_many() {
     assert_eq!((m.quantity, count(&mut w, 0x14, CAN)), (None, 1));
 }
 
+/// #9597: a script's RefreshItemsList can list the rows anew under the prompt.
+#[test]
+fn the_quantity_prompt_moves_its_own_item_when_the_list_changes_under_it() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    select(&mut m, Side::Container, "Bottle Cap");
+    m.apply(&mut w, Command::One);
+    m.apply(&mut w, Command::Amount(12));
+    // Another row goes first: the prompt's item is still what moves.
+    let rows = &mut m.lists[Side::Container as usize].rows;
+    let at = rows.iter().position(|r| r.item == FormId(CAPS)).unwrap();
+    let last = rows.len() - 1;
+    assert!(last > 0);
+    rows.swap(at, if at == 0 { last } else { 0 });
+    let a = m.apply(&mut w, Command::AmountOk);
+    assert_eq!(a.taken, vec![(FormId(CAPS), 12)]);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 188);
+    // Gone from the list: nothing moves, the prompt closes.
+    select(&mut m, Side::Container, "Bottle Cap");
+    m.apply(&mut w, Command::One);
+    m.lists[Side::Container as usize].rows.clear();
+    let a = m.apply(&mut w, Command::AmountOk);
+    assert!(!a.changed && m.quantity.is_none());
+    assert_eq!(m.status.as_deref(), Some("Nothing selected"));
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 188);
+}
+
 #[test]
 fn barter_and_drops_ask_how_many_too() {
     let f = fixture();

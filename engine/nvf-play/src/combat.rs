@@ -26,7 +26,7 @@
 //!   during a swing chain the next at the clip's `a:` key (right, left, right… by the
 //!   keys); holding it [`CombatTuning::power_hold`] makes a power attack whose clip
 //!   follows the movement keys (standing, forward, back, left, right) and whose damage is
-//!   that direction's `fDamagePowerAttack…Bonus`. The body plays [`WeaponAnim::swing`]
+//!   × `fDamagePowerAttackBonus` in every direction (#7064). The body plays [`WeaponAnim::swing`]
 //!   and times it ([`WeaponAnim::timed`]); the swing strikes once at the clip's `Hit` key
 //!   [documented: NiTextKeyExtraData] with a fan of rays from the eye out to the reach
 //!   (`damage::melee_reach`, which reaches from the body: plus the player's capsule
@@ -160,6 +160,7 @@ pub mod held_grenade_probe;
 mod projectile_launch;
 mod turret_death;
 mod projectile_launch_probe;
+mod script_armor_stats;
 #[cfg(test)]
 mod hasscope_override_tests;
 #[cfg(test)]
@@ -185,6 +186,9 @@ mod steady_sights_tests;
 
 /// The shooter's id for projectiles (the player has no hit volume).
 const PLAYER: ActorId = u64::MAX;
+/// The damage multiplier of the player's own standing power attack (`NVF_PLAYER_STAND_POWER`).
+static PLAYER_STAND_POWER: std::sync::LazyLock<f32> =
+    std::sync::LazyLock::new(|| std::env::var("NVF_PLAYER_STAND_POWER").ok().and_then(|v| v.trim().parse().ok()).filter(|v: &f32| *v > 0.0).unwrap_or(3.0));
 
 /// What the player body and the combat systems tell each other.
 #[derive(Resource, Default, Debug, Clone)]
@@ -2888,6 +2892,10 @@ impl Plugin for CombatPlugin {
             .add_message::<crate::dismember::Dismembered>()
             .add_systems(Startup, init_combat)
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Input).run_if(resource_exists::<Combat>))
+            // Before Activation, so the hits see what the console, a load or the last frame's
+            // scripts set; after Scripts, so the menus show this frame's.
+            .add_systems(Update, script_armor_stats::sync.after(PlaySet::Physics).before(PlaySet::Activation).run_if(resource_exists::<Combat>))
+            .add_systems(Update, script_armor_stats::sync.after(PlaySet::Scripts).before(PlaySet::Ui).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
                 (track_limbs, (perk_speed, stat_speed), player_flinch, player_idle_holds_attacks, arm_sway, weapon_state, equip_sync_with_scripts, run_pace, reload_pace, weapon_sounds, fire, melee).chain().in_set(CombatSteps).run_if(in_state(PlayState::Playing)).run_if(resource_exists::<Combat>),
@@ -7046,7 +7054,10 @@ fn melee(
     if let Some(power) = strike {
         // The special move chosen as the swing started (its clip is playing).
         let special = c.special_swing.take();
-        let power_mult = power.map_or(1.0, |d| d.damage(&c.rules));
+        // The player's own standing power attack keeps the 3.0 it always had here: the one
+        // multiplier of #7064 is not checked in the original [design: this build's choice;
+        // `NVF_PLAYER_STAND_POWER=2` is the enemies' rule].
+        let power_mult = power.map_or(1.0, |d| if d == fnv_combat::melee::PowerDir::Stand { *PLAYER_STAND_POWER } else { d.damage(&c.rules) });
         // The reach is from the body; the rays start at the eye, the capsule's middle.
         // The player's tweak scales the reach [design: docs/design/tweaks.md].
         let reach_mult = script.as_ref().and_then(|s| s.rt.as_ref()).map_or(1.0, |rt| rt.game.tweaks.melee_reach_mult);
@@ -7716,7 +7727,7 @@ fn actor_attacks(
         a.sneaking = sneak_attack(script.as_deref(), b.attacker, false, b.target);
         // …and no UnarmedDamage actor value [observed: the same capture].
         a.creature = b.creature_damage.is_some();
-        // A person's power attack: × its direction's fDamagePowerAttack…Bonus, as the
+        // A person's power attack: × fDamagePowerAttackBonus (#7064), as the
         // player's (combat-rules.md §10.1); a creature's deals its usual damage.
         let power = b.anim.filter(|_| b.creature_damage.is_none()).and_then(fnv_combat::melee::PowerDir::of_group).map_or(1.0, |d| d.damage(&c.rules));
         // The player's tweak: NPCs' weapons hit as if whole [design: docs/design/tweaks.md].

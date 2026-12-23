@@ -253,6 +253,24 @@ pub fn limb_radius(limb: Limb, size: f32) -> f32 {
     (share * size).max(2.0)
 }
 
+/// How thick a segment's part is in an actor of `size`: at least as thick as the skeleton's own
+/// shapes on its bones.
+fn part_radius(s: &PartSegment, size: f32) -> f32 {
+    limb_radius(s.limb, size).max(s.radius.unwrap_or(0.0))
+}
+
+/// How far the ray from `origin` along `dir` (unit length), up to `max_t`, passes outside an
+/// actor's posed body, game units; negative through it. `None` without segments. The actor's
+/// size is read from the segments themselves, so it is that of the body as it lies (#9604).
+pub fn ray_miss(segments: &[PartSegment], origin: Vec3, dir: Vec3, max_t: f32) -> Option<f32> {
+    let ends = || segments.iter().flat_map(|s| [Vec3::from(s.a), Vec3::from(s.b)]);
+    let size = (ends().reduce(Vec3::max)? - ends().reduce(Vec3::min)?).max_element();
+    segments
+        .iter()
+        .map(|s| crate::activate::pick::ray_segment_distance(origin, dir, max_t, Vec3::from(s.a), Vec3::from(s.b)) - part_radius(s, size))
+        .reduce(f32::min)
+}
+
 /// The capsules of an actor's posed parts, `size` being its largest side (see the module
 /// notes): consecutive segments of one part form its chain, whose two ends are pulled in
 /// by the radius (never past the next joint, or a lone segment's middle; not the torso's
@@ -269,7 +287,7 @@ pub fn part_capsules(segments: &[PartSegment], size: f32) -> Vec<PartCapsule> {
         // body is far wider than a human's share of its size (Mister Gutsy's body capsule
         // 21 units against 14.6, a protectron's 18 against 13; #1536), while a human's
         // shapes are all thinner than the shares, which stay.
-        let radius = limb_radius(segments[i].limb, size).max(segments[i].radius.unwrap_or(0.0));
+        let radius = part_radius(&segments[i], size);
         for (k, s) in segments[i..j].iter().enumerate() {
             let (mut a, mut b) = (Vec3::from(s.a), Vec3::from(s.b));
             let d = b - a;
@@ -970,6 +988,19 @@ mod tests {
         // segment collapses to its middle.
         assert!((caps[1].b[2] + caps[1].radius - 110.0).abs() < 1e-3);
         assert_eq!((caps[2].a[2], caps[2].b[2]), (120.0, 120.0));
+    }
+
+    /// #9604: how far the crosshair passes outside a lying body, not its bones.
+    #[test]
+    fn a_rays_miss_counts_from_the_bodys_surface() {
+        let seg = |radius| PartSegment { part: 0, limb: Limb::Torso, a: [100.0, 0.0, 0.0], b: [200.0, 0.0, 0.0], radius };
+        let miss = |segs: &[PartSegment], y: f32| ray_miss(segs, Vec3::new(150.0, y, 100.0), Vec3::NEG_Z, 180.0).unwrap();
+        // Size 100: a torso 10 thick.
+        assert!((miss(&[seg(None)], 60.0) - 50.0).abs() < 1e-3);
+        assert!((miss(&[seg(None)], 0.0) + 10.0).abs() < 1e-3, "through it");
+        // The ragdoll's own wider shape.
+        assert!((miss(&[seg(Some(35.0))], 60.0) - 25.0).abs() < 1e-3);
+        assert_eq!(ray_miss(&[], Vec3::ZERO, Vec3::X, 180.0), None);
     }
 
     #[test]

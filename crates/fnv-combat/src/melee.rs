@@ -19,8 +19,9 @@
 //!   `AttackForwardPower`, `AttackBackPower`, `AttackLeftPower`, `AttackRightPower`
 //!   [observed: those clips for `h2h`, `1hm`, `2hm`; owner's account 2026-10-11 of the
 //!   original]. Power clips have no `a:` key [observed], so they do not chain. Their
-//!   damage multiplier is the `fDamagePowerAttack…Bonus` setting of the direction
-//!   [hypothesis: the setting names].
+//!   damage multiplier is `fDamagePowerAttackBonus` (2.0) in every direction (#7064)
+//!   [documented: GECK wiki Unused Game Settings & Complete List of GameSettings;
+//!   hypothesis: one multiplier for every direction].
 //! - **Automatic weapons** (the Ripper, the Chainsaw, the Thermic Lance: WEAP flag Is
 //!   Automatic) swing on the press. Their attack clips (`AttackSpin`, the Lance's
 //!   `AttackSpin2`) have an internal loop, a `Fire` key and a `Loop` key after it
@@ -102,14 +103,9 @@ impl PowerDir {
         PowerDir::ALL.into_iter().find(|d| d.group().eq_ignore_ascii_case(group))
     }
 
-    /// The damage multiplier of a power attack this way.
+    /// The damage multiplier of a power attack (`fDamagePowerAttackBonus`, #7064).
     pub fn damage(self, r: &Rules) -> f32 {
-        match self {
-            PowerDir::Stand => r.power_attack_stand,
-            PowerDir::Forward => r.power_attack_forward,
-            PowerDir::Back => r.power_attack_back,
-            PowerDir::Left | PowerDir::Right => r.power_attack_side,
-        }
+        r.power_attack_bonus
     }
 }
 

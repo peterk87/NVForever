@@ -869,6 +869,11 @@ impl PhysWorld {
     ///
     /// [`Queries::character_overlap`]: crate::world::Queries::character_overlap
     pub fn character_spot(&mut self, c: &Character, at: [f32; 3]) -> Result<[f32; 3], SpotRefused> {
+        self.character_spot_but(c, at, &|_| false)
+    }
+
+    /// [`PhysWorld::character_spot`], with what `passes` names not taking up room.
+    fn character_spot_but(&mut self, c: &Character, at: [f32; 3], passes: &dyn Fn(&crate::world::Owner) -> bool) -> Result<[f32; 3], SpotRefused> {
         if !at.iter().all(|v| v.is_finite()) {
             return Err(SpotRefused::NoSupport);
         }
@@ -890,7 +895,7 @@ impl PhysWorld {
             }
         }
         let Some(&(z, _, low)) = supports.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { return Err(SpotRefused::NoSupport) };
-        let fits = |z: f32| SPOT_LIFTS.iter().map(|share| [at[0], at[1], z + share * p.step_height]).find(|&feet| q.character_overlap(c, feet).is_empty());
+        let fits = |z: f32| SPOT_LIFTS.iter().map(|share| [at[0], at[1], z + share * p.step_height]).find(|&feet| q.character_overlap(c, feet).iter().all(passes));
         if let Some(feet) = fits(z) {
             return Ok(feet);
         }
@@ -913,6 +918,40 @@ impl PhysWorld {
             }
         }
         Err(SpotRefused::NoRoom)
+    }
+
+    /// Whether `c` could walk the straight line from the feet `from` to `to`, seen from
+    /// above, whoever stands on the way: a spot for its body ([`PhysWorld::character_spot`])
+    /// at every half radius, each at most a stair's riser above or below the last, and at
+    /// the end room among the other characters too. No wall fits between two of the tests
+    /// [design, #9224, #9287]. The start itself is not tested. `Ok` with its feet at the
+    /// end, else what takes up the room where the way stops (nothing: no floor there, or a
+    /// step too high).
+    pub fn character_way(&mut self, c: &Character, from: [f32; 3], to: [f32; 3]) -> Result<[f32; 3], Vec<crate::world::Owner>> {
+        use crate::world::Owner;
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        let len = dx.hypot(dy);
+        if !len.is_finite() || !from[2].is_finite() {
+            return Err(Vec::new());
+        }
+        let walker = |o: &Owner| matches!(o, Owner::Character { .. } | Owner::Actor { .. });
+        let n = (len / (0.5 * c.params.radius).max(1.0)).ceil().max(1.0) as usize;
+        let mut feet = from;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let at = [from[0] + dx * t, from[1] + dy * t, feet[2]];
+            let spot = self.character_spot_but(c, at, &|o| i < n && walker(o));
+            match spot {
+                Ok(s) if (s[2] - feet[2]).abs() <= c.params.stair_step_height.max(c.params.step_height) => feet = s,
+                Ok(_) | Err(SpotRefused::NoSupport) => return Err(Vec::new()),
+                Err(SpotRefused::NoRoom) => {
+                    let mut by = self.queries().character_overlap(c, at);
+                    by.retain(|o| i == n || !walker(o));
+                    return Err(by);
+                }
+            }
+        }
+        Ok(feet)
     }
 
     /// Four-stage parkour ledge probe (Code Mods 0.2 Phase 2B — `physics-movement`):

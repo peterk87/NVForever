@@ -73,6 +73,11 @@ impl<'a> Game<'a> {
         confidence_threshold(rating, |name, d| crate::combat::setting(self, name, d))
     }
 
+    /// Whether `actor`'s Confidence is Foolhardy (4) [documented: GECK wiki Confidence].
+    pub fn is_foolhardy(&mut self, actor: FormId) -> bool {
+        actor_value(self, actor, crate::actor_values::CONFIDENCE).is_ok_and(|v| v.round() >= 4.0)
+    }
+
     /// The confidence modifier's range for one fight [documented: fCombatConfidenceModifierMin/Max].
     pub fn confidence_modifier_range(&self) -> (f64, f64) {
         (crate::combat::setting(self, "fCombatConfidenceModifierMin", -0.25), crate::combat::setting(self, "fCombatConfidenceModifierMax", 1.0))

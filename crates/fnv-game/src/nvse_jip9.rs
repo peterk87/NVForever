@@ -348,6 +348,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 return Some(Ok(zero));
             }
             g.other.hotkeys[(k - 1) as usize] = Some(item);
+            g.other.lutana.lu2.hotkey_data[(k - 1) as usize] = None;
+            g.other.hotkeys_rev = g.other.hotkeys_rev.wrapping_add(1).max(1);
             XVal::Num(1.0)
         }
         // ---- the Pip-Boy radio: the station's reference while it plays, else 0

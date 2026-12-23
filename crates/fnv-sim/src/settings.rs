@@ -214,6 +214,12 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     // `hosI=2000` (docs/spec-notes/builtin-gmst-defaults.md, Wave 6D-10)].
     ("fHostileActorExteriorDistance", Setting::Float(3000.0)),
     ("fHostileActorInteriorDistance", Setting::Float(2000.0)),
+    // How far the player's karma goes (docs/spec-notes/crime-karma.md §4; #9148). Not in
+    // FalloutNV.esm. [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525, probe
+    // w6d8p3_31b, GetNumericGameSetting in the running game, `min=-1000 max=1000`; probe
+    // w6d8_29, RewardKarma and RewardKarmaAlt stop there].
+    ("iKarmaMin", Setting::Int(-1000)),
+    ("iKarmaMax", Setting::Int(1000)),
 ];
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
@@ -340,6 +346,8 @@ mod tests {
         assert_eq!(builtin_default("fSeenDataUpdateRadius"), Some(&Setting::Float(1024.0)));
         assert_eq!(builtin_default("fHostileActorExteriorDistance"), Some(&Setting::Float(3000.0)));
         assert_eq!(builtin_default("fhostileactorinteriordistance"), Some(&Setting::Float(2000.0)));
+        assert_eq!(builtin_default("iKarmaMin"), Some(&Setting::Int(-1000)));
+        assert_eq!(builtin_default("ikarmamax"), Some(&Setting::Int(1000)));
         assert_eq!(builtin_default("fWeaponConditionJam5"), Some(&Setting::Float(0.0)));
         assert_eq!(builtin_default("fweaponconditionjam6"), Some(&Setting::Float(0.0)));
         assert_eq!(builtin_default("FWEAPONCONDITIONJAM7"), Some(&Setting::Float(0.0)));

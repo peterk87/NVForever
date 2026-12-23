@@ -2730,14 +2730,14 @@ already talking takes over at once, same topic or another; nothing is queued or 
     Bleak Venom: note the prompt's words and buttons. Then hit a target and count the hits
     until the poison's effect stops coming (watch its Health or the Pip-Boy's weapon
     card). Try it with a pistol in hand too: refused (sPoisonNoWeaponMessage) or not?
-190. **Where does the grenade indicator stand?** (P3; `nvf_play::grenade_indicator`.) The menu
-    files give its picture (`template_explosive_indicator`, an arc with a point) and an
-    empty `Explosive_positioning_rect` the game's code moves [documented]. NVForever puts
-    it on the grenade upright while the grenade is in view, else on the view's edge
-    turned to point at it, for a grenade whose blast radius + 64 reaches the player
-    [hypothesis: all of it]. Throw a frag grenade near your feet, then one behind you, and
-    take a frame of each: where is the mark, is it turned, does it show for one landing
-    far off, and does it show for your own grenade?
+190. **How near does a grenade show its indicator, and does your own?** (P3;
+    `nvf_play::grenade_indicator`.) The place and the turn are settled by the owner's word
+    (2026-12-22, #9664; hud.md §15): the mark stays round the crosshair and turns so its
+    point faces the explosive. Left to answer: NVForever shows it for a grenade whose blast
+    radius + 64 reaches the player [hypothesis], and for the player's own once it is 0.5 s
+    out of the hand [design]. Have a frag grenade land near you, then others farther and
+    farther off, and take a frame of each: at what distance does the mark stop showing?
+    Then throw one of your own at your feet: does it show, and how soon after the throw?
 191. **What does the idle vanity camera do?** (P3; `nvf_play::vanity`.) The master sets
     `fVanityModeAutoDelay` to 120 [observed]; NVForever takes it as the seconds without
     input before the camera circles the player, turning 0.15 rad/s, ended by any input

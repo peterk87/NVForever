@@ -400,6 +400,19 @@ pub fn startup_pipeline_cache_key(app: &App) -> Option<Option<String>> {
         .and_then(|(device, info)| key(device, info)))
 }
 
+/// The startup adapter's PCI vendor id before the render worlds are populated.
+/// `None` means initialization is still pending. `Some(None)` means there is
+/// no adapter or renderer. This never waits on graphics initialization.
+pub fn startup_adapter_vendor(app: &App) -> Option<Option<u32>> {
+    let world = app.world();
+    if let Some(future) = world.get_resource::<FutureRenderResources>() {
+        let resources = future.try_lock().ok()?;
+        let resources = resources.as_ref()?;
+        return Some(Some(resources.2.vendor));
+    }
+    Some(world.get_resource::<RenderAdapterInfo>().map(|info| info.vendor))
+}
+
 impl Plugin for RenderPlugin {
     /// Initializes the renderer, sets up the [`RenderSystems`] and creates the rendering sub-app.
     fn build(&self, app: &mut App) {
