@@ -217,6 +217,12 @@ use variadics_please::{all_tuples, all_tuples_enumerated};
 /// - None of the world accesses may conflict with any prior accesses registered
 ///   on `system_meta`.
 pub unsafe trait SystemParam: Sized {
+    /// NVForever: the single-threaded executor may omit only a proven
+    /// empty apply method. Unrecognized and custom parameters still get
+    /// apply, even if they do not request a deferred-command barrier.
+    #[doc(hidden)]
+    const NVF_EMPTY_APPLY: bool = false;
+
     /// Used to store data which persists across invocations of a system.
     type State: Send + Sync + 'static;
 
@@ -306,6 +312,8 @@ unsafe impl<'w, 's, D: ReadOnlyQueryData + 'static, F: QueryFilter + 'static> Re
 // SAFETY: Relevant query ComponentId access is applied to SystemMeta. If
 // this Query conflicts with any prior access, a panic will occur.
 unsafe impl<D: QueryData + 'static, F: QueryFilter + 'static> SystemParam for Query<'_, '_, D, F> {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = QueryState<D, F>;
     type Item<'w, 's> = Query<'w, 's, D, F>;
 
@@ -675,6 +683,8 @@ unsafe impl<'a, T: Resource> ReadOnlySystemParam for Res<'a, T> {}
 // SAFETY: Res ComponentId access is applied to SystemMeta. If this Res
 // conflicts with any prior access, a panic will occur.
 unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ComponentId;
     type Item<'w, 's> = Res<'w, T>;
 
@@ -728,6 +738,8 @@ unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
 // SAFETY: Res ComponentId access is applied to SystemMeta. If this Res
 // conflicts with any prior access, a panic will occur.
 unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T> {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ComponentId;
     type Item<'w, 's> = ResMut<'w, T>;
 
@@ -784,6 +796,8 @@ unsafe impl<'w> ReadOnlySystemParam for &'w World {}
 
 // SAFETY: `read_all` access is set and conflicts result in a panic
 unsafe impl SystemParam for &'_ World {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = &'w World;
 
@@ -820,6 +834,8 @@ unsafe impl SystemParam for &'_ World {
 
 // SAFETY: `write_all` access is set and conflicts result in a panic
 unsafe impl SystemParam for &'_ mut World {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'world, 'state> = &'world mut World;
 
@@ -1048,6 +1064,8 @@ where
 
 // SAFETY: only local state is accessed
 unsafe impl<'a, T: FromWorld + Send + 'static> SystemParam for Local<'a, T> {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = SyncCell<T>;
     type Item<'w, 's> = Local<'s, T>;
 
@@ -1283,6 +1301,8 @@ pub struct NonSendMarker(PhantomData<*mut ()>);
 
 // SAFETY: No world access.
 unsafe impl SystemParam for NonSendMarker {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = Self;
 
@@ -1318,6 +1338,8 @@ unsafe impl<'w, T> ReadOnlySystemParam for NonSend<'w, T> {}
 // SAFETY: NonSendComponentId access is applied to SystemMeta. If this
 // NonSend conflicts with any prior access, a panic will occur.
 unsafe impl<'a, T: 'static> SystemParam for NonSend<'a, T> {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ComponentId;
     type Item<'w, 's> = NonSend<'w, T>;
 
@@ -1364,6 +1386,8 @@ unsafe impl<'a, T: 'static> SystemParam for NonSend<'a, T> {
 // SAFETY: NonSendMut ComponentId access is applied to SystemMeta. If this
 // NonSendMut conflicts with any prior access, a panic will occur.
 unsafe impl<'a, T: 'static> SystemParam for NonSendMut<'a, T> {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ComponentId;
     type Item<'w, 's> = NonSendMut<'w, T>;
 
@@ -1621,6 +1645,8 @@ unsafe impl ReadOnlySystemParam for SystemChangeTick {}
 
 // SAFETY: `SystemChangeTick` doesn't require any world access
 unsafe impl SystemParam for SystemChangeTick {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = SystemChangeTick;
 
@@ -1650,6 +1676,8 @@ unsafe impl SystemParam for SystemChangeTick {
 
 // SAFETY: Delegates to `T`, which ensures the safety requirements are met
 unsafe impl<T: SystemParam> SystemParam for Option<T> {
+    const NVF_EMPTY_APPLY: bool = T::NVF_EMPTY_APPLY;
+
     type State = T::State;
 
     type Item<'world, 'state> = Option<T::Item<'world, 'state>>;
@@ -1692,6 +1720,8 @@ unsafe impl<T: ReadOnlySystemParam> ReadOnlySystemParam for Option<T> {}
 
 // SAFETY: Delegates to `T`, which ensures the safety requirements are met
 unsafe impl<T: SystemParam> SystemParam for Result<T, SystemParamValidationError> {
+    const NVF_EMPTY_APPLY: bool = T::NVF_EMPTY_APPLY;
+
     type State = T::State;
 
     type Item<'world, 'state> = Result<T::Item<'world, 'state>, SystemParamValidationError>;
@@ -2060,6 +2090,7 @@ macro_rules! impl_system_param_tuple {
         $(#[$meta])*
         // SAFETY: implementers of each `SystemParam` in the tuple have validated their impls
         unsafe impl<$($param: SystemParam),*> SystemParam for ($($param,)*) {
+            const NVF_EMPTY_APPLY: bool = true $(&& $param::NVF_EMPTY_APPLY)*;
             type State = ($($param::State,)*);
             type Item<'w, 's> = ($($param::Item::<'w, 's>,)*);
 

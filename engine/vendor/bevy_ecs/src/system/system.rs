@@ -59,6 +59,14 @@ pub trait System: Send + Sync + 'static {
     /// Returns the [`SystemStateFlags`] of the system.
     fn flags(&self) -> SystemStateFlags;
 
+    /// NVForever: a plain function system can declare that it is not an
+    /// ApplyDeferred marker, and whether its final apply call has work.
+    /// Unknown systems keep their dynamic marker check and all apply calls.
+    #[doc(hidden)]
+    fn nvf_function_apply(&self) -> Option<bool> {
+        None
+    }
+
     /// Returns true if the system is [`Send`].
     #[inline]
     fn is_send(&self) -> bool {

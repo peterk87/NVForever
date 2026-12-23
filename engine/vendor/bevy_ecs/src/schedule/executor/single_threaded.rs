@@ -1,7 +1,16 @@
 #[cfg(feature = "std")]
 use core::panic::AssertUnwindSafe;
 
+use alloc::vec::Vec;
 use fixedbitset::FixedBitSet;
+
+/// An immutable index into schedule metadata. No World or parameter
+/// pointers are retained across runs.
+#[derive(Clone, Copy)]
+struct NvfStep {
+    sets_end: usize,
+    function_apply: Option<bool>,
+}
 
 #[cfg(feature = "trace")]
 use alloc::string::ToString as _;
@@ -38,6 +47,8 @@ pub struct SingleThreadedExecutor {
     unapplied_systems: FixedBitSet,
     /// Setting when true applies deferred system buffers after all systems have run
     apply_final_deferred: bool,
+    steps: Vec<NvfStep>,
+    first_sets: Vec<usize>,
 }
 
 impl SystemExecutor for SingleThreadedExecutor {
@@ -48,6 +59,32 @@ impl SystemExecutor for SingleThreadedExecutor {
         self.evaluated_sets = FixedBitSet::with_capacity(set_count);
         self.completed_systems = FixedBitSet::with_capacity(sys_count);
         self.unapplied_systems = FixedBitSet::with_capacity(sys_count);
+        self.steps.clear();
+        self.first_sets.clear();
+        #[cfg(all(feature = "std", not(feature = "hotpatching")))]
+        {
+            // The first member always visits the set's conditions, even when
+            // another set or the debugger has already skipped this system.
+            // Cache that first visit in the original system/bit order.
+            // Rebuilding the schedule calls init again.
+            let mode = std::env::var("NVF_ECS_PLAN");
+            let skip_empty = mode.as_deref() == Ok("2");
+            if skip_empty || mode.as_deref() == Ok("1") {
+                let mut seen = FixedBitSet::with_capacity(set_count);
+                for (i, entry) in schedule.systems.iter().enumerate() {
+                    for set in schedule.sets_with_conditions_of_systems[i].ones() {
+                        if !seen.contains(set) {
+                            self.first_sets.push(set);
+                            seen.insert(set);
+                        }
+                    }
+                    self.steps.push(NvfStep {
+                        sets_end: self.first_sets.len(),
+                        function_apply: entry.system.nvf_function_apply().map(|v| v || !skip_empty),
+                    });
+                }
+            }
+        }
     }
 
     fn run(
@@ -71,7 +108,9 @@ impl SystemExecutor for SingleThreadedExecutor {
             .map(|r| r.last_changed())
             .unwrap_or_default();
 
+        let mut sets_start = 0;
         for system_index in 0..schedule.systems.len() {
+            let step = self.steps.get(system_index).copied();
             let system = &mut schedule.systems[system_index].system;
 
             #[cfg(feature = "trace")]
@@ -80,11 +119,7 @@ impl SystemExecutor for SingleThreadedExecutor {
             let should_run_span = info_span!("check_conditions", name = name.to_string()).entered();
 
             let mut should_run = !self.completed_systems.contains(system_index);
-            for set_idx in schedule.sets_with_conditions_of_systems[system_index].ones() {
-                if self.evaluated_sets.contains(set_idx) {
-                    continue;
-                }
-
+            let mut evaluate_set = |set_idx: usize| {
                 // evaluate system set's conditions
                 let set_conditions_met = evaluate_and_fold_conditions(
                     &mut schedule.set_conditions[set_idx],
@@ -100,7 +135,19 @@ impl SystemExecutor for SingleThreadedExecutor {
                 }
 
                 should_run &= set_conditions_met;
-                self.evaluated_sets.insert(set_idx);
+            };
+            if let Some(step) = step {
+                for &set_idx in &self.first_sets[sets_start..step.sets_end] {
+                    evaluate_set(set_idx);
+                }
+                sets_start = step.sets_end;
+            } else {
+                for set_idx in schedule.sets_with_conditions_of_systems[system_index].ones() {
+                    if !self.evaluated_sets.contains(set_idx) {
+                        evaluate_set(set_idx);
+                        self.evaluated_sets.insert(set_idx);
+                    }
+                }
             }
 
             // evaluate system's conditions
@@ -129,7 +176,8 @@ impl SystemExecutor for SingleThreadedExecutor {
                 continue;
             }
 
-            if is_apply_deferred(&**system) {
+            let function_apply = step.and_then(|s| s.function_apply);
+            if function_apply.is_none() && is_apply_deferred(&**system) {
                 self.apply_deferred(schedule, world, error_handler);
                 continue;
             }
@@ -159,7 +207,9 @@ impl SystemExecutor for SingleThreadedExecutor {
                 (f)(system);
             }
 
-            self.unapplied_systems.insert(system_index);
+            if function_apply != Some(false) {
+                self.unapplied_systems.insert(system_index);
+            }
         }
 
         if self.apply_final_deferred {
@@ -184,6 +234,8 @@ impl SingleThreadedExecutor {
             completed_systems: FixedBitSet::new(),
             unapplied_systems: FixedBitSet::new(),
             apply_final_deferred: true,
+            steps: Vec::new(),
+            first_sets: Vec::new(),
         }
     }
 
@@ -317,6 +369,107 @@ fn handle_unwind_in_run_condition(
                 },
             );
             false
+        }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod nvf_plan_tests {
+    use super::SingleThreadedExecutor;
+    use crate::{
+        change_detection::Tick,
+        prelude::*,
+        system::{SystemAccess, SystemMeta, SystemParam, SystemParamValidationError},
+        world::unsafe_world_cell::UnsafeWorldCell,
+    };
+    #[derive(Resource, Default)]
+    struct Counts(usize, usize);
+    struct WithApply;
+
+    // SAFETY: fetching this parameter borrows no World data. Its apply
+    // hook has exclusive access like any other SystemParam apply hook.
+    unsafe impl SystemParam for WithApply {
+        type State = ();
+        type Item<'w, 's> = Self;
+        fn init_state(_: &mut World) {}
+        fn init_access(_: &(), _: &mut SystemMeta, _: &mut SystemAccess, _: &mut World) {}
+        unsafe fn get_param<'w, 's>(
+            _: &'s mut (),
+            _: &SystemMeta,
+            _: UnsafeWorldCell<'w>,
+            _: Tick,
+        ) -> core::result::Result<Self, SystemParamValidationError> {
+            Ok(Self)
+        }
+        fn apply(_: &mut (), _: &SystemMeta, w: &mut World) {
+            w.resource_mut::<Counts>().0 += 1;
+        }
+    }
+
+    #[test]
+    fn nvf_unknown_param_keeps_apply_even_without_deferred_flag() {
+        let mut w = World::new();
+        w.init_resource::<Counts>();
+        let mut s = Schedule::default();
+        s.set_executor(SingleThreadedExecutor::new());
+        s.add_systems((
+            |_: Option<WithApply>, _: Res<Counts>| {},
+            |mut v: ResMut<Counts>| v.1 += 1,
+        ));
+        for i in 1..=10 {
+            s.run(&mut w);
+            let counts = w.resource::<Counts>();
+            assert_eq!((counts.0, counts.1), (i, i));
+        }
+        let mut hints = s
+            .systems()
+            .unwrap()
+            .map(|(_, s)| s.nvf_function_apply())
+            .collect::<alloc::vec::Vec<_>>();
+        hints.sort();
+        assert_eq!(hints, [Some(false), Some(true)]);
+    }
+
+    #[derive(SystemSet, Debug, Hash, Eq, PartialEq, Clone)]
+    enum GuardSet {
+        Outer,
+        Inner,
+    }
+    #[test]
+    fn nvf_first_member_skipped_but_inner_conditions_still_executed() {
+        let mut w = World::new();
+        w.init_resource::<Counts>();
+        let mut s = Schedule::default();
+        s.set_executor(SingleThreadedExecutor::new());
+        s.configure_sets(GuardSet::Outer.run_if(|| false));
+        s.configure_sets(
+            GuardSet::Inner.run_if(|v: Res<Counts>, mut seen: Local<usize>| {
+                *seen += 1;
+                assert_eq!(*seen, v.0);
+                *seen % 2 != 0
+            }),
+        );
+        s.add_systems(
+            (
+                (|| {
+                    panic!("outer gates off");
+                })
+                .in_set(GuardSet::Outer)
+                .in_set(GuardSet::Inner),
+                (|mut c: Commands| c.queue(|w: &mut World| w.resource_mut::<Counts>().1 += 1))
+                    .in_set(GuardSet::Inner),
+                ApplyDeferred,
+                |v: Res<Counts>| assert_eq!(v.1, v.0.div_ceil(2)),
+            )
+                .chain(),
+        );
+        for i in 1..=64 {
+            if i == 33 {
+                s.add_systems((|| {}).in_set(GuardSet::Inner));
+            }
+            w.resource_mut::<Counts>().0 = i;
+            s.run(&mut w);
+            assert_eq!(w.resource::<Counts>().1, i.div_ceil(2));
         }
     }
 }

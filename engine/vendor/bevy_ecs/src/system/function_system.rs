@@ -658,6 +658,10 @@ where
         self.system_meta.flags
     }
 
+    fn nvf_function_apply(&self) -> Option<bool> {
+        Some(!F::Param::NVF_EMPTY_APPLY)
+    }
+
     #[inline]
     unsafe fn run_unsafe(
         &mut self,
