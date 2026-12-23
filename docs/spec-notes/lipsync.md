@@ -385,6 +385,13 @@ the speaker is a drawn NPC with head parts:
   sound's start are not shown [hypothesis]; after the last frame the face is at rest;
 - when the response ends or is cut (another line, the speaker gone) the weights fade to
   rest over 0.15 s [engine choice] and the actor gets its ordinary mesh back;
+- while a menu holds the line, the mouth, the lids, the eyes' own channels and the head
+  stand still with the sound, at the moment it was held [design]. A line whose begin
+  script opens the menu is held at its sound's very start; the clock's rounding is not
+  allowed to put it before that, where nothing is shown: the face jumped between the
+  first frame and rest while the menu was up (#9143, `voice::sound_position`). What the
+  original does with such a line is not known (observer check
+  9143-line-whose-begin-script-opens-barter);
 - normals are not recomputed [engine choice].
 
 One log line per response: `lip: animating <path> (<tracks> tracks, <applied> applied;

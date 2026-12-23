@@ -368,6 +368,14 @@ struct Playing {
     pan: Option<Pan>,
 }
 
+impl Playing {
+    /// The sound stood still for a frame of `dt` real seconds (its line is held).
+    fn stand_still(&mut self, dt: f64) {
+        self.ends_at += dt;
+        self.held_secs += dt;
+    }
+}
+
 /// A response being said, for what follows the voice (lip sync, `nvforever`'s
 /// `lips.rs`): who, the sound's file, and when it started and ends on the real-time
 /// clock (`Time<Real>`, seconds since start) — also with `--no-voice`.
@@ -387,10 +395,19 @@ pub struct Spoken<'a> {
     pub held_secs: f64,
 }
 
+/// Seconds into a sound at real time `now` that started at `started_at` and has stood still
+/// for `held_secs` since. Never before its start: for a sound held from its first frame on (a
+/// line whose begin script opens a menu, #9143) the three cancel out but for the rounding of
+/// the frames' sum, which fell below 0 on some frames and not on others, and a mouth has
+/// nothing to show before the sound starts.
+pub fn sound_position(now: f64, started_at: f64, held_secs: f64) -> f64 {
+    (now - started_at - held_secs).max(0.0)
+}
+
 impl Spoken<'_> {
     /// Seconds into the sound at real time `now`: it stands still while the sound is held.
     pub fn position(&self, now: f64) -> f64 {
-        now - self.started_at - self.held_secs
+        sound_position(now, self.started_at, self.held_secs)
     }
 }
 
@@ -409,6 +426,29 @@ impl VoiceState {
             ends_at: p.ends_at,
             held_secs: p.held_secs,
         })
+    }
+}
+
+/// For the tests of what follows the voice (`nvforever`'s `lips.rs`): lines said without
+/// a game, held as [`play`] holds them.
+#[cfg(any(test, feature = "test-support"))]
+impl VoiceState {
+    /// `speaker` starts saying a line whose sound is `path`, `seconds` long, at real time `now`.
+    pub fn test_say(&mut self, speaker: FormId, path: &str, now: f64, seconds: f64) {
+        self.playing.insert(
+            speaker,
+            Playing { info: FormId(0), place: speaker, through: false, response: 0, entity: None, ends_at: now + seconds, conversation: true, held: false, remaining: seconds, path: Some(path.to_string()), started_at: now, held_secs: 0.0, offset: 0.0, pan: None },
+        );
+    }
+
+    /// Every line stands still for a frame of `dt` real seconds.
+    pub fn test_hold(&mut self, dt: f64) {
+        self.playing.values_mut().for_each(|p| p.stand_still(dt));
+    }
+
+    /// `speaker`'s line is over, or was skipped.
+    pub fn test_stop(&mut self, speaker: FormId) {
+        self.playing.remove(&speaker);
     }
 }
 
@@ -956,8 +996,7 @@ fn play(
         let pause = paused.0 && !g.world_runs_in_menu;
         let hold = if g.line_goes_on_in_menu(*speaker) { pause } else { line_held(p.conversation, pause, g.time_held(), g.menu.is_some()) };
         if hold {
-            p.ends_at += time.delta_secs_f64();
-            p.held_secs += time.delta_secs_f64();
+            p.stand_still(time.delta_secs_f64());
         }
         if hold != p.held {
             p.held = hold;
@@ -1346,6 +1385,30 @@ mod tests {
         // The pause menu holds everything.
         assert!(line_held(true, true, true, false));
         assert!(line_held(false, true, false, false));
+    }
+
+    /// #9143: a line whose begin script opens a menu is held from its first frame on, so
+    /// its sound stays at its very start. The clock's rounding must not put it before that
+    /// on some frames: there is nothing to show there, and a mouth following it flickered.
+    #[test]
+    fn a_sound_held_from_its_start_is_never_before_it() {
+        use std::time::Duration;
+        let who = FormId(0x10);
+        for start in [12.3, 95.7, 640.1] {
+            let mut clock = Duration::from_secs_f64(start);
+            let mut st = VoiceState::default();
+            st.test_say(who, "a.ogg", clock.as_secs_f64(), 3.0);
+            for i in 0..600u64 {
+                let dt = Duration::from_nanos(15_000_000 + (i * 7_919_333) % 3_000_000);
+                clock += dt;
+                st.test_hold(dt.as_secs_f64());
+                let at = st.spoken().next().unwrap().position(clock.as_secs_f64());
+                assert!((0.0..1e-9).contains(&at), "frame {i} from {start}: {at:e}");
+            }
+            // Let go, it goes on from there.
+            let at = st.spoken().next().unwrap().position(clock.as_secs_f64() + 0.8);
+            assert!((at - 0.8).abs() < 1e-9, "{at}");
+        }
     }
 
     #[test]
