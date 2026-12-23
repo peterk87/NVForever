@@ -122,6 +122,9 @@ type UnculledCamera = (With<crate::fly::FlyCam>, With<Camera3d>, Without<bevy::r
 /// Meshes that can still be frustum (and so occlusion) culled.
 type CulledMesh = (With<Mesh3d>, Without<NoFrustumCulling>);
 
+/// Those of them that are new or were put on other layers.
+type NewlyCulledMesh = (CulledMesh, Or<(Added<Mesh3d>, Changed<RenderLayers>)>);
+
 /// The main camera gets the culling once.
 fn add_to_main_camera(mut commands: Commands, cams: Query<Entity, UnculledCamera>) {
     for e in &cams {
@@ -131,9 +134,14 @@ fn add_to_main_camera(mut commands: Commands, cams: Query<Entity, UnculledCamera
 
 /// Every mesh on the first-person layers keeps `NoFrustumCulling` (re-added when the
 /// warm-pose code takes its own off, player_body.rs `WarmUnculled`).
-fn keep_first_person_unculled(mut commands: Commands, meshes: Query<(Entity, &RenderLayers), CulledMesh>) {
+fn keep_first_person_unculled(
+    mut commands: Commands,
+    new: Query<(Entity, &RenderLayers), NewlyCulledMesh>,
+    mut bared: RemovedComponents<NoFrustumCulling>,
+    meshes: Query<(Entity, &RenderLayers), CulledMesh>,
+) {
     let first_person = RenderLayers::from_layers(&[crate::sky::ARMS_LAYER, crate::sky::BODY_LAYER]);
-    for (e, layers) in &meshes {
+    for (e, layers) in new.iter().chain(bared.read().filter_map(|e| meshes.get(e).ok())) {
         if layers.intersects(&first_person) {
             commands.entity(e).try_insert(NoFrustumCulling);
         }
@@ -152,6 +160,28 @@ mod tests {
         assert!(!decide(None, Some(false)));
         assert!(!decide(None, None), "off by default");
         assert!(decide(Some("yes"), Some(true)), "an aid value other than 1 or 0 leaves the row's");
+    }
+
+    #[test]
+    fn first_person_meshes_stay_unculled_however_they_come_to_be() {
+        let mut app = App::new();
+        app.add_systems(PostUpdate, keep_first_person_unculled);
+        let arms = || RenderLayers::layer(crate::sky::ARMS_LAYER);
+        let spawned = app.world_mut().spawn((Mesh3d::default(), arms())).id();
+        let moved = app.world_mut().spawn((Mesh3d::default(), RenderLayers::layer(0))).id();
+        let world = app.world_mut().spawn(Mesh3d::default()).id();
+        let unculled = |app: &App, e| app.world().entity(e).contains::<NoFrustumCulling>();
+        app.update();
+        assert!(unculled(&app, spawned) && !unculled(&app, moved) && !unculled(&app, world));
+        app.world_mut().entity_mut(moved).insert(arms());
+        app.world_mut().entity_mut(world).insert(arms());
+        app.update();
+        assert!(unculled(&app, moved), "put on the arms' layer");
+        assert!(unculled(&app, world), "given one");
+        app.update();
+        app.world_mut().entity_mut(spawned).remove::<NoFrustumCulling>();
+        app.update();
+        assert!(unculled(&app, spawned), "the warm pose took its own off");
     }
 
     #[test]
