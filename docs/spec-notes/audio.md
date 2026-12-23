@@ -824,7 +824,8 @@ Counts are of FalloutNV.esm alone [observed] unless they say otherwise.
    fades back in over 3 s where it has got to. "Plays its station"
    (`radio::pipboy_holds_music`, `radio::pipboy_line_seen`): on, tuned to a station
    received here, sound on and the player's Radio volume above 0, not at the poker
-   table, the radios not held (the Esc menu, a loading screen), and one of that
+   table, the Pip-Boy not held (the Esc menu, a loading screen but a travel's,
+   radio.md §8), and one of that
    station's lines or songs heard now or within the last 8 s (the gaps between lines, a
    file still being read). Heard means played at a level above 0 after the volumes, the
    Radio While Talking tweak and reception's static; a line at no level, or the
