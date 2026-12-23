@@ -251,29 +251,35 @@ pub struct RigMaterials {
 /// track last left them. A track with its own timing ([`MaterialTrack::cycle`]) is
 /// taken at its own time after `clock` seconds of play instead of at `t`.
 pub fn sample(slots: &[MaterialSlot], tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool) -> Vec<Look> {
-    slots
-        .iter()
-        .map(|s| {
-            let mut l = Look { refraction: s.refraction, ..Look::stored(s.emissive, s.emissive_mult, s.alpha) };
-            if let Some(last) = s.last {
-                (l.uv, l.scale, l.rotate, l.alpha) = (last.uv, last.scale, last.rotate, last.alpha);
-            }
-            for tr in tracks.iter().filter(|tr| tr.shape == s.shape) {
-                let t = tr.cycle.map_or(t, |c| c.time(clock));
-                match tr.target {
-                    MaterialTarget::SelfIllum if dark => l.colour = [0.0; 3],
-                    MaterialTarget::EmissiveMult if dark => l.mult = 0.0,
-                    _ if dark => {}
-                    target => {
-                        if let Some(v) = tr.values.at(t) {
-                            l.take(target, v);
-                        }
-                    }
+    slots.iter().map(|s| sample_slot(s, tracks, t, clock, dark).0).collect()
+}
+
+// Fold the driven members into the same walk that samples the values. A
+// matched track counts even when dark or its channel has no sample.
+fn sample_slot(s: &MaterialSlot, tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool) -> (Look, Driven, bool) {
+    let mut l = Look { refraction: s.refraction, ..Look::stored(s.emissive, s.emissive_mult, s.alpha) };
+    if let Some(last) = s.last {
+        (l.uv, l.scale, l.rotate, l.alpha) = (last.uv, last.scale, last.rotate, last.alpha);
+    }
+    let mut driven = s.driven;
+    let mut unlit_dark = false;
+    for tr in tracks.iter().filter(|tr| tr.shape == s.shape) {
+        // Keep previous membership so replacing a clip can restore its values.
+        driven = driven.or(Driven::of(tr.target));
+        unlit_dark = dark;
+        let t = tr.cycle.map_or(t, |c| c.time(clock));
+        match tr.target {
+            MaterialTarget::SelfIllum if dark => l.colour = [0.0; 3],
+            MaterialTarget::EmissiveMult if dark => l.mult = 0.0,
+            _ if dark => {}
+            target => {
+                if let Some(v) = tr.values.at(t) {
+                    l.take(target, v);
                 }
             }
-            l
-        })
-        .collect()
+        }
+    }
+    (l, driven, unlit_dark)
 }
 
 impl RigMaterials {
@@ -284,22 +290,21 @@ impl RigMaterials {
     /// original's go dark [observed: owner 2026-10-30, #1079; activators.md §3]. The
     /// additive notes and bubbles vanish with it.
     pub fn apply(&mut self, tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool, drawing: &mut RigMaterialDrawing) {
-        let values = sample(&self.slots, tracks, t, clock, dark);
-        let fade = self.fade.clamp(0.0, 1.0);
-        for (slot, v) in self.slots.iter_mut().zip(values) {
-            let unlit_dark = dark && tracks.iter().any(|tr| tr.shape == slot.shape);
-            // [design, #2685] Preserve the builder's values for untouched members.
-            // Retain previous membership so replacing a clip can restore its values.
-            let driven = tracks.iter().filter(|tr| tr.shape == slot.shape)
-                .fold(slot.driven, |d, tr| d.or(Driven::of(tr.target)));
+        Self::apply_slots(&mut self.slots, tracks, self.fade, t, clock, dark, drawing);
+    }
+
+    fn apply_slots(slots: &mut [MaterialSlot], tracks: &[MaterialTrack], fade: f32, t: f32, clock: f32, dark: bool, drawing: &mut RigMaterialDrawing) {
+        let fade = fade.clamp(0.0, 1.0);
+        for slot in slots {
             if !slot.own {
+                continue;
+            }
+            let (v, driven, unlit_dark) = sample_slot(slot, tracks, t, clock, dark);
+            if slot.last == Some(v) && slot.faded == fade && slot.unlit_dark == unlit_dark && slot.driven == driven {
                 continue;
             }
             let Ok((current, override_)) = drawing.shapes.get(slot.entity) else { continue };
             let source = plain_material(&current.0, override_);
-            if slot.last == Some(v) && slot.faded == fade && slot.unlit_dark == unlit_dark && slot.driven == driven {
-                continue;
-            }
             // [design, #2557] Keep animating the bound private plain source. Another
             // owner's replacement (e.g. a fade) keeps ownership until it restores us.
             // Only re-insert `MeshMaterial3d` when an override (e.g. stealth cloak)
@@ -388,13 +393,12 @@ pub fn bind_rig_materials(
 /// Pose the materials of rigs playing their idle clip at its time (or dark), and fade
 /// those that fade.
 pub fn animate_rig_materials(mut rigs: Query<(&Playing, &mut RigMaterials)>, mut drawing: RigMaterialDrawing) {
-    for (p, mut rig) in &mut rigs {
+    for (p, rig) in &mut rigs {
         if rig.idle.is_empty() && rig.fade >= 1.0 {
             continue;
         }
-        let idle = rig.idle.clone();
-        let dark = rig.dark;
-        rig.apply(&idle, p.sequence_time(), p.time - p.start, dark, &mut drawing);
+        let rig = rig.into_inner();
+        RigMaterials::apply_slots(&mut rig.slots, &rig.idle, rig.fade, p.sequence_time(), p.time - p.start, rig.dark, &mut drawing);
     }
 }
 
@@ -507,6 +511,31 @@ mod tests {
 
     fn slot(name: &str) -> MaterialSlot {
         MaterialSlot::new(name.into(), Entity::PLACEHOLDER, Handle::default(), [0.86; 3], 1.0, 0.0)
+    }
+
+    #[test]
+    fn slot_sampling_keeps_drive_history_and_matches_dark_by_shape() {
+        let mut s = slot("lamp");
+        s.driven.texture = true;
+        let key = |name: &str, target| MaterialTrack {
+            shape: name.to_owned(),
+            target,
+            values: Arc::new(ValueTrack::Float(Channel::Keys(keys(&[(0.0, [0.3])])))),
+            cycle: None,
+            priority: 0,
+        };
+        let ignored = key("other", MaterialTarget::Refraction);
+        let (_, prior, dark) = sample_slot(&s, std::slice::from_ref(&ignored), 0.0, 0.0, true);
+        assert_eq!(prior, s.driven);
+        assert!(!dark);
+        let tracks = [ignored, key("lamp", MaterialTarget::EmissiveMult), key("lamp", MaterialTarget::Alpha)];
+        let (off, driven, dark) = sample_slot(&s, &tracks, 0.0, 0.0, true);
+        assert!(dark && driven.texture && driven.emissive && driven.alpha && !driven.refraction);
+        assert_eq!((off.mult, off.alpha), (0.0, s.alpha));
+        let (on, still, dark) = sample_slot(&s, &tracks, 0.0, 0.0, false);
+        assert_eq!(driven, still);
+        assert!(!dark);
+        assert_eq!((on.mult, on.alpha), (0.3, 0.3));
     }
 
     /// #5822: of two layers at full weight driving one shape's glow, the one with the
