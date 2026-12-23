@@ -26,7 +26,7 @@
 //!   during a swing chain the next at the clip's `a:` key (right, left, right… by the
 //!   keys); holding it [`CombatTuning::power_hold`] makes a power attack whose clip
 //!   follows the movement keys (standing, forward, back, left, right) and whose damage is
-//!   that direction's `fDamagePowerAttack…Bonus`. The body plays [`WeaponAnim::swing`]
+//!   × `fDamagePowerAttackBonus` in every direction (#7064). The body plays [`WeaponAnim::swing`]
 //!   and times it ([`WeaponAnim::timed`]); the swing strikes once at the clip's `Hit` key
 //!   [documented: NiTextKeyExtraData] with a fan of rays from the eye out to the reach
 //!   (`damage::melee_reach`, which reaches from the body: plus the player's capsule
@@ -7716,7 +7716,7 @@ fn actor_attacks(
         a.sneaking = sneak_attack(script.as_deref(), b.attacker, false, b.target);
         // …and no UnarmedDamage actor value [observed: the same capture].
         a.creature = b.creature_damage.is_some();
-        // A person's power attack: × its direction's fDamagePowerAttack…Bonus, as the
+        // A person's power attack: × fDamagePowerAttackBonus (#7064), as the
         // player's (combat-rules.md §10.1); a creature's deals its usual damage.
         let power = b.anim.filter(|_| b.creature_damage.is_none()).and_then(fnv_combat::melee::PowerDir::of_group).map_or(1.0, |d| d.damage(&c.rules));
         // The player's tweak: NPCs' weapons hit as if whole [design: docs/design/tweaks.md].
