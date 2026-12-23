@@ -5431,17 +5431,17 @@ mod tests {
                         fnv_game::use_weapon::WeaponUse::of_script(None, None, ENEMY, 1, false, false, true, true, None),
                     );
                 }
-                let step_mode = if mode == 3 { StepMode::Wait } else { StepMode::Live };
+                let quiet = mode == 3;
                 let mut open = Passed;
                 // Still in Combat: early return preserves combat backoff and failure count.
-                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, step_mode);
+                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, quiet);
                 assert_eq!(ai.agents[&ACTOR].no_way_to, Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)), "mode {mode}");
                 assert_eq!(ai.agents[&ACTOR].reach_fails, Some((ENEMY, 1)), "mode {mode}");
                 assert_eq!(ai.agents[&ACTOR].follow_no_way, Some(follow), "mode {mode}");
 
                 // Transition to Normal under the same early return: clears combat retry once.
                 game.awareness.actors.get_mut(&ACTOR).unwrap().state = fnv_game::awareness::State::Normal;
-                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, step_mode);
+                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, quiet);
                 assert_eq!(ai.agents[&ACTOR].no_way_to, None, "mode {mode}");
                 assert_eq!(ai.agents[&ACTOR].reach_fails, None, "mode {mode}");
                 assert!(!ai.agents[&ACTOR].was_in_combat, "mode {mode}");
@@ -5450,7 +5450,7 @@ mod tests {
                 // Staying in Normal afterwards preserves scripted melee `no_way_to` across
                 // subsequent updates (no repeated unconditional wipe).
                 ai.agents.get_mut(&ACTOR).unwrap().no_way_to = Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS));
-                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, step_mode);
+                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, quiet);
                 assert_eq!(ai.agents[&ACTOR].no_way_to, Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS)), "mode {mode}");
             });
         }
