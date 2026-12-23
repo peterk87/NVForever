@@ -2292,6 +2292,16 @@ upstream bounds transform-propagation worker count and empty-queue spinning.
 Source: crates.io `bevy_transform` 0.20.1, archive SHA-256
 `ef20be97ccdd905cc3f9b66dbea1108ac6bffb1bb9cf9d0b44acd057d10116e9`.
 
+NVForever opaque occupancy experiment. In an allocator with capacity 512 and
+partially bound arrays, NVF_OPAQUE_SLAB_LIMIT=128, 256 or 384 caps new placements
+in pool 0 only. One large material can still occupy its own empty slab. The
+declared layout, shaders, array padding, texture tracking, initialization and
+validation are unchanged. With phase pooling off, pool 0 holds all phases so
+test with the default phase pooling. All other values preserve normal sizing.
+NVF_SLAB_CENSUS=1 adds occupancy to render stress samples. Each tuple lists the
+number of slabs, live materials, texture slots and occupied texture slots for
+the opaque, masked, transparent and remaining pools, respectively.
+
 ## wgpu-hal 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
 
 wgpu's Vulkan backend, for NVIDIA low latency (`VK_NV_low_latency2`,

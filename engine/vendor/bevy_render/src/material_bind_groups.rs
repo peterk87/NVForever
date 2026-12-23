@@ -115,6 +115,10 @@ pub struct MaterialBindGroupBindlessAllocator {
     /// This corresponds to `SLAB_CAPACITY` in the `#[bindless(SLAB_CAPACITY)]`
     /// attribute, when deriving `AsBindGroup`.
     slab_capacity: u32,
+    // Placement only. The descriptor, binding array layout and padding limit
+    // always come from slab_capacity. Defaults to the same value.
+    nvf_opaque_limit: u32,
+    nvf_partial_arrays: bool,
 }
 
 /// A single bind group and the bookkeeping necessary to allocate into it.
@@ -807,6 +811,28 @@ impl MaterialBindGroupAllocator {
         }
     }
 
+    /// NVForever test aid. Report actual pool occupancy and texture-array
+    /// lengths before fallback padding. Counts include holes in the arrays.
+    pub fn nvf_slab_census(&self) -> String {
+        let Self::Bindless(a) = self else {
+            return String::from("nonbindless");
+        };
+        let mut pools = [(0_usize, 0_u64, 0_usize, 0_usize); 4];
+        for slab in &a.slabs {
+            let counts = &mut pools[usize::from(slab.pool.min(3))];
+            counts.0 += 1;
+            counts.1 += u64::from(slab.live_allocation_count);
+            for array in slab.textures.values() {
+                counts.2 += array.bindings.len();
+                counts.3 += array.bindings.iter().flatten().count();
+            }
+        }
+        format!(
+            "layout={} opaque={} partial={} pools={pools:?}",
+            a.slab_capacity, a.nvf_opaque_limit, a.nvf_partial_arrays
+        )
+    }
+
     /// Get number of allocated slabs for bindless material, returns 0 if it is
     /// [`Self::NonBindless`].
     pub fn slab_count(&self) -> usize {
@@ -1022,6 +1048,21 @@ where
     }
 }
 
+// Slabs without partially bound arrays still need the full fallback padding.
+// Splitting those only increases descriptor work. Leave small device limits,
+// standard materials, invalid overrides and unrequested configurations alone.
+fn nvf_opaque_limit(capacity: u32, partial: bool, requested: Option<&str>) -> u32 {
+    if !partial || capacity != 512 {
+        return capacity;
+    }
+    match requested.map(str::trim) {
+        Some("128") => 128,
+        Some("256") => 256,
+        Some("384") => 384,
+        _ => capacity,
+    }
+}
+
 impl MaterialBindGroupBindlessAllocator {
     /// Creates a new [`MaterialBindGroupBindlessAllocator`] managing the data
     /// for a single bindless material.
@@ -1051,15 +1092,26 @@ impl MaterialBindGroupBindlessAllocator {
             })
             .collect();
 
+        let slab_capacity = slab_capacity
+            .expect("Non-bindless materials should use the non-bindless allocator")
+            .resolve();
+        let nvf_partial_arrays = render_device
+            .features()
+            .contains(WgpuFeatures::PARTIALLY_BOUND_BINDING_ARRAY);
+        let nvf_opaque_limit = nvf_opaque_limit(
+            slab_capacity,
+            nvf_partial_arrays,
+            std::env::var("NVF_OPAQUE_SLAB_LIMIT").ok().as_deref(),
+        );
         MaterialBindGroupBindlessAllocator {
             label,
             slabs: vec![],
             bind_group_layout,
             bindless_descriptor,
             fallback_buffers,
-            slab_capacity: slab_capacity
-                .expect("Non-bindless materials should use the non-bindless allocator")
-                .resolve(),
+            slab_capacity,
+            nvf_opaque_limit,
+            nvf_partial_arrays,
         }
     }
 
@@ -1076,12 +1128,19 @@ impl MaterialBindGroupBindlessAllocator {
         unprepared_bind_group: &mut BindGroupBuilder,
         pool: u8,
     ) -> MaterialBindingId {
+        // Pool zero contains opaque materials when phase pooling is enabled.
+        // Keep the alpha mask and transparent pools together for draw ordering.
+        let limit = if pool == 0 {
+            self.nvf_opaque_limit
+        } else {
+            self.slab_capacity
+        };
         for (slab_index, slab) in self.slabs.iter_mut().enumerate() {
             if slab.pool != pool {
                 continue;
             }
             trace!("Trying to allocate in slab {}", slab_index);
-            if let Ok(slot) = slab.try_allocate(unprepared_bind_group, self.slab_capacity) {
+            if let Ok(slot) = slab.try_allocate(unprepared_bind_group, limit) {
                 return MaterialBindingId {
                     group: MaterialBindGroupIndex(slab_index as u32),
                     slot,
@@ -1100,7 +1159,7 @@ impl MaterialBindGroupBindlessAllocator {
             .slabs
             .last_mut()
             .expect("We just pushed a slab")
-            .try_allocate(unprepared_bind_group, self.slab_capacity)
+            .try_allocate(unprepared_bind_group, limit)
         else {
             panic!("An allocation into an empty slab should always succeed")
         };
@@ -3866,6 +3925,53 @@ mod tests {
             }
             slab.free(keeper, &descriptor);
             assert_eq!(slab.allocated_resource_count, 0);
+        }
+
+        #[test]
+        fn capacity_override_only_affects_the_512_slot_partial_layout() {
+            for (value, expected) in [
+                ("128", 128), (" 256 ", 256), ("384", 384), ("512", 512),
+                ("320", 512), ("4096", 512), ("", 512), ("0", 512),
+            ] {
+                assert_eq!(nvf_opaque_limit(512, true, Some(value)), expected);
+                assert_eq!(nvf_opaque_limit(512, false, Some(value)), 512);
+                assert_eq!(nvf_opaque_limit(64, true, Some(value)), 64);
+                assert_eq!(nvf_opaque_limit(2048, true, Some(value)), 2048);
+            }
+            assert_eq!(nvf_opaque_limit(512, true, None), 512);
+        }
+
+        #[test]
+        fn opaque_fill_limit_preserves_other_pools_and_reuses_freed_slots() {
+            let (device, _queue) = create_dummy_device();
+            let (descriptor, _) = texture_slab();
+            let mut a = MaterialBindGroupBindlessAllocator::new(
+                &device,
+                "occupancy",
+                descriptor,
+                BindGroupLayoutDescriptor::new("occupancy", &[]),
+                Some(BindlessSlabResourceLimit::Custom(16)),
+            );
+            a.nvf_opaque_limit = 2;
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let (x, y, z) = (view(&device), view(&device), view(&device));
+            let make = |v: &TextureView| material([v, v, v], &sampler);
+            let first = a.allocate_unprepared_in_pool(&mut make(&x), 0);
+            let other = a.allocate_unprepared_in_pool(&mut make(&y), 0);
+            let shared = a.allocate_unprepared_in_pool(&mut make(&x), 0);
+            assert_ne!(first.group, other.group);
+            assert_eq!(first.group, shared.group);
+            for pool in [1, 2] {
+                let x = a.allocate_unprepared_in_pool(&mut make(&x), pool);
+                let y = a.allocate_unprepared_in_pool(&mut make(&y), pool);
+                assert_eq!(x.group, y.group);
+                assert_ne!(x.group, first.group);
+            }
+            a.free(first);
+            a.free(shared);
+            let replaced = a.allocate_unprepared_in_pool(&mut make(&z), 0);
+            assert_eq!(replaced.group, first.group);
+            assert_eq!(a.slab_capacity, 16);
         }
 
         #[test]

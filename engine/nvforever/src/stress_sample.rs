@@ -211,6 +211,9 @@ fn render_census(
     info!("stress render: gpu images {}; {}", images.iter().count(), listed.join("; "));
     if let Some(a) = allocators.as_deref().and_then(|a| a.get(&std::any::TypeId::of::<nvf_assets::NifMaterial>())) {
         info!("stress render: nif material slabs {}, resources in them {}", a.slab_count(), a.allocations());
+        if std::env::var("NVF_SLAB_CENSUS").is_ok_and(|v| v == "1") {
+            info!("stress render: nif slab occupancy {}", a.nvf_slab_census());
+        }
     }
 }
 
