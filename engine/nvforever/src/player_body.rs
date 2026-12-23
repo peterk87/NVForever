@@ -1107,6 +1107,8 @@ type Overrides = Arc<HashMap<String, Vec<String>>>;
 #[cfg(test)]
 mod override_prefetch_tests;
 
+mod weapon_clips_ahead;
+
 #[derive(Default)]
 struct PlayerOverrides {
     paths: Vec<String>,
@@ -2717,6 +2719,7 @@ impl Plugin for PlayerBodyPlugin {
             .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
             .add_systems(Update, keep_hotkey_weapons.run_if(bevy::time::common_conditions::on_real_timer(std::time::Duration::from_secs(1))))
+            .add_systems(Update, weapon_clips_ahead::read_ahead.run_if(bevy::time::common_conditions::on_real_timer(weapon_clips_ahead::GAP)))
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
             .add_systems(
