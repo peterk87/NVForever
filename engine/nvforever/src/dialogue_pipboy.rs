@@ -455,8 +455,9 @@ fn prepare(
     let Some((camera_transform, aim, near, far)) = fit(&glass, &all, display.x/display.y) else { return; };
     let size = display.ceil().as_uvec2();
     if size.x == 0 || size.y == 0 || size.max_element() > 8192 { return; }
-    let mut image = Image::new_fill(Extent3d {width:size.x,height:size.y,depth_or_array_layers:1},
-        TextureDimension::D2, &[0,0,0,0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(Extent3d {width:size.x,height:size.y,depth_or_array_layers:1},
+        TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = models.images.add(image);
     let layer = RenderLayers::layer(LAYER);

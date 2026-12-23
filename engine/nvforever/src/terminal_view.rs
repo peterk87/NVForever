@@ -289,7 +289,8 @@ fn spawn_monitor(
         (Vec3::new(0.0, -DISTANCE, -DROP), Vec3::new(0.0, 0.0, -DROP), 200.0)
     };
 
-    let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = models.images.add(image);
     let layer = RenderLayers::layer(layer_index);

@@ -972,7 +972,8 @@ fn build(commands: &mut Commands, models: &mut ModelCtx, window: Option<&Window>
     // A card's rounded outline (`crate::card_shape`): the pictures' own corners are opaque.
     let card_mesh = models.meshes.add(crate::card_shape::card_mesh(Vec2::ONE, 0.0, true));
     let size = window.map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
-    let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 255], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = models.images.add(image);
     let to = |p: Vec3| PLACE + nvf_play::space::to_bevy(p.to_array());

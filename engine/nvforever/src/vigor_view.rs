@@ -143,7 +143,8 @@ fn image_size(window: &Query<&Window, With<PrimaryWindow>>) -> Extent3d {
 
 /// The camera, the lights and the full-screen node.
 fn spawn(commands: &mut Commands, images: &mut Assets<Image>, size: Extent3d, player: Entity, projection: &PerspectiveProjection) -> (Entity, Entity, Handle<Image>) {
-    let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = images.add(image);
     let layer = RenderLayers::layer(VIGOR_LAYER);
