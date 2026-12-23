@@ -150,6 +150,7 @@ struct RenderBegan(Option<Span>);
 /// The window's start and the swapchain totals then.
 #[derive(Resource)]
 struct Window {
+    upload_frame: u32,
     since: Instant,
     frames: u64,
     swapchain: (u64, u64, u64, u64),
@@ -166,7 +167,7 @@ impl Plugin for SyncLogPlugin {
         }
         sky_probe::install(app);
         app.init_resource::<MainBegan>()
-            .insert_resource(Window { since: Instant::now(), frames: 0, swapchain: bevy::render::view::SWAPCHAIN_WAITS.totals(), frame_end: None, frame_swapchain: bevy::render::view::SWAPCHAIN_WAITS.totals(), slow: 0 })
+            .insert_resource(Window { upload_frame: 0, since: Instant::now(), frames: 0, swapchain: bevy::render::view::SWAPCHAIN_WAITS.totals(), frame_end: None, frame_swapchain: bevy::render::view::SWAPCHAIN_WAITS.totals(), slow: 0 })
             .add_systems(First, main_begin.before(bevy::time::TimeSystems))
             .add_systems(Last, (main_end.before(crate::frame_pace::cap_rate), report.after(crate::frame_pace::cap_rate)));
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
@@ -188,6 +189,9 @@ impl Plugin for SyncLogPlugin {
         let Some(render) = app.get_sub_app_mut(RenderApp) else { return };
         let Some(mut extract) = render.take_extract() else { return };
         render.set_extract(move |main_world, render_world| {
+            // The render world has returned to the main thread. Stamp exactly the
+            // main frame being extracted for the next preparation pass.
+            bevy::render::texture::nvf_tag_uploads(main_world.resource::<Window>().upload_frame);
             let began = Span::now();
             extract(main_world, render_world);
             EXTRACT.add(began);
@@ -242,6 +246,7 @@ fn report(
     #[cfg(target_os = "linux")] began: Res<MainBegan>,
 ) {
     // FrameCount also changes in Last. Keep exactly the ID reported below.
+    window.upload_frame = frame.0;
     if let Some(mut stamp) = stamp { stamp.0 = frame.0; }
     window.frames += 1;
     let Some(every) = *EVERY else { return };
@@ -300,5 +305,5 @@ fn report(
         secs * 1e3 / frames,
     );
     info!("sync slow frames: {} at least {} ms in the window", window.slow, *SLOW_MS);
-    *window = Window { since: now, frames: 0, swapchain: sc, frame_end: Some(now), frame_swapchain: sc, slow: 0 };
+    *window = Window { upload_frame: frame.0, since: now, frames: 0, swapchain: sc, frame_end: Some(now), frame_swapchain: sc, slow: 0 };
 }

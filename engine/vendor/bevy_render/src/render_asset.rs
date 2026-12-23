@@ -16,6 +16,15 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use thiserror::Error;
 
+/// Optional diagnostics from one execution of the render asset preparation system.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug)]
+pub enum NvfUploadPhase {
+    Begin(Option<usize>),
+    Fresh,
+    End { pending: usize, planned: bool },
+}
+
 #[derive(Debug, Error)]
 pub enum PrepareAssetError<E: Send + Sync + 'static> {
     #[error("Failed to prepare asset")]
@@ -111,6 +120,11 @@ pub trait RenderAsset: Send + Sync + 'static + Sized {
     fn nvf_counted(_source_asset: &Self::SourceAsset) -> bool {
         false
     }
+
+    /// NVForever: observe preparation without taking ownership of any asset.
+    #[doc(hidden)]
+    #[inline]
+    fn nvf_upload_phase(_param: &mut SystemParamItem<Self::Param>, _event: NvfUploadPhase) {}
 
     /// NVForever: prepare at most one deferred upload in the background.
     /// The staged item must be charged by bytes and keep its original id.
@@ -534,6 +548,7 @@ pub fn prepare_assets<A: RenderAsset>(
     };
 
     let mut param = param.into_inner();
+    A::nvf_upload_phase(&mut param, NvfUploadPhase::Begin(bpf.max_bytes));
     let queued_assets = core::mem::take(&mut prepare_next_frame.assets);
     let mut stage = prepare_next_frame.staged.take();
     for (id, mut extracted_asset) in queued_assets {
@@ -596,6 +611,7 @@ pub fn prepare_assets<A: RenderAsset>(
     // NVForever texture view swap: an asset type that keeps its previous form
     // while the new one is deferred leaves it in `render_assets` here; the queued
     // path above then finds it with `get` and `insert` replaces it.
+    A::nvf_upload_phase(&mut param, NvfUploadPhase::Fresh);
     let keep_previous = A::keep_previous_while_deferred();
     for (id, extracted_asset) in extracted_assets.extracted.drain(..) {
         // we remove previous here to ensure that if we are updating the asset then
@@ -658,6 +674,14 @@ pub fn prepare_assets<A: RenderAsset>(
             &mut prepare_next_frame.assets, &render_assets, bpf.max_bytes, &mut param,
         );
     }
+
+    A::nvf_upload_phase(
+        &mut param,
+        NvfUploadPhase::End {
+            pending: prepare_next_frame.assets.len(),
+            planned: prepare_next_frame.staged.is_some(),
+        },
+    );
 
     if bpf.exhausted() && !prepare_next_frame.assets.is_empty() {
         debug!(

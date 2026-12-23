@@ -151,6 +151,13 @@ impl RenderAsset for GpuImage {
         true
     }
 
+    fn nvf_upload_phase(
+        param: &mut SystemParamItem<Self::Param>,
+        event: crate::render_asset::NvfUploadPhase,
+    ) {
+        param.4.probe.phase(event);
+    }
+
     fn nvf_stage(
         next: &mut [(AssetId<Image>, Image)],
         prepared: &crate::render_asset::RenderAssets<Self>,
@@ -198,6 +205,11 @@ impl RenderAsset for GpuImage {
                 let (block_width, block_height) =
                     image.texture_descriptor.format.block_dimensions();
 
+                _next.probe.write(
+                    image.texture_descriptor.label,
+                    data.len(),
+                    upload_probe::Route::Update,
+                );
                 // queue copy
                 render_queue.write_texture(
                     prev.texture.as_image_copy(),
@@ -219,6 +231,15 @@ impl RenderAsset for GpuImage {
             // reuse previous texture
             prev.texture.clone()
         } else if let Some(data) = upload {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let mode = if staged.is_some() {
+                upload_probe::Route::Staged
+            } else {
+                upload_probe::Route::Create
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let mode = upload_probe::Route::Create;
+            _next.probe.write(image.texture_descriptor.label, data.len(), mode);
             let standard = || render_device.create_texture_with_data(
                 render_queue,
                 &image.texture_descriptor,
@@ -583,10 +604,16 @@ mod tests {
     }
 }
 
+#[path = "upload_probe.rs"]
+mod upload_probe;
+#[doc(hidden)]
+pub use upload_probe::nvf_tag_uploads;
+
 /// Render-system local state. No device allocation or worker unless requested.
 #[doc(hidden)]
 #[derive(Default)]
 pub struct NvfImageStage {
+    probe: upload_probe::Probe,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pool: Option<ahead::Pool>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -902,6 +929,9 @@ mod ahead {
         let pool = state.pool.as_ref()?;
         let limit = limit?;
         if next.is_empty() || !pool.idle.load(Ordering::Acquire) {
+            if let Some(f) = &mut state.probe.line {
+                f.busy = !next.is_empty();
+            }
             return None;
         }
         let mut prefix: usize = 0;
@@ -933,8 +963,14 @@ mod ahead {
                 .is_err()
             {
                 // Worker exited. The failed send has already dropped the other Arc.
+                if let Some(f) = &mut state.probe.line {
+                    f.failed = true;
+                }
                 image.data = Some(Arc::unwrap_or_clone(bytes));
                 return None;
+            }
+            if let Some(f) = &mut state.probe.line {
+                f.sent = len;
             }
             let receiver = Mutex::new(response);
             return Some(NvfStaged {
@@ -947,11 +983,37 @@ mod ahead {
                     // the worker has its own reference to it.
                     reclaim.store(true, Ordering::Release);
                     let response = receiver.into_inner().unwrap_or_else(|e| e.into_inner());
-                    if args.2.id() == epoch
-                        && let Ok(Some(ticket)) =
-                            response.recv_timeout(std::time::Duration::from_micros(750))
-                    {
-                        args.4.prepared = ticket.complete(&bytes);
+                    if args.2.id() == epoch {
+                        let start = args.4.probe.line.as_ref().map(|_| std::time::Instant::now());
+                        let answer = response.recv_timeout(std::time::Duration::from_micros(750));
+                        if let (Some(f), Some(t)) = (&mut args.4.probe.line, start) {
+                            f.wait_us = t.elapsed().as_micros();
+                        }
+                        match answer {
+                            Ok(Some(ticket)) => {
+                                let filled = ticket.filled;
+                                let copy = start.map(|_| std::time::Instant::now());
+                                args.4.prepared = ticket.complete(&bytes);
+                                let complete = args.4.prepared.is_some();
+                                if let (Some(f), Some(t)) = (&mut args.4.probe.line, copy) {
+                                    f.suffix_us = t.elapsed().as_micros();
+                                    if complete {
+                                        f.worker = filled;
+                                        f.suffix = bytes.len() - filled;
+                                    } else {
+                                        f.failed = true;
+                                    }
+                                }
+                            }
+                            other => {
+                                if let Some(f) = &mut args.4.probe.line {
+                                    f.timeout = matches!(other, Err(mpsc::RecvTimeoutError::Timeout));
+                                    f.failed = !f.timeout;
+                                }
+                            }
+                        }
+                    } else if let Some(f) = &mut args.4.probe.line {
+                        f.failed = true;
                     }
                     match Arc::try_unwrap(bytes) {
                         Ok(data) => source.data = Some(data),

@@ -838,6 +838,7 @@ pub struct DistantState {
     dying: Vec<Entity>,
     listing: HashMap<Grid, Task<CellList>>,
     listed: HashMap<Grid, Arc<CellList>>,
+    list_bounds: Option<(Grid, i32, i32)>,
     /// Lists came in since the budget was last fitted.
     lists_changed: bool,
     /// The budget's fit wanted (the centre moved, lists came in) and the one running on a
@@ -945,6 +946,7 @@ impl DistantState {
         self.rebuild.clear();
         // Freed on the read pool: a whole reach's lists took over a millisecond of the
         // frame a door was crossed in.
+        self.list_bounds = None;
         let lists = (std::mem::take(&mut self.listing), std::mem::take(&mut self.listed));
         if !lists.0.is_empty() || !lists.1.is_empty() {
             nvf_assets::read_pool::read_pool().spawn(async move { drop(lists) }).detach();
@@ -1200,6 +1202,7 @@ pub fn stream(
         } else {
             st.listing.clear();
             st.listed.clear();
+            st.list_bounds = None;
         }
         st.judged = None;
     }
@@ -1555,7 +1558,7 @@ fn plan_cover<'a>(streamer: &'a Streamer, ring: &'a FullDetailRing) -> impl Fn(&
 /// ones kept, each cell's fade, the predecessors that go, then the cells and spawns that
 /// go, retired (hidden now, despawned over the next frames).
 fn advance_cells(commands: &mut Commands, st: &mut DistantState, f: &CellFrame, want: &[Grid], cover: &dyn Fn(&Grid) -> Option<bool>) {
-    let mut leaving = false;
+    let mut may_return = false;
     let mut gone: Vec<Grid> = Vec::new();
     for (c, s) in &mut st.cells {
         let k = steps(*c, f.centre);
@@ -1578,10 +1581,12 @@ fn advance_cells(commands: &mut Commands, st: &mut DistantState, f: &CellFrame, 
                 }
             }
         }
-        leaving |= s.leaving;
+        // distant_cells excludes the inner square and never extends beyond reach.
+        // Ordinary departures outside that square cannot be wanted this frame.
+        may_return |= s.leaving && k > f.inner && k <= f.reach;
     }
-    // Only a departure can be cancelled by the wanted list.
-    if leaving {
+    // On a possible reversal, keep the exact wanted list (including the corner cut).
+    if may_return {
         for c in want {
             if let Some(s) = st.cells.get_mut(c) {
                 s.leaving = false;
@@ -1775,6 +1780,18 @@ fn busy_reason(st: &DistantState, (stopped, ring_moving, loaded_fading, waiting)
     }
 }
 
+/// Each completed list was still in the keep square when polled and passes the inner
+/// check below. Empty lists come from the smaller wanted region with this inner radius.
+/// Between changes every insertion therefore satisfies the last retention test.
+fn retain_listed(st: &mut DistantState, centre: Grid, inner: i32, keep: i32) {
+    let bounds = (centre, inner, keep);
+    if st.list_bounds == Some(bounds) {
+        return;
+    }
+    st.listed.retain(|c, l| steps(*c, centre) <= keep && l.inner <= inner);
+    st.list_bounds = Some(bounds);
+}
+
 /// Start listing the wanted cells not listed (nearest first, [`MAX_LISTING`] at a time,
 /// only when `start`); take in the lists done; forget those far beyond the reach or read
 /// for a larger inner radius than now.
@@ -1782,7 +1799,7 @@ fn busy_reason(st: &DistantState, (stopped, ring_moving, loaded_fading, waiting)
 fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: Grid, inner: i32, start: bool, hide: &[String], vfs: &Arc<fnv_vfs::Vfs>, deadline: Instant) {
     let keep = st.reach + ahead() + KEEP_LISTS;
     st.listing.retain(|c, _| steps(*c, centre) <= keep);
-    st.listed.retain(|c, l| steps(*c, centre) <= keep && l.inner <= inner);
+    retain_listed(st, centre, inner, keep);
     let mut done = Vec::new();
     let mut begun = 0usize;
     st.listing.retain(|c, task| match check_ready(task) {
@@ -3403,6 +3420,52 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_returning_cell_reverses_its_fade_only_inside_the_wanted_disc() {
+        let mut st = DistantState::default();
+        let mut s = drawn_cell(12, None);
+        s.level = 0.5;
+        s.leaving = true;
+        st.cells.insert((8, 0), s);
+        let mut corner = drawn_cell(15, None);
+        corner.level = 0.5;
+        corner.leaving = true;
+        st.cells.insert((8, 8), corner);
+        let mut far = drawn_cell(10, None);
+        far.level = 0.5;
+        far.leaving = true;
+        st.cells.insert((10, 0), far);
+        let w = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &w);
+        let f = CellFrame { centre: (0, 0), inner: 3, reach: 8, shrank: false, fading: true, rate: 0.25, clamp_reach: 8 };
+        let want = distant_cells(f.centre, f.inner, f.reach);
+        advance_cells(&mut commands, &mut st, &f, &want, &|_| None);
+        assert!(!st.cells[&(8, 0)].leaving && st.cells[&(8, 0)].level == 0.75);
+        for c in [(8, 8), (10, 0)] {
+            assert!(st.cells[&c].leaving && st.cells[&c].level == 0.25);
+        }
+    }
+
+    #[test]
+    fn list_retention_tracks_the_centre_inner_radius_and_keep_distance() {
+        let mut st = DistantState::default();
+        for (x, inner) in [(-10, 2), (10, 2), (6, 3), (5, 1)] {
+            st.listed.insert((x, 0), Arc::new(CellList { inner, ..default() }));
+        }
+        retain_listed(&mut st, (0, 0), 3, 10);
+        st.listed.insert((4, 0), Arc::new(CellList { inner: 3, ..default() }));
+        retain_listed(&mut st, (0, 0), 3, 10);
+        assert_eq!(st.listed.len(), 5);
+        retain_listed(&mut st, (1, 0), 3, 10);
+        assert!(!st.listed.contains_key(&(-10, 0)));
+        retain_listed(&mut st, (1, 0), 3, 8);
+        assert!(!st.listed.contains_key(&(10, 0)));
+        retain_listed(&mut st, (1, 0), 2, 8);
+        assert_eq!(st.listed.len(), 1);
+        assert!(st.listed.contains_key(&(5, 0)));
     }
 
     #[test]
