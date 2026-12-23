@@ -693,6 +693,45 @@ impl<'w> UnsafeWorldCell<'w> {
         })
     }
 
+    /// NVForever: the parameter state was registered for precisely this T.
+    /// Derived resources use sparse storage. Keep all live world, entity
+    /// generation and component checks, without looking up T's descriptor.
+    ///
+    /// # Safety
+    /// The caller must have access to this resource, ensure the id was
+    /// registered for T in this world, and honor the usual aliasing rules.
+    #[inline]
+    pub(crate) unsafe fn nvf_param_with_ticks<T: Resource>(
+        self,
+        component_id: ComponentId,
+    ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
+        debug_assert_eq!(
+            self.components().get_info(component_id)?.type_id(),
+            Some(TypeId::of::<T>())
+        );
+        match T::STORAGE_TYPE {
+            // SAFETY: both branches inherit the caller's access. The id was
+            // registered for T, so this branch also selects the right storage.
+            StorageType::SparseSet => unsafe { self.nvf_sparse_resource(component_id) },
+            StorageType::Table => unsafe { self.get_resource_with_ticks(component_id) },
+        }
+    }
+
+    /// # Safety
+    /// See nvf_param_with_ticks. The resource must use sparse storage.
+    #[inline(never)]
+    unsafe fn nvf_sparse_resource(
+        self,
+        component_id: ComponentId,
+    ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
+        // SAFETY: the caller has access to this specific resource.
+        let entity = unsafe { self.resource_entities() }.get(component_id)?;
+        self.entities().get_spawned(entity).ok()?;
+        // SAFETY: the entity is live, and the caller ensures that its
+        // resource data and change ticks are not aliased incorrectly.
+        unsafe { self.fetch_sparse_set(component_id) }?.get_with_ticks(entity)
+    }
+
     // Shorthand helper function for getting the data and change ticks for a resource.
     /// # Safety
     /// It is the caller's responsibility to ensure that

@@ -719,9 +719,9 @@ unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        let (ptr, ticks) = world.get_resource_with_ticks(component_id).ok_or_else(|| {
-            SystemParamValidationError::invalid::<Self>("Resource does not exist")
-        })?;
+        // SAFETY: init_state registered T and init_access recorded its read.
+        let (ptr, ticks) = unsafe { world.nvf_param_with_ticks::<T>(component_id) }
+            .ok_or_else(|| SystemParamValidationError::invalid::<Self>("Resource does not exist"))?;
         Ok(Res {
             value: ptr.deref(),
             ticks: ComponentTicksRef {
@@ -774,19 +774,21 @@ unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T>
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
-        let value = world.get_resource_mut_by_id(component_id).ok_or_else(|| {
-            SystemParamValidationError::invalid::<Self>("Resource does not exist")
-        })?;
+        world.assert_allows_mutable_access();
+        // SAFETY: init_state registered T and init_access recorded its
+        // exclusive write. The Resource bound above requires Mutable.
+        let (ptr, cells) = unsafe { world.nvf_param_with_ticks::<T>(component_id) }
+            .ok_or_else(|| SystemParamValidationError::invalid::<Self>("Resource does not exist"))?;
+        // SAFETY: the parameter has exclusive access to both data and ticks.
+        let mut ticks = unsafe {
+            ComponentTicksMut::from_tick_cells(cells, system_meta.last_run, change_tick)
+        };
+        // ResMut has always left summary ticks to component queries.
+        ticks.summary_tick = None;
         Ok(ResMut {
-            value: value.value.deref_mut::<T>(),
-            ticks: ComponentTicksMut {
-                added: value.ticks.added,
-                changed: value.ticks.changed,
-                changed_by: value.ticks.changed_by,
-                last_run: system_meta.last_run,
-                this_run: change_tick,
-                summary_tick: None,
-            },
+            // SAFETY: the id belongs to T and access is unique for 'w.
+            value: unsafe { ptr.assert_unique().deref_mut::<T>() },
+            ticks,
         })
     }
 }
@@ -3391,5 +3393,55 @@ mod tests {
         system.initialize(&mut world);
 
         assert!(!system.is_send());
+    }
+}
+
+#[cfg(test)]
+mod nvf_resource_tests {
+    use crate::{prelude::*, resource::IsResource, system::SystemState};
+
+    #[derive(Resource)]
+    struct Sparse(u32);
+
+    #[derive(Component)]
+    struct InTable(u32);
+    impl Resource for InTable {}
+
+    #[test]
+    fn parameters_track_removal_reinsertion_and_change_ticks() {
+        let mut w = World::new();
+        let mut reads = SystemState::<Option<Res<Sparse>>>::new(&mut w);
+        let mut writes = SystemState::<ResMut<Sparse>>::new(&mut w);
+        assert!(reads.get(&w).unwrap().is_none());
+        assert!(writes.get_mut(&mut w).is_err());
+        for i in 0..64 {
+            w.spawn_empty();
+            w.insert_resource(Sparse(i));
+            let r = reads.get(&w).unwrap().unwrap();
+            assert_eq!(r.0, i);
+            assert!(r.is_added() && r.is_changed());
+            assert!(!reads.get(&w).unwrap().unwrap().is_changed());
+            writes.get_mut(&mut w).unwrap().0 += 1;
+            let r = reads.get(&w).unwrap().unwrap();
+            assert_eq!(r.0, i + 1);
+            assert!(r.is_changed() && !r.is_added());
+            assert_eq!(r.last_changed(), w.get_resource_ref::<Sparse>().unwrap().last_changed());
+            assert_eq!(w.remove_resource::<Sparse>().unwrap().0, i + 1);
+            assert!(reads.get(&w).unwrap().is_none());
+            assert!(writes.get_mut(&mut w).is_err());
+        }
+    }
+
+    #[test]
+    fn table_resource_still_uses_the_registered_storage() {
+        let mut w = World::new();
+        let id = w.register_component::<InTable>();
+        let entity = w.spawn((IsResource::new(id), InTable(12))).id();
+        let mut reads = SystemState::<Res<InTable>>::new(&mut w);
+        let mut writes = SystemState::<ResMut<InTable>>::new(&mut w);
+        assert_eq!(reads.get(&w).unwrap().0, 12);
+        writes.get_mut(&mut w).unwrap().0 += 7;
+        assert_eq!(w.get::<InTable>(entity).unwrap().0, 19);
+        assert!(reads.get(&w).unwrap().is_changed());
     }
 }
