@@ -110,9 +110,80 @@ impl Plugin for StressSamplePlugin {
         app.insert_resource(Samples { every, ..default() })
             .add_systems(First, sample.after(bevy::time::TimeSystems))
             .add_systems(Last, (report.in_set(nvf_assets::ExitReportSet), census, cache_census));
+        if std::env::var("NVF_RESOURCE_CENSUS").is_ok_and(|v| v == "1") {
+            app.add_systems(Last, resource_census::<false>);
+            if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+                render.add_systems(bevy::render::Render, resource_census::<true>.in_set(bevy::render::RenderSystems::Cleanup));
+            }
+        }
         if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render.add_systems(bevy::render::Render, render_census.in_set(bevy::render::RenderSystems::Cleanup));
         }
+    }
+}
+
+/// Approximate index space used by upstream one-row sparse resource tables.
+/// Every active resource is resolved through its current world. This counts
+/// live index spans, excluding capacity, allocator rounding and empty sets.
+fn resource_rows(world: &World) -> (usize, usize, usize, usize, usize) {
+    let mut resources = 0;
+    let mut one = 0;
+    let mut late = 0;
+    let mut slots = 0;
+    let mut high = 0;
+    for (id, entity) in world.resource_entities().iter() {
+        // A removed resource can leave its empty holder registered.
+        if !world.get_entity(entity).is_ok_and(|e| e.contains_id(id)) {
+            continue;
+        }
+        resources += 1;
+        let Some(set) = world.storages().sparse_sets.get(id) else { continue };
+        if set.len() != 1 || !set.contains(entity) {
+            continue;
+        }
+        let index = entity.index().index() as usize;
+        one += 1;
+        late += usize::from(index >= 8192);
+        high = high.max(index);
+        slots += index + 1;
+    }
+    (resources, one, late, high, slots * size_of::<Option<bevy::ecs::storage::TableRow>>())
+}
+
+fn resource_census<const RENDER: bool>(world: &World, mut last: Local<Option<Instant>>) {
+    let now = Instant::now();
+    if last.is_some_and(|t| now.duration_since(t).as_secs_f32() < 10.) {
+        return;
+    }
+    *last = Some(now);
+    let (total, one, late, high, bytes) = resource_rows(world);
+    let label = if RENDER { "render" } else { "main" };
+    info!("resource census: {label} {total} resources, {one} sparse singletons, {late} above 8191, max {high}, {bytes} index bytes");
+}
+
+#[cfg(test)]
+mod resource_census_tests {
+    use super::*;
+
+    #[derive(Resource)]
+    struct LateResource;
+
+    #[test]
+    fn census_uses_live_indices_and_forgets_a_removed_resource() {
+        let mut world = World::new();
+        for _ in 0..8192 {
+            world.spawn_empty();
+        }
+        let before = resource_rows(&world);
+        world.insert_resource(LateResource);
+        let after = resource_rows(&world);
+        assert_eq!(after.0, before.0 + 1);
+        assert_eq!(after.1, before.1 + 1);
+        assert_eq!(after.2, before.2 + 1);
+        assert!(after.3 >= 8192);
+        assert!(after.4 >= before.4 + 8193 * size_of::<Option<bevy::ecs::storage::TableRow>>());
+        world.remove_resource::<LateResource>();
+        assert_eq!(resource_rows(&world), before);
     }
 }
 
