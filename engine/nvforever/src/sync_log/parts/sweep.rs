@@ -1,12 +1,16 @@
 //! Rotating per-system coverage in the plain single-threaded main schedules.
 //! Enable with NVF_SYNC_SWEEP=1, NVF_SYNC_LOG=1, NVF_SYNC_LOG_SLOW_MS=0.01.
-//! One disjoint group per frame. Denominator = sampled frames, including gated
+//! Optional NVF_SWEEP_FOCUS=::tiles::,::menu:: selects systems by substring.
+//! Only these systems are wrapped and they are sampled on every frame. A single
+//! short event can be investigated this way. Otherwise, one disjoint group per frame. Denominator = sampled frames, including gated
 //! frames where a system did no work. System conditions themselves are outside
 //! the wrapper. Preserve their cost and the scheduling overhead as a residual.
 use super::*;
 use std::sync::atomic::AtomicUsize;
 
 const WIDTH: usize = 32;
+// Rotating group IDs are in 0..WIDTH. usize::MAX means no selection yet.
+const EVERY_FRAME: usize = WIDTH;
 static PICK: AtomicUsize = AtomicUsize::new(usize::MAX);
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -31,7 +35,15 @@ impl Sweep {
         }
     }
 
-    fn start(&mut self) {
+    fn focused(count: usize, seed: u32) -> Self {
+        Self {
+            pick: EVERY_FRAME,
+            costs: vec![[Cost::default(); 2]; count],
+            ..Self::new(0, seed)
+        }
+    }
+
+    fn rotate(&mut self) {
         if self.turn == WIDTH {
             // Shuffle every epoch. A system gated at 2/4/8-frame intervals
             // must not be measured exclusively in one phase forever.
@@ -46,6 +58,12 @@ impl Sweep {
         }
         self.pick = self.order[self.turn];
         self.turn += 1;
+    }
+
+    fn start(&mut self) {
+        if self.pick != EVERY_FRAME {
+            self.rotate();
+        }
         self.costs.fill([Cost::default(); 2]);
         self.timer = Cost::default();
         let start = Span::now();
@@ -53,13 +71,14 @@ impl Sweep {
     }
 
     fn line(&self, frame: u32) -> String {
+        let (stride, group) = if self.pick == EVERY_FRAME { (1, 0) } else { (WIDTH, self.pick) };
         let mut text = format!(
             "sync sweep: frame {frame} group {} timer {}/{}",
-            self.pick, self.timer.cpu, self.timer.wall
+            group, self.timer.cpu, self.timer.wall
         );
         for (i, [run, apply]) in self.costs.iter().enumerate() {
             if run.calls + apply.calls != 0 {
-                let key = i * WIDTH + self.pick;
+                let key = i * stride + group;
                 let _ = write!(
                     text,
                     " {key}={}/{}/{}/{}/{}/{}",
@@ -88,14 +107,17 @@ pub(super) fn start() {
 
 #[inline]
 pub(super) fn selected(id: usize) -> bool {
-    id < TARGETS.len() || (id - TARGETS.len()) % WIDTH == PICK.load(Relaxed)
+    let pick = PICK.load(Relaxed);
+    id < TARGETS.len() || pick == EVERY_FRAME || (id - TARGETS.len()) % WIDTH == pick
 }
 
 pub(super) fn add(id: usize, kind: usize, start: Span) {
     CURRENT.with(|s| {
         if let Some(q) = s.borrow_mut().as_mut() {
             let raw = id - TARGETS.len();
-            if raw % WIDTH == q.pick {
+            if q.pick == EVERY_FRAME {
+                q.costs[raw][kind].record(start);
+            } else if raw % WIDTH == q.pick {
                 q.costs[raw / WIDTH][kind].record(start);
             }
         }
@@ -119,7 +141,7 @@ fn seed() -> u32 {
         .unwrap_or(0x48e2_e493)
 }
 
-fn wrap_all(world: &mut World) -> Vec<(&'static str, String)> {
+fn wrap_matching(world: &mut World, focus: &[&str]) -> Vec<(&'static str, String)> {
     let mut names = Vec::new();
     let Some(mut schedules) = world.get_resource_mut::<Schedules>() else {
         return names;
@@ -148,8 +170,12 @@ fn wrap_all(world: &mut World) -> Vec<(&'static str, String)> {
             let Some(old) = systems.get_mut(key) else {
                 continue;
             };
+            let name = old.name().to_string();
+            if !focus.is_empty() && !focus.iter().any(|needle| name.contains(*needle)) {
+                continue;
+            }
             let id = TARGETS.len() + names.len();
-            names.push((tag, old.name().to_string()));
+            names.push((tag, name));
             let placeholder = SystemWithAccess::new(Box::new(IntoSystem::into_system(|| {})));
             let inner = std::mem::replace(old, placeholder);
             let deferred = inner.has_deferred();
@@ -165,18 +191,51 @@ fn wrap_all(world: &mut World) -> Vec<(&'static str, String)> {
 
 pub(super) fn install(world: &mut World) {
     let seed = seed();
-    let names = wrap_all(world);
-    info!("sync sweep: {} systems, {WIDTH} groups, seed {seed}, nanoseconds run_cpu/run_wall/apply_cpu/apply_wall/runs/applies", names.len());
+    let value = std::env::var("NVF_SWEEP_FOCUS").unwrap_or_default();
+    let focus: Vec<_> = value.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    let names = wrap_matching(world, &focus);
+    let (groups, sweep) = if focus.is_empty() {
+        (WIDTH, Sweep::new(names.len(), seed))
+    } else {
+        (1, Sweep::focused(names.len(), seed))
+    };
+    info!("sync sweep: {} systems, {groups} groups, seed {seed}, nanoseconds run_cpu/run_wall/apply_cpu/apply_wall/runs/applies", names.len());
     for (id, (stage, name)) in names.iter().enumerate() {
         info!("sync sweep key {id} {stage} {name}");
     }
-    CURRENT.with(|q| *q.borrow_mut() = Some(Sweep::new(names.len(), seed)));
+    CURRENT.with(|q| *q.borrow_mut() = Some(sweep));
     ENABLED.store(!names.is_empty(), Relaxed);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_costs_are_reported_every_frame_without_rotating_keys() {
+        let mut q = Sweep::focused(WIDTH + 2, 5);
+        for i in 0..70 {
+            q.start();
+            assert_eq!(q.pick, EVERY_FRAME);
+            assert!(!q.line(i).contains('='));
+            q.costs[WIDTH + 1][1].calls = 1;
+            let line = q.line(i);
+            assert!(line.contains("group 0 timer "));
+            assert!(line.ends_with(" 33=0/0/0/0/0/1"));
+        }
+    }
+
+    #[test]
+    fn only_the_named_system_is_wrapped_by_a_focus() {
+        fn focused_marker() {}
+        fn bypassed() {}
+        let mut app = App::new();
+        app.add_systems(Update, (bypassed, focused_marker));
+        let found = wrap_matching(app.world_mut(), &["::focused_marker", "never_matches"]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "update");
+        assert!(found[0].1.ends_with("::focused_marker"));
+    }
 
     #[test]
     fn one_measurement_opportunity_per_group_per_epoch() {
@@ -240,7 +299,7 @@ mod tests {
         app.edit_schedule(Update, |s| {
             s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new());
         });
-        let names = wrap_all(app.world_mut());
+        let names = wrap_matching(app.world_mut(), &[]);
         let keys = ["make", "read", "exclusive", "skip"].map(|tail| {
             names
                 .iter()
