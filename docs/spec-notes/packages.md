@@ -1478,7 +1478,10 @@ PLAYERLAYMINE 56; the other PLAYER… topics have none.
   is a resident in Combat, or the player while someone in Combat (not Alert or Lost: a
   search is no fight) fights it within 1,500 units of it. The player's teammates, those
   following someone (Follow, Accompany) and allies or friends of the fighter by faction
-  take a side and do not run. It runs from the middle of the fighters within 1,500
+  take a side and do not run. Nor does an actor made a helper in that fight (an assist
+  grudge or an ally's call, `social::helps_in`), from that moment, before its own combat
+  state starts; one made a helper while it runs stops running [design, #9221: a super
+  mutant ran from a protectron in the frame it took up the fight against it]. It runs from the middle of the fighters within 1,500
   units, not only the nearest, so as not to run into the fight's far side [design for
   each: review of #1216; tests `spectators_run_only_from_a_real_fight_and_not_the_players_side`].
   While it runs from the fight or watches it from its spot, GetCurrentAIProcedure reads 9

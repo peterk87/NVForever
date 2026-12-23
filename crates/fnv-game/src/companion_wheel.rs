@@ -40,7 +40,7 @@ use serde::Serialize;
 use crate::game::Game;
 
 /// The creature type Robot [documented: xEdit wbCreatureTypeEnum, 6].
-pub(crate) const ROBOT: i64 = 6;
+pub const ROBOT: i64 = 6;
 /// The master's Scrap Metal and Robotics Expert, by Editor ID [observed: FalloutNV.esm].
 pub(crate) const SCRAP_METAL: &str = "SpareParts";
 const ROBOTICS_EXPERT: &str = "RoboticsExpert";

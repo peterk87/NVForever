@@ -98,7 +98,9 @@
 //!   straight away: `crate::alert`) without entering a combat state; at its spot it
 //!   stands facing the fight, runs again (at most once per
 //!   [`SPECTATOR_REFLEE_SECONDS`]) if the fight comes as close again, and goes back to
-//!   its package once no fighter is within [`OBSERVE_DISTANCE`] [design].
+//!   its package once no fighter is within [`OBSERVE_DISTANCE`] [design]. One that has
+//!   taken up a side's fight ([`helps_in`]) is no spectator of it, and one made a helper
+//!   while it runs stops running [design, #9221].
 //!
 //! While two actors talk, and while an actor says hello or a SayTo line, they turn to
 //! whom they talk to (`Game::facings`, which says who turns; [hypothesis] for hellos and
@@ -333,6 +335,22 @@ fn fight_centre(fighters: &[(FormId, Place)], actor: FormId, at: Place) -> [f32;
 /// player "in a fight" in the visitor center, and Meyers ran from it and would not talk).
 fn foe_near(resident: Option<Place>, seen: Option<Place>, p: Place) -> bool {
     resident.or(seen).is_some_and(|f| f.space == p.space && dist(f.pos, p.pos) <= OBSERVE_DISTANCE)
+}
+
+/// Whether `actor` has been made a helper in the fight `fighter` is in: it holds a grudge
+/// for one of its sides (`Why::Assist`) or an ally's call to it (`Cause::Ally`), and
+/// `fighter` is the one helped, the one helped against, or fights either of them. Known
+/// from the moment it is asked, before its own combat state starts [design, #9221: a
+/// super mutant ran from a protectron as a spectator in the frame it took up the fight
+/// against it].
+fn helps_in(game: &Game, actor: FormId, fighter: FormId) -> bool {
+    use fnv_game::awareness::Cause;
+    use fnv_game::provocation::Why;
+    let fights = |a: FormId, b: FormId| game.awareness.get(a).is_some_and(|w| w.state.in_combat() && w.targets.contains_key(&b));
+    let in_it = |x: FormId| x == fighter || fights(fighter, x) || fights(x, fighter);
+    let grudges = game.provocations.grudges.range((actor, FormId(0))..=(actor, FormId(u32::MAX)));
+    grudges.filter_map(|((_, foe), g)| if let Why::Assist { victim } = g.why { Some([*foe, victim]) } else { None }).any(|sides| sides.into_iter().any(in_it))
+        || game.awareness.get(actor).is_some_and(|w| w.alarms.iter().any(|a| a.cause == Cause::Ally && a.expires > game.time && in_it(a.owner)))
 }
 
 /// Whether an actor is in the world and alive.
@@ -641,10 +659,10 @@ impl Ai {
     /// Whether `actor` takes a side in a fight of `fighter` rather than watching it: the
     /// player's teammates and those following someone (a Follow or Accompany package) for
     /// the player, and an ally or friend of the fighter by their factions (who will join
-    /// it) [design: review of #1216].
+    /// it) [design: review of #1216], and one already made a helper in it ([`helps_in`]).
     fn takes_sides(&self, game: &Game, actor: FormId, fighter: FormId) -> bool {
         let follows = self.agents.get(&actor).and_then(|a| a.package).and_then(|p| game.package_def(&p)).is_some_and(|d| matches!(d.ty, PackageType::Follow | PackageType::Accompany));
-        game.is_teammate(actor) || follows || fnv_game::functions::faction_relation(game, actor, fighter) >= 2
+        game.is_teammate(actor) || follows || helps_in(game, actor, fighter) || fnv_game::functions::faction_relation(game, actor, fighter) >= 2
     }
 
     /// Comments on a fight nearby, and spectators running from one too close (module
@@ -709,6 +727,11 @@ impl Ai {
         let a = &self.agents[&actor];
         let place = Place { space: a.walker.space, pos: a.walker.feet };
         match a.search {
+            Some(Search::Fleeing { from, .. } | Search::Fled { from, .. }) if helps_in(game, actor, from) => {
+                self.social.fleeing.remove(&actor);
+                self.search_over(game, nav, actor, "it takes a side in the fight it ran from");
+                false
+            }
             Some(Search::Fleeing { from, to, since }) => {
                 if a.activity != Activity::Travelling || now - since > FLEE_WALK_SECONDS {
                     let a = self.agents.get_mut(&actor).expect("listed");
@@ -725,7 +748,7 @@ impl Ai {
                 let player = goal::place_of_ref(game, FormId::PLAYER_REF);
                 let fighters = self.fighters(game, player);
                 match nearest_fighter(&fighters, actor, place) {
-                    Some((fighter, _, away)) if away <= SPECTATOR_FLEE_DISTANCE && now - set_off >= SPECTATOR_REFLEE_SECONDS => {
+                    Some((fighter, _, away)) if away <= SPECTATOR_FLEE_DISTANCE && now - set_off >= SPECTATOR_REFLEE_SECONDS && !helps_in(game, actor, fighter) => {
                         let at = fight_centre(&fighters, actor, place);
                         self.spectator_flee(game, nav, actor, fighter, at, away);
                     }

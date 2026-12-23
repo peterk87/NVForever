@@ -166,7 +166,8 @@
 //!   flank places for a group's gunmen, no shot while a friend stands in the line of
 //!   fire, and a step back from a target nearer than [`tactics::BACK_OFF_WITHIN`]
 //!   [design]; a short-reach gun's step back ends short of where it stops closing in
-//!   ([`tactics::back_off_band`], #2351).
+//!   ([`tactics::back_off_band`], #2351); a Foolhardy fighter, a robot or a slow creature
+//!   stands and fires at a melee target instead ([`tactics::stands_ground`], #9221).
 //! - **Moving while it fights**: it stays facing its target and strafes or backs away
 //!   (nvforever `residents`, `Core::aims`), so it fires on the move.
 //!
@@ -2624,6 +2625,34 @@ pub(crate) fn fight(
                         info!("npc combat: {name} leaves its cover (no cover for the next {:.0} s)", tactics::COVER_EVERY);
                     }
                 }
+                // Its target too near (the step back below): a launcher keeps clear of its
+                // own blast (§16); a short-reach gun ends its step back short of where it
+                // stops closing in (#2351).
+                let clearance = gun.map_or(0.0, |r| r.clearance());
+                let (within, until) = tactics::back_off_band(clearance, gun.map(|_| want.0), min_range);
+                let stepping = g.awareness.tactics.posts.get(&me).copied().filter(|p| p.kind == PostKind::BackOff);
+                let near = away < if stepping.is_some() { until } else { within };
+                // A creature with a melee arm strikes instead, unless its style is
+                // Ranged Only (`body_weapons`: it takes up no melee arm then).
+                let strikes = strikes_near.contains(&id) && !ranged_only;
+                // Only from a target it sees (`tactics::steps_back`, #8979).
+                let pressed = tactics::steps_back(near, sees) && !strikes;
+                // Foolhardy, a robot or a slow creature, it stands and fires at a melee
+                // target instead, and goes to no cover or flank either (#9221).
+                let stands = pressed && target_close && {
+                    let creature = g.creature_type(me);
+                    let run = residents.as_deref().filter(|r| r.runs(id)).map(|r| r.alert_speeds(me).run);
+                    let slow = creature == Some(fnv_game::companion_wheel::ROBOT) || creature.is_some() && run.is_some_and(|v| v <= tactics::SLOW_RUN);
+                    tactics::stands_ground(&tactics::Pressed { melee: target_close, foolhardy: g.is_foolhardy(me), slow, away, clearance, stepping: stepping.is_some() })
+                };
+                if stands && !t.stands {
+                    battle.stands += 1;
+                    info!("npc combat: {name} stands and fires at {target_name}, in melee {away:.0} units away: no step back");
+                }
+                t.stands = stands;
+                if stands {
+                    t.cover = None;
+                }
                 // Cover taken from a gunman that no longer fires at it follows its target.
                 if let Some(cv) = t.cover.as_mut() {
                     if cv.from != target.0 && !shooters.iter().any(|(k, _)| *k == cv.from) {
@@ -2653,7 +2682,7 @@ pub(crate) fn fight(
                         info!("npc combat: {name} leaves its cover to close in on {target_name}: beyond its weapon's reach ({shot_distance:.0} units)");
                     }
                 }
-                if t.use_cover && t.cover.is_none() {
+                if t.use_cover && t.cover.is_none() && !stands {
                     t.cover_search_in -= dt;
                     if t.cover_search_in <= 0.0 {
                         t.cover_search_in = tactics::COVER_RETRY;
@@ -2727,30 +2756,19 @@ pub(crate) fn fight(
                     }
                 }
                 // A step back from a target too near, before any cover or flank: it is on top of it.
-                {
-                    // A launcher keeps clear of its own blast (§16); a short-reach gun ends
-                    // its step back short of where it stops closing in (#2351).
-                    let (within, until) = tactics::back_off_band(gun.map_or(0.0, |r| r.clearance()), gun.map(|_| want.0), min_range);
-                    let current = g.awareness.tactics.posts.get(&me).copied().filter(|p| p.kind == PostKind::BackOff);
-                    let near = away < if current.is_some() { until } else { within };
-                    // A creature with a melee arm strikes instead, unless its style is
-                    // Ranged Only (`body_weapons`: it takes up no melee arm then).
-                    let strikes = strikes_near.contains(&id) && !ranged_only;
-                    // Only from a target it sees (`tactics::steps_back`, #8979).
-                    if tactics::steps_back(near, sees) && !barred(t, PostKind::BackOff) && !strikes {
-                        // On to the step it is taking; reached, another one.
-                        let at = match current.filter(|p| (p.at[0] - feet[0]).hypot(p.at[1] - feet[1]) >= tactics::AT_POST) {
-                            Some(p) => p.at,
-                            None => {
-                                if current.is_none() {
-                                    battle.back_offs += 1;
-                                    info!("npc combat: {name} steps back from {target_name}, {away:.0} units away (within {within:.0})");
-                                }
-                                tactics::back_off(feet, tfeet, tactics::BACK_OFF_STEP)
+                if pressed && !stands && !barred(t, PostKind::BackOff) {
+                    // On to the step it is taking; reached, another one.
+                    let at = match stepping.filter(|p| (p.at[0] - feet[0]).hypot(p.at[1] - feet[1]) >= tactics::AT_POST) {
+                        Some(p) => p.at,
+                        None => {
+                            if stepping.is_none() {
+                                battle.back_offs += 1;
+                                info!("npc combat: {name} steps back from {target_name}, {away:.0} units away (within {within:.0})");
                             }
-                        };
-                        want_post = Some(Post { at, kind: PostKind::BackOff, run: false });
-                    }
+                            tactics::back_off(feet, tfeet, tactics::BACK_OFF_STEP)
+                        }
+                    };
+                    want_post = Some(Post { at, kind: PostKind::BackOff, run: false });
                 }
                 // The line of fire: a comrade (or the player, when not its target) in the way;
                 // for the player's teammate, anyone who would not attack the player (#6310).
@@ -2807,7 +2825,7 @@ pub(crate) fn fight(
                 }
                 // Flank places for a group's gunmen not in cover.
                 // Out of reach it closes in straight, not round to a flank (§16).
-                if want_post.is_none() && mates.len() >= 2 && range_hold != Some(RangeHold::Far) && !barred(t, PostKind::Flank) {
+                if want_post.is_none() && !stands && mates.len() >= 2 && range_hold != Some(RangeHold::Far) && !barred(t, PostKind::Flank) {
                     t.flank_in -= dt;
                     let current = g.awareness.tactics.posts.get(&me).copied().filter(|p| p.kind == PostKind::Flank);
                     // Crouched to fire, it keeps the place it has (§14.2).
