@@ -128,7 +128,7 @@ fn made_user_trait(g: &mut Game, path: &str) -> Option<(TileId, usize)> {
 
 /// A trait's name as the tile holds it.
 pub(crate) fn trait_name(ui: &Ui, tile: TileId, k: usize) -> String {
-    ui.tile(tile).traits[k].name.clone()
+    ui.tile(tile).traits[k].name.to_string()
 }
 
 /// The gradual functions' tail `[start [end [duration [mode]]]]` on a trait: none stops
@@ -787,7 +787,7 @@ pub fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) ->
                         Value::Str(s) => XVal::Str(s.clone()),
                         other => XVal::Num(other.num()),
                     };
-                    entries.push((XKey::Str(tr.name.clone()), v));
+                    entries.push((XKey::Str(tr.name.to_string()), v));
                 }
                 XVal::Array(g.ext.new_array(ArrayKind::StringMap, entries))
             }

@@ -316,6 +316,7 @@ fn identical_row_programs_have_independent_state_and_edits() {
         tile.traits[tile.trait_index("user1").unwrap()].expr.clone().unwrap()
     };
     assert!(Arc::ptr_eq(&program(&ui, a), &program(&ui, b)));
+    assert!(Arc::ptr_eq(&ui.tile(a).traits[0].name, &ui.tile(b).traits[0].name));
     ui.set_trait(a, "user0", Value::Num(2.0));
     ui.set_trait(b, "user0", Value::Num(30.0));
     ui.update();

@@ -855,7 +855,7 @@ fn all_values(ui: &Ui) -> Vec<(String, String, String)> {
     let mut stack: Vec<_> = [ui.screen(), ui.strings(), ui.globals()].into_iter().chain(ui.menus()).collect();
     while let Some(id) = stack.pop() {
         for t in &ui.tile(id).traits {
-            out.push((ui.path_of(id), t.name.clone(), format!("{:?}", t.value)));
+            out.push((ui.path_of(id), t.name.to_string(), format!("{:?}", t.value)));
         }
         stack.extend(ui.tile(id).children.iter().copied());
     }

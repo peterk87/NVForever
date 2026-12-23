@@ -374,7 +374,7 @@ pub struct ConditionalTraitWrite<'a> {
 #[derive(Clone, Debug)]
 pub struct Trait {
     /// As the file writes it.
-    pub name: String,
+    pub name: Arc<str>,
     pub value: Value,
     /// The operators that work the value out, when it is not a plain value.
     /// Immutable operators can be shared by all rows of a template. Values,
@@ -402,7 +402,7 @@ pub struct Trait {
 }
 
 impl Trait {
-    fn new(name: String, value: Value, expr: Option<Arc<[Op]>>, changed: u64) -> Trait {
+    fn new(name: Arc<str>, value: Value, expr: Option<Arc<[Op]>>, changed: u64) -> Trait {
         Trait {
             name,
             value,
@@ -1469,13 +1469,13 @@ impl Ui {
         }
         // Hash a new XML trait once for both lookup and insertion.
         let key = trait_key(&e.name);
-        self.set_xml_field(tile, &e.name, key, value, expr.map(Arc::from), built_in_label);
+        self.set_xml_field(tile, Arc::from(e.name.as_str()), key, value, expr.map(Arc::from), built_in_label);
     }
 
     fn set_xml_field(
-        &mut self, tile: TileId, name: &str, key: u64, value: Value, expr: Option<Arc<[Op]>>, built_in_label: Option<String>,
+        &mut self, tile: TileId, name: Arc<str>, key: u64, value: Value, expr: Option<Arc<[Op]>>, built_in_label: Option<String>,
     ) {
-        let existing = self.tile(tile).trait_index_hashed(name, key);
+        let existing = self.tile(tile).trait_index_hashed(&name, key);
         let write_serial = self.next_write_serial();
         let slot = self.slot(tile).expect("a loaded tile");
         if let Some(k) = existing {
@@ -1489,7 +1489,7 @@ impl Ui {
                     self.gen += 1;
                     let gen = self.gen;
                     let old = &mut self.tiles[slot].traits[k];
-                    old.name = name.to_owned();
+                    old.name = name;
                     old.value = Value::default();
                     old.expr = Some(ops);
                     old.changed = gen;
@@ -1507,7 +1507,7 @@ impl Ui {
                 None => {
                     let differs = value.differs(&self.tiles[slot].traits[k].value);
                     let old = &mut self.tiles[slot].traits[k];
-                    old.name = name.to_owned();
+                    old.name = name;
                     old.value = value;
                     old.expr = None;
                     old.write_serial = write_serial;
@@ -1531,7 +1531,8 @@ impl Ui {
                 self.gen += 1;
                 let gen = self.gen;
                 let has_expr = expr.is_some();
-                let mut new = Trait::new(name.to_owned(), value, expr, gen);
+                let is_childcount = name.eq_ignore_ascii_case("childcount");
+                let mut new = Trait::new(name, value, expr, gen);
                 new.write_serial = write_serial;
                 new.built_in_label = built_in_label;
                 let idx = self.tiles[slot].traits.len() as u32;
@@ -1541,7 +1542,7 @@ impl Ui {
                     self.tiles[slot].expr_traits.push(idx);
                 }
                 self.tiles[slot].traits_shape += 1;
-                if name.eq_ignore_ascii_case("childcount") {
+                if is_childcount {
                     self.tiles[slot].explicit_childcount = true;
                 }
                 self.dirty = true;
@@ -2231,7 +2232,7 @@ impl Ui {
             Some(k) => k,
             None => {
                 let slot = self.slot(tile).expect("a loaded tile");
-                self.tiles[slot].traits.push(Trait::new(name.to_string(), Value::default(), None, 0));
+                self.tiles[slot].traits.push(Trait::new(Arc::from(name), Value::default(), None, 0));
                 self.tiles[slot].push_trait_hash(trait_key(name));
                 self.tiles[slot].traits_shape += 1;
                 if name.eq_ignore_ascii_case("childcount") {
@@ -3336,7 +3337,7 @@ struct RowTemplate {
 enum RowPart {
     Dynamic(Box<Element>),
     Child { kind: String, name: String, fields: usize, children: Vec<RowPart> },
-    Field { name: String, key: u64, value: Value, expr: Option<Arc<[Op]>> },
+    Field { name: Arc<str>, key: u64, value: Value, expr: Option<Arc<[Op]>> },
 }
 
 impl RowPart {
@@ -3361,7 +3362,7 @@ impl RowPart {
                     parts.push(Self::Dynamic(Box::new(e.clone())));
                     continue;
                 }
-                parts.push(Self::Field { name: e.name.clone(), key: trait_key(&e.name), value, expr: expr.map(Arc::from) });
+                parts.push(Self::Field { name: Arc::from(e.name.as_str()), key: trait_key(&e.name), value, expr: expr.map(Arc::from) });
             }
         }
         Some(parts)
@@ -3372,7 +3373,7 @@ impl RowPart {
             match part {
                 Self::Dynamic(e) => ui.put_trait(&MemSource::default(), parent, e),
                 Self::Field { name, key, value, expr } => {
-                    ui.set_xml_field(parent, name, *key, value.clone(), expr.clone(), None);
+                    ui.set_xml_field(parent, Arc::clone(name), *key, value.clone(), expr.clone(), None);
                 }
                 Self::Child { kind, name, fields, children } => {
                     let child = ui.new_tile(kind, first.take().unwrap_or(name), Some(parent), Origin::Code);
