@@ -1286,7 +1286,8 @@ packages, packages in no list, placed actors whose base lists packages).
   Angela's Dialogue package is current and only her greeting gives them back; REPCONN's
   HarlandResetTrigger uses ResetAI to have Harland greet again; #6807]), whether an actor
   running any other package chooses again as the conversation ends (NVForever: yes, by the
-  periodic choice's rules, so a Must Complete package still holds it [hypothesis, from the
+  periodic choice's rules, so a Must Complete package still holds it, and only when some
+  package is valid [hypothesis, from the
   data: Doctor Lesko's injection in Fallout 3's MS04 has no EvaluatePackage and a timer that
   leaves room for it only if he starts at once; #9605]), and whether "radius 0" tests the reference's box (the
   data says so, §2; the documentation does not).
