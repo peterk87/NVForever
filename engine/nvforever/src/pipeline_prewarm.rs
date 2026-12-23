@@ -17,9 +17,7 @@
 //! its pipelines ready: `Loading::settling`), before that frame's culling, so the first
 //! frame seen is culled. The camera's own settings make
 //! the view's key, so the variants asked for are those its later frames use; the sun's
-//! cascades see the meshes too, for the shadow variants. Meshes hidden otherwise (Visibility,
-//! a visibility range: the draw distance, LOD) stay hidden, so what lies beyond them is not
-//! warmed. The screen waits for these pipelines like the others (`world::loading_gate`).
+//! cascades see the meshes too, for the shadow variants. Explicitly hidden meshes stay hidden. The screen waits for these pipelines like the others (`world::loading_gate`).
 //! `NVF_PIPELINE_PREWARM=0` turns it off for comparing.
 //!
 //! What it gave at Novac [observed 2026-11-19, the same walk, NVF_PLAY_TEST_PIPELINE_DEFS=all]:
@@ -27,15 +25,15 @@
 //! and 43 instead of 45 after it. Those after it differ from the screen's in what the
 //! frustum does not decide: meshes coming within their visibility range as the player walks
 //! (the draw distance, the fade-in's dither, `VISIBILITY_RANGE_DITHER`), actors streamed in
-//! (`SKINNED`), and those meshes' material flags (`MAY_DISCARD`, `VERTEX_COLORS`). Widening
-//! the visibility ranges under the screen would reach them, but the game's own fade-in and
-//! draw distance drive those ranges (fade.rs, draw_distance.rs), so it is not done here.
+//! (`SKINNED`), and those meshes' material flags (`MAY_DISCARD`, `VERTEX_COLORS`).
+//! [design] Widen only during the CPU distance test. Extraction sees the original fade
+//! margins so non-abrupt ranges still specialize VISIBILITY_RANGE_DITHER.
 //!
 //! An entity given `NoFrustumCulling` by other code while marked would lose it at the end;
 //! none is (the game's own users add it when they spawn: particles, effects, the player's
 //! body, which this leaves alone).
 
-use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::visibility::{check_visibility_ranges, NoFrustumCulling, VisibilityRange};
 use bevy::prelude::*;
 use nvf_play::loading::Loading;
 use std::collections::HashSet;
@@ -64,14 +62,40 @@ impl Plugin for PipelinePrewarmPlugin {
         }
         // Before this frame's culling, so the frame the screen comes down on is culled
         // already (the marks' removal is applied at the sync point Bevy puts before it).
-        app.init_resource::<PrewarmState>()
+        app.init_resource::<SavedRanges>()
+            .init_resource::<PrewarmState>()
             .init_resource::<PrewarmPending>()
             .add_systems(
-            PostUpdate,
-            screen_up
-                .pipe(prewarm)
-                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
-        );
+                PostUpdate,
+                (
+                    // Core followers copy their parent's range. Let them finish before widening.
+                    (screen_up.pipe(prewarm), widen_ranges)
+                        .chain()
+                        .after(crate::solid_cores::CoreSystems)
+                        .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+                    restore_ranges.after(check_visibility_ranges),
+                ),
+            );
+    }
+}
+
+#[derive(Resource, Default)]
+struct SavedRanges(Vec<(Entity, VisibilityRange)>);
+
+fn widen_ranges(mut saved: ResMut<SavedRanges>, mut meshes: Query<(Entity, &mut VisibilityRange), With<Prewarmed>>) {
+    for (entity, mut range) in &mut meshes {
+        saved.0.push((entity, range.clone()));
+        let range = range.bypass_change_detection();
+        range.start_margin.start = range.start_margin.start.min(0.0);
+        range.end_margin.end = f32::MAX;
+    }
+}
+
+fn restore_ranges(mut saved: ResMut<SavedRanges>, mut meshes: Query<&mut VisibilityRange>) {
+    for (entity, original) in saved.0.drain(..) {
+        if let Ok(mut range) = meshes.get_mut(entity) {
+            *range.bypass_change_detection() = original;
+        }
     }
 }
 
@@ -216,6 +240,68 @@ fn prewarm_with_mode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_followers_copy_the_original_range_before_distance_culling() {
+        use bevy::camera::visibility::{VisibilityRangePlugin, VisibilitySystems};
+        #[derive(Resource, Default)]
+        struct Seen {
+            core: Option<VisibilityRange>,
+            culling: Option<VisibilityRange>,
+        }
+
+        let mut app = App::new();
+        app.add_plugins((VisibilityRangePlugin, PipelinePrewarmPlugin))
+            .insert_resource(Loading::starting_for_test(false))
+            .init_resource::<Seen>()
+            .add_systems(PostUpdate, (
+                (|mut seen: ResMut<Seen>, range: Single<&VisibilityRange>| seen.core = Some((*range).clone()))
+                    .in_set(crate::solid_cores::CoreSystems),
+                (|mut seen: ResMut<Seen>, range: Single<&VisibilityRange>| seen.culling = Some((*range).clone()))
+                    .in_set(VisibilitySystems::CheckVisibility)
+                    .before(check_visibility_ranges),
+            ));
+        let original = VisibilityRange { start_margin: 1.0..2.0, end_margin: 30.0..40.0, use_aabb: true };
+        let mesh = app.world_mut().spawn((Mesh3d::default(), original.clone())).id();
+        app.update();
+        let seen = app.world().resource::<Seen>();
+        assert!(seen.core.as_ref() == Some(&original));
+        assert_eq!(seen.culling.as_ref().unwrap().end_margin.end, f32::MAX);
+        assert!(app.world().get::<VisibilityRange>(mesh) == Some(&original));
+    }
+
+    #[test]
+    fn distant_dithered_meshes_pass_only_during_prewarm() {
+        use bevy::camera::visibility::{VisibilityRangePlugin, VisibleEntityRanges};
+        for settling in [false, true] {
+            let mut app = App::new();
+            app.add_plugins(VisibilityRangePlugin)
+                .init_resource::<SavedRanges>()
+                .init_resource::<PrewarmState>()
+                .insert_resource(Screen(true, false))
+                .add_systems(PostUpdate, (
+                    ((|s: Res<Screen>| (s.0, s.1)).pipe(prewarm), widen_ranges).chain().before(check_visibility_ranges),
+                    restore_ranges.after(check_visibility_ranges),
+                ));
+            let camera = app.world_mut().spawn(Camera::default()).id();
+            let original = VisibilityRange { start_margin: 1.0..3.0, end_margin: 20.0..25.0, use_aabb: true };
+            let mesh = app.world_mut().spawn((Mesh3d::default(), Transform::from_xyz(100.0, 0.0, 0.0), original.clone())).id();
+            app.world_mut().entity_mut(mesh).insert(GlobalTransform::from_xyz(100.0, 0.0, 0.0));
+            let other = app.world_mut().spawn((Mesh3d::default(), original.clone())).id();
+            let visible = |app: &App| app.world().resource::<VisibleEntityRanges>().entity_is_in_range_of_view(mesh, camera);
+            app.update();
+            assert!(visible(&app));
+            assert!(app.world().get::<VisibilityRange>(mesh) == Some(&original));
+            assert!(!app.world().get::<VisibilityRange>(mesh).unwrap().is_abrupt());
+            app.world_mut().despawn(other);
+            app.insert_resource(Screen(settling, settling));
+            app.update();
+            assert!(!visible(&app));
+            assert!(app.world().get::<VisibilityRange>(mesh) == Some(&original));
+            assert!(app.world().resource::<SavedRanges>().0.is_empty());
+            assert!(!app.world().entity(mesh).contains::<Prewarmed>());
+        }
+    }
 
     #[test]
     fn marks_meshes_while_the_screen_is_up_and_clears_them_after() {
