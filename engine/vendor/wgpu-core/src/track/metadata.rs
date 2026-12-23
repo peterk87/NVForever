@@ -35,7 +35,16 @@ impl<T: Clone> ResourceMetadata<T> {
     }
 
     pub(super) fn clear(&mut self) {
-        self.resources.clear();
+        // Only occupied slots can hold a resource. Empty them in index order,
+        // keeping the cleared None slots for the next pooled usage scope.
+        // remove() already clears the slot when it clears the corresponding bit.
+        if self.owned.all() {
+            self.resources.clear();
+        } else {
+            for index in iterate_bitvec_indices(&self.owned) {
+                self.resources[index] = None;
+            }
+        }
         self.owned.fill(false);
     }
 
@@ -196,13 +205,71 @@ fn iterate_bitvec_indices(ownership: &BitVec<usize>) -> impl Iterator<Item = usi
         .filter(|&(_, word)| word != 0)
         .flat_map(move |(word_index, mut word)| {
             let bit_start = word_index * BITS_PER_BLOCK;
-            let bit_end = (bit_start + BITS_PER_BLOCK).min(size);
-
-            (bit_start..bit_end).filter(move |_| {
-                let active = word & 0b1 != 0;
-                word >>= 1;
-
-                active
+            // Visit only set bits, from low to high. Keep the logical length
+            // check for the final partial block even when its padding is zero.
+            core::iter::from_fn(move || {
+                if word == 0 {
+                    return None;
+                }
+                let index = bit_start + word.trailing_zeros() as usize;
+                word &= word - 1;
+                (index < size).then_some(index)
             })
         })
+}
+
+#[cfg(test)]
+mod sparse_metadata_tests {
+    use super::*;
+    use alloc::sync::Arc;
+    use alloc::vec;
+
+    #[test]
+    fn owned_bits_are_visited_in_order_after_growing_and_truncating() {
+        let width = usize::BITS as usize;
+        let mut bits = BitVec::<usize>::default();
+        for size in [0, 1, width - 1, width, width + 1, 4 * width + 3, 2, 0, width] {
+            resize_bitvec(&mut bits, size);
+            for step in [1, 3, 7, width, width + 1] {
+                bits.fill(false);
+                for index in (0..size).step_by(step) {
+                    bits.set(index, true);
+                }
+                assert!(iterate_bitvec_indices(&bits).eq((0..size).step_by(step)));
+            }
+        }
+    }
+
+    #[test]
+    fn recycling_releases_removed_and_remaining_references_once() {
+        let width = usize::BITS as usize;
+        let mut metadata = ResourceMetadata::new();
+        let held = Arc::new(17);
+        let other = Arc::new(42);
+        metadata.set_size(3 * width + 1);
+        // SAFETY: all indices fit the table and are inserted before removal.
+        unsafe {
+            metadata.insert(width - 1, held.clone());
+            metadata.insert(width, other.clone());
+            metadata.insert(3 * width, held.clone());
+            metadata.remove(width);
+        }
+        assert_eq!(Arc::strong_count(&other), 1);
+        assert_eq!(metadata.owned_indices().collect::<Vec<_>>(), vec![width - 1, 3 * width]);
+        assert_eq!(Arc::strong_count(&held), 3);
+        metadata.clear();
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert!(metadata.is_empty());
+        for size in [0, width, 3 * width + 1] {
+            metadata.set_size(size);
+            assert_eq!(metadata.owned_resources().count(), 0);
+            assert!(metadata.resources.iter().all(Option::is_none));
+        }
+        // SAFETY: the last set_size restored this index.
+        unsafe { metadata.insert(width - 1, other.clone()) };
+        assert!(metadata.owned_resources().map(|r| **r).eq([42]));
+        metadata.clear();
+        metadata.clear();
+        assert_eq!(Arc::strong_count(&other), 1);
+    }
 }
