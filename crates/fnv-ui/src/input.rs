@@ -241,18 +241,6 @@ pub fn clickable_target(ui: &Ui, t: TileId) -> Option<TileId> {
     None
 }
 
-/// The tile itself, or the nearest above it, whose own `target` is true.
-fn event_tile(ui: &Ui, t: TileId) -> Option<TileId> {
-    let mut at = Some(t);
-    while let Some(id) = at {
-        if targets(ui, id) {
-            return Some(id);
-        }
-        at = ui.tile(id).parent;
-    }
-    None
-}
-
 #[derive(Clone, Copy)]
 struct Place {
     area: Area,
@@ -265,7 +253,9 @@ struct Place {
     /// A target hotrect above makes this a target [documented: Hotrect, "Hotrect with
     /// Target set to 1 will enforce it to its childs even if child Target is set 0";
     /// hypothesis: to all below it, not only its children].
-    forced: bool,
+    /// While below such a hotrect, keep the nearest target (including a
+    /// non-hotrect with its own target). This is the receiver of a forced hit.
+    forced: Option<TileId>,
 }
 
 /// A tile's box, from its parent's place, as the layout places it (nvf-play
@@ -274,21 +264,21 @@ struct Place {
 /// `justify`, `depth` added down the tree, `clips` cropping the children [design: the same
 /// rules, so the pointer finds what is drawn; `locus` is read only where the layout reads
 /// it, [`hit_candidates_by_locus`]].
-fn place(ui: &Ui, t: TileId, parent: Place, measure: &Measure<'_>) -> Place {
-    let tile = ui.tile(t);
+fn place(tile: &Tile, parent: Place, measure: &Measure<'_>) -> Place {
+    let number = |name, default| tile.get(name).map_or(default, Value::num);
     let mut area = Area {
-        left: parent.area.left + num(ui, t, "x", 0.0),
-        top: parent.area.top + num(ui, t, "y", 0.0),
-        width: num(ui, t, "width", 0.0),
-        height: num(ui, t, "height", 0.0),
+        left: parent.area.left + number("x", 0.0),
+        top: parent.area.top + number("y", 0.0),
+        width: number("width", 0.0),
+        height: number("height", 0.0),
     };
     if tile.kind == "text" {
         if tile.get("width").is_none() || tile.get("height").is_none() {
             let string = tile.get("string").map(Value::text).unwrap_or_default();
             let wrap = tile.get("wrapwidth").map(Value::num);
-            let (w, h) = measure(num(ui, t, "font", 0.0), &string, wrap);
-            area.width = num(ui, t, "width", w);
-            area.height = num(ui, t, "height", h);
+            let (w, h) = measure(number("font", 0.0), &string, wrap);
+            area.width = number("width", w);
+            area.height = number("height", h);
         }
         area.left -= match tile.get("justify").and_then(Value::sym_name).as_deref() {
             Some("center") => area.width / 2.0,
@@ -298,10 +288,10 @@ fn place(ui: &Ui, t: TileId, parent: Place, measure: &Measure<'_>) -> Place {
     }
     Place {
         area,
-        depth: parent.depth + num(ui, t, "depth", 0.0),
+        depth: parent.depth + number("depth", 0.0),
         clip: window_clip(
             tile,
-            if flag(ui, t, OUTSIDE_CLIP) { parent.clip_above } else { parent.clip },
+            if tile.get(OUTSIDE_CLIP).is_some_and(Value::truthy) { parent.clip_above } else { parent.clip },
             parent.window,
             Area::intersect,
         ),
@@ -372,62 +362,82 @@ fn hit_candidates_in(ui: &Ui, menu: TileId, measure: &Measure<'_>, by_locus: boo
     if !ui.is_live(menu) || !shown(ui, menu) {
         return out;
     }
-    let root = Place { area: Area::default(), depth: 0.0, clip: None, clip_above: None, window: None, forced: false };
+    let root = Place { area: Area::default(), depth: 0.0, clip: None, clip_above: None, window: None, forced: None };
     let mut order = 0;
-    let mut stack = vec![(menu, root)];
-    let mut child_depths: Vec<(TileId, f64)> = Vec::new();
-    while let Some((id, parent)) = stack.pop() {
+    // The layout and clip are shared by all siblings. Store one Place per
+    // level, and just the id and sort key per pending child.
+    let mut stack = vec![(menu, 0.0)];
+    let mut levels = vec![(0, root)];
+    while let Some((id, _)) = stack.pop() {
+        let &(first, parent) = levels.last().expect("children have a shared place");
+        if stack.len() == first {
+            levels.pop();
+        }
         let tile = ui.tile(id);
         // A hidden tile hides all below it [documented: Tutorial, `visible`].
         if !tile.live || tile.get("visible").is_some_and(|v| !v.truthy()) {
             continue;
         }
-        let here = place(ui, id, parent, measure);
         order += 1;
-        let own = targets(ui, id);
-        if (own || here.forced) && hittable_kind(&tile.kind) {
-            out.push(HitCandidate { under: id, event: event_tile(ui, id), area: here.area, clip: here.clip, depth: here.depth, order });
+        let own = tile.get("target").is_some_and(Value::truthy);
+        let candidate = (own || parent.forced.is_some()) && hittable_kind(&tile.kind);
+        // A leaf has no child to place or clip. Still count it in draw order and
+        // call the supplied text measure exactly as before, even for a non-target.
+        let leaf = tile.children.is_empty();
+        if leaf && !candidate && tile.kind != "text" {
+            continue;
+        }
+        let here = place(tile, parent, measure);
+        if candidate {
+            let event = if own { Some(id) } else { parent.forced };
+            out.push(HitCandidate { under: id, event, area: here.area, clip: here.clip, depth: here.depth, order });
+        }
+        if leaf {
+            continue;
         }
         let mut below = here;
-        below.forced |= own && tile.kind == "hotrect";
+        if own && (tile.kind == "hotrect" || parent.forced.is_some()) {
+            below.forced = Some(id);
+        }
         below.clip_above = here.clip;
         // Under `by_locus` (StartMenu / Mods pages), mirror `nvf_play::tiles::layout`:
         // any `<clipwindow> 1` activates `below.window` so descendant `<clips> 1` tiles
         // opt into the ancestor clipwindow instead of self-clipping their own children
         // to a collapsed self-rect. Standard non-locus menus keep `clips_children`, unless
         // marked `CLIP_WINDOW_BY_CLIPS` (`clips_window_by_clips`).
-        if (by_locus && tile.get("clipwindow").is_some_and(Value::truthy)) || clips_window_by_clips(tile) {
+        let window = tile.get("clipwindow").is_some_and(Value::truthy);
+        if window && (by_locus || tile.get(CLIP_WINDOW_BY_CLIPS).is_some_and(Value::truthy)) {
             below.window = Some(here.clip.map_or(here.area, |c| c.intersect(here.area)));
         }
-        let clip_window_on = tile.get("clipwindow").is_some_and(Value::truthy) && tile.get(CLIP_WINDOW_ON).is_some_and(Value::truthy);
-        let clips_self = if by_locus && parent.window.is_some() { clip_window_on } else { clips_children(tile) };
+        let clip_window_on = window && tile.get(CLIP_WINDOW_ON).is_some_and(Value::truthy);
+        let clips_self = clip_window_on || (!(by_locus && parent.window.is_some()) && tile.get("clips").is_some_and(Value::truthy));
         if clips_self {
             below.clip = Some(below.clip.map_or(here.area, |c| c.intersect(here.area)));
         }
-        if flag(ui, id, NO_ORIGIN) || (by_locus && !flag(ui, id, "locus")) {
+        if tile.get(NO_ORIGIN).is_some_and(Value::truthy) || (by_locus && !tile.get("locus").is_some_and(Value::truthy)) {
             below.area.left = parent.area.left;
             below.area.top = parent.area.top;
         }
-        match tile.children.as_slice() {
-            [] => {}
-            &[only] => stack.push((only, below)),
-            children => {
-                child_depths.clear();
-                let mut sorted = true;
-                let mut prev = f64::NEG_INFINITY;
-                for &c in children {
-                    let d = num(ui, c, "depth", 0.0);
-                    if d.total_cmp(&prev).is_lt() {
-                        sorted = false;
-                    }
-                    prev = d;
-                    child_depths.push((c, d));
+        let start = stack.len();
+        levels.push((start, below));
+        if let &[only] = tile.children.as_slice() {
+            stack.push((only, 0.0));
+        } else {
+            let mut sorted = true;
+            let mut prev = f64::NEG_INFINITY;
+            for &child in &tile.children {
+                let depth = num(ui, child, "depth", 0.0);
+                if depth.total_cmp(&prev).is_lt() {
+                    sorted = false;
                 }
-                if !sorted {
-                    child_depths.sort_by(|a, b| a.1.total_cmp(&b.1));
-                }
-                stack.extend(child_depths.iter().rev().map(|&(c, _)| (c, below)));
+                prev = depth;
+                stack.push((child, depth));
             }
+            let children = &mut stack[start..];
+            if !sorted {
+                children.sort_by(|a, b| a.1.total_cmp(&b.1));
+            }
+            children.reverse();
         }
     }
     out
@@ -953,6 +963,57 @@ mod tests {
         let main = id(&ui, "TestMenu/Main");
         ui.set_trait(main, "visible", Value::Sym("false".into()));
         assert_eq!(hit(&ui, &[menu], (550.0, 150.0), &no_measure), None);
+    }
+
+    /// A hotrect forces its descendants, even under a nearer target. A sibling
+    /// outside that subtree has neither its clip nor its event receiver.
+    #[test]
+    fn forced_hits_keep_the_nearest_target_and_separate_sibling_places() {
+        let source = MemSource::default().with("rows.xml", r#"
+            <menu name="Rows">
+              <image name="Late"><depth>5</depth><target>1</target><x>90</x><width>30</width><height>20</height></image>
+              <image name="Skip"/>
+              <text name="Note"><string>ignored</string></text>
+              <hotrect name="Group"><target>1</target><x>40</x><width>12</width><height>10</height><clips>1</clips>
+                <rect name="Receiver"><target>1</target>
+                  <text name="A"><string>first</string></text>
+                  <image name="B"><width>30</width><height>20</height></image>
+                </rect>
+                <image name="C"><width>2</width><height>2</height></image>
+              </hotrect>
+              <image name="Other"><target>1</target><x>90</x><width>30</width><height>20</height><depth>5</depth></image>
+            </menu>"#);
+        let mut ui = Ui::new();
+        let menu = ui.load_menu(&source, "rows.xml").unwrap();
+        ui.update();
+        let receiver = id(&ui, "Rows/Group/Receiver");
+        let group = id(&ui, "Rows/Group");
+        let calls = std::cell::RefCell::new(Vec::new());
+        let size = |_: f64, text: &str, _: Option<f64>| {
+            calls.borrow_mut().push(text.to_owned());
+            (30.0, 20.0)
+        };
+        for locus in [false, true] {
+            let got = hit_candidates_in(&ui, menu, &size, locus);
+            assert_eq!(calls.take(), ["ignored", "first"]);
+            assert_eq!(got.iter().map(|c| (ui.tile(c.under).name.as_str(), c.order)).collect::<Vec<_>>(),
+                       [("Group", 4), ("A", 6), ("B", 7), ("C", 8), ("Late", 9), ("Other", 10)]);
+            assert_eq!(got[1].event, Some(receiver));
+            assert_eq!(got[2].event, Some(receiver));
+            assert_eq!(got[3].event, Some(group));
+            assert_eq!(got[3].clip, Some(got[0].area));
+            assert_eq!(got[4].clip, None);
+            assert_eq!(got[4].area.left, 90.0);
+            let last = top_hit(&ui, &got, (91.0, 2.0)).unwrap();
+            assert_eq!(last.tile, id(&ui, "Rows/Other"));
+        }
+        ui.set_trait(receiver, "target", Value::Num(0.0));
+        let got = hit_candidates(&ui, menu, &size);
+        assert_eq!(got[1].event, Some(group));
+        ui.set_trait(group, "target", Value::Num(0.0));
+        let final_hits = hit_candidates(&ui, menu, &size);
+        assert_eq!(final_hits.len(), 2);
+        assert!(final_hits.iter().all(|c| c.clip.is_none()));
     }
 
     /// A target inside a `clipwindow` hotrect, reaching past the window's box.
