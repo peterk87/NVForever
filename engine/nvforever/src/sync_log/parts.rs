@@ -21,6 +21,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering::Relaxed},
 };
 
+mod sweep;
+
 // Use exact system names, available with the engine's existing bevy/debug.
 // Restrict to schedules between First and Last. Do not time the logger itself.
 const TARGETS: &[(&str, &str)] = &[
@@ -83,12 +85,17 @@ thread_local! {
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn begin() {
+    sweep::start();
     if ENABLED.load(Relaxed) {
         PARTS.with(|q| *q.borrow_mut() = Some(empty()));
     }
 }
 
 fn add(id: usize, kind: usize, start: Span) {
+    if id >= TARGETS.len() {
+        sweep::add(id, kind, start);
+        return;
+    }
     PARTS.with(|q| {
         if let Some(table) = q.borrow_mut().as_mut() {
             table[id][kind].record(start);
@@ -117,6 +124,7 @@ fn line(table: &Table) -> String {
 }
 
 pub(super) fn report(frame: u32) {
+    sweep::report(frame);
     if ENABLED.load(Relaxed) {
         PARTS.with(|q| {
             if let Some(a) = q.borrow().as_ref() {
@@ -158,11 +166,20 @@ fn wrap(world: &mut World, targets: &[(&str, &str)]) -> Vec<usize> {
     found
 }
 pub(super) fn install(world: &mut World) {
-    if !std::env::var("NVF_SYNC_PARTS").is_ok_and(|v| v.trim() == "1") {
+    let sweep = std::env::var("NVF_SYNC_SWEEP").is_ok_and(|v| v.trim() == "1");
+    if !sweep && !std::env::var("NVF_SYNC_PARTS").is_ok_and(|v| v.trim() == "1") {
         return;
     }
     if std::env::var("NVF_PLAY_TEST_UPDATE_EXECUTOR").is_ok_and(|v| v.trim() != "all") {
         warn!("sync parts disabled for a non-default executor");
+        return;
+    }
+    if sweep {
+        if *super::SLOW_MS > 0.01 {
+            warn!("sync sweep needs NVF_SYNC_LOG_SLOW_MS=0.01 to count sampled frames");
+            return;
+        }
+        sweep::install(world);
         return;
     }
     let n = wrap(world, TARGETS);
@@ -191,6 +208,10 @@ impl System for Timed {
         self.inner.flags()
     }
     unsafe fn run_unsafe(&mut self, input: SystemIn<'_, Self>, world: UnsafeWorldCell) -> Result<(), RunSystemError> {
+        if !sweep::selected(self.id) {
+            // SAFETY: same world and access as for the timed path.
+            return unsafe { self.inner.run_unsafe(input, world) };
+        }
         let start = Span::now();
         // SAFETY: the original system initialized these exact accesses. Its flags,
         // sets and type are forwarded, and timing itself never reads the World.
@@ -199,7 +220,7 @@ impl System for Timed {
         value
     }
     fn apply_deferred(&mut self, world: &mut World) {
-        if !self.deferred {
+        if !self.deferred || !sweep::selected(self.id) {
             self.inner.apply_deferred(world);
             return;
         }
