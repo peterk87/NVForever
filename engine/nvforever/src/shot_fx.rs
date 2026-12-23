@@ -453,6 +453,8 @@ fn load(models: &mut ModelCtx, fx: &mut ShotFx, what: &str, model: &str) -> Opti
 /// model first asked for in the frame it is drawn in can miss that frame, which is the
 /// whole of a 0.04 s flash. The same for each weapon drawn on another actor, once per
 /// weapon: its default ammo's (a creature's body weapon too, `body_weapons.rs`).
+/// Prepared on worker threads ([`load_ahead`]): a flash and a projectile took 2-8 ms of the
+/// frame the weapon was taken up in.
 fn preload(
     combat: Res<Combat>,
     mut models: ModelCtx,
@@ -460,32 +462,47 @@ fn preload(
     mut last: Local<Option<fnv_sim::FormId>>,
     drawn: Query<&HeldWeapon, Added<HeldWeapon>>,
     body: Query<&crate::body_weapons::BodyWeapon, Changed<crate::body_weapons::BodyWeapon>>,
+    mut wanted: Local<Vec<(&'static str, String)>>,
 ) {
     let fx = &mut *fx;
-    let mut models_of = |fx: &mut ShotFx, id: fnv_sim::FormId| {
+    let mut models_of = |id: fnv_sim::FormId| {
         let Some(p) = combat.forms.projectiles.get(&id) else { return };
         if let Some(m) = p.muzzle_flash_model.as_deref().filter(|_| p.has("Muzzle Flash")) {
-            load(&mut models, fx, "muzzle flash", m);
+            wanted.push(("muzzle flash", m.to_string()));
         }
         if let Some(m) = p.model.as_deref() {
-            load(&mut models, fx, "projectile", m);
+            wanted.push(("projectile", m.to_string()));
         }
     };
     for w in drawn.iter().map(|h| h.weapon).chain(body.iter().map(|b| b.weapon)) {
         if fx.actor_weapons_loaded.insert(w) {
             if let Some(p) = combat.forms.chain(w, None).and_then(|c| c.projectile) {
-                models_of(fx, p);
+                models_of(p);
             }
         }
     }
     let now = combat.projectile();
-    if *last == now {
-        return;
+    if *last != now {
+        *last = now;
+        if let Some(p) = now {
+            models_of(p);
+        }
     }
-    *last = now;
-    if let Some(p) = now {
-        models_of(fx, p);
-    }
+    load_ahead(&mut models, fx, &mut wanted);
+}
+
+/// Ask worker threads for the `wanted` models, before the streaming reads, and [`load`] each
+/// once it is in (it leaves the list). One drawn before that is prepared where it is drawn,
+/// as any model is.
+fn load_ahead(models: &mut ModelCtx, fx: &mut ShotFx, wanted: &mut Vec<(&'static str, String)>) {
+    wanted.retain(|(what, model)| {
+        let path = fnv_actor::resolve::mesh_path(model);
+        if crate::arm_ahead::on() && models.model_view_ready_at(&path, false, &[], nvf_assets::read_pool::ReadPriority::NOW).is_none() {
+            return true;
+        }
+        load(models, fx, what, model);
+        false
+    });
 }
 
 /// Muzzle flashes: one for each shot fired, gone after their time.
@@ -994,6 +1011,35 @@ mod temp_particle_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_weapons_flash_is_prepared_off_this_thread_and_then_kept() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.init_resource::<ShotFx>();
+        let pass = |mut models: ModelCtx, mut fx: ResMut<ShotFx>, mut taken: Local<bool>| {
+            let mut wanted = vec![("muzzle flash", "weapon.nif".to_string()), ("projectile", "missing.nif".to_string())];
+            if *taken {
+                models.take_fetched(0.0, None);
+            }
+            *taken = true;
+            load_ahead(&mut models, &mut fx, &mut wanted);
+            (wanted.len(), fx.kept.len())
+        };
+        assert_eq!(app.world_mut().run_system_once(pass).unwrap(), (2, 0), "asked for, nothing prepared here");
+        let began = std::time::Instant::now();
+        let system = app.world_mut().register_system(pass);
+        loop {
+            let got = app.world_mut().run_system(system).unwrap();
+            if got.0 == 0 {
+                // The one that is no file is given up, not asked for again for ever.
+                assert_eq!(got.1, 1);
+                break;
+            }
+            assert!(began.elapsed().as_secs() < 30, "the models came in");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
 
     #[test]
     fn a_muzzle_flash_light_comes_up_and_goes_down_without_a_jump() {
