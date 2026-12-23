@@ -1710,8 +1710,10 @@ pub fn spawn_actor(commands: &mut Commands, parent: Entity, transform: Transform
 }
 
 /// On a drawn shape of an actor's part: the shape's name in its model, lower case (what
-/// `SwapTexture` names; nvforever `texture_swap.rs`).
+/// `SwapTexture` names; nvforever `texture_swap.rs`). Immutable: a new name is a new insert,
+/// which is how nvforever's `actor_materials` learns that a shape it missed has come.
 #[derive(Component, Debug, Clone, PartialEq, Eq)]
+#[component(immutable)]
 pub struct ShapeName(pub String);
 
 /// Spawn every part's shapes on the skeleton nodes of `out` (an actor spawned already:
