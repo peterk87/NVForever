@@ -145,6 +145,7 @@ pub fn ui_picking(
         }
     }
 
+    let early_stop = crate::nvf_ui_passes() & 2 != 0;
     // The list of node entities hovered for each (camera, pointer) combo
     let mut hit_nodes =
         HashMap::<(Entity, PointerId), Vec<(Entity, Entity, Option<Pickable>, Vec2)>>::default();
@@ -169,17 +170,23 @@ pub fn ui_picking(
             continue;
         };
 
-        let Some(pointers_on_this_cam) = pointer_pos_by_camera.get(&camera_entity) else {
+        let Some(pointers_on_this_cam) = pointer_pos_by_camera.get_mut(&camera_entity) else {
             continue;
         };
 
+        if pointers_on_this_cam.is_empty() {
+            continue;
+        }
+        // Cache the common single pointer outside the node loop. A HUD
+        // without a blocking hit still avoids iterating the map per node.
+        let single = if early_stop && pointers_on_this_cam.len() == 1 {
+            pointers_on_this_cam.iter().next().map(|(id, pos)| (*id, *pos))
+        } else {
+            None
+        };
         // Reverse the iterator to traverse the tree from closest nodes to furthest
-        for node_entity in uinodes.iter().rev().cloned() {
-            let Ok(node) = node_query.get(node_entity) else {
-                continue;
-            };
-
-            // Nodes with Display::None have a (0., 0.) logical rect and can be ignored
+        for node in node_query.iter_many(uinodes.iter().rev().copied()).matched() {
+            let node_entity = node.entity;
             if node.node.size() == Vec2::ZERO {
                 continue;
             }
@@ -201,7 +208,7 @@ pub fn ui_picking(
             // Find the normalized cursor position relative to the node.
             // (±0., 0.) is the center with the corners at points (±0.5, ±0.5).
             // Coordinates are relative to the entire node, not just the visible region.
-            for (pointer_id, cursor_position) in pointers_on_this_cam.iter() {
+            let mut visit = |pointer_id: &PointerId, cursor_position: &Vec2| {
                 if node.node.contains_point(*node.transform, *cursor_position)
                     && node
                         .calculated_clip
@@ -235,6 +242,21 @@ pub fn ui_picking(
                             node.transform.inverse().transform_point2(*cursor_position)
                                 / node.node.size(),
                         ));
+                    // The output loop ends at this same node. Use the node's
+                    // Pickable even when a text section was the reported hit.
+                    return node.pickable.is_none_or(|p| p.should_block_lower);
+                }
+                false
+            };
+            if let Some((id, pos)) = &single {
+                if visit(id, pos) {
+                    // Other partitions can belong to this same camera.
+                    pointers_on_this_cam.clear();
+                    break;
+                }
+            } else {
+                for (id, pos) in pointers_on_this_cam.iter() {
+                    visit(id, pos);
                 }
             }
         }

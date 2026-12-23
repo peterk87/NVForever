@@ -316,3 +316,17 @@ fn build_text_interop(app: &mut App) {
             .before(UiSystems::PostLayout),
     );
 }
+
+// NVForever experiments are independent. Keep Bevy's behavior when unset.
+fn nvf_ui_passes() -> u8 {
+    static PASSES: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *PASSES.get_or_init(|| match std::env::var("NVF_UI_PASSES").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        Ok("3") => 3,
+        _ => 0,
+    })
+}
+
+#[cfg(all(test, feature = "bevy_picking"))]
+mod nvf_ui_tests;

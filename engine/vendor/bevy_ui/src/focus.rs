@@ -5,7 +5,7 @@ use bevy_camera::{visibility::InheritedVisibility, Camera, NormalizedRenderTarge
 use bevy_ecs::{
     change_detection::DetectChangesMut,
     entity::{ContainsEntity, Entity, EntityHashMap},
-    prelude::{Component, With},
+    prelude::{Component, Has, Or, With},
     query::QueryData,
     reflect::ReflectComponent,
     system::{Local, Query, Res},
@@ -157,6 +157,15 @@ pub struct NodeQuery {
     calculated_clip: Option<&'static CalculatedClip>,
 }
 
+// Only these components can receive a write from the focus system.
+// Has and With are structural checks and do not borrow the mutable components.
+type FocusReceivers<'w, 's> = Query<
+    'w,
+    's,
+    (Has<DeprecatedInteraction>, Option<&'static InheritedVisibility>),
+    Or<(With<DeprecatedInteraction>, With<RelativeCursorPosition>)>,
+>;
+
 /// The system that sets Interaction for all UI elements based on the mouse cursor activity
 ///
 /// Entities with a hidden [`InheritedVisibility`] are always treated as released.
@@ -174,7 +183,20 @@ pub fn ui_focus_system(
     touches_input: Res<Touches>,
     ui_stack: Res<UiStack>,
     mut node_query: Query<NodeQuery>,
+    receivers: FocusReceivers,
 ) {
+    if crate::nvf_ui_passes() & 1 != 0
+        && !receivers
+            .iter()
+            .any(|(legacy, visible)| legacy || visible.is_some_and(|v| v.get()))
+    {
+        // No Interaction exists and every relative cursor is absent or hidden.
+        // Drain the pending resets even if the component is re-added next frame.
+        state.entities_to_reset.clear();
+        hovered_nodes.clear();
+        return;
+    }
+
     let primary_window = primary_window.iter().next();
 
     // reset entities that were both clicked and released in the last frame
