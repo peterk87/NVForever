@@ -490,7 +490,12 @@ pub fn unit_scale() -> f32 {
 /// A length of the interface (960 units high) as a part of the view's height, times the
 /// UI scale ([`unit_scale`]; at 100% `units / 9.6` exactly).
 pub fn u(units: f32) -> Val {
-    Val::Vh(units * unit_scale() / 9.6)
+    Val::Vh(vh(units))
+}
+
+/// The number in [`u`].
+fn vh(units: f32) -> f32 {
+    units * unit_scale() / 9.6
 }
 
 /// A font size in interface units, as [`u`].
@@ -1462,6 +1467,45 @@ pub fn set_marked(p: &mut ChildSpawnerCommands, face: &Face, line: &Line, x: f32
     set_scaled_bitmap_line(p, face, line, x, base, 1.0, color, mark);
 }
 
+/// [`set_marked`] with the line's letters in one node ([`bevy::ui_render::NvfGlyphRun`]), each
+/// the picture [`set_glyph`] would draw at the same place; a line it cannot hold (the sharp
+/// font, the stand-in, a letter from the CJK atlas) as [`set_marked`] draws it. `mark` is on
+/// the one node.
+pub(crate) fn set_run(p: &mut ChildSpawnerCommands, face: &Face, line: &Line, x: f32, base: f32, color: Color, mark: impl Bundle + Clone) {
+    match glyph_run(face, line, x, color) {
+        Some(run) => {
+            p.spawn((line_anchor(base), run, mark));
+        }
+        None => set_marked(p, face, line, x, base, color, mark),
+    }
+}
+
+/// The line's letters from a [`line_anchor`], starting at `x`; none for a line [`set_run`]
+/// leaves to [`set_marked`].
+pub(crate) fn glyph_run(face: &Face, line: &Line, x: f32, color: Color) -> Option<bevy::ui_render::NvfGlyphRun> {
+    let (image, size) = face.image.as_ref().filter(|_| face.vector.is_none())?;
+    if line.glyphs.iter().any(|g| face.font.needs_cjk_fallback(g.ch)) {
+        return None;
+    }
+    let letters = line
+        .glyphs
+        .iter()
+        .filter_map(|placed| {
+            let glyph = face.font.glyph(placed.code);
+            glyph.drawn().then(|| bevy::ui_render::NvfLetter {
+                place: [x + placed.x + glyph.before, 0.0 - glyph.ascent, glyph.width, glyph.height].map(vh),
+                rect: texels(glyph, *size),
+            })
+        })
+        .collect();
+    Some(bevy::ui_render::NvfGlyphRun { image: image.clone(), color, letters })
+}
+
+/// A glyph's part of its font's texture, `size` texels large.
+fn texels(glyph: &fnv_font::Glyph, size: Vec2) -> Rect {
+    Rect::new(glyph.uv[0] * size.x, glyph.uv[1] * size.y, glyph.uv[2] * size.x, glyph.uv[3] * size.y)
+}
+
 /// Writes other words into a sharp line already drawn ([`set_line`], [`set_marked`]), for
 /// the HUD's numbers that change while playing [local perf, next3]: a sharp line is nine
 /// texts (its words and the copies of its glow), and drawing one again despawned and spawned
@@ -1737,12 +1781,7 @@ pub fn set_glyph(
     if !glyph.drawn() {
         return;
     }
-    let rect = Rect::new(
-        glyph.uv[0] * size.x,
-        glyph.uv[1] * size.y,
-        glyph.uv[2] * size.x,
-        glyph.uv[3] * size.y,
-    );
+    let rect = texels(glyph, *size);
     p.spawn((
         at(
             x + glyph.before * scale,

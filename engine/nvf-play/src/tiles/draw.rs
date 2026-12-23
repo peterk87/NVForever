@@ -38,6 +38,7 @@ use crate::script::ScriptState;
 use bevy::ecs::system::SystemParam;
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
+use bevy::ui_render::NvfGlyphRun;
 use bevy::window::PrimaryWindow;
 use fnv_font::Font;
 use fnv_ui::{Origin, TileId, Ui, Value};
@@ -254,6 +255,9 @@ pub struct TileFonts {
     widths_last_gen: Option<(u64, u64, u64, usize)>,
     unmeasured_cache: Option<(u64, u64, Vec<TileId>)>,
     globals_widths: GlobalsWidths,
+    /// Each letter of a text is a node of its own, as before the line runs
+    /// ([`interface::set_run`]); the tests compare the two.
+    letter_nodes: bool,
 }
 
 struct ModTextMeasurement {
@@ -1385,6 +1389,13 @@ fn spawn_with_targets() -> bool {
     *ON.get_or_init(|| std::env::var("NVF_TILE_TARGETS").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// `NVF_TEXT_RUNS=0` draws the tiles' texts a node a letter, as before the line runs
+/// ([`interface::set_run`]), to compare.
+fn text_runs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_TEXT_RUNS").map_or(true, |v| v.trim() != "0"))
+}
+
 fn target_columns() -> impl Bundle {
     use bevy::{app::Inherited, ui::{ComputedUiRenderTargetInfo, ComputedUiTargetCamera}};
     (Inherited(ComputedUiTargetCamera::default()), Inherited(ComputedUiRenderTargetInfo::default()))
@@ -1689,6 +1700,8 @@ struct Ctx<'a> {
     scale: f32,
     heading: f32,
     text_scale: f32,
+    /// A text's line is one node ([`interface::set_run`]), not one a letter.
+    runs: bool,
 }
 
 /// How a turned piece's clip wrapper and outer node (and what they hold) are laid out:
@@ -1825,8 +1838,7 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
             let id = tile_child(p, (node, Pickable::IGNORE))
                 .with_children(|t| {
                     let _units = interface::units_at(interface::unit_scale() * factor);
-                    let wrap=wrap.map(|w|w/f64::from(factor));
-                    let width=piece.rect.width/f64::from(factor);
+                    let (wrap, width) = unscaled(*wrap, piece, factor);
                     // A hint on one line names a button: draw its glyph in the name's place
                     // (`set_hint_marked`, so the glyph recolours with its piece).
                     if crate::pad::has_glyph(string) && face.font.lines(string, wrap.map(|w| w as f32)).len() == 1 {
@@ -1839,7 +1851,11 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
                         crate::pad::set_hint_marked(t, face, string, x, text_base_for(*font, &face.font), colour, ctx.glyphs, Ink::Drawn);
                     } else {
                         for (line, x, base) in text_lines(&face.font, *font, string, wrap, *alignment, width) {
-                            set_marked(t, face, &line, x, base, colour, Ink::Drawn);
+                            if ctx.runs {
+                                interface::set_run(t, face, &line, x, base, colour, Ink::Drawn);
+                            } else {
+                                set_marked(t, face, &line, x, base, colour, Ink::Drawn);
+                            }
                         }
                     }
                 })
@@ -1847,6 +1863,73 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
             Some(id)
         }
     }
+}
+
+/// A text piece's wrap and box width in its letters' own units, drawn `factor` as large.
+fn unscaled(wrap: Option<f64>, piece: &Piece, factor: f32) -> (Option<f64>, f64) {
+    (wrap.map(|w| w / f64::from(factor)), piece.rect.width / f64::from(factor))
+}
+
+/// Write a text piece's other words, with its place, size and colour, into the nodes it
+/// stands in: its lines are one node each ([`interface::set_run`]), so a list whose rows take
+/// other names keeps its nodes. False with nothing written when more than that differs, or a
+/// line is or was drawn otherwise: the piece is spawned again.
+fn rewrite_text(commands: &mut Commands, nodes: &mut Nodes, slot: &Slot, was: &Piece, piece: &Piece, fonts: &TileFonts, target: &Target) -> bool {
+    let (Look::Text { string, font, wrap, alignment, scale }, Look::Text { font: font_was, wrap: wrap_was, alignment: alignment_was, scale: scale_was, .. }) = (&piece.look, &was.look) else { return false };
+    let factor = target.text_scale * scale;
+    if (font, wrap, alignment, scale) != (font_was, wrap_was, alignment_was, scale_was)
+        || (&was.tex, was.crop, was.turn, was.clip.is_some()) != (&piece.tex, piece.crop, piece.turn, piece.clip.is_some())
+        || !factor.is_finite() || factor < 0.01 || crate::pad::has_glyph(string)
+    {
+        return false;
+    }
+    let (Some(outer), Some(face)) = (slot.outer, fonts.text_face(*font, target.sharp)) else { return false };
+    let drawn: Vec<Entity> = nodes.children.get(outer).map(|c| c.iter().collect()).unwrap_or_default();
+    if !drawn.iter().all(|&e| nodes.ink.get(e).is_ok_and(|(_, (.., run))| run.is_some())) {
+        return false;
+    }
+    let [r, g, b, a] = piece.colour;
+    let colour = Color::srgba(r, g, b, a);
+    let lines: Option<Vec<_>> = {
+        let _units = interface::units_at(interface::unit_scale() * factor);
+        let (wrap, width) = unscaled(*wrap, piece, factor);
+        text_lines(&face.font, *font, string, wrap, *alignment, width)
+            .into_iter()
+            .map(|(line, x, base)| Some((interface::line_anchor(base), interface::glyph_run(face, &line, x, colour)?)))
+            .collect()
+    };
+    let Some(lines) = lines else { return false };
+    let mut place = |e: Entity, to: Node| {
+        if let Ok(mut node) = nodes.place.get_mut(e) {
+            let to = Node { left: to.left, top: to.top, width: to.width, height: to.height, ..node.clone() };
+            node.set_if_neq(to);
+        }
+    };
+    let (dx, dy) = piece.clip.map_or((0.0, 0.0), |c| (c.left, c.top));
+    if let (Some(e), Some(c)) = (slot.wrapper, piece.clip) {
+        place(e, at(f(c.left), f(c.top), f(c.width), f(c.height)));
+    }
+    let box_ = piece.rect;
+    place(outer, at(f(box_.left - dx), f(box_.top - dy), f(box_.width), f(box_.height)));
+    for &e in drawn.iter().skip(lines.len()) {
+        commands.entity(e).despawn();
+    }
+    for (i, (anchor, run)) in lines.into_iter().enumerate() {
+        match drawn.get(i) {
+            Some(&e) => {
+                place(e, anchor.0);
+                if let Ok((_, (.., Some(mut old)))) = nodes.ink.get_mut(e) {
+                    old.set_if_neq(run);
+                }
+            }
+            None => {
+                commands.entity(outer).with_children(|p| {
+                    p.spawn((anchor, run, Ink::Drawn));
+                });
+            }
+        }
+    }
+    true
 }
 
 /// How many of the menu's live tiles come from its files and how many from the code.
@@ -1910,7 +1993,7 @@ pub(crate) struct View<'w, 's> {
 }
 
 /// The colours an [`Ink`] node may carry.
-type InkNodes = (Option<&'static mut ImageNode>, Option<&'static mut BackgroundColor>, Option<&'static mut TextColor>);
+type InkNodes = (Option<&'static mut ImageNode>, Option<&'static mut BackgroundColor>, Option<&'static mut TextColor>, Option<&'static mut NvfGlyphRun>);
 
 /// The drawn pieces' nodes: their places, and the nodes under a slot to recolour.
 #[derive(SystemParam)]
@@ -2880,6 +2963,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
         keep
     });
     let mut spawn = Vec::new();
+    let runs = text_runs_on() && !kit.fonts.letter_nodes;
     // Pieces whose new offset waits for the bake budget: kept as last shown, so the next
     // frame tries again (`super::texmod::State::shift_in_place`).
     let mut waiting = Vec::new();
@@ -2911,6 +2995,9 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                 how = change(&Piece { tex: piece.tex.clone(), ..(*was).clone() }, piece);
             }
         }
+        if how == Change::Spawn && !font_changed && runs && rewrite_text(commands, nodes, slot, was, piece, &kit.fonts, &target) {
+            continue;
+        }
         match how {
             Change::Same => {}
             Change::Spawn => spawn.push(i),
@@ -2940,7 +3027,10 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                     let [r, g, b, a] = piece.colour;
                     let colour = Color::srgba(r, g, b, a);
                     for e in nodes.children.iter_descendants(slot.node) {
-                        let Ok((ink, (image, fill, text))) = nodes.ink.get_mut(e) else { continue };
+                        let Ok((ink, (image, fill, text, run))) = nodes.ink.get_mut(e) else { continue };
+                        if let Some(mut run) = run {
+                            run.color = colour;
+                        }
                         recolour(*ink, image, fill, text, colour);
                     }
                 }
@@ -3065,7 +3155,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
         if target.sharp {
             kit.ensure_sharp();
         }
-        let ctx = Ctx { fonts: &kit.fonts, sharp: target.sharp, glyphs, scale, heading, text_scale: target.text_scale };
+        let ctx = Ctx { fonts: &kit.fonts, sharp: target.sharp, glyphs, scale, heading, text_scale: target.text_scale, runs };
         for (i, picture, baked, strip, model) in made {
             let piece = &pieces[i];
             let key = keys[i];
@@ -3131,6 +3221,10 @@ mod mod_text_height_tests;
 #[cfg(test)]
 #[path = "draw/prompt_name_height_tests.rs"]
 mod prompt_name_height_tests;
+
+#[cfg(test)]
+#[path = "draw/text_run_tests.rs"]
+mod text_run_tests;
 
 /// A piece in its slot, in a clip wrapper when it has a clip: the wrapper and the piece's
 /// own outer node.

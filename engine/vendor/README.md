@@ -2616,6 +2616,17 @@ with the full clipper. On upgrades, check this against the new `ExtractedGlyph`,
 `UiVertex`, clip tests and buffer ownership. Remove it if upstream retains UI
 geometry or replaces the CPU expansion path.
 
+`src/nvf_glyph_run.rs` adds `NvfGlyphRun`, a line of bitmap letters on one node. A letter
+as a child node of its own is spawned, laid out, stacked, clipped and extracted by
+itself, about a thousand of them in the container menu. `extract_nvf_glyph_runs` places
+the letters by the steps the layout and `extract_uinode_images` take for such a child
+(absolute, unrounded, stretched, sizes in Val::Vh), and `prepare_uinodes` writes each
+with the code of a `Node` item (`NodeQuad`, split out of the loop unchanged). One line is
+one item of the phase, so its letters take the z order of the node. nvf-play's
+`tiles::draw::text_run_tests` holds both ways of drawing a page to the same bits; run
+it after an upgrade, where `ui_layout_system`, `extract_uinode_images` or the `Node`
+branch of `prepare_uinodes` may have changed.
+
 Source archive SHA-256 for crates.io `bevy_ui_render` 0.20.1
 `f32b47795aa1e5c465246cbf43e010cd75127eeb5ec0c0d0faaf23e98879e1ef`.
 The manifest uses `readme = false` because the upstream readme is omitted.

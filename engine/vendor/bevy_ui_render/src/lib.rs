@@ -30,7 +30,9 @@ use bevy_reflect::prelude::ReflectDefault;
 use bevy_reflect::Reflect;
 use bevy_render::camera::{extract_cameras, CameraMainPassTextureFormats};
 use bevy_render::sync_world::{MainEntityHashMap, MainEntityHashSet};
+mod nvf_glyph_run;
 mod nvf_text_halo;
+pub use nvf_glyph_run::{extract_nvf_glyph_runs, NvfGlyphRun, NvfLetter, NvfPlacedLetter};
 pub use nvf_text_halo::NvfTextHalo;
 
 use bevy_shader::load_shader_library;
@@ -274,6 +276,7 @@ impl Plugin for UiRenderPlugin {
                         .in_set(RenderUiSystems::ExtractCameraViews),
                     extract_uinode_background_colors.in_set(RenderUiSystems::ExtractBackgrounds),
                     extract_uinode_images.in_set(RenderUiSystems::ExtractImages),
+                    extract_nvf_glyph_runs.in_set(RenderUiSystems::ExtractImages),
                     extract_uinode_borders.in_set(RenderUiSystems::ExtractBorders),
                     extract_viewport_nodes.in_set(RenderUiSystems::ExtractViewportNodes),
                     extract_text_decorations.in_set(RenderUiSystems::ExtractTextBackgrounds),
@@ -394,6 +397,11 @@ pub enum ExtractedUiItem {
         /// The color, position, and UV rect of each glyph.
         glyphs: Vec<ExtractedGlyph>,
     },
+    /// NVForever: a line of letters, each drawn as a `Node` item of its own would be.
+    NvfLetters {
+        color: LinearRgba,
+        letters: Vec<NvfPlacedLetter>,
+    },
 }
 
 pub struct ExtractedGlyph {
@@ -478,7 +486,14 @@ pub fn extract_uinode_changes(
                         Changed<Underline>,
                         Changed<Strikethrough>,
                     )>,
-                    Or<(Changed<StrikethroughColor>, Changed<UnderlineColor>, Changed<NvfTextHalo>)>,
+                    Or<(
+                        Changed<StrikethroughColor>,
+                        Changed<UnderlineColor>,
+                        Changed<NvfTextHalo>,
+                        Changed<NvfGlyphRun>,
+                        // A run's letters stand in parts of the view's height.
+                        (Changed<bevy_ui::ComputedUiRenderTargetInfo>, With<NvfGlyphRun>),
+                    )>,
                 )>,
             ),
         >,
@@ -567,11 +582,13 @@ pub fn extract_uinode_changes(
         mut removed_underline_color_query,
         mut removed_inline_image_query,
         mut removed_nvf_halo_query,
+        mut removed_nvf_glyph_run_query,
     ): (
         Extract<RemovedComponents<StrikethroughColor>>,
         Extract<RemovedComponents<UnderlineColor>>,
         Extract<RemovedComponents<InlineImage>>,
         Extract<RemovedComponents<NvfTextHalo>>,
+        Extract<RemovedComponents<NvfGlyphRun>>,
     ),
     #[cfg(feature = "bevy_ui_debug")] mut removed_debug_options_query: Extract<
         RemovedComponents<UiDebugOptions>,
@@ -634,6 +651,7 @@ pub fn extract_uinode_changes(
             .chain(removed_underline_color_query.read())
             .chain(removed_inline_image_query.read())
             .chain(removed_nvf_halo_query.read())
+            .chain(removed_nvf_glyph_run_query.read())
         {
             process_changed_entity(
                 main_entity.into(),
@@ -2223,6 +2241,115 @@ fn write_polygon<T: Copy>(
     }
 }
 
+/// NVForever: what the vertices of an [`ExtractedUiItem::Node`] are made from, so that a line's
+/// letters ([`ExtractedUiItem::NvfLetters`]) take the same steps.
+struct NodeQuad {
+    transform: Affine2,
+    rect: Rect,
+    atlas_scaling: Option<Vec2>,
+    flip_x: bool,
+    flip_y: bool,
+    /// The picture's size in texels; none without a picture.
+    image: Option<Vec2>,
+    color: [f32; 4],
+    flags: u32,
+    border_radius: ResolvedBorderRadius,
+    border: BorderRect,
+}
+
+impl NodeQuad {
+    fn letter(node: Affine2, letter: &NvfPlacedLetter, image: Vec2, color: LinearRgba) -> Self {
+        Self {
+            transform: node * Affine2::from_translation(letter.center),
+            rect: letter.rect,
+            atlas_scaling: Some(letter.atlas_scaling),
+            flip_x: false,
+            flip_y: false,
+            image: Some(image),
+            color: color.to_f32_array(),
+            flags: shader_flags::TEXTURED,
+            border_radius: ResolvedBorderRadius::ZERO,
+            border: BorderRect::ZERO,
+        }
+    }
+
+    /// Writes the quad, cut by `clip`; false when nothing is left of it.
+    fn write(
+        &self,
+        verts: &mut UiStream<UiVertex>,
+        elems: &mut UiStream<u32>,
+        clip: Option<&CalculatedClip>,
+    ) -> bool {
+        let rect_size = self.rect.size();
+
+        // Specify the corners of the node
+        let points = QUAD_VERTEX_POSITIONS.map(|pos| pos * rect_size);
+        let positions = points.map(|pos| self.transform.transform_point2(pos));
+
+        let uvs = if let Some(image) = self.image {
+            let mut uinode_rect = self.rect;
+            // Rescale atlases. This is done here because we need texture data that might not be available in Extract.
+            let atlas_extent = self
+                .atlas_scaling
+                .map(|scaling| image * scaling)
+                .unwrap_or(uinode_rect.max);
+            if self.flip_x {
+                mem::swap(&mut uinode_rect.max.x, &mut uinode_rect.min.x);
+            }
+            if self.flip_y {
+                mem::swap(&mut uinode_rect.max.y, &mut uinode_rect.min.y);
+            }
+            [
+                Vec2::new(uinode_rect.min.x, uinode_rect.min.y),
+                Vec2::new(uinode_rect.max.x, uinode_rect.min.y),
+                Vec2::new(uinode_rect.max.x, uinode_rect.max.y),
+                Vec2::new(uinode_rect.min.x, uinode_rect.max.y),
+            ]
+            .map(|pos| pos / atlas_extent)
+        } else {
+            [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]
+        };
+
+        let corners = [
+            (positions[0], (uvs[0], points[0])),
+            (positions[1], (uvs[1], points[1])),
+            (positions[2], (uvs[2], points[2])),
+            (positions[3], (uvs[3], points[3])),
+        ];
+        let make_vertex = |(position, (uv, point)): (Vec2, (Vec2, Vec2))| UiVertex {
+            position: position.extend(0.).into(),
+            uv: uv.into(),
+            color: self.color,
+            flags: self.flags,
+            radius: self.border_radius.into(),
+            border: [
+                self.border.min_inset.x,
+                self.border.min_inset.y,
+                self.border.max_inset.x,
+                self.border.max_inset.y,
+            ],
+            size: rect_size.into(),
+            point: point.into(),
+        };
+        let clipped;
+        let vertices = if let Some(clip) = clip
+            && !inside_clip(clip, positions)
+        {
+            clipped = clip_polygon(Some(clip), &corners, |a, b, t| {
+                (a.0.lerp(b.0, t), a.1.lerp(b.1, t))
+            });
+            clipped.as_slice()
+        } else {
+            &corners[..]
+        };
+        if vertices.is_empty() {
+            return false;
+        }
+        write_polygon(verts, elems, vertices, make_vertex);
+        true
+    }
+}
+
 #[derive(Resource)]
 pub struct UiMeta {
     runs: Vec<GlyphRun>,
@@ -2519,41 +2646,14 @@ pub fn prepare_uinodes(
                             shader_flags::UNTEXTURED
                         };
 
-                        let rect_size = rect.size();
-
-                        let transform = extracted_uinode.transform;
-
-                        // Specify the corners of the node
-                        let points = QUAD_VERTEX_POSITIONS.map(|pos| pos * rect_size);
-                        let positions = points.map(|pos| transform.transform_point2(pos));
-
-                        let uvs = if flags == shader_flags::UNTEXTURED {
-                            [Vec2::ZERO, Vec2::X, Vec2::ONE, Vec2::Y]
-                        } else {
-                            let mut uinode_rect = *rect;
-                            let image = gpu_images
+                        let image = (flags != shader_flags::UNTEXTURED).then(|| {
+                            gpu_images
                                 .get(extracted_uinode.image)
-                                .expect("Image was checked during batching and should still exist");
-                            // Rescale atlases. This is done here because we need texture data that might not be available in Extract.
-                            let atlas_extent = atlas_scaling
-                                .map(|scaling| image.size_2d().as_vec2() * scaling)
-                                .unwrap_or(uinode_rect.max);
-                            if *flip_x {
-                                mem::swap(&mut uinode_rect.max.x, &mut uinode_rect.min.x);
-                            }
-                            if *flip_y {
-                                mem::swap(&mut uinode_rect.max.y, &mut uinode_rect.min.y);
-                            }
-                            [
-                                Vec2::new(uinode_rect.min.x, uinode_rect.min.y),
-                                Vec2::new(uinode_rect.max.x, uinode_rect.min.y),
-                                Vec2::new(uinode_rect.max.x, uinode_rect.max.y),
-                                Vec2::new(uinode_rect.min.x, uinode_rect.max.y),
-                            ]
-                            .map(|pos| pos / atlas_extent)
-                        };
+                                .expect("Image was checked during batching and should still exist")
+                                .size_2d()
+                                .as_vec2()
+                        });
 
-                        let color = color.to_f32_array();
                         match *node_type {
                             NodeType::Border(border_flags) => {
                                 flags |= border_flags;
@@ -2563,44 +2663,36 @@ pub fn prepare_uinodes(
                             }
                             _ => {}
                         }
-
-                        let corners = [
-                            (positions[0], (uvs[0], points[0])),
-                            (positions[1], (uvs[1], points[1])),
-                            (positions[2], (uvs[2], points[2])),
-                            (positions[3], (uvs[3], points[3])),
-                        ];
-                        let make_vertex =
-                            |(position, (uv, point)): (Vec2, (Vec2, Vec2))| UiVertex {
-                                position: position.extend(0.).into(),
-                                uv: uv.into(),
-                                color,
-                                flags,
-                                radius: (*border_radius).into(),
-                                border: [
-                                    border.min_inset.x,
-                                    border.min_inset.y,
-                                    border.max_inset.x,
-                                    border.max_inset.y,
-                                ],
-                                size: rect_size.into(),
-                                point: point.into(),
-                            };
-                        let clipped;
-                        let vertices = if let Some(clip) = &extracted_uinode.clip
-                            && !inside_clip(clip, positions)
-                        {
-                            clipped = clip_polygon(Some(clip), &corners, |a, b, t| {
-                                (a.0.lerp(b.0, t), a.1.lerp(b.1, t))
-                            });
-                            clipped.as_slice()
-                        } else {
-                            &corners[..]
+                        let quad = NodeQuad {
+                            transform: extracted_uinode.transform,
+                            rect: *rect,
+                            atlas_scaling: *atlas_scaling,
+                            flip_x: *flip_x,
+                            flip_y: *flip_y,
+                            image,
+                            color: color.to_f32_array(),
+                            flags,
+                            border_radius: *border_radius,
+                            border: *border,
                         };
-                        if vertices.is_empty() {
+                        if !quad.write(&mut verts, &mut elems, extracted_uinode.clip.as_ref()) {
                             continue;
                         }
-                        write_polygon(&mut verts, &mut elems, vertices, make_vertex);
+                    }
+                    ExtractedUiItem::NvfLetters { color, letters } => {
+                        let image = gpu_images
+                            .get(extracted_uinode.image)
+                            .expect("Image was checked during batching and should still exist")
+                            .size_2d()
+                            .as_vec2();
+                        let quads = letters.iter().map(|letter| NodeQuad::letter(extracted_uinode.transform, letter, image, *color));
+                        let mut drawn = false;
+                        for quad in quads {
+                            drawn |= quad.write(&mut verts, &mut elems, extracted_uinode.clip.as_ref());
+                        }
+                        if !drawn {
+                            continue;
+                        }
                     }
                     ExtractedUiItem::Glyphs { glyphs } => {
                         let image = gpu_images
