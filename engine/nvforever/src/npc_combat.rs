@@ -3661,14 +3661,15 @@ pub(crate) fn fight(
                         }
                     }
                     // Blows whose clip has reached its `Hit` key land, if the target is
-                    // still within reach.
+                    // still within reach (horizontally and vertically, matching swing start).
+                    let in_reach = near && (feet[2] - tfeet[2]).abs() < 128.0;
                     for b in &mut fighter.blows {
                         b.0 -= dt;
                     }
                     let (due, wait): (Vec<_>, Vec<_>) = std::mem::take(&mut fighter.blows).into_iter().partition(|b| b.0 <= 0.0);
                     fighter.blows = wait;
                     for (_, b) in due {
-                        if near {
+                        if in_reach {
                             strike.write(ActorStrike { point: tchest, ..b });
                         } else {
                             f.stats.missed += 1;
@@ -3680,7 +3681,6 @@ pub(crate) fn fight(
                     // fighter in reach that is not ready this frame (turning to its
                     // target, staggered) keeps its recovery owed for that decision
                     // (peer review on #7297).
-                    let in_reach = near && (feet[2] - tfeet[2]).abs() < 128.0;
                     let decides_near = ready && in_reach;
                     let recovering = fighter.strike_in <= 0.0 && owes_recovery(fighter.recover, fighter.swing.as_ref());
                     if recovering && !in_reach {
