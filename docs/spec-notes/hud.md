@@ -1747,10 +1747,19 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
 - **NVForever** (`engine/nvf-play/src/grenade_indicator.rs`): the picture at zoom 120 from
   the box's top left, cut to the box, as the tile renderer reads `zoom`; one mark per live
   grenade whose explosion radius + 64 reaches the player's feet (the rule actors use to
-  get away, combat-ai.md §17.7), the nearest 8; on the grenade upright while it is in
-  view, else on the view's edge 90 pixels in, turned so the point faces it
-  [hypothesis: all of the placing; observer check 190]. Not the player's own grenade in
-  its first 0.5 s. The Tweaks tab's three grenade-indicator switches (tweaks.md).
+  get away, combat-ai.md §17.7), the nearest 8 [hypothesis: the reach; observer check
+  190]. Not the player's own grenade in its first 0.5 s [design]. The Tweaks tab's three
+  grenade-indicator switches (tweaks.md).
+- **Its place and turn** [design: owner 2026-12-22, #9664]: the mark does not move. It
+  stays at `Explosive_positioning_rect`'s place, the middle of the view (W/2, 480
+  [documented: the menu file]), where the crosshair is, for every grenade, in view or not.
+  The picture turns about that point so its point faces the explosive: the way it lies on
+  the screen from the crosshair, and for one out of view or behind the camera the way it
+  lies from the line of sight (camera space: right and up). It follows the explosive as it
+  or the player moves. Exactly on the line of sight the point is up for one ahead and down
+  for one behind [design]. Several marks share the spot, each with its own turn; the
+  crosshair does not turn. (Until then the mark stood on the grenade while it was in view,
+  else on the view's edge, a guess.)
 
 
 ### Hover text consumers of the ammo copy's alpha

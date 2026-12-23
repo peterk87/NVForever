@@ -320,9 +320,9 @@ the bullet and note the ruling in the spec it links to.
     and its tweak waits. (`engine/nvf-play/src/key_repeat.rs`, `shake.rs`)
 66. **A grenade indicator on the HUD (#1891).** NVForever had none; it now draws the
     menu files' own explosive indicator for every live grenade whose blast would reach
-    you, on the grenade or on the view's edge pointing at it, for everyone. Where the
-    original puts it is a guess (observer check 190). The Tweaks tab's Hide Grenade
-    Indicator turns it off. (`engine/nvf-play/src/grenade_indicator.rs`)
+    you, for everyone. It stays round the crosshair and turns to point at the grenade
+    (your word, 2026-12-22, #9664); how near a grenade must be is a guess (observer check
+    190). The Tweaks tab's Hide Grenade Indicator turns it off. (`engine/nvf-play/src/grenade_indicator.rs`)
 67. **An idle vanity camera (#1891).** After 120 s with no input (the master's
     `fVanityModeAutoDelay`), the camera goes to third person and slowly circles you (a
     turn in about 42 s, our number); any input ends it and the view stays third person,
