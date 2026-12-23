@@ -421,7 +421,7 @@ fn shift_list_text(ui: &mut Ui, text_tile: TileId, shift: f64) -> f64 {
         .and_then(|idx| ui.tile(text_tile).traits[idx].expr.clone());
     match x_expr {
         Some(ops) => {
-            if ops != shifted_x_ops() {
+            if ops.as_ref() != shifted_x_ops().as_slice() {
                 // Seed `_ysi_base_x` with the already-evaluated `x` so `ySIImage/x` lands
                 // at the right spot on the first frame (before the next `ui.update()`
                 // evaluates `_ysi_base_x`), then move the file's operators there and wrap

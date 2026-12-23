@@ -377,7 +377,9 @@ pub struct Trait {
     pub name: String,
     pub value: Value,
     /// The operators that work the value out, when it is not a plain value.
-    pub expr: Option<Vec<Op>>,
+    /// Immutable operators can be shared by all rows of a template. Values,
+    /// evaluation state, dependency lists and write serials remain per tile.
+    pub expr: Option<Arc<[Op]>>,
     /// The tree's change count when the value last changed.
     pub changed: u64,
     /// Every external setter/XML replacement, even equal values; never expression work.
@@ -400,7 +402,7 @@ pub struct Trait {
 }
 
 impl Trait {
-    fn new(name: String, value: Value, expr: Option<Vec<Op>>, changed: u64) -> Trait {
+    fn new(name: String, value: Value, expr: Option<Arc<[Op]>>, changed: u64) -> Trait {
         Trait {
             name,
             value,
@@ -1467,11 +1469,11 @@ impl Ui {
         }
         // Hash a new XML trait once for both lookup and insertion.
         let key = trait_key(&e.name);
-        self.set_xml_field(tile, &e.name, key, value, expr, built_in_label);
+        self.set_xml_field(tile, &e.name, key, value, expr.map(Arc::from), built_in_label);
     }
 
     fn set_xml_field(
-        &mut self, tile: TileId, name: &str, key: u64, value: Value, expr: Option<Vec<Op>>, built_in_label: Option<String>,
+        &mut self, tile: TileId, name: &str, key: u64, value: Value, expr: Option<Arc<[Op]>>, built_in_label: Option<String>,
     ) {
         let existing = self.tile(tile).trait_index_hashed(name, key);
         let write_serial = self.next_write_serial();
@@ -2248,7 +2250,7 @@ impl Ui {
     /// [`Ui::update`]; until then the trait keeps the value it had [design]. Nothing for an
     /// id whose tile is unloaded.
     #[track_caller]
-    pub fn set_trait_expr(&mut self, tile: TileId, name: &str, ops: Vec<crate::expr::Op>) {
+    pub fn set_trait_expr(&mut self, tile: TileId, name: &str, ops: impl Into<Arc<[Op]>>) {
         self.entered("set_trait_expr");
         if !self.is_live(tile) {
             return;
@@ -2260,7 +2262,7 @@ impl Ui {
         let slot = self.slot(tile).expect("a loaded tile");
         self.forget_expression(tile, k as u32);
         let tr = &mut self.tiles[slot].traits[k];
-        tr.expr = Some(ops);
+        tr.expr = Some(ops.into());
         tr.changed = gen;
         tr.write_serial = write_serial;
         tr.evaluated = 0;
@@ -3334,7 +3336,7 @@ struct RowTemplate {
 enum RowPart {
     Dynamic(Box<Element>),
     Child { kind: String, name: String, fields: usize, children: Vec<RowPart> },
-    Field { name: String, key: u64, value: Value, expr: Option<Vec<Op>> },
+    Field { name: String, key: u64, value: Value, expr: Option<Arc<[Op]>> },
 }
 
 impl RowPart {
@@ -3359,7 +3361,7 @@ impl RowPart {
                     parts.push(Self::Dynamic(Box::new(e.clone())));
                     continue;
                 }
-                parts.push(Self::Field { name: e.name.clone(), key: trait_key(&e.name), value, expr });
+                parts.push(Self::Field { name: e.name.clone(), key: trait_key(&e.name), value, expr: expr.map(Arc::from) });
             }
         }
         Some(parts)

@@ -298,3 +298,37 @@ fn prepared_rows_detect_template_edits_nested_definitions_and_dead_parents() {
     ui.unload_tile(parent);
     assert!(rows.add(&mut ui, parent, "Entry", "Unreachable").is_none());
 }
+
+#[test]
+fn identical_row_programs_have_independent_state_and_edits() {
+    let source = MemSource::default().with("m.xml", r#"<menu name="M">
+        <template name="Row"><rect name="Original">
+            <user0>0</user0><user1><copy src="me()" trait="user0"/><add>7</add></user1>
+        </rect></template><rect name="List"/></menu>"#);
+    let mut ui = Ui::new();
+    ui.load_menu(&source, "m.xml").unwrap();
+    let list = ui.find_tile("M/List").unwrap();
+    let mut rows = CodeRows::default();
+    let a = rows.add(&mut ui, list, "Row", "Alpha").unwrap();
+    let b = rows.add(&mut ui, list, "Row", "Bravo").unwrap();
+    let program = |ui: &Ui, id| {
+        let tile = ui.tile(id);
+        tile.traits[tile.trait_index("user1").unwrap()].expr.clone().unwrap()
+    };
+    assert!(Arc::ptr_eq(&program(&ui, a), &program(&ui, b)));
+    ui.set_trait(a, "user0", Value::Num(2.0));
+    ui.set_trait(b, "user0", Value::Num(30.0));
+    ui.update();
+    assert_eq!(ui.tile(a).get("user1"), Some(&Value::Num(9.0)));
+    assert_eq!(ui.tile(b).get("user1"), Some(&Value::Num(37.0)));
+    ui.set_trait_expr(a, "user1", vec![Op { kind: crate::expr::OpKind::Copy, arg: crate::expr::Arg::Const(Value::Num(19.0)) }]);
+    ui.update();
+    assert!(!Arc::ptr_eq(&program(&ui, a), &program(&ui, b)));
+    assert_eq!(ui.tile(a).get("user1"), Some(&Value::Num(19.0)));
+    assert_eq!(ui.tile(b).get("user1"), Some(&Value::Num(37.0)));
+    ui.unload_tile(a);
+    drop(rows);
+    ui.set_trait(b, "user0", Value::Num(4.0));
+    ui.update();
+    assert_eq!(ui.tile(b).get("user1"), Some(&Value::Num(11.0)));
+}
