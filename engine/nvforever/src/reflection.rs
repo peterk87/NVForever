@@ -1699,7 +1699,8 @@ mod tests {
         };
         assert_eq!(resize(&mut app), vec![AssetEvent::Modified { id: material.id() }]);
         let resized = app.world().resource::<Assets<Image>>().get(&image).unwrap().texture_descriptor.size;
-        assert_eq!((resized.width, resized.height), (640, 360));
+        let expected = if reflection_light_enabled() { (320, 180) } else { (640, 360) };
+        assert_eq!((resized.width, resized.height), expected);
         assert!(resize(&mut app).is_empty(), "the same size again: nothing to rebind");
     }
 

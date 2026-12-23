@@ -2046,21 +2046,29 @@ mod grade_shader {
         assert_eq!(shader.matches("let le = ").count(), 1, "the excess is graded once, behind `has_excess`");
     }
 
-    /// The grade shader, its import replaced by the fullscreen vertex output it brings, is
-    /// valid WGSL (imagespace.wesl has no WESL conditions).
+    /// Compose the real grade and fullscreen modules in the standalone and fused
+    /// variants. Only the fused pipeline binds the post parameters and glow texture.
     #[test]
     fn the_shader_is_valid_wgsl() {
+        use bevy::shader::ShaderDefVal;
         use wgpu::naga;
-        let source = include_str!("imagespace.wesl").replace("\r\n", "\n");
-        // As bevy_core_pipeline 0.19.1 fullscreen.wgsl declares it.
-        let mut plain = String::from("struct FullscreenVertexOutput {\n    @builtin(position) position: vec4<f32>,\n    @location(0) uv: vec2<f32>,\n};\n");
-        for line in source.lines().filter(|l| !l.starts_with("import ")) {
-            assert!(!line.contains("@if"), "a WESL condition this test does not resolve: {line}");
-            plain.push_str(line);
-            plain.push('\n');
+        let entry = "embedded://nvforever/imagespace.wesl";
+        let modules = [
+            ("embedded://bevy_core_pipeline/fullscreen_vertex_shader.wesl".to_string(),
+                include_str!("../../vendor/bevy_core_pipeline/src/fullscreen_vertex_shader.wesl").to_string()),
+            (entry.to_string(), include_str!("imagespace.wesl").to_string()),
+        ];
+        for fused in [false, true] {
+            let defs = [ShaderDefVal::Bool("FUSE_POST_COMPOSITE".into(), fused)];
+            let plain = crate::mesh_blend_shader_tests::compose(&modules, entry, &defs);
+            let module = naga::front::wgsl::parse_str(&plain).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&plain)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+                .validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(module.entry_points.iter().any(|e| e.name == "fragment"));
+            for binding in [3, 4] {
+                let bound = module.global_variables.iter().any(|(_, v)| v.binding.as_ref().is_some_and(|b| b.group == 0 && b.binding == binding));
+                assert_eq!(bound, fused, "fused {fused} binding {binding}");
+            }
         }
-        let module = naga::front::wgsl::parse_str(&plain).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&plain)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
-        assert!(module.entry_points.iter().any(|e| e.name == "fragment"));
     }
 }

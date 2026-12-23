@@ -1698,9 +1698,9 @@ mod tests {
         assert!(shown(&mut app, viewer, DISABLED).is_empty(), "the viewer leaves it out");
         // Its cell loads: the ring's copy gives way to it, and goes once it is fully drawn.
         let mut cells = HashMap::from([((3, 0), state(1.0, false, false))]);
-        assert!(step_cells(&mut cells, |_| Some((0.5, false)), (1, 0), 2, 3, false, true, 0.1, &[]).is_empty());
+        assert!(step_cells(&mut cells, |_| Some((0.5, false)), &|_| false, (1, 0), 2, 3, false, true, 0.1, &[]).is_empty());
         assert_eq!(ring_range(cells[&(3, 0)].level, Some(0.5)), RingRange::Under(fade::step(0.5)));
-        assert_eq!(step_cells(&mut cells, |_| Some((1.0, true)), (1, 0), 2, 3, false, true, 0.1, &[]), [(3, 0)], "one door, the loaded cell's");
+        assert_eq!(step_cells(&mut cells, |_| Some((1.0, true)), &|_| false, (1, 0), 2, 3, false, true, 0.1, &[]), [(3, 0)], "one door, the loaded cell's");
     }
 
     /// Stage 2: the distant tree billboards crossfade against ring cells' trees as against

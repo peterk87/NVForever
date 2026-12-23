@@ -2223,7 +2223,13 @@ mod tests {
                 bevy::shader::Source::Wesl(text) | bevy::shader::Source::Wgsl(text) => text,
                 _ => panic!("the source kind changed"),
             };
-            assert_eq!(*text, good, "the text is the vendored file's either way");
+            if installed && nvf_assets::authored::fast_display_lighting() {
+                let expected = display_shader::fast_lighting_patched(&display_shader::unix_lines(&good), run.physical)
+                    .expect("the vendored shader still has the fast lighting anchors");
+                assert_eq!(*text, expected, "the installer applied the configured light loop");
+            } else {
+                assert_eq!(*text, good, "ordinary and failed installs keep the original text");
+            }
             if installed {
                 assert_eq!(defs(stored), pbr_functions_defs(run), "the run's defs on the shader");
             } else {

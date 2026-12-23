@@ -3535,7 +3535,7 @@ mod tests {
         };
         let layers = fields("TerrainLayers");
         let names: Vec<&str> = layers.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["counts", "tile", "height", "parallax", "depths_low", "depths_high"], "TerrainLayersUniform's fields, in order");
+        assert_eq!(names, ["counts", "tile", "height", "parallax", "depths_low", "depths_high", "ref_luma_low", "ref_luma_high"], "TerrainLayersUniform's fields, in order");
         assert!(layers[0].1 == "vec4<u32>" && layers[1..].iter().all(|(_, t)| t == "vec4<f32>"), "{layers:?}");
         assert_eq!(TerrainLayersUniform::min_size().get(), 16 * layers.len() as u64);
         // The index table: one u32 per index of range(50..71) (the data, then every texture).

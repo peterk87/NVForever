@@ -803,14 +803,18 @@ mod tests {
             .filter_map(|l| l.trim().strip_prefix("impl Plugin for ").and_then(|r| r.split_whitespace().next()).map(str::to_string))
             .collect();
         assert!(plugins.len() > 30, "{plugins:?}");
-        let added = |p: &str| {
-            let word = |l: &str| l.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == p);
-            texts.iter().flat_map(|t| t.lines()).filter(|l| word(l)).any(|l| {
-                let l = l.trim();
-                !l.starts_with("impl Plugin for") && !l.starts_with("pub struct") && !l.starts_with("struct") && !l.starts_with("//")
-            })
-        };
-        let missing: Vec<&String> = plugins.iter().filter(|p| !added(p)).collect();
+        // A single walk over the same candidate lines answers all names.
+        let mut unseen: std::collections::HashSet<_> = plugins.iter().map(String::as_str).collect();
+        for l in texts.iter().flat_map(|t| t.lines()).map(str::trim) {
+            if l.starts_with("impl Plugin for") || l.starts_with("pub struct") || l.starts_with("struct") || l.starts_with("//") {
+                continue;
+            }
+            for word in l.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                if !word.is_empty() { unseen.remove(word); }
+            }
+            if unseen.is_empty() { break; }
+        }
+        let missing: Vec<&String> = plugins.iter().filter(|p| unseen.contains(p.as_str())).collect();
         assert!(missing.is_empty(), "plugins never added: {missing:?}");
     }
 
