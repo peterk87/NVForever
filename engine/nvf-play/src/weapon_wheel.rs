@@ -921,7 +921,14 @@ pub(crate) fn step_slot_weapon(
     let base = match *step_base {
         Some((s, slots)) if s == picked => slots,
         _ => {
-            let slots = hotkeys.0;
+            // The other slots' weapons as they are now: one worn since it was put in its
+            // slot is still the unit carried, so choosing it here swaps the two slots.
+            let mut slots = hotkeys.0;
+            for (_, s) in slots.iter_mut().enumerate().filter(|(i, _)| *i != picked) {
+                if let Some(c) = s.and_then(|cur| candidate_index(candidates, cur)) {
+                    *s = Some(candidates[c]);
+                }
+            }
             *step_base = Some((picked, slots));
             slots
         }
