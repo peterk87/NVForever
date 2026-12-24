@@ -238,6 +238,7 @@ impl FailCache {
     }
 
     /// Remember a failure until `now + ttl`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn put(&mut self, start_area: u32, start_space: Option<Space>, goal: u32, p: &PathParams, err: PathError, now: Instant, ttl: Duration) {
         self.entries.retain(|e| e.until > now && !(e.start_area == start_area && e.start_space == start_space && e.goal == goal && e.params == *p));
         if self.entries.len() >= FAIL_CACHE_MAX {

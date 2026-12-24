@@ -2178,7 +2178,7 @@ fn fast_astar_finds_the_same_paths_as_before() {
     let mut b = grid(2, [3000.0, 0.0], 12, 30, 80.0, &[(3, 3), (3, 4), (4, 4)], flat);
     seam(&mut a, &mut b, link_kind::PORTAL);
     let island = grid(3, [10_000.0, 0.0], 3, 3, 100.0, &[], flat);
-    let mut graphs = vec![graph(&[(a, W), (b, W), (island, W)]), corridor_with_door(None)];
+    let mut graphs = [graph(&[(a, W), (b, W), (island, W)]), corridor_with_door(None)];
     let mut points: Vec<[f32; 3]> = Vec::new();
     let mut seed = 12345u32;
     let mut rnd = |m: f32| {

@@ -1522,6 +1522,7 @@ mod scan_frame_tests {
     /// A minute of 100 fps frames over a 60 Hz physics step, 40 actors choosing a package every
     /// 2 s; `hint`: the host says which frames step. Each choice (who, the frame), every actor's
     /// next turn at the end, and how many scans met a step that the next frame would have spared them.
+    #[allow(clippy::type_complexity)]
     fn minute(hint: bool) -> (Vec<(FormId, u32)>, Vec<Option<u64>>, u32, (u32, u32)) {
         let (mut data, mut forms, refs) = no_plugins();
         let (cell, package, base) = (FormId(0x8001), FormId(0x8002), FormId(0x8003));

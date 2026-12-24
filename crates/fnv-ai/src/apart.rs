@@ -143,7 +143,8 @@ impl Known {
     }
 
     fn list(&mut self, bodies: &mut Vec<Body>) {
-        (bodies.clear(), self.from.clear());
+        bodies.clear();
+        self.from.clear();
         for (i, (_, body)) in self.all.iter().enumerate() {
             if let Some(b) = body {
                 bodies.push(*b);
