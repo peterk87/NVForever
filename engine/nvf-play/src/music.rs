@@ -619,6 +619,10 @@ pub struct MusicCues {
     /// A level was just earned (`crate::xp_meter`, as its level-up sound plays): the
     /// default objects' Level Up Music plays once, if its file is there (#991).
     pub level_up: bool,
+    /// The default objects' Level Up Music was heard for a level whose menu has not yet
+    /// opened: the menu's own fanfare (`MUSSuccess`, `crate::ui_sounds`) is not played
+    /// over it, one fanfare per level (#9075).
+    pub level_up_heard: bool,
     requests: Vec<FormId>,
     /// SetMusicState's requests (`fnv_game::nvse_ttw`): 0 stop, 1 pause, 2 resume.
     states: Vec<u8>,
@@ -1145,6 +1149,8 @@ fn play(
     // `DefaultSuccess`, whose `special\success.mp3` is not shipped, so with the shipped
     // data nothing plays and the level-up sound alone is heard (default-objects.md).
     if std::mem::take(&mut cues.level_up) && !music.dead {
+        // A level whose menu never opened (the player died) leaves nothing for this one.
+        cues.level_up_heard = false;
         let dobj = places.forms.default_objects.get(audio::DEFAULT_LEVEL_UP_MUSIC).copied().filter(|&m| m != 0).and_then(|m| places.forms.music.get(&m));
         match dobj.and_then(|t| Some((t, wanted_type(t)?))).filter(|(_, w)| w.files.iter().flatten().any(|f| music.playable(&data.vfs, f))) {
             Some((ty, mut w)) => {
@@ -1159,6 +1165,7 @@ fn play(
                     let t = music.start(&mut commands, &data.vfs, &mut assets, &w, now, Slot::Script);
                     music.script = Some(t);
                     music.level_ups += 1;
+                    cues.level_up_heard = true;
                 }
             }
             None => info!("music: level up: the default objects' level-up music {} has no file to play", dobj.and_then(|t| t.edid.as_deref()).unwrap_or("(none)")),
@@ -1630,7 +1637,7 @@ impl Plugin for MusicPlugin {
                 key: "music",
                 group: crate::pause::GROUP_MENUS,
                 label: "Play Music",
-                note: "On: the music of the place you are in plays. Off: it is silent and goes on unheard.",
+                note: "On: the music of the place you are in and the radios' songs play. Off: they are silent and go on unheard; radio talk is still heard.",
                 switches: "--no-music",
                 get: |w| w.resource::<MusicSettings>().play,
                 set: |w, on| w.resource_mut::<MusicSettings>().play = on,

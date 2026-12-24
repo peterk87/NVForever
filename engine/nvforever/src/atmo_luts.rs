@@ -13,8 +13,8 @@
 //! - Rows `64..96`, columns `0..32` (`32 × 32`): Isotropic multi-scattering transfer `Psi_ms(h, mu_s)`
 //!   (64 Fibonacci-sphere directions × 20 steps per texel, with Mojave desert ground bounce).
 //!
-//! Recomputed on the CPU only when `clearness` moves past [`CLEARNESS_STEP`] (~2–4 ms once on
-//! load and occasionally during weather transitions) and streamed in-place into the existing
+//! Recomputed on the CPU when `clearness` moves to another hundredth ([`cached_luts`]; a weather
+//! fade passes through many) and, past [`CLEARNESS_STEP`], streamed in-place into the existing
 //! GPU texture via `RenderQueue::write_texture`, matching `physical_ibl.rs`. Under display-value
 //! lighting (`!physical_pbr`), no GPU texture or update runs.
 
@@ -29,10 +29,11 @@ use bevy::render::render_resource::{
 use bevy::render::renderer::RenderQueue;
 use bevy::render::texture::GpuImage;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
+use bevy::tasks::{ComputeTaskPool, ParallelSliceMut, TaskPool};
 use fnv_world::sky::smoothstep;
 use half::f16;
 use std::f32::consts::PI;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Packed LUT dimensions (`256 × 96` `Rgba16Float`, 196 KiB).
 pub const LUT_WIDTH: u32 = 256;
@@ -229,92 +230,28 @@ pub struct AtmoLuts {
 
 impl AtmoLuts {
     /// Bake the `256 × 64` transmittance LUT and `32 × 32` isotropic multi-scattering LUT
-    /// for weather `clearness`.
-    pub fn bake(clearness: f32) -> Self {
+    /// for weather `clearness`, done when this returns. The second table's rows are shared out
+    /// over `pool` when it has more than one thread: the callers wait for the tables on the
+    /// main thread. The bits are the same with or without a pool.
+    fn bake(clearness: f32, pool: Option<&TaskPool>) -> Self {
         let c = clearness.clamp(0.0, 1.0);
         let beta_m_s = mie_scattering(c);
         let beta_m_e = mie_extinction(c);
 
-        // 1. Transmittance LUT (256 × 64, 40 steps per texel).
-        let tw = LUT_WIDTH as usize;
-        let th = TRANS_HEIGHT as usize;
-        let mut trans = vec![Vec3::ZERO; tw * th];
-        for y in 0..th {
-            let v = (y as f32 + 0.5) / th as f32;
-            for x in 0..tw {
-                let u = (x as f32 + 0.5) / tw as f32;
-                let (r, mu) = uv_to_transmittance_params(u, v);
-                trans[y * tw + x] = integrate_transmittance(r, mu, beta_m_e);
-            }
-        }
+        // 1. Transmittance LUT (256 × 64): the path's optical depths are the same for every
+        // weather, so only the extinction is applied here.
+        let trans: Vec<Vec3> = optical_depths().iter().map(|od| transmittance(*od, beta_m_e)).collect();
 
         // 2. Multi-Scattering LUT (32 × 32, 64 Fibonacci-sphere directions × 20 steps).
         let ms_w = MS_SIZE as usize;
         let mut ms = vec![Vec3::ZERO; ms_w * ms_w];
         let dirs = fibonacci_sphere_dirs::<64>();
-        let inv_4pi = 1.0 / (4.0 * PI);
-        let sphere_weight = (4.0 * PI) / (dirs.len() as f32);
-
-        for y in 0..ms_w {
-            let v = (y as f32 + 0.5) / ms_w as f32;
-            let h = v * (ATMO_RA - ATMO_RE);
-            let r0 = ATMO_RE + h.max(0.01);
-            for x in 0..ms_w {
-                let u = (x as f32 + 0.5) / ms_w as f32;
-                let mu_s = u * 2.0 - 1.0;
-                let sun_dir = Vec3::new((1.0 - mu_s * mu_s).max(0.0).sqrt(), mu_s, 0.0);
-
-                let mut l_2nd = Vec3::ZERO;
-                let mut f_ms = Vec3::ZERO;
-
-                for &d in &dirs {
-                    let hit_ground = ray_sphere_ground(r0, d.y);
-                    let t_max = hit_ground.unwrap_or_else(|| ray_sphere_exit(r0, d.y, ATMO_RA));
-                    let steps = 20usize;
-                    let dt = t_max / steps as f32;
-                    let mut throughput = Vec3::ONE;
-                    let mut ray_l = Vec3::ZERO;
-                    let mut ray_f = Vec3::ZERO;
-
-                    for i in 0..steps {
-                        let t = (i as f32 + 0.5) * dt;
-                        let p = Vec3::new(d.x * t, r0 + d.y * t, d.z * t);
-                        let r = p.length();
-                        let (rho_r, rho_m, rho_o) = medium_densities(r - ATMO_RE);
-                        let scat = BETA_R * rho_r + Vec3::splat(beta_m_s * rho_m);
-                        let ext = BETA_R * rho_r + Vec3::splat(beta_m_e * rho_m) + BETA_O * rho_o;
-                        let step_t = Vec3::new((-ext.x * dt).exp(), (-ext.y * dt).exp(), (-ext.z * dt).exp());
-                        let integ_factor = (Vec3::ONE - step_t) / ext.max(Vec3::splat(1e-6));
-
-                        let mu_local_s = (p.dot(sun_dir) / r.max(1.0)).clamp(-1.0, 1.0);
-                        let sun_vis = if ray_sphere_ground(r, mu_local_s).is_some() { 0.0 } else { 1.0 };
-                        let t_sun = sample_2d(&trans, tw, th, transmittance_uv(r, mu_local_s)) * sun_vis;
-
-                        // Isotropic phase 1 / (4π) for multi-scattering transfer (Hillaire 2020 §5.3).
-                        ray_l += throughput * (t_sun * scat * inv_4pi) * integ_factor;
-                        ray_f += throughput * scat * integ_factor;
-                        throughput *= step_t;
-                    }
-
-                    // Ground reflection contribution (sunlit Mojave ground bounce).
-                    if hit_ground.is_some() {
-                        let p_g = Vec3::new(d.x * t_max, r0 + d.y * t_max, d.z * t_max);
-                        let n_g = p_g.normalize_or(Vec3::Y);
-                        let n_dot_l = n_g.dot(sun_dir).max(0.0);
-                        if n_dot_l > 0.0 {
-                            let t_g = sample_2d(&trans, tw, th, transmittance_uv(ATMO_RE + 0.01, n_dot_l));
-                            ray_l += throughput * t_g * MOJAVE_GROUND_ALBEDO * (n_dot_l / PI);
-                        }
-                    }
-
-                    l_2nd += ray_l * (sphere_weight * inv_4pi);
-                    f_ms += ray_f * (sphere_weight * inv_4pi);
-                }
-
-                // Infinite-order geometric series Psi_ms = L_2nd / (1 - f_ms).
-                let denom = (Vec3::ONE - f_ms).max(Vec3::splat(0.05));
-                ms[y * ms_w + x] = (l_2nd / denom).clamp(Vec3::ZERO, Vec3::splat(8.0));
+        let bake_row = |y: usize, row: &mut [Vec3]| bake_multiscatter_row(y, row, &trans, &dirs, beta_m_s, beta_m_e);
+        match pool.filter(|p| p.thread_num() > 1) {
+            Some(pool) => {
+                ms.par_chunk_map_mut(pool, ms_w, bake_row);
             }
+            None => ms.chunks_exact_mut(ms_w).enumerate().for_each(|(y, row)| bake_row(y, row)),
         }
 
         Self { trans, ms }
@@ -379,7 +316,21 @@ impl AtmoLuts {
     }
 }
 
-fn integrate_transmittance(r: f32, mu: f32, beta_m_e: f32) -> Vec3 {
+/// The optical depths `(Rayleigh, Mie, ozone)` (km) along the path of every transmittance
+/// texel, row by row (40 steps each). They hold no weather, so they are integrated once.
+fn optical_depths() -> &'static [Vec3] {
+    static DEPTHS: OnceLock<Vec<Vec3>> = OnceLock::new();
+    DEPTHS.get_or_init(|| {
+        let (w, h) = (LUT_WIDTH as usize, TRANS_HEIGHT as usize);
+        let texel = |i: usize| {
+            let (r, mu) = uv_to_transmittance_params(((i % w) as f32 + 0.5) / w as f32, ((i / w) as f32 + 0.5) / h as f32);
+            optical_depth(r, mu)
+        };
+        (0..w * h).map(texel).collect()
+    })
+}
+
+fn optical_depth(r: f32, mu: f32) -> Vec3 {
     let t_max = ray_sphere_exit(r, mu, ATMO_RA);
     let steps = 40usize;
     let dt = t_max / steps as f32;
@@ -392,8 +343,137 @@ fn integrate_transmittance(r: f32, mu: f32, beta_m_e: f32) -> Vec3 {
         od_m += rho_m * dt;
         od_o += rho_o * dt;
     }
-    let tau = BETA_R * od_r + Vec3::splat(beta_m_e * od_m) + BETA_O * od_o;
+    Vec3::new(od_r, od_m, od_o)
+}
+
+#[inline]
+fn transmittance(od: Vec3, beta_m_e: f32) -> Vec3 {
+    let tau = BETA_R * od.x + Vec3::splat(beta_m_e * od.y) + BETA_O * od.z;
     Vec3::new((-tau.x).exp(), (-tau.y).exp(), (-tau.z).exp())
+}
+
+/// The transmittance table read at one radius, for any sun angle: what
+/// `sample_2d(trans, .., transmittance_uv(r, mu))` works out from `r` alone, kept.
+struct TransmittanceAt {
+    r: f32,
+    d_min: f32,
+    d_span: f32,
+    /// Where the two table rows start, and the weight of the second.
+    rows: [usize; 2],
+    ty: f32,
+}
+
+impl TransmittanceAt {
+    fn new(r: f32) -> Self {
+        let (w, h) = (LUT_WIDTH as usize, TRANS_HEIGHT as usize);
+        let r = r.clamp(ATMO_RE, ATMO_RA);
+        let h_top = (ATMO_RA * ATMO_RA - ATMO_RE * ATMO_RE).sqrt();
+        let rho = (r * r - ATMO_RE * ATMO_RE).max(0.0).sqrt();
+        let d_min = ATMO_RA - r;
+        let d_max = rho + h_top;
+        let fy = (rho / h_top).clamp(0.0, 1.0) * (h as f32 - 1.0);
+        let y0 = (fy.floor() as usize).min(h - 1);
+        Self { r, d_min, d_span: (d_max - d_min).max(1e-6), rows: [y0 * w, (y0 + 1).min(h - 1) * w], ty: fy - y0 as f32 }
+    }
+
+    #[inline]
+    fn sample(&self, trans: &[Vec3], mu: f32) -> Vec3 {
+        let w = LUT_WIDTH as usize;
+        let d = ray_sphere_exit(self.r, mu.clamp(-1.0, 1.0), ATMO_RA);
+        // Never negative, so the cast is the floor.
+        let fx = ((d - self.d_min) / self.d_span).clamp(0.0, 1.0) * (w as f32 - 1.0);
+        let x0 = (fx as usize).min(w - 1);
+        let x1 = (x0 + 1).min(w - 1);
+        let tx = fx - x0 as f32;
+        let [a, b] = self.rows;
+        trans[a + x0].lerp(trans[a + x1], tx).lerp(trans[b + x0].lerp(trans[b + x1], tx), self.ty)
+    }
+}
+
+/// Steps of each of the multi-scattering table's rays.
+const MS_STEPS: usize = 20;
+
+/// One step of a multi-scattering ray: what does not depend on the sun.
+struct MarchStep {
+    p: Vec3,
+    r: f32,
+    throughput: Vec3,
+    scat: Vec3,
+    integ_factor: Vec3,
+    sun: TransmittanceAt,
+}
+
+/// One row of the multi-scattering table (one altitude, every sun angle). The rays, the air
+/// along them and the share scattered again are the same for the row's 32 sun angles: they are
+/// worked out once, and each texel adds only the sunlight. Every sum is taken in the order of
+/// the direct form (one march per texel, kept in the tests), so the bits are the same.
+fn bake_multiscatter_row(y: usize, row: &mut [Vec3], trans: &[Vec3], dirs: &[Vec3; 64], beta_m_s: f32, beta_m_e: f32) {
+    let ms_w = MS_SIZE as usize;
+    let inv_4pi = 1.0 / (4.0 * PI);
+    let sphere_weight = (4.0 * PI) / (dirs.len() as f32);
+    let h = (y as f32 + 0.5) / ms_w as f32 * (ATMO_RA - ATMO_RE);
+    let r0 = ATMO_RE + h.max(0.01);
+
+    let mut march: Vec<MarchStep> = Vec::with_capacity(dirs.len() * MS_STEPS);
+    // The ground's normal where a ray meets it, and what is left of the ray there.
+    let mut ground: Vec<Option<(Vec3, Vec3)>> = Vec::with_capacity(dirs.len());
+    let mut f_ms = Vec3::ZERO;
+    for &d in dirs {
+        let hit_ground = ray_sphere_ground(r0, d.y);
+        let t_max = hit_ground.unwrap_or_else(|| ray_sphere_exit(r0, d.y, ATMO_RA));
+        let dt = t_max / MS_STEPS as f32;
+        let mut throughput = Vec3::ONE;
+        let mut ray_f = Vec3::ZERO;
+        for i in 0..MS_STEPS {
+            let t = (i as f32 + 0.5) * dt;
+            let p = Vec3::new(d.x * t, r0 + d.y * t, d.z * t);
+            let r = p.length();
+            let (rho_r, rho_m, rho_o) = medium_densities(r - ATMO_RE);
+            let scat = BETA_R * rho_r + Vec3::splat(beta_m_s * rho_m);
+            let ext = BETA_R * rho_r + Vec3::splat(beta_m_e * rho_m) + BETA_O * rho_o;
+            let step_t = Vec3::new((-ext.x * dt).exp(), (-ext.y * dt).exp(), (-ext.z * dt).exp());
+            let integ_factor = (Vec3::ONE - step_t) / ext.max(Vec3::splat(1e-6));
+            march.push(MarchStep { p, r, throughput, scat, integ_factor, sun: TransmittanceAt::new(r) });
+            ray_f += throughput * scat * integ_factor;
+            throughput *= step_t;
+        }
+        ground.push(hit_ground.is_some().then(|| {
+            let p_g = Vec3::new(d.x * t_max, r0 + d.y * t_max, d.z * t_max);
+            (p_g.normalize_or(Vec3::Y), throughput)
+        }));
+        f_ms += ray_f * (sphere_weight * inv_4pi);
+    }
+    // Infinite-order geometric series Psi_ms = L_2nd / (1 - f_ms).
+    let denom = (Vec3::ONE - f_ms).max(Vec3::splat(0.05));
+
+    let at_ground = TransmittanceAt::new(ATMO_RE + 0.01);
+    for (x, out) in row.iter_mut().enumerate() {
+        let mu_s = (x as f32 + 0.5) / ms_w as f32 * 2.0 - 1.0;
+        let sun_dir = Vec3::new((1.0 - mu_s * mu_s).max(0.0).sqrt(), mu_s, 0.0);
+        let mut l_2nd = Vec3::ZERO;
+        for (ray, ground) in march.as_chunks::<MS_STEPS>().0.iter().zip(&ground) {
+            let mut ray_l = Vec3::ZERO;
+            for s in ray {
+                let mu_local_s = (s.p.dot(sun_dir) / s.r.max(1.0)).clamp(-1.0, 1.0);
+                // The ground hides the sun: the step adds nothing.
+                if ray_sphere_ground(s.r, mu_local_s).is_some() {
+                    continue;
+                }
+                let t_sun = s.sun.sample(trans, mu_local_s);
+                // Isotropic phase 1 / (4π) for multi-scattering transfer (Hillaire 2020 §5.3).
+                ray_l += s.throughput * (t_sun * s.scat * inv_4pi) * s.integ_factor;
+            }
+            // Ground reflection contribution (sunlit Mojave ground bounce).
+            if let Some((n_g, throughput)) = *ground {
+                let n_dot_l = n_g.dot(sun_dir).max(0.0);
+                if n_dot_l > 0.0 {
+                    ray_l += throughput * at_ground.sample(trans, n_dot_l) * MOJAVE_GROUND_ALBEDO * (n_dot_l / PI);
+                }
+            }
+            l_2nd += ray_l * (sphere_weight * inv_4pi);
+        }
+        *out = (l_2nd / denom).clamp(Vec3::ZERO, Vec3::splat(8.0));
+    }
 }
 
 fn fibonacci_sphere_dirs<const N: usize>() -> [Vec3; N] {
@@ -437,7 +517,7 @@ pub fn cached_luts(clearness: f32) -> Arc<AtmoLuts> {
             }
         }
     }
-    let luts = Arc::new(AtmoLuts::bake(key as f32 / 100.0));
+    let luts = Arc::new(AtmoLuts::bake(key as f32 / 100.0, ComputeTaskPool::try_get().map(|p| &**p)));
     if let Ok(mut guard) = CPU_LUT_CACHE.lock() {
         *guard = Some((key, Arc::clone(&luts)));
     }
@@ -745,6 +825,116 @@ fn write_atmo_lut(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::tasks::TaskPoolBuilder;
+
+    /// The direct form of [`AtmoLuts::bake`]: every texel marches its own rays.
+    fn bake_direct(clearness: f32) -> AtmoLuts {
+        let c = clearness.clamp(0.0, 1.0);
+        let beta_m_s = mie_scattering(c);
+        let beta_m_e = mie_extinction(c);
+
+        // 1. Transmittance LUT (256 × 64, 40 steps per texel).
+        let tw = LUT_WIDTH as usize;
+        let th = TRANS_HEIGHT as usize;
+        let mut trans = vec![Vec3::ZERO; tw * th];
+        for y in 0..th {
+            let v = (y as f32 + 0.5) / th as f32;
+            for x in 0..tw {
+                let u = (x as f32 + 0.5) / tw as f32;
+                let (r, mu) = uv_to_transmittance_params(u, v);
+                trans[y * tw + x] = transmittance(optical_depth(r, mu), beta_m_e);
+            }
+        }
+
+        // 2. Multi-Scattering LUT (32 × 32, 64 Fibonacci-sphere directions × 20 steps).
+        let ms_w = MS_SIZE as usize;
+        let mut ms = vec![Vec3::ZERO; ms_w * ms_w];
+        let dirs = fibonacci_sphere_dirs::<64>();
+        let inv_4pi = 1.0 / (4.0 * PI);
+        let sphere_weight = (4.0 * PI) / (dirs.len() as f32);
+
+        for y in 0..ms_w {
+            let v = (y as f32 + 0.5) / ms_w as f32;
+            let h = v * (ATMO_RA - ATMO_RE);
+            let r0 = ATMO_RE + h.max(0.01);
+            for x in 0..ms_w {
+                let u = (x as f32 + 0.5) / ms_w as f32;
+                let mu_s = u * 2.0 - 1.0;
+                let sun_dir = Vec3::new((1.0 - mu_s * mu_s).max(0.0).sqrt(), mu_s, 0.0);
+
+                let mut l_2nd = Vec3::ZERO;
+                let mut f_ms = Vec3::ZERO;
+
+                for &d in &dirs {
+                    let hit_ground = ray_sphere_ground(r0, d.y);
+                    let t_max = hit_ground.unwrap_or_else(|| ray_sphere_exit(r0, d.y, ATMO_RA));
+                    let steps = 20usize;
+                    let dt = t_max / steps as f32;
+                    let mut throughput = Vec3::ONE;
+                    let mut ray_l = Vec3::ZERO;
+                    let mut ray_f = Vec3::ZERO;
+
+                    for i in 0..steps {
+                        let t = (i as f32 + 0.5) * dt;
+                        let p = Vec3::new(d.x * t, r0 + d.y * t, d.z * t);
+                        let r = p.length();
+                        let (rho_r, rho_m, rho_o) = medium_densities(r - ATMO_RE);
+                        let scat = BETA_R * rho_r + Vec3::splat(beta_m_s * rho_m);
+                        let ext = BETA_R * rho_r + Vec3::splat(beta_m_e * rho_m) + BETA_O * rho_o;
+                        let step_t = Vec3::new((-ext.x * dt).exp(), (-ext.y * dt).exp(), (-ext.z * dt).exp());
+                        let integ_factor = (Vec3::ONE - step_t) / ext.max(Vec3::splat(1e-6));
+
+                        let mu_local_s = (p.dot(sun_dir) / r.max(1.0)).clamp(-1.0, 1.0);
+                        let sun_vis = if ray_sphere_ground(r, mu_local_s).is_some() { 0.0 } else { 1.0 };
+                        let t_sun = sample_2d(&trans, tw, th, transmittance_uv(r, mu_local_s)) * sun_vis;
+
+                        // Isotropic phase 1 / (4π) for multi-scattering transfer (Hillaire 2020 §5.3).
+                        ray_l += throughput * (t_sun * scat * inv_4pi) * integ_factor;
+                        ray_f += throughput * scat * integ_factor;
+                        throughput *= step_t;
+                    }
+
+                    // Ground reflection contribution (sunlit Mojave ground bounce).
+                    if hit_ground.is_some() {
+                        let p_g = Vec3::new(d.x * t_max, r0 + d.y * t_max, d.z * t_max);
+                        let n_g = p_g.normalize_or(Vec3::Y);
+                        let n_dot_l = n_g.dot(sun_dir).max(0.0);
+                        if n_dot_l > 0.0 {
+                            let t_g = sample_2d(&trans, tw, th, transmittance_uv(ATMO_RE + 0.01, n_dot_l));
+                            ray_l += throughput * t_g * MOJAVE_GROUND_ALBEDO * (n_dot_l / PI);
+                        }
+                    }
+
+                    l_2nd += ray_l * (sphere_weight * inv_4pi);
+                    f_ms += ray_f * (sphere_weight * inv_4pi);
+                }
+
+                // Infinite-order geometric series Psi_ms = L_2nd / (1 - f_ms).
+                let denom = (Vec3::ONE - f_ms).max(Vec3::splat(0.05));
+                ms[y * ms_w + x] = (l_2nd / denom).clamp(Vec3::ZERO, Vec3::splat(8.0));
+            }
+        }
+
+        AtmoLuts { trans, ms }
+    }
+
+    /// Sharing a row's marches and the weather-free optical depths changes no bit of either
+    /// table, at any clearness the cache can ask for (hundredths; a spread of them here).
+    #[test]
+    fn the_shared_marches_bake_the_same_bits_as_one_march_per_texel() {
+        let bits = |v: &[Vec3]| v.iter().map(|c| c.to_array().map(f32::to_bits)).collect::<Vec<_>>();
+        let pools = [1, 2, 4, 8].map(|n| TaskPoolBuilder::new().num_threads(n).build());
+        for key in [0, 1, 5, 25, 50, 55, 73, 99, 100] {
+            let clearness = key as f32 / 100.0;
+            let want = bake_direct(clearness);
+            for pool in std::iter::once(None).chain(pools.iter().map(Some)) {
+                let got = AtmoLuts::bake(clearness, pool);
+                let threads = pool.map(|p| p.thread_num());
+                assert!(bits(&got.trans) == bits(&want.trans), "transmittance at {clearness}, {threads:?} threads");
+                assert!(bits(&got.ms) == bits(&want.ms), "multi-scattering at {clearness}, {threads:?} threads");
+            }
+        }
+    }
 
     #[test]
     fn transmittance_uv_round_trips_above_horizon() {
@@ -761,7 +951,7 @@ mod tests {
 
     #[test]
     fn hillaire_luts_produce_physical_desert_transmittance_and_multiscatter() {
-        let luts = AtmoLuts::bake(1.0);
+        let luts = AtmoLuts::bake(1.0, None);
         let t_zenith = luts.sample_transmittance(ATMO_RE + ATMO_H0, 1.0);
         let t_low = luts.sample_transmittance(ATMO_RE + ATMO_H0, 0.08);
         assert!(t_zenith.x > 0.7 && t_zenith.z > 0.4, "clear overhead transmittance: {t_zenith:?}");
@@ -783,7 +973,7 @@ mod tests {
 
     #[test]
     fn packed_lut_has_expected_rgba16f_size_and_finite_texels() {
-        let luts = AtmoLuts::bake(0.8);
+        let luts = AtmoLuts::bake(0.8, None);
         let mut bytes = Vec::new();
         luts.pack_rgba16f(&mut bytes);
         assert_eq!(bytes.len(), (LUT_WIDTH * LUT_HEIGHT * BYTES_PER_TEXEL) as usize);

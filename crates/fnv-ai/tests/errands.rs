@@ -812,6 +812,33 @@ fn a_flee_package_boxed_in_its_location_area_stands_and_its_goal_is_met() {
     assert!(s.goal_met(R_HOMEBODY));
 }
 
+/// A flee package located "near current location" has its actor at its destination
+/// wherever it stands: it stays beside its target, reading FLEE, instead of running as a
+/// package without a location does [observed: GoodspringsSettler03Ref on
+/// VTerrifyingPresencePackage (flee the player to 768; near the current location, 2,000),
+/// 200 units from the player, did not move in 0.4 game hours, procedure FLEE,
+/// packages.md §4; #8851].
+#[test]
+fn a_flee_package_near_its_current_location_stays_beside_its_target() {
+    use fnv_game::package::{Location, LocationKind};
+    let mut f = fixture();
+    f.data.package_defs.get_mut(&FormId(P_FLEE)).unwrap().location = Some(Location { kind: LocationKind::NearCurrent, radius: 2000 });
+    let mut s = sim(&f, &[R_COWARD]);
+    let feet = s.feet(R_COWARD);
+    // The guest, the package's target and no enemy, is 300 off, within the 600.
+    assert!(dist(feet, [150.0, 150.0, 0.0]) < 600.0);
+    s.run(10.0);
+    let ev = s.events(R_COWARD);
+    assert!(!ev.iter().any(|e| matches!(e, AiEvent::FleeRuns { .. })), "it does not run: {ev:?}");
+    assert!(ev.iter().any(|e| matches!(e, AiEvent::FleeSafe { from: Some(from), .. } if from.0 == R_GUEST)), "{ev:?}");
+    assert!(dist(s.feet(R_COWARD), feet) < 1.0, "{:?}", s.feet(R_COWARD));
+    assert_eq!(s.ai.agents[&FormId(R_COWARD)].activity, Activity::There);
+    assert!(s.goal_met(R_COWARD));
+    // Its target at hand, it reads the run-time flee package (the settler: 10 / 16).
+    assert_eq!(reads(&mut s, "CowardRef"), [10.0, 16.0, 1.0]);
+    assert!(!s.game.awareness.state(FormId(R_COWARD)).in_combat(), "it does not fight");
+}
+
 /// A flee package whose location is its own interior cell keeps away from the threat
 /// within the cell, as inside a location's radius, instead of standing with its goal met
 /// next to it (#7049).

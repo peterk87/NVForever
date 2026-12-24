@@ -1241,7 +1241,7 @@ pub fn convert_fos_with_cosave(
                         }
                     }
                 }
-                let script = mgef.as_ref().and_then(|m| m.script).filter(|s| data.scripts.contains_key(s));
+                let script = mgef.as_ref().and_then(|m| m.script).filter(|s| data.enabled_script(*s).is_some());
                 let usage = if eff_item.effect == USAGE_MONITOR { f64::from(mag_u32) } else { 0.0 };
                 let id = g.next_effect;
                 g.next_effect += 1;
@@ -3203,13 +3203,13 @@ fn apply_ref_script_vars(
     let script_id = sv
         .script
         .and_then(|raw| map_id(raw).ok())
-        .filter(|&sid| data.script(sid).is_some())
+        .filter(|&sid| data.enabled_script(sid).is_some())
         .or_else(|| {
             refs.get(rid)
                 .map(|r| r.base)
                 .or_else(|| g.world.peek(rid).map(|s| s.base))
                 .and_then(|base| data.script_of_base(base))
-                .filter(|&sid| data.script(sid).is_some())
+                .filter(|&sid| data.enabled_script(sid).is_some())
         });
     let Some(sid) = script_id else {
         if !sv.vars.is_empty() {

@@ -258,6 +258,19 @@ conditions are run on.
   (full within the minimum, falling as minimum ÷ distance, faded out at the maximum).
   The template's own static attenuation is not applied. Receivers and actors are panned
   as the sound effects are (`crate::sfx::Panned`, audio.md §14.5) [design].
+- Play Music off [design: #8455, a player's report; the owner may reverse it]: with the
+  settings page's Play Music switch off (`music`, `--no-music`; `nvf-play`
+  `music::MusicSettings::play`) a song (a line whose response names a sound form, §3) is
+  played at no level by every receiver, actor, the poker table and the Pip-Boy; talk (a
+  voice file: DJ lines, news), the stations' loops and static are heard as before
+  (`radio::heard_part`). Only the level changes: the programme, the lines' lengths and
+  end scripts and the cover the sound gives are as with the switch on, so a song goes on
+  unheard, as the place's music does (audio.md), and switching it on in the middle of a
+  song is heard from where the station has got to. The switch acts at once, in the
+  middle of a song too. Log: `radio: Play Music off: the stations' songs are silent …`
+  when it changes, a song begun under it `… (response N, gain 0.000)`, and at the end
+  `radio: Play Music off at exit; N songs begun unheard with it off`. Not covered: a
+  Code Mod's own station (its stream is not known to be a song).
 - Pause: the Esc menu and loading screens hold sounds and programmes, as for placed
   loops (audio.md §7), but for the Pip-Boy radio behind a travel's loading screen (§8).
 - No subtitles: a station's talk lines are heard and never subtitled (owner, list 5
@@ -326,7 +339,8 @@ No texts are printed.
   is turned down to silence and fades back in, where it has got to, when it stops;
   static alone leaves the music alone, battle music still plays over the radio, and
   world receivers do not turn the music down [hypothesis: observer check 266; design:
-  the 8 s hold; audio.md §13.2 item 9].
+  the 8 s hold; audio.md §13.2 item 9]. With Play Music off the Pip-Boy's songs are
+  silent (§6), so they do not count as heard here; the music is silent then anyway.
 - **Through a loading screen** (#8039): behind the screen of a travel (a door, fast
   travel, a script moving the player, a seamless door's black) the Pip-Boy goes on with
   what it plays, with no gap, while its station is received; where it is not received at

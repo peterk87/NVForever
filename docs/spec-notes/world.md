@@ -1690,7 +1690,15 @@ byte, not needed yet) and 8 WATR records whose DATA holds an older 186-byte layo
   measured Trans Delta values, each within 0.0001 game hours; hypothesis: a straight line
   between them, untested at 87, 122, 176 and 178]. `transition_seconds` is the same at
   timescale 30. SetWeatherTransitionTimeOverride gives real seconds and is turned into game
-  hours at timescale 30, as before.
+  hours at timescale 30, as before. That is the length of the game's fade, the one scripts and
+  Code Mods see, whatever the graphics settings. While NVForever's volumetric clouds are drawn
+  the picture's fade takes 90 real seconds more (the 90 s turned into game hours at the
+  timescale in force; skipped time moves it at the record's rate), a script's override
+  excepted; the drawn rain begins at the precipitation's begin-fade-in share of that longer
+  fade, while IsRaining keeps the game fade's end [design, decided from stills 13 Dec 2026,
+  #5492; a graphics setting does not change what scripts see, the maintainer's decision of
+  15 Dec 2026; docs/design/graphics-enhanced.md §3.23, "The length of a weather fade with the
+  volume drawn"].
 - **Sun Glare** (byte 4): every New Vegas weather 54; others 0, 127, 176, 255
   [observed]. The glare's strength was fitted on New Vegas skies, so it is scaled by
   Sun Glare ÷ 54 [hypothesis], blended across a weather fade.
@@ -2443,6 +2451,48 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   vertex positions and colours read from the NIFs in Fallout - Meshes.bsa]. The geometry
   and emittance source are enough to identify beam candidates. See the [beam census
   design](../design/room-beams.md) for this engine's selection rules.
+
+  Doc Mitchell's house (GSDocMitchellHouse 0x00103DF9) [observed, 2026-12-19, `fnvtool esm
+  decode` of FalloutNV.esm]: the eight window pieces (NVCraftsmanRmCorInWindow…, e.g.
+  0x00103E18) and the eleven ray cards (IndFXLightRays…, e.g. 0x001062B1) name
+  NVInteriorRegion 0x00169BD1, whose RDWT lists one weather, NVWastelandInterior
+  0x00169BD4. Four OfficeLightAmbNeutral lights placed by the east and west windows
+  (0x00124197, 0x0012419A, 0x001241A0, 0x001241A2)
+  name NewVegasRegion 0x00104160, whose RDWT lists NVWastelandClearNight 0x00176574
+  (chance 100, global VNight 0x00176537) and NVWastelandClear 0x000FFC88 (chance 100, no
+  global). Sunlight (NAM0 colour type 4: sunrise, day, sunset, night, high noon, midnight):
+  NVWastelandInterior (255, 157, 111), (255, 227, 170), (255, 173, 83), (0, 0, 1),
+  (255, 227, 170), (0, 0, 1); NVWastelandClearNight the same but night (152, 171, 192) and
+  midnight (0, 0, 0); NVWastelandClear as that but night (166, 191, 210). So by the rule
+  above the panes and rays are warm by day and
+  black at night, and the lamps by the windows are warm by day and a pale blue at about
+  0.6 of their own colour at night: NVForever's log gives the two sources (255, 227, 170)
+  at 12:00, and (0, 0, 1) and (152, 171, 192) at 23:30 [observed, 2026-12-19, smoke
+  scenarios `doc-windows-day-staged`, `doc-windows-night-staged`; display values, 0-255].
+  Whether the original lights those lamps at night is not checked (observer check
+  8580-window-lamps-at-night).
+
+  **A place loaded ahead.** A source's colour does not depend on which places are loaded:
+  it is the region's weather's sunlight at the game hour, from the first frame an interior
+  is drawn, and loading an exterior ahead behind a door (seamless doors) or leaving and
+  coming back changes it only through the hour and the weather [design, #8580; observed,
+  2026-12-19: one `emittance: source 0x00169bd1 follows …` line in a run of the house
+  through the staging of the Mojave, at night and by day]. What is measured of the place
+  the camera is in counts that place alone: the "daylight" a room's image-based light is
+  lifted by under Physical lighting (`EmittanceState::weather_daylight_luma`, the brightest
+  weather-driven colour on the place's lights; physical_ibl.rs `from_sky_with_daylight`)
+  leaves out the lights of the place loaded ahead [design, #8580]. Before 2026-12-19 it
+  took every loaded light: with the Mojave loaded ahead behind Doc Mitchell's front door
+  at 23:30, Goodsprings' lamps (InvertedDaylightRegion 0x000B362F and
+  InvertedDaylightWarmRegionNV 0x00171CDF: white and (255, 207, 117) at night, black by
+  day) raised the house's measure from 0.40 to 1.00, full daylight at night, and the room
+  and its window glass, which reflects that light, were drawn 5-10 % brighter [observed,
+  2026-12-19: log lines and the test aid's band levels, top band (20.2, 17.4, 11.3)
+  without and (21.2, 18.3, 12.6) with the Mojave loaded ahead, `--graphics-only
+  physical-pbr,volumetric-light,ssgi,light-shafts`; player report R-T8ZWKM2E, #8580]. The
+  house's own 0.40 at night is its lamps' NewVegasRegion colour, which the measure takes
+  as daylight [observed; whether a night sunlight should lift a room is a design question
+  left open].
 
   XEMI on light references [observed, `light_survey --xemi`]: 2,508 of 10,087 interior
   lights carry one (1,497 name a LIGH, 1,011 a REGN such as NVInteriorRegion or

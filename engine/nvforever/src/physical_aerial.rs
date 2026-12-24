@@ -266,7 +266,7 @@ pub(crate) fn update_physical_aerial(
         sky.weather.rainy,
         sky.weather.precipitation_model.is_some(),
     );
-    let mist = if let Some(prev) = sky.prev.as_ref().filter(|_| sky.fade < 1.0) {
+    let mist = if let Some(prev) = sky.look.prev.as_ref().filter(|_| sky.look.fade < 1.0) {
         let mist_prev = mist_params(
             clearness,
             mean_cover,
@@ -274,7 +274,7 @@ pub(crate) fn update_physical_aerial(
             prev.rainy,
             prev.precipitation_model.is_some(),
         );
-        mist_prev.lerp(mist_cur, sky.fade.clamp(0.0, 1.0))
+        mist_prev.lerp(mist_cur, sky.look.fade.clamp(0.0, 1.0))
     } else {
         mist_cur
     };
@@ -429,7 +429,12 @@ fn extract_physical_aerial(
 
     let Some(gpu) = gpu else { return };
     let buffer = gpu.uniform.buffer().cloned();
-    if main.active && gpu.ready {
+    // Bound as soon as the table is wanted, not only once it was computed (#8802): the
+    // bindings are part of every lit pipeline's key (`MeshPipelineKey::NVF_AERIAL_LUT`), and a
+    // camera that got them a few frames into a load had the whole lit set built twice, once
+    // without the def and once with it. Until the table holds a march the uniform says so
+    // ([`uniform_for_frame`]) and the shaders leave the surface as it is.
+    if main.active {
         if let Some(buf) = buffer {
             let bindings = NvfAerialLutBindings {
                 uniform: buf,
@@ -447,9 +452,23 @@ fn extract_physical_aerial(
     }
 }
 
+/// The uniform a frame is drawn with. `table_current`: the table holds a march by the time
+/// this frame's surfaces read it (computed before, or computed this frame ahead of the main
+/// pass). Without one the validity flag (`weather_range.w`, which `physical_aerial.wesl`,
+/// `distant_lights.wesl` and `medium_trace.wesl` all test) is cleared, so a camera that
+/// carries the bindings before the first compute (#8802) draws its surfaces unchanged
+/// instead of reading a table of zeroes.
+pub(crate) fn uniform_for_frame(mut uniform: PhysicalAerialUniform, table_current: bool) -> PhysicalAerialUniform {
+    if !table_current {
+        uniform.weather_range.w = 0.0;
+    }
+    uniform
+}
+
 fn prepare_physical_aerial(
     extracted: Res<ExtractedPhysicalAerial>,
     mut gpu: Option<ResMut<PhysicalAerialGpu>>,
+    gpu_images: Res<RenderAssets<GpuImage>>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
     cache: Res<PipelineCache>,
@@ -459,7 +478,10 @@ fn prepare_physical_aerial(
         gpu.ready = false;
         return;
     }
-    gpu.uniform.set(extracted.uniform);
+    // What `compute_physical_aerial_lut` needs to run this frame, before the main pass.
+    let computes_now = cache.get_compute_pipeline(gpu.compute_pipeline).is_some()
+        && extracted.atmo_lut.as_ref().is_some_and(|h| gpu_images.get(h.id()).is_some());
+    gpu.uniform.set(uniform_for_frame(extracted.uniform, gpu.ready || computes_now));
     gpu.uniform.write_buffer(&device, &queue);
     if let Some(buf) = gpu.uniform.buffer() {
         let id = buf.id();
@@ -524,6 +546,26 @@ fn compute_physical_aerial_lut(
 mod tests {
     use super::*;
     use bevy::render::render_resource::ShaderSize;
+
+    /// #8802: the camera carries the table's bindings before the first compute, so the frames
+    /// until then must tell the shaders the table is not to be read.
+    #[test]
+    fn a_frame_before_the_first_compute_clears_the_validity_flag_and_nothing_else() {
+        let u = PhysicalAerialUniform {
+            params: Vec4::new(AERIAL_MAX_DISTANCE, 0.5, 0.7, 0.9),
+            weather_range: Vec4::new(80_000.0, 1.5, ATMO_H0, 1.0),
+            ..Default::default()
+        };
+        let current = uniform_for_frame(u, true);
+        assert_eq!((current.weather_range, current.params), (u.weather_range, u.params), "a computed table: the uniform as it is");
+        let early = uniform_for_frame(u, false);
+        assert!(early.weather_range.w < 0.5, "the shaders' test `weather_range.w < 0.5` holds");
+        assert_eq!((early.weather_range.truncate(), early.params), (u.weather_range.truncate(), u.params));
+        // The shaders that read the table all test that flag.
+        for (name, src) in [("physical_aerial.wesl", include_str!("physical_aerial.wesl")), ("medium_trace.wesl", include_str!("medium_trace.wesl")), ("distant_lights.wesl", include_str!("distant_lights.wesl"))] {
+            assert!(src.contains("nvf_aerial.weather_range.w"), "{name} tests the validity flag");
+        }
+    }
 
     #[test]
     fn uniform_layout_is_224_bytes() {

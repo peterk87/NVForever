@@ -921,7 +921,7 @@ impl Plugin for CodemodAnimPlugin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nvf_assets::bone_overrides::BoneOverridePlugin;
 
@@ -1133,7 +1133,7 @@ mod tests {
 
     /// A minimal valid NIF 20.2.0.7 holding one named `NiNode` (the shape of
     /// `nvf_play::chargen::vigor`'s test file): a synthetic mesh, no game data.
-    fn minimal_nif(node_name: &str) -> Vec<u8> {
+    pub(crate) fn minimal_nif(node_name: &str) -> Vec<u8> {
         let words = |out: &mut Vec<u8>, xs: &[u32]| {
             for &x in xs {
                 out.extend(x.to_le_bytes());
@@ -1169,7 +1169,7 @@ mod tests {
     /// An app driving props with real models (`ModelCtx` over an empty game data folder)
     /// and a `Phase2aBridge` with `package` registered as mod `prop_mod`; a rig with a
     /// `Bip01 R Hand` bone. Returns the app, the rig and its hand bone.
-    fn prop_app(package: &std::path::Path, game: &std::path::Path) -> (App, Entity, Entity) {
+    pub(crate) fn prop_app(package: &std::path::Path, game: &std::path::Path) -> (App, Entity, Entity) {
         use bevy::math::Affine3A;
         use bevy::mesh::skinning::SkinnedMeshInverseBindposes;
 
@@ -1225,7 +1225,7 @@ mod tests {
         (app, rig, hand)
     }
 
-    fn attach(app: &mut App, mesh: &str) -> u64 {
+    pub(crate) fn attach(app: &mut App, mesh: &str) -> u64 {
         app.world_mut()
             .resource_mut::<CodemodAnimState>()
             .attach_prop_to_bone(AttachPropRequest {

@@ -237,6 +237,9 @@ pub struct Flee {
     pub from: Option<FormId>,
     /// Game units; [`flee_distance`] when the target names none.
     pub distance: f32,
+    /// Where it runs to: the package's location ([`Goal::Near`], [`Goal::Inside`]);
+    /// [`Goal::Here`] for "near current location", where it is already; `None` for a
+    /// package without a location, which runs straight away from the threat.
     pub to: Option<Box<Goal>>,
 }
 
@@ -938,6 +941,13 @@ fn flee(game: &Game, nav: &NavGraph, actor: FormId, def: &PackageDef) -> Goal {
     let to = match def.location.map(|l| stay_at(game, nav, actor, &l)) {
         Some(g @ Goal::Missing(_)) => return g,
         Some(g @ (Goal::Near { .. } | Goal::Inside { .. })) => Some(Box::new(g)),
+        // "Near current location": the actor is at its destination wherever it stands,
+        // so it stays there, its threat at hand, instead of running as a package with
+        // no location does [observed: GoodspringsSettler03Ref on VTerrifyingPresencePackage
+        // (flee the player to 768; near the current location, 2,000), 200 units from the
+        // player, did not move in 0.4 game hours, in procedure FLEE, packages.md §4; the
+        // one Flee Not Combat package of the masters with this location; #8851].
+        Some(Goal::Here) if def.location.is_some_and(|l| l.kind == LocationKind::NearCurrent) => Some(Box::new(Goal::Here)),
         _ => None,
     };
     let n = def.target.map_or(0, |t| t.count_distance);

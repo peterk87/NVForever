@@ -215,7 +215,7 @@ fn owners(data: &GameData) -> Vec<Option<Owner>> {
         .map(|(i, c)| match &c.unit.owner {
             UnitOwner::Script { form } => {
                 let f = FormId(*form);
-                if data.scripts.get(&f) != Some(&i) {
+                if !c.is_enabled() || data.scripts.get(&f) != Some(&i) {
                     return None;
                 }
                 // A quest's script, when that quest alone runs it.

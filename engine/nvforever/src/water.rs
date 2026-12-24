@@ -257,6 +257,16 @@ pub const SHALLOW_TINT_LENGTH: f32 = 90.0;
 #[cfg_attr(not(test), allow(dead_code))]
 pub const SHALLOW_TINT_FLOOR: f32 = 0.62;
 
+/// Water SSR fade & fog-deficit constants (`water.wesl` `SSR_*`, #8590 slice 2) [design].
+#[cfg_attr(not(test), allow(dead_code))]
+pub const SSR_EDGE_FADE: f32 = 0.1;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const SSR_BACK_FADE_START: f32 = 0.35;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const SSR_BACK_FADE_END: f32 = 0.85;
+#[cfg_attr(not(test), allow(dead_code))]
+pub const SSR_FOG_DEFICIT_EPS: f32 = 1.0;
+
 /// The part under the surface (at `surface_y`) of a lamp's straight path down to a
 /// receiver, Bevy space (y up); 0 for a receiver not under the surface or a lamp not above
 /// it (CPU mirror of water.wesl `lamp_path_in_water`, #4829).
@@ -1505,12 +1515,16 @@ mod lamp_tests {
         assert_eq!(lamps_kept(Vec3::splat(1.0), Vec3::splat(3.0)), Vec3::ZERO);
     }
 
-    /// The shader's tint constants are the ones mirrored here.
+    /// The shader's tint and SSR constants are the ones mirrored here.
     #[test]
     fn the_shader_takes_the_mirrored_constants() {
         let wesl = include_str!("water.wesl");
         assert!(wesl.contains(&format!("const SHALLOW_TINT_LENGTH: f32 = {SHALLOW_TINT_LENGTH:?};")));
         assert!(wesl.contains(&format!("const SHALLOW_TINT_FLOOR: f32 = {SHALLOW_TINT_FLOOR:?};")));
+        assert!(wesl.contains(&format!("const SSR_EDGE_FADE: f32 = {SSR_EDGE_FADE:?};")));
+        assert!(wesl.contains(&format!("const SSR_BACK_FADE_START: f32 = {SSR_BACK_FADE_START:?};")));
+        assert!(wesl.contains(&format!("const SSR_BACK_FADE_END: f32 = {SSR_BACK_FADE_END:?};")));
+        assert!(wesl.contains(&format!("const SSR_FOG_DEFICIT_EPS: f32 = {SSR_FOG_DEFICIT_EPS:?};")));
         assert!(wesl.contains(&format!("@if(!{WATER_PHYSICAL_DEF}) import bevy_pbr::render::{{")));
     }
 
@@ -1588,6 +1602,108 @@ mod lamp_tests {
         desktop_defs.push(WATER_PHYSICAL_DEF.into());
         let off = compose(&modules, "embedded://nvforever/water.wesl", &desktop_defs);
         assert!(!off.contains("lamps_through_water"), "the Physical row keeps the bed's lamps");
+
+        // SSR double-fog exclusion (#8590 slice 2): validate HDR + DISTANCE_FOG, non-HDR
+        // TONEMAP_IN_SHADER + DISTANCE_FOG, and no-DEPTH_PREPASS fallback.
+        let mut hdr_fog_defs = desktop_defs.clone();
+        hdr_fog_defs.push("DISTANCE_FOG".into());
+        let hdr_fog_wgsl = compose(&modules, "embedded://nvforever/water.wesl", &hdr_fog_defs);
+        assert!(hdr_fog_wgsl.contains("pbr_deficit"), "HDR path evaluates deficit fog for foreground SSR hits");
+
+        let mut tonemap_modules = modules.clone();
+        let cp_root = src.join("../vendor/bevy_core_pipeline/src");
+        tonemap_modules.push((
+            "embedded://bevy_core_pipeline/tonemapping.wesl".into(),
+            std::fs::read_to_string(cp_root.join("tonemapping.wesl")).unwrap(),
+        ));
+        tonemap_modules.push((
+            "embedded://bevy_core_pipeline/tonemapping/lut_bindings.wesl".into(),
+            std::fs::read_to_string(cp_root.join("tonemapping/lut_bindings.wesl")).unwrap(),
+        ));
+        let mut tonemap_fog_defs = hdr_fog_defs.clone();
+        tonemap_fog_defs.push("TONEMAP_IN_SHADER".into());
+        tonemap_fog_defs.push("TONEMAP_METHOD_REINHARD".into());
+        tonemap_fog_defs.push(ShaderDefVal::UInt("TONEMAPPING_LUT_TEXTURE_BINDING_INDEX".into(), 18));
+        tonemap_fog_defs.push(ShaderDefVal::UInt("TONEMAPPING_LUT_SAMPLER_BINDING_INDEX".into(), 19));
+        let tonemap_fog_wgsl = compose(&tonemap_modules, "embedded://nvforever/water.wesl", &tonemap_fog_defs);
+        assert!(!tonemap_fog_wgsl.contains("pbr_deficit"), "TONEMAP_IN_SHADER never re-fogs already-tonemapped SSR hits");
+
+        let no_prepass_defs: Vec<ShaderDefVal> = defs.iter().filter(|d| !matches!(d, ShaderDefVal::Bool(k, true) if k == "DEPTH_PREPASS")).cloned().collect();
+        let no_prepass_wgsl = compose(&modules, "embedded://nvforever/water.wesl", &no_prepass_defs);
+        assert!(no_prepass_wgsl.contains("fn ssr("), "no-prepass variant compiles clean fallback ssr()");
+
+        // Source-level check: SSR hit is swapped after main_pass_post_lighting_processing, never
+        // mixed into `sky` before it.
+        let wesl = include_str!("water.wesl").replace("\r\n", "\n");
+        assert!(!wesl.contains("sky = mix(sky, traced"), "SSR hit must not mix into sky before fog");
+        assert!(wesl.contains("if traced.trust > 0.0 {"), "unified post-fog SSR swap");
+    }
+
+    fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn ssr_trust_mirror(uh: Vec2, step: i32, steps: i32, dir_view_z: f32) -> f32 {
+        let back_fade = 1.0 - smoothstep(SSR_BACK_FADE_START, SSR_BACK_FADE_END, dir_view_z);
+        if back_fade <= 0.0 {
+            return 0.0;
+        }
+        let edge = uh.x.min(1.0 - uh.x).min(uh.y.min(1.0 - uh.y));
+        smoothstep(0.0, SSR_EDGE_FADE, edge) * (1.0 - smoothstep(0.6, 1.0, step as f32 / steps as f32)) * back_fade
+    }
+
+    fn ssr_fog_deficit_mirror(water_dist: f32, hit_dist: f32) -> f32 {
+        let deficit = water_dist - hit_dist;
+        if deficit > SSR_FOG_DEFICIT_EPS { deficit } else { 0.0 }
+    }
+
+    #[test]
+    fn ssr_trust_and_fog_deficit_prevent_double_fog_and_hard_cutoffs() {
+        // Center hit going away from camera has full trust at early steps.
+        assert_eq!(ssr_trust_mirror(Vec2::splat(0.5), 4, 28, -0.8), 1.0);
+        // Screen edges feather smoothly from 0 to 1 across SSR_EDGE_FADE.
+        assert_eq!(ssr_trust_mirror(Vec2::new(0.0, 0.5), 4, 28, -0.5), 0.0);
+        let mid_edge = ssr_trust_mirror(Vec2::new(0.5 * SSR_EDGE_FADE, 0.5), 4, 28, -0.5);
+        assert!((mid_edge - 0.5).abs() < 1e-6, "mid_edge {mid_edge}");
+        // Camera-facing reflected rays fade smoothly to 0 instead of popping at the near plane.
+        assert_eq!(ssr_trust_mirror(Vec2::splat(0.5), 4, 28, SSR_BACK_FADE_START), 1.0);
+        assert_eq!(ssr_trust_mirror(Vec2::splat(0.5), 4, 28, SSR_BACK_FADE_END), 0.0);
+        let mid_back = ssr_trust_mirror(Vec2::splat(0.5), 4, 28, 0.5 * (SSR_BACK_FADE_START + SSR_BACK_FADE_END));
+        assert!((mid_back - 0.5).abs() < 1e-6, "mid_back {mid_back}");
+
+        // Shoreline (hit_dist == water_dist) and distant hits (hit_dist > water_dist) add zero extra fog.
+        assert_eq!(ssr_fog_deficit_mirror(1500.0, 1500.0), 0.0);
+        assert_eq!(ssr_fog_deficit_mirror(1500.0, 4200.0), 0.0);
+        assert_eq!(ssr_fog_deficit_mirror(1500.0, 1499.5), 0.0);
+        // Foreground hit closer than the water receives only the missing distance of fog.
+        let deficit = ssr_fog_deficit_mirror(3000.0, 1200.0);
+        assert_eq!(deficit, 1800.0);
+        // Under Beer-Lambert linear aerial perspective, T(hit_dist) * T(deficit) == T(water_dist).
+        let sigma = 0.0002f32;
+        let t_hit = (-sigma * 1200.0).exp();
+        let t_def = (-sigma * deficit).exp();
+        let t_water = (-sigma * 3000.0).exp();
+        assert!((t_hit * t_def - t_water).abs() < 1e-6);
+
+        // Linear HDR post-fog swap is algebraically exact, preserving sun specular and body alpha = 0.
+        let fog_lin = |c: Vec3, d: f32| {
+            let t = (-sigma * d).exp();
+            c * t + Vec3::new(0.4, 0.5, 0.65) * (1.0 - t)
+        };
+        let (sky, lit, sun, refracted) = (Vec3::new(0.3, 0.5, 0.9), Vec3::new(0.08, 0.12, 0.10), Vec3::new(4.0, 3.2, 2.0), Vec3::new(0.2, 0.18, 0.15));
+        let hit_already_fogged = fog_lin(Vec3::new(0.7, 0.4, 0.2), 4200.0);
+        for (fr, body_alpha, edge, trust) in [(0.6f32, 0.5f32, 1.0f32, 0.8f32), (1.0, 0.0, 1.0, 1.0), (0.35, 0.2, 0.7, 0.0)] {
+            let alpha = (fr + (1.0 - fr) * body_alpha) * edge;
+            let premult = (fr * (sky + sun) + (1.0 - fr) * body_alpha * lit) * edge;
+            let base = fog_lin(premult / alpha.max(1e-4), 1500.0) * alpha + refracted * (1.0 - alpha);
+            let swapped = (base + fr * edge * trust * (hit_already_fogged - fog_lin(sky, 1500.0))).max(Vec3::ZERO);
+            let t_w = (-sigma * 1500.0).exp();
+            let exact = fr * edge * ((1.0 - trust) * fog_lin(sky, 1500.0) + trust * hit_already_fogged + t_w * sun)
+                + (1.0 - fr) * body_alpha * edge * fog_lin(lit, 1500.0)
+                + (1.0 - alpha) * refracted;
+            assert!((swapped - exact).abs().max_element() < 1e-5, "fr={fr} body={body_alpha} trust={trust}: {swapped} vs {exact}");
+        }
     }
 }
 

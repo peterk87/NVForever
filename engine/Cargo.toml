@@ -6,7 +6,7 @@ members = ["nvf-assets", "nvf-play", "nvf-rtgi", "nvf-rtgi-live", "nvf-viewer", 
 exclude = ["vendor/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx-shaders-spv"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.10.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 

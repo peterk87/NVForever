@@ -471,7 +471,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             if scripts.is_empty() {
                 scripts.push(f);
             }
-            for s in scripts.into_iter().filter(|s| g.data.scripts.contains_key(s)) {
+            for s in scripts.into_iter().filter(|s| g.data.enabled_script(*s).is_some()) {
                 if on != 0.0 {
                     g.other.jip10.disabled_scripts.insert(s);
                 } else {

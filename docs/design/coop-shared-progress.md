@@ -130,9 +130,9 @@ lost on leaving) [design].
 ### 4.2 Kill credit
 
 The killer keeps the kill's whole XP, as for the player's own kill in the original. Each other
-player in the fight (the target fought it, or it hit the target within the share window) gets a
-share. Karma and the kill count go to the killer; damage and hit challenges count each player's
-own hits [design; the share and the window are numbers to tune in play].
+player in the fight (the target fought it, or it hit the target within the share window, or its
+hit began the fight the target is still in) gets a share. Karma and the kill count go to the
+killer; damage and hit challenges count each player's own hits [design; the share and the window are numbers to tune in play].
 
 ## 5. Saving, leaving, coming back
 

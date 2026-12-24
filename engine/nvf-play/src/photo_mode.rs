@@ -598,21 +598,14 @@ pub fn unique_path(dir: &Path, name: &str, taken: impl Fn(&Path) -> bool) -> Pat
     (2..10_000).map(|n| dir.join(format!("{stem} ({n}).{ext}"))).find(|p| !taken(p)).unwrap_or(first)
 }
 
-/// The captured window as tight RGB rows (alpha dropped), from its texture format.
-pub fn rgb_rows(data: &[u8], format: bevy::render::render_resource::TextureFormat) -> Result<Vec<u8>, String> {
-    use bevy::render::render_resource::TextureFormat as F;
-    let bgra = match format {
-        F::Rgba8Unorm | F::Rgba8UnormSrgb => false,
-        F::Bgra8Unorm | F::Bgra8UnormSrgb => true,
-        other => return Err(format!("the window's format {other:?} is not one photo mode writes")),
-    };
-    if !data.len().is_multiple_of(4) {
-        return Err("the capture is not whole pixels".into());
-    }
-    Ok(data.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| if bgra { [b, g, r] } else { [r, g, b] }).collect())
+/// The captured window (`w`×`h`) as tight 8-bit sRGB RGB rows (alpha dropped), from its
+/// texture format; the HDR window's fp16 too (`crate::window_shot`, #8616).
+pub fn rgb_rows(data: &[u8], w: u32, h: u32, format: bevy::render::render_resource::TextureFormat, hdr: crate::window_shot::HdrScale) -> Result<Vec<u8>, String> {
+    crate::window_shot::rgb8(data, w, h, format, hdr)
 }
 
-fn write_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
+/// `rgb` (tight 8-bit RGB rows) as a PNG at `path`, its folder made.
+pub fn write_png(path: &Path, width: u32, height: u32, rgb: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -2534,10 +2527,11 @@ fn developed(
     let (w, h) = (image.width(), image.height());
     let format = image.texture_descriptor.format;
     let data = image.data.unwrap_or_default();
+    let hdr = crate::window_shot::HdrScale::now();
     info!("photo mode: captured {w}x{h}, writing {}", path.display());
     room.in_flight += 1;
     std::thread::spawn(move || {
-        let r = fnv_install::guard_write(&path, None).map_err(|e| e.to_string()).and_then(|_| rgb_rows(&data, format)).and_then(|rgb| write_png(&path, w, h, &rgb)).map(|_| (path, fell_back));
+        let r = fnv_install::guard_write(&path, None).map_err(|e| e.to_string()).and_then(|_| rgb_rows(&data, w, h, format, hdr)).and_then(|rgb| write_png(&path, w, h, &rgb)).map(|_| (path, fell_back));
         let _ = send.send(r);
     });
 }
@@ -3539,10 +3533,12 @@ mod tests {
     fn the_capture_turns_into_rgb_whatever_its_order() {
         use bevy::render::render_resource::TextureFormat as F;
         let px = [10, 20, 30, 255, 40, 50, 60, 255];
-        assert_eq!(rgb_rows(&px, F::Rgba8UnormSrgb).unwrap(), vec![10, 20, 30, 40, 50, 60]);
-        assert_eq!(rgb_rows(&px, F::Bgra8UnormSrgb).unwrap(), vec![30, 20, 10, 60, 50, 40]);
-        assert!(rgb_rows(&px, F::Rgba16Float).is_err());
-        assert!(rgb_rows(&px[..5], F::Rgba8Unorm).is_err());
+        let s = crate::window_shot::HdrScale::default();
+        assert_eq!(rgb_rows(&px, 2, 1, F::Rgba8UnormSrgb, s).unwrap(), vec![10, 20, 30, 40, 50, 60]);
+        assert_eq!(rgb_rows(&px, 2, 1, F::Bgra8UnormSrgb, s).unwrap(), vec![30, 20, 10, 60, 50, 40]);
+        // The HDR window's fp16 (one pixel here) is read too (#8616).
+        assert_eq!(rgb_rows(&[0, 0x3C, 0, 0x38, 0, 0, 0, 0x3C], 1, 1, F::Rgba16Float, s).unwrap(), vec![255, 186, 0]);
+        assert!(rgb_rows(&px[..5], 2, 1, F::Rgba8Unorm, s).is_err());
     }
 
     #[test]

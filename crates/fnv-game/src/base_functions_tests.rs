@@ -150,6 +150,30 @@ fn same_sex_as_pc_compares_with_the_player() {
     assert_eq!(n(&mut g, "PlayerRef.SameSexAsPC"), 1.0);
 }
 
+/// #8788: SameFactionAsPC is SameFaction with the player as the other actor.
+#[test]
+fn same_faction_as_pc_compares_with_the_players_factions() {
+    assert!(crate::functions::registry().iter().any(|(o, nm, _)| *o == 0x1085 && *nm == "SameFactionAsPC"));
+    let f = fixture();
+    let mut g = game(&f);
+    // The player is in no faction yet: none shared.
+    assert_eq!(n(&mut g, "MemberARef.SameFactionAsPC"), 0.0);
+    // The player joins FirstFaction at run time: shared with MemberA, not with MemberB.
+    run(&mut g, "PlayerRef.AddToFaction FirstFaction 0");
+    assert_eq!(n(&mut g, "MemberARef.SameFactionAsPC"), 1.0);
+    assert_eq!(n(&mut g, "MemberBRef.SameFactionAsPC"), 0.0);
+    assert_eq!(n(&mut g, "MemberARef.SameFactionAsPC"), n(&mut g, "MemberARef.SameFaction PlayerRef"));
+    assert_eq!(n(&mut g, "MemberBRef.SameFactionAsPC"), n(&mut g, "MemberBRef.SameFaction PlayerRef"));
+    // And leaves it: none shared again.
+    run(&mut g, "PlayerRef.RemoveFromFaction FirstFaction");
+    assert_eq!(n(&mut g, "MemberARef.SameFactionAsPC"), 0.0);
+    // Rank -1 is no membership, as for SameFaction.
+    run(&mut g, "PlayerRef.AddToFaction SecondFaction 0");
+    assert_eq!(n(&mut g, "MemberBRef.SameFactionAsPC"), 1.0);
+    run(&mut g, "PlayerRef.SetFactionRank SecondFaction -1");
+    assert_eq!(n(&mut g, "MemberBRef.SameFactionAsPC"), 0.0);
+}
+
 #[test]
 fn friend_disposition_is_towards_the_player_at_the_friend_level() {
     let f = fixture();

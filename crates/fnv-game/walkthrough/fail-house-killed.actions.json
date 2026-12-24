@@ -24,7 +24,7 @@
     {"op": "advance_seconds", "seconds": 1},
     {"op": "terminal", "target": "0x0014B271", "item": 0, "label": "unseal chamber"},
     {"op": "terminal", "target": "0x0014B271", "menu": "0x0015C1A5", "item": 0, "label": "unseal confirm"},
-    {"op": "advance_seconds", "seconds": 21},
+    {"op": "wait_quest", "quest": "L38TimerQuest", "field": "var.open", "value": 1, "max_frames": 1800, "label": "chamber open"},
     {"op": "terminal", "target": "0x0014B271", "item": 2, "label": "cerebral interface"},
     {"op": "terminal", "target": "0x0014B271", "menu": "0x0015C1BC", "item": 0, "label": "cerebral interface confirm"},
     {"op": "advance_seconds", "seconds": 5},

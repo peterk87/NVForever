@@ -34,7 +34,7 @@ impl Plugin for ChildWorldHandoffPlugin {
                 key: "child-world-door-handoff",
                 group: crate::pause::GROUP_MENUS,
                 label: "Actors behind world doors",
-                note: "Let persistent actors beyond a load door into a child worldspace start their routines before you enter. This door trigger is unconfirmed in the original game.",
+                note: "Persistent actors behind a load door into a child worldspace start their routines before you enter. Not confirmed in the original game.",
                 switches: "",
                 get: |w| w.resource::<ChildWorldHandoff>().on,
                 set: |w, on| w.resource_mut::<ChildWorldHandoff>().on = on,

@@ -40,6 +40,7 @@ use bevy::render::renderer::{RenderContext, RenderDevice, RenderQueue};
 use bevy::render::texture::GpuImage;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems};
 use bevy::shader::Shader;
+use bevy::tasks::{ComputeTaskPool, ParallelSliceMut, TaskPool};
 use fnv_world::sky::{ColorType, smoothstep};
 use std::f32::consts::TAU;
 
@@ -529,45 +530,72 @@ fn radical_inverse_vdc(mut bits: u32) -> f32 {
     bits as f32 * 2.328_306_4e-10
 }
 
+/// How many directions [`convolve_diffuse`] averages for a texel.
+const DIFFUSE_SAMPLES: usize = 32;
+
+/// The sample directions of the two filters in a texel's own frame (tangent, bitangent,
+/// normal): the same for every texel of a map, so their sines, cosines and roots are worked
+/// out once, not for each of some 2,000 texels.
+struct FilterSamples {
+    diffuse: [Vec3; DIFFUSE_SAMPLES],
+    /// The half vectors of mip 1 and up.
+    specular: [Vec<Vec3>; SPECULAR_MIPS as usize - 1],
+}
+
+fn filter_samples() -> &'static FilterSamples {
+    static SAMPLES: std::sync::OnceLock<FilterSamples> = std::sync::OnceLock::new();
+    SAMPLES.get_or_init(|| FilterSamples {
+        diffuse: std::array::from_fn(|i| {
+            const GOLDEN_ANGLE: f32 = 2.399_963_2;
+            // Cosine-weighted Fibonacci hemisphere: p(w) = cos(theta)/pi, so average = irradiance.
+            let r2 = (i as f32 + 0.5) / DIFFUSE_SAMPLES as f32;
+            let sin_theta = r2.sqrt();
+            let cos_theta = (1.0 - r2).max(0.0).sqrt();
+            let phi = i as f32 * GOLDEN_ANGLE;
+            Vec3::new(sin_theta * phi.cos(), sin_theta * phi.sin(), cos_theta)
+        }),
+        specular: std::array::from_fn(|above| {
+            let mip = above as u32 + 1;
+            let sample_count: u32 = match mip {
+                1 => 32,
+                2 => 48,
+                _ => 64,
+            };
+            let pr = mip as f32 / (SPECULAR_MIPS - 1) as f32;
+            let alpha = (pr * pr).max(0.045 * 0.045);
+            let a2 = alpha * alpha;
+            let half = |i: u32| {
+                let u = i as f32 / sample_count as f32;
+                let v = radical_inverse_vdc(i);
+                let phi = TAU * u;
+                let cos_theta = ((1.0 - v) / (1.0 + (a2 - 1.0) * v)).max(0.0).sqrt();
+                let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+                Vec3::new(sin_theta * phi.cos(), sin_theta * phi.sin(), cos_theta)
+            };
+            (0..sample_count).map(half).collect()
+        }),
+    })
+}
+
 fn convolve_diffuse(env: &CompiledEnvironment, n: Vec3) -> Vec3 {
-    const N: u32 = 32;
-    const GOLDEN_ANGLE: f32 = 2.399_963_2;
     let (t, b) = tangent_basis(n);
     let mut sum = Vec3::ZERO;
-    for i in 0..N {
-        // Cosine-weighted Fibonacci hemisphere: p(w) = cos(theta)/pi, so average = irradiance.
-        let r2 = (i as f32 + 0.5) / N as f32;
-        let sin_theta = r2.sqrt();
-        let cos_theta = (1.0 - r2).max(0.0).sqrt();
-        let phi = i as f32 * GOLDEN_ANGLE;
-        let l = (t * (sin_theta * phi.cos()) + b * (sin_theta * phi.sin()) + n * cos_theta).normalize();
+    for s in &filter_samples().diffuse {
+        let l = (t * s.x + b * s.y + n * s.z).normalize();
         sum += env.eval_diffuse_sky(l);
     }
-    sum / N as f32
+    sum / DIFFUSE_SAMPLES as f32
 }
 
 fn prefilter_specular(env: &CompiledEnvironment, n: Vec3, mip: u32) -> Vec3 {
     if mip == 0 {
         return env.eval_specular_sky(n);
     }
-    let sample_count: u32 = match mip {
-        1 => 32,
-        2 => 48,
-        _ => 64,
-    };
-    let pr = mip as f32 / (SPECULAR_MIPS - 1) as f32;
-    let alpha = (pr * pr).max(0.045 * 0.045);
-    let a2 = alpha * alpha;
     let (t, b) = tangent_basis(n);
     let mut sum = Vec3::ZERO;
     let mut weight = 0.0f32;
-    for i in 0..sample_count {
-        let u = i as f32 / sample_count as f32;
-        let v = radical_inverse_vdc(i);
-        let phi = TAU * u;
-        let cos_theta = ((1.0 - v) / (1.0 + (a2 - 1.0) * v)).max(0.0).sqrt();
-        let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
-        let h = t * (sin_theta * phi.cos()) + b * (sin_theta * phi.sin()) + n * cos_theta;
+    for s in &filter_samples().specular[mip as usize - 1] {
+        let h = t * s.x + b * s.y + n * s.z;
         let l = (2.0 * n.dot(h) * h - n).normalize();
         let ndl = n.dot(l).max(0.0);
         if ndl > 0.0 {
@@ -604,9 +632,47 @@ pub(crate) fn f32_to_f16_bits(v: f32) -> u16 {
     ((exp_h << 10) as u32 + (rounded_mant >> 13)).min(0x7bff) as u16
 }
 
-fn push_rgba16f(out: &mut Vec<u8>, c: Vec3) {
-    for v in [c.x, c.y, c.z, 1.0] {
-        out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+fn rgba16f(c: Vec3) -> [u8; BYTES_PER_TEXEL as usize] {
+    let mut out = [0; BYTES_PER_TEXEL as usize];
+    for (to, v) in out.as_chunks_mut::<2>().0.iter_mut().zip([c.x, c.y, c.z, 1.0]) {
+        *to = f32_to_f16_bits(v).to_le_bytes();
+    }
+    out
+}
+
+/// Rows of a cube's faces a worker takes at once ([`fill_cubemap`]): the rows differ in cost
+/// (the width and the samples a texel takes by mip), so small shares keep the workers even.
+const FILL_ROWS: usize = 4;
+
+/// Fill `out` with a cube of `size` and `mips`, each texel `texel(direction, mip)`, in the
+/// layout of [`cubemap_subresources`]. The rows are shared over `pool`; each texel comes from
+/// its own direction alone, so the bytes are the same however they are shared.
+fn fill_cubemap(out: &mut Vec<u8>, size: u32, mips: u32, pool: Option<&TaskPool>, texel: impl Fn(Vec3, u32) -> Vec3 + Sync) {
+    out.resize(cubemap_total_bytes(size, mips), 0);
+    let mut rows = Vec::new();
+    let mut rest = out.as_mut_slice();
+    for sub in cubemap_subresources(size, mips) {
+        for y in 0..sub.side {
+            let (row, after) = rest.split_at_mut((sub.side * BYTES_PER_TEXEL) as usize);
+            rows.push((sub, y, row));
+            rest = after;
+        }
+    }
+    let fill = |rows: &mut [(CubemapSubresource, u32, &mut [u8])]| {
+        for (sub, y, row) in rows {
+            let inv = 1.0 / sub.side as f32;
+            let v = (*y as f32 + 0.5) * inv;
+            for (x, to) in row.as_chunks_mut::<{ BYTES_PER_TEXEL as usize }>().0.iter_mut().enumerate() {
+                let u = (x as f32 + 0.5) * inv;
+                *to = rgba16f(texel(cube_to_world(sample_cube_dir(u, v, sub.face)), sub.mip));
+            }
+        }
+    };
+    match pool {
+        Some(pool) => {
+            rows.par_chunk_map_mut(pool, FILL_ROWS, |_, rows| fill(rows));
+        }
+        None => fill(&mut rows),
     }
 }
 
@@ -656,56 +722,16 @@ fn write_cubemap_bytes_with_base(
     diff_bytes: &mut Vec<u8>,
     spec_bytes: &mut Vec<u8>,
     base_sky_bytes: Option<&mut Vec<u8>>,
+    pool: Option<&TaskPool>,
 ) -> (Vec4, Vec4, bool) {
     let env = CompiledEnvironment::new(params);
     let diff_boost = if env.sky_lut.is_some() { 0.85 } else { 1.0 };
 
     if let Some(base_bytes) = base_sky_bytes {
-        base_bytes.clear();
-        base_bytes.reserve(cubemap_total_bytes(SPECULAR_SIZE, 1));
-        let inv = 1.0 / SPECULAR_SIZE as f32;
-        for face in 0..6 {
-            for y in 0..SPECULAR_SIZE {
-                let v = (y as f32 + 0.5) * inv;
-                for x in 0..SPECULAR_SIZE {
-                    let u = (x as f32 + 0.5) * inv;
-                    let dir = cube_to_world(sample_cube_dir(u, v, face));
-                    push_rgba16f(base_bytes, env.eval_sky_with_boost(dir, 1.0));
-                }
-            }
-        }
+        fill_cubemap(base_bytes, SPECULAR_SIZE, 1, pool, |dir, _| env.eval_sky_with_boost(dir, 1.0));
     }
-
-    diff_bytes.clear();
-    diff_bytes.reserve(cubemap_total_bytes(DIFFUSE_SIZE, 1));
-    for face in 0..6 {
-        let inv = 1.0 / DIFFUSE_SIZE as f32;
-        for y in 0..DIFFUSE_SIZE {
-            let v = (y as f32 + 0.5) * inv;
-            for x in 0..DIFFUSE_SIZE {
-                let u = (x as f32 + 0.5) * inv;
-                let dir = cube_to_world(sample_cube_dir(u, v, face));
-                push_rgba16f(diff_bytes, convolve_diffuse(&env, dir));
-            }
-        }
-    }
-
-    spec_bytes.clear();
-    spec_bytes.reserve(cubemap_total_bytes(SPECULAR_SIZE, SPECULAR_MIPS));
-    for face in 0..6 {
-        for mip in 0..SPECULAR_MIPS {
-            let side = (SPECULAR_SIZE >> mip).max(1);
-            let inv = 1.0 / side as f32;
-            for y in 0..side {
-                let v = (y as f32 + 0.5) * inv;
-                for x in 0..side {
-                    let u = (x as f32 + 0.5) * inv;
-                    let dir = cube_to_world(sample_cube_dir(u, v, face));
-                    push_rgba16f(spec_bytes, prefilter_specular(&env, dir, mip));
-                }
-            }
-        }
-    }
+    fill_cubemap(diff_bytes, DIFFUSE_SIZE, 1, pool, |dir, _| convolve_diffuse(&env, dir));
+    fill_cubemap(spec_bytes, SPECULAR_SIZE, SPECULAR_MIPS, pool, |dir, mip| prefilter_specular(&env, dir, mip));
 
     (
         env.sun_color.extend(diff_boost),
@@ -716,7 +742,7 @@ fn write_cubemap_bytes_with_base(
 
 #[cfg(test)]
 fn write_cubemap_bytes(params: IblParams, diff_bytes: &mut Vec<u8>, spec_bytes: &mut Vec<u8>) {
-    write_cubemap_bytes_with_base(params, diff_bytes, spec_bytes, None);
+    write_cubemap_bytes_with_base(params, diff_bytes, spec_bytes, None, None);
 }
 
 #[cfg(test)]
@@ -1524,6 +1550,7 @@ fn update_physical_ibl(
             &mut state.diff_bytes,
             &mut state.spec_bytes,
             Some(&mut state.base_sky_bytes),
+            ComputeTaskPool::try_get().map(|p| &**p),
         );
         state.sun_color = sun_color;
         state.sun_dir = sun_dir;
@@ -1599,6 +1626,156 @@ mod tests {
             return f32::INFINITY;
         }
         (1.0 + mant as f32 / 1024.0) * 2.0f32.powi(exp - 15)
+    }
+
+    /// The fill as it was before [`fill_cubemap`]: one thread, every sample direction worked
+    /// out again for each texel.
+    mod before {
+        use super::super::*;
+
+        fn push_rgba16f(out: &mut Vec<u8>, c: Vec3) {
+            for v in [c.x, c.y, c.z, 1.0] {
+                out.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+            }
+        }
+
+        pub(super) fn convolve_diffuse(env: &CompiledEnvironment, n: Vec3) -> Vec3 {
+            const N: u32 = 32;
+            const GOLDEN_ANGLE: f32 = 2.399_963_2;
+            let (t, b) = tangent_basis(n);
+            let mut sum = Vec3::ZERO;
+            for i in 0..N {
+                // Cosine-weighted Fibonacci hemisphere: p(w) = cos(theta)/pi, so average = irradiance.
+                let r2 = (i as f32 + 0.5) / N as f32;
+                let sin_theta = r2.sqrt();
+                let cos_theta = (1.0 - r2).max(0.0).sqrt();
+                let phi = i as f32 * GOLDEN_ANGLE;
+                let l = (t * (sin_theta * phi.cos()) + b * (sin_theta * phi.sin()) + n * cos_theta).normalize();
+                sum += env.eval_diffuse_sky(l);
+            }
+            sum / N as f32
+        }
+
+        pub(super) fn prefilter_specular(env: &CompiledEnvironment, n: Vec3, mip: u32) -> Vec3 {
+            if mip == 0 {
+                return env.eval_specular_sky(n);
+            }
+            let sample_count: u32 = match mip {
+                1 => 32,
+                2 => 48,
+                _ => 64,
+            };
+            let pr = mip as f32 / (SPECULAR_MIPS - 1) as f32;
+            let alpha = (pr * pr).max(0.045 * 0.045);
+            let a2 = alpha * alpha;
+            let (t, b) = tangent_basis(n);
+            let mut sum = Vec3::ZERO;
+            let mut weight = 0.0f32;
+            for i in 0..sample_count {
+                let u = i as f32 / sample_count as f32;
+                let v = radical_inverse_vdc(i);
+                let phi = TAU * u;
+                let cos_theta = ((1.0 - v) / (1.0 + (a2 - 1.0) * v)).max(0.0).sqrt();
+                let sin_theta = (1.0 - cos_theta * cos_theta).max(0.0).sqrt();
+                let h = t * (sin_theta * phi.cos()) + b * (sin_theta * phi.sin()) + n * cos_theta;
+                let l = (2.0 * n.dot(h) * h - n).normalize();
+                let ndl = n.dot(l).max(0.0);
+                if ndl > 0.0 {
+                    sum += env.eval_specular_sky(l) * ndl;
+                    weight += ndl;
+                }
+            }
+            if weight > 0.0 { sum / weight } else { env.eval_specular_sky(n) }
+        }
+
+        pub(super) fn fill(env: &CompiledEnvironment, diff_bytes: &mut Vec<u8>, spec_bytes: &mut Vec<u8>, base_sky_bytes: Option<&mut Vec<u8>>) {
+            if let Some(base_bytes) = base_sky_bytes {
+                base_bytes.clear();
+                base_bytes.reserve(cubemap_total_bytes(SPECULAR_SIZE, 1));
+                let inv = 1.0 / SPECULAR_SIZE as f32;
+                for face in 0..6 {
+                    for y in 0..SPECULAR_SIZE {
+                        let v = (y as f32 + 0.5) * inv;
+                        for x in 0..SPECULAR_SIZE {
+                            let u = (x as f32 + 0.5) * inv;
+                            let dir = cube_to_world(sample_cube_dir(u, v, face));
+                            push_rgba16f(base_bytes, env.eval_sky_with_boost(dir, 1.0));
+                        }
+                    }
+                }
+            }
+
+            diff_bytes.clear();
+            diff_bytes.reserve(cubemap_total_bytes(DIFFUSE_SIZE, 1));
+            for face in 0..6 {
+                let inv = 1.0 / DIFFUSE_SIZE as f32;
+                for y in 0..DIFFUSE_SIZE {
+                    let v = (y as f32 + 0.5) * inv;
+                    for x in 0..DIFFUSE_SIZE {
+                        let u = (x as f32 + 0.5) * inv;
+                        let dir = cube_to_world(sample_cube_dir(u, v, face));
+                        push_rgba16f(diff_bytes, convolve_diffuse(env, dir));
+                    }
+                }
+            }
+
+            spec_bytes.clear();
+            spec_bytes.reserve(cubemap_total_bytes(SPECULAR_SIZE, SPECULAR_MIPS));
+            for face in 0..6 {
+                for mip in 0..SPECULAR_MIPS {
+                    let side = (SPECULAR_SIZE >> mip).max(1);
+                    let inv = 1.0 / side as f32;
+                    for y in 0..side {
+                        let v = (y as f32 + 0.5) * inv;
+                        for x in 0..side {
+                            let u = (x as f32 + 0.5) * inv;
+                            let dir = cube_to_world(sample_cube_dir(u, v, face));
+                            push_rgba16f(spec_bytes, prefilter_specular(env, dir, mip));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_shared_fill_writes_the_same_bytes_on_any_number_of_threads() {
+        let day = IblParams::Outdoors {
+            zenith: Vec3::new(0.10, 0.25, 0.70),
+            mid: Vec3::new(0.25, 0.40, 0.65),
+            horizon: Vec3::new(0.60, 0.58, 0.52),
+            ambient: Vec3::new(0.14, 0.15, 0.17),
+            sun_color: Vec3::new(0.9, 0.8, 0.6),
+            sun_dir: Vec3::new(0.3, 0.6, -0.5).normalize(),
+            flash: Vec3::ZERO,
+            clearness: 1.0,
+            twilight: crate::atmo_luts::TwilightColours::default(),
+        };
+        let with = |clear: f32, sun: Vec3, light: f32| match day {
+            IblParams::Outdoors { zenith, mid, horizon, ambient, sun_color, twilight, .. } => {
+                IblParams::Outdoors { zenith, mid, horizon, ambient, sun_color, sun_dir: sun.normalize(), flash: Vec3::splat(light), clearness: clear, twilight }
+            }
+            indoors => indoors,
+        };
+        let room = IblParams::Indoors { ambient: Vec3::new(0.2, 0.18, 0.12), dir_color: Vec3::new(0.5, 0.4, 0.3), dir_to_light: Vec3::new(0.2, 0.9, 0.1).normalize() };
+        let pool = bevy::tasks::TaskPoolBuilder::new().num_threads(3).build();
+        for (name, params) in [
+            ("day", day),
+            ("dusk", with(0.8, Vec3::new(0.9, 0.01, 0.2), 0.0)),
+            ("night", with(1.0, Vec3::new(0.2, -0.6, 0.4), 0.0)),
+            ("overcast with lightning", with(0.0, Vec3::new(0.1, 0.8, 0.2), 0.4)),
+            ("room", room),
+        ] {
+            let env = CompiledEnvironment::new(params);
+            let (mut diff, mut spec, mut base) = (Vec::new(), Vec::new(), Vec::new());
+            before::fill(&env, &mut diff, &mut spec, Some(&mut base));
+            // A buffer in use from the last fill, longer or with other bytes, changes nothing.
+            let (mut d, mut s, mut b) = (vec![7; 3], vec![9; spec.len() + 8], Vec::new());
+            for pool in [None, Some(&pool)] {
+                write_cubemap_bytes_with_base(params, &mut d, &mut s, Some(&mut b), pool);
+                assert!(d == diff && s == spec && b == base, "{name}, shared {}", pool.is_some());
+            }
+        }
     }
 
     fn read_texel_rgb(data: &[u8], offset_bytes: usize) -> Vec3 {
@@ -2174,6 +2351,7 @@ mod tests {
             &mut d,
             &mut s,
             Some(&mut base),
+            None,
         );
         assert!(outdoors && sun_dir.w > 0.5);
         assert_eq!(base.len(), cubemap_total_bytes(SPECULAR_SIZE, 1));

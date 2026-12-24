@@ -5,6 +5,7 @@
 
 use crate::blackjack::Card;
 use crate::game::Game;
+use crate::tweaks::Tweaks;
 use fnv_sim::FormId;
 
 /// A casino's record (CSNO; blackjack.md §2).
@@ -97,6 +98,14 @@ pub fn winnings_level(earnings: i64, max: u32) -> i32 {
         return 4;
     }
     ((earnings * 4) / max as i64).clamp(0, 3) as i32
+}
+
+/// Whether a round's earnings ban the player at a casino: the winnings level has reached
+/// the max and the No Casino Bans tweak is not on (#8577). The menu ban in each casino game
+/// asks this; the tweak also keeps the opening check (`opening`) and the script path
+/// (`script_winnings_level`, `itr_queue_casino_ban`) from banning.
+pub fn bans_at_max(tweaks: &Tweaks, earnings: i64, max: u32) -> bool {
+    !tweaks.no_casino_bans && winnings_level(earnings, max) >= 4
 }
 
 /// The shared script/dialogue view of saved standing. No Casino Bans exposes the
@@ -373,5 +382,16 @@ mod tests {
         assert_eq!(c.slot_model.as_deref(), Some("terminals\\NV_SlotMachine\\NV_SlotMachine-Minigame-Gom.NIF"));
         assert_eq!(c.symbols.len(), 2);
         assert_eq!(c.face_texture(Card::parse("Ah").unwrap()).as_deref(), Some("terminals\\NV_PlayingCards\\DeckG\\cardG_h01.dds"));
+    }
+
+    /// #8577: the round-end ban asks this; No Casino Bans keeps it from firing at the max.
+    #[test]
+    fn no_casino_bans_keeps_the_max_winnings_from_banning() {
+        let mut t = Tweaks::default();
+        assert!(bans_at_max(&t, 9000, 9000), "the max winnings ban with the tweak off");
+        assert!(!bans_at_max(&t, 2250, 9000), "below the max is never a ban");
+        t.no_casino_bans = true;
+        assert!(!bans_at_max(&t, 9000, 9000), "No Casino Bans never bans at the max");
+        assert!(!bans_at_max(&t, 100000, 9000), "No Casino Bans never bans past the max");
     }
 }

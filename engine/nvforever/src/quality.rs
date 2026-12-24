@@ -252,7 +252,7 @@ const fn effect(enhanced: [Cap; 5]) -> Entry {
 ///
 /// A row whose cost was measured cites it beside its line; the others say "unmeasured". The
 /// costs are each row against a fresh install's value, the rest of the picture unchanged.
-pub const TABLE: [(&str, Entry); 55] = [
+pub const TABLE: [(&str, Entry); 56] = [
     // Shadows.
     ("sun-shadows", Entry::Files),
     ("shadow-filter", Entry::Files),
@@ -278,6 +278,9 @@ pub const TABLE: [(&str, Entry); 55] = [
     // (780M) [observed].
     // Slice 2: Off at Low, Medium and Steam Deck.
     ("volumetric-clouds", effect(FREE)),
+    // How high the archetype clouds stand (greyed unless Volumetric clouds and Physical lighting
+    // draw them): no cost of its own beyond the moved plane, unmeasured; no tier changes it.
+    ("cloud-height", Entry::AtMost(FREE)),
     // On in Enhanced, unmeasured: kept.
     ("light-shafts", effect(FREE)),
     // Off in both looks; heat haze, desert haze and aerial perspective together +3.5 ms
@@ -407,7 +410,7 @@ pub const LEFT_OUT: [(&str, &str); 8] = [
     ("head-tracking", "how actors move, not a cost of the picture"),
     ("foot-ik", "how actors move, not a cost of the picture"),
     ("sky-clock", "whether the sky follows the clock, not a cost"),
-    ("texture-streaming", "opt-in, read once at the start: it moves video memory to what is on screen, not a cost"),
+    ("texture-streaming", "read once at the start, on by default: it moves video memory to what is on screen, not a cost"),
 ];
 
 /// Row `key`'s place now and the place of choice `name` in the row's order (a list's

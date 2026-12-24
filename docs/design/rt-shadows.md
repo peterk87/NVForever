@@ -258,7 +258,10 @@ worker (`rt_shadows/split.rs`).
   CMNY CCRD); and **later**, any reference repositioned after the capture (nvf_play moved.rs re-bakes
   its drawn root, `Baked`, for a script's or the console's move or physics): the structure is made
   again with its shapes placed on their own (`rt shadows: <visit>: references repositioned since the
-  capture (...): the effects' structure made again ...`). A shape marked as a light fixture
+  capture (...): the effects' structure made again ... once the GPU is done with the last one`; it is
+  built in a later frame, once the queue is past the last structure and its bytes left the budget,
+  so the two are never counted at once and a refusal is not latched for the visit, #8341; its lamps
+  go back to ALC in between). A shape marked as a light fixture
   (light_shadows.rs `LightFixture`) that does not move is a fixture's; a small unmarked shape whose box
   lies within 16 units of a lamp of the room (ALC's per-lamp rule, `fixture_gap`) is a **housing**. The
   records (items, DOOR) are asked and the meshes' boxes found only with the aid's hard arm

@@ -26,7 +26,8 @@ Template repository** to make your own copyable template.
    plugins by their portable .esp or .esm filenames.
 3. Set **Settings → Secrets and variables → Actions → Variables** →
    `NVFOREVER_TOOL_REF` to the full commit SHA of the public NVForever revision
-   that supplies `fnvtool codemod check` for your API version.
+   that supplies `fnvtool codemod check` for your API version. It must be a revision
+   whose `check` takes `--game-files`.
 4. Push a new tag such as `v1.0.0`. Actions builds the components for
    `wasm32-wasip2`, checks each staged package with `fnvtool codemod check`, then
    attaches the ZIPs, `codemods-index.json` and `SHA256SUMS.txt` to the tagged
@@ -54,6 +55,32 @@ python3 scripts/generate_index.py --repo OWNER/REPO --tag v1.0.0 \
   --timestamp "$(git log -1 --format=%ct)" --output release
 python3 -m unittest discover -s scripts -p 'test_*.py'
 ```
+
+## No game files
+
+A package must not hold files from Fallout: New Vegas or its add-ons. Run this **before
+committing** (a file in a public repository is already published). A compiled (Rust) mod
+needs `fnvtool codemod build mods/<id>` first, which writes its component into the folder;
+a script mod needs no build:
+
+```sh
+fnvtool codemod build mods/<id>   # Rust mods only
+fnvtool codemod check mods/<id> --game-files
+```
+
+It compares every file in the folder, apart from its `target/` and `.git/`, with the
+official game and add-on archives by content, whatever the file is called, and lists each
+match. Replace a match with your own file, or use a built-in shape; there is no override.
+`fnvtool codemod package` and a release made with `--fnvtool` refuse the same way.
+
+The game is found from `--data <folder>`, then `NVFOREVER_DATA`, then the game path in
+`NVForever.ini`; the output names the folder and the number of archives compared.
+
+Not caught:
+
+- edited or converted copies of a game file;
+- anything on a machine without the game, such as the GitHub Actions release build: it
+  reports `game files not checked` and carries on.
 
 ## Share an Add Source link
 

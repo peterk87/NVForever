@@ -324,7 +324,7 @@ fn quest_var(
     name: &str,
 ) -> Option<String> {
     let script = script?;
-    let idx = game.data.script(script)?.var_index(name)?;
+    let idx = game.data.enabled_script(script)?.var_index(name)?;
     Some(format_script_value(game.var(fnv_game::game::InstKey::Quest { quest }, idx)))
 }
 
@@ -357,7 +357,7 @@ pub(crate) fn mcm_open_failure_details(game: &fnv_game::Game<'_>) -> String {
         .and_then(|q| quest_var(game, q, script, "iMenu"))
         .unwrap_or_else(|| "none".to_string());
     let script_disabled = match script {
-        Some(s) => (game.is_script_disabled(s) || game.data.script(s).is_none()).to_string(),
+        Some(s) => (game.is_script_disabled(s) || game.data.enabled_script(s).is_none()).to_string(),
         None => "missing".to_string(),
     };
 

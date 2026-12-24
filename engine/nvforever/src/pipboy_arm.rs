@@ -199,8 +199,9 @@ struct WarmUp<'w, 's> {
     state: Local<'s, WarmState>,
 }
 
-/// Gate covered Pip-Boy 3D warm-up on Android until initial cell streaming, `LateMeshes`,
-/// `pipeline_prewarm`, and active uploads finish draining (`world_drained`) [#7981].
+/// Gate covered Pip-Boy 3D warm-up on Android until initial cell streaming, deferred GPU
+/// uploads (`PrepareNextFrameAssets`), `pipeline_prewarm`, and active model reads finish
+/// draining (`world_drained`) [#7981, #8433].
 fn covered_warm_ready(
     starting: bool,
     world_held: bool,
@@ -2125,7 +2126,7 @@ pub(crate) mod tests {
     fn android_staggers_covered_pipboy_warmup_and_paces_teardown() {
         assert!(covered_warm_ready(true, false, false, true, false, false), "desktop warms immediately after picture hold");
         assert!(!covered_warm_ready(true, false, false, true, true, false), "android waits for initial load drain");
-        assert!(covered_warm_ready(true, false, false, true, true, true), "android warms once cells, LateMeshes, and prewarm drain");
+        assert!(covered_warm_ready(true, false, false, true, true, true), "android warms once cells, GPU uploads, and prewarm drain");
         assert!(!covered_warm_ready(true, true, false, true, true, true));
         assert!(!covered_warm_ready(true, false, true, true, true, true));
         assert!(!covered_warm_ready(false, false, false, true, true, true));

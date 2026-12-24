@@ -106,6 +106,7 @@ mod authored_pose;
 mod cell_buffer;
 mod cell_resets;
 mod cloud_noise;
+mod cloud_ground_carve;
 mod cloud_shadows;
 mod medium;
 mod medium_air;
@@ -200,6 +201,7 @@ mod lights;
 mod photo_lights;
 mod atmo_luts;
 mod cloud_archetypes;
+mod cloud_height;
 mod physical_aerial;
 mod physical_aerial_hook;
 mod physical_ibl;
@@ -212,6 +214,8 @@ mod lips;
 mod memory_budget;
 mod wine;
 mod gpu_poll;
+// Bounded waits for threads at exit (#8480).
+mod exit_wait;
 mod pilot;
 mod pilot_frame;
 mod pipeline_gate;
@@ -1150,6 +1154,10 @@ struct Args {
     /// before the cover goes (handoff.rs, #8040).
     #[arg(long, requires = "handoff", hide = true, value_parser = |s: &str| handoff::OldWindow::parse(s).ok_or("expected <windowed|borderless|exclusive>,X,Y,WxH"))]
     handoff_window: Option<handoff::OldWindow>,
+    /// With --play: the step adaptive quality held in the run before a load (1 or 2), for
+    /// this run's governor to start at (quality_governor.rs, handoff.rs; #8572).
+    #[arg(long, requires = "play", hide = true, value_parser = clap::value_parser!(u8).range(0..=2))]
+    adaptive_quality_step: Option<u8>,
     /// With --play: close message boxes that ask nothing (an OK button only, such as the
     /// add-on packs' start-up boxes) as soon as a script shows them; boxes with a choice
     /// stay open. For testing; the box's text is still logged.
@@ -3155,6 +3163,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // actors and scripts are ready (nvf_play::loading::StartCover).
         app.insert_resource(nvf_play::loading::StartCover);
     }
+    // One value for every start-up question "is this developer mode" (#8186).
+    let dev_cfg = codemod_devtools::CodemodDevToolsConfig::from_args_and_env(
+        args.codemod_dev,
+        args.codemod_dev_open,
+    );
     if let Some(data) = play {
         // Travel reloads cells before streaming runs again; the play systems run in
         // nvf-play's own sets.
@@ -3169,7 +3182,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         if benchmarking {
             app.insert_resource(nvf_play::BenchmarkRun);
         } else {
-            install_code_mods(&mut app, &args, fnv_install::EngineHome::user);
+            install_code_mods(&mut app, &args, &dev_cfg, fnv_install::EngineHome::user);
         }
         nvf_play::PlayPlugin(data).install(&mut app, actor_world.as_ref().map(|actors| &actors.forms))
             .init_resource::<world::ZeroEspClimateBackup>()
@@ -3294,9 +3307,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // (NVF_PLAY_TEST_TEXTURE_SWAP; nothing without it; texture_swap_aid.rs).
             app.add_plugins(texture_swap_aid::TextureSwapAidPlugin);
             // World textures start low and reload sharper where seen big: the Graphics row
-            // Texture streaming, read once at the start, a `--play` run's only (the test aid
-            // NVF_TEXTURE_STREAMING overrides it; nothing while off; texture_streaming.rs).
-            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings });
+            // Texture streaming, read once at the start, a `--play` run's only; on by default,
+            // off in a benchmark (the test aid NVF_TEXTURE_STREAMING overrides both; nothing
+            // while off; texture_streaming.rs).
+            app.add_plugins(texture_streaming::TextureStreamingPlugin { read_ini: play_settings, benchmark: benchmarking });
             // The span profile (NVF_PLAY_TEST_PROFILE; nothing without it; profile.rs).
             app.add_plugins(profile::ProfilePlugin);
             app.add_plugins(frame_telemetry::FrameTelemetryPlugin(args.data().to_path_buf()));
@@ -3403,7 +3417,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
     room_beam_census::install(&mut app);
     if play.is_some() {
-        app.add_systems(Update, (script_weather, worldspace::script_sky, sky::fade_cadence, sky_follows_game, sky::sync_weather_fog, sky::sync_weather_visuals).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky));
+        add_play_sky_chain(&mut app);
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         if let Some(target) = &args.preview_weather {
             weather_preview::install(&mut app, target);
@@ -3411,6 +3425,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_systems(Update, settings::script_fov.before(nvf_play::PlaySet::Scripts));
         // The weather's sounds, precipitation and lightning (weather_fx.rs).
         app.add_plugins(weather_fx::WeatherFxPlugin);
+    }
+    if play.is_none() {
+        // The fade's length follows the drawn volume outside play too (the time-lapse, #5492).
+        app.add_systems(Update, sky::fade_cadence.before(sky::update_sky));
     }
     if play.is_some() || residents.is_some() {
         // Idle animations (idles.rs): after the game asked for them (scripts, packages,
@@ -3640,15 +3658,15 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.add_plugins(tool_panel::ToolPanelPlugin);
         // The visual preset editor (#5831) on that panel; closed until its binding.
         app.add_plugins(preset_editor::PresetEditorPlugin);
-        let dev_cfg = codemod_devtools::CodemodDevToolsConfig::from_args_and_env(
-            args.codemod_dev,
-            args.codemod_dev_open,
-        );
         register_codemod_devtools(&mut app, dev_cfg);
     }
 
     if play_settings {
         settings::register(&mut app);
+        // A load's new run starts at the step adaptive quality held before it (#8572).
+        if let Some(step) = args.adaptive_quality_step {
+            app.insert_resource(quality_governor::Governor::carried(step));
+        }
         dlss_download::add(&mut app);
         quality_probe::register(&mut app);
         if !reuse_pilot {
@@ -3737,6 +3755,14 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     #[cfg(uikit)]
     app.add_plugins((apple::ios_input::IosInputPlugin, apple::gamepad::GamepadPlugin));
     let exit = app.run();
+    // The App and its renderer are already gone here (the comment before `dlss::shutdown`), so
+    // their driver calls happen before `exit_now`'s `_exit`, which skips only the driver's own
+    // exit code [observed: code]. It stays so (#8480, item 5): that drop is the teardown that
+    // closes the frame capture (`Drop for Telemetry`) and the other resources' `Drop`s, and
+    // whether it can still crash is [hypothesis]; `exit-race-aid` shows it (its `known_failing`).
+    // A pipeline-cache save still running makes driver calls (`get_data`): it is waited for,
+    // with a limit, before the poll thread and Streamline stop (pipeline_disk_cache.rs).
+    pipeline_disk_cache::wait_for_save();
     // The device-polling thread ended and waited for before anything else (gpu_poll.rs, #1825):
     // on Linux a thread still polling while `main` returns faults inside the GPU driver's
     // destructors, and Streamline's shutdown below wants no Vulkan call in parallel.
@@ -4471,15 +4497,19 @@ fn start_from_save(name: &str, opened: &world::OpenedPlugins, args: &mut Args, s
 fn install_code_mods(
     app: &mut App,
     args: &Args,
+    dev: &codemod_devtools::CodemodDevToolsConfig,
     home: impl FnOnce() -> Option<fnv_install::EngineHome>,
 ) {
     if args.no_codemods {
         return;
     }
     let vfs = app.world().resource::<GameData>().vfs.clone();
-    if let Some(mut launch) = nvf_play::codemods::Launch::discover(
-        home().as_ref(), vfs, &args.plugins, args.codemod.as_deref(),
-    ) {
+    let discover = if dev.dev_mode {
+        nvf_play::codemods::Launch::discover_for_development
+    } else {
+        nvf_play::codemods::Launch::discover
+    };
+    if let Some(mut launch) = discover(home().as_ref(), vfs, &args.plugins, args.codemod.as_deref()) {
         let bridge = app
             .world()
             .get_resource::<nvf_play::codemod_p2a::Phase2aBridge>()
@@ -4582,6 +4612,8 @@ fn install_code_mods(
             .get_resource::<nvf_play::codemod_p3g::Phase3gBridge>()
             .cloned()
             .unwrap_or_default();
+        // Before the visual plan is asked: developer mode keeps its adapter ready.
+        bridge3g.set_dev_mode(dev.dev_mode);
         if let Some(b2b) = app.world().get_resource::<nvf_play::codemod_p2b::Phase2bBridge>() {
             b2b.set_phase3g_bridge(bridge3g.clone());
         }
@@ -4609,6 +4641,9 @@ fn install_code_mods(
             .unwrap_or_default();
         if let Some(home) = fnv_install::EngineHome::user() {
             bridge4a.set_cache_root(home.cache_root.join("codemods").join("mods"));
+            // Compiled code kept between starts (docs/design/code-mods.md §6.1, #6194): the
+            // entries in `<cache>/codemods/`, their key in `<home>/keys/`, outside the cache.
+            launch.set_compile_cache(home.cache(), home.root.join("keys"));
         }
         launch.set_phase4a_bridge(bridge4a.clone());
         app.insert_resource(bridge4a);
@@ -4639,7 +4674,7 @@ fn restart_args(args: &[String]) -> Vec<String> {
         "--load", "--load-refused", "--cell", "--pos", "--heading", "--pitch", "--hour", "--weather",
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
         "--preview-weather",
-        "--world", "--eye-height", "--size", "--window-at", "--handoff", "--handoff-window", "--host", "--join",
+        "--world", "--eye-height", "--size", "--window-at", "--handoff", "--handoff-window", "--adaptive-quality-step", "--host", "--join",
     ];
     let follower = args.iter().any(|arg| arg == "--pilot-follow");
     let mut out = Vec::new();
@@ -4810,7 +4845,7 @@ fn keys(
     if let Some((frame, was, path)) = held.as_mut() {
         *frame += 1;
         if *frame == 3 {
-            commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path.clone()));
+            commands.spawn(Screenshot::primary_window()).observe(nvf_play::window_shot::save_to_disk(path.clone()));
         }
         if *frame >= 6 {
             if let Some(h) = hidden.as_mut() {
@@ -4853,13 +4888,46 @@ fn keys(
                         h.0 = true;
                     }
                     None => {
-                        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+                        // 8-bit sRGB from HDR output's fp16 window too (#8616).
+                        commands.spawn(Screenshot::primary_window()).observe(nvf_play::window_shot::save_to_disk(path));
                     }
                 }
             }
             Err(e) => warn!("screenshot not taken: {e}"),
         }
     }
+}
+
+/// The sky's part of the play loop (`--play`): one chain, before the code mods' weather fold and
+/// `update_sky`, in this order [design, #5492]:
+/// - `fade_cadence` first: a script's fade takes the drawn stretch with this frame's Volumetric
+///   clouds row (the row switched off in the frame of a SetWeather left a stale stretch decided,
+///   then dropped, and its drawn rain's moment latched).
+/// - The scripts' weather overrides next (`sync_weather_fog`, `sync_weather_visuals`), so a
+///   SetWeatherTransitionTimeOverride of the same script pass as a SetWeather or ForceWeather is
+///   in the sky when `script_weather` takes the weather: a drawn fade of a script's length keeps
+///   main's rules (`SkyState::look_lengthened`), its drawn rain's moment not latched at the fade's
+///   start and a ForceWeather to the weather fading in leaving the drawn fade going; read a frame
+///   late, the override let both happen. Nothing after needs them later: they read only the
+///   game's overrides, never the sky's weather, and a sky `script_sky` makes again carries them
+///   (worldspace.rs `carry_sky`).
+/// - Then the scripts' weather and sky, and the game's clock last (`sky_follows_game`).
+///
+/// The game's fade, the one the scripts and Code Mods see, is the same with the graphics rows on
+/// or off, and with them off the same as main's: the clock's steps in `sky_follows_game` take the
+/// transition time synced before this frame's chain, as main's order (the clock before
+/// `sync_weather_visuals`) gave it, so a script pass that sets or clears one times the fades from
+/// the next frame, as on main (test `a_transition_time_times_the_clock_from_the_next_frame_as_main`).
+/// That equivalence assumes the script pass runs wholly before or wholly after this chain, as on
+/// main, which leaves their order to the scheduler too.
+/// Nothing else in `script_weather` or `script_sky` reads an override, and the colours, fog,
+/// image-space adapters and transition time are read by `update_sky` and later, after the whole
+/// chain, as before.
+pub(crate) fn add_play_sky_chain(app: &mut App) {
+    app.add_systems(
+        Update,
+        (sky::fade_cadence, sky::sync_weather_fog, sky::sync_weather_visuals, script_weather, worldspace::script_sky, sky_follows_game).chain().before(codemod_weather::sync_and_fold).before(sky::update_sky),
+    );
 }
 
 /// The lab's frame document: where the image is and how it was made.
@@ -4910,11 +4978,28 @@ fn report_script_weather(g: &mut fnv_game::Game<'_>, sky: &sky::SkyState) {
     if let Some(prev) = sky.prev.as_ref() {
         g.weather.outgoing = Some(fnv_sim::FormId(prev.form_id));
     }
-    // Progress changes even while the shown form and stable-rain flag do not.
+    // Progress changes even while the shown form and stable-rain flag do not. The game's fade
+    // (`SkyState::prev`, `fade`), never the drawn one, so the scripts see the same with the
+    // graphics rows on or off (#5492).
     g.set_shown_weather_sample(sky.fade, sky.weather.classification, sky.prev.is_none());
 }
 
-pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky: ResMut<sky::SkyState>, args: Res<Args>, mut shown: Local<Option<f32>>, hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>) {
+pub(crate) fn sky_follows_game(
+    mut sim: ResMut<nvf_play::sim::SimState>,
+    mut sky: ResMut<sky::SkyState>,
+    args: Res<Args>,
+    mut shown: Local<Option<f32>>,
+    mut synced: Local<Option<Option<f32>>>,
+    hold: Option<ResMut<nvf_play::pipboy::data::travel::WeatherHold>>,
+) {
+    // The transition time the clock's steps take this frame: the one synced before this frame's
+    // chain, as main's order (the clock, then `sync_weather_visuals`) gave it, so a script pass
+    // that sets or clears one times the fades from the next frame, as on main; this frame's is kept
+    // for the next (#5492).
+    // On the first frame none was synced before: main's clock took the sky's own then (none, the
+    // sync coming after it), so this frame's is not taken yet either.
+    let now = sky.weather_visual_overrides.transition_seconds;
+    let step_transition = synced.replace(now).flatten();
     // A short fast travel under the player's Improved Weather tweak keeps the weather.
     if let Some(mut h) = hold.filter(|h| h.0) {
         h.0 = false;
@@ -4925,6 +5010,12 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
         if let Ok(v) = sim.world.global(fnv_sim::FormId(id)) {
             sky.set_live_global(id, v);
         }
+    }
+    // The game's TimeScale, which a stretched fade's 90 real seconds are turned into game hours
+    // by (sky.rs `fade_length_hours`, #5492).
+    let scale = sim.world.time_scale().map(|t| t as f32).filter(|t| t.is_finite());
+    if sky.game_time_scale != scale {
+        sky.game_time_scale = scale;
     }
     if sky.time_scale > 0.0 || args.still_sky || sky.is_previewing_hour() {
         return;
@@ -4946,7 +5037,7 @@ pub(crate) fn sky_follows_game(mut sim: ResMut<nvf_play::sim::SimState>, mut sky
     if let Ok(c) = sim.world.calendar() {
         sky.note_calendar(&c, sim.world.instance_id());
         if !set_by_hand {
-            sky.follow_game_clock(c.hour, c.days_passed);
+            sky.follow_game_clock_with(c.hour, c.days_passed, step_transition);
         }
     }
     *shown = Some(sky.hour);
@@ -5118,7 +5209,7 @@ mod codemod_args_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{restart_args, start_days, vertical_fov, with_default_mode, with_schemas_beside, Args};
+    use super::{quality_governor, restart_args, start_days, vertical_fov, with_default_mode, with_schemas_beside, Args};
     use clap::Parser;
 
     #[test]
@@ -5351,8 +5442,22 @@ End)"#, Default::default()).unwrap();
 
     #[test]
     fn a_restart_for_a_load_drops_what_the_save_decides() {
-        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080"].map(String::from).to_vec();
+        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080", "--adaptive-quality-step=2", "--adaptive-quality-step", "1"].map(String::from).to_vec();
         assert_eq!(restart_args(&a), ["--data", "D", "--play", "--no-music"]);
+    }
+
+    /// The step adaptive quality held goes to a load's new run, which reads it back (#8572).
+    #[test]
+    fn a_loads_new_run_reads_the_step_adaptive_quality_held() {
+        let mut held = quality_governor::Governor::carried(2);
+        held.frame(1, quality_governor::Mode::Aggressive, quality_governor::FrameState::default(), 0.016, 0.0, quality_governor::target(0, false, None));
+        let carried = quality_governor::carry_args(Some(&held));
+        let mut line = vec!["--play", "--load", "autosave"];
+        line.extend(carried.iter().map(String::as_str));
+        assert_eq!(parse(&line).adaptive_quality_step, Some(2));
+        assert_eq!(parse(&["--play"]).adaptive_quality_step, None);
+        assert!(Args::try_parse_from(["nvforever", "--play", "--adaptive-quality-step=3"]).is_err(), "two steps at most");
+        assert!(Args::try_parse_from(["nvforever", "--adaptive-quality-step=1"]).is_err(), "a played run only");
     }
 
     #[test]

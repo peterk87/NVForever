@@ -19,6 +19,16 @@
 //!
 //! Path containment is checked on canonicalized paths, case-insensitively on Windows.
 
+/// A line to stderr that never panics. `std::eprintln!` panics when the write fails, and a
+/// game's stderr can be a pipe whose reader has gone (the launcher's, #8657); the line is
+/// then lost, not the game. Shadows `std::eprintln!` in this crate.
+macro_rules! eprintln {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
 pub mod home_location;
 pub mod mo2;
 pub mod mod_order;
@@ -38,6 +48,11 @@ pub const CONFIG_FILE: &str = "NVForever.ini";
 /// is no INI yet.
 pub const LEGACY_CONFIG_FILE: &str = "nvforever.json";
 pub const HOME_ENV: &str = "NVFOREVER_HOME";
+/// Set by the launcher on the game it starts: that run's stderr is the launcher's pipe,
+/// which the launcher reads only until that run's own process ends
+/// (`crates/nvf-launcher/src/watch.rs`, `DRAIN_GRACE`). A load handoff's new run must not
+/// inherit it, or its stderr is a pipe nobody reads (#8657); the run log has its lines.
+pub const LAUNCHER_STDERR_ENV: &str = "NVF_LAUNCHER_STDERR";
 
 /// Files in the game's `Data` folder NVForever cannot run without: the base master, the
 /// archives of the game's `SArchiveList` (`fnv_vfs::DEFAULT_ARCHIVE_LIST`, [observed]
@@ -777,6 +792,42 @@ mod tests {
     }
 
     use super::*;
+
+    /// This crate's `eprintln!` loses the line, not the program, when stderr is a pipe
+    /// whose reader has gone (#8657): a child of this test with its stderr piped writes only
+    /// after the pipe is closed. `std::eprintln!` would panic there.
+    #[test]
+    fn a_line_to_a_closed_stderr_pipe_does_not_panic() {
+        let dir = tmp("closed-stderr");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "tests::writes_after_the_pipe_closes", "--nocapture", "--test-threads=1"])
+            .env("NVF_CLOSED_STDERR_TEST", &dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        std::fs::write(dir.join("closed"), b"").unwrap();
+        let ended = child.wait().unwrap();
+        assert!(ended.success(), "the writer: {ended}");
+        assert!(dir.join("done").exists(), "the writer did not get past its lines");
+    }
+
+    #[test]
+    #[ignore = "entered only by a_line_to_a_closed_stderr_pipe_does_not_panic"]
+    fn writes_after_the_pipe_closes() {
+        let dir = PathBuf::from(std::env::var_os("NVF_CLOSED_STDERR_TEST").expect("the parent test only"));
+        let start = std::time::Instant::now();
+        while !dir.join("closed").exists() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(60), "the parent never closed the pipe");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        for n in 0..100 {
+            eprintln!("a warning into a closed pipe ({n})");
+        }
+        std::fs::write(dir.join("done"), b"").unwrap();
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("nvf-install-{}-{name}", std::process::id()));

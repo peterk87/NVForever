@@ -116,13 +116,18 @@ FE200000. This bounds the existing allocator; it does not declare an original-ga
 capacity or persist unrelated unused clones. Ordinary snapshots without retired
 provenance retain their existing temporary-clone invalid-ID behavior.
 
-[hypothesis: load scope] Identical load orders, including plugins appended after the
-saved list, may restore this format. Reordered or missing saved plugins explicitly
-refuse before the generic fnv-save FormID walker can reinterpret alias identities.
-Ordinary saves retain their existing name-based plugin remapping. Restoration
-checks the actual loaded original kind and script admission, and refuses authored
-alias collisions. A loaded retired alias stays unavailable to scene placement.
-This first policy does not claim arbitrary load-order migration.
+[hypothesis: load scope] A save of this format loads with any load order (#7411).
+With an identical or appended list it loads as it is. With a reordered list, or with
+saved plugins missing, the loader takes the retired records and the tombstones naming
+their aliases out of the body before the generic fnv-save FormID walker runs: an alias
+is a runtime identity (index FE, or the local index-zero range), not a plugin record,
+and the walker would drop or move it. Each record's original moves to its plugin's
+current index by name; the aliases, tombstones and clone-sequence reservation come back
+unchanged. A record whose original's plugin is no longer loaded is dropped with its
+tombstones, as everything else of that plugin is; when none is left, the snapshot takes
+the format without retired provenance. Restoration still checks the actual loaded
+original kind and script admission, and refuses authored alias collisions. A loaded
+retired alias stays unavailable to scene placement.
 
 Live scene clones, clone chains, unsupported/scripted or inventory placement, and
 unadmitted aliases keep their existing refusal boundaries. SaveGame callbacks

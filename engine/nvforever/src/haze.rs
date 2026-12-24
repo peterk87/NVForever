@@ -527,7 +527,7 @@ fn update_haze(
     let (near, far, strength) = range.unwrap_or((0.0, 0.0, 0.0));
     let power = sky.fog_power();
     let wind_now = f32::from(sky.weather.wind_speed);
-    let wind = sky.prev.as_ref().map_or(wind_now, |p| f32::from(p.wind_speed) + (wind_now - f32::from(p.wind_speed)) * sky.fade);
+    let wind = sky.look.prev.as_ref().map_or(wind_now, |p| f32::from(p.wind_speed) + (wind_now - f32::from(p.wind_speed)) * sky.look.fade);
     let w = weight(near, far, power, strength);
     let d = density(near, far, power, strength, wind, multiplier);
     let far_now = effective_far(near, far);

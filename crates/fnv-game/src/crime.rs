@@ -1557,6 +1557,28 @@ pub fn is_actor_a_victim(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, St
     yes(g.crimes.victim == Some(r))
 }
 
+/// `IsActorEvil` (0x1139, condition 313): 1 when the caller is in one or more evil
+/// factions and in no non-evil ones [documented: GECK wiki IsActorEvil]. Works only on
+/// NPCs; creatures are never considered evil whatever their factions [documented: GECK
+/// wiki IsActorEvil, notes].
+pub fn is_actor_evil(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    if crate::nvse_nx::is_creature(g, r) == Some(true) {
+        return yes(false);
+    }
+    let mut evil_factions = 0;
+    let mut good_factions = 0;
+    for f in factions_of(g, r) {
+        let flags = g.data.faction_flags.get(&f).copied().unwrap_or(0);
+        if flags & faction_flags::EVIL != 0 {
+            evil_factions += 1;
+        } else {
+            good_factions += 1;
+        }
+    }
+    yes(evil_factions > 0 && good_factions == 0)
+}
+
 /// The owner a function's argument names: an actor reference stands for its base, the
 /// player for the player's base; none means the player [documented: IsCellOwner,
 /// SetOwnership].

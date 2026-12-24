@@ -93,6 +93,28 @@ fn negative_and_non_finite_values_are_written_as_zero() {
     assert_eq!(t, [0.0, 0.0, 0.0, 1.0]);
 }
 
+/// A finite value past the half's range is held at its largest, not written as an infinity
+/// (#8336); one within it is kept (a made-up colour).
+#[test]
+fn values_past_the_half_range_are_held_finite() {
+    let levels = specular_levels(|_, _| Vec3::new(1.0e6, 65504.0, 70000.0));
+    let t = texel(&levels[0], 0, 0, 0, 0);
+    assert_eq!(t, [65504.0, 65504.0, 65504.0, 1.0]);
+    assert!(t.iter().all(|v| v.is_finite()));
+}
+
+/// The fade's mix is written as a finite half too, whatever its ends hold.
+#[test]
+fn a_blend_writes_finite_halves() {
+    let shape = vec![vec![0u8; 8]];
+    let from = [f32::INFINITY, -1.0e9, f32::NAN, 1.0];
+    let to = [0.0, 0.0, 0.0, 1.0];
+    let got = decode_levels(&blend_levels(&from, &to, 0.0, &shape));
+    assert_eq!(got, vec![0.0, -65504.0, 0.0, 1.0]);
+    let mid = decode_levels(&blend_levels(&[2.0e5, 0.0, 0.0, 1.0], &[0.0; 4], 0.5, &shape));
+    assert_eq!(mid[0], 65504.0, "1e5 past the range is held");
+}
+
 #[test]
 fn intensity_is_the_light_unit() {
     // At the default exposure E, texel x intensity x E is the texel (module notes, "Units").

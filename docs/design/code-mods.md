@@ -111,6 +111,13 @@ packager reports what it left out. The existing size and file limits and path
 rules apply to the whole package, and an over-limit package stops with the
 largest files named.
 
+[design, #8191] `fnvtool codemod package` also makes no ZIP when a packed file
+has the content (size, then SHA-256) of a file in an official game or add-on
+archive, and lists every such file; empty files are ignored and there is no
+override. `codemod check --game-files` does the same over a folder, and the
+source template passes it at release time. Without a game it reports that game
+files were not checked. The launcher does not check downloads.
+
 ### 4.3 Manifest (`codemod.toml`)
 
 ```toml
@@ -169,13 +176,18 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 
 - wasmtime (owner ruling 2026-11-02, §17 item 5) with the Component Model and the
   Cranelift compiler, pinned to an exact version for determinism, the same rule as rapier.
-- Compiled code may be cached under `<cache>\codemods\`, keyed by the component's hash,
-  the Wasmtime version and engine configuration. The safe cache API uses an opaque
-  process-generated key. Persistent keys are accepted through an unsafe API whose
-  caller must keep a dedicated key in independently trusted storage. The host checks
-  the opened entry handle and authenticates the exact bytes before deserialization.
-  Linked cache paths and entries with more than one hard link are rejected. The host
-  rebuilds from WebAssembly when a verified entry is unavailable.
+- Compiled code is cached under `<cache>\codemods\`, keyed by the component's hash,
+  the Wasmtime version and engine configuration, so a later start skips Cranelift
+  compilation (#6194). Each entry carries an HMAC under a dedicated 32-byte key. The game
+  keeps that key in `<home>\keys\codemod-cache.key`, outside the cache, made from the
+  system RNG on first use (`CacheTrust::persistent`, which refuses a key folder inside the
+  cache folder and a key file that is linked, has more than one hard link or is not
+  exactly 32 bytes; the game then runs without the cache). `CacheTrust::ephemeral` keeps
+  an opaque process-generated key for hits within one process, and an unsafe API takes a
+  key the caller keeps in independently trusted storage. The host checks the opened
+  entry handle and authenticates the exact bytes before deserialization. Linked cache
+  paths and entries with more than one hard link are rejected. The host rebuilds from
+  WebAssembly when a verified entry is unavailable. `fnvtool` uses no cache.
 - One wasmtime `Engine` serves the process. Code mods share no memory. A mod's
   gameplay and visual instances have separate memory and random streams. Both
   stores are charged against the same linear-memory allowance.
@@ -185,12 +197,11 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 **M1 accepted differences from the original design (maintainer decision 2026-12-06, #5945):**
 
 1. **Second instance per visual mod (`init` runs twice):** A visual-enabled mod runs separate
-   gameplay and visual `Store`/instances, invoking `init` on both. Tracked for consolidation
-   to a single `Store`/instance in a later milestone ([#6194](https://github.com/LootJunkieAzza/NVForever/issues/6194)).
-2. **Compile cache not reused between starts:** The safe cache API uses a per-process
-   ephemeral key so cached compilations are not reused across restarts. Tracked for safe
-   persistent cross-start reuse in a later milestone ([#6194](https://github.com/LootJunkieAzza/NVForever/issues/6194)).
-3. **Load-order tie-break:** Saved positions in `codemods.txt` override the ID tie-break
+   gameplay and visual `Store`/instances, invoking `init` on both. This is now the design
+   (the bullets above and §6.2: separate memory and random streams, one shared memory
+   allowance, `init` fuel per store); [#6194](https://github.com/LootJunkieAzza/NVForever/issues/6194)
+   left it as it is. A single store per mod would need an issue of its own.
+2. **Load-order tie-break:** Saved positions in `codemods.txt` override the ID tie-break
    among dependency-ready mods (unranked mods still fall back to ID order).
 
 ### 6.2 Limits

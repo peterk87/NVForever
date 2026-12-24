@@ -179,6 +179,19 @@ expansion at 50 % the brightest clouds rose 25 to 50 % into the room.
   changes: moving the brightness rebuilds no pipeline (it was a shader constant, one
   pipeline per step).
 
+## Screenshots
+
+- A capture of the window (`Screenshot::primary_window()`) comes in the window's own format:
+  with HDR output on, fp16 scRGB. The report form, photo mode and the Screenshot key read it
+  through `nvf_play::window_shot` (#8616): divided by the window blit's HUD scale (the
+  picture's white back at 1.0), 0..1 encoded back with gamma 1/2.2 (sRGB's curve with gamma
+  2.2 off), light above white clipped and negatives to black: the SDR picture, as an SDR screen
+  shows the game. Before it the form went without a screenshot, photo mode saved no photo, and
+  the key (Bevy's `save_to_disk`) clipped at scRGB's 80 nits, a washed-out picture.
+- `Rgb10a2Unorm` is read too, as sRGB-encoded (every surface but fp16 is configured in sRGB)
+  [hypothesis: no HDR10 surface is asked for today].
+- The test aids' and time-lapse captures still use Bevy's `save_to_disk` (not changed here).
+
 ## Linux
 
 The HDR path was built and checked on Windows only (#3346); on Linux it is untested on an

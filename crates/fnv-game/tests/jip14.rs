@@ -384,3 +384,23 @@ fn projectile_ref_impact_material_returns_0_on_non_projectile_and_minus_1_on_liv
     let got = g.run_query("Begin Function { }\nSetFunctionValue (GetProjectileRefImpactMaterial)\nEnd\n", on).unwrap();
     assert_eq!(got, XVal::Num(-1.0));
 }
+
+/// #9158: SetNoGunWobble's one parameter has no name in the catalogue; its value must
+/// still arrive. 1 or no argument switch the wobble off, 0 gives it back
+/// [documented: ToggleNoGunWobble, "0/1"].
+#[test]
+fn set_no_gun_wobble_takes_its_unnamed_argument() {
+    let f = fixture();
+    let mut g = game(&f);
+    let a = FormId(NPC_REF);
+    q(&mut g, "NpcRef.SetNoGunWobble");
+    assert!(g.gun_wobble_off(a), "no argument: no wobble");
+    q(&mut g, "NpcRef.SetNoGunWobble 0");
+    assert!(!g.gun_wobble_off(a), "0: the wobble again");
+    q(&mut g, "NpcRef.SetNoGunWobble 1");
+    assert!(g.gun_wobble_off(a), "1: no wobble");
+    q(&mut g, "NpcRef.ToggleNoGunWobble 0");
+    assert!(!g.gun_wobble_off(a), "the alias, 0: the wobble again");
+    q(&mut g, "set fX to 0\nNpcRef.SetNoGunWobble fX");
+    assert!(!g.gun_wobble_off(a), "a variable holding 0");
+}

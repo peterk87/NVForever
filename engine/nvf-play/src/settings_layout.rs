@@ -580,6 +580,7 @@ mod shared_table_tests {
         ("heat-haze", "Graphics"),
         ("desert-haze", "Graphics"),
         ("volumetric-clouds", "Graphics"),
+        ("cloud-height", "Graphics"),
         ("aerial-perspective", "Graphics"),
         ("night-sky-detail", "Graphics"),
         ("physical-pbr", "Graphics"),
@@ -1033,6 +1034,18 @@ mod shared_table_tests {
         assert_eq!(needs("volumetric-light-strength"), vec![Rule { parent: "volumetric-light", choices: &[], why: "Needs Volumetric Light." }]);
         assert_eq!(needs("volumetric-light"), vec![]);
         assert_eq!(needs("volumetric-clouds"), vec![]);
+        // #4727 part B: Cloud height right after Volumetric clouds, greyed unless the archetype
+        // clouds are drawn (Volumetric clouds on, Physical lighting on).
+        let lighting = nvf_settings_layout::SECTIONS.iter().find(|s| s.keys.contains(&"cloud-height")).unwrap().keys;
+        assert_eq!(at("cloud-height"), "Graphics > Lighting and Effects");
+        assert_eq!(lighting.iter().position(|k| *k == "cloud-height"), lighting.iter().position(|k| *k == "volumetric-clouds").map(|i| i + 1));
+        assert_eq!(
+            needs("cloud-height"),
+            vec![
+                Rule { parent: "volumetric-clouds", choices: &[], why: "Needs Volumetric Clouds." },
+                Rule { parent: "physical-pbr", choices: &[], why: "Needs Physical Lighting." },
+            ]
+        );
         // Sun shafts have no shared rule: whether Volumetric light replaces them depends on its
         // strength (nvforever settings.rs `shafts_status`, the game's page alone).
         assert_eq!(needs("light-shafts"), vec![]);

@@ -2868,7 +2868,7 @@ mod tests {
             app.world_mut().resource_mut::<HeldSneakInput>().active=true;
             match case {
                 0=>{app.insert_resource(crate::bindings::KeyboardCapture(true));},
-                1=>{app.insert_resource(crate::script_input::ScriptBlocked {keys:vec![KeyCode::ControlLeft],mouse:vec![]});},
+                1=>{app.insert_resource(crate::script_input::ScriptBlocked {keys:vec![KeyCode::ControlLeft],..default()});},
                 2=>app.world_mut().resource_mut::<Bindings>().device=crate::bindings::InputDevice::Controller,
                 _=>{app.insert_state(PlayState::Menu);},
             }
@@ -2879,7 +2879,7 @@ mod tests {
     fn momentary_sneak_uses_the_same_primary_binding_as_touch_translation() {
         let mut app=app();app.init_resource::<HeldSneakInput>();
         app.world_mut().resource_mut::<Bindings>().set(Control::CrouchSneak,crate::bindings::Binding {key:Some(KeyCode::ControlLeft),mouse:Some(MouseButton::Right)});
-        app.insert_resource(crate::script_input::ScriptBlocked {keys:vec![KeyCode::ControlLeft],mouse:vec![]});
+        app.insert_resource(crate::script_input::ScriptBlocked {keys:vec![KeyCode::ControlLeft],..default()});
         app.world_mut().resource_mut::<HeldSneakInput>().active=true;app.update();
         assert!(!control(&app).sneak,"touch cannot bypass its disabled primary through a secondary binding");
         app.world_mut().resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Right);app.update();

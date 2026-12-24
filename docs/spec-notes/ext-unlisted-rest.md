@@ -447,6 +447,15 @@ trait overrides read back by `GetWaterTrait`.
   over one shot, about half a degree as radians]. Always `(0.0, 0.0)`, that script never
   saw the player turn with the recoil and brought the view back to where the shooting
   began: firing while turning right, the view was pulled left.
+  While a script has looking disabled (`DisablePlayerControls`, the looking flag), the view
+  does not turn, but NVForever still writes the turn the look input asks for that frame,
+  with the same order, signs and unit, and without the pitch's limit (the view is not
+  where the turn would take it) [hypothesis: observer check
+  8451-get-camera-movement-while-looking-disabled. HIPControl, Weapon Idle Position
+  Adjuster (no plugin: a ScriptRunner script `ln_HPControl.txt`, read as text, #8451),
+  disables looking with `DisablePlayerControls 0 1 0 1 1 0 0` while its editor is open and
+  moves the weapon each frame by the two values, which would do nothing if they read zero
+  then].
 
 - **GetWorldMapPosMults** `ref.GetWorldMapPosMults fX fY`: returns `0` and writes the
   reference's normalized world-map coordinates `(u, v)` into the two float out-variables

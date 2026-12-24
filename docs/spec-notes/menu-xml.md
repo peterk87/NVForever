@@ -1290,7 +1290,10 @@ this change.
    ```
 
    [observed: those lists] Both `:` and `::` separate include, target and optional
-   tile name. Targets are menu names in mixed case or `@...` paths relative to `menus\`
+   tile name. A line may mix them: Companion Map Icons' `UIO\Public\CompanionMapIcons.txt`
+   writes `Stentorious\CompanionMapIcons\LocalMapQuestMarker.xml::MapMenu:LocalMapQuestMarker`
+   [observed: 0.10.0 log audit, #8614], so a run of `:` of any length separates the fields.
+   Targets are menu names in mixed case or `@...` paths relative to `menus\`
    (`@Prefabs\...`, `@globals.xml`, etc.) [documented: UIO Nexus mod-author guide,
    "Adding support for your mod"; no plugin DLL or source read]. `;`
    lines and blank lines separate groups. Conditions contain `true`, `?plugin`,

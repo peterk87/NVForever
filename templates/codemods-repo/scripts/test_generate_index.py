@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest import mock
@@ -373,6 +374,18 @@ class GeneratorTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Wasm component exceeds 33554432 bytes"):
             self.generate("oversized")
         self.assertFalse((self.root / "oversized").exists())
+
+    def test_release_asks_for_the_game_file_check_and_stops_on_a_refusal(self):
+        self.mod()
+        refusal = subprocess.CalledProcessError(1, "fnvtool")
+        with mock.patch.object(generate_index.subprocess, "run", side_effect=refusal) as run:
+            with self.assertRaises(subprocess.CalledProcessError):
+                generate(self.root, self.root / "refused", REPO, "v1.0.0", STAMP, fnvtool="fnvtool")
+        command = run.call_args.args[0]
+        self.assertEqual(command[:3], ["fnvtool", "codemod", "check"])
+        self.assertIn("--game-files", command)
+        self.assertTrue(run.call_args.kwargs["check"])
+        self.assertFalse((self.root / "refused").exists())
 
     def test_bounds_and_version_requirements(self):
         folder = self.mod()

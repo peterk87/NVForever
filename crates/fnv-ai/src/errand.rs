@@ -25,8 +25,8 @@
 //!   nearest actor, within the flee distance, that is its enemy: one of the two would
 //!   attack the other) it runs, to the
 //!   package's location or straight away (already inside the location's area: away
-//!   within it, #7049); with nothing threatening it its goal is met
-//!   and it stands. It never starts a fight.
+//!   within it, #7049; "near current location": it is there already and stays, #8851);
+//!   with nothing threatening it its goal is met and it stands. It never starts a fight.
 
 use crate::carry::{Activity, Ai, AiEvent};
 use crate::goal::{self, Ambush, Area, Escort, Find, Flee, Goal, UseAt, Wanted};
@@ -930,8 +930,10 @@ impl Ai {
                 // In its package's interior cell: the area is the cell's walkable space,
                 // the same rule without a radius (#7049) [design].
                 (None, Goal::Inside { at, .. }) => area = Some((*at, f32::INFINITY)),
-                // There already, at a marker (no area to run about in): it stays (its
-                // goal met), facing the threat.
+                // There already, at a marker (no area to run about in) or "near current
+                // location" (`Goal::Here`: there wherever it stands [observed: the
+                // Goodsprings settler, `goal::flee`]): it stays (its goal met), facing
+                // the threat.
                 (None, _) => {
                     self.flee_stays(game, actor, package, from, at);
                     return;

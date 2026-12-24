@@ -206,7 +206,7 @@ people building the same thing:
 Much of NVForever is written with AI coding assistants, so AI-assisted contributions are
 welcome. You are still responsible for every line. Check that the result follows the
 clean-room rules, and never give an assistant leaked or decompiled code as input.
-[CLAUDE.md](CLAUDE.md) holds the standing instructions the project's own sessions follow,
+[AGENTS.md](AGENTS.md) holds the standing instructions the project's own sessions follow,
 and it is a good brief for any assistant.
 
 ### A row of the settings page

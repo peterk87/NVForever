@@ -355,7 +355,7 @@ modifier; each is taken once every button is up. A stick direction is taken at o
 
   | Menu | Buttons |
   |------|---------|
-  | Container | X Take All; LT / RT pick the player's list / the container's, "LT)" and "RT)" drawn under them; D-pad left / right the picked list's category [observed: the original, #1827; documented: `CM_Items_TitleButton`, `CM_Container_TitleButton`]; while "How many?" is up its own buttons rest: the D-pad steps the amount, LT / RT by ten [design, #1827] |
+  | Container | X Take All; LT / RT pick the player's list / the container's, "LT)" and "RT)" drawn under them (LT in the file's square at the left end of the player's half, RT at the right end of the container's, their letters in the room between the list and the footer line, clear of the line [design, #8948]); D-pad left / right the picked list's category [observed: the original, #1827; documented: `CM_Items_TitleButton`, `CM_Container_TitleButton`]; while "How many?" is up its own buttons rest: the D-pad steps the amount, LT / RT by ten [design, #1827] |
   | Barter | X Accept; LT / RT and the D-pad as the container menu's [documented: `BM_Items_TitleButton`, `BM_Container_TitleButton`; the D-pad: hypothesis, #1827] |
   | Pip-Boy (every page) | LT / RT the previous / next page (STATS, ITEMS, DATA, round again); D-pad left / right the tabs [design: owner 2026-11-02] |
   | Pip-Boy ITEMS | X Drop (`pipboy::items`, not while "How many?" is up), Y Repair, LB Mod; RB Hotkey [design, #2312] |

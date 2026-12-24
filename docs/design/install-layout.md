@@ -19,7 +19,8 @@ gigabytes and Documents is often synced (OneDrive).
 NVForever writes beside the executable only for player-requested upscaler
 downloads. **Download DLSS…** stages and installs NVIDIA's files in
 `<program>\dlss\`, or in `NVF_DLSS_DIR` if set
-([DLSS download](dlss-upscaling.md#download-2250)). The Windows launcher's
+([DLSS download](dlss-upscaling.md#download-2250)); with Stable and Nightly both installed,
+the one of the two installs that has the files serves both (#8793, [DLSS](../dlss.md#stable-and-nightly-share-one-dlss-folder)). The Windows launcher's
 **Download AMD FSR SDK…** stages and installs the verified Vulkan pair in
 `<program>\ffx\` after the player accepts AMD's license
 ([owner decision 2026-12-01, #5046](https://github.com/LootJunkieAzza/NVForever/pull/5046)).

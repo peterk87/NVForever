@@ -1180,7 +1180,7 @@ impl App {
         app.page = match std::env::var("NVF_LAUNCHER_PAGE").as_deref() {
             Ok("settings") => Page::Settings,
             Ok("mods") => Page::Mods,
-            Ok("codemods") if code_mods_tab_enabled() => Page::CodeMods,
+            Ok("codemods") => Page::CodeMods,
             Ok("game") => Page::Game,
             Ok("coop") => Page::Coop,
             Ok("benchmark") => Page::Benchmark,
@@ -1310,11 +1310,9 @@ impl App {
             app.page = Page::Mods;
             app.enter_mods();
         }
-        if code_mods_tab_enabled() {
-            if let Some(source) = crate::codemods::cli_source(std::env::args_os().skip(1)) {
-                app.code_mods = crate::codemods::view::Browser::from_cli(source);
-                app.page = Page::CodeMods;
-            }
+        if let Some(source) = crate::codemods::cli_source(std::env::args_os().skip(1)) {
+            app.code_mods = crate::codemods::view::Browser::from_cli(source);
+            app.page = Page::CodeMods;
         }
         app
     }
@@ -1629,7 +1627,8 @@ impl App {
         let layers = self.home.as_ref().map(|h| plugins::mod_content_layers(&h.mods())).unwrap_or_default();
         let logs = self.home.as_ref().map(EngineHome::logs);
         let repaint = ctx.clone();
-        let started = launch::spawn(&exe, &start, &layers).and_then(|c| crate::watch::Watch::start(c, logs, crate::watch::DRAIN_GRACE, move || repaint.request_repaint()));
+        let extra = self.home.as_ref().map(crate::codemods::launch_args).unwrap_or_default();
+        let started = launch::spawn(&exe, &start, &extra, &layers).and_then(|c| crate::watch::Watch::start(c, logs, crate::watch::DRAIN_GRACE, move || repaint.request_repaint()));
         match started {
             Ok(w) => {
                 self.child = Some(w);
@@ -2213,7 +2212,7 @@ impl App {
     }
 
     fn open_intro(&mut self) {
-        self.intro = Some(intro::Tour::new(intro::pages(code_mods_tab_enabled()).len()));
+        self.intro = Some(intro::Tour::new(intro::pages().len()));
     }
 
     /// The first-launch introduction (src/intro.rs, #6624): one page at a time, Back and Next,
@@ -2221,7 +2220,7 @@ impl App {
     /// remembers it as seen, or as shown again at the next start with that box ticked.
     fn intro_window(&mut self, ctx: &egui::Context) {
         let Some(tour) = self.intro.as_mut() else { return };
-        let pages = intro::pages(code_mods_tab_enabled());
+        let pages = intro::pages();
         let Some(page) = pages.get(tour.page) else {
             self.intro = None;
             return;
@@ -2350,7 +2349,7 @@ impl App {
         egui::Panel::left("nav").exact_size(210.0).resizable(false).frame(Frame::new().fill(theme::clear(theme::p().panel)).inner_margin(Margin::same(12))).show(root, |ui| theme::backed(ui, theme::p().panel, |ui| {
             egui::ScrollArea::vertical().id_salt("nav").auto_shrink([false, false]).show(ui, |ui| {
             ui.add_space(4.0);
-            for (page, name) in nav_pages(code_mods_tab_enabled()) {
+            for (page, name) in nav_pages() {
                 if nav_button(ui, name, self.page == page).clicked() {
                     self.page = page;
                     self.message = None;
@@ -8459,9 +8458,8 @@ impl App {
     }
 
     fn loose_clashes(&self, incoming: &[String]) -> Vec<String> {
-        let enabled: Vec<(String, Vec<String>)> = self.mod_rows.iter().filter(|r| r.on && !r.separator).filter_map(|r| self.folder_files.get(&r.name).map(|files| (r.name.clone(), files.clone()))).collect();
-        let borrowed: Vec<(&str, &[String])> = enabled.iter().map(|(n, f)| (n.as_str(), f.as_slice())).collect();
-        crate::modlist::clashes_with(incoming, &borrowed)
+        let enabled: Vec<(&str, &[String])> = self.mod_rows.iter().filter(|r| r.on && !r.separator).filter_map(|r| self.folder_files.get(&r.name).map(|files| (r.name.as_str(), files.as_slice()))).collect();
+        crate::modlist::clashes_with(incoming, &enabled)
     }
 
     fn offer_tree(&mut self, name: String, from: PathBuf, temp: Option<PathBuf>, source: PathBuf) -> Result<(), String> {
@@ -10068,6 +10066,13 @@ impl App {
             self.message = Some((e.to_string(), true));
             return;
         }
+        // The DLSS files the stable game may use from the nightly's folder stay (#8793).
+        if let Some(stable) = dir.parent() {
+            if let Err(e) = nvf_dlss_files::keep_before_removing_nightly(stable) {
+                self.message = Some((format!("The nightly's DLSS files could not be moved to Stable's dlss folder ({e}); nothing removed."), true));
+                return;
+            }
+        }
         if let Err(e) = std::fs::remove_dir_all(&dir) {
             self.message = Some((format!("{}: {e}", dir.display()), true));
             return;
@@ -11641,35 +11646,18 @@ fn backup_stamp() -> String {
     format!("{y:04}-{m:02}-{d:02}-{h:02}{min:02}{sec:02}")
 }
 
-/// Opt-in gate for the Code Mods launcher tab until M2 enables code-mod execution (#5957).
-const CODEMODS_UI_ENV: &str = "NVF_LAUNCHER_CODEMODS_UI";
-
-fn code_mods_tab_enabled_from(value: Option<&str>) -> bool {
-    matches!(
-        value.map(str::trim),
-        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
-    )
-}
-
-fn code_mods_tab_enabled() -> bool {
-    code_mods_tab_enabled_from(std::env::var(CODEMODS_UI_ENV).ok().as_deref())
-}
-
-fn nav_pages(show_code_mods: bool) -> Vec<(Page, &'static str)> {
-    let mut pages = vec![
+/// The left column's pages, in order. The CODE MODS page shows for everyone since #8194
+/// (it was behind `NVF_LAUNCHER_CODEMODS_UI` until code mods ran in the game, #5957).
+fn nav_pages() -> Vec<(Page, &'static str)> {
+    vec![
         (Page::Home, "HOME"),
         (Page::Settings, "SETTINGS"),
         (Page::Mods, "MODS"),
-    ];
-    if show_code_mods {
-        pages.push((Page::CodeMods, "CODE MODS"));
-    }
-    pages.extend([
+        (Page::CodeMods, "CODE MODS"),
         (Page::Game, "GAME FOLDER"),
         (Page::Coop, "CO-OP"),
         (Page::Benchmark, "BENCHMARK"),
-    ]);
-    pages
+    ]
 }
 
 #[cfg(test)]
@@ -11677,18 +11665,10 @@ mod codemods_gate_tests {
     use super::*;
 
     #[test]
-    fn code_mods_tab_is_hidden_by_default_and_opt_in_gated() {
-        for off in [None, Some(""), Some("0"), Some("false"), Some("no")] {
-            assert!(!code_mods_tab_enabled_from(off), "expected off for {off:?}");
-        }
-        for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE")] {
-            assert!(code_mods_tab_enabled_from(on), "expected on for {on:?}");
-        }
-        let default_nav = nav_pages(false);
-        assert!(!default_nav.iter().any(|(page, _)| *page == Page::CodeMods));
-        assert!(!default_nav.iter().any(|(_, label)| *label == "CODE MODS"));
-
-        let gated_nav = nav_pages(true);
-        assert!(gated_nav.contains(&(Page::CodeMods, "CODE MODS")));
+    fn code_mods_page_is_in_the_left_column_for_everyone() {
+        let nav = nav_pages();
+        assert!(nav.contains(&(Page::CodeMods, "CODE MODS")), "no environment switch hides it (#8194)");
+        let at = |p: Page| nav.iter().position(|(page, _)| *page == p).unwrap();
+        assert_eq!(at(Page::CodeMods), at(Page::Mods) + 1, "CODE MODS follows MODS");
     }
 }

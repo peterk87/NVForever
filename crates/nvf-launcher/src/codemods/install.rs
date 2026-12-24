@@ -628,7 +628,29 @@ fn switches(home: &EngineHome) -> io::Result<String> {
     Ok(text.trim_start_matches('\u{feff}').to_owned())
 }
 
-fn disable(home: &EngineHome, id: &str) -> Result<(), String> {
+/// `codemods.ini` as text; empty when there is none.
+pub(super) fn switches_text(home: &EngineHome) -> Result<String, String> {
+    switches(home).map_err(string)
+}
+
+/// Rewrite `codemods.ini`, under the home's lock.
+pub(super) fn edit_switches(
+    home: &EngineHome,
+    edit: impl FnOnce(&str) -> String,
+) -> Result<(), String> {
+    let _lock = lock(home)?;
+    let ini = switches(home).map_err(string)?;
+    let text = edit(&ini);
+    if text.len() as u64 > MAX_SWITCHES {
+        return Err("Code-mod settings are too large.".into());
+    }
+    if text != ini {
+        write_atomic(&home.root.join(SWITCHES), text.as_bytes()).map_err(string)?;
+    }
+    Ok(())
+}
+
+pub(super) fn disable(home: &EngineHome, id: &str) -> Result<(), String> {
     let ini = switches(home).map_err(string)?;
     let disabled = ini_set(&ini, "CodeMods", id, "0");
     // ini_set replaces the first occurrence. Refuse ambiguous hand-edited settings.

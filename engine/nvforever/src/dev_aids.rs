@@ -61,12 +61,16 @@ pub fn var_os(name: &str) -> Option<std::ffi::OsString> {
 
 #[cfg(test)]
 mod tests {
-    /// The volumetric medium's and its sources' aids, and the bounce light's (the made volume, the
-    /// collected room), come through this module alone.
+    /// The volumetric medium's and its sources' aids, the bounce light's (the made volume, the
+    /// collected room) and the archetype clouds' (`NVF_CLOUD_LAB`, `NVF_PLAY_DEBUG_CLOUD_DAY`,
+    /// `NVF_PLAY_DEBUG_CLOUD_HEIGHT`), come through this module alone.
     #[test]
     fn the_volumetric_aids_read_the_environment_here_only() {
         let read = ["env", "::var"].concat();
         for (name, text) in [
+            ("cloud_archetypes.rs", include_str!("cloud_archetypes.rs")),
+            ("cloud_ground_carve.rs", include_str!("cloud_ground_carve.rs")),
+            ("cloud_height.rs", include_str!("cloud_height.rs")),
             ("medium.rs", include_str!("medium.rs")),
             ("medium_air.rs", include_str!("medium_air.rs")),
             ("medium_air_compose.rs", include_str!("medium_air_compose.rs")),

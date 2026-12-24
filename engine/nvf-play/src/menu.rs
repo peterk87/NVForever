@@ -214,6 +214,7 @@ pub struct MenuPlugin;
 
 impl Plugin for MenuPlugin {
     fn build(&self, app: &mut App) {
+        install_menu_cursor(app);
         barter_touch::install(app);
         normal_touch::install(app);
         normal_services::install(app);
@@ -253,7 +254,6 @@ impl Plugin for MenuPlugin {
                     .in_set(PlaySet::Ui)
                     .in_set(MenuSystems),
             )
-            .add_systems(OnEnter(PlayState::Menu), release_cursor)
             .add_systems(OnExit(PlayState::Menu), close_menu);
         crate::settings::add_setting(
             app,
@@ -661,11 +661,64 @@ fn keep_menu_state(
 /// Frames the Move During the Pip-Boy's Opening tweak waits for the arm to start up.
 const RAISE_START_FRAMES: u8 = 3;
 
-fn release_cursor(mut cursor: Query<&mut CursorOptions, With<PrimaryWindow>>) {
+fn install_menu_cursor(app: &mut App) {
+    app.add_systems(OnEnter(PlayState::Menu), release_cursor);
+    #[cfg(target_os = "windows")]
+    app.add_systems(PostUpdate, center_released_cursor);
+}
+
+#[cfg(target_os = "windows")]
+#[derive(Component)]
+struct PendingMenuCenter(Option<Vec2>);
+
+#[cfg(target_os = "windows")]
+type MenuCursorWindow<'w> = (
+    Entity, Ref<'w, PendingMenuCenter>, &'w mut Window, &'w CursorOptions,
+    Has<PrimaryWindow>, Has<bevy::winit::CursorPositionRequest>,
+);
+
+#[cfg(target_os = "windows")]
+fn center_released_cursor(
+    mut commands: Commands,
+    state: Res<State<PlayState>>,
+    pad: Option<Res<crate::pad::pointer::PadPointer>>,
+    mut windows: Query<MenuCursorWindow>,
+) {
+    for (entity, pending, mut window, cursor, primary, scripted) in &mut windows {
+        // [design] bevy_winit Last sends positions before grab changes. Allow one
+        // Last to clear the old Win32 clip before sending a position.
+        let size = window.resolution.physical_size();
+        let valid = primary && !scripted && *state.get() == PlayState::Menu
+            && window.focused && cursor.visible && cursor.grab_mode == CursorGrabMode::None
+            && !crate::pad::pointer::asleep(pad.as_deref()) && size.min_element() > 0
+            && window.physical_cursor_position() == pending.0;
+        if valid && pending.is_added() {
+            continue;
+        }
+        commands.entity(entity).remove::<PendingMenuCenter>();
+        if valid {
+            window.set_physical_cursor_position(Some(size.as_dvec2() * 0.5));
+        }
+    }
+}
+
+fn release_cursor(
+    mut cursor: Query<(Entity, &mut CursorOptions, Option<&Window>), With<PrimaryWindow>>,
+    #[cfg(target_os = "windows")] mut commands: Commands,
+    #[cfg(target_os = "windows")] pad: Option<Res<crate::pad::pointer::PadPointer>>,
+) {
     if cfg!(target_os = "android") {
         return;
     }
-    if let Ok(mut c) = cursor.single_mut() {
+    if let Ok((_entity, mut c, _window)) = cursor.single_mut() {
+        #[cfg(target_os = "windows")]
+        if !c.visible && c.grab_mode == CursorGrabMode::Confined
+            && !crate::pad::pointer::asleep(pad.as_deref())
+        {
+            if let Some(window) = _window.filter(|w| w.focused) {
+                commands.entity(_entity).insert(PendingMenuCenter(window.physical_cursor_position()));
+            }
+        }
         if !c.visible || c.grab_mode != CursorGrabMode::None {
             c.visible = true;
             c.grab_mode = CursorGrabMode::None;
@@ -2115,6 +2168,91 @@ mod wheel_hold_tests {
         assert_eq!(run_qty_key(true, KeyCode::KeyD), vec![Command::AmountStep(1)]);
         assert_eq!(run_qty_key(true, KeyCode::Enter), vec![Command::AmountOk]);
         assert_eq!(run_qty_key(true, KeyCode::Space), vec![Command::AmountOk]);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn menu_release_app(width: u32, height: u32, dpi: f32) -> (App, Entity) {
+        use bevy::window::WindowResolution;
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .init_state::<PlayState>();
+        install_menu_cursor(&mut app);
+        let mut window = Window {
+            resolution: WindowResolution::new(1360, 768).with_scale_factor_override(dpi),
+            focused: true,
+            ..default()
+        };
+        window.set_physical_cursor_position(Some((680.0, 384.0).into()));
+        window.resolution.set_physical_resolution(width, height);
+        let id = app.world_mut().spawn((PrimaryWindow, window, CursorOptions {
+            visible: false, grab_mode: CursorGrabMode::Confined, ..default()
+        })).id();
+        app.world_mut().resource_mut::<NextState<PlayState>>().set(PlayState::Menu);
+        (app, id)
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn release_cursor_precedes_resized_surface_warp() {
+        use crate::pipboy::{SCREEN_CROP, SCREEN_IMAGE_H, crop_point};
+        #[derive(Resource, Default)]
+        struct Backend { released: bool, warps: usize, cached: Option<Vec2> }
+        // Mirror bevy_winit Last: position writes run before grab changes.
+        fn positions(w: Single<&Window>, mut backend: ResMut<Backend>) {
+            if w.physical_cursor_position() != backend.cached {
+                backend.cached = w.physical_cursor_position();
+                assert!(backend.released, "warp attempted while the old clip was active");
+                backend.warps += 1;
+            }
+        }
+        fn options(c: Single<&CursorOptions>, mut backend: ResMut<Backend>) {
+            backend.released = c.grab_mode == CursorGrabMode::None && c.visible;
+        }
+        for (width, height) in [(3440, 1369), (1920, 1080)] {
+            for dpi in [1.0, 1.5] {
+                let (mut app, id) = menu_release_app(width, height, dpi);
+                app.insert_resource(Backend { cached: Some(Vec2::new(680.0, 384.0)), ..default() }).add_systems(Last, (positions, options).chain());
+                app.update();
+                assert!(app.world().resource::<Backend>().released);
+                assert_eq!(app.world().resource::<Backend>().warps, 0);
+                app.update();
+                assert_eq!(app.world().resource::<Backend>().warps, 1);
+                let center = Vec2::new(width as f32, height as f32) * 0.5;
+                let size = SCREEN_CROP * (height as f32 * (SCREEN_IMAGE_H / 960.0).min(0.92) / SCREEN_CROP.y);
+                let point = app.world().get::<Window>(id).unwrap().physical_cursor_position().unwrap();
+                assert_eq!(point, center);
+                assert!(crop_point(point, center, size).unwrap().abs_diff_eq(SCREEN_CROP * 0.5, 0.001));
+                assert!(app.world().get::<PendingMenuCenter>(id).is_none());
+                let moved = Vec2::new(150.0, 200.0);
+                app.world_mut().get_mut::<Window>(id).unwrap().set_cursor_position(Some(moved));
+                app.update();
+                assert_eq!(app.world().get::<Window>(id).unwrap().cursor_position(), Some(moved));
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn release_cursor_cancels_on_input_focus_loss_or_exit() {
+        use crate::pad::pointer::{Frame, PadPointer, step};
+        for case in 0..5 {
+            let (mut app, id) = menu_release_app(3440, 1369, 1.0);
+            app.update();
+            assert!(app.world().get::<PendingMenuCenter>(id).is_some());
+            match case {
+                0 => app.world_mut().get_mut::<Window>(id).unwrap().set_cursor_position(Some(Vec2::ONE)),
+                1 => app.world_mut().get_mut::<Window>(id).unwrap().focused = false,
+                2 => app.world_mut().insert_resource(step(PadPointer::default(), Frame {
+                    controller: true, pad: true, ..default()
+                })),
+                3 => app.world_mut().resource_mut::<NextState<PlayState>>().set(PlayState::Playing),
+                _ => app.world_mut().get_mut::<CursorOptions>(id).unwrap().grab_mode = CursorGrabMode::Confined,
+            }
+            let before = app.world().get::<Window>(id).unwrap().physical_cursor_position();
+            app.update();
+            assert!(app.world().get::<PendingMenuCenter>(id).is_none());
+            assert_eq!(app.world().get::<Window>(id).unwrap().physical_cursor_position(), before);
+        }
     }
 
     #[test]

@@ -3708,6 +3708,16 @@ impl Ai {
         // docs/spec-notes/doors.md §5.3].
         let admitted: Vec<u32> = self.locked_doors.iter().copied().filter(|&d| !params.owned_doors.contains(&d) && game.door_script_admits(actor, FormId(d))).collect();
         params.owned_doors.extend(admitted);
+        // Locked doors that a trigger's script would unlock or open for it by name when it
+        // walks in (`<door>.Unlock` under `IsActionRef <actor>` in an OnTriggerEnter block,
+        // `Game::trigger_opens_door_for`) are open to its planning too, so that it sets
+        // out and can reach the trigger; the lock is kept until the block runs, and at a
+        // door still locked it is turned back ([`Ai::ask_door`]) [hypothesis, #8291: in
+        // Point Lookout's lab the trigger in the first, open door (SCPT 0x..00B853)
+        // opens the locked second door for Desmond alone, whose Escort package ends
+        // behind it; out of reach, he never set out; docs/spec-notes/doors.md §5.5].
+        let promised: Vec<u32> = self.locked_doors.iter().copied().filter(|&d| !params.owned_doors.contains(&d) && game.trigger_opens_door_for(actor, FormId(d))).collect();
+        params.owned_doors.extend(promised);
         // [design, #2716 / fnv_sim::World::initial] An untouched locked door uses its
         // default-open placement; a materialized reference's live state wins below.
         // Open locked doors do not refuse nav triangles [hypothesis,
@@ -3808,6 +3818,11 @@ impl Ai {
         });
         if open_in_place || (answer != fnv_game::npc_doors::DoorAnswer::Refused && !locked_out) {
             return true;
+        }
+        // A door planned through on a trigger's promise that no trigger opened: closed to
+        // it for a while, so that it does not plan through it again at once (#8291).
+        if locked_out && answer != fnv_game::npc_doors::DoorAnswer::Refused && game.trigger_opens_door_for(actor, FormId(door)) {
+            game.npc_door_kept_shut(actor, FormId(door));
         }
         a.walker.follower = None;
         a.walker.tri = fnv_nav::graph::NONE;
@@ -5559,17 +5574,17 @@ mod tests {
                         fnv_game::use_weapon::WeaponUse::of_script(None, None, ENEMY, 1, false, false, true, true, None),
                     );
                 }
-                let quiet = mode == 3;
+                let step_mode = if mode == 3 { StepMode::Wait } else { StepMode::Live };
                 let mut open = Passed;
                 // Still in Combat: early return preserves combat backoff and failure count.
-                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, quiet);
+                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, step_mode);
                 assert_eq!(ai.agents[&ACTOR].no_way_to, Some((ENEMY, 12.0, crate::alert::NO_WAY_RETRY_SECONDS)), "mode {mode}");
                 assert_eq!(ai.agents[&ACTOR].reach_fails, Some((ENEMY, 1)), "mode {mode}");
                 assert_eq!(ai.agents[&ACTOR].follow_no_way, Some(follow), "mode {mode}");
 
                 // Transition to Normal under the same early return: clears combat retry once.
                 game.awareness.actors.get_mut(&ACTOR).unwrap().state = fnv_game::awareness::State::Normal;
-                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, quiet);
+                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, step_mode);
                 assert_eq!(ai.agents[&ACTOR].no_way_to, None, "mode {mode}");
                 assert_eq!(ai.agents[&ACTOR].reach_fails, None, "mode {mode}");
                 assert!(!ai.agents[&ACTOR].was_in_combat, "mode {mode}");
@@ -5578,7 +5593,7 @@ mod tests {
                 // Staying in Normal afterwards preserves scripted melee `no_way_to` across
                 // subsequent updates (no repeated unconditional wipe).
                 ai.agents.get_mut(&ACTOR).unwrap().no_way_to = Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS));
-                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, quiet);
+                ai.step_actor(game, &nav, ACTOR, 0.1, &mut open, step_mode);
                 assert_eq!(ai.agents[&ACTOR].no_way_to, Some((ENEMY, 25.0, crate::alert::NO_WAY_RETRY_SECONDS)), "mode {mode}");
             });
         }

@@ -145,7 +145,7 @@ The summary's fields:
 | `script_stubs` | names of unimplemented script functions/commands called, with counts | what mods and quests still need |
 
 | `events` | the flight recorder's anomaly events of the session (§4.4), up to 500, each with time, cell, position and its context snapshot | soft bugs that never crash: stuck actors, falls through the world, stalled quests |
-| `log` | the whole run log, redacted, zstd-compressed, as a separate part (cap 2 MiB compressed; over that, the first 500 and last 5,000 lines) | the owner wants as much as helps (2026-11-10); the log is the richest source we have |
+| `log` | the whole run log, redacted, zstd-compressed, as a separate part (cap 2 MiB compressed; when its gzip is over that, the first 500 and last 5,000 lines, each cut to 4 KiB, then fewer last lines until the gzip fits, #8617) | the owner wants as much as helps (2026-11-10); the log is the richest source we have |
 
 Not in it: save names, character name, screenshots, typed console text (console
 *commands* are recorded by name and arguments' form IDs, not free text).
@@ -644,8 +644,11 @@ GET  /v1/config       → {min_build, sampling, kill: bool, consent_version, ben
 - Validation: JSON schema check, size caps per part (summary 64 KiB, log 2 MiB, dump
   4 MiB, screenshot 2 MiB, save 20 MiB, whole request 25 MiB), content types, gzip only.
   Anything else → 400 and the client deletes the pending file (no retry loop).
+  A `413` (a part over its cap) is sent once more at once with the summary alone, and
+  that answer decides (#8617); the run log and the recorder are cut against their
+  compressed caps before they are written to `pending`.
 - Abuse: Workers rate limiting per install ID and per IP (IP used only for the limit,
-  never stored): 20 sessions / 5 hand reports / 5 crashes per install per day. No API
+  never stored): 20 sessions / 50 hand reports / 5 crashes per install per day by default (the dashboard's Settings change them). No API
   keys in the client (they would be public anyway); a build header lets bad builds be
   turned away by `/v1/config`.
 - `DELETE` uses a random token the client makes with the install ID and keeps in the INI

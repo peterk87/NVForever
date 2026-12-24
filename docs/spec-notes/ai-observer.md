@@ -722,3 +722,50 @@ the bearing from it to the player:
 
 Our engine since then: a person that sees its target is locked on it
 (design/combat-ai.md §23).
+
+## 16. The same campaign in NVForever (#8759, 2026-12-18)
+
+A campaign's session jobs (`fnv.capture.steps/1`, §3) run in NVForever unchanged, and the
+lines it writes are the plugin's. This is our design, not a fact about the original; what
+it is for: the same file asks both games, so a scene's timeline in ours can stand beside
+the original's (`observe_compare.py`), and a fixed scene is checked against the original's
+recording, not against our reading of an issue.
+
+- **One runner.** `tools/capture/nvf_capture` is split by a crate feature: `plugin` (the
+  default: the xNVSE entry points, the screenshots, Windows only) and the rest, the job
+  runner over its `Host` trait and the short script form, which build anywhere.
+  `crates/fnv-game` depends on it with the feature off and implements `Host` over the
+  game (`observe_job.rs`): a script step is a runtime query (`Game::run_query_cached`:
+  compiled once, the Function block's parameters bound to the step's arguments), listening
+  to an event is a tap on the event dispatch that runs the probe at the moment the event
+  is raised. The line kinds, their order and their fields are therefore the plugin's own.
+  Both are GPL-3.0-or-later; the plugin's section 7 permission stays the plugin's own
+  (LEGAL.md).
+- **The first line** of our file is `{"kind":"host","game":"nvforever","version":…}`;
+  the original's files have none. `observe.py report` skips kinds it does not know.
+- **In the game:** test aid `NVF_PLAY_TEST_OBSERVE=<job.steps.json>` (nvf-play
+  `observe_job.rs`; `_OUT` names the lines file, `_AT` the second it starts, default 3),
+  one runner tick a script frame, the game quits when the job has ended. With
+  `NVF_PLAY_TEST_START_FOS` the save's state is given first as the query job gives it
+  (`ext_save`), and a `{"kind":"save",…}` line says what was given and what was left.
+  `tools/capture/observe_ours.py run <campaign> --exe … --data … [--save x.fos]` makes
+  the jobs with `observe.py`'s own code and launches one game per session.
+
+What is **not** the same, and so not comparable yet:
+
+| Step or field | In NVForever |
+|---|---|
+| `console` steps | Typed into our console at once; a command our console lacks is a failed step in the lines. |
+| `key` steps and drives that hold keys | `key_down` answers false: nothing is pressed. A campaign that walks the player by keys does not run. |
+| `screenshot` | A failed step (`not available`). |
+| A script function we lack or stub | The step's `error`, or the stub's value. The comparison shows it as a difference; it is not filtered out. |
+| The save | Only what `fnv_game::ext_save` gives (its module comment lists it). The lines' `save` entry lists what was left. State the save holds that we do not give is a known cause of differences, to be read before any other. |
+| Frame timing | A sample is taken on our script frame; the original's on its game loop. Times are game seconds in both. |
+
+Checked so far [observed in our tests only]: `crates/fnv-game/tests/observe_job.rs` runs a
+generated session job (`tools/capture/observe_fixture.py`) on a synthetic plugin to its
+end and `observe.py report` reads the lines as a timeline. **No campaign has yet been run
+in a game on either side with this**: the first is `silver_rush_intro` (two sessions,
+alone and with Boone hired; the Van Graff thugs, the customer and Jean-Baptiste tracked,
+quest VMS29a's stage sampled). Its Editor IDs are taken from the issues' text (#2520,
+#5127, #5514, #7212) and must be checked against the data on the first run.

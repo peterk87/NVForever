@@ -203,10 +203,73 @@ pub struct Wizard {
     steps: Vec<Step>,
     required: Vec<Item>,
     patterns: Vec<When>,
-    chosen: Vec<Vec<Vec<bool>>>,
+    chosen: choices::Choices,
     at: usize,
     facts: Facts,
     image: Option<PathBuf>,
+}
+
+/// What the choices come to: the flags they set, the steps shown and each option's type.
+struct Eval {
+    flags: HashMap<String, String>,
+    visible: Vec<bool>,
+    kinds: Vec<Vec<Vec<Kind>>>,
+}
+
+mod choices {
+    use super::Eval;
+    use std::sync::{Arc, OnceLock};
+
+    /// The options that are on, by step, group and option, with what was last worked out from
+    /// them. The only way to change a choice is `rows_mut` (indexing to write goes through it),
+    /// which drops that result.
+    pub(super) struct Choices {
+        rows: Vec<Vec<Vec<bool>>>,
+        eval: OnceLock<Arc<Eval>>,
+        /// Whether `Wizard::normalize` has run since the last write.
+        settled: bool,
+    }
+
+    impl Choices {
+        pub(super) fn new(rows: Vec<Vec<Vec<bool>>>) -> Choices {
+            Choices { rows, eval: OnceLock::new(), settled: false }
+        }
+
+        pub(super) fn rows(&self) -> &[Vec<Vec<bool>>] {
+            &self.rows
+        }
+
+        pub(super) fn rows_mut(&mut self) -> &mut [Vec<Vec<bool>>] {
+            self.eval.take();
+            self.settled = false;
+            &mut self.rows
+        }
+
+        pub(super) fn eval(&self, work_out: impl FnOnce() -> Eval) -> Arc<Eval> {
+            self.eval.get_or_init(|| Arc::new(work_out())).clone()
+        }
+
+        pub(super) fn settled(&self) -> bool {
+            self.settled
+        }
+
+        pub(super) fn settle(&mut self) {
+            self.settled = true;
+        }
+    }
+
+    impl std::ops::Index<usize> for Choices {
+        type Output = Vec<Vec<bool>>;
+        fn index(&self, step: usize) -> &Self::Output {
+            &self.rows[step]
+        }
+    }
+
+    impl std::ops::IndexMut<usize> for Choices {
+        fn index_mut(&mut self, step: usize) -> &mut Self::Output {
+            &mut self.rows_mut()[step]
+        }
+    }
 }
 
 struct Step {
@@ -283,7 +346,35 @@ struct When {
 struct Facts {
     active: HashSet<String>,
     present: HashSet<String>,
-    paths: HashSet<String>,
+    /// Every installed path, indexed so a file condition looks at few of them.
+    paths: PathIndex,
+}
+
+/// Normalized installed paths (`/`, lower case), each stored once, grouped by the part after
+/// their last `/`: a condition's path can only match paths that share that last part.
+#[derive(Default)]
+struct PathIndex {
+    by_name: HashMap<String, Vec<String>>,
+}
+
+impl PathIndex {
+    fn new(paths: impl IntoIterator<Item = String>) -> PathIndex {
+        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+        for path in paths {
+            let path = path.replace('\\', "/").to_ascii_lowercase();
+            let name = path.rsplit('/').next().unwrap_or("").to_string();
+            by_name.entry(name).or_default().push(path);
+        }
+        PathIndex { by_name }
+    }
+
+    /// True when `path` (normalized) is an installed path or the tail of one after a `/`.
+    fn contains(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or("");
+        self.by_name.get(name).is_some_and(|list| {
+            list.iter().any(|p| p == path || p.strip_suffix(path).is_some_and(|head| head.ends_with('/')))
+        })
+    }
 }
 
 pub enum Decision {
@@ -336,7 +427,7 @@ impl Facts {
         Facts {
             active: input.active.into_iter().map(|s| s.to_ascii_lowercase()).collect(),
             present: input.present.into_iter().map(|s| s.to_ascii_lowercase()).collect(),
-            paths: input.paths.into_iter().map(|s| s.replace('\\', "/").to_ascii_lowercase()).collect(),
+            paths: PathIndex::new(input.paths),
         }
     }
 }
@@ -843,7 +934,7 @@ impl Wizard {
     /// The choices, so a later install of this mod can start from them.
     pub fn choices_text(&self) -> String {
         let mut out = format!("folder={}\n", self.folder_name);
-        for (s, step) in self.chosen.iter().enumerate() {
+        for (s, step) in self.chosen.rows().iter().enumerate() {
             for (g, group) in step.iter().enumerate() {
                 for (p, on) in group.iter().enumerate() {
                     if *on {
@@ -856,7 +947,7 @@ impl Wizard {
     }
 
     pub fn apply_choices(&mut self, text: &str) {
-        for step in &mut self.chosen {
+        for step in self.chosen.rows_mut() {
             for group in step.iter_mut() {
                 for on in group.iter_mut() {
                     *on = false;
@@ -874,16 +965,26 @@ impl Wizard {
             let mut parts = line.split_whitespace();
             let (Some(s), Some(g), Some(p)) = (parts.next(), parts.next(), parts.next()) else { continue };
             let (Ok(s), Ok(g), Ok(p)) = (s.parse::<usize>(), g.parse::<usize>(), p.parse::<usize>()) else { continue };
-            if let Some(flag) = self.chosen.get_mut(s).and_then(|step| step.get_mut(g)).and_then(|group| group.get_mut(p)) {
+            if let Some(flag) = self.chosen.rows_mut().get_mut(s).and_then(|step| step.get_mut(g)).and_then(|group| group.get_mut(p)) {
                 *flag = true;
             }
         }
         self.normalize();
     }
 
+    /// The result for the choices as they are, worked out once until one of them changes.
+    fn eval(&self) -> Arc<Eval> {
+        self.chosen.eval(|| {
+            let flags = self.work_out_flags();
+            let visible: Vec<bool> = self.steps.iter().map(|step| step.visible.as_ref().map(|d| d.holds(&flags, &self.facts)).unwrap_or(true)).collect();
+            let kinds = self.kinds_with(&visible);
+            Eval { flags, visible, kinds }
+        })
+    }
+
     fn needs_choice(&self) -> bool {
-        let visible = self.visible_steps();
-        let kinds = self.kinds();
+        let eval = self.eval();
+        let (visible, kinds) = (&eval.visible, &eval.kinds);
         for (s, step) in self.steps.iter().enumerate() {
             if !visible[s] {
                 continue;
@@ -902,8 +1003,8 @@ impl Wizard {
     }
 
     fn plan(&self) -> Vec<Item> {
-        let visible = self.visible_steps();
-        let kinds = self.kinds();
+        let eval = self.eval();
+        let (visible, kinds) = (&eval.visible, &eval.kinds);
         // In plan order: the required files, the chosen options' files by step, group and
         // option, then the conditional installs by pattern. Sorted by priority, then that order.
         let mut items: Vec<Item> = self.required.clone();
@@ -920,9 +1021,8 @@ impl Wizard {
                 }
             }
         }
-        let flags = self.flags();
         for when in &self.patterns {
-            if when.when.holds(&flags, &self.facts) {
+            if when.when.holds(&eval.flags, &self.facts) {
                 items.extend(when.files.iter().cloned());
             }
         }
@@ -933,7 +1033,12 @@ impl Wizard {
         items
     }
 
+    #[cfg(test)]
     fn flags(&self) -> HashMap<String, String> {
+        self.eval().flags.clone()
+    }
+
+    fn work_out_flags(&self) -> HashMap<String, String> {
         let mut flags = HashMap::new();
         let mut visible = vec![true; self.steps.len()];
         for _ in 0..8 {
@@ -962,15 +1067,6 @@ impl Wizard {
         flags
     }
 
-    fn visible_steps(&self) -> Vec<bool> {
-        let flags = self.flags();
-        self.steps.iter().map(|step| step.visible.as_ref().map(|d| d.holds(&flags, &self.facts)).unwrap_or(true)).collect()
-    }
-
-    fn kinds(&self) -> Vec<Vec<Vec<Kind>>> {
-        self.kinds_with(&self.visible_steps())
-    }
-
     fn kinds_with(&self, visible: &[bool]) -> Vec<Vec<Vec<Kind>>> {
         let flags = {
             let mut flags = HashMap::new();
@@ -994,9 +1090,12 @@ impl Wizard {
     }
 
     fn normalize(&mut self) {
+        if self.chosen.settled() {
+            return;
+        }
         for _ in 0..8 {
-            let visible = self.visible_steps();
-            let kinds = self.kinds_with(&visible);
+            let eval = self.eval();
+            let kinds = &eval.kinds;
             let mut changed = false;
             for (s, step) in self.steps.iter().enumerate() {
                 for (g, group) in step.groups.iter().enumerate() {
@@ -1040,12 +1139,13 @@ impl Wizard {
                 break;
             }
         }
+        self.chosen.settle();
     }
 
     fn validate_all(&mut self) -> Option<String> {
         self.normalize();
-        let visible = self.visible_steps();
-        let kinds = self.kinds();
+        let eval = self.eval();
+        let (visible, kinds) = (&eval.visible, &eval.kinds);
         for (s, step) in self.steps.iter().enumerate() {
             if !visible[s] {
                 continue;
@@ -1097,12 +1197,14 @@ fn group_label(kind: GroupKind) -> &'static str {
 
 pub fn draw(ctx: &egui::Context, w: &mut Wizard) -> Option<Decision> {
     w.normalize();
-    let visible = w.visible_steps();
+    // Held for the whole frame: a click changes the choices, and the rest of this frame is
+    // still drawn with the types it began with.
+    let eval = w.eval();
+    let (visible, kinds) = (&eval.visible, &eval.kinds);
     let ids: Vec<usize> = visible.iter().enumerate().filter(|(_, on)| **on).map(|(i, _)| i).collect();
     if w.at >= ids.len() && !ids.is_empty() {
         w.at = ids.len() - 1;
     }
-    let kinds = w.kinds();
     let mut decision = None;
     let mut open = true;
     let title = w.title.clone();
@@ -1186,7 +1288,8 @@ pub fn draw(ctx: &egui::Context, w: &mut Wizard) -> Option<Decision> {
             if !last && ui.button("Next").clicked() {
                 w.normalize();
                 let s = ids[w.at];
-                let kinds = w.kinds();
+                let eval = w.eval();
+                let kinds = &eval.kinds;
                 let mut bad = None;
                 for (g, group) in w.steps[s].groups.iter().enumerate() {
                     if let Some(e) = group_error(group, &w.chosen[s][g], &kinds[s][g]) {
@@ -1258,6 +1361,8 @@ impl TypeSpec {
 
 impl Dep {
     fn holds(&self, flags: &HashMap<String, String>, facts: &Facts) -> bool {
+        #[cfg(test)]
+        CONDITIONS.with(|n| n.set(n.get() + 1));
         match self {
             Dep::Flag { flag, value } => flags.get(&flag.to_ascii_lowercase()).is_some_and(|v| v.eq_ignore_ascii_case(value)),
             Dep::File { file, state } => file_state(file, state, facts),
@@ -1268,11 +1373,17 @@ impl Dep {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many conditions this thread has evaluated.
+    static CONDITIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn file_state(file: &str, state: &str, facts: &Facts) -> bool {
     let name = file.rsplit(['/', '\\']).next().unwrap_or(file).to_ascii_lowercase();
     let path = file.replace('\\', "/").trim_matches('/').to_ascii_lowercase();
     let plugin = name.ends_with(".esm") || name.ends_with(".esp");
-    let present = if plugin { facts.present.contains(&name) || facts.active.contains(&name) } else { facts.paths.iter().any(|p| p == &path || p.ends_with(&format!("/{path}"))) };
+    let present = if plugin { facts.present.contains(&name) || facts.active.contains(&name) } else { facts.paths.contains(&path) };
     let active = if plugin { facts.active.contains(&name) } else { present };
     match state.to_ascii_lowercase().as_str() {
         "active" => active,
@@ -1338,6 +1449,7 @@ fn parse_wizard(text: &str, root: &Path, temp: Option<PathBuf>, fallback: &str, 
         }
         chosen.push(groups);
     }
+    let chosen = choices::Choices::new(chosen);
     let mut wizard = Wizard { title, folder_name, note, error: None, root: root.to_path_buf(), temp, steps, required, patterns, chosen, at: 0, facts, image };
     wizard.keep_images();
     wizard.normalize();
@@ -3062,7 +3174,7 @@ mod tests {
             </installStep>
           </installSteps>
         </config>"#;
-        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
         let w = parse_wizard(xml, Path::new("."), None, "Example", facts).unwrap();
         assert!(w.needs_choice());
         assert_eq!(w.steps.len(), 1);
@@ -3158,7 +3270,7 @@ mod tests {
             </installStep>
           </installSteps>
         </config>"#;
-        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
         let mut w = parse_wizard(xml, &root, None, "Example", facts).unwrap();
         assert!(w.needs_choice());
         let mods = t.join("mods");
@@ -3188,7 +3300,7 @@ mod tests {
         // Equal priority: the later file is kept.
         files.push_str(r#"<file source="first.esp" destination="Tie.esp"/><file source="second.esp" destination="Tie.esp"/>"#);
         let xml = format!("<config><moduleName>Priority</moduleName><requiredInstallFiles>{files}</requiredInstallFiles></config>");
-        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
         let mut w = parse_wizard(&xml, &t, None, "Priority", facts).unwrap();
         let mods = t.join("mods");
         std::fs::create_dir_all(&mods).unwrap();
@@ -3213,7 +3325,7 @@ mod tests {
             option("b"),
             option("c")
         );
-        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: HashSet::new() };
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
         let mut w = parse_wizard(&xml, &t, None, "One", facts).unwrap();
         w.chosen[0][0] = vec![false, true, true];
         w.normalize();
@@ -4230,5 +4342,100 @@ mod tests {
         stopper.join().unwrap();
         assert!(result.is_err());
         assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    fn conditions() -> usize {
+        CONDITIONS.with(std::cell::Cell::get)
+    }
+
+    /// Step "One" picks a mode; step "Two" is shown only for mode "b", and there the second
+    /// option is required or the third not usable, by the flag "extra" set in the same step.
+    fn conditional_wizard() -> Wizard {
+        let fixed = |name: &str, body: &str| format!(r#"<plugin name="{name}"><files><file source="{name}.esp"/></files>{body}<typeDescriptor><type name="Optional"/></typeDescriptor></plugin>"#);
+        let depends = |name: &str, kind: &str| {
+            format!(r#"<plugin name="{name}"><files><file source="{name}.esp"/></files><typeDescriptor><dependencyType><defaultType name="Optional"/><patterns><pattern><dependencies><flagDependency flag="extra" value="on"/></dependencies><type name="{kind}"/></pattern></patterns></dependencyType></typeDescriptor></plugin>"#)
+        };
+        let one = fixed("a", r#"<conditionFlags><flag name="mode">a</flag></conditionFlags>"#) + &fixed("b", r#"<conditionFlags><flag name="mode">b</flag></conditionFlags>"#);
+        let two = fixed("extra", r#"<conditionFlags><flag name="extra">on</flag></conditionFlags>"#) + &depends("needed", "Required") + &depends("barred", "NotUsable");
+        let xml = format!(
+            r#"<config><moduleName>Cond</moduleName><installSteps order="Explicit"><installStep name="One"><optionalFileGroups><group name="Mode" type="SelectExactlyOne"><plugins order="Explicit">{one}</plugins></group></optionalFileGroups></installStep><installStep name="Two"><visible><flagDependency flag="mode" value="b"/></visible><optionalFileGroups><group name="Extras" type="SelectAny"><plugins order="Explicit">{two}</plugins></group></optionalFileGroups></installStep></installSteps></config>"#
+        );
+        let facts = Facts { active: HashSet::new(), present: HashSet::new(), paths: PathIndex::default() };
+        parse_wizard(&xml, Path::new("."), None, "Cond", facts).unwrap()
+    }
+
+    fn planned(w: &Wizard) -> Vec<String> {
+        w.plan().into_iter().map(|i| i.source).collect()
+    }
+
+    #[test]
+    fn an_unchanged_installer_evaluates_no_condition_again() {
+        let mut w = conditional_wizard();
+        let ctx = egui::Context::default();
+        let frame = |w: &mut Wizard| {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| assert!(draw(ui.ctx(), w).is_none()));
+        };
+        frame(&mut w);
+        assert!(w.needs_choice());
+        let before = conditions();
+        frame(&mut w);
+        frame(&mut w);
+        assert!(w.needs_choice());
+        assert_eq!(conditions(), before, "nothing changed, so nothing is evaluated");
+
+        w.chosen[0][0] = vec![false, true];
+        frame(&mut w);
+        let after = conditions();
+        assert!(after > before, "a changed choice is evaluated again");
+        frame(&mut w);
+        assert_eq!(conditions(), after);
+    }
+
+    #[test]
+    fn a_choice_acts_on_later_steps_and_options_at_once() {
+        let mut w = conditional_wizard();
+        assert_eq!(planned(&w), ["a.esp"]);
+
+        w.chosen[0][0] = vec![false, true];
+        w.chosen[1][0][2] = true;
+        w.normalize();
+        assert_eq!(planned(&w), ["b.esp", "barred.esp"]);
+
+        w.chosen[1][0][0] = true;
+        w.normalize();
+        assert_eq!(w.chosen[1][0], vec![true, true, false], "one is now required, the other not usable");
+        assert_eq!(planned(&w), ["b.esp", "extra.esp", "needed.esp"]);
+
+        w.chosen[0][0] = vec![true, false];
+        w.normalize();
+        assert_eq!(planned(&w), ["a.esp"], "the step is hidden again");
+
+        w.apply_choices("0 0 1\n1 0 0\n");
+        assert_eq!(planned(&w), ["b.esp", "extra.esp", "needed.esp"]);
+    }
+
+    #[test]
+    fn a_file_condition_matches_a_whole_path_or_a_folder_suffix() {
+        let set = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<HashSet<_>>();
+        let facts = Facts::from_input(FactsInput {
+            active: set(&["On.esp"]),
+            present: set(&["Off.ESM"]),
+            paths: set(&[r"Meshes\Armor\Foo.NIF", "textures/x/xbar.dds", "readme.txt", "sound/fx/", "on.esp"]),
+        });
+        let present = |file: &str| file_state(file, "Active", &facts);
+        for yes in ["meshes/armor/foo.nif", "MESHES\\ARMOR\\FOO.nif", "armor/foo.nif", "Armor\\foo.nif", "foo.nif", "/foo.nif", "foo.nif/", "readme.txt"] {
+            assert!(present(yes), "{yes}");
+        }
+        // A condition's path is trimmed of slashes; "sound/fx/" is kept with its own, so does not end with "sound/fx".
+        for no in ["sound/fx", "bar.dds", "oo.nif", "mor/foo.nif", "data/meshes/armor/foo.nif", "meshes/armor", "fx"] {
+            assert!(!present(no), "{no}");
+            assert!(file_state(no, "Missing", &facts), "{no}");
+            assert!(!file_state(no, "Inactive", &facts), "{no}");
+        }
+        assert!(!file_state("foo.nif", "Inactive", &facts) && !file_state("foo.nif", "Missing", &facts));
+        // Plugins are judged from the load order by name alone.
+        assert!(present("Data\\ON.ESP") && !file_state("on.esp", "Inactive", &facts));
+        assert!(file_state("off.esm", "Inactive", &facts) && !present("off.esm") && !file_state("off.esm", "Missing", &facts));
+        assert!(file_state("gone.esp", "Missing", &facts) && !present("gone.esp"));
     }
 }

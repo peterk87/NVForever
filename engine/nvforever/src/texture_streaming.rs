@@ -1,4 +1,5 @@
-//! Texture streaming, the Graphics row Texture streaming (off by default; nothing while off):
+//! Texture streaming, the Graphics row Texture streaming (on by default, #8266; nothing while
+//! off):
 //! world textures load a little blurrier than the Texture size setting allows and are
 //! reloaded sharper where the player sees them big, so the video memory goes to what is on
 //! screen.
@@ -63,15 +64,19 @@
 //!
 //! **The run's state is fixed at the start** ([`wanted`]), as the Texture size row's: the test
 //! aid `NVF_TEXTURE_STREAMING` (`1` on, `0` off) when set, else the row's saved value in
-//! `NVForever.ini` (only for a `--play` run), else off. Textures start low as they load and
-//! the cache keeps them, so the row keeps the next start's choice ([`TextureStreamingRow`]).
+//! `NVForever.ini` (only for a `--play` run), else the default, on [design: the owner,
+//! 2026-12-15, #8266; off by default from #7502 until then], but off in a benchmark. A saved
+//! `0` stays (the page writes every row when any changes, so an INI from before #8266 can
+//! hold the old default; it is kept as a choice, as Weapon Inertia's was). Textures start
+//! low as they load and the cache keeps them, so the row keeps the next start's choice ([`TextureStreamingRow`]).
 //! The start's info line says which decided. It stays off, with a warning, on a GPU that
 //! draws the world's materials without bindless resources: a reloaded texture reaches the
 //! materials only through the bindless slabs, so there it would never be seen while both
 //! copies are held; the row is greyed there ([`NO_BINDLESS`]). It stays off while `NVF_PLAY_TEST_TEXTURE_SWAP`
 //! is set: both take the cache's finished reloads. [design: a benchmark never reads the row
-//! (settings.rs `BENCHMARK_ABSENT`): it measures fixed settings, and streaming changes what
-//! is loaded while it measures; the test aid still works there]
+//! (settings.rs `BENCHMARK_ABSENT`) and does not take its default: it measures fixed
+//! settings, and streaming changes what is loaded while it measures; the test aid still
+//! works there]
 
 use crate::memory_budget::MemoryBudget;
 use bevy::camera::primitives::{Aabb, Frustum, Sphere as BoundingSphere};
@@ -165,11 +170,19 @@ pub fn aid_value(value: &str) -> Option<bool> {
     }
 }
 
+/// The row's default: what a start with no saved row takes and Defaults puts back (on, the
+/// owner 2026-12-15, #8266).
+pub const DEFAULT: bool = true;
+
 /// What decided the run's state (the start's info line).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
-    /// The row's saved value, or its default (off).
+    /// The row's saved value.
     Setting,
+    /// No saved row: the row's default ([`DEFAULT`]).
+    Default,
+    /// A benchmark, which neither reads the row nor takes its default: off.
+    Benchmark,
     /// The test aid [`ENV`].
     TestAid,
 }
@@ -179,6 +192,8 @@ impl Source {
     fn describe(self, on: bool) -> String {
         match self {
             Source::Setting => "setting".to_string(),
+            Source::Default => "default".to_string(),
+            Source::Benchmark => "a benchmark measures fixed settings".to_string(),
             Source::TestAid => format!("test aid {ENV}={}", u8::from(on)),
         }
     }
@@ -187,21 +202,24 @@ impl Source {
 /// The run's state (module notes), decided once.
 static RUN: OnceLock<(bool, Source)> = OnceLock::new();
 
-/// [`wanted`]'s rule: the test aid's value first, then the saved row, then off.
-fn decide(aid: Option<&str>, stored: Option<bool>) -> (bool, Source) {
-    match aid.and_then(aid_value) {
-        Some(on) => (on, Source::TestAid),
-        None => (stored.unwrap_or(false), Source::Setting),
+/// [`wanted`]'s rule: the test aid's value first, then off in a benchmark, then the saved
+/// row, then the default ([`DEFAULT`]).
+fn decide(aid: Option<&str>, benchmark: bool, stored: Option<bool>) -> (bool, Source) {
+    match (aid.and_then(aid_value), stored) {
+        (Some(on), _) => (on, Source::TestAid),
+        _ if benchmark => (false, Source::Benchmark),
+        (None, Some(on)) => (on, Source::Setting),
+        (None, None) => (DEFAULT, Source::Default),
     }
 }
 
-/// Whether this run streams textures, and what decided it: the test aid when set, else the
-/// saved row (only for a `--play` run, `read_ini`, as for Occlusion culling), else off.
-/// Decided at the first call.
-pub fn wanted(read_ini: bool) -> (bool, Source) {
+/// Whether this run streams textures, and what decided it: the test aid when set, else off in
+/// a benchmark, else the saved row (only for a `--play` run, `read_ini`, as for Occlusion
+/// culling), else the default. Decided at the first call.
+pub fn wanted(read_ini: bool, benchmark: bool) -> (bool, Source) {
     *RUN.get_or_init(|| {
         let stored = if read_ini { crate::settings::stored_at_start(KEY).and_then(|v| nvf_play::settings::parse_switch(&v)) } else { None };
-        decide(std::env::var(ENV).ok().as_deref(), stored)
+        decide(std::env::var(ENV).ok().as_deref(), benchmark, stored)
     })
 }
 
@@ -212,10 +230,10 @@ pub struct TextureStreamingRow(pub bool);
 /// Registers the Texture streaming row (Graphics › Detail and Distance; nvf-settings-layout
 /// places it after Texture size). [design: an On/Off switch, as Occlusion culling, the other
 /// row of that category read once at the start; the launcher keeps it as `1` or `0`] Its value
-/// before the INI is read is the default (off, or the test aid's): what Defaults puts back.
+/// before the INI is read is the default (on, or the test aid's): what Defaults puts back.
 /// The INI's saved value replaces it at PostStartup.
 pub fn add_row(app: &mut App, group: &'static str) {
-    app.insert_resource(TextureStreamingRow(decide(std::env::var(ENV).ok().as_deref(), None).0));
+    app.insert_resource(TextureStreamingRow(decide(std::env::var(ENV).ok().as_deref(), false, None).0));
     nvf_play::settings::add_setting(
         app,
         nvf_play::settings::Setting {
@@ -743,9 +761,11 @@ pub struct Streaming {
     views: Views,
 }
 
-/// The plugin; `read_ini`: a `--play` run, whose saved row counts ([`wanted`]).
+/// The plugin; `read_ini`: a `--play` run, whose saved row counts; `benchmark`: a benchmark
+/// run, off unless the test aid asks ([`wanted`]).
 pub struct TextureStreamingPlugin {
     pub read_ini: bool,
+    pub benchmark: bool,
 }
 
 /// Why the Texture streaming row is greyed on this machine: its GPU draws the world's
@@ -770,7 +790,7 @@ impl Plugin for TextureStreamingPlugin {
     /// Streaming is decided here, once the render plugin has made the device (plugins finish
     /// after every plugin is built) and before any texture loads (startup systems come after).
     fn finish(&self, app: &mut App) {
-        let (on, source) = wanted(self.read_ini);
+        let (on, source) = wanted(self.read_ini, self.benchmark);
         let from = source.describe(on);
         // A reloaded texture reaches the materials only through the bindless slabs
         // (nvf-assets texture/view_swap.rs): without bindless they would keep the low level
@@ -1482,7 +1502,7 @@ mod tests {
 
     #[test]
     fn the_test_aid_wins_over_the_row_and_the_row_decides_without_it() {
-        use Source::{Setting, TestAid};
+        use Source::{Default, Setting, TestAid};
         // (aid, saved row) -> (on, what decided).
         let cases = [
             (None, Some(false), (false, Setting)),
@@ -1493,16 +1513,31 @@ mod tests {
             (Some("1"), Some(true), (true, TestAid)),
         ];
         for (aid, stored, expected) in cases {
-            assert_eq!(decide(aid, stored), expected, "aid {aid:?}, row {stored:?}");
+            assert_eq!(decide(aid, false, stored), expected, "aid {aid:?}, row {stored:?}");
         }
-        assert_eq!(decide(None, None), (false, Setting), "off by default");
-        assert_eq!(decide(Some("1"), None), (true, TestAid));
-        assert_eq!(decide(Some("maybe"), Some(true)), (true, Setting), "an aid value other than 1 or 0 leaves the row's");
+        assert_eq!(decide(None, false, None), (true, Default), "on by default (#8266)");
+        assert_eq!(decide(Some("0"), false, None), (false, TestAid), "the aid still turns it off");
+        assert_eq!(decide(Some("1"), false, None), (true, TestAid));
+        assert_eq!(decide(Some("maybe"), false, Some(true)), (true, Setting), "an aid value other than 1 or 0 leaves the row's");
+        assert_eq!(decide(Some("maybe"), false, None), (true, Default), "and with no saved row, the default");
+        assert_eq!(decide(Some("off"), false, Some(true)), (false, TestAid));
+        assert_eq!(decide(None, false, Some(false)), (false, Setting), "a saved 0 stays");
+    }
+
+    #[test]
+    fn a_benchmark_takes_neither_the_row_nor_its_default() {
+        use Source::{Benchmark, TestAid};
+        assert_eq!(decide(None, true, None), (false, Benchmark));
+        assert_eq!(decide(None, true, Some(true)), (false, Benchmark));
+        assert_eq!(decide(Some("1"), true, None), (true, TestAid), "the test aid still works there");
+        assert_eq!(decide(Some("0"), true, None), (false, TestAid));
     }
 
     #[test]
     fn the_start_line_says_what_decided() {
         assert_eq!(Source::Setting.describe(true), "setting");
+        assert_eq!(Source::Default.describe(true), "default");
+        assert_eq!(Source::Benchmark.describe(false), "a benchmark measures fixed settings");
         assert_eq!(Source::TestAid.describe(true), "test aid NVF_TEXTURE_STREAMING=1");
         assert_eq!(Source::TestAid.describe(false), "test aid NVF_TEXTURE_STREAMING=0");
     }

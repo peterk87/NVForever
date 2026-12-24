@@ -214,11 +214,17 @@ and Luau (`weather`, `vfx`, `audio`) strictly when `api = "0.2"`:
 - **`weather-sky` (`weather.write`):**
   - `set-weather-layer(spec, patch)`, `clear-weather-layer(name)`, `get-weather-state()`,
     `trigger-lightning(pos, intensity, color)`.
-  - Layers fold deterministically onto `SkyState` after `weather_region` +
-    `script_weather -> sky_follows_game -> sync_weather_visuals` and before `update_sky`,
+  - Layers fold deterministically onto `SkyState` after `weather_region` + the play sky chain
+    (main.rs `add_play_sky_chain`: `fade_cadence -> sync_weather_fog -> sync_weather_visuals ->
+    script_weather -> script_sky -> sky_follows_game`) and before `update_sky`,
     `update_clouds`, `FogWriters`, and `reflection_sky` (`rtgi_tint` and
     `rtgi_bounce_multiplier` are folded onto `SkyState::codemod_override` for RTGI
     consumers).
+  - `get-weather-state()` and the layers' fold base read the game's weather fade (sky.rs
+    `SkyState::prev`, `fade`), the record's length, never the drawn one, which the volumetric
+    clouds lengthen by 90 s: a mod sees the same transition, outgoing weather, fog and wind with
+    every graphics setting [design, #5492: a graphics setting does not change what scripts see,
+    the maintainer's decision of 15 Dec 2026].
   - Empty-layer fast path leaves vanilla sky, fog, clouds, wind, precipitation, and weather
     RNG untouched. Interior and underwater fog ownership are preserved.
   - `trigger-lightning` injects a bounded flash + optional dynamic light without perturbing

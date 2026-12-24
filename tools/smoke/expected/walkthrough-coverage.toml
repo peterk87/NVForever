@@ -54,7 +54,12 @@ total = 3488
 # its own milestones.
 # lines.said 2507 -> 2508, results info 1673 -> 1675 (#1113): that-lucky-old-sun says goodbye
 # to Fantastic, whose GOODBYE line 0x000E360D (begin and end scripts) gives the password note.
-touched = 1208
+# 1208 -> 1193: #9001 (#6018), an actor that is disabled when its cell loads runs no OnLoad
+# until it is enabled: the 21 scripts that ran a block less are all OnLoad ones of actors no
+# chain enables (Hoover Dam battle soldiers, the Vault 22 mantises, GSVictorDisabledScript and
+# others); quests, stages, lines and actors are the same [measured: fnvtool script cover
+# --detail on v0.10.1 against v0.10.2].
+touched = 1193
 
 [summary.blocks]
 total = 5690
@@ -70,7 +75,8 @@ total = 5690
 # 1662 -> 1665 (#5948): main dbe5def64 runs more since 3c64e25a9, merged through dialogue,
 # runner and walkthrough changes (#5761 the Hoover Dam panel's dead actor, #5479 Crocker's
 # force greet, #5482 Edwards's escort, #5494, #5472 and others); not traced line by line.
-run = 1665
+# 1665 -> 1644: #9001, the same OnLoad blocks (under summary.scripts).
+run = 1644
 
 [summary.lines]
 total = 28896

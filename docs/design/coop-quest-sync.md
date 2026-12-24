@@ -263,8 +263,22 @@ Off, everything above and the guest's limits are as they were.
    own save keeps of it follows that guest's Quest sync choice, as today (a guest with it off talks
    to anyone and moves the host's quests, and its own save takes none of the stages).
 
-**What stays the host's** [design, a first step]: what is not an item, a stage or the character values
-a guest tells (below). Conditions on the player's level, equipment, health and factions, and result
+**Where the player is, in a guest's talk** [design, #8918]: a line's condition on the player's
+place (GetInCell, GetInSameCell, GetDistance, GetInWorldspace, IsInInterior, GetInZone, with the
+player as the reference run on or as the parameter) reads the guest's actor in the host's world
+while the host runs that guest's request (`Game::party_place_of`, `PartyState::acting_at`): the
+player of that talk is the guest, who stands beside the NPC; the host may be anywhere. In the
+original there is one player, who is always where its conversation is. A result script's own
+call (`player.GetDistance` in a script) still reads the host's player. When the host answers a
+guest `NothingToSay`, it logs why, one line: what the opening said (the NPC not there, out cold),
+else each greeting written for that NPC with the conditions that held it back
+(`Game::why_nothing_to_say`, the editor's dialogue debugger `editor why` judged as the guest's
+talk was). [observed: player report R-7NG75J5N, 0.10.0: a guest beside Trudy at objective 20 of
+Ghost Town Gunfight was answered `NothingToSay`; which of her conditions refused it is not known
+yet: the next report's log names it.]
+
+**What stays the host's** [design, a first step]: what is not an item, a stage, the character values
+a guest tells (below) or the player's place in a condition (above). Conditions on the player's level, equipment, health and factions, and result
 scripts on them, read and change the host's character. A story NPC's talk is not held for the other players to come near
 (`story_gate`), and the NPC does not turn to the guest. The result script of a line runs when the
 line is picked, not when it has been said.

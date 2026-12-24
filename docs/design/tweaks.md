@@ -134,7 +134,7 @@ option.
 | Row | INI key | Where |
 |---|---|---|
 | Perks per Level (1–5) | `iPerksPerLevel` | `PerkSheet::of_player` |
-| S.P.E.C.I.A.L. Points (30–70) | `bCustomSpecialPoints` | `SpecialSheet::for_menu` when no script set a total |
+| S.P.E.C.I.A.L. Points (30–70) | `bCustomSpecialPoints` | `SpecialSheet::for_menu` when no script set a total, or one asked for the default 40 [design] |
 | Pick Any Lock | `bPickLocksWithoutSkill` | `lockpick::opening` (the skill asked of `may_pick`) |
 | Hack Any Terminal | `bHackTerminalsWithoutSkill` | `terminal::opening` |
 | No Terminal Lockout | `bNoLockFailedTerminals` | `terminal::hacked` |
@@ -736,7 +736,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bCripplingDoesntDisarm` | done |  |  | Crippling Never Disarms |
 | `bCritChanceIgnoresFireRate` | done |  |  | Automatic Criticals Not Cut by Fire Rate |
 | `bCustomArmorConditionPenalty` | done |  | 1 | Armour Condition Penalty (x0 to x2 on the penalty below half condition; the repair menus still show DT at x1) |
-| `bCustomSpecialPoints` | done |  | 1 | S.P.E.C.I.A.L. Points (30 to 70; a script's own total still wins) |
+| `bCustomSpecialPoints` | done |  | 1 | S.P.E.C.I.A.L. Points (30 to 70; a script's own total still wins, except the default 40, which the tweak replaces) |
 | `bDisableFastTravel` | done |  |  | No Fast Travel |
 | `bDisableReloadingNonEmptyClip` | done |  | 2 | Reload Only When Empty (the energy-only and looping options not built) |
 | `bDisarmRequiresSkill` | done |  | 2 | Disarming Needs Skill, with the two multipliers |

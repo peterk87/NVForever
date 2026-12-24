@@ -205,6 +205,28 @@ pub(crate) fn compute_ground_haze_densities(
     (dust_sigma, mist_sigma, local_boost)
 }
 
+/// [`compute_ground_haze_densities`] of the sky's weathers, blended across a stretched weather
+/// drawn fade (sky.rs `sky::Look`, `SkyState::look_lengthened`) by its fraction as the sky's colours are, and the wind
+/// speed (WTHR byte) blended the same way: the dust and the mist come and go with the fade instead
+/// of switching at its start, which under the archetype clouds' 91 to 120 s fade would have
+/// dropped the dust a minute and a half before the rain sky had gathered [design, #5492]. Outside
+/// a fade, and in a fade not stretched (the original's 30 s, where the switch at the start was
+/// always there), exactly the shown weather's values, as before.
+fn blended_ground_haze(sky: &crate::sky::SkyState, strength: f32, sun_elev: f32) -> ((f32, f32, f32), f32) {
+    let haze = |w: &fnv_world::sky::Weather| compute_ground_haze_densities(true, strength, w.wind_speed, w.rainy, w.classification, sun_elev);
+    let now = haze(&sky.weather);
+    let wind_now = f32::from(sky.weather.wind_speed);
+    let fade = if sky.look.fade.is_finite() { sky.look.fade.clamp(0.0, 1.0) } else { 1.0 };
+    match sky.look.prev.as_ref().filter(|_| fade < 1.0 && sky.look_lengthened()) {
+        Some(p) => {
+            let old = haze(p);
+            let mix = |a: f32, b: f32| a + (b - a) * fade;
+            ((mix(old.0, now.0), mix(old.1, now.1), mix(old.2, now.2)), mix(f32::from(p.wind_speed), wind_now))
+        }
+        None => (now, wind_now),
+    }
+}
+
 /// Main-world collected local lights for the current frame.
 #[derive(Resource, Clone, Debug, Default)]
 pub struct AirLocalLights {
@@ -415,9 +437,10 @@ pub(crate) fn collect_air_local_lights(
     // Ground-hugging Mojave dust & valley/water mist parameters derived from WTHR + sky + worldspace.
     let outdoors = air_cam.is_some_and(|c| c.outdoors);
     let (haze_params, haze_wind, haze_drift, haze_sun, haze_ambient) = if let Some(sky) = sky.as_deref().filter(|_| outdoors) {
-        let w = &sky.weather;
         let sun_elev = sky.sun_elevation();
-        let (dust_sigma, mist_sigma, local_boost) = compute_ground_haze_densities(true, k, w.wind_speed, w.rainy, w.classification, sun_elev);
+        // The densities follow a lengthened weather fade (#5492); the drift takes the trees' wind
+        // (#7925), so the blended wind speed is not read here.
+        let ((dust_sigma, mist_sigma, local_boost), _blended_wind) = blended_ground_haze(sky, k, sun_elev);
         let dt = time.as_deref().map_or(0.0, Time::delta_secs).clamp(0.0, 0.25);
         // The trees' wind (one source for trees, haze and dust, #7925).
         wind_drift.advance(haze_drift_velocity(crate::tree::wind_vector(sky)), dt);
@@ -879,7 +902,7 @@ mod tests {
     fn haze_drifts_with_the_trees_wind() {
         let mut sky = crate::sky::SkyState::default();
         sky.weather.wind_speed = 50;
-        sky.fade = 1.0;
+        sky.look.fade = 1.0;
         for script in [None, Some(0.0), Some(90.0), Some(235.0)] {
             sky.script_wind = script;
             let tree = crate::tree::wind_vector(&sky);
@@ -920,5 +943,32 @@ mod tests {
         let (_, dawn_mist, _) = compute_ground_haze_densities(true, 1.0, 50, false, 1, 4.0);
         let (_, noon_mist, _) = compute_ground_haze_densities(true, 1.0, 50, false, 1, 55.0);
         assert!(dawn_mist > noon_mist * 2.5, "dawn={dawn_mist} noon={noon_mist}");
+    }
+
+    /// #5492: the ground dust and mist follow a stretched weather fade by its fraction, the wind
+    /// with them; outside a fade, and in a fade not stretched, they are the shown weather's exactly.
+    #[test]
+    fn ground_haze_follows_the_weather_fade() {
+        use fnv_world::sky::Weather;
+        let dry = Weather { form_id: 1, wind_speed: 120, classification: 1, ..Default::default() };
+        let rain = Weather { form_id: 2, wind_speed: 40, rainy: true, classification: 4, ..Default::default() };
+        let haze = |w: &Weather| compute_ground_haze_densities(true, 1.0, w.wind_speed, w.rainy, w.classification, 20.0);
+        let mut sky = crate::sky::SkyState::default();
+        sky.weather = rain.clone();
+        assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "no fade: the weather's own");
+        sky.look.prev = Some(dry.clone());
+        sky.look.fade = 0.25;
+        assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "not stretched: the weather shown, as before");
+        sky.look.stretched = true;
+        sky.look.fade = 0.0;
+        assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&dry), 120.0), "the fade's start: the weather fading out");
+        sky.look.fade = 0.25;
+        let ((dust, mist, boost), wind) = blended_ground_haze(&sky, 1.0, 20.0);
+        let (d, r) = (haze(&dry), haze(&rain));
+        assert!((dust - (d.0 + (r.0 - d.0) * 0.25)).abs() < 1e-9 && (mist - (d.1 + (r.1 - d.1) * 0.25)).abs() < 1e-9 && (boost - (d.2 + (r.2 - d.2) * 0.25)).abs() < 1e-6);
+        assert_eq!(wind, 100.0);
+        assert!(dust < d.0 && dust > r.0, "the dust settles with the fade");
+        sky.look.fade = 1.0;
+        assert_eq!(blended_ground_haze(&sky, 1.0, 20.0), (haze(&rain), 40.0), "done: the weather's own");
     }
 }

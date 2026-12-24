@@ -49,7 +49,7 @@ pub struct Tweaks {
     /// `iPerksPerLevel`: perks chosen at a level-up's perk page; 1 changes nothing.
     pub perks_per_level: usize,
     /// `bCustomSpecialPoints`/`iNumPointsToAllocate`: the S.P.E.C.I.A.L. menu's total
-    /// when no script set one; 40 changes nothing.
+    /// when no script set one, or when one asked for the default 40; 40 changes nothing.
     pub special_points: i32,
     // ---- locks, terminals, casinos ----
     /// `bPickLocksWithoutSkill`: a lock above the player's skill can be picked.

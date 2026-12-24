@@ -142,6 +142,33 @@ fn a_window_takes_the_loaded_cells_shapes_in_its_box() {
     assert!(o.lamps.is_empty() && o.directionals.is_empty() && o.rooms.is_empty() && o.ambient == [0.2 * e, 0.3 * e, 0.4 * e], "{:?}", o.ambient);
 }
 
+/// A solid shape in a loaded cell whose transform is no number is left out of a window and counted,
+/// not a refusal of the whole window (#8341); the rest is taken as ever.
+#[test]
+fn a_window_leaves_out_a_shape_whose_transform_is_no_number() {
+    let mut w = world();
+    let cell = w.spawn(crate::world::CellEntity).id();
+    let material = w.resource_mut::<Assets<NifMaterial>>().add(NifMaterial { base: StandardMaterial { alpha_mode: AlphaMode::Opaque, ..default() }, extension: default() });
+    let big = mesh(&mut w, 100.0, true);
+    shape(&mut w, Some(cell), 0x100, &big, &material, 100.0);
+    shape(&mut w, Some(cell), 0x101, &big, &material, f32::NAN);
+    let window = scope([cell].into_iter().collect());
+    let (o, census) = w.run_system_once(move |c: Capture| c.take_box(&window, &CaptureLimits::default(), true)).unwrap().unwrap();
+    assert_eq!(o.instances.iter().map(|s| s.reference).collect::<Vec<_>>(), [0x100]);
+    assert_eq!((census.taken, census.unplaced), (1, 1));
+}
+
+/// A shape whose transform is no number: a sampled source passed over, a window's solid shape left
+/// out, an interior's solid shape refusing its scene (#8341).
+#[test]
+fn a_transform_that_is_no_number_refuses_only_an_interior() {
+    use super::capture::{unplaced, Unplaced};
+    assert_eq!(unplaced(true, true), Unplaced::Skip);
+    assert_eq!(unplaced(false, true), Unplaced::Skip);
+    assert_eq!(unplaced(true, false), Unplaced::LeftOut);
+    assert_eq!(unplaced(false, false), Unplaced::Refuse);
+}
+
 /// A lamp at `at` of `range` under `parent` (none: a script's), shown.
 fn lamp(w: &mut World, parent: Option<Entity>, at: [f32; 3], range: f32) -> Entity {
     let e = w.spawn((PointLight { range, intensity: 1000.0, color: Color::linear_rgb(1.0, 0.5, 0.25), ..default() }, GlobalTransform::from_translation(Vec3::from(at)), InheritedVisibility::VISIBLE)).id();
@@ -576,4 +603,20 @@ fn a_shared_live_mesh_pays_the_solid_allowance_in_either_capture_order() {
         assert!(observe(order, true, 0).unwrap_err().contains("arrays still on the CPU"));
     }
     assert_eq!(observe(true, false, 0).unwrap(), (0, 1, 1, 0));
+}
+
+/// Textures are numbered by their keys without their texels copied (#8341): equal ones (file,
+/// usage, colour space, wrap and every texel) one number, others in the keys' order whatever the
+/// order seen.
+#[test]
+fn textures_are_numbered_by_borrowed_keys() {
+    use super::assemble::{texture_numbers, TextureKey};
+    use nvf_rtgi::{Level, Texture, Wrap};
+    let tex = |texel: u8| Texture { levels: vec![Level { width: 1, height: 1, texels: vec![[texel; 4]] }], srgb: true, wrap: [Wrap::Repeat; 2] };
+    let (a, a_again, b, grey) = (tex(10), tex(10), tex(10), tex(128));
+    let seen = [(3, "b.dds", &b), (0, "a.dds", &a), (7, "a.dds", &a_again), (5, "a.dds", &grey)];
+    let numbers = texture_numbers(seen.iter().map(|(t, path, texture)| (*t, TextureKey::of(path, 0, texture))));
+    assert_eq!(numbers.count, 3, "the two equal ones are one");
+    assert_eq!(numbers.of[&0], numbers.of[&7]);
+    assert_eq!((numbers.of[&0], numbers.of[&5], numbers.of[&3]), (0, 1, 2), "by file, then texels");
 }

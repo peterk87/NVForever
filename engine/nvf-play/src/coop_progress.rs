@@ -675,17 +675,18 @@ fn take_inbox(
                 // runtime holds a stand-in, whose caps no menu shows (a guest's +50 caps
                 // never reached its Pip-Boy [design: a found bug]).
                 let taken = match sim.as_deref_mut() {
-                    Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_reward(xp as f64, caps as i32)),
+                    Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_quest_reward(FormId(quest), xp as f64, caps as i32)),
                     None => Err("no simulation world".to_string()),
                 };
                 match taken {
+                    Ok(None) => info!("co-op: the host's reward for {name} ({xp} XP, {caps} caps): already taken for this completion"),
                     // Script XP no completion claimed (`fnv_game::coop_rewards::SCRIPT_XP`).
-                    Ok(gained) if FormId(quest) == fnv_game::coop_rewards::SCRIPT_XP => say(&mut corner, trf("+{xp} XP, earned with {host}", &[("xp", &gained), ("host", &host)])),
+                    Ok(Some(gained)) if FormId(quest) == fnv_game::coop_rewards::SCRIPT_XP => say(&mut corner, trf("+{xp} XP, earned with {host}", &[("xp", &gained), ("host", &host)])),
                     // The host by its character's name (its name in the lobby).
                     // The quest's COMPLETED line came with its own message ([`Shared::QuestEnded`]).
                     // By the quest's shown name (its FULL), never its editor ID ("VMS19" on
                     // screen [design: a found bug]); a quest with none: "a quest".
-                    Ok(gained) => {
+                    Ok(Some(gained)) => {
                         let shown = rt.game.data.quests.get(&FormId(quest)).and_then(|d| d.name.clone()).filter(|n| !n.trim().is_empty());
                         say(&mut corner, reward_line(&host, shown.as_deref(), gained, caps))
                     }
@@ -850,7 +851,10 @@ fn take_inbox(
                 p.outbox.push(Shared::StageResult { quest, stage, taken: taken.is_ok() });
             }
             Shared::KillCredit { to, target, target_base, npc, xp, karma, killer, infamy } if p.role == Role::Guest && id == 0 && p.my_id == Some(to) => {
-                let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { continue };
+                let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
+                    warn!("co-op: a kill credit came before the scripts run: {xp} XP for {} lost", FormId(target));
+                    continue;
+                };
                 let c = fnv_game::coop_kills::KillCredit {
                     player: FormId::PLAYER_REF,
                     target: FormId(target),

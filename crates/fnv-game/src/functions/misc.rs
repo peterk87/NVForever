@@ -4,7 +4,7 @@ use super::{none, yes, Args, Ctx};
 use crate::game::{menus, Game, LineLook, MessageBox};
 use crate::trace::EventKind;
 use fnv_script::vm::{ArgValue, Value};
-use fnv_sim::clock;
+use fnv_sim::{clock, FormId};
 use rand_core::RngCore;
 
 /// `ShowMessage msg [vars…] [duration]`: traced with the message text, its format
@@ -398,6 +398,25 @@ pub fn start_conversation(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, St
 /// player without a conversation (`Game::start_dialogue`), does].
 pub fn get_talked_to_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let who = ctx.subject()?;
+    Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
+}
+
+fn is_actor_ref(g: &Game, who: FormId) -> bool {
+    who == FormId::PLAYER_REF
+        || super::base_of(g, who)
+            .and_then(|base| g.data.sig(g.unclone(base)))
+            .is_some_and(|sig| matches!(&sig, b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"))
+}
+
+/// 1 once the actor given as `param 0` has been in a conversation with the player
+/// [documented: GECK wiki GetTalkedToPCParam
+/// (`https://geckwiki.com/index.php?title=GetTalkedToPCParam`), "Same as GetTalkedToPC
+/// but takes the NPC as an argument instead of a calling reference"].
+/// [hypothesis] Returns 0 for null, missing, non-actor, or base forms. `SayTo` does not count.
+pub fn get_talked_to_pc_param(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let Some(who) = a.opt_form(0).filter(|&who| is_actor_ref(g, who)) else {
+        return Ok(Value::bool(false));
+    };
     Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
 }
 

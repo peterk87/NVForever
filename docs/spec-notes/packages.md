@@ -874,6 +874,12 @@ different thing: `fnv_ai::alert`); ForceFlee]:
   that I can flee to"; our choice: the spot and the 128]; in an interior cell location the
   area is the cell's navmesh, without a radius [design, #7049]. With no such spot, or at a
   location without an area (a marker's radius within the arrival distance) it is there.
+  A location "near current location" is where the actor stands, whatever its radius: it
+  is there from the start and stays beside its threat [observed: §4, the Goodsprings
+  settler, 200 units from the player with 768 to keep and a radius of 2,000, did not move;
+  VTerrifyingPresencePackage is the one Flee Not Combat package of the six masters with
+  this location; `fnv_ai::goal::flee`, #8851. From #7606 to this fix NVForever's settler
+  ran, as a package without a location does].
   There, or out of reach of the threat, its goal is met and it stands; arrived with the
   threat still within the flee distance it looks again at once and runs on instead [design,
   #7049: meeting the goal would end a script or Once Per Day package with the threat at
@@ -1049,7 +1055,7 @@ different thing: `fnv_ai::alert`); ForceFlee]:
     run-time package (0xFF00131F, type 10 FLEE, procedure 16 FLEE, target the player) and
     he did not move in 0.4 game hours; the player was no enemy of his. He was already
     inside his destination ("near the current location"), which is why he stood: the
-    player, no enemy, was still his threat (#7392, §3.1).
+    player, no enemy, was still his threat (#7392, §3.1; carried out so since #8851).
     EasyPeteHideInSaloonPackage (in the saloon's cell, no target) on EasyPeteRef outside,
     nothing threatening him: type 18 FLEE_NON_COMBAT, procedure 17 DONE at once, and he
     stayed (as in the three gunfight runs, until the fight came to him and he fought).
@@ -1820,7 +1826,11 @@ so no triangle was searched; both places were on the navmesh [observed: the code
   "stays: the way to the place of … needs a load door, and it cannot open doors"), not
   reported as a path failure: Rey stays in the shack while Old Lady Gibson sits outside.
 - `fnvtool ai run --out-of-sight` runs the named actors at the Low level; smoke
-  `ai-no-door-out-of-sight` (headless) and `ai-no-door-out-of-sight-game`.
+  `ai-no-door-out-of-sight` (headless) and `ai-no-door-out-of-sight-game`. Without the
+  flag the cells the run's actors stand in count as loaded at every step, so that an
+  actor flagged No Low Level Processing (Rey, Jean-Baptiste) chooses its package as
+  beside the player (§3, #7417); with the flag no cell is loaded and such an actor
+  chooses none (#8851).
 - `ai reach` is unchanged: it answers whether an actor can walk there, and its verdicts
   ("no way there", "only through a door the creature cannot open") are as before.
 

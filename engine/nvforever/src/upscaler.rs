@@ -812,6 +812,33 @@ pub fn follow_request(mut commands: Commands, graphics: Res<crate::graphics::Gra
     }
 }
 
+/// The corner message of a start where DLSS is the chosen upscaler and its files are missing
+/// (#8793): the world is then drawn at full size, which the Upscaler row and the log said
+/// alone, so a player could think DLSS was on and gives nothing. NVForever's own words
+/// [design]. `None` for every other start (another choice, DLSS running, or a reason of its
+/// own, which the Upscaler row names).
+pub fn missing_files_notice(chosen: UpscalerChoice, status: &UpscalerStatus) -> Option<&'static str> {
+    (matches!(chosen, UpscalerChoice::Dlss(_)) && status.dlss_unavailable() == Some(Unavailable::FilesMissing))
+        .then_some("DLSS is chosen, but its files are not in the dlss folder: the game draws at full size without it. Download DLSS… on the Upscaler row (Settings > Display) gets them; restart after.")
+}
+
+/// Puts [`missing_files_notice`] in the corner messages once, at the first frame with an
+/// upscaler status (after [`follow_request`]); the corner shows it once play begins, as the
+/// HDR line at the start (`hdr::announce`). The choice is the row's, not one lowered by the
+/// thermal policy or the governor.
+pub fn announce_missing_files(mut done: Local<bool>, graphics: Res<crate::graphics::Graphics>, status: Option<Res<UpscalerStatus>>, messages: Option<ResMut<nvf_play::corner_messages::CornerMessages>>) {
+    if *done {
+        return;
+    }
+    let Some(status) = status else { return };
+    *done = true;
+    let Some(text) = missing_files_notice(graphics.upscaler, &status) else { return };
+    info!("upscaler: notice shown: {text}");
+    if let Some(mut m) = messages {
+        m.push(nvf_play::script_events::Note { text: text.to_string(), seconds: Some(10.0), ..Default::default() });
+    }
+}
+
 /// DLSS on a perspective HDR camera, the counterpart of `fsr::FsrUpscaling`: the common
 /// preparation ([`prep`]) takes the camera, and DLSS draws it in its own pass
 /// (`dlss::dlss_pass`). The graphics settings put it on the main camera while DLSS is the
@@ -1268,6 +1295,10 @@ mod tests {
         status.update(UpscalerChoice::Dlss(Quality));
         assert_eq!((status.effective(), status.reason()), (UpscalerChoice::Off, Some(Unavailable::FilesMissing)), "missing: native with the reason");
         assert_eq!(status.dlss_unavailable(), Some(Unavailable::FilesMissing));
+        // #8793: told on screen at the start, for a DLSS choice only.
+        assert!(missing_files_notice(UpscalerChoice::Dlss(Quality), &status).is_some_and(|t| t.contains("Download DLSS")));
+        assert_eq!(missing_files_notice(UpscalerChoice::Fsr(Quality), &status), None, "FSR chosen: nothing to tell");
+        assert_eq!(missing_files_notice(UpscalerChoice::Off, &status), None);
         status.session.dlss = state_now(missing, true, true, true, || true);
         status.update(UpscalerChoice::Fsr(Quality));
         status.update(UpscalerChoice::Dlss(Quality));

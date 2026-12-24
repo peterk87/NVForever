@@ -2650,12 +2650,14 @@ impl super::Host {
 
     /// Retire every active guest while the game is attached, then return its
     /// post-shutdown records. Each unload also purges that guest's message boxes.
+    /// Goes from the last of the load order to the first, so that a dependent's
+    /// `on-shutdown` runs while its dependencies are loaded.
     pub fn retire_all_in_game(&mut self, game: &mut Game<'_>) -> BTreeMap<String, fnv_save::CodeModSaveState> {
         let ids: Vec<_> = self.mods.iter()
             .filter(|module| module.gameplay.is_some())
             .map(|module| module.id.clone())
             .collect();
-        for id in ids {
+        for id in ids.into_iter().rev() {
             let _ = self.unload_in_game(&id, game);
         }
         self.snapshot()

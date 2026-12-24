@@ -232,7 +232,7 @@ pub fn run(cmd: ScriptCmd) -> anyhow::Result<Value> {
         ScriptCmd::Run { a, actions, no_voice_lengths, ini, config, coverage } => {
             // Mods' files: the Data folder (and its archives) read-only, `--config` before
             // it; nothing is written to disk.
-            let vfs = std::sync::Arc::new(fnv_vfs::Vfs::open_for_plugins(&a.lo.data_dir, &a.lo.plugins).ok());
+            let vfs = std::sync::Arc::new(fnv_vfs::Vfs::open_for_plugins(&a.lo.data_dir, &a.lo.resolved().unwrap_or_default()).ok());
             let v2 = vfs.clone();
             let archives: Vec<String> = vfs.as_ref().as_ref().map(|v| v.archives().map(str::to_string).collect()).unwrap_or_default();
             let lookup: fnv_game::mod_files::Lookup = std::sync::Arc::new(move |p: &str| match vfs.as_ref() {
@@ -1231,7 +1231,7 @@ fn each_chain<T: Send>(
     for file in files {
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let input = read_actions(file)?;
-        let wanted = if input.plugins.is_empty() { a.lo.plugins[..1].to_vec() } else { input.plugins.clone() };
+        let wanted = if input.plugins.is_empty() { a.lo.resolved()?.first().cloned().into_iter().collect() } else { input.plugins.clone() };
         match groups.iter_mut().find(|(p, _)| *p == wanted) {
             Some((_, v)) => v.push((name, input)),
             None => groups.push((wanted, vec![(name, input)])),
@@ -1392,7 +1392,7 @@ pub fn voice_lengths_hook(a: &ScriptArgs, lo: &LoadOrder<'_>, wanted: bool) -> O
     if !wanted || std::env::var(VOICE_LENGTHS_ENV).is_ok_and(|v| v == "0") {
         return None;
     }
-    match crate::voice_cmd::open_vfs(&a.lo.data_dir, &a.lo.plugins) {
+    match crate::voice_cmd::open_vfs(&a.lo.data_dir, &a.lo.resolved().unwrap_or_default()) {
         Ok(vfs) => Some(std::sync::Arc::new(fnv_voice::VoiceBank::build(lo, std::sync::Arc::new(vfs)))),
         Err(e) => {
             tracing::warn!("voice files not read, dialogue lines keep their fitted length: {e:#}");

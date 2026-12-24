@@ -85,7 +85,9 @@ pub struct ScriptDrawnDoor {
 /// On the rig root of a model drawn here whose rig has named sequences (`Forward`,
 /// `Left`, …): its node entities by name, so the engine can play the groups scripts
 /// ask for on it as on one render streaming drew (`nvforever::object_anims`). VMS15's
-/// rising bomber is enabled by the detonator and then plays `Forward`.
+/// rising bomber is enabled by the detonator and then plays `Forward`. A reference a
+/// script creates (PlaceAtMe, `crate::dropped`) whose rig has them carries it too
+/// (#8293: Mothership Zeta's beam-up effect).
 #[derive(Component, Clone, Debug)]
 pub struct ScriptDrawnRig {
     pub reference: u32,

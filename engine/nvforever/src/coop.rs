@@ -77,7 +77,7 @@
 //! its own to it when they differ, so the time of day, and what NPCs do by it, is the
 //! same in every game.
 //!
-//! **The host's world on a guest.** An NPC the host draws where the guest is, the guest
+//! **The host's world on a guest.** An NPC the host simulates where the guest is, the guest
 //! draws there too: one the host's scripts enabled is enabled in the guest's world, and
 //! one it moved is moved there ([`follow_npcs`]). An actor the host's scripts made (a
 //! dynamic reference) is made in the guest's world under the host's number, of the host's
@@ -763,8 +763,8 @@ impl Plugin for CoopPlugin {
                         (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
                         share_doors,
                         social_mates,
-                        share_npcs,
                         areas::coop_areas,
+                        share_npcs,
                         replication::replicate,
                         follow_looks,
                         follow_npcs,
@@ -943,9 +943,9 @@ struct NpcTrack {
     blocked: Option<u8>,
 }
 
-/// The host's NPCs whose every state heard and pose drawn a guest logs
-/// (`NVF_COOP_NPC_TRACE`: hex references, comma-separated), to see how the states of one
-/// come in (the Dead Horses put about 150 units on every 0.36 s on a guest).
+/// The NPCs traced on host and guest (`NVF_COOP_NPC_TRACE`: hex references,
+/// comma-separated). The guest logs each state heard and pose drawn. The host logs
+/// sent poses and the guest logs drift up to once a second per reference.
 fn traced(r: u32) -> bool {
     static LIST: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
     LIST.get_or_init(|| std::env::var("NVF_COOP_NPC_TRACE").map(|v| v.split(',').filter_map(|s| u32::from_str_radix(s.trim(), 16).ok()).collect()).unwrap_or_default())
@@ -2260,10 +2260,11 @@ fn hold_from_peers(coop: Res<Coop>, state: Option<Res<State<PlayState>>>, doing:
 /// This player's state, for the others: where it is, what it holds and wears, what it
 /// does, and its look.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (mut was_lying, mut last): (Local<bool>, Local<Option<PlayerState>>)) {
+fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>, state: Option<Res<State<PlayState>>>, loading: Option<Res<Loading>>, main_menu: Option<Res<nvf_play::main_menu::MainMenu>>, doing: Doing, (mut was_lying, mut was_loading, mut last): (Local<bool>, Local<bool>, Local<Option<PlayerState>>)) {
     // No link (none yet, or the session ended): no state of an earlier session is kept to send.
     if coop.link.is_none() {
         *last = None;
+        *was_loading = false;
     }
     let (Some(link), Some(player), Some(loc)) = (coop.link.as_ref(), player, loc) else { return };
     // At the main menu there is no player in the world yet.
@@ -2284,6 +2285,7 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
             *last = Some(s);
         }
         if in_state || last.is_some() {
+            *was_loading = !link.is_host();
             return;
         }
     }
@@ -2374,6 +2376,12 @@ fn send(coop: Res<Coop>, player: Option<Res<Player>>, loc: Option<Res<Location>>
     }
     link.set_state(s);
     *last = Some(s);
+    if std::mem::take(&mut *was_loading) && !link.is_host() {
+        // A short trip can end in the same cell. Ask for its NPCs again too.
+        for item in nvf_coop::repl::pack_effects(&[nvf_coop::repl::Effect::Sync { serial: 0, done: false }], 1000) {
+            let _ = link.send_reliable(None, item);
+        }
+    }
     // The link sends it again only when it changes (and now and then).
     let rt = doing.script.as_deref().and_then(|s| s.rt.as_ref());
     let look = rt.and_then(|rt| rt.game.player.look.as_ref());
@@ -3601,6 +3609,9 @@ fn share_npcs(
 ) {
     let coop = &mut *coop;
     let Some(link) = coop.link.as_ref().filter(|l| l.is_host()) else {
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            rt.game.party.undrawn.clear();
+        }
         attacks.clear();
         return;
     };
@@ -3610,6 +3621,9 @@ fn share_npcs(
     }
     if coop.peers.is_empty() {
         coop.repl.host_npcs.clear();
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            rt.game.party.undrawn.clear();
+        }
         return;
     }
     // The other players' actors are drawn as puppets here (the puppet only says so once
@@ -3621,6 +3635,12 @@ fn share_npcs(
         (Some(res), Some(world)) => res.simulated_undrawn(world, &streamer),
         _ => Vec::new(),
     };
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.party.undrawn = undrawn.iter().map(|&(r, _, space, feet, ..)| {
+            let (fnv_nav::Space::Interior(c) | fnv_nav::Space::World(c)) = space;
+            (FormId(r), (FormId(c), feet))
+        }).collect();
+    }
     // Hostile to the players in this game: fighting one or ready to attack one, as this
     // game's compass judges it for its own player. A guest's game runs none of the
     // host's scripts (StartCombat, SetEnemy, a faction's turn) and has no fights of its
@@ -3631,8 +3651,13 @@ fn share_npcs(
     // the combat AI's pose has none for it, so a guest drew its shots as punches with no
     // gun in its hands [observed: buckallobill, in game, FNV 1.4.0.525].
     let mut using: HashMap<u32, FormId> = HashMap::new();
+    // The residents the host's AI moves, drawn or not (the undrawn ones are sent below).
+    let simulated = match (residents.as_deref(), world.as_deref()) {
+        (Some(res), Some(world)) => res.simulated_poses(world, &streamer, |r, _, _| r != FormId::PLAYER_REF.0 && !is_puppet(r) && !players.contains(&r)),
+        _ => Vec::new(),
+    };
     if let (Some(rt), Some(sim)) = (script.as_deref_mut().and_then(|s| s.rt.as_mut()), sim.as_deref_mut()) {
-        let refs: Vec<u32> = actors.iter().map(|(v, ..)| v.0).filter(|r| !is_puppet(*r) && !players.contains(r)).chain(undrawn.iter().map(|u| u.0)).collect();
+        let refs: Vec<u32> = actors.iter().map(|(v, ..)| v.0).filter(|r| !is_puppet(*r) && !players.contains(r)).chain(simulated.iter().map(|u| u.0)).collect();
         let others: Vec<FormId> = players.iter().map(|&p| FormId(p)).collect();
         nvf_play::script::with_world(rt, sim, |rt| {
             let g = &mut rt.game;
@@ -3731,9 +3756,11 @@ fn share_npcs(
             wear.push((r, d.worn.iter().map(|i| i.0).chain(d.weapon.map(|w| w.0)).collect()));
         }
     }
-    // The residents the host simulates in a guest's surroundings away from it and does
-    // not draw (`areas`): where its AI has them.
+    // Where the host's AI has residents without a visual pose, including in newly
+    // loaded cells before their bodies have spawned.
     {
+        let drawn: HashSet<u32> = npcs.iter().map(|n| n.reference).collect();
+        let undrawn = simulated.into_iter().filter(|u| !drawn.contains(&u.0));
         let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
         for (r, base, space, feet, heading, walking) in undrawn {
             let dead = game.is_some_and(|g| g.is_dead(FormId(r)));
@@ -3996,7 +4023,7 @@ fn follow_npcs(
     actor_world: Option<Res<ActorWorld>>,
     (mut attacks, mut hits, mut fired, combat, mut changed): (MessageWriter<PlayAttack>, MessageWriter<ActorHit>, MessageWriter<nvf_play::combat::ShotFired>, Option<Res<nvf_play::combat::Combat>>, MessageWriter<nvf_play::RefChanged>),
     main_menu: Option<Res<nvf_play::main_menu::MainMenu>>,
-    mut told: Local<usize>,
+    (mut told, mut drift_traced_at): (Local<usize>, Local<HashMap<u32, f32>>),
     (sfx, listener, mut sounds, mut sim, loc, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Option<ResMut<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<SecondListener>>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
     mut streamed_since: Local<Option<f32>>,
@@ -4058,7 +4085,7 @@ fn follow_npcs(
         return;
     }
     let Some(g) = game else { return };
-    // Where the host's story put the NPCs it draws here, they are here too.
+    // Where the host's story put the NPCs around this guest, they are here too.
     let here = loc.as_deref().map(place_of);
     let settled = coop.host_place.filter(|(p, _)| Some(*p) == here).map(|(_, since)| since);
     // The host's disables come before its NPC samples (the Strip crowd the
@@ -4075,8 +4102,9 @@ fn follow_npcs(
             }
         }
     }
-    if let (Some(sim), Some(since)) = (sim.as_deref_mut(), settled) {
-        for r in place_like_host(&mut sim.world, g, &coop.npcs, &coop.host_disabled, since + HOST_SETTLE, now) {
+    if let Some(sim) = sim.as_deref_mut() {
+        let after = settled.map_or(f32::MIN, |since| since + HOST_SETTLE);
+        for r in place_like_host(&mut sim.world, g, &coop.npcs, &coop.host_disabled, after, now) {
             coop.hidden.remove(&r);
             coop.unheard.remove(&r.0);
         }
@@ -4215,6 +4243,15 @@ fn follow_npcs(
             let pose = t.pose(now - t.delay, top);
             if let (true, Some((feet, _, moving))) = (traced(r), pose) {
                 info!("co-op trace: {r:08X} drawn at {now:.3} for {:.3} (top {top:.0}): ({:.0}, {:.0}, {:.0}) moving {moving}", now - t.delay, feet[0], feet[1], feet[2]);
+                if drift_traced_at.get(&r).is_none_or(|at| now - at >= 1.0) {
+                    let drawn = actors.iter().find(|(_, v, ..)| v.0 == r).map(|(_, _, _, _, _, _, t)| t.translation);
+                    if let (Some(drawn), Some((at, newest))) = (drawn, t.samples.back()) {
+                        let dist = (drawn.x - newest.feet[0]).hypot(drawn.y - newest.feet[1]);
+                        let age = now - at;
+                        drift_traced_at.insert(r, now);
+                        info!("co-op trace: {r:08X} drift {:.0} units from the host's newest pose ({:.2} s old)", dist, age);
+                    }
+                }
             }
             pose.map(|(feet, heading, moving)| (r, RemotePose { feet, heading, moving, furniture, space }))
         })
@@ -4297,14 +4334,7 @@ fn follow_npcs(
         }
     }
     // Deaths: dead here too; a body drawn now falls as the host's did (`deaths`).
-    for (&r, t) in &coop.npcs {
-        let Some(&(_, s)) = t.samples.back() else { continue };
-        if !s.has(npc_flag::DEAD) || g.is_dead(FormId(r)) {
-            continue;
-        }
-        // Dead here too, with its body's death item (an animal's parts and hides): without
-        // it the body lay empty for the guest.
-        g.die_as_in_host_game(FormId(r));
+    for r in follow_deaths(g, sim.as_deref_mut().map(|s| &mut s.world), &coop.npcs) {
         if bodies.contains(&r) {
             hits.write(ActorHit { form_id: r, died: true, knocked_out: false, location: -1, crippled: false, part_crippled: false, torso_crippled: false, by: None, share: 1.0, guard_broken: false, weapon: None });
         }
@@ -4318,6 +4348,37 @@ fn follow_npcs(
             info!("co-op: {} is up in the host's world: gets up here too", g.data.name(id));
         }
     }
+}
+
+/// Run `f` with `g.world` swapped for the real `world`, then swap it back: outside
+/// `nvf_play::script::with_world`, `rt.game.world` holds a stand-in, not `SimState::world`.
+fn in_world<'a, R>(g: &mut fnv_game::Game<'a>, world: &mut fnv_sim::World<'a>, f: impl FnOnce(&mut fnv_game::Game<'a>) -> R) -> R {
+    std::mem::swap(&mut g.world, world);
+    let r = f(g);
+    std::mem::swap(&mut g.world, world);
+    r
+}
+
+/// A guest's deaths of the host's NPCs (`npcs`) follow the host's: each one dead in the
+/// host's newest state and not yet dead here dies here too, with its death item rolled
+/// into the real `world` (when given) instead of `g`'s stand-in. Returns those that died.
+fn follow_deaths<'a>(g: &mut fnv_game::Game<'a>, mut world: Option<&mut fnv_sim::World<'a>>, npcs: &HashMap<u32, NpcTrack>) -> Vec<u32> {
+    let mut died = Vec::new();
+    for (&r, t) in npcs {
+        let Some(&(_, s)) = t.samples.back() else { continue };
+        if !s.has(npc_flag::DEAD) || g.is_dead(FormId(r)) {
+            continue;
+        }
+        // Dead here too, with its body's death item (an animal's parts and hides): without
+        // it the body lay empty for the guest.
+        if let Some(world) = world.as_deref_mut() {
+            in_world(g, world, |g| g.die_as_in_host_game(FormId(r)));
+        } else {
+            g.die_as_in_host_game(FormId(r));
+        }
+        died.push(r);
+    }
+    died
 }
 
 /// A guest's knock-downs of the host's NPCs (`npcs`) follow the host's: one the host's
@@ -4706,7 +4767,7 @@ fn feet_placed(feet: [f32; 3]) -> bool {
 /// there are forgotten only after [`NPC_FORGET`]). Actors the host's scripts made (`FF`
 /// references) are this game's own numbers here: left alone. One dead in this game but
 /// alive in the host's stands up again (`Game::resurrect`). Returns those it enabled.
-fn place_like_host(world: &mut fnv_sim::World, g: &mut fnv_game::Game, npcs: &HashMap<u32, NpcTrack>, host_disabled: &HashSet<u32>, after: f32, now: f32) -> Vec<FormId> {
+fn place_like_host<'a>(world: &mut fnv_sim::World<'a>, g: &mut fnv_game::Game<'a>, npcs: &HashMap<u32, NpcTrack>, host_disabled: &HashSet<u32>, after: f32, now: f32) -> Vec<FormId> {
     let mut enabled = Vec::new();
     let Some(cell) = world.peek(FormId::PLAYER_REF).and_then(|s| s.cell) else { return enabled };
     let player_space = world.placed.world_of(cell);
@@ -4731,7 +4792,7 @@ fn place_like_host(world: &mut fnv_sim::World, g: &mut fnv_game::Game, npcs: &Ha
                 s.space,
                 was.map_or_else(|| "no state".to_string(), |p| format!("at ({:.0}, {:.0}, {:.0})", p[0], p[1], p[2]))
             );
-            g.coop_revive(id);
+            in_world(g, world, |g| g.coop_revive(id));
             // It stands up where the host has it: its place here may be the corpse's own,
             // or none at all (NPCs dead in the guest's save were revived standing at
             // (0, 0, 0)) [observed: buckallobill, in game, FNV 1.4.0.525]. In this player's space only;
@@ -7072,6 +7133,132 @@ mod tests {
         assert!(!world.is_enabled(FormId(UNPLACED)).unwrap() && g.is_dead(FormId(UNPLACED)), "a sample at the origin is no place: left for the next");
         // Revived where the host has it, not where the corpse (or nothing) put it here.
         assert_eq!(world.peek(FormId(ALIVE)).map(|s| s.pos), Some([10.0, 20.0, 30.0]), "stands up at the host's feet");
+    }
+
+    fn test_game_data(table: &fnv_sim::RefTable) -> fnv_game::GameData {
+        let empty = crate::outfits::tests::empty_world_data();
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
+        let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let functions = fnv_script::FunctionTable::load(&path).unwrap();
+        fnv_game::GameData::build(empty.lo, empty.schema, functions, &json, table)
+    }
+
+    /// A creature killed on the host gets its death item in the real simulation world,
+    /// not `rt.game`'s stand-in world (which has no state for the body and would record
+    /// the drop as owed there while leaving the real body empty for the guest).
+    #[test]
+    fn a_dead_creature_from_the_host_gets_its_death_item_in_the_real_world() {
+        const CELL: u32 = 0x0010_C000;
+        const MEAT: u32 = 0x0010_0881;
+        const DROPS: u32 = 0x0010_0890;
+        const CREA: u32 = 0x0010_0840;
+        const BEAST: u32 = 0x0010_0320;
+        let mut table = fnv_sim::RefTable::default();
+        let mut beast = placed(BEAST, false);
+        beast.sig = *b"ACRE";
+        beast.base = FormId(CREA);
+        beast.cell = Some(FormId(CELL));
+        table.refs.insert(beast.id, beast);
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(FormId(CREA), *b"CREA");
+        forms.bases.insert(FormId(CREA), fnv_sim::forms::BaseForm {
+            id: FormId(CREA),
+            sig: *b"CREA",
+            edid: None,
+            name: None,
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: fnv_sim::forms::BaseData::Actor(fnv_sim::forms::ActorBase { entries: Vec::new(), attributes: None }),
+        });
+        forms.sigs.insert(FormId(DROPS), *b"LVLI");
+        forms.bases.insert(FormId(DROPS), fnv_sim::forms::BaseForm {
+            id: FormId(DROPS),
+            sig: *b"LVLI",
+            edid: None,
+            name: None,
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: fnv_sim::forms::BaseData::LeveledItem(fnv_sim::forms::LeveledList {
+                chance_none: 0,
+                all_levels: false,
+                each: false,
+                use_all: false,
+                global: None,
+                entries: vec![fnv_sim::forms::LeveledEntry { level: 1, item: FormId(MEAT), count: 1, condition: None }],
+            }),
+        });
+        let mut data = test_game_data(&table);
+        data.actors.insert(FormId(CREA), fnv_game::data::ActorDef { sig: *b"CREA", death_item: Some(FormId(DROPS)), ..Default::default() });
+        let mut world = fnv_sim::World::new(&forms, &table, Default::default());
+        // The real world has state for the live creature; the stand-in world does not.
+        assert_eq!(world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 0);
+        let stand_in = fnv_sim::World::new(&forms, &table, Default::default());
+        let mut g = fnv_game::Game::new(&data, stand_in, Default::default());
+        let mut npcs = HashMap::new();
+        let mut t = NpcTrack::default();
+        t.samples.push_back((10.0, net::NpcState { reference: BEAST, feet: [10.0, 20.0, 30.0], heading: 0.0, pitch: 0.0, flags: npc_flag::DEAD, weapon: 0, attacks: 0, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 0 }));
+        npcs.insert(BEAST, t);
+
+        let died = follow_deaths(&mut g, Some(&mut world), &npcs);
+        assert_eq!(died, vec![BEAST]);
+        assert!(g.is_dead(FormId(BEAST)));
+        assert_eq!(world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 1, "death item rolled into the real body");
+        assert!(g.world.owed_death_items().is_empty(), "nothing owed on the stand-in world");
+        assert_eq!(g.world.item_count(FormId(BEAST), FormId(MEAT)).unwrap(), 0, "stand-in stays untouched");
+    }
+
+    /// A dead actor revived to match the host restocks its carried items in the real
+    /// simulation world, not `rt.game`'s stand-in world.
+    #[test]
+    fn a_revived_actor_from_the_host_restocks_in_the_real_world() {
+        const CELL: u32 = 0x0010_C000;
+        const ITEM: u32 = 0x0010_0882;
+        const NPC: u32 = 0x0010_0841;
+        const ALIVE: u32 = 0x0010_4C70;
+        let mut table = fnv_sim::RefTable::default();
+        let mut player = placed(FormId::PLAYER_REF.0, false);
+        player.cell = Some(FormId(CELL));
+        table.refs.insert(player.id, player);
+        let mut actor = placed(ALIVE, false);
+        actor.sig = *b"ACHR";
+        actor.base = FormId(NPC);
+        actor.cell = Some(FormId(CELL));
+        table.refs.insert(actor.id, actor);
+        let mut forms = fnv_sim::FormStore::default();
+        forms.sigs.insert(FormId(NPC), *b"NPC_");
+        forms.bases.insert(FormId(NPC), fnv_sim::forms::BaseForm {
+            id: FormId(NPC),
+            sig: *b"NPC_",
+            edid: None,
+            name: None,
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: fnv_sim::forms::BaseData::Actor(fnv_sim::forms::ActorBase {
+                entries: vec![fnv_sim::forms::Entry::new(FormId(ITEM), 1)],
+                attributes: None,
+            }),
+        });
+        let data = test_game_data(&table);
+        let mut world = fnv_sim::World::new(&forms, &table, Default::default());
+        let _ = world.get(FormId::PLAYER_REF).unwrap();
+        // Looted while dead in the real world; untouched in the stand-in.
+        assert_eq!(world.remove_item(FormId(ALIVE), FormId(ITEM), 1).unwrap(), 1);
+        assert_eq!(world.item_count(FormId(ALIVE), FormId(ITEM)).unwrap(), 0);
+        let stand_in = fnv_sim::World::new(&forms, &table, Default::default());
+        let mut g = fnv_game::Game::new(&data, stand_in, Default::default());
+        g.extra.entry(FormId(ALIVE)).or_default().dead = true;
+        let mut npcs = HashMap::new();
+        let mut t = NpcTrack::default();
+        t.samples.push_back((10.0, net::NpcState { reference: ALIVE, feet: [10.0, 20.0, 30.0], heading: 0.0, pitch: 0.0, flags: 0, weapon: 0, attacks: 0, blocks: 0, furniture: 0, base: 0, level: 0, all_levels: false, rolls: 0, hostile: false, space: 0 }));
+        npcs.insert(ALIVE, t);
+
+        place_like_host(&mut world, &mut g, &npcs, &HashSet::new(), 5.0, 10.2);
+        assert!(!g.is_dead(FormId(ALIVE)));
+        assert_eq!(world.item_count(FormId(ALIVE), FormId(ITEM)).unwrap(), 1, "revive restocks the real body");
+        assert!(g.world.peek(FormId(ALIVE)).is_none(), "stand-in stays untouched");
     }
 
     /// The host's doors reach a guest's: a door the host opened opens, one only the

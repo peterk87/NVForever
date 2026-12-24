@@ -426,13 +426,24 @@ fn talks(
         return;
     };
     if tables.host {
-        // Where each actor with a physics character is drawn, for the reach checks: only while
-        // a guest's request waits. Keyed by reference, so an actor's parts (which carry its
-        // `RefVisual` with their own local transforms) never stand in for it; an actor with no
-        // character falls back to its place in the world's state.
+        // Where each actor is drawn in the host's current place (`phys.location()`), for the
+        // reach checks: only while a guest's request waits. Keyed by reference, so an actor's
+        // parts (which carry its `RefVisual` with their own local transforms) never stand in
+        // for it. An actor drawn standing this frame without a character counts where it is
+        // drawn standing: the residents walk the actors and the world's state keeps where the
+        // data placed them, so a guest walking up to an NPC that had walked off and stopped
+        // (Johnson Nash in Primm after his greeting) was judged by the placement, 470 units
+        // away, and refused [observed: rt4, 0.10.0]. `drawn_space` carries that place's space
+        // because between script turns `rt.game.world` holds an empty stand-in with no player
+        // place. Only an actor with neither falls back to its place in the world's state.
         g.party.drawn.clear();
+        g.party.drawn_space = None;
         if let Some(phys) = phys.as_deref().filter(|_| tables.actions_in.iter().any(|a| a.2 == game::PARTY)) {
-            g.party.drawn = phys.npcs.keys().filter_map(|&id| phys.npc_drawn_feet(id).map(|f| (FormId(id), f))).collect();
+            let loc = phys.location();
+            let space = loc.interior.unwrap_or(loc.world);
+            g.party.drawn_space = (space != 0).then_some(FormId(space));
+            g.party.drawn = phys.standing_drawn().map(|(id, f)| (FormId(id), f)).collect();
+            g.party.drawn.extend(phys.npcs.keys().filter_map(|&id| phys.npc_drawn_feet(id).map(|f| (FormId(id), f))));
         }
         host_talks(g, tables, party_on(lobby.as_deref()), &mut held);
     } else {

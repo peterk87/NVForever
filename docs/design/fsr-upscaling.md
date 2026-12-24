@@ -633,8 +633,10 @@ libraries' sources and headers.
   after installing the files.
 - **The setting.** Settings > Display > Upscaling and Anti-Aliasing > FSR library (`fsr-library`, under DLSS
   model; dimmed, reading `FSR only`, while FSR is not the upscaler that draws, as DLSS model is
-  for DLSS): Built-in, or Game folder, shown with the library found (`Game folder (amd_fidelityfx_vk.dll)`, `(none
-  found)`, or the library's name and `failed`). Game folder is the default; with no library
+  for DLSS): Built-in, or Game folder, shown with the library found in short words
+  (`Game folder (SDK 2)`, `(SDK 1)`, `(downloaded)`, `(none found)`, or `(SDK 2 failed)` /
+  `(SDK 1 failed)`); the words keep the choice inside the row's value cell at 16:9 (#8615).
+  Game folder is the default; with no library
   there the verified download or the built-in port runs. Switching makes the view again with the other upscaler, and
   switching back to Game folder tries a library that failed once more. `NVF_FFX_API=0`
   keeps the port whatever the folder and the setting say, and the row then reads

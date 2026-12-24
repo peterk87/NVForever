@@ -239,6 +239,70 @@ pub struct CodemodUiMenusState {
 }
 
 impl CodemodUiMenusState {
+    /// One visible panel with a focused text input.
+    #[cfg(test)]
+    pub(crate) fn focus_text_input_for_test(&mut self) {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch};
+        let owner = OwnerScope {
+            mod_id: "alpha".into(),
+            tier: fnv_codemod::modifiers::TierKind::Gameplay,
+            session: SessionEpoch(1),
+            generation: InstanceGeneration(1),
+            worker: 0,
+        };
+        let token = HandleToken::new(1).expect("a token");
+        let white = fnv_codemod::phase2b1::Rgba::new(1.0, 1.0, 1.0, 1.0);
+        let mut panel = LivePanel::new(fnv_codemod::phase3f::UiPanelSpec {
+            panel_key: "panel".into(),
+            title: String::new(),
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+            modal: false,
+            layout: fnv_codemod::phase3f::UiLayoutMode::Grid,
+            grid_columns: 1,
+            bg_color: white,
+            border_color: white,
+            accent_color: white,
+            visible: true,
+        });
+        panel.widgets.insert(
+            "text".into(),
+            UiWidgetSpec {
+                widget_id: "text".into(),
+                kind: UiWidgetKind::TextInput(fnv_codemod::phase3f::UiTextInputSpec {
+                    label: String::new(),
+                    placeholder: String::new(),
+                    text: String::new(),
+                    max_len: 8,
+                }),
+                parent_tab: None,
+                order: 0,
+                grid_span: 1,
+            },
+        );
+        self.panels.insert((owner.clone(), token), panel);
+        self.focused = Some(FocusTarget { owner, token, widget_id: "text".into(), grid_slot: 0 });
+    }
+
+    /// A mod panel's text input has the focus: typed characters go into it.
+    pub(crate) fn text_input_focused(&self) -> bool {
+        self.focused.as_ref().is_some_and(|f| {
+            self.panels
+                .get(&(f.owner.clone(), f.token))
+                .is_some_and(|p| {
+                    p.visible
+                        && p.widgets.get(&f.widget_id).is_some_and(|w| {
+                            p.is_widget_visible_in_tab(w)
+                                && matches!(w.kind, UiWidgetKind::TextInput(_))
+                        })
+                })
+        })
+    }
+}
+
+impl CodemodUiMenusState {
     /// Whether any visible modal codemod UI panel is currently open.
     pub fn has_modal_open(&self) -> bool {
         self.panels.values().any(|p| p.spec.modal && p.visible)
@@ -2321,18 +2385,7 @@ fn ui_menus_keyboard_gamepad_system(
     }
 
     // Check if focused widget is a visible TextInput for printable character editing.
-    let focused_is_text = state.focused.as_ref().is_some_and(|f| {
-        state
-            .panels
-            .get(&(f.owner.clone(), f.token))
-            .is_some_and(|p| {
-                p.visible
-                    && p.widgets.get(&f.widget_id).is_some_and(|w| {
-                        p.is_widget_visible_in_tab(w)
-                            && matches!(w.kind, UiWidgetKind::TextInput(_))
-                    })
-            })
-    });
+    let focused_is_text = state.text_input_focused();
 
     if focused_is_text {
         let focus = state.focused.clone().unwrap();

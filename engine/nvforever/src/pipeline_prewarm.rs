@@ -44,9 +44,14 @@ use std::collections::HashSet;
 pub(crate) const ANDROID_PREWARM_SLICE: usize = 64;
 
 /// Whether Android's bounded prewarm pass still has unvisited or currently-unculled meshes
-/// to drain before Pip-Boy warm-up and loading-screen dismissal [#7981].
+/// to drain before Pip-Boy warm-up and loading-screen dismissal, plus a monotonic slice
+/// progress counter (`visited`) so active slicing counts as forward progress in
+/// `world::AndroidLoadDrain` [#7981, #8433].
 #[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PrewarmPending(pub(crate) bool);
+pub(crate) struct PrewarmPending {
+    pub(crate) pending: bool,
+    pub(crate) visited: u64,
+}
 
 /// A mesh drawn unculled under the loading screen by this module.
 #[derive(Component)]
@@ -196,11 +201,12 @@ fn prewarm_with_mode(
             }
             state.android_active = added;
             if let Some(p) = pending.as_deref_mut() {
-                p.0 = added > 0 || has_more;
+                p.pending = added > 0 || has_more;
+                p.visited = p.visited.saturating_add(added as u64);
             }
         } else {
             if let Some(p) = pending.as_deref_mut() {
-                p.0 = false;
+                p.pending = false;
             }
             if state.marked > 0 {
                 info!(
@@ -216,7 +222,7 @@ fn prewarm_with_mode(
     }
 
     if let Some(p) = pending.as_deref_mut() {
-        p.0 = false;
+        p.pending = false;
     }
     if screen && !state.released {
         for e in &unmarked {
@@ -416,24 +422,28 @@ mod tests {
         app.update();
         let active1: Vec<Entity> = entities.iter().copied().filter(|&e| app.world().entity(e).contains::<Prewarmed>()).collect();
         assert_eq!(active1.len(), ANDROID_PREWARM_SLICE);
-        assert!(app.world().resource::<PrewarmPending>().0);
+        assert!(app.world().resource::<PrewarmPending>().pending);
+        assert_eq!(app.world().resource::<PrewarmPending>().visited, ANDROID_PREWARM_SLICE as u64);
 
         // Frame 2: previous slice cleared (zero post-upload hold!), next slice marked.
         app.update();
         assert!(active1.iter().all(|&e| !app.world().entity(e).contains::<NoFrustumCulling>()), "previous slice must be culled immediately");
         let active2: Vec<Entity> = entities.iter().copied().filter(|&e| app.world().entity(e).contains::<Prewarmed>()).collect();
         assert_eq!(active2.len(), ANDROID_PREWARM_SLICE);
-        assert!(app.world().resource::<PrewarmPending>().0);
+        assert!(app.world().resource::<PrewarmPending>().pending);
+        assert_eq!(app.world().resource::<PrewarmPending>().visited, (ANDROID_PREWARM_SLICE * 2) as u64);
 
         // Frame 3: final 10 marked.
         app.update();
         let active3: Vec<Entity> = entities.iter().copied().filter(|&e| app.world().entity(e).contains::<Prewarmed>()).collect();
         assert_eq!(active3.len(), 10);
-        assert!(app.world().resource::<PrewarmPending>().0);
+        assert!(app.world().resource::<PrewarmPending>().pending);
+        assert_eq!(app.world().resource::<PrewarmPending>().visited, total as u64);
 
         // Frame 4: final slice cleared and PrewarmPending self-clears without needing settling=true!
         app.update();
         assert!(entities.iter().all(|&e| !app.world().entity(e).contains::<NoFrustumCulling>()));
-        assert!(!app.world().resource::<PrewarmPending>().0, "Android prewarm must self-finish without deadlocking settling");
+        assert!(!app.world().resource::<PrewarmPending>().pending, "Android prewarm must self-finish without deadlocking settling");
+        assert_eq!(app.world().resource::<PrewarmPending>().visited, total as u64);
     }
 }

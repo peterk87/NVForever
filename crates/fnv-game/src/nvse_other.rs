@@ -327,7 +327,7 @@ impl<'a> Game<'a> {
     /// A base form's script, RemoveScript's and SetScript's changes first.
     pub fn base_script(&self, base: FormId) -> Option<FormId> {
         match self.other.scripts.get(&base) {
-            Some(s) => *s,
+            Some(s) => (*s).filter(|&id| self.data.enabled_script(id).is_some()),
             None => self.data.script_of_base(base),
         }
     }
@@ -621,7 +621,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let at = usize::from(name == "getnthexplicitref");
             let s = form(args, at).map(|f| if g.data.sig(f) == Some(*b"SCPT") { f } else { g.data.script_of_base(base(g, f)).unwrap_or(f) }).or(g.other.script);
             let refs: Vec<u32> = s
-                .and_then(|s| g.data.script(s))
+                .and_then(|s| g.data.enabled_script(s))
                 .map(|c| c.unit.refs.iter().map(|r| if let fnv_script::unit::RefSlot::Form(f) = r { *f } else { 0 }).collect())
                 .unwrap_or_default();
             if at == 0 {
@@ -663,7 +663,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let s = if g.data.sig(f) == Some(*b"SCPT") { Some(f) } else { g.data.script_of_base(base(g, f)) };
             let event = args.get(2).map(|_| num(args, 2, -1.0));
             let found = op >= 0.0
-                && s.and_then(|s| g.data.script(s)).is_some_and(|c| {
+                && s.and_then(|s| g.data.enabled_script(s)).is_some_and(|c| {
                     c.program.blocks.iter().filter(|b| event.is_none_or(|e| f64::from(b.event) == e)).any(|b| serde_json::to_value(b).is_ok_and(|v| calls_opcode(&v, op as u64)))
                 });
             yes(found)

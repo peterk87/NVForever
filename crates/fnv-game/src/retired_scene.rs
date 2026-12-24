@@ -28,6 +28,25 @@ fn sequence(alias: FormId) -> Option<u32> {
 }
 
 impl GameSnapshot {
+    /// Put back the retired scene records a load with another load order took out before
+    /// its FormID walk (#7411): `bases` with each `original` already in the current load
+    /// order, and the tombstones (deleted reference -> alias) that name them. Aliases are
+    /// runtime identities, not plugin records, so they come back unchanged. When none is
+    /// left (every original's plugin is gone) the snapshot takes the format without
+    /// retired provenance, as a save made without them would have.
+    pub fn put_back_retired_scenes(&mut self, bases: BTreeMap<FormId, RetiredSceneBase>, tombstones: BTreeMap<FormId, FormId>) {
+        self.sim.deleted_created.extend(tombstones);
+        self.retired_scene_bases = bases;
+        if self.retired_scene_bases.is_empty() {
+            self.clone_sequence_floor = None;
+            match self.format.as_str() {
+                FORMAT => self.format = crate::game::SNAPSHOT_FORMAT.into(),
+                FORMAT_WITH_LAMBDAS => self.format = crate::game::LAMBDA_SNAPSHOT_FORMAT.into(),
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn check_retired_scene_bases(&self) -> Result<(), String> {
         let versioned = matches!(self.format.as_str(), FORMAT | FORMAT_WITH_LAMBDAS);
         if self.retired_scene_bases.is_empty() {

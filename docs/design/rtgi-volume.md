@@ -318,7 +318,11 @@ Each extraction makes a plan of it (`rtgi_volume/plan.rs`, a pure function) and 
   them again in front of the player; the entry's late admission binds its empty texture under the
   screen for that, rtgi-entry.md). The screen waits for
   pipelines that were asked for, so those of what is loaded, in range and not culled are asked for
-  while it is up. A request that comes later waits for the next visit, in the stock light. What comes into view later asks for its pipeline then and is skipped until it
+  while it is up. A request that comes later waits for the next visit, in the stock light; except
+  one of a visit that was bound once already under its screen and let go since (the exterior
+  window's request taken away and asked for again after its pause, #8341): the first binding's keys
+  are the same, so it is bound at any time [hypothesis: the pipelines made under the screen stay in
+  the cache for the visit]. What comes into view later asks for its pipeline then and is skipped until it
   is ready, as any other.
 - **Another texture of the same visit** (empty to solved, a newer result): at any time, as it changes
   no key and no pipeline. An older result than what is bound is dropped, whatever it is.
@@ -508,9 +512,14 @@ texture over a solved one. What the driver keeps of the request (its revision, i
 points handed on with it) changes only in the command that wrote it. A write refused, or the
 visit's request taken away after one was written, pauses the window for 10 s and it starts again
 (revisions count on across the visit): exterior visits last long. A visit whose light the render
-world ended (plan.rs `Why::ends_visit`, to the end of the visit) does no more work; note that
-plan.rs ends a visit whose first binding comes with no screen up (`Late`), so a window that starts
-again after its request was taken away ends there unless a screen is up.
+world ended (plan.rs `Why::ends_visit`, to the end of the visit) does no more work. A window that
+starts again after its request was taken away is bound again (plan.rs `Now::bound_before`, #8341):
+in the pause nothing is written (points that come in are kept for after it) and the render world
+has no visit; after it the visit is the render world's again. Its render world decides on the
+points handed on and takes them under one lock of the link (#8341). The last points' buffers are
+let go before new ones are admitted, their bytes leaving the budget once the queue is past them: a
+refusal then is tried again after 3 frames, not 60, and the schedule, the texture's overlap copy
+and what is written move on only once the new points are admitted and built.
 
 **The scene.** A scene is due on entry, when the camera moves 2,048 units from its centre,
 or when a translucent source's membership or geometry warrants a rebuild. Once the grid squares

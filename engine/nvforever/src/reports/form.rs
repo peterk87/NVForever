@@ -461,33 +461,46 @@ fn last_lines(text: &str, n: usize) -> (&str, usize) {
 }
 
 /// The screenshot as a PNG at most [`SHOT_WIDTH`] wide, its size, and a thumbnail (RGBA).
+/// HDR output's fp16 window (and a 10-bit one) is brought to 8-bit sRGB first (#8616).
 #[allow(clippy::type_complexity)]
 fn picture(img: &Image) -> Option<(Vec<u8>, (u32, u32), Option<(u32, u32, Vec<u8>)>)> {
-    use bevy::render::render_resource::TextureFormat;
-    let bgra = match img.texture_descriptor.format {
-        TextureFormat::Bgra8Unorm | TextureFormat::Bgra8UnormSrgb => true,
-        TextureFormat::Rgba8Unorm | TextureFormat::Rgba8UnormSrgb => false,
-        _ => return None,
-    };
-    let px = img.data.as_ref()?;
-    let mut max_w = SHOT_WIDTH;
-    let (png, w, h) = loop {
-        let (w, h, rgb) = scaled_rgb(img.width(), img.height(), px, bgra, max_w)?;
-        let png = encode_png(&rgb, w, h)?;
-        if png.len() <= MAX_SHOT || w <= THUMB_WIDTH {
-            break (png, w, h);
-        }
-        max_w = w / 2;
-    };
-    let thumb = scaled_rgb(img.width(), img.height(), px, bgra, THUMB_WIDTH).map(|(tw, th, t)| (tw, th, t.as_chunks::<3>().0.iter().flat_map(|[r, g, b]| [*r, *g, *b, 255]).collect()));
-    Some((png, (w, h), thumb))
+    picture_of(img.data.as_ref()?, img.width(), img.height(), img.texture_descriptor.format, nvf_play::window_shot::HdrScale::now())
 }
 
-/// `px` (`w`×`h`, 4 bytes a pixel, BGRA when `bgra`) as RGB, shrunk by a whole factor (the
-/// mean of each block) to at most `max_w` wide.
-fn scaled_rgb(w: u32, h: u32, px: &[u8], bgra: bool, max_w: u32) -> Option<(u32, u32, Vec<u8>)> {
+/// [`picture`] of `px` (`w`×`h` pixels of `format`), with the window blit's HDR scale `hdr`.
+#[allow(clippy::type_complexity)]
+fn picture_of(
+    px: &[u8],
+    w: u32,
+    h: u32,
+    format: bevy::render::render_resource::TextureFormat,
+    hdr: nvf_play::window_shot::HdrScale,
+) -> Option<(Vec<u8>, (u32, u32), Option<(u32, u32, Vec<u8>)>)> {
+    let rgb = match nvf_play::window_shot::rgb8(px, w, h, format, hdr) {
+        Ok(rgb) => rgb,
+        Err(e) => {
+            warn!("report form: screenshot {w}x{h} {format:?}: {e}");
+            return None;
+        }
+    };
+    let mut max_w = SHOT_WIDTH;
+    let (png, sw, sh) = loop {
+        let (sw, sh, small) = scaled_rgb(w, h, &rgb, max_w)?;
+        let png = encode_png(&small, sw, sh)?;
+        if png.len() <= MAX_SHOT || sw <= THUMB_WIDTH {
+            break (png, sw, sh);
+        }
+        max_w = sw / 2;
+    };
+    let thumb = scaled_rgb(w, h, &rgb, THUMB_WIDTH).map(|(tw, th, t)| (tw, th, t.as_chunks::<3>().0.iter().flat_map(|[r, g, b]| [*r, *g, *b, 255]).collect()));
+    Some((png, (sw, sh), thumb))
+}
+
+/// `rgb` (`w`×`h`, tight RGB) shrunk by a whole factor (the mean of each block) to at most
+/// `max_w` wide.
+fn scaled_rgb(w: u32, h: u32, rgb: &[u8], max_w: u32) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h) = (w as usize, h as usize);
-    if w == 0 || h == 0 || px.len() < w * h * 4 {
+    if w == 0 || h == 0 || rgb.len() < w * h * 3 {
         return None;
     }
     let f = w.div_ceil(max_w.max(1) as usize).max(1);
@@ -502,11 +515,10 @@ fn scaled_rgb(w: u32, h: u32, px: &[u8], bgra: bool, max_w: u32) -> Option<(u32,
             for dy in 0..f {
                 let row = (y * f + dy) * w;
                 for dx in 0..f {
-                    let i = (row + x * f + dx) * 4;
-                    let (r, b) = if bgra { (px[i + 2], px[i]) } else { (px[i], px[i + 2]) };
-                    sum[0] += u32::from(r);
-                    sum[1] += u32::from(px[i + 1]);
-                    sum[2] += u32::from(b);
+                    let i = (row + x * f + dx) * 3;
+                    for (c, s) in sum.iter_mut().enumerate() {
+                        *s += u32::from(rgb[i + c]);
+                    }
                 }
             }
             let n = (f * f) as u32;
@@ -776,7 +788,7 @@ fn answer_of(answer: Option<(u16, Vec<u8>)>) -> Result<String, String> {
             .and_then(|v| v.get("ref").and_then(|r| r.as_str()).map(str::to_string))
             .ok_or_else(|| format!("The server took it but sent no reference ({status})")),
         413 => Err("Too large for the server: untick the save or the screenshot.".into()),
-        429 => Err("The server takes 5 reports a day from one PC. Try again tomorrow.".into()),
+        429 => Err("This PC has sent as many reports today as the server takes. Try again tomorrow.".into()),
         503 => Err("Reports are switched off on the server for now.".into()),
         403 => Err("This build can no longer send reports; update NVForever.".into()),
         _ => Err(format!("The server refused it ({status}): {}", text.chars().take(200).collect::<String>())),
@@ -1109,6 +1121,8 @@ mod caret {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::render::render_resource::TextureFormat;
+    use nvf_play::window_shot::HdrScale;
 
     #[test]
     fn a_nightly_report_sends_the_bare_build_id() {
@@ -1174,16 +1188,62 @@ mod tests {
     fn a_screenshot_is_shrunk_by_whole_blocks_and_swapped_to_rgb() {
         // 4x2 BGRA: blue pixels.
         let px: Vec<u8> = (0..8).flat_map(|_| [255, 0, 0, 255]).collect();
-        let (w, h, rgb) = scaled_rgb(4, 2, &px, true, 2).unwrap();
+        let rgb = nvf_play::window_shot::rgb8(&px, 4, 2, TextureFormat::Bgra8UnormSrgb, HdrScale::default()).unwrap();
+        let (w, h, rgb) = scaled_rgb(4, 2, &rgb, 2).unwrap();
         assert_eq!((w, h), (2, 1));
         assert_eq!(rgb, vec![0, 0, 255, 0, 0, 255]);
         assert!(encode_png(&rgb, w, h).is_some_and(|p| p.starts_with(b"\x89PNG")));
     }
 
+    /// The PNG's pixels, decoded.
+    fn png_rgb(png: &[u8]) -> (u32, u32, Vec<u8>) {
+        let mut r = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        let info = r.next_frame(&mut buf).unwrap();
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+
+    /// HDR output on (#8616): the window is fp16 scRGB, the picture's white scaled to the
+    /// HUD's 200 nits (x2.5) and its 0..1 decoded with gamma 2.2; the report still gets a
+    /// PNG, and it shows the SDR picture (made-up pixels).
+    #[test]
+    fn an_hdr_fp16_window_gives_a_screenshot() {
+        let hdr = HdrScale { scale: 2.5, gamma22: true };
+        let f16 = |v: f32| -> [u8; 2] {
+            // Exact binary16 of the made-up values below (normal, 10-bit fraction).
+            let b = v.to_bits();
+            ((((b >> 23) & 0xFF) as u16 + 15 - 127) << 10 | ((b >> 13) & 0x3FF) as u16).to_le_bytes()
+        };
+        // White (1.0 x 2.5) and mid-grey (0.5^2.2 x 2.5, rounded to binary16) side by side, 2x1.
+        let px: Vec<u8> = [[2.5, 2.5, 2.5, 1.0], [0.5441, 0.5441, 0.5441, 1.0]].iter().flat_map(|p| p.iter().flat_map(|&c| f16(c))).collect();
+        let (png, size, thumb) = picture_of(&px, 2, 1, TextureFormat::Rgba16Float, hdr).expect("a picture");
+        assert_eq!(size, (2, 1));
+        let (_, _, rgb) = png_rgb(&png);
+        assert_eq!(&rgb[..3], &[255, 255, 255]);
+        assert!(rgb[3..].iter().all(|&c| c.abs_diff(128) <= 1), "{rgb:?}");
+        assert!(thumb.is_some());
+    }
+
+    /// A 10-bit window (`Rgb10a2Unorm`) gives a PNG too.
+    #[test]
+    fn a_ten_bit_window_gives_a_screenshot() {
+        let word = |r: u32, g: u32, b: u32| (r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes();
+        let px: Vec<u8> = [word(1023, 0, 0), word(0, 1023, 512)].concat();
+        let (png, size, _) = picture_of(&px, 2, 1, TextureFormat::Rgb10a2Unorm, HdrScale::default()).expect("a picture");
+        assert_eq!(size, (2, 1));
+        assert_eq!(png_rgb(&png).2, vec![255, 0, 0, 0, 255, 128]);
+    }
+
+    #[test]
+    fn an_unreadable_format_goes_without() {
+        assert!(picture_of(&[0; 4], 1, 1, TextureFormat::R32Float, HdrScale::default()).is_none());
+    }
+
     #[test]
     fn the_server_answer_becomes_a_reference_or_a_reason() {
         assert_eq!(answer_of(Some((202, br#"{"id":"x","ref":"R-K7Q2M9TB"}"#.to_vec()))), Ok("R-K7Q2M9TB".to_string()));
-        assert!(answer_of(Some((429, Vec::new()))).unwrap_err().contains("5 reports a day"));
+        assert!(answer_of(Some((429, Vec::new()))).unwrap_err().contains("as many reports today"));
         assert!(answer_of(Some((413, Vec::new()))).unwrap_err().contains("untick"));
         assert!(answer_of(None).unwrap_err().contains("No answer"));
         assert!(answer_of(Some((400, b"description required".to_vec()))).unwrap_err().contains("description required"));

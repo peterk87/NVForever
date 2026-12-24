@@ -447,6 +447,13 @@ pub struct Console {
     completion: Option<Completion>,
     history: Vec<String>,
     runs: VecDeque<(String, CommandOrigin)>,
+    /// Statements of a line already entered that a change of state (a `SetPos` travel)
+    /// closed the console with, held to run when it reopens (#8482). `close_on_exit`
+    /// asks the console to open again once the world is played (`open_asked`), so the
+    /// line runs to its end with no key pressed; a hand close clears them, and so does a
+    /// game load or a new game ([`Console::clear_line`]) [design: the issue's "a line
+    /// already entered runs to its end"].
+    held: VecDeque<(String, CommandOrigin)>,
     batches: usize,
     /// The history line being shown (Up/Down), counted from the newest.
     recall: Option<usize>,
@@ -488,6 +495,14 @@ impl Console {
     /// text stays in the hash; no command or output is attached to a report.
     pub fn progress(&self) -> Option<impl std::fmt::Debug + '_> {
         self.open.then_some((&self.input, self.recall, self.scroll, self.selected, &self.lines))
+    }
+
+    /// A game load or a new game begins: a line still waiting to run, or held from a
+    /// change of state, belongs to the game left behind and is dropped with it (#8482).
+    pub(crate) fn clear_line(&mut self) {
+        self.runs.clear();
+        self.held.clear();
+        self.open_asked = false;
     }
 
     fn prompt_text(&self) -> &'static str {
@@ -1330,6 +1345,21 @@ impl Console {
 #[derive(Resource, Default)]
 struct ConsoleAid(Vec<(f32, String)>);
 
+/// The console lines an observer job asked for (`crate::observe_job`, test aid
+/// `NVF_PLAY_TEST_OBSERVE`) become lines of the console aid, due now and in the job's
+/// order, each followed by `close`: the console opens, runs the line and closes, so the
+/// world goes on under the observation.
+fn feed_observe_job(mut aid: ResMut<ConsoleAid>, script: Option<ResMut<ScriptState>>) {
+    let Some(mut script) = script else { return };
+    let Some(job) = script.bypass_change_detection().observe_job.as_mut().filter(|j| !j.console_asked.is_empty()) else { return };
+    let at = aid.0.iter().take_while(|(t, _)| *t <= 0.0).count();
+    let lines: Vec<(f32, String)> = job.console_asked.drain(..).flat_map(|l| [(0.0, l), (0.0, "close".to_string())]).collect();
+    for l in &lines {
+        info!("observe job: console line {:?}", l.1);
+    }
+    aid.0.splice(at..at, lines);
+}
+
 /// The statements of a console line: split at `;` outside `"…"`, trimmed, empty ones
 /// left out.
 pub fn statements(line: &str) -> Vec<String> {
@@ -1535,6 +1565,7 @@ impl Plugin for ConsolePlugin {
             .add_systems(
                 Update,
                 (
+                    feed_observe_job,
                     toggle,
                     typing.in_set(ConsoleTypingSet),
                     search_ready.in_set(ConsoleSearchSet),
@@ -1774,7 +1805,7 @@ fn toggle(
         let world = *state.get() == PlayState::Playing || (free_cam.holds_world() && *state.get() == PlayState::Menu);
         let free = world && active.0.is_none() && !loading.active();
         if free && (pressed || by_aid || c.open_asked) {
-            set_console_open(&mut c, true, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
+            set_console_open(&mut c, true, false, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
             c.open_asked = false;
             // Already `Menu` under the free camera: no change of state, which would close it.
             NextState::set_if_different(&mut *next, PlayState::Menu);
@@ -1788,15 +1819,23 @@ fn toggle(
     }
 }
 
-fn set_console_open(c: &mut Console, open: bool, script: Option<&mut ScriptState>, sim: Option<&mut SimState>, reach: Option<crate::script::WorldReach<'_>>) {
+fn set_console_open(c: &mut Console, open: bool, held: bool, script: Option<&mut ScriptState>, sim: Option<&mut SimState>, reach: Option<crate::script::WorldReach<'_>>) {
     if c.open == open {
         return;
     }
     c.open = open;
     if !open {
         c.completion = None;
-        c.runs.clear();
+        // A change of state holds what is waiting so the line runs to its end (#8482);
+        // a hand close drops it.
+        if held {
+            c.held = std::mem::take(&mut c.runs);
+        } else {
+            c.runs.clear();
+        }
         c.batches = 0;
+    } else if !c.held.is_empty() {
+        c.runs.extend(c.held.drain(..));
     }
     let (key, event) = if open { ("itr:onconsoleopen", "ITR:OnConsoleOpen") } else { ("itr:onconsoleclose", "ITR:OnConsoleClose") };
     if let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.handled(key)), sim) {
@@ -1811,7 +1850,7 @@ fn close(
     roots: &Query<Entity, With<ConsoleRoot>>,
     (script, sim, reach): (Option<&mut ScriptState>, Option<&mut SimState>, Option<crate::script::WorldReach<'_>>),
 ) {
-    set_console_open(c, false, script, sim, reach);
+    set_console_open(c, false, false, script, sim, reach);
     c.input.clear();
     c.cursor = None;
     c.anchor = None;
@@ -1847,7 +1886,13 @@ fn close_on_exit(
     mut reach: crate::script::ScriptReach,
 ) {
     if c.open {
-        set_console_open(&mut c, false, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
+        set_console_open(&mut c, false, true, script.as_deref_mut(), sim.as_deref_mut(), reach.get());
+        // A line with statements still waiting reopens the console by itself once the
+        // world is played again (`toggle`), so the line runs to its end with no key
+        // pressed; the last statement leaves `held` empty and the console stays shut.
+        if !c.held.is_empty() {
+            c.open_asked = true;
+        }
         c.anchor = None;
         c.output_sel = None;
         c.output_focused = false;
@@ -4835,5 +4880,176 @@ mod tests {
 
         submit_line(&mut app, "repl off");
         assert!(!app.world().resource::<Console>().repl_mode);
+    }
+
+    /// #8482: a hand close drops the statements of a line already entered still waiting.
+    #[test]
+    fn a_hand_close_drops_the_waiting_statements() {
+        let mut c = Console { open: true, ..Default::default() };
+        c.runs.push_back(("player.setpos z 3".into(), CommandOrigin::Typed));
+        set_console_open(&mut c, false, false, None, None, None);
+        assert!(!c.open);
+        assert!(c.runs.is_empty() && c.held.is_empty(), "a hand close drops the waiting statements");
+    }
+
+    /// #8482: a game load or a new game drops a line held across a change of state, so it
+    /// cannot run against the game that comes next.
+    #[test]
+    fn a_game_load_or_new_game_drops_a_held_line() {
+        let mut c = Console { open: false, open_asked: true, ..Default::default() };
+        c.held.push_back(("player.setpos y 2".into(), CommandOrigin::Typed));
+        c.runs.push_back(("player.setpos z 3".into(), CommandOrigin::Typed));
+        c.clear_line();
+        assert!(c.held.is_empty() && c.runs.is_empty() && !c.open_asked, "the line of the old game is dropped");
+    }
+
+    /// #8482, end to end through the real systems: `player.setpos x; player.setpos y;
+    /// player.setpos z` on the player, entered as one console line, applies all three in
+    /// order. The first statement's travel changes the state (`Menu` -> `Loading`),
+    /// `close_on_exit` holds `y` and `z`, the console opens again by itself (`open_asked`)
+    /// once the loading screen is down, and the line runs to its end with no key pressed.
+    /// The travel goes through the real `set_pos` -> `Moved` -> `Travel` -> `LoadingPlugin`
+    /// pipeline; no state is set by hand after the `Console` key's own `Menu`.
+    #[test]
+    fn setpos_line_runs_to_its_end_across_the_travel_with_no_key_press() {
+        use crate::script::{run_scripts, ScriptState};
+        use crate::sim::SimState;
+        use fnv_world::{Cell, WorldIndex};
+        use std::sync::LazyLock;
+
+        const CELL: u32 = 0x9100;
+        const WORLD: u32 = 0xDA726;
+        static SCHEMA: LazyLock<fnv_esm::Schema> = LazyLock::new(|| {
+            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/fnv");
+            fnv_esm::Schema::load_dir(root).unwrap()
+        });
+        static LO: LazyLock<fnv_esm::LoadOrder<'static>> = LazyLock::new(|| fnv_esm::LoadOrder::new(&[]).unwrap());
+        static INDEX: LazyLock<WorldIndex> = LazyLock::new(|| {
+            let mut ix = WorldIndex::default();
+            // The player's interior cell, as `outcome::destination` reads it (`world: None`).
+            ix.cells.insert(CELL, Cell { form_id: CELL, world: None, ..Default::default() });
+            ix
+        });
+
+        let script_state = ScriptState::over_no_plugins();
+        let (forms, refs) = {
+            let rt = script_state.rt.as_ref().unwrap();
+            (rt.game.world.forms, rt.game.world.placed)
+        };
+        let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .init_state::<PlayState>()
+            .configure_sets(Update, (PlaySet::Input, PlaySet::Physics, PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui, PlaySet::Sync).chain())
+            .insert_resource(crate::PlayWorld(crate::PlayData {
+                lo: &LO,
+                schema: &SCHEMA,
+                index: &INDEX,
+                world: WORLD,
+                interior: None,
+                eye: [0.0; 3],
+                heading_deg: 0.0,
+                pitch_deg: 0.0,
+                auto_walk: 0.0,
+                start_at_cell_spot: false,
+                packages: false,
+            }))
+            .insert_resource(crate::Location { world: WORLD, interior: None })
+            .insert_resource(sim)
+            .insert_resource(script_state)
+            .init_resource::<Time>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<crate::message_menu::MessagePanel>()
+            .init_resource::<crate::pause::PlayClock>()
+            .init_resource::<crate::pause::Paused>()
+            .init_resource::<crate::pause::Page>()
+            .init_resource::<crate::tiles::mods::ModsPage>()
+            .init_resource::<crate::phys::PhysState>()
+            .init_resource::<crate::script_hud::ScriptHud>()
+            .init_resource::<crate::corner_messages::CornerMessages>()
+            .init_resource::<crate::quest_messages::QuestMessages>()
+            .insert_resource(Console { open: true, ..Default::default() })
+            .init_resource::<ConsoleAid>()
+            .init_resource::<crate::menu::ActiveMenu>()
+            .init_resource::<crate::free_cam::FreeCam>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<SearchIndex>()
+            .init_resource::<crate::save::SaveLog>()
+            .insert_resource(crate::save::SaveConfig::with_dir(None))
+            .init_resource::<crate::collision_view::CollisionView>()
+            .init_resource::<crate::editor::Editor>()
+            .init_resource::<crate::player::NoClip>()
+            .init_resource::<RenderToggles>()
+            .init_resource::<crate::location_markers::LocationMarkers>()
+            .init_resource::<ShowFirstPerson>()
+            .add_message::<KeyboardInput>()
+            .add_message::<crate::Travel>()
+            .add_message::<crate::poker::OpenPoker>()
+            .add_message::<crate::save::SaveRequest>()
+            .add_message::<crate::save::LoadRequest>()
+            .add_message::<crate::RefChanged>()
+            .add_message::<crate::fade::RefFade>()
+            .add_message::<crate::RefRepose>()
+            .add_message::<crate::OpenContainer>()
+            .add_message::<crate::ItemUsed>()
+            .add_message::<crate::furniture::UseFurniture>()
+            .add_message::<crate::terminal::OpenTerminal>()
+            .add_message::<crate::lockpick::OpenLockpick>()
+            .add_message::<crate::save::LoadRefused>()
+            .add_message::<AppExit>()
+            .add_plugins(crate::loading::LoadingPlugin)
+            .add_systems(Update, run_scripts.in_set(PlaySet::Scripts))
+            .add_systems(Update, (toggle, typing, replies).chain().in_set(PlaySet::Ui))
+            .add_systems(OnExit(PlayState::Menu), close_on_exit);
+
+        // The player stands in `CELL`; physics has that cell loaded, so the travel's
+        // screen settles at once (a headless world streams no cells).
+        {
+            app.world_mut().resource_mut::<SimState>().world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL));
+            let mut phys = app.world_mut().resource_mut::<crate::phys::PhysState>();
+            phys.place_player([0.0; 3], 60.0, 1000.0);
+            phys.space = crate::phys::cells::Space::Interior(CELL);
+            phys.cells.insert(crate::phys::cells::PhysCell::Interior(CELL), crate::phys::LoadedCell::default());
+        }
+
+        // As the Console key leaves it: `Menu` with the console open. One line is typed
+        // and sent with Enter; after that no key is pressed.
+        app.world_mut().resource_mut::<NextState<PlayState>>().set(PlayState::Menu);
+        app.update();
+        let line = "player.setpos x 22010.1;player.setpos y 1834.8;player.setpos z 5632";
+        {
+            let mut c = app.world_mut().resource_mut::<Console>();
+            c.input = line.into();
+            c.cursor = Some(line.len());
+        }
+        app.world_mut().write_message(key_press(KeyCode::Enter, Key::Enter, None));
+        app.update();
+
+        let pos = |app: &App| app.world().resource::<SimState>().world.peek(FormId::PLAYER_REF).unwrap().pos;
+        let arrived = |p: [f32; 3]| (p[0] - 22010.1).abs() < 0.05 && (p[1] - 1834.8).abs() < 0.05 && (p[2] - 5632.0).abs() < 0.05;
+        let t0 = std::time::Instant::now();
+        while !arrived(pos(&app))
+            || app.world().resource::<crate::loading::Loading>().active()
+            || *app.world().resource::<State<PlayState>>().get() != PlayState::Playing
+        {
+            assert!(
+                t0.elapsed().as_secs_f64() < 30.0,
+                "the line did not finish: pos {:?}, state {:?}, console open {}",
+                pos(&app),
+                app.world().resource::<State<PlayState>>().get(),
+                app.world().resource::<Console>().open
+            );
+            app.update();
+        }
+        // Give any frame that would reopen the console time to run.
+        for _ in 0..8 {
+            app.update();
+        }
+        let c = app.world().resource::<Console>();
+        assert!(!c.open, "the console stays closed after the last statement");
+        assert!(c.runs.is_empty() && c.held.is_empty(), "nothing of the line is left waiting");
+        assert!(arrived(pos(&app)), "all three statements applied in order: {:?}", pos(&app));
     }
 }

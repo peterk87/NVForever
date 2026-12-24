@@ -9,7 +9,7 @@ use fnv_esm::decode::{decode_sub, DecodeCtx};
 use fnv_esm::schema::TypeDef;
 use fnv_esm::{LoadOrder, Record, Schema};
 use fnv_script::unit::{read_record, read_record_parts, ReadIssues, ScriptUnit, UnitOwner, UnitReader, VarType};
-use fnv_script::{decode, FunctionTable, Program};
+use fnv_script::{decode_unit, FunctionTable, Program};
 use fnv_sim::extract::Issues;
 use fnv_sim::{FormId, RefTable};
 use rayon::prelude::*;
@@ -26,6 +26,11 @@ pub struct Compiled {
     pub raw: usize,
     /// [`ScriptUnit::key`], built once in [`Compiled::new`] (#1389).
     key: Arc<str>,
+    /// Whether this unit is enabled for attached quest/object/effect execution and
+    /// script-inspection queries. Defaults to `true` in [`Compiled::new`] for direct
+    /// synthetic fixtures and runtime-compiled units; [`GameData::build`] sets it from
+    /// `SCHR.flags & 1 != 0` for loaded `SCPT` records.
+    enabled: bool,
 }
 
 impl Compiled {
@@ -39,7 +44,7 @@ impl Compiled {
     /// for #1389]. Such a change would have to build a new `Compiled`.
     pub fn new(unit: ScriptUnit, program: Program, raw: usize) -> Self {
         let key: Arc<str> = Arc::from(unit.key());
-        Compiled { unit, program, raw, key }
+        Compiled { unit, program, raw, key, enabled: true }
     }
 
     /// `<plugin>|<owner label>` ([`ScriptUnit::key`]).
@@ -55,6 +60,13 @@ impl Compiled {
 
     pub fn has_block(&self, event: u16) -> bool {
         self.program.blocks.iter().any(|b| b.event == event)
+    }
+
+    /// Whether this unit is enabled for attached execution and inspection queries
+    /// (`SCHR.flags & 1 != 0` for loaded `SCPT` records; `true` for synthetic/runtime
+    /// units built directly via [`Compiled::new`]).
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     /// Whether the script calls `IsAnimPlaying` anywhere (#5795): Fallout 3's
@@ -2448,7 +2460,7 @@ impl GameData {
         let compiled: Vec<Compiled> = all_units
             .into_par_iter()
             .map(|unit| {
-                let dec = decode(&unit.bytes, &d.table);
+                let dec = decode_unit(&unit, &d.table);
                 let raw = dec.report.raw_total();
                 Compiled::new(unit, dec.program, raw)
             })
@@ -2549,12 +2561,9 @@ impl GameData {
                 d.read_issues.merge(r.read_issues);
                 match &sig {
                     b"SCPT" => {
-                        // SCHR flag "Enabled" clear: the script does not run [documented: xEdit
-                        // SCHR flags; hypothesis: what a disabled script does, logic-fields.md
-                        // §2]. One master script has it clear (l38upgradeGunRack01SCRIPT).
-                        if let Some(&u) = unit_of.get(&UnitOwner::Script { form: id.0 }).filter(|&&u| units[u].unit.header.flags & 1 != 0) {
-                            d.scripts.insert(id, u);
-                        }
+                        // Populated after `source_compile::apply` so source-only (`comp_sz == 0`)
+                        // `Begin Function` UDFs are admitted identically in both `build` and
+                        // `build_the_long_way`.
                     }
                     b"QUST" => {
                         if let Some(mut q) = r.quest {
@@ -2819,6 +2828,22 @@ impl GameData {
         }
         d.table = table;
         d.source_units.extend(crate::source_compile::apply(&mut units, recompiled, &mut d.issues));
+        for (u, c) in units.iter_mut().enumerate() {
+            if let UnitOwner::Script { form } = c.unit.owner {
+                // SCHR flag "Enabled" clear: non-UDF scripts do not run [documented: xEdit
+                // SCHR flags; hypothesis: what a disabled script does, logic-fields.md
+                // §2]. One master script has it clear (l38upgradeGunRack01SCRIPT).
+                // Real plugins save `Begin Function` UDFs with `SCHR.flags == 0` (compiled
+                // `SCDA` or source-only `SCTX` with `comp_sz == 0`); admit them to
+                // `d.scripts` so `Call` and event handlers can invoke them, while marking
+                // `c.enabled` from `flags & 1 != 0` so `enabled_script` / `script_of_base` /
+                // `run_blocks` still require `flags & 1 != 0` for attached ticking.
+                c.enabled = c.unit.header.flags & 1 != 0;
+                if c.enabled || c.has_block(fnv_script::ir::FUNCTION_BLOCK) {
+                    d.scripts.insert(FormId(form), u);
+                }
+            }
+        }
         d.units = units;
         clock.lap("source compile results put in");
         for stages in d.need_stages.values_mut() {
@@ -2954,10 +2979,10 @@ impl GameData {
         })
     }
 
-    /// The SCPT a base form or quest runs, if it is a compiled script.
+    /// The SCPT a base form or quest runs, if it is an enabled compiled script.
     pub fn script_of_base(&self, base: FormId) -> Option<FormId> {
         let s = *self.form_script.get(&base)?;
-        self.scripts.contains_key(&s).then_some(s)
+        self.enabled_script(s).map(|_| s)
     }
 
     /// Whether a reference placed with `base`, which has no script of its own, may run
@@ -2976,6 +3001,11 @@ impl GameData {
 
     pub fn script(&self, script: FormId) -> Option<&Compiled> {
         self.scripts.get(&script).map(|&u| &self.units[u])
+    }
+
+    /// The SCPT if its `SCHR` "Enabled" flag (`flags & 1 != 0`) is set.
+    pub fn enabled_script(&self, script: FormId) -> Option<&Compiled> {
+        self.script(script).filter(|u| u.is_enabled())
     }
 
     /// The file names of the plugins that hold `form`, defining it or overriding it, in
@@ -4822,6 +4852,13 @@ mod unit_key_tests {
         }
         let c = Compiled::new(unit("FalloutNV.esm", UnitOwner::QuestStage { form: 0x0010_4C1C, stage: 10, entry: 0 }), Program::default(), 0);
         assert_eq!(c.key(), "FalloutNV.esm|QUST 0x00104C1C stage 10 entry 0");
+    }
+
+    #[test]
+    fn compiled_new_defaults_enabled_to_true_for_direct_fixtures() {
+        let c = Compiled::new(unit("Fixture.esm", UnitOwner::Script { form: 0x900 }), Program::default(), 0);
+        assert_eq!(c.unit.header.flags, 0);
+        assert!(c.is_enabled());
     }
 }
 

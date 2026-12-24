@@ -218,7 +218,7 @@ fn start_graph(data: &GameData) -> BTreeMap<FormId, BTreeSet<FormId>> {
         }
     };
     for (q, def) in &data.quests {
-        scan(*q, def.script.and_then(|s| data.scripts.get(&s).copied()), &mut out);
+        scan(*q, def.script.and_then(|s| data.scripts.get(&s).copied()).filter(|&u| data.units[u].is_enabled()), &mut out);
         for entries in def.stages.values() {
             for e in entries {
                 scan(*q, e.unit, &mut out);

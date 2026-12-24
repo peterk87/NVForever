@@ -436,7 +436,8 @@ fn capture_optional_section_warnings<R>(f: impl FnOnce() -> R) -> (R, Vec<String
 
 fn warn_dropped_optional_section(section_name: &'static str, reason: &str) {
     let msg = format!("save: warning: dropping optional section {section_name}: {reason}");
-    eprintln!("{msg}");
+    // Not `eprintln!`: it panics when stderr is a pipe whose reader has gone (#8657).
+    let _ = writeln!(std::io::stderr(), "{msg}");
     #[cfg(test)]
     OPTIONAL_SECTION_TEST_WARNINGS.with(|slot| {
         if let Some(buf) = slot.borrow_mut().as_mut() {

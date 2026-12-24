@@ -57,6 +57,8 @@ const SHOW_BARTER_MENU: u16 = 0x1173;
 const SET_PLAYER_TEAMMATE: u16 = 0x11C5;
 const GET_ITEM_COUNT: u16 = 47;
 const GET_ACTOR_VALUE: u16 = 14;
+const GET_STAGE: u16 = 58;
+const GET_IN_SAME_CELL: u16 = 32;
 const SPEECH: u32 = 43;
 
 fn u32b(v: u32) -> Vec<u8> {
@@ -100,6 +102,33 @@ fn speaks_well() -> Subrecord {
     sub(b"CTDA", d)
 }
 
+/// A condition on the subject (the speaker): `function param <cmp> value`, `cmp` the CTDA's
+/// type byte (0x00 equal, 0x60 greater or equal).
+fn on_speaker(cmp: u8, value: f32, function: u16, param: u32) -> Subrecord {
+    let mut d = vec![cmp, 0, 0, 0];
+    d.extend(value.to_le_bytes());
+    d.extend(function.to_le_bytes());
+    d.extend([0, 0]);
+    d.extend(param.to_le_bytes());
+    d.extend([0u8; 4]);
+    d.extend(0u32.to_le_bytes());
+    d.extend([0u8; 4]);
+    sub(b"CTDA", d)
+}
+
+/// The greeting's conditions ([`Opts`]).
+fn hello_conds(needs_key: bool, story: bool) -> Vec<Subrecord> {
+    let mut c = Vec::new();
+    if needs_key {
+        c.push(carries(KEY));
+    }
+    if story {
+        c.push(on_speaker(0x60, 10.0, GET_STAGE, QC));
+        c.push(on_speaker(0x00, 1.0, GET_IN_SAME_CELL, FormId::PLAYER_REF.0));
+    }
+    c
+}
+
 fn info(id: u32, flags: u16, text: &str, conds: Vec<Subrecord>, end: Vec<Subrecord>) -> Vec<u8> {
     let trdt = [u32b(0), u32b(50), vec![0; 4], vec![1, 0, 0, 0], u32b(0), vec![0; 4]].concat();
     let mut s = vec![sub(b"DATA", vec![0, 0, flags as u8, (flags >> 8) as u8]), sub(b"QSTI", u32b(QC))];
@@ -136,10 +165,14 @@ struct Opts {
     farewell: bool,
     /// The clerk is a companion: a hire line whose result is `ClerkREF.SetPlayerTeammate 1`.
     companion: bool,
+    /// The greeting is a story step's (#8918, Trudy's in Ghost Town Gunfight): said once the
+    /// quest is at stage 10, to a player in the clerk's cell (`GetStage QClerk >= 10`,
+    /// `GetInSameCell PlayerRef == 1`, both on the clerk).
+    hello_story: bool,
 }
 
 fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion } = o;
+    let Opts { hello_flags, trade, submenu, hello_needs_key, intercom, no_repair, farewell, companion, hello_story } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let qust = record(
         b"QUST",
@@ -170,7 +203,7 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     let top_level = 2u8;
     let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], unit(0, &[], &[], &[]))) } else { Vec::new() };
     let dial = [
-        topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(I_HELLO, hello_flags, "Welcome", if hello_needs_key { vec![carries(KEY)] } else { vec![] }, unit(0, &[], &[], &[]))),
+        topic(GREETING, "GREETING", topic_type::TOPIC, 0, info(I_HELLO, hello_flags, "Welcome", hello_conds(hello_needs_key, hello_story), unit(0, &[], &[], &[]))),
         topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, info(I_BYE, info_flag::GOODBYE, "Bye", vec![], unit(0, &[], &[], &[]))),
         topic(T_DELIVER, "TestDeliver", topic_type::TOPIC, top_level, info(I_DELIVER, 0, "Here is the key", vec![carries(KEY)], deliver)),
         topic(T_CHAT, "TestChat", topic_type::TOPIC, top_level, info(I_CHAT, 0, "Nice weather", vec![], unit(0, &[], &[], &[]))),
@@ -799,6 +832,45 @@ fn an_npc_a_script_walks_is_measured_where_it_is_drawn() {
 }
 
 #[test]
+fn a_drawn_npc_is_in_the_host_players_space_whatever_cell_the_world_state_keeps() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let (space, at) = host.space_pos(clerk()).unwrap();
+    // The engine draws the host's space even when the world's state has no place for the host
+    // player and still keeps the clerk in a cell of another space (the AI walked it out of an
+    // interior and has not said so yet).
+    assert_eq!(host.space_pos(FormId::PLAYER_REF), None, "the world's state has no place for the host player");
+    host.world.get(clerk()).unwrap().cell = Some(FormId(0x0000_0201));
+    assert_ne!(host.space_pos(clerk()).map(|s| s.0), Some(space), "the world's state has it elsewhere");
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach), "by the world's state alone it is in another space");
+    host.party.talks.clear();
+    host.party.drawn_space = Some(space);
+    host.party.drawn.insert(clerk(), at);
+    let r = open(&mut host, guest, &[]);
+    assert!(matches!(r.then, Then::Choices { .. }), "drawn beside the guest in the host's drawn space: within reach: {:?}", r.then);
+}
+
+#[test]
+fn an_undrawn_follower_is_measured_where_it_is_simulated() {
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let (old, at) = host.space_pos(clerk()).unwrap();
+    let space = FormId(0x1234_5678);
+    host.party.spots.insert(1, (space, at));
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach));
+    host.party.talks.clear();
+    host.party.undrawn.insert(clerk(), (space, [at[0] + 100.0, at[1], at[2]]));
+    let r = open(&mut host, guest, &[]);
+    assert!(matches!(r.then, Then::Choices { .. }), "simulated beside the guest: {:?}", r.then);
+    host.party.talks.clear();
+    host.party.undrawn.insert(clerk(), (space, [at[0] + 500.0, at[1], at[2]]));
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach));
+    host.party.talks.clear();
+    host.party.undrawn.insert(clerk(), (old, at));
+    assert_eq!(open(&mut host, guest, &[]).then, Then::Refused(Refusal::OutOfReach));
+}
+
+#[test]
 fn a_guest_with_no_place_known_is_told_so_and_not_that_it_is_out_of_reach() {
     let f = fixture();
     let (mut host, _) = host_with_guest(&f, 50.0);
@@ -1214,4 +1286,43 @@ fn a_party_guest_sends_a_companions_hire_line_over_the_companions_wire() {
     // The host runs it as the companions' wire does: the guest leads the clerk.
     assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
     assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+/// #8918: a story greeting the host gives a guest beside the NPC while the host stands
+/// elsewhere. Its quest condition reads the host's quest (the shared story); its condition on
+/// the player's place reads the guest, the player of that talk, so the guest is greeted
+/// though the host is in another cell. The host's own talk still reads the host's place.
+#[test]
+fn a_guest_beside_the_npc_gets_its_story_greeting_while_the_host_is_away() {
+    let f = fixture_opts(Opts { hello_story: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(0x201));
+    assert!(host.set_stage(FormId(QC), 10));
+    let r = open(&mut host, guest, &[]);
+    assert_eq!(r.lines.first().map(|l| l.1), Some(FormId(I_HELLO)), "greeted: {r:?}");
+    host.party_leave(1);
+    assert_eq!(host.party.acting_at, None, "the guest's place is the player's only for its request");
+    assert_eq!(host.select_line(clerk(), Some(FormId::PLAYER_REF), FormId(GREETING)), None, "the host is not in the clerk's cell: its own talk is not greeted so");
+    let why = host.why_nothing_to_say(clerk(), Some(FormId::PLAYER_REF), FormId(GREETING));
+    assert!(why.contains(&hello_id()) && why.contains("GetInSameCell") && !why.contains("GetStage"), "{why}");
+}
+
+/// #8918: the quest side of the same greeting is the host's: before its stage, a guest beside
+/// the NPC has nothing to say from it, and the refusal names the condition that held it back.
+#[test]
+fn a_story_greeting_waits_for_the_hosts_quest_and_says_which_condition_held_it() {
+    let f = fixture_opts(Opts { hello_story: true, no_repair: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let r = open(&mut host, guest, &[]);
+    assert_eq!(r.then, Then::Refused(Refusal::NothingToSay), "{r:?}");
+    let why = host.why_nothing_to_say(clerk(), Some(FormId::PLAYER_REF), FormId(GREETING));
+    assert!(why.starts_with("1 line(s) of") && why.contains(&hello_id()) && why.contains("GetStage"), "{why}");
+    assert!(host.set_stage(FormId(QC), 10));
+    let r = open(&mut host, guest, &[]);
+    assert_eq!(r.lines.first().map(|l| l.1), Some(FormId(I_HELLO)), "at stage 10: {r:?}");
+}
+
+/// The greeting's FormID as the refusal's log line writes it.
+fn hello_id() -> String {
+    FormId(I_HELLO).to_string()
 }

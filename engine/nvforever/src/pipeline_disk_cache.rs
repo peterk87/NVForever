@@ -843,10 +843,38 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
             save_list(&list, &file, at_screen_end);
         }
     });
-    if let Err(e) = spawned {
-        disk.writing.store(false, Relaxed);
-        warn!("pipeline cache: could not start save thread: {e}");
+    match spawned {
+        // Kept for `wait_for_save`: one save at a time (`writing`), so the handle replaced
+        // here is of a save that has ended.
+        Ok(thread) => *SAVE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(thread),
+        Err(e) => {
+            disk.writing.store(false, Relaxed);
+            warn!("pipeline cache: could not start save thread: {e}");
+        }
     }
+}
+
+/// The last save thread started (`nvf-pipeline-cache-save`), for [`wait_for_save`].
+static SAVE: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(None);
+
+/// The longest the exit waits for a save under way [our choice: the driver cache's contents
+/// are capped at `MAX_DRIVER_BYTES`; a save that has not ended by then is lost, which costs
+/// only the next run's compiles, as every file is written through `write_replacing`].
+pub const SAVE_LIMIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Wait, at most [`SAVE_LIMIT`], for a save thread still running at exit (#8480): it makes
+/// a driver call (`get_data`) and writes the cache files, so it is waited for before the
+/// device-polling thread and Streamline stop and the process ends (`main` after `App::run`,
+/// handoff.rs `end_now`). Nothing when no save ran. Running out is logged
+/// (exit_wait.rs); the files are then left as they were (`write_replacing` renames a
+/// finished temporary file only, so no half-written cache is kept).
+pub fn wait_for_save() {
+    wait_for(&SAVE, SAVE_LIMIT);
+}
+
+fn wait_for(save: &std::sync::Mutex<Option<std::thread::JoinHandle<()>>>, limit: std::time::Duration) -> bool {
+    let thread = save.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    thread.is_none_or(|t| crate::exit_wait::join_within(t, limit, "the pipeline cache save thread"))
 }
 
 /// Clears a flag when dropped.
@@ -953,6 +981,28 @@ fn write_parts_replacing(file: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// #8480: the exit waits for a save still running, and no longer than its limit.
+    #[test]
+    fn the_exit_waits_for_a_running_save_within_a_limit() {
+        use std::sync::{mpsc, Mutex};
+        use std::time::Duration;
+        let none = Mutex::new(None);
+        assert!(super::wait_for(&none, Duration::ZERO), "no save ran: nothing to wait for");
+
+        let ending = Mutex::new(Some(std::thread::spawn(|| std::thread::sleep(Duration::from_millis(5)))));
+        assert!(super::wait_for(&ending, Duration::from_secs(10)));
+        assert!(ending.lock().unwrap().is_none(), "waited for once");
+
+        let (release, held) = mpsc::channel::<()>();
+        let stuck = Mutex::new(Some(std::thread::spawn(move || {
+            let _ = held.recv();
+        })));
+        let began = Instant::now();
+        assert!(!super::wait_for(&stuck, Duration::from_millis(30)));
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        drop(release);
+    }
+
     fn wait_for_startup_reads(app: &App) {
         let give_up = Instant::now() + std::time::Duration::from_secs(5);
         while !PipelineDiskCachePlugin.ready(app) {

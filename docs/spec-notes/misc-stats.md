@@ -78,6 +78,7 @@ names]. Locations Discovered also counts the map markers found (`found_markers`)
 | Disintegrations | AttachAshPile turns an actor the player killed to ash or goo [hypothesis: by the name; ash-piles.md §3] | `Game::attach_ash_pile` |
 | Times Slept | a sleep starts in the wait menu (not a wait; a sleep already passing that is lengthened does not count again) [hypothesis] | `Game::begin_rest` |
 | Items Crafted | a recipe is made (one per make, whatever it yields) [hypothesis] | `nvf-play` crafting |
+| Weapon Modifications | the player attaches a mod to a weapon from the Pip-Boy's mod menu: one per successful attach; taking a mod off, or an attach that fails (the mod or the weapon's unit gone), counts nothing [hypothesis: by the name; observer check 9231-weapon-modifications-stat]. Mod flags a script sets and the mods an NPC's weapon is given count nothing [hypothesis, same] | `Game::player_attach_weapon_mod` (`fnv_game::player_weapon_mods`), called by `nvf-play` Pip-Boy mod menu |
 | Items Repaired | the player repairs an item from the Pip-Boy (a vendor's repair does not count) [hypothesis] | `nvf-play` Pip-Boy repair |
 | Barter Amount Traded | an accepted trade: the caps that changed hands [hypothesis: not the goods' value] | `nvf-play` menu |
 | Roulette / Blackjack Games Played | a spin is paid; a blackjack hand is dealt | `nvf-play` roulette, blackjack |
@@ -88,7 +89,7 @@ names]. Locations Discovered also counts the map markers found (`found_markers`)
 
 **Not counted** (only ModPCMiscStat changes them): Weapons Created, Sandman Kills,
 Paralyzing Punches, Robots Disabled, Corpses Eaten, Mysterious Stranger Visits, Miss
-Fortunate Occurrences, Dismembered Limbs (no dismemberment), Weapon Modifications. "Days passed" is not a statistic of the list; it is
+Fortunate Occurrences, Dismembered Limbs (no dismemberment). "Days passed" is not a statistic of the list; it is
 the GameDaysPassed global.
 
 ## 4. The Pip-Boy

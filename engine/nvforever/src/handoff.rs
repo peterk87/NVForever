@@ -66,6 +66,10 @@
 //! hands over like the return to the main menu, and gives the new run the reason
 //! (`--load-refused`) for its message box.
 //!
+//! Adaptive quality's step in force goes on in the new run (`--adaptive-quality-step`,
+//! quality_governor.rs, #8572), so the picture does not go back to the rows' full values
+//! after each load and step down again a little later.
+//!
 //! A timed run (`--run-seconds`) keeps its limit across the hand-over: the new run is given
 //! the seconds left ([`Budget`]), and a run whose time is up ends instead of handing over
 //! (log: `load: the run's time (--run-seconds) is up: the run ends ...`) [design, #6186].
@@ -555,6 +559,20 @@ fn remove_driving_aids(command: &mut std::process::Command, keys: impl IntoItera
     }
 }
 
+/// The new run's stderr (#8657). A run the launcher started writes its stderr into the
+/// launcher's pipe ([`fnv_install::LAUNCHER_STDERR_ENV`]), which the launcher reads only
+/// until this run's process ends; a new run that inherited it would write into a pipe nobody
+/// reads [observed: crash signature `panic-ee1695f37bd50b42`, 0.10.0: `failed printing to
+/// stderr: The pipe is being closed`]. It gets no stderr instead (its lines are all in its
+/// run log, crash.rs) and no mark, so its own handoff passes the same on. Any other stderr
+/// (a terminal, the smoke runner's log file) is inherited as before.
+#[cfg(not(target_os = "android"))]
+fn not_the_launchers_pipe(command: &mut std::process::Command, launcher_pipe: bool) {
+    if launcher_pipe {
+        command.env_remove(fnv_install::LAUNCHER_STDERR_ENV).stderr(std::process::Stdio::null());
+    }
+}
+
 /// Where the save starts, for the loading screen's picture.
 fn destination_of(r: &LoadRequest, here: nvf_play::Location) -> Option<fnv_world::loadscreen::Destination> {
     let f = fnv_save::read_header(&r.path).ok()?;
@@ -630,6 +648,7 @@ fn ready_file() -> PathBuf {
 pub fn leave(
     (mut asked, mut to_menu, mut refused): (MessageReader<LoadRequest>, MessageReader<nvf_play::pause::MainMenuRequest>, MessageReader<nvf_play::save::LoadRefused>),
     (writes, hold, run_time): (Res<SaveWrites>, Option<Res<crate::coop::HoldLeave>>, Option<Res<RunTime>>),
+    governor: Option<Res<crate::quality_governor::Governor>>,
     mut handoff: ResMut<Handoff>,
     (mut cover, mut uncover): (MessageWriter<CoverRequest>, MessageWriter<Uncover>),
     #[cfg(not(target_os = "android"))]
@@ -699,6 +718,7 @@ pub fn leave(
                 let mut args = new_run_args(&keep, r.as_ref(), None, &file);
                 args.truncate(args.len() - 2);
                 args.extend(handoff.1.iter().map(|why| format!("--load-refused={why}")));
+                args.extend(crate::quality_governor::carry_args(governor.as_deref()));
                 match crate::android::restart(&args) {
                     Ok(()) => { *h = Leaving::HandedOver(None); }
                     Err(error) => { warn!("load: {error}; staying"); uncover.write(Uncover); }
@@ -711,6 +731,8 @@ pub fn leave(
                     with_run_seconds(&mut args, left);
                 }
                 args.extend(handoff.1.iter().map(|why| format!("--load-refused={why}")));
+                // Adaptive quality's step goes on in the new run (quality_governor.rs, #8572).
+                args.extend(crate::quality_governor::carry_args(governor.as_deref()));
                 std::env::current_exe()
                     .map_err(|e| format!("cannot find this program to start it again: {e}"))
                     .and_then(|exe| {
@@ -719,6 +741,7 @@ pub fn leave(
                         // The whole line, so a report shows what the new run was given (#1903).
                         info!("load: the new run's command line: {} {}", exe.display(), args.join(" "));
                         remove_driving_aids(&mut cmd, std::env::vars_os().map(|(key, _)| key));
+                        not_the_launchers_pipe(&mut cmd, std::env::var_os(fnv_install::LAUNCHER_STDERR_ENV).is_some());
                         cmd.spawn().map_err(|e| format!("could not start {}: {e}", exe.display()))
                     })
             };
@@ -817,6 +840,9 @@ fn end_now(world: &mut World) {
     };
     if let Some(file) = handed_over {
         crate::frame_telemetry::finish_for_exit(world);
+        // A pipeline-cache save still running makes driver calls: waited for, with a
+        // limit, as in `main` (#8480).
+        crate::pipeline_disk_cache::wait_for_save();
         // Before Streamline's shutdown, as in `main`: no Vulkan call alongside it.
         crate::gpu_poll::stop();
         crate::dlss::end_now(world, "the run hands over to a new one");
@@ -1457,6 +1483,8 @@ pub mod cover;
 
 #[cfg(test)]
 mod death_smoke_tests;
+#[cfg(all(test, not(target_os = "android")))]
+mod stderr_pipe_tests;
 
 #[cfg(test)]
 mod tests {

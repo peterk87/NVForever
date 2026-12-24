@@ -1142,11 +1142,14 @@ fn geometry_from_heights(ui: &Ui, p: &Paths, list: TileId, heights: &[f64], sele
     let base_row = if base_row.is_finite() { base_row } else { tallest };
     // The EFF list is as high as its rows, for the file to centre [documented: the file; hypothesis:
     // run07's bar heights], up to what its area holds; the rest is cut, as on the hand-built page.
+    // A file that places the rows below the list's own top (a mod's heading over them, #8719) has
+    // that lead added, so a list that crops still takes in row 0 [design].
     let (visible, height) = match p.tab {
         TabPaths::Status(st) => {
             let area = num(ui, st.container, "height");
-            let most = if tallest > 0.0 && area > 0.0 { ((area / tallest).floor() as usize).max(1) } else { heights.len().max(1) };
-            (most, heights.len().min(most) as f64 * tallest)
+            let lead = effect_lead(ui, list);
+            let most = if tallest > 0.0 && area > 0.0 { (((area - lead) / tallest).floor().max(0.0) as usize).max(1) } else { heights.len().max(1) };
+            (most, heights.len().min(most) as f64 * tallest + if heights.is_empty() { 0.0 } else { lead })
         }
         _ => list_window(ui, list, base_row),
     };
@@ -1202,6 +1205,15 @@ fn geometry_from_heights(ui: &Ui, p: &Paths, list: TileId, heights: &[f64], sele
         .map_or((-1.0, 0.0), |&(h, ry)| (ry - scroll_px, h));
     let rows = if status { places.iter().map(|&(h, y)| (h, y - scroll_px)).collect() } else { places };
     Ok(Geometry { rows, list: height, highlight: box_at, desc_bound, visible, top, shown, counts })
+}
+
+/// How far below the EFF list's top the file places its first row: that row's `y` past the `_y`
+/// this code writes (0 on the first row), none when the file places it at or above the top. The
+/// vanilla-shaped template's `y` is its `_y` alone, so none there [design, #8719: a mod's layout
+/// that puts a heading over the rows is a hypothesis from the report's log].
+fn effect_lead(ui: &Ui, list: TileId) -> f64 {
+    let first = ui.tile(list).children.iter().copied().find(|&c| ui.is_live(c) && ui.tile(c).get("listindex").is_some_and(|v| v.num() == 0.0));
+    first.map_or(0.0, |row| (num(ui, row, "y") - num(ui, row, "_y")).max(0.0))
 }
 
 fn write_geometry(ui: &mut Ui, p: &Paths, list: TileId, rows: &[MadeRow], g: &Geometry, counted: &mut Vec<(TileId, f64)>) {
@@ -3103,6 +3115,37 @@ mod tests {
         run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).expect("VUI+ EFF rows stay on tiles");
         assert!(t.pieces.iter().any(|p| matches!(&p.look, Look::Text { string, .. } if string == "Well Rested")));
         assert!(t.pieces.iter().any(|p| matches!(&p.look, Look::Text { string, .. } if string == "+10% XP")));
+    }
+
+    /// #8719: a UI mod's EFF list that crops its rows and places them below its own top, here by
+    /// 50 units, as for a heading over them [design: layouts built from the report's log, "row 0
+    /// is not shown", not the mod's file, which is not at hand]. Sized from the rows alone, the
+    /// list's window ended above row 0 and the page fell back to the hand-drawn one, losing the
+    /// mod's other entries; the window now takes in that lead, and the rows show. Two crops: the
+    /// list's and each row's own `clips` (row 0's crop came to nothing, so no words: the report's
+    /// "is not shown"), and the list's `clipwindow` (row 0's words lay outside it: "does not fit").
+    #[test]
+    fn eff_rows_placed_below_the_list_top_stay_on_tiles() {
+        for crop in [("<clips>&true;</clips>", "<width>180</width><clips>&true;</clips>"), ("<clipwindow>&true;</clipwindow>", "")] {
+            let modded = |x: &str| {
+                x.replace(r#"<hotrect name="TestEffect"><height>40</height>
+        <y><add src="me()" trait="_y"/></y>"#, &format!(r#"<hotrect name="TestEffect"><height>40</height>{}
+        <y><add src="me()" trait="_y"/><add>50</add></y>"#, crop.1))
+                    .replace(r#"<hotrect name="stats_effects_container"><x>0</x><y>0</y><width>180</width>"#, &format!(r#"<hotrect name="stats_effects_container"><x>0</x><y>0</y><width>180</width>{}"#, crop.0))
+            };
+            let (mut ui, mut v, mut t) = (tree_changed(modded), view(), status_tiles());
+            let mut s = status_snap();
+            s.effects = vec![crate::pipboy::stats::model::EffectLine { name: "Well Rested".into(), text: "+10% XP".into() }];
+            v.status = 2;
+            run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).expect("EFF rows below the list's top stay on tiles");
+            assert!(t.pieces.iter().any(|p| matches!(&p.look, Look::Text { string, .. } if string == "Well Rested")), "{crop:?}");
+            let list = status_paths(&ui).effects;
+            assert_eq!(num(&ui, list, "height"), 90.0, "one row of 40 below a lead of 50");
+            // Two rows: the area of 112 holds the lead and one of them; the second is cut, as ever.
+            s.effects.push(crate::pipboy::stats::model::EffectLine { name: "Fed".into(), text: "".into() });
+            run_tab(&mut ui, &s, &mut v, STATUS_TAB, &mut t).expect("a second row past the area is cut, not refused");
+            assert_eq!(t.written.geometry.as_ref().unwrap().visible, 1);
+        }
     }
 
     /// #9475: the EFF list scrolls by the model's first line (the wheel's and the right stick's,

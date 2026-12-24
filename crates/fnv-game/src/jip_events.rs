@@ -227,7 +227,16 @@ pub struct MainLoop {
     pub delay: u64,
     /// 1 game mode, 2 menu mode, 8 removed on load [documented].
     pub flags: u32,
-    pub due: u64,
+    /// Frames of its own mode still to count before it runs: counted down only on the
+    /// frames its flags select, so a menu held open pauses a game-mode callback where it
+    /// stood instead of making every such callback due at once (#8763) [hypothesis: the
+    /// page says "every `delay` frames" in the selected mode and does not say whether
+    /// frames of the other mode count; counting them phase-locked staggered callbacks
+    /// onto one frame after each menu].
+    pub left: u64,
+    /// The frame it was (re)armed on: a callback registered earlier in the same tick
+    /// as the main-loop pass is not counted down in that pass.
+    armed: u64,
     pub(crate) seq: u64,
 }
 
@@ -420,7 +429,8 @@ impl Game<'_> {
             on,
             delay,
             flags,
-            due: self.frame + delay,
+            left: delay,
+            armed: self.frame,
             seq,
         });
         if let Some(registrar) = registrar {
@@ -450,6 +460,11 @@ impl Game<'_> {
             );
             false
         });
+        // The countdowns carried over the load keep their stagger; the frame they were
+        // armed on belongs to the old game's clock.
+        for m in &mut callbacks {
+            m.armed = self.frame;
+        }
         self.jip.handlers = handlers;
         self.jip.main_loop = callbacks;
         self.jip.restore_session_registrars(registrars, seq);
@@ -996,11 +1011,19 @@ impl Game<'_> {
             (true, true) => 3,
         };
         let frame = self.frame;
+        // Only the frames of a callback's own mode count towards its delay (#8763).
+        let mut ready = Vec::new();
+        for m in self.jip.main_loop.iter_mut().filter(|m| m.flags & want != 0 && m.armed != frame) {
+            m.left = m.left.saturating_sub(1);
+            if m.left == 0 {
+                ready.push(m.seq);
+            }
+        }
         let due: Vec<(MainLoop, Option<Arc<Registrar>>)> = self
             .jip
             .main_loop
             .iter()
-            .filter(|m| m.due <= frame && m.flags & want != 0)
+            .filter(|m| ready.contains(&m.seq))
             .map(|m| (m.clone(), self.jip.registrars.get(&m.seq).cloned()))
             .collect();
         // Main-loop callbacks observe the single-frame delta, not accumulated time across
@@ -1008,7 +1031,8 @@ impl Game<'_> {
         let seconds = self.stateless_udf_seconds();
         for (m, registrar) in due {
             for x in self.jip.main_loop.iter_mut().filter(|x| x.func == m.func && x.on == m.on) {
-                x.due = frame + x.delay;
+                x.left = x.delay;
+                x.armed = frame;
             }
             let on = m.on.unwrap_or(FormId::PLAYER_REF);
             let ctx = RunCtx { self_ref: Some(on), ..RunCtx::default() };

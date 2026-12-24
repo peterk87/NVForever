@@ -8,7 +8,7 @@ env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_NEAR = "00103E58", NVF_P
 args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 18
 expect = [
-  { re = 'activate 0x00103E58 .*: the player drinks from it', count = 5, label = "five sips: four held, one of the four taps" },
+  { re = 'activate 0x00103E58 .*: the player drinks from it', count = 5, known_failing = "each drink is now played to its end, about 3 s, with the controls held, as observed in the original (#8582, #8933, idles.md section 16): the 3.5 s hold gives 2 sips, not 4 one a second. The pace here was a hypothesis (#5896)", label = "five sips: four held, one of the four taps" },
   { re = 'activate 0x00103E58 .*: Activate held, the player drinks again', count = 3, label = "the hold drinks on, once a second" },
 ]
 forbid = [

@@ -182,7 +182,7 @@ pub fn specular_levels(colour: impl Fn(Vec3, u32) -> Vec3) -> Vec<Vec<u8>> {
                         let c = colour(world_direction(face, s, t), level);
                         for v in [c.x, c.y, c.z, 1.0] {
                             let v = if v.is_finite() { v.max(0.0) } else { 0.0 };
-                            bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                            bytes.extend_from_slice(&half_bytes(v));
                         }
                     }
                 }
@@ -249,6 +249,17 @@ struct Fade {
     seconds: f32,
 }
 
+/// The largest finite half float (IEEE 754 binary16).
+const HALF_MAX: f32 = 65504.0;
+
+/// `v`'s RGBA16F bytes, always a finite half: a value that is not finite is written as 0 and one
+/// past the half's range is held at its largest (#8336; `half` turns it into an infinity, which
+/// the trilinear reads and the cube's blend would carry into the picture).
+fn half_bytes(v: f32) -> [u8; 2] {
+    let v = if v.is_finite() { v.clamp(-HALF_MAX, HALF_MAX) } else { 0.0 };
+    half::f16::from_f32(v).to_le_bytes()
+}
+
 /// The RGBA16F bytes of every level as floats, in order.
 fn decode_levels(levels: &[Vec<u8>]) -> Vec<f32> {
     levels.iter().flat_map(|b| b.as_chunks::<2>().0.iter().map(|h| half::f16::from_le_bytes(*h).to_f32())).collect()
@@ -262,7 +273,7 @@ fn blend_levels(from: &[f32], to: &[f32], w: f32, shape: &[Vec<u8>]) -> Vec<Vec<
         .map(|level| {
             let mut bytes = Vec::with_capacity(level.len());
             for v in values.by_ref().take(level.len() / 2) {
-                bytes.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                bytes.extend_from_slice(&half_bytes(v));
             }
             bytes
         })

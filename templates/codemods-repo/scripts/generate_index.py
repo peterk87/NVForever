@@ -514,7 +514,8 @@ def package(folder, info, component, output, fnvtool):
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
         if fnvtool is not None:
-            subprocess.run([str(fnvtool), "codemod", "check", str(staged)], check=True)
+            # --game-files refuses a package that holds any of the game's own files.
+            subprocess.run([str(fnvtool), "codemod", "check", str(staged), "--game-files"], check=True)
         with zipfile.ZipFile(output, "x") as archive:
             for name in sorted(files):
                 entry = zipfile.ZipInfo(name)

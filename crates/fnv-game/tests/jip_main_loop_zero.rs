@@ -664,7 +664,8 @@ fn main_loop_supports_scpt_arrow_lambda_sgmlc_alias_delay_and_menu_flags() {
     g.tick();
     assert_eq!(g.world.global(COUNTER).unwrap(), 11.0);
 
-    // Frame 5 (back to game mode): OwnedLoopFn is overdue (due=4 <= 5) and runs (+1).
+    // Frame 5 (back to game mode): OwnedLoopFn's countdown paused in the menu frame with
+    // one game frame left, which is this one (+1) (#8763).
     g.close_menu();
     g.tick();
     assert_eq!(g.world.global(COUNTER).unwrap(), 12.0);

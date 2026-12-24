@@ -568,8 +568,12 @@
       "label": "pod opened"
     },
     {
-      "op": "advance_seconds",
-      "seconds": 21
+      "op": "wait_quest",
+      "quest": "L38TimerQuest",
+      "field": "var.open",
+      "value": 1,
+      "max_frames": 1800,
+      "label": "chamber open"
     },
     {
       "op": "terminal",

@@ -110,7 +110,7 @@ kept equal to `fnv_install::Config::to_ini` by a test). The game reads and write
 player's. Every way a smoke launch still differs from a player's start, and why, is listed in
 `DIFFERENCES` in `tools/smoke/smoke/player.py`.
 
-The checks every change runs before it is pushed are in [CLAUDE.md](../CLAUDE.md).
+The checks every change runs before it is pushed are in [AGENTS.md](../AGENTS.md).
 Dependencies and the reasons for each: [design/dependencies.md](design/dependencies.md)
 and [adr/](adr/).
 

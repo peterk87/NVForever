@@ -119,16 +119,18 @@ pub fn bsa_names(files: &[String]) -> Vec<String> {
 
 /// Loose files in `incoming` that an enabled mod already has.
 pub fn clashes_with(incoming: &[String], enabled: &[(&str, &[String])]) -> Vec<String> {
-    let mut out = Vec::new();
-    for file in incoming {
-        let key = file.replace('\\', "/").to_ascii_lowercase();
-        for (mod_name, files) in enabled {
-            if files.iter().any(|f| f.replace('\\', "/").eq_ignore_ascii_case(&key)) {
-                out.push(format!("{file}  (also in {mod_name})"));
-                break;
+    let key = |file: &str| file.replace('\\', "/").to_ascii_lowercase();
+    // Each new file's key, and the first enabled mod found to have it: one pass over the new
+    // files and one over the installed ones.
+    let mut owners: HashMap<String, Option<&str>> = incoming.iter().map(|f| (key(f), None)).collect();
+    for (mod_name, files) in enabled {
+        for file in *files {
+            if let Some(owner) = owners.get_mut(&key(file)) {
+                owner.get_or_insert(mod_name);
             }
         }
     }
+    let mut out: Vec<String> = incoming.iter().filter_map(|file| owners[&key(file)].map(|mod_name| format!("{file}  (also in {mod_name})"))).collect();
     out.sort();
     out.dedup();
     out
@@ -769,5 +771,25 @@ mod tests {
         assert!(n <= 2);
         assert!(newest_history(&dir).is_some());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clash_names_the_first_enabled_mod_that_has_the_file() {
+        let list = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let first = list(&[r"Meshes\A.nif", "meshes/a.nif", "textures/c.dds"]);
+        let second = list(&["MESHES/a.NIF", "textures/b.dds", "Textures\\C.dds"]);
+        let incoming = list(&["meshes/a.nif", "Textures\\B.dds", "textures/c.dds", "textures/c.dds", "meshes/A.nif", "new.txt"]);
+        let got = clashes_with(&incoming, &[("First", &first), ("Second", &second)]);
+        assert_eq!(
+            got,
+            [
+                "Textures\\B.dds  (also in Second)",
+                "meshes/A.nif  (also in First)",
+                "meshes/a.nif  (also in First)",
+                "textures/c.dds  (also in First)",
+            ]
+        );
+        assert!(clashes_with(&incoming, &[]).is_empty());
+        assert!(clashes_with(&[], &[("First", &first)]).is_empty());
     }
 }

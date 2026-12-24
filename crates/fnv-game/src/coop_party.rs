@@ -31,8 +31,11 @@
 //!   go to every player as they always do. What the guest says of its character (S.P.E.C.I.A.L.,
 //!   skills, karma, perks, reputations: [`Traits`], [`Game::party_set_traits`]) stands for the
 //!   player's the same way, within the game's ranges: a skill check reads the guest's, not the
-//!   host's. Everything else of the host's character (level, equipment, health) is the host's
-//!   and is not swapped: a condition on it reads the host's. **Known gap**: a result
+//!   host's. A condition on where the player is (its cell, its distance) reads the guest's
+//!   actor ([`Game::party_place_of`], #8918). Everything else of the host's character (level,
+//!   equipment, health) is the host's and is not swapped: a condition on it reads the host's.
+//!   A refused opening (`NothingToSay`) is logged with the conditions that held each greeting
+//!   back (`Game::why_nothing_to_say`). **Known gap**: a result
 //!   script's change to the guest's karma, reputations or perks is made on the stand-in and
 //!   put back with the swap, so it is lost (it reaches neither character); carrying it back in
 //!   the reply is a follow-up.
@@ -281,6 +284,10 @@ pub struct PartyState {
     pub on: bool,
     /// The host: a guest's items stand for the player's while this is set.
     pub acting: Option<u8>,
+    /// The host: the acting guest's actor in this world, while a request of its runs
+    /// ([`Game::party_open`], [`Game::party_pick`]): a condition on where the player is
+    /// reads that actor's place ([`Game::party_place_of`]).
+    pub acting_at: Option<FormId>,
     /// The host: what each guest said of its character (skills, S.P.E.C.I.A.L., karma, perks).
     pub traits: BTreeMap<u8, Traits>,
     /// The host: where each guest is by its own word (space, feet), from the pose the host heard
@@ -292,6 +299,13 @@ pub struct PartyState {
     /// the actor's place in the world's state, which can lag behind an actor a script walks.
     /// The guests are shown the drawn place, so the check measures what the guest sees.
     pub drawn: BTreeMap<FormId, [f32; 3]>,
+    /// The host: the space (interior cell or worldspace) that [`PartyState::drawn`] is drawn in,
+    /// set by the engine (`nvf_play::coop_party`) from `PhysState::location` whenever `drawn` is
+    /// filled. The reach checks take it before the player's or actor's space in the world's state.
+    pub drawn_space: Option<FormId>,
+    /// The host's actors simulated undrawn around the guests (space: interior cell or worldspace; feet).
+    /// The engine fills this each time it shares them, for the reach checks.
+    pub undrawn: BTreeMap<FormId, (FormId, [f32; 3])>,
     /// The host: while a guest acts, its values that stand for the player's (`functions::actor`).
     pub stats: Option<BTreeMap<u16, f64>>,
     /// The host: each guest's conversation.
@@ -703,13 +717,28 @@ impl Game<'_> {
             tracing::info!("party mode: no place is known for guest {guest} (no pose heard, actor {at:?} not placed)");
             return Err(Refusal::NoPlace);
         };
-        let to = self.space_pos(place).map(|(space, at)| (space, self.party.drawn.get(&place).copied().unwrap_or(at)));
+        // A drawn place is in the space the engine draws (`party.drawn_space`), else the host
+        // player's space in the world's state, else the actor's own space. Between script turns
+        // the engine's game holds an empty world stand-in, so the player has no place there, and
+        // the world's state can keep an actor the AI walks out of one cell in the cell it left
+        // (Sunny walking the player out of the Prospector Saloon still stood in the saloon by it,
+        // so a guest beside her at the campfire was out of reach [observed: player's log,
+        // 0.10.0]). An actor the host does not draw is where the host simulates it round the
+        // guests (`party.undrawn`): the world's state only moves a guest's follower when its
+        // leader changes space, so out in the world it keeps a place it left long ago
+        // [observed: player's log, 0.10.0].
+        let (to, source) = if let Some(&feet) = self.party.drawn.get(&place) {
+            (self.party.drawn_space.or_else(|| self.space_pos(FormId::PLAYER_REF).map(|(space, _)| space)).or_else(|| self.space_pos(place).map(|(space, _)| space)).map(|space| (space, feet)), "drawn")
+        } else if let Some(&spot) = self.party.undrawn.get(&place) {
+            (Some(spot), "simulated")
+        } else {
+            (self.space_pos(place), "in the world's state")
+        };
         if within(Some(from), to, reach) {
             return Ok(());
         }
         let told = if self.party.spots.contains_key(&guest) { "its pose" } else { "its actor" };
-        let drawn = if self.party.drawn.contains_key(&place) { "drawn" } else { "in the world's state" };
-        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?} ({drawn}): out of reach ({reach})");
+        tracing::info!("party mode: guest {guest} is at {from:?} ({told}), {place} is at {to:?} ({source}): out of reach ({reach})");
         Err(Refusal::OutOfReach)
     }
 
@@ -740,6 +769,8 @@ impl Game<'_> {
         self.party.talks.remove(&guest);
         self.party_echo_stop(guest);
         let mut lines = Vec::new();
+        let mut why = None;
+        self.party.acting_at = at;
         let (started, conv, items_after) = self.party_swap(guest, items, None, |g| {
             // A script's scene is not held by the story gate, nor is a guest's talk: the
             // guest is where the NPC is.
@@ -767,15 +798,56 @@ impl Game<'_> {
                 // have without Party mode (`Game::guest_opening`).
                 g.party_services_talk(speaker, through);
             }
+            // Refused: what held each line back, judged as the guest's talk was (its items,
+            // its character, its place) (#8918).
+            if let (Err(e), None) = (&r, &g.dialogue) {
+                why = Some(g.party_why_refused(actor, topic, e));
+            }
             r
         });
+        self.party.acting_at = None;
         match started {
             r if conv.is_some() || (r.is_ok() && !lines.is_empty()) => {
                 let then = self.party_then(guest, conv, speaker);
                 self.party_echo(guest, speaker, at, &lines);
                 Reply { lines, then, items: items_after }
             }
-            _ => Reply::refused(Refusal::NothingToSay),
+            r => {
+                let why = why.unwrap_or_else(|| format!("{r:?}, no line said"));
+                tracing::info!("party mode: {} has nothing to say to guest {guest}: {why}", self.data.name(speaker));
+                Reply::refused(Refusal::NothingToSay)
+            }
+        }
+    }
+
+    /// Why the host's `actor` opened no conversation of `topic` (none: the greeting) for the
+    /// acting guest, `refused` being what the opening said: the line the dialogue debugger
+    /// gives (`Game::why_nothing_to_say`) when the actor had no line, else `refused` alone
+    /// (not there, unconscious …). Run inside [`Game::party_swap`].
+    fn party_why_refused(&mut self, actor: FormId, topic: Option<FormId>, refused: &str) -> String {
+        let (speaker, through) = self.talker(actor);
+        let Some(topic) = topic.or(self.data.greeting) else { return refused.to_string() };
+        if !refused.contains("has no line") {
+            return refused.to_string();
+        }
+        // As the opening chose: IsActorTalkingThroughActivator holds while the lines are judged.
+        let outer = std::mem::replace(&mut self.talking_through, through.map(|t| (speaker, t)));
+        let why = self.why_nothing_to_say(speaker, Some(FormId::PLAYER_REF), topic);
+        self.talking_through = outer;
+        why
+    }
+
+    /// The reference whose place a condition on `r`'s place reads (GetInCell, GetDistance,
+    /// GetInSameCell …): while a guest's request runs on the host, a condition on the
+    /// player's place reads that guest's actor ([`PartyState::acting_at`]), the player of
+    /// that talk; anything else, and a script's own call, reads `r` [design: the guest stands
+    /// for the player as its items and character do (module notes); the original has one
+    /// player, who is always where its conversation is; #8918]. A guest actor the world has
+    /// no place for leaves the player's.
+    pub(crate) fn party_place_of(&self, in_condition: bool, r: FormId) -> FormId {
+        match self.party.acting_at {
+            Some(a) if in_condition && r == FormId::PLAYER_REF && self.party.acting.is_some() && self.cell_of(a).is_some() => a,
+            _ => r,
         }
     }
 
@@ -810,6 +882,7 @@ impl Game<'_> {
         let before = talk.conv.lines;
         self.party_echo_stop(guest);
         let mut lines = Vec::new();
+        self.party.acting_at = at;
         let (picked, conv, items_after) = self.party_swap(guest, items, Some(talk.conv), |g| {
             // Still sayable for what the guest carries now (a key item may have gone).
             if !g.can_say(actor, Some(FormId::PLAYER_REF), info) {
@@ -824,6 +897,7 @@ impl Game<'_> {
                 Err(_) => Err(Refusal::NotAvailable),
             }
         });
+        self.party.acting_at = None;
         match picked {
             Ok(()) => {
                 let then = self.party_then(guest, conv, talk.speaker);

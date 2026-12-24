@@ -109,6 +109,10 @@ jobs:
           targets: wasm32-wasip2
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          # Only main saves (#8815): a pull request's cache is readable by no other pull request
+          # and evicts main's from the repo's 10 GB; pull requests restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Core tests
         run: cargo test --workspace --release --locked
       # The Rust SDK template end to end (#7222 nit 5): build the checked-in
@@ -168,6 +172,9 @@ jobs:
           # The Bevy side (viewer and game) is its own workspace
           # (docs/adr/0002-engine-workspace-and-world-rendering.md).
           workspaces: engine -> target
+          # Only main saves (#8815): a pull request's cache is readable by no other pull request
+          # and evicts main's from the repo's 10 GB; pull requests restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       # On 2026-12-02, 9 of about 125 runs of this job lost their hosted runner at 57-65
@@ -237,6 +244,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine -> target
+          # Only main saves (#8815): a pull request's cache is readable by no other pull request
+          # and evicts main's from the repo's 10 GB; pull requests restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
@@ -278,6 +288,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine -> target
+          # Only main saves (#8815): a pull request's cache is readable by no other pull request
+          # and evicts main's from the repo's 10 GB; pull requests restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
@@ -315,6 +328,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine -> target
+          # Only main saves (#8815): a pull request's cache is readable by no other pull request
+          # and evicts main's from the repo's 10 GB; pull requests restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       - name: Engine clippy
@@ -340,6 +356,9 @@ jobs:
           workspaces: |
             . -> target
             engine -> target
+          # Only main saves (#8815): a pull request's cache is readable by no other pull request
+          # and evicts main's from the repo's 10 GB; pull requests restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Core clippy (Windows)
         run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
       - name: Engine clippy (Windows)
@@ -367,6 +386,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine -> target
+          # Only main saves (#8815): a pull request's cache is readable by no other pull request
+          # and evicts main's from the repo's 10 GB; pull requests restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Play library tests (Windows-only paths)
         run: cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support -- script_cursor script_input::mcm_page_tests script_switches os_key_layout mem_status clipboard cjk_font full_screen_key pause::fos_import codemods::m3b_tests::codemod_ui_xml stewie_profile_controls
         working-directory: engine

@@ -667,8 +667,9 @@ sources, and the solid cores' following, which since #4290 runs at all times for
 ("Solid cores of blended shapes": what it costs and draws with the light off). Switching the
 row off in play logs the transition (`no longer wanted by the row`, medium_air_demand.rs) and the
 render side then releases its volumes and buffers; the pipelines asked for and a sampler stay for the next
-time, as does which materials were found animated and which textures solid. A weather fade's cadence is
-the clouds' alone (`sky::fade_cadence`): the light without them changes nothing of it. Code:
+time, as does which materials were found animated and which textures solid. The drawn weather fade's
+cadence is the clouds' alone (`sky::fade_cadence`): the light without them changes nothing of it (the
+game's fade takes the clock's half-minute steps whatever is drawn, #5492). Code:
 `engine/nvforever/src/medium_air.rs` (the pure maths, the aids, the tune file, the gate and the
 log line; CPU mirrors and tests), `medium_air_demand.rs` (the switch), `medium_air_light.rs`
 (the main world's side: the tune file, the sunlit share, the gate), `medium_air_grid.rs` with

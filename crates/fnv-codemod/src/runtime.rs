@@ -2228,7 +2228,37 @@ impl Host {
         let added: Vec<_> = plan.order.iter().filter(|id| !self.gameplay_active(id)).cloned().collect();
         let selected = Plan { order: added.clone(), disabled: BTreeMap::new(), warnings: Vec::new() };
         let failed = self.load_plan_in_game(discovery, &selected, vfs, game);
-        for id in added.iter().filter(|id| !failed.contains_key(*id)) {
+        self.deliver_late_game_loaded(&added, &failed, game);
+        Some(failed)
+    }
+
+    /// Stop every guest and load `plan` from `discovery` again, in the plan's own order
+    /// (developer mode's refresh, #8186): changes of order, replaced packages and new ones
+    /// apply. Saved storage and each mod's instance generation carry on. Returns the mods
+    /// that failed to load; the others run.
+    pub fn restart_plan_in_game(
+        &mut self,
+        discovery: &Discovery,
+        plan: &Plan,
+        vfs: Option<&Vfs>,
+        game: &mut Game<'_>,
+    ) -> BTreeMap<String, String> {
+        self.saved = self.retire_all_in_game(game);
+        self.mods.clear();
+        self.registry = Registry::default();
+        let failed = self.load_plan_in_game(discovery, plan, vfs, game);
+        self.deliver_late_game_loaded(&plan.order, &failed, game);
+        failed
+    }
+
+    /// The game-loaded notification for mods that started during a running game.
+    fn deliver_late_game_loaded(
+        &mut self,
+        ids: &[String],
+        failed: &BTreeMap<String, String>,
+        game: &mut Game<'_>,
+    ) {
+        for id in ids.iter().filter(|id| !failed.contains_key(*id)) {
             if self.mods.iter().find(|m| m.id == *id).and_then(|m| m.gameplay.as_ref())
                 .is_some_and(|tier| GuestCall::GameLoaded.is_exported(tier))
             {
@@ -2236,7 +2266,6 @@ impl Host {
             }
             self.deliver_game_loaded_to(game, id);
         }
-        Some(failed)
     }
 
     /// Deliver the restored game's lifecycle notification in load order.

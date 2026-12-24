@@ -3,8 +3,8 @@
 //! 0xCFFFFFFF); its run log only showed a 30 s gap, with nothing to say what the main thread
 //! was doing.
 //!
-//! A thread of its own watches the frame count the main loop raises each frame ([`tick`],
-//! in `Last`). When it has not moved for [`STALL_SECS`], the thread logs once that the main
+//! A thread of its own watches the frame count the main loop raises each frame ([`frame`],
+//! in `Last`). When it has not moved for the applicable timeout, the thread logs once that the main
 //! loop has drawn no frame since, and, once a run, asks the exit watcher (exit_watch.rs, a
 //! process of its own) for a minidump of the game: it writes `<run log>.hang`, holding the
 //! dump's path. The watcher writes the dump from outside, as native_crash.rs names a native
@@ -19,9 +19,9 @@
 //! called from a separate process if at all possible"]. Writing the request file and the
 //! log line can wait on such a lock too; then only this thread waits.
 //!
-//! A load that keeps the main loop from drawing for longer than [`STALL_SECS`] is logged
-//! and dumped as a stall too; the dump stays on the player's PC unless the run then ends
-//! uncleanly.
+//! [design] Save restoration and scripts can take more than ten seconds at startup.
+//! Start watching only once the first frame arrives. Allow a minute after frames
+//! one and two and while loading is active.
 //!
 //! A run that dumped on a stall and later crashes natively has one dump file for both (the
 //! same `crash-<stamp>-<pid>.dmp` path): the crash's wins. native_crash.rs opens the path
@@ -38,12 +38,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-/// How long the main loop may draw no frame before it is a stall [our choice: longer than
-/// any frame a running game has (the loading screen draws), well under the 30 s report].
+/// Seconds without a frame before reporting a stall during normal gameplay.
 pub const STALL_SECS: f32 = 10.0;
 
-/// The frames drawn so far.
-static FRAMES: AtomicU64 = AtomicU64::new(0);
+/// [design] Allow a minute after frames one and two or during an active load.
+const LOAD_STALL_SECS: f32 = 60.0;
+
+/// Publish the count and loading flag together so the watch sees one complete frame.
+/// Only the main loop writes this. The low bit records the loading screen.
+static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 
 /// The request file's name for a run log: `<run log>.hang`.
 pub fn request_path(log: &Path) -> PathBuf {
@@ -59,11 +62,6 @@ pub fn install(log: &Path, dump: PathBuf) {
     }
     let request = request_path(log);
     let _ = std::thread::Builder::new().name("nvf-stall-watch".into()).spawn(move || watch(&request, &dump));
-}
-
-/// One frame drawn (a `Last` system).
-pub fn tick() {
-    FRAMES.fetch_add(1, Ordering::Relaxed);
 }
 
 /// What the watch says when frames stop and when they come again, by the frame count.
@@ -84,16 +82,17 @@ enum Turn {
 }
 
 impl Watch {
-    fn look(&mut self, frames: u64, now: Instant) -> Option<Turn> {
+    fn look(&mut self, frames: u64, loading: bool, now: Instant) -> Option<Turn> {
         if frames != self.seen {
             self.seen = frames;
             let lasted = self.since.replace(now).map(|t| now.duration_since(t).as_secs_f32());
             return std::mem::take(&mut self.stalled).then(|| Turn::Over(lasted.unwrap_or(0.0)));
         }
-        // Before the first frame: the start's own loading, not a stall.
+        // The first observed frame starts the clock.
         let since = self.since?;
+        let limit = if frames <= 2 || loading { LOAD_STALL_SECS } else { STALL_SECS };
         let gap = now.duration_since(since).as_secs_f32();
-        (!self.stalled && gap >= STALL_SECS).then(|| {
+        (!self.stalled && gap >= limit).then(|| {
             self.stalled = true;
             Turn::Stalled(gap)
         })
@@ -104,8 +103,9 @@ fn watch(request: &Path, dump: &Path) {
     let mut w = Watch::default();
     loop {
         std::thread::sleep(Duration::from_millis(500));
-        let frames = FRAMES.load(Ordering::Relaxed);
-        match w.look(frames, Instant::now()) {
+        let heartbeat = HEARTBEAT.load(Ordering::Relaxed);
+        let frames = heartbeat >> 1;
+        match w.look(frames, heartbeat & 1 != 0, Instant::now()) {
             Some(Turn::Stalled(gap)) => {
                 let ask = cfg!(windows) && !std::mem::replace(&mut w.asked, true);
                 let asked = ask && std::fs::write(request, dump.as_os_str().to_string_lossy().as_bytes()).is_ok();
@@ -124,9 +124,16 @@ fn watch(request: &Path, dump: &Path) {
     }
 }
 
-/// [`tick`], and the test aid's sleep.
-pub fn frame(mut aid: Local<Option<Option<(f32, f32)>>>, mut first: Local<Option<Instant>>) {
-    tick();
+/// One frame drawn in Last, and the test aid's sleep.
+pub fn frame(
+    screen: Option<Res<nvf_play::loading::Loading>>,
+    state: Option<Res<State<nvf_play::PlayState>>>,
+    mut aid: Local<Option<Option<(f32, f32)>>>,
+    mut first: Local<Option<Instant>>,
+) {
+    let loading = screen.is_some_and(|s| s.active()) || state.is_some_and(|s| *s.get() == nvf_play::PlayState::Loading);
+    let frames = (HEARTBEAT.load(Ordering::Relaxed) >> 1) + 1;
+    HEARTBEAT.store((frames << 1) | u64::from(loading), Ordering::Relaxed);
     let start = *first.get_or_insert_with(Instant::now);
     let at = aid.get_or_insert_with(|| {
         let v = std::env::var("NVF_PLAY_TEST_STALL").ok()?;
@@ -147,17 +154,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cold_start_has_no_timeout_before_the_first_frame() {
+        let start = Instant::now();
+        let mut w = Watch::default();
+        assert_eq!(w.look(0, false, start), None);
+        assert_eq!(w.look(0, false, start + Duration::from_secs(120)), None);
+        assert_eq!(w.look(1, false, start + Duration::from_secs(121)), None);
+    }
+
+    #[test]
+    fn startup_and_loading_allow_slow_frames_but_report_hard_hangs() {
+        let start = Instant::now();
+        for (frames, loading) in [(1, false), (2, false), (80, true)] {
+            let mut w = Watch::default();
+            assert_eq!(w.look(frames, loading, start), None);
+            assert_eq!(w.look(frames, loading, start + Duration::from_secs(11)), None);
+            assert_eq!(w.look(frames, loading, start + Duration::from_secs(59)), None);
+            assert_eq!(w.look(frames, loading, start + Duration::from_secs(61)), Some(Turn::Stalled(61.0)));
+        }
+    }
+
+    #[test]
+    fn gameplay_restores_the_ten_second_limit_when_loading_ends() {
+        let start = Instant::now();
+        let mut w = Watch::default();
+        assert_eq!(w.look(20, true, start), None);
+        assert_eq!(w.look(20, true, start + Duration::from_secs(11)), None);
+        assert_eq!(w.look(21, false, start + Duration::from_secs(12)), None);
+        assert_eq!(w.look(21, false, start + Duration::from_secs(23)), Some(Turn::Stalled(11.0)));
+    }
+
+    #[test]
     fn a_stall_is_told_once_and_its_end_with_its_length() {
         let t0 = Instant::now();
         let at = |s: f32| t0 + Duration::from_secs_f32(s);
         let mut w = Watch::default();
-        assert_eq!(w.look(0, at(30.0)), None, "before the first frame: the start's loading");
-        assert_eq!(w.look(1, at(31.0)), None);
-        assert_eq!(w.look(1, at(31.0 + STALL_SECS - 0.5)), None, "not yet");
-        assert_eq!(w.look(1, at(31.0 + STALL_SECS)), Some(Turn::Stalled(STALL_SECS)));
-        assert_eq!(w.look(1, at(60.0)), None, "told once");
-        assert_eq!(w.look(2, at(61.0)), Some(Turn::Over(30.0)));
-        assert_eq!(w.look(3, at(61.1)), None, "frames as usual");
+        assert_eq!(w.look(0, false, at(30.0)), None, "before the first frame: the start's loading");
+        assert_eq!(w.look(3, false, at(31.0)), None);
+        assert_eq!(w.look(3, false, at(31.0 + STALL_SECS - 0.5)), None, "not yet");
+        assert_eq!(w.look(3, false, at(31.0 + STALL_SECS)), Some(Turn::Stalled(STALL_SECS)));
+        assert_eq!(w.look(3, false, at(60.0)), None, "told once");
+        assert_eq!(w.look(4, false, at(61.0)), Some(Turn::Over(30.0)));
+        assert_eq!(w.look(5, false, at(61.1)), None, "frames as usual");
     }
 
     #[test]

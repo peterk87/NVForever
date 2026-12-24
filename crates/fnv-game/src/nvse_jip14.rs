@@ -600,8 +600,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // Whether the actor wobbles its gun [documented: ToggleNoGunWobble, alias
         // SetNoGunWobble, "0/1"]: 1, or no argument as the page's example, no wobble; 0
         // the wobble again (see docs/spec-notes/jip-last-14.md §3). The catalogue's
-        // parameter has no name and does not reach here yet (a follow-up): every call
-        // switches the wobble off.
+        // parameter has no name; the compiler takes it all the same (#9158).
         "setnogunwobble" => {
             let Some(r) = subject else { return Some(Ok(zero)) };
             if num(args, 0).unwrap_or(1.0) != 0.0 {

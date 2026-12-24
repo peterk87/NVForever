@@ -23,9 +23,9 @@ fn zip_has_sorted_mod_manager_paths_and_reproducible_bytes() {
     fs::write(folder.join("ui/target/file"), "build artifact").unwrap();
     fs::write(folder.join(".git/config"), "repository metadata").unwrap();
     fs::write(folder.join("config.toml"), "enabled = true").unwrap();
-    package(&folder, None).unwrap();
+    package(&folder, None, None).unwrap();
     let first = fs::read(tmp.path().join("hello.zip")).unwrap();
-    package(&folder, None).unwrap();
+    package(&folder, None, None).unwrap();
     assert_eq!(first, fs::read(tmp.path().join("hello.zip")).unwrap());
     let mut zip = zip::ZipArchive::new(io::Cursor::new(first)).unwrap();
     assert_eq!(
@@ -58,7 +58,7 @@ fn package_refuses_traversal_and_ui_directory_links() {
     let manifest = folder.join("codemod.toml");
     let original = fs::read_to_string(&manifest).unwrap();
     fs::write(&manifest, original.replace("mod.wasm", "../outside.wasm")).unwrap();
-    assert!(package(&folder, None).is_err());
+    assert!(package(&folder, None, None).is_err());
     assert!(!tmp.path().join("hello.zip").exists());
     fs::write(manifest, original).unwrap();
     fs::write(outside.join("secret.xml"), b"outside").unwrap();
@@ -73,7 +73,7 @@ fn package_refuses_traversal_and_ui_directory_links() {
         .status()
         .unwrap()
         .success());
-    assert!(package(&folder, None).is_err());
+    assert!(package(&folder, None, None).is_err());
     assert!(!tmp.path().join("hello.zip").exists());
 }
 
@@ -143,7 +143,7 @@ fn package_includes_assets_and_reports_skipped() {
         fs::write(assets.join(name), b"left out").unwrap();
     }
     fs::write(assets.join(".cache/inner.glb"), b"hidden directory").unwrap();
-    let result = package(&folder, None).unwrap();
+    let result = package(&folder, None, None).unwrap();
     assert_eq!(result["entries"], 4);
     assert_eq!(
         result["skipped"],
@@ -191,7 +191,7 @@ fn package_over_limit_lists_largest_files() {
     let big = fs::File::create(assets.join("big.glb")).unwrap();
     big.set_len((MAX_PACKAGE_BYTES + 1) as u64).unwrap();
     drop(big);
-    let error = package(&folder, None).unwrap_err();
+    let error = package(&folder, None, None).unwrap_err();
     let message = format!("{error:#}");
     assert!(message.contains("largest files"), "{message}");
     assert!(message.contains("assets/big.glb"), "{message}");

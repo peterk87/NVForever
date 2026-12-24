@@ -545,19 +545,25 @@ pub fn sync_and_fold(
     let next_override = if state.layers.is_empty() && flash_rgb == [0.0; 3] {
         None
     } else {
-        let fog_base = sky.fog().unwrap_or((500.0, 10_000.0, 1.0));
-        let wind_bevy = crate::wind_dust::wind_velocity(&sky).unwrap_or(Vec2::ZERO);
+        // The fold starts from the weather by the game's fade, as a mod reads it (the snapshot
+        // below): its folded fog and wind are what the snapshot gives back, the same with the
+        // graphics rows on or off. A layer that patches a colour with a weight under 1 or a blend
+        // over the base so blends with the game's fade, which in a stretched fade runs up to 90 s
+        // ahead of the drawn one; the fields no layer patches follow the drawn fade [design, #5492:
+        // the pull request author's decision, 15 Dec 2026].
+        let fog_base = sky.game_fog().unwrap_or((500.0, 10_000.0, 1.0));
+        let wind_bevy = crate::wind_dust::game_wind_velocity(&sky).unwrap_or(Vec2::ZERO);
         let base = VanillaWeatherBase {
-            sky_zenith: sky.color(fnv_world::sky::ColorType::SkyUpper),
-            sky_horizon: sky.color(fnv_world::sky::ColorType::Horizon),
-            sky_lower: sky.color(fnv_world::sky::ColorType::SkyLower),
-            sun_color: sky.color(fnv_world::sky::ColorType::Sun),
+            sky_zenith: sky.game_color(fnv_world::sky::ColorType::SkyUpper),
+            sky_horizon: sky.game_color(fnv_world::sky::ColorType::Horizon),
+            sky_lower: sky.game_color(fnv_world::sky::ColorType::SkyLower),
+            sun_color: sky.game_color(fnv_world::sky::ColorType::Sun),
             sun_dir_game: sky.sun_dir_game(),
-            ambient_color: sky.color(fnv_world::sky::ColorType::Ambient),
-            directional_color: sky.color(fnv_world::sky::ColorType::Sunlight),
+            ambient_color: sky.game_color(fnv_world::sky::ColorType::Ambient),
+            directional_color: sky.game_color(fnv_world::sky::ColorType::Sunlight),
             fog_start: fog_base.0,
             fog_end: fog_base.1,
-            fog_color: sky.color(fnv_world::sky::ColorType::Fog),
+            fog_color: sky.game_color(fnv_world::sky::ColorType::Fog),
             cloud_color: sky.cloud_color_for(&sky.weather, 0),
             wind_game: [wind_bevy.x, -wind_bevy.y, 0.0],
         };
@@ -746,8 +752,10 @@ pub fn sync_and_fold(
 
     // Publish live effective weather state snapshot back to Phase2aBridge.
     if let Some(bridge) = bridge.as_deref() {
-        let fog_range = sky.fog().unwrap_or((0.0, 0.0, 0.0));
-        let wind_bevy = crate::wind_dust::wind_velocity(&sky).unwrap_or(Vec2::ZERO);
+        // The game's weather fade throughout: a mod sees the same with the graphics rows on or off
+        // [design, #5492: the pull request author's decisions, 15 Dec 2026, after the maintainer's decision on #8079].
+        let fog_range = sky.game_fog().unwrap_or((0.0, 0.0, 0.0));
+        let wind_bevy = crate::wind_dust::game_wind_velocity(&sky).unwrap_or(Vec2::ZERO);
         let eff_wind = sky
             .codemod_override
             .as_deref()

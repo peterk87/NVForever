@@ -1269,6 +1269,33 @@ pub fn menu_buttons(at: MenuAt) -> &'static [(GamepadButton, KeyCode)] {
     }
 }
 
+/// Where the menus are when one is open ([`menu_keys`]'s "in a menu": not playing, or the
+/// pause menu up), the game's top menu being `top`; `None` while playing.
+pub(crate) fn menu_open_at(state: Option<&State<crate::PlayState>>, paused: Option<&crate::pause::Paused>, top: Option<u16>, pages: &MenuPages) -> Option<MenuAt> {
+    let paused = paused.is_some_and(|p| p.0);
+    if paused {
+        Some(PAUSE_AT)
+    } else if state.is_some_and(|s| *s.get() != crate::PlayState::Playing) {
+        Some(pages.at(top))
+    } else {
+        None
+    }
+}
+
+/// The controller buttons an open menu takes for its keys ([`menu_keys`]: its own
+/// buttons, the shared D-pad, A, B, bumpers and triggers, and Start), and of those the
+/// ones that are the menu's own ([`menu_buttons_with`]; none for NVForever's pause menu,
+/// whose Mods page leaves the triggers to the mods' menus), for what scripts see of them
+/// (`crate::script_input`): a button the menu takes holds no game control there, and one
+/// the menu has for its own (the Pip-Boy's LT and RT, its pages) reads as up to the
+/// controller functions too [hypothesis, #9216; docs/spec-notes/ext-input.md §3b].
+pub(crate) fn menu_taken_buttons(at: MenuAt, wasd: bool) -> (Vec<GamepadButton>, Vec<GamepadButton>) {
+    let own: Vec<GamepadButton> = if at == PAUSE_AT { Vec::new() } else { menu_buttons_with(at, wasd).iter().map(|(b, _)| *b).collect() };
+    let mut taken: Vec<GamepadButton> = menu_buttons_with(at, wasd).iter().chain(ALWAYS.iter()).chain(IN_MENUS.iter()).map(|(b, _)| *b).collect();
+    taken.dedup();
+    (taken, own)
+}
+
 /// Press and release the keys the controller's buttons stand for, after the input
 /// systems have read the keyboard (so a menu sees a just-pressed key this frame). A key
 /// goes down only as its button does (a button still held from before, as after binding
@@ -1286,10 +1313,12 @@ pub(crate) fn menu_keys(
 ) {
     let waiting = listening.is_some_and(|l| l.0.is_some());
     let on = bindings.is_some_and(|b| b.device == crate::bindings::InputDevice::Controller) && !waiting;
-    let in_menu = state.is_some_and(|s| *s.get() != crate::PlayState::Playing) || paused.as_ref().is_some_and(|p| p.0);
+    let top = script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.top_menu());
+    let open = menu_open_at(state.as_deref(), paused.as_deref(), top, &pages);
+    let in_menu = open.is_some();
     let mut want: Vec<KeyCode> = Vec::new();
     if on {
-        let at = if paused.as_ref().is_some_and(|p| p.0) { PAUSE_AT } else { pages.at(script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.top_menu())) };
+        let at = open.unwrap_or_else(|| pages.at(top));
         // [design, #2312] Consume the opening edge as well as every modal frame.
         // The raw pad reader owns A/B and directions; no page/list action may leak.
         let panel = in_menu && at.code == Some(fnv_game::game::menus::INVENTORY) && at.tab != HELP_PAGE

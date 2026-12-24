@@ -1402,7 +1402,7 @@ impl Plugin for TweaksPlugin {
                 "tweak-special-points",
                 GROUP,
                 "S.P.E.C.I.A.L. Points",
-                "The total the S.P.E.C.I.A.L. menu lets the player share out (when no script set one); 40 changes nothing. (Stewie's Tweaks bCustomSpecialPoints)",
+                "The points the S.P.E.C.I.A.L. menu gives to share out, unless a script set another total; 40 changes nothing. (Stewie's Tweaks bCustomSpecialPoints)",
                 Slider::choice(
                     SPECIALS,
                     |w| choice_part(special_index(w.get_resource::<TweakSettings>().map_or(fnv_game::chargen::SPECIAL_POINTS, |t| t.game.special_points)), SPECIALS),

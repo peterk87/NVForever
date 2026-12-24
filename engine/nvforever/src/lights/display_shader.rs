@@ -13,7 +13,7 @@ pub(crate) const GAME_ATTENUATION: &str = "return saturate(1.0 - distanceSquare 
 pub(crate) const PHYSICAL_ATTENUATION: &str = "let u = distanceSquare * inverseRangeSquared;\n    let w = saturate(1.0 - u * u);\n    return (w * w) * (0.22 / (u + 0.09));";
 
 /// Desktop Filament perceptual roughness floor (the Physical lighting row) replacing mobile `0.089`.
-const ROUGHNESS_FLOOR_EDIT: (&str, &str) = (
+pub(crate) const ROUGHNESS_FLOOR_EDIT: (&str, &str) = (
     "    let clampedPerceptualRoughness = clamp(perceptualRoughness, 0.089, 1.0);",
     "    let clampedPerceptualRoughness = clamp(perceptualRoughness, 0.045, 1.0);",
 );

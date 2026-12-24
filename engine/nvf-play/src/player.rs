@@ -359,6 +359,8 @@ pub fn look_with(heading: f32, pitch: f32, delta: Vec2, sensitivity: f32, invert
 /// scripts' GetCameraMovement: about Z, then about X, in radians with the game's signs
 /// (`fnv_game::functions::senses::Senses::camera_movement`). Zero on a frame the input
 /// turned nothing; a script's own turn (SetAngle, such as B42 Recoil's kick) is never in it.
+/// While a script has looking disabled, the turn the input asked for ([`asked_turn`]), the
+/// view not turning (#8451).
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq)]
 pub struct LookTurn(pub [f32; 2]);
 
@@ -369,6 +371,14 @@ pub fn look_turn(before: (f32, f32), after: (f32, f32)) -> [f32; 2] {
     use std::f32::consts::{PI, TAU};
     let yaw = (after.0 - before.0 + PI).rem_euclid(TAU) - PI;
     [yaw, before.1 - after.1]
+}
+
+/// The turn a look input asks for (counts at a sensitivity, the vertical axis inverted or
+/// not), as [`look_turn`] gives it, without turning anything and without the pitch's
+/// limit: what GetCameraMovement reads while a script holds the view still (#8451).
+pub fn asked_turn(delta: Vec2, sensitivity: f32, invert_y: bool) -> [f32; 2] {
+    let dy = if invert_y { -delta.y } else { delta.y };
+    [delta.x * sensitivity, dy * sensitivity]
 }
 
 /// Tell the scripts the frame's look turn ([`LookTurn`]), after [`mouse_look`] set it.
@@ -1427,7 +1437,8 @@ type LookClocks<'w, 's> = (crate::pad::ActionPads<'w, 's>, Res<'w, Time>, Option
 /// Mouse look while the cursor is grabbed, or with a controller working the controls the
 /// right stick's (`crate::pad`); after the Toggle POV hold it circles the camera instead
 /// (control.rs). Not while a script has locked looking: the view stays where it is
-/// [documented: GECK wiki DisablePlayerControls, LookingFlag].
+/// [documented: GECK wiki DisablePlayerControls, LookingFlag], the input's turn still told
+/// to GetCameraMovement ([`LookTurn`], #8451).
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn mouse_look(
     motion: Res<AccumulatedMouseMotion>,
@@ -1464,11 +1475,12 @@ pub(crate) fn mouse_look(
     let grabbed = ios_capture.0 || without_focus.is_some();
     let playing = *state.get() == PlayState::Playing || look.is_some_and(|l| l.0);
     let mouse_delta = mouse_guard.filter(motion.delta, grabbed && playing, dialogue);
-    // Discard both incoming motion and the Smooth Camera remainder when a script
-    // locks looking. Neither should turn the player after the lock is released.
-    if locks.looking {
+    // Discard the Smooth Camera remainder when a script locks looking: nothing should
+    // turn the player after the lock is released. The frame's input still reaches the
+    // scripts' GetCameraMovement below, the view staying where it is (#8451).
+    let held = locks.looking;
+    if held {
         *smooth = Vec2::ZERO;
-        return;
     }
     // A zoomed conversation locks the view: the mouse moves only the cursor, even if the
     // capture has not caught up yet (`dialogue::sync_state` frees the pointer), and the
@@ -1534,7 +1546,7 @@ pub(crate) fn mouse_look(
     let delta = vertical_scaled(delta, bindings.vertical_sensitivity());
     // The player's tweak: the look eases after the mouse or stick, a cinematic camera;
     // not while aiming [design: docs/design/tweaks.md].
-    let smoothing = tweaks.as_ref().is_some_and(|t| t.smooth_look) && !control.aiming;
+    let smoothing = !held && tweaks.as_ref().is_some_and(|t| t.smooth_look) && !control.aiming;
     let delta = if smoothing {
         *smooth += delta;
         let out = *smooth * (1.0 - (-time.delta_secs() * SMOOTH_LOOK_RATE).exp());
@@ -1581,6 +1593,16 @@ pub(crate) fn mouse_look(
         (delta, s, bindings.invert_y)
     };
     if !grabbed || !playing || delta == Vec2::ZERO {
+        return;
+    }
+    // Looking locked by a script (DisablePlayerControls): the view does not turn, but the
+    // scripts still read the turn the input asked for, as mods that steer something else
+    // with the mouse while the view is held do (HipControl's weapon editor, #8451)
+    // [hypothesis: observer check 8451-get-camera-movement-while-looking-disabled].
+    if held {
+        if let Some(t) = turned.as_deref_mut() {
+            t.0 = asked_turn(delta, s, inv);
+        }
         return;
     }
     // A conversation's zoom as it eases out: the picture moves as far as it does unzoomed.
@@ -3106,6 +3128,117 @@ mod tests {
         app.update();
         let player = app.world().resource::<Player>();
         assert!(player.heading > 1.0 && player.pitch < 0.0);
+    }
+
+    /// The frame's look turn [`mouse_look`] leaves for the scripts' GetCameraMovement.
+    fn told_turn(app: &App) -> [f32; 2] {
+        app.world().resource::<LookTurn>().0
+    }
+
+    fn near_turn(a: [f32; 2], b: [f32; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6
+    }
+
+    /// HipControl's editor (#8451): a script disables looking (and, with it, other
+    /// controls) and steers the weapon with GetCameraMovement. The view stays still and
+    /// the scripts still read the mouse's turn, with the signs of a free look.
+    #[test]
+    fn a_script_held_look_still_tells_the_mouse_turn_to_get_camera_movement() {
+        for locks in [
+            crate::control::ControlLocks::from_flags([false, true, false, true, true, false, false]),
+            crate::control::ControlLocks::ALL,
+        ] {
+            for inverted in [false, true] {
+                let mut app = consumable_look_app(true);
+                app.init_resource::<LookTurn>().insert_resource(locks);
+                app.world_mut().resource_mut::<Bindings>().invert_y = inverted;
+                app.update();
+                let player = app.world().resource::<Player>();
+                assert_eq!((player.heading, player.pitch), (1.0, 0.0), "the view does not turn");
+                let down = if inverted { -0.05 } else { 0.05 };
+                assert!(near_turn(told_turn(&app), [0.1, down]), "{locks:?} inverted {inverted}: {:?}", told_turn(&app));
+
+                // No motion the next frame: nothing told.
+                app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::ZERO;
+                app.update();
+                assert_eq!(told_turn(&app), [0.0; 2]);
+
+                // Left and up: the mirror image.
+                app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::new(-10.0, -5.0);
+                app.update();
+                assert!(near_turn(told_turn(&app), [-0.1, -down]), "{:?}", told_turn(&app));
+                let player = app.world().resource::<Player>();
+                assert_eq!((player.heading, player.pitch), (1.0, 0.0));
+            }
+        }
+    }
+
+    /// The held turn is the turn the same input makes with looking free, and the pitch's
+    /// limit does not cut it (the view is not where the turn would take it).
+    #[test]
+    fn the_held_turn_matches_the_free_turn_and_ignores_the_pitch_limit() {
+        let mut free = consumable_look_app(false);
+        free.init_resource::<LookTurn>();
+        free.update();
+        let mut held = consumable_look_app(true);
+        held.init_resource::<LookTurn>();
+        held.update();
+        assert!(near_turn(told_turn(&held), told_turn(&free)), "{:?} vs {:?}", told_turn(&held), told_turn(&free));
+
+        // Looking all the way down: free, the clamp leaves no pitch turn; held, the
+        // input's turn is told whole.
+        for app in [&mut free, &mut held] {
+            app.world_mut().resource_mut::<Player>().pitch = -MAX_PITCH;
+            app.update();
+        }
+        assert!(told_turn(&free)[1].abs() < 1e-6, "{:?}", told_turn(&free));
+        assert!(near_turn(told_turn(&held), [0.1, 0.05]), "{:?}", told_turn(&held));
+    }
+
+    /// The Smooth Camera tweak does not spread a held look over later frames: the whole
+    /// turn is told on the frame of the input, and nothing is left over after the lock.
+    #[test]
+    fn a_held_look_is_told_unsmoothed_and_leaves_no_remainder() {
+        let mut app = consumable_look_app(true);
+        app.init_resource::<LookTurn>()
+            .insert_resource(crate::tweaks::TweakSettings { smooth_look: true, ..default() });
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        assert!(near_turn(told_turn(&app), [0.1, 0.05]), "{:?}", told_turn(&app));
+        app.world_mut().resource_mut::<crate::control::ControlLocks>().looking = false;
+        app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::ZERO;
+        app.update();
+        assert_eq!(told_turn(&app), [0.0; 2]);
+        let player = app.world().resource::<Player>();
+        assert_eq!((player.heading, player.pitch), (1.0, 0.0));
+    }
+
+    /// A controller's right stick, looking held: the stick's turn is told, the view stays.
+    #[test]
+    fn a_script_held_look_tells_the_right_stick_turn() {
+        use bevy::input::gamepad::{Gamepad, GamepadAxis};
+        let mut app = consumable_look_app(true);
+        app.init_resource::<LookTurn>();
+        app.world_mut().resource_mut::<AccumulatedMouseMotion>().delta = Vec2::ZERO;
+        app.world_mut().resource_mut::<Bindings>().device = crate::bindings::InputDevice::Controller;
+        let mut pad = Gamepad::default();
+        pad.analog_mut().set(GamepadAxis::RightStickX, 0.8);
+        pad.analog_mut().set(GamepadAxis::RightStickY, -0.6);
+        app.world_mut().spawn(pad);
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        let turn = told_turn(&app);
+        assert!(turn[0] > 0.0 && turn[1] > 0.0, "right and down: {turn:?}");
+        let player = app.world().resource::<Player>();
+        assert_eq!((player.heading, player.pitch), (1.0, 0.0));
+
+        // The same push with looking free turns the view by what was told.
+        app.world_mut().resource_mut::<crate::control::ControlLocks>().looking = false;
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_millis(16));
+        app.update();
+        let player = app.world().resource::<Player>();
+        assert!(near_turn(look_turn((1.0, 0.0), (player.heading, player.pitch)), told_turn(&app)));
+        assert!(near_turn(told_turn(&app), turn), "{:?} vs {turn:?}", told_turn(&app));
     }
 
     #[test]

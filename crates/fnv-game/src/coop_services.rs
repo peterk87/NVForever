@@ -350,6 +350,7 @@ pub fn services(data: &GameData, ref_script: &dyn Fn(FormId) -> Option<FormId>) 
     let scripts: BTreeSet<FormId> = data
         .scripts
         .iter()
+        .filter(|(_, &u)| data.units[u].is_enabled())
         .filter(|(_, &u)| {
             // Its procedure (the GameMode blocks, the only ones a guest's game runs) names
             // only doctors' quests: a procedure that also reads or moves a story quest is
@@ -363,7 +364,7 @@ pub fn services(data: &GameData, ref_script: &dyn Fn(FormId) -> Option<FormId>) 
     let doctors: BTreeSet<FormId> = data.form_script.iter().filter(|(_, s)| scripts.contains(s)).map(|(b, _)| *b).collect();
     // A quest of no story: no stages, no objectives. Its script decides what it is.
     let storyless = |d: &crate::quest::QuestDef| d.stages.is_empty() && d.objectives.is_empty();
-    let script_of = |d: &crate::quest::QuestDef| d.script.and_then(|s| data.scripts.get(&s).copied());
+    let script_of = |d: &crate::quest::QuestDef| d.script.and_then(|s| data.scripts.get(&s).copied()).filter(|&u| data.units[u].is_enabled());
     let procedures: BTreeSet<FormId> = data
         .quests
         .iter()
@@ -387,6 +388,7 @@ pub fn services(data: &GameData, ref_script: &dyn Fn(FormId) -> Option<FormId>) 
     let checkpoints: BTreeSet<FormId> = data
         .scripts
         .iter()
+        .filter(|(_, &u)| data.units[u].is_enabled())
         .filter(|(_, &u)| {
             let check = [REMOVE_ALL_TYPED_ITEMS, REMOVE_ALL_ITEMS, EVALUATE_PACKAGE, GET_AV, IS_ACTION_REF, GET_DISABLED];
             let n = calls(data, u);

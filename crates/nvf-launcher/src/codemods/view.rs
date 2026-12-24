@@ -1,6 +1,7 @@
-use super::{UNREADABLE, 
+use super::{
+    developer,
     install::{self, Local, Receipt},
-    *,
+    UNREADABLE, *,
 };
 use crate::theme;
 use eframe::egui::{self, RichText};
@@ -25,6 +26,19 @@ pub(crate) struct Browser {
     state_filter: StatusFilter,
     selected: Option<(Repo, String)>,
     rollback: Option<String>,
+    developer: developer::Options,
+    developer_popup: Option<DeveloperPopup>,
+}
+
+/// The developer options being edited; nothing is stored until OK.
+struct DeveloperPopup {
+    draft: developer::Options,
+    /// Opened by ticking "Developer mode": OK turns it on.
+    first: bool,
+    /// Waiting for the key to set.
+    listening: bool,
+    /// F8, the panel's own key, was just pressed for it.
+    refused_f8: bool,
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +97,149 @@ impl Browser {
         self.local = None;
     }
 
+    fn set_developer_mode(&mut self, home: &EngineHome, on: bool) {
+        if on && !self.developer.seen {
+            self.open_developer_options(true);
+            return;
+        }
+        let mut next = self.developer.clone();
+        next.mode = on;
+        self.store_developer(home, next);
+    }
+
+    fn open_developer_options(&mut self, first: bool) {
+        self.developer_popup = Some(DeveloperPopup {
+            draft: self.developer.clone(),
+            first,
+            listening: false,
+            refused_f8: false,
+        });
+    }
+
+    fn close_developer_options(&mut self, home: &EngineHome, accept: bool) {
+        let Some(popup) = self.developer_popup.take() else {
+            return;
+        };
+        if !accept {
+            return;
+        }
+        let mut next = popup.draft;
+        next.seen = true;
+        next.mode |= popup.first;
+        self.store_developer(home, next);
+    }
+
+    fn store_developer(&mut self, home: &EngineHome, next: developer::Options) {
+        match developer::write(home, &next) {
+            Ok(()) => self.developer = next,
+            Err(error) => self.note = Some((error, true)),
+        }
+    }
+
+    fn developer_row(&mut self, ui: &mut egui::Ui, home: &EngineHome) {
+        ui.horizontal(|ui| {
+            let mut on = self.developer.mode;
+            let idle = self.operation.is_none();
+            if ui
+                .add_enabled(idle, egui::Checkbox::new(&mut on, "Developer mode"))
+                .changed()
+            {
+                self.set_developer_mode(home, on);
+            }
+            if ui
+                .add_enabled(idle, egui::Button::new("Developer options…"))
+                .clicked()
+            {
+                self.open_developer_options(false);
+            }
+        });
+    }
+
+    /// `ini` is NVForever.ini, for the game's controls.
+    fn developer_dialog(&mut self, ctx: &egui::Context, home: &EngineHome, ini: &str) {
+        let Some(popup) = &mut self.developer_popup else {
+            return;
+        };
+        if popup.listening {
+            // Taken before the dialog sees them: Escape only stops the waiting.
+            let pressed = ctx.input_mut(|input| {
+                let pressed = input.events.iter().find_map(|event| match event {
+                    egui::Event::Key {
+                        key, pressed: true, ..
+                    } => Some(*key),
+                    _ => None,
+                });
+                if let Some(key) = pressed {
+                    input.consume_key(input.modifiers, key);
+                }
+                pressed
+            });
+            match pressed.map(|key| (key, developer::key_name(key))) {
+                Some((egui::Key::Escape, _)) => popup.listening = false,
+                Some((egui::Key::F8, _)) => {
+                    popup.listening = false;
+                    popup.refused_f8 = true;
+                }
+                Some((_, Some(name))) => {
+                    popup.draft.key = name.to_owned();
+                    popup.listening = false;
+                }
+                _ => {}
+            }
+        }
+        let response = egui::Modal::new(egui::Id::unique("codemod-developer-options")).show(ctx, |ui| {
+            ui.set_max_width(400.0);
+            ui.heading("Developer options");
+            ui.horizontal(|ui| {
+                ui.label("Refresh key");
+                let shown = if popup.listening {
+                    "Press a key…"
+                } else if popup.draft.key.is_empty() {
+                    "No key set"
+                } else {
+                    &popup.draft.key
+                };
+                if ui.button(shown).clicked() {
+                    popup.listening = true;
+                    popup.refused_f8 = false;
+                }
+                if ui
+                    .add_enabled(!popup.draft.key.is_empty(), egui::Button::new("Clear"))
+                    .clicked()
+                {
+                    popup.draft.key.clear();
+                }
+            });
+            if popup.refused_f8 {
+                ui.colored_label(theme::p().gold, "F8 opens the panel, so it cannot be the refresh key.");
+            }
+            if let Some(control) = developer::control_using(ini, &popup.draft.key) {
+                ui.colored_label(
+                    theme::p().gold,
+                    format!("The game control \"{control}\" uses this key, and wins over refresh."),
+                );
+            }
+            ui.checkbox(&mut popup.draft.file_reload, "Reload when files change");
+            ui.colored_label(
+                theme::p().gold,
+                "A refresh restarts all code mods: saved storage is kept, what they made while running (quests, markers, orders) goes. Refreshed mods don't ask for permissions again. Use developer mode only with mods you trust.",
+            );
+            ui.label(
+                "Changes made in the launcher apply in a running game with \"Refresh code mods\" (F8) or your refresh key.",
+            );
+            ui.horizontal(|ui| {
+                let accept = ui.button("OK").clicked();
+                let cancel = ui.button("Cancel").clicked();
+                (accept, cancel)
+            })
+            .inner
+        });
+        let (accept, cancel) = response.inner;
+        if accept || cancel || response.should_close() {
+            self.close_developer_options(home, accept);
+        }
+    }
+
     pub(crate) fn page(&mut self, ui: &mut egui::Ui, home: Option<&EngineHome>, ini: &str) {
         ui.heading("Code Mods");
         let Some(home) = home else {
@@ -91,6 +248,10 @@ impl Browser {
         };
         self.poll(ui);
         if self.local.is_none() {
+            match developer::read(home) {
+                Ok(options) => self.developer = options,
+                Err(error) => self.note = Some((error, true)),
+            }
             let game = install::game_install(ini);
             if let Err(error) = fnv_install::guard_write(&home.root, game.as_ref()) {
                 ui.colored_label(theme::p().bad, error.to_string());
@@ -149,6 +310,7 @@ impl Browser {
         if let Some((note, error)) = &self.note {
             ui.colored_label(if *error { theme::p().bad } else { theme::p().good }, note);
         }
+        self.developer_row(ui, home);
         self.source_list(ui);
         self.filters(ui);
         ui.separator();
@@ -156,6 +318,7 @@ impl Browser {
             self.run(home.clone(), ui.ctx().clone(), action);
         }
         self.source_dialog(ui.ctx(), home);
+        self.developer_dialog(ui.ctx(), home, ini);
     }
 
     fn poll(&mut self, ui: &mut egui::Ui) {

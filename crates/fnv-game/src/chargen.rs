@@ -166,7 +166,18 @@ impl SpecialSheet {
                     s.total = sum + n;
                     s.floor = s.values;
                 }
-                crate::functions::ui::SpecialMenu::Set(n) => s.total = n,
+                crate::functions::ui::SpecialMenu::Set(n) => {
+                    // The player's tweak sets the total when the script asked for the
+                    // vanilla default and did not override it (#6526): Doc Mitchell's
+                    // Vigor Tester (ShowLoveTesterMenuParams 40) and the S.P.E.C.I.A.L.
+                    // book pass 40, which is SPECIAL_POINTS, so a non-default tweak wins.
+                    // A script that asked for another total stands.
+                    s.total = if n == SPECIAL_POINTS && g.tweaks.special_points != SPECIAL_POINTS {
+                        g.tweaks.special_points
+                    } else {
+                        n
+                    };
+                }
             }
         } else {
             // The player's tweak sets the total when no script did [design: docs/design/tweaks.md].

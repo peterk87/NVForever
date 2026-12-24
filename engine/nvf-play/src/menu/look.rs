@@ -75,11 +75,16 @@ const FOOTER_Y: f32 = 480.0;
 /// The controller's hint under each list, the button that picks it: the files'
 /// `*_Items_TitleButton` (LT) 15 in and `*_Container_TitleButton` (RT) 364 in from the
 /// half's left, 440 under its top, 85 square, shown only with a controller (`&xbox;`)
-/// [documented: container_menu.xml, barter_menu.xml; the hint drawn as text centred in
-/// the square in place of the button's picture: design, #1827].
-const PICK_HINT_X: [f32; 2] = [15.0, 364.0];
-const PICK_HINT_Y: f32 = 440.0;
+/// [documented: container_menu.xml, barter_menu.xml; the hint drawn as text in the square
+/// in place of the button's picture: design, #1827]. Across, the text is centred in the
+/// square; down, its ink stands in the room between the list's bottom and the footer line,
+/// clear of the line, which runs through the square's middle ([`pick_hint_place`]) [design,
+/// #8948: a player saw "LT)" and "RT)" drawn on the footer lines].
+const PICK_HINT_ITEMS_X: f32 = 15.0;
+const PICK_HINT_CONTAINER_X: f32 = 364.0;
 const PICK_HINT: f32 = 85.0;
+/// The least room between the hint's ink and the footer line or the list's bottom.
+const PICK_HINT_GAP: f32 = 4.0;
 /// The bottom bracket, 820 down the screen.
 const BRACKET_Y: f32 = 740.0;
 /// Accept / Take All and Exit: right-aligned at 1034 less the box's 10, 670 down the
@@ -736,8 +741,8 @@ fn half(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, side: Side) {
         c.fade(p, x0 + HALF_W - THICK, TOP + FOOTER_Y - CORNER, true, bright);
     }
     if let Some(hint) = pick_hint(m.mode, side, crate::pad::labels()) {
-        let x = x0 + PICK_HINT_X[side as usize] + PICK_HINT / 2.0;
-        c.text(p, false, &hint, x, TOP + PICK_HINT_Y + PICK_HINT / 2.0 - BODY_BASE, Align::Centre, bright);
+        let (x, base) = pick_hint_place(&c.kit.body, &hint, side, c.kit.text_size);
+        c.text(p, false, &hint, x0 + x, TOP + base - BODY_BASE * c.kit.text_size, Align::Centre, bright);
     }
     list(p, c, m, side, x0);
 }
@@ -756,6 +761,34 @@ pub fn pick_hint(mode: Mode, side: Side, l: crate::pad::Labels) -> Option<String
     }
     let key = if side == Side::Player { KeyCode::ArrowLeft } else { KeyCode::ArrowRight };
     Some(crate::pad::hint_as(&[key], at, l))
+}
+
+/// Where the hint under a half stands, from the half's top left at its letters' size times
+/// `scale`: the middle of its text across and its baseline. Across, the middle of the file's
+/// square: LT's ([`PICK_HINT_ITEMS_X`]) under the player's list at the left, RT's
+/// ([`PICK_HINT_CONTAINER_X`]) under the container's at the right. Down, its ink (its
+/// letters' pictures, the bracket's tail under the line too) centred between the list's
+/// bottom and the footer line, and never nearer the line than [`PICK_HINT_GAP`] when the
+/// letters are too big for the room [design, #8948].
+pub fn pick_hint_place(face: &Face, hint: &str, side: Side, scale: f32) -> (f32, f32) {
+    let square = if side == Side::Player { PICK_HINT_ITEMS_X } else { PICK_HINT_CONTAINER_X };
+    let (over, under) = hint_ink(face, hint);
+    let (top, bottom) = (LIST_Y + LIST_H, FOOTER_Y);
+    let centred = (top + bottom) / 2.0 + (over - under) * scale / 2.0;
+    (square + PICK_HINT / 2.0, centred.min(bottom - PICK_HINT_GAP - under * scale))
+}
+
+/// How far the ink of `hint`'s letters runs over and under the baseline, in the face's units.
+/// A letter with no picture counts as the face's capitals over the line.
+fn hint_ink(face: &Face, hint: &str) -> (f32, f32) {
+    hint.bytes().fold((0.0f32, 0.0f32), |(over, under), b| {
+        let g = face.font.glyph(b);
+        if g.height > 0.0 {
+            (over.max(g.ascent), under.max(g.height - g.ascent))
+        } else {
+            (over.max(crate::quick_loot::cap(face)), under)
+        }
+    })
 }
 
 fn list(p: &mut ChildSpawnerCommands, c: &mut Ctx, m: &MenuModel, side: Side, x0: f32) {
@@ -1535,6 +1568,48 @@ mod tests {
         let mut b = MenuModel::test_empty(Mode::Barter(FormId(0x1732D1)));
         b.teammate_capacity = Some(200.0);
         assert!(half_figure(&b, Side::Container).is_none_or(|f| !f.starts_with(weight_word())));
+    }
+
+    /// Issue #8948: with a controller "LT)" stands under the player's list at the left end of
+    /// its half and "RT)" under the container's at the right end of its half, in the files'
+    /// squares, and their ink is clear of the footer line (and its corners), below the list's
+    /// bottom, at every letter size and in the original's drawing and Sharp's alike.
+    #[test]
+    fn the_trigger_hints_stand_clear_of_the_footer_lines() {
+        // A face with the game's font's shapes: capitals 24 over the line and 26 high (their
+        // glow), ")" 26 over and 8 under.
+        let mut f = face_with_h(24.0, 26.0);
+        for b in *b"LTR2" {
+            f.font.glyphs[usize::from(b)] = f.font.glyphs[usize::from(b'H')];
+        }
+        f.font.glyphs[usize::from(b')')] = fnv_font::Glyph { uv: [0.0, 0.0, 1.0, 1.0], width: 8.0, height: 34.0, before: 0.0, after: 0.0, ascent: 26.0 };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (side, hint) in [(Side::Player, "LT)"), (Side::Container, "RT)"), (Side::Player, "L2)")] {
+                let (x, base) = pick_hint_place(&f, hint, side, scale);
+                let w = crate::pad::hint_width_font(&f.font, hint, &crate::pad::PadGlyphs::default()) * scale;
+                let (left, right) = (x - w / 2.0, x + w / 2.0);
+                // Across: in its own end of the half, inside the file's square, clear of the
+                // footer's corners at the half's ends.
+                let square = if side == Side::Player { PICK_HINT_ITEMS_X } else { PICK_HINT_CONTAINER_X };
+                assert!(left >= square && right <= square + PICK_HINT, "{scale} {hint}: {left}..{right}");
+                assert!(left > LINE.max(THICK) && right < HALF_W - LINE.max(THICK), "{scale} {hint}");
+                if side == Side::Player {
+                    assert!(right < HALF_W / 2.0, "LT at the left end of the player's half");
+                } else {
+                    assert!(left > HALF_W / 2.0, "RT at the right end of the container's half");
+                }
+                // Down: the ink, the ")" tail too, above the footer line, Sharp's (LINE thick)
+                // and the original's (THICK) both start at FOOTER_Y.
+                let (over, under) = hint_ink(&f, hint);
+                let (top, bottom) = (base - over * scale, base + under * scale);
+                assert!(bottom <= FOOTER_Y - PICK_HINT_GAP + 1e-3, "{scale} {hint}: ink to {bottom}");
+                // At the usual sizes it is under the list too, centred in the room.
+                if scale <= 1.25 {
+                    assert!(top >= LIST_Y + LIST_H + PICK_HINT_GAP, "{scale} {hint}: ink from {top}");
+                    assert!(((top + bottom) / 2.0 - (LIST_Y + LIST_H + FOOTER_Y) / 2.0).abs() < 1e-3);
+                }
+            }
+        }
     }
 
     #[test]

@@ -2626,6 +2626,29 @@ fn the_pickpocket_tweak_leaves_the_caught_player_detected() {
     }
 }
 
+/// #6397: `IsActorEvil` (0x1139, condition 313) — 1 when the caller is in one or more
+/// evil factions and in no non-evil ones; creatures are never evil whatever their
+/// factions [documented: GECK wiki IsActorEvil].
+#[test]
+fn is_actor_evil_counts_evil_factions_and_never_counts_creatures() {
+    use fnv_game::crime::faction_flags::EVIL;
+    let mut f = fixture();
+    f.data.faction_flags.insert(FormId(RATS), EVIL);
+    let mut g = game(&f);
+    // An NPC in one evil faction and nothing else (OWN: its own SNAM, no template flag).
+    assert_eq!(call(&mut g, 0x1139, OWN_REF, &[]), 1.0, "evil-only NPC");
+    // Another NPC in the same evil faction, alone: still evil.
+    assert_eq!(call(&mut g, 0x1139, HELPER_REF, &[]), 1.0, "evil-only NPC");
+    // An NPC in an evil faction and a non-evil one: not evil (BANDIT: RAIDERS + IDLERS,
+    // plus RATS added at runtime).
+    let mut g2 = game(&f);
+    g2.extra.entry(FormId(BANDIT_REF)).or_default().factions.insert(FormId(RATS), 0);
+    assert_eq!(call(&mut g2, 0x1139, BANDIT_REF, &[]), 0.0, "mixed NPC");
+    // A creature in an evil faction: never evil.
+    assert_eq!(call(&mut g, 0x1139, COWARD_REF, &[]), 0.0, "creature in an evil faction");
+    assert_eq!(call(&mut g, 0x1139, LURKER_REF, &[]), 0.0, "creature in an evil faction");
+}
+
 #[test]
 fn the_frenzy_tweak_gives_a_frenzied_kill_to_the_player() {
     // bFrenzyGrantsPlayerXP (docs/design/tweaks.md): Aggression 3 is Frenzied.

@@ -312,9 +312,11 @@ pub(crate) struct RtgiRequest {
     exterior: bool,
 }
 
-/// Whether an interior RTGI probe volume is currently solved and contributing bounce light.
+/// Whether an interior RTGI probe volume is currently solved and contributing bounce light. The
+/// exterior window's never counts (#8342): SSGI's narrowing beside a solved volume is for rooms
+/// (graphics-enhanced.md §3.27 "With RTGI"), and outdoors it would cut SSGI everywhere.
 pub(crate) fn is_active(req: Option<&RtgiRequest>) -> bool {
-    req.is_some_and(|r| r.solved.as_ref().is_some_and(|s| s.share > 0.01))
+    req.is_some_and(|r| !r.exterior && r.solved.as_ref().is_some_and(|s| s.share > 0.01))
 }
 
 /// The sides of the empty texture: one point and its shell.

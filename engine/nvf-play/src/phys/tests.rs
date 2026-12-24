@@ -1882,3 +1882,23 @@ fn arrive_player_ignores_other_actors() {
     assert!(a.support.is_none(), "actors are no floor for a script's move: {a:?}");
     assert_eq!(a.feet, asked, "the player stays where the script put them");
 }
+
+
+/// Only actors marked drawn standing in the current frame are yielded by
+/// [`PhysState::standing_drawn`]; cached sinks for undrawn actors stay kept without
+/// showing up as drawn.
+#[test]
+fn standing_drawn_yields_only_actors_drawn_this_frame() {
+    let mut p = PhysState::default();
+    let here = [100.0, 200.0, 30.0];
+    let away = [400.0, 500.0, 60.0];
+    p.begin_standing_drawn();
+    let drawn = p.standing_drawn_feet(1, here, true);
+    p.mark_standing_drawn(1);
+    let _ = p.standing_drawn_feet(2, away, true);
+    let shown: Vec<_> = p.standing_drawn().collect();
+    assert_eq!(shown, vec![(1, drawn)]);
+    // Next frame: an actor not marked again drops out of `standing_drawn`.
+    p.begin_standing_drawn();
+    assert_eq!(p.standing_drawn().count(), 0);
+}

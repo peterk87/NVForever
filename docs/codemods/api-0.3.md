@@ -177,6 +177,15 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   (`Profiler`, `Registries`, `REPL`, `Gizmos`, `Logs`). Any control
   bound to `F8` in Controls takes precedence.
 - Pressing `Escape` closes DevTools before opening the Pause menu.
+- **Changes made outside the game** (a mod switched on or off, updated or newly
+  installed in the home's `codemods/` folder): press **Refresh code mods** in the
+  panel, or your refresh key (none until you set one; not `F8`, and ignored
+  while you type in the console or a text field). A refresh restarts all code
+  mods: saved storage is kept, but what they made while running (quests,
+  markers, orders) goes. It never asks for permissions again.
+- The launcher's Code Mods page has "Developer mode" (Play then passes
+  `--codemod-dev`) and "Developer options…" (the refresh key, "Reload when files
+  change"). Starting with `--codemod-dev` by hand skips the launcher's pop-up.
 
 ### 8. Off-screen world simulation & spatial reverb (`world-sim`, `world.sim`)
 - Step off-screen A-Life agents along waypoint routes with `register-sim-agent`

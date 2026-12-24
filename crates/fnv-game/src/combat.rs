@@ -1044,7 +1044,7 @@ impl Game<'_> {
         let Some(ammo) = info.ammo else { return };
         let ammo_key = if self.other.scripts.contains_key(&ammo) { ammo } else { self.unclone(ammo) };
         let Some(script) = self.base_script(ammo_key) else { return };
-        let is_effect = self.data.script(script).is_some_and(|u| {
+        let is_effect = self.data.enabled_script(script).is_some_and(|u| {
             u.unit.kind == fnv_script::unit::ScriptKind::Effect && u.has_block(event::SCRIPT_EFFECT_START)
         });
         if !is_effect {

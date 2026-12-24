@@ -1939,3 +1939,51 @@ fn a_doors_hold_on_the_controls_ends_when_nobody_ends_it() {
         }
     }
 }
+
+/// #9468: Gomorrah's street door takes the player's controls for its guard to give back;
+/// a guard who fights the player instead never does. The door's hold ends then, and only
+/// the door's.
+#[test]
+fn a_doors_hold_on_the_controls_ends_when_nobody_ends_it() {
+    use fnv_game::softlock::{DoorWatch, DOOR_FIGHT_SECS, DOOR_QUIET_SECS};
+    let f = fixture();
+    let frames = |w: &mut DoorWatch, g: &mut Game, secs: f64| (0..(secs * 10.0).round() as usize).filter_map(|_| w.step(g, 0.1)).count();
+    let hold = |g: &mut Game, on: Option<u32>| {
+        let ctx = RunCtx { self_ref: on.map(FormId), ..RunCtx::default() };
+        g.run_query("Begin Function { }\nDisablePlayerControls\nEnd\n", ctx).unwrap();
+        assert!(g.controls_locked()[0]);
+    };
+
+    // Nobody fights the player: the quiet limit.
+    let mut g = game(&f);
+    let mut w = DoorWatch::default();
+    hold(&mut g, Some(LOUD_DOOR_REF));
+    assert_eq!(frames(&mut w, &mut g, DOOR_QUIET_SECS - 1.0), 0);
+    assert_eq!(frames(&mut w, &mut g, 2.0), 1);
+    assert_eq!(g.controls_locked(), [false; 7]);
+    assert_eq!(frames(&mut w, &mut g, 60.0), 0, "once");
+
+    // Somebody does: the short one.
+    let mut g = game(&f);
+    let mut w = DoorWatch::default();
+    hold(&mut g, Some(LOUD_DOOR_REF));
+    assert!(g.start_combat(FormId(FIEND_REF), FormId::PLAYER_REF));
+    assert!(g.player_in_combat());
+    assert_eq!(frames(&mut w, &mut g, DOOR_FIGHT_SECS - 1.0), 0);
+    assert_eq!(frames(&mut w, &mut g, 2.0), 1);
+    assert_eq!(g.controls_locked(), [false; 7]);
+
+    // A script that is no load door's keeps its hold, alone or beside a door's.
+    for with_door in [false, true] {
+        for other in [None, Some(SWITCH_REF)] {
+            let mut g = game(&f);
+            let mut w = DoorWatch::default();
+            hold(&mut g, other);
+            if with_door {
+                hold(&mut g, Some(LOUD_DOOR_REF));
+            }
+            assert_eq!(frames(&mut w, &mut g, 120.0), 0, "{other:?}, door {with_door}");
+            assert!(g.controls_locked()[0]);
+        }
+    }
+}

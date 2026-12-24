@@ -82,5 +82,3 @@ original what the [hypothesis] values below leave open.
 - GetVATSTargets from the engine's VATS.
 - Actor `.kf` animation sequence frequency playback (drawn object sequences are played by `nvforever::object_anims`).
 - Texture slots other than the diffuse map; GetBlockTextureSet.
-- SetNoGunWobble's argument: the catalogue's parameter has no name and does not reach
-  the function.

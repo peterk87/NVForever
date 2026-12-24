@@ -168,7 +168,8 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 
 ### `child-world-door-handoff`: Actors behind world doors
 
-- On the page: Let persistent actors beyond a load door into a child worldspace start their routines before you enter. This door trigger is unconfirmed in the original game.
+- On the page: Persistent actors behind a load door into a child worldspace start their
+  routines before you enter. Not confirmed in the original game.
 - In full: [design] A loaded exterior or interior cell with a load door into a
   child worldspace lets the AI take its persistent actors early. Offscreen actors
   start in Low, with their first updates spread over 18 seconds. The destination
@@ -497,9 +498,8 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 
 ### `dialogue-free-camera`: Free camera in conversations
 
-- On the page: On: in the close-up, hold the right mouse button and move the mouse (or use
-  the right stick) to circle the speaker; the wheel, held so, zooms out. Off: the close-up
-  stays put.
+- On the page: On: hold the right mouse button and move the mouse (or the right stick) to
+  circle the speaker; the wheel then zooms out. Off: the view stays put.
 - In full: On: while "Close In on the Speaker" holds the view in a conversation, the mouse
   moved with the right button held (or the right stick) circles the camera round the
   speaker, and the wheel with the right button held (or Page Up / Page Down, a
@@ -915,9 +915,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `adaptive-quality`: Adaptive quality
 
-- On the page: While the frame rate stays under target, lowers sun shadows, cloud quality and
-  upscaling mode, then raises them when there is room. Aggressive lowers further. Saved
-  choices stay.
+- On the page: Under the target frame rate, lowers sun shadows, clouds and upscaling,
+  raising them when there is room. Aggressive lowers more. Saved choices stay.
 - In full: [design] A list: Off (the default), Balanced,
   Aggressive. On, a governor watches the mean frame time over 2 s of play (less what the
   frame limiter waited) against a target: the frame cap, else the display's refresh rate
@@ -945,8 +944,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `upscaler`: Upscaler
 
-- On the page: SGSR 2, FSR 3.1 and NVIDIA DLSS rebuild the world at display resolution;
-  Bilinear only stretches it, for weak GPUs. DLSS needs an RTX card and the dlss folder.
+- On the page: SGSR 2, FSR 3.1 and DLSS rebuild the world at display resolution; Bilinear
+  only stretches it, for weak GPUs. DLSS needs an RTX card.
 - In full: Reconstruct the world at display resolution with SGSR 2, FSR 3.1 or NVIDIA DLSS.
   Off is the default. Upscaling replaces MSAA, FXAA, SMAA and TAA. Menus draw at display
   resolution. SGSR 2 uses built-in WGSL compute shaders. FSR and DLSS require Vulkan.
@@ -1010,9 +1009,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `anti-aliasing`: Anti-aliasing
 
-- On the page: How edges are smoothed: multisampling 2x, 4x or 8x (dearer per step; 2x and
-  8x only where the device supports them) or FXAA, SMAA or TAA afterwards. Shown with
-  Upscaler Off or Bilinear (FXAA/SMAA).
+- On the page: Multisampling 2x, 4x or 8x (dearer each step; 2x, 8x where supported) or
+  FXAA, SMAA or TAA after. Shown with Upscaler Off or Bilinear (FXAA, SMAA).
 - In full: How edges are smoothed: multisampling Off, 2x, 4x or 8x (--msaa; the cut-out
   edges of plants too; 2x and 8x only where the device's adapter lists that sample count
   for the view's colour and depth formats — WebGPU guarantees only 1 and 4 — and a saved
@@ -1042,8 +1040,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `pipboy-native-res`: Sharp Pip-Boy screen
 
-- On the page: On: while the Pip-Boy is up, the world is drawn at display resolution so the
-  screen's text stays sharp. Costs frame rate in the Pip-Boy only. Not in the original.
+- On the page: On: with the Pip-Boy up, the world draws at display resolution so its text
+  stays sharp; costs frame rate there only. Not in the original.
 - In full: While the full Pip-Boy is raised or up on the arm, the world is drawn at display
   resolution instead of the upscaler's lower one: SGSR 2, FSR 3.1, MetalFX and DLSS run at
   their Native AA mode (DLAA for DLSS), and the macOS render scale stands aside. The menus'
@@ -1636,8 +1634,8 @@ crosshair's own rows the Cross, Dot or Cross and dot style.
 
 ### `music`: Play Music
 
-- On the page: On: the music of the place you are in plays. Off: it is silent and goes on
-  unheard.
+- On the page: On: the music of the place you are in and the radios' songs play. Off: they
+  are silent and go on unheard; radio talk is still heard.
 - Command-line switches: `--no-music`
 - Registered in `engine/nvf-play/src/music.rs`
 
@@ -2081,6 +2079,27 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - More: docs/design/graphics-enhanced.md §3.23, docs/design/volumetric-medium.md
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `cloud-height`: Cloud height
+
+- On the page: How high the volumetric clouds float: higher, they look smaller and more of
+  them show. Physical lighting only. Not in the original.
+- In full: Default, High, Higher or Highest: the base of the volumetric clouds drawn under
+  Physical lighting stands 1, 1.5, 2.5 or 4 times as high over the land as before the row
+  (Default is the picture as before). The clouds keep their size, so higher ones look smaller
+  from the ground and more of them are in view; their shadows on the ground, their light,
+  the lightning in them and their reflection in water move with them. A change eases in over
+  a second and a half while the clouds are drawn. It does not move the clouds drawn without
+  Physical lighting, so it is greyed while they are not drawn: "Needs Volumetric Clouds."
+  while Volumetric clouds is Off. In the game Physical lighting counts as this run has it: a
+  run started with it keeps the row free, even with the Physical lighting row turned off
+  since. A run started without it: "Needs Physical Lighting." while that row is off,
+  otherwise "After a restart (Physical Lighting)". A material pack is not needed. The
+  launcher greys it while either row is off. The steps were chosen from
+  stills at a plain and on a peak (14 Dec 2026) [design]. Not in the original.
+- Kept in the INI by name (`cloud-height=Higher`); no command-line switch.
+- More: docs/design/graphics-enhanced.md §3.23 ("Cloud height")
+- Registered in `engine/nvforever/src/settings.rs` (engine/nvforever/src/cloud_height.rs)
+
 ### `light-shafts`: Sun shafts
 
 - On the page: On: sunlight streams past what stands in front of the sun, stronger the
@@ -2223,7 +2242,8 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   Pip-Boy light, lights the room again in play. Outdoors, with Bounce light outdoors on, a
   grid around the camera measures how much of the sky each spot sees and takes the sky's light
   away where it is hidden (alleys, porches, under roofs); not under Physical lighting yet.
-  Needs a GPU and driver with ray queries; on one without them, or short of a limit, the run
+  Needs a GPU and driver with ray queries (on one without them the four rows say so from the
+  first start, #8342); short of a limit, the run
   keeps the stock light and the row says the reason for the rest of the run (nothing is saved
   of it): while on it can still be turned off, and once off it is greyed, so it cannot be
   turned on again on that GPU (the same for the other three rows). On AMD integrated graphics
@@ -2252,8 +2272,9 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   preset, and turning Ray-traced bounce light on leaves it off until it is turned on here
   (owner decision 2026-12-11 on #4992); off, the bounce light acts indoors only. Greyed while
   Ray-traced bounce light is off, while Physical lighting is on (its light loop keeps the sky's own light
-  outdoors, so the grid is not run there), and with the reason when the device refused it in
-  this run (while off: an On row can still be turned off). Read at the start.
+  outdoors, so the grid is not run there), and with the reason when the device refused it, or
+  refused Ray-traced bounce light, in this run (while off: an On row can still be turned off);
+  on a device with no ray queries, from the first start. Read at the start.
 - Command-line switches: `--graphics-only` (`rt-bounce-light-outdoors` turns it on, with
   `rt-bounce-light`; the older `no-rt-bounce-light-outdoors` is still taken and changes nothing)
 - More: docs/design/rtgi-volume.md "The exterior window"
@@ -2290,7 +2311,8 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   ALCS draws no maps for those lamps. Actors cast none of these shadows yet. Needs
   Ray-traced bounce light (it traces the room the bounce light keeps); greyed while that is
   off, while Physical lighting is on (it does not act there yet), and with the reason when
-  the device refused it in this run (while off: an On row can still be turned off). Read at
+  the device refused it, or refused Ray-traced bounce light, in this run (while off: an On row
+  can still be turned off); on a device with no ray queries, from the first start. Read at
   the start. Off by default and in every preset.
 - Command-line switches: `--graphics-only` (`rt-lamp-shadows`)
 - More: docs/design/rt-shadows.md
@@ -2474,8 +2496,12 @@ graphics preset leaves the switch off. Enhanced turns it on.
   blurrier than Texture size allows (keeping at least 3 levels), and is reloaded sharper,
   within about a second, once its object is seen big on screen; while video memory is tight
   a texture not seen for 10 seconds steps back one level at a time. Landscape, interface,
-  cube map, first-person and Pip-Boy textures load as before. Off by default; no quality
-  preset sets it and a benchmark does not read it. Read once at the start, so a change
+  cube map, first-person and Pip-Boy textures load as before. On by default (the owner,
+  2026-12-15, #8266; off by default from #7502 until then): a start with no saved row
+  streams, and Defaults puts it back on. A saved `0` stays, even one written by an older
+  build while off was the default (the page saves every row when any changes). No quality
+  preset sets it; a benchmark does not read it and stays off (the test aid still works
+  there). Read once at the start, so a change
   applies at the next start. Kept in the INI as `1` or `0`. The test aid
   `NVF_TEXTURE_STREAMING` (`1` on, `0` off) overrides the saved row for a run; it stays
   off while `NVF_PLAY_TEST_TEXTURE_SWAP` is set. On a GPU that draws the world's materials
@@ -2548,9 +2574,8 @@ graphics preset leaves the switch off. Enhanced turns it on.
 
 ### `screen-space-reflections`: Screen-space reflections (experimental)
 
-- On the page: On: pack materials also reflect what is on the screen, blurred on duller
-  surfaces, not only the sky and lamps. Costs frame rate and memory. Takes effect at the next
-  start. Not in the original.
+- On the page: On: pack materials also reflect the screen, not only the sky and lamps. Costs
+  frame rate and memory. Takes effect at the next start. Not in the original.
 - In full: [design, #6151] Once the view's size is known the game's note gives the memory the
   row takes there ("Uses about 121.6 MB at 1920x1080 with 4x multisampling"). Where an authored
   material reflects the small cube of Reflections on authored materials and its roughness is

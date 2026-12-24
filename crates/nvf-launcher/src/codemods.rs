@@ -1,6 +1,8 @@
 //! Repository catalogs and the launcher-owned code-mod install boundary.
 
+mod developer;
 mod install;
+pub(crate) use developer::launch_args;
 pub(crate) use install::{has_package_manifests, lock as lock_home};
 mod version;
 pub(crate) mod view;

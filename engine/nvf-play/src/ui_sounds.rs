@@ -687,6 +687,7 @@ fn play(
     sfx: Option<Res<Sfx>>,
     mut world: Option<ResMut<WorldSounds>>,
     (real, mut gap): (Option<Res<Time<Real>>>, Option<ResMut<HoverSoundGap>>),
+    mut music: Option<ResMut<crate::music::MusicCues>>,
     mut out: MessageWriter<PlaySound>,
     mut loops: MessageWriter<crate::sfx::LoopSound>,
 ) {
@@ -712,7 +713,14 @@ fn play(
     let Some(sfx) = sfx.as_deref() else { return };
     for UiSound { menu, event } in events {
         *ui.stats.by_menu.entry(menu).or_default() += 1;
-        let choice = sound_for(menu, event);
+        let mut choice = sound_for(menu, event);
+        // One fanfare per level: the default objects' Level Up Music already played for
+        // it at the LEVEL UP notice (`crate::music`; a load order whose `DefaultSuccess`
+        // has a file, as Tale of Two Wastelands'), so the menu's `MUSSuccess` is not
+        // played again over it [design, #9075].
+        if (menu, event) == (UiMenu::LevelUp, UiEvent::Opened) && music.as_deref_mut().is_some_and(|m| std::mem::take(&mut m.level_up_heard)) {
+            choice = Choice::Silent("the level-up music played for this level");
+        }
         let sound = match choice {
             Choice::Named(e) | Choice::Loop(e, _) => ui.by_edid.get_or_insert_with(|| by_edid(sfx)).get(e).copied(),
             Choice::Item { item, up } => world.as_deref_mut().and_then(|w| w.item_sound_of(Some(sfx), item, up)),

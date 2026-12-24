@@ -14,7 +14,7 @@
 //!   references it has made in its area; the host compares with its own, logs each one
 //!   that differs (`replication desync:`) and sends it whole again. That also takes
 //!   back what the guest's own save had changed there.
-//! - **Looks (phase 1).** For every actor the host draws: its base, the level and rolls of
+//! - **Looks (phase 1).** For each actor in the guest's area: its base, the level and rolls of
 //!   its leveled picks, and the items it wears and holds (`World::wear_as` on the guest).
 //!   Worn items come from the actor's inventory, rolled with the world's sequential
 //!   random numbers, so two games disagree on them; they are sent.
@@ -121,9 +121,8 @@ const DIGEST_EVERY: f32 = 3.0;
 const SETTLE: f32 = 2.0 * DIGEST_EVERY;
 /// How often each side writes its perf line.
 const PERF_EVERY: f32 = 5.0;
-/// A guest's area: its interior cell, or this far around it outdoors (game units). The
-/// leash keeps it within 6000 of the host.
-const REACH: f32 = 9000.0;
+/// A guest's area: its interior cell, or this far around it outdoors (game units).
+pub(super) const REACH: f32 = 9000.0;
 /// A standing actor's pose goes again this often, so the guest keeps it.
 const KEEP_ALIVE: f32 = 1.0;
 /// How often a guest sends the pose of what it carries (seconds).
@@ -148,6 +147,12 @@ impl Repl {
     /// the same stream, so what its own save changed in its area is sent back first).
     pub(super) fn digest_now(&mut self) {
         self.last_digest = f32::MIN;
+    }
+
+    fn refresh_actor_area(&mut self, id: u8, place: Place, feet: [f32; 3]) {
+        if area_changed(self.actor_area.insert(id, (place, feet)), place, feet) {
+            self.poses.remove(&id);
+        }
     }
 }
 
@@ -243,7 +248,11 @@ pub(super) struct Repl {
     /// The NPCs `share_npcs` found this frame, for the actor stream.
     pub host_npcs: Vec<NpcState>,
     /// Each guest's poses as last sent: when, and the pose.
-    poses: HashMap<u8, HashMap<u32, (f32, ActorPose)>>,
+    poses: HashMap<u8, HashMap<u32, SentActor>>,
+    /// When the host last traced a sent pose for each reference.
+    pose_traced_at: HashMap<u32, f32>,
+    /// Where each guest stood at its last actor tick.
+    actor_area: HashMap<u8, (Place, [f32; 3])>,
     /// What each guest's area held at the last sweep.
     interest: HashMap<u8, usize>,
     changes_sent: HashMap<u8, u64>,
@@ -302,6 +311,8 @@ pub(super) struct Repl {
     host_items: BTreeSet<u32>,
     /// Players' drops made, taken and refused (both sides).
     loose: u64,
+    /// Drop, pickup and answer messages a full stream refused, to go again ([`LooseOut`]).
+    loose_out: LooseOut,
     /// The object this guest's physics moves (held, or falling after it let go), the
     /// time it was let go, and when its pose last went to the host.
     carrying: Option<(u32, Option<f32>)>,
@@ -313,7 +324,13 @@ pub(super) struct Repl {
     perf: Perf,
 }
 
-#[derive(Default, Clone)]
+struct SentActor {
+    at: f32,
+    pose: ActorPose,
+    left: Option<f32>,
+}
+
+#[derive(Default)]
 struct Slow {
     base: u32,
     level: u16,
@@ -505,6 +522,20 @@ fn destroyed_changes(shadow: &mut Shadow, destroyed: &BTreeSet<u32>) -> Vec<Chan
 /// host's Wild Wasteland items disabled (issue #7743).
 fn in_area_or_enabling(world: &fnv_sim::World, children: &HashMap<FormId, Vec<FormId>>, r: FormId, place: Place, feet: [f32; 3]) -> bool {
     in_area(world, r, place, feet) || super::enables_near(children, r, |c| in_area(world, c, place, feet))
+}
+
+/// The walker may be in a different cell than its stored placement.
+fn actor_in_area(space: u32, pos: [f32; 3], place: Place, feet: [f32; 3]) -> bool {
+    space == super::space_of(place)
+        && (matches!(place, Place::Interior(_)) || (pos[0] - feet[0]).hypot(pos[1] - feet[1]) <= REACH)
+}
+
+fn area_changed(last: Option<(Place, [f32; 3])>, place: Place, feet: [f32; 3]) -> bool {
+    last.is_none_or(|(old, was)| {
+        old != place
+            || (matches!(place, Place::Exterior(_)) && fnv_world::cell_of(was[0], was[1]) != fnv_world::cell_of(feet[0], feet[1]))
+            || (0..3).map(|i| (was[i] - feet[i]).powi(2)).sum::<f32>() > HIT_LEAD_TELEPORT.powi(2)
+    })
 }
 
 /// One guest's changes this tick: each reference of `area` (on a sweep, the host's
@@ -794,8 +825,11 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let mut moved = Vec::new();
     let Some(link) = coop.link.as_ref() else { return moved };
     let r = &mut coop.repl;
+    // Drop and pickup answers a full stream refused go first, in order.
+    r.loose_out.flush(|to, item| link.send_reliable(to, item));
     let host_checks = &mut coop.checks;
     let guests: Vec<(u8, Place, [f32; 3], f32)> = coop.peers.iter().filter(|(_, p)| !p.lost).filter_map(|(&id, p)| p.samples.back().map(|(_, s)| (id, s.place, s.feet, s.yaw))).collect();
+    r.actor_area.retain(|id, _| guests.iter().any(|g| g.0 == *id));
     // For a script's move of the host: where each guest is, or is going.
     for g in &guests {
         if r.summoned.get(&g.0).is_some_and(|(_, summon)| has_arrived(summon, g.1, g.2)) {
@@ -1084,6 +1118,11 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                     // at a sweep now, and then the answer.
                     for e in effects {
                         if let Effect::Sync { serial, done: false } = e {
+                            if serial == 0 {
+                                // A guest has finished travel without a syncing screen.
+                                r.poses.remove(&id);
+                                continue;
+                            }
                             info!("replication: player {} asks to be synced ({serial}): its whole area goes again", id + 1);
                             r.shadows.remove(&id);
                             r.sent_at.remove(&id);
@@ -1159,8 +1198,23 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let rolls = aw.and_then(|w| w.rolls.lock().ok().map(|m| m.clone())).unwrap_or_default();
     let children = super::enable_children(sim.world.placed);
     for &(id, place, feet, yaw) in &guests {
+        r.refresh_actor_area(id, place, feet);
         let shadow = r.shadows.entry(id).or_default();
-        let forced = r.forced.remove(&id).unwrap_or_default();
+        let mut forced = r.forced.remove(&id).unwrap_or_default();
+        let sent = r.poses.entry(id).or_default();
+        let mut scoped = Vec::new();
+        for n in &r.host_npcs {
+            if actor_in_area(n.space, n.feet, place, feet) {
+                if sent.get(&n.reference).is_none_or(|s| s.left.is_some()) {
+                    sent.remove(&n.reference);
+                    forced.insert(n.reference);
+                }
+                scoped.push((n, None));
+            } else if let Some(s) = sent.get(&n.reference) {
+                // Repeat a departure briefly so a dropped pose cannot leave it at the door.
+                scoped.push((n, Some(s.left.unwrap_or(now))));
+            }
+        }
         let area: Vec<FormId> = if sweep {
             let refs: Vec<FormId> = sim.world.changed().map(|(k, _)| k).filter(|&k| k != FormId::PLAYER_REF && in_area_or_enabling(&sim.world, &children, k, place, feet)).collect();
             r.interest.insert(id, refs.len());
@@ -1170,11 +1224,11 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
         };
         let mut changes = guest_changes(shadow, &area, &forced, |rf| world_values(&sim.world, rf), |rf, v| is_authored(&sim.world, rf, v));
         changes.extend(destroyed_changes(shadow, &destroyed));
-        // The actors the host draws: Life and Anim each tick, Look on a sweep.
-        for n in &r.host_npcs {
+        // Life and Anim each tick, Look on a sweep or on entry.
+        for &(n, _) in &scoped {
             let rf = FormId(n.reference);
             let mut vals = vec![Value::Life { dead: n.has(npc_flag::DEAD) || dead(rf) }, Value::Anim { furniture: n.furniture, weapon: n.weapon, hostile: n.hostile, space: n.space }];
-            if sweep || shadow.of(n.reference).all(|s| s.comp() != comp::LOOK) {
+            if sweep || forced.contains(&n.reference) || shadow.of(n.reference).all(|s| s.comp() != comp::LOOK) {
                 let worn = sim.world.equipment(rf).unwrap_or_default().into_iter().map(|w| w.0).collect();
                 let level = aw.map_or(fnv_sim::zones::LevelAt::plain(0), |w| w.level(n.reference));
                 vals.push(Value::Look { base: n.base, level: level.level, all_levels: level.all_levels, rolls: rolls.get(&n.reference).copied().unwrap_or(0).min(127) as u8, worn });
@@ -1184,7 +1238,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 vals.push(p.clone());
             }
             for v in vals {
-                if shadow.take(n.reference, &v) {
+                if shadow.take(n.reference, &v) || forced.contains(&n.reference) {
                     changes.push(Change { reference: n.reference, value: v });
                 }
             }
@@ -1213,26 +1267,29 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
             }
         }
         // The compact actor stream.
-        let sent = r.poses.entry(id).or_default();
         let mut poses = Vec::new();
         let eye = [feet[0], feet[1], feet[2] + 120.0];
-        for n in &r.host_npcs {
+        for (n, left) in scoped {
             let pose = ActorPose { reference: n.reference, feet: n.feet, heading: n.heading, pitch: n.pitch, flags: n.flags, attacks: n.attacks, blocks: n.blocks }.quantised();
             let d = (n.feet[0] - feet[0]).hypot(n.feet[1] - feet[1]);
             let hz = repl::pose_hz(d, repl::in_view(eye, yaw, n.feet));
             let go = match sent.get(&n.reference) {
                 None => true,
-                Some((at, last)) => {
-                    let age = now - at;
-                    (age + 1e-3 >= 1.0 / hz && *last != pose) || age >= KEEP_ALIVE
+                Some(s) => {
+                    let age = now - s.at;
+                    (left.is_some() && s.left.is_none()) || (age + 1e-3 >= 1.0 / hz && s.pose != pose) || age >= KEEP_ALIVE
                 }
             };
             if go {
-                sent.insert(n.reference, (now, pose));
+                sent.insert(n.reference, SentActor { at: now, pose, left });
                 poses.push(pose);
+                if super::traced(n.reference) && r.pose_traced_at.get(&n.reference).is_none_or(|at| now - at >= 1.0) {
+                    r.pose_traced_at.insert(n.reference, now);
+                    info!("co-op trace: {:08X} host sends to player {} at {now:.3}: ({:.0}, {:.0}, {:.0}) in {:08X}", n.reference, id + 1, n.feet[0], n.feet[1], n.feet[2], n.space);
+                }
             }
         }
-        sent.retain(|_, (at, _)| now - *at < 10.0);
+        sent.retain(|_, s| now - s.at < 10.0 && s.left.is_none_or(|at| now - at < NPC_LINGER));
         if !poses.is_empty() {
             link.send_actors(id, &poses);
         }
@@ -1283,6 +1340,8 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
     let mut moved = Vec::new();
     let Some(link) = coop.link.as_ref() else { return moved };
     let r = &mut coop.repl;
+    // Drops and pickups a full stream refused go first, in order.
+    r.loose_out.flush(|to, item| link.send_reliable(to, item));
     for e in std::mem::take(&mut r.inbox) {
         match e {
             Event::RelReset { .. } => {
@@ -1335,10 +1394,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         if matches!(c.value, Value::Place { .. }) {
                             r.heard_place.insert(c.reference, c.value.clone());
                         }
-                        if apply(sim, &mut r.slow, &c, residents.as_deref_mut(), commands) {
-                            if matches!(c.value, Value::Enabled { .. } | Value::Exists { .. }) && !sim.is_actor(c.reference) {
-                                r.refreshed.push(c.reference);
-                            }
+                        if apply_heard(sim, r, &c, residents.as_deref_mut(), commands) {
                             if !followed {
                                 r.corrections += 1;
                                 *r.corrected.entry((c.reference, c.value.comp())).or_default() += 1;
@@ -1475,7 +1531,10 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                 r.lag.push(snapshot_lag(&mut r.lag_floor, here_ms, ms));
                 r.poses_heard += poses.len() as u64;
                 for p in poses {
-                    let s = r.slow.get(&p.reference).cloned().unwrap_or_default();
+                    if coop.host_disabled.contains(&p.reference) {
+                        continue;
+                    }
+                    let Some(s) = r.slow.get(&p.reference).filter(|s| s.space != 0) else { continue };
                     let flags = p.flags | if s.dead { npc_flag::DEAD } else { 0 };
                     let n = NpcState {
                         reference: p.reference,
@@ -1498,10 +1557,14 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                         info!("co-op trace: {:08X} pose heard at {now:.3}: ({:.0}, {:.0}, {:.0})", p.reference, n.feet[0], n.feet[1], n.feet[2]);
                     }
                     let t = coop.npcs.entry(p.reference).or_default();
-                    t.samples.push_back((now, n));
-                    while t.samples.len() > 8 {
-                        t.samples.pop_front();
+                    if t.samples.back().is_some_and(|(at, was)| {
+                        was.space != n.space
+                            || (now - *at > NPC_GAP && Vec3::from_array(was.feet).distance(Vec3::from_array(n.feet)) > NPC_JUMP)
+                    }) {
+                        t.samples.clear();
+                        t.delay = 0.0;
                     }
+                    t.heard(now, n);
                 }
             }
             _ => {}
@@ -1556,6 +1619,26 @@ fn place_here(sim: &nvf_play::sim::SimState, rf: u32) -> Option<Value> {
 /// put right.
 fn followed_place(heard: &HashMap<u32, Value>, sim: &nvf_play::sim::SimState, c: &Change) -> bool {
     matches!(c.value, Value::Place { .. }) && heard.get(&c.reference).is_some_and(|h| place_here(sim, c.reference).as_ref() == Some(h))
+}
+
+/// A guest: apply one of the host's changes here ([`apply`]); whether it changed anything.
+/// A loose item this player took and the host has not answered for stays taken: the host's
+/// word that it still lies there is older than the pickup (a digest's resend), and putting
+/// it back let the player take it a second time. What is not an actor and came, went or
+/// was made here follows in its collision and drawing ([`Repl::refreshed`]): a player's drop
+/// made here by `Value::Item` had neither, and hung where it was made until the cell loaded
+/// again.
+fn apply_heard(sim: &mut nvf_play::sim::SimState, r: &mut Repl, c: &Change, residents: Option<&mut Residents>, commands: &mut Commands) -> bool {
+    if r.held.contains_key(&c.reference) && matches!(c.value, Value::Enabled { deleted: false, .. }) {
+        return false;
+    }
+    if !apply(sim, &mut r.slow, c, residents, commands) {
+        return false;
+    }
+    if matches!(c.value, Value::Enabled { .. } | Value::Exists { .. } | Value::Item { .. }) && !sim.is_actor(c.reference) {
+        r.refreshed.push(c.reference);
+    }
+    true
 }
 
 /// Apply one of the host's changes here; whether it changed anything.
@@ -1664,6 +1747,10 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
         Value::Look { base, level, all_levels, rolls, worn } => {
             let s = slow.entry(c.reference).or_default();
             (s.base, s.level, s.all_levels, s.rolls) = (*base, *level, *all_levels, *rolls);
+            // The body's inventory is this player's own loot, not the host's.
+            if s.dead {
+                return false;
+            }
             let items: Vec<FormId> = worn.iter().map(|&i| FormId(i)).collect();
             let dressed = w.wear_as(rf, &items).unwrap_or(false);
             if dressed {
@@ -1702,11 +1789,13 @@ fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut check
                 Ok(made) => {
                     r.loose += 1;
                     info!("replication: player {} dropped {} x{count}{} at {pos:?} in cell {:#010X}: made here as {made}, every player sees it", id + 1, sim.name(FormId(base)).as_deref().unwrap_or("?"), if data.is_plain() { String::new() } else { format!(" ({data:?})") }, cell_of.map_or(0, |c| c.0));
-                    // A full stream refuses it; the stream starts again and resends the whole state.
-                    let _ = link.send_reliable(Some(id), repl::pack_loose(&Loose::Made { local, host: made.0 }));
+                    // Its collision and drawing at once, as a drop of this game's own.
+                    r.refreshed.push(made.0);
+                    send_loose(link, &mut r.loose_out, Some(id), &Loose::Made { local, host: made.0 });
                     // A guest's drops lying here are bounded: its oldest goes.
                     if let Some(old) = host_checks.dropped(id, made.0) {
                         let _ = sim.world.set_deleted(FormId(old), true);
+                        r.refreshed.push(old);
                         info!("replication: player {}'s oldest drop {old:#010X} taken away: at most {} of its drops lie in the world", id + 1, checks::DROPS_KEPT);
                     }
                 }
@@ -1724,24 +1813,74 @@ fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut check
             match decide_take(sim, host_checks, reference, reach) {
                 Take::Grant { count } => {
                     info!("replication: player {} took {name} x{count} {reference:#010X}: gone for every player", id + 1);
-                    let _ = link.send_reliable(Some(id), repl::pack_loose(&Loose::Granted { reference }));
+                    // Gone here: its collision and drawing go with it.
+                    r.refreshed.push(reference);
+                    send_loose(link, &mut r.loose_out, Some(id), &Loose::Granted { reference });
                 }
                 Take::Refuse { base, count, data, why } => {
                     match why {
                         Some(why) => super::refused_by(host_checks, id, why, now),
                         None => info!("replication: player {} took {name} {reference:#010X}, but it was already taken: it does not get it", id + 1),
                     }
-                    // A full stream refuses it; the stream starts again and resends the whole state.
-                    let _ = link.send_reliable(Some(id), repl::pack_loose(&Loose::Refused { reference, base, count, data }));
+                    send_loose(link, &mut r.loose_out, Some(id), &Loose::Refused { reference, base, count, data });
                 }
                 Take::Unknown => {
                     warn!("replication: player {} took {reference:#010X}, which is no player's dropped item here: refused", id + 1);
-                    let _ = link.send_reliable(Some(id), repl::pack_loose(&Loose::Refused { reference, base: 0, count: 0, data: ItemData::default() }));
+                    send_loose(link, &mut r.loose_out, Some(id), &Loose::Refused { reference, base: 0, count: 0, data: ItemData::default() });
                 }
             }
         }
         Loose::Made { .. } | Loose::Refused { .. } | Loose::Granted { .. } => {}
     }
+}
+
+/// How many refused loose messages wait at most; past it the oldest goes, with a warning.
+const LOOSE_WAITING_MAX: usize = 1024;
+
+/// The players' drop, pickup and answer messages (`Loose`) are events, not state: a full
+/// reliable stream refuses one, and the stream starting again does not send it again (it
+/// sends the world's state). A lost pickup left the host's copy lying, and the next pickup
+/// took it again. A refused one waits here and goes again, once, before any later one to
+/// the same player, so each player gets them in the order they were made.
+#[derive(Default)]
+struct LooseOut {
+    waiting: std::collections::VecDeque<(Option<u8>, Vec<u8>)>,
+}
+
+impl LooseOut {
+    /// Send `item` to `to` through `push` (the reliable stream's: false when full), or keep
+    /// it to go after those to `to` that still wait.
+    fn send(&mut self, to: Option<u8>, item: Vec<u8>, mut push: impl FnMut(Option<u8>, Vec<u8>) -> bool) {
+        if self.waiting.iter().any(|(t, _)| *t == to) || !push(to, item.clone()) {
+            if self.waiting.len() >= LOOSE_WAITING_MAX {
+                if let Some((t, _)) = self.waiting.pop_front() {
+                    warn!("replication: {LOOSE_WAITING_MAX} drop and pickup messages wait for a full stream: the oldest (to {t:?}) is dropped");
+                }
+            }
+            self.waiting.push_back((to, item));
+        }
+    }
+
+    /// Those waiting go again, in order; for each player, up to the first the stream still
+    /// refuses.
+    fn flush(&mut self, mut push: impl FnMut(Option<u8>, Vec<u8>) -> bool) {
+        let mut full: Vec<Option<u8>> = Vec::new();
+        self.waiting.retain(|(to, item)| {
+            if full.contains(to) {
+                return true;
+            }
+            if push(*to, item.clone()) {
+                return false;
+            }
+            full.push(*to);
+            true
+        });
+    }
+}
+
+/// Send a loose message on the reliable stream, or keep it to go again ([`LooseOut`]).
+fn send_loose(link: &Link, out: &mut LooseOut, to: Option<u8>, l: &Loose) {
+    out.send(to, repl::pack_loose(l), |to, item| link.send_reliable(to, item));
 }
 
 /// The host makes what a guest dropped: `count` of `base` lying at `pos`, a player's drop,
@@ -1858,32 +1997,11 @@ fn return_held(sim: &mut nvf_play::sim::SimState, r: &mut Repl) -> i32 {
 fn guest_loose(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, l: Loose, moved: &mut Vec<u32>) {
     match l {
         Loose::Made { local, host } => {
-            let (lf, hf) = (FormId(local), FormId(host));
             r.loose += 1;
-            match sim.world.peek(lf).filter(|s| !s.deleted() && s.enabled()).cloned() {
-                Some(s) => {
-                    // This game's copy takes the host's number: the same item for everyone.
-                    let _ = sim.world.set_deleted(lf, true);
-                    if sim.world.peek(hf).is_none() && sim.world.place_as(hf, s.base, s.cell, s.pos, s.rot).is_ok() {
-                        if let Ok(n) = sim.world.get(hf) {
-                            n.count = s.count;
-                            n.extra = s.extra;
-                            n.player_drop = true;
-                        }
-                    }
-                    r.shared.insert(host, (s.base.0, s.count));
-                    r.host_items.insert(host);
-                    if !moved.contains(&host) {
-                        moved.push(host);
-                    }
-                    info!("replication: this player's dropped {} {lf} is {hf} in the host's world", sim.name(s.base).as_deref().unwrap_or("?"));
-                }
-                None => {
-                    // Taken back here before the host had it: taken there too.
-                    info!("replication: this player's dropped {lf} was taken back before the host made it ({hf}): taken there too");
-                    // A full stream refuses it; the stream starts again and resends the whole state.
-                    let _ = link.send_reliable(None, repl::pack_loose(&Loose::Took { reference: host }));
-                }
+            if !guest_made(r, sim, FormId(local), FormId(host), moved) {
+                // Taken back here before the host had it: taken there too.
+                info!("replication: this player's dropped {local:#010X} was taken back before the host made it ({host:#010X}): taken there too");
+                send_loose(link, &mut r.loose_out, None, &Loose::Took { reference: host });
             }
         }
         Loose::Granted { reference } => {
@@ -1904,6 +2022,32 @@ fn guest_loose(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, l: 
         }
         Loose::Dropped { .. } | Loose::Took { .. } => {}
     }
+}
+
+/// A guest: the host made this player's drop `lf` as `hf` (`Loose::Made`). This game's copy
+/// takes the host's number: the same item for everyone. The copy it retires and the one it
+/// makes get their collision and drawing at once ([`Repl::refreshed`]); before, the new one
+/// had neither and hung where the drop was made, mid-fall, until the cell loaded again,
+/// while the retired one kept its old collision. False when this game's copy is gone
+/// already (taken back before the host made it).
+fn guest_made(r: &mut Repl, sim: &mut nvf_play::sim::SimState, lf: FormId, hf: FormId, moved: &mut Vec<u32>) -> bool {
+    let Some(s) = sim.world.peek(lf).filter(|s| !s.deleted() && s.enabled()).cloned() else { return false };
+    let _ = sim.world.set_deleted(lf, true);
+    if sim.world.peek(hf).is_none() && sim.world.place_as(hf, s.base, s.cell, s.pos, s.rot).is_ok() {
+        if let Ok(n) = sim.world.get(hf) {
+            n.count = s.count;
+            n.extra = s.extra;
+            n.player_drop = true;
+        }
+    }
+    r.shared.insert(hf.0, (s.base.0, s.count));
+    r.host_items.insert(hf.0);
+    r.refreshed.extend([lf.0, hf.0]);
+    if !moved.contains(&hf.0) {
+        moved.push(hf.0);
+    }
+    info!("replication: this player's dropped {} {lf} is {hf} in the host's world", sim.name(s.base).as_deref().unwrap_or("?"));
+    true
 }
 
 /// Apply the host's `Loose::Refused` answer on the guest: discard held units if the pickup
@@ -1964,8 +2108,7 @@ fn guest_drops(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, phy
         if !sleeping && now - still < DROP_REST && now - since < CARRY_FALL_MAX {
             continue;
         }
-        // A full stream refuses it; the stream starts again and resends the whole state.
-        let _ = link.send_reliable(None, repl::pack_loose(&Loose::Dropped { local: k.0, base, count, cell, pos, rot, data }));
+        send_loose(link, &mut r.loose_out, None, &Loose::Dropped { local: k.0, base, count, cell, pos, rot, data });
         r.drops_sent.insert(k.0);
         r.drops_waiting.remove(&k.0);
         r.loose += 1;
@@ -1992,8 +2135,7 @@ fn guest_drops(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, phy
             r.held.insert(k, held);
         }
         info!("replication: this player took the dropped {} {k:#010X}: asked of the host", sim.ref_name(None, k).as_deref().unwrap_or("?"));
-        // A full stream refuses it; the stream starts again and resends the whole state.
-        let _ = link.send_reliable(None, repl::pack_loose(&Loose::Took { reference: k }));
+        send_loose(link, &mut r.loose_out, None, &Loose::Took { reference: k });
     }
 }
 
@@ -2630,6 +2772,35 @@ fn no_way(graph: &fnv_nav::NavGraph, world: &fnv_sim::World, from: fnv_nav::Plac
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_actor_near_a_far_guest_is_in_its_area() {
+        let place = Place::Exterior(1);
+        let pos = [80_100.0, 0.0, 0.0];
+        assert!(actor_in_area(1, pos, place, [80_000.0, 0.0, 0.0]));
+        assert!(!actor_in_area(1, pos, place, [0.0; 3]));
+        assert!(!actor_in_area(1, pos, Place::Interior(2), pos));
+    }
+
+    #[test]
+    fn a_guest_that_teleports_gets_its_new_area_again() {
+        let mut r = Repl::default();
+        let place = Place::Exterior(1);
+        r.refresh_actor_area(1, place, [100.0, 100.0, 0.0]);
+        r.poses.entry(1).or_default().insert(9, SentActor {
+            at: 0.0,
+            pose: ActorPose { reference: 9, feet: [500.0, 100.0, 0.0], heading: 0.0, pitch: 0.0, flags: 0, attacks: 0, blocks: 0 },
+            left: None,
+        });
+        r.refresh_actor_area(1, place, [110.0, 100.0, 0.0]);
+        assert!(r.poses[&1].contains_key(&9));
+        r.refresh_actor_area(1, place, [800.0, 100.0, 0.0]);
+        assert!(!r.poses.contains_key(&1));
+        assert!(actor_in_area(1, [500.0, 100.0, 0.0], place, [800.0, 100.0, 0.0]));
+        let last = Some((place, [100.0, 100.0, 0.0]));
+        assert!(area_changed(last, Place::Interior(2), [100.0, 100.0, 0.0]));
+        assert!(area_changed(last, place, [100.0, -1.0, 0.0]));
+    }
 
     fn placed_in(id: u32, cell: u32, disabled: bool, parent: Option<u32>) -> fnv_sim::refs::PlacedRef {
         fnv_sim::refs::PlacedRef {
@@ -3602,6 +3773,94 @@ mod tests {
         assert!(own_drops(&guest.world, &BTreeSet::from([own.0]), &host_items).is_empty(), "once");
     }
 
+    /// #6225: a player's drop the host's stream makes here (`Value::Item`) gets its collision
+    /// and drawing at once; before, it hung where it was made until the cell loaded again.
+    #[test]
+    fn a_players_drop_made_by_the_hosts_stream_gets_its_collision_at_once() {
+        let mut guest = gun_world();
+        let mut r = Repl::default();
+        let hosts = FormId(0xFF00_0123);
+        let heard = Change { reference: hosts.0, value: Value::Item { base: GUN, count: 1, cell: 0, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], data: ItemData::default() } };
+        let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        assert!(apply_heard(&mut guest, &mut r, &heard, None, &mut commands));
+        assert!(guest.world.peek(hosts).is_some_and(|s| s.player_drop && !s.deleted()));
+        assert_eq!(r.refreshed, [hosts.0], "its collision and drawing follow");
+    }
+
+    /// #6225: a guest's own drop taking the host's number (`Loose::Made`): the copy it
+    /// retires loses its collision and the one it makes gets it, at once.
+    #[test]
+    fn a_guests_drop_taking_the_hosts_number_refreshes_both_copies() {
+        let mut guest = gun_world();
+        let mut r = Repl::default();
+        let local = guest.world.place(FormId(GUN), None, [4.0; 3], [0.0; 3], 1).unwrap();
+        guest.world.get(local).unwrap().player_drop = true;
+        let hosts = FormId(0xFF00_0456);
+        let mut moved = Vec::new();
+        assert!(guest_made(&mut r, &mut guest, local, hosts, &mut moved));
+        assert!(guest.world.peek(local).is_some_and(|s| s.deleted()), "retired");
+        assert!(guest.world.peek(hosts).is_some_and(|s| s.player_drop && !s.deleted() && s.pos == [4.0; 3]), "made where it lay");
+        assert_eq!(r.refreshed, [local.0, hosts.0]);
+        assert_eq!(moved, [hosts.0]);
+        // Taken back here before the host made it: nothing to retire, the host is told.
+        let _ = guest.world.set_deleted(hosts, true);
+        assert!(!guest_made(&mut r, &mut guest, hosts, FormId(0xFF00_0789), &mut moved));
+    }
+
+    /// #6225: a drop, pickup or answer a full stream refuses goes again, once, after the
+    /// stream takes items again, and before any later one to the same player; another
+    /// player's are not held up.
+    #[test]
+    fn a_refused_loose_message_goes_again_once_in_order() {
+        let mut out = LooseOut::default();
+        let mut got: Vec<(Option<u8>, Vec<u8>)> = Vec::new();
+        let mut full = true;
+        let push = |got: &mut Vec<(Option<u8>, Vec<u8>)>, full: bool, to: Option<u8>, item: Vec<u8>| {
+            if full && to == Some(1) {
+                return false;
+            }
+            got.push((to, item));
+            true
+        };
+        out.send(Some(1), vec![1], |to, i| push(&mut got, full, to, i));
+        out.send(Some(1), vec![2], |to, i| push(&mut got, full, to, i));
+        out.send(Some(2), vec![3], |to, i| push(&mut got, full, to, i));
+        assert_eq!(got, [(Some(2), vec![3])], "another player's goes at once");
+        out.flush(|to, i| push(&mut got, full, to, i));
+        assert_eq!(got.len(), 1, "still full: none goes");
+        full = false;
+        out.send(Some(1), vec![4], |to, i| push(&mut got, full, to, i));
+        assert_eq!(got.len(), 1, "a later one waits behind the refused");
+        out.flush(|to, i| push(&mut got, full, to, i));
+        out.flush(|to, i| push(&mut got, full, to, i));
+        assert_eq!(got, [(Some(2), vec![3]), (Some(1), vec![1]), (Some(1), vec![2]), (Some(1), vec![4])], "once each, in order");
+    }
+
+    /// #6225: a guest's pickup the host has not answered is not undone by the host's older
+    /// word that the item still lies there (a digest's resend): before, it lay there again
+    /// and could be taken a second time. Once answered, the host's word holds again.
+    #[test]
+    fn a_guests_pickup_is_not_undone_by_the_hosts_older_word() {
+        let mut guest = gun_world();
+        let mut r = Repl::default();
+        let shared = FormId(0xFF00_0321);
+        let heard = Change { reference: shared.0, value: Value::Item { base: GUN, count: 1, cell: 0, pos: [1.0; 3], rot: [0.0; 3], data: ItemData::default() } };
+        let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        assert!(apply_heard(&mut guest, &mut r, &heard, None, &mut commands));
+        // This player takes it: out of the world, held until the host answers.
+        let _ = guest.world.set_deleted(shared, true);
+        r.held.insert(shared.0, Held { base: FormId(GUN), extra: Default::default(), count: 1, at: 0.0 });
+        let older = Change { reference: shared.0, value: Value::Enabled { enabled: true, deleted: false } };
+        assert!(!apply_heard(&mut guest, &mut r, &older, None, &mut commands));
+        assert!(guest.world.peek(shared).is_some_and(|s| s.deleted()), "still taken");
+        // Refused (another player was first): the host's word that it lies holds.
+        r.held.remove(&shared.0);
+        assert!(apply_heard(&mut guest, &mut r, &older, None, &mut commands));
+        assert!(guest.world.peek(shared).is_some_and(|s| !s.deleted()));
+    }
+
     /// The snapshot lag over a host started again: its clock counts from zero, so without
     /// the reset every round reads the old run's lead (124204 ms).
     #[test]
@@ -3958,5 +4217,60 @@ mod tests {
         // The stream started again: nothing sent yet.
         sent = None;
         assert!(perks_due(&mut sent, std::iter::empty(), 18.0).is_some(), "a character with none says so");
+    }
+
+    /// A dead actor's inventory is this player's own loot: a `Value::Look` from the host
+    /// keeps its base/level/rolls in `slow` but must not re-add or equip looted gear. A
+    /// living actor's `Value::Look` still dresses it as the host's copy.
+    #[test]
+    fn a_hosts_look_does_not_redress_a_dead_actor() {
+        use fnv_sim::forms::{ActorBase, ArmorClass, BaseData, BaseForm, Entry, Item, ItemKind};
+        let (armor, npc_base, bare_base) = (FormId(0x0001_5001), FormId(0x0001_5002), FormId(0x0001_5003));
+        let mut forms = fnv_sim::forms::FormStore::default();
+        let armor_item = Item {
+            kind: ItemKind::Armor, value: Some(50), money: None, auto_worth: None, weight: Some(5.0), slots: Some(1 << 2), projectile: None, health: Some(100), non_playable: false, cant_drop: false,
+            armor_class: ArmorClass::Light, power_armor: false, armor_dr: None, armor_dt: Some(6.0), weapon_damage: None, weight_mods: [0.0; 3], drawable: false,
+            not_for_npcs: false, thrown: false, quest_item: false, icon: None, placed_count: None, teaches: None, cant_be_taken: false, modulates_voice: false, weapon_traits: None,
+        };
+        for (id, sig, data) in [
+            (armor, *b"ARMO", BaseData::Item(armor_item)),
+            (npc_base, *b"NPC_", BaseData::Actor(ActorBase { entries: vec![Entry::new(armor, 1)], attributes: None })),
+            (bare_base, *b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })),
+        ] {
+            forms.bases.insert(id, BaseForm { id, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+            forms.sigs.insert(id, sig);
+        }
+        let forms = Box::leak(Box::new(forms));
+        let refs = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut guest = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        let (corpse, alive) = (FormId(0xFF00_0001), FormId(0xFF00_0002));
+        guest.world.place_as(corpse, npc_base, None, [0.0; 3], [0.0; 3]).unwrap();
+        guest.world.place_as(alive, bare_base, None, [10.0, 0.0, 0.0], [0.0; 3]).unwrap();
+        assert_eq!(guest.world.equipment(corpse), Some(vec![armor]), "starts wearing the armor");
+        assert_eq!(guest.world.item_count(corpse, armor).unwrap(), 1);
+
+        let (mut queue, bevy_world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
+        let mut commands = Commands::new(&mut queue, &bevy_world);
+        let mut slow = HashMap::new();
+
+        // The actor is dead; this guest loots its armor.
+        assert!(super::apply(&mut guest, &mut slow, &Change { reference: corpse.0, value: Value::Life { dead: true } }, None, &mut commands));
+        assert_eq!(guest.world.remove_item(corpse, armor, 1).unwrap(), 1);
+        assert_eq!(guest.world.item_count(corpse, armor).unwrap(), 0);
+
+        // The host's Look still lists the armor (on a rejoin, sweep, or resend): base/level/rolls
+        // are recorded, but the corpse's inventory is untouched.
+        let look = Change { reference: corpse.0, value: Value::Look { base: npc_base.0, level: 7, all_levels: true, rolls: 3, worn: vec![armor.0] } };
+        assert!(!super::apply(&mut guest, &mut slow, &look, None, &mut commands));
+        assert_eq!(guest.world.item_count(corpse, armor).unwrap(), 0, "looted armor must not come back");
+        let s = &slow[&corpse.0];
+        assert_eq!((s.base, s.level, s.all_levels, s.rolls), (npc_base.0, 7, true, 3));
+
+        // A living actor's Look still adds and equips the worn item.
+        assert_eq!(guest.world.item_count(alive, armor).unwrap(), 0);
+        let live_look = Change { reference: alive.0, value: Value::Look { base: bare_base.0, level: 5, all_levels: false, rolls: 1, worn: vec![armor.0] } };
+        assert!(super::apply(&mut guest, &mut slow, &live_look, None, &mut commands));
+        assert_eq!(guest.world.item_count(alive, armor).unwrap(), 1);
+        assert_eq!(guest.world.equipment(alive), Some(vec![armor]));
     }
 }

@@ -118,22 +118,30 @@ thread_local! {
     static HOST: RefCell<Option<ScriptHost>> = const { RefCell::new(None) };
 }
 
+/// The manifest's API version as a comparable `(major, minor, patch)` tuple, so a
+/// check is "this version or newer" rather than a list a newer version falls
+/// through (#8471). Spellings are `0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`.
+fn api_version_tuple() -> (u32, u32, u32) {
+    let v = nvforever_codemod::codemod::api_version();
+    let mut parts = v.split('.');
+    // A part that does not parse falls to 0; the manifest only admits API_VERSIONS, so
+    // this is a safety net, not a path a real manifest reaches (#8471 review).
+    let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
 fn is_v02_or_newer() -> bool {
-    matches!(
-        nvforever_codemod::codemod::api_version().as_str(),
-        "0.2" | "0.3" | "0.3.1"
-    )
+    api_version_tuple() >= (0, 2, 0)
 }
 
 fn is_v03_or_newer() -> bool {
-    matches!(
-        nvforever_codemod::codemod::api_version().as_str(),
-        "0.3" | "0.3.1"
-    )
+    api_version_tuple() >= (0, 3, 0)
 }
 
 fn is_v031() -> bool {
-    nvforever_codemod::codemod::api_version() == "0.3.1"
+    api_version_tuple() >= (0, 3, 1)
 }
 
 impl ScriptHost {

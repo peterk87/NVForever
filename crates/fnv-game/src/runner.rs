@@ -642,7 +642,7 @@ fn quest(g: &Game, s: &str) -> Result<FormId, String> {
 /// A quest variable by name: (instance, index).
 fn quest_var(g: &Game, q: FormId, var: &str) -> Result<(InstKey, u16), String> {
     let def = &g.data.quests[&q];
-    let script = def.script.and_then(|s| g.data.script(s)).ok_or_else(|| format!("{} has no script", g.data.name(q)))?;
+    let script = def.script.and_then(|s| g.data.enabled_script(s)).ok_or_else(|| format!("{} has no script", g.data.name(q)))?;
     let i = script.var_index(var).ok_or_else(|| format!("{} declares no variable {var:?}", g.data.name(q)))?;
     Ok((InstKey::Quest { quest: q }, i))
 }

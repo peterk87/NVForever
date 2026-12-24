@@ -1030,13 +1030,10 @@ fn set_hook() {
             // any panic); the smoke scenario covers the test aid's route, which logs it itself.
             // Outside Android, a loss with no panic takes `render_error` below (#2934): it sends
             // `AppExit`, so `main` returns and stops the poll thread (`gpu_poll::stop`) first.
-            #[cfg(target_os = "linux")]
-            // SAFETY: libc's `_exit` ends the process at once with status 1; nothing after it runs.
-            unsafe {
-                libc::_exit(1)
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "android")))]
-            std::process::exit(1);
+            // The one end of the process ([`end_process`], #8480) closes a running frame
+            // capture first: the App's teardown, which otherwise writes its trailer, is skipped.
+            #[cfg(not(target_os = "android"))]
+            end_process(1, EndBy::Exit);
         }
     }));
 }
@@ -1253,9 +1250,67 @@ pub fn exit_now(exit: AppExit) -> ! {
     // The run log and the console are queued `Lines` (log_queue.rs); their writer threads end
     // with the process, so drain them here: `_exit` runs no destructor.
     flush_logs();
+    end_process(code, EndBy::Exit)
+}
+
+/// How [`end_process`] ends the process on Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EndBy {
+    /// `std::process::exit` (Windows' normal exit: its driver, Streamline and the exit
+    /// watcher tear down there).
+    Exit,
+    /// `TerminateProcess` on itself, which runs no DLL's detach code (lost_exit.rs).
+    Terminate,
+}
+
+/// The run log's last line on Linux, written just before `_exit` (#8480): the exit watcher
+/// that logs the exit code is Windows only (exit_watch.rs), so without it a Linux log could
+/// not show whether the work after "the game exited normally" finished.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn tail_line(code: i32) -> String {
+    format!("exit: tail done, code {code}")
+}
+
+/// The one rule for ending the process (#8480): [`exit_now`], the panic hook's lost device and
+/// the lost device's watchdog (`lost_exit::end_process`) all end here, so the three cannot
+/// drift. First a frame capture still running is closed with a bounded wait (the App's
+/// teardown, which closes it otherwise, is skipped on the last two routes); then, on Linux,
+/// [`tail_line`]; then the process ends: `_exit` on Linux ([`exit_now`]'s comment, #1825),
+/// `TerminateProcess` on Windows for [`EndBy::Terminate`], else `std::process::exit`. Its
+/// lines are written at once ([`write_now`], the run log's lock waited on for at most 200 ms),
+/// as the queued ones may not be drained again. Takes no other engine lock and makes no GPU
+/// call.
+pub(crate) fn end_process(code: i32, by: EndBy) -> ! {
+    const TARGET: &str = "nvforever::crash";
+    match crate::frame_telemetry::finish_at_process_end() {
+        Some(true) => write_now("INFO", TARGET, "frame telemetry: capture closed at the process end"),
+        Some(false) => write_now(
+            "WARN",
+            TARGET,
+            &format!(
+                "frame telemetry: the capture's writer had not ended {} ms after the process end began; its file may have no trailer",
+                crate::frame_telemetry::PROCESS_END_WAIT.as_millis()
+            ),
+        ),
+        None => {}
+    }
+    #[cfg(target_os = "linux")]
+    write_now("INFO", TARGET, &tail_line(code));
+    #[cfg(windows)]
+    if by == EndBy::Terminate {
+        // SAFETY: ends this process with `code`; nothing after it runs. When it fails,
+        // `std::process::exit` below.
+        unsafe {
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+            TerminateProcess(GetCurrentProcess(), code as u32);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = by;
     // `libc` is a Linux-only dependency (`engine/nvforever/Cargo.toml`), so this branch is
     // gated on Linux, not on `unix`: Android and macOS are unix too and would fail to build.
     #[cfg(target_os = "linux")]
+    // SAFETY: libc's `_exit` ends the process at once with `code`; nothing after it runs.
     unsafe {
         libc::_exit(code)
     }
@@ -1266,6 +1321,13 @@ pub fn exit_now(exit: AppExit) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #8480: the Linux log's last line names the exit code.
+    #[test]
+    fn the_tail_line_names_the_exit_code() {
+        assert_eq!(tail_line(0), "exit: tail done, code 0");
+        assert_eq!(tail_line(1), "exit: tail done, code 1");
+    }
 
     #[test]
     fn android_gpu_exit_only_the_first_fatal_error_owns_the_handoff() {

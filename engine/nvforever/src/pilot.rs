@@ -3229,6 +3229,9 @@ fn door_switch(g: &Game, index: &crate::world::WorldData, door: u32, used: &[(u3
     let mut through: Vec<u32> = Vec::new();
     for u in g.data.scripts.values() {
         let unit = g.data.unit(*u);
+        if !unit.is_enabled() {
+            continue;
+        }
         if unit.unit.refs.iter().any(|s| matches!(s, RefSlot::Form(f) if *f == door)) {
             through.extend(unit.unit.refs.iter().filter_map(|s| match s {
                 RefSlot::Form(f) if *f != door && *f != FormId::PLAYER_REF.0 => Some(*f),

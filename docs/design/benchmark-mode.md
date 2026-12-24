@@ -356,7 +356,7 @@ and `--graphics enhanced` over every row a look sets (`--benchmark-presets` is n
 | --- | --- |
 | Quality preset | It reads the rows it covers and sets none at the start; its Steam Deck first start writes the INI |
 | Adaptive quality | A benchmark measures fixed settings, which the governor would lower while it measures |
-| Texture streaming | A benchmark measures fixed settings, and streaming changes the textures loaded while it measures (the test aid `NVF_TEXTURE_STREAMING` still turns it on where a benchmark runs the play mode) |
+| Texture streaming | A benchmark measures fixed settings, and streaming changes the textures loaded while it measures; it stays off there though the row is on by default (the test aid `NVF_TEXTURE_STREAMING` still turns it on where a benchmark runs the play mode) |
 | Head tracking, feet follow the ground, NPC diagonal movement, sky follows the game clock | Animation and the clock, not the picture; a benchmark's clock stands still |
 | Head tracking, feet follow the ground with `--benchmark-actors` | They cost processor time there, and keep the command line's state (`--no-head-tracking`, `--no-foot-ik`) |
 | Monitor, resolution, full screen, split layout, HDR output | The window is the benchmark's own (`--size`) |

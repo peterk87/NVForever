@@ -235,10 +235,22 @@ pub(super) fn untold(told: &mut std::collections::BTreeSet<Told>, quest: u32, no
 
 /// A page of the host's story heard on a guest: kept, and the quest lines of every quest that
 /// changed, not only the host's active one. Returns the new texture swaps and the lines.
+#[cfg(test)]
 fn hear_page<'a>(
     shared: &mut Shared,
     story: &mut HostStory,
     swaps: &mut fnv_game::functions::misc::TextureSwaps,
+    page: Vec<StoryEntry>,
+    def: impl Fn(FormId) -> Option<&'a fnv_game::quest::QuestDef>,
+) -> (Vec<(u32, String)>, Vec<QuestNotice>) {
+    hear_page_into(shared, story, swaps, None, page, def)
+}
+
+fn hear_page_into<'a>(
+    shared: &mut Shared,
+    story: &mut HostStory,
+    swaps: &mut fnv_game::functions::misc::TextureSwaps,
+    mut taken_rewards: Option<&mut fnv_game::coop_rewards::TakenRewards>,
     page: Vec<StoryEntry>,
     def: impl Fn(FormId) -> Option<&'a fnv_game::quest::QuestDef>,
 ) -> (Vec<(u32, String)>, Vec<QuestNotice>) {
@@ -247,7 +259,11 @@ fn hear_page<'a>(
     let swapped = take(story, swaps, page, &mut changed);
     let mut lines = Vec::new();
     for (q, old) in changed {
-        let (Some(def), Some(new)) = (def(q), story.quests.get(&q)) else { continue };
+        let Some(new) = story.quests.get(&q) else { continue };
+        if let Some(taken) = taken_rewards.as_deref_mut() {
+            taken.note_host_quest_change(q, old.as_ref(), new);
+        }
+        let Some(def) = def(q) else { continue };
         // Ended, or started over (earlier stage, objectives gone, or ended before): the lines
         // told of it are told again if it comes again.
         let again = old.as_ref().is_some_and(|o| o.ended || new.stage < o.stage || o.objectives.keys().any(|i| !new.objectives.contains_key(i)));
@@ -294,7 +310,7 @@ pub(super) fn share_story(time: Res<Time>, mut coop: ResMut<Coop>, mut script: O
         return;
     }
     let heard = std::mem::take(&mut coop.story.heard);
-    let (swapped, lines) = hear_page(&mut coop.story, &mut g.coop_host_story, &mut g.texture_swaps, heard, |q| g.data.quests.get(&q));
+    let (swapped, lines) = hear_page_into(&mut coop.story, &mut g.coop_host_story, &mut g.texture_swaps, Some(&mut g.coop_rewards_taken), heard, |q| g.data.quests.get(&q));
     for (on, texture) in swapped {
         info!("co-op: the host's texture swap: {texture} on {on:#010X}");
     }

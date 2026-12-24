@@ -330,7 +330,7 @@ pub(super) fn progress(
             }
         }
         // Not a guest (any more): the host's quests and story are this game's no longer.
-        _ if g.coop_host_quest.is_some() || !g.coop_host_ended.is_empty() || g.coop_host_name.is_some() => {
+        _ if g.coop_host_quest.is_some() || !g.coop_host_ended.is_empty() || g.coop_host_name.is_some() || !g.coop_rewards_taken.is_empty() => {
             g.coop_forget_host_quests();
             g.coop_host_story = Default::default();
             g.coop_host_name = None;

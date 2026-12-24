@@ -324,9 +324,14 @@ pub(crate) fn held_change(holds: bool, released: bool, camera: bool) -> Option<H
 /// other textures, and the ones no longer asked for are dropped by the cache. A view without an
 /// extracted camera this frame (the camera off, or its window minimised: Bevy keeps its
 /// `ViewTarget`) asks for none and drops its own, so the cache frees them; the component stays,
-/// so the opaque pipelines keep their key bit and nothing is specialised again on its return.
+/// so the opaque pipelines keep their key bit and nothing is specialised again on its return. So
+/// does a view still extracted that has no `ViewTarget` this frame (vendored bevy_render
+/// `prepare_view_targets` takes it away while the window's swap-chain texture is not acquired:
+/// Alt-Tab, a fullscreen switch), as reflect.rs `prepare` does: let go without a line (the lines
+/// speak of the camera, which is still on) and made again without one when it is back (#8336;
+/// until then the query left such a view out and its textures stayed held).
 fn prepare(
-    mut views: Query<(&ViewTarget, &mut NvfSurfaceBuffer, Has<ExtractedCamera>)>,
+    mut views: Query<(Option<&ViewTarget>, &mut NvfSurfaceBuffer, Has<ExtractedCamera>)>,
     mut textures: ResMut<TextureCache>,
     device: Res<RenderDevice>,
     mut released: Local<bool>,
@@ -336,10 +341,10 @@ fn prepare(
             info!("{}", change.line("surface buffer"));
             *released = change == Held::Released;
         }
-        if !camera {
+        let Some(target) = target.filter(|_| camera) else {
             buffer.textures.clear();
             continue;
-        }
+        };
         let samples = target.sampled_main_texture().map_or(1, |t| t.sample_count());
         let size = target.main_texture().size();
         buffer.textures = NVF_SURFACE_BUFFER_TARGETS
@@ -427,6 +432,18 @@ mod tests {
         assert_eq!(held_change(true, false, false), Some(Held::Released));
         assert_eq!(held_change(false, true, false), None, "already released");
         assert_eq!(held_change(false, true, true), Some(Held::Back));
+    }
+
+    /// A view still extracted without its `ViewTarget` this frame (the swap-chain texture not
+    /// acquired) is still visited, so its textures are let go (#8336): the query takes the target
+    /// as optional, and a view without one clears its textures as a camera-off does.
+    #[test]
+    fn a_view_without_its_target_lets_its_textures_go() {
+        let source = include_str!("surface_buffer.rs").replace("\r\n", "\n");
+        let start = source.find("fn prepare(").expect("prepare");
+        let body = &source[start..start + source[start..].find("\n}\n").expect("prepare's end")];
+        assert!(body.contains("Query<(Option<&ViewTarget>, &mut NvfSurfaceBuffer, Has<ExtractedCamera>)>"), "{body}");
+        assert!(body.contains("let Some(target) = target.filter(|_| camera) else {\n            buffer.textures.clear();\n            continue;\n        };"), "{body}");
         assert_eq!(Held::Released.line("surface buffer"), "surface buffer: the world camera is off: its textures released");
         assert_eq!(Held::Back.line("surface buffer"), "surface buffer: the world camera is back: its textures made again");
     }

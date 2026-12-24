@@ -133,9 +133,31 @@ pub enum Target {
     Prefab(String),
 }
 
+/// Splits a UIO include line on a run of one or more `:` separators, so a line may mix
+/// `::` and `:` (#8614: Companion Map Icons'
+/// `...xml::MapMenu:LocalMapQuestMarker`). Empty fields at the ends or between
+/// non-adjacent separators are kept for the caller's validation to reject.
+fn split_fields(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_run = false;
+    for (i, c) in text.char_indices() {
+        if c == ':' {
+            if !in_run {
+                out.push(text[start..i].trim());
+                in_run = true;
+            }
+            start = i + c.len_utf8();
+        } else {
+            in_run = false;
+        }
+    }
+    out.push(text[start..].trim());
+    out
+}
+
 fn is_entry_line(text: &str) -> bool {
-    let delimiter = if text.contains("::") { "::" } else { ":" };
-    let parts: Vec<_> = text.split(delimiter).map(str::trim).collect();
+    let parts = split_fields(text);
     (2..=3).contains(&parts.len()) && !parts.iter().any(|s| s.is_empty()) && parts[0].to_ascii_lowercase().ends_with(".xml")
 }
 
@@ -205,8 +227,7 @@ impl Lists {
             let (line, text) = lines[i];
             i += 1;
             let result: Result<Entry, String> = (|| {
-                let delimiter = if text.contains("::") { "::" } else { ":" };
-                let parts: Vec<_> = text.split(delimiter).map(str::trim).collect();
+                let parts = split_fields(text);
                 if !(2..=3).contains(&parts.len()) || parts.iter().any(|s| s.is_empty()) || !parts[0].to_ascii_lowercase().ends_with(".xml") {
                     return Err("malformed include/target".into());
                 }
@@ -383,6 +404,28 @@ mod tests {
         assert!(new.warnings.is_empty());
         assert_eq!(new.entries.len(), 3);
         assert_eq!(new.entries[1].target, Target::Prefab("menus\\prefabs\\mcm\\listrect.xml".into()));
+    }
+
+    #[test]
+    fn mixed_separators_split_include_target_and_tile() {
+        // [observed: Companion Map Icons/UIO/Public/CompanionMapIcons.txt, 0.10.0 log
+        // audit #8614] The target uses `::` after the include and `:` before the tile.
+        let lists = Lists::parse(
+            "uio\\public\\CompanionMapIcons.txt",
+            "Stentorious\\CompanionMapIcons\\LocalMapQuestMarker.xml::MapMenu:LocalMapQuestMarker\ntrue\nStentorious\\CompanionMapIcons\\WorldMapQuestMarker.xml::MapMenu:WorldMapQuestMarker\ntrue\n",
+        );
+        assert!(lists.warnings.is_empty(), "{:?}", lists.warnings);
+        assert_eq!(lists.entries.len(), 2);
+        let local = &lists.entries[0];
+        assert_eq!(local.include, "stentorious\\companionmapicons\\localmapquestmarker.xml");
+        assert_eq!(local.target, Target::Menu("mapmenu".into()));
+        assert_eq!(local.tile.as_deref(), Some("localmapquestmarker"));
+        assert_eq!(local.condition, Condition::True);
+        let world = &lists.entries[1];
+        assert_eq!(world.include, "stentorious\\companionmapicons\\worldmapquestmarker.xml");
+        assert_eq!(world.target, Target::Menu("mapmenu".into()));
+        assert_eq!(world.tile.as_deref(), Some("worldmapquestmarker"));
+        assert_eq!(world.condition, Condition::True);
     }
 
     #[test]

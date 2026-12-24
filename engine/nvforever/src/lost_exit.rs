@@ -21,8 +21,10 @@
 //! unattended machine does not keep a dead game up. Unattended runs (a test aid drives
 //! them) show no box (crash::tell_player_at_start), so they end within [`GRACE`].
 //!
-//! The end itself writes one line with the run log's lock waited on for at most 200 ms
-//! (`crash::write_now`) and takes no other engine lock and makes no GPU call: on Windows
+//! The end itself (`crash::end_process`, shared with every exit route, #8480) closes a
+//! running frame capture with a bounded wait, writes its lines with the run log's lock
+//! waited on for at most 200 ms (`crash::write_now`) and takes no other engine lock and
+//! makes no GPU call: on Windows
 //! `TerminateProcess` on itself, which runs no DLL's detach code (a driver's included)
 //! [documented: Microsoft, "TerminateProcess": "the state of global data maintained by
 //! dynamic-link libraries (DLLs) may be compromised"; it is what we want skipped here];
@@ -152,22 +154,11 @@ pub fn arm(watch: &'static Watch) -> bool {
 pub const NO_WATCHDOG: &str = "render: the lost device's exit watchdog could not be started; the process is ended now (exit code 1)";
 
 /// End the process now with exit code 1, after `line` in the run log.
+/// The end itself is `crash::end_process` (#8480), the one rule every exit route shares:
+/// `TerminateProcess` on Windows, `_exit` on Linux, a running frame capture closed first.
 pub fn end_process(line: &str) -> ! {
     crate::crash::write_now("ERROR", "nvforever::lost_exit", line);
-    // When it fails, `std::process::exit` below.
-    #[cfg(windows)]
-    // SAFETY: ends this process with code 1; nothing after it runs.
-    unsafe {
-        use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
-        TerminateProcess(GetCurrentProcess(), 1);
-    }
-    #[cfg(target_os = "linux")]
-    // SAFETY: libc's `_exit` ends the process at once with status 1; nothing after it runs.
-    unsafe {
-        libc::_exit(1)
-    }
-    #[cfg(not(target_os = "linux"))]
-    std::process::exit(1)
+    crate::crash::end_process(1, crate::crash::EndBy::Terminate)
 }
 
 #[cfg(test)]
