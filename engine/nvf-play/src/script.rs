@@ -90,7 +90,7 @@ use crate::script_events::{self, Capsule, EffectCtx, InvView, ScriptAid, ScriptE
 use crate::script_hud::ScriptHud;
 use crate::sim::SimState;
 use crate::loading::TravelRequest;
-use crate::{ItemUsed, Location, OpenContainer, PlayData, PlaySet, PlayState, PlayWorld, RefChanged, Travel};
+use crate::{ItemUsed, Location, OpenContainer, PlayData, PlaySet, PlayState, PlayWorld, RefChanged};
 use bevy::prelude::*;
 use fnv_game::game::{event, menus, ActMode};
 use fnv_game::script_runner::Moment;
@@ -2868,10 +2868,6 @@ const START_MENU_FRAMES: u32 = 60;
 /// the game (`seamless::Crossing::holds_world`). Absent in tests that build without them.
 type SeamlessScripts<'w> = (Option<ResMut<'w, crate::seamless::Staged>>, Option<Res<'w, crate::phys::StagedPhys>>, Option<Res<'w, Time<Real>>>);
 
-/// The pause, the co-op hold, the seamless doors' state and the player's view (a move
-/// within the interior turns it to the marker, #9289).
-type HoldAndPlayer<'w> = (Res<'w, crate::pause::Paused>, Option<Res<'w, crate::coop_hold::CoopHold>>, SeamlessScripts<'w>, Option<ResMut<'w, crate::player::Player>>);
-
 type ScreenAndMenus<'w, 's> = (
     Option<Res<'w, crate::loading::StartCover>>,
     ResMut<'w, crate::loading::Loading>,
@@ -3103,32 +3099,8 @@ enum NearMove {
     Here,
     /// A spot nearby: the player is put there, with no loading screen.
     Step,
-    /// Farther within the interior the player is in, whose cell is loaded: the player is
-    /// put there, facing the move's heading, with no loading screen and no autosave
-    /// (#9289; [`script_move`]).
-    Within,
     /// Anything else: a travel.
     Far,
-}
-
-/// How a script's move of the player to `t` goes, from `here` with the character's feet
-/// at `feet`; `loaded` is whether the physics holds the cell around `t.feet`
-/// (`PhysState::ready_around`). Another cell or worldspace is a travel; in the same place
-/// [`near_move`] decides, except that a far move within an interior whose cell is loaded
-/// is [`NearMove::Within`] [hypothesis, #9289: the original moves the player within an
-/// interior with no loading screen however far (the Dunwich Building's vision, two
-/// MoveTo a few thousand units apart in one cell, flashes in and out under an image-space
-/// effect); observer check docs/handoff/observer-checks/9289-same-cell-moveto.md].
-/// Outdoors a far move stays a travel: the cells around the target may need streaming.
-fn script_move(here: Location, t: &Travel, feet: Option<[f32; 3]>, loaded: bool) -> NearMove {
-    if t.destination(here) != here {
-        return NearMove::Far;
-    }
-    let Some(f) = feet else { return NearMove::Far };
-    match near_move(f, t.feet) {
-        NearMove::Far if here.interior.is_some() && loaded => NearMove::Within,
-        n => n,
-    }
 }
 
 /// A script's move of the player from `from` to `to` (feet), both in the same place: on
@@ -3175,62 +3147,6 @@ mod near_move_tests {
     }
 }
 
-#[cfg(test)]
-mod script_move_tests {
-    use super::{NearMove, script_move};
-    use crate::{Location, Travel};
-
-    /// The Dunwich Building's second level under Tale of Two Wastelands (#9289).
-    const CELL: u32 = 0x0A01_7F51;
-    const WORLD: u32 = 0x0000_003C;
-    const HERE: Location = Location { world: WORLD, interior: Some(CELL) };
-    /// Where the player stood on the trigger.
-    const FEET: [f32; 3] = [400.0, -900.0, 3808.0];
-
-    fn to(interior: Option<u32>, world: Option<u32>, feet: [f32; 3]) -> Travel {
-        Travel { world, interior, feet, heading_deg: 90.0, pitch_deg: Some(0.0) }
-    }
-
-    /// The vision's MoveTo, thousands of units away in the same loaded interior: no travel.
-    #[test]
-    fn a_far_move_within_the_loaded_interior_is_no_travel() {
-        let t = to(Some(CELL), None, [-1648.0, 2640.0, 3808.0]);
-        assert_eq!(script_move(HERE, &t, Some(FEET), true), NearMove::Within);
-        // Up or down a storey of the same cell too.
-        let t = to(Some(CELL), None, [400.0, -900.0, 808.0]);
-        assert_eq!(script_move(HERE, &t, Some(FEET), true), NearMove::Within);
-    }
-
-    /// Near moves keep their own rules (#8915).
-    #[test]
-    fn near_moves_within_the_interior_are_unchanged() {
-        assert_eq!(script_move(HERE, &to(Some(CELL), None, FEET), Some(FEET), true), NearMove::Here);
-        assert_eq!(script_move(HERE, &to(Some(CELL), None, [410.0, -900.0, 3808.0]), Some(FEET), true), NearMove::Step);
-    }
-
-    #[test]
-    fn another_cell_or_the_outdoors_is_a_travel() {
-        assert_eq!(script_move(HERE, &to(Some(0x0A01_7F52), None, FEET), Some(FEET), true), NearMove::Far);
-        assert_eq!(script_move(HERE, &to(None, Some(WORLD), [0.0, 0.0, 0.0]), Some(FEET), true), NearMove::Far);
-    }
-
-    /// Outdoors a far move may need cells streamed: still a travel, even with them in.
-    #[test]
-    fn a_far_move_outdoors_is_a_travel() {
-        let out = Location { world: WORLD, interior: None };
-        let t = to(None, Some(WORLD), [FEET[0] + 3000.0, FEET[1], FEET[2]]);
-        assert_eq!(script_move(out, &t, Some(FEET), true), NearMove::Far);
-    }
-
-    /// The interior's cell not loaded, or no character yet: the full travel.
-    #[test]
-    fn without_the_cell_or_the_character_it_is_a_travel() {
-        let t = to(Some(CELL), None, [-1648.0, 2640.0, 3808.0]);
-        assert_eq!(script_move(HERE, &t, Some(FEET), false), NearMove::Far);
-        assert_eq!(script_move(HERE, &t, None, true), NearMove::Far);
-    }
-}
-
 /// One frame of scripts, then their effects.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_scripts(
@@ -3248,7 +3164,7 @@ pub(crate) fn run_scripts(
     mut open: MessageWriter<OpenContainer>,
     mut used: MessageReader<ItemUsed>,
     (mut sit, mut terminals, mut lockpicks, mut doors, mut refused, pending_engine, joining, tweak_settings, new_game_clock, code_mods, frame, assets): UsesAndLoads,
-    (paused, hold, (mut seamless, staged_phys, real), mut player): HoldAndPlayer,
+    (paused, hold, (mut seamless, staged_phys, real)): (Res<crate::pause::Paused>, Option<Res<crate::coop_hold::CoopHold>>, SeamlessScripts),
     (cover, mut screen, bindings, tiles, page, mut mods_ticks, menu_to_open, voice, mut active): ScreenAndMenus,
 ) {
     // Items the player used up in the inventory menu (the menu already removed them),
@@ -3910,29 +3826,13 @@ pub(crate) fn run_scripts(
                 // new game's start) needs no loading; one to a spot a step away needs none
                 // either, but the player is put there (#8915: `player.SetPos y` by 13 units
                 // was dropped, and the player stayed outside the trigger it was moved into).
-                // Farther within a loaded interior (the Dunwich Building's vision, #9289)
-                // the player is put there too, facing the marker, with no loading screen.
-                let near = script_move(*location, &t, feet, phys.ready_around(t.feet));
+                let near = if t.destination(*location) == *location { feet.map_or(NearMove::Far, |f| near_move(f, t.feet)) } else { NearMove::Far };
                 if near == NearMove::Here {
                     info!("script: the player is moved to where they stand ({:?}); no travel", t.feet);
                 } else if near == NearMove::Step {
                     phys.arrive_player(t.feet);
                     let at = phys.player.as_ref().map_or(t.feet, |c| c.feet);
                     info!("script: the player is moved a step to {:?} (asked {:?}); no travel", at, t.feet);
-                } else if near == NearMove::Within {
-                    // As a travel puts the player (`phys::travel`), without the reload.
-                    phys.arrive_player(t.feet);
-                    let at = phys.player.as_ref().map_or(t.feet, |c| c.feet);
-                    phys.placed_at = Some(at);
-                    if let Some(p) = player.as_deref_mut() {
-                        p.feet = at;
-                        p.placed = Some(at);
-                        p.heading = t.heading_deg.to_radians();
-                        if let Some(pitch) = t.pitch_deg {
-                            p.pitch = pitch.to_radians().clamp(-crate::player::MAX_PITCH, crate::player::MAX_PITCH);
-                        }
-                    }
-                    info!("script: the player is moved within interior {:?} to {:?} (asked {:?}) heading {:.1}; no travel", t.interior, at, t.feet, t.heading_deg);
                 } else {
                     // `+ 0.0` prints a level -0.0 as 0.0.
                     let pitch = t.pitch_deg.map_or_else(|| "kept".to_string(), |p| format!("{:.1}", p + 0.0));
