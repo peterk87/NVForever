@@ -12,7 +12,8 @@ use bevy_reflect::prelude::*;
 use bevy_render::{
     extract_component::{ExtractComponent, ExtractComponentPlugin},
     render_phase::{sort_phase_system, AddRenderCommand, DrawFunctions, ViewSortedRenderPhases},
-    ExtractSchedule, Render, RenderApp, RenderSystems,
+    sync_world::MainEntity,
+    Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
 };
 pub use node::{begin_deferred_resolve, end_deferred_resolve, main_transmissive_pass_3d};
 pub use phase::Transmissive3d;
@@ -21,6 +22,24 @@ pub use texture::ViewTransmissionTexture;
 use texture::prepare_core_3d_transmission_textures;
 
 use crate::{DrawMaterial, MeshPipelineKey};
+
+/// NVForever unread copy (node.rs): an entity that draws nothing and is in the transmissive
+/// phase only so that the view's transmission texture is made. Where nothing else reads the
+/// texture, the copy is left out.
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct TransmissionCopyAnchor;
+
+/// The [`TransmissionCopyAnchor`]s of the main world.
+#[derive(Resource, Default)]
+pub struct TransmissionCopyAnchors(pub Vec<MainEntity>);
+
+fn extract_transmission_copy_anchors(
+    mut anchors: ResMut<TransmissionCopyAnchors>,
+    query: Extract<Query<Entity, With<TransmissionCopyAnchor>>>,
+) {
+    anchors.0.clear();
+    anchors.0.extend(query.iter().map(MainEntity::from));
+}
 
 /// Enables screen-space transmission for cameras.
 pub struct ScreenSpaceTransmissionPlugin;
@@ -34,6 +53,7 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
         };
 
         render_app
+            .init_resource::<TransmissionCopyAnchors>()
             .init_resource::<DrawFunctions<Transmissive3d>>()
             .init_resource::<ViewSortedRenderPhases<Transmissive3d>>()
             .add_render_command::<Transmissive3d, DrawMaterial>()
@@ -41,7 +61,10 @@ impl Plugin for ScreenSpaceTransmissionPlugin {
                 Render,
                 sort_phase_system::<Transmissive3d>.in_set(RenderSystems::PhaseSort),
             )
-            .add_systems(ExtractSchedule, phase::extract_transmissive_camera_phases)
+            .add_systems(
+                ExtractSchedule,
+                (phase::extract_transmissive_camera_phases, extract_transmission_copy_anchors),
+            )
             .add_systems(
                 Render,
                 prepare_core_3d_transmission_textures.in_set(RenderSystems::PrepareResources),
