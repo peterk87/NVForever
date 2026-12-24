@@ -324,7 +324,9 @@ fn random_changes<M: Kind>(bindless: bool, on: bool, numbers: bool) -> Vec<Vec<u
     let ours = held::<M>(&app);
     set(false);
     for (_, h) in &wall {
-        let _: &mut M = &mut app.world_mut().resource_mut::<Assets<M>>().get_mut(h).unwrap();
+        let mut materials = app.world_mut().resource_mut::<Assets<M>>();
+        let mut material = materials.get_mut(h).unwrap();
+        let _: &mut M = &mut material;
     }
     app.update();
     app.update();

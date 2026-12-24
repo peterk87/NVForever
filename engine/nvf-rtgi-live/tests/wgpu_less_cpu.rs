@@ -921,10 +921,12 @@ fn textures_settle_and_unsettle() {
     assert_eq!(walked(), (0, 0));
     assert_eq!(walked(), (0, 0));
     gpu.write(&textures[3], 1, 0, false, 7);
-    assert_eq!(walked(), (1, 0), "written");
+    // Walked by the pass, and looked at once more at the submission: it is not settled until
+    // the device's tracker has seen it sampled there.
+    assert_eq!(walked(), (1, 1), "written");
     assert_eq!(walked(), (0, 0));
     let _view = textures[4].create_view(&Default::default());
-    assert_eq!(walked(), (1, 0), "a new view");
+    assert_eq!(walked(), (1, 1), "a new view");
     assert_eq!(walked(), (0, 0));
     // Written after the pass was recorded: found at the submission.
     let recorded = pass();
@@ -959,9 +961,12 @@ fn a_destroyed_texture_is_still_an_error() {
         gpu.queue.submit([recorded]);
         let at_submission = errors(&gpu);
         assert!(at_submission.len() == 1 && at_submission[0].contains("destroyed"), "{ways:?}: {at_submission:?}");
-        drop(pass_with(&gpu, &target, &[&group], 1));
-        let in_pass = errors(&gpu);
-        assert!(in_pass.len() == 1 && in_pass[0].contains("destroyed"), "{ways:?}: {in_pass:?}");
+        // Recording one more is no error, submitting it is.
+        let recorded = pass_with(&gpu, &target, &[&group], 1);
+        assert_eq!(errors(&gpu), Vec::<String>::new(), "{ways:?}");
+        gpu.queue.submit([recorded]);
+        let after = errors(&gpu);
+        assert!(after.len() == 1 && after[0].contains("destroyed"), "{ways:?}: {after:?}");
     }
 }
 

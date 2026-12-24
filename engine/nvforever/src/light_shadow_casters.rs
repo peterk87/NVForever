@@ -33,7 +33,7 @@
 
 use bevy::camera::primitives::{Aabb, Frustum, Sphere};
 use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
-use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
+use bevy::ecs::entity::EntityHashMap;
 use bevy::light::cluster::nvf_bits::nvf_less_cpu_stats;
 use bevy::light::{NvfShadowCasterCandidates, SimulationLightSystems};
 use bevy::pbr::HoldLightShadowMaps;

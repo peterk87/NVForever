@@ -1559,6 +1559,11 @@ unsafe fn merge(
             for (selector, new_state) in new_many {
                 let merged_state = *current_simple | new_state;
 
+                // NVForever: as in the two cases below. Left in, a part of a sampled texture
+                // that the second view does not cover is put into the state
+                // `RESOURCE | UNKNOWN`, which is another image layout than `RESOURCE`.
+                let merged_state = merged_state - TextureUses::UNKNOWN;
+
                 if invalid_resource_state(merged_state) {
                     return Err(ResourceUsageCompatibilityError::from_texture(
                         unsafe { metadata_provider.get(index) },

@@ -1,6 +1,8 @@
 //! The streaming jobs' budgets: nvf-play's [`nvf_play::frame_budget`], which its physics cells
 //! take from too, under the name they had here (docs/design/streaming-hitches.md §3.3).
-pub use nvf_play::frame_budget::{follow, report, Job, Mode, StreamPace};
+pub use nvf_play::frame_budget::{follow, report, Job, StreamPace};
+#[cfg(test)]
+pub use nvf_play::frame_budget::Mode;
 
 /// Whether the streaming work that only reads records runs on read threads: a cell's
 /// grass (placing, merged meshes), the distant trees' lists, the body weapons' folder list

@@ -1272,6 +1272,37 @@ storage capacities (`storage_buffer_capacity`), and `src/cluster/gpu.rs` uses
 `StoreOp::Store` on desktop GPUs for the tiny dummy cluster color attachment (keeping
 `StoreOp::Discard` on Android) so `wgpu_core`'s encoder `discards` list stays empty.
 
+### Less CPU work (2026-12-23)
+
+**Cluster bits**: extraction copies the bits when `version` changed; `NvfClusterBits::encode`
+writes upstream's index lists and headers; buffers are rewritten only when `version` or an
+object's GPU index changed.
+
+**Material values.** `src/nvf_material_values.rs`: a `Modified` material whose numbers alone
+changed is written to its slab row at extraction, without marking meshes; the rest goes
+upstream's way. `nvf_draw_changed_blends_last` keeps upstream's order of equal blended meshes.
+`NVF_MATERIAL_VALUES=0` restores upstream. Drop this patch if upstream updates material data in
+place. Tests: `nvf_material_values_tests.rs`, `nvf-assets/tests/material_values.rs`.
+
+**Hidden meshes told to the CPU.** Occlusion answers on the CPU (bevy_pbr
+`src/render/nvf_hidden.rs`, new; `mesh_preprocess.wesl`, `gpu_preprocess.rs`, `mesh.rs`;
+bevy_render `src/batching/gpu_preprocessing.rs`): the late culling phase notes hidden meshes in
+a bit buffer, read back frames later; sorted items hidden for three answers start no draws. Off
+until nvforever's gpu_occlusion.rs asks. Kept bins (`gpu_preprocessing.rs`,
+`render_phase/mod.rs`): packed bins are reused while a phase's bins are unchanged;
+`NVF_KEEP_BINS=0` repacks. Test: `nvf-assets/tests/hidden_feedback.rs` (needs a GPU).
+
+**Particle squares** (`NVF_PARTICLE_QUADS`, default on): `src/render/mesh_bindings.rs` adds
+binding 10 to the unified mesh layout, vertex stage only, where a stage has at least 16 storage
+buffers. `MeshLayouts::nvf_quad_records` is one fixed buffer of 65,536 records of 52 bytes.
+nvf-assets' `particle_quads.rs` writes it. Next free binding in group 2: 11.
+
+**Mesh-relative skin matrices** (`NVF_ROOT_POSES`, default on): `src/render/skin.rs` stores
+each joint matrix relative to its skinned mesh and rewrites a skin only when a bone moved
+against the mesh. `skinning.wesl` multiplies by the mesh's `world_from_local` /
+`previous_world_from_local` under `NVF_SKIN_RELATIVE`, which `mesh.rs` adds with `SKINNED`.
+`NvfSkinProbe` and `NvfSkinWorld` give tests the table without a GPU.
+
 ### Light loop hooks in `src/render/pbr_functions.wesl` (#6219)
 
 nvforever's light loop is written in this file, each part under `@if` with a run-wide
@@ -1657,6 +1688,15 @@ optional injected slice hull check. Without `NvfSkipDirLightShadowView` no view 
 skip runs and without `NvfDirLightSliceHulls` no injected slice hulls are applied, but
 active orthographic cascades still pre-filter casters with the light-space sphere
 envelope (`build_active_ortho_envelope`) when they support it.
+
+### Less CPU work (2026-12-23)
+
+**Cluster bits** (`NVF_CLUSTER_BITS`, default on): with storage buffers and no GPU clustering,
+`assign_objects_to_clusters` writes each cluster's objects as bits (`Clusters::nvf_bits`) and
+leaves upstream's lists empty. A view is redone only when its camera, grid or a gathered object
+changed (`version`). `NvfLampUnseen(Some((place, range)))` keeps a point or spot light without
+shadow maps out of the clusters while it has that place and range. Tests:
+`src/cluster/nvf_bits.rs` (the bits and the bytes for the GPU are upstream's lists).
 
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -2233,6 +2273,17 @@ fallbacks (an empty list, e.g. capabilities not read); upstream panics there (`u
 FIFO is the one present mode every Vulkan surface must offer [documented: Vulkan spec,
 `VkPresentModeKHR`]. Nothing else changes.
 
+### Less CPU work (2026-12-23)
+
+**Material queue and partial slab uploads.** `erased_render_asset.rs` caps new materials per
+frame and wakes waiting ones by their image (`NVF_MATERIALS_PER_FRAME`);
+`material_bind_groups.rs` uploads only changed rows. Drop if upstream does both. Tests: those
+files' own, and `nvf-assets/tests/material_values.rs`.
+
+**Kept bins** (`NVF_KEEP_BINS`, default on): `src/batching/gpu_preprocessing.rs` keeps the
+packed bins of a render phase while its bins are unchanged. **No empty command buffers**
+(`NVF_SKIP_EMPTY`): see wgpu-core below.
+
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 The shader cache, for composed shaders kept between runs (perf/pipeline-cache, 2026-11-19).
@@ -2314,6 +2365,17 @@ bit once per view. All cameras, shadow origins, fade ranges and culling tests ar
 Source archive SHA-256
 `bf4437e702d23468c52a80b5dab68409b41aad7e4973c09e15b2388530704704`.
 
+### Less CPU work (2026-12-23)
+
+**One visibility pass** (`NVF_VISIBILITY_PASS`, default on), `src/visibility/nvf_pass.rs`: the
+reset, the distance ranges, the camera test and the search for newly hidden objects read dense
+tables of the objects in one walk on the calling thread, instead of four loops over the
+entities. The visible lists and every change mark are upstream's. **Still skins**
+(`NVF_STILL_SKINS`): a skinned mesh's box is worked out only when a joint with vertices, the
+mesh, the skin or the box was written, and written only when it is different. `0` restores the
+four loops and the box of every frame. Tests: `src/visibility/nvf_pass_tests.rs` (random worlds,
+both ways, every frame compared).
+
 ## bevy_transform 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 Hierarchy transform propagation (`#4790`, `[design]`). One change in `src/systems.rs`
@@ -2346,6 +2408,32 @@ test with the default phase pooling. All other values preserve normal sizing.
 NVF_SLAB_CENSUS=1 adds occupancy to render stress samples. Each tuple lists the
 number of slabs, live materials, texture slots and occupied texture slots for
 the opaque, masked, transparent and remaining pools, respectively.
+
+**Dirty children** (2026-12-23, `NVF_DIRTY_CHILDREN`, default on), `src/systems.rs`,
+`src/plugins.rs`: the pass that marks changed trees notes the child each change came from, and
+below a parent that did not move only those children are visited. Known difference: a
+`GlobalTransform` written by hand below a parent that stays is not put right when a sibling
+moves. Tests: in `src/systems.rs`, random trees both ways.
+
+## wgpu-core 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
+
+Staging chunks are pooled and suballocated (`src/resource.rs`, `src/device/queue.rs`), and
+occupied resource slots are visited in index order (`src/track`).
+
+**Less work per pass (2026-12-23).** A render pass stores and checks each bind group once
+(`NVF_WGPU_BIND_ONCE`). Internal command buffers are opened only for barriers or clears
+(`NVF_SKIP_EMPTY`, also bevy_render's second submit and bevy_pbr's empty shadow views). Textures
+that are initialised and only sampled are "settled" and left out of usage scopes, init checks
+and submission barriers until a copy, write, new view or destruction
+(`NVF_WGPU_SETTLED_TEXTURES`; `track/settled.rs` has the rules). `0` restores upstream's way.
+Debug builds assert that the skipped walk finds nothing. Tests:
+`nvf-rtgi-live/tests/wgpu_less_cpu.rs`, `nvf-assets/tests/empty_shadow_views.rs`.
+
+**One state too many** (2026-12-23), `merge` in `src/track/texture.rs`: when a pass samples a
+whole texture and then a part of it, upstream leaves the `UNKNOWN` bit in the state of the rest,
+so the rest is put into `RESOURCE | UNKNOWN`, which `wgpu-hal` maps to another image layout than
+the bind groups name, with a needless barrier back. The bit is taken out, as in the two cases
+beside it. Test: `random_streams_do_the_same_to_every_texture`.
 
 ## wgpu-hal 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
 

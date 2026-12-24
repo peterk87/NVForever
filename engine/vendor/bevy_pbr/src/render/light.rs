@@ -3783,7 +3783,7 @@ pub fn queue_shadows(
                     nvf_unready += 1;
                     continue;
                 };
-                Some(crate::material::material_bind_group_sort_key(
+                Some(material_bind_group_sort_key(
                     material_instance.asset_id.type_id(),
                     material.binding.group.0,
                 ))

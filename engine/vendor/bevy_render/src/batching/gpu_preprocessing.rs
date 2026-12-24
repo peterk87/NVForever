@@ -1594,7 +1594,7 @@ static NVF_KEEP_BINS: core::sync::atomic::AtomicBool = core::sync::atomic::Atomi
 pub fn nvf_keep_bins() -> bool {
     static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANTED.get_or_init(|| !std::env::var("NVF_KEEP_BINS").is_ok_and(|v| v.trim() == "0"))
-        && NVF_KEEP_BINS.load(core::sync::atomic::Ordering::Relaxed)
+        && NVF_KEEP_BINS.load(Ordering::Relaxed)
 }
 
 /// NVForever kept bins: tables used again and tables packed anew, over the run.
@@ -1603,7 +1603,7 @@ pub static NVF_BIN_PACKS: [core::sync::atomic::AtomicU64; 2] =
 
 /// For tests, which compare the two in one process.
 pub fn nvf_set_keep_bins(on: bool) {
-    NVF_KEEP_BINS.store(on, core::sync::atomic::Ordering::Relaxed);
+    NVF_KEEP_BINS.store(on, Ordering::Relaxed);
 }
 
 /// Allocate mesh uniforms during bin unpacking unless disabled at startup.
@@ -1797,7 +1797,7 @@ impl SceneUnpackingClassBuffers {
         }
         upload(&mut self.jobs, render_device, render_queue);
         // NVForever kept bins: the rest is in its GPU buffers since it was packed.
-        if core::mem::take(&mut self.nvf_kept) {
+        if mem::take(&mut self.nvf_kept) {
             return;
         }
         upload(&mut self.instances, render_device, render_queue);
@@ -3413,7 +3413,7 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             .or_default();
 
         // NVForever kept bins: whether a batch set changed since the last time here.
-        let nvf_changed = core::mem::replace(&mut view_binned_render_phase.nvf_bins_changed, false)
+        let nvf_changed = mem::replace(&mut view_binned_render_phase.nvf_bins_changed, false)
             || !nvf_keep_bins();
         nvf_jobs.clear();
 
@@ -3523,7 +3523,7 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
                 }
             }
             if !class.is_empty() {
-                NVF_BIN_PACKS[usize::from(!kept)].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                NVF_BIN_PACKS[usize::from(!kept)].fetch_add(1, Ordering::Relaxed);
             }
             class.write(&render_device, &render_queue);
         }
@@ -3558,7 +3558,7 @@ fn nvf_note_bins(phase: TypeId, nanos: u64) {
         packs: [u64; 2],
     }
     static COUNTS: std::sync::Mutex<Option<Counts>> = std::sync::Mutex::new(None);
-    let packs = || NVF_BIN_PACKS.each_ref().map(|n| n.load(core::sync::atomic::Ordering::Relaxed));
+    let packs = || NVF_BIN_PACKS.each_ref().map(|n| n.load(Ordering::Relaxed));
     let mut counts = COUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let now = counts.get_or_insert_with(|| Counts {
         since: std::time::Instant::now(),

@@ -3596,7 +3596,7 @@ pub fn setup_morph_and_skinning_defs(
     let mut add_skin_data = || {
         shader_defs.push("SKINNED".into());
         // NVForever: the skin matrices are relative to the mesh (render/skin.rs, NVF_ROOT_POSES).
-        if skin::nvf_root_poses() {
+        if nvf_root_poses() {
             shader_defs.push("NVF_SKIN_RELATIVE".into());
         }
         vertex_attributes.push(Mesh::ATTRIBUTE_JOINT_INDEX.at_shader_location(offset));
@@ -5486,6 +5486,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use super::{AtomicU64ZeroBitIter, MeshPipelineKey};
