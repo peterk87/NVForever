@@ -2112,6 +2112,8 @@ pub(crate) struct ExtraIndex {
     pub(crate) burning: BTreeSet<FormId>,
     /// `RefExtra::destroyed`, for [`Game::destroyed_refs`]: the compass asks every frame.
     pub(crate) destroyed: BTreeSet<FormId>,
+    /// `RefExtra::damage` where there is any, for [`Game::damaged_refs`].
+    pub(crate) damaged: BTreeSet<FormId>,
     /// `RefExtra::furniture`, for [`ExtraState::on_furniture`]: the AI asks whenever an
     /// actor looks for a seat.
     on_furniture: BTreeSet<FormId>,
@@ -2306,6 +2308,7 @@ impl ExtraIndex {
         set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
         set(&mut self.burning, r, e.is_some_and(|e| e.burning.is_some()));
         set(&mut self.destroyed, r, e.is_some_and(|e| e.destroyed));
+        set(&mut self.damaged, r, e.is_some_and(|e| e.damage.is_some()));
         set(&mut self.on_furniture, r, e.is_some_and(|e| e.furniture.is_some()));
         let package = e.and_then(|e| e.current_package);
         let filed = self.package_of.get(&r).copied();

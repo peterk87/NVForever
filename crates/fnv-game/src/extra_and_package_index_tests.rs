@@ -263,38 +263,52 @@ fn followers_and_teammates_from_the_index_match_the_full_walk() {
     assert_eq!(teammates_both_ways(&mut g), vec![FormId(0x9100)]);
 }
 
-/// The destroyed references from the index match the walk of every `RefExtra`: with a write
-/// the index has not taken yet, after it has, and with the index down.
+/// The destroyed and the damaged references from the index match the walk of every
+/// `RefExtra`: with a write the index has not taken yet, after it has, and with the index
+/// down.
 #[test]
-fn destroyed_refs_from_the_index_match_the_full_walk() {
+fn destroyed_and_damaged_refs_from_the_index_match_the_full_walk() {
     use std::collections::HashSet;
 
     fn both_ways(g: &mut Game, want: &[FormId]) {
+        fn check(g: &Game, want: &HashSet<FormId>, how: &str) {
+            assert_eq!(&g.destroyed_refs(), want, "{how}");
+            let mut damaged: Vec<_> = g.damaged_refs().collect();
+            damaged.sort_unstable();
+            let mut want: Vec<_> = want.iter().copied().collect();
+            want.sort_unstable();
+            assert_eq!(damaged, want, "{how}, each once");
+        }
         let want: HashSet<FormId> = want.iter().copied().collect();
-        assert_eq!(g.destroyed_refs(), want, "a pending write");
+        check(g, &want, "a pending write");
         g.extra.refresh_index();
         assert!(g.extra.index.initialized);
-        assert_eq!(g.destroyed_refs(), want, "the refreshed index");
+        check(g, &want, "the refreshed index");
         g.extra.values_mut().for_each(|_| {});
         assert!(!g.extra.index.initialized);
-        assert_eq!(g.destroyed_refs(), want, "the full walk");
+        check(g, &want, "the full walk");
         g.extra.refresh_index();
+    }
+    // Destroyed and damaged go together here.
+    fn set(e: &mut crate::game::RefExtra, on: bool) {
+        e.destroyed = on;
+        e.damage = on.then(Default::default);
     }
 
     let (data, forms, refs) = empty_game();
     let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
     let [a, b, c] = [0x6001, 0x6002, 0x6003].map(FormId);
     both_ways(&mut g, &[]);
-    g.extra.entry(a).or_default().destroyed = true;
+    set(g.extra.entry(a).or_default(), true);
     g.extra.entry(b).or_default().teammate = true;
     both_ways(&mut g, &[a]);
-    g.extra.entry(c).or_default().destroyed = true;
+    set(g.extra.entry(c).or_default(), true);
     both_ways(&mut g, &[a, c]);
-    g.extra.get_mut(&a).unwrap().destroyed = false;
+    set(g.extra.get_mut(&a).unwrap(), false);
     both_ways(&mut g, &[c]);
     g.extra.remove(&c);
     both_ways(&mut g, &[]);
-    g.extra.values_mut().for_each(|e| e.destroyed = true);
+    g.extra.values_mut().for_each(|e| set(e, true));
     both_ways(&mut g, &[a, b]);
 }
 

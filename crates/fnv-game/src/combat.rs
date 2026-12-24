@@ -1633,9 +1633,17 @@ impl Game<'_> {
         def.stages.iter().filter(|s| i32::from(s.index) <= stage && s.model.is_some()).max_by_key(|s| s.index).and_then(|s| s.model.as_deref())
     }
 
-    /// The references that have taken object damage (destruction stages).
+    /// The references that have taken object damage (destruction stages), in no order. From
+    /// the index and the references written since, as in [`Game::destroyed_refs`].
     pub fn damaged_refs(&self) -> impl Iterator<Item = FormId> + '_ {
-        self.extra.iter().filter(|(_, e)| e.damage.is_some()).map(|(r, _)| *r)
+        let index = &self.extra.index;
+        let all = (!index.initialized).then(|| self.extra.keys());
+        let near = index.initialized.then(|| {
+            let written = self.extra.dirty_refs().iter().filter(|r| !index.damaged.contains(r));
+            index.damaged.iter().chain(written)
+        });
+        let refs = all.into_iter().flatten().chain(near.into_iter().flatten()).copied();
+        refs.filter(|r| self.extra.get(r).is_some_and(|e| e.damage.is_some()))
     }
 
     pub fn model_damage_stage(&self, r: FormId) -> u8 {
