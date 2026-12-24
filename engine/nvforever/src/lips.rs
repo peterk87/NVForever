@@ -58,7 +58,7 @@ use fnv_actor::Appearance;
 use fnv_sim::FormId;
 use fnv_voice::lip::{channel, Lip, CHANNELS, CHANNEL_NAMES, PHONEMES};
 use nvf_assets::actor::{PartUse, SpawnedActor};
-use nvf_assets::morph::{MorphEyes, MorphViews, MORPH_COUNTS};
+use nvf_assets::morph::{Bounds, MorphEyes, MorphViews, Put, VertexWriter, MORPH_COUNTS};
 use nvf_assets::GameData;
 use nvf_play::voice::{sound_position, VoiceState};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -631,7 +631,8 @@ impl Face {
     }
 
     /// Bring the meshes to what the face shows; how many were written.
-    fn write(&mut self, meshes: &mut Assets<Mesh>) -> u32 {
+    /// `put` gives the positions to a shape's mesh and says whether it could.
+    fn write(&mut self, mut put: impl FnMut(&Moving, Vec<[f32; 3]>) -> bool) -> u32 {
         let w = self.last;
         let mut written = 0;
         for m in &mut self.shapes {
@@ -639,8 +640,7 @@ impl Face {
             if !shape_changed(&m.morphs, &m.shown, &w) {
                 continue;
             }
-            if let Some(mut mesh) = meshes.get_mut(&m.mesh) {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, morphed(&m.base, &m.morphs, &w));
+            if put(m, morphed(&m.base, &m.morphs, &w)) {
                 m.shown = w;
                 written += 1;
             }
@@ -1501,7 +1501,11 @@ fn drive(
         }
         face.show(w);
         if !st.in_view_only {
-            face.write(&mut meshes);
+            face.write(|m, positions| {
+                let Some(mut mesh) = meshes.get_mut(&m.mesh) else { return false };
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+                true
+            });
         }
     }
     for r in gone {
@@ -1516,7 +1520,7 @@ const HEAD_REACH: f32 = 64.0;
 /// Write the faces some camera may see whose weights changed since their meshes were last
 /// written; the others wait, their weights going on. After the frame's transforms and
 /// frusta, before the asset events: the frame that turns to a face draws it as it is now.
-fn write_faces(mut state: ResMut<LipState>, mut meshes: ResMut<Assets<Mesh>>, bones: Query<&GlobalTransform>, views: MorphViews, mut eyes: Local<MorphEyes>) {
+fn write_faces(mut state: ResMut<LipState>, mut writer: VertexWriter, mut drawn: Query<Bounds>, bones: Query<&GlobalTransform>, views: MorphViews, mut eyes: Local<MorphEyes>) {
     // Most frames no face changed, or there is none: nothing to find out then.
     if !state.faces.values().any(|f| f.unwritten) {
         return;
@@ -1527,7 +1531,16 @@ fn write_faces(mut state: ResMut<LipState>, mut meshes: ResMut<Assets<Mesh>>, bo
         // Without a head bone the face's place is not known: written.
         let at = face.head.as_ref().and_then(|h| bones.get(h.node).ok());
         if at.is_none_or(|g| eyes.may_see(g.translation_vec3a(), HEAD_REACH)) {
-            written += face.write(&mut meshes);
+            written += face.write(|m, positions| match writer.put(m.mesh.id(), positions) {
+                Put::Not => false,
+                Put::Changed => true,
+                Put::InPlace(new) => {
+                    if let Ok(bounds) = drawn.get_mut(m.entity) {
+                        bounds.put(new);
+                    }
+                    true
+                }
+            });
         } else {
             left += std::mem::take(&mut face.moved);
         }

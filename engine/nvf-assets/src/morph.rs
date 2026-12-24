@@ -31,13 +31,25 @@
 //! bounds swept along each directional light), so that a flag behind the player whose shadow
 //! lies on the ground ahead goes on waving there. `NVF_MORPH_IN_VIEW=0` writes every shown
 //! shape wherever it is, as before.
+//!
+//! Only their vertices are sent
+//! ----------------------------
+//! [design] A morph moves vertices and nothing else, so its mesh need not count as a changed
+//! asset, which would send all of it to the render world as if it were new and have every
+//! entity drawing it looked at again ([`VertexWriter`], vendored bevy_render's
+//! `mesh/nvf_vertices.rs`). What does depend on the pose is the entities' bounds, which are
+//! written here then ([`Bounds`]); whatever follows a change of bounds (a lamp's held
+//! shadow map) goes on seeing one. `NVF_VERTICES_IN_PLACE=0`: a changed mesh, as before.
 
 use crate::anim_play::{OwnCycle, Playing};
-use bevy::camera::primitives::{Aabb, Frustum};
+use bevy::camera::primitives::{Aabb, Frustum, MeshAabb};
+use bevy::camera::visibility::{DynamicSkinnedMeshBounds, NoAutoAabb, NoFrustumCulling};
+use bevy::ecs::query::QueryData;
 use bevy::ecs::system::SystemParam;
 use bevy::math::Vec3A;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
+use bevy::render::mesh::NvfMovedVertices;
 use bevy::shape::HalfSpace;
 use fnv_nif::anim::{GeomMorpher, Sequence, ValueTrack};
 use std::collections::{HashMap, HashSet};
@@ -64,6 +76,83 @@ pub struct MorphInView(pub bool);
 pub fn in_view_from_env() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("NVF_MORPH_IN_VIEW").is_none_or(|v| v != "0"))
+}
+
+/// Overrides `NVF_VERTICES_IN_PLACE` (the tests run both ways in one process).
+#[derive(Resource, Clone, Copy)]
+pub struct VerticesInPlace(pub bool);
+
+/// `NVF_VERTICES_IN_PLACE`, read once: on unless it is `0`.
+fn in_place_from_env() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_VERTICES_IN_PLACE").is_none_or(|v| v != "0"))
+}
+
+/// Puts new positions on meshes that are drawn (module notes, "Only their vertices are sent").
+#[derive(SystemParam)]
+pub struct VertexWriter<'w> {
+    pub meshes: ResMut<'w, Assets<Mesh>>,
+    setting: Option<Res<'w, VerticesInPlace>>,
+    /// Not there without a renderer.
+    moved: Option<Res<'w, NvfMovedVertices>>,
+}
+
+/// What [`VertexWriter::put`] did.
+#[derive(Debug, PartialEq)]
+pub enum Put {
+    /// The mesh is gone, or has another number of vertices: nothing.
+    Not,
+    /// The mesh is a changed asset now, and everything follows from that.
+    Changed,
+    /// Its vertices are written over the old ones; those drawing it need these bounds
+    /// ([`Bounds`]).
+    InPlace(Option<Aabb>),
+}
+
+impl VertexWriter<'_> {
+    /// `positions` for `mesh`'s vertices.
+    pub fn put(&mut self, mesh: AssetId<Mesh>, positions: Vec<[f32; 3]>) -> Put {
+        if self.meshes.get(mesh).is_none_or(|m| m.count_vertices() != positions.len()) {
+            return Put::Not;
+        }
+        let positions = VertexAttributeValues::Float32x3(positions);
+        if let Some(moved) = self.moved.as_ref().filter(|_| self.setting.as_ref().map_or_else(in_place_from_env, |s| s.0)) {
+            let Some(to) = self.meshes.get_mut_untracked(mesh) else { return Put::Not };
+            // Otherwise compressed: the whole mesh.
+            if let Some(old @ VertexAttributeValues::Float32x3(_)) = to.attribute_mut(Mesh::ATTRIBUTE_POSITION) {
+                *old = positions;
+                moved.push(mesh);
+                return Put::InPlace(to.get_aabb());
+            }
+        }
+        let Some(mut to) = self.meshes.get_mut(mesh) else { return Put::Not };
+        to.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+        Put::Changed
+    }
+}
+
+/// The bounds of an entity drawing a morphing mesh.
+#[derive(QueryData)]
+#[query_data(mutable)]
+pub struct Bounds {
+    pub aabb: Option<&'static mut Aabb>,
+    unculled: Has<NoFrustumCulling>,
+    by_hand: Has<NoAutoAabb>,
+    by_skin: Has<DynamicSkinnedMeshBounds>,
+}
+
+impl BoundsItem<'_, '_> {
+    /// The entity's mesh was written in place ([`Put::InPlace`]): its bounds are what Bevy's
+    /// `calculate_bounds` gives a changed mesh. Where that leaves them alone (nobody asks for
+    /// them, another system works them out) they only count as written, as they did.
+    pub fn put(self, new: Option<Aabb>) {
+        let kept = self.unculled || self.by_hand || self.by_skin;
+        match (self.aabb, new) {
+            (Some(mut b), Some(new)) if !kept => *b = new,
+            (Some(mut b), _) => b.set_changed(),
+            _ => {}
+        }
+    }
 }
 
 /// What decides whether a morphing shape is in view: every 3D camera with its frustum, and
@@ -179,7 +268,8 @@ impl MorphCounts {
         }
         let frames = self.frames.swap(0, Relaxed);
         let (written, left) = (self.written.swap(0, Relaxed), self.left.swap(0, Relaxed));
-        info!("less cpu, morphs in view: {written} flag, wire and face meshes written, {left} left alone out of view, in {frames} frames");
+        let (in_place, whole) = bevy::render::mesh::nvf_moved_vertices();
+        info!("less cpu, morphs in view: {written} flag, wire and face meshes written, {left} left alone out of view, in {frames} frames; since the start {in_place} written in place, {whole} handed back to go whole");
     }
 }
 
@@ -243,8 +333,8 @@ impl PlayingMorph {
 /// before the asset events.
 pub fn play_sequence_morphs(
     players: Query<&Playing>,
-    mut shapes: Query<(&mut Mesh3d, &mut PlayingMorph, Option<&InheritedVisibility>, Option<&GlobalTransform>, Option<&Aabb>)>,
-    mut meshes: ResMut<Assets<Mesh>>,
+    mut shapes: Query<(&mut Mesh3d, &mut PlayingMorph, Option<&InheritedVisibility>, Option<&GlobalTransform>, Bounds)>,
+    mut writer: VertexWriter,
     mut weights: Local<Vec<f32>>,
     views: MorphViews,
     mut eyes: Local<MorphEyes>,
@@ -270,22 +360,22 @@ pub fn play_sequence_morphs(
         }
         // After the weights, so that a shape held still is not counted as work saved. `last`
         // stays what the mesh shows, so the frame that sees the shape again writes it.
-        if !eyes.may_see_shape(placed, bounds) {
+        if !eyes.may_see_shape(placed, bounds.aabb.as_deref()) {
             left += 1;
             continue;
         }
         if !state.own {
-            let Some(copy) = meshes.get(&handle.0).cloned() else { continue };
-            handle.0 = meshes.add(copy);
+            let Some(copy) = writer.meshes.get(&handle.0).cloned() else { continue };
+            handle.0 = writer.meshes.add(copy);
             state.own = true;
         }
         let mut positions = Vec::new();
         g.positions_at(t, &mut positions);
-        let Some(mut mesh) = meshes.get_mut(&handle.0) else { continue };
-        if positions.len() != mesh.count_vertices() {
-            continue;
+        match writer.put(handle.id(), positions) {
+            Put::Not => continue,
+            Put::Changed => {}
+            Put::InPlace(new) => bounds.put(new),
         }
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, VertexAttributeValues::Float32x3(positions));
         let state = &mut *state;
         state.last = Some((index, weights.clone()));
         state.writes += 1;
@@ -426,8 +516,8 @@ pub fn play_vertex_morphs(
     time: Res<Time>,
     held: Option<Res<MorphClock>>,
     mut cache: ResMut<crate::ModelCache>,
-    mut meshes: ResMut<Assets<Mesh>>,
-    users: Query<(&Mesh3d, &InheritedVisibility, Option<&GlobalTransform>, Option<&Aabb>), With<MorphUser>>,
+    mut writer: VertexWriter,
+    mut users: Query<(&Mesh3d, &InheritedVisibility, Option<&GlobalTransform>, Bounds), With<MorphUser>>,
     // Each mesh a shown entity draws, and whether one of those entities may be in view.
     mut shown: Local<HashMap<AssetId<Mesh>, bool>>,
     views: MorphViews,
@@ -441,9 +531,11 @@ pub fn play_vertex_morphs(
     }
     for (mesh, _, placed, bounds) in users.iter().filter(|(_, v, ..)| v.get()) {
         let in_view = shown.entry(mesh.id()).or_insert(false);
-        *in_view = *in_view || eyes.may_see_shape(placed, bounds);
+        *in_view = *in_view || eyes.may_see_shape(placed, bounds.aabb);
     }
     let (mut written, mut left) = (0, 0);
+    // Written in place, and the bounds of those drawing them.
+    let mut placed: Vec<(AssetId<Mesh>, Option<Aabb>)> = Vec::new();
     let MorphMeshes { entries, registered, logged, writes } = &mut cache.morphs;
     let before = entries.len();
     entries.retain_mut(|(id, morph, last)| {
@@ -451,19 +543,18 @@ pub fn play_vertex_morphs(
         if in_view != Some(true) {
             left += in_view.is_some() as u32;
             last.clear();
-            return meshes.contains(*id);
+            return writer.meshes.contains(*id);
         }
         // Read the weights first: a mesh unchanged is not touched (no re-upload).
         let w = morph.weights(clock);
         if *last == w {
-            return meshes.contains(*id);
+            return writer.meshes.contains(*id);
         }
-        let Some(mut mesh) = meshes.get_mut(*id) else { return false };
-        let positions = morph.positions(&w);
-        if positions.len() != mesh.count_vertices() {
-            return false;
+        match writer.put(*id, morph.positions(&w)) {
+            Put::Not => return false,
+            Put::Changed => {}
+            Put::InPlace(new) => placed.push((*id, new)),
         }
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, VertexAttributeValues::Float32x3(positions));
         if !last.is_empty() && logged.insert(morph.label.clone()) {
             info!("vertex morphs: {} running ({} morph(s), weights {:?})", morph.label, w.len(), w.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>());
         }
@@ -473,6 +564,13 @@ pub fn play_vertex_morphs(
         true
     });
     MORPH_COUNTS.add(written, left);
+    if !placed.is_empty() {
+        for (mesh, _, _, bounds) in &mut users {
+            if let Some((_, new)) = placed.iter().find(|(id, _)| *id == mesh.id()) {
+                bounds.put(*new);
+            }
+        }
+    }
     if entries.len() != before {
         registered.clear();
         registered.extend(entries.iter().map(|(id, ..)| *id));

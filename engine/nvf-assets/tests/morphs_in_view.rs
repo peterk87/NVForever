@@ -1,6 +1,7 @@
 //! Morphing meshes out of view are not rewritten (`nvf_assets::morph`): the frames must be those
 //! of the meshes rewritten every frame, to the bit, as the camera turns away and back, with a
-//! flag behind it whose shadow lies in view. Needs a GPU, so it runs on request:
+//! flag behind it whose shadow lies in view. And those of the vertices written in place
+//! (`VertexWriter`) must be those of the meshes sent whole. Needs a GPU, so it runs on request:
 //!
 //! ```text
 //! cargo test -p nvf-assets --test morphs_in_view -- --ignored --nocapture
@@ -25,7 +26,7 @@ use bevy::time::TimeUpdateStrategy;
 use bevy::window::ExitCondition;
 use fnv_nif::anim::{Channel, Key, KeyKind, Keys, ValueTrack};
 use nvf_assets::anim_play::OwnCycle;
-use nvf_assets::morph::{mark_morph_user, play_vertex_morphs, MorphInView, ShapeMorph};
+use nvf_assets::morph::{mark_morph_user, play_vertex_morphs, MorphInView, ShapeMorph, VerticesInPlace};
 use nvf_assets::{nif_material, ModelCache, NifMaterial, NifMaterialPlugin};
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,7 +44,7 @@ fn turns() -> Vec<f32> {
     slowly.clone().chain(slowly.rev()).chain([180.0, 180.0, 180.0, 0.0, 0.0, 90.0, 270.0, 0.0, 180.0, 5.0]).collect()
 }
 
-fn app(in_view: bool) -> App {
+fn app(in_view: bool, in_place: bool) -> App {
     let mut app = App::new();
     let plugins = DefaultPlugins
         .set(WindowPlugin { primary_window: None, exit_condition: ExitCondition::DontExit, ..default() })
@@ -55,6 +56,7 @@ fn app(in_view: bool) -> App {
         .insert_resource(ClearColor(Color::srgb(0.3, 0.4, 0.6)))
         .insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(33)))
         .insert_resource(MorphInView(in_view))
+        .insert_resource(VerticesInPlace(in_place))
         .init_resource::<ModelCache>()
         .add_observer(mark_morph_user)
         .add_systems(Startup, scene)
@@ -115,6 +117,14 @@ fn scene(mut commands: Commands, mut cache: ResMut<ModelCache>, mut images: ResM
     let mut colour = |c: Color| materials.add(nif_material(StandardMaterial { base_color: c, cull_mode: None, double_sided: true, ..default() }));
     let ground = colour(Color::srgb(0.5, 0.45, 0.4));
     let cloth = [colour(Color::srgb(0.8, 0.15, 0.1)), colour(Color::srgb(0.1, 0.3, 0.8)), colour(Color::srgb(0.9, 0.8, 0.2))];
+    // Two see-through ones that cross each other: sorted by the middle of their pose.
+    let gauze = [Color::srgba(0.1, 0.8, 0.3, 0.6), Color::srgba(0.8, 0.1, 0.8, 0.6)].map(|c| materials.add(nif_material(StandardMaterial { base_color: c, alpha_mode: AlphaMode::Blend, cull_mode: None, double_sided: true, ..default() })));
+    for (i, gauze) in gauze.into_iter().enumerate() {
+        let (flag, morph) = flag(0.7 * i as f32);
+        let flag = meshes.add(flag);
+        cache.morphs.add(flag.id(), Arc::new(morph));
+        commands.spawn((Mesh3d(flag), MeshMaterial3d(gauze), Transform::from_xyz(150.0 + 20.0 * i as f32, 60.0, -1_200.0 - 5.0 * i as f32).with_scale(Vec3::splat(3.0))));
+    }
     commands.spawn((Mesh3d(meshes.add(Plane3d::default().mesh().size(9_000.0, 9_000.0))), MeshMaterial3d(ground)));
     // Ahead of the camera, further off to its left, and behind it with the low sun at its back:
     // that one's shadow lies on the ground ahead.
@@ -131,8 +141,8 @@ fn scene(mut commands: Commands, mut cache: ResMut<ModelCache>, mut images: ResM
 }
 
 /// Every frame's pixels, and how many meshes were rewritten for them.
-fn frames(in_view: bool) -> (Vec<Vec<u8>>, u64) {
-    let mut app = app(in_view);
+fn frames(in_view: bool, in_place: bool) -> (Vec<Vec<u8>>, u64) {
+    let mut app = app(in_view, in_place);
     let mut out = Vec::new();
     for degrees in std::iter::repeat_n(0.0, WARM_UP).chain(turns()) {
         let world = app.world_mut();
@@ -180,8 +190,8 @@ fn differing(a: &[u8], b: &[u8]) -> usize {
 #[test]
 #[ignore = "needs a GPU"]
 fn flags_left_alone_out_of_view_are_never_seen_stale() {
-    let (old, all) = frames(false);
-    let (new, some) = frames(true);
+    let (old, all) = frames(false, false);
+    let (new, some) = frames(true, false);
     let turns = turns();
     // The flags and the shadow wave in the picture: two frames with the same view differ.
     let still: Vec<usize> = (1..turns.len()).filter(|&i| turns[i] == turns[i - 1]).map(|i| differing(&old[i], &old[i - 1])).collect();
@@ -192,13 +202,32 @@ fn flags_left_alone_out_of_view_are_never_seen_stale() {
     assert!(some < all * 9 / 10, "{some} of {all} written");
 }
 
+#[test]
+#[ignore = "needs a GPU"]
+fn vertices_written_in_place_draw_what_whole_meshes_do() {
+    for in_view in [false, true] {
+        let before = bevy::render::mesh::nvf_moved_vertices();
+        let (whole, writes) = frames(in_view, false);
+        assert_eq!(bevy::render::mesh::nvf_moved_vertices(), before, "nothing is written in place with the switch off");
+        let (in_place, same) = frames(in_view, true);
+        let after = bevy::render::mesh::nvf_moved_vertices();
+        let off: Vec<(usize, usize)> = whole.iter().zip(&in_place).enumerate().map(|(i, (a, b))| (i, differing(a, b))).filter(|(_, n)| *n > 0).collect();
+        println!("only in view {in_view}: {writes} and {same} writes, {} in place, {} handed back; frames and pixels that differ: {off:?}", after.0 - before.0, after.1 - before.1);
+        assert_eq!(writes, same);
+        assert!(off.is_empty());
+        assert!(u64::from(after.0 - before.0) > same * 9 / 10, "nearly all of them in place");
+    }
+}
+
 /// How the flags of [`measure_the_engines_morph_targets`] are moved.
 #[derive(Clone, Copy, Debug)]
 enum How {
     /// Not at all: what the rest of the frame costs.
     Still,
-    /// Their meshes are rewritten each frame.
+    /// Their meshes are rewritten each frame, each as a changed asset.
     Rewritten,
+    /// Their vertices are written where they lie.
+    InPlace,
     /// Bevy's morph targets: the offsets stay on the GPU, only weights are written.
     Targets,
 }
@@ -219,7 +248,7 @@ fn weigh(time: Res<Time>, mut flags: Query<(&Weighed, &mut MeshMorphWeights)>) {
 #[ignore = "a timing, and needs a GPU"]
 fn measure_the_engines_morph_targets() {
     for flags in [2, 8, 32] {
-        let mut apps: Vec<(How, App)> = [How::Still, How::Rewritten, How::Targets].map(|how| (how, crowd(how, flags))).into();
+        let mut apps: Vec<(How, App)> = [How::Still, How::Rewritten, How::InPlace, How::Targets].map(|how| (how, crowd(how, flags))).into();
         for (_, app) in &mut apps {
             (0..40).for_each(|_| app.update());
         }
@@ -234,7 +263,7 @@ fn measure_the_engines_morph_targets() {
 }
 
 fn crowd(how: How, flags: usize) -> App {
-    let mut app = app(false);
+    let mut app = app(false, matches!(how, How::InPlace));
     app.add_systems(Update, weigh);
     app.update();
     let world = app.world_mut();
@@ -259,7 +288,7 @@ fn crowd(how: How, flags: usize) -> App {
                 let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
                 world.spawn((Mesh3d(mesh), material, at));
             }
-            How::Rewritten => {
+            How::Rewritten | How::InPlace => {
                 let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
                 world.resource_mut::<ModelCache>().morphs.add(mesh.id(), Arc::new(morph));
                 world.spawn((Mesh3d(mesh), material, at));

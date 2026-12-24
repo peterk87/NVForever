@@ -1,6 +1,8 @@
 pub mod allocator;
 #[cfg(feature = "morph")]
 pub mod morph;
+mod nvf_vertices;
+pub use nvf_vertices::{nvf_moved_vertices, NvfMovedVertices};
 
 use crate::{
     mesh::allocator::{ElementClass, MeshAllocationKey, MeshAllocator, MeshSlabId},
@@ -44,7 +46,8 @@ impl Plugin for MeshRenderAssetPlugin {
         app
             // 'Mesh' must be prepared after 'Image' as meshes rely on the morph target image being ready
             .add_plugins(RenderAssetPlugin::<RenderMesh, GpuImage>::default())
-            .add_plugins(MeshAllocatorPlugin);
+            .add_plugins(MeshAllocatorPlugin)
+            .add_plugins(nvf_vertices::NvfVerticesPlugin);
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;

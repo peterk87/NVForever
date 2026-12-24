@@ -2275,6 +2275,14 @@ FIFO is the one present mode every Vulkan surface must offer [documented: Vulkan
 
 ### Less CPU work (2026-12-23)
 
+**Vertices written in place** (`src/mesh/nvf_vertices.rs`, new; `NVF_VERTICES_IN_PLACE=0` in
+nvf-assets turns its use off): a mesh whose vertices moved and nothing else is written with
+`Assets::get_mut_untracked` and named in `NvfMovedVertices`; the next extraction packs its
+vertices and writes them over the old ones in the mesh allocator's buffer, and updates
+`RenderMesh::aabb_center`. No clone, no new preparation, no look at the pipelines of what draws
+it. What does not lie on the GPU with the same size is handed back and counts as changed one
+frame later. The writer sets the entities' bounds. Used for flags, wires and faces.
+
 **Material queue and partial slab uploads.** `erased_render_asset.rs` caps new materials per
 frame and wakes waiting ones by their image (`NVF_MATERIALS_PER_FRAME`);
 `material_bind_groups.rs` uploads only changed rows. Drop if upstream does both. Tests: those
