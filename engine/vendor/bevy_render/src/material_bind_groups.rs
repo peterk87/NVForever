@@ -17,7 +17,12 @@ use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_utils::{default, TypeIdHashMap};
 use bytemuck::{Pod, Zeroable};
 use core::hash::Hash;
-use core::{cmp::Ordering, iter, mem, ops::Range};
+use core::{
+    cmp::Ordering,
+    iter, mem,
+    ops::Range,
+    sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed},
+};
 use std::any::TypeId;
 use tracing::{error, trace};
 
@@ -25,7 +30,7 @@ use crate::{
     erased_render_asset::PrepareAssetError,
     render_asset::RenderAssets,
     render_resource::{
-        AsBindGroup, AsBindGroupError, BindGroupBuilder, BindlessSlabResourceLimit,
+        AsBindGroup, AsBindGroupError, BindGroupBuilder, BindGroupLayout, BindlessSlabResourceLimit,
         OwnedBindingResource, PipelineCache, UnpreparedBindingResource, UnpreparedBindingResources,
     },
     storage::ShaderBuffer,
@@ -242,6 +247,9 @@ pub struct MaterialBindGroupNonBindlessAllocator {
     to_prepare: HashSet<MaterialBindGroupIndex>,
     /// A list of free bind group indices.
     free_indices: Vec<MaterialBindGroupIndex>,
+    /// NVForever material values: prepared bind groups whose data changed in place and is
+    /// not in their uniform buffers yet.
+    nvf_to_write: HashSet<MaterialBindGroupIndex>,
 }
 
 /// A single bind group that a [`MaterialBindGroupNonBindlessAllocator`] is
@@ -269,8 +277,8 @@ enum MaterialNonBindlessAllocatedBindGroup {
         /// happen if a shader buffer changes, causing the bind group to become
         /// invalid.
         layout: BindGroupLayoutDescriptor,
-        /// Uniform buffers referenced by the bind group.
-        #[expect(dead_code, reason = "These buffers are only referenced by bind groups")]
+        /// Uniform buffers referenced by the bind group, one for each data binding, in
+        /// their order (NVForever material values writes to them).
         uniform_buffers: Vec<Buffer>,
     },
 }
@@ -378,6 +386,63 @@ enum BufferDirtyState {
     NeedsReserve,
     /// The buffer exists on both CPU and GPU, but the GPU data is out of date.
     NeedsUpload,
+    /// NVForever material values: only the parts in [`RetainedRawBufferVec::nvf_parts`]
+    /// are out of date on the GPU.
+    NeedsParts,
+}
+
+/// NVForever material values: whether a change that touches only a material's numbers goes
+/// straight to its row (`bevy_pbr`'s `nvf_material_values.rs`), and only changed rows are
+/// uploaded. `NVF_MATERIAL_VALUES=0` is upstream's way: the material is prepared again, its
+/// meshes are specialized, binned and queued again, and the slab's data is uploaded whole.
+pub fn nvf_material_values() -> bool {
+    match MATERIAL_VALUES.load(Relaxed) {
+        0 => {
+            let on = std::env::var("NVF_MATERIAL_VALUES")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                != Some("0");
+            nvf_set_material_values(on);
+            on
+        }
+        state => state == 1,
+    }
+}
+
+/// NVForever material values, for tests: [`nvf_material_values`] from now on.
+pub fn nvf_set_material_values(on: bool) {
+    MATERIAL_VALUES.store(if on { 1 } else { 2 }, Relaxed);
+}
+
+/// 0: the environment has not been read yet; 1 on; 2 off.
+static MATERIAL_VALUES: AtomicU8 = AtomicU8::new(0);
+
+/// NVForever material values: bytes of material data uploaded, and bytes the same uploads
+/// would have been with every touched slab sent whole (`NVF_LESS_CPU_STATS=1`).
+static UPLOADED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// NVForever material values: the counters above since the last call: `(sent, whole)`.
+pub fn nvf_take_material_uploads() -> (u64, u64) {
+    (UPLOADED[0].swap(0, Relaxed), UPLOADED[1].swap(0, Relaxed))
+}
+
+/// NVForever material values: two changed parts of a buffer with no more than this many
+/// bytes between them go to the GPU in one write [design]. A few rows more cost nothing,
+/// while each write is a copy and a barrier of its own.
+const NVF_PART_GAP: usize = 16 << 10;
+
+/// What came of [`RenderMaterialBindings::nvf_update_values`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvfValuesUpdate {
+    /// The material's row holds its new numbers and is uploaded this frame.
+    Done,
+    /// Something besides the numbers differs, or is not on the GPU: the material has to be
+    /// prepared again. Nothing was changed.
+    Refused,
+    /// Materials of this type cannot be changed in place: each time one is bound it makes a
+    /// buffer of its own (`#[uniform]`). Nothing was changed.
+    Unsupported,
 }
 
 /// Information that describes a potential allocation of a [`BindGroupBuilder`]
@@ -467,6 +532,9 @@ where
     buffer: RawBufferVec<T>,
     /// Whether the contents of the buffer have been uploaded to the GPU.
     dirty: BufferDirtyState,
+    /// NVForever material values: the items changed since the last upload, while that is all
+    /// that did ([`BufferDirtyState::NeedsParts`]).
+    nvf_parts: Vec<Range<usize>>,
 }
 
 /// NVForever: geometric growth of bindless material index/data buffers and
@@ -729,9 +797,10 @@ impl MaterialBindGroupAllocator {
                 ref mut material_bind_group_bindless_allocator,
             ) => material_bind_group_bindless_allocator
                 .try_update_data(existing_binding_id, unprepared_bind_group),
-            MaterialBindGroupAllocator::NonBindless(_) => {
-                // TODO: Have a fast path for non-bindless materials.
-                false
+            // NVForever material values: the fast path upstream left as a TODO.
+            MaterialBindGroupAllocator::NonBindless(ref mut allocator) => {
+                nvf_material_values()
+                    && allocator.nvf_try_update_data(existing_binding_id, unprepared_bind_group)
             }
         }
     }
@@ -753,9 +822,10 @@ impl MaterialBindGroupAllocator {
                 unprepared_bind_group,
                 pool,
             ),
-            MaterialBindGroupAllocator::NonBindless(_) => {
-                // TODO: Have a fast path for non-bindless materials.
-                false
+            // NVForever material values: the fast path upstream left as a TODO.
+            MaterialBindGroupAllocator::NonBindless(ref mut allocator) => {
+                nvf_material_values()
+                    && allocator.nvf_try_update_data(existing_binding_id, unprepared_bind_group)
             }
         }
     }
@@ -798,17 +868,53 @@ impl MaterialBindGroupAllocator {
     /// Uploads the contents of all buffers that this
     /// [`MaterialBindGroupAllocator`] manages to the GPU.
     ///
-    /// Non-bindless allocators don't currently manage any buffers, so this
-    /// method only has an effect for bindless allocators.
+    /// For a non-bindless allocator that is the data changed in place (NVForever material
+    /// values); upstream's has nothing to write.
     pub fn write_buffers(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
         match *self {
             MaterialBindGroupAllocator::Bindless(
                 ref mut material_bind_group_bindless_allocator,
             ) => material_bind_group_bindless_allocator.write_buffers(render_device, render_queue),
-            MaterialBindGroupAllocator::NonBindless(_) => {
-                // Not applicable.
+            MaterialBindGroupAllocator::NonBindless(ref mut allocator) => {
+                allocator.nvf_write_data(render_queue);
             }
         }
+    }
+
+    /// NVForever test aid: every slab's data as it is held for the GPU, `(slab, binding
+    /// number, bytes)` in order, with the index tables under binding `u32::MAX - n`; for a
+    /// non-bindless allocator the data bindings of each bind group.
+    pub fn nvf_contents(&self) -> Vec<(usize, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        match self {
+            Self::Bindless(a) => {
+                for (i, slab) in a.slabs.iter().enumerate() {
+                    for (n, table) in slab.bindless_index_tables.iter().enumerate() {
+                        let bytes = bytemuck::cast_slice(table.buffer.values()).to_vec();
+                        out.push((i, u32::MAX - n as u32, bytes));
+                    }
+                    for data in slab.data_buffers.values() {
+                        out.push((i, *data.binding_number, data.buffer.values().clone()));
+                    }
+                }
+            }
+            Self::NonBindless(a) => {
+                for (i, group) in a.bind_groups.iter().enumerate() {
+                    if let Some(MaterialNonBindlessAllocatedBindGroup::Prepared {
+                        bind_group, ..
+                    }) = group
+                    {
+                        for (binding, resource) in bind_group.bindings.iter() {
+                            if let OwnedBindingResource::Data(data) = resource {
+                                out.push((i, *binding, data.0.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     /// NVForever test aid. Report actual pool occupancy and texture-array
@@ -1005,14 +1111,53 @@ where
         RetainedRawBufferVec {
             buffer: RawBufferVec::new(buffer_usages),
             dirty: BufferDirtyState::NeedsUpload,
+            nvf_parts: Vec::new(),
         }
+    }
+
+    /// NVForever material values: the items of `part` were changed in place.
+    fn nvf_mark(&mut self, part: Range<usize>) {
+        match self.dirty {
+            // It is uploaded whole anyway.
+            BufferDirtyState::NeedsReserve | BufferDirtyState::NeedsUpload => {}
+            BufferDirtyState::Clean if !nvf_material_values() => {
+                self.dirty = BufferDirtyState::NeedsUpload;
+            }
+            BufferDirtyState::Clean => {
+                self.dirty = BufferDirtyState::NeedsParts;
+                self.nvf_parts.clear();
+                self.nvf_parts.push(part);
+            }
+            BufferDirtyState::NeedsParts => self.nvf_parts.push(part),
+        }
+    }
+
+    /// NVForever material values: uploads the changed parts alone. `false`: too much of the
+    /// buffer changed for that to be worth it, or there is no buffer; nothing was written.
+    fn nvf_write_parts(&mut self, render_queue: &RenderQueue) -> bool {
+        let (parts, item) = (&mut self.nvf_parts, size_of::<T>());
+        nvf_merge_parts(parts, NVF_PART_GAP / item);
+        let changed: usize = parts.iter().map(|part| part.len()).sum();
+        if changed * 4 > self.buffer.len() * 3 {
+            return false;
+        }
+        // A write that fails is followed by the whole buffer, which holds the same items.
+        let written = parts
+            .drain(..)
+            .all(|part| self.buffer.write_buffer_range(render_queue, part).is_ok());
+        if written {
+            UPLOADED[0].fetch_add((changed * item) as u64, Relaxed);
+        }
+        written
     }
 
     /// Recreates the GPU backing buffer if needed. Returns `true` when the
     /// underlying GPU buffer was created or reallocated.
     fn prepare(&mut self, render_device: &RenderDevice) -> bool {
         match self.dirty {
-            BufferDirtyState::Clean | BufferDirtyState::NeedsUpload => false,
+            BufferDirtyState::Clean
+            | BufferDirtyState::NeedsUpload
+            | BufferDirtyState::NeedsParts => false,
             BufferDirtyState::NeedsReserve => {
                 let len = self.buffer.len();
                 let needs_alloc = len > self.buffer.capacity() || self.buffer.buffer().is_none();
@@ -1040,12 +1185,34 @@ where
     fn write(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
         match self.dirty {
             BufferDirtyState::Clean => {}
-            BufferDirtyState::NeedsReserve | BufferDirtyState::NeedsUpload => {
-                self.buffer.write_buffer(render_device, render_queue);
+            BufferDirtyState::NeedsReserve
+            | BufferDirtyState::NeedsUpload
+            | BufferDirtyState::NeedsParts => {
+                let whole = (self.buffer.len() * size_of::<T>()) as u64;
+                UPLOADED[1].fetch_add(whole, Relaxed);
+                if self.dirty != BufferDirtyState::NeedsParts || !self.nvf_write_parts(render_queue)
+                {
+                    self.buffer.write_buffer(render_device, render_queue);
+                    UPLOADED[0].fetch_add(whole, Relaxed);
+                }
+                self.nvf_parts.clear();
                 self.dirty = BufferDirtyState::Clean;
             }
         }
     }
+}
+
+/// NVForever material values: sorts the changed `parts` of a buffer and joins those with no
+/// more than `gap` items between them.
+fn nvf_merge_parts(parts: &mut Vec<Range<usize>>, gap: usize) {
+    parts.sort_unstable_by_key(|part| part.start);
+    parts.dedup_by(|next, kept| {
+        let near = next.start <= kept.end + gap;
+        if near {
+            kept.end = kept.end.max(next.end);
+        }
+        near
+    });
 }
 
 // Slabs without partially bound arrays still need the full fallback padding.
@@ -3184,6 +3351,99 @@ impl MaterialBindGroupNonBindlessAllocator {
             bind_groups: vec![],
             to_prepare: HashSet::default(),
             free_indices: vec![],
+            nvf_to_write: HashSet::default(),
+        }
+    }
+
+    /// NVForever material values: puts new data into the prepared bind group
+    /// `existing_binding_id` when `new` binds the very same textures, samplers and buffers
+    /// in the same places. `false`, and nothing changed, when it does not.
+    fn nvf_try_update_data(
+        &mut self,
+        existing_binding_id: MaterialBindingId,
+        new: &BindGroupBuilder,
+    ) -> bool {
+        let group = existing_binding_id.group;
+        let Some(Some(MaterialNonBindlessAllocatedBindGroup::Prepared {
+            bind_group,
+            uniform_buffers,
+            ..
+        })) = self.bind_groups.get_mut(*group as usize)
+        else {
+            return false;
+        };
+        let old = &mut bind_group.bindings.0;
+        let new_bindings = &new.binding_resources.0;
+        let mut data_count = 0;
+        let same = old.len() == new_bindings.len()
+            && old.iter().zip(new_bindings).all(|((i, a), (j, b))| {
+                i == j
+                    && match (a, b) {
+                        (
+                            OwnedBindingResource::Buffer(a),
+                            UnpreparedBindingResource::Buffer(b),
+                        ) => a.id() == b.id(),
+                        (
+                            OwnedBindingResource::ShaderBuffer(a),
+                            UnpreparedBindingResource::ShaderBuffer(b),
+                        ) => a.id() == b.id(),
+                        (
+                            OwnedBindingResource::TextureView(kind, a),
+                            UnpreparedBindingResource::TextureView(new_kind, b),
+                        ) => kind == new_kind && a.id() == b.id(),
+                        (
+                            OwnedBindingResource::Sampler(kind, a),
+                            UnpreparedBindingResource::Sampler(new_kind, b),
+                        ) => kind == new_kind && a.id() == b.id(),
+                        (
+                            OwnedBindingResource::Data(a),
+                            UnpreparedBindingResource::Data(range),
+                        ) => {
+                            data_count += 1;
+                            a.len() == range.len() && a.len() % 4 == 0
+                        }
+                        _ => false,
+                    }
+            });
+        // A bind group the material made itself (`as_bind_group`) keeps no buffers here.
+        if !same || data_count != uniform_buffers.len() {
+            return false;
+        }
+        for ((_, old), (_, new_resource)) in old.iter_mut().zip(new_bindings) {
+            if let (
+                OwnedBindingResource::Data(old),
+                UnpreparedBindingResource::Data(range),
+            ) = (old, new_resource)
+            {
+                old.copy_from_slice(&new.data_buffer[range.start as usize..range.end as usize]);
+            }
+        }
+        self.nvf_to_write.insert(group);
+        true
+    }
+
+    /// NVForever material values: uploads the data [`Self::nvf_try_update_data`] changed. A
+    /// bind group freed or taken apart since has nothing to write, and one made anew in its
+    /// place gets the data it holds already.
+    fn nvf_write_data(&mut self, render_queue: &RenderQueue) {
+        for group in self.nvf_to_write.drain() {
+            let Some(Some(MaterialNonBindlessAllocatedBindGroup::Prepared {
+                bind_group,
+                uniform_buffers,
+                ..
+            })) = self.bind_groups.get(*group as usize)
+            else {
+                continue;
+            };
+            let data = bind_group.bindings.iter().filter_map(|(_, b)| match b {
+                OwnedBindingResource::Data(data) => Some(data),
+                _ => None,
+            });
+            for (data, buffer) in data.zip(uniform_buffers) {
+                render_queue.write_buffer(buffer, 0, data);
+                UPLOADED[0].fetch_add(data.len() as u64, Relaxed);
+                UPLOADED[1].fetch_add(data.len() as u64, Relaxed);
+            }
         }
     }
 
@@ -3491,9 +3751,8 @@ impl MaterialDataBuffer {
 
         self.buffer.values_mut()[start..end].copy_from_slice(data);
 
-        if self.buffer.dirty == BufferDirtyState::Clean {
-            self.buffer.dirty = BufferDirtyState::NeedsUpload;
-        }
+        // NVForever material values: only this row has to be uploaded.
+        self.buffer.nvf_mark(start..end);
     }
 
     /// Marks the given slot as free.
@@ -3531,8 +3790,8 @@ pub fn prepare_material_bind_groups(
 /// Uploads the contents of all buffers that the [`MaterialBindGroupAllocator`]
 /// manages to the GPU.
 ///
-/// Non-bindless allocators don't currently manage any buffers, so this method
-/// only has an effect for bindless allocators.
+/// For non-bindless allocators that is the data changed in place (NVForever material
+/// values).
 pub fn write_material_bind_group_buffers(
     mut allocators: ResMut<MaterialBindGroupAllocators>,
     render_device: Res<RenderDevice>,
@@ -3731,6 +3990,51 @@ impl RenderMaterialBindings {
         result
     }
 
+    /// NVForever material values: writes the numbers of `material`, which is prepared, into
+    /// its place in the slab of `pool` (or its uniform buffers), if nothing it binds has
+    /// changed: the same textures, samplers and buffers, compared one by one with those in
+    /// use. The caller has checked everything of the material that is not bound.
+    ///
+    /// `layout` is the material type's bind group layout (what upstream passes too).
+    pub fn nvf_update_values<M>(
+        &mut self,
+        material: &M,
+        material_id: AssetId<M>,
+        material_param: &mut SystemParamItem<'_, '_, M::Param>,
+        layout: &BindGroupLayout,
+        bind_group_allocators: &mut MaterialBindGroupAllocators,
+        render_device: &RenderDevice,
+        pool: u8,
+    ) -> NvfValuesUpdate
+    where
+        M: AsBindGroup + Asset,
+    {
+        let (Some(binding), Some(allocator)) = (
+            self.bindings.get(&material_id.untyped()).copied(),
+            bind_group_allocators.get_mut(&TypeId::of::<M>()),
+        ) else {
+            return NvfValuesUpdate::Refused;
+        };
+        let builder = &mut self.bind_group_builder;
+        let result =
+            match material.build_bind_group(layout, render_device, material_param, false, builder) {
+                Ok(())
+                    if builder.binding_resources.iter().any(|(_, resource)| {
+                        matches!(resource, UnpreparedBindingResource::Buffer(_))
+                    }) =>
+                {
+                    NvfValuesUpdate::Unsupported
+                }
+                Ok(()) if allocator.try_update_data_in_pool(binding, builder, pool) => {
+                    NvfValuesUpdate::Done
+                }
+                Ok(()) | Err(AsBindGroupError::RetryNextUpdate) => NvfValuesUpdate::Refused,
+                Err(_) => NvfValuesUpdate::Unsupported,
+            };
+        self.bind_group_builder.clear();
+        result
+    }
+
     /// Removes a material asset from the render world.
     pub fn unload_material<M>(
         &mut self,
@@ -3834,6 +4138,109 @@ mod tests {
                     view_formats: &[],
                 })
                 .create_view(&TextureViewDescriptor::default())
+        }
+
+        /// NVForever material values: changed rows near one another go up in one write, and
+        /// every changed byte is in one.
+        #[test]
+        fn changed_parts_are_joined_when_near() {
+            let mut parts = vec![40..50, 0..10, 200..210, 10..20, 205..230, 40..50];
+            nvf_merge_parts(&mut parts, 20);
+            assert_eq!(parts, [0..50, 200..230]);
+            let mut parts = vec![40..50, 0..10];
+            nvf_merge_parts(&mut parts, 0);
+            assert_eq!(parts, [0..10, 40..50]);
+            nvf_merge_parts(&mut Vec::new(), 0);
+        }
+
+        /// NVForever material values: a row changed in place is all that is marked; anything
+        /// that grows the buffer sends it whole.
+        #[test]
+        fn only_changed_rows_are_marked() {
+            nvf_set_material_values(true);
+            let (device, queue) = create_dummy_device();
+            let mut data = MaterialDataBuffer::new(BindingNumber(0), 16);
+            for i in 0..64u8 {
+                assert_eq!(data.insert(&[i; 16]), u32::from(i));
+            }
+            data.buffer.prepare(&device);
+            data.buffer.write(&device, &queue);
+            assert!(data.buffer.dirty == BufferDirtyState::Clean);
+            data.set(3, &[200; 16]);
+            data.set(60, &[201; 16]);
+            data.set(3, &[202; 16]);
+            assert!(data.buffer.dirty == BufferDirtyState::NeedsParts);
+            assert_eq!(data.buffer.nvf_parts, [48..64, 960..976, 48..64]);
+            assert!(!data.buffer.prepare(&device), "no new buffer, no new bind group");
+            data.buffer.write(&device, &queue);
+            assert!(data.buffer.dirty == BufferDirtyState::Clean && data.buffer.nvf_parts.is_empty());
+            data.set(5, &[1; 16]);
+            data.insert(&[7; 16]);
+            data.set(6, &[2; 16]);
+            assert!(data.buffer.dirty == BufferDirtyState::NeedsReserve);
+            data.buffer.prepare(&device);
+            data.buffer.write(&device, &queue);
+            assert!(data.buffer.dirty == BufferDirtyState::Clean && data.buffer.nvf_parts.is_empty());
+            assert_eq!(data.buffer.values()[48..64], [202; 16]);
+        }
+
+        /// NVForever material values: a non-bindless material's numbers change in place, and
+        /// one that binds anything else is refused untouched.
+        #[test]
+        fn a_non_bindless_material_changes_its_numbers_in_place() {
+            let (device, queue) = create_dummy_device();
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let (a, b) = (view(&device), view(&device));
+            let build = |view: &TextureView, data: &[u8]| {
+                let mut m = material([view, view, view], &sampler);
+                m.binding_resources
+                    .push((4, UnpreparedBindingResource::Data(0..data.len() as u32)));
+                m.data_buffer.extend_from_slice(data);
+                m
+            };
+            let prepared = |m: BindGroupBuilder| MaterialNonBindlessAllocatedBindGroup::Prepared {
+                uniform_buffers: vec![device.create_buffer(&BufferDescriptor {
+                    label: None,
+                    size: 16,
+                    usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
+                    mapped_at_creation: false,
+                })],
+                bind_group: PreparedBindGroup {
+                    bind_group: {
+                        let layout = device.create_bind_group_layout("test", &[]);
+                        device.create_bind_group("test", &layout, &[])
+                    },
+                    bindings: m.into_binding_resources(),
+                },
+                layout: default(),
+            };
+            let mut allocator = MaterialBindGroupNonBindlessAllocator::new("test");
+            let id = allocator.allocate(prepared(build(&a, &[1; 16])));
+            let data = |allocator: &MaterialBindGroupNonBindlessAllocator| match &allocator
+                .bind_groups[0]
+            {
+                Some(MaterialNonBindlessAllocatedBindGroup::Prepared { bind_group, .. }) => {
+                    match &bind_group.bindings[4].1 {
+                        OwnedBindingResource::Data(data) => data.0.clone(),
+                        _ => panic!("the data is last"),
+                    }
+                }
+                _ => panic!("prepared"),
+            };
+            assert!(!allocator.nvf_try_update_data(id, &build(&b, &[2; 16])), "another texture");
+            assert!(!allocator.nvf_try_update_data(id, &build(&a, &[2; 32])), "another size");
+            assert!(allocator.nvf_to_write.is_empty());
+            assert_eq!(data(&allocator), [1; 16]);
+            assert!(allocator.nvf_try_update_data(id, &build(&a, &[3; 16])));
+            assert_eq!(data(&allocator), [3; 16]);
+            assert_eq!(allocator.nvf_to_write.len(), 1);
+            allocator.nvf_write_data(&queue);
+            assert!(allocator.nvf_to_write.is_empty());
+            // Freed before the write: nothing is written, and nothing breaks.
+            assert!(allocator.nvf_try_update_data(id, &build(&a, &[4; 16])));
+            allocator.free(id);
+            allocator.nvf_write_data(&queue);
+            assert!(!allocator.nvf_try_update_data(id, &build(&a, &[5; 16])));
         }
 
         /// A material that binds `views` at indices 0 to 2 and `sampler` at index 3.

@@ -36,7 +36,7 @@ use nvf_assets::anim_play::BlendPlayer;
 use bevy::ecs::system::SystemParam;
 use bevy::image::CompressedImageFormatSupport;
 use nvf_assets::anim_play::MaterialTarget;
-use nvf_assets::material_anim::{actor_material_values, animator_material_values, pose_actor_material, Driven, Look, StoredLook};
+use nvf_assets::material_anim::{actor_material_values, animator_material_values, pose_actor_material, Driven, DrivenMaterials, Look, StoredLook};
 use std::collections::HashMap;
 use nvf_assets::{GameData, NifMaterial, TextureCache};
 use nvf_play::fade::Fading;
@@ -180,6 +180,8 @@ pub struct Posing<'w, 's> {
     children: Query<'w, 's, &'static Children>,
     names: Query<'w, 's, &'static ShapeName>,
     shapes: Query<'w, 's, DrivenShape>,
+    /// Gives the renderer a look without an event, and only while something draws it.
+    driven: DrivenMaterials<'w, 's>,
     materials: ResMut<'w, Assets<NifMaterial>>,
     glow: GlowTextures<'w>,
     refs: Query<'w, 's, &'static RefVisual>,
@@ -251,9 +253,9 @@ impl Posing<'_, '_> {
             // [design, #2557] Write animation and resets to the plain private source.
             // Installing it also tells the top layer to derive its cloak again.
             let handle = if fading || slot.mine.as_ref() == Some(source) {
-                if let Some(mut m) = self.materials.get_mut(source) {
-                    pose_actor_material(&mut m, &look, stored.0.mult, write, driven, |path| self.glow.load(path));
-                }
+                self.driven.write(&mut self.materials, source.id(), |m| {
+                    pose_actor_material(m, &look, stored.0.mult, write, driven, |path| self.glow.load(path));
+                });
                 source.clone()
             } else if let Some(mut m) = self.materials.get(source).cloned() {
                 pose_actor_material(&mut m, &look, stored.0.mult, write, driven, |path| self.glow.load(path));
@@ -264,7 +266,11 @@ impl Posing<'_, '_> {
                 continue;
             };
             slot.posed_on = Some(handle.id());
-            self.commands.entity(slot.entity).insert(MeshMaterial3d(handle));
+            // One it wears already is not put on again: that has the mesh extracted,
+            // specialized and binned anew in every frame of the clip.
+            if current.0 != handle || !self.driven.on() {
+                self.commands.entity(slot.entity).insert(MeshMaterial3d(handle));
+            }
         }
         if gone {
             // A part or weapon was taken away.

@@ -38,12 +38,27 @@
 //! shapes by name too (the Securitron screen's flicker, roll and static,
 //! docs/spec-notes/effects-animation-audit.md §2): [`actor_material_values`], posed
 //! by nvforever's `actor_materials.rs`.
+//!
+//! Unseen: the look of a driven shape that no view draws (no camera, scope or reflection,
+//! and no light's shadow map) is kept from the renderer until one does ([`DrivenMaterials`]).
+//! The values themselves are written every frame as before: they are functions of time, and
+//! others read them (fades, the bounce light, scripts).
+//!
+//! Seen: the look of a shape that is drawn goes to the renderer the same way, straight to the
+//! material's row on the GPU, without an event that every reader of material events would go
+//! through; a shape finds its idle's tracks by name once, not in every frame; and a clip
+//! that stands still is not worked out again (`NVF_MATERIAL_ANIM=0`: all three as before).
 
 use crate::anim_blend::Animator;
 use crate::anim_play::{cycle_time, BlendPlayer, MaterialTarget, MaterialTrack, Playing};
 use crate::nif_material::{display_emissive, emissive_in_display, plain_material, MaterialOverride, NifMaterial};
+use bevy::camera::visibility::VisibilitySystems;
 use bevy::ecs::system::SystemParam;
 use bevy::math::Affine2;
+#[cfg(debug_assertions)]
+use bevy::pbr::NvfMaterialShape;
+use bevy::pbr::{NvfMaterialChanges, NvfMaterialChangesSystems};
+use bevy::platform::collections::HashSet;
 use bevy::prelude::*;
 use std::sync::Arc;
 
@@ -73,11 +88,38 @@ pub struct MaterialSlot {
     unlit_dark: bool,
     /// [design, #2685] Members previously driven, for restoring a replaced clip.
     driven: Driven,
+    /// The idle's tracks that name this shape, once looked up.
+    found: Option<SlotTracks>,
+    /// The moment of the idle the shape was last posed at, unless something else posed it
+    /// since: its look at that moment is what it has.
+    at: Option<Moment>,
 }
+
+/// The tracks of an idle clip that name one shape.
+#[derive(Debug, Clone)]
+struct SlotTracks {
+    of: Arc<Vec<MaterialTrack>>,
+    which: Box<[usize]>,
+    /// Whether one of them keeps a cycle of its own ([`MaterialTrack::cycle`]).
+    own_cycle: bool,
+}
+
+impl SlotTracks {
+    fn new(of: &Arc<Vec<MaterialTrack>>, shape: &str) -> SlotTracks {
+        let which: Box<[usize]> = of.iter().enumerate().filter(|(_, tr)| tr.shape == shape).map(|(i, _)| i).collect();
+        let own_cycle = which.iter().any(|&i| of[i].cycle.is_some());
+        SlotTracks { of: of.clone(), which, own_cycle }
+    }
+}
+
+/// All that the look of a shape depends on while the same tracks pose it: the time in the
+/// clip, the seconds of play where a track has its own cycle (both as bits), and whether the
+/// idle is dark.
+type Moment = (u32, Option<u32>, bool);
 
 impl MaterialSlot {
     pub fn new(shape: String, entity: Entity, handle: Handle<NifMaterial>, emissive: [f32; 3], emissive_mult: f32, alpha: f32) -> MaterialSlot {
-        MaterialSlot { shape, entity, handle, own: false, emissive, emissive_mult, alpha, refraction: 0.0, last: None, faded: 1.0, unlit_base: None, unlit_dark: false, driven: Driven::default() }
+        MaterialSlot { shape, entity, handle, own: false, emissive, emissive_mult, alpha, refraction: 0.0, last: None, faded: 1.0, unlit_base: None, unlit_dark: false, driven: Driven::default(), found: None, at: None }
     }
 }
 
@@ -251,19 +293,25 @@ pub struct RigMaterials {
 /// track last left them. A track with its own timing ([`MaterialTrack::cycle`]) is
 /// taken at its own time after `clock` seconds of play instead of at `t`.
 pub fn sample(slots: &[MaterialSlot], tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool) -> Vec<Look> {
-    slots.iter().map(|s| sample_slot(s, tracks, t, clock, dark).0).collect()
+    slots.iter().map(|s| sample_slot(s, naming(tracks, &s.shape), t, clock, dark).0).collect()
+}
+
+/// Those of `tracks` that name `shape`.
+fn naming<'a>(tracks: &'a [MaterialTrack], shape: &'a str) -> impl Iterator<Item = &'a MaterialTrack> {
+    tracks.iter().filter(move |tr| tr.shape == shape)
 }
 
 // Fold the driven members into the same walk that samples the values. A
-// matched track counts even when dark or its channel has no sample.
-fn sample_slot(s: &MaterialSlot, tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool) -> (Look, Driven, bool) {
+// matched track counts even when dark or its channel has no sample. `tracks`: those that
+// name the slot's shape.
+fn sample_slot<'a>(s: &MaterialSlot, tracks: impl Iterator<Item = &'a MaterialTrack>, t: f32, clock: f32, dark: bool) -> (Look, Driven, bool) {
     let mut l = Look { refraction: s.refraction, ..Look::stored(s.emissive, s.emissive_mult, s.alpha) };
     if let Some(last) = s.last {
         (l.uv, l.scale, l.rotate, l.alpha) = (last.uv, last.scale, last.rotate, last.alpha);
     }
     let mut driven = s.driven;
     let mut unlit_dark = false;
-    for tr in tracks.iter().filter(|tr| tr.shape == s.shape) {
+    for tr in tracks {
         // Keep previous membership so replacing a clip can restore its values.
         driven = driven.or(Driven::of(tr.target));
         unlit_dark = dark;
@@ -290,17 +338,39 @@ impl RigMaterials {
     /// original's go dark [observed: owner 2026-10-30, #1079; activators.md §3]. The
     /// additive notes and bubbles vanish with it.
     pub fn apply(&mut self, tracks: &[MaterialTrack], t: f32, clock: f32, dark: bool, drawing: &mut RigMaterialDrawing) {
-        Self::apply_slots(&mut self.slots, tracks, self.fade, t, clock, dark, drawing);
+        Self::apply_slots(&mut self.slots, tracks, None, self.fade, t, clock, dark, drawing);
     }
 
-    fn apply_slots(slots: &mut [MaterialSlot], tracks: &[MaterialTrack], fade: f32, t: f32, clock: f32, dark: bool, drawing: &mut RigMaterialDrawing) {
+    /// `idle`: the shared tracks when `tracks` are the idle's, which are looked up once and
+    /// not worked out twice for one moment.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_slots(slots: &mut [MaterialSlot], tracks: &[MaterialTrack], idle: Option<&Arc<Vec<MaterialTrack>>>, fade: f32, t: f32, clock: f32, dark: bool, drawing: &mut RigMaterialDrawing) {
         let fade = fade.clamp(0.0, 1.0);
+        let idle = idle.filter(|_| drawing.driven.direct());
         for slot in slots {
             if !slot.own {
                 continue;
             }
-            let (v, driven, unlit_dark) = sample_slot(slot, tracks, t, clock, dark);
+            let mut moment = None;
+            let (v, driven, unlit_dark) = if let Some(idle) = idle {
+                if slot.found.as_ref().is_none_or(|f| !Arc::ptr_eq(&f.of, idle)) {
+                    slot.found = Some(SlotTracks::new(idle, &slot.shape));
+                    slot.at = None;
+                }
+                let Some(found) = &slot.found else { continue };
+                moment = Some((t.to_bits(), found.own_cycle.then(|| clock.to_bits()), dark));
+                if slot.at == moment && slot.faded == fade {
+                    drawing.driven.stood_still();
+                    continue;
+                }
+                sample_slot(slot, found.which.iter().map(|&i| &found.of[i]), t, clock, dark)
+            } else {
+                sample_slot(slot, naming(tracks, &slot.shape), t, clock, dark)
+            };
+            // Set again once the look is there.
+            slot.at = None;
             if slot.last == Some(v) && slot.faded == fade && slot.unlit_dark == unlit_dark && slot.driven == driven {
+                slot.at = moment;
                 continue;
             }
             let Ok((current, override_)) = drawing.shapes.get(slot.entity) else { continue };
@@ -312,25 +382,31 @@ impl RigMaterials {
             // uncloaked meshes dirties `MeshMaterial3d` and triggers unnecessary render
             // specialization every frame [design].
             let publish = current.0 != slot.handle && source == &slot.handle;
-            let Some(mut m) = drawing.materials.get_mut(&slot.handle) else { continue };
-            let unlit = m.base.unlit && !matches!(m.base.alpha_mode, AlphaMode::Multiply);
-            if unlit && slot.unlit_base.is_none() {
-                slot.unlit_base = Some(m.base.base_color.to_linear());
+            let id = slot.handle.id();
+            let written = drawing.driven.write(&mut drawing.materials, id, |m| {
+                let unlit = m.base.unlit && !matches!(m.base.alpha_mode, AlphaMode::Multiply);
+                if unlit && slot.unlit_base.is_none() {
+                    slot.unlit_base = Some(m.base.base_color.to_linear());
+                }
+                let faded = Driven { alpha: fade < 1.0 || slot.faded < 1.0, ..default() };
+                pose_material(m, &Look { alpha: v.alpha * fade, ..v }, driven.or(faded), None);
+                if let Some(base) = slot.unlit_base.filter(|_| unlit && (unlit_dark || slot.unlit_dark)) {
+                    let a = m.base.base_color.alpha();
+                    m.base.base_color = if unlit_dark {
+                        let a = if matches!(m.base.alpha_mode, AlphaMode::Blend) { 0.0 } else { a };
+                        Color::LinearRgba(LinearRgba::new(0.0, 0.0, 0.0, a))
+                    } else {
+                        // [design, #2685] Dark mode hid blended alpha even without an
+                        // alpha track. Restore it unless animation/fade just posed it.
+                        let a = if driven.alpha || faded.alpha { a } else { base.alpha };
+                        Color::LinearRgba(LinearRgba { alpha: a, ..base })
+                    };
+                }
+            });
+            if !written {
+                continue;
             }
-            let faded = Driven { alpha: fade < 1.0 || slot.faded < 1.0, ..default() };
-            pose_material(&mut m, &Look { alpha: v.alpha * fade, ..v }, driven.or(faded), None);
-            if let Some(base) = slot.unlit_base.filter(|_| unlit && (unlit_dark || slot.unlit_dark)) {
-                let a = m.base.base_color.alpha();
-                m.base.base_color = if unlit_dark {
-                    let a = if matches!(m.base.alpha_mode, AlphaMode::Blend) { 0.0 } else { a };
-                    Color::LinearRgba(LinearRgba::new(0.0, 0.0, 0.0, a))
-                } else {
-                    // [design, #2685] Dark mode hid blended alpha even without an
-                    // alpha track. Restore it unless animation/fade just posed it.
-                    let a = if driven.alpha || faded.alpha { a } else { base.alpha };
-                    Color::LinearRgba(LinearRgba { alpha: a, ..base })
-                };
-            }
+            slot.at = moment;
             slot.last = Some(v);
             slot.faded = fade;
             slot.unlit_dark = unlit_dark;
@@ -349,6 +425,208 @@ pub struct RigMaterialDrawing<'w, 's> {
     commands: Commands<'w, 's>,
     shapes: Query<'w, 's, (&'static MeshMaterial3d<NifMaterial>, Option<&'static MaterialOverride>)>,
     materials: ResMut<'w, Assets<NifMaterial>>,
+    driven: DrivenMaterials<'w, 's>,
+}
+
+/// The driven materials whose newest look the renderer has not been told of
+/// ([`DrivenMaterials`]). Added by `NifMaterialPlugin`.
+#[derive(Resource)]
+pub struct UnseenMaterials {
+    /// `NVF_UNSEEN_MATERIALS=0` turns it off: a look nothing draws goes to the renderer too.
+    pub on: bool,
+    /// `NVF_MATERIAL_ANIM=0` turns it off: a look that is drawn goes to the renderer with an
+    /// event, and a rig's looks are worked out in every frame (module notes, "Seen").
+    pub direct: bool,
+    behind: HashSet<AssetId<NifMaterial>>,
+    counts: Counts,
+}
+
+/// Since the last log line.
+#[derive(Default)]
+struct Counts {
+    /// Looks written without an event, and with one.
+    quiet: u32,
+    told: u32,
+    /// Shapes not posed because their clip stood still.
+    still: u32,
+    /// Looks given to the renderer without an event, and the materials that waited, summed
+    /// over the frames.
+    given: u32,
+    waited: u32,
+    frames: u32,
+    /// Time in [`animate_rig_materials`].
+    posing: std::time::Duration,
+}
+
+impl Default for UnseenMaterials {
+    fn default() -> Self {
+        let on = |name: &str| std::env::var(name).ok().as_deref().map(str::trim) != Some("0");
+        UnseenMaterials { on: on("NVF_UNSEEN_MATERIALS"), direct: on("NVF_MATERIAL_ANIM"), behind: HashSet::default(), counts: Counts::default() }
+    }
+}
+
+impl UnseenMaterials {
+    /// How many materials have a look the renderer was not given.
+    pub fn behind(&self) -> usize {
+        self.behind.len()
+    }
+
+    /// How many shapes were not posed because their clip stood still, since the last log line.
+    pub fn stood_still(&self) -> u32 {
+        self.counts.still
+    }
+}
+
+/// Writes the materials that clips drive, without telling every reader of material events (no
+/// `AssetEvent::Modified`). [`show_unseen_materials`] then has the material's row on the GPU
+/// written at the end of the frame if something draws the material, and otherwise in the very
+/// frame something draws it again.
+///
+/// The event is sent as ever when: no mesh wears the material (a fade or a cloak wears a
+/// copy made from it); the write changes more than numbers (the glow map); the shape has a
+/// solid core, which follows the events (nvforever `solid_cores.rs`); or the renderer
+/// cannot take a look within one frame (`NvfMaterialChanges::ready`).
+#[derive(SystemParam)]
+pub struct DrivenMaterials<'w, 's> {
+    changes: Option<Res<'w, NvfMaterialChanges<NifMaterial>>>,
+    unseen: Option<ResMut<'w, UnseenMaterials>>,
+    drawn: Query<'w, 's, &'static ViewVisibility>,
+}
+
+impl DrivenMaterials<'_, '_> {
+    /// Whether looks are written without events at all.
+    pub fn on(&self) -> bool {
+        self.unseen.as_ref().is_some_and(|u| u.on || u.direct)
+    }
+
+    /// Whether looks that are drawn go straight to the renderer (`NVF_MATERIAL_ANIM=0`: not).
+    fn direct(&self) -> bool {
+        self.unseen.as_ref().is_some_and(|u| u.direct)
+    }
+
+    fn stood_still(&mut self) {
+        if let Some(unseen) = self.unseen.as_mut() {
+            unseen.counts.still += 1;
+        }
+    }
+
+    /// Whether a new look of `id` can do without an event.
+    fn quietly(&self, id: AssetId<NifMaterial>) -> bool {
+        let (Some(changes), Some(unseen)) = (&self.changes, &self.unseen) else { return false };
+        if !(unseen.on || unseen.direct) || !changes.ready() {
+            return false;
+        }
+        let wearers = changes.wearers(id);
+        if wearers.is_empty() || (unseen.on && unseen.direct) {
+            return !wearers.is_empty();
+        }
+        // One of the two is off: which it is depends on whether it was drawn last frame.
+        let hidden = wearers.iter().all(|&e| self.drawn.get(e).is_ok_and(|v| !v.get()));
+        if hidden { unseen.on } else { unseen.direct }
+    }
+
+    /// Give material `id` a new look with `pose`; `false` when there is no such material.
+    /// `pose` changes numbers (colours, the texture's place, alpha, refraction) and at most
+    /// one texture, the glow map.
+    pub fn write(&mut self, materials: &mut Assets<NifMaterial>, id: AssetId<NifMaterial>, pose: impl FnOnce(&mut NifMaterial)) -> bool {
+        let quietly = self.quietly(id);
+        let Some(mut m) = materials.get_mut(id) else { return false };
+        if quietly && m.extension.solid_core.is_none() {
+            let glow = |m: &NifMaterial| m.base.emissive_texture.as_ref().map(Handle::id);
+            let unsaid = m.bypass_change_detection();
+            let before = glow(unsaid);
+            #[cfg(debug_assertions)]
+            let shape = NvfMaterialShape::of(unsaid);
+            pose(unsaid);
+            if glow(unsaid) == before {
+                // The renderer checks this too, and takes the long way if it is not so.
+                #[cfg(debug_assertions)]
+                assert!(NvfMaterialShape::of(unsaid) == shape, "a look changes more than numbers");
+                if let Some(unseen) = self.unseen.as_mut() {
+                    unseen.behind.insert(id);
+                    unseen.counts.quiet += 1;
+                }
+                return true;
+            }
+            // The event is sent as the borrow below ends.
+            let _: &mut NifMaterial = &mut m;
+        } else {
+            pose(&mut m);
+        }
+        if let Some(unseen) = self.unseen.as_mut() {
+            unseen.counts.told += 1;
+            if !unseen.behind.is_empty() {
+                unseen.behind.remove(&id);
+            }
+        }
+        true
+    }
+}
+
+/// Gives the renderer the newest look of each material it was not told of
+/// ([`DrivenMaterials`]) that something draws in this frame: a mesh that wears it was found
+/// in sight by a camera, a scope or a reflection, or by a light for its shadow map
+/// (`ViewVisibility` holds them all, and only meshes with it are extracted). Runs once that
+/// is known and before the frame is extracted, so the first frame a shape is seen has its
+/// look at that time, after a cut of the camera too.
+pub fn show_unseen_materials(
+    mut unseen: ResMut<UnseenMaterials>,
+    mut changes: ResMut<NvfMaterialChanges<NifMaterial>>,
+    materials: Res<Assets<NifMaterial>>,
+    drawn: Query<&ViewVisibility>,
+    mut logged: Local<Option<std::time::Instant>>,
+) {
+    let UnseenMaterials { on, direct, behind, counts } = &mut *unseen;
+    if !behind.is_empty() {
+        behind.retain(|&id| {
+            if *on && !changes.wearers(id).iter().any(|&e| drawn.get(e).is_ok_and(|v| v.get())) {
+                return materials.contains(id);
+            }
+            changes.show_now(id);
+            counts.given += 1;
+            false
+        });
+    }
+    if stats() {
+        counts.waited += behind.len() as u32;
+        counts.frames += 1;
+        let since = logged.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed().as_secs() >= 5 {
+            let frames = counts.frames.max(1) as f32;
+            info!(
+                "less cpu, unseen materials: {:.1} animated materials a frame that nothing drew were kept from the renderer ({})",
+                counts.waited as f32 / frames,
+                if *on { "on" } else { "off" },
+            );
+            info!(
+                "less cpu, material animation: a frame {:.1} looks written without an event, {:.1} with one, {:.1} given to the renderer directly, {:.1} not worked out as their clip stood still; {:.1} us a frame in animate_rig_materials ({})",
+                counts.quiet as f32 / frames,
+                counts.told as f32 / frames,
+                counts.given as f32 / frames,
+                counts.still as f32 / frames,
+                counts.posing.as_secs_f32() * 1e6 / frames,
+                if *direct { "on" } else { "off" },
+            );
+            *counts = Counts::default();
+            *since = std::time::Instant::now();
+        }
+    }
+}
+
+/// Whether the "less cpu" counters are logged (`NVF_LESS_CPU_STATS=1`).
+fn stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_LESS_CPU_STATS").is_some_and(|v| v == "1"))
+}
+
+/// Adds what [`DrivenMaterials`] needs (by `NifMaterialPlugin`).
+pub(crate) fn install(app: &mut App) {
+    app.init_resource::<UnseenMaterials>().add_systems(
+        PostUpdate,
+        show_unseen_materials
+            .after(NvfMaterialChangesSystems)
+            .after(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible),
+    );
 }
 
 /// On a mesh wearing a see-through copy of its material that is given back when it ends
@@ -393,12 +671,16 @@ pub fn bind_rig_materials(
 /// Pose the materials of rigs playing their idle clip at its time (or dark), and fade
 /// those that fade.
 pub fn animate_rig_materials(mut rigs: Query<(&Playing, &mut RigMaterials)>, mut drawing: RigMaterialDrawing) {
+    let started = stats().then(std::time::Instant::now);
     for (p, rig) in &mut rigs {
         if rig.idle.is_empty() && rig.fade >= 1.0 {
             continue;
         }
         let rig = rig.into_inner();
-        RigMaterials::apply_slots(&mut rig.slots, &rig.idle, rig.fade, p.sequence_time(), p.time - p.start, rig.dark, &mut drawing);
+        RigMaterials::apply_slots(&mut rig.slots, &rig.idle, Some(&rig.idle), rig.fade, p.sequence_time(), p.time - p.start, rig.dark, &mut drawing);
+    }
+    if let (Some(started), Some(unseen)) = (started, drawing.driven.unseen.as_mut()) {
+        unseen.counts.posing += started.elapsed();
     }
 }
 
@@ -497,6 +779,10 @@ pub fn animator_material_values<'a>(animator: &'a Animator, out: &mut Vec<(&'a s
 }
 
 #[cfg(test)]
+#[path = "material_anim_direct_tests.rs"]
+mod direct_tests;
+
+#[cfg(test)]
 #[path = "material_anim_publish_tests.rs"]
 mod material_anim_publish_tests;
 
@@ -525,14 +811,14 @@ mod tests {
             priority: 0,
         };
         let ignored = key("other", MaterialTarget::Refraction);
-        let (_, prior, dark) = sample_slot(&s, std::slice::from_ref(&ignored), 0.0, 0.0, true);
+        let (_, prior, dark) = sample_slot(&s, naming(std::slice::from_ref(&ignored), &s.shape), 0.0, 0.0, true);
         assert_eq!(prior, s.driven);
         assert!(!dark);
         let tracks = [ignored, key("lamp", MaterialTarget::EmissiveMult), key("lamp", MaterialTarget::Alpha)];
-        let (off, driven, dark) = sample_slot(&s, &tracks, 0.0, 0.0, true);
+        let (off, driven, dark) = sample_slot(&s, naming(&tracks, &s.shape), 0.0, 0.0, true);
         assert!(dark && driven.texture && driven.emissive && driven.alpha && !driven.refraction);
         assert_eq!((off.mult, off.alpha), (0.0, s.alpha));
-        let (on, still, dark) = sample_slot(&s, &tracks, 0.0, 0.0, false);
+        let (on, still, dark) = sample_slot(&s, naming(&tracks, &s.shape), 0.0, 0.0, false);
         assert_eq!(driven, still);
         assert!(!dark);
         assert_eq!((on.mult, on.alpha), (0.3, 0.3));

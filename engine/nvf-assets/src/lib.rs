@@ -18,6 +18,7 @@ pub mod model;
 pub mod model_glow;
 pub mod model_light;
 pub mod morph;
+pub mod particle_quads;
 pub mod particles;
 mod pbr_field;
 pub mod read_pool;

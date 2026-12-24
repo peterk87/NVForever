@@ -18,13 +18,170 @@
 //! documented: nif.xml GeomMorpherFlags].
 //! [design, #2685] Manager-controlled morphs instead use private meshes and the
 //! active rig sequence clock (`play_sequence_morphs`), including its held endpoint.
+//!
+//! Only shapes in view are written
+//! -------------------------------
+//! [design] A rewritten mesh is copied to the render world, packed and uploaded again, and
+//! every entity drawing it is extracted and queued again: the whole price is paid for a flag
+//! behind the player's back too. So a shape no camera can see is left with the pose of its
+//! last write ([`MorphViews`], this frame's frusta). Nothing stale is seen, because the test
+//! runs after the frusta are up to date and before the asset events: the frame that turns to
+//! a shape writes it for the current clock. The test errs toward writing: the shape is taken
+//! larger than it is, with a margin that grows with its distance, and with its shadow (its
+//! bounds swept along each directional light), so that a flag behind the player whose shadow
+//! lies on the ground ahead goes on waving there. `NVF_MORPH_IN_VIEW=0` writes every shown
+//! shape wherever it is, as before.
 
 use crate::anim_play::{OwnCycle, Playing};
+use bevy::camera::primitives::{Aabb, Frustum};
+use bevy::ecs::system::SystemParam;
+use bevy::math::Vec3A;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
+use bevy::shape::HalfSpace;
 use fnv_nif::anim::{GeomMorpher, Sequence, ValueTrack};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
+
+/// How much larger than its bounds a shape is taken: its bounds are those of its last
+/// written pose, and a waving flag leaves them.
+const VIEW_GROWTH: f32 = 1.5;
+/// Game units added to that: near shadows of lamps, a camera moved after the test.
+const VIEW_MARGIN: f32 = 512.0;
+/// And this share of its distance (about six degrees), so that a turn meets a shape already
+/// in motion and its upload is not one more thing to do in the frame that shows it.
+const VIEW_TURN: f32 = 0.1;
+/// How far along a directional light's rays a shape's shadow is followed. A flag 1,000
+/// units up throws one this long with the sun 14 degrees above the horizon.
+const SHADOW_REACH: f32 = 4096.0;
+
+/// Overrides `NVF_MORPH_IN_VIEW` (the tests run both ways in one process).
+#[derive(Resource, Clone, Copy)]
+pub struct MorphInView(pub bool);
+
+/// `NVF_MORPH_IN_VIEW`, read once: on unless it is `0`.
+pub fn in_view_from_env() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_MORPH_IN_VIEW").is_none_or(|v| v != "0"))
+}
+
+/// What decides whether a morphing shape is in view: every 3D camera with its frustum, and
+/// the directional lights, whose shadows reach into views the shape itself is not in.
+#[derive(SystemParam)]
+pub struct MorphViews<'w, 's> {
+    setting: Option<Res<'w, MorphInView>>,
+    cameras: Query<'w, 's, (&'static Camera, &'static GlobalTransform, &'static Frustum), With<Camera3d>>,
+    suns: Query<'w, 's, &'static GlobalTransform, With<DirectionalLight>>,
+}
+
+impl MorphViews<'_, '_> {
+    /// Whether shapes out of view are left alone at all.
+    pub fn on(&self) -> bool {
+        self.setting.as_ref().map_or_else(in_view_from_env, |s| s.0)
+    }
+
+    /// This frame's views into `eyes`, whose lists are kept from frame to frame.
+    pub fn read(&self, eyes: &mut MorphEyes) {
+        eyes.cameras.clear();
+        eyes.suns.clear();
+        eyes.everything = !self.on();
+        if eyes.everything {
+            return;
+        }
+        for (_, g, f) in self.cameras.iter().filter(|(c, ..)| c.is_active) {
+            // The sides only: a shape past the far plane may still throw a shadow, and the
+            // near plane is behind the sides for everything not in them.
+            let sides = [f.half_spaces[0], f.half_spaces[1], f.half_spaces[2], f.half_spaces[3]];
+            // A side whose normal is not about unit length (zero, NaN) was never set: this
+            // camera's view is not known yet, so everything counts as in it.
+            if sides.iter().any(|h| h.normal().length_squared().partial_cmp(&0.25) != Some(std::cmp::Ordering::Greater)) {
+                eyes.everything = true;
+                return;
+            }
+            eyes.cameras.push((g.translation_vec3a(), sides));
+        }
+        // No camera (a test, the first frames): in doubt, written.
+        eyes.everything = eyes.cameras.is_empty();
+        eyes.suns.extend(self.suns.iter().map(|g| Vec3A::from(*g.forward()) * SHADOW_REACH));
+    }
+}
+
+/// The views of one frame, read by [`MorphViews::read`].
+#[derive(Default)]
+pub struct MorphEyes {
+    /// The switch is off, or the views are not known: every shape counts as in view.
+    everything: bool,
+    /// Each active camera's place and its frustum's four sides.
+    cameras: Vec<(Vec3A, [HalfSpace; 4])>,
+    /// Each directional light's rays, as long as a shadow is followed.
+    suns: Vec<Vec3A>,
+}
+
+impl MorphEyes {
+    /// Whether some camera may see the ball at `centre` (world space), or its shadow, with
+    /// the margins above. True when in doubt (a value not finite included).
+    pub fn may_see(&self, centre: Vec3A, radius: f32) -> bool {
+        self.everything
+            || self.cameras.iter().any(|(eye, sides)| {
+                let r = radius * VIEW_GROWTH + VIEW_MARGIN + centre.distance(*eye) * VIEW_TURN;
+                // Outside when the ball is behind one side all along every light's ray: the
+                // distance to a plane is linear, so the ends of the ray decide.
+                !sides.iter().any(|side| {
+                    let n = side.normal();
+                    let here = n.dot(centre) + side.d();
+                    let nearest = self.suns.iter().fold(here, |best, ray| best.max(here + n.dot(*ray)));
+                    nearest < -r
+                })
+            })
+    }
+
+    /// [`Self::may_see`] for a shape with its bounds and placement; true without either.
+    pub fn may_see_shape(&self, placed: Option<&GlobalTransform>, bounds: Option<&Aabb>) -> bool {
+        match (placed, bounds) {
+            _ if self.everything => true,
+            (Some(g), Some(b)) => self.may_see(g.affine().transform_point3a(b.center), g.radius_vec3a(b.half_extents)),
+            _ => true,
+        }
+    }
+}
+
+/// `NVF_LESS_CPU_STATS=1`: morphing meshes written and left alone out of view, summed until
+/// the next line. Faces (nvforever's lips.rs) count here too.
+#[derive(Default)]
+pub struct MorphCounts {
+    written: AtomicU32,
+    left: AtomicU32,
+    frames: AtomicU32,
+}
+
+pub static MORPH_COUNTS: MorphCounts = MorphCounts { written: AtomicU32::new(0), left: AtomicU32::new(0), frames: AtomicU32::new(0) };
+
+impl MorphCounts {
+    pub fn wanted() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("NVF_LESS_CPU_STATS").is_some_and(|v| v == "1"))
+    }
+
+    pub fn add(&self, written: u32, left: u32) {
+        if written > 0 {
+            self.written.fetch_add(written, Relaxed);
+        }
+        if left > 0 {
+            self.left.fetch_add(left, Relaxed);
+        }
+    }
+
+    /// One frame over; the line every 300 of them.
+    fn frame(&self) {
+        if !Self::wanted() || self.frames.fetch_add(1, Relaxed) + 1 < 300 {
+            return;
+        }
+        let frames = self.frames.swap(0, Relaxed);
+        let (written, left) = (self.written.swap(0, Relaxed), self.left.swap(0, Relaxed));
+        info!("less cpu, morphs in view: {written} flag, wire and face meshes written, {left} left alone out of view, in {frames} frames");
+    }
+}
 
 /// [design, #2685] Manager morphs retain each named sequence's weights, including
 /// non-repeating CLAMP tracks. Their time comes directly from the rig's Playing.
@@ -80,16 +237,24 @@ impl PlayingMorph {
 /// not written, and a shape whose weights equal those of its last write is not touched
 /// (no `AssetEvent::Modified`, so no re-upload); weights are compared before any
 /// positions are computed. A hidden shape's copy keeps the pose of its last write, so
-/// the first frame it is shown again writes it only if the weights moved meanwhile.
+/// the first frame it is shown again writes it only if the weights moved meanwhile. So
+/// does one out of view ([`MorphViews`]).
 /// Scheduled like [`play_vertex_morphs`]: `PostUpdate`, after visibility propagation and
 /// before the asset events.
 pub fn play_sequence_morphs(
     players: Query<&Playing>,
-    mut shapes: Query<(&mut Mesh3d, &mut PlayingMorph, Option<&InheritedVisibility>)>,
+    mut shapes: Query<(&mut Mesh3d, &mut PlayingMorph, Option<&InheritedVisibility>, Option<&GlobalTransform>, Option<&Aabb>)>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut weights: Local<Vec<f32>>,
+    views: MorphViews,
+    mut eyes: Local<MorphEyes>,
 ) {
-    for (mut handle, mut state, visible) in &mut shapes {
+    if shapes.is_empty() {
+        return;
+    }
+    views.read(&mut eyes);
+    let (mut written, mut left) = (0, 0);
+    for (mut handle, mut state, visible, placed, bounds) in &mut shapes {
         if visible.is_some_and(|v| !v.get()) {
             continue;
         }
@@ -101,6 +266,12 @@ pub fn play_sequence_morphs(
         weights.clear();
         weights.extend((0..g.morphs.len()).map(|i| g.weight_at(i, t)));
         if state.own && state.last.as_ref().is_some_and(|(i, w)| *i == index && *w == *weights) {
+            continue;
+        }
+        // After the weights, so that a shape held still is not counted as work saved. `last`
+        // stays what the mesh shows, so the frame that sees the shape again writes it.
+        if !eyes.may_see_shape(placed, bounds) {
+            left += 1;
             continue;
         }
         if !state.own {
@@ -118,10 +289,12 @@ pub fn play_sequence_morphs(
         let state = &mut *state;
         state.last = Some((index, weights.clone()));
         state.writes += 1;
+        written += 1;
         if state.logged.insert(p.name.clone()) {
             info!("vertex morphs: {} {} plays {} on rig clock", p.source, state.morph.shape, p.name);
         }
     }
+    MORPH_COUNTS.add(written, left);
 }
 
 /// One morphing shape: its stored vertices, the later morphs' offsets with their
@@ -223,28 +396,60 @@ pub fn mark_morph_user(ev: On<Insert<Mesh3d>>, meshes: Query<&Mesh3d>, cache: Op
     }
 }
 
+/// The clock the free morphs run on, where something may hold it (photo mode). The players
+/// must run while it is held: a flag out of view when the picture froze is written when the
+/// photographer turns to it. Without this resource they follow `Time`.
+#[derive(Resource, Default)]
+pub struct MorphClock {
+    secs: f32,
+}
+
+/// Follow the game's clock while the view is live (piped from the condition that says so),
+/// before [`play_vertex_morphs`].
+pub fn hold_clock(live: In<bool>, time: Res<Time>, mut clock: ResMut<MorphClock>) {
+    if *live {
+        clock.secs = time.elapsed_secs();
+    }
+}
+
 /// Rewrite every registered mesh in use whose weights changed since its last write.
-/// [design, #5231] In use: some [`MorphUser`] entity draws it and is visible in the
-/// hierarchy this frame. A mesh out of use is not written and forgets its last weights,
-/// so it is written for the current clock in the first frame it is in use again.
-/// Scheduled in `PostUpdate` after `VisibilitySystems::VisibilityPropagate` (this frame's
-/// `InheritedVisibility`) and before `AssetEventSystems` (the write reaches this frame's
-/// render). `ViewVisibility` (in a view) is computed after the asset events, so a shape
-/// turned into view would show one stale frame; it is not used.
+/// [design, #5231] In use: some [`MorphUser`] entity draws it, is visible in the
+/// hierarchy this frame and may be in a view ([`MorphViews`]). A mesh out of use is not
+/// written and forgets its last weights, so it is written for the current clock in the first
+/// frame it is in use again.
+/// Scheduled in `PostUpdate` after `VisibilitySystems::VisibilityPropagate` and
+/// `UpdateFrusta` (this frame's `InheritedVisibility` and frusta) and before
+/// `AssetEventSystems` (the write reaches this frame's render). `ViewVisibility` (in a view)
+/// is computed after the asset events, so a shape turned into view would show one stale
+/// frame; it is not used.
 pub fn play_vertex_morphs(
     time: Res<Time>,
+    held: Option<Res<MorphClock>>,
     mut cache: ResMut<crate::ModelCache>,
     mut meshes: ResMut<Assets<Mesh>>,
-    users: Query<(&Mesh3d, &InheritedVisibility), With<MorphUser>>,
-    mut in_use: Local<HashSet<AssetId<Mesh>>>,
+    users: Query<(&Mesh3d, &InheritedVisibility, Option<&GlobalTransform>, Option<&Aabb>), With<MorphUser>>,
+    // Each mesh a shown entity draws, and whether one of those entities may be in view.
+    mut shown: Local<HashMap<AssetId<Mesh>, bool>>,
+    views: MorphViews,
+    mut eyes: Local<MorphEyes>,
 ) {
-    let clock = time.elapsed_secs();
-    in_use.clear();
-    in_use.extend(users.iter().filter(|(_, v)| v.get()).map(|(m, _)| m.id()));
+    MORPH_COUNTS.frame();
+    let clock = held.map_or_else(|| time.elapsed_secs(), |c| c.secs);
+    shown.clear();
+    if !users.is_empty() {
+        views.read(&mut eyes);
+    }
+    for (mesh, _, placed, bounds) in users.iter().filter(|(_, v, ..)| v.get()) {
+        let in_view = shown.entry(mesh.id()).or_insert(false);
+        *in_view = *in_view || eyes.may_see_shape(placed, bounds);
+    }
+    let (mut written, mut left) = (0, 0);
     let MorphMeshes { entries, registered, logged, writes } = &mut cache.morphs;
     let before = entries.len();
     entries.retain_mut(|(id, morph, last)| {
-        if !in_use.contains(id) {
+        let in_view = shown.get(id).copied();
+        if in_view != Some(true) {
+            left += in_view.is_some() as u32;
             last.clear();
             return meshes.contains(*id);
         }
@@ -264,8 +469,10 @@ pub fn play_vertex_morphs(
         }
         *last = w;
         *writes += 1;
+        written += 1;
         true
     });
+    MORPH_COUNTS.add(written, left);
     if entries.len() != before {
         registered.clear();
         registered.extend(entries.iter().map(|(id, ..)| *id));
@@ -568,6 +775,159 @@ mod tests {
         app.world_mut().resource_mut::<Assets<Mesh>>().remove(&flag);
         step(&mut app, 2.5);
         assert!(app.world().resource::<crate::ModelCache>().morphs.is_empty());
+    }
+
+    /// A camera at `eye` looking along `yaw` (0: -Z), as `UpdateFrusta` leaves it.
+    fn aim(app: &mut App, camera: Entity, eye: Vec3, yaw: f32) -> Frustum {
+        let place = Transform::from_translation(eye).with_rotation(Quat::from_rotation_y(yaw));
+        let clip = bevy::math::proj::perspective_infinite_reverse(1.2, 16.0 / 9.0, 5.0) * place.to_matrix().inverse();
+        let frustum = Frustum(bevy::shape::ViewFrustum::from_clip_from_world(&clip));
+        app.world_mut().entity_mut(camera).insert((GlobalTransform::from(place), frustum));
+        frustum
+    }
+
+    /// A flag waving 4 units over a two-second loop, its app counting the mesh events, with
+    /// a camera and the view test on or off.
+    fn flag_app(in_view: bool, at: Vec3) -> (App, Handle<Mesh>, Entity, Entity) {
+        let ramp = Keys { kind: KeyKind::Linear, keys: vec![Key { time: 0.0, value: [0.0], forward: [0.0], backward: [0.0], tbc: [0.0; 3] }, Key { time: 2.0, value: [1.0], forward: [0.0], backward: [0.0], tbc: [0.0; 3] }] };
+        let morph = Arc::new(ShapeMorph {
+            label: "flag.nif Flag:0".into(),
+            base: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]],
+            offsets: vec![(vec![[0.0, 4.0, 0.0], [0.0, 0.0, 40.0]], Some(ValueTrack::Float(Channel::Keys(ramp))))],
+            cycle: OwnCycle { start: 0.0, stop: 2.0, frequency: 1.0, phase: 0.0, cycle_type: 0 },
+        });
+        let mut app = counting_app();
+        app.insert_resource(MorphInView(in_view)).init_resource::<Time>().init_resource::<crate::ModelCache>()
+            .add_observer(mark_morph_user).add_systems(Update, play_vertex_morphs);
+        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::all());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, morph.base.clone());
+        let flag = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+        app.world_mut().resource_mut::<crate::ModelCache>().morphs.add(flag.id(), morph);
+        let user = app.world_mut().spawn((Mesh3d(flag.clone()), InheritedVisibility::VISIBLE, GlobalTransform::from_translation(at), Aabb::from_min_max(Vec3::ZERO, Vec3::new(100.0, 1.0, 1.0)))).id();
+        let camera = app.world_mut().spawn(Camera3d::default()).id();
+        app.world_mut().flush();
+        (app, flag, user, camera)
+    }
+
+    fn step_to(app: &mut App, secs: f32) {
+        app.world_mut().resource_mut::<Time>().advance_to(std::time::Duration::from_secs_f32(secs));
+        app.update();
+    }
+
+    fn positions_of(app: &App, mesh: &Handle<Mesh>) -> Vec<[f32; 3]> {
+        match app.world().resource::<Assets<Mesh>>().get(mesh).unwrap().attribute(Mesh::ATTRIBUTE_POSITION).unwrap() {
+            VertexAttributeValues::Float32x3(v) => v.clone(),
+            _ => panic!("positions must be Float32x3"),
+        }
+    }
+
+    /// A camera turning round on the spot, slowly and in jumps, with a flag 6,000 units
+    /// away: in every frame whose frustum holds the flag its vertices are those of the old
+    /// path, and the frames that look away from it write nothing.
+    #[test]
+    fn a_flag_in_view_is_always_the_old_one_and_out_of_view_is_not_written() {
+        let at = Vec3::new(500.0, 0.0, -6000.0);
+        let (mut new, new_flag, user, new_camera) = flag_app(true, at);
+        let (mut old, old_flag, _, old_camera) = flag_app(false, at);
+        let bounds = *new.world().get::<Aabb>(user).unwrap();
+        let (mut seen, mut frames) = (0, 0);
+        let turns = (0..90).map(|i| i as f32 * 4.0).chain([0.0, 180.0, 0.0, 90.0, 10.0, 200.0, 350.0]);
+        for (i, degrees) in turns.enumerate() {
+            let frustum = aim(&mut new, new_camera, Vec3::ZERO, degrees.to_radians());
+            aim(&mut old, old_camera, Vec3::ZERO, degrees.to_radians());
+            let secs = 0.05 + 0.016 * i as f32;
+            step_to(&mut new, secs);
+            step_to(&mut old, secs);
+            frames += 1;
+            if frustum.intersects_obb(&bounds, &GlobalTransform::from_translation(at).affine(), true, false) {
+                seen += 1;
+                assert_eq!(positions_of(&new, &new_flag), positions_of(&old, &old_flag), "{degrees} degrees");
+            }
+        }
+        assert_eq!(touched(&old), frames, "the old path writes it every frame");
+        assert!(seen > 20 && touched(&new) >= seen, "{seen} frames saw it, {} wrote it", touched(&new));
+        assert!(touched(&new) < frames / 2, "{} of {frames} frames wrote it", touched(&new));
+    }
+
+    /// The margin and the shadow: a flag just past the edge is written, one behind the
+    /// camera only while a directional light throws its shadow into the view; without a
+    /// camera, or with one whose frustum was never set, everything is.
+    #[test]
+    fn a_flag_near_the_view_or_shading_it_is_written() {
+        let writes = |at: Vec3, sun: Option<Vec3>, aimed: bool| {
+            let (mut app, _, _, camera) = flag_app(true, at);
+            if aimed {
+                aim(&mut app, camera, Vec3::ZERO, 0.0);
+            }
+            if let Some(rays) = sun {
+                app.world_mut().spawn((DirectionalLight::default(), GlobalTransform::from(Transform::default().looking_to(rays, Vec3::X))));
+            }
+            step_to(&mut app, 0.5);
+            touched(&app)
+        };
+        let behind = Vec3::new(0.0, 800.0, 2500.0);
+        assert_eq!(writes(Vec3::new(0.0, 0.0, 300.0), None, true), 1, "just behind the camera: in the margin");
+        assert_eq!(writes(behind, None, true), 0, "well behind it");
+        assert_eq!(writes(behind, Some(Vec3::new(0.0, -0.3, -1.0)), true), 1, "the sun behind it too: its shadow falls ahead");
+        assert_eq!(writes(behind, Some(Vec3::new(0.0, -0.3, 1.0)), true), 0, "the sun ahead: its shadow falls further behind");
+        assert_eq!(writes(behind, None, false), 1, "a frustum never set: in doubt");
+        let (mut app, _, _, camera) = flag_app(true, behind);
+        app.world_mut().despawn(camera);
+        step_to(&mut app, 0.5);
+        assert_eq!(touched(&app), 1, "no camera: in doubt");
+        // Bounds not known yet: in doubt.
+        let (mut app, _, user, camera) = flag_app(true, behind);
+        aim(&mut app, camera, Vec3::ZERO, 0.0);
+        app.world_mut().entity_mut(user).remove::<Aabb>();
+        step_to(&mut app, 0.5);
+        assert_eq!(touched(&app), 1, "no bounds: in doubt");
+    }
+
+    /// Photo mode holds the clock, not the writing: a flag out of view when the picture
+    /// froze is written for the held moment when the camera turns to it.
+    #[test]
+    fn a_held_clock_still_writes_a_flag_turned_to() {
+        #[derive(Resource)]
+        struct Live(bool);
+        let (mut app, flag, _, camera) = flag_app(true, Vec3::new(0.0, 0.0, -6000.0));
+        app.init_resource::<MorphClock>().insert_resource(Live(true))
+            .add_systems(Update, (|l: Res<Live>| l.0).pipe(hold_clock).before(play_vertex_morphs));
+        aim(&mut app, camera, Vec3::ZERO, std::f32::consts::PI);
+        step_to(&mut app, 1.0);
+        app.insert_resource(Live(false));
+        step_to(&mut app, 1.5);
+        assert_eq!((touched(&app), positions_of(&app, &flag)[0][1]), (0, 0.0));
+        aim(&mut app, camera, Vec3::ZERO, 0.0);
+        step_to(&mut app, 1.75);
+        assert_eq!((touched(&app), positions_of(&app, &flag)[0][1]), (1, 2.0), "the held moment, 1 s");
+        step_to(&mut app, 1.9);
+        assert_eq!(touched(&app), 1, "and not written again while it is held");
+    }
+
+    /// A rig's morph (a door's fog, a hologram) out of view keeps its last pose and is
+    /// written for the rig's clock in the frame that sees it.
+    #[test]
+    fn a_rig_morph_out_of_view_catches_up_when_seen() {
+        let mut app = counting_app();
+        app.insert_resource(MorphInView(true)).add_systems(Update, play_sequence_morphs);
+        let (rig, clip, _) = fog_rig(&mut app);
+        let parent = app.world_mut().spawn_empty().id();
+        let (shape, _, _) = rig.spawn_nodes(&mut app.world_mut().commands(), parent, Transform::IDENTITY, "owned.nif", 0.0);
+        app.world_mut().flush();
+        let mut playing = Playing::new("owned.nif", &clip, |_| None);
+        playing.time = 5.0;
+        let at = GlobalTransform::from_translation(Vec3::new(0.0, 0.0, -6000.0));
+        app.world_mut().entity_mut(shape).insert((playing, InheritedVisibility::VISIBLE, at, Aabb::from_min_max(Vec3::ZERO, Vec3::ONE)));
+        let camera = app.world_mut().spawn(Camera3d::default()).id();
+        aim(&mut app, camera, Vec3::ZERO, std::f32::consts::PI);
+        app.update();
+        app.world_mut().get_mut::<Playing>(shape).unwrap().time = 6.0;
+        app.update();
+        assert_eq!(touched(&app), 0, "behind the camera");
+        aim(&mut app, camera, Vec3::ZERO, 0.0);
+        app.update();
+        let handle = app.world().get::<Mesh3d>(shape).unwrap().0.clone();
+        assert_eq!((touched(&app), positions_of(&app, &handle)[0][1]), (1, 3.0));
     }
 
     #[test]

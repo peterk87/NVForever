@@ -902,6 +902,11 @@ pub(crate) fn rtgi_volume_opt_out(descriptor: &mut RenderPipelineDescriptor) {
 /// the owner's settings (docs/design/streaming-hitches.md §3.1) [observed 2026-10-28].
 /// On macOS and iOS, use Bevy's default so the allocator and the base material's
 /// shared binding arrays use the same limit.
+///
+/// Its images are marked `#[dependency]` for the renderer to know them by
+/// (`Material::nvf_visit_images`: which image a material waits for, and whether a change
+/// touches more than numbers). An image not marked still draws right, a frame later. The
+/// marks load nothing: [`NifMaterial`] does not pass them on as asset dependencies.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 #[data(50, NifSurfaceUniform, binding_array(101))]
 #[cfg_attr(apple_metal, bindless(index_table(range(50..57), binding(100))))]
@@ -1003,6 +1008,7 @@ pub struct NifSurface {
     /// The holes texture; `None` with no holes.
     #[texture(51)]
     #[sampler(52)]
+    #[dependency]
     pub holes_texture: Option<Handle<Image>>,
     /// FaceGen tint (module notes, "FaceGen tint"): the colour offset in colour units
     /// (0–255 scale), one texel per `.egt` image texel, in the file's row order (first row
@@ -1011,6 +1017,7 @@ pub struct NifSurface {
     /// Read with `textureLoad` only, but declared filterable: Bevy's bindless texture
     /// arrays hold filterable textures, and the offsets are Rgba16Float, which is.
     #[texture(53)]
+    #[dependency]
     pub facegen_offset: Option<Handle<Image>>,
     /// Drawn from both sides in every shadow map, lamps' included, whatever its culling
     /// elsewhere (every shape is in the sun's, [`shadow_both_sides`]): an actor's head, whose mesh is open at the eyes and the mouth
@@ -1065,9 +1072,11 @@ pub struct NifSurface {
     /// (`texture::dds_cube_image`); `None` without an environment map.
     #[texture(54, dimension = "cube")]
     #[sampler(55)]
+    #[dependency]
     pub env_cube: Option<Handle<Image>>,
     /// The environment mask (texture-set slot 5); `None` when the set has none.
     #[texture(56)]
+    #[dependency]
     pub env_mask: Option<Handle<Image>>,
     /// The shape uses the game's skin shader (`fnv_pbr::shape::SHADER_SKIN`). CPU only; enables
     /// `NVF_SKIN_SSS` when `NVF_SSS=1`.
@@ -1429,9 +1438,11 @@ impl MaterialExtension for NifSurface {
     fn specialize(
         _: &MaterialExtensionPipeline,
         descriptor: &mut RenderPipelineDescriptor,
-        _: &MeshVertexBufferLayoutRef,
+        layout: &MeshVertexBufferLayoutRef,
         key: MaterialExtensionKey<Self>,
     ) -> Result<(), SpecializedMeshPipelineError> {
+        // Particle squares made from records: a vertex shader of their own.
+        crate::particle_quads::specialize(descriptor, layout)?;
         nif_prepass(descriptor, key.mesh_key);
         shadow_both_sides(descriptor, key.mesh_key, key.bind_group_data.shadow_both_sides);
         // HDR output (nvforever hdr.rs): hot light keeps the strength it emits above white.
@@ -1992,7 +2003,7 @@ impl Plugin for NifMaterialPlugin {
         // 0.20 made `ScreenSpaceTransmission` opt-in: the refraction here and the water
         // (nvforever water.rs) read it, and their shaders bind it unconditionally.
         app.register_required_components::<Camera3d, bevy::pbr::ScreenSpaceTransmission>();
-        app.add_plugins(MaterialPlugin::<NifMaterial>::default())
+        app.add_plugins((MaterialPlugin::<NifMaterial>::default(), crate::particle_quads::ParticleQuadsPlugin))
             .init_resource::<BlendedCutouts>()
             .add_systems(Startup, spawn_transmission_anchor)
             .add_systems(Update, respecialize_on_hdr_switch)
@@ -2010,6 +2021,7 @@ impl Plugin for NifMaterialPlugin {
         crate::reflection_cube::enabled();
         app.add_plugins(crate::reflection_cube::ReflectionCubePlugin);
         app.add_systems(Last, crate::authored::report.in_set(crate::ExitReportSet));
+        crate::material_anim::install(app);
         crate::bc5_field::install(app);
         crate::pbr_field::install(app);
         crate::pbr_field::reflect::install(app);

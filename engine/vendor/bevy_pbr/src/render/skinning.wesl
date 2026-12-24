@@ -1,5 +1,7 @@
 import package::render::mesh_types::SkinnedMesh;
 import package::render::mesh_bindings::mesh;
+// NVForever: for the mesh's place, see `skin_model`.
+import bevy_render::maths::affine3_to_square;
 
 @if(SKINNED && SKINS_USE_UNIFORM_BUFFERS)
 @group(2) @binding(1) var<uniform> joint_matrices: SkinnedMesh;
@@ -21,6 +23,10 @@ struct StorageJointMatrices {
 @if(SKINNED && !SKINS_USE_UNIFORM_BUFFERS)
 @group(2) @binding(6) var<storage> prev_joint_matrices: StorageJointMatrices;
 
+// NVForever: with `NVF_SKIN_RELATIVE` the joint matrices are relative to the mesh
+// (`render/skin.rs`, `nvf_root_poses`), so that an actor that only walks changes none of
+// them, and the mesh's place is multiplied in here: this frame's below, last frame's in
+// `skin_prev_model`. The result is the world-space matrix that Bevy stores.
 @if(SKINNED)
 fn skin_model(
     indexes: vec4<u32>,
@@ -28,17 +34,21 @@ fn skin_model(
     instance_index: u32,
 ) -> mat4x4<f32> {
 @if(SKINS_USE_UNIFORM_BUFFERS)
-    return weights.x * joint_matrices.data[indexes.x]
+    let pose = weights.x * joint_matrices.data[indexes.x]
         + weights.y * joint_matrices.data[indexes.y]
         + weights.z * joint_matrices.data[indexes.z]
         + weights.w * joint_matrices.data[indexes.w];
 @if(!SKINS_USE_UNIFORM_BUFFERS)
-    var skin_index = mesh[instance_index].current_skin_index;
+    let skin_index = mesh[instance_index].current_skin_index;
 @if(!SKINS_USE_UNIFORM_BUFFERS)
-    return weights.x * joint_matrices.data[skin_index + indexes.x]
+    let pose = weights.x * joint_matrices.data[skin_index + indexes.x]
         + weights.y * joint_matrices.data[skin_index + indexes.y]
         + weights.z * joint_matrices.data[skin_index + indexes.z]
         + weights.w * joint_matrices.data[skin_index + indexes.w];
+@if(NVF_SKIN_RELATIVE)
+    return affine3_to_square(mesh[instance_index].world_from_local) * pose;
+@if(!NVF_SKIN_RELATIVE)
+    return pose;
 }
 
 /// Returns the skinned position of a vertex with the given weights from the
@@ -52,17 +62,21 @@ fn skin_prev_model(
     instance_index: u32,
 ) -> mat4x4<f32> {
 @if(SKINS_USE_UNIFORM_BUFFERS)
-    return weights.x * prev_joint_matrices.data[indexes.x]
+    let pose = weights.x * prev_joint_matrices.data[indexes.x]
         + weights.y * prev_joint_matrices.data[indexes.y]
         + weights.z * prev_joint_matrices.data[indexes.z]
         + weights.w * prev_joint_matrices.data[indexes.w];
 @if(!SKINS_USE_UNIFORM_BUFFERS)
     let skin_index = mesh[instance_index].current_skin_index;
 @if(!SKINS_USE_UNIFORM_BUFFERS)
-    return weights.x * prev_joint_matrices.data[skin_index + indexes.x]
+    let pose = weights.x * prev_joint_matrices.data[skin_index + indexes.x]
         + weights.y * prev_joint_matrices.data[skin_index + indexes.y]
         + weights.z * prev_joint_matrices.data[skin_index + indexes.z]
         + weights.w * prev_joint_matrices.data[skin_index + indexes.w];
+@if(NVF_SKIN_RELATIVE)
+    return affine3_to_square(mesh[instance_index].previous_world_from_local) * pose;
+@if(!NVF_SKIN_RELATIVE)
+    return pose;
 }
 
 @if(SKINNED)

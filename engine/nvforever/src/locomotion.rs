@@ -1159,6 +1159,11 @@ pub struct ActorAnimCost {
     /// Actor-frames whose bone sampling was skipped by animation LOD (`NVF_ANIM_LOD`).
     pub lod_skipped_frames: u64,
     pub peak: usize,
+    /// Frames posed on the calling thread and on the pool ([`drive_here`]), and those of the
+    /// first that the count of actors alone would have sent to the pool.
+    pub here_frames: u32,
+    pub pool_frames: u32,
+    pub kept_here_frames: u32,
 }
 
 /// What [`drive`] reads and writes of an actor.
@@ -1183,6 +1188,75 @@ type ActorAnimParts = (
 /// Actors posed in one task of [`drive`] on the compute pool.
 const DRIVE_CHUNK: usize = 8;
 
+/// Actors whose pose is skipped or held that are taken for the work of one sampled actor:
+/// they have their clips chosen and nothing sampled [estimated: no measurement of the two].
+const LIGHT_ACTORS_PER_SAMPLED: usize = 8;
+
+/// `NVF_ANIM_SMALL_JOBS` (default on; `=0` goes by the count of actors alone): frames with
+/// little to sample are posed on the calling thread ([`drive_here`]).
+fn small_jobs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_ANIM_SMALL_JOBS").ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")))
+}
+
+/// `NVF_LESS_CPU_STATS=1`: a line every few seconds on where the frames were posed.
+fn less_cpu_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_LESS_CPU_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether [`drive`] poses a frame's `actors`, `sampled` of them with bones to sample, on
+/// the calling thread: up to one task's worth of work. Handing out tasks and waiting for
+/// them costs more than that, and the wait is long when the workers have no core to
+/// themselves. With animation detail most of a crowd is skipped in most frames and the dead
+/// hold their pose, so the count of actors (what `by_count` goes by, as before) says little
+/// about the work.
+pub fn drive_here(actors: usize, sampled: usize, by_count: bool) -> bool {
+    if by_count {
+        return actors <= DRIVE_CHUNK;
+    }
+    sampled + actors.saturating_sub(sampled) / LIGHT_ACTORS_PER_SAMPLED <= DRIVE_CHUNK
+}
+
+/// Where [`drive`] posed its frames, for `NVF_LESS_CPU_STATS=1`.
+#[derive(Default)]
+pub struct DriveJobs {
+    here: (u32, std::time::Duration),
+    pool: (u32, std::time::Duration),
+    kept_here: u32,
+    actors: u64,
+    sampled: u64,
+    since: Option<std::time::Instant>,
+}
+
+impl DriveJobs {
+    fn frame(&mut self, here: bool, kept_here: bool, actors: usize, sampled: usize, took: std::time::Duration) {
+        let which = if here { &mut self.here } else { &mut self.pool };
+        which.0 += 1;
+        which.1 += took;
+        self.kept_here += u32::from(kept_here);
+        self.actors += actors as u64;
+        self.sampled += sampled as u64;
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed().as_secs() < 5 {
+            return;
+        }
+        let frames = f64::from((self.here.0 + self.pool.0).max(1));
+        let ms = |(n, t): (u32, std::time::Duration)| t.as_secs_f64() * 1000.0 / f64::from(n.max(1));
+        info!(
+            "less cpu, anim jobs: {} frames here at {:.3} ms ({} of them for the pool by their count), {} on the pool at {:.3} ms; {:.1} actors a frame, {:.1} to sample",
+            self.here.0,
+            ms(self.here),
+            self.kept_here,
+            self.pool.0,
+            ms(self.pool),
+            self.actors as f64 / frames,
+            self.sampled as f64 / frames,
+        );
+        *self = DriveJobs { since: Some(std::time::Instant::now()), ..default() };
+    }
+}
+
 /// Choose, blend and pose every actor with a [`Locomotion`], with its weapon clips
 /// (`weapons.rs`) and the idles it plays (`idles.rs`) layered on top.
 ///
@@ -1204,6 +1278,7 @@ pub fn drive(
     (mut visible_refs, mut behind_refs): (Local<HashSet<u32>>, Local<HashSet<u32>>),
     mut hidden: crate::gpu_feedback::HiddenActors,
     mut lod_frame: Local<u64>,
+    mut job_stats: Local<DriveJobs>,
 ) {
     let t0 = std::time::Instant::now();
     let (dt, now) = (time.delta_secs(), time.elapsed_secs());
@@ -1234,6 +1309,8 @@ pub fn drive(
     let rt = script.as_deref().and_then(|s| s.rt.as_ref());
     let target_scale = kill_cam.as_deref().and_then(nvf_play::kill_cam::KillCam::target_scale).map(|(id, s)| (id.0, s));
     let mut items: Vec<_> = actors.iter_mut().collect();
+    // The actors with bones to sample this frame ([`drive_here`]).
+    let mut sampled = 0usize;
     // A dead actor's pose stands only while nothing else wrote its bones
     // (`BlendPlayer::pose_held`): asked here, before anything is written.
     let meta: Vec<(bool, bool)> = items
@@ -1274,6 +1351,10 @@ pub fn drive(
                 }
                 _ => true,
             };
+            // The dead are sampled while their clip plays or after somebody wrote their
+            // bones, and hold their pose otherwise (`BlendPlayer::sample_held_into`).
+            let playing = it.3.as_deref().is_none_or(|d| written || d.clip.as_ref().is_some_and(|c| d.t < c.clip.length().max(1e-3)));
+            sampled += usize::from(should_sample && playing);
             (written, should_sample)
         })
         .collect();
@@ -1286,7 +1367,13 @@ pub fn drive(
         }
         (c, out)
     };
-    let parts = if jobs.len() <= DRIVE_CHUNK { vec![one_chunk(&mut jobs)] } else { jobs.par_chunk_map_mut(ComputeTaskPool::get(), DRIVE_CHUNK, |_, chunk| one_chunk(chunk)) };
+    let count = jobs.len();
+    let here = drive_here(count, sampled, !small_jobs());
+    let kept_here = here && !drive_here(count, sampled, true);
+    let parts = if here { vec![one_chunk(&mut jobs)] } else { jobs.par_chunk_map_mut(ComputeTaskPool::get(), DRIVE_CHUNK, |_, chunk| one_chunk(chunk)) };
+    cost.here_frames += u32::from(here);
+    cost.pool_frames += u32::from(!here);
+    cost.kept_here_frames += u32::from(kept_here);
     let mut n = 0;
     for (c, out) in parts {
         for (e, tr) in out {
@@ -1297,9 +1384,13 @@ pub fn drive(
         n += c.actor_frames as usize;
         cost.absorb(&c);
     }
-    cost.total += t0.elapsed();
+    let took = t0.elapsed();
+    cost.total += took;
     cost.frames += 1;
     cost.peak = cost.peak.max(n);
+    if less_cpu_stats() {
+        job_stats.frame(here, kept_here, count, sampled, took);
+    }
 }
 
 /// One item of [`drive`]'s query.
@@ -2223,6 +2314,54 @@ mod tests {
         world.entity_mut(actor).insert(BlendPlayer::new(vec![bone], Arc::new(vec![Transform::IDENTITY])));
         assert_eq!(frame(&mut world, id, 0.1).0, tracks + 3);
         assert_eq!(frame(&mut world, id, 0.1).0, tracks + 3);
+    }
+
+    #[test]
+    fn frames_with_little_to_sample_are_posed_on_the_calling_thread() {
+        // By the count of actors alone, as before: nine go to the pool whatever they do.
+        assert!(drive_here(8, 8, true) && !drive_here(9, 0, true));
+        // By the work: eight to sample, or sixty-four skipped or held, or some of each.
+        assert!(drive_here(8, 8, false) && !drive_here(9, 9, false));
+        assert!(drive_here(64, 0, false) && drive_here(71, 0, false) && !drive_here(72, 0, false));
+        assert!(drive_here(40, 4, false) && !drive_here(40, 8, false));
+        // A fight stays on the pool.
+        assert!(!drive_here(30, 30, false));
+    }
+
+    #[test]
+    fn a_crowd_of_the_dead_holding_their_pose_is_posed_without_the_pool() {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        world.init_resource::<ActorAnimCost>();
+        let bones: Vec<Entity> = (0..30)
+            .map(|i| {
+                let bone = world.spawn(Transform::IDENTITY).id();
+                let player = BlendPlayer::new(vec![bone], Arc::new(vec![Transform::IDENTITY]));
+                world.spawn((Locomotion::new(set(), 0.0), player, Dying { clip: Some(death_clip(i as f32 + 1.0)), t: 0.0 }));
+                bone
+            })
+            .collect();
+        let id = world.register_system(drive);
+        let posed = |world: &World| bones.iter().enumerate().all(|(i, b)| *world.get::<Transform>(*b).unwrap() == Transform::from_xyz(i as f32 + 1.0, 0.0, 0.0));
+        let where_posed = |world: &World| {
+            let c = world.resource::<ActorAnimCost>();
+            (c.here_frames, c.pool_frames, c.kept_here_frames)
+        };
+        // Their clips play: thirty to sample, on the pool, each bone where its own clip puts it.
+        frame(&mut world, id, 0.4);
+        assert!(posed(&world));
+        assert_eq!(where_posed(&world), (0, 1, 0));
+        frame(&mut world, id, 0.4);
+        frame(&mut world, id, 0.4);
+        assert_eq!(where_posed(&world), (0, 3, 0));
+        // Held at their end: nothing to sample, and no task is handed out for thirty actors.
+        for _ in 0..3 {
+            frame(&mut world, id, 0.1);
+            assert!(posed(&world));
+        }
+        assert_eq!(where_posed(&world), (3, 3, 3));
+        assert_eq!(world.resource::<ActorAnimCost>().held_frames, 90);
     }
 
     fn set() -> Arc<ClipSet> {

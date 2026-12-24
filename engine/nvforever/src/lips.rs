@@ -30,7 +30,14 @@
 //!   from a mesh of its own whose positions are rewritten when the weights change
 //!   (normals are kept as they are); it gets its own meshes back when it is let go.
 //!   Speakers without a rig — creatures, robots, talking activators, the unseen — are
-//!   skipped, with a log line.
+//!   skipped, with a log line. [`drive`] works out the weights every frame; a face no
+//!   camera can see keeps the meshes it has, and [`write_faces`] writes them for the
+//!   weights of the moment in the frame that sees it (`nvf_assets::morph::MorphViews`;
+//!   `NVF_MORPH_IN_VIEW=0` writes every face wherever it is) [design].
+//! - **Bones.** Only three systems touch a bone's `Transform`, each marked `[bones]`:
+//!   [`turn_heads`] writes the head bone after the frame's animation, [`untouch`] puts it
+//!   back at the start of the next frame, and [`check_heads`] reads whether the turn was
+//!   still there when transforms were propagated.
 //!
 //! - **The console** (docs/design/console.md): `temo` (ToggleEmotions) leaves out every
 //!   expression and mood, a line's emotion and those asked through [`FaceMorphs`]
@@ -51,6 +58,7 @@ use fnv_actor::Appearance;
 use fnv_sim::FormId;
 use fnv_voice::lip::{channel, Lip, CHANNELS, CHANNEL_NAMES, PHONEMES};
 use nvf_assets::actor::{PartUse, SpawnedActor};
+use nvf_assets::morph::{MorphEyes, MorphViews, MORPH_COUNTS};
 use nvf_assets::GameData;
 use nvf_play::voice::{sound_position, VoiceState};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -600,13 +608,46 @@ struct Face {
     rigged: Vec<Entity>,
     shapes: Vec<Moving>,
     head: Option<HeadBone>,
-    /// The weights last written to the meshes.
+    /// The weights the face shows, written to the meshes when it is in view.
     last: Weights,
+    /// Whether the meshes may show something else than `last` (then [`write_faces`] writes
+    /// them once a camera may see the face).
+    unwritten: bool,
+    /// Of this frame's change of `last`: how many of its meshes it moves (for the counts).
+    moved: u32,
     idle: IdleFace,
     /// The head turn wanted this frame (identity: none).
     turn: Quat,
     /// A test aid's held weights.
     held: Option<Weights>,
+}
+
+impl Face {
+    /// Show `w` from now on; the meshes follow at the next [`Self::write`].
+    fn show(&mut self, w: Weights) {
+        self.moved = self.shapes.iter().filter(|m| shape_changed(&m.morphs, &self.last, &w)).count() as u32;
+        self.last = w;
+        self.unwritten = true;
+    }
+
+    /// Bring the meshes to what the face shows; how many were written.
+    fn write(&mut self, meshes: &mut Assets<Mesh>) -> u32 {
+        let w = self.last;
+        let mut written = 0;
+        for m in &mut self.shapes {
+            // Only the shapes whose own morphs moved (`get_mut` alone marks a mesh changed).
+            if !shape_changed(&m.morphs, &m.shown, &w) {
+                continue;
+            }
+            if let Some(mut mesh) = meshes.get_mut(&m.mesh) {
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, morphed(&m.base, &m.morphs, &w));
+                m.shown = w;
+                written += 1;
+            }
+        }
+        (self.unwritten, self.moved) = (false, 0);
+        written
+    }
 }
 
 /// A response being animated on one speaker.
@@ -802,6 +843,9 @@ pub struct LipState {
     talk_glances: u64,
     look_aways: u64,
     logged_near: usize,
+    /// Meshes are written by [`write_faces`], for faces in view only; off, by [`drive`]
+    /// for every face (`NVF_MORPH_IN_VIEW=0`).
+    in_view_only: bool,
 }
 
 impl LipState {
@@ -842,6 +886,7 @@ impl LipState {
             talk_glances: 0,
             look_aways: 0,
             logged_near: 0,
+            in_view_only: nvf_assets::morph::in_view_from_env(),
         }
     }
 
@@ -991,7 +1036,7 @@ fn ensure_face(st: &mut LipState, commands: &mut Commands, root: Entity, actor: 
     }
     draw_moving(commands, &shapes);
     let n = shapes.len();
-    let face = Face { root, rigged: rig.shapes.iter().map(|s| s.entity).collect(), shapes, head: head_bone(actor), last: [0.0; SLOTS], idle: IdleFace::new(actor.reference, now), turn: Quat::IDENTITY, held: None };
+    let face = Face { root, rigged: rig.shapes.iter().map(|s| s.entity).collect(), shapes, head: head_bone(actor), last: [0.0; SLOTS], unwritten: false, moved: 0, idle: IdleFace::new(actor.reference, now), turn: Quat::IDENTITY, held: None };
     st.faces.insert(actor.reference, face);
     FaceReady::Ready(n, morphs)
 }
@@ -1454,16 +1499,9 @@ fn drive(
         if !(changed || (rest_now && !was_rest)) {
             continue;
         }
-        face.last = w;
-        for m in &mut face.shapes {
-            // Only the shapes whose own morphs moved (`get_mut` alone marks a mesh changed).
-            if !shape_changed(&m.morphs, &m.shown, &w) {
-                continue;
-            }
-            if let Some(mut mesh) = meshes.get_mut(&m.mesh) {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, morphed(&m.base, &m.morphs, &w));
-                m.shown = w;
-            }
+        face.show(w);
+        if !st.in_view_only {
+            face.write(&mut meshes);
         }
     }
     for r in gone {
@@ -1471,7 +1509,33 @@ fn drive(
     }
 }
 
-/// Turn the speakers' heads by their `.lip` head channels, on top of what the frame's
+/// How far from the head bone a face, its hair and its hat reach (game units, generous:
+/// a head is about 25 high) [design].
+const HEAD_REACH: f32 = 64.0;
+
+/// Write the faces some camera may see whose weights changed since their meshes were last
+/// written; the others wait, their weights going on. After the frame's transforms and
+/// frusta, before the asset events: the frame that turns to a face draws it as it is now.
+fn write_faces(mut state: ResMut<LipState>, mut meshes: ResMut<Assets<Mesh>>, bones: Query<&GlobalTransform>, views: MorphViews, mut eyes: Local<MorphEyes>) {
+    // Most frames no face changed, or there is none: nothing to find out then.
+    if !state.faces.values().any(|f| f.unwritten) {
+        return;
+    }
+    views.read(&mut eyes);
+    let (mut written, mut left) = (0, 0);
+    for face in state.faces.values_mut().filter(|f| f.unwritten) {
+        // Without a head bone the face's place is not known: written.
+        let at = face.head.as_ref().and_then(|h| bones.get(h.node).ok());
+        if at.is_none_or(|g| eyes.may_see(g.translation_vec3a(), HEAD_REACH)) {
+            written += face.write(&mut meshes);
+        } else {
+            left += std::mem::take(&mut face.moved);
+        }
+    }
+    MORPH_COUNTS.add(written, left);
+}
+
+/// [bones] Turn the speakers' heads by their `.lip` head channels, on top of what the frame's
 /// animation, head tracking and a conversation wrote to the bone.
 fn turn_heads(mut state: ResMut<LipState>, mut transforms: Query<&mut Transform>) {
     let st = &mut *state;
@@ -1487,7 +1551,7 @@ fn turn_heads(mut state: ResMut<LipState>, mut transforms: Query<&mut Transform>
     }
 }
 
-/// Before transforms are propagated: whether the head turns written this frame are still
+/// [bones] Before transforms are propagated: whether the head turns written this frame are still
 /// on the bones, so that a system posing the head after `turn_heads` shows in the summary.
 fn check_heads(mut state: ResMut<LipState>, transforms: Query<&Transform>) {
     let st = &mut *state;
@@ -1499,7 +1563,7 @@ fn check_heads(mut state: ResMut<LipState>, transforms: Query<&Transform>) {
     }
 }
 
-/// At the start of a frame: take last frame's head turns off again where nothing posed
+/// [bones] At the start of a frame: take last frame's head turns off again where nothing posed
 /// the bone since, so the systems that turn heads never take them for animation.
 fn untouch(mut state: ResMut<LipState>, mut transforms: Query<&mut Transform>) {
     for (node, base, written) in state.written_heads.drain(..) {
@@ -1669,6 +1733,13 @@ impl Plugin for LipsPlugin {
             )
             .add_systems(Update, mfg.before(drive))
             .add_systems(PostUpdate, check_heads.before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(
+                PostUpdate,
+                write_faces
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .after(bevy::camera::visibility::VisibilitySystems::UpdateFrusta)
+                    .before(bevy::asset::AssetEventSystems),
+            )
             .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         match std::env::var("NVF_FACE_TEST_MORPHS").map(|v| parse_face_test(&v)) {
             Ok(Ok(m)) => {
@@ -1699,6 +1770,8 @@ pub(crate) mod test_faces {
 
     pub(crate) fn drive_once(app: &mut App) {
         app.world_mut().run_system_once(drive).unwrap();
+        // Without a camera every face counts as in view.
+        app.world_mut().run_system_once(write_faces).unwrap();
     }
 
     /// The shapes the faces move now.
@@ -2424,5 +2497,69 @@ mod tests {
         }
         assert!(matches!(read_lip(&bank, r"sound\voice\missing.lip"), LipLoad::Missing));
         assert!(matches!(read_lip(&bank, r"sound\voice\bad.lip"), LipLoad::Failed(_)));
+    }
+
+    /// A face's meshes are written while some camera may see it and left alone behind the
+    /// camera, its weights going on; the frame that turns to it draws the weights of that
+    /// moment, vertex for vertex as writing every change would have.
+    #[test]
+    fn a_face_out_of_view_is_not_written_and_catches_up_when_seen() {
+        use bevy::camera::primitives::Frustum;
+        use nvf_assets::morph::MorphInView;
+        #[derive(Resource, Default)]
+        struct Touched(u32);
+        let base = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let (lid, jaw) = (channel("BlinkLeft").unwrap(), 0);
+        let morphs: Vec<(usize, Displacement)> = vec![(lid, vec![(1, [0.0, -0.5, 0.0])]), (jaw, vec![(2, [0.0, 0.0, -2.0])])];
+        let blink = |x: f32| weights(&[(lid, x)]);
+        // The frames: which way the camera looks, and the face's weights.
+        let frames = [(0.0, 0.25), (0.0, 0.5), (180.0, 0.75), (180.0, 1.0), (170.0, 0.5), (0.0, 0.5), (0.0, 0.5), (180.0, 0.5), (0.0, 0.5), (0.0, 0.0)];
+        let run = |in_view: bool| {
+            let mut app = App::new();
+            app.add_plugins((bevy::app::TaskPoolPlugin::default(), bevy::asset::AssetPlugin::default()))
+                .init_asset::<Mesh>()
+                .init_resource::<Touched>()
+                .insert_resource(MorphInView(in_view))
+                .insert_resource(LipState::new(true, true, None))
+                .add_systems(PostUpdate, write_faces.before(bevy::asset::AssetEventSystems))
+                .add_systems(Last, |mut ev: MessageReader<AssetEvent<Mesh>>, mut t: ResMut<Touched>| {
+                    t.0 += ev.read().filter(|e| matches!(e, AssetEvent::Modified { .. })).count() as u32;
+                });
+            let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::all());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, base.clone());
+            let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+            let node = app.world_mut().spawn(GlobalTransform::from_translation(Vec3::new(0.0, 0.0, -5000.0))).id();
+            let camera = app.world_mut().spawn(Camera3d::default()).id();
+            let shape = Moving { entity: node, rest: Handle::default(), mesh: mesh.clone(), base: base.clone(), morphs: morphs.clone(), shown: [0.0; SLOTS] };
+            let face = Face {
+                root: node, rigged: Vec::new(), shapes: vec![shape], head: Some(HeadBone { node, bind: Quat::IDENTITY }), last: [0.0; SLOTS],
+                unwritten: false, moved: 0, idle: IdleFace::new(1, 0.0), turn: Quat::IDENTITY, held: None,
+            };
+            app.world_mut().resource_mut::<LipState>().faces.insert(1, face);
+            let mut shown = Vec::new();
+            for (degrees, x) in frames {
+                let place = Transform::from_rotation(Quat::from_rotation_y(f32::to_radians(degrees)));
+                let clip = bevy::math::proj::perspective_infinite_reverse(1.2, 16.0 / 9.0, 5.0) * place.to_matrix().inverse();
+                app.world_mut().entity_mut(camera).insert((GlobalTransform::from(place), Frustum(bevy::shape::ViewFrustum::from_clip_from_world(&clip))));
+                // What `drive` does with a face whose weights changed.
+                let mut st = app.world_mut().resource_mut::<LipState>();
+                let face = st.faces.get_mut(&1).unwrap();
+                if face.last != blink(x) {
+                    face.show(blink(x));
+                }
+                app.update();
+                shown.push(positions(app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap()).unwrap());
+            }
+            (shown, app.world().resource::<Touched>().0)
+        };
+        let ((new, few), (old, all)) = (run(true), run(false));
+        for (i, (degrees, x)) in frames.iter().enumerate() {
+            assert_eq!(old[i], morphed(&base, &morphs, &blink(*x)), "frame {i}");
+            if *degrees == 0.0 {
+                assert_eq!(new[i], old[i], "frame {i}: in view");
+            }
+        }
+        assert_eq!((few, all), (3, 6), "in view: the first two and the last; the face looked at again shows what it showed");
+        assert_eq!(new[3], morphed(&base, &morphs, &blink(0.5)), "behind the camera its mesh waits");
     }
 }

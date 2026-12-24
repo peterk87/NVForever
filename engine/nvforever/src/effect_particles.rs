@@ -29,7 +29,8 @@
 //!   took it before; [`build`] makes the squares in `PostUpdate`
 //!   (`particles::ParticleDrawSet`) only for a burst whose live particles' box
 //!   ([`burst_bounds`]) some active camera drawing its layers may see this frame, and
-//!   hides the others' render entities meanwhile.
+//!   hides the others' render entities meanwhile. The squares are made on the GPU from a
+//!   record a particle, as `particles.rs`'s are (`nvf_assets::particle_quads`).
 //!
 //! Log: `effect particles: <EDID> on <who> (<texture>, …)` when a play starts drawing,
 //! and at exit `effect particles summary: …`.
@@ -45,6 +46,7 @@ use fnv_sim::FormId;
 use fnv_world::effect_shader::{blend, ParticleShader};
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::nif_material;
+use nvf_assets::particle_quads::{self, ParticleQuads, QuadDraw, Square};
 use nvf_assets::particles::particle_mesh;
 use nvf_play::script::ScriptState;
 use std::collections::HashMap;
@@ -82,6 +84,8 @@ struct Burst {
     particles: Vec<Particle>,
     mesh: Handle<Mesh>,
     entity: Entity,
+    /// How its squares are drawn from records (`nvf_assets::particle_quads`).
+    quads: QuadDraw,
     owed: f32,
     /// The play still goes on (births); once it ends the burst goes when empty.
     playing: bool,
@@ -219,7 +223,7 @@ pub fn draw(
             def.frames[0],
             def.frames[1]
         );
-        st.bursts.insert(*key, Burst { def: def.clone(), edid: a.shader.edid.clone(), particles: Vec::new(), mesh, entity, owed: 0.0, playing: true });
+        st.bursts.insert(*key, Burst { def: def.clone(), edid: a.shader.edid.clone(), particles: Vec::new(), mesh, entity, quads: default(), owed: 0.0, playing: true });
     }
 
     // Births on the covered meshes.
@@ -332,13 +336,23 @@ pub fn build(
     mut visibility: Query<&mut Visibility>,
     views: crate::particles::ParticleViews,
     mut counts: Option<ResMut<crate::profile::ParticleCull>>,
+    mut quads: Option<ResMut<ParticleQuads>>,
 ) {
-    // Taken: a frame whose `draw` did not get this far draws nothing, as before.
+    // Taken: a frame whose `draw` did not get this far draws nothing, as before (the records
+    // of the last frame that did are still there).
     let Some(basis) = st.basis.take() else { return };
+    let mut records = quads.as_deref_mut().map(|q| q.part(particle_quads::EFFECTS));
+    if let Some((part, _)) = &mut records {
+        part.begin();
+    }
     let frame = views.frame();
-    for b in st.bursts.values() {
+    for b in st.bursts.values_mut() {
         let alive = !b.particles.is_empty();
-        let seen = alive && frame.may_see(burst_bounds(b), b.entity, &views);
+        // Drawn from records its entity stands in the middle of its particles: the box goes
+        // into the entity's own space.
+        let at = bevy::math::Vec3A::from(b.quads.at());
+        let bounds = burst_bounds(b).map(|x| Aabb { center: x.center - at, ..x });
+        let seen = alive && frame.may_see(bounds, b.entity, &views);
         // The burst's entity may have gone with the world root (a load); nothing to show then.
         if let Ok(mut v) = visibility.get_mut(b.entity) {
             let want = if seen { Visibility::Inherited } else { Visibility::Hidden };
@@ -355,6 +369,17 @@ pub fn build(
         if !seen {
             // Its mesh keeps its last squares, hidden, until a camera may see it again.
             continue;
+        }
+        if let Some((part, classes)) = &mut records {
+            if part.open(b.particles.len(), basis, None) {
+                for q in &b.particles {
+                    part.push(&square(&b.def, q));
+                }
+                if part.close(&mut b.quads, b.entity, classes, &mut meshes) {
+                    continue;
+                }
+            }
+            part.own_mesh(&mut b.quads, b.entity, &b.mesh);
         }
         let Some(mut mesh) = meshes.get_mut(&b.mesh) else { continue };
         let g = squares(b, basis);
@@ -375,25 +400,34 @@ struct Squares {
     indices: Vec<u32>,
 }
 
+/// Particle `q`'s square: what both the mesh and the record are made from.
+fn square(d: &ParticleShader, q: &Particle) -> Square {
+    let [fu, fv] = d.frames;
+    let (w, h) = (1.0 / fu as f32, 1.0 / fv as f32);
+    let f = (q.age / q.life).clamp(0.0, 1.0);
+    Square {
+        pos: q.pos,
+        half: 0.5 * d.scale(f).max(0.0),
+        angle: q.angle,
+        rect: [(q.frame % fu) as f32 * w, w, (q.frame / fu % fv) as f32 * h, h],
+        color: display_colour(d.tint(f)),
+    }
+}
+
 /// A square facing the camera (`basis`: its right, up and backward in game space) per
 /// particle of `b`.
 fn squares(b: &Burst, [right, up, back]: [Vec3; 3]) -> Squares {
-    let d = &b.def;
     let n = b.particles.len();
     let (mut positions, mut uvs, mut colors, mut indices) = (Vec::with_capacity(n * 4), Vec::with_capacity(n * 4), Vec::with_capacity(n * 4), Vec::with_capacity(n * 6));
-    let [fu, fv] = d.frames;
-    let (w, h) = (1.0 / fu as f32, 1.0 / fv as f32);
     for (k, q) in b.particles.iter().enumerate() {
-        let f = (q.age / q.life).clamp(0.0, 1.0);
-        let half = 0.5 * d.scale(f).max(0.0);
-        let (s, c) = q.angle.sin_cos();
+        let Square { pos, half, angle, rect: [u, w, v, h], color } = square(&b.def, q);
+        let (s, c) = angle.sin_cos();
         let (x, y) = ((right * c + up * s) * half, (up * c - right * s) * half);
         for corner in [-x - y, x - y, x + y, -x + y] {
-            positions.push((q.pos + corner).to_array());
+            positions.push((pos + corner).to_array());
         }
-        let (u, v) = ((q.frame % fu) as f32 * w, (q.frame / fu % fv) as f32 * h);
         uvs.extend([[u, v + h], [u + w, v + h], [u + w, v], [u, v]]);
-        colors.extend([display_colour(d.tint(f)); 4]);
+        colors.extend([color; 4]);
         let i = (k * 4) as u32;
         indices.extend([i, i + 1, i + 2, i, i + 2, i + 3]);
     }
@@ -450,7 +484,7 @@ mod tests {
                 frame: i as u32,
             })
             .collect();
-        Burst { def, edid: "TestShader".into(), particles, mesh, entity, owed: 0.0, playing: true }
+        Burst { def, edid: "TestShader".into(), particles, mesh, entity, quads: default(), owed: 0.0, playing: true }
     }
 
     /// The burst's box holds every corner of its squares whatever way the camera faces.
@@ -595,7 +629,7 @@ mod tests {
             world.insert_resource(shaders);
             let mut st = EffectParticles::default();
             // The burst made already (its texture is not looked up again).
-            st.bursts.insert(key, Burst { def, edid: "TestShader".into(), particles: Vec::new(), mesh, entity, owed: 0.0, playing: true });
+            st.bursts.insert(key, Burst { def, edid: "TestShader".into(), particles: Vec::new(), mesh, entity, quads: default(), owed: 0.0, playing: true });
             world.insert_resource(st);
             let mut most = 0;
             for k in 0..150 {
@@ -619,5 +653,51 @@ mod tests {
         let born = seen.2;
         assert!(born > 40 && (most as u64) < born, "born {born}, most alive {most}");
         assert!(!seen.0.is_empty());
+    }
+
+    /// Drawn from records: the shader makes the squares of [`squares`], in their order, the
+    /// entity stands at the centre of the mesh's box, and no mesh is written.
+    #[test]
+    fn a_burst_drawn_from_records_has_the_same_squares() {
+        use bevy::camera::primitives::MeshAabb;
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_assets::particle_quads::{place, test_support::corners, EFFECTS};
+        let mut world = World::new();
+        world.init_resource::<Assets<Mesh>>();
+        let mut quads = ParticleQuads::default();
+        quads.set_on(true);
+        world.insert_resource(quads);
+        let root_t = crate::world::game_to_bevy();
+        let to_game = root_t.compute_affine().inverse();
+        let root = world.spawn((root_t, GlobalTransform::from(root_t))).id();
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
+        let entity = world.spawn((Mesh3d(mesh.clone()), Visibility::Hidden, Transform::IDENTITY, GlobalTransform::from(root_t), ChildOf(root))).id();
+        let mut st = EffectParticles::default();
+        st.bursts.insert(Source::Script(1), test_burst(9, mesh.clone(), entity));
+        world.insert_resource(st);
+        for k in 0..4 {
+            let basis = crate::particles::camera_basis(Quat::from_rotation_y(k as f32 * 0.3), &to_game);
+            let mut st = world.resource_mut::<EffectParticles>();
+            for q in st.bursts.values_mut().flat_map(|b| &mut b.particles) {
+                q.pos += Vec3::new(3.0, -1.0, 2.0);
+                q.angle += 0.2;
+            }
+            st.basis = Some(basis);
+            world.run_system_once(build).unwrap();
+            world.run_system_once(place::<EFFECTS>).unwrap();
+            let burst = world.resource::<EffectParticles>().bursts.values().next().unwrap();
+            let old = squares(burst, basis);
+            let new = corners(world.resource::<ParticleQuads>(), EFFECTS, &burst.quads).expect("drawn from records");
+            assert_eq!(new.len(), old.positions.len());
+            for (i, c) in new.iter().enumerate() {
+                assert!(c.position.distance(Vec3::from_array(old.positions[i])) < 3e-4, "corner {i}");
+                assert_eq!((c.normal.to_array(), c.uv, c.color), (old.normals[i], old.uvs[i], old.colors[i]), "corner {i}");
+            }
+            let mut as_mesh = particle_mesh();
+            as_mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, old.positions);
+            assert_eq!(burst.quads.at(), Vec3::from(as_mesh.get_aabb().unwrap().center), "sorted where the mesh was");
+            assert_eq!(world.get::<Transform>(entity).unwrap().translation, burst.quads.at());
+        }
+        assert_eq!(world.resource::<Assets<Mesh>>().get(&mesh).unwrap().count_vertices(), 3, "its own mesh is never written");
     }
 }

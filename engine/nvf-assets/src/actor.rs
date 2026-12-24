@@ -57,6 +57,8 @@ use skin_attachment::SkinAttachment;
 
 #[cfg(test)]
 mod clip_read_tests;
+#[cfg(test)]
+mod skin_matrix_tests;
 
 /// The bone a rigid part without `Prn` hangs from [hypothesis, actors.md §1.2].
 pub const DEFAULT_RIGID_BONE: &str = "Bip01 Head";

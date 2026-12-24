@@ -267,6 +267,12 @@ impl<B: Material, E: MaterialExtension> Material for ExtendedMaterial<B, E> {
         self.extension.render_before_transmission() || self.base.render_before_transmission()
     }
 
+    // NVForever material values: the images of both halves.
+    fn nvf_visit_images(&self, visit: &mut impl FnMut(bevy_asset::UntypedAssetId)) {
+        self.base.nvf_visit_images(visit);
+        self.extension.visit_dependencies(visit);
+    }
+
     fn enable_prepass() -> bool {
         E::enable_prepass()
     }

@@ -3595,6 +3595,10 @@ pub fn setup_morph_and_skinning_defs(
 
     let mut add_skin_data = || {
         shader_defs.push("SKINNED".into());
+        // NVForever: the skin matrices are relative to the mesh (render/skin.rs, NVF_ROOT_POSES).
+        if skin::nvf_root_poses() {
+            shader_defs.push("NVF_SKIN_RELATIVE".into());
+        }
         vertex_attributes.push(Mesh::ATTRIBUTE_JOINT_INDEX.at_shader_location(offset));
         vertex_attributes.push(Mesh::ATTRIBUTE_JOINT_WEIGHT.at_shader_location(offset + 1));
     };

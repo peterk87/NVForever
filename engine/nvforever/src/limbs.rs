@@ -116,7 +116,72 @@ impl Plugin for LimbsPlugin {
             PostUpdate,
             publish_limbs.after(bevy::transform::TransformSystems::Propagate).run_if(resource_exists::<ActorParts>),
         );
+        if std::env::var("NVF_LESS_CPU_STATS").is_ok_and(|v| v.trim() == "1") {
+            app.add_systems(PostUpdate, count_bones.after(bevy::transform::TransformSystems::Propagate));
+        }
     }
+}
+
+/// What [`count_bones`] counted since its last line.
+#[derive(Default)]
+struct BoneCount {
+    frames: u32,
+    actors: u64,
+    bones: u64,
+    moved: u64,
+    moved_with_reader: u64,
+    since: Option<std::time::Instant>,
+    mine: HashSet<Entity>,
+    read: HashSet<Entity>,
+}
+
+/// `NVF_LESS_CPU_STATS=1` only: how many bones of the drawn actors were placed in the world
+/// in a frame, and how many of those carry something that is known to need the place: a hit
+/// volume's joint ([`LimbRig`]) or a child that is no bone (a rigid shape, a weapon, a part's
+/// node). The rest are placed for the skins alone, as far as the hierarchy tells, and skins
+/// no longer need the place (vendored bevy_pbr `render/skin.rs`, `NVF_ROOT_POSES`). What the
+/// hierarchy does not tell: the bones other code asks for by name or index (head look, foot
+/// placement, ragdolls, decals, code mods), which is why they are all still placed.
+fn count_bones(
+    rigs: Query<(&ActorRig, Option<&LimbRig>, &InheritedVisibility)>,
+    moved: Query<(), Changed<GlobalTransform>>,
+    children: Query<&Children>,
+    mut count: Local<BoneCount>,
+) {
+    let count = &mut *count;
+    count.frames += 1;
+    for (rig, limbs, visible) in &rigs {
+        if !visible.get() {
+            continue;
+        }
+        count.actors += 1;
+        count.bones += rig.nodes.len() as u64;
+        count.mine.clear();
+        count.mine.extend(rig.nodes.iter().copied());
+        count.read.clear();
+        count.read.extend(limbs.into_iter().flat_map(|l| l.chains.iter().flat_map(|c| c.2.iter().copied())));
+        for &bone in &rig.nodes {
+            if !moved.contains(bone) {
+                continue;
+            }
+            count.moved += 1;
+            let carries = children.get(bone).is_ok_and(|c| c[..].iter().any(|child| !count.mine.contains(child)));
+            count.moved_with_reader += u64::from(carries || count.read.contains(&bone));
+        }
+    }
+    let since = *count.since.get_or_insert_with(std::time::Instant::now);
+    if since.elapsed().as_secs() < 5 {
+        return;
+    }
+    let a_frame = |sum: u64| sum as f64 / f64::from(count.frames.max(1));
+    info!(
+        "less cpu, bones: {:.0} of {:.0} bones placed a frame on {:.1} drawn actors; {:.0} of the placed carry a hit volume or a shape",
+        a_frame(count.moved),
+        a_frame(count.bones),
+        a_frame(count.actors),
+        a_frame(count.moved_with_reader),
+    );
+    (count.frames, count.actors, count.bones, count.moved, count.moved_with_reader, count.since) = (0, 0, 0, 0, 0, Some(std::time::Instant::now()));
 }
 
 /// The node chains of a skeleton's body parts (see the module notes): for each part

@@ -3045,12 +3045,16 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // [design, #5231] Written only while a visible entity draws the mesh: after this
     // frame's visibility propagation, before the asset events that carry it to the GPU.
     .add_observer(nvf_assets::morph::mark_morph_user)
+    // Photo mode holds their clock, not the writing: a flag out of view when the picture
+    // froze is written for that moment when the camera turns to it.
+    .init_resource::<nvf_assets::morph::MorphClock>()
     .add_systems(
         PostUpdate,
-        nvf_assets::morph::play_vertex_morphs
+        (nvf_play::photo_mode::view_live.pipe(nvf_assets::morph::hold_clock), nvf_assets::morph::play_vertex_morphs)
+            .chain()
             .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
-            .before(bevy::asset::AssetEventSystems)
-            .run_if(nvf_play::photo_mode::view_live),
+            .after(bevy::camera::visibility::VisibilitySystems::UpdateFrusta)
+            .before(bevy::asset::AssetEventSystems),
     )
     // [design, #2685] Manager morphs follow the active rig, including restored groups.
     // [design, #5231] Like the free morphs: only shapes visible this frame, and only when
@@ -3059,6 +3063,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         PostUpdate,
         nvf_assets::morph::play_sequence_morphs
             .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+            .after(bevy::camera::visibility::VisibilitySystems::UpdateFrusta)
             .before(bevy::asset::AssetEventSystems),
     )
     .init_resource::<activators::ActivatorStats>()

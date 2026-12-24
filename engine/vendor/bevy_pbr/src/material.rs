@@ -22,6 +22,7 @@ use bevy_ecs::{
         ScheduleSystem, SystemParamItem, SystemState,
     },
 };
+use bevy_image::Image;
 use bevy_material::{
     key::{ErasedMaterialKey, ErasedMaterialPipelineKey, ErasedMeshPipelineKey},
     labels::{DrawFunctionLabel, InternedShaderLabel, ShaderLabel},
@@ -42,12 +43,13 @@ use bevy_render::erased_render_asset::{
     ErasedRenderAsset, ErasedRenderAssetPlugin, ErasedRenderAssets, PrepareAssetError,
 };
 use bevy_render::material_bind_groups::{
-    material_uses_bindless_resources, FallbackBuffer, MaterialBindGroupAllocators,
-    MaterialBindingId, RenderMaterialBindings,
+    material_uses_bindless_resources, nvf_material_values, FallbackBuffer,
+    MaterialBindGroupAllocators, MaterialBindingId, RenderMaterialBindings,
 };
 use bevy_render::render_asset::{prepare_assets, RenderAssets};
 use bevy_render::storage::GpuShaderBuffer;
 use bevy_render::sync_world::MainEntityHashSet;
+use bevy_render::texture::GpuImage;
 use bevy_render::view::RenderVisibleEntities;
 use bevy_render::GpuResourceAppExt;
 use bevy_render::RenderStartup;
@@ -71,6 +73,15 @@ use core::{
 };
 use smallvec::SmallVec;
 use tracing::error;
+
+// NVForever material values (the file says what for).
+#[path = "nvf_material_values.rs"]
+mod nvf_material_values;
+use nvf_material_values::{
+    nvf_draw_changed_blends_last, nvf_extract_material_values, nvf_material_changes_waiting,
+    nvf_render_phase_type, NvfChangedBlends,
+};
+pub use nvf_material_values::{NvfMaterialChanges, NvfMaterialChangesSystems, NvfMaterialShape};
 
 pub const MATERIAL_BIND_GROUP_INDEX: usize = 3;
 
@@ -279,6 +290,14 @@ pub trait Material: Asset + AsBindGroup + Clone + Sized {
         ShaderRef::Default
     }
 
+    /// NVForever material values: calls `visit` with the images this material binds, in the
+    /// order of its fields. By default its asset dependencies (`#[dependency]`). One left
+    /// out is found when the material's bindings are compared, a frame later than one named
+    /// here.
+    fn nvf_visit_images(&self, visit: &mut impl FnMut(UntypedAssetId)) {
+        self.visit_dependencies(visit);
+    }
+
     /// Customizes the default [`RenderPipelineDescriptor`] for a specific entity using the entity's
     /// [`MaterialPipelineKey`] and [`MeshVertexBufferLayoutRef`] as input.
     #[expect(
@@ -392,6 +411,8 @@ impl Plugin for MaterialsPlugin {
                 .init_gpu_resource::<PendingShadowQueues>()
                 // NVForever kept shadow phases (render/light.rs).
                 .init_resource::<NvfParkedShadowViews>()
+                // NVForever material values.
+                .init_resource::<NvfChangedBlends>()
                 .allow_ambiguous_resource::<PendingShadowQueues>()
                 .add_render_command::<Shadow, DrawPrepass>()
                 .add_render_command::<Shadow, DrawDepthOnlyPrepass>()
@@ -411,6 +432,11 @@ impl Plugin for MaterialsPlugin {
                             .after(collect_meshes_for_gpu_building)
                             .after(set_mesh_motion_vector_flags),
                         queue_material_meshes.in_set(RenderSystems::QueueMeshes),
+                        // NVForever material values.
+                        nvf_draw_changed_blends_last
+                            .in_set(RenderSystems::PhaseSort)
+                            .after(sort_phase_system::<Transparent3d>)
+                            .after(sort_phase_system::<Transmissive3d>),
                     ),
                 )
                 .add_systems(
@@ -554,15 +580,22 @@ where
         app.init_asset::<M>()
             .register_type::<MeshMaterial3d<M>>()
             .init_resource::<EntitiesNeedingSpecialization<M>>()
+            // NVForever material values.
+            .init_resource::<NvfMaterialChanges<M>>()
             .add_plugins((render_assets,))
             .add_systems(
                 PostUpdate,
                 open(
                     (
                         mark_meshes_as_changed_if_their_materials_changed::<M>
+                            .in_set(NvfMaterialChangesSystems)
                             .after(AssetEventSystems)
                             .ambiguous_with_all(),
-                        check_entities_needing_specialization::<M>.after(AssetEventSystems),
+                        // NVForever material values: after the system that tells which
+                        // changes it need not look at.
+                        check_entities_needing_specialization::<M>
+                            .after(AssetEventSystems)
+                            .after(mark_meshes_as_changed_if_their_materials_changed::<M>),
                     )
                         .after(mark_3d_meshes_as_changed_if_their_assets_changed)
                         .into_configs(),
@@ -619,6 +652,13 @@ where
                             .in_set(DirtySpecializationSystems::CheckForChanges),
                         extract_entities_that_need_specializations_removed::<M>
                             .in_set(DirtySpecializationSystems::CheckForRemovals),
+                        // NVForever material values: before the materials are extracted
+                        // (it says which need not be), after the images are (it reads which
+                        // ones changed).
+                        nvf_extract_material_values::<M>
+                            .run_if(nvf_material_changes_waiting::<M>)
+                            .after(bevy_render::render_asset::AssetExtractionSystems)
+                            .before(bevy_render::erased_render_asset::AssetExtractionSystems),
                     )
                         .into_configs(),
                 ),
@@ -958,10 +998,16 @@ fn mark_meshes_as_changed_if_their_materials_changed<M>(
     )>,
     mut removed_mat: RemovedComponents<MeshMaterial3d<M>>,
     mut mat_events: MessageReader<AssetEvent<M>>,
-    mut index: Local<MaterialMeshIndex<M>>,
+    // NVForever material values: the index lives in `changes`, for others to read.
+    mut changes: ResMut<NvfMaterialChanges<M>>,
+    materials: Res<Assets<M>>,
 ) where
     M: Material,
+    M::Data: PartialEq,
 {
+    let changes = &mut *changes;
+    let refused = changes.begin(&materials);
+    let index = &mut changes.index;
     if !index.initialized {
         index.initialized = true;
         for _ in removed_mat.read() {}
@@ -984,10 +1030,17 @@ fn mark_meshes_as_changed_if_their_materials_changed<M>(
 
     let mut all_meshes = queries.p2();
     let mut stale: SmallVec<[Entity; 4]> = SmallVec::new();
-    for event in mat_events.read() {
-        let Some(mat_id) = changed_asset_id(event) else {
-            continue;
-        };
+    // NVForever material values: a material whose numbers alone changed has its row written
+    // at extraction, and its meshes stay as they are. Those the last extraction refused come
+    // on top of the events.
+    let on = nvf_material_values();
+    let changed = mat_events
+        .read()
+        .filter(|event| !(on && changes.event(event, &materials)))
+        .filter_map(changed_asset_id)
+        .collect::<SmallVec<[_; 16]>>();
+    let index = &mut changes.index;
+    for mat_id in changed.into_iter().chain(refused) {
         if let Some(entities) = index.by_mat.get(&mat_id) {
             for &entity in entities {
                 if let Ok(mut mesh) = all_meshes.get_mut(entity) {
@@ -1264,6 +1317,8 @@ pub fn check_entities_needing_specialization<M>(
     mut removed_mesh_3d_components: RemovedComponents<Mesh3d>,
     mut removed_mesh_material_3d_components: RemovedComponents<MeshMaterial3d<M>>,
     first_render_substep: Option<Res<FirstRenderSubstep>>,
+    // NVForever material values.
+    values: Option<Res<NvfMaterialChanges<M>>>,
 ) where
     M: Material,
 {
@@ -1334,6 +1389,10 @@ pub fn check_entities_needing_specialization<M>(
         let Some(mat_id) = changed_asset_id(event) else {
             continue;
         };
+        // NVForever material values: only its numbers changed.
+        if values.as_ref().is_some_and(|v| v.only_values(mat_id)) {
+            continue;
+        }
         if let Some(entities) = index.by_mat.get(&mat_id) {
             for &entity in entities {
                 if all_entities.contains(entity) {
@@ -2132,6 +2191,17 @@ fn nvf_phase_pooled_slabs() -> bool {
     })
 }
 
+/// NVForever: the pool of slabs a material drawn in `phase` belongs to
+/// ([`nvf_phase_pooled_slabs`]).
+fn nvf_slab_pool(phase: RenderPhaseType) -> u8 {
+    match phase {
+        _ if !nvf_phase_pooled_slabs() => 0,
+        RenderPhaseType::Opaque => 0,
+        RenderPhaseType::AlphaMask => 1,
+        RenderPhaseType::Transparent | RenderPhaseType::Transmissive => 2,
+    }
+}
+
 // orphan rules T_T
 impl<M: Material> ErasedRenderAsset for MeshMaterial3d<M>
 where
@@ -2161,6 +2231,8 @@ where
         ),
         SRes<MaterialShaders<M>>,
         M::Param,
+        // NVForever material queue.
+        SRes<RenderAssets<GpuImage>>,
     );
 
     fn prepare_asset(
@@ -2187,31 +2259,15 @@ where
             ),
             material_shaders,
             material_param,
+            _images,
         ): &mut SystemParamItem<Self::Param>,
     ) -> Result<Self::ErasedAsset, PrepareAssetError<Self::SourceAsset>> {
         let material_layout = M::bind_group_layout_descriptor(render_device);
 
         let alpha_mode = material.alpha_mode();
         let reads_view_transmission_texture = material.reads_view_transmission_texture();
-        let render_phase_type = match alpha_mode {
-            _ if reads_view_transmission_texture || material.render_before_transmission() => {
-                RenderPhaseType::Transmissive
-            }
-            AlphaMode::Blend | AlphaMode::Premultiplied | AlphaMode::Add | AlphaMode::Multiply => {
-                RenderPhaseType::Transparent
-            }
-            AlphaMode::Opaque | AlphaMode::AlphaToCoverage => RenderPhaseType::Opaque,
-            AlphaMode::Mask(_) => RenderPhaseType::AlphaMask,
-        };
-        let slab_pool = if nvf_phase_pooled_slabs() {
-            match render_phase_type {
-                RenderPhaseType::Opaque => 0,
-                RenderPhaseType::AlphaMask => 1,
-                RenderPhaseType::Transparent | RenderPhaseType::Transmissive => 2,
-            }
-        } else {
-            0
-        };
+        let render_phase_type = nvf_render_phase_type(&material);
+        let slab_pool = nvf_slab_pool(render_phase_type);
 
         let binding = render_material_bindings.prepare_material_in_pool(
             &material,
@@ -2323,6 +2379,35 @@ where
         >,
     ) {
         render_material_bindings.unload_material(source_asset, bind_group_allocators);
+    }
+
+    // NVForever material queue: materials wait for their images (erased_render_asset.rs).
+    fn nvf_queued() -> bool {
+        true
+    }
+
+    fn nvf_missing_image(
+        source_asset: &Self::SourceAsset,
+        (.., images): &mut SystemParamItem<Self::Param>,
+    ) -> Option<AssetId<Image>> {
+        let mut missing = None;
+        source_asset.nvf_visit_images(&mut |id| {
+            if missing.is_none()
+                && let Ok(id) = id.try_typed::<Image>()
+                && images.get(id).is_none()
+            {
+                missing = Some(id);
+            }
+        });
+        missing
+    }
+
+    fn nvf_image_ready(image: AssetId<Image>, (.., images): &mut SystemParamItem<Self::Param>) -> bool {
+        images.get(image).is_some()
+    }
+
+    fn nvf_images_changed((.., images): &mut SystemParamItem<Self::Param>) -> bool {
+        images.is_changed()
     }
 }
 
