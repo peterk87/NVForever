@@ -193,6 +193,8 @@ struct Side {
 fn side(data: &'static GameData, forms: &'static FormStore, refs: &'static RefTable, world: &WorldData, rounds: bool) -> Side {
     let mut game = Game::new(data, World::new(forms, refs, SimConfig::default()), GameConfig::default());
     game.set_actor_place(FormId::PLAYER_REF, Some(FormId(CELL)), [450.0, 300.0, 0.0], 0.0).unwrap();
+    // The quest that holds the lines, as a new game starts it: without it nobody talks.
+    game.start_quest(FormId(QUEST));
     let mut core = Residents::build(world, &[], Clock { hour: None, days_passed: None, rate: RATE }, 100.0, true).unwrap().core;
     core.ai.set_far_rounds(rounds);
     for id in 0..ROOMS * EACH {

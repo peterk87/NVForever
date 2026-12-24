@@ -186,13 +186,14 @@ fn key(space: Space, feet: [f32; 3]) -> Key {
     }
 }
 
-/// Drop the oldest entries beyond `n` (among cells left in the same frame, any).
-fn keep_newest<K: Copy + Eq + std::hash::Hash>(m: &mut HashMap<K, u64>, n: usize) {
+/// Drop the oldest entries beyond `n` (among cells left in the same frame, those with the
+/// highest keys: the same ones in every run, not as the map happens to be ordered).
+fn keep_newest<K: Copy + Ord + std::hash::Hash>(m: &mut HashMap<K, u64>, n: usize) {
     if m.len() <= n {
         return;
     }
     let mut by_age: Vec<(u64, K)> = m.iter().map(|(k, f)| (*f, *k)).collect();
-    by_age.sort_unstable_by_key(|e| std::cmp::Reverse(e.0));
+    by_age.sort_unstable_by_key(|e| (std::cmp::Reverse(e.0), e.1));
     for (_, k) in &by_age[n..] {
         m.remove(k);
     }
