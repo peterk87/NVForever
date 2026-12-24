@@ -548,7 +548,7 @@ struct RuntimeFormOverlay {
     /// caller holding a `FormRef`/`ItemRef`/`EntriesRef` stays memory-safe.
     bases: FormMap<Arc<BaseForm>>,
     sigs: FormMap<[u8; 4]>,
-    edids: HashMap<String, FormId>,
+    edids: crate::settings::SettingMap<FormId>,
     /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
     leveled_injections: HashMap<FormId, Vec<(u64, LeveledEntry)>>,
 }
@@ -559,11 +559,11 @@ pub struct FormStore {
     /// Signature of the winning record of every global FormID.
     pub sigs: FormMap<[u8; 4]>,
     /// Lower-case Editor ID -> FormID, for the base forms and globals.
-    pub edids: HashMap<String, FormId>,
+    pub edids: crate::settings::SettingMap<FormId>,
     /// GLOB values as authored.
     pub globals: HashMap<FormId, f32>,
     /// GMST values by lower-case Editor ID.
-    pub settings: HashMap<String, Setting>,
+    pub settings: crate::settings::SettingMap<Setting>,
     /// The GMSTs' Editor IDs as the records spell them, by lower-case Editor ID.
     pub setting_names: HashMap<String, String>,
     /// Encounter zones (ECZN) by FormID.
@@ -753,20 +753,21 @@ impl FormStore {
     }
 
     pub fn by_edid(&self, edid: &str) -> Option<FormId> {
-        let lower = edid.to_ascii_lowercase();
-        if self.has_runtime_overlay.load(Ordering::Relaxed) {
-            if let Ok(ov) = self.runtime_overlay.read() {
-                if let Some(&id) = ov.edids.get(&lower) {
-                    return Some(id);
+        crate::settings::in_lower_case(edid, |lower| {
+            if self.has_runtime_overlay.load(Ordering::Relaxed) {
+                if let Ok(ov) = self.runtime_overlay.read() {
+                    if let Some(&id) = ov.edids.get(lower) {
+                        return Some(id);
+                    }
                 }
             }
-        }
-        self.edids.get(&lower).copied()
+            self.edids.get(lower).copied()
+        })
     }
 
     /// A numeric game setting by Editor ID.
     pub fn setting_f32(&self, edid: &str) -> Option<f32> {
-        self.settings.get(&edid.to_ascii_lowercase())?.as_f32()
+        crate::settings::in_lower_case(edid, |name| self.settings.get(name))?.as_f32()
     }
 
     /// Override an existing load-order or built-in engine-default game setting's value

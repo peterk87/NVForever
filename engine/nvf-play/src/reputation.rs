@@ -107,8 +107,8 @@ pub fn title_shown(fame: usize, infamy: usize, setting: impl Fn(&str) -> Option<
 }
 
 /// A string game setting of the load order, by name.
-pub fn string_setting(settings: &std::collections::HashMap<String, fnv_sim::settings::Setting>, name: &str) -> Option<String> {
-    match settings.get(&name.to_ascii_lowercase()) {
+pub fn string_setting(settings: &fnv_sim::settings::SettingMap<fnv_sim::settings::Setting>, name: &str) -> Option<String> {
+    match fnv_sim::settings::in_lower_case(name, |name| settings.get(name)) {
         Some(fnv_sim::settings::Setting::Str(s)) => Some(s.clone()),
         _ => None,
     }

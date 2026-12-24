@@ -2527,11 +2527,10 @@ impl<'a> World<'a> {
     /// A game setting as it is now: a run-time change, else the record's, else a seeded
     /// built-in engine default.
     pub fn setting_value(&self, edid: &str) -> Option<&crate::settings::Setting> {
-        let k = edid.to_ascii_lowercase();
-        self.setting_changes
-            .get(&k)
-            .or_else(|| self.forms.settings.get(&k))
-            .or_else(|| crate::settings::builtin_default(&k))
+        crate::settings::in_lower_case(edid, |name| {
+            let changed = if self.setting_changes.is_empty() { None } else { self.setting_changes.get(name) };
+            changed.or_else(|| self.forms.settings.get(name)).or_else(|| crate::settings::builtin_default_of(name))
+        })
     }
 
     /// Change a game setting for this run. It must exist (in the load order or in the
