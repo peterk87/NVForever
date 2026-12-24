@@ -1045,7 +1045,7 @@ mod tests {
     /// #9604: how far the crosshair passes outside a lying body, not its bones.
     #[test]
     fn a_rays_miss_counts_from_the_bodys_surface() {
-        let seg = |radius| PartSegment { part: 0, limb: Limb::Torso, a: [100.0, 0.0, 0.0], b: [200.0, 0.0, 0.0], radius };
+        let seg = |radius| PartSegment { part: 0, limb: Limb::Torso, a: [100.0, 0.0, 0.0], b: [200.0, 0.0, 0.0], radius, fitted: false };
         let miss = |segs: &[PartSegment], y: f32| ray_miss(segs, Vec3::new(150.0, y, 100.0), Vec3::NEG_Z, 180.0).unwrap();
         // Size 100: a torso 10 thick.
         assert!((miss(&[seg(None)], 60.0) - 50.0).abs() < 1e-3);

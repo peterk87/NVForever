@@ -94,7 +94,7 @@ impl MaterialExtension for Tint {}
 type Tinted = ExtendedMaterial<StandardMaterial, Tint>;
 
 /// The materials under test, each a `StandardMaterial` and something of its own.
-trait Kind: Material {
+trait Kind: Material + AsBindGroup<Data: Clone + Eq + std::hash::Hash> {
     fn make(base: StandardMaterial) -> Self;
     fn base(&mut self) -> &mut StandardMaterial;
     /// A number of its own.
