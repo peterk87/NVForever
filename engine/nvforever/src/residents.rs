@@ -7572,7 +7572,3 @@ mod moved_seat_tests;
 #[cfg(test)]
 #[path = "residents/wait_door_tests.rs"]
 mod wait_door_tests;
-
-#[cfg(test)]
-#[path = "residents/wait_door_tests.rs"]
-mod wait_door_tests;

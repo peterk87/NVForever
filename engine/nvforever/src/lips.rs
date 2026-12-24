@@ -1715,23 +1715,6 @@ pub(crate) mod test_faces {
 }
 
 #[cfg(test)]
-mod test_faces {
-    use super::*;
-
-    /// The shapes the faces move now.
-    pub(crate) fn moved(app: &App) -> Vec<Entity> {
-        app.world().resource::<LipState>().faces.values().flat_map(|f| f.shapes.iter().map(|m| m.entity)).collect()
-    }
-
-    /// How far the mesh `shape` is drawn from is from the model's, per vertex.
-    pub(crate) fn offsets(app: &App, shape: &LipShape) -> Vec<[f32; 3]> {
-        let mesh = &app.world().get::<Mesh3d>(shape.entity).unwrap().0;
-        let drawn = positions(app.world().resource::<Assets<Mesh>>().get(mesh).unwrap()).unwrap();
-        drawn.iter().zip(positions(&shape.cpu).unwrap()).map(|(d, r)| [d[0] - r[0], d[1] - r[1], d[2] - r[2]]).collect()
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
