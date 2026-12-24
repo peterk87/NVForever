@@ -1521,7 +1521,7 @@ mod scan_frame_tests {
 
     /// A minute of 100 fps frames over a 60 Hz physics step, 40 actors choosing a package every
     /// 2 s; `hint`: the host says which frames step. Each choice (who, the frame), every actor's
-    /// next turn at the end, and how many scans met a step.
+    /// next turn at the end, and how many scans met a step that the next frame would have spared them.
     fn minute(hint: bool) -> (Vec<(FormId, u32)>, Vec<Option<u64>>, u32, (u32, u32)) {
         let (mut data, mut forms, refs) = no_plugins();
         let (cell, package, base) = (FormId(0x8001), FormId(0x8002), FormId(0x8003));
@@ -1544,8 +1544,9 @@ mod scan_frame_tests {
             if stepped {
                 left -= step;
             }
+            let better_next = stepped && left + dt < step;
             if hint {
-                g.note_step_frame(stepped && left + dt < step);
+                g.note_step_frame(better_next);
             }
             // Everybody chooses anew at its turn, so that each choice is an event.
             for a in &actors {
@@ -1554,7 +1555,7 @@ mod scan_frame_tests {
             g.tick_packages();
             if g.package_scan.scans > scans {
                 scans = g.package_scan.scans;
-                met += u32::from(stepped);
+                met += u32::from(better_next);
             }
             chosen.extend(g.events[seen..].iter().filter_map(|e| match e.kind {
                 EventKind::PackageChosen { actor, package: Some(_) } => Some((actor, frame)),
@@ -1579,7 +1580,8 @@ mod scan_frame_tests {
         assert!(before.iter().zip(&after).all(|(b, a)| a.1 == b.1 || a.1 == b.1 + 1));
         assert_eq!(turns_after, turns);
         assert!(scans_after.abs_diff(scans) <= 1, "{scans_after} scans, {scans} before");
-        assert!(later > 0 && met_after * 2 < met, "{met_after} scans met a step, {met} before");
+        // (The first scan is asked for at once.)
+        assert!(later > 0 && met_after <= 1 && met > 20, "{met_after} scans met a step for nothing, {met} before");
     }
 
     /// A scan asked for at once (cells that have just loaded) does not wait.
