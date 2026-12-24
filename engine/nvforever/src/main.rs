@@ -381,6 +381,7 @@ mod effect_particles;
 mod effect_shaders;
 mod vats_highlight;
 mod tree;
+mod tree_far;
 mod treelod;
 mod ui_project;
 mod river_flow;
