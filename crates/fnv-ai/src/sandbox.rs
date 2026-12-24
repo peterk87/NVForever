@@ -41,6 +41,10 @@ use fnv_sim::{FormId, settings::{Setting, builtin_default}};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+/// The furniture and idle markers of each cell, found once.
+#[path = "usable.rs"]
+pub mod usable;
+
 /// The skeleton folder a model path lies in, as the first two folders under `meshes\`
 /// in lower case (`characters\_male`, `creatures\protectron`); `None` for a path
 /// without two folders.
@@ -501,25 +505,43 @@ impl Sandbox {
             return Vec::new();
         }
         let refs = game.world.placed;
-        let cells: Vec<FormId> = if self.radius.is_infinite() {
-            // The whole cell: the centre's own, as before #5543.
-            let Some(cell) = goal::cell_of_place(refs, &self.centre) else { return Vec::new() };
-            refs.by_cell.get(&cell).into_iter().flatten().copied().collect()
-        } else {
-            crate::errand::cells_around(game, self.centre, self.radius)
+        let start = usable::clock();
+        let open = |r: FormId| {
+            if !self.failed_objects.get(&r).is_none_or(|f| game.time >= f.retry_at) || !held.open(game, eligibility, r) {
+                return None;
+            }
+            let p = refs.get(r)?;
+            if p.ignored_by_sandbox {
+                return None;
+            }
+            let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
+            (near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(r)).then_some((r, p.pos, p.rot[2]))
         };
-        cells
-            .into_iter()
-            .filter(|r| self.failed_objects.get(r).is_none_or(|f| game.time >= f.retry_at) && held.open(game, eligibility, *r))
-            .filter_map(|r| {
-                let p = refs.get(r)?;
-                if p.ignored_by_sandbox {
-                    return None;
-                }
-                let near = self.radius.is_infinite() || hdist(p.pos, self.centre.pos) <= self.radius;
-                (near && goal::on_reachable_floor(self.radius, p.pos[2] - at.pos[2]) && game.present(r)).then_some((r, p.pos, p.rot[2]))
-            })
-            .collect()
+        // The whole cell: the centre's own, as before #5543.
+        let whole = self.radius.is_infinite().then(|| goal::cell_of_place(refs, &self.centre));
+        if eligibility.usable.on() {
+            // Of everything there only furniture and idle markers are ever chosen from, and
+            // which references those are is known ([`usable`]).
+            let cells = whole.map_or_else(|| crate::errand::cells_of(game, self.centre, self.radius), |c| c.into_iter().collect());
+            let (mut out, mut looked) = (Vec::new(), 0);
+            for &c in &cells {
+                let pieces = eligibility.usable.of(game, c);
+                looked += pieces.len();
+                out.extend(pieces.iter().filter_map(|r| open(*r)));
+            }
+            if start.is_some() {
+                eligibility.usable.count(start, looked, cells.iter().filter_map(|c| refs.by_cell.get(c)).map(Vec::len).sum());
+            }
+            return out;
+        }
+        let all: Vec<FormId> = match whole {
+            Some(cell) => cell.and_then(|c| refs.by_cell.get(&c)).into_iter().flatten().copied().collect(),
+            None => crate::errand::cells_around(game, self.centre, self.radius),
+        };
+        let n = all.len();
+        let out = all.into_iter().filter_map(open).collect();
+        eligibility.usable.count(start, n, n);
+        out
     }
 
     /// A spot of the navmesh to wander to: a triangle of the actor's walkable area
@@ -871,6 +893,10 @@ mod floors_tests;
 #[cfg(test)]
 #[path = "bed_ownership_tests.rs"]
 mod bed_ownership_tests;
+
+#[cfg(test)]
+#[path = "usable_tests.rs"]
+mod usable_tests;
 
 #[cfg(test)]
 mod game_settings_tests {

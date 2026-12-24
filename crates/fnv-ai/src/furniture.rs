@@ -123,6 +123,8 @@ pub struct Eligibility {
     facts: Option<Arc<dyn FurnitureFacts>>,
     reported: BTreeSet<(FormId, FormId)>,
     pub(crate) notes: Vec<Note>,
+    /// Which of a cell's references a sandbox can choose from at all.
+    pub(crate) usable: crate::sandbox::usable::Usable,
 }
 
 impl Eligibility {

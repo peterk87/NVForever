@@ -22,6 +22,13 @@ use crate::inventory::{unequipped, Extra, Inventory, Pick};
 use crate::leveled::{self, LeveledError};
 use crate::refs::{EnableParent, PlacedHot, PlacedRef, RefTable};
 
+// A child of this module and not of the crate, so that nothing here or elsewhere can reach
+// the references for writing but through it.
+#[path = "noted_refs.rs"]
+mod noted_refs;
+pub use noted_refs::CopyReport;
+use noted_refs::NotedRefs;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SimConfig {
     pub seed: u64,
@@ -750,8 +757,9 @@ pub struct World<'a> {
     roll_level: Option<u16>,
     /// O(1) runtime reference table keyed by `FastFormIdHasher`; deterministic FormID-ordered
     /// iteration (`changed`, `created`, `snapshot`, `restock_merchants`) walks `sorted_refs`
-    /// [design].
-    refs: FormMap<RefState>,
+    /// [design]. Written only through [`NotedRefs`], which notes it for a save's copy
+    /// prepared ahead ([`World::copy_ahead`]).
+    refs: NotedRefs,
     sorted_refs: std::collections::BTreeSet<FormId>,
     /// Lazy incremental cell -> materialised-refs index synced on demand [design].
     cell_index: std::sync::Mutex<ChangedCellIndex>,
@@ -924,7 +932,7 @@ impl<'a> World<'a> {
             placed,
             cfg,
             roll_level: None,
-            refs: FormMap::default(),
+            refs: NotedRefs::default(),
             sorted_refs: std::collections::BTreeSet::new(),
             cell_index: std::sync::Mutex::new(ChangedCellIndex::new(serial)),
             temporary_scene_bases: BTreeMap::new(),
@@ -3683,17 +3691,14 @@ impl<'a> World<'a> {
         deleted_created.retain(|_, base| self.forms.sig(*base) != Some(*b"EXPL"));
         let kept = |id: &FormId| !self.transient_refs.contains(id) && !deleted_created.contains_key(id) && !self.refs.get(id).is_some_and(|s| gone(id, s));
         let (clock_hour, clock_days_passed) = self.fine_clock.saved();
-        // changed() already walks the FormID index in order. Let BTreeMap
-        // bulk-load sorted input instead of sorting large, cloned RefStates.
-        // Filtering deleted refs loses the iterator's exact size hint.
-        let mut refs = Vec::with_capacity(self.refs.len());
-        refs.extend(self.changed().filter(|(id, s)| !self.transient_refs.contains(id) && !gone(id, s)).map(|(id, s)| (id, s.clone())));
         Snapshot {
             format: SNAPSHOT_FORMAT.into(),
             config: self.cfg,
             rng_word_pos: self.rng.get_word_pos().to_string(),
             next_dynamic: self.next_dynamic,
-            refs: refs.into_iter().collect(),
+            // Every reference left out is a created one: counted for a copy prepared ahead,
+            // which has to hold the right number.
+            refs: self.refs.for_save(&self.sorted_refs, &self.transient_refs, || self.created().filter(|(id, s)| self.transient_refs.contains(id) || gone(id, s)).count()),
             globals: self.globals.clone(),
             clock_hour,
             clock_days_passed,
@@ -3740,6 +3745,25 @@ impl<'a> World<'a> {
         self.base_edits = s.base_edits;
         self.container_respawns = s.container_respawns;
         self.zone_session = s.zone_session;
+    }
+
+    /// Copy up to `most` more changed references for the next [`World::snapshot`], which
+    /// then copies only the ones written since: called in the frames before a save, so the
+    /// save's own frame has little to copy. The snapshot is the one a full copy would give
+    /// (`noted_refs`). With `check` the snapshot makes that full copy too, holds it, and
+    /// keeps both for [`World::take_copy_report`].
+    pub fn copy_ahead(&mut self, most: usize, check: bool) {
+        self.refs.copy_chunk(&self.sorted_refs, most, check);
+    }
+
+    /// Throw away what [`World::copy_ahead`] prepared: the next snapshot copies everything.
+    pub fn forget_copy_ahead(&mut self) {
+        self.refs.forget_ahead();
+    }
+
+    /// How the last snapshot's copy was made, if some of it had been prepared.
+    pub fn take_copy_report(&mut self) -> Option<CopyReport> {
+        self.refs.take_report()
     }
 
     pub fn restore(forms: &'a FormStore, placed: &'a RefTable, s: &Snapshot) -> Result<World<'a>, String> {
@@ -3797,13 +3821,17 @@ impl<'a> World<'a> {
     fn made_at_from_saved_place(&mut self) {
         let forms = self.forms;
         let actor = |base: FormId| matches!(forms.sig(base).as_ref(), Some(b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"));
-        for (&id, s) in &mut self.refs {
+        for (&id, s) in self.refs.all_mut() {
             if id >= FormId::FIRST_DYNAMIC && s.made_at.is_none() && !s.deleted && actor(s.base) {
                 s.made_at = Some((s.cell, s.pos));
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "save_ahead_tests.rs"]
+mod save_ahead_tests;
 
 #[cfg(test)]
 #[path = "non_actor_created_tests.rs"]

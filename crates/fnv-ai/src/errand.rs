@@ -1008,10 +1008,9 @@ fn carried(game: &mut Game, r: FormId) -> Vec<FormId> {
     game.world.get(r).ok().and_then(|s| s.inventory.as_ref()).map(|inv| inv.iter().filter(|(_, n)| *n > 0).map(|(i, _)| i).collect()).unwrap_or_default()
 }
 
-/// The references (placed and created at run time) of the cells an area around `centre`
-/// covers: the cell itself in an interior, the exterior cells within `radius` (at most
-/// [`MAX_CELLS`] each way) outdoors.
-pub(crate) fn cells_around(game: &Game, centre: Place, radius: f32) -> Vec<FormId> {
+/// The cells an area around `centre` covers: the cell itself in an interior, the exterior
+/// cells within `radius` (at most [`MAX_CELLS`] each way) outdoors.
+pub(crate) fn cells_of(game: &Game, centre: Place, radius: f32) -> Vec<FormId> {
     let refs = game.world.placed;
     let mut cells = Vec::new();
     match centre.space {
@@ -1028,6 +1027,14 @@ pub(crate) fn cells_around(game: &Game, centre: Place, radius: f32) -> Vec<FormI
             }
         }
     }
+    cells
+}
+
+/// The references (placed and created at run time) of the cells an area around `centre`
+/// covers ([`cells_of`]).
+pub(crate) fn cells_around(game: &Game, centre: Place, radius: f32) -> Vec<FormId> {
+    let refs = game.world.placed;
+    let cells = cells_of(game, centre, radius);
     let mut out: Vec<FormId> = cells.iter().flat_map(|c| refs.by_cell.get(c).into_iter().flatten().copied()).collect();
     out.extend(game.world.created().filter(|(_, s)| s.cell.is_some_and(|c| cells.contains(&c)) && !s.deleted()).map(|(id, _)| id));
     out

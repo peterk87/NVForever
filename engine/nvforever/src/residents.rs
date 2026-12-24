@@ -78,6 +78,7 @@ use nvf_play::RefVisual;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::f32::consts::FRAC_PI_4;
 
+mod far;
 mod guard_wander;
 mod knock_run;
 mod leaf_round;
@@ -1467,6 +1468,18 @@ struct BodyTurn {
 }
 
 impl Resident {
+    /// Not drawn, no seat to take or leave and no turn under way: out of the loaded area
+    /// every pass finds it as the last did, until something happens to it
+    /// (`residents/far.rs`).
+    fn rests(&self, visible: bool) -> bool {
+        let seat = match self.seat {
+            Seat::None => self.wants.is_none(),
+            Seat::Wanted(f, _) => self.wants == Some(f),
+            _ => false,
+        };
+        !visible && !self.spawned && self.root.is_none() && seat && self.aim_heading.is_none() && self.posed_heading.is_none()
+    }
+
     fn drawn_heading(&mut self, agent: &fnv_ai::Agent, feet: [f32; 3], turn: BodyTurn, dt: f32) -> f32 {
         let BodyTurn { lock, aim_at, on, carried_off, instant } = turn;
         let w = &agent.walker;
@@ -1624,6 +1637,8 @@ struct Core {
     /// Opt-in #2027 guard wander measurement; absent in ordinary runs.
     guard_wander: Option<guard_wander::Probe>,
     list: Vec<Resident>,
+    /// Who of them is looked at this frame (`residents/far.rs`).
+    watch: far::Watch,
     known: HashSet<u32>,
     /// `Game::actor_flags_generation` when the residents' Immobile and Flies flags were
     /// last read ([`Core::check_rooted`], #7419).
@@ -2188,6 +2203,7 @@ impl Residents {
         a.walker.feet = feet;
         a.walker.heading = heading;
         a.walker.tri = fnv_nav::graph::NONE;
+        self.core.ai.stir(actor);
         true
     }
 
@@ -2296,6 +2312,7 @@ impl Residents {
             sandbox_interrupt: sandbox_interrupt::Probe::from_env(|| *refs),
             guard_wander: guard_wander::Probe::from_env(|| *refs),
             list: Vec::new(),
+            watch: far::Watch::default(),
             known: HashSet::new(),
             flags_gen: 0,
             cells_seen: HashSet::new(),
@@ -2779,6 +2796,7 @@ impl Core {
             if (r.rooted, r.immobile) == before || !r.joined || r.failed {
                 continue;
             }
+            self.ai.stir(r.actor);
             if before.0 == Some(true) {
                 self.ai.unroot(r.actor);
             }
@@ -3088,6 +3106,7 @@ impl Core {
                 self.unstuck.remove(&id.0);
                 self.skip_until.remove(&id.0);
                 self.skip_refusals.forget(id.0);
+                self.watch.stir_actor(id);
                 if let Some(r) = self.list.iter_mut().find(|r| r.actor == id) {
                     r.moved = true;
                     // The AI has given up its furniture (`Ai::relocate`). While a loading
@@ -3258,14 +3277,23 @@ impl Core {
                 None => fnv_ai::LoadedArea { space: Space::World(world.world), cells: streamer.loaded.keys().copied().collect() },
             };
             self.ai.set_loaded(Some(loaded));
+            self.watch.everyone_for(far::AREA_FRAMES);
         }
         if let Ok(c) = game.world.calendar() {
             self.clock_hours = c.days_passed as f64 * 24.0;
         }
+        let t0 = far::clock();
+        self.choose_who(streamer, staged);
         // Diagnostics (`profile::AiCount`): residents classified, remaining paths scanned
         // for the loaded area and their points tested, levels changed.
         let (mut classified, mut scans, mut points, mut changes) = (0usize, 0usize, 0usize, 0usize);
-        for r in self.list.iter_mut().filter(|r| r.joined && !r.failed) {
+        let mut next = 0;
+        while let Some(i) = self.watch.get(next) {
+            next += 1;
+            let r = &mut self.list[i];
+            if !r.joined || r.failed {
+                continue;
+            }
             let Some(a) = self.ai.agents.get(&r.actor) else { continue };
             classified += 1;
             let (space, feet) = (a.walker.space, a.walker.feet);
@@ -3290,6 +3318,10 @@ impl Core {
             if carries_cell(high, buffered, new_cell, into_interior, previous) {
                 streamer.buffer.carry(space, feet);
                 buffered = streamer.buffer.holds(space, feet);
+                // Whoever stands in that cell is Mid-High now, and whoever stands in the one
+                // it pushes out no longer.
+                self.watch.rest(next);
+                self.watch.everyone_for(far::AREA_FRAMES);
             }
             // On its way into the loaded area (a corner of the rest of its path is in
             // it): moved every frame, so it comes through the door when it would (owner's
@@ -3319,6 +3351,8 @@ impl Core {
             let was_high = previous == fnv_ai::ProcessLevel::High;
             if self.ai.set_level(game, r.actor, level) {
                 changes += 1;
+                // Its followers go by its level.
+                self.watch.rest(next);
                 let line = format!(
                     "ai [{}] {}: {} at ({:.0}, {:.0}, {:.0}) in {}",
                     self.clock_text,
@@ -3347,6 +3381,81 @@ impl Core {
         crate::profile::ai_count(crate::profile::AiCount::ComingScans, scans);
         crate::profile::ai_count(crate::profile::AiCount::PathPointsTested, points);
         crate::profile::ai_count(crate::profile::AiCount::LevelChanges, changes);
+        self.watch.levels = self.ai.level_changes();
+        self.watch.stats.timed(0, t0);
+        if self.watch.checks() {
+            self.check_left_out(game, world, streamer, staged);
+        }
+    }
+
+    /// Who is looked at in this frame (`residents/far.rs`): whoever is in the loaded area or
+    /// on its way in, or something happened to, and a share of the others; everyone when
+    /// something they all go by changed.
+    fn choose_who(&mut self, streamer: &Streamer, staged: Option<&Streamer>) {
+        if self.watch.staged_changed(staged) {
+            self.watch.everyone_for(far::AREA_FRAMES);
+        }
+        // Levels changed elsewhere since the last look (somebody joined at one); a trip or a
+        // staged place's arrival puts residents at their places; a co-op host's guests have
+        // cells of their own around them.
+        if self.ai.level_changes() != self.watch.levels || self.trip.is_some() || self.staged_arrival.trip.is_some() || !self.bound_pending.is_empty() || !streamer.coop_areas.is_empty() {
+            self.watch.everyone_for(1);
+        }
+        self.watch.begin(self.ai.far_rounds_on(), self.list.iter().map(|r| r.actor));
+        self.hear();
+        for id in self.scripted.keys() {
+            self.watch.stir_actor(FormId(*id));
+        }
+    }
+
+    /// Whether the `i`th resident is out of the loaded area and not on its way in, the game
+    /// not held.
+    fn out_of_the_way(&self, i: usize) -> bool {
+        !self.held_now && matches!(self.ai.level(self.list[i].actor), fnv_ai::ProcessLevel::MidHigh | fnv_ai::ProcessLevel::Low)
+    }
+
+    /// Whoever the AI touched out of the loaded area since the last call is looked at in the
+    /// rest of this frame (`fnv_ai::Ai::stir`).
+    fn hear(&mut self) {
+        let mut told = std::mem::take(&mut self.watch.told);
+        self.ai.take_stirred(&mut told);
+        for a in &told {
+            self.watch.stir_actor(*a);
+        }
+        self.watch.told = told;
+    }
+
+    /// `NVF_LESS_CPU_STATS=1`, now and then: whether those left out this frame are as they
+    /// were when they were last looked at. One that is not would have been seen to at once
+    /// before; it is at the latest [`far::ROUND`] frames later.
+    fn check_left_out(&mut self, game: &Game, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>) {
+        let same = self.watch.presence == Some((game.world.presence_epoch(), game.world.presence_serial()));
+        let mut looked = self.watch.now().peekable();
+        let mut late = 0;
+        for (i, r) in self.list.iter().enumerate() {
+            if looked.next_if_eq(&i).is_some() || !r.joined || r.failed {
+                continue;
+            }
+            let Some(a) = self.ai.agents.get(&r.actor) else { continue };
+            let (space, feet) = (a.walker.space, a.walker.feet);
+            let high = simulated(world, streamer, staged, space, feet);
+            let buffered = !high && streamer.buffer.holds(space, feet);
+            let coming = !high
+                && a.activity == fnv_ai::Activity::Travelling
+                && (buffered || self.ai.follows_near_leader(r.actor))
+                && a.walker.follower.as_ref().is_some_and(|f| f.path.legs.iter().skip(f.leg).any(|l| l.points.iter().any(|p| simulated(world, streamer, staged, l.space, *p))));
+            let level = self.ai.level_with_leader(a, level_for(high, coming, buffered));
+            // (When somebody came or went, everyone's presence is read again further on.)
+            let present = if same { game.present(r.actor) } else { r.present };
+            let was = (self.ai.level(r.actor), r.present, r.last_feet, r.last_space);
+            let is = (level, present, feet, Some(space));
+            if was != is {
+                late += 1;
+                debug!("ai: {} was not looked at this frame, and is {is:?}, not {was:?}", r.label);
+            }
+        }
+        drop(looked);
+        self.watch.stats.late += late;
     }
 
     /// The residents not handed to the AI yet are.
@@ -3609,6 +3718,7 @@ impl Core {
         let doors = interiors_behind_doors(world, streamer, game.world.placed);
         let unseen = |p: fnv_nav::Place| drawn_in(world, streamer, staged, p.space, p.pos).is_none() && (streamer.buffer.holds(p.space, p.pos) || matches!(p.space, Space::Interior(c) if doors.contains(&c)));
         let arrivals = self.ai.hour_jumped(game, &nav.graph, &unseen);
+        self.watch.rest(0);
         self.clock_text = clock_text(game);
         info!(
             "ai [{}] the clock was set from {} to {} by a script: packages chosen again; {} of {} residents out of sight put at their package's place",
@@ -3672,6 +3782,7 @@ impl Core {
             self.arrive_staged(game, nav, world, streamer, staged, staged_render, phys.as_deref_mut());
             self.place_bound(game, nav, world, streamer, staged, phys);
         }
+        self.hear();
         let _span = info_span!("ai::switch_navmeshes").entered();
         self.switch_navmeshes(game, nav);
     }
@@ -3822,6 +3933,7 @@ impl Core {
                 let place = fnv_nav::path::Place { space: a.walker.space, pos: feet };
                 let cell = fnv_ai::goal::cell_of_place(game.world.placed, &place);
                 let _ = game.set_actor_place(FormId(id), cell, feet, a.walker.heading);
+                self.ai.stir(FormId(id));
             }
             if !travel.contains_key(&id) {
                 let _ = stop_body(Some(&mut *phys), id);
@@ -3925,6 +4037,7 @@ impl Core {
             let place = fnv_nav::path::Place { space: a.walker.space, pos: feet };
             let cell = fnv_ai::goal::cell_of_place(game.world.placed, &place);
             let _ = game.set_actor_place(FormId(id), cell, feet, a.walker.heading);
+            self.ai.stir(FormId(id));
             if landed || gone(game, id) || now - since > FALL_MAX {
                 self.falls[1] += usize::from(landed);
                 info!(
@@ -3949,7 +4062,8 @@ impl Core {
             return;
         }
         self.fall_check = now + FALL_CHECK_EVERY;
-        for r in self.list.iter().filter(|r| r.joined && !r.failed && r.present && r.spawned && !r.creature) {
+        // (Only a drawn one: each is looked at in every frame.)
+        for r in self.watch.now().map(|i| &self.list[i]).filter(|r| r.joined && !r.failed && r.present && r.spawned && !r.creature) {
             let id = r.actor.0;
             if self.falling.contains_key(&id) || phys.npcs.contains_key(&id) || self.on_furniture.contains(&id) || !matches!(r.seat, Seat::None) || gone(game, id) {
                 continue;
@@ -4010,9 +4124,17 @@ impl Core {
         // conversation allowed movement (`Game::conversation_moves`); nor the two of a
         // SayTo line between actors (`Game::in_say_to_between_actors`, #8281); nor one
         // saying its Goodbye greeting at the player (`Game::greets_player`).
+        // Whoever talks out of the loaded area is looked at too: it is not pushed aside.
+        for s in &game.speech {
+            self.watch.stir_actor(s.speaker);
+            if let Some(to) = s.target {
+                self.watch.stir_actor(to);
+            }
+        }
         let mut held: HashSet<u32> = self
-            .list
-            .iter()
+            .watch
+            .now()
+            .map(|i| &self.list[i])
             .filter(|r| {
                 matches!(r.seat, Seat::Ordered(..) | Seat::GettingUp(_))
                     || held_by_talk(game, &self.ai, r.actor)
@@ -4077,6 +4199,7 @@ impl Core {
         for (id, by) in pushed.into_iter().flatten() {
             let from = self.ai.agents.get(&FormId(id)).map_or([0.0; 3], |a| a.walker.feet);
             let moved = self.ai.push(game, &nav.graph, FormId(id), by);
+            self.ai.stir(FormId(id));
             let no_room = moved < NO_ROOM_SHARE * by[0].hypot(by[1]);
             self.pushes[0] += 1;
             self.pushed_units += moved;
@@ -4110,8 +4233,9 @@ impl Core {
             );
         }
         let mut moved = [0usize; 6];
-        let searching: HashSet<u32> = self.ai.agents.iter().filter(|(_, a)| a.search.is_some()).map(|(f, _)| f.0).collect();
-        let creatures_fighting: HashSet<u32> = self.list.iter().filter(|r| r.creature && game.awareness.get(r.actor).is_some_and(|x| x.state == fnv_game::awareness::State::Combat)).map(|r| r.actor.0).collect();
+        // (Asked for those in the loaded area only, who are all looked at.)
+        let searching: HashSet<u32> = self.watch.now().map(|i| self.list[i].actor).filter(|a| self.ai.agents.get(a).is_some_and(|a| a.search.is_some())).map(|a| a.0).collect();
+        let creatures_fighting: HashSet<u32> = self.watch.now().map(|i| &self.list[i]).filter(|r| r.creature && game.awareness.get(r.actor).is_some_and(|x| x.state == fnv_game::awareness::State::Combat)).map(|r| r.actor.0).collect();
         let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, rounds: &mut self.leaf_rounds, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting };
         {
             // Every high-process actor's update and the low-process ones due (package,
@@ -4173,6 +4297,7 @@ impl Core {
         // wide creature keeps the width its block has (`PhysState::actor_block_radii`,
         // the scaled skeleton BBX) when it stands or walks on the navmesh too [design,
         // #2535].
+        let t0 = far::clock();
         let mut fixed = held.clone();
         fixed.extend(phys.as_deref().into_iter().flat_map(|p| p.npcs.keys().copied()));
         {
@@ -4186,9 +4311,12 @@ impl Core {
             let _span = info_span!("ai::social").entered();
             self.ai.social(game, &nav.graph, dt);
         }
+        self.watch.stats.timed(1, t0);
         if let Some(p) = phys.as_deref_mut() {
             self.fall(game, &nav.graph, p, now);
         }
+        // Whoever had its low update, or was moved out of the way: noted and placed below.
+        self.hear();
         // No character is kept for an actor that is not on its way, nor for one that is
         // dead, restrained or out cold: the AI no longer walks it (`fnv_ai`), so its
         // character would go on at the velocity of its last step, the body drawn gliding
@@ -4264,7 +4392,7 @@ impl Core {
         self.aims.clear();
         self.use_aims.clear();
         self.to_cover.clear();
-        for r in self.list.iter().filter(|r| !r.creature) {
+        for r in self.watch.now().map(|i| &self.list[i]).filter(|r| !r.creature) {
             let Some(a) = self.ai.agents.get(&r.actor) else { continue };
             let tactics = &game.awareness.tactics;
             if tactics.flights.contains_key(&r.actor) {
@@ -4565,6 +4693,7 @@ impl Core {
             a.walker.air = None;
             a.walker.tri = fnv_nav::graph::NONE;
             a.activity = if pose.moving { Activity::Travelling } else { Activity::There };
+            self.ai.stir(FormId(id));
             if let Some(p) = phys.as_deref_mut() {
                 p.remove_npc(id);
             }
@@ -4578,13 +4707,30 @@ impl Core {
     /// shows it speaking; until #2616 the presence was only read after the AI's update,
     /// which a held game skips, so the hatch terminal's Centurion at Hoover Dam was never
     /// drawn through its conversation (docs/spec-notes/enable-disabled-actor.md).
+    /// Everyone is asked when anybody came or went (`World::presence_serial` counts it);
+    /// else the answer changes only for those looked at anyway: who has just joined the AI.
     fn note_presence(&mut self, game: &Game) {
-        for r in self.list.iter_mut() {
+        let note = |r: &mut Resident| {
+            let was = r.present;
             r.present = r.joined && !r.failed && game.present(r.actor);
             if r.joined && !r.failed && !r.present {
                 r.absent = true;
             } else if r.present && std::mem::take(&mut r.absent) {
                 r.first_steps = Some(FirstSteps::new("being enabled"));
+            }
+            was != r.present
+        };
+        let seen = Some((game.world.presence_epoch(), game.world.presence_serial()));
+        if self.watch.presence == seen {
+            for i in self.watch.now() {
+                note(&mut self.list[i]);
+            }
+            return;
+        }
+        self.watch.presence = seen;
+        for i in 0..self.list.len() {
+            if note(&mut self.list[i]) {
+                self.watch.stir(i);
             }
         }
     }
@@ -4592,8 +4738,12 @@ impl Core {
     /// Each resident's state for whoever draws and seats it, after the AI's update.
     fn note(&mut self, game: &Game, mut blocks: Option<&mut ActorBlocks>, held: &HashSet<u32>, now: f32) {
         let hour = std::cell::LazyCell::new(|| clock_text(game));
+        // (Where nobody was chosen for this frame, everyone.)
+        self.watch.begin_late(self.list.iter().map(|r| r.actor));
+        let t0 = far::clock();
         self.note_presence(game);
-        for r in self.list.iter_mut() {
+        for i in self.watch.now() {
+            let r = &mut self.list[i];
             let Some(agent) = self.ai.agents.get(&r.actor) else { continue };
             // A perched bird is in nobody's way (actor-behaviour.md §5.8).
             if let (Some(b), true) = (blocks.as_deref_mut(), r.perched) {
@@ -4637,6 +4787,7 @@ impl Core {
                 _ => {}
             }
         }
+        self.watch.stats.timed(2, t0);
     }
 }
 
@@ -5181,6 +5332,11 @@ pub fn drive(
     // ([`StartPlacing`]).
     let starting = screen.as_deref().is_some_and(|l| l.starting());
     let all = res.all;
+    res.core.watch.new_frame();
+    // Hours waited moved everyone; a co-op guest's residents are where the host has them.
+    if waited > 0 || res.remote.is_some() || starting {
+        res.core.watch.everyone_for(2);
+    }
     // Who staggers (a hit reaction playing) stands until it ends.
     res.core.on_furniture.clear();
     res.core.on_furniture.extend(seated.iter().map(|v| v.0));
@@ -5365,7 +5521,17 @@ pub fn drive(
     if let Some(p) = phys.as_deref_mut() {
         p.begin_standing_drawn();
     }
-    for (index, r) in core.list.iter_mut().enumerate().filter(|(_, r)| r.joined && !r.failed) {
+    let watch_t0 = far::clock();
+    core.watch.begin_late(core.list.iter().map(|r| r.actor));
+    let mut nth = 0;
+    while let Some(index) = core.watch.get(nth) {
+        nth += 1;
+        let r = &mut core.list[index];
+        if !r.joined || r.failed {
+            continue;
+        }
+        // Looked at in the next frame too, unless it turns out below to rest.
+        let was_left = core.watch.visit(index);
         // Furniture: sit once drawn; get up before leaving.
         let on = core.on_furniture.contains(&r.actor.0);
         let entity = r.root.filter(|_| r.spawned);
@@ -5608,7 +5774,12 @@ pub fn drive(
                 r.first_steps = None;
             }
         }
+        if r.rests(visible) && core.out_of_the_way(index) {
+            core.watch.rests(index, was_left);
+        }
     }
+    core.watch.stats.timed(3, watch_t0);
+    core.watch.tell(&core.ai);
     drop(_span);
     // The first draws held back above: nearest first, within the time budget (at least
     // one drawn), with the readiness checks capped apart; script-created ones near the
@@ -5947,6 +6118,8 @@ fn drawn_twice<K: Copy>(bodies: impl IntoIterator<Item = (u32, K, [f32; 3])>) ->
     by_ref.into_iter().filter(|(_, b)| b.len() > 1).collect()
 }
 
+#[cfg(test)]
+mod far_tests;
 #[cfg(test)]
 mod start_clock_tests;
 

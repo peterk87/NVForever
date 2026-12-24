@@ -2064,6 +2064,8 @@ pub(crate) struct ExtraIndex {
     /// References running a package (`RefExtra::current_package`), loaded or not.
     /// Store the weapon-mod roll status and the current leveled pick counter together.
     pub(crate) packaged: BTreeMap<FormId, (bool, u32)>,
+    /// What the periodic package scan asks of each of those (`crate::package_turns`).
+    turns: FormMap<crate::package_turns::Turn>,
     pub(crate) knocked_out: BTreeSet<FormId>,
     pub(crate) fatigue_damaged: BTreeSet<FormId>,
     pub(crate) head_crippled: BTreeSet<FormId>,
@@ -2194,6 +2196,15 @@ impl ExtraState {
         (self.index.initialized && self.dirty.is_empty()).then_some(&self.index.packaged)
     }
 
+    /// What the periodic package scan asks of `r`, which runs a package, when nothing was
+    /// written to it since the index was brought up to date.
+    pub(crate) fn turn(&self, r: FormId) -> Option<crate::package_turns::Turn> {
+        if !self.index.initialized || (!self.dirty.is_empty() && self.dirty.contains(&r)) {
+            return None;
+        }
+        self.index.turns.get(&r).copied()
+    }
+
     pub(crate) fn refresh_index(&mut self) {
         if !self.index.initialized {
             self.index = ExtraIndex { initialized: true, ..ExtraIndex::default() };
@@ -2223,8 +2234,10 @@ impl ExtraIndex {
         set(&mut self.package_ends, r, e.is_some_and(|e| e.package_ends.is_some()));
         if let Some(e) = e.filter(|e| e.current_package.is_some()) {
             self.packaged.insert(r, (e.npc_weapon_mods_rolled, e.rolls));
+            self.turns.insert(r, crate::package_turns::Turn::of(e));
         } else if !self.packaged.is_empty() {
             self.packaged.remove(&r);
+            self.turns.remove(&r);
         }
         set(&mut self.knocked_out, r, e.is_some_and(|e| e.knocked_out.is_some()));
         set(&mut self.fatigue_damaged, r, e.is_some_and(|e| e.av_damage.contains_key(&crate::actor_values::FATIGUE)));
@@ -3397,6 +3410,8 @@ pub struct Game<'a> {
     pub loaded_cells: BTreeSet<FormId>,
     pub(crate) placed_effect_actors: Option<crate::abilities::PlacedEffectActors<'a>>,
     pub(crate) package_door_lists: crate::ai::PackageDoorLists<'a>,
+    /// What the periodic package scans had to do, for the log.
+    pub(crate) package_turns: crate::package_turns::Turns,
     /// Authored ingredient → recipe IDs. Lazy scratch, never carried through a load.
     pub(crate) recipe_inputs: Option<Box<crate::nvse_lutana::RecipeInputs<'a>>>,
     /// Scripted references a script moved (they may have left their authored cell).
@@ -5100,6 +5115,7 @@ impl<'a> Game<'a> {
             loaded_cells: BTreeSet::new(),
             placed_effect_actors: None,
             package_door_lists: Default::default(),
+            package_turns: Default::default(),
             recipe_inputs: None,
             moved: MovedSet::default(),
             moved_cell_index: Mutex::new(MovedCellIndex::default()),

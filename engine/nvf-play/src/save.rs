@@ -832,8 +832,88 @@ pub fn not_now(world: &World) -> Option<String> {
     refusal(facts, world.contains_resource::<LeaveSave>())
 }
 
+/// A few hundred of the changed references of the next autosave are copied in each frame
+/// before it ([`copy_ahead`]); 22,000 take 55 frames of about 0.2 ms each.
+const AHEAD_A_FRAME: usize = 400;
+/// The same behind a loading screen, where a frame has nothing to show.
+const AHEAD_LOADING: usize = 4 * AHEAD_A_FRAME;
+
+/// The copy prepared ahead is not to be used any more in this run: it once differed from a
+/// full copy.
+static AHEAD_WRONG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `NVF_SAVE_AHEAD=0`: every save copies all changed references in its own frame, as before.
+fn ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_SAVE_AHEAD").is_none_or(|v| v != "0")) && !AHEAD_WRONG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `NVF_LESS_CPU_STATS=1`: a save makes the full copy too, that one is saved, and the two are
+/// compared.
+fn ahead_checked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_LESS_CPU_STATS").is_some_and(|v| v == "1"))
+}
+
+/// An autosave is coming: one is waiting for its moment, or the player is about to travel (a
+/// door's far side stands ready, a crossing or a loading screen is under way). So the
+/// changed references are copied for it now, some each frame, and at the save only the ones
+/// written since (`fnv_sim::World::copy_ahead`, which says why none is missed) [design]. A
+/// copy made for a door the player then does not take is kept for the next save.
+fn copy_ahead(world: &mut World) {
+    if !ahead_on() {
+        return;
+    }
+    let loading = world.get_resource::<crate::loading::Loading>().is_some_and(|l| l.travelling());
+    let door = || world.get_resource::<crate::seamless::Staged>().is_some_and(|s| s.crossing() || s.place.as_ref().is_some_and(|p| p.phase == crate::seamless::Phase::Ready));
+    let waiting = world.resource::<SaveQueue>().0.iter().any(|r| matches!(r.kind, SaveKind::Auto | SaveKind::System));
+    if !waiting && !(world.get_resource::<SaveConfig>().is_some_and(|c| c.autosave_travel) && (loading || door())) {
+        return;
+    }
+    if let Some(mut sim) = world.get_resource_mut::<SimState>() {
+        // Nothing of the simulation changes.
+        sim.bypass_change_detection().world.copy_ahead(if loading { AHEAD_LOADING } else { AHEAD_A_FRAME }, ahead_checked());
+    }
+}
+
+/// What the save just taken gained from the copy made ahead of it, and, where the full copy
+/// was made too, whether they are the same bytes: a difference ends the preparing for this
+/// run, with an error in the log. The save holds the full copy then either way.
+fn report_ahead(world: &mut World) {
+    let Some(mut sim) = world.get_resource_mut::<SimState>() else { return };
+    let Some(r) = sim.bypass_change_detection().world.take_copy_report() else { return };
+    if r.miscounted {
+        AHEAD_WRONG.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let Some(full) = r.full.filter(|_| ahead_checked()) else { return };
+    // Writing both out takes tens of ms.
+    let compare = move || {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        let same = match r.compare() {
+            Some(Ok(bytes)) => format!("the two are the same {bytes} bytes"),
+            Some(Err(why)) => {
+                AHEAD_WRONG.store(true, std::sync::atomic::Ordering::Relaxed);
+                error!("save: the copy prepared ahead differs from the full one, which was saved; no more are prepared: {why}");
+                "THE TWO DIFFER".into()
+            }
+            None => "not compared".into(),
+        };
+        info!(
+            "less cpu, save copy: {} references, {} copied before the save in {} chunks (longest {:.2} ms), {} written since and {} not reached; {:.2} ms at the save instead of {:.2} ms; {same}",
+            r.refs, r.ahead, r.chunks, ms(r.longest_chunk), r.written, r.unreached, ms(r.at_save), ms(full)
+        );
+    };
+    if let Err(e) = std::thread::Builder::new().name("nvf-save-compare".into()).spawn(compare) {
+        warn!("save: the two copies were not compared: {e}");
+    }
+}
+
 fn write_saves(world: &mut World) {
-    if world.resource::<SaveQueue>().0.is_empty() || world.contains_resource::<PendingEngine>() {
+    if world.contains_resource::<PendingEngine>() {
+        return;
+    }
+    if world.resource::<SaveQueue>().0.is_empty() {
+        copy_ahead(world);
         return;
     }
     if let Some(why) = not_now(world) {
@@ -862,6 +942,7 @@ fn write_saves(world: &mut World) {
             let path = world.resource::<SaveConfig>().path_of(&r.name).unwrap_or_default();
             world.write_message(SaveDone { path, result: Err(format!("not now: {why}")) });
         }
+        copy_ahead(world);
         return;
     }
     let reqs = std::mem::take(&mut world.resource_mut::<SaveQueue>().0);
@@ -934,6 +1015,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     } else {
         take(world, None)
     }?;
+    report_ahead(world);
     // Test aid: this save reads as one from a later version (smoke `save-refused-load`).
     if std::env::var("NVF_PLAY_TEST_SAVE_UNKNOWN_FORMAT").is_ok_and(|n| n == name) {
         game.format = "fnv.game.state/2".into();

@@ -71,6 +71,111 @@ pub(crate) struct SeparateScratch {
     next: Vec<(i32, i32, usize)>,
 }
 
+/// What [`Ai::keep_apart`] remembers of every agent between frames, so that it reads only
+/// those that may have changed: the ones in the high process or on their way into it, those
+/// something happened to ([`Ai::stir`]), and a [`ROUND`]th of the others in turn. The push
+/// itself is worked out over everyone each time, as ever, so its answer is the same.
+#[derive(Default)]
+pub(crate) struct Known {
+    /// Every agent in FormID order, and its body when it is one to keep apart.
+    all: Vec<(FormId, Option<Body>)>,
+    /// Which of them this pass has read.
+    read: Vec<bool>,
+    /// For each body of this pass, its place in `all`.
+    from: Vec<u32>,
+    turn: usize,
+    /// The world, its presence count and the number of widths `all` was read with.
+    seen: Option<(u64, u64, usize)>,
+    /// Agents read so far, and agents there were to read.
+    pub(crate) reads: u64,
+    pub(crate) of: u64,
+}
+
+/// An agent nothing is known to have happened to is read again after this many passes at
+/// the latest [design].
+const ROUND: usize = 16;
+
+/// The body `keep_apart` sees `id` as: none for one on furniture, gone or dead. Whether the
+/// game lets it be moved is asked at a contact ([`first_contact`]).
+fn body_of(game: &Game, id: FormId, a: &crate::Agent, widths: &HashMap<u32, f32>) -> Option<Body> {
+    (a.using.is_none() && game.present(id) && !game.extra.get(&id).is_some_and(|e| e.dead)).then(|| Body {
+        id: id.0,
+        space: a.walker.space,
+        feet: a.walker.feet,
+        movable: !a.rooted,
+        radius: width(widths.get(&id.0).copied()),
+    })
+}
+
+impl Known {
+    /// Read whoever may have changed since the last pass, and put everyone's body into
+    /// `bodies`, in FormID order.
+    fn gather(&mut self, ai: &Ai, game: &Game, widths: &HashMap<u32, f32>, stirred: &[FormId], bodies: &mut Vec<Body>) {
+        let n = ai.agents.len();
+        self.of += n as u64;
+        self.turn = (self.turn + 1) % ROUND;
+        self.read.clear();
+        // Somebody new, or somebody came or went (enabled, disabled): everyone.
+        let seen = Some((game.world.presence_epoch(), game.world.presence_serial(), widths.len()));
+        if self.all.len() != n || self.seen != seen {
+            self.seen = seen;
+            self.all.clear();
+            self.all.extend(ai.agents.iter().map(|(id, a)| (*id, body_of(game, *id, a, widths))));
+            self.read.resize(n, true);
+            self.reads += n as u64;
+        } else {
+            self.read.resize(n, false);
+            let (mut low, mut stirred) = (ai.low.keys().peekable(), stirred.iter().peekable());
+            for (i, (id, body)) in self.all.iter_mut().enumerate() {
+                let id = *id;
+                while low.next_if(|l| **l < id).is_some() {}
+                while stirred.next_if(|s| **s < id).is_some() {}
+                let quiet = low.next_if(|l| **l == id).is_some() && stirred.peek().is_none_or(|s| **s != id);
+                if quiet && i % ROUND != self.turn {
+                    continue;
+                }
+                *body = ai.agents.get(&id).and_then(|a| body_of(game, id, a, widths));
+                self.read[i] = true;
+                self.reads += 1;
+            }
+        }
+        self.list(bodies);
+    }
+
+    fn list(&mut self, bodies: &mut Vec<Body>) {
+        (bodies.clear(), self.from.clear());
+        for (i, (_, body)) in self.all.iter().enumerate() {
+            if let Some(b) = body {
+                bodies.push(*b);
+                self.from.push(i as u32);
+            }
+        }
+    }
+
+    /// Whether everybody in a contact is as remembered (one killed or seated far away by a
+    /// script is not): those not read in this pass are read now. When one is not, `bodies`
+    /// is made again and the push has to be worked out again.
+    fn hold(&mut self, ai: &Ai, game: &Game, widths: &HashMap<u32, f32>, touched: &[bool], bodies: &mut Vec<Body>) -> bool {
+        let mut same = true;
+        for (k, _) in touched.iter().enumerate().filter(|(_, t)| **t) {
+            let i = self.from[k] as usize;
+            if std::mem::replace(&mut self.read[i], true) {
+                continue;
+            }
+            self.reads += 1;
+            let (id, body) = &mut self.all[i];
+            let now = ai.agents.get(&*id).and_then(|a| body_of(game, *id, a, widths));
+            if *body != now {
+                (*body, same) = (now, false);
+            }
+        }
+        if !same {
+            self.list(bodies);
+        }
+        same
+    }
+}
+
 /// Apply one pair's overlap push, if `bodies[i]` and `bodies[j]` overlap.
 #[inline]
 fn separate_pair(
@@ -298,6 +403,12 @@ fn first_contact<'a>(
 }
 
 impl Ai {
+    /// Agents read by [`Ai::keep_apart`] so far, and how many it would have read looking at
+    /// everyone each time.
+    pub fn apart_reads(&self) -> (u64, u64) {
+        (self.quiet.apart.reads, self.quiet.apart.of)
+    }
+
     /// Move apart the actors that stand or walk inside each other (see the module).
     /// `fixed`: actors whose position another system decides this frame (the character
     /// controller's, those on or getting off furniture); they are kept clear of but not
@@ -316,35 +427,46 @@ impl Ai {
         scratch.bodies.clear();
         let defer = optimize && self.agents.len() > 8;
         let can_move = |id: u32| !fixed.contains(&id) && !game.in_player_conversation(FormId(id)) && !game.not_pushable(FormId(id));
-        for (id, a) in &self.agents {
-            if a.using.is_none() && game.present(*id) && !game.extra.get(id).is_some_and(|e| e.dead) {
-                scratch.bodies.push(Body {
-                    id: id.0,
-                    space: a.walker.space,
-                    feet: a.walker.feet,
-                    movable: !a.rooted && (defer || can_move(id.0)),
-                    radius: width(widths.get(&id.0).copied()),
-                });
-            }
-        }
-        let pairs = if optimize && scratch.bodies.len() > 8 {
-            separate_spatial_with(
-                &scratch.bodies,
-                dt,
-                &mut scratch.moves,
-                &mut scratch.touched,
-                &mut scratch.grid,
-                &mut scratch.next,
-                first_contact(&scratch.bodies, &mut scratch.pushable, can_move),
-            )
+        // The few agents of a small place are read each time.
+        let mut known = (defer && self.far_rounds_on()).then(|| std::mem::take(&mut self.quiet.apart));
+        if let Some(known) = &mut known {
+            known.gather(self, game, widths, &self.quiet.stirred, &mut scratch.bodies);
         } else {
-            if defer {
-                for b in &mut scratch.bodies {
-                    b.movable = b.movable && can_move(b.id);
+            for (id, a) in &self.agents {
+                if let Some(mut b) = body_of(game, *id, a, widths) {
+                    b.movable = b.movable && (defer || can_move(id.0));
+                    scratch.bodies.push(b);
                 }
             }
-            separate_brute_into(&scratch.bodies, dt, &mut scratch.moves, &mut scratch.touched)
+        }
+        self.quiet.stirred.clear();
+        let pairs = loop {
+            let pairs = if optimize && scratch.bodies.len() > 8 {
+                separate_spatial_with(
+                    &scratch.bodies,
+                    dt,
+                    &mut scratch.moves,
+                    &mut scratch.touched,
+                    &mut scratch.grid,
+                    &mut scratch.next,
+                    first_contact(&scratch.bodies, &mut scratch.pushable, can_move),
+                )
+            } else {
+                if defer {
+                    for b in &mut scratch.bodies {
+                        b.movable = b.movable && can_move(b.id);
+                    }
+                }
+                separate_brute_into(&scratch.bodies, dt, &mut scratch.moves, &mut scratch.touched)
+            };
+            // Each round of this reads somebody not read before, so it ends.
+            if known.as_mut().is_none_or(|k| k.hold(self, game, widths, &scratch.touched, &mut scratch.bodies)) {
+                break pairs;
+            }
         };
+        if let Some(known) = known {
+            self.quiet.apart = known;
+        }
         probe::separated_pairs(scratch.bodies.len(), pairs);
         let mut moved = 0;
         for ((b, &m), &t) in scratch.bodies.iter().zip(&scratch.moves).zip(&scratch.touched) {
@@ -375,6 +497,7 @@ impl Ai {
                 let place = fnv_nav::Place { space: b.space, pos: a.walker.feet };
                 let cell = crate::goal::cell_of_place(game.world.placed, &place);
                 let _ = game.set_actor_place(FormId(b.id), cell, a.walker.feet, a.walker.heading);
+                self.stir(FormId(b.id));
                 moved += 1;
             }
         }

@@ -1435,7 +1435,14 @@ impl<'a> Game<'a> {
         if self.use_script_cache() {
             self.extra.refresh_index();
         }
-        for a in self.periodic_actor_list() {
+        let scan = crate::package_turns::Turns::clock();
+        let list = self.periodic_actor_list();
+        let actors = list.len();
+        for a in list {
+            // Nothing to do for it but wait (`crate::package_turns`): not read.
+            if self.package_turn_waits(a, now, next) {
+                continue;
+            }
             // The same three tests as before, the cheap ones first: a third of the list is
             // dead on a long game, and `present` walks the enable parents.
             // Earlier actors can run package scripts. Read this actor's live
@@ -1481,6 +1488,7 @@ impl<'a> Game<'a> {
             next = next.min(due);
         }
         self.package_scan_due = next.max(now + SCAN_STEP);
+        self.package_turns.scanned(scan, actors);
     }
 }
 

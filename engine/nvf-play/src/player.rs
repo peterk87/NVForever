@@ -25,6 +25,8 @@ pub mod safe;
 #[path = "player_control_event_tests.rs"]
 mod control_event_tests;
 
+mod few_moves;
+
 #[cfg(test)]
 mod rate_feel_tests;
 
@@ -1092,7 +1094,8 @@ pub fn read_input(
 }
 
 /// Actors walked by another system whose moves are planned on the compute pool when at
-/// least this many move, one actor a task ([`MOVE_CHUNK`]). A plan costs far more than a
+/// least this many move and it is worth the handing out ([`few_moves`]), one actor a task
+/// ([`MOVE_CHUNK`]). A plan costs far more than a
 /// task on the pool: about 0.44 ms on a Steam Deck in Novac (parry's hull queries against
 /// the town's collision), where 6.3 actors were walked a step and, from 8 in chunks of 4,
 /// all planned in turn on this thread: `phys::npc_plan` 2.76 ms a frame, 1.66 ms from 1
@@ -2596,8 +2599,9 @@ fn advance_npc_plan_lod(
 }
 
 /// The actors another system walks, by the velocity it gave each: their moves planned at
-/// once on the compute pool (`PhysWorld::plan_move`, which only reads the world), then put
-/// into the world in turn, as each would have been alone.
+/// once on the compute pool, or here when they are few and short ([`few_moves`])
+/// (`PhysWorld::plan_move`, which only reads the world), then put into the world in turn, as
+/// each would have been alone.
 #[allow(clippy::too_many_arguments)]
 fn move_npcs(
     world: &mut fnv_phys::PhysWorld,
@@ -2632,20 +2636,27 @@ fn move_npcs(
     }
     world.update_queries_for(fnv_phys::QueryConsumer::Npc);
     let reader = &*world;
+    let caller = std::thread::current().id();
     let plan = |b: &mut crate::phys::NpcBody, v: [f32; 2], step_dt: f32| {
+        let start = std::time::Instant::now();
         b.prev_feet = b.ch.feet;
         let was_footing = crate::phys::step_lift::footing(&b.ch);
         let (s, push) = reader.plan_move_dt(&mut b.ch, CharacterInput { velocity: v, jump: std::mem::take(&mut b.jump), ..Default::default() }, step_dt);
-        (was_footing, s, push)
+        (was_footing, s, push, start.elapsed().as_nanos() as u64, std::thread::current().id() == caller)
     };
-    let plans: Vec<_> = if moving.len() < PARALLEL_MOVES {
+    let (n, here) = (moving.len(), few_moves::here(moving.len()));
+    let start = std::time::Instant::now();
+    let plans: Vec<_> = if here {
         moving.iter_mut().map(|(_, b, v, step_dt)| plan(b, *v, *step_dt)).collect()
     } else {
         moving.par_chunk_map_mut(ComputeTaskPool::get(), MOVE_CHUNK, |_, chunk| chunk.iter_mut().map(|(_, b, v, step_dt)| plan(b, *v, *step_dt)).collect::<Vec<_>>()).into_iter().flatten().collect()
     };
+    let wall = start.elapsed();
+    let sum = |own: bool| plans.iter().filter(|p| p.4 || !own).map(|p| p.3).sum::<u64>();
+    few_moves::note(n, here, few_moves::Planned { busy: sum(false), own: sum(true), wall });
     drop(plan_span);
     let _apply = info_span!("phys::npc_apply").entered();
-    for ((id, b, _, step_dt), (was_footing, s, push)) in moving.into_iter().zip(plans) {
+    for ((id, b, _, step_dt), (was_footing, s, push, ..)) in moving.into_iter().zip(plans) {
         world.apply_move(&b.ch, push);
         jump_events.record(FormId(id), &s);
         record_p2b_step(p2b_hooks.as_deref_mut(), FormId(id), dt, &b.ch, &s);
@@ -2980,7 +2991,9 @@ mod tests {
         }
 
         ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
-        for n in [0, 1, 2, 6] {
+        // Planned here, and handed out: both as one after the other.
+        for (n, here) in [(0, true), (1, true), (2, true), (6, true), (1, false), (2, false), (6, false)] {
+            few_moves::FORCED.set(Some(here));
             let mut oracle = fixture(n);
             let dt = oracle.world.params.dt;
             let mut oracle_falls = crate::falls::Falls::default();
@@ -3044,6 +3057,7 @@ mod tests {
             }
             assert!(n == 0 || fall_count >= n);
         }
+        few_moves::FORCED.set(None);
     }
 
     fn gyro_look_app() -> App {
