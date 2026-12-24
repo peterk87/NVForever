@@ -2208,6 +2208,15 @@ mod tests {
             let now = self.now();
             self.voice().test_say(SPEAKER, LINE, now, seconds);
             self.faces();
+            // The line's `.lip` and the head's `.tri` are read on worker threads: the clock
+            // stands until the face has them.
+            for _ in 0..5000 {
+                if self.app.world().resource::<LipState>().pending_lips.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                self.faces();
+            }
         }
 
         /// The face systems of a frame, after the voice's.

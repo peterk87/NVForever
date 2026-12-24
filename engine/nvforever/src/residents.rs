@@ -5348,7 +5348,6 @@ pub fn drive(
     if let Some(p) = phys.as_deref_mut() {
         p.begin_standing_drawn();
     }
-    for r in core.list.iter_mut().filter(|r| r.joined && !r.failed) {
     for (index, r) in core.list.iter_mut().enumerate().filter(|(_, r)| r.joined && !r.failed) {
         // Furniture: sit once drawn; get up before leaving.
         let on = core.on_furniture.contains(&r.actor.0);

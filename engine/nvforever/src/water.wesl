@@ -842,7 +842,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     // The reflected world or sky alone, without the sun's highlight (reflective types).
     var sky = vec3(0.0);
     // Screen-space reflection where the mirror camera does not cover (the copy's values).
-    var traced = vec4(0.0);
+    var traced = SsrHit(vec3(0.0), 0.0, 0.0);
     // Project the planar reflection lookup and its UV-footprint derivatives outside `if above`
     // (strict WGSL derivative uniformity).
     let R = reflect(-V, N);

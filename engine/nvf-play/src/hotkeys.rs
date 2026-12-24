@@ -1075,7 +1075,7 @@ mod tests {
         {
             let mut s = app.world_mut().resource_mut::<crate::script::ScriptState>();
             assert_eq!(run(&mut s, &mut sim, "SetFunctionValue (GetHotkeyItem 1)"), XVal::Ref(GUN_A.0));
-            assert_eq!(run(&mut s, &mut sim, &format!("SetFunctionValue (GetHotkeySlot {})", GUN_A.0)), XVal::Num(1.0));
+            assert_eq!(run(&mut s, &mut sim, "let rItem := GetHotkeyItemRef 1\nSetFunctionValue (rItem.GetHotkeySlot)"), XVal::Num(1.0));
             assert_eq!(run(&mut s, &mut sim, "let a := SaveHotkeys\nSetFunctionValue a[0][1]"), XVal::Num(0.75));
             assert_eq!(run(&mut s, &mut sim, "let a := SaveHotkeys\nSetFunctionValue a[0][2]"), XVal::Num(3.0));
         }

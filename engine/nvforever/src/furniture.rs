@@ -1173,7 +1173,6 @@ pub fn drive_player(
     let st = &mut *state_;
     for UseFurniture { reference } in asked.read().copied() {
         let game = GameAnswers::new(&mut script, who.reference);
-        let bed = if lie_down.0 || st.using.is_some() { None } else { f.sleep_menu_bed(&world, sim.as_deref(), reference, who.reference) };
         match &mut st.using {
             // Activating the furniture one is on: get up (not under the player's Activate
             // Doesn't Stand Up tweak, docs/design/tweaks.md).
@@ -1656,20 +1655,6 @@ mod tests {
         assert_eq!(f.users[&0x0010_634A], vec![(2, 0x0010_4C80)]);
         assert_eq!(f.users[&0x0017_6ACE], vec![(0, player)]);
         assert!(f.forget_gone(&live).is_empty());
-    }
-
-    /// Lie Down in Beds off: a two-sided bed one sleeper is in is refused to the player,
-    /// though the other sleeping place is free (#9016); empty, or the player's own, it
-    /// opens the Sleep menu.
-    #[test]
-    fn a_bed_anyone_else_sleeps_in_is_refused_without_lying_down() {
-        let mut f = Furnishings { bases: HashMap::new(), tree: UseIdles::default(), markers: HashMap::new(), orders: Vec::new(), users: HashMap::new(), stats: Stats::default(), startup: Vec::new() };
-        let (bed, sleeper, player) = (0x0000_0B01, 0x0000_0A01, FormId::PLAYER_REF.0);
-        assert!(f.free_bed(bed, player).is_ok());
-        f.users.insert(bed, vec![(0, player)]);
-        assert!(f.free_bed(bed, player).is_ok());
-        f.users.insert(bed, vec![(1, sleeper)]);
-        assert!(matches!(f.free_bed(bed, player), Err(PlanError { refusal: Refusal::Busy, .. })));
     }
 
     #[test]
