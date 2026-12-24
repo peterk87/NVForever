@@ -1287,7 +1287,7 @@ place. Tests: `nvf_material_values_tests.rs`, `nvf-assets/tests/material_values.
 **Hidden meshes told to the CPU.** Occlusion answers on the CPU (bevy_pbr
 `src/render/nvf_hidden.rs`, new; `mesh_preprocess.wesl`, `gpu_preprocess.rs`, `mesh.rs`;
 bevy_render `src/batching/gpu_preprocessing.rs`): the late culling phase notes hidden meshes in
-a bit buffer, read back frames later; sorted items hidden for three answers start no draws. Off
+a bit buffer, read back frames later; sorted items hidden for three answers can be left out of the draws (`NVF_HIDDEN_TRANSPARENT=1`, off: they come back late). Off
 until nvforever's gpu_occlusion.rs asks. Kept bins (`gpu_preprocessing.rs`,
 `render_phase/mod.rs`): packed bins are reused while a phase's bins are unchanged;
 `NVF_KEEP_BINS=0` repacks. Test: `nvf-assets/tests/hidden_feedback.rs` (needs a GPU).

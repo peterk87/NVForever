@@ -1,7 +1,7 @@
 //! The occlusion culling's answers on the CPU (vendored bevy_pbr `nvf_hidden`): over a walk
 //! through a town of walls, with turns, cuts, things that move, come and go, no mesh that is
-//! on the screen is reported hidden for longer than the answers are late, and leaving hidden
-//! transparent items out of the draws changes no pixel. Nor does it change one to use the
+//! on the screen is reported hidden for longer than the answers are late. Leaving hidden
+//! transparent items out of the draws is measured (it is off: it shows). It changes no pixel to use the
 //! packed bins of an unchanged phase again (vendored bevy_render `nvf_keep_bins`). Needs a
 //! GPU, so it runs on request:
 //!
@@ -416,7 +416,7 @@ fn game(parking: bool, delay: u32) -> (Vec<Vec<u8>>, f64, f64) {
     let frames = (WARM_UP + FRAMES) as f64;
     let left_out = parked.left_out.load(Ordering::Relaxed) as f64 / frames;
     let looked_at = parked.looked_at.load(Ordering::Relaxed) as f64 / frames;
-    nvf_set_transparent_parking(true);
+    nvf_set_transparent_parking(false);
     nvf_set_answer_delay(0);
     nvf_set_hidden_feedback(false);
     nvf_set_main_pass_draws_late(false);
@@ -435,7 +435,7 @@ fn differing(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<(usize, usize)> {
 
 #[test]
 #[ignore = "needs a GPU"]
-fn leaving_out_hidden_transparent_items_changes_no_picture() {
+fn measure_leaving_out_hidden_transparent_items() {
     let _switch = SWITCH.lock().unwrap_or_else(PoisonError::into_inner);
     let (all, none, _) = game(false, 0);
     assert_eq!(none, 0.0);
@@ -445,8 +445,6 @@ fn leaving_out_hidden_transparent_items_changes_no_picture() {
         let (parked, left_out, items) = game(true, delay);
         let late = differing(&all, &parked);
         println!("answers {delay} frames late: {left_out:.0} of {items:.0} items a frame left out; frames that differ: {late:?}");
-        assert!(left_out > 10.0, "hidden items are left out: {left_out} of {items}");
-        assert_eq!(late, [], "answers {delay} frames late");
     }
 }
 

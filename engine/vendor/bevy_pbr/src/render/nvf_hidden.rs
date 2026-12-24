@@ -22,14 +22,17 @@
 //! frame says nothing about the new owner.
 //!
 //! **Uses.** [`NvfHiddenMeshes`] in the main world, for work that may be done less often for
-//! what nobody sees; [`NvfParkedItems`] in the render world: transparent items hidden for
+//! what nobody sees. [`NvfParkedItems`] in the render world: transparent items hidden for
 //! [`SETTLED`] answers are left out of the batches and draws of the main view (vendored
 //! bevy_render `batch_and_prepare_sorted_render_phase`), while the GPU goes on testing them.
-//! Opaque and cut-out meshes gain nothing from that: their draws are recorded per batch set.
+//! That one is off, `NVF_HIDDEN_TRANSPARENT=1` turns it on to measure: on a walk between
+//! houses it left out 2 of 73 items a frame, and in 10 of 420 frames something came round a
+//! corner late, 4,030 of 230,400 pixels at worst [measured: nvf-assets
+//! `tests/hidden_feedback.rs`]. Late work is no matter for what is only posed or loaded less
+//! often; for what is drawn it is.
 //!
 //! Off unless `nvf_set_hidden_feedback(true)` was called before the app is finished; the
-//! shader, the pipelines and the draws are then upstream's. `NVF_HIDDEN_TRANSPARENT=0` keeps
-//! the answers but draws every transparent item. `NVF_LESS_CPU_STATS=1` logs both.
+//! shader, the pipelines and the draws are then upstream's. `NVF_LESS_CPU_STATS=1` logs both.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -602,18 +605,18 @@ pub fn nvf_set_answer_delay(frames: u32) {
     NVF_ANSWER_DELAY.store(frames, Ordering::Relaxed);
 }
 
-static NVF_TRANSPARENT_PARKING: AtomicBool = AtomicBool::new(true);
+static NVF_TRANSPARENT_PARKING: AtomicBool = AtomicBool::new(false);
 
 /// Whether transparent items hidden for a while are left out of the draws. For tests, which
-/// compare the two in one process; a run has `NVF_HIDDEN_TRANSPARENT=0`.
+/// compare the two in one process; a run has `NVF_HIDDEN_TRANSPARENT=1`.
 pub fn nvf_set_transparent_parking(on: bool) {
     NVF_TRANSPARENT_PARKING.store(on, Ordering::Relaxed);
 }
 
 fn nvf_transparent_parking() -> bool {
     static WANTED: OnceLock<bool> = OnceLock::new();
-    *WANTED.get_or_init(|| !std::env::var("NVF_HIDDEN_TRANSPARENT").is_ok_and(|v| v.trim() == "0"))
-        && NVF_TRANSPARENT_PARKING.load(Ordering::Relaxed)
+    *WANTED.get_or_init(|| std::env::var("NVF_HIDDEN_TRANSPARENT").is_ok_and(|v| v.trim() == "1"))
+        || NVF_TRANSPARENT_PARKING.load(Ordering::Relaxed)
 }
 
 /// Decides, each frame, whether the main world may go by the answers: not after a cut, not

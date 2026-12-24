@@ -158,7 +158,7 @@ fn texture(k: u32) -> Image {
     let texels = (0..16 * 16u32)
         .flat_map(|i| {
             let on = (i % 16 / (1 + k % 4) + i / 16 / 3) % 2 == 0;
-            [(40 * k) as u8, if on { 230 } else { 60 }, 255 - (30 * k) as u8, if on { 255 } else { 40 * k as u8 }]
+            [(40 * k) as u8, if on { 230 } else { 60 }, 255 - (30 * k) as u8, if on { 255 } else { (40 * k) as u8 }]
         })
         .collect();
     let size = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
