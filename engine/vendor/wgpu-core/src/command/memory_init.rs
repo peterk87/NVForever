@@ -156,6 +156,14 @@ pub(crate) fn fixup_discarded_surfaces<InitIter: Iterator<Item = TextureSurfaceD
 }
 
 impl BakedCommands {
+    /// NVForever, no empty command buffers (command/less_cpu.rs): whether
+    /// [`Self::initialize_buffer_memory`] or [`Self::initialize_texture_memory`] may record
+    /// anything.
+    pub(crate) fn has_init_actions(&self) -> bool {
+        !self.buffer_memory_init_actions.is_empty()
+            || !self.texture_memory_actions.init_actions.is_empty()
+    }
+
     // inserts all buffer initializations that are going to be needed for
     // executing the commands and updates resource init states accordingly
     pub(crate) fn initialize_buffer_memory(
@@ -297,6 +305,12 @@ impl BakedCommands {
 
             // TODO: Could we attempt some range collapsing here?
             for range in ranges.drain(..) {
+                #[cfg(all(debug_assertions, feature = "std"))]
+                super::less_cpu::record::add(|| super::less_cpu::record::Event::Clear {
+                    texture: texture_use.texture.tracker_index().as_usize() as u32,
+                    mips: range.mip_range.clone(),
+                    layers: range.layer_range.clone(),
+                });
                 let clear_result = clear_texture(
                     &texture_use.texture,
                     range,

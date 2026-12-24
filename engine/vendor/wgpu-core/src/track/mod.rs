@@ -100,11 +100,13 @@ mod buffer;
 mod metadata;
 mod query_set;
 mod range;
+pub(crate) mod settled;
 mod stateless;
 mod texture;
 
 use crate::{
     binding_model, command,
+    init_tracker::TextureInitTrackerAction,
     lock::{rank, Mutex},
     pipeline,
     resource::{self, Labeled, RawResourceAccess, ResourceErrorIdent, Trackable},
@@ -298,6 +300,15 @@ impl PendingTransition<wgt::TextureUses> {
         let layer_count = self.selector.layers.end - self.selector.layers.start;
         strict_assert_ne!(layer_count, 0);
 
+        #[cfg(all(debug_assertions, feature = "std"))]
+        command::less_cpu::record::add(|| command::less_cpu::record::Event::Transition {
+            texture: self.id,
+            mips: self.selector.mips.clone(),
+            layers: self.selector.layers.clone(),
+            from: self.usage.from,
+            to: self.usage.to,
+        });
+
         hal::TextureBarrier {
             texture,
             range: wgt::ImageSubresourceRange {
@@ -457,11 +468,14 @@ impl BindGroupStates {
     ///
     /// When this list of states is merged into a tracker, the memory
     /// accesses will be in a constant ascending order.
-    pub fn optimize(&mut self) {
+    ///
+    /// NVForever settled textures (track/settled.rs): sorts the bind group's texture init
+    /// actions as well, those of textures that can settle first.
+    pub fn optimize(&mut self, texture_init_actions: &mut [TextureInitTrackerAction]) {
         self.buffers.optimize();
         // Views are stateless, however, `TextureViewBindGroupState`
         // is special as it will be merged with other texture trackers.
-        self.views.optimize();
+        self.views.optimize(texture_init_actions);
         // Samplers and Tlas's are stateless and don't need to be optimized
         // since the tracker is never merged with any other tracker.
     }
@@ -575,6 +589,27 @@ impl<'a> UsageScope<'a> {
         unsafe {
             self.buffers.merge_bind_group(&bind_group.buffers)?;
             self.textures.merge_bind_group(&bind_group.views)?;
+        }
+
+        Ok(())
+    }
+
+    /// NVForever settled textures (track/settled.rs): [`Self::merge_bind_group`] for a render
+    /// pass, but the settled textures are left out and noted in `tracker`, the command
+    /// buffer's.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::merge_bind_group`].
+    pub unsafe fn merge_bind_group_unsettled(
+        &mut self,
+        bind_group: &Arc<binding_model::BindGroup>,
+        tracker: &mut Tracker,
+    ) -> Result<(), ResourceUsageCompatibilityError> {
+        unsafe {
+            self.buffers.merge_bind_group(&bind_group.used.buffers)?;
+            self.textures
+                .merge_bind_group_unsettled(bind_group, &mut tracker.textures)?;
         }
 
         Ok(())

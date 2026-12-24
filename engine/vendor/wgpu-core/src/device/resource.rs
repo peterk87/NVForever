@@ -2155,6 +2155,8 @@ impl Device {
             let mut views = texture.views.lock();
             views.push(Arc::downgrade(&view));
         }
+        // NVForever settled textures (track/settled.rs).
+        texture.settled.unsettle();
 
         Ok(view)
     }
@@ -3571,7 +3573,7 @@ impl Device {
             });
         }
 
-        used.optimize();
+        used.optimize(&mut texture_init_actions);
 
         hal_entries.sort_by_key(|entry| entry.binding);
         for (a, b) in hal_entries.iter().zip(hal_entries.iter().skip(1)) {

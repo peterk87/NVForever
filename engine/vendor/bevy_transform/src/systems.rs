@@ -52,15 +52,24 @@ pub fn sync_simple_transforms(
         Query<(Ref<Transform>, &mut GlobalTransform), (Without<ChildOf>, Without<Children>)>,
     )>,
     mut orphaned: RemovedComponents<ChildOf>,
+    #[cfg(feature = "multi_threaded")] dirty_children: Option<Res<NvfDirtyChildren>>,
 ) {
     // Update changed entities.
     #[cfg(feature = "multi_threaded")]
-    query
-        .p0()
-        .par_iter_mut()
-        .for_each(|(transform, mut global_transform)| {
+    {
+        let place = |(transform, mut global_transform): (&Transform, Mut<GlobalTransform>)| {
             *global_transform = GlobalTransform::from(*transform);
-        });
+        };
+        let mut changed = query.p0();
+        // NVForever: a few thousand rows are read sooner than the pool's workers wake, and a
+        // thread that waits for the pool may be handed the render thread's queued work.
+        let few = changed.iter().size_hint().1.is_some_and(|rows| rows <= NVF_SMALL_WORLD);
+        if few && dirty_children.is_some_and(|dirty| dirty.on) {
+            changed.iter_mut().for_each(place);
+        } else {
+            changed.par_iter_mut().for_each(place);
+        }
+    }
     #[cfg(not(feature = "multi_threaded"))]
     query
         .p0()
@@ -102,6 +111,143 @@ impl StaticTransformOptimizations {
     }
 }
 
+/// NVForever: worlds with at most this many rows are walked by the calling thread alone.
+#[cfg(feature = "multi_threaded")]
+const NVF_SMALL_WORLD: usize = 30_000;
+
+/// NVForever: which children of each parent the last [`mark_dirty_trees`] found dirty.
+///
+/// A cell of the game world is one parent with hundreds of children, nearly all of which never
+/// move. When one did, [`propagate_parent_transforms`] visited all of them, and multiplied them
+/// all as well when the parent was a root. The mark pass walks from every changed entity up to its
+/// root already, so it writes down here which child it came from, and the propagation follows
+/// these lists below a parent that did not move itself.
+///
+/// The lists are used only when exactly one complete mark pass ran since the last propagation.
+/// Otherwise (more than [`NVF_SMALL_WORLD`] rows, the static optimization disabled, systems run
+/// out of order) every child is visited as before.
+///
+/// One difference remains: a [`GlobalTransform`] that somebody else wrote below a parent that
+/// does not move used to be put right as soon as anything else in the same tree moved. Now it is
+/// put right when the entity itself or a parent of it moves. The same holds for a [`Transform`]
+/// written without change detection.
+#[cfg(feature = "multi_threaded")]
+#[derive(Resource, Debug)]
+pub struct NvfDirtyChildren {
+    /// Off: every child is visited, as Bevy does.
+    pub on: bool,
+    /// Count and time into `stats`.
+    pub measure: bool,
+    /// What the passes did since somebody last took this.
+    pub stats: NvfDirtyChildrenStats,
+    /// By entity index: where the entity's list starts in `links`, plus one. 0 is an empty list.
+    first: alloc::vec::Vec<u32>,
+    /// A dirty child, and where the list goes on (plus one).
+    links: alloc::vec::Vec<(Entity, u32)>,
+    /// The entries of `first` in use, so that only they are cleared.
+    parents: alloc::vec::Vec<u32>,
+    state: NvfDirtyLists,
+}
+
+#[cfg(feature = "multi_threaded")]
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum NvfDirtyLists {
+    /// The propagation has used the lists; the next mark pass starts new ones.
+    Used,
+    /// The lists hold everything that is dirty since the last propagation.
+    Complete,
+    /// Something is missing from them.
+    Incomplete,
+}
+
+/// NVForever: what [`NvfDirtyChildren`] saved.
+#[cfg(feature = "multi_threaded")]
+#[derive(Debug, Default)]
+pub struct NvfDirtyChildrenStats {
+    /// Propagations counted here.
+    pub frames: u32,
+    /// Propagations that could not use the lists.
+    pub whole: u32,
+    /// Children visited.
+    pub visited: core::sync::atomic::AtomicU64,
+    /// Children passed by because their parent did not move and they were not in its list.
+    pub passed_by: core::sync::atomic::AtomicU64,
+    /// Time in [`mark_dirty_trees`] and [`propagate_parent_transforms`], in nanoseconds.
+    pub mark_ns: u64,
+    /// See `mark_ns`.
+    pub propagate_ns: u64,
+    /// The slowest propagation, in nanoseconds.
+    pub worst_ns: u64,
+}
+
+#[cfg(feature = "multi_threaded")]
+impl NvfDirtyChildren {
+    /// Lists that are used, or not (`on`).
+    pub fn new(on: bool) -> Self {
+        Self {
+            on,
+            measure: false,
+            stats: Default::default(),
+            first: Default::default(),
+            links: Default::default(),
+            parents: Default::default(),
+            state: NvfDirtyLists::Used,
+        }
+    }
+
+    /// On, unless `NVF_DIRTY_CHILDREN=0`. `NVF_LESS_CPU_STATS=1` measures.
+    pub fn from_env() -> Self {
+        let is = |name: &str, value: &str| std::env::var(name).is_ok_and(|v| v.trim() == value);
+        Self { measure: is("NVF_LESS_CPU_STATS", "1"), ..Self::new(!is("NVF_DIRTY_CHILDREN", "0")) }
+    }
+
+    /// Starts the lists of a new mark pass.
+    fn start(&mut self) {
+        for parent in self.parents.drain(..) {
+            self.first[parent as usize] = 0;
+        }
+        self.links.clear();
+        // Two mark passes without a propagation between them: this one does not find again
+        // what the one before it found.
+        self.state = match self.state {
+            NvfDirtyLists::Used => NvfDirtyLists::Complete,
+            _ => NvfDirtyLists::Incomplete,
+        };
+    }
+
+    /// Adds `child` to the list of `parent`. The mark pass comes by each child once.
+    #[inline]
+    fn add(&mut self, parent: Entity, child: Entity) {
+        let index = parent.index_u32();
+        if index as usize >= self.first.len() {
+            self.first.resize(index as usize + 1, 0);
+        }
+        let first = &mut self.first[index as usize];
+        if *first == 0 {
+            self.parents.push(index);
+        }
+        self.links.push((child, *first));
+        *first = self.links.len() as u32;
+    }
+
+    /// Whether any child of `parent` is dirty.
+    #[inline]
+    fn any(&self, parent: Entity) -> bool {
+        self.first.get(parent.index_u32() as usize).is_some_and(|&first| first != 0)
+    }
+
+    /// The dirty children of `parent`, each once.
+    #[inline]
+    fn of(&self, parent: Entity) -> impl Iterator<Item = Entity> + '_ {
+        let mut next = self.first.get(parent.index_u32() as usize).copied().unwrap_or(0);
+        core::iter::from_fn(move || {
+            let (child, after) = *self.links.get(next.checked_sub(1)? as usize)?;
+            next = after;
+            Some(child)
+        })
+    }
+}
+
 /// Optimization for static scenes.
 ///
 /// Propagates a "dirty bit" up the hierarchy towards ancestors. Transform propagation can ignore
@@ -128,6 +274,7 @@ pub fn mark_dirty_trees(
     #[cfg(feature = "multi_threaded")] mut traversal_channels: Local<
         bevy_utils::BufferedChannel<Entity>,
     >,
+    #[cfg(feature = "multi_threaded")] mut dirty_children: Option<ResMut<NvfDirtyChildren>>,
 ) {
     if !static_optimizations.is_enabled() {
         return;
@@ -170,11 +317,18 @@ pub fn mark_dirty_trees(
         #[cfg(feature = "trace")]
         use tracing::{info_span, Instrument};
 
+        let mut dirty_children = dirty_children.as_deref_mut();
+        let started = dirty_children.as_ref().filter(|d| d.measure).map(|_| std::time::Instant::now());
+        let mut lists = dirty_children.as_deref_mut().filter(|d| d.on);
+        if let Some(lists) = &mut lists {
+            lists.start();
+        }
+
         // Small hierarchies fit in one pass. Avoid worker startup and two
         // channels per leaf. The query upper bound includes every matching
         // table row before change filtering, without inspecting any ticks.
         let pending = changed.iter();
-        if pending.size_hint().1.is_some_and(|rows| rows <= 30_000) {
+        if pending.size_hint().1.is_some_and(|rows| rows <= NVF_SMALL_WORLD) {
             for entity in orphaned.read() {
                 if let Ok((mut tree, _)) = transforms.get_mut(entity) {
                     tree.set_changed();
@@ -200,12 +354,23 @@ pub fn mark_dirty_trees(
                     Err(_) => parents.get(entity).ok(),
                 };
                 let Some(parent) = parent else { break };
+                // NVForever: the propagation comes down the same way (`NvfDirtyChildren`).
+                if let Some(lists) = &mut lists {
+                    lists.add(parent.parent(), entity);
+                }
                 entity = parent.parent();
             });
             for word in shared_bitset.iter_mut() {
                 *word.get_mut() = 0;
             }
+            if let (Some(dirty), Some(started)) = (dirty_children, started) {
+                dirty.stats.mark_ns += started.elapsed().as_nanos() as u64;
+            }
             return;
+        }
+        // NVForever: the workers below do not keep lists.
+        if let Some(lists) = lists {
+            lists.state = NvfDirtyLists::Incomplete;
         }
 
         ComputeTaskPool::get().scope(|scope| {
@@ -518,7 +683,7 @@ mod serial {
 mod parallel {
     use crate::prelude::*;
     // TODO: this implementation could be used in no_std if there are equivalents of these.
-    use crate::systems::StaticTransformOptimizations;
+    use crate::systems::{NvfDirtyChildren, NvfDirtyLists, StaticTransformOptimizations};
     use alloc::{sync::Arc, vec::Vec};
     use bevy_ecs::{entity::UniqueEntitySlice, prelude::*, system::lifetimeless::Read};
     use bevy_tasks::{ComputeTaskPool, TaskPool};
@@ -537,29 +702,72 @@ mod parallel {
     /// [`mark_dirty_trees`](super::mark_dirty_trees).
     pub fn propagate_parent_transforms(
         mut queue: Local<WorkQueue>,
-        mut roots: Query<
-            (
-                Entity,
-                Ref<Transform>,
-                &mut GlobalTransform,
-                &Children,
-                Ref<TransformTreeChanged>,
-            ),
-            Without<ChildOf>,
-        >,
+        mut roots: RootQuery,
         nodes: NodeQuery,
         static_optimizations: Res<StaticTransformOptimizations>,
+        mut dirty_children: Option<ResMut<NvfDirtyChildren>>,
     ) {
-        // Process roots in parallel, seeding the work queue
-        roots.par_iter_mut().for_each_init(
-            || queue.local_queue.borrow_local_mut(),
-            |outbox, (parent, transform, mut parent_transform, children, transform_tree)| {
+        // NVForever: the lists of dirty children, if they can be relied on (`NvfDirtyChildren`).
+        let started = dirty_children.as_ref().filter(|d| d.measure).map(|_| std::time::Instant::now());
+        let dirty = dirty_children.as_deref().filter(|d| {
+            d.on && d.state == NvfDirtyLists::Complete && static_optimizations.is_enabled()
+        });
+        let whole = dirty.is_none();
+        propagate(&mut queue, &mut roots, &nodes, &static_optimizations, dirty);
+        if let Some(dirty) = &mut dirty_children {
+            dirty.state = NvfDirtyLists::Used;
+            if let Some(started) = started {
+                let ns = started.elapsed().as_nanos() as u64;
+                dirty.stats.frames += 1;
+                dirty.stats.whole += u32::from(whole);
+                dirty.stats.propagate_ns += ns;
+                dirty.stats.worst_ns = dirty.stats.worst_ns.max(ns);
+            }
+        }
+    }
+
+    /// Alias for the query of the hierarchy's roots.
+    type RootQuery<'w, 's> = Query<
+        'w,
+        's,
+        (
+            Entity,
+            Ref<'static, Transform>,
+            &'static mut GlobalTransform,
+            &'static Children,
+            Ref<'static, TransformTreeChanged>,
+        ),
+        Without<ChildOf>,
+    >;
+
+    fn propagate(
+        queue: &mut WorkQueue,
+        roots: &mut RootQuery,
+        nodes: &NodeQuery,
+        static_optimizations: &StaticTransformOptimizations,
+        dirty: Option<&NvfDirtyChildren>,
+    ) {
+        let place_root =
+            |outbox: &mut Vec<Entity>,
+             (parent, transform, mut parent_transform, children, transform_tree): (
+                Entity,
+                Ref<Transform>,
+                Mut<GlobalTransform>,
+                &Children,
+                Ref<TransformTreeChanged>,
+            )| {
                 if static_optimizations.is_enabled() && !transform_tree.is_changed() {
                     // Early exit if the subtree is static and the optimization is enabled.
                     return;
                 }
 
-                *parent_transform = GlobalTransform::from(*transform);
+                let placed = GlobalTransform::from(*transform);
+                // NVForever: a root is written, and so marked changed, whenever anything below
+                // it is dirty. Its children have to follow only when that moves it, or when
+                // somebody else moved it since the last propagation.
+                let parent_moved =
+                    dirty.is_none() || parent_transform.is_changed() || *parent_transform != placed;
+                *parent_transform = placed;
 
                 // SAFETY: the parent entities passed into this function are taken from iterating
                 // over the root entity query. Queries iterate over disjoint entities, preventing
@@ -569,11 +777,13 @@ mod parallel {
                     propagate_descendants_unchecked(
                         parent,
                         parent_transform,
+                        parent_moved,
                         children,
-                        &nodes,
+                        nodes,
                         outbox,
-                        &queue,
-                        &static_optimizations,
+                        queue,
+                        static_optimizations,
+                        dirty,
                         // Need to revisit this single-max-depth by profiling more representative
                         // scenes. It's possible that it is actually beneficial to go deep into the
                         // hierarchy to build up a good task queue before starting the workers.
@@ -583,18 +793,31 @@ mod parallel {
                         1,
                     );
                 }
-            },
-        );
+            };
+        // NVForever: with few dirty entities this thread is done before the pool's workers wake.
+        if dirty.is_some_and(|dirty| dirty.links.len() <= NVF_FEW_DIRTY) {
+            let mut outbox = queue.local_queue.borrow_local_mut();
+            for root in roots.iter_mut() {
+                place_root(&mut outbox, root);
+            }
+        } else {
+            // Process roots in parallel, seeding the work queue
+            roots.par_iter_mut().for_each_init(
+                || queue.local_queue.borrow_local_mut(),
+                |outbox, root| place_root(outbox, root),
+            );
+        }
         // Send all tasks in thread local outboxes *after* roots are processed to reduce the total
         // number of channel sends by avoiding sending partial batches.
         let sent = queue.send_batches();
         if sent == 0 {
             return; // No work, don't bother spawning any tasks
         }
+        let queue = &*queue;
 
         // NVForever (#4790) [design]: single batch runs inline without waking ComputeTaskPool workers.
         if sent == 1 {
-            propagation_worker(&queue, &nodes, &static_optimizations);
+            propagation_worker(queue, nodes, static_optimizations, dirty);
             return;
         }
 
@@ -604,11 +827,14 @@ mod parallel {
         let extra_workers = (sent - 1).min(task_pool.thread_num().saturating_sub(1)).min(4);
         task_pool.scope(|s| {
             (0..extra_workers).for_each(|_| {
-                s.spawn(async { propagation_worker(&queue, &nodes, &static_optimizations) });
+                s.spawn(async { propagation_worker(queue, nodes, static_optimizations, dirty) });
             });
-            propagation_worker(&queue, &nodes, &static_optimizations);
+            propagation_worker(queue, nodes, static_optimizations, dirty);
         });
     }
+
+    /// NVForever: with at most this many dirty entities the roots are walked by one thread.
+    const NVF_FEW_DIRTY: usize = 4096;
 
     /// A parallel worker that will consume processed parent entities from the queue, and push
     /// children to the queue once it has propagated their [`GlobalTransform`].
@@ -617,6 +843,7 @@ mod parallel {
         queue: &WorkQueue,
         nodes: &NodeQuery,
         static_optimizations: &StaticTransformOptimizations,
+        dirty: Option<&NvfDirtyChildren>,
     ) {
         #[cfg(feature = "trace")]
         let _span = tracing::info_span!("transform propagation worker").entered();
@@ -675,14 +902,17 @@ mod parallel {
                 unsafe {
                     let (_, (_, p_global_transform, _), (p_children, _)) =
                         nodes.get_unchecked(parent).unwrap();
+                    let p_moved = p_global_transform.is_changed();
                     propagate_descendants_unchecked(
                         parent,
                         p_global_transform,
+                        p_moved,
                         p_children.unwrap(), // All entities in the queue should have children
                         nodes,
                         &mut outbox,
                         queue,
                         static_optimizations,
+                        dirty,
                         // Only affects performance. Trees deeper than this will still be fully
                         // propagated, but the work will be broken into multiple tasks. This number
                         // was chosen to be larger than any reasonable tree depth, while not being
@@ -719,45 +949,82 @@ mod parallel {
     unsafe fn propagate_descendants_unchecked(
         parent: Entity,
         p_global_transform: Mut<GlobalTransform>,
+        p_moved: bool,
         p_children: &Children,
         nodes: &NodeQuery,
         outbox: &mut Vec<Entity>,
         queue: &WorkQueue,
         static_optimizations: &StaticTransformOptimizations,
+        dirty: Option<&NvfDirtyChildren>,
         max_depth: usize,
     ) {
         // Create mutable copies of the input variables, used for iterative depth-first traversal.
-        let (mut parent, mut p_global_transform, mut p_children) =
-            (parent, p_global_transform, p_children);
+        let (mut parent, mut p_global_transform, mut p_moved, mut p_children) =
+            (parent, p_global_transform, p_moved, p_children);
+        // NVForever: counted here and added once, only while somebody measures.
+        let (mut visited, mut passed_by) = (0, 0);
 
         // See the optimization note at the end to understand why this loop is here.
         for depth in 1..=max_depth {
-            // Safety: traversing the entity tree from the roots, we assert that the childof and
-            // children pointers match in both directions (see assert below) to ensure the hierarchy
-            // does not have any cycles. Because the hierarchy does not have cycles, we know we are
-            // visiting disjoint entities in parallel, which is safe.
-            #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
-            let children_iter = unsafe {
-                nodes.iter_many_unique_unsafe(UniqueEntitySlice::from_slice_unchecked(p_children))
-            }
-            .matched();
-
             let mut last_child = None;
-            // Keep the query tuple in this loop. Passing it through filter_map
+            // Keep the query tuple in these loops. Passing it through filter_map
             // and Vec::extend can leave a separate call for every child.
-            let parent_changed = p_global_transform.is_changed();
-            let visit_all = !static_optimizations.is_enabled() || parent_changed;
-            for (child, (transform, mut global_transform, tree), (children, child_of)) in
-                children_iter
-            {
-                if !visit_all && !tree.is_changed() {
-                    continue;
+            macro_rules! place {
+                ($child:ident, $transform:ident, $global_transform:ident, $children:ident) => {
+                    visited += 1;
+                    $global_transform.set_if_neq(p_global_transform.mul_transform(*$transform));
+                    if let Some(children) = $children {
+                        // NVForever: nothing changes below a child that stays where it was and
+                        // has no dirty children. Without the lists only a visit can tell.
+                        if dirty.is_none_or(|d| $global_transform.is_changed() || d.any($child)) {
+                            last_child = Some(($child, $global_transform, children));
+                            outbox.push($child);
+                        }
+                    }
+                };
+            }
+
+            let visit_all = !static_optimizations.is_enabled() || p_moved;
+            if let Some(dirty) = dirty.filter(|_| !visit_all) {
+                // NVForever: the parent stays, so only the children on its list can move.
+                for child in dirty.of(parent) {
+                    // SAFETY: a child is on one list once, and only this call follows the list of
+                    // `parent` (see the safety rules above). A child whose `ChildOf` names another
+                    // entity would be somebody else's to visit, and is left alone.
+                    #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
+                    let node = unsafe { nodes.get_unchecked(child) };
+                    let Ok((child, (transform, mut global_transform, _), (children, child_of))) =
+                        node
+                    else {
+                        continue;
+                    };
+                    if child_of.parent() != parent {
+                        continue;
+                    }
+                    place!(child, transform, global_transform, children);
+                    passed_by -= 1;
                 }
-                assert_eq!(child_of.parent(), parent);
-                global_transform.set_if_neq(p_global_transform.mul_transform(*transform));
-                if let Some(children) = children {
-                    last_child = Some((child, global_transform, children));
-                    outbox.push(child);
+                passed_by += p_children.len() as i64;
+            } else {
+                // Safety: traversing the entity tree from the roots, we assert that the childof and
+                // children pointers match in both directions (see assert below) to ensure the
+                // hierarchy does not have any cycles. Because the hierarchy does not have cycles, we
+                // know we are visiting disjoint entities in parallel, which is safe.
+                #[expect(unsafe_code, reason = "Mutating disjoint entities in parallel")]
+                let children_iter = unsafe {
+                    nodes.iter_many_unique_unsafe(UniqueEntitySlice::from_slice_unchecked(
+                        p_children,
+                    ))
+                }
+                .matched();
+                for (child, (transform, mut global_transform, tree), (children, child_of)) in
+                    children_iter
+                {
+                    if !visit_all && !tree.is_changed() {
+                        continue;
+                    }
+                    assert_eq!(child_of.parent(), parent);
+                    place!(child, transform, global_transform, children);
                 }
             }
 
@@ -770,6 +1037,7 @@ mod parallel {
             if let Some(last_child) = last_child {
                 // Overwrite parent data with children, and loop to iterate through descendants.
                 (parent, p_global_transform, p_children) = last_child;
+                p_moved = p_global_transform.is_changed();
                 outbox.pop();
 
                 // Send chunks during traversal. This allows sharing tasks with other threads before
@@ -778,6 +1046,10 @@ mod parallel {
                     WorkQueue::send_batches_with(&queue.sender, outbox);
                 }
             }
+        }
+        if let Some(dirty) = dirty.filter(|dirty| dirty.measure) {
+            dirty.stats.visited.fetch_add(visited, Ordering::Relaxed);
+            dirty.stats.passed_by.fetch_add(passed_by.max(0) as u64, Ordering::Relaxed);
         }
     }
 
@@ -852,6 +1124,9 @@ mod parallel {
         }
     }
 }
+
+#[cfg(all(test, feature = "multi_threaded"))]
+mod nvf_dirty_children_tests;
 
 #[cfg(test)]
 mod test {

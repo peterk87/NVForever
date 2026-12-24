@@ -14,6 +14,7 @@
 //!   clouds, distant ridges, and the physical sky horizon converge seamlessly.
 
 use crate::atmo_luts::{AtmoLutState, ATMO_H0};
+use crate::extract_on_change;
 use crate::fly::FlyCam;
 use crate::sky::SkyState;
 use bevy::asset::{embedded_asset, load_internal_asset, uuid_handle};
@@ -129,10 +130,14 @@ impl Plugin for PhysicalAerialPlugin {
         );
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+        if extract_on_change::is_on() {
+            render_app.add_systems(ExtractSchedule, extract_physical_aerial::<true>);
+        } else {
+            render_app.add_systems(ExtractSchedule, extract_physical_aerial::<false>);
+        }
         render_app
             .init_resource::<ExtractedPhysicalAerial>()
             .add_systems(RenderStartup, init_physical_aerial_gpu)
-            .add_systems(ExtractSchedule, extract_physical_aerial)
             .add_systems(Render, prepare_physical_aerial.in_set(RenderSystems::PrepareResources))
             .add_systems(
                 Core3d,
@@ -411,11 +416,13 @@ fn init_physical_aerial_gpu(
     });
 }
 
-fn extract_physical_aerial(
+/// `ON_CHANGE`: a view that has these very bindings keeps them (extract_on_change.rs); the buffer
+/// is another one when it was made again, and all three are when the device was.
+fn extract_physical_aerial<const ON_CHANGE: bool>(
     mut commands: Commands,
     main: Extract<Option<Res<MainPhysicalAerial>>>,
     cams: Extract<Query<RenderEntity, With<FlyCam>>>,
-    bound: Query<Entity, With<NvfAerialLutBindings>>,
+    bound: Query<(Entity, &NvfAerialLutBindings)>,
     gpu: Option<Res<PhysicalAerialGpu>>,
     mut extracted: ResMut<ExtractedPhysicalAerial>,
 ) {
@@ -425,29 +432,29 @@ fn extract_physical_aerial(
     };
     extracted.active = main.active;
     extracted.uniform = main.uniform;
-    extracted.atmo_lut = main.atmo_lut.clone();
+    extract_on_change::hold(&mut extracted.atmo_lut, &main.atmo_lut);
 
     let Some(gpu) = gpu else { return };
-    let buffer = gpu.uniform.buffer().cloned();
     // Bound as soon as the table is wanted, not only once it was computed (#8802): the
     // bindings are part of every lit pipeline's key (`MeshPipelineKey::NVF_AERIAL_LUT`), and a
     // camera that got them a few frames into a load had the whole lit set built twice, once
     // without the def and once with it. Until the table holds a march the uniform says so
     // ([`uniform_for_frame`]) and the shaders leave the surface as it is.
     if main.active {
-        if let Some(buf) = buffer {
-            let bindings = NvfAerialLutBindings {
-                uniform: buf,
-                texture: gpu.lut_view.clone(),
-                sampler: gpu.sampler.clone(),
-            };
+        if let Some(buf) = gpu.uniform.buffer() {
             for e in &cams {
-                commands.entity(e).try_insert(bindings.clone());
+                let same = |held: &NvfAerialLutBindings| held.uniform.id() == buf.id() && held.texture.id() == gpu.lut_view.id() && held.sampler.id() == gpu.sampler.id();
+                if ON_CHANGE && bound.get(e).is_ok_and(|(_, held)| same(held)) {
+                    extract_on_change::left_out();
+                    continue;
+                }
+                commands.entity(e).try_insert(NvfAerialLutBindings { uniform: buf.clone(), texture: gpu.lut_view.clone(), sampler: gpu.sampler.clone() });
+                extract_on_change::made();
             }
             return;
         }
     }
-    for e in &bound {
+    for (e, _) in &bound {
         commands.entity(e).try_remove::<NvfAerialLutBindings>();
     }
 }
@@ -696,5 +703,72 @@ mod tests {
         assert!(effective_km_per_unit(20_000.0) > AERIAL_KM_PER_UNIT);
         assert!(effective_km_per_unit(300_000.0) < AERIAL_KM_PER_UNIT);
         assert_eq!(effective_km_per_unit(0.0), AERIAL_KM_PER_UNIT);
+    }
+
+    /// A view keeps the bindings it has while they are the same, gets the new ones in the frame
+    /// the buffer or the volume is another, and loses them when the volume is not drawn.
+    #[test]
+    fn the_views_bindings_are_put_on_when_they_differ() {
+        use crate::extract_on_change::test_worlds::{app, render_entity, render_world, written};
+        use bevy::tasks::block_on;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::NOOP,
+            flags: wgpu::InstanceFlags::default(),
+            memory_budget_thresholds: default(),
+            display: None,
+            backend_options: wgpu::BackendOptions { noop: wgpu::NoopBackendOptions { enable: true, ..default() }, ..default() },
+        });
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).expect("the no-op adapter");
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..default() })).expect("the no-op device");
+        let device = RenderDevice::from(device);
+        let queue = RenderQueue::new(queue);
+        let gpu = || {
+            let mut uniform = UniformBuffer::from(PhysicalAerialUniform::default());
+            uniform.write_buffer(&device, &queue);
+            let volume = device.create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D3,
+                format: TextureFormat::Rgba16Float,
+                usage: TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            PhysicalAerialGpu {
+                uniform,
+                lut_view: volume.create_view(&TextureViewDescriptor::default()),
+                sampler: device.create_sampler(&SamplerDescriptor::default()),
+                compute_layout: cloud_aerial_layout(),
+                compute_pipeline: CachedComputePipelineId::INVALID,
+                cloud_layout: cloud_aerial_layout(),
+                cloud_group: None,
+                ready: true,
+            }
+        };
+        let mut app = app();
+        app.insert_resource(MainPhysicalAerial { active: true, ..default() });
+        app.sub_app_mut(RenderApp).init_resource::<ExtractedPhysicalAerial>().insert_resource(gpu()).add_systems(ExtractSchedule, extract_physical_aerial::<true>);
+        let camera = app.world_mut().spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, bevy::render::sync_world::SyncToRenderWorld)).id();
+        app.update();
+        let view = render_entity(&app, camera);
+        let same = |app: &mut App| {
+            let world = render_world(app);
+            let (gpu, held) = (world.resource::<PhysicalAerialGpu>(), world.get::<NvfAerialLutBindings>(view).expect("bound"));
+            held.uniform.id() == gpu.uniform.buffer().expect("written").id() && held.texture.id() == gpu.lut_view.id() && held.sampler.id() == gpu.sampler.id()
+        };
+        assert!(same(&mut app), "put on in the first frame");
+        let first = written::<NvfAerialLutBindings>(&mut app, view);
+        app.world_mut().resource_mut::<MainPhysicalAerial>().uniform.sun_dir = Vec4::ONE;
+        app.update();
+        assert_eq!(written::<NvfAerialLutBindings>(&mut app, view), first, "the same buffer and volume: left as they are");
+        assert_eq!(render_world(&mut app).resource::<ExtractedPhysicalAerial>().uniform.sun_dir, Vec4::ONE, "the values go over every frame all the same");
+        render_world(&mut app).insert_resource(gpu());
+        assert!(!same(&mut app));
+        app.update();
+        assert!(same(&mut app), "the new ones, in the next extraction");
+        app.world_mut().resource_mut::<MainPhysicalAerial>().active = false;
+        app.update();
+        assert!(render_world(&mut app).get::<NvfAerialLutBindings>(view).is_none());
     }
 }

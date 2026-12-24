@@ -21,6 +21,7 @@
 //!   - `B`: cloud type selector (`0` stratus .. `0.5` cumulus .. `1` storm anvil)
 //!   - `A`: the cirrus veil
 
+use crate::extract_on_change::hold;
 use bevy::asset::{load_internal_asset, uuid_handle, RenderAssetUsages};
 use bevy::core_pipeline::{Core3d, Core3dSystems};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
@@ -4420,11 +4421,12 @@ fn extract_cloud_archetype(
     };
     extracted.active = main.active;
     extracted.uniform = main.uniform;
-    extracted.archetype_array = main.archetype_array.clone();
-    extracted.height_lut = main.height_lut.clone();
-    extracted.curl_map = main.curl_map.clone();
-    extracted.shape = main.shape.clone();
-    extracted.detail = main.detail.clone();
+    let extracted = &mut *extracted;
+    hold(&mut extracted.archetype_array, &main.archetype_array);
+    hold(&mut extracted.height_lut, &main.height_lut);
+    hold(&mut extracted.curl_map, &main.curl_map);
+    hold(&mut extracted.shape, &main.shape);
+    hold(&mut extracted.detail, &main.detail);
 }
 
 pub(crate) fn prepare_cloud_archetype(

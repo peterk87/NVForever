@@ -166,6 +166,10 @@ pub struct Crossing {
     pub most: (u32, u32),
     /// Seconds after E the watchdog last said what the black waits for (0: not yet).
     pub told: f32,
+    /// `Time::elapsed_secs` when the place entered was all in but for actors, which the black
+    /// waits for a little ([`Crossing::waits_for_actors`]), and the most there were.
+    pub actors_since: Option<f32>,
+    pub actors_most: u32,
     /// The game completed the door's activation already: a door a script activated, whose
     /// `Activate` moved the simulation's player and ran the arrival ([`Staged::cross_scripted`]);
     /// the swap only moves the engine's player.
@@ -174,7 +178,7 @@ pub struct Crossing {
 
 impl Crossing {
     fn new(link: DoorLink, mode: SwapMode, why: &'static str, now: f32) -> Crossing {
-        Crossing { link, mode, why, began: now, frames: 0, swapped: None, swap_frames: 0, drawn: None, late: None, most: (0, 0), told: 0.0, completed: false }
+        Crossing { link, mode, why, began: now, frames: 0, swapped: None, swap_frames: 0, drawn: None, late: None, most: (0, 0), told: 0.0, actors_since: None, actors_most: 0, completed: false }
     }
 
     /// Whether the screen is black for it: a held crossing, or a cut whose place turned out
@@ -191,7 +195,36 @@ impl Crossing {
     pub fn holds_world(&self) -> bool {
         self.black() && self.drawn.is_none()
     }
+
+    /// Whether the black stays up at `now` only for the `due` actors near the door not drawn
+    /// yet ([`ActorsDue`]), the place entered being in and drawn otherwise: they would be drawn
+    /// in its first frames in view, 5 to 10 ms each. For [`ACTORS_WAIT`] at most, from when it
+    /// first waited. A cut that shows its place at once never turns black for them.
+    pub fn waits_for_actors(&mut self, now: f32, due: u32) -> bool {
+        if !self.black() || !crate::frame_budget::door_hidden() || (due == 0 && self.actors_since.is_none()) {
+            return false;
+        }
+        let since = *self.actors_since.get_or_insert(now);
+        self.actors_most = self.actors_most.max(due);
+        if due > 0 && !self.actors_waited(now) {
+            return true;
+        }
+        if crate::frame_budget::less_cpu_stats() {
+            info!("less cpu, door black: {:.0} ms longer for {} actors near the door, {due} of them still to draw", (now - since) * 1000.0, self.actors_most);
+        }
+        false
+    }
+
+    /// Whether the black has waited for actors as long as it may: whatever their own drawing
+    /// asked for since (their materials' pipelines) does not hold it any longer.
+    pub fn actors_waited(&self, now: f32) -> bool {
+        self.actors_since.is_some_and(|since| now - since >= ACTORS_WAIT)
+    }
 }
+
+/// [design] Seconds a door's black waits at most for actors near the door
+/// ([`Crossing::waits_for_actors`]).
+pub const ACTORS_WAIT: f32 = 0.3;
 
 /// Whether the world's fights step this frame: not while a seamless door's crossing holds
 /// the game ([`Crossing::holds_world`]). A run condition, beside `coop_hold::world_steps`.
@@ -250,6 +283,14 @@ impl Staged {
     /// A crossing holds the game as a loading screen does ([`Crossing::holds_world`]).
     pub fn holds_world(&self) -> bool {
         self.crossing.as_ref().is_some_and(Crossing::holds_world)
+    }
+
+    /// Whether the frame at `now` (`Time<Real>::elapsed_secs`) is drawn at a crossing's full
+    /// black, so that no work in it shows: a held black that has come up ([`fade::FADE_OUT`]),
+    /// or any black after the swap, until the place entered is drawn. The loading jobs get
+    /// larger budgets then (`crate::frame_budget`).
+    pub fn full_black(&self, now: f32) -> bool {
+        self.crossing.as_ref().is_some_and(|c| c.holds_world() && (c.swapped.is_some() || now - c.began >= fade::FADE_OUT))
     }
 
     /// Whether `actor` stands in the staged place ([`swap::stands_in`]): its position is that
@@ -385,6 +426,12 @@ pub struct RenderWait {
     pub cells: u32,
 }
 
+/// The actors near the player in the current place that are to be drawn and are not yet, from
+/// nvforever each frame (`world::loading_gate`): a crossing's black waits for them a little
+/// ([`Crossing::waits_for_actors`]). 0 without a renderer.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActorsDue(pub u32);
+
 /// The actors whose bodies are drawn in the staged place (under nvforever's staged world
 /// root), by reference FormID. Written by nvforever only; read where drawn bodies would
 /// otherwise go into the current physics world (`crate::hitvol`'s volumes and blocks).
@@ -433,6 +480,7 @@ impl Plugin for SeamlessPlugin {
             .init_resource::<Staged>()
             .init_resource::<StagedRender>()
             .init_resource::<StagedArrivals>()
+            .init_resource::<ActorsDue>()
             .init_resource::<SwapCount>()
             .init_resource::<StagedActors>()
             .add_message::<StageEvent>()
@@ -459,7 +507,7 @@ impl Plugin for SeamlessPlugin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn frame(origin: [f32; 3], heading: f32) -> DoorFrame {
@@ -569,6 +617,55 @@ mod tests {
         assert_eq!(s.arrival_black(), Some(false), "a cut found not drawn");
         s.crossing = None;
         assert_eq!(s.arrival_black(), None);
+    }
+
+    /// The black hides a frame from when it has come up until the place entered is drawn, a cut's
+    /// late black too; not while it fades up or clears, nor a cut drawn at once.
+    #[test]
+    fn a_frame_is_hidden_only_at_full_black() {
+        let saloon = link(0x10, SALOON);
+        let mut s = staged(saloon, Phase::Loading);
+        assert!(!s.full_black(3.0), "no crossing");
+        s.cross(saloon, 3.0);
+        assert!(!s.full_black(3.0) && !s.full_black(3.0 + fade::FADE_OUT / 2.0), "fading up");
+        assert!(s.full_black(3.01 + fade::FADE_OUT));
+        s.crossing.as_mut().unwrap().swapped = Some(3.4);
+        assert!(s.full_black(3.4));
+        s.crossing.as_mut().unwrap().drawn = Some(3.9);
+        assert!(!s.full_black(3.95), "clearing");
+        let mut s = staged(saloon, Phase::Ready);
+        s.cross(saloon, 3.0);
+        s.crossing.as_mut().unwrap().swapped = Some(3.01);
+        assert!(!s.full_black(9.0), "a cut");
+        s.crossing.as_mut().unwrap().late = Some(3.04);
+        assert!(s.full_black(3.05), "a cut found not drawn");
+    }
+
+    /// A black waits for the actors near the door until they are drawn, 0.3 s at most from the
+    /// first frame that waited only for them, whatever comes up meanwhile. A cut never waits.
+    #[test]
+    fn a_black_waits_for_actors_a_little() {
+        let saloon = link(0x10, SALOON);
+        let held = || {
+            let mut s = staged(saloon, Phase::Loading);
+            s.cross(saloon, 3.0);
+            let mut c = s.crossing.unwrap();
+            c.swapped = Some(3.4);
+            c
+        };
+        let mut none = held();
+        assert!(!none.waits_for_actors(4.0, 0) && none.actors_since.is_none(), "nobody due: not a frame longer");
+        let mut drawn = held();
+        assert!(drawn.waits_for_actors(4.0, 3) && drawn.waits_for_actors(4.1, 1));
+        assert!(!drawn.waits_for_actors(4.12, 0), "all drawn");
+        let mut slow = held();
+        assert!(slow.waits_for_actors(4.0, 3) && !slow.actors_waited(4.29) && slow.waits_for_actors(4.29, 5));
+        assert!(slow.actors_waited(4.31) && !slow.waits_for_actors(4.31, 5), "0.3 s are over");
+        let mut s = staged(saloon, Phase::Ready);
+        s.cross(saloon, 3.0);
+        let mut cut = s.crossing.unwrap();
+        cut.swapped = Some(3.01);
+        assert!(!cut.waits_for_actors(3.1, 9), "a cut");
     }
 
     /// #5771: a crossing's door is staged at once only while it waits for its swap; once the

@@ -3817,6 +3817,8 @@ pub struct Game<'a> {
     empty_ref_traced: BTreeSet<(u32, u16)>,
     /// Game time of the next scan for actors whose package choice is due (`crate::ai`).
     pub(crate) package_scan_due: f64,
+    /// Which frame that scan runs in (`crate::ai`). Not saved.
+    pub(crate) package_scan: crate::ai::ScanFrames,
     /// Last periodic scan's fixed-level template answers, never saved.
     pub(crate) package_sources: crate::ai::PackageSources<'a>,
     /// Actors choosing their package now (`Game::select_package`): a condition of one
@@ -5232,6 +5234,7 @@ impl<'a> Game<'a> {
             stop_run: false,
             empty_ref_traced: BTreeSet::new(),
             package_scan_due: 0.0,
+            package_scan: Default::default(),
             package_sources: Default::default(),
             choosing_package: Vec::new(),
             softlock_seen: Default::default(),

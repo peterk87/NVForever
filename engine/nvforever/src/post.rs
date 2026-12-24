@@ -24,7 +24,7 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
 use bevy::render::render_resource::{
     BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FilterMode,
@@ -423,9 +423,9 @@ impl Plugin for PostPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "post.wesl");
         app.add_plugins((
-            ExtractComponentPlugin::<PostEffects>::default(),
+            crate::extract_on_change::ExtractInPlacePlugin::<PostEffects>::every_frame(),
             UniformComponentPlugin::<PostEffects>::default(),
-            ExtractComponentPlugin::<BrightPass>::default(),
+            crate::extract_on_change::ExtractInPlacePlugin::<BrightPass>::every_frame(),
             UniformComponentPlugin::<BrightPass>::default(),
         ))
         .add_systems(PostUpdate, (image_space_glow, sync_post_effects_preset));

@@ -37,7 +37,7 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, UniformComponentPlugin};
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
@@ -331,7 +331,7 @@ impl Plugin for ImageSpacePlugin {
         bevy::asset::embedded_asset!(app, "imagespace_blur.wesl");
         app.init_resource::<ScreenModifiers>()
             .add_plugins((
-                ExtractComponentPlugin::<ImageSpaceGrade>::default(),
+                crate::extract_on_change::ExtractInPlacePlugin::<ImageSpaceGrade>::every_frame(),
                 UniformComponentPlugin::<ImageSpaceGrade>::default(),
             ))
             // A modifier's sounds: before sfx plays them.

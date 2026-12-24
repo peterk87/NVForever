@@ -29,7 +29,7 @@ use crate::{
     resource_log,
     snatch::{SnatchGuard, Snatchable, Snatchable2},
     timestamp_normalization::TimestampNormalizationBindGroup,
-    track::{SharedTrackerIndexAllocator, TrackerIndex},
+    track::{settled::SettledMark, SharedTrackerIndexAllocator, TrackerIndex},
     weak_vec::WeakVec,
     Label, LabelHelpers, SubmissionIndex,
 };
@@ -1822,6 +1822,8 @@ pub struct Texture {
     pub(crate) views: Mutex<WeakVec<TextureView>>,
     // Bind groups that reference this texture. May contain duplicates.
     pub(crate) bind_groups: Mutex<WeakVec<BindGroup>>,
+    /// NVForever settled textures (track/settled.rs).
+    pub(crate) settled: SettledMark,
 }
 
 impl Texture {
@@ -1834,6 +1836,12 @@ impl Texture {
         clear_mode: TextureClearMode,
         init: bool,
     ) -> Self {
+        let settled = match inner {
+            TextureInner::Native { .. } => {
+                SettledMark::new(desc.usage, device.ordered_texture_usages)
+            }
+            TextureInner::Surface { .. } => SettledMark::never(),
+        };
         Texture {
             inner: Snatchable2::new(inner),
             device: device.clone(),
@@ -1856,6 +1864,7 @@ impl Texture {
             clear_mode: RwLock::new(rank::TEXTURE_CLEAR_MODE, clear_mode),
             views: Mutex::new(rank::TEXTURE_VIEWS, WeakVec::new()),
             bind_groups: Mutex::new(rank::TEXTURE_BIND_GROUPS, WeakVec::new()),
+            settled,
         }
     }
 
@@ -1881,6 +1890,7 @@ impl Texture {
             clear_mode: RwLock::new(rank::TEXTURE_CLEAR_MODE, TextureClearMode::None),
             views: Mutex::new(rank::TEXTURE_VIEWS, WeakVec::new()),
             bind_groups: Mutex::new(rank::TEXTURE_BIND_GROUPS, WeakVec::new()),
+            settled: SettledMark::never(),
         }
     }
 
@@ -2028,11 +2038,13 @@ impl Texture {
         let device = &self.device;
 
         let temp = {
-            let raw = match self
-                .inner
-                .snatch(&mut device.snatchable_lock.write())
-                .maybe_valid()
-            {
+            let inner = {
+                let mut guard = device.snatchable_lock.write();
+                // NVForever settled textures: under the same lock as the destruction.
+                self.settled.set_destroyed();
+                self.inner.snatch(&mut guard).maybe_valid()
+            };
+            let raw = match inner {
                 Some(TextureInner::Native { raw }) => raw,
                 Some(TextureInner::Surface { .. }) => {
                     return;
@@ -2077,6 +2089,13 @@ impl Texture {
 
         let mut life_lock = queue.lock_life();
         let last_submit_index = life_lock.get_texture_latest_submission_index(self);
+        #[cfg(all(debug_assertions, feature = "std"))]
+        crate::command::less_cpu::record::add(|| {
+            crate::command::less_cpu::record::Event::Destroy {
+                texture: self.tracker_index().as_usize() as u32,
+                waits: last_submit_index.is_some(),
+            }
+        });
         if let Some(last_submit_index) = last_submit_index {
             life_lock.schedule_resource_destruction(temp, last_submit_index);
         }

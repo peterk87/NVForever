@@ -121,6 +121,7 @@ use crate::fade::{self, Fading};
 use crate::full_detail::{self, covered, fades_out, hand_off, steps, FullDetailRing, Grid};
 use crate::graphics::Graphics;
 use crate::lod::{BlockContents, LodState};
+use crate::stream_pace::Job;
 use crate::world::{self, SpawnMode, StreamStats, Streamer, WorldData, WorldRoot};
 use bevy::camera::visibility::VisibilityRange;
 use bevy::light::NotShadowCaster;
@@ -1152,6 +1153,9 @@ pub fn stream(
         return;
     }
     let started = Instant::now();
+    if let Some(p) = pace.as_deref() {
+        p.reach(Job::DistantObjects);
+    }
     let centre = streamer.centre.filter(|_| streamer.interior.is_none());
     // Indoors (or the distant LOD off) with everything already gone: nothing to clean up.
     let empty = st.cells.is_empty() && st.spawning.is_empty() && st.dying.is_empty() && st.listing.is_empty() && st.listed.is_empty() && st.fitting.is_none();
@@ -1268,7 +1272,9 @@ pub fn stream(
     let behind_screen = loading.is_some_and(|l| l.unseen_frames());
     let loaded = streamer.radius;
     let complete = (-loaded..=loaded).all(|dx| (-loaded..=loaded).all(|dy| streamer.loaded.contains_key(&(centre.0 + dx, centre.1 + dy))));
-    let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen && ring.idle(centre, loaded);
+    let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen && ring.idle(centre, loaded)
+        // A frame with no room for the next piece starts none (stream_pace.rs).
+        && !pace.as_deref().is_some_and(|p| p.holds(Job::DistantObjects, || true));
     list_cells(&world, st, &want, centre, inner, idle && !streamer.ahead.busy(), &streamer.hide, &models.data.vfs, deadline);
     if !idle {
         st.want = want;

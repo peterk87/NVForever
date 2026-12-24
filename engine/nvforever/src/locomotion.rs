@@ -1200,8 +1200,9 @@ pub fn drive(
     mut lod_skipped: Option<ResMut<AnimLodSkipped>>,
     script: Option<Res<nvf_play::script::ScriptState>>,
     camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
-    vis_parts: Query<(&nvf_play::RefVisual, &ViewVisibility), With<nvf_play::hitvol::ActorBoundsCandidate>>,
-    mut visible_refs: Local<HashSet<u32>>,
+    vis_parts: Query<(Entity, &nvf_play::RefVisual, &ViewVisibility), With<nvf_play::hitvol::ActorBoundsCandidate>>,
+    (mut visible_refs, mut behind_refs): (Local<HashSet<u32>>, Local<HashSet<u32>>),
+    mut hidden: crate::gpu_feedback::HiddenActors,
     mut lod_frame: Local<u64>,
 ) {
     let t0 = std::time::Instant::now();
@@ -1210,6 +1211,7 @@ pub fn drive(
     if let Some(skipped) = lod_skipped.as_deref_mut() {
         skipped.refs.clear();
     }
+    let mut hidden = hidden.frame();
     let mut cam_positions: Vec<Vec3> = Vec::new();
     if nvf_anim_lod() {
         for cam in &camera {
@@ -1218,12 +1220,17 @@ pub fn drive(
     }
     if !cam_positions.is_empty() {
         visible_refs.clear();
-        for (rv, vis) in &vis_parts {
-            if vis.get() {
+        behind_refs.clear();
+        for (part, rv, vis) in &vis_parts {
+            // In the view, but maybe behind something (gpu_feedback.rs).
+            if vis.get() && hidden.hides(part) {
+                behind_refs.insert(rv.0);
+            } else if vis.get() {
                 visible_refs.insert(rv.0);
             }
         }
     }
+    hidden.meshes = None;
     let rt = script.as_deref().and_then(|s| s.rt.as_ref());
     let target_scale = kill_cam.as_deref().and_then(nvf_play::kill_cam::KillCam::target_scale).map(|(id, s)| (id.0, s));
     let mut items: Vec<_> = actors.iter_mut().collect();
@@ -1251,11 +1258,9 @@ pub fn drive(
                         || it.13
                         || !it.1.script_layers.is_empty()
                         || combat_or_dialogue;
-                    let visible = visible_refs.contains(&id);
-                    let dist = it.12.map_or(0.0, |g| {
-                        let p = g.translation();
-                        cam_positions.iter().map(|c| p.distance(*c)).fold(f32::INFINITY, f32::min)
-                    });
+                    let at = it.12.map(GlobalTransform::translation);
+                    let dist = at.map_or(0.0, |p| cam_positions.iter().map(|c| p.distance(*c)).fold(f32::INFINITY, f32::min));
+                    let visible = hidden.on_screen(visible_refs.contains(&id), at.is_some() && behind_refs.contains(&id), at.unwrap_or_default(), dist, !force_full);
                     let stride = anim_lod_stride(dist, visible, force_full, dt);
                     let became_visible = visible && !it.0.lod_was_visible;
                     let sample = anim_lod_should_sample(*lod_frame, id, stride, it.0.lod_posed, became_visible);

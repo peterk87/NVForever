@@ -5,7 +5,7 @@
 //! depth hid, and of those the ones this frame's depth let through again. The rest of the
 //! hidden ones were not drawn.
 
-use bevy_core_pipeline::core_3d::{AlphaMask3d, Opaque3d};
+use bevy_core_pipeline::core_3d::{AlphaMask3d, Opaque3d, Transparent3d};
 use bevy_ecs::prelude::*;
 use bevy_log::info;
 use bevy_render::{
@@ -55,9 +55,13 @@ pub(super) fn log_cull_stats(
         return;
     };
     const RECORD: u64 = size_of::<LatePreprocessWorkItemIndirectParameters>() as u64;
-    for (phase, name) in
-        [(TypeId::of::<Opaque3d>(), "opaque"), (TypeId::of::<AlphaMask3d>(), "cut-out")]
-    {
+    // The transparent ones cost the CPU a batch and often a draw each, unlike the others; the
+    // count has those in it that nvf_hidden.rs already leaves out of the draws.
+    for (phase, name) in [
+        (TypeId::of::<Opaque3d>(), "opaque"),
+        (TypeId::of::<AlphaMask3d>(), "cut-out"),
+        (TypeId::of::<Transparent3d>(), "transparent"),
+    ] {
         let (Some(buffers), Some(parameters)) =
             (instances.phase_instance_buffers.get(&phase), indirect.get(&phase))
         else {

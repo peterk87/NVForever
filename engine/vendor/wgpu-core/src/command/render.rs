@@ -16,6 +16,7 @@ use crate::{
     binding_model::{BindError, ImmediateUploadError},
     command::{
         bind::Binder,
+        less_cpu,
         memory_init::{fixup_discarded_surfaces, SurfacesInDiscardState, TextureSurfaceDiscard},
         pass::{self, flush_bindings_helper},
         pass_base, pass_try,
@@ -2722,6 +2723,28 @@ pub(super) fn encode_render_pass(
 
     let encoder = &mut parent_state.raw_encoder;
     let tracker = &mut parent_state.tracker;
+
+    // NVForever, no empty command buffers (command/less_cpu.rs): most passes use what the one
+    // before left in the right state, and then nothing goes in between.
+    if less_cpu::SKIP_EMPTY.is_on()
+        && pending_discard_init_fixups.is_empty()
+        && pending_query_resets.is_empty()
+        && device.indirect_validation.is_none()
+    {
+        if CommandEncoder::open_for_barriers_from_scope(
+            encoder,
+            "(wgpu internal) Pre Pass",
+            tracker,
+            &scope,
+            parent_state.snatch_guard,
+        )
+        .map_pass_err(pass_scope)?
+        {
+            encoder.close_and_swap().map_pass_err(pass_scope)?;
+        }
+        return Ok(());
+    }
+    less_cpu::TRANSITS.add(1);
 
     {
         let transit = encoder

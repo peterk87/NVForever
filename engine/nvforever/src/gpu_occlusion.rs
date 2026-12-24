@@ -17,6 +17,13 @@
 //!
 //! `NVF_OCCLUSION_STATS=1` logs how much is hidden (vendored bevy_pbr `nvf_cull_stats`).
 //!
+//! **The answers come back** [design]: with the culling on, the GPU also tells the CPU which
+//! meshes it found hidden (vendored bevy_pbr `nvf_hidden`: `NvfHiddenMeshes`, two or three
+//! frames late). Transparent items hidden for a while are then left out of the draws,
+//! hidden actors far from a fight are posed less often (gpu_feedback.rs) and hidden shapes
+//! ask for no sharper textures (texture_streaming.rs). [`HIDDEN_ENV`]`=0`: nothing is brought
+//! back and the shaders are as without it.
+//!
 //! The camera already has a depth prepass, which is all Bevy asks for. What it needs here:
 //! first-person shapes (the arms, the held weapon, the seen body) write a depth squeezed
 //! into [63/64, 1] that their bounding boxes do not describe (docs/design/first-person-depth.md),
@@ -27,6 +34,7 @@
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
 use bevy::core_pipeline::prepass::nvf_late_draws::nvf_set_main_pass_draws_late;
 use bevy::prelude::*;
+use bevy::render::batching::gpu_preprocessing::nvf_set_hidden_feedback;
 use std::sync::OnceLock;
 
 /// The settings key of the Occlusion culling row.
@@ -43,6 +51,9 @@ pub const ENV: &str = "NVF_OCCLUSION_CULLING";
 
 /// The test aid that keeps Bevy's late prepass (`1`), to compare.
 pub const LATE_PREPASS_ENV: &str = "NVF_OCCLUSION_LATE_PREPASS";
+
+/// `0`: the answers of the culling are not brought back to the CPU (module notes).
+pub const HIDDEN_ENV: &str = "NVF_HIDDEN";
 
 /// The run's state (module notes), decided once.
 static RUN: OnceLock<bool> = OnceLock::new();
@@ -103,6 +114,8 @@ impl Plugin for GpuOcclusionPlugin {
         let late_prepass = std::env::var(LATE_PREPASS_ENV).is_ok_and(|v| v.trim() == "1");
         // Before any pipeline is made: the materials' depth test depends on it.
         nvf_set_main_pass_draws_late(on && !late_prepass);
+        // As early: the culling's pipelines and bindings depend on it.
+        nvf_set_hidden_feedback(on && !std::env::var(HIDDEN_ENV).is_ok_and(|v| v.trim() == "0"));
         app.add_systems(Startup, move || {
             info!("occlusion culling: {}", match (on, late_prepass) {
                 (false, _) => "off",

@@ -128,6 +128,7 @@ pub mod observe_job;
 pub mod query_job;
 pub mod swing_traps;
 pub mod flashlight;
+pub mod frame_budget;
 pub mod free_cam;
 pub mod script_camera;
 pub mod camera_path;

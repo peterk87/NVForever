@@ -18,8 +18,15 @@
 //!   is known to be in some undefined state. Any transition away from UNINITIALIZED
 //!   will treat the contents as junk.
 
-use super::{range::RangedStates, PendingTransition, PendingTransitionList};
+use super::{
+    range::RangedStates,
+    settled::{self, SettledAt},
+    PendingTransition, PendingTransitionList, TrackerIndex,
+};
 use crate::{
+    binding_model::BindGroup,
+    command::less_cpu,
+    init_tracker::TextureInitTrackerAction,
     resource::{RawResourceAccess, Texture, TextureInner, TextureView, Trackable},
     snatch::SnatchGuard,
     track::{
@@ -30,7 +37,7 @@ use crate::{
 use hal::TextureBarrier;
 
 use arrayvec::ArrayVec;
-use naga::FastHashMap;
+use naga::{FastHashMap, FastHashSet};
 
 use wgt::{strict_assert, strict_assert_eq, TextureSelector, TextureUses};
 
@@ -141,19 +148,104 @@ impl ComplexTextureState {
 #[derive(Debug)]
 pub(crate) struct TextureViewBindGroupState {
     views: Vec<(Arc<TextureView>, TextureUses)>,
+    /// NVForever settled textures (track/settled.rs): so many views at the front are of
+    /// textures that can settle, once [`Self::optimize`] sorted them there.
+    can_settle: usize,
+    settled_at: SettledAt,
 }
 impl TextureViewBindGroupState {
     pub fn new() -> Self {
-        Self { views: Vec::new() }
+        Self {
+            views: Vec::new(),
+            can_settle: 0,
+            settled_at: SettledAt::never(),
+        }
     }
 
     /// Optimize the texture bind group state by sorting it by ID.
     ///
     /// When this list of states is merged into a tracker, the memory
     /// accesses will be in a constant ascending order.
-    pub(crate) fn optimize(&mut self) {
-        self.views
-            .sort_unstable_by_key(|(view, _)| view.parent.tracker_index());
+    ///
+    /// NVForever settled textures: those that can settle come first, here and in the bind
+    /// group's init actions.
+    pub(crate) fn optimize(&mut self, init_actions: &mut [TextureInitTrackerAction]) {
+        self.views.sort_unstable_by_key(|(view, usage)| {
+            // Always so: a texture that can settle has no usage for another kind of binding.
+            debug_assert!(!view.parent.settled.can_settle() || *usage == TextureUses::RESOURCE);
+            (
+                !view.parent.settled.can_settle(),
+                view.parent.tracker_index(),
+            )
+        });
+        self.can_settle = self
+            .views
+            .partition_point(|(view, _)| view.parent.settled.can_settle());
+        init_actions.sort_by_key(|action| !action.texture.settled.can_settle());
+    }
+
+    /// The views of textures that can settle, sorted by the texture's index.
+    fn can_settle(&self) -> &[(Arc<TextureView>, TextureUses)] {
+        &self.views[..self.can_settle]
+    }
+
+    /// The views of textures that cannot.
+    fn never_settled(&self) -> &[(Arc<TextureView>, TextureUses)] {
+        &self.views[self.can_settle..]
+    }
+
+    /// The views of the texture with this index, if it is one that can settle.
+    fn can_settle_of(
+        &self,
+        texture: TrackerIndex,
+    ) -> impl Iterator<Item = &(Arc<TextureView>, TextureUses)> {
+        let views = self.can_settle();
+        let start = views.partition_point(|(view, _)| view.parent.tracker_index() < texture);
+        views[start..]
+            .iter()
+            .take_while(move |(view, _)| view.parent.tracker_index() == texture)
+    }
+
+    /// Whether all textures that can settle are settled.
+    fn all_settled(&self) -> bool {
+        if self.settled_at.is_now() {
+            return true;
+        }
+        let changes = settled::changes();
+        let settled = self
+            .can_settle()
+            .iter()
+            .all(|(view, _)| view.parent.settled.is_settled());
+        if settled {
+            self.settled_at.set(changes);
+        }
+        settled
+    }
+
+    /// The textures to check for destruction: all, or without those that can settle when all
+    /// of these are settled. The caller holds the snatch lock, so that this stays so.
+    pub fn maybe_destroyed_textures(&self) -> impl Iterator<Item = &Arc<Texture>> {
+        let views = if self.all_settled() {
+            self.never_settled()
+        } else {
+            &self.views
+        };
+        views.iter().map(|(v, _)| &v.parent)
+    }
+
+    /// Those of the bind group's texture init actions that may find uninitialised memory.
+    pub fn needed_init_actions<'a>(
+        &self,
+        init_actions: &'a [TextureInitTrackerAction],
+    ) -> impl Iterator<Item = &'a TextureInitTrackerAction> {
+        let start = if self.settled_at.ever() {
+            init_actions.partition_point(|action| action.texture.settled.can_settle())
+        } else {
+            0
+        };
+        init_actions[start..]
+            .iter()
+            .filter(|action| !action.texture.settled.is_initialized())
     }
 
     /// Adds the given resource with the given state.
@@ -257,6 +349,23 @@ impl TextureStateSet {
 
     fn tracker_assert_in_bounds(&self, index: usize) {
         strict_assert!(index < self.size());
+    }
+
+    /// NVForever settled textures: whether every subresource is in the given state, or, when
+    /// `or_unknown`, not known to be in another.
+    ///
+    /// # Safety
+    ///
+    /// The `index` must be in bounds.
+    unsafe fn is_only_unchecked(&self, index: usize, state: TextureUses, or_unknown: bool) -> bool {
+        let is = |s: TextureUses| s == state || (or_unknown && s == TextureUses::UNKNOWN);
+        match unsafe { self.get_unchecked(index) } {
+            SingleOrManyStates::Single(simple) => is(simple),
+            SingleOrManyStates::Many(complex) => complex
+                .mips
+                .iter()
+                .all(|mip| mip.iter().all(|&(_, state)| is(state))),
+        }
     }
 }
 
@@ -371,6 +480,48 @@ impl TextureUsageScope {
         Ok(())
     }
 
+    /// NVForever settled textures (track/settled.rs): [`Self::merge_bind_group`] for a render
+    /// pass, but without the settled textures, for which `tracker`, that of the command
+    /// buffer, notes the bind group.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::merge_bind_group`].
+    pub unsafe fn merge_bind_group_unsettled(
+        &mut self,
+        bind_group: &Arc<BindGroup>,
+        tracker: &mut TextureTracker,
+    ) -> Result<(), ResourceUsageCompatibilityError> {
+        let views = &bind_group.used.views;
+        let mut left_out = views.can_settle().len();
+        if !(tracker.other_uses.is_empty() && views.settled_at.is_now()) {
+            let changes = settled::changes();
+            for (view, usage) in views.can_settle() {
+                if !tracker.other_uses.contains(&view.parent.tracker_index())
+                    && settled::check_settled(&view.parent)
+                {
+                    continue;
+                }
+                left_out -= 1;
+                unsafe { self.merge_single(&view.parent, Some(view.selector.clone()), *usage)? };
+            }
+            if left_out == views.can_settle().len() {
+                views.settled_at.set(changes);
+            }
+        }
+        if left_out > 0 {
+            tracker.leave_out_settled(bind_group);
+        }
+        less_cpu::TEXTURES_LEFT_OUT.add(left_out);
+        less_cpu::TEXTURES_WALKED.add(views.views.len() - left_out);
+
+        for (view, usage) in views.never_settled() {
+            unsafe { self.merge_single(&view.parent, Some(view.selector.clone()), *usage)? };
+        }
+
+        Ok(())
+    }
+
     /// Merge a single state into the UsageScope.
     ///
     /// If the resulting state is invalid, returns a usage
@@ -429,6 +580,14 @@ pub(crate) struct TextureTracker {
     temp: Vec<PendingTransition<TextureUses>>,
 
     ordered_uses_mask: TextureUses,
+
+    /// NVForever settled textures (track/settled.rs): the bind groups whose settled textures
+    /// render passes left out, once each, and their indices.
+    left_out: Vec<Arc<BindGroup>>,
+    left_out_indices: FastHashSet<TrackerIndex>,
+    /// Textures that can settle and that this command buffer has used in another state than
+    /// `RESOURCE`: from then on they are tracked as upstream does.
+    other_uses: FastHashSet<TrackerIndex>,
 }
 
 impl TextureTracker {
@@ -442,7 +601,101 @@ impl TextureTracker {
             temp: Vec::new(),
 
             ordered_uses_mask,
+
+            left_out: Vec::new(),
+            left_out_indices: FastHashSet::default(),
+            other_uses: FastHashSet::default(),
         }
+    }
+
+    /// NVForever settled textures: a render pass left out the settled textures of this bind
+    /// group. They were settled just now.
+    fn leave_out_settled(&mut self, bind_group: &Arc<BindGroup>) {
+        #[cfg(debug_assertions)]
+        for (view, _) in bind_group.used.views.can_settle() {
+            // What the walk would have looked for: memory to initialise.
+            if less_cpu::CHECK.is_on() && view.parent.settled.is_settled() {
+                let status = view.parent.initialization_status.read();
+                let mips = view.selector.mips.start as usize..view.selector.mips.end as usize;
+                assert!(status.mips[mips]
+                    .iter()
+                    .all(|layers| layers.check(view.selector.layers.clone()).is_none()));
+            }
+        }
+        if self.left_out_indices.insert(bind_group.tracker_index()) {
+            self.left_out.push(bind_group.clone());
+        }
+    }
+
+    /// NVForever settled textures: this command buffer is about to use the texture in another
+    /// state than `RESOURCE`. If a pass left it out, its use there is put in first, so that
+    /// the transition from it is found.
+    fn note_other_use(&mut self, texture: &Texture) {
+        let index = texture.tracker_index();
+        if !texture.settled.can_settle() || !self.other_uses.insert(index) {
+            return;
+        }
+        let left_out = core::mem::take(&mut self.left_out);
+        for bind_group in &left_out {
+            for (view, _) in bind_group.used.views.can_settle_of(index) {
+                self.put_back(view);
+            }
+        }
+        self.left_out = left_out;
+    }
+
+    /// NVForever settled textures: at the submission, under the lock of the device's tracker,
+    /// puts in the textures that were left out and are not settled any more. The barriers
+    /// they need are then found as for any other texture.
+    pub fn put_back_unsettled(&mut self) {
+        let left_out = core::mem::take(&mut self.left_out);
+        for bind_group in &left_out {
+            let views = &bind_group.used.views;
+            if views.all_settled() {
+                continue;
+            }
+            for (view, _) in views.can_settle() {
+                // One with another use was put in before that use, and that is its last state.
+                if !view.parent.settled.is_settled()
+                    && !self.other_uses.contains(&view.parent.tracker_index())
+                {
+                    less_cpu::TEXTURES_PUT_BACK.add(1);
+                    self.put_back(view);
+                }
+            }
+        }
+        self.left_out = left_out;
+    }
+
+    /// Puts in the use of a view that a pass left out. The texture had no other use than
+    /// being sampled in this command buffer so far, so where in it the pass was is no matter.
+    fn put_back(&mut self, view: &TextureView) {
+        let texture = &view.parent;
+        let index = texture.tracker_index().as_usize();
+        self.allow_index(index);
+        let pending = self.temp.len();
+        unsafe {
+            insert_or_barrier_update(
+                &texture.full_range,
+                Some(&mut self.start_set),
+                &mut self.end_set,
+                &mut self.metadata,
+                index,
+                TextureStateProvider::Selector {
+                    selector: view.selector.clone(),
+                    state: TextureUses::RESOURCE,
+                },
+                None,
+                ResourceMetadataProvider::Direct { resource: texture },
+                &mut self.temp,
+                self.ordered_uses_mask,
+            )
+        }
+        debug_assert_eq!(
+            self.temp.len(),
+            pending,
+            "a barrier between two sampled uses"
+        );
     }
 
     fn tracker_assert_in_bounds(&self, index: usize) {
@@ -470,8 +723,17 @@ impl TextureTracker {
     }
 
     /// Returns true if the tracker owns the given texture.
+    ///
+    /// NVForever settled textures: or a bind group of it that a pass left out, so that
+    /// `Texture::destroy` waits for the GPU as well.
     pub fn contains(&self, texture: &Texture) -> bool {
-        self.metadata.contains(texture.tracker_index().as_usize())
+        let index = texture.tracker_index();
+        self.metadata.contains(index.as_usize())
+            || (texture.settled.can_settle()
+                && self
+                    .left_out
+                    .iter()
+                    .any(|group| group.used.views.can_settle_of(index).next().is_some()))
     }
 
     /// Returns a list of all textures tracked.
@@ -509,6 +771,10 @@ impl TextureTracker {
         new_state: TextureUses,
     ) -> Drain<'_, PendingTransition<TextureUses>> {
         let index = texture.tracker_index().as_usize();
+
+        if new_state != TextureUses::RESOURCE {
+            self.note_other_use(texture);
+        }
 
         self.allow_index(index);
 
@@ -553,7 +819,14 @@ impl TextureTracker {
             self.tracker_assert_in_bounds(index);
             tracker.tracker_assert_in_bounds(index);
             unsafe {
-                let texture_selector = &tracker.metadata.get_resource_unchecked(index).full_range;
+                let texture = tracker.metadata.get_resource_unchecked(index);
+                let sampled = TextureUses::RESOURCE;
+                if !(tracker.start_set.is_only_unchecked(index, sampled, true)
+                    && tracker.end_set.is_only_unchecked(index, sampled, true))
+                {
+                    self.note_other_use(texture);
+                }
+                let texture_selector = &texture.full_range;
                 insert_or_barrier_update(
                     texture_selector,
                     Some(&mut self.start_set),
@@ -594,7 +867,14 @@ impl TextureTracker {
             self.tracker_assert_in_bounds(index);
             scope.tracker_assert_in_bounds(index);
             unsafe {
-                let texture_selector = &scope.metadata.get_resource_unchecked(index).full_range;
+                let texture = scope.metadata.get_resource_unchecked(index);
+                if !scope
+                    .set
+                    .is_only_unchecked(index, TextureUses::RESOURCE, true)
+                {
+                    self.note_other_use(texture);
+                }
+                let texture_selector = &texture.full_range;
                 insert_or_barrier_update(
                     texture_selector,
                     Some(&mut self.start_set),
@@ -646,6 +926,13 @@ impl TextureTracker {
 
             if unsafe { !scope.metadata.contains_unchecked(index) } {
                 continue;
+            }
+            if unsafe {
+                !scope
+                    .set
+                    .is_only_unchecked(index, TextureUses::RESOURCE, true)
+            } {
+                self.note_other_use(&view.parent);
             }
             let texture_selector = &view.parent.full_range;
             // SAFETY: we checked that the index is in bounds for the scope, and
@@ -719,6 +1006,59 @@ impl DeviceTextureTracker {
         self.metadata.owned_resources()
     }
 
+    /// NVForever settled textures (track/settled.rs): to be called after every change of a
+    /// texture's state here.
+    fn note_state(&self, texture: &Texture, index: usize) {
+        if texture.settled.can_settle() {
+            let sampled = unsafe {
+                self.current_state_set
+                    .is_only_unchecked(index, TextureUses::RESOURCE, false)
+            };
+            texture.settled.set_sampled(sampled);
+        }
+    }
+
+    /// NVForever settled textures: checks that the walk over the textures that render passes
+    /// left out, after [`TextureTracker::put_back_unsettled`], would have found nothing.
+    #[cfg(debug_assertions)]
+    pub fn assert_left_out_settled(&self, tracker: &TextureTracker, snatch_guard: &SnatchGuard) {
+        for bind_group in &tracker.left_out {
+            for (view, usage) in bind_group.used.views.can_settle() {
+                let texture = &view.parent;
+                let index = texture.tracker_index().as_usize();
+                assert!(texture.try_raw(snatch_guard).is_ok(), "a destroyed texture");
+                if tracker.metadata.contains(index) {
+                    // It was put back or walked, or sampled by a pass that did not leave it out.
+                    let sampled = |set: &TextureStateSet| unsafe {
+                        set.is_only_unchecked(index, TextureUses::RESOURCE, true)
+                    };
+                    assert!(
+                        tracker.other_uses.contains(&texture.tracker_index())
+                            || (sampled(&tracker.start_set) && sampled(&tracker.end_set))
+                    );
+                    if !texture.settled.is_settled() {
+                        continue;
+                    }
+                }
+                let mut barriers = Vec::new();
+                unsafe {
+                    barrier(
+                        &texture.full_range,
+                        &self.current_state_set,
+                        index,
+                        TextureStateProvider::Selector {
+                            selector: view.selector.clone(),
+                            state: *usage,
+                        },
+                        &mut barriers,
+                        self.ordered_uses_mask,
+                    )
+                };
+                assert!(barriers.is_empty(), "a barrier was left out: {barriers:?}");
+            }
+        }
+    }
+
     /// Inserts a single texture and a state into the resource tracker.
     ///
     /// If the resource already exists in the tracker, it will be overwritten.
@@ -743,6 +1083,7 @@ impl DeviceTextureTracker {
                 },
             )
         };
+        self.note_state(texture, index);
     }
 
     /// Sets the state of a single texture.
@@ -784,6 +1125,7 @@ impl DeviceTextureTracker {
                 start_state_provider,
             )
         };
+        self.note_state(texture, index);
 
         self.temp.drain(..)
     }
@@ -807,7 +1149,8 @@ impl DeviceTextureTracker {
                 set: &tracker.end_set,
             };
             unsafe {
-                let texture_selector = &tracker.metadata.get_resource_unchecked(index).full_range;
+                let texture = tracker.metadata.get_resource_unchecked(index);
+                let texture_selector = &texture.full_range;
                 barrier(
                     texture_selector,
                     &self.current_state_set,
@@ -823,6 +1166,7 @@ impl DeviceTextureTracker {
                     index,
                     end_state_provider,
                 );
+                self.note_state(texture, index);
             }
         }
 
@@ -847,7 +1191,8 @@ impl DeviceTextureTracker {
 
             let start_state_provider = TextureStateProvider::TextureSet { set: &scope.set };
             unsafe {
-                let texture_selector = &scope.metadata.get_resource_unchecked(index).full_range;
+                let texture = scope.metadata.get_resource_unchecked(index);
+                let texture_selector = &texture.full_range;
                 barrier(
                     texture_selector,
                     &self.current_state_set,
@@ -863,6 +1208,7 @@ impl DeviceTextureTracker {
                     index,
                     start_state_provider,
                 );
+                self.note_state(texture, index);
             }
         }
 

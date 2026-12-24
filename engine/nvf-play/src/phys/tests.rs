@@ -10,6 +10,7 @@ use fnv_world::land::SIDE;
 use fnv_world::WorldIndex;
 use prepare::{Entry, RefShapes};
 
+mod budget;
 mod travel;
 
 fn sim() -> SimState {

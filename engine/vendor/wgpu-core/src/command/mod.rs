@@ -18,6 +18,8 @@ mod draw;
 mod encoder;
 mod encoder_command;
 pub mod ffi;
+#[doc(hidden)]
+pub mod less_cpu;
 mod memory_init;
 mod pass;
 mod query;
@@ -630,6 +632,12 @@ pub(crate) struct InnerCommandEncoder {
     pub(crate) label: String,
 }
 
+/// The transitions to record before a pass or a command buffer.
+type Barriers<'a> = (
+    Vec<hal::BufferBarrier<'a, dyn hal::DynBuffer>>,
+    Vec<hal::TextureBarrier<'a, dyn hal::DynTexture>>,
+);
+
 impl InnerCommandEncoder {
     /// Finish the current command buffer and insert it just before
     /// the last element in [`self.list`][l].
@@ -1049,6 +1057,15 @@ impl CommandEncoder {
     ) {
         profiling::scope!("drain_barriers");
 
+        let (buffer_barriers, texture_barriers) = Self::take_barriers(base, snatch_guard);
+
+        unsafe {
+            raw.transition_buffers(&buffer_barriers);
+            raw.transition_textures(&texture_barriers);
+        }
+    }
+
+    fn take_barriers<'a>(base: &'a mut Tracker, snatch_guard: &'a SnatchGuard<'a>) -> Barriers<'a> {
         let buffer_barriers = base
             .buffers
             .drain_transitions(snatch_guard)
@@ -1059,11 +1076,57 @@ impl CommandEncoder {
             .enumerate()
             .map(|(i, p)| p.into_hal(textures[i].unwrap().raw()))
             .collect::<Vec<_>>();
+        (buffer_barriers, texture_barriers)
+    }
 
+    /// NVForever, no empty command buffers (command/less_cpu.rs): opens an internal command
+    /// buffer called `label` for these barriers if there are any. Returns whether it did.
+    fn open_for_barriers(
+        encoder: &mut InnerCommandEncoder,
+        label: &str,
+        (buffer_barriers, texture_barriers): Barriers<'_>,
+    ) -> Result<bool, DeviceError> {
+        if buffer_barriers.is_empty() && texture_barriers.is_empty() {
+            less_cpu::TRANSITS_SAVED.add(1);
+            return Ok(false);
+        }
+        less_cpu::TRANSITS.add(1);
+        let raw = encoder.open_pass(Some(label))?;
         unsafe {
             raw.transition_buffers(&buffer_barriers);
             raw.transition_textures(&texture_barriers);
         }
+        Ok(true)
+    }
+
+    /// NVForever: [`Self::insert_barriers_from_scope`] in a command buffer of its own, opened
+    /// only if there are any. Returns whether it is open now.
+    pub(crate) fn open_for_barriers_from_scope(
+        encoder: &mut InnerCommandEncoder,
+        label: &str,
+        base: &mut Tracker,
+        head: &UsageScope,
+        snatch_guard: &SnatchGuard,
+    ) -> Result<bool, DeviceError> {
+        profiling::scope!("insert_barriers");
+
+        base.buffers.set_from_usage_scope(&head.buffers);
+        base.textures.set_from_usage_scope(&head.textures);
+
+        Self::open_for_barriers(encoder, label, Self::take_barriers(base, snatch_guard))
+    }
+
+    /// NVForever: [`Self::insert_barriers_from_device_tracker`] in a command buffer of its own,
+    /// opened only if there are any. Returns whether it is open now.
+    pub(crate) fn open_for_barriers_from_device_tracker(
+        encoder: &mut InnerCommandEncoder,
+        label: &str,
+        base: &mut DeviceTracker,
+        head: &Tracker,
+        snatch_guard: &SnatchGuard,
+    ) -> Result<bool, DeviceError> {
+        let barriers = Self::take_barriers_from_device_tracker(base, head, snatch_guard);
+        Self::open_for_barriers(encoder, label, barriers)
     }
 
     pub(crate) fn insert_barriers_from_device_tracker(
@@ -1072,6 +1135,20 @@ impl CommandEncoder {
         head: &Tracker,
         snatch_guard: &SnatchGuard,
     ) {
+        let (buffer_barriers, texture_barriers) =
+            Self::take_barriers_from_device_tracker(base, head, snatch_guard);
+
+        unsafe {
+            raw.transition_buffers(&buffer_barriers);
+            raw.transition_textures(&texture_barriers);
+        }
+    }
+
+    fn take_barriers_from_device_tracker<'a>(
+        base: &'a mut DeviceTracker,
+        head: &'a Tracker,
+        snatch_guard: &'a SnatchGuard<'a>,
+    ) -> Barriers<'a> {
         profiling::scope!("insert_barriers_from_device_tracker");
 
         let buffer_barriers = base
@@ -1084,10 +1161,7 @@ impl CommandEncoder {
             .set_from_tracker_and_drain_transitions(&head.textures, snatch_guard)
             .collect::<Vec<_>>();
 
-        unsafe {
-            raw.transition_buffers(&buffer_barriers);
-            raw.transition_textures(&texture_barriers);
-        }
+        (buffer_barriers, texture_barriers)
     }
 
     fn encode_commands(

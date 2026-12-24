@@ -1,5 +1,7 @@
 #[cfg(feature = "raw_vulkan_init")]
 pub mod raw_vulkan_init;
+// NVForever, nothing recorded or submitted for nothing.
+pub mod nvf_skip_empty;
 mod render_context;
 mod render_device;
 mod wgpu_wrapper;
@@ -93,7 +95,18 @@ pub fn render_system(
 
     world.run_schedule(RenderGraph);
 
+    // NVForever, nothing submitted for nothing (nvf_skip_empty.rs): most frames have neither a
+    // screenshot nor a readback, and an empty command buffer costs an encoder and a submission
+    // all the same. What `Queue::write_buffer` still holds goes with the next submission, as
+    // it is ordered before that one either way.
+    nvf_skip_empty::log_stats();
+    if nvf_skip_empty::is_on()
+        && !crate::view::screenshot::nvf_has_screenshots(world)
+        && !crate::gpu_readback::nvf_has_readbacks(world)
     {
+        nvf_skip_empty::SUBMITS_SAVED.count();
+    } else {
+        nvf_skip_empty::SUBMITS.count();
         let render_device = world.resource::<RenderDevice>();
         let render_queue = world.resource::<RenderQueue>();
 

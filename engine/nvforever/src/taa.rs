@@ -39,7 +39,7 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::camera::{MipBias, TemporalJitter};
-use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
+use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, uniform_buffer};
 use bevy::render::render_resource::{
     AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d,
@@ -96,7 +96,7 @@ pub struct TaaPlugin;
 impl Plugin for TaaPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "taa.wesl");
-        app.add_plugins(ExtractComponentPlugin::<TemporalAa>::default())
+        app.add_plugins(crate::extract_on_change::ExtractInPlacePlugin::<TemporalAa>::every_frame())
             .add_systems(PostUpdate, follow_camera.after(bevy::camera::CameraUpdateSystems).after(bevy::transform::TransformSystems::Propagate));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app

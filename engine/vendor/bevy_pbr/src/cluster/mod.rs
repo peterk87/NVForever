@@ -1,15 +1,21 @@
-use core::{iter, num::NonZero};
+use core::{
+    iter,
+    num::NonZero,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+};
 
 use bevy_camera::Camera;
 use bevy_ecs::{entity::EntityHashMap, prelude::*};
 use bevy_light::{
     cluster::{
+        nvf_bits::{nvf_less_cpu_stats, NvfClusterBits, NvfClusterKind},
         ClusterableObjectCounts, ClusterableObjects, Clusters, GlobalClusterGpuSettings,
         GlobalClusterSettings,
     },
     ClusteredDecal, EnvironmentMapLight, IrradianceVolume, PointLight, RectLight, SpotLight,
 };
 use bevy_math::{uvec4, UVec3, UVec4, Vec4};
+use bevy_platform::time::Instant;
 use bevy_render::{
     render_resource::{
         BindingResource, BufferBindingType, BufferUsages, DownlevelFlags, RawBufferVec, ShaderSize,
@@ -212,6 +218,16 @@ enum ExtractedClusterableObjectElement {
 #[derive(Component)]
 pub struct ExtractedClusterableObjects {
     data: Vec<ExtractedClusterableObjectElement>,
+    /// NVForever: the clusters as bits, and `data` empty (bevy_light `nvf_bits.rs`).
+    nvf: Option<NvfExtractedBits>,
+}
+
+/// NVForever: a view's cluster bits in the render world, copied only when they are others.
+#[derive(Default)]
+struct NvfExtractedBits {
+    bits: NvfClusterBits,
+    /// What each of the bits' objects is here; `None`: not in the render world.
+    objects: Vec<Option<ExtractedClusterableObjectElement>>,
 }
 
 #[derive(ShaderType)]
@@ -255,6 +271,10 @@ pub struct ViewClusterBindings {
     n_indices: usize,
     n_offsets: usize,
     buffers: ViewClusterBuffers,
+    /// NVForever: the cluster bits these buffers were written from, and each object's index
+    /// then; `None` when something else wrote them.
+    nvf_written: Option<u64>,
+    nvf_index: Vec<u32>,
 }
 
 pub fn init_global_clusterable_object_meta(
@@ -403,13 +423,58 @@ pub fn extract_clusters_for_cpu_clustering(
         >,
     >,
     global_cluster_settings: Extract<Res<GlobalClusterSettings>>,
+    mut extracted: Query<&mut ExtractedClusterableObjects>,
 ) {
+    let started = Instant::now();
     for (entity, clusters, camera) in &views {
         let mut entity_commands = commands
             .get_entity(entity)
             .expect("Clusters entity wasn't synced.");
         if !camera.is_active {
             entity_commands.remove::<(ExtractedClusterableObjects, ExtractedClusterConfig)>();
+            continue;
+        }
+
+        // NVForever: the bits as they are; each object is looked up once for all its clusters.
+        if clusters.nvf_bits.live {
+            let copy = |to: &mut NvfExtractedBits| {
+                if to.bits.live && to.bits.version == clusters.nvf_bits.version {
+                    return;
+                }
+                to.bits.copy_from(&clusters.nvf_bits);
+                to.objects.clear();
+                to.objects.extend(to.bits.objects.iter().map(|&(object, kind)| {
+                    use ExtractedClusterableObjectElement::*;
+                    let in_render_world = || {
+                        let (render_entity, _) = mapper.get(object).ok()?;
+                        render_entity.map(|e| **e)
+                    };
+                    match kind {
+                        NvfClusterKind::PointLight
+                        | NvfClusterKind::SpotLight
+                        | NvfClusterKind::RectLight => in_render_world().map(Light),
+                        NvfClusterKind::Decal => in_render_world().map(Decal),
+                        NvfClusterKind::ReflectionProbe => {
+                            Some(ReflectionProbe(MainEntity::from(object)))
+                        }
+                        NvfClusterKind::IrradianceVolume => {
+                            Some(IrradianceVolume(MainEntity::from(object)))
+                        }
+                    }
+                }));
+            };
+            if let Ok(mut objects) = extracted.get_mut(entity) {
+                objects.data.clear();
+                copy(objects.nvf.get_or_insert_default());
+            } else {
+                let mut nvf = NvfExtractedBits::default();
+                copy(&mut nvf);
+                entity_commands.insert(ExtractedClusterableObjects {
+                    data: Vec::new(),
+                    nvf: Some(nvf),
+                });
+            }
+            entity_commands.insert(ExtractedClusterConfig::from(clusters));
             continue;
         }
 
@@ -489,12 +554,56 @@ pub fn extract_clusters_for_cpu_clustering(
         }
 
         entity_commands.insert((
-            ExtractedClusterableObjects { data },
+            ExtractedClusterableObjects { data, nvf: None },
             ExtractedClusterConfig::from(clusters),
         ));
     }
 
     commands.insert_resource(global_cluster_settings.clone());
+    NVF_EXTRACTING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
+/// NVForever: nanoseconds in [`extract_clusters_for_cpu_clustering`] since the last line of the
+/// log, which [`NvfGridStats`] writes.
+static NVF_EXTRACTING: AtomicU64 = AtomicU64::new(0);
+
+/// NVForever: how many times a view's cluster buffers were written, for tests.
+static NVF_WRITTEN: AtomicU32 = AtomicU32::new(0);
+
+/// NVForever: how many times the cluster buffers of a view were written from bits so far.
+pub fn nvf_cluster_writes() -> u32 {
+    NVF_WRITTEN.load(Ordering::Relaxed)
+}
+
+/// NVForever: what the clusters cost in the render world (`NVF_LESS_CPU_STATS=1`).
+#[derive(Default)]
+pub struct NvfGridStats {
+    since: Option<Instant>,
+    frames: u32,
+    nanoseconds: u128,
+    views: u32,
+    kept: u32,
+    bits: bool,
+}
+
+impl NvfGridStats {
+    fn frame(&mut self, started: Instant) {
+        self.frames += 1;
+        self.nanoseconds += started.elapsed().as_nanos();
+        if self.since.get_or_insert(started).elapsed().as_secs_f32() < 5.0 {
+            return;
+        }
+        let each = |ns: f64| ns / 1000.0 / f64::from(self.frames);
+        info!(
+            "less cpu, light grid: {} {:.1} us a frame to extract, {:.1} us to prepare, {} of {} views not written again",
+            if self.bits { "bits" } else { "lists" },
+            each(NVF_EXTRACTING.swap(0, Ordering::Relaxed) as f64),
+            each(self.nanoseconds as f64),
+            self.kept,
+            self.views,
+        );
+        *self = Self { since: Some(Instant::now()), ..Self::default() };
+    }
 }
 
 /// Only cache compact CPU storage grids. Compare exactly what affects the
@@ -588,6 +697,7 @@ impl CpuClusterHistory {
 pub fn prepare_clusters_for_cpu_clustering(
     mut commands: Commands,
     mut history: Local<CpuClusterHistory>,
+    (mut nvf_index, mut nvf_stats): (Local<Vec<u32>>, Local<NvfGridStats>),
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mesh_pipeline: Res<MeshPipeline>,
@@ -600,6 +710,7 @@ pub fn prepare_clusters_for_cpu_clustering(
         Option<&mut ViewClusterBindings>,
     )>,
 ) {
+    let started = Instant::now();
     let render_device = render_device.into_inner();
     let supports_storage_buffers = matches!(
         mesh_pipeline.clustered_forward_buffer_binding_type,
@@ -613,6 +724,50 @@ pub fn prepare_clusters_for_cpu_clustering(
         existing_bindings,
     ) in &mut views
     {
+        nvf_stats.views += 1;
+        nvf_stats.bits = extracted_clusters.nvf.is_some();
+        // NVForever: number each object once, and write the buffers only when the bits or a
+        // number are others than those they were written from.
+        if let Some(NvfExtractedBits { bits, objects }) = &extracted_clusters.nvf {
+            use ExtractedClusterableObjectElement::*;
+            nvf_index.clear();
+            nvf_index.extend(objects.iter().map(|object| {
+                let index = match object {
+                    Some(Light(e) | Decal(e)) => global_clusterable_object_meta
+                        .entity_to_index
+                        .get(e)
+                        .map(|&index| index as u32),
+                    Some(ReflectionProbe(e)) => maybe_environment_maps
+                        .and_then(|maps| maps.main_entity_to_render_light_probe_index.get(e))
+                        .copied(),
+                    Some(IrradianceVolume(e)) => maybe_irradiance_volumes
+                        .and_then(|maps| maps.main_entity_to_render_light_probe_index.get(e))
+                        .copied(),
+                    _ => None,
+                };
+                if index.is_none() && !matches!(object, Some(ReflectionProbe(_) | IrradianceVolume(_))) {
+                    error!("Clustered light or decal had no assigned index!");
+                }
+                // As `push_dummy_index`: a probe that is still loading.
+                index.unwrap_or(!0)
+            }));
+            if let Some(mut bindings) = existing_bindings {
+                if bindings.nvf_written == Some(bits.version) && bindings.nvf_index == *nvf_index {
+                    nvf_stats.kept += 1;
+                } else {
+                    bindings.nvf_write(bits, &nvf_index);
+                    bindings.write_buffers(render_device, &render_queue);
+                }
+            } else {
+                let mut bindings =
+                    ViewClusterBindings::new(mesh_pipeline.clustered_forward_buffer_binding_type);
+                bindings.nvf_write(bits, &nvf_index);
+                bindings.write_buffers(render_device, &render_queue);
+                commands.entity(entity).insert(bindings);
+            }
+            continue;
+        }
+
         // NVForever (#5873): Reuse existing ViewClusterBindings in place to avoid per-frame reallocation.
         let bindings_unchanged = existing_bindings
             .as_ref()
@@ -630,6 +785,7 @@ pub fn prepare_clusters_for_cpu_clustering(
             &extracted_clusters.data,
             &global_clusterable_object_meta.entity_to_index,
         ) {
+            nvf_stats.kept += 1;
             continue;
         }
         view_clusters_bindings.clear();
@@ -721,6 +877,9 @@ pub fn prepare_clusters_for_cpu_clustering(
         }
     }
     history.finish_frame();
+    if nvf_less_cpu_stats() {
+        nvf_stats.frame(started);
+    }
 }
 
 impl ViewClusterBindings {
@@ -733,12 +892,33 @@ impl ViewClusterBindings {
             n_indices: 0,
             n_offsets: 0,
             buffers: ViewClusterBuffers::new(buffer_binding_type),
+            nvf_written: None,
+            nvf_index: Vec::new(),
         }
+    }
+
+    /// NVForever: fill the lists from cluster bits, `index` being each object's index on the GPU.
+    fn nvf_write(&mut self, bits: &NvfClusterBits, index: &[u32]) {
+        self.clear();
+        let ViewClusterBuffers::Storage {
+            clusterable_object_index_lists: lists,
+            cluster_offsets_and_counts: headers,
+        } = &mut self.buffers
+        else {
+            unreachable!("clusters in uniform buffers are never bits");
+        };
+        bits.encode(index, lists.values_mut(), headers.values_mut());
+        (self.n_indices, self.n_offsets) = (lists.len(), headers.len());
+        self.nvf_index.clear();
+        self.nvf_index.extend_from_slice(index);
+        self.nvf_written = Some(bits.version);
+        NVF_WRITTEN.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn clear(&mut self) {
         self.n_indices = 0;
         self.n_offsets = 0;
+        self.nvf_written = None;
         match &mut self.buffers {
             ViewClusterBuffers::Uniform {
                 clusterable_object_index_lists,

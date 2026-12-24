@@ -77,6 +77,25 @@ pub fn actors_waiting() -> usize {
     let waiting = WAITING.lock().expect("read-ahead waits");
     waiting.as_ref().map_or(0, |w| w.values().filter(|(_, last)| last.elapsed() < STILL_WANTED).count())
 }
+
+/// Residents near the player to be drawn and not drawn yet, in the last frame the residents ran.
+static DUE_NEARBY: AtomicUsize = AtomicUsize::new(0);
+/// [design] How near the player (units) an actor still to be drawn keeps a door's black up a
+/// little: about what a doorway shows first, one cell.
+pub const DUE_NEAR: f32 = 4096.0;
+
+/// How many residents of the current place within [`DUE_NEAR`] of the player are to be drawn
+/// and are not yet (`residents::drive`, each frame it runs).
+pub fn note_due_nearby(due: usize) {
+    DUE_NEARBY.store(due, Ordering::Relaxed);
+}
+
+/// The last [`note_due_nearby`], for a door's black (`nvf_play::seamless::ActorsDue`). Not
+/// [`actors_waiting`]: that one knows no place, and still counts those of the place left.
+pub fn due_nearby() -> u32 {
+    DUE_NEARBY.load(Ordering::Relaxed) as u32
+}
+
 /// Actors ready at the first ask, and after waiting; the longest wait (microseconds).
 static AT_ONCE: AtomicUsize = AtomicUsize::new(0);
 static AFTER_WAIT: AtomicUsize = AtomicUsize::new(0);
@@ -467,7 +486,8 @@ pub struct ReadAhead {
     /// Independent, opt-in trials. Never delay an actor that asks to draw.
     start_ring: bool,
     start_room: bool,
-    /// A frame would not be seen (a loading screen is up, `Loading::unseen_frames`; set
+    /// A frame would not be seen (a loading screen is up, `Loading::unseen_frames`, or a door's
+    /// full black, `StreamPace::black`; set
     /// by [`read_ahead`] each frame): an actor whose parts are read may be drawn and its
     /// parts prepared in that frame. Otherwise it waits until the budgeted queue has
     /// prepared them (#1429).
@@ -874,8 +894,11 @@ pub fn read_ahead(
         return;
     }
     let unseen = loading.as_deref().is_some_and(|l| l.unseen_frames());
-    if ahead.unseen != unseen {
-        ahead.unseen = unseen;
+    // At a door's full black an actor may be prepared in the frame it is drawn too; the budgets
+    // there are the pace's.
+    let hidden = unseen || pace.black();
+    if ahead.unseen != hidden {
+        ahead.unseen = hidden;
     }
     let Some(aw) = actor_world.as_deref().filter(|_| !ahead.off) else { return };
     let t0 = Instant::now();

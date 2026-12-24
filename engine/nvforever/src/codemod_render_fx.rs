@@ -20,7 +20,7 @@ use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::prelude::*;
-use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
+use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::binding_types::{
     sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer_sized,
 };
@@ -1392,7 +1392,7 @@ pub struct CodemodRenderFxPlugin;
 impl Plugin for CodemodRenderFxPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CodemodRenderFxState>()
-            .add_plugins(ExtractComponentPlugin::<CodemodPostShaders>::default())
+            .add_plugins(crate::extract_on_change::ExtractInPlacePlugin::<CodemodPostShaders>::on_change())
             .add_systems(PostUpdate, sync_render_fx);
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {

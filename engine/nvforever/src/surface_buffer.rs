@@ -262,8 +262,10 @@ fn extract(
     adapter: Res<RenderAdapter>,
     readers: Res<Readers>,
     mut said: Local<Option<(Decision, u32)>>,
+    // Kept from frame to frame for its memory alone.
+    mut wanted: Local<Vec<Entity>>,
 ) {
-    let mut wanted = Vec::new();
+    wanted.clear();
     for (entity, camera, msaa, hdr, projection) in &cameras {
         let samples = msaa.samples();
         let supported = samples_supported(samples, |format| adapter.get_texture_format_features(format));

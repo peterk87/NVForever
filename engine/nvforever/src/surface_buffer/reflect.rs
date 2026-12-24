@@ -70,6 +70,7 @@ use nvf_play::settings::Slider;
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::extract_on_change;
 use crate::fly::FlyCam;
 
 /// The row's key, label and note (the note within the page's budget,
@@ -1041,7 +1042,7 @@ pub(crate) fn uniform_bytes(cut: (f32, f32), self_test: bool, intensity: f32, ro
 /// The view's cube, as Bevy hands it to the forward shading (bevy_pbr light_probe
 /// `create_render_view_light_probes`): the camera's `EnvironmentMapLight`, used only once both its
 /// images are on the GPU.
-#[derive(Component, Clone, Copy)]
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
 struct ReflectCube {
     specular: AssetId<Image>,
     diffuse: AssetId<Image>,
@@ -1140,10 +1141,14 @@ pub(super) fn build_main(app: &mut App, settings: PassSettings) {
 
 /// The render world's part.
 pub(super) fn build_render(render_app: &mut bevy::app::SubApp, settings: PassSettings) {
+    if extract_on_change::is_on() {
+        render_app.add_systems(ExtractSchedule, extract_cube::<true>);
+    } else {
+        render_app.add_systems(ExtractSchedule, extract_cube::<false>);
+    }
     render_app
         .insert_resource(settings)
         .add_systems(RenderStartup, init)
-        .add_systems(ExtractSchedule, extract_cube)
         .add_systems(Render, (prepare, reset_counts).in_set(RenderSystems::PrepareResources))
         .add_systems(
             Core3d,
@@ -1494,26 +1499,33 @@ fn kinds(filtered: bool) -> &'static [TraceKind] {
 /// Give the world camera's view its cube, as the forward shading takes it, or take it away: from
 /// a view whose camera has no light this frame, and from one that is no longer the world camera's
 /// (it lost [`FlyCam`]; until #8336 such a view kept its cube, and so its pass).
+/// `ON_CHANGE`: only when it is not the one the view has (extract_on_change.rs).
 #[allow(clippy::type_complexity)]
-fn extract_cube(
+fn extract_cube<const ON_CHANGE: bool>(
     mut commands: Commands,
     cameras: Extract<Query<(RenderEntity, Option<&EnvironmentMapLight>, Has<crate::taa::TemporalAa>), With<FlyCam>>>,
-    with: Query<Entity, With<ReflectCube>>,
+    with: Query<(Entity, &ReflectCube)>,
 ) {
     let mut lit = Vec::new();
     for (entity, light, taa) in &cameras {
         if let Some(light) = light {
-            commands.entity(entity).try_insert(ReflectCube {
+            let cube = ReflectCube {
                 specular: light.specular_map.id(),
                 diffuse: light.diffuse_map.id(),
                 intensity: light.intensity,
                 rotation: light.rotation,
                 taa,
-            });
+            };
+            if ON_CHANGE && with.get(entity).is_ok_and(|(_, held)| *held == cube) {
+                extract_on_change::left_out();
+            } else {
+                commands.entity(entity).try_insert(cube);
+                extract_on_change::made();
+            }
             lit.push(entity);
         }
     }
-    for entity in cubes_to_take(&with.iter().collect::<Vec<_>>(), &lit) {
+    for entity in cubes_to_take(&with.iter().map(|(e, _)| e).collect::<Vec<_>>(), &lit) {
         commands.entity(entity).try_remove::<ReflectCube>();
     }
 }
@@ -2988,5 +3000,54 @@ mod tests {
         assert!(!temporal_of(false, Some(UpscaleSettings::Scale(UVec2::new(1280, 720)))), "plain render scale has no temporal filter");
         assert!(temporal_of(true, Some(UpscaleSettings::Bilinear(UpscaleQuality::Quality))), "TAA + Bilinear");
         assert!(temporal_of(true, Some(UpscaleSettings::Scale(UVec2::new(1280, 720)))), "TAA + plain render scale");
+    }
+
+    /// The view has the camera's cube in the frame it is put on, changed or taken off, whether it
+    /// is written every frame or only on a change; an unchanged one is not written again.
+    #[test]
+    fn the_views_cube_follows_the_cameras_at_once() {
+        use crate::extract_on_change::test_worlds::{app, render_entity, render_world, written};
+        let light = |n: u128, intensity: f32| EnvironmentMapLight {
+            diffuse_map: Handle::Uuid(bevy::asset::uuid::Uuid::from_u128(n), std::marker::PhantomData),
+            specular_map: Handle::Uuid(bevy::asset::uuid::Uuid::from_u128(n + 1), std::marker::PhantomData),
+            intensity,
+            ..default()
+        };
+        let mut seen = [Vec::new(), Vec::new()];
+        for (on_change, seen) in [false, true].into_iter().zip(&mut seen) {
+            let mut app = app();
+            let render = app.sub_app_mut(RenderApp);
+            if on_change {
+                render.add_systems(ExtractSchedule, extract_cube::<true>);
+            } else {
+                render.add_systems(ExtractSchedule, extract_cube::<false>);
+            }
+            let camera = app.world_mut().spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, bevy::render::sync_world::SyncToRenderWorld)).id();
+            let mut frame = |app: &mut App| {
+                app.update();
+                let view = render_entity(app, camera);
+                let cube = render_world(app).get::<ReflectCube>(view).copied();
+                seen.push(cube);
+                cube.map(|_| written::<ReflectCube>(app, view))
+            };
+            assert_eq!(frame(&mut app), None, "no light, no cube");
+            app.world_mut().entity_mut(camera).insert(light(1, 1.0));
+            let first = frame(&mut app);
+            assert!(first.is_some());
+            assert_eq!(frame(&mut app) == first, on_change, "an unchanged cube is written again only without the gate");
+            app.world_mut().get_mut::<EnvironmentMapLight>(camera).unwrap().intensity = 2.0;
+            assert_ne!(frame(&mut app), first);
+            app.world_mut().entity_mut(camera).insert(light(7, 2.0));
+            frame(&mut app);
+            app.world_mut().entity_mut(camera).insert(crate::taa::TemporalAa::default());
+            frame(&mut app);
+            app.world_mut().entity_mut(camera).remove::<EnvironmentMapLight>();
+            assert_eq!(frame(&mut app), None, "taken off");
+            app.world_mut().entity_mut(camera).insert(light(7, 2.0));
+            frame(&mut app);
+        }
+        let [every_frame, on_change] = seen;
+        assert_eq!(on_change, every_frame);
+        assert_eq!(on_change.len(), 8);
     }
 }

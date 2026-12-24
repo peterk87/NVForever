@@ -1841,6 +1841,11 @@ struct Trip {
 struct StagedArrival {
     dest: Option<nvf_play::Location>,
     trip: Option<Trip>,
+    /// What this frame gives it (`stream_pace.rs`): its time, `None` for
+    /// [`STAGED_ARRIVAL_BUDGET`], or nothing at all, and what it took.
+    time: Option<std::time::Duration>,
+    waits: bool,
+    took: std::time::Duration,
 }
 
 impl StagedArrival {
@@ -1861,11 +1866,15 @@ impl StagedArrival {
     /// `render.settled` starts over with each place staged, and the staged streamer's own
     /// flag (`loaded`) may still be the last place's until its cells are dropped.
     fn take_ready(&mut self, render: &StagedRender, loaded: bool) -> Option<Trip> {
-        if render.settled && loaded {
+        if self.ready(render, loaded) && !self.waits {
             self.trip.take()
         } else {
             None
         }
+    }
+
+    fn ready(&self, render: &StagedRender, loaded: bool) -> bool {
+        self.trip.is_some() && render.settled && loaded
     }
 
     /// The place whose arrival is still to run or under way: nvf-play's staging waits for it
@@ -3467,12 +3476,13 @@ impl Core {
         let here = |p: fnv_nav::Place| in_cells(world, streamer, p.space, p.pos);
         let near = |p: fnv_nav::Place| !here(p) && (in_cells(world, staged, p.space, p.pos) || matches!(p.space, Space::Interior(c) if doors.contains(&c)));
         let unseen = |p: fnv_nav::Place| !here(p);
-        let all = self.put_arrivals(&mut trip, game, nav, world, (&near, &unseen), phys, Some(t0 + STAGED_ARRIVAL_BUDGET), "on staging");
+        let all = self.put_arrivals(&mut trip, game, nav, world, (&near, &unseen), phys, Some(t0 + self.staged_arrival.time.unwrap_or(STAGED_ARRIVAL_BUDGET)), "on staging");
         trip.doors = Some(doors);
         if all {
             trip.settled += 1;
         }
-        let ms = t0.elapsed().as_secs_f64() * 1e3;
+        self.staged_arrival.took = t0.elapsed();
+        let ms = self.staged_arrival.took.as_secs_f64() * 1e3;
         (trip.ms, trip.frames) = ([trip.ms[0] + ms, trip.ms[1].max(ms)], trip.frames + 1);
         if trip.settled >= TRIP_SETTLE_FRAMES {
             info!(
@@ -5215,6 +5225,12 @@ pub fn drive(
             res.core.carried_off.clear();
         }
     }
+    // A staged place's arrival takes what the frame has for it: more at a door's full black,
+    // nothing in a frame with no room, for three in a row at most (stream_pace.rs).
+    pace.reach(crate::stream_pace::Job::Arrivals);
+    let arrival = &mut res.core.staged_arrival;
+    arrival.waits = pace.holds(crate::stream_pace::Job::Arrivals, || arrival.ready(&staged_render, staged.is_some_and(|s| s.settled)));
+    arrival.time = Some(pace.time_sharing(STAGED_ARRIVAL_BUDGET));
     // The game state: this module's, or the game being played (once its data is in).
     // Under the start's screen, the residents not handed to the AI yet, to draw.
     res.core.instant_speaker = None;
@@ -5297,6 +5313,7 @@ pub fn drive(
         }
         _ => return,
     };
+    pace.spent_sharing(std::mem::take(&mut res.core.staged_arrival.took));
     if let Some(a) = arrivals.as_deref_mut() {
         let pending = res.core.staged_arrival.pending();
         if a.0 != pending {
@@ -5595,14 +5612,18 @@ pub fn drive(
     drop(_span);
     // The first draws held back above: nearest first, within the time budget (at least
     // one drawn), with the readiness checks capped apart; script-created ones near the
-    // player past it ([`at_once_rule`]).
+    // player past it ([`at_once_rule`]). `due`: those near the player still not drawn after it,
+    // for whom a door's black stays up a little (`readahead::note_due_nearby`).
+    let mut due = 0;
     if let Some(time) = time_budget.filter(|_| !first_draws.is_empty()) {
         let _span = info_span!("ai::first_draws").entered();
         first_draws.sort_by(|a, b| a.dist.total_cmp(&b.dist));
         let mut b = SpawnBudget::new(pace.time(time), pace.count(READY_CHECKS_PER_FRAME));
         let t0 = std::time::Instant::now();
         for d in first_draws {
+            let near = d.place_root == root && d.dist <= crate::readahead::DUE_NEAR * crate::readahead::DUE_NEAR;
             if !d.rule.bypass_budget && !b.may_try(t0.elapsed(), !d.rule.draw_unready) {
+                due += usize::from(near);
                 continue;
             }
             let r = &mut core.list[d.index];
@@ -5618,6 +5639,7 @@ pub fn drive(
                 r.at_once = false;
                 r.at_once_since = None;
             }
+            due += usize::from(near && !r.spawned && !r.failed);
         }
         left_now += b.left;
         first_drawn += b.drawn;
@@ -5625,6 +5647,7 @@ pub fn drive(
         pace.spent(t0.elapsed());
     }
     crate::readahead::note_spawn_frame(left_now, first_drawn);
+    crate::readahead::note_due_nearby(due);
     // Under the start's screen: the residents in view are drawn behind it, not
     // [`SPAWNS_PER_FRAME`] a frame once it is down, and the screen waits for them
     // ([`StartPlacing`]; `nvf_play::loading::StartActors`). Only once the cells around the

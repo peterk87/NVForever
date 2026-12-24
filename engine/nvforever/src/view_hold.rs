@@ -9,6 +9,7 @@
 //!
 //! Stacked on #5296 (the co-op pause, which adds `IN_MENU` and protocol version 156): merge after it.
 
+use crate::extract_on_change;
 use bevy::prelude::*;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use nvf_play::photo_mode::PhotoMode;
@@ -20,7 +21,12 @@ impl Plugin for ViewHoldPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<HeldShaderTime>().add_systems(Last, track);
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
-            render.add_systems(ExtractSchedule, extract_held).add_systems(Render, apply_held.in_set(RenderSystems::PrepareAssets));
+            render.add_systems(Render, apply_held.in_set(RenderSystems::PrepareAssets));
+            if extract_on_change::is_on() {
+                render.add_systems(ExtractSchedule, extract_held::<true>);
+            } else {
+                render.add_systems(ExtractSchedule, extract_held::<false>);
+            }
         }
     }
 }
@@ -54,8 +60,16 @@ fn still(mut time: Time) -> Time {
     time
 }
 
-fn extract_held(mut commands: Commands, held: Extract<Res<HeldShaderTime>>) {
-    commands.insert_resource(RenderHeldTime(held.0));
+/// `ON_CHANGE`: only when [`track`] wrote it (or never sent before), see extract_on_change.rs,
+/// whose line for the stats is written here, once a frame.
+fn extract_held<const ON_CHANGE: bool>(mut commands: Commands, held: Extract<Res<HeldShaderTime>>, sent: Option<Res<RenderHeldTime>>, mut stats: Local<Option<(std::time::Instant, u32)>>) {
+    if ON_CHANGE && sent.is_some() && !held.is_changed() {
+        extract_on_change::left_out();
+    } else {
+        commands.insert_resource(RenderHeldTime(held.0));
+        extract_on_change::made();
+    }
+    extract_on_change::log_stats(&mut stats);
 }
 
 /// Before the globals buffer is written (`RenderSystems::PrepareResources`): the extracted
@@ -78,5 +92,35 @@ mod tests {
         let s = still(t);
         assert_eq!(s.elapsed(), t.elapsed());
         assert_eq!(s.delta(), Duration::ZERO);
+    }
+
+    /// The held clock is in the render world in the frame it changes, and is not sent again.
+    #[test]
+    fn the_held_clock_is_sent_when_it_changes() {
+        use crate::extract_on_change::test_worlds::{app, render_world};
+        let mut app = app();
+        app.init_resource::<HeldShaderTime>();
+        app.sub_app_mut(RenderApp).add_systems(ExtractSchedule, extract_held::<true>);
+        let sent = |app: &mut App| {
+            let world = render_world(app);
+            let held = world.resource::<RenderHeldTime>().0.map(|t| t.elapsed());
+            (held, world.get_resource_change_ticks::<RenderHeldTime>().expect("sent").changed.get())
+        };
+        app.update();
+        let (held, first) = sent(&mut app);
+        assert_eq!(held, None, "sent in the first frame though nothing is held");
+        app.update();
+        assert_eq!(sent(&mut app), (None, first), "nothing changed: not sent again");
+        let mut t = Time::<()>::default();
+        t.advance_by(Duration::from_millis(1500));
+        app.world_mut().resource_mut::<HeldShaderTime>().0 = Some(t);
+        app.update();
+        let (held, second) = sent(&mut app);
+        assert_eq!(held, Some(t.elapsed()), "the frame it is held in");
+        app.update();
+        assert_eq!(sent(&mut app), (held, second));
+        app.world_mut().resource_mut::<HeldShaderTime>().0 = None;
+        app.update();
+        assert_eq!(sent(&mut app).0, None, "the frame it is let go in");
     }
 }

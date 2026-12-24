@@ -18,6 +18,9 @@ use bevy_shape::HalfSpace;
 use bevy_transform::components::GlobalTransform;
 use tracing::{error, warn};
 
+use super::nvf_bits::{
+    nvf_cluster_bits, nvf_less_cpu_stats, AssignStats, NvfClusterKind, NvfLampUnseen, ViewInputs,
+};
 use super::{ClusterConfig, ClusterFarZMode, ClusteredDecal, Clusters, GlobalClusterSettings};
 use crate::{
     cluster::ClusterableObjects, EnvironmentMapLight, IrradianceVolume, LightProbe, PointLight,
@@ -38,7 +41,7 @@ const VEC2_HALF_NEGATIVE_Y: Vec2 = Vec2::new(0.5, -0.5);
 const DEFAULT_FAR_DEPTH: f32 = 1000.0;
 
 /// Data required for assigning objects to clusters.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClusterableObjectAssignmentData {
     entity: Entity,
     // TODO: We currently ignore the scale on the transform. This is confusing.
@@ -60,7 +63,7 @@ impl ClusterableObjectAssignmentData {
 
 /// Data needed to assign objects to clusters that's specific to the type of
 /// clusterable object.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClusterableObjectType {
     /// Data needed to assign point lights to clusters.
     PointLight {
@@ -171,6 +174,15 @@ type ReadyLightProbe = (
     Or<(With<EnvironmentMapLight>, With<IrradianceVolume>)>,
 );
 
+/// NVForever: the objects as they were gathered last frame, and which gathering that was
+/// (`nvf_bits.rs`): a view keeps its bits while nothing changes.
+#[derive(Default)]
+pub(crate) struct NvfGathered {
+    last: Vec<ClusterableObjectAssignmentData>,
+    gathering: u64,
+    stats: AssignStats,
+}
+
 /// Clusters point lights, spot lights, light probes, and decals.
 ///
 /// NOTE: Run this before `update_point_light_frusta`!
@@ -190,6 +202,7 @@ pub(crate) fn assign_objects_to_clusters(
         &PointLight,
         Option<&RenderLayers>,
         Option<&VolumetricLight>,
+        Option<&NvfLampUnseen>,
     )>,
     spot_lights_query: Query<(
         Entity,
@@ -198,6 +211,7 @@ pub(crate) fn assign_objects_to_clusters(
         &SpotLight,
         Option<&RenderLayers>,
         Option<&VolumetricLight>,
+        Option<&NvfLampUnseen>,
     )>,
     rect_lights_query: Query<(
         Entity,
@@ -218,6 +232,7 @@ pub(crate) fn assign_objects_to_clusters(
     decals_query: Query<(Entity, &GlobalTransform, &ViewVisibility), With<ClusteredDecal>>,
     mut clusterable_objects: Local<Vec<ClusterableObjectAssignmentData>>,
     mut spot_grid: Local<SpotGrid>,
+    mut nvf: Local<NvfGathered>,
     mut max_clusterable_objects_warning_emitted: Local<bool>,
     global_cluster_settings: Option<Res<GlobalClusterSettings>>,
 ) {
@@ -226,14 +241,33 @@ pub(crate) fn assign_objects_to_clusters(
     };
 
     let room_box = probe_clip_mode();
+    // NVForever: last frame's objects are kept to compare with, and their vector is used again.
+    let nvf = &mut *nvf;
+    let nvf_start = bevy_platform::time::Instant::now();
+    let nvf_bits = nvf_cluster_bits(&global_cluster_settings);
+    // A lamp whose light reaches nothing in view goes into no cluster, unless it casts shadows.
+    let mut nvf_unseen = 0;
+    let mut nvf_lit = |unseen: Option<&NvfLampUnseen>, at: Vec3, range: f32, shadows: bool| {
+        let lit = shadows || !unseen.is_some_and(|u| u.holds(at, range));
+        nvf_unseen += usize::from(!lit);
+        lit
+    };
+    core::mem::swap(&mut *clusterable_objects, &mut nvf.last);
     clusterable_objects.clear();
 
     // Collect clusterable objects if GPU clustering is disabled.
     if global_cluster_settings.gpu_clustering.is_none() {
         // collect just the relevant query data into a persisted vec to avoid reallocating each frame
         clusterable_objects.extend(point_lights_query.iter().filter_map(
-            |(entity, transform, view_visibility, point_light, maybe_layers, volumetric)| {
-                if view_visibility.get() {
+            |(entity, transform, view_visibility, point_light, maybe_layers, volumetric, unseen)| {
+                if view_visibility.get()
+                    && nvf_lit(
+                        unseen,
+                        transform.translation(),
+                        point_light.range,
+                        point_light.shadow_maps_enabled,
+                    )
+                {
                     Some(ClusterableObjectAssignmentData {
                         entity,
                         transform: GlobalTransform::from_translation(transform.translation()),
@@ -250,8 +284,15 @@ pub(crate) fn assign_objects_to_clusters(
             },
         ));
         clusterable_objects.extend(spot_lights_query.iter().filter_map(
-            |(entity, transform, view_visibility, spot_light, maybe_layers, volumetric)| {
-                if view_visibility.get() {
+            |(entity, transform, view_visibility, spot_light, maybe_layers, volumetric, unseen)| {
+                if view_visibility.get()
+                    && nvf_lit(
+                        unseen,
+                        transform.translation(),
+                        spot_light.range,
+                        spot_light.shadow_maps_enabled,
+                    )
+                {
                     Some(ClusterableObjectAssignmentData {
                         entity,
                         transform: *transform,
@@ -362,6 +403,12 @@ pub(crate) fn assign_objects_to_clusters(
         }
     }
 
+    // NVForever: another number for other objects.
+    if *clusterable_objects != nvf.last {
+        nvf.gathering += 1;
+    }
+    nvf.stats.unseen += nvf_unseen;
+
     for (camera_transform, camera, frustum, config, clusters, maybe_layers) in &mut views {
         let view_layers = maybe_layers.unwrap_or_default();
         let clusters = clusters.into_inner();
@@ -459,7 +506,35 @@ pub(crate) fn assign_objects_to_clusters(
 
         let cluster_count =
             (clusters.dimensions.x * clusters.dimensions.y * clusters.dimensions.z) as usize;
-        clusters.reset_for_new_frame(cluster_count, &global_cluster_settings);
+        // NVForever: with the bits the lists stay empty; and with the same camera, clusters and
+        // objects as last frame, the bits, the farthest depth and the count stay as they are.
+        clusters.reset_for_new_frame(
+            if nvf_bits { 0 } else { cluster_count },
+            &global_cluster_settings,
+        );
+        if nvf_bits {
+            let inputs = ViewInputs {
+                world_from_view,
+                clip_from_view: camera.clip_from_view(),
+                frustum: frustum.half_spaces,
+                layers: view_layers.clone(),
+                screen: screen_size,
+                dimensions: clusters.dimensions,
+                near: first_slice_depth,
+                far: far_z,
+                objects: nvf.gathering,
+            };
+            if clusters.nvf_bits.live && clusters.nvf_bits.inputs.as_ref() == Some(&inputs) {
+                nvf.stats.kept += 1;
+                nvf.stats
+                    .view(clusters.nvf_bits.objects.len(), clusters.nvf_bits.indices);
+                continue;
+            }
+            clusters.nvf_bits.start(clusters.dimensions, Some(inputs));
+        } else {
+            clusters.nvf_bits.live = false;
+        }
+        let mut nvf_objects = 0;
 
         let (mut total_cluster_index_count, mut farthest_z) = (0, 0.0f32);
         let view_from_world_row_2 = view_from_world.row(2);
@@ -595,6 +670,14 @@ pub(crate) fn assign_objects_to_clusters(
                     ),
                     radius: clusterable_object_sphere.radius * view_from_world_scale_max,
                 };
+
+                nvf_objects += 1;
+                if nvf_bits {
+                    clusters.nvf_bits.object(
+                        clusterable_object.entity,
+                        NvfClusterKind::from(&clusterable_object.object_type),
+                    );
+                }
 
                 let this_object_far_z = -view_from_world_row_2
                     .dot(clusterable_object.transform.translation().extend(1.0))
@@ -756,6 +839,20 @@ pub(crate) fn assign_objects_to_clusters(
                             * clusters.dimensions.z
                             + z) as usize;
 
+                        // NVForever: what follows for the kinds that take the whole row, as bits.
+                        if nvf_bits && spot_light_dir_sin_cos.is_none() {
+                            let (first, last) = match clusterable_object.object_type {
+                                ClusterableObjectType::ReflectionProbe => {
+                                    (min_x.max(clip_low.x), max_x.min(clip_high.x))
+                                }
+                                _ => (min_x, max_x),
+                            };
+                            if first <= last {
+                                clusters.nvf_bits.add(first, last, y, z);
+                            }
+                            continue;
+                        }
+
                         match clusterable_object.object_type {
                             ClusterableObjectType::SpotLight { .. } => {
                                 let (view_light_direction, angle_sin, angle_cos) =
@@ -819,9 +916,13 @@ pub(crate) fn assign_objects_to_clusters(
 
                                     if !angle_cull && !front_cull && !back_cull {
                                         // this cluster is affected by the spot light
-                                        clusterable_objects[cluster_index]
-                                            .add_spot_light(clusterable_object.entity);
-                                        total_cluster_index_count += 1;
+                                        if nvf_bits {
+                                            clusters.nvf_bits.add(x, x, y, z);
+                                        } else {
+                                            clusterable_objects[cluster_index]
+                                                .add_spot_light(clusterable_object.entity);
+                                            total_cluster_index_count += 1;
+                                        }
                                     }
                                     cluster_index += clusters.dimensions.z as usize;
                                 }
@@ -898,11 +999,20 @@ pub(crate) fn assign_objects_to_clusters(
             }
         }
 
+        if nvf_bits {
+            total_cluster_index_count = clusters.nvf_bits.indices;
+        }
+        nvf.stats.view(nvf_objects, total_cluster_index_count);
+
         // Save statistics for this frame so that the `dynamic_resizing` and
         // `ClusterFarZMode::MaxClusterableObjectRange` features can use them as
         // heuristics on the next frame.
         clusters.last_frame_total_cluster_index_count = Some(total_cluster_index_count);
         clusters.last_frame_farthest_z = Some(farthest_z);
+    }
+
+    if nvf_less_cpu_stats() {
+        nvf.stats.frame(nvf_start, nvf_bits);
     }
 }
 

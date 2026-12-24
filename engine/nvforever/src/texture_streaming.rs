@@ -41,6 +41,12 @@
 //! shape used over a sweep gets its blurriest level as target, which matters only for
 //! demotion. First-person, Pip-Boy screen and landscape-layer shapes are left out.
 //!
+//! **Hidden shapes.** With Occlusion culling on, a shape the GPU has found hidden behind
+//! nearer things for [`HIDDEN_READINGS`] answers running (vendored bevy_pbr `nvf_hidden.rs`)
+//! counts as unseen, though it is within the view: a building behind a hill asks for nothing.
+//! It sharpens as anything that comes into view does. `NVF_HIDDEN_TEXTURES=0`: hidden shapes
+//! ask as before. `NVF_LESS_CPU_STATS=1` logs how many shapes and reloads that left out.
+//!
 //! **Promotion and demotion** ([`Tracker::choose`], pure, over a small state):
 //! - promote, straight to the target, once the target has been sharper than the level loaded
 //!   for [`PROMOTE_AFTER_SECS`];
@@ -87,6 +93,7 @@ use nvf_assets::nif_surface_blend::{source_material, BlendShape};
 use nvf_assets::release::{GpuLedger, TextureByteBound};
 use nvf_assets::texture::{StreamedTexture, TextureCache, TextureUsage};
 use nvf_assets::NifMaterial;
+use bevy::pbr::NvfHiddenMeshes;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::OnceLock;
@@ -109,6 +116,10 @@ const SWAP_AID_ENV: &str = "NVF_PLAY_TEST_TEXTURE_SWAP";
 /// Shapes looked at per frame. [design: a few hundred microseconds of lookups; a place of
 /// 40,000 shapes is swept in 20 frames, a third of a second at 60 fps]
 pub const ENTITIES_PER_FRAME: usize = 2_000;
+
+/// The GPU's answers running after which a hidden shape asks for no textures. [design: about
+/// half a second, as long as a promotion waits; one passing behind a pillar goes on asking]
+pub const HIDDEN_READINGS: u32 = 30;
 
 /// Texels of a texture's largest side wanted per pixel of its object's size on screen.
 /// [design: 2, a texture usually wraps its object about once; module notes]
@@ -432,6 +443,10 @@ struct Tracked {
     failed_at: Option<f64>,
     /// Pinned after a low start: to be put back at its floor.
     restore: bool,
+    /// The sharpest level hidden shapes would have wanted in the sweep under way, and whether
+    /// they alone would have had it sharpened in the last one (the `spared` count).
+    hidden: Option<u32>,
+    spared: bool,
 }
 
 impl Tracked {
@@ -450,6 +465,8 @@ impl Tracked {
             last_reload: None,
             failed_at: None,
             restore,
+            hidden: None,
+            spared: false,
         }
     }
 
@@ -519,6 +536,8 @@ pub struct Counters {
     pub waits: u64,
     /// Promotions a view other than the primary wanted (#9019).
     pub promoted_by_other: u64,
+    /// Times a texture was not to be sharpened because only hidden shapes wanted it to be.
+    pub spared: u64,
 }
 
 /// The streamer's decisions, as pure functions of time and this state (the Bevy system
@@ -577,6 +596,14 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         t.sweep_px = t.sweep_px.max(size.px.unwrap_or(f32::INFINITY));
     }
 
+    /// A hidden shape uses texture `key` at `px` pixels ([`Tracker::see`]): it asks for nothing,
+    /// and what it would have asked for is only counted.
+    pub fn pass_over(&mut self, key: K, px: Option<f32>) {
+        let Some(t) = self.tracked.get_mut(&key) else { return };
+        let level = wanted_level(px, t.info.file_side, t.info.floor, t.info.file_levels);
+        t.hidden = Some(t.hidden.map_or(level, |l| l.min(level)));
+    }
+
     /// A sweep ended: each texture's sharpest wanted level becomes its target (its blurriest
     /// level when no seen shape used it), and the next sweep starts empty.
     pub fn end_sweep(&mut self, now: f64) {
@@ -586,6 +613,9 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
             t.by_other = matches!((t.sweep, primary), (Some(s), Some(p)) if s < p);
             t.target = Some(t.sweep.take().unwrap_or_else(|| blurriest(t.info.floor, t.info.file_levels)));
             t.px = std::mem::take(&mut t.sweep_px);
+            let spared = t.hidden.take().is_some_and(|l| l < t.loaded && t.target.is_some_and(|seen| seen >= t.loaded));
+            self.counters.spared += u64::from(spared && !t.spared);
+            t.spared = spared;
             t.observe(now);
         }
     }
@@ -759,6 +789,16 @@ pub struct Streaming {
     ends_at_debug: u64,
     /// This frame's views (kept to reuse the list's memory).
     views: Views,
+    /// `NVF_LESS_CPU_STATS=1`: the shapes within the view and the hidden ones among them since
+    /// the last line, and when that was (real seconds).
+    shapes: [u64; 2],
+    last_stats: f64,
+}
+
+/// Whether hidden shapes ask for no textures (`NVF_HIDDEN_TEXTURES=0`: they ask).
+fn leave_out_hidden() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_HIDDEN_TEXTURES").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// The plugin; `read_ini`: a `--play` run, whose saved row counts; `benchmark`: a benchmark
@@ -942,6 +982,7 @@ fn stream(
     cameras: PlayCameras,
     swept: Query<Entity, SweptShapes>,
     shapes: Query<ShapeItem>,
+    hidden: Option<Res<NvfHiddenMeshes>>,
 ) {
     let (Some(mut cache), Some(data)) = (cache, data) else { return };
     let now = real.elapsed_secs_f64();
@@ -966,6 +1007,8 @@ fn stream(
     collect_views(&cameras, &mut state.views);
     if state.views.primary.is_some() {
         let end = (state.cursor + ENTITIES_PER_FRAME).min(state.list.len());
+        // Asked shape by shape: the render world waits for the answers' lock.
+        let hidden = hidden.as_deref().filter(|_| leave_out_hidden());
         for &e in &state.list[state.cursor..end] {
             let Ok((seen, at, aabb, ordinary, blend, layers)) = shapes.get(e) else { continue };
             if !seen.get() {
@@ -978,8 +1021,15 @@ fn stream(
             }
             let (centre, radius) = sphere(at, aabb);
             let Some(size) = state.views.size(centre, radius, layers.unwrap_or(DEFAULT_LAYERS)) else { continue };
+            let behind = hidden.as_ref().is_some_and(|h| h.readings(e) >= HIDDEN_READINGS);
+            state.shapes[0] += 1;
+            state.shapes[1] += u64::from(behind);
             for image in nvf_assets::release::material_images(material) {
-                state.tracker.see_sized(image.id(), size);
+                if behind {
+                    state.tracker.pass_over(image.id(), size.px);
+                } else {
+                    state.tracker.see_sized(image.id(), size);
+                }
             }
         }
         state.cursor = end;
@@ -1006,6 +1056,12 @@ fn stream(
                 state.tracker.refused(pick.key, now);
             }
         }
+    }
+
+    if crate::gpu_feedback::less_cpu_stats() && now - state.last_stats >= 5.0 {
+        state.last_stats = now;
+        let [seen, behind] = std::mem::take(&mut state.shapes);
+        info!("less cpu, hidden textures: {behind} of {seen} shapes looked at were hidden and asked for nothing; {} reloads not asked for so far", state.tracker.counters.spared);
     }
 
     if now - state.last_debug >= DEBUG_EVERY_SECS {
@@ -1369,6 +1425,37 @@ mod tests {
         assert!(t.choose(10.4, OPEN).is_empty());
         assert_eq!(t.choose(10.5, OPEN), vec![Pick { key: 1, level: 0, kind: Kind::Promote }], "two levels at once");
         assert!(t.choose(10.5, Gate { open: false, tight: false }).is_empty(), "nothing while the place settles or a loading screen is up");
+    }
+
+    #[test]
+    fn hidden_shapes_ask_for_nothing_and_what_they_would_have_asked_is_counted_once() {
+        // Texture 1 is used by a hidden shape alone, 2 by a hidden and a seen one, 3 by a seen
+        // one: what is asked for is what the seen shapes alone would ask.
+        let sweep = |t: &mut Tracker<u32>, now: f64| {
+            t.pass_over(1, Some(1024.0));
+            t.pass_over(2, Some(1024.0));
+            t.see(2, Some(512.0));
+            t.see(3, Some(1024.0));
+            t.end_sweep(now);
+        };
+        let mut t = Tracker::default();
+        t.refresh([1, 2, 3].map(|k| (k, info(2))), none(), 0.0);
+        sweep(&mut t, 0.0);
+        sweep(&mut t, 0.3);
+        let mut seen_alone = swept(&[(2, Some(512.0)), (3, Some(1024.0))], 0.0);
+        seen_alone.refresh([1, 2, 3].map(|k| (k, info(2))), none(), 0.0);
+        let by_key = |mut picks: Vec<Pick<u32>>| {
+            picks.sort_by_key(|p| p.key);
+            picks
+        };
+        assert_eq!(by_key(t.choose(1.0, OPEN)), by_key(seen_alone.choose(1.0, OPEN)));
+        assert_eq!(by_key(t.choose(1.0, OPEN)).iter().map(|p| (p.key, p.level)).collect::<Vec<_>>(), vec![(2, 1), (3, 0)]);
+        assert_eq!(t.counters.spared, 1, "texture 1, once for two sweeps");
+        // It comes out from behind: it asks, and waits as anything does that comes into view.
+        t.see(1, Some(1024.0));
+        t.end_sweep(2.0);
+        assert!(t.choose(2.4, OPEN).iter().all(|p| p.key != 1));
+        assert!(t.choose(2.5, OPEN).iter().any(|p| p.key == 1 && p.level == 0));
     }
 
     #[test]

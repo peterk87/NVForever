@@ -42,7 +42,7 @@ use bevy_render::{
         GpuPreprocessingSupport, GpuSceneUnpackingJob, IndirectBatchSet, IndirectParametersBuffers,
         IndirectParametersBuildJob, IndirectParametersBuildJobs, IndirectParametersIndexed,
         IndirectParametersMetadata, IndirectParametersNonIndexed,
-        LatePreprocessWorkItemIndirectParameters, nvf_cull_stats, PreprocessWorkItem, PreprocessWorkItemBuffers,
+        LatePreprocessWorkItemIndirectParameters, nvf_cull_stats, nvf_hidden_feedback, PreprocessWorkItem, PreprocessWorkItemBuffers,
         nvf_packed_bins, SceneUnpackingBuffers, SceneUnpackingBuffersKey, SceneUnpackingClassBuffers,
         UntypedPhaseBatchedInstanceBuffers,
         UntypedPhaseIndirectParametersBuffers,
@@ -54,8 +54,8 @@ use bevy_render::{
         binding_types::{storage_buffer, storage_buffer_read_only, texture_2d, uniform_buffer},
         BindGroup, BindGroupEntries, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
         BindGroupLayoutEntries, BindGroupLayoutId, BindingResource, Buffer, BufferBinding,
-        BufferId, BufferVec, CachedComputePipelineId, ComputePassDescriptor,
-        ComputePipelineDescriptor, DynamicBindGroupLayoutEntries, PartialBufferVec, PipelineCache,
+        BufferId, BufferVec, CachedComputePipelineId, ComputePass,
+        ComputePassDescriptor, ComputePipelineDescriptor, DynamicBindGroupLayoutEntries, PartialBufferVec, PipelineCache,
         RawBufferVec, ShaderStages, ShaderType, SparseBufferUpdateBindGroups,
         SparseBufferUpdateJobs, SparseBufferUpdatePipelines, SpecializedComputePipeline,
         SpecializedComputePipelines, TextureSampleType, TextureViewId, UninitBufferVec,
@@ -875,6 +875,9 @@ impl Plugin for GpuMeshPreprocessPlugin {
                     .before(Core3dSystems::MainPass),
             );
         }
+
+        // NVForever: the culling's answers on the CPU, when they are asked for.
+        super::nvf_hidden::build(app);
     }
 }
 
@@ -1361,6 +1364,9 @@ pub fn late_gpu_preprocess(
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     nvf_preprocessing_support: Res<GpuPreprocessingSupport>,
+    // NVForever: what this phase finds hidden, for the CPU (nvf_hidden.rs).
+    mut nvf_hidden: Option<ResMut<super::nvf_hidden::NvfHiddenReadback>>,
+    nvf_frame: Res<bevy_diagnostic::FrameCount>,
     mut ctx: RenderContext,
 ) {
     // NVForever: run only once the whole preprocessing chain exists (`pipelines_are_loaded`).
@@ -1391,7 +1397,28 @@ pub fn late_gpu_preprocess(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
+    let nvf_device = ctx.render_device().clone();
     let command_encoder = ctx.command_encoder();
+
+    // NVForever: the bits this phase sets, all clear.
+    let nvf_slots = batched_instance_buffers.current_input_buffer.len();
+    let nvf_bits = nvf_hidden.as_deref_mut().map(|hidden| {
+        super::nvf_hidden::begin(
+            hidden,
+            command_encoder,
+            &nvf_device,
+            &pipeline_cache,
+            nvf_slots,
+            nvf_frame.0,
+        )
+    });
+    let nvf_margin = nvf_hidden.as_ref().map(|hidden| hidden.margin.to_bits());
+    let nvf_set_immediates = |compute_pass: &mut ComputePass<'_>, offset: u32| {
+        match nvf_margin {
+            Some(margin) => compute_pass.set_immediates(0, bytemuck::bytes_of(&[offset, margin])),
+            None => compute_pass.set_immediates(0, bytemuck::bytes_of(&offset)),
+        }
+    };
 
     let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
         label: Some("late_mesh_preprocessing"),
@@ -1401,6 +1428,9 @@ pub fn late_gpu_preprocess(
     let pass_span = diagnostics.pass_span(&mut compute_pass, "late_mesh_preprocessing");
 
     compute_pass.set_pipeline(preprocess_pipeline);
+    if let Some(bits) = &nvf_bits {
+        compute_pass.set_bind_group(1, bits, &[]);
+    }
 
     // Loop over each phase. Because we built the phases in parallel,
     // each phase has a separate set of instance buffers.
@@ -1460,10 +1490,7 @@ pub fn late_gpu_preprocess(
 
         // Transform and cull indexed meshes if there are any.
         if let Some(late_indexed_bind_group) = maybe_late_indexed_bind_group {
-            compute_pass.set_immediates(
-                0,
-                bytemuck::bytes_of(late_indirect_parameters_indexed_offset),
-            );
+            nvf_set_immediates(&mut compute_pass, *late_indirect_parameters_indexed_offset);
 
             compute_pass.set_bind_group(0, late_indexed_bind_group, &dynamic_offsets);
             compute_pass.dispatch_workgroups_indirect(
@@ -1475,10 +1502,7 @@ pub fn late_gpu_preprocess(
 
         // Transform and cull non-indexed meshes if there are any.
         if let Some(late_non_indexed_bind_group) = maybe_late_non_indexed_bind_group {
-            compute_pass.set_immediates(
-                0,
-                bytemuck::bytes_of(late_indirect_parameters_non_indexed_offset),
-            );
+            nvf_set_immediates(&mut compute_pass, *late_indirect_parameters_non_indexed_offset);
 
             compute_pass.set_bind_group(0, late_non_indexed_bind_group, &dynamic_offsets);
             compute_pass.dispatch_workgroups_indirect(
@@ -1490,6 +1514,12 @@ pub fn late_gpu_preprocess(
     }
 
     pass_span.end(&mut compute_pass);
+    drop(compute_pass);
+
+    // NVForever: and on their way back.
+    if let Some(hidden) = nvf_hidden.as_deref_mut() {
+        super::nvf_hidden::end(hidden, command_encoder, &nvf_device, view, nvf_slots, nvf_frame.0);
+    }
 }
 
 /// A render graph system, run for each view, that builds the indirect
@@ -2030,6 +2060,17 @@ impl SpecializedComputePipeline for PreprocessPipeline {
             }
         }
 
+        // NVForever: the late phase also notes what it finds hidden, for the CPU
+        // (nvf_hidden.rs): a second group with the bits, and the margin of the test.
+        let nvf_hidden = nvf_hidden_feedback()
+            && key.contains(PreprocessPipelineKey::OCCLUSION_CULLING)
+            && !key.contains(PreprocessPipelineKey::EARLY_PHASE);
+        let mut layout = vec![self.bind_group_layout.clone()];
+        if nvf_hidden {
+            shader_defs.push("NVF_HIDDEN".into());
+            layout.push(super::nvf_hidden::hidden_bind_group_layout());
+        }
+
         ComputePipelineDescriptor {
             label: Some(
                 format!(
@@ -2049,8 +2090,10 @@ impl SpecializedComputePipeline for PreprocessPipeline {
                 )
                 .into(),
             ),
-            layout: vec![self.bind_group_layout.clone()],
-            immediate_size: if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
+            layout,
+            immediate_size: if nvf_hidden {
+                8
+            } else if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
                 4
             } else {
                 0

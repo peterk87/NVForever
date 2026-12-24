@@ -41,6 +41,7 @@ mod mobile_performance;
 mod quality_governor;
 mod gpu_choice;
 mod gpu_occlusion;
+mod visibility_cost;
 mod texture_size;
 // What macOS and iPadOS share (MetalFX) and iPad's UIKit input (apple/).
 #[cfg(apple_metal)]
@@ -162,6 +163,7 @@ mod facegen;
 mod flashlight;
 mod flashlight_ini;
 mod eye_adapt;
+mod extract_on_change;
 mod fog;
 mod haze;
 mod hdr;
@@ -369,6 +371,7 @@ mod terrain_surface;
 mod mesh_blend_rule;
 mod mesh_terrain_blend;
 mod terrain_lod;
+mod gpu_feedback;
 mod gpu_ready;
 mod terrain_parallax_ab;
 mod terrain_shadows;
@@ -2885,6 +2888,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Bevy's GPU occlusion culling: the Graphics row Occlusion culling, read at the start
     // (the test aid NVF_OCCLUSION_CULLING overrides it).
     .add_plugins(gpu_occlusion::GpuOcclusionPlugin { read_ini: play_settings || benchmark_reads_ini })
+    .add_plugins(visibility_cost::VisibilityCostPlugin)
     // The driver's pipeline cache kept on disk (pipeline_disk_cache.rs).
     .add_plugins(pipeline_disk_cache::PipelineDiskCachePlugin)
     // Lights clustered on the CPU, Bevy's own fallback: its GPU clustering made about six
@@ -2972,6 +2976,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // wgpu's clean-up of finished GPU work on a thread of its own, not the render thread's
     // queue submit (gpu_poll.rs, #1427).
     .add_plugins(gpu_poll::GpuPollPlugin)
+    // The render thread's own time, for the upload limit (gpu_feedback.rs).
+    .add_plugins(gpu_feedback::GpuFeedbackPlugin)
     .insert_resource(StartPose {
         position: start,
         heading: args.heading,

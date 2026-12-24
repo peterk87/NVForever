@@ -80,6 +80,10 @@ struct Immediates {
     /// The offset into the `late_preprocess_work_item_indirect_parameters`
     /// buffer.
     late_preprocess_work_item_indirect_offset: u32,
+    /// NVForever: how far round a hidden box, as a part of the screen's height and width, it
+    /// must be hidden too before the CPU hears of it (`nvf_hidden`).
+    @if(NVF_HIDDEN)
+    nvf_margin: f32,
 }
 
 /// The current frame's `MeshInput`.
@@ -124,6 +128,64 @@ struct Immediates {
 
 @if(OCCLUSION_CULLING)
 var<immediate> immediates: Immediates;
+
+/// NVForever: what the late phase finds hidden, for the CPU (nvf_hidden.rs): one bit for each
+/// slot of `current_input`, cleared every frame. Only this phase sets bits, so a mesh outside
+/// the view, of another view or never tested reads as seen.
+@if(NVF_HIDDEN)
+@group(1) @binding(0) var<storage, read_write> nvf_hidden: array<atomic<u32>>;
+
+/// NVForever: how many frames ahead of a moving mesh it must be hidden: the CPU acts on this
+/// answer two to four frames from now (nvf_hidden.rs `READING_FRAMES`).
+@if(NVF_HIDDEN)
+const NVF_FRAMES_AHEAD: f32 = 5.0;
+
+/// NVForever: tells the CPU that the mesh in slot `input_index`, which this phase leaves out,
+/// is hidden with room to spare. The CPU hears it frames later, so the box is grown by the
+/// margin on every side and by where the mesh is going, and one that is not wholly on the
+/// screen does not count: a turn of the camera could bring the rest of it into view.
+@if(NVF_HIDDEN)
+fn nvf_note_hidden(
+    input_index: u32,
+    world_from_local: mat4x4<f32>,
+    previous_world_from_local: mat4x4<f32>,
+) {
+    let word = input_index / 32u;
+    if (word >= arrayLength(&nvf_hidden)) {
+        return;
+    }
+    let center = mesh_culling_data[input_index].aabb_center.xyz;
+    let half_extents = mesh_culling_data[input_index].aabb_half_extents.xyz;
+    let ahead =
+        (world_from_local[3].xyz - previous_world_from_local[3].xyz) * NVF_FRAMES_AHEAD;
+
+    let infinity = bitcast<f32>(0x7f800000u);
+    let neg_infinity = bitcast<f32>(0xff800000u);
+    var aabb = vec4(infinity, infinity, neg_infinity, neg_infinity);
+    var max_depth_view = neg_infinity;
+    for (var i = 0u; i < 16u; i += 1u) {
+        let local_pos = center + select(
+            vec3(-1.0),
+            vec3(1.0),
+            vec3((i & 1) != 0, (i & 2) != 0, (i & 4) != 0)
+        ) * half_extents;
+        let world_pos = (world_from_local * vec4(local_pos, 1.0)).xyz
+            + select(vec3(0.0), ahead, i >= 8u);
+        let uv_pos = ndc_to_uv(position_world_to_ndc(world_pos).xy);
+        aabb = vec4(min(aabb.xy, uv_pos), max(aabb.zw, uv_pos));
+        max_depth_view = max(max_depth_view, position_world_to_view(world_pos).z);
+    }
+    max_depth_view = min(-view.clip_from_view[3][2], max_depth_view);
+
+    aabb = aabb + vec4(-1.0, -1.0, 1.0, 1.0) * immediates.nvf_margin;
+    if (any(aabb.xy < vec2(0.0)) || any(aabb.zw > vec2(1.0))) {
+        return;
+    }
+    if (view_z_to_depth_ndc(max_depth_view)
+            < occlusion_culling::nvf_occluder_depth(aabb, depth_pyramid)) {
+        atomicOr(&nvf_hidden[word], 1u << (input_index % 32u));
+    }
+}
 
 @if(FRUSTUM_CULLING)
 /// Returns true if the view frustum intersects an oriented bounding box (OBB).
@@ -355,6 +417,9 @@ fn main(@builtin(global_invocation_id) global_invocation_id: vec3<u32>) {
         late_preprocess_work_items[output_work_item_index].input_index = input_index;
         late_preprocess_work_items[output_work_item_index].output_or_indirect_parameters_index =
             indirect_parameters_index;
+}
+@if(NVF_HIDDEN) {
+        nvf_note_hidden(input_index, world_from_local, previous_world_from_local);
 }
         // This mesh is culled. Skip it.
         return;

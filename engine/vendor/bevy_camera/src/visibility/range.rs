@@ -22,7 +22,7 @@ use bevy_reflect::Reflect;
 use bevy_transform::components::GlobalTransform;
 use bevy_utils::Parallel;
 
-use super::{check_visibility_cpu_culling, VisibilitySystems};
+use super::{check_visibility_cpu_culling, nvf_pass, NvfPass, VisibilitySystems};
 use crate::{camera::Camera, primitives::Aabb, visibility::NoCpuCulling, ShadowLodOrigin};
 
 /// A plugin that enables [`VisibilityRange`]s, which allow entities to be
@@ -240,6 +240,45 @@ impl VisibleEntityRanges {
                 .is_some_and(|bits| bits & mask != 0)
         }
     }
+
+    /// NVForever: writes down which views `entity` is in range of, once a frame.
+    #[inline]
+    pub(super) fn set(&mut self, entity: Entity, visibility: u32) {
+        if let Some(slot) = self.dense.get_mut(entity.index_u32() as usize) {
+            *slot.get_mut() = range_slot(entity, visibility);
+        } else {
+            self.entities.insert(entity, visibility);
+        }
+    }
+}
+
+#[inline]
+fn range_slot(entity: Entity, visibility: u32) -> u64 {
+    (u64::from(entity.generation().to_bits()) << 32) | u64::from(visibility)
+}
+
+/// NVForever: the bits of the views at `eyes` that are in range of an entity.
+#[inline]
+pub(super) fn range_bits(
+    eyes: &[(bevy_math::Vec3A, u32)],
+    entity_transform: &GlobalTransform,
+    maybe_model_aabb: Option<&Aabb>,
+    visibility_range: &VisibilityRange,
+) -> u32 {
+    let model_position = match (visibility_range.use_aabb, maybe_model_aabb) {
+        (true, Some(model_aabb)) => entity_transform
+            .affine()
+            .transform_point3a(model_aabb.center),
+        _ => entity_transform.translation_vec3a(),
+    };
+    let test = |&(p, mask): &(bevy_math::Vec3A, u32)| {
+        if visibility_range.is_visible_at_all((p - model_position).length()) { mask } else { 0 }
+    };
+    match eyes {
+        [a] => test(a),
+        [a, b] => test(a) | test(b),
+        _ => eyes.iter().fold(0, |mask, v| mask | test(v)),
+    }
 }
 
 /// Checks all entities against all views in order to determine which entities
@@ -256,11 +295,18 @@ pub fn check_visibility_ranges(
         (Entity, &GlobalTransform, Option<&Aabb>, &VisibilityRange),
         Without<NoCpuCulling>,
     >,
+    mut nvf_pass: NvfPass,
 ) {
+    let started = nvf_pass::clock(nvf_pass.state.as_deref());
     visible_entity_ranges.clear();
 
     // Early out if the visibility range feature isn't in use.
     if entity_query.is_empty() {
+        // NVForever: the cameras still have to be done.
+        if nvf_pass.on() {
+            nvf_pass.run(&mut visible_entity_ranges, &[]);
+            nvf_pass::add_time(nvf_pass.state.as_deref_mut(), started, |stats| &mut stats.check_ns);
+        }
         return;
     }
 
@@ -278,6 +324,7 @@ pub fn check_visibility_ranges(
         }
     }
     if views.is_empty() {
+        // NVForever: no camera, so nothing to list. `check_visibility_cpu_culling` finds that too.
         return;
     }
 
@@ -291,27 +338,19 @@ pub fn check_visibility_ranges(
         ranges.dense.reserve_exact(len.next_power_of_two());
     }
     ranges.dense.resize_with(len, || AtomicU64::new(0));
+    if nvf_pass.on() {
+        nvf_pass.run(ranges, &views);
+        nvf_pass::add_time(nvf_pass.state.as_deref_mut(), started, |stats| &mut stats.check_ns);
+        return;
+    }
     let dense = &ranges.dense;
     entity_query.par_iter().for_each(
         |(entity, entity_transform, maybe_model_aabb, visibility_range)| {
-            let model_position = match (visibility_range.use_aabb, maybe_model_aabb) {
-                (true, Some(model_aabb)) => entity_transform
-                    .affine()
-                    .transform_point3a(model_aabb.center),
-                _ => entity_transform.translation_vec3a(),
-            };
-            let test = |&(p, mask): &(bevy_math::Vec3A, u32)| {
-                if visibility_range.is_visible_at_all((p - model_position).length()) { mask } else { 0 }
-            };
-            let visibility = match views.as_slice() {
-                [a] => test(a),
-                [a,b] => test(a) | test(b),
-                _ => views.iter().fold(0, |mask, v| mask | test(v)),
-            };
+            let visibility =
+                range_bits(&views, entity_transform, maybe_model_aabb, visibility_range);
             if visibility != 0 {
                 if let Some(slot) = dense.get(entity.index_u32() as usize) {
-                    let generation = u64::from(entity.generation().to_bits());
-                    slot.store((generation << 32) | u64::from(visibility), Ordering::Relaxed);
+                    slot.store(range_slot(entity, visibility), Ordering::Relaxed);
                 } else {
                     par_local.borrow_local_mut().push((entity, visibility));
                 }
@@ -321,6 +360,7 @@ pub fn check_visibility_ranges(
     for batch in par_local.iter_mut() {
         ranges.entities.extend(batch.drain(..));
     }
+    nvf_pass::add_time(nvf_pass.state.as_deref_mut(), started, |stats| &mut stats.check_ns);
 }
 
 #[cfg(test)]

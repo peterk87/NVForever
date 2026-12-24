@@ -58,7 +58,7 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
     AddressMode, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, FilterMode,
@@ -373,7 +373,7 @@ pub struct HeatHazePlugin;
 impl Plugin for HeatHazePlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "heat_haze.wesl");
-        app.add_plugins((ExtractComponentPlugin::<HeatHaze>::default(), UniformComponentPlugin::<HeatHaze>::default()))
+        app.add_plugins((crate::extract_on_change::ExtractInPlacePlugin::<HeatHaze>::every_frame(), UniformComponentPlugin::<HeatHaze>::default()))
             .add_systems(PostUpdate, follow_weather.after(bevy::camera::CameraUpdateSystems).after(bevy::transform::TransformSystems::Propagate));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app

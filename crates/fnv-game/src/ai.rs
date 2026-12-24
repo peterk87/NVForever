@@ -231,6 +231,19 @@ pub(crate) struct PackageDoorLists<'a> {
 /// The least time between two scans for actors whose choice is due, in seconds.
 const SCAN_STEP: f64 = 0.25;
 
+/// When the periodic scan runs ([`Game::tick_packages`]): the host may have it miss the frames
+/// its physics steps in ([`Game::note_step_frame`]). Not saved.
+#[derive(Default)]
+pub(crate) struct ScanFrames {
+    /// Physics stepped in this frame and does not in the next.
+    better_next: bool,
+    /// A scan put off to this frame: when it was due.
+    put_off: Option<f64>,
+    /// Scans, and those a frame later, since [`Game::take_package_scans`].
+    scans: u32,
+    later: u32,
+}
+
 impl<'a> Game<'a> {
     /// The AI package list of an actor reference: its base form's `PKID` list, or its
     /// template's when the template supplies the AI packages, followed through
@@ -1381,6 +1394,19 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// The host's word on this frame, before its tick: the frame has a physics step in it and
+    /// the next will not (`better_next`), so the periodic package scan had better wait for that
+    /// one. It waits one frame at most, and the scans after it keep the times they would have
+    /// had [design: a scan and a step in one frame add up to a longer one].
+    pub fn note_step_frame(&mut self, better_next: bool) {
+        self.package_scan.better_next = better_next;
+    }
+
+    /// Package scans since the last call, and how many of them ran a frame later.
+    pub fn take_package_scans(&mut self) -> (u32, u32) {
+        (std::mem::take(&mut self.package_scan.scans), std::mem::take(&mut self.package_scan.later))
+    }
+
     /// The periodic package choice, from [`Game::tick`]: every actor chooses when it is
     /// first seen and then every `package_interval` seconds. Actors do not all choose
     /// in the same frame: each has a fixed phase within the interval, from its FormID
@@ -1391,7 +1417,19 @@ impl<'a> Game<'a> {
         if self.time < self.package_scan_due {
             return;
         }
-        let now = self.time;
+        // In a frame physics steps in, the scan waits for the next one ([`Game::note_step_frame`]);
+        // not one asked for at once (due 0: the start, cells that have just loaded).
+        let asked = self.package_scan_due <= 0.0;
+        let put_off = self.package_scan.put_off.take();
+        if std::mem::take(&mut self.package_scan.better_next) && put_off.is_none() && !asked {
+            self.package_scan.put_off = Some(self.time);
+            return;
+        }
+        self.package_scan.scans += 1;
+        self.package_scan.later += u32::from(put_off.is_some());
+        // One that waited goes by the time it was put off at: the same actors have their turn,
+        // in the same order, and every turn and scan after it falls where it would have.
+        let now = put_off.unwrap_or(self.time);
         let mut next = now + interval;
         // So that the index lists the actors that run a package (`Game::package_actor_list`).
         if self.use_script_cache() {
@@ -1450,4 +1488,110 @@ impl<'a> Game<'a> {
 /// LVLC), whose placed reference stands for one of its entries (`crate::templates`).
 pub fn is_actor_base(forms: &fnv_sim::FormStore, base: FormId) -> bool {
     matches!(forms.sig(base), Some(s) if [b"NPC_", b"CREA", b"LVLN", b"LVLC"].contains(&&s))
+}
+
+#[cfg(test)]
+mod scan_frame_tests {
+    use super::*;
+    use crate::data::{ActorDef, GameData};
+    use crate::game::GameConfig;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+    fn no_plugins() -> (GameData, FormStore, RefTable) {
+        let plugins: &[Plugin] = &[];
+        let lo = LoadOrder::new(plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let (forms, refs) = (FormStore::build(&lo, &schema), RefTable::build(&lo, &schema));
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        (data, forms, refs)
+    }
+
+    /// A minute of 100 fps frames over a 60 Hz physics step, 40 actors choosing a package every
+    /// 2 s; `hint`: the host says which frames step. Each choice (who, the frame), every actor's
+    /// next turn at the end, and how many scans met a step.
+    fn minute(hint: bool) -> (Vec<(FormId, u32)>, Vec<Option<u64>>, u32, (u32, u32)) {
+        let (mut data, mut forms, refs) = no_plugins();
+        let (cell, package, base) = (FormId(0x8001), FormId(0x8002), FormId(0x8003));
+        data.package_defs.insert(package, PackageDef::default());
+        data.actors.insert(base, ActorDef { packages: vec![package], ..Default::default() });
+        data.sigs.insert(base, *b"NPC_");
+        forms.sigs.insert(base, *b"NPC_");
+        let cfg = GameConfig { package_interval: Some(2.0), ..Default::default() };
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+        g.loaded_cells.insert(cell);
+        let actors: Vec<FormId> = (0..40).map(|_| g.create_at(base, Some(cell), [0.0; 3], [0.0; 3]).unwrap()).collect();
+        let (dt, step) = (0.01, 1.0 / 60.0);
+        let (mut left, mut met, mut seen, mut scans) = (0.0, 0, 0, 0);
+        let mut chosen = Vec::new();
+        g.time = 1.0;
+        for frame in 0..6000u32 {
+            g.time += dt;
+            left += dt;
+            let stepped = left >= step;
+            if stepped {
+                left -= step;
+            }
+            if hint {
+                g.note_step_frame(stepped && left + dt < step);
+            }
+            // Everybody chooses anew at its turn, so that each choice is an event.
+            for a in &actors {
+                g.extra.entry(*a).or_default().current_package = None;
+            }
+            g.tick_packages();
+            if g.package_scan.scans > scans {
+                scans = g.package_scan.scans;
+                met += u32::from(stepped);
+            }
+            chosen.extend(g.events[seen..].iter().filter_map(|e| match e.kind {
+                EventKind::PackageChosen { actor, package: Some(_) } => Some((actor, frame)),
+                _ => None,
+            }));
+            seen = g.events.len();
+        }
+        let turns = actors.iter().map(|a| g.extra.get(a).and_then(|e| e.package_due).map(f64::to_bits)).collect();
+        (chosen, turns, met, g.take_package_scans())
+    }
+
+    /// Scans that miss the physics steps choose for the same actors in the same order, each at
+    /// most one frame later, as often, and leave every turn where it was.
+    #[test]
+    fn a_scan_that_misses_a_physics_step_chooses_the_same_one_frame_later() {
+        let (before, turns, met, (scans, later)) = minute(false);
+        assert_eq!(later, 0, "without the host's word nothing moves");
+        assert!(before.len() > 1000 && scans > 100, "{} choices in {scans} scans", before.len());
+        let (after, turns_after, met_after, (scans_after, later)) = minute(true);
+        let who = |c: &[(FormId, u32)]| c.iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!(who(&after), who(&before));
+        assert!(before.iter().zip(&after).all(|(b, a)| a.1 == b.1 || a.1 == b.1 + 1));
+        assert_eq!(turns_after, turns);
+        assert!(scans_after.abs_diff(scans) <= 1, "{scans_after} scans, {scans} before");
+        assert!(later > 0 && met_after * 2 < met, "{met_after} scans met a step, {met} before");
+    }
+
+    /// A scan asked for at once (cells that have just loaded) does not wait.
+    #[test]
+    fn a_scan_asked_for_at_once_does_not_wait() {
+        let (data, forms, refs) = no_plugins();
+        let cfg = GameConfig { package_interval: Some(10.0), ..Default::default() };
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+        g.time = 1.0;
+        g.note_step_frame(true);
+        g.tick_packages();
+        assert_eq!((g.take_package_scans(), g.package_scan_due), ((1, 0), 11.0));
+        g.time = 11.0;
+        g.note_step_frame(true);
+        g.tick_packages();
+        assert_eq!(g.take_package_scans(), (0, 0), "a periodic one does");
+        g.package_scan_due = 0.0;
+        g.time = 11.01;
+        g.note_step_frame(true);
+        g.tick_packages();
+        assert_eq!(g.take_package_scans(), (1, 1), "never twice");
+    }
 }

@@ -1829,6 +1829,8 @@ impl RenderMeshInstanceGpuPrepared {
             Entry::Vacant(vacant_entry) => {
                 // No, this is a new entity. Push its data on to the buffer.
                 current_uniform_index = current_input_buffer.add(self.mesh_input_uniform);
+                // NVForever: the culling's answers are by slot (nvf_hidden.rs).
+                current_input_buffer.nvf_note_owner(current_uniform_index, entity);
 
                 let new_instance = vacant_entry.insert(RenderMeshInstanceGpu {
                     shared: RenderMeshInstanceSharedFlatBlob::default(),

@@ -1370,10 +1370,20 @@ impl BindGroup {
         for buffer in self.used.buffers.used_resources() {
             buffer.try_raw(guard)?;
         }
-        for texture in self.used.views.used_textures() {
+        // NVForever settled textures (track/settled.rs): a settled one is not destroyed.
+        for texture in self.used.views.maybe_destroyed_textures() {
             texture.try_raw(guard)?;
         }
 
+        self.raw_checked_before(guard)
+    }
+
+    /// NVForever, bind groups once per pass (command/pass.rs): [`Self::try_raw`] without the
+    /// walk over the resources, for a caller that has held the snatch lock since it did that.
+    pub(crate) fn raw_checked_before<'a>(
+        &'a self,
+        guard: &'a SnatchGuard,
+    ) -> Result<&'a dyn hal::DynBindGroup, DestroyedResourceError> {
         self.raw
             .get(guard)
             .map(|raw| raw.as_ref())

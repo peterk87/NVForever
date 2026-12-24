@@ -74,6 +74,7 @@
 use crate::emittance::EmittanceState;
 use crate::fade::{self, Fading};
 use crate::graphics::Graphics;
+use crate::stream_pace::Job;
 use crate::terrain::TerrainMaterials;
 use crate::world::{self, classify_ref, AheadArea, DrawnAs, ReadAhead, RefKind, SpawnMode, StreamStats, Streamer, WorldData, WorldRoot};
 use bevy::camera::visibility::VisibilityRange;
@@ -609,6 +610,9 @@ pub fn stream(
         return;
     }
     let started = Instant::now();
+    if let Some(p) = pace.as_deref() {
+        p.reach(Job::FullDetail);
+    }
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
     world::despawn_dying(&mut commands, &mut ring.dying, &door.children);
     // Gone at once with the loaded cells: a travel, another worldspace, an interior.
@@ -672,7 +676,8 @@ pub fn stream(
     let _spending = pace.as_deref().map(|p| p.spending());
     let behind_screen = loading.is_some_and(|l| l.unseen_frames());
     let complete = (-loaded..=loaded).all(|dx| (-loaded..=loaded).all(|dy| streamer.loaded.contains_key(&(centre.0 + dx, centre.1 + dy))));
-    let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen;
+    // A frame with no room for the ring's next piece starts none (stream_pace.rs).
+    let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen && !pace.as_deref().is_some_and(|p| p.holds(Job::FullDetail, || true));
     let tile = terrain.settings.tile;
     {
         let FullDetailRing { cells, spawning, ahead, .. } = ring;

@@ -410,7 +410,9 @@ impl Plugin for PbrPlugin {
             .init_gpu_resource::<LightMeta>()
             .init_resource::<RenderShadowLodOrigin>()
             // NVForever hosted shadow views.
-            .init_resource::<NvfSharedShadowViews>();
+            .init_resource::<NvfSharedShadowViews>()
+            // NVForever, empty shadow views.
+            .init_resource::<NvfEmptyShadowLayers>();
 
         render_app
             .world_mut()

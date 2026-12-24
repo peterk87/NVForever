@@ -23,6 +23,8 @@ use tracing::warn;
 use crate::LightProbe;
 
 pub mod assign;
+// NVForever: which objects reach a cluster, as bits.
+pub mod nvf_bits;
 
 #[cfg(test)]
 mod test;
@@ -163,6 +165,8 @@ pub struct Clusters {
     pub last_frame_total_cluster_index_count: Option<usize>,
     /// All objects within the cluster.
     pub clusterable_objects: ClusterableObjects,
+    /// NVForever: the same as bits, and `clusterable_objects` empty, while this is `live`.
+    pub nvf_bits: nvf_bits::NvfClusterBits,
 }
 
 /// The list of objects within a cluster, if known to the CPU.
@@ -390,6 +394,7 @@ impl Default for Clusters {
             // Although we start with CPU clustering, this will be switched to
             // GPU clustering if that's enabled.
             clusterable_objects: ClusterableObjects::Cpu(vec![]),
+            nvf_bits: Default::default(),
         }
     }
 }
@@ -420,6 +425,12 @@ impl Clusters {
         self.dimensions = UVec3::ZERO;
         self.near = 0.0;
         self.far = 0.0;
+        // NVForever: no clusters are no bits either.
+        if nvf_bits::nvf_cluster_bits(global_cluster_settings) {
+            self.nvf_bits.start_empty();
+        } else {
+            self.nvf_bits.live = false;
+        }
 
         match (
             &mut self.clusterable_objects,

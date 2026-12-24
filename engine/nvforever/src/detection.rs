@@ -264,12 +264,61 @@ struct Stats {
     sight: SightCounts,
 }
 
+/// When a due round runs: in a frame physics steps in it waits for the next one
+/// (`nvf_play::phys::StepFrames::better_next`), one frame at most [design: a round is about
+/// 1 ms and a step nearly as much, and frames that hold both are the longer ones].
+#[derive(Default)]
+struct RoundFrame {
+    /// A round put off to the next frame: when it was due.
+    put_off: Option<f32>,
+    /// Rounds; those in a frame with a step; those that waited. For the log.
+    rounds: u32,
+    met: u32,
+    waited: u32,
+    since: Option<std::time::Instant>,
+}
+
+impl RoundFrame {
+    /// A round is due at `now`: the time the rounds after it count from if it runs in this
+    /// frame, so that waiting does not make them rarer. The first round never waits: scripts
+    /// ask for its answers.
+    fn run(&mut self, now: f32, first: bool, better_next: bool) -> Option<f32> {
+        if let Some(due) = self.put_off.take() {
+            self.waited += 1;
+            return Some(due);
+        }
+        if better_next && !first {
+            self.put_off = Some(now);
+            return None;
+        }
+        Some(now)
+    }
+
+    /// `NVF_LESS_CPU_STATS`: a round ran, in a frame with a physics step or not.
+    fn count(&mut self, stepped: bool, sight: &mut SightCounts) {
+        self.rounds += 1;
+        self.met += u32::from(stepped);
+        let now = std::time::Instant::now();
+        if now.saturating_duration_since(*self.since.get_or_insert(now)).as_secs_f32() < 5.0 {
+            return;
+        }
+        info!("less cpu, rounds off step: {} detection rounds, {} waited a frame, {} met a physics step", self.rounds, self.waited, self.met);
+        info!(
+            "less cpu, sight lines: {} groups on main and {} more of {PARALLEL_RAYS} lines or more, {} on the pool (longest {:.2} ms); {:.1} us a line on main",
+            sight.here[0], sight.here[1], sight.pooled, sight.pooled_longest.as_secs_f32() * 1000.0, sight.line_ns / 1000.0
+        );
+        *self = RoundFrame { put_off: self.put_off, since: Some(now), ..default() };
+        (sight.here, sight.pooled, sight.pooled_longest) = ([0; 2], 0, std::time::Duration::ZERO);
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct DetectionState {
     settings: Option<Settings>,
     /// The `fnv_sim::World::settings_generation` `settings` were read at.
     settings_generation: u64,
     next: f32,
+    round_frame: RoundFrame,
     /// Sub-rounds measured so far: the one measured next is `phase % phases()` ([`stagger`]).
     phase: usize,
     /// The game time (`Game::time`) of each sub-round's last measurement: a pair is
@@ -694,6 +743,24 @@ fn sight_check() -> bool {
 /// [`RAY_CHUNK`] [engineering choice: fewer are cheaper on this thread].
 const PARALLEL_RAYS: usize = 32;
 const RAY_CHUNK: usize = 16;
+/// [design] A group of more rays than [`PARALLEL_RAYS`] is still cast on this thread when it
+/// should take no longer than this, going by the last groups cast here, and has no more than
+/// [`MAIN_RAYS`]: the pool saves a tenth of a millisecond or two on it, and this thread waits
+/// much longer than that when a helper has lost its core (4 cores, no spare ones).
+const SMALL_GROUP: std::time::Duration = std::time::Duration::from_micros(250);
+const MAIN_RAYS: usize = 128;
+
+/// Whether groups past [`PARALLEL_RAYS`] may be cast on this thread (`NVF_SIGHT_ON_MAIN=0`: no).
+fn sight_on_main() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_SIGHT_ON_MAIN").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether `rays` lines of sight are cast on this thread, one of them taking `line_ns`
+/// nanoseconds here lately (0: not known yet).
+fn cast_here(rays: usize, line_ns: f32) -> bool {
+    rays < PARALLEL_RAYS || (rays <= MAIN_RAYS && line_ns > 0.0 && rays as f32 * line_ns <= SMALL_GROUP.as_nanos() as f32)
+}
 /// Pairs whose hostility is worked out on the compute pool before a measurement's pairs
 /// (`Game::round_hostility`): from this many, in chunks of [`HOSTILITY_CHUNK`]
 /// [engineering choice: the first hostility check of ~11,000 pairs was 10-14 ms of a
@@ -702,7 +769,8 @@ const PARALLEL_HOSTILITY: usize = 256;
 const HOSTILITY_CHUNK: usize = 256;
 
 /// [`clear_sight`] for every (from, to) of `rays`, in order; the rays are cast on the
-/// compute pool at once (the queries are read-only). A 50-a-side battle asked some
+/// compute pool at once (the queries are read-only), a small group on this thread
+/// ([`cast_here`]). A 50-a-side battle asked some
 /// 20,000 lines of sight a measurement [observed: CPU profile, 2026-10-23].
 fn clear_sights(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mut SightCounts) -> Vec<bool> {
     let filters = SightFilters::of(phys);
@@ -722,7 +790,23 @@ fn clear_sights(phys: &mut PhysState, rays: &[([f32; 3], [f32; 3])], counts: &mu
             .collect();
         (out, cast, old_cast, differ)
     };
-    let parts = if rays.len() < PARALLEL_RAYS { vec![one(rays)] } else { rays.par_chunk_map(ComputeTaskPool::get(), RAY_CHUNK, |_, chunk| one(chunk)) };
+    if rays.is_empty() {
+        return Vec::new();
+    }
+    let here = cast_here(rays.len(), if sight_on_main() { counts.line_ns } else { 0.0 });
+    let began = std::time::Instant::now();
+    let parts = if here { vec![one(rays)] } else { rays.par_chunk_map(ComputeTaskPool::get(), RAY_CHUNK, |_, chunk| one(chunk)) };
+    let took = began.elapsed();
+    if here {
+        // Lately: an eighth of each new group's cost a line, so that one interrupted by
+        // another program does not send the next ones to the pool.
+        let line = took.as_nanos() as f32 / rays.len() as f32;
+        counts.line_ns = if counts.line_ns > 0.0 { counts.line_ns + (line - counts.line_ns) / 8.0 } else { line };
+        counts.here[usize::from(rays.len() >= PARALLEL_RAYS)] += 1;
+    } else {
+        counts.pooled += 1;
+        counts.pooled_longest = counts.pooled_longest.max(took);
+    }
     let mut out = Vec::with_capacity(rays.len());
     for (o, cast, old_cast, differ) in parts {
         out.extend(o);
@@ -757,6 +841,12 @@ struct SightCounts {
     deferred: usize,
     deferred_new: usize,
     over_budget: usize,
+    /// Nanoseconds a line takes on this thread lately; groups cast here, those under
+    /// [`PARALLEL_RAYS`] and the larger ones, and on the pool, and the longest of those.
+    line_ns: f32,
+    here: [usize; 2],
+    pooled: usize,
+    pooled_longest: std::time::Duration,
 }
 
 /// Two points as bits, the same whichever comes first: the key of a line of sight that
@@ -1018,7 +1108,7 @@ fn measure(
     (actors, staged): (Query<(Entity, Watched, Has<crate::coop::Puppet>)>, crate::world::StagedHold),
     (point_lights, spot_lights, camera, world, lit_puppets): Scene,
     mut gauges: Option<ResMut<nvf_play::sneak_gauges::SneakGauges>>,
-    mut cover: Option<ResMut<nvf_play::sound_cover::SoundCover>>,
+    (mut cover, steps): (Option<ResMut<nvf_play::sound_cover::SoundCover>>, Option<Res<nvf_play::phys::StepFrames>>),
 ) {
     let state = &mut *state;
     // Shots, heard at the next measurement.
@@ -1067,7 +1157,11 @@ fn measure(
     // Staggered ([`stagger`]): a sub-round every quarter interval measures the detectors
     // of its phase, so each detector is still measured every [`INTERVAL`].
     let phases = phases();
-    state.next = now + INTERVAL / phases as f32;
+    let Some(due) = state.round_frame.run(now, state.phase == 0, steps.as_deref().is_some_and(|s| s.better_next())) else { return };
+    if nvf_play::frame_budget::less_cpu_stats() {
+        state.round_frame.count(steps.is_some_and(|s| s.stepped()), &mut state.stats.sight);
+    }
+    state.next = due + INTERVAL / phases as f32;
     let sub = state.phase % phases;
     state.phase = state.phase.wrapping_add(1);
     let in_sub = |id: u32| phase_of(id, phases) == sub;
@@ -1813,6 +1907,73 @@ fn report(mut exit: MessageReader<AppExit>, state: Res<DetectionState>) {
 mod tests {
     use super::*;
     use fnv_game::sight::HALF_FIELD_OF_VIEW;
+
+    /// A minute at 100 fps and a 60 Hz physics step: as many rounds as before, each in the frame
+    /// it was due or the next, and most of those that met a step do not any more. The first one,
+    /// whose answers scripts wait for, never waits.
+    #[test]
+    fn rounds_miss_the_physics_step_and_are_as_many() {
+        let run = |moves: bool| {
+            let (mut left, step) = (0.0f64, 1.0 / 60.0);
+            let mut frame = RoundFrame::default();
+            let (mut next, mut at, mut met) = (0.0f32, Vec::new(), 0);
+            for n in 0..6000 {
+                let now = n as f32 * 0.01;
+                left += 0.01;
+                let stepped = left >= step;
+                if stepped {
+                    left -= step;
+                }
+                let better_next = moves && stepped && left + 0.01 < step;
+                if now < next {
+                    continue;
+                }
+                let Some(due) = frame.run(now, at.is_empty(), better_next) else { continue };
+                next = due + INTERVAL / PHASES as f32;
+                at.push(n);
+                met += u32::from(stepped);
+            }
+            (at, met, frame.waited)
+        };
+        let ((old, old_met, none), (new, met, waited)) = (run(false), run(true));
+        assert_eq!((new.len(), none), (old.len(), 0));
+        assert!(old.iter().zip(&new).all(|(o, n)| (0..=1).contains(&(n - o))), "a frame later at most");
+        assert!(met * 2 < old_met && waited > 100, "{met} rounds in a frame with a step, {old_met} before; {waited} waited");
+        assert_eq!(RoundFrame::default().run(3.0, true, true), Some(3.0));
+        assert_eq!(RoundFrame::default().run(3.0, false, true), None);
+    }
+
+    /// Few lines of sight, or some more that take a quarter of a millisecond at most, are cast on
+    /// this thread; larger groups, and any of 32 or more before a line's cost is known, are not.
+    #[test]
+    fn small_groups_of_sight_lines_stay_on_this_thread() {
+        assert!(cast_here(1, 0.0) && cast_here(31, 90_000.0), "as before");
+        assert!(!cast_here(32, 0.0), "not known yet: as before");
+        assert!(cast_here(32, 2_000.0) && cast_here(125, 2_000.0) && !cast_here(126, 2_000.0));
+        assert!(!cast_here(129, 1.0), "never more than {MAIN_RAYS}");
+    }
+
+    /// Where a group is cast changes none of its answers.
+    #[test]
+    fn sight_lines_are_the_same_on_this_thread_and_on_the_pool() {
+        ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let mut phys = PhysState::default();
+        for i in (0..100).step_by(3) {
+            assert!(phys.world.add_static_box(0x100 + i, [i as f32 * 50.0, 200.0, 0.0], [10.0, 10.0, 60.0]));
+        }
+        let rays: Vec<_> = (0..100).map(|i| ([i as f32 * 50.0, 0.0, 0.0], [i as f32 * 50.0, 400.0, 0.0])).collect();
+        let mut pool = SightCounts::default();
+        let on_pool = clear_sights(&mut phys, &rays, &mut pool);
+        assert_eq!((pool.pooled, pool.here), (1, [0; 2]));
+        let mut main = SightCounts { line_ns: 1.0, ..Default::default() };
+        let on_main = clear_sights(&mut phys, &rays, &mut main);
+        assert_eq!((main.pooled, main.here), (0, [0, 1]));
+        assert_eq!(on_main, on_pool);
+        assert_eq!(on_main, (0..100).map(|i| i % 3 != 0).collect::<Vec<_>>());
+        assert_eq!(main.rays, pool.rays);
+        assert!(main.line_ns > 1.0, "learns what a line takes");
+        assert!(clear_sights(&mut phys, &[], &mut main).is_empty() && main.here == [0, 1], "no group at all");
+    }
 
     #[test]
     fn a_setting_changed_at_run_time_is_read_on_the_next_round() {

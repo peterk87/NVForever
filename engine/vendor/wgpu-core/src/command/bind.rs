@@ -388,8 +388,20 @@ impl Binder {
         bind_group: &Arc<BindGroup>,
         offsets: &[wgt::DynamicOffset],
     ) {
+        self.assign_owned_group(index, bind_group.clone(), offsets);
+    }
+
+    /// NVForever: [`Self::assign_group`] that takes the caller's reference instead of
+    /// counting another (command/pass.rs).
+    pub(super) fn assign_owned_group(
+        &mut self,
+        index: usize,
+        bind_group: Arc<BindGroup>,
+        offsets: &[wgt::DynamicOffset],
+    ) {
+        self.manager.assign(index, bind_group.layout.clone());
+
         let payload = &mut self.payloads[index];
-        payload.group = Some(bind_group.clone());
         payload.dynamic_offsets.clear();
         payload.dynamic_offsets.extend_from_slice(offsets);
 
@@ -420,7 +432,7 @@ impl Binder {
             }
         }
 
-        self.manager.assign(index, bind_group.layout.clone());
+        payload.group = Some(bind_group);
     }
 
     pub(super) fn clear_group(&mut self, index: usize) {

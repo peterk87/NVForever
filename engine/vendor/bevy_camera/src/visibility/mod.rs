@@ -27,6 +27,9 @@
 //! so users only need to explicitly add it if they wish to override
 //! the default value of [`Visibility::Inherited`].
 
+mod nvf_pass;
+#[cfg(test)]
+mod nvf_pass_tests;
 mod range;
 mod render_layers;
 
@@ -39,6 +42,9 @@ use bevy_mesh::skinning::{
     entity_aabb_from_skinned_mesh_bounds, SkinnedMesh, SkinnedMeshInverseBindposes,
 };
 use derive_more::derive::{Deref, DerefMut};
+pub use nvf_pass::{
+    NvfPass, NvfStillSkins, NvfStillSkinsStats, NvfVisibilityPass, NvfVisibilityStats,
+};
 pub use range::*;
 pub use render_layers::*;
 
@@ -533,6 +539,9 @@ impl Plugin for VisibilityPlugin {
                     mark_newly_hidden_entities_invisible.in_set(MarkNewlyHiddenEntitiesInvisible),
                 ),
             );
+        // NVForever: one pass on one thread, and no box worked out again for a still skin.
+        app.insert_resource(NvfVisibilityPass::from_env())
+            .insert_resource(NvfStillSkins::from_env());
         app.world_mut()
             .register_component_hooks::<Mesh3d>()
             .on_add(add_visibility_class::<Mesh3d>);
@@ -718,34 +727,111 @@ pub fn calculate_bounds(
         });
 }
 
-// Update the `Aabb` component of all skinned mesh entities with a `DynamicSkinnedMeshBounds`
-// component.
+/// Updates the [`Aabb`] of all skinned mesh entities with a [`DynamicSkinnedMeshBounds`]
+/// component.
+///
+/// NVForever: only of those of which something that goes into the box has changed since the last
+/// run, going by the change ticks: the [`GlobalTransform`] of a joint that has vertices, of the
+/// mesh itself, the mesh, the skin, their assets, or the box, if somebody else wrote it. Ticks of
+/// the joints and not of a common root, because a joint need not be below the rig's root (a
+/// weapon is hung on another bone), and because everything that moves a bone in the end writes its
+/// `GlobalTransform`: animation, ragdolls, the head's look, scale. The box is written when it is
+/// different: a change of it sends the mesh to the renderer again.
+///
+/// An asset edited after `AssetEventSystems` in the same frame counts from the next frame on.
 fn update_skinned_mesh_bounds(
     inverse_bindposes_assets: Res<Assets<SkinnedMeshInverseBindposes>>,
     mesh_assets: Res<Assets<Mesh>>,
-    mut mesh_entities: Query<
-        (&mut Aabb, &Mesh3d, &SkinnedMesh, Option<&GlobalTransform>),
-        With<DynamicSkinnedMeshBounds>,
-    >,
+    mut mesh_entities: Query<(
+        &mut Aabb,
+        Ref<Mesh3d>,
+        Ref<SkinnedMesh>,
+        Ref<DynamicSkinnedMeshBounds>,
+        Option<Ref<GlobalTransform>>,
+    )>,
     joint_entities: Query<&GlobalTransform>,
+    joint_changes: Query<Ref<GlobalTransform>>,
+    edited: Query<
+        Entity,
+        (
+            With<DynamicSkinnedMeshBounds>,
+            Or<(AssetChanged<Mesh3d>, AssetChanged<SkinnedMesh>)>,
+        ),
+    >,
+    mut still: Option<ResMut<NvfStillSkins>>,
 ) {
-    mesh_entities
-        .par_iter_mut()
-        .for_each(|(mut aabb, mesh, skinned_mesh, world_from_entity)| {
-            if let Some(inverse_bindposes_asset) =
-                inverse_bindposes_assets.get(&skinned_mesh.inverse_bindposes)
-                && let Some(mesh_asset) = mesh_assets.get(mesh)
-                && let Ok(skinned_aabb) = entity_aabb_from_skinned_mesh_bounds(
-                    &joint_entities,
-                    mesh_asset,
-                    skinned_mesh,
-                    inverse_bindposes_asset,
-                    world_from_entity,
-                )
-            {
+    let started = still.as_ref().filter(|still| still.measure).map(|_| std::time::Instant::now());
+    let on = still.as_ref().is_some_and(|still| still.on);
+    let last = still.as_ref().map_or(0, |still| still.last);
+    let worked_out = core::sync::atomic::AtomicU32::new(0);
+
+    if on {
+        // Marked changed even if the new asset gives the same box: the skin gets a new place in
+        // the renderer's buffer then, and the mesh has to be sent again to learn it.
+        for entity in &edited {
+            if let Ok((mut aabb, ..)) = mesh_entities.get_mut(entity) {
+                aabb.set_changed();
+            }
+        }
+    }
+
+    let update = |(mut aabb, mesh, skinned_mesh, dynamic, world_from_entity): (
+        Mut<Aabb>,
+        Ref<Mesh3d>,
+        Ref<SkinnedMesh>,
+        Ref<DynamicSkinnedMeshBounds>,
+        Option<Ref<GlobalTransform>>,
+    )| {
+        let Some(mesh_asset) = mesh_assets.get(&mesh.0) else {
+            return;
+        };
+        if on
+            && !aabb.is_changed()
+            && !mesh.is_changed()
+            && !skinned_mesh.is_changed()
+            && !dynamic.is_changed()
+            && !world_from_entity.as_ref().is_some_and(DetectChanges::is_changed)
+            && !nvf_pass::joints_changed(mesh_asset, &skinned_mesh, &joint_changes)
+        {
+            return;
+        }
+        worked_out.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if let Some(inverse_bindposes_asset) =
+            inverse_bindposes_assets.get(&skinned_mesh.inverse_bindposes)
+            && let Ok(skinned_aabb) = entity_aabb_from_skinned_mesh_bounds(
+                &joint_entities,
+                mesh_asset,
+                &skinned_mesh,
+                inverse_bindposes_asset,
+                world_from_entity.as_deref(),
+            )
+        {
+            if on {
+                aabb.set_if_neq(skinned_aabb.into());
+            } else {
                 *aabb = skinned_aabb.into();
             }
-        });
+        }
+    };
+    if on && last <= nvf_pass::FEW_SKINS {
+        mesh_entities.iter_mut().for_each(update);
+    } else {
+        mesh_entities.par_iter_mut().for_each(update);
+    }
+
+    if let Some(still) = &mut still {
+        still.last = worked_out.into_inner();
+        if let Some(started) = started {
+            let ns = started.elapsed().as_nanos() as u64;
+            let last = still.last;
+            let stats = &mut still.stats;
+            stats.frames += 1;
+            stats.skins += mesh_entities.iter().len() as u64;
+            stats.worked_out += u64::from(last);
+            stats.ns += ns;
+            stats.worst_ns = stats.worst_ns.max(ns);
+        }
+    }
 }
 
 /// Updates [`Frustum`].
@@ -857,10 +943,18 @@ fn propagate_recursive(
 
 /// Track entities that were visible last frame, used to granularly update
 /// [`ViewVisibility`] this frame without spurious `Change` detecation.
-fn reset_view_visibility(mut reset_query: Query<&mut ViewVisibility, Without<NoCpuCulling>>) {
-    reset_query.par_iter_mut().for_each(|mut view_visibility| {
-        view_visibility.bypass_change_detection().update();
-    });
+fn reset_view_visibility(
+    mut reset_query: Query<&mut ViewVisibility, Without<NoCpuCulling>>,
+    mut nvf_pass: Option<ResMut<NvfVisibilityPass>>,
+) {
+    let started = nvf_pass::clock(nvf_pass.as_deref());
+    // NVForever: on this thread, a byte an object (`nvf_pass`).
+    if !(nvf_pass.as_ref().is_some_and(|pass| pass.on) && nvf_pass::reset(&mut reset_query)) {
+        reset_query.par_iter_mut().for_each(|mut view_visibility| {
+            view_visibility.bypass_change_detection().update();
+        });
+    }
+    nvf_pass::add_time(nvf_pass.as_deref_mut(), started, |stats| &mut stats.reset_ns);
 }
 
 // Entity::Ord in Bevy 0.20 compares the complete to_bits() value. A counting
@@ -954,7 +1048,13 @@ pub fn check_visibility_cpu_culling(
         Without<NoCpuCulling>,
     >,
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
+    mut nvf_pass: Option<ResMut<NvfVisibilityPass>>,
 ) {
+    // NVForever: `check_visibility_ranges` has done this frame's cameras already (`nvf_pass`).
+    if nvf_pass.as_mut().is_some_and(|pass| pass.take_done()) {
+        return;
+    }
+    let started = nvf_pass::clock(nvf_pass.as_deref());
     let visible_entity_ranges = visible_entity_ranges.as_deref();
 
     for (view, mut visible_entities, frustum, maybe_view_mask, camera, no_cpu_culling_camera) in
@@ -1053,6 +1153,7 @@ pub fn check_visibility_cpu_culling(
             order_visible(visible_entities, &mut scratch);
         }
     }
+    nvf_pass::add_time(nvf_pass.as_deref_mut(), started, |stats| &mut stats.check_ns);
 }
 
 /// The same five planes and two inclusive rejection tests used by the camera.
@@ -1120,14 +1221,22 @@ pub fn check_visibility_gpu_culling(
 /// process is needed to ensure we only trigger change detection on [`ViewVisibility`] when needed.
 fn mark_newly_hidden_entities_invisible(
     mut view_visibilities: Query<&mut ViewVisibility, Without<NoCpuCulling>>,
+    mut nvf_pass: Option<ResMut<NvfVisibilityPass>>,
 ) {
-    view_visibilities
-        .par_iter_mut()
-        .for_each(|mut view_visibility| {
-            if view_visibility.as_ref().was_visible_now_hidden() {
-                *view_visibility = ViewVisibility::HIDDEN;
-            }
-        });
+    let started = nvf_pass::clock(nvf_pass.as_deref());
+    // NVForever: on this thread, a byte an object (`nvf_pass`). It stays the last step: lights
+    // mark what throws their shadows after the cameras are done.
+    if !(nvf_pass.as_ref().is_some_and(|pass| pass.on) && nvf_pass::hide(&mut view_visibilities)) {
+        view_visibilities
+            .par_iter_mut()
+            .for_each(|mut view_visibility| {
+                if view_visibility.as_ref().was_visible_now_hidden() {
+                    *view_visibility = ViewVisibility::HIDDEN;
+                }
+            });
+    }
+    nvf_pass::add_time(nvf_pass.as_deref_mut(), started, |stats| &mut stats.hidden_ns);
+    nvf_pass::end_frame(nvf_pass.as_deref_mut());
 }
 
 /// A generic component add hook that automatically adds the appropriate

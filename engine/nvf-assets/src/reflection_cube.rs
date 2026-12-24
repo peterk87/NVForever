@@ -466,8 +466,9 @@ impl<K: Copy + PartialEq> Upload<K> {
     }
 }
 
-fn extract_cubes(cubes: Extract<Query<&ReflectionCube>>, mut uploads: ResMut<CubeUploads>) {
-    let mut live = HashSet::new();
+/// `live` is kept from frame to frame for its memory alone.
+fn extract_cubes(cubes: Extract<Query<&ReflectionCube>>, mut uploads: ResMut<CubeUploads>, mut live: Local<HashSet<AssetId<Image>>>) {
+    live.clear();
     for cube in &cubes {
         let id = cube.specular.id();
         uploads.0.entry(id).or_default().receive(cube);

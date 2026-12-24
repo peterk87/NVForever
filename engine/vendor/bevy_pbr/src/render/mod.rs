@@ -6,9 +6,11 @@ mod mesh_bindings;
 mod mesh_view_bindings;
 mod morph;
 mod nvf_cull_stats;
+mod nvf_hidden;
 pub(crate) mod skin;
 
 pub use fog::*;
+pub use nvf_hidden::*;
 pub use gpu_preprocess::*;
 pub use light::*;
 pub use mesh::*;

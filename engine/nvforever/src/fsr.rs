@@ -114,6 +114,37 @@ fn extract_reactive(mut set: ResMut<ReactiveEntities>, marked: Extract<Query<Ent
     set.0.extend(marked.iter().map(MainEntity::from));
 }
 
+/// [`extract_reactive`], with only the entities that lost and got the mark this frame
+/// (extract_on_change.rs). The lost ones first: one whose mark was taken off and put back has it.
+/// Bevy keeps the news of a lost mark for two frames, and an added one is only news when it is
+/// still there, so should the count ever differ (no extraction for a while), all are read again.
+fn track_reactive(
+    mut set: ResMut<ReactiveEntities>,
+    marked: Extract<Query<Entity, With<FsrReactive>>>,
+    added: Extract<Query<Entity, Added<FsrReactive>>>,
+    mut removed: Extract<RemovedComponents<FsrReactive>>,
+) {
+    let mut changed = false;
+    for entity in removed.read() {
+        set.0.remove(&MainEntity::from(entity));
+        changed = true;
+    }
+    for entity in &added {
+        set.0.insert(MainEntity::from(entity));
+        changed = true;
+    }
+    if set.0.len() != marked.iter().len() {
+        set.0.clear();
+        set.0.extend(marked.iter().map(MainEntity::from));
+        changed = true;
+    }
+    if changed {
+        crate::extract_on_change::made();
+    } else {
+        crate::extract_on_change::left_out();
+    }
+}
+
 /// What is added to log2(render / display) for the texture mip bias: AMD's −1 [documented:
 /// AMD's FSR 3.1 guide], or `NVF_FSR_MIP_BIAS_OFFSET` for comparisons (a diagnostic).
 static MIP_BIAS_OFFSET: std::sync::LazyLock<f32> = std::sync::LazyLock::new(|| {
@@ -177,10 +208,14 @@ fn metal_msl_3_2() -> bool {
 impl Plugin for FsrPlugin {
     fn build(&self, app: &mut App) {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
+        if crate::extract_on_change::is_on() {
+            render_app.add_systems(ExtractSchedule, track_reactive);
+        } else {
+            render_app.add_systems(ExtractSchedule, extract_reactive);
+        }
         render_app
             .init_resource::<FsrRenderer>()
             .init_resource::<ReactiveEntities>()
-            .add_systems(ExtractSchedule, extract_reactive)
             .add_systems(Render, prepare.in_set(RenderSystems::PrepareViews).after(prep::prepare).before(prepare_view_targets))
             .add_systems(Render, preserve_particle_layer_depth.in_set(RenderSystems::PrepareResources))
             .add_systems(
@@ -1298,5 +1333,82 @@ mod tests {
 
         // MetalFX reconstructs without `particle_layer`, so depth remains terminal there.
         assert!(!particle_layer_needs_depth(true, Some(&phase), &reactive));
+    }
+
+    /// The set of the marked particle systems kept by what came and went is the set read anew,
+    /// after every frame of systems made, despawned, marked and unmarked, also within one frame.
+    #[test]
+    fn the_marked_particles_are_the_same_set() {
+        use crate::extract_on_change::test_worlds::{app, render_world};
+        let mut app = app();
+        #[derive(Resource, Default)]
+        struct ReadAnew(bevy::platform::collections::HashSet<MainEntity>);
+        fn read_anew(mut set: ResMut<ReadAnew>, marked: Extract<Query<Entity, With<FsrReactive>>>) {
+            set.0 = marked.iter().map(MainEntity::from).collect();
+        }
+        app.sub_app_mut(RenderApp).init_resource::<ReactiveEntities>().init_resource::<ReadAnew>().add_systems(ExtractSchedule, (track_reactive, read_anew));
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut roll = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut all: Vec<Entity> = (0..50).map(|i| if i % 2 == 0 { app.world_mut().spawn(FsrReactive).id() } else { app.world_mut().spawn_empty().id() }).collect();
+        let mut most = 0;
+        for frame in 0..500 {
+            for _ in 0..roll(5) {
+                let i = roll(all.len());
+                let world = app.world_mut();
+                match roll(6) {
+                    0 => all.push(world.spawn(FsrReactive).id()),
+                    1 if all.len() > 20 => {
+                        world.despawn(all.swap_remove(i));
+                    }
+                    2 => {
+                        world.entity_mut(all[i]).remove::<FsrReactive>();
+                    }
+                    3 => {
+                        world.entity_mut(all[i]).remove::<FsrReactive>().insert(FsrReactive);
+                    }
+                    4 => {
+                        world.entity_mut(all[i]).insert(FsrReactive).remove::<FsrReactive>();
+                    }
+                    _ => {
+                        world.entity_mut(all[i]).insert(FsrReactive);
+                    }
+                }
+            }
+            app.update();
+            let world = render_world(&mut app);
+            let anew = &world.resource::<ReadAnew>().0;
+            assert_eq!(&world.resource::<ReactiveEntities>().0, anew, "frame {frame}");
+            most = most.max(anew.len());
+        }
+        assert!(most > 25, "the frames had marked systems: {most}");
+    }
+
+    /// A measurement, not a check: 400 marked particle systems that stay.
+    #[test]
+    #[ignore = "a measurement: run it by name"]
+    fn time_the_marked_particles() {
+        use crate::extract_on_change::test_worlds::app;
+        for (name, track) in [("read anew", false), ("kept", true), ("read anew", false), ("kept", true)] {
+            let mut app = app();
+            app.world_mut().spawn_batch((0..400).map(|_| FsrReactive));
+            let render = app.sub_app_mut(RenderApp);
+            render.init_resource::<ReactiveEntities>();
+            if track {
+                render.add_systems(ExtractSchedule, track_reactive);
+            } else {
+                render.add_systems(ExtractSchedule, extract_reactive);
+            }
+            app.update();
+            let start = std::time::Instant::now();
+            for _ in 0..10_000 {
+                app.update();
+            }
+            println!("400 marked particle systems, {name}: {:.2} us a frame (an empty frame's own cost included)", start.elapsed().as_secs_f64() * 100.0);
+        }
     }
 }

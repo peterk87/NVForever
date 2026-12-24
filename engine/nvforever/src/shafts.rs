@@ -34,7 +34,7 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
     AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites,
@@ -80,7 +80,7 @@ pub struct ShaftsPlugin;
 impl Plugin for ShaftsPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "shafts.wesl");
-        app.add_plugins((ExtractComponentPlugin::<LightShafts>::default(), UniformComponentPlugin::<LightShafts>::default()))
+        app.add_plugins((crate::extract_on_change::ExtractInPlacePlugin::<LightShafts>::every_frame(), UniformComponentPlugin::<LightShafts>::default()))
             .add_systems(
                 PostUpdate,
                 follow_sun

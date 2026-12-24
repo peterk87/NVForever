@@ -3,17 +3,18 @@
 use crate::binding_model::{BindError, BindGroup, ImmediateUploadError};
 use crate::command::encoder::EncodingState;
 use crate::command::{
-    bind::Binder, memory_init::SurfacesInDiscardState, query::QueryResetMap, DebugGroupError,
-    QueryUseError,
+    bind::Binder, less_cpu, memory_init::SurfacesInDiscardState, query::QueryResetMap,
+    DebugGroupError, QueryUseError,
 };
 use crate::device::{Device, DeviceError, MissingFeatures};
 use crate::pipeline::LateSizedBufferGroup;
 use crate::resource::{DestroyedResourceError, Labeled, ParentDevice, QuerySet, Trackable};
 use crate::track::{ResourceUsageCompatibilityError, TrackerIndex, UsageScope};
-use crate::{api_log, binding_model, FastHashSet};
+use crate::{api_log, binding_model, FastHashMap};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::str;
+use core::{mem, str};
+use hashbrown::hash_map::Entry;
 use thiserror::Error;
 use wgt::error::{ErrorType, WebGpuError};
 use wgt::DynamicOffset;
@@ -78,10 +79,24 @@ pub(crate) struct PassState<'scope, 'snatch_guard, 'cmd_enc> {
 /// registers nothing new (its uninitialised ranges are already pending, and the discarded
 /// surfaces it would clear are only added when a render pass ends), so each is done once per
 /// bind group per pass. The HAL `set_bind_group` calls are unchanged.
-#[derive(Debug, Default)]
+///
+/// The same holds for two more things (`NVF_WGPU_BIND_ONCE=0` does them each time, as
+/// upstream): storing the bind group in the command buffer's tracker, which only keeps it
+/// alive and lists it for the check at the submission, and looking through its resources for
+/// a destroyed one when it is flushed. Destroying takes the snatch lock for writing, which
+/// recording holds for reading from its first command to its last, so what the first look
+/// found holds for the whole pass.
+#[derive(Debug)]
 pub(crate) struct SeenBindGroups {
-    merged: FastHashSet<TrackerIndex>,
-    initialized: FastHashSet<TrackerIndex>,
+    groups: FastHashMap<TrackerIndex, SeenBindGroup>,
+    /// `NVF_WGPU_BIND_ONCE`.
+    bind_once: bool,
+}
+
+#[derive(Debug)]
+struct SeenBindGroup {
+    /// The init actions are registered and the resources checked.
+    flushed: bool,
 }
 
 impl SeenBindGroups {
@@ -99,7 +114,31 @@ impl SeenBindGroups {
                 return None;
             }
         }
-        Some(Self::default())
+        less_cpu::PASSES.add(1);
+        Some(Self {
+            groups: FastHashMap::default(),
+            bind_once: less_cpu::BIND_ONCE.is_on(),
+        })
+    }
+
+    /// Whether this is the first bind of the bind group in this pass.
+    fn first_bind(&mut self, bind_group: &BindGroup) -> bool {
+        match self.groups.entry(bind_group.tracker_index()) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(entry) => {
+                entry.insert(SeenBindGroup { flushed: false });
+                true
+            }
+        }
+    }
+
+    /// Whether this is the first flush of the bind group in this pass.
+    fn first_flush(&mut self, bind_group: &BindGroup) -> bool {
+        let seen = self
+            .groups
+            .entry(bind_group.tracker_index())
+            .or_insert(SeenBindGroup { flushed: false });
+        !mem::replace(&mut seen.flushed, true)
     }
 }
 
@@ -146,23 +185,38 @@ where
         // render passes, and is used to fail submission of the command buffer if
         // any resource in any of the bind groups has been destroyed, whether or
         // not the bind group is actually used by the pipeline.
-        let bind_group = state.base.tracker.bind_groups.insert_single(bind_group);
+        //
+        // NVForever bind group dedupe: once per bind group per render pass, and the binder
+        // takes the reference that came with the command.
+        let (first_bind, bind_once) = match state.seen_bind_groups.as_mut() {
+            Some(seen) => (seen.first_bind(&bind_group), seen.bind_once),
+            None => (true, false),
+        };
+        less_cpu::BINDS.add(1);
+        if first_bind || !bind_once {
+            state
+                .base
+                .tracker
+                .bind_groups
+                .insert_single(bind_group.clone());
+        } else {
+            less_cpu::BINDS_SAVED.add(1);
+        }
 
         bind_group.same_device(device)?;
 
         bind_group.validate_dynamic_bindings(index, &state.temp_offsets)?;
 
-        // NVForever bind group dedupe: once per bind group per render pass.
-        let first_merge = state
-            .seen_bind_groups
-            .as_mut()
-            .is_none_or(|seen| seen.merged.insert(bind_group.tracker_index()));
-        if merge_bind_groups && first_merge {
+        if merge_bind_groups && first_bind {
             // Merge the bind group's resources into the tracker. We only do this
             // for render passes. For compute passes it is done per dispatch in
             // [`flush_bindings`].
+            //
+            // NVForever settled textures (track/settled.rs): without those that are settled.
             unsafe {
-                state.scope.merge_bind_group(&bind_group.used)?;
+                state
+                    .scope
+                    .merge_bind_group_unsettled(&bind_group, state.base.tracker)?;
             }
         }
         //Note: stateless trackers are not merged: the lifetime reference
@@ -170,7 +224,7 @@ where
 
         state
             .binder
-            .assign_group(index as usize, bind_group, &state.temp_offsets);
+            .assign_owned_group(index as usize, bind_group, &state.temp_offsets);
     } else {
         if !state.temp_offsets.is_empty() {
             return Err(BindError::DynamicOffsetCountNotZero {
@@ -198,10 +252,11 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
     for (i, bind_group, dynamic_offsets) in entries {
         // NVForever bind group dedupe: the init and acceleration structure actions once per
         // bind group per render pass; the HAL call below every time, as upstream.
-        let first_flush = state
-            .seen_bind_groups
-            .as_mut()
-            .is_none_or(|seen| seen.initialized.insert(bind_group.tracker_index()));
+        let (first_flush, bind_once) = match state.seen_bind_groups.as_mut() {
+            Some(seen) => (seen.first_flush(bind_group), seen.bind_once),
+            None => (true, false),
+        };
+        less_cpu::FLUSHES.add(1);
         if first_flush {
             state.base.buffer_memory_init_actions.extend(
                 bind_group.buffer_init_actions.iter().filter_map(|action| {
@@ -212,7 +267,13 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
                         .check_action(action)
                 }),
             );
-            for action in bind_group.texture_init_actions.iter() {
+            // NVForever settled textures: a texture that can settle and is initialised stays so,
+            // and is never among the discarded surfaces.
+            let texture_init_actions = bind_group
+                .used
+                .views
+                .needed_init_actions(&bind_group.texture_init_actions);
+            for action in texture_init_actions {
                 state.pending_discard_init_fixups.extend(
                     state
                         .base
@@ -230,7 +291,12 @@ pub(super) fn flush_bindings_helper(state: &mut PassState) -> Result<(), Destroy
             state.base.as_actions.extend(used_resource);
         }
 
-        let raw_bg = bind_group.try_raw(state.base.snatch_guard)?;
+        let raw_bg = if first_flush || !bind_once {
+            bind_group.try_raw(state.base.snatch_guard)?
+        } else {
+            less_cpu::WALKS_SAVED.add(1);
+            bind_group.raw_checked_before(state.base.snatch_guard)?
+        };
         unsafe {
             state.base.raw_encoder.set_bind_group(
                 pipeline_layout

@@ -372,6 +372,11 @@ fn prepare_buffers(
     }
 }
 
+/// NVForever, nothing submitted for nothing (renderer/nvf_skip_empty.rs).
+pub(crate) fn nvf_has_readbacks(world: &World) -> bool {
+    !world.resource::<GpuReadbacks>().requested.is_empty()
+}
+
 pub(crate) fn submit_readback_commands(world: &World, command_encoder: &mut CommandEncoder) {
     let readbacks = world.resource::<GpuReadbacks>();
     for readback in &readbacks.requested {

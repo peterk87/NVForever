@@ -27,7 +27,7 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
-use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
+use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_3d, uniform_buffer_sized};
 use bevy::render::render_resource::{
@@ -384,7 +384,7 @@ impl Plugin for PresetLutPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "lut.wesl");
         app.init_resource::<LutCache>()
-            .add_plugins(ExtractComponentPlugin::<PresetLut>::default())
+            .add_plugins(crate::extract_on_change::ExtractInPlacePlugin::<PresetLut>::on_change())
             .add_systems(PostUpdate, sync_preset_lut.after(crate::tone_presets::apply_preset));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app

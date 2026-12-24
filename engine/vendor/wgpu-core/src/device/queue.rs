@@ -20,10 +20,10 @@ use crate::device::trace::{Action, IntoTrace};
 use crate::{
     api_log,
     command::{
-        extract_texture_selector, validate_linear_texture_data, validate_texture_buffer_copy,
-        validate_texture_copy_dst_format, validate_texture_copy_range, ClearError,
-        CommandAllocator, CommandBuffer, CommandEncoder, CommandEncoderError, CopySide,
-        TransferError,
+        extract_texture_selector, less_cpu, validate_linear_texture_data,
+        validate_texture_buffer_copy, validate_texture_copy_dst_format,
+        validate_texture_copy_range, ClearError, CommandAllocator, CommandBuffer, CommandEncoder,
+        CommandEncoderError, CopySide, TransferError,
     },
     device::{DeviceError, WaitIdleError},
     get_lowest_common_denom,
@@ -1394,6 +1394,7 @@ impl Queue {
     ) -> Result<SubmissionIndex, (SubmissionIndex, QueueSubmitError)> {
         profiling::scope!("Queue::submit");
         api_log!("Queue::submit");
+        less_cpu::log_stats();
 
         let snatch_guard = self.device.snatchable_lock.read();
         let mut submission = self
@@ -1489,15 +1490,26 @@ impl Queue {
                         }
 
                         // execute resource transitions
-                        if let Err(e) = baked.encoder.open_pass(hal_label(
-                            Some("(wgpu internal) Transit"),
-                            self.device.instance_flags,
-                        )) {
-                            break 'error Err(e.into());
+                        //
+                        // NVForever, no empty command buffers (command/less_cpu.rs): with
+                        // nothing to initialise, not before it is known that there are any.
+                        let transit_label = "(wgpu internal) Transit";
+                        let mut transit_open =
+                            !less_cpu::SKIP_EMPTY.is_on() || baked.has_init_actions();
+                        if transit_open {
+                            less_cpu::TRANSITS.add(1);
+                            if let Err(e) = baked.encoder.open_pass(hal_label(
+                                Some(transit_label),
+                                self.device.instance_flags,
+                            )) {
+                                break 'error Err(e.into());
+                            }
                         }
 
                         //Note: locking the trackers has to be done after the storages
                         let mut trackers = self.device.trackers.lock();
+                        #[cfg(all(debug_assertions, feature = "std"))]
+                        less_cpu::record::add(|| less_cpu::record::Event::CommandBuffer);
                         if let Err(e) =
                             baked.initialize_buffer_memory(&mut trackers, &submission.snatch_guard)
                         {
@@ -1511,17 +1523,43 @@ impl Queue {
                             break 'error Err(e.into());
                         }
 
+                        // NVForever settled textures (track/settled.rs): what render passes left
+                        // out must still be settled now, at this point of the queue's order.
+                        baked.trackers.textures.put_back_unsettled();
+                        #[cfg(debug_assertions)]
+                        if less_cpu::CHECK.is_on() {
+                            trackers.textures.assert_left_out_settled(
+                                &baked.trackers.textures,
+                                &submission.snatch_guard,
+                            );
+                        }
+
                         //Note: stateless trackers are not merged:
                         // device already knows these resources exist.
-                        CommandEncoder::insert_barriers_from_device_tracker(
-                            baked.encoder.raw.as_mut(),
-                            &mut trackers,
-                            &baked.trackers,
-                            &submission.snatch_guard,
-                        );
+                        if transit_open {
+                            CommandEncoder::insert_barriers_from_device_tracker(
+                                baked.encoder.raw.as_mut(),
+                                &mut trackers,
+                                &baked.trackers,
+                                &submission.snatch_guard,
+                            );
+                        } else {
+                            match CommandEncoder::open_for_barriers_from_device_tracker(
+                                &mut baked.encoder,
+                                transit_label,
+                                &mut trackers,
+                                &baked.trackers,
+                                &submission.snatch_guard,
+                            ) {
+                                Ok(open) => transit_open = open,
+                                Err(e) => break 'error Err(e.into()),
+                            }
+                        }
 
-                        if let Err(e) = baked.encoder.close_and_push_front() {
-                            break 'error Err(e.into());
+                        if transit_open {
+                            if let Err(e) = baked.encoder.close_and_push_front() {
+                                break 'error Err(e.into());
+                            }
                         }
 
                         // Transition surface textures into `Present` state.

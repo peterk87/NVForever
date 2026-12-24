@@ -50,6 +50,7 @@ mod tests;
 mod trace;
 
 use crate::dropped;
+use crate::frame_budget::{self, StreamPace};
 use crate::player::Player;
 use crate::seamless::{StageEvent, Staged};
 use crate::sim::SimState;
@@ -76,6 +77,75 @@ pub const CELLS_PER_FRAME: usize = 1;
 
 /// The same behind a loading screen (`crate::loading`), where frame time does not show.
 pub const CELLS_BEHIND_LOADING_SCREEN: usize = 8;
+
+/// [design] What a frame may spend putting prepared cells in, once it takes more than one: at
+/// a door's full black, three times this or what the frame's other loading work left
+/// (`crate::frame_budget`). The cell it runs over with is finished.
+const INSERT_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// [design] How far from the player (units) every physics cell must be in before the next one
+/// may wait for a frame with room: about as far as anyone moves in the frames it can wait.
+const WAIT_MARGIN: f32 = 512.0;
+
+/// Which frames physics steps in, for periodic work that can choose its frame (detection
+/// rounds, package scans). Written after the player's step, before the scripts.
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct StepFrames {
+    /// The remainder and the step as last seen ([`Stepper::accumulated`]).
+    accumulated: f64,
+    step: f64,
+    stepped: bool,
+    next: bool,
+    frames: [u32; 2],
+    since: Option<Instant>,
+}
+
+impl StepFrames {
+    /// The frame's `elapsed` seconds have gone to the stepper, which has `accumulated` left
+    /// over of a step of `step` seconds.
+    fn frame(&mut self, elapsed: f64, accumulated: f64, step: f64) {
+        // A step takes its time off the remainder; the clock's own rounding does not.
+        self.stepped = accumulated + step * 1e-3 < self.accumulated + elapsed;
+        self.next = accumulated + elapsed >= step;
+        (self.accumulated, self.step) = (accumulated, step);
+    }
+
+    /// Whether physics stepped in this frame and will not in the next, if that is as long:
+    /// work that can wait one frame meets no step there. Where every frame steps, never.
+    pub fn better_next(&self) -> bool {
+        rounds_off_step() && self.stepped && !self.next
+    }
+
+    /// Whether physics stepped in this frame.
+    pub fn stepped(&self) -> bool {
+        self.stepped
+    }
+}
+
+/// Whether periodic rounds wait a frame to miss a physics step (`NVF_ROUNDS_OFF_STEP=0`: no).
+pub fn rounds_off_step() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_ROUNDS_OFF_STEP").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// [`StepFrames`] for this frame, and the package scan told ([`fnv_game::Game::note_step_frame`]).
+fn note_steps(time: Res<Time>, phys: Res<PhysState>, mut steps: ResMut<StepFrames>, mut script: Option<ResMut<crate::script::ScriptState>>) {
+    // The world is not asked while its step runs on its own thread: asking waits for it.
+    let step = if phys.world.pending() { steps.step } else { f64::from(phys.world.params.dt) };
+    steps.frame(time.delta_secs_f64(), phys.stepper.accumulated, step);
+    let Some(rt) = script.as_mut().and_then(|s| s.bypass_change_detection().rt.as_mut()) else { return };
+    rt.game.note_step_frame(steps.better_next());
+    if frame_budget::less_cpu_stats() {
+        let stepped = usize::from(steps.stepped);
+        steps.frames[stepped] += 1;
+        let now = Instant::now();
+        if now.saturating_duration_since(*steps.since.get_or_insert(now)).as_secs_f32() >= 5.0 {
+            let (scans, moved) = rt.game.take_package_scans();
+            info!("less cpu, rounds off step: physics stepped in {} of {} frames; {scans} package scans, {moved} of them a frame later", steps.frames[1], steps.frames[0] + steps.frames[1]);
+            (steps.frames, steps.since) = ([0; 2], Some(now));
+        }
+    }
+}
 
 /// The physics world. Ray queries for activation go through [`PhysState::ray`], which
 /// keeps the player's capsule out (or `world.queries()` after `world.update_queries()`).
@@ -3012,7 +3082,7 @@ impl PhysState {
     /// loader (nearest first), load the cell under `feet` now if it is not in, and insert
     /// up to `budget` prepared cells, in request order.
     pub fn stream(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize) {
-        self.stream_cells(ctx, feet, budget, true);
+        self.stream_cells(ctx, feet, (budget, None), true);
     }
 
     /// [`PhysState::stream`] for a seamless door's staged place (#5771), around its arrival
@@ -3020,13 +3090,24 @@ impl PhysState {
     /// like the rest rather than being prepared on this one (3–60 ms a cell,
     /// [`CELLS_PER_FRAME`]) [design, #5771]. [`staged_ready`] asks for this arrival.
     pub fn stream_ahead(&mut self, ctx: &LoadCtx, at: [f32; 3], budget: usize) {
+        self.stream_ahead_until(ctx, at, (budget, None));
+    }
+
+    fn stream_ahead_until(&mut self, ctx: &LoadCtx, at: [f32; 3], budget: (usize, Option<Instant>)) {
         self.staged_at = Some(at);
         self.stream_cells(ctx, at, budget, false);
     }
 
+    /// Whether cells are asked for and can wait for a frame with room: the player at `feet` has
+    /// every cell near them.
+    fn cells_can_wait(&self, feet: [f32; 3]) -> bool {
+        self.loader.pending().next().is_some() && self.ready_near(feet, WAIT_MARGIN)
+    }
+
     /// [`PhysState::stream`]; the cell under `feet` is loaded on this thread when it is not
-    /// in only with `underfoot_now`.
-    fn stream_cells(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize, underfoot_now: bool) {
+    /// in only with `underfoot_now`. `budget`: how many prepared cells go in, and the time after
+    /// which no more than the first does.
+    fn stream_cells(&mut self, ctx: &LoadCtx, feet: [f32; 3], (budget, until): (usize, Option<Instant>), underfoot_now: bool) {
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
         let plan = cells::plan(self.space, &known, feet);
@@ -3054,7 +3135,10 @@ impl PhysState {
             self.load_now(ctx, own, true);
         }
         self.loader.poll();
-        for _ in 0..budget {
+        for i in 0..budget {
+            if i > 0 && until.is_some_and(|t| Instant::now() >= t) {
+                break;
+            }
             let Some(p) = self.loader.pop_ready() else { break };
             self.insert(ctx, p);
         }
@@ -3336,6 +3420,8 @@ impl Plugin for PhysPlugin {
             .init_resource::<StagedPhys>()
             .init_resource::<ObjectPoses>()
             .init_resource::<FrameTimes>()
+            .init_resource::<StepFrames>()
+            .add_systems(Update, note_steps.after(crate::PlaySet::Physics).before(crate::PlaySet::Scripts))
             .add_systems(Startup, init_phys)
             .add_systems(Last, (frame_times, report.in_set(nvf_assets::ExitReportSet)).chain())
             .add_message::<crate::RefRepose>()
@@ -3724,16 +3810,29 @@ fn stream(
     data: Option<Res<GameData>>,
     player: Res<Player>,
     loading: Option<Res<crate::loading::Loading>>,
+    (pace, doors): (Option<Res<StreamPace>>, Option<Res<Staged>>),
     mut phys: ResMut<PhysState>,
 ) {
     let t0 = Instant::now();
+    if let Some(p) = pace.as_deref() {
+        p.reach(frame_budget::Job::PhysicsCells);
+    }
     let playing = phys.player.is_some();
     let feet = phys.player.as_ref().map_or(player.feet, |c| c.feet);
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     // Behind a loading screen a long frame does not show: take more prepared cells.
     let unseen = loading.is_some_and(|l| l.unseen_frames());
-    let budget = if unseen { CELLS_BEHIND_LOADING_SCREEN } else { CELLS_PER_FRAME };
-    phys.stream(&ctx, feet, budget);
+    // So it is at a door's full black, for as long as that frame allows; before the swap the
+    // place is the one being left, which gets nothing more.
+    let entered = doors.is_some_and(|d| d.arrival_black() == Some(false));
+    let budget = match pace.as_deref() {
+        _ if unseen => (CELLS_BEHIND_LOADING_SCREEN, None),
+        Some(p) if p.black() && entered => (CELLS_BEHIND_LOADING_SCREEN, Some(t0 + p.time(INSERT_BUDGET))),
+        // A frame with no room for one waits, but not for what the player may step on.
+        Some(p) if playing && p.holds(frame_budget::Job::PhysicsCells, || phys.cells_can_wait(feet)) => (0, None),
+        _ => (CELLS_PER_FRAME, None),
+    };
+    phys.stream_cells(&ctx, feet, budget, true);
     if playing && !unseen {
         ground::offer(&mut phys, *ctx.d, feet);
     }
@@ -3742,6 +3841,9 @@ fn stream(
     let t = Instant::now();
     phys.world.update_queries();
     phys.stats.times.queries += ms_since(t);
+    if let Some(p) = pace.as_deref().filter(|_| !unseen) {
+        p.spent_sharing(t0.elapsed());
+    }
     let ms = ms_since(t0);
     if playing && ms > phys.stats.worst_frame_ms {
         phys.stats.worst_frame_ms = ms;
@@ -3803,13 +3905,29 @@ fn release_staged(staged: &mut StagedPhys) {
 /// this, has finished). Not while the staged door leads elsewhere than the staged place (it
 /// would load the wrong squares): [`staged_ready`] stays false then. A frame it takes more
 /// than [`SLOW_STAGED_MS`] of is logged (#5771 review N8: it runs in play).
-fn stream_staged(d: Res<PlayWorld>, sim: Res<SimState>, data: Option<Res<GameData>>, link: Option<Res<Staged>>, mut staged: ResMut<StagedPhys>) {
+///
+/// At a door's full black that waits for this place it takes as many as that frame allows; in
+/// play, with no crossing under way, a frame with no room for one takes none
+/// (`crate::frame_budget`).
+fn stream_staged(d: Res<PlayWorld>, sim: Res<SimState>, data: Option<Res<GameData>>, link: Option<Res<Staged>>, pace: Option<Res<StreamPace>>, mut staged: ResMut<StagedPhys>) {
+    if let Some(p) = pace.as_deref() {
+        p.reach(frame_budget::Job::StagedPhysics);
+    }
     let Some(s) = staged.0.as_deref_mut() else { return };
     let Some(at) = link.as_deref().and_then(|l| l.place.as_ref()).filter(|p| same_place(p.link.dest, s.location())).map(|p| p.link.arrival.0) else { return };
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     let (t0, had) = (std::time::Instant::now(), s.cells.len());
-    s.stream_ahead(&ctx, at, CELLS_PER_FRAME);
+    let waited_for = link.as_deref().and_then(|l| l.crossing).is_some_and(|c| c.swapped.is_none());
+    let budget = match pace.as_deref() {
+        Some(p) if p.black() && waited_for => (CELLS_BEHIND_LOADING_SCREEN, Some(t0 + p.time(INSERT_BUDGET))),
+        Some(p) if p.holds(frame_budget::Job::StagedPhysics, || !waited_for && s.loader.pending().next().is_some()) => (0, None),
+        _ => (CELLS_PER_FRAME, None),
+    };
+    s.stream_ahead_until(&ctx, at, budget);
     s.world.update_queries();
+    if let Some(p) = pace.as_deref() {
+        p.spent_sharing(t0.elapsed());
+    }
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     if ms > SLOW_STAGED_MS {
         info!("physics: the staged {} took {ms:.1} ms of this frame ({} cell(s) more, {} in all)", place_name(s.location()), s.cells.len().saturating_sub(had), s.cells.len());
