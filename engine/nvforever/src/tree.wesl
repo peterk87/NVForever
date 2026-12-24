@@ -85,7 +85,8 @@ fn rock(world_from_local: mat4x4<f32>, local: vec3<f32>, wind: vec4<f32>, time: 
 // (at least THIN_MIN), chosen by a hash of its position so every pass and frame keeps the
 // same cards, and grown by 1 / sqrt(f) so the crown covers about as much; a card near its
 // cut shrinks to nothing over THIN_EDGE of f, so none pops. Dropped cards collapse to a
-// point (no pixels). Orthographic views (the sun's shadow cascades) keep every card.
+// point (no pixels), and tree.rs `LEAF_TIERS` leaves most of them out of the mesh far away:
+// change the hash or these figures in both. Orthographic views (the sun's shadow cascades) keep every card.
 const THIN_NEAR: f32 = 3072.0;
 const THIN_MIN: f32 = 0.06;
 const THIN_EDGE: f32 = 0.2;
