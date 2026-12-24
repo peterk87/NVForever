@@ -6,7 +6,21 @@ use bevy::{
 };
 use std::{collections::HashSet, sync::atomic::Ordering};
 
+/// The most a texture that holds no colours (a normal map, a mask) is filtered by, from
+/// `NVF_ANISO_NORMALS=<1..16>`: 16, so no limit of its own, when unset. Its detail is read
+/// through the lighting, where a lower level shows less than in the colours.
+fn data_limit() -> u16 {
+    static LIMIT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| std::env::var("NVF_ANISO_NORMALS").ok().and_then(|v| v.trim().parse().ok()).map_or(16, |v: u16| v.clamp(1, 16)))
+}
+
+/// `level` as an image of this kind takes it.
+fn level_for(srgb: bool, level: u16, limit: u16) -> u16 {
+    if srgb { level } else { level.min(limit) }
+}
+
 fn change(image: &mut Image, level: u16) -> bool {
+    let level = level_for(image.texture_descriptor.format.is_srgb(), level, data_limit());
     let ImageSampler::Descriptor(s) = &mut image.sampler else {
         return false;
     };
