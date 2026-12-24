@@ -154,7 +154,12 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
 ///
 /// Designed for relatively fast insertions and deletions.
 #[derive(Debug)]
+// NVForever: `only` and the column's pointers in one cache line, for the lookups of resources.
+#[repr(C, align(64))]
 pub struct ComponentSparseSet {
+    /// NVForever (engine/vendor/README.md): the entity in row 0, while it is the only one
+    /// this set has had since it was last empty. That is how a resource is stored.
+    only: Option<Entity>,
     /// Capacity and length match those of `entities`.
     dense: Column,
     // Internally this only relies on the Entity index to keep track of where the component data is
@@ -173,6 +178,7 @@ impl ComponentSparseSet {
     pub(crate) fn new(component_info: &ComponentInfo, capacity: usize) -> Self {
         let entities = Vec::with_capacity(capacity);
         Self {
+            only: None,
             dense: Column::with_capacity(component_info, entities.capacity()),
             entities,
             sparse: Default::default(),
@@ -181,6 +187,7 @@ impl ComponentSparseSet {
 
     /// Removes all of the values stored within.
     pub(crate) fn clear(&mut self) {
+        self.only = None;
         // SAFETY: This is using the size of the ComponentSparseSet.
         unsafe { self.dense.clear(self.len()) };
         self.entities.clear();
@@ -223,6 +230,7 @@ impl ComponentSparseSet {
         } else {
             let dense_index = self.entities.len();
             let capacity = self.entities.capacity();
+            self.only = None;
 
             #[cfg(not(debug_assertions))]
             self.entities.push(entity.index());
@@ -249,6 +257,9 @@ impl ComponentSparseSet {
             let table_row = unsafe { TableRow::new(NonMaxU32::new_unchecked(dense_index as u32)) };
             self.dense.initialize(table_row, value, change_tick, caller);
             self.sparse.insert(entity.index(), table_row);
+            if dense_index == 0 {
+                self.only = Some(entity);
+            }
 
             core::mem::forget(_guard);
         }
@@ -300,6 +311,36 @@ impl ComponentSparseSet {
                     added: self.dense.get_added_tick_unchecked(dense_index),
                     changed: self.dense.get_changed_tick_unchecked(dense_index),
                     changed_by: self.dense.get_changed_by_unchecked(dense_index),
+                    summary_tick: self.dense.get_summary_tick(),
+                },
+            ))
+        }
+    }
+
+    /// NVForever: [`Self::get_with_ticks`] if `entity` is the only one in this set. `None`
+    /// says nothing about any other.
+    ///
+    /// An entity in a set is spawned: a despawn takes it out of its sets before its index
+    /// goes back, and nothing sees the world in between.
+    #[inline]
+    pub(crate) fn only_with_ticks(
+        &self,
+        entity: Entity,
+    ) -> Option<(Ptr<'_>, ComponentTickCells<'_>)> {
+        if self.only != Some(entity) {
+            return None;
+        }
+        #[cfg(debug_assertions)]
+        assert_eq!(self.entities, [entity]);
+        let row = TableRow::new(NonMaxU32::ZERO);
+        // SAFETY: `only` is set when row 0 is filled, and unset before any row goes.
+        unsafe {
+            Some((
+                self.dense.get_data_unchecked(row),
+                ComponentTickCells {
+                    added: self.dense.get_added_tick_unchecked(row),
+                    changed: self.dense.get_changed_tick_unchecked(row),
+                    changed_by: self.dense.get_changed_by_unchecked(row),
                     summary_tick: self.dense.get_summary_tick(),
                 },
             ))
@@ -370,6 +411,7 @@ impl ComponentSparseSet {
     /// it exists).
     #[must_use = "The returned pointer must be used to drop the removed component."]
     pub(crate) fn remove_and_forget(&mut self, entity: Entity) -> Option<OwningPtr<'_>> {
+        self.only = None;
         self.sparse.remove(entity.index()).map(|dense_index| {
             #[cfg(debug_assertions)]
             assert_eq!(entity, self.entities[dense_index.index()]);
@@ -420,6 +462,7 @@ impl ComponentSparseSet {
     ///
     /// Returns `true` if `entity` had a component value in the sparse set.
     pub(crate) fn remove(&mut self, entity: Entity) -> bool {
+        self.only = None;
         self.sparse
             .remove(entity.index())
             .map(|dense_index| {

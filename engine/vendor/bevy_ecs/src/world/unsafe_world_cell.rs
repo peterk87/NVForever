@@ -726,10 +726,17 @@ impl<'w> UnsafeWorldCell<'w> {
     ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
         // SAFETY: the caller has access to this specific resource.
         let entity = unsafe { self.resource_entities() }.get(component_id)?;
+        // SAFETY: the caller ensures that the resource data and change ticks are not aliased
+        // incorrectly.
+        let set = unsafe { self.fetch_sparse_set(component_id) }?;
+        // The entity table and the set's own index are a cache line each that nothing else
+        // needs, thousands of times a frame. An entity the set holds is spawned.
+        if let Some(found) = set.only_with_ticks(entity) {
+            debug_assert!(self.entities().get_spawned(entity).is_ok());
+            return Some(found);
+        }
         self.entities().get_spawned(entity).ok()?;
-        // SAFETY: the entity is live, and the caller ensures that its
-        // resource data and change ticks are not aliased incorrectly.
-        unsafe { self.fetch_sparse_set(component_id) }?.get_with_ticks(entity)
+        set.get_with_ticks(entity)
     }
 
     // Shorthand helper function for getting the data and change ticks for a resource.

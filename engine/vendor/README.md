@@ -2782,8 +2782,8 @@ Both licenses are included. In a std build without hotpatching, set
 barrier checks for plain functions. Level `2` also skips final apply calls
 known to be empty for built-in parameters. Unset or `0` uses the original
 schedule traversal. All other system types retain the dynamic fallback.
-Use known resource storage types in system parameters. Recheck the live
-entity, generation, sparse row and ticks on every access.
+Use known resource storage types in system parameters. Recheck the
+entity, its generation and the ticks on every access.
 
 With stress sampling on, `NVF_RESOURCE_CENSUS=1` logs active resources and the
 span of single-entry indices in each world. These are index bytes, excluding
@@ -2798,6 +2798,15 @@ answer of its own says "maybe", and its `SKIPS_ROWS` stays false: its queries co
 loop they had. Which entities come out, and in which order, is as before
 (`nvf-assets/tests/changed_rows.rs` and `changed_assets.rs` compare both ways).
 `NVF_ECS_SKIP_ROWS=0` turns it off.
+
+**The only one in its set** (2026-12-24, `src/storage/sparse_set.rs`). A resource is a component
+of one entity, in a sparse set of its own. Reading one took the resource table, the entity table,
+the set, its index and then the value: a cache line each, about 17,000 times a frame [observed:
+counts of 14 training runs]. `ComponentSparseSet::only` names the entity in row 0 while it is the
+only one the set has had since it was last empty, next to the pointers to the values. A lookup
+of just that entity needs neither the entity table nor the index: a despawn takes an entity out
+of its sets before its index can be used again. Any other lookup goes the old way.
+`nvf-assets/tests/resource_lookup.rs` compares it with the way through the entity.
 
 ## bevy_ui 0.20.1 (MIT OR Apache-2.0, Bevy)
 
