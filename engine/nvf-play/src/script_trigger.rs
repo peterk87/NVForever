@@ -878,39 +878,11 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
                     rt.triggers.soa_shapes.test_actor(a, &cap, &mut own);
                     now.extend(own.into_iter().filter(|&(t, a)| for_this_actor(&rt.game, t, a)));
                 }
+                // Loose objects on the traps' plates ([`objects_on_traps`]).
+                now.extend(objects.iter().copied().filter(|(t, o)| rt.triggers.from_model.contains(t) && rt.game.present(*o)));
             }
         }
-        let ch = trigger_changes(&rt.triggers.inside, &now);
-        let g = &mut rt.game;
-        let who = |g: &fnv_game::Game, a: FormId| if a == FormId::PLAYER_REF { "player".to_string() } else { g.data.name(a) };
-        rt.triggers.entered += ch.entered.len() as u64;
-        for &(t, a) in &ch.entered {
-            bevy::log::info!("script: {} entered trigger {}", who(g, a), g.data.name(t));
-            g.ref_event(t, event::ON_TRIGGER_ENTER, Some(Value::Ref(a.0)), Some(a));
-        }
-        let running: BTreeSet<FormId> = ch.inside.iter().map(|&(t, _)| t).collect();
-        for &t in &running {
-            g.trigger_frame(t);
-        }
-        let mut ran = BTreeSet::new();
-        for &(t, a) in &ch.inside {
-            if !ran.insert(t) {
-                g.trigger_again(t);
-            }
-            g.ref_event(t, event::ON_TRIGGER, Some(Value::Ref(a.0)), Some(a));
-        }
-        for &(t, a) in &ch.left {
-            let loaded = g.cell_of(t).is_some_and(|c| g.loaded_cells.contains(&c));
-            if leave_reported(a, g.present(t), loaded) {
-                #[cfg(test)]
-                {
-                    rt.triggers.left += 1;
-                }
-                bevy::log::info!("script: {} left trigger {}", who(g, a), g.data.name(t));
-                g.ref_event(t, event::ON_TRIGGER_LEAVE, Some(Value::Ref(a.0)), Some(a));
-            }
-        }
-        rt.triggers.inside = now;
+        occupancy_changed(rt, now);
         return;
     }
     let data = rt.game.data;
@@ -1053,6 +1025,12 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
             now.extend(objects.iter().copied().filter(|(t, o)| rt.triggers.from_model.contains(t) && rt.game.present(*o)));
         }
     }
+    occupancy_changed(rt, now);
+}
+
+/// The end of a frame's [`update`], with or without the script cache: `now` are the pairs that
+/// touch. Tells the scripts who entered, is inside and left, and keeps who is away.
+fn occupancy_changed(rt: &mut Runtime, now: BTreeSet<(FormId, FormId)>) {
     // The pairs kept while their trigger's cell was out of reach: those whose cell is
     // loaded again come back now (below: a Leave, then an Enter for one still touching);
     // the rest still count as inside, so their trigger's cell staying away keeps them.
@@ -1787,6 +1765,29 @@ mod tests {
             assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1), "left, not entered");
             assert!(rt.triggers.away.is_empty() && !rt.triggers.inside.contains(&(TRIG_REF, NPC_REF)));
             assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+        }
+
+        /// #9120 with the script cache on, as the game runs: a loose object on a trap's plate
+        /// (a volume from the trap's model) enters it once and leaves it once; the same object
+        /// in a volume that is no trap's sets off nothing.
+        #[test]
+        fn a_loose_object_on_a_traps_plate_enters_and_leaves() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            let mut step = |rt: &mut Runtime, objects: &[(FormId, FormId)]| {
+                let (e, l) = (rt.triggers.entered, rt.triggers.left);
+                with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, Some(still_player()), false, objects));
+                (rt.triggers.entered - e, rt.triggers.left - l)
+            };
+            let on = [(TRIG_REF, PLAIN_REFR)];
+            assert_eq!(step(rt, &[]), (0, 0));
+            assert_eq!(step(rt, &on), (0, 0), "no trap's volume");
+            rt.triggers.from_model.insert(TRIG_REF);
+            assert_eq!(step(rt, &on), (1, 0), "lands on the plate");
+            assert!(rt.triggers.inside.contains(&(TRIG_REF, PLAIN_REFR)));
+            assert_eq!(step(rt, &on), (0, 0));
+            assert_eq!(step(rt, &[]), (0, 1), "taken off it");
+            assert_eq!(step(rt, &[]), (0, 0));
         }
 
         /// #7547 control: the same enter and leave when the box keeps its bounds and the
