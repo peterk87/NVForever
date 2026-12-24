@@ -1770,6 +1770,11 @@ pub(crate) mod test_faces {
 
     pub(crate) fn drive_once(app: &mut App) {
         app.world_mut().run_system_once(drive).unwrap();
+        // Once more for every face whose files are still being read on a worker thread.
+        while !app.world().resource::<LipState>().tri_tasks.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            app.world_mut().run_system_once(drive).unwrap();
+        }
         // Without a camera every face counts as in view.
         app.world_mut().run_system_once(write_faces).unwrap();
     }

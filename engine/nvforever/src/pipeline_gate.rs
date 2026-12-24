@@ -703,8 +703,9 @@ mod tests {
             )
         };
         {
+            // Meshes are limited by number (render_asset.rs `nvf_counted_per_frame`): two too many.
             let mut extracted = world.resource_mut::<ExtractedAssets<RenderMesh>>();
-            for _ in 0..2 {
+            for _ in 0..64 + 2 {
                 let id = meshes.reserve_handle().id();
                 extracted.extracted.push((id, Mesh::from(Cuboid::default())));
                 extracted.added.insert(id);

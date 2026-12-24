@@ -1123,7 +1123,7 @@ mod tests {
             value,
             named: true,
         };
-        let ids: Vec<Handle<Fake>> = (0..3)
+        let ids: Vec<bevy_asset::Handle<Fake>> = (0..3)
             .map(|n| app.world_mut().resource_mut::<Assets<Fake>>().add(fake(n)))
             .collect();
         app.update();

@@ -5809,8 +5809,7 @@ mod tests {
     fn coarsest_mip_luma_matches_srgb_and_linear_last_mip() {
         use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
         // 2x2 mip 0 (ignored) + 1x1 mip 1 with sRGB (186, 186, 186) -> ~0.491 linear.
-        let mut data = vec![0u8; 2 * 2 * 4];
-        data.extend_from_slice(&[186, 186, 186, 255]);
+        let data = vec![0u8; 2 * 2 * 4];
         let mut img = Image::new(
             Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
             TextureDimension::D2,
@@ -5818,6 +5817,7 @@ mod tests {
             TextureFormat::Rgba8UnormSrgb,
             RenderAssetUsages::default(),
         );
+        img.data.as_mut().unwrap().extend_from_slice(&[186, 186, 186, 255]);
         img.texture_descriptor.mip_level_count = 2;
         let luma = coarsest_mip_luma(&img).expect("sRGB mip chain");
         let expected = ((186.0f32 / 255.0 + 0.055) / 1.055).powf(2.4);
