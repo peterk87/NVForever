@@ -183,7 +183,7 @@ pub(crate) struct Quiet {
     levels: u64,
     /// The agents with [`crate::Agent::first_low`] set, so the low clocks run without
     /// reading each agent.
-    first_low: std::collections::BTreeSet<FormId>,
+    pub(crate) first_low: std::collections::BTreeSet<FormId>,
     /// Whether an agent may have a seat a Look keeps it from (`Agent::held_seat`).
     pub(crate) seats_held: bool,
     /// What [`Ai::keep_apart`] remembers of everyone between frames.
