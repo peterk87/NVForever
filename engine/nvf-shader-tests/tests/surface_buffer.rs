@@ -30,6 +30,7 @@ const MATERIALS: &[(&str, &[&str])] = &[
     ("nvforever/terrain.wesl", &[]),
     ("nvforever/grass.wesl", &[]),
     ("nvforever/tree.wesl", &["TREE_LEAVES"]),
+    ("nvforever/tree.wesl", &["TREE_FAR", "VERTEX_UVS_A", "VERTEX_UVS_B"]),
     ("bevy_pbr/render/pbr.wesl", &[]),
     ("bevy_pbr/render/pbr.wesl", &["ENVIRONMENT_MAP"]),
 ];
