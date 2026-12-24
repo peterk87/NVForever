@@ -1933,10 +1933,11 @@ mod tests {
                 at.push(n);
                 met += u32::from(stepped);
             }
-            (at, met, frame.waited)
+            // (A round due in the last frame may wait for one that is not run any more.)
+            (at, met, frame.waited, usize::from(frame.put_off.is_some()))
         };
-        let ((old, old_met, none), (new, met, waited)) = (run(false), run(true));
-        assert_eq!((new.len(), none), (old.len(), 0));
+        let ((old, old_met, none, _), (new, met, waited, left)) = (run(false), run(true));
+        assert_eq!((new.len() + left, none), (old.len(), 0));
         assert!(old.iter().zip(&new).all(|(o, n)| (0..=1).contains(&(n - o))), "a frame later at most");
         assert!(met * 2 < old_met && waited > 100, "{met} rounds in a frame with a step, {old_met} before; {waited} waited");
         assert_eq!(RoundFrame::default().run(3.0, true, true), Some(3.0));

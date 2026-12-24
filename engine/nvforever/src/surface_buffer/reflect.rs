@@ -3022,7 +3022,7 @@ mod tests {
             } else {
                 render.add_systems(ExtractSchedule, extract_cube::<false>);
             }
-            let camera = app.world_mut().spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, bevy::render::sync_world::SyncToRenderWorld)).id();
+            let camera = app.world_mut().spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, bevy::render::sync_world::SyncToRenderWorld::default())).id();
             let mut frame = |app: &mut App| {
                 app.update();
                 let view = render_entity(app, camera);

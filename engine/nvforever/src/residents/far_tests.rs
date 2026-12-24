@@ -359,7 +359,7 @@ fn a_day_with_far_residents_left_alone_is_the_day_with_everyone_looked_at() {
             *levels.entry(format!("{:?}", far.core.ai.level(far.core.list[i].actor))).or_default() += 1;
         }
         assert_eq!(far.core.ai.social_draws(), every.core.ai.social_draws(), "random draws by frame {f}");
-        assert_eq!(far.core.watch.stats.late, 0, "somebody left out in frame {f} had changed");
+        assert_eq!(far.core.watch.stats.late, 0, "left out in frame {f}: {}", far.core.watch.stats.last_late);
     }
     let count = |s: &Side| (s.core.counts, s.core.social, s.core.sandbox, s.core.arrivals, serde_json::to_string(&s.core.ai.process_stats).unwrap());
     assert_eq!(count(&far), count(&every));

@@ -3429,9 +3429,14 @@ impl Core {
     /// were when they were last looked at. One that is not would have been seen to at once
     /// before; it is at the latest [`far::ROUND`] frames later.
     fn check_left_out(&mut self, game: &Game, world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>) {
+        // Somebody took its cell into the buffer while the levels were read: whoever comes
+        // before it in the list hears of that in the next frame, as when everyone was read.
+        if self.watch.everyone_next() {
+            return;
+        }
         let same = self.watch.presence == Some((game.world.presence_epoch(), game.world.presence_serial()));
         let mut looked = self.watch.now().peekable();
-        let mut late = 0;
+        let (mut late, mut last) = (0, String::new());
         for (i, r) in self.list.iter().enumerate() {
             if looked.next_if_eq(&i).is_some() || !r.joined || r.failed {
                 continue;
@@ -3451,11 +3456,15 @@ impl Core {
             let is = (level, present, feet, Some(space));
             if was != is {
                 late += 1;
-                debug!("ai: {} was not looked at this frame, and is {is:?}, not {was:?}", r.label);
+                last = format!("{} was not looked at this frame, and is {is:?}, not {was:?}", r.label);
+                debug!("ai: {last}");
             }
         }
         drop(looked);
-        self.watch.stats.late += late;
+        if late > 0 {
+            self.watch.stats.late += late;
+            self.watch.stats.last_late = last;
+        }
     }
 
     /// The residents not handed to the AI yet are.

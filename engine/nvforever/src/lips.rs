@@ -2300,6 +2300,8 @@ mod tests {
             w.run_system_once(untouch).unwrap();
             w.run_system_once(drive).unwrap();
             w.run_system_once(turn_heads).unwrap();
+            // Without a frustum every face counts as in view.
+            w.run_system_once(write_faces).unwrap();
         }
 
         /// A frame of about 1/60 s, never quite the same; `held`: a menu holds the line.

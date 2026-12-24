@@ -749,7 +749,7 @@ mod tests {
         let mut app = app();
         app.insert_resource(MainPhysicalAerial { active: true, ..default() });
         app.sub_app_mut(RenderApp).init_resource::<ExtractedPhysicalAerial>().insert_resource(gpu()).add_systems(ExtractSchedule, extract_physical_aerial::<true>);
-        let camera = app.world_mut().spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, bevy::render::sync_world::SyncToRenderWorld)).id();
+        let camera = app.world_mut().spawn((FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }, bevy::render::sync_world::SyncToRenderWorld::default())).id();
         app.update();
         let view = render_entity(&app, camera);
         let same = |app: &mut App| {

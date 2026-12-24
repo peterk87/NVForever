@@ -69,6 +69,8 @@ pub(super) struct Stats {
     whole: u32,
     /// Left out and found changed ([`super::Core::check_left_out`]).
     pub(super) late: u32,
+    /// The last of them, in words.
+    pub(super) last_late: String,
     /// Milliseconds: levels, keeping apart and talking, notes, drawing.
     pub(super) ms: [f64; 4],
     since: Option<std::time::Instant>,
@@ -133,6 +135,11 @@ impl Watch {
     /// Everyone is looked at in the next `frames` frames.
     pub(super) fn everyone_for(&mut self, frames: u8) {
         self.everyone = self.everyone.max(frames);
+    }
+
+    /// Whether everyone is looked at in the next frame.
+    pub(super) fn everyone_next(&self) -> bool {
+        self.everyone > 0
     }
 
     /// The rest of this frame, from the `k`th of [`Watch::now`] on, looks at everyone, and
