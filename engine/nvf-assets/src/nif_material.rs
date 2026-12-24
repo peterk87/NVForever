@@ -2043,7 +2043,8 @@ pub fn see_through_shadow_system() -> bevy::ecs::schedule::ScheduleConfigs<bevy:
 /// that reads the texture: water, refracting shapes); without it the shader reads a white
 /// stand-in. This is such a material on a triangle of no area, in every render layer and
 /// never culled, so it draws nothing [engineering choice; cost: one copy of the frame per
-/// view and frame, which a view with water in sight made already].
+/// view and frame, which a view with water in sight made already; left out in a frame where
+/// no shape reads it, `bevy::pbr::TransmissionCopyAnchor`].
 #[derive(Component)]
 pub struct TransmissionAnchor;
 
@@ -2067,7 +2068,7 @@ fn spawn_transmission_anchor(mut commands: Commands, mut meshes: ResMut<Assets<M
     };
     commands.spawn((
         Name::new("Transmission anchor"),
-        TransmissionAnchor,
+        (TransmissionAnchor, bevy::pbr::TransmissionCopyAnchor),
         Mesh3d(meshes.add(mesh)),
         MeshMaterial3d(materials.add(material)),
         Transform::IDENTITY,

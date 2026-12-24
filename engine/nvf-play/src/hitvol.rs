@@ -520,13 +520,14 @@ fn gather<'a>(parts: impl Iterator<Item = (&'a RefVisual, &'a Aabb, &'a GlobalTr
     (bounds, scan)
 }
 
-/// The marked meshes whose bounds make actors' hit volumes and blocking: never a
-/// draw-only copy (`crate::DrawOnly`), even one marked before its `DrawOnly` came (the
-/// hooks settle a mark before the next command, which may be the one adding it).
-fn nvf_anim_lod() -> bool {
+/// Whether an actor whose bounds, pose and state are those of the last frame keeps the
+/// volume it has, with nothing worked out again. On unless `NVF_HITVOL_KEEP=0`. The volume
+/// is the same either way, so this does not follow `NVF_ANIM_LOD`, which changes how far
+/// actors are animated.
+fn keep_unchanged() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        !std::env::var("NVF_ANIM_LOD")
+        !std::env::var("NVF_HITVOL_KEEP")
             .ok()
             .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
     })
@@ -558,6 +559,9 @@ fn hash_posed_segments(posed: Option<&PosedParts>) -> u64 {
     h
 }
 
+/// The marked meshes whose bounds make actors' hit volumes and blocking: never a
+/// draw-only copy (`crate::DrawOnly`), even one marked before its `DrawOnly` came (the
+/// hooks settle a mark before the next command, which may be the one adding it).
 type CandidateParts<'w, 's> = Query<'w, 's, BoundsPart, (With<ActorBoundsCandidate>, Without<crate::DrawOnly>)>;
 
 /// Resolve the template's push restriction only for an actor standing
@@ -606,8 +610,8 @@ fn sync_volumes(
         phys.world.remove_actor_volume(id);
         last_stamps.remove(&id);
     }
-    let use_lod = nvf_anim_lod();
-    if use_lod && !last_stamps.is_empty() {
+    let keep = keep_unchanged();
+    if keep && !last_stamps.is_empty() {
         last_stamps.retain(|id, _| bounds.contains_key(id) && phys.world.has_actor_volume(*id));
     }
     // The blocks of actors in an attack keep their place (`ActorBlocks::attacking`).
@@ -653,7 +657,7 @@ fn sync_volumes(
             blocks.list.push(held.get(&id).copied().unwrap_or(block));
         }
         let lead = lead.as_deref().and_then(|l| l.0.get(&id)).copied().filter(|_| !dead);
-        if use_lod {
+        if keep {
             let stamp = HitVolStamp {
                 lo: lo.map(f32::to_bits),
                 hi: hi.map(f32::to_bits),

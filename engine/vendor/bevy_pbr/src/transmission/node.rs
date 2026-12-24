@@ -1,4 +1,4 @@
-use crate::{ScreenSpaceTransmission, Transmissive3d, ViewTransmissionTexture};
+use crate::{ScreenSpaceTransmission, Transmissive3d, TransmissionCopyAnchors, ViewTransmissionTexture};
 
 use bevy_camera::{MainPassResolutionOverride, Viewport};
 use bevy_core_pipeline::core_3d::Transparent3d;
@@ -9,7 +9,7 @@ use bevy_render::{
     camera::ExtractedCamera,
     diagnostic::RecordDiagnostics,
     render_phase::ViewSortedRenderPhases,
-    render_resource::{Extent3d, Origin3d, RenderPassDescriptor, StoreOp},
+    render_resource::{Extent3d, Origin3d, PipelineCache, RenderPassDescriptor, RenderPipelineDescriptor, StoreOp},
     renderer::{RenderContext, ViewQuery},
     view::{ExtractedView, ViewDepthStencilTexture, ViewTarget},
 };
@@ -44,6 +44,24 @@ pub fn end_deferred_resolve(view: ViewQuery<&ViewTarget>) {
     view.into_inner().set_resolve_deferred(false);
 }
 
+/// NVForever unread copy: whether a pipeline of the transparent pass may read the
+/// transmission texture. Of the game's shaders only the additive ones do (nvf-assets
+/// nif_material.wesl under `BLEND_PREMULTIPLIED_ALPHA`, nvforever distant_lights.wesl), so
+/// the mesh pipelines that blend by alpha or multiply do not. Anything else counts as
+/// reading: a copy too many costs time, one too few shows a white shape.
+fn may_read_transmission(descriptor: &RenderPipelineDescriptor) -> bool {
+    !matches!(
+        descriptor.label.as_deref(),
+        Some("alpha_blend_mesh_pipeline" | "multiply_mesh_pipeline")
+    )
+}
+
+/// NVForever unread copy: `NVF_COPY_ALWAYS=1` makes the copy in every view, as before.
+fn copy_always() -> bool {
+    static ALWAYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALWAYS.get_or_init(|| std::env::var("NVF_COPY_ALWAYS").is_ok_and(|v| v.trim() == "1"))
+}
+
 pub fn main_transmissive_pass_3d(
     world: &World,
     view: ViewQuery<(
@@ -56,6 +74,9 @@ pub fn main_transmissive_pass_3d(
         Option<&MainPassResolutionOverride>,
     )>,
     transmissive_phases: Res<ViewSortedRenderPhases<Transmissive3d>>,
+    transparent_phases: Res<ViewSortedRenderPhases<Transparent3d>>,
+    pipeline_cache: Res<PipelineCache>,
+    anchors: Res<TransmissionCopyAnchors>,
     mut ctx: RenderContext,
 ) {
     let view_entity = view.entity();
@@ -113,6 +134,28 @@ pub fn main_transmissive_pass_3d(
                 if first_reader == transmissive_phase.items.len() {
                     return;
                 }
+            }
+            // NVForever unread copy: only the game's anchors are left (they draw nothing and
+            // are there to have the copy made), and nothing in this frame's transparent
+            // pass reads it. The transparent pass resolves the samples where they are kept
+            // unresolved (`begin_deferred_resolve`), as it has items then.
+            let only_anchors = !anchors.0.is_empty()
+                && transmissive_phase.items.values().skip(first_reader).all(|item| anchors.0.contains(&item.entity.1));
+            if only_anchors
+                && !copy_always()
+                && !transparent_phases.get(&extracted_view.retained_view_entity).is_some_and(|phase| {
+                    let mut last = None;
+                    phase.items.values().any(|item| {
+                        // Neighbours in the phase often share a pipeline.
+                        if last == Some(item.pipeline) {
+                            return false;
+                        }
+                        last = Some(item.pipeline);
+                        may_read_transmission(pipeline_cache.get_render_pipeline_descriptor(item.pipeline))
+                    })
+                })
+            {
+                return;
             }
             let transmission =
                 transmission.expect("`ViewTransmissionTexture` should exist at this point");

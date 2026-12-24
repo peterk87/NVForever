@@ -180,6 +180,35 @@ pub struct BuildStats {
     pub in_place_doors: usize,
 }
 
+/// Hashes a triangle's index. The indices are this crate's own and run from 0, so one
+/// multiplication spreads them; the standard hasher, made to withstand chosen keys, was
+/// paid for each triangle and edge a path search looks at.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TriHasher(u64);
+
+impl std::hash::Hasher for TriHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        let h = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+type TriHash = std::hash::BuildHasherDefault<TriHasher>;
+/// A map from triangles ([`TriHasher`]).
+pub type TriMap<V> = HashMap<u32, V, TriHash>;
+/// A set of triangles ([`TriHasher`]).
+pub type TriSet = HashSet<u32, TriHash>;
+
 /// The nav graph.
 #[derive(Debug, Default)]
 pub struct NavGraph {
@@ -192,14 +221,14 @@ pub struct NavGraph {
     /// Navmesh FormID -> index into `meshes`.
     pub by_form: HashMap<u32, u32>,
     /// Doors leaving each triangle.
-    pub doors: HashMap<u32, Vec<DoorEdge>>,
+    pub doors: TriMap<Vec<DoorEdge>>,
     /// Doors arriving at each triangle, as (triangle they leave, index into its `doors`
     /// list): the way a search walks doors backwards (#2870).
-    pub doors_into: HashMap<u32, Vec<(u32, usize)>>,
+    pub doors_into: TriMap<Vec<(u32, usize)>>,
     /// Forward edges whose landing triangle does not link back at them (one-way ledges,
     /// portals authored one way): (the triangle they leave, its edge). The backwards search
     /// walks these too, so a drop onto an island is still a way in (#2870).
-    pub links_into: HashMap<u32, Vec<(u32, u8)>>,
+    pub links_into: TriMap<Vec<(u32, u8)>>,
     /// Every downward ledge edge: (the triangle it leaves, its edge). A safe-drop retry
     /// reads these as one-way links between walkable areas, so it keeps to the door
     /// routing instead of one search over every space [design, #5547].
@@ -242,7 +271,7 @@ pub struct NavGraph {
     /// Doors that open in place (no XTEL), by reference ([`crate::doors`]).
     pub in_place: HashMap<u32, crate::doors::InPlaceDoor>,
     /// The doors that open in place standing on each triangle.
-    pub door_tris: HashMap<u32, Vec<u32>>,
+    pub door_tris: TriMap<Vec<u32>>,
     /// Obstacles that can come and go, by reference ([`crate::obstacles`]).
     pub obstacles: HashMap<u32, crate::obstacles::ObstacleCut>,
     /// A number no other obstacle state of this process had, taken anew at every change

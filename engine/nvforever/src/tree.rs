@@ -285,7 +285,7 @@ pub struct TreePart {
     /// Bounds in the tree's own space (leaf cards included).
     pub aabb: Aabb,
     /// Leaf cards: the same cards in each draw order ([`LeafOrder`]); `mesh` is the first.
-    pub leaf_orders: Option<Arc<[Handle<Mesh>; LEAF_ORDERS]>>,
+    pub leaf_orders: Option<Arc<LeafMeshes>>,
     /// Bark: the coarse wood for far away ([`BarkLod`]), when it saves enough.
     pub bark_far: Option<Handle<Mesh>>,
 }
@@ -331,10 +331,72 @@ pub const LEAF_ORDERS: usize = 8;
 /// outermost first (docs/design/frame-rate-audit.md §10). Each leaf mesh comes in
 /// [`LEAF_ORDERS`] orders, the cards sorted from the side the camera is on for each
 /// heading around the trunk, and [`order_leaves`] picks the one for the camera's heading.
+///
+/// Far away it also picks the cards ([`LEAF_TIERS`]).
 #[derive(Component)]
 pub struct LeafOrder {
-    pub meshes: Arc<[Handle<Mesh>; LEAF_ORDERS]>,
+    pub meshes: Arc<LeafMeshes>,
     pub current: usize,
+    /// How many of [`LEAF_TIERS`] the camera is beyond.
+    pub tier: usize,
+}
+
+/// A tree's leaf meshes: every card in each draw order, and for each of [`LEAF_TIERS`] the
+/// cards drawn beyond it, in every other draw order.
+pub struct LeafMeshes {
+    pub near: [Handle<Mesh>; LEAF_ORDERS],
+    pub far: [[Handle<Mesh>; LEAF_ORDERS / 2]; LEAF_TIERS.len()],
+}
+
+impl LeafMeshes {
+    /// The mesh for heading `k` beyond `tier` of [`LEAF_TIERS`].
+    pub fn pick(&self, tier: usize, k: usize) -> &Handle<Mesh> {
+        match tier.checked_sub(1) {
+            Some(t) => &self.far[t][k / 2],
+            None => &self.near[k],
+        }
+    }
+}
+
+/// Distances (game units) beyond which a crown is drawn with a mesh of only the cards that
+/// tree.wesl `card_keep` can still show there. It drops cards by distance, but by shrinking
+/// them to a point: all of a far shrub's some 2,000 cards still went through the vertex shader
+/// in the depth and the main pass, four in five of them for nothing at the edge of the full
+/// detail. The cards left out are those the shader gives no size, so the picture is the same
+/// [design]. The shadow pass keeps every card, so only a crown that casts none is thinned
+/// (shadow_rate.rs `far_trees_cast_no_shadow`). `NVF_LEAF_TIERS=0` turns it off.
+pub const LEAF_TIERS: [f32; 3] = [5120.0, 8192.0, 13312.0];
+/// A tier is taken this far beyond its distance and left at half of it: more than the eye
+/// moves between two looks ([`LEAF_REORDER_MOVE`]), so no card is missing on the way back.
+const LEAF_TIER_GAP: f32 = 128.0;
+/// tree.wesl `THIN_NEAR` and `THIN_MIN`.
+const THIN_NEAR: f32 = 3072.0;
+const THIN_MIN: f32 = 0.06;
+
+/// Whether tree.wesl `card_keep` can give the card at `place` (tree space) a size at `d` game
+/// units or farther. The margin covers the GPU's own rounding of the distance.
+fn card_shows_beyond(place: Vec3, d: f32) -> bool {
+    card_hash(place) < (THIN_NEAR / d).clamp(THIN_MIN, 1.0) * 1.001
+}
+
+/// tree.wesl `card_hash`.
+fn card_hash(p: Vec3) -> f32 {
+    let mut h = p.x.to_bits().wrapping_mul(747_796_405) ^ p.y.to_bits().wrapping_mul(2_891_336_453) ^ p.z.to_bits().wrapping_mul(277_803_737);
+    h = (h ^ (h >> 16)).wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(3_266_489_917);
+    h ^= h >> 16;
+    (h >> 8) as f32 / 16_777_216.0
+}
+
+/// How many of [`LEAF_TIERS`] a crown `d` game units from the eye is drawn beyond, given how
+/// many it is now.
+fn leaf_tier(d: f32, now: usize) -> usize {
+    LEAF_TIERS.iter().enumerate().take_while(|&(i, &t)| d > t + if i < now { LEAF_TIER_GAP / 2.0 } else { LEAF_TIER_GAP }).count()
+}
+
+fn leaf_tiers_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_LEAF_TIERS").map_or(true, |v| v.trim() != "0"))
 }
 
 /// The heading (of [`LEAF_ORDERS`]) the camera at `eye` lies in from a tree whose own
@@ -353,25 +415,31 @@ pub fn leaf_heading(local: &GlobalTransform, eye: Vec3) -> usize {
 pub fn order_leaves(
     camera: Query<&GlobalTransform, With<nvf_play::PlayerCamera>>,
     // Added<LeafOrder> reads the same component that the second query writes.
-    mut leaves: ParamSet<(Query<(), Added<LeafOrder>>, Query<(&GlobalTransform, &mut LeafOrder, &mut Mesh3d)>)>,
+    mut leaves: ParamSet<(Query<(), (With<LeafOrder>, Or<(Added<LeafOrder>, Added<bevy::light::NotShadowCaster>)>)>, Query<(&GlobalTransform, &mut LeafOrder, &mut Mesh3d, Has<bevy::light::NotShadowCaster>)>)>,
     mut last: Local<Option<Vec3>>,
 ) {
     let Ok(eye) = camera.single().map(|c| c.translation()) else { return };
     if !leaf_orders_on() {
         return;
     }
-    // [engine choice] Only when the eye has moved a little or new leaves came: the order
+    // [engine choice] Only when the eye has moved a little, new leaves came or some stopped
+    // casting a shadow (they may be thinned then): the order
     // only spares the GPU hidden fragments (the cards are alpha-tested), so one a few
     // frames late shows nothing, and the pass walked every shrub every frame.
     if leaves.p0().is_empty() && last.is_some_and(|l| l.distance_squared(eye) < LEAF_REORDER_MOVE * LEAF_REORDER_MOVE) {
         return;
     }
     *last = Some(eye);
-    for (local, mut order, mut mesh) in &mut leaves.p1() {
+    let tiers = leaf_tiers_on();
+    for (local, mut order, mut mesh, no_shadow) in &mut leaves.p1() {
         let k = leaf_heading(local, eye);
-        if k != order.current {
-            order.current = k;
-            mesh.0 = order.meshes[k].clone();
+        let tier = if tiers && no_shadow { leaf_tier(local.translation().distance(eye), order.tier) } else { 0 };
+        if k != order.current || tier != order.tier {
+            (order.current, order.tier) = (k, tier);
+            let pick = order.meshes.pick(tier, k);
+            if mesh.0 != *pick {
+                mesh.0 = pick.clone();
+            }
         }
     }
 }
@@ -601,18 +669,38 @@ fn build(
         LEAF_AREA.lock().unwrap_or_else(|e| e.into_inner()).add(whole_area, kept_area);
         let aabb = bounds(pos.iter().copied(), reach + sway);
         let crown = crown_sphere(cards.iter().map(|c| c.1), reach);
-        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nor);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, corner);
-        if rec.leaf_dimming.is_some() || canopy_depth {
-            mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colour);
-        }
-        let orders: [Handle<Mesh>; LEAF_ORDERS] = std::array::from_fn(|k| {
+        // A mesh of the cards `these` (their vertices only), without its indices.
+        let coloured = rec.leaf_dimming.is_some() || canopy_depth;
+        let mesh_of = |these: &[(u32, Vec3)]| {
+            fn of<T: Copy>(all: &[T], these: &[(u32, Vec3)]) -> Vec<T> {
+                these.iter().flat_map(|&(f, _)| all[f as usize..f as usize + 4].iter().copied()).collect()
+            }
+            let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::RENDER_WORLD);
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, of(&pos, these));
+            mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, of(&nor, these));
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, of(&uv, these));
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, of(&corner, these));
+            if coloured {
+                mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, of(&colour, these));
+            }
+            mesh
+        };
+        let mut ordered = |mesh: &Mesh, these: &[(u32, Vec3)], k: usize| {
             let mut m = mesh.clone();
-            m.insert_indices(bevy::mesh::Indices::U32(leaf_indices(&cards, k)));
+            m.insert_indices(bevy::mesh::Indices::U32(leaf_indices(these, k)));
             models.meshes.add(m)
+        };
+        let mesh = mesh_of(&cards);
+        let near: [Handle<Mesh>; LEAF_ORDERS] = std::array::from_fn(|k| ordered(&mesh, &cards, k));
+        let far = LEAF_TIERS.map(|d| {
+            let shown: Vec<(u32, Vec3)> = cards.iter().copied().filter(|c| card_shows_beyond(c.1, d)).collect();
+            // None left (a crown of a few cards): the whole one, which the shader hides.
+            if shown.is_empty() || !leaf_tiers_on() {
+                return std::array::from_fn(|k| near[2 * k].clone());
+            }
+            let mesh = mesh_of(&shown);
+            let renumbered: Vec<(u32, Vec3)> = shown.iter().enumerate().map(|(i, c)| (4 * i as u32, c.1)).collect();
+            std::array::from_fn(|k| ordered(&mesh, &renumbered, 2 * k))
         });
         let mat = leaf_materials.add(LeafMaterial {
             base: StandardMaterial {
@@ -626,7 +714,7 @@ fn build(
             },
             extension: LeafCards { wind: WindParams { crown, ..wind } },
         });
-        parts.push(TreePart { mesh: orders[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(orders)), bark_far: None });
+        parts.push(TreePart { mesh: near[0].clone(), material: PartMaterial::Leaves(mat), aabb, leaf_orders: Some(Arc::new(LeafMeshes { near, far })), bark_far: None });
     }
     (!parts.is_empty()).then_some(TreeVisual { parts, scale })
 }
@@ -733,7 +821,7 @@ pub fn spawn(commands: &mut Commands, parent: Entity, v: &TreeVisual, rt: Mat4, 
                         common,
                         MeshMaterial3d(m.clone()),
                         bevy::light::NotShadowReceiver,
-                        LeafOrder { meshes: orders.clone(), current: 0 },
+                        LeafOrder { meshes: orders.clone(), current: 0, tier: 0 },
                     )),
                     None => leaves.with_child((common, MeshMaterial3d(m.clone()), bevy::light::NotShadowReceiver)),
                 };
@@ -789,6 +877,36 @@ mod tests {
         assert_eq!(super::leaf_heading(&tree, Vec3::new(0.0, -5.0, 0.0)), 4);
         assert_eq!(super::leaf_heading(&GlobalTransform::IDENTITY, Vec3::new(-3.0, 0.1, 0.0)), 4);
         assert_eq!(super::leaf_heading(&GlobalTransform::IDENTITY, Vec3::new(1.0, 1.0, 0.0)), 1);
+    }
+
+    #[test]
+    fn far_leaf_meshes_leave_out_only_cards_with_no_size() {
+        use super::{card_hash, card_shows_beyond, leaf_tier, LEAF_TIERS, LEAF_TIER_GAP, THIN_MIN, THIN_NEAR};
+        use bevy::prelude::*;
+        // tree.wesl `card_keep`, over 1: the size's sign is all that counts.
+        let edge = |p: Vec3, d: f32| {
+            let f = (THIN_NEAR / d).clamp(THIN_MIN, 1.0);
+            (f - card_hash(p)) / (0.2 * f)
+        };
+        let places: Vec<Vec3> = (0..4000).map(|i| Vec3::new((i as f32 * 0.7391).sin(), (i as f32 * 1.313).cos(), i as f32 * 0.001)).collect();
+        for t in LEAF_TIERS {
+            let kept = places.iter().filter(|p| card_shows_beyond(**p, t)).count() as f32 / places.len() as f32;
+            assert!((kept - THIN_NEAR / t).abs() < 0.05, "about the share kept at {t}: {kept}");
+            for p in places.iter().filter(|p| !card_shows_beyond(**p, t)) {
+                for d in [t, 1.5 * t, 10.0 * t] {
+                    assert!(edge(*p, d) <= 0.0, "a card left out beyond {t} has no size at {d}");
+                }
+            }
+        }
+        // Taken late and left late, never inside its distance.
+        assert_eq!(leaf_tier(LEAF_TIERS[0], 0), 0);
+        assert_eq!(leaf_tier(LEAF_TIERS[0] + LEAF_TIER_GAP + 1.0, 0), 1);
+        assert_eq!(leaf_tier(LEAF_TIERS[0] + LEAF_TIER_GAP - 1.0, 1), 1);
+        assert_eq!(leaf_tier(LEAF_TIERS[0] + 1.0, 1), 0);
+        assert_eq!(leaf_tier(1.0e6, 0), LEAF_TIERS.len());
+        // The shader's constants are these.
+        let shader = include_str!("tree.wesl");
+        assert!(shader.contains(&format!("const THIN_NEAR: f32 = {THIN_NEAR:?};")) && shader.contains(&format!("const THIN_MIN: f32 = {THIN_MIN:?};")));
     }
 
     #[test]

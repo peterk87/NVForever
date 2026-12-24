@@ -447,6 +447,15 @@ not a workspace member, so they run from a copy of it outside the workspace with
 a dev-dependency (the upstream `gpu_preprocess` tests name it): `cargo test --release --lib
 transmission`. The GPU-time gain is not measured yet (#6506).
 
+Unread copy, in `src/transmission/`, marked `NVForever unread copy`: the game keeps an
+entity that draws nothing (`TransmissionCopyAnchor`, nvf-assets `TransmissionAnchor`) in the
+transmissive phase of every view, so that additive shapes always find a copy of the frame.
+When only such entities are left in the phase and no pipeline in the same frame's
+transparent phase may read the copy (`may_read_transmission`: anything but Bevy's
+alpha-blended and multiplied mesh pipelines counts as reading), `main_transmissive_pass_3d`
+leaves out the copy and its empty pass. `NVF_COPY_ALWAYS=1` makes it as before. The
+GPU-time gain is not measured yet.
+
 [documented: `bevy_pbr/src/material.rs`, `decal/forward.rs`, `transmission/`]
 A forward decal can opt into the scene color used for refraction. The transmission
 phase draws these decals over the opaque receivers before its first texture copy.

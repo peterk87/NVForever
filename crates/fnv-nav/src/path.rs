@@ -5,7 +5,7 @@
 //! How the original game chooses paths is not known; costs and clearances here are
 //! engine choices (docs/design/navmesh.md §3), not game rules.
 
-use crate::graph::{area2, DoorEdge, EdgeKind, NavGraph, Space, NONE};
+use crate::graph::{area2, DoorEdge, EdgeKind, NavGraph, Space, TriSet, NONE};
 use crate::record::tri_flags;
 use serde::Serialize;
 use std::cmp::{Ordering, Reverse};
@@ -983,7 +983,7 @@ impl NavGraph {
     /// before. A few thousand triangles here stand in for A*'s 400,000 when the goal sits on
     /// an island (#2870).
     pub(crate) fn cannot_reach_from_behind(&self, start: u32, goal: u32, p: &PathParams, doors: bool, door_endpoints: &[u32], cap: usize) -> bool {
-        let mut seen: HashSet<u32> = HashSet::with_capacity(cap.min(4_096));
+        let mut seen = TriSet::with_capacity_and_hasher(cap.min(4_096), Default::default());
         let mut queue: Vec<u32> = Vec::with_capacity(cap.min(4_096));
         seen.insert(goal);
         queue.push(goal);
@@ -996,7 +996,7 @@ impl NavGraph {
             }
             // Already-seen triangles are skipped before any edge work: most neighbours of
             // a triangle are seen, and `back_step` is the expensive part.
-            let push = |u: u32, seen: &mut HashSet<u32>, queue: &mut Vec<u32>| {
+            let push = |u: u32, seen: &mut TriSet, queue: &mut Vec<u32>| {
                 if !seen.contains(&u) && seen.len() < cap && seen.insert(u) {
                     queue.push(u);
                 }

@@ -90,7 +90,7 @@ use crate::post::PostEffects;
 use crate::shafts::LightShafts;
 use bevy::prelude::*;
 use bevy::anti_alias::fxaa::Fxaa;
-use bevy::anti_alias::smaa::Smaa;
+use bevy::anti_alias::smaa::{Smaa, SmaaPreset};
 use bevy::render::camera::{MipBias, TemporalJitter};
 use crate::fsr::{FsrQuality, FsrUpscaling};
 use crate::upscaler::{DlssModel, DlssUpscaling, UpscaleQuality, UpscalerChoice, UpscalerStatus};
@@ -1378,6 +1378,19 @@ fn done_scale(done: &Option<(Graphics, Msaa, bool, UpscalerChoice, Vec<Entity>, 
     done.as_ref().and_then(|d| d.7)
 }
 
+/// The SMAA of the main view. `NVF_SMAA=low` or `medium` searches fewer steps along an edge
+/// and leaves out its diagonal and corner detection, for measuring what those cost; unset,
+/// Bevy's default (high).
+fn smaa() -> Smaa {
+    static PRESET: std::sync::OnceLock<SmaaPreset> = std::sync::OnceLock::new();
+    let preset = *PRESET.get_or_init(|| match std::env::var("NVF_SMAA").as_deref().map(str::trim) {
+        Ok("low") => SmaaPreset::Low,
+        Ok("medium") => SmaaPreset::Medium,
+        _ => SmaaPreset::default(),
+    });
+    Smaa { preset }
+}
+
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn apply(
     mut commands: Commands,
@@ -1586,7 +1599,7 @@ fn apply(
             e.remove::<Fxaa>();
         }
         if g.screen_aa == ScreenAa::Smaa && !temporal {
-            e.insert(Smaa::default());
+            e.insert(smaa());
         } else {
             e.remove::<Smaa>();
         }
