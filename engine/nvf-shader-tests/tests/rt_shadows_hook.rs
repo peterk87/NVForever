@@ -233,13 +233,14 @@ fn faithful_keeps_its_composed_text() {
     // NVF_SOFT_FADE, so `placed_soft_distance` itself is stripped from the hashed text; what moves the hashes is `soft_fade`'s new
     // signature, its call and the four constants SOFT_DISTANCE, SOFT_SIZE_SHARE, SOFT_SCALE_SAME, SOFT_SCALE_UNIFORM where the composer keeps unused
     // constants (the soft-fade variant is compiled
-    // by `blended_discard.rs`)), with the four sets of definitions
+    // by `blended_discard.rs`); pinned once more where that change met the performance branch's, v0.10.2),
+    // with the four sets of definitions
     // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0x566e_1984_5555_f8f0u64), (true, false, 0x3b8d_1f20_2313_f082),
-        (false, true, 0x9366_39b3_3c8d_8ed8), (true, true, 0x4a0f_aca8_62b3_911e),
+        (false, false, 0xd0ad_d6f2_a299_5052u64), (true, false, 0x05f4_0639_14eb_ac9c),
+        (false, true, 0x792a_1eac_a1f2_018c), (true, true, 0x3c67_34f2_1209_a856),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }

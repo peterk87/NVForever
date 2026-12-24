@@ -85,6 +85,7 @@ pub const DEFAULT_CONTROL_KEYS: &[(&str, &str)] = &[
     ("Place Marker Here", ""),
     ("Hide HUD", ""),
     ("Skip Radio Song", ""),
+    ("Weapon Wheel", "C"),
     ("Ping", ""),
     ("Emote", ""),
     ("Voice: Push to Talk", "B"),
