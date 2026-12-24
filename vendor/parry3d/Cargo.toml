@@ -80,7 +80,8 @@ enhanced-determinism = [
     "simba/libm_force",
     "indexmap",
     "glamx/libm",
-    "glamx/scalar-math",
+    # NVForever: not "glamx/scalar-math". Cargo gives one glam 0.33 to physics and to Bevy, so
+    # it turned SSE off in all of Bevy's Vec3A, Vec4, Quat, Mat4 and Affine3A maths too.
 ]
 f32 = []
 improved_fixed_point_support = []
