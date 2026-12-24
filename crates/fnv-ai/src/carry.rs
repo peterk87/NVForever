@@ -1303,10 +1303,8 @@ impl Ai {
         for (m, user) in self.markers.iter().filter(|(_, u)| **u != actor) {
             held.add(*m, *user);
         }
-        for (user, e) in game.extra.iter().filter(|(u, _)| **u != actor) {
-            if let Some(u) = e.furniture {
-                held.add(u.reference, *user);
-            }
+        for (user, u) in game.extra.on_furniture().filter(|(u, _)| *u != actor) {
+            held.add(u.reference, user);
         }
         held
     }
@@ -3874,6 +3872,10 @@ impl Ai {
         if sb.pending.is_some() {
             return;
         }
+        // What others hold is only for a choice, and most frames there is none to make.
+        if !waiting && !sb.due(game) {
+            return;
+        }
         let at = Place { space: a.walker.space, pos: a.walker.feet };
         // Furniture and idle markers held by others are passed over alike, and what the
         // player is on (#5544), and a seat another actor's package names (#8373).
@@ -3886,7 +3888,7 @@ impl Ai {
         let choice = if waiting {
             sb.during_wait(game, nav, &held, actor, at, &mut self.furniture)
         } else {
-            sb.due(game).then(|| sb.next(game, nav, &held, actor, at, &mut self.furniture))
+            Some(sb.next(game, nav, &held, actor, at, &mut self.furniture))
         };
         let Some(choice) = choice else { return };
         // A guard's small area reaches its spots closer than the usual arrival distance.

@@ -1038,39 +1038,27 @@ impl<'a> Game<'a> {
     pub fn end_timed_packages(&mut self) {
         let use_cache = self.use_script_cache();
         let now = self.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
-        let extra_rev = self.extra.rev();
-        if use_cache {
-            if let Some((cached_rev, min_until)) = self.next_package_end_day {
-                if cached_rev == extra_rev && now < min_until {
-                    return;
-                }
-            }
-        }
         self.extra.refresh_index();
-        if self.extra.index.package_ends.is_empty() {
-            if use_cache {
-                self.next_package_end_day = Some((self.extra.rev(), f64::INFINITY));
-            }
+        // Nobody's end or package was changed since they were last looked at, and none is due.
+        let rev = self.extra.index.package_ends_rev;
+        if use_cache && self.next_package_end_day.is_some_and(|(at, min_until)| at == rev && now < min_until) {
             return;
         }
         let mut due = Vec::new();
         let mut stale = Vec::new();
         let mut min_until = f64::INFINITY;
-        for &a in &self.extra.index.package_ends {
-            match self.extra.get(&a).and_then(|e| e.package_ends.map(|(p, until)| (e.current_package, p, until))) {
-                Some((curr, p, until)) if curr == Some(p) => {
-                    if now >= until {
-                        due.push(a);
-                    } else if until < min_until {
-                        min_until = until;
-                    }
-                }
-                _ => stale.push(a),
+        for (&a, &(curr, p, until)) in &self.extra.index.package_ends {
+            if curr != Some(p) {
+                stale.push(a);
+            } else if now >= until {
+                due.push(a);
+            } else if until < min_until {
+                min_until = until;
             }
         }
         if due.is_empty() && stale.is_empty() {
             if use_cache {
-                self.next_package_end_day = Some((self.extra.rev(), min_until));
+                self.next_package_end_day = Some((rev, min_until));
             }
             return;
         }

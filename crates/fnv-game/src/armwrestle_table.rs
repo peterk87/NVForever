@@ -383,12 +383,11 @@ pub fn opponent_seated(g: &Game, actor: FormId) -> bool {
 /// player, or another the game made (a co-op player's body).
 fn player_seat(g: &Game, t: &ArmTable) -> Option<(FormId, u8)> {
     let npc = opponent(g);
-    g.extra.iter().find_map(|(who, e)| {
-        let u = e.furniture?;
+    g.extra.on_furniture().find_map(|(who, u)| {
         let seat = t.stools.iter().position(|&s| s == u.reference)? as u8;
         // A co-op player's body is a created reference [design].
-        let player = *who == FormId::PLAYER_REF || (who.is_dynamic() && Some(*who) != npc);
-        (player && matches!(u.state, 2 | 3)).then_some((*who, seat))
+        let player = who == FormId::PLAYER_REF || (who.is_dynamic() && Some(who) != npc);
+        (player && matches!(u.state, 2 | 3)).then_some((who, seat))
     })
 }
 
@@ -444,7 +443,7 @@ pub fn tick(g: &mut Game) {
         // nvf-play seats there): he goes back.
         (Some((who, seat)), Some(_)) => {
             let other = t.stools[usize::from(1 - seat)];
-            if g.extra.iter().any(|(a, e)| *a != who && *a != npc && e.furniture.is_some_and(|u| u.reference == other)) {
+            if g.extra.on_furniture().any(|(a, u)| a != who && a != npc && u.reference == other) {
                 release_opponent(g, npc);
             }
         }

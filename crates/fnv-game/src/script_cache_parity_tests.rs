@@ -382,3 +382,57 @@ fn end_timed_packages_cache_matches_uncached() {
     assert!(cached.0.is_some());
     assert!(cached.1.is_none());
 }
+
+/// The ends of many packages, with changes the gate has to see and writes it need not: the
+/// same ones end at the same ticks with the cache as without.
+#[test]
+fn timed_packages_end_at_the_same_ticks_with_the_cache() {
+    let f = build_fixture();
+    let run = |cached: bool, seed: u64| {
+        let mut state = seed;
+        // SplitMix64.
+        let mut below = |n: u64| {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            (z ^ (z >> 31)) % n
+        };
+        let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+        g.script_cache_enabled = Some(cached);
+        let mut seen = Vec::new();
+        let mut ended = 0;
+        for _ in 0..400 {
+            let r = FormId(0x9000 + below(8) as u32);
+            let day = g.world.calendar().map_or(0.0, |c| f64::from(c.days_passed));
+            let package = FormId(0x900 + below(3) as u32);
+            match below(8) {
+                0 | 1 => {
+                    let e = g.extra.entry(r).or_default();
+                    e.current_package = Some(package);
+                    e.package_ends = Some((package, day + below(6) as f64 * 0.5));
+                }
+                // The timer of a package it has left.
+                2 => g.extra.entry(r).or_default().current_package = Some(package),
+                3 => drop(g.extra.remove(&r)),
+                4 => g.extra.entry(r).or_default().rolls += 1,
+                5 => g.extra.values_mut().for_each(|_| {}),
+                6 => drop(g.world.advance_hours(below(20) as f64)),
+                _ => {}
+            }
+            let before = g.extra.iter().filter(|(_, e)| e.package_ends.is_some()).count();
+            g.end_timed_packages();
+            let left: Vec<_> = g.extra.iter().filter_map(|(r, e)| Some((*r, e.current_package, e.package_ends?))).collect();
+            ended += before - left.len();
+            seen.push(left);
+        }
+        (seen, ended)
+    };
+    let mut ended = 0;
+    for seed in 0..20 {
+        let (cached, uncached) = (run(true, seed), run(false, seed));
+        assert_eq!(cached, uncached, "seed {seed}");
+        ended += cached.1;
+    }
+    assert!(ended > 200, "{ended}");
+}

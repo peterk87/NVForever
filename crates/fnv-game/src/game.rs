@@ -2060,7 +2060,11 @@ impl SaidLines {
 #[derive(Default)]
 pub(crate) struct ExtraIndex {
     pub(crate) initialized: bool,
-    pub(crate) package_ends: BTreeSet<FormId>,
+    /// `RefExtra::package_ends` where there is one, as (the current package, the package that
+    /// ends, when), for [`Game::end_timed_packages`].
+    pub(crate) package_ends: BTreeMap<FormId, (Option<FormId>, FormId, f64)>,
+    /// Another one after every change to `package_ends`.
+    pub(crate) package_ends_rev: u64,
     /// References running a package (`RefExtra::current_package`), loaded or not.
     /// Store the weapon-mod roll status and the current leveled pick counter together.
     pub(crate) packaged: BTreeMap<FormId, (bool, u32)>,
@@ -2074,6 +2078,9 @@ pub(crate) struct ExtraIndex {
     pub(crate) burning: BTreeSet<FormId>,
     /// `RefExtra::destroyed`, for [`Game::destroyed_refs`]: the compass asks every frame.
     pub(crate) destroyed: BTreeSet<FormId>,
+    /// `RefExtra::furniture`, for [`ExtraState::on_furniture`]: the AI asks whenever an
+    /// actor looks for a seat.
+    on_furniture: BTreeSet<FormId>,
     /// The references whose `RefExtra::current_package` is set, by that package, so
     /// `Game::followers_of` (GetFollowers) visits only the actors on a Follow or Accompany
     /// package instead of every `RefExtra` [observed: 2026-12-12, the script profiler on
@@ -2196,6 +2203,18 @@ impl ExtraState {
         (self.index.initialized && self.dirty.is_empty()).then_some(&self.index.packaged)
     }
 
+    /// Everyone on furniture (getting on or off it too) and what they are on, in FormID
+    /// order. The index says who was when it was last brought up to date; whoever has been
+    /// written to since is asked itself. Without an index that is everyone [measured in a
+    /// recorded play-through: 5,500 records a frame, a third of all the AI's steps].
+    pub fn on_furniture(&self) -> impl Iterator<Item = (FormId, FurnitureUse)> + '_ {
+        let indexed = self.index.initialized.then(|| self.index.on_furniture.union(&self.dirty));
+        let everyone = (!self.index.initialized).then(|| self.refs.iter());
+        let indexed = indexed.into_iter().flatten().filter_map(|r| Some((*r, self.refs.get(r)?.furniture?)));
+        let everyone = everyone.into_iter().flatten().filter_map(|(r, e)| Some((*r, e.furniture?)));
+        indexed.chain(everyone)
+    }
+
     /// What the periodic package scan asks of `r`, which runs a package, when nothing was
     /// written to it since the index was brought up to date.
     pub(crate) fn turn(&self, r: FormId) -> Option<crate::package_turns::Turn> {
@@ -2207,7 +2226,7 @@ impl ExtraState {
 
     pub(crate) fn refresh_index(&mut self) {
         if !self.index.initialized {
-            self.index = ExtraIndex { initialized: true, ..ExtraIndex::default() };
+            self.index = ExtraIndex { initialized: true, package_ends_rev: next_extra_rev(), ..ExtraIndex::default() };
             for (&r, e) in &self.refs {
                 self.index.update(r, Some(e));
             }
@@ -2231,7 +2250,14 @@ impl ExtraIndex {
             }
         }
 
-        set(&mut self.package_ends, r, e.is_some_and(|e| e.package_ends.is_some()));
+        let ends = e.and_then(|e| e.package_ends.map(|(p, until)| (e.current_package, p, until)));
+        if self.package_ends.get(&r).copied() != ends {
+            match ends {
+                Some(ends) => self.package_ends.insert(r, ends),
+                None => self.package_ends.remove(&r),
+            };
+            self.package_ends_rev = next_extra_rev();
+        }
         if let Some(e) = e.filter(|e| e.current_package.is_some()) {
             self.packaged.insert(r, (e.npc_weapon_mods_rolled, e.rolls));
             self.turns.insert(r, crate::package_turns::Turn::of(e));
@@ -2246,6 +2272,7 @@ impl ExtraIndex {
         set(&mut self.marked_for_delete, r, e.is_some_and(|e| e.marked_for_delete));
         set(&mut self.burning, r, e.is_some_and(|e| e.burning.is_some()));
         set(&mut self.destroyed, r, e.is_some_and(|e| e.destroyed));
+        set(&mut self.on_furniture, r, e.is_some_and(|e| e.furniture.is_some()));
         let package = e.and_then(|e| e.current_package);
         let filed = self.package_of.get(&r).copied();
         if filed != package {
@@ -3435,7 +3462,7 @@ pub struct Game<'a> {
     pub(crate) effects_sync_cache: Option<crate::abilities::EffectsSyncCache>,
     /// Dirty gate for `combat_blocks`: `(awareness.actors.rev(), fighting.len())`.
     pub(crate) combat_blocks_rev: Option<(u64, usize)>,
-    /// Early-exit gate for `end_timed_packages`: `(extra.rev(), min_until_day)`.
+    /// Early-exit gate for `end_timed_packages`: `(ExtraIndex::package_ends_rev, min_until_day)`.
     pub(crate) next_package_end_day: Option<(u64, f64)>,
     /// References other than the player that a script put somewhere (MoveTo or a door) since the
     /// layer that moves actors last took them ([`Game::take_teleported`]): it has to
