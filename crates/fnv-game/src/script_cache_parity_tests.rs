@@ -387,7 +387,16 @@ fn end_timed_packages_cache_matches_uncached() {
 /// same ones end at the same ticks with the cache as without.
 #[test]
 fn timed_packages_end_at_the_same_ticks_with_the_cache() {
-    let f = build_fixture();
+    use crate::package::{flags, PackageDef, PackageType};
+    let mut f = build_fixture();
+    // One with a goal, one that is held too, and one of a type that has none (a script changes
+    // it now and then).
+    let held = flags::MUST_COMPLETE | flags::CONTINUE_IF_PC_NEAR;
+    let near = flags::CONTINUE_IF_PC_NEAR;
+    for (id, ty, flags) in [(0x900, PackageType::Travel, 0), (0x901, PackageType::Travel, held), (0x902, PackageType::Wander, near)] {
+        f.data.package_defs.insert(FormId(id), PackageDef { ty, flags, ..PackageDef::default() });
+    }
+    let travels = PackageDef { ty: PackageType::Travel, ..PackageDef::default() };
     let run = |cached: bool, seed: u64| {
         let mut state = seed;
         // SplitMix64.
@@ -401,17 +410,35 @@ fn timed_packages_end_at_the_same_ticks_with_the_cache() {
         let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
         g.script_cache_enabled = Some(cached);
         let mut seen = Vec::new();
-        let mut ended = 0;
+        let (mut ended, mut near) = (0, 0);
         for _ in 0..400 {
-            let r = FormId(0x9000 + below(8) as u32);
+            let r = [FormId(0x9000 + below(8) as u32), REF_NPC][below(2) as usize];
             let day = g.world.calendar().map_or(0.0, |c| f64::from(c.days_passed));
             let package = FormId(0x900 + below(3) as u32);
-            match below(8) {
+            match below(12) {
                 0 | 1 => {
                     let e = g.extra.entry(r).or_default();
                     e.current_package = Some(package);
                     e.package_ends = Some((package, day + below(6) as f64 * 0.5));
+                    // By its schedule, a package runs on until its goal is met.
+                    e.package_ends_by_schedule = below(3) > 0;
+                    e.package_goal_met = below(3) == 0;
                 }
+                7 => g.extra.entry(r).or_default().package_goal_met = below(2) == 0,
+                8 => g.extra.entry(r).or_default().ai_off = below(4) == 0,
+                9 => g.extra.entry(r).or_default().dead = below(4) == 0,
+                11 if below(2) == 0 => {
+                    if g.package_overrides.remove(&FormId(0x902)).is_none() {
+                        g.package_overrides.insert(FormId(0x902), &travels);
+                    }
+                }
+                11 => {
+                    let cell = [CELL_A, CELL_B][below(2) as usize];
+                    for r in &[FormId::PLAYER_REF, REF_NPC][..1 + below(4).min(1) as usize] {
+                        g.world.get(*r).unwrap().cell = Some(cell);
+                    }
+                }
+                10 if below(4) == 0 => g.toggles.actors_ai_off = !g.toggles.actors_ai_off,
                 // The timer of a package it has left.
                 2 => g.extra.entry(r).or_default().current_package = Some(package),
                 3 => drop(g.extra.remove(&r)),
@@ -422,17 +449,90 @@ fn timed_packages_end_at_the_same_ticks_with_the_cache() {
             }
             let before = g.extra.iter().filter(|(_, e)| e.package_ends.is_some()).count();
             g.end_timed_packages();
-            let left: Vec<_> = g.extra.iter().filter_map(|(r, e)| Some((*r, e.current_package, e.package_ends?))).collect();
+            let left: Vec<_> = g
+                .extra
+                .iter()
+                .filter_map(|(r, e)| Some((*r, e.current_package, e.package_ends?, e.package_goal_met, e.continuing_pc_near)))
+                .collect();
             ended += before - left.len();
+            near += left.iter().filter(|left| left.4).count();
             seen.push(left);
         }
-        (seen, ended)
+        (seen, ended, near)
     };
-    let mut ended = 0;
+    let (mut ended, mut near) = (0, 0);
     for seed in 0..20 {
         let (cached, uncached) = (run(true, seed), run(false, seed));
         assert_eq!(cached, uncached, "seed {seed}");
         ended += cached.1;
+        near += cached.2;
     }
-    assert!(ended > 200, "{ended}");
+    assert!(ended > 200 && near > 50, "{ended} {near}");
+}
+
+/// The player's perks at an entry point, through gains, losses and a script's edit of a perk:
+/// the same values from the same perks in the same order with the kept entries as without.
+#[test]
+fn entry_points_give_the_same_with_the_kept_entries() {
+    use crate::cond::{Cmp, Condition, Operand, RunOn};
+    use crate::data::{EntryPointDef, PerkDef, PerkEffect, PerkEntry};
+    let mut seed = 5u64;
+    let mut below = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut f = build_fixture();
+    // GetDead, on the owner's tab and on the argument's.
+    let dead = |is: u64| Condition { cmp: Cmp::Eq, or: false, run_on: RunOn::Subject, function: 46, params: Vec::new(), rhs: Operand::Value(is as f64) };
+    for perk in 0..12 {
+        let entries = (0..below(5) as u32).map(|ordinal| {
+            let conditions = match below(8) {
+                0 => None,
+                1 | 2 => Some(Vec::new()),
+                _ => Some((0..1 + below(3)).map(|_| (below(3) as i8, dead(below(2)))).collect()),
+            };
+            let (function, value) = [(1, 5.0), (2, 1.0 + below(4) as f32), (3, 0.5 + below(2) as f32)][below(3) as usize];
+            let effect = PerkEffect::EntryPoint(EntryPointDef { point: below(3) as u8, function, value: Some(value), param_type: Some(1), conditions, ..Default::default() });
+            PerkEntry { rank: below(3) as u8, priority: below(3) as u8, ordinal, effect }
+        });
+        f.data.perks.insert(FormId(0xA00 + perk), PerkDef { entries: entries.collect(), ..Default::default() });
+    }
+    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let (mut changed, mut from_edits) = (0, 0);
+    for _ in 0..10_000 {
+        let perk = FormId(0xA00 + below(12) as u32);
+        match below(20) {
+            0..=3 => {
+                g.player.perks.insert(perk, below(4) as u8);
+                g.player.perk_order.push(perk);
+            }
+            4 | 5 => {
+                g.player.perks.remove(&perk);
+                g.player.perk_order.retain(|p| *p != perk);
+            }
+            6 => {
+                let mut def = f.data.perks[&perk].clone();
+                def.entries.reverse();
+                def.entries.pop();
+                g.lu3.perk_edits.insert(perk, def);
+            }
+            7 | 8 => g.lu3.perk_edits.clear(),
+            9 => g.extra.entry(REF_NPC).or_default().dead ^= true,
+            _ => {}
+        }
+        let (point, value) = (below(3) as u8, below(10) as f64);
+        let tabs = [Some(REF_NPC), Some(REF_NPC)];
+        let tabs = &tabs[..below(3) as usize];
+        let [kept, asked] = [true, false].map(|cached| {
+            g.script_cache_enabled = Some(cached);
+            let (value, applied) = g.entry_point_with_other(FormId::PLAYER_REF, point, tabs, Some(REF_NPC), value);
+            (value, applied.iter().map(|a| (a.perk, a.value)).collect::<Vec<_>>())
+        });
+        assert_eq!(kept, asked);
+        changed += usize::from(kept.1.len() > 1);
+        from_edits += usize::from(kept.1.iter().any(|(p, _)| g.lu3.perk_edits.contains_key(p)));
+    }
+    assert!(changed > 200 && from_edits > 100, "{changed} {from_edits}");
 }

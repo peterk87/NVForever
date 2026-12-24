@@ -13,7 +13,7 @@
 //!   layer's work.
 
 use crate::functions;
-use crate::game::Game;
+use crate::game::{Game, PackageEndsSeen};
 use crate::package::{flags, Clock, Day, LocationKind, PackageCheck, PackageDef, TargetKind};
 use crate::trace::EventKind;
 use fnv_sim::FormId;
@@ -1039,35 +1039,43 @@ impl<'a> Game<'a> {
         let use_cache = self.use_script_cache();
         let now = self.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
         self.extra.refresh_index();
-        // Nobody's end or package was changed since they were last looked at, and none is due.
-        let rev = self.extra.index.package_ends_rev;
-        if use_cache && self.next_package_end_day.is_some_and(|(at, min_until)| at == rev && now < min_until) {
-            return;
-        }
-        let mut due = Vec::new();
-        let mut stale = Vec::new();
-        let mut min_until = f64::INFINITY;
-        for (&a, &(curr, p, until)) in &self.extra.index.package_ends {
-            if curr != Some(p) {
-                stale.push(a);
-            } else if now >= until {
-                due.push(a);
-            } else if until < min_until {
-                min_until = until;
+        // While nobody's end, package or goal changes and no other end is due, the last look at
+        // them all stands. (A made package may be edited: whether it has a goal is asked.)
+        let of = (self.extra.index.package_ends_rev, self.toggles.actors_ai_off);
+        let stands = |g: &Self, seen: &PackageEndsSeen| {
+            seen.of == of && seen.from <= now && now < seen.until && seen.run_on.iter().all(|p| g.package_has_done_state(*p))
+        };
+        let seen = self.package_ends_seen.take().filter(|seen| stands(self, seen));
+        let seen = seen.unwrap_or_else(|| {
+            let mut seen = PackageEndsSeen { of, from: now, until: f64::INFINITY, ..PackageEndsSeen::default() };
+            let mut stale = Vec::new();
+            for (&a, end) in &self.extra.index.package_ends {
+                if end.current != Some(end.package) {
+                    stale.push(a);
+                } else if now < end.until {
+                    seen.until = seen.until.min(end.until);
+                } else {
+                    // The loop below would find out that there is nothing to do for this one.
+                    let runs_on = use_cache && end.runs_on && !of.1 && self.package_has_done_state(end.package);
+                    if runs_on && !seen.run_on.contains(&end.package) {
+                        seen.run_on.push(end.package);
+                    }
+                    seen.due.push((a, runs_on));
+                }
             }
-        }
-        if due.is_empty() && stale.is_empty() {
-            if use_cache {
-                self.next_package_end_day = Some((rev, min_until));
+            for a in stale {
+                if let Some(e) = self.extra.get_mut(&a) {
+                    e.package_ends = None;
+                }
             }
-            return;
-        }
-        for a in stale {
-            if let Some(e) = self.extra.get_mut(&a) {
-                e.package_ends = None;
+            seen
+        });
+        let mut ended = false;
+        for &(a, runs_on) in &seen.due {
+            // A script that ran for one before it may have changed what holds this one.
+            if runs_on && !ended {
+                continue;
             }
-        }
-        for a in due {
             if self.extra.get(&a).is_some_and(|e| e.dead) || self.ai_off(a) {
                 self.extra.entry(a).or_default().package_ends = None;
                 continue;
@@ -1079,7 +1087,9 @@ impl<'a> Game<'a> {
                         // Not a package that runs on past its time until its goal is met.
                         let p = self.extra.get(&a).and_then(|e| e.current_package);
                         let runs_on = p.is_none_or(|p| self.package_has_done_state(p)) && self.extra.get(&a).is_some_and(|e| !e.package_goal_met);
-                        self.extra.entry(a).or_default().continuing_pc_near |= !runs_on;
+                        if !runs_on && !self.extra.get(&a).is_some_and(|e| e.continuing_pc_near) {
+                            self.extra.entry(a).or_default().continuing_pc_near = true;
+                        }
                         continue;
                     }
                     Some(_) => continue,
@@ -1099,6 +1109,7 @@ impl<'a> Game<'a> {
             if done_state && self.extra.get(&a).is_some_and(|e| e.package_ends_by_schedule && !e.package_goal_met) {
                 continue;
             }
+            ended = true;
             let e = self.extra.entry(a).or_default();
             e.package_ends = None;
             // Its time is up: the duration ends it, with no further hold
@@ -1149,7 +1160,8 @@ impl<'a> Game<'a> {
             }
             self.set_package(a, Some(next));
         }
-        self.next_package_end_day = None;
+        // An end that this changed is another `package_ends_rev`.
+        self.package_ends_seen = use_cache.then_some(seen);
     }
 
     /// Finish a discontinuous move after placement succeeded (MoveTo, a follower

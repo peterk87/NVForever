@@ -6,6 +6,7 @@
 use crate::data::ActorDef;
 use crate::game::Game;
 use fnv_sim::zones::LevelAt;
+use fnv_sim::form::FastFormPairHasher;
 use fnv_sim::FormId;
 use serde::Serialize;
 
@@ -37,7 +38,7 @@ pub(crate) fn next_actor_lists_gen() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct TemplateKey {
     base: FormId,
     seed: FormId,
@@ -48,11 +49,20 @@ struct TemplateKey {
     group: usize,
 }
 
+/// In two halves, for [`FastFormPairHasher`]: the actor, and what is mostly the same for all.
+impl std::hash::Hash for TemplateKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let rest = (self.group as u32).rotate_left(8) ^ (u32::from(self.level) << 1) ^ u32::from(self.all_levels);
+        state.write_u32(self.base.0.wrapping_add(rest));
+        state.write_u32(self.seed.0);
+    }
+}
+
 /// Entries a thread keeps before it starts again [our choice: a few MB at most].
 const TEMPLATE_CACHE_MAX: usize = 1 << 16;
 
 type Generation = (u64, u64);
-type Answers = std::collections::HashMap<TemplateKey, Option<FormId>>;
+type Answers = std::collections::HashMap<TemplateKey, Option<FormId>, std::hash::BuildHasherDefault<FastFormPairHasher>>;
 
 /// Keep recent games separate so growth never copies answers from a
 /// previous game. Multiple active games can share a thread. A miss must
@@ -77,13 +87,13 @@ impl TemplateCache {
             let entries = if self.tables.len() == KEEP {
                 let (_, mut oldest) = self.tables.pop().unwrap();
                 if oldest.capacity() > TEMPLATE_CACHE_MAX / KEEP {
-                    Answers::new()
+                    Answers::default()
                 } else {
                     oldest.clear();
                     oldest
                 }
             } else {
-                Answers::new()
+                Answers::default()
             };
             self.tables.insert(0, (generation, entries));
         }

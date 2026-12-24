@@ -31,9 +31,9 @@ impl<'a> Game<'a> {
     pub(crate) fn give_death_items(&mut self, r: FormId, killer: Option<FormId>) {
         let mut lists: Vec<(FormId, Option<FormId>)> = self.death_item(r).map(|l| (l, None)).into_iter().collect();
         if killer == Some(FormId::PLAYER_REF) {
-            for (perk, e) in self.entry_point_entries(FormId::PLAYER_REF, ADD_LEVELED_LIST_ON_DEATH, &[Some(r)], Some(r)) {
-                if let crate::data::PerkEffect::EntryPoint(ep) = &e.effect {
-                    lists.extend(ep.leveled_list.map(|l| (l, Some(perk))));
+            for e in self.entry_point_entries(FormId::PLAYER_REF, ADD_LEVELED_LIST_ON_DEATH, &[Some(r)], Some(r)) {
+                if let crate::data::PerkEffect::EntryPoint(ep) = &e.entry.effect {
+                    lists.extend(ep.leveled_list.map(|l| (l, Some(e.perk))));
                 }
             }
         }

@@ -2050,6 +2050,41 @@ impl SaidLines {
     }
 }
 
+/// `RefExtra::package_ends` as [`Game::end_timed_packages`] asks for it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct PackageEnd {
+    pub(crate) current: Option<FormId>,
+    /// The package that ends.
+    pub(crate) package: FormId,
+    pub(crate) until: f64,
+    /// By its schedule's duration, and its goal is not met: of a type that has a goal it runs on
+    /// past its time. (Neither dead nor with its AI off: those let go of it.)
+    pub(crate) runs_on: bool,
+}
+
+impl PackageEnd {
+    fn of(e: &RefExtra) -> Option<Self> {
+        let (package, until) = e.package_ends?;
+        let runs_on = e.package_ends_by_schedule && !e.package_goal_met && !e.dead && !e.ai_off;
+        Some(Self { current: e.current_package, package, until, runs_on })
+    }
+}
+
+/// What the last look at all the ends found, which stands until one of them changes or is due.
+#[derive(Default)]
+pub(crate) struct PackageEndsSeen {
+    /// `ExtraIndex::package_ends_rev`, and whether everybody's AI was off.
+    pub(crate) of: (u64, bool),
+    /// The day of the look.
+    pub(crate) from: f64,
+    /// The day of the next end.
+    pub(crate) until: f64,
+    /// The packages that run on past their time, each once.
+    pub(crate) run_on: Vec<FormId>,
+    /// The actors whose time is up, and whether theirs is one of those.
+    pub(crate) due: Vec<(FormId, bool)>,
+}
+
 /// Lazy secondary indices over sparse flags in `Game::extra` so per-frame ticks
 /// (`end_timed_packages`, `tick_knockouts`, `tick_concussions`, `companions_sneak`,
 /// `destruction_tick`, `burning_explosives`, `marked_for_delete_refs`, `package_actors`) and script
@@ -2060,9 +2095,8 @@ impl SaidLines {
 #[derive(Default)]
 pub(crate) struct ExtraIndex {
     pub(crate) initialized: bool,
-    /// `RefExtra::package_ends` where there is one, as (the current package, the package that
-    /// ends, when), for [`Game::end_timed_packages`].
-    pub(crate) package_ends: BTreeMap<FormId, (Option<FormId>, FormId, f64)>,
+    /// `RefExtra::package_ends` where there is one, for [`Game::end_timed_packages`].
+    pub(crate) package_ends: BTreeMap<FormId, PackageEnd>,
     /// Another one after every change to `package_ends`.
     pub(crate) package_ends_rev: u64,
     /// References running a package (`RefExtra::current_package`), loaded or not.
@@ -2250,7 +2284,7 @@ impl ExtraIndex {
             }
         }
 
-        let ends = e.and_then(|e| e.package_ends.map(|(p, until)| (e.current_package, p, until)));
+        let ends = e.and_then(PackageEnd::of);
         if self.package_ends.get(&r).copied() != ends {
             match ends {
                 Some(ends) => self.package_ends.insert(r, ends),
@@ -3462,8 +3496,10 @@ pub struct Game<'a> {
     pub(crate) effects_sync_cache: Option<crate::abilities::EffectsSyncCache>,
     /// Dirty gate for `combat_blocks`: `(awareness.actors.rev(), fighting.len())`.
     pub(crate) combat_blocks_rev: Option<(u64, usize)>,
-    /// Early-exit gate for `end_timed_packages`: `(ExtraIndex::package_ends_rev, min_until_day)`.
-    pub(crate) next_package_end_day: Option<(u64, f64)>,
+    /// For [`Game::entry_point_entries`], with the script cache on.
+    pub(crate) player_points: crate::perks::PlayerPoints,
+    /// For [`Game::end_timed_packages`], with the script cache on.
+    pub(crate) package_ends_seen: Option<PackageEndsSeen>,
     /// References other than the player that a script put somewhere (MoveTo or a door) since the
     /// layer that moves actors last took them ([`Game::take_teleported`]): it has to
     /// start them again from where they are now. Not saved.
@@ -5155,7 +5191,8 @@ impl<'a> Game<'a> {
             notes_checked_inv_rev: None,
             effects_sync_cache: None,
             combat_blocks_rev: None,
-            next_package_end_day: None,
+            player_points: Default::default(),
+            package_ends_seen: None,
             teleported: BTreeSet::new(),
             rotations: BTreeMap::new(),
             turned: BTreeSet::new(),
