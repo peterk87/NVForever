@@ -346,6 +346,19 @@ unsafe impl<A: AsAssetId> QueryFilter for AssetChanged<A> {
             }
         })
     }
+
+    const SKIPS_ROWS: bool = Self::IS_DENSE;
+
+    // NVForever, rows skipped together (bevy_ecs, query/nvf_skip.rs): without a changed asset
+    // of this kind there is nothing to look up for any row.
+    #[inline]
+    unsafe fn rows_may_match(
+        _state: &Self::State,
+        fetch: &Self::Fetch<'_>,
+        _rows: core::ops::Range<u32>,
+    ) -> bool {
+        fetch.inner.is_some()
+    }
 }
 
 #[cfg(test)]

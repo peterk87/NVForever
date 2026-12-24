@@ -2360,6 +2360,8 @@ ticks, including for unchanged components whose underlying asset changed.
 
 This reduces the per-row cost of mesh bounds updates while assets are being
 modified or streamed. It does not alter which meshes receive new bounds.
+While no asset of the kind has changed, `AssetChanged` says so for a stretch of rows at once
+(`rows_may_match`, see "Rows skipped together" under bevy_ecs).
 Drop this patch if Bevy implements an indexed change lookup upstream.
 
 ## bevy_camera 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
@@ -2786,6 +2788,16 @@ entity, generation, sparse row and ticks on every access.
 With stress sampling on, `NVF_RESOURCE_CENSUS=1` logs active resources and the
 span of single-entry indices in each world. These are index bytes, excluding
 spare capacity and allocator overhead. This diagnostic is off by default.
+
+**Rows skipped together** (2026-12-24, `src/query/nvf_skip.rs`). Upstream asks every filter
+about every row. `QueryFilter::rows_may_match` answers for up to 64 rows of a table at once
+from their change ticks, for `Added`, `Changed` (table storage), `Or` and tuples, and for
+`AssetChanged` while no asset of the kind has changed (`bevy_asset/src/asset_changed.rs`); the
+table and dense walks of `query/iter.rs` leave a stretch whose answer is "no". A filter without an
+answer of its own says "maybe", and its `SKIPS_ROWS` stays false: its queries compile to the
+loop they had. Which entities come out, and in which order, is as before
+(`nvf-assets/tests/changed_rows.rs` and `changed_assets.rs` compare both ways).
+`NVF_ECS_SKIP_ROWS=0` turns it off.
 
 ## bevy_ui 0.20.1 (MIT OR Apache-2.0, Bevy)
 

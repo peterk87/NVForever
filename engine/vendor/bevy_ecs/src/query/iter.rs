@@ -1,4 +1,4 @@
-use super::{QueryData, QueryFilter, ReadOnlyQueryData};
+use super::{nvf_skip, QueryData, QueryFilter, ReadOnlyQueryData};
 use crate::{
     archetype::{Archetype, ArchetypeEntity, Archetypes},
     bundle::Bundle,
@@ -260,38 +260,61 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
         );
 
         let entities = table.entities();
-        for row in rows {
-            // SAFETY: Caller assures `row` in range of the current archetype.
-            let entity = unsafe { entities.get_unchecked(row as usize) };
-            // SAFETY: This is from an exclusive range, so it can't be max.
-            let row = unsafe { TableRow::new(NonMaxU32::new_unchecked(row)) };
-
-            // SAFETY: set_table was called prior.
-            // Caller assures `row` in range of the current archetype.
-            let fetched = unsafe {
-                !F::filter_fetch(
-                    &self.query_state.filter_state,
-                    &mut self.cursor.filter,
-                    *entity,
-                    row,
-                )
+        let Range { mut start, end } = rows;
+        while start < end {
+            // NVForever, rows skipped together (query/nvf_skip.rs).
+            let stretch = start..if F::SKIPS_ROWS {
+                start.saturating_add(nvf_skip::ROWS).min(end)
+            } else {
+                end
             };
-            if fetched {
+            start = stretch.end;
+            // SAFETY: The table was set, and the rows are in its range and not given out yet.
+            if F::SKIPS_ROWS
+                && nvf_skip::worth_a_look(&stretch)
+                && !unsafe {
+                    F::rows_may_match(
+                        &self.query_state.filter_state,
+                        &self.cursor.filter,
+                        stretch.clone(),
+                    )
+                }
+            {
                 continue;
             }
+            for row in stretch {
+                // SAFETY: Caller assures `row` in range of the current archetype.
+                let entity = unsafe { entities.get_unchecked(row as usize) };
+                // SAFETY: This is from an exclusive range, so it can't be max.
+                let row = unsafe { TableRow::new(NonMaxU32::new_unchecked(row)) };
 
-            // SAFETY:
-            // - set_table was called prior.
-            // - Caller assures `row` in range of the current archetype.
-            // - Each row is unique, so each entity is only alive once
-            // - `D: IterQueryData`
-            if let Some(item) = D::fetch(
-                &self.query_state.fetch_state,
-                &mut self.cursor.fetch,
-                *entity,
-                row,
-            ) {
-                accum = func(accum, item);
+                // SAFETY: set_table was called prior.
+                // Caller assures `row` in range of the current archetype.
+                let fetched = unsafe {
+                    !F::filter_fetch(
+                        &self.query_state.filter_state,
+                        &mut self.cursor.filter,
+                        *entity,
+                        row,
+                    )
+                };
+                if fetched {
+                    continue;
+                }
+
+                // SAFETY:
+                // - set_table was called prior.
+                // - Caller assures `row` in range of the current archetype.
+                // - Each row is unique, so each entity is only alive once
+                // - `D: IterQueryData`
+                if let Some(item) = D::fetch(
+                    &self.query_state.fetch_state,
+                    &mut self.cursor.fetch,
+                    *entity,
+                    row,
+                ) {
+                    accum = func(accum, item);
+                }
             }
         }
         accum
@@ -411,38 +434,61 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             table,
         );
         let entities = table.entities();
-        for row in rows {
-            // SAFETY: Caller assures `row` in range of the current archetype.
-            let entity = unsafe { *entities.get_unchecked(row as usize) };
-            // SAFETY: This is from an exclusive range, so it can't be max.
-            let row = unsafe { TableRow::new(NonMaxU32::new_unchecked(row)) };
-
-            // SAFETY: set_table was called prior.
-            // Caller assures `row` in range of the current archetype.
-            let filter_matched = unsafe {
-                F::filter_fetch(
-                    &self.query_state.filter_state,
-                    &mut self.cursor.filter,
-                    entity,
-                    row,
-                )
+        let Range { mut start, end } = rows;
+        while start < end {
+            // NVForever, rows skipped together (query/nvf_skip.rs).
+            let stretch = start..if F::SKIPS_ROWS {
+                start.saturating_add(nvf_skip::ROWS).min(end)
+            } else {
+                end
             };
-            if !filter_matched {
+            start = stretch.end;
+            // SAFETY: The table was set, and the rows are in its range and not given out yet.
+            if F::SKIPS_ROWS
+                && nvf_skip::worth_a_look(&stretch)
+                && !unsafe {
+                    F::rows_may_match(
+                        &self.query_state.filter_state,
+                        &self.cursor.filter,
+                        stretch.clone(),
+                    )
+                }
+            {
                 continue;
             }
+            for row in stretch {
+                // SAFETY: Caller assures `row` in range of the current archetype.
+                let entity = unsafe { *entities.get_unchecked(row as usize) };
+                // SAFETY: This is from an exclusive range, so it can't be max.
+                let row = unsafe { TableRow::new(NonMaxU32::new_unchecked(row)) };
 
-            // SAFETY:
-            // - set_table was called prior.
-            // - Caller assures `row` in range of the current archetype.
-            // - Each row is unique, so each entity is only alive once
-            // - `D: IterQueryData`
-            if let Some(item) = D::fetch(
-                &self.query_state.fetch_state,
-                &mut self.cursor.fetch,
-                entity,
-                row,
-            ) {
-                accum = func(accum, item);
+                // SAFETY: set_table was called prior.
+                // Caller assures `row` in range of the current archetype.
+                let filter_matched = unsafe {
+                    F::filter_fetch(
+                        &self.query_state.filter_state,
+                        &mut self.cursor.filter,
+                        entity,
+                        row,
+                    )
+                };
+                if !filter_matched {
+                    continue;
+                }
+
+                // SAFETY:
+                // - set_table was called prior.
+                // - Caller assures `row` in range of the current archetype.
+                // - Each row is unique, so each entity is only alive once
+                // - `D: IterQueryData`
+                if let Some(item) = D::fetch(
+                    &self.query_state.fetch_state,
+                    &mut self.cursor.fetch,
+                    entity,
+                    row,
+                ) {
+                    accum = func(accum, item);
+                }
             }
         }
         accum
@@ -3169,6 +3215,29 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                     self.table_entities = table.entities();
                     self.current_len = table.entity_count();
                     self.current_row = 0;
+                }
+
+                // NVForever, rows skipped together (query/nvf_skip.rs).
+                if F::SKIPS_ROWS && self.current_row.is_multiple_of(nvf_skip::ROWS) {
+                    let stretch = self.current_row
+                        ..self
+                            .current_row
+                            .saturating_add(nvf_skip::ROWS)
+                            .min(self.current_len);
+                    // SAFETY: set_table was called prior, and the rows are in range of the
+                    // table and not given out yet.
+                    if nvf_skip::worth_a_look(&stretch)
+                        && !unsafe {
+                            F::rows_may_match(
+                                &query_state.filter_state,
+                                &self.filter,
+                                stretch.clone(),
+                            )
+                        }
+                    {
+                        self.current_row = stretch.end;
+                        continue;
+                    }
                 }
 
                 // SAFETY: set_table was called prior.

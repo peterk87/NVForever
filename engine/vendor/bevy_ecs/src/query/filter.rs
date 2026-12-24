@@ -9,8 +9,10 @@ use crate::{
 };
 use bevy_ptr::{ThinSlicePtr, UnsafeCellDeref};
 use bevy_utils::prelude::DebugName;
-use core::{cell::UnsafeCell, marker::PhantomData};
+use core::{cell::UnsafeCell, marker::PhantomData, ops::Range};
 use variadics_please::all_tuples;
+
+use super::nvf_skip::any_newer;
 
 /// Types that filter the results of a [`Query`].
 ///
@@ -110,6 +112,26 @@ pub unsafe trait QueryFilter: WorldQuery {
         entity: Entity,
         table_row: TableRow,
     ) -> bool;
+
+    /// NVForever, rows skipped together (query/nvf_skip.rs): whether
+    /// [`QueryFilter::rows_may_match`] is ever false.
+    const SKIPS_ROWS: bool = false;
+
+    /// NVForever, rows skipped together (query/nvf_skip.rs): false only if
+    /// [`QueryFilter::filter_fetch`] would return false for every one of these rows.
+    ///
+    /// # Safety
+    ///
+    /// As [`QueryFilter::filter_fetch`], for every one of `rows`; and none of them may have been
+    /// given out by this query with mutable access and be still in use.
+    #[inline(always)]
+    unsafe fn rows_may_match(
+        _state: &Self::State,
+        _fetch: &Self::Fetch<'_>,
+        _rows: Range<u32>,
+    ) -> bool {
+        true
+    }
 }
 
 /// Filter that selects entities with a component `T`.
@@ -562,6 +584,19 @@ macro_rules! impl_or_query_filter {
                     // so we treat them as matching for non-archetypal queries, as well.
                     || !(false $(|| $filter.matches)*))
             }
+
+            const SKIPS_ROWS: bool = false $(|| $filter::SKIPS_ROWS)*;
+
+            #[inline]
+            unsafe fn rows_may_match(state: &Self::State, fetch: &Self::Fetch<'_>, rows: Range<u32>) -> bool {
+                let ($($state,)*) = state;
+                let ($($filter,)*) = fetch;
+                (Self::IS_ARCHETYPAL
+                    // SAFETY: The invariants are upheld by the caller.
+                    $(|| ($filter.matches && unsafe { $filter::rows_may_match($state, &$filter.fetch, rows.clone()) }))*
+                    // As in `filter_fetch`.
+                    || !(false $(|| $filter.matches)*))
+            }
         }
     };
 }
@@ -596,6 +631,16 @@ macro_rules! impl_tuple_query_filter {
                 let ($($name,)*) = fetch;
                 // SAFETY: The invariants are upheld by the caller.
                 true $(&& unsafe { $name::filter_fetch($state, $name, entity, table_row) })*
+            }
+
+            const SKIPS_ROWS: bool = false $(|| $name::SKIPS_ROWS)*;
+
+            #[inline]
+            unsafe fn rows_may_match(state: &Self::State, fetch: &Self::Fetch<'_>, rows: Range<u32>) -> bool {
+                let ($($state,)*) = state;
+                let ($($name,)*) = fetch;
+                // SAFETY: The invariants are upheld by the caller.
+                true $(&& unsafe { $name::rows_may_match($state, $name, rows.clone()) })*
             }
         }
     };
@@ -921,6 +966,24 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
             },
         )
     }
+
+    const SKIPS_ROWS: bool = Self::IS_DENSE;
+
+    #[inline]
+    unsafe fn rows_may_match(
+        _state: &Self::State,
+        fetch: &Self::Fetch<'_>,
+        rows: Range<u32>,
+    ) -> bool {
+        let (last_run, this_run) = (fetch.last_run, fetch.this_run);
+        fetch.ticks.extract(
+            |table| {
+                // SAFETY: set_table was previously called, and the caller upholds the rest.
+                unsafe { any_newer(&table.debug_checked_unwrap(), rows, last_run, this_run) }
+            },
+            |_| true,
+        )
+    }
 }
 
 /// A filter on a component that only retains results the first time after they have been added or mutably dereferenced.
@@ -1157,6 +1220,24 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
 
                 tick.deref().is_newer_than(fetch.last_run, fetch.this_run)
             },
+        )
+    }
+
+    const SKIPS_ROWS: bool = Self::IS_DENSE;
+
+    #[inline]
+    unsafe fn rows_may_match(
+        _state: &Self::State,
+        fetch: &Self::Fetch<'_>,
+        rows: Range<u32>,
+    ) -> bool {
+        let (last_run, this_run) = (fetch.last_run, fetch.this_run);
+        fetch.ticks.extract(
+            |table| {
+                // SAFETY: set_table was previously called, and the caller upholds the rest.
+                unsafe { any_newer(&table.debug_checked_unwrap(), rows, last_run, this_run) }
+            },
+            |_| true,
         )
     }
 }
