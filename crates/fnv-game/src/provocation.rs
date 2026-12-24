@@ -362,10 +362,10 @@ impl Game<'_> {
         if frenzied {
             return self.reaction_now(actor, other);
         }
-        if other == FormId::PLAYER_REF && self.extra.get(&actor).is_some_and(|e| e.teammate) {
+        if other == FormId::PLAYER_REF && self.has_teammate_flag(actor) {
             return ALLY;
         }
-        if actor == FormId::PLAYER_REF && self.extra.get(&other).is_some_and(|e| e.teammate) {
+        if actor == FormId::PLAYER_REF && self.has_teammate_flag(other) {
             return ALLY;
         }
         if self.is_teammate(actor) && self.is_teammate(other) {
