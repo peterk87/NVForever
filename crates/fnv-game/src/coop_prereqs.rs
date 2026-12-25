@@ -33,6 +33,7 @@ use fnv_script::ir::{Arg, Expr, Stmt, Token};
 use fnv_script::unit::RefSlot;
 use fnv_script::vm::{ArgValue, Value};
 use fnv_script::ScriptUnit;
+use fnv_sim::form_table::FormTable;
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -50,7 +51,7 @@ impl Need {
     /// this asks. `completing` is each quest's stages that complete it
     /// ([`Prereqs::completing`]): a claimed one completes the quest in the own game once
     /// replayed.
-    pub fn holds(&self, own: &BTreeMap<FormId, QuestState>, ledger: &ClaimLedger, completing: &BTreeMap<FormId, BTreeSet<i32>>) -> bool {
+    pub fn holds(&self, own: &FormTable<QuestState>, ledger: &ClaimLedger, completing: &BTreeMap<FormId, BTreeSet<i32>>) -> bool {
         match self {
             Need::StageDone { quest, stage } => own.get(quest).is_some_and(|s| s.stages_done.contains(stage)) || ledger.claimed(*quest, *stage),
             Need::StageAtLeast { quest, stage } => own.get(quest).is_some_and(|s| s.completed || s.stages_done.iter().any(|d| d >= stage)) || ledger.claimed_from(*quest, *stage),
@@ -75,7 +76,7 @@ pub struct Prereqs {
 impl Prereqs {
     /// Whether the guest's own game `own`, with the stages its `ledger` claimed, meets
     /// `q`'s prerequisites.
-    pub fn met(&self, q: FormId, own: &BTreeMap<FormId, QuestState>, ledger: &ClaimLedger) -> bool {
+    pub fn met(&self, q: FormId, own: &FormTable<QuestState>, ledger: &ClaimLedger) -> bool {
         if self.open.contains(&q) {
             return true;
         }
@@ -269,7 +270,7 @@ impl crate::game::Game<'_> {
 mod tests {
     use super::*;
 
-    fn own(stages: &[(u32, &[i32], bool)]) -> BTreeMap<FormId, QuestState> {
+    fn own(stages: &[(u32, &[i32], bool)]) -> FormTable<QuestState> {
         stages
             .iter()
             .map(|(q, s, done)| (FormId(*q), QuestState { stages_done: s.iter().copied().collect(), completed: *done, ..QuestState::default() }))

@@ -856,6 +856,15 @@ pub fn report(mut exit: MessageReader<AppExit>, nav: Res<NavState>) {
     );
 }
 
+/// `NVF_AI_PATH_BUDGET_MS` (local perf switch, round 4 A7): the path search time one AI
+/// update may spend before the actors still to come that stand wait for the next frame
+/// (`fnv_ai::AiConfig::path_budget`), 2 ms by default; `0` puts nobody off, as before. A
+/// frame of the AI with no budget spent 9.8 ms in path searches in a streaming tour.
+pub(crate) fn ai_path_budget() -> Option<std::time::Duration> {
+    let ms = std::env::var("NVF_AI_PATH_BUDGET_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(2.0);
+    (ms > 0.0).then(|| std::time::Duration::from_secs_f64(ms / 1000.0))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

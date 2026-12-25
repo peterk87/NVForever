@@ -117,7 +117,7 @@ impl Game<'_> {
         self.effects.iter().any(|e| {
             e.target == r
                 && !e.inactive
-                && self.magic_effect_def(e.effect).is_some_and(|m| m.archetype == ARCHETYPE_VALUE_MODIFIER && m.actor_value == Some(WATER_BREATHING))
+                && self.authored_magic_effect(e.effect).is_some_and(|m| m.archetype == ARCHETYPE_VALUE_MODIFIER && m.actor_value == Some(WATER_BREATHING))
         })
     }
 }

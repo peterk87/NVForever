@@ -373,7 +373,13 @@ fn storage_without_format(adapter: &wgpu::Adapter) -> bool {
 /// request and FSR's component together, as when both read `Graphics::fsr`).
 fn add_switch_systems(app: &mut App) {
     app.add_systems(Update, request_dlssg.after(crate::upscaler::follow_request).before(crate::frame_pace::ApplyFramePace))
-        .add_systems(Update, (follow_switch, log_switch).after(crate::frame_pace::ApplyFramePace).after(crate::upscaler::follow_request));
+        .add_systems(Update, nvf_assets::gated((follow_switch, log_switch), switch_followed).after(crate::frame_pace::ApplyFramePace).after(crate::upscaler::follow_request));
+}
+
+/// Frame generation is chosen, or was at the last frame, or something it turned on still is.
+fn switch_followed(chosen: Res<FrameGeneration>, cap: Res<FrameGenCap>, usable: Res<FrameGenUsable>, latency: Res<crate::anti_lag::LatencyReduction>, mut was: Local<bool>) -> bool {
+    let on = chosen.kind != FrameGenKind::Off || cap.0 != 0 || usable.0 || latency.by_frame_generation || crate::dlss::frame_generation_running();
+    nvf_assets::on_or_was(on, &mut was)
 }
 
 /// DLSS Frame Generation's request for the render world, before the frame pacing: with Variable

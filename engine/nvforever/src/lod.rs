@@ -59,7 +59,10 @@
 //! with the vertices inside sunk below the loaded terrain. LOD gives way to a cell only
 //! once the cell is actually loaded and has faded in (fade.rs), never ahead of it: cells
 //! stream in one per frame, and cutting the LOD for the cells merely wanted left holes at
-//! the edge of the loaded area until they arrived. In a square with loaded cells the
+//! the edge of the loaded area until they arrived. Nor ahead of its ground: a cell that
+//! faded in with its land meshes still queued for the GPU (gpu_ready.rs's cap) is not
+//! fully drawn for the terrain until they are in (full_detail.rs `gate_ground`), so each
+//! chunk is cut for it once, then, not into a hole. In a square with loaded cells the
 //! object block is split by cell, and each cell's part crossfades with the cell;
 //! elsewhere the block is drawn whole. The split is the block's own: its shape is a
 //! BSSegmentedTriShape whose segment i holds the objects of cell (i / 4, i mod 4) of the
@@ -104,12 +107,13 @@ use bevy::camera::visibility::VisibilityRange;
 use bevy::image::{CompressedImageFormats, ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
 use bevy::math::Affine3A;
 use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use fnv_world::{cell_of, CELL_SIZE};
 use nvf_assets::model::ModelCtx;
 use nvf_assets::texture::dds_image;
 use nvf_assets::{nif_material, NifMaterial, PreparedModel, PreparedShape};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Terrain LOD levels in the data, finest first [observed: WastelandNV has 1,024 / 256 /
@@ -362,6 +366,12 @@ struct BlockEntities {
     drawn: bool,
 }
 
+/// The entity the distant land hangs under ([`LodState::holder`]), made under `root` the
+/// first time.
+pub(crate) fn held_by(holder: &mut Option<Entity>, commands: &mut Commands, root: Entity) -> Entity {
+    *holder.get_or_insert_with(|| commands.spawn((Name::new("Distant land"), Transform::IDENTITY, Visibility::Inherited, ChildOf(root))).id())
+}
+
 fn despawn_all(commands: &mut Commands, entities: impl IntoIterator<Item = Entity>) {
     for e in entities {
         commands.entity(e).despawn();
@@ -401,6 +411,9 @@ pub struct LodState {
     pub gen: Option<GenState>,
     /// Distant tree billboards (treelod.rs).
     pub trees: crate::treelod::DistantTrees,
+    /// The entity everything above hangs under, a child of the exterior's root ([`held_by`]):
+    /// hidden as one while the player is indoors behind a seamless door ([`LodState::shelve`]).
+    pub(crate) holder: Option<Entity>,
     /// Game terrain chunks drawn (and per level, finest first), generated terrain
     /// chunks and object blocks drawn.
     pub chunks: usize,
@@ -681,6 +694,7 @@ impl LodState {
             put_off_runs: HashMap::new(),
             gen,
             trees: Default::default(),
+            holder: None,
             chunks: 0,
             levels: [0; 4],
             generated: 0,
@@ -718,10 +732,49 @@ impl LodState {
             despawn_all(commands, b.entities.into_iter().chain(b.pieces.into_iter().map(|(_, e)| e)));
         }
         self.trees.clear(commands);
+        if let Some(h) = self.holder.take() {
+            commands.entity(h).despawn();
+        }
         self.chunks = 0;
         self.levels = [0; 4];
         self.generated = 0;
         self.blocks = 0;
+    }
+
+    /// Indoors through a seamless door: the distant land is hidden, not removed, so the
+    /// frame of the crossing does not despawn it all (hundreds of chunks, blocks and tree
+    /// cells) and the way back out does not build it again [engineering choice: the crossing's
+    /// frame took 42 ms, about a quarter of it despawning; 2026-12-17]. A travel, another
+    /// worldspace or the LOD switched off still removes it ([`LodState::set_enabled`]).
+    pub fn shelve(&mut self, commands: &mut Commands) {
+        self.enabled = false;
+        self.choose_again();
+        if let Some(h) = self.holder {
+            commands.entity(h).insert(Visibility::Hidden);
+        }
+    }
+
+    /// Outdoors again through a seamless door, under `root`: what [`LodState::shelve`] hid is
+    /// drawn again, and the next update changes only what the new place needs otherwise.
+    pub fn unshelve(&mut self, commands: &mut Commands, root: Entity) {
+        self.enabled = true;
+        self.choose_again();
+        if let Some(h) = self.holder {
+            commands.entity(h).insert((Visibility::Inherited, ChildOf(root)));
+        }
+    }
+
+    /// Whether the distant land is kept hidden ([`LodState::shelve`]).
+    pub fn shelved(&self) -> bool {
+        !self.enabled && self.holder.is_some()
+    }
+
+    /// Nothing chosen (water.rs draws none under it); the next update chooses.
+    fn choose_again(&mut self) {
+        self.centre = None;
+        self.chosen.clear();
+        self.choice += 1;
+        self.trees.choose_again();
     }
 
     /// Terrain chunks drawn per level, for the overlay and logs.
@@ -776,6 +829,14 @@ fn chunks_overlap((la, xa, ya): Chunk, (lb, xb, yb): Chunk) -> bool {
 /// Depth by which LOD vertices inside the loaded square are sunk (game units).
 const SINK: f32 = 2000.0;
 
+/// The fully drawn cells (`full`, full_detail.rs `DrawnCells::full`) cut out of `chunk`, in
+/// order: the chunk is rebuilt when they change ([`TerrainKey`]).
+fn terrain_cut(full: &HashSet<Grid>, chunk: Chunk) -> Vec<Grid> {
+    let mut cut: Vec<Grid> = full.iter().filter(|&&c| in_chunk(c, chunk)).copied().collect();
+    cut.sort_unstable();
+    cut
+}
+
 /// The loaded cells to cut out of a chunk: chunk-to-world transform, fully drawn cells.
 type Trim<'a> = (&'a Affine3A, &'a HashSet<Grid>);
 
@@ -810,13 +871,23 @@ fn terrain_mesh(mesh: &Mesh, trim: Option<Trim>, skirt: f32) -> Option<Mesh> {
         }
     }
     let mut out = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-    for (id, values) in mesh.attributes() {
-        out.insert_attribute(*id, values.clone());
+    let indexed = index_skirts();
+    if !indexed {
+        for (id, values) in mesh.attributes() {
+            out.insert_attribute(*id, values.clone());
+        }
     }
     let first_skirt = new_pos.len();
     let mut copies: Vec<usize> = Vec::new();
     if skirt > 0.0 {
-        for (a, b) in open_edges(&idx) {
+        let edges = if indexed { indexed_edges(&idx, first_skirt) } else { None };
+        let edges = edges.unwrap_or_else(|| open_edges(&idx));
+        if indexed {
+            new_pos.reserve(2 * edges.len());
+            copies.reserve(2 * edges.len());
+            idx.reserve(6 * edges.len());
+        }
+        for (a, b) in edges {
             let (a2, b2) = ((new_pos.len()) as u32, (new_pos.len() + 1) as u32);
             for v in [a, b] {
                 let p = new_pos[v as usize];
@@ -827,11 +898,15 @@ fn terrain_mesh(mesh: &Mesh, trim: Option<Trim>, skirt: f32) -> Option<Mesh> {
             idx.extend_from_slice(&[a, a2, b2, a, b2, b]);
         }
     }
-    if !copies.is_empty() {
-        // The hanging vertices repeat their edge vertex's attributes (UVs).
-        let used: Vec<usize> = (0..first_skirt).chain(copies.iter().copied()).collect();
+    if indexed || !copies.is_empty() {
+        // Hanging vertices repeat the source UVs and any other custom attributes.
+        // Positions, normals and tangents are replaced below in their entirety.
+        let used = (!copies.is_empty()).then(|| (0..first_skirt).chain(copies).collect::<Vec<_>>());
         for (id, values) in mesh.attributes() {
-            out.insert_attribute(*id, gather(values, &used));
+            if indexed && [Mesh::ATTRIBUTE_POSITION.id, Mesh::ATTRIBUTE_NORMAL.id, Mesh::ATTRIBUTE_TANGENT.id].contains(&id.id) {
+                continue;
+            }
+            out.insert_attribute(*id, used.as_ref().map_or_else(|| values.clone(), |u| gather(values, u)));
         }
     }
     let n = new_pos.len();
@@ -842,6 +917,57 @@ fn terrain_mesh(mesh: &Mesh, trim: Option<Trim>, skirt: f32) -> Option<Mesh> {
     out.insert_attribute(Mesh::ATTRIBUTE_TANGENT, vec![[1.0, 0.0, 0.0, 1.0]; n]);
     out.insert_indices(Indices::U32(idx));
     Some(out)
+}
+
+/// NVF_INDEX_SKIRTS=0 turns this off: use the low vertex as a short adjacency list.
+fn index_skirts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_INDEX_SKIRTS").is_ok_and(|s| s.trim() == "0"))
+}
+
+/// The edge list in triangle order. A skirt's vertex numbers depend on that order.
+/// A triangle here has three adjacent pairs with either orientation. Put each pair
+/// under its lower vertex, and remember whether it was encountered more than once.
+/// Fall back to the general counter on sparse or pathologically connected meshes.
+fn indexed_edges(idx: &[u32], vertices: usize) -> Option<Vec<(u32, u32)>> {
+    const END: u32 = u32::MAX;
+    struct Edge {
+        a: u32,
+        b: u32,
+        previous: u32,
+        shared: bool,
+    }
+
+    if vertices > idx.len().saturating_mul(2) || idx.len() >= END as usize {
+        return None;
+    }
+    let mut first = vec![END; vertices];
+    let mut edges: Vec<Edge> = Vec::with_capacity(idx.len() / 2 + idx.len() / 16 + 8);
+    for t in idx.as_chunks::<3>().0 {
+        'side: for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let head = first.get_mut(a.min(b) as usize)?;
+            let mut next = *head;
+            let mut visited = 0;
+            while next != END {
+                let edge = &mut edges[next as usize];
+                if edge.a.max(edge.b) == a.max(b) {
+                    edge.shared = true;
+                    continue 'side;
+                }
+                visited += 1;
+                // Recorded terrain has up to 60 different neighbours
+                // under a single endpoint. Bound malformed fans separately.
+                if visited == 64 {
+                    return None;
+                }
+                next = edge.previous;
+            }
+            let previous = *head;
+            *head = edges.len() as u32;
+            edges.push(Edge { a, b, previous, shared: false });
+        }
+    }
+    Some(edges.iter().filter(|e| !e.shared).map(|e| (e.a, e.b)).collect())
 }
 
 /// Edges used by one triangle only, in that triangle's winding order (the triangle on
@@ -1007,6 +1133,85 @@ pub(crate) fn block_masks(cells: &[(Grid, bool)], o: Grid) -> HashMap<Grid, (u16
     masks
 }
 
+/// What the LOD made of the drawn cells ([`crate::full_detail::DrawnCells`]), kept while they
+/// are the same ones: they change only as cells come, fade and go.
+#[derive(Default)]
+pub struct DrawnKept {
+    made: bool,
+    /// [`crate::full_detail::DrawnCells::cells`] for the terrain, and those fully drawn.
+    cells: Vec<(Grid, bool)>,
+    full: HashSet<Grid>,
+    /// `full` was made while a cell waited for its ground, and is made again.
+    waited: bool,
+    /// Moves on when `full` is made again.
+    turn: u64,
+    /// The cells for the object blocks, and their masks on the grid from `origin`.
+    blocks: Vec<(Grid, bool)>,
+    masks: HashMap<Grid, (u16, u16)>,
+    origin: Grid,
+}
+
+impl DrawnKept {
+    fn update(&mut self, drawn: &crate::full_detail::DrawnCells, origin: Grid, keep: bool) {
+        let keep = keep && self.made;
+        let cells = drawn.cells(false);
+        if !keep || self.waited || drawn.ground_waits() || cells != self.cells {
+            (self.full, self.waited) = drawn.full_of(&cells);
+            self.cells = cells;
+            self.turn += 1;
+        }
+        let blocks = drawn.cells(true);
+        if !keep || origin != self.origin || blocks != self.blocks {
+            self.masks = block_masks(&blocks, origin);
+            (self.blocks, self.origin) = (blocks, origin);
+        }
+        self.made = true;
+    }
+}
+
+/// The fade steps of a square's cells ([`crate::full_detail::DrawnCells::block_level`]), given
+/// its masks and whether no loaded cell is fading (`at_rest`): only a cell part of the way is
+/// asked for its level, for a fully drawn one is at the last step and one not there at none.
+fn block_steps(drawn: &crate::full_detail::DrawnCells, sq: Grid, (full, present): (u16, u16), at_rest: bool) -> [u8; CELLS] {
+    std::array::from_fn(|i| match (full >> i & 1, present >> i & 1) {
+        (1, _) => fade::STEPS,
+        (_, 0) if at_rest => 0,
+        _ => fade::step(drawn.block_level(chunk_cell(sq, i))),
+    })
+}
+
+/// Only the current selection is kept. The cut of a chunk depends solely
+/// on its coordinates and the exact set of fully drawn cells. Readiness of
+/// generated data and jobs waiting on meshes are still checked every frame.
+#[derive(Default)]
+pub struct TerrainCuts {
+    /// [`DrawnKept::turn`] when `full` was last looked at.
+    turn: Option<u64>,
+    full: HashSet<Grid>,
+    chosen: Vec<Chunk>,
+    cuts: Vec<Vec<Grid>>,
+}
+
+impl TerrainCuts {
+    fn update(&mut self, turn: u64, full: &HashSet<Grid>, chosen: &[Chunk]) {
+        let same = self.turn.replace(turn) == Some(turn) || self.full == *full;
+        if same && self.chosen == chosen {
+            return;
+        }
+        self.full.clone_from(full);
+        self.chosen.clear();
+        self.chosen.extend_from_slice(chosen);
+        self.cuts.clear();
+        self.cuts.extend(chosen.iter().map(|&ch| terrain_cut(full, ch)));
+    }
+}
+
+/// Cuts are reused until either input changes; NVF_TERRAIN_CUT_CACHE=0 turns it off.
+fn keep_terrain_cuts() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_TERRAIN_CUT_CACHE").is_ok_and(|s| s.trim() == "0"))
+}
+
 /// Distant LOD each frame. The cells it gives way to are the loaded ones and, with the
 /// full-detail ring on, the ring's (`crate::full_detail::DrawnCells`): both cut the LOD
 /// terrain out and hide their object-block segments alike.
@@ -1020,12 +1225,15 @@ pub fn update_lod(
     mut models: ModelCtx,
     pace: Res<crate::stream_pace::StreamPace>,
     mut contents: ResMut<BlockContents>,
+    (mut kept, mut cuts): (Local<DrawnKept>, Local<TerrainCuts>),
+    budget: Option<Res<crate::memory_budget::MemoryBudget>>,
 ) {
     if !lod.enabled {
         return;
     }
     contents.follow(&lod.world_name, lod.block_origin);
     let (Ok(root), Ok(cam)) = (root.single(), camera.single()) else { return };
+    let root = held_by(&mut lod.holder, &mut commands, root);
     let update_started = std::time::Instant::now();
     let g = bevy_to_game(cam.translation());
     let c = cell_of(g.x, g.y);
@@ -1048,23 +1256,41 @@ pub fn update_lod(
         schedule_generated(&mut lod, centre_chunk, &finest);
         let chosen: HashSet<Chunk> = lod.chosen.iter().copied().collect();
         let squares: HashSet<Grid> = lod.squares.iter().copied().collect();
-        lod.meshes.retain(|ch, _| chosen.contains(ch));
-        lod.pieces.retain(|sq, _| squares.contains(sq));
+        if budget.as_deref().is_some_and(|b| b.wide_cache_ready()) {
+            // Keep nearby LOD terrain meshes and split object-block pieces cached across
+            // cell border crossings on large-memory machines instead of discarding and
+            // rebuilding them whenever the player steps back and forth over a border.
+            lod.meshes.retain(|ch, _| {
+                chosen.contains(ch) || (ch.1 - c.0).abs().max((ch.2 - c.1).abs()) <= ch.0 * 4
+            });
+            if lod.meshes.len() > 256 {
+                lod.meshes.retain(|ch, _| chosen.contains(ch));
+            }
+            lod.pieces.retain(|sq, _| {
+                squares.contains(sq) || (sq.0 - c.0).abs().max((sq.1 - c.1).abs()) <= LEVEL * 5
+            });
+            if lod.pieces.len() > 128 {
+                lod.pieces.retain(|sq, _| squares.contains(sq));
+            }
+        } else {
+            lod.meshes.retain(|ch, _| chosen.contains(ch));
+            lod.pieces.retain(|sq, _| squares.contains(sq));
+        }
         lod.put_off_runs.retain(|sq, _| squares.contains(sq));
-        let gone: Vec<Chunk> = lod.terrain.keys().filter(|ch| !chosen.contains(ch)).copied().collect();
+        let gone: Vec<Chunk> = lod.terrain.keys().filter(|ch| !chosen.contains(*ch)).copied().collect();
         for ch in gone {
             if let Some(t) = lod.terrain.remove(&ch) {
                 lod.outgoing.insert(ch, t);
             }
         }
         // Outgoing chunks chosen again are drawn as they were (their key is checked below).
-        let back: Vec<Chunk> = lod.outgoing.keys().filter(|ch| chosen.contains(ch)).copied().collect();
+        let back: Vec<Chunk> = lod.outgoing.keys().filter(|ch| chosen.contains(*ch)).copied().collect();
         for ch in back {
             if let Some(t) = lod.outgoing.remove(&ch) {
                 lod.terrain.insert(ch, t);
             }
         }
-        let gone: Vec<Grid> = lod.block_entities.keys().filter(|sq| !squares.contains(sq)).copied().collect();
+        let gone: Vec<Grid> = lod.block_entities.keys().filter(|sq| !squares.contains(*sq)).copied().collect();
         for sq in gone {
             if let Some(b) = lod.block_entities.remove(&sq) {
                 despawn_all(&mut commands, b.entities.into_iter().chain(b.pieces.into_iter().map(|(_, e)| e)));
@@ -1072,9 +1298,11 @@ pub fn update_lod(
         }
     }
     // Which cells are drawn (loaded, or the full-detail ring's), and which are fully
-    // drawn, per level-4 square.
-    let full: HashSet<Grid> = drawn.full();
-    let masks = block_masks(&drawn.cells(true), bo);
+    // drawn, per level-4 square. For the terrain a cell let go at gpu_ready.rs's cap is
+    // fully drawn only once its own ground is on the GPU.
+    let reuse = keep_terrain_cuts();
+    kept.update(&drawn, bo, reuse);
+    let DrawnKept { full, masks, turn, .. } = &*kept;
     let mut changed = false;
     let started = std::time::Instant::now();
     let mut rebuilt = 0usize;
@@ -1082,16 +1310,22 @@ pub fn update_lod(
     let budget_ms = pace.time(std::time::Duration::from_secs_f32(REBUILD_BUDGET_MS / 1000.0)).as_secs_f32() * 1000.0;
     let over_budget = |rebuilt: usize| rebuilt > 0 && started.elapsed().as_secs_f32() * 1000.0 >= budget_ms;
     let chosen = std::mem::take(&mut lod.chosen);
-    for &chunk in &chosen {
-        let mut cut: Vec<Grid> = full.iter().filter(|&&c| in_chunk(c, chunk)).copied().collect();
-        cut.sort_unstable();
+    if reuse {
+        cuts.update(*turn, full, &chosen);
+    }
+    for (i, &chunk) in chosen.iter().enumerate() {
+        let cut: std::borrow::Cow<'_, [Grid]> = if reuse {
+            std::borrow::Cow::Borrowed(&cuts.cuts[i])
+        } else {
+            std::borrow::Cow::Owned(terrain_cut(full, chunk))
+        };
         let generated = chunk.0 == LEVEL
             && near_gen(&(chunk.1, chunk.2))
             && lod.gen.as_ref().is_some_and(|g| g.ready.contains_key(&(chunk.1, chunk.2)));
-        let key = TerrainKey { full: cut, generated };
-        if lod.terrain.get(&chunk).is_some_and(|t| t.key == key) {
+        if lod.terrain.get(&chunk).is_some_and(|t| t.key.generated == generated && t.key.full.as_slice() == cut.as_ref()) {
             continue;
         }
+        let key = TerrainKey { full: cut.into_owned(), generated };
         // The game's chunk model is prepared on a worker thread, as object blocks' are
         // (below), and its diffuse textures must be in the image store (#3096); the old
         // chunk stays drawn until they are. A missing diffuse is drawn with the fallback
@@ -1104,7 +1338,7 @@ pub fn update_lod(
                     continue;
                 };
                 // A model that did not load draws nothing, as before.
-                let trim = (!key.full.is_empty()).then_some(&full);
+                let trim = (!key.full.is_empty()).then_some(full);
                 let surface = model.as_deref().map_or(Surface::Empty, |m| chunk_surface(m, &models.materials, &models.images, trim));
                 if !admit(&surface) {
                     lod.surfaces.texture_waits += 1;
@@ -1119,7 +1353,7 @@ pub fn update_lod(
         if let Some(old) = lod.terrain.remove(&chunk) {
             despawn_all(&mut commands, old.entities);
         }
-        let spawned = spawn_terrain(&mut commands, root, &mut lod, &mut models, chunk, key, &full);
+        let spawned = spawn_terrain(&mut commands, root, &mut lod, &mut models, chunk, key, full);
         lod.terrain.insert(chunk, spawned);
         lod.terrain_rebuilds += 1;
         changed = true;
@@ -1143,12 +1377,13 @@ pub fn update_lod(
     let blocks_started = std::time::Instant::now();
     let mut blocks_this_frame = 0usize;
     let mut waiting = 0usize;
+    let at_rest = drawn.streamer.fades.is_empty();
     for &sq in &squares {
         let (full_mask, present) = masks.get(&sq).copied().unwrap_or_default();
         let key = BlockKey { full: full_mask, present };
         let steps: [u8; CELLS] = match present {
             0 => [0; CELLS],
-            _ => std::array::from_fn(|i| fade::step(drawn.block_level(chunk_cell(sq, i)))),
+            _ => block_steps(&drawn, sq, (full_mask, present), at_rest),
         };
         match lod.block_entities.get_mut(&sq) {
             Some(b) if b.key == key => {
@@ -1686,6 +1921,35 @@ mod tests {
         assert!(!inside(Vec3::new(2.0 * CELL_SIZE, 0.5 * CELL_SIZE, 0.0), &partial));
     }
 
+    /// The ground gate (gpu_ready.rs, full_detail.rs `gate_ground`) moves a chunk's cut to
+    /// when the cell's ground is on the GPU; it adds no rebuild: the chunk's key changes
+    /// once for the cell with the gate as without it, some frames later.
+    #[test]
+    fn the_ground_gate_moves_a_cut_and_adds_none() {
+        let chunk: Chunk = (4, 0, 0);
+        let cell = Entity::from_raw_u32(3).unwrap();
+        // Cell (1, 1) beside the loaded (0, 0) and (0, 1): fading in for 3 frames, at rest
+        // from frame 3; let go at the cap, its ground on the GPU from frame 6.
+        let rebuilds = |gate: bool| {
+            let mut keys: Vec<Vec<Grid>> = Vec::new();
+            for frame in 0..9 {
+                let mut full: HashSet<Grid> = HashSet::from([(0, 0), (0, 1), (9, 9)]);
+                if frame >= 3 {
+                    full.insert((1, 1));
+                }
+                if gate {
+                    crate::full_detail::gate_ground(&mut full, |c| (*c == (1, 1)).then_some((cell, frame >= 3)), None, |e| e == cell && frame < 6);
+                }
+                keys.push(terrain_cut(&full, chunk));
+            }
+            assert_eq!(keys[0], [(0, 0), (0, 1)], "only the chunk's own cells, in order");
+            assert_eq!(keys[8], [(0, 0), (0, 1), (1, 1)]);
+            (keys.windows(2).filter(|w| w[0] != w[1]).count(), keys.iter().position(|k| k.contains(&(1, 1))))
+        };
+        assert_eq!(rebuilds(false), (1, Some(3)), "as it was: cut when the cell is at rest");
+        assert_eq!(rebuilds(true), (1, Some(6)), "gated: cut once, when its ground is in");
+    }
+
     #[test]
     fn chunk_cells() {
         assert_eq!(chunk_bit((5, -1), (0, 0)), ((4, -4), 1 << (3 * 4 + 1)));
@@ -1812,6 +2076,80 @@ mod tests {
         // Object blocks gone (`far` 0), the terrain stays.
         assert!(!select_chunks(p, &LodSettings { far: 0.0, ..s }, (0, 0)).is_empty());
         assert!(block_squares(p, &LodSettings { far: 0.0, ..s }, (0, 0)).is_empty());
+    }
+
+    /// Kept from frame to frame, what is made of the drawn cells is what would be made of
+    /// them anew, through cells that come, fade, are replaced and go, loaded ones and the
+    /// ring's.
+    #[test]
+    fn what_is_kept_of_the_drawn_cells_follows_them() {
+        use bevy::ecs::system::SystemState;
+        let mut world = World::new();
+        world.insert_resource(crate::sky::cartographer_live_tests::test_streamer(None));
+        world.init_resource::<crate::full_detail::FullDetailRing>();
+        let mut state: SystemState<crate::full_detail::DrawnCells> = SystemState::new(&mut world);
+        let mut kept = DrawnKept::default();
+        let mut turns = Vec::new();
+        let e = Entity::PLACEHOLDER;
+        type Ring = crate::full_detail::FullDetailRing;
+        type Step<'a> = &'a dyn Fn(&mut crate::world::Streamer, &mut Ring);
+        let steps: [Step; 12] = [
+            &|_, _| {},
+            &|s, _| {
+                s.loaded.insert((0, 0), e);
+            },
+            &|_, _| {},
+            &|s, _| {
+                s.loaded.insert((1, 0), e);
+                s.fades.insert((1, 0), fade::CellFade::new(0.25, false));
+            },
+            &|s, _| {
+                s.fades.insert((1, 0), fade::CellFade::new(0.75, false));
+            },
+            &|s, _| {
+                s.fades.remove(&(1, 0));
+            },
+            &|_, r| r.test_cell((3, 0), 0.5, false, false),
+            &|_, r| r.test_cell((3, 0), 1.0, false, false),
+            &|_, r| r.test_cell((-3, 1), 1.0, false, true),
+            &|s, r| {
+                r.test_cell((3, 0), 1.0, true, false);
+                s.fades.insert((0, 0), fade::CellFade::new(0.5, true));
+            },
+            &|s, _| {
+                s.loaded.remove(&(0, 0));
+                s.fades.clear();
+                s.loaded.insert((-5, -5), e);
+            },
+            &|_, _| {},
+        ];
+        for (n, step) in steps.into_iter().enumerate() {
+            world.resource_scope(|world, mut ring: Mut<Ring>| step(&mut world.resource_mut::<crate::world::Streamer>(), &mut ring));
+            let drawn = state.get(&world).unwrap();
+            let origin = if n < 10 { (0, 0) } else { (-10, -8) };
+            kept.update(&drawn, origin, true);
+            turns.push(kept.turn);
+            assert_eq!(kept.full, drawn.full(), "step {n}");
+            assert_eq!(kept.masks, block_masks(&drawn.cells(true), origin), "step {n}");
+            for (sq, masks) in &kept.masks {
+                let asked: [u8; CELLS] = std::array::from_fn(|i| fade::step(drawn.block_level(chunk_cell(*sq, i))));
+                assert_eq!(block_steps(&drawn, *sq, *masks, drawn.streamer.fades.is_empty()), asked, "step {n}, square {sq:?}");
+            }
+        }
+        assert_eq!(turns, [1, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9, 9], "made again only when they change");
+    }
+
+    #[test]
+    fn cut_cache_follows_cell_replacement_chunk_order_and_an_empty_view() {
+        let mut c = TerrainCuts::default();
+        let a = (4, -4, 0);
+        let b = (8, 0, -8);
+        for (turn, full) in [HashSet::from([(-4, 0), (3, -1)]), HashSet::from([(-1, 2), (3, -8)]), HashSet::new()].into_iter().enumerate() {
+            for chunks in [&[a, b][..], &[b, a], &[b, a], &[b], &[]] {
+                c.update(turn as u64, &full, chunks);
+                assert_eq!(c.cuts, chunks.iter().map(|&ch| terrain_cut(&full, ch)).collect::<Vec<_>>());
+            }
+        }
     }
 
     /// Object blocks stop at `far` (125,000) though the terrain reaches 250,000: exactly
@@ -2110,6 +2448,7 @@ mod tests {
             look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block: 0,
+            aabb: None,
         };
         let white = mat(&mut materials, None);
         let textured = mat(&mut materials, Some(images.add(Image::default())));
@@ -2198,6 +2537,25 @@ mod tests {
         assert!(materials.get(&a).is_some_and(|m| m.base.base_color_texture.is_none() && m.base.base_color != Color::WHITE));
         assert!(describe_base(&materials.get(&a).unwrap().base).starts_with("base colour sRGB 0.45 0.42 0.38, no base texture"));
         assert!(fallback_for(&mut materials, &Handle::default()).is_none(), "no source material: none");
+    }
+
+    #[test]
+    fn indexed_skirts_keep_winding_and_order_across_cuts_and_repeated_edges() {
+        for idx in [
+            &[][..],
+            &[1, 0, 3],
+            &[3, 1, 4, 3, 4, 2, 0, 1, 4],
+            &[0, 2, 1, 2, 0, 3, 2, 0, 4],
+            &[1, 1, 1, 1, 0, 2, 2, 0, 1],
+            &[4, 2, 3, 1, 2, 3, 2, 4],
+        ] {
+            let n = idx.iter().max().map_or(0, |v| *v as usize + 1);
+            assert_eq!(indexed_edges(idx, n).unwrap(), open_edges(idx));
+        }
+        assert!(indexed_edges(&[0, 1, 2], 10_000).is_none());
+        let fan: Vec<u32> = (1..=64).flat_map(|x| [0, x, x + 1]).collect();
+        assert_eq!(indexed_edges(&fan[..63 * 3], 65).unwrap(), open_edges(&fan[..63 * 3]));
+        assert!(indexed_edges(&fan, 66).is_none());
     }
 
     #[test]

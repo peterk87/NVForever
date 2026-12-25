@@ -12,15 +12,24 @@
 use bevy::prelude::*;
 use nvf_play::coop_social::SocialMates;
 use nvf_play::emotes::MateHeads;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use crate::limbs::ActorRig;
 
 pub struct MateHeadsPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MateHeadsSet;
+
 impl Plugin for MateHeadsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, track);
+        app.add_systems(Update, track.in_set(MateHeadsSet));
+        nvf_assets::gate_set(app, Update, MateHeadsSet, |mates: Option<Res<SocialMates>>, heads: Option<Res<MateHeads>>, mut was: Local<bool>| {
+            let on = mates.is_some_and(|m| !m.mates.is_empty()) || heads.is_some_and(|h| !h.0.is_empty());
+            let run = on || *was;
+            *was = on;
+            run
+        });
         if std::env::var_os("NVF_PLAY_TEST_MARKS_LOG").is_some() {
             app.add_systems(Update, trace_bodies);
         }

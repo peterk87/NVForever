@@ -17,7 +17,12 @@ use bevy_reflect::{prelude::ReflectDefault, Reflect};
 use bevy_utils::{default, TypeIdHashMap};
 use bytemuck::{Pod, Zeroable};
 use core::hash::Hash;
-use core::{cmp::Ordering, iter, mem, ops::Range};
+use core::{
+    cmp::Ordering,
+    iter, mem,
+    ops::Range,
+    sync::atomic::{AtomicU64, AtomicU8, Ordering::Relaxed},
+};
 use std::any::TypeId;
 use tracing::{error, trace};
 
@@ -25,7 +30,7 @@ use crate::{
     erased_render_asset::PrepareAssetError,
     render_asset::RenderAssets,
     render_resource::{
-        AsBindGroup, AsBindGroupError, BindGroupBuilder, BindlessSlabResourceLimit,
+        AsBindGroup, AsBindGroupError, BindGroupBuilder, BindGroupLayout, BindlessSlabResourceLimit,
         OwnedBindingResource, PipelineCache, UnpreparedBindingResource, UnpreparedBindingResources,
     },
     storage::ShaderBuffer,
@@ -115,6 +120,10 @@ pub struct MaterialBindGroupBindlessAllocator {
     /// This corresponds to `SLAB_CAPACITY` in the `#[bindless(SLAB_CAPACITY)]`
     /// attribute, when deriving `AsBindGroup`.
     slab_capacity: u32,
+    // Placement only. The descriptor, binding array layout and padding limit
+    // always come from slab_capacity. Defaults to the same value.
+    nvf_opaque_limit: u32,
+    nvf_partial_arrays: bool,
 }
 
 /// A single bind group and the bookkeeping necessary to allocate into it.
@@ -158,6 +167,10 @@ pub struct MaterialBindlessSlab {
     live_allocation_count: u32,
     /// The total number of resources currently allocated in the binding arrays.
     allocated_resource_count: u32,
+    /// NVForever: pool tag restricting which materials share this slab (e.g.
+    /// separating opaque, alpha-mask, and transparent phases so back-to-front
+    /// sorted draws stay packed in one small slab).
+    pool: u8,
 }
 
 /// A GPU-accessible buffer that holds the mapping from binding index to
@@ -234,6 +247,9 @@ pub struct MaterialBindGroupNonBindlessAllocator {
     to_prepare: HashSet<MaterialBindGroupIndex>,
     /// A list of free bind group indices.
     free_indices: Vec<MaterialBindGroupIndex>,
+    /// NVForever material values: prepared bind groups whose data changed in place and is
+    /// not in their uniform buffers yet.
+    nvf_to_write: HashSet<MaterialBindGroupIndex>,
 }
 
 /// A single bind group that a [`MaterialBindGroupNonBindlessAllocator`] is
@@ -261,8 +277,8 @@ enum MaterialNonBindlessAllocatedBindGroup {
         /// happen if a shader buffer changes, causing the bind group to become
         /// invalid.
         layout: BindGroupLayoutDescriptor,
-        /// Uniform buffers referenced by the bind group.
-        #[expect(dead_code, reason = "These buffers are only referenced by bind groups")]
+        /// Uniform buffers referenced by the bind group, one for each data binding, in
+        /// their order (NVForever material values writes to them).
         uniform_buffers: Vec<Buffer>,
     },
 }
@@ -370,6 +386,63 @@ enum BufferDirtyState {
     NeedsReserve,
     /// The buffer exists on both CPU and GPU, but the GPU data is out of date.
     NeedsUpload,
+    /// NVForever material values: only the parts in [`RetainedRawBufferVec::nvf_parts`]
+    /// are out of date on the GPU.
+    NeedsParts,
+}
+
+/// NVForever material values: whether a change that touches only a material's numbers goes
+/// straight to its row (`bevy_pbr`'s `nvf_material_values.rs`), and only changed rows are
+/// uploaded. `NVF_MATERIAL_VALUES=0` is upstream's way: the material is prepared again, its
+/// meshes are specialized, binned and queued again, and the slab's data is uploaded whole.
+pub fn nvf_material_values() -> bool {
+    match MATERIAL_VALUES.load(Relaxed) {
+        0 => {
+            let on = std::env::var("NVF_MATERIAL_VALUES")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                != Some("0");
+            nvf_set_material_values(on);
+            on
+        }
+        state => state == 1,
+    }
+}
+
+/// NVForever material values, for tests: [`nvf_material_values`] from now on.
+pub fn nvf_set_material_values(on: bool) {
+    MATERIAL_VALUES.store(if on { 1 } else { 2 }, Relaxed);
+}
+
+/// 0: the environment has not been read yet; 1 on; 2 off.
+static MATERIAL_VALUES: AtomicU8 = AtomicU8::new(0);
+
+/// NVForever material values: bytes of material data uploaded, and bytes the same uploads
+/// would have been with every touched slab sent whole (`NVF_LESS_CPU_STATS=1`).
+static UPLOADED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// NVForever material values: the counters above since the last call: `(sent, whole)`.
+pub fn nvf_take_material_uploads() -> (u64, u64) {
+    (UPLOADED[0].swap(0, Relaxed), UPLOADED[1].swap(0, Relaxed))
+}
+
+/// NVForever material values: two changed parts of a buffer with no more than this many
+/// bytes between them go to the GPU in one write [design]. A few rows more cost nothing,
+/// while each write is a copy and a barrier of its own.
+const NVF_PART_GAP: usize = 16 << 10;
+
+/// What came of [`RenderMaterialBindings::nvf_update_values`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvfValuesUpdate {
+    /// The material's row holds its new numbers and is uploaded this frame.
+    Done,
+    /// Something besides the numbers differs, or is not on the GPU: the material has to be
+    /// prepared again. Nothing was changed.
+    Refused,
+    /// Materials of this type cannot be changed in place: each time one is bound it makes a
+    /// buffer of its own (`#[uniform]`). Nothing was changed.
+    Unsupported,
 }
 
 /// Information that describes a potential allocation of a [`BindGroupBuilder`]
@@ -459,6 +532,39 @@ where
     buffer: RawBufferVec<T>,
     /// Whether the contents of the buffer have been uploaded to the GPU.
     dirty: BufferDirtyState,
+    /// NVForever material values: the items changed since the last upload, while that is all
+    /// that did ([`BufferDirtyState::NeedsParts`]).
+    nvf_parts: Vec<Range<usize>>,
+}
+
+/// NVForever: geometric growth of bindless material index/data buffers and
+/// skipping bind group rebuilds when binding arrays and backing buffers did not
+/// change. Disable with `NVF_MATERIAL_SLAB_OPT=0`.
+fn nvf_material_slab_opt() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_MATERIAL_SLAB_OPT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
+/// NVForever: fast path for bindless slab allocation, deallocation, and change
+/// checks (skips dead `pre_existing_resources` map, batches consecutive
+/// texture/sampler runs, caches repeated resources to avoid redundant HashMap
+/// probes and `Arc` clones, and uses a flat `Vec` instead of a per-material
+/// `HashMap` for index table updates). Disable with `NVF_MATERIAL_BINDLESS_FAST=0`.
+fn nvf_material_bindless_fast() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_MATERIAL_BINDLESS_FAST")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
 }
 
 /// The size of the buffer that we assign to unused buffer slots, in bytes.
@@ -606,10 +712,22 @@ impl MaterialBindGroupAllocator {
         unprepared_bind_group: &mut BindGroupBuilder,
         bind_group_layout: &BindGroupLayoutDescriptor,
     ) -> MaterialBindingId {
+        self.allocate_unprepared_in_pool(unprepared_bind_group, bind_group_layout, 0)
+    }
+
+    /// Like [`Self::allocate_unprepared`], but restricts bindless allocation to
+    /// slabs tagged with `pool`.
+    pub fn allocate_unprepared_in_pool(
+        &mut self,
+        unprepared_bind_group: &mut BindGroupBuilder,
+        bind_group_layout: &BindGroupLayoutDescriptor,
+        pool: u8,
+    ) -> MaterialBindingId {
         match *self {
             MaterialBindGroupAllocator::Bindless(
                 ref mut material_bind_group_bindless_allocator,
-            ) => material_bind_group_bindless_allocator.allocate_unprepared(unprepared_bind_group),
+            ) => material_bind_group_bindless_allocator
+                .allocate_unprepared_in_pool(unprepared_bind_group, pool),
             MaterialBindGroupAllocator::NonBindless(
                 ref mut material_bind_group_non_bindless_allocator,
             ) => material_bind_group_non_bindless_allocator
@@ -679,9 +797,35 @@ impl MaterialBindGroupAllocator {
                 ref mut material_bind_group_bindless_allocator,
             ) => material_bind_group_bindless_allocator
                 .try_update_data(existing_binding_id, unprepared_bind_group),
-            MaterialBindGroupAllocator::NonBindless(_) => {
-                // TODO: Have a fast path for non-bindless materials.
-                false
+            // NVForever material values: the fast path upstream left as a TODO.
+            MaterialBindGroupAllocator::NonBindless(ref mut allocator) => {
+                nvf_material_values()
+                    && allocator.nvf_try_update_data(existing_binding_id, unprepared_bind_group)
+            }
+        }
+    }
+
+    /// Like [`Self::try_update_data`], but returns `false` if the existing
+    /// bindless allocation belongs to a different `pool` so the caller migrates
+    /// it into the target pool.
+    pub fn try_update_data_in_pool(
+        &mut self,
+        existing_binding_id: MaterialBindingId,
+        unprepared_bind_group: &mut BindGroupBuilder,
+        pool: u8,
+    ) -> bool {
+        match *self {
+            MaterialBindGroupAllocator::Bindless(
+                ref mut material_bind_group_bindless_allocator,
+            ) => material_bind_group_bindless_allocator.try_update_data_in_pool(
+                existing_binding_id,
+                unprepared_bind_group,
+                pool,
+            ),
+            // NVForever material values: the fast path upstream left as a TODO.
+            MaterialBindGroupAllocator::NonBindless(ref mut allocator) => {
+                nvf_material_values()
+                    && allocator.nvf_try_update_data(existing_binding_id, unprepared_bind_group)
             }
         }
     }
@@ -724,17 +868,75 @@ impl MaterialBindGroupAllocator {
     /// Uploads the contents of all buffers that this
     /// [`MaterialBindGroupAllocator`] manages to the GPU.
     ///
-    /// Non-bindless allocators don't currently manage any buffers, so this
-    /// method only has an effect for bindless allocators.
+    /// For a non-bindless allocator that is the data changed in place (NVForever material
+    /// values); upstream's has nothing to write.
     pub fn write_buffers(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
         match *self {
             MaterialBindGroupAllocator::Bindless(
                 ref mut material_bind_group_bindless_allocator,
             ) => material_bind_group_bindless_allocator.write_buffers(render_device, render_queue),
-            MaterialBindGroupAllocator::NonBindless(_) => {
-                // Not applicable.
+            MaterialBindGroupAllocator::NonBindless(ref mut allocator) => {
+                allocator.nvf_write_data(render_queue);
             }
         }
+    }
+
+    /// NVForever test aid: every slab's data as it is held for the GPU, `(slab, binding
+    /// number, bytes)` in order, with the index tables under binding `u32::MAX - n`; for a
+    /// non-bindless allocator the data bindings of each bind group.
+    pub fn nvf_contents(&self) -> Vec<(usize, u32, Vec<u8>)> {
+        let mut out = Vec::new();
+        match self {
+            Self::Bindless(a) => {
+                for (i, slab) in a.slabs.iter().enumerate() {
+                    for (n, table) in slab.bindless_index_tables.iter().enumerate() {
+                        let bytes = bytemuck::cast_slice(table.buffer.values()).to_vec();
+                        out.push((i, u32::MAX - n as u32, bytes));
+                    }
+                    for data in slab.data_buffers.values() {
+                        out.push((i, *data.binding_number, data.buffer.values().clone()));
+                    }
+                }
+            }
+            Self::NonBindless(a) => {
+                for (i, group) in a.bind_groups.iter().enumerate() {
+                    if let Some(MaterialNonBindlessAllocatedBindGroup::Prepared {
+                        bind_group, ..
+                    }) = group
+                    {
+                        for (binding, resource) in bind_group.bindings.iter() {
+                            if let OwnedBindingResource::Data(data) = resource {
+                                out.push((i, *binding, data.0.clone()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    /// NVForever test aid. Report actual pool occupancy and texture-array
+    /// lengths before fallback padding. Counts include holes in the arrays.
+    pub fn nvf_slab_census(&self) -> String {
+        let Self::Bindless(a) = self else {
+            return String::from("nonbindless");
+        };
+        let mut pools = [(0_usize, 0_u64, 0_usize, 0_usize); 4];
+        for slab in &a.slabs {
+            let counts = &mut pools[usize::from(slab.pool.min(3))];
+            counts.0 += 1;
+            counts.1 += u64::from(slab.live_allocation_count);
+            for array in slab.textures.values() {
+                counts.2 += array.bindings.len();
+                counts.3 += array.bindings.iter().flatten().count();
+            }
+        }
+        format!(
+            "layout={} opaque={} partial={} pools={pools:?}",
+            a.slab_capacity, a.nvf_opaque_limit, a.nvf_partial_arrays
+        )
     }
 
     /// Get number of allocated slabs for bindless material, returns 0 if it is
@@ -857,6 +1059,35 @@ impl MaterialBindlessIndexTable {
         self.buffer.dirty = BufferDirtyState::NeedsReserve;
     }
 
+    /// Updates the binding index table for a single material from a flat slice
+    /// of `(BindlessIndex, resource_slot)` pairs.
+    fn set_pairs(
+        &mut self,
+        slot: MaterialBindGroupSlot,
+        allocated_resource_slots: &[(BindlessIndex, u32)],
+    ) {
+        let table_len = self.table_length() as usize;
+        let range = (slot.0 as usize * table_len)..((slot.0 as usize + 1) * table_len);
+        if self.buffer.len() < range.end {
+            self.buffer.reserve_internal(range.end);
+            while self.buffer.len() < range.end {
+                self.buffer.push(0);
+            }
+        }
+
+        let base = range.start as u32;
+        let index_start = *self.index_range.start;
+        for &(bindless_index, resource_slot) in allocated_resource_slots {
+            if self.index_range.contains(&bindless_index) {
+                self.buffer
+                    .set(*bindless_index + base - index_start, resource_slot);
+            }
+        }
+
+        // Mark the buffer as needing to be recreated, in case we grew it.
+        self.buffer.dirty = BufferDirtyState::NeedsReserve;
+    }
+
     /// Returns the [`BindGroupEntry`] for the index table itself.
     fn bind_group_entry(&self) -> BindGroupEntry<'_> {
         BindGroupEntry {
@@ -880,17 +1111,72 @@ where
         RetainedRawBufferVec {
             buffer: RawBufferVec::new(buffer_usages),
             dirty: BufferDirtyState::NeedsUpload,
+            nvf_parts: Vec::new(),
         }
     }
 
-    /// Recreates the GPU backing buffer if needed.
-    fn prepare(&mut self, render_device: &RenderDevice) {
+    /// NVForever material values: the items of `part` were changed in place.
+    fn nvf_mark(&mut self, part: Range<usize>) {
         match self.dirty {
-            BufferDirtyState::Clean | BufferDirtyState::NeedsUpload => {}
-            BufferDirtyState::NeedsReserve => {
-                let capacity = self.buffer.len();
-                self.buffer.reserve(capacity, render_device);
+            // It is uploaded whole anyway.
+            BufferDirtyState::NeedsReserve | BufferDirtyState::NeedsUpload => {}
+            BufferDirtyState::Clean if !nvf_material_values() => {
                 self.dirty = BufferDirtyState::NeedsUpload;
+            }
+            BufferDirtyState::Clean => {
+                self.dirty = BufferDirtyState::NeedsParts;
+                self.nvf_parts.clear();
+                self.nvf_parts.push(part);
+            }
+            BufferDirtyState::NeedsParts => self.nvf_parts.push(part),
+        }
+    }
+
+    /// NVForever material values: uploads the changed parts alone. `false`: too much of the
+    /// buffer changed for that to be worth it, or there is no buffer; nothing was written.
+    fn nvf_write_parts(&mut self, render_queue: &RenderQueue) -> bool {
+        let (parts, item) = (&mut self.nvf_parts, size_of::<T>());
+        nvf_merge_parts(parts, NVF_PART_GAP / item);
+        let changed: usize = parts.iter().map(|part| part.len()).sum();
+        if changed * 4 > self.buffer.len() * 3 {
+            return false;
+        }
+        // A write that fails is followed by the whole buffer, which holds the same items.
+        let written = parts
+            .drain(..)
+            .all(|part| self.buffer.write_buffer_range(render_queue, part).is_ok());
+        if written {
+            UPLOADED[0].fetch_add((changed * item) as u64, Relaxed);
+        }
+        written
+    }
+
+    /// Recreates the GPU backing buffer if needed. Returns `true` when the
+    /// underlying GPU buffer was created or reallocated.
+    fn prepare(&mut self, render_device: &RenderDevice) -> bool {
+        match self.dirty {
+            BufferDirtyState::Clean
+            | BufferDirtyState::NeedsUpload
+            | BufferDirtyState::NeedsParts => false,
+            BufferDirtyState::NeedsReserve => {
+                let len = self.buffer.len();
+                let needs_alloc = len > self.buffer.capacity() || self.buffer.buffer().is_none();
+                let reallocated = if needs_alloc && len > 0 {
+                    // NVForever: grow material bindless index/data buffers geometrically
+                    // so streaming one new material per frame doesn't destroy and
+                    // recreate GPU VkBuffers and force bind group rebuilds every frame.
+                    let target = if nvf_material_slab_opt() {
+                        len.next_power_of_two().max(64)
+                    } else {
+                        len
+                    };
+                    self.buffer.reserve(target, render_device);
+                    true
+                } else {
+                    false
+                };
+                self.dirty = BufferDirtyState::NeedsUpload;
+                reallocated
             }
         }
     }
@@ -899,11 +1185,48 @@ where
     fn write(&mut self, render_device: &RenderDevice, render_queue: &RenderQueue) {
         match self.dirty {
             BufferDirtyState::Clean => {}
-            BufferDirtyState::NeedsReserve | BufferDirtyState::NeedsUpload => {
-                self.buffer.write_buffer(render_device, render_queue);
+            BufferDirtyState::NeedsReserve
+            | BufferDirtyState::NeedsUpload
+            | BufferDirtyState::NeedsParts => {
+                let whole = (self.buffer.len() * size_of::<T>()) as u64;
+                UPLOADED[1].fetch_add(whole, Relaxed);
+                if self.dirty != BufferDirtyState::NeedsParts || !self.nvf_write_parts(render_queue)
+                {
+                    self.buffer.write_buffer(render_device, render_queue);
+                    UPLOADED[0].fetch_add(whole, Relaxed);
+                }
+                self.nvf_parts.clear();
                 self.dirty = BufferDirtyState::Clean;
             }
         }
+    }
+}
+
+/// NVForever material values: sorts the changed `parts` of a buffer and joins those with no
+/// more than `gap` items between them.
+fn nvf_merge_parts(parts: &mut Vec<Range<usize>>, gap: usize) {
+    parts.sort_unstable_by_key(|part| part.start);
+    parts.dedup_by(|next, kept| {
+        let near = next.start <= kept.end + gap;
+        if near {
+            kept.end = kept.end.max(next.end);
+        }
+        near
+    });
+}
+
+// Slabs without partially bound arrays still need the full fallback padding.
+// Splitting those only increases descriptor work. Leave small device limits,
+// standard materials, invalid overrides and unrequested configurations alone.
+fn nvf_opaque_limit(capacity: u32, partial: bool, requested: Option<&str>) -> u32 {
+    if !partial || capacity != 512 {
+        return capacity;
+    }
+    match requested.map(str::trim) {
+        Some("128") => 128,
+        Some("256") => 256,
+        Some("384") => 384,
+        _ => capacity,
     }
 }
 
@@ -936,15 +1259,26 @@ impl MaterialBindGroupBindlessAllocator {
             })
             .collect();
 
+        let slab_capacity = slab_capacity
+            .expect("Non-bindless materials should use the non-bindless allocator")
+            .resolve();
+        let nvf_partial_arrays = render_device
+            .features()
+            .contains(WgpuFeatures::PARTIALLY_BOUND_BINDING_ARRAY);
+        let nvf_opaque_limit = nvf_opaque_limit(
+            slab_capacity,
+            nvf_partial_arrays,
+            std::env::var("NVF_OPAQUE_SLAB_LIMIT").ok().as_deref(),
+        );
         MaterialBindGroupBindlessAllocator {
             label,
             slabs: vec![],
             bind_group_layout,
             bindless_descriptor,
             fallback_buffers,
-            slab_capacity: slab_capacity
-                .expect("Non-bindless materials should use the non-bindless allocator")
-                .resolve(),
+            slab_capacity,
+            nvf_opaque_limit,
+            nvf_partial_arrays,
         }
     }
 
@@ -956,13 +1290,24 @@ impl MaterialBindGroupBindlessAllocator {
     ///
     /// This function can't fail. If all slabs are full, then a new slab is
     /// created, and the material is allocated into it.
-    fn allocate_unprepared(
+    fn allocate_unprepared_in_pool(
         &mut self,
         unprepared_bind_group: &mut BindGroupBuilder,
+        pool: u8,
     ) -> MaterialBindingId {
+        // Pool zero contains opaque materials when phase pooling is enabled.
+        // Keep the alpha mask and transparent pools together for draw ordering.
+        let limit = if pool == 0 {
+            self.nvf_opaque_limit
+        } else {
+            self.slab_capacity
+        };
         for (slab_index, slab) in self.slabs.iter_mut().enumerate() {
+            if slab.pool != pool {
+                continue;
+            }
             trace!("Trying to allocate in slab {}", slab_index);
-            if let Ok(slot) = slab.try_allocate(unprepared_bind_group, self.slab_capacity) {
+            if let Ok(slot) = slab.try_allocate(unprepared_bind_group, limit) {
                 return MaterialBindingId {
                     group: MaterialBindGroupIndex(slab_index as u32),
                     slot,
@@ -971,15 +1316,17 @@ impl MaterialBindGroupBindlessAllocator {
         }
 
         let group = MaterialBindGroupIndex(self.slabs.len() as u32);
-        self.slabs
-            .push(MaterialBindlessSlab::new(&self.bindless_descriptor));
+        self.slabs.push(MaterialBindlessSlab::new_in_pool(
+            &self.bindless_descriptor,
+            pool,
+        ));
 
         // Allocate into the newly-pushed slab.
         let Ok(slot) = self
             .slabs
             .last_mut()
             .expect("We just pushed a slab")
-            .try_allocate(unprepared_bind_group, self.slab_capacity)
+            .try_allocate(unprepared_bind_group, limit)
         else {
             panic!("An allocation into an empty slab should always succeed")
         };
@@ -1001,6 +1348,20 @@ impl MaterialBindGroupBindlessAllocator {
             .get_mut(existing_binding_id.group.0 as usize)
             .is_some_and(|slab| {
                 slab.try_update_data(existing_binding_id.slot, unprepared_bind_group)
+            })
+    }
+
+    fn try_update_data_in_pool(
+        &mut self,
+        existing_binding_id: MaterialBindingId,
+        unprepared_bind_group: &mut BindGroupBuilder,
+        pool: u8,
+    ) -> bool {
+        self.slabs
+            .get_mut(existing_binding_id.group.0 as usize)
+            .is_some_and(|slab| {
+                slab.pool == pool
+                    && slab.try_update_data(existing_binding_id.slot, unprepared_bind_group)
             })
     }
 
@@ -1088,6 +1449,45 @@ impl MaterialBindlessSlab {
         // empty slab takes any material (see below), so it has no such limit.
         let room = (self.allocated_resource_count > 0)
             .then(|| slot_capacity.saturating_sub(self.allocated_resource_count));
+        if nvf_material_bindless_fast() {
+            let Some(needed_free_slots) =
+                self.check_allocation_fast(&unprepared_bind_group.binding_resources, room)
+            else {
+                return Err(());
+            };
+            if self.allocated_resource_count > 0
+                && self.allocated_resource_count + needed_free_slots > slot_capacity
+            {
+                trace!("Slab is full, can't allocate");
+                return Err(());
+            }
+
+            let slot = match self.free_slots.pop() {
+                Some(slot) => slot,
+                None => {
+                    if self.live_allocation_count > 0xFFFF {
+                        trace!("Slab material bind group slot would overflow, can't allocate");
+                        return Err(());
+                    }
+                    MaterialBindGroupSlot(self.live_allocation_count)
+                }
+            };
+
+            self.live_allocation_count += 1;
+
+            let resources_changed = needed_free_slots > 0;
+            let allocated_resource_slots = self.insert_resources_fast(unprepared_bind_group);
+
+            for bindless_index_table in &mut self.bindless_index_tables {
+                bindless_index_table.set_pairs(slot, &allocated_resource_slots);
+            }
+
+            if resources_changed || !nvf_material_slab_opt() {
+                self.bind_group = None;
+            }
+
+            return Ok(slot);
+        }
         let Some(allocation_candidate) =
             self.check_allocation(&unprepared_bind_group.binding_resources, room)
         else {
@@ -1128,6 +1528,7 @@ impl MaterialBindlessSlab {
         self.live_allocation_count += 1;
 
         // Insert the resources into the binding arrays.
+        let resources_changed = allocation_candidate.needed_free_slots > 0;
         let allocated_resource_slots =
             self.insert_resources(unprepared_bind_group, allocation_candidate);
 
@@ -1136,8 +1537,12 @@ impl MaterialBindlessSlab {
             bindless_index_table.set(slot, &allocated_resource_slots);
         }
 
-        // Invalidate the cached bind group.
-        self.bind_group = None;
+        // Invalidate the cached bind group when binding arrays changed (or when
+        // geometric buffer reuse is disabled; `prepare` also invalidates if any
+        // index table or data buffer had to reallocate its backing VkBuffer).
+        if resources_changed || !nvf_material_slab_opt() {
+            self.bind_group = None;
+        }
 
         Ok(slot)
     }
@@ -1180,6 +1585,258 @@ impl MaterialBindlessSlab {
         }
 
         true
+    }
+
+    /// Fast path for [`Self::check_allocation`]: counts needed free slots
+    /// without allocating a `pre_existing_resources` map and caches consecutive
+    /// identical texture/sampler lookups (common for padded bindless palettes).
+    fn check_allocation_fast(
+        &self,
+        unprepared_binding_resources: &UnpreparedBindingResources,
+        room: Option<u32>,
+    ) -> Option<u32> {
+        let mut needed_free_slots: u32 = 0;
+        let mut missing: HashSet<BindingResourceId> = HashSet::default();
+        let mut last_tex: Option<(
+            BindlessResourceType,
+            &MaterialBindlessBindingArray<TextureView>,
+            BindingResourceId,
+        )> = None;
+        let mut last_sampler: Option<(
+            BindlessResourceType,
+            &MaterialBindlessBindingArray<Sampler>,
+            BindingResourceId,
+        )> = None;
+
+        for &(bindless_index, ref unprepared_binding_resource) in
+            unprepared_binding_resources.iter()
+        {
+            if room.is_some_and(|room| needed_free_slots > room) {
+                return None;
+            }
+            let bindless_index = BindlessIndex(bindless_index);
+            match *unprepared_binding_resource {
+                UnpreparedBindingResource::Buffer(ref buffer) => {
+                    let Some(binding_array) = self.buffers.get(&bindless_index) else {
+                        error!(
+                            "Binding array wasn't present for buffer at index {:?}",
+                            bindless_index
+                        );
+                        return None;
+                    };
+                    let id = BindingResourceId::Buffer(buffer.id());
+                    if binding_array.find(id).is_none() && missing.insert(id) {
+                        needed_free_slots += 1;
+                    }
+                }
+
+                UnpreparedBindingResource::ShaderBuffer(ref shader_buffer) => {
+                    let Some(binding_array) = self.shader_buffers.get(&bindless_index) else {
+                        error!(
+                            "Binding array wasn't present for shader buffer at index {:?}",
+                            bindless_index
+                        );
+                        return None;
+                    };
+                    let id = BindingResourceId::ShaderBuffer(shader_buffer.id());
+                    if binding_array.find(id).is_none() && missing.insert(id) {
+                        needed_free_slots += 1;
+                    }
+                }
+
+                UnpreparedBindingResource::Data(_) => {}
+
+                UnpreparedBindingResource::TextureView(
+                    texture_view_dimension,
+                    ref texture_view,
+                ) => {
+                    let bindless_resource_type = BindlessResourceType::from(texture_view_dimension);
+                    let id =
+                        BindingResourceId::TextureView(texture_view_dimension, texture_view.id());
+                    let array = match last_tex {
+                        Some((cached_type, array, cached_id))
+                            if cached_type == bindless_resource_type =>
+                        {
+                            if cached_id == id {
+                                continue;
+                            }
+                            array
+                        }
+                        _ => self
+                            .textures
+                            .get(&bindless_resource_type)
+                            .expect("Missing binding array for texture"),
+                    };
+                    if array.find(id).is_none() && missing.insert(id) {
+                        needed_free_slots += 1;
+                    }
+                    last_tex = Some((bindless_resource_type, array, id));
+                }
+
+                UnpreparedBindingResource::Sampler(sampler_binding_type, ref sampler) => {
+                    let bindless_resource_type = BindlessResourceType::from(sampler_binding_type);
+                    let id = BindingResourceId::Sampler(sampler.id());
+                    let array = match last_sampler {
+                        Some((cached_type, array, cached_id))
+                            if cached_type == bindless_resource_type =>
+                        {
+                            if cached_id == id {
+                                continue;
+                            }
+                            array
+                        }
+                        _ => self
+                            .samplers
+                            .get(&bindless_resource_type)
+                            .expect("Missing binding array for sampler"),
+                    };
+                    if array.find(id).is_none() && missing.insert(id) {
+                        needed_free_slots += 1;
+                    }
+                    last_sampler = Some((bindless_resource_type, array, id));
+                }
+            }
+        }
+
+        Some(needed_free_slots)
+    }
+
+    /// Fast path for [`Self::insert_resources`]: single-probe `insert_or_bump`,
+    /// run-length batching of consecutive textures/samplers (1 HashMap lookup per
+    /// run + 1-entry cache skipping HashMap probes and `Arc` clones for repeated
+    /// fallback resources), and a flat `Vec` instead of a per-material `HashMap`.
+    fn insert_resources_fast(
+        &mut self,
+        unprepared_bind_group: &BindGroupBuilder,
+    ) -> Vec<(BindlessIndex, u32)> {
+        let resources = &unprepared_bind_group.binding_resources.0;
+        let mut allocated_resource_slots = Vec::with_capacity(resources.len());
+        let mut idx = 0usize;
+
+        while idx < resources.len() {
+            let (raw_index, ref unprepared_binding_resource) = resources[idx];
+            let bindless_index = BindlessIndex(raw_index);
+            match unprepared_binding_resource {
+                UnpreparedBindingResource::Buffer(buffer) => {
+                    let binding_resource_id = BindingResourceId::Buffer(buffer.id());
+                    let array = self
+                        .buffers
+                        .get_mut(&bindless_index)
+                        .expect("Buffer binding array should exist");
+                    let (slot, fresh) = array.insert_or_bump(binding_resource_id, buffer);
+                    allocated_resource_slots.push((bindless_index, slot));
+                    if fresh {
+                        self.allocated_resource_count += 1;
+                    }
+                    idx += 1;
+                }
+
+                UnpreparedBindingResource::ShaderBuffer(shader_buffer) => {
+                    let binding_resource_id =
+                        BindingResourceId::ShaderBuffer(shader_buffer.id());
+                    let array = self
+                        .shader_buffers
+                        .get_mut(&bindless_index)
+                        .expect("Shader buffer binding array should exist");
+                    let (slot, fresh) = array.insert_or_bump(binding_resource_id, shader_buffer);
+                    allocated_resource_slots.push((bindless_index, slot));
+                    if fresh {
+                        self.allocated_resource_count += 1;
+                    }
+                    idx += 1;
+                }
+
+                UnpreparedBindingResource::Data(data_range) => {
+                    let slot = self
+                        .data_buffers
+                        .get_mut(&bindless_index)
+                        .expect("Data buffer binding array should exist")
+                        .insert(
+                            &unprepared_bind_group.data_buffer
+                                [(data_range.start as usize)..(data_range.end as usize)],
+                        );
+                    allocated_resource_slots.push((bindless_index, slot));
+                    idx += 1;
+                }
+
+                UnpreparedBindingResource::TextureView(texture_view_dimension, _) => {
+                    let bindless_resource_type =
+                        BindlessResourceType::from(*texture_view_dimension);
+                    let array = self
+                        .textures
+                        .get_mut(&bindless_resource_type)
+                        .expect("Texture array should exist");
+                    let mut last: Option<(BindingResourceId, u32)> = None;
+                    while idx < resources.len() {
+                        let (next_raw_index, ref next_resource) = resources[idx];
+                        let UnpreparedBindingResource::TextureView(next_dim, ref texture_view) =
+                            *next_resource
+                        else {
+                            break;
+                        };
+                        if BindlessResourceType::from(next_dim) != bindless_resource_type {
+                            break;
+                        }
+                        let id = BindingResourceId::TextureView(next_dim, texture_view.id());
+                        let (slot, fresh) = match last {
+                            Some((cached_id, cached_slot)) if cached_id == id => {
+                                array.bump_existing_slot(cached_slot);
+                                (cached_slot, false)
+                            }
+                            _ => {
+                                let (slot, fresh) = array.insert_or_bump(id, texture_view);
+                                last = Some((id, slot));
+                                (slot, fresh)
+                            }
+                        };
+                        allocated_resource_slots.push((BindlessIndex(next_raw_index), slot));
+                        if fresh {
+                            self.allocated_resource_count += 1;
+                        }
+                        idx += 1;
+                    }
+                }
+
+                UnpreparedBindingResource::Sampler(sampler_binding_type, _) => {
+                    let bindless_resource_type = BindlessResourceType::from(*sampler_binding_type);
+                    let array = self
+                        .samplers
+                        .get_mut(&bindless_resource_type)
+                        .expect("Sampler should exist");
+                    let mut last: Option<(BindingResourceId, u32)> = None;
+                    while idx < resources.len() {
+                        let (next_raw_index, ref next_resource) = resources[idx];
+                        let UnpreparedBindingResource::Sampler(next_type, ref sampler) =
+                            *next_resource
+                        else {
+                            break;
+                        };
+                        if BindlessResourceType::from(next_type) != bindless_resource_type {
+                            break;
+                        }
+                        let id = BindingResourceId::Sampler(sampler.id());
+                        let (slot, fresh) = match last {
+                            Some((cached_id, cached_slot)) if cached_id == id => {
+                                array.bump_existing_slot(cached_slot);
+                                (cached_slot, false)
+                            }
+                            _ => {
+                                let (slot, fresh) = array.insert_or_bump(id, sampler);
+                                last = Some((id, slot));
+                                (slot, fresh)
+                            }
+                        };
+                        allocated_resource_slots.push((BindlessIndex(next_raw_index), slot));
+                        if fresh {
+                            self.allocated_resource_count += 1;
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        }
+
+        allocated_resource_slots
     }
 
     /// Gathers the information needed to determine whether the given unprepared
@@ -1420,69 +2077,191 @@ impl MaterialBindlessSlab {
     /// Removes the material allocated in the given slot, with the given
     /// descriptor, from this slab.
     fn free(&mut self, slot: MaterialBindGroupSlot, bindless_descriptor: &BindlessDescriptor) {
-        // Loop through each binding.
-        for (bindless_index, bindless_resource_type) in
-            bindless_descriptor.resources.iter().enumerate()
-        {
-            let bindless_index = BindlessIndex::from(bindless_index as u32);
-            let Some(bindless_index_table) = self.get_bindless_index_table(bindless_index) else {
-                continue;
-            };
-            let Some(bindless_binding) = bindless_index_table.get_binding(slot, bindless_index)
-            else {
-                continue;
-            };
-
-            // Free the binding. If the resource in question was anything other
-            // than a data buffer, then it has a reference count and
-            // consequently we need to decrement it.
-            let decrement_allocated_resource_count = match *bindless_resource_type {
-                BindlessResourceType::None => false,
-                BindlessResourceType::Buffer => self
-                    .buffers
-                    .get_mut(&bindless_index)
-                    .expect("Buffer should exist with that bindless index")
-                    .remove(bindless_binding),
-                BindlessResourceType::ShaderBuffer => self
-                    .shader_buffers
-                    .get_mut(&bindless_index)
-                    .expect("Shader buffer should exist with that bindless index")
-                    .remove(bindless_binding),
-                BindlessResourceType::DataBuffer => {
-                    self.data_buffers
-                        .get_mut(&bindless_index)
-                        .expect("Data buffer should exist with that bindless index")
-                        .remove(bindless_binding);
-                    false
+        let mut resources_changed = false;
+        if nvf_material_bindless_fast() {
+            let resources = &bindless_descriptor.resources;
+            let mut idx = 0usize;
+            let mut table_idx = 0usize;
+            while idx < resources.len() {
+                let bindless_index = BindlessIndex::from(idx as u32);
+                while table_idx < self.bindless_index_tables.len()
+                    && self.bindless_index_tables[table_idx].index_range.end <= bindless_index
+                {
+                    table_idx += 1;
                 }
-                BindlessResourceType::SamplerFiltering
-                | BindlessResourceType::SamplerNonFiltering
-                | BindlessResourceType::SamplerComparison => self
-                    .samplers
-                    .get_mut(bindless_resource_type)
-                    .expect("Sampler array should exist")
-                    .remove(bindless_binding),
-                BindlessResourceType::Texture1d
-                | BindlessResourceType::Texture2d
-                | BindlessResourceType::Texture2dArray
-                | BindlessResourceType::Texture3d
-                | BindlessResourceType::TextureCube
-                | BindlessResourceType::TextureCubeArray => self
-                    .textures
-                    .get_mut(bindless_resource_type)
-                    .expect("Texture array should exist")
-                    .remove(bindless_binding),
-            };
+                let Some(bindless_index_table) = self.bindless_index_tables.get(table_idx) else {
+                    break;
+                };
+                if bindless_index < bindless_index_table.index_range.start {
+                    idx = (*bindless_index_table.index_range.start as usize).min(resources.len());
+                    continue;
+                }
 
-            // If the slot is now free, decrement the allocated resource
-            // count.
-            if decrement_allocated_resource_count {
-                self.allocated_resource_count -= 1;
+                let rtype = resources[idx];
+                match rtype {
+                    BindlessResourceType::None => {
+                        idx += 1;
+                    }
+                    BindlessResourceType::Texture1d
+                    | BindlessResourceType::Texture2d
+                    | BindlessResourceType::Texture2dArray
+                    | BindlessResourceType::Texture3d
+                    | BindlessResourceType::TextureCube
+                    | BindlessResourceType::TextureCubeArray => {
+                        let array = self
+                            .textures
+                            .get_mut(&rtype)
+                            .expect("Texture array should exist");
+                        let table_end =
+                            (*bindless_index_table.index_range.end as usize).min(resources.len());
+                        while idx < table_end && resources[idx] == rtype {
+                            if let Some(bindless_binding) = bindless_index_table
+                                .get_binding(slot, BindlessIndex::from(idx as u32))
+                            {
+                                if array.remove(bindless_binding) {
+                                    self.allocated_resource_count -= 1;
+                                    resources_changed = true;
+                                }
+                            }
+                            idx += 1;
+                        }
+                    }
+                    BindlessResourceType::SamplerFiltering
+                    | BindlessResourceType::SamplerNonFiltering
+                    | BindlessResourceType::SamplerComparison => {
+                        let array = self
+                            .samplers
+                            .get_mut(&rtype)
+                            .expect("Sampler array should exist");
+                        let table_end =
+                            (*bindless_index_table.index_range.end as usize).min(resources.len());
+                        while idx < table_end && resources[idx] == rtype {
+                            if let Some(bindless_binding) = bindless_index_table
+                                .get_binding(slot, BindlessIndex::from(idx as u32))
+                            {
+                                if array.remove(bindless_binding) {
+                                    self.allocated_resource_count -= 1;
+                                    resources_changed = true;
+                                }
+                            }
+                            idx += 1;
+                        }
+                    }
+                    BindlessResourceType::Buffer => {
+                        if let Some(bindless_binding) =
+                            bindless_index_table.get_binding(slot, bindless_index)
+                        {
+                            if self
+                                .buffers
+                                .get_mut(&bindless_index)
+                                .expect("Buffer should exist with that bindless index")
+                                .remove(bindless_binding)
+                            {
+                                self.allocated_resource_count -= 1;
+                                resources_changed = true;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    BindlessResourceType::ShaderBuffer => {
+                        if let Some(bindless_binding) =
+                            bindless_index_table.get_binding(slot, bindless_index)
+                        {
+                            if self
+                                .shader_buffers
+                                .get_mut(&bindless_index)
+                                .expect("Shader buffer should exist with that bindless index")
+                                .remove(bindless_binding)
+                            {
+                                self.allocated_resource_count -= 1;
+                                resources_changed = true;
+                            }
+                        }
+                        idx += 1;
+                    }
+                    BindlessResourceType::DataBuffer => {
+                        if let Some(bindless_binding) =
+                            bindless_index_table.get_binding(slot, bindless_index)
+                        {
+                            self.data_buffers
+                                .get_mut(&bindless_index)
+                                .expect("Data buffer should exist with that bindless index")
+                                .remove(bindless_binding);
+                        }
+                        idx += 1;
+                    }
+                }
+            }
+        } else {
+            // Loop through each binding.
+            for (bindless_index, bindless_resource_type) in
+                bindless_descriptor.resources.iter().enumerate()
+            {
+                let bindless_index = BindlessIndex::from(bindless_index as u32);
+                let Some(bindless_index_table) = self.get_bindless_index_table(bindless_index)
+                else {
+                    continue;
+                };
+                let Some(bindless_binding) = bindless_index_table.get_binding(slot, bindless_index)
+                else {
+                    continue;
+                };
+
+                // Free the binding. If the resource in question was anything other
+                // than a data buffer, then it has a reference count and
+                // consequently we need to decrement it.
+                let decrement_allocated_resource_count = match *bindless_resource_type {
+                    BindlessResourceType::None => false,
+                    BindlessResourceType::Buffer => self
+                        .buffers
+                        .get_mut(&bindless_index)
+                        .expect("Buffer should exist with that bindless index")
+                        .remove(bindless_binding),
+                    BindlessResourceType::ShaderBuffer => self
+                        .shader_buffers
+                        .get_mut(&bindless_index)
+                        .expect("Shader buffer should exist with that bindless index")
+                        .remove(bindless_binding),
+                    BindlessResourceType::DataBuffer => {
+                        self.data_buffers
+                            .get_mut(&bindless_index)
+                            .expect("Data buffer should exist with that bindless index")
+                            .remove(bindless_binding);
+                        false
+                    }
+                    BindlessResourceType::SamplerFiltering
+                    | BindlessResourceType::SamplerNonFiltering
+                    | BindlessResourceType::SamplerComparison => self
+                        .samplers
+                        .get_mut(bindless_resource_type)
+                        .expect("Sampler array should exist")
+                        .remove(bindless_binding),
+                    BindlessResourceType::Texture1d
+                    | BindlessResourceType::Texture2d
+                    | BindlessResourceType::Texture2dArray
+                    | BindlessResourceType::Texture3d
+                    | BindlessResourceType::TextureCube
+                    | BindlessResourceType::TextureCubeArray => self
+                        .textures
+                        .get_mut(bindless_resource_type)
+                        .expect("Texture array should exist")
+                        .remove(bindless_binding),
+                };
+
+                // If the slot is now free, decrement the allocated resource
+                // count.
+                if decrement_allocated_resource_count {
+                    self.allocated_resource_count -= 1;
+                    resources_changed = true;
+                }
             }
         }
 
-        // Invalidate the cached bind group.
-        self.bind_group = None;
+        // Invalidate the cached bind group only when a binding array entry was
+        // actually vacated (refcount reached zero).
+        if resources_changed || !nvf_material_slab_opt() {
+            self.bind_group = None;
+        }
 
         // Release the slot ID.
         self.free_slots.push(slot);
@@ -1523,6 +2302,15 @@ impl MaterialBindlessSlab {
         bind_group_slot: MaterialBindGroupSlot,
         bindless_index_table: &MaterialBindlessIndexTable,
     ) -> bool {
+        let fast = nvf_material_bindless_fast();
+        let mut last_tex_array: Option<(
+            BindlessResourceType,
+            &MaterialBindlessBindingArray<TextureView>,
+        )> = None;
+        let mut last_sampler_array: Option<(
+            BindlessResourceType,
+            &MaterialBindlessBindingArray<Sampler>,
+        )> = None;
         for (bindless_index, unprepared_binding_resource) in binding_resources.iter() {
             let bindless_index = BindlessIndex(*bindless_index);
             let binding_resource_id = BindingResourceId::from(unprepared_binding_resource);
@@ -1555,20 +2343,32 @@ impl MaterialBindlessSlab {
                         BindlessResourceType::from(*texture_view_dimension);
                     // Ignore this texture if it's not in our bindless index
                     // table.
-                    if bindless_index_table
-                        .get_binding(bind_group_slot, bindless_index)
-                        .is_some_and(|binding_index| {
-                            // Make sure that the slot references the correct
-                            // texture.
-                            !self.textures.get(&bindless_resource_type).is_some_and(
-                                |binding_array| {
-                                    binding_array
-                                        .slot_references(binding_index, binding_resource_id)
-                                },
-                            )
-                        })
+                    if let Some(binding_index) =
+                        bindless_index_table.get_binding(bind_group_slot, bindless_index)
                     {
-                        return false;
+                        let array = if fast {
+                            match last_tex_array {
+                                Some((cached_type, array))
+                                    if cached_type == bindless_resource_type =>
+                                {
+                                    Some(array)
+                                }
+                                _ => {
+                                    let arr = self.textures.get(&bindless_resource_type);
+                                    if let Some(arr) = arr {
+                                        last_tex_array = Some((bindless_resource_type, arr));
+                                    }
+                                    arr
+                                }
+                            }
+                        } else {
+                            self.textures.get(&bindless_resource_type)
+                        };
+                        if !array.is_some_and(|binding_array| {
+                            binding_array.slot_references(binding_index, binding_resource_id)
+                        }) {
+                            return false;
+                        }
                     }
                 }
 
@@ -1576,20 +2376,32 @@ impl MaterialBindlessSlab {
                     let bindless_resource_type = BindlessResourceType::from(*sampler_binding_type);
                     // Ignore this sampler if it's not in our bindless index
                     // table.
-                    if bindless_index_table
-                        .get_binding(bind_group_slot, bindless_index)
-                        .is_some_and(|binding_index| {
-                            // Make sure that the slot references the correct
-                            // sampler.
-                            !self.samplers.get(&bindless_resource_type).is_some_and(
-                                |binding_array| {
-                                    binding_array
-                                        .slot_references(binding_index, binding_resource_id)
-                                },
-                            )
-                        })
+                    if let Some(binding_index) =
+                        bindless_index_table.get_binding(bind_group_slot, bindless_index)
                     {
-                        return false;
+                        let array = if fast {
+                            match last_sampler_array {
+                                Some((cached_type, array))
+                                    if cached_type == bindless_resource_type =>
+                                {
+                                    Some(array)
+                                }
+                                _ => {
+                                    let arr = self.samplers.get(&bindless_resource_type);
+                                    if let Some(arr) = arr {
+                                        last_sampler_array = Some((bindless_resource_type, arr));
+                                    }
+                                    arr
+                                }
+                            }
+                        } else {
+                            self.samplers.get(&bindless_resource_type)
+                        };
+                        if !array.is_some_and(|binding_array| {
+                            binding_array.slot_references(binding_index, binding_resource_id)
+                        }) {
+                            return false;
+                        }
                     }
                 }
 
@@ -1673,13 +2485,18 @@ impl MaterialBindlessSlab {
         self.invalidate_bind_group_for_changed_shader_buffers_if_needed(changed_shader_buffers);
 
         // Create the bindless index table buffers if needed.
+        let mut buffer_reallocated = false;
         for bindless_index_table in &mut self.bindless_index_tables {
-            bindless_index_table.buffer.prepare(render_device);
+            buffer_reallocated |= bindless_index_table.buffer.prepare(render_device);
         }
 
         // Create any data buffers we were managing if necessary.
         for data_buffer in self.data_buffers.values_mut() {
-            data_buffer.buffer.prepare(render_device);
+            buffer_reallocated |= data_buffer.buffer.prepare(render_device);
+        }
+
+        if buffer_reallocated {
+            self.bind_group = None;
         }
 
         // Create the bind group if needed.
@@ -2211,6 +3028,51 @@ where
         }
     }
 
+    /// Inserts a bindless resource into a binding array in a single lookup,
+    /// cloning `resource` only when it is not already present. Returns
+    /// `(slot, is_fresh)`.
+    fn insert_or_bump(
+        &mut self,
+        binding_resource_id: BindingResourceId,
+        resource: &R,
+    ) -> (u32, bool)
+    where
+        R: Clone,
+    {
+        match self.resource_to_slot.entry(binding_resource_id) {
+            Entry::Occupied(o) => {
+                let slot = *o.get();
+                self.bindings[slot as usize]
+                    .as_mut()
+                    .expect("A slot in the resource_to_slot map should have a value")
+                    .ref_count += 1;
+                (slot, false)
+            }
+            Entry::Vacant(v) => {
+                let slot = self.free_slots.pop().unwrap_or(self.len);
+                v.insert(slot);
+
+                if self.bindings.len() < slot as usize + 1 {
+                    self.bindings.resize_with(slot as usize + 1, || None);
+                }
+                debug_assert!(self.bindings[slot as usize].is_none());
+                self.bindings[slot as usize] = Some(MaterialBindlessBinding::new(resource.clone()));
+
+                self.len += 1;
+                (slot, true)
+            }
+        }
+    }
+
+    /// Increments the reference count of an already-located slot directly.
+    #[inline]
+    fn bump_existing_slot(&mut self, slot: u32) {
+        self.bindings[slot as usize]
+            .as_mut()
+            .expect("A cached slot in the binding array should have a value")
+            .ref_count += 1;
+    }
+
     /// Removes a reference to an object from the slot.
     ///
     /// If the reference count dropped to 0 and the object was freed, this
@@ -2319,7 +3181,12 @@ impl MaterialBindlessSlab {
     /// bindless descriptor.
     ///
     /// We use this when no existing slab could hold a material to be allocated.
+    #[cfg(test)]
     fn new(bindless_descriptor: &BindlessDescriptor) -> MaterialBindlessSlab {
+        Self::new_in_pool(bindless_descriptor, 0)
+    }
+
+    fn new_in_pool(bindless_descriptor: &BindlessDescriptor, pool: u8) -> MaterialBindlessSlab {
         let mut buffers = HashMap::default();
         let mut samplers = HashMap::default();
         let mut textures = HashMap::default();
@@ -2434,6 +3301,7 @@ impl MaterialBindlessSlab {
             free_slots: vec![],
             live_allocation_count: 0,
             allocated_resource_count: 0,
+            pool,
         }
     }
 }
@@ -2483,6 +3351,99 @@ impl MaterialBindGroupNonBindlessAllocator {
             bind_groups: vec![],
             to_prepare: HashSet::default(),
             free_indices: vec![],
+            nvf_to_write: HashSet::default(),
+        }
+    }
+
+    /// NVForever material values: puts new data into the prepared bind group
+    /// `existing_binding_id` when `new` binds the very same textures, samplers and buffers
+    /// in the same places. `false`, and nothing changed, when it does not.
+    fn nvf_try_update_data(
+        &mut self,
+        existing_binding_id: MaterialBindingId,
+        new: &BindGroupBuilder,
+    ) -> bool {
+        let group = existing_binding_id.group;
+        let Some(Some(MaterialNonBindlessAllocatedBindGroup::Prepared {
+            bind_group,
+            uniform_buffers,
+            ..
+        })) = self.bind_groups.get_mut(*group as usize)
+        else {
+            return false;
+        };
+        let old = &mut bind_group.bindings.0;
+        let new_bindings = &new.binding_resources.0;
+        let mut data_count = 0;
+        let same = old.len() == new_bindings.len()
+            && old.iter().zip(new_bindings).all(|((i, a), (j, b))| {
+                i == j
+                    && match (a, b) {
+                        (
+                            OwnedBindingResource::Buffer(a),
+                            UnpreparedBindingResource::Buffer(b),
+                        ) => a.id() == b.id(),
+                        (
+                            OwnedBindingResource::ShaderBuffer(a),
+                            UnpreparedBindingResource::ShaderBuffer(b),
+                        ) => a.id() == b.id(),
+                        (
+                            OwnedBindingResource::TextureView(kind, a),
+                            UnpreparedBindingResource::TextureView(new_kind, b),
+                        ) => kind == new_kind && a.id() == b.id(),
+                        (
+                            OwnedBindingResource::Sampler(kind, a),
+                            UnpreparedBindingResource::Sampler(new_kind, b),
+                        ) => kind == new_kind && a.id() == b.id(),
+                        (
+                            OwnedBindingResource::Data(a),
+                            UnpreparedBindingResource::Data(range),
+                        ) => {
+                            data_count += 1;
+                            a.len() == range.len() && a.len() % 4 == 0
+                        }
+                        _ => false,
+                    }
+            });
+        // A bind group the material made itself (`as_bind_group`) keeps no buffers here.
+        if !same || data_count != uniform_buffers.len() {
+            return false;
+        }
+        for ((_, old), (_, new_resource)) in old.iter_mut().zip(new_bindings) {
+            if let (
+                OwnedBindingResource::Data(old),
+                UnpreparedBindingResource::Data(range),
+            ) = (old, new_resource)
+            {
+                old.copy_from_slice(&new.data_buffer[range.start as usize..range.end as usize]);
+            }
+        }
+        self.nvf_to_write.insert(group);
+        true
+    }
+
+    /// NVForever material values: uploads the data [`Self::nvf_try_update_data`] changed. A
+    /// bind group freed or taken apart since has nothing to write, and one made anew in its
+    /// place gets the data it holds already.
+    fn nvf_write_data(&mut self, render_queue: &RenderQueue) {
+        for group in self.nvf_to_write.drain() {
+            let Some(Some(MaterialNonBindlessAllocatedBindGroup::Prepared {
+                bind_group,
+                uniform_buffers,
+                ..
+            })) = self.bind_groups.get(*group as usize)
+            else {
+                continue;
+            };
+            let data = bind_group.bindings.iter().filter_map(|(_, b)| match b {
+                OwnedBindingResource::Data(data) => Some(data),
+                _ => None,
+            });
+            for (data, buffer) in data.zip(uniform_buffers) {
+                render_queue.write_buffer(buffer, 0, data);
+                UPLOADED[0].fetch_add(data.len() as u64, Relaxed);
+                UPLOADED[1].fetch_add(data.len() as u64, Relaxed);
+            }
         }
     }
 
@@ -2790,9 +3751,8 @@ impl MaterialDataBuffer {
 
         self.buffer.values_mut()[start..end].copy_from_slice(data);
 
-        if self.buffer.dirty == BufferDirtyState::Clean {
-            self.buffer.dirty = BufferDirtyState::NeedsUpload;
-        }
+        // NVForever material values: only this row has to be uploaded.
+        self.buffer.nvf_mark(start..end);
     }
 
     /// Marks the given slot as free.
@@ -2830,8 +3790,8 @@ pub fn prepare_material_bind_groups(
 /// Uploads the contents of all buffers that the [`MaterialBindGroupAllocator`]
 /// manages to the GPU.
 ///
-/// Non-bindless allocators don't currently manage any buffers, so this method
-/// only has an effect for bindless allocators.
+/// For non-bindless allocators that is the data changed in place (NVForever material
+/// values).
 pub fn write_material_bind_group_buffers(
     mut allocators: ResMut<MaterialBindGroupAllocators>,
     render_device: Res<RenderDevice>,
@@ -2913,6 +3873,38 @@ impl RenderMaterialBindings {
     where
         M: AsBindGroup + Asset + Clone,
     {
+        self.prepare_material_in_pool(
+            material,
+            material_id,
+            material_param,
+            material_layout,
+            bind_group_allocators,
+            render_device,
+            pipeline_cache,
+            fallback_buffer,
+            shader_buffer_assets,
+            0,
+        )
+    }
+
+    /// Like [`Self::prepare_material`], but places bindless allocations into
+    /// slabs tagged with `pool`.
+    pub fn prepare_material_in_pool<M>(
+        &mut self,
+        material: &M,
+        material_id: AssetId<M>,
+        material_param: &mut SystemParamItem<'_, '_, M::Param>,
+        material_layout: &BindGroupLayoutDescriptor,
+        bind_group_allocators: &mut MaterialBindGroupAllocators,
+        render_device: &RenderDevice,
+        pipeline_cache: &PipelineCache,
+        fallback_buffer: &FallbackBuffer,
+        shader_buffer_assets: &RenderAssets<GpuShaderBuffer>,
+        pool: u8,
+    ) -> Result<MaterialBindingId, PrepareAssetError<M>>
+    where
+        M: AsBindGroup + Asset + Clone,
+    {
         let actual_material_layout = pipeline_cache.get_bind_group_layout(material_layout);
 
         // Ask the material to build the bind group.
@@ -2930,27 +3922,34 @@ impl RenderMaterialBindings {
                 match self.bindings.entry(material_id.into()) {
                     Entry::Occupied(mut occupied_entry) => {
                         // First, try a fast path. If none of the GPU resource
-                        // bindings have changed, then we can just update the
-                        // POD and don't have to update any of the bindings in
-                        // the bind group allocator.
+                        // bindings have changed and the slab pool still matches,
+                        // we can update the POD in place without reallocating.
                         let old_binding = *occupied_entry.get();
-                        if bind_group_allocator
-                            .try_update_data(old_binding, &mut self.bind_group_builder)
-                        {
+                        if bind_group_allocator.try_update_data_in_pool(
+                            old_binding,
+                            &mut self.bind_group_builder,
+                            pool,
+                        ) {
                             Ok(old_binding)
                         } else {
                             // Otherwise, fall back to the slow path. Deallocate
                             // the GPU resource bindings, and reallocate them.
                             bind_group_allocator.free(old_binding);
-                            let new_binding = bind_group_allocator
-                                .allocate_unprepared(&mut self.bind_group_builder, material_layout);
+                            let new_binding = bind_group_allocator.allocate_unprepared_in_pool(
+                                &mut self.bind_group_builder,
+                                material_layout,
+                                pool,
+                            );
                             *occupied_entry.get_mut() = new_binding;
                             Ok(new_binding)
                         }
                     }
                     Entry::Vacant(vacant_entry) => Ok(*vacant_entry.insert(
-                        bind_group_allocator
-                            .allocate_unprepared(&mut self.bind_group_builder, material_layout),
+                        bind_group_allocator.allocate_unprepared_in_pool(
+                            &mut self.bind_group_builder,
+                            material_layout,
+                            pool,
+                        ),
                     )),
                 }
             }
@@ -2988,6 +3987,51 @@ impl RenderMaterialBindings {
         // don't want to allocate here).
         self.bind_group_builder.clear();
 
+        result
+    }
+
+    /// NVForever material values: writes the numbers of `material`, which is prepared, into
+    /// its place in the slab of `pool` (or its uniform buffers), if nothing it binds has
+    /// changed: the same textures, samplers and buffers, compared one by one with those in
+    /// use. The caller has checked everything of the material that is not bound.
+    ///
+    /// `layout` is the material type's bind group layout (what upstream passes too).
+    pub fn nvf_update_values<M>(
+        &mut self,
+        material: &M,
+        material_id: AssetId<M>,
+        material_param: &mut SystemParamItem<'_, '_, M::Param>,
+        layout: &BindGroupLayout,
+        bind_group_allocators: &mut MaterialBindGroupAllocators,
+        render_device: &RenderDevice,
+        pool: u8,
+    ) -> NvfValuesUpdate
+    where
+        M: AsBindGroup + Asset,
+    {
+        let (Some(binding), Some(allocator)) = (
+            self.bindings.get(&material_id.untyped()).copied(),
+            bind_group_allocators.get_mut(&TypeId::of::<M>()),
+        ) else {
+            return NvfValuesUpdate::Refused;
+        };
+        let builder = &mut self.bind_group_builder;
+        let result =
+            match material.build_bind_group(layout, render_device, material_param, false, builder) {
+                Ok(())
+                    if builder.binding_resources.iter().any(|(_, resource)| {
+                        matches!(resource, UnpreparedBindingResource::Buffer(_))
+                    }) =>
+                {
+                    NvfValuesUpdate::Unsupported
+                }
+                Ok(()) if allocator.try_update_data_in_pool(binding, builder, pool) => {
+                    NvfValuesUpdate::Done
+                }
+                Ok(()) | Err(AsBindGroupError::RetryNextUpdate) => NvfValuesUpdate::Refused,
+                Err(_) => NvfValuesUpdate::Unsupported,
+            };
+        self.bind_group_builder.clear();
         result
     }
 
@@ -3096,6 +4140,109 @@ mod tests {
                 .create_view(&TextureViewDescriptor::default())
         }
 
+        /// NVForever material values: changed rows near one another go up in one write, and
+        /// every changed byte is in one.
+        #[test]
+        fn changed_parts_are_joined_when_near() {
+            let mut parts = vec![40..50, 0..10, 200..210, 10..20, 205..230, 40..50];
+            nvf_merge_parts(&mut parts, 20);
+            assert_eq!(parts, [0..50, 200..230]);
+            let mut parts = vec![40..50, 0..10];
+            nvf_merge_parts(&mut parts, 0);
+            assert_eq!(parts, [0..10, 40..50]);
+            nvf_merge_parts(&mut Vec::new(), 0);
+        }
+
+        /// NVForever material values: a row changed in place is all that is marked; anything
+        /// that grows the buffer sends it whole.
+        #[test]
+        fn only_changed_rows_are_marked() {
+            nvf_set_material_values(true);
+            let (device, queue) = create_dummy_device();
+            let mut data = MaterialDataBuffer::new(BindingNumber(0), 16);
+            for i in 0..64u8 {
+                assert_eq!(data.insert(&[i; 16]), u32::from(i));
+            }
+            data.buffer.prepare(&device);
+            data.buffer.write(&device, &queue);
+            assert!(data.buffer.dirty == BufferDirtyState::Clean);
+            data.set(3, &[200; 16]);
+            data.set(60, &[201; 16]);
+            data.set(3, &[202; 16]);
+            assert!(data.buffer.dirty == BufferDirtyState::NeedsParts);
+            assert_eq!(data.buffer.nvf_parts, [48..64, 960..976, 48..64]);
+            assert!(!data.buffer.prepare(&device), "no new buffer, no new bind group");
+            data.buffer.write(&device, &queue);
+            assert!(data.buffer.dirty == BufferDirtyState::Clean && data.buffer.nvf_parts.is_empty());
+            data.set(5, &[1; 16]);
+            data.insert(&[7; 16]);
+            data.set(6, &[2; 16]);
+            assert!(data.buffer.dirty == BufferDirtyState::NeedsReserve);
+            data.buffer.prepare(&device);
+            data.buffer.write(&device, &queue);
+            assert!(data.buffer.dirty == BufferDirtyState::Clean && data.buffer.nvf_parts.is_empty());
+            assert_eq!(data.buffer.values()[48..64], [202; 16]);
+        }
+
+        /// NVForever material values: a non-bindless material's numbers change in place, and
+        /// one that binds anything else is refused untouched.
+        #[test]
+        fn a_non_bindless_material_changes_its_numbers_in_place() {
+            let (device, queue) = create_dummy_device();
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let (a, b) = (view(&device), view(&device));
+            let build = |view: &TextureView, data: &[u8]| {
+                let mut m = material([view, view, view], &sampler);
+                m.binding_resources
+                    .push((4, UnpreparedBindingResource::Data(0..data.len() as u32)));
+                m.data_buffer.extend_from_slice(data);
+                m
+            };
+            let prepared = |m: BindGroupBuilder| MaterialNonBindlessAllocatedBindGroup::Prepared {
+                uniform_buffers: vec![device.create_buffer(&BufferDescriptor {
+                    label: None,
+                    size: 16,
+                    usage: BufferUsages::COPY_DST | BufferUsages::UNIFORM,
+                    mapped_at_creation: false,
+                })],
+                bind_group: PreparedBindGroup {
+                    bind_group: {
+                        let layout = device.create_bind_group_layout("test", &[]);
+                        device.create_bind_group("test", &layout, &[])
+                    },
+                    bindings: m.into_binding_resources(),
+                },
+                layout: default(),
+            };
+            let mut allocator = MaterialBindGroupNonBindlessAllocator::new("test");
+            let id = allocator.allocate(prepared(build(&a, &[1; 16])));
+            let data = |allocator: &MaterialBindGroupNonBindlessAllocator| match &allocator
+                .bind_groups[0]
+            {
+                Some(MaterialNonBindlessAllocatedBindGroup::Prepared { bind_group, .. }) => {
+                    match &bind_group.bindings[4].1 {
+                        OwnedBindingResource::Data(data) => data.0.clone(),
+                        _ => panic!("the data is last"),
+                    }
+                }
+                _ => panic!("prepared"),
+            };
+            assert!(!allocator.nvf_try_update_data(id, &build(&b, &[2; 16])), "another texture");
+            assert!(!allocator.nvf_try_update_data(id, &build(&a, &[2; 32])), "another size");
+            assert!(allocator.nvf_to_write.is_empty());
+            assert_eq!(data(&allocator), [1; 16]);
+            assert!(allocator.nvf_try_update_data(id, &build(&a, &[3; 16])));
+            assert_eq!(data(&allocator), [3; 16]);
+            assert_eq!(allocator.nvf_to_write.len(), 1);
+            allocator.nvf_write_data(&queue);
+            assert!(allocator.nvf_to_write.is_empty());
+            // Freed before the write: nothing is written, and nothing breaks.
+            assert!(allocator.nvf_try_update_data(id, &build(&a, &[4; 16])));
+            allocator.free(id);
+            allocator.nvf_write_data(&queue);
+            assert!(!allocator.nvf_try_update_data(id, &build(&a, &[5; 16])));
+        }
+
         /// A material that binds `views` at indices 0 to 2 and `sampler` at index 3.
         fn material(views: [&TextureView; 3], sampler: &Sampler) -> BindGroupBuilder {
             let mut builder = BindGroupBuilder::default();
@@ -3185,6 +4332,101 @@ mod tests {
             }
             slab.free(keeper, &descriptor);
             assert_eq!(slab.allocated_resource_count, 0);
+        }
+
+        #[test]
+        fn capacity_override_only_affects_the_512_slot_partial_layout() {
+            for (value, expected) in [
+                ("128", 128), (" 256 ", 256), ("384", 384), ("512", 512),
+                ("320", 512), ("4096", 512), ("", 512), ("0", 512),
+            ] {
+                assert_eq!(nvf_opaque_limit(512, true, Some(value)), expected);
+                assert_eq!(nvf_opaque_limit(512, false, Some(value)), 512);
+                assert_eq!(nvf_opaque_limit(64, true, Some(value)), 64);
+                assert_eq!(nvf_opaque_limit(2048, true, Some(value)), 2048);
+            }
+            assert_eq!(nvf_opaque_limit(512, true, None), 512);
+        }
+
+        #[test]
+        fn opaque_fill_limit_preserves_other_pools_and_reuses_freed_slots() {
+            let (device, _queue) = create_dummy_device();
+            let (descriptor, _) = texture_slab();
+            let mut a = MaterialBindGroupBindlessAllocator::new(
+                &device,
+                "occupancy",
+                descriptor,
+                BindGroupLayoutDescriptor::new("occupancy", &[]),
+                Some(BindlessSlabResourceLimit::Custom(16)),
+            );
+            a.nvf_opaque_limit = 2;
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let (x, y, z) = (view(&device), view(&device), view(&device));
+            let make = |v: &TextureView| material([v, v, v], &sampler);
+            let first = a.allocate_unprepared_in_pool(&mut make(&x), 0);
+            let other = a.allocate_unprepared_in_pool(&mut make(&y), 0);
+            let shared = a.allocate_unprepared_in_pool(&mut make(&x), 0);
+            assert_ne!(first.group, other.group);
+            assert_eq!(first.group, shared.group);
+            for pool in [1, 2] {
+                let x = a.allocate_unprepared_in_pool(&mut make(&x), pool);
+                let y = a.allocate_unprepared_in_pool(&mut make(&y), pool);
+                assert_eq!(x.group, y.group);
+                assert_ne!(x.group, first.group);
+            }
+            a.free(first);
+            a.free(shared);
+            let replaced = a.allocate_unprepared_in_pool(&mut make(&z), 0);
+            assert_eq!(replaced.group, first.group);
+            assert_eq!(a.slab_capacity, 16);
+        }
+
+        #[test]
+        fn phase_pools_keep_slabs_separate_and_migrate_on_pool_change() {
+            let (device, _queue) = create_dummy_device();
+            let (descriptor, _) = texture_slab();
+            let layout = BindGroupLayoutDescriptor::new("test_pooled", &[]);
+            let mut allocator = MaterialBindGroupBindlessAllocator::new(
+                &device,
+                "test_pooled",
+                descriptor,
+                layout,
+                Some(BindlessSlabResourceLimit::Custom(16)),
+            );
+            let sampler = device.create_sampler(&SamplerDescriptor::default());
+            let (a, b, c) = (view(&device), view(&device), view(&device));
+
+            // Pool 0, 1, 2 allocate into distinct slabs even with plenty of capacity.
+            let id_opaque = allocator.allocate_unprepared_in_pool(&mut material([&a, &a, &a], &sampler), 0);
+            let id_mask = allocator.allocate_unprepared_in_pool(&mut material([&b, &b, &b], &sampler), 1);
+            let id_trans = allocator.allocate_unprepared_in_pool(&mut material([&c, &c, &c], &sampler), 2);
+            assert_eq!(id_opaque.group.0, 0);
+            assert_eq!(id_mask.group.0, 1);
+            assert_eq!(id_trans.group.0, 2);
+            assert_eq!(allocator.slabs.len(), 3);
+
+            // Second allocation in pool 2 reuses slab 2, not slab 0.
+            let id_trans2 = allocator.allocate_unprepared_in_pool(&mut material([&a, &b, &c], &sampler), 2);
+            assert_eq!(id_trans2.group.0, 2);
+            assert_eq!(allocator.slabs.len(), 3);
+
+            // try_update_data_in_pool succeeds when pool matches and rejects pool mismatch.
+            assert!(allocator.try_update_data_in_pool(
+                id_opaque,
+                &mut material([&a, &a, &a], &sampler),
+                0
+            ));
+            assert!(!allocator.try_update_data_in_pool(
+                id_opaque,
+                &mut material([&a, &a, &a], &sampler),
+                2
+            ));
+
+            // Freeing and reallocating into pool 2 migrates the material cleanly.
+            allocator.free(id_opaque);
+            assert_eq!(allocator.slabs[0].live_allocation_count, 0);
+            let migrated = allocator.allocate_unprepared_in_pool(&mut material([&a, &a, &a], &sampler), 2);
+            assert_eq!(migrated.group.0, 2);
         }
 
         // NVForever texture view swap (GPU-free, as above).

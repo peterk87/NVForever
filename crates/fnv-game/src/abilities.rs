@@ -27,7 +27,8 @@
 //!   years, takes Perception only while the head is crippled [hypothesis: as the
 //!   abilities'; docs/spec-notes/crippled-limbs.md §2].
 
-use crate::game::Game;
+use fnv_sim::form::FormSet;
+use crate::game::{mix64, Game};
 
 /// The keys of the session's cached actor-effect lists (`OtherState::jip8.actor_effects`,
 /// `OtherState::generic` code 6), by the source each resolves to: a plugin form's key
@@ -40,6 +41,62 @@ pub struct SploKeys {
 }
 use fnv_sim::form::{FormId, FormMap};
 use std::collections::BTreeSet;
+
+/// Dirty-gate key for [`Game::sync_loaded_actor_effects`] [design].
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct EffectsSyncKey {
+    world_id: u64,
+    moved_rev: u64,
+    cell_or_base_rev: u64,
+    presence_serial: u64,
+    equipped_rev: u64,
+    ref_levels_rev: u64,
+    list_player_level: u16,
+    no_lock_zones: bool,
+    extra_rev: u64,
+    field_overrides_rev: u64,
+    state_fp: u64,
+}
+
+impl EffectsSyncKey {
+    /// Whether all but what `RefExtra` holds is the same.
+    fn same_but_extras(&self, other: &Self) -> bool {
+        *self == Self { extra_rev: self.extra_rev, ..other.clone() }
+    }
+}
+
+pub(crate) struct EffectsSyncCache {
+    key: EffectsSyncKey,
+    loaded_cells: BTreeSet<FormId>,
+    /// What the key does not hold may have changed: a perk's conditions.
+    again: bool,
+    /// What the last sync over every actor went by, while it stands.
+    all: Option<EveryActorsEffects>,
+}
+
+impl EffectsSyncCache {
+    pub(crate) fn ask_again(&mut self) {
+        self.again = true;
+    }
+}
+
+/// A sync over every loaded actor, kept so that the next ones look only at the actors
+/// written to since and at those whose perks may give something else now. Every actor was
+/// gone over in every frame before, 26 of the 39 µs this took [measured: a save in
+/// Goodsprings, main thread, a test machine].
+struct EveryActorsEffects {
+    actors: BTreeSet<FormId>,
+    /// Those of them, but the player, whose perks were asked.
+    perks: BTreeSet<FormId>,
+    abilities: ActiveAbilitiesMap,
+    worn: ActiveWornMap,
+    /// How many syncs went by this.
+    used: u32,
+}
+
+/// After this many syncs over the actors written to comes one over every actor, so that
+/// nothing can be missed for longer [design].
+const SYNCS_BETWEEN_ALL: u32 = 30;
 
 type ActiveAbilitiesMap = FormMap<Vec<FormId>>;
 type ActiveWornMap = FormMap<Vec<(FormId, FormId)>>;
@@ -642,7 +699,7 @@ impl Game<'_> {
         if self.data.sig(orig) == Some(*b"ARMO") && previous != effect {
             let clones: Vec<FormId> = self.extra.values().flat_map(|x| x.worn_dispelled.iter().copied()).collect();
             let key = "EITM/".to_string();
-            let matching: std::collections::HashSet<FormId> = clones
+            let matching: FormSet = clones
                 .into_iter()
                 .filter(|&item| item == form || (self.unclone(item) == form && !self.field_overrides.contains_key(&(item, key.clone()))))
                 .collect();
@@ -750,95 +807,246 @@ impl Game<'_> {
         self.syncing_effects = false;
     }
 
+    fn effects_sync_key(&self) -> EffectsSyncKey {
+        let mut fp: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |fp: &mut u64, v: u64| {
+            *fp = fp.wrapping_add(mix64(v));
+        };
+        // Active permanent abilities and worn enchantments.
+        let mut eff_count = 0u64;
+        for e in &self.effects {
+            if e.worn.is_some() || e.permanent {
+                eff_count += 1;
+                let w = e.worn.map_or(0u64, |w| w.0 as u64);
+                let v = (e.id as u64)
+                    ^ ((e.target.0 as u64) << 32)
+                    ^ mix64((e.source.0 as u64) ^ (w << 32) ^ (u64::from(e.permanent) << 1) ^ u64::from(e.inactive));
+                mix(&mut fp, v);
+            }
+        }
+        mix(&mut fp, eff_count ^ 0x1111_2222_3333_4444);
+        // Player perks, teammate perks, race, look race, weight tweaks.
+        mix(&mut fp, (self.player.perks.len() as u64) ^ ((self.player.teammate_perks.len() as u64) << 24));
+        for (&p, &rank) in &self.player.perks {
+            mix(&mut fp, (p.0 as u64) ^ ((rank as u64) << 32));
+        }
+        for &p in &self.player.teammate_perks {
+            mix(&mut fp, (p.0 as u64) ^ 0x5555_aaaa_5555_aaaa);
+        }
+        mix(&mut fp, self.player.race.map_or(u64::MAX, |r| r.0 as u64) ^ 0xaaaa_5555_0000_0001);
+        mix(&mut fp, self.player.look.as_ref().map_or(u64::MAX, |l| l.race.0 as u64) ^ 0xbbbb_6666_0000_0002);
+        let t = &self.tweaks;
+        let tweak_bits = (t.weightless_kinds as u64)
+            | (u64::from(t.weightless_worn_armor) << 8)
+            | (u64::from(t.weightless_worn_power_armor) << 9)
+            | (u64::from(t.hardcore_tweaks) << 10)
+            | (u64::from(t.hardcore_ammo_weight) << 11);
+        mix(&mut fp, tweak_bits ^ 0xcccc_7777_0000_0003);
+        // Base spells, ITR race overrides, leveled actor overrides, clones.
+        if !self.forms.base_spells.is_empty() {
+            mix(&mut fp, (self.forms.base_spells.len() as u64) ^ 0xdddd_8888_0000_0004);
+            for (&src, list) in &self.forms.base_spells {
+                let mut h = mix64((src.0 as u64) ^ ((list.len() as u64) << 32));
+                for &s in list {
+                    h = h.wrapping_add(mix64(s.0 as u64));
+                }
+                mix(&mut fp, h);
+            }
+        }
+        if !self.other.itr2.races.is_empty() {
+            mix(&mut fp, (self.other.itr2.races.len() as u64) ^ 0xeeee_9999_0000_0005);
+            for (&r, &race) in &self.other.itr2.races {
+                mix(&mut fp, (r.0 as u64) ^ ((race.0 as u64) << 32));
+            }
+        }
+        if !self.other.lev_actors.is_empty() || !self.forms.actor_list_additions.is_empty() {
+            mix(&mut fp, (self.other.lev_actors.len() as u64) ^ ((self.forms.actor_list_additions.len() as u64) << 32) ^ 0x1234_5678_9abc_def0);
+            for (&id, l) in &self.other.lev_actors {
+                mix(&mut fp, (id.0 as u64) ^ ((l.entries.len() as u64) << 32) ^ ((l.flags as u64) << 16));
+            }
+            for (&id, v) in &self.forms.actor_list_additions {
+                mix(&mut fp, (id.0 as u64) ^ ((v.len() as u64) << 32));
+            }
+        }
+        mix(&mut fp, (self.clones.len() as u64) ^ 0xfedc_ba98_7654_3210);
+        mix(&mut fp, (self.companions.mod_companions.len() as u64) ^ 0x0f1e_2d3c_4b5a_6978);
+        // Player weight GMSTs (Pack Rat) can be overridden via SetGameSetting.
+        let pr_t = crate::combat::setting(self, "fPackRatThreshold", 2.0).to_bits();
+        let pr_m = crate::combat::setting(self, "fPackRatModifier", 0.5).to_bits();
+        mix(&mut fp, pr_t ^ mix64(pr_m));
+
+        EffectsSyncKey {
+            world_id: self.world.instance_id(),
+            moved_rev: self.moved.rev(),
+            cell_or_base_rev: self.world.cell_or_base_rev(),
+            presence_serial: self.world.presence_serial(),
+            equipped_rev: self.world.equipped_rev(),
+            ref_levels_rev: self.world.ref_levels_rev(),
+            list_player_level: self.list_player_level(),
+            no_lock_zones: self.tweaks.no_lock_encounter_zone_levels,
+            extra_rev: self.extra.rev(),
+            field_overrides_rev: self.field_overrides.rev(),
+            state_fp: fp,
+        }
+    }
+
     /// Every frame: the player, the actors in the loaded cells and those that still have
     /// abilities' or worn enchantments' effects (to end them when they leave).
     pub(crate) fn sync_loaded_actor_effects(&mut self) {
         if self.syncing_effects {
             return;
         }
+        let before = self.use_script_cache().then(|| self.effects_sync_key());
+        let mut last = None;
+        if let Some(key) = before.as_ref().filter(|_| self.placed_effect_actors.is_some()) {
+            if let Some(cached) = self.effects_sync_cache.as_ref().filter(|c| c.loaded_cells == self.loaded_cells) {
+                if cached.key == *key && !cached.again {
+                    return;
+                }
+                if cached.key.same_but_extras(key) {
+                    last = self.effects_sync_cache.take().and_then(|c| c.all);
+                }
+            }
+        }
+        // Whatever the sync itself writes is for the next one.
+        let written = self.extra.take_written();
+        let few = last.zip(written).and_then(|(all, written)| Some((self.actors_written_to(&all, &written)?, all)));
+        let (few, mut all) = match few {
+            Some((few, all)) => (Some(few), EveryActorsEffects { used: all.used + 1, ..all }),
+            None => (None, self.every_actors_effects()),
+        };
+        self.syncing_effects = true;
+        for &a in few.as_ref().unwrap_or(&all.actors) {
+            if self.sync_indexed_effects(a, &all.abilities, &all.worn) {
+                all.perks.insert(a);
+            }
+        }
+        self.syncing_effects = false;
+        self.effects_sync_cache = before.map(|before| {
+            let key = self.effects_sync_key();
+            // An effect that began or ended just now is not in the lists as it is.
+            let all = before.same_but_extras(&key).then_some(all);
+            EffectsSyncCache { key, loaded_cells: self.loaded_cells.clone(), again: false, all }
+        });
+    }
+
+    /// The actors a sync has to look at when nothing but `RefExtra`s changed since `all`:
+    /// those `written` to, the player and those whose perks are asked. `None` when it has
+    /// to be every actor again.
+    fn actors_written_to(&self, all: &EveryActorsEffects, written: &[FormId]) -> Option<BTreeSet<FormId>> {
+        if all.used >= SYNCS_BETWEEN_ALL {
+            return None;
+        }
+        let known = self.placed_effect_actors.as_ref()?;
+        let mut few = all.perks.clone();
+        few.insert(FormId::PLAYER_REF);
+        for r in written {
+            let listed = all.actors.contains(r);
+            // One that stands where it was not placed is listed for running a package, one
+            // that is not loaded for having abilities to forget the dispelling of
+            // ([`Game::effects_actors_inner`]).
+            let extra = self.extra.get(r);
+            let elsewhere = *r < FormId::FIRST_DYNAMIC && known.actor_cells.cell_of.get(r).is_some_and(|c| self.loaded_cells.contains(c));
+            if elsewhere && listed != extra.is_some_and(|e| e.current_package.is_some())
+                || known.dispelled_actors.contains(r) && listed != extra.is_some_and(|e| !e.dispelled.is_empty())
+            {
+                return None;
+            }
+            if listed {
+                few.insert(*r);
+            }
+        }
+        Some(few)
+    }
+
+    fn every_actors_effects(&mut self) -> EveryActorsEffects {
         // Single-pass index of active permanent ability sources and worn enchantments per
         // actor so steady-state frames avoid O(actors * spells * effects) scans and
         // per-actor Vec allocations [design].
-        let mut active_abilities: ActiveAbilitiesMap = FormMap::default();
-        let mut active_worn: ActiveWornMap = FormMap::default();
+        let mut abilities: ActiveAbilitiesMap = FormMap::default();
+        let mut worn: ActiveWornMap = FormMap::default();
         for e in &self.effects {
             if let Some(item) = e.worn {
-                let list = active_worn.entry(e.target).or_default();
+                let list = worn.entry(e.target).or_default();
                 let pair = (item, e.source);
                 if !list.contains(&pair) {
                     list.push(pair);
                 }
             } else if e.permanent && self.spell_type(e.source) == Some(SPELL_ABILITY) {
-                let list = active_abilities.entry(e.target).or_default();
+                let list = abilities.entry(e.target).or_default();
                 if !list.contains(&e.source) {
                     list.push(e.source);
                 }
             }
         }
-        let actors = self.effects_actors_with_indexed(&active_abilities, &active_worn);
-        self.syncing_effects = true;
-        for a in actors {
-            self.give_abilities(a);
-            if self.wants_perk_sync(a) {
-                self.sync_perk_abilities_of(a);
-            }
-            if a == FormId::PLAYER_REF {
-                self.sync_perk_weights();
-            }
-            let loaded = self.effects_loaded(a);
-            // Fast path for abilities: check against pre-indexed active ability sources.
-            let abilities_need_work = if !loaded {
-                active_abilities.contains_key(&a) || self.extra.get(&a).is_some_and(|x| !x.dispelled.is_empty())
-            } else if let Some(x) = self.extra.get(&a) {
-                let have = active_abilities.get(&a).map(Vec::as_slice).unwrap_or(&[]);
-                x.spells.iter().any(|&s| {
-                    self.spell_type(s) == Some(SPELL_ABILITY)
-                        && !x.dispelled.contains(&s)
-                        && !have.contains(&s)
-                })
-            } else {
-                false
-            };
-            if abilities_need_work {
-                self.sync_abilities(a);
-            }
-            // Fast path for worn enchantments: skip allocation when nothing is worn and no
-            // worn effect is active, or when the equipped enchanted armor matches active_worn.
-            let have_worn = active_worn.get(&a).map(Vec::as_slice).unwrap_or(&[]);
-            let worn_dispelled_nonempty = self.extra.get(&a).is_some_and(|x| !x.worn_dispelled.is_empty());
-            let worn_need_work = if !loaded {
-                !have_worn.is_empty() || worn_dispelled_nonempty
-            } else if worn_dispelled_nonempty {
-                true
-            } else {
-                let mut wanted_count = 0usize;
-                let mut mismatch = false;
-                if let Some(inv) = self.world.peek(a).and_then(|s| s.inventory.as_ref()) {
-                    for item in inv.equipped() {
-                        let orig = self.unclone(item);
-                        if self.data.sig(orig) != Some(*b"ARMO") {
-                            continue;
-                        }
-                        let ench = match self.object_effect_override(item) {
-                            Some(override_effect) => override_effect,
-                            None => self.data.armor_enchantments.get(&orig).copied(),
-                        };
-                        if let Some(ench) = ench.filter(|e| self.data.enchantment_types.get(e) == Some(&ENCHANTMENT_APPAREL) && self.data.effect_items.contains_key(e)) {
-                            wanted_count += 1;
-                            if !have_worn.contains(&(item, ench)) {
-                                mismatch = true;
-                                break;
-                            }
+        let actors = self.effects_actors_with_indexed(&abilities, &worn);
+        EveryActorsEffects { actors, perks: BTreeSet::new(), abilities, worn, used: 0 }
+    }
+
+    /// `a`'s part of [`Game::sync_loaded_actor_effects`]: whether its perks were asked,
+    /// the player's aside.
+    fn sync_indexed_effects(&mut self, a: FormId, active_abilities: &ActiveAbilitiesMap, active_worn: &ActiveWornMap) -> bool {
+        self.give_abilities(a);
+        let perks = self.wants_perk_sync(a);
+        if perks {
+            self.sync_perk_abilities_of(a);
+        }
+        if a == FormId::PLAYER_REF {
+            self.sync_perk_weights();
+        }
+        let loaded = self.effects_loaded(a);
+        // Fast path for abilities: check against pre-indexed active ability sources.
+        let abilities_need_work = if !loaded {
+            active_abilities.contains_key(&a) || self.extra.get(&a).is_some_and(|x| !x.dispelled.is_empty())
+        } else if let Some(x) = self.extra.get(&a) {
+            let have = active_abilities.get(&a).map(Vec::as_slice).unwrap_or(&[]);
+            x.spells.iter().any(|&s| {
+                self.spell_type(s) == Some(SPELL_ABILITY)
+                    && !x.dispelled.contains(&s)
+                    && !have.contains(&s)
+            })
+        } else {
+            false
+        };
+        if abilities_need_work {
+            self.sync_abilities(a);
+        }
+        // Fast path for worn enchantments: skip allocation when nothing is worn and no
+        // worn effect is active, or when the equipped enchanted armor matches active_worn.
+        let have_worn = active_worn.get(&a).map(Vec::as_slice).unwrap_or(&[]);
+        let worn_dispelled_nonempty = self.extra.get(&a).is_some_and(|x| !x.worn_dispelled.is_empty());
+        let worn_need_work = if !loaded {
+            !have_worn.is_empty() || worn_dispelled_nonempty
+        } else if worn_dispelled_nonempty {
+            true
+        } else {
+            let mut wanted_count = 0usize;
+            let mut mismatch = false;
+            if let Some(inv) = self.world.peek(a).and_then(|s| s.inventory.as_ref()) {
+                for item in inv.equipped_iter() {
+                    let orig = self.unclone(item);
+                    if self.data.sig(orig) != Some(*b"ARMO") {
+                        continue;
+                    }
+                    let ench = match self.object_effect_override_with_orig(item, orig) {
+                        Some(override_effect) => override_effect,
+                        None => self.data.armor_enchantments.get(&orig).copied(),
+                    };
+                    if let Some(ench) = ench.filter(|e| self.data.enchantment_types.get(e) == Some(&ENCHANTMENT_APPAREL) && self.data.effect_items.contains_key(e)) {
+                        wanted_count += 1;
+                        if !have_worn.contains(&(item, ench)) {
+                            mismatch = true;
+                            break;
                         }
                     }
                 }
-                mismatch || wanted_count != have_worn.len()
-            };
-            if worn_need_work {
-                self.sync_worn(a);
             }
+            mismatch || wanted_count != have_worn.len()
+        };
+        if worn_need_work {
+            self.sync_worn(a);
         }
-        self.syncing_effects = false;
+        perks && a != FormId::PLAYER_REF
     }
 
     #[cfg(test)]
@@ -896,11 +1104,23 @@ impl Game<'_> {
         };
         let mut actors = cache.actors.clone();
         // Moved actors outside the loaded cells would go at `effects_loaded` below.
-        actors.extend(self.moved_in(&self.loaded_cells).into_iter().filter(is_actor));
+        if self.use_script_cache() {
+            let mut moved = Vec::new();
+            self.moved_in_cells(&self.loaded_cells, &mut moved);
+            actors.extend(moved.into_iter().filter(is_actor));
+        } else {
+            actors.extend(self.moved_in(&self.loaded_cells).into_iter().filter(is_actor));
+        }
         actors.extend(cache.bucket_actors_in(&self.loaded_cells).filter(|&r| {
             r >= FormId::FIRST_DYNAMIC || self.extra.get(&r).is_some_and(|e| e.current_package.is_some())
         }));
-        actors.retain(|r| self.effects_loaded(*r));
+        // Both indexes are unconditionally unioned in below, even for absent
+        // actors. Skip the read-only presence walk for these known targets.
+        // The later, post-callback loaded check in the effects loop still runs.
+        actors.retain(|r| {
+            indexed.is_some_and(|(abilities, worn)| abilities.contains_key(r) || worn.contains_key(r))
+                || self.effects_loaded(*r)
+        });
         actors.insert(FormId::PLAYER_REF);
         if let Some((active_abilities, active_worn)) = indexed {
             actors.extend(active_abilities.keys().copied());

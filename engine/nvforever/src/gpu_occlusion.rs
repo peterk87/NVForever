@@ -9,10 +9,20 @@
 //!
 //! **Where it pays** [observed 2026-11-24, docs/design/frame-rate-audit.md §13]: it skips
 //! meshes hidden behind nearer ones before they are drawn (Novac's GPU time 4.96 → 4.31 ms
-//! at 4K), but its second culling phase costs render-thread time (Novac's frame 6.96 → 7.18
-//! ms on a 9950X3D + RTX 5090, a machine the CPU holds). So it helps where the GPU limits
-//! the frame rate (high resolutions, slower GPUs, dense towns) and costs a little where the
-//! CPU does.
+//! at 4K), but its second culling phase cost render-thread time (Novac's frame 6.96 → 7.18
+//! ms on a 9950X3D + RTX 5090, a machine the CPU holds): Bevy records the depth prepass a
+//! second time for the shapes that came into view. The main pass now draws those by itself
+//! where the view allows it ([`LATE_PREPASS_ENV`]; vendored bevy_core_pipeline
+//! `nvf_late_draws`), so what is left for the CPU is a few compute dispatches.
+//!
+//! `NVF_OCCLUSION_STATS=1` logs how much is hidden (vendored bevy_pbr `nvf_cull_stats`).
+//!
+//! **The answers come back** [design]: with the culling on, the GPU also tells the CPU which
+//! meshes it found hidden (vendored bevy_pbr `nvf_hidden`: `NvfHiddenMeshes`, two or three
+//! frames late). Transparent items hidden for a while are then left out of the draws,
+//! hidden actors far from a fight are posed less often (gpu_feedback.rs) and hidden shapes
+//! ask for no sharper textures (texture_streaming.rs). [`HIDDEN_ENV`]`=0`: nothing is brought
+//! back and the shaders are as without it.
 //!
 //! The camera already has a depth prepass, which is all Bevy asks for. What it needs here:
 //! first-person shapes (the arms, the held weapon, the seen body) write a depth squeezed
@@ -22,7 +32,9 @@
 //! as "never occlusion culled" (engine/vendor/README.md).
 
 use bevy::camera::visibility::{NoFrustumCulling, RenderLayers};
+use bevy::core_pipeline::prepass::nvf_late_draws::nvf_set_main_pass_draws_late;
 use bevy::prelude::*;
+use bevy::render::batching::gpu_preprocessing::nvf_set_hidden_feedback;
 use std::sync::OnceLock;
 
 /// The settings key of the Occlusion culling row.
@@ -36,6 +48,12 @@ pub const NOTE: &str = "On: hidden objects are skipped before drawing. Helps whe
 
 /// The test aid that overrides the saved row for a run (`1` on, `0` off).
 pub const ENV: &str = "NVF_OCCLUSION_CULLING";
+
+/// The test aid that keeps Bevy's late prepass (`1`), to compare.
+pub const LATE_PREPASS_ENV: &str = "NVF_OCCLUSION_LATE_PREPASS";
+
+/// `0`: the answers of the culling are not brought back to the CPU (module notes).
+pub const HIDDEN_ENV: &str = "NVF_HIDDEN";
 
 /// The run's state (module notes), decided once.
 static RUN: OnceLock<bool> = OnceLock::new();
@@ -93,8 +111,17 @@ pub struct GpuOcclusionPlugin {
 impl Plugin for GpuOcclusionPlugin {
     fn build(&self, app: &mut App) {
         let on = wanted(self.read_ini);
+        let late_prepass = std::env::var(LATE_PREPASS_ENV).is_ok_and(|v| v.trim() == "1");
+        // Before any pipeline is made: the materials' depth test depends on it.
+        nvf_set_main_pass_draws_late(on && !late_prepass);
+        // As early: the culling's pipelines and bindings depend on it.
+        nvf_set_hidden_feedback(on && !std::env::var(HIDDEN_ENV).is_ok_and(|v| v.trim() == "0"));
         app.add_systems(Startup, move || {
-            info!("occlusion culling: {}", if on { "on for the main camera" } else { "off" })
+            info!("occlusion culling: {}", match (on, late_prepass) {
+                (false, _) => "off",
+                (true, false) => "on for the main camera",
+                (true, true) => "on for the main camera, with the late prepass",
+            })
         });
         if on {
             app.add_systems(PostUpdate, (add_to_main_camera, keep_first_person_unculled));
@@ -108,6 +135,9 @@ type UnculledCamera = (With<crate::fly::FlyCam>, With<Camera3d>, Without<bevy::r
 /// Meshes that can still be frustum (and so occlusion) culled.
 type CulledMesh = (With<Mesh3d>, Without<NoFrustumCulling>);
 
+/// Those of them that are new or were put on other layers.
+type NewlyCulledMesh = (CulledMesh, Or<(Added<Mesh3d>, Changed<RenderLayers>)>);
+
 /// The main camera gets the culling once.
 fn add_to_main_camera(mut commands: Commands, cams: Query<Entity, UnculledCamera>) {
     for e in &cams {
@@ -117,10 +147,16 @@ fn add_to_main_camera(mut commands: Commands, cams: Query<Entity, UnculledCamera
 
 /// Every mesh on the first-person layers keeps `NoFrustumCulling` (re-added when the
 /// warm-pose code takes its own off, player_body.rs `WarmUnculled`).
-fn keep_first_person_unculled(mut commands: Commands, meshes: Query<(Entity, &RenderLayers), CulledMesh>, counts: Option<ResMut<crate::profile::OcclusionLayerCounts>>) {
+fn keep_first_person_unculled(
+    mut commands: Commands,
+    new: Query<(Entity, &RenderLayers), NewlyCulledMesh>,
+    mut bared: RemovedComponents<NoFrustumCulling>,
+    meshes: Query<(Entity, &RenderLayers), CulledMesh>,
+    counts: Option<ResMut<crate::profile::OcclusionLayerCounts>>,
+) {
     let first_person = RenderLayers::from_layers(&[crate::sky::ARMS_LAYER, crate::sky::BODY_LAYER]);
     let (mut matched, mut inserted) = (0, 0);
-    for (e, layers) in &meshes {
+    for (e, layers) in new.iter().chain(bared.read().filter_map(|e| meshes.get(e).ok())) {
         matched += 1;
         if layers.intersects(&first_person) {
             inserted += 1;
@@ -144,6 +180,28 @@ mod tests {
         assert!(!decide(None, Some(false)));
         assert!(!decide(None, None), "off by default");
         assert!(decide(Some("yes"), Some(true)), "an aid value other than 1 or 0 leaves the row's");
+    }
+
+    #[test]
+    fn first_person_meshes_stay_unculled_however_they_come_to_be() {
+        let mut app = App::new();
+        app.add_systems(PostUpdate, keep_first_person_unculled);
+        let arms = || RenderLayers::layer(crate::sky::ARMS_LAYER);
+        let spawned = app.world_mut().spawn((Mesh3d::default(), arms())).id();
+        let moved = app.world_mut().spawn((Mesh3d::default(), RenderLayers::layer(0))).id();
+        let world = app.world_mut().spawn(Mesh3d::default()).id();
+        let unculled = |app: &App, e: Entity| app.world().entity(e).contains::<NoFrustumCulling>();
+        app.update();
+        assert!(unculled(&app, spawned) && !unculled(&app, moved) && !unculled(&app, world));
+        app.world_mut().entity_mut(moved).insert(arms());
+        app.world_mut().entity_mut(world).insert(arms());
+        app.update();
+        assert!(unculled(&app, moved), "put on the arms' layer");
+        assert!(unculled(&app, world), "given one");
+        app.update();
+        app.world_mut().entity_mut(spawned).remove::<NoFrustumCulling>();
+        app.update();
+        assert!(unculled(&app, spawned), "the warm pose took its own off");
     }
 
     #[test]

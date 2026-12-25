@@ -23,7 +23,8 @@
 
 use nvf_coop::net::HitView;
 use nvf_coop::repl::Carry;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use bevy::platform::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
 
 /// Units added to every reach: the guest's state is up to a few frames old, and the
 /// thing's place is the host's copy of it [design].

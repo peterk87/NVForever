@@ -208,11 +208,22 @@ fn first_of_base(refs: impl Iterator<Item = (FormId, FormId)>, base: FormId) -> 
 }
 
 /// The created reference of `base` in `cell` standing at `pos`, if there is one.
+///
+/// Runs several times a frame ([`tick`]), so it reads the world's per-cell index of
+/// materialised references rather than every created reference; the lowest FormID among
+/// the matches, as a walk of [`fnv_sim::World::created`] in order would find.
 fn created_at(g: &Game, base: FormId, cell: FormId, pos: [f32; 3]) -> Option<FormId> {
-    g.world
-        .created()
-        .find(|(_, s)| s.base == base && s.cell == Some(cell) && !s.deleted() && (0..3).all(|i| (s.pos[i] - pos[i]).abs() <= SAME_SPOT))
-        .map(|(id, _)| id)
+    let mut in_cell = Vec::new();
+    g.world.changed_in_cell(cell, &mut in_cell);
+    in_cell
+        .into_iter()
+        .filter(|id| id.is_dynamic())
+        .filter(|&id| g.world.peek(id).is_some_and(|s| same_ref(s, base, cell, pos)))
+        .min()
+}
+
+fn same_ref(s: &fnv_sim::world::RefState, base: FormId, cell: FormId, pos: [f32; 3]) -> bool {
+    s.base == base && s.cell == Some(cell) && !s.deleted() && (0..3).all(|i| (s.pos[i] - pos[i]).abs() <= SAME_SPOT)
 }
 
 /// The test aid naming another table base to make in the table's place, for comparison
@@ -372,12 +383,11 @@ pub fn opponent_seated(g: &Game, actor: FormId) -> bool {
 /// player, or another the game made (a co-op player's body).
 fn player_seat(g: &Game, t: &ArmTable) -> Option<(FormId, u8)> {
     let npc = opponent(g);
-    g.extra.iter().find_map(|(who, e)| {
-        let u = e.furniture?;
+    g.extra.on_furniture().find_map(|(who, u)| {
         let seat = t.stools.iter().position(|&s| s == u.reference)? as u8;
         // A co-op player's body is a created reference [design].
-        let player = *who == FormId::PLAYER_REF || (who.is_dynamic() && Some(*who) != npc);
-        (player && matches!(u.state, 2 | 3)).then_some((*who, seat))
+        let player = who == FormId::PLAYER_REF || (who.is_dynamic() && Some(who) != npc);
+        (player && matches!(u.state, 2 | 3)).then_some((who, seat))
     })
 }
 
@@ -433,7 +443,7 @@ pub fn tick(g: &mut Game) {
         // nvf-play seats there): he goes back.
         (Some((who, seat)), Some(_)) => {
             let other = t.stools[usize::from(1 - seat)];
-            if g.extra.iter().any(|(a, e)| *a != who && *a != npc && e.furniture.is_some_and(|u| u.reference == other)) {
+            if g.extra.on_furniture().any(|(a, u)| a != who && a != npc && u.reference == other) {
                 release_opponent(g, npc);
             }
         }
@@ -549,5 +559,62 @@ mod gate_tests {
         assert_eq!([restored.table, restored.stools[0], restored.stools[1]], ids);
         assert!(ids.iter().all(|&r| g.world.peek(r).is_some_and(|s| s.enabled())));
         assert_eq!(g.world.created().count(), 3);
+    }
+}
+
+#[cfg(test)]
+mod created_at_tests {
+    use super::*;
+    use crate::game::GameConfig;
+    use fnv_esm::{LoadOrder, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::forms::{BaseData, BaseForm, Item, ItemKind};
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+    /// The per-cell lookup finds what a walk of every created reference in FormID order
+    /// finds, across moves, deletions and two references on one spot.
+    #[test]
+    fn the_cell_index_finds_what_the_full_walk_finds() {
+        let lo = LoadOrder::new(&[]).unwrap();
+        let schema = Schema::default();
+        let mut forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let data = crate::data::GameData::build(&lo, &schema, FunctionTable::default(), &serde_json::json!({}), &refs);
+        let (a, b) = (FormId(0x0100_0001), FormId(0x0100_0002));
+        for id in [a, b] {
+            let data = BaseData::Item(Item::minimal(ItemKind::Misc, Some(1), Some(1.0)));
+            forms.sigs.insert(id, *b"MISC");
+            forms.bases.insert(id, BaseForm { id, sig: *b"MISC", edid: None, name: None, script: None, prompt: None, voice_filter: false, data });
+        }
+        let (c1, c2) = (FormId(0x10), FormId(0x20));
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let walk = |g: &Game, base, cell, pos: [f32; 3]| {
+            g.world.created().find(|(_, s)| same_ref(s, base, cell, pos)).map(|(id, _)| id)
+        };
+        let spots = [[0.0, 0.0, 0.0], [3.0, -2.0, 1.0], [100.0, 0.0, 0.0]];
+        let check = |g: &Game| {
+            for base in [a, b] {
+                for cell in [c1, c2, FormId(0x30)] {
+                    for pos in spots {
+                        assert_eq!(created_at(g, base, cell, pos), walk(g, base, cell, pos), "{base} {cell} {pos:?}");
+                    }
+                }
+            }
+        };
+        check(&g);
+        let r1 = g.world.place(a, Some(c1), [0.0; 3], [0.0; 3], 1).unwrap();
+        let r2 = g.world.place(a, Some(c1), [1.0, 1.0, 0.0], [0.0; 3], 1).unwrap();
+        let r3 = g.world.place(b, Some(c2), [100.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+        check(&g);
+        assert_eq!(created_at(&g, a, c1, [0.0; 3]), Some(r1.min(r2)));
+        g.world.get(r1).unwrap().cell = Some(c2);
+        check(&g);
+        g.world.get(r3).unwrap().pos = [0.0; 3];
+        check(&g);
+        g.world.get(r2).unwrap().cell = None;
+        check(&g);
+        g.world.get(r1).unwrap().cell = Some(c1);
+        check(&g);
+        assert_eq!(created_at(&g, a, c1, [0.0; 3]), Some(r1));
     }
 }

@@ -21,7 +21,8 @@ use crate::limbs::ActorRig;
 use crate::locomotion::Locomotion;
 use bevy::prelude::*;
 use nvf_play::phys::PhysState;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 /// A character further above the ground than this is falling, game units: the step
 /// height it walks down without leaving the ground [engineering choice, as the player's
@@ -43,7 +44,7 @@ impl Plugin for ActorJumpsPlugin {
         app.add_message::<ActorAir>()
             .init_resource::<JumpStats>()
             .add_systems(Update, (count, air_changes).after(crate::locomotion::drive))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         if self.physics {
             app.add_systems(Update, in_air.after(nvf_play::PlaySet::Scripts).after(crate::residents::drive).after(crate::nav::drive).before(crate::locomotion::walk_test));
         }

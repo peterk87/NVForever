@@ -183,10 +183,16 @@ pub(super) fn add(app: &mut App) {
     // After Bevy's window-closed exit, as `crash::report_exit`, and before the clean-exit line:
     // the frame that writes AppExit is the last (a quit, or a load or the main menu handing
     // over to a new run, which then ends the process at once, `handoff::EndNow`).
-    app.add_systems(Last, stop_on_exit.after(bevy::window::ExitSystems).before(crate::crash::report_exit));
+    app.add_systems(Last, stop_on_exit.after(bevy::window::ExitSystems).before(crate::crash::report_exit).in_set(nvf_assets::ExitReportSet));
     app.init_resource::<Dialog>()
         .add_systems(PreUpdate, clear_form_over.run_if(resource_exists::<FormOver>))
-        .add_systems(Update, (open, keys, wheel, clicks, test_aid, follow, draw).chain().run_if(resource_exists::<FormOver>));
+        .add_systems(Update, nvf_assets::gated((open, keys, wheel, clicks, nvf_play::aid_systems(test_aid, &[AID]), follow, draw).chain(), wanted).run_if(resource_exists::<FormOver>));
+}
+
+/// Whether the dialog is asked for, up or to be drawn, or keys or the wheel were turned (which
+/// are not kept for the next time it opens).
+fn wanted(asked: Option<Res<super::Asked>>, d: Res<Dialog>, typed: Res<Messages<KeyboardInput>>, wheel: Res<Messages<MouseWheel>>) -> bool {
+    asked.is_some() || d.page != Page::Closed || d.dirty || !typed.is_empty() || !wheel.is_empty()
 }
 
 /// How long the game's end waits for a running download to stop (its staging folder removed,

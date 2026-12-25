@@ -794,7 +794,7 @@ pub struct CombatTacticsPlugin;
 
 impl Plugin for CombatTacticsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Battle>().add_systems(Update, (hits, notes, resolved).after(nvf_play::PlaySet::Scripts)).add_systems(Last, report);
+        app.init_resource::<Battle>().add_systems(Update, (hits, notes, resolved).after(nvf_play::PlaySet::Scripts)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -989,7 +989,7 @@ mod tests {
             }
         }
         let hole = (5usize, 5usize);
-        let mut index = std::collections::HashMap::new();
+        let mut index = bevy::platform::collections::HashMap::new();
         for j in 0..n {
             for i in 0..n {
                 if (i, j) != hole {

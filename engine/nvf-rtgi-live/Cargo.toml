@@ -16,6 +16,9 @@ tracing = "0.1"
 
 # The kernel's parse and validation; the version engine/vendor/naga patches.
 [dev-dependencies]
+# The no-op backend, and Metal beside Vulkan, for the tests of the vendored wgpu-core
+# (tests/wgpu_less_cpu.rs): here because this crate has wgpu without Bevy, so they build fast.
+wgpu = { version = "30", default-features = false, features = ["noop", "metal"] }
 naga = { version = "=30.0.1", features = ["wgsl-in", "spv-out"] }
 # The check's logger (examples/rtgi-live-check).
 log = "0.4"

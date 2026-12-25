@@ -179,9 +179,26 @@ impl Plugin for LevelUpPlugin {
             }),
             Err(_) => Vec::new(),
         };
-        app.init_resource::<LevelUpMenu>().insert_resource(LevelUpAid(aid)).add_systems(Update, (sync, input, draw_menu).chain().in_set(PlaySet::Ui).after(chargen::ChargenSet));
+        app.init_resource::<LevelUpMenu>()
+            .insert_resource(LevelUpAid(aid))
+            .add_systems(
+                Update,
+                (sync, (input, draw_menu).chain().in_set(LevelUpActiveSet))
+                    .chain()
+                    .in_set(PlaySet::Ui)
+                    .after(chargen::ChargenSet),
+            );
+        nvf_assets::gate_set(app, Update, LevelUpActiveSet, |m: Res<LevelUpMenu>, a: Res<LevelUpAid>, mut was: Local<bool>| {
+            let on = m.open.is_some() || !a.0.is_empty();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct LevelUpActiveSet;
 
 /// Open the menu when the game opens it, close it when the game closes it.
 fn sync(mut st: ResMut<LevelUpMenu>, script: Option<ResMut<ScriptState>>, sim: Option<ResMut<SimState>>, mut sounds: MessageWriter<UiSound>) {

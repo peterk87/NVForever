@@ -59,6 +59,7 @@ fn every_world_material_compiles_with_physical_pbr() {
             ("nvforever/tree.wesl", &["TREE_LEAVES"][..], false),
             ("nvforever/tree.wesl", &["TREE_LEAVES", "NVF_PHYSICAL_PBR", "NVF_CANOPY", "VERTEX_UVS_B", "VERTEX_COLORS"][..], false),
             ("nvforever/tree.wesl", &["TREE_LEAVES", "NVF_CROWN_SHADOW"][..], false),
+            ("nvforever/tree.wesl", &["TREE_FAR", "NVF_CROWN_SHADOW", "VERTEX_UVS_A", "VERTEX_UVS_B"][..], false),
             ("bevy_pbr/render/pbr.wesl", &[][..], false),
         ] {
             let nif = shader == "nvf_assets/nif_material.wesl";

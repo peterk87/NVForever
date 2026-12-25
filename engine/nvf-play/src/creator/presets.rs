@@ -12,7 +12,7 @@ use fnv_game::game::RaceMenu;
 use fnv_sim::FormId;
 use fnv_util::words::{tr, trf};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 

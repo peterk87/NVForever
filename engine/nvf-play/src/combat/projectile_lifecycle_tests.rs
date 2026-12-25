@@ -98,14 +98,14 @@ fn on(a: &mut App, r: FormId, body: &str) -> XVal {
 }
 
 fn launch(a: &mut App, weapon: &str) -> (FormId, u64) {
-    let before: std::collections::HashSet<_> = a.world().resource::<ScriptState>().rt.as_ref().unwrap().game.gaps.projs.shots.keys().copied().collect();
+    let before: bevy::platform::collections::HashSet<_> = a.world().resource::<ScriptState>().rt.as_ref().unwrap().game.gaps.projs.shots.keys().copied().collect();
     let previous = a.world().resource::<Combat>().next_visual;
     let count = a.world().resource::<CombatStats>().actor_shots;
     query(a, &format!("Player.FireWeapon {weapon}"));
     step(a, 1.0 / 60.0);
     assert_eq!(a.world().resource::<Combat>().script_shots.len(), 1, "actual current queued request");
     step(a, 1.0 / 60.0);
-    let refs: Vec<_> = a.world().resource::<ScriptState>().rt.as_ref().unwrap().game.gaps.projs.shots.keys().filter(|r| !before.contains(r)).copied().collect();
+    let refs: Vec<_> = a.world().resource::<ScriptState>().rt.as_ref().unwrap().game.gaps.projs.shots.keys().filter(|r| !before.contains(*r)).copied().collect();
     assert_eq!(refs.len(), 1, "actual registered shot, not an injected flight");
     let c = a.world().resource::<Combat>();
     assert_eq!(c.next_visual, previous + 1);

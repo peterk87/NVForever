@@ -45,7 +45,9 @@
 //!   hand-off with a loaded cell follows one rule ([`hand_off`]), under which the ideal
 //!   dither masks of the LOD segment, the ring cell and the loaded cell draw each pixel
 //!   once (tested); the LOD's budgeted rebuilds and its terrain under partly drawn full
-//!   terrain are outside that (docs/design/graphics-enhanced.md §3.20).
+//!   terrain are outside that (docs/design/graphics-enhanced.md §3.20). The LOD terrain
+//!   stays under a cell let go at gpu_ready.rs's cap until the cell's own ground is on the
+//!   GPU ([`gate_ground`]).
 //! - **Streaming** ([`stream`]): ring cells are the cells `r + 1 ..= R` steps from the
 //!   loaded grid's centre (`r` the loaded radius, `R` the ring's), faded out beyond
 //!   `R + 1` (and, when the row is turned off or made smaller, those out of its new
@@ -72,18 +74,20 @@
 use crate::emittance::EmittanceState;
 use crate::fade::{self, Fading};
 use crate::graphics::Graphics;
+use crate::stream_pace::Job;
 use crate::terrain::TerrainMaterials;
 use crate::world::{self, classify_ref, AheadArea, DrawnAs, ReadAhead, RefKind, SpawnMode, StreamStats, Streamer, WorldData, WorldRoot};
 use bevy::camera::visibility::VisibilityRange;
 use bevy::ecs::system::SystemParam;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use fnv_esm::LoadOrder;
-use fnv_world::placed::{base_object, placement_visible_when_distant, BaseObject, Placement};
+use fnv_world::placed::{placement_visible_when_distant, BaseObject, Placement};
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 pub type Grid = (i32, i32);
@@ -404,9 +408,14 @@ fn grid_hash<'a>(cells: impl Iterator<Item = &'a Grid>) -> u64 {
 impl FullDetailRing {
     /// Drop every ring cell and every reading now: a door's travel, a change of
     /// worldspace, going indoors (the loaded cells go at once then too).
-    fn clear(&mut self, commands: &mut Commands) {
-        for e in self.cells.drain().map(|(_, s)| s.entity).chain(self.spawning.drain().map(|(_, s)| s.entity)).chain(self.dying.drain(..)) {
-            commands.entity(e).try_despawn();
+    fn clear(&mut self, commands: &mut Commands, cut: Option<&mut world::DoorCleanup>) {
+        let roots = self.cells.drain().map(|(_, s)| s.entity).chain(self.spawning.drain().map(|(_, s)| s.entity)).chain(self.dying.drain(..));
+        if let Some(cut) = cut {
+            cut.hide(commands, roots);
+        } else {
+            for e in roots {
+                commands.entity(e).try_despawn();
+            }
         }
         self.ahead = ReadAhead::default();
         self.pending_swaps.clear();
@@ -579,7 +588,7 @@ pub fn ring_casts_shadows(shadows: bool, reach: f32, loaded: i32) -> bool {
 /// The ring's streaming each frame (module notes); after `world::stream`, before
 /// [`fade_ring`]. Its whole main-thread time once the ring has been on is added to the
 /// summary's milliseconds (the commands it queues are applied later, outside it).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn stream(
     mut commands: Commands,
     world: Res<WorldData>,
@@ -591,22 +600,26 @@ pub fn stream(
     mut models: ModelCtx,
     mut terrain: TerrainMaterials,
     mut emittance: ResMut<EmittanceState>,
-    (sim, loading): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>),
-    children: Query<&Children>,
+    (sim, loading, gpu, pace): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::gpu_ready::GpuReady>>, Option<Res<crate::stream_pace::StreamPace>>),
+    mut door: world::DoorCleanup,
     mut trees: crate::tree::TreeCtx,
 ) {
     let ring = &mut *ring;
+    let cut = door.step(&mut commands, (ring.world, ring.travels), world.world, &streamer);
     let choice = graphics.full_detail;
     if choice.radius() == 0 && ring.radius == 0 && ring.cells.is_empty() && ring.spawning.is_empty() && ring.dying.is_empty() {
         return;
     }
     let started = Instant::now();
+    if let Some(p) = pace.as_deref() {
+        p.reach(Job::FullDetail);
+    }
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
-    world::despawn_dying(&mut commands, &mut ring.dying, &children);
+    world::despawn_dying(&mut commands, &mut ring.dying, &door.children);
     // Gone at once with the loaded cells: a travel, another worldspace, an interior.
     let centre = streamer.centre.filter(|_| streamer.interior.is_none());
     if ring.world != world.world || ring.travels != streamer.travels || centre.is_none() {
-        ring.clear(&mut commands);
+        ring.clear(&mut commands, cut.then_some(&mut door));
         ring.world = world.world;
         ring.travels = streamer.travels;
     }
@@ -638,7 +651,8 @@ pub fn stream(
     let loaded_at = |c: Grid| streamer.loaded.contains_key(&c).then(|| (streamer.cell_level(c), !streamer.fades.contains_key(&c)));
     let want = if outer > 0 { ring_cells(centre, loaded, outer) } else { Vec::new() };
     let rate = if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 };
-    for c in step_cells(&mut ring.cells, loaded_at, centre, loaded, outer, shrank, fading, rate, &want) {
+    let held = |e: Entity| gpu.as_deref().is_some_and(|g| g.holds(e));
+    for c in step_cells(&mut ring.cells, loaded_at, &held, centre, loaded, outer, shrank, fading, rate, &want) {
         if let Some(s) = ring.cells.remove(&c) {
             ring.retire(&mut commands, s.entity);
         }
@@ -657,10 +671,14 @@ pub fn stream(
 
     // New work only while the loaded grid is complete and nothing of it is spawning,
     // within the frame's budget from here (the read-ahead's bookkeeping included).
-    let deadline = Instant::now() + SPAWN_BUDGET;
+    // [local perf r19] From the frame's shared streaming allowance (stream_pace.rs), as the
+    // loaded cells' spawning is.
+    let deadline = Instant::now() + pace.as_deref().map_or(SPAWN_BUDGET, |p| p.time(SPAWN_BUDGET));
+    let _spending = pace.as_deref().map(|p| p.spending());
     let behind_screen = loading.is_some_and(|l| l.unseen_frames());
     let complete = (-loaded..=loaded).all(|dx| (-loaded..=loaded).all(|dy| streamer.loaded.contains_key(&(centre.0 + dx, centre.1 + dy))));
-    let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen;
+    // A frame with no room for the ring's next piece starts none (stream_pace.rs).
+    let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen && !pace.as_deref().is_some_and(|p| p.holds(Job::FullDetail, || true));
     let tile = terrain.settings.tile;
     {
         let FullDetailRing { cells, spawning, ahead, .. } = ring;
@@ -757,7 +775,7 @@ pub fn stream(
 /// and the fades; the cells to drop. `loaded_at`: the loaded cell in a square, its level
 /// and whether it is at rest; `want`: the ring's cells now; `rate`: a frame's fade step.
 #[allow(clippy::too_many_arguments)]
-pub fn step_cells(cells: &mut HashMap<Grid, RingCellState>, loaded_at: impl Fn(Grid) -> Option<(f32, bool)>, centre: Grid, loaded: i32, outer: i32, shrank: bool, fading: bool, rate: f32, want: &[Grid]) -> Vec<Grid> {
+pub fn step_cells(cells: &mut HashMap<Grid, RingCellState>, loaded_at: impl Fn(Grid) -> Option<(f32, bool)>, held: &dyn Fn(Entity) -> bool, centre: Grid, loaded: i32, outer: i32, shrank: bool, fading: bool, rate: f32, want: &[Grid]) -> Vec<Grid> {
     let mut gone: Vec<Grid> = Vec::new();
     for (c, s) in cells.iter_mut() {
         let st = steps(*c, centre);
@@ -788,6 +806,10 @@ pub fn step_cells(cells: &mut HashMap<Grid, RingCellState>, loaded_at: impl Fn(G
     for (c, s) in cells.iter_mut() {
         // Held at rest under a loaded cell ([`hand_off`]).
         if s.under || gone.contains(c) {
+            continue;
+        }
+        // Held hidden until its meshes and materials are on the GPU (gpu_ready.rs).
+        if !s.leaving && s.level <= 0.0 && held(s.entity) {
             continue;
         }
         s.level = (s.level + if s.leaving { -rate } else { rate }).clamp(0.0, 1.0);
@@ -887,7 +909,7 @@ fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut 
     if !drawn_for_enable_state(enabled, p.deleted(), ctx.sim.is_some()) {
         return Spawned::Done;
     }
-    let base = p.base.and_then(|b| base_object(world.lo, world.schema, b));
+    let base = p.base.and_then(|b| fnv_world::placed::base_object_cached(world.lo, world.schema, b));
     let flag = flagged(world.lo, &p);
     match ring_choice(classify_ref(&p, base.as_ref(), || true), base.as_ref().map(|b| &b.sig), flag) {
         RingRef::Draw => {}
@@ -942,7 +964,7 @@ fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut 
             }
         }
     }
-    let drawn = world::spawn_model(commands, sp.entity, world, &p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut ring.models, SpawnMode::Scenery, false);
+    let drawn = world::spawn_model(commands, sp.entity, world, &p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut ring.models, SpawnMode::Ring, false);
     // One whose model spawned no shape may be drawn by a later model (a swap); a flagged
     // one keeps its cell's LOD segment meanwhile.
     kept.refs.record(r, flag, drawn);
@@ -1050,9 +1072,7 @@ pub fn fade_ring(
             let was = s.applied.replace(want);
             if fading {
                 let range = want.range();
-                for e in children.iter_descendants(s.entity).filter(|&e| meshes.contains(e)) {
-                    commands.entity(e).insert(range.clone());
-                }
+                fade::queue_range(&mut commands, &children, &meshes, s.entity, range);
             } else if was.is_none_or(|w| w.hidden() != want.hidden()) {
                 commands.entity(s.entity).insert(if want.hidden() { Visibility::Hidden } else { Visibility::Inherited });
             }
@@ -1112,6 +1132,7 @@ pub fn swap_outcome(ready: bool, drawn: Option<bool>) -> SwapOutcome {
 pub struct DrawnCells<'w> {
     pub streamer: Res<'w, Streamer>,
     ring: Option<Res<'w, FullDetailRing>>,
+    gpu: Option<Res<'w, crate::gpu_ready::GpuReady>>,
 }
 
 impl DrawnCells<'_> {
@@ -1126,9 +1147,29 @@ impl DrawnCells<'_> {
         drawn_cells(self.streamer.loaded.keys().map(|c| (*c, !self.streamer.fades.contains_key(c))), self.ring(), blocks)
     }
 
-    /// The cells fully drawn: the LOD terrain is cut out there.
+    /// The cells fully drawn: the LOD terrain is cut out there. A cell let go at
+    /// gpu_ready.rs's cap is left out until its own ground is on the GPU ([`gate_ground`]),
+    /// so the LOD terrain is not cut out under ground that is not drawn yet.
+    #[cfg(test)]
     pub fn full(&self) -> HashSet<Grid> {
-        self.cells(false).into_iter().filter(|(_, full)| *full).map(|(c, _)| c).collect()
+        self.full_of(&self.cells(false)).0
+    }
+
+    /// [`Self::full`] of these [`Self::cells`] (those for the terrain), and whether a cell
+    /// waited for its ground: then the same cells may be fully drawn in another way next time.
+    pub fn full_of(&self, cells: &[(Grid, bool)]) -> (HashSet<Grid>, bool) {
+        let mut full: HashSet<Grid> = cells.iter().filter(|(_, full)| *full).map(|(c, _)| *c).collect();
+        // [design] No gate while no cell waits for its ground (nearly always; never without
+        // a renderer or with `NVF_GPU_HOLD=0`): one atomic read, the set as it was.
+        let Some(mut gate) = self.gpu.as_deref().and_then(|g| g.ground_gate()) else { return (full, false) };
+        let s = &*self.streamer;
+        gate_ground(&mut full, |c| s.loaded.get(c).map(|&e| (e, !s.fades.contains_key(c))), self.ring(), |e| gate.waits(e));
+        (full, true)
+    }
+
+    /// Whether a cell waits for its ground now ([`Self::full_of`]).
+    pub fn ground_waits(&self) -> bool {
+        self.gpu.as_deref().is_some_and(|g| g.ground_waiting())
     }
 
     /// How much of cell `c` is drawn for its LOD segment's crossfade: the loaded cell's
@@ -1157,10 +1198,38 @@ pub fn drawn_cells(loaded: impl Iterator<Item = (Grid, bool)>, ring: Option<&Has
     out
 }
 
+/// Leave out of `full` ([`DrawnCells::full_of`]) the cells whose own ground is not on the GPU
+/// (`waits`: the cell entity was let go at gpu_ready.rs's cap and its land meshes are still
+/// queued), so the LOD terrain stays under them until it is [design; observed before: the
+/// distant ground blank under such a cell until its own was uploaded, gpu_ready.rs]:
+/// - a loaded cell that waits, whatever the ring draws in its square (a ring cell under a
+///   loaded cell draws only the complement of its fade, [`hand_off`]: nothing at rest);
+/// - a ring cell that waits, unless the loaded cell of its square is at rest (then that
+///   cell draws the ground, and has it).
+///
+/// `loaded`: the loaded cell in a square and whether it is at rest. Only the terrain's cut:
+/// the object LOD's segments ([`DrawnCells::cells`]) follow the fades as before.
+pub fn gate_ground(full: &mut HashSet<Grid>, loaded: impl Fn(&Grid) -> Option<(Entity, bool)>, ring: Option<&HashMap<Grid, RingCellState>>, mut waits: impl FnMut(Entity) -> bool) {
+    full.retain(|c| match loaded(c) {
+        Some((e, _)) if waits(e) => false,
+        Some((_, true)) => true,
+        _ => !ring.and_then(|r| r.get(c)).is_some_and(|s| waits(s.entity)),
+    });
+}
+
 /// [`DrawnCells::block_level`] from the loaded cell's level.
 pub fn block_level(loaded: f32, ring: Option<&HashMap<Grid, RingCellState>>, c: Grid) -> f32 {
     let ring = ring.and_then(|r| r.get(&c)).filter(|s| !s.keep_segment()).map_or(0.0, |s| s.level);
     loaded.max(ring)
+}
+
+#[cfg(test)]
+impl FullDetailRing {
+    /// Tests: a ring cell at `level`, one that keeps its LOD segment if `keep`.
+    pub(crate) fn test_cell(&mut self, c: Grid, level: f32, leaving: bool, keep: bool) {
+        let kept = KeptRefs { never: if keep { BTreeSet::from([1]) } else { BTreeSet::new() }, ..Default::default() };
+        self.cells.insert(c, RingCellState { entity: Entity::PLACEHOLDER, level, leaving, kept, trees_kept: false, under: false, small: Vec::new(), applied: None, shadow: None });
+    }
 }
 
 /// The exit summary (module notes), only when the ring was on at some time.
@@ -1187,7 +1256,7 @@ impl Plugin for FullDetailPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FullDetailRing>()
             .add_systems(Update, (stream.run_if(world::world_not_held).before(nvf_play::PlaySet::Sync), fade_ring).chain().after(world::stream).before(fade::fade_cells))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -1321,7 +1390,7 @@ mod tests {
         let mut seen = Vec::new();
         for (i, (&(outer, shrank), &l)) in outers.iter().zip(loaded).enumerate() {
             let want = if outer > 0 { ring_cells(centre, 2, outer) } else { Vec::new() };
-            for c in step_cells(&mut cells, |c| if c == (3, 0) { l } else { None }, centre, 2, outer, shrank, true, 0.25, &want) {
+            for c in step_cells(&mut cells, |c| if c == (3, 0) { l } else { None }, &|_| false, centre, 2, outer, shrank, true, 0.25, &want) {
                 cells.remove(&c);
             }
             let n = coverage(cells.get(&(3, 0)), l.map(|(level, _)| level));
@@ -1359,7 +1428,7 @@ mod tests {
                 let mut cells = HashMap::from([(c, s)]);
                 let want = if to > 0 { ring_cells((0, 0), 2, to) } else { Vec::new() };
                 let shrank = to < from;
-                let gone = step_cells(&mut cells, |_| None, (0, 0), 2, to, shrank, true, 0.25, &want);
+                let gone = step_cells(&mut cells, |_| None, &|_| false, (0, 0), 2, to, shrank, true, 0.25, &want);
                 let leaves = to == 0 || st > to;
                 assert!(gone.is_empty(), "{from} -> {to}, step {st}: never dropped at once");
                 assert_eq!(cells[&c].leaving, leaves, "{from} -> {to}, step {st}");
@@ -1655,9 +1724,9 @@ mod tests {
         assert!(shown(&mut app, viewer, DISABLED).is_empty(), "the viewer leaves it out");
         // Its cell loads: the ring's copy gives way to it, and goes once it is fully drawn.
         let mut cells = HashMap::from([((3, 0), state(1.0, false, false))]);
-        assert!(step_cells(&mut cells, |_| Some((0.5, false)), (1, 0), 2, 3, false, true, 0.1, &[]).is_empty());
+        assert!(step_cells(&mut cells, |_| Some((0.5, false)), &|_| false, (1, 0), 2, 3, false, true, 0.1, &[]).is_empty());
         assert_eq!(ring_range(cells[&(3, 0)].level, Some(0.5)), RingRange::Under(fade::step(0.5)));
-        assert_eq!(step_cells(&mut cells, |_| Some((1.0, true)), (1, 0), 2, 3, false, true, 0.1, &[]), [(3, 0)], "one door, the loaded cell's");
+        assert_eq!(step_cells(&mut cells, |_| Some((1.0, true)), &|_| false, (1, 0), 2, 3, false, true, 0.1, &[]), [(3, 0)], "one door, the loaded cell's");
     }
 
     /// Stage 2: the distant tree billboards crossfade against ring cells' trees as against
@@ -1785,6 +1854,73 @@ mod tests {
         assert_eq!(masks[&(0, 0)], (9, 139));
         assert_eq!(masks[&(4, 0)], (0, 1), "ring (4, 0) fading in");
         assert!(!masks.contains_key(&(-4, 0)));
+    }
+
+    /// The ground gate (gpu_ready.rs): the LOD terrain is not cut out under a cell let go
+    /// at the cap whose own ground is not on the GPU, loaded or ring; other cells, and
+    /// every cell while none waits, are cut as before.
+    #[test]
+    fn the_lod_is_not_cut_under_ground_that_is_not_drawn() {
+        let e = |k: u32| Entity::from_raw_u32(k).unwrap();
+        let on = |entity: Entity| RingCellState { entity, ..state(1.0, false, false) };
+        // Loaded at rest: (0, 0) and (1, 0); loaded and fading in: (2, 0), with a ring cell
+        // standing by under it; ring only: (3, 0) and (4, 0).
+        let loaded = |c: &Grid| match *c {
+            (0, 0) => Some((e(1), true)),
+            (1, 0) => Some((e(2), true)),
+            (2, 0) => Some((e(3), false)),
+            _ => None,
+        };
+        let ring = HashMap::from([((2, 0), on(e(13))), ((3, 0), on(e(14))), ((4, 0), on(e(15))), ((1, 0), on(e(12)))]);
+        let all: HashSet<Grid> = (0..5).map(|x| (x, 0)).collect();
+        let gated = |waiting: &[u32]| {
+            let mut full = all.clone();
+            gate_ground(&mut full, loaded, Some(&ring), |entity| waiting.iter().any(|&k| e(k) == entity));
+            let mut out: Vec<i32> = full.into_iter().map(|c| c.0).collect();
+            out.sort_unstable();
+            out
+        };
+        assert_eq!(gated(&[]), [0, 1, 2, 3, 4], "none waits: as before");
+        assert_eq!(gated(&[1]), [1, 2, 3, 4], "a loaded cell at rest without its ground");
+        assert_eq!(gated(&[14]), [0, 1, 2, 4], "a ring cell without its ground");
+        assert_eq!(gated(&[12]), [0, 1, 2, 3, 4], "the loaded cell over it is at rest and has its ground");
+        assert_eq!(gated(&[13]), [0, 1, 3, 4], "the ring cell draws the complement of the loaded cell's fade");
+        assert_eq!(gated(&[3]), [0, 1, 3, 4], "the loaded cell fading in over a ring cell has no ground");
+        // Without the ring.
+        let mut full: HashSet<Grid> = HashSet::from([(0, 0), (1, 0)]);
+        gate_ground(&mut full, loaded, None, |entity| entity == e(2));
+        assert_eq!(full, HashSet::from([(0, 0)]));
+    }
+
+    /// The same through gpu_ready.rs's own gate, over a cell's frames: held hidden and
+    /// fading in it is not fully drawn (as before); let go at the cap and at rest it is
+    /// left out while its ground is queued, and comes in once, for good, when the ground is
+    /// on the GPU. With no cell waiting there is no gate to ask.
+    #[test]
+    fn a_let_go_cell_is_fully_drawn_once_its_ground_is_in() {
+        let gpu = crate::gpu_ready::GpuReady::default();
+        let cell = Entity::from_raw_u32(7).unwrap();
+        let full_at = |rest: bool| {
+            // `DrawnCells::full`: the loaded cells not fading, then the gate if any waits.
+            let mut full: HashSet<Grid> = drawn_cells([((0, 0), rest), ((1, 0), true)].into_iter(), None, false).into_iter().filter(|(_, f)| *f).map(|(c, _)| c).collect();
+            if let Some(mut gate) = gpu.ground_gate() {
+                gate_ground(&mut full, |c| (*c == (0, 0)).then_some((cell, rest)), None, |e| gate.waits(e));
+            }
+            full.contains(&(0, 0))
+        };
+        assert!(gpu.ground_gate().is_none(), "no cell waits: no gate, no lock");
+        let mut frames = vec![full_at(false), full_at(false)];
+        gpu.let_go_for_test(cell);
+        frames.extend([full_at(false), full_at(true), full_at(true)]);
+        gpu.ground_in_for_test();
+        frames.extend([full_at(true), full_at(true)]);
+        assert_eq!(frames, [false, false, false, false, false, true, true]);
+        assert_eq!(frames.windows(2).filter(|w| w[0] != w[1]).count(), 1, "cut once");
+        assert!(gpu.ground_gate().is_none());
+        assert!(gpu.summary().contains("put off under 1 of those"), "{}", gpu.summary());
+        // A cell that never waited (no renderer, `NVF_GPU_HOLD=0`, or ready before the cap)
+        // is fully drawn as soon as it is at rest.
+        assert!(full_at(true) && crate::gpu_ready::GpuReady::default().ground_gate().is_none());
     }
 
     #[test]

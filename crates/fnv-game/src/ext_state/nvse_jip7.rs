@@ -1,11 +1,11 @@
 //! What `nvse_jip7` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::FormMap;
 use serde_json::Value as Json;
 use crate::game::Game;
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// Canonical live session view of an `AMEF` record (or `TempCloneForm` clone of one),
 /// combining `SetAmmoEffectTraitNumeric` / `SetAmmoEffectTraitNumericAlt` overrides over
@@ -36,10 +36,10 @@ pub struct ClimateWeather {
 #[derive(Debug, Default)]
 pub struct Jip7State {
     /// AddAmmoEffect's and RemoveAmmoEffect's lists, by ammunition (`Game::ammo_effects`).
-    pub ammo_effects: HashMap<FormId, Vec<FormId>>,
+    pub ammo_effects: FormMap<Vec<FormId>>,
     /// ClimateAddWeatherType's and ClimateRemoveWeatherType's lists, by climate
     /// (`Game::climate_weathers`).
-    pub climate_weathers: HashMap<FormId, Vec<ClimateWeather>>,
+    pub climate_weathers: FormMap<Vec<ClimateWeather>>,
     /// SetWeatherTransitionTimeOverride's seconds (`None`: the weathers' own).
     pub weather_transition: Option<f64>,
     /// SetArmorConditionPenalty's multiplier (`None`: the default 1.0).
@@ -47,7 +47,7 @@ pub struct Jip7State {
     /// SetDamageToArmorMaxPercent's share (`None`: not set).
     pub damage_to_armor_max: Option<f64>,
     /// SetImpactDataTraitNumeric 13's flags as set, read back by GetImpactDataTrait 16.
-    pub impact_flags: HashMap<FormId, u32>,
+    pub impact_flags: FormMap<u32>,
 }
 
 pub fn amef_type_code(label: &str) -> Option<u8> {

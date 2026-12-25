@@ -32,7 +32,7 @@ use nvf_assets::anim_play::Clip;
 use nvf_assets::model::ModelCtx;
 use nvf_play::slots::seat::SeatPhase;
 use nvf_play::slots::{SlotsScreen, SlotsSeat, SlotsSpin, SpinPhase};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// [observed: IDLE `NVSlotMachineInsertCoin` MODL].
@@ -112,12 +112,30 @@ impl SlotClips {
 
 pub struct SlotsSeatPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SlotsSeatBodySet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SlotsSeatOwnSet;
+
 impl Plugin for SlotsSeatPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SlotIdle>()
             .init_resource::<SlotClips>()
-            .add_systems(Update, (get_up, hold).chain().in_set(nvf_play::player::BodySet).before(crate::furniture::drive_player))
-            .add_systems(Update, own.after(nvf_play::PlaySet::Ui));
+            .add_systems(Update, (get_up, hold).chain().in_set(nvf_play::player::BodySet).before(crate::furniture::drive_player).in_set(SlotsSeatBodySet))
+            .add_systems(Update, own.after(nvf_play::PlaySet::Ui).in_set(SlotsSeatOwnSet));
+        nvf_assets::gate_set(app, Update, SlotsSeatBodySet, |s: Res<SlotsScreen>, seat: Res<SlotsSeat>, mut was: Local<bool>| {
+            let on = s.0.is_some() || seat.phase != SeatPhase::Free;
+            let run = on || *was;
+            *was = on;
+            run
+        });
+        nvf_assets::gate_set(app, Update, SlotsSeatOwnSet, |s: Res<SlotsScreen>, seat: Res<SlotsSeat>, spins: Res<Messages<SlotsSpin>>, mut was: Local<bool>| {
+            let on = s.0.is_some() || seat.phase != SeatPhase::Free || !spins.is_empty();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

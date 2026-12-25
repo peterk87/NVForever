@@ -357,6 +357,7 @@ impl PreparedRef {
 
 /// The terrain collider of an exterior cell, built but not in a world yet (see
 /// [`PreparedRef`]; added by [`PhysWorld::insert_terrain`]).
+#[derive(Clone)]
 pub struct PreparedTerrain {
     pub grid: (i32, i32),
     collider: ColliderBuilder,
@@ -377,6 +378,13 @@ impl PreparedTerrain {
     fn build(k: f32, grid: (i32, i32), heights: &[f32]) -> PreparedTerrain {
         PreparedTerrain { grid, collider: crate::terrain::collider(grid, heights, k) }
     }
+}
+
+/// `NVF_CHAR_ADD_NO_REFRESH` (local perf round 7, on unless `=0`):
+/// [`PhysWorld::queries_without_new_characters`] may leave the broad phase as it is.
+fn char_add_no_refresh_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_CHAR_ADD_NO_REFRESH").map_or(true, |v| v.trim() != "0"))
 }
 
 /// What marked the world dirty, so that the next query refreshes the broad phase
@@ -447,6 +455,9 @@ pub struct RefreshStats {
     /// Bodies whose islands the refreshes put right after the detection
     /// (`crate::islands`): woken with their island, or a fixed body's type told again.
     pub repair_islands: u64,
+    /// Probes that saw the world before characters added since the last refresh
+    /// ([`PhysWorld::queries_without_new_characters`]) instead of refreshing it.
+    pub stale_probes: u64,
 }
 
 pub struct PhysWorld {
@@ -497,6 +508,11 @@ pub struct PhysWorld {
     refresh_stats: RefreshStats,
     /// Bodies inserted since the last step or no-time registration refresh.
     pub(crate) new_bodies: Vec<RigidBodyHandle>,
+    /// A `Bodies` mark since the last refresh or step that was not a character added
+    /// ([`PhysWorld::add_character`]): a removal, or any other body or collider. Only
+    /// with none may [`PhysWorld::queries_without_new_characters`] leave the broad phase as
+    /// it is (local perf round 7, `NVF_CHAR_ADD_NO_REFRESH`).
+    pub(crate) bodies_other: bool,
     /// Bodies struck ([`PhysWorld::push_ref`], [`PhysWorld::push_dynamic`]) or moved by
     /// setting their position ([`PhysWorld::body_placed`]) since the last step (see
     /// [`PhysWorld::update_queries`]).
@@ -606,6 +622,7 @@ impl PhysWorld {
             dirty_by: 0,
             refresh_stats: RefreshStats::default(),
             new_bodies: Vec::new(),
+            bodies_other: false,
             struck: Vec::new(),
             pending_sleep: Vec::new(),
             steps: 0,
@@ -839,7 +856,7 @@ impl PhysWorld {
             if blown {
                 self.wind.entry(p.form_id).or_default().push(body);
             }
-            report.colliders += self.attach(body, owner, &o.material, o.leaves, o.shell);
+            report.colliders += self.attach(body, owner, &o.material, o.leaves, o.shell, o.motion == Motion::Static);
             if o.rooted {
                 for c in self.w.bodies[body].colliders().to_vec() {
                     self.w.colliders[c].set_collision_groups(crate::actors::NO_CONTACTS);
@@ -872,7 +889,7 @@ impl PhysWorld {
         report
     }
 
-    fn attach(&mut self, body: RigidBodyHandle, owner: Owner, o: &Material, leaves: Vec<Leaf>, shell: f32) -> usize {
+    fn attach(&mut self, body: RigidBodyHandle, owner: Owner, o: &Material, leaves: Vec<Leaf>, shell: f32, fixed: bool) -> usize {
         let n = leaves.len();
         for (i, leaf) in leaves.into_iter().enumerate() {
             let mut c = ColliderBuilder::new(leaf.shape).position(leaf.pose).user_data(owner.encode_segment(i as u16));
@@ -881,6 +898,12 @@ impl PhysWorld {
             }
             if o.restitution.is_finite() && o.restitution >= 0.0 {
                 c = c.restitution(o.restitution);
+            }
+            if fixed {
+                // A static body never moves and its mass is never read: rapier would
+                // otherwise integrate the shape's volume (O(triangles) for a mesh) on the
+                // main thread for every collider a cell brings.
+                c = c.mass_properties(MassProperties::default());
             }
             let h = self.w.insert_collider(c, Some(body));
             if !leaf.materials.is_empty() {
@@ -1650,6 +1673,12 @@ impl PhysWorld {
     }
 
     /// Current state of each body of a reference, in object order.
+    /// The first of [`Self::ref_bodies`], without building the list (asked for every
+    /// loose body every frame).
+    pub fn ref_first_body(&self, form_id: u32) -> Option<BodyState> {
+        self.refs.get(&form_id).and_then(|v| v.first()).map(|&b| body_state(&self.w.bodies[b], self.k))
+    }
+
     pub fn ref_bodies(&self, form_id: u32) -> Vec<BodyState> {
         self.refs.get(&form_id).into_iter().flatten().map(|&b| body_state(&self.w.bodies[b], self.k)).collect()
     }
@@ -1743,6 +1772,7 @@ impl PhysWorld {
         self.dirty = false;
         self.hitvol_colliders_changed = false;
         self.new_bodies.clear();
+        self.bodies_other = false;
         self.struck.clear();
         // The positive step consumed the old changes. Keep any marks/new bodies
         // produced by quarantine remedies for the next query registration.
@@ -1907,6 +1937,7 @@ impl PhysWorld {
             // Only these changes were consumed by this pass. A remedy below may
             // add bodies/marks; do not clear those before their own registration.
             self.new_bodies.clear();
+            self.bodies_other = false;
             self.dirty = false;
             self.dirty_by = 0;
             self.hitvol_colliders_changed = false;
@@ -1935,6 +1966,24 @@ impl PhysWorld {
         Queries { world: self, skip_hit_volumes: true }
     }
 
+    /// [`PhysWorld::queries_no_hitvol`] for a probe that may see the world as it was before
+    /// the characters added since the last refresh (and keyframed bodies posed since): when
+    /// those, hit volumes and nothing else changed (no body removed, struck or woken), the
+    /// broad phase is left as it is. A collider not in the broad phase yet is not met; one
+    /// removed would be, so a removal always refreshes. For a placement's ground probes
+    /// ([`PhysState`]'s `add_npc` in the engine): thirty fighters given bodies again in one
+    /// frame of a battle each paid a full zero-dt narrow phase for the one before them,
+    /// 5 ms of a 70 ms frame [observed 2026-12-12, 25-a-side battle, profile spans].
+    /// `NVF_CHAR_ADD_NO_REFRESH=0`: always [`PhysWorld::queries_no_hitvol`].
+    pub fn queries_without_new_characters(&mut self) -> Queries<'_> {
+        const ALLOWED: u8 = (1 << DirtyBy::HitVolume as u8) | (1 << DirtyBy::Bodies as u8) | (1 << DirtyBy::Transform as u8);
+        if char_add_no_refresh_on() && self.dirty && self.dirty_by & !ALLOWED == 0 && !self.bodies_other && self.struck.is_empty() && self.pending_sleep.is_empty() {
+            self.refresh_stats.stale_probes += 1;
+            return Queries { world: self, skip_hit_volumes: true };
+        }
+        self.queries_no_hitvol()
+    }
+
     /// Scene queries for a ray that needs actor capsules only when they could be hit [design].
     /// Ragdolls and character controllers remain visible in either case.
     pub fn queries_for_ray(&mut self, origin: [f32; 3], direction: [f32; 3], reach: f32, filter: &Filter) -> Queries<'_> {
@@ -1955,6 +2004,17 @@ impl PhysWorld {
         self.dirty = true;
         self.dirty_by |= 1 << by as u8;
         self.refresh_stats.marks[by as usize] += 1;
+        if by == DirtyBy::Bodies {
+            self.bodies_other = true;
+        }
+    }
+
+    /// A character was added ([`PhysWorld::add_character`]): a `Bodies` mark that
+    /// [`PhysWorld::queries_without_new_characters`] may leave for later.
+    pub(crate) fn mark_character_added(&mut self) {
+        self.dirty = true;
+        self.dirty_by |= 1 << DirtyBy::Bodies as u8;
+        self.refresh_stats.marks[DirtyBy::Bodies as usize] += 1;
     }
 
     /// Diagnostics: a refresh asked for by `by` (before its work; reads only sizes).
@@ -2098,6 +2158,7 @@ impl PhysWorld {
             dirty_by: self.dirty_by,
             refresh_stats: self.refresh_stats,
             new_bodies: self.new_bodies.clone(),
+            bodies_other: self.bodies_other,
             struck: self.struck.clone(),
             pending_sleep: self.pending_sleep.clone(),
             steps: self.steps,
@@ -2366,6 +2427,29 @@ impl Queries<'_> {
             Some((qp.colliders.get_unknown_gen(found.0)?.1, found.1))
         })?;
         Some(self.ray_hit(c, &ray, hit))
+    }
+
+    /// Whether anything `filter` accepts lies on the ray within `max_distance`: the
+    /// answer of `ray(..).is_some()`, without the hit's normal, material or tie-breaking.
+    /// The search ends at the first hit found (any, not the nearest) [engineering choice:
+    /// sight rays only ask whether a line is blocked].
+    pub fn ray_blocked(&self, origin: [f32; 3], direction: [f32; 3], max_distance: f32, filter: &Filter) -> bool {
+        let Some(dir) = vec3(direction).try_normalize() else { return false };
+        let ray = Ray::new(vec3(origin) * self.world.k, dir);
+        let max = max_distance * self.world.k;
+        let w = &self.world.w;
+        self.with_filter(filter, |f| {
+            let qp = w.query_pipeline_with_filter(f);
+            // A hit's cost below every node's (`find_best` prunes what costs at least the
+            // best so far) ends the search at once.
+            qp.bvh
+                .find_best(
+                    max,
+                    |node, bound| node.cast_ray(&ray, bound),
+                    |id, _| qp.map_typed_part_at(id, |pose, part, _| part.cast_ray(pose.expect("a collider has a pose"), &ray, max, true).filter(|&t| t < max).map(|_| -1.0f32))?,
+                )
+                .is_some()
+        })
     }
 
     fn ray_hit(&self, c: ColliderHandle, ray: &Ray, hit: RayIntersection) -> RayHit {

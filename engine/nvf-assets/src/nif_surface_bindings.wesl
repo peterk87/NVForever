@@ -297,7 +297,7 @@ struct NifSurface {
 // nvf_assets terrain_sampling.wesl `terrain_sample_diffuse` and terrain_pbr.wesl
 // `terrain_bindless_diffuse`, with the bindless table indexed here, where it is read
 // (through this material's palette row, as `detail_sample`).
-@if(MESH_TERRAIN_BLEND && BINDLESS) fn detail_sample_taps(instance_index: u32, image: u32, palette_sampler: u32, taps: TerrainTaps, fp: TerrainFootprint) -> vec4<f32> {
+@if(MESH_TERRAIN_BLEND && BINDLESS && !NVF_MTBLEND_SIMPLE) fn detail_sample_taps(instance_index: u32, image: u32, palette_sampler: u32, taps: TerrainTaps, fp: TerrainFootprint) -> vec4<f32> {
     let slot = material_slot(instance_index);
     let image_slot = nif_indices[slot].palette[image & 0xffffu];
     let sampler_slot = nif_indices[slot].palette[PALETTE_IMAGES + (palette_sampler & 0xffffu)];
@@ -316,7 +316,7 @@ struct NifSurface {
 // `terrain_bindless_normal`'s rule: each tap decoded by `decode`'s StandardMaterial flags and
 // turned back, blended, unit length), in the frame `tbn` (terrain_sampling.wesl
 // `terrain_world_normal`; the landscape is never seen from behind).
-@if(MESH_TERRAIN_BLEND && BINDLESS) fn detail_normal_taps(instance_index: u32, image: u32, palette_sampler: u32, decode: u32, tbn: mat3x3<f32>, taps: TerrainTaps, fp: TerrainFootprint) -> vec3<f32> {
+@if(MESH_TERRAIN_BLEND && BINDLESS && !NVF_MTBLEND_SIMPLE) fn detail_normal_taps(instance_index: u32, image: u32, palette_sampler: u32, decode: u32, tbn: mat3x3<f32>, taps: TerrainTaps, fp: TerrainFootprint) -> vec3<f32> {
     let slot = material_slot(instance_index);
     let image_slot = nif_indices[slot].palette[image & 0xffffu];
     let sampler_slot = nif_indices[slot].palette[PALETTE_IMAGES + (palette_sampler & 0xffffu)];
@@ -340,7 +340,7 @@ struct NifSurface {
 // level from the coordinate's change across a view pixel `dx`, `dy` without the mip bias,
 // scaled by the texture's size, plus the view's mip bias), read with the palette sampler at
 // that explicit level.
-@if(MESH_TERRAIN_BLEND && BINDLESS) fn detail_height_reference(instance_index: u32, image: u32, palette_sampler: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, bias: f32, local: bool) -> vec3<f32> {
+@if(MESH_TERRAIN_BLEND && BINDLESS && !NVF_MTBLEND_SIMPLE) fn detail_height_reference(instance_index: u32, image: u32, palette_sampler: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, bias: f32, local: bool) -> vec3<f32> {
     let slot = material_slot(instance_index);
     let image_slot = nif_indices[slot].palette[image & 0xffffu];
     let sampler_slot = nif_indices[slot].palette[PALETTE_IMAGES + (palette_sampler & 0xffffu)];
@@ -401,11 +401,6 @@ struct NifSurface {
     let offset = vec2(bitcast<f32>(terrain_detail_word(instance_index, q + 12u)), bitcast<f32>(terrain_detail_word(instance_index, q + 13u)));
     let tile = bitcast<f32>(terrain_detail_word(instance_index, q + 14u));
     let handedness = bitcast<f32>(terrain_detail_word(instance_index, q + 27u));
-    // #2550/#2551: the near draws' switches as their materials have them.
-    let height_blend = (flags & 16u) != 0u;
-    let anti = (flags & 32u) != 0u;
-    let overflow_anti = terrain_detail_word(instance_index, q + 28u);
-    let weighted = height_blend || anti;
     // The near draw's texture coordinate: the place in the world over the repeat, or in
     // the cell for a six-layer folded draw (terrain.wesl), then the base's transform. The
     // gradients follow the same linear map; the view's mip bias scales them, as
@@ -415,15 +410,6 @@ struct NifSurface {
     let scale = exp2(inputs.bias) / tile;
     let ddx = axes * inputs.ddx * scale;
     let ddy = axes * inputs.ddy * scale;
-    // The anti-tiled reads' footprint and taps, only where something reads anti-tiled.
-    var fp = TerrainFootprint(uv, ddx, ddy);
-    var taps: TerrainTaps;
-    if anti || overflow_anti != 0u {
-        let repeat = bitcast<f32>(terrain_detail_word(instance_index, q + 31u));
-        let at_scale = exp2(inputs.bias) / repeat;
-        fp = TerrainFootprint(axes * (place / repeat) + offset, axes * inputs.ddx * at_scale, axes * inputs.ddy * at_scale);
-        taps = terrain_hex3(fp.uv);
-    }
     let diffuse_sampler = samplers & 0xffffu;
     let normal_sampler = samplers >> 16u;
     let a = detail_attributes(instance_index, t);
@@ -434,142 +420,180 @@ struct NifSurface {
     let full = inputs.full != 0u;
     var colour = a.tint * base_rgb;
     var normal = plain;
-    if !weighted {
+    @if(NVF_MTBLEND_SIMPLE) {
         if (flags & 4u) != 0u { colour *= detail_sample(instance_index, images, diffuse_sampler, uv, ddx, ddy).rgb; }
         if full && (flags & 8u) != 0u {
             normal = apply_normal_mapping(detail_decode(decode, 0u), tbn, false, true, detail_sample(instance_index, images >> 16u, normal_sampler, uv, ddx, ddy).rgb);
         }
-    } else {
-        // The base draw's weights: base at 0, folded overlay k at k + 1 (terrain.wesl).
-        let n = min(folded, 6u);
-        var raw = array<vec4<f32>, 7>(vec4(1.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
-        var w = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-        if anti {
-            var remaining = 1.0;
-            for (var i = i32(n) - 1; i >= 0; i -= 1) {
-                if remaining == 0.0 {
-                    break;
-                }
-                let k = u32(i);
-                let o = saturate(detail_opacity(instance_index, t, k));
-                if o == 0.0 {
-                    continue;
-                }
-                raw[k + 1u] = detail_sample_taps(instance_index, terrain_detail_word(instance_index, q + 15u + k), diffuse_sampler, taps, fp);
-                w[k + 1u] = o * remaining;
-                remaining *= 1.0 - o;
+        for (var k = 0u; k < total; k++) {
+            let o = saturate(detail_opacity(instance_index, t, k));
+            if o == 0.0 {
+                continue;
             }
-            w[0] = remaining;
-        } else {
-            // [design] #2661 review: an overlay at opacity exactly 0 is not read. Its paint
-            // stays 0, so terrain_ordered_shares gives it the share 0
-            // and leaves every other share as it was; a height is taken only where the share
-            // is not 0, terrain_height_weights keeps a zero share zero, and colour and
-            // normal read a raw texel only where its weight is not 0, so the unread texel is
-            // never used.
-            var paint = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-            for (var k = 0u; k < n; k += 1u) {
-                let o = saturate(detail_opacity(instance_index, t, k));
-                if o == 0.0 {
-                    continue;
-                }
-                raw[k + 1u] = detail_sample(instance_index, terrain_detail_word(instance_index, q + 15u + k), diffuse_sampler, uv, ddx, ddy);
-                paint[k] = o;
-            }
-            w = terrain_ordered_shares(paint, n);
-        }
-        // The base's raw diffuse (white without a texture), anti-tiled only where it shows.
-        if (flags & 4u) != 0u {
-            if !anti {
-                raw[0] = detail_sample(instance_index, images, diffuse_sampler, uv, ddx, ddy);
-            } else if w[0] != 0.0 {
-                raw[0] = detail_sample_taps(instance_index, images, diffuse_sampler, taps, fp);
-            }
-        }
-        var f = w;
-        if height_blend {
-            // Depth competition from the same raw texels. Anti-tiled, the global reference
-            // always (terrain.wesl: a local one would need the same offset taps).
-            let depth = bitcast<f32>(terrain_detail_word(instance_index, q + 29u));
-            let gain = bitcast<f32>(terrain_detail_word(instance_index, q + 30u));
-            let local_reference = (flags & 64u) != 0u && !anti;
-            let height_dx = axes * inputs.ddx / tile;
-            let height_dy = axes * inputs.ddy / tile;
-            var height = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-            if w[0] != 0.0 && (flags & 4u) != 0u {
-                height[0] = terrain_height(raw[0].rgb, detail_height_reference(instance_index, images, diffuse_sampler, uv, height_dx, height_dy, inputs.bias, local_reference), gain);
-            }
-            for (var k = 0u; k < n; k += 1u) {
-                if w[k + 1u] != 0.0 {
-                    height[k + 1u] = terrain_height(raw[k + 1u].rgb, detail_height_reference(instance_index, terrain_detail_word(instance_index, q + 15u + k), diffuse_sampler, uv, height_dx, height_dy, inputs.bias, local_reference), gain);
-                }
-            }
-            f = terrain_height_weights(w, height, depth);
-        }
-        // Colour and normal with the same weights; a normal map read only where its texture
-        // contributes, then the sum made unit length once.
-        var colour_sum = vec3(0.0);
-        var normal_sum = vec3(0.0);
-        if f[0] != 0.0 {
-            colour_sum += f[0] * raw[0].rgb * a.tint * base_rgb;
-            var base_n = plain;
-            if full && (flags & 8u) != 0u {
-                if anti {
-                    base_n = detail_normal_taps(instance_index, images >> 16u, normal_sampler, detail_decode(decode, 0u), tbn, taps, fp);
-                } else {
-                    base_n = apply_normal_mapping(detail_decode(decode, 0u), tbn, false, true, detail_sample(instance_index, images >> 16u, normal_sampler, uv, ddx, ddy).rgb);
-                }
-            }
-            normal_sum += f[0] * base_n;
-        }
-        for (var k = 0u; k < n; k += 1u) {
-            if f[k + 1u] != 0.0 {
-                colour_sum += f[k + 1u] * raw[k + 1u].rgb * a.tint * base_rgb;
+            let pair = terrain_detail_word(instance_index, q + 15u + k);
+            let texel = detail_sample(instance_index, pair, diffuse_sampler, uv, ddx, ddy);
+            colour = mix(colour, texel.rgb * a.tint * select(vec3(1.0), base_rgb, k < folded), o);
+            if full {
                 var layer_n = plain;
-                if full && ((normals >> k) & 1u) != 0u {
-                    let pair = terrain_detail_word(instance_index, q + 15u + k);
+                if ((normals >> k) & 1u) != 0u {
+                    layer_n = apply_normal_mapping(detail_decode(decode, k + 1u), tbn, false, true, detail_sample(instance_index, pair >> 16u, diffuse_sampler, uv, ddx, ddy).rgb);
+                }
+                normal = mix(normal, layer_n, o);
+            }
+        }
+    }
+    @if(!NVF_MTBLEND_SIMPLE) {
+        // #2550/#2551: the near draws' switches as their materials have them.
+        let height_blend = (flags & 16u) != 0u;
+        let anti = (flags & 32u) != 0u;
+        let overflow_anti = terrain_detail_word(instance_index, q + 28u);
+        let weighted = height_blend || anti;
+        // The anti-tiled reads' footprint and taps, only where something reads anti-tiled.
+        var fp = TerrainFootprint(uv, ddx, ddy);
+        var taps: TerrainTaps;
+        if anti || overflow_anti != 0u {
+            let repeat = bitcast<f32>(terrain_detail_word(instance_index, q + 31u));
+            let at_scale = exp2(inputs.bias) / repeat;
+            fp = TerrainFootprint(axes * (place / repeat) + offset, axes * inputs.ddx * at_scale, axes * inputs.ddy * at_scale);
+            taps = terrain_hex3(fp.uv);
+        }
+        if !weighted {
+            if (flags & 4u) != 0u { colour *= detail_sample(instance_index, images, diffuse_sampler, uv, ddx, ddy).rgb; }
+            if full && (flags & 8u) != 0u {
+                normal = apply_normal_mapping(detail_decode(decode, 0u), tbn, false, true, detail_sample(instance_index, images >> 16u, normal_sampler, uv, ddx, ddy).rgb);
+            }
+        } else {
+            // The base draw's weights: base at 0, folded overlay k at k + 1 (terrain.wesl).
+            let n = min(folded, 6u);
+            var raw = array<vec4<f32>, 7>(vec4(1.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0));
+            var w = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            if anti {
+                var remaining = 1.0;
+                for (var i = i32(n) - 1; i >= 0; i -= 1) {
+                    if remaining == 0.0 {
+                        break;
+                    }
+                    let k = u32(i);
+                    let o = saturate(detail_opacity(instance_index, t, k));
+                    if o == 0.0 {
+                        continue;
+                    }
+                    raw[k + 1u] = detail_sample_taps(instance_index, terrain_detail_word(instance_index, q + 15u + k), diffuse_sampler, taps, fp);
+                    w[k + 1u] = o * remaining;
+                    remaining *= 1.0 - o;
+                }
+                w[0] = remaining;
+            } else {
+                // [design] #2661 review: an overlay at opacity exactly 0 is not read. Its paint
+                // stays 0, so terrain_ordered_shares gives it the share 0
+                // and leaves every other share as it was; a height is taken only where the share
+                // is not 0, terrain_height_weights keeps a zero share zero, and colour and
+                // normal read a raw texel only where its weight is not 0, so the unread texel is
+                // never used.
+                var paint = array<f32, 6>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                for (var k = 0u; k < n; k += 1u) {
+                    let o = saturate(detail_opacity(instance_index, t, k));
+                    if o == 0.0 {
+                        continue;
+                    }
+                    raw[k + 1u] = detail_sample(instance_index, terrain_detail_word(instance_index, q + 15u + k), diffuse_sampler, uv, ddx, ddy);
+                    paint[k] = o;
+                }
+                w = terrain_ordered_shares(paint, n);
+            }
+            // The base's raw diffuse (white without a texture), anti-tiled only where it shows.
+            if (flags & 4u) != 0u {
+                if !anti {
+                    raw[0] = detail_sample(instance_index, images, diffuse_sampler, uv, ddx, ddy);
+                } else if w[0] != 0.0 {
+                    raw[0] = detail_sample_taps(instance_index, images, diffuse_sampler, taps, fp);
+                }
+            }
+            var f = w;
+            if height_blend {
+                // Depth competition from the same raw texels. Anti-tiled, the global reference
+                // always (terrain.wesl: a local one would need the same offset taps).
+                let depth = bitcast<f32>(terrain_detail_word(instance_index, q + 29u));
+                let gain = bitcast<f32>(terrain_detail_word(instance_index, q + 30u));
+                let local_reference = (flags & 64u) != 0u && !anti;
+                let height_dx = axes * inputs.ddx / tile;
+                let height_dy = axes * inputs.ddy / tile;
+                var height = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+                if w[0] != 0.0 && (flags & 4u) != 0u {
+                    height[0] = terrain_height(raw[0].rgb, detail_height_reference(instance_index, images, diffuse_sampler, uv, height_dx, height_dy, inputs.bias, local_reference), gain);
+                }
+                for (var k = 0u; k < n; k += 1u) {
+                    if w[k + 1u] != 0.0 {
+                        height[k + 1u] = terrain_height(raw[k + 1u].rgb, detail_height_reference(instance_index, terrain_detail_word(instance_index, q + 15u + k), diffuse_sampler, uv, height_dx, height_dy, inputs.bias, local_reference), gain);
+                    }
+                }
+                f = terrain_height_weights(w, height, depth);
+            }
+            // Colour and normal with the same weights; a normal map read only where its texture
+            // contributes, then the sum made unit length once.
+            var colour_sum = vec3(0.0);
+            var normal_sum = vec3(0.0);
+            if f[0] != 0.0 {
+                colour_sum += f[0] * raw[0].rgb * a.tint * base_rgb;
+                var base_n = plain;
+                if full && (flags & 8u) != 0u {
                     if anti {
+                        base_n = detail_normal_taps(instance_index, images >> 16u, normal_sampler, detail_decode(decode, 0u), tbn, taps, fp);
+                    } else {
+                        base_n = apply_normal_mapping(detail_decode(decode, 0u), tbn, false, true, detail_sample(instance_index, images >> 16u, normal_sampler, uv, ddx, ddy).rgb);
+                    }
+                }
+                normal_sum += f[0] * base_n;
+            }
+            for (var k = 0u; k < n; k += 1u) {
+                if f[k + 1u] != 0.0 {
+                    colour_sum += f[k + 1u] * raw[k + 1u].rgb * a.tint * base_rgb;
+                    var layer_n = plain;
+                    if full && ((normals >> k) & 1u) != 0u {
+                        let pair = terrain_detail_word(instance_index, q + 15u + k);
+                        if anti {
+                            layer_n = detail_normal_taps(instance_index, pair >> 16u, diffuse_sampler, detail_decode(decode, k + 1u), tbn, taps, fp);
+                        } else {
+                            layer_n = apply_normal_mapping(detail_decode(decode, k + 1u), tbn, false, true, detail_sample(instance_index, pair >> 16u, diffuse_sampler, uv, ddx, ddy).rgb);
+                        }
+                    }
+                    normal_sum += f[k + 1u] * layer_n;
+                }
+            }
+            colour = colour_sum;
+            normal = select(plain, normalize(normal_sum), dot(normal_sum, normal_sum) > 1e-12);
+        }
+        // The overlays not composed above, in drawing order: every overlay without either switch
+        // on the base draw, else the overflow ones. #2661 review: the opacity is known before the
+        // diffuse read and is the share; an overlay whose opacity is exactly 0 is
+        // skipped (no diffuse read, no normal-map read): mixing by 0 leaves colour and normal
+        // exactly as they were.
+        for (var k = select(0u, folded, weighted); k < total; k++) {
+            let o = saturate(detail_opacity(instance_index, t, k));
+            if o == 0.0 {
+                continue;
+            }
+            let pair = terrain_detail_word(instance_index, q + 15u + k);
+            let anti_k = ((overflow_anti >> k) & 1u) != 0u;
+            var texel: vec4<f32>;
+            if anti_k {
+                texel = detail_sample_taps(instance_index, pair, diffuse_sampler, taps, fp);
+            } else {
+                texel = detail_sample(instance_index, pair, diffuse_sampler, uv, ddx, ddy);
+            }
+            let share = o;
+            colour = mix(colour, texel.rgb * a.tint * select(vec3(1.0), base_rgb, k < folded), share);
+            if full {
+                var layer_n = plain;
+                if ((normals >> k) & 1u) != 0u {
+                    if anti_k {
                         layer_n = detail_normal_taps(instance_index, pair >> 16u, diffuse_sampler, detail_decode(decode, k + 1u), tbn, taps, fp);
                     } else {
                         layer_n = apply_normal_mapping(detail_decode(decode, k + 1u), tbn, false, true, detail_sample(instance_index, pair >> 16u, diffuse_sampler, uv, ddx, ddy).rgb);
                     }
                 }
-                normal_sum += f[k + 1u] * layer_n;
+                normal = mix(normal, layer_n, share);
             }
-        }
-        colour = colour_sum;
-        normal = select(plain, normalize(normal_sum), dot(normal_sum, normal_sum) > 1e-12);
-    }
-    // The overlays not composed above, in drawing order: every overlay without either switch
-    // on the base draw, else the overflow ones. #2661 review: the opacity is known before the
-    // diffuse read and is the share; an overlay whose opacity is exactly 0 is
-    // skipped (no diffuse read, no normal-map read): mixing by 0 leaves colour and normal
-    // exactly as they were.
-    for (var k = select(0u, folded, weighted); k < total; k++) {
-        let o = saturate(detail_opacity(instance_index, t, k));
-        if o == 0.0 {
-            continue;
-        }
-        let pair = terrain_detail_word(instance_index, q + 15u + k);
-        let anti_k = ((overflow_anti >> k) & 1u) != 0u;
-        var texel: vec4<f32>;
-        if anti_k {
-            texel = detail_sample_taps(instance_index, pair, diffuse_sampler, taps, fp);
-        } else {
-            texel = detail_sample(instance_index, pair, diffuse_sampler, uv, ddx, ddy);
-        }
-        let share = o;
-        colour = mix(colour, texel.rgb * a.tint * select(vec3(1.0), base_rgb, k < folded), share);
-        if full {
-            var layer_n = plain;
-            if ((normals >> k) & 1u) != 0u {
-                if anti_k {
-                    layer_n = detail_normal_taps(instance_index, pair >> 16u, diffuse_sampler, detail_decode(decode, k + 1u), tbn, taps, fp);
-                } else {
-                    layer_n = apply_normal_mapping(detail_decode(decode, k + 1u), tbn, false, true, detail_sample(instance_index, pair >> 16u, diffuse_sampler, uv, ddx, ddy).rgb);
-                }
-            }
-            normal = mix(normal, layer_n, share);
         }
     }
     return TerrainDetail(colour, normalize(normal));

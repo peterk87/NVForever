@@ -426,7 +426,14 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
         return;
     }
     let run = PbrFunctionsRun { physical, sss, rt_hard, pairing };
-    let hooked = with_pbr_functions_defs(shader, run);
+    let mut hooked = with_pbr_functions_defs(shader, run);
+    if nvf_assets::authored::fast_display_lighting() {
+        let fast = display_shader::fast_lighting_patched(&display_shader::unix_lines(hooked.source.as_str()), physical);
+        match fast {
+            Some(fast) => hooked.source = bevy::shader::Source::Wesl(fast.into()),
+            None => error!("{PBR_FUNCTIONS}: fast lighting skip pass anchors not found; keeping the light loops as they are"),
+        }
+    }
     // Nothing is published as installed unless the shader with its defs is in place: a gate
     // reported installed over an ungated shader would hand the cube to every lit shader.
     if let Err(e) = shaders.insert(&state.handle, hooked) {
@@ -2217,7 +2224,13 @@ mod tests {
                 bevy::shader::Source::Wesl(text) | bevy::shader::Source::Wgsl(text) => text,
                 _ => panic!("the source kind changed"),
             };
-            assert_eq!(*text, good, "the text is the vendored file's either way");
+            if installed && nvf_assets::authored::fast_display_lighting() {
+                let expected = display_shader::fast_lighting_patched(&display_shader::unix_lines(&good), run.physical)
+                    .expect("the vendored shader still has the fast lighting anchors");
+                assert_eq!(*text, expected, "the installer applied the configured light loop");
+            } else {
+                assert_eq!(*text, good, "ordinary and failed installs keep the original text");
+            }
             if installed {
                 assert_eq!(defs(stored), pbr_functions_defs(run), "the run's defs on the shader");
             } else {

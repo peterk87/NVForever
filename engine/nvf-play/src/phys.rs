@@ -40,6 +40,7 @@ pub mod cells;
 pub mod deck;
 pub mod deferred;
 pub mod drawn;
+mod ground;
 mod loader;
 pub mod prepare;
 pub mod sinking;
@@ -50,6 +51,7 @@ mod trace;
 
 use fnv_extender::traits::*;
 use crate::dropped;
+use crate::frame_budget::{self, StreamPace};
 use crate::player::Player;
 use crate::seamless::{StageEvent, Staged};
 use crate::sim::SimState;
@@ -65,7 +67,8 @@ use fnv_world::transform::{max_diff, ref_angles, ref_rotation};
 use fnv_world::{cell_of, Placement, WorldIndex, CELL_SIZE};
 use nvf_assets::GameData;
 use prepare::{ms_since, Job, ModelCache, Prepared, RefShapes, Source};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -76,6 +79,79 @@ pub const CELLS_PER_FRAME: usize = 1;
 
 /// The same behind a loading screen (`crate::loading`), where frame time does not show.
 pub const CELLS_BEHIND_LOADING_SCREEN: usize = 8;
+
+/// [design] What a frame may spend putting prepared cells in, once it takes more than one: at
+/// a door's full black, three times this or what the frame's other loading work left
+/// (`crate::frame_budget`). The cell it runs over with is finished.
+const INSERT_BUDGET: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// [design] How far from the player (units) every physics cell must be in before the next one
+/// may wait for a frame with room: about as far as anyone moves in the frames it can wait.
+const WAIT_MARGIN: f32 = 512.0;
+
+/// Which frames physics steps in, for periodic work that can choose its frame (detection
+/// rounds, package scans). Written after the player's step, before the scripts.
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct StepFrames {
+    /// The remainder and the step as last seen ([`Stepper::accumulated`]).
+    accumulated: f64,
+    step: f64,
+    stepped: bool,
+    next: bool,
+    frames: [u32; 2],
+    since: Option<Instant>,
+}
+
+impl StepFrames {
+    /// The frame's `elapsed` seconds have gone to the stepper, which has `accumulated` left
+    /// over of a step of `step` seconds.
+    fn frame(&mut self, elapsed: f64, accumulated: f64, step: f64) {
+        // A step takes its time off the remainder; the clock's own rounding does not.
+        self.stepped = accumulated + step * 1e-3 < self.accumulated + elapsed;
+        self.next = accumulated + elapsed >= step;
+        (self.accumulated, self.step) = (accumulated, step);
+    }
+
+    /// Whether physics stepped in this frame and will not in the next, if that is as long:
+    /// work that can wait one frame meets no step there. Where every frame steps, never.
+    pub fn better_next(&self) -> bool {
+        rounds_off_step() && self.stepped && !self.next
+    }
+
+    /// Whether physics stepped in this frame.
+    pub fn stepped(&self) -> bool {
+        self.stepped
+    }
+}
+
+/// Whether periodic rounds wait a frame to miss a physics step (`NVF_ROUNDS_OFF_STEP=0`: no).
+pub fn rounds_off_step() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_ROUNDS_OFF_STEP").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// [`StepFrames`] for this frame, and the package scan told ([`fnv_game::Game::note_step_frame`]).
+fn note_steps(time: Res<Time>, phys: Res<PhysState>, mut steps: ResMut<StepFrames>, mut script: Option<ResMut<crate::script::ScriptState>>) {
+    // The world is not asked while its step runs on its own thread: asking waits for it.
+    let step = if phys.world.pending() { steps.step } else { f64::from(phys.world.params.dt) };
+    steps.frame(time.delta_secs_f64(), phys.stepper.accumulated, step);
+    let Some(rt) = script.as_mut().and_then(|s| s.bypass_change_detection().rt.as_mut()) else { return };
+    rt.game.note_step_frame(steps.better_next());
+    if frame_budget::less_cpu_stats() {
+        let stepped = usize::from(steps.stepped);
+        steps.frames[stepped] += 1;
+        let now = Instant::now();
+        if now.saturating_duration_since(*steps.since.get_or_insert(now)).as_secs_f32() >= 5.0 {
+            let (scans, moved) = rt.game.take_package_scans();
+            info!("less cpu, rounds off step: physics stepped in {} of {} frames; {scans} package scans, {moved} of them a frame later", steps.frames[1], steps.frames[0] + steps.frames[1]);
+            (steps.frames, steps.since) = ([0; 2], Some(now));
+        }
+    }
+}
+
+/// [`PhysState::actor_block_radii`]: std's table with the engine's hasher, as `fnv_ai::apart`
+/// takes the widths.
+pub type BlockRadii = ::std::collections::HashMap<u32, f32, bevy::platform::hash::FixedHasher>;
 
 /// The physics world. Ray queries for activation go through [`PhysState::ray`], which
 /// keeps the player's capsule out (or `world.queries()` after `world.update_queries()`).
@@ -108,6 +184,15 @@ pub struct PhysState {
     /// Characters of actors another system walks (`nvforever`'s residents), by
     /// reference: each is moved by its velocity at every fixed step, with the player.
     pub npcs: BTreeMap<u32, NpcBody>,
+    /// Actors in combat or player teammates (always stepped at full physics rate by
+    /// `player::move_npcs`, synced from `Game` each frame in `sync_sneak_bounding_box`).
+    pub(crate) npc_combat_or_team: HashSet<u32>,
+    /// Distance-throttled physics step windows for calm distant NPCs (`NVF_NPC_PHYS_LOD`).
+    pub(crate) npc_plan_lod: HashMap<u32, NpcPlanLod>,
+    /// Set while [`PhysState::add_npc`] probes the ground: its rays may see the world as it
+    /// was before other characters added since the last refresh
+    /// (`PhysWorld::queries_without_new_characters`).
+    probe_before_new_characters: bool,
     /// The worldspace whose exterior cells and persistent references load outdoors
     /// (FormID; set with [`PhysState::set_world`]).
     pub worldspace: u32,
@@ -191,7 +276,7 @@ pub struct PhysState {
     pub actor_heights: HashMap<u32, f32>,
     /// Scaled creature BBX radii for actor blocking only (`hitvol::sync_volumes`)
     /// [hypothesis: fits capture run15b_b2 spacing; original shape unseen, #2535].
-    pub actor_block_radii: HashMap<u32, f32>,
+    pub actor_block_radii: BlockRadii,
     /// Actors drawn standing without a character: their feet, whether they may follow the
     /// landscape, and how far below them the body is drawn
     /// ([`PhysState::standing_drawn_feet`]).
@@ -230,6 +315,10 @@ pub struct PhysState {
     models: Arc<ModelCache>,
     /// Cells being prepared on the loader thread.
     loader: loader::Loader,
+    /// Speculative LAND colliders only. The loader still owns every real request.
+    ground: ground::Ahead,
+    /// Optional saved arrival collision. Survives a same-world travel.
+    arrivals: ground::Arrivals,
     /// The arrival a staged place's cells stream around ([`PhysState::stream_ahead`],
     /// seamless doors, #5771); `None` for the current place's state and for the place a
     /// crossing just left until it streams around its new arrival ([`staged_ready`]).
@@ -254,7 +343,7 @@ pub const MAX_FRAME_SECONDS: f32 = 0.25;
 /// (detection.md §5) [design].
 pub fn play_params() -> PhysParams {
     let p = PhysParams::default();
-    PhysParams { max_substeps: (MAX_FRAME_SECONDS / p.dt).ceil() as u32, ..p }
+    PhysParams { max_substeps: crate::phys_rate::catch_up_steps((1.0 / p.dt).round() as u32), ..p }
 }
 
 /// Switch back (any value but empty or `0`, e.g. `1`): actor hit volumes are attached to
@@ -287,6 +376,29 @@ impl Default for PhysState {
     }
 }
 
+/// Local perf switch: run `phys::npc_plan` at a lower rate by distance for calm NPCs.
+/// Default ON; `NVF_NPC_PHYS_LOD=0` steps every NPC on every fixed tick.
+pub(crate) fn nvf_npc_phys_lod() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_NPC_PHYS_LOD")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
+/// Multi-tick stride window for a calm distant NPC (`NVF_NPC_PHYS_LOD`).
+/// When `span > 1`, `ch.feet` was planned ahead over `span * dt` from `prev_feet` on
+/// `step == 0`, and subsequent ticks (`1..span`) skip Rapier sweeps while `npc_drawn_feet`
+/// smoothly interpolates across the whole window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NpcPlanLod {
+    pub(crate) span: u8,
+    pub(crate) step: u8,
+}
+
 impl PhysState {
     /// A state around physics world `world`: nothing loaded, no worldspace set.
     fn with_world(world: PhysWorld) -> PhysState {
@@ -301,6 +413,9 @@ impl PhysState {
             player: None,
             player_script_vel: ScriptVelocity::default(),
             npcs: BTreeMap::new(),
+            npc_combat_or_team: HashSet::new(),
+            npc_plan_lod: HashMap::new(),
+            probe_before_new_characters: false,
             worldspace: 0,
             space: Space::Exterior,
             cells: BTreeMap::new(),
@@ -326,7 +441,7 @@ impl PhysState {
             player_sink: 0.0,
             player_lift: step_lift::StepLift::default(),
             actor_heights: HashMap::new(),
-            actor_block_radii: HashMap::new(),
+            actor_block_radii: Default::default(),
             standing: HashMap::new(),
             standing_shown: HashSet::new(),
             sneak_bounding_box_fix: false,
@@ -340,6 +455,8 @@ impl PhysState {
             held: HashMap::new(),
             models: Arc::default(),
             loader: loader::Loader::default(),
+            ground: ground::Ahead::default(),
+            arrivals: ground::Arrivals::default(),
             staged_at: None,
             ref_gravity_layers: BTreeMap::new(),
             #[cfg(test)]
@@ -969,6 +1086,14 @@ pub struct LoadCtx<'a> {
     pub data: Option<&'a GameData>,
 }
 
+/// The model a created reference collides with, the one it is drawn with: a missing
+/// mod-combination model leaves the plain one (#6087).
+fn created_collision_model(ctx: &LoadCtx, id: u32, s: &fnv_sim::world::RefState) -> Option<String> {
+    let original = ctx.sim.world.temporary_scene_base(s.base).map_or(s.base, |b| b.original);
+    let mods = ctx.data.map_or(s.extra.mods, |data| dropped::drawn_mods(ctx.d, original, s.extra.mods, |p| data.vfs.exists(p)));
+    dropped::created_model_path(ctx.d, &ctx.sim.world, s.base, Some(FormId(id)), mods)
+}
+
 /// Whether a placed reference is in the world now: not deleted in the plugins, and
 /// present for the simulation, whether or not it holds state for the reference (under an
 /// enable parent `World::is_enabled` ignores the reference's own Initially Disabled flag;
@@ -976,7 +1101,7 @@ pub struct LoadCtx<'a> {
 /// its only chance). A placed type the simulation's table leaves out, which
 /// `SimState::present` takes for enabled, goes by its own flag.
 pub fn in_world(sim: &SimState, pl: &Placement) -> bool {
-    !pl.deleted() && sim.present(pl.form_id) && sim.world.is_enabled(FormId(pl.form_id)).unwrap_or(!pl.initially_disabled())
+    !pl.deleted() && sim.world.present_or(FormId(pl.form_id), !pl.initially_disabled())
 }
 
 impl PhysState {
@@ -1000,6 +1125,9 @@ impl PhysState {
     /// (seamless doors, #5771). What that costs in time and memory is [hypothesis: tens to
     /// hundreds of milliseconds for WastelandNV, not measured yet]; the log line below says.
     pub fn set_world(&mut self, d: &PlayData, world: u32) {
+        if self.worldspace != world {
+            self.arrivals = ground::Arrivals::default();
+        }
         self.worldspace = world;
         let known = self.reach_by_world.lock().unwrap_or_else(|e| e.into_inner()).get(&world).cloned();
         self.reach = match known {
@@ -1131,9 +1259,17 @@ impl PhysState {
     /// body), so a walk is as smooth on screen as the frame rate allows. `None` when the
     /// actor has no character.
     /// The body is drawn [`drawn_sink`] below the character's feet.
+    pub(crate) fn npc_draw_alpha(&self, id: u32) -> f32 {
+        let a = self.draw_alpha();
+        match self.npc_plan_lod.get(&id) {
+            Some(lod) if lod.span > 1 => ((f32::from(lod.step) + a) / f32::from(lod.span)).clamp(0.0, 1.0),
+            _ => a,
+        }
+    }
+
     pub fn npc_drawn_feet(&self, id: u32) -> Option<[f32; 3]> {
         let b = self.npcs.get(&id)?;
-        let a = self.draw_alpha();
+        let a = self.npc_draw_alpha(id);
         Some(std::array::from_fn(|i| b.prev_feet[i] + (b.ch.feet[i] - b.prev_feet[i]) * a - if i == 2 { b.sink - b.lift.at(a) } else { 0.0 }))
     }
 
@@ -1228,10 +1364,10 @@ impl PhysState {
     /// a step or a bump ([`step_lift::StepLift`]; the player is `FormId::PLAYER_REF`); 0
     /// for an actor without a character.
     pub fn drawn_lift_of(&self, id: u32) -> f32 {
-        let a = self.draw_alpha();
         if id == fnv_sim::FormId::PLAYER_REF.0 {
-            if self.player.is_some() { self.player_lift.at(a) } else { 0.0 }
+            if self.player.is_some() { self.player_lift.at(self.draw_alpha()) } else { 0.0 }
         } else {
+            let a = self.npc_draw_alpha(id);
             self.npcs.get(&id).map_or(0.0, |b| b.lift.at(a))
         }
     }
@@ -1240,10 +1376,10 @@ impl PhysState {
     /// the feet put there ([`step_lift::StepLift::ground_at`]): the view leaves it out, as
     /// it leaves out the drawn sink.
     pub fn drawn_ground_lift_of(&self, id: u32) -> f32 {
-        let a = self.draw_alpha();
         if id == fnv_sim::FormId::PLAYER_REF.0 {
-            if self.player.is_some() { self.player_lift.ground_at(a) } else { 0.0 }
+            if self.player.is_some() { self.player_lift.ground_at(self.draw_alpha()) } else { 0.0 }
         } else {
+            let a = self.npc_draw_alpha(id);
             self.npcs.get(&id).map_or(0.0, |b| b.lift.ground_at(a))
         }
     }
@@ -1299,7 +1435,9 @@ impl PhysState {
         // them asks for the full query. `queries_for_ray` would also skip the rebuild for a
         // ray its volumes say it cannot reach, at a sweep of every actor's bounds per ray,
         // which measured slower here (#5397).
-        if filter.skips_actor_volumes() {
+        if filter.skips_actor_volumes() && self.probe_before_new_characters {
+            self.world.queries_without_new_characters().ray(origin, dir, max_distance, &filter)
+        } else if filter.skips_actor_volumes() {
             self.world.queries_no_hitvol().ray(origin, dir, max_distance, &filter)
         } else {
             self.world.queries().ray(origin, dir, max_distance, &filter)
@@ -1798,12 +1936,33 @@ impl PhysState {
         Job { cell, refs, land, lands, surface: crate::smooth_terrain::spec(), poses: Vec::new(), scales: Vec::new(), models }
     }
 
+    /// The simulation's created references (dropped items) standing in `cell`, by FormID.
+    fn created_in(&self, ctx: &LoadCtx, cell: PhysCell) -> Vec<u32> {
+        let (space, world) = (self.space, self.worldspace);
+        ctx.sim
+            .world
+            .created()
+            // [local perf r19] The square first: every created reference of the save is asked for each
+            // cell put in, and nearly all stand elsewhere (the three tests only read).
+            .filter(|(_, s)| !matches!(cell, PhysCell::Exterior(x, y) if fnv_world::cell_of(s.pos[0], s.pos[1]) != (x, y)))
+            .filter(|(_, s)| dropped::present(s) && dropped::phys_cell(ctx.d.index, world, space, s) == Some(cell) && !fnv_game::ai::is_actor_base(ctx.sim.world.forms, s.base))
+            .map(|(id, _)| id.0)
+            .collect()
+    }
+
+    /// The models whose collision [`Self::add_created`] will ask for when `cell` goes in, each
+    /// once. They are read with the cell: on the main thread one took about 2 ms [observed
+    /// 2026-12-24, a trial build].
+    fn created_models(&self, ctx: &LoadCtx, cell: PhysCell) -> BTreeSet<String> {
+        self.created_in(ctx, cell).into_iter().filter_map(|id| created_collision_model(ctx, id, ctx.sim.world.peek(FormId(id))?)).collect()
+    }
+
     fn source(&self, ctx: &LoadCtx) -> Source {
         Source { d: *ctx.d, data: ctx.data.cloned(), models: self.models.clone(), params: self.world.params }
     }
 
     /// The work of preparing `cell`, to run on any thread.
-    fn work(&self, ctx: &LoadCtx, cell: PhysCell) -> loader::Work {
+    fn work(&mut self, ctx: &LoadCtx, cell: PhysCell) -> loader::Work {
         let job = with_poses(self.job(ctx.d, cell), ctx.sim);
         #[cfg(test)]
         if let Some(fake) = self.fake {
@@ -1811,17 +1970,34 @@ impl PhysState {
             return Box::new(move || prepare::guarded_cell(cell, || fake(&job)));
         }
         let src = self.source(ctx);
-        Box::new(move || prepare::guarded_cell(cell, || prepare::cell(&src, &job)))
+        let ground = self.ground.take(cell).or_else(|| self.arrivals.take(cell));
+        let created = self.created_models(ctx, cell);
+        Box::new(move || {
+            if let Some(data) = &src.data {
+                for path in &created {
+                    // One that fails says so when its reference goes in.
+                    let _ = nvf_assets::guard::guarded(|| src.models.objects(data, path, &mut LoadTimes::default()));
+                }
+            }
+            prepare::guarded_cell(cell, || prepare::cell_with_ground(&src, &job, ground))
+        })
     }
 
     /// Load one cell now, on this thread: terrain, then its references' collision by
     /// FormID (forgetting a request for it on the loader thread).
     pub fn load(&mut self, ctx: &LoadCtx, cell: PhysCell) {
+        self.load_now(ctx, cell, false);
+    }
+
+    fn load_now(&mut self, ctx: &LoadCtx, cell: PhysCell, arrival: bool) {
         if self.cells.contains_key(&cell) {
             return;
         }
         self.loader.cancel(cell);
         let p = self.work(ctx, cell)();
+        if arrival {
+            self.arrivals.remember(&self.world.params, &p);
+        }
         self.insert(ctx, p);
     }
 
@@ -1837,6 +2013,9 @@ impl PhysState {
         let work = cells::wanted((cx, cy)).into_iter().map(|(x, y)| self.work(ctx, PhysCell::Exterior(x, y))).collect();
         let ready = prepare::arrival(work);
         for cell in ready {
+            if cell.cell == centre {
+                self.arrivals.remember(&self.world.params, &cell);
+            }
             self.insert(ctx, cell);
         }
         debug!("physics: prepared and installed arrival collision in {:.1} ms", ms_since(start));
@@ -1879,15 +2058,7 @@ impl PhysState {
         }
         // Dropped items: the simulation's created references standing in this cell
         // (FormIDs above every placed one, so the order stays by FormID).
-        let (space, world) = (self.space, self.worldspace);
-        let created: Vec<u32> = ctx
-            .sim
-            .world
-            .created()
-            .filter(|(_, s)| dropped::present(s) && !fnv_game::ai::is_actor_base(ctx.sim.world.forms, s.base) && dropped::phys_cell(d.index, world, space, s) == Some(cell))
-            .map(|(id, _)| id.0)
-            .collect();
-        for r in created {
+        for r in self.created_in(ctx, cell) {
             self.ref_cell.insert(r, cell);
             self.bump_ref_cell_or_created();
             with_collision += self.add_created(ctx, r) as usize;
@@ -2377,10 +2548,7 @@ impl PhysState {
             }
             return false;
         }
-        // The model it is drawn with: a missing mod-combination model leaves the plain one (#6087).
-        let original = ctx.sim.world.temporary_scene_base(s.base).map_or(s.base, |b| b.original);
-        let mods = ctx.data.map_or(s.extra.mods, |data| dropped::drawn_mods(ctx.d, original, s.extra.mods, |p| data.vfs.exists(p)));
-        let Some(path) = dropped::created_model_path(ctx.d, &ctx.sim.world, s.base, Some(FormId(id)), mods) else {
+        let Some(path) = created_collision_model(ctx, id, s) else {
             *counts.entry("created_no_model").or_default() += 1;
             return false;
         };
@@ -2594,7 +2762,7 @@ impl PhysState {
         let elapsed = |since: f64| (self.world.stepped_secs() - since) as f32;
         for (&id, cb) in self.created.iter_mut() {
             let Some(local) = cb.local.filter(|_| cb.dynamic) else { continue };
-            let Some(b) = self.world.ref_bodies(id).first().copied() else { continue };
+            let Some(b) = self.world.ref_first_body(id) else { continue };
             let (pos, rot) = dropped::ref_pose_from_body(&b, &local, 1.0);
             if !b.sleeping && !cb.sank {
                 awake.push((id, b.linvel));
@@ -2694,7 +2862,7 @@ impl PhysState {
             if self.follow_only.contains(&id) {
                 continue;
             }
-            let Some(b) = self.world.ref_bodies(id).first().copied() else { continue };
+            let Some(b) = self.world.ref_first_body(id) else { continue };
             if b.sleeping && !p.moved {
                 continue;
             }
@@ -2713,6 +2881,10 @@ impl PhysState {
                     let from = (0..3).map(|i| (pos[i] - p.added.0[i]).powi(2)).sum::<f32>().sqrt();
                     debug!("placed {id:08X} came to rest at ({:.1}, {:.1}, {:.1}), {from:.1} from where it was added", pos[0], pos[1], pos[2]);
                 }
+            }
+            // Read-only first, as in `settle_created`.
+            if sim.peek(FormId(id)).is_some_and(|s| (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt() <= 0.01 && max_diff(&ref_rotation(s.rot), &rot) <= 1e-4) {
+                continue;
             }
             let Ok(s) = sim.get(FormId(id)) else { continue };
             let dist = (0..3).map(|i| (pos[i] - s.pos[i]).powi(2)).sum::<f32>().sqrt();
@@ -2738,7 +2910,13 @@ impl PhysState {
         if !self.ready_at(feet) {
             return false;
         }
-        let Some(hit) = self.ground_below(feet, 48.0, 400.0) else { return false };
+        // The ground probes may see the world before the characters added this frame
+        // (`probe_before_new_characters`): many fighters given bodies in one frame each
+        // rebuilt the broad and narrow phase for the one before them.
+        self.probe_before_new_characters = true;
+        let hit = self.ground_below(feet, 48.0, 400.0);
+        self.probe_before_new_characters = false;
+        let Some(hit) = hit else { return false };
         if npc_snap_refused(feet[2], hit.point[2]) {
             debug!("actor {id:08X}: no character at ({:.0}, {:.0}, {:.0}): the ground under it is {:.0} units down, what it stands on is not in the world", feet[0], feet[1], feet[2], feet[2] - hit.point[2]);
             return false;
@@ -2748,9 +2926,11 @@ impl PhysState {
         // The drawn ground is read before the character joins the world: adding it marks
         // the bodies dirty, and a ray after would rebuild the whole broad/narrow phase for
         // a ground the ray's filter leaves characters out of anyway (#5397).
+        self.probe_before_new_characters = true;
         let drawn = self
             .ground_drawn([start[0], start[1], start[2] + 1.0], 1.0 + params.skin + DRAWN_FLOOR_WINDOW, Some(fnv_phys::Key::Character(id)))
             .map(|(_, drawn)| drawn);
+        self.probe_before_new_characters = false;
         let mut ch = self.world.add_character(id, params, start);
         ch.ignore_layers = fnv_phys::layers::character_ignores().union(fnv_phys::layers::actor_volumes());
         // A stuck actor's move is not swept again every step (`fnv_phys` `Held`, issue #1797).
@@ -2767,6 +2947,7 @@ impl PhysState {
     /// something an animation or a script moves away) stands on the straight way from
     /// `from` to `to`, feet to feet, seen at `height` above them; actors left out.
     pub fn keyframed_between(&mut self, from: [f32; 3], to: [f32; 3], height: f32) -> Option<u32> {
+        let _span = fnv_sim::detail_spans::on().then(|| bevy::log::info_span!("phys::keyframed_between").entered());
         let a = [from[0], from[1], from[2] + height];
         let d = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
@@ -2859,7 +3040,9 @@ impl PhysState {
     /// [`PhysState::npc_spot`] found is where it goes), standing still and not drawn
     /// sliding there. False when it has no character.
     pub fn place_npc(&mut self, id: u32, feet: [f32; 3]) -> bool {
+        let _span = fnv_sim::detail_spans::on().then(|| bevy::log::info_span!("phys::place_npc").entered());
         let Some(mut b) = self.npcs.remove(&id) else { return false };
+        self.npc_plan_lod.remove(&id);
         self.world.place_character(&mut b.ch, feet);
         b.prev_feet = feet;
         b.velocity = [0.0, 0.0];
@@ -2889,6 +3072,8 @@ impl PhysState {
     }
 
     pub fn remove_npc(&mut self, id: u32) {
+        let _span = fnv_sim::detail_spans::on().then(|| bevy::log::info_span!("phys::remove_npc").entered());
+        self.npc_plan_lod.remove(&id);
         if let Some(b) = self.npcs.remove(&id) {
             self.left.insert(id, (b.ch.feet, b.sink));
             self.world.remove_character(b.ch);
@@ -2952,6 +3137,16 @@ impl PhysState {
             }
         };
         [feet[0], feet[1], feet[2] - sink]
+    }
+
+    /// Forget a remembered character leave spot ([`Self::left`]) once the actor's walker
+    /// moves off it while the actor is not drawn, so a later return to the same spot does
+    /// not reuse the old character's sink ([`PhysState::standing_drawn_feet`], #2149).
+    pub fn clear_left_if_moved(&mut self, id: u32, feet: [f32; 3]) {
+        if !self.left.is_empty() && self.left.get(&id).is_some_and(|(at, _)| *at != feet) {
+            self.left.remove(&id);
+            self.standing.remove(&id);
+        }
     }
 
     /// Start a new frame's set of actors drawn standing ([`PhysState::standing_drawn`]).
@@ -3039,6 +3234,7 @@ impl PhysState {
         self.standing_shown.clear();
         self.left.clear();
         self.loader.clear();
+        self.ground = ground::Ahead::default();
         let all: Vec<PhysCell> = self.cells.keys().copied().collect();
         for c in all {
             self.unload(c);
@@ -3050,7 +3246,7 @@ impl PhysState {
     /// loader (nearest first), load the cell under `feet` now if it is not in, and insert
     /// up to `budget` prepared cells, in request order.
     pub fn stream(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize) {
-        self.stream_cells(ctx, feet, budget, true);
+        self.stream_cells(ctx, feet, (budget, None), true);
     }
 
     /// [`PhysState::stream`] for a seamless door's staged place (#5771), around its arrival
@@ -3058,13 +3254,24 @@ impl PhysState {
     /// like the rest rather than being prepared on this one (3–60 ms a cell,
     /// [`CELLS_PER_FRAME`]) [design, #5771]. [`staged_ready`] asks for this arrival.
     pub fn stream_ahead(&mut self, ctx: &LoadCtx, at: [f32; 3], budget: usize) {
+        self.stream_ahead_until(ctx, at, (budget, None));
+    }
+
+    fn stream_ahead_until(&mut self, ctx: &LoadCtx, at: [f32; 3], budget: (usize, Option<Instant>)) {
         self.staged_at = Some(at);
         self.stream_cells(ctx, at, budget, false);
     }
 
+    /// Whether cells are asked for and can wait for a frame with room: the player at `feet` has
+    /// every cell near them.
+    fn cells_can_wait(&self, feet: [f32; 3]) -> bool {
+        self.loader.pending().next().is_some() && self.ready_near(feet, WAIT_MARGIN)
+    }
+
     /// [`PhysState::stream`]; the cell under `feet` is loaded on this thread when it is not
-    /// in only with `underfoot_now`.
-    fn stream_cells(&mut self, ctx: &LoadCtx, feet: [f32; 3], budget: usize, underfoot_now: bool) {
+    /// in only with `underfoot_now`. `budget`: how many prepared cells go in, and the time after
+    /// which no more than the first does.
+    fn stream_cells(&mut self, ctx: &LoadCtx, feet: [f32; 3], (budget, until): (usize, Option<Instant>), underfoot_now: bool) {
         let mut known: Vec<PhysCell> = self.cells.keys().copied().collect();
         known.extend(self.loader.pending());
         let plan = cells::plan(self.space, &known, feet);
@@ -3089,10 +3296,13 @@ impl PhysState {
                 self.stats.loaded_inline += 1;
                 info!("physics cell {own:?} under the player was not ready: loading it now");
             }
-            self.load(ctx, own);
+            self.load_now(ctx, own, true);
         }
         self.loader.poll();
-        for _ in 0..budget {
+        for i in 0..budget {
+            if i > 0 && until.is_some_and(|t| Instant::now() >= t) {
+                break;
+            }
             let Some(p) = self.loader.pop_ready() else { break };
             self.insert(ctx, p);
         }
@@ -3146,10 +3356,13 @@ impl PhysState {
 
     /// Put the player's character (created on first use) where an actor teleported to
     /// `feet` comes to rest: `fnv_phys`'s arrival rule, the one `fnvtool sim run` applies
-    /// (physics.md §6.2).
+    /// (physics.md §6.2). Other actors are no floor: the ray leaves out every actor's
+    /// capsule and hit volume (`no_actors`), so a script's `SetPos` into a creature's
+    /// body leaves the player where it asked instead of on top of it, and a ghosted
+    /// (`SetGhost 1`) or `tcl` actor never lifts the player either (#9267).
     pub fn arrive_player(&mut self, feet: [f32; 3]) -> Arrival {
         let params = self.player.as_ref().map_or_else(CharacterParams::default, |c| c.params);
-        let mut filter = Filter { exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() };
+        let mut filter = Filter { exclude_layers: fnv_phys::layers::character_ignores(), no_actors: true, ..Default::default() };
         if let Some(c) = &self.player {
             filter.exclude.push(c.key());
         }
@@ -3407,8 +3620,10 @@ impl Plugin for PhysPlugin {
             .init_resource::<StagedPhys>()
             .init_resource::<ObjectPoses>()
             .init_resource::<FrameTimes>()
+            .init_resource::<StepFrames>()
+            .add_systems(Update, note_steps.after(crate::PlaySet::Physics).before(crate::PlaySet::Scripts))
             .add_systems(Startup, init_phys)
-            .add_systems(Last, (frame_times, report).chain())
+            .add_systems(Last, (frame_times, report.in_set(nvf_assets::ExitReportSet)).chain())
             .add_message::<crate::RefRepose>()
             .add_message::<StageEvent>()
             .add_systems(
@@ -3814,20 +4029,40 @@ fn stream(
     data: Option<Res<GameData>>,
     player: Res<Player>,
     loading: Option<Res<crate::loading::Loading>>,
+    (pace, doors): (Option<Res<StreamPace>>, Option<Res<Staged>>),
     mut phys: ResMut<PhysState>,
 ) {
     let t0 = Instant::now();
+    if let Some(p) = pace.as_deref() {
+        p.reach(frame_budget::Job::PhysicsCells);
+    }
     let playing = phys.player.is_some();
     let feet = phys.player.as_ref().map_or(player.feet, |c| c.feet);
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     // Behind a loading screen a long frame does not show: take more prepared cells.
-    let budget = if loading.is_some_and(|l| l.unseen_frames()) { CELLS_BEHIND_LOADING_SCREEN } else { CELLS_PER_FRAME };
-    phys.stream(&ctx, feet, budget);
+    let unseen = loading.is_some_and(|l| l.unseen_frames());
+    // So it is at a door's full black, for as long as that frame allows; before the swap the
+    // place is the one being left, which gets nothing more.
+    let entered = doors.is_some_and(|d| d.arrival_black() == Some(false));
+    let budget = match pace.as_deref() {
+        _ if unseen => (CELLS_BEHIND_LOADING_SCREEN, None),
+        Some(p) if p.black() && entered => (CELLS_BEHIND_LOADING_SCREEN, Some(t0 + p.time(INSERT_BUDGET))),
+        // A frame with no room for one waits, but not for what the player may step on.
+        Some(p) if playing && p.holds(frame_budget::Job::PhysicsCells, || phys.cells_can_wait(feet)) => (0, None),
+        _ => (CELLS_PER_FRAME, None),
+    };
+    phys.stream_cells(&ctx, feet, budget, true);
+    if playing && !unseen {
+        ground::offer(&mut phys, *ctx.d, feet);
+    }
     // The broad phase takes in what was inserted now rather than in the player's first
     // step, so that the frame's streaming cost is measured in one place.
     let t = Instant::now();
     phys.world.update_queries();
     phys.stats.times.queries += ms_since(t);
+    if let Some(p) = pace.as_deref().filter(|_| !unseen) {
+        p.spent_sharing(t0.elapsed());
+    }
     let ms = ms_since(t0);
     if playing && ms > phys.stats.worst_frame_ms {
         phys.stats.worst_frame_ms = ms;
@@ -3889,13 +4124,29 @@ fn release_staged(staged: &mut StagedPhys) {
 /// this, has finished). Not while the staged door leads elsewhere than the staged place (it
 /// would load the wrong squares): [`staged_ready`] stays false then. A frame it takes more
 /// than [`SLOW_STAGED_MS`] of is logged (#5771 review N8: it runs in play).
-fn stream_staged(d: Res<PlayWorld>, sim: Res<SimState>, data: Option<Res<GameData>>, link: Option<Res<Staged>>, mut staged: ResMut<StagedPhys>) {
+///
+/// At a door's full black that waits for this place it takes as many as that frame allows; in
+/// play, with no crossing under way, a frame with no room for one takes none
+/// (`crate::frame_budget`).
+fn stream_staged(d: Res<PlayWorld>, sim: Res<SimState>, data: Option<Res<GameData>>, link: Option<Res<Staged>>, pace: Option<Res<StreamPace>>, mut staged: ResMut<StagedPhys>) {
+    if let Some(p) = pace.as_deref() {
+        p.reach(frame_budget::Job::StagedPhysics);
+    }
     let Some(s) = staged.0.as_deref_mut() else { return };
     let Some(at) = link.as_deref().and_then(|l| l.place.as_ref()).filter(|p| same_place(p.link.dest, s.location())).map(|p| p.link.arrival.0) else { return };
     let ctx = LoadCtx { d: &d, sim: &sim, data: data.as_deref() };
     let (t0, had) = (std::time::Instant::now(), s.cells.len());
-    s.stream_ahead(&ctx, at, CELLS_PER_FRAME);
+    let waited_for = link.as_deref().and_then(|l| l.crossing).is_some_and(|c| c.swapped.is_none());
+    let budget = match pace.as_deref() {
+        Some(p) if p.black() && waited_for => (CELLS_BEHIND_LOADING_SCREEN, Some(t0 + p.time(INSERT_BUDGET))),
+        Some(p) if p.holds(frame_budget::Job::StagedPhysics, || !waited_for && s.loader.pending().next().is_some()) => (0, None),
+        _ => (CELLS_PER_FRAME, None),
+    };
+    s.stream_ahead_until(&ctx, at, budget);
     s.world.update_queries();
+    if let Some(p) = pace.as_deref() {
+        p.spent_sharing(t0.elapsed());
+    }
     let ms = t0.elapsed().as_secs_f64() * 1e3;
     if ms > SLOW_STAGED_MS {
         info!("physics: the staged {} took {ms:.1} ms of this frame ({} cell(s) more, {} in all)", place_name(s.location()), s.cells.len().saturating_sub(had), s.cells.len());

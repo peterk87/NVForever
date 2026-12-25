@@ -27,14 +27,18 @@ pub fn decode(r: &Record, schema: &Schema) -> Result<Vec<Decoded>, String> {
 /// Decode `r` with the layout the schema gives record type `layout`.
 pub fn decode_as(r: &Record, schema: &Schema, layout: &[u8; 4]) -> Result<Vec<Decoded>, String> {
     let subs = r.subrecords().map_err(|e| e.to_string())?;
+    Ok(decode_subrecords(&subs, schema, layout))
+}
+
+pub(crate) fn decode_subrecords(subs: &[fnv_esm::Subrecord], schema: &Schema, layout: &[u8; 4]) -> Vec<Decoded> {
     let mut ctx = DecodeCtx { schema, on_formid: None };
-    Ok(subs
+    subs
         .iter()
         .map(|s| {
             let d = decode_sub(layout, s, &mut ctx);
             Decoded { sig: s.sig, status: d.status, value: d.value }
         })
-        .collect())
+        .collect()
 }
 
 /// The first decoded value with this signature.

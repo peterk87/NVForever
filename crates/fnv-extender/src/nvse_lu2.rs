@@ -185,6 +185,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         "clearallhotkeys" => {
             g.other.hotkeys = [None; 8];
             g.other.lutana.lu2.hotkey_data = [None; 8];
+            g.other.hotkeys_rev = g.other.hotkeys_rev.wrapping_add(1).max(1);
             zero
         }
         // `index item health modFlags`: SetHotkeyItem with the unit's health (-1 any) and
@@ -197,6 +198,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             if carried {
                 g.other.hotkeys[k] = Some(item);
                 g.other.lutana.lu2.hotkey_data[k] = Some((num(args, 2, -1.0) as f32, num(args, 3, 0.0).clamp(0.0, 7.0) as u8));
+                g.other.hotkeys_rev = g.other.hotkeys_rev.wrapping_add(1).max(1);
             }
             zero
         }
@@ -225,6 +227,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 g.other.hotkeys[k] = item;
                 g.other.lutana.lu2.hotkey_data[k] = item.map(|_| (num(&cells, 1, -1.0) as f32, num(&cells, 2, 0.0) as u8));
             }
+            g.other.hotkeys_rev = g.other.hotkeys_rev.wrapping_add(1).max(1);
             zero
         }
         // ---- ingestibles ----

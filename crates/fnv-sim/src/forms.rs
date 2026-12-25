@@ -10,13 +10,14 @@ use fnv_esm::{LoadOrder, Record, Schema};
 use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 
 use crate::extract::{self, first, global, has_flag, int, local_fid, num, text, Decoded, Issues};
-use crate::form::FormId;
+use crate::form::{FormId, FormMap, FormSet};
+use crate::form_table::FormTable;
 use crate::inventory::Extra;
 use crate::settings::{unhex, Setting};
 
@@ -546,28 +547,28 @@ struct RuntimeFormOverlay {
     /// Reference-counted active runtime or layered-patched `BaseForm`s.
     /// Replacing or removing an entry drops only the overlay's `Arc`, so any
     /// caller holding a `FormRef`/`ItemRef`/`EntriesRef` stays memory-safe.
-    bases: HashMap<FormId, Arc<BaseForm>>,
-    sigs: HashMap<FormId, [u8; 4]>,
-    edids: HashMap<String, FormId>,
+    bases: FormMap<Arc<BaseForm>>,
+    sigs: FormMap<[u8; 4]>,
+    edids: crate::settings::SettingMap<FormId>,
     /// Additive leveled-item injections keyed by `(list_id -> [(handle_token, entry)])`.
-    leveled_injections: HashMap<FormId, Vec<(u64, LeveledEntry)>>,
+    leveled_injections: FormMap<Vec<(u64, LeveledEntry)>>,
 }
 
 #[derive(Default)]
 pub struct FormStore {
-    pub bases: BTreeMap<FormId, BaseForm>,
+    pub bases: FormTable<BaseForm>,
     /// Signature of the winning record of every global FormID.
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: FormMap<[u8; 4]>,
     /// Lower-case Editor ID -> FormID, for the base forms and globals.
-    pub edids: HashMap<String, FormId>,
+    pub edids: crate::settings::SettingMap<FormId>,
     /// GLOB values as authored.
-    pub globals: HashMap<FormId, f32>,
+    pub globals: FormMap<f32>,
     /// GMST values by lower-case Editor ID.
-    pub settings: HashMap<String, Setting>,
+    pub settings: crate::settings::SettingMap<Setting>,
     /// The GMSTs' Editor IDs as the records spell them, by lower-case Editor ID.
     pub setting_names: HashMap<String, String>,
     /// Encounter zones (ECZN) by FormID.
-    pub zones: HashMap<FormId, ZoneDef>,
+    pub zones: FormMap<ZoneDef>,
     /// ARMO ICO2, the female inventory icon, of the armours that have one: a path under
     /// `textures\` as [`Item::icon`] is [documented: xEdit wbDefinitionsFNV.pas ARMO].
     /// Beside the items and not in [`Item`], as few of them have one [design].
@@ -579,6 +580,24 @@ pub struct FormStore {
 }
 
 impl FormStore {
+    /// Independent copy of the static tables. Take this before applying game
+    /// setting overrides. Runtime patches and injected entries are never copied.
+    pub fn clone_authored(&self) -> Self {
+        Self {
+            bases: self.bases.clone(),
+            sigs: self.sigs.clone(),
+            edids: self.edids.clone(),
+            globals: self.globals.clone(),
+            settings: self.settings.clone(),
+            setting_names: self.setting_names.clone(),
+            zones: self.zones.clone(),
+            female_icons: self.female_icons.clone(),
+            issues: self.issues.clone(),
+            has_runtime_overlay: AtomicBool::new(false),
+            runtime_overlay: RwLock::default(),
+        }
+    }
+
     pub fn build(lo: &LoadOrder, schema: &Schema) -> FormStore {
         let mut store = FormStore::default();
         let mut wanted: Vec<(FormId, usize, &Record)> = Vec::new();
@@ -748,20 +767,21 @@ impl FormStore {
     }
 
     pub fn by_edid(&self, edid: &str) -> Option<FormId> {
-        let lower = edid.to_ascii_lowercase();
-        if self.has_runtime_overlay.load(Ordering::Relaxed) {
-            if let Ok(ov) = self.runtime_overlay.read() {
-                if let Some(&id) = ov.edids.get(&lower) {
-                    return Some(id);
+        crate::settings::in_lower_case(edid, |lower| {
+            if self.has_runtime_overlay.load(Ordering::Relaxed) {
+                if let Ok(ov) = self.runtime_overlay.read() {
+                    if let Some(&id) = ov.edids.get(lower) {
+                        return Some(id);
+                    }
                 }
             }
-        }
-        self.edids.get(&lower).copied()
+            self.edids.get(lower).copied()
+        })
     }
 
     /// A numeric game setting by Editor ID.
     pub fn setting_f32(&self, edid: &str) -> Option<f32> {
-        self.settings.get(&edid.to_ascii_lowercase())?.as_f32()
+        crate::settings::in_lower_case(edid, |name| self.settings.get(name))?.as_f32()
     }
 
     /// Override an existing load-order or built-in engine-default game setting's value
@@ -906,8 +926,8 @@ pub fn disarmed_weapon(proj: FormId, weapons: &[FormId]) -> Option<FormId> {
 /// names 0x0000433C on MineFragProjectile and the C-4 weapon on the Hoover Dam charges
 /// [observed]), else [`disarmed_weapon`] of the weapons that fire it.
 fn link_projectiles(mut loaded: Vec<(FormId, Loaded, Issues)>) -> Vec<(FormId, Loaded, Issues)> {
-    let mut firing: HashMap<FormId, Vec<FormId>> = HashMap::new();
-    let mut weapons: std::collections::HashSet<FormId> = std::collections::HashSet::new();
+    let mut firing: FormMap<Vec<FormId>> = Default::default();
+    let mut weapons: FormSet = Default::default();
     for (id, l, _) in &loaded {
         if let Loaded::Base(b, _) = l {
             if let BaseData::Item(Item { kind: ItemKind::Weapon, projectile, .. }) = &b.data {

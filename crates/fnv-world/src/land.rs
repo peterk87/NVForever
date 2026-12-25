@@ -1,6 +1,8 @@
 //! Landscape (LAND): a 33 x 33 vertex grid per exterior cell with heights, normals,
 //! vertex colours and texture layers. Facts and tags: docs/spec-notes/world.md §3.
 
+mod arrays;
+
 use crate::fields::{formid_of, global, num, winner, Fields};
 use crate::CELL_SIZE;
 use fnv_esm::{LoadOrder, Record, Schema};
@@ -176,9 +178,12 @@ pub fn load_land(lo: &LoadOrder, schema: &Schema, fid: u32, parts: LandParts) ->
         ..Default::default()
     };
     if parts.heights {
-        land.heights = f.get(b"VHGT").and_then(|v| {
-            let steps = grid(v.get("height_data")?, |c| c.as_i64().map(|x| x as i8))?;
-            Some(heights_from_vhgt(num(&v, "offset")? as f32, &steps))
+        land.heights = f.raw(b"VHGT").and_then(|sub| {
+            arrays::heights(schema, &f.sig, sub).or_else(|| {
+                let v = f.decode(sub)?;
+                let steps = grid(v.get("height_data")?, |c| c.as_i64().map(|x| x as i8))?;
+                Some(heights_from_vhgt(num(&v, "offset")? as f32, &steps))
+            })
         });
     }
     let flat = if f.subs.iter().any(|s| &s.sig == b"VHGT") { None } else { default_height(r) };
@@ -189,17 +194,21 @@ pub fn load_land(lo: &LoadOrder, schema: &Schema, fid: u32, parts: LandParts) ->
     }
     if parts.normals {
         // The schema reads the components as u8; they are signed [observed: world.md §3].
-        land.normals = f.get(b"VNML").and_then(|v| {
-            grid(&v, |c| Some([num(c, "x")? as u8 as i8, num(c, "y")? as u8 as i8, num(c, "z")? as u8 as i8]))
+        land.normals = f.raw(b"VNML").and_then(|sub| {
+            arrays::triples(schema, &f.sig, sub, ["x", "y", "z"], |v| v.map(|b| b as i8)).or_else(|| {
+                grid(&f.decode(sub)?, |c| Some([num(c, "x")? as u8 as i8, num(c, "y")? as u8 as i8, num(c, "z")? as u8 as i8]))
+            })
         });
         if land.normals.is_none() && flat.is_some() {
             land.normals = Some(vec![[0, 0, 127]; SIDE * SIDE]);
         }
     }
     if parts.colors {
-        land.colors = f
-            .get(b"VCLR")
-            .and_then(|v| grid(&v, |c| Some([num(c, "red")? as u8, num(c, "green")? as u8, num(c, "blue")? as u8])));
+        land.colors = f.raw(b"VCLR").and_then(|sub| {
+            arrays::triples(schema, &f.sig, sub, ["red", "green", "blue"], std::convert::identity).or_else(|| {
+                grid(&f.decode(sub)?, |c| Some([num(c, "red")? as u8, num(c, "green")? as u8, num(c, "blue")? as u8]))
+            })
+        });
     }
     if parts.layers {
         for s in &f.subs {
@@ -215,8 +224,11 @@ pub fn load_land(lo: &LoadOrder, schema: &Schema, fid: u32, parts: LandParts) ->
                     });
                 }
                 b"VTXT" => {
-                    let Some(v) = f.decode(s) else { continue };
                     let Some(l) = land.layers.last_mut().filter(|l| !l.base) else { continue };
+                    if arrays::alpha(schema, &f.sig, s, &mut l.alpha).is_some() {
+                        continue;
+                    }
+                    let Some(v) = f.decode(s) else { continue };
                     for cell in v.as_array().into_iter().flatten() {
                         if let (Some(p), Some(o)) = (num(cell, "position"), num(cell, "opacity")) {
                             l.alpha.push((p as u16, o as f32));

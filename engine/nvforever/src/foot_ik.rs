@@ -45,7 +45,7 @@ use nvf_play::combat::is_dead;
 use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
 use nvf_play::space;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// Feet are placed only on actors this near the camera, game units (about 36 m), the
 /// head tracking's reach [design].
@@ -151,7 +151,7 @@ impl Plugin for FootIkPlugin {
         app.insert_resource(FootIkSettings { enabled: self.enabled })
             .init_resource::<FootIkStats>()
             .add_systems(Update, (attach, place).chain().after(crate::locomotion::drive).after(nvf_play::player::BodySet).after(crate::npc_diagonal::turn))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -225,6 +225,15 @@ pub fn animated_translation(now: Vec3, written: Option<(Vec3, Vec3)>) -> Vec3 {
 }
 
 // ---- the actors -------------------------------------------------------------------------
+
+/// `NVF_FOOT_IK_NO_HITVOL` (local perf switch, on unless `=0`): the ground probes use
+/// `PhysWorld::queries_no_hitvol`. Their filter leaves the actors' hit volumes out (the
+/// layers of `layers::actor_volumes`), so a refresh that only moved hit volumes changes
+/// no answer.
+fn no_hitvol() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_FOOT_IK_NO_HITVOL").map_or(true, |v| v.trim() != "0"))
+}
 
 fn find(rig: &ActorRig, name: &str) -> Option<usize> {
     rig.skel.names.iter().position(|n| n.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
@@ -344,7 +353,7 @@ pub(crate) fn place(
     mut transforms: Query<&mut Transform>,
     mut stats: ResMut<FootIkStats>,
     (mut land, mut todo): (Local<LandCache>, Local<Vec<Todo>>),
-    bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
+    (bridge, lod_skipped): (Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>, Option<Res<crate::locomotion::AnimLodSkipped>>),
 ) {
     let t0 = std::time::Instant::now();
     let ease = 1.0 - (-EASE_RATE * time.delta_secs()).exp();
@@ -352,7 +361,11 @@ pub(crate) fn place(
     // Feet a code mod poses are the mod's to place (codemod_motion.rs).
     let modded = crate::codemod_motion::mod_posed(bridge.as_deref(), "Bip01 L Thigh");
     if let Some(p) = phys.as_deref_mut() {
-        p.world.update_queries();
+        if no_hitvol() {
+            p.world.update_queries_no_hitvol();
+        } else {
+            p.world.update_queries();
+        }
     }
 
     // The player's body first, then the NPCs: (root, rig, may stand, the character's key).
@@ -365,6 +378,9 @@ pub(crate) fn place(
         todo.push((root, rig, stands, ch.map(|c| c.key())));
     }
     for (e, rig, _, vis, dying, corpse, seated) in &actors {
+        if lod_skipped.as_deref().is_some_and(|s| s.contains(rig.reference)) {
+            continue;
+        }
         let ch = phys.as_deref().and_then(|p| p.npcs.get(&rig.reference)).map(|b| &b.ch);
         let alive = vis.get() && !dying && !corpse && !is_dead(script.as_deref(), rig.reference);
         let grounded = ch.is_none_or(|c| c.grounded && !c.swimming);
@@ -448,7 +464,8 @@ pub(crate) fn place(
                     let filter = Filter { exclude: key.into_iter().collect(), exclude_layers: layers::object_ignores().union(layers::actor_volumes()), ..Default::default() };
                     // On a model's drawn floor, not its collision when that lies lower
                     // (`PhysState::drawn_over`, floating-actors.md §7).
-                    let hit = p.world.queries().ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);
+                    let q = if no_hitvol() { p.world.queries_no_hitvol() } else { p.world.queries() };
+                    let hit = q.ray([g[0], g[1], root_game[2] + PROBE_UP], [0.0, 0.0, -1.0], PROBE_UP + PROBE_DOWN, &filter);
                     hit.map(|hit| (p.drawn_over(&hit), Vec3::from(hit.normal)))
                 } else {
                     world.as_deref().and_then(|w| land.ground(w, Vec3::from(g)))

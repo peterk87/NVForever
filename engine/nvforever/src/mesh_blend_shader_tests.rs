@@ -258,7 +258,8 @@ fn composed_production_blend_module_validates_with_key_on_and_off() {
     assert!(cache_read > positive && cache_read < bindings.find("@if(BINDLESS) if r.detail > 0.0 {").unwrap());
     assert!(bindings.find("@if(BINDLESS) if r.detail > 0.0 {").unwrap() > positive);
     assert!(bindings.contains("let ddx = axes * inputs.ddx * scale;") && bindings.contains("let scale = exp2(inputs.bias) / tile;"));
-    assert!(bindings.contains("if full && (flags & 8u) != 0u {") && bindings.contains("        if full {\n            var layer_n = plain;"));
+    assert!(bindings.contains("if full && (flags & 8u) != 0u {") && bindings.lines().zip(bindings.lines().skip(1))
+        .any(|(branch, init)| branch.trim() == "if full {" && init.trim() == "var layer_n = plain;"));
     assert!(!bindings.contains("prepass_normal") && !bindings.contains("prepass_utils"), "the target never comes from the prepass normal");
     let detail = bindings.split("fn mesh_terrain_detail(").nth(1).unwrap().split("\n}\n").next().unwrap();
     let sample = bindings.split("fn detail_sample(").nth(1).unwrap().split("\n}\n").next().unwrap();
@@ -726,13 +727,22 @@ fn terrain_surface_bake_composes_for_the_folded_base() {
     // anti-tiling (terrain.rs `TerrainLayersKey`), so terrain.wesl composes with them too.
     let modules = terrain_modules();
     for bindless in [false, true] { for bake in [false, true] { for (height, anti) in [(false, false), (true, false), (false, true), (true, true)] {
-        compose(&modules, "embedded://nvforever/terrain.wesl", &terrain_defs(bindless, bake, height, anti, false));
+        for precomputed in [false, true] {
+            if precomputed && !height { continue; }
+            for fast in [false, true] {
+                if fast && (!anti || bake) { continue; }
+                let mut defs = terrain_defs(bindless, bake, height, anti, false);
+                if precomputed { defs.push("TERRAIN_PRECOMPUTED_REF".into()); }
+                if fast { defs.push("TERRAIN_FAST_SHADER".into()); }
+                compose(&modules, "embedded://nvforever/terrain.wesl", &defs);
+            }
+        }
     }}}
     assert!(!include_str!("terrain.wesl").contains("SURFACE_BAKE_LAYER"), "layer copies use the single-texture capture");
     // The bake's return comes after every composition path, so it stores what they compose.
     let terrain = include_str!("terrain.wesl").replace("\r\n", "\n");
     let bake = terrain.find("@if(SURFACE_BAKE) return surface_bake(pbr_input.material.base_color.rgb);").expect("the bake's return");
-    for path in ["@if(TERRAIN_HEIGHT_BLEND && !TERRAIN_ANTI_TILING) {", "@if(TERRAIN_ANTI_TILING) {\n            // One set of taps"] {
+    for path in ["@if(TERRAIN_HEIGHT_BLEND && !TERRAIN_ANTI_TILING) {", "@if(TERRAIN_ANTI_TILING && !TERRAIN_FAST_SHADER) {", "@if(TERRAIN_ANTI_TILING && TERRAIN_FAST_SHADER) {"] {
         assert!(terrain.find(path).expect(path) < bake, "{path}");
     }
 }

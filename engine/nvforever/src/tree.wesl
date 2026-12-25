@@ -12,6 +12,11 @@
 // stands upright and turns about the vertical towards the camera (the view position, so
 // each tree faces it on its own). The wind uniform is zero for them.
 //
+// A far tree on one card (TREE_FAR, tree_far.rs): UV_1 is a corner's place on the card in the
+// tree's own units (to the right of the trunk's axis, and up), UV_0 its place in a view, x plus
+// twice the number of the piece of the card. The card stands on the tree's axis and turns to
+// the eye; the sheets hold FAR_HEADINGS views around the trunk, FAR_ACROSS in a row.
+//
 // Wind: the whole tree rocks along the wind, more the higher a point is; leaf cards also
 // rustle (flutter and tilt), each with its own phase. Speeds come from the TREE record's
 // rock and rustle speeds and strength from the weather's wind speed; amplitudes and the
@@ -54,6 +59,8 @@ struct TreeWind {
 }
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> tree_wind: TreeWind;
+@if(TREE_FAR) @group(constants::MATERIAL_BIND_GROUP) @binding(101) var far_normals: texture_2d<f32>;
+@if(TREE_FAR) @group(constants::MATERIAL_BIND_GROUP) @binding(102) var far_sampler: sampler;
 
 // How far the top of the tree moves along the wind, as a fraction of its height, at
 // full strength [tuned by eye].
@@ -79,6 +86,69 @@ fn rock(world_from_local: mat4x4<f32>, local: vec3<f32>, wind: vec4<f32>, time: 
     return wind.xyz * (wind.w * ROCK * h * h * height * scale * swing);
 }
 
+// Distant crowns get fewer, larger leaf cards [design, Save 11 perf 2026-12-13]: a shrub
+// of ~2,000 cards a few pixels wide shades a 2x2 quad per sub-pixel card with its alpha
+// test (late depth), which at the owner's Save 11 (about 420 crowns in view with the 9 x 9
+// full-detail ring) made the depth prepass 10 of the GPU's 18 ms. Beyond THIN_NEAR (game
+// units from the eye to the tree's foot) a card is kept with chance f = THIN_NEAR / d
+// (at least THIN_MIN), chosen by a hash of its position so every pass and frame keeps the
+// same cards, and grown by 1 / sqrt(f) so the crown covers about as much; a card near its
+// cut shrinks to nothing over THIN_EDGE of f, so none pops. Dropped cards collapse to a
+// point (no pixels), and tree.rs `LEAF_TIERS` leaves most of them out of the mesh far away:
+// change the hash or these figures in both. Orthographic views (the sun's shadow cascades) keep every card.
+const THIN_NEAR: f32 = 3072.0;
+const THIN_MIN: f32 = 0.06;
+const THIN_EDGE: f32 = 0.2;
+
+fn card_hash(p: vec3<f32>) -> f32 {
+    var h = (bitcast<u32>(p.x) * 747796405u) ^ (bitcast<u32>(p.y) * 2891336453u) ^ (bitcast<u32>(p.z) * 277803737u);
+    h = (h ^ (h >> 16u)) * 2246822519u;
+    h = (h ^ (h >> 13u)) * 3266489917u;
+    h = h ^ (h >> 16u);
+    return f32(h >> 8u) / 16777216.0;
+}
+
+// The factor a leaf card's corners are scaled by: 1 near, 0 dropped.
+fn card_keep(local: vec3<f32>, origin: vec3<f32>) -> f32 {
+    if view.clip_from_view[3][3] == 1.0 {
+        return 1.0;
+    }
+    let f = clamp(THIN_NEAR / max(distance(origin, view.world_position.xyz), 1.0), THIN_MIN, 1.0);
+    if f >= 1.0 {
+        return 1.0;
+    }
+    let edge = saturate((f - card_hash(local)) / (THIN_EDGE * f));
+    return edge / sqrt(f);
+}
+
+const FAR_HEADINGS: f32 = 16.0;
+const FAR_ACROSS: u32 = 4u;
+
+// The eye from a tree, in the tree's own axes (z up; any length).
+@if(TREE_FAR)
+fn far_eye(world_from_local: mat4x4<f32>, eye: vec3<f32>) -> vec2<f32> {
+    return (transpose(mat3x3<f32>(world_from_local[0].xyz, world_from_local[1].xyz, world_from_local[2].xyz)) * (eye - world_from_local[3].xyz)).xy;
+}
+
+// The world place of `corner` (UV_1) of a far tree's card seen from `eye` (`far_eye`).
+@if(TREE_FAR)
+fn far_place(world_from_local: mat4x4<f32>, eye: vec2<f32>, corner: vec2<f32>) -> vec3<f32> {
+    let flat = select(vec2<f32>(1.0, 0.0), eye / max(length(eye), 1e-6), dot(eye, eye) > 1e-12);
+    return (world_from_local * vec4<f32>(-flat.y * corner.x, flat.x * corner.x, corner.y, 1.0)).xyz;
+}
+
+// The sheet's coordinate for `uv` (UV_0) seen from `eye`: the nearest heading's view, each piece
+// of each tree's card passing from one to the next at an angle of its own.
+@if(TREE_FAR)
+fn far_uv(origin: vec3<f32>, eye: vec2<f32>, uv: vec2<f32>) -> vec2<f32> {
+    let piece = floor(uv.x * 0.5);
+    let turn = atan2(eye.y, eye.x) * FAR_HEADINGS / 6.283185307;
+    let own = card_hash(vec3<f32>(piece + 1.0, origin.x, origin.z)) - 0.5;
+    let k = u32(i32(round(turn + own)) + 2 * i32(FAR_HEADINGS)) % u32(FAR_HEADINGS);
+    let view = vec2<f32>(f32(k % FAR_ACROSS), f32(k / FAR_ACROSS));
+    return (view + vec2<f32>(uv.x - 2.0 * piece, uv.y)) / f32(FAR_ACROSS);
+}
+
 @vertex
 fn vertex(vertex: Vertex) -> VertexOutput {
     var out: VertexOutput;
@@ -97,8 +167,14 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     @if(TREE_BILLBOARD && VERTEX_UVS_B) world += right * vertex.uv_b.x + vec3<f32>(0.0, vertex.uv_b.y, 0.0);
     @if(TREE_BILLBOARD && VERTEX_UVS_B) out.uv_b = vertex.uv_b;
 
+    @if(TREE_FAR && VERTEX_UVS_B) let eye = far_eye(world_from_local, view.world_position.xyz);
+    @if(TREE_FAR && VERTEX_UVS_B) world = far_place(world_from_local, eye, vertex.uv_b)
+        + rock(world_from_local, vec3<f32>(0.0, 0.0, vertex.uv_b.y), tree_wind.wind, globals.time);
+    @if(TREE_FAR && VERTEX_UVS_B) out.uv_b = vertex.uv_b;
+
     // Rustle: each card (all four corners share its position) gets its own phase.
-    @if(TREE_LEAVES && VERTEX_UVS_B) let s = length(world_from_local[0].xyz);
+    @if(TREE_LEAVES && VERTEX_UVS_B) let keep = card_keep(vertex.position, world_from_local[3].xyz);
+    @if(TREE_LEAVES && VERTEX_UVS_B) let s = length(world_from_local[0].xyz) * keep;
     @if(TREE_LEAVES && VERTEX_UVS_B) let phase = dot(vertex.position, vec3<f32>(311.7, 173.3, 237.1));
     @if(TREE_LEAVES && VERTEX_UVS_B) let r = sin(globals.time * tree_wind.motion.z + phase);
     @if(TREE_LEAVES && VERTEX_UVS_B) let a = tree_wind.wind.w * TILT * r;
@@ -115,6 +191,7 @@ fn vertex(vertex: Vertex) -> VertexOutput {
     out.world_position = vec4<f32>(world, 1.0);
     out.position = position_world_to_clip(world);
     @if(VERTEX_UVS_A) out.uv = vertex.uv;
+    @if(TREE_FAR && VERTEX_UVS_A && VERTEX_UVS_B) out.uv = far_uv(world_from_local[3].xyz, eye, vertex.uv);
     @if(TREE_BARK && VERTEX_UVS_B) out.uv_b = vertex.uv_b;
 
     @if(PREPASS_PIPELINE && UNCLIPPED_DEPTH_ORTHO_EMULATION) out.unclipped_depth = out.position.z;
@@ -128,6 +205,12 @@ fn vertex(vertex: Vertex) -> VertexOutput {
         let previous_time = select(previous_time_unwrapped, previous_time_unwrapped + 3600.0, previous_time_unwrapped < 0.0);
         let wind = select(tree_wind.wind, tree_wind.previous_wind, globals.frame_count == tree_wind.change_frame.x);
         var previous_world = previous_base + rock(previous_model, vertex.position, wind, previous_time);
+        @if(TREE_FAR && VERTEX_UVS_B) {
+            let pv = previous_view_uniforms.view_from_world;
+            let previous_camera = -(transpose(mat3x3(pv[0].xyz, pv[1].xyz, pv[2].xyz)) * pv[3].xyz);
+            previous_world = far_place(previous_model, far_eye(previous_model, previous_camera), vertex.uv_b)
+                + rock(previous_model, vec3<f32>(0.0, 0.0, vertex.uv_b.y), wind, previous_time);
+        }
         @if((TREE_BILLBOARD || TREE_LEAVES) && VERTEX_UVS_B) {
             let v = previous_view_uniforms.view_from_world;
             let rotation = transpose(mat3x3(v[0].xyz, v[1].xyz, v[2].xyz));
@@ -143,7 +226,7 @@ fn vertex(vertex: Vertex) -> VertexOutput {
                 previous_world += previous_right * vertex.uv_b.x + vec3(0.0, vertex.uv_b.y, 0.0);
             }
             @if(TREE_LEAVES) {
-                let scale = length(previous_model[0].xyz);
+                let scale = length(previous_model[0].xyz) * keep;
                 let previous_phase = dot(vertex.position, vec3(311.7, 173.3, 237.1));
                 let rustle = sin(previous_time * tree_wind.motion.z + previous_phase);
                 let angle = wind.w * TILT * rustle;
@@ -180,6 +263,13 @@ fn fragment(
 ) -> FragmentOutput {
     @if(!PREPASS_PIPELINE && VISIBILITY_RANGE_DITHER) visibility_range_dither(in.position, in.visibility_range_dither);
     var pbr_input = pbr_input_from_standard_material(in, is_front);
+    // A far tree's picture has the tree's own normals.
+    @if(!PREPASS_PIPELINE && TREE_FAR) {
+        let own = textureSample(far_normals, far_sampler, in.uv).xyz * 2.0 - 1.0;
+        let turned = normalize(mesh_functions::mesh_normal_local_to_world(own, in.instance_index));
+        pbr_input.world_normal = turned;
+        pbr_input.N = turned;
+    }
     // The share of the pixel's samples the leaf covers: 1 at the cutoff and above, falling
     // to 0 within a pixel outside it.
     @if(!PREPASS_PIPELINE && SOFT_EDGES) let edge_alpha = pbr_input.material.base_color.a;

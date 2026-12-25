@@ -49,7 +49,7 @@ use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::{space, PlaySet};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// The heads and bodies this module turns, and what it did, for the summary.
 #[derive(Resource, Default)]
@@ -79,7 +79,7 @@ impl Plugin for SpeechLookPlugin {
     fn build(&self, app: &mut App) {
         // After the frame's animation and the play systems (this frame's lines), like
         // a conversation's turn; head tracking runs after it (head_look.rs).
-        app.init_resource::<SpeechLooks>().add_systems(Update, face.after(crate::locomotion::drive).after(PlaySet::Ui).after(crate::dialogue_look::turn_speaker)).add_systems(Last, report);
+        app.init_resource::<SpeechLooks>().add_systems(Update, face.after(crate::locomotion::drive).after(PlaySet::Ui).after(crate::dialogue_look::turn_speaker)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -221,7 +221,7 @@ pub(crate) fn face(
 
     // Each actor's turn for a line, once.
     let now: HashSet<(u32, u32, u32)> = facings.iter().map(|f| (f.who.0, f.to.0, f.info.0)).collect();
-    let ended: Vec<((u32, u32, u32), Entity)> = looks.begun.iter().filter(|(k, _)| !now.contains(k)).map(|(k, e)| (*k, *e)).collect();
+    let ended: Vec<((u32, u32, u32), Entity)> = looks.begun.iter().filter(|(k, _)| !now.contains(*k)).map(|(k, e)| (*k, *e)).collect();
     looks.undrawn.retain(|k| now.contains(k));
     for ((who, to, info), entity) in ended {
         looks.begun.remove(&(who, to, info));

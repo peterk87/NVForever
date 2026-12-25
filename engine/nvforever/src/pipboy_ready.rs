@@ -13,7 +13,7 @@ use bevy::render::render_asset::RenderAssets;
 use bevy::render::render_resource::{CachedRenderPipelineId, PipelineCache};
 use bevy::render::sync_world::MainEntity;
 use nvf_play::pipboy::{Phase, PipBoy};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 /// [design: player_body.rs] Only the first-person rig's shapes.

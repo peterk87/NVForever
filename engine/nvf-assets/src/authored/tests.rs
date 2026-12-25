@@ -196,7 +196,7 @@ fn the_synchronous_source_loads_a_set_by_its_exact_member_paths() {
     let resolved = source.texture(r"textures\pbr\walls\xbox\tile_orm.dds", false).unwrap();
     // Every member is in place and in its role.
     let (orm, xbox_orm) = (set.orm.clone(), xbox.orm.clone());
-    let warned: std::collections::HashSet<String> = cache.workers.authored.warned.lock().unwrap().iter().map(|(path, _)| path.clone()).collect();
+    let warned: bevy::platform::collections::HashSet<String> = cache.workers.authored.warned.lock().unwrap().iter().map(|(path, _)| path.clone()).collect();
     assert_eq!(images.get(&orm).unwrap().texture_descriptor.format, TextureFormat::Bc7RgbaUnorm, "linear, whatever the header says");
     assert_eq!(images.get(&orm).unwrap().size(), UVec2::new(8, 8));
     assert_eq!(images.get(&normal).unwrap().texture_descriptor.format, TextureFormat::Bc5RgUnorm);
@@ -351,7 +351,7 @@ fn uncompressed_24_bit_orm_and_normal_maps_apply_and_a_24_bit_height_map_is_refu
     let Some(PbrSet::Authored(set)) = source.pbr_set(&source.resolve("walls/rgb.dds")) else { panic!("a 24-bit `_orm` makes an authored set") };
     let normal = set.normal.clone().expect("a 24-bit `_n` loads");
     assert!(source.pbr_set(&source.resolve("walls/rgbheight.dds")).is_none(), "a 24-bit `_p` is refused: nothing to draw");
-    let warned: std::collections::HashSet<(String, Warned)> = cache.workers.authored.warned.lock().unwrap().clone();
+    let warned: bevy::platform::collections::HashSet<(String, Warned)> = cache.workers.authored.warned.lock().unwrap().clone();
     let orm = images.get(&set.orm).unwrap();
     assert_eq!((orm.texture_descriptor.format, orm.size()), (TextureFormat::Rgba8Unorm, UVec2::new(6, 5)), "linear, off the grid");
     assert_eq!(&orm.data.as_deref().unwrap()[..4], &[0x40, 0x40, 0x40, 255]);

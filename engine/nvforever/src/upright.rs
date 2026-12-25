@@ -20,7 +20,7 @@ use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Locomotion};
 use crate::ragdoll::Corpse;
 use bevy::prelude::*;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// How far the pelvis → head line may lean from the root's up before the body counts
 /// as lying over, degrees [design: a person bends to about 30° in a sneak or a lunge;
@@ -34,7 +34,7 @@ pub struct UprightPlugin;
 
 impl Plugin for UprightPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Tips>().add_systems(PostUpdate, watch.after(TransformSystems::Propagate)).add_systems(Last, report);
+        app.init_resource::<Tips>().add_systems(PostUpdate, watch.after(TransformSystems::Propagate)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

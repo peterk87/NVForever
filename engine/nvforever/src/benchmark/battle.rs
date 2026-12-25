@@ -10,6 +10,7 @@
 //! its strict form: a base that does not resolve to a fixed NPC or creature fails the scene
 //! before anything is placed.
 
+use fnv_sim::form::FormSet;
 use super::path::{Scene, Spot, Waypoint};
 use super::report::{fighters_digest, BattleOutcome, BattleSide};
 use super::runtime::{Phase, Runtime};
@@ -246,7 +247,7 @@ pub(super) fn drive(
             if let Some(tally) = run.battle.as_mut().filter(|t| !t.ended()) {
                 let g = &rt.game;
                 let standing = tally.standing(|r| g.is_dead(r));
-                let placed: std::collections::HashSet<FormId> = tally.placed().collect();
+                let placed: FormSet = tally.placed().collect();
                 let others = g
                     .awareness
                     .actors

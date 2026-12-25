@@ -1092,7 +1092,7 @@ mod tests {
             Unavailable::FsrUnsupported,
             Unavailable::Sgsr2Unsupported,
         ];
-        let keys: std::collections::HashSet<&str> = all.iter().map(|r| r.key()).collect();
+        let keys: bevy::platform::collections::HashSet<&str> = all.iter().map(|r| r.key()).collect();
         assert_eq!(keys.len(), all.len());
     }
 

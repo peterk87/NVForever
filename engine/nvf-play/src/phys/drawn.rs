@@ -42,7 +42,7 @@ impl DrawnFloors {
     /// docs/spec-notes/nif.md §6 "Shapes with no property at all").
     pub fn from_nif(file: &NifFile, dec: &Decoded) -> Option<DrawnFloors> {
         let objects = scene_objects(file, dec);
-        let by_block: std::collections::HashMap<usize, usize> = objects.iter().enumerate().map(|(i, o)| (o.block, i)).collect();
+        let by_block: bevy::platform::collections::HashMap<usize, usize> = objects.iter().enumerate().map(|(i, o)| (o.block, i)).collect();
         let hidden = |block: usize| dec.blocks.get(block).and_then(|b| b.as_ref().ok()).and_then(|s| s.int("flags")).is_some_and(|f| f & 1 != 0);
         let has_properties = |block: usize| dec.blocks.get(block).and_then(|b| b.as_ref().ok()).and_then(|s| s.refs("properties")).is_some_and(|p| !p.is_empty());
         let shaded = (0..file.blocks.len()).any(|i| dec.is_a(i, "BSShaderProperty"));

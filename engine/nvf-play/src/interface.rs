@@ -11,7 +11,8 @@ use bevy::image::{CompressedImageFormatSupport, CompressedImageFormats, ImageSam
 use bevy::prelude::*;
 use fnv_font::{Font, Glyph, Line};
 use nvf_assets::GameData;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 mod tga;
@@ -490,7 +491,12 @@ pub fn unit_scale() -> f32 {
 /// A length of the interface (960 units high) as a part of the view's height, times the
 /// UI scale ([`unit_scale`]; at 100% `units / 9.6` exactly).
 pub fn u(units: f32) -> Val {
-    Val::Vh(units * unit_scale() / 9.6)
+    Val::Vh(vh(units))
+}
+
+/// The number in [`u`].
+fn vh(units: f32) -> f32 {
+    units * unit_scale() / 9.6
 }
 
 /// A font size in interface units, as [`u`].
@@ -533,6 +539,36 @@ pub fn view_px() -> (f32, f32) {
 /// [`line`]'s physical pixels for `units` at `scale` on a view `view_px` high.
 pub fn line_pixels(units: f32, scale: f32, view_px: f32) -> f32 {
     (units * scale / 960.0 * view_px).round().max(1.0)
+}
+
+/// `NVF_HUD_SNAP=0` writes sub-pixel crosshair and compass strip positions as before,
+/// to compare.
+pub fn hud_snap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_HUD_SNAP").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `units` snapped to whole physical pixels at `px_per_unit` pixels a unit, or unchanged
+/// when `px_per_unit` is not positive and finite. Moves by at most half a physical pixel.
+pub fn snap_units(units: f32, px_per_unit: f32) -> f32 {
+    if !px_per_unit.is_finite() || px_per_unit <= 0.0 {
+        return units;
+    }
+    (units * px_per_unit).round() / px_per_unit
+}
+
+/// `units` snapped to whole physical pixels at the active HUD scale ([`unit_scale`]) and
+/// view height ([`view_px`]), or unchanged when `NVF_HUD_SNAP=0` or before the view height
+/// is known.
+pub fn snap_hud_units(units: f32) -> f32 {
+    if !hud_snap_on() {
+        return units;
+    }
+    let (h, _) = view_px();
+    if h <= 0.0 {
+        return units;
+    }
+    snap_units(units, unit_scale() / 960.0 * h)
 }
 
 /// How dark the boxes behind the message boxes and the dialogue are (the Box Background
@@ -943,38 +979,86 @@ pub struct TextGlow(pub Vec2);
 #[derive(Component, Clone, Copy)]
 pub struct GlowInk(pub f32);
 
+/// `NVF_GLOW_DIRTY=0` scans every [`Halo`] each frame as before, to compare.
+fn glow_dirty_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_GLOW_DIRTY").map_or(true, |v| v.trim() != "0"))
+}
+
+fn sync_halo(ring: f32, ink: f32, c: &mut Mut<TextColor>, s: &mut Mut<bevy::ui::widget::TextShadow>) {
+    let dark = Color::BLACK.with_alpha(ring * ink);
+    if c.0 != dark {
+        c.0 = dark;
+    }
+    if s.color.alpha() != dark.alpha() {
+        s.color.set_alpha(dark.alpha());
+    }
+}
+
 /// Each vector line whose words' alpha changed: its glow's copies and shadows, and the words'
 /// drop shadow, at that alpha (module notes of [`GLOW_RINGS`]); a copy a screen recoloured
 /// with its words (a recolouring of every text under a node) black again. After the screens'
 /// own systems.
 #[allow(clippy::type_complexity)]
 pub fn glow_follows_ink(
-    mut lines: Query<(&mut GlowInk, &Children)>,
+    mut lines: ParamSet<(
+        Query<(&mut GlowInk, &Children)>,
+        Query<(&GlowInk, &Children), Changed<GlowInk>>,
+    )>,
     words: Query<(&TextColor, &ChildOf), (Changed<TextColor>, Without<Halo>)>,
-    mut halos: Query<(&Halo, &mut TextColor, &mut bevy::ui::widget::TextShadow, &ChildOf)>,
+    mut halos: ParamSet<(
+        Query<(&Halo, &mut TextColor, &mut bevy::ui::widget::TextShadow, &ChildOf)>,
+        Query<
+            (&Halo, &mut TextColor, &mut bevy::ui::widget::TextShadow, &ChildOf),
+            Or<(
+                Changed<TextColor>,
+                Changed<bevy::ui::widget::TextShadow>,
+                Changed<Halo>,
+                Changed<ChildOf>,
+            )>,
+        >,
+    )>,
     mut shadows: Query<&mut bevy::ui::widget::TextShadow, Without<Halo>>,
 ) {
-    for (color, parent) in &words {
-        let Ok((mut glow, children)) = lines.get_mut(parent.parent()) else { continue };
-        let ink = color.0.alpha();
-        if (ink - glow.0).abs() < 1e-3 {
-            continue;
-        }
-        glow.0 = ink;
-        for child in children.iter() {
-            if let Ok(mut s) = shadows.get_mut(child) {
-                s.color.set_alpha(DROP_ALPHA * ink);
+    {
+        let mut all_lines = lines.p0();
+        for (color, parent) in &words {
+            let Ok((mut glow, children)) = all_lines.get_mut(parent.parent()) else { continue };
+            let ink = color.0.alpha();
+            if (ink - glow.0).abs() < 1e-3 {
+                continue;
+            }
+            glow.0 = ink;
+            for child in children.iter() {
+                if let Ok(mut s) = shadows.get_mut(child) {
+                    s.color.set_alpha(DROP_ALPHA * ink);
+                }
             }
         }
     }
-    for (ring, mut c, mut s, parent) in &mut halos {
-        let Ok((glow, _)) = lines.get(parent.parent()) else { continue };
-        let dark = Color::BLACK.with_alpha(ring.0 * glow.0);
-        if c.0 != dark {
-            c.0 = dark;
+    if !glow_dirty_on() {
+        let all_lines = lines.p0();
+        for (ring, mut c, mut s, parent) in &mut halos.p0() {
+            let Ok((glow, _)) = all_lines.get(parent.parent()) else { continue };
+            sync_halo(ring.0, glow.0, &mut c, &mut s);
         }
-        if s.color.alpha() != dark.alpha() {
-            s.color.set_alpha(dark.alpha());
+        return;
+    }
+    // Any halo recoloured, reparented or newly spawned: keep it black at its line's alpha.
+    {
+        let all_lines = lines.p0();
+        for (ring, mut c, mut s, parent) in &mut halos.p1() {
+            let Ok((glow, _)) = all_lines.get(parent.parent()) else { continue };
+            sync_halo(ring.0, glow.0, &mut c, &mut s);
+        }
+    }
+    // Any line whose `GlowInk` changed (above or externally): bring its halos into step.
+    let mut all_halos = halos.p0();
+    for (glow, children) in &lines.p1() {
+        for child in children.iter() {
+            if let Ok((ring, mut c, mut s, _)) = all_halos.get_mut(child) {
+                sync_halo(ring.0, glow.0, &mut c, &mut s);
+            }
         }
     }
 }
@@ -1454,6 +1538,95 @@ pub(crate) fn set_marked_with_fallback_halo(
     set_bitmap_line(p, face, line, x, base, 1.0, color, mark, true);
 }
 
+/// [`set_marked`] with the line's letters in one node ([`bevy::ui_render::NvfGlyphRun`]), each
+/// the picture [`set_glyph`] would draw at the same place; a line it cannot hold (the sharp
+/// font, the stand-in, a letter from the CJK atlas) as [`set_marked`] draws it. `mark` is on
+/// the one node.
+pub(crate) fn set_run(p: &mut ChildSpawnerCommands, face: &Face, line: &Line, x: f32, base: f32, color: Color, mark: impl Bundle + Clone) {
+    match glyph_run(face, line, x, color) {
+        Some(run) => {
+            p.spawn((line_anchor(base), run, mark));
+        }
+        None => set_marked(p, face, line, x, base, color, mark),
+    }
+}
+
+/// The line's letters from a [`line_anchor`], starting at `x`; none for a line [`set_run`]
+/// leaves to [`set_marked`].
+pub(crate) fn glyph_run(face: &Face, line: &Line, x: f32, color: Color) -> Option<bevy::ui_render::NvfGlyphRun> {
+    let (image, size) = face.image.as_ref().filter(|_| face.vector.is_none())?;
+    if line.glyphs.iter().any(|g| face.font.needs_cjk_fallback(g.ch)) {
+        return None;
+    }
+    let letters = line
+        .glyphs
+        .iter()
+        .filter_map(|placed| {
+            let glyph = face.font.glyph(placed.code);
+            glyph.drawn().then(|| bevy::ui_render::NvfLetter {
+                place: [x + placed.x + glyph.before, 0.0 - glyph.ascent, glyph.width, glyph.height].map(vh),
+                rect: texels(glyph, *size),
+            })
+        })
+        .collect();
+    Some(bevy::ui_render::NvfGlyphRun { image: image.clone(), color, letters })
+}
+
+/// A glyph's part of its font's texture, `size` texels large.
+fn texels(glyph: &fnv_font::Glyph, size: Vec2) -> Rect {
+    Rect::new(glyph.uv[0] * size.x, glyph.uv[1] * size.y, glyph.uv[2] * size.x, glyph.uv[3] * size.y)
+}
+
+/// Writes other words into a sharp line already drawn ([`set_line`], [`set_marked`]), for
+/// the HUD's numbers that change while playing [local perf, next3]: a sharp line is nine
+/// texts (its words and the copies of its glow), and drawing one again despawned and spawned
+/// them all.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct Rewrite<'w, 's> {
+    children: Query<'w, 's, &'static Children>,
+    lines: Query<'w, 's, &'static mut Node, With<GlowInk>>,
+    texts: Query<'w, 's, &'static mut Text>,
+}
+
+impl Rewrite<'_, '_> {
+    /// Whether lines are rewritten at all (`NVF_HUD_REWRITE`).
+    pub fn on(&self) -> bool {
+        rewrite_on()
+    }
+
+    /// The line that is `parent`'s child number `nth` says `line` from `x` on, in the face,
+    /// colour and height it was drawn in. False when it cannot (the game's font, a line with
+    /// pictured letters, not drawn yet): draw it again.
+    pub fn line(&mut self, parent: Entity, nth: usize, face: &Face, line: &Line, x: f32) -> bool {
+        let Some(v) = face.vector.as_ref().filter(|_| rewrite_on() && !needs_cjk_line(face, line)) else { return false };
+        let Some(root) = self.children.get(parent).ok().and_then(|c| c.get(nth).copied()) else { return false };
+        let (Ok(mut node), Ok(parts)) = (self.lines.get_mut(root), self.children.get(root)) else { return false };
+        let text = line.text_spaced(&face.font);
+        let text = if v.caps { text.to_uppercase() } else { text };
+        let left = u(x + v.shift);
+        if node.left != left {
+            node.left = left;
+        }
+        let mut there = false;
+        for part in parts.iter() {
+            if let Ok(mut t) = self.texts.get_mut(part) {
+                there = true;
+                if t.0 != text {
+                    t.0.clone_from(&text);
+                }
+            }
+        }
+        there
+    }
+}
+
+/// `NVF_HUD_REWRITE=0` draws the HUD's changed numbers and the counter's again as before,
+/// to compare.
+fn rewrite_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_HUD_REWRITE").map_or(true, |v| v.trim() != "0"))
+}
+
 type RedrawLine = Box<dyn Fn(&mut ChildSpawnerCommands) + Send + Sync>;
 
 #[derive(Component)]
@@ -1600,6 +1773,12 @@ fn draw_marked(
     flush(p, &mut run, start);
 }
 
+// Keep the original path as the comparison until the desktop image checks pass.
+fn shared_halo_glyphs() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_SHARED_HALO").is_ok_and(|s| s.trim() == "1"))
+}
+
 fn set_bevy_line(
     p: &mut ChildSpawnerCommands,
     face: &Face,
@@ -1622,6 +1801,16 @@ fn set_bevy_line(
             // Dark words (black on a lit bar) have no dark glow round them.
             if dark_ink(color) {
                 n.spawn((Text::new(text), font, layout, TextColor(color), mark));
+                return;
+            }
+            // Each line has the same glyphs, font and wrapping as all eight
+            // dark layers. Derive those layers from the one final layout.
+            if shared_halo_glyphs() {
+                let halo = bevy::ui_render::NvfTextHalo {
+                    rings: GLOW_RINGS.map(|(radius, opacity)| (radius, opacity / DROP_ALPHA)),
+                    em_vh: v.em * unit_scale() / 9.6,
+                };
+                n.spawn((Text::new(text), font, layout, TextColor(color), shadow(DROP, DROP_ALPHA * ink), halo, mark));
                 return;
             }
             // The glow (module notes of `GLOW_RINGS`): each copy off one way, its shadow the
@@ -1701,12 +1890,7 @@ fn set_bitmap_glyph(
     if !glyph.drawn() {
         return;
     }
-    let rect = Rect::new(
-        glyph.uv[0] * size.x,
-        glyph.uv[1] * size.y,
-        glyph.uv[2] * size.x,
-        glyph.uv[3] * size.y,
-    );
+    let rect = texels(glyph, *size);
     p.spawn((
         at(
             x + glyph.before * scale,
@@ -1866,6 +2050,47 @@ pub struct Located {
 /// A picture with its size in texels (the atlas piece's, or the whole texture's).
 pub type SizedPicture = (Handle<Image>, Option<Rect>, Vec2);
 
+/// Priority for small item pictures the first time a menu paints them. The
+/// render budget still accounts for their bytes. Bound both bytes and calls,
+/// including when a mod generates many uniquely named, tiny images.
+#[derive(Default)]
+pub(crate) struct IconUploads {
+    left: usize,
+    count: u8,
+}
+
+impl IconUploads {
+    pub(crate) fn for_paint(to_image: bool) -> Self {
+        if to_image { Self { left: 768 << 10, count: 12 } } else { Self::default() }
+    }
+
+    fn take(&mut self, path: &str, bytes: usize) -> bool {
+        // own_texture has already folded ASCII case.
+        if self.count == 0 || bytes == 0 || bytes > 256 << 10 || bytes > self.left {
+            return false;
+        }
+        let mut parts = path.split(['\\', '/']);
+        // The five expansions put their DDS files directly in a separate
+        // icons folder. The four pre-order packs prefix the stock layout.
+        let item = match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("textures"), Some("interface"), Some("icons"), Some("pipboyimages")) => true,
+            (Some("textures"), Some("nvdlc01" | "nvdlc02" | "nvdlc03" | "nvdlc04" | "nvdlc05"), Some("interface"), Some("icons")) => {
+                parts.next().is_some_and(|file| file.ends_with(".dds")) && parts.next().is_none()
+            }
+            (Some("textures"), Some("nvdlcpre1" | "nvdlcpre2" | "nvdlcpre3" | "nvdlcpre4"), Some("interface"), Some("icons")) => {
+                parts.next() == Some("pipboyimages")
+            }
+            _ => false,
+        };
+        if !item {
+            return false;
+        }
+        self.count -= 1;
+        self.left -= bytes;
+        true
+    }
+}
+
 /// The interface's pictures as its files name them, read when first asked for.
 #[derive(Default)]
 pub struct Pictures {
@@ -1937,7 +2162,22 @@ impl Pictures {
     /// A picture read from its own file only, with its size in texels: no atlas looked in
     /// (a whole menu's image without `texatlas`, `crate::tiles::draw::Source::Own`).
     pub fn own_sized(&mut self, path: &str, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Option<SizedPicture> {
-        self.texture(own_texture(path), data?, images, bc).map(|(image, size)| (image, None, size))
+        self.own_sized_for_paint(path, data, images, bc, &mut IconUploads::default())
+    }
+
+    pub(crate) fn own_sized_for_paint(&mut self, path: &str, data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, uploads: &mut IconUploads) -> Option<SizedPicture> {
+        let data = data?;
+        self.textures.entry(own_texture(path)).or_insert_with_key(|p| {
+            let (image, size) = texture(p, data, images, bc)?;
+            // Only a cache miss can create a newly extracted image. A marker on an
+            // existing handle would wait for a future modification or removal.
+            if uploads.count > 0
+                && images.get(&image).and_then(|i| i.data.as_ref()).is_some_and(|b| uploads.take(p, b.len()))
+            {
+                bevy::render::render_asset::nvf_prepare_at_once(image.id());
+            }
+            Some((image, size))
+        }).clone().map(|(image, size)| (image, None, size))
     }
 
     /// A texture by the full game path a model names it by (`textures\…`), read once and
@@ -2139,6 +2379,99 @@ pub(crate) mod tests {
         let index = atlas_index(text);
         assert_eq!(index.len(), 1);
         assert_eq!(index["icon_a.dds"], AtlasPiece { atlas: "shared0.dds".into(), rect: [0.25, 0.5, 0.125, 0.0625] });
+    }
+
+    /// A line rewritten is the line drawn anew: the same words in all nine texts at the
+    /// same place, in the entities it had; a line the game's font drew is left to redraw.
+    #[test]
+    fn a_sharp_line_rewritten_is_the_line_drawn_anew() {
+        use bevy::ecs::system::RunSystemOnce;
+        let sharp = |shift: Option<f32>| {
+            let vector = shift.map(|shift| VectorFace { font: Handle::default(), em: 36.0, weight: 400, base: 28.0, caps: true, shift });
+            Face { font: plain_font(36.0, 14.0), image: None, vector }
+        };
+        let line = |f: &Face, s: &str| f.font.lines(s, None).into_iter().next().unwrap();
+        // Each text under the line and where the line stands.
+        let seen = |world: &mut World, parent: Entity| {
+            let root = world.get::<Children>(parent).unwrap()[0];
+            let texts: Vec<String> = world.get::<Children>(root).unwrap().iter().map(|e| world.get::<Text>(e).unwrap().0.clone()).collect();
+            (root, world.get::<Node>(root).unwrap().left, texts)
+        };
+        let f = sharp(Some(3.0));
+        let mut world = World::new();
+        let draw = |world: &mut World, f: &Face, s: &str, x: f32| {
+            let parent = world.spawn_empty().id();
+            let (f, l) = (f.clone(), line(f, s));
+            world.commands().entity(parent).with_children(|p| set_line(p, &f, &l, x, 40.0, amber(255.0)));
+            world.flush();
+            parent
+        };
+        let (shown, fresh) = (draw(&mut world, &f, "24/310 rounds", 500.0), draw(&mut world, &f, "9/310 rounds", 514.0));
+        let before = seen(&mut world, shown);
+        let (g, l) = (f.clone(), line(&f, "9/310 rounds"));
+        assert!(world.run_system_once(move |mut r: Rewrite| r.line(shown, 0, &g, &l, 514.0)).unwrap());
+        let (after, anew) = (seen(&mut world, shown), seen(&mut world, fresh));
+        assert_eq!(after.0, before.0, "the same entities");
+        assert_eq!((after.1, &after.2), (anew.1, &anew.2));
+        let ink = *world.get::<Children>(after.0).unwrap().last().unwrap();
+        let halo = world.get::<bevy::ui_render::NvfTextHalo>(ink);
+        if shared_halo_glyphs() {
+            assert_eq!(after.2, vec!["9/310 ROUNDS".to_string()]);
+            let halo = halo.expect("the rewritten glyphs must still supply both rings");
+            assert_eq!(halo.rings, GLOW_RINGS.map(|(r, a)| (r, a / DROP_ALPHA)));
+            assert_eq!(halo.em_vh, 36.0 * unit_scale() / 9.6);
+            assert!(world.get::<bevy::ui::widget::TextShadow>(ink).is_some());
+        } else {
+            assert!(halo.is_none());
+            assert_eq!(after.2, vec!["9/310 ROUNDS".to_string(); 9]);
+        }
+        // No second line there, and the game's letters: not rewritten.
+        let (g, l) = (f.clone(), line(&f, "8"));
+        assert!(!world.run_system_once(move |mut r: Rewrite| r.line(shown, 1, &g, &l, 0.0)).unwrap());
+        let (g, l) = (sharp(None), line(&f, "8"));
+        assert!(!world.run_system_once(move |mut r: Rewrite| r.line(shown, 0, &g, &l, 0.0)).unwrap());
+    }
+
+    #[test]
+    fn dlc_item_icons_share_the_same_paint_allowance() {
+        let mut uploads = IconUploads::for_paint(true);
+        for path in [
+            r"NVDLC05\interface\map\large.dds",
+            r"NVDLC05\interface\icons\map\large.dds",
+            r"NVDLC05\interface\icons\not_a_texture.txt",
+            r"NVDLC05extra\interface\icons\large.dds",
+            r"NVDLCPre2\interface\icons\pipboyimages2\other.dds",
+        ] {
+            assert!(!uploads.take(&own_texture(path), 64 << 10));
+        }
+        for path in [
+            r"NVDLC05\interface\icons\NVDLC05weapons_lil_devil.dds",
+            r"nvdlc03/interface/icons/NVDLC03apparel_patient_gown.dds",
+            r"NVDLCPre2\interface\icons\pipboyimages\weapons\item.dds",
+        ] {
+            assert!(uploads.take(&own_texture(path), 256 << 10));
+        }
+        assert!(!uploads.take(&own_texture(r"interface\icons\pipboyimages\weapons\item.dds"), 1));
+    }
+
+    #[test]
+    fn urgent_item_images_are_limited_in_count_and_bytes() {
+        let path = own_texture(r"\Interface/Icons\PipboyImages/weapons/item.dds");
+        assert!(!IconUploads::for_paint(false).take(&path, 64 << 10));
+        let mut uploads = IconUploads::for_paint(true);
+        assert!(!uploads.take(&own_texture(r"interface\icons\pipboyimages2\x.dds"), 1024));
+        assert!(!uploads.take(&own_texture(r"interface\map\x.dds"), 1024));
+        assert!(!uploads.take(&path, 0));
+        assert!(!uploads.take(&path, (256 << 10) + 1));
+        for _ in 0..3 {
+            assert!(uploads.take(&path, 256 << 10));
+        }
+        assert!(!uploads.take(&path, 1));
+        let mut uploads = IconUploads::for_paint(true);
+        for _ in 0..12 {
+            assert!(uploads.take(&path, 16));
+        }
+        assert!(!uploads.take(&path, 16));
     }
 
     #[test]
@@ -2434,8 +2767,85 @@ pub(crate) mod tests {
         assert_eq!(slot_font_path(22, &extra).as_deref(), Some("textures\\fonts\\override_22.fnt"));
         assert_eq!(slot_font_path(42, &extra), None);
     }
+
+    #[test]
+    fn snap_units_rounds_to_whole_physical_pixels_monotonically_within_half_a_pixel() {
+        for ppu in [0.75f32, 1.125, 1.5, 2.25] {
+            let mut prev = f32::NEG_INFINITY;
+            for step in -200..=200 {
+                let raw = step as f32 * 0.13;
+                let snapped = snap_units(raw, ppu);
+                let err_px = ((snapped - raw) * ppu).abs();
+                assert!(err_px <= 0.5 + 1e-4, "ppu={ppu} raw={raw} snapped={snapped} err_px={err_px}");
+                assert!(snapped >= prev, "monotonic: ppu={ppu} raw={raw} snapped={snapped} prev={prev}");
+                prev = snapped;
+                // Sub-pixel nudge inside the same physical pixel yields the exact same float.
+                let pixel = (raw * ppu).round();
+                let a = snap_units((pixel - 0.2) / ppu, ppu);
+                let b = snap_units((pixel + 0.2) / ppu, ppu);
+                assert_eq!(a, b, "unchanged pixel writes nothing: ppu={ppu} pixel={pixel}");
+            }
+        }
+        assert_eq!(snap_units(12.34, 0.0), 12.34);
+        assert_eq!(snap_units(12.34, -1.0), 12.34);
+        assert_eq!(snap_units(12.34, f32::NAN), 12.34);
+    }
 }
 
 #[cfg(test)]
 #[path = "interface/hud_scale_extended_tests.rs"]
 mod hud_scale_extended_tests;
+
+#[cfg(test)]
+mod shared_halo_tests {
+    use super::*;
+    use bevy::ui::widget::TextShadow;
+    use bevy::ui_render::NvfTextHalo;
+
+    #[derive(Component, Clone)]
+    struct Foreground;
+
+    #[test]
+    fn a_sharp_lines_mark_ink_and_drop_survive_both_halo_paths() {
+        let face = Face {
+            font: plain_font(24.0, 12.0),
+            image: None,
+            vector: Some(VectorFace { font: Handle::default(), em: 24.0, weight: 500, base: 18.0, caps: true, shift: 0.0 }),
+        };
+        let mut app = App::new();
+        app.add_systems(Update, glow_follows_ink);
+        let root = app.world_mut().spawn_empty().id();
+        {
+            let _units = units_at(1.25);
+            app.world_mut().commands().entity(root).with_children(|p| {
+                set_bevy_line(p, &face, "Item".to_owned(), 2.0, 7.0, Color::WHITE, Foreground);
+                set_bevy_line(p, &face, "Dark".to_owned(), 2.0, 7.0, Color::BLACK, Foreground);
+            });
+        }
+        app.update();
+        let mut labels = app.world_mut().query_filtered::<(Entity, &Text), With<Foreground>>();
+        let bright = labels.iter(app.world()).find(|(_, t)| t.0 == "ITEM").unwrap().0;
+        let dark = labels.iter(app.world()).find(|(_, t)| t.0 == "DARK").unwrap().0;
+        assert_eq!(labels.iter(app.world()).count(), 2);
+        assert!(app.world().get::<TextShadow>(dark).is_none());
+        assert!(app.world().get::<NvfTextHalo>(dark).is_none());
+        let parent = app.world().get::<ChildOf>(bright).unwrap().parent();
+        let children = app.world().get::<Children>(parent).unwrap();
+        let copies = children.iter().filter(|e| app.world().get::<Halo>(*e).is_some()).count();
+        if shared_halo_glyphs() {
+            assert_eq!((children.len(), copies), (1, 0));
+            let halo = app.world().get::<NvfTextHalo>(bright).unwrap();
+            assert_eq!(halo.em_vh, 24.0 * 1.25 / 9.6);
+            assert_eq!(halo.rings, GLOW_RINGS.map(|(r, a)| (r, a / DROP_ALPHA)));
+        } else {
+            assert_eq!((children.len(), copies), (9, 8));
+            assert!(app.world().get::<NvfTextHalo>(bright).is_none());
+        }
+        for ink in [0.37, 0.0, 0.8, 1.0] {
+            app.world_mut().get_mut::<TextColor>(bright).unwrap().0.set_alpha(ink);
+            app.update();
+            assert_eq!(app.world().get::<GlowInk>(parent).unwrap().0, ink);
+            assert_eq!(app.world().get::<TextShadow>(bright).unwrap().color.alpha(), DROP_ALPHA * ink);
+        }
+    }
+}

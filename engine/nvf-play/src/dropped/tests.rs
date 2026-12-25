@@ -636,3 +636,15 @@ fn a_pile_is_put_on_the_ground_under_it() {
     assert!(phys.pile_grounds.is_empty());
     assert!(phys.write_pile_grounds(&mut sim).is_empty());
 }
+
+#[test]
+fn near_leaves_out_only_references_no_loaded_cell_can_hold() {
+    use super::Near;
+    let cell = |x, y| RenderCell::Exterior { world: WORLD, x, y };
+    let near = Near::of([cell(-1, 2), cell(1, 0), cell(0, 1)].into_iter());
+    let at = |x: f32, y: f32| near.may_hold([x * 4096.0, y * 4096.0, 0.0]);
+    assert!(at(-0.5, 2.5) && at(1.5, 0.5) && at(-1.0, 0.0) && at(1.99, 2.99));
+    assert!(!at(-1.01, 1.0) && !at(2.0, 1.0) && !at(0.5, -0.01) && !at(0.5, 3.0));
+    assert!(!Near::of(std::iter::empty()).may_hold([0.0; 3]), "nothing loaded");
+    assert!(Near::of([RenderCell::Interior(CELL_INT)].into_iter()).may_hold([1e6, 1e6, 0.0]), "an interior holds by its cell, not by position");
+}

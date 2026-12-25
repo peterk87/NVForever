@@ -53,7 +53,8 @@
 //!   revision counts the swaps; [`TerrainLod::settled_revision`] tells the wireframe which
 //!   one it can say it outlined.
 
-use crate::terrain::{build_quadrant, spawn_quadrant, QuadMeshes, TerrainCtx, TerrainMaterials, TerrainSource};
+use nvf_assets::read_pool::ReadClass;
+use crate::terrain::{redraw_quadrant, spawn_quadrant, QuadMeshes, TerrainCtx, TerrainMaterials, TerrainSource};
 use crate::fade;
 use crate::world::{bevy_to_game, Streamer, WorldData};
 use bevy::camera::visibility::VisibilityRange;
@@ -65,7 +66,7 @@ use bevy::tasks::{futures::check_ready, Task};
 use fnv_world::land_surface::{QuadrantDraw, QUADRANT_EAST, QUADRANT_NORTH, QUADRANT_SOUTH, QUADRANT_WEST};
 use nvf_assets::model::ModelCtx;
 use nvf_play::smooth_terrain::DistanceRule;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -156,13 +157,13 @@ fn report_ready(shared: Res<MeshReadiness>, meshes: Res<RenderAssets<RenderMesh>
     r.answered = r.generation;
 }
 
-/// The drawing every quadrant of a cell starts with: 2 × 2 under 4 × 4 near (module
-/// notes), in full otherwise.
+/// The drawing every quadrant of a cell starts with: 1 × 1 (`QuadrantDraw::QUARTER`) under
+/// 3-tier 4 × 4 near, 2 × 2 under 2-tier 4 × 4 near, in full otherwise.
 pub fn first_draw() -> QuadrantDraw {
-    if nvf_play::smooth_terrain::distance_rule().is_some() {
-        QuadrantDraw::HALF
-    } else {
-        QuadrantDraw::FULL
+    match nvf_play::smooth_terrain::distance_rule() {
+        Some(rule) if rule.tier3 => QuadrantDraw::QUARTER,
+        Some(_) => QuadrantDraw::HALF,
+        None => QuadrantDraw::FULL,
     }
 }
 
@@ -190,29 +191,48 @@ pub fn neighbour(q: u8, side: usize) -> ((i32, i32), u8) {
     }
 }
 
-/// How a quadrant is to be drawn: 4 × 4 (`fine`) with each side coarse where the quadrant
-/// across it is not 4 × 4 (`neighbour_fine`; `None`: not loaded, drawn 2 × 2 when it loads),
-/// or 2 × 2.
-pub fn wanted_draw(fine: bool, neighbour_fine: [Option<bool>; 4]) -> QuadrantDraw {
-    if !fine {
-        return QuadrantDraw::HALF;
+/// How a quadrant is to be drawn (2-tier compatibility wrapper): 4 × 4 (`fine`) with each
+/// side coarse where the quadrant across it is not 4 × 4, or 2 × 2.
+#[cfg(test)]
+fn wanted_draw(fine: bool, neighbour_fine: [Option<bool>; 4]) -> QuadrantDraw {
+    wanted_draw_level(u8::from(!fine), neighbour_fine.map(|n| n.map(|f| u8::from(!f))), false)
+}
+
+/// How a quadrant at LOD `level` (0 = 4 × 4, 1 = 2 × 2, 2 = 1 × 1) is to be drawn given
+/// its four neighbours' levels (`None`: not loaded, drawn at the coarsest active tier when
+/// it loads). Caller ensures adjacent loaded levels differ by at most 1 (2:1 clamping).
+pub fn wanted_draw_level(level: u8, neighbour_level: [Option<u8>; 4], tier3: bool) -> QuadrantDraw {
+    match level {
+        0 => QuadrantDraw { step: 1, coarse: neighbour_level.map(|n| n != Some(0)) },
+        1 => QuadrantDraw { step: 2, coarse: neighbour_level.map(|n| n == Some(2) || (tier3 && n.is_none())) },
+        _ => QuadrantDraw::QUARTER,
     }
-    QuadrantDraw { step: 1, coarse: neighbour_fine.map(|n| n != Some(true)) }
 }
 
 /// Whether quadrant drawing `d`'s side `side` fits the drawing `across` of the quadrant
-/// across it (`None`: none loaded): a 4 × 4 side is coarse exactly where the other side is
-/// not 4 × 4; a 2 × 2 side fits anything.
+/// across it (`None`: none loaded):
+/// - a 4 × 4 side (`step == 1`) cannot meet 1 × 1 (`step == 4`) and is coarse iff `across`
+///   is not 4 × 4;
+/// - a 2 × 2 side (`step == 2`) is coarse iff `across` is 1 × 1 (`step == 4`), and fits
+///   an unloaded edge either way;
+/// - a 1 × 1 side (`step == 4`) cannot meet 4 × 4 (`step == 1`).
 pub fn side_fits(d: QuadrantDraw, side: usize, across: Option<QuadrantDraw>) -> bool {
-    d.step != 1 || d.coarse[side] == across.is_none_or(|n| n.step != 1)
+    match d.step {
+        1 => across.is_none_or(|a| a.step <= 2) && d.coarse[side] == across.is_none_or(|n| n.step != 1),
+        2 => across.is_none_or(|a| d.coarse[side] == (a.step == 4)),
+        4 => across.is_none_or(|a| a.step >= 2),
+        _ => true,
+    }
 }
 
 /// One loaded cell under 4 × 4 near.
 struct LodCell {
     grid: (i32, i32),
     source: Arc<TerrainSource>,
-    /// Each quadrant's level by the rule (4 × 4: true).
-    fine: [bool; 4],
+    /// Each quadrant's level by the rule (0 = 4 × 4, 1 = 2 × 2, 2 = 1 × 1).
+    level: [u8; 4],
+    /// Distance rule result before 2:1 balance, at the last plan.
+    requested: [u8; 4],
     /// How each quadrant is drawn now, and its mesh entities.
     drawn: [QuadrantDraw; 4],
     entities: [Vec<Entity>; 4],
@@ -248,6 +268,9 @@ pub struct TerrainLod {
     rule: DistanceRule,
     cells: HashMap<Entity, LodCell>,
     by_grid: HashMap<(i32, i32), Entity>,
+    /// Tier mode of the last empty plan. Changes to membership, grid or
+    /// drawings invalidate it even when the number of cells did not change.
+    quiet_tier: Option<bool>,
     batch: Option<Batch>,
     total: Counts,
     since_log: Counts,
@@ -276,6 +299,7 @@ impl TerrainLod {
             rule,
             cells: HashMap::new(),
             by_grid: HashMap::new(),
+            quiet_tier: None,
             batch: None,
             total: Counts::default(),
             since_log: Counts::default(),
@@ -295,11 +319,16 @@ impl TerrainLod {
     /// quadrants' mesh entities.
     pub fn add_cell(&mut self, cell: Entity, source: Arc<TerrainSource>, draw: QuadrantDraw, entities: [Vec<Entity>; 4]) {
         let grid = ((source.origin.x / fnv_world::CELL_SIZE).round() as i32, (source.origin.y / fnv_world::CELL_SIZE).round() as i32);
-        let fine = draw.step == 1;
+        let level = match draw.step {
+            1 => 0,
+            2 => 1,
+            _ => 2,
+        };
         if let Some(old) = self.by_grid.insert(grid, cell).filter(|old| *old != cell) {
             self.cells.remove(&old);
         }
-        self.cells.insert(cell, LodCell { grid, source, fine: [fine; 4], drawn: [draw; 4], entities });
+        self.quiet_tier = None;
+        self.cells.insert(cell, LodCell { grid, source, level: [level; 4], requested: [level; 4], drawn: [draw; 4], entities });
     }
 
     /// How a cell's quadrants are drawn now; `None`: not one of its cells.
@@ -313,29 +342,53 @@ impl TerrainLod {
         self.settled
     }
 
-    /// Quadrants drawn 4 × 4 and 2 × 2 now.
+    /// Quadrants drawn at each tier now: `(4 × 4, 2 × 2, 1 × 1)`.
+    pub fn tier_counts(&self) -> (usize, usize, usize) {
+        let (mut fine, mut mid, mut far) = (0usize, 0usize, 0usize);
+        for d in self.cells.values().flat_map(|c| c.drawn) {
+            match d.step {
+                1 => fine += 1,
+                2 => mid += 1,
+                _ => far += 1,
+            }
+        }
+        (fine, mid, far)
+    }
+
+    /// Quadrants drawn 4 × 4 and coarser now.
     pub fn levels(&self) -> (usize, usize) {
-        let fine = self.cells.values().flat_map(|c| c.drawn).filter(|d| d.step == 1).count();
-        (fine, self.cells.len() * 4 - fine)
+        let (fine, mid, far) = self.tier_counts();
+        (fine, mid + far)
     }
 
     /// The exit summary's part: `4 x 4 near: <b> redraws, <n> quadrants rebuilt (build <ms>
     /// ms on the read pool), longest batch <ms> ms, <d> left as they were, <g> given up
-    /// waiting for the GPU; now <f> 4 x 4, <c> 2 x 2`.
+    /// waiting for the GPU; now <f> 4 x 4, <c> 2 x 2[, <q> 1 x 1]`.
     pub fn summary(&self) -> String {
-        let (fine, coarse) = self.levels();
+        let (fine, mid, far) = self.tier_counts();
         let t = self.total;
-        format!(
-            "4 x 4 near: {} redraws, {} quadrants rebuilt (build {:.0} ms on the read pool), longest batch {:.0} ms, {} left as they were, {} given up waiting for the GPU; now {fine} 4 x 4, {coarse} 2 x 2",
-            t.batches, t.quadrants, t.build_ms, t.longest_ms, self.dropped, self.gave_up
-        )
+        if self.rule.tier3 || far > 0 {
+            format!(
+                "4 x 4 near: {} redraws, {} quadrants rebuilt (build {:.0} ms on the read pool), longest batch {:.0} ms, {} left as they were, {} given up waiting for the GPU; now {fine} 4 x 4, {mid} 2 x 2, {far} 1 x 1",
+                t.batches, t.quadrants, t.build_ms, t.longest_ms, self.dropped, self.gave_up
+            )
+        } else {
+            format!(
+                "4 x 4 near: {} redraws, {} quadrants rebuilt (build {:.0} ms on the read pool), longest batch {:.0} ms, {} left as they were, {} given up waiting for the GPU; now {fine} 4 x 4, {mid} 2 x 2",
+                t.batches, t.quadrants, t.build_ms, t.longest_ms, self.dropped, self.gave_up
+            )
+        }
     }
 
     /// Forget the cells that are gone or retired (`alive` false).
     fn prune(&mut self, alive: impl Fn(Entity) -> bool) {
+        let before = (self.cells.len(), self.by_grid.len());
         self.cells.retain(|e, _| alive(*e));
         let cells = &self.cells;
         self.by_grid.retain(|_, e| cells.contains_key(e));
+        if before != (self.cells.len(), self.by_grid.len()) {
+            self.quiet_tier = None;
+        }
     }
 
     /// The quadrant across `side` of quadrant `q` of cell `e`, if loaded.
@@ -348,26 +401,80 @@ impl TerrainLod {
         self.by_grid.get(&(c.grid.0 + dx, c.grid.1 + dy)).map(|n| (*n, q2))
     }
 
-    /// Take the rule's levels for the camera at game-space `cam` (x, y) and list the
+    /// Take the rule's levels for the camera at game-space `cam` (x, y), enforce 2:1
+    /// neighbour balance so adjacent quadrants differ by at most 1 level, and list the
     /// quadrants whose wanted drawing differs from the drawn one.
     fn plan(&mut self, cam: Vec2) -> Vec<Job> {
+        static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let reuse = *KEEP.get_or_init(|| !std::env::var("NVF_KEEP_QUADRANTS").is_ok_and(|s| s.trim() == "0"));
+        self.plan_for_camera(cam, reuse)
+    }
+
+    fn plan_for_camera(&mut self, cam: Vec2, reuse: bool) -> Vec<Job> {
         let rule = self.rule;
-        for c in self.cells.values_mut() {
-            for q in 0..4u8 {
-                let d = quadrant_distance(c.source.origin, q, cam);
-                c.fine[q as usize] = rule.fine(d, c.fine[q as usize]);
+        if reuse {
+            // Hysteresis reads the *balanced* level, even if this quadrant
+            // was promoted. Compare the raw requests before balancing again.
+            let mut unchanged = self.quiet_tier == Some(rule.tier3);
+            for c in self.cells.values_mut() {
+                for q in 0..4u8 {
+                    let i = q as usize;
+                    let raw = rule.level(quadrant_distance(c.source.origin, q, cam), c.level[i]);
+                    unchanged &= c.requested[i] == raw;
+                    c.requested[i] = raw;
+                }
+            }
+            if unchanged {
+                // Same requests and neighbours imply the same promotion
+                // set and side matches. Keep the previous balanced levels.
+                return Vec::new();
+            }
+            for c in self.cells.values_mut() {
+                c.level = c.requested;
+            }
+        } else {
+            for c in self.cells.values_mut() {
+                for q in 0..4u8 {
+                    let d = quadrant_distance(c.source.origin, q, cam);
+                    c.level[q as usize] = rule.level(d, c.level[q as usize]);
+                }
+            }
+        }
+        if rule.tier3 {
+            // 2:1 balance: any level-2 quadrant touching a loaded level-0 neighbour promotes
+            // to level 1 so a 4 × 4 quadrant never borders a 1 × 1 quadrant directly.
+            let mut promote = Vec::new();
+            for (&e, c) in &self.cells {
+                for q in 0..4u8 {
+                    if c.level[q as usize] == 2
+                        && [QUADRANT_NORTH, QUADRANT_EAST, QUADRANT_SOUTH, QUADRANT_WEST]
+                            .into_iter()
+                            .any(|side| self.across(e, q, side).is_some_and(|(n, q2)| self.cells[&n].level[q2 as usize] == 0))
+                    {
+                        promote.push((e, q));
+                    }
+                }
+            }
+            for (e, q) in promote {
+                if let Some(c) = self.cells.get_mut(&e) {
+                    c.level[q as usize] = 1;
+                }
             }
         }
         let mut out = Vec::new();
         for (&e, c) in &self.cells {
             for q in 0..4u8 {
-                let across = [QUADRANT_NORTH, QUADRANT_EAST, QUADRANT_SOUTH, QUADRANT_WEST].map(|side| self.across(e, q, side).map(|(n, q2)| self.cells[&n].fine[q2 as usize]));
-                let want = wanted_draw(c.fine[q as usize], across);
+                let across = [QUADRANT_NORTH, QUADRANT_EAST, QUADRANT_SOUTH, QUADRANT_WEST]
+                    .map(|side| self.across(e, q, side).map(|(n, q2)| self.cells[&n].level[q2 as usize]));
+                let want = wanted_draw_level(c.level[q as usize], across, rule.tier3);
                 if want != c.drawn[q as usize] {
                     out.push((e, q, want));
                 }
             }
         }
+        // Repeat non-empty plans. A postponed batch can still need the
+        // same repairs next frame, even if none of the requests moved.
+        self.quiet_tier = (reuse && out.is_empty()).then_some(rule.tier3);
         out
     }
 
@@ -430,7 +537,8 @@ pub fn update_terrain_lod(
             if let Ok(cam) = camera.single() {
                 let g = bevy_to_game(cam.translation());
                 let started = nvf_play::perf_probe::on().then(Instant::now);
-                let plan = lod.plan(Vec2::new(g.x, g.y));
+                let cam = Vec2::new(g.x, g.y);
+                let plan = lod.plan(cam);
                 if let Some(t) = started {
                     use nvf_play::perf_probe::{add, K};
                     add(K::TerrainNs, t.elapsed().as_nanos() as u64);
@@ -440,11 +548,14 @@ pub fn update_terrain_lod(
                     add(K::TerrainJobs, plan.len() as u64);
                 }
                 if !plan.is_empty() {
+                    // The batch is swapped in as one: all of it at its nearest quadrant's place.
+                    let nearest = plan.iter().map(|(e, q, _)| quadrant_distance(lod.cells[e].source.origin, *q, cam)).fold(f32::INFINITY, f32::min);
+                    let place = crate::world::behind_cells(ReadClass::Near, (nearest / (2.0 * QUADRANT_SIZE)).ceil() as u32);
                     let jobs = plan
                         .into_iter()
                         .map(|(e, q, draw)| {
                             let src = lod.cells[&e].source.clone();
-                            let task = nvf_assets::read_pool::read_pool().spawn(async move { build_quadrant(&src.land, &src.surface, &src.layers, q, draw, src.origin, src.tile) });
+                            let (task, _) = nvf_assets::read_pool::spawn_at(place, async move { redraw_quadrant(&src, q, draw) });
                             ((e, q, draw), task)
                         })
                         .collect();
@@ -571,6 +682,7 @@ fn swap(commands: &mut Commands, lod: &mut TerrainLod, new: Vec<NewQuad>, starte
             commands.entity(m).insert(Visibility::Inherited);
         }
         c.drawn[q as usize] = draw;
+        lod.quiet_tier = None;
         swapped += 1;
     }
     let ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -617,22 +729,40 @@ fn levels_aid() -> bool {
 
 /// The `terrain levels:` lines (module notes).
 fn log_levels(lod: &mut TerrainLod, n: u64, ms: f64) {
-    let (fine, coarse) = lod.levels();
+    let (fine, mid, far) = lod.tier_counts();
     let now = Instant::now();
     match lod.last_log {
         None => {
-            info!("terrain levels: first redraw: {n} quadrants rebuilt in {ms:.0} ms; {fine} quadrants drawn 4 x 4, {coarse} 2 x 2 (near {}, far {})", lod.rule.near, lod.rule.far);
+            if lod.rule.tier3 {
+                info!(
+                    "terrain levels: first redraw: {n} quadrants rebuilt in {ms:.0} ms; {fine} quadrants drawn 4 x 4, {mid} 2 x 2, {far} 1 x 1 (near {}, far {}, mid_near {}, mid_far {})",
+                    lod.rule.near, lod.rule.far, lod.rule.mid_near, lod.rule.mid_far
+                );
+            } else {
+                info!("terrain levels: first redraw: {n} quadrants rebuilt in {ms:.0} ms; {fine} quadrants drawn 4 x 4, {mid} 2 x 2 (near {}, far {})", lod.rule.near, lod.rule.far);
+            }
         }
         Some(t) if now.duration_since(t).as_secs_f64() >= LOG_EVERY => {
             let s = lod.since_log;
-            info!(
-                "terrain levels: {fine} quadrants drawn 4 x 4, {coarse} 2 x 2; {} redraws of {} quadrants in the last {:.0} s (build {:.0} ms on the read pool, longest batch {:.0} ms from start to swap)",
-                s.batches,
-                s.quadrants,
-                now.duration_since(t).as_secs_f64(),
-                s.build_ms,
-                s.longest_ms
-            );
+            if lod.rule.tier3 || far > 0 {
+                info!(
+                    "terrain levels: {fine} quadrants drawn 4 x 4, {mid} 2 x 2, {far} 1 x 1; {} redraws of {} quadrants in the last {:.0} s (build {:.0} ms on the read pool, longest batch {:.0} ms from start to swap)",
+                    s.batches,
+                    s.quadrants,
+                    now.duration_since(t).as_secs_f64(),
+                    s.build_ms,
+                    s.longest_ms
+                );
+            } else {
+                info!(
+                    "terrain levels: {fine} quadrants drawn 4 x 4, {mid} 2 x 2; {} redraws of {} quadrants in the last {:.0} s (build {:.0} ms on the read pool, longest batch {:.0} ms from start to swap)",
+                    s.batches,
+                    s.quadrants,
+                    now.duration_since(t).as_secs_f64(),
+                    s.build_ms,
+                    s.longest_ms
+                );
+            }
         }
         Some(_) => return,
     }
@@ -685,15 +815,69 @@ mod tests {
         let heights = vec![0.0; fnv_world::land::SIDE * fnv_world::land::SIDE];
         let land = fnv_world::land::Land { heights: Some(heights.clone()), ..Default::default() };
         let surface = fnv_world::land_surface::Surface::stored(&heights);
-        Arc::new(TerrainSource { land, surface, layers: Vec::new(), origin: Vec2::new(grid.0 as f32, grid.1 as f32) * fnv_world::CELL_SIZE, tile: 256.0 })
+        Arc::new(TerrainSource { land, surface, layers: Vec::new(), folded: [false; 4], origin: Vec2::new(grid.0 as f32, grid.1 as f32) * fnv_world::CELL_SIZE, tile: 256.0 })
     }
 
     fn lod_with(cells: &[(u32, (i32, i32))]) -> TerrainLod {
-        let mut lod = TerrainLod::new(DistanceRule::with_near(2048.0));
+        let mut lod = TerrainLod::new(DistanceRule::with_near_tiers(2048.0, false));
         for &(e, g) in cells {
             lod.add_cell(Entity::from_raw_u32(e).unwrap(), source(g), QuadrantDraw::HALF, Default::default());
         }
         lod
+    }
+
+    fn lod_tier3_with(cells: &[(u32, (i32, i32))]) -> TerrainLod {
+        let mut lod = TerrainLod::new(DistanceRule::with_near_tiers(2048.0, true));
+        for &(e, g) in cells {
+            lod.add_cell(Entity::from_raw_u32(e).unwrap(), source(g), QuadrantDraw::QUARTER, Default::default());
+        }
+        lod
+    }
+
+    #[test]
+    fn settled_plans_match_across_motion_dropped_batches_and_replacement() {
+        let grids = (-3..=3).flat_map(|x| (-3..=3).map(move |y| (x, y)));
+        let cells: Vec<_> = grids.enumerate().map(|(i, g)| (1 + i as u32, g)).collect();
+        for tier3 in [false, true] {
+            let make = || if tier3 { lod_tier3_with(&cells) } else { lod_with(&cells) };
+            let (mut plain, mut kept) = (make(), make());
+            let mut hits = 0;
+            for i in 0..220 {
+                let phase = (i / 5) as f32 * 0.24;
+                let cam = Vec2::new(2048.0 + 10240.0 * phase.sin() + (i % 5) as f32, 2048.0 + 4096.0 * phase.cos());
+                for lod in [&mut plain, &mut kept] {
+                    if i == 45 {
+                        lod.prune(|e| e != Entity::from_raw_u32(25).unwrap());
+                        assert_eq!(lod.quiet_tier, None);
+                    }
+                    if i == 75 || i == 105 {
+                        lod.add_cell(Entity::from_raw_u32(400 + i).unwrap(), source((0, 0)), QuadrantDraw::HALF, Default::default());
+                        assert_eq!(lod.quiet_tier, None);
+                    }
+                    if i == 155 {
+                        lod.rule = DistanceRule::with_near_tiers(2048.0, !tier3);
+                    }
+                }
+                let previous = kept.quiet_tier;
+                let mut a = plain.plan_for_camera(cam, false);
+                let mut b = kept.plan_for_camera(cam, true);
+                a.sort_by_key(|&(e, q, _)| (e, q));
+                b.sort_by_key(|&(e, q, _)| (e, q));
+                assert_eq!(a, b, "step {i}, tier3={tier3}");
+                assert_eq!(kept.quiet_tier, b.is_empty().then_some(kept.rule.tier3));
+                if b.is_empty() && kept.quiet_tier == previous {
+                    hits += 1;
+                }
+                assert!(plain.cells.iter().all(|(e, c)| c.level == kept.cells[e].level));
+                if i % 5 == 1 || i % 5 == 3 {
+                    for (e, q, d) in a {
+                        plain.cells.get_mut(&e).unwrap().drawn[q as usize] = d;
+                        kept.cells.get_mut(&e).unwrap().drawn[q as usize] = d;
+                    }
+                }
+            }
+            assert!(hits > 10);
+        }
     }
 
     /// Over the middle of cell (0, 0) of a 3 × 3 block: its four quadrants and the eight
@@ -838,5 +1022,50 @@ mod tests {
         let lod = lod_with(&[(1, (0, 0))]);
         assert_eq!(lod.settled_revision(), None);
         assert!(lod.summary().contains("0 given up waiting for the GPU"));
+    }
+
+    /// 3-tier LOD: near quadrants stay 4 × 4 identically to 2-tier, middle ring becomes
+    /// 2 × 2 with coarse sides toward 1 × 1, far quadrants stay 1 × 1, and no 4 × 4 quadrant
+    /// ever touches a 1 × 1 quadrant directly.
+    #[test]
+    fn three_tier_plan_balances_neighbours_and_keeps_near_identical() {
+        // 5 × 5 cell grid centred on (0, 0).
+        let grid: Vec<(u32, (i32, i32))> = (0..25i32).map(|k| (k as u32 + 1, (k % 5 - 2, k / 5 - 2))).collect();
+        let mut lod = lod_tier3_with(&grid);
+        let centre = Vec2::splat(fnv_world::CELL_SIZE / 2.0);
+        let plan = lod.plan(centre);
+        assert!(!plan.is_empty());
+        // Apply plan and check every single pair of loaded neighbours fits without cracks.
+        let keep = lod.fitting(&plan);
+        assert!(keep.iter().all(|&k| k), "planned 3-tier batch must fit everywhere");
+        for (e, q, d) in plan {
+            lod.cells.get_mut(&e).unwrap().drawn[q as usize] = d;
+        }
+        assert!(lod.plan(centre).is_empty(), "settled after applying plan");
+        let (fine, mid, far) = lod.tier_counts();
+        assert_eq!(fine, 4, "near 4 x 4 quadrants match 2-tier identically");
+        assert!(mid > 0 && far > 0, "both 2 x 2 mid ring ({mid}) and 1 x 1 far ring ({far}) are populated");
+        assert_eq!(fine + mid + far, 100);
+        // Verify 2:1 balance and side_fits across every loaded edge.
+        for (&e, c) in &lod.cells {
+            for q in 0..4u8 {
+                let d = c.drawn[q as usize];
+                for side in 0..4 {
+                    let across = lod.across(e, q, side).map(|(n, q2)| lod.cells[&n].drawn[q2 as usize]);
+                    assert!(side_fits(d, side, across), "cell {:?} q{q} side {side}: {d:?} vs {across:?}", c.grid);
+                    if let Some(a) = across {
+                        assert!(!(d.step == 1 && a.step == 4) && !(d.step == 4 && a.step == 1), "no 4:1 jump");
+                    }
+                }
+            }
+        }
+        // Explicitly test side_fits for 2 <-> 4 and rejection of 1 <-> 4.
+        let mut mid_e = QuadrantDraw::HALF;
+        mid_e.coarse[QUADRANT_EAST] = true;
+        assert!(side_fits(mid_e, QUADRANT_EAST, Some(QuadrantDraw::QUARTER)));
+        assert!(!side_fits(QuadrantDraw::HALF, QUADRANT_EAST, Some(QuadrantDraw::QUARTER)));
+        assert!(!side_fits(QuadrantDraw::FULL, QUADRANT_EAST, Some(QuadrantDraw::QUARTER)));
+        assert!(!side_fits(QuadrantDraw::QUARTER, QUADRANT_WEST, Some(QuadrantDraw::FULL)));
+        assert!(side_fits(QuadrantDraw::QUARTER, QUADRANT_WEST, Some(mid_e)));
     }
 }

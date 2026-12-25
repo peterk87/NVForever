@@ -9,9 +9,24 @@ use bevy_render::{
     render_resource::{binding_types::*, *},
     view::ViewUniform,
 };
-use bevy_shader::Shader;
+use bevy_shader::{Shader, ShaderDefVal};
 use bevy_utils::default;
 use core::num::NonZero;
+use std::sync::OnceLock;
+
+/// NVForever (B8): histogram spatial stride (`NVF_AUTO_EXPOSURE_STRIDE`, default 4;
+/// set `0` or `1` to disable striding and sample every pixel as upstream does).
+pub fn histogram_stride() -> u32 {
+    static STRIDE: OnceLock<u32> = OnceLock::new();
+    *STRIDE.get_or_init(|| match std::env::var("NVF_AUTO_EXPOSURE_STRIDE") {
+        Ok(v) => match v.trim().parse::<u32>() {
+            Ok(0) | Ok(1) => 1,
+            Ok(n) => n.clamp(1, 16),
+            Err(_) => 4,
+        },
+        Err(_) => 4,
+    })
+}
 
 #[derive(Resource)]
 pub struct AutoExposurePipeline {
@@ -74,11 +89,17 @@ impl SpecializedComputePipeline for AutoExposurePipeline {
     type Key = AutoExposurePass;
 
     fn specialize(&self, pass: AutoExposurePass) -> ComputePipelineDescriptor {
+        let stride = histogram_stride();
+        let shader_defs = if stride > 1 {
+            vec![ShaderDefVal::UInt("NVF_HISTOGRAM_STRIDE".into(), stride)]
+        } else {
+            vec![]
+        };
         ComputePipelineDescriptor {
             label: Some("luminance compute pipeline".into()),
             layout: vec![self.histogram_layout.clone()],
             shader: self.histogram_shader.clone(),
-            shader_defs: vec![],
+            shader_defs,
             entry_point: Some(match pass {
                 AutoExposurePass::Histogram => "compute_histogram".into(),
                 AutoExposurePass::Average => "compute_average".into(),

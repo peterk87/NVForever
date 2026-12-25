@@ -79,17 +79,40 @@ const GLARE_LINEAR_SCALE: Vec3 = Vec3::new(1.19, 1.14, 0.64);
 
 pub struct TerminalViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalPointerSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalShowSet;
+
 impl Plugin for TerminalViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            Update,
-            (
-                sync_monitor.before(follow_pointer),
-                follow_pointer.before(nvf_play::PlaySet::Ui),
-                show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync),
-            ),
-        );
+        app.add_systems(Update, sync_monitor.before(follow_pointer));
+        app.add_systems(Update, (follow_pointer.before(nvf_play::PlaySet::Ui).in_set(TerminalPointerSet), show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(TerminalShowSet)));
+        app.add_systems(Update, monitor_ahead.run_if(terminal_in_reach));
+        nvf_assets::gate_set(app, Update, TerminalPointerSet, |s: Option<Res<TerminalScreen>>, m: Option<Res<Monitor>>| {
+            s.is_some_and(|s| s.0.is_some()) || m.is_some()
+        });
+        nvf_assets::gate_set(app, Update, TerminalShowSet, |s: Option<Res<TerminalScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
+}
+
+/// Whether the crosshair is on a terminal, locked or not.
+fn terminal_in_reach(target: Option<Res<nvf_play::activate::Target>>, sim: Option<Res<nvf_play::sim::SimState>>) -> bool {
+    let (Some(target), Some(sim)) = (target, sim) else { return false };
+    target.0.as_ref().and_then(|t| sim.base_of(t.form_id)).and_then(|b| sim.forms.get(b)).is_some_and(|b| &b.sig == b"TERM")
+}
+
+/// The monitor's model is prepared on a worker thread while the player looks at a terminal,
+/// so that opening it does not read and build the model on the main thread ([`show`] still
+/// does where the player was quicker).
+fn monitor_ahead(mut models: ModelCtx) {
+    let _ = models.model_with_cpu_ready(MONITOR_MODEL);
 }
 
 /// The monitor as drawn: its entities, its camera, and the glass and the button posed
@@ -446,7 +469,8 @@ fn spawn_monitor(
         (Vec3::new(0.0, -DISTANCE, -DROP), Vec3::new(0.0, 0.0, -DROP), 200.0)
     };
 
-    let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = models.images.add(image);
     let layer = RenderLayers::layer(layer_index);
@@ -689,6 +713,7 @@ mod tests {
                 look: nvf_assets::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
                 missing_diffuse: None,
                 block: 0,
+                aabb: None,
             }],
             bounds: None,
             ..Default::default()

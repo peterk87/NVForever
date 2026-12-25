@@ -393,19 +393,54 @@ impl Plugin for SlotsPlugin {
             // menu and the win's camera; the view after it came a frame later].
             .add_systems(
                 PreUpdate,
-                (run_aid, (keys, buttons, apply).chain().run_if(in_state(PlayState::Menu))).chain().after(bevy::ui::UiSystems::Focus),
+                (
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_SLOTS"]).in_set(SlotsAidSet),
+                    (keys, buttons, apply).chain().run_if(in_state(PlayState::Menu)).in_set(SlotsInputSet),
+                )
+                    .chain()
+                    .after(bevy::ui::UiSystems::Focus),
             )
             .add_systems(
                 Update,
-                (open, step.run_if(in_state(PlayState::Menu)), machines::track, screen::draw)
+                (
+                    open,
+                    step.run_if(in_state(PlayState::Menu)).in_set(SlotsActiveSet),
+                    machines::track,
+                    screen::draw.in_set(SlotsActiveSet),
+                )
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
             )
-            .add_systems(Update, follow_seat.in_set(PlaySet::Ui))
+            .add_systems(Update, follow_seat.in_set(PlaySet::Ui).in_set(SlotsFollowSeatSet))
             .add_systems(OnExit(PlayState::Menu), close)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, PreUpdate, SlotsAidSet, |a: Res<SlotsAid>| !a.steps.is_empty());
+        nvf_assets::gate_set(app, PreUpdate, SlotsInputSet, |s: Res<SlotsScreen>| s.0.is_some());
+        nvf_assets::gate_set(app, Update, SlotsActiveSet, slots_drawn);
+        nvf_assets::gate_set(app, Update, SlotsFollowSeatSet, |s: Res<SlotsScreen>, seat: Res<SlotsSeat>| {
+            s.0.is_some() || seat.phase != SeatPhase::Free
+        });
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SlotsAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SlotsInputSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SlotsActiveSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SlotsFollowSeatSet;
+
+fn slots_drawn(s: Res<SlotsScreen>, mut was: Local<bool>) -> bool {
+    let on = s.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 /// How many of `item` the player carries.

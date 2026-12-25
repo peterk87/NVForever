@@ -7,7 +7,7 @@ use fnv_game::{game::RunCtx, Game, GameConfig};
 use fnv_script::{vm::XVal, FunctionTable};
 use fnv_sim::{FormStore, RefTable};
 use nvf_assets::model::{ModelCtx, PreparedModel};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::{
     path::PathBuf,
     sync::{

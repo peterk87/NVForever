@@ -82,6 +82,10 @@ mod layout_entry {
     pub(super) fn morph_descriptors() -> BindGroupLayoutEntryBuilder {
         storage_buffer_read_only::<GpuMorphDescriptor>(false)
     }
+    /// NVForever: the particle squares' records (`MeshLayouts::nvf_quad_records`).
+    pub(super) fn nvf_quad_records() -> BindGroupLayoutEntryBuilder {
+        storage_buffer_read_only_sized(false, None)
+    }
     pub(super) fn lightmaps_texture_view() -> BindGroupLayoutEntryBuilder {
         texture_2d(TextureSampleType::Float { filterable: true }).visibility(ShaderStages::FRAGMENT)
     }
@@ -168,6 +172,9 @@ mod entry {
     pub(super) fn morph_descriptors(binding: u32, buffer: &Buffer) -> BindGroupEntry<'_> {
         entry(binding, None, buffer)
     }
+    pub(super) fn nvf_quad_records(binding: u32, buffer: &Buffer) -> BindGroupEntry<'_> {
+        entry(binding, None, buffer)
+    }
     pub(super) fn lightmaps_texture_view(
         binding: u32,
         texture: &TextureView,
@@ -238,9 +245,34 @@ pub struct MeshLayouts {
     /// previous frame's joint matrices and morph weights, so that we can
     /// compute motion vectors.
     pub morphed_skinned_motion: BindGroupLayoutDescriptor,
+
+    /// NVForever (engine/vendor/README.md, "Particle squares"): the records nvf-assets'
+    /// particle_quads.wesl makes a particle system's squares from, at binding 10 of the unified
+    /// layout, where the device has room for it ([`Self::nvf_quad_records_fit`]). One buffer of a
+    /// fixed size for the whole run, so the cached bind groups stay as they are; written by
+    /// nvf-assets' particle_quads.rs.
+    pub nvf_quad_records: Option<Buffer>,
 }
 
 impl MeshLayouts {
+    /// NVForever: how many records [`Self::nvf_quad_records`] holds, and the bytes of one.
+    pub const NVF_QUAD_RECORDS: u64 = 65_536;
+    pub const NVF_QUAD_RECORD_BYTES: u64 = 52;
+
+    /// NVForever: whether the unified layout has the particle squares' records. Sixteen storage
+    /// buffers a stage leave the vertex stage several to spare beside the twelve the unified
+    /// layout asks for. `NVF_PARTICLE_QUADS=0` leaves them out (read once).
+    pub fn nvf_quad_records_fit(limits: &WgpuLimits) -> bool {
+        static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self::unified_layouts_enabled(limits)
+            && limits.max_storage_buffers_per_shader_stage >= 16
+            && limits.max_storage_buffer_binding_size
+                >= Self::NVF_QUAD_RECORDS * Self::NVF_QUAD_RECORD_BYTES
+            && *WANTED.get_or_init(|| {
+                std::env::var_os("NVF_PARTICLE_QUADS").is_none_or(|v| v != "0")
+            })
+    }
+
     /// Returns true when `model_only`, `skinned`, and `skinned_motion` can share a single
     /// unified `@group(2)` storage-buffer layout (`bindings [0, 9, 1, 6]`), avoiding
     /// `@group(2)` layout mismatches and cascading `@group(3)`/`@group(4)` rebinds in
@@ -256,12 +288,29 @@ impl MeshLayouts {
     pub fn new(render_device: &RenderDevice, render_adapter: &RenderAdapter) -> Self {
         let limits = render_device.limits();
         let bindless_lightmaps = binding_arrays_are_usable(render_device, render_adapter);
-        Self::from_limits(&limits, bindless_lightmaps)
+        let mut layouts = Self::from_limits(&limits, bindless_lightmaps);
+        // NVForever: exactly where the unified layout has the binding.
+        if Self::nvf_quad_records_fit(&limits) {
+            layouts.nvf_quad_records = Some(render_device.create_buffer(&BufferDescriptor {
+                label: Some("nvf_quad_records"),
+                size: Self::NVF_QUAD_RECORDS * Self::NVF_QUAD_RECORD_BYTES,
+                usage: BufferUsages::STORAGE | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        layouts
     }
 
     pub(crate) fn from_limits(limits: &WgpuLimits, bindless_lightmaps: bool) -> Self {
         let (model_only, skinned, skinned_motion) = if Self::unified_layouts_enabled(limits) {
-            let unified = Self::skinned_motion_layout_for_limits(limits);
+            let mut unified = Self::skinned_motion_layout_for_limits(limits);
+            // NVForever: every pipeline of the unified layout has the particle squares' records
+            // (one layout for all, so that drawing particles rebinds nothing).
+            if Self::nvf_quad_records_fit(limits) {
+                unified
+                    .entries
+                    .push(layout_entry::nvf_quad_records().build(10, ShaderStages::VERTEX));
+            }
             (unified.clone(), unified.clone(), unified)
         } else {
             (
@@ -279,6 +328,7 @@ impl MeshLayouts {
             morphed_motion: Self::morphed_motion_layout_for_limits(limits),
             morphed_skinned: Self::morphed_skinned_layout_for_limits(limits),
             morphed_skinned_motion: Self::morphed_skinned_motion_layout_for_limits(limits),
+            nvf_quad_records: None,
         }
     }
 
@@ -558,15 +608,21 @@ impl MeshLayouts {
         current_skin: &Buffer,
         prev_skin: &Buffer,
     ) -> BindGroup {
+        let mut entries: ArrayVec<BindGroupEntry, 5> = ArrayVec::new();
+        entries.extend([
+            entry::model(0, model.clone()),
+            entry::metadata(9, metadata),
+            entry::skinning(render_device, 1, current_skin),
+            entry::skinning(render_device, 6, prev_skin),
+        ]);
+        // NVForever: the particle squares' records, where the layout has them.
+        if let Some(records) = &self.nvf_quad_records {
+            entries.push(entry::nvf_quad_records(10, records));
+        }
         render_device.create_bind_group(
             "skinned_motion_mesh_bind_group",
             &pipeline_cache.get_bind_group_layout(&self.skinned_motion),
-            &[
-                entry::model(0, model.clone()),
-                entry::metadata(9, metadata),
-                entry::skinning(render_device, 1, current_skin),
-                entry::skinning(render_device, 6, prev_skin),
-            ],
+            &entries,
         )
     }
 
@@ -735,6 +791,20 @@ mod tests {
         assert_eq!(bindings, vec![0, 9, 1, 6]);
         assert_ne!(layouts.morphed, layouts.model_only);
         assert_ne!(layouts.lightmapped, layouts.model_only);
+
+        // NVForever: with room to spare the three have the particle squares' records too, still
+        // as one layout.
+        let roomy_limits = WgpuLimits {
+            max_storage_buffers_per_shader_stage: 16,
+            ..WgpuLimits::default()
+        };
+        assert!(MeshLayouts::nvf_quad_records_fit(&roomy_limits));
+        assert!(!MeshLayouts::nvf_quad_records_fit(&storage_limits));
+        let layouts = MeshLayouts::from_limits(&roomy_limits, true);
+        assert_eq!(layouts.model_only, layouts.skinned);
+        assert_eq!(layouts.skinned, layouts.skinned_motion);
+        let bindings: Vec<u32> = layouts.model_only.entries.iter().map(|e| e.binding).collect();
+        assert_eq!(bindings, vec![0, 9, 1, 6, 10]);
 
         let low_storage_limits = WgpuLimits {
             max_storage_buffers_per_shader_stage: 11,

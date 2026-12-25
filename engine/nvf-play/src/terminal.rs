@@ -603,18 +603,52 @@ impl Plugin for TerminalPlugin {
             .add_systems(Startup, (read_words, setup_image, touch::load))
             .add_systems(
                 Update,
-                (run_aid, follow_open, open, image_scale, backdrop, touch::input, (keys, mouse, apply, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
+                (
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_TERMINAL"]).in_set(TerminalAidSet),
+                    follow_open.in_set(TerminalFollowOpenSet),
+                    open.in_set(TerminalOpenSet),
+                    (image_scale, backdrop, touch::input, (keys, mouse, apply, leave_for_barter, timers).chain().run_if(in_state(PlayState::Menu)), draw.in_set(TerminalDrawSet))
+                        .chain()
+                        .in_set(TerminalActiveSet),
+                )
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
             )
-            .add_systems(Update, touch::draw.after(draw).in_set(PlaySet::Ui))
+            .add_systems(Update, touch::draw.after(draw).in_set(PlaySet::Ui).in_set(TerminalActiveSet))
             .add_systems(OnExit(PlayState::Menu), close)
-            .add_systems(Update, fade_out.in_set(PlaySet::Ui))
-            .add_systems(Last, report);
+            .add_systems(Update, fade_out.in_set(PlaySet::Ui).in_set(TerminalFadeSet))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, TerminalAidSet, |a: Res<TerminalAid>| !a.steps.is_empty());
+        nvf_assets::gate_set(app, Update, TerminalFollowOpenSet, |o: Res<TerminalOpening>| o.pending.is_some());
+        nvf_assets::gate_set(app, Update, TerminalOpenSet, |m: Res<Messages<OpenTerminal>>| !m.is_empty());
+        nvf_assets::gate_set(app, Update, TerminalActiveSet, terminal_drawn);
+        nvf_assets::gate_set(app, Update, TerminalFadeSet, |q: Query<(), With<FadeOut>>| !q.is_empty());
         #[cfg(any(target_os = "android", test))]
         touch::register(app);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalFollowOpenSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalOpenSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalActiveSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TerminalFadeSet;
+
+fn terminal_drawn(s: Res<TerminalScreen>, mut was: Local<bool>) -> bool {
+    let on = s.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 /// Register only the terminal raster-target setup and dynamic scaling systems so render-view

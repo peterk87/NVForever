@@ -56,7 +56,8 @@ use bevy::prelude::*;
 use fnv_combat::data::Limb;
 use fnv_phys::{HitVolume, PartCapsule};
 use fnv_sim::FormId;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::blocking::{self, ActorBlocks};
 use crate::phys::{PhysState, PhysSystems};
@@ -407,7 +408,7 @@ impl Plugin for HitVolumePlugin {
             .init_resource::<ActorParts>()
             .init_resource::<ActorBlocks>()
             .add_systems(First, reclassify_candidates)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         // Only when asked for: the aids' systems are not in the schedule otherwise. Without
         // the comparison, `sync_volumes` looks up that its resource is missing and clones
         // nothing. Piped, the comparison is one system with the walk, so no sync point can
@@ -436,7 +437,32 @@ fn aid_on(name: &str) -> bool {
 
 /// The game-space box of a part: the eight corners of its local bounds through its
 /// transform, then into game space.
+// Every world coordinate is a sum of three independent terms. Select the
+// smaller and larger product per axis, then add in transform_point3's exact
+// order. Computing centre +/- transformed half extents would round differently.
 fn game_box(aabb: &Aabb, gt: &GlobalTransform) -> ([f32; 3], [f32; 3]) {
+    let t = gt.affine();
+    let a = aabb.center - aabb.half_extents;
+    let b = aabb.center + aabb.half_extents;
+    let (x, y, z) = (t.matrix3.x_axis, t.matrix3.y_axis, t.matrix3.z_axis);
+    let (x0, x1) = (x * a.x, x * b.x);
+    let (y0, y1) = (y * a.y, y * b.y);
+    let (z0, z1) = (z * a.z, z * b.z);
+    let lo = x0.min(x1) + y0.min(y1) + z0.min(z1) + t.translation;
+    let hi = x0.max(x1) + y0.max(y1) + z0.max(z1) + t.translation;
+    // Keep the previous corner walk for signed zero ties and exceptional
+    // arithmetic. Stamps compare the bits, including the sign of a zero.
+    if !a.is_finite() || !b.is_finite() || !lo.is_finite() || !hi.is_finite()
+        || lo.abs().min(hi.abs()).min_element() == 0.0
+    {
+        return game_box_corners(aabb, gt);
+    }
+    // space::to_game maps (x, y, z) to (x, -z, y).
+    ([lo.x, -hi.z, lo.y], [hi.x, -lo.z, hi.y])
+}
+
+#[inline(never)]
+fn game_box_corners(aabb: &Aabb, gt: &GlobalTransform) -> ([f32; 3], [f32; 3]) {
     let t = gt.affine();
     let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
     let mut lo = [f32::INFINITY; 3];
@@ -475,31 +501,100 @@ type Bounds = BTreeMap<u32, ([f32; 3], [f32; 3])>;
 fn gather<'a>(parts: impl Iterator<Item = (&'a RefVisual, &'a Aabb, &'a GlobalTransform, &'a InheritedVisibility)>, sim: &SimState) -> (Bounds, ScanCounts) {
     let mut bounds = Bounds::new();
     let mut scan = ScanCounts::default();
+    // An actor's meshes come mostly one after another: whether it is one, and its box so far,
+    // are kept until the next actor's.
+    let mut of: Option<(u32, bool)> = None;
+    let mut so_far: Option<([f32; 3], [f32; 3])> = None;
     for (r, aabb, gt, vis) in parts {
         scan.matched += 1;
         if !vis.get() {
             continue;
         }
         scan.visible += 1;
-        // Placed actors and created ones (PlaceAtMe), `SimState::is_actor`.
-        if !sim.is_actor(r.0) && !is_player_puppet(r.0) {
+        let actor = match of {
+            Some((id, actor)) if id == r.0 => actor,
+            _ => {
+                if let (Some((id, _)), Some(whole)) = (of, so_far.take()) {
+                    bounds.insert(id, whole);
+                }
+                // Placed actors and created ones (PlaceAtMe), `SimState::is_actor`.
+                let actor = sim.is_actor(r.0) || is_player_puppet(r.0);
+                of = Some((r.0, actor));
+                if actor {
+                    so_far = bounds.get(&r.0).copied();
+                }
+                actor
+            }
+        };
+        if !actor {
             continue;
         }
         scan.accepted += 1;
         let (lo, hi) = game_box(aabb, gt);
-        let e = bounds.entry(r.0).or_insert((lo, hi));
+        let e = so_far.get_or_insert((lo, hi));
         for k in 0..3 {
             e.0[k] = e.0[k].min(lo[k]);
             e.1[k] = e.1[k].max(hi[k]);
         }
     }
+    if let (Some((id, _)), Some(whole)) = (of, so_far) {
+        bounds.insert(id, whole);
+    }
     (bounds, scan)
+}
+
+/// Whether an actor whose bounds, pose and state are those of the last frame keeps the
+/// volume it has, with nothing worked out again. On unless `NVF_HITVOL_KEEP=0`. The volume
+/// is the same either way, so this does not follow `NVF_ANIM_LOD`, which changes how far
+/// actors are animated.
+fn keep_unchanged() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("NVF_HITVOL_KEEP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HitVolStamp {
+    lo: [u32; 3],
+    hi: [u32; 3],
+    dead: bool,
+    lead: Option<([u32; 3], bool)>,
+    posed_hash: u64,
+}
+
+fn hash_posed_segments(posed: Option<&PosedParts>) -> u64 {
+    let Some(p) = posed else { return 0 };
+    let mut h: u64 = (p.segments.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    for s in &p.segments {
+        let rad_bits = s.radius.map_or(u64::MAX, |r| r.to_bits() as u64);
+        mix(&mut h, (s.part as u64) ^ (rad_bits << 32));
+        mix(&mut h, (s.a[0].to_bits() as u64) ^ ((s.a[1].to_bits() as u64) << 32));
+        mix(&mut h, (s.a[2].to_bits() as u64) ^ ((s.b[0].to_bits() as u64) << 32));
+        mix(&mut h, (s.b[1].to_bits() as u64) ^ ((s.b[2].to_bits() as u64) << 32));
+    }
+    h
 }
 
 /// The marked meshes whose bounds make actors' hit volumes and blocking: never a
 /// draw-only copy (`crate::DrawOnly`), even one marked before its `DrawOnly` came (the
 /// hooks settle a mark before the next command, which may be the one adding it).
 type CandidateParts<'w, 's> = Query<'w, 's, BoundsPart, (With<ActorBoundsCandidate>, Without<crate::DrawOnly>)>;
+
+/// Resolve the template's push restriction only for an actor standing
+/// where it can be pushed. Preserve the drawn block in every other case.
+fn pushed_block(block: blocking::Block, standing: Option<[f32; 2]>, not_pushable: impl FnOnce() -> bool) -> blocking::Block {
+    match standing {
+        Some(at) if !not_pushable() => block.standing_at(at),
+        _ => block,
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn sync_volumes(
@@ -514,6 +609,7 @@ fn sync_volumes(
     mut blocks: ResMut<ActorBlocks>,
     lead: Option<Res<CoopHitPoses>>,
     staged: Option<Res<crate::seamless::StagedActors>>,
+    mut last_stamps: Local<HashMap<u32, HitVolStamp>>,
 ) {
     // No way out of here when nothing is found: no bounds is what clears the volumes,
     // blocks, living actors and heights below.
@@ -535,6 +631,11 @@ fn sync_volumes(
     let stale: Vec<u32> = phys.world.actor_volumes().filter(|id| !bounds.contains_key(id)).collect();
     for id in stale {
         phys.world.remove_actor_volume(id);
+        last_stamps.remove(&id);
+    }
+    let keep = keep_unchanged();
+    if keep && !last_stamps.is_empty() {
+        last_stamps.retain(|id, _| bounds.contains_key(id) && phys.world.has_actor_volume(*id));
     }
     // The blocks of actors in an attack keep their place (`ActorBlocks::attacking`).
     let held: HashMap<u32, blocking::Block> = blocks.list.iter().filter(|b| blocks.attacking.contains(&b.actor)).map(|b| (b.actor, *b)).collect();
@@ -564,20 +665,37 @@ fn sync_volumes(
         // In the player's way where its body is now, unless the character controller
         // walks it (its block is where its character is, `crate::player`).
         if !dead && id != FormId::PLAYER_REF.0 && !puppet && !phys.npcs.contains_key(&id) && !blocks.in_nobodys_way.contains(&id) {
-            let mut block = blocking::block_for(id, lo, hi, posed.and_then(|p| blocking::torso(&p.segments)));
-            // Stopping removes the character (nvforever::residents::think), but must
-            // keep the widened creature circle at its feet [design, #2535].
-            if let Some(&radius) = phys.actor_block_radii.get(&id).filter(|&&r| r > block.radius) {
-                block = blocking::Block::character(id, creature_feet[&id], radius, hi[2] - lo[2], false);
-            }
-            // One that stands where it may be pushed is where its owner has it, with
-            // the pushes still to come.
-            // ACBS "Not Pushable": never pushed aside (actor-fields.md §1).
-            let not_pushable = sim.base_of(id).zip(script.as_deref().and_then(|s| s.rt.as_ref())).is_some_and(|(b, rt)| { let (seed, at) = sim.pick(&rt.game, FormId(id)); rt.game.runtime_minor_flags(b, seed, at) }.not_pushable);
-            let block = if not_pushable { block } else { blocks.standing_now(id).map_or(block, |at| block.standing_at(at)) };
-            blocks.list.push(held.get(&id).copied().unwrap_or(block));
+            // One in an attack keeps the block it has.
+            let block = held.get(&id).copied().unwrap_or_else(|| {
+                let mut block = blocking::block_for(id, lo, hi, posed.and_then(|p| blocking::torso(&p.segments)));
+                // Stopping removes the character (nvforever::residents::think), but must
+                // keep the widened creature circle at its feet [design, #2535].
+                if let Some(&radius) = phys.actor_block_radii.get(&id).filter(|&&r| r > block.radius) {
+                    block = blocking::Block::character(id, creature_feet[&id], radius, hi[2] - lo[2], false);
+                }
+                // One that stands where it may be pushed is where its owner has it, with
+                // the pushes still to come.
+                // ACBS "Not Pushable": never pushed aside (actor-fields.md §1). Read only
+                // for one that stands so (`pushed_block`).
+                let not_pushable = || sim.base_of(id).zip(script.as_deref().and_then(|s| s.rt.as_ref())).is_some_and(|(b, rt)| { let (seed, at) = sim.pick(&rt.game, FormId(id)); rt.game.runtime_minor_flags(b, seed, at) }.not_pushable);
+                pushed_block(block, blocks.standing_now(id), not_pushable)
+            });
+            blocks.list.push(block);
         }
         let lead = lead.as_deref().and_then(|l| l.0.get(&id)).copied().filter(|_| !dead);
+        if keep {
+            let stamp = HitVolStamp {
+                lo: lo.map(f32::to_bits),
+                hi: hi.map(f32::to_bits),
+                dead,
+                lead: lead.map(|l| (l.feet.map(f32::to_bits), l.crouched)),
+                posed_hash: hash_posed_segments(posed),
+            };
+            if phys.world.has_actor_volume(id) && last_stamps.get(&id) == Some(&stamp) {
+                continue;
+            }
+            last_stamps.insert(id, stamp);
+        }
         match posed {
             Some(p) => {
                 let size = (0..3).map(|k| hi[k] - lo[k]).fold(0.0f32, f32::max);
@@ -902,6 +1020,28 @@ mod tests {
         assert_eq!((v.radius, v.height, v.dead), (MIN_RADIUS, 2.0 * MIN_RADIUS, true));
     }
 
+    /// The block of an actor that stands where it may be pushed is at that place and
+    /// pushable unless its base is flagged Not Pushable; the flag is read for no other
+    /// actor, whose block is the same either way.
+    #[test]
+    fn the_not_pushable_flag_is_read_only_for_an_actor_standing_to_be_pushed() {
+        let block = blocking::block_for(7, [-20.0, -10.0, 0.0], [20.0, 10.0, 128.0], Some(([-5.0, 0.0, 90.0], [5.0, 0.0, 90.0])));
+        // As `sync_volumes` chose it before, with the flag read for every actor.
+        let before = |standing: Option<[f32; 2]>, not_pushable: bool| if not_pushable { block } else { standing.map_or(block, |at| block.standing_at(at)) };
+        for standing in [None, Some([300.0, -40.0])] {
+            for flag in [false, true] {
+                assert_eq!(pushed_block(block, standing, || flag), before(standing, flag), "standing {standing:?}, not pushable {flag}");
+            }
+        }
+        // Standing to be pushed: moved there and pushable, or left as drawn when flagged.
+        let at = [300.0, -40.0];
+        assert_eq!(pushed_block(block, Some(at), || false), block.standing_at(at));
+        assert!(pushed_block(block, Some(at), || false).pushable && !block.pushable);
+        assert_eq!(pushed_block(block, Some(at), || true), block);
+        // Not standing so: nothing is asked.
+        assert_eq!(pushed_block(block, None, || unreachable!("the flag is not read")), block);
+    }
+
     #[test]
     fn limb_radii_scale_with_size() {
         // A 128-unit human: a torso about 26 across, arms about 11.
@@ -1138,6 +1278,30 @@ mod tests {
             .add_systems(First, reclassify_candidates)
             .add_systems(Update, (sync_volumes.pipe(compare_walks), log_scan).chain());
         app
+    }
+
+    #[test]
+    fn part_bounds_match_the_corner_walk_including_zero_and_mirrored_scales() {
+        let mut seed = 89u32;
+        let mut number = || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed as i32 as f32) / (i32::MAX as f32)
+        };
+        for i in 0..500 {
+            let c = Vec3::new(number(), number(), number()) * 60.0;
+            let h = Vec3::new(number(), number(), number()).abs() * 35.0;
+            let aabb = Aabb { center: c.into(), half_extents: h.into() };
+            let scale = if i % 9 == 0 { Vec3::ZERO } else { Vec3::new(number(), number(), number()) * 2.0 };
+            let offset = if i % 3 == 0 { Vec3::ZERO } else { Vec3::new(number(), number(), number()) * 90_000.0 };
+            let gt = GlobalTransform::from(Transform {
+                translation: offset,
+                rotation: Quat::from_euler(EulerRot::ZYX, number(), number(), number()),
+                scale,
+            });
+            let (a, b) = super::game_box_corners(&aabb, &gt);
+            let (x, y) = super::game_box(&aabb, &gt);
+            assert_eq!((a.map(f32::to_bits), b.map(f32::to_bits)), (x.map(f32::to_bits), y.map(f32::to_bits)));
+        }
     }
 
     fn the_box() -> Aabb {

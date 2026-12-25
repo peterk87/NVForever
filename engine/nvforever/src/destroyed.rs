@@ -23,7 +23,7 @@ use fnv_world::placed::base_object;
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// How often the damaged references' models are looked at, seconds [design].
 const LOOK_EVERY: f32 = 0.25;

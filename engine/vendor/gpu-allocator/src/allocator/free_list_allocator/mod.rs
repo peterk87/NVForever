@@ -49,6 +49,9 @@ pub(crate) struct MemoryChunk {
 pub(crate) struct FreeListAllocator {
     size: u64,
     allocated: u64,
+    // Upper bound on the largest raw hole. A full failed walk can lower it.
+    // Only freeing (including either merge) can increase it.
+    max_hole: u64,
     pub(crate) chunk_id_counter: u64,
     pub(crate) chunks: HashMap<core::num::NonZeroU64, MemoryChunk>,
     free_chunks: HashSet<core::num::NonZeroU64>,
@@ -100,6 +103,7 @@ impl FreeListAllocator {
         Self {
             size,
             allocated: 0,
+            max_hole: size,
             // 0 is not allowed as a chunk ID, 1 is used by the initial chunk, next chunk is going to be 2.
             // The system well take the counter as the ID, and the increment the counter.
             chunk_id_counter: 2,
@@ -148,6 +152,7 @@ impl FreeListAllocator {
             })?;
             chunk.next = right_next;
             chunk.size += right_size;
+            self.max_hole = self.max_hole.max(chunk.size);
         }
 
         // Patch pointers
@@ -174,7 +179,7 @@ impl SubAllocator for FreeListAllocator {
         #[cfg(feature = "std")] backtrace: Arc<Backtrace>,
     ) -> Result<(u64, core::num::NonZeroU64)> {
         let free_size = self.size - self.allocated;
-        if size > free_size {
+        if size > free_size || size > self.max_hole {
             return Err(AllocationError::OutOfMemory);
         }
 
@@ -182,6 +187,7 @@ impl SubAllocator for FreeListAllocator {
         let mut best_offset = 0u64;
         let mut best_aligned_size = 0u64;
         let mut best_chunk_size = 0u64;
+        let mut largest = 0;
 
         for current_chunk_id in self.free_chunks.iter() {
             let current_chunk = self.chunks.get(current_chunk_id).ok_or_else(|| {
@@ -190,7 +196,10 @@ impl SubAllocator for FreeListAllocator {
                 )
             })?;
 
-            if current_chunk.size < size {
+            largest = largest.max(current_chunk.size);
+            // Ties keep the first match. A larger range cannot win, even
+            // if it needs less alignment padding than the current best.
+            if current_chunk.size < size || (best_fit_id.is_some() && current_chunk.size >= best_chunk_size) {
                 continue;
             }
 
@@ -232,6 +241,9 @@ impl SubAllocator for FreeListAllocator {
                     best_offset = offset;
 
                     best_chunk_size = current_chunk.size;
+                    if best_chunk_size == size {
+                        break;
+                    }
                 };
             } else {
                 best_fit_id = Some(*current_chunk_id);
@@ -243,7 +255,10 @@ impl SubAllocator for FreeListAllocator {
             }
         }
 
-        let first_fit_id = best_fit_id.ok_or(AllocationError::OutOfMemory)?;
+        let Some(first_fit_id) = best_fit_id else {
+            self.max_hole = largest;
+            return Err(AllocationError::OutOfMemory);
+        };
 
         let chunk_id = if best_chunk_size > best_aligned_size {
             let new_chunk_id = self.get_new_chunk_id()?;
@@ -321,6 +336,7 @@ impl SubAllocator for FreeListAllocator {
             }
 
             self.allocated -= chunk.size;
+            self.max_hole = self.max_hole.max(chunk.size);
 
             self.free_chunks.insert(chunk.chunk_id);
 
@@ -439,5 +455,43 @@ impl SubAllocator for FreeListAllocator {
 
     fn supports_general_allocations(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod nvf_hole_tests {
+    use super::*;
+
+    fn take(a: &mut FreeListAllocator, n: u64, align: u64) -> Result<(u64, core::num::NonZeroU64)> {
+        a.allocate(
+            n,
+            align,
+            AllocationType::NonLinear,
+            1,
+            "test",
+            #[cfg(feature = "std")]
+            Arc::new(Backtrace::disabled()),
+        )
+    }
+
+    #[test]
+    fn a_failed_search_is_forgotten_after_both_neighbors_merge() {
+        let mut a = FreeListAllocator::new(64);
+        let ids: Vec<_> = (0..8).map(|_| take(&mut a, 8, 1).expect("space").1).collect();
+        a.free(Some(ids[1])).expect("first hole");
+        a.free(Some(ids[3])).expect("second hole");
+        assert!(matches!(take(&mut a, 16, 1), Err(AllocationError::OutOfMemory)));
+        assert_eq!(a.max_hole, 8);
+        a.free(Some(ids[2])).expect("join");
+        assert!(a.max_hole >= 24);
+        assert_eq!(take(&mut a, 24, 1).expect("adjacent spaces").0, 8);
+    }
+
+    #[test]
+    fn a_miss_due_to_alignment_cannot_rule_out_the_same_size() {
+        let mut a = FreeListAllocator::new(12);
+        let _ = take(&mut a, 3, 1).expect("prefix");
+        assert!(matches!(take(&mut a, 9, 8), Err(AllocationError::OutOfMemory)));
+        assert_eq!(take(&mut a, 9, 1).expect("smaller alignment").0, 3);
     }
 }

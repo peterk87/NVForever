@@ -362,6 +362,7 @@ pub(super) fn guest_link_again(r: &stack::Resume, name: &str) -> Result<(Link, C
     Ok((link, control))
 }
 
+
 /// An address typed in (a host name or IP, with or without the port).
 fn resolve(at: &str) -> Option<SocketAddr> {
     let at = at.trim();
@@ -545,7 +546,7 @@ pub(super) fn waited_too_long(coop: &Coop, since: f32, now: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
+    use bevy::platform::collections::HashMap;
 
     /// A host's lobby goes to the next run and comes back as it was: the port, the online
     /// code with its secret, the router's port, and the host's choices.

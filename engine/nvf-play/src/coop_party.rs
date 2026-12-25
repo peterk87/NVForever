@@ -28,7 +28,7 @@ use fnv_game::coop_party_menu::{MenuReply, MenuThen, BUTTONS_MAX};
 use fnv_game::dialogue::{Challenge, Choice};
 use fnv_sim::FormId;
 use fnv_util::words::tr;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The Lobby row's and the test aid's name.
 pub const KEY: &str = "party-mode";

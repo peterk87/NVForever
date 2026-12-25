@@ -21,7 +21,7 @@ impl Game<'_> {
     /// (`fnv_ai`'s kept furniture). A seat the player took is not free for a Find or Use
     /// Item At package (the G.O.A.T., CG03: Paul went to the desk the player sat at).
     pub fn furniture_used_by_other(&self, actor: FormId, reference: FormId) -> bool {
-        self.extra.iter().any(|(a, e)| *a != actor && e.furniture.is_some_and(|u| u.reference == reference))
+        self.extra.on_furniture().any(|(a, u)| a != actor && u.reference == reference)
     }
 
     /// A load stands every actor up, the player and each NPC alike: the saved furniture

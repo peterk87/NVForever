@@ -25,7 +25,7 @@ use fnv_font::{Font, Line};
 use fnv_nif::anim::{TrackData, TransformTrack};
 use fnv_world::loadscreen::TipStyle;
 use nvf_assets::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// The tip's band [documented: `menus\loading_menu.xml`, `tip_matte_01`].

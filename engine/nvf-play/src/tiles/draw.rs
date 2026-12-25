@@ -38,11 +38,13 @@ use crate::script::ScriptState;
 use bevy::ecs::system::SystemParam;
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
+use bevy::ui_render::NvfGlyphRun;
 use bevy::window::PrimaryWindow;
 use fnv_font::Font;
 use fnv_ui::{Origin, TileId, Ui, Value};
 use nvf_assets::GameData;
-use std::{borrow::Cow, collections::{BTreeMap, HashMap, HashSet}};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// The menu drawn from: the HUD's file names it so [documented: hud_main_menu.xml].
 pub const HUD_MENU: &str = "HUDMainMenu";
@@ -254,6 +256,9 @@ pub struct TileFonts {
     widths_last_gen: Option<(u64, u64, u64, usize)>,
     unmeasured_cache: Option<(u64, u64, Vec<TileId>)>,
     globals_widths: GlobalsWidths,
+    /// Each letter of a text is a node of its own, as before the line runs
+    /// ([`interface::set_run`]); the tests compare the two.
+    letter_nodes: bool,
 }
 
 struct ModTextMeasurement {
@@ -360,7 +365,7 @@ impl FontKit<'_> {
 
     /// Each face read so far in the sharp font too ([`TileFonts::sharp`]).
     fn ensure_sharp(&mut self) {
-        let numbers: Vec<u8> = self.fonts.faces.keys().filter(|n| !self.fonts.sharp.contains_key(n)).copied().collect();
+        let numbers: Vec<u8> = self.fonts.faces.keys().filter(|n| !self.fonts.sharp.contains_key(*n)).copied().collect();
         for n in numbers {
             let path = face_slot_path(n, self.fonts.extra.as_ref()).to_string();
             let sharp = crate::vector_font::sharp_face(self.fonts.faces[&n].clone(), &path, &self.images);
@@ -490,9 +495,9 @@ impl FontKit<'_> {
             Some((id, s, cached)) if *id == instance_id && *s == shape => cached.clone(),
             _ => {
                 // The notices' copies have their own measure (`write_notice_widths`).
-                let notices: std::collections::HashSet<TileId> = super::notices::texts(ui).into_iter().collect();
+                let notices: bevy::platform::collections::HashSet<TileId> = super::notices::texts(ui).into_iter().collect();
                 let list: Vec<TileId> = fnv_game::ui_hud::unmeasured_texts(ui).into_iter().filter(|t| !notices.contains(t)).collect();
-                let present: std::collections::HashSet<TileId> = list.iter().copied().collect();
+                let present: bevy::platform::collections::HashSet<TileId> = list.iter().copied().collect();
                 self.fonts.mod_widths.retain(|id, _| present.contains(id));
                 self.fonts.unmeasured_cache = Some((instance_id, shape, list.clone()));
                 list
@@ -950,7 +955,7 @@ pub enum Select<'a> {
     /// them.
     /// `by_locus`: laid out by the `locus` rule (`layout::layout_by_locus`; the start
     /// menu's Mods page).
-    Mods { vanilla: Option<&'a HashSet<String>>, by_locus: bool },
+    Mods { vanilla: Option<&'a fnv_ui::Names>, by_locus: bool },
     /// T12a, `[UI] TileMenus=HUDMainMenu`: every tile of the menu (the file's, the
     /// code-made copies and the mods'), but the file's and the code's under `kept` (the
     /// pieces NVForever still draws by hand, `super::vanilla::KEPT_PIECES`); `zoom`,
@@ -1381,6 +1386,84 @@ impl Target {
     }
 }
 
+// Spawn on the same table that camera propagation will need. Keep the
+// normal observers and propagation systems in charge of the actual values.
+// This is only for the menu roots and their newly created UI descendants.
+fn spawn_with_targets() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_TILE_TARGETS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `NVF_TEXT_RUNS=0` draws the tiles' texts a node a letter, as before the line runs
+/// ([`interface::set_run`]), to compare.
+fn text_runs_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_TEXT_RUNS").map_or(true, |v| v.trim() != "0"))
+}
+
+fn target_columns() -> impl Bundle {
+    use bevy::{app::Inherited, ui::{ComputedUiRenderTargetInfo, ComputedUiTargetCamera}};
+    (Inherited(ComputedUiTargetCamera::default()), Inherited(ComputedUiRenderTargetInfo::default()))
+}
+
+fn tile_child<'a>(parent: &'a mut ChildSpawnerCommands, bundle: impl Bundle) -> bevy::ecs::system::EntityCommands<'a> {
+    if spawn_with_targets() {
+        parent.spawn((bundle, target_columns()))
+    } else {
+        parent.spawn(bundle)
+    }
+}
+
+#[cfg(test)]
+mod tile_target_tests {
+    use super::*;
+    use bevy::{app::HierarchyPropagatePlugin, camera::{ComputedCameraValues, RenderTargetInfo},
+        ui::{ComputedUiTargetCamera as TargetCam, ComputedUiRenderTargetInfo as Info, UiScale, update::propagate_ui_target_cameras}};
+
+    #[test]
+    fn tile_nodes_get_the_right_camera_on_spawn_replacement_and_resize() {
+        let mut app = App::new();
+        app.init_resource::<UiScale>()
+            .add_plugins(HierarchyPropagatePlugin::<TargetCam>::new(PostUpdate))
+            .add_plugins(HierarchyPropagatePlugin::<Info>::new(PostUpdate))
+            .add_systems(Update, propagate_ui_target_cameras);
+        let camera = |width| Camera {
+            computed: ComputedCameraValues {
+                target_info: Some(RenderTargetInfo { physical_size: UVec2::new(width, 960), scale_factor: 1.5 }),
+                ..default()
+            },
+            ..default()
+        };
+        let a = app.world_mut().spawn((Camera2d, camera(1200))).id();
+        let b = app.world_mut().spawn((Camera2d, camera(1600))).id();
+        let target = Target { camera: Some(a), ..Target::window(1.0, 0) };
+        let root = spawn_root(&mut app.world_mut().commands(), &target);
+        let mut nodes = vec![root];
+        app.world_mut().commands().entity(root).with_children(|parent| {
+            let mut slot = tile_child(parent, Node::default());
+            nodes.push(slot.id());
+            slot.with_children(|q| {
+                let mut wrapped = tile_child(q, (Node::default(), Pickable::IGNORE));
+                nodes.push(wrapped.id());
+                wrapped.with_children(|p| nodes.push(p.spawn(Node::default()).id()));
+            });
+        });
+        for (i, (id, width)) in [(a, 1200), (b, 1600), (b, 1700), (b, 1700)].into_iter().enumerate() {
+            if i == 1 { app.world_mut().entity_mut(root).insert(UiTargetCamera(b)); }
+            if i == 2 { app.world_mut().entity_mut(b).insert(camera(1700)); }
+            if i == 3 {
+                app.world_mut().commands().entity(nodes[1]).with_children(|q| nodes.push(tile_child(q, Node::default()).id()));
+            }
+            app.update();
+            for &e in &nodes {
+                assert_eq!(app.world().get::<TargetCam>(e).unwrap().get(), Some(id));
+                assert_eq!(app.world().get::<Info>(e).unwrap().physical_size(), UVec2::new(width, 960));
+            }
+        }
+    }
+}
+
+
 /// The root node of a menu's pieces on `target`.
 fn spawn_root(commands: &mut Commands, target: &Target) -> Entity {
     let node = match target.canvas {
@@ -1388,7 +1471,8 @@ fn spawn_root(commands: &mut Commands, target: &Target) -> Entity {
         None => Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() },
     };
     let node = target.frame.map_or(node.clone(), |anchor| interface::framed_root(node, anchor));
-    let mut root = commands.spawn((TileRoot, node, GlobalZIndex(target.z), Pickable::IGNORE));
+    let bundle = (TileRoot, node, GlobalZIndex(target.z), Pickable::IGNORE);
+    let mut root = if spawn_with_targets() { commands.spawn((bundle, target_columns())) } else { commands.spawn(bundle) };
     if let Some(camera) = target.camera {
         root.insert(UiTargetCamera(camera));
     }
@@ -1502,7 +1586,7 @@ pub(crate) struct Drawn {
     /// The archived HUD file's name paths, by the menu file's path, read once: what a
     /// loose replacement's own tiles are told from (`fnv_ui::Ui::archived_name_paths`,
     /// #975).
-    vanilla: Option<(String, Option<HashSet<String>>)>,
+    vanilla: Option<(String, Option<fnv_ui::Names>)>,
     /// The texture offsets' and alpha maps' textures, baked images, budget and told lines
     /// (`super::texmod`).
     tex: super::texmod::State,
@@ -1645,6 +1729,8 @@ struct Ctx<'a> {
     scale: f32,
     heading: f32,
     text_scale: f32,
+    /// A text's line is one node ([`interface::set_run`]), not one a letter.
+    runs: bool,
 }
 
 /// How a turned piece's clip wrapper and outer node (and what they hold) are laid out:
@@ -1709,7 +1795,7 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
     };
     let node = at(f(r.left - dx), f(r.top - dy), f(w), f(h));
     match &piece.look {
-        Look::Box => Some(p.spawn((node, BackgroundColor(colour), Ink::Fill, Pickable::IGNORE)).id()),
+        Look::Box => Some(tile_child(p, (node, BackgroundColor(colour), Ink::Fill, Pickable::IGNORE)).id()),
         Look::Picture { fit, .. } => {
             let (image, rect, size) = picture?;
             // A co-op player's head on the maps: its face stretched over the marker's box,
@@ -1720,18 +1806,17 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
             let picture = |image_mode| ImageNode { color: colour, rect, image_mode, ..ImageNode::new(image.clone()) };
             if head {
                 // Over the whole box: the template's crop offset and zoom are the marker icons'.
-                return Some(p.spawn((node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id());
+                return Some(tile_child(p, (node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id());
             }
             let mut cut = node.clone();
             cut.overflow = Overflow::clip();
             Some(match placed(*fit, rect.is_some(), (f64::from(size.x), f64::from(size.y))) {
-                Placed::Fill => p.spawn((node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id(),
+                Placed::Fill => tile_child(p, (node, picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE)).id(),
                 Placed::Repeat { width, .. } => match baked {
                     // One image of the repeats, stretched [design: `crate::repeat`].
-                    Some((strip, w, h)) => p
-                        .spawn((cut, Pickable::IGNORE))
+                    Some((strip, w, h)) => tile_child(p, (cut, Pickable::IGNORE))
                         .with_children(|c| {
-                            c.spawn((at(0.0, 0.0, w, h), ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(strip) }, Ink::Drawn, Pickable::IGNORE));
+                            tile_child(c, (at(0.0, 0.0, w, h), ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(strip) }, Ink::Drawn, Pickable::IGNORE));
                         })
                         .id(),
                     // Without the picture's texels or for a box too large to bake: Bevy's
@@ -1740,32 +1825,31 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
                     None => {
                         let per_texel = if size.x > 0.0 { f(width) / size.x } else { 1.0 };
                         let mode = NodeImageMode::Tiled { tile_x: true, tile_y: true, stretch_value: ctx.scale * per_texel };
-                        p.spawn((node, picture(mode), Ink::Drawn, Pickable::IGNORE)).id()
+                        tile_child(p, (node, picture(mode), Ink::Drawn, Pickable::IGNORE)).id()
                     }
                 },
                 Placed::At { width, height } => {
                     let (cx, cy) = piece_crop(piece);
-                    p.spawn((cut, Pickable::IGNORE))
+                    tile_child(p, (cut, Pickable::IGNORE))
                         .with_children(|c| {
-                            c.spawn((at(f(-cx), f(-cy), f(width), f(height)), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
+                            tile_child(c, (at(f(-cx), f(-cy), f(width), f(height)), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
                         })
                         .id()
                 }
                 // One image of the window's strip, its right end faded as the original's
                 // (`crate::compass_strip`, T12e); without the strip's texels the doubled
                 // strip moved by the heading, unfaded.
-                Placed::Strip => p
-                    .spawn((cut, Pickable::IGNORE))
+                Placed::Strip => tile_child(p, (cut, Pickable::IGNORE))
                     .with_children(|c| match strip {
                         Some(window) => {
                             let size = window.size();
                             let image = ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(window.image()) };
-                            c.spawn((TileStrip(StripNode::Baked(window)), at(0.0, 0.0, size.x, size.y), image, Ink::Drawn, Pickable::IGNORE));
+                            tile_child(c, (TileStrip(StripNode::Baked(window)), at(0.0, 0.0, size.x, size.y), image, Ink::Drawn, Pickable::IGNORE));
                         }
                         None => {
-                            c.spawn((TileStrip(StripNode::Moving), at(strip_left(ctx.heading), 0.0, 2.0 * STRIP.x, STRIP.y), Pickable::IGNORE)).with_children(|s| {
+                            tile_child(c, (TileStrip(StripNode::Moving), at(strip_left(ctx.heading), 0.0, 2.0 * STRIP.x, STRIP.y), Pickable::IGNORE)).with_children(|s| {
                                 for i in 0..2 {
-                                    s.spawn((at(i as f32 * STRIP.x, 0.0, STRIP.x, STRIP.y), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
+                                    tile_child(s, (at(i as f32 * STRIP.x, 0.0, STRIP.x, STRIP.y), picture(NodeImageMode::Stretch), Ink::Drawn, Pickable::IGNORE));
                                 }
                             });
                         }
@@ -1780,12 +1864,10 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
                 return None;
             }
             let face = ctx.fonts.text_face(*font, ctx.sharp)?;
-            let id = p
-                .spawn((node, Pickable::IGNORE))
+            let id = tile_child(p, (node, Pickable::IGNORE))
                 .with_children(|t| {
                     let _units = interface::units_at(interface::unit_scale() * factor);
-                    let wrap=wrap.map(|w|w/f64::from(factor));
-                    let width=piece.rect.width/f64::from(factor);
+                    let (wrap, width) = unscaled(*wrap, piece, factor);
                     // A hint on one line names a button: draw its glyph in the name's place
                     // (`set_hint_marked`, so the glyph recolours with its piece).
                     if crate::pad::has_glyph(string) && face.font.lines(string, wrap.map(|w| w as f32)).len() == 1 {
@@ -1798,8 +1880,10 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
                         crate::pad::set_hint_marked_contrast(t, face, string, x, text_base_for(*font, &face.font), colour, ctx.glyphs, Ink::Drawn, ctx.screen && *fallback_halo);
                     } else {
                         for (line, x, base) in text_lines(&face.font, *font, string, wrap, *alignment, width) {
-                            if ctx.screen && *fallback_halo {
+                            if ctx.screen && *fallback_halo && interface::needs_cjk_line(face, &line) {
                                 interface::set_marked_with_fallback_halo(t, face, &line, x, base, colour, Ink::Drawn);
+                            } else if ctx.runs {
+                                interface::set_run(t, face, &line, x, base, colour, Ink::Drawn);
                             } else {
                                 set_marked(t, face, &line, x, base, colour, Ink::Drawn);
                             }
@@ -1810,6 +1894,73 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
             Some(id)
         }
     }
+}
+
+/// A text piece's wrap and box width in its letters' own units, drawn `factor` as large.
+fn unscaled(wrap: Option<f64>, piece: &Piece, factor: f32) -> (Option<f64>, f64) {
+    (wrap.map(|w| w / f64::from(factor)), piece.rect.width / f64::from(factor))
+}
+
+/// Write a text piece's other words, with its place, size and colour, into the nodes it
+/// stands in: its lines are one node each ([`interface::set_run`]), so a list whose rows take
+/// other names keeps its nodes. False with nothing written when more than that differs, or a
+/// line is or was drawn otherwise: the piece is spawned again.
+fn rewrite_text(commands: &mut Commands, nodes: &mut Nodes, slot: &Slot, was: &Piece, piece: &Piece, fonts: &TileFonts, target: &Target) -> bool {
+    let (Look::Text { string, font, wrap, alignment, scale, fallback_halo }, Look::Text { font: font_was, wrap: wrap_was, alignment: alignment_was, scale: scale_was, fallback_halo: halo_was, .. }) = (&piece.look, &was.look) else { return false };
+    let factor = target.text_scale * scale;
+    if (font, wrap, alignment, scale, fallback_halo) != (font_was, wrap_was, alignment_was, scale_was, halo_was)
+        || (&was.tex, was.crop, was.turn, was.clip.is_some()) != (&piece.tex, piece.crop, piece.turn, piece.clip.is_some())
+        || !factor.is_finite() || factor < 0.01 || crate::pad::has_glyph(string)
+    {
+        return false;
+    }
+    let (Some(outer), Some(face)) = (slot.outer, fonts.text_face(*font, target.sharp)) else { return false };
+    let drawn: Vec<Entity> = nodes.children.get(outer).map(|c| c.iter().collect()).unwrap_or_default();
+    if !drawn.iter().all(|&e| nodes.ink.get(e).is_ok_and(|(_, (.., run))| run.is_some())) {
+        return false;
+    }
+    let [r, g, b, a] = piece.colour;
+    let colour = Color::srgba(r, g, b, a);
+    let lines: Option<Vec<_>> = {
+        let _units = interface::units_at(interface::unit_scale() * factor);
+        let (wrap, width) = unscaled(*wrap, piece, factor);
+        text_lines(&face.font, *font, string, wrap, *alignment, width)
+            .into_iter()
+            .map(|(line, x, base)| Some((interface::line_anchor(base), interface::glyph_run(face, &line, x, colour)?)))
+            .collect()
+    };
+    let Some(lines) = lines else { return false };
+    let mut place = |e: Entity, to: Node| {
+        if let Ok(mut node) = nodes.place.get_mut(e) {
+            let to = Node { left: to.left, top: to.top, width: to.width, height: to.height, ..node.clone() };
+            node.set_if_neq(to);
+        }
+    };
+    let (dx, dy) = piece.clip.map_or((0.0, 0.0), |c| (c.left, c.top));
+    if let (Some(e), Some(c)) = (slot.wrapper, piece.clip) {
+        place(e, at(f(c.left), f(c.top), f(c.width), f(c.height)));
+    }
+    let box_ = piece.rect;
+    place(outer, at(f(box_.left - dx), f(box_.top - dy), f(box_.width), f(box_.height)));
+    for &e in drawn.iter().skip(lines.len()) {
+        commands.entity(e).despawn();
+    }
+    for (i, (anchor, run)) in lines.into_iter().enumerate() {
+        match drawn.get(i) {
+            Some(&e) => {
+                place(e, anchor.0);
+                if let Ok((_, (.., Some(mut old)))) = nodes.ink.get_mut(e) {
+                    old.set_if_neq(run);
+                }
+            }
+            None => {
+                commands.entity(outer).with_children(|p| {
+                    p.spawn((anchor, run, Ink::Drawn));
+                });
+            }
+        }
+    }
+    true
 }
 
 /// How many of the menu's live tiles come from its files and how many from the code.
@@ -1874,7 +2025,7 @@ pub(crate) struct View<'w, 's> {
 }
 
 /// The colours an [`Ink`] node may carry.
-type InkNodes = (Option<&'static mut ImageNode>, Option<&'static mut BackgroundColor>, Option<&'static mut TextColor>);
+type InkNodes = (Option<&'static mut ImageNode>, Option<&'static mut BackgroundColor>, Option<&'static mut TextColor>, Option<&'static mut NvfGlyphRun>);
 
 /// The drawn pieces' nodes: their places, and the nodes under a slot to recolour.
 #[derive(SystemParam)]
@@ -1952,6 +2103,129 @@ pub fn menu_anchor(dialog: bool) -> Vec2 {
         interface::BOTTOM_MIDDLE
     } else {
         interface::MIDDLE
+    }
+}
+
+/// Bounds relative to the unscaled first baseline for the bitmap path in
+/// interface::set_glyph. The baseline of the last line is included later.
+#[derive(Clone, Copy)]
+struct BitmapRows {
+    first: f64,
+    bottom: f64,
+    step: f64,
+}
+
+impl BitmapRows {
+    fn bounds(font: &Font, number: u8) -> Option<Self> {
+        let base = text_base_for(number, font);
+        let pitch = line_pitch(number, font);
+        if !base.is_finite() || !(0.0..=1024.0).contains(&pitch) || font.glyphs.len() != 256 {
+            return None;
+        }
+        let (mut first, mut bottom) = (0.0_f32, 0.0_f32);
+        for glyph in font.glyphs.iter().filter(|g| g.drawn()) {
+            let top = base - glyph.ascent;
+            let end = top + glyph.height;
+            if !(-4096.0..=4096.0).contains(&top) || !(-4096.0..=4096.0).contains(&end) {
+                return None;
+            }
+            first = first.min(top);
+            bottom = bottom.max(end);
+        }
+        Some(Self { first: f64::from(first), bottom: f64::from(bottom), step: f64::from(pitch) })
+    }
+
+    fn outside(self, y: f64, height: f64, string: &str, wrap: bool, zoom: f32) -> bool {
+        if !(0.01..=2.0).contains(&zoom) || string.len() >= 480 || !string.is_ascii() || crate::pad::has_glyph(string) {
+            return false;
+        }
+        // Font::lines breaks ASCII only at newlines and, with wrap, spaces.
+        // Even counting every such position is cheaper than laying out a
+        // second copy of every row. Leave room for line-anchor rounding.
+        let factor = f64::from(zoom);
+        if y + self.first * factor > height + 32.0 {
+            return true;
+        }
+        let breaks = string.bytes().filter(|&b| b == b'\n' || (wrap && b == b' ')).count();
+        y + (self.bottom + self.step * breaks as f64) * factor < -32.0
+    }
+}
+
+/// Keep the full tile tree and layout for mods and input. Trim only final
+/// painting of distant clipped container rows, retaining a wide scroll margin.
+/// Models, turned pieces and pictures still follow their usual loading path.
+fn trim_container_paint(pieces: &mut Vec<Piece>, fonts: &TileFonts, scale: f32) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if pieces.len() < 80 || !(0.25..=5.0).contains(&scale)
+        || !*ON.get_or_init(|| std::env::var("NVF_CLIP_CONTAINER").ok().is_none_or(|s| s.trim() == "1"))
+    {
+        return;
+    }
+    let mut rows = HashMap::<u8, Option<BitmapRows>>::new();
+    pieces.retain(|p| {
+        let Some(clip) = p.clip else { return true };
+        let r = p.rect;
+        if p.turn.is_some() || p.tex.is_some() || p.head || p.crop.is_some()
+            || !(-1.0e6..=1.0e6).contains(&r.top) || !(-1.0e6..=1.0e6).contains(&clip.top)
+            || !(0.0..=1.0e6).contains(&r.height) || !(0.0..=1.0e6).contains(&clip.height)
+        {
+            return true;
+        }
+        let y = r.top - clip.top;
+        if y <= clip.height + 320.0 && y + r.height >= -320.0 {
+            return true;
+        }
+        match &p.look {
+            Look::Box => false,
+            Look::Text { font, string, wrap, scale, .. } => {
+                // Only the ordinary container menu uses this filter. Its
+                // text_size is 1 and it requests the bitmap face.
+                let ink = rows.entry(*font).or_insert_with(|| {
+                    let face = fonts.text_face(*font, false)?;
+                    if face.image.is_none() || face.vector.is_some() {
+                        return None;
+                    }
+                    BitmapRows::bounds(&face.font, *font)
+                });
+                !ink.is_some_and(|v| v.outside(y, clip.height, string, wrap.is_some(), *scale))
+            }
+            _ => true,
+        }
+    });
+}
+
+/// Inventory's checked layout, tile names and hit targets must stay intact for
+/// script clicks and scrolling. Empty only the painter's private copy of a
+/// distant bitmap label. Its slot, clip wrapper and Z index keep their places.
+/// When the label comes back, the string change respawns the glyphs even if
+/// the only other change is a move. Keep 320 units of overscan on both sides.
+fn trim_inventory_labels(pieces: &mut [Piece], ui: &Ui, fonts: &TileFonts, target: &Target) {
+    if pieces.len() < 80 || target.camera.is_none() || target.sharp || target.text_scale != 1.0
+        || target.unit_scale.is_some() || !(0.5..=5.0).contains(&target.image_scale)
+    {
+        return;
+    }
+    let mut bounds = HashMap::<u8, Option<BitmapRows>>::new();
+    for p in pieces {
+        let Look::Text { font, string, wrap, scale, .. } = &mut p.look else { continue };
+        let Some(clip) = p.clip else { continue };
+        if p.turn.is_some() || p.head || p.tex.is_some() || p.crop.is_some()
+            || !(-1.0e6..=1.0e6).contains(&p.rect.top) || !(-1.0e6..=1.0e6).contains(&clip.top)
+            || !(0.0..=1.0e6).contains(&p.rect.height) || !(0.0..=1.0e6).contains(&clip.height)
+        {
+            continue;
+        }
+        let y = p.rect.top - clip.top;
+        if y <= clip.height + 320.0 && y + p.rect.height >= -320.0 { continue; }
+        if !ui.is_live(p.tile) || !ui.tile(p.tile).name.eq_ignore_ascii_case("ListItemText") { continue; }
+        let ink = bounds.entry(*font).or_insert_with(|| {
+            let face = fonts.text_face(*font, false)?;
+            if face.image.is_none() || face.vector.is_some() { return None; }
+            BitmapRows::bounds(&face.font, *font)
+        });
+        if ink.is_some_and(|v| v.outside(y, clip.height, string, wrap.is_some(), *scale)) {
+            string.clear();
+        }
     }
 }
 
@@ -2068,7 +2342,7 @@ fn fill_vector(s: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, images
             let mut wrapper = at(f(c.left), f(c.top), f(c.width), f(c.height));
             wrapper.overflow = Overflow::clip();
             let mut outer = None;
-            let id = s.spawn((wrapper, Pickable::IGNORE)).with_children(|w| outer = Some(spawn_vector(w, piece, v, images))).id();
+            let id = tile_child(s, (wrapper, Pickable::IGNORE)).with_children(|w| outer = Some(spawn_vector(w, piece, v, images))).id();
             (Some(id), outer)
         }
         None => (None, Some(spawn_vector(s, piece, v, images))),
@@ -2094,8 +2368,7 @@ fn spawn_vector(p: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, image
         }
         Vectored::Drawing(d, offset, least) => {
             let shade = crate::vector_menu::shade_at_least(least.unwrap_or(0.0));
-            return p
-                .spawn((outer, Pickable::IGNORE))
+            return tile_child(p, (outer, Pickable::IGNORE))
                 .with_children(|c| {
                     let lines = crate::vector_menu::spawn_shaded(c, d, offset.x, offset.y, colour, shade, images);
                     c.commands().entity(lines).insert(Ink::Drawn);
@@ -2110,9 +2383,9 @@ fn spawn_vector(p: &mut ChildSpawnerCommands, piece: &Piece, v: &Vectored, image
         picture.width = Val::Px(v.px.x as f32 / v.pixel_ratio);
         picture.height = Val::Px(v.px.y as f32 / v.pixel_ratio);
     }
-    p.spawn((outer, Pickable::IGNORE))
+    tile_child(p, (outer, Pickable::IGNORE))
         .with_children(|c| {
-            c.spawn((picture, ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(v.image.clone()) }, Ink::Drawn, Pickable::IGNORE));
+            tile_child(c, (picture, ImageNode { color: colour, image_mode: NodeImageMode::Stretch, ..ImageNode::new(v.image.clone()) }, Ink::Drawn, Pickable::IGNORE));
         })
         .id()
 }
@@ -2184,6 +2457,9 @@ pub(crate) fn draw(mut commands: Commands, script: Res<ScriptState>, mut view: V
                 {
                     let _units = interface::units_at(interface::menu_scale());
                     super::runtime_images::present(&mut pieces, kit.runtime.as_deref(), Some(ui));
+                }
+                if name == super::container_menu::CONTAINER_MENU {
+                    trim_container_paint(&mut pieces, &kit.fonts, scale * interface::menu_scale());
                 }
                 if name == super::dialog_menu::DIALOG_MENU && pieces != drawn.pieces {
                     info!("{}", super::dialog_menu::painted(ui, &pieces));
@@ -2280,7 +2556,7 @@ fn pipboy_pages(commands: &mut Commands, game: Option<&fnv_game::Game<'_>>, view
 /// Logged when it changes: how many pieces go to the painter, and how many of them are the rows'
 /// names. That is structure, before painting: it says nothing of the pixels, which only shots can.
 #[allow(clippy::too_many_arguments)]
-fn pipboy_page(commands: &mut Commands, ui: Option<&Ui>, name: &str, menu: Option<TileId>, pieces: Vec<Piece>, (target, brightness): (Target, Brightness), kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, heading: f32, glyphs: &crate::pad::PadGlyphs) {
+fn pipboy_page(commands: &mut Commands, ui: Option<&Ui>, name: &str, menu: Option<TileId>, mut pieces: Vec<Piece>, (target, brightness): (Target, Brightness), kit: &mut FontKit, drawn: &mut Drawn, nodes: &mut Nodes, heading: f32, glyphs: &crate::pad::PadGlyphs) {
     match ui.zip(menu) {
         Some((ui, menu)) => {
             // The STATS page is told once its rows are there, on whichever tab first has some:
@@ -2300,6 +2576,12 @@ fn pipboy_page(commands: &mut Commands, ui: Option<&Ui>, name: &str, menu: Optio
             }
         }
         None => drawn.counts = (0, 0),
+    }
+    if name == super::inventory_menu::INVENTORY_MENU && !pieces.is_empty() {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("NVF_CLIP_INVENTORY").map_or(true, |v| v.trim() != "0")) {
+            if let Some(ui) = ui { trim_inventory_labels(&mut pieces, ui, &kit.fonts, &target); }
+        }
     }
     paint(commands, drawn, pieces, target, brightness, heading, ui, kit, nodes, glyphs);
 }
@@ -2482,7 +2764,7 @@ pub(crate) fn whole_pieces_sized(ui: &Ui, menu: TileId, fonts: &mut impl MenuFon
 /// The archived copy's name paths of the menu file `menu` was read from, when a root of
 /// its mod tiles is a file's (a loose replacement, or a loose prefab it includes): read
 /// once per file path into `kept` [design: #975, as `fnvtool ui mod-tiles`].
-pub(super) fn archived_names<'a>(ui: &Ui, menu: TileId, files: &dyn fnv_ui::Source, kept: &'a mut Option<(String, Option<HashSet<String>>)>) -> Option<&'a HashSet<String>> {
+pub(super) fn archived_names<'a>(ui: &Ui, menu: TileId, files: &dyn fnv_ui::Source, kept: &'a mut Option<(String, Option<fnv_ui::Names>)>) -> Option<&'a fnv_ui::Names> {
     let fnv_ui::Origin::File { path, .. } = &ui.tile(menu).origin else { return None };
     if !ui.mod_added_tiles(menu).iter().any(|&r| matches!(ui.tile(r).origin, fnv_ui::Origin::File { .. })) {
         return None;
@@ -2735,6 +3017,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
         keep
     });
     let mut spawn = Vec::new();
+    let runs = text_runs_on() && !kit.fonts.letter_nodes;
     // Pieces whose new offset waits for the bake budget: kept as last shown, so the next
     // frame tries again (`super::texmod::State::shift_in_place`).
     let mut waiting = Vec::new();
@@ -2766,6 +3049,9 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                 how = change(&Piece { tex: piece.tex.clone(), ..(*was).clone() }, piece);
             }
         }
+        if how == Change::Spawn && !font_changed && runs && rewrite_text(commands, nodes, slot, was, piece, &kit.fonts, &target) {
+            continue;
+        }
         match how {
             Change::Same => {}
             Change::Spawn => spawn.push(i),
@@ -2795,7 +3081,10 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                     let [r, g, b, a] = piece.colour;
                     let colour = Color::srgba(r, g, b, a);
                     for e in nodes.children.iter_descendants(slot.node) {
-                        let Ok((ink, (image, fill, text))) = nodes.ink.get_mut(e) else { continue };
+                        let Ok((ink, (image, fill, text, run))) = nodes.ink.get_mut(e) else { continue };
+                        if let Some(mut run) = run {
+                            run.color = colour;
+                        }
                         recolour(*ink, image, fill, text, colour);
                     }
                 }
@@ -2810,6 +3099,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
         }
         let bc = bc_supported(kit.formats.as_deref());
         let data = kit.data.as_deref();
+        let mut uploads = interface::IconUploads::for_paint(target.camera.is_some());
         let pictures = drawn.pictures.get_or_insert_with(|| Pictures::load(data));
         let mut made = Vec::with_capacity(spawn.len());
         // The pieces drawn in vector ([`Target::vector`]).
@@ -2820,7 +3110,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                 Look::Picture { name, source, .. } => match source {
                     Source::Shared => pictures.picture_sized(name, None, data, &mut kit.images, bc),
                     Source::Index(atlas) => pictures.picture_sized(name, Some(atlas), data, &mut kit.images, bc),
-                    Source::Own => pictures.own_sized(name, data, &mut kit.images, bc),
+                    Source::Own => pictures.own_sized_for_paint(name, data, &mut kit.images, bc, &mut uploads),
                     Source::Runtime(_) => super::runtime_images::picture(kit.runtime.as_deref(), name, &mut drawn.runtime_told),
                 },
                 _ => None,
@@ -2919,7 +3209,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
         if target.sharp {
             kit.ensure_sharp();
         }
-        let ctx = Ctx { fonts: &kit.fonts, screen: target.canvas.is_none(), sharp: target.sharp, glyphs, scale, heading, text_scale: target.text_scale };
+        let ctx = Ctx { fonts: &kit.fonts, screen: target.canvas.is_none(), sharp: target.sharp, glyphs, scale, heading, text_scale: target.text_scale, runs };
         for (i, picture, baked, strip, model) in made {
             let piece = &pieces[i];
             let key = keys[i];
@@ -2936,7 +3226,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                         let mut slot = None;
                         commands.entity(root).with_children(|r| {
                             let mut nodes = (None, None);
-                            let node = r.spawn((full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill_vector(s, piece, &v, &mut kit.images)).id();
+                            let node = tile_child(r, (full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill_vector(s, piece, &v, &mut kit.images)).id();
                             slot = Some(Slot { node, order: i, wrapper: nodes.0, outer: nodes.1, hud_size: None, hud_size_shape: (0, 0) });
                         });
                         drawn.slots.extend(slot.map(|s| (key, s)));
@@ -2955,7 +3245,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                     let mut slot = None;
                     commands.entity(root).with_children(|r| {
                         let mut nodes = (None, None);
-                        let node = r.spawn((full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill(s, piece, &ctx, picture, baked, strip, model)).id();
+                        let node = tile_child(r, (full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill(s, piece, &ctx, picture, baked, strip, model)).id();
                         slot = Some(Slot { node, order: i, wrapper: nodes.0, outer: nodes.1, hud_size: None, hud_size_shape: (0, 0) });
                     });
                     drawn.slots.extend(slot.map(|s| (key, s)));
@@ -2967,6 +3257,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
     for (i, shown) in waiting {
         pieces[i].tex = shown;
     }
+    drop(old);
     drawn.pieces = pieces;
 }
 
@@ -2986,6 +3277,10 @@ mod mod_text_height_tests;
 #[path = "draw/prompt_name_height_tests.rs"]
 mod prompt_name_height_tests;
 
+#[cfg(test)]
+#[path = "draw/text_run_tests.rs"]
+mod text_run_tests;
+
 /// A piece in its slot, in a clip wrapper when it has a clip: the wrapper and the piece's
 /// own outer node.
 fn fill(s: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, picture: Option<SizedPicture>, baked: Option<Baked>, strip: Option<StripWindow>, model: Option<model::Prepared>) -> (Option<Entity>, Option<Entity>) {
@@ -2994,7 +3289,7 @@ fn fill(s: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, picture: Opt
             let mut wrapper = at(f(c.left), f(c.top), f(c.width), f(c.height));
             wrapper.overflow = Overflow::clip();
             let mut outer = None;
-            let id = s.spawn((wrapper, Pickable::IGNORE)).with_children(|w| outer = spawn_piece(w, piece, ctx, picture, baked, strip, model)).id();
+            let id = tile_child(s, (wrapper, Pickable::IGNORE)).with_children(|w| outer = spawn_piece(w, piece, ctx, picture, baked, strip, model)).id();
             // A turned piece's wrapper unrounded with it ([`UNROUNDED`]); others as before.
             if piece.turn.is_some() {
                 s.commands().entity(id).insert(UNROUNDED);
@@ -3338,7 +3633,7 @@ mod tests {
         let positions = |select| {
             let (drawn, roots) = pieces(&ui, menu, &plain, select, false);
             assert_eq!(roots, 4);
-            drawn.into_iter().map(|p| (ui.path_of(p.tile), (p.rect.left, p.rect.top))).collect::<std::collections::HashMap<_, _>>()
+            drawn.into_iter().map(|p| (ui.path_of(p.tile), (p.rect.left, p.rect.top))).collect::<bevy::platform::collections::HashMap<_, _>>()
         };
         let drawn = positions(overlay);
         assert_eq!(drawn["HUDMainMenu/False/Prompt"], (100.0, 50.0));
@@ -3371,6 +3666,71 @@ mod tests {
         assert_eq!(drawn[3].clip, Some(TileRect { left: 0.0, top: 0.0, width: 40.0, height: 40.0 }));
         assert_eq!(drawn[1].clip, None);
         assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: 1.0, fallback_halo: false });
+    }
+
+    #[test]
+    fn clipped_bitmap_rows_cover_wraps_tall_mod_fonts_and_scaled_offsets() {
+        let mut font = crate::interface::plain_font(20.0, 10.0);
+        let glyph = &mut font.glyphs[b'A' as usize];
+        glyph.width = 10.0;
+        glyph.height = 40.0;
+        glyph.ascent = 31.0;
+        let ink = BitmapRows::bounds(&font, 1).unwrap();
+        assert!(ink.outside(550.0, 100.0, "A A", true, 1.0));
+        assert!(ink.outside(-600.0, 100.0, "A A", false, 1.0));
+        assert!(!ink.outside(-370.0, 100.0, &"A ".repeat(20), true, 1.0));
+        assert!(!ink.outside(-370.0, 100.0, &"A\n".repeat(7), false, 2.0));
+        assert!(!ink.outside(550.0, 100.0, "日本語", false, 1.0));
+        assert!(!ink.outside(550.0, 100.0, "A", false, f32::NAN));
+        font.glyphs[b'A' as usize].ascent = 500.0;
+        let tall = BitmapRows::bounds(&font, 1).unwrap();
+        assert!(!tall.outside(550.0, 100.0, "A", false, 1.0));
+        font.glyphs[b'A' as usize].ascent = f32::NAN;
+        assert!(BitmapRows::bounds(&font, 1).is_none());
+    }
+
+    #[test]
+    fn inventory_labels_keep_their_tiles_slots_and_scroll_back_into_view() {
+        let (mut ui, src) = hud();
+        assert!(ui.inject_text(&src, "HUDMainMenu/Piece", r#"<text name="ListItemText"><string>ABC</string></text>"#));
+        ui.update();
+        let tile = ui.find_tile("HUDMainMenu/Piece/ListItemText").unwrap();
+        let mut fonts = TileFonts::default();
+        let mut font = crate::interface::plain_font(20.0, 10.0);
+        let glyph = &mut font.glyphs[b'A' as usize];
+        glyph.width = 10.0;
+        glyph.height = 40.0;
+        glyph.ascent = 31.0;
+        fonts.faces.insert(1, Face { font, image: Some((Handle::default(), Vec2::splat(256.0))), vector: None });
+        let target = Target::image(Entity::PLACEHOLDER, crate::pipboy::CANVAS, 1.75, PIPBOY_TILES_Z);
+        let piece = Piece {
+            tile, look: Look::Text { string: "ABC".into(), font: 1, wrap: Some(12.0), alignment: Alignment::Left, scale: 1.0, fallback_halo: false },
+            rect: TileRect { left: 0.0, top: 800.0, width: 100.0, height: 24.0 },
+            clip: Some(TileRect { left: 0.0, top: 50.0, width: 120.0, height: 200.0 }),
+            colour: [1.0; 4], depth: 0.0, tex: None, turn: None, crop: None, head: false,
+        };
+        let mut full = vec![piece; 90];
+        full[0].rect.top = 60.0;
+        full[1].rect.top = 560.0;
+        full[2].clip = None;
+        full[3].rect.top = -560.0;
+        if let Look::Text { string, .. } = &mut full[3].look { *string = "A ".repeat(32); }
+        if let Look::Text { string, .. } = &mut full[4].look { *string = "日本語".into(); }
+        full[5].tile = ui.menu(HUD_MENU).unwrap();
+        full[6].head = true;
+        full[7].rect.top = -610.0;
+        let mut painted = full.clone();
+        trim_inventory_labels(&mut painted, &ui, &fonts, &target);
+        assert_eq!(keys(&full), keys(&painted));
+        assert_eq!(painted[..7], full[..7]);
+        for p in &painted[7..] {
+            assert!(matches!(&p.look, Look::Text { string, .. } if string.is_empty()));
+        }
+        assert_eq!(ui.get_string("HUDMainMenu/Piece/ListItemText/string").as_deref(), Some("ABC"));
+        full[8].rect.top = 100.0;
+        trim_inventory_labels(&mut full, &ui, &fonts, &target);
+        assert_eq!(change(&painted[8], &full[8]), Change::Spawn);
+        assert_eq!(change(&painted[9], &full[9]), Change::Same);
     }
 
     #[test]
@@ -3419,7 +3779,7 @@ mod tests {
         let menu = ui.load_menu(&src, "hud.xml").unwrap();
         ui.update();
         assert_eq!(pieces(&ui, menu, &plain, Select::Mods { vanilla: None, by_locus: false }, false).1, 0);
-        let vanilla: HashSet<String> = ["hudmainmenu".to_string()].into();
+        let vanilla: fnv_ui::Names = ["hudmainmenu".to_string()].into();
         assert_eq!(pieces(&ui, menu, &plain, Select::Mods { vanilla: Some(&vanilla), by_locus: false }, false).1, 1);
         // No archived copy under it: nothing to compare with, nothing drawn (#975).
         let mut kept = None;

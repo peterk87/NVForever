@@ -40,6 +40,9 @@ pub struct Compiler {
     physical_pbr: bool,
     /// Subsurface scattering's hook (`NVF_LIGHTS_SSS`).
     sss: bool,
+    /// `pbr_functions` also takes the fast display/physical lighting dead-work skip pass
+    /// (`NVF_FAST_DISPLAY_LIGHTING`, default ON in production).
+    fast_lighting: bool,
     /// Sources registered in place of a production file's (by its registered name), for a test
     /// that proves a composition never reads that file.
     overrides: HashMap<String, String>,
@@ -53,24 +56,29 @@ impl Compiler {
     /// The display-value run. `remove_invariance` restores the unannotated producer in
     /// memory. This runs through WESL and Naga too; it is not a source-text assertion.
     pub fn new(remove_invariance: &[&str]) -> Self {
-        Self::build(remove_invariance, false, false, false, false)
+        Self::build(remove_invariance, false, false, false, false, true)
     }
 
     /// The display-value run with nvf_assets' shaders (the NIF material) registered.
     pub fn with_ambient_occlusion_hook() -> Self {
-        Self::build(&[], true, false, false, false)
+        Self::build(&[], true, false, false, false, true)
     }
 
     /// As [`Self::with_ambient_occlusion_hook`] (Display lighting), with `source` registered in
     /// place of the production file `name` (e.g. `nvforever/physical_aerial.wesl`).
     pub fn with_ambient_occlusion_hook_and_source(name: &str, source: &str) -> Self {
-        Self::build_with_overrides(&[], true, false, false, false, false, &[(name, source)])
+        Self::build_with_overrides(&[], true, false, false, false, false, true, &[(name, source)])
     }
 
     /// As [`Self::with_ambient_occlusion_hook`] (the reflection gate is in every display-value
     /// run).
     pub fn with_reflection_gate() -> Self {
-        Self::build(&[], true, true, false, false)
+        Self::build(&[], true, true, false, false, true)
+    }
+
+    /// As [`Self::with_reflection_gate`], with `NVF_FAST_DISPLAY_LIGHTING=0` (legacy loops).
+    pub fn with_legacy_lighting() -> Self {
+        Self::build(&[], true, true, false, false, false)
     }
 
     /// The production sources with the physical PBR patches (`Fd_OrenNayar`, full
@@ -79,14 +87,14 @@ impl Compiler {
     /// lights.rs makes it in every Physical lighting run (its lines act only under
     /// `NVF_RTGI_VOLUME`).
     pub fn with_physical_pbr() -> Self {
-        Self::build(&[], true, false, true, false)
+        Self::build(&[], true, false, true, false, true)
     }
 
     /// The physical PBR patches with the bounce light's physical hook and the reflection pairing
     /// after them (Physical lighting in a run whose world camera gets the reflection cube,
     /// nvforever lights.rs `pairing`; #5367).
     pub fn with_physical_pbr_and_pairing() -> Self {
-        Self::build(&[], true, true, true, false)
+        Self::build(&[], true, true, true, false, true)
     }
 
     /// [`Self::with_physical_pbr`]: the physical hook is in every Physical lighting run.
@@ -103,20 +111,20 @@ impl Compiler {
     /// As [`Self::with_reflection_gate`], with the RT lamp shadows' hook before the gate (not
     /// under Physical lighting, where lights.rs installs neither the display-value RTGI hook nor the RT hook).
     pub fn with_rt_shadows_hook() -> Self {
-        Self::build_with(&[], true, true, false, true, false)
+        Self::build_with(&[], true, true, false, true, false, true)
     }
 
     /// The production sources with the subsurface scattering hook (nvforever sss.rs), on
     /// the display-value or the physical light loop.
     pub fn with_sss(physical_pbr: bool) -> Self {
-        Self::build(&[], true, false, physical_pbr, true)
+        Self::build(&[], true, false, physical_pbr, true, true)
     }
 
     /// Any run lights.rs can make (#6219): Physical lighting or the display-value sum, with or
     /// without subsurface scattering, the RT lamp shadows' hard arm (display-value only) and the
     /// reflection pairing (physical only).
     pub fn for_run(physical_pbr: bool, sss: bool, rt_shadows_hook: bool, pairing: bool) -> Self {
-        Self::build_with(&[], true, pairing, physical_pbr, rt_shadows_hook, sss)
+        Self::build_with(&[], true, pairing, physical_pbr, rt_shadows_hook, sss, true)
     }
 
     fn build(
@@ -125,8 +133,9 @@ impl Compiler {
         reflection_gate: bool,
         physical_pbr: bool,
         sss: bool,
+        fast_lighting: bool,
     ) -> Self {
-        Self::build_with(remove_invariance, all_assets, reflection_gate, physical_pbr, false, sss)
+        Self::build_with(remove_invariance, all_assets, reflection_gate, physical_pbr, false, sss, fast_lighting)
     }
 
     fn build_with(
@@ -136,8 +145,9 @@ impl Compiler {
         physical_pbr: bool,
         rt_shadows_hook: bool,
         sss: bool,
+        fast_lighting: bool,
     ) -> Self {
-        Self::build_with_overrides(remove_invariance, all_assets, reflection_gate, physical_pbr, rt_shadows_hook, sss, &[])
+        Self::build_with_overrides(remove_invariance, all_assets, reflection_gate, physical_pbr, rt_shadows_hook, sss, fast_lighting, &[])
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -148,6 +158,7 @@ impl Compiler {
         physical_pbr: bool,
         rt_shadows_hook: bool,
         sss: bool,
+        fast_lighting: bool,
         overrides: &[(&str, &str)],
     ) -> Self {
         let mut compiler = Self {
@@ -181,12 +192,15 @@ impl Compiler {
             rt_shadows_hook,
             physical_pbr,
             sss,
+            fast_lighting,
             overrides: overrides.iter().map(|(name, source)| ((*name).to_owned(), (*source).to_owned())).collect(),
         };
         let engine = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
         let mut packages = vec![
             ("bevy_pbr", "vendor/bevy_pbr/src"),
             ("bevy_render", "vendor/bevy_render/src"),
+            ("bevy_core_pipeline", "vendor/bevy_core_pipeline/src"),
+            ("bevy_post_process", "vendor/bevy_post_process/src"),
             ("nvforever", "nvforever/src"),
         ];
         if all_assets || physical_pbr {
@@ -258,6 +272,10 @@ impl Compiler {
                     if remove.contains(&name.as_str()) {
                         source = source.replace("@invariant ", "");
                     }
+                    if self.fast_lighting {
+                        source = production_display_shader::fast_lighting_patched(&source, self.physical_pbr)
+                            .expect("the fast lighting skip pass anchors match the selected shader");
+                    }
                     let mut shader = Shader::from_wesl(source, format!("embedded://{name}"));
                     shader.shader_defs.extend(self.pbr_functions_defs().into_iter().map(|d| ShaderDefVal::Bool(d.into(), true)));
                     self.register_shader(&name, shader);
@@ -301,13 +319,28 @@ impl Compiler {
     }
 
     pub fn compile_with_uvs(&mut self, name: &str, extra: &[&'static str], uvs: bool) -> Arc<Compiled> {
+        let defs: Vec<ShaderDefVal> = extra.iter().copied().map(ShaderDefVal::from).collect();
+        self.compile_defs(name, &defs, uvs)
+    }
+
+    pub fn compile_with_defs(&mut self, name: &str, extra: &[ShaderDefVal]) -> Arc<Compiled> {
+        self.compile_defs(name, extra, true)
+    }
+
+    fn compile_defs(&mut self, name: &str, extra: &[ShaderDefVal], uvs: bool) -> Arc<Compiled> {
+        fn def_name(d: &ShaderDefVal) -> &str {
+            match d {
+                ShaderDefVal::Bool(n, _) | ShaderDefVal::Int(n, _) | ShaderDefVal::UInt(n, _) => n,
+            }
+        }
+        let has_def = |k: &str| extra.iter().any(|d| def_name(d) == k);
         // Representative storage-buffer mesh view; constants are the renderer's
         // specialization inputs, not substitute shader declarations.
         let prepass =
-            name == "bevy_pbr/prepass/prepass.wesl" || extra.contains(&"PREPASS_PIPELINE");
+            name == "bevy_pbr/prepass/prepass.wesl" || has_def("PREPASS_PIPELINE");
         // PrepassPipeline::specialize only supplies normal/tangent attributes for
         // normal/deferred prepasses; the depth-only morph vertex has neither field.
-        let normal_attributes = !prepass || extra.contains(&"NORMAL_PREPASS_OR_DEFERRED_PREPASS");
+        let normal_attributes = !prepass || has_def("NORMAL_PREPASS_OR_DEFERRED_PREPASS");
         let mut definitions: Vec<ShaderDefVal> = [
             "VERTEX_POSITIONS",
             "VERTEX_UVS",
@@ -322,7 +355,7 @@ impl Compiler {
         .filter(|name| uvs || !name.starts_with("VERTEX_UVS"))
         .map(Into::into)
         .collect();
-        if prepass && !extra.contains(&"PREPASS_PIPELINE") {
+        if prepass && !has_def("PREPASS_PIPELINE") {
             definitions.push("PREPASS_PIPELINE".into());
         }
         if normal_attributes {
@@ -335,15 +368,14 @@ impl Compiler {
         definitions.extend(
             extra
                 .iter()
-                .copied()
-                .filter(|feature| {
+                .filter(|def| {
                     normal_attributes
                         || !matches!(
-                            *feature,
+                            def_name(def),
                             "VERTEX_NORMALS_COMPRESSED" | "VERTEX_TANGENTS_COMPRESSED"
                         )
                 })
-                .map(ShaderDefVal::from),
+                .cloned(),
         );
         definitions.extend([
             ShaderDefVal::UInt("MATERIAL_BIND_GROUP".into(), 3),

@@ -185,6 +185,19 @@ fn update_pointer_state(
     (pad_pointer, platform): (Option<Res<crate::pad::pointer::PadPointer>>, Option<Res<crate::pad::PlatformInputGate>>),
     touch_owner: Option<Res<TouchUiCapture>>,
 ) {
+    // Fast path: if no node needs a deferred press-release reset and every PointerState
+    // entity is already None and hidden (ordinary PlayState::Playing with no visible UI
+    // buttons), walking the full UiStack and building cursor/place maps cannot change any
+    // PointerState.
+    if nvf_assets::gate_idle_systems()
+        && to_reset.is_empty()
+        && !states.iter().any(|(e, s)| {
+            *s != PointerState::None
+                || nodes.get(e).ok().and_then(|n| n.3).is_some_and(|v| v.get())
+        })
+    {
+        return;
+    }
     if platform.as_ref().is_some_and(|g| !g.allows_actions()) {
         to_reset.clear(); places.clear();
         for (_, mut state) in &mut states { state.set_if_neq(PointerState::None); }

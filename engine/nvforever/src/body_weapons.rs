@@ -79,7 +79,8 @@ use nvf_assets::model::ModelCtx;
 use nvf_play::combat::Combat;
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
-use std::collections::{BTreeMap, HashSet};
+use bevy::platform::collections::HashSet;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 pub struct BodyWeaponsPlugin;
@@ -91,7 +92,7 @@ impl Plugin for BodyWeaponsPlugin {
             // Its muzzle may follow a frame late: no order against `npc_combat::fight`, whose
             // place in the schedule other fights depend on (an edge here changed combat-violet).
             .add_systems(Update, place_muzzles)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

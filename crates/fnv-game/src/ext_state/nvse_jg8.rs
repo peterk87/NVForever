@@ -1,10 +1,10 @@
 //! What `nvse_jg8` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// The events of this batch's handlers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,7 +61,7 @@ pub struct Jg8State {
     /// The wait menu was opened as a sleep (the engine sets it as it opens the menu).
     pub sleep_menu: bool,
     /// TuneRadioRef's stations, by radio reference.
-    pub radio_tuned: HashMap<FormId, FormId>,
+    pub radio_tuned: FormMap<FormId>,
 }
 
 impl Game<'_> {

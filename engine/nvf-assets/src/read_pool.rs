@@ -46,8 +46,18 @@ pub fn read_pool() -> &'static TaskPool {
         let aid = std::env::var("NVF_PLAY_TEST_READ_THREADS").ok();
         let threads = thread_count(aid.as_deref(), available_parallelism());
         bevy::log::info!("read pool threads: {threads}");
-        TaskPoolBuilder::new().num_threads(threads).thread_name("NVF Read Pool".to_string()).build()
+        TaskPoolBuilder::new().num_threads(threads).thread_name("NVF Read Pool".to_string()).on_thread_spawn(crate::give_way).build()
     })
+}
+
+/// Spawn actor work (an actor's parts, skeleton, textures, FaceGen files and offsets, clip
+/// sets) on the read pool, ahead of the streaming reads still waiting for their turns
+/// [design, perf round 4 A4: the pool has one thread on a 4-core machine, and a crossing's
+/// cell jobs held an actor's reads behind them; a second thread measured worse]. Spawned on
+/// the pool directly: a streaming read without a turn is parked and not in the pool's queue
+/// (see [`spawn_at`]), so this waits only for the one that runs.
+pub fn spawn_urgent<T: Send + 'static>(future: impl Future<Output = T> + Send + 'static) -> Task<T> {
+    read_pool().spawn(future)
 }
 
 /// The pool's size: the test aid's value if it is a number above 0, otherwise a quarter of
@@ -785,7 +795,8 @@ mod tests {
     #[test]
     fn wakers_let_go_of_are_handed_back() {
         struct Nothing;
-        // A waker that is not Waker::noop(), so the two can be told apart.
+        // Give the two tasks distinct identities and compare each with the exact
+        // waker we passed. Separate noop() expressions need not share a vtable.
         #[allow(clippy::manual_noop_waker)]
         impl std::task::Wake for Nothing {
             fn wake(self: std::sync::Arc<Self>) {}
@@ -800,9 +811,10 @@ mod tests {
         assert!(!begun && replaced.is_none(), "nothing kept before");
         let (_, replaced) = q.begin(b, &first);
         assert!(replaced.is_none(), "the same waker is kept");
-        let (_, replaced) = q.begin(b, Waker::noop());
+        let second = Waker::from(std::sync::Arc::new(Nothing));
+        let (_, replaced) = q.begin(b, &second);
         assert!(replaced.is_some_and(|w| w.will_wake(&first)), "the first waker handed back");
-        assert!(q.give_up(b).is_some_and(|w| w.is_some_and(|w| w.will_wake(Waker::noop()))), "the waker it held");
+        assert!(q.give_up(b).is_some_and(|w| w.is_some_and(|w| w.will_wake(&second))), "the waker it held");
     }
 
     #[test]

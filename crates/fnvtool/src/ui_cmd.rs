@@ -207,7 +207,7 @@ fn tree_json(ui: &Ui, t: TileId) -> Value {
     let tile = ui.tile(t);
     let mut traits = Map::new();
     for tr in &tile.traits {
-        traits.insert(tr.name.clone(), value_json(&tr.value));
+        traits.insert(tr.name.to_string(), value_json(&tr.value));
     }
     json!({
         "kind": tile.kind,

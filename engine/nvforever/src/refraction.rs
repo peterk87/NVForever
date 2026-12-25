@@ -10,8 +10,9 @@
 use bevy::prelude::*;
 use nvf_assets::NifMaterial;
 
-/// Seconds between counts.
-const EVERY: f32 = 0.1;
+/// Seconds between counts (a diagnostic for the exit report: each count walks every mesh;
+/// it was 0.1 s, a full walk every 6-7 frames).
+const EVERY: f32 = 1.0;
 
 #[derive(Resource, Default)]
 struct Counts {
@@ -25,7 +26,7 @@ pub struct RefractionPlugin;
 
 impl Plugin for RefractionPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Counts>().add_systems(PostUpdate, count).add_systems(Last, report);
+        app.init_resource::<Counts>().add_systems(PostUpdate, count).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

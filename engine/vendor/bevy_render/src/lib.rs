@@ -41,6 +41,7 @@ pub mod camera;
 pub mod combined_bind_group;
 pub mod diagnostic;
 pub mod erased_render_asset;
+pub mod nvf_quiet;
 pub mod error_handler;
 pub mod extract_component {
     pub type ExtractComponentPlugin<C, F = ()> =
@@ -400,6 +401,19 @@ pub fn startup_pipeline_cache_key(app: &App) -> Option<Option<String>> {
     }
     Some(world.get_resource::<renderer::RenderDevice>().zip(world.get_resource::<RenderAdapterInfo>())
         .and_then(|(device, info)| key(device, info)))
+}
+
+/// The startup adapter's PCI vendor id before the render worlds are populated.
+/// `None` means initialization is still pending. `Some(None)` means there is
+/// no adapter or renderer. This never waits on graphics initialization.
+pub fn startup_adapter_vendor(app: &App) -> Option<Option<u32>> {
+    let world = app.world();
+    if let Some(future) = world.get_resource::<FutureRenderResources>() {
+        let resources = future.try_lock().ok()?;
+        let resources = resources.as_ref()?;
+        return Some(Some(resources.2.vendor));
+    }
+    Some(world.get_resource::<RenderAdapterInfo>().map(|info| info.vendor))
 }
 
 impl Plugin for RenderPlugin {

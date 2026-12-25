@@ -79,7 +79,7 @@ use bevy::window::{PrimaryWindow, WindowResized};
 use fnv_world::cell_of;
 use nvf_play::RefVisual;
 use bevy::camera::primitives::Aabb;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 mod clouds;
 pub(crate) use clouds::MIRROR_CLOUD_LAYER;
@@ -89,8 +89,22 @@ pub(crate) use clouds::ReflectedClouds;
 /// (which would otherwise sample the texture it renders into).
 pub const WATER_LAYER: usize = 1;
 
-/// The reflection texture's size relative to the window.
+/// The reflection texture's size relative to the window (legacy full-cost path).
 const SCALE: u32 = 2;
+
+/// Lighter water reflection camera (B10): quarter-res render target, no `Transmissive3d`
+/// copy (`ScreenSpaceTransmission { steps: 0 }`), coarser light cluster grid (`FixedZ`
+/// 256 / 8 slices), and grass omitted via [`crate::grass::GRASS_LAYER`]. Read once from
+/// `NVF_REFLECTION_LIGHT` (default ON; `=0` restores half-res reflection with grass,
+/// default transmission copy, and default cluster grid).
+pub fn reflection_light_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_REFLECTION_LIGHT").map_or(true, |v| v.trim() != "0"))
+}
+
+fn reflection_scale() -> u32 {
+    if reflection_light_enabled() { 4 } else { SCALE }
+}
 
 /// Cells (in grid steps from the camera's cell) searched for the water to reflect in.
 const SEARCH: i32 = 2;
@@ -182,15 +196,22 @@ impl Plugin for ReflectionPlugin {
 }
 
 fn texture_size(window: &Window) -> Extent3d {
+    let scale = reflection_scale();
     Extent3d {
-        width: (window.physical_width() / SCALE).max(1),
-        height: (window.physical_height() / SCALE).max(1),
+        width: (window.physical_width() / scale).max(1),
+        height: (window.physical_height() / scale).max(1),
         depth_or_array_layers: 1,
     }
 }
 
 fn setup_reflection(mut commands: Commands, mut images: ResMut<Assets<Image>>, window: Query<&Window, With<PrimaryWindow>>) {
-    let size = window.single().map(texture_size).unwrap_or(Extent3d { width: 640, height: 400, depth_or_array_layers: 1 });
+    let light = reflection_light_enabled();
+    let fallback = if light {
+        Extent3d { width: 320, height: 200, depth_or_array_layers: 1 }
+    } else {
+        Extent3d { width: 640, height: 400, depth_or_array_layers: 1 }
+    };
+    let size = window.single().map(texture_size).unwrap_or(fallback);
     // Linear HDR, not tonemapped: the water shader mixes it with lit colours and
     // tonemaps the result.
     let mut image = Image::new_uninit(
@@ -201,7 +222,17 @@ fn setup_reflection(mut commands: Commands, mut images: ResMut<Assets<Image>>, w
     );
     image.texture_descriptor.usage |= TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = images.add(image);
-    commands.spawn((
+    // The world without the water, and the player's seen body. Not the first-person
+    // arms, weapon and Pip-Boy (`sky::ARMS_LAYER`): they float before the eye, and
+    // mirrored they hung over the reflected scenery. Keep the flat sky until the
+    // mirror's own volume has rendered and the mirror can draw its dome. With
+    // `NVF_REFLECTION_LIGHT` on (default), grass (`grass::GRASS_LAYER`) is also omitted.
+    let layers = if light {
+        RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER, MIRROR_CLOUD_LAYER])
+    } else {
+        RenderLayers::from_layers(&[0, crate::grass::GRASS_LAYER, crate::sky::BODY_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER, MIRROR_CLOUD_LAYER])
+    };
+    let mut cam = commands.spawn((
         Name::new("Reflection camera"),
         ReflectionCamera,
         Camera3d::default(),
@@ -215,14 +246,25 @@ fn setup_reflection(mut commands: Commands, mut images: ResMut<Assets<Image>>, w
         bevy::core_pipeline::prepass::DepthPrepass,
         Projection::Perspective(PerspectiveProjection::default()),
         crate::sky::initial_fog(),
-        // The world without the water, and the player's seen body. Not the first-person
-        // arms, weapon and Pip-Boy (`sky::ARMS_LAYER`): they float before the eye, and
-        // mirrored they hung over the reflected scenery. Keep the flat sky until the
-        // mirror's own volume has rendered and the mirror can draw its dome.
-        RenderLayers::from_layers(&[0, crate::sky::BODY_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER, MIRROR_CLOUD_LAYER]),
+        layers,
         // On the current seamless doors place's slot (place_layers.rs).
         crate::place_layers::SlotAware,
     ));
+    if light {
+        // Keep `ScreenSpaceTransmission` attached so `VIEW_TRANSMISSION_TEXTURE` stays set
+        // (zero extra pipeline variants), with `steps: 0` so Bevy skips allocating/copying
+        // the transmission texture (shaders guard `textureDimensions.x <= 1u`), and use a
+        // coarse light cluster grid for the quarter-res reflection target.
+        cam.insert((
+            bevy::pbr::ScreenSpaceTransmission { steps: 0, ..default() },
+            bevy::light::cluster::ClusterConfig::FixedZ {
+                total: 256,
+                z_slices: 8,
+                z_config: bevy::light::cluster::ClusterZConfig::default(),
+                dynamic_resizing: true,
+            },
+        ));
+    }
     commands.insert_resource(Reflection { image });
 }
 
@@ -531,6 +573,18 @@ fn water_on_screen(
     })
 }
 
+/// Nearest-first prefix already resolved at this height. Keep the tail lazy:
+/// stopping on the first visible cell must not start new landscape reads.
+pub(crate) struct WaterScan {
+    world: u32,
+    centre: (i32, i32),
+    height: u32,
+    loaded: Vec<(i32, i32)>,
+    planes: Vec<(i32, i32)>,
+    remaining: std::vec::IntoIter<(i32, i32)>,
+    wet: Vec<((i32, i32), [Vec3; 4])>,
+}
+
 /// [`water_on_screen`]'s cells: the nearest loaded (`loaded`) or distant-water cell whose
 /// water at height `h` ([`drawn_surface`]) has its wet part in view.
 fn cell_water_on_screen(
@@ -543,18 +597,37 @@ fn cell_water_on_screen(
 ) -> Option<SeenWater> {
     // Nearest first, so the water named is the same every run (the maps' order is not).
     let g = bevy_to_game(cam);
-    let cells = nearest_first(loaded.keys().copied().chain(dw.plane_cells()), cell_of(g.x, g.y));
-    for c in cells {
-        let Some((height, _)) = drawn_surface(world, loaded, dw, c) else { continue };
-        if (height - h).abs() > SAME_HEIGHT {
-            continue;
+    let centre = cell_of(g.x, g.y);
+    // Compare the actual keys, not counts or a hash. A different iteration order
+    // merely costs one rebuild. DistantWater drops this on clear or a surface rewrite.
+    let mut scan = dw.scan.take().filter(|s| {
+        s.world == world.world && s.centre == centre && s.height == h.to_bits()
+            && s.loaded.iter().copied().eq(loaded.keys().copied())
+            && s.planes.iter().copied().eq(dw.plane_cells())
+    }).unwrap_or_else(|| {
+        let loaded: Vec<_> = loaded.keys().copied().collect();
+        let planes: Vec<_> = dw.plane_cells().collect();
+        let cells = nearest_first(loaded.iter().chain(&planes).copied(), centre);
+        Box::new(WaterScan { world: world.world, centre, height: h.to_bits(), loaded, planes, remaining: cells.into_iter(), wet: Vec::new() })
+    });
+    // The camera still clips every candidate anew, even when only its pitch changed.
+    let seen = scan.wet.iter().find(|(_, quad)| polygon_in_view(clip_from_world, quad)).map(|&(c, _)| c).or_else(|| {
+        for c in scan.remaining.by_ref() {
+            let Some((height, _)) = drawn_surface(world, loaded, dw, c) else { continue };
+            if (height - h).abs() > SAME_HEIGHT {
+                continue;
+            }
+            let Some(wet) = dw.wet_area(world, c) else { continue };
+            let quad = wet_quad(wet, height);
+            scan.wet.push((c, quad));
+            if polygon_in_view(clip_from_world, &quad) {
+                return Some(c);
+            }
         }
-        let Some(wet) = dw.wet_area(world, c) else { continue };
-        if polygon_in_view(clip_from_world, &wet_quad(wet, height)) {
-            return Some(SeenWater::Cell(c));
-        }
-    }
-    None
+        None
+    });
+    dw.scan = Some(scan);
+    seen.map(SeenWater::Cell)
 }
 
 /// The nearest placed water object (to `cam`, Bevy space; the lower FormID on a tie) that
@@ -943,7 +1016,7 @@ mod tests {
     use fnv_esm::{LoadOrder, Plugin as EsmPlugin, Schema};
     use fnv_world::index::{Cell, Worldspace};
     use nvf_assets::{GameData, ModelCache, NifMaterial, TextureCache};
-    use std::collections::{HashMap, HashSet};
+    use bevy::platform::collections::{HashMap, HashSet};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::LazyLock;
@@ -1626,7 +1699,8 @@ mod tests {
         };
         assert_eq!(resize(&mut app), vec![AssetEvent::Modified { id: material.id() }]);
         let resized = app.world().resource::<Assets<Image>>().get(&image).unwrap().texture_descriptor.size;
-        assert_eq!((resized.width, resized.height), (640, 360));
+        let expected = if reflection_light_enabled() { (320, 180) } else { (640, 360) };
+        assert_eq!((resized.width, resized.height), expected);
         assert!(resize(&mut app).is_empty(), "the same size again: nothing to rebind");
     }
 
@@ -1642,6 +1716,34 @@ mod tests {
         index.worldspaces.insert(2, ws);
         index
     });
+
+    #[test]
+    fn a_warm_water_scan_follows_the_view_height_and_same_size_cell_swaps() {
+        let world = WorldData {
+            lo: &LOAD_ORDER,
+            schema: &SCHEMA,
+            index: &NO_LOD_INDEX,
+            world: 2,
+            persistent_by_grid: HashMap::new(),
+            imposters: &IMPOSTERS,
+            weather_regions: &[],
+            dropped_plugins: Vec::new(),
+        };
+        let eye = game_point(Vec3::new(2048.0, 2048.0, 300.0));
+        let mut dw = DistantWater::default();
+        let mut scan = |cell, pitch, h| {
+            let loaded = HashMap::from([(cell, Entity::PLACEHOLDER)]);
+            cell_water_on_screen(&world, &loaded, &mut dw, view(eye, pitch), h, eye)
+        };
+        let seen = Some(SeenWater::Cell((0, 0)));
+        assert_eq!(scan((0, 0), -80.0, 100.0), seen);
+        assert_eq!(scan((0, 0), 80.0, 100.0), None);
+        assert_eq!(scan((0, 0), -80.0, 100.0), seen);
+        assert_eq!(scan((0, 0), -80.0, 200.0), None);
+        assert_eq!(scan((0, 0), -80.0, 100.0), seen);
+        assert_eq!(scan((1, 0), -80.0, 100.0), None);
+        assert_eq!(scan((0, 0), -80.0, 100.0), seen);
+    }
 
     /// In a world flagged No LOD Water a loaded cell still draws its water, so it is
     /// reflected in and its wet part counts as on screen ([`cell_water_on_screen`]: review

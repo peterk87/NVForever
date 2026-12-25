@@ -45,7 +45,7 @@ use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use nvf_assets::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// How fast the credits roll, interface units (the screen is 960 high) a second [design].
 pub const SPEED: f32 = 60.0;
@@ -300,9 +300,24 @@ pub fn start(credits: &mut Credits, data: Option<&GameData>, images: &mut Assets
 
 pub struct CreditsPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CreditsExtraSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CreditsRollSet;
+
 impl Plugin for CreditsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Credits>().init_resource::<ExtraCredits>().add_systems(Update, (sync_extra, roll).chain());
+        app.init_resource::<Credits>()
+            .init_resource::<ExtraCredits>()
+            .add_systems(Update, (sync_extra.in_set(CreditsExtraSet), roll.in_set(CreditsRollSet)).chain());
+        nvf_assets::gate_set(app, Update, CreditsExtraSet, resource_changed::<ExtraCredits>);
+        nvf_assets::gate_set(app, Update, CreditsRollSet, |c: Res<Credits>, mut was: Local<bool>| {
+            let on = c.open || c.root.is_some();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

@@ -319,6 +319,42 @@ fn same_layout(kept: &EntityHashMap<Kept>, now: &[Lit]) -> bool {
         })
 }
 
+/// The cached map and the camera slice that selected its casters go together.
+/// Detect a large move (including a turn), or a size change such as leaving a
+/// scope. Compare to the last draw of each map, not to the preceding frame.
+fn refresh_moved(mut mask: u32, main: Entity, kept: &EntityHashMap<Kept>, lights: &[Lit], fraction: f32) -> u32 {
+    for (light, now, _) in lights {
+        let Some(current) = now.cascades.get(&main) else { continue };
+        let Some(drawn) = kept.get(light).and_then(|k| k.cascades.cascades.get(&main)) else { continue };
+        for (i, (a, b)) in drawn.iter().zip(current).enumerate().take(32) {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let shift = b.world_from_cascade.w_axis.truncate() - a.world_from_cascade.w_axis.truncate();
+            // The orthographic x scale is 2 / diameter. Compare displacement
+            // and diameter change as fractions of the diameter at the last draw.
+            let scale = a.clip_from_cascade.x_axis.x;
+            let next_scale = b.clip_from_cascade.x_axis.x;
+            if (scale - next_scale).abs() > fraction * next_scale
+                || shift.length_squared() * scale * scale > 4.0 * fraction * fraction
+            {
+                mask &= !(1 << i);
+            }
+        }
+    }
+    mask
+}
+
+/// Optional trial. Fraction of the map width, in percent. Zero or unset keeps
+/// the current staggered schedule.
+fn refresh_fraction() -> Option<f32> {
+    static LIMIT: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let percent = std::env::var("NVF_SHADOW_DRIFT_PCT").ok()?.parse::<f32>().ok()?;
+        (percent > 0.0 && percent <= 100.0).then_some(percent * 0.01)
+    })
+}
+
 /// Whether the cascades are drawn on a staggered schedule with the switch off (test aid
 /// `NVF_PLAY_TEST_SHADOW_STAGGER=0` draws every cascade every frame).
 fn staggered() -> bool {
@@ -526,6 +562,11 @@ pub(crate) fn hold_cascades(
     let mut mask = held_mask(schedule, *frame, count);
     if mask != 0 && !(same_maps && same_layout(&kept, &lights)) {
         mask = 0;
+    }
+    if mask != 0 {
+        if let (Some((camera, ..)), Some(fraction)) = (main, refresh_fraction()) {
+            mask = refresh_moved(mask, camera, &kept, &lights, fraction);
+        }
     }
     if mask == 0 {
         kept.clear();
@@ -740,6 +781,29 @@ mod tests {
         world.insert_resource(sky);
         set_performance(&mut world, false);
         assert_eq!(world.resource::<SkyState>().shadow_layout, CascadeLayout::Quality);
+    }
+
+    #[test]
+    fn a_held_map_tracks_its_own_last_draw_and_size() {
+        let light = Entity::from_raw_u32(11).unwrap();
+        let view = Entity::from_raw_u32(12).unwrap();
+        let mut previous = cascades(view, 3);
+        for c in previous.cascades.get_mut(&view).unwrap() {
+            c.world_from_cascade = Mat4::IDENTITY;
+            c.clip_from_cascade = Mat4::from_scale(Vec3::splat(0.002));
+            c.texel_size = 1.0;
+        }
+        let mut kept = EntityHashMap::default();
+        kept.insert(light, Kept::new(&previous, None));
+        let mut now = previous.clone();
+        let c = now.cascades.get_mut(&view).unwrap();
+        c[0].world_from_cascade.w_axis.x += 18.0;
+        c[1].world_from_cascade.w_axis.y -= 21.0;
+        c[2].clip_from_cascade.x_axis.x /= 1.03;
+        let lights = [(light, &now, None)];
+        assert_eq!(refresh_moved(7, view, &kept, &lights, 0.02), 1);
+        assert_eq!(refresh_moved(7, view, &kept, &lights, 0.04), 7);
+        assert_eq!(refresh_moved(0, view, &kept, &lights, 0.01), 0);
     }
 
     #[test]

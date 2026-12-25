@@ -1073,7 +1073,7 @@ fn nif_fragment(
     @if(PIPBOY_SCREEN && VERTEX_UVS_A) let screen_dy = dpdy(screen_uv);
     // Holes (nif_material.rs "Holes"): 1 in the edge band, 0 elsewhere.
     var holes_band = 0.0;
-    @if(VERTEX_UVS_A) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {
+    @if(VERTEX_UVS_A && (!NVF_OPAQUE_NO_DISCARD || NVF_HOLES)) if surface.holes.x >= 0.0 && surface.holes.x < 255.0 {
         let h = holes_alpha(in.instance_index, in.uv) * 255.0;
         let cut_out = (surface.holes.z > 0.5);
         if select((h >= surface.holes.x), (h < surface.holes.x), cut_out) {
@@ -1428,6 +1428,9 @@ fn nif_fragment(
     @if(REFRACT) if pbr_input.material.base_color.a < surface.alpha_cut {
         discard;
     }
+    @if(REFRACT) if textureDimensions(view_transmission_texture).x <= 1u {
+        discard;
+    }
     @if(REFRACT) let shifted = clamp(frag_coord_to_uv(in.position.xy) + vec2(tilt.x, -tilt.y) * surface.refraction, vec2(0.0), vec2(1.0));
     @if(REFRACT) var refracted: FragmentOutput;
     @if(REFRACT) refracted.color = vec4(textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(shifted), 0.0).rgb, 1.0);
@@ -1442,7 +1445,7 @@ fn nif_fragment(
     // samples the prepass wrote.
     @if(PREPASS_COVERAGE) let prepass_alpha = pbr_input.material.base_color.a;
     pbr_input.material.base_color.a *= falloff;
-    if pbr_input.material.base_color.a < surface.alpha_cut {
+    @if(!NVF_OPAQUE_NO_DISCARD || NVF_ALPHA_CUT) if pbr_input.material.base_color.a < surface.alpha_cut {
         discard;
     }
     // Alpha-tested shape in a multisampled view (nif_material.rs `soft_edges`): the share
@@ -1681,8 +1684,9 @@ fn nif_fragment(
         }
         // Bevy's ambient specular, with the same inputs as in apply_pbr_lighting and
         // bevy_pbr::ambient::ambient_light (no lightmaps are used here). Not under Physical
-        // lighting, which keeps the physical specular image-based light.
-        @if(!NVF_PHYSICAL_PBR) {
+        // lighting, which keeps the physical specular image-based light, and skipped when
+        // NVF_NO_AMBIENT_SPEC omits adding it inside apply_pbr_lighting.
+        @if(!NVF_PHYSICAL_PBR && !NVF_NO_AMBIENT_SPEC) {
             let m = pbr_input.material;
             let F0 = calculate_F0(m.base_color.rgb, m.metallic, m.reflectance);
             let NdotV = max(dot(pbr_input.N, pbr_input.V), 0.0001);
@@ -1818,7 +1822,7 @@ fn nif_fragment(
             }
         }
     }
-    @if(!PREPASS_PIPELINE) out.color = vec4(mix(out.color.rgb, surface.holes_edge.rgb, holes_band), out.color.a);
+    @if(!PREPASS_PIPELINE && (!NVF_OPAQUE_NO_DISCARD || NVF_HOLES)) out.color = vec4(mix(out.color.rgb, surface.holes_edge.rgb, holes_band), out.color.a);
     // Physical lighting: a blended unlit colour is scaled before the fog and tonemapping
     // (the original-look order scales it after them, below).
     @if(!PREPASS_PIPELINE && !BLEND_MULTIPLY && NVF_PHYSICAL_PBR) let blend_mode = pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS;
@@ -1873,7 +1877,10 @@ fn nif_fragment(
         } else {
             fogged = max(fogged, vec3(0.0));
         }
-        @if(!ADD_LINEAR) let behind = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(frag_coord_to_uv(in.position.xy)), 0.0).rgb;
+        @if(!ADD_LINEAR) var behind = vec3(0.0);
+        @if(!ADD_LINEAR) if textureDimensions(view_transmission_texture).x > 1u {
+            behind = textureSampleLevel(view_transmission_texture, view_transmission_sampler, transmission_uv(frag_coord_to_uv(in.position.xy)), 0.0).rgb;
+        }
         @if(!ADD_LINEAR && !NVF_ADD_SHOW_COPY) out.color = vec4(add_display(fogged, add_a, behind), 0.0);
         // The developer aid NVF_ADD_DISPLAY=copy (nif_material.rs `AddDisplayAid`, #6248): the
         // copy of the frame read above in place of the frame, at alpha 1 (the premultiplied

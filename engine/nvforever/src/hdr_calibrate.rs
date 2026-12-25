@@ -117,7 +117,13 @@ impl Calibration {
 pub fn add(app: &mut App) {
     app.init_resource::<Calibration>()
         .add_systems(PreUpdate, clear_form_over.run_if(resource_exists::<FormOver>))
-        .add_systems(Update, (test_aid, open, keys, clicks, draw).chain().run_if(resource_exists::<FormOver>));
+        .add_systems(Update, (nvf_play::aid_systems(test_aid, &["NVF_PLAY_TEST_HDR_CALIBRATE"]), nvf_assets::gated((open, keys, clicks, draw).chain(), wanted)).chain().run_if(resource_exists::<FormOver>));
+}
+
+/// Whether the calibration is asked for, up or to be drawn, or keys were typed (which are not
+/// kept for the next time it opens).
+fn wanted(asked: Option<Res<Asked>>, c: Res<Calibration>, typed: Res<Messages<KeyboardInput>>) -> bool {
+    asked.is_some() || c.step != Step::Closed || c.dirty || !typed.is_empty()
 }
 
 fn clear_form_over(mut c: ResMut<Calibration>, mut over: ResMut<FormOver>) {

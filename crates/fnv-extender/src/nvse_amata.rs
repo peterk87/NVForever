@@ -230,8 +230,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
         "getitemrefcurrenthealth" => {
             let r = subject.unwrap_or(FormId(0));
             let (item, cond) = match g.temp_item(r) {
-                Some((c, it)) => {
-                    let cond = g.world.inventory_mut(c).ok().and_then(|inv| inv.groups().find(|(i, _, _)| *i == it).map(|(_, e, _)| e.condition_or_whole())).unwrap_or(1.0);
+                Some((_, it)) => {
+                    // NVFIM patch: the reference's own group of units.
+                    let cond = g.temp_group(r).map(|e| e.condition_or_whole()).unwrap_or(1.0);
                     (it, f64::from(cond))
                 }
                 None => (base(g, r), 1.0),

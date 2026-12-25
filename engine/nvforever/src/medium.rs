@@ -1460,7 +1460,7 @@ impl Plugin for MediumPlugin {
             )
             .add_systems(PostUpdate, hold_loading_screen.after(follow_medium));
         #[cfg(any(test, debug_assertions, feature = "dev-aids"))]
-        app.add_systems(Update, turn_aid.run_if(|| TURN.is_some()));
+        app.add_systems(Update, bevy::ecs::schedule::nvf_only_if(TURN.is_some(), turn_aid));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         reflection::install(render_app);
         let (a, b, c, d) = (gate.clone(), gate.clone(), gate.clone(), gate.clone());
@@ -4836,9 +4836,9 @@ mod tests {
                         let sum: f32 = weights.iter().sum();
                         assert!(weights.iter().all(|&w| (0.0..=1.0).contains(&w)) && weights[4] > 0.0, "side {side} {texel}: {weights:?}");
                         if side > 1 {
-                            let once: std::collections::HashSet<UVec2> = casts.iter().copied().collect();
+                            let once: bevy::platform::collections::HashSet<UVec2> = casts.iter().copied().collect();
                             let counted: Vec<UVec2> = casts.iter().zip(&weights).filter(|(_, w)| **w > 0.0).map(|(c, _)| *c).collect();
-                            assert_eq!((counted.len(), counted.iter().copied().collect::<std::collections::HashSet<_>>()), (once.len(), once), "side {side} {texel}: each ray once");
+                            assert_eq!((counted.len(), counted.iter().copied().collect::<bevy::platform::collections::HashSet<_>>()), (once.len(), once), "side {side} {texel}: each ray once");
                         }
                         assert!((weights.iter().map(|w| w / sum).sum::<f32>() - 1.0).abs() < 1e-6);
                         if side == 1 {

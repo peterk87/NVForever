@@ -127,6 +127,11 @@ impl Game<'_> {
         let Some(base) = crate::functions::base_of(self, r) else {
             return false;
         };
+        // actor_base_with prefers a direct actor over any leveled list, and
+        // this group never follows the actor's template.
+        if let Some(def) = self.data.actors.get(&base) {
+            return def.sig == *b"NPC_";
+        }
         self.template_source(base, r, |_| false).is_some_and(|(_, def)| def.sig == *b"NPC_")
     }
 

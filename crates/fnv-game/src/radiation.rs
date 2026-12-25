@@ -45,6 +45,7 @@
 //!   another actor is 0 [documented: GECK wiki GetRadiationLevelAlt, the vanilla function
 //!   "would only return a value when called on the player"].
 
+use fnv_sim::form::FormMap;
 use crate::actor_values::RAD_RESISTANCE;
 use crate::aid::{value_change, RAD_LEVEL};
 use crate::combat::setting;
@@ -54,7 +55,7 @@ use crate::game::Game;
 use fnv_sim::refs::RefTable;
 use fnv_sim::FormId;
 use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 /// The highest Rad Resistance that counts, percent [hypothesis: as Damage Resistance's
 /// 85 % cap].
@@ -176,8 +177,8 @@ pub struct Exposure {
 
 /// The markers of the placed references, by the space they are in (the worldspace of an
 /// exterior cell, else the interior cell).
-pub fn markers(refs: &RefTable) -> HashMap<FormId, Vec<RadMarker>> {
-    let mut out: HashMap<FormId, Vec<RadMarker>> = HashMap::new();
+pub fn markers(refs: &RefTable) -> FormMap<Vec<RadMarker>> {
+    let mut out: FormMap<Vec<RadMarker>> = Default::default();
     for (&id, p) in &refs.refs {
         let (Some(level), Some(cell)) = (p.radiation, p.cell) else { continue };
         if level <= 0.0 {

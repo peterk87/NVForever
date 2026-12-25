@@ -381,7 +381,13 @@ impl Plugin for LockpickPlugin {
         #[cfg(target_os = "android")]
         app.add_systems(
             Update,
-            (run_aid, open, (touch::input, keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
+            (
+                crate::aid_systems(run_aid, &["NVF_PLAY_TEST_LOCKPICK"]).in_set(LockpickAidSet),
+                open.in_set(LockpickOpenSet),
+                ((touch::input, keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
+                    .chain()
+                    .in_set(LockpickActiveSet),
+            )
                 .chain()
                 .after(crate::menu::open_menus)
                 .in_set(PlaySet::Ui),
@@ -390,17 +396,42 @@ impl Plugin for LockpickPlugin {
         #[cfg(not(target_os = "android"))]
         app.add_systems(
             Update,
-            (run_aid, open, (keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
+            (
+                crate::aid_systems(run_aid, &["NVF_PLAY_TEST_LOCKPICK"]).in_set(LockpickAidSet),
+                open.in_set(LockpickOpenSet),
+                ((keys, stick::input, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), pointer, screen::draw, screen::draw_debug, screen::fade)
+                    .chain()
+                    .in_set(LockpickActiveSet),
+            )
                 .chain()
                 .after(crate::menu::open_menus)
                 .in_set(PlaySet::Ui),
         )
         .add_systems(OnExit(PlayState::Menu), close);
+        nvf_assets::gate_set(app, Update, LockpickAidSet, |a: Res<LockpickAid>| !a.steps.is_empty());
+        nvf_assets::gate_set(app, Update, LockpickOpenSet, |m: Res<Messages<OpenLockpick>>, p: Res<PracticeLock>| !m.is_empty() || p.0.is_some());
+        nvf_assets::gate_set(app, Update, LockpickActiveSet, lockpick_drawn);
         app
             // The help box's scrolling, for every menu that shows it.
             .add_systems(Update, help::scroll.in_set(PlaySet::Ui))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct LockpickAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct LockpickOpenSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct LockpickActiveSet;
+
+fn lockpick_drawn(s: Res<LockpickScreen>, mut was: Local<bool>) -> bool {
+    let on = s.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 fn run_aid(time: AidTime, mut aid: ResMut<LockpickAid>, mut open: MessageWriter<OpenLockpick>, mut input: MessageWriter<LockpickInput>) {

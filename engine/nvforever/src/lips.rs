@@ -30,7 +30,14 @@
 //!   from a mesh of its own whose positions are rewritten when the weights change
 //!   (normals are kept as they are); it gets its own meshes back when it is let go.
 //!   Speakers without a rig — creatures, robots, talking activators, the unseen — are
-//!   skipped, with a log line.
+//!   skipped, with a log line. [`drive`] works out the weights every frame; a face no
+//!   camera can see keeps the meshes it has, and [`write_faces`] writes them for the
+//!   weights of the moment in the frame that sees it (`nvf_assets::morph::MorphViews`;
+//!   `NVF_MORPH_IN_VIEW=0` writes every face wherever it is) [design].
+//! - **Bones.** Only three systems touch a bone's `Transform`, each marked `[bones]`:
+//!   [`turn_heads`] writes the head bone after the frame's animation, [`untouch`] puts it
+//!   back at the start of the next frame, and [`check_heads`] reads whether the turn was
+//!   still there when transforms were propagated.
 //!
 //! - **The console** (docs/design/console.md): `temo` (ToggleEmotions) leaves out every
 //!   expression and mood, a line's emotion and those asked through [`FaceMorphs`]
@@ -41,18 +48,22 @@
 //! a `lip summary:` and a `face idle summary:` at the end. `--no-lip` turns it all off,
 //! `--no-face-idle` the faces between lines only.
 
+use fnv_sim::form::FormMap;
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
+use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
 use fnv_actor::records::FaceGen;
 use fnv_actor::tri::{label_aliases, Tri};
 use fnv_actor::Appearance;
 use fnv_sim::FormId;
 use fnv_voice::lip::{channel, Lip, CHANNELS, CHANNEL_NAMES, PHONEMES};
 use nvf_assets::actor::{PartUse, SpawnedActor};
+use nvf_assets::morph::{Bounds, MorphEyes, MorphViews, Put, VertexWriter, MORPH_COUNTS};
 use nvf_assets::GameData;
 use nvf_play::voice::{sound_position, VoiceState};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::f32::consts::PI;
 use std::sync::Arc;
 
@@ -599,13 +610,46 @@ struct Face {
     rigged: Vec<Entity>,
     shapes: Vec<Moving>,
     head: Option<HeadBone>,
-    /// The weights last written to the meshes.
+    /// The weights the face shows, written to the meshes when it is in view.
     last: Weights,
+    /// Whether the meshes may show something else than `last` (then [`write_faces`] writes
+    /// them once a camera may see the face).
+    unwritten: bool,
+    /// Of this frame's change of `last`: how many of its meshes it moves (for the counts).
+    moved: u32,
     idle: IdleFace,
     /// The head turn wanted this frame (identity: none).
     turn: Quat,
     /// A test aid's held weights.
     held: Option<Weights>,
+}
+
+impl Face {
+    /// Show `w` from now on; the meshes follow at the next [`Self::write`].
+    fn show(&mut self, w: Weights) {
+        self.moved = self.shapes.iter().filter(|m| shape_changed(&m.morphs, &self.last, &w)).count() as u32;
+        self.last = w;
+        self.unwritten = true;
+    }
+
+    /// Bring the meshes to what the face shows; how many were written.
+    /// `put` gives the positions to a shape's mesh and says whether it could.
+    fn write(&mut self, mut put: impl FnMut(&Moving, Vec<[f32; 3]>) -> bool) -> u32 {
+        let w = self.last;
+        let mut written = 0;
+        for m in &mut self.shapes {
+            // Only the shapes whose own morphs moved (`get_mut` alone marks a mesh changed).
+            if !shape_changed(&m.morphs, &m.shown, &w) {
+                continue;
+            }
+            if put(m, morphed(&m.base, &m.morphs, &w)) {
+                m.shown = w;
+                written += 1;
+            }
+        }
+        (self.unwritten, self.moved) = (false, 0);
+        written
+    }
 }
 
 /// A response being animated on one speaker.
@@ -658,7 +702,7 @@ const RIG_WAIT_SECONDS: f64 = 1.5;
 /// Whether a response's speaker without a face rig is looked for again next frame: for
 /// [`RIG_WAIT_SECONDS`] from the first look at that response (`unrigged` keeps it), then
 /// the response is skipped and forgotten.
-fn wait_for_rig(unrigged: &mut HashMap<FormId, (String, f64, f64)>, speaker: FormId, path: &str, started_at: f64, now: f64) -> bool {
+fn wait_for_rig(unrigged: &mut FormMap<(String, f64, f64)>, speaker: FormId, path: &str, started_at: f64, now: f64) -> bool {
     let since = match unrigged.get(&speaker) {
         Some((p, t, since)) if p == path && *t == started_at => *since,
         _ => {
@@ -673,6 +717,83 @@ fn wait_for_rig(unrigged: &mut HashMap<FormId, (String, f64, f64)>, speaker: For
     false
 }
 
+/// `NVF_LIPS_WORKER=0` reads and parses `.tri` and `.lip` files synchronously on the main
+/// thread, as before.
+fn lips_worker_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_LIPS_WORKER").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Outcome of reading and parsing a FaceGen `.tri` file on a worker thread.
+enum TriLoad {
+    Missing,
+    Parsed(Tri),
+    Failed(String),
+}
+
+/// Outcome of reading and parsing a `.lip` file on a worker thread.
+enum LipLoad {
+    Missing,
+    Parsed(Arc<Lip>),
+    Failed(String),
+}
+
+/// Stage of a speaking response waiting for its `.lip` file, its speaker's rig, or its
+/// `.tri` files before [`Speaking`] starts.
+enum PendingLipState {
+    /// Reading and parsing the `.lip` file on `IoTaskPool`.
+    Reading(Task<LipLoad>),
+    /// `.lip` is parsed; waiting for the speaker's rig (`RIG_WAIT_SECONDS`) or its `.tri`
+    /// files on `nvf_assets::read_pool`.
+    Ready(Arc<Lip>),
+}
+
+struct PendingLip {
+    path: String,
+    lip_path: String,
+    started_at: f64,
+    /// Previous [`Speaking`] entry of this speaker, preserved so `emotion_from` continues
+    /// smoothly when a new response follows one with the same emotion.
+    before: Option<Speaking>,
+    state: PendingLipState,
+}
+
+/// Outcome of [`ensure_face`]: ready with `(shapes, morphs)`, waiting on a worker to
+/// finish reading `.tri` files, or finished with no morphable shapes.
+enum FaceReady {
+    Ready(usize, usize),
+    Pending,
+    Empty,
+}
+
+fn read_tri(data: &GameData, path: &str) -> TriLoad {
+    let Some(bytes) = data.vfs.exists(path).then(|| data.read(path)).flatten() else {
+        return TriLoad::Missing;
+    };
+    match Tri::parse(&bytes) {
+        Ok(t) => TriLoad::Parsed(t),
+        Err(e) => TriLoad::Failed(e.to_string()),
+    }
+}
+
+fn read_lip(bank: &fnv_voice::VoiceBank, lip_path: &str) -> LipLoad {
+    let Some(bytes) = bank.read(lip_path) else {
+        return LipLoad::Missing;
+    };
+    match Lip::parse(&bytes) {
+        Ok(l) => LipLoad::Parsed(Arc::new(l)),
+        Err(e) => LipLoad::Failed(e.to_string()),
+    }
+}
+
+/// Drop pending `.lip` tasks whose response is no longer being spoken (stopped, cut, or
+/// replaced by another response).
+fn retain_pending_lips(pending: &mut FormMap<PendingLip>, spoken: &[(FormId, String, f64, f64, f64, FormId, usize)]) {
+    pending.retain(|speaker, p| {
+        spoken.iter().any(|(s, path, started_at, ..)| s == speaker && path == &p.path && *started_at == p.started_at)
+    });
+}
+
 #[derive(Resource)]
 pub struct LipState {
     pub enabled: bool,
@@ -681,14 +802,19 @@ pub struct LipState {
     /// The faces between lines (`--no-face-idle` turns them off).
     pub idle: bool,
     tris: HashMap<String, Option<Arc<Tri>>>,
+    /// `.tri` files currently being read and parsed on `nvf_assets::read_pool`.
+    tri_tasks: HashMap<String, Task<TriLoad>>,
     faces: HashMap<u32, Face>,
-    speaking: HashMap<FormId, Speaking>,
+    speaking: FormMap<Speaking>,
+    /// Speaking responses waiting for their `.lip` file (on `IoTaskPool`), their speaker's
+    /// rig, or their `.tri` files before starting.
+    pending_lips: FormMap<PendingLip>,
     /// (speaker, path, start) of the response last looked at per speaker, animated or
     /// skipped, so that each is handled and logged once.
-    seen: HashMap<FormId, (String, f64)>,
+    seen: FormMap<(String, f64)>,
     /// Speakers of a response just started with no face rig drawn yet: (path, start, real
     /// time of the first look), looked for again for [`RIG_WAIT_SECONDS`].
-    unrigged: HashMap<FormId, (String, f64, f64)>,
+    unrigged: FormMap<(String, f64, f64)>,
     /// The head bones turned this frame: (node, rotation before, rotation written).
     written_heads: Vec<(Entity, Quat, Quat)>,
     hold: Option<Weights>,
@@ -719,6 +845,9 @@ pub struct LipState {
     talk_glances: u64,
     look_aways: u64,
     logged_near: usize,
+    /// Meshes are written by [`write_faces`], for faces in view only; off, by [`drive`]
+    /// for every face (`NVF_MORPH_IN_VIEW=0`).
+    in_view_only: bool,
 }
 
 impl LipState {
@@ -734,10 +863,12 @@ impl LipState {
             emotions_off: false,
             idle,
             tris: HashMap::new(),
+            tri_tasks: HashMap::new(),
             faces: HashMap::new(),
-            speaking: HashMap::new(),
-            seen: HashMap::new(),
-            unrigged: HashMap::new(),
+            speaking: Default::default(),
+            pending_lips: Default::default(),
+            seen: Default::default(),
+            unrigged: Default::default(),
             written_heads: Vec::new(),
             hold,
             animated: 0,
@@ -757,23 +888,72 @@ impl LipState {
             talk_glances: 0,
             look_aways: 0,
             logged_near: 0,
+            in_view_only: nvf_assets::morph::in_view_from_env(),
         }
     }
 
     fn tri(&mut self, data: &GameData, path: &str) -> Option<Arc<Tri>> {
         self.tris
             .entry(path.to_string())
-            .or_insert_with(|| {
-                let bytes = data.vfs.exists(path).then(|| data.read(path)).flatten()?;
-                match Tri::parse(&bytes) {
-                    Ok(t) => Some(Arc::new(t)),
-                    Err(e) => {
-                        warn!("lip: {path}: {e}");
-                        None
-                    }
+            .or_insert_with(|| match read_tri(data, path) {
+                TriLoad::Missing => None,
+                TriLoad::Parsed(t) => Some(Arc::new(t)),
+                TriLoad::Failed(e) => {
+                    warn!("lip: {path}: {e}");
+                    None
                 }
             })
             .clone()
+    }
+
+    /// Drain finished `.tri` worker tasks into [`Self::tris`].
+    fn collect_tris(&mut self) {
+        if self.tri_tasks.is_empty() {
+            return;
+        }
+        let mut done = Vec::new();
+        self.tri_tasks.retain(|path, task| match check_ready(task) {
+            Some(res) => {
+                done.push((path.clone(), res));
+                false
+            }
+            None => true,
+        });
+        for (path, res) in done {
+            let tri = match res {
+                TriLoad::Missing => None,
+                TriLoad::Parsed(t) => Some(Arc::new(t)),
+                TriLoad::Failed(e) => {
+                    warn!("lip: {path}: {e}");
+                    None
+                }
+            };
+            self.tris.insert(path, tri);
+        }
+    }
+
+    /// Queue any uncached `.tri` files of `rig` on `nvf_assets::read_pool`. Returns `true`
+    /// when every `.tri` file of `rig` is already cached in [`Self::tris`].
+    fn request_rig_tris(&mut self, data: &GameData, rig: &LipRig) -> bool {
+        let mut all_ready = true;
+        for s in &rig.shapes {
+            let path = sibling(&s.model, "tri");
+            if self.tris.contains_key(&path) {
+                continue;
+            }
+            if !data.vfs.exists(&path) {
+                self.tris.insert(path, None);
+                continue;
+            }
+            all_ready = false;
+            if self.tri_tasks.contains_key(&path) {
+                continue;
+            }
+            let (data, task_path) = (data.clone(), path.clone());
+            let task = nvf_assets::read_pool::spawn_urgent(async move { read_tri(&data, &task_path) });
+            self.tri_tasks.insert(path, task);
+        }
+        all_ready
     }
 }
 
@@ -815,7 +995,11 @@ fn prepare(st: &mut LipState, rig: &LipRig, world: &ActorWorld, data: &GameData,
         mesh.asset_usage = RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD;
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, base.clone());
         count += morphs.len();
-        out.push(Moving { entity: s.entity, rest: s.rest.clone(), mesh: meshes.add(mesh), base, morphs, shown: [0.0; SLOTS] });
+        let mesh = meshes.add(mesh);
+        // It replaces a head part already drawn: upload it the frame it is made, not
+        // behind a streaming backlog (the face went missing for seconds after a load).
+        bevy::render::render_asset::nvf_prepare_at_once(mesh.id());
+        out.push(Moving { entity: s.entity, rest: s.rest.clone(), mesh, base, morphs, shown: [0.0; SLOTS] });
     }
     (out, count)
 }
@@ -829,13 +1013,20 @@ fn head_bone(rig: &ActorRig) -> Option<HeadBone> {
 }
 
 /// Give an actor a moving face if it has none: its shapes on meshes of their own.
-/// Returns the number of shapes and morphs, or `None` when it has nothing to move.
+/// When `NVF_LIPS_WORKER` is on, returns [`FaceReady::Pending`] while any uncached `.tri`
+/// file of `rig` is still being read and parsed on `nvf_assets::read_pool`; mesh
+/// preparation itself runs on the main thread once the `.tri` files are ready.
 #[allow(clippy::too_many_arguments)]
-fn ensure_face(st: &mut LipState, commands: &mut Commands, root: Entity, actor: &ActorRig, rig: &LipRig, world: &ActorWorld, data: &GameData, meshes: &mut Assets<Mesh>, now: f64) -> Option<(usize, usize)> {
+fn ensure_face(st: &mut LipState, commands: &mut Commands, root: Entity, actor: &ActorRig, rig: &LipRig, world: &ActorWorld, data: &GameData, meshes: &mut Assets<Mesh>, now: f64) -> FaceReady {
     if let Some(f) = st.faces.get(&actor.reference) {
         if f.root == root {
-            return Some((f.shapes.len(), f.shapes.iter().map(|m| m.morphs.len()).sum()));
+            return FaceReady::Ready(f.shapes.len(), f.shapes.iter().map(|m| m.morphs.len()).sum());
         }
+    }
+    if lips_worker_enabled() && !st.request_rig_tris(data, rig) {
+        return FaceReady::Pending;
+    }
+    if st.faces.get(&actor.reference).is_some_and(|f| f.root != root) {
         // The actor was drawn again: let the old face go.
         if let Some(old) = st.faces.remove(&actor.reference) {
             restore(commands, meshes, &old.shapes);
@@ -843,13 +1034,13 @@ fn ensure_face(st: &mut LipState, commands: &mut Commands, root: Entity, actor: 
     }
     let (shapes, morphs) = prepare(st, rig, world, data, meshes);
     if shapes.is_empty() {
-        return None;
+        return FaceReady::Empty;
     }
     draw_moving(commands, &shapes);
     let n = shapes.len();
-    let face = Face { root, rigged: rig.shapes.iter().map(|s| s.entity).collect(), shapes, head: head_bone(actor), last: [0.0; SLOTS], idle: IdleFace::new(actor.reference, now), turn: Quat::IDENTITY, held: None };
+    let face = Face { root, rigged: rig.shapes.iter().map(|s| s.entity).collect(), shapes, head: head_bone(actor), last: [0.0; SLOTS], unwritten: false, moved: 0, idle: IdleFace::new(actor.reference, now), turn: Quat::IDENTITY, held: None };
     st.faces.insert(actor.reference, face);
-    Some((n, morphs))
+    FaceReady::Ready(n, morphs)
 }
 
 /// Draw the shapes from the meshes their face moves.
@@ -868,6 +1059,10 @@ fn follow_rigs(st: &mut LipState, commands: &mut Commands, rigs: &Rigs, world: &
     let changed: Vec<(u32, Entity)> = st.faces.iter().filter(|(_, f)| rigs.get(f.root).is_ok_and(|r| !r.2.is_of(&f.rigged))).map(|(&reference, f)| (reference, f.root)).collect();
     for (reference, root) in changed {
         let Ok((_, _, rig, ..)) = rigs.get(root) else { continue };
+        // The new parts' morphs are read on a worker thread first, as a new face's are.
+        if lips_worker_enabled() && !st.request_rig_tris(data, rig) {
+            continue;
+        }
         let (shapes, _) = prepare(st, rig, world, data, meshes);
         if shapes.is_empty() {
             let_go(st, commands, meshes, reference);
@@ -965,6 +1160,7 @@ fn drive(
     talk: Option<Res<crate::dialogue_look::Looks>>,
 ) {
     let st = &mut *state;
+    st.collect_tris();
     let Some(world) = world else { return };
     let now = real.elapsed_secs_f64();
     let clock = game.elapsed_secs_f64();
@@ -974,7 +1170,7 @@ fn drive(
             if st.faces.get(&actor.reference).is_some_and(|f| f.root == root) {
                 continue;
             }
-            if let Some((shapes, morphs)) = ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock) {
+            if let FaceReady::Ready(shapes, morphs) = ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock) {
                 info!("lip test: holding the given weights on {shapes} shapes ({morphs} morphs) of an actor");
             }
             if let Some(f) = st.faces.get_mut(&actor.reference) {
@@ -984,6 +1180,7 @@ fn drive(
     } else if !st.enabled {
         // Switched on again, a response still being said is taken up where it is.
         st.seen.clear();
+        st.pending_lips.clear();
         if st.speaking.is_empty() && st.faces.is_empty() {
             return;
         }
@@ -998,50 +1195,128 @@ fn drive(
     } else {
         Vec::new()
     };
+    retain_pending_lips(&mut st.pending_lips, &spoken);
 
-    // Responses that started: animate them, or say why not.
+    // Responses that started: read their `.lip` (and `.tri`) files on workers when enabled,
+    // then animate them or say why not.
     for (speaker, path, started_at, ends_at, _, info, response) in &spoken {
         if st.seen.get(speaker).is_some_and(|(p, t)| p == path && t == started_at) {
             continue;
         }
-        st.seen.insert(*speaker, (path.clone(), *started_at));
-        let before = st.speaking.remove(speaker);
-        let lip_path = fnv_voice::lip::lip_path(path);
         let who = script.as_ref().and_then(|s| s.rt.as_ref()).map_or_else(|| format!("{:08X}", speaker.0), |rt| rt.game.data.name(*speaker));
-        let lip = voice.bank.as_ref().and_then(|b| b.read(&lip_path)).map(|bytes| Lip::parse(&bytes));
-        let lip = match lip {
-            Some(Ok(l)) => Arc::new(l),
-            Some(Err(e)) => {
-                st.skipped += 1;
-                info!("lip: skipped {lip_path}: {e}");
+        if !st.pending_lips.contains_key(speaker) {
+            let before = st.speaking.remove(speaker);
+            let lip_path = fnv_voice::lip::lip_path(path);
+            if lips_worker_enabled() {
+                let Some(bank) = voice.bank.as_ref().filter(|b| b.vfs().exists(&lip_path)) else {
+                    st.seen.insert(*speaker, (path.clone(), *started_at));
+                    st.skipped += 1;
+                    info!("lip: skipped {lip_path}: no such file (speaker {who})");
+                    continue;
+                };
+                // Overlap `.tri` reading on `read_pool` with `.lip` reading on `IoTaskPool`.
+                if let Some((_, _, rig, ..)) = rigs.iter().find(|r| r.1.reference == speaker.0) {
+                    st.request_rig_tris(&data, rig);
+                }
+                let bank = bank.clone();
+                let task_path = lip_path.clone();
+                let task = IoTaskPool::get_or_init(TaskPool::default).spawn(async move { read_lip(&bank, &task_path) });
+                st.pending_lips.insert(
+                    *speaker,
+                    PendingLip { path: path.clone(), lip_path, started_at: *started_at, before, state: PendingLipState::Reading(task) },
+                );
                 continue;
+            } else {
+                let loaded = match voice.bank.as_ref() {
+                    Some(bank) => read_lip(bank, &lip_path),
+                    None => LipLoad::Missing,
+                };
+                match loaded {
+                    LipLoad::Parsed(lip) => {
+                        st.pending_lips.insert(
+                            *speaker,
+                            PendingLip { path: path.clone(), lip_path, started_at: *started_at, before, state: PendingLipState::Ready(lip) },
+                        );
+                    }
+                    LipLoad::Failed(e) => {
+                        st.seen.insert(*speaker, (path.clone(), *started_at));
+                        st.skipped += 1;
+                        info!("lip: skipped {lip_path}: {e}");
+                        continue;
+                    }
+                    LipLoad::Missing => {
+                        st.seen.insert(*speaker, (path.clone(), *started_at));
+                        st.skipped += 1;
+                        info!("lip: skipped {lip_path}: no such file (speaker {who})");
+                        continue;
+                    }
+                }
             }
-            None => {
-                st.skipped += 1;
-                info!("lip: skipped {lip_path}: no such file (speaker {who})");
-                continue;
-            }
+        }
+        let read_done = match st.pending_lips.get_mut(speaker).map(|p| &mut p.state) {
+            Some(PendingLipState::Reading(task)) => match check_ready(task) {
+                Some(res) => Some(res),
+                None => continue,
+            },
+            Some(PendingLipState::Ready(_)) => None,
+            None => continue,
         };
+        if let Some(res) = read_done {
+            match res {
+                LipLoad::Parsed(lip) => {
+                    if let Some(p) = st.pending_lips.get_mut(speaker) {
+                        p.state = PendingLipState::Ready(lip);
+                    }
+                }
+                LipLoad::Failed(e) => {
+                    let lip_path = st.pending_lips.remove(speaker).map_or_else(|| fnv_voice::lip::lip_path(path), |p| p.lip_path);
+                    st.seen.insert(*speaker, (path.clone(), *started_at));
+                    st.skipped += 1;
+                    info!("lip: skipped {lip_path}: {e}");
+                    continue;
+                }
+                LipLoad::Missing => {
+                    let lip_path = st.pending_lips.remove(speaker).map_or_else(|| fnv_voice::lip::lip_path(path), |p| p.lip_path);
+                    st.seen.insert(*speaker, (path.clone(), *started_at));
+                    st.skipped += 1;
+                    info!("lip: skipped {lip_path}: no such file (speaker {who})");
+                    continue;
+                }
+            }
+        }
         let Some((root, actor, rig, ..)) = rigs.iter().find(|r| r.1.reference == speaker.0) else {
             // An actor the script that started the conversation enabled in the same frame
             // is drawn a few frames later (#2616): its face is looked for again for a
             // moment, and its mouth then follows the line from where the sound is.
             if wait_for_rig(&mut st.unrigged, *speaker, path, *started_at, now) {
-                st.seen.remove(speaker);
                 continue;
             }
+            let lip_path = st.pending_lips.remove(speaker).map_or_else(|| fnv_voice::lip::lip_path(path), |p| p.lip_path);
+            st.seen.insert(*speaker, (path.clone(), *started_at));
             st.skipped += 1;
             info!("lip: skipped {lip_path}: speaker {who} has no face rig here (a creature, a robot, an activator, or not drawn)");
             continue;
         };
+        let (shapes, morphs) = match ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock) {
+            FaceReady::Ready(shapes, morphs) => (shapes, morphs),
+            FaceReady::Pending => continue,
+            FaceReady::Empty => {
+                let lip_path = st.pending_lips.remove(speaker).map_or_else(|| fnv_voice::lip::lip_path(path), |p| p.lip_path);
+                if let Some((_, _, since)) = st.unrigged.remove(speaker) {
+                    info!("lip: speaker {who} drawn {:.2} s after its response started: its face follows {lip_path} from there", now - since);
+                }
+                st.seen.insert(*speaker, (path.clone(), *started_at));
+                st.skipped += 1;
+                info!("lip: skipped {lip_path}: speaker {who} has no shape with morphs");
+                continue;
+            }
+        };
+        let Some(pending) = st.pending_lips.remove(speaker) else { continue };
+        let PendingLip { lip_path, before, state: PendingLipState::Ready(lip), .. } = pending else { continue };
         if let Some((_, _, since)) = st.unrigged.remove(speaker) {
             info!("lip: speaker {who} drawn {:.2} s after its response started: its face follows {lip_path} from there", now - since);
         }
-        let Some((shapes, morphs)) = ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock) else {
-            st.skipped += 1;
-            info!("lip: skipped {lip_path}: speaker {who} has no shape with morphs");
-            continue;
-        };
+        st.seen.insert(*speaker, (path.clone(), *started_at));
         st.animated += 1;
         let tracks = lip.active_channels();
         let (turn, [p, r, y]) = largest_turn(&lip);
@@ -1115,7 +1390,7 @@ fn drive(
     // A speaker drawn again while it speaks (its cell reloaded) gets its face back.
     for (root, actor, rig, ..) in &rigs {
         if st.speaking.contains_key(&FormId(actor.reference)) && st.faces.get(&actor.reference).is_none_or(|f| f.root != root) {
-            ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock);
+            let _ = ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock);
         }
     }
 
@@ -1126,7 +1401,7 @@ fn drive(
         if let Some(cam) = cam {
             for (root, actor, rig, g, .., m) in &rigs {
                 if m.is_some_and(|m| !m.is_empty()) && g.translation().distance(cam) <= IDLE_RELEASE {
-                    ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock);
+                    let _ = ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock);
                 }
             }
         }
@@ -1139,7 +1414,7 @@ fn drive(
                     continue;
                 }
                 near += 1;
-                if ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock).is_some() {
+                if matches!(ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock), FaceReady::Ready(..)) {
                     st.idle_actors.insert(actor.reference);
                 }
             }
@@ -1230,16 +1505,13 @@ fn drive(
         if !(changed || (rest_now && !was_rest)) {
             continue;
         }
-        face.last = w;
-        for m in &mut face.shapes {
-            // Only the shapes whose own morphs moved (`get_mut` alone marks a mesh changed).
-            if !shape_changed(&m.morphs, &m.shown, &w) {
-                continue;
-            }
-            if let Some(mut mesh) = meshes.get_mut(&m.mesh) {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, morphed(&m.base, &m.morphs, &w));
-                m.shown = w;
-            }
+        face.show(w);
+        if !st.in_view_only {
+            face.write(|m, positions| {
+                let Some(mut mesh) = meshes.get_mut(&m.mesh) else { return false };
+                mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+                true
+            });
         }
     }
     for r in gone {
@@ -1247,7 +1519,42 @@ fn drive(
     }
 }
 
-/// Turn the speakers' heads by their `.lip` head channels, on top of what the frame's
+/// How far from the head bone a face, its hair and its hat reach (game units, generous:
+/// a head is about 25 high) [design].
+const HEAD_REACH: f32 = 64.0;
+
+/// Write the faces some camera may see whose weights changed since their meshes were last
+/// written; the others wait, their weights going on. After the frame's transforms and
+/// frusta, before the asset events: the frame that turns to a face draws it as it is now.
+fn write_faces(mut state: ResMut<LipState>, mut writer: VertexWriter, mut drawn: Query<Bounds>, bones: Query<&GlobalTransform>, views: MorphViews, mut eyes: Local<MorphEyes>) {
+    // Most frames no face changed, or there is none: nothing to find out then.
+    if !state.faces.values().any(|f| f.unwritten) {
+        return;
+    }
+    views.read(&mut eyes);
+    let (mut written, mut left) = (0, 0);
+    for face in state.faces.values_mut().filter(|f| f.unwritten) {
+        // Without a head bone the face's place is not known: written.
+        let at = face.head.as_ref().and_then(|h| bones.get(h.node).ok());
+        if at.is_none_or(|g| eyes.may_see(g.translation_vec3a(), HEAD_REACH)) {
+            written += face.write(|m, positions| match writer.put(m.mesh.id(), positions) {
+                Put::Not => false,
+                Put::Changed => true,
+                Put::InPlace(new) => {
+                    if let Ok(bounds) = drawn.get_mut(m.entity) {
+                        bounds.put(new);
+                    }
+                    true
+                }
+            });
+        } else {
+            left += std::mem::take(&mut face.moved);
+        }
+    }
+    MORPH_COUNTS.add(written, left);
+}
+
+/// [bones] Turn the speakers' heads by their `.lip` head channels, on top of what the frame's
 /// animation, head tracking and a conversation wrote to the bone.
 fn turn_heads(mut state: ResMut<LipState>, mut transforms: Query<&mut Transform>) {
     let st = &mut *state;
@@ -1263,7 +1570,7 @@ fn turn_heads(mut state: ResMut<LipState>, mut transforms: Query<&mut Transform>
     }
 }
 
-/// Before transforms are propagated: whether the head turns written this frame are still
+/// [bones] Before transforms are propagated: whether the head turns written this frame are still
 /// on the bones, so that a system posing the head after `turn_heads` shows in the summary.
 fn check_heads(mut state: ResMut<LipState>, transforms: Query<&Transform>) {
     let st = &mut *state;
@@ -1275,7 +1582,7 @@ fn check_heads(mut state: ResMut<LipState>, transforms: Query<&Transform>) {
     }
 }
 
-/// At the start of a frame: take last frame's head turns off again where nothing posed
+/// [bones] At the start of a frame: take last frame's head turns off again where nothing posed
 /// the bone since, so the systems that turn heads never take them for animation.
 fn untouch(mut state: ResMut<LipState>, mut transforms: Query<&mut Transform>) {
     for (node, base, written) in state.written_heads.drain(..) {
@@ -1445,7 +1752,14 @@ impl Plugin for LipsPlugin {
             )
             .add_systems(Update, mfg.before(drive))
             .add_systems(PostUpdate, check_heads.before(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(
+                PostUpdate,
+                write_faces
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .after(bevy::camera::visibility::VisibilitySystems::UpdateFrusta)
+                    .before(bevy::asset::AssetEventSystems),
+            )
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         match std::env::var("NVF_FACE_TEST_MORPHS").map(|v| parse_face_test(&v)) {
             Ok(Ok(m)) => {
                 app.insert_resource(FaceTest(m)).add_systems(Update, face_test.before(drive));
@@ -1475,6 +1789,13 @@ pub(crate) mod test_faces {
 
     pub(crate) fn drive_once(app: &mut App) {
         app.world_mut().run_system_once(drive).unwrap();
+        // Once more for every face whose files are still being read on a worker thread.
+        while !app.world().resource::<LipState>().tri_tasks.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            app.world_mut().run_system_once(drive).unwrap();
+        }
+        // Without a camera every face counts as in view.
+        app.world_mut().run_system_once(write_faces).unwrap();
     }
 
     /// The shapes the faces move now.
@@ -1498,7 +1819,7 @@ mod tests {
     /// frames later; its response waits for the face rig that long, then gives up.
     #[test]
     fn a_speaker_drawn_late_is_waited_for_then_given_up() {
-        let mut un = HashMap::new();
+        let mut un = FormMap::default();
         let (who, path) = (FormId(0x0013_CA6B), "sound/voice/a.ogg");
         assert!(wait_for_rig(&mut un, who, path, 10.0, 10.0), "the first look waits");
         assert!(wait_for_rig(&mut un, who, path, 10.0, 10.0 + RIG_WAIT_SECONDS - 0.01), "still within the wait");
@@ -1967,6 +2288,15 @@ mod tests {
             let now = self.now();
             self.voice().test_say(SPEAKER, LINE, now, seconds);
             self.faces();
+            // The line's `.lip` and the head's `.tri` are read on worker threads: the clock
+            // stands until the face has them.
+            for _ in 0..5000 {
+                if self.app.world().resource::<LipState>().pending_lips.is_empty() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                self.faces();
+            }
         }
 
         /// The face systems of a frame, after the voice's.
@@ -1976,6 +2306,8 @@ mod tests {
             w.run_system_once(untouch).unwrap();
             w.run_system_once(drive).unwrap();
             w.run_system_once(turn_heads).unwrap();
+            // Without a frustum every face counts as in view.
+            w.run_system_once(write_faces).unwrap();
         }
 
         /// A frame of about 1/60 s, never quite the same; `held`: a menu holds the line.
@@ -2092,5 +2424,168 @@ mod tests {
         assert_eq!((w[1], w[16], w[emotion_slot(1).unwrap()]), (1.0, 0.5, 0.3));
         assert!(parse_hold("Nose=1").is_err());
         assert!(parse_hold("Aah").is_err());
+    }
+
+    fn minimal_tri_bytes() -> Vec<u8> {
+        let mut b = b"FRTRI003".to_vec();
+        for x in [3i32, 0, 0, 0, 0, 0, 0, 1, 0, 0] {
+            b.extend(x.to_le_bytes());
+        }
+        b.extend([0u8; 16]);
+        for p in [[0.0f32; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            for c in p {
+                b.extend(c.to_le_bytes());
+            }
+        }
+        let label = "Aah";
+        b.extend((label.len() as i32 + 1).to_le_bytes());
+        b.extend(label.as_bytes());
+        b.push(0);
+        b.extend(0.5f32.to_le_bytes());
+        for d in [[0i16, 0, 0], [0, 0, -4], [0, 0, 0]] {
+            for c in d {
+                b.extend(c.to_le_bytes());
+            }
+        }
+        b
+    }
+
+    #[test]
+    fn collect_tris_stores_parsed_missing_and_failed_worker_results() {
+        let bytes = minimal_tri_bytes();
+        let mut st = LipState::new(true, true, None);
+        st.tri_tasks.insert(
+            "ok.tri".into(),
+            nvf_assets::read_pool::spawn_urgent(async move {
+                match Tri::parse(&bytes) {
+                    Ok(t) => TriLoad::Parsed(t),
+                    Err(e) => TriLoad::Failed(e.to_string()),
+                }
+            }),
+        );
+        st.tri_tasks.insert("missing.tri".into(), nvf_assets::read_pool::spawn_urgent(async { TriLoad::Missing }));
+        st.tri_tasks.insert("bad.tri".into(), nvf_assets::read_pool::spawn_urgent(async { TriLoad::Failed("corrupt".into()) }));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !st.tri_tasks.is_empty() {
+            st.collect_tris();
+            if st.tri_tasks.is_empty() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out collecting tri tasks");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        assert_eq!(st.tris.get("ok.tri").and_then(|t| t.as_ref()).map(|t| t.vertices), Some(3));
+        assert!(matches!(st.tris.get("missing.tri"), Some(None)));
+        assert!(matches!(st.tris.get("bad.tri"), Some(None)));
+    }
+
+    #[test]
+    fn retain_pending_lips_drops_cancelled_and_replaced_responses() {
+        let a = FormId(0x10);
+        let b = FormId(0x20);
+        let make = |path: &str, started_at: f64| PendingLip {
+            path: path.into(),
+            lip_path: fnv_voice::lip::lip_path(path),
+            started_at,
+            before: None,
+            state: PendingLipState::Reading(IoTaskPool::get_or_init(TaskPool::default).spawn(async { LipLoad::Missing })),
+        };
+        let mut pending = FormMap::default();
+        pending.insert(a, make("sound/voice/a.ogg", 10.0));
+        pending.insert(b, make("sound/voice/b.ogg", 20.0));
+
+        // B stopped speaking; A continues the exact same response.
+        retain_pending_lips(&mut pending, &[(a, "sound/voice/a.ogg".into(), 10.0, 12.0, 0.0, FormId(1), 0)]);
+        assert!(pending.contains_key(&a) && !pending.contains_key(&b));
+
+        // A started the same file again (new started_at): old pending is dropped.
+        retain_pending_lips(&mut pending, &[(a, "sound/voice/a.ogg".into(), 15.0, 17.0, 0.0, FormId(1), 0)]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn read_lip_handles_valid_missing_and_corrupt_files() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("sound").join("voice");
+        std::fs::create_dir_all(&dir).unwrap();
+        let sample = lip(-1, vec![frame(&[(0, 0.5)]), frame(&[(0, 0.25)])]);
+        std::fs::write(dir.join("good.lip"), sample.to_bytes()).unwrap();
+        std::fs::write(dir.join("bad.lip"), b"not a lip").unwrap();
+
+        let vfs = Arc::new(fnv_vfs::Vfs::open(temp.path(), &[]).unwrap());
+        let bank = fnv_voice::VoiceBank::new(fnv_voice::VoiceIndex::default(), vfs);
+
+        match read_lip(&bank, r"sound\voice\good.lip") {
+            LipLoad::Parsed(parsed) => assert_eq!(parsed.frames.len(), 2),
+            _ => panic!("expected parsed lip"),
+        }
+        assert!(matches!(read_lip(&bank, r"sound\voice\missing.lip"), LipLoad::Missing));
+        assert!(matches!(read_lip(&bank, r"sound\voice\bad.lip"), LipLoad::Failed(_)));
+    }
+
+    /// A face's meshes are written while some camera may see it and left alone behind the
+    /// camera, its weights going on; the frame that turns to it draws the weights of that
+    /// moment, vertex for vertex as writing every change would have.
+    #[test]
+    fn a_face_out_of_view_is_not_written_and_catches_up_when_seen() {
+        use bevy::camera::primitives::Frustum;
+        use nvf_assets::morph::MorphInView;
+        #[derive(Resource, Default)]
+        struct Touched(u32);
+        let base = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let (lid, jaw) = (channel("BlinkLeft").unwrap(), 0);
+        let morphs: Vec<(usize, Displacement)> = vec![(lid, vec![(1, [0.0, -0.5, 0.0])]), (jaw, vec![(2, [0.0, 0.0, -2.0])])];
+        let blink = |x: f32| weights(&[(lid, x)]);
+        // The frames: which way the camera looks, and the face's weights.
+        let frames = [(0.0, 0.25), (0.0, 0.5), (180.0, 0.75), (180.0, 1.0), (170.0, 0.5), (0.0, 0.5), (0.0, 0.5), (180.0, 0.5), (0.0, 0.5), (0.0, 0.0)];
+        let run = |in_view: bool| {
+            let mut app = App::new();
+            app.add_plugins((bevy::app::TaskPoolPlugin::default(), bevy::asset::AssetPlugin::default()))
+                .init_asset::<Mesh>()
+                .init_resource::<Touched>()
+                .insert_resource(MorphInView(in_view))
+                .insert_resource(LipState::new(true, true, None))
+                .add_systems(PostUpdate, write_faces.before(bevy::asset::AssetEventSystems))
+                .add_systems(Last, |mut ev: MessageReader<AssetEvent<Mesh>>, mut t: ResMut<Touched>| {
+                    t.0 += ev.read().filter(|e| matches!(e, AssetEvent::Modified { .. })).count() as u32;
+                });
+            let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, RenderAssetUsages::all());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, base.clone());
+            let mesh = app.world_mut().resource_mut::<Assets<Mesh>>().add(mesh);
+            let node = app.world_mut().spawn(GlobalTransform::from_translation(Vec3::new(0.0, 0.0, -5000.0))).id();
+            let camera = app.world_mut().spawn(Camera3d::default()).id();
+            let shape = Moving { entity: node, rest: Handle::default(), mesh: mesh.clone(), base: base.clone(), morphs: morphs.clone(), shown: [0.0; SLOTS] };
+            let face = Face {
+                root: node, rigged: Vec::new(), shapes: vec![shape], head: Some(HeadBone { node, bind: Quat::IDENTITY }), last: [0.0; SLOTS],
+                unwritten: false, moved: 0, idle: IdleFace::new(1, 0.0), turn: Quat::IDENTITY, held: None,
+            };
+            app.world_mut().resource_mut::<LipState>().faces.insert(1, face);
+            let mut shown = Vec::new();
+            for (degrees, x) in frames {
+                let place = Transform::from_rotation(Quat::from_rotation_y(f32::to_radians(degrees)));
+                let clip = bevy::math::proj::perspective_infinite_reverse(1.2, 16.0 / 9.0, 5.0) * place.to_matrix().inverse();
+                app.world_mut().entity_mut(camera).insert((GlobalTransform::from(place), Frustum(bevy::shape::ViewFrustum::from_clip_from_world(&clip))));
+                // What `drive` does with a face whose weights changed.
+                let mut st = app.world_mut().resource_mut::<LipState>();
+                let face = st.faces.get_mut(&1).unwrap();
+                if face.last != blink(x) {
+                    face.show(blink(x));
+                }
+                app.update();
+                shown.push(positions(app.world().resource::<Assets<Mesh>>().get(&mesh).unwrap()).unwrap());
+            }
+            (shown, app.world().resource::<Touched>().0)
+        };
+        let ((new, few), (old, all)) = (run(true), run(false));
+        for (i, (degrees, x)) in frames.iter().enumerate() {
+            assert_eq!(old[i], morphed(&base, &morphs, &blink(*x)), "frame {i}");
+            if *degrees == 0.0 {
+                assert_eq!(new[i], old[i], "frame {i}: in view");
+            }
+        }
+        assert_eq!((few, all), (3, 6), "in view: the first two and the last; the face looked at again shows what it showed");
+        assert_eq!(new[3], morphed(&base, &morphs, &blink(0.5)), "behind the camera its mesh waits");
     }
 }

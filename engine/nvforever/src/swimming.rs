@@ -134,15 +134,15 @@ impl Plugin for SwimmingPlugin {
         app.init_resource::<SwimStats>()
             .init_resource::<Swimmers>()
             .add_systems(Update, swim.after(nvf_play::PlaySet::Scripts).before(crate::locomotion::walk_test))
-            .add_systems(Update, pose_watch.after(crate::locomotion::drive).run_if(|| watch_texts().is_some()))
-            .add_systems(Last, report);
+            .add_systems(Update, bevy::ecs::schedule::nvf_only_if(watch_texts().is_some(), pose_watch.after(crate::locomotion::drive)))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
 /// References swimming by another game's word: the co-op players whose own games have them
 /// in the water (`coop.rs` fills it each frame).
 #[derive(Resource, Default)]
-pub struct Swimmers(pub std::collections::HashSet<u32>);
+pub struct Swimmers(pub bevy::platform::collections::HashSet<u32>);
 
 #[derive(Resource, Default)]
 struct SwimStats {
@@ -242,7 +242,7 @@ fn pose_watch(
     phys: Option<Res<PhysState>>,
     actors: Query<(Entity, &ActorRig, &Name, &Locomotion, &BlendPlayer)>,
     stats: Res<SwimStats>,
-    mut last: Local<std::collections::HashMap<Entity, String>>,
+    mut last: Local<bevy::platform::collections::HashMap<Entity, String>>,
 ) {
     let Some((from, texts)) = watch_texts() else { return };
     if time.elapsed_secs() < *from {

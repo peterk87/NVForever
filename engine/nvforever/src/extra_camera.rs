@@ -24,7 +24,7 @@ use nvf_assets::actor::ShapeName;
 use nvf_assets::NifMaterial;
 use nvf_play::script::ScriptState;
 use nvf_play::PlayerCamera;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
@@ -127,13 +127,24 @@ pub(crate) struct ExtraCameraState {
     pub(crate) sync_work_count: u64,
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ExtraCameraSyncSet;
+
+fn extra_camera_active(script: Option<Res<ScriptState>>, state: Res<ExtraCameraState>) -> bool {
+    !state.active.is_empty()
+        || !state.bound_targets.is_empty()
+        || !state.cached_nodes.is_empty()
+        || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| !rt.game.extra_cameras().is_empty())
+}
+
 pub struct ExtraCameraPlugin;
 
 impl Plugin for ExtraCameraPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ExtraCameraState>().add_systems(
             PostUpdate,
-            sync.after(MirrorSystems)
+            sync.in_set(ExtraCameraSyncSet)
+                .after(MirrorSystems)
                 .after(TransformSystems::Propagate)
                 .after(crate::underwater::underwater_fog)
                 .before(VisibilitySystems::UpdateFrusta)
@@ -142,6 +153,7 @@ impl Plugin for ExtraCameraPlugin {
                 .before(SimulationLightSystems::UpdateDirectionalLightCascades)
                 .before(CameraUpdateSystems),
         );
+        nvf_assets::gate_set(app, PostUpdate, ExtraCameraSyncSet, extra_camera_active);
     }
 }
 
@@ -780,7 +792,7 @@ fn sync_game_with_cache(
                     // (avoiding a per-PiP-camera `DepthPrepass` requirement for ForwardDecal) [design].
                     // The weather's flat clouds too while the volumetric clouds take their place in
                     // the main view, as the mirror and the scope's lens (the layer is empty otherwise).
-                    RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
+                    RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::grass::GRASS_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
                     // On the current seamless doors place's slot (place_layers.rs).
                     crate::place_layers::SlotAware,
                     cam_tf,

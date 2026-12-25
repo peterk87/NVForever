@@ -529,8 +529,8 @@ hit wears, and a weapon at zero is broken: docs/spec-notes/combat-rules.md §17.
   Reach; a creature's natural attack uses its attack reach). Each target is hit once
   per swing.
 - Power attack: holding Use starts a power attack whose clip follows the direction
-  moved (standing, forward, back, left, right) and whose damage is that direction's
-  `fDamagePowerAttack…Bonus`. Block (right mouse, already bound) reduces incoming melee
+  moved (standing, forward, back, left, right) and whose damage is
+  `fDamagePowerAttackBonus` in every direction (#7064). Block (right mouse, already bound) reduces incoming melee
   damage and staggers an attacker who hits it.
 - Combos: a press during a swing starts the next at the clip's `a:` key, playing the
   attack group the key names (right, left, right…); built 2026-10-11 in

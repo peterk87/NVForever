@@ -14,6 +14,7 @@
 //! - **Deterministic spatial batch queries** ([`actors_in_radius`], [`refs_in_radius`],
 //!   [`sample_terrain_height`], [`get_biome`]).
 
+use fnv_sim::form::FormMap;
 use crate::bindings::{Bindings, Control, ControlInput, InputDevice};
 use crate::pad::{ActionPads, PadInput};
 use crate::phys::PhysState;
@@ -36,7 +37,7 @@ use fnv_codemod::ScopeEvent;
 use fnv_phys::{BlendOp, ModLayer, ModLayerKey, ScalarLayers};
 use fnv_sim::FormId;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 // ---------------------------------------------------------------------------
@@ -1758,8 +1759,8 @@ pub fn get_biome(
     worldspace: u32,
     pos: [f32; 3],
     weather_regions: &[fnv_world::sky::RegionWeather],
-    region_defs: Option<&HashMap<FormId, fnv_game::data::RegionDef>>,
-    edid_of: Option<&HashMap<FormId, String>>,
+    region_defs: Option<&FormMap<fnv_game::data::RegionDef>>,
+    edid_of: Option<&FormMap<String>>,
 ) -> Option<BiomeInfo> {
     if !pos.iter().all(|v| v.is_finite()) {
         return None;
@@ -2579,7 +2580,7 @@ pub struct ScriptTickPhase2bQueries<'a> {
     phys: &'a std::cell::RefCell<&'a mut PhysState>,
     candidates: &'a [SpatialCandidate],
     worldspace: u32,
-    regions: Option<&'a HashMap<FormId, fnv_game::data::RegionDef>>,
+    regions: Option<&'a FormMap<fnv_game::data::RegionDef>>,
 }
 
 impl<'a> ScriptTickPhase2bQueries<'a> {
@@ -2587,7 +2588,7 @@ impl<'a> ScriptTickPhase2bQueries<'a> {
         phys: &'a std::cell::RefCell<&'a mut PhysState>,
         candidates: &'a [SpatialCandidate],
         worldspace: u32,
-        regions: Option<&'a HashMap<FormId, fnv_game::data::RegionDef>>,
+        regions: Option<&'a FormMap<fnv_game::data::RegionDef>>,
     ) -> Self {
         Self {
             phys,
@@ -3978,7 +3979,7 @@ mod tests {
             areas: vec![vec![[-100.0, -100.0], [100.0, -100.0], [100.0, 100.0], [-100.0, 100.0]]],
             weathers: vec![],
         };
-        let mut defs = HashMap::new();
+        let mut defs = FormMap::default();
         defs.insert(
             FormId(0x000A_0001),
             fnv_game::data::RegionDef {
@@ -3989,7 +3990,7 @@ mod tests {
                 border: false,
             },
         );
-        let mut edids = HashMap::new();
+        let mut edids = FormMap::default();
         edids.insert(FormId(0x000A_0001), "WeatherGoodsprings".to_string());
 
         let biome = get_biome(0x3C, [10.0, 20.0, 0.0], &[rw], Some(&defs), Some(&edids)).expect("inside region");

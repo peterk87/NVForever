@@ -21,7 +21,8 @@ use fnv_codemod::phase2a::{
 use fnv_codemod::ScopeEvent;
 use nvf_assets::actor::LiveSkeleton;
 use nvf_play::codemod_p2a::{Phase2aBridge, MAX_MOD_ASSET_BYTES};
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::limbs::ActorRig;
 use crate::player_body::PlayerBody;

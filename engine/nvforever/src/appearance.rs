@@ -75,7 +75,7 @@ pub(crate) fn face_morphs(g: &Game, actor: FormId) -> Vec<crate::actors::FaceMor
 }
 
 /// Every actor's face morphs the game holds now, for the resolver.
-fn all_faces(g: &Game) -> std::collections::HashMap<u32, Vec<crate::actors::FaceMorph>> {
+fn all_faces(g: &Game) -> bevy::platform::collections::HashMap<u32, Vec<crate::actors::FaceMorph>> {
     g.extra.iter().filter(|(_, e)| !e.face_matches.is_empty()).map(|(r, _)| (r.0, face_morphs(g, *r))).collect()
 }
 
@@ -84,7 +84,7 @@ fn all_faces(g: &Game) -> std::collections::HashMap<u32, Vec<crate::actors::Face
 const RESYNC_FRAMES: u32 = 120;
 
 /// Every change the game holds now, for the resolver.
-fn all_changes(g: &Game) -> std::collections::HashMap<u32, Change> {
+fn all_changes(g: &Game) -> bevy::platform::collections::HashMap<u32, Change> {
     let refs = g.extra.keys().copied().chain(std::iter::once(FormId::PLAYER_REF));
     refs.map(|r| (r.0, change_of(g, r))).filter(|(_, c)| !c.is_none()).collect()
 }
@@ -151,7 +151,7 @@ fn show_changes(
                 *f = faces;
             }
         }
-        let bases: std::collections::HashMap<u32, u32> = rt.game.face_from_base.iter().map(|(t, s)| (t.0, s.0)).collect();
+        let bases: bevy::platform::collections::HashMap<u32, u32> = rt.game.face_from_base.iter().map(|(t, s)| (t.0, s.0)).collect();
         if let Ok(mut b) = aw.face_bases.lock() {
             if *b != bases {
                 info!("appearance: {} NPC bases take another's look (BaseCopyFaceGenFrom)", bases.len());

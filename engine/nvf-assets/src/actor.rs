@@ -47,8 +47,8 @@ use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
 use bevy::prelude::*;
 use fnv_nif::scene::{scene_objects, Decoded, SceneObject};
 use fnv_nif::{NifFile, Value};
-use bevy::tasks::{block_on, futures::check_ready, Task};
-use std::collections::{HashMap, HashSet};
+use bevy::tasks::{block_on, futures::check_ready, IoTaskPool, Task, TaskPool};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod skin_attachment;
@@ -57,6 +57,8 @@ use skin_attachment::SkinAttachment;
 
 #[cfg(test)]
 mod clip_read_tests;
+#[cfg(test)]
+mod skin_matrix_tests;
 
 /// The bone a rigid part without `Prn` hangs from [hypothesis, actors.md §1.2].
 pub const DEFAULT_RIGID_BONE: &str = "Bip01 Head";
@@ -310,8 +312,84 @@ pub struct ActorParts {
     /// ([`ActorCtx::textures_ready`]), by resolved path; and those whose read gave
     /// nothing (so an actor does not wait for them).
     texture_reads: HashMap<String, Task<TextureFiles>>,
-    textures_unread: std::collections::HashSet<String>,
+    /// The same textures decoded on a worker thread instead ([`actor_texture_warm`]):
+    /// whether the colour texture decoded, by resolved path.
+    texture_warms: HashMap<String, Task<bool>>,
+    textures_unread: bevy::platform::collections::HashSet<String>,
     pub failures: Vec<String>,
+}
+
+/// Whether the textures an actor's materials name beyond its parts' own (skin textures,
+/// texture swaps: [`ActorCtx::textures_ready_as`]) are decoded on a worker thread
+/// ([`crate::TextureWarmer`]) rather than only read there and decoded on the main thread
+/// when the actor is drawn (perf round 4, A3: about 2-4 ms of the frame an NPC with a
+/// texture swap was drawn in). `NVF_ACTOR_TEX_WARM=0`: read there, decoded here, as
+/// before; nvforever's read-ahead then lists no texture swaps either. Read once.
+pub fn actor_texture_warm() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NVF_ACTOR_TEX_WARM").map_or(true, |v| v.trim() != "0");
+        if !on {
+            info!("NVF_ACTOR_TEX_WARM=0: actor skin textures are read ahead, decoded when drawn; texture swaps are not read ahead");
+        }
+        on
+    })
+}
+
+/// Whether a skeleton read on a worker thread is prepared there too, with work for it run
+/// right after in the same task ([`ActorCtx::fetch_skeleton_then`]: nvforever's clip set
+/// warm-up), rather than sent back to the main thread's budgeted queue to prepare and then
+/// out to the pool again (perf round 4, A4). `NVF_ACTOR_HOPS=0`: as before. Read once.
+pub fn actor_merged_hops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NVF_ACTOR_HOPS").map_or(true, |v| v.trim() != "0");
+        if !on {
+            info!("NVF_ACTOR_HOPS=0: actor skeletons are prepared on the main thread, clip sets warmed after");
+        }
+        on
+    })
+}
+
+/// Work run on the worker thread that read and prepared a skeleton, right after
+/// ([`ActorCtx::fetch_skeleton_then`]): the game's files, the skeleton's path, the skeleton.
+pub type AfterSkeleton = Box<dyn FnOnce(&GameData, &str, &PreparedSkeleton) + Send>;
+
+/// The role a texture an actor's material names is loaded in ([`ActorCtx::textures_ready_as`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextureRole {
+    /// A base (colour) texture, with the normal map beside it that a skin shape takes
+    /// ([`skin_normal_map`]): a part's given texture, a race's skin.
+    ColourAndBeside,
+    /// A base (colour) texture only: a texture set's slot 0.
+    Colour,
+    /// A normal map: a texture set's slot 1.
+    Normal,
+}
+
+/// Whether animation `.kf` clip background reads run on Bevy's `IoTaskPool` instead
+/// of the bulk NIF/DDS `read_pool` (on 4-core CPUs `read_pool` has 1 thread that gets
+/// saturated for 500+ ms after save load and cell crossings, causing `idles::drive`
+/// and `locomotion::drive` to block in `resolve_clip` behind unrelated mesh/DDS jobs).
+/// Set `NVF_CLIP_IO_POOL=0` to keep clip reads on `read_pool`.
+fn nvf_clip_io_pool() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_CLIP_IO_POOL")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
+fn clip_read_pool() -> &'static TaskPool {
+    if nvf_clip_io_pool() {
+        if let Some(io) = IoTaskPool::try_get() {
+            return io;
+        }
+    }
+    crate::read_pool::read_pool()
 }
 
 /// Why a NIF or KF file was not read when no archive or loose file has it ([`decode`]).
@@ -389,6 +467,8 @@ type TextureFiles = Vec<(String, Vec<u8>)>;
 struct Fetched {
     nif: Nif,
     textures: Vec<(String, Vec<u8>)>,
+    /// A skeleton prepared on the worker too ([`actor_merged_hops`]): `nif` is then empty.
+    skeleton: Option<Result<PreparedSkeleton, String>>,
 }
 
 /// A part prepared on a worker thread: the part (or why not), its meshes, materials and
@@ -405,7 +485,7 @@ fn fetch(data: &GameData, path: &str) -> Fetched {
     let nif = decode(data, path);
     let mut textures = Vec::new();
     if let Ok((file, _, dec)) = &nif {
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = bevy::platform::collections::HashSet::new();
         for (i, b) in file.blocks.iter().enumerate() {
             let Some(Ok(set)) = dec.blocks.get(i).filter(|_| b.type_name == "BSShaderTextureSet") else { continue };
             for t in crate::nif_spawn::text_list(set, "textures").iter().filter(|t| !t.is_empty()) {
@@ -416,7 +496,18 @@ fn fetch(data: &GameData, path: &str) -> Fetched {
             }
         }
     }
-    Fetched { nif, textures }
+    Fetched { nif, textures, skeleton: None }
+}
+
+/// [`fetch`] the skeleton at `path` and prepare it, then run `then` with it (on a worker
+/// thread). A skeleton that cannot be prepared does not run `then` (it is dropped).
+fn fetch_skeleton(data: &GameData, path: &str, then: Option<AfterSkeleton>) -> Fetched {
+    let f = fetch(data, path);
+    let skeleton = crate::guard::guarded(|| prepare_skeleton(f.nif));
+    if let (Ok(skel), Some(then)) = (&skeleton, then) {
+        then(data, path, skel);
+    }
+    Fetched { nif: Err(String::new()), textures: f.textures, skeleton: Some(skeleton) }
 }
 
 impl ActorParts {
@@ -466,7 +557,24 @@ impl ActorParts {
             for (t, bytes) in f.textures {
                 textures.offer(t, bytes, now);
             }
-            self.fetched.insert(path, (f.nif, now));
+            match f.skeleton {
+                // Prepared there: in the cache now, unless prepared here meanwhile.
+                Some(prepared) => {
+                    if !self.skeletons.contains_key(&path) {
+                        let s = match prepared {
+                            Ok(s) => Some(Arc::new(s)),
+                            Err(e) => {
+                                crate::guard::failed(&mut self.failures, "actor file", format!("{path}: {e}"));
+                                None
+                            }
+                        };
+                        self.skeletons.insert(path, s);
+                    }
+                }
+                None => {
+                    self.fetched.insert(path, (f.nif, now));
+                }
+            }
         }
         self.fetched.retain(|_, (_, at)| now - *at < FETCHED_KEEP_SECS);
         let mut read = Vec::new();
@@ -483,6 +591,21 @@ impl ActorParts {
             }
             for (t, bytes) in files {
                 textures.offer(t, bytes, now);
+            }
+        }
+        // Decoded on a worker thread: in the worker list, which the first load takes
+        // (`TextureCache::load_key`). One that did not decode is not waited for again.
+        let mut warmed = Vec::new();
+        self.texture_warms.retain(|path, task| match check_ready(task) {
+            Some(ok) => {
+                warmed.push((path.clone(), ok));
+                false
+            }
+            None => true,
+        });
+        for (path, ok) in warmed {
+            if !ok {
+                self.textures_unread.insert(path);
             }
         }
         // Harvest finished background KF clip prefetches into `self.clips` so subsequent
@@ -514,7 +637,7 @@ impl ActorParts {
             return;
         }
         let (data, job) = (data.clone(), key.clone());
-        let task = crate::read_pool::read_pool().spawn(async move { read_clip(&data, &job) });
+        let task = clip_read_pool().spawn(async move { read_clip(&data, &job) });
         self.clip_reads.insert(key, task);
     }
 
@@ -522,6 +645,18 @@ impl ActorParts {
     /// Polling never waits for the worker or starts a second read.
     pub fn prefetched_clip_ready(&mut self, path: &str) -> bool {
         self.poll_clip(&fnv_vfs::normalize(path))
+    }
+
+    /// Whether every clip of `paths` is here (or known to be missing), those not yet asked
+    /// for being asked for now ([`ActorParts::prefetch_clip`]): what can begin some frames
+    /// later waits for its clips so, instead of reading them on the main thread.
+    pub fn clips_ready<'a>(&mut self, data: &GameData, paths: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut ready = true;
+        for path in paths {
+            self.prefetch_clip(data, path);
+            ready &= self.prefetched_clip_ready(path);
+        }
+        ready
     }
 
     fn poll_clip(&mut self, key: &str) -> bool {
@@ -732,7 +867,7 @@ fn partition_is_cap(cap_shape: bool, flag_clear: bool, body_part: u16) -> bool {
 /// is written once per model and shape, not each time the part is prepared again after a
 /// release).
 fn first_mixed_report(path: &str, block: usize) -> bool {
-    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, usize)>>> = std::sync::OnceLock::new();
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<bevy::platform::collections::HashSet<(String, usize)>>> = std::sync::OnceLock::new();
     SEEN.get_or_init(Default::default).lock().is_ok_and(|mut s| s.insert((path.to_string(), block)))
 }
 
@@ -762,32 +897,42 @@ impl ActorParts {
         keep: crate::release::KeepLimits,
     ) -> (usize, usize) {
         use crate::release::Holders;
+        // Both maps have unique keys. sweep_timed forgets absent keys, so a
+        // live entry can end its idle time without copying the path.
         let own_material = |k: &(String, usize, String)| self.parts.get(&k.0).and_then(|p| p.as_ref()).and_then(|p| p.shapes.get(k.1)).map(|s| &s.material);
-        let entries: Vec<_> = self
+        let entries = self
             .materials
             .iter()
-            .map(|(k, m)| {
+            .filter_map(|(k, m)| {
                 let mut h = Holders::default();
                 h.add(m);
                 if let Some(o) = own_material(k).filter(|o| *o == m) {
                     h.add(o);
                 }
-                (k.clone(), h.held_elsewhere())
-            })
-            .collect();
+                (!h.held_elsewhere()).then(|| (k.clone(), false))
+            });
         let gone = materials.sweep_timed(now, entries, keep.secs, keep.max, |_| None);
         for (k, since) in &gone {
             if let Some(m) = self.materials.remove(k) {
                 hints.note(stores, &m, *since, now);
             }
         }
-        let entries: Vec<_> = self
+        // Count only fallback copies left after dropping old material keys.
+        // Borrow the handles so the index itself adds no strong references.
+        let mut fallback: bevy::platform::collections::HashMap<&str, Vec<&Handle<NifMaterial>>> = Default::default();
+        for (k, m) in &self.materials {
+            let own = self.parts.get(&k.0).and_then(Option::as_ref).and_then(|p| p.shapes.get(k.1));
+            if own.is_some_and(|s| s.material == *m) {
+                fallback.entry(&k.0).or_default().push(m);
+            }
+        }
+        let entries = self
             .parts
             .iter()
             .filter_map(|(k, p)| p.as_ref().map(|p| (k, p)))
-            .map(|(k, p)| {
+            .filter_map(|(k, p)| {
                 if Arc::strong_count(p) > 1 {
-                    return (k.clone(), true);
+                    return None;
                 }
                 let mut h = Holders::default();
                 for s in &p.shapes {
@@ -797,14 +942,13 @@ impl ActorParts {
                         h.add(b);
                     }
                 }
-                for (mk, m) in &self.materials {
-                    if mk.0 == *k && p.shapes.get(mk.1).is_some_and(|s| s.material == *m) {
+                if let Some(copies) = fallback.get(k.as_str()) {
+                    for &m in copies {
                         h.add(m);
                     }
                 }
-                (k.clone(), h.held_elsewhere())
-            })
-            .collect();
+                (!h.held_elsewhere()).then(|| (k.clone(), false))
+            });
         let drop = parts.sweep_timed(now, entries, keep.secs, keep.max, |_| None);
         for (k, since) in &drop {
             if let Some(Some(p)) = self.parts.remove(k) {
@@ -859,7 +1003,7 @@ impl ActorCtx<'_, '_> {
             }
             let mut sink = self.models.deferred();
             let job = key.clone();
-            let task = crate::read_pool::read_pool().spawn(async move {
+            let task = crate::read_pool::spawn_urgent(async move {
                 let mut failures = Vec::new();
                 let nif = decode(sink.data(), &job);
                 let part = crate::guard::guarded(|| prepare_part_into(&mut sink, &job, nif, &mut failures));
@@ -871,12 +1015,37 @@ impl ActorCtx<'_, '_> {
         if !(self.cache.skeletons.contains_key(&key) || self.cache.fetched.contains_key(&key)) {
             ready = false;
             if !self.cache.fetching.contains_key(&key) {
-                let (data, job) = ((*self.models.data).clone(), key.clone());
-                let task = crate::read_pool::read_pool().spawn(async move { fetch(&data, &job) });
-                self.cache.fetching.insert(key, task);
+                self.start_skeleton(key, None);
             }
         }
         ready
+    }
+
+    /// Read the skeleton at `key` (normalised) on a worker thread: prepared there too and
+    /// `then` run with it when [`actor_merged_hops`], else only read and parsed.
+    fn start_skeleton(&mut self, key: String, then: Option<AfterSkeleton>) {
+        let (data, job) = ((*self.models.data).clone(), key.clone());
+        let task = if actor_merged_hops() {
+            crate::read_pool::spawn_urgent(async move { fetch_skeleton(&data, &job, then) })
+        } else {
+            crate::read_pool::spawn_urgent(async move { fetch(&data, &job) })
+        };
+        self.cache.fetching.insert(key, task);
+    }
+
+    /// Start reading the skeleton at `path` on a worker thread, prepared there, and run
+    /// `then` there right after with it ([`actor_merged_hops`]): nvforever's read-ahead
+    /// warms the clip sets an actor of it needs in the same task, rather than waiting for
+    /// the skeleton to come back and be prepared here first (perf round 4, A4). `false`,
+    /// `then` dropped unrun: the merge is off, or the skeleton is read, prepared or being
+    /// read already.
+    pub fn fetch_skeleton_then(&mut self, path: &str, then: AfterSkeleton) -> bool {
+        let key = fnv_vfs::normalize(path);
+        if !actor_merged_hops() || self.cache.part_state(&key) != PartState::Unknown {
+            return false;
+        }
+        self.start_skeleton(key, Some(then));
+        true
     }
 
     /// Whether the textures at the NIF texture paths `paths` are loaded or read ahead, so
@@ -886,21 +1055,55 @@ impl ActorCtx<'_, '_> {
     /// Reading a race's skin texture there cost an NPC 5-6 ms in the frame it was drawn
     /// [observed 2026-11-07, #1429, Sierra Madre lobby].
     pub fn textures_ready<'p>(&mut self, paths: impl IntoIterator<Item = &'p str>) -> bool {
+        self.textures_ready_as(paths.into_iter().map(|p| (p, TextureRole::ColourAndBeside)))
+    }
+
+    /// [`Self::textures_ready`] with each texture's role. With [`actor_texture_warm`] the
+    /// rest are decoded on a worker thread ([`crate::TextureWarmer`]) in the role a material
+    /// asks for them in (colour, normal), so the first material made with one only takes
+    /// the decoded image; otherwise only read there, as before (a colour-only or normal
+    /// texture then reads no normal map beside it).
+    pub fn textures_ready_as<'p>(&mut self, paths: impl IntoIterator<Item = (&'p str, TextureRole)>) -> bool {
+        let warm = actor_texture_warm();
+        let mut warmer: Option<crate::TextureWarmer> = None;
         let mut ready = true;
-        for raw in paths {
+        for (raw, role) in paths {
             let vfs = &self.models.data.vfs;
             let path = crate::texture::resolved_path(raw, |p| vfs.exists(p));
             if !vfs.exists(&path) || self.cache.textures_unread.contains(&path) || self.models.textures.has_or_ahead(&path) {
                 continue;
             }
             ready = false;
-            if self.cache.texture_reads.contains_key(&path) {
+            if self.cache.texture_reads.contains_key(&path) || self.cache.texture_warms.contains_key(&path) {
                 continue;
             }
-            let normal = fnv_vfs::normal_map_beside(&path).filter(|n| vfs.exists(n) && !self.models.textures.has_or_ahead(n));
-            let (data, job) = ((*self.models.data).clone(), path.clone());
-            let task = crate::read_pool::read_pool().spawn(async move { [Some(job), normal].into_iter().flatten().filter_map(|p| data.read(&p).map(|b| (p, b))).collect() });
-            self.cache.texture_reads.insert(path, task);
+            let beside = |p: &str| fnv_vfs::normal_map_beside(p).filter(|_| role == TextureRole::ColourAndBeside);
+            if !warm {
+                let normal = beside(&path).filter(|n| vfs.exists(n) && !self.models.textures.has_or_ahead(n));
+                let (data, job) = ((*self.models.data).clone(), path.clone());
+                let task = crate::read_pool::spawn_urgent(async move { [Some(job), normal].into_iter().flatten().filter_map(|p| data.read(&p).map(|b| (p, b))).collect() });
+                self.cache.texture_reads.insert(path, task);
+                continue;
+            }
+            // As the material asks: its texture path as named, the normal map beside it
+            // as `skin_normal_map` names it.
+            let normal = beside(raw).filter(|n| {
+                let resolved = crate::texture::resolved_path(n, |p| vfs.exists(p));
+                vfs.exists(&resolved) && !self.models.textures.has_or_ahead(&resolved)
+            });
+            let w = warmer.get_or_insert_with(|| self.models.texture_warmer()).clone();
+            let job = raw.to_string();
+            let task = crate::read_pool::spawn_urgent(async move {
+                let ok = match role {
+                    TextureRole::Normal => w.normal(&job),
+                    TextureRole::Colour | TextureRole::ColourAndBeside => w.colour(&job),
+                };
+                if let Some(n) = normal {
+                    w.normal(&n);
+                }
+                ok
+            });
+            self.cache.texture_warms.insert(path, task);
         }
         ready
     }
@@ -973,8 +1176,12 @@ impl ActorCtx<'_, '_> {
         let key = fnv_vfs::normalize(path);
         let ready = self.cache.poll_clip(&key);
         if !ready && !self.cache.clip_reads.contains_key(&key) {
+            if nvf_clip_io_pool() && !self.models.data.vfs.exists(&key) {
+                self.cache.clips.insert(key, None);
+                return true;
+            }
             let (data, job) = ((*self.models.data).clone(), key.clone());
-            let task = crate::read_pool::read_pool().spawn(async move { read_clip(&data, &job) });
+            let task = clip_read_pool().spawn(async move { read_clip(&data, &job) });
             self.cache.clip_reads.insert(key, task);
         }
         ready
@@ -1981,6 +2188,44 @@ mod tests {
             props: Props::default(), cpu: Arc::new(mesh), skin: None, skin_blocks: Vec::new(),
             transform: Affine3A::IDENTITY, cap: false, partitions: Arc::default(),
             ancestors: Vec::new(), own: Affine3A::IDENTITY, geometry_index: 0,
+        }
+    }
+
+    #[test]
+    fn part_release_counts_only_the_surviving_fallbacks_of_its_shape() {
+        use crate::release::{ImageHints, KeepLimits, Unused};
+        let store = Assets::<NifMaterial>::default();
+        for copies in [1usize, 3, 12] {
+            let mut cache = ActorParts::default();
+            let mut s = head_shape(vec![[0.0; 3]]);
+            s.material = store.reserve_handle();
+            let external = s.material.clone();
+            for i in 0..copies {
+                cache.materials.insert(("helmet".into(), 0, format!("helmet-{i}")), s.material.clone());
+            }
+            let wrong = ("helmet".into(), 7, "other".into());
+            cache.materials.insert(wrong.clone(), s.material.clone());
+            cache.parts.insert("helmet".into(), Some(Arc::new(PreparedPart { shapes: vec![s], ..Default::default() })));
+            let mut parts = Unused::default();
+            let mut mats = Unused::default();
+            let mut hints = ImageHints::default();
+            let mut sweep = |c: &mut ActorParts, p: &mut Unused<String>, at| {
+                c.release(p, &mut mats, &mut hints, &store, at, KeepLimits::default())
+            };
+            sweep(&mut cache, &mut parts, 1.0);
+            assert!(parts.is_empty());
+            drop(external);
+            sweep(&mut cache, &mut parts, 2.0);
+            assert!(parts.is_empty());
+            cache.materials.remove(&wrong);
+            sweep(&mut cache, &mut parts, 3.0);
+            assert_eq!(parts.len(), 1);
+            let drawn = cache.parts["helmet"].clone();
+            sweep(&mut cache, &mut parts, 4.0);
+            assert!(parts.is_empty());
+            drop(drawn);
+            sweep(&mut cache, &mut parts, 5.0);
+            assert_eq!(parts.len(), 1);
         }
     }
 

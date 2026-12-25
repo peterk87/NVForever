@@ -28,7 +28,7 @@ use bevy::prelude::*;
 use fnv_world::lighting::{emittance, Emittance, RegionEmittance};
 use fnv_world::sky::{srgb_to_linear, weather, ColorType, Weather};
 use nvf_assets::NifMaterial;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use crate::sky::SkyState;
 use crate::world::WorldData;
@@ -216,12 +216,12 @@ impl EmittanceState {
 /// recoloured every game minute (issue #904). A reference drawn again gets a fresh copy.
 /// On a travel trim's frames at once, whatever the timer (`TravelTrim::sweep_due`, #5439).
 fn release_copies(time: Res<Time<Real>>, mut state: ResMut<EmittanceState>, trim: Option<Res<nvf_assets::release::TravelTrim>>, mut since: Local<f32>) {
-    if !nvf_assets::release::TravelTrim::sweep_due(&mut since, time.delta_secs(), trim.as_deref()) {
+    if !nvf_assets::release::TravelTrim::sweep_due(&mut since, time.delta_secs(), 0.5, trim.as_deref()) {
         return;
     }
     let s = &mut *state;
     if nvf_assets::release::retain_held(&mut s.copies, 2) > 0 {
-        let kept: std::collections::HashSet<AssetId<NifMaterial>> = s.copies.values().map(Handle::id).collect();
+        let kept: bevy::platform::collections::HashSet<AssetId<NifMaterial>> = s.copies.values().map(Handle::id).collect();
         s.driven.retain(|d| kept.contains(&d.copy.id()));
     }
 }
@@ -234,7 +234,7 @@ fn script_drawn_emittance(
     mut state: ResMut<EmittanceState>,
     mut materials: ResMut<Assets<NifMaterial>>,
     mut shapes: Query<(Entity, &mut MeshMaterial3d<NifMaterial>, &nvf_play::script_draw::WantsEmittance)>,
-    mut logged: Local<std::collections::HashSet<u32>>,
+    mut logged: Local<bevy::platform::collections::HashSet<u32>>,
 ) {
     let Some(world) = world else { return };
     for (e, mut m, w) in &mut shapes {

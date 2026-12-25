@@ -964,10 +964,11 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
     `AttackRightPower` (an axis past 0.3; forward and back win a tie) [observed: those
     clips for `h2h`, `1hm`, `2hm` in both rigs; owner's account of the original,
     2026-10-11; thresholds design]. Sneaking, only the standing one has a sneak form.
-    Damage: base × `fDamagePowerAttackStandBonus` (3.0), `…ForwardBonus`,
-    `…BackBonus` or `…SideBonus` (2.0 each) [observed: FalloutNV.esm values;
-    hypothesis: that they multiply the damage, from their names]. `fDamagePowerAttackBonus`
-    (2.0) is not used. A power attack cannot be cut by a combo; a press during it
+    Damage: base × `fDamagePowerAttackBonus` (2.0) in every direction (#7064) [documented:
+    GECK wiki Unused Game Settings confirms `fDamagePowerAttackStandBonus`,
+    `…ForwardBonus`, `…BackBonus` and `…SideBonus` are unused in Fallout: New Vegas;
+    Complete List of GameSettings gives `fDamagePowerAttackBonus` 2.0; hypothesis: one
+    multiplier for every direction]. A power attack cannot be cut by a combo; a press during it
     waits for its end.
   - The swing takes its own clip's length ÷ (attack × animation multiplier), or
     1 ÷ "Attack Shots/Sec" without a clip (× `power_time`, 1.3, for a power attack). It
@@ -1168,9 +1169,9 @@ module notes); their pace and damage in the original: §10.2.
   ordinary blow [documented for the movement case: "left and right power attacks will
   not be performed"; design for the % case]. Both legs crippled: the standing one, as
   the player's (crippled-limbs.md §4) [design: the player's rule applied to people].
-- **Damage.** Base × `fDamagePowerAttackStandBonus` (3.0), `…Forward…`, `…Back…` or
-  `…SideBonus` (2.0) by direction, as the player's (above) [observed values;
-  hypothesis: that they multiply, as above]. `ActorStrike::anim` carries the attack
+- **Damage.** Base × `fDamagePowerAttackBonus` (2.0) whatever the direction, as the
+  player's (above) [documented default; hypothesis: one multiplier for all directions,
+  as above] (#7064); standing ones dropped from 3.0× to 2.0×. `ActorStrike::anim` carries the attack
   group; `nvf_play::combat` turns it into the multiplier for a person's blow, not a
   creature's.
 - **Timing.** The blow lands at the power clip's own `Hit` key (fallback 40 %); the next

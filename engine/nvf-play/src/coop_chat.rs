@@ -49,7 +49,8 @@
 //! Log lines: `co-op chat: …` (opened, sent, a message refused or cut, the host's limit).
 
 use bevy::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 
 /// The length limit's default, in characters [owner request, 2026-12-07, #8124].
 pub const LIMIT_DEFAULT: usize = 256;
@@ -612,8 +613,14 @@ impl Plugin for CoopChatPlugin {
             .init_resource::<crate::coop_tables::Tables>()
             // Before anything reads this frame's keys: what the line takes is not the game's.
             .add_systems(PreUpdate, type_line.after(bevy::input::InputSystems).before(crate::pause::CaptureText).before(crate::pad::menu_keys))
-            .add_systems(Update, (chat_aid, net, draw_line).chain().in_set(crate::PlaySet::Ui));
+            .add_systems(Update, (crate::aid_systems(chat_aid, &["NVF_PLAY_TEST_CHAT"]), nvf_assets::gated((net, draw_line).chain(), chatting)).chain().in_set(crate::PlaySet::Ui));
     }
+}
+
+/// Whether there is a session to chat in or something left of a chat, or was at the last frame:
+/// a session's end clears them.
+fn chatting(tables: Option<Res<crate::coop_tables::Tables>>, chat: Res<Chat>, host: Res<HostSide>, line: Res<ChatLine>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(tables.is_some_and(|t| t.on) || !chat.is_empty() || !host.0.is_empty() || line.open || line.has_pending(), &mut was)
 }
 
 /// Whether the co-op interaction wheel or its question has the keys (Y answers it).

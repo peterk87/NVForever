@@ -237,7 +237,7 @@ impl Plugin for WaitPlugin {
         };
         app.init_resource::<WaitMenu>()
             .init_resource::<SleepFade>()
-            .add_systems(Update, fade.after(PlaySet::Ui))
+            .add_systems(Update, fade.after(PlaySet::Ui).in_set(WaitFadeSet))
             .init_resource::<WaitStats>()
             .insert_resource(WaitAid(aid))
             .add_message::<OpenWait>()
@@ -245,28 +245,57 @@ impl Plugin for WaitPlugin {
             .add_message::<HourPassed>()
             .add_message::<RestEnded>()
             .add_systems(Startup, read_words)
-            .add_systems(PreUpdate, aid_pointer.after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus))
+            .add_systems(PreUpdate, crate::aid_systems(aid_pointer, &["NVF_PLAY_TEST_WAIT"]).after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus).in_set(WaitAidPreSet))
             // Before the scripts, as the running clock is (`crate::sim`): a frame's
             // scripts all see the hour that passed in it.
-            .add_systems(Update, pass_hours.run_if(in_state(PlayState::Menu)).after(PlaySet::Activation).before(PlaySet::Scripts))
+            .add_systems(Update, pass_hours.run_if(in_state(PlayState::Menu)).after(PlaySet::Activation).before(PlaySet::Scripts).in_set(WaitPassHoursSet))
             .add_systems(Update, pass_behind_screen.after(crate::PlaySet::Activation).before(crate::PlaySet::Scripts).run_if(in_state(PlayState::Loading)).run_if(|m: Res<WaitMenu>| m.is_open()))
             .add_systems(
                 Update,
                 (
                     rest_opens.run_if(in_state(PlayState::Playing)),
-                    run_aid,
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_WAIT"]).in_set(WaitAidSet),
                     script_requests,
-                    open,
-                    (keys, mouse, apply, draw, set_glyphs).chain().run_if(in_state(PlayState::Menu)),
+                    open.in_set(WaitOpenSet),
+                    (keys, mouse, apply, draw, set_glyphs).chain().run_if(in_state(PlayState::Menu)).in_set(WaitActiveSet),
                 )
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
             )
             .add_systems(OnExit(PlayState::Menu), close)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, WaitFadeSet, |m: Res<WaitMenu>, f: Res<SleepFade>| m.is_open() || f.0 > 0.0);
+        nvf_assets::gate_set(app, PreUpdate, WaitAidPreSet, |a: Res<WaitAid>| !a.0.is_empty());
+        nvf_assets::gate_set(app, Update, WaitPassHoursSet, |m: Res<WaitMenu>| m.is_open());
+        nvf_assets::gate_set(app, Update, WaitAidSet, |a: Res<WaitAid>| !a.0.is_empty());
+        nvf_assets::gate_set(app, Update, WaitOpenSet, |m: Res<Messages<OpenWait>>| !m.is_empty());
+        nvf_assets::gate_set(app, Update, WaitActiveSet, |m: Res<WaitMenu>, mut was: Local<bool>| {
+            let on = m.is_open();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WaitFadeSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WaitAidPreSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WaitPassHoursSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WaitAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WaitOpenSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WaitActiveSet;
 
 /// The menu's wording, from the game settings of the plugins in use.
 fn read_words(sim: Res<SimState>, mut commands: Commands) {

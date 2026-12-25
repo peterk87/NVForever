@@ -62,6 +62,25 @@ impl RenderAppChannels {
         self.render_app_in_render_thread = false;
         Some(render_app)
     }
+    /// The render world is returned only after render work has completed.
+    /// If it is waiting already, no task needs to be scheduled to receive it.
+    /// Otherwise keep ticking any main-thread work needed to finish rendering.
+    fn receive_for_extract(
+        &mut self,
+        executor: &MainThreadExecutor,
+        try_ready: bool,
+    ) -> Option<SubApp> {
+        if try_ready && let Ok(render_app) = self.render_to_app_receiver.try_recv() {
+            self.render_app_in_render_thread = false;
+            return Some(render_app);
+        }
+        ComputeTaskPool::get()
+            .scope_with_executor(true, Some(&*executor.0), |s| {
+                s.spawn(async { self.recv().await });
+            })
+            .pop()
+            .unwrap()
+    }
 }
 
 impl Drop for RenderAppChannels {
@@ -226,14 +245,9 @@ fn renderer_extract(app_world: &mut World, _world: &mut World) {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
             use crate::nvf_waits::{main_stage, MAIN};
             MAIN.set(main_stage::RENDER_WAIT);
-            // we use a scope here to run any main thread tasks that the render world still needs to run
-            // while we wait for the render world to be received.
-            if let Some(mut render_app) = ComputeTaskPool::get()
-                .scope_with_executor(true, Some(&*main_thread_executor.0), |s| {
-                    s.spawn(async { render_channels.recv().await });
-                })
-                .pop()
-                .unwrap()
+            let direct = true;
+            if let Some(mut render_app) =
+                render_channels.receive_for_extract(&main_thread_executor, direct)
             {
                 MAIN.set(main_stage::EXTRACT);
                 render_app.extract(world);
@@ -316,6 +330,49 @@ mod tests {
         fn drop(&mut self) {
             panic!("render app drop panic");
         }
+    }
+
+    #[test]
+    fn ready_receive_preserves_ownership_and_disconnection() {
+        run_on_main_thread(|| {
+            for fast in [false, true] {
+                let executor = MainThreadExecutor::new();
+                let (send, recv) = async_channel::bounded(1);
+                let (back, take) = async_channel::bounded(1);
+                let mut ch = RenderAppChannels::new(send, take, executor.clone());
+                let mut app = SubApp::new();
+                let id = app.world().id();
+                for _ in 0..8 {
+                    ch.send_blocking(app);
+                    assert!(ch.render_app_in_render_thread);
+                    back.send_blocking(recv.recv_blocking().unwrap()).unwrap();
+                    app = ch.receive_for_extract(&executor, fast).unwrap();
+                    assert_eq!(app.world().id(), id);
+                    assert!(!ch.render_app_in_render_thread);
+                }
+                ch.send_blocking(app);
+                drop(recv.recv_blocking().unwrap());
+                drop(back);
+                assert!(ch.receive_for_extract(&executor, fast).is_none());
+                assert!(ch.render_app_in_render_thread);
+            }
+        });
+    }
+
+    #[test]
+    fn unready_receive_pumps_main_thread_executor() {
+        run_on_main_thread(|| {
+            for fast in [false, true] {
+                let app = SubApp::new();
+                let id = app.world().id();
+                let (mut channels, render_thread) = start_render_thread(app);
+                let executor = channels.main_thread_executor.clone();
+                let app = channels.receive_for_extract(&executor, fast).unwrap();
+                assert_eq!(app.world().id(), id);
+                assert!(!channels.render_app_in_render_thread);
+                render_thread.join().unwrap();
+            }
+        });
     }
 
     #[test]

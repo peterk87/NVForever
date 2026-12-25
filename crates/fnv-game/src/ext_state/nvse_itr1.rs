@@ -1,10 +1,10 @@
 //! What `nvse_itr1` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
-use std::collections::HashMap;
 use fnv_ui::TileId;
 use std::collections::VecDeque;
 
@@ -107,7 +107,7 @@ pub struct ItrState {
     pub key_masks: BTreeMap<u16, BTreeSet<i64>>,
     pub key_gestures: KeyGestures,
     /// SetEyeMesh's meshes by eyes form: left, right.
-    pub eye_meshes: HashMap<FormId, (String, String)>,
+    pub eye_meshes: FormMap<(String, String)>,
     /// Last audible track sent to ITR listeners, independent of broadcast scripts.
     pub radio_track_event: Option<(FormId, FormId, String, bool)>,
     /// The injected radio queue (paths under Data\Sound\), at most 8, and its loop switch.

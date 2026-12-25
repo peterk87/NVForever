@@ -24,7 +24,8 @@
 //!    swap's peak from 7.6 to 6.1 GB but the load from 6-12 s to 16 s: not done.) Only
 //!    the last step, making its game and putting the save back
 //!    (`nvf_play::script::ScriptState::held`, set from the first frame: #2210), waits until the old run has taken the file
-//!    away as it ends, or [`ACK_WAIT_SECS`] after the file was written: on a busy machine
+//!    away as it ends, or [`ACK_WAIT_SECS`] after the file was written (no wait, and no
+//!    file, when the old run was seen to end before, as below): on a busy machine
 //!    the screen's first frames were slow enough for the save to be put back before the
 //!    window was shown, while the old run still held its game (#1651).
 //!    Its world (`world::stream`, `readahead::read_ahead`) waits until the old process
@@ -34,7 +35,8 @@
 //!    both runs' games for 13 s and lost both GPU devices [design].
 //!    The new run, once its game data
 //!    is read and before it opens its GPU device, writes a second file ([`gpu_file`]) and
-//!    waits for this run's process to end ([`before_gpu`], at most [`OLD_GPU_WAIT_SECS`]):
+//!    waits for this run's process to end ([`before_gpu`], at most [`OLD_GPU_WAIT_SECS`];
+//!    Windows, Linux and macOS, elsewhere it only tells it):
 //!    the two runs never have a GPU device each, and the old window goes a few seconds
 //!    before the new one shows. That gap is never seen: just before writing the file, the
 //!    new run puts a copy of the old window's picture over it, a plain window with no GPU
@@ -947,8 +949,9 @@ pub fn old_run_gone() -> bool {
 /// its wait, for [`OldRun::open`] to take: the process number and the handle.
 static OLD_HANDLE: std::sync::Mutex<Option<(u32, usize)>> = std::sync::Mutex::new(None);
 
-/// Set once [`before_gpu`] saw the old run's process end (Windows only: elsewhere nothing
-/// can be waited on), so that nothing is left waiting for the ready file.
+/// Set once [`before_gpu`] saw the old run's process end (Windows, Linux and macOS: elsewhere
+/// nothing can be waited on), so that nothing is left waiting for the ready file: the old run
+/// is not there to take it away, and the save would wait all of [`ACK_WAIT_SECS`].
 static OLD_RUN_ENDED: AtomicBool = AtomicBool::new(false);
 
 /// Whether the old run was seen to end before this run's GPU device opened.
@@ -971,7 +974,7 @@ pub fn old_pid(file: &Path) -> Option<u32> {
 /// still there].
 #[derive(Resource)]
 pub struct OldRun {
-    /// The process handle (`HANDLE`, as an integer to be `Send`).
+    /// What [`open_process`] gave (on Windows a `HANDLE`, as an integer to be `Send`).
     handle: usize,
     pid: u32,
     opened: Instant,
@@ -980,8 +983,8 @@ pub struct OldRun {
 }
 
 impl OldRun {
-    /// Open the old run named by `file`; `None` when it cannot be (it has ended already,
-    /// or not on Windows): the world loads at once.
+    /// Open the old run named by `file`; `None` when it cannot be (it has ended already, or
+    /// this system has nothing to wait on): the world loads at once.
     pub fn open(file: &Path) -> Option<OldRun> {
         let pid = old_pid(file)?;
         // Seen to have ended by `before_gpu`: nothing to wait for (and the number may be
@@ -1024,11 +1027,49 @@ fn open_process(pid: u32) -> Result<usize, bool> {
     Err(unsafe { GetLastError() } == ERROR_INVALID_PARAMETER)
 }
 
-#[cfg(not(windows))]
+/// A pidfd: a descriptor of that one process, which turns readable once it has ended, reaped
+/// by its parent or not [documented: pidfd_open(2), Linux 5.3], and never means a later process
+/// with the same number. It is closed on exec, so no program this run starts gets it.
+#[cfg(target_os = "linux")]
 fn open_process(pid: u32) -> Result<usize, bool> {
-    // Nothing can be waited on here, but a process that is not there is known to have ended;
-    // any other system knows nothing of it.
+    // No process has a number above `pid_t`'s range, or 0.
+    let Some(id) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else { return Err(true) };
+    // SAFETY: a plain system call that takes no pointer.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, id, 0) };
+    if fd >= 0 {
+        return Ok(fd as usize);
+    }
+    // An older kernel or a sandbox may refuse the call: then only a process that is not there
+    // is known to have ended.
     Err(process_gone(pid))
+}
+
+/// A kqueue that watches for the end of that one process: its descriptor turns readable then
+/// [documented: macOS kqueue(2), `EVFILT_PROC` with `NOTE_EXIT`].
+#[cfg(target_os = "macos")]
+fn open_process(pid: u32) -> Result<usize, bool> {
+    // No process has a number above `pid_t`'s range, or 0.
+    let Some(id) = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0) else { return Err(true) };
+    // SAFETY: takes nothing; a failure is checked.
+    let queue = unsafe { libc::kqueue() };
+    if queue < 0 {
+        return Err(process_gone(pid));
+    }
+    let watch = libc::kevent { ident: id as usize, filter: libc::EVFILT_PROC, flags: libc::EV_ADD, fflags: libc::NOTE_EXIT, data: 0, udata: std::ptr::null_mut() };
+    // SAFETY: one change is read from `watch`, no event is asked for.
+    let added = unsafe { libc::kevent(queue, &watch, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    if added == 0 {
+        return Ok(queue as usize);
+    }
+    let gone = std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    close_process(queue as usize);
+    Err(gone)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+fn open_process(_pid: u32) -> Result<usize, bool> {
+    // Nothing can be waited on here, and nothing is known of the process.
+    Err(false)
 }
 
 /// Whether process `pid` is known not to exist. Linux lists processes under /proc.
@@ -1052,11 +1093,6 @@ fn process_gone(pid: u32) -> bool {
     r != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
-#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn process_gone(_pid: u32) -> bool {
-    false
-}
-
 /// Whether the process behind `handle` has ended.
 #[cfg(windows)]
 fn process_ended(handle: usize) -> bool {
@@ -1066,7 +1102,12 @@ fn process_ended(handle: usize) -> bool {
     unsafe { WaitForSingleObject(handle as HANDLE, 0) != WAIT_TIMEOUT }
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn process_ended(handle: usize) -> bool {
+    wait_process(handle, 0.0)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn process_ended(_handle: usize) -> bool {
     true
 }
@@ -1078,7 +1119,13 @@ fn close_process(handle: usize) {
     unsafe { CloseHandle(handle as HANDLE) };
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn close_process(handle: usize) {
+    // SAFETY: closed once, by whoever holds it last (`before_gpu` or `OldRun`'s drop).
+    unsafe { libc::close(handle as libc::c_int) };
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn close_process(_handle: usize) {}
 
 /// The new run waits this long for the old run to end before opening its own GPU device,
@@ -1109,12 +1156,9 @@ pub fn before_gpu(file: &Path, old: Option<OldWindow>) {
     let note = match old_pid(file) {
         None => (true, "the old run had already ended; this run's GPU device opens".to_string()),
         Some(pid) => match open_process(pid) {
-            // No such process: it ended before this run got here (Windows only flags it;
-            // elsewhere nothing can be waited on).
+            // No such process: it ended before this run got here.
             Err(true) => {
-                if cfg!(windows) {
-                    OLD_RUN_ENDED.store(true, Ordering::Relaxed);
-                }
+                OLD_RUN_ENDED.store(true, Ordering::Relaxed);
                 (true, format!("the old run (process {pid}) had already ended; this run's GPU device opens"))
             }
             opened => {
@@ -1187,7 +1231,24 @@ fn wait_process(handle: usize, secs: f64) -> bool {
     unsafe { WaitForSingleObject(handle as HANDLE, (secs * 1000.0) as u32) == WAIT_OBJECT_0 }
 }
 
-#[cfg(not(windows))]
+/// `poll` only looks: a process that has ended is still seen as ended the next time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_process(handle: usize, secs: f64) -> bool {
+    let until = Instant::now() + Duration::from_secs_f64(secs);
+    loop {
+        let left = until.saturating_duration_since(Instant::now()).as_millis();
+        let mut watch = libc::pollfd { fd: handle as libc::c_int, events: libc::POLLIN, revents: 0 };
+        // SAFETY: one `pollfd`, alive for the call; the descriptor is open until `close_process`.
+        let ready = unsafe { libc::poll(&mut watch, 1, libc::c_int::try_from(left).unwrap_or(libc::c_int::MAX)) };
+        // A signal ends the call early: wait for what is left.
+        if ready < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return ready > 0 && watch.revents & libc::POLLIN != 0;
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn wait_process(_handle: usize, _secs: f64) -> bool {
     true
 }
@@ -1446,25 +1507,78 @@ mod tests {
         assert_eq!(old_pid(&gpu_file(&f)), Some(44808));
     }
 
+    /// The tests that go through [`before_gpu`] share its statics.
+    static BEFORE_GPU_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn the_new_run_waits_for_no_old_run_when_there_is_none() {
+        let _one = BEFORE_GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         // No such process: nothing to wait for, logged as ended.
         let f = std::env::temp_dir().join(format!("nvforever-handoff-{}-1.ready", u32::MAX - 1));
         before_gpu(&f, None);
         let note = BEFORE_GPU.lock().unwrap().take();
         assert!(matches!(&note, Some((true, n)) if n.contains("already ended")), "{note:?}");
         assert!(!gpu_file(&f).exists());
-        // Seen to have ended: the world does not wait, and the flag is cleared for the other tests.
-        assert_eq!(old_run_ended(), cfg!(windows));
+        // Seen to have ended: neither the world nor the save waits, and the flag is cleared for
+        // the other tests.
+        assert!(old_run_ended());
         assert!(OldRun::open(&f).is_none());
         OLD_RUN_ENDED.store(false, Ordering::Relaxed);
     }
 
-    #[cfg(not(windows))]
+    /// A process that runs until it is killed, standing in for the old run.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn stand_in() -> std::process::Child {
+        std::process::Command::new("sleep").arg("60").spawn().expect("sleep starts")
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn a_running_process_is_not_taken_for_ended() {
-        assert_eq!(open_process(std::process::id()), Err(false));
-        assert_eq!(open_process(u32::MAX - 1), Err(cfg!(any(target_os = "linux", target_os = "macos"))));
+    fn a_running_process_is_waited_on_until_it_ends() {
+        let mut child = stand_in();
+        let h = open_process(child.id()).expect("a running process can be watched");
+        assert!(!process_ended(h));
+        let began = Instant::now();
+        assert!(!wait_process(h, 0.1), "still running at the time limit");
+        assert!(began.elapsed() >= Duration::from_millis(90), "{:?}", began.elapsed());
+        // Ended but not yet reaped by its parent (a zombie): that is ended, and it stays so.
+        child.kill().unwrap();
+        assert!(wait_process(h, 10.0));
+        assert!(process_ended(h) && process_ended(h));
+        child.wait().unwrap();
+        assert!(process_ended(h));
+        close_process(h);
+        assert_eq!(open_process(u32::MAX - 1), Err(true), "no such process");
+    }
+
+    /// The old run ends when it sees the file that comes before the GPU device, and is then
+    /// not there to take the ready file away: the save must not wait [`ACK_WAIT_SECS`] for it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_old_run_that_ends_before_the_gpu_opens_is_not_waited_for_again() {
+        let _one = BEFORE_GPU_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut child = stand_in();
+        let f = std::env::temp_dir().join(format!("nvforever-handoff-{}-2.ready", child.id()));
+        let told = gpu_file(&f);
+        let _ = std::fs::remove_file(&told);
+        let old = std::thread::spawn(move || {
+            while !told.exists() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            child.kill().unwrap();
+            child
+        });
+        let began = Instant::now();
+        before_gpu(&f, None);
+        let took = began.elapsed();
+        old.join().unwrap().wait().unwrap();
+        let _ = std::fs::remove_file(gpu_file(&f));
+        let (_, note) = BEFORE_GPU.lock().unwrap().take().expect("a note for the log");
+        assert!(note.contains("after it was told; this run's GPU device opens"), "{note}");
+        assert!(took < Duration::from_secs(5), "{took:?}");
+        assert!(old_run_ended(), "`reveal` writes no ready file and the save goes back at once");
+        assert!(OldRun::open(&f).is_none(), "the world does not wait either");
+        OLD_RUN_ENDED.store(false, Ordering::Relaxed);
     }
 
     #[test]

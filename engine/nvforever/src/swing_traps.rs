@@ -37,7 +37,7 @@ use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::swing_traps::TrapHit;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// Bodies slower than this are not looked at for hits, game units a second [design: below
@@ -92,7 +92,7 @@ struct SwingTraps {
     /// The models' jointed bodies, by model path (read once).
     cache: HashMap<String, Option<Arc<Ragdoll>>>,
     /// Traps let go by [`RELEASE_GROUP`] (logged once each).
-    released: std::collections::HashSet<u32>,
+    released: bevy::platform::collections::HashSet<u32>,
     let_go: u32,
     hits: u32,
 }
@@ -103,7 +103,7 @@ impl Plugin for SwingTrapsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SwingTraps>()
             .add_systems(Update, (let_go, swing).chain().after(nvf_play::PlaySet::Scripts))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

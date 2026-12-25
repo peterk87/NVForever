@@ -123,3 +123,56 @@ fn give_abilities_reverts_race_abilities_when_override_is_cleared() {
     assert_eq!(g.extra[&dynamic_ref].ability_race, Some(base_race));
     assert!(g.extra[&dynamic_ref].ability_race_matches_base);
 }
+
+#[test]
+fn local_effect_reads_keep_ranks_order_edits_and_departed_teammates() {
+    let (mut data, forms, refs) = empty_game();
+    let (perk, other, npc) = (FormId(400), FormId(401), FormId(402));
+    let (a, b, c) = (FormId(101), FormId(102), FormId(103));
+    let ability = |rank, s| PerkEntry { rank, effect: PerkEffect::Ability(s), ..Default::default() };
+    let def = PerkDef {
+        entries: vec![
+            ability(2, b), ability(0, a), ability(1, FormId(0)), PerkEntry::default(),
+            ability(2, c), ability(0, a), ability(255, c),
+        ],
+        ..Default::default()
+    };
+    for rank in 0..=u8::MAX {
+        let expected = match rank {
+            0 => vec![],
+            1 | 2 => vec![a, a],
+            _ => vec![b, c],
+        };
+        assert_eq!(crate::perks::rank_abilities(&def, rank), expected);
+    }
+    data.perks.insert(perk, def.clone());
+    data.perks.insert(other, def);
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.player.perks.insert(other, 3);
+    g.player.perks.insert(perk, 0);
+    assert_eq!(g.perk_abilities(), vec![(perk, a), (perk, a), (other, b), (other, c)]);
+    g.lu3.perk_edits.insert(perk, PerkDef { entries: vec![ability(0, c)], ..Default::default() });
+    assert_eq!(g.perk_abilities(), vec![(perk, c), (other, b), (other, c)]);
+    g.player.teammate_perks.insert(perk);
+    assert!(!g.wants_perk_sync(npc));
+    assert!(g.extra.get(&npc).is_none());
+    g.companions.mod_companions.insert(npc, Default::default());
+    assert!(g.wants_perk_sync(npc));
+    assert_eq!(g.perk_abilities_of(npc), vec![(perk, c)]);
+    g.companions.mod_companions.remove(&npc);
+    assert!(!g.wants_perk_sync(npc));
+    g.extra.entry(npc).or_default().teammate = true;
+    assert!(g.wants_perk_sync(npc));
+    assert_eq!(g.perk_abilities_of(npc), vec![(perk, c)]);
+    g.extra.get_mut(&npc).unwrap().dead = true;
+    assert!(!g.wants_perk_sync(npc));
+    // The retired teammate test still consults the authored definition.
+    g.extra.get_mut(&npc).unwrap().spells = vec![c];
+    assert!(!g.wants_perk_sync(npc));
+    g.extra.get_mut(&npc).unwrap().spells.push(a);
+    assert!(g.wants_perk_sync(npc));
+    g.player.teammate_perks.clear();
+    assert!(!g.wants_perk_sync(npc));
+    g.extra.get_mut(&npc).unwrap().perks.insert(perk, 1);
+    assert!(g.wants_perk_sync(npc));
+}

@@ -141,13 +141,46 @@ fn choose_device_side(w: &mut World, name: &str) -> bool {
     }
     true
 }
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SplitDialoguePreSet;
+
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SplitDialoguePostSet;
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn split_dialogue_active(
+    state: Option<Res<State<crate::PlayState>>>,
+    menu: Option<Res<crate::dialogue_menu::DialogueMenu>>,
+    frame: Res<Frame>,
+    target: Res<Target>,
+    lease: Res<Lease>,
+    vp: Res<ViewportLease>,
+    req: Res<ClassicRequest>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = state.is_some_and(|s| *s.get() == crate::PlayState::Dialogue)
+        || menu.is_some_and(|m| m.view.is_some())
+        || frame.ui_camera.is_some()
+        || frame.panel.is_some()
+        || frame.classic.is_some()
+        || target.0.is_some()
+        || lease.0.is_some()
+        || vp.owned.is_some()
+        || req.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<Options>().init_resource::<SafeInsets>().init_resource::<Frame>()
         .init_resource::<Target>().init_resource::<Lease>().init_resource::<DefaultPin>().init_resource::<ViewportLease>().init_resource::<ClassicRequest>()
-        .add_systems(Update, validate_existing.in_set(Validate).after(crate::PlaySet::Input).before(crate::PlaySet::Scripts))
-        .add_systems(Update, resolve.in_set(Resolve).after(crate::PlaySet::Scripts).before(crate::PlaySet::Ui))
-        .add_systems(Update, apply_classic.in_set(Admit).after(Resolve).before(crate::PlaySet::Ui))
-        .add_systems(Update, apply.in_set(crate::PlaySet::Sync).after(crate::control::place_camera).after(crate::dialogue_zoom::apply));
+        .add_systems(Update, validate_existing.in_set(Validate).in_set(SplitDialoguePreSet).after(crate::PlaySet::Input).before(crate::PlaySet::Scripts))
+        .add_systems(Update, resolve.in_set(Resolve).in_set(SplitDialoguePostSet).after(crate::PlaySet::Scripts).before(crate::PlaySet::Ui))
+        .add_systems(Update, apply_classic.in_set(Admit).in_set(SplitDialoguePostSet).after(Resolve).before(crate::PlaySet::Ui))
+        .add_systems(Update, apply.in_set(crate::PlaySet::Sync).in_set(SplitDialoguePostSet).after(crate::control::place_camera).after(crate::dialogue_zoom::apply));
+    nvf_assets::gate_set(app, Update, SplitDialoguePreSet, split_dialogue_active);
+    nvf_assets::gate_set(app, Update, SplitDialoguePostSet, split_dialogue_active);
     #[cfg(any(target_os = "android", test))]
     {
         crate::settings::add_choice_list(app, crate::settings::Setting {

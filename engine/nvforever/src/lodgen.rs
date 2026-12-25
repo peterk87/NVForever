@@ -7,13 +7,13 @@
 
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use fnv_dds::{to_rgba8, Dds, Format};
 use fnv_esm::{LoadOrder, Schema};
 use fnv_world::land::{land_texture, load_land, LandParts, DEFAULT_DIFFUSE, QUAD_SIDE, SIDE, SPACING};
 use fnv_world::{WorldIndex, CELL_SIZE};
 use nvf_assets::GameData;
-use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -642,7 +642,7 @@ impl Baker {
     /// handed to the baker whose results have not been taken; chunks in it that are being
     /// baked or are done are not queued again, and waiting chunks left out of `want`
     /// leave it.
-    pub fn schedule(&self, want: &[(i32, i32)], pending: &mut HashSet<(i32, i32)>) {
+    pub fn schedule(&self, want: &[(i32, i32)], pending: &mut bevy::platform::collections::HashSet<(i32, i32)>) {
         let mut s = self.shared.state.lock().unwrap();
         let was: HashSet<(i32, i32)> = s.waiting.drain(..).collect();
         for c in &was {

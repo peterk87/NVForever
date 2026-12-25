@@ -2,11 +2,11 @@
 //! docs/design/seamless-doors.md §4): each place owns a fixed layer slot for its
 //! lifetime; entities under a slot-B or slot-C root get twin layers.
 //!
-//! | Slot | Place layer | Water layer | Decal layer |
-//! |---|---|---|---|
-//! | A | 0 | 1 | 12 |
-//! | B | 5 | 6 | 24 |
-//! | C | 27 | 32 | 33 |
+//! | Slot | Place layer | Water layer | Decal layer | Grass layer |
+//! |---|---|---|---|---|
+//! | A | 0 | 1 | 12 | 34 |
+//! | B | 5 | 6 | 24 | 35 |
+//! | C | 27 | 32 | 33 | 36 |
 //!
 //! The exterior place is always slot A; with the row off there is one place, slot A, as
 //! before [design, #5771].
@@ -47,6 +47,15 @@ impl Slot {
     pub const fn place(self) -> usize {
         self.layers().0
     }
+
+    /// Grass layer for this place slot (slot A is [`crate::grass::GRASS_LAYER`]).
+    pub const fn grass(self) -> usize {
+        match self {
+            Slot::A => crate::grass::GRASS_LAYER,
+            Slot::B => 35,
+            Slot::C => 36,
+        }
+    }
 }
 
 /// On the two world roots: the slot of the place under it.
@@ -62,10 +71,11 @@ pub struct PlaceSlots {
     pub staged: Option<Slot>,
 }
 
-/// The layer `layer` is in `slot`: every slot's place, water and decal layer is `slot`'s
-/// own; any other layer is itself.
+/// The layer `layer` is in `slot`: every slot's place, water, decal and grass layer is
+/// `slot`'s own; any other layer is itself.
 fn twin_layer(slot: Slot, layer: usize) -> usize {
     let (place, water, decal) = slot.layers();
+    let grass = slot.grass();
     for s in Slot::ALL {
         let (p, w, d) = s.layers();
         if layer == p {
@@ -74,6 +84,8 @@ fn twin_layer(slot: Slot, layer: usize) -> usize {
             return water;
         } else if layer == d {
             return decal;
+        } else if layer == s.grass() {
+            return grass;
         }
     }
     layer
@@ -284,7 +296,7 @@ mod tests {
 
     /// The main camera's layers (main.rs `setup`).
     fn main_camera() -> RenderLayers {
-        layers(&[0, WATER_LAYER, ARMS_LAYER, BODY_LAYER, DECAL_LAYER, crate::camera_overlay::OVERLAY_PRE_IS_LAYER, crate::volumetric_clouds::VOLUME_LAYER, crate::photo_lights::MARKER_LAYER])
+        layers(&[0, WATER_LAYER, crate::grass::GRASS_LAYER, ARMS_LAYER, BODY_LAYER, DECAL_LAYER, crate::camera_overlay::OVERLAY_PRE_IS_LAYER, crate::volumetric_clouds::VOLUME_LAYER, crate::photo_lights::MARKER_LAYER])
     }
 
     #[test]
@@ -292,8 +304,8 @@ mod tests {
         let main = main_camera();
         let (overlay, volume, markers) = (crate::camera_overlay::OVERLAY_PRE_IS_LAYER, crate::volumetric_clouds::VOLUME_LAYER, crate::photo_lights::MARKER_LAYER);
         assert_eq!(twin(Slot::A, &main), main, "slot A: as before the row");
-        assert_eq!(twin(Slot::B, &main), layers(&[5, 6, ARMS_LAYER, BODY_LAYER, 24, overlay, volume, markers]));
-        assert_eq!(twin(Slot::C, &main), layers(&[27, 32, ARMS_LAYER, BODY_LAYER, 33, overlay, volume, markers]));
+        assert_eq!(twin(Slot::B, &main), layers(&[5, 6, 35, ARMS_LAYER, BODY_LAYER, 24, overlay, volume, markers]));
+        assert_eq!(twin(Slot::C, &main), layers(&[27, 32, 36, ARMS_LAYER, BODY_LAYER, 33, overlay, volume, markers]));
         // From any slot's twins to any other's, slot A giving the plain layers back.
         for from in Slot::ALL {
             for to in Slot::ALL {

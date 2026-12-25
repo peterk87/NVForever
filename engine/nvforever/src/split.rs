@@ -388,9 +388,12 @@ impl Plugin for SplitPlugin {
                 .add_systems(PreUpdate, p1_route_pads.run_if(resource_exists::<P1>).after(note_last_pad).before(gamepad_event_processing_system))
                 .add_systems(PreUpdate, p1_count_input.run_if(resource_exists::<P1>).before(bevy::input::InputSystems))
                 .init_resource::<P2Reaper>()
-                .add_systems(Update, reap_p2.before(split_asks))
-                .add_systems(Last, p1_quits)
-                .add_systems(Update, (split_asks, p1_session.run_if(resource_exists::<P1>), p1_watch_focus.run_if(resource_exists::<P1>), split_ui, p1_backdrop.run_if(p1_or_just_ended), sound::p1_sound).chain().before(crate::window_mode::ApplyWindowMode));
+                .add_systems(Update, reap_p2.before(split_asks).in_set(SplitReapSet))
+                .add_systems(Last, p1_quits.in_set(nvf_assets::ExitReportSet))
+                .add_systems(Update, (split_asks, p1_session.run_if(resource_exists::<P1>), p1_watch_focus.run_if(resource_exists::<P1>), split_ui.in_set(SplitUiSet), p1_backdrop.run_if(p1_or_just_ended), sound::p1_sound.in_set(SplitSoundSet)).chain().before(crate::window_mode::ApplyWindowMode));
+            nvf_assets::gate_set(app, Update, SplitReapSet, |r: Res<P2Reaper>| r.child.is_some());
+            nvf_assets::gate_set(app, Update, SplitUiSet, split_ui_active);
+            nvf_assets::gate_set(app, Update, SplitSoundSet, p1_or_just_ended);
             test_pads::setup(app);
         }
     }
@@ -403,6 +406,29 @@ impl Plugin for SplitPlugin {
 /// split screen ended (player 1's game; player 2's closes). The HUD's pieces are made
 /// again at the new scale (`nvf_play::interface::HudBuild`). A game that starts in split
 /// screen has its half's from the start (`SplitAtStart`), kept until its window is on it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SplitReapSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SplitUiSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SplitSoundSet;
+
+fn split_ui_active(
+    p1: Option<Res<P1>>,
+    p2: Option<Res<P2>>,
+    split: Option<Res<SplitScreen>>,
+    mut init: Local<bool>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = p1.is_some() || p2.is_some() || split.is_some_and(|s| s.on || s.ask.is_some());
+    let run = !*init || on || *was;
+    *init = true;
+    *was = on;
+    run
+}
+
 fn split_ui(p1: Option<Res<P1>>, p2: Option<Res<P2>>, split: Option<Res<SplitScreen>>, mut build: Option<ResMut<nvf_play::interface::HudBuild>>) {
     let asked = split.as_deref().is_some_and(|s| s.ask == Some(true));
     let Some(half) = wanted_half(p1.as_deref().map(|p| p.half), p2.as_deref().map(|p| p.half), asked) else { return };

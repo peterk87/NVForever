@@ -5,7 +5,7 @@
 
 use bevy::log::tracing;
 use bevy::log::tracing_subscriber::{layer::Context, Layer};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Mutex;
 
 const MAX_GROUPS: usize = 500;

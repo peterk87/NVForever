@@ -54,7 +54,7 @@ use nvf_play::caravan::screen::{card_texture, money_zones, table_cards, text_zon
 use nvf_play::caravan::{CaravanScreen, CaravanView, Session, Stage};
 use crate::caravan_pot::PotSim;
 use nvf_play::pause::AidTime;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::f32::consts::PI;
 
 /// The render layer of the table, its lights and its camera.
@@ -701,9 +701,18 @@ const GONE_SECONDS: f32 = 0.9;
 
 pub struct CaravanViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CaravanViewSet;
+
 impl Plugin for CaravanViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync));
+        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(CaravanViewSet));
+        nvf_assets::gate_set(app, Update, CaravanViewSet, |s: Option<Res<CaravanScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 
@@ -963,7 +972,8 @@ fn build(commands: &mut Commands, models: &mut ModelCtx, window: Option<&Window>
     // A card's rounded outline (`crate::card_shape`): the pictures' own corners are opaque.
     let card_mesh = models.meshes.add(crate::card_shape::card_mesh(Vec2::ONE, 0.0, true));
     let size = window.map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
-    let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 255], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = models.images.add(image);
     let to = |p: Vec3| PLACE + nvf_play::space::to_bevy(p.to_array());

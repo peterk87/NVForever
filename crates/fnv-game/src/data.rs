@@ -8,13 +8,14 @@ use crate::quest::{Objective, QuestDef, StageEntry, Target};
 use fnv_esm::decode::{decode_sub, DecodeCtx};
 use fnv_esm::schema::TypeDef;
 use fnv_esm::{LoadOrder, Record, Schema};
-use fnv_script::unit::{read_record, ReadIssues, ScriptUnit, UnitOwner, VarType};
+use fnv_script::unit::{read_record, read_record_parts, ReadIssues, ScriptUnit, UnitOwner, UnitReader, VarType};
 use fnv_script::{decode_unit, FunctionTable, Program};
 use fnv_sim::extract::Issues;
+use fnv_sim::form::{FormMap, FormSet};
 use fnv_sim::{FormId, RefTable};
 use rayon::prelude::*;
 use serde_json::Value as Json;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 /// A unit with its decoded program.
@@ -1103,17 +1104,37 @@ pub use crate::package::PackageDef;
 /// is in the game's order yet.
 type FormsByType = HashMap<i32, (bool, Vec<FormId>)>;
 
+/// Bucket each winning form once. Only a requested list needs sorting.
+#[derive(Default)]
+struct TypeLists(Vec<Vec<FormId>>);
+
+impl TypeLists {
+    fn add(&mut self, id: FormId, sig: &[u8; 4]) {
+        if let Some(code) = loaded_type_code(sig) {
+            let i = code as usize;
+            if i >= self.0.len() {
+                self.0.resize_with(i + 1, Vec::new);
+            }
+            self.0[i].push(id);
+        }
+    }
+
+    fn finish(self) -> FormsByType {
+        self.0.into_iter().enumerate().filter(|(_, list)| !list.is_empty()).map(|(i, list)| (i as i32, (false, list))).collect()
+    }
+}
+
 /// Interior-mutable runtime overlay on [`GameData`] for Code Mods 0.2 `content.define`.
 #[derive(Default)]
 struct GameDataRuntimeOverlay {
-    sigs: HashMap<FormId, [u8; 4]>,
+    sigs: FormMap<[u8; 4]>,
     edids: HashMap<String, FormId>,
-    edid_of: HashMap<FormId, String>,
-    full_names: HashMap<FormId, String>,
-    actors: HashMap<FormId, ActorDef>,
-    template_base: HashMap<FormId, u32>,
-    leveled_actor_injections: HashMap<FormId, Vec<(u64, FormId, u16, u16)>>,
-    recipes: HashMap<FormId, crate::crafting::RecipeDef>,
+    edid_of: FormMap<String>,
+    full_names: FormMap<String>,
+    actors: FormMap<ActorDef>,
+    template_base: FormMap<u32>,
+    leveled_actor_injections: FormMap<Vec<(u64, FormId, u16, u16)>>,
+    recipes: FormMap<crate::crafting::RecipeDef>,
     /// The perks code mods registered (`content.define`'s `define-perk`), by FormID.
     /// A definition lives as long as the game's data does, so a reader holds it as it
     /// holds a plugin's ([`GameData::perk`]).
@@ -1131,7 +1152,7 @@ pub struct GameData {
     pub load_order: Vec<String>,
     /// The plugins (load-order indices) that hold each form more than one plugin
     /// defines or overrides, in load order (LU's GetFormMods, [`GameData::form_plugins`]).
-    pub form_overrides: HashMap<FormId, Vec<u8>>,
+    pub form_overrides: FormMap<Vec<u8>>,
     /// Each plugin's TES4 HEDR version, in load order (GetPluginHeaderVersion).
     pub plugin_versions: Vec<f32>,
     /// Each plugin's author and description, TES4 CNAM and SNAM, `None` where the header
@@ -1142,36 +1163,36 @@ pub struct GameData {
     /// lambda's unit on load.
     pub unit_by_key: HashMap<String, UnitId>,
     /// SCPT FormID → unit.
-    pub scripts: HashMap<FormId, UnitId>,
+    pub scripts: FormMap<UnitId>,
     pub quests: BTreeMap<FormId, QuestDef>,
-    pub infos: HashMap<FormId, InfoDef>,
+    pub infos: FormMap<InfoDef>,
     /// The dialogue lines (INFO) of each topic (DIAL), in topic order: the order of the
     /// plugin that first defines each line, then its place in that file, then each line a
     /// later plugin adds moved up behind the line its Previous INFO (PNAM) names
     /// ([`follow_previous`]) [hypothesis: the masters' INFOs carry no PNAM ordering, so file
     /// order stands for the editor's list order; dialogue.md §3.1].
-    pub topics: HashMap<FormId, Vec<FormId>>,
+    pub topics: FormMap<Vec<FormId>>,
     /// How many lines [`follow_previous`] moved out of file order (0 for the ten masters).
     pub lines_moved_by_previous: usize,
     /// The topics with shared lines (INFC / INFX, [`TopicDef::shared_infos`]): their own
     /// lines in stored order, with shared ones put in among the listing quest's own lines
     /// at their Info Index [hypothesis: dialogue.md §1.2], the order
     /// [`GameData::lines_tried`] starts from (dialogue.md §1.2).
-    pub shared_lines: HashMap<FormId, Vec<FormId>>,
+    pub shared_lines: FormMap<Vec<FormId>>,
     /// Link From turned round: for a topic X, the topics with a line whose Link From
     /// names X, in topic record order ([`TopicDef::order`]). A line of X leads to them as
     /// to its choices, in player dialogue, conversations between actors and on the radio
     /// (`Game::links_after`, dialogue.md §3.5). `ANY`, named by 431 links, has no line,
     /// so nothing follows it.
-    pub linked_from: HashMap<FormId, Vec<FormId>>,
+    pub linked_from: FormMap<Vec<FormId>>,
     /// The lines that carry on a chain inside their own topic: some line stored under the
     /// same topic names them as a follow-up (TCFU, [`InfoDef::follow_ups`]). When the
     /// player chooses that topic they are passed over while another of its lines can be
     /// said (`Game::select_choice_line`, dialogue.md §3.4). A follow-up of lines under
     /// other topics only is not one of them.
-    pub chain_continuations: HashSet<FormId>,
+    pub chain_continuations: FormSet,
     /// Every topic (DIAL) from its winning record.
-    pub topic_defs: HashMap<FormId, TopicDef>,
+    pub topic_defs: FormMap<TopicDef>,
     /// The top-level topics of type Topic, in the order they are offered: priority,
     /// highest first, then record order ([`TopicDef::order`]).
     pub top_level: Vec<FormId>,
@@ -1181,49 +1202,49 @@ pub struct GameData {
     pub goodbye: Option<FormId>,
     pub speech_challenge_failure: Option<FormId>,
     /// PACK begin / end / change result scripts.
-    pub packages: HashMap<FormId, [Option<UnitId>; 3]>,
+    pub packages: FormMap<[Option<UnitId>; 3]>,
     /// Patrol points' result scripts (REFR, after XPPA), run when a patrolling actor
     /// arrives (docs/spec-notes/packages.md §7.4).
-    pub patrol_scripts: HashMap<FormId, UnitId>,
+    pub patrol_scripts: FormMap<UnitId>,
     /// Every PACK as typed data ([`crate::package`]).
-    pub package_defs: HashMap<FormId, PackageDef>,
-    pub messages: HashMap<FormId, MessageDef>,
+    pub package_defs: FormMap<PackageDef>,
+    pub messages: FormMap<MessageDef>,
     /// Terminals (TERM), with their menu items' result scripts.
-    pub terminals: HashMap<FormId, TerminalDef>,
+    pub terminals: FormMap<TerminalDef>,
     /// Notes (NOTE).
-    pub notes: HashMap<FormId, NoteDef>,
-    pub form_lists: HashMap<FormId, Vec<FormId>>,
+    pub notes: FormMap<NoteDef>,
+    pub form_lists: FormMap<Vec<FormId>>,
     /// WEAP and ARMO `REPL`: the form list of the items that can repair the item
     /// [documented: xEdit wbREPL, GECK wiki Armor "Repair Item List"]; read raw
     /// (docs/spec-notes/repair.md §5).
-    pub repair_lists: HashMap<FormId, FormId>,
+    pub repair_lists: FormMap<FormId>,
     /// MICN (Menu Icon) ICON: the icon's texture file as the record names it, under
     /// the textures folder [documented: GECK wiki, MenuIcon; corner-messages.md §3].
-    pub menu_icons: HashMap<FormId, String>,
-    pub actors: HashMap<FormId, ActorDef>,
+    pub menu_icons: FormMap<String>,
+    pub actors: FormMap<ActorDef>,
     /// Combat styles (CSTY), the values the combat AI uses ([`CombatStyleDef`]).
-    pub combat_styles: HashMap<FormId, CombatStyleDef>,
+    pub combat_styles: FormMap<CombatStyleDef>,
     /// Leveled actor lists (LVLN, LVLC): what a placed leveled actor or a `TPLT` naming a
     /// list stands for ([`GameData::template_source`]).
-    pub leveled_actors: HashMap<FormId, LeveledActorDef>,
+    pub leveled_actors: FormMap<LeveledActorDef>,
     /// SCRI of every winning record that has one (base forms, quests).
-    pub form_script: HashMap<FormId, FormId>,
+    pub form_script: FormMap<FormId>,
     /// Lower-case Editor ID → FormID (every winning record with an EDID).
     pub edids: HashMap<String, FormId>,
-    pub edid_of: HashMap<FormId, String>,
+    pub edid_of: FormMap<String>,
     /// Record header flags of the winning records that have any (GetFlagsLow/High).
-    pub form_flags: HashMap<FormId, u32>,
+    pub form_flags: FormMap<u32>,
     /// Where each inventory item form was first defined: (plugin, place among its records),
     /// for GetLoadedTypeArray's order.
-    pub item_order: HashMap<FormId, (u8, u32)>,
+    pub item_order: FormMap<(u8, u32)>,
     /// Where each actor base (NPC_, CREA) was first defined: (plugin, place among its
     /// records), for GetFactionMembers' order (`nvse_jg4`).
-    pub actor_order: HashMap<FormId, (u8, u32)>,
+    pub actor_order: FormMap<(u8, u32)>,
     /// OBND of the base forms that have one ([`BOUNDS_SIGS`]): min x, y, z, max x, y, z.
-    pub object_bounds: HashMap<FormId, [i16; 6]>,
+    pub object_bounds: FormMap<[i16; 6]>,
     /// The name the player sees (FULL) of every winning record that has one.
-    pub full_names: HashMap<FormId, String>,
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub full_names: FormMap<String>,
+    pub sigs: fnv_sim::form::FormMap<[u8; 4]>,
     /// Lazy index for [`GameData::forms_of_type`]: every form type code's forms, gathered
     /// in one pass over `sigs` on the first query and each list put in order (`true`) when
     /// first asked for, with the size of `sigs` it was built from (a fixture that edits
@@ -1231,6 +1252,8 @@ pub struct GameData {
     forms_by_type_cache: std::sync::RwLock<Option<(usize, FormsByType)>>,
     /// Fast-path guard for Code Mods 0.2 runtime forms/patches/leveled-actor injections.
     has_runtime_overlay: std::sync::atomic::AtomicBool,
+    /// Actor definitions and leveled injections can change without a script list edit.
+    runtime_actor_rev: std::sync::atomic::AtomicU64,
     runtime_overlay: std::sync::RwLock<GameDataRuntimeOverlay>,
     /// The decoded subrecords of the record types JIP's trait getters read
     /// ([`FIELD_SIGS`]; jip-records.md), enums as their numbers, decoded on first use.
@@ -1247,63 +1270,63 @@ pub struct GameData {
     /// index for OnLoad and OnReset (docs/spec-notes/scripts.md §7.1).
     pub template_scripted_by_cell: BTreeMap<FormId, Vec<FormId>>,
     /// REPU DATA: the reputation's scale (maximum fame or infamy).
-    pub reputations: HashMap<FormId, f32>,
+    pub reputations: FormMap<f32>,
     /// REPU FULL: the reputation's name as the player sees it.
-    pub reputation_names: HashMap<FormId, String>,
+    pub reputation_names: FormMap<String>,
     /// CHAL DATA flags (1 Start Disabled, 2 Recurring, 4 Show Zero Progress).
-    pub challenges: HashMap<FormId, u32>,
+    pub challenges: FormMap<u32>,
     /// CHAL DATA threshold: the progress at which the challenge is completed.
-    pub challenge_thresholds: HashMap<FormId, u32>,
+    pub challenge_thresholds: FormMap<u32>,
     /// The whole CHAL record: what counts towards it (`crate::challenges`).
-    pub challenge_defs: HashMap<FormId, crate::challenges::ChallengeDef>,
-    pub regions: HashMap<FormId, RegionDef>,
-    pub magic_effects: HashMap<FormId, MagicEffectDef>,
+    pub challenge_defs: FormMap<crate::challenges::ChallengeDef>,
+    pub regions: FormMap<RegionDef>,
+    pub magic_effects: FormMap<MagicEffectDef>,
     /// The effects of every ALCH, SPEL, ENCH and INGR, in record order.
-    pub effect_items: HashMap<FormId, Vec<EffectItem>>,
+    pub effect_items: FormMap<Vec<EffectItem>>,
     /// ALCH: what using the item needs besides its effects ([`IngestibleDef`]).
-    pub ingestibles: HashMap<FormId, IngestibleDef>,
+    pub ingestibles: FormMap<IngestibleDef>,
     /// SPEL SPIT type (0 Actor Effect, 1 Disease, 2 Power, 3 Lesser Power, 4 Ability,
     /// 5 Poison, 10 Addiction) [documented: xEdit wbDefinitionsFNV.pas SPEL].
-    pub spell_types: HashMap<FormId, i64>,
+    pub spell_types: FormMap<i64>,
     /// SPEL SPIT flags (bit 4 "Area Effect Ignores LOS", `crate::area_effects`)
     /// [documented: xEdit wbDefinitionsFNV.pas SPEL].
-    pub spell_flags: HashMap<FormId, u8>,
+    pub spell_flags: FormMap<u8>,
     /// RACE SPLO: the race's actor effects [hypothesis: as NPC_'s; none in FalloutNV.esm,
     /// observed].
-    pub race_spells: HashMap<FormId, Vec<FormId>>,
+    pub race_spells: FormMap<Vec<FormId>>,
     /// Voice types (VTYP) whose DNAM leaves "Allow Default Dialog" off: their speakers say
     /// only lines conditioned on them (docs/spec-notes/actor-flags.md §9).
-    pub voices_without_default: std::collections::HashSet<FormId>,
+    pub voices_without_default: FormSet,
     /// ARMO EITM: the object effect (ENCH) an armour piece carries.
-    pub armor_enchantments: HashMap<FormId, FormId>,
+    pub armor_enchantments: FormMap<FormId>,
     /// ENCH ENIT type: 2 Weapon (applied by a hit), 3 Apparel (applied while worn).
-    pub enchantment_types: HashMap<FormId, u32>,
+    pub enchantment_types: FormMap<u32>,
     /// Races with the Child flag (RACE DATA).
-    pub child_races: HashSet<FormId>,
+    pub child_races: FormSet,
     /// RACE ONAM and YNAM: the older and the younger race of a race (AgeRace)
     /// [documented: xEdit wbDefinitionsFNV.pas RACE "Older", "Younger"].
-    pub race_older: HashMap<FormId, FormId>,
-    pub race_younger: HashMap<FormId, FormId>,
+    pub race_older: FormMap<FormId>,
+    pub race_younger: FormMap<FormId>,
     /// Precomputed winning & load-order-merged `RACE` `HNAM`/`ENAM` lists and playable
     /// `HAIR`/`EYES` pools (`fnv_sim::race_merge`), shared with `fnv-actor`.
     pub race_hair_eye: fnv_sim::race_merge::RaceHairEyeData,
     /// FACT XNAM: (other faction, group combat reaction 0 neutral, 1 enemy, 2 ally,
     /// 3 friend).
-    pub faction_reactions: HashMap<FormId, Vec<(FormId, i64)>>,
+    pub faction_reactions: FormMap<Vec<(FormId, i64)>>,
     /// Directional decoded FACT XNAM disposition modifiers, separate from combat.
-    pub faction_modifiers: HashMap<FormId, Vec<(FormId, i64)>>,
+    pub faction_modifiers: FormMap<Vec<(FormId, i64)>>,
     /// FACT DATA flags as one number: the first byte's bits (1 Hidden from PC, 2 Evil,
     /// 4 Special Combat) and the second's shifted by 8 (256 Track Crime, 512 Allow Sell)
     /// [documented: xEdit wbDefinitionsFNV.pas FACT, schema `gameplay.json`; the numbering
     /// is the GECK wiki GetFactionFlags'] (docs/spec-notes/crime-karma.md §2).
-    pub faction_flags: HashMap<FormId, u16>,
+    pub faction_flags: FormMap<u16>,
     /// FACT WMI1: the reputation a faction's members count towards [documented: xEdit
     /// wbDefinitionsFNV.pas FACT "Reputation", schema `gameplay.json`; observed:
     /// GoodspringsFaction 00104C6E names RepNVGoodsprings 00104C22].
-    pub faction_reputations: HashMap<FormId, FormId>,
+    pub faction_reputations: FormMap<FormId>,
     /// Cells with an owner, the Public place flag or the Off Limits form flag
     /// (`crate::crime::CellDef`).
-    pub cells: HashMap<FormId, crate::crime::CellDef>,
+    pub cells: FormMap<crate::crime::CellDef>,
     /// Whether `Data\NVSE\Plugins\hNVSE.ini` enabled `[Main] bMergeRegionLists=1` at
     /// load time. Read once at load (never re-read after script writes) so script queries
     /// and world consumers always agree [documented: hNVSE 1.2 (Nexus Mods ID 85748,
@@ -1317,90 +1340,90 @@ pub struct GameData {
     /// `[Main] bMergeRegionLists=1` at load time so startup cost is zero when absent or
     /// disabled [observed: hNVSE 120 on 188TradingPost (`0x000DDF1C`) with a test
     /// override ESP; design: skipping interior cells and deleted overrides].
-    pub merged_cell_regions: HashMap<FormId, Vec<FormId>>,
+    pub merged_cell_regions: FormMap<Vec<FormId>>,
     /// XRNK of placed references: the faction rank that owns them (with an XOWN faction).
-    pub owner_ranks: HashMap<FormId, i32>,
-    pub destructibles: HashMap<FormId, DestructionDef>,
+    pub owner_ranks: FormMap<i32>,
+    pub destructibles: FormMap<DestructionDef>,
     /// WEAP DNAM skill (actor value code).
-    pub weapon_skills: HashMap<FormId, i64>,
+    pub weapon_skills: FormMap<i64>,
     /// WEAP DNAM animation type (the record's own numbering, 0 Hand to Hand … 13
     /// Thrown) [documented: xEdit wbWeaponAnimTypeEnum, schemas/fnv/objects.json].
-    pub weapon_anim_types: HashMap<FormId, i64>,
+    pub weapon_anim_types: FormMap<i64>,
     /// WEAP CRDT critical effect (SPEL FormID), populated only when non-zero
     /// [documented: xEdit wbDefinitionsFNV.pas WEAP CRDT, schemas/fnv/objects.json].
-    pub weapon_crit_effects: HashMap<FormId, FormId>,
+    pub weapon_crit_effects: FormMap<FormId>,
     /// FURN marker flags (MNAM as a little-endian number; 0 when absent): bit 30
     /// furniture to sit on, bit 31 to sleep on [observed: docs/spec-notes/furniture.md
     /// §1].
-    pub furniture: HashMap<FormId, u32>,
+    pub furniture: FormMap<u32>,
     /// IDLM: the idle collection of each idle marker base.
-    pub idle_markers: HashMap<FormId, crate::package::IdleCollection>,
+    pub idle_markers: FormMap<crate::package::IdleCollection>,
     /// IDLE: what playing an idle animation needs (`crate::idles`).
-    pub idles: HashMap<FormId, IdleDef>,
+    pub idles: FormMap<IdleDef>,
     /// The idle tree: each IDLE's children (the roots under `None`), siblings in the
     /// order their `previous` links chain them (animation.md §2.1).
     pub idle_children: HashMap<Option<FormId>, Vec<FormId>>,
     /// IMAD: how long each image space modifier plays.
-    pub image_modifiers: HashMap<FormId, ImageModifierDef>,
+    pub image_modifiers: FormMap<ImageModifierDef>,
     /// TACT: the record-header flags of every talking activator (radio stations: the
     /// Continuous Broadcast bit, `crate::radio`; docs/spec-notes/radio.md §2).
-    pub station_flags: HashMap<FormId, u32>,
+    pub station_flags: FormMap<u32>,
     /// TACT VNAM: each talking activator's voice type [documented: xEdit TACT "Voice
     /// Type"; schema `placed.json`], for GetIsVoiceType and the voice gate
     /// (`Game::voice_type_of`; #3060: The Pitt's Ashur intercom, DLC01RaiderMaleColdVoice).
-    pub talking_voices: HashMap<FormId, FormId>,
+    pub talking_voices: FormMap<FormId>,
     /// PERK: perks and traits ([`PerkDef`]).
-    pub perks: HashMap<FormId, PerkDef>,
+    pub perks: FormMap<PerkDef>,
     /// Precomputed set of every `PerkEffect::Ability(spell)` referenced by any loaded perk
     /// so `Game::sync_perk_abilities_of` tests stale perk abilities in O(1) instead of
     /// scanning every perk every frame [design].
-    pub perk_ability_spells: HashSet<FormId>,
+    pub perk_ability_spells: FormSet,
     /// AVIF: the name, short name, description and icon of each actor value
     /// ([`GameData::actor_value_info`]).
-    pub actor_value_infos: HashMap<FormId, ActorValueInfo>,
+    pub actor_value_infos: FormMap<ActorValueInfo>,
     /// RCPE: the recipes (`crate::crafting`).
-    pub recipes: HashMap<FormId, crate::crafting::RecipeDef>,
+    pub recipes: FormMap<crate::crafting::RecipeDef>,
     /// CPTH and CAMS: the camera paths and shots (`crate::camera_paths`).
-    pub camera_paths: HashMap<FormId, crate::camera_paths::CameraPathDef>,
-    pub camera_shots: HashMap<FormId, crate::camera_paths::CameraShotDef>,
+    pub camera_paths: FormMap<crate::camera_paths::CameraPathDef>,
+    pub camera_shots: FormMap<crate::camera_paths::CameraShotDef>,
     /// RCCT: the recipe categories and subcategories.
-    pub recipe_categories: HashMap<FormId, crate::crafting::RecipeCategoryDef>,
+    pub recipe_categories: FormMap<crate::crafting::RecipeCategoryDef>,
     /// CSNO: the casinos (`crate::casino`).
-    pub casinos: HashMap<FormId, crate::casino::CasinoDef>,
+    pub casinos: FormMap<crate::casino::CasinoDef>,
     /// CCRD: the Caravan cards (`crate::caravan`).
-    pub caravan_cards: HashMap<FormId, crate::caravan::CardDef>,
+    pub caravan_cards: FormMap<crate::caravan::CardDef>,
     /// CDCK: the Caravan decks.
-    pub caravan_decks: HashMap<FormId, crate::caravan::DeckDef>,
+    pub caravan_decks: FormMap<crate::caravan::DeckDef>,
     /// RADS, DEHY, HUNG, SLPD: the stages of rads and of Hardcore's needs by actor value
     /// code, lowest threshold first (`crate::needs`).
     pub need_stages: HashMap<u16, Vec<NeedStage>>,
     /// WATR XNAM: each water type's actor effect (`crate::radiation`).
-    pub water_effects: HashMap<FormId, FormId>,
+    pub water_effects: FormMap<FormId>,
     /// ACTI WNAM "Water Type": the activators the player drinks from (sinks, toilets,
     /// fountains, water pumps) and the water drunk [documented: xEdit ACTI WNAM; GECK
     /// wiki Activator, "Non scripted activators can serve as drinkable water sources"]
     /// (docs/spec-notes/activators.md §9).
-    pub drink_waters: HashMap<FormId, FormId>,
+    pub drink_waters: FormMap<FormId>,
     /// PWAT DNAM: each placeable water's water type, drunk from it (#8372).
-    pub placed_waters: HashMap<FormId, FormId>,
+    pub placed_waters: FormMap<FormId>,
     /// Activators that name a radio station (ACTI RNAM): radio receivers, whose on and
     /// off looks follow the radio rules (`crate::radio`), not their open state.
-    pub radio_receivers: HashSet<FormId>,
+    pub radio_receivers: FormSet,
     /// DOBJ DATA "Default Objects", by their place in the list ([`DefaultObject`])
     /// [documented: xEdit DOBJ] (docs/spec-notes/default-objects.md).
     pub default_objects: Vec<Option<FormId>>,
     /// WATR "Causes Damage" (FNAM bit 0) with its DATA damage: health a second lost in
     /// the water, by water type; only waters with the flag and a damage above 0
     /// (`crate::radiation`, docs/spec-notes/radiation.md §3.1).
-    pub water_damage: HashMap<FormId, f64>,
+    pub water_damage: FormMap<f64>,
     /// The radiation markers (placed references with XRAD) by the space they are in: a
     /// worldspace, or an interior cell (`crate::radiation`).
-    pub radiation_markers: HashMap<FormId, Vec<crate::radiation::RadMarker>>,
-    pub(crate) placed_actors_by_cell: HashMap<FormId, Vec<FormId>>,
+    pub radiation_markers: FormMap<Vec<crate::radiation::RadMarker>>,
+    pub(crate) placed_actors_by_cell: FormMap<Vec<FormId>>,
     /// CLAS DATA "Buys/Sells and Services" flags by class (`crate::services`)
     /// [documented: xEdit wbDefinitionsFNV.pas CLAS DATA, after the four tag skills and
     /// the class flags].
-    pub class_services: HashMap<FormId, u32>,
+    pub class_services: FormMap<u32>,
     pub issues: Issues,
     pub read_issues: ReadIssues,
     /// What the compile of mods' source text made of each unit it picked
@@ -1416,7 +1439,7 @@ pub struct GameData {
     /// [`GameData::attached_models`], found the first time it is asked.
     attached_models: OnceLock<Vec<String>>,
     /// [`GameData::divided_faction`]'s factions, found the first time it is asked.
-    divided_factions: OnceLock<HashSet<FormId>>,
+    divided_factions: OnceLock<FormSet>,
 }
 
 /// An idle animation (IDLE) as far as playing it goes: the file it names and how often
@@ -1492,15 +1515,15 @@ impl IdleDef {
 /// chain: first a sibling whose previous is not in the group, then the one naming it,
 /// and so on; siblings outside any chain come last in FormID order [observed: 357 of 364
 /// sibling groups form one chain, animation.md §2.1].
-pub fn idle_children(idles: &HashMap<FormId, IdleDef>) -> HashMap<Option<FormId>, Vec<FormId>> {
+pub fn idle_children(idles: &FormMap<IdleDef>) -> HashMap<Option<FormId>, Vec<FormId>> {
     let mut groups: HashMap<Option<FormId>, Vec<FormId>> = HashMap::new();
     for (id, d) in idles {
         groups.entry(d.parent).or_default().push(*id);
     }
     for list in groups.values_mut() {
         list.sort();
-        let members: std::collections::HashSet<FormId> = list.iter().copied().collect();
-        let mut after: HashMap<FormId, FormId> = HashMap::new();
+        let members: FormSet = list.iter().copied().collect();
+        let mut after: FormMap<FormId> = Default::default();
         for id in list.iter() {
             if let Some(p) = idles[id].previous.filter(|p| members.contains(p)) {
                 after.entry(p).or_insert(*id);
@@ -1966,7 +1989,7 @@ pub type Fields = Vec<([u8; 4], Json)>;
 
 pub struct RecordFields {
     schema: Schema,
-    records: HashMap<FormId, (Record, OnceLock<Fields>)>,
+    records: FormMap<(Record, OnceLock<Fields>)>,
 }
 
 impl RecordFields {
@@ -2157,11 +2180,44 @@ impl StepClock {
     }
 }
 
+type FormOrder = FormMap<(u8, u32)>;
+
+fn form_orders(lo: &LoadOrder) -> (FormOrder, FormOrder) {
+    // Visit records in file order. Only the relatively few items and
+    // actors need an index lookup. Require the very first definition,
+    // including when an override or duplicate changes the signature.
+    let mut item_order = FormMap::default();
+    let mut actor_order = FormMap::default();
+    for (plugin, records) in lo.records.iter().enumerate() {
+        for (ordinal, record) in records.iter().enumerate() {
+            let sig = &record.header.sig;
+            let actor = matches!(sig, b"NPC_" | b"CREA");
+            if !actor && crate::functions::items::form_type_code(sig).is_none() {
+                continue;
+            }
+            let Some(g) = lo.to_global(plugin, record.header.form_id) else { continue };
+            let pos = (plugin as u8, ordinal as u32);
+            if lo.index.get(&g).and_then(|defs| defs.first()).is_some_and(|d| (d.plugin, d.ordinal) == pos) {
+                let order = if actor { &mut actor_order } else { &mut item_order };
+                order.insert(FormId(g), pos);
+            }
+        }
+    }
+    (item_order, actor_order)
+}
+
 impl GameData {
     /// Build from a load order. `functions` is the parsed `functions.json` (for the
     /// condition parameter types); `table` the function table built from it.
     pub fn build(lo: &LoadOrder, schema: &Schema, table: FunctionTable, functions: &Json, refs: &RefTable) -> GameData {
-        Self::build_with(lo, schema, table, functions, refs, false)
+        Self::build_with(lo, schema, table, functions, refs, false, None)
+    }
+
+    /// For the background loader. Group signatures as the winning records go
+    /// into the game, before scripts can ask for the first loaded type list.
+    /// Callers editing the signature table after loading should use [Self::build].
+    pub fn build_for_play(lo: &LoadOrder, schema: &Schema, table: FunctionTable, functions: &Json, refs: &RefTable) -> GameData {
+        Self::build_with(lo, schema, table, functions, refs, false, Some(TypeLists::default()))
     }
 
     /// Enable `hNVSE.ini` `[Main] bMergeRegionLists=1` merging and compute
@@ -2206,10 +2262,18 @@ impl GameData {
     /// label are checked against those found by owner. Not for the game: it is slower.
     #[doc(hidden)]
     pub fn build_the_long_way(lo: &LoadOrder, schema: &Schema, table: FunctionTable, functions: &Json, refs: &RefTable) -> GameData {
-        Self::build_with(lo, schema, table, functions, refs, true)
+        Self::build_with(lo, schema, table, functions, refs, true, None)
     }
 
-    fn build_with(lo: &LoadOrder, schema: &Schema, table: FunctionTable, functions: &Json, refs: &RefTable, long_way: bool) -> GameData {
+    fn build_with(
+        lo: &LoadOrder,
+        schema: &Schema,
+        table: FunctionTable,
+        functions: &Json,
+        refs: &RefTable,
+        long_way: bool,
+        mut types: Option<TypeLists>,
+    ) -> GameData {
         let build_start = std::time::Instant::now();
         let mut clock = StepClock::new();
         let param_types = ParamTypes::from_catalogue(functions);
@@ -2234,38 +2298,24 @@ impl GameData {
         let mut unit_reads: Vec<(u32, Box<Read>)> = winners
             .par_iter()
             .filter(|w| if long_way { carries_units_copying(w.2) } else { carries_units(w.2) })
-            .map(|&(g, pi, r)| (g, Box::new(read_one(lo, schema, &param_types, g, pi, r))))
+            .map_init(
+                || (!long_way).then(|| UnitReader::new(schema)),
+                |reader, &(g, pi, r)| (g, Box::new(read_one_with_units(lo, schema, &param_types, g, pi, r, reader.as_mut()))),
+            )
             .collect();
         clock.lap(&format!("{} records with script units read", unit_reads.len()));
-        let item_order: HashMap<FormId, (u8, u32)> = lo
-            .index
-            .iter()
-            .filter_map(|(&g, defs)| {
-                let first = defs.first()?;
-                let r = lo.records[first.plugin as usize][first.ordinal as usize];
-                crate::functions::items::form_type_code(&r.header.sig).map(|_| (FormId(g), (first.plugin, first.ordinal)))
-            })
-            .collect();
-        clock.lap("item order");
-        let actor_order: HashMap<FormId, (u8, u32)> = lo
-            .index
-            .iter()
-            .filter_map(|(&g, defs)| {
-                let first = defs.first()?;
-                let r = lo.records[first.plugin as usize][first.ordinal as usize];
-                matches!(&r.header.sig, b"NPC_" | b"CREA").then_some((FormId(g), (first.plugin, first.ordinal)))
-            })
-            .collect();
-        let object_bounds: HashMap<FormId, [i16; 6]> = winners
+        let (item_order, actor_order) = form_orders(lo);
+        clock.lap("item and actor order");
+        let object_bounds: FormMap<[i16; 6]> = winners
             .par_iter()
             .filter(|(_, _, r)| BOUNDS_SIGS.contains(&r.header.sig))
             .filter_map(|&(g, _, r)| Some((FormId(g), if long_way { bounds_of_copying(r) } else { bounds_of(r) }?)))
             .collect();
         clock.lap("object bounds");
-        let form_flags: HashMap<FormId, u32> = winners.iter().filter(|(_, _, r)| r.header.flags != 0).map(|&(g, _, r)| (FormId(g), r.header.flags)).collect();
+        let form_flags: FormMap<u32> = winners.iter().filter(|(_, _, r)| r.header.flags != 0).map(|&(g, _, r)| (FormId(g), r.header.flags)).collect();
         let record_fields = RecordFields::new(schema, winners.iter().filter(|(_, _, r)| FIELD_SIGS.contains(&r.header.sig)).map(|&(g, _, r)| (FormId(g), r.clone())));
-        let station_flags: HashMap<FormId, u32> = winners.iter().filter(|w| &w.2.header.sig == b"TACT").map(|w| (FormId(w.0), w.2.header.flags)).collect();
-        let talking_voices: HashMap<FormId, FormId> = winners
+        let station_flags: FormMap<u32> = winners.iter().filter(|w| &w.2.header.sig == b"TACT").map(|w| (FormId(w.0), w.2.header.flags)).collect();
+        let talking_voices: FormMap<FormId> = winners
             .iter()
             .filter(|w| &w.2.header.sig == b"TACT")
             .filter_map(|&(g, pi, r)| {
@@ -2281,7 +2331,7 @@ impl GameData {
             .collect();
         clock.lap("form flags, record field handles");
         let radiation_markers = crate::radiation::markers(refs);
-        let mut placed_actors_by_cell: HashMap<FormId, Vec<FormId>> = HashMap::new();
+        let mut placed_actors_by_cell: FormMap<Vec<FormId>> = Default::default();
         for actor in refs.refs.values().filter(|r| matches!(&r.sig, b"ACHR" | b"ACRE")) {
             if let Some(cell) = actor.cell {
                 placed_actors_by_cell.entry(cell).or_default().push(actor.id);
@@ -2300,105 +2350,106 @@ impl GameData {
             plugin_texts: lo.plugins.iter().map(|p| (p.header.author.clone(), p.header.description.clone())).collect(),
             units: Vec::new(),
             unit_by_key: HashMap::new(),
-            scripts: HashMap::new(),
+            scripts: Default::default(),
             quests: BTreeMap::new(),
-            infos: HashMap::new(),
-            topics: HashMap::new(),
+            infos: Default::default(),
+            topics: Default::default(),
             lines_moved_by_previous: 0,
-            shared_lines: HashMap::new(),
-            linked_from: HashMap::new(),
-            chain_continuations: HashSet::new(),
-            topic_defs: HashMap::new(),
+            shared_lines: Default::default(),
+            linked_from: Default::default(),
+            chain_continuations: Default::default(),
+            topic_defs: Default::default(),
             top_level: Vec::new(),
             greeting: None,
             goodbye: None,
             speech_challenge_failure: None,
-            packages: HashMap::new(),
-            patrol_scripts: HashMap::new(),
-            package_defs: HashMap::new(),
-            messages: HashMap::new(),
-            terminals: HashMap::new(),
-            notes: HashMap::new(),
-            form_lists: HashMap::new(),
-            repair_lists: HashMap::new(),
-            menu_icons: HashMap::new(),
-            actors: HashMap::new(),
-            combat_styles: HashMap::new(),
-            leveled_actors: HashMap::new(),
-            form_script: HashMap::new(),
+            packages: Default::default(),
+            patrol_scripts: Default::default(),
+            package_defs: Default::default(),
+            messages: Default::default(),
+            terminals: Default::default(),
+            notes: Default::default(),
+            form_lists: Default::default(),
+            repair_lists: Default::default(),
+            menu_icons: Default::default(),
+            actors: Default::default(),
+            combat_styles: Default::default(),
+            leveled_actors: Default::default(),
+            form_script: Default::default(),
             edids: HashMap::new(),
-            edid_of: HashMap::new(),
+            edid_of: Default::default(),
             item_order,
             actor_order,
             object_bounds,
             form_flags,
-            full_names: HashMap::new(),
-            sigs: HashMap::new(),
+            full_names: Default::default(),
+            sigs: Default::default(),
             forms_by_type_cache: std::sync::RwLock::new(None),
             has_runtime_overlay: std::sync::atomic::AtomicBool::new(false),
+            runtime_actor_rev: std::sync::atomic::AtomicU64::new(crate::zones::next_actor_lists_gen()),
             runtime_overlay: std::sync::RwLock::new(GameDataRuntimeOverlay::default()),
             ini_texts: Vec::new(),
             record_fields,
             scripted_by_cell: BTreeMap::new(),
             template_scripted_by_cell: BTreeMap::new(),
-            reputations: HashMap::new(),
-            reputation_names: HashMap::new(),
-            challenges: HashMap::new(),
-            challenge_thresholds: HashMap::new(),
-            challenge_defs: HashMap::new(),
-            regions: HashMap::new(),
-            magic_effects: HashMap::new(),
-            effect_items: HashMap::new(),
-            ingestibles: HashMap::new(),
-            spell_types: HashMap::new(),
-            spell_flags: HashMap::new(),
-            race_spells: HashMap::new(),
+            reputations: Default::default(),
+            reputation_names: Default::default(),
+            challenges: Default::default(),
+            challenge_thresholds: Default::default(),
+            challenge_defs: Default::default(),
+            regions: Default::default(),
+            magic_effects: Default::default(),
+            effect_items: Default::default(),
+            ingestibles: Default::default(),
+            spell_types: Default::default(),
+            spell_flags: Default::default(),
+            race_spells: Default::default(),
             voices_without_default: Default::default(),
-            armor_enchantments: HashMap::new(),
-            enchantment_types: HashMap::new(),
-            child_races: HashSet::new(),
-            race_older: HashMap::new(),
-            race_younger: HashMap::new(),
+            armor_enchantments: Default::default(),
+            enchantment_types: Default::default(),
+            child_races: Default::default(),
+            race_older: Default::default(),
+            race_younger: Default::default(),
             race_hair_eye,
-            faction_reactions: HashMap::new(),
-            faction_modifiers: HashMap::new(),
-            faction_flags: HashMap::new(),
-            faction_reputations: HashMap::new(),
-            cells: HashMap::new(),
+            faction_reactions: Default::default(),
+            faction_modifiers: Default::default(),
+            faction_flags: Default::default(),
+            faction_reputations: Default::default(),
+            cells: Default::default(),
             hnvse_merge_region_lists: false,
-            merged_cell_regions: HashMap::new(),
-            owner_ranks: HashMap::new(),
-            destructibles: HashMap::new(),
-            weapon_skills: HashMap::new(),
-            weapon_anim_types: HashMap::new(),
-            weapon_crit_effects: HashMap::new(),
-            furniture: HashMap::new(),
-            idle_markers: HashMap::new(),
-            idles: HashMap::new(),
+            merged_cell_regions: Default::default(),
+            owner_ranks: Default::default(),
+            destructibles: Default::default(),
+            weapon_skills: Default::default(),
+            weapon_anim_types: Default::default(),
+            weapon_crit_effects: Default::default(),
+            furniture: Default::default(),
+            idle_markers: Default::default(),
+            idles: Default::default(),
             idle_children: HashMap::new(),
-            image_modifiers: HashMap::new(),
+            image_modifiers: Default::default(),
             station_flags,
             talking_voices,
-            perks: HashMap::new(),
-            perk_ability_spells: HashSet::new(),
-            actor_value_infos: HashMap::new(),
-            recipes: HashMap::new(),
-            camera_paths: HashMap::new(),
-            camera_shots: HashMap::new(),
-            recipe_categories: HashMap::new(),
-            casinos: HashMap::new(),
-            caravan_cards: HashMap::new(),
-            caravan_decks: HashMap::new(),
+            perks: Default::default(),
+            perk_ability_spells: Default::default(),
+            actor_value_infos: Default::default(),
+            recipes: Default::default(),
+            camera_paths: Default::default(),
+            camera_shots: Default::default(),
+            recipe_categories: Default::default(),
+            casinos: Default::default(),
+            caravan_cards: Default::default(),
+            caravan_decks: Default::default(),
             need_stages: HashMap::new(),
-            water_effects: HashMap::new(),
-            drink_waters: HashMap::new(),
-            placed_waters: HashMap::new(),
-            radio_receivers: HashSet::new(),
+            water_effects: Default::default(),
+            drink_waters: Default::default(),
+            placed_waters: Default::default(),
+            radio_receivers: Default::default(),
             default_objects: Vec::new(),
-            water_damage: HashMap::new(),
+            water_damage: Default::default(),
             radiation_markers,
             placed_actors_by_cell,
-            class_services: HashMap::new(),
+            class_services: Default::default(),
             issues: Issues::default(),
             read_issues: ReadIssues::default(),
             source_units: Vec::new(),
@@ -2447,11 +2498,31 @@ impl GameData {
         // of a unit only what `source_compile::apply` leaves alone.
         let table = std::mem::take(&mut d.table);
         if long_way {
-            let recompiled = crate::source_compile::compile_picked(lo, schema, &table, &units);
+            let recompiled = crate::source_compile::compile_picked(lo, schema, &table, &units, &HashMap::new());
             d.source_units.extend(crate::source_compile::apply(&mut units, recompiled, &mut d.issues));
         }
+        // Both readers would inflate the same compressed terrain to look
+        // for script fields. Only share a successful negative result. The
+        // compiler also reads nonwinning versions, so retain record identity.
+        let plain_land: HashMap<u32, &Record> = if long_way {
+            HashMap::new()
+        } else {
+            // Compressed terrain clusters in FormID order. Bound the chunks
+            // so that a worker hitting one such cluster can share its work.
+            winners.par_iter().with_max_len(1024)
+                .filter(|(_, _, r)| r.header.sig == *b"LAND" && reads_nothing(r))
+                .map(|&(id, _, r)| (id, r))
+                .collect()
+        };
+        clock.lap("terrain checked for script fields");
         let recompiled = std::thread::scope(|scope| {
-            let compile = scope.spawn(|| if long_way { crate::source_compile::Recompiled::none() } else { crate::source_compile::compile_picked(lo, schema, &table, &units) });
+            let compile = scope.spawn(|| {
+                if long_way {
+                    crate::source_compile::Recompiled::none()
+                } else {
+                    crate::source_compile::compile_picked(lo, schema, &table, &units, &plain_land)
+                }
+            });
             // In form order, as one list read all at once was.
             let mut unit_reads: HashMap<u32, Box<Read>> = unit_reads.into_iter().collect();
             // The reads run a slice at a time inside the loop below: their time is summed here,
@@ -2466,7 +2537,8 @@ impl GameData {
                         if unit_reads.contains_key(&g) {
                             return None;
                         }
-                        (long_way || !reads_nothing(r)).then(|| Box::new(read_one(lo, schema, &param_types, g, pi, r)))
+                        let skip = !long_way && if r.header.sig == *b"LAND" { plain_land.contains_key(&g) } else { reads_nothing(r) };
+                        (!skip).then(|| Box::new(read_one(lo, schema, &param_types, g, pi, r)))
                     })
                     .collect();
                 read_time.set(read_time.get() + read_start.elapsed());
@@ -2479,6 +2551,9 @@ impl GameData {
             });
             for (id, sig, r) in reads {
                 d.sigs.insert(id, sig);
+                if let Some(lists) = types.as_mut() {
+                    lists.add(id, &sig);
+                }
                 let Some(r) = r else { continue };
                 if let Some(e) = r.edid {
                     d.edids.entry(e.to_ascii_lowercase()).or_insert(id);
@@ -2756,6 +2831,9 @@ impl GameData {
             clock.lap("waited for the source compile");
             recompiled
         });
+        if let Some(lists) = types {
+            d.forms_by_type_cache = std::sync::RwLock::new(Some((d.sigs.len(), lists.finish())));
+        }
         d.table = table;
         d.source_units.extend(crate::source_compile::apply(&mut units, recompiled, &mut d.issues));
         for (u, c) in units.iter_mut().enumerate() {
@@ -2818,7 +2896,7 @@ impl GameData {
         // they get OnLoad and OnReset, so the leveled spawns' placeholder
         // `VCrILikeOblivionChancedSpawns` kills itself as its cell loads
         // (docs/spec-notes/dead-on-spawn.md §4.1, #3228).
-        let mut through_template: HashMap<FormId, bool> = HashMap::new();
+        let mut through_template: FormMap<bool> = Default::default();
         for (id, p) in &refs.refs {
             let Some(cell) = p.cell else { continue };
             if d.script_of_base(p.base).is_some() {
@@ -2870,7 +2948,7 @@ impl GameData {
         self.divided_factions
             .get_or_init(|| {
                 let names_none = |f: &FormId| self.faction_reactions.get(f).is_none_or(|v| v.is_empty());
-                let mut beside: HashMap<FormId, HashSet<FormId>> = HashMap::new();
+                let mut beside: FormMap<FormSet> = Default::default();
                 for a in self.actors.values().filter(|a| !a.template_factions) {
                     let member = || a.factions.iter().filter(|(_, rank)| *rank >= 0);
                     for (f, _) in member().filter(|(f, _)| names_none(f)) {
@@ -3036,7 +3114,8 @@ impl GameData {
     /// Fists 1F4, then FalloutNV.esm's WEAP records as the file has them, the last
     /// plugin's last; hypothesis: the low forms' order].
     ///
-    /// The first call sorts the forms into their types in one pass over `sigs`; each type
+    /// The play loader groups forms by type while reading them. Otherwise
+    /// the first call groups all signatures in one pass. Each type
     /// is put in order the first time it is asked for, and later calls only copy the list
     /// out. Before, each new type walked all of `sigs` (every record of the load order)
     /// again: GetLoadedTypeArray cost 4.5 to 7.3 ms a call on average, up to 48 ms, as
@@ -3066,7 +3145,8 @@ impl GameData {
             }
         };
         let sorted = |forms: &mut Vec<FormId>| {
-            forms.sort_by_key(&order);
+            // Resolve item and actor order once per form instead of on each comparison.
+            forms.sort_by_cached_key(&order);
             forms.clone()
         };
         let Ok(mut cache) = self.forms_by_type_cache.write() else {
@@ -3075,13 +3155,11 @@ impl GameData {
             return sorted(&mut forms);
         };
         if cache.as_ref().is_none_or(|(n, _)| *n != size) {
-            let mut index = FormsByType::new();
-            for (&f, s) in &self.sigs {
-                if let Some(c) = loaded_type_code(s) {
-                    index.entry(c).or_default().1.push(f);
-                }
+            let mut lists = TypeLists::default();
+            for (&id, sig) in &self.sigs {
+                lists.add(id, sig);
             }
-            *cache = Some((size, index));
+            *cache = Some((size, lists.finish()));
         }
         match cache.as_mut().and_then(|(_, index)| index.get_mut(&code)) {
             None => Vec::new(),
@@ -3102,6 +3180,22 @@ impl GameData {
             }
         }
         self.sigs.get(&id).copied()
+    }
+
+    /// Whether every actor is as the plugins define it.
+    #[inline]
+    pub(crate) fn only_authored_actors(&self) -> bool {
+        !self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// A direct, untemplated actor is its own source for every group.
+    /// Leave runtime forms and overlays to the full resolver.
+    #[inline]
+    pub(crate) fn untemplated_actor(&self, base: FormId) -> Option<&ActorDef> {
+        if !self.only_authored_actors() {
+            return None;
+        }
+        self.actors.get(&base).filter(|d| d.template.is_none())
     }
 
     /// A perk's definition: a code mod's registered perk (`content.define`), else the
@@ -3173,6 +3267,16 @@ impl GameData {
         self.runtime_overlay_actor(id).or_else(|| self.actors.get(&id).cloned())
     }
 
+    // The same Game can receive a different GameData. Equal numbers of edits
+    // to different data sets must not share a cached template answer.
+    fn bump_runtime_actor_rev(&self) {
+        self.runtime_actor_rev.store(crate::zones::next_actor_lists_gen(), std::sync::atomic::Ordering::Release);
+    }
+
+    pub(crate) fn runtime_actor_rev(&self) -> u64 {
+        self.runtime_actor_rev.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// Upsert a runtime-defined form's signature, Editor ID, display name, and optional
     /// actor / faction-reaction metadata in `GameData`'s runtime overlay.
     pub fn upsert_runtime_form_meta(
@@ -3192,10 +3296,14 @@ impl GameData {
             if let Some(n) = full_name {
                 ov.full_names.insert(id, n);
             }
+            let actor_changed = actor.is_some();
             if let Some(a) = actor {
                 ov.actors.insert(id, a);
             }
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+            if actor_changed {
+                self.bump_runtime_actor_rev();
+            }
         }
     }
 
@@ -3225,7 +3333,9 @@ impl GameData {
             ov.sigs.remove(&id);
             ov.edid_of.remove(&id);
             ov.full_names.remove(&id);
-            ov.actors.remove(&id);
+            if ov.actors.remove(&id).is_some() {
+                self.bump_runtime_actor_rev();
+            }
             ov.template_base.remove(&id);
             ov.perks.remove(&id);
             ov.edids.retain(|_, v| *v != id);
@@ -3246,14 +3356,21 @@ impl GameData {
                 .or_default()
                 .push((token, actor_base, level, count));
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+            self.bump_runtime_actor_rev();
         }
     }
 
     /// Remove an additive leveled-actor injection by its owning handle token.
     pub fn remove_runtime_leveled_actor(&self, token: u64) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
+            let mut changed = false;
             for entries in ov.leveled_actor_injections.values_mut() {
+                let before = entries.len();
                 entries.retain(|(t, _, _, _)| *t != token);
+                changed |= entries.len() != before;
+            }
+            if changed {
+                self.bump_runtime_actor_rev();
             }
             ov.leveled_actor_injections.retain(|_, v| !v.is_empty());
             let active = !ov.sigs.is_empty()
@@ -3376,7 +3493,7 @@ impl GameData {
     /// inside a quest; docs/spec-notes/dialogue.md §4].
     pub fn lines_by_priority(&self, topic: FormId) -> Vec<FormId> {
         let mut lines: Vec<FormId> = self.topics.get(&topic).cloned().unwrap_or_default();
-        lines.sort_by_key(|i| std::cmp::Reverse(self.line_priority(*i)));
+        lines.sort_by_cached_key(|i| std::cmp::Reverse(self.line_priority(*i)));
         lines
     }
 
@@ -3385,11 +3502,12 @@ impl GameData {
     /// [observed: Red Lucy's choice VMS38VMS38RedLucyTopic047 has no line of its own and
     /// shares the answer of the topic with the same prompt (VMS38VMS38RedLucyTopic004); of the 257
     /// player lines whose choices all lack lines of their own, 250 get a choice with
-    /// lines this way, dialogue.md §1.2], sorted as [`GameData::lines_by_priority`].
+    /// lines this way, dialogue.md §1.2], sorted as [`GameData::lines_by_priority`]. A
+    /// running game asks [`crate::game::Game::lines_tried`], which keeps the answer.
     pub fn lines_tried(&self, topic: FormId) -> Vec<FormId> {
         let Some(merged) = self.shared_lines.get(&topic) else { return self.lines_by_priority(topic) };
         let mut lines = merged.clone();
-        lines.sort_by_key(|i| std::cmp::Reverse(self.line_priority(*i)));
+        lines.sort_by_cached_key(|i| std::cmp::Reverse(self.line_priority(*i)));
         lines
     }
 
@@ -3406,7 +3524,7 @@ impl GameData {
 
 /// [`GameData::chain_continuations`]: the follow-ups of each line that are stored under
 /// that line's own topic.
-fn chain_continuations(infos: &HashMap<FormId, InfoDef>) -> HashSet<FormId> {
+fn chain_continuations(infos: &FormMap<InfoDef>) -> FormSet {
     infos
         .values()
         .filter(|i| i.topic.is_some())
@@ -3431,8 +3549,8 @@ fn chain_continuations(infos: &HashMap<FormId, InfoDef>) -> HashSet<FormId> {
 /// order wins); missing INFOs are skipped. A topic with a valid pair under no QSTI keeps
 /// the topic-wide merge (the index as a place in the whole list). Maps here are lookups
 /// only: the order comes from the stored lines, the QSTI list and sorted keys.
-fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, TopicDef>, infos: &HashMap<FormId, InfoDef>) -> HashMap<FormId, Vec<FormId>> {
-    let mut out = HashMap::new();
+fn shared_lines(topics: &FormMap<Vec<FormId>>, defs: &FormMap<TopicDef>, infos: &FormMap<InfoDef>) -> FormMap<Vec<FormId>> {
+    let mut out = FormMap::default();
     for (id, t) in defs {
         let mut pairs: Vec<_> = t.shared_infos.iter().filter(|s| s.info.is_some_and(|i| infos.contains_key(&i))).collect();
         if pairs.is_empty() {
@@ -3455,9 +3573,9 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
             continue;
         }
         let own = topics.get(id).cloned().unwrap_or_default();
-        let mut seen: HashSet<FormId> = own.iter().copied().collect();
+        let mut seen: FormSet = own.iter().copied().collect();
         // Where each quest's own lines stand in the topic's stored list.
-        let mut own_at: HashMap<FormId, Vec<usize>> = HashMap::new();
+        let mut own_at: FormMap<Vec<usize>> = Default::default();
         for (at, i) in own.iter().enumerate() {
             if let Some(quest) = infos.get(i).and_then(|d| d.quest) {
                 own_at.entry(quest).or_default().push(at);
@@ -3465,7 +3583,7 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
         }
         // Each listing quest's list: None for one of its own lines, Some for a shared
         // line with its index order.
-        let mut quest_lines: HashMap<FormId, Vec<Option<(FormId, i32)>>> = HashMap::new();
+        let mut quest_lines: FormMap<Vec<Option<(FormId, i32)>>> = Default::default();
         for s in pairs {
             let i = s.info.unwrap(); // Filtered above.
             if !seen.insert(i) {
@@ -3515,8 +3633,8 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
 
 /// [`GameData::linked_from`]: each line with a Link From list puts its topic under
 /// every topic the list names, once, in the topics' record order.
-fn linked_from(defs: &HashMap<FormId, TopicDef>, infos: &HashMap<FormId, InfoDef>) -> HashMap<FormId, Vec<FormId>> {
-    let mut out: HashMap<FormId, Vec<FormId>> = HashMap::new();
+fn linked_from(defs: &FormMap<TopicDef>, infos: &FormMap<InfoDef>) -> FormMap<Vec<FormId>> {
+    let mut out: FormMap<Vec<FormId>> = Default::default();
     for i in infos.values().filter(|i| !i.link_from.is_empty()) {
         let Some(t) = i.topic else { continue };
         for &x in &i.link_from {
@@ -3537,9 +3655,9 @@ fn linked_from(defs: &HashMap<FormId, TopicDef>, infos: &HashMap<FormId, InfoDef
 /// file), where each topic (DIAL) is first defined (plugin, record ordinal), and the
 /// plugin that first defines each line.
 type TopicLines = (
-    HashMap<FormId, Vec<FormId>>,
-    HashMap<FormId, (usize, usize)>,
-    HashMap<FormId, usize>,
+    FormMap<Vec<FormId>>,
+    FormMap<(usize, usize)>,
+    FormMap<usize>,
     Vec<crate::itr_cover::RawCoverMesh>,
 );
 
@@ -3556,10 +3674,10 @@ type TopicLines = (
 /// straight behind it), a PNAM 0 line from a later plugin (left at the end), and broken
 /// chains (left in file order)].
 /// Returns how many lines it moved.
-pub fn follow_previous(list: &mut Vec<FormId>, first_plugin: &HashMap<FormId, usize>, infos: &HashMap<FormId, InfoDef>) -> usize {
+pub fn follow_previous(list: &mut Vec<FormId>, first_plugin: &FormMap<usize>, infos: &FormMap<InfoDef>) -> usize {
     let plugin = |i: &FormId| first_plugin.get(i).copied().unwrap_or(usize::MAX);
     let mut out: Vec<FormId> = Vec::with_capacity(list.len());
-    let mut moved: std::collections::HashSet<FormId> = std::collections::HashSet::new();
+    let mut moved: FormSet = Default::default();
     for &line in list.iter() {
         let at = infos
             .get(&line)
@@ -3582,7 +3700,7 @@ fn topic_lines(lo: &LoadOrder) -> TopicLines {
     use fnv_esm::raw::{group_type, visit_records};
     // Line -> (topic, plugin, ordinal) of its first definition.
     let mut first: HashMap<u32, (u32, usize, usize)> = HashMap::new();
-    let mut dial: HashMap<FormId, (usize, usize)> = HashMap::new();
+    let mut dial: FormMap<(usize, usize)> = Default::default();
     let mut cover_navms: Vec<crate::itr_cover::RawCoverMesh> = Vec::new();
     for (pi, p) in lo.plugins.iter().enumerate() {
         let mut ord = 0usize;
@@ -3612,8 +3730,8 @@ fn topic_lines(lo: &LoadOrder) -> TopicLines {
             first.entry(info).or_insert((topic, pi, ord));
         });
     }
-    let mut by_topic: HashMap<FormId, Vec<(usize, usize, FormId)>> = HashMap::new();
-    let mut first_plugin: HashMap<FormId, usize> = HashMap::with_capacity(first.len());
+    let mut by_topic: FormMap<Vec<(usize, usize, FormId)>> = Default::default();
+    let mut first_plugin: FormMap<usize> = FormMap::with_capacity_and_hasher(first.len(), Default::default());
     for (info, (topic, pi, ord)) in first {
         by_topic.entry(FormId(topic)).or_default().push((pi, ord, FormId(info)));
         first_plugin.insert(FormId(info), pi);
@@ -3629,6 +3747,18 @@ fn topic_lines(lo: &LoadOrder) -> TopicLines {
 }
 
 fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usize, r: &Record) -> Read {
+    read_one_with_units(lo, schema, types, g, pi, r, None)
+}
+
+fn read_one_with_units(
+    lo: &LoadOrder,
+    schema: &Schema,
+    types: &ParamTypes,
+    g: u32,
+    pi: usize,
+    r: &Record,
+    reader: Option<&mut UnitReader<'_>>,
+) -> Read {
     let mut out = Read::default();
     let sig = r.header.sig;
     let subs = match r.subrecords() {
@@ -3839,16 +3969,27 @@ fn read_one(lo: &LoadOrder, schema: &Schema, types: &ParamTypes, g: u32, pi: usi
         }
         _ => {}
     }
+    let project_info = reader.is_some() && &sig == b"INFO";
     // A patrol point's result script (REFR with XPPA) is a unit too.
     if UNIT_SIGS.contains(&&sig) || (&sig == b"REFR" && subs.iter().any(|s| &s.sig == b"XPPA")) {
         let plugin = &lo.plugins[pi].name;
         let to_global = |l: u32| lo.to_global(pi, l);
-        out.units = read_record(r, plugin, &to_global, schema, &mut out.read_issues);
+        out.units = match reader {
+            Some(reader) => read_record_parts(r, &subs, plugin, &to_global, reader, &mut out.read_issues),
+            None => read_record(r, plugin, &to_global, schema, &mut out.read_issues),
+        };
     }
     if !wanted {
         return out;
     }
-    let decoded: Vec<(&[u8; 4], Option<Json>)> = subs.iter().map(|s| (&s.sig, val(s))).collect();
+    // INFO dialogue and destruction use none of the embedded script
+    // fields. Their owner, bytes, text and diagnostics were all read above.
+    // Keep NEXT, CTDA and all other fields (including unexpected ones).
+    let decoded: Vec<(&[u8; 4], Option<Json>)> = subs
+        .iter()
+        .filter(|s| !project_info || !matches!(&s.sig, b"SCHR" | b"SCDA" | b"SCTX" | b"SLSD" | b"SCVR" | b"SCRO" | b"SCRV"))
+        .map(|s| (&s.sig, val(s)))
+        .collect();
     if let Some((_, Some(h))) = decoded.iter().find(|(s, _)| *s == b"DEST") {
         let mut dd = DestructionDef { health: h.get("health").and_then(Json::as_i64).unwrap_or(0) as i32, vats_targetable: flag_bits(h.get("flags")) & 1 != 0, stages: Vec::new() };
         for (sig, v) in decoded.iter() {
@@ -4824,6 +4965,30 @@ mod reads_nothing_tests {
         Plugin::parse(&[tes4, group].concat(), "T.esm".into()).unwrap()
     }
 
+    #[test]
+    fn form_order_uses_the_first_definition_even_if_the_signature_changes() {
+        let master = plugin(&[
+            record(b"WEAP", 1, &[]),
+            record(b"NPC_", 2, &[]),
+            record(b"STAT", 3, &[]),
+            record(b"BOOK", 3, &[]),
+            record(b"CREA", 4, &[]),
+        ]);
+        let mut patch = plugin(&[
+            record(b"CREA", 1, &[]),
+            record(b"AMMO", 2, &[]),
+            record(b"NPC_", 3, &[]),
+            record(b"KEYM", 0x0100_0800, &[]),
+        ]);
+        patch.name = "P.esp".into();
+        patch.header.masters.push(fnv_esm::plugin::MasterRef { name: master.name.clone(), data: None });
+        let plugins = [master, patch];
+        let lo = LoadOrder::new(&plugins).unwrap();
+        let (items, actors) = form_orders(&lo);
+        assert_eq!(items, [(FormId(1), (0, 0)), (FormId(0x0100_0800), (1, 3))].into_iter().collect());
+        assert_eq!(actors, [(FormId(2), (0, 1)), (FormId(4), (0, 4))].into_iter().collect());
+    }
+
     /// Each record's [`reads_nothing`], [`carries_units`] and [`read_one`] (as text), checked
     /// by `f`.
     fn each(records: &[Vec<u8>], mut f: impl FnMut(&Record, String)) {
@@ -4910,7 +5075,7 @@ mod reads_nothing_tests {
             UnitOwner::Other { sig: "SCPT".into(), form: 1, ordinal: 0 },
             UnitOwner::Other { sig: "REFR".into(), form: 1, ordinal: 0 },
         ];
-        let labels: HashSet<String> = owners.iter().map(UnitOwner::label).collect();
+        let labels: std::collections::HashSet<String> = owners.iter().map(UnitOwner::label).collect();
         assert_eq!(labels.len(), owners.len());
     }
 }

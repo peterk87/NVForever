@@ -277,13 +277,39 @@ impl Plugin for CompanionWheelPlugin {
             .add_systems(Startup, touch::load)
             .insert_resource(WheelAid { steps, last: None })
             .add_message::<WheelInput>()
-            .add_systems(Update, (run_aid, open, follow_game, touch::input, (keys, apply).chain().run_if(in_state(PlayState::Menu)), draw).chain().in_set(PlaySet::Ui))
-            .add_systems(Update, touch::draw.after(draw).in_set(PlaySet::Ui))
+            .add_systems(
+                Update,
+                (
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_WHEEL"]).in_set(WheelAidSet),
+                    open,
+                    (follow_game, touch::input, (keys, apply).chain().run_if(in_state(PlayState::Menu)), draw)
+                        .chain()
+                        .in_set(WheelActiveSet),
+                )
+                    .chain()
+                    .in_set(PlaySet::Ui),
+            )
+            .add_systems(Update, touch::draw.after(draw).in_set(PlaySet::Ui).in_set(WheelActiveSet))
             .add_systems(OnExit(PlayState::Menu), close)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, WheelAidSet, |a: Res<WheelAid>| !a.steps.is_empty());
+        nvf_assets::gate_set(app, Update, WheelActiveSet, wheel_drawn);
         #[cfg(any(target_os = "android", test))]
         touch::register(app);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WheelAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WheelActiveSet;
+
+fn wheel_drawn(s: Res<WheelScreen>, mut was: Local<bool>) -> bool {
+    let on = s.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 fn run_aid(time: AidTime, mut aid: ResMut<WheelAid>, mut input: MessageWriter<WheelInput>, mut sim: ResMut<SimState>, mut script: Option<ResMut<ScriptState>>) {

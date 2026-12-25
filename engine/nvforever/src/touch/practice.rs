@@ -6,7 +6,7 @@ use nvf_play::{
     pause::{FormOver, Page, Paused},
     settings::{self, ChoiceList, Setting},
 };
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 const KEY: &str = "touch-practice-v1";
 const OPEN: &str = "Open practice";

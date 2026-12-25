@@ -13,7 +13,7 @@ use nvf_assets::model::geometry::{geometry, Geometry, MeshSource};
 use nvf_assets::model::{AltTexture, ModelCtx, ReadyKey};
 use nvf_assets::texture::levels::{self, Drawn, ImageSource};
 use nvf_assets::{GameData, ModelCache, NifMaterial, PreparedModel, TextureCache};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 

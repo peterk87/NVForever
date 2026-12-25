@@ -22,7 +22,7 @@ use super::theme::bold;
 use super::window::{Density, Surface};
 use bevy_egui::egui::{self, Align, Align2, Button, Color32, DragValue, FontId, Label, Layout, Pos2, Rect, Response, RichText, Sense, Shape, Slider, SliderClamping, Stroke, StrokeKind, TextEdit, TextStyle, Ui, UiBuilder};
 use fnv_util::words::tr;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::ops::RangeInclusive;
 
 /// What a row is, for the focus model and the help lines of slice 2.

@@ -72,7 +72,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use fnv_extender::nvse_itr1::{alpha_map_path, wrap, ItrState};
 use fnv_ui::{TileId, Ui};
 use nvf_assets::GameData;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A picture tile's ITR texture state, as drawn.

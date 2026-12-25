@@ -11,7 +11,7 @@ use nvf_play::{
     pipboy::{touch_items::{TouchItems, OverlayCapture}, Frame, Page, Phase, PipBoy},
     settings::{self, ChoiceList, Setting, Slider},
 };
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 #[path = "hotbar_gesture.rs"]
 mod gesture;
 use gesture::{Box2, Gesture, Outcome, Target};

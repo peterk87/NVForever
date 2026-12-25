@@ -36,7 +36,7 @@
 //!
 //! A `sound occlusion summary` line at the end of a run with the switch on.
 
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::time::Instant;
 
 use bevy::prelude::*;
@@ -269,7 +269,7 @@ fn report(mut exit: MessageReader<AppExit>, occ: Res<Occlusion>) {
 
 /// Added by [`crate::sfx::SfxPlugin`].
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<Occlusion>().add_systems(PostUpdate, occlude.before(crate::audio_out::AudioOutSystems)).add_systems(Last, report);
+    app.init_resource::<Occlusion>().add_systems(PostUpdate, occlude.before(crate::audio_out::AudioOutSystems)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
 }
 
 #[cfg(test)]

@@ -399,7 +399,7 @@ fn a_fight_survives_a_save_and_load() {
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
     let mut h = fnv_extender::restore(&f.data, world, g.cfg, &back).unwrap();
-    assert_eq!(h.awareness.actors, g.awareness.actors, "states, lists and targets fought");
+    assert_eq!(*h.awareness.actors, *g.awareness.actors, "states, lists and targets fought");
     assert_eq!(h.awareness.forced, g.awareness.forced, "StartCombat's pair");
     assert_eq!(h.awareness.state(raider), State::Combat);
     assert_eq!(h.awareness.state(watchman), State::Combat);
@@ -1176,7 +1176,7 @@ fn a_new_save_says_which_targets_were_not_measured() {
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&snap).unwrap()).unwrap();
     assert_eq!(back, snap);
     let h = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
-    assert_eq!(h.awareness.actors, g.awareness.actors, "scripted too");
+    assert_eq!(*h.awareness.actors, *g.awareness.actors, "scripted too");
     let again = h.snapshot();
     assert_eq!((again.awareness, again.scripted_combat), (snap.awareness, snap.scripted_combat), "and saved the same again");
     g.observe_threat(watchman, raider, &Detection { value: 100.0, band: Band::Detected, ..Detection::default() }, [100.0, 0.0, 0.0]);

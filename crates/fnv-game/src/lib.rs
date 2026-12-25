@@ -78,6 +78,8 @@ mod settings_change_tests;
 mod extender_ctda_tests;
 #[cfg(test)]
 mod base_functions_tests;
+#[cfg(test)]
+mod script_cache_parity_tests;
 pub mod companion_wheel;
 pub mod campfire;
 pub mod coop;
@@ -100,6 +102,7 @@ pub mod drivables;
 pub mod coverage;
 pub mod connections;
 pub mod crafting;
+pub mod crafting_near;
 pub mod creature_weapons;
 pub mod ghost_people;
 pub mod crime;
@@ -190,6 +193,7 @@ pub mod npc_doors;
 pub mod npc_stimpaks;
 pub mod rearm;
 pub mod package;
+mod package_turns;
 mod package_talk;
 pub mod perks;
 pub mod pickpocket;
@@ -253,6 +257,9 @@ pub use game::{CoopVitals, Game, GameConfig, InstKey};
 pub mod texture_filter;
 #[cfg(test)]
 mod ui_ysi_duplicate_row_tests;
+
+#[cfg(test)]
+mod rev_audit_tests;
 
 /// The extender's files, built into this crate's unit tests: many tests of the rules run
 /// scripts that call extender functions, and a unit test cannot use `fnv-extender` itself,

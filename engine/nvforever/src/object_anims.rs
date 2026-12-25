@@ -74,7 +74,8 @@ use nvf_assets::model::PreparedModel;
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
 use nvf_play::script_draw::ScriptDrawnRig;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// NIF cycle type "clamp": played once [documented: nif.xml CycleType].
@@ -316,7 +317,7 @@ pub fn drive(
     sim: Option<Res<nvf_play::sim::SimState>>,
     mut for_actors: ResMut<ActorGroups>,
     time: Res<Time>,
-    mut seen: Local<std::collections::HashSet<Entity>>,
+    mut seen: Local<bevy::platform::collections::HashSet<Entity>>,
 ) {
     let st = &mut *st;
     let now = time.elapsed_secs();
@@ -337,13 +338,13 @@ pub fn drive(
     // every rig).
     let busy = !requests.is_empty() || !game.anims.resets.is_empty();
     let by_ref: HashMap<u32, Entity> = if busy { rigs.iter().map(|(e, r, ..)| (r.form_id, e)).collect() } else { HashMap::new() };
-    let drawn_actors: std::collections::HashSet<u32> = if requests.is_empty() { Default::default() } else { actors.iter().map(|a| a.reference).collect() };
+    let drawn_actors: bevy::platform::collections::HashSet<u32> = if requests.is_empty() { Default::default() } else { actors.iter().map(|a| a.reference).collect() };
     let is_actor = |r: FormId| {
         drawn_actors.contains(&r.0)
             || sim.as_deref().and_then(|s| s.refs.refs.get(&r).and_then(|p| s.forms.sig(p.base))).is_some_and(|b| &b == b"NPC_" || &b == b"CREA")
     };
     // Rigs started this frame: their new clip is on them from the next frame.
-    let mut started: std::collections::HashSet<Entity> = std::collections::HashSet::new();
+    let mut started: bevy::platform::collections::HashSet<Entity> = bevy::platform::collections::HashSet::new();
 
     // Objects drawn since they were last looked at here that a script asked for while
     // they were not, or asked of before (drawn again after a load or streaming). Not
@@ -649,7 +650,7 @@ impl Plugin for ObjectAnimsPlugin {
             .add_systems(Update, publish_sequences.before(nvf_play::PlaySet::Scripts))
             // Actors' groups (actor_groups.rs): before their idles advance and they are posed.
             .add_systems(Update, crate::actor_groups::drive.after(drive).before(crate::idles::drive).before(crate::locomotion::walk_test))
-            .add_systems(Last, (report, crate::actor_groups::report));
+            .add_systems(Last, (report, crate::actor_groups::report).in_set(nvf_assets::ExitReportSet));
     }
 }
 

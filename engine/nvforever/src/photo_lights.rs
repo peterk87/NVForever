@@ -30,7 +30,7 @@ pub struct PhotoLightGizmos;
 /// The markers' render layer. Only the main camera has it (main.rs `setup`): the water's
 /// mirror and the scene cube would draw them into reflections that a photo then shows. No
 /// seamless doors place's layer, so [`crate::place_layers::twin`] keeps it in every slot.
-pub const MARKER_LAYER: usize = 34;
+pub const MARKER_LAYER: usize = 37;
 
 /// Shadow near plane, game units.
 const NEAR: f32 = 4.0;
@@ -48,12 +48,23 @@ const EYE_ROOM: f32 = 6.0;
 
 pub struct PhotoLightsPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhotoLightsSet;
+
 impl Plugin for PhotoLightsPlugin {
     fn build(&self, app: &mut App) {
         app.init_gizmo_group::<PhotoLightGizmos>()
             .add_systems(Startup, through_walls)
-            .add_systems(PostUpdate, (sync, markers).chain().before(bevy::transform::TransformSystems::Propagate));
+            .add_systems(PostUpdate, (sync, markers).chain().before(bevy::transform::TransformSystems::Propagate).in_set(PhotoLightsSet));
+        nvf_assets::gate_set(app, PostUpdate, PhotoLightsSet, photo_lights_active);
     }
+}
+
+fn photo_lights_active(photo: Option<Res<PhotoMode>>, mut was: Local<bool>) -> bool {
+    let on = photo.is_some_and(|p| p.on);
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 fn through_walls(mut store: ResMut<GizmoConfigStore>) {
@@ -61,6 +72,9 @@ fn through_walls(mut store: ResMut<GizmoConfigStore>) {
     config.render_layers = RenderLayers::layer(MARKER_LAYER);
     config.depth_bias = -1.0;
     config.line.width = 2.0;
+    if nvf_assets::gate_idle_systems() {
+        config.enabled = false;
+    }
 }
 
 /// The light's rotation (Bevy space; a spot shines down its -Z, as the camera looks).
@@ -103,8 +117,13 @@ fn spot(l: &PhotoLight) -> SpotLight {
 type Drawn<'a> = (Entity, &'a PhotoLightSource, &'a mut Transform, Option<&'a mut PointLight>, Option<&'a mut SpotLight>, &'a mut Visibility);
 
 /// Spawn, update and despawn the drawn lights to match photo mode's.
-fn sync(mut commands: Commands, photo: Option<Res<PhotoMode>>, mut drawn: Query<Drawn>) {
+fn sync(mut commands: Commands, photo: Option<Res<PhotoMode>>, mut drawn: Query<Drawn>, mut store: Option<ResMut<GizmoConfigStore>>) {
     let Some(photo) = photo else { return };
+    if nvf_assets::gate_idle_systems() {
+        if let Some(ref mut store) = store {
+            store.config_mut::<PhotoLightGizmos>().0.enabled = photo.markers_shown();
+        }
+    }
     let lights = if photo.on { photo.lights.lights.as_slice() } else { &[] };
     let (_, ch, cp) = photo.camera_view();
     let mut have = [false; nvf_play::photo_lights::MAX_LIGHTS];

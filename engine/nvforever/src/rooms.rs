@@ -58,6 +58,15 @@
 //! `NVF_PLAY_TEST_OCCLUSION_CYCLE=<seconds>` the planes likewise (`occlusion: planes
 //! off|on (test aid)`), to compare frame times in one run.
 //!
+//! What it costs [design]: which rooms are in view is worked out every frame; the meshes are
+//! gone through only when that changed or a plane is in front. Between two such frames only
+//! the new meshes, those that moved and those whose layers another system changed can need
+//! another answer, and only they are looked at ([`cull`]'s quick pass; every
+//! [`WHOLE_EVERY`] frames the others are too, and what the quick pass missed is logged as a
+//! warning). `NVF_ROOM_QUICK=0`: every mesh in every frame. The lamps whose light reaches
+//! nothing in view are left out of the lighting: `rooms/lamps.rs`, `NVF_ROOM_LAMPS=0`.
+//! `NVF_LESS_CPU_STATS=1` logs what both save (`less cpu, rooms: …`, `less cpu, lamps: …`).
+//!
 //! Logged: `rooms: <cell>: <n> rooms, <p> portals` when an interior with rooms loads, and
 //! `rooms: <cell>: camera in room <id>, <v> of <n> rooms in view, <h> meshes hidden` (and
 //! `, camera also in room <id>[, <id>…]` when the camera is in overlapping rooms) when that
@@ -74,12 +83,18 @@ use crate::place_layers::{self, PlaceLayered, PlaceRoot, PlaceSlots, Slot};
 use crate::world::{bevy_to_game, Streamer, WorldData};
 use bevy::camera::primitives::Aabb;
 use bevy::camera::visibility::RenderLayers;
+use bevy::ecs::query::QueryData;
+use bevy::light::cluster::nvf_bits::nvf_less_cpu_stats;
 use bevy::prelude::*;
 use fnv_world::fields::{formid_of, global, num, winner, Fields};
 use fnv_world::placed::placement;
 use fnv_world::transform::ref_rotation;
 use nvf_play::RefVisual;
-use std::collections::{HashMap, HashSet, VecDeque};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::VecDeque;
+use std::time::Instant;
+
+mod lamps;
 
 /// The render layer culled meshes are moved to: seen by no camera or light.
 pub const CULL_LAYER: usize = 29;
@@ -91,6 +106,9 @@ pub const ROOM_MARKER: u32 = 0x1F;
 pub const PORTAL: u32 = 0x20;
 /// Rooms followed at most per frame (a guard against a loop of portals).
 const MAX_STEPS: usize = 4096;
+/// Every mesh is looked at at least every this many frames (module notes) [engineering
+/// choice: a net under the quick pass, which should never find anything].
+const WHOLE_EVERY: u32 = 240;
 
 /// A room box: centre, rotation (game space, `v' = M v`) and half extents.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -188,6 +206,22 @@ pub struct Rooms {
     pub frames_planes: u64,
     pub most_plane_hidden: usize,
     pub most_portals_blocked: usize,
+    /// `NVF_ROOM_QUICK=0`: every mesh is looked at in every frame.
+    quick_off: bool,
+    /// The last frame looked at the meshes with no plane in front, so its answers hold for
+    /// every mesh that has not changed while `visible` stays as it is.
+    settled: bool,
+    /// Frames since every mesh was looked at.
+    since_whole: u32,
+    /// The meshes with rooms, as counted then and kept up since.
+    total: usize,
+    /// Meshes given their rooms by [`assign`] this frame.
+    fresh: Vec<Entity>,
+    /// Meshes given rooms, or others, since the lamps were looked at (`lamps.rs`).
+    placed: Vec<Entity>,
+    /// Another number each time the rooms are read, and each time those in view change.
+    read: u32,
+    sight: u32,
 }
 
 impl Rooms {
@@ -203,6 +237,11 @@ impl Rooms {
         self.visible = None;
         self.logged = None;
         self.planes_logged = None;
+        self.settled = false;
+        self.fresh.clear();
+        self.placed.clear();
+        self.read += 1;
+        self.sight += 1;
     }
 }
 
@@ -228,6 +267,33 @@ impl InRooms {
     /// Whether the mesh is in one of the spaces `visible` holds (`None`: the unbounded).
     pub fn seen_in(&self, visible: &HashSet<Option<usize>>) -> bool {
         (self.1 && visible.contains(&None)) || self.0.iter().any(|i| visible.contains(&Some(*i)))
+    }
+}
+
+/// Reuse the flag array across frames. Most meshes need just one indexed read.
+/// A mesh or link left over during a transition can name a room outside this
+/// cell. Keep the original answer for those indices without growing the array.
+struct SeenSpaces<'a> {
+    visible: &'a HashSet<Space>,
+    rooms: &'a [bool],
+    unbounded: bool,
+}
+
+impl<'a> SeenSpaces<'a> {
+    fn new(visible: &'a HashSet<Space>, count: usize, flags: &'a mut Vec<bool>) -> Self {
+        flags.clear();
+        flags.resize(count, false);
+        for &index in visible.iter().flatten() {
+            if let Some(flag) = flags.get_mut(index) {
+                *flag = true;
+            }
+        }
+        Self { visible, rooms: flags, unbounded: visible.contains(&None) }
+    }
+
+    fn sees(&self, mesh: &InRooms) -> bool {
+        (mesh.1 && self.unbounded)
+            || mesh.0.iter().any(|&index| self.rooms.get(index).copied().unwrap_or_else(|| self.visible.contains(&Some(index))))
     }
 }
 
@@ -271,7 +337,12 @@ impl Plugin for RoomsPlugin {
         if self.planes_outdoors && !self.planes_off {
             info!("occlusion: --occlusion-planes-outdoors: the planes of exterior cells hide meshes too");
         }
-        app.insert_resource(Rooms { off: self.off, cycle, planes_off: self.planes_off, planes_outdoors: self.planes_outdoors, planes_cycle, ..default() }).add_systems(Update, (swapped, load, assign, cull).chain().after(crate::draw_distance::apply_ranges)).add_systems(Last, report);
+        let quick_off = std::env::var("NVF_ROOM_QUICK").is_ok_and(|v| v.trim() == "0");
+        if quick_off {
+            info!("rooms: NVF_ROOM_QUICK=0: every mesh is looked at in every frame");
+        }
+        app.add_plugins(lamps::plugin);
+        app.insert_resource(Rooms { off: self.off, cycle, planes_off: self.planes_off, planes_outdoors: self.planes_outdoors, planes_cycle, quick_off, ..default() }).add_systems(Update, (swapped, load, assign, cull, lamps::leave_out).chain().after(crate::draw_distance::apply_ranges)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -406,7 +477,7 @@ fn load(mut rooms: ResMut<Rooms>, streamer: Option<Res<Streamer>>, world: Option
 #[allow(clippy::type_complexity)]
 fn assign(
     mut commands: Commands,
-    rooms: Res<Rooms>,
+    mut rooms: ResMut<Rooms>,
     slots: Option<Res<PlaceSlots>>,
     (parents, roots): (Query<&ChildOf>, Query<&PlaceRoot>),
     new: Query<(Entity, &DrawClass, &GlobalTransform, &Aabb, Option<&PlaceLayered>), (With<RefVisual>, Without<InRooms>, Without<Unroomed>)>,
@@ -425,6 +496,8 @@ fn assign(
         }
         let (min, max) = game_bounds(gt, aabb);
         commands.entity(e).insert((InRooms::of(&rooms.rooms, min, max), GameBounds(min, max)));
+        rooms.fresh.push(e);
+        rooms.placed.push(e);
     }
 }
 
@@ -580,18 +653,151 @@ pub fn visible_spaces(portals: &[Portal], links: &[[usize; 2]], starts: &[Space]
     seen.into_keys().collect()
 }
 
-#[allow(clippy::type_complexity)]
+/// What [`cull`] reads and writes of a mesh.
+#[derive(QueryData)]
+#[query_data(mutable)]
+struct RoomMesh {
+    entity: Entity,
+    in_rooms: &'static mut InRooms,
+    bounds: &'static mut GameBounds,
+    gt: Ref<'static, GlobalTransform>,
+    aabb: &'static Aabb,
+    hidden: Option<&'static RoomHidden>,
+    layers: Option<&'static RenderLayers>,
+    placed: Option<&'static PlaceLayered>,
+}
+
+/// What a mesh is tested against this frame.
+struct Sight<'a> {
+    boxes: &'a [RoomBox],
+    visible: Option<&'a HashSet<Space>>,
+    /// The same with `NVF_ROOM_FLAGS=1`.
+    flags: Option<SeenSpaces<'a>>,
+    shadows: &'a [Shadow],
+}
+
+/// What was found for a mesh.
+struct Found {
+    /// Whether its rooms as they were are in view, and whether it is drawn now.
+    was: bool,
+    show: bool,
+    behind_plane: bool,
+    /// It was hidden or shown just now.
+    acted: bool,
+}
+
+impl Sight<'_> {
+    fn sees(&self, in_rooms: &InRooms) -> bool {
+        match &self.flags {
+            Some(s) => s.sees(in_rooms),
+            None => self.visible.is_none_or(|v| in_rooms.seen_in(v)),
+        }
+    }
+
+    /// Give a mesh that moved its rooms, and hide or show it; `placed` takes it when it got
+    /// other rooms.
+    fn look(&self, commands: &mut Commands, mesh: &mut RoomMeshItem, placed: &mut Vec<Entity>) -> Found {
+        let e = mesh.entity;
+        let mut was = None;
+        if mesh.gt.is_changed() {
+            let (min, max) = game_bounds(&mesh.gt, mesh.aabb);
+            *mesh.bounds = GameBounds(min, max);
+            if !self.boxes.is_empty() {
+                was = Some(self.sees(&mesh.in_rooms));
+                *mesh.in_rooms = InRooms::of(self.boxes, min, max);
+                placed.push(e);
+            }
+        }
+        let in_view = self.sees(&mesh.in_rooms);
+        let behind_plane = in_view && self.shadows.iter().any(|s| s.hides_box(mesh.bounds.0, mesh.bounds.1));
+        let show = in_view && !behind_plane;
+        let acted = match (show, mesh.hidden) {
+            // Only a mesh with no layers of its own (its place's twin of the world's layer aside).
+            (false, None) if place_layers::plain(mesh.placed, mesh.layers) => {
+                commands.entity(e).insert((RenderLayers::layer(CULL_LAYER), RoomHidden(mesh.layers.cloned())));
+                true
+            }
+            (true, Some(h)) => {
+                unhide(commands, e, h, mesh.placed);
+                true
+            }
+            _ => false,
+        };
+        Found { was: was.unwrap_or(in_view), show, behind_plane, acted }
+    }
+}
+
+/// What the quick pass looks for among the meshes with rooms.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Changes<'w, 's> {
+    /// All of them, for the ticks of their transforms.
+    transforms: Query<'w, 's, (Entity, Ref<'static, GlobalTransform>), With<InRooms>>,
+    /// Those not hidden here whose layers changed: they may be free to hide now. (A hidden one
+    /// is shown for its rooms alone, whatever its layers.)
+    #[allow(clippy::type_complexity)]
+    layered: Query<'w, 's, Entity, (With<InRooms>, Without<RoomHidden>, Or<(Changed<RenderLayers>, Changed<PlaceLayered>)>)>,
+    stripped: RemovedComponents<'w, 's, RenderLayers>,
+    /// The hidden ones among the entities that are gone.
+    unhidden: RemovedComponents<'w, 's, RoomHidden>,
+}
+
+impl Changes<'_, '_> {
+    fn skip(&mut self) {
+        self.stripped.clear();
+        self.unhidden.clear();
+    }
+}
+
+/// What the passes cost (`NVF_LESS_CPU_STATS=1`).
+#[derive(Default)]
+struct CullStats {
+    since: Option<Instant>,
+    /// Frames, meshes looked at and nanoseconds, of the quick and of the whole passes.
+    quick: (u32, usize, u128),
+    whole: (u32, usize, u128),
+    missed: usize,
+}
+
+impl CullStats {
+    fn frame(&mut self, start: Instant, quick: bool, looked: usize, missed: usize, total: usize) {
+        let of = if quick { &mut self.quick } else { &mut self.whole };
+        of.0 += 1;
+        of.1 += looked;
+        of.2 += start.elapsed().as_nanos();
+        self.missed += missed;
+        if self.since.get_or_insert(start).elapsed().as_secs_f32() < 5.0 {
+            return;
+        }
+        let each = |v: (u32, usize, u128)| (v.1 as f64 / f64::from(v.0.max(1)), v.2 as f64 / 1000.0 / f64::from(v.0.max(1)));
+        let ((quick_looked, quick_us), (_, whole_us)) = (each(self.quick), each(self.whole));
+        info!(
+            "less cpu, rooms: {} of {} frames quick, {quick_looked:.1} of {total} meshes looked at in {quick_us:.1} us, {whole_us:.1} us in a whole frame, {} missed",
+            self.quick.0,
+            self.quick.0 + self.whole.0,
+            self.missed
+        );
+        *self = Self { since: Some(Instant::now()), ..default() };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn cull(
     mut commands: Commands,
     time: Res<Time<Real>>,
     mut rooms: ResMut<Rooms>,
     camera: Query<(&Camera, &GlobalTransform), With<nvf_play::PlayerCamera>>,
-    mut meshes: Query<(Entity, &mut InRooms, &mut GameBounds, Ref<GlobalTransform>, &Aabb, Option<&RoomHidden>, Option<&RenderLayers>, Option<&PlaceLayered>)>,
+    (mut flags, mut acted, mut stats): (Local<Vec<bool>>, Local<Vec<Entity>>, Local<CullStats>),
+    mut meshes: Query<RoomMesh>,
+    mut changes: Changes,
 ) {
     let rooms = &mut *rooms;
     if rooms.rooms.is_empty() && rooms.planes.is_empty() && rooms.hidden_now == 0 {
+        rooms.settled = false;
+        rooms.fresh.clear();
+        changes.skip();
         return;
     }
+    let started = Instant::now();
     let now = time.elapsed_secs();
     if let Some(c) = rooms.cycle {
         let off = (now / c) as u64 % 2 == 1;
@@ -629,37 +835,95 @@ fn cull(
         }
         _ => None,
     };
+    let same = visible == rooms.visible;
+    if !same {
+        rooms.sight += 1;
+    }
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let use_flags = *ENABLED.get_or_init(|| std::env::var("NVF_ROOM_FLAGS").is_ok_and(|v| v.trim() == "1"));
+    let sight = Sight {
+        boxes: &rooms.rooms,
+        visible: visible.as_ref(),
+        flags: visible.as_ref().filter(|_| use_flags).map(|v| SeenSpaces::new(v, rooms.rooms.len(), &mut flags)),
+        shadows: &shadows,
+    };
+    // Nothing but a mesh's own changes can have changed its answer.
+    let quick = !rooms.quick_off && rooms.settled && same && shadows.is_empty();
+    let whole = !quick || rooms.since_whole >= WHOLE_EVERY;
     let mut hidden = 0usize;
     let mut by_planes = 0usize;
-    let mut total = 0usize;
-    for (e, mut in_rooms, mut bounds, gt, aabb, was_hidden, layers, placed) in &mut meshes {
-        total += 1;
-        if gt.is_changed() {
-            let (min, max) = game_bounds(&gt, aabb);
-            *bounds = GameBounds(min, max);
-            if !rooms.rooms.is_empty() {
-                *in_rooms = InRooms::of(&rooms.rooms, min, max);
+    let mut looked = 0usize;
+    let mut missed = 0usize;
+    acted.clear();
+    if quick {
+        let mut look = |e: Entity, new: bool| {
+            let Ok(mut mesh) = meshes.get_mut(e) else { return };
+            looked += 1;
+            let found = sight.look(&mut commands, &mut mesh, &mut rooms.placed);
+            if new {
+                rooms.total += 1;
+                rooms.hidden_now += usize::from(!found.show);
+            } else {
+                rooms.hidden_now = (rooms.hidden_now + usize::from(found.was)).saturating_sub(usize::from(found.show));
+            }
+            if found.acted && whole {
+                acted.push(e);
+            }
+        };
+        for &e in &rooms.fresh {
+            look(e, true);
+        }
+        match changes.transforms.contiguous_iter() {
+            Ok(tables) => {
+                for (entities, gt) in tables {
+                    let (last, this) = (gt.last_run_tick(), gt.this_run_tick());
+                    for (e, _) in entities.iter().zip(gt.changed_ticks_slice()).filter(|(_, t)| t.is_newer_than(last, this)) {
+                        look(*e, false);
+                    }
+                }
+            }
+            Err(_) => changes.transforms.iter().filter(|(_, gt)| gt.is_changed()).for_each(|(e, _)| look(e, false)),
+        }
+        changes.layered.iter().for_each(|e| look(e, false));
+        changes.stripped.read().for_each(|e| look(e, false));
+        for e in changes.unhidden.read() {
+            if !meshes.contains(e) {
+                rooms.hidden_now = rooms.hidden_now.saturating_sub(1);
+                rooms.total = rooms.total.saturating_sub(1);
             }
         }
-        let in_view = visible.as_ref().is_none_or(|v| in_rooms.seen_in(v));
-        let behind_plane = in_view && shadows.iter().any(|s| s.hides_box(bounds.0, bounds.1));
-        let show = in_view && !behind_plane;
-        if !show {
-            hidden += 1;
-        }
-        if behind_plane {
-            by_planes += 1;
-        }
-        match (show, was_hidden) {
-            // Only a mesh with no layers of its own (its place's twin of the world's layer aside).
-            (false, None) if place_layers::plain(placed, layers) => {
-                commands.entity(e).insert((RenderLayers::layer(CULL_LAYER), RoomHidden(layers.cloned())));
-            }
-            (true, Some(h)) => unhide(&mut commands, e, h, placed),
-            _ => {}
-        }
+    } else {
+        changes.skip();
     }
-    rooms.hidden_now = hidden;
+    if whole {
+        looked = 0;
+        for mut mesh in &mut meshes {
+            looked += 1;
+            // What the quick pass just hid or showed is not yet written.
+            if quick && acted.contains(&mesh.entity) {
+                hidden += usize::from(mesh.hidden.is_none());
+                continue;
+            }
+            let found = sight.look(&mut commands, &mut mesh, &mut rooms.placed);
+            hidden += usize::from(!found.show);
+            by_planes += usize::from(found.behind_plane);
+            missed += usize::from(quick && found.acted);
+        }
+        if missed > 0 {
+            warn!("rooms: {missed} meshes hidden or shown late: the quick pass missed what changed for them");
+        }
+        rooms.total = looked;
+        rooms.hidden_now = hidden;
+        rooms.since_whole = 0;
+    } else {
+        rooms.since_whole += 1;
+    }
+    rooms.fresh.clear();
+    rooms.settled = shadows.is_empty();
+    let (hidden, total) = (rooms.hidden_now, rooms.total);
+    if nvf_less_cpu_stats() {
+        stats.frame(started, !whole, looked, missed, total);
+    }
     rooms.camera_room = start;
     if visible.is_some() {
         rooms.frames_culled += 1;
@@ -740,6 +1004,24 @@ mod tests {
         let t = RoomBox { rot: Mat3::from_rotation_z(std::f32::consts::FRAC_PI_2), ..r };
         assert!(t.contains(Vec3::new(0.0, 99.0, 0.0), 0.0) && !t.contains(Vec3::new(99.0, 0.0, 0.0), 0.0));
         assert!(!t.touches(Vec3::new(60.0, 0.0, 0.0), Vec3::new(70.0, 1.0, 1.0), 0.0));
+    }
+
+    #[test]
+    fn reused_room_flags_match_the_visible_set_across_cell_changes() {
+        let spaces = [Some(0), Some(1), Some(63), Some(64), Some(65), Some(usize::MAX), None];
+        let mut flags = Vec::new();
+        for count in [66, 0, 3, 64, 65] {
+            for subset in 0..1usize << spaces.len() {
+                let visible: HashSet<_> = spaces.iter().enumerate().filter_map(|(i, s)| (subset & (1 << i) != 0).then_some(*s)).collect();
+                let seen = SeenSpaces::new(&visible, count, &mut flags);
+                assert_eq!(seen.rooms.len(), count);
+                for touched in 0..1usize << spaces.len() {
+                    let rooms: Vec<_> = spaces.iter().enumerate().filter_map(|(i, s)| if touched & (1 << i) != 0 { *s } else { None }).collect();
+                    let mesh = InRooms(rooms, touched & (1 << (spaces.len() - 1)) != 0);
+                    assert_eq!(seen.sees(&mesh), mesh.seen_in(&visible), "{visible:?} {mesh:?} of {count}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -933,5 +1215,77 @@ mod tests {
             "mesh inside camera's room must not be culled"
         );
         assert_eq!(world.resource::<Rooms>().hidden_now, 0);
+    }
+
+    /// The quick pass against the whole one: the same meshes hidden, with the same layers and
+    /// rooms, whatever comes, goes, moves or is given other layers from frame to frame; and it
+    /// looks at the changed meshes only.
+    #[test]
+    fn the_quick_pass_hides_what_the_whole_one_hides() {
+        let mut seed = 11u64;
+        let mut roll = move |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let place = |x: usize, y: usize| GlobalTransform::from_xyz(x as f32 * 40.0 - 400.0, 0.0, y as f32 * 40.0 - 400.0);
+        let mut both = [false, true].map(|quick_off| {
+            let mut world = World::new();
+            world.insert_resource(Time::<Real>::default());
+            // Four rooms in a row; the camera looks along them, through a portal to each next.
+            let boxes: Vec<RoomBox> = (0..4).map(|i| room(i, [i as f32 * 600.0, 0.0, 0.0], [300.0, 300.0, 300.0])).collect();
+            let portals = (0..3).map(|i| Portal { id: 10 + i as u32, corners: portal_corners(Vec3::new(300.0 + i as f32 * 600.0, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 50.0, 50.0)), rooms: [Some(i), Some(i + 1)] }).collect();
+            world.insert_resource(Rooms { cell: Some(1), rooms: boxes, portals, quick_off, ..default() });
+            let camera = world.spawn((nvf_play::PlayerCamera, Camera::default(), GlobalTransform::IDENTITY)).id();
+            let mut schedule = Schedule::default();
+            schedule.add_systems((assign, cull).chain());
+            (world, schedule, camera, Vec::<Entity>::new())
+        });
+        let (mut hides, mut quick_frames) = (0, 0);
+        for frame in 0..900 {
+            // The same changes in both.
+            let ops: Vec<[usize; 4]> = (0..roll(4)).map(|_| [roll(9), roll(1000), roll(60), roll(20)]).collect();
+            let look = (frame % 37 == 0).then(|| (roll(4), roll(4)));
+            let plane = (frame % 200 == 150).then_some(true).or((frame % 200 == 170).then_some(false));
+            for (world, schedule, camera, all) in &mut both {
+                for &[op, which, x, y] in &ops {
+                    let e = (!all.is_empty()).then(|| all[which % all.len()]);
+                    match (op, e) {
+                        (0 | 1, _) | (_, None) => all.push(world.spawn((nvf_play::RefVisual(1), if op == 0 { DrawClass::Object } else { DrawClass::Item }, place(x, y), Aabb::from_min_max(Vec3::splat(-60.0), Vec3::splat(60.0)))).id()),
+                        (2 | 3, Some(e)) => *world.get_mut::<GlobalTransform>(e).unwrap() = place(x, y),
+                        // Another system's layers, or its place's; and taken away again.
+                        (4, Some(e)) => _ = world.entity_mut(e).insert(RenderLayers::layer(7)),
+                        (5, Some(e)) => _ = world.entity_mut(e).insert((RenderLayers::layer(5), PlaceLayered(Slot::B))),
+                        (6, Some(e)) if world.get::<RoomHidden>(e).is_none() => _ = world.entity_mut(e).remove::<RenderLayers>(),
+                        (7, Some(e)) if world.get::<RoomHidden>(e).is_none() => _ = world.entity_mut(e).remove::<PlaceLayered>(),
+                        (8, Some(e)) if world.get::<RoomHidden>(e).is_some() => {
+                            world.despawn(e);
+                            all.swap_remove(which % all.len());
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some((from, to)) = look {
+                    let (from, to) = (Vec3::new(from as f32 * 600.0, 0.0, 0.0), Vec3::new(to as f32 * 600.0 + 100.0, 0.0, 0.0));
+                    *world.get_mut::<GlobalTransform>(*camera).unwrap() = Transform::from_translation(from).looking_at(to, Vec3::Y).into();
+                }
+                if let Some(on) = plane {
+                    world.resource_mut::<Rooms>().planes = if on { vec![Plane::new(1, Vec3::new(900.0, 0.0, 0.0), Mat3::IDENTITY, Vec3::new(0.5, 200.0, 200.0))] } else { Vec::new() };
+                }
+                schedule.run(world);
+            }
+            let [(new, _, _, ours), (old, _, _, theirs)] = &both;
+            assert_eq!(ours.len(), theirs.len());
+            for (a, b) in ours.iter().zip(theirs) {
+                assert_eq!(new.get::<RenderLayers>(*a), old.get::<RenderLayers>(*b), "frame {frame}");
+                assert_eq!(new.get::<RoomHidden>(*a).map(|h| &h.0), old.get::<RoomHidden>(*b).map(|h| &h.0), "frame {frame}");
+                assert_eq!(new.get::<InRooms>(*a).map(|r| (&r.0, r.1)), old.get::<InRooms>(*b).map(|r| (&r.0, r.1)), "frame {frame}");
+                hides += usize::from(new.get::<RoomHidden>(*a).is_some());
+            }
+            let (new, old) = (new.resource::<Rooms>(), old.resource::<Rooms>());
+            assert_eq!((new.hidden_now, new.total, &new.visible), (old.hidden_now, old.total, &old.visible), "frame {frame}");
+            assert_eq!(old.since_whole, 0);
+            quick_frames += usize::from(new.since_whole > 0);
+        }
+        assert!(hides > 1000 && quick_frames > 500, "{hides} hidden, {quick_frames} quick");
     }
 }

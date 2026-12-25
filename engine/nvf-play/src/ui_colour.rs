@@ -28,6 +28,7 @@
 use crate::interface::{hud_rgb, pipboy_rgb, set_hud_rgb, set_pipboy_rgb, AMBER_RGB};
 use crate::settings::{add_choice_list, add_setting, ChoiceList, Setting, Slider};
 use bevy::prelude::*;
+use bevy::ui_render::NvfGlyphRun;
 
 /// The group these rows register with (shown under Display › Interface,
 /// `crate::settings_layout`).
@@ -210,7 +211,7 @@ fn recolour(
     roots: Query<Entity, With<crate::pipboy::PipBoyRoot>>,
     owned: Query<Entity, With<crate::dialogue_touch::PaletteRoot>>,
     children: Query<&Children>,
-    mut nodes: Query<(Entity, Option<&mut TextColor>, Option<&mut ImageNode>, Option<&mut BackgroundColor>, Option<&mut BorderColor>), (Or<(With<TextColor>, With<ImageNode>, With<BackgroundColor>, With<BorderColor>)>, Without<crate::pipboy::device_screen::ScreenFxNode>)>,
+    mut nodes: Query<(Entity, Option<&mut TextColor>, Option<&mut ImageNode>, Option<&mut NvfGlyphRun>, Option<&mut BackgroundColor>, Option<&mut BorderColor>), (Or<(With<TextColor>, With<ImageNode>, With<NvfGlyphRun>, With<BackgroundColor>, With<BorderColor>)>, Without<crate::pipboy::device_screen::ScreenFxNode>)>,
 ) {
     let now = Drawn { hud: hud_rgb(), pipboy: pipboy_rgb() };
     if now.hud == drawn.hud && now.pipboy == drawn.pipboy {
@@ -220,7 +221,7 @@ fn recolour(
     let owned: bevy::ecs::entity::EntityHashSet = owned.iter()
         .flat_map(|root| std::iter::once(root).chain(children.iter_descendants(root)))
         .collect();
-    for (e, text, image, back, border) in &mut nodes {
+    for (e, text, image, run, back, border) in &mut nodes {
         if owned.contains(&e) {
             continue;
         }
@@ -238,6 +239,9 @@ fn recolour(
         }
         if let Some(mut i) = image {
             fix(&mut i.color);
+        }
+        if let Some(mut r) = run {
+            fix(&mut r.color);
         }
         if let Some(mut b) = back {
             fix(&mut b.0);

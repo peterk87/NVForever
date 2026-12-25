@@ -48,6 +48,7 @@
 pub mod guide;
 pub mod screen;
 
+use fnv_sim::form::FormMap;
 use fnv_util::words::{tr, trf};
 use crate::lockpick::Help;
 use crate::pause::{AidTime, Paused};
@@ -62,7 +63,6 @@ use fnv_game::caravan::{self as rules, Bet, BetterCaravanConfig, Card, CaravanRe
 use fnv_sim::FormId;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
-use std::collections::HashMap;
 
 /// The menu's code to scripts (caravan.md §1).
 pub const MENU_CARAVAN: u16 = rules::MENU_CODE;
@@ -288,9 +288,9 @@ pub struct Session {
     settled: bool,
     pub auto: bool,
     /// A card form's face and back textures (under `textures\`).
-    pub textures: HashMap<FormId, (Option<String>, Option<String>)>,
+    pub textures: FormMap<(Option<String>, Option<String>)>,
     /// A card form's rank (for BetterCaravan face-card descriptions in Deck stage).
-    pub card_ranks: HashMap<FormId, Rank>,
+    pub card_ranks: FormMap<Rank>,
     /// Clean-room `BetterCaravan.ini` settings (all off when INI is absent).
     pub better: BetterCaravanConfig,
     /// Parsed additional directional keys from `BetterCaravan.ini`.
@@ -592,14 +592,46 @@ impl Plugin for CaravanPlugin {
             .add_message::<CaravanInput>()
             .add_systems(
                 Update,
-                (run_aid, scripts_open, open, open_pvp, (keys, buttons, apply, step, flush_out).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade)
+                (
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_CARAVAN"]).in_set(CaravanAidSet),
+                    scripts_open,
+                    open.in_set(CaravanOpenSet),
+                    open_pvp.in_set(CaravanOpenPvpSet),
+                    ((keys, buttons, apply, step, flush_out).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade)
+                        .chain()
+                        .in_set(CaravanActiveSet),
+                )
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
             )
             .add_systems(OnExit(PlayState::Menu), close)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, CaravanAidSet, |a: Res<CaravanAid>| !a.steps.is_empty());
+        nvf_assets::gate_set(app, Update, CaravanOpenSet, |m: Res<Messages<OpenCaravan>>| !m.is_empty());
+        nvf_assets::gate_set(app, Update, CaravanOpenPvpSet, |w: Res<PvpWire>| w.open.is_some());
+        nvf_assets::gate_set(app, Update, CaravanActiveSet, caravan_drawn);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CaravanAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CaravanOpenSet;
+
+/// The menu asked for against another player ([`open_pvp`]).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CaravanOpenPvpSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CaravanActiveSet;
+
+fn caravan_drawn(s: Res<CaravanScreen>, mut was: Local<bool>) -> bool {
+    let on = s.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 fn run_aid(time: AidTime, mut aid: ResMut<CaravanAid>, mut open: MessageWriter<OpenCaravan>, mut input: MessageWriter<CaravanInput>, mut screen: ResMut<CaravanScreen>, mut sim: ResMut<SimState>, mut script: Option<ResMut<ScriptState>>) {
@@ -915,8 +947,8 @@ fn open(
     let funds = purse.worth();
     let (opponent_funds, _) = caps_of(&mut sim, r.opponent);
     let bet = Bet::new(funds, opponent_funds, r.max_bet_share);
-    let mut textures = HashMap::new();
-    let mut card_ranks = HashMap::new();
+    let mut textures = FormMap::default();
+    let mut card_ranks = FormMap::default();
     for f in owned.iter().chain(deck_def.cards.iter()) {
         if let Some(d) = rt.game.data.caravan_cards.get(f) {
             textures.insert(*f, (d.face.clone(), d.back.clone()));
@@ -1372,8 +1404,8 @@ fn open_pvp(
     }
     stats.opened += 1;
     let now = time.elapsed_secs();
-    let mut textures = HashMap::new();
-    let mut card_ranks = HashMap::new();
+    let mut textures = FormMap::default();
+    let mut card_ranks = FormMap::default();
     for f in &owned {
         if let Some(d) = rt.game.data.caravan_cards.get(f) {
             textures.insert(*f, (d.face.clone(), d.back.clone()));
@@ -2505,7 +2537,7 @@ mod tests {
         );
         let king_form = FormId(0x100);
         let num_form = FormId(0x101);
-        let mut card_ranks = HashMap::new();
+        let mut card_ranks = FormMap::default();
         card_ranks.insert(king_form, Rank::King);
         card_ranks.insert(num_form, Rank::Num(6));
 

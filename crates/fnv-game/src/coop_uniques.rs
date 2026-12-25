@@ -34,6 +34,7 @@
 //! [`compute`] is pure and cheap (one walk over the compiled units and the base forms);
 //! [`Game::coop_uniques`] runs it once per game on first use.
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::data::GameData;
 use crate::game::Game;
 use fnv_script::ir::{Arg, Expr, Stmt, Token};
@@ -204,7 +205,7 @@ fn unit_gives(data: &GameData, unit: &ScriptUnit, program: &fnv_script::Program,
 /// The owner of each unit that counts (the winning records' units; module notes).
 fn owners(data: &GameData) -> Vec<Option<Owner>> {
     // SCPT → the records that run it (SCRI).
-    let mut users: HashMap<FormId, Vec<FormId>> = HashMap::new();
+    let mut users: FormMap<Vec<FormId>> = Default::default();
     for (form, script) in &data.form_script {
         users.entry(*script).or_default().push(*form);
     }
@@ -246,13 +247,13 @@ pub(crate) fn units_that_count(data: &GameData) -> Vec<bool> {
 /// notes). Pure: the same data gives the same list.
 pub fn compute(data: &GameData, forms: &FormStore, refs: &RefTable) -> Uniques {
     // Per form: the quests whose scripts give it, and whether anything else provides it.
-    let mut given: HashMap<(Kind, FormId), HashSet<FormId>> = HashMap::new();
+    let mut given: HashMap<(Kind, FormId), FormSet> = HashMap::new();
     let mut elsewhere: HashSet<(Kind, FormId)> = HashSet::new();
     let owners = owners(data);
     // Companions: the actors (base forms) scripts make teammates; and each perk's lines.
-    let mut teammates: HashSet<FormId> = HashSet::new();
+    let mut teammates: FormSet = Default::default();
     let mut perk_lines: Vec<(FormId, FormId)> = Vec::new();
-    let mut users: HashMap<FormId, Vec<FormId>> = HashMap::new();
+    let mut users: FormMap<Vec<FormId>> = Default::default();
     for (form, script) in &data.form_script {
         users.entry(*script).or_default().push(*form);
     }
@@ -356,7 +357,7 @@ pub fn compute(data: &GameData, forms: &FormStore, refs: &RefTable) -> Uniques {
         out.by_form.insert(f, (kind, q));
     }
     // A companion's dialogue quest: every line of it with a speaker is a companion's.
-    let mut quest_lines: HashMap<FormId, (usize, usize)> = HashMap::new();
+    let mut quest_lines: FormMap<(usize, usize)> = Default::default();
     for i in data.infos.values() {
         let (Some(q), Some(a)) = (i.quest, crate::coverage::line_actor(data, i)) else { continue };
         let e = quest_lines.entry(q).or_default();

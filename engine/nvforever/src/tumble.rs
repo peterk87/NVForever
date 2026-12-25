@@ -26,7 +26,7 @@
 
 use bevy::prelude::*;
 use nvf_play::phys::PhysState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The speed the wind rolls a tumbleweed at, game units a second, whatever the weather's
 /// WTHR DATA wind speed, as long as it is not 0 [observed: o27_tumble, NVWastelandClear's
@@ -136,7 +136,7 @@ pub struct TumblePlugin;
 
 impl Plugin for TumblePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<WindStats>().add_systems(Update, blow.after(crate::sky::update_sky)).add_systems(Last, report);
+        app.init_resource::<WindStats>().add_systems(Update, blow.after(crate::sky::update_sky)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

@@ -21,6 +21,11 @@
 //!     ([`score`]: frame-local `n` in (0, [`STAGE_NEAR`]], `|u| <= n + half width`), with
 //!     nothing more than [`RAY_SLACK`] before the opening on the ray from the eye to its
 //!     centre (`PhysState::ray`; the door itself, actors and dynamic bodies left out);
+//!   - and the player is not just passing it (#r14, NVForever perf): the eye stands about still
+//!     (under [`SLOW`] units a second, measured between selections) or its course would bring
+//!     it within [`HEAD_MISS`] of the opening's centre ([`heads_for`]). Running past a door
+//!     (a sewer hatch beside a road) staged its far side and released it 3 s later, both
+//!     spawning a whole place's actors on the main thread: ~1 s of 25-35 ms frames each time;
 //!   - the nearest candidate is staged; one that is [`NEARER`] of the staged door's distance
 //!     or less for [`DWELL`] seconds takes its place ([`choose`]);
 //!   - the staged place is released when the eye has been past [`STAGE_FAR`] of its door for
@@ -57,7 +62,7 @@ use fnv_phys::{Filter, Key};
 use fnv_sim::refs::{LinkKind, PlacedRef};
 use fnv_sim::FormId;
 use fnv_world::doorway::{door_frame, DoorFrame};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Seconds between selections (5 Hz) [design, #5771].
 pub const SELECT_PERIOD: f32 = 0.2;
@@ -75,6 +80,13 @@ pub const DWELL: f32 = 0.5;
 /// The ray from the eye to the opening's centre may stop this much before it (the door's
 /// frame, a step, the leaf's own thickness) [design, #5771].
 pub const RAY_SLACK: f32 = 64.0;
+/// Below this horizontal speed of the eye (game units a second) the player stands at a door
+/// rather than passing it; walking pace is under it [#r14, NVForever perf].
+pub const SLOW: f32 = 200.0;
+/// The eye heads for a door when its course passes this close to the opening's centre (game
+/// units): the opening's half width and the slack of a player aiming at it on the run
+/// [#r14, NVForever perf].
+pub const HEAD_MISS: f32 = 160.0;
 /// Doors further than this from the eye (game units, to the door's position) are not weighed:
 /// no opening of theirs can be within [`STAGE_NEAR`] [design, #5771].
 const REACH: f32 = STAGE_NEAR + 256.0;
@@ -93,6 +105,23 @@ pub(super) fn build(app: &mut App) {
 pub fn score(f: &DoorFrame, eye: [f32; 3]) -> Option<f32> {
     let [u, n, _] = f.local(eye);
     (n > 0.0 && n <= STAGE_NEAR && u.abs() <= n + f.half_width).then(|| distance(f, eye))
+}
+
+/// Whether the eye, moving at `v` (game x, y a second), stands at the opening or heads for it:
+/// slower than [`SLOW`], or ahead on a course that passes within [`HEAD_MISS`] of its centre.
+pub fn heads_for(f: &DoorFrame, eye: [f32; 3], v: [f32; 2]) -> bool {
+    let s2 = v[0] * v[0] + v[1] * v[1];
+    if s2 < SLOW * SLOW {
+        return true;
+    }
+    let c = f.centre();
+    let d = [c[0] - eye[0], c[1] - eye[1]];
+    let t = (d[0] * v[0] + d[1] * v[1]) / s2;
+    if t <= 0.0 {
+        return false;
+    }
+    let miss = [d[0] - v[0] * t, d[1] - v[1] * t];
+    miss[0] * miss[0] + miss[1] * miss[1] <= HEAD_MISS * HEAD_MISS
 }
 
 /// The eye's distance to the centre of the opening.
@@ -266,6 +295,9 @@ pub struct Selector {
     recheck: bool,
     /// The candidates of a selection, nearest first (kept for its allocation).
     scored: Vec<(f32, u32)>,
+    /// The eye at the last selection and when (`Time::elapsed_secs`), for its velocity
+    /// ([`heads_for`]).
+    last_eye: Option<([f32; 3], f32)>,
 }
 
 /// Any travel, behind a loading screen or behind black, leaves the staged place behind, and
@@ -405,6 +437,10 @@ pub fn stage(
         return;
     }
     let eye = player.eye();
+    let v = match st.last_eye.replace((eye, now)) {
+        Some((was, then)) if now - then > 0.05 && now - then < 1.0 => [(eye[0] - was[0]) / (now - then), (eye[1] - was[1]) / (now - then)],
+        _ => [0.0, 0.0],
+    };
     let mut have = None;
     if let Some((door, dist, was)) = staged.place.as_ref().map(|s| (s.link.door, distance(&s.link.near, eye), s.away_since)) {
         let mut away_since = was;
@@ -435,7 +471,7 @@ pub fn stage(
         }
         let Some(link) = built.entry(door).or_insert_with(|| stageable(&sim, &d, here, door).and_then(Result::ok)) else { continue };
         if sim.present(door) && sim.present(link.partner) && !staged.declined.contains(&link.dest) && !sim.world.locked_against(FormId::PLAYER_REF, FormId(door)) {
-            scored.extend(score(&link.near, eye).map(|s| (s, door)));
+            scored.extend(score(&link.near, eye).filter(|_| heads_for(&link.near, eye, v)).map(|s| (s, door)));
         }
     }
     scored.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -474,6 +510,20 @@ mod tests {
         assert!(blocked(Some(300.0 - RAY_SLACK - 1.0), 300.0), "a wall before the opening");
         let hatch = marker_frame([10.0, 20.0, 0.0], [std::f32::consts::FRAC_PI_2, 0.0, 0.0], [10.0, 120.0, -60.0]);
         assert!(score(&hatch, [10.0, 170.0, 50.0]).is_some() && score(&hatch, [10.0, -130.0, 50.0]).is_none());
+    }
+
+    /// #r14: a door counts while the eye stands at it or heads for it, not while it runs past
+    /// (a hatch beside the road at Camp McCarran's gate).
+    #[test]
+    fn a_door_counts_only_when_the_eye_stands_at_it_or_heads_for_it() {
+        let f = frame([0.0; 3], 0.0);
+        let eye = [300.0, 600.0, 112.0];
+        assert!(heads_for(&f, eye, [0.0, 0.0]), "standing");
+        assert!(heads_for(&f, eye, [SLOW - 1.0, 0.0]), "walking past");
+        assert!(heads_for(&f, eye, [-0.447 * 400.0, -0.894 * 400.0]), "running at the opening");
+        assert!(!heads_for(&f, eye, [0.0, -400.0]), "running past, 300 to the side");
+        assert!(!heads_for(&f, eye, [0.0, 400.0]), "running away");
+        assert!(heads_for(&f, [100.0, 600.0, 112.0], [0.0, -400.0]), "running by within the miss");
     }
 
     /// #5771: the nearest door is staged at once; another replaces it only after being a

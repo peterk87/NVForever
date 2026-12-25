@@ -1,9 +1,9 @@
 //! What `nvse_proj` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::game::Game;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// A shot in flight, by its temporary reference.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,12 +33,12 @@ pub struct Shot {
 /// This file's session state (not saved: shots do not outlive a save's load).
 #[derive(Debug, Default)]
 pub struct ProjState {
-    pub shots: HashMap<FormId, Shot>,
+    pub shots: FormMap<Shot>,
     /// Successful script SetPos requests, consumed once by the actual flight.
     /// Engine projectile_moved publication must not queue its own writes.
-    pub position_sets: HashMap<FormId, [f32; 3]>,
+    pub position_sets: FormMap<[f32; 3]>,
     /// Shots over: their references are no longer valid forms (IsFormValid 0).
-    pub gone: std::collections::HashSet<FormId>,
+    pub gone: FormSet,
 }
 
 impl Game<'_> {

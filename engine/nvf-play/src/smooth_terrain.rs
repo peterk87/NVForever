@@ -57,17 +57,16 @@ pub enum Smoothing {
 impl Smoothing {
     /// The page's order.
     pub const ALL: [Smoothing; 4] = [Smoothing::Off, Smoothing::Sub2, Smoothing::Sub4, Smoothing::Near];
-    /// [design, #2149: maintainer decision 2026-11-13; 4 × 4 the contributor's pick of
-    /// 2026-11-15, for the maintainer to confirm].
-    /// Making 4 × 4 near the default is the maintainer's call (#2676).
+    /// [design, #2149, #2676, perf round 4]: 4 × 4 near is the default (near cells stay
+    /// 4 × 4, distant quadrants step down to 2 × 2 / 1 × 1). Override with
+    /// `NVF_TERRAIN_LOD_DEFAULT_NEAR=0` to restore `4 × 4` everywhere.
     /// On Android, default to 2 × 2 (`subdiv = 2`) to cut terrain vertex memory 4× under
     /// unified mobile RAM budgets [design, #7981].
-    pub const DEFAULT: Smoothing = if cfg!(target_os = "android") { Smoothing::Sub2 } else { Smoothing::Sub4 };
+    pub const DEFAULT: Smoothing = Smoothing::default_for(cfg!(target_os = "android"));
 
-    /// Platform default smoothing level (`Sub2` on Android, `Sub4` on Desktop) [design, #7981].
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Platform default smoothing level (`Sub2` on Android, `Near` on Desktop) [design, #7981].
     pub const fn default_for(is_android: bool) -> Smoothing {
-        if is_android { Smoothing::Sub2 } else { Smoothing::Sub4 }
+        if is_android { Smoothing::Sub2 } else { Smoothing::Near }
     }
 
     /// As the page shows it (NVForever's own words).
@@ -111,16 +110,43 @@ impl Smoothing {
     }
 
     fn of_code(c: u8) -> Smoothing {
-        Smoothing::ALL.get(c as usize).copied().unwrap_or(Smoothing::DEFAULT)
+        Smoothing::ALL.get(c as usize).copied().unwrap_or_else(default_smoothing)
     }
 }
 
-const DEFAULT_CODE: u8 = if cfg!(target_os = "android") { 1 } else { 2 };
+/// Env switch (`NVF_TERRAIN_LOD_DEFAULT_NEAR=0|1`, default ON): default `Smooth terrain` to
+/// `4 × 4 near` instead of `4 × 4` everywhere.
+pub const DEFAULT_NEAR_ENV: &str = "NVF_TERRAIN_LOD_DEFAULT_NEAR";
+/// Env switch (`NVF_TERRAIN_LOD_TIER3=0|1`, default ON): enable the 3rd terrain LOD tier
+/// (`1 × 1` / step 4 beyond `mid_far`) under `4 × 4 near`.
+pub const TIER3_ENV: &str = "NVF_TERRAIN_LOD_TIER3";
+
+/// Whether `Smoothing::Near` is the default (`NVF_TERRAIN_LOD_DEFAULT_NEAR=0` restores `Sub4`).
+pub fn default_near_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var(DEFAULT_NEAR_ENV).is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The default smoothing choice for this run, respecting [`DEFAULT_NEAR_ENV`].
+pub fn default_smoothing() -> Smoothing {
+    if default_near_enabled() || Smoothing::DEFAULT != Smoothing::Near { Smoothing::DEFAULT } else { Smoothing::Sub4 }
+}
+
+/// Whether the 3rd adaptive terrain LOD tier (step 4 beyond [`MID_FAR`]) is enabled
+/// (`NVF_TERRAIN_LOD_TIER3=0` restores the old 2-tier 4 × 4 / 2 × 2 rule).
+pub fn tier3_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var(TIER3_ENV).is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Uninitialised sentinel for [`SETTING`] and [`RUN`] so they resolve [`default_smoothing`]
+/// on first read.
+const UNSET_CODE: u8 = u8::MAX;
 
 /// What the settings page shows and the INI keeps (the next start's choice).
-static SETTING: AtomicU8 = AtomicU8::new(DEFAULT_CODE);
+static SETTING: AtomicU8 = AtomicU8::new(UNSET_CODE);
 /// This run's choice, fixed once the INI is read ([`fix`]).
-static RUN: AtomicU8 = AtomicU8::new(DEFAULT_CODE);
+static RUN: AtomicU8 = AtomicU8::new(UNSET_CODE);
 /// This run's recipe from the test aids, and whether the subdivision aid was taken ([`params`]).
 static PARAMS: OnceLock<(SmoothParams, bool)> = OnceLock::new();
 /// The near distance from its test aid ([`distance_rule`]).
@@ -154,17 +180,31 @@ pub const FINE_HYSTERESIS: f32 = 512.0;
 /// grid (units) [design].
 pub const MAX_NEAR: f32 = 65536.0;
 
-/// 4 × 4 near's rule (module notes): drawn 4 × 4 within `near` units, back to 2 × 2 beyond
-/// `far` (`near` + [`FINE_HYSTERESIS`]).
+/// Distance beyond `near` where tier 1 (2 × 2) transitions to tier 2 (1 × 1, step 4):
+/// at the default `near = 2048`, `mid_near = 4096` and `mid_far = 4608` (one full cell
+/// further out than the 4 × 4 near ring, leaving near cells untouched).
+pub const MID_EXTRA: f32 = 2048.0;
+
+/// 4 × 4 near's rule (module notes): drawn 4 × 4 (level 0, step 1) within `near` units,
+/// 2 × 2 (level 1, step 2) beyond `far` (`near` + [`FINE_HYSTERESIS`]), and—when `tier3` is
+/// enabled—1 × 1 (level 2, step 4) beyond `mid_far` (`mid_near` + [`FINE_HYSTERESIS`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DistanceRule {
     pub near: f32,
     pub far: f32,
+    pub mid_near: f32,
+    pub mid_far: f32,
+    pub tier3: bool,
 }
 
 impl DistanceRule {
     pub fn with_near(near: f32) -> DistanceRule {
-        DistanceRule { near, far: near + FINE_HYSTERESIS }
+        Self::with_near_tiers(near, tier3_enabled())
+    }
+
+    pub fn with_near_tiers(near: f32, tier3: bool) -> DistanceRule {
+        let mid_near = near + MID_EXTRA;
+        DistanceRule { near, far: near + FINE_HYSTERESIS, mid_near, mid_far: mid_near + FINE_HYSTERESIS, tier3 }
     }
 
     /// Whether a quadrant `distance` units from the camera is drawn 4 × 4, `fine` whether it
@@ -175,6 +215,44 @@ impl DistanceRule {
             distance <= self.far
         } else {
             distance < self.near
+        }
+    }
+
+    /// Adaptive LOD tier for a quadrant `distance` units from the camera (`current`: 0 = 4 × 4,
+    /// 1 = 2 × 2, 2 = 1 × 1): applies hysteresis at both transitions and returns only `0` or
+    /// `1` when `tier3` is off.
+    pub fn level(&self, distance: f32, current: u8) -> u8 {
+        if !self.tier3 {
+            return u8::from(!self.fine(distance, current == 0));
+        }
+        match current {
+            0 => {
+                if distance <= self.far {
+                    0
+                } else if distance > self.mid_far {
+                    2
+                } else {
+                    1
+                }
+            }
+            1 => {
+                if distance < self.near {
+                    0
+                } else if distance > self.mid_far {
+                    2
+                } else {
+                    1
+                }
+            }
+            _ => {
+                if distance < self.near {
+                    0
+                } else if distance < self.mid_near {
+                    1
+                } else {
+                    2
+                }
+            }
         }
     }
 }
@@ -201,7 +279,7 @@ pub fn on() -> bool {
 /// Fix the run's choice from the setting: before the first cell loads (once at start from
 /// the command line, again at `PostStartup` after the INI is applied).
 pub fn fix() {
-    RUN.store(SETTING.load(Ordering::Relaxed), Ordering::Relaxed);
+    RUN.store(setting().code(), Ordering::Relaxed);
 }
 
 /// The recipe from the test aids, read once; whether the subdivision aid was taken.
@@ -327,7 +405,11 @@ fn describe_run(s: Smoothing, spec: SurfaceSpec, params: SmoothParams, rule: Opt
         }
         line.push(')');
     } else if let Some(r) = rule {
-        line.push_str(&format!("; drawn 4 x 4 within {} units of the camera, 2 x 2 beyond {} (4 x 4 near)", r.near, r.far));
+        if r.tier3 {
+            line.push_str(&format!("; drawn 4 x 4 within {} units of the camera, 2 x 2 beyond {}, 1 x 1 beyond {} (4 x 4 near, 3-tier)", r.near, r.far, r.mid_far));
+        } else {
+            line.push_str(&format!("; drawn 4 x 4 within {} units of the camera, 2 x 2 beyond {} (4 x 4 near)", r.near, r.far));
+        }
     } else if s == Smoothing::Near {
         line.push_str(&format!("; 4 x 4 near is not used at subdiv={} ({SUBDIV_AID})", spec.subdiv()));
     }
@@ -426,7 +508,7 @@ mod tests {
         for bad in ["", "3x3", "near", "2", "4"] {
             assert_eq!(Smoothing::parse(bad), None, "{bad}");
         }
-        assert_eq!(Smoothing::DEFAULT, Smoothing::Sub4);
+        assert_eq!(Smoothing::DEFAULT, Smoothing::Near);
         assert!(Smoothing::ALL.iter().all(|s| Smoothing::of_code(s.code()) == *s));
     }
 
@@ -439,7 +521,7 @@ mod tests {
         assert_eq!(spec_of(on, d, false), SurfaceSpec::DEFAULT, "the older `on` keeps #2149's default");
         assert_eq!(spec_of(Smoothing::parse("0").unwrap(), d, false), SurfaceSpec::Stored);
         assert_eq!(spec_of(Smoothing::Sub2, d, false), SurfaceSpec::Smoothed(SmoothParams { subdiv: 2, ..d }));
-        assert_eq!(Smoothing::default_for(false), Smoothing::Sub4);
+        assert_eq!(Smoothing::default_for(false), Smoothing::Near);
         assert_eq!(Smoothing::default_for(true), Smoothing::Sub2);
         assert_eq!(spec_of(Smoothing::Sub4, d, false), SurfaceSpec::DEFAULT);
         assert_eq!(spec_of(Smoothing::Near, d, false), SurfaceSpec::DEFAULT, "4 x 4 near collides on the 4 x 4 surface");
@@ -449,7 +531,7 @@ mod tests {
         assert_eq!(spec_of(Smoothing::Sub2, d, true), SurfaceSpec::DEFAULT);
         assert_eq!(spec_of(Smoothing::Off, two, true), SurfaceSpec::Stored);
         // The rule: 4 x 4 near on a 4 x 4 surface only.
-        assert_eq!(rule_of(Smoothing::Near, SurfaceSpec::DEFAULT, FINE_NEAR), Some(DistanceRule { near: FINE_NEAR, far: FINE_NEAR + FINE_HYSTERESIS }));
+        assert_eq!(rule_of(Smoothing::Near, SurfaceSpec::DEFAULT, FINE_NEAR), Some(DistanceRule::with_near(FINE_NEAR)));
         assert_eq!(rule_of(Smoothing::Near, SurfaceSpec::Smoothed(two), FINE_NEAR), None);
         assert_eq!(rule_of(Smoothing::Sub4, SurfaceSpec::DEFAULT, FINE_NEAR), None);
     }
@@ -460,10 +542,65 @@ mod tests {
         let two = SurfaceSpec::Smoothed(SmoothParams { subdiv: 2, ..d });
         assert_eq!(describe_run(Smoothing::Sub2, two, d, None), "terrain: mode=detail(2:6) subdiv=2 bound=8 land-shift=4; drawing, collision and queries use this surface");
         assert_eq!(
-            describe_run(Smoothing::Near, SurfaceSpec::DEFAULT, d, Some(DistanceRule::with_near(2048.0))),
+            describe_run(Smoothing::Near, SurfaceSpec::DEFAULT, d, Some(DistanceRule::with_near_tiers(2048.0, false))),
             "terrain: mode=detail(2:6) subdiv=4 bound=8 land-shift=4; drawing, collision and queries use this surface; drawn 4 x 4 within 2048 units of the camera, 2 x 2 beyond 2560 (4 x 4 near)"
         );
+        assert_eq!(
+            describe_run(Smoothing::Near, SurfaceSpec::DEFAULT, d, Some(DistanceRule::with_near_tiers(2048.0, true))),
+            "terrain: mode=detail(2:6) subdiv=4 bound=8 land-shift=4; drawing, collision and queries use this surface; drawn 4 x 4 within 2048 units of the camera, 2 x 2 beyond 2560, 1 x 1 beyond 4608 (4 x 4 near, 3-tier)"
+        );
         assert!(describe_run(Smoothing::Near, two, d, None).ends_with("; 4 x 4 near is not used at subdiv=2 (NVF_PLAY_TEST_SMOOTH_SUBDIV)"));
+    }
+
+    #[test]
+    fn the_three_tier_rule_has_hysteresis_at_both_boundaries() {
+        let r = DistanceRule::with_near_tiers(2048.0, true);
+        assert_eq!((r.near, r.far, r.mid_near, r.mid_far), (2048.0, 2560.0, 4096.0, 4608.0));
+        // Near tier stays 4 x 4 identically to 2-tier.
+        assert_eq!(r.level(0.0, 2), 0);
+        assert_eq!(r.level(2047.0, 1), 0);
+        assert_eq!(r.level(2048.0, 1), 1);
+        assert_eq!(r.level(2560.0, 0), 0);
+        assert_eq!(r.level(2560.5, 0), 1);
+        // Mid/far transition with hysteresis band [4096, 4608].
+        assert_eq!(r.level(4300.0, 1), 1);
+        assert_eq!(r.level(4608.0, 1), 1);
+        assert_eq!(r.level(4608.5, 1), 2);
+        assert_eq!(r.level(4300.0, 2), 2);
+        assert_eq!(r.level(4096.0, 2), 2);
+        assert_eq!(r.level(4095.5, 2), 1);
+        // Walking out 0 -> 8000, wobbling in both hysteresis bands, walking back 8000 -> 0.
+        let mut lvl = 2u8;
+        let mut switches = 0usize;
+        for d in (0..=8000).step_by(16)
+            .chain([4200, 4500, 4200, 4500, 2100, 2500, 2100, 2500])
+            .chain((0..=8000).step_by(16).collect::<Vec<_>>().into_iter().rev())
+            .map(|d| d as f32)
+        {
+            let next = r.level(d, lvl);
+            switches += usize::from(next != lvl);
+            lvl = next;
+        }
+        // Start: 2->0 (1), out: 0->1 (2), 1->2 (3), wobble: 0, jump to 2100 from 4500 -> 2->1 (4),
+        // back from 8000: 1->2 (5), 2->1 (6), 1->0 (7). Better: test clean out-wobble-in.
+        assert!(switches >= 5);
+        let mut lvl = 0u8;
+        let mut clean_switches = 0usize;
+        for d in (0..=6000).step_by(32).map(|d| d as f32)
+            .chain([4200.0, 4500.0, 4200.0, 4500.0])
+            .chain((0..=6000).step_by(32).collect::<Vec<_>>().into_iter().rev().map(|d| d as f32))
+            .chain([2100.0, 2500.0, 2100.0, 2500.0])
+        {
+            let next = r.level(d, lvl);
+            clean_switches += usize::from(next != lvl);
+            lvl = next;
+        }
+        // Out: 0->1, 1->2; in: 2->1, 1->0 (4 total; wobbling inside bands adds 0).
+        assert_eq!(clean_switches, 4);
+        // With tier3 off, level never reaches 2.
+        let r2 = DistanceRule::with_near_tiers(2048.0, false);
+        assert_eq!(r2.level(10000.0, 0), 1);
+        assert_eq!(r2.level(10000.0, 1), 1);
     }
 
     /// 4 × 4 inside the near distance, 2 × 2 beyond the far one, the level kept in between

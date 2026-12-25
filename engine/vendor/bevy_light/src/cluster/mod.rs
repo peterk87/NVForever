@@ -23,6 +23,8 @@ use tracing::warn;
 use crate::LightProbe;
 
 pub mod assign;
+// NVForever: which objects reach a cluster, as bits.
+pub mod nvf_bits;
 
 #[cfg(test)]
 mod test;
@@ -163,6 +165,8 @@ pub struct Clusters {
     pub last_frame_total_cluster_index_count: Option<usize>,
     /// All objects within the cluster.
     pub clusterable_objects: ClusterableObjects,
+    /// NVForever: the same as bits, and `clusterable_objects` empty, while this is `live`.
+    pub nvf_bits: nvf_bits::NvfClusterBits,
 }
 
 /// The list of objects within a cluster, if known to the CPU.
@@ -182,7 +186,7 @@ pub enum ClusterableObjects {
 pub struct ClusterVisibilityClass;
 
 /// All objects that potentially intersect a single cluster.
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq)]
 pub struct ObjectsInClusterCpu {
     /// A list of all clusterable objects that are potentially visible from this
     /// view.
@@ -196,7 +200,7 @@ pub struct ObjectsInClusterCpu {
 ///
 /// Note that `reflection_probes` and `irradiance_volumes` won't be clustered if
 /// fewer than 3 SSBOs are available, which usually means on WebGL 2.
-#[derive(Clone, Copy, Default, Debug)]
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
 pub struct ClusterableObjectCounts {
     /// The number of point lights in the cluster.
     pub point_lights: u32,
@@ -390,6 +394,7 @@ impl Default for Clusters {
             // Although we start with CPU clustering, this will be switched to
             // GPU clustering if that's enabled.
             clusterable_objects: ClusterableObjects::Cpu(vec![]),
+            nvf_bits: Default::default(),
         }
     }
 }
@@ -420,6 +425,12 @@ impl Clusters {
         self.dimensions = UVec3::ZERO;
         self.near = 0.0;
         self.far = 0.0;
+        // NVForever: no clusters are no bits either.
+        if nvf_bits::nvf_cluster_bits(global_cluster_settings) {
+            self.nvf_bits.start_empty();
+        } else {
+            self.nvf_bits.live = false;
+        }
 
         match (
             &mut self.clusterable_objects,

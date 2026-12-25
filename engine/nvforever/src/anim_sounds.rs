@@ -79,7 +79,8 @@ use nvf_play::sfx::{ActorSound, KeyedSound, PlaySound, PlaySoundPath, SecondList
 use fnv_actor::anim_sounds::{creature_key_type, creature_sound, creature_sound_type_name, creature_sounds, pick_creature_sound, CreatureSound};
 use nvf_play::sim::SimState;
 use nvf_play::{Location, PlayWorld};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Actors farther than this from the player's feet are not heard, game units [design:
@@ -1166,7 +1167,7 @@ impl Plugin for AnimSoundsPlugin {
                 Update,
                 object_sounds.after(crate::object_anims::drive).before(nvf_play::sfx::SfxSet).run_if(|m: Option<Res<crate::object_anims::ObjectAnims>>| m.is_some()),
             )
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

@@ -41,6 +41,7 @@ mod mobile_performance;
 mod quality_governor;
 mod gpu_choice;
 mod gpu_occlusion;
+mod visibility_cost;
 mod texture_size;
 // What macOS and iPadOS share (MetalFX) and iPad's UIKit input (apple/).
 #[cfg(apple_metal)]
@@ -49,6 +50,7 @@ mod fos_start;
 mod reports;
 mod native_crash;
 mod exit_watch;
+mod log_cost;
 mod log_queue;
 // Android ends a lost device through its own GPU stop (crash.rs `stop_android_gpu`).
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -104,6 +106,7 @@ mod anim_state;
 mod actor_groups;
 mod actor_scale;
 mod actors;
+mod arm_ahead;
 mod attack_anims;
 mod authored_pose;
 mod cell_buffer;
@@ -166,6 +169,7 @@ mod facegen;
 mod flashlight;
 mod flashlight_ini;
 mod eye_adapt;
+mod extract_on_change;
 mod fog;
 mod haze;
 mod hdr;
@@ -328,6 +332,8 @@ mod shadow_thin;
 mod shafts;
 mod heat_haze;
 mod sun_heightfield;
+// `NVF_SYNC_LOG=<seconds>`: where a frame waits between the threads and the GPU.
+mod sync_log;
 mod bokeh;
 mod imagespace;
 mod imposters;
@@ -376,6 +382,8 @@ mod terrain_surface;
 mod mesh_blend_rule;
 mod mesh_terrain_blend;
 mod terrain_lod;
+mod gpu_feedback;
+mod gpu_ready;
 mod terrain_parallax_ab;
 mod terrain_shadows;
 mod terrain_wireframe;
@@ -384,6 +392,7 @@ mod effect_particles;
 mod effect_shaders;
 mod vats_highlight;
 mod tree;
+mod tree_far;
 mod treelod;
 mod ui_project;
 mod river_flow;
@@ -402,6 +411,7 @@ mod worldspace;
 mod zones;
 
 use bevy::image::{ImageAddressMode, ImageSamplerDescriptor};
+use bevy::ecs::schedule::nvf_only_if;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 use clap::Parser;
@@ -1446,7 +1456,7 @@ fn lodgen_job(args: &Args, world: &WorldData, game: &GameData) -> Result<lodgen:
 /// skipped with a line. One line says what was applied.
 fn apply_nvsd_strings(vfs: &fnv_vfs::Vfs, plugins: &mut [fnv_esm::Plugin]) {
     use fnv_esm::nvsd;
-    let loaded: std::collections::HashSet<String> = plugins.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+    let loaded: bevy::platform::collections::HashSet<String> = plugins.iter().map(|p| p.name.to_ascii_lowercase()).collect();
     let files = vfs.paths(|p| nvsd::plugin_of_path(p).is_some_and(|pl| loaded.contains(pl)));
     if files.is_empty() {
         return;
@@ -1625,6 +1635,10 @@ fn task_pools(placed: Option<usize>) -> TaskPoolPlugin {
         task_pool_options.async_compute.min_threads = n;
         task_pool_options.async_compute.max_threads = n;
         info!("test aid NVF_PLAY_TEST_ASYNC_THREADS: {n}");
+    }
+    // Nobody waits within a frame for what these two do (`nvf_assets::give_way`).
+    for pool in [&mut task_pool_options.io, &mut task_pool_options.async_compute] {
+        pool.on_thread_spawn = Some(std::sync::Arc::new(nvf_assets::give_way));
     }
     TaskPoolPlugin { task_pool_options }
 }
@@ -2614,7 +2628,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Whether the landscape is smoothed (#2149): the command line's state, before any cell
     // loads; with --play the INI may change it at PostStartup (nvf_play::settings
     // `fix_smooth_terrain`), still before the first cell.
-    nvf_play::smooth_terrain::set_setting(if args.no_smooth_terrain { nvf_play::smooth_terrain::Smoothing::Off } else { args.smooth_terrain.unwrap_or(nvf_play::smooth_terrain::Smoothing::DEFAULT) });
+    nvf_play::smooth_terrain::set_setting(if args.no_smooth_terrain { nvf_play::smooth_terrain::Smoothing::Off } else { args.smooth_terrain.unwrap_or_else(nvf_play::smooth_terrain::default_smoothing) });
     nvf_play::smooth_terrain::fix();
     // The switches the renderer's start-time rows weigh against the INI: a --play run's, or a
     // benchmark's with stored settings (which then reads the INI as a --play run does); `None`:
@@ -2803,9 +2817,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // bounds and picking), world serialization, Bevy's own animation (actors are
         // posed by nvf_play's clips), the clipboard and the UI widgets (the menus are
         // bevy_ui nodes with their own controls). Each adds systems that run every
-        // frame (#1381). Kept: the sprite renderer, whose resources bevy_ui_render
-        // reads, and glTF and scenes, as PbrPlugin registers a glTF extension.
+        // frame (#1381). Kept: glTF and scenes, as PbrPlugin registers a glTF extension.
+        // The sprite renderer goes too: it draws sprites, 2D text and 2D meshes, bevy_ui_render
+        // reads nothing of it, and what it brought along for the menus (the texture atlas
+        // layouts bevy_ui's images ask for) is added by name below. Bevy's gizmo renderer
+        // then leaves its 2D half out, with a warning in the log; the game draws 3D gizmos.
         .disable::<bevy::sprite::SpritePlugin>()
+        .disable::<bevy::sprite_render::SpriteRenderPlugin>()
         .disable::<bevy::world_serialization::WorldSerializationPlugin>()
         .disable::<bevy::animation::AnimationPlugin>()
         .disable::<bevy::clipboard::ClipboardPlugin>()
@@ -2829,6 +2847,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         .set(bevy::log::LogPlugin { custom_layer: crash::file_layer, fmt_layer: crash::console_layer, filter: profile::log_filter(reports::log_filter()), ..default() })
         // A handoff's wait before the GPU device, logged before the renderer opens it.
         .add_after::<bevy::log::LogPlugin>(handoff::BeforeGpuLogPlugin)
+        .add_after::<bevy::log::LogPlugin>(log_cost::LogCrateLevel)
         .set(WindowPlugin {
             // Desktop screenshots use exact pixels; Android and iPad UI follow the display
             // density (iPad: its native Retina scale for the full drawable).
@@ -2878,8 +2897,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         && door_prewarm_enabled(cfg!(apple_metal), std::env::var("NVF_DOOR_PREWARM").ok().as_deref());
     pre_window.total = pre_window_start.elapsed().as_secs_f64();
     eprintln!("{}", pre_window.line());
-    app.add_plugins(default_plugins)
-    .insert_resource(pre_window)
+    app.add_plugins(default_plugins);
+    // The layouts bevy_ui's images ask for (the sprite renderer used to bring them, above).
+    if !app.is_plugin_added::<bevy::image::TextureAtlasPlugin>() {
+        app.add_plugins(bevy::image::TextureAtlasPlugin);
+    }
+    app.insert_resource(pre_window)
     .add_plugins((window_icon::WindowIconPlugin, window_mode::WindowModePlugin, keep_awake::KeepAwakePlugin, hdr::HdrPlugin, photo_lights::PhotoLightsPlugin))
     .add_plugins(nvf_play::audio_out::AudioOutPlugin)
     .add_plugins((ArchivePlugin(game), lights::LightsPlugin, fog::FogPlugin, haze::HazePlugin, aerial::AerialPlugin, eye_adapt::EyeAdaptPlugin, emittance::EmittancePlugin, water::WaterPlugin, underwater_caustics::UnderwaterCausticsPlugin, tree::TreePlugin, terrain::TerrainPlugin, reflection::ReflectionPlugin, ripples::RipplesPlugin))
@@ -2916,6 +2939,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // --frame-cap asks for one (a measuring run only: the page's row decides otherwise).
     .add_plugins(frame_pace::FramePacePlugin(frame_pace))
     .add_plugins(anti_lag::AntiLagPlugin(args.latency_reduction))
+    .add_plugins(sync_log::SyncLogPlugin)
     // Defaults snapshots this command-line/default choice before apply_stored reads the INI.
     .add_plugins(frame_gen::FrameGenPlugin(args.frame_generation.unwrap_or_default()))
     .add_plugins(blit_warm::BlitWarmPlugin)
@@ -2924,6 +2948,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Bevy's GPU occlusion culling: the Graphics row Occlusion culling, read at the start
     // (the test aid NVF_OCCLUSION_CULLING overrides it).
     .add_plugins(gpu_occlusion::GpuOcclusionPlugin { read_ini: play_settings || benchmark_reads_ini })
+    .add_plugins(visibility_cost::VisibilityCostPlugin)
     // The driver's pipeline cache kept on disk (pipeline_disk_cache.rs).
     .add_plugins(pipeline_disk_cache::PipelineDiskCachePlugin)
     // Lights clustered on the CPU, Bevy's own fallback: its GPU clustering made about six
@@ -3011,6 +3036,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // wgpu's clean-up of finished GPU work on a thread of its own, not the render thread's
     // queue submit (gpu_poll.rs, #1427).
     .add_plugins(gpu_poll::GpuPollPlugin)
+    // The render thread's own time, for the upload limit (gpu_feedback.rs).
+    .add_plugins(gpu_feedback::GpuFeedbackPlugin)
     .insert_resource(StartPose {
         position: start,
         heading: args.heading,
@@ -3047,10 +3074,11 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .run_if(nvf_play::codemods::host_active),
     )
     .add_systems(Update, sky::tell_grade_sources.after(sky::update_sky))
-    .add_systems(Update, (fly::fly.run_if(move || play.is_none() && !benchmarking), sky::sky_keys.run_if(move || play.is_none() && !benchmarking), sky::weather_region.after(nvf_play::PlaySet::Physics), sky::update_sky, sky::interior_clip, sky::update_clouds, sky::update_night_sky, world::stream.run_if(world::world_not_held).run_if(move || !synthetic_benchmark), imposters::update, fade::fade_cells, world::face_billboards, lod::update_lod, treelod::update_distant_trees, overlay, keys.run_if(move || !benchmarking)).chain())
+    .add_systems(Update, (nvf_only_if(play.is_none() && !benchmarking, fly::fly), nvf_only_if(play.is_none() && !benchmarking, sky::sky_keys), sky::weather_region.after(nvf_play::PlaySet::Physics), sky::update_sky, sky::interior_clip, sky::update_clouds, sky::update_night_sky, nvf_only_if(!synthetic_benchmark, world::stream.run_if(world::world_not_held)), imposters::update, fade::fade_cells, world::face_billboards, lod::update_lod, treelod::update_distant_trees, overlay, nvf_only_if(!benchmarking, keys)).chain())
     .add_systems(Update, world::note_other_cameras.after(world::stream))
     // 4 x 4 near's redraws by distance (#2676): after streaming spawned this frame's cells.
     .add_plugins(terrain_lod::TerrainLodPlugin)
+    .add_plugins(gpu_ready::GpuReadyPlugin)
     // The landscape's height map around the camera for terrain shadows (#2671); built only
     // while the Terrain shadows row (or NVF_PLAY_DEBUG_SUN_HEIGHTFIELD) wants it (sun_heightfield.rs).
     .add_plugins(sun_heightfield::SunHeightfieldPlugin)
@@ -3066,10 +3094,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Actors of the next ring of cells read and prepared before they come into range.
     .insert_resource(readahead::ReadAhead::from_env())
     .add_systems(Update, readahead::read_ahead.run_if(world::world_not_held).after(world::stream).after(world::draw_waiting_actors))
-    .add_systems(Last, readahead::report)
+    .add_systems(Last, readahead::report.in_set(nvf_assets::ExitReportSet))
     .init_resource::<stream_pace::StreamPace>()
     .add_systems(First, stream_pace::follow)
-    .add_systems(Last, stream_pace::report)
+    .add_systems(Last, stream_pace::report.in_set(nvf_assets::ExitReportSet))
     .init_resource::<AnimCost>()
     .add_systems(Update, advance_animations)
     .add_systems(Update, particles::sync_idle_materials.after(anim_objects::hold).before(nvf_assets::material_anim::bind_rig_materials))
@@ -3077,12 +3105,16 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // [design, #5231] Written only while a visible entity draws the mesh: after this
     // frame's visibility propagation, before the asset events that carry it to the GPU.
     .add_observer(nvf_assets::morph::mark_morph_user)
+    // Photo mode holds their clock, not the writing: a flag out of view when the picture
+    // froze is written for that moment when the camera turns to it.
+    .init_resource::<nvf_assets::morph::MorphClock>()
     .add_systems(
         PostUpdate,
-        nvf_assets::morph::play_vertex_morphs
+        (nvf_play::photo_mode::view_live.pipe(nvf_assets::morph::hold_clock), nvf_assets::morph::play_vertex_morphs)
+            .chain()
             .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
-            .before(bevy::asset::AssetEventSystems)
-            .run_if(nvf_play::photo_mode::view_live),
+            .after(bevy::camera::visibility::VisibilitySystems::UpdateFrusta)
+            .before(bevy::asset::AssetEventSystems),
     )
     // [design, #2685] Manager morphs follow the active rig, including restored groups.
     // [design, #5231] Like the free morphs: only shapes visible this frame, and only when
@@ -3091,6 +3123,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         PostUpdate,
         nvf_assets::morph::play_sequence_morphs
             .after(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate)
+            .after(bevy::camera::visibility::VisibilitySystems::UpdateFrusta)
             .before(bevy::asset::AssetEventSystems),
     )
     .init_resource::<activators::ActivatorStats>()
@@ -3101,7 +3134,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .after(advance_animations)
             .after(nvf_play::PlaySet::Scripts),
     )
-    .add_systems(Last, activators::report)
+    .add_systems(Last, activators::report.in_set(nvf_assets::ExitReportSet))
     .add_plugins(nvf_play::doors::DoorsPlugin)
     .add_plugins(destroyed::DestroyedPlugin)
     .add_plugins(view_hold::ViewHoldPlugin)
@@ -3113,17 +3146,18 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins(distant_objects::DistantObjectsPlugin)
     // Test aid NVF_PLAY_TEST_GAME_DIGEST: the game's state at given times (game_digest.rs).
     .add_plugins(game_digest::GameDigestPlugin)
-    .add_systems(Update, (placed_rigs::script_drawn, doors::register, doors::open_all.run_if(move || open_doors), doors::pose).chain().after(nvf_play::doors::DoorSystems).after(advance_animations))
+    .add_systems(Update, (placed_rigs::script_drawn, doors::register, nvf_only_if(open_doors, doors::open_all), doors::pose).chain().after(nvf_play::doors::DoorSystems).after(advance_animations))
     .add_systems(Update, doors::ajar_leaf_pose.after(nvf_play::PlaySet::Physics))
     .init_resource::<locomotion::ActorAnimCost>()
+    .init_resource::<locomotion::AnimLodSkipped>()
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
     .init_resource::<world::AndroidLoadDrain>()
-    .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes).chain())
-    .add_systems(Last, world::report)
-    .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
+    .add_systems(PreUpdate, (world::take_cell_work, nvf_only_if(world::legacy_late_mesh_respecialize(), world::respecialize_late_meshes)).chain())
+    .add_systems(Last, world::report.in_set(nvf_assets::ExitReportSet))
+    .add_systems(Update, (nvf_only_if(args.actor_walk_test.is_some(), locomotion::walk_test), locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
     .add_plugins(actor_materials::plugin)
-    .add_systems(Update, timelapse.after(sky::update_sky))
+    .add_systems(Update, timelapse.after(sky::update_sky).in_set(TimelapseSet))
     // Only the sun's casters that can shade the view's slice of each cascade (#1378).
     // Placed models' and effect models' billboard nodes face the camera (#2549).
     .add_systems(PostUpdate, world::face_camera.before(bevy::transform::TransformSystems::Propagate))
@@ -3146,10 +3180,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if !cfg!(target_os = "android") {
         app.add_plugins(reports::ReportsPlugin { plugins: args.plugins.clone(), data: args.data().to_path_buf(), mo2: fnv_install::mo2::usvfs_loaded(), mo2_folders: report_mo2_folders(&args), handoff: args.handoff.is_some(), start_kind: if args.load.is_some() { "save_load" } else { "new_game" } });
     }
-    app.add_systems(Last, (crash::note_place, crash::test_device_lost, events_log::note_context, stray_commands::report, stall_watch::frame))
+    app.add_systems(Last, (crash::note_place, nvf_play::aid_systems(crash::test_device_lost, &["NVF_PLAY_TEST_DEVICE_LOST"]), events_log::note_context, stray_commands::report.in_set(nvf_assets::ExitReportSet), stall_watch::frame))
     // After Bevy's window-closed exit, which writes AppExit in Last too: before it, closing
     // the window left no clean-exit line and the run was reported as a native crash (#2203).
-    .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems));
+    .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems).in_set(nvf_assets::ExitReportSet));
     if let Some(probe) = actor_feet::from_env() {
         app.insert_resource(probe).add_systems(Last, actor_feet::probe);
     }
@@ -3159,7 +3193,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if let Some(radius) = args.actor_turn_test {
         app.insert_resource(locomotion::TurnTest { radius, started: 0, finished: 0, degrees: 0.0 })
             .add_systems(Update, locomotion::turn_test.before(locomotion::turn_to))
-            .add_systems(Last, locomotion::turn_test_report);
+            .add_systems(Last, locomotion::turn_test_report.in_set(nvf_assets::ExitReportSet));
     }
     if args.new_game {
         app.insert_resource(nvf_play::script::NewGame);
@@ -3228,7 +3262,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         } else {
             install_code_mods(&mut app, &args, &dev_cfg, fnv_install::EngineHome::user);
         }
-        app.add_plugins(nvf_play::PlayPlugin(data))
+        nvf_play::PlayPlugin(data).install(&mut app, actor_world.as_ref().map(|actors| &actors.forms))
             .init_resource::<world::ZeroEspClimateBackup>()
             .add_systems(Update, (worldspace::switch, world::travel, world::cell_image_space, world::cell_lighting).chain().after(nvf_play::PlaySet::Input).before(world::stream).before(sky::weather_region))
             // Seamless doors' render side: the staged place, its swap (#5771).
@@ -3451,6 +3485,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(provoked::ProvokedPlugin);
             // How fighters aim, shoot and bite (attack_anims.rs).
             app.add_plugins(attack_anims::AttackAnimsPlugin);
+            // Weapon changes and first attacks without reading on this thread (arm_ahead.rs).
+            app.add_plugins(arm_ahead::ArmAheadPlugin);
             // What the actors' bodies do, told to the rules (anim_state.rs).
             app.add_plugins(anim_state::AnimStatePlugin);
             // JIP's NIF block functions on the drawn nodes (nif_mirror.rs).
@@ -3484,13 +3520,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.init_resource::<idles::Idles>()
             .init_resource::<idles::IdleHolds>()
             .add_systems(Update, idles::drive.after(nvf_play::PlaySet::Scripts).after(residents::drive).before(locomotion::walk_test))
-            .add_systems(Last, idles::report);
+            .add_systems(Last, idles::report.in_set(nvf_assets::ExitReportSet));
         // The props idles hold (anim_objects.rs): after the idles started and ended.
         app.init_resource::<anim_objects::AnimObjects>()
             .add_systems(Startup, anim_objects::read)
             .add_systems(Update, anim_objects::hold.after(idles::drive).before(advance_animations))
             .add_systems(Update, idles::play_npc_sequences.after(idles::drive).before(locomotion::drive))
-            .add_systems(Last, anim_objects::report);
+            .add_systems(Last, anim_objects::report.in_set(nvf_assets::ExitReportSet));
     }
     app.init_resource::<idles::PlayerIdles>();
     if let Some(f) = furnishings {
@@ -3498,7 +3534,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         app.insert_resource(f)
             .add_systems(Startup, furniture::log_startup)
             .add_systems(Update, (furniture::seat_orders, furniture::drive_actors).chain().after(nav::drive).before(locomotion::walk_test))
-            .add_systems(Last, furniture::report);
+            .add_systems(Last, furniture::report.in_set(nvf_assets::ExitReportSet));
     }
     if !args.pilot.is_empty() || args.pilot_follow {
         app.add_plugins(pilot::PilotPlugin { follow: args.pilot_follow, chains: args.pilot.clone(), expect: args.pilot_expect.clone(), out: args.pilot_out.clone(), campaign: args.pilot_campaign, set_given: args.pilot_given, god: !args.pilot_no_god, known: args.pilot_known.clone(), save_load: args.pilot_save_load, minutes: args.pilot_minutes, from: args.pilot_from });
@@ -3520,7 +3556,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             (nav::drive.after(world::stream).after(readahead::read_ahead), nav::follow_camera.after(fly::fly).before(world::stream), nav::draw.after(nav::drive)),
         ).add_systems(
             Last,
-            nav::report,
+            nav::report.in_set(nvf_assets::ExitReportSet),
         );
         if play.is_some() {
             app.init_resource::<nav::Phase2bNavSlot>()
@@ -3559,7 +3595,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
                 .add_systems(Startup, residents::log_startup)
                 .add_systems(Update, residents::drive.after(cell_buffer::remember).after(readahead::read_ahead).after(nvf_play::PlaySet::Scripts).before(nav::drive))
                 .add_systems(Update, residents::melee_knockback::arrange.after(residents::drive).run_if(resource_exists::<nvf_play::MeleeKnockbackAid>))
-                .add_systems(Last, residents::report.after(bevy::window::ExitSystems));
+                .add_systems(Last, residents::report.after(bevy::window::ExitSystems).in_set(nvf_assets::ExitReportSet));
             // Patrols and sandboxes go on after a load where the save had them.
             if play.is_some() {
                 nvf_play::save::add_save_hook(&mut app, residents::SAVE_HOOK);
@@ -3568,7 +3604,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.init_resource::<door_fade::DoorFades>()
                 .add_message::<nvf_play::world_sounds::DoorPassed>()
                 .add_systems(Update, door_fade::fade.after(residents::drive).before(locomotion::walk_test))
-                .add_systems(Last, door_fade::report);
+                .add_systems(Last, door_fade::report.in_set(nvf_assets::ExitReportSet));
         }
         if play.is_none() {
             // Travellers' door trips (and the camera following one) use the play mode's
@@ -3778,6 +3814,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // Test aid `NVF_PLAY_TEST_UPDATE_EXECUTOR`: `multi` puts Bevy's default back everywhere;
     // `update-only` keeps only `Update` single-threaded (#2059 baseline) for A/B checks.
     // Measurements: docs/design/frame-rate-audit.md, section 9.
+    nvf_assets::configure_exit_reports(&mut app);
+    nvf_assets::gate_set(&mut app, Update, TimelapseSet, |sky: Res<sky::SkyState>| sky.time_scale > 0.0 && sky.interior.is_none());
     // Android unified-RAM mesh slab cap (#7981): keep MeshAllocator slabs <= 64 MiB so
     // exterior loads never trigger 86.5 MiB / 129.8 MiB dedicated slab reallocations and
     // synchronous GPU copy stalls under mobile memory pressure. Desktop defaults stay untouched.
@@ -3792,6 +3830,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         }
     }
     app.add_plugins(SingleThreadedSchedulesPlugin(ScheduleExecutorMode::from_env()));
+    app.add_plugins(SkipCleanUiLayoutPlugin);
     if let Some(job) = benchmark {
         benchmark::install(&mut app, job, launched);
     }
@@ -3818,6 +3857,583 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     // The log lines still queued (log_queue.rs): the writer threads end with the process.
     crash::flush_logs();
     exit
+}
+
+/// Gate `UiSystems::Prepare`, `UiSystems::Layout`, `UiSystems::Stack`, and
+/// `UiSystems::PostLayout` on actual UI component/resource changes so camera propagation,
+/// Taffy layout, rounding, clipping, and stack walks are skipped on steady frames with
+/// unchanged UI trees.
+struct SkipCleanUiLayoutPlugin;
+
+/// `NVF_UI_CAMERA_GATE=0` lets `UiSystems::Prepare` (`propagate_ui_target_cameras`) run
+/// every frame as before, to compare.
+fn ui_camera_gate_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_UI_CAMERA_GATE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// True when `UiSystems::Prepare` (`propagate_ui_target_cameras`) has work to do: a UI
+/// root lacks its propagated camera or target info, a child node still carries a root's
+/// `Propagate` component, `UiScale` or any `UiTargetCamera` changed or was removed, the
+/// default UI camera changed, or any camera's scaling factor or physical viewport size
+/// changed. Skips the unconditional per-root `try_insert(Propagate(..))` on steady frames.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn ui_target_cameras_dirty(
+    mut warm: Local<u8>,
+    mut last_default: Local<Option<Option<Entity>>>,
+    mut last_cameras: Local<Vec<(Entity, Option<u32>, Option<UVec2>)>>,
+    mut cur_cameras: Local<Vec<(Entity, Option<u32>, Option<UVec2>)>>,
+    default_ui_camera: bevy::ui::DefaultUiCamera,
+    ui_scale: Res<bevy::ui::UiScale>,
+    cameras: Query<(Entity, &Camera)>,
+    missing_propagate: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Without<ChildOf>,
+            Or<(
+                Without<bevy::app::Propagate<bevy::ui::ComputedUiTargetCamera>>,
+                Without<bevy::app::Propagate<bevy::ui::ComputedUiRenderTargetInfo>>,
+            )>,
+        ),
+    >,
+    child_propagate: Query<
+        (),
+        (
+            With<ChildOf>,
+            Or<(
+                With<bevy::app::Propagate<bevy::ui::ComputedUiTargetCamera>>,
+                With<bevy::app::Propagate<bevy::ui::ComputedUiRenderTargetInfo>>,
+            )>,
+        ),
+    >,
+    changed_target_cam: Query<(), Changed<bevy::ui::UiTargetCamera>>,
+    mut removed_target_cam: RemovedComponents<bevy::ui::UiTargetCamera>,
+) -> bool {
+    let target_cam_removed = !removed_target_cam.is_empty();
+    removed_target_cam.clear();
+
+    let default_cam = default_ui_camera.get();
+    let default_changed = *last_default != Some(default_cam);
+    *last_default = Some(default_cam);
+
+    cur_cameras.clear();
+    cur_cameras.extend(cameras.iter().map(|(e, c)| {
+        (
+            e,
+            c.target_scaling_factor().map(f32::to_bits),
+            c.physical_viewport_size(),
+        )
+    }));
+    cur_cameras.sort_unstable_by_key(|&(e, _, _)| e);
+    let cameras_changed = *cur_cameras != *last_cameras;
+    if cameras_changed {
+        std::mem::swap(&mut *last_cameras, &mut *cur_cameras);
+    }
+
+    if *warm < 2 {
+        *warm += 1;
+        return true;
+    }
+
+    target_cam_removed
+        || default_changed
+        || cameras_changed
+        || ui_scale.is_changed()
+        || !missing_propagate.is_empty()
+        || !child_propagate.is_empty()
+        || !changed_target_cam.is_empty()
+}
+
+fn ui_only_removals_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_UI_OWNERS").ok().is_none_or(|v| v.trim() == "1"))
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct UiLayoutRemovals<'w, 's> {
+    nodes: Query<'w, 's, (), With<bevy::ui::Node>>,
+    node: RemovedComponents<'w, 's, bevy::ui::Node>,
+    children: RemovedComponents<'w, 's, Children>,
+    child_of: RemovedComponents<'w, 's, ChildOf>,
+    fixed: RemovedComponents<'w, 's, bevy::ui::FixedNode>,
+    layout_cfg: RemovedComponents<'w, 's, bevy::ui::LayoutConfig>,
+    outline: RemovedComponents<'w, 's, bevy::ui::Outline>,
+    scroll: RemovedComponents<'w, 's, bevy::ui::ScrollPosition>,
+    ignore_scroll: RemovedComponents<'w, 's, bevy::ui::IgnoreScroll>,
+}
+
+impl UiLayoutRemovals<'_, '_> {
+    fn drain_any(&mut self) -> bool {
+        let any = !self.node.is_empty()
+            | !self.fixed.is_empty()
+            | !self.layout_cfg.is_empty()
+            | !self.outline.is_empty()
+            | !self.scroll.is_empty()
+            | !self.ignore_scroll.is_empty();
+        let active = ui_only_removals_enabled();
+        // A removed UI node already wakes this pass. Otherwise a removed
+        // hierarchy edge matters only if its owner still has a Node. Large
+        // removal batches keep the original answer in bounded time.
+        let count = self.children.len() + self.child_of.len();
+        let any = any || (count != 0 && (!active || count > 512
+            || self.children.read().chain(self.child_of.read()).any(|entity| self.nodes.contains(entity))));
+        self.node.clear();
+        self.children.clear();
+        self.child_of.clear();
+        self.fixed.clear();
+        self.layout_cfg.clear();
+        self.outline.clear();
+        self.scroll.clear();
+        self.ignore_scroll.clear();
+        any
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn ui_layout_dirty(
+    mut warm: Local<u8>,
+    mut last_img: Local<bevy::ecs::entity::EntityHashMap<Option<(UVec2, u32, bevy::ui::VisualBox)>>>,
+    mut removed_cs: RemovedComponents<bevy::ui::ContentSize>,
+    rem_size: Res<bevy::text::RemSize>,
+    changed_a: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::ui::Node>,
+                Changed<bevy::text::EmSize>,
+                Changed<bevy::ui::ComputedUiRenderTargetInfo>,
+                Changed<bevy::ui::UiTransform>,
+                Changed<bevy::ui::LayoutConfig>,
+                Changed<bevy::ui::Outline>,
+                Changed<bevy::ui::ScrollPosition>,
+                Changed<bevy::ui::IgnoreScroll>,
+            )>,
+        ),
+    >,
+    changed_cs: Query<
+        (
+            Entity,
+            Ref<bevy::ui::ContentSize>,
+            Option<&bevy::ui::widget::ImageNode>,
+            Option<&bevy::ui::widget::ImageNodeSize>,
+            Option<&bevy::ui::ComputedUiRenderTargetInfo>,
+            Has<bevy::ui::widget::Text>,
+        ),
+        (With<bevy::ui::Node>, Changed<bevy::ui::ContentSize>),
+    >,
+    changed_b: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::text::ComputedTextBlock>,
+                Added<bevy::ui::FixedNode>,
+                Changed<Children>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    mut removals: UiLayoutRemovals,
+) -> bool {
+    for e in removed_cs.read() {
+        last_img.remove(&e);
+    }
+    let removed = removals.drain_any();
+    let guard = ui_image_content_size_guard_enabled();
+    let mut cs_dirty = false;
+    let transparent_id = bevy::image::TRANSPARENT_IMAGE_HANDLE.id();
+    for (entity, cs, img, img_size, target, has_text) in &changed_cs {
+        if !guard || has_text {
+            cs_dirty = true;
+            continue;
+        }
+        let (Some(img), Some(img_size), Some(target)) = (img, img_size, target) else {
+            cs_dirty = true;
+            continue;
+        };
+        let key = if matches!(img.image_mode, bevy::ui::widget::NodeImageMode::Auto)
+            && img.image.id() != transparent_id
+        {
+            Some((img_size.size(), target.scale_factor().to_bits(), img.visual_box))
+        } else {
+            None
+        };
+        let prev = last_img.insert(entity, key);
+        if cs.is_added() || prev != Some(key) {
+            cs_dirty = true;
+        }
+    }
+    if *warm < 2 {
+        *warm += 1;
+        return true;
+    }
+    removed || rem_size.is_changed() || cs_dirty || !changed_a.is_empty() || !changed_b.is_empty()
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct UiStackRemovals<'w, 's> {
+    nodes: Query<'w, 's, (), With<bevy::ui::Node>>,
+    node: RemovedComponents<'w, 's, bevy::ui::Node>,
+    children: RemovedComponents<'w, 's, Children>,
+    child_of: RemovedComponents<'w, 's, ChildOf>,
+    global_z: RemovedComponents<'w, 's, bevy::ui::GlobalZIndex>,
+    local_z: RemovedComponents<'w, 's, bevy::ui::ZIndex>,
+}
+
+impl UiStackRemovals<'_, '_> {
+    fn drain_any(&mut self) -> bool {
+        let any = !self.node.is_empty()
+            | !self.global_z.is_empty()
+            | !self.local_z.is_empty();
+        let active = ui_only_removals_enabled();
+        // A removed UI node already wakes this pass. Otherwise a removed
+        // hierarchy edge matters only if its owner still has a Node. Large
+        // removal batches keep the original answer in bounded time.
+        let count = self.children.len() + self.child_of.len();
+        let any = any || (count != 0 && (!active || count > 512
+            || self.children.read().chain(self.child_of.read()).any(|entity| self.nodes.contains(entity))));
+        self.node.clear();
+        self.children.clear();
+        self.child_of.clear();
+        self.global_z.clear();
+        self.local_z.clear();
+        any
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn ui_stack_dirty(
+    mut warm: Local<u8>,
+    changed: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Added<bevy::ui::Node>,
+                Changed<Children>,
+                Changed<ChildOf>,
+                Changed<bevy::ui::GlobalZIndex>,
+                Changed<bevy::ui::ZIndex>,
+            )>,
+        ),
+    >,
+    mut removals: UiStackRemovals,
+) -> bool {
+    let removed = removals.drain_any();
+    if *warm < 2 {
+        *warm += 1;
+        return true;
+    }
+    removed || !changed.is_empty()
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct UiPostLayoutRemovals<'w, 's> {
+    nodes: Query<'w, 's, (), With<bevy::ui::Node>>,
+    node: RemovedComponents<'w, 's, bevy::ui::Node>,
+    children: RemovedComponents<'w, 's, Children>,
+    override_clip: RemovedComponents<'w, 's, bevy::ui::OverrideClip>,
+    fixed: RemovedComponents<'w, 's, bevy::ui::FixedNode>,
+}
+
+impl UiPostLayoutRemovals<'_, '_> {
+    fn drain_any(&mut self) -> bool {
+        let any = !self.node.is_empty()
+            | !self.override_clip.is_empty()
+            | !self.fixed.is_empty();
+        let active = ui_only_removals_enabled();
+        // A removed UI node already wakes this pass. Otherwise a removed
+        // hierarchy edge matters only if its owner still has a Node. Large
+        // removal batches keep the original answer in bounded time.
+        let count = self.children.len();
+        let any = any || (count != 0 && (!active || count > 512
+            || self.children.read().any(|entity| self.nodes.contains(entity))));
+        self.node.clear();
+        self.children.clear();
+        self.override_clip.clear();
+        self.fixed.clear();
+        any
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn ui_post_layout_dirty(
+    mut warm: Local<u8>,
+    changed: Query<
+        (),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::ui::Node>,
+                Changed<bevy::ui::ComputedNode>,
+                Changed<bevy::ui::UiGlobalTransform>,
+                Changed<bevy::ui::OverrideClip>,
+                Changed<bevy::ui::FixedNode>,
+                Changed<Children>,
+                Changed<ChildOf>,
+                Changed<bevy::ui::widget::ViewportNode>,
+                Changed<bevy::text::FontHinting>,
+            )>,
+        ),
+    >,
+    // Any write to the flags (set to recompute, or a retry while a font loads) marks
+    // them changed, so a changed flag stands in for the private `needs_recompute`.
+    text_flags: Query<(), Changed<bevy::ui::TextNodeFlags>>,
+    editable: Query<(), With<bevy::text::EditableText>>,
+    mut removals: UiPostLayoutRemovals,
+) -> bool {
+    let removed = removals.drain_any();
+    if *warm < 2 {
+        *warm += 1;
+        return true;
+    }
+    removed
+        || !changed.is_empty()
+        || !editable.is_empty()
+        || !text_flags.is_empty()
+}
+
+#[cfg(test)]
+mod removal_cases {
+    use super::*;
+
+    fn removal_flags(
+        mut layout: UiLayoutRemovals, mut stack: UiStackRemovals, mut post: UiPostLayoutRemovals,
+    ) -> [bool; 3] {
+        [layout.drain_any(), stack.drain_any(), post.drain_any()]
+    }
+
+    fn sample(w: &mut World) -> [bool; 3] {
+        w.run_system_cached(removal_flags).unwrap()
+    }
+
+    #[test]
+    fn ui_hierarchy_removals_are_distinct_from_a_scenery_despawn() {
+        let mut w = World::new();
+        let root = w.spawn(Node::default()).id();
+        let other = w.spawn_empty().id();
+        assert_eq!(sample(&mut w), [false; 3]);
+        let scenery = w.spawn(ChildOf(other)).id();
+        w.despawn(scenery);
+        assert_eq!(sample(&mut w), [!ui_only_removals_enabled(); 3]);
+        assert_eq!(sample(&mut w), [false; 3]);
+
+        // The last child belongs to a UI node, even if it has no Node.
+        let child = w.spawn(ChildOf(root)).id();
+        w.despawn(child);
+        assert_eq!(sample(&mut w), [true; 3]);
+
+        // The former parent has no Node. Losing ChildOf creates a UI root.
+        let ui = w.spawn((Node::default(), ChildOf(other))).id();
+        w.entity_mut(ui).remove::<ChildOf>();
+        assert_eq!(sample(&mut w), [true, true, !ui_only_removals_enabled()]);
+
+        // The owner is gone before the queries run. Node removal wakes all three.
+        w.despawn(ui);
+        assert_eq!(sample(&mut w), [true; 3]);
+        assert_eq!(sample(&mut w), [false; 3]);
+    }
+
+    #[test]
+    fn ui_hierarchy_drain_is_bounded_but_never_loses_a_real_update() {
+        let mut w = World::new();
+        let root = w.spawn(Node::default()).id();
+        let ui = w.spawn((Node::default(), ChildOf(root))).id();
+        let arm = w.spawn_empty().id();
+        assert_eq!(sample(&mut w), [false; 3]);
+        for _ in 0..100 {
+            let e = w.spawn(ChildOf(arm)).id();
+            w.despawn(e);
+        }
+        w.entity_mut(ui).remove::<ChildOf>();
+        assert_eq!(sample(&mut w), [true; 3]);
+        assert_eq!(sample(&mut w), [false; 3]);
+        for _ in 0..520 {
+            let e = w.spawn(ChildOf(arm)).id();
+            w.despawn(e);
+        }
+        assert_eq!(sample(&mut w), [true; 3]);
+        assert_eq!(sample(&mut w), [false; 3]);
+        w.entity_mut(ui).insert(ChildOf(root));
+        w.entity_mut(ui).remove::<Node>();
+        assert_eq!(sample(&mut w), [true; 3]);
+    }
+}
+
+fn ui_dirty_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_UI_DIRTY_LOG").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn ui_image_content_size_guard_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_UI_IMAGE_CONTENT_SIZE_GUARD").map_or(true, |v| v.trim() != "0"))
+}
+
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn log_ui_layout_dirty(
+    mut last_log: Local<Option<std::time::Instant>>,
+    mut skipped: Local<u64>,
+    mut dirty: Local<u64>,
+    rem_size: Res<bevy::text::RemSize>,
+    changed_a: Query<
+        (
+            Entity,
+            Ref<bevy::ui::Node>,
+            Option<Ref<bevy::text::EmSize>>,
+            Option<Ref<bevy::ui::ContentSize>>,
+            Option<Ref<bevy::ui::ComputedUiRenderTargetInfo>>,
+            Option<Ref<bevy::ui::UiTransform>>,
+            Option<Ref<bevy::ui::LayoutConfig>>,
+            Option<Ref<bevy::ui::Outline>>,
+            Option<Ref<bevy::ui::ScrollPosition>>,
+            Option<Ref<bevy::ui::IgnoreScroll>>,
+        ),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::ui::Node>,
+                Changed<bevy::text::EmSize>,
+                Changed<bevy::ui::ContentSize>,
+                Changed<bevy::ui::ComputedUiRenderTargetInfo>,
+                Changed<bevy::ui::UiTransform>,
+                Changed<bevy::ui::LayoutConfig>,
+                Changed<bevy::ui::Outline>,
+                Changed<bevy::ui::ScrollPosition>,
+                Changed<bevy::ui::IgnoreScroll>,
+            )>,
+        ),
+    >,
+    changed_b: Query<
+        (
+            Entity,
+            Option<Ref<bevy::text::ComputedTextBlock>>,
+            Option<Ref<bevy::ui::FixedNode>>,
+            Option<Ref<Children>>,
+            Option<Ref<ChildOf>>,
+        ),
+        (
+            With<bevy::ui::Node>,
+            Or<(
+                Changed<bevy::text::ComputedTextBlock>,
+                Added<bevy::ui::FixedNode>,
+                Changed<Children>,
+                Changed<ChildOf>,
+            )>,
+        ),
+    >,
+    names: Query<Option<&Name>>,
+    parents: Query<&ChildOf>,
+    mut removals: UiLayoutRemovals,
+) {
+    let any_rem = !removals.node.is_empty()
+        || !removals.children.is_empty()
+        || !removals.child_of.is_empty()
+        || !removals.fixed.is_empty()
+        || !removals.layout_cfg.is_empty()
+        || !removals.outline.is_empty()
+        || !removals.scroll.is_empty()
+        || !removals.ignore_scroll.is_empty();
+    let is_dirty = any_rem || rem_size.is_changed() || !changed_a.is_empty() || !changed_b.is_empty();
+    if is_dirty {
+        *dirty += 1;
+    } else {
+        *skipped += 1;
+    }
+    let now = std::time::Instant::now();
+    if last_log.is_some_and(|t| now.duration_since(t) < std::time::Duration::from_secs(1)) {
+        removals.drain_any();
+        return;
+    }
+    if !is_dirty {
+        *last_log = Some(now);
+        removals.drain_any();
+        info!("ui_layout_dirty: clean (last 1s: dirty={} skipped={})", *dirty, *skipped);
+        *dirty = 0;
+        *skipped = 0;
+        return;
+    }
+    *last_log = Some(now);
+    let chain = |mut e: Entity| -> String {
+        let mut parts = Vec::new();
+        for _ in 0..8 {
+            let label = names.get(e).ok().flatten().map_or_else(|| format!("{e:?}"), |n| format!("{n}({e:?})"));
+            parts.push(label);
+            let Ok(p) = parents.get(e) else { break };
+            e = p.parent();
+        }
+        parts.join(" <- ")
+    };
+    let mut detail = String::new();
+    if any_rem {
+        let mut r = Vec::new();
+        if !removals.node.is_empty() { r.push("Node"); }
+        if !removals.children.is_empty() { r.push("Children"); }
+        if !removals.child_of.is_empty() { r.push("ChildOf"); }
+        if !removals.fixed.is_empty() { r.push("FixedNode"); }
+        if !removals.layout_cfg.is_empty() { r.push("LayoutConfig"); }
+        if !removals.outline.is_empty() { r.push("Outline"); }
+        if !removals.scroll.is_empty() { r.push("ScrollPosition"); }
+        if !removals.ignore_scroll.is_empty() { r.push("IgnoreScroll"); }
+        detail.push_str(&format!("removed=[{}] ", r.join(",")));
+    }
+    removals.drain_any();
+    if rem_size.is_changed() {
+        detail.push_str("rem_size ");
+    }
+    if let Some((e, node, em, cs, target, tf, cfg, outline, scroll, ign)) = changed_a.iter().next() {
+        let mut fields = Vec::new();
+        if node.is_changed() { fields.push("Node"); }
+        if em.is_some_and(|x| x.is_changed()) { fields.push("EmSize"); }
+        if cs.is_some_and(|x| x.is_changed()) { fields.push("ContentSize"); }
+        if target.is_some_and(|x| x.is_changed()) { fields.push("ComputedUiRenderTargetInfo"); }
+        if tf.is_some_and(|x| x.is_changed()) { fields.push("UiTransform"); }
+        if cfg.is_some_and(|x| x.is_changed()) { fields.push("LayoutConfig"); }
+        if outline.is_some_and(|x| x.is_changed()) { fields.push("Outline"); }
+        if scroll.is_some_and(|x| x.is_changed()) { fields.push("ScrollPosition"); }
+        if ign.is_some_and(|x| x.is_changed()) { fields.push("IgnoreScroll"); }
+        detail.push_str(&format!("changed_a(n={}): [{}] {} ", changed_a.iter().count(), fields.join(","), chain(e)));
+    }
+    if let Some((e, text, fixed, ch, co)) = changed_b.iter().next() {
+        let mut fields = Vec::new();
+        if text.is_some_and(|x| x.is_changed()) { fields.push("ComputedTextBlock"); }
+        if fixed.is_some_and(|x| x.is_added()) { fields.push("Added<FixedNode>"); }
+        if ch.is_some_and(|x| x.is_changed()) { fields.push("Children"); }
+        if co.is_some_and(|x| x.is_changed()) { fields.push("ChildOf"); }
+        detail.push_str(&format!("changed_b(n={}): [{}] {} ", changed_b.iter().count(), fields.join(","), chain(e)));
+    }
+    info!("ui_layout_dirty: {detail}(last 1s: dirty={} skipped={})", *dirty, *skipped);
+    *dirty = 0;
+    *skipped = 0;
+}
+
+impl Plugin for SkipCleanUiLayoutPlugin {
+    fn build(&self, app: &mut App) {
+        if ui_dirty_log_enabled() {
+            app.add_systems(
+                PostUpdate,
+                log_ui_layout_dirty
+                    .after(bevy::ui::UiSystems::Content)
+                    .before(bevy::ui::UiSystems::Layout),
+            );
+        }
+        if ui_camera_gate_enabled() {
+            app.configure_sets(
+                PostUpdate,
+                bevy::ui::UiSystems::Prepare.run_if(ui_target_cameras_dirty),
+            );
+        }
+        app.configure_sets(
+            PostUpdate,
+            (
+                bevy::ui::UiSystems::Layout.run_if(ui_layout_dirty),
+                bevy::ui::UiSystems::Stack.run_if(ui_stack_dirty),
+                bevy::ui::UiSystems::PostLayout.run_if(ui_post_layout_dirty),
+            ),
+        );
+    }
 }
 
 /// Which schedules run on Bevy's `SingleThreadedExecutor` (#2059, #5237).
@@ -4237,7 +4853,7 @@ fn setup(mut commands: Commands, start: Res<StartPose>) {
         // camera's prepass), JohnnyGuitar PreIS 3D camera overlays, the volumetric clouds
         // (this camera alone marches them, #2991) and photo mode's light markers (this
         // camera alone too, #7450).
-        bevy::camera::visibility::RenderLayers::from_layers(&[0, reflection::WATER_LAYER, sky::ARMS_LAYER, sky::BODY_LAYER, decals::DECAL_LAYER, camera_overlay::OVERLAY_PRE_IS_LAYER, volumetric_clouds::VOLUME_LAYER, photo_lights::MARKER_LAYER]),
+        bevy::camera::visibility::RenderLayers::from_layers(&[0, reflection::WATER_LAYER, grass::GRASS_LAYER, sky::ARMS_LAYER, sky::BODY_LAYER, decals::DECAL_LAYER, camera_overlay::OVERLAY_PRE_IS_LAYER, volumetric_clouds::VOLUME_LAYER, photo_lights::MARKER_LAYER]),
         // On the current seamless doors place's slot (place_layers.rs).
         place_layers::SlotAware,
     )).id();
@@ -4548,7 +5164,10 @@ fn write_frame_json(out: &std::path::Path, image: &std::path::Path, args: &Args,
 /// With --time-scale: the clock starts once the cells around the start are loaded; then
 /// one log line per whole game hour, and with --timelapse a screenshot every
 /// --timelapse-step game minutes.
-#[allow(clippy::too_many_arguments)]
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TimelapseSet;
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn timelapse(
     mut last: Local<Option<i32>>,
     mut seen: Local<u32>,
@@ -5154,6 +5773,183 @@ End)"#, Default::default()).unwrap();
         assert!(s.slab_allocator_settings.max_slab_size <= 64 * 1024 * 1024);
         assert_eq!(s.slab_allocator_settings.max_slab_size, 64 * 1024 * 1024);
         assert!(s.slab_allocator_settings.large_threshold <= s.slab_allocator_settings.max_slab_size);
+    }
+
+    #[test]
+    fn ui_camera_gate_skips_steady_frames_and_wakes_on_camera_or_root_changes() {
+        use bevy::prelude::*;
+        use bevy::app::{HierarchyPropagatePlugin, PropagateSet};
+        use bevy::camera::{ComputedCameraValues, RenderTargetInfo};
+        use bevy::ui::{
+            update::propagate_ui_target_cameras, ComputedUiRenderTargetInfo,
+            ComputedUiTargetCamera, IsDefaultUiCamera, Node, UiScale, UiSystems, UiTargetCamera,
+        };
+
+        #[derive(Resource, Default)]
+        struct PrepareRuns(u32);
+
+        fn count_prepare(mut runs: ResMut<PrepareRuns>) {
+            runs.0 += 1;
+        }
+
+        let mut app = App::new();
+        app.init_resource::<UiScale>()
+            .init_resource::<PrepareRuns>()
+            .add_plugins((
+                HierarchyPropagatePlugin::<ComputedUiTargetCamera>::new(PostUpdate),
+                HierarchyPropagatePlugin::<ComputedUiRenderTargetInfo>::new(PostUpdate),
+            ))
+            .configure_sets(
+                PostUpdate,
+                (
+                    UiSystems::Prepare.run_if(super::ui_target_cameras_dirty),
+                    UiSystems::Propagate,
+                )
+                    .chain(),
+            )
+            .configure_sets(
+                PostUpdate,
+                (
+                    PropagateSet::<ComputedUiTargetCamera>::default().in_set(UiSystems::Propagate),
+                    PropagateSet::<ComputedUiRenderTargetInfo>::default()
+                        .in_set(UiSystems::Propagate),
+                ),
+            )
+            .add_systems(
+                PostUpdate,
+                (propagate_ui_target_cameras, count_prepare).in_set(UiSystems::Prepare),
+            );
+
+        let cam_a = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                IsDefaultUiCamera,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(1920, 1080),
+                            scale_factor: 1.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+        let cam_b = app
+            .world_mut()
+            .spawn((
+                Camera2d,
+                Camera {
+                    computed: ComputedCameraValues {
+                        target_info: Some(RenderTargetInfo {
+                            physical_size: UVec2::new(1280, 720),
+                            scale_factor: 2.0,
+                        }),
+                        ..default()
+                    },
+                    ..default()
+                },
+            ))
+            .id();
+        let root = app.world_mut().spawn(Node::default()).id();
+
+        // Two warm-up frames always run Prepare.
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 2);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(root).unwrap().get(),
+            Some(cam_a)
+        );
+        assert_eq!(
+            app.world().get::<ComputedUiRenderTargetInfo>(root).unwrap().physical_size(),
+            UVec2::new(1920, 1080)
+        );
+
+        // Steady frames skip Prepare.
+        app.update();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 2);
+
+        // Adding a child under an existing root propagates without running Prepare.
+        let child = app.world_mut().spawn((Node::default(), ChildOf(root))).id();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 2);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(child).unwrap().get(),
+            Some(cam_a)
+        );
+
+        // Resizing the camera wakes Prepare and updates target info.
+        app.world_mut()
+            .get_mut::<Camera>(cam_a)
+            .unwrap()
+            .computed
+            .target_info = Some(RenderTargetInfo {
+            physical_size: UVec2::new(2560, 1440),
+            scale_factor: 1.5,
+        });
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 3);
+        assert_eq!(
+            app.world().get::<ComputedUiRenderTargetInfo>(child).unwrap().physical_size(),
+            UVec2::new(2560, 1440)
+        );
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 3);
+
+        // Switching UiTargetCamera and removing it both wake Prepare.
+        app.world_mut().entity_mut(root).insert(UiTargetCamera(cam_b));
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 4);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(child).unwrap().get(),
+            Some(cam_b)
+        );
+        app.world_mut().entity_mut(root).remove::<UiTargetCamera>();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 5);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(child).unwrap().get(),
+            Some(cam_a)
+        );
+
+        // Changing UiScale wakes Prepare.
+        app.world_mut().resource_mut::<UiScale>().0 = 1.25;
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 6);
+        assert_eq!(
+            app.world().get::<ComputedUiRenderTargetInfo>(root).unwrap().scale_factor(),
+            1.5 * 1.25
+        );
+
+        // Spawning a new root wakes Prepare, and reparenting it clears its root Propagate.
+        let second = app.world_mut().spawn((Node::default(), UiTargetCamera(cam_b))).id();
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 7);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(second).unwrap().get(),
+            Some(cam_b)
+        );
+        app.world_mut().entity_mut(second).insert(ChildOf(root));
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 8);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(second).unwrap().get(),
+            Some(cam_a)
+        );
+
+        // Moving IsDefaultUiCamera wakes Prepare and reroutes default roots.
+        app.world_mut().entity_mut(cam_a).remove::<IsDefaultUiCamera>();
+        app.world_mut().entity_mut(cam_b).insert(IsDefaultUiCamera);
+        app.update();
+        assert_eq!(app.world().resource::<PrepareRuns>().0, 9);
+        assert_eq!(
+            app.world().get::<ComputedUiTargetCamera>(root).unwrap().get(),
+            Some(cam_b)
+        );
     }
 }
 

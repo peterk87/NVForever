@@ -50,7 +50,7 @@ use crate::{PlaySet, PlayState};
 use bevy::prelude::*;
 use fnv_phys::{layers, Filter, Owner};
 use fnv_sim::FormId;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// How far the crosshair's ray looks for an actor [hypothesis: no source gives the
 /// original's range; a long rifle shot].

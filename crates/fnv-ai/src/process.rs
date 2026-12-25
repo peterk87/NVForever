@@ -167,6 +167,43 @@ impl LoadedArea {
     }
 }
 
+/// What lets the actors out of the high process be left alone in most frames [design]: the
+/// list of residents only grows in a session (335 after one evening, 24 of them in the
+/// loaded area), and several passes a frame read every one of them to find the few they
+/// are about. Every way such an actor can change is noted here ([`Ai::stir`]).
+#[derive(Default)]
+pub(crate) struct Quiet {
+    /// Set by a test ([`Ai::set_far_rounds`]); else [`far_rounds`] decides.
+    on: Option<bool>,
+    /// Actors out of the high process that changed since the engine last asked
+    /// ([`Ai::take_stirred`]), and since the last [`Ai::keep_apart`]. In FormID order.
+    told: Vec<FormId>,
+    pub(crate) stirred: Vec<FormId>,
+    /// Changes of level so far ([`Ai::level_changes`]).
+    levels: u64,
+    /// The agents with [`crate::Agent::first_low`] set, so the low clocks run without
+    /// reading each agent.
+    pub(crate) first_low: std::collections::BTreeSet<FormId>,
+    /// Whether an agent may have a seat a Look keeps it from (`Agent::held_seat`).
+    pub(crate) seats_held: bool,
+    /// What [`Ai::keep_apart`] remembers of everyone between frames.
+    pub(crate) apart: crate::apart::Known,
+}
+
+/// `NVF_FAR_RESIDENTS=0`: everyone is looked at in every frame, as before [design].
+pub fn far_rounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_FAR_RESIDENTS").ok().as_deref().map(str::trim) != Some("0"))
+}
+
+/// Put `actor` on a list kept in FormID order, once. The lists hold a handful and keep
+/// their room, so a frame allocates nothing.
+fn note(list: &mut Vec<FormId>, actor: FormId) {
+    if let Err(at) = list.binary_search(&actor) {
+        list.insert(at, actor);
+    }
+}
+
 /// [`crate::Ai::update_low`]'s mover: the walker's own steps, every door open.
 struct Low;
 
@@ -184,6 +221,55 @@ impl Ai {
         self.loaded.as_ref()
     }
 
+    /// Whether the actors out of the high process are left alone in most frames
+    /// ([`far_rounds`]).
+    pub fn far_rounds_on(&self) -> bool {
+        self.quiet.on.unwrap_or_else(far_rounds)
+    }
+
+    /// Choose it for this AI, whatever `NVF_FAR_RESIDENTS` says (tests run both ways side
+    /// by side).
+    pub fn set_far_rounds(&mut self, on: bool) {
+        self.quiet.on = Some(on);
+    }
+
+    /// `actor` changed, or may have: where it is, what it sits on, its package. One in the
+    /// high process is looked at in every frame anyway.
+    pub fn stir(&mut self, actor: FormId) {
+        if self.low.contains_key(&actor) {
+            note(&mut self.quiet.told, actor);
+            note(&mut self.quiet.stirred, actor);
+        }
+    }
+
+    /// The actors out of the high process that changed since the last call, in FormID
+    /// order, put into `into`.
+    pub fn take_stirred(&mut self, into: &mut Vec<FormId>) {
+        into.clear();
+        std::mem::swap(into, &mut self.quiet.told);
+    }
+
+    /// What sandboxes looked through since the last call, with `NVF_LESS_CPU_STATS=1`
+    /// (`crate::sandbox::usable`).
+    pub fn take_sandbox_counts(&self) -> crate::sandbox::usable::Counts {
+        self.furniture.usable.take_counts()
+    }
+
+    /// How many times an actor's level changed so far: a reader that saw the same number
+    /// knows every level as it was.
+    pub fn level_changes(&self) -> u64 {
+        self.quiet.levels
+    }
+
+    /// The agents in the high process, in FormID order, without reading the others.
+    pub(crate) fn high_agents(&self) -> impl Iterator<Item = (&FormId, &crate::Agent)> {
+        let mut low = self.low.keys().peekable();
+        self.agents.iter().filter(move |(id, _)| {
+            while low.next_if(|l| *l < *id).is_some() {}
+            low.next_if(|l| *l == *id).is_none()
+        })
+    }
+
     /// Whether `actor` is in the high process (an actor the AI does not look after is).
     pub fn is_high(&self, actor: FormId) -> bool {
         !self.low.contains_key(&actor)
@@ -197,11 +283,14 @@ impl Ai {
 
     /// The process level of `actor` (an actor the AI does not look after is high).
     pub fn level(&self, actor: FormId) -> ProcessLevel {
-        match (self.is_high(actor), self.far.contains(&actor), self.coming.contains(&actor)) {
-            (true, _, _) => ProcessLevel::High,
-            (false, _, true) => ProcessLevel::Coming,
-            (false, false, false) => ProcessLevel::MidHigh,
-            (false, true, false) => ProcessLevel::Low,
+        if self.is_high(actor) {
+            ProcessLevel::High
+        } else if self.coming.contains(&actor) {
+            ProcessLevel::Coming
+        } else if self.far.contains(&actor) {
+            ProcessLevel::Low
+        } else {
+            ProcessLevel::MidHigh
         }
     }
 
@@ -209,18 +298,24 @@ impl Ai {
     /// area is processed at least as often as its leader, up to Mid-High [design,
     /// coordinator 2026-10-12: teleports (fast travel, MoveTo) can leave a follower
     /// beyond the cell buffer while its leader is near: Cheyenne after Sunny Smiles].
-    fn with_leader(&self, actor: FormId, level: ProcessLevel) -> ProcessLevel {
-        let Some(leader) = self.leader_of(actor) else { return level };
-        match (level, self.level(leader)) {
-            (ProcessLevel::Low, ProcessLevel::High | ProcessLevel::MidHigh | ProcessLevel::Coming) => ProcessLevel::MidHigh,
+    ///
+    /// Pass the actor already borrowed from this AI's agents. Recheck on each
+    /// visit, because an earlier actor can have changed level in this pass.
+    #[inline]
+    pub fn level_with_leader(&self, agent: &crate::Agent, level: ProcessLevel) -> ProcessLevel {
+        if level != ProcessLevel::Low {
+            return level;
+        }
+        match self.leader_of(agent) {
+            Some(leader) if self.level(leader) != ProcessLevel::Low => ProcessLevel::MidHigh,
             _ => level,
         }
     }
 
-    /// The one `actor` follows on a Follow or Accompany package, when the AI looks
-    /// after it.
-    fn leader_of(&self, actor: FormId) -> Option<FormId> {
-        match self.agents.get(&actor).and_then(|a| a.goal.as_ref()) {
+    /// The target of an active Follow or Accompany goal, if the AI knows it.
+    #[inline]
+    fn leader_of(&self, agent: &crate::Agent) -> Option<FormId> {
+        match agent.goal.as_ref() {
             Some(crate::goal::Goal::Follow(f)) if self.agents.contains_key(&f.target) => Some(f.target),
             _ => None,
         }
@@ -233,7 +328,7 @@ impl Ai {
     /// buffer in the saloon, took about 20 game minutes to come out after Sunny Smiles,
     /// who had gone on to the wells].
     pub fn follows_near_leader(&self, actor: FormId) -> bool {
-        self.leader_of(actor).is_some_and(|l| matches!(self.level(l), ProcessLevel::High | ProcessLevel::Coming))
+        self.agents.get(&actor).and_then(|a| self.leader_of(a)).is_some_and(|l| matches!(self.level(l), ProcessLevel::High | ProcessLevel::Coming))
     }
 
     /// How many of the actors the AI looks after are at the Low level.
@@ -245,8 +340,9 @@ impl Ai {
     /// levels out of the loaded area only the rate changes, and the share of its
     /// interval it is owed.
     pub fn set_level(&mut self, game: &Game, actor: FormId, level: ProcessLevel) -> bool {
-        let level = self.with_leader(actor, level);
-        if !self.agents.contains_key(&actor) || level == self.level(actor) {
+        let Some(agent) = self.agents.get(&actor) else { return false };
+        let level = self.level_with_leader(agent, level);
+        if level == self.level(actor) {
             return false;
         }
         self.set_high(game, actor, level == ProcessLevel::High);
@@ -276,6 +372,8 @@ impl Ai {
         if let Some(Some(owed)) = self.low.get_mut(&actor) {
             *owed *= rate;
         }
+        self.quiet.levels += 1;
+        self.stir(actor);
         true
     }
 
@@ -287,6 +385,7 @@ impl Ai {
             && self.is_high(actor) && !game.no_low_level_processing(actor);
         if let Some(agent) = self.agents.get_mut(&actor).filter(|_| phase_first) {
             agent.first_low = true;
+            self.quiet.first_low.insert(actor);
         }
         self.set_level(game, actor, level);
     }
@@ -303,6 +402,8 @@ impl Ai {
             if let Some(agent) = self.agents.get_mut(&actor) {
                 agent.first_low = false;
             }
+            self.quiet.levels += 1;
+            self.quiet.first_low.remove(&actor);
             self.far.remove(&actor);
             self.coming.remove(&actor);
             self.process_stats.came_back += 1;
@@ -315,6 +416,8 @@ impl Ai {
         let owed = (!game.no_low_level_processing(actor)).then_some(share * LOW_PROCESS_SECONDS);
         self.process_stats.frozen += usize::from(owed.is_none());
         self.low.insert(actor, owed);
+        self.quiet.levels += 1;
+        self.stir(actor);
         self.process_stats.left += 1;
         self.leave_loaded_area(game, actor);
         true
@@ -369,28 +472,41 @@ impl Ai {
     /// The low-process updates due after `dt` more seconds ([`Ai::update_moved`] calls
     /// this after the high-process update).
     pub(crate) fn update_low(&mut self, game: &mut Game, nav: &NavGraph, dt: f32) {
-        let (high, low) = self.process_counts();
-        self.process_stats.most_high = self.process_stats.most_high.max(high);
-        self.process_stats.most_low = self.process_stats.most_low.max(low);
-        self.process_stats.most_far = self.process_stats.most_far.max(self.far_count());
+        // Both sets and the low-process clocks are ordered by FormID, like
+        // the agents. Count only live entries and leave an absent actor's
+        // clock alone. Still finish deciding who is due before any callbacks.
+        let quiet = self.far_rounds_on();
+        let mut clocks = self.low.iter_mut().peekable();
+        let mut distant = self.far.iter().copied().peekable();
+        let (mut low, mut far) = (0, 0);
         let mut due = Vec::new();
-        for (actor, owed) in self.low.iter_mut().filter_map(|(a, o)| Some((a, o.as_mut()?))) {
-            let Some(agent) = self.agents.get(actor) else { continue };
+        for (&actor, agent) in &self.agents {
+            while distant.next_if(|&id| id < actor).is_some() {}
+            let is_far = distant.next_if_eq(&actor).is_some();
+            far += usize::from(is_far);
+            while clocks.next_if(|(id, _)| **id < actor).is_some() {}
+            let Some((_, clock)) = clocks.next_if(|(id, _)| **id == actor) else { continue };
+            low += 1;
+            let Some(owed) = clock else { continue };
             *owed += dt;
-            let every = if self.coming.contains(actor) {
+            let every = if self.coming.contains(&actor) {
                 0.0
-            } else if self.far.contains(actor) && !agent.first_low {
+            } else if is_far && !(if quiet { self.quiet.first_low.contains(&actor) } else { agent.first_low }) {
                 FAR_PROCESS_SECONDS
             } else {
                 LOW_PROCESS_SECONDS
             };
             if *owed >= every {
-                due.push((*actor, std::mem::take(owed)));
+                due.push((actor, std::mem::take(owed)));
             }
         }
+        self.process_stats.most_high = self.process_stats.most_high.max(self.agents.len() - low);
+        self.process_stats.most_low = self.process_stats.most_low.max(low);
+        self.process_stats.most_far = self.process_stats.most_far.max(far);
         for (actor, owed) in due {
             if let Some(agent) = self.agents.get_mut(&actor) {
                 agent.first_low = false;
+                self.quiet.first_low.remove(&actor);
             }
             self.process_stats.far_updates += usize::from(self.far.contains(&actor));
             self.process_stats.coming_updates += usize::from(self.coming.contains(&actor));

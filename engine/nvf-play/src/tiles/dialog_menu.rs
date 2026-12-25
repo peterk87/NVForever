@@ -458,7 +458,7 @@ pub struct Written {
     /// This conversation's menu was drawn whole at least once ([`set_aside`]).
     whole: bool,
     /// The reasons warned already: once each, as long as the run lasts.
-    warned: std::collections::HashSet<String>,
+    warned: bevy::platform::collections::HashSet<String>,
     /// Tests stand in for the real file's expressions ([`evaluate`]).
     #[cfg(test)]
     stand_in: Option<fn(&mut Ui)>,

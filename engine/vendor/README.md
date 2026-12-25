@@ -149,6 +149,13 @@ is done and was destroyed at once. An Nsight Systems capture of the owner's game
 about 285 blocks of 128 MiB made and freed a second, each zeroed and paged in by Windows,
 and the render thread stalling 100-800 ms in the driver meanwhile.
 
+NVForever's cache probe (`NVF_PRESS_FAST=0`: the full report). The Vulkan allocator and
+`wgpu-hal/src/vulkan/device.rs` expose a read-only `nvf_block_totals`. It adds
+the same padded allocations and capacities as the full report, one counter per block.
+`NVF_PRESS_LOG=1` also shows device-local, host-visible local (a subset), empty local
+and nonempty local blocks at most 10% full. The last category is pinned. Its unused
+space may still be reusable. Only the all-heaps totals feed the pressure policy.
+
 Second change (#1429), in `src/vulkan/mod.rs` `MemoryBlock::new` and `src/lib.rs`: a
 `vkAllocateMemory` that takes 1 ms or more logs `gpu memory: vkAllocateMemory of <n> MiB
 (memory type <t>, host-visible|device-local, a general block|dedicated) took <ms> ms`, so a
@@ -255,6 +262,15 @@ point.
 
 Source: crates.io `bevy_core_pipeline` 0.20.1, archive SHA-256
 `2463cf477b683bfe8567c43142295d00ed980f8e2a293c0a69e2f9e10e9c0aaf`.
+
+Occlusion culling without the late prepass (`src/prepass/nvf_late_draws.rs`, new; used in
+`src/prepass/node.rs` and in bevy_pbr below): Bevy records the whole depth prepass a second
+time for the meshes that came into view this frame, which is nearly all the culling costs the
+CPU. In views that allow it (no multisampling, a depth-only prepass, no cut of the camera since
+last frame) that pass is left out and the main pass, which draws those meshes anyway, tests
+"nearer or equal" and writes depth, as Bevy's own does (nvf-assets `depth_equal`). Off until
+nvforever's gpu_occlusion.rs turns it on; `NVF_OCCLUSION_LATE_PREPASS=1` keeps the late prepass.
+Test: `nvf-assets/tests/occlusion_late_draws.rs` (needs a GPU).
 
 Prepass texture scratch reuse and depth-downsample bind-group caching ([design, #5873 / #5969]):
 `src/core_3d/mod.rs` adds `PrepassTextureScratch` so `prepare_core_3d_depth_textures` and
@@ -436,6 +452,15 @@ the copy is upstream's. The prepass depth copy stays whole: wgpu refuses a parti
 not a workspace member, so they run from a copy of it outside the workspace with `wgpu` as
 a dev-dependency (the upstream `gpu_preprocess` tests name it): `cargo test --release --lib
 transmission`. The GPU-time gain is not measured yet (#6506).
+
+Unread copy, in `src/transmission/`, marked `NVForever unread copy`: the game keeps an
+entity that draws nothing (`TransmissionCopyAnchor`, nvf-assets `TransmissionAnchor`) in the
+transmissive phase of every view, so that additive shapes always find a copy of the frame.
+When only such entities are left in the phase and no pipeline in the same frame's
+transparent phase may read the copy (`may_read_transmission`: anything but Bevy's
+alpha-blended and multiplied mesh pipelines counts as reading), `main_transmissive_pass_3d`
+leaves out the copy and its empty pass. `NVF_COPY_ALWAYS=1` makes it as before. The
+GPU-time gain is not measured yet.
 
 [documented: `bevy_pbr/src/material.rs`, `decal/forward.rs`, `transmission/`]
 A forward decal can opt into the scene color used for refraction. The transmission
@@ -1167,6 +1192,13 @@ Graphics pass 2026-11-23, four more changes:
 - `src/render/mesh_preprocess.wesl`, comment `NVForever: meshes that opt out of frustum
   culling`: a mesh with `NoFrustumCulling` is never occlusion culled either (first-person
   shapes write a squeezed depth their boxes do not describe; nvforever gpu_occlusion.rs).
+- Occlusion culling: `src/render/gpu_preprocess.rs` leaves out the late work for a prepass that
+  is not drawn (bevy_core_pipeline `nvf_late_draws` above). `src/render/occlusion_culling.wesl`
+  `nvf_occluder_depth` leaves out the part of a mesh's box that is off screen and reads every
+  texel of the depth pyramid under the rest two levels finer than upstream's two by two
+  (`NVF_OCCLUSION_FINE=0` for those). `src/render/nvf_cull_stats.rs`: `NVF_OCCLUSION_STATS=1`
+  logs how many meshes are hidden, read back every 120 frames (the counted buffers get
+  `COPY_SRC` for it in bevy_render's `batching/gpu_preprocessing.rs`).
 - bevy#26239 (open upstream; the `src/render/light.rs` and `src/meshlet/` parts): the
   depth pyramid covers the main pass's region of the depth buffer (with bevy_core_pipeline
   and bevy_render below).
@@ -1252,6 +1284,49 @@ groups. `src/cluster/mod.rs` reuses `ViewClusterBindings` and power-of-two `RawB
 storage capacities (`storage_buffer_capacity`), and `src/cluster/gpu.rs` uses
 `StoreOp::Store` on desktop GPUs for the tiny dummy cluster color attachment (keeping
 `StoreOp::Discard` on Android) so `wgpu_core`'s encoder `discards` list stays empty.
+
+### Less CPU work (2026-12-23)
+
+**Cluster bits**: extraction copies the bits when `version` changed; `NvfClusterBits::encode`
+writes upstream's index lists and headers; buffers are rewritten only when `version` or an
+object's GPU index changed.
+
+**Material values.** `src/nvf_material_values.rs`: a `Modified` material whose numbers alone
+changed is written to its slab row at extraction, without marking meshes; the rest goes
+upstream's way. `nvf_draw_changed_blends_last` keeps upstream's order of equal blended meshes.
+`NVF_MATERIAL_VALUES=0` restores upstream. Drop this patch if upstream updates material data in
+place. Tests: `nvf_material_values_tests.rs`, `nvf-assets/tests/material_values.rs`.
+
+**Kinds nobody touched.** (2026-12-24, `src/nvf_quiet_kinds.rs`; bevy_render `src/nvf_quiet.rs`,
+bevy_ecs `src/nvf_watch.rs`): `MaterialPlugin` adds seven systems for every kind of material, and
+the game has sixteen kinds. Now a run condition asks once for the two in `PostUpdate` and once for
+those of the extraction whether a mesh or material of the kind was added, changed or removed, and
+they run only then, and once more to clear their lists. `extract_mesh_materials` has a question of
+its own (views change all the time), and so has the extraction of every kind of render asset. The
+question is code that all kinds share, with the component's number as its data. A mesh that lost
+its `Mesh3d` is now only heard of by the kind it had: another kind, which may read the message a
+frame later, would have thrown out what was made for the entity's new mesh.
+`NVF_QUIET_KINDS=0`: all of them run in every frame. Test: `nvf_quiet_kinds_tests.rs` plays random
+frames with and without and compares what the renderer is told.
+
+**Hidden meshes told to the CPU.** Occlusion answers on the CPU (bevy_pbr
+`src/render/nvf_hidden.rs`, new; `mesh_preprocess.wesl`, `gpu_preprocess.rs`, `mesh.rs`;
+bevy_render `src/batching/gpu_preprocessing.rs`): the late culling phase notes hidden meshes in
+a bit buffer, read back frames later; sorted items hidden for three answers can be left out of the draws (`NVF_HIDDEN_TRANSPARENT=1`, off: they come back late). Off
+until nvforever's gpu_occlusion.rs asks. Kept bins (`gpu_preprocessing.rs`,
+`render_phase/mod.rs`): packed bins are reused while a phase's bins are unchanged;
+`NVF_KEEP_BINS=0` repacks. Test: `nvf-assets/tests/hidden_feedback.rs` (needs a GPU).
+
+**Particle squares** (`NVF_PARTICLE_QUADS`, default on): `src/render/mesh_bindings.rs` adds
+binding 10 to the unified mesh layout, vertex stage only, where a stage has at least 16 storage
+buffers. `MeshLayouts::nvf_quad_records` is one fixed buffer of 65,536 records of 52 bytes.
+nvf-assets' `particle_quads.rs` writes it. Next free binding in group 2: 11.
+
+**Mesh-relative skin matrices** (`NVF_ROOT_POSES`, default on): `src/render/skin.rs` stores
+each joint matrix relative to its skinned mesh and rewrites a skin only when a bone moved
+against the mesh. `skinning.wesl` multiplies by the mesh's `world_from_local` /
+`previous_world_from_local` under `NVF_SKIN_RELATIVE`, which `mesh.rs` adds with `SKINNED`.
+`NvfSkinProbe` and `NvfSkinWorld` give tests the table without a GPU.
 
 ### Light loop hooks in `src/render/pbr_functions.wesl` (#6219)
 
@@ -1677,6 +1752,25 @@ skip runs and without `NvfDirLightSliceHulls` no injected slice hulls are applie
 active orthographic cascades still pre-filter casters with the light-space sphere
 envelope (`build_active_ortho_envelope`) when they support it.
 
+### Less CPU work (2026-12-23)
+
+**Cluster bits** (`NVF_CLUSTER_BITS`, default on): with storage buffers and no GPU clustering,
+`assign_objects_to_clusters` writes each cluster's objects as bits (`Clusters::nvf_bits`) and
+leaves upstream's lists empty. A view is redone only when its camera, grid or a gathered object
+changed (`version`). `NvfLampUnseen(Some((place, range)))` keeps a point or spot light without
+shadow maps out of the clusters while it has that place and range. Tests:
+`src/cluster/nvf_bits.rs` (the bits and the bytes for the GPU are upstream's lists).
+
+**The sun's objects** (2026-12-24, `check_dir_light_mesh_visibility`): where bevy_camera's
+visibility pass has groups of sixteen, the objects for the sun's cascades are asked by group, all
+cascades in one walk of the tables on the calling thread; an object that is near a plane is asked
+exactly as upstream does, and the lists and change marks are upstream's. [observed:
+`cost_of_the_suns_objects`, a test machine, 15,000 objects and four cascades: 55 µs on one thread,
+140 µs before on all of them]. From 8,192 objects free pool threads help, as with the visibility
+pass (15,000 objects: 52 -> 34 µs with two helpers).
+`NVF_VISIBILITY_GROUPS=0` restores upstream's loop. Tests:
+`src/nvf_sun_tests.rs` (random worlds, both ways).
+
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 [design] Preserve the fourth global uniform word across Bevy upgrades.
@@ -1863,10 +1957,11 @@ allocation 1,365 ms of their 1,730 ms) and of 8 after (longest 4.4 ms). Mean fra
 
 Startup pipeline cache reads (Part of #5054) [design], in
 `bevy_render/src/lib.rs`: the cache plugin can ask for the selected adapter's
-driver-cache key during plugin readiness. The lookup uses the initialized
+driver-cache key (`startup_pipeline_cache_key`) and PCI vendor id
+(`startup_adapter_vendor`) during plugin readiness. The lookup uses the initialized
 resources when available and reports pending initialization without waiting.
-The cache plugin uses that key to read and verify the file on the I/O pool
-before installing it for the first pipeline request.
+The cache plugin uses them to apply its cross-build cache policy and to read and
+verify the files on the I/O pool before installing them for the first pipeline request.
 
 A measuring aid for the encoder spans (`NVF_PLAY_TEST_PROFILE_ENCODERS=1`, `enc:<system>`, #2060),
 in `src/diagnostic/internal.rs` (marked `NVForever encoder gaps`), adds
@@ -1930,6 +2025,19 @@ the raw Vulkan one takes wgpu-core's default instance flags (`Instance::from_hal
 reach the Vulkan layer (wgpu-hal) but not wgpu-core [documented: wgpu-core 30.0.1
 `instance.rs` `from_hal_instance`]. The defaults are the same either way. Drop this change
 when a Bevy release makes the feature follow the backends.
+
+Indirect validation off on the Vulkan instance (render-thread cost, marked `NVForever indirect
+validation`, `src/renderer/raw_vulkan_init.rs` `instance_from_raw`): the raw Vulkan instance
+is handed to wgpu as upstream's `Instance::from_hal` does, but in a release build wgpu-core's
+flags leave out `VALIDATION_INDIRECT_CALL`, which `from_hal`'s default flags always held, so
+the Vulkan device validated every non-count indirect draw: a staging buffer made, a compute
+pass and barriers injected before each render pass with such draws (Bevy's sorted phases: the
+blended pass), and a batcher entry per draw while the encoder was finished [documented:
+wgpu-core 30.0.1 `command/render.rs` `multi_draw_indirect`, `indirect_validation/draw.rs`].
+Upstream Bevy removes the flag in release builds on every backend but DX12; this instance is
+Vulkan only. `WGPU_VALIDATION_INDIRECT_CALL=1` keeps the validation; debug builds keep wgpu's
+debugging flags. Binned multi-draws use `multi_draw_indexed_indirect_count`, which wgpu never
+validated, so they are unchanged.
 
 Window images for another thread (2026-11-08, frame generation's presenter,
 docs/design/frame-generation.md "Presentation and pacing", h9x000/NVForever#1). In
@@ -2207,6 +2315,19 @@ fields except `label`) so textures with identical sampler settings share one GPU
 sampler per device without retaining handles after the last owning `GpuImage`
 unloads, pruning dead entries on cache misses (covered by noop-renderer unit tests).
 
+NVForever kept ranges [documented in `src/view/visibility/range.rs`].
+The render world keeps the per-entity visibility table. On the frames that
+upstream would extract, it removes departed entries and updates changed
+ranges in query order. The original gate keeps its own removal cursor.
+The GPU slot table still lives for the lifetime of the render resource.
+Use a full read for an empty table, a count mismatch or layouts that pair
+a disabling component with a range. Two simultaneous disable and enable
+operations can change membership without changing the count. See
+`nvf_kept_ranges_tests` for slot assignment, removal and world reset tests.
+[observed] Fading one cell out of forty now visits only that
+cell's changed ranges after checking the change ticks. Revisit this patch
+if Bevy supports incremental visibility extraction upstream.
+
 Texture view swap ([design]; nvf-assets `texture/view_swap.rs`, `TextureCache::reload_at`),
 two changes, each part marked `NVForever texture view swap`, so a texture reloaded in place
 at another size (the same `Handle<Image>`, a new `GpuImage` texture and view) is drawn by
@@ -2261,6 +2382,25 @@ only, read by nvforever's `stall_watch.rs` from a thread of its own; nothing els
 Since #3043 each call and each stage also adds up its time (two clock reads a call, one and an
 uncontended lock a stage), and the render thread's stages are marked too (`RENDER_PART`: before,
 in and after `render_system`), for a long frame's parts (nvforever `frame_parts.rs`).
+
+### Less CPU work (2026-12-23)
+
+**Vertices written in place** (`src/mesh/nvf_vertices.rs`, new; `NVF_VERTICES_IN_PLACE=0` in
+nvf-assets turns its use off): a mesh whose vertices moved and nothing else is written with
+`Assets::get_mut_untracked` and named in `NvfMovedVertices`; the next extraction packs its
+vertices and writes them over the old ones in the mesh allocator's buffer, and updates
+`RenderMesh::aabb_center`. No clone, no new preparation, no look at the pipelines of what draws
+it. What does not lie on the GPU with the same size is handed back and counts as changed one
+frame later. The writer sets the entities' bounds. Used for flags, wires and faces.
+
+**Material queue and partial slab uploads.** `erased_render_asset.rs` caps new materials per
+frame and wakes waiting ones by their image (`NVF_MATERIALS_PER_FRAME`);
+`material_bind_groups.rs` uploads only changed rows. Drop if upstream does both. Tests: those
+files' own, and `nvf-assets/tests/material_values.rs`.
+
+**Kept bins** (`NVF_KEEP_BINS`, default on): `src/batching/gpu_preprocessing.rs` keeps the
+packed bins of a render phase while its bins are unchanged. **No empty command buffers**
+(`NVF_SKIP_EMPTY`): see wgpu-core below.
 
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -2318,6 +2458,103 @@ a shader changes). Tests:
 `compiler_panic_releases_waiters_and_allows_retry`,
 `changed_resolver_rejects_composition_before_store_and_module_publication`.
 
+## bevy_asset 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
+
+In `src/asset_changed.rs`, keep the last change tick of a densely allocated
+asset in the slot for its index. Check the generation on every lookup.
+The full-ID map still handles UUIDs, large gaps and a second live generation
+at the same index. Promotion of a formerly sparse asset removes its map entry.
+The slot limit and growth check prevent a high external index from forcing
+a large allocation. The `AssetChanged` query still uses Bevy's own change
+ticks, including for unchanged components whose underlying asset changed.
+
+This reduces the per-row cost of mesh bounds updates while assets are being
+modified or streamed. It does not alter which meshes receive new bounds.
+While no asset of the kind has changed, `AssetChanged` says so for a stretch of rows at once
+(`rows_may_match`, see "Rows skipped together" under bevy_ecs).
+Drop this patch if Bevy implements an indexed change lookup upstream.
+
+**Nothing waiting** (2026-12-24, `src/nvf_waiting.rs`): every kind of asset has two systems and
+one condition of its own that look in each frame whether handles were dropped or events queued,
+and the game has some fifty kinds. Now two counts say it for all of them. `DROPPED` counts the
+dropped handles that nobody has taken note of yet (raised before the news is sent, lowered when it
+is received), and is the one condition of a set with every `track_assets`. `Queue<A>`, in place of
+the `Vec` of queued events, keeps a count for each kind of the worlds that have any, and
+the condition that asks it is the same code for all kinds. Both only ever err on the side of looking.
+`handle_internal_asset_events` returns at once with an empty channel and nothing watched. [observed:
+the game's start in a town, a test machine, profile of the main thread: these systems
+took 35 of 3,680 µs a frame before]. Tests: in the file.
+
+## bevy_camera 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
+
+In `src/visibility/range.rs`, the CPU visibility range pass stores per-entity
+camera masks in a table indexed by entity index. A slot also records the full entity
+generation. The table is limited to 131072 slots (1 MiB) and higher indices keep
+the original hash map. In `src/visibility/mod.rs`, CPU culling resolves each camera's
+bit once per view. All cameras, shadow origins, fade ranges and culling tests are unchanged.
+
+Source archive SHA-256
+`bf4437e702d23468c52a80b5dab68409b41aad7e4973c09e15b2388530704704`.
+
+### Less CPU work (2026-12-23)
+
+**One visibility pass** (`NVF_VISIBILITY_PASS`, default on), `src/visibility/nvf_pass.rs`: the
+reset, the distance ranges, the camera test and the search for newly hidden objects read dense
+tables of the objects in one walk on the calling thread, instead of four loops over the
+entities. The visible lists and every change mark are upstream's. The walk goes a table at a time and
+through 64 rows at once (2026-12-24): a bit for each row that is left after the hierarchy, the
+ranges and the layers, and `View::sees_box` for those. That one takes the distances to all planes
+together, answers where they are clear of the rounding error, and leaves the rest to
+`camera_accepts_box` (`a_quick_look_at_a_box_is_right`). [observed: `cost_of_the_visibility_pass`,
+a test machine, 10,000 objects in about 60 tables: 82 % of the time of the four loops before,
+41 % after]. **Groups of
+sixteen** (2026-12-24, `src/visibility/nvf_groups.rs`): sixteen neighbouring rows share a box, kept
+until an entity, a box, a transform or a range among them changes (told by the rows' entities and
+change ticks). A group that is wholly in or out of the view, a range or a plane is answered once;
+of the rest all sixteen are asked side by side, and whatever is within the rounding error goes to
+the exact question. [observed: the same measurement, 10,000 objects: 68 µs scattered and 63 µs in
+places, against 124 and 114 of the four loops]. `NVF_VISIBILITY_GROUPS=0` asks object by object.
+**Order of the lists** (2026-12-24, `src/visibility/nvf_order.rs`): the lists for the renderer are
+put in the order of `Entity` with a bit for each index and a block of bits for each generation, and
+read out from the lowest; the sun's lists too. [observed: 7,000 entities, a test machine: 16 to
+19 µs, 25 to 68 before, by how many generations there are]. Tests: in the file.
+**Shared** (2026-12-24): from 8,192 objects the walk is cut into pieces of 1,024 rows and pool
+threads that are free help the calling one (bevy_ecs' `nvf_share`); below that one thread is as
+fast. Every piece writes rows of its own and lists of its own, and the lists are put together in the
+order of the rows, so that nothing depends on who did what. [observed: `cost_of_the_visibility_pass`,
+a test machine, two helpers: 15,000 objects 96 -> 53 µs, 10,000 72 -> 44]. `NVF_VISIBILITY_SHARE=0` turns
+it off, here and for the sun's objects in bevy_light. `NvfTicks` are the ticks of some rows of one
+component, and `NvfStill` keeps such boxes for a search of one's own (`beyond`: which of sixteen are
+too far away; nvf-play's crosshair).
+**Still skins**
+(`NVF_STILL_SKINS`): a skinned mesh's box is worked out only when a joint with vertices, the
+mesh, the skin or the box was written, and written only when it is different. `0` restores the
+four loops and the box of every frame. Tests: `src/visibility/nvf_pass_tests.rs` (random worlds,
+both ways, every frame compared).
+`NVForever modules off the lock` (`src/shader_cache.rs`): `get` is split into
+`prepare_deferred` (reserves the `ModuleSlot` under the lock and snapshots copy-on-write
+`Arc` resolver maps + the `shaders_set` revision, returning `ModuleStep::Ready`,
+`Compose(PreparedModule)` for WESL, `Build` with the composed source, or `Wait` on the
+`ModuleSlot` of the thread making the same module), `PreparedModule::compose` (runs WESL
+composition outside the shader cache lock), and `commit` / `finish` (publishes the
+composed WGSL and module only if the `shaders_set` revision and per-shader `generation`
+still match; a mismatch rejects publication before touching the composed store or module
+slot, while `clear` bumps `generation` and drops in-flight slots). A `ModuleBuild` or
+`PreparedModule` dropped unfinished (its maker panicked or stopped early) fills its slot
+with `ShaderImportNotYetAvailable`, an error the pipeline cache retries, so a waiter's
+pipeline is queued again rather than failed for the run. `get` runs `prepare_deferred`,
+composes/builds, and commits/finishes as before. `ShaderCacheError` is `Clone` for the
+waiters. For the pipeline list (bevy_render above): `shader_path`, `shader_by_path` (a
+path two shaders share is neither) and `shaders_set`, and `prepare_deferred` takes the
+pipeline as an `Option` (`None` for the list's builds, which are not compiled again when
+a shader changes). Tests:
+`a_module_asked_twice_at_once_is_made_once_and_a_stale_one_is_not_kept`,
+`a_build_dropped_unfinished_wakes_its_waiters`,
+`shaders_are_found_by_a_path_only_they_have`,
+`distinct_compositions_overlap_and_identical_requests_share_one_module`,
+`compiler_panic_releases_waiters_and_allows_retry`,
+`changed_resolver_rejects_composition_before_store_and_module_publication`.
+
 ## bevy_transform 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 Hierarchy transform propagation (`#4790`, `[design]`). One change in `src/systems.rs`
@@ -2340,6 +2577,51 @@ upstream bounds transform-propagation worker count and empty-queue spinning.
 
 Source: crates.io `bevy_transform` 0.20.1, archive SHA-256
 `ef20be97ccdd905cc3f9b66dbea1108ac6bffb1bb9cf9d0b44acd057d10116e9`.
+
+NVForever opaque occupancy experiment. In an allocator with capacity 512 and
+partially bound arrays, NVF_OPAQUE_SLAB_LIMIT=128, 256 or 384 caps new placements
+in pool 0 only. One large material can still occupy its own empty slab. The
+declared layout, shaders, array padding, texture tracking, initialization and
+validation are unchanged. With phase pooling off, pool 0 holds all phases so
+test with the default phase pooling. All other values preserve normal sizing.
+NVF_SLAB_CENSUS=1 adds occupancy to render stress samples. Each tuple lists the
+number of slabs, live materials, texture slots and occupied texture slots for
+the opaque, masked, transparent and remaining pools, respectively.
+
+**Dirty children** (2026-12-23, `NVF_DIRTY_CHILDREN`, default on), `src/systems.rs`,
+`src/plugins.rs`: the pass that marks changed trees notes the child each change came from, and
+below a parent that did not move only those children are visited. Known difference: a
+`GlobalTransform` written by hand below a parent that stays is not put right when a sibling
+moves. Tests: in `src/systems.rs`, random trees both ways.
+
+## wgpu-core 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
+
+Staging chunks are pooled and suballocated (`src/resource.rs`, `src/device/queue.rs`), and
+occupied resource slots are visited in index order (`src/track`).
+
+**Less work per pass (2026-12-23).** A render pass stores and checks each bind group once
+(`NVF_WGPU_BIND_ONCE`). Internal command buffers are opened only for barriers or clears
+(`NVF_SKIP_EMPTY`, also bevy_render's second submit and bevy_pbr's empty shadow views). Textures
+that are initialised and only sampled are "settled" and left out of usage scopes, init checks
+and submission barriers until a copy, write, new view or destruction
+(`NVF_WGPU_SETTLED_TEXTURES`; `track/settled.rs` has the rules). `0` restores upstream's way.
+Debug builds assert that the skipped walk finds nothing. Tests:
+`nvf-rtgi-live/tests/wgpu_less_cpu.rs`, `nvf-assets/tests/empty_shadow_views.rs`.
+
+**Kept trackers** (2026-12-24, `track/pool.rs`, `NVF_WGPU_KEEP_TRACKERS`). The tables of what a
+pass or a command buffer uses are as long as the device has buffers and textures. Upstream makes
+and fills new ones for every command buffer and compute pass, and refills a pass's states each
+time its scope leaves the pool: 170,000 texture states and 53,000 references a frame
+[observed: counters of an instrumented build, 33,016 frames in 14 places]. Here an emptied table
+keeps its length and its old states, which upstream's own rule makes unreadable: a state counts
+only while its resource's bit is set, and the first use writes it. Debug builds leave states
+behind that fail when read. Test: as above, buffers included.
+
+**One state too many** (2026-12-23), `merge` in `src/track/texture.rs`: when a pass samples a
+whole texture and then a part of it, upstream leaves the `UNKNOWN` bit in the state of the rest,
+so the rest is put into `RESOURCE | UNKNOWN`, which `wgpu-hal` maps to another image layout than
+the bind groups name, with a needless barrier back. The bit is taken out, as in the two cases
+beside it. Test: `random_streams_do_the_same_to_every_texture`.
 
 ## wgpu-hal 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
 
@@ -2658,3 +2940,223 @@ physics crate. Carries two bounded zero-dt collision-query refresh fixes in
 `dt <= 0.0` return) and `src/dynamics/island_manager/manager.rs`
 (`commit_sleeping_chunks` after persistent sleep bootstrap). Full baseline SHA-256,
 rationale, and test notes are in `vendor/rapier3d/README.nvforever.md`.
+
+## bevy_ui_render 0.20.1 (MIT OR Apache-2.0, Bevy)
+
+The Sharp HUD and the performance overlay can draw many copies of the same letters
+for shadows and glow. Upstream expands these into fresh vertex and index arrays
+and uploads both entire arrays every frame.
+
+The NVForever patch in `src/lib.rs` retains the prior arrays. An unclipped run can
+stay in place only when both offsets, the transform, the atlas extent, and the
+color, position and rectangle of every glyph match bit for bit. A different image
+of the same size uses the new binding as usual. Clipped glyphs always check their
+current clip. For an entirely visible quad the original algorithm copies all
+corners in order, so those corners can go directly to the same triangle fan.
+Changed ranges are coalesced into one write per buffer. Newly allocated buffers
+get the full live prefix. Batches, order, bindings and shaders are unchanged.
+No cross-frame entity identity, change-tick or hash assumptions are needed.
+
+The stream tests cover run invalidation, dirty ranges, fan order and agreement
+with the full clipper. On upgrades, check this against the new `ExtractedGlyph`,
+`UiVertex`, clip tests and buffer ownership. Remove it if upstream retains UI
+geometry or replaces the CPU expansion path.
+
+`src/nvf_glyph_run.rs` adds `NvfGlyphRun`, a line of bitmap letters on one node. A letter
+as a child node of its own is spawned, laid out, stacked, clipped and extracted by
+itself, about a thousand of them in the container menu. `extract_nvf_glyph_runs` places
+the letters by the steps the layout and `extract_uinode_images` take for such a child
+(absolute, unrounded, stretched, sizes in Val::Vh), and `prepare_uinodes` writes each
+with the code of a `Node` item (`NodeQuad`, split out of the loop unchanged). One line is
+one item of the phase, so its letters take the z order of the node. nvf-play's
+`tiles::draw::text_run_tests` holds both ways of drawing a page to the same bits; run
+it after an upgrade, where `ui_layout_system`, `extract_uinode_images` or the `Node`
+branch of `prepare_uinodes` may have changed.
+
+Source archive SHA-256 for crates.io `bevy_ui_render` 0.20.1
+`f32b47795aa1e5c465246cbf43e010cd75127eeb5ec0c0d0faaf23e98879e1ef`.
+The manifest uses `readme = false` because the upstream readme is omitted.
+
+## bevy_ecs 0.20.1 (MIT OR Apache-2.0, Bevy)
+
+The crate is from Cargo.lock (SHA-256 9c546460b4e5dbe72a5e8fce733e9306f747d9a74fd0cd67842ee10831d09aa3).
+Both licenses are included. A std build without hotpatching precomputes the first
+visits to run conditions, avoids dynamic barrier checks for plain functions, and skips
+final apply calls known to be empty for built-in parameters. `NVF_ECS_PLAN=1` leaves
+out the last of these, `0` uses the original schedule traversal; before 2026-12-24 that
+was the default. All other system types retain the dynamic fallback.
+Use known resource storage types in system parameters. Recheck the
+entity, its generation and the ticks on every access.
+
+With stress sampling on, `NVF_RESOURCE_CENSUS=1` logs active resources and the
+span of single-entry indices in each world. These are index bytes, excluding
+spare capacity and allocator overhead. This diagnostic is off by default.
+
+**Rows skipped together** (2026-12-24, `src/query/nvf_skip.rs`). Upstream asks every filter
+about every row. `QueryFilter::rows_may_match` answers for up to 64 rows of a table at once
+from their change ticks, for `Added`, `Changed` (table storage), `Or` and tuples, and for
+`AssetChanged` while no asset of the kind has changed (`bevy_asset/src/asset_changed.rs`); the
+table and dense walks of `query/iter.rs` leave a stretch whose answer is "no". A filter without an
+answer of its own says "maybe", and its `SKIPS_ROWS` stays false: its queries compile to the
+loop they had. Which entities come out, and in which order, is as before
+(`nvf-assets/tests/changed_rows.rs` and `changed_assets.rs` compare both ways).
+`NVF_ECS_SKIP_ROWS=0` turns it off.
+
+**Tables skipped** (2026-12-24, same files). Upstream can keep one tick for a whole column of a
+table, as young as its youngest change (`#[component(summary_tick)]`), and uses it for code that
+goes through columns itself. Here every component kept in tables has one, and
+`QueryFilter::table_may_match` leaves a table by it before any of its rows' ticks are read: most
+tables have been still since the system last ran. `initialize_unchecked`, `replace_unchecked` and
+the like were `#[cold]` where they set it, and are not now. For filters to rely on it three things
+are different from upstream: `MutUntyped` sets it too, setting it never puts it back
+(`AtomicTick::set`; two systems can write rows of one column at the same time), and a row that
+moves to another table brings its added tick along as well. `ContiguousMut::mark_changed` marks
+one row, for the visibility pass. `changed_rows.rs` covers every way to change a tick.
+[observed: 7,000 rows in four tables, a test machine: one filter 0.4 to 0.6 us -> 5 ns with nothing changed].
+
+**Tables nobody wrote** (2026-12-24, `src/storage/table/nvf_newest.rs`). For the comparison above a
+query first looks up its columns in the table, for each filter and each part of its data, and a
+frame has hundreds of queries that match hundreds of tables. The tick of the newest change in any
+column of a table is kept too, side by side for all tables, and a query whose filter takes only
+changes (`QueryFilter::ONLY_CHANGES`: `Added`, `Changed`, tuples with one of them, `Or` of nothing
+else) passes over a table by that before it looks at it, tables and archetypes alike. A column hands
+its tick on when it gets a newer one, which is the first write of a system's run. A row that comes
+from another table may bring ticks of an hour ago; those are compared by age and never put the
+table's back (`AtomicTick::set_older`). A state made from another query's (`transmute`, `join`,
+builders) does not use it, for its list may have tables the filter does not match. Tests: in the
+file, and `changed_rows.rs`. `NVF_ECS_SKIP_ROWS=0` turns it off with the others.
+A system that begins later may write another row, or another component of the table, while this one
+runs on another thread. The table's tick is then ahead of this one's run and hides what was written
+before, so the comparison for a whole column or table (`Tick::may_be_newer_than`) says yes to a
+tick that is ahead, and the rows are asked. For the same reason a new table begins with the tick
+of the last check of all ticks and not with 0, which in time would seem to be ahead.
+
+**Straight to the set of a resource** (2026-12-24, `NvfResource` in `src/system/system_param.rs`,
+`src/storage/sparse_set.rs`). A resource is a component of one entity, in a sparse set of its own.
+Reading one took the resource table, the entity table, the list of sets, the set, its index and
+then the value: a cache line each, about 17,000 times a frame [observed: counts of 14 training
+runs]. `Res` and `ResMut` now remember the place of the set in the list, which a set keeps, and
+`ComponentSparseSet::resource` says, next to the pointers to the values, that the one entity in
+the set is the one the world has the resource on. The whole way finds that out; a change of the
+set or of the world's entity for the resource unsets it. A set starts with room for one instead of
+64, so the values of the resources lie together and not on pages of their own.
+`nvf-assets/tests/resource_lookup.rs` compares it with the way through the entity. [observed: 4,096
+different resources read by 512 systems, a test machine, caches cold: 64 to 71 us before, 38 to 62
+after; the machine was busy with a build].
+
+**Shared loops** (2026-12-24, `src/nvf_share.rs`). Upstream's parallel queries hand every batch to
+`TaskPool::scope`, and the thread that waits there takes tasks from the pool's queue, anybody's.
+The main thread encoded render passes while it waited for a few microseconds of work of its own
+[observed: sampled call stacks]. `nvf_share::share` lets the asking thread work off its batches
+itself and pool threads join in when they are free; `par_iter` and its relatives in
+`query/state.rs` go through it, and so do nvf-play's and nvforever's own loops (`share_map`,
+`share_chunks`, `share_chunks_mut`). The batches are the ones they were, but for small tables,
+which are no longer limited to 128 a batch. With no upstream equivalent of "one task for each",
+a batch must not wait for another one. `nvf-assets/tests/shared_loops.rs`.
+`NVF_SHARED_LOOPS=0` goes back to `scope`.
+Without the feature `multi_threaded`, and in the browser, `share` is a plain loop.
+
+**New archetypes** (2026-12-24, `QueryState::update_archetypes_unsafe_world_cell`): every query of
+every system asks on every run whether there are any. The comparison that says "no" is made in
+the caller now, before anything else is read; the search is a function of its own.
+
+**Nothing to apply** (2026-12-24, `SystemParam::nvf_has_to_apply`). Upstream applies every system
+with commands at the next `ApplyDeferred`, and most of them queued none. The single-threaded
+executor asks the parameters right after the run, when their state is still in the caches, and
+leaves the system out if none has anything. A parameter that has no answer of its own is applied as
+before. The parameters that `#[derive(SystemParam)]` makes answer for their fields, for which
+`bevy_ecs_macros` is changed too. `NVF_ECS_PLAN=2` turns it off.
+
+**Code asked for ahead** (2026-12-24, `src/schedule/executor/nvf_ahead.rs`). A frame runs about
+two thousand systems and conditions once each, and between two runs of one of them its code has
+left the core's caches: a fifth to a quarter of the main thread's work was waiting at the first
+instruction of some function [observed: exact samples of the program counter, a test machine, one
+exterior save]. The single-threaded executor knows what comes next, and asks for the first
+1,024 bytes of the code of the system two further on, and of its conditions, with prefetch
+instructions, which nothing waits for. [observed: the same, on and off in alternate seconds of
+one run: the systems' own part -190 us of 1,690 us a frame; less with 128 to 512 bytes; nothing
+gained from asking for the systems' state too, so it does not]. Many systems share functions and
+have small ones next to each other, and a line asked for in the last 32 starts is not asked for
+again. `NVF_AHEAD=0` turns it off, `NVF_AHEAD=<systems>,<bytes of code>` sets it.
+
+**Watches** (2026-12-24, `src/nvf_watch.rs`, new). `NvfWatch` says whether a component of some
+entities, a resource or a kind of message was written, or a component removed, since it was last
+asked. It is a run condition for groups of systems that exist once for each kind of something
+(bevy_pbr, "Kinds nobody touched"). It uses the ticks of tables and columns above, so it may say
+"yes" for nothing and never "no" for something; the tests compare it with what a system sees. For
+a component without such a tick (kept in a sparse set, say) it always says yes, and it begins
+again when it is asked about another world.
+
+**Systems that never run** (2026-12-24, `src/schedule/nvf_never.rs`, new). Whether a test aid or a
+diagnostic runs at all is known when the program starts, from its environment, but each was a
+system, or a system and a condition, asked in every frame. `nvf_only_if(on, systems)` puts them
+under the condition `nvf_never` unless `on`, which the single-threaded executor knows when it lays
+out a schedule: such a system keeps its place in the order, so that whoever is after it still is
+after what it is after, and is neither called nor asked anything. The conditions of a set are asked
+at the first member that can run. Other executors ask the condition, which says no. Tests: in the
+file. `NVF_ECS_PLAN=0` turns it off with the rest of the plan.
+
+**The order of the code** (2026-12-24). The linker lays the systems out by crate, or with a
+profile by how hot they are; run one after another, each is on a page of its own. In the order
+they run (each followed by what it calls) the same compiled code waits less: `NVF_RUN_ORDER=FILE`
+writes, half a minute after the start, a line for each schedule: thread, address of the symbol
+`nvf_run_order_base`, addresses of its systems and conditions in their order. Named with the
+program's symbol table that makes a list for the linker (`-order_file` of Apple's ld,
+`--symbol-ordering-file` of lld). It changes no compiled code, and a name that is missing or too
+many does no harm. [observed: a test machine, the same objects linked both ways: main thread 4.0 ->
+3.8 ms a frame with the code asked for ahead; both together against neither 4.3 to 5.0 -> 3.7].
+
+**The systems' times** (2026-12-24, `src/nvf_times.rs`). `NVF_SYSTEM_TIMES=FILE` times every run of
+every system and adds a table to FILE each 20 seconds: window, sum in ms, runs, then mean, median,
+99 in a hundred and longest in µs, and the name. A system's time leaves out what other systems
+took on its thread meanwhile. It is for finding what is cheap in most frames and dear in a few,
+which sampling does not show. What a system queued has a line of its own when it is applied.
+`NVF_SYNC_SYSTEMS=1` keeps the runs of 0.1 ms and more for a thread that asks
+(`nvf_take_long_runs`): the game's `sync slow frame` lines name them (nvforever `sync_log.rs`).
+Without the variables a run costs one comparison more.
+
+## bevy_ecs_macros 0.20.1 (MIT OR Apache-2.0, Bevy)
+
+The crate is from Cargo.lock (SHA-256 2e50a452e8705504c04f80d359be23bcae829053ef58fdd17572d509a1f460b8).
+Both licenses are included. One change, in `derive_system_param` (`src/lib.rs`): the parameter made
+hands `NVF_EMPTY_APPLY` and `nvf_has_to_apply` on to its fields (bevy_ecs above, "Nothing to
+apply"). Drop it together with those.
+
+## bevy_ui 0.20.1 (MIT OR Apache-2.0, Bevy)
+
+The crate is from Cargo.lock (SHA-256 64c375f27a61de095e49bd0426a5249b91bf72e2ab749680097f4419d5a7f255).
+Both licenses are included. With NVF_UI_PASSES set to 1, skip focus scans
+when no legacy Interaction or visible relative cursor can receive a write.
+Use 2 for single-pointer early exit below a blocking UI hit, 3 for both.
+With no setting the original focus and picking rules apply.
+
+## rodio 0.22.2 (MIT OR Apache-2.0, the rodio contributors)
+
+The crate is from Cargo.lock (SHA-256 d0a536bb79db59098ef71a4dd4246c02eb87b316deceb1b68e0cde7167ec01eb),
+without its examples, benches and tests. Both licences are included.
+
+**Blocks** (2026-12-24, marked `NVForever`). Upstream moves sound one sample at a time
+through a chain of iterators, and every sample goes through every link of every sound. The
+sound output thread cost about 1.0 G cycles a second of a 3.8 GHz core [observed: `perf`, i5-4670K, a
+town]. `Source::fill(out)` puts what `out.len()` calls of `next()` would return into `out` and
+says how many there were; fewer than asked means the source ended. The default does just that,
+so a source without a `fill` of its own still works. The mixer, the rate and channel converters,
+the player's chain (speed, position, pause, volume, skip, stop), the queue and the decoders
+have one. The samples and every state are the same bits; what another thread sets is read once
+a block (512 samples at the output, 5 to 6 ms) instead of once a sample or every 5 ms.
+nvf-play's sources have theirs in `sfx.rs`, `reverb.rs`, `audio_out.rs`, `music.rs` and
+`radio.rs`, with the tests in `audio_out/block_tests.rs`. `NVF_SOUND_BLOCKS=0` goes back to one
+sample at a time at the game's own mix. One thing is counted otherwise: where a sound changes its
+rate or its number of channels in the middle, `TrackPosition` may differ by less than a millisecond
+from there on. On an upgrade apply it again to every changed source,
+or drop it: nothing else depends on it but those `fill` functions.
+
+## bevy_mikktspace 1.0.0 (Zlib AND (MIT OR Apache-2.0), Bevy, after Morten S. Mikkelsen)
+
+The crate is from Cargo.lock (SHA-256 bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f),
+without its examples, benches, tests and development dependencies. This is an altered version:
+`generate_tangent_spaces_for_degenerate_triangles` in `src/mikktspace.rs` looks up the first
+good corner with a vertex in a table, where upstream searches all good triangles for every
+corner of every degenerate one [observed: 7.5 G comparisons in 14 training runs]. The tangents
+are the same. Test: `the_table_finds_what_the_search_finds`
+(`cargo test -p bevy_mikktspace`). Drop it when upstream does the same.

@@ -60,7 +60,7 @@ use bevy::image::ImageSampler;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::window::PrimaryWindow;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The em the glow is measured in, in interface units: the HUD font's (font 7's) sharp em,
 /// so a line of the HUD has the glow of the HUD's words [design].
@@ -489,6 +489,19 @@ fn cover(parts: &[&Part], snap: &Snap, w: usize, h: usize, scale: f32) -> Vec<f3
 /// sharp letters' rings of dark copies, each copy off one of eight ways, and the drop shadow
 /// down and right (`crate::interface::GLOW_RINGS`, `DROP`, at [`GLOW_EM`]).
 pub fn glow(ink: &Mask, scale: f32, wrap: bool) -> Vec<f32> {
+    glow_with(ink, scale, wrap, even_middle_on())
+}
+
+/// [`glow`], the even middle ([`even_middle`]) worked out once or at every pixel.
+fn glow_with(ink: &Mask, scale: f32, wrap: bool, once: bool) -> Vec<f32> {
+    let mut out = vec![0.0; ink.width * ink.height];
+    glow_rows(ink, scale, wrap, once, |i, row| out[i..i + row.len()].copy_from_slice(row));
+    out
+}
+
+// A drawing can encode each lit row immediately. Unlit rows and the margins
+// beyond the furthest glow sample have neither ink nor glow.
+fn glow_rows(ink: &Mask, scale: f32, wrap: bool, once: bool, mut emit: impl FnMut(usize, &[f32])) {
     let em = GLOW_EM * scale;
     let mut copies: Vec<(Vec2, f32)> = Vec::new();
     for (r, alpha) in GLOW_RINGS {
@@ -500,20 +513,167 @@ pub fn glow(ink: &Mask, scale: f32, wrap: bool) -> Vec<f32> {
     copies.push((DROP * em, DROP_ALPHA));
     let reach = copies.iter().map(|c| c.0.abs().max_element()).fold(0.0, f32::max).ceil() as usize + 1;
     // Only near the ink: the rows and columns within the glow's reach of a lit pixel.
-    let lit_rows: Vec<bool> = (0..ink.height).map(|y| (0..ink.width).any(|x| ink.at(x, y) > 0.0)).collect();
-    let near = |y: usize| (y.saturating_sub(reach)..(y + reach + 1).min(ink.height)).any(|r| lit_rows[r]);
-    let mut out = vec![0.0f32; ink.width * ink.height];
+    let mut lit_rows = Vec::with_capacity(ink.height);
+    // A bracket can have a short upright in every row, with most of its
+    // picture empty. Include the whole reach of each source row and both
+    // bilinear neighbours. A wrapped copy may cross either end of a row.
+    let spans: Vec<_> = (0..ink.height).map(|y| {
+        let row = &ink.alpha[y * ink.width..(y + 1) * ink.width];
+        if wrap {
+            lit_rows.push(row.iter().any(|&v| v > 0.0));
+            return (0, ink.width);
+        }
+        let Some(left) = row.iter().position(|&v| v != 0.0) else {
+            lit_rows.push(false);
+            return (ink.width, 0);
+        };
+        lit_rows.push(row[left..].iter().any(|&v| v > 0.0));
+        let right = row.iter().rposition(|&v| v != 0.0).unwrap() + 1;
+        (left.saturating_sub(reach), (right + reach).min(ink.width))
+    }).collect();
+    let (even_from, even_to) = if wrap || !once { (0, 0) } else { even_middle(ink, reach) };
+    let mut row = vec![0.0f32; ink.width];
+    // Wrapped strips sample across both edges. Keep the scalar path there, on
+    // tiny masks and beyond the last half-pixel centre representable by f32.
+    let extent = 4..=(1 << 23);
+    let (bands, zero) = if once && !wrap && extent.contains(&ink.width) && extent.contains(&ink.height) {
+        (copies.iter().map(|(off, _)| glow_runs(ink.width, off.x)).collect::<Vec<_>>(), vec![0.0; ink.width])
+    } else {
+        (Vec::new(), Vec::new())
+    };
     for y in 0..ink.height {
-        if !near(y) {
+        let rows = y.saturating_sub(reach)..(y + reach + 1).min(ink.height);
+        if !lit_rows[rows.clone()].contains(&true) {
             continue;
         }
-        for x in 0..ink.width {
+        let (left, right) = spans[rows].iter().fold((ink.width, 0), |(l, r), &(a, b)| (l.min(a), r.max(b)));
+        let dark = |x: usize| -> f32 {
             let c = Vec2::new(x as f32 + 0.5, y as f32 + 0.5);
             let clear: f32 = copies.iter().map(|(off, a)| 1.0 - a * ink.sample(c.x - off.x, c.y - off.y, wrap)).product();
-            out[y * ink.width + x] = 1.0 - clear;
+            1.0 - clear
+        };
+        let out = &mut row[..];
+        // The even middle: one pixel worked out, the rest of it the same.
+        let (from, to) = (left.max(even_from), right.min(even_to));
+        let mut strip = |xs: std::ops::Range<usize>| {
+            if bands.is_empty() {
+                for x in xs { out[x] = dark(x); }
+            } else {
+                glow_strip(out, xs, y, ink, &copies, &bands, &zero);
+            }
+        };
+        if from < to {
+            strip(left..from + 1);
+            strip(to..right);
+            let value = out[from];
+            out[from..to].fill(value);
+        } else {
+            strip(left..right);
+        }
+        emit(y * ink.width + left, &out[left..right]);
+    }
+}
+
+// A shift in f32 can change fractional part across the width of a picture.
+// Keep each change and the two outer taps as separate runs.
+struct GlowRun {
+    dst: usize,
+    src: isize,
+    len: usize,
+    tx: f32,
+}
+
+fn glow_runs(width: usize, dx: f32) -> Vec<GlowRun> {
+    let mut runs: Vec<GlowRun> = Vec::with_capacity(8);
+    for x in 0..width {
+        let f = (x as f32 + 0.5 - dx) - 0.5;
+        if f < -1.0 || f >= width as f32 {
+            continue;
+        }
+        let src = f.floor() as isize;
+        let tx = f - f.floor();
+        if let Some(r) = runs.last_mut().filter(|r| {
+            r.src >= 0 && src + 1 < width as isize && r.dst + r.len == x
+                && r.src + r.len as isize == src && r.tx == tx
+        }) {
+            r.len += 1;
+        } else {
+            runs.push(GlowRun { dst: x, src, len: 1, tx });
         }
     }
-    out
+    runs
+}
+
+// Multiply a row by one translated copy at a time. The tap arithmetic and
+// copy order within each pixel match Mask::sample and the scalar product.
+fn glow_strip(
+    out: &mut [f32], xs: std::ops::Range<usize>, y: usize,
+    ink: &Mask, copies: &[(Vec2, f32)], runs: &[Vec<GlowRun>], zero: &[f32],
+) {
+    let w = ink.width;
+    out[xs.clone()].fill(1.0);
+    for (&(off, a), bands) in copies.iter().zip(runs) {
+        let cy = y as f32 + 0.5 - off.y;
+        let fy = cy - 0.5;
+        let y0 = fy.floor() as isize;
+        let ty = fy - fy.floor();
+        let row = |i: isize| if (0..ink.height as isize).contains(&i) {
+            &ink.alpha[i as usize * w..][..w]
+        } else { zero };
+        let (top, bottom) = (row(y0), row(y0 + 1));
+        for r in bands {
+            let (l, h) = (r.dst.max(xs.start), (r.dst + r.len).min(xs.end));
+            if l >= h { continue; }
+            // A run touching the outside has just one pixel. Use the
+            // original zero-outside sampling rule for that tap.
+            if r.src < 0 || r.src + r.len as isize == w as isize {
+                debug_assert_eq!(r.len, 1);
+                out[l] *= 1.0 - a * ink.sample(l as f32 + 0.5 - off.x, cy, false);
+                continue;
+            }
+            let x = r.src as usize + (l - r.dst);
+            let n = h - l;
+            let t = &top[x..][..=n];
+            let b = &bottom[x..][..=n];
+            let dst = &mut out[l..h];
+            for j in 0..n {
+                let up = t[j] * (1.0 - r.tx) + t[j + 1] * r.tx;
+                let down = b[j] * (1.0 - r.tx) + b[j + 1] * r.tx;
+                dst[j] *= 1.0 - a * (up * (1.0 - ty) + down * ty);
+            }
+        }
+    }
+    for x in &mut out[xs] { *x = 1.0 - *x; }
+}
+
+/// The columns (from, to) whose glow is the same all along each row: `reach` inside the
+/// run of columns round the picture's middle that are alike in every row and wholly lit or
+/// clear (a box's straight lines between its end ticks). Empty when there is none.
+///
+/// Exactly the same, not nearly [local perf, next3]: both columns a copy is sampled between
+/// hold one value there, 0 or 1, and `(1 - t) + t` is 1 in `f32` for every `t` from 0 to 1,
+/// so where between them the sample falls does not matter. A box as wide as a Quick Loot
+/// panel's took its glow at every pixel of its long lines, on the main thread, in the frame
+/// its size first came up.
+fn even_middle(ink: &Mask, reach: usize) -> (usize, usize) {
+    let (mut from, mut to) = (0, ink.width);
+    let middle = ink.width / 2;
+    for row in ink.alpha.chunks_exact(ink.width.max(1)) {
+        let v = row[middle];
+        if v != 0.0 && v != 1.0 {
+            return (0, 0);
+        }
+        from = row[from..middle].iter().rposition(|&a| a != v).map_or(from, |i| from + i + 1);
+        to = row[middle..to].iter().position(|&a| a != v).map_or(to, |i| middle + i);
+    }
+    let (from, to) = (from + reach, to.saturating_sub(reach));
+    if from < to { (from, to) } else { (0, 0) }
+}
+
+/// `NVF_GLOW_MIDDLE=0` uses the scalar sampler and works out even the middle pixel by pixel.
+fn even_middle_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_GLOW_MIDDLE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// A linear value (0 to 1) as an sRGB byte.
@@ -528,14 +688,28 @@ fn srgb_byte(v: f32) -> u8 {
 /// tints the shape and leaves the glow black.
 pub fn draw(shape: &Shape, scale: f32) -> (usize, usize, Vec<u8>) {
     let ink = ink(shape, scale);
-    let dark = if shape.glow { glow(&ink, scale, shape.wrap) } else { vec![0.0; ink.alpha.len()] };
-    let mut rgba = Vec::with_capacity(ink.alpha.len() * 4);
-    for (a, g) in ink.alpha.iter().zip(&dark) {
-        // The shape over its glow: a + g (1 - a); white the shape's part of that.
-        let total = a + g * (1.0 - a);
-        let white = if total > 0.0 { a / total } else { 0.0 };
-        let v = srgb_byte(white);
-        rgba.extend_from_slice(&[v, v, v, (total.clamp(0.0, 1.0) * 255.0).round() as u8]);
+    let mut rgba = vec![0; ink.alpha.len() * 4];
+    let mut encode = |i: usize, dark: &[f32]| {
+        let alpha = &ink.alpha[i..i + dark.len()];
+        let pixels = &mut rgba[4 * i..4 * (i + dark.len())];
+        for ((a, g), pixel) in alpha.iter().zip(dark).zip(pixels.as_chunks_mut::<4>().0) {
+            if *a == 0.0 && *g == 0.0 { continue; }
+            if *a == 1.0 && g.is_finite() {
+                pixel.fill(255);
+                continue;
+            }
+            // The shape over its glow: a + g (1 - a); white the shape's part of that.
+            let total = a + g * (1.0 - a);
+            let white = if total > 0.0 { a / total } else { 0.0 };
+            let v = srgb_byte(white);
+            pixel.copy_from_slice(&[v, v, v, (total.clamp(0.0, 1.0) * 255.0).round() as u8]);
+        }
+    };
+    if shape.glow {
+        glow_rows(&ink, scale, shape.wrap, even_middle_on(), encode);
+    } else {
+        let clear = vec![0.0; ink.width];
+        for y in 0..ink.height { encode(y * ink.width, &clear); }
     }
     (ink.width, ink.height, rgba)
 }
@@ -1713,6 +1887,100 @@ mod tests {
     /// The HUD's scales on a 4K view at 50% and 100%, at 1080 and 720 lines, and
     /// some uneven ones.
     const SCALES: [f32; 7] = [1.125, 2.25, 1.125 * 0.6, 0.75, 1.0, 1.3, 0.5625];
+
+    #[test]
+    fn narrow_glow_reaches_neighbours_above_and_below_either_end() {
+        // A transparent margin wider than the glow keeps the wrapped path from
+        // crossing the seam. It evaluates full rows, so use it as a reference.
+        for scale in [0.5, 1.0, 1.5, 2.25] {
+            let mut mask = Mask { width: 128, height: 32, alpha: vec![0.; 128 * 32] };
+            for (x, y) in [(16, 0), (81, 4), (50, 19), (97, 31)] {
+                mask.alpha[y * mask.width + x] = 0.75;
+            }
+            let clipped = glow(&mask, scale, false);
+            assert_eq!(clipped, glow(&mask, scale, true));
+            assert!((1..8).any(|i| clipped[i * mask.width + 16 - i] > 0.0));
+            assert!((1..8).any(|i| clipped[(31 - i) * mask.width + 97 + i] > 0.0));
+        }
+    }
+
+    #[test]
+    fn glow_strips_keep_every_tap_at_edges_and_across_fraction_changes() {
+        let integral = 2.0 / (GLOW_EM * GLOW_RINGS[0].0);
+        let close = f32::from_bits(integral.to_bits() + 1);
+        for (width, height) in [(1, 11), (4, 4), (17, 9), (259, 13), (1025, 7)] {
+            let alpha = (0..width * height).map(|i| {
+                if i / width == 2 { 0.0 } else { ((i * 47 + 13) % 31) as f32 / 30.0 }
+            }).collect();
+            let m = Mask { width, height, alpha };
+            for scale in [0.1, 0.8333333, 1.125, 1.5, close, 2.25] {
+                let got = glow_with(&m, scale, false, true);
+                let want = glow_with(&m, scale, false, false);
+                assert!(got.iter().zip(want).all(|(a, b)| a.to_bits() == b.to_bits()), "{width} x {height} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn packing_lit_rows_matches_compositing_the_whole_image() {
+        let parts = vec![
+            rect(0.0, 0.0, 38.0, 3.0),
+            rect(9.0, 24.0, 62.0, 29.0).fade(Fade::x(9.0, 0.0, 62.0, 1.0)),
+            poly(&[(77.0, 22.0), (81.0, 35.0), (73.0, 34.0)]),
+        ];
+        let mut shape = Shape::new(Vec2::new(81.0, 35.0), parts);
+        for (light, wrap) in [(false, false), (true, false), (true, true)] {
+            shape.glow = light;
+            shape.wrap = wrap;
+            for scale in [0.5, 1.125, 1.5, 2.25] {
+                let mask = ink(&shape, scale);
+                let dark = if light { glow_with(&mask, scale, wrap, false) } else { vec![0.0; mask.alpha.len()] };
+                let mut expected = Vec::new();
+                for (a, g) in mask.alpha.iter().zip(dark) {
+                    let total = a + g * (1.0 - a);
+                    let v = srgb_byte(if total > 0.0 { a / total } else { 0.0 });
+                    expected.extend_from_slice(&[v, v, v, (total.clamp(0.0, 1.0) * 255.0).round() as u8]);
+                }
+                assert_eq!(draw(&shape, scale).2, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_boxs_even_middle_has_the_glow_each_of_its_pixels_had() {
+        let m = glow_reach();
+        for s in SCALES.into_iter().chain([1.05, 1.5, 1.575, 2.0]) {
+            for (w, h) in [(493.0, 192.0), (493.0, 234.0), (611.3, 150.5), (60.0, 40.0), (12.0, 9.0)] {
+                // A Quick Loot box: lines at the top and bottom, ticks at their ends, a
+                // rule inside that stops short of the sides.
+                let tick = 10.0;
+                let mut parts = vec![rect(m, m, m + w, m + LINE), rect(m, m + h - LINE, m + w, m + h), rect(m + 8.0, m + h / 2.0, m + w - 8.0, m + h / 2.0 + LINE)];
+                for (x, y) in [(0.0, 0.0), (w - LINE, 0.0), (0.0, h - tick), (w - LINE, h - tick)] {
+                    parts.push(rect(m + x, m + y, m + x + LINE, m + y + tick));
+                }
+                let mask = ink(&Shape::new(Vec2::new(w, h) + 2.0 * m, parts), s);
+                // The same number at every pixel, not only the same byte.
+                assert!(glow_with(&mask, s, false, true) == glow_with(&mask, s, false, false), "{w} x {h} at {s}");
+                if w > 400.0 {
+                    let (from, to) = even_middle(&mask, 12);
+                    assert!(to - from > mask.width / 2, "{w} x {h} at {s}: the long lines are an even middle, {from}..{to}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_without_an_even_middle_has_none() {
+        // Half-strong in the middle, and a lone lit pixel there: every pixel worked out.
+        let mut mask = Mask { width: 200, height: 4, alpha: vec![0.5; 800] };
+        assert_eq!(even_middle(&mask, 5), (0, 0));
+        mask.alpha.fill(0.0);
+        mask.alpha[2 * 200 + 100] = 1.0;
+        assert_eq!(even_middle(&mask, 5), (0, 0));
+        mask.alpha[2 * 200 + 100] = 0.0;
+        mask.alpha[2 * 200 + 30] = 1.0;
+        assert_eq!(even_middle(&mask, 5), (36, 195));
+    }
 
     #[test]
     fn a_lines_thickness_is_whole_pixels_wherever_it_stands() {

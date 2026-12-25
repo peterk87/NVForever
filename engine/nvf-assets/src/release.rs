@@ -41,13 +41,28 @@
 use crate::actor::ActorParts;
 use crate::model::ModelCache;
 use crate::texture::TextureCache;
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
-use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
 /// Seconds between sweeps.
 pub const SWEEP_SECS: f32 = 2.0;
+
+/// [engine choice] A sweep timer kept in `since` (starting at 0) that is due every
+/// [`SWEEP_SECS`], the first one `phase` of a period early: each cache's sweep gets its own
+/// phase, so they do not all land on the same frame every 2 s.
+pub fn sweep_tick(since: &mut f32, dt: f32, phase: f32) -> bool {
+    if *since == 0.0 {
+        *since = phase * SWEEP_SECS;
+    }
+    *since += dt;
+    if *since < SWEEP_SECS {
+        return false;
+    }
+    *since = (*since - SWEEP_SECS).clamp(f32::MIN_POSITIVE, 0.5 * SWEEP_SECS);
+    true
+}
 /// Seconds an unused entry stays cached [our choice: five minutes, so turning back
 /// towards cells left behind finds their models and textures still prepared; memory is
 /// plentiful (owner, 2026-10-22: about 4.7 GB used of 48 GB). It was 60 s and 256
@@ -90,12 +105,29 @@ pub const BYTE_BOUND_MIN_AGE_SECS: f64 = 10.0;
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct TextureByteBound(pub Option<u64>);
 
+/// How GPU memory is let go little by little and not in one sweep (nvforever
+/// `memory_budget.rs` sets it).
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EaseUnused {
+    /// Each sweep lets some unused models and actor parts go before their keep time
+    /// ([`EASE_STEP`]). Their textures follow as unused ones ([`TextureByteBound`]).
+    pub models: bool,
+    /// Minimum unused age for the extra model and part batch only.
+    pub recent_secs: u32,
+    /// The byte bound lets no more than this many bytes go at a sweep (and one texture).
+    pub textures: Option<u64>,
+}
+
+/// Unused entries an easing sweep lets go at most beside the aged ones, and how many it
+/// leaves [design: as many as stay under pressure].
+pub const EASE_STEP: usize = 128;
+
 /// Adds the sweep (the game; the viewer keeps everything it loaded).
 pub struct AssetReleasePlugin;
 
 impl Plugin for AssetReleasePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Sweeps>().init_resource::<KeepLimits>().init_resource::<GpuLedger>().init_resource::<TravelTrim>().init_resource::<TextureByteBound>().add_systems(Last, release_unused);
+        app.init_resource::<Sweeps>().init_resource::<KeepLimits>().init_resource::<GpuLedger>().init_resource::<TravelTrim>().init_resource::<TextureByteBound>().init_resource::<EaseUnused>().add_systems(Last, release_unused);
     }
 }
 
@@ -103,6 +135,11 @@ impl Plugin for AssetReleasePlugin {
 #[derive(Debug, Default)]
 pub struct Unused<K> {
     since: HashMap<K, f64>,
+    /// [`EaseUnused::models`], for the cache these are of.
+    ease: bool,
+    recent_secs: u32,
+    /// [`EaseUnused::textures`], likewise.
+    step: Option<u64>,
 }
 
 impl<K: Hash + Eq + Clone> Unused<K> {
@@ -125,7 +162,8 @@ impl<K: Hash + Eq + Clone> Unused<K> {
         keep_max: usize,
         mut since: impl FnMut(&K) -> Option<f64>,
     ) -> Vec<(K, f64)> {
-        let mut seen = HashMap::new();
+        let mut seen = HashMap::with_capacity(self.since.len());
+        let mut expired = false;
         for (k, used) in entries {
             if used {
                 self.since.remove(&k);
@@ -138,11 +176,29 @@ impl<K: Hash + Eq + Clone> Unused<K> {
                         t
                     }
                 };
+                expired |= now - t >= keep_secs;
                 seen.insert(k, t);
             }
         }
         // Keys no longer cached (dropped elsewhere) are forgotten.
         self.since.retain(|k, _| seen.contains_key(k));
+        // The extra batch is oldest first. Limit its size to the number
+        // old enough. The normal age, count and travel limits still win.
+        let keep_max = if self.ease {
+            let step = if self.recent_secs == 0 {
+                EASE_STEP
+            } else {
+                seen.values().filter(|&&t| now - t >= f64::from(self.recent_secs)).take(EASE_STEP).count()
+            };
+            keep_max.min(seen.len().saturating_sub(step).max(EASE_STEP))
+        } else {
+            keep_max
+        };
+        // The usual sweep only updates ages. Sorting is useful only when
+        // something must leave, by age or by count.
+        if !expired && seen.len() <= keep_max {
+            return Vec::new();
+        }
         let mut idle: Vec<(K, f64)> = seen.into_iter().collect();
         idle.sort_by(|a, b| a.1.total_cmp(&b.1));
         let over = idle.len().saturating_sub(keep_max);
@@ -153,6 +209,44 @@ impl<K: Hash + Eq + Clone> Unused<K> {
         drop
     }
 
+    /// Like sweep_timed without backdating, for the model map's unique idle keys.
+    /// A missing key is live again or no longer cached. Only new idle periods
+    /// need an owned path. Keep the existing release path for every actual drop.
+    pub(crate) fn sweep_idle<'a>(
+        &mut self,
+        now: f64,
+        keys: impl IntoIterator<Item = &'a K>,
+        keep_secs: f64,
+        keep_max: usize,
+    ) -> Vec<(K, f64)>
+    where
+        K: 'a,
+    {
+        if self.ease || keep_secs <= 0.0 || self.since.len() > keep_max {
+            return self.sweep_timed(now, keys.into_iter().map(|k| (k.clone(), false)), keep_secs, keep_max, |_| None);
+        }
+        let mut idle = Vec::with_capacity(self.since.len());
+        let mut expired = false;
+        for key in keys {
+            if let Some(&t) = self.since.get(key) {
+                expired |= now - t >= keep_secs;
+            } else {
+                self.since.insert(key.clone(), now);
+            }
+            idle.push(key);
+        }
+        if expired || idle.len() > keep_max {
+            return self.sweep_timed(now, idle.into_iter().map(|k| (k.clone(), false)), keep_secs, keep_max, |_| None);
+        }
+        // The unique keys in idle are a subset of since. Equal sizes imply
+        // the sets are identical, even if this sweep inserted some new keys.
+        if idle.len() != self.since.len() {
+            let current: bevy::platform::collections::HashSet<_> = idle.into_iter().collect();
+            self.since.retain(|key, _| current.contains(key));
+        }
+        Vec::new()
+    }
+
     /// The unused keys to drop so that what they hold comes to `bound` bytes or less, the
     /// longest unused first, with each one's bytes; `bytes` gives a key's size. Keys unused
     /// for less than `min_age` seconds stay whatever the bytes (so the bound may stay
@@ -161,6 +255,8 @@ impl<K: Hash + Eq + Clone> Unused<K> {
     /// One pass over the unused keys when under the bound; sorting only when over it.
     pub fn over_bytes(&mut self, now: f64, bound: u64, min_age: f64, mut bytes: impl FnMut(&K) -> u64) -> Vec<(K, u64)> {
         let mut total: u64 = self.since.keys().map(&mut bytes).sum();
+        // A step at a time: what a model let go is counted as unused only a sweep later.
+        let bound = self.step.map_or(bound, |s| bound.max(total.saturating_sub(s)));
         if total <= bound {
             return Vec::new();
         }
@@ -240,19 +336,64 @@ impl ImageHints {
 /// The strong handles inside one cached entry: per handle, the copies in the entry and the
 /// strong holders all told. The entry is in use when any handle has a holder beyond its
 /// own copies.
+///
+/// Count the few handles in an ordinary shape without allocating a table.
+/// A rig with more distinct handles uses the same map for the overflow.
 #[derive(Default)]
-pub struct Holders(HashMap<usize, (usize, usize)>);
+pub struct Holders {
+    // Strong handles are backed by a non-null Arc. Zero marks the first empty slot.
+    inline: [(usize, usize, usize); 4],
+    more: HashMap<usize, (usize, usize)>,
+}
 
 impl Holders {
     pub fn add<A: Asset>(&mut self, h: &Handle<A>) {
-        if let Handle::Strong(a) = h {
-            let e = self.0.entry(Arc::as_ptr(a) as usize).or_insert((0, Arc::strong_count(a)));
-            e.0 += 1;
+        let Handle::Strong(a) = h else { return };
+        let key = Arc::as_ptr(a) as usize;
+        for entry in &mut self.inline {
+            if entry.0 == key {
+                entry.1 += 1;
+                return;
+            }
+            if entry.0 == 0 {
+                *entry = (key, 1, Arc::strong_count(a));
+                return;
+            }
         }
+        self.more.entry(key).or_insert_with(|| (0, Arc::strong_count(a))).0 += 1;
     }
 
     pub fn held_elsewhere(&self) -> bool {
-        self.0.values().any(|&(own, all)| all > own)
+        self.inline.iter().any(|&(_, own, all)| all > own) || self.more.values().any(|&(own, all)| all > own)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn counts_shared_handles_across_the_small_table_boundary() {
+    let assets = Assets::<Image>::default();
+    for size in [0usize, 1, 3, 4, 5, 8, 64] {
+        let images: Vec<_> = (0..size).map(|_| assets.reserve_handle()).collect();
+        let aliases = images.clone();
+        let mut held = Holders::default();
+        held.add(&Handle::<Image>::default());
+        for h in &images {
+            held.add(h);
+        }
+        assert_eq!(held.held_elsewhere(), size != 0);
+        for h in aliases.iter().rev() {
+            held.add(h);
+        }
+        assert!(!held.held_elsewhere());
+        for extra in &images {
+            let outside = extra.clone();
+            let mut again = Holders::default();
+            for h in images.iter().chain(&aliases) {
+                again.add(h);
+            }
+            assert!(again.held_elsewhere());
+            drop(outside);
+        }
     }
 }
 
@@ -261,7 +402,7 @@ impl Holders {
 /// (emittance, see-through actors, swapped textures). Made again on the next ask, from
 /// the cached original, without reading a file; dropping them lets the textures they
 /// hold go with their models (issue #904). The number dropped.
-pub fn retain_held<K, A: Asset>(map: &mut HashMap<K, Handle<A>>, own: usize) -> usize {
+pub fn retain_held<K, A: Asset>(map: &mut bevy::platform::collections::HashMap<K, Handle<A>>, own: usize) -> usize {
     let before = map.len();
     map.retain(|_, h| held_beyond(h, own));
     before - map.len()
@@ -368,13 +509,10 @@ impl TravelTrim {
     /// game's material copies: terrain, emittance, texture swaps): every [`SWEEP_SECS`],
     /// and on every frame a trim is asked for or between its passes (`trim` busy), so what
     /// those copies held is let go of in time for the trim's textures pass (#5439).
-    pub fn sweep_due(since: &mut f32, delta: f32, trim: Option<&TravelTrim>) -> bool {
-        *since += delta;
-        if *since < SWEEP_SECS && !trim.is_some_and(TravelTrim::busy) {
-            return false;
-        }
-        *since = 0.0;
-        true
+    /// `phase`: as [`sweep_tick`]'s, so the sweeps on a timer do not share a frame.
+    pub fn sweep_due(since: &mut f32, delta: f32, phase: f32, trim: Option<&TravelTrim>) -> bool {
+        // The timer goes on through a trim, so a sweep keeps its phase.
+        sweep_tick(since, delta, phase) || trim.is_some_and(TravelTrim::busy)
     }
 
     fn next_pass(&mut self) -> Option<TrimPass> {
@@ -422,9 +560,12 @@ impl GpuLedger {
     /// more copies the cache holds of an image beside `handles` (its worker list's,
     /// [`TextureCache::worker_copies`]), counted as its own; images only there are not counted.
     pub fn count_textures<'a>(&mut self, handles: impl IntoIterator<Item = &'a Handle<Image>>, extra: &HashMap<AssetId<Image>, usize>, images: &Assets<Image>) {
-        let mut own: HashMap<AssetId<Image>, (usize, &Handle<Image>)> = HashMap::new();
+        // Count by Bevy-issued ID only. The table never chooses an eviction order.
+        let handles = handles.into_iter();
+        let reserve = handles.size_hint().1.unwrap_or(images.len()).min(images.len());
+        let mut own = HashMap::with_capacity(reserve);
         for h in handles {
-            own.entry(h.id()).or_insert((extra.get(&h.id()).copied().unwrap_or(0), h)).0 += 1;
+            own.entry(h.id()).or_insert_with(|| (extra.get(&h.id()).copied().unwrap_or(0), h)).0 += 1;
         }
         let (mut used, mut idle, mut no_size) = (0u64, 0u64, 0usize);
         for &(copies, h) in own.values() {
@@ -466,7 +607,7 @@ impl GpuLedger {
 pub struct CacheShare {
     pub entries: usize,
     pub idle: usize,
-    pub images: std::collections::HashSet<AssetId<Image>>,
+    pub images: bevy::platform::collections::HashSet<AssetId<Image>>,
 }
 
 impl CacheShare {
@@ -510,14 +651,15 @@ struct Sweeps {
 }
 
 /// What a sweep counts and is told beside the caches: the keep limits, the images (for
-/// the ledger's sizes and the byte bound's), the ledger, a travel trim asked for and the
-/// byte bound on unused textures.
+/// the ledger's sizes and the byte bound's), the ledger, a travel trim asked for, the
+/// byte bound on unused textures and whether unused models are eased out.
 type SweepAsks<'w> = (
     Option<Res<'w, KeepLimits>>,
     Option<Res<'w, Assets<Image>>>,
     Option<ResMut<'w, GpuLedger>>,
     Option<ResMut<'w, TravelTrim>>,
     Option<Res<'w, TextureByteBound>>,
+    Option<Res<'w, EaseUnused>>,
 );
 
 fn release_unused(
@@ -527,7 +669,7 @@ fn release_unused(
     mut parts: Option<ResMut<ActorParts>>,
     mut textures: Option<ResMut<TextureCache>>,
     materials: Option<Res<Assets<crate::NifMaterial>>>,
-    (limits, images, mut ledger, mut trim, bound): SweepAsks,
+    (limits, images, mut ledger, mut trim, bound, ease): SweepAsks,
 ) {
     s.since += time.delta_secs();
     // A travel trim's pass runs at once, whatever the time since the last sweep.
@@ -554,6 +696,10 @@ fn release_unused(
     // Models before textures: a dropped model's materials let go of their images, which
     // the texture sweep sees from the next sweep on, as unused since the model was.
     s.hints.prune(now);
+    let ease = ease.as_deref().copied().unwrap_or_default();
+    (s.models.models.ease, s.parts.ease, s.textures.step) = (ease.models, ease.models, ease.textures);
+    s.models.models.recent_secs = ease.recent_secs;
+    s.parts.recent_secs = ease.recent_secs;
     // A trim's textures pass leaves the models and parts alone: what the place entered
     // has prepared since the first pass may wait unused for its cells, and stays.
     if !matches!(pass, Some(TrimPass::Textures(_))) {
@@ -621,6 +767,65 @@ fn release_unused(
 mod tests {
     use super::*;
 
+    #[test]
+    fn easing_alone_waits_for_a_recently_unused_model() {
+        let mut state = Unused { ease: true, recent_secs: 90, ..Default::default() };
+        // 128 old, 200 recently idle. A model used again gets a fresh age.
+        let pass = |a: &mut Unused<u32>, now, k, max| a.sweep(now, (k..328).map(|i| (i, false)), 600.0, max);
+        assert!(state.sweep(0.0, (0..128u32).map(|i| (i, false)), 600.0, 4096).is_empty());
+        assert!(pass(&mut state, 60.0, 0, 4096).is_empty());
+        state.sweep(62.0, (0..328u32).map(|i| (i, i == 127)), 600.0, 4096);
+        assert!(pass(&mut state, 64.0, 0, 4096).is_empty());
+        let mut drop = pass(&mut state, 90.0, 0, 4096);
+        drop.sort_unstable();
+        assert_eq!(drop, (0..127).collect::<Vec<_>>());
+        assert!(pass(&mut state, 149.0, 127, 4096).is_empty());
+        // A real count limit takes precedence even while all entries are young.
+        let drop = pass(&mut state, 149.0, 127, 128);
+        assert_eq!(drop.len(), 73);
+        assert!(!drop.contains(&127));
+    }
+
+    #[test]
+    fn grace_never_extends_a_hard_deadline_or_a_trim() {
+        for (now, secs) in [(30.0, 30.0), (0.0, 0.0)] {
+            let mut state = Unused { ease: true, recent_secs: 90, ..Default::default() };
+            let entries = || (0..500).map(|i| (i, false));
+            assert!(state.sweep(0.0, entries(), 3600.0, 4096).is_empty());
+            assert_eq!(state.sweep(now, entries(), secs, 128).len(), 500);
+        }
+        let mut state = Unused { ease: true, recent_secs: 90, ..Default::default() };
+        let entries = || (0..500).map(|i| (i, false));
+        assert!(state.sweep(0.0, entries(), 3600.0, 4096).is_empty());
+        state.recent_secs = 0;
+        assert_eq!(state.sweep(1.0, entries(), 3600.0, 4096).len(), EASE_STEP);
+    }
+
+    /// With a step, the byte bound lets that much go at a sweep, the longest unused first.
+    #[test]
+    fn a_step_bounds_what_the_byte_bound_lets_go() {
+        let mut u = Unused { since: (0..10).map(|k| (k, f64::from(k))).collect(), step: Some(30), ..Default::default() };
+        let mut go = |bound| u.over_bytes(100.0, bound, 10.0, |_| 10).into_iter().map(|d| d.0).collect::<Vec<i32>>();
+        assert_eq!(go(0), [0, 1, 2]);
+        assert_eq!(go(60), [3], "no further than the bound");
+        assert!(go(60).is_empty());
+    }
+
+    /// Easing, a sweep lets the longest unused go a few at a time, down to a few.
+    #[test]
+    fn easing_lets_a_few_go_at_each_sweep() {
+        let mut u = Unused { ease: true, ..Default::default() };
+        let mut left: Vec<usize> = (0..400).collect();
+        let mut sizes = Vec::new();
+        for now in 0..4 {
+            let drop = u.sweep_timed(f64::from(now), left.iter().map(|&k| (k, false)), 300.0, 2048, |&k| Some(k as f64 - 400.0));
+            assert!(drop.iter().map(|d| d.0).eq(left.iter().copied().take(drop.len())), "the longest unused first");
+            left.drain(..drop.len());
+            sizes.push(drop.len());
+        }
+        assert_eq!(sizes, [128, 128, 16, 0]);
+    }
+
     /// #5134: a material wearing a set yields its legacy look's images too (the game's normal
     /// map, specular mask and height map, in no base slot while the set is on).
     #[test]
@@ -644,7 +849,7 @@ mod tests {
             parallax: Parallax::game(height.clone()),
             scripted_tint: None,
         });
-        let got: std::collections::HashSet<_> = material_images(&m).map(Handle::id).collect();
+        let got: bevy::platform::collections::HashSet<_> = material_images(&m).map(Handle::id).collect();
         for h in [&base, &orm, &set_n, &game_n, &mask, &height] {
             assert!(got.contains(&h.id()));
         }
@@ -734,17 +939,17 @@ mod tests {
     fn side_sweeps_follow_their_timer_and_every_trim_frame() {
         let mut since = 0.0;
         let mut t = TravelTrim::default();
-        assert!(!TravelTrim::sweep_due(&mut since, 0.5, Some(&t)));
-        assert!(!TravelTrim::sweep_due(&mut since, 0.5, None));
+        assert!(!TravelTrim::sweep_due(&mut since, 0.5, 0.0, Some(&t)));
+        assert!(!TravelTrim::sweep_due(&mut since, 0.5, 0.0, None));
         t.request("travel".into());
-        assert!(TravelTrim::sweep_due(&mut since, 0.01, Some(&t)), "asked: due at once");
-        assert_eq!(since, 0.0, "the timer starts over");
+        assert!(TravelTrim::sweep_due(&mut since, 0.01, 0.0, Some(&t)), "asked: due at once");
+        assert!((since - 1.01).abs() < 1e-5, "the timer goes on through a trim: {since}");
         t.next_pass();
         t.follow = Some(TrimTally { why: "travel".into(), before: GpuLedger::default(), dropped: [0; 4] });
-        assert!(TravelTrim::sweep_due(&mut since, 0.01, Some(&t)), "between the passes: due");
+        assert!(TravelTrim::sweep_due(&mut since, 0.01, 0.0, Some(&t)), "between the passes: due");
         t.next_pass();
-        assert!(!TravelTrim::sweep_due(&mut since, 0.01, Some(&t)), "done: the timer again");
-        assert!(TravelTrim::sweep_due(&mut since, SWEEP_SECS, None));
+        assert!(!TravelTrim::sweep_due(&mut since, 0.01, 0.0, Some(&t)), "done: the timer again");
+        assert!(TravelTrim::sweep_due(&mut since, SWEEP_SECS, 0.0, None));
     }
 
     /// #5439: a travel trim drops the unused textures whatever their age and at once (no
@@ -790,6 +995,42 @@ mod tests {
         world.run_system_once(release_unused).unwrap();
         assert_eq!(len(&world), 1);
         assert_eq!(world.resource::<GpuLedger>().textures_in_use, 0, "the ledger saw it go unused");
+    }
+
+    #[test]
+    fn borrowed_idle_models_reset_on_use_and_still_follow_every_limit() {
+        let keys: Vec<_> = (0..300).map(|i| format!("model-{i}")).collect();
+        let mut u = Unused::default();
+        let mut old = Unused::default();
+        for (t, a, b, secs, keep, ease) in [
+            (0.0, 0, 1, 60.0, 2048, false),
+            (1.0, 0, 2, 60.0, 2048, false),
+            (3.0, 1, 2, 60.0, 2048, false),
+            (5.0, 0, 2, 60.0, 2048, false),
+            (6.0, 0, 2, 60.0, 2048, false),
+            (7.0, 0, 3, 60.0, 2, false),
+            (66.0, 0, 1, 60.0, 2, false),
+            (70.0, 0, 300, 300.0, 2048, false),
+            (71.0, 0, 300, 300.0, 2048, true),
+            (74.0, 0, 0, 300.0, 2048, false),
+            (75.0, 0, 300, 0.0, 0, false),
+        ] {
+            u.ease = ease;
+            old.ease = ease;
+            let mut actual = u.sweep_idle(t, &keys[a..b], secs, keep);
+            let mut expected = old.sweep_timed(t, keys[a..b].iter().map(|k| (k.clone(), false)), secs, keep, |_| None);
+            if ease {
+                // Equal ages use the map's random tie order.
+                assert_eq!(actual.len(), EASE_STEP);
+                assert!(actual.iter().all(|(_, since)| *since == 70.0));
+                assert_eq!(u.len(), old.len());
+            } else {
+                actual.sort_by(|a, b| a.0.cmp(&b.0));
+                expected.sort_by(|a, b| a.0.cmp(&b.0));
+                assert_eq!(actual, expected);
+                assert_eq!(u.since, old.since);
+            }
+        }
     }
 
     #[test]
@@ -942,7 +1183,7 @@ mod tests {
         let mut meshes = Assets::<Mesh>::default();
         let (a, b) = (meshes.add(Mesh::from(Cuboid::default())), meshes.add(Mesh::from(Cuboid::default())));
         let drawn = a.clone();
-        let mut map = HashMap::from([(1, a), (2, b)]);
+        let mut map = bevy::platform::collections::HashMap::from([(1, a), (2, b)]);
         assert_eq!(retain_held(&mut map, 1), 1);
         assert!(map.contains_key(&1));
         drop(drawn);

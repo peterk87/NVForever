@@ -1,5 +1,6 @@
 //! `fnvtool world audio`: music and placed sounds (docs/spec-notes/audio.md).
 
+use fnv_sim::form::FormMap;
 use anyhow::{anyhow, Context};
 use fnv_esm::decode::formid_str;
 use fnv_esm::{LoadOrder, Schema};
@@ -141,7 +142,7 @@ pub fn audio(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex, cell: Option<&str
 }
 
 /// The whole load order: where the markers are and what they place.
-fn survey(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex, sounds: &std::collections::HashMap<FormId, fnv_combat::fx::Sound>, sound: &dyn Fn(Option<u32>) -> Value) -> Value {
+fn survey(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex, sounds: &FormMap<fnv_combat::fx::Sound>, sound: &dyn Fn(Option<u32>) -> Value) -> Value {
     let (mut cells_with_music, mut cells_with_space) = (0, 0);
     let mut music_types: BTreeMap<u32, usize> = BTreeMap::new();
     for &c in ix.cells.keys() {

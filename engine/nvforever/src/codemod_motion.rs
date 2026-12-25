@@ -12,7 +12,7 @@
 //!
 //! `nvf_play::codemod_p4a` holds the claims and runs `on-motion-prepare`.
 
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use bevy::prelude::*;

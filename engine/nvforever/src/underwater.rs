@@ -18,7 +18,7 @@ use fnv_world::cell_of;
 use fnv_world::sky::{Water, srgb_to_linear};
 use nvf_play::phys::PhysState;
 use nvf_play::sim::SimState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Whether the main camera is under water this frame (set by [`underwater_fog`], so in
 /// `PostUpdate`, where the app has the resource: the volumetric clouds are not drawn while it is).

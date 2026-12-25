@@ -2450,7 +2450,7 @@ pub(crate) mod tests {
     fn receivers_compose_with_the_reader_as_the_pipeline_does() {
         use bevy::asset::Assets;
         use bevy::shader::{ShaderCache, ShaderCacheSource, ShaderDefVal};
-        use std::collections::HashMap;
+        use bevy::platform::collections::HashMap;
         use wgpu::naga;
         struct Compiled(naga::Module);
         let mut cache: ShaderCache<Compiled, ()> = ShaderCache::new((), |_, source, _| {

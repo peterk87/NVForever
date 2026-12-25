@@ -82,6 +82,8 @@ import bevy_pbr::{
 @if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_sampling::{TerrainFootprint, TerrainTaps, terrain_sample_diffuse, terrain_sample_normal, terrain_world_normal};
 @if(TERRAIN_ANTI_TILING) import nvf_assets::terrain_pbr::{terrain_footprint, terrain_taps, terrain_pbr_begin, terrain_pbr_occlusion, terrain_base_diffuse, terrain_base_normal, terrain_base_textured, terrain_flip_y, terrain_back_face};
 @if(TERRAIN_ANTI_TILING && BINDLESS) import nvf_assets::terrain_pbr::{terrain_bindless_diffuse, terrain_bindless_normal};
+@if(TERRAIN_ANTI_TILING && TERRAIN_FAST_SHADER) import nvf_assets::terrain_pbr::{TerrainFastTaps, terrain_fast_taps, terrain_fast_base_diffuse, terrain_fast_base_normal, terrain_fast_sample_diffuse, terrain_fast_sample_normal};
+@if(TERRAIN_ANTI_TILING && TERRAIN_FAST_SHADER && BINDLESS) import nvf_assets::terrain_pbr::{terrain_fast_bindless_diffuse, terrain_fast_bindless_normal};
 // NVForever surface buffer, the general writer's encoding (#8634).
 @if(NVF_SURFACE_BUFFER) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_SOLID};
 
@@ -113,6 +115,10 @@ struct TerrainLayers {
     // the base's in depths_high.z.
     depths_low: vec4<f32>,
     depths_high: vec4<f32>,
+    // CPU-precomputed coarsest-mip Rec.709 linear luminance for global height blending
+    // (TERRAIN_PRECOMPUTED_REF): layers 0 to 3, then layers 4, 5 and base in ref_luma_high.z.
+    ref_luma_low: vec4<f32>,
+    ref_luma_high: vec4<f32>,
 }
 
 // The extension's index table (indices 50-70 of TerrainLayers' bindless attribute).
@@ -383,7 +389,7 @@ fn layer_normal_grad(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, 
     return textureSampleLevel(t, s, at.xy, at.z).rgb;
 }
 
-@if(TERRAIN_HEIGHT_BLEND) fn base_reference(instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, source: f32) -> vec3<f32> {
+@if(TERRAIN_HEIGHT_BLEND && !TERRAIN_PRECOMPUTED_REF) fn base_reference(instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, source: f32) -> vec3<f32> {
     @if(BINDLESS) {
         let slot = material_slot(instance_index);
         let t = material_indices[slot].base_color_texture;
@@ -395,7 +401,7 @@ fn layer_normal_grad(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, 
     }
 }
 
-@if(TERRAIN_HEIGHT_BLEND) fn layer_reference(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, source: f32) -> vec3<f32> {
+@if(TERRAIN_HEIGHT_BLEND && !TERRAIN_PRECOMPUTED_REF) fn layer_reference(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, source: f32) -> vec3<f32> {
     @if(BINDLESS) {
         let slot = material_slot(instance_index);
         let i = terrain_indices[slot];
@@ -416,6 +422,26 @@ fn layer_normal_grad(k: u32, instance_index: u32, uv: vec2<f32>, dx: vec2<f32>, 
         if k == 5u { return height_reference(diffuse5, pbr_bindings::base_color_sampler, uv, dx, dy, source); }
         return height_reference(diffuse0, pbr_bindings::base_color_sampler, uv, dx, dy, source);
     }
+}
+
+@if(TERRAIN_HEIGHT_BLEND && TERRAIN_PRECOMPUTED_REF) fn base_ref_luma(instance_index: u32) -> f32 {
+    @if(BINDLESS) return terrain_layers[terrain_indices[material_slot(instance_index)].layers].ref_luma_high.z;
+    @if(!BINDLESS) return terrain_layer_values.ref_luma_high.z;
+}
+
+@if(TERRAIN_HEIGHT_BLEND && TERRAIN_PRECOMPUTED_REF) fn layer_ref_luma(k: u32, instance_index: u32) -> f32 {
+    @if(BINDLESS) let l = terrain_layers[terrain_indices[material_slot(instance_index)].layers];
+    @if(!BINDLESS) let l = terrain_layer_values;
+    if k == 1u { return l.ref_luma_low.y; }
+    if k == 2u { return l.ref_luma_low.z; }
+    if k == 3u { return l.ref_luma_low.w; }
+    if k == 4u { return l.ref_luma_high.x; }
+    if k == 5u { return l.ref_luma_high.y; }
+    return l.ref_luma_low.x;
+}
+
+@if(TERRAIN_HEIGHT_BLEND && TERRAIN_PRECOMPUTED_REF) fn terrain_height_luma(texel: vec3<f32>, ref_luma: f32, gain: f32) -> f32 {
+    return clamp(gain * (dot(texel, vec3<f32>(0.2126, 0.7152, 0.0722)) - ref_luma), -0.25, 0.25);
 }
 
 // Parallax's reads and march [design, #3322]. Explicit levels only (the march loops and
@@ -814,6 +840,50 @@ const PARALLAX_RELIEF_STEPS: u32 = 4u;
     }
 }
 
+@if(TERRAIN_ANTI_TILING && TERRAIN_FAST_SHADER) fn layer_diffuse_fast(k: u32, instance_index: u32, taps: TerrainFastTaps, fp: TerrainFootprint) -> vec3<f32> {
+    @if(BINDLESS) {
+        let slot = material_slot(instance_index);
+        let i = terrain_indices[slot];
+        var t = i.diffuse0;
+        if k == 1u { t = i.diffuse1; }
+        if k == 2u { t = i.diffuse2; }
+        if k == 3u { t = i.diffuse3; }
+        if k == 4u { t = i.diffuse4; }
+        if k == 5u { t = i.diffuse5; }
+        return terrain_fast_bindless_diffuse(t, material_indices[slot].base_color_sampler, taps, fp);
+    }
+    @if(!BINDLESS) {
+        if k == 1u { return terrain_fast_sample_diffuse(diffuse1, pbr_bindings::base_color_sampler, taps, fp); }
+        if k == 2u { return terrain_fast_sample_diffuse(diffuse2, pbr_bindings::base_color_sampler, taps, fp); }
+        if k == 3u { return terrain_fast_sample_diffuse(diffuse3, pbr_bindings::base_color_sampler, taps, fp); }
+        if k == 4u { return terrain_fast_sample_diffuse(diffuse4, pbr_bindings::base_color_sampler, taps, fp); }
+        if k == 5u { return terrain_fast_sample_diffuse(diffuse5, pbr_bindings::base_color_sampler, taps, fp); }
+        return terrain_fast_sample_diffuse(diffuse0, pbr_bindings::base_color_sampler, taps, fp);
+    }
+}
+
+@if(TERRAIN_ANTI_TILING && TERRAIN_FAST_SHADER) fn layer_normal_fast(k: u32, instance_index: u32, taps: TerrainFastTaps, fp: TerrainFootprint, two_component: bool, flip_y: bool, norm_cut: f32) -> vec3<f32> {
+    @if(BINDLESS) {
+        let slot = material_slot(instance_index);
+        let i = terrain_indices[slot];
+        var t = i.normal0;
+        if k == 1u { t = i.normal1; }
+        if k == 2u { t = i.normal2; }
+        if k == 3u { t = i.normal3; }
+        if k == 4u { t = i.normal4; }
+        if k == 5u { t = i.normal5; }
+        return terrain_fast_bindless_normal(t, material_indices[slot].base_color_sampler, taps, fp, two_component, flip_y, norm_cut);
+    }
+    @if(!BINDLESS) {
+        if k == 1u { return terrain_fast_sample_normal(normal1, pbr_bindings::base_color_sampler, taps, fp, two_component, flip_y, norm_cut); }
+        if k == 2u { return terrain_fast_sample_normal(normal2, pbr_bindings::base_color_sampler, taps, fp, two_component, flip_y, norm_cut); }
+        if k == 3u { return terrain_fast_sample_normal(normal3, pbr_bindings::base_color_sampler, taps, fp, two_component, flip_y, norm_cut); }
+        if k == 4u { return terrain_fast_sample_normal(normal4, pbr_bindings::base_color_sampler, taps, fp, two_component, flip_y, norm_cut); }
+        if k == 5u { return terrain_fast_sample_normal(normal5, pbr_bindings::base_color_sampler, taps, fp, two_component, flip_y, norm_cut); }
+        return terrain_fast_sample_normal(normal0, pbr_bindings::base_color_sampler, taps, fp, two_component, flip_y, norm_cut);
+    }
+}
+
 @fragment
 fn fragment(
     vertex: VertexOutput,
@@ -917,13 +987,15 @@ fn fragment(
                 let parallax_base = terrain_base_diffuse(in.instance_index, parallax_standard.flags, parallax_plain_taps, parallax_plain_fp);
                 parallax_base_cached = parallax_base;
                 parallax_base_has_cached = true;
-                parallax_height[0] = terrain_height(parallax_base.rgb, base_reference(in.instance_index, parallax_plain_uv, height_dx, height_dy, parallax_params.z), parallax_params.y);
+                @if(TERRAIN_PRECOMPUTED_REF) parallax_height[0] = terrain_height_luma(parallax_base.rgb, base_ref_luma(in.instance_index), parallax_params.y);
+                @if(!TERRAIN_PRECOMPUTED_REF) parallax_height[0] = terrain_height(parallax_base.rgb, base_reference(in.instance_index, parallax_plain_uv, height_dx, height_dy, parallax_params.z), parallax_params.y);
             }
             for (var k = 0u; k < parallax_n; k += 1u) {
                 if parallax_w[k + 1u] > 0.0 {
                     let parallax_texel = layer_diffuse_antitiled(k, in.instance_index, parallax_plain_taps, parallax_plain_fp);
                     parallax_layer_cached[k] = parallax_texel;
-                    parallax_height[k + 1u] = terrain_height(parallax_texel.rgb, layer_reference(k, in.instance_index, parallax_plain_uv, height_dx, height_dy, parallax_params.z), parallax_params.y);
+                    @if(TERRAIN_PRECOMPUTED_REF) parallax_height[k + 1u] = terrain_height_luma(parallax_texel.rgb, layer_ref_luma(k, in.instance_index), parallax_params.y);
+                    @if(!TERRAIN_PRECOMPUTED_REF) parallax_height[k + 1u] = terrain_height(parallax_texel.rgb, layer_reference(k, in.instance_index, parallax_plain_uv, height_dx, height_dy, parallax_params.z), parallax_params.y);
                 }
             }
             parallax_w = terrain_height_weights(parallax_w, parallax_height, parallax_params.x);
@@ -1064,11 +1136,13 @@ fn fragment(
                 // use raw decoded colour before tint. A base without a texture is flat.
                 var height = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
                 if w[0] > 0.0 && (standard.flags & STANDARD_MATERIAL_FLAGS_BASE_COLOR_TEXTURE_BIT) != 0u {
-                    height[0] = terrain_height(base_raw.rgb, base_reference(in.instance_index, uv, height_dx, height_dy, params.z), params.y);
+                    @if(TERRAIN_PRECOMPUTED_REF) height[0] = terrain_height_luma(base_raw.rgb, base_ref_luma(in.instance_index), params.y);
+                    @if(!TERRAIN_PRECOMPUTED_REF) height[0] = terrain_height(base_raw.rgb, base_reference(in.instance_index, uv, height_dx, height_dy, params.z), params.y);
                 }
                 for (var k = 0u; k < n; k += 1u) {
                     if w[k + 1u] > 0.0 {
-                        height[k + 1u] = terrain_height(texels[k].rgb, layer_reference(k, in.instance_index, uv, height_dx, height_dy, params.z), params.y);
+                        @if(TERRAIN_PRECOMPUTED_REF) height[k + 1u] = terrain_height_luma(texels[k].rgb, layer_ref_luma(k, in.instance_index), params.y);
+                        @if(!TERRAIN_PRECOMPUTED_REF) height[k + 1u] = terrain_height(texels[k].rgb, layer_reference(k, in.instance_index, uv, height_dx, height_dy, params.z), params.y);
                     }
                 }
                 let f = terrain_height_weights(w, height, params.x);
@@ -1091,7 +1165,7 @@ fn fragment(
                 pbr_input.N = select(plain, normalize(normal), dot(normal, normal) > 1e-12);
             }
         }
-        @if(TERRAIN_ANTI_TILING) {
+        @if(TERRAIN_ANTI_TILING && !TERRAIN_FAST_SHADER) {
             // One set of taps for every texture of the fragment. The layers walked last to
             // first: a layer's ordered share is its painted share x what the later layers
             // leave (terrain_weights.wesl `terrain_ordered_shares`, the same products), so a
@@ -1132,10 +1206,14 @@ fn fragment(
                 let anti_params = height_params(in.instance_index);
                 var height = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
                 if w[0] != 0.0 && terrain_base_textured(flags) {
+                    @if(TERRAIN_PRECOMPUTED_REF) height[0] = terrain_height_luma(raw[0].rgb, base_ref_luma(in.instance_index), anti_params.y);
+                    @if(!TERRAIN_PRECOMPUTED_REF)
                     height[0] = terrain_height(raw[0].rgb, base_reference(in.instance_index, vec2(0.5), vec2(0.0), vec2(0.0), 0.0), anti_params.y);
                 }
                 for (var k = 0u; k < n; k += 1u) {
                     if w[k + 1u] != 0.0 {
+                        @if(TERRAIN_PRECOMPUTED_REF) height[k + 1u] = terrain_height_luma(raw[k + 1u].rgb, layer_ref_luma(k, in.instance_index), anti_params.y);
+                        @if(!TERRAIN_PRECOMPUTED_REF)
                         height[k + 1u] = terrain_height(raw[k + 1u].rgb, layer_reference(k, in.instance_index, vec2(0.5), vec2(0.0), vec2(0.0), 0.0), anti_params.y);
                     }
                 }
@@ -1195,6 +1273,85 @@ fn fragment(
                     var layer_n = plain;
                     @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
                         layer_n = terrain_world_normal(tbn, layer_normal_antitiled(k, in.instance_index, taps, fp, layer_two_component(counts.y, k), terrain_flip_y(flags)), false);
+                    }
+                    normal_sum += f[k + 1u] * layer_n;
+                }
+            }
+            let n_pre = pbr_input.N;
+            pbr_input.material.base_color = vec4(colour_sum, 1.0);
+            pbr_input.N = select(plain, normalize(normal_sum), dot(normal_sum, normal_sum) > 1e-12);
+            pbr_input = terrain_pbr_occlusion(pbr_input, n_pre);
+        }
+        @if(TERRAIN_ANTI_TILING && TERRAIN_FAST_SHADER) {
+            // VGPR-trimmed anti-tiling + continuous far-tier Hex3 tap reduction:
+            // - Compact (cos, sin) tap rotation (`TerrainFastTaps`) and `array<vec3<f32>, 7>`
+            //   diffuse cache save 13+ VGPRs live across loops.
+            // - Inside 2560 u (all near 4 x 4 cells), faint threshold is exact 1/256 and
+            //   norm_cut is 0.0 -> identical Hex3 blend to the legacy path.
+            // - Across 2560..4608 u, faint threshold ramps smoothly to 0.15 (diffuse) and
+            //   norm_cut to 0.25 (normals): C0 continuous (zero Voronoi seams) while dropping
+            //   far minor taps to ~1 tap/layer.
+            let fast_dist = length(view.world_position.xyz - in.world_position.xyz);
+            let fast_far_t = smoothstep(2560.0, 4608.0, fast_dist);
+            let fast_faint = mix(0.00390625, 0.15, fast_far_t);
+            let fast_norm_cut = 0.25 * fast_far_t;
+            let fast_taps = terrain_fast_taps(fp.uv, fast_faint);
+            let n = min(counts.x, 6u);
+            let flags = standard.flags;
+            let tinted = tint * standard.base_color.rgb;
+            let flip_y = terrain_flip_y(flags);
+            var raw = array<vec3<f32>, 7>(vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0), vec3(0.0));
+            var w = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            @if(TERRAIN_HEIGHT_BLEND) let anti_params = height_params(in.instance_index);
+            @if(TERRAIN_HEIGHT_BLEND) var height = array<f32, 7>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+            var remaining = 1.0;
+            for (var i = i32(n) - 1; i >= 0; i -= 1) {
+                if remaining == 0.0 {
+                    break;
+                }
+                let k = u32(i);
+                let o = saturate(opacity[k]);
+                if o == 0.0 {
+                    continue;
+                }
+                let rgb = layer_diffuse_fast(k, in.instance_index, fast_taps, fp);
+                raw[k + 1u] = rgb;
+                w[k + 1u] = o * remaining;
+                remaining *= 1.0 - o;
+                @if(TERRAIN_HEIGHT_BLEND && TERRAIN_PRECOMPUTED_REF) {
+                    height[k + 1u] = terrain_height_luma(rgb, layer_ref_luma(k, in.instance_index), anti_params.y);
+                }
+                @if(TERRAIN_HEIGHT_BLEND && !TERRAIN_PRECOMPUTED_REF) {
+                    height[k + 1u] = terrain_height(rgb, layer_reference(k, in.instance_index, vec2(0.5), vec2(0.0), vec2(0.0), 0.0), anti_params.y);
+                }
+            }
+            w[0] = remaining;
+            if w[0] != 0.0 {
+                let base_rgb = terrain_fast_base_diffuse(in.instance_index, flags, fast_taps, fp);
+                raw[0] = base_rgb;
+                @if(TERRAIN_HEIGHT_BLEND) if terrain_base_textured(flags) {
+                    @if(TERRAIN_PRECOMPUTED_REF) height[0] = terrain_height_luma(base_rgb, base_ref_luma(in.instance_index), anti_params.y);
+                    @if(!TERRAIN_PRECOMPUTED_REF) height[0] = terrain_height(base_rgb, base_reference(in.instance_index, vec2(0.5), vec2(0.0), vec2(0.0), 0.0), anti_params.y);
+                }
+            }
+            var f = w;
+            @if(TERRAIN_HEIGHT_BLEND) f = terrain_height_weights(w, height, anti_params.x);
+            var colour_sum = vec3(0.0);
+            var normal_sum = vec3(0.0);
+            if f[0] != 0.0 {
+                colour_sum += f[0] * raw[0] * tinted;
+                var base_n = plain;
+                @if(VERTEX_TANGENTS && STANDARD_MATERIAL_NORMAL_MAP) {
+                    base_n = terrain_world_normal(tbn, terrain_fast_base_normal(in.instance_index, flags, fast_taps, fp, fast_norm_cut), terrain_back_face(pbr_input, is_front));
+                }
+                normal_sum += f[0] * base_n;
+            }
+            for (var k = 0u; k < n; k += 1u) {
+                if f[k + 1u] != 0.0 {
+                    colour_sum += f[k + 1u] * raw[k + 1u] * tinted;
+                    var layer_n = plain;
+                    @if(VERTEX_TANGENTS) if (counts.y & (1u << k)) != 0u {
+                        layer_n = terrain_world_normal(tbn, layer_normal_fast(k, in.instance_index, fast_taps, fp, layer_two_component(counts.y, k), flip_y, fast_norm_cut), false);
                     }
                     normal_sum += f[k + 1u] * layer_n;
                 }
@@ -1277,7 +1434,8 @@ fn fragment(
     }
     // Bevy's ambient specular out again in display-value mode, as in nif_material.wesl
     // (the game's ambient light is a flat colour; highlights come from lights).
-    @if(!NVF_PHYSICAL_PBR) {
+    // When NVF_NO_AMBIENT_SPEC is active, apply_pbr_lighting skips adding it in the first place.
+    @if(!NVF_PHYSICAL_PBR && !NVF_NO_AMBIENT_SPEC) {
         let m = pbr_input.material;
         let F0 = calculate_F0(m.base_color.rgb, m.metallic, m.reflectance);
         let NdotV = max(dot(pbr_input.N, pbr_input.V), 0.0001);

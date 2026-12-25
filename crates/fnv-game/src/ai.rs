@@ -13,11 +13,42 @@
 //!   layer's work.
 
 use crate::functions;
-use crate::game::Game;
+use crate::game::{Game, PackageEndsSeen};
 use crate::package::{flags, Clock, Day, LocationKind, PackageCheck, PackageDef, TargetKind};
 use crate::trace::EventKind;
 use fnv_sim::FormId;
 use std::collections::BTreeSet;
+
+impl Game<'_> {
+    fn package_actor_kind(&self, r: FormId) -> bool {
+        self.world.placed.is_placed_actor(r)
+            || (r >= FormId::FIRST_DYNAMIC && self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(self.world.forms, s.base)))
+    }
+
+    /// Whether the periodic choice covers `r`, which runs a package, though its cell may be
+    /// unloaded ([`Game::package_actors`]).
+    pub(crate) fn package_scan_covers(&self, r: FormId) -> bool {
+        self.package_actor_kind(r) && !self.unloaded_without_low_level(r)
+    }
+
+    /// Who the periodic scan goes through, in FormID order, each once: the actors of the
+    /// loaded cells, and everyone else that runs a package with `true`, which
+    /// [`Game::package_scan_covers`] is still to be asked of. Hundreds on a long game, of
+    /// which a scan does something for a handful: asking it of all of them first was most of
+    /// the scan [measured: 0.3 ms four times a second on a test machine].
+    pub(crate) fn package_scan_list(&self) -> Vec<(FormId, bool)> {
+        let loaded = self.loaded_actor_list();
+        let mut list: Vec<(FormId, bool)> = loaded.into_iter().map(|r| (r, false)).collect();
+        let loaded = list.len();
+        self.for_packaged(|r, _| list.push((r, true)));
+        if loaded > 0 {
+            // Two runs in order.
+            list.sort();
+            list.dedup_by_key(|(r, _)| *r);
+        }
+        list
+    }
+}
 
 /// A script's write that moves GameHour by more than this many game hours on the clock
 /// face ([`clock_face_hours`]) is a jump of the clock: the engine has every actor choose
@@ -100,8 +131,30 @@ pub enum SandboxPhase {
     GotUp,
 }
 
+/// Authored door IDs in placement order, only for cells used by package door flags.
+/// Keep the borrowed inputs themselves so a replacement table cannot reuse an old
+/// address. Lock state, its source and the actor's cell are always read live.
+#[derive(Default)]
+pub(crate) struct PackageDoorLists<'a> {
+    source: Option<(&'a crate::data::GameData, &'a fnv_sim::RefTable)>,
+    cells: fnv_sim::form::FormMap<Vec<FormId>>,
+}
+
 /// The least time between two scans for actors whose choice is due, in seconds.
 const SCAN_STEP: f64 = 0.25;
+
+/// When the periodic scan runs ([`Game::tick_packages`]): the host may have it miss the frames
+/// its physics steps in ([`Game::note_step_frame`]). Not saved.
+#[derive(Default)]
+pub(crate) struct ScanFrames {
+    /// Physics stepped in this frame and does not in the next.
+    better_next: bool,
+    /// A scan put off to this frame: when it was due.
+    put_off: Option<f64>,
+    /// Scans, and those a frame later, since [`Game::take_package_scans`].
+    scans: u32,
+    later: u32,
+}
 
 impl<'a> Game<'a> {
     /// The AI package list of an actor reference: its base form's `PKID` list, or its
@@ -544,9 +597,27 @@ impl<'a> Game<'a> {
         }
         let Some(cell) = self.cell_of(actor) else { return 0 };
         let placed = self.world.placed;
-        let doors: Vec<FormId> = placed.by_cell.get(&cell).into_iter().flatten().copied().filter(|r| data.sig(placed.get(*r).map_or(FormId(0), |p| p.base)).as_ref() == Some(b"DOOR")).collect();
+        let Some(ids) = placed.by_cell.get(&cell) else { return 0 };
+        let collect = || {
+            ids.iter()
+                .copied()
+                .filter(|r| data.sig(placed.get(*r).map_or(FormId(0), |p| p.base)).as_ref() == Some(b"DOOR"))
+                .collect::<Vec<_>>()
+        };
+        let uncached;
+        let doors = if self.use_script_cache() {
+            let lists = &mut self.package_door_lists;
+            if !lists.source.is_some_and(|(d, p)| std::ptr::eq(d, data) && std::ptr::eq(p, placed)) {
+                lists.cells.clear();
+                lists.source = Some((data, placed));
+            }
+            lists.cells.entry(cell).or_insert_with(collect).as_slice()
+        } else {
+            uncached = collect();
+            uncached.as_slice()
+        };
         let mut changed = 0;
-        for d in doors {
+        for &d in doors {
             let Some(l) = self.world.lock_of(d) else { continue };
             if locks && !l.locked {
                 // The source, as `World::unlock` does; `World::lock` itself writes the
@@ -848,6 +919,17 @@ impl<'a> Game<'a> {
         if self.in_player_conversation(actor) {
             return false;
         }
+        // Read first: `get_mut` marks the extras changed (a new `extra.rev`), and this is
+        // asked for every actor every AI step, which threw away every cache keyed on it.
+        if !self.extra.get(&actor).is_some_and(|e| e.ai_reset) {
+            // The effects' sync reads what its key does not hold (a perk's conditions: a
+            // global, a need) and was kept current by those writes alone: it still runs,
+            // for those whose perks it asks.
+            if let Some(synced) = self.effects_sync_cache.as_mut() {
+                synced.ask_again();
+            }
+            return false;
+        }
         self.extra.get_mut(&actor).is_some_and(|e| std::mem::take(&mut e.ai_reset))
     }
 
@@ -978,29 +1060,46 @@ impl<'a> Game<'a> {
     /// ([`Game::in_package_talk`], #9508).
     pub fn end_timed_packages(&mut self) {
         self.finish_package_talks();
-        self.extra.refresh_index();
-        if self.extra.index.package_ends.is_empty() {
-            return;
-        }
+        let use_cache = self.use_script_cache();
         let now = self.world.calendar().map(|c| c.days_passed as f64).unwrap_or(0.0);
-        let mut due = Vec::new();
-        let mut stale = Vec::new();
-        for &a in &self.extra.index.package_ends {
-            match self.extra.get(&a).and_then(|e| e.package_ends.map(|(p, until)| (e.current_package, p, until))) {
-                Some((curr, p, until)) if curr == Some(p) => {
-                    if now >= until {
-                        due.push(a);
+        self.extra.refresh_index();
+        // While nobody's end, package or goal changes and no other end is due, the last look at
+        // them all stands. (A made package may be edited: whether it has a goal is asked.)
+        let of = (self.extra.index.package_ends_rev, self.toggles.actors_ai_off);
+        let stands = |g: &Self, seen: &PackageEndsSeen| {
+            seen.of == of && seen.from <= now && now < seen.until && seen.run_on.iter().all(|p| g.package_has_done_state(*p))
+        };
+        let seen = self.package_ends_seen.take().filter(|seen| stands(self, seen));
+        let seen = seen.unwrap_or_else(|| {
+            let mut seen = PackageEndsSeen { of, from: now, until: f64::INFINITY, ..PackageEndsSeen::default() };
+            let mut stale = Vec::new();
+            for (&a, end) in &self.extra.index.package_ends {
+                if end.current != Some(end.package) {
+                    stale.push(a);
+                } else if now < end.until {
+                    seen.until = seen.until.min(end.until);
+                } else {
+                    // The loop below would find out that there is nothing to do for this one.
+                    let runs_on = use_cache && end.runs_on && !of.1 && self.package_has_done_state(end.package);
+                    if runs_on && !seen.run_on.contains(&end.package) {
+                        seen.run_on.push(end.package);
                     }
+                    seen.due.push((a, runs_on));
                 }
-                _ => stale.push(a),
             }
-        }
-        for a in stale {
-            if let Some(e) = self.extra.get_mut(&a) {
-                e.package_ends = None;
+            for a in stale {
+                if let Some(e) = self.extra.get_mut(&a) {
+                    e.package_ends = None;
+                }
             }
-        }
-        for a in due {
+            seen
+        });
+        let mut ended = false;
+        for &(a, runs_on) in &seen.due {
+            // A script that ran for one before it may have changed what holds this one.
+            if runs_on && !ended {
+                continue;
+            }
             if self.extra.get(&a).is_some_and(|e| e.dead) || self.ai_off(a) {
                 self.extra.entry(a).or_default().package_ends = None;
                 continue;
@@ -1015,7 +1114,9 @@ impl<'a> Game<'a> {
                         // Not a package that runs on past its time until its goal is met.
                         let p = self.extra.get(&a).and_then(|e| e.current_package);
                         let runs_on = p.is_none_or(|p| self.package_has_done_state(p)) && self.extra.get(&a).is_some_and(|e| !e.package_goal_met);
-                        self.extra.entry(a).or_default().continuing_pc_near |= !runs_on;
+                        if !runs_on && !self.extra.get(&a).is_some_and(|e| e.continuing_pc_near) {
+                            self.extra.entry(a).or_default().continuing_pc_near = true;
+                        }
                         continue;
                     }
                     Some(_) => continue,
@@ -1035,6 +1136,7 @@ impl<'a> Game<'a> {
             if done_state && self.extra.get(&a).is_some_and(|e| e.package_ends_by_schedule && !e.package_goal_met) {
                 continue;
             }
+            ended = true;
             let e = self.extra.entry(a).or_default();
             e.package_ends = None;
             // Its time is up: the duration ends it, with no further hold
@@ -1085,6 +1187,8 @@ impl<'a> Game<'a> {
             }
             self.set_package(a, Some(next));
         }
+        // An end that this changed is another `package_ends_rev`.
+        self.package_ends_seen = use_cache.then_some(seen);
     }
 
     /// Finish a discontinuous move after placement succeeded (MoveTo, a follower
@@ -1233,7 +1337,11 @@ impl<'a> Game<'a> {
     /// combat as placed actors do.
     pub fn created_actors(&self) -> Vec<FormId> {
         let forms = self.world.forms;
-        self.world.created().filter(|(_, s)| !s.deleted() && is_actor_base(forms, s.base)).map(|(id, _)| id).collect()
+        if self.use_script_cache() {
+            self.world.actor_created().filter(|(_, s)| !s.deleted() && is_actor_base(forms, s.base)).map(|(id, _)| id).collect()
+        } else {
+            self.world.created().filter(|(_, s)| !s.deleted() && is_actor_base(forms, s.base)).map(|(id, _)| id).collect()
+        }
     }
 
     /// Placed actors whose packages the periodic choice covers: those in loaded cells
@@ -1242,13 +1350,67 @@ impl<'a> Game<'a> {
     /// actors it has started; observed: actors in unloaded interiors changed package at
     /// their schedule, together, ai-observer.md §7].
     pub fn package_actors(&self) -> BTreeSet<FormId> {
+        // From a sorted list the set is built in one pass, not by an insert per actor.
+        self.package_actor_list_if(|_, _| true).into_iter().collect()
+    }
+
+    /// [`Game::package_actors`] as a list in FormID order, each actor once, but of those
+    /// outside the loaded cells only the ones that pass `keep(reference,
+    /// weapon_mods_rolled)`. Never filter the loaded group.
+    pub(crate) fn package_actor_list_if(&self, keep: impl Fn(FormId, bool) -> bool) -> Vec<FormId> {
+        let mut list = self.loaded_actor_list();
+        let loaded = list.len();
+        // A created actor that runs a package stays covered once its cell unloads, as a
+        // placed one does (#7046). Unloaded actors flagged No Low Level Processing are
+        // left out until their cell loads (`Game::unloaded_without_low_level`, #7417).
+        self.for_packaged(|r, rolled| {
+            if keep(r, rolled) && self.package_scan_covers(r) {
+                list.push(r);
+            }
+        });
+        // Two runs in FormID order; an actor of a loaded cell that runs a package is in both.
+        if loaded > 0 {
+            list.sort_unstable();
+            list.dedup();
+        }
+        list
+    }
+
+    /// [`Game::package_actors`] that are in a loaded cell, in FormID order.
+    pub(crate) fn loaded_package_actors(&self) -> Vec<FormId> {
+        self.package_actor_list_if(|r, _| self.cell_of(r).is_some_and(|c| self.loaded_cells.contains(&c)))
+    }
+
+    /// The actors that run a package, in FormID order, with whether their weapon mods are
+    /// rolled. The extras' index lists them without a walk over every reference's extras
+    /// (thousands on a long save, most of them no actor's); it answers only while it stands
+    /// for every write (`ExtraState::packaged_refs`), else the extras are read as before.
+    fn for_packaged(&self, mut each: impl FnMut(FormId, bool)) {
+        match self.extra.packaged_refs().filter(|_| self.use_script_cache()) {
+            Some(packaged) => packaged.iter().for_each(|(&r, &rolled)| each(r, rolled)),
+            None => self.extra.iter().filter(|(_, e)| e.current_package.is_some()).for_each(|(&r, e)| each(r, e.npc_weapon_mods_rolled)),
+        }
+    }
+
+    /// The placed and created actors that are in a loaded cell now, in FormID order.
+    fn loaded_actor_list(&self) -> Vec<FormId> {
         let placed = self.world.placed;
-        let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+        let is_actor = |r: &FormId| placed.is_placed_actor(*r);
         let mut out: BTreeSet<FormId> = BTreeSet::new();
         for c in &self.loaded_cells {
-            out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
+            if let Some(actors) = placed.fast_actors_in_cell(*c) {
+                out.extend(actors.iter().copied());
+            } else {
+                out.extend(placed.by_cell.get(c).into_iter().flatten().filter(|r| is_actor(r)));
+            }
         }
-        out.extend(self.moved_in(&self.loaded_cells).into_iter().filter(is_actor));
+        if self.use_script_cache() {
+            let mut moved = Vec::new();
+            self.moved_in_cells(&self.loaded_cells, &mut moved);
+            out.extend(moved.into_iter().filter(|r| is_actor(r)));
+        } else {
+            out.extend(self.moved_in(&self.loaded_cells).into_iter().filter(is_actor));
+        }
         // Actors scripts created (PlaceAtMe) choose packages as placed ones do: those
         // in the loaded cells, from the world's index by cell rather than every
         // reference ever created (`Game::created_actors`, deleted ones included; #1992).
@@ -1261,28 +1423,7 @@ impl<'a> Game<'a> {
             r >= FormId::FIRST_DYNAMIC && self.world.peek(r).is_some_and(|s| !s.deleted() && is_actor_base(forms, s.base))
         }));
         out.retain(|r| self.cell_of(*r).is_some_and(|c| self.loaded_cells.contains(&c)));
-        // A created actor that runs a package stays covered once its cell unloads, as a
-        // placed one does (#7046). Unloaded actors flagged No Low Level Processing are
-        // left out until their cell loads (`Game::unloaded_without_low_level`, #7417).
-        let runs = |r: &FormId| is_actor(r) || (*r >= FormId::FIRST_DYNAMIC && self.world.peek(*r).is_some_and(|s| !s.deleted() && is_actor_base(forms, s.base)));
-        out.extend(self.running_package_actors(runs).into_iter().filter(|r| !self.unloaded_without_low_level(*r)));
-        out
-    }
-
-    /// The placed actors running a package (`RefExtra::current_package`), loaded or not:
-    /// from the lazy `ExtraIndex` and the writes it has not taken yet, not a walk over
-    /// every reference a playthrough touched (#1992) [design].
-    fn running_package_actors(&self, is_actor: impl Fn(&FormId) -> bool) -> Vec<FormId> {
-        if self.extra.index.initialized {
-            // The index is exact for every reference but those written since it was
-            // last brought up to date: only those are read again.
-            let dirty = self.extra.dirty_refs();
-            let mut out: Vec<FormId> = self.extra.index.packaged.iter().copied().filter(|r| !dirty.contains(r) && is_actor(r)).collect();
-            out.extend(dirty.iter().copied().filter(|r| is_actor(r) && self.extra.get(r).is_some_and(|e| e.current_package.is_some())));
-            out
-        } else {
-            self.extra.iter().filter(|(r, e)| e.current_package.is_some() && is_actor(r)).map(|(r, _)| *r).collect()
-        }
+        out.into_iter().collect()
     }
 
     /// What bears on `actor`'s package choice besides its packages, in words for a log
@@ -1329,6 +1470,19 @@ impl<'a> Game<'a> {
         }
     }
 
+    /// The host's word on this frame, before its tick: the frame has a physics step in it and
+    /// the next will not (`better_next`), so the periodic package scan had better wait for that
+    /// one. It waits one frame at most, and the scans after it keep the times they would have
+    /// had [design: a scan and a step in one frame add up to a longer one].
+    pub fn note_step_frame(&mut self, better_next: bool) {
+        self.package_scan.better_next = better_next;
+    }
+
+    /// Package scans since the last call, and how many of them ran a frame later.
+    pub fn take_package_scans(&mut self) -> (u32, u32) {
+        (std::mem::take(&mut self.package_scan.scans), std::mem::take(&mut self.package_scan.later))
+    }
+
     /// The periodic package choice, from [`Game::tick`]: every actor chooses when it is
     /// first seen and then every `package_interval` seconds. Actors do not all choose
     /// in the same frame: each has a fixed phase within the interval, from its FormID
@@ -1339,17 +1493,54 @@ impl<'a> Game<'a> {
         if self.time < self.package_scan_due {
             return;
         }
-        let now = self.time;
+        // In a frame physics steps in, the scan waits for the next one ([`Game::note_step_frame`]);
+        // not one asked for at once (due 0: the start, cells that have just loaded).
+        let asked = self.package_scan_due <= 0.0;
+        let put_off = self.package_scan.put_off.take();
+        if std::mem::take(&mut self.package_scan.better_next) && put_off.is_none() && !asked {
+            self.package_scan.put_off = Some(self.time);
+            return;
+        }
+        self.package_scan.scans += 1;
+        self.package_scan.later += u32::from(put_off.is_some());
+        // One that waited goes by the time it was put off at: the same actors have their turn,
+        // in the same order, and every turn and scan after it falls where it would have.
+        let now = put_off.unwrap_or(self.time);
         let mut next = now + interval;
-        for a in self.package_actors() {
-            if !self.present(a) || self.extra.get(&a).is_some_and(|e| e.dead) || self.ai_off(a) {
+        // So that the index lists the actors that run a package (`Game::for_packaged`).
+        if self.use_script_cache() {
+            self.extra.refresh_index();
+        }
+        let scan = crate::package_turns::Turns::clock();
+        let list = self.package_scan_list();
+        let actors = list.len();
+        for (a, unasked) in list {
+            // Nothing to do for it but wait (`crate::package_turns`): not read.
+            if self.package_turn_waits(a, now, next) || (unasked && !self.package_scan_covers(a)) {
                 continue;
             }
-            // An actor walking into a loaded cell for the first time dresses as one loaded
-            // there (`Game::outfit_loaded_actors`).
-            let _ = self.world.outfit(a);
-            self.maybe_apply_npc_weapon_mods(a);
-            let due = match self.extra.get(&a).and_then(|e| e.package_due) {
+            // The same three tests as before, the cheap ones first: a third of the list is
+            // dead on a long game, and `present` walks the enable parents.
+            // Earlier actors can run package scripts: this actor's flags are read at its turn.
+            let (dead, ai_off, rolled, mut stored) = self.extra.get(&a).map_or((false, false, false, None), |e| {
+                (e.dead, e.ai_off, e.npc_weapon_mods_rolled, e.package_due)
+            });
+            if dead || ai_off || self.toggles.actors_ai_off || !self.present(a) {
+                continue;
+            }
+            if self.needs_package_outfit(a, rolled) {
+                self.outfit_package_actor(a);
+                stored = self.extra.get(&a).and_then(|e| e.package_due);
+            }
+            // Seen before and its turn not come: nothing runs for it in this scan, and the
+            // turn just read is the one to keep. Preserve the revision change, but
+            // skip the map entry and the index work for a value we already have.
+            if let Some(d) = stored.filter(|d| now < *d) {
+                self.extra.touch_waiting_package();
+                next = next.min(d);
+                continue;
+            }
+            let due = match stored {
                 Some(d) => d,
                 None => {
                     // First sight: choose now, then keep to the actor's phase.
@@ -1372,6 +1563,7 @@ impl<'a> Game<'a> {
             next = next.min(due);
         }
         self.package_scan_due = next.max(now + SCAN_STEP);
+        self.package_turns.scanned(scan, actors);
     }
 }
 
@@ -1379,4 +1571,113 @@ impl<'a> Game<'a> {
 /// LVLC), whose placed reference stands for one of its entries (`crate::templates`).
 pub fn is_actor_base(forms: &fnv_sim::FormStore, base: FormId) -> bool {
     matches!(forms.sig(base), Some(s) if [b"NPC_", b"CREA", b"LVLN", b"LVLC"].contains(&&s))
+}
+
+#[cfg(test)]
+mod scan_frame_tests {
+    use super::*;
+    use crate::data::{ActorDef, GameData};
+    use crate::game::GameConfig;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormStore, RefTable, SimConfig, World};
+
+    fn no_plugins() -> (GameData, FormStore, RefTable) {
+        let plugins: &[Plugin] = &[];
+        let lo = LoadOrder::new(plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let (forms, refs) = (FormStore::build(&lo, &schema), RefTable::build(&lo, &schema));
+        let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        (data, forms, refs)
+    }
+
+    /// A minute of 100 fps frames over a 60 Hz physics step, 40 actors choosing a package every
+    /// 2 s; `hint`: the host says which frames step. Each choice (who, the frame), every actor's
+    /// next turn at the end, and how many scans met a step that the next frame would have spared them.
+    #[allow(clippy::type_complexity)]
+    fn minute(hint: bool) -> (Vec<(FormId, u32)>, Vec<Option<u64>>, u32, (u32, u32)) {
+        let (mut data, mut forms, refs) = no_plugins();
+        let (cell, package, base) = (FormId(0x8001), FormId(0x8002), FormId(0x8003));
+        data.package_defs.insert(package, PackageDef::default());
+        data.actors.insert(base, ActorDef { packages: vec![package], ..Default::default() });
+        data.sigs.insert(base, *b"NPC_");
+        forms.sigs.insert(base, *b"NPC_");
+        let cfg = GameConfig { package_interval: Some(2.0), ..Default::default() };
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+        g.loaded_cells.insert(cell);
+        let actors: Vec<FormId> = (0..40).map(|_| g.create_at(base, Some(cell), [0.0; 3], [0.0; 3]).unwrap()).collect();
+        let (dt, step) = (0.01, 1.0 / 60.0);
+        let (mut left, mut met, mut seen, mut scans) = (0.0, 0, 0, 0);
+        let mut chosen = Vec::new();
+        g.time = 1.0;
+        for frame in 0..6000u32 {
+            g.time += dt;
+            left += dt;
+            let stepped = left >= step;
+            if stepped {
+                left -= step;
+            }
+            let better_next = stepped && left + dt < step;
+            if hint {
+                g.note_step_frame(better_next);
+            }
+            // Everybody chooses anew at its turn, so that each choice is an event.
+            for a in &actors {
+                g.extra.entry(*a).or_default().current_package = None;
+            }
+            g.tick_packages();
+            if g.package_scan.scans > scans {
+                scans = g.package_scan.scans;
+                met += u32::from(better_next);
+            }
+            chosen.extend(g.events[seen..].iter().filter_map(|e| match e.kind {
+                EventKind::PackageChosen { actor, package: Some(_) } => Some((actor, frame)),
+                _ => None,
+            }));
+            seen = g.events.len();
+        }
+        let turns = actors.iter().map(|a| g.extra.get(a).and_then(|e| e.package_due).map(f64::to_bits)).collect();
+        (chosen, turns, met, g.take_package_scans())
+    }
+
+    /// Scans that miss the physics steps choose for the same actors in the same order, each at
+    /// most one frame later, as often, and leave every turn where it was.
+    #[test]
+    fn a_scan_that_misses_a_physics_step_chooses_the_same_one_frame_later() {
+        let (before, turns, met, (scans, later)) = minute(false);
+        assert_eq!(later, 0, "without the host's word nothing moves");
+        assert!(before.len() > 1000 && scans > 100, "{} choices in {scans} scans", before.len());
+        let (after, turns_after, met_after, (scans_after, later)) = minute(true);
+        let who = |c: &[(FormId, u32)]| c.iter().map(|c| c.0).collect::<Vec<_>>();
+        assert_eq!(who(&after), who(&before));
+        assert!(before.iter().zip(&after).all(|(b, a)| a.1 == b.1 || a.1 == b.1 + 1));
+        assert_eq!(turns_after, turns);
+        assert!(scans_after.abs_diff(scans) <= 1, "{scans_after} scans, {scans} before");
+        // (The first scan is asked for at once.)
+        assert!(later > 0 && met_after <= 1 && met > 20, "{met_after} scans met a step for nothing, {met} before");
+    }
+
+    /// A scan asked for at once (cells that have just loaded) does not wait.
+    #[test]
+    fn a_scan_asked_for_at_once_does_not_wait() {
+        let (data, forms, refs) = no_plugins();
+        let cfg = GameConfig { package_interval: Some(10.0), ..Default::default() };
+        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+        g.time = 1.0;
+        g.note_step_frame(true);
+        g.tick_packages();
+        assert_eq!((g.take_package_scans(), g.package_scan_due), ((1, 0), 11.0));
+        g.time = 11.0;
+        g.note_step_frame(true);
+        g.tick_packages();
+        assert_eq!(g.take_package_scans(), (0, 0), "a periodic one does");
+        g.package_scan_due = 0.0;
+        g.time = 11.01;
+        g.note_step_frame(true);
+        g.tick_packages();
+        assert_eq!(g.take_package_scans(), (1, 1), "never twice");
+    }
 }

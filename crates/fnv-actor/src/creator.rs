@@ -13,7 +13,8 @@
 //! §4.3) and moves the own values only; its range is the authored faces' spread along it
 //! ([`spread`]).
 
-use std::collections::{BTreeMap, HashMap};
+use fnv_sim::form::FormMap;
+use std::collections::BTreeMap;
 
 use fnv_sim::FormId;
 use rand_core::RngCore;
@@ -264,7 +265,7 @@ impl Creator {
             Some(Err(e)) => (Vec::new(), Some(format!("{CTL_PATH}: {e}"))),
             None => (Vec::new(), Some(format!("{CTL_PATH}: not found"))),
         };
-        let races: HashMap<FormId, [Option<FaceGen>; 2]> = forms.races.iter().map(|(&id, r)| (id, r.facegen.clone())).collect();
+        let races: FormMap<[Option<FaceGen>; 2]> = forms.races.iter().map(|(&id, r)| (id, r.facegen.clone())).collect();
         let per_sex = |female: bool| {
             let mut s = base.clone();
             spread(&mut s, &catalogue.drawn_faces(female, &races));
@@ -486,7 +487,7 @@ impl Catalogue {
     }
 
     /// Own + race values of the authored faces of one sex, for [`spread`].
-    pub fn drawn_faces(&self, female: bool, races: &HashMap<FormId, [Option<FaceGen>; 2]>) -> Vec<FaceGen> {
+    pub fn drawn_faces(&self, female: bool, races: &FormMap<[Option<FaceGen>; 2]>) -> Vec<FaceGen> {
         let sex = usize::from(female);
         self.faces
             .iter()

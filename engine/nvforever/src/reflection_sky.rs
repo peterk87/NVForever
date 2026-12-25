@@ -1709,7 +1709,7 @@ impl Plugin for ReflectionSkyPlugin {
             // After seamless doors' staging (world.rs), so a place it re-slots this frame is
             // read with its root's new slot (`PlaceLights::lamps`, #8334).
             .add_systems(Update, (produce.after(crate::sky::update_sky).after(crate::world::stage_events), room_probes::apply.after(produce)))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

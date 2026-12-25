@@ -330,14 +330,39 @@ impl Plugin for PokerPlugin {
             .add_message::<PokerInput>()
             .add_systems(
                 Update,
-                (run_aid, open, (keys, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade, sound::sound)
+                (
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_POKER"]).in_set(PokerAidSet),
+                    open.in_set(PokerOpenSet),
+                    ((keys, buttons, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade, sound::sound)
+                        .chain()
+                        .in_set(PokerActiveSet),
+                )
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
             )
             .add_systems(OnExit(PlayState::Menu), close)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, PokerAidSet, |a: Res<PokerAid>| !a.steps.is_empty() || a.waiting.is_some());
+        nvf_assets::gate_set(app, Update, PokerOpenSet, |m: Res<Messages<OpenPoker>>| !m.is_empty());
+        nvf_assets::gate_set(app, Update, PokerActiveSet, poker_drawn);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PokerAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PokerOpenSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PokerActiveSet;
+
+fn poker_drawn(s: Res<PokerScreen>, mut was: Local<bool>) -> bool {
+    let on = s.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 fn run_aid(time: AidTime, mut aid: ResMut<PokerAid>, mut sim: ResMut<SimState>, mut open: MessageWriter<OpenPoker>, mut input: MessageWriter<PokerInput>) {

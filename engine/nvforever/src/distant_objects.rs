@@ -115,15 +115,18 @@
 //!   the triangle budget, <t> ms on the main thread`. When the row goes Off, once the last
 //!   cell has gone: `distant objects: off, 0 cells left`.
 
+use nvf_assets::read_pool::ReadClass;
 use crate::emittance::EmittanceState;
 use crate::fade::{self, Fading};
 use crate::full_detail::{self, covered, fades_out, hand_off, steps, FullDetailRing, Grid};
 use crate::graphics::Graphics;
 use crate::lod::{BlockContents, LodState};
+use crate::stream_pace::Job;
 use crate::world::{self, SpawnMode, StreamStats, Streamer, WorldData, WorldRoot};
 use bevy::camera::visibility::VisibilityRange;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy::tasks::{futures::check_ready, Task};
 use fnv_esm::{LoadOrder, Schema as EsmSchema};
@@ -131,7 +134,7 @@ use fnv_world::alt_textures::AltTexture;
 use fnv_world::placed::{base_object, placement_visible_when_distant, BaseObject, Placement};
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -428,7 +431,8 @@ pub fn fit_budget(candidates: &[Candidate], reach: i32, base: f32, cap: u64) -> 
 
 /// The size ratio for a cell `s` steps out ([`fit_budget`]'s table, else [`SIZE_RATIO`]).
 fn ratio_at(ratios: &[f32], s: i32) -> f32 {
-    usize::try_from(s).ok().and_then(|i| ratios.get(i)).copied().unwrap_or(SIZE_RATIO)
+    // Cells past the reach (read ahead, [`AHEAD`]) take the outermost ring's ratio.
+    usize::try_from(s).ok().and_then(|i| ratios.get(i.min(ratios.len().saturating_sub(1)))).copied().unwrap_or(SIZE_RATIO)
 }
 
 /// Nearest first, as the ring orders its cells.
@@ -638,6 +642,48 @@ impl Old {
     }
 }
 
+/// Full models retained by one completed cell. The budget still sums the live
+/// cells on demand. Only a model override can remove a model between this cell
+/// being made and its replacement or retirement.
+#[derive(Debug)]
+struct Retained {
+    by_ref: HashMap<u32, u64>,
+    triangles: u64,
+}
+
+impl From<HashMap<u32, u64>> for Retained {
+    fn from(by_ref: HashMap<u32, u64>) -> Self {
+        Self { triangles: by_ref.values().sum(), by_ref }
+    }
+}
+
+impl Retained {
+    fn remove(&mut self, r: &u32) {
+        if let Some(tris) = self.by_ref.remove(r) {
+            self.triangles -= tris;
+        }
+    }
+}
+
+/// This cell needed a replacement that could not start until another cell
+/// released the predecessor credit. Keep only that decision, never a plan.
+/// A weak reference distinguishes a new list even after the old list goes.
+#[derive(Debug)]
+struct CreditWait {
+    list: std::sync::Weak<CellList>,
+    now: Stamp,
+    segment: Option<bool>,
+    simulated: bool,
+    refused_fits: bool,
+}
+
+impl CreditWait {
+    fn matches(&self, list: &Arc<CellList>, now: Stamp, segment: Option<bool>, simulated: bool, refused_fits: bool) -> bool {
+        self.now == now && self.segment == segment && self.simulated == simulated
+            && self.refused_fits == refused_fits && std::ptr::eq(self.list.as_ptr(), Arc::as_ptr(list))
+    }
+}
+
 /// One drawn distant cell.
 #[derive(Debug)]
 pub struct CellState {
@@ -650,6 +696,9 @@ pub struct CellState {
     under: bool,
     /// What it drew of each reference.
     plan: HashMap<u32, Choice>,
+    /// Valid only for this cell's unchanged plan. Model overrides invalidate
+    /// this in `mark_overridden`; replacing the cell drops it.
+    credit_wait: Option<CreditWait>,
     /// What its plan was judged for, and its block's answer then.
     stamp: Stamp,
     segment: Option<bool>,
@@ -658,7 +707,7 @@ pub struct CellState {
     /// The model override of one of its references came or went: judged again.
     dirty: bool,
     /// The triangles of each of its full models ([`Budget`]).
-    full_of: HashMap<u32, u64>,
+    full_of: Retained,
     /// The smallest full model refused for the budget, if any ([`Choice::Budget`]).
     refused_min: Option<u64>,
     /// The cell it replaces, until this one rests.
@@ -684,7 +733,8 @@ struct Applied {
 
 impl CellState {
     fn full_tris(&self) -> u64 {
-        self.full_of.values().sum()
+        debug_assert_eq!(self.full_of.triangles, self.full_of.by_ref.values().sum::<u64>());
+        self.full_of.triangles
     }
 }
 
@@ -740,6 +790,10 @@ pub struct DistantStats {
     pub small: usize,
     /// Full models refused for the triangle budget.
     pub refused: usize,
+    /// Cells that finished spawning inside the fully drawn distance (seen filling in), and
+    /// those that finished beyond it (ready before they came into view) [`AHEAD`].
+    pub late: usize,
+    pub early: usize,
     pub ms: f64,
 }
 
@@ -776,12 +830,17 @@ pub struct DistantState {
     world: u32,
     travels: u64,
     pub cells: HashMap<Grid, CellState>,
+    /// Parent lookup for moved references. Reuse only as long as the set
+    /// of current cell entities is unchanged, like the re-judge scan.
+    move_rev: u64,
+    by_parent: bevy::ecs::entity::EntityHashMap<Grid>,
     spawning: HashMap<Grid, CellSpawn>,
     /// Drawn cells to build again (re-judged).
     rebuild: HashSet<Grid>,
     dying: Vec<Entity>,
     listing: HashMap<Grid, Task<CellList>>,
     listed: HashMap<Grid, Arc<CellList>>,
+    list_bounds: Option<(Grid, i32, i32)>,
     /// Lists came in since the budget was last fitted.
     lists_changed: bool,
     /// The budget's fit wanted (the centre moved, lists came in) and the one running on a
@@ -802,6 +861,8 @@ pub struct DistantState {
     tris_of: HashMap<String, u64>,
     /// The one rebuilt cell allowed to count without its predecessor's share ([`admits`]).
     credit: Option<Grid>,
+    /// While only the replacement holding credit can make progress.
+    wait_for_fade: Option<FadeWait>,
     /// The cells in a stable order and where the re-judge scan goes on from
     /// ([`queue_rebuilds`]); `cells_rev` counts the changes of the cell set.
     scan: Vec<Grid>,
@@ -815,12 +876,16 @@ pub struct DistantState {
     /// The cached cells wanted, for this centre, inner radius and reach.
     want: Vec<Grid>,
     want_for: Option<(Grid, i32, i32)>,
+    /// When the last "drawn in view" line was logged, and its count ([`note_finished`]).
+    late_logged: Option<(Instant, usize)>,
     /// Nothing is under way and the inputs were `settled` last frame: a settled frame
     /// returns at once ([`stream`]); `fade_dirty`: the ranges may need giving again.
     quiet: bool,
     settled: Settle,
     /// Why the last full pass was not `quiet` ([`DistantState::busy_reason`]).
     why_busy: &'static str,
+    /// Only between a one-fade advance and its range pass this frame.
+    one_fade: bool,
     fade_dirty: bool,
     /// Some cell's range depends on the eye's distance (fading or covered), and the eye at
     /// [`fade_distant`]'s last pass: while one does, a moved eye is a reason for a pass.
@@ -864,10 +929,12 @@ impl DistantState {
     /// Drop every cell, spawn and reading: `at_once` (a travel, another worldspace: behind
     /// the loading screen) despawns them now; otherwise (indoors, the LOD off) they are
     /// hidden now and despawned over the next frames in bounded slices.
-    fn clear(&mut self, commands: &mut Commands, at_once: bool) {
+    fn clear(&mut self, commands: &mut Commands, at_once: bool, cut: Option<&mut world::DoorCleanup>) {
         let olds: Vec<Entity> = self.cells.values().filter_map(|s| s.old.as_ref().map(|o| o.entity)).collect();
         let all: Vec<Entity> = self.cells.drain().map(|(_, s)| s.entity).chain(self.spawning.drain().map(|(_, s)| s.entity)).chain(olds).collect();
-        if at_once {
+        if let Some(cut) = cut {
+            cut.hide(commands, all.into_iter().chain(self.dying.drain(..)));
+        } else if at_once {
             for e in all.into_iter().chain(self.dying.drain(..)) {
                 commands.entity(e).try_despawn();
             }
@@ -879,10 +946,17 @@ impl DistantState {
         self.fitting = None;
         self.fit_wanted = false;
         self.rebuild.clear();
-        self.listing.clear();
-        self.listed.clear();
+        // Freed on the read pool: a whole reach's lists took over a millisecond of the
+        // frame a door was crossed in.
+        self.list_bounds = None;
+        let lists = (std::mem::take(&mut self.listing), std::mem::take(&mut self.listed));
+        if !lists.0.is_empty() || !lists.1.is_empty() {
+            nvf_assets::read_pool::read_pool().spawn(async move { drop(lists) }).detach();
+        }
         self.judged = None;
         self.credit = None;
+        self.wait_for_fade = None;
+        self.by_parent.clear();
         self.want_for = None;
         self.cells_rev += 1;
         self.quiet = false;
@@ -973,9 +1047,9 @@ pub fn admits(b: Budget, predecessor: u64, tris: u64, cap: u64) -> bool {
 }
 
 /// The references whose model override came or went between `seen` and `now`.
-pub fn override_changes(seen: &HashSet<u32>, now: &HashMap<u32, String>) -> HashSet<u32> {
-    let mut out: HashSet<u32> = seen.iter().filter(|r| !now.contains_key(r)).copied().collect();
-    out.extend(now.keys().filter(|r| !seen.contains(r)));
+pub fn override_changes(seen: &HashSet<u32>, now: &bevy::platform::collections::HashMap<u32, String>) -> HashSet<u32> {
+    let mut out: HashSet<u32> = seen.iter().filter(|r| !now.contains_key(*r)).copied().collect();
+    out.extend(now.keys().filter(|r| !seen.contains(*r)));
     out
 }
 
@@ -988,12 +1062,17 @@ fn plan_cell(list: &CellList, c: Grid, centre: Grid, ratios: &[f32], segment: Op
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            let d = Vec2::new(e.p.position[0], e.p.position[1]).distance(p);
             if skip(e) {
                 return (i, Choice::Skipped);
             }
-            let was_full = before.and_then(|b| b.get(&e.p.form_id)) == Some(&Choice::Full);
-            (i, choose(Judge { flagged: e.flagged, has_lod: e.lod.is_some(), radius: e.radius }, segment, d, ratio, was_full))
+            let d = Vec2::new(e.p.position[0], e.p.position[1]).distance(p);
+            let j = Judge { flagged: e.flagged, has_lod: e.lod.is_some(), radius: e.radius };
+            // Only a model in the hysteresis band can depend on the previous
+            // plan. Most are held by a block, fixed LOD, or clear of both cuts.
+            let ch = choose(j, segment, d, ratio, false);
+            let keep = ch == Choice::Small && size_passes(j.radius, d, ratio, true)
+                && before.and_then(|b| b.get(&e.p.form_id)) == Some(&Choice::Full);
+            (i, if keep { Choice::Full } else { ch })
         })
         .collect()
 }
@@ -1052,7 +1131,7 @@ fn predecessor_goes(level: f32, covered: bool, leaving: bool, crossfade: bool) -
 /// The distant cells' streaming each frame (module notes); after the ring, before
 /// [`fade_distant`]. A settled frame (nothing under way, the inputs unchanged) returns
 /// after comparing them.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn stream(
     mut commands: Commands,
     world: Res<WorldData>,
@@ -1064,15 +1143,20 @@ pub fn stream(
     time: Res<Time>,
     mut models: ModelCtx,
     mut emittance: ResMut<EmittanceState>,
-    (sim, loading): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>),
-    (children, refs): (Query<&Children>, Query<&nvf_play::RefVisual>),
+    (sim, loading, pace): (Option<Res<nvf_play::sim::SimState>>, Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::stream_pace::StreamPace>>),
+    (mut door, refs): (world::DoorCleanup, Query<&nvf_play::RefVisual>),
 ) {
     let st = &mut *state;
+    let cut = door.step(&mut commands, (st.world, st.travels), world.world, &streamer);
+    st.one_fade = false;
     let reach = if lod.enabled { graphics.distant_objects.reach() } else { 0 };
     if reach == 0 && st.idle() {
         return;
     }
     let started = Instant::now();
+    if let Some(p) = pace.as_deref() {
+        p.reach(Job::DistantObjects);
+    }
     let centre = streamer.centre.filter(|_| streamer.interior.is_none());
     // Indoors (or the distant LOD off) with everything already gone: nothing to clean up.
     let empty = st.cells.is_empty() && st.spawning.is_empty() && st.dying.is_empty() && st.listing.is_empty() && st.listed.is_empty() && st.fitting.is_none();
@@ -1101,13 +1185,14 @@ pub fn stream(
         st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
         return;
     }
+    let waiting = st.wait_for_fade.take().filter(|_| st.settled == settle && changed.is_empty());
     st.settled = settle;
     st.quiet = false;
     st.fade_dirty = true;
-    world::despawn_dying(&mut commands, &mut st.dying, &children);
+    world::despawn_dying(&mut commands, &mut st.dying, &door.children);
     let travelled = st.world != world.world || st.travels != streamer.travels;
     if travelled || centre.is_none() || !lod.enabled {
-        st.clear(&mut commands, travelled);
+        st.clear(&mut commands, travelled, cut.then_some(&mut door));
         st.world = world.world;
         st.travels = streamer.travels;
     }
@@ -1122,39 +1207,55 @@ pub fn stream(
         } else {
             st.listing.clear();
             st.listed.clear();
+            st.list_bounds = None;
         }
         st.judged = None;
     }
     let Some(centre) = centre else { return };
     let Ok(root) = root.single() else { return };
     let fading = streamer.fade_secs > 0.0;
-    let cover = |c: &Grid| (streamer.loaded.contains_key(c) || ring.cells.contains_key(c)).then(|| scenery_level(streamer.cell_level(*c), &ring.cells, *c));
-    let cover_full = |c: &Grid| (streamer.loaded.contains_key(c) && !streamer.fades.contains_key(c)) || ring.cells.get(c).is_some_and(|s| s.full());
 
     // The shapes of a reference whose override came go at once from every distant cell
     // holding it; the cells holding a changed one are judged again.
     if !changed.is_empty() {
         st.overrides_seen = streamer.model_overrides.keys().copied().collect();
         let came: HashSet<u32> = changed.iter().copied().filter(|r| streamer.model_overrides.contains_key(r)).collect();
-        hide_overridden(&mut commands, st, &came, &children, &refs);
+        hide_overridden(&mut commands, st, &came, &door.children, &refs);
         mark_overridden(st, &changed);
     }
 
-    if reach > 0 && st.want_for != Some((centre, inner, reach)) {
-        st.want = distant_cells(centre, inner, reach);
-        st.want_for = Some((centre, inner, reach));
+    // Cells are read and drawn `ahead()` steps past the reach: their meshes stay culled by
+    // the reach's distance fade until the camera comes near, so they are on the GPU before
+    // they come into view.
+    let load = if reach > 0 { reach + ahead() } else { 0 };
+    if reach > 0 && st.want_for != Some((centre, inner, load)) {
+        st.want = distant_cells(centre, inner, load);
+        st.want_for = Some((centre, inner, load));
     }
     let want = if reach > 0 { std::mem::take(&mut st.want) } else { Vec::new() };
     let frame = CellFrame {
         centre,
         inner,
-        reach,
+        reach: load,
         shrank,
         fading,
         rate: if fading { time.delta_secs() / streamer.fade_secs } else { 1.0 },
         clamp_reach: if reach > 0 { reach } else { st.fade_reach },
     };
-    advance_cells(&mut commands, st, &frame, &want, &cover, &cover_full);
+    if let Some(wait) = waiting.filter(|w| w.matches(&streamer, &ring, sim.is_some())) {
+        if advance_one_fade(st, &frame) {
+            // Keep the shared allowance's pressure signal. No queued work
+            // was executed. fade_distant still sees fade_dirty this frame.
+            if let Some(p) = pace.as_deref() { let _ = p.time(SPAWN_BUDGET); }
+            st.one_fade = true;
+            st.wait_for_fade = Some(wait);
+            st.want = want;
+            st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
+            return;
+        }
+    }
+    let cover = plan_cover(&streamer, &ring);
+    advance_cells(&mut commands, st, &frame, &want, &cover);
     if reach == 0 {
         // Off: the cells fade out through the frames above; one line once the last is gone.
         if st.cells.is_empty() && st.spawning.is_empty() && st.used.is_some() && !st.off_logged {
@@ -1165,11 +1266,16 @@ pub fn stream(
         return;
     }
 
-    let deadline = started + SPAWN_BUDGET;
+    // [local perf r19] From the frame's shared streaming allowance (stream_pace.rs), as the
+    // loaded cells' spawning is.
+    let deadline = started + pace.as_deref().map_or(SPAWN_BUDGET, |p| p.time(SPAWN_BUDGET));
+    let _spending = pace.as_deref().map(|p| p.spending());
     let behind_screen = loading.is_some_and(|l| l.unseen_frames());
     let loaded = streamer.radius;
     let complete = (-loaded..=loaded).all(|dx| (-loaded..=loaded).all(|dy| streamer.loaded.contains_key(&(centre.0 + dx, centre.1 + dy))));
-    let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen && ring.idle(centre, loaded);
+    let idle = streamer.settled && complete && streamer.spawning.is_empty() && !behind_screen && ring.idle(centre, loaded)
+        // A frame with no room for the next piece starts none (stream_pace.rs).
+        && !pace.as_deref().is_some_and(|p| p.holds(Job::DistantObjects, || true));
     list_cells(&world, st, &want, centre, inner, idle && !streamer.ahead.busy(), &streamer.hide, &models.data.vfs, deadline);
     if !idle {
         st.want = want;
@@ -1229,6 +1335,7 @@ pub fn stream(
         let Some(mut sp) = st.spawning.remove(&c) else { continue };
         spawn_refs(&mut commands, &ctx, st, &mut sp, &mut budget, deadline, &mut models, &mut emittance);
         if sp.done() {
+            note_finished(st, c, centre, reach, sp.replaces);
             finish(&mut commands, st, c, sp, fading, crossfade_ok(c, centre, reach));
             st.release_credit();
             budget = st.budget();
@@ -1237,15 +1344,18 @@ pub fn stream(
         }
     }
     // Cells not drawn yet nearest first, then cells to build again.
-    let mut todo: Vec<(Grid, bool)> = want.iter().filter(|c| !st.cells.contains_key(c) && !st.spawning.contains_key(c)).map(|&c| (c, false)).collect();
+    let mut todo: Vec<(Grid, bool)> = want.iter().filter(|c| !st.cells.contains_key(*c) && !st.spawning.contains_key(*c)).map(|&c| (c, false)).collect();
     todo.sort_by_key(|&(c, _)| (cover(&c).is_some(), order_key(c, centre)));
-    let mut again: Vec<Grid> = st.rebuild.iter().filter(|c| !st.spawning.contains_key(c)).copied().collect();
+    let mut again: Vec<Grid> = st.rebuild.iter().filter(|c| !st.spawning.contains_key(*c)).copied().collect();
     again.sort_by_key(|&c| order_key(c, centre));
     todo.extend(again.into_iter().map(|c| (c, true)));
     let simulated = sim.is_some();
     let skip = |e: &Entry| streamer.model_overrides.contains_key(&e.p.form_id) || !full_detail::drawn_for_enable_state(e.enabled, e.p.deleted(), simulated);
     let mut waiting = 0usize;
     let mut stopped = false;
+    let queue_only = !progressed && !todo.is_empty();
+    let queued = todo.len();
+    let mut blocked = 0usize;
     for (c, replaces) in todo {
         if (progressed && Instant::now() >= deadline) || waiting >= PREFETCH_CELLS {
             stopped = true;
@@ -1264,16 +1374,30 @@ pub fn stream(
             break;
         };
         let segment = blocks.segment(c);
+        let mut refused_fits = false;
+        if replaces {
+            st.rebuild.remove(&c);
+            if let Some(s) = st.cells.get(&c) {
+                // Of the live budget only this threshold affects rebuild_unneeded.
+                refused_fits = s.refused_min.is_some_and(|m| m <= FULL_TRIANGLE_BUDGET.saturating_sub(budget.total()));
+                if st.credit.is_some_and(|held| held != c)
+                    && s.credit_wait.as_ref().is_some_and(|w| w.matches(&list, now, segment, simulated, refused_fits)) {
+                    st.rebuild.insert(c);
+                    blocked += 1;
+                    continue;
+                }
+            }
+        }
         let before = if replaces { st.cells.get(&c).map(|s| &s.plan) } else { None };
         let plan = plan_cell(&list, c, judged, &st.ratios, segment, before, &skip);
         if replaces {
-            st.rebuild.remove(&c);
             // The same planned set, and no model refused for the budget that fits in the
             // remaining room now (read from the live budget, after earlier cells spawned).
             let room = FULL_TRIANGLE_BUDGET.saturating_sub(budget.total());
             let same = st.cells.get(&c).is_some_and(|s| rebuild_unneeded(&drawn_set(&list, &plan), &s.plan, s.refused_min, room));
             if same {
                 if let Some(s) = st.cells.get_mut(&c) {
+                    s.credit_wait = None;
                     s.stamp = now;
                     s.segment = segment;
                     s.dirty = false;
@@ -1286,6 +1410,9 @@ pub fn stream(
             let prev_tris = st.cells.get(&c).map_or(0, CellState::full_tris);
             let has_full = plan.iter().any(|&(_, ch)| ch == Choice::Full);
             if rebuild_waits_for_credit(c, st.credit, prev_tris, has_full) {
+                if let Some(s) = st.cells.get_mut(&c) {
+                    s.credit_wait = Some(CreditWait { list: Arc::downgrade(&list), now, segment, simulated, refused_fits });
+                }
                 st.rebuild.insert(c);
                 continue;
             }
@@ -1305,6 +1432,7 @@ pub fn stream(
         let mut sp = CellSpawn { entity, grid: c, replaces, list, plan, next: 0, later: Vec::new(), origin, stamp: now, segment, drawn: HashMap::new(), full_of: HashMap::new(), refused_min: None, dirty: false };
         spawn_refs(&mut commands, &ctx, st, &mut sp, &mut budget, deadline, &mut models, &mut emittance);
         if sp.done() {
+            note_finished(st, c, centre, reach, sp.replaces);
             finish(&mut commands, st, c, sp, fading, crossfade_ok(c, centre, reach));
             st.release_credit();
             budget = st.budget();
@@ -1320,12 +1448,58 @@ pub fn stream(
     // blocks, stamp, reach and cells now, every wanted cell drawn at rest and judged for
     // now, so the next frames with the same inputs need do nothing.
     let busy = stopped || settle.ring_moving || settle.loaded_fading || waiting > 0;
+    if queue_only && blocked == queued && !busy && !settle.streaming && wait_for_fade_enabled()
+        && only_fade_left(st, &want, now, &blocks)
+    {
+        st.wait_for_fade = Some(FadeWait {
+            simulated,
+            loaded: streamer.loaded.keys().copied().collect(),
+            ring: ring.cells.keys().copied().collect(),
+        });
+    }
     st.quiet = layer_quiet(st, busy, &want, now, &blocks);
     if !st.quiet {
         st.why_busy = busy_reason(st, (stopped, settle.ring_moving, settle.loaded_fading, waiting), &want, now, &blocks);
     }
     st.want = want;
     st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
+}
+
+/// Cells read and drawn past the reach, hidden by its distance fade until the camera comes
+/// near ([`stream`]) [engineering choice: 2 steps (~8,000 units) is several seconds of
+/// running, time for the next ring to arrive between cell crossings]. `NVF_DISTANT_AHEAD`
+/// (0 … 4) overrides it; 0 is the earlier behaviour.
+pub const AHEAD: i32 = 2;
+
+pub fn ahead() -> i32 {
+    static A: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *A.get_or_init(|| match std::env::var("NVF_DISTANT_AHEAD").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
+        Some(n) => {
+            let n = n.clamp(0, 4);
+            info!("distant objects: NVF_DISTANT_AHEAD {n} steps past the reach");
+            n
+        }
+        None => AHEAD,
+    })
+}
+
+/// Count a new (not rebuilt) cell that finished spawning: late when its nearest point is
+/// already within the fully drawn distance (`reach - 1` cell widths), so it was seen
+/// filling in; a line every 10 s while late cells come.
+fn note_finished(st: &mut DistantState, c: Grid, centre: Grid, reach: i32, replaces: bool) {
+    if replaces {
+        return;
+    }
+    if crate::lod::square_distance(centre_point(centre), c, 1) < (reach - 1).max(0) as f32 * CELL_SIZE {
+        st.stats.late += 1;
+    } else {
+        st.stats.early += 1;
+    }
+    let due = st.late_logged.is_none_or(|(t, _)| t.elapsed().as_secs() >= 10);
+    if due && st.late_logged.is_none_or(|(_, n)| n != st.stats.late) {
+        st.late_logged = Some((Instant::now(), st.stats.late));
+        info!("distant objects: {} cells drawn in view, {} ahead of view so far", st.stats.late, st.stats.early);
+    }
 }
 
 /// A grid square's south-west corner (game space).
@@ -1348,22 +1522,60 @@ struct CellFrame {
     clamp_reach: i32,
 }
 
+/// A conservative bound, built from the actual keys including outgoing cells.
+/// In the common case hundreds of distant cells are outside the whole cover.
+struct CoverBox {
+    lo: Grid,
+    hi: Grid,
+}
+
+impl CoverBox {
+    fn new(streamer: &Streamer, ring: &FullDetailRing) -> Self {
+        let mut lo = (i32::MAX, i32::MAX);
+        let mut hi = (i32::MIN, i32::MIN);
+        for &(x, y) in streamer.loaded.keys().chain(ring.cells.keys()) {
+            lo = (lo.0.min(x), lo.1.min(y));
+            hi = (hi.0.max(x), hi.1.max(y));
+        }
+        Self { lo, hi }
+    }
+
+    fn contains(&self, &(x, y): &Grid) -> bool {
+        x >= self.lo.0 && x <= self.hi.0 && y >= self.lo.1 && y <= self.hi.1
+    }
+}
+
+/// Planning needs presence and whether the cover is full. Only the
+/// subsequent range pass needs the level of a partial fade.
+fn plan_cover<'a>(streamer: &'a Streamer, ring: &'a FullDetailRing) -> impl Fn(&Grid) -> Option<bool> + 'a {
+    let bounds = CoverBox::new(streamer, ring);
+    move |c| {
+        if !bounds.contains(c) { return None; }
+        let loaded = streamer.loaded.contains_key(c);
+        let extra = ring.cells.get(c);
+        (loaded || extra.is_some()).then(|| {
+            (loaded && !streamer.fades.contains_key(c)) || extra.is_some_and(|s| s.full())
+        })
+    }
+}
+
 /// The drawn cells' lifecycle for one frame ([`stream`]): the hand-off with the loaded and
-/// ring cells (`cover`: the level of the one over a cell, `cover_full`: it is fully
+/// ring cells (`cover`: None if uncovered, otherwise whether it is fully
 /// drawn), the cells that start leaving (past the reach's hysteresis step), the wanted
 /// ones kept, each cell's fade, the predecessors that go, then the cells and spawns that
 /// go, retired (hidden now, despawned over the next frames).
-fn advance_cells(commands: &mut Commands, st: &mut DistantState, f: &CellFrame, want: &[Grid], cover: &dyn Fn(&Grid) -> Option<f32>, cover_full: &dyn Fn(&Grid) -> bool) {
+fn advance_cells(commands: &mut Commands, st: &mut DistantState, f: &CellFrame, want: &[Grid], cover: &dyn Fn(&Grid) -> Option<bool>) {
+    let mut may_return = false;
     let mut gone: Vec<Grid> = Vec::new();
     for (c, s) in &mut st.cells {
         let k = steps(*c, f.centre);
         // The ring's rule: held at rest under a loaded or ring cell; a leaving cell already
         // under one keeps its complement until that cell rests, one first met while
         // leaving goes at once.
-        let under = cover(c).map(|_| cover_full(c));
+        let under = cover(c);
         match hand_off(s.level, s.leaving, under, s.under) {
             None => gone.push(*c),
-            Some(_) if covered(k, f.inner, cover_full(c)) => gone.push(*c),
+            Some(_) if covered(k, f.inner, under == Some(true)) => gone.push(*c),
             Some(level) => {
                 s.level = level;
                 s.under = under.is_some();
@@ -1376,10 +1588,16 @@ fn advance_cells(commands: &mut Commands, st: &mut DistantState, f: &CellFrame, 
                 }
             }
         }
+        // distant_cells excludes the inner square and never extends beyond reach.
+        // Ordinary departures outside that square cannot be wanted this frame.
+        may_return |= s.leaving && k > f.inner && k <= f.reach;
     }
-    for c in want {
-        if let Some(s) = st.cells.get_mut(c) {
-            s.leaving = false;
+    // On a possible reversal, keep the exact wanted list (including the corner cut).
+    if may_return {
+        for c in want {
+            if let Some(s) = st.cells.get_mut(c) {
+                s.leaving = false;
+            }
         }
     }
     let mut rested: Vec<Entity> = Vec::new();
@@ -1432,11 +1650,11 @@ fn advance_cells(commands: &mut Commands, st: &mut DistantState, f: &CellFrame, 
 /// by every rebuild, which kept the layer from ever going quiet; a wanted one waits for
 /// its list.
 #[allow(clippy::too_many_arguments)]
-fn rejudge(commands: &mut Commands, st: &mut DistantState, now: Stamp, blocks: &BlockContents, cover: &dyn Fn(&Grid) -> Option<f32>, want: &[Grid], fading: bool, scan: bool, deadline: Instant) {
+fn rejudge(commands: &mut Commands, st: &mut DistantState, now: Stamp, blocks: &BlockContents, cover: &dyn Fn(&Grid) -> Option<bool>, want: &[Grid], fading: bool, scan: bool, deadline: Instant) {
     if scan {
         queue_rebuilds(st, now, blocks, cover, deadline);
     }
-    let unlisted: Vec<Grid> = st.rebuild.iter().filter(|c| !st.listed.contains_key(c) && !st.spawning.contains_key(c)).copied().collect();
+    let unlisted: Vec<Grid> = st.rebuild.iter().filter(|c| !st.listed.contains_key(*c) && !st.spawning.contains_key(*c)).copied().collect();
     if unlisted.is_empty() {
         return;
     }
@@ -1447,6 +1665,76 @@ fn rejudge(commands: &mut Commands, st: &mut DistantState, now: Stamp, blocks: &
             drop_unlisted(commands, st, c, fading);
         }
     }
+}
+
+/// A complete pass found only replacements waiting for one predecessor to
+/// finish fading. Settle already checks world, centre, block revision, counts
+/// and whether any near cover is moving. A cover can move without changing
+/// its count, so keep its keys too. The lists and plans are owned by stream.
+struct FadeWait {
+    simulated: bool,
+    loaded: Vec<Grid>,
+    ring: Vec<Grid>,
+}
+
+impl FadeWait {
+    fn matches(&self, streamer: &Streamer, ring: &FullDetailRing, simulated: bool) -> bool {
+        self.simulated == simulated
+            && self.loaded.len() == streamer.loaded.len()
+            && self.ring.len() == ring.cells.len()
+            && self.loaded.iter().all(|c| streamer.loaded.contains_key(c))
+            && self.ring.iter().all(|c| ring.cells.contains_key(c))
+    }
+}
+
+fn wait_for_fade_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("NVF_DISTANT_WAIT_FADE").ok().is_none_or(|v| v == "1"))
+}
+
+/// Only after an entire queue hit valid credit waits with no spawns or new
+/// plans. Check the cells outside the queue too. A completed scan alone
+/// cannot exclude another fade, a pending refusal or a cell with no list.
+fn only_fade_left(st: &DistantState, want: &[Grid], now: Stamp, blocks: &BlockContents) -> bool {
+    let Some(held) = st.credit else { return false };
+    let key = ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev };
+    st.spawning.is_empty()
+        && st.listing.is_empty()
+        && st.dying.is_empty()
+        && st.fitting.is_none()
+        && !st.fit_wanted
+        && !st.lists_changed
+        && scan_complete(st, key)
+        && st.cells.get(&held).is_some_and(|s| s.old.is_some() && !s.under && !s.leaving && s.level < 1.0)
+        && st.cells.iter().all(|(&c, s)| {
+            c == held || (!s.leaving && s.old.is_none() && s.level == 1.0
+                && (st.rebuild.contains(&c) || cell_settled(s, now, blocks.segment(c))))
+        })
+        && want.iter().all(|c| st.cells.contains_key(c) && st.listed.contains_key(c))
+}
+
+/// One step of advance_cells, with this frame's rate. Leave the final step
+/// entirely to advance_cells so the next replacement may start that frame.
+fn advance_one_fade(st: &mut DistantState, f: &CellFrame) -> bool {
+    let Some(c) = st.credit else { return false };
+    let Some(s) = st.cells.get_mut(&c) else { return false };
+    if !f.fading || s.old.is_none() || s.under || s.leaving || !crossfade_ok(c, f.centre, f.clamp_reach) {
+        return false;
+    }
+    let next = (s.level + f.rate).clamp(0.0, 1.0);
+    if next >= 1.0 || !next.is_finite() {
+        return false;
+    }
+    s.level = next;
+    true
+}
+
+/// Only in a one-fade frame. The cover keys were compared after an entire
+/// pass with all covers at rest. A reference that moved between the passes
+/// lost its applied range in fade_distant and must be visited again.
+fn unchanged_edge(s: &CellState, reach: i32) -> bool {
+    !s.under && s.old.is_none() && s.level == 1.0
+        && s.applied.is_some_and(|a| a.range == DistantRange::Edge && a.reach == reach && a.zone == 0)
 }
 
 /// Whether the layer can sleep after this frame ([`stream`]): not `busy` (the frame's
@@ -1499,14 +1787,26 @@ fn busy_reason(st: &DistantState, (stopped, ring_moving, loaded_fading, waiting)
     }
 }
 
+/// Each completed list was still in the keep square when polled and passes the inner
+/// check below. Empty lists come from the smaller wanted region with this inner radius.
+/// Between changes every insertion therefore satisfies the last retention test.
+fn retain_listed(st: &mut DistantState, centre: Grid, inner: i32, keep: i32) {
+    let bounds = (centre, inner, keep);
+    if st.list_bounds == Some(bounds) {
+        return;
+    }
+    st.listed.retain(|c, l| steps(*c, centre) <= keep && l.inner <= inner);
+    st.list_bounds = Some(bounds);
+}
+
 /// Start listing the wanted cells not listed (nearest first, [`MAX_LISTING`] at a time,
 /// only when `start`); take in the lists done; forget those far beyond the reach or read
 /// for a larger inner radius than now.
 #[allow(clippy::too_many_arguments)]
 fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: Grid, inner: i32, start: bool, hide: &[String], vfs: &Arc<fnv_vfs::Vfs>, deadline: Instant) {
-    let keep = st.reach + KEEP_LISTS;
+    let keep = st.reach + ahead() + KEEP_LISTS;
     st.listing.retain(|c, _| steps(*c, centre) <= keep);
-    st.listed.retain(|c, l| steps(*c, centre) <= keep && l.inner <= inner);
+    retain_listed(st, centre, inner, keep);
     let mut done = Vec::new();
     let mut begun = 0usize;
     st.listing.retain(|c, task| match check_ready(task) {
@@ -1542,7 +1842,8 @@ fn list_cells(world: &WorldData, st: &mut DistantState, want: &[Grid], centre: G
             continue;
         }
         let (lo, schema, index, hide, vfs) = (world.lo, world.schema, world.index, hide.to_vec(), vfs.clone());
-        let task = nvf_assets::read_pool::read_pool().spawn(async move { list_cell(lo, schema, index, &refs, &hide, inner, |p| vfs.exists(p)) });
+        let place = crate::world::behind_cells(ReadClass::Far, steps(c, centre).max(0) as u32);
+        let (task, _) = nvf_assets::read_pool::spawn_at(place, async move { list_cell(lo, schema, index, &refs, &hide, inner, |p| vfs.exists(p)) });
         st.listing.insert(c, task);
     }
 }
@@ -1572,7 +1873,7 @@ pub fn candidates(cells: &[(i32, Option<bool>, Arc<CellList>)], tris_of: &HashMa
 fn start_fit(st: &mut DistantState, want: &[Grid], centre: Grid, blocks: &BlockContents) {
     let cells: FitCells = want.iter().filter_map(|c| Some((steps(*c, centre), blocks.segment(*c), st.listed.get(c)?.clone()))).collect();
     let (tris_of, reach) = (st.tris_of.clone(), st.reach);
-    let task = nvf_assets::read_pool::read_pool().spawn(async move { fit_budget(&candidates(&cells, &tris_of, centre), reach, SIZE_RATIO, FULL_TRIANGLE_BUDGET) });
+    let (task, _) = nvf_assets::read_pool::spawn_at(crate::world::behind_cells(ReadClass::Far, 0), async move { fit_budget(&candidates(&cells, &tris_of, centre), reach, SIZE_RATIO, FULL_TRIANGLE_BUDGET) });
     st.fitting = Some((task, centre, reach));
 }
 
@@ -1604,7 +1905,7 @@ fn take_fit(st: &mut DistantState, ratios: Vec<f32>, raised: bool, centre: Grid)
 /// once they are (whether the cell is built again is decided when it is planned, by its
 /// drawn set). The cells are scanned in a stable order from where the last scan stopped
 /// (at the deadline), so every cell is reached however short the frames.
-fn queue_rebuilds(st: &mut DistantState, now: Stamp, blocks: &BlockContents, cover: &dyn Fn(&Grid) -> Option<f32>, deadline: Instant) {
+fn queue_rebuilds(st: &mut DistantState, now: Stamp, blocks: &BlockContents, cover: &dyn Fn(&Grid) -> Option<bool>, deadline: Instant) {
     if st.scan_rev != st.cells_rev || st.scan.len() != st.cells.len() {
         st.scan = st.cells.keys().copied().collect();
         st.scan.sort_unstable();
@@ -1706,6 +2007,8 @@ fn mark_refused(st: &mut DistantState, room: u64) {
 /// override came or went): judged again.
 fn mark_overridden(st: &mut DistantState, changed: &HashSet<u32>) {
     for s in st.cells.values_mut() {
+        // A new list may include references absent from the current drawing.
+        s.credit_wait = None;
         if changed.iter().any(|r| s.plan.contains_key(r)) {
             s.dirty = true;
         }
@@ -1872,7 +2175,7 @@ fn finish(commands: &mut Commands, st: &mut DistantState, c: Grid, sp: CellSpawn
         }
         if fading && crossfade {
             let drawn = prev.plan.iter().filter(|(_, c)| c.drawn()).map(|(r, _)| *r).collect();
-            old = Some(Old { entity: prev.entity, full_of: prev.full_of, drawn });
+            old = Some(Old { entity: prev.entity, full_of: prev.full_of.by_ref, drawn });
         } else {
             st.retire(commands, prev.entity);
             level = 1.0;
@@ -1899,11 +2202,12 @@ fn finish(commands: &mut Commands, st: &mut DistantState, c: Grid, sp: CellSpawn
         leaving: false,
         under: false,
         plan: sp.drawn,
+        credit_wait: None,
         stamp: sp.stamp,
         segment: sp.segment,
         flagged,
         dirty: sp.dirty,
-        full_of: sp.full_of,
+        full_of: sp.full_of.into(),
         refused_min: sp.refused_min,
         old,
         applied: None,
@@ -1939,6 +2243,7 @@ fn game_position(e: Entity, cell: Entity, origin: Vec3, transforms: &Query<&Tran
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub fn fade_distant(
     mut commands: Commands,
+    gpu_trial: Option<Res<DistantGpuProbe>>,
     streamer: Res<Streamer>,
     ring: Res<FullDetailRing>,
     mut state: ResMut<DistantState>,
@@ -1953,14 +2258,29 @@ pub fn fade_distant(
     }
     // A reference moved (by a script, physics or the console: `nvf_play::moved`) under a
     // still eye changes no input of [`regive`]: its cell's ranges and box are given again.
-    let moved_in: HashSet<Entity> = moved.iter().map(ChildOf::parent).collect();
-    if !moved_in.is_empty() {
+    let mut first = true;
+    moved.iter().for_each(|parent| {
         let st = &mut *state;
-        for s in st.cells.values_mut().filter(|s| moved_in.contains(&s.entity)) {
+        if first {
+            first = false;
+            if st.move_rev != st.cells_rev || st.by_parent.len() != st.cells.len() {
+                st.by_parent.clear();
+                st.by_parent.extend(st.cells.iter().map(|(&grid, cell)| (cell.entity, grid)));
+                st.move_rev = st.cells_rev;
+            }
+        }
+        let e = parent.parent();
+        if st.by_parent.len() != st.cells.len() {
+            // A non-unique parent in a synthetic world must invalidate all its cells.
+            for s in st.cells.values_mut().filter(|s| s.entity == e) {
+                s.applied = None;
+                st.fade_dirty = true;
+            }
+        } else if let Some(s) = st.by_parent.get(&e).and_then(|key| st.cells.get_mut(key)) {
             s.applied = None;
             st.fade_dirty = true;
         }
-    }
+    });
     let eye = camera.single().map(|g| crate::world::bevy_to_game(g.translation())).ok();
     if !state.fade_dirty && !(state.watch && state.eye_at != eye) {
         return;
@@ -1971,8 +2291,16 @@ pub fn fade_distant(
     let reach = if st.reach > 0 { st.reach } else { st.fade_reach.max(1) };
     let mut changed = false;
     let mut watch = false;
+    let one_fade = std::mem::take(&mut st.one_fade);
+    let mut new_meshes = Vec::new();
+    let bounds = (!one_fade).then(|| CoverBox::new(&streamer, &ring));
     for (c, s) in &mut st.cells {
-        let cover = (streamer.loaded.contains_key(c) || ring.cells.contains_key(c)).then(|| scenery_level(streamer.cell_level(*c), &ring.cells, *c));
+        if one_fade && unchanged_edge(s, reach) {
+            continue;
+        }
+        let cover = (bounds.as_ref().is_none_or(|b| b.contains(c))
+            && (streamer.loaded.contains_key(c) || ring.cells.contains_key(c)))
+            .then(|| scenery_level(streamer.cell_level(*c), &ring.cells, *c));
         let want = distant_range(s.level, cover);
         // The eye a distance-dependent range is measured from ([`band_range`], [`under_range`]).
         let dependent = matches!(want, DistantRange::Own(_) | DistantRange::Under(_));
@@ -1995,6 +2323,9 @@ pub fn fade_distant(
                         None => 0.0,
                     };
                     commands.entity(e).insert(want.range(d, reach));
+                    if first && gpu_trial.is_some() {
+                        new_meshes.push(e);
+                    }
                 }
                 if first && matches!(casters.get(e), Ok(false)) {
                     commands.entity(e).insert(NotShadowCaster);
@@ -2019,6 +2350,9 @@ pub fn fade_distant(
             }
         }
     }
+    if !new_meshes.is_empty() {
+        commands.queue(move |world: &mut World| tag_distant_group(world, new_meshes));
+    }
     st.watch = watch;
     st.fade_dirty = changed || !st.quiet;
     st.stats.ms += started.elapsed().as_secs_f64() * 1000.0;
@@ -2031,7 +2365,7 @@ pub fn report(mut exit: MessageReader<AppExit>, state: Res<DistantState>) {
     }
     let s = &state.stats;
     info!(
-        "distant objects summary: {} cells, {} drawn ({} lod, {} full), {} held by blocks, {} block unknown, {} too small, {} past the triangle budget, {:.0} ms on the main thread",
+        "distant objects summary: {} cells, {} drawn ({} lod, {} full), {} held by blocks, {} block unknown, {} too small, {} past the triangle budget, {} cells drawn in view, {} ahead of view, {:.0} ms on the main thread",
         s.cells,
         s.lod + s.full,
         s.lod,
@@ -2040,17 +2374,151 @@ pub fn report(mut exit: MessageReader<AppExit>, state: Res<DistantState>) {
         s.unknown,
         s.small,
         s.refused,
+        s.late,
+        s.early,
         s.ms
     );
+}
+
+/// Optional A/B for rigid, opaque, shadowless scenery in the distant ring only.
+/// Changing ViewVisibility semantics is intentional. Keep the default path with
+/// texture streaming, which reads the previous frame's per-object visibility.
+#[derive(Resource, Default)]
+pub struct DistantGpuProbe {
+    examined: usize,
+    tagged: usize,
+}
+
+fn install_distant_probe(app: &mut App) {
+    use bevy::render::{batching::gpu_preprocessing::GpuPreprocessingSupport, RenderApp};
+    if std::env::var("NVF_DISTANT_GPU_CULL").as_deref() != Ok("1") {
+        return;
+    }
+    let supported = app.get_sub_app(RenderApp)
+        .and_then(|render| render.world().get_resource::<GpuPreprocessingSupport>())
+        .is_some_and(GpuPreprocessingSupport::is_culling_supported);
+    if !supported {
+        info!("distant GPU trial skipped, indirect GPU culling unavailable");
+        return;
+    }
+    app.init_resource::<DistantGpuProbe>()
+        .add_systems(Last, report_distant_probe.in_set(nvf_assets::ExitReportSet));
+}
+
+fn report_distant_probe(mut exits: MessageReader<AppExit>, stats: Res<DistantGpuProbe>) {
+    if exits.read().last().is_some() {
+        info!("distant GPU trial, {} eligible meshes first tagged in {} visits", stats.tagged, stats.examined);
+    }
+}
+
+/// Called once per group of new cells after their ranges and NotShadowCaster
+/// inserts. Never scan all world shapes just to find the new ones.
+fn tag_distant_group(world: &mut World, batch: Vec<Entity>) {
+    use bevy::camera::visibility::{NoCpuCulling, NoFrustumCulling, RenderLayers};
+    use bevy::mesh::{morph::MeshMorphWeights, skinning::SkinnedMesh};
+    use bevy::render::{batching::NoAutomaticBatching, view::NoIndirectDrawing};
+    world.resource_mut::<DistantGpuProbe>().examined += batch.len();
+    if world.contains_resource::<crate::texture_streaming::Streaming>() {
+        return;
+    }
+    // Direct-only layer-16 bake cameras never draw these layer-0 meshes.
+    let mut cameras = world.query_filtered::<(Option<&RenderLayers>, Has<NoIndirectDrawing>), With<Camera3d>>();
+    let mut world_view = false;
+    for (layers, direct) in cameras.iter(world) {
+        if layers.is_none_or(|l| l.intersects(&RenderLayers::default())) {
+            if direct {
+                return;
+            }
+            world_view = true;
+        }
+    }
+    if !world_view {
+        return;
+    }
+    let mut tagged = 0;
+    for id in batch {
+        let Ok(e) = world.get_entity(id) else { continue };
+        if !e.contains::<Mesh3d>() || !e.contains::<VisibilityRange>() || !e.contains::<NotShadowCaster>()
+            || e.contains::<NoCpuCulling>() || e.contains::<NoFrustumCulling>() || e.contains::<NoAutomaticBatching>()
+            || e.contains::<SkinnedMesh>() || e.contains::<MeshMorphWeights>()
+            || e.get::<RenderLayers>().is_some_and(|l| *l != RenderLayers::default())
+        {
+            continue;
+        }
+        let Some(mesh) = e.get::<MeshMaterial3d<nvf_assets::NifMaterial>>() else { continue };
+        let Some(m) = world.get_resource::<Assets<nvf_assets::NifMaterial>>().and_then(|a| a.get(&mesh.0)) else { continue };
+        if m.base.alpha_mode != AlphaMode::Opaque || m.base.specular_transmission > 0.0 || m.base.diffuse_transmission > 0.0
+            || m.extension.refract || m.extension.decal || m.extension.first_person
+            || m.extension.blended_cutout.is_some() || m.extension.solid_core.is_some()
+        {
+            continue;
+        }
+        world.entity_mut(id).insert(NoCpuCulling);
+        tagged += 1;
+    }
+    world.resource_mut::<DistantGpuProbe>().tagged += tagged;
+}
+
+#[cfg(test)]
+mod gpu_trial_tests {
+    use super::*;
+    use bevy::camera::visibility::{NoCpuCulling, NoFrustumCulling, RenderLayers};
+    use bevy::render::view::NoIndirectDrawing;
+
+    fn fixture() -> (World, Entity) {
+        let mut w = World::new();
+        w.init_resource::<DistantGpuProbe>();
+        let mut materials = Assets::<nvf_assets::NifMaterial>::default();
+        let mat = materials.add(nvf_assets::nif_material(StandardMaterial::default()));
+        w.insert_resource(materials);
+        let id = w.spawn((Mesh3d::default(), MeshMaterial3d(mat), fade::drawn(16), NotShadowCaster)).id();
+        (w, id)
+    }
+
+    #[test]
+    fn requires_a_world_camera_and_ignores_a_direct_bake_view_on_another_layer() {
+        let (mut w, id) = fixture();
+        tag_distant_group(&mut w, vec![id]);
+        assert!(w.get::<NoCpuCulling>(id).is_none());
+        let camera = w.spawn((Camera3d::default(), NoIndirectDrawing)).id();
+        tag_distant_group(&mut w, vec![id]);
+        assert!(w.get::<NoCpuCulling>(id).is_none());
+        w.entity_mut(camera).insert(RenderLayers::layer(16));
+        w.spawn(Camera3d::default());
+        tag_distant_group(&mut w, vec![id]);
+        tag_distant_group(&mut w, vec![id]);
+        assert_eq!(w.resource::<DistantGpuProbe>().tagged, 1);
+        assert!(w.get::<NoCpuCulling>(id).is_some());
+    }
+
+    #[test]
+    fn excludes_shadow_casters_exempt_meshes_and_translucency() {
+        let (mut w, id) = fixture();
+        w.spawn(Camera3d::default());
+        w.entity_mut(id).remove::<NotShadowCaster>();
+        tag_distant_group(&mut w, vec![id]);
+        w.entity_mut(id).insert((NoFrustumCulling, NotShadowCaster));
+        tag_distant_group(&mut w, vec![id]);
+        w.entity_mut(id).remove::<NoFrustumCulling>();
+        let mat = w.get::<MeshMaterial3d<nvf_assets::NifMaterial>>(id).unwrap().0.clone();
+        w.resource_mut::<Assets<nvf_assets::NifMaterial>>().get_mut(&mat).unwrap().base.alpha_mode = AlphaMode::Blend;
+        tag_distant_group(&mut w, vec![id]);
+        assert!(w.get::<NoCpuCulling>(id).is_none());
+        assert_eq!(w.resource::<DistantGpuProbe>().tagged, 0);
+    }
 }
 
 pub struct DistantObjectsPlugin;
 
 impl Plugin for DistantObjectsPlugin {
+    fn finish(&self, app: &mut App) {
+        install_distant_probe(app);
+    }
+
     fn build(&self, app: &mut App) {
         app.init_resource::<DistantState>()
             .add_systems(Update, (stream.run_if(world::world_not_held), fade_distant).chain().after(full_detail::fade_ring).before(fade::fade_cells))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -2302,6 +2770,26 @@ pub(crate) mod tests {
         assert!(crossfade_ok((9, 0), (0, 0), REACH_FAR));
         assert!(!crossfade_ok((10, 0), (0, 0), REACH_FAR));
         assert!(!crossfade_ok((5, 5), (0, 0), REACH_NEAR), "a diagonal");
+    }
+
+    #[test]
+    fn planning_cover_matches_hand_off_across_holes_and_outliers() {
+        let mut streamer = test_streamer();
+        let mut ring = FullDetailRing::default();
+        assert_eq!(plan_cover(&streamer, &ring)(&(0, 0)), None);
+        let c = (-7, 9);
+        let d = (10, -100);
+        streamer.loaded.insert(c, Entity::PLACEHOLDER);
+        assert_eq!(plan_cover(&streamer, &ring)(&c), Some(true));
+        streamer.fades.insert(c, fade::CellFade::new(1.0, true));
+        ring.cells.insert(d, full_detail::RingCellState::for_test_trees_kept(0.5));
+        assert_eq!(plan_cover(&streamer, &ring)(&c), Some(false));
+        assert_eq!(plan_cover(&streamer, &ring)(&d), Some(false));
+        assert_eq!(plan_cover(&streamer, &ring)(&(0, 0)), None);
+        ring.cells.insert(c, full_detail::RingCellState::for_test_trees_kept(1.0));
+        ring.cells.insert((i32::MAX, i32::MIN), full_detail::RingCellState::for_test_trees_kept(1.0));
+        assert_eq!(plan_cover(&streamer, &ring)(&c), Some(true));
+        assert_eq!(plan_cover(&streamer, &ring)(&(i32::MAX, i32::MIN)), Some(true));
     }
 
     /// A resting ring cell whose trees fell back to the billboards still covers its square's
@@ -2694,6 +3182,42 @@ pub(crate) mod tests {
         assert_eq!(app.world().resource::<DistantState>().cells[&(3, 0)].extent, Some((p, p)), "the box follows the move");
     }
 
+    #[test]
+    fn a_move_follows_a_replaced_cell_even_at_the_same_grid_and_count() {
+        let mut world = World::new();
+        world.insert_resource(test_streamer());
+        world.init_resource::<FullDetailRing>();
+        world.insert_resource(DistantState { reach: REACH_NEAR, quiet: true, ..default() });
+        let fade = world.register_system(fade_distant);
+        let mut prior: Option<Entity> = None;
+        for _ in 0..2 {
+            let cell = world.spawn(Transform::default()).id();
+            let reference = world.spawn((Transform::default(), nvf_play::RefVisual(7), ChildOf(cell))).id();
+            let mesh = world.spawn((MeshMaterial3d::<nvf_assets::NifMaterial>(Handle::default()), Transform::default(), ChildOf(reference))).id();
+            let mut s = drawn_cell(0, None);
+            s.entity = cell;
+            {
+                let mut state = world.resource_mut::<DistantState>();
+                state.cells.insert((3, 0), s);
+                state.cells_rev += 1;
+                state.fade_dirty = false;
+            }
+            world.run_system(fade).unwrap();
+            assert!(world.get::<VisibilityRange>(mesh).is_some());
+            world.run_system(fade).unwrap();
+            world.entity_mut(mesh).remove::<VisibilityRange>();
+            if let Some(previous) = prior {
+                world.entity_mut(previous).insert(Transform::from_xyz(1.0, 0.0, 0.0));
+                world.run_system(fade).unwrap();
+                assert!(world.get::<VisibilityRange>(mesh).is_none());
+            }
+            world.entity_mut(reference).insert(Transform::from_xyz(2.0, 0.0, 0.0));
+            world.run_system(fade).unwrap();
+            assert!(world.get::<VisibilityRange>(mesh).is_some());
+            prior = Some(reference);
+        }
+    }
+
     /// Review of the closing fixes, round 2, driven through the frame's own steps: a
     /// flagged cell in the hysteresis step outside the wanted cells (9 steps out, reach
     /// 8), its list gone (the inner radius shrank), whose block then arrived empty. Each
@@ -2737,7 +3261,7 @@ pub(crate) mod tests {
                     .run_system_once(move |mut commands: Commands, children: Query<&Children>, mut state: ResMut<DistantState>, blocks: Res<BlockContents>| {
                         let st = &mut *state;
                         world::despawn_dying(&mut commands, &mut st.dying, &children);
-                        advance_cells(&mut commands, st, &frame, &want, &|_| None, &|_| false);
+                        advance_cells(&mut commands, st, &frame, &want, &|_| None);
                         rejudge(&mut commands, st, now, &blocks, &|_| None, &want, frame.fading, true, Instant::now() + Duration::from_secs(5));
                         st.quiet = layer_quiet(st, false, &want, now, &blocks);
                         st.quiet
@@ -2806,7 +3330,7 @@ pub(crate) mod tests {
         st.cells.get_mut(&(10, 0)).unwrap().old = None;
         retry_refused(&mut st);
         assert!(!st.cells[&(9, 0)].dirty, "400,000 free: still too little for 500,000");
-        st.cells.get_mut(&(10, 0)).unwrap().full_of = HashMap::from([(1, 2_400_000)]);
+        st.cells.get_mut(&(10, 0)).unwrap().full_of = HashMap::from([(1, 2_400_000)]).into();
         retry_refused(&mut st);
         assert!(st.cells[&(9, 0)].dirty, "600,000 free: retried in the same frame");
     }
@@ -2873,6 +3397,216 @@ pub(crate) mod tests {
         assert_eq!(plan_cell(&list, (8, 0), (0, 0), &ratios, Some(true), Some(&before), &no_skip)[0].1, Choice::Full, "hysteresis");
     }
 
+    #[test]
+    fn the_previous_choice_only_matters_in_the_full_model_hysteresis_band() {
+        let base = Arc::new(BaseObject { form_id: 1, sig: *b"STAT", edid: None, model: None, world_model: None, world_alt_textures: vec![], worn_only: false, flags: 0, bounds: None });
+        let mut list = CellList::default();
+        let mut was = HashMap::new();
+        for prev in [Choice::Full, Choice::Budget, Choice::Lod, Choice::Skipped, Choice::Small] {
+            for radius in [0.0, 79.99, 80.0, 80.01, 99.99, 100.0, 100.01, f32::NAN, f32::INFINITY] {
+                for flagged in [false, true] {
+                    for lod in [false, true] {
+                        let id = list.entries.len() as u32;
+                        was.insert(id, prev);
+                        list.entries.push(Entry {
+                            p: Placement { form_id: id, sig: *b"REFR", flags: 0, base: Some(1), position: [10_000.0 + 0.5 * CELL_SIZE, 0.5 * CELL_SIZE, 0.0], rotation: [0.0; 3], scale: 1.0, enable_parent: None, open_by_default: false, teleport: false, emittance: None, imposter: false, primitive: false },
+                            base: base.clone(), full: String::new(), lod: lod.then(String::new), flagged, radius, enabled: true,
+                        });
+                    }
+                }
+            }
+        }
+        for seg in [None, Some(true), Some(false)] {
+            for prev in [None, Some(&was)] {
+                let skip = |e: &Entry| e.p.form_id % 17 == 3;
+                for (i, ch) in plan_cell(&list, (2, 0), (0, 0), &[], seg, prev, &skip) {
+                    let e = &list.entries[i];
+                    let was_full = prev.and_then(|b| b.get(&e.p.form_id)) == Some(&Choice::Full);
+                    let j = Judge { flagged: e.flagged, has_lod: e.lod.is_some(), radius: e.radius };
+                    assert_eq!(ch, if skip(e) { Choice::Skipped } else { choose(j, seg, 10_000.0, SIZE_RATIO, was_full) });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_returning_cell_reverses_its_fade_only_inside_the_wanted_disc() {
+        let mut st = DistantState::default();
+        let mut s = drawn_cell(12, None);
+        s.level = 0.5;
+        s.leaving = true;
+        st.cells.insert((8, 0), s);
+        let mut corner = drawn_cell(15, None);
+        corner.level = 0.5;
+        corner.leaving = true;
+        st.cells.insert((8, 8), corner);
+        let mut far = drawn_cell(10, None);
+        far.level = 0.5;
+        far.leaving = true;
+        st.cells.insert((10, 0), far);
+        let w = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &w);
+        let f = CellFrame { centre: (0, 0), inner: 3, reach: 8, shrank: false, fading: true, rate: 0.25, clamp_reach: 8 };
+        let want = distant_cells(f.centre, f.inner, f.reach);
+        advance_cells(&mut commands, &mut st, &f, &want, &|_| None);
+        assert!(!st.cells[&(8, 0)].leaving && st.cells[&(8, 0)].level == 0.75);
+        for c in [(8, 8), (10, 0)] {
+            assert!(st.cells[&c].leaving && st.cells[&c].level == 0.25);
+        }
+    }
+
+    #[test]
+    fn list_retention_tracks_the_centre_inner_radius_and_keep_distance() {
+        let mut st = DistantState::default();
+        for (x, inner) in [(-10, 2), (10, 2), (6, 3), (5, 1)] {
+            st.listed.insert((x, 0), Arc::new(CellList { inner, ..default() }));
+        }
+        retain_listed(&mut st, (0, 0), 3, 10);
+        st.listed.insert((4, 0), Arc::new(CellList { inner: 3, ..default() }));
+        retain_listed(&mut st, (0, 0), 3, 10);
+        assert_eq!(st.listed.len(), 5);
+        retain_listed(&mut st, (1, 0), 3, 10);
+        assert!(!st.listed.contains_key(&(-10, 0)));
+        retain_listed(&mut st, (1, 0), 3, 8);
+        assert!(!st.listed.contains_key(&(10, 0)));
+        retain_listed(&mut st, (1, 0), 2, 8);
+        assert_eq!(st.listed.len(), 1);
+        assert!(st.listed.contains_key(&(5, 0)));
+    }
+
+    #[test]
+    fn a_paused_fade_releases_the_credit_on_exactly_the_same_frame() {
+        let c = (4, 1);
+        let make = || {
+            let mut st = DistantState { credit: Some(c), reach: REACH_NEAR, ..default() };
+            let mut s = drawn_cell(100, Some(40));
+            s.level = 0.0;
+            st.cells.insert(c, s);
+            st
+        };
+        let world = World::new();
+        let mut queue = bevy::ecs::world::CommandQueue::default();
+        let mut commands = Commands::new(&mut queue, &world);
+        for rate in [0.0005, 0.019, 0.125, 0.333, 0.5, 1.0, 2.0] {
+            let (mut slow, mut fast) = (make(), make());
+            let mut steps = 0;
+            while slow.credit.is_some() {
+                steps += 1;
+                assert!(steps < 4096);
+                let f = CellFrame { centre: (0, 0), inner: 2, reach: REACH_NEAR, shrank: false, fading: true, rate, clamp_reach: REACH_NEAR };
+                advance_cells(&mut commands, &mut slow, &f, &[c], &|_| None);
+                let paused = advance_one_fade(&mut fast, &f);
+                assert_eq!(paused, slow.credit.is_some());
+                if !paused {
+                    advance_cells(&mut commands, &mut fast, &f, &[c], &|_| None);
+                }
+                assert_eq!(fast.credit, slow.credit);
+                assert_eq!(fast.cells[&c].level.to_bits(), slow.cells[&c].level.to_bits());
+                assert_eq!(fast.cells[&c].old.is_some(), slow.cells[&c].old.is_some());
+                assert_eq!(fast.budget(), slow.budget());
+                assert_eq!(fast.dying, slow.dying);
+            }
+        }
+    }
+
+    #[test]
+    fn one_credit_cannot_put_another_cells_work_to_sleep() {
+        let mut st = DistantState { reach: REACH_NEAR, ..default() };
+        let (a, b, c) = ((4, 0), (5, 0), (6, 0));
+        let want = [a, b, c];
+        let now = Stamp::default();
+        let mut blocks = BlockContents::default();
+        for p in want {
+            st.cells.insert(p, drawn_cell(1, (p == a).then_some(1)));
+            st.listed.insert(p, Arc::new(CellList::default()));
+        }
+        st.credit = Some(a);
+        st.cells.get_mut(&a).unwrap().level = 0.5;
+        st.rebuild.insert(b);
+        st.cells.get_mut(&b).unwrap().dirty = true;
+        st.scan_for = Some(ScanKey { blocks: blocks.rev(), now, reach: st.reach, cells: st.cells_rev });
+        assert!(!only_fade_left(&st, &want, now, &blocks), "incomplete lap");
+        st.scan_seen = want.len();
+        assert!(only_fade_left(&st, &want, now, &blocks));
+        st.cells.get_mut(&c).unwrap().dirty = true;
+        assert!(!only_fade_left(&st, &want, now, &blocks), "unqueued work");
+        st.cells.get_mut(&c).unwrap().dirty = false;
+        st.cells.get_mut(&c).unwrap().level = 0.8;
+        assert!(!only_fade_left(&st, &want, now, &blocks), "another fade");
+        st.cells.get_mut(&c).unwrap().level = 1.0;
+        st.fit_wanted = true;
+        assert!(!only_fade_left(&st, &want, now, &blocks));
+        st.fit_wanted = false;
+        assert!(only_fade_left(&st, &want, now, &blocks));
+        blocks.set_for_test((4, 0), 1);
+        assert!(!only_fade_left(&st, &want, now, &blocks), "block change");
+    }
+
+    #[test]
+    fn a_change_of_cover_with_the_same_count_wakes_the_queue() {
+        let mut streamer = test_streamer();
+        streamer.loaded = [((1, 2), Entity::PLACEHOLDER)].into();
+        let ring = FullDetailRing::default();
+        let wait = FadeWait { loaded: vec![(1, 2)], ring: Vec::new(), simulated: true };
+        assert!(wait.matches(&streamer, &ring, true));
+        assert!(!wait.matches(&streamer, &ring, false));
+        streamer.loaded = [((2, 1), Entity::PLACEHOLDER)].into();
+        assert!(!wait.matches(&streamer, &ring, true));
+    }
+
+    #[test]
+    fn a_fade_wait_gives_back_a_disabled_or_released_fade_without_consuming_time() {
+        let c = (4, 1);
+        let mut st = DistantState { credit: Some(c), reach: REACH_NEAR, ..default() };
+        let mut replacement = drawn_cell(100, Some(40));
+        replacement.level = 0.25;
+        st.cells.insert(c, replacement);
+        let mut f = CellFrame { centre: (0, 0), inner: 2, reach: REACH_NEAR, shrank: false, fading: false, rate: 0.1, clamp_reach: REACH_NEAR };
+        assert!(!advance_one_fade(&mut st, &f));
+        f.fading = true;
+        f.clamp_reach = 3;
+        assert!(!advance_one_fade(&mut st, &f));
+        f.clamp_reach = REACH_NEAR;
+        f.rate = 0.75;
+        assert!(!advance_one_fade(&mut st, &f));
+        f.rate = f32::NAN;
+        assert!(!advance_one_fade(&mut st, &f));
+        f.rate = 0.1;
+        st.cells.get_mut(&c).unwrap().under = true;
+        assert!(!advance_one_fade(&mut st, &f));
+        st.cells.get_mut(&c).unwrap().under = false;
+        st.cells.get_mut(&c).unwrap().leaving = true;
+        assert!(!advance_one_fade(&mut st, &f));
+        st.cells.get_mut(&c).unwrap().leaving = false;
+        st.cells.get_mut(&c).unwrap().old = None;
+        assert!(!advance_one_fade(&mut st, &f));
+        assert_eq!(st.cells[&c].level.to_bits(), 0.25f32.to_bits());
+    }
+
+    #[test]
+    fn distance_fade_only_skips_unchanged_edges() {
+        let mut s = drawn_cell(1, None);
+        s.level = 1.0;
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.applied = Some(Applied { range: DistantRange::Edge, reach: REACH_NEAR, zone: 0, eye: None });
+        assert!(unchanged_edge(&s, REACH_NEAR));
+        assert!(!unchanged_edge(&s, REACH_NEAR + 1));
+        s.under = true;
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.under = false;
+        s.level = 0.98;
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.level = 1.0;
+        s.applied.as_mut().unwrap().range = DistantRange::Under(1);
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.applied.as_mut().unwrap().range = DistantRange::Own(1);
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+        s.applied.as_mut().unwrap().range = DistantRange::Edge;
+        s.old = drawn_cell(1, Some(1)).old;
+        assert!(!unchanged_edge(&s, REACH_NEAR));
+    }
+
     /// A drawn cell for the lifecycle tests, with its full models' triangles and those of
     /// the cell it replaces.
     fn drawn_cell(full_tris: u64, old: Option<u64>) -> CellState {
@@ -2882,17 +3616,40 @@ pub(crate) mod tests {
             leaving: false,
             under: false,
             plan: HashMap::new(),
+            credit_wait: None,
             stamp: Stamp::default(),
             segment: None,
             flagged: false,
             dirty: false,
-            full_of: HashMap::from([(1, full_tris)]),
+            full_of: HashMap::from([(1, full_tris)]).into(),
             refused_min: None,
             old: old.map(|t| Old { entity: Entity::PLACEHOLDER, full_of: HashMap::from([(1, t)]), drawn: HashSet::from([1]) }),
             applied: None,
             old_applied: None,
             extent: None,
         }
+    }
+
+    #[test]
+    fn credit_wait_expires_on_each_plan_input_and_on_override_changes() {
+        let list = Arc::new(CellList::default());
+        let now = Stamp { centre: (1, 2), ratios: 7 };
+        let w = CreditWait { list: Arc::downgrade(&list), now, segment: Some(true), simulated: false, refused_fits: true };
+        assert!(w.matches(&list.clone(), now, Some(true), false, true));
+        assert!(!w.matches(&Arc::new(CellList::default()), now, Some(true), false, true));
+        assert!(!w.matches(&list, Stamp { centre: (1, 3), ..now }, Some(true), false, true));
+        assert!(!w.matches(&list, Stamp { ratios: 8, ..now }, Some(true), false, true));
+        assert!(!w.matches(&list, now, Some(false), false, true));
+        assert!(!w.matches(&list, now, None, false, true));
+        assert!(!w.matches(&list, now, Some(true), true, true));
+        assert!(!w.matches(&list, now, Some(true), false, false));
+        let mut st = DistantState::default();
+        let mut s = drawn_cell(10, None);
+        s.credit_wait = Some(w);
+        st.cells.insert((8, 2), s);
+        mark_overridden(&mut st, &HashSet::from([9]));
+        assert!(st.cells[&(8, 2)].credit_wait.is_none());
+        assert!(!st.cells[&(8, 2)].dirty, "a changed id outside the drawn plan does not force a rebuild");
     }
 
     fn a_spawn(grid: Grid, replaces: bool, full_tris: u64) -> CellSpawn {
@@ -2914,13 +3671,28 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn a_repeated_override_releases_only_its_own_triangles_once() {
+        let mut s = drawn_cell(0, Some(10));
+        s.full_of = HashMap::from([(1, 800), (2, 500), (3, 0)]).into();
+        let mut st = DistantState::default();
+        st.cells.insert((5, 0), s);
+        assert_eq!(st.budget().total(), 1310);
+        for id in [2, 2, 3, 7] {
+            st.cells.get_mut(&(5, 0)).unwrap().full_of.remove(&id);
+            assert_eq!(st.budget(), Budget { retained: 800, reserved: 0, fading: 10 });
+        }
+        st.cells.remove(&(5, 0));
+        assert_eq!(st.budget().total(), 0);
+    }
+
     /// The budget equals the sum over the cells alive at every step of a lifecycle: a cell
     /// spawning reserves, a cancelled one gives its share back by leaving, a finished one
     /// retains, a rebuilt one's predecessor counts as fading until it rests, a retired one
     /// counts no more. Nothing is left over once every cell is gone.
     #[test]
     fn the_budget_is_the_sum_over_the_cells_alive() {
-        let sum = |st: &DistantState| -> u64 { st.cells.values().map(|s| s.full_tris() + s.old.as_ref().map_or(0, Old::share)).sum::<u64>() + st.spawning.values().map(|s| s.full_of.values().sum::<u64>()).sum::<u64>() };
+        let sum = |st: &DistantState| -> u64 { st.cells.values().map(|s| s.full_of.by_ref.values().sum::<u64>() + s.old.as_ref().map_or(0, Old::share)).sum::<u64>() + st.spawning.values().map(|s| s.full_of.values().sum::<u64>()).sum::<u64>() };
         let world = World::new();
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let mut commands = Commands::new(&mut queue, &world);
@@ -2957,11 +3729,11 @@ pub(crate) mod tests {
         assert_eq!(st.budget().total(), 550);
         assert_eq!(st.budget().total(), sum(&st));
         let before = st.dying.len();
-        st.clear(&mut commands, false);
+        st.clear(&mut commands, false, None);
         assert_eq!(st.budget(), Budget::default());
         assert_eq!(st.dying.len(), before + 3, "indoors or the LOD off: the cell, its predecessor and the spawn hidden now, despawned in slices");
         st.cells.insert((12, 0), drawn_cell(0, None));
-        st.clear(&mut commands, true);
+        st.clear(&mut commands, true, None);
         assert!(st.dying.is_empty() && st.cells.is_empty(), "a travel: everything at once");
     }
 
@@ -3068,7 +3840,7 @@ pub(crate) mod tests {
         assert_ne!(with, plain, "cleared: rebuilt, drawn again");
         // The changes, both ways.
         let seen: HashSet<u32> = [2, 5].into();
-        let now: HashMap<u32, String> = [(5, "a".to_string()), (9, "b".to_string())].into();
+        let now: bevy::platform::collections::HashMap<u32, String> = [(5, "a".to_string()), (9, "b".to_string())].into();
         assert_eq!(override_changes(&seen, &now), [2, 9].into(), "2 cleared, 9 applied, 5 unchanged");
         assert!(override_changes(&seen, &[(2, String::new()), (5, String::new())].into()).is_empty());
         // The cells holding them are marked, drawn or being spawned.

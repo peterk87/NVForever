@@ -20,7 +20,7 @@ use fnv_game::idles::IdleSource;
 use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
 use nvf_assets::model::ModelCtx;
 use crate::pipboy_check::{upper_clip, CheckKeys};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// The third-person idle of a character looking at its Pip-Boy [observed: FalloutNV.esm
@@ -38,9 +38,13 @@ struct Raised(HashMap<u32, u32>);
 
 pub struct PuppetPipboyPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PuppetPipboySet;
+
 impl Plugin for PuppetPipboyPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<PeerPipboys>().init_resource::<Raised>().add_systems(Update, play.after(nvf_play::player::BodySet));
+        app.init_resource::<PeerPipboys>().init_resource::<Raised>().add_systems(Update, play.after(nvf_play::player::BodySet).in_set(PuppetPipboySet));
+        nvf_assets::gate_set(app, Update, PuppetPipboySet, |peers: Res<PeerPipboys>, raised: Res<Raised>| !peers.0.is_empty() || !raised.0.is_empty());
     }
 }
 

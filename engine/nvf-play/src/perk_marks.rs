@@ -106,7 +106,7 @@ fn mark(
     if let (true, Some(player), Some(phys), Some(rt)) = (aiming, player, phys, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
         let feet = player.feet;
         let drawn = *drawn;
-        let bodies: std::collections::HashMap<u32, [f32; 3]> = phys.npcs.iter().map(|(&id, b)| (id, b.ch.feet)).collect();
+        let bodies: bevy::platform::collections::HashMap<u32, [f32; 3]> = phys.npcs.iter().map(|(&id, b)| (id, b.ch.feet)).collect();
         now = with_world(rt, &mut sim, |rt| {
             let g = &mut rt.game;
             let mut out = Vec::new();

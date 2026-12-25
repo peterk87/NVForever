@@ -1,6 +1,7 @@
 //! The state `nvse_traits` keeps in `Game`: plain data, apart from the functions that
 //! work on it (#9648).
 
+use fnv_sim::form::FormMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use fnv_sim::FormId;
 use std::collections::HashMap;
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 #[derive(Debug)]
 pub struct TraitState {
     pub values: HashMap<(FormId, u8, i64), f64>,
-    pub sources: HashMap<FormId, String>,
+    pub sources: FormMap<String>,
     pub ism: HashMap<(FormId, i64), u32>,
     /// Unique per-`Game` instance identity so renderer caches never reuse session trait
     /// state across a restored or recreated `Game`.
@@ -35,7 +36,7 @@ impl Default for TraitState {
     fn default() -> Self {
         Self {
             values: HashMap::new(),
-            sources: HashMap::new(),
+            sources: Default::default(),
             ism: HashMap::new(),
             instance_id: NEXT_TRAIT_STATE_ID.fetch_add(1, Ordering::Relaxed),
             image_space_revision: 0,

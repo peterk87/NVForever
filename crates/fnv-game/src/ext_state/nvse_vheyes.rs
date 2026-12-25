@@ -1,8 +1,8 @@
 //! The state `nvse_vheyes` keeps in `Game`: plain data, apart from the functions that
 //! work on it (#9648).
 
+use fnv_sim::form::FormMap;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// vheyes-nvse's session state.
 #[derive(Debug, Default)]
@@ -12,7 +12,7 @@ pub struct VheyesState {
     pub moon_angle: f64,
     /// QueueRefClone's stamps: reference -> its base's model path (lower case) when last
     /// acknowledged.
-    pub stamps: HashMap<FormId, String>,
+    pub stamps: FormMap<String>,
     /// DeferRefUpdate3D's waiting references, with their stamp flags.
     pub deferred: Vec<(FormId, bool)>,
     /// References whose 3D the engine should build again from their base's model.

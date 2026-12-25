@@ -87,6 +87,7 @@
 //!   counted twice by the load's Enter, so one Leave left the barrage aimed at the player
 //!   for good].
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::script::Runtime;
 use crate::script_events::{trigger_changes, Capsule, TriggerKind, TriggerShape};
 use crate::phys::PhysState;
@@ -96,7 +97,107 @@ use fnv_phys::CharacterParams;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use fnv_world::transform::ref_rotation;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
+
+#[derive(Default)]
+struct SoaShapes {
+    cx: Vec<f32>,
+    cy: Vec<f32>,
+    cz: Vec<f32>,
+    /// Precomputed `shape.bounding_reach() + 1e-4` for fast conservative sphere reject.
+    base_reach: Vec<f32>,
+    entries: Vec<(FormId, TriggerShape)>,
+}
+
+impl SoaShapes {
+    fn clear(&mut self) {
+        self.cx.clear();
+        self.cy.clear();
+        self.cz.clear();
+        self.base_reach.clear();
+        self.entries.clear();
+    }
+
+    fn push(&mut self, r: FormId, s: TriggerShape) {
+        self.cx.push(s.pos[0]);
+        self.cy.push(s.pos[1]);
+        self.cz.push(s.pos[2]);
+        self.base_reach.push(s.bounding_reach() + 1e-4);
+        self.entries.push((r, s));
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Chunked 8-wide sphere reject before exact `TriggerShape::touches` [design].
+    fn test_actor(&self, a: FormId, cap: &Capsule, now: &mut BTreeSet<(FormId, FormId)>) {
+        let n = self.entries.len();
+        let ax = cap.feet[0];
+        let ay = cap.feet[1];
+        let az = cap.feet[2] + 0.5 * cap.height;
+        let cap_r = (0.5 * cap.height.max(0.0)).max(cap.radius.max(0.0));
+        let cx = &self.cx[..n];
+        let cy = &self.cy[..n];
+        let cz = &self.cz[..n];
+        let br = &self.base_reach[..n];
+        let mut i = 0;
+        while i + 8 <= n {
+            let mut mask = 0u8;
+            for k in 0..8 {
+                let j = i + k;
+                let dx = ax - cx[j];
+                let dy = ay - cy[j];
+                let dz = az - cz[j];
+                let reach = br[j] + cap_r;
+                if dx * dx + dy * dy + dz * dz <= reach * reach {
+                    mask |= 1u8 << k;
+                }
+            }
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                let (t, ref s) = self.entries[i + k];
+                if s.touches(cap) {
+                    now.insert((t, a));
+                }
+            }
+            i += 8;
+        }
+        while i < n {
+            let dx = ax - cx[i];
+            let dy = ay - cy[i];
+            let dz = az - cz[i];
+            let reach = br[i] + cap_r;
+            if dx * dx + dy * dy + dz * dz <= reach * reach {
+                let (t, ref s) = self.entries[i];
+                if s.touches(cap) {
+                    now.insert((t, a));
+                }
+            }
+            i += 1;
+        }
+    }
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct ShapesCacheKey {
+    world_id: u64,
+    presence_serial: u64,
+    cell_or_base_rev: u64,
+    primitives_fp: u64,
+    guest: bool,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct ActorsCacheKey {
+    world_id: u64,
+    moved_rev: u64,
+    cell_or_base_rev: u64,
+    presence_serial: u64,
+    extra_rev: u64,
+}
 
 #[derive(Default)]
 pub struct Triggers {
@@ -108,13 +209,36 @@ pub struct Triggers {
     /// built from (`Game::script_primitive`): a reference a script moves, turns or
     /// rescales gets them built again at its new pose (#1091), one whose primitive a
     /// script adds or resizes (AddPrimitive, SetPrimitiveBound) with its new bounds (#7547).
-    shapes: HashMap<FormId, (Pose, ScriptPrim, Vec<TriggerShape>)>,
+    shapes: FormMap<(Pose, ScriptPrim, Vec<TriggerShape>)>,
     /// Scripts with a trigger block, by SCPT.
-    has_blocks: HashMap<FormId, bool>,
+    has_blocks: FormMap<bool>,
     /// Scripts with an OnHit / OnHitWith block, by SCPT (#3662).
-    has_hit_blocks: HashMap<FormId, bool>,
+    has_hit_blocks: FormMap<bool>,
     /// Actor references (ACHR, ACRE) placed in each cell, once listed.
-    actors_by_cell: HashMap<FormId, Vec<FormId>>,
+    actors_by_cell: FormMap<Vec<FormId>>,
+    /// Per-cell `(trigger_candidates, hit_candidates)` cached once from immutable ESM
+    /// placement and script data so steady frames avoid rescanning `scripted_by_cell`.
+    cell_candidates: FormMap<(Vec<FormId>, Vec<FormId>)>,
+    /// Cached SoA trigger shapes and invalidation metadata (`NVF_SCRIPT_CACHE`) [design].
+    soa_valid: bool,
+    soa_key: ShapesCacheKey,
+    soa_cells: BTreeSet<FormId>,
+    soa_shapes: SoaShapes,
+    /// Active triggers currently materialised in `World::refs` (or with `extra.scale`)
+    /// whose pose must be checked on steady frames for in-cell `SetPos`/`SetAngle`/`SetScale`.
+    watched_trigger_poses: Vec<(FormId, Pose)>,
+    /// Active `ProjectileZoneEntry::Zone` references currently materialised in `World::refs`.
+    watched_zone_poses: Vec<FormId>,
+    /// Cached present, living actor IDs in loaded cells with `(placed_pos, fallback_scale)`.
+    actors_cache_valid: bool,
+    actors_cache_key: ActorsCacheKey,
+    actors_cache_cells: BTreeSet<FormId>,
+    cached_actors: Vec<(FormId, [f32; 3], f32)>,
+    /// Present actors in the loaded cells including dead ones. Positions
+    /// and scale here are the placement defaults, never values from extras.
+    present_actors: Vec<(FormId, [f32; 3], f32)>,
+    /// Reusable scratch buffer for `actors_cached`.
+    actors_scratch: Vec<(FormId, Capsule)>,
     /// (trigger, actor) pairs touching after the last frame.
     pub inside: BTreeSet<(FormId, FormId)>,
     /// (trigger, actor) pairs that were inside when the trigger's cell unloaded, the
@@ -128,20 +252,20 @@ pub struct Triggers {
     /// Of the candidates' volumes, those from Gas Trap-layer phantoms: the gas clouds
     /// shots, blasts and guns fired inside set off (`crate::gas_traps`, #2687). Built
     /// and dropped with [`Triggers::shapes`].
-    gas: HashMap<FormId, Vec<TriggerShape>>,
+    gas: FormMap<Vec<TriggerShape>>,
     /// Scripted non-actor references in loaded cells checked for a Projectile Zone primitive
     /// (`XPRM` with `XTRI 23`, `fnv_phys::layers::PROJECTILE_ZONE`) (#3662): `Zone` holds
     /// the decoded primitive kind and world-space volume at its last pose, `NotZone` records
     /// that the reference is not on layer 23 keyed by reference alone so pose changes never
     /// re-decode its record. Pruned when cells unload.
-    projectile_zones: HashMap<FormId, ProjectileZoneEntry>,
+    projectile_zones: FormMap<ProjectileZoneEntry>,
     /// A co-op guest's game: its story triggers are held ([`Triggers::held_for_guest`]).
     guest: bool,
     /// This game has been a co-op guest's (`Game::coop_guest` set) since it joined.
     was_guest: bool,
     /// Candidates whose volumes come from their model's trigger shapes (traps: bear
     /// traps, tripwires, pressure plates), not from a placed primitive.
-    from_model: std::collections::HashSet<FormId>,
+    from_model: FormSet,
     /// Number of `XPRM` decodes performed for `projectile_zones` (test aid).
     #[cfg(test)]
     projectile_zone_decodes: u64,
@@ -239,7 +363,13 @@ impl Triggers {
     /// Drop cached Projectile Zone entries whose references are no longer in any loaded
     /// cell (when cells unload or a reference moves to an unloaded cell) (#3662).
     pub(crate) fn prune_unloaded_projectile_zones(&mut self, game: &fnv_game::Game) {
+        let before = self.projectile_zones.len();
         self.projectile_zones.retain(|r, _| game.cell_of(*r).is_some_and(|c| game.loaded_cells.contains(&c)));
+        // The next `update` looks the zones up again, also when the player is back in the
+        // same cells by then and everything else it keys on is unchanged.
+        if self.projectile_zones.len() != before {
+            self.soa_valid = false;
+        }
     }
 }
 
@@ -320,6 +450,83 @@ pub fn model_shapes(objects: &[fnv_collide::CollisionObject], pos: [f32; 3], rot
             Some(TriggerShape { pos: [pos[0] + rc[0], pos[1] + rc[1], pos[2] + rc[2]], rot, scale, kind })
         })
         .collect()
+}
+
+/// Fill `rt.triggers.actors_scratch` with the living present actors in loaded cells and
+/// their live capsules, caching the filtered actor list across steady frames [design].
+fn fill_actors_cached(rt: &mut Runtime, phys: &PhysState, player: Capsule) {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| !std::env::var("NVF_TRIGGER_MEMBERS").is_ok_and(|s| s.trim() == "0"));
+    fill_actor_capsules(rt, phys, player, keep);
+}
+
+fn fill_actor_capsules(rt: &mut Runtime, phys: &PhysState, player: Capsule, keep: bool) {
+    let g = &rt.game;
+    let key = ActorsCacheKey {
+        world_id: g.world.instance_id(),
+        moved_rev: g.moved.rev(),
+        cell_or_base_rev: g.world.cell_or_base_rev(),
+        presence_serial: g.world.presence_serial(),
+        extra_rev: g.extra.rev(),
+    };
+    if !rt.triggers.actors_cache_valid || rt.triggers.actors_cache_key != key || rt.triggers.actors_cache_cells != g.loaded_cells {
+        // Only death and fallback scale come from extra. When that is the
+        // only invalidation, reuse the exact sorted membership, even when
+        // someone died or came back to life. Game::present is covered by
+        // presence_serial, cell_of by cell_or_base_rev, and a moved actor
+        // arriving from another cell by moved_rev and loaded_cells.
+        let with_new_extra = ActorsCacheKey { extra_rev: key.extra_rev, ..rt.triggers.actors_cache_key };
+        if !keep || !rt.triggers.actors_cache_valid || with_new_extra != key || rt.triggers.actors_cache_cells != g.loaded_cells {
+            let placed = g.world.placed;
+            let mut ids: BTreeSet<FormId> = BTreeSet::new();
+            for c in &g.loaded_cells {
+                let list = rt.triggers.actors_by_cell.entry(*c).or_insert_with(|| {
+                    placed.by_cell.get(c).map_or_else(Vec::new, |v| v.iter().copied().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))).collect())
+                });
+                ids.extend(list.iter().copied());
+            }
+            // As in [`actors`]: whoever stands there now, with a script or without (#9861).
+            // `cell_or_base_rev` in the key moves when one of them comes or goes.
+            let mut here = Vec::new();
+            for &c in &g.loaded_cells {
+                g.world.changed_in_cell(c, &mut here);
+            }
+            ids.extend(here.into_iter().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))));
+            rt.triggers.present_actors.clear();
+            for r in ids {
+                if g.present(r) && g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)) {
+                    if let Some(p) = placed.get(r) {
+                        rt.triggers.present_actors.push((r, p.pos, p.scale.unwrap_or(1.0)));
+                    }
+                }
+            }
+            rt.triggers.actors_cache_cells.clone_from(&g.loaded_cells);
+        }
+        rt.triggers.cached_actors.clear();
+        for &(r, pos, scale) in &rt.triggers.present_actors {
+            let extra = g.extra.get(&r);
+            if !extra.is_some_and(|e| e.dead) {
+                let fallback = extra.and_then(|e| e.scale).map_or(scale, |v| v as f32);
+                rt.triggers.cached_actors.push((r, pos, fallback));
+            }
+        }
+        rt.triggers.actors_cache_key = key;
+        rt.triggers.actors_cache_valid = true;
+    }
+    let npc = CharacterParams::default();
+    let out = &mut rt.triggers.actors_scratch;
+    out.clear();
+    out.push((FormId::PLAYER_REF, player));
+    for &(r, placed_pos, fallback_scale) in &rt.triggers.cached_actors {
+        let state = g.world.peek(r);
+        let feet = phys
+            .npcs
+            .get(&r.0)
+            .map(|b| b.ch.feet)
+            .unwrap_or_else(|| state.map_or(placed_pos, |s| s.pos));
+        let k = state.and_then(|s| s.scale).unwrap_or(fallback_scale).max(0.0);
+        out.push((r, Capsule { feet, radius: npc.radius * k, height: npc.height * k }));
+    }
 }
 
 /// The actors that can fire triggers now, with their capsules: the player (its physics
@@ -500,25 +707,226 @@ pub fn objects_on_traps(t: &Triggers, game: &fnv_game::Game, phys: &mut PhysStat
 pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Option<&nvf_assets::GameData>, player: Option<Capsule>, joining: bool, objects: &[(FormId, FormId)]) {
     rt.game.player.live_capsule = player.map(|c| [c.radius, c.height]);
     let guest = rt.triggers.held_for_guest(rt.game.coop_guest, joining);
+    let use_cache = fnv_game::game::nvf_script_cache();
+    if use_cache {
+        let key = ShapesCacheKey {
+            world_id: rt.game.world.instance_id(),
+            presence_serial: rt.game.world.presence_serial(),
+            cell_or_base_rev: rt.game.world.cell_or_base_rev(),
+            primitives_fp: rt.game.script_primitives_fingerprint(),
+            guest,
+        };
+        let mut cache_hit = rt.triggers.soa_valid
+            && rt.triggers.soa_key == key
+            && rt.triggers.soa_cells == rt.game.loaded_cells;
+        if cache_hit {
+            for &(r, cached_pose) in &rt.triggers.watched_trigger_poses {
+                if pose_of(rt, r) != Some(cached_pose) {
+                    cache_hit = false;
+                    break;
+                }
+            }
+        }
+        if cache_hit && !rt.triggers.watched_zone_poses.is_empty() {
+            let watched: Vec<FormId> = rt.triggers.watched_zone_poses.clone();
+            for r in watched {
+                let Some(pose) = pose_of(rt, r) else { continue };
+                let script_kind = script_primitive_kind(&rt.game, r);
+                if let Some(ProjectileZoneEntry::Zone { record_kind, pose: at, shape }) = rt.triggers.projectile_zones.get_mut(&r) {
+                    let kind = script_kind.unwrap_or(*record_kind);
+                    if *at != pose || shape.kind != kind {
+                        *at = pose;
+                        *shape = TriggerShape { pos: pose.0, rot: ref_rotation(pose.1), scale: pose.2, kind };
+                    }
+                }
+            }
+        }
+        if !cache_hit {
+            let data = rt.game.data;
+            let mut candidates: Vec<FormId> = Vec::new();
+            let mut hit_candidates: Vec<FormId> = Vec::new();
+            {
+                let Triggers { cell_candidates, has_blocks, has_hit_blocks, .. } = &mut rt.triggers;
+                for &c in &rt.game.loaded_cells {
+                    let (trig, hit) = cell_candidates.entry(c).or_insert_with(|| {
+                        let mut trig = Vec::new();
+                        let mut hit = Vec::new();
+                        for &r in data.scripted_by_cell.get(&c).map_or(&[][..], |v| v.as_slice()) {
+                            let Some(placed) = rt.game.world.placed.get(r) else { continue };
+                            let Some(script) = data.script_of_base(placed.base) else { continue };
+                            let has = *has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
+                            if has {
+                                trig.push(r);
+                            }
+                            if !is_actor(&placed.sig) {
+                                let has_hit = *has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
+                                if has_hit {
+                                    hit.push(r);
+                                }
+                            }
+                        }
+                        (trig, hit)
+                    });
+                    candidates.extend_from_slice(trig);
+                    hit_candidates.extend_from_slice(hit);
+                }
+            }
+            rt.triggers.soa_shapes.clear();
+            rt.triggers.watched_trigger_poses.clear();
+            for r in candidates {
+                if !rt.game.present(r) {
+                    continue;
+                }
+                let Some(pose) = pose_of(rt, r) else { continue };
+                let prim = rt.game.script_primitive(r);
+                if rt.triggers.shapes.get(&r).is_some_and(|(at, _, _)| *at != pose) {
+                    rt.triggers.shapes.remove(&r);
+                    rt.triggers.gas.remove(&r);
+                    bevy::log::info!("script: trigger {} moved: its volumes follow", rt.game.data.name(r));
+                }
+                // A script added or resized its primitive (#7547; the key's
+                // `primitives_fp` has this branch run then).
+                if rt.triggers.shapes.get(&r).is_some_and(|(_, was, _)| *was != prim) {
+                    rt.triggers.shapes.remove(&r);
+                    rt.triggers.gas.remove(&r);
+                    bevy::log::info!("script: trigger {} changed its primitive: its volume follows", rt.game.data.name(r));
+                }
+                if guest && !rt.triggers.from_model.contains(&r) && rt.triggers.shapes.contains_key(&r) {
+                    continue;
+                }
+                if !rt.triggers.shapes.contains_key(&r) {
+                    match lookup(play, rt, r, pose) {
+                        Lookup::Shapes(s) => {
+                            rt.triggers.from_model.remove(&r);
+                            rt.triggers.shapes.insert(r, (pose, prim, s));
+                            if guest {
+                                continue;
+                            }
+                        }
+                        // Read now when the cell loader has not read the model yet (#7900;
+                        // the uncached branch below says why).
+                        Lookup::Model(path, pos, rot, scale, at) => {
+                            let objects = phys.model_triggers_now(assets, &path);
+                            let s = model_shapes(&objects, pos, rot, scale);
+                            if !s.is_empty() {
+                                bevy::log::info!("script: trigger {} has {} trigger volume(s) in its model", rt.game.data.name(r), s.len());
+                            }
+                            rt.triggers.from_model.insert(r);
+                            let gas: Vec<_> = objects.iter().filter(|o| o.layer == fnv_phys::layers::GAS_TRAP).cloned().collect();
+                            let gas = model_shapes(&gas, pos, rot, scale);
+                            if !gas.is_empty() {
+                                bevy::log::info!("script: {} has {} gas volume(s) in its model", rt.game.data.name(r), gas.len());
+                                rt.triggers.gas.insert(r, gas);
+                            }
+                            rt.triggers.shapes.insert(r, (at, prim, s));
+                        }
+                    }
+                }
+                if rt.game.world.peek(r).is_some() || rt.game.extra.get(&r).is_some_and(|e| e.scale.is_some()) {
+                    rt.triggers.watched_trigger_poses.push((r, pose));
+                }
+                let list = rt.triggers.shapes[&r].2.clone();
+                for s in list {
+                    rt.triggers.soa_shapes.push(r, s);
+                }
+            }
+            rt.triggers.prune_unloaded_projectile_zones(&rt.game);
+            rt.triggers.watched_zone_poses.clear();
+            for r in hit_candidates {
+                if !rt.game.present(r) {
+                    continue;
+                }
+                let Some(pose) = pose_of(rt, r) else { continue };
+                match rt.triggers.projectile_zones.get_mut(&r) {
+                    Some(ProjectileZoneEntry::NotZone) => {}
+                    Some(ProjectileZoneEntry::Zone { record_kind, pose: at, shape }) => {
+                        let kind = script_primitive_kind(&rt.game, r).unwrap_or(*record_kind);
+                        if *at != pose || shape.kind != kind {
+                            *at = pose;
+                            *shape = TriggerShape { pos: pose.0, rot: ref_rotation(pose.1), scale: pose.2, kind };
+                        }
+                        if rt.game.world.peek(r).is_some() || rt.game.extra.get(&r).is_some_and(|e| e.scale.is_some()) {
+                            rt.triggers.watched_zone_poses.push(r);
+                        }
+                    }
+                    None => {
+                        #[cfg(test)]
+                        {
+                            rt.triggers.projectile_zone_decodes += 1;
+                        }
+                        let entry = match projectile_zone_record_kind(play, r) {
+                            Some(record_kind) => {
+                                bevy::log::info!("script: {} has a Projectile Zone primitive (XTRI 23)", rt.game.data.name(r));
+                                let kind = script_primitive_kind(&rt.game, r).unwrap_or(record_kind);
+                                let shape = TriggerShape { pos: pose.0, rot: ref_rotation(pose.1), scale: pose.2, kind };
+                                if rt.game.world.peek(r).is_some() || rt.game.extra.get(&r).is_some_and(|e| e.scale.is_some()) {
+                                    rt.triggers.watched_zone_poses.push(r);
+                                }
+                                ProjectileZoneEntry::Zone { record_kind, pose, shape }
+                            }
+                            None => ProjectileZoneEntry::NotZone,
+                        };
+                        rt.triggers.projectile_zones.insert(r, entry);
+                    }
+                }
+            }
+            rt.triggers.soa_key = key;
+            rt.triggers.soa_cells = rt.game.loaded_cells.clone();
+            rt.triggers.soa_valid = true;
+        }
+        let Some(player) = player else { return };
+        let mut now = BTreeSet::new();
+        if !rt.triggers.soa_shapes.is_empty() {
+            if guest {
+                rt.triggers.soa_shapes.test_actor(FormId::PLAYER_REF, &player, &mut now);
+            } else {
+                fill_actors_cached(rt, phys, player);
+                let Triggers { soa_shapes, actors_scratch, .. } = &rt.triggers;
+                for (a, cap) in actors_scratch {
+                    soa_shapes.test_actor(*a, cap, &mut now);
+                }
+                // Another player's actor sets off only the triggers `for_this_actor` admits.
+                for (a, cap) in coop_players(rt) {
+                    let mut own = BTreeSet::new();
+                    rt.triggers.soa_shapes.test_actor(a, &cap, &mut own);
+                    now.extend(own.into_iter().filter(|&(t, a)| for_this_actor(&rt.game, t, a)));
+                }
+                // Loose objects on the traps' plates ([`objects_on_traps`]).
+                now.extend(objects.iter().copied().filter(|(t, o)| rt.triggers.from_model.contains(t) && rt.game.present(*o)));
+            }
+        }
+        occupancy_changed(rt, now);
+        return;
+    }
     let data = rt.game.data;
     let mut candidates: Vec<FormId> = Vec::new();
     let mut hit_candidates: Vec<FormId> = Vec::new();
-    for c in &rt.game.loaded_cells {
-        for &r in data.scripted_by_cell.get(c).map_or(&[][..], |v| v.as_slice()) {
-            let Some(placed) = rt.game.world.placed.get(r) else { continue };
-            let Some(script) = data.script_of_base(placed.base) else { continue };
-            let has = *rt.triggers.has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
-            if has {
-                candidates.push(r);
-            }
-            // Only non-actor references (`REFR`) can carry `XPRM` primitives; skip
-            // `ACHR`/`ACRE` up front so moving scripted actors are never probed (#3662).
-            if !is_actor(&placed.sig) {
-                let has_hit = *rt.triggers.has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
-                if has_hit {
-                    hit_candidates.push(r);
+    {
+        let Triggers { cell_candidates, has_blocks, has_hit_blocks, .. } = &mut rt.triggers;
+        for &c in &rt.game.loaded_cells {
+            let (trig, hit) = cell_candidates.entry(c).or_insert_with(|| {
+                let mut trig = Vec::new();
+                let mut hit = Vec::new();
+                for &r in data.scripted_by_cell.get(&c).map_or(&[][..], |v| v.as_slice()) {
+                    let Some(placed) = rt.game.world.placed.get(r) else { continue };
+                    let Some(script) = data.script_of_base(placed.base) else { continue };
+                    let has = *has_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| TRIGGER_BLOCKS.iter().any(|&b| u.has_block(b))));
+                    if has {
+                        trig.push(r);
+                    }
+                    // Only non-actor references (`REFR`) can carry `XPRM` primitives; skip
+                    // `ACHR`/`ACRE` up front so moving scripted actors are never probed (#3662).
+                    if !is_actor(&placed.sig) {
+                        let has_hit = *has_hit_blocks.entry(script).or_insert_with(|| data.script(script).is_some_and(|u| HIT_BLOCKS.iter().any(|&b| u.has_block(b))));
+                        if has_hit {
+                            hit.push(r);
+                        }
+                    }
                 }
-            }
+                (trig, hit)
+            });
+            candidates.extend_from_slice(trig);
+            hit_candidates.extend_from_slice(hit);
         }
     }
     let mut shapes = Vec::new();
@@ -630,6 +1038,12 @@ pub fn update(rt: &mut Runtime, play: &PlayWorld, phys: &PhysState, assets: Opti
             now.extend(objects.iter().copied().filter(|(t, o)| rt.triggers.from_model.contains(t) && rt.game.present(*o)));
         }
     }
+    occupancy_changed(rt, now);
+}
+
+/// The end of a frame's [`update`], with or without the script cache: `now` are the pairs that
+/// touch. Tells the scripts who entered, is inside and left, and keeps who is away.
+fn occupancy_changed(rt: &mut Runtime, now: BTreeSet<(FormId, FormId)>) {
     // The pairs kept while their trigger's cell was out of reach: those whose cell is
     // loaded again come back now (below: a Leave, then an Enter for one still touching);
     // the rest still count as inside, so their trigger's cell staying away keeps them.
@@ -1105,6 +1519,33 @@ mod tests {
             (state, sim, play, phys)
         }
 
+        #[test]
+        fn actor_members_survive_revive_scale_change_and_cell_exit() {
+            let (mut state, mut sim, _, phys) = build_harness();
+            with_world(state.rt.as_mut().unwrap(), &mut sim, |rt| {
+                let read = |rt: &mut Runtime| {
+                    fill_actor_capsules(rt, &phys, still_player(), true);
+                    let got = rt.triggers.actors_scratch.clone();
+                    assert_eq!(got, actors(rt, &phys, still_player()));
+                    got.into_iter().find_map(|(r, cap)| (r == NPC_REF).then_some(cap))
+                };
+                let original = read(rt).unwrap();
+                rt.game.extra.entry(NPC_REF).or_default().dead = true;
+                assert!(read(rt).is_none());
+                let live = rt.game.extra.entry(NPC_REF).or_default();
+                live.dead = false;
+                live.scale = Some(2.0);
+                let large = read(rt).unwrap();
+                assert!(large.radius > original.radius);
+                rt.game.extra.entry(NPC_REF).or_default().scale = None;
+                assert_eq!(read(rt), Some(original));
+                rt.game.loaded_cells.remove(&CELL_A);
+                assert!(read(rt).is_none());
+                rt.game.loaded_cells.insert(CELL_A);
+                assert_eq!(read(rt), Some(original));
+            });
+        }
+
         /// #3662 / PR #4101: moving scripted actors (`ACHR`/`ACRE`) and moving non-layer-23
         /// `REFR`s must not re-decode `XPRM` on pose change.
         #[test]
@@ -1397,6 +1838,29 @@ mod tests {
             assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 1), "left, not entered");
             assert!(rt.triggers.away.is_empty() && !rt.triggers.inside.contains(&(TRIG_REF, NPC_REF)));
             assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0));
+        }
+
+        /// #9120 with the script cache on, as the game runs: a loose object on a trap's plate
+        /// (a volume from the trap's model) enters it once and leaves it once; the same object
+        /// in a volume that is no trap's sets off nothing.
+        #[test]
+        fn a_loose_object_on_a_traps_plate_enters_and_leaves() {
+            let (mut state, mut sim, play, phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            let mut step = |rt: &mut Runtime, objects: &[(FormId, FormId)]| {
+                let (e, l) = (rt.triggers.entered, rt.triggers.left);
+                with_world(rt, &mut sim, |rt| update(rt, &play, &phys, None, Some(still_player()), false, objects));
+                (rt.triggers.entered - e, rt.triggers.left - l)
+            };
+            let on = [(TRIG_REF, PLAIN_REFR)];
+            assert_eq!(step(rt, &[]), (0, 0));
+            assert_eq!(step(rt, &on), (0, 0), "no trap's volume");
+            rt.triggers.from_model.insert(TRIG_REF);
+            assert_eq!(step(rt, &on), (1, 0), "lands on the plate");
+            assert!(rt.triggers.inside.contains(&(TRIG_REF, PLAIN_REFR)));
+            assert_eq!(step(rt, &on), (0, 0));
+            assert_eq!(step(rt, &[]), (0, 1), "taken off it");
+            assert_eq!(step(rt, &[]), (0, 0));
         }
 
         /// #7547 control: the same enter and leave when the box keeps its bounds and the

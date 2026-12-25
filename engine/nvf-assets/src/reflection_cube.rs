@@ -59,7 +59,7 @@ use bevy::render::render_resource::{Extent3d, TexelCopyBufferLayout, TextureDime
 use bevy::render::renderer::RenderQueue;
 use bevy::render::texture::GpuImage;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -462,8 +462,9 @@ impl<K: Copy + PartialEq> Upload<K> {
     }
 }
 
-fn extract_cubes(cubes: Extract<Query<&ReflectionCube>>, mut uploads: ResMut<CubeUploads>) {
-    let mut live = HashSet::new();
+/// `live` is kept from frame to frame for its memory alone.
+fn extract_cubes(cubes: Extract<Query<&ReflectionCube>>, mut uploads: ResMut<CubeUploads>, mut live: Local<HashSet<AssetId<Image>>>) {
+    live.clear();
     for cube in &cubes {
         let id = cube.specular.id();
         uploads.0.entry(id).or_default().receive(cube);

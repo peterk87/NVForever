@@ -11,11 +11,11 @@
 //! the record. A view borrows nothing from the [`Game`], so the dialogue's code can hold
 //! one while it changes the game state.
 
+use fnv_sim::form::FormMap;
 use crate::data::{topic_type, GameData, InfoDef, TopicDef};
 use crate::game::Game;
 use fnv_sim::FormId;
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -25,13 +25,13 @@ mod said_history_tests;
 /// The edited copies and what follows from them.
 #[derive(Debug, Clone, Default)]
 pub struct Edited {
-    infos: HashMap<FormId, InfoDef>,
-    topics: HashMap<FormId, TopicDef>,
+    infos: FormMap<InfoDef>,
+    topics: FormMap<TopicDef>,
     /// The top-level topic list again once a topic's flags or priority changed
     /// ([`GameData::top_level`]).
     top_level: Option<Vec<FormId>>,
     /// [`GameData::linked_from`] again for the topics a line's added Link From names.
-    linked_from: HashMap<FormId, Vec<FormId>>,
+    linked_from: FormMap<Vec<FormId>>,
 }
 
 /// The session's dialogue edits ([`Game::dialogue_edits`]).
@@ -42,7 +42,7 @@ pub struct DialogueEdits {
     /// TopicInfoSetSaidOnce), by line; a load drops them, the save's said lines are the
     /// game's own [hypothesis: the value lives on the line in the original and only a
     /// baked change goes into the save].
-    pub(crate) said_once: HashMap<FormId, bool>,
+    pub(crate) said_once: FormMap<bool>,
 }
 
 impl DialogueEdits {
@@ -52,7 +52,7 @@ impl DialogueEdits {
 
     /// What rides across a load: the records' edits, not the said-once values.
     pub(crate) fn for_session(&mut self) -> DialogueEdits {
-        DialogueEdits { recs: std::mem::take(&mut self.recs), said_once: HashMap::new() }
+        DialogueEdits { recs: std::mem::take(&mut self.recs), said_once: Default::default() }
     }
 }
 

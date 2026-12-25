@@ -70,7 +70,7 @@ use bevy::core_pipeline::core_3d::{AlphaMask3d, Opaque3d};
 use bevy::core_pipeline::prepass::{AlphaMask3dPrepass, Opaque3dPrepass};
 use bevy::prelude::*;
 use bevy::render::render_phase::ViewBinnedRenderPhases;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
@@ -256,6 +256,8 @@ static PIPELINES_WAITING: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// The layer, when the profile is asked for.
 pub fn layer() -> Option<BoxedLayer> {
     interval()?;
+    // The AI's and the physics mover's per-actor spans are made only for this profile.
+    fnv_sim::detail_spans::enable();
     Some(Box::new(SpanTimes))
 }
 
@@ -392,6 +394,7 @@ impl Plugin for ProfilePlugin {
         // #7556: the mesh change sync and the occlusion layer pass count into these.
         app.insert_resource(MeshSyncCounts { every, ..default() }).add_systems(Last, report_mesh_sync);
         app.insert_resource(OcclusionLayerCounts { every, ..default() }).add_systems(Last, report_occlusion_layers);
+        app.add_systems(Last, report_heavy);
         // #7559: the actor pose, material and animation-request counters.
         crate::anim_probe::enable();
         app.insert_resource(AnimWindow { every, ..default() }).add_systems(Last, report_anims);
@@ -412,6 +415,7 @@ impl Plugin for ProfilePlugin {
         nvf_play::perf_probe::enable();
         app.insert_resource(StreamingWindow { every, ..default() }).add_systems(Last, report_streaming);
         if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render.add_systems(bevy::render::Render, (move |last: Local<Option<Instant>>, views: Query<(&bevy::render::view::ExtractedView, &bevy::render::view::RenderVisibleEntities)>, prepass: Res<ViewBinnedRenderPhases<Opaque3dPrepass>>, instances: Res<bevy::pbr::RenderMeshInstances>, meshes: Res<bevy::render::render_asset::RenderAssets<bevy::render::mesh::RenderMesh>>, ranges: Res<bevy::render::view::RenderVisibilityRanges>| heavy_meshes(every, last, views, prepass, instances, meshes, ranges)).in_set(bevy::render::RenderSystems::Render));
             render.add_systems(bevy::render::Render, pipeline_counts.in_set(bevy::render::RenderSystems::Render));
             render.add_systems(bevy::render::Render, (move |mut last: Local<Option<Instant>>, shadow: Res<ViewBinnedRenderPhases<bevy::pbr::Shadow>>, opaque: Res<ViewBinnedRenderPhases<Opaque3d>>, mask: Res<ViewBinnedRenderPhases<AlphaMask3d>>, prepass: Res<ViewBinnedRenderPhases<Opaque3dPrepass>>, mask_prepass: Res<ViewBinnedRenderPhases<AlphaMask3dPrepass>>, transparent: Res<bevy::render::render_phase::ViewSortedRenderPhases<bevy::core_pipeline::core_3d::Transparent3d>>| {
                 // The render world has no clock of its own: real time.
@@ -442,6 +446,174 @@ fn pipeline_counts(cache: Res<bevy::render::render_resource::PipelineCache>) {
     use std::sync::atomic::Ordering::Relaxed;
     PIPELINES.store(cache.pipelines().count() as u64, Relaxed);
     PIPELINES_WAITING.store(cache.waiting_pipelines().count() as u64, Relaxed);
+}
+
+/// What [`heavy_meshes`] found in the render world for [`report_heavy`]: per view with a depth
+/// prepass (visible meshes, triangles, vertices), and the largest view's meshes by triangles.
+#[derive(Default)]
+struct Heavy {
+    views: Vec<(usize, u64, u64)>,
+    /// (entity, triangles, vertices, dithers: has a crossfading visibility range).
+    top: Vec<(Entity, u64, u32, bool)>,
+}
+static HEAVY: Mutex<Option<Heavy>> = Mutex::new(None);
+
+/// `profile heavy:` (render world half): the CPU-visible meshes of every view that has a depth
+/// prepass, with their triangle counts (indices / 3, or vertices / 3 unindexed).
+fn heavy_meshes(
+    every: f32,
+    mut last: Local<Option<Instant>>,
+    views: Query<(&bevy::render::view::ExtractedView, &bevy::render::view::RenderVisibleEntities)>,
+    prepass: Res<ViewBinnedRenderPhases<Opaque3dPrepass>>,
+    instances: Res<bevy::pbr::RenderMeshInstances>,
+    meshes: Res<bevy::render::render_asset::RenderAssets<bevy::render::mesh::RenderMesh>>,
+    ranges: Res<bevy::render::view::RenderVisibilityRanges>,
+) {
+    let now = Instant::now();
+    let at = *last.get_or_insert(now);
+    if now.duration_since(at).as_secs_f32() < every {
+        return;
+    }
+    *last = Some(now);
+    let mut out = Heavy::default();
+    let mut best: Vec<(Entity, u64, u32, bool)> = Vec::new();
+    let mut best_tris = 0u64;
+    for (view, visible) in &views {
+        if !prepass.contains_key(&view.retained_view_entity) {
+            continue;
+        }
+        let Some(class) = visible.get::<Mesh3d>() else { continue };
+        let mut list: Vec<(Entity, u64, u32, bool)> = Vec::new();
+        let (mut tris, mut verts) = (0u64, 0u64);
+        for (_, main) in class.iter_visible() {
+            let Some(q) = instances.render_mesh_queue_data(*main) else { continue };
+            let Some(m) = meshes.get(q.mesh_asset_id()) else { continue };
+            let t = match m.buffer_info {
+                bevy::render::mesh::RenderMeshBufferInfo::Indexed { count, .. } => count as u64 / 3,
+                bevy::render::mesh::RenderMeshBufferInfo::NonIndexed => m.vertex_count as u64 / 3,
+            };
+            tris += t;
+            verts += m.vertex_count as u64;
+            list.push((main.id(), t, m.vertex_count, ranges.entity_has_crossfading_visibility_ranges(*main)));
+        }
+        out.views.push((list.len(), tris, verts));
+        if tris > best_tris {
+            best_tris = tris;
+            best = list;
+        }
+    }
+    best.sort_by_key(|a| std::cmp::Reverse(a.1));
+        out.top = best;
+    *HEAVY.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
+}
+
+/// `profile heavy:` (main world half): the prepass views' totals, then the largest view's
+/// triangles summed by placed reference (`RefVisual`, `ring` for the full-detail ring's
+/// draw-only copies) and its largest single meshes, with names and distances.
+#[allow(clippy::type_complexity)]
+fn report_heavy(
+    names: Query<(Option<&Name>, Option<&ChildOf>, Option<&nvf_play::RefVisual>, Has<nvf_play::DrawOnly>)>,
+    places: Query<&GlobalTransform>,
+    camera: Query<&GlobalTransform, With<nvf_play::PlayerCamera>>,
+    kinds: Query<(
+        Option<&MeshMaterial3d<nvf_assets::NifMaterial>>,
+        Has<MeshMaterial3d<nvf_assets::nif_surface_blend::NifBlendMaterial>>,
+        Has<MeshMaterial3d<crate::terrain::TerrainMaterial>>,
+        Has<MeshMaterial3d<crate::tree::LeafMaterial>>,
+        Has<MeshMaterial3d<crate::tree::BarkMaterial>>,
+        Has<MeshMaterial3d<crate::grass::GrassMaterial>>,
+    )>,
+    nif: Res<Assets<nvf_assets::NifMaterial>>,
+) {
+    let Some(h) = HEAVY.lock().unwrap_or_else(|e| e.into_inner()).take() else { return };
+    let views: Vec<String> = h.views.iter().map(|(n, t, v)| format!("{n} meshes {:.2} M tris {:.2} M verts", *t as f64 / 1e6, *v as f64 / 1e6)).collect();
+    info!("profile heavy: prepass views: {}", views.join("; "));
+    let cam = camera.iter().next().map(|g| g.translation());
+    let mut by_ref: HashMap<String, (u64, u32, f32, String)> = HashMap::new();
+    let mut singles: Vec<String> = Vec::new();
+    // The alpha-tested NIF shapes by model (its outermost names), for `profile heavy masked:`.
+    let mut by_masked: HashMap<String, (u64, u32)> = HashMap::new();
+    // Triangles by what the prepass runs for them: material kind (its alpha mode for NIF
+    // shapes), dither (crossfading range: a fragment stage in the depth prepass), ring or
+    // not; and by distance from the camera.
+    let mut by_kind: HashMap<String, (u64, u32)> = HashMap::new();
+    let mut by_dist = [(0u64, 0u32); 6];
+    let mut masked: Vec<bool> = Vec::with_capacity(h.top.len());
+    for (e, tris, _, dither) in &h.top {
+        let kind = match kinds.get(*e) {
+            Ok((Some(m), ..)) => match nif.get(&m.0).map(|m| m.base.alpha_mode) {
+                Some(AlphaMode::Opaque) => "nif opaque",
+                Some(AlphaMode::Mask(_)) => "nif mask",
+                Some(_) => "nif blended",
+                None => "nif ?",
+            },
+            Ok((None, true, ..)) => "nif blend-surface",
+            Ok((None, _, true, ..)) => "terrain",
+            Ok((None, _, _, true, ..)) => "leaf",
+            Ok((None, _, _, _, true, _)) => "bark",
+            Ok((None, _, _, _, _, true)) => "grass",
+            _ => "other",
+        };
+        masked.push(kind == "nif mask");
+        let slot = by_kind.entry(format!("{kind}{}", if *dither { "+dither" } else { "" })).or_default();
+        slot.0 += tris;
+        slot.1 += 1;
+        let d = cam.zip(places.get(*e).ok()).map_or(-1.0, |(c, g)| c.distance(g.translation()));
+        let b = [4096.0, 16384.0, 32768.0, 65536.0, 131072.0].iter().position(|x| d < *x).unwrap_or(5);
+        by_dist[b].0 += tris;
+        by_dist[b].1 += 1;
+    }
+    let mut kinds_list: Vec<_> = by_kind.into_iter().collect();
+    kinds_list.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
+    let kl: Vec<String> = kinds_list.iter().map(|(k, (t, n))| format!("{k} {:.2} M tris in {n}", *t as f64 / 1e6)).collect();
+    info!("profile heavy kinds: {}", kl.join(" | "));
+    let dl: Vec<String> = ["<4k", "4k-16k", "16k-32k", "32k-64k", "64k-128k", ">128k"].iter().zip(by_dist).map(|(l, (t, n))| format!("{l} {:.2} M tris in {n}", t as f64 / 1e6)).collect();
+    info!("profile heavy distance: {}", dl.join(" | "));
+    for (i, (e, tris, verts, _)) in h.top.iter().enumerate() {
+        let dist = cam.zip(places.get(*e).ok()).map_or(-1.0, |(c, g)| c.distance(g.translation()));
+        let (mut at, mut key, mut ring, mut parts) = (*e, None, false, Vec::new());
+        for _ in 0..24 {
+            let Ok((n, parent, r, d)) = names.get(at) else { break };
+            if let Some(n) = n {
+                if parts.len() < 3 {
+                    parts.push(n.as_str().to_string());
+                }
+            }
+            if let Some(r) = r {
+                key = Some(r.0);
+                ring = d;
+                break;
+            }
+            match parent {
+                Some(p) => at = p.parent(),
+                None => break,
+            }
+        }
+        let k = match key {
+            Some(r) => format!("{r:08X}{}", if ring { " ring" } else { "" }),
+            None => format!("(no ref) {}", parts.last().cloned().unwrap_or_default()),
+        };
+        if masked.get(i).copied().unwrap_or(false) {
+            let m = by_masked.entry(parts.join("<")).or_default();
+            m.0 += tris;
+            m.1 += 1;
+        }
+        let slot = by_ref.entry(k).or_insert((0, 0, dist, parts.join("<")));
+        slot.0 += tris;
+        slot.1 += 1;
+        if i < 25 {
+            singles.push(format!("{} {} tris {verts} verts at {dist:.0}", parts.join("<"), tris));
+        }
+    }
+    let mut refs: Vec<_> = by_ref.into_iter().collect();
+    refs.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
+    let listed: Vec<String> = refs.iter().take(30).map(|(k, (t, n, d, p))| format!("{k} {t} tris in {n} meshes at {d:.0} ({p})")).collect();
+    info!("profile heavy refs: {}", listed.join(" | "));
+    info!("profile heavy meshes: {}", singles.join(" | "));
+    let mut ml: Vec<_> = by_masked.into_iter().collect();
+    ml.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
+    let ml: Vec<String> = ml.iter().take(15).map(|(k, (t, n))| format!("{k} {t} tris in {n}")).collect();
+    info!("profile heavy masked: {}", ml.join(" | "));
 }
 
 /// `<phase> <v> views, <m> multi-drawn sets, <b> batched bins, <u> unbatched bins`, summed
@@ -1190,7 +1362,7 @@ fn actors_cast_no_shadows(
     meshes: Query<Entity, (With<Mesh3d>, Without<bevy::light::NotShadowCaster>)>,
     parents: Query<&ChildOf>,
     rigs: Query<(), With<crate::limbs::ActorRig>>,
-    mut checked: Local<std::collections::HashSet<Entity>>,
+    mut checked: Local<bevy::platform::collections::HashSet<Entity>>,
     mut marked: Local<usize>,
 ) {
     let before = *marked;
@@ -1268,7 +1440,7 @@ fn report(
         Some(c) => text.replacen(" ms; ", &format!(" ms, cpu {c:.1} ms a frame; "), 1),
         None => text,
     });
-    let (mut visible, mut ids, mut mats) = (0usize, std::collections::HashSet::new(), std::collections::HashSet::new());
+    let (mut visible, mut ids, mut mats) = (0usize, bevy::platform::collections::HashSet::new(), bevy::platform::collections::HashSet::new());
     for (mesh, material, vis) in &meshes {
         visible += usize::from(vis.get());
         ids.insert(mesh.0.id());
@@ -1307,7 +1479,7 @@ fn report(
     info!("profile visibility: {with_vis} entities with visibility ({shown} not hidden), {bare} with neither a mesh nor children");
     // Transforms written this frame (each makes its tree dirty for propagation), how many
     // of them carry a mesh, the most common names, and how many ended where they were.
-    let mut names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut names: bevy::platform::collections::HashMap<String, usize> = bevy::platform::collections::HashMap::new();
     let (mut changed, mut with_mesh) = (0usize, 0usize);
     for (_, mesh, name) in &changed_transforms {
         changed += 1;
@@ -1646,7 +1818,7 @@ fn thread_group_secs(before: &[ThreadCpu], after: &[ThreadCpu]) -> ([f64; THREAD
             secs[i] += used;
         }
     }
-    let now: std::collections::HashSet<u64> = after.iter().map(|t| t.id).collect();
+    let now: bevy::platform::collections::HashSet<u64> = after.iter().map(|t| t.id).collect();
     let gone = before.iter().filter(|t| !now.contains(&t.id)).count();
     (secs, (after.len(), new, gone))
 }

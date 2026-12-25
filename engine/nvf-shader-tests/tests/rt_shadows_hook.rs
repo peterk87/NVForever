@@ -307,17 +307,20 @@ fn faithful_keeps_its_composed_text() {
     // and for #8340, whose finite upper bound on `face2` in `rtgi_volume.wesl` `nvf_rtgi_side` guards against overflowed derivative cross products,
     // and for #8437, where a shader with the ray-traced lighting compiled in (every set here has NVF_RTGI_VOLUME) no longer calls #8261's rebuild:
     // its Jacobian takes the derivatives of `in.world_position` again,
+    // and for the performance branch, whose `nif_material.wesl` and `nif_surface_bindings.wesl` have more conditions (opaque shapes without
+    // a discard, the 1 x 1 transmission texture, the simple mesh terrain blend),
     // and for #8385, whose `soft_fade` in `nif_material.wesl` takes the surface's `soft` vector and the instance: these sets have no
     // NVF_SOFT_FADE, so `placed_soft_distance` itself is stripped from the hashed text; what moves the hashes is `soft_fade`'s new
     // signature, its call and the four constants SOFT_DISTANCE, SOFT_SIZE_SHARE, SOFT_SCALE_SAME, SOFT_SCALE_UNIFORM where the composer keeps unused
     // constants (the soft-fade variant is compiled
-    // by `blended_discard.rs`)), with the four sets of definitions
+    // by `blended_discard.rs`); pinned once more where that change met the performance branch's, v0.10.2),
+    // with the four sets of definitions
     // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0x9c6e_9ec6_d6bb_11e4u64), (true, false, 0x09fe_ed55_f496_5324),
-        (false, true, 0x0601_6ff0_f438_945c), (true, true, 0xffc7_bfb9_46f8_49d0),
+        (false, false, 0xd0ad_d6f2_a299_5052u64), (true, false, 0x05f4_0639_14eb_ac9c),
+        (false, true, 0x792a_1eac_a1f2_018c), (true, true, 0x3c67_34f2_1209_a856),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }

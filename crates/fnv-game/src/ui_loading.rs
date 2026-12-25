@@ -4,10 +4,11 @@ use crate::{game::menus, Game};
 use fnv_sim::{settings::Setting, World};
 use fnv_ui::{
     value::{menu_class_name, menu_class_number},
+    xml::{self, Doc},
     GameStrings, MenuIndex, Source, Ui, Value,
 };
 use fnv_vfs::Vfs;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
 /// Where a headless run (`runner::run`, as `fnvtool ext queries`) reads the menus: the
@@ -260,6 +261,10 @@ fn sync_open(game: &mut Game<'_>, open: BTreeSet<u16>, retire_closed: bool) -> L
 pub struct UiFiles {
     vfs: Arc<Vfs>,
     strings: GameStrings,
+    /// [design] The archives' menu documents as parsed, by normalized path: an item menu is
+    /// built anew at every opening. A mounted archive does not change while the game runs;
+    /// loose files are left out, so an edit on disk still shows at the next opening.
+    docs: Mutex<HashMap<String, Arc<Doc>>>,
 }
 
 impl UiFiles {
@@ -272,7 +277,7 @@ impl UiFiles {
             Some(Setting::Str(value)) => Some((name.as_str(), value.clone())),
             _ => None,
         }));
-        Self { vfs, strings }
+        Self { vfs, strings, docs: Mutex::default() }
     }
 
     /// The table `&-sName;` reads from.
@@ -296,6 +301,24 @@ impl Source for UiFiles {
 
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         self.vfs.read(path)?.ok()
+    }
+
+    fn parsed_doc(&self, path: &str) -> Option<Arc<Doc>> {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var("NVF_ARCHIVE_MENUS").is_ok_and(|v| v.trim() == "1")) {
+            return None;
+        }
+        // A loose or missing file takes the ordinary read.
+        if self.vfs.source_of(path)? == "loose" {
+            return None;
+        }
+        let key = fnv_vfs::normalize(path);
+        if let Some(doc) = self.docs.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some(doc.clone());
+        }
+        let doc = Arc::new(xml::parse(&xml::decode(&self.read(path)?)));
+        self.docs.lock().unwrap_or_else(|e| e.into_inner()).insert(key, doc.clone());
+        Some(doc)
     }
 
     fn read_archived(&self, path: &str) -> Option<Vec<u8>> {

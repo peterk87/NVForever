@@ -306,20 +306,23 @@ fn extract_skin_albedo(
     bound: Query<Entity, With<NvfSkinAlbedoBindings>>,
     device: Res<RenderDevice>,
     mut placeholder: Local<Option<(TextureView, TextureView)>>,
+    // The views to have them; kept from frame to frame for its memory alone.
+    mut wanted: Local<Vec<Entity>>,
 ) {
     if placeholder.is_none() {
         let created = create_placeholder(&device);
         *placeholder = Some((created.albedo.clone(), created.spec.clone()));
         commands.insert_resource(created);
     }
-    let Some((albedo, spec)) = placeholder.clone() else { return };
-    let cams: Vec<Entity> = cams.iter().collect();
+    let Some((albedo, spec)) = placeholder.as_ref() else { return };
+    wanted.clear();
+    wanted.extend(cams.iter());
     for e in &bound {
-        if !cams.contains(&e) {
+        if !wanted.contains(&e) {
             commands.entity(e).try_remove::<NvfSkinAlbedoBindings>();
         }
     }
-    for e in cams {
+    for &e in &*wanted {
         if !bound.contains(e) {
             commands.entity(e).try_insert(NvfSkinAlbedoBindings { texture: albedo.clone(), spec: spec.clone() });
         }

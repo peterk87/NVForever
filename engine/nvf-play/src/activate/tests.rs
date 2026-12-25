@@ -405,6 +405,40 @@ fn take_an_item_by_its_bounds_then_open_the_chest_behind_it() {
     assert_eq!(app.world().get::<Visibility>(chest), Some(&Visibility::Inherited));
 }
 
+/// A staged exterior can overlap an interior in render coordinates. The crosshair
+/// must still use the current location, including the simulation cell of a moved item.
+#[test]
+fn staged_objects_nearer_than_the_current_item_do_not_steal_the_crosshair() {
+    use crate::seamless::{DoorLink, Phase, SeamlessSettings, Staged, StagedPlace};
+    use fnv_sim::refs::LinkKind;
+    use fnv_world::doorway::DoorFrame;
+
+    let mut app = scene(&[]);
+    let near = DoorFrame { origin: [0.0; 3], n: [1.0, 0.0], half_width: 45.0, height: 140.0 };
+    let link = DoorLink {
+        door: DOOR_DEST, partner: DOOR_REF, kind: LinkKind::InteriorExterior, near, far: near,
+        dest: crate::Location { world: WORLD, interior: None }, cell: CELL_EXT, arrival: ([0.0; 3], 0.0),
+    };
+    app.insert_resource(SeamlessSettings { on: true, ..default() })
+        .insert_resource(crate::Location { world: WORLD, interior: Some(CELL_INT) })
+        .insert_resource(Staged {
+            on: true,
+            place: Some(StagedPlace { link, phase: Phase::Ready, since: 0.0, away_since: None }),
+            ..default()
+        });
+    visual(&mut app, CHEST_REF, [24.0, 0.0, 100.0]);
+    visual(&mut app, STIM_REF, [86.0, 0.0, 100.0]);
+    visual(&mut app, DOOR_DEST, [pick::REACH + 12.0, 0.0, 100.0]);
+    app.update();
+    assert_eq!(target(&app), None);
+    app.world_mut().resource_mut::<SimState>().world.get(FormId(STIM_REF)).unwrap().cell = Some(FormId(CELL_INT));
+    app.update();
+    assert_eq!(target(&app), Some((STIM_REF, Source::Bounds)));
+    app.world_mut().resource_mut::<Staged>().place = None;
+    app.update();
+    assert_eq!(target(&app), Some((CHEST_REF, Source::Bounds)));
+}
+
 #[test]
 fn walls_and_reach_limit_the_bounds() {
     // A wall (a non-activatable reference) in front of the item hides it.

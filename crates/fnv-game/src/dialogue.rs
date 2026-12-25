@@ -61,6 +61,11 @@ pub const SAY_ONCE_A_DAY_SETTING: &str = "fSayOncePerDayInfoTimer";
 /// of play ([`Game::say_hello_fresh`]) [design: owner's playtest 2026-11-11, #2156].
 pub const IDLE_LINE_MEMORY: f64 = 180.0;
 
+/// The topics' lines in the order they are tried, as far as this game has asked for them
+/// ([`Game::lines_tried`]).
+#[derive(Default)]
+pub(crate) struct Tried(std::sync::Mutex<fnv_sim::form::FormMap<std::sync::Arc<[FormId]>>>);
+
 /// The line an actor is saying in a conversation.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Line {
@@ -390,9 +395,8 @@ impl<'a> Game<'a> {
     /// the case in which a script's Say or SayTo says a fixed speaker's line in the
     /// speaker's stead ([`Game::say_by_script`]). A topic with no lines is not one.
     pub(crate) fn no_line_for_speaker(&self, speaker: FormId, topic: FormId) -> bool {
-        let data = self.data;
         let dv = self.dialogue_view();
-        let lines = data.lines_tried(topic);
+        let lines = self.lines_tried(topic);
         !lines.is_empty() && lines.iter().all(|i| dv.info(i).is_some_and(|def| self.fixed_speaker_refuses(def, speaker)))
     }
 
@@ -506,13 +510,23 @@ impl<'a> Game<'a> {
         self.select_line_where(speaker, listener, topic, |_| true)
     }
 
+    /// [`GameData::lines_tried`], worked out once in a game for each topic: the records do
+    /// not change while a game runs (`data` is borrowed for its whole life; what scripts
+    /// edit is held apart, `crate::dialogue_edits`, and does not move lines). GREETING has
+    /// thousands of lines, and sorting them took 4 to 11 ms on a test machine each time the player
+    /// looked at a creature and every two seconds while they went on looking. [`Game::new`]
+    /// asks for it once, so that no frame of play sorts it.
+    pub(crate) fn lines_tried(&self, topic: FormId) -> std::sync::Arc<[FormId]> {
+        let mut kept = self.tried.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::sync::Arc::clone(kept.entry(topic).or_insert_with(|| self.data.lines_tried(topic).into()))
+    }
+
     /// Whether `speaker` has a GREETING line it can say to the player now (what talking
     /// to it would start with, [`Game::start_dialogue`]), without picking among Random
     /// lines (no random draw).
     pub fn has_greeting(&mut self, speaker: FormId) -> bool {
-        let data = self.data;
-        let Some(topic) = data.greeting else { return false };
-        data.lines_tried(topic).iter().any(|&i| self.can_say(speaker, Some(FormId::PLAYER_REF), i))
+        let Some(topic) = self.data.greeting else { return false };
+        self.lines_tried(topic).iter().any(|&i| self.can_say(speaker, Some(FormId::PLAYER_REF), i))
     }
 
     /// [`Game::select_line`] among the lines `keep` accepts: the others count as lines
@@ -523,8 +537,7 @@ impl<'a> Game<'a> {
 
     /// [`Game::select_line_where`] for an actor or a radio station ([`Game::can_say_as`]).
     pub(crate) fn select_line_as(&mut self, speaker: FormId, listener: Option<FormId>, topic: FormId, keep: impl Fn(&InfoDef) -> bool, says: Says) -> Option<FormId> {
-        let data = self.data;
-        let lines = data.lines_tried(topic);
+        let lines = self.lines_tried(topic);
         self.select_among(speaker, listener, &lines, &keep, says)
     }
 
@@ -546,9 +559,8 @@ impl<'a> Game<'a> {
     /// and SayTo take the first sayable line whatever it continues (the Legion's and Yes
     /// Man's chains need it).
     pub(crate) fn select_choice_line(&mut self, speaker: FormId, listener: Option<FormId>, topic: FormId, keep: impl Fn(&InfoDef) -> bool) -> Option<FormId> {
-        let data = self.data;
         let dv = self.dialogue_view();
-        let lines = data.lines_tried(topic);
+        let lines = self.lines_tried(topic);
         let continues: BTreeSet<FormId> = lines.iter().copied().filter(|i| dv.continues_chain_in(topic, i)).collect();
         if !continues.is_empty() {
             if let Some(i) = self.select_among_but(speaker, listener, &lines, &keep, Says::Actor, &BTreeSet::new(), &continues) {
@@ -1370,10 +1382,10 @@ impl<'a> Game<'a> {
         if def.goodbye || self.data.goodbye != Some(topic) {
             return def.goodbye;
         }
-        let (data, dv, listener) = (self.data, self.dialogue_view(), Some(FormId::PLAYER_REF));
+        let (dv, listener) = (self.dialogue_view(), Some(FormId::PLAYER_REF));
         self.next_follow_up(actor, def).is_none()
             && !self.player_links(topic, def).iter().any(|l| {
-                let lines = data.lines_tried(l.topic);
+                let lines = self.lines_tried(l.topic);
                 lines.iter().any(|i| dv.info(i).is_some_and(|d| l.takes_for_player(d)) && self.can_say(actor, listener, *i))
             })
     }
@@ -2318,8 +2330,7 @@ impl<'a> Game<'a> {
         let now = self.time;
         self.idle_said.retain(|_, at| now - *at < IDLE_LINE_MEMORY);
         let stale: BTreeSet<FormId> = self.idle_said.keys().copied().collect();
-        let data = self.data;
-        let lines = data.lines_tried(topic);
+        let lines = self.lines_tried(topic);
         let listener = Some(FormId::PLAYER_REF);
         let Some(info) = self.select_among_but(actor, listener, &lines, &keep, Says::Actor, &stale, &BTreeSet::new()) else {
             if kind != LineKind::Hello {
@@ -2502,7 +2513,7 @@ impl<'a> Game<'a> {
         if !self.present(speaker) || self.extra.get(&speaker).is_some_and(|e| e.dead) || self.is_talking(speaker) {
             return;
         }
-        let lines = data.lines_tried(said.topic);
+        let lines = self.lines_tried(said.topic);
         let Some(at) = lines.iter().position(|&i| i == said.info) else { return };
         let later: Vec<FormId> = lines[at + 1..].to_vec();
         let listener = said.target.or(Some(FormId::PLAYER_REF));

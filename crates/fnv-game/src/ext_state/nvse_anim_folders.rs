@@ -1,6 +1,7 @@
 //! The state `nvse_anim_folders` keeps in `Game`: plain data, apart from the functions that
 //! work on it (#9648).
 
+use fnv_sim::form::FormMap;
 use rand_core::SeedableRng;
 use fnv_sim::FormId;
 use rand_chacha::ChaCha8Rng;
@@ -19,7 +20,7 @@ pub struct AnimFolders {
     /// actor at the last full `REFRESH_FRAMES` (or `refresh_anim_folders_for`) evaluation,
     /// reused on intermediate frames so per-frame polling evaluates strictly
     /// `pollCondition: true` entries [design].
-    pub cached_non_polled: HashMap<FormId, Vec<usize>>,
+    pub cached_non_polled: FormMap<Vec<usize>>,
     /// The files each actor's entries give now, by (actor, first person), the lowest
     /// priority first (a later file of the same group wins, as with the engine's
     /// replacements).
@@ -31,7 +32,7 @@ pub struct AnimFolders {
     pub rng: ChaCha8Rng,
     /// Stable `chances.txt` picks per actor, retained until the actor's equipped weapon,
     /// weapon mods, or matching entry set changes [design]. Not saved.
-    pub picks: HashMap<FormId, CachedActorPicks>,
+    pub picks: FormMap<CachedActorPicks>,
     /// True strictly while evaluating a kNVSE `AnimGroupOverride` JSON condition so the
     /// `[design]` 1-arg `ref.HasKeyword "keyword"` compatibility form is scoped to kNVSE
     /// JSON conditions and never accepted in ordinary scripts (`nvse_jip2.rs`) [design].
@@ -97,7 +98,7 @@ pub struct FolderEntry {
 #[derive(Debug, Default)]
 pub struct FolderIndex {
     pub global: Vec<usize>,
-    pub by_form: HashMap<FormId, Vec<usize>>,
+    by_form: FormMap<Vec<usize>>,
     pub by_plugin: HashMap<u32, Vec<usize>>,
 }
 
@@ -224,11 +225,11 @@ impl AnimFolders {
             loaded: false,
             pending: None,
             entries: FolderEntries::default(),
-            cached_non_polled: HashMap::new(),
+            cached_non_polled: Default::default(),
             active: HashMap::new(),
             warned: HashSet::new(),
             rng: ChaCha8Rng::seed_from_u64(seed ^ CHANCES_RNG_MIX),
-            picks: HashMap::new(),
+            picks: Default::default(),
             evaluating_condition: false,
         }
     }

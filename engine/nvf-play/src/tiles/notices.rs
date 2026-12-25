@@ -436,7 +436,7 @@ pub struct Written {
 }
 
 /// [`Written`] by copy, for [`write_widths`].
-pub type WidthsWritten = std::collections::HashMap<TileId, Written>;
+pub type WidthsWritten = bevy::platform::collections::HashMap<TileId, Written>;
 
 /// A line for the log when what an area shows changes (smoke reads these).
 pub fn describe(n: &Notices) -> [Option<String>; 4] {

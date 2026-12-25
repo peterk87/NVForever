@@ -21,7 +21,8 @@ use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat, TextureUsages};
 use fnv_game::ui_projection::{Revision, Target, Viewport};
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::{BTreeMap, HashSet};
+use bevy::platform::collections::HashSet;
+use std::collections::BTreeMap;
 
 /// Upper bound on active projected UI render targets, matching `ui_projection::Requests` [design].
 pub const MAX_TARGETS: usize = 16;
@@ -201,10 +202,9 @@ impl ProjectedSlot {
 
 fn new_target_image(width: u32, height: u32) -> Image {
     let size = Extent3d { width, height, depth_or_array_layers: 1 };
-    let mut image = Image::new_fill(
+    let mut image = Image::new_uninit(
         size,
         TextureDimension::D2,
-        &[0, 0, 0, 0],
         TextureFormat::Bgra8UnormSrgb,
         RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
     );

@@ -321,7 +321,7 @@ pub const SECTIONS: &[Section] = &[
     section(
         "Controls",
         Some("Hotkeys"),
-        &["controls:bind:Hotkey1", "controls:bind:Hotkey3", "controls:bind:Hotkey4", "controls:bind:Hotkey5", "controls:bind:Hotkey6", "controls:bind:Hotkey7", "controls:bind:Hotkey8", "controls:padbind:Weapon Wheel"],
+        &["controls:bind:Hotkey1", "controls:bind:Hotkey3", "controls:bind:Hotkey4", "controls:bind:Hotkey5", "controls:bind:Hotkey6", "controls:bind:Hotkey7", "controls:bind:Hotkey8", "controls:bind:Weapon Wheel", "controls:padbind:Weapon Wheel"],
     ),
     // The tweaks' own keys (#1892, `crate::bindings::TWEAK_CONTROLS` on), none bound until the
     // player binds one, and the console's and the screenshot's (bound): their own category
@@ -626,6 +626,7 @@ pub const SECTIONS: &[Section] = &[
             "tweak-modding-needs-skill",
             "tweak-barter-repair-discount",
             "tweak-crafted-item-health-pct",
+            "tweak-craft-from-containers",
             "tweak-repair-xp",
             "tweak-free-item-price",
         ],

@@ -6,6 +6,7 @@ paths = [
   "engine/nvforever/src/gpu_occlusion.rs", "engine/vendor/bevy_core_pipeline/src/mip_generation/experimental/depth.rs",
   "engine/vendor/bevy_core_pipeline/src/mip_generation/experimental/downsample_depth.wesl", "engine/vendor/bevy_pbr/src/render/mesh_preprocess.wesl",
   "engine/vendor/bevy_render/src/view/mod.rs",
+  "engine/nvforever/src/gpu_feedback.rs",
 ]
 env = { NVF_OCCLUSION_CULLING = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
 args = ["--cell", "Novac", "--play", "--no-voice", "--no-messages", "--hour", "12"]

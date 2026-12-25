@@ -873,6 +873,33 @@ mod tests {
     }
 
     #[test]
+    fn glow_follows_ink_updates_changed_glow_ink_and_reparented_or_recoloured_halos() {
+        use crate::interface::{glow_follows_ink, GlowInk, Halo, GLOW_RINGS};
+        use bevy::ui::widget::TextShadow;
+        let mut app = App::new();
+        app.add_systems(Update, glow_follows_ink);
+        let ring = GLOW_RINGS[0].1;
+        let bright = app.world_mut().spawn(GlowInk(1.0)).id();
+        let dim = app.world_mut().spawn(GlowInk(0.25)).id();
+        let halo = app.world_mut().spawn((Halo(ring), TextColor(Color::BLACK.with_alpha(ring)), TextShadow { color: Color::BLACK.with_alpha(ring), ..default() }, ChildOf(bright))).id();
+        app.update();
+        // External GlowInk edit updates child halo.
+        app.world_mut().get_mut::<GlowInk>(bright).unwrap().0 = 0.4;
+        app.update();
+        assert!((app.world().get::<TextColor>(halo).unwrap().0.alpha() - ring * 0.4).abs() < 1e-6);
+        assert!((app.world().get::<TextShadow>(halo).unwrap().color.alpha() - ring * 0.4).abs() < 1e-6);
+        // External TextShadow edit restores shadow alpha.
+        app.world_mut().get_mut::<TextShadow>(halo).unwrap().color.set_alpha(1.0);
+        app.update();
+        assert!((app.world().get::<TextShadow>(halo).unwrap().color.alpha() - ring * 0.4).abs() < 1e-6);
+        // Reparenting under another line adopts the new line's alpha.
+        app.world_mut().entity_mut(halo).insert(ChildOf(dim));
+        app.update();
+        assert!((app.world().get::<TextColor>(halo).unwrap().0.alpha() - ring * 0.25).abs() < 1e-6);
+        assert!((app.world().get::<TextShadow>(halo).unwrap().color.alpha() - ring * 0.25).abs() < 1e-6);
+    }
+
+    #[test]
     fn a_broken_file_says_why() {
         assert!(read(b"not a font").is_err());
         assert!(read(&[]).is_err());

@@ -149,7 +149,7 @@ pub(crate) fn resolve_desktop_layout(list: &[Setting]) -> ResolvedLayout {
 }
 
 fn resolve_layout_with(list: &[Setting], tab_order: &[&'static str], overrides: &[Section], extra: &[Section]) -> ResolvedLayout {
-    let index: std::collections::HashMap<&str, usize> = list.iter().enumerate().map(|(i, s)| (s.key, i)).collect();
+    let index: bevy::platform::collections::HashMap<&str, usize> = list.iter().enumerate().map(|(i, s)| (s.key, i)).collect();
     let mut placements: Vec<Option<Placement>> = vec![None; list.len()];
     let mut tabs: Vec<ResolvedTab> = tab_order.iter().map(|&name| ResolvedTab { name, sections: Vec::new() }).collect();
     for s in overrides.iter().chain(SECTIONS).chain(extra) {
@@ -776,7 +776,7 @@ mod shared_table_tests {
         place-marker-here-says repeat-activate-takes-only hi-res-npc-weapons empty-reload-swaps-ammo keep-chosen-ammo \
         objectives-on-arrival objectives-gap sleep-in-owned-beds power-armor-no-training \
         sleep-misc-stat-requires-duration revive-on-cell-change no-self-explosion-non-hostiles grabbing-is-theft-min-value \
-        sneak-run-ap-cost sneak-run-ap-endurance no-lock-encounter-zone-levels faster-sleep-wait wasd-as-arrow-keys crafted-item-health-pct \
+        sneak-run-ap-cost sneak-run-ap-endurance no-lock-encounter-zone-levels faster-sleep-wait wasd-as-arrow-keys crafted-item-health-pct craft-from-containers \
         merge-race-hairs-and-eyes share-playable-hairs-and-eyes";
 
     /// [`TWEAK_ROWS`] as keys, under the Tweaks tab's group.
@@ -1152,7 +1152,7 @@ mod shared_table_tests {
             .flat_map(|s| s.keys.iter())
             .filter(|k| k.starts_with(TWEAK_PREFIX))
             .count();
-        let unique_tweaks: std::collections::HashSet<&str> = tweaks.iter().map(|(k, _)| *k).collect();
+        let unique_tweaks: bevy::platform::collections::HashSet<&str> = tweaks.iter().map(|(k, _)| *k).collect();
         assert_eq!(unique_tweaks.len(), tweaks.len(), "duplicate tweak key in TWEAK_ROWS");
         assert_eq!(tweaks.len(), expected_tweaks);
         assert_eq!(tweaks.len(), placed_tweaks, "TWEAK_ROWS must match tweaks placed in SECTIONS");
@@ -1522,7 +1522,7 @@ mod android_profile_tests {
             .flat_map(|s| s.keys.iter())
             .filter(|k| k.starts_with(TWEAK_PREFIX))
             .count();
-        let unique_tweaks: std::collections::HashSet<&str> = tweaks.iter().map(|(k, _)| *k).collect();
+        let unique_tweaks: bevy::platform::collections::HashSet<&str> = tweaks.iter().map(|(k, _)| *k).collect();
         assert_eq!(unique_tweaks.len(), tweaks.len(), "duplicate tweak key in TWEAK_ROWS");
         assert_eq!(tweaks.len(), expected_tweaks);
         assert_eq!(tweaks.len(), placed_tweaks, "TWEAK_ROWS must match tweaks placed in SECTIONS");
@@ -1598,7 +1598,7 @@ mod android_profile_tests {
         assert_eq!(indices.len(), known.len());
         indices.sort_unstable();
         assert_eq!(indices, (0..list.len()).collect::<Vec<_>>());
-        let mut mobile_keys = std::collections::HashSet::new();
+        let mut mobile_keys = bevy::platform::collections::HashSet::new();
         for section in MOBILE_SECTIONS {
             for &key in section.keys {
                 assert!(mobile_keys.insert(key), "duplicate Android placement: {key}");

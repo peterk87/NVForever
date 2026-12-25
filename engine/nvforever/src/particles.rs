@@ -16,7 +16,12 @@
 //!   life. A system holds at most its data block's vertex count of particles, and
 //!   serves at most `max_emitters` emitters a frame.
 //! - **Drawn** as one mesh per system, a square facing the camera for each particle,
-//!   with the system's own texture, blending and vertex colours.
+//!   with the system's own texture, blending and vertex colours. The squares are made on the
+//!   GPU from one small record a particle, on a mesh all systems share
+//!   (`nvf_assets::particle_quads`, which says how the order among blended shapes stays);
+//!   ribbons, and every system with `NVF_PARTICLE_QUADS=0`, have a mesh of their own that is
+//!   rewritten each frame ([`ParticleGeometry`]). What follows about building the geometry
+//!   and writing the mesh holds for sending the records as well.
 //! - **Model emitters** ([`ModelEmitter`]): a model's own particle systems, emitted from
 //!   where its emitter objects are in the file (explosions, `shot_fx`).
 //! - **Modifiers switched on and off** (`NiPSysModifierActiveCtlr`): a gravity or drag
@@ -97,11 +102,12 @@ use bevy::prelude::*;
 use fnv_combat::rng::SplitMix;
 use nvf_assets::anim_play::Playing;
 use nvf_assets::model::ModelCtx;
+use nvf_assets::particle_quads::{self, ParticleQuads, QuadDraw, QuadMeshes, QuadPart, Square};
 use nvf_assets::particles::{particle_mesh, InitialVelocity, ParticleSystemDef, PreparedParticles};
 use nvf_play::script::ScriptState;
 use nvf_play::script_draw::{ScriptDrawnModel, ScriptDrawnRig, ScriptDrawnRoot};
 use nvf_play::sfx::Sfx;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::world::WorldRoot;
@@ -274,7 +280,7 @@ impl ModelEmitter {
 /// [design, #2685] An ANIO hierarchy driven by an actor idle's external KF.
 #[derive(Component)]
 pub struct IdleParticleRig {
-    pub nodes: HashMap<String, Entity>,
+    pub nodes: bevy::platform::collections::HashMap<String, Entity>,
     pub clip: Arc<nvf_assets::anim_play::Clip>,
 }
 
@@ -361,6 +367,8 @@ struct Live {
     geometry: ParticleGeometry,
     mesh: Handle<Mesh>,
     entity: Entity,
+    /// How its squares are drawn from records (unused by a ribbon).
+    quads: QuadDraw,
     /// Emitters served this frame.
     served: usize,
     /// The part of a particle owed from earlier frames. Kept by the system, not by the
@@ -488,18 +496,14 @@ impl ParticleGeometry {
             }
         }
         for (k, q) in particles.iter().enumerate().filter(|_| d.strip.is_none()) {
-            let t = (q.age / q.life).clamp(0.0, 1.0);
-            let half = q.radius * d.scale(q.age, q.life);
-            let (s, c) = q.angle.sin_cos();
+            let Square { pos, half, angle, rect: [u, w, v, h], color } = square(d, q);
+            let (s, c) = angle.sin_cos();
             let (x, y) = ((right * c + up * s) * half, (up * c - right * s) * half);
             for corner in [-x - y, x - y, x + y, -x + y] {
-                self.positions.push((q.pos + corner).to_array());
+                self.positions.push((pos + corner).to_array());
             }
-            let [u, w, v, h] = d.subtextures.get(q.tex).copied().unwrap_or([0.0, 1.0, 0.0, 1.0]);
             self.uvs.extend([[u, v + h], [u + w, v + h], [u + w, v], [u, v]]);
-            let tint = d.tint(t);
-            let e = d.emitter.color;
-            self.colors.extend([display_colour([tint[0] * e[0], tint[1] * e[1], tint[2] * e[2], tint[3] * e[3] * keyed_alpha(d, q)]); 4]);
+            self.colors.extend([color; 4]);
             let b = (k * 4) as u32;
             self.indices.extend([b, b + 1, b + 2, b, b + 2, b + 3]);
         }
@@ -539,6 +543,32 @@ impl ParticleGeometry {
     }
 }
 
+/// Particle `q`'s square: what both the mesh and the record are made from.
+fn square(d: &ParticleSystemDef, q: &Particle) -> Square {
+    let tint = d.tint((q.age / q.life).clamp(0.0, 1.0));
+    let e = d.emitter.color;
+    Square {
+        pos: q.pos,
+        half: q.radius * d.scale(q.age, q.life),
+        angle: q.angle,
+        rect: d.subtextures.get(q.tex).copied().unwrap_or([0.0, 1.0, 0.0, 1.0]),
+        color: display_colour([tint[0] * e[0], tint[1] * e[1], tint[2] * e[2], tint[3] * e[3] * keyed_alpha(d, q)]),
+    }
+}
+
+/// Send a system's squares as records, in the order [`ParticleGeometry::rebuild`] has them,
+/// its draw sorted as the mesh's is. False when it has to be drawn from a mesh of its own.
+fn send(part: &mut QuadPart, classes: &mut QuadMeshes, live: &mut Live, basis: [Vec3; 3], meshes: &mut Assets<Mesh>) -> bool {
+    let sort_at = sort_bounds(live.sort_at).map(|b| Aabb::from(b).center.into());
+    if live.def.strip.is_some() || !part.open(live.particles.len(), basis, sort_at) {
+        return false;
+    }
+    for q in &live.particles {
+        part.push(&square(&live.def, q));
+    }
+    part.close(&mut live.quads, live.entity, classes, meshes)
+}
+
 /// Swap `scratch` with the mesh's `attribute` when `values` finds a vector of its type
 /// there; otherwise insert it (taking its storage) and return false.
 fn swap_attribute<T>(mesh: &mut Mesh, attribute: MeshVertexAttribute, scratch: &mut Vec<T>, values: fn(&mut VertexAttributeValues) -> Option<&mut Vec<T>>) -> bool
@@ -553,8 +583,62 @@ where
     false
 }
 
+/// Work eligible for a compact world-billboard stream. Count once when the
+/// draw actually rebuilds a system, regardless of how many views could see it.
+/// This counts submitted geometry, not surviving pixels or simulated particles.
+#[derive(Default)]
+struct WorldQuadCounts {
+    frames: u64,
+    systems: u64,
+    quads: u64,
+    peak_quads: usize,
+    systems_at_peak: usize,
+    peak_systems: usize,
+    at_least: [u64; 4],
+}
+
+impl WorldQuadCounts {
+    fn record(&mut self, systems: usize, quads: usize) {
+        self.frames += 1;
+        self.systems += systems as u64;
+        self.quads += quads as u64;
+        if quads > self.peak_quads {
+            self.peak_quads = quads;
+            self.systems_at_peak = systems;
+        }
+        self.peak_systems = self.peak_systems.max(systems);
+        for (n, threshold) in self.at_least.iter_mut().zip([24, 384, 1632, 6144]) {
+            *n += u64::from(quads >= threshold);
+        }
+    }
+
+    fn summary(&self) -> String {
+        let n = self.frames.max(1) as f64;
+        format!(
+            "world particle quads prepared, {} draw frames, mean {:.1} quads in {:.2} systems, peak {} quads in {} systems, max {} systems, frames with at least 24/384/1632/6144 quads {}/{}/{}/{}",
+            self.frames, self.quads as f64 / n, self.systems as f64 / n, self.peak_quads, self.systems_at_peak, self.peak_systems,
+            self.at_least[0], self.at_least[1], self.at_least[2], self.at_least[3]
+        )
+    }
+}
+
+#[test]
+fn world_quad_totals_count_empty_frames_thresholds_and_coincident_peaks() {
+    let mut m = WorldQuadCounts::default();
+    m.record(0, 0);
+    m.record(7, 383);
+    m.record(6, 384);
+    m.record(17, 1632);
+    m.record(16, 6144);
+    assert_eq!((m.frames, m.systems, m.quads), (5, 46, 8543));
+    assert_eq!((m.peak_quads, m.systems_at_peak, m.peak_systems), (6144, 16, 17));
+    assert_eq!(m.at_least, [4, 3, 2, 1]);
+    assert!(m.summary().contains("peak 6144 quads in 16 systems"));
+}
+
 #[derive(Resource)]
 pub struct Particles {
+    world_quads: WorldQuadCounts,
     /// The live systems of each ADDN index, shot effect model or placed model instance;
     /// `None`: none we can read.
     systems: HashMap<Key, Option<Vec<Live>>>,
@@ -620,6 +704,7 @@ impl Default for Particles {
             rng: SplitMix(0x2545_f491),
             born: 0,
             most_alive: 0,
+            world_quads: WorldQuadCounts::default(),
             basis: None,
         }
     }
@@ -690,6 +775,7 @@ pub(crate) fn seed_test_system(
             geometry: ParticleGeometry::default(),
             mesh,
             entity,
+            quads: default(),
             served: 0,
             owed: 0.0,
             camera_local: false,
@@ -776,7 +862,7 @@ impl Plugin for ParticlesPlugin {
         app.init_resource::<Particles>()
             .add_systems(Update, (script_drawn, script_drawn_rig, dropped_addons, staged_addons, emit.after(crate::effect_shaders::sync_player_effects).run_if(nvf_play::photo_mode::view_live), simulate.run_if(nvf_play::photo_mode::view_live), take_basis).chain().after(crate::shot_fx::ShotFxSet))
             .add_systems(PostUpdate, draw.in_set(ParticleDrawSet))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -789,6 +875,18 @@ pub struct ParticleDrawSet;
 /// Order [`ParticleDrawSet`] (by each plugin that adds to it: the effect shaders' runs
 /// without this one too).
 pub fn configure_draw_set(app: &mut App) {
+    // The entities drawn from records are moved right after the builds, once.
+    #[derive(Resource)]
+    struct Placing;
+    if !app.world().contains_resource::<Placing>() {
+        app.insert_resource(Placing).add_systems(
+            PostUpdate,
+            (particle_quads::place::<{ particle_quads::SYSTEMS }>, particle_quads::place::<{ particle_quads::EFFECTS }>)
+                .after(ParticleDrawSet)
+                .before(VisibilitySystems::VisibilityPropagate)
+                .before(AssetEventSystems),
+        );
+    }
     app.configure_sets(
         PostUpdate,
         ParticleDrawSet
@@ -924,7 +1022,7 @@ fn systems_of<'a>(
                     if let Some(idle) = idle {
                         def.bind_idle(&idle.clip);
                     }
-                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, served: 0, owed: 0.0, camera_local, sort_at: None }
+                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, quads: default(), served: 0, owed: 0.0, camera_local, sort_at: None }
                 })
                 .collect()
         });
@@ -1150,17 +1248,26 @@ fn emit(
                     None => (d.on_time(age, age + dt), d.rate_at(age + dt * 0.5), age, None),
                 },
             };
+            if on <= 0.0 || (d.max_emitters > 0 && live.served >= d.max_emitters) {
+                continue;
+            }
+            live.served += 1;
+            *owed += rate * on;
+            // Births past the free slots are dropped (as the loop below would skip them);
+            // capping here keeps a broken file's huge or infinite rate from looping
+            // without end.
+            let free = d.max.saturating_sub(live.particles.len()) as f32;
+            *owed = if owed.is_finite() { owed.min(free + owed.fract()) } else { 0.0 };
+            // What follows only places births: most frames of a slow emitter have none.
+            if *owed < 1.0 {
+                continue;
+            }
             // The emitter's node as a sequence of its file moves it (a dust devil on its
             // path, particles.md §6.8): on the drawn model's sequence time when one drives
             // the system, else on the emitter's own (`t`, the same clock as the births).
             // Box emitters also take their object's place from the drawn rig below; the
             // mover adds the mesh emitters and the bombs under the moved node.
             let node = node * d.moved(t);
-            if on <= 0.0 || (d.max_emitters > 0 && live.served >= d.max_emitters) {
-                continue;
-            }
-            live.served += 1;
-            *owed += rate * on;
             // From its emitter object's node as the drawn model's sequence moves it.
             let moved = d.emitter.object.as_deref().filter(|_| d.emitter.mesh.is_none()).and_then(|name| {
                 rig.and_then(|r| r.node(name)).or_else(|| drive.as_ref().and_then(|dr| idle_rigs.get(dr.rig).ok()).and_then(|r| r.nodes.get(name).copied()))
@@ -1176,11 +1283,6 @@ fn emit(
                 Some(s) => d.emitter.values_in(t, s),
                 None => d.emitter.values(age),
             };
-            // Births past the free slots are dropped (as the loop below would skip them);
-            // capping here keeps a broken file's huge or infinite rate from looping
-            // without end.
-            let free = d.max.saturating_sub(live.particles.len()) as f32;
-            *owed = if owed.is_finite() { owed.min(free + owed.fract()) } else { 0.0 };
             while *owed >= 1.0 {
                 *owed -= 1.0;
                 if live.particles.len() >= d.max {
@@ -1391,7 +1493,7 @@ fn take_basis(
     };
 }
 
-/// One mesh per system: a square facing the camera for each particle, built only for a
+/// Each system's squares facing the camera, as records or in a mesh of its own, made only for a
 /// system some camera may see this frame (module notes, "Built only where a camera may
 /// see it"); the others' render entities are hidden.
 fn draw(
@@ -1400,7 +1502,12 @@ fn draw(
     mut visibility: Query<&mut Visibility>,
     views: ParticleViews,
     mut counts: Option<ResMut<crate::profile::ParticleCull>>,
+    mut quads: Option<ResMut<ParticleQuads>>,
 ) {
+    let mut squares = quads.as_deref_mut().map(|q| q.part(particle_quads::SYSTEMS));
+    if let Some((part, _)) = &mut squares {
+        part.begin();
+    }
     // Taken: a frame whose `take_basis` did not run draws no world systems, as before;
     // camera-local overlay systems use the camera's local game-space basis directly.
     let world_basis = p.basis.take();
@@ -1408,10 +1515,24 @@ fn draw(
     if let Some(c) = counts.as_deref_mut() {
         c.views(frame.count());
     }
+    let (mut systems, mut drawn) = (0, 0);
     for live in p.systems.values_mut().flatten().flatten() {
-        let Some([right, up, back]) = (if live.camera_local { Some([Vec3::X, Vec3::Z, -Vec3::Y]) } else { world_basis }) else { continue };
         let alive = !live.particles.is_empty();
-        let seen = alive && frame.may_see(particle_bounds(&live.def, &live.particles), live.entity, &views);
+        let Some(basis) = (if live.camera_local { Some([Vec3::X, Vec3::Z, -Vec3::Y]) } else { world_basis }) else {
+            // Left as it was. Its own mesh is; the records hold one frame's particles, so its
+            // squares are sent again, facing where they faced.
+            if let (Some((part, classes)), Some(last), true) = (&mut squares, live.quads.last_basis(), alive) {
+                if !send(part, classes, live, last, &mut meshes) {
+                    part.own_mesh(&mut live.quads, live.entity, &live.mesh);
+                }
+            }
+            continue;
+        };
+        // An entity drawn from records stands in the middle of its particles, not at the
+        // world root's origin: the box goes into its own space.
+        let at = Vec3A::from(live.quads.at());
+        let bounds = particle_bounds(&live.def, &live.particles).map(|b| Aabb { center: b.center - at, ..b });
+        let seen = alive && frame.may_see(bounds, live.entity, &views);
         if let Ok(mut v) = visibility.get_mut(live.entity) {
             let want = if seen { Visibility::Inherited } else { Visibility::Hidden };
             if *v != want {
@@ -1432,8 +1553,21 @@ fn draw(
             // Its mesh keeps its last geometry, hidden, until a camera may see it again.
             continue;
         }
+        if !live.camera_local && live.def.strip.is_none() {
+            systems += 1;
+            drawn += live.particles.len();
+        }
+        if let Some((part, classes)) = &mut squares {
+            if send(part, classes, live, basis, &mut meshes) {
+                continue;
+            }
+            if live.def.strip.is_none() {
+                part.own_mesh(&mut live.quads, live.entity, &live.mesh);
+            }
+        }
         let Some(mut mesh) = meshes.get_mut(&live.mesh) else { continue };
         let before = counts.is_some().then(|| (std::time::Instant::now(), live.geometry.capacity_bytes()));
+        let [right, up, back] = basis;
         live.geometry.rebuild(&live.def, &live.particles, right, up, back);
         if let (Some(c), Some((t, cap))) = (counts.as_deref_mut(), before) {
             // Reused buffers: only their growth allocates (#7556).
@@ -1444,6 +1578,7 @@ fn draw(
         mesh.final_aabb = sort_bounds(live.sort_at);
         debug_assert!(matched, "particles: {}: mesh layout differs from particle_mesh's; geometry inserted", live.def.name);
     }
+    p.world_quads.record(systems, drawn);
 }
 
 /// A game-space box holding every vertex [`ParticleGeometry::rebuild`] makes of
@@ -1576,6 +1711,7 @@ fn display_colour(c: [f32; 4]) -> [f32; 4] {
 fn report(mut exit: MessageReader<AppExit>, p: Res<Particles>) {
     if exit.read().last().is_some() && p.born > 0 {
         info!("particles: {} born in {} add-on systems, at most {} alive at once", p.born, p.systems.values().flatten().count(), p.most_alive);
+        info!("{}", p.world_quads.summary());
         // Each system that emitted, by its file (all instances of a placed model together).
         for (source, systems) in &p.tally {
             let born: Vec<String> = systems.iter().filter(|(_, n)| *n > 0).map(|(name, n)| format!("{name} {n}")).collect();
@@ -1607,12 +1743,17 @@ pub(crate) fn model_ctx_resources(world: &mut World) {
 }
 
 #[cfg(test)]
+#[path = "particle_pictures.rs"]
+mod pictures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use bevy::ecs::system::RunSystemOnce;
+    use nvf_assets::particle_quads::test_support::{corners, Corner};
     use nvf_assets::particles::{Emitter, Strip};
 
-    fn test_def(strip: Option<Strip>) -> ParticleSystemDef {
+    pub(super) fn test_def(strip: Option<Strip>) -> ParticleSystemDef {
         ParticleSystemDef {
             name: "test".into(),
             max: 0,
@@ -1762,7 +1903,7 @@ mod tests {
         assert!(near(birth, 25.0) && near(last, 250.0), "{birth} {last}");
     }
 
-    fn test_particle(pos: Vec3, trail: Vec<Vec3>) -> Particle {
+    pub(super) fn test_particle(pos: Vec3, trail: Vec<Vec3>) -> Particle {
         Particle {
             frame: Affine3A::IDENTITY,
             pos,
@@ -2159,12 +2300,12 @@ mod tests {
             world.init_resource::<Assets<Mesh>>();
             world.insert_resource(Time::<()>::default());
             let root_t = crate::world::game_to_bevy();
-            world.spawn((WorldRoot, root_t, GlobalTransform::from(root_t)));
+            let root = world.spawn((WorldRoot, root_t, GlobalTransform::from(root_t))).id();
             let main = Scene::camera(&mut world, main, true, None, Role::World);
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
-            let system = world.spawn((Visibility::Hidden, Transform::IDENTITY, GlobalTransform::from(root_t))).id();
+            let system = world.spawn((Mesh3d(mesh.clone()), Visibility::Hidden, Transform::IDENTITY, GlobalTransform::from(root_t), ChildOf(root))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None };
+            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, quads: default(), served: 0, owed: 0.0, camera_local: false, sort_at: None };
             p.systems.insert(Key { source: Source::Model("test.nif".into()), instance: None }, Some(vec![live]));
             world.insert_resource(p);
             Scene { world, system, mesh, main, emits: false }
@@ -2233,6 +2374,30 @@ mod tests {
             self.world.run_system_once(simulate).unwrap();
             self.world.run_system_once(take_basis).unwrap();
             self.world.run_system_once(draw).unwrap();
+            self.world.run_system_once(particle_quads::place::<{ particle_quads::SYSTEMS }>).unwrap();
+        }
+
+        /// This scene drawn from records (`nvf_assets::particle_quads`), as on a device that
+        /// has the buffer for them.
+        fn with_records(mut self) -> Scene {
+            let mut quads = ParticleQuads::default();
+            quads.set_on(true);
+            self.world.insert_resource(quads);
+            self
+        }
+
+        /// The squares' corners as the vertex shader makes them; `None` on its own mesh.
+        fn corners(&self) -> Option<Vec<Corner>> {
+            corners(self.world.resource::<ParticleQuads>(), particle_quads::SYSTEMS, &self.live().quads)
+        }
+
+        /// The point the renderer sorts the system's blended draw by: `refresh_sort_center`
+        /// of the vendored bevy_pbr material.rs, from what this frame would extract.
+        fn sorted_at(&self) -> Vec3 {
+            use bevy::camera::primitives::MeshAabb;
+            let mesh = &self.world.get::<Mesh3d>(self.system).unwrap().0;
+            let centre = self.world.resource::<Assets<Mesh>>().get(mesh).unwrap().get_aabb().unwrap().center;
+            self.world.get::<GlobalTransform>(self.system).unwrap().affine().transform_point3(centre.into())
         }
 
         fn shown(&self) -> bool {
@@ -2439,6 +2604,8 @@ mod tests {
         s.frame(0.1);
         s.frame(0.1);
         assert_eq!(s.world.resource::<crate::profile::ParticleCull>().totals(), ([1, 0], [2, 0]));
+        let counts = &s.world.resource::<Particles>().world_quads;
+        assert_eq!((counts.frames, counts.systems, counts.quads), (3, 1, 6));
     }
 
     // --- The real schedule: Bevy's transform, camera, visibility and asset plugins ---
@@ -2516,7 +2683,7 @@ mod tests {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Mesh3d(mesh.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None };
+            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, quads: default(), served: 0, owed: 0.0, camera_local: false, sort_at: None };
             p.systems.insert(Key { source: Source::Model("test.nif".into()), instance: None }, Some(vec![live]));
             world.insert_resource(p);
             let mut s = Sched { app, system, mesh, main, reflection };
@@ -2601,5 +2768,147 @@ mod tests {
         let main = s.main;
         s.set(main, Transform::IDENTITY);
         s.entered("turned to with the scope up");
+    }
+
+    // --- Squares from records (nvf_assets::particle_quads) ---
+
+    /// Six moving particles of a system that uses everything a square has: sizes that grow,
+    /// spins, two parts of the texture, an emitter's colour.
+    fn colourful(sort_at: Option<Vec3>, main: Quat) -> Scene {
+        let mut s = Scene::new(moving_particles(), None, main);
+        let mut p = s.world.resource_mut::<Particles>();
+        for live in p.systems.values_mut().flatten().flatten() {
+            live.sort_at = sort_at;
+            live.def.grow_time = 3.0;
+            live.def.emitter.color = [0.9, 0.5, 0.2, 0.7];
+            live.def.subtextures = vec![[0.0, 0.5, 0.0, 0.5], [0.5, 0.5, 0.25, 0.5]];
+            for (i, q) in live.particles.iter_mut().enumerate() {
+                q.tex = i % 2;
+                q.radius = 4.0 + i as f32;
+                q.angle = i as f32 * 1.1;
+            }
+        }
+        s
+    }
+
+    fn assert_same_corners(new: &[Corner], old: &ParticleGeometry, what: &str) {
+        assert_eq!(new.len(), old.positions.len(), "{what}");
+        for (i, c) in new.iter().enumerate() {
+            let was = Vec3::from_array(old.positions[i]);
+            assert!(c.position.distance(was) < 3e-4, "{what}: corner {i} at {}, was {was}", c.position);
+            assert_eq!((c.normal.to_array(), c.uv, c.color), (old.normals[i], old.uvs[i], old.colors[i]), "{what}: corner {i}");
+        }
+    }
+
+    /// The vertex shader makes of the records the very squares the mesh had, in the mesh's
+    /// order, and the draw is sorted by the same point to the last bit: beside a scene with the
+    /// same particles whose mesh is rewritten, frame by frame, as the camera turns.
+    #[test]
+    fn records_make_the_meshes_squares_and_sort_where_the_meshes_did() {
+        for sort_at in [None, Some(AHEAD + Vec3::new(3.3, -7.7, 1.1))] {
+            let mut old = colourful(sort_at, Quat::IDENTITY);
+            let mut new = colourful(sort_at, Quat::IDENTITY).with_records();
+            for k in 0..12 {
+                let turned = Quat::from_euler(EulerRot::YXZ, k as f32 * 0.02, k as f32 * -0.015, 0.0);
+                for s in [&mut old, &mut new] {
+                    let main = s.main;
+                    s.turn(main, turned);
+                    s.frame(0.07);
+                    assert!(s.shown());
+                }
+                let live = old.live();
+                let [right, up, back] = camera_basis(turned, &crate::world::game_to_bevy().compute_affine().inverse());
+                let mesh = reference_geometry(&live.def, &live.particles, right, up, back);
+                assert_eq!(old.mesh_positions(), mesh.positions, "the old path is as it was");
+                assert_same_corners(&new.corners().expect("drawn from records"), &mesh, &format!("frame {k}"));
+                assert_eq!(new.sorted_at().to_array().map(f32::to_bits), old.sorted_at().to_array().map(f32::to_bits), "frame {k}: sorted by the same point");
+                assert_eq!(new.mesh_positions(), vec![[0.0; 3]; 3], "its own mesh is never written");
+            }
+        }
+    }
+
+    /// Out of view a system sends nothing and is hidden; the frame that turns to it draws this
+    /// frame's particles. Its box is tested where the particles are, wherever its entity stands.
+    #[test]
+    fn a_system_drawn_from_records_is_culled_and_comes_back_at_once() {
+        let mut s = colourful(None, Quat::IDENTITY).with_records();
+        let mut old = colourful(None, Quat::IDENTITY);
+        for (facing, seen) in [(Quat::IDENTITY, true), (away(), false), (away(), false), (Quat::IDENTITY, true), (away(), false), (Quat::IDENTITY, true)] {
+            for s in [&mut s, &mut old] {
+                let main = s.main;
+                s.turn(main, facing);
+                s.frame(0.1);
+            }
+            assert_eq!((s.shown(), old.shown()), (seen, seen));
+            if seen {
+                let live = old.live();
+                let [right, up, back] = camera_basis(facing, &crate::world::game_to_bevy().compute_affine().inverse());
+                assert_same_corners(&s.corners().unwrap(), &reference_geometry(&live.def, &live.particles, right, up, back), "seen");
+            }
+        }
+    }
+
+    /// Without the world camera a system is left as it was: the records hold one frame, so its
+    /// squares are sent again, facing where they faced, while other systems go on.
+    #[test]
+    fn without_the_world_camera_the_records_are_sent_again() {
+        let mut s = colourful(None, Quat::IDENTITY).with_records();
+        s.frame(0.1);
+        let before = s.corners().unwrap();
+        let main = s.main;
+        s.world.entity_mut(main).remove::<crate::fly::FlyCam>();
+        s.frame(0.0);
+        assert!(s.shown());
+        assert_eq!(s.corners().unwrap(), before);
+    }
+
+    /// Switched off, a system wears its own mesh again in that very frame, written and in
+    /// place; ribbons always do.
+    #[test]
+    fn a_system_goes_back_to_its_own_mesh_within_the_frame() {
+        let mut s = colourful(None, Quat::IDENTITY).with_records();
+        let worn = |s: &Scene| s.world.get::<Mesh3d>(s.system).unwrap().0 == s.mesh;
+        s.frame(0.1);
+        assert!(!worn(&s) && s.corners().is_some());
+        s.world.resource_mut::<ParticleQuads>().set_on(false);
+        s.frame(0.1);
+        assert!(worn(&s) && s.corners().is_none());
+        assert_eq!(s.mesh_positions(), s.expected(Quat::IDENTITY));
+        assert_eq!(*s.world.get::<Transform>(s.system).unwrap(), Transform::IDENTITY);
+        assert_eq!(s.world.get::<GlobalTransform>(s.system), Some(&GlobalTransform::from(crate::world::game_to_bevy())));
+        s.world.resource_mut::<ParticleQuads>().set_on(true);
+        s.frame(0.1);
+        assert!(!worn(&s) && s.corners().is_some());
+
+        let mut ribbon = Scene::new(moving_particles(), Some(Strip { max_points: 4, step: 0.05 }), Quat::IDENTITY).with_records();
+        ribbon.frame(0.1);
+        ribbon.frame(0.1);
+        assert!(worn(&ribbon) && ribbon.corners().is_none());
+        assert_eq!(ribbon.mesh_positions(), ribbon.expected(Quat::IDENTITY));
+    }
+
+    /// In the real schedule: drawn in the frame it comes into view, at its place, with no mesh
+    /// asset touched then or in any later frame.
+    #[test]
+    fn real_schedule_draws_from_records_without_touching_a_mesh() {
+        let mut s = Sched::new();
+        let mut quads = ParticleQuads::default();
+        quads.set_on(true);
+        s.app.insert_resource(quads);
+        s.culled("facing away");
+        let main = s.main;
+        s.set(main, Transform::IDENTITY);
+        for frame in 0..5 {
+            assert_eq!(s.frame(), (true, true, false), "frame {frame}: drawn, its own mesh left alone");
+            let w = s.app.world();
+            assert!(w.resource::<ModifiedThisFrame>().0.is_empty(), "frame {frame}: no mesh rewritten");
+            let live = w.resource::<Particles>().systems.values().flatten().flatten().next().unwrap();
+            let (at, placed) = (live.quads.at(), w.get::<GlobalTransform>(s.system).unwrap().translation());
+            assert!(at != Vec3::ZERO && placed == crate::world::game_to_bevy().compute_affine().transform_point3(at), "frame {frame}: the entity stands in its particles' middle");
+            assert!(w.get::<bevy::mesh::MeshTag>(s.system).is_some());
+            assert!(corners(w.resource::<ParticleQuads>(), particle_quads::SYSTEMS, &live.quads).is_some_and(|c| c.len() == 24));
+        }
+        s.set(main, Transform::from_rotation(away()));
+        s.culled("turned away again");
     }
 }

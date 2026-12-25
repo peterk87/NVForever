@@ -300,7 +300,7 @@ pub(crate) fn setup(app: &mut App) {
         info!("test aid NVF_PLAY_TEST_STRESS: conversations end at once and scripts do not move the player");
         app.init_resource::<StressStats>()
             .add_systems(Update, end_conversations.after(PlaySet::Scripts).before(PlaySet::Ui))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
     if let Ok(v) = std::env::var("NVF_PLAY_TEST_CELLS") {
         let (path, dwell) = match v.rsplit_once(';') {

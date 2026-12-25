@@ -132,6 +132,7 @@ pub mod observe_job;
 pub mod query_job;
 pub mod swing_traps;
 pub mod flashlight;
+pub mod frame_budget;
 pub mod free_cam;
 pub mod script_camera;
 pub mod camera_path;
@@ -264,7 +265,7 @@ pub mod ui_pointer;
 pub mod credits;
 mod test_aid;
 pub use test_aid::melee_knockback::MeleeKnockbackAid;
-pub use test_aid::{drives_run, AidPad, MEASURING_AIDS};
+pub use test_aid::{aid_systems, drives_run, AidPad, MEASURING_AIDS};
 pub mod sfx;
 pub mod start_read;
 pub mod sneak_gauges;
@@ -475,7 +476,7 @@ mod draw_only_tests {
 #[component(immutable)]
 pub struct RefNodes {
     pub reference: u32,
-    pub nodes: std::collections::HashMap<String, Entity>,
+    pub nodes: bevy::platform::collections::HashMap<String, Entity>,
 }
 
 /// Put by nvforever on the entity of every render cell it streams in (its transform is
@@ -625,6 +626,22 @@ pub fn benchmark_run() -> bool {
     BENCHMARK_RUN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+// Consumed during registration. Kept private so there is no reusable
+// process cache and no state carried to another app or load order.
+#[derive(Resource)]
+struct InitialForms(fnv_sim::FormStore);
+
+impl PlayPlugin {
+    /// Install with the actor loader's unmodified tables from this same
+    /// load order and schema, when present. Each side keeps its own store.
+    pub fn install<'a>(self, app: &'a mut App, authored: Option<&fnv_sim::FormStore>) -> &'a mut App {
+        if let Some(forms) = authored {
+            app.insert_resource(InitialForms(forms.clone_authored()));
+        }
+        app.add_plugins(self)
+    }
+}
+
 impl Plugin for PlayPlugin {
     fn build(&self, app: &mut App) {
         let d = self.0;
@@ -645,9 +662,13 @@ impl Plugin for PlayPlugin {
         }
         // Whose record names a file that is not there (game_files.rs, #2757).
         game_files::note_load_order(d.lo);
+        let sim = match app.world_mut().remove_resource::<InitialForms>() {
+            Some(InitialForms(forms)) => sim::SimState::from_authored(d.lo, d.schema, d.index, forms),
+            None => sim::SimState::new(d.lo, d.schema, d.index),
+        };
         app.insert_resource(PlayWorld(d))
             .insert_resource(Location { world: d.world, interior: d.interior })
-            .insert_resource(sim::SimState::new(d.lo, d.schema, d.index))
+            .insert_resource(sim)
             .init_state::<PlayState>()
             .add_message::<Travel>()
             .add_message::<OpenContainer>()
@@ -664,6 +685,9 @@ impl Plugin for PlayPlugin {
             .init_resource::<furniture::PlayerSeat>()
             .add_plugins(furniture::register)
             .configure_sets(Update, (PlaySet::Input, PlaySet::Physics, PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui, PlaySet::Sync).chain())
+            ;
+        nvf_assets::configure_exit_reports(app);
+        app
             .add_plugins((sim::SimPlugin, phys::PhysPlugin, player::PlayerPlugin, activate::ActivatePlugin, menu::MenuPlugin, dropped::DroppedPlugin, moved::MovedPlugin, pause::PausePlugin, wait::WaitPlugin, flashlight::FlashlightPlugin))
             .add_plugins((script::ScriptPlugin, codemod_p2a::CodemodPhase2aPlugin, codemod_audio_live::CodemodAudioLivePlugin, hitvol::HitVolumePlugin, combat::CombatPlugin, bullet_snap::BulletSnapPlugin, sfx::SfxPlugin, music::MusicPlugin, ambient::AmbientPlugin))
             .add_plugins((radio::RadioPlugin, voice::VoicePlugin, holotape::HolotapePlugin, loading::LoadingPlugin, dialogue_look::DialogueLookPlugin, hud::HudPlugin, compass::CompassPlugin))
@@ -803,14 +827,18 @@ mod tests {
             .filter_map(|l| l.trim().strip_prefix("impl Plugin for ").and_then(|r| r.split_whitespace().next()).map(str::to_string))
             .collect();
         assert!(plugins.len() > 30, "{plugins:?}");
-        let added = |p: &str| {
-            let word = |l: &str| l.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| w == p);
-            texts.iter().flat_map(|t| t.lines()).filter(|l| word(l)).any(|l| {
-                let l = l.trim();
-                !l.starts_with("impl Plugin for") && !l.starts_with("pub struct") && !l.starts_with("struct") && !l.starts_with("//")
-            })
-        };
-        let missing: Vec<&String> = plugins.iter().filter(|p| !added(p)).collect();
+        // A single walk over the same candidate lines answers all names.
+        let mut unseen: bevy::platform::collections::HashSet<_> = plugins.iter().map(String::as_str).collect();
+        for l in texts.iter().flat_map(|t| t.lines()).map(str::trim) {
+            if l.starts_with("impl Plugin for") || l.starts_with("pub struct") || l.starts_with("struct") || l.starts_with("//") {
+                continue;
+            }
+            for word in l.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                if !word.is_empty() { unseen.remove(word); }
+            }
+            if unseen.is_empty() { break; }
+        }
+        let missing: Vec<&String> = plugins.iter().filter(|p| unseen.contains(p.as_str())).collect();
         assert!(missing.is_empty(), "plugins never added: {missing:?}");
     }
 

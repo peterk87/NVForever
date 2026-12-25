@@ -358,6 +358,12 @@ pub struct Vfs {
     /// root is indexed: a listing is then a range of it, not a pass over every key
     /// [observed: Nuclear Sunset's GetFilesInFolder ~200 ms a call, 2026-11-25].
     loose_sorted: Mutex<Option<Vec<String>>>,
+    /// Every path of [`Vfs::index`] sorted, made at the first prefix listing
+    /// ([`Vfs::paths_under`]) and dropped when a root is indexed: a folder's files are then a
+    /// range of it instead of a pass over every path (round 10: hurt clips, attack clips and
+    /// sound folders listed this way cost a full scan each on the main thread while actors
+    /// spawned).
+    index_sorted: Mutex<Option<std::sync::Arc<Vec<String>>>>,
     /// The folders loose files were indexed from, lowest precedence first: `Data`, then
     /// the mods folders (#1526).
     loose_roots: Vec<PathBuf>,
@@ -551,6 +557,7 @@ impl Vfs {
             index: HashMap::new(),
             loose: HashMap::new(),
             loose_sorted: Mutex::new(None),
+            index_sorted: Mutex::new(None),
             loose_roots: Vec::new(),
             under_loose: HashMap::new(),
             by_hash: HashMap::new(),
@@ -677,6 +684,7 @@ impl Vfs {
             }
         }
         *self.loose_sorted.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *self.index_sorted.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     /// Default setup: the INI archive list, `Update.bsa`, and the base + DLC plugins.
@@ -1176,6 +1184,23 @@ impl Vfs {
         });
         let start = keys.partition_point(|k| k.as_str() < pre.as_str());
         keys[start..].iter().take_while(|k| k.starts_with(&pre)).cloned().collect()
+    }
+
+    /// Every path (normalised) that starts with `prefix` and for which `pred` holds, sorted:
+    /// [`Vfs::paths`] for a prefix, read from a sorted copy of the index made once.
+    pub fn paths_under(&self, prefix: &str, pred: impl Fn(&str) -> bool) -> Vec<String> {
+        let keys = {
+            let mut sorted = self.index_sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            sorted
+                .get_or_insert_with(|| {
+                    let mut k: Vec<String> = self.index.keys().cloned().collect();
+                    k.sort();
+                    std::sync::Arc::new(k)
+                })
+                .clone()
+        };
+        let start = keys.partition_point(|k| k.as_str() < prefix);
+        keys[start..].iter().take_while(|k| k.starts_with(prefix)).filter(|k| pred(k)).cloned().collect()
     }
 
     /// Every path (normalised) for which `pred` holds, sorted. A file found by its hashes

@@ -1,9 +1,9 @@
 //! What `nvse_showoff5` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// How the level-up menu is to open, asked by ShowPerkMenu or ShowSkillMenu; the engine
 /// takes it when it opens the menu (`nvf_play::levelup`).
@@ -56,7 +56,7 @@ pub struct State {
     /// settings, 4 help); the engine opens the pause menu on each new count.
     pub pause_asks: u64,
     pub pause_mode: u8,
-    pub explosions: HashMap<FormId, LiveExplosion>,
+    pub explosions: FormMap<LiveExplosion>,
     /// [`Game::take_removed_explosions`].
     pub removed: Vec<FormId>,
     /// SetForceDrawHitscanProjectiles: hitscan shots drawn as in VATS.

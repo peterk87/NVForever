@@ -457,7 +457,7 @@ fn expr(c: &mut Ctx<'_>, bytes: &[u8]) -> Expr {
                 op::X_TOKEN if on.is_none() => {
                     r.u8();
                     let n = r.u16()? as usize;
-                    let e = serde_json::from_slice(r.take(n)?).ok()?;
+                    let e = source_json::expression(r.take(n)?, c.from_source).ok()?;
                     Token::X { e }
                 }
                 b'X' => {
@@ -605,11 +605,11 @@ fn piece(c: &mut Ctx<'_>, f: &Flat<'_>) -> Piece {
         op::END if empty => Piece::End,
         op::SCRIPT_NAME if empty => Piece::ScriptName,
         op::RETURN if empty => Piece::Stmt(Stmt::Return),
-        op::X_LET => match serde_json::from_slice(f.body) {
+        op::X_LET => match source_json::expression(f.body, c.from_source) {
             Ok(expr) => Piece::Stmt(Stmt::Let { expr }),
             Err(_) => raw(c, "unreadable extended statement"),
         },
-        op::X_WHILE => match serde_json::from_slice(f.body) {
+        op::X_WHILE => match source_json::expression(f.body, c.from_source) {
             Ok(e) => Piece::While(e),
             Err(_) => raw(c, "unreadable extended statement"),
         },
@@ -617,7 +617,7 @@ fn piece(c: &mut Ctx<'_>, f: &Flat<'_>) -> Piece {
             Ok(h) => Piece::ForEach(h),
             Err(_) => raw(c, "unreadable extended statement"),
         },
-        op::X_EVAL => match serde_json::from_slice(f.body) {
+        op::X_EVAL => match source_json::expression(f.body, c.from_source) {
             Ok(expr) => Piece::Stmt(Stmt::Eval { expr }),
             Err(_) => raw(c, "unreadable extended statement"),
         },
@@ -625,7 +625,7 @@ fn piece(c: &mut Ctx<'_>, f: &Flat<'_>) -> Piece {
             let n = i32::from_le_bytes([f.body[0], f.body[1], f.body[2], f.body[3]]);
             Piece::Stmt(if f.opcode == op::X_LABEL { Stmt::Label { n } } else { Stmt::GoTo { n } })
         }
-        op::X_GOTO_EXPR => match serde_json::from_slice(f.body) {
+        op::X_GOTO_EXPR => match source_json::expression(f.body, c.from_source) {
             Ok(expr) => Piece::Stmt(Stmt::GoToExpr { expr }),
             Err(_) => raw(c, "unreadable extended statement"),
         },
@@ -677,6 +677,249 @@ impl Frame {
     }
     fn finish(self) -> Stmt {
         Stmt::If { arms: self.arms, otherwise: self.otherwise }
+    }
+}
+
+/// Source bytecode uses internally tagged JSON. The derived reader buffers an
+/// entire subtree to find its tag, including the statements of nested lambdas.
+/// Our writer always puts the tag first. Read that order directly and leave
+/// other layouts and unrecognised variants to the normal reader.
+mod source_json {
+    use crate::ir::*;
+    use serde::{
+        de::{Error, MapAccess, Visitor},
+        Deserialize, Deserializer,
+    };
+    use std::{fmt, marker::PhantomData};
+
+    pub(super) fn expression(bytes: &[u8], from_source: bool) -> serde_json::Result<XExpr> {
+        if from_source {
+            if let Ok(Fast(e)) = serde_json::from_slice::<Fast<XExpr>>(bytes) {
+                return Ok(e);
+            }
+        }
+        serde_json::from_slice(bytes)
+    }
+
+    // Only the tag and field names are borrowed. All values go through
+    // serde_json, including numeric conversion and escaped strings.
+    struct Fields<'de, M> {
+        map: M,
+        key: Option<&'de str>,
+    }
+
+    impl<'de, M: MapAccess<'de>> Fields<'de, M> {
+        fn get<T: Deserialize<'de>>(&mut self, key: &str) -> Result<T, M::Error> {
+            if self.key != Some(key) {
+                return Err(M::Error::custom("unexpected source field"));
+            }
+            let value = self.map.next_value()?;
+            self.key = self.map.next_key()?;
+            Ok(value)
+        }
+
+        fn optional<T: Deserialize<'de> + Default>(&mut self, key: &str) -> Result<T, M::Error> {
+            if self.key == Some(key) {
+                self.get(key)
+            } else {
+                Ok(T::default())
+            }
+        }
+
+        fn expr(&mut self, key: &str) -> Result<XExpr, M::Error> {
+            Ok(self.get::<Fast<XExpr>>(key)?.0)
+        }
+
+        fn body(&mut self) -> Result<Vec<Stmt>, M::Error> {
+            self.get::<Vec<Fast<Stmt>>>("body").map(unpack)
+        }
+    }
+
+    struct Fast<T>(T);
+
+    fn unpack<T>(items: Vec<Fast<T>>) -> Vec<T> {
+        items.into_iter().map(|item| item.0).collect()
+    }
+
+    trait Tagged: Sized {
+        fn read<'de, M: MapAccess<'de>>(fields: &mut Fields<'de, M>) -> Result<Self, M::Error>;
+    }
+
+    impl<'de, T: Tagged> Deserialize<'de> for Fast<T> {
+        fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Record<T>(PhantomData<T>);
+            impl<'de, T: Tagged> Visitor<'de> for Record<T> {
+                type Value = Fast<T>;
+                fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                    f.write_str("an expression or statement in source order")
+                }
+                fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Fast<T>, M::Error> {
+                    let mut fields = Fields { key: map.next_key()?, map };
+                    let value = T::read(&mut fields)?;
+                    if fields.key.is_some() {
+                        return Err(M::Error::custom("extra source field"));
+                    }
+                    Ok(Fast(value))
+                }
+            }
+            deserializer.deserialize_map(Record(PhantomData))
+        }
+    }
+
+    impl Tagged for VarRef {
+        fn read<'de, M: MapAccess<'de>>(f: &mut Fields<'de, M>) -> Result<Self, M::Error> {
+            Ok(Self { on: f.optional("on")?, var: f.get::<Fast<VarSlot>>("var")?.0 })
+        }
+    }
+
+    impl Tagged for VarSlot {
+        fn read<'de, M: MapAccess<'de>>(f: &mut Fields<'de, M>) -> Result<Self, M::Error> {
+            Ok(match f.get::<&str>("slot")? {
+                "local" => Self::Local { index: f.get("index")?, letter: f.get("letter")? },
+                "global" => Self::Global { global: f.get("global")? },
+                _ => return Err(M::Error::custom("other variable")),
+            })
+        }
+    }
+
+    impl Tagged for XExpr {
+        fn read<'de, M: MapAccess<'de>>(f: &mut Fields<'de, M>) -> Result<Self, M::Error> {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Args {
+                on: Option<Box<Fast<XExpr>>>,
+                func: FuncId,
+                args: Vec<Fast<XExpr>>,
+            }
+
+            Ok(match f.get::<&str>("x")? {
+                "num" => Self::Num { value: f.get("value")?, text: f.get("text")? },
+                "str" => Self::Str { s: f.get("s")? },
+                "var" => Self::Var { var: f.get::<Fast<VarRef>>("var")?.0, form: f.optional("form")? },
+                "ref" => Self::Ref { r: f.get("r")? },
+                "enum" => Self::Enum { code: f.get("code")? },
+                "axis" => Self::Axis { c: f.get("c")? },
+                "call" => {
+                    let Args { on, func, args } = f.get("call")?;
+                    Self::Call { call: XCall { on: on.map(|e| Box::new(e.0)), func, args: unpack(args) } }
+                }
+                "unary" => Self::Unary { op: f.get("op")?, e: Box::new(f.expr("e")?) },
+                "binary" => Self::Binary { op: f.get("op")?, l: Box::new(f.expr("l")?), r: Box::new(f.expr("r")?) },
+                "member" => Self::Member { l: Box::new(f.expr("l")?), key: f.get("key")? },
+                "assign" => Self::Assign { op: f.get("op")?, target: Box::new(f.expr("target")?), value: Box::new(f.expr("value")?) },
+                "lambda" => Self::Lambda {
+                    params: unpack(f.get("params")?),
+                    body: unpack(f.optional("body")?),
+                    value: f.optional::<Option<Fast<XExpr>>>("value")?.map(|e| Box::new(e.0)),
+                    index: f.get("index")?,
+                },
+                _ => return Err(M::Error::custom("other expression")),
+            })
+        }
+    }
+
+    impl Tagged for Stmt {
+        fn read<'de, M: MapAccess<'de>>(f: &mut Fields<'de, M>) -> Result<Self, M::Error> {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Branch {
+                cond: Expr,
+                body: Vec<Fast<Stmt>>,
+            }
+
+            Ok(match f.get::<&str>("stmt")? {
+                "let" => Self::Let { expr: f.expr("expr")? },
+                "eval" => Self::Eval { expr: f.expr("expr")? },
+                "set" => Self::Set { target: f.get::<Fast<VarRef>>("target")?.0, expr: f.get("expr")? },
+                "call" => Self::Call { call: f.get("call")? },
+                "while" => Self::While { cond: f.expr("cond")?, body: f.body()? },
+                "for_each" => Self::ForEach { head: f.get("head")?, body: f.body()? },
+                "if" => {
+                    let arms: Vec<Branch> = f.get("arms")?;
+                    let otherwise: Option<Vec<Fast<Stmt>>> = f.optional("otherwise")?;
+                    Self::If {
+                        arms: arms.into_iter().map(|b| Arm { cond: b.cond, body: unpack(b.body) }).collect(),
+                        otherwise: otherwise.map(unpack),
+                    }
+                }
+                "return" => Self::Return,
+                "break" => Self::Break,
+                "continue" => Self::Continue,
+                "label" => Self::Label { n: f.get("n")? },
+                "go_to" => Self::GoTo { n: f.get("n")? },
+                "go_to_expr" => Self::GoToExpr { expr: f.expr("expr")? },
+                _ => return Err(M::Error::custom("other statement")),
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn compare(b: &[u8]) {
+            let control = serde_json::from_slice::<XExpr>(b);
+            let tested = expression(b, true);
+            match (control, tested) {
+                (Ok(a), Ok(b)) => {
+                    assert_eq!(a, b);
+                    assert_eq!(serde_json::to_vec(&a).unwrap(), serde_json::to_vec(&b).unwrap());
+                }
+                (Err(a), Err(b)) => assert_eq!(a.to_string(), b.to_string()),
+                _ => panic!("the source reader and the ordinary reader disagree"),
+            }
+        }
+
+        #[test]
+        fn source_lambdas_and_nested_expressions_use_the_direct_reader() {
+            let variable = VarRef { on: Some(RefIndex(8)), var: VarSlot::Local { index: 42, letter: VarLetter::Short } };
+            let arg = XExpr::Var { var: variable, form: true };
+            let call = XCall {
+                on: Some(Box::new(arg.clone())),
+                func: FuncId::Name("DoSomething".into()),
+                args: vec![XExpr::Str { s: "é\n\\\"".into() }, XExpr::Num { value: -0.0, text: "-0".into() }],
+            };
+            let branch = Arm {
+                cond: Expr(vec![Token::X { e: arg.clone() }]),
+                body: vec![Stmt::Eval { expr: XExpr::Call { call } }],
+            };
+            let x = XExpr::Lambda {
+                params: vec![variable],
+                body: vec![Stmt::If { arms: vec![branch], otherwise: Some(vec![Stmt::Return]) }],
+                value: Some(Box::new(arg)),
+                index: 3,
+            };
+            let bytes = serde_json::to_vec(&x).unwrap();
+            assert_eq!(serde_json::from_slice::<Fast<XExpr>>(&bytes).unwrap().0, x);
+            compare(&bytes);
+        }
+
+        #[test]
+        fn other_orders_older_encodings_and_errors_follow_the_ordinary_reader() {
+            for s in [
+                r#"{"s":"ok","x":"str"}"#,
+                r#"{"x":"lambda","params":[]}"#,
+                r#"{"x":"lambda","params":[],"body":[{"stmt":"unmatched","marker":"else"}],"index":0}"#,
+                r#"{"x":"ref","r":65536}"#,
+                r#"{"x":"str","s":"one","s":"two"}"#,
+                r#"{"x":"num","value":1.0e999,"text":"x"}"#,
+                r#"{"x":"num","value":5e-324,"text":"tiny"}"#,
+                r#"{"x":"call","call":{"args":["#,
+                r#"{"x":"str","s":"ok","new_field":1}"#,
+            ] {
+                compare(s.as_bytes());
+            }
+        }
+
+        #[test]
+        fn the_json_depth_limit_is_unchanged() {
+            for n in [32, 124, 126, 127, 128, 512] {
+                let mut s = r#"{"x":"unary","op":"neg","e":"#.repeat(n);
+                s.push_str(r#"{"x":"ref","r":3}"#);
+                s.push_str(&"}".repeat(n));
+                compare(s.as_bytes());
+            }
+        }
     }
 }
 

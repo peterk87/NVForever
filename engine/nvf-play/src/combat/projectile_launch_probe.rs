@@ -226,7 +226,7 @@ pub(super) fn install(app: &mut App) {
                 .add_systems(Update, drive.before(actor_attacks).in_set(PlaySet::Activation).run_if(in_state(PlayState::Playing)))
                 .add_systems(Update, teardown.before(leave_space_shots))
                 .add_systems(OnExit(PlayState::Playing), cancel)
-                .add_systems(Last, finish.before(report));
+                .add_systems(Last, finish.before(report).in_set(nvf_assets::ExitReportSet));
         }
         Err(why) => error!("projectile launch probe: FAIL configuration: {why}"),
     }

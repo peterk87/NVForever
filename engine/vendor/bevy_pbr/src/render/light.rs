@@ -62,7 +62,7 @@ use bevy_render::{
     render_asset::RenderAssets,
     render_phase::*,
     render_resource::*,
-    renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+    renderer::{nvf_skip_empty, RenderContext, RenderDevice, RenderQueue, ViewQuery},
     texture::*,
     view::ExtractedView,
     Extract,
@@ -1041,6 +1041,9 @@ pub struct PointAndSpotLightViewEntities(Vec<Entity>);
 pub struct ShadowView {
     pub depth_attachment: DepthStencilViewAttachment,
     pub pass_name: String,
+    /// NVForever, empty shadow views ([`NvfEmptyShadowLayers`]): the texture and the array
+    /// layer `depth_attachment` draws into.
+    pub nvf_layer: (TextureId, u32),
 }
 
 #[derive(Component)]
@@ -2770,6 +2773,8 @@ pub fn prepare_lights(
                     Some(0.0),
                     None,
                 );
+                // NVForever, empty shadow views.
+                let nvf_layer = (directional_texture_id, directional_depth_texture_array_index);
 
                 directional_depth_texture_array_index += 1;
 
@@ -2793,6 +2798,7 @@ pub fn prepare_lights(
                         pass_name: format!(
                             "shadow_directional_light_{light_index}_cascade_{cascade_index}"
                         ),
+                        nvf_layer,
                     },
                     ExtractedView {
                         retained_view_entity,
@@ -3043,6 +3049,7 @@ fn create_point_shadow_maps(
                     light_index,
                     face_index_to_name(face_index)
                 ),
+                nvf_layer: (point_light_depth_texture.texture.id(), base_array_layer),
             },
             ExtractedView {
                 retained_view_entity,
@@ -3139,6 +3146,7 @@ fn create_spot_shadow_map(
         ShadowView {
             depth_attachment,
             pass_name: format!("shadow_spot_light_{light_index}"),
+            nvf_layer: (directional_light_depth_texture.texture.id(), base_array_layer),
         },
         ExtractedView {
             retained_view_entity,
@@ -3437,6 +3445,10 @@ pub(crate) fn specialize_shadows(
                     continue;
                 }
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
+                    // NVForever: retry once the mesh asset finishes uploading.
+                    view_pending_shadow_queues
+                        .current_frame
+                        .insert((*render_entity, *visible_entity));
                     continue;
                 };
 
@@ -3771,7 +3783,10 @@ pub fn queue_shadows(
                     nvf_unready += 1;
                     continue;
                 };
-                Some(material.binding.group.0)
+                Some(material_bind_group_sort_key(
+                    material_instance.asset_id.type_id(),
+                    material.binding.group.0,
+                ))
             };
 
             let Some(mesh_slabs) = mesh_allocator.mesh_slabs(&mesh_instance.mesh_asset_id()) else {
@@ -3881,7 +3896,7 @@ pub struct Shadow {
 ///
 /// A batch set is a set of batches that can be multi-drawn together, if
 /// multi-draw is in use.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ShadowBatchSetKey {
     /// The identifier of the render pipeline.
     pub pipeline: CachedRenderPipelineId,
@@ -3901,6 +3916,31 @@ pub struct ShadowBatchSetKey {
     /// 0 if your items can be multi-drawn, or with a unique value if they
     /// can't.
     pub slabs: MeshSlabs,
+}
+
+impl PartialOrd for ShadowBatchSetKey {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for ShadowBatchSetKey {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (
+            self.draw_function,
+            self.material_bind_group_index,
+            self.slabs.metadata_slab_id,
+            self.pipeline,
+            self.slabs,
+        )
+            .cmp(&(
+                other.draw_function,
+                other.material_bind_group_index,
+                other.slabs.metadata_slab_id,
+                other.pipeline,
+                other.slabs,
+            ))
+    }
 }
 
 impl PhaseItemBatchSetKey for ShadowBatchSetKey {
@@ -3984,6 +4024,75 @@ impl CachedRenderPipelinePhaseItem for Shadow {
 pub const EARLY_SHADOW_PASS: bool = false;
 pub const LATE_SHADOW_PASS: bool = true;
 
+/// NVForever, empty shadow views (engine/vendor/README.md): the shadow map layers whose last
+/// pass cleared them and drew nothing. A view without casters clears its layer once and then
+/// needs neither its indirect parameters nor its pass, until something is drawn there again.
+///
+/// Kept by texture and layer, not by view: the cascades of several cameras, and the sun's
+/// cascades and the spot lights, take turns in the same layers. Everything that writes a
+/// sampled layer passes [`view_shadow_pass`], which keeps the record. A texture made anew has
+/// a new id, so it starts unknown. `NVF_SKIP_EMPTY=0` draws every view every frame.
+#[derive(Resource, Default)]
+pub struct NvfEmptyShadowLayers(std::sync::Mutex<HashSet<(TextureId, u32)>>);
+
+/// Layers of textures that are gone stay in the record until it holds this many; it then
+/// starts again, which costs each empty view one more clear.
+const NVF_EMPTY_LAYERS_MAX: usize = 4096;
+
+/// Meshlets draw into the shadow maps in passes of their own, which the record does not see.
+fn nvf_skip_empty_shadows() -> bool {
+    !cfg!(feature = "meshlet") && nvf_skip_empty::is_on()
+}
+
+impl NvfEmptyShadowLayers {
+    fn layers(&self) -> std::sync::MutexGuard<'_, HashSet<(TextureId, u32)>> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether this pass of the view would change nothing: no casters, and either its layer
+    /// is clear already or this is the late pass, which comes after the one that clears it.
+    /// Views of the static shadow cache copy layers around their pass and are never left out.
+    fn skips<const IS_LATE: bool>(
+        &self,
+        view_light: &ShadowView,
+        shadow_phase: Option<&BinnedRenderPhase<Shadow>>,
+        nvf_static_face: Option<&NvfStaticShadowFace>,
+    ) -> bool {
+        if !nvf_skip_empty_shadows()
+            || nvf_static_face.is_some()
+            || shadow_phase.is_some_and(|phase| !phase.is_empty())
+        {
+            return false;
+        }
+        // Without a phase `view_shadow_pass` has always returned before its pass.
+        let skips = IS_LATE || shadow_phase.is_none() || self.layers().contains(&view_light.nvf_layer);
+        if skips {
+            nvf_skip_empty::SHADOWS_SAVED.count();
+        }
+        skips
+    }
+
+    /// Records what a pass leaves in the view's layer: nothing but the clear value, or not.
+    fn note(&self, view_light: &ShadowView, clear: bool) {
+        if !nvf_skip_empty_shadows() {
+            // Switched off while running (a test): nothing known by the time it is on again.
+            self.layers().clear();
+            return;
+        }
+        let mut layers = self.layers();
+        if clear {
+            nvf_skip_empty::SHADOWS_CLEARED.count();
+            if layers.len() >= NVF_EMPTY_LAYERS_MAX {
+                layers.clear();
+            }
+            layers.insert(view_light.nvf_layer);
+        } else {
+            nvf_skip_empty::SHADOWS_DRAWN.count();
+            layers.remove(&view_light.nvf_layer);
+        }
+    }
+}
+
 /// Renders the shadow maps that aren't associated with a specific view.
 ///
 /// At present, these consist of the point and spot light shadow maps.
@@ -3992,10 +4101,24 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
     // NVForever static shadow cache: a face drawn into the cache or composited from it.
     view_light_query: ViewQuery<(Entity, &ShadowView, &ExtractedView, Has<OcclusionCulling>, Option<&NvfStaticShadowFace>)>,
     shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    // NVForever, empty shadow views.
+    nvf_empty_layers: Res<NvfEmptyShadowLayers>,
     mut ctx: RenderContext,
 ) {
     let (view_light_entity, view_light, extracted_light_view, occlusion_culling, nvf_static_face) =
         view_light_query.into_inner();
+    // As in `view_shadow_pass`: no late pass without occlusion culling.
+    if IS_LATE && !occlusion_culling {
+        return;
+    }
+    // NVForever, empty shadow views.
+    if nvf_empty_layers.skips::<IS_LATE>(
+        view_light,
+        shadow_render_phases.get(&extracted_light_view.retained_view_entity),
+        nvf_static_face,
+    ) {
+        return;
+    }
     view_shadow_pass::<IS_LATE>(
         view_light_entity,
         view_light,
@@ -4003,6 +4126,7 @@ pub fn shared_shadow_pass<const IS_LATE: bool>(
         occlusion_culling,
         world,
         &shadow_render_phases,
+        &nvf_empty_layers,
         &mut ctx,
         nvf_static_face,
     );
@@ -4823,7 +4947,8 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
         // NVForever static shadow cache (the hosted views').
         Option<&NvfStaticShadowFace>,
     )>,
-    shadow_render_phases: Res<ViewBinnedRenderPhases<Shadow>>,
+    // NVForever, empty shadow views: beside the phases, as a system takes 16 parameters.
+    (shadow_render_phases, nvf_empty_layers): (Res<ViewBinnedRenderPhases<Shadow>>, Res<NvfEmptyShadowLayers>),
     preprocess_pipelines: Option<Res<PreprocessPipelines>>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     pipeline_cache: Res<PipelineCache>,
@@ -4836,7 +4961,13 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
 
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
-    let time_span = diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass");
+    // NVForever, nothing recorded for nothing (bevy_render renderer/nvf_skip_empty.rs): the
+    // command encoder, and with it the span, is opened by the first view with work. Without
+    // the switch at once, as upstream.
+    let mut time_span = None;
+    if !nvf_skip_empty::is_on() {
+        time_span = Some(diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass"));
+    }
 
     let hold_directional = hold_directional.map_or(HoldDirectionalShadowMaps(0), |hold| *hold);
     for view_light_entity in view_lights.lights.iter().copied() {
@@ -4859,6 +4990,24 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             continue;
         };
 
+        // NVForever: a late pass has no draw without occlusion culling
+        // (see view_shadow_pass). Skip its indirect build and counter reset too.
+        if IS_LATE && !occlusion_culling {
+            continue;
+        }
+
+        // NVForever, empty shadow views: nothing to draw into a layer that is clear.
+        if nvf_empty_layers.skips::<IS_LATE>(
+            view_light,
+            shadow_render_phases.get(&extracted_light_view.retained_view_entity),
+            None,
+        ) {
+            continue;
+        }
+        if time_span.is_none() {
+            time_span = Some(diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass"));
+        }
+
         // Make sure to build indirect parameters here, as the normal
         // `*_prepass_build_indirect_parameters` functions only run for root
         // views, and this shadow view isn't a root view.
@@ -4880,6 +5029,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
                 } else {
                     &preprocess_pipelines.early_phase
                 },
+                NvfIndirectPass::Shadow,
                 if IS_LATE {
                     "late_view_shadow_indirect_parameters_building"
                 } else {
@@ -4896,6 +5046,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             occlusion_culling,
             world,
             &shadow_render_phases,
+            &nvf_empty_layers,
             &mut ctx,
             // NVForever static shadow cache: the cascades have none.
             None,
@@ -4910,14 +5061,9 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             .as_deref()
             .filter(|shared| shared.host == Some(nvf_view_entity))
     {
-        let hosted_span = diagnostics.time_span(ctx.command_encoder(), "hosted_shadow_views");
-        for (nvf_index, view_light_entity) in shared.views.iter().copied().enumerate() {
-            // Two views to a command encoder: finishing one is most of what a view costs
-            // the processor, and a system's encoders are finished side by side
-            // (bevy_render render_context.rs `nvf_split_encoder`).
-            if nvf_index % NVF_HOSTED_VIEWS_PER_ENCODER == 0 {
-                ctx.nvf_split_encoder();
-            }
+        let mut hosted_span = None;
+        let mut nvf_drawn = 0;
+        for view_light_entity in shared.views.iter().copied() {
             let Ok((
                 view_light,
                 extracted_light_view,
@@ -4930,6 +5076,27 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
             else {
                 continue;
             };
+            // NVForever, empty shadow views: as for the cascades above.
+            if nvf_empty_layers.skips::<IS_LATE>(
+                view_light,
+                shadow_render_phases.get(&extracted_light_view.retained_view_entity),
+                nvf_static_face,
+            ) {
+                continue;
+            }
+            // Two views to a command encoder: finishing one is most of what a view costs
+            // the processor, and a system's encoders are finished side by side
+            // (bevy_render render_context.rs `nvf_split_encoder`).
+            if nvf_drawn % NVF_HOSTED_VIEWS_PER_ENCODER == 0 {
+                ctx.nvf_split_encoder();
+            }
+            nvf_drawn += 1;
+            if time_span.is_none() {
+                time_span = Some(diagnostics.time_span(ctx.command_encoder(), "per_view_shadow_pass"));
+            }
+            if hosted_span.is_none() {
+                hosted_span = Some(diagnostics.time_span(ctx.command_encoder(), "hosted_shadow_views"));
+            }
             if has_preprocess_bind_groups
                 && !has_skip_gpu_preprocess
                 && !has_no_indirect_drawing
@@ -4944,6 +5111,7 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
                     indirect_parameters_buffers.as_deref(),
                     build_indirect_parameters_metadata,
                     &preprocess_pipelines.early_phase,
+                    NvfIndirectPass::Shadow,
                     "early_hosted_shadow_indirect_parameters_building",
                 );
             }
@@ -4954,14 +5122,21 @@ pub fn per_view_shadow_pass<const IS_LATE: bool>(
                 occlusion_culling,
                 world,
                 &shadow_render_phases,
+                &nvf_empty_layers,
                 &mut ctx,
                 nvf_static_face,
             );
         }
-        hosted_span.end(ctx.command_encoder());
+        if let Some(hosted_span) = hosted_span {
+            hosted_span.end(ctx.command_encoder());
+        }
     }
 
-    time_span.end(ctx.command_encoder());
+    if let Some(time_span) = time_span {
+        time_span.end(ctx.command_encoder());
+    } else {
+        nvf_skip_empty::SHADOW_ENCODERS_SAVED.count();
+    }
 }
 
 /// A common helper function to render a shadow map.
@@ -4973,6 +5148,8 @@ fn view_shadow_pass<const IS_LATE: bool>(
     occlusion_culling: bool,
     world: &World,
     shadow_render_phases: &ViewBinnedRenderPhases<Shadow>,
+    // NVForever, empty shadow views.
+    nvf_empty_layers: &NvfEmptyShadowLayers,
     ctx: &mut RenderContext,
     // NVForever static shadow cache.
     nvf_static_face: Option<&NvfStaticShadowFace>,
@@ -4996,6 +5173,14 @@ fn view_shadow_pass<const IS_LATE: bool>(
     }
     let depth_attachment = nvf_static_face.map_or(&view_light.depth_attachment, |f| &f.attachment);
     let depth_stencil_attachment = Some(depth_attachment.get_attachment(StoreOp::Store));
+
+    // NVForever, empty shadow views: whether this pass leaves the layer clear. A static
+    // shadow cache face copies a picture into it.
+    let nvf_clears = depth_stencil_attachment
+        .as_ref()
+        .and_then(|attachment| attachment.depth_ops.as_ref())
+        .is_some_and(|ops| matches!(ops.load, LoadOp::Clear(_)));
+    nvf_empty_layers.note(view_light, nvf_clears && nvf_static_face.is_none() && shadow_phase.is_empty());
 
     let mut render_pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
         label: Some(&view_light.pass_name),

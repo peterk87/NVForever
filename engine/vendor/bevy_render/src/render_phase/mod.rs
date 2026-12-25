@@ -167,6 +167,10 @@ where
     /// The gpu preprocessing mode configured for the view this phase is associated
     /// with.
     gpu_preprocessing_mode: GpuPreprocessingMode,
+
+    /// NVForever kept bins: whether a multidrawable batch set changed since
+    /// `write_binned_instance_buffers` last packed them.
+    pub(crate) nvf_bins_changed: bool,
 }
 
 /// All entities that share a mesh and a material and can be batched as part of
@@ -785,7 +789,7 @@ pub struct GpuRenderBinnedMeshInstance {
     /// This is the index tracked by [`RenderMultidrawableBatchSet::bins`].
     ///
     /// This should be a [`RenderBinIndex`], but `encase` doesn't support that
-    bin_index: u32,
+    pub(crate) bin_index: u32,
 }
 
 /// Information that we keep about an entity currently within a bin.
@@ -1083,6 +1087,7 @@ where
 
         match phase_type {
             BinnedRenderPhaseType::MultidrawableMesh => {
+                self.nvf_bins_changed = true;
                 match self.multidrawable_meshes.entry(batch_set_key.clone()) {
                     indexmap::map::Entry::Occupied(mut entry) => {
                         entry
@@ -1470,6 +1475,8 @@ where
         };
 
         if let Some(ref cached_bin_key) = cached_binned_entity.cached_bin_key {
+            self.nvf_bins_changed |=
+                cached_bin_key.phase_type == BinnedRenderPhaseType::MultidrawableMesh;
             remove_entity_from_bin(
                 main_entity,
                 cached_bin_key,
@@ -1581,6 +1588,7 @@ where
             },
             cached_entity_bin_keys: MainEntityHashMap::default(),
             gpu_preprocessing_mode: gpu_preprocessing,
+            nvf_bins_changed: true,
         }
     }
 }

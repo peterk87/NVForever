@@ -1,6 +1,7 @@
 //! What `nvse_jg10` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::FormMap;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use fnv_sim::FormId;
@@ -79,5 +80,5 @@ pub struct Jg10State {
     pub repair_refreshes: u64,
     /// The last land texture found under each reference, kept for where none lies under
     /// it (GetLandTextureUnderFeet indoors).
-    pub last_land_texture: HashMap<FormId, u32>,
+    pub last_land_texture: FormMap<u32>,
 }

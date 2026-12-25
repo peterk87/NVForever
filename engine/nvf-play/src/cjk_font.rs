@@ -7,7 +7,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::tasks::{Task, futures::check_ready};
 use bevy::text::{Font, FontSource};
 use fnv_font::Glyph;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

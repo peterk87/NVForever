@@ -175,7 +175,9 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             let r = subject.unwrap_or(FormId(0));
             // An inventory reference: its container's stack (1 for CreateTempRef's).
             if let Some((c, it)) = g.temp_item(r) {
-                let n = if c.0 == 0 { 1 } else { g.world.inventory_mut(c).map(|inv| inv.count(it)).unwrap_or(0) };
+                // NVFIM patch: a group's reference counts that group.
+                let pick = g.temp_pick(r);
+                let n = if c.0 == 0 { 1 } else { g.world.inventory_mut(c).map(|inv| if pick == fnv_sim::Pick::ANY { inv.count(it) } else { inv.count_at(it, pick) }).unwrap_or(0) };
                 return Some(Ok(XVal::Num(f64::from(n))));
             }
             let n = g.world.peek(r).map(|s| s.count).or_else(|| g.world.placed.get(r).map(|p| p.count.unwrap_or(1))).unwrap_or(0);

@@ -40,5 +40,18 @@ pub use process::{LoadedArea, ProcessLevel, ProcessStats, FAR_PROCESS_SECONDS, L
 pub use sandbox::{Allowed, Doing, Sandbox};
 pub use social::Chat;
 
+/// Local perf optimization switch for AI social retry throttling and spatialized
+/// `keep_apart`. Default ON; set `NVF_AI_OPTIMIZE=0` to restore the original behaviour.
+pub(crate) fn nvf_ai_optimize() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_AI_OPTIMIZE")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
+
 #[cfg(test)]
 mod nav_presence_fast_path_tests;

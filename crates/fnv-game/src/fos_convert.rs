@@ -1932,7 +1932,8 @@ pub fn convert_fos_with_cosave(
         }
     }
     if factions_changed {
-        crate::functions::actor::forget_relations(&g);
+        // Factions written straight into the actors: what any keep holds of them goes.
+        crate::functions::actor::forget_all_factions(&g);
     }
 
     // 9. Form lists (FLST flag 31; [observed]).

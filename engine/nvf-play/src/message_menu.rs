@@ -404,13 +404,22 @@ fn outline(b: &mut ChildSpawnerCommands, l: &Layout, bright: Color, images: &mut
 
 pub struct MessageMenuPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MessageMenuActiveSet;
+
 impl Plugin for MessageMenuPlugin {
     fn build(&self, app: &mut App) {
         // The wheel scrolls a long list (`point`); the input plugin adds the same messages
         // (adding them twice is a no-op), an app without it (a test) gets none.
         app.init_resource::<MessagePanel>()
             .add_message::<bevy::input::mouse::MouseWheel>()
-            .add_systems(Update, (point, draw).chain().in_set(crate::PlaySet::Ui).in_set(DrawBox));
+            .add_systems(Update, (point, draw).chain().in_set(crate::PlaySet::Ui).in_set(DrawBox).in_set(MessageMenuActiveSet));
+        nvf_assets::gate_set(app, Update, MessageMenuActiveSet, |p: Res<MessagePanel>, mut was: Local<bool>| {
+            let on = p.view.is_some();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

@@ -22,7 +22,11 @@ pub struct TransformPlugin;
 impl Plugin for TransformPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins(ValidateParentHasComponentPlugin::<GlobalTransform>::default())
-            .init_resource::<StaticTransformOptimizations>()
+            .init_resource::<StaticTransformOptimizations>();
+        // NVForever: a parent's children are visited only where something moved.
+        #[cfg(feature = "multi_threaded")]
+        app.insert_resource(crate::systems::NvfDirtyChildren::from_env());
+        app
             // add transform systems to startup so the first update is "correct"
             .add_systems(
                 PostStartup,

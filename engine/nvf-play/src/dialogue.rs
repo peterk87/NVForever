@@ -128,7 +128,8 @@ use fnv_game::dialogue::{Challenge, Choice};
 use fnv_game::trace::{Event, EventKind};
 use fnv_game::{Game, GameData};
 use fnv_sim::FormId;
-use std::collections::{HashMap, VecDeque};
+use bevy::platform::collections::HashMap;
+use std::collections::VecDeque;
 
 /// Seconds the choices are on screen before the test aid picks one (so the list is
 /// drawn and logged first).
@@ -841,10 +842,50 @@ impl Plugin for DialoguePlugin {
             // After the keys of a script's menu (a key that answers a message box is not
             // also a choice), before the frame's scripts (a choice's line starts in the
             // frame it was made).
-            .add_systems(Update, input.in_set(crate::ScriptStep::Dialogue).after(crate::script_hud::menu_keys).before(crate::script::run_scripts))
+            .add_systems(Update, input.in_set(crate::ScriptStep::Dialogue).in_set(DialogueInputSet).after(crate::script_hud::menu_keys).before(crate::script::run_scripts))
             .add_plugins(crate::dialogue_menu::DialogueMenuPlugin)
-            .add_systems(Update, (sync_state, draw).chain().in_set(PlaySet::Ui).before(crate::dialogue_menu::DrawMenu));
+            .add_systems(Update, (sync_state, draw.in_set(DialogueDrawSet)).chain().in_set(PlaySet::Ui).before(crate::dialogue_menu::DrawMenu));
+        nvf_assets::gate_set(app, Update, DialogueInputSet, dialogue_input_active);
+        nvf_assets::gate_set(app, Update, DialogueDrawSet, dialogue_draw_active);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialogueInputSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialogueDrawSet;
+
+fn dialogue_input_active(
+    state: Res<State<PlayState>>,
+    screen: Res<DialogueScreen>,
+    script: Option<Res<ScriptState>>,
+    touch: Option<Res<crate::dialogue_touch::TouchFrame>>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = *state.get() == PlayState::Dialogue
+        || !screen.aid.waiting.is_empty()
+        || !screen.aid.armed.is_empty()
+        || screen.aid.driver.is_some()
+        || touch.is_some_and(|t| t.active)
+        || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some());
+    let run = on || *was;
+    *was = on;
+    run
+}
+
+fn dialogue_draw_active(
+    state: Res<State<PlayState>>,
+    menu: Option<Res<crate::dialogue_menu::DialogueMenu>>,
+    script: Option<Res<ScriptState>>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = *state.get() == PlayState::Dialogue
+        || menu.is_some_and(|m| m.view.is_some())
+        || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some());
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 /// Whether a menu is open on top of the conversation (a message box a result script

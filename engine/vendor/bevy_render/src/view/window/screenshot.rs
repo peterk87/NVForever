@@ -253,7 +253,25 @@ pub fn save_to_disk(path: impl AsRef<Path>) -> impl FnMut(On<ScreenshotCaptured>
 }
 
 fn clear_screenshots(mut commands: Commands) {
-    commands.despawn_all::<With<Captured>>();
+    // NVForever: With<Captured> alone does not populate QueryState's required
+    // component set. A new despawn_all query therefore visits every archetype.
+    // Check the index at command application, after earlier deferred inserts.
+    let clear = bevy_ecs::system::command::despawn_all::<With<Captured>>();
+    commands.queue(move |world: &mut World| {
+        let id = world.register_component::<Captured>();
+        let archetypes = world.archetypes();
+        let occupied = archetypes
+            .component_index()
+            .get(&id)
+            .is_some_and(|matches| matches.keys().any(|&a| !archetypes[a].is_empty()));
+        if occupied {
+            // Keep the original filters, despawn order and observer behavior.
+            clear.apply(world);
+        } else {
+            // The empty despawn_all also flushes queued commands.
+            world.flush();
+        }
+    });
 }
 
 pub fn trigger_screenshots(
@@ -555,6 +573,11 @@ impl SpecializedRenderPipeline for ScreenshotToScreenPipeline {
 pub(crate) type SubmitScreenshotCommandsState<'w, 's> =
     Query<'w, 's, (MainEntity, &'s ExtractedWindow)>;
 
+/// NVForever, nothing submitted for nothing (renderer/nvf_skip_empty.rs).
+pub(crate) fn nvf_has_screenshots(world: &World) -> bool {
+    !world.resource::<RenderScreenshotTargets>().is_empty()
+}
+
 pub(crate) fn submit_screenshot_commands(
     world: &World,
     state: &mut SystemState<SubmitScreenshotCommandsState>,
@@ -766,5 +789,35 @@ pub(crate) fn collect_screenshots(world: &mut World) {
         };
 
         AsyncComputeTaskPool::get().spawn(finish).detach();
+    }
+}
+
+#[cfg(test)]
+mod nvf_screenshot_cleanup_tests {
+    use super::*;
+    use bevy_ecs::entity_disabling::Disabled;
+
+    #[test]
+    fn cleanup_tests_captured_at_command_application() {
+        let mut world = World::new();
+        let id = world.spawn_empty().id();
+        let disabled = world.spawn((Captured, Disabled)).id();
+        let untouched = world.spawn_empty().id();
+        let mut system = IntoSystem::into_system(clear_screenshots);
+        system.initialize(&mut world);
+        world.commands().entity(id).insert(Captured);
+        system.run((), &mut world).unwrap();
+        assert!(world.get_entity(id).is_err());
+        assert!(world.get::<Captured>(disabled).is_some());
+        assert!(world.get_entity(untouched).is_ok());
+
+        world.entity_mut(disabled).remove::<Disabled>();
+        system.run((), &mut world).unwrap();
+        assert!(world.get_entity(disabled).is_err());
+        system.run((), &mut world).unwrap();
+        let later = world.spawn(Captured).id();
+        system.run((), &mut world).unwrap();
+        assert!(world.get_entity(later).is_err());
+        assert!(world.get_entity(untouched).is_ok());
     }
 }

@@ -2,7 +2,7 @@
 //! deterministic, and free of rendering or engine dependencies (spec section 7:
 //! "deterministic, headless-testable simulation core").
 //!
-//! - [`form`]: global FormIDs
+//! - [`form`]: global FormIDs; [`form_table`]: an ordered table that is quick to ask for one
 //! - [`forms`]: base forms the simulation needs (items, containers, doors, actors,
 //!   leveled lists, globals), read through the Layer 1 schema
 //! - [`refs`]: placed references with their extra data
@@ -18,9 +18,11 @@
 //! `docs/spec-notes/simulation.md`.
 
 pub mod actions;
+pub mod detail_spans;
 pub mod clock;
 pub mod extract;
 pub mod form;
+pub mod form_table;
 pub mod forms;
 pub mod furniture_facts;
 pub mod inventory;

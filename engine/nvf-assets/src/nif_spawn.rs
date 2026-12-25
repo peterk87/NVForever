@@ -21,7 +21,7 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_nif::scene::{mesh_data, scene_objects, Decoded, SceneObject, Transform as NifTransform};
 use fnv_nif::{NifFile, Struct, Value};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::f32::consts::FRAC_PI_2;
 
 /// Marks the root of a spawned NIF.
@@ -800,11 +800,17 @@ pub(crate) fn blends_over(flags: i64) -> bool {
 /// Whether these vertex colours (as stored) are a shadow's: every one black (each channel
 /// at most [`SHADOW_BLACK`] once cleaned), some alpha below 1 and some above 0.
 pub(crate) fn shadow_colours(colours: &[[f32; 4]]) -> bool {
-    let clean: Vec<[f32; 4]> = colours.iter().map(|c| clean_vertex_color(*c, true)).collect();
-    !clean.is_empty()
-        && clean.iter().all(|c| c[0] <= SHADOW_BLACK && c[1] <= SHADOW_BLACK && c[2] <= SHADOW_BLACK)
-        && clean.iter().any(|c| c[3] < 1.0)
-        && clean.iter().any(|c| c[3] > 0.0)
+    let mut fades = false;
+    let mut visible = false;
+    for &colour in colours {
+        let [r, g, b, a] = clean_vertex_color(colour, true);
+        if r > SHADOW_BLACK || g > SHADOW_BLACK || b > SHADOW_BLACK {
+            return false;
+        }
+        fades |= a < 1.0;
+        visible |= a > 0.0;
+    }
+    fades && visible
 }
 
 /// The largest colour channel a shadow patch's vertex may hold [engineering choice: the

@@ -4,6 +4,15 @@
 use crate::value::Value;
 use crate::xml::{Element, Node};
 
+// The stock XML mostly spells operators and sources in lower case.
+fn ascii_tag(tag: &str) -> std::borrow::Cow<'_, str> {
+    if tag.as_bytes().iter().any(u8::is_ascii_uppercase) {
+        std::borrow::Cow::Owned(tag.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(tag)
+    }
+}
+
 /// Which tile an operator reads from: its `src` attribute (menu-xml.md §4.2).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Src {
@@ -40,10 +49,10 @@ impl Src {
         let Some(open) = t.find('(') else {
             return Src::Named(t.to_string());
         };
-        let head = t[..open].trim().to_ascii_lowercase();
+        let head = ascii_tag(t[..open].trim());
         let inner = t[open + 1..].trim_end().trim_end_matches(')').trim();
         let arg = (!inner.is_empty()).then(|| inner.to_string());
-        match (head.as_str(), arg) {
+        match (head.as_ref(), arg) {
             ("me", _) => Src::Me,
             ("parent", None) => Src::Parent,
             ("parent", Some(a)) => Src::Ancestor(a),
@@ -127,7 +136,7 @@ pub enum OpKind {
 impl OpKind {
     /// The operator a tag names; None for a tag that is not one.
     pub fn from_tag(tag: &str) -> Option<OpKind> {
-        Some(match tag.to_ascii_lowercase().as_str() {
+        Some(match ascii_tag(tag).as_ref() {
             "copy" => OpKind::Copy,
             "add" => OpKind::Add,
             "sub" => OpKind::Sub,
@@ -211,8 +220,11 @@ pub fn literal(nodes: &[Node], string: &dyn Fn(&str) -> Option<String>) -> Value
 /// game-string prefix so callers can record explicit misses without polluting missing-read
 /// tables with ordinary UI constants (`&center;`, `&scale;`, …).
 fn literal_with(nodes: &[Node], string: &dyn Fn(&str, bool) -> Option<String>, string_trait: bool) -> Value {
-    let pieces: Vec<&Node> = nodes.iter().filter(|n| !matches!(n, Node::Text(t) if t.trim().is_empty())).collect();
-    if let [Node::Entity(e)] = pieces.as_slice() {
+    if let [Node::Text(t)] = nodes {
+        return Value::literal(t);
+    }
+    let mut pieces = nodes.iter().filter(|n| !matches!(n, Node::Text(t) if t.trim().is_empty()));
+    if let (Some(Node::Entity(e)), None) = (pieces.next(), pieces.next()) {
         if !e.starts_with('-') {
             if let Some(found) = unprefixed_string(e, string) {
                 return Value::literal(&found);
@@ -297,15 +309,20 @@ pub fn ops_of(nodes: &[Node], string: &dyn Fn(&str) -> Option<String>, warn: &mu
 }
 
 pub(crate) fn ops_of_with(nodes: &[Node], string: &dyn Fn(&str, bool) -> Option<String>, warn: &mut dyn FnMut(String), string_trait: bool) -> Vec<Op> {
-    let mut ops = Vec::new();
-    let lead: Vec<Node> = nodes.iter().take_while(|n| !matches!(n, Node::Element(_))).cloned().collect();
-    if lead.iter().any(|n| match n {
+    let first_op = nodes.iter().position(|n| matches!(n, Node::Element(_))).unwrap_or(nodes.len());
+    let (lead, rest) = nodes.split_at(first_op);
+    let has_lead = lead.iter().any(|n| match n {
         Node::Text(t) => !t.trim().is_empty(),
         _ => true,
-    }) {
-        ops.push(Op { kind: OpKind::Copy, arg: literal_arg(&lead, string, string_trait) });
+    });
+    // Many menu traits have just one operator. Keep the backing storage
+    // proportional to the expression, even on a heavily repeated template.
+    let n = (rest.len() + usize::from(has_lead)).min(4);
+    let mut ops = Vec::with_capacity(n);
+    if has_lead {
+        ops.push(Op { kind: OpKind::Copy, arg: literal_arg(lead, string, string_trait) });
     }
-    for n in nodes {
+    for n in rest {
         let Node::Element(e) = n else { continue };
         match OpKind::from_tag(&e.name) {
             Some(kind) => ops.push(Op { kind, arg: arg_of_with(e, string, warn, string_trait) }),
@@ -364,6 +381,22 @@ mod tests {
         let other_trait = first("<_mode>&ModEntity;</_mode>");
         assert_eq!(literal_arg(&other_trait.children, &|_, _| None, false),
                    Arg::Const(Value::Sym("modentity".into())));
+    }
+
+    #[test]
+    fn mixed_case_ops_keep_their_leading_literal_and_ignored_whitespace() {
+        let e = first("<x> 2 <aDd src=\"PaReNt()\" trait=\"Foo\"/><mul>3</mul></x>");
+        let ops = ops_of(&e.children, &none, &mut |w| panic!("{w}"));
+        assert_eq!(ops.len(), 3);
+        assert_eq!(ops[0].kind, OpKind::Copy);
+        assert_eq!(ops[0].arg, Arg::Const(Value::Num(2.0)));
+        assert_eq!(ops[1].kind, OpKind::Add);
+        assert_eq!(ops[1].arg, Arg::Ref { src: Src::Parent, name: "Foo".into() });
+        assert_eq!(ops[2].arg, Arg::Const(Value::Num(3.0)));
+        let e = first("<x>   <COPY> &True; </COPY></x>");
+        let ops = ops_of(&e.children, &none, &mut |w| panic!("{w}"));
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].arg, Arg::Const(Value::Sym("true".into())));
     }
 
     #[test]

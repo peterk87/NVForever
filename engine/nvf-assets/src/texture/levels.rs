@@ -11,7 +11,7 @@ use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use fnv_dds::{Dds, Format};
 use nvf_rtgi::{Level, Texture, Wrap};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 
 /// The file a texture of the cache was made from, and as what.

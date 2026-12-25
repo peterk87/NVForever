@@ -1,7 +1,7 @@
 //! Camera keys are in game space, so a path can be used without the runner.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::path::Path;
 
 #[derive(Debug, Deserialize, Serialize)]

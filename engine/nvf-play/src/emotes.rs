@@ -36,7 +36,7 @@ use crate::{PlaySet, PlayState};
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::path::PathBuf;
 
 /// The slots the wheel shows.
@@ -388,7 +388,7 @@ impl Plugin for EmotesPlugin {
             .add_message::<EmoteAsk>()
             .add_systems(Startup, load_slots)
             .add_systems(Update, book.in_set(PlaySet::Ui))
-            .add_systems(Update, (emote_aid, input).chain().in_set(PlaySet::Input).after(crate::weapon_wheel::WheelRead).before(crate::control::read_controls));
+            .add_systems(Update, (crate::aid_systems(emote_aid, &["NVF_PLAY_TEST_EMOTE"]), input).chain().in_set(PlaySet::Input).after(crate::weapon_wheel::WheelRead).before(crate::control::read_controls));
         draw::build(app);
     }
 }
@@ -664,8 +664,13 @@ pub mod draw {
 
     pub(super) fn build(app: &mut App) {
         if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
-            app.add_systems(Update, draw_wheel.in_set(crate::PlaySet::Ui));
+            app.add_systems(Update, nvf_assets::gated(draw_wheel, wheel_shows).in_set(crate::PlaySet::Ui));
         }
+    }
+
+    /// Whether the wheel is open, or was at the last frame (its last picture goes then).
+    fn wheel_shows(wheel: Res<EmoteWheel>, mut was: Local<bool>) -> bool {
+        nvf_assets::on_or_was(wheel.is_open(), &mut was)
     }
 
     #[allow(clippy::too_many_arguments)]

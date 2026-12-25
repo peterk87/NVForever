@@ -65,7 +65,7 @@ use nvf_assets::nif_material::nif_material;
 use nvf_assets::NifMaterial;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 use crate::world::WorldData;
 
@@ -77,7 +77,7 @@ impl Plugin for EffectShadersPlugin {
             .init_resource::<crate::effect_particles::EffectParticles>()
             .add_systems(Update, (play.after(nvf_play::player::BodySet).after(actor_alpha), cover.after(play), sync_player_effects.after(cover), actor_alpha.after(crate::texture_swap::apply).after(nvf_play::PlaySet::Sync), crate::effect_particles::draw.after(sync_player_effects), addons_leaving.after(play)))
             .add_systems(PostUpdate, crate::effect_particles::build.in_set(crate::particles::ParticleDrawSet))
-            .add_systems(Last, (report, crate::effect_particles::report));
+            .add_systems(Last, (report, crate::effect_particles::report).in_set(nvf_assets::ExitReportSet));
         crate::particles::configure_draw_set(app);
     }
 }
@@ -463,7 +463,7 @@ fn play(
     let wanted: HashSet<Source> = want.iter().map(|w| w.0).collect();
 
     // Ends: stopped, the effect over, or its time up.
-    let mut ended: Vec<(Source, &'static str)> = st.active.keys().filter(|k| !wanted.contains(k)).map(|k| (*k, "stopped")).collect();
+    let mut ended: Vec<(Source, &'static str)> = st.active.keys().filter(|k| !wanted.contains(*k)).map(|k| (*k, "stopped")).collect();
     for (k, a) in &st.active {
         if a.until.is_some_and(|u| now - a.since >= u) {
             ended.push((*k, "its time is up"));
@@ -565,7 +565,7 @@ fn play(
                 sets.entry(a.on).or_default().push(a.shader.edid.clone());
             }
         }
-        let gone_refs: Vec<u32> = st.script_sets.keys().filter(|r| !sets.contains_key(r)).copied().collect();
+        let gone_refs: Vec<u32> = st.script_sets.keys().filter(|r| !sets.contains_key(*r)).copied().collect();
         for r in gone_refs {
             st.script_sets.remove(&r);
             info!("effect shaders by script on {}: none", game.data.name(FormId(r)));
@@ -821,6 +821,9 @@ pub(crate) fn cover(
     see_through: Query<&nvf_play::fade::Fading>,
 ) {
     let st = &mut *st;
+    if st.active.is_empty() {
+        return;
+    }
     type Drawn<'a> = (Entity, &'a Mesh3d, Option<&'a SkinnedMesh>, &'a Handle<NifMaterial>);
     let mut by_ref: HashMap<u32, Vec<Drawn<'_>>> = st.active.values().map(|a| (a.on, Vec::new())).collect();
     for (e, rv, mesh, skin, mat, blend) in &drawn {

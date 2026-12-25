@@ -1463,6 +1463,68 @@ fn a_teammate_does_not_go_for_a_foe_left_behind_for_good() {
 }
 
 #[test]
+fn call_allies_notices_hurt_before_the_charge_leaves_normal() {
+    use fnv_game::package::{PackageDef, PackageType, Target, TargetKind};
+    let mut f = fixture();
+    let (escort, bandit, player, pack) = (FormId(HELPER_REF), FormId(BANDIT_REF), FormId::PLAYER_REF, FormId(0x8F0));
+    let target = Some(Target { kind: TargetKind::Reference(Some(player)), count_distance: 0 });
+    f.data.package_defs.insert(pack, PackageDef { ty: PackageType::Escort, target, ..Default::default() });
+    let mut g = game(&f);
+    g.extra.entry(escort).or_default().current_package = Some(pack);
+    // A Hidden pair before the charge and a detected stranger after it.
+    for (target, band) in [(FormId(1), Band::Hidden), (player, Band::Hidden), (FormId(WATCHMAN_REF), Band::Detected)] {
+        g.detection.pairs.insert((escort, target), (Detection { band, ..Default::default() }, g.time));
+    }
+    let revs = (g.awareness.actors.rev(), g.extra.rev());
+    assert_eq!(g.call_allies(), 0);
+    assert_eq!((g.awareness.actors.rev(), g.extra.rev()), revs);
+    let at = [42., 7., 12.];
+    g.awareness.actors.entry(player).or_default().alarm(bandit, at, 0., Cause::Hurt, g.time, &Timers::default());
+    assert_eq!(g.awareness.state(player), State::Normal);
+    assert_eq!(g.call_allies(), 0, "the charge is still hidden");
+    g.detection.pairs.get_mut(&(escort, player)).unwrap().0.band = Band::Noticed;
+    assert_eq!(g.call_allies(), 1);
+    assert!(g.awareness.get(escort).unwrap().alarms.iter().any(|a| a.cause == Cause::Ally && a.owner == bandit && a.at == at));
+    assert_eq!(g.call_allies(), 0, "one alarm per attack");
+}
+
+#[test]
+fn call_allies_keeps_searching_targets_and_assist_order() {
+    let f = fixture();
+    let (own, helper, mate, player) = (FormId(OWN_REF), FormId(HELPER_REF), FormId(LOAFER_REF), FormId::PLAYER_REF);
+    for state in [State::Alert, State::Lost] {
+        let mut g = game(&f);
+        g.extra.entry(mate).or_default().teammate = true;
+        assert!(g.attacked_by(own, player));
+        fighting(&mut g, OWN_REF, PLAYER);
+        g.awareness.actors.get_mut(&own).unwrap().state = state;
+        g.provocations.take_notes();
+        for (w, t, band) in [(mate, player, Band::Detected), (helper, own, Band::Detected), (helper, player, Band::Noticed)] {
+            g.detection.pairs.insert((w, t), (Detection { band, ..Default::default() }, g.time));
+        }
+        assert_eq!(g.call_allies(), 2, "{state:?}");
+        assert_eq!(g.provocations.take_notes(), vec![
+            Note::Assists { helper, victim: own, attacker: player },
+            Note::Assists { helper: mate, victim: player, attacker: own },
+        ]);
+        assert_eq!(g.call_allies(), 0);
+    }
+}
+
+#[test]
+fn call_allies_notes_unprovoked_fights_without_observers() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, player) = (FormId(OWN_REF), FormId::PLAYER_REF);
+    g.start_combat(own, player);
+    g.detection.pairs.clear();
+    assert_eq!(g.call_allies(), 0);
+    assert!(g.provocations.take_notes().contains(&Note::Unprovoked { victim: own, foe: player }));
+    assert_eq!(g.call_allies(), 0);
+    assert!(g.provocations.take_notes().is_empty());
+}
+
+#[test]
 fn an_escort_joins_its_charges_fights() {
     // packages.md §3.1 [documented: GECK wiki Defensive Combat, "if the target is
     // attacked, the actor will join into the combat"]. The helper (a rat, no enemy of the

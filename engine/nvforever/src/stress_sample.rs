@@ -13,7 +13,9 @@
 //! slab mb <MB>, slab mb copied <MB>, reads <n>, read mb <MB>, read ms <ms>, read queued ms
 //! <ms>[, ledger textures mb <MB>, ledger textures idle mb <MB>, ledger textures <n>, ledger
 //! bound released <n>, ledger bound released mb <MB>], startup frames <n>, hidden frames <n>,
-//! phase changes <n>, window <ms> ms, at <place>`
+//! phase changes <n>, window <ms> ms, spawn starved frames <n>, spawn left <n>, waiting <n>, waits parts <n>,
+//! waits prepare <n>, waits textures <n>, waits anims <n>, waits facegen <n>, waits offsets <n>,
+//! waits morphs <n>, at <place>` (the last ten: [`spawn_fields`])
 //! (the mesh allocator's work over the window: vendored bevy_render `nvf_mesh_alloc`,
 //! #3057; the reads are the process's disk reads over the same window, `fnv_vfs::ReadStats`'s
 //! four counters, #2407; the `ledger` fields are the engine's own count of the texture
@@ -84,7 +86,7 @@ use bevy::audio::AudioSink;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use nvf_play::phys::PhysState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::time::Instant;
 use nvf_play::RefVisual;
 
@@ -107,10 +109,81 @@ impl Plugin for StressSamplePlugin {
         // has `Time<Real>`'s origin from the first boundary on.
         app.insert_resource(Samples { every, ..default() })
             .add_systems(First, sample.after(bevy::time::TimeSystems))
-            .add_systems(Last, (report, census, cache_census));
+            .add_systems(Last, (report.in_set(nvf_assets::ExitReportSet), census, cache_census));
+        if std::env::var("NVF_RESOURCE_CENSUS").is_ok_and(|v| v == "1") {
+            app.add_systems(Last, resource_census::<false>);
+            if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
+                render.add_systems(bevy::render::Render, resource_census::<true>.in_set(bevy::render::RenderSystems::Cleanup));
+            }
+        }
         if let Some(render) = app.get_sub_app_mut(bevy::render::RenderApp) {
             render.add_systems(bevy::render::Render, render_census.in_set(bevy::render::RenderSystems::Cleanup));
         }
+    }
+}
+
+/// Approximate index space used by upstream one-row sparse resource tables.
+/// Every active resource is resolved through its current world. This counts
+/// live index spans, excluding capacity, allocator rounding and empty sets.
+fn resource_rows(world: &World) -> (usize, usize, usize, usize, usize) {
+    let mut resources = 0;
+    let mut one = 0;
+    let mut late = 0;
+    let mut slots = 0;
+    let mut high = 0;
+    for (id, entity) in world.resource_entities().iter() {
+        // A removed resource can leave its empty holder registered.
+        if !world.get_entity(entity).is_ok_and(|e| e.contains_id(id)) {
+            continue;
+        }
+        resources += 1;
+        let Some(set) = world.storages().sparse_sets.get(id) else { continue };
+        if set.len() != 1 || !set.contains(entity) {
+            continue;
+        }
+        let index = entity.index().index() as usize;
+        one += 1;
+        late += usize::from(index >= 8192);
+        high = high.max(index);
+        slots += index + 1;
+    }
+    (resources, one, late, high, slots * size_of::<Option<bevy::ecs::storage::TableRow>>())
+}
+
+fn resource_census<const RENDER: bool>(world: &World, mut last: Local<Option<Instant>>) {
+    let now = Instant::now();
+    if last.is_some_and(|t| now.duration_since(t).as_secs_f32() < 10.) {
+        return;
+    }
+    *last = Some(now);
+    let (total, one, late, high, bytes) = resource_rows(world);
+    let label = if RENDER { "render" } else { "main" };
+    info!("resource census: {label} {total} resources, {one} sparse singletons, {late} above 8191, max {high}, {bytes} index bytes");
+}
+
+#[cfg(test)]
+mod resource_census_tests {
+    use super::*;
+
+    #[derive(Resource)]
+    struct LateResource;
+
+    #[test]
+    fn census_uses_live_indices_and_forgets_a_removed_resource() {
+        let mut world = World::new();
+        for _ in 0..8192 {
+            world.spawn_empty();
+        }
+        let before = resource_rows(&world);
+        world.insert_resource(LateResource);
+        let after = resource_rows(&world);
+        assert_eq!(after.0, before.0 + 1);
+        assert_eq!(after.1, before.1 + 1);
+        assert_eq!(after.2, before.2 + 1);
+        assert!(after.3 >= 8192);
+        assert!(after.4 >= before.4 + 8193 * size_of::<Option<bevy::ecs::storage::TableRow>>());
+        world.remove_resource::<LateResource>();
+        assert_eq!(resource_rows(&world), before);
     }
 }
 
@@ -138,6 +211,9 @@ fn render_census(
     info!("stress render: gpu images {}; {}", images.iter().count(), listed.join("; "));
     if let Some(a) = allocators.as_deref().and_then(|a| a.get(&std::any::TypeId::of::<nvf_assets::NifMaterial>())) {
         info!("stress render: nif material slabs {}, resources in them {}", a.slab_count(), a.allocations());
+        if std::env::var("NVF_SLAB_CENSUS").is_ok_and(|v| v == "1") {
+            info!("stress render: nif slab occupancy {}", a.nvf_slab_census());
+        }
     }
 }
 
@@ -239,7 +315,7 @@ fn census(world: &World, mut last: Local<f32>) {
     *last = now;
     let components = world.components();
     let parent = world.component_id::<ChildOf>();
-    let mut kinds: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut kinds: bevy::platform::collections::HashMap<String, usize> = bevy::platform::collections::HashMap::new();
     let mut total = 0usize;
     for a in world.archetypes().iter() {
         let n = a.len() as usize;
@@ -629,11 +705,12 @@ fn sample(
     let ledger = cached.3.as_deref().map_or(String::new(), ledger_fields);
     // The full-detail ring's draw-only meshes, only while it draws any (full_detail.rs).
     let ring = if loaded.ring_refs > 0 { format!(", ring meshes {}", loaded.ring_refs) } else { String::new() };
+    let spawns = spawn_fields(crate::readahead::take_wait_counts());
     let read_now = fnv_vfs::read_stats();
     let reads = read_fields(&s.reads, &read_now);
     s.reads = read_now;
     info!(
-        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{mesh}{reads}{ledger}{window}, at {}",
+        "stress sample: t {:.1} s, frames {frames}, frame mean {mean:.2} ms, frame worst {worst:.2} ms, entities {}, refs drawn {}, meshes {}, images {}, materials {}, models cached {}, textures cached {}, audio {}, cells {cells}, bodies {bodies}, actors {}, nan actors {nan}, ragdolls {ragdolls}, projectiles {}{ring}{gpu}{mesh}{reads}{ledger}{window}{spawns}, at {}",
         t,
         loaded.entities,
         loaded.refs,
@@ -647,6 +724,20 @@ fn sample(
         combat.as_deref().map_or(0, |c| c.in_flight()),
         s.last.as_ref().map_or("", |b| b.read.place.as_str()),
     );
+}
+
+/// The window's actor drawing counts as sample fields (perf round 4): `spawn starved
+/// frames <n>` (frames residents in view were left undrawn for the spawn budget and none
+/// was drawn), `spawn left <n>` (residents left so, summed over frames), `waiting <n>`
+/// (frames actors asked to be drawn were not ready, summed over actors) and `waits <kind>
+/// <n>` for each readiness check that failed in those (`readahead::Waits`: parts, prepare,
+/// textures, anims, facegen, offsets, morphs; one wait can fail several).
+fn spawn_fields((waiting, by, starved, left): (u64, [u64; 7], u64, u64)) -> String {
+    let mut out = format!(", spawn starved frames {starved}, spawn left {left}, waiting {waiting}");
+    for (name, n) in crate::readahead::WAIT_NAMES.iter().zip(by) {
+        out.push_str(&format!(", waits {name} {n}"));
+    }
+    out
 }
 
 /// The process's reads over the window as sample fields (`, reads <n>, read mb <MB>,

@@ -6,7 +6,7 @@ members = ["nvf-assets", "nvf-play", "nvf-rtgi", "nvf-rtgi-live", "nvf-viewer", 
 exclude = ["vendor/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx", "vendor/wgpu-ffx/wgpu-ffx-shaders-spv"]
 
 [workspace.package]
-version = "0.10.1"
+version = "0.10.2"
 edition = "2021"
 license = "GPL-3.0-or-later"
 
@@ -87,6 +87,12 @@ opt-level = 3
 
 # Patched dependencies (engine/vendor/README.md says what was changed and why).
 [patch.crates-io]
+bevy_ecs = { path = "vendor/bevy_ecs" }
+bevy_ecs_macros = { path = "vendor/bevy_ecs_macros" }
+bevy_ui = { path = "vendor/bevy_ui" }
+bevy_asset = { path = "vendor/bevy_asset" }
+parry3d = { path = "../vendor/parry3d" }
+bevy_camera = { path = "vendor/bevy_camera" }
 winit = { path = "vendor/winit" }
 rapier3d = { path = "../vendor/rapier3d" }
 bevy_winit = { path = "vendor/bevy_winit" }
@@ -99,8 +105,12 @@ bevy_post_process = { path = "vendor/bevy_post_process" }
 bevy_render = { path = "vendor/bevy_render" }
 bevy_shader = { path = "vendor/bevy_shader" }
 bevy_transform = { path = "vendor/bevy_transform" }
+bevy_ui_render = { path = "vendor/bevy_ui_render" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
+wgpu-core = { path = "vendor/wgpu-core" }
 naga = { path = "vendor/naga" }
+rodio = { path = "vendor/rodio" }
+bevy_mikktspace = { path = "vendor/bevy_mikktspace" }
 
 # Developer APKs use a small, independent profile; release builds stay unchanged.
 [profile.android-dev]

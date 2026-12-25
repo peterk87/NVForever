@@ -2,7 +2,7 @@
 name = "strip-crowd-evening"
 source = "docs/spec-notes/npc-behaviour-compare.md §10.1: the Strip's crowd in the engine with its scripts, from where the original's observer capture (campaign strip, session strip_evening) had the player, at its hour (20:08), for about 2 game hours"
 areas = ["ai"]
-paths = ["engine/nvforever/src/residents.rs", "crates/fnv-game/src/ai.rs", "crates/fnv-game/src/functions/refs.rs"]
+paths = ["engine/nvforever/src/residents.rs", "crates/fnv-game/src/ai.rs", "crates/fnv-game/src/functions/refs.rs", "engine/nvf-play/src/player/few_moves.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GIVE = "00119875:1", NVF_PLAY_TEST_SCRIPT = "1:activate:FreesideGateToStripREF", NVF_PLAY_TEST_GOTO = "30:847:8561:1019", NVF_PLAY_TEST_TALK = "0:*=leave" }
 args = ["--play", "--world", "FreesideWorld", "--pos=-6850,-10120,1040", "--heading", "220", "--hour", "20.1", "--no-voice", "--npc-packages", "all,MrHoldoutREF,VStreetTravelerAREF,VStreetTravelerBREF,VStreetGamblerAREF,VStreetGamblerBREF,VStreetGamblerCREF,VStreetHooker01REF,VStreetHooker02REF,VStreetHooker03REF,VStripNCRMPAREF,VStripNCRMPBREF,VStripNCRTrooperAREF,VStripNCRTrooperBREF,VStripNCRTrooperCREF,VStripNCRTrooperDREF,VMQTopsSecMessengerREF,VStreetBot02REF"]
 run_seconds = 270

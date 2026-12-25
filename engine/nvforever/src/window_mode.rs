@@ -278,15 +278,37 @@ pub struct WindowModePlugin;
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ApplyWindowMode;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WatchMonitorSet;
+
 impl Plugin for WindowModePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<FullScreenSize>().init_resource::<ExclusiveStepDown>().init_resource::<MonitorModes>().init_resource::<MonitorChoice>();
         #[cfg(not(uikit))]
-        app.add_systems(Update, (watch_monitor, apply_display, log_mode).chain().in_set(ApplyWindowMode));
+        {
+            app.add_systems(Update, (watch_monitor.in_set(WatchMonitorSet), apply_display, log_mode).chain().in_set(ApplyWindowMode));
+            nvf_assets::gate_set(app, Update, WatchMonitorSet, monitors_or_window_changed);
+        }
         // UIKit owns the iPad window's size and scale: the display settings never apply there.
         #[cfg(uikit)]
-        app.add_systems(Update, (watch_monitor, apply_display.run_if(|| false), log_mode).chain().in_set(ApplyWindowMode));
+        app.add_systems(Update, (watch_monitor, apply_display.run_if(bevy::ecs::schedule::nvf_never), log_mode).chain().in_set(ApplyWindowMode));
     }
+}
+
+#[cfg(not(target_os = "ios"))]
+#[allow(clippy::type_complexity)]
+fn monitors_or_window_changed(
+    windows: Query<(), (With<PrimaryWindow>, Or<(Changed<Window>, Changed<OnMonitor>)>)>,
+    monitors: Query<(), Or<(Changed<Monitor>, Added<PrimaryMonitor>)>>,
+    removed_on: RemovedComponents<OnMonitor>,
+    removed_mon: RemovedComponents<Monitor>,
+    removed_primary: RemovedComponents<PrimaryMonitor>,
+    choice: Res<MonitorChoice>,
+    mut init: Local<bool>,
+) -> bool {
+    let first = !*init;
+    *init = true;
+    first || choice.is_changed() || !windows.is_empty() || !monitors.is_empty() || !removed_on.is_empty() || !removed_mon.is_empty() || !removed_primary.is_empty()
 }
 
 /// The settings page's switch: full screen on or off (`apply_display` does it).
@@ -716,14 +738,15 @@ fn apply_display(
         }
         return;
     }
-    let want = (args.window, args.size.clone(), full.0, monitor.0.clone(), defer);
     let retry_due = state.restore_retry.is_some_and(|t| Instant::now() >= t);
     // Re-applied when the choice or the monitors change: a chosen monitor's entity is only
     // known after the monitors are discovered, a frame or so after the start. Also when a
     // refused restore of the desktop's mode is due to be asked again.
-    if last.as_ref() == Some(&want) && !modes.is_changed() && !retry_due {
+    let same = last.as_ref().is_some_and(|(w, s, f, m, d)| *w == args.window && *s == args.size && *f == full.0 && *m == monitor.0 && *d == defer);
+    if same && !modes.is_changed() && !retry_due {
         return;
     }
+    let want = (args.window, args.size.clone(), full.0, monitor.0.clone(), defer);
     let prev = last.replace(want);
     let Ok(mut w) = windows.single_mut() else { return };
     let prev_mode = w.mode;

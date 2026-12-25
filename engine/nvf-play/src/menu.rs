@@ -253,9 +253,9 @@ impl Plugin for MenuPlugin {
                 Update,
                 (
                     f9_opens_nearest_container.run_if(in_state(PlayState::Playing)),
-                    test_aid::run,
-                    test_aid::run_drops,
-                    test_aid::run_barter,
+                    crate::aid_systems(test_aid::run, &["NVF_PLAY_TEST_MENU"]),
+                    crate::aid_systems(test_aid::run_drops, &["NVF_PLAY_TEST_DROP"]),
+                    crate::aid_systems(test_aid::run_barter, &["NVF_PLAY_TEST_BARTER"]),
                     scripts_open_barter,
                     scripts_open_teammate_containers,
                     open_menus,
@@ -542,8 +542,8 @@ pub(crate) fn open_menus(
             let barter_hidden = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.barter_hidden_for(merchant)).unwrap_or_default();
             // One111's value vectors (ext-one111.md §3.1): the weapons' value at their condition.
             let value_vectors = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.one111_vectors(fnv_extender::nvse_one111::vector::VALUE)).unwrap_or_default();
-            // Containers in its cell its Allow Sell factions own, or it owns and a script moved
-            // there (#6167); not its own still where they were placed.
+            // Containers in its cell its Allow Sell factions own, or it owns as its shop's
+            // (#6167); not its furniture.
             let factions = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.allow_sell_factions(merchant)).unwrap_or_default();
             let also_from = model::owned_stock(&sim.world, merchant, stock, &factions);
             MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {

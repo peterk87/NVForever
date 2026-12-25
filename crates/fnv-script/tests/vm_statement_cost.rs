@@ -257,3 +257,32 @@ fn eval_stack_errors_are_unchanged() {
     let big = Token::Num { value: 3_000_000_000.0, text: "3000000000".into() };
     assert_eq!(vm.eval(&Expr(vec![big])), Ok(Value::Num(2_147_483_647.0)));
 }
+
+#[test]
+fn only_an_uncaptured_statement_can_discard_its_assignment_result() {
+    use fnv_script::vm::{XVal, MAX_STRING};
+    let t = table();
+    let (c, p) = build(
+        "string_var sLeft\nstring_var sRight\narray_var aList\nbegin GameMode\n\
+         let sLeft := \"first\"\n\
+         let sLeft := (sRight := \"kept\")\n\
+         let aList := ar_List \"initial\"\n\
+         let aList[0] := sLeft\n\
+         let sRight := (aList[0] := sLeft + \"!\")\nend", &t);
+    let mut plain = host_for(&c);
+    let mut traced = host_for(&c);
+    let opts = || RunOpts { strict: true, ..RunOpts::default() };
+    Vm::new(&t, &mut plain, opts()).run(&p.blocks[0].body).unwrap();
+    let (_, last) = Vm::new(&t, &mut traced, opts()).run_capturing_last(&p.blocks[0].body).unwrap();
+    assert_eq!(last, Some(XVal::Str("kept!".into())));
+    assert_eq!(plain.text(1), "kept");
+    assert_eq!(plain.text(2), "kept!");
+    assert_eq!(plain.vars, traced.vars);
+    assert_eq!(plain.ext, traced.ext);
+    let id = plain.num(2) as u32;
+    for n in [MAX_STRING - 1, MAX_STRING, MAX_STRING + 1] {
+        let text = "界".repeat(n);
+        plain.ext.set_text(id, text.clone());
+        assert_eq!(plain.ext.text(id).unwrap(), "界".repeat(n.min(MAX_STRING)));
+    }
+}

@@ -323,10 +323,15 @@ impl Plugin for DrinkContestPlugin {
             .add_message::<DrinkEvent>()
             .add_message::<DrinkEnded>()
             // Before the scripts, as the minigames' `open` (#7899).
-            .add_systems(Update, (test_aid, open).chain().after(PlaySet::Activation).before(PlaySet::Scripts))
-            .add_systems(Update, (steer, step, show_events, draw, close).chain().in_set(PlaySet::Ui))
-            .add_systems(Update, test_shots.after(PlaySet::Ui));
+            .add_systems(Update, (crate::aid_systems(test_aid, &["NVF_PLAY_TEST_DRINK"]), open).chain().after(PlaySet::Activation).before(PlaySet::Scripts))
+            .add_systems(Update, nvf_assets::gated((steer, step, show_events, draw, close).chain(), contest_shows).in_set(PlaySet::Ui))
+            .add_systems(Update, crate::aid_systems(test_shots, &["NVF_PLAY_TEST_DRINK_SHOTS"]).after(PlaySet::Ui));
     }
+}
+
+/// Whether a contest's screen is up, or was at the last frame (its last picture goes then).
+fn contest_shows(screen: Res<DrinkScreen>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(screen.0.is_some(), &mut was)
 }
 
 fn open(mut starts: MessageReader<DrinkStart>, mut screen: ResMut<DrinkScreen>, time: AidTime, link: Res<DrinkLink>, mut script: Option<ResMut<ScriptState>>, extra: Option<Res<ExtraGames>>) {

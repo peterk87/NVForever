@@ -141,18 +141,35 @@ fn same(a: &Request, b: &Request) -> bool {
         && a.target == b.target && a.canvas == b.canvas
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialoguePipboyRetireSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialoguePipboyPrepareSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialoguePipboyPublishSet;
+
+fn dialogue_pipboy_active(request: Option<Res<Request>>, owned: Res<Owned>) -> bool {
+    request.is_some() || owned.request.is_some() || owned.scene.is_some()
+}
+
 pub(crate) fn install(app: &mut App) {
     use bevy::ecs::schedule::common_conditions::resource_exists;
     app.init_resource::<Owned>().init_resource::<ModelCache>().init_resource::<TextureCache>()
         // Retire a changed provider before the sole dialogue raw reader runs.
-        .add_systems(Update, (retire, ApplyDeferred).chain().before(nvf_play::PlaySet::Scripts))
+        .add_systems(Update, (retire, ApplyDeferred).chain().before(nvf_play::PlaySet::Scripts).in_set(DialoguePipboyRetireSet))
         .add_systems(Update, prepare
+            .in_set(DialoguePipboyPrepareSet)
             .run_if(resource_exists::<GameData>)
             .run_if(resource_exists::<ActorWorld>)
             .run_if(resource_exists::<Assets<NifMaterial>>)
             .after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
-        .add_systems(PostUpdate, publish.run_if(resource_exists::<Assets<NifMaterial>>).after(CameraUpdateSystems)
+        .add_systems(PostUpdate, publish.in_set(DialoguePipboyPublishSet).run_if(resource_exists::<Assets<NifMaterial>>).after(CameraUpdateSystems)
             .after(TransformSystems::Propagate));
+    nvf_assets::gate_set(app, Update, DialoguePipboyRetireSet, dialogue_pipboy_active);
+    nvf_assets::gate_set(app, Update, DialoguePipboyPrepareSet, dialogue_pipboy_active);
+    nvf_assets::gate_set(app, PostUpdate, DialoguePipboyPublishSet, dialogue_pipboy_active);
 }
 
 fn remove_view(commands: &mut Commands, request: &Request) {
@@ -439,8 +456,9 @@ fn prepare(
     let Some((camera_transform, aim, near, far)) = fit(&glass, &all, display.x/display.y) else { return; };
     let size = display.ceil().as_uvec2();
     if size.x == 0 || size.y == 0 || size.max_element() > 8192 { return; }
-    let mut image = Image::new_fill(Extent3d {width:size.x,height:size.y,depth_or_array_layers:1},
-        TextureDimension::D2, &[0,0,0,0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(Extent3d {width:size.x,height:size.y,depth_or_array_layers:1},
+        TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = models.images.add(image);
     let layer = RenderLayers::layer(LAYER);

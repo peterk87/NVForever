@@ -72,6 +72,7 @@
 //! - **Impact decals.** The decal an impact leaves is drawn by `crate::decals`.
 
 use fnv_extender::traits::*;
+use fnv_sim::form::FormSet;
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
@@ -80,11 +81,13 @@ use nvf_assets::anim_play::MaterialTarget;
 use nvf_assets::material_anim::RigMaterials;
 use nvf_assets::model::{Billboard, ModelCtx, PreparedModel};
 use nvf_assets::nif_material::NifMaterial;
+use nvf_assets::read_pool::{ReadClass, ReadPriority};
 use nvf_play::combat::{CasingFx, Combat, ExplosionFx, ExplosionLook, ImpactFx, ShotFired, ShotVisual, ShotVisuals, WATER_SURFACE_EXPLOSION};
 use nvf_play::phys::PhysState;
 use fnv_sim::FormId;
 use nvf_play::sfx::{PlaySound, Sfx};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use crate::light_shadows::{ShadowSource, SourceKind};
@@ -194,8 +197,96 @@ struct FadingLight {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ShotFxSet;
 
+/// How many effect models [`ShotFx::kept`] holds before dropping the oldest [engine choice:
+/// holds flashes, projectiles, casings and warmed impact models across a session without
+/// clearing the whole map at once].
+const KEPT_MAX: usize = 160;
+
+/// Lowest read-pool priority for impact model warming, behind every streaming cell.
+const IMPACT_PRIORITY: ReadPriority = ReadPriority::new(ReadClass::Far, u32::MAX);
+/// Seconds between finishing one warmed impact model and starting the next: short while the
+/// read pool is idle, longer while world streaming has reads in flight, so a single read-pool
+/// thread never stalls world streaming behind a burst of impact models.
+const IMPACT_IDLE_GAP: f32 = 0.05;
+const IMPACT_BUSY_GAP: f32 = 0.25;
+
+/// What an effect model brings with it when it is first drawn: particle files and the marks
+/// it leaves.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Part {
+    /// An add-on node's model (ADDN), for its particle systems.
+    Addon(i32),
+    /// The effect model's own particle systems (many have none, which reading it tells).
+    Model(String),
+    /// A decal's colour texture and normal map.
+    Mark(String, Option<String>),
+}
+
+/// The [`Part`]s of the effect models at hand, made ready one after another on the read pool
+/// and kept: each took 0.5 to 3.5 ms of the frame it was first drawn in, several of them in a
+/// fight's first [observed 2026-12-24, a battle in Goodsprings on a test machine].
+#[derive(Default)]
+struct PartsAhead {
+    asked: HashSet<Part>,
+    pending: VecDeque<Part>,
+    /// The textures of the [`Part::Mark`] at the front being decoded.
+    mark: Option<bevy::tasks::Task<()>>,
+    particles: Vec<Arc<nvf_assets::PreparedParticles>>,
+    marks: Vec<Handle<Image>>,
+}
+
+impl PartsAhead {
+    fn ask(&mut self, part: Part) {
+        if self.asked.insert(part.clone()) {
+            self.pending.push_back(part);
+        }
+    }
+
+    /// One step: ask the read pool for the part at the front, or take it in once it is there.
+    fn step(&mut self, models: &mut ModelCtx, sfx: &Sfx) {
+        let file = match self.pending.front() {
+            None => return,
+            Some(Part::Addon(index)) => sfx.forms.addons.get(index).and_then(|a| a.model.as_deref()).map(fnv_actor::resolve::mesh_path),
+            Some(Part::Model(path)) => Some(path.clone()),
+            Some(Part::Mark(colour, normal)) => {
+                let Some(task) = &mut self.mark else {
+                    let (warmer, colour, normal) = (models.texture_warmer(), colour.clone(), normal.clone());
+                    let decode = async move {
+                        warmer.colour(&colour);
+                        normal.iter().for_each(|n| _ = warmer.normal(n));
+                    };
+                    self.mark = Some(nvf_assets::read_pool::spawn_at(IMPACT_PRIORITY, decode).0);
+                    return;
+                };
+                if bevy::tasks::futures::check_ready(task).is_none() {
+                    return;
+                }
+                self.mark = None;
+                let m = models;
+                self.marks.extend(m.textures.get(colour, true, &m.data, &mut m.images, m.formats.as_deref()));
+                self.marks.extend(normal.as_deref().and_then(|n| m.textures.normal(n, &m.data, &mut m.images, m.formats.as_deref())).map(|n| n.0));
+                self.pending.pop_front();
+                return;
+            }
+        };
+        if let Some(path) = file {
+            if !models.particles_ahead(&path, IMPACT_PRIORITY) {
+                return;
+            }
+            self.particles.extend(models.particles(&path).filter(|p| !p.systems.is_empty()));
+        }
+        self.pending.pop_front();
+    }
+}
+
 #[derive(Resource, Default)]
 struct ShotFx {
+    /// [engine choice] The effect models used lately (muzzle flashes, projectiles,
+    /// casings, impacts), held so the model cache does not let them go between shots or
+    /// fights: each was prepared again on the main thread (2-6 ms). Oldest dropped past
+    /// [`KEPT_MAX`].
+    kept: HashMap<String, Arc<PreparedModel>>,
+    kept_order: VecDeque<String>,
     /// The model drawn for each projectile in flight (`ShotVisual::id`); `None`: it has
     /// none to draw. With the y its model's `BeamEnd` node is at, if it has one, and how
     /// far the model reaches behind its origin.
@@ -203,7 +294,7 @@ struct ShotFx {
     /// Model paths that were reported.
     reported: HashSet<String>,
     /// PROJs whose flying model's heading was reported ([`draw_flying`]).
-    headed: HashSet<FormId>,
+    headed: FormSet,
     flashes: u32,
     lights: u32,
     /// Other actors' flashes: under their weapon's muzzle marker, and where the shot
@@ -211,7 +302,14 @@ struct ShotFx {
     actor_flashes_muzzle: u32,
     actor_flashes_at_shot: u32,
     /// Weapons drawn on other actors whose flash and projectile models were loaded.
-    actor_weapons_loaded: HashSet<fnv_sim::FormId>,
+    actor_weapons_loaded: FormSet,
+    /// Weapons drawn on other actors whose impact data sets were queued for warming.
+    actor_impact_weapons_loaded: FormSet,
+    /// Impact data sets (IPDS) whose impact models were queued for warming.
+    impact_sets_loaded: FormSet,
+    /// Normalized effect model paths already queued for warming.
+    impact_models_queued: HashSet<String>,
+    parts: PartsAhead,
     projectiles: u32,
     no_model: u32,
     casings: u32,
@@ -249,7 +347,7 @@ impl Plugin for ShotFxPlugin {
             .add_systems(Update, (preload, flash, draw_flying, casings, impacts, explosions).chain().in_set(ShotFxSet).after(nvf_play::PlaySet::Activation).run_if(resource_exists::<Combat>))
             .add_systems(Update, temp_particles.in_set(ShotFxSet).after(flash).after(nvf_play::PlaySet::Scripts))
             .add_systems(Update, age_flashes.in_set(ShotFxSet).before(flash))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -409,10 +507,33 @@ fn fade_beam(fx: &mut ShotFx, m: &mut RigMaterials, v: &ShotVisual) {
     }
 }
 
+fn keep_model(fx: &mut ShotFx, path: &str, pm: &Arc<PreparedModel>) {
+    if fx.kept.contains_key(path) {
+        return;
+    }
+    while fx.kept.len() >= KEPT_MAX {
+        let Some(old) = fx.kept_order.pop_front() else {
+            fx.kept.clear();
+            break;
+        };
+        fx.kept.remove(&old);
+    }
+    let key = path.to_string();
+    fx.kept.insert(key.clone(), pm.clone());
+    fx.kept_order.push_back(key);
+}
+
 fn load(models: &mut ModelCtx, fx: &mut ShotFx, what: &str, model: &str) -> Option<Arc<PreparedModel>> {
     let path = fnv_actor::resolve::mesh_path(model);
     let pm = models.model(&path);
+    if let Some(pm) = &pm {
+        keep_model(fx, &path, pm);
+    }
     if fx.reported.insert(path.clone()) {
+        if let Some(pm) = &pm {
+            pm.nodes.iter().filter_map(|n| n.addon).for_each(|a| fx.parts.ask(Part::Addon(a)));
+            fx.parts.ask(Part::Model(path.clone()));
+        }
         match &pm {
             Some(pm) => info!(
                 "shot fx: {what} {path}: {} shapes, {} nodes, {} billboards, {} refracting{}",
@@ -438,42 +559,201 @@ fn load(models: &mut ModelCtx, fx: &mut ShotFx, what: &str, model: &str) -> Opti
     pm
 }
 
+/// State for low-priority, spread-out warming of impact effect models.
+#[derive(Default)]
+struct ImpactWarm {
+    last_weapon: Option<FormId>,
+    last_explosion_proj: Option<FormId>,
+    last_hotkeys: [Option<u32>; nvf_play::hotkeys::SLOTS],
+    pending: VecDeque<String>,
+    in_flight: Option<String>,
+    next_at: f32,
+}
+
+/// Queue the distinct impact models of `set` (IPDS) into `pending` (once per set and once per
+/// normalized mesh path).
+fn queue_impact_set(sfx: &Sfx, fx: &mut ShotFx, pending: &mut VecDeque<String>, set: FormId) {
+    if !fx.impact_sets_loaded.insert(set) {
+        return;
+    }
+    let Some(slots) = sfx.forms.impact_sets.get(&set) else { return };
+    for impact in slots.iter().flatten().filter_map(|id| sfx.forms.impacts.get(id)) {
+        if let Some((colour, normal)) = sfx.forms.decal(impact).and_then(|(set, _)| Some((set.diffuse.as_deref()?, set.normal.as_deref()))) {
+            fx.parts.ask(Part::Mark(crate::decals::texture_path(colour), normal.map(crate::decals::texture_path)));
+        }
+        let Some(model) = impact.model.as_deref() else { continue };
+        queue_model(fx, pending, model);
+    }
+}
+
+/// Queue one effect model into `pending` (once per normalized mesh path).
+fn queue_model(fx: &mut ShotFx, pending: &mut VecDeque<String>, model: &str) {
+    let path = fnv_actor::resolve::mesh_path(model);
+    if !fx.kept.contains_key(&path) && fx.impact_models_queued.insert(path) {
+        pending.push_back(model.to_string());
+    }
+}
+
+/// Queue the effect models a shot of `weapon` may show: `projectile`'s flash and flying model,
+/// the weapon's casing, the explosion's own model, then the impact models of the weapon's IPDS
+/// and of the explosion's.
+fn queue_weapon_effects(combat: &Combat, sfx: &Sfx, fx: &mut ShotFx, pending: &mut VecDeque<String>, weapon: Option<FormId>, projectile: Option<FormId>) {
+    let shot = projectile.and_then(|p| combat.forms.projectiles.get(&p));
+    let blast = shot.and_then(|p| p.explosion).and_then(|ex| sfx.forms.explosions.get(&ex));
+    let flash = shot.filter(|p| p.has("Muzzle Flash")).and_then(|p| p.muzzle_flash_model.as_deref());
+    let casing = weapon.and_then(|w| sfx.forms.weapons.get(&w)).and_then(|w| w.shell_casing_model.as_deref());
+    let own = [flash, shot.and_then(|p| p.model.as_deref()), casing, blast.and_then(|b| b.model.as_deref())];
+    own.into_iter().flatten().for_each(|m| queue_model(fx, pending, m));
+    if let Some(set) = weapon.and_then(|w| sfx.forms.weapons.get(&w)).and_then(|w| w.impact_dataset) {
+        queue_impact_set(sfx, fx, pending, set);
+    }
+    if let Some(set) = blast.and_then(|b| b.impact_dataset) {
+        queue_impact_set(sfx, fx, pending, set);
+    }
+}
+
 /// Load the flash and projectile models of the weapon in use before its first shot: a
 /// model first asked for in the frame it is drawn in can miss that frame, which is the
 /// whole of a 0.04 s flash. The same for each weapon drawn on another actor, once per
 /// weapon: its default ammo's (a creature's body weapon too, `body_weapons.rs`).
+/// Prepared on worker threads ([`load_ahead`]): a flash and a projectile took 2-8 ms of the
+/// frame the weapon was taken up in. The casing, explosion and impact models of those weapons
+/// (and all the effect models of the player's hotkeys' weapons) are warmed in the background
+/// one at a time ([`warm_impacts`]), at low priority and spaced out so world streaming does
+/// not wait on a single file-loading thread; so are the particle files of all these models and
+/// the marks the impacts leave ([`PartsAhead`]).
+#[allow(clippy::too_many_arguments)]
 fn preload(
     combat: Res<Combat>,
+    sfx: Option<Res<Sfx>>,
+    hotkeys: Option<Res<nvf_play::hotkeys::Hotkeys>>,
+    streamer: Option<Res<crate::world::Streamer>>,
+    real: Option<Res<Time<Real>>>,
     mut models: ModelCtx,
     mut fx: ResMut<ShotFx>,
     mut last: Local<Option<fnv_sim::FormId>>,
     drawn: Query<&HeldWeapon, Added<HeldWeapon>>,
     body: Query<&crate::body_weapons::BodyWeapon, Changed<crate::body_weapons::BodyWeapon>>,
+    mut wanted: Local<Vec<(&'static str, String)>>,
+    mut impact_warm: Local<ImpactWarm>,
 ) {
     let fx = &mut *fx;
-    let mut models_of = |fx: &mut ShotFx, id: fnv_sim::FormId| {
+    let mut models_of = |id: fnv_sim::FormId| {
         let Some(p) = combat.forms.projectiles.get(&id) else { return };
         if let Some(m) = p.muzzle_flash_model.as_deref().filter(|_| p.has("Muzzle Flash")) {
-            load(&mut models, fx, "muzzle flash", m);
+            wanted.push(("muzzle flash", m.to_string()));
         }
         if let Some(m) = p.model.as_deref() {
-            load(&mut models, fx, "projectile", m);
+            wanted.push(("projectile", m.to_string()));
         }
     };
     for w in drawn.iter().map(|h| h.weapon).chain(body.iter().map(|b| b.weapon)) {
+        let proj = combat.forms.chain(w, None).and_then(|c| c.projectile);
         if fx.actor_weapons_loaded.insert(w) {
-            if let Some(p) = combat.forms.chain(w, None).and_then(|c| c.projectile) {
-                models_of(fx, p);
+            if let Some(p) = proj {
+                models_of(p);
+            }
+        }
+        if let Some(sfx) = sfx.as_deref() {
+            // The first armed actor: what a wound leaves, on the ground and off a limb
+            // (`nvf_play::combat::splatter_impact`).
+            if fx.actor_impact_weapons_loaded.is_empty() {
+                let parts = combat.forms.body_parts.values().flat_map(|b| &b.parts);
+                for set in parts.flat_map(|p| [p.severable_impact_dataset, p.explodable_impact_dataset]).flatten() {
+                    queue_impact_set(sfx, fx, &mut impact_warm.pending, set);
+                }
+            }
+            if fx.actor_impact_weapons_loaded.insert(w) {
+                queue_weapon_effects(&combat, sfx, fx, &mut impact_warm.pending, Some(w), proj);
             }
         }
     }
     let now = combat.projectile();
-    if *last == now {
+    if *last != now {
+        *last = now;
+        if let Some(p) = now {
+            models_of(p);
+        }
+    }
+    if let Some(sfx) = sfx.as_deref() {
+        let player_weapon = combat.player_weapon();
+        if impact_warm.last_weapon != player_weapon || impact_warm.last_explosion_proj != now {
+            impact_warm.last_weapon = player_weapon;
+            impact_warm.last_explosion_proj = now;
+            queue_weapon_effects(&combat, sfx, fx, &mut impact_warm.pending, player_weapon, now);
+        }
+        if let Some(hotkeys) = hotkeys.as_deref() {
+            let slots = hotkeys.0.map(|s| s.map(|s| s.item));
+            if impact_warm.last_hotkeys != slots {
+                impact_warm.last_hotkeys = slots;
+                for id in slots.into_iter().flatten() {
+                    let w = FormId(id);
+                    let proj = combat.forms.chain(w, None).and_then(|c| c.projectile);
+                    queue_weapon_effects(&combat, sfx, fx, &mut impact_warm.pending, Some(w), proj);
+                }
+            }
+        }
+    }
+    load_ahead(&mut models, fx, &mut wanted);
+    let settled = streamer.as_deref().is_none_or(|s| s.settled);
+    let elapsed = real.as_deref().map_or(0.0, |t| t.elapsed_secs());
+    warm_impacts(&mut models, fx, &mut impact_warm, settled, elapsed);
+    if let Some(sfx) = sfx.as_deref().filter(|_| settled && crate::arm_ahead::on()) {
+        fx.parts.step(&mut models, sfx);
+    }
+}
+
+/// Ask worker threads for the `wanted` models, before the streaming reads, and [`load`] each
+/// once it is in (it leaves the list). One drawn before that is prepared where it is drawn,
+/// as any model is.
+fn load_ahead(models: &mut ModelCtx, fx: &mut ShotFx, wanted: &mut Vec<(&'static str, String)>) {
+    wanted.retain(|(what, model)| {
+        let path = fnv_actor::resolve::mesh_path(model);
+        if crate::arm_ahead::on() && models.model_view_ready_at(&path, false, &[], ReadPriority::NOW).is_none() {
+            return true;
+        }
+        load(models, fx, what, model);
+        false
+    });
+}
+
+/// Prepare queued effect models off the main thread, at most one in flight at a time, at
+/// [`IMPACT_PRIORITY`], only once the world streamer has settled, and spaced by
+/// [`IMPACT_IDLE_GAP`] / [`IMPACT_BUSY_GAP`]. A shot landing before its impact model is warm
+/// still prepares and spawns it immediately in [`impacts`].
+fn warm_impacts(models: &mut ModelCtx, fx: &mut ShotFx, warm: &mut ImpactWarm, settled: bool, now: f32) {
+    if !crate::arm_ahead::on() {
         return;
     }
-    *last = now;
-    if let Some(p) = now {
-        models_of(fx, p);
+    if let Some(model) = warm.in_flight.as_deref() {
+        let path = fnv_actor::resolve::mesh_path(model);
+        if models.model_view_ready_at(&path, false, &[], IMPACT_PRIORITY).is_none() {
+            return;
+        }
+        let done = warm.in_flight.take().expect("checked above");
+        load(models, fx, "effect read ahead", &done);
+        let gap = if models.cache.in_flight() > 0 { IMPACT_BUSY_GAP } else { IMPACT_IDLE_GAP };
+        warm.next_at = now + gap;
+        return;
+    }
+    if !settled || now < warm.next_at {
+        return;
+    }
+    while let Some(model) = warm.pending.pop_front() {
+        let path = fnv_actor::resolve::mesh_path(&model);
+        if fx.kept.contains_key(&path) {
+            continue;
+        }
+        match models.model_view_ready_at(&path, false, &[], IMPACT_PRIORITY) {
+            Some(_) => {
+                load(models, fx, "effect read ahead", &model);
+                return;
+            }
+            None => {
+                warm.in_flight = Some(model);
+                return;
+            }
+        }
     }
 }
 
@@ -491,7 +771,7 @@ fn flash(
     mut flash_lights: Query<(&mut FlashLight, &mut PointLight)>,
     root: Query<Entity, With<WorldRoot>>,
     muzzles: Query<(Entity, &Muzzle, &GlobalTransform)>,
-    mut told: Local<HashSet<fnv_sim::FormId>>,
+    mut told: Local<FormSet>,
     script: Option<Res<nvf_play::script::ScriptState>>,
 ) {
     let dt = time.delta_secs();
@@ -983,6 +1263,201 @@ mod temp_particle_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn impact_models_warm_one_at_a_time_after_settling_and_stay_kept() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.init_resource::<ShotFx>();
+        let mut forms = fnv_combat::fx::FxForms::default();
+        let (set, a, b, c) = (FormId(0x10), FormId(0x20), FormId(0x21), FormId(0x22));
+        forms.impacts.insert(a, fnv_combat::fx::Impact { model: Some("weapon.nif".into()), ..Default::default() });
+        forms.impacts.insert(b, fnv_combat::fx::Impact { model: Some("MESHES\\WEAPON.NIF".into()), ..Default::default() });
+        forms.impacts.insert(c, fnv_combat::fx::Impact { model: Some("missing.nif".into()), ..Default::default() });
+        let mut slots = [None; 12];
+        slots[0] = Some(a);
+        slots[3] = Some(b);
+        slots[6] = Some(c);
+        forms.impact_sets.insert(set, slots);
+        let sfx = Sfx::new(forms);
+
+        let mut warm = ImpactWarm::default();
+        queue_impact_set(&sfx, &mut app.world_mut().resource_mut::<ShotFx>(), &mut warm.pending, set);
+        // Same normalized path is queued once; queuing the same IPDS again adds nothing.
+        queue_impact_set(&sfx, &mut app.world_mut().resource_mut::<ShotFx>(), &mut warm.pending, set);
+        assert_eq!(warm.pending.len(), 2);
+
+        // Nothing is submitted before the world streamer settles.
+        let warm = std::sync::Arc::new(std::sync::Mutex::new(warm));
+        let w_ref = warm.clone();
+        app.world_mut()
+            .run_system_once(move |mut models: ModelCtx, mut fx: ResMut<ShotFx>| {
+                let mut w = w_ref.lock().unwrap();
+                warm_impacts(&mut models, &mut fx, &mut w, false, 0.0);
+                assert!(w.in_flight.is_none());
+                assert_eq!(w.pending.len(), 2);
+                assert_eq!(models.cache.in_flight(), 0);
+            })
+            .unwrap();
+
+        // Settled: submits only the first model, leaving the second pending.
+        let w_ref = warm.clone();
+        app.world_mut()
+            .run_system_once(move |mut models: ModelCtx, mut fx: ResMut<ShotFx>| {
+                let mut w = w_ref.lock().unwrap();
+                warm_impacts(&mut models, &mut fx, &mut w, true, 1.0);
+                assert_eq!(w.in_flight.as_deref(), Some("weapon.nif"));
+                assert_eq!(w.pending.len(), 1);
+                assert_eq!(fx.kept.len(), 0);
+            })
+            .unwrap();
+
+        // Wait for the first model to finish on the read pool and be taken in.
+        let began = std::time::Instant::now();
+        loop {
+            let w_ref = warm.clone();
+            let done = app
+                .world_mut()
+                .run_system_once(move |mut models: ModelCtx, mut fx: ResMut<ShotFx>| {
+                    models.take_fetched(0.0, None);
+                    let mut w = w_ref.lock().unwrap();
+                    warm_impacts(&mut models, &mut fx, &mut w, true, 1.0);
+                    w.in_flight.is_none()
+                })
+                .unwrap();
+            if done {
+                break;
+            }
+            assert!(began.elapsed().as_secs() < 30, "first impact model came in");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(app.world().resource::<ShotFx>().kept.len(), 1);
+
+        // Within the pacing gap: second model is not submitted yet.
+        let w_ref = warm.clone();
+        app.world_mut()
+            .run_system_once(move |mut models: ModelCtx, mut fx: ResMut<ShotFx>| {
+                let mut w = w_ref.lock().unwrap();
+                warm_impacts(&mut models, &mut fx, &mut w, true, 1.0 + IMPACT_IDLE_GAP * 0.5);
+                assert!(w.in_flight.is_none());
+                assert_eq!(w.pending.len(), 1);
+            })
+            .unwrap();
+
+        // After the pacing gap: second model (missing) is submitted and cleared without sticking.
+        let began = std::time::Instant::now();
+        loop {
+            let w_ref = warm.clone();
+            let done = app
+                .world_mut()
+                .run_system_once(move |mut models: ModelCtx, mut fx: ResMut<ShotFx>| {
+                    models.take_fetched(0.0, None);
+                    let mut w = w_ref.lock().unwrap();
+                    warm_impacts(&mut models, &mut fx, &mut w, true, 1.0 + IMPACT_IDLE_GAP + 0.01);
+                    w.in_flight.is_none() && w.pending.is_empty()
+                })
+                .unwrap();
+            if done {
+                break;
+            }
+            assert!(began.elapsed().as_secs() < 30, "second impact model settled");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(app.world().resource::<ShotFx>().kept.len(), 1);
+    }
+
+    /// The marks and particle files of the effects at hand come in one after another, each
+    /// asked for once; one that is in no archive is passed over.
+    #[test]
+    fn marks_and_particle_files_are_made_ready_ahead() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, _files) = crate::outfits::tests::asset_fixture_with(|dir| {
+            std::fs::create_dir_all(dir.join("textures/decals")).unwrap();
+            std::fs::write(dir.join("textures/decals/mark.dds"), crate::terrain::tests::synthetic_dds()).unwrap();
+        });
+        app.init_resource::<ShotFx>();
+        let mut forms = fnv_combat::fx::FxForms::default();
+        let (set, a, b, marks) = (FormId(0x10), FormId(0x20), FormId(0x21), FormId(0x30));
+        for id in [a, b] {
+            forms.impacts.insert(id, fnv_combat::fx::Impact { texture_set: Some(marks), ..Default::default() });
+        }
+        let texture_set = fnv_combat::fx::TextureSet { diffuse: Some("Decals\\Mark.dds".into()), normal: Some("decals\\none_n.dds".into()), decal: Some(Default::default()), ..Default::default() };
+        forms.texture_sets.insert(marks, texture_set);
+        let mut slots = [None; 12];
+        slots[..2].copy_from_slice(&[Some(a), Some(b)]);
+        forms.impact_sets.insert(set, slots);
+        let sfx = std::sync::Arc::new(Sfx::new(forms));
+        {
+            let mut fx = app.world_mut().resource_mut::<ShotFx>();
+            queue_impact_set(&sfx, &mut fx, &mut VecDeque::new(), set);
+            assert_eq!(fx.parts.pending.len(), 1, "both impacts leave the same mark");
+            // An add-on node no record names, and a model without particle systems.
+            fx.parts.ask(Part::Addon(7));
+            fx.parts.ask(Part::Model("meshes\\weapon.nif".into()));
+            fx.parts.ask(Part::Model("meshes\\weapon.nif".into()));
+            assert_eq!(fx.parts.pending.len(), 3);
+        }
+        let began = std::time::Instant::now();
+        while !app.world().resource::<ShotFx>().parts.pending.is_empty() {
+            let sfx = sfx.clone();
+            app.world_mut().run_system_once(move |mut models: ModelCtx, mut fx: ResMut<ShotFx>| fx.parts.step(&mut models, &sfx)).unwrap();
+            assert!(began.elapsed().as_secs() < 30, "the parts came in");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let fx = app.world().resource::<ShotFx>();
+        assert_eq!((fx.parts.marks.len(), fx.parts.particles.len()), (1, 0));
+        // Drawn now, neither is read again.
+        let kept = fx.parts.marks[0].clone();
+        app.world_mut()
+            .run_system_once(move |mut models: ModelCtx| {
+                let m = &mut models;
+                let drawn = m.textures.get("textures\\decals\\mark.dds", true, &m.data, &mut m.images, None);
+                assert_eq!(drawn, Some(kept.clone()));
+                assert!(m.particles_ahead("meshes\\weapon.nif", IMPACT_PRIORITY));
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn kept_effect_models_drop_only_the_oldest_past_the_cap() {
+        let mut fx = ShotFx::default();
+        let dummy = Arc::new(PreparedModel::default());
+        for i in 0..=KEPT_MAX {
+            keep_model(&mut fx, &format!("meshes\\fx\\m{i}.nif"), &dummy);
+        }
+        assert_eq!(fx.kept.len(), KEPT_MAX);
+        assert!(!fx.kept.contains_key("meshes\\fx\\m0.nif"));
+        assert!(fx.kept.contains_key(&format!("meshes\\fx\\m{KEPT_MAX}.nif")));
+    }
+
+    #[test]
+    fn a_weapons_flash_is_prepared_off_this_thread_and_then_kept() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        app.init_resource::<ShotFx>();
+        let pass = |mut models: ModelCtx, mut fx: ResMut<ShotFx>, mut taken: Local<bool>| {
+            let mut wanted = vec![("muzzle flash", "weapon.nif".to_string()), ("projectile", "missing.nif".to_string())];
+            if *taken {
+                models.take_fetched(0.0, None);
+            }
+            *taken = true;
+            load_ahead(&mut models, &mut fx, &mut wanted);
+            (wanted.len(), fx.kept.len())
+        };
+        assert_eq!(app.world_mut().run_system_once(pass).unwrap(), (2, 0), "asked for, nothing prepared here");
+        let began = std::time::Instant::now();
+        let system = app.world_mut().register_system(pass);
+        loop {
+            let got = app.world_mut().run_system(system).unwrap();
+            if got.0 == 0 {
+                // The one that is no file is given up, not asked for again for ever.
+                assert_eq!(got.1, 1);
+                break;
+            }
+            assert!(began.elapsed().as_secs() < 30, "the models came in");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
 
     #[test]
     fn a_muzzle_flash_light_comes_up_and_goes_down_without_a_jump() {

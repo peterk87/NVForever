@@ -28,7 +28,8 @@ use nvf_play::codemod_p3e::{
 };
 use nvf_play::combat::ActorPush;
 use nvf_play::DrawOnly;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;

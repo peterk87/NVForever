@@ -80,6 +80,7 @@
 //!   the engine shows closes as soon as it is on screen; a box with two or more buttons
 //!   stays for the player [decision: the flag never chooses an answer].
 
+use fnv_sim::form::FormMap;
 use fnv_extender::traits::*;
 use crate::activate::outcome::{self, Destination, Effect};
 use crate::control::ControlLocks;
@@ -103,7 +104,8 @@ use fnv_sim::world::{ActivateOpts, Activation, Outcome};
 use crate::game_start::GameStart;
 use fnv_sim::{FormId, RefTable, World};
 use fnv_world::WorldIndex;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -482,6 +484,8 @@ pub struct Runtime {
     created_seen: Option<FormId>,
     /// References seen marked for delete (MarkForDelete has no trace event).
     marked: BTreeSet<FormId>,
+    /// `Game::marked_for_delete_since`: when `marked` was brought up to date.
+    marked_seen: u64,
     /// Indices into `game.events` whose effects the caller applied (activation by hand).
     skip: BTreeSet<usize>,
     /// The player answered the open script menu: it closes after this frame's tick (so a
@@ -534,7 +538,7 @@ pub struct Runtime {
     loaded_pending: Option<std::path::PathBuf>,
     pub triggers: crate::script_trigger::Triggers,
     /// Enable parent → references that follow it.
-    children: HashMap<FormId, Vec<FormId>>,
+    children: FormMap<Vec<FormId>>,
     started: Instant,
     /// The scripts have run a frame (`Game::tick`). Under the start's loading screen the
     /// runtime is made but holds its first frame, so OnLoad has not run and the state
@@ -836,7 +840,7 @@ fn start_loading(d: PlayData, refs: &'static RefTable) -> Receiver<Loaded> {
             let (json, table) = function_catalogue()?;
             info!("script build: function catalogue and table: {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
             let data: &'static GameData = Box::leak(Box::new({
-                let mut data = GameData::build(d.lo, d.schema, table, &json, refs);
+                let mut data = GameData::build_for_play(d.lo, d.schema, table, &json, refs);
                 if d.index.merge_region_lists {
                     data.enable_hnvse_region_merge(d.lo, d.schema);
                 }
@@ -941,7 +945,7 @@ fn with_ray_and_p2b<R>(
     play: &PlayData,
     worldspace: u32,
     p2b_candidates: &[crate::codemod_p2b::SpatialCandidate],
-    p2b_regions: Option<&std::collections::HashMap<FormId, fnv_game::data::RegionDef>>,
+    p2b_regions: Option<&FormMap<fnv_game::data::RegionDef>>,
     f: impl FnOnce() -> R,
 ) -> R {
     let filter = fnv_phys::world::Filter { exclude: phys.player.as_ref().map(|c| vec![c.key()]).unwrap_or_default(), no_terrain: true, ..Default::default() };
@@ -1138,6 +1142,7 @@ impl Runtime {
             inventory: InvView::default(),
             created_seen: None,
             marked: BTreeSet::new(),
+            marked_seen: 0,
             skip: BTreeSet::new(),
             closing: None,
             pause_message_input: false,
@@ -1391,8 +1396,11 @@ impl Runtime {
     /// The player's inventory and the newest created reference, as scripts left them.
     fn snapshot_inventory(&mut self) {
         let w = &self.game.world;
-        self.inventory = InvView::of(w.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
-        self.created_seen = w.created().map(|(id, _)| id).last().or(self.created_seen);
+        let inv = w.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref());
+        if !self.inventory.matches(inv) {
+            self.inventory = InvView::of(inv);
+        }
+        self.created_seen = w.last_created().or(self.created_seen);
     }
 
     /// Inventory changes since the last script run (menus): OnAdd for items added,
@@ -1401,7 +1409,11 @@ impl Runtime {
     /// unit; items stored into a container run nothing here].
     fn observe_inventory(&mut self) {
         let g = &mut self.game;
-        let now = InvView::of(g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
+        let inv = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref());
+        if self.inventory.matches(inv) {
+            return;
+        }
+        let now = InvView::of(inv);
         let changes = script_events::inventory_changes(&self.inventory, &now);
         if changes.is_empty() {
             return;
@@ -1480,8 +1492,8 @@ impl Runtime {
 
     /// References newly marked for delete (no trace event for it).
     fn newly_marked(&mut self) -> Vec<FormId> {
-        let now = self.game.marked_for_delete_refs();
-        now.into_iter().filter(|r| self.marked.insert(*r)).collect()
+        let Some(now) = self.game.marked_for_delete_since(&mut self.marked_seen) else { return Vec::new() };
+        now.iter().copied().filter(|r| self.marked.insert(*r)).collect()
     }
 
     /// The player picks button `index` of the perks' choice list: a perk's choice runs
@@ -2272,8 +2284,8 @@ pub(crate) fn scripted_pickups(events: &[Event], skip: &BTreeSet<usize>) -> Vec<
 // ---- effects context -----------------------------------------------------------------
 
 /// The references each reference is the enable parent of, from the plugins' placements.
-fn enable_children_index(refs: &RefTable) -> HashMap<FormId, Vec<FormId>> {
-    let mut children: HashMap<FormId, Vec<FormId>> = HashMap::new();
+fn enable_children_index(refs: &RefTable) -> FormMap<Vec<FormId>> {
+    let mut children: FormMap<Vec<FormId>> = Default::default();
     for (id, p) in &refs.refs {
         if let Some(ep) = p.enable_parent {
             children.entry(ep.reference).or_default().push(*id);
@@ -2283,7 +2295,7 @@ fn enable_children_index(refs: &RefTable) -> HashMap<FormId, Vec<FormId>> {
 }
 
 /// The references `r` is the enable parent of, at every level (`r` itself left out).
-fn enable_children(children: &HashMap<FormId, Vec<FormId>>, r: FormId) -> Vec<FormId> {
+fn enable_children(children: &FormMap<Vec<FormId>>, r: FormId) -> Vec<FormId> {
     let mut out = Vec::new();
     let mut todo = vec![r];
     let mut seen = BTreeSet::from([r]);
@@ -2302,8 +2314,8 @@ struct PlayCtx<'a> {
     sim: &'a SimState,
     data: &'a GameData,
     index: &'a WorldIndex,
-    children: &'a HashMap<FormId, Vec<FormId>>,
-    quests: &'a std::collections::BTreeMap<FormId, fnv_game::quest::QuestState>,
+    children: &'a FormMap<Vec<FormId>>,
+    quests: &'a fnv_sim::form_table::FormTable<fnv_game::quest::QuestState>,
     /// The game, for what scripts changed of a form (SetMessageFlags, SetMessageDisplayTime).
     game: &'a Game<'static>,
 }
@@ -2684,6 +2696,7 @@ impl Plugin for ScriptPlugin {
             .insert_resource(crate::pause::WorldAidClock::from_env())
             .init_resource::<ClockScale>()
             .init_resource::<PlayerTimeScale>()
+            .init_resource::<crate::hotkeys::HotkeySync>()
             .add_plugins((crate::script_hud::ScriptHudPlugin, crate::script_draw::ScriptDrawPlugin, crate::dialogue::DialoguePlugin))
             // The script set's steps (`crate::ScriptStep`, #7899).
             .configure_sets(
@@ -2708,7 +2721,7 @@ impl Plugin for ScriptPlugin {
             )
             .add_systems(Update, (take_pending_game, crate::script_hud::menu_keys, crate::tutorial_menu::keys, (crate::book_menu::keys, crate::book_menu::consume_keys).chain()).chain().in_set(crate::ScriptStep::Keys))
             .add_systems(Update, (sync_player_heading_to_sim, run_scripts, apply_script_player_heading).chain().in_set(crate::ScriptStep::Run))
-            .add_systems(Update, (start_world_aids, errors_said_again, sync_locks, walk_player, hold_player, time_multiplier, exit_game, exit_to_main_menu_event, crate::query_job::exit_when_done, crate::observe_job::exit_when_done).chain().in_set(crate::ScriptStep::After))
+            .add_systems(Update, (start_world_aids, errors_said_again, sync_locks, crate::hotkeys::sync_script_hotkeys, walk_player, hold_player, time_multiplier, exit_game, exit_to_main_menu_event, crate::query_job::exit_when_done, crate::observe_job::exit_when_done).chain().in_set(crate::ScriptStep::After))
             .add_systems(
                 Last,
                 (
@@ -2719,7 +2732,8 @@ impl Plugin for ScriptPlugin {
                     // closing the window runs `gx_` exit scripts and writes the final summary,
                     // as Quit, `qqq`, and timed exits do (#2203).
                     (run_exit_scripts, write_final).chain().after(bevy::window::ExitSystems),
-                ),
+                )
+                    .in_set(nvf_assets::ExitReportSet),
             );
     }
 }
@@ -3752,7 +3766,10 @@ pub(crate) fn run_scripts(
             rt.game.cfg.frame_seconds = time.delta_secs_f64();
             // In the played world, as every run of the game's scripts (`with_world`).
             let place = Place { play: play.0, worldspace: location.world };
-            with_script_world(rt, &mut sim, WorldReach::new(Some(&mut phys), Some(place)), |rt| crate::tiles::mods::tick(&mut rt.game, &mut mods_ticks));
+            with_script_world(rt, &mut sim, WorldReach::new(Some(&mut phys), Some(place)), |rt| {
+                let _span = bevy::log::info_span!("run_scripts::tiles_mods_tick").entered();
+                crate::tiles::mods::tick(&mut rt.game, &mut mods_ticks);
+            });
             if mods_ticks.frames == 1 {
                 info!("scripts: MenuMode {} blocks run under the pause menu's Mods page", fnv_game::game::menus::START);
             }
@@ -3996,6 +4013,7 @@ pub(crate) fn run_scripts(
         rt.game.loading = loading;
         rt.game.player.live_capsule = player_capsule.map(|c| [c.radius, c.height]);
         if !rt.game.paused() {
+            let _span = bevy::log::info_span!("run_scripts::triggers").entered();
             let objects = crate::script_trigger::objects_on_traps(&rt.triggers, &rt.game, &mut phys);
             crate::script_trigger::update(rt, &play, &phys, assets.as_deref(), player_capsule, joining.is_some(), &objects);
             if let Some(contacts) = crate::phys::itr_contacts::collect(&rt.game, &mut phys, &rt.triggers.inside) {
@@ -4013,23 +4031,29 @@ pub(crate) fn run_scripts(
             .chain(phys.npcs.iter().map(|(&r, b)| (FormId(r), b.ch.air_time)))
             .filter(|(_, t)| *t > 0.0)
             .collect();
-        with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
-            rt.game.tick();
-            if let Some(mods) = rt.codemods.as_deref_mut() {
-                mods.tick(&mut rt.game);
-            }
-        });
-        apply_pushes(&mut rt.game, &mut phys);
-        apply_clamps(&mut rt.game, &mut phys, play.index);
-        rt.ticked = true;
-        crate::aid::after_tick(rt, aid_from);
-        // A script's `Activate player` on an actor: the player talks to it.
-        rt.talk_after(from);
-        rt.talk_when_awake();
-        rt.finish_answer();
-        rt.snapshot_inventory();
-        marked = rt.newly_marked();
-        loading_menu = std::mem::take(&mut rt.game.ui.loading_menu);
+        {
+            let _span = bevy::log::info_span!("run_scripts::game_tick").entered();
+            with_ray_and_p2b(&mut phys, &play.0, location.world, &p2b_candidates, p2b_data.map(|d| &d.regions), || {
+                rt.game.tick();
+                if let Some(mods) = rt.codemods.as_deref_mut() {
+                    mods.tick(&mut rt.game);
+                }
+            });
+        }
+        {
+            let _span = bevy::log::info_span!("run_scripts::after_tick").entered();
+            apply_pushes(&mut rt.game, &mut phys);
+            apply_clamps(&mut rt.game, &mut phys, play.index);
+            rt.ticked = true;
+            crate::aid::after_tick(rt, aid_from);
+            // A script's `Activate player` on an actor: the player talks to it.
+            rt.talk_after(from);
+            rt.talk_when_awake();
+            rt.finish_answer();
+            rt.snapshot_inventory();
+            marked = rt.newly_marked();
+            loading_menu = std::mem::take(&mut rt.game.ui.loading_menu);
+        }
     });
     st.walks.extend(walks);
     st.console_out.extend(console_out);
@@ -4065,7 +4089,10 @@ pub(crate) fn run_scripts(
     let culled = std::mem::take(&mut rt.game.script_looks.critical_changed);
     let move_fades = std::mem::take(&mut rt.game.script_looks.fades);
     let ctx = PlayCtx { sim: &sim, data: rt.game.data, index: play.index, children: &rt.children, quests: &rt.game.quests, game: &rt.game };
-    let mut effects = script_events::effects_with_corner_clear(&events, &skip, corner_clear_at.unwrap_or(0), &ctx);
+    let mut effects = {
+        let _span = bevy::log::info_span!("run_scripts::effects").entered();
+        script_events::effects_with_corner_clear(&events, &skip, corner_clear_at.unwrap_or(0), &ctx)
+    };
     if corner_cleared {
         let dropped = corner.clear();
         info!("corner messages: cleared {dropped} message(s) (ClearMessageQueue)");
@@ -4624,6 +4651,7 @@ impl ScriptState {
             inventory: InvView::default(),
             created_seen: None,
             marked: BTreeSet::new(),
+            marked_seen: 0,
             skip: BTreeSet::new(),
             closing: None,
             pause_message_input: false,
@@ -4643,7 +4671,7 @@ impl ScriptState {
             start_frames_before_load: false,
             loaded_pending: None,
             triggers: Default::default(),
-            children: HashMap::new(),
+            children: Default::default(),
             started: Instant::now(),
             ticked: false,
             stats: TickStats::default(),

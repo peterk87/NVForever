@@ -693,19 +693,54 @@ impl RowKey {
     /// The key of `rows[index]`.
     pub fn at(rows: &[Row], index: usize) -> Option<RowKey> {
         let row = rows.get(index)?;
+        Some(Self::for_row(row, |units, reference| {
+            rows[..index]
+                .iter()
+                .filter(|r| r.units() == units && r.reference == reference && !matches!(r.folder, Some(FolderRow::Open(Folder::Ysi(_)))))
+                .count() as u32
+        }))
+    }
+
+    fn for_row(row: &Row, occurrence: impl FnOnce(Units, Option<FormId>) -> u32) -> RowKey {
         let (units, reference) = (row.units(), row.reference);
         let nth = match row.folder {
             Some(FolderRow::Open(Folder::Ysi(id))) => 0x8000_0000 | id,
-            _ => rows[..index]
-                .iter()
-                .filter(|r| {
-                    r.units() == units
-                        && r.reference == reference
-                        && !matches!(r.folder, Some(FolderRow::Open(Folder::Ysi(_))))
-                })
-                .count() as u32,
+            _ => occurrence(units, reference),
         };
-        Some(RowKey { units, reference, nth })
+        RowKey { units, reference, nth }
+    }
+
+    /// First occurrence of this bookmark. Other keys never contribute to
+    /// its ordinal. A ySI folder gets its explicit number in for_row.
+    pub(crate) fn position_in(self, rows: &[Row]) -> Option<usize> {
+        let mut next = 0_u32;
+        rows.iter().position(|row| {
+            Self::for_row(row, |units, reference| {
+                let nth = next;
+                if units == self.units && reference == self.reference {
+                    next = next.wrapping_add(1);
+                }
+                nth
+            }) == self
+        })
+    }
+
+    /// Count equal rows once per list. A ySI folder has its own key and does
+    /// not consume a number. Small lists use the same scan as a single click.
+    pub(crate) fn for_list(rows: &[Row]) -> impl Iterator<Item = RowKey> + '_ {
+        let many = rows.len() >= 48;
+        let mut seen = bevy::platform::collections::HashMap::with_capacity(if many { rows.len() } else { 0 });
+        rows.iter().enumerate().map(move |(i, row)| {
+            if !many {
+                return Self::at(rows, i).expect("row from this slice");
+            }
+            Self::for_row(row, |units, reference| {
+                let next = seen.entry((units, reference)).or_insert(0_u32);
+                let nth = *next;
+                *next = nth.wrapping_add(1);
+                nth
+            })
+        })
     }
 
     /// The key of every row in `rows`, in one pass; same keys as [`RowKey::at`] per index.
@@ -901,8 +936,7 @@ pub struct Trade {
     /// `2` hidden on player's side, `3` hidden on both) [documented: HideItemBarterEx].
     pub hidden: BTreeMap<FormId, i64>,
     /// Other containers whose goods the merchant sells beside its stock ([`owned_stock`],
-    /// #6167: owned by an Allow Sell faction of the merchant's, or by the merchant and moved
-    /// there by a script): listed in its column and bought from after the stock. What the player
+    /// #6167: owned by an Allow Sell faction of the merchant's, or its own shop's): listed in its column and bought from after the stock. What the player
     /// sells still goes into [`Trade::stock`].
     pub also_from: Vec<FormId>,
     /// One111's value vectors (type 1) of the weapons, by weapon base, as the scripts had
@@ -1330,18 +1364,21 @@ pub fn owned_shop(world: &World<'_>, merchant: FormId) -> Option<FormId> {
 /// - owned by one of `factions` (the merchant's factions with the Allow Sell flag)
 ///   [documented: GECK Category:Factions, Allow Sell, "vendors of the faction may sell
 ///   items the faction owns" (docs/spec-notes/actor-behaviour.md §3)]; or
-/// - owned by the merchant (its base or its reference) and in a cell other than the one
-///   the plugin places them in: a script moved them there (MoveTo), as Gun Runners'
-///   Arsenal moves Mick's chest (`NVDLC05VendorContainerMickAndRalphREF`, owned by
-///   VFSMick, placed in the holding cell `NVDLC05VendorChestsCell`) to his shop
-///   [observed: fnvtool on the owner's GunRunnersArsenal.esm, 2026-12-06]. The cell now
-///   is the reference's saved state, so it holds after a save and load.
+/// - owned by the merchant (its base or its reference), and one that refills (the Respawns
+///   flag) or that a script moved there. Old World Blues keeps the Sink's goods in
+///   `NVDLC03SinkVendorOwnedContainerREF`, owned by the Sink CIU in its cell, its merchant
+///   container an empty footlocker; the container's script says "Vendors don't seem to use
+///   caps in owned containers". Contreras at Camp McCarran has no merchant container:
+///   `DanielConterasMerchantContainer` beside him is his, and a dialogue result opens his
+///   stash for sale by `SetOwnership` alone. Gun Runners' Arsenal moves Mick's chest to
+///   his shop [observed: the masters' records and scripts, 2026-12-06 and 2026-12-19].
 ///
-/// A container the merchant owns that is still in its authored cell (Blake's stand
-/// boxes) is not sold from: taking from it stays a theft [hypothesis: maintainer decision
-/// 2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
-/// answers]. The reach, the merchant's cell, is as for [`owned_loose`] [hypothesis: the
-/// same observer check].
+/// The vendor's other containers do neither and are not sold from, so taking from them stays
+/// a theft: Blake's stand boxes, Cliff Briscoe's cash register, Sarah Weintraub's dresser
+/// [observed: all 111 vendors of the masters, 2026-12-19, 18 shop containers against 11
+/// others; hypothesis: that the original tells them apart so, question 3 of observer check
+/// 6167-allow-sell-containers]. The reach, the merchant's cell, is as for [`owned_loose`]
+/// [hypothesis: the same observer check].
 pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions: &[FormId]) -> Vec<FormId> {
     let placed = world.placed;
     let (cell, base) = match world.peek(merchant) {
@@ -1368,8 +1405,8 @@ pub fn owned_stock(world: &World<'_>, merchant: FormId, stock: FormId, factions:
             },
         };
         // Moved: its cell now is not the one the plugin places it in.
-        let moved = placed.get(r).is_some_and(|p| p.cell != Some(cell));
-        let sold = owner.is_some_and(|o| factions.contains(&o) || (moved && (o == base || o == merchant)));
+        let stocked = || world.container_respawns(item) || placed.get(r).is_some_and(|p| p.cell != Some(cell));
+        let sold = owner.is_some_and(|o| factions.contains(&o) || ((o == base || o == merchant) && stocked()));
         sold && !gone && world.forms.sig(item) == Some(*b"CONT") && world.is_enabled(r).unwrap_or(false)
     });
     here

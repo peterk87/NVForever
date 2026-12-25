@@ -9,7 +9,8 @@
 
 use super::cells::PhysCell;
 use super::prepare::Prepared;
-use std::collections::{HashSet, VecDeque};
+use bevy::platform::collections::HashSet;
+use std::collections::VecDeque;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 
@@ -188,6 +189,7 @@ fn spawn(cancelled: Arc<Mutex<HashSet<u64>>>) -> Worker {
     std::thread::Builder::new()
         .name("nvf-phys-loader".into())
         .spawn(move || {
+            nvf_assets::give_way();
             // Ends when the loader (the sender) is dropped.
             for r in jobs {
                 if cancelled.lock().unwrap_or_else(|e| e.into_inner()).remove(&r.ticket) {

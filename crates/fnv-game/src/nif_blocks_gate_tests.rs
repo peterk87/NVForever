@@ -81,6 +81,25 @@ fn every_nif_block_function_is_a_catalogued_name() {
 }
 
 #[test]
+fn runtime_units_reuse_the_catalogue_and_notice_a_replacement() {
+    let (_, mut plain) = catalogue();
+    let (&op, f) = plain.functions.iter_mut().next().unwrap();
+    f.name = "PlainFunction".into();
+    f.aliases.clear();
+    let mut other = plain.clone();
+    other.functions.get_mut(&op).unwrap().aliases.push("gEtChIlDbLoCkS".into());
+    let numbered = program_letting(XExpr::Call {
+        call: XCall { on: None, func: FuncId::Opcode(op), args: Vec::new() },
+    });
+    let mut slot = None;
+    for (table, expected) in [(&plain, false), (&other, true), (&plain, false)] {
+        assert_eq!(NifCallFinder::runtime(&mut slot, table, &numbered), expected);
+        assert!(!NifCallFinder::runtime(&mut slot, table, &plain_program()));
+        assert!(NifCallFinder::runtime(&mut slot, table, &nif_program()));
+    }
+}
+
+#[test]
 fn finder_reaches_calls_in_loops_lambdas_and_aliases() {
     let (_, table) = catalogue();
     let finder = NifCallFinder::new(&table);
@@ -129,4 +148,46 @@ fn load_order_without_one_keeps_created_trees_closed_until_a_runtime_unit_uses_o
     assert!(!g.scene.tells_created_trees());
     g.note_runtime_unit(&compiled(nif_program()));
     assert!(g.scene.tells_created_trees());
+}
+
+#[test]
+fn rebuilding_tree_reuses_nodes_with_one_load_and_preserves_identity_rules() {
+    let mut scene = SceneMirror::default();
+    let r = FormId::PLAYER_REF;
+    scene.use_separate_player_models();
+    scene.track_code_mod_transitions(true);
+    let third = (r, ModelView::ThirdPerson);
+    let first = (r, ModelView::FirstPerson);
+    scene.rebuild_tree_for(r, ModelView::Reference, |nodes| {
+        assert!(nodes.is_empty());
+        nodes.push(SceneNode {
+            name: "head".to_owned(), parent: None, translation: [0.0; 3], rotation: [0.0; 3],
+            scale: 1.0, flags: 0, material: None, info: Some(Box::default()),
+        });
+        Some(7)
+    });
+    assert_eq!(scene.take_code_mod_transitions(), vec![(r, true)]);
+    assert_eq!(scene.identified[&third], Some(7));
+    let old = scene.trees[&third].as_ptr();
+    scene.rebuild_tree_for(r, ModelView::FirstPerson, |nodes| {
+        assert!(nodes.is_empty());
+        Some(9)
+    });
+    assert_eq!(scene.take_code_mod_transitions(), vec![(r, true)]);
+    scene.rebuild_tree_for(r, ModelView::ThirdPerson, |nodes| {
+        assert_eq!(nodes.as_ptr(), old);
+        assert_eq!(nodes[0].name, "head");
+        nodes[0].name = "new".to_owned();
+        Some(11)
+    });
+    assert_eq!(scene.trees[&third][0].name, "new");
+    assert_eq!(scene.identified[&third], Some(11));
+    scene.rebuild_tree_for(r, ModelView::Reference, |nodes| {
+        nodes.clear();
+        None
+    });
+    assert!(scene.trees[&third].is_empty());
+    assert!(!scene.identified.contains_key(&third));
+    assert_eq!(scene.identified[&first], Some(9));
+    assert!(scene.take_code_mod_transitions().is_empty());
 }

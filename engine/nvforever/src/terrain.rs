@@ -195,7 +195,7 @@ use fnv_world::land_surface::{block_of, load_heights, LandIds, QuadrantDraw, Sur
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::sort_first;
 use nvf_assets::{nif_material, NifMaterial};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 #[derive(Resource)]
@@ -231,6 +231,9 @@ pub struct TerrainCache {
     alpha_height_textures: HashSet<String>,
     /// What [`TerrainCtx::base_may_march`] found, by diffuse path.
     base_marches: HashMap<String, bool>,
+    /// Cached coarsest-mip linear luminance per diffuse image (for `TERRAIN_PRECOMPUTED_REF`,
+    /// avoiding per-pixel `textureNumLevels`/`textureDimensions`/`textureSampleLevel`).
+    ref_lumas: HashMap<AssetId<Image>, Option<f32>>,
     pub quadrants_without_base: usize,
     pub layers: usize,
     /// Cells drawn on the smoothed surface and on the stored one (#2149).
@@ -278,12 +281,20 @@ fn release_terrain_materials(
     time: Option<Res<Time<Real>>>,
     cache: Option<ResMut<TerrainCache>>,
     trim: Option<Res<nvf_assets::release::TravelTrim>>,
+    limits: Option<Res<nvf_assets::KeepLimits>>,
     mut since: Local<f32>,
 ) {
     let (Some(time), Some(mut cache)) = (time, cache) else { return };
-    if nvf_assets::release::TravelTrim::sweep_due(&mut since, time.delta_secs(), trim.as_deref()) {
-        cache.release_unheld();
+    if !nvf_assets::release::TravelTrim::sweep_due(&mut since, time.delta_secs(), 0.7, trim.as_deref()) {
+        return;
     }
+    // Keep landscape materials resident while the big-memory cache tier is active and
+    // unpressed; pressure immediately drops `limits` to `PRESSED` (128) and resumes release.
+    // A travel's trim releases them whatever the tier.
+    if !trim.as_deref().is_some_and(|t| t.busy()) && limits.is_some_and(|l| l.max > nvf_assets::release::KEEP_UNUSED_MAX) {
+        return;
+    }
+    cache.release_unheld();
 }
 
 /// The layers of a quadrant folded into its base's draw (module notes, "One draw for the
@@ -367,6 +378,13 @@ pub struct TerrainLayers {
     /// diffuse's alpha (module notes, "Heights from
     /// a diffuse's alpha"); none while the switch is off ([`sync_alpha_heights`]).
     pub alpha_heights: u32,
+    /// Precomputed coarsest-mip Rec.709 linear luminance for the base (index 0) and folded
+    /// layers 0..6 (indices 1..7), matching `textureSampleLevel(tex, samp, vec2(0.5), last_mip)`.
+    /// Valid when [`Self::precomputed_refs`] is true.
+    pub ref_lumas: [f32; 7],
+    /// Whether every contributing diffuse texture in this material has its coarsest-mip
+    /// linear luminance precomputed in [`Self::ref_lumas`] (false for BC7 or default tests).
+    pub precomputed_refs: bool,
     /// Bit `k` (`0..6`) set when layer `k`'s normal map is a two-component format
     /// (`Bc5RgUnorm` or `Rg8Unorm`), packed into `counts.y` at [`TWO_COMP_NORMAL_BITS_SHIFT`].
     pub two_comp_normals: u32,
@@ -519,6 +537,108 @@ pub struct TerrainLayersUniform {
     pub parallax: Vec4,
     pub depths_low: Vec4,
     pub depths_high: Vec4,
+    /// Precomputed coarsest-mip Rec.709 linear luminance for layers 0..3.
+    pub ref_luma_low: Vec4,
+    /// Precomputed coarsest-mip Rec.709 linear luminance for layers 4, 5, and base (z).
+    pub ref_luma_high: Vec4,
+}
+
+/// Env switch (`NVF_TERRAIN_PRECOMPUTED_REF=0|1`, default ON): precompute global coarsest-mip
+/// reference luminance on CPU so `terrain.wesl` skips per-layer `textureNumLevels` /
+/// `textureDimensions` (`resinfo`) and reference mip fetches.
+pub const PRECOMPUTED_REF_ENV: &str = "NVF_TERRAIN_PRECOMPUTED_REF";
+/// Env switch (`NVF_TERRAIN_FAST_SHADER=0|1`, default ON): enable VGPR-trimmed anti-tiling
+/// (`vec3` raw array, compact `(cos, sin)` tap rotation, inline height) and continuous
+/// far-tier Hex3 tap reduction beyond 2560 units (near cells stay bit-identical).
+pub const FAST_SHADER_ENV: &str = "NVF_TERRAIN_FAST_SHADER";
+
+/// Whether CPU-precomputed height reference luminances are enabled (`NVF_TERRAIN_PRECOMPUTED_REF=0` disables).
+pub fn terrain_precomputed_ref_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var(PRECOMPUTED_REF_ENV).is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Whether the VGPR-trimmed + far-Hex3 terrain shader path is enabled (`NVF_TERRAIN_FAST_SHADER=0` disables).
+pub fn terrain_fast_shader_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var(FAST_SHADER_ENV).is_ok_and(|v| v.trim() == "0"))
+}
+
+/// Compute the exact Rec.709 linear luminance of a 2D image sampled at UV `(0.5, 0.5)` on its
+/// coarsest mip (`textureNumLevels - 1`), matching `terrain.wesl`'s global height reference.
+/// Returns `None` for formats without a CPU block decoder (e.g. BC7) or missing CPU bytes.
+pub fn coarsest_mip_luma(image: &Image) -> Option<f32> {
+    use bevy::render::render_resource::TextureFormat;
+    let data = image.data.as_deref()?;
+    let desc = &image.texture_descriptor;
+    let w = desc.size.width;
+    let h = desc.size.height;
+    let mips = desc.mip_level_count;
+    if w == 0 || h == 0 || mips == 0 {
+        return None;
+    }
+    let (bw, bh, bpb, srgb, bc_format) = match desc.format {
+        TextureFormat::Bc1RgbaUnorm => (4u32, 4u32, 8usize, false, Some(fnv_dds::Format::Dxt1)),
+        TextureFormat::Bc1RgbaUnormSrgb => (4, 4, 8, true, Some(fnv_dds::Format::Dxt1)),
+        TextureFormat::Bc2RgbaUnorm => (4, 4, 16, false, Some(fnv_dds::Format::Dxt3)),
+        TextureFormat::Bc2RgbaUnormSrgb => (4, 4, 16, true, Some(fnv_dds::Format::Dxt3)),
+        TextureFormat::Bc3RgbaUnorm => (4, 4, 16, false, Some(fnv_dds::Format::Dxt5)),
+        TextureFormat::Bc3RgbaUnormSrgb => (4, 4, 16, true, Some(fnv_dds::Format::Dxt5)),
+        TextureFormat::Rgba8Unorm => (1, 1, 4, false, None),
+        TextureFormat::Rgba8UnormSrgb => (1, 1, 4, true, None),
+        _ => return None,
+    };
+    let mut offset = 0usize;
+    for m in 0..mips {
+        let lw = (w >> m).max(1);
+        let lh = (h >> m).max(1);
+        let bytes = lw.div_ceil(bw) as usize * lh.div_ceil(bh) as usize * bpb;
+        if m + 1 < mips {
+            offset = offset.checked_add(bytes)?;
+        } else {
+            let slice = data.get(offset..offset.checked_add(bytes)?)?;
+            let decoded: std::borrow::Cow<'_, [u8]> = match bc_format {
+                Some(fmt) => std::borrow::Cow::Owned(fnv_dds::decode_blocks(fmt, lw, lh, slice)?),
+                None => std::borrow::Cow::Borrowed(slice),
+            };
+            if decoded.len() < (lw as usize) * (lh as usize) * 4 {
+                return None;
+            }
+            let to_lin = |byte: u8| -> f32 {
+                let v = f32::from(byte) / 255.0;
+                if srgb {
+                    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                } else {
+                    v
+                }
+            };
+            let texel = |x: u32, y: u32| -> [f32; 3] {
+                let idx = ((y as usize) * (lw as usize) + (x as usize)) * 4;
+                [to_lin(decoded[idx]), to_lin(decoded[idx + 1]), to_lin(decoded[idx + 2])]
+            };
+            // Bilinear filter at UV (0.5, 0.5) matches hardware textureSampleLevel(..., vec2(0.5), last_mip).
+            let u = 0.5 * lw as f32 - 0.5;
+            let v = 0.5 * lh as f32 - 0.5;
+            let x0 = (u.floor().max(0.0) as u32).min(lw - 1);
+            let y0 = (v.floor().max(0.0) as u32).min(lh - 1);
+            let x1 = (x0 + 1).min(lw - 1);
+            let y1 = (y0 + 1).min(lh - 1);
+            let fx = (u - x0 as f32).clamp(0.0, 1.0);
+            let fy = (v - y0 as f32).clamp(0.0, 1.0);
+            let c00 = texel(x0, y0);
+            let c10 = texel(x1, y0);
+            let c01 = texel(x0, y1);
+            let c11 = texel(x1, y1);
+            let mut rgb = [0.0f32; 3];
+            for ch in 0..3 {
+                let top = c00[ch] * (1.0 - fx) + c10[ch] * fx;
+                let bot = c01[ch] * (1.0 - fx) + c11[ch] * fx;
+                rgb[ch] = top * (1.0 - fy) + bot * fy;
+            }
+            return Some(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]);
+        }
+    }
+    None
 }
 
 /// Where the height-map bits start in `counts.y` ([`TerrainLayersUniform`]).
@@ -764,6 +884,8 @@ impl From<&TerrainLayers> for TerrainLayersUniform {
             parallax,
             depths_low: Vec4::new(d[0], d[1], d[2], d[3]),
             depths_high: Vec4::new(d[4], d[5], l.marched_base_depth() * k, 0.0),
+            ref_luma_low: Vec4::new(l.ref_lumas[1], l.ref_lumas[2], l.ref_lumas[3], l.ref_lumas[4]),
+            ref_luma_high: Vec4::new(l.ref_lumas[5], l.ref_lumas[6], l.ref_lumas[0], 0.0),
         }
     }
 }
@@ -783,12 +905,17 @@ pub struct TerrainLayersKey {
     /// then runs over the anti-tiling taps (terrain.wesl `parallax_shift_taps`) [design,
     /// #7343; from the #3322 review until then, never with anti-tiling].
     pub parallax: bool,
+    /// CPU-precomputed global height-reference luminances are available for all layers and
+    /// `NVF_TERRAIN_PRECOMPUTED_REF` is enabled: compiles out `textureNumLevels` /
+    /// `textureDimensions` and reference mip samples in `terrain.wesl`.
+    pub precomputed_ref: bool,
 }
 
 impl From<&TerrainLayers> for TerrainLayersKey {
     fn from(l: &TerrainLayers) -> Self {
         let anti_tiling = l.anti_tiling && nvf_assets::terrain_sampling::repeat_valid(l.texture_repeat);
-        TerrainLayersKey { height_blend: l.height_blend, anti_tiling, surface_bake: l.surface_bake, parallax: l.parallax && !l.surface_bake && l.holds_heights() }
+        let precomputed_ref = l.height_blend && l.precomputed_refs && (anti_tiling || !height_blend_params().local) && terrain_precomputed_ref_enabled();
+        TerrainLayersKey { height_blend: l.height_blend, anti_tiling, surface_bake: l.surface_bake, parallax: l.parallax && !l.surface_bake && l.holds_heights(), precomputed_ref }
     }
 }
 
@@ -840,9 +967,20 @@ impl MaterialExtension for TerrainLayers {
         if key.bind_group_data.anti_tiling {
             nvf_assets::terrain_sampling::anti_tiling_defs(descriptor, false);
         }
-        if nvf_assets::authored::physical_pbr() && !descriptor.vertex.shader_defs.contains(&bevy::shader::ShaderDefVal::from("PREPASS_PIPELINE")) {
+        let is_prepass = descriptor.vertex.shader_defs.contains(&bevy::shader::ShaderDefVal::from("PREPASS_PIPELINE"));
+        if !is_prepass {
             if let Some(fragment) = descriptor.fragment.as_mut() {
-                fragment.shader_defs.push("NVF_PHYSICAL_PBR".into());
+                if key.bind_group_data.precomputed_ref {
+                    fragment.shader_defs.push("TERRAIN_PRECOMPUTED_REF".into());
+                }
+                if key.bind_group_data.anti_tiling && !key.bind_group_data.surface_bake && !key.bind_group_data.parallax && terrain_fast_shader_enabled() {
+                    fragment.shader_defs.push("TERRAIN_FAST_SHADER".into());
+                }
+                if nvf_assets::authored::physical_pbr() {
+                    fragment.shader_defs.push("NVF_PHYSICAL_PBR".into());
+                } else if nvf_assets::authored::fast_display_lighting() {
+                    fragment.shader_defs.push("NVF_NO_AMBIENT_SPEC".into());
+                }
             }
         }
         // The exterior window's bounce volume (rtgi_volume.rs, #3009 exterior S3), in a view that
@@ -913,7 +1051,7 @@ fn rebind_terrain_normals(
     if pending.is_empty() {
         return;
     }
-    let mut ready = HashMap::new();
+    let mut ready = bevy::platform::collections::HashMap::new();
     {
         let mut requests = upload.0.lock().expect("terrain normal uploads");
         pending.retain(|&old, replacement| {
@@ -1694,10 +1832,31 @@ impl TerrainCtx<'_, '_, '_> {
         let anti_tiling = anti_tiling_wanted(self.tm.graphics.as_deref());
         let texture_repeat = self.tm.settings.tile;
         let parallax = parallax_wanted(self.tm.graphics.as_deref());
+        let base = self.surface(tex.as_deref());
+        let mut ref_lumas = [0.0f32; 7];
+        let mut precomputed_refs = true;
+        let lookup_luma = |cache: &mut TerrainCache, images: &Assets<Image>, handle: &Option<Handle<Image>>| -> Option<f32> {
+            let Some(h) = handle else { return Some(0.0) };
+            *cache.ref_lumas.entry(h.id()).or_insert_with(|| images.get(h).and_then(coarsest_mip_luma))
+        };
+        if let Some(l) = lookup_luma(&mut self.tm.cache, &self.assets.images, &base.base_color_texture) {
+            ref_lumas[0] = l;
+        } else {
+            precomputed_refs = false;
+        }
+        let layer_diffuses = [&diffuse0, &diffuse1, &diffuse2, &diffuse3, &diffuse4, &diffuse5];
+        for (k, d) in layer_diffuses.iter().take(layers.len().min(FOLDED_LAYERS)).enumerate() {
+            if let Some(l) = lookup_luma(&mut self.tm.cache, &self.assets.images, d) {
+                ref_lumas[k + 1] = l;
+            } else {
+                precomputed_refs = false;
+            }
+        }
         let parallax_depth = self.tm.parallax_depth.as_deref().copied().unwrap_or_default();
         let parallax_contrast = self.tm.parallax_contrast.as_deref().copied().unwrap_or_default();
         let extension = TerrainLayers {
             count: layers.len() as u32, tile, height_blend, anti_tiling, texture_repeat, parallax, parallax_depths, base_depth, parallax_depth, parallax_contrast, alpha_heights, two_comp_normals,
+            ref_lumas, precomputed_refs,
             diffuse0, normal0, diffuse1, normal1, diffuse2, normal2, diffuse3, normal3, diffuse4, normal4, diffuse5, normal5, burn,
             height0, height1, height2, height3, height4, height5, height_base, ..default()
         };
@@ -1718,7 +1877,6 @@ impl TerrainCtx<'_, '_, '_> {
                 info!("terrain: first folded material with authored height maps: {} of {} layers (depths {:?}, marched on scale {PARALLAX_SCALE})", (extension.height_bits() & !extension.alpha_heights & LAYER_BITS).count_ones(), layers.len(), extension.layer_depths());
             }
         }
-        let base = self.surface(tex.as_deref());
         let h = self.tm.folded.add(TerrainMaterial { base, extension });
         self.tm.cache.folded.insert(key, h.clone());
         Some(h)
@@ -1790,6 +1948,13 @@ fn terrain_nif_material(base: StandardMaterial, repeat: f32, anti_tiling: bool) 
 }
 
 fn srgb_to_linear(c: u8) -> f32 {
+    // A LAND colour channel has just 256 possible values. Use the same
+    // transfer function once per value across all quadrants and lods.
+    static TABLE: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| std::array::from_fn(|i| linear_channel(i as u8)));
+    TABLE[c as usize]
+}
+
+fn linear_channel(c: u8) -> f32 {
     let c = c as f32 / 255.0;
     if c <= 0.04045 {
         c / 12.92
@@ -1836,8 +2001,21 @@ fn refine_quad(grid: &[f32], sub: usize) -> Vec<f32> {
     if sub == 1 {
         return grid.to_vec();
     }
+    // These are the same three LAND vertices and weights for every
+    // opacity layer drawn at a given resolution. Only the values differ.
+    type Weights = [(u16, f32); 3];
+    const { assert!(QUAD_SIDE * QUAD_SIDE <= u16::MAX as usize) };
+    static TWO: std::sync::OnceLock<Vec<Weights>> = std::sync::OnceLock::new();
+    static FOUR: std::sync::OnceLock<Vec<Weights>> = std::sync::OnceLock::new();
     let qs = quad_side(sub);
-    (0..qs * qs).map(|v| stored_weights(v / qs, v % qs, sub, QUAD_SIDE).iter().map(|&(k, w)| w * grid[k]).sum()).collect()
+    let weights = |v| stored_weights(v / qs, v % qs, sub, QUAD_SIDE).map(|(k, w)| (k as u16, w));
+    let apply = |sample: &Weights| sample.iter().map(|&(k, w)| w * grid[k as usize]).sum();
+    let table = match sub {
+        2 => &TWO,
+        4 => &FOUR,
+        _ => return (0..qs * qs).map(|v| apply(&weights(v))).collect(),
+    };
+    table.get_or_init(|| (0..qs * qs).map(weights).collect()).iter().map(apply).collect()
 }
 
 /// Mesh of one quadrant in cell-local game space, on `surface` (17 × 17 vertices as
@@ -1865,7 +2043,7 @@ fn quadrant_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw
     let grid = surface.drawn_quadrant(q, draw);
     let qs = grid.side;
     let n = qs * qs;
-    let (mut pos, mut nor, mut uv, mut col) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    let (mut nor, mut uv, mut col) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
     let mut tan = Vec::with_capacity(n);
     // Smoothed: the vertex colours in linear light at the LAND vertices, interpolated below.
     let linear: Option<Vec<[f32; 3]>> = if sub > 1 { land.colors.as_ref().map(|v| v.iter().map(|c| c.map(srgb_to_linear)).collect()) } else { None };
@@ -1876,7 +2054,6 @@ fn quadrant_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw
             let v = r * qs + c;
             let p = grid.positions[v];
             let (x, y) = (p[0], p[1]);
-            pos.push(p);
             let normal = match &grid.normals {
                 Some(nm) => Vec3::from_array(nm[v]).normalize_or(Vec3::Z),
                 // As stored the surface is the LAND grid: vertex i is LAND vertex i.
@@ -1925,7 +2102,7 @@ fn quadrant_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw
         return None;
     }
     let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD);
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, pos);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, grid.positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, nor);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
     mesh.insert_attribute(Mesh::ATTRIBUTE_TANGENT, tan);
@@ -1981,11 +2158,39 @@ fn folded_mesh(land: &Land, surface: &Surface, q: u8, alphas: &[&[f32]], cell_or
 }
 
 /// [`folded_mesh`] drawn as `draw` says ([`quadrant_mesh_drawn`]).
+#[cfg(test)]
 fn folded_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw, alphas: &[&[f32]], cell_origin: Vec2, tile: f32) -> Option<Mesh> {
+    let mesh = quadrant_mesh_drawn(land, surface, q, draw, None, cell_origin, tile)?;
+    Some(fold_base(mesh, alphas, tile))
+}
+
+/// A painted layer uses the base's positions, UVs, normals and colours.
+/// Keep exactly the triangles that touch its paint, in the base's order.
+fn paint_base(base: &Mesh, alpha: &[f32]) -> Option<Mesh> {
     use bevy::mesh::VertexAttributeValues;
-    let mut mesh = quadrant_mesh_drawn(land, surface, q, draw, None, cell_origin, tile)?;
+    let Some(Indices::U32(all)) = base.indices() else { unreachable!("quadrant triangle list") };
+    let mut painted = Vec::with_capacity(all.len());
+    for tri in all.as_chunks::<3>().0 {
+        if tri.iter().any(|&i| alpha[i as usize] > 0.0) {
+            painted.extend_from_slice(tri);
+        }
+    }
+    if painted.is_empty() {
+        return None;
+    }
+    let mut mesh = base.clone();
+    let Some(VertexAttributeValues::Float32x4(colors)) = mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR) else { unreachable!("quadrant colours") };
+    for (c, &a) in colors.iter_mut().zip(alpha) {
+        c[3] = a;
+    }
+    mesh.insert_indices(Indices::U32(painted));
+    Some(mesh)
+}
+
+fn fold_base(mut mesh: Mesh, alphas: &[&[f32]], tile: f32) -> Mesh {
+    use bevy::mesh::VertexAttributeValues;
     let at = |k: usize, v: usize| alphas.get(k).map_or(0.0, |a| a[v]);
-    let n = quad_side(drawn_sub(surface, draw)).pow(2);
+    let n = mesh.count_vertices();
     if let Some(VertexAttributeValues::Float32x4(col)) = mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR) {
         for (v, c) in col.iter_mut().enumerate() {
             c[3] = at(0, v);
@@ -2000,7 +2205,7 @@ fn folded_mesh_drawn(land: &Land, surface: &Surface, q: u8, draw: QuadrantDraw, 
     if folded_layers(tile) == FOLDED_LAYERS {
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, (0..n).map(|v| [at(4, v), at(5, v)]).collect::<Vec<_>>());
     }
-    Some(mesh)
+    mesh
 }
 
 /// A layer's opacity over the 17 × 17 grid.
@@ -2100,6 +2305,9 @@ fn quadrant_layers(layers: &[Layer], q: u8) -> Vec<(usize, &Layer)> {
 pub struct QuadMeshes {
     base: Option<Mesh>,
     layers: HashMap<usize, Mesh>,
+    // Only on redraw of an already-folded quadrant. A material failure
+    // can still recover the exact separately blended meshes from these.
+    deferred: Vec<(usize, Vec<f32>)>,
     folded: Option<Mesh>,
 }
 
@@ -2107,18 +2315,44 @@ pub struct QuadMeshes {
 /// cell is read ahead, or when 4 × 4 near redraws a quadrant at another level,
 /// `crate::terrain_lod`).
 pub fn build_quadrant(land: &Land, surface: &Surface, layers: &[Layer], q: u8, draw: QuadrantDraw, origin: Vec2, tile: f32) -> QuadMeshes {
+    prepare_quadrant(land, surface, layers, q, draw, (origin, tile), false)
+}
+
+/// The initial spawn resolved these same textures and materials. A successful
+/// fold is a hint only. The render-side choice remains in quadrant_draws.
+pub(crate) fn redraw_quadrant(src: &TerrainSource, q: u8, draw: QuadrantDraw) -> QuadMeshes {
+    prepare_quadrant(&src.land, &src.surface, &src.layers, q, draw, (src.origin, src.tile), src.folded[q as usize])
+}
+
+fn restore_layers(base: &Mesh, layers: &mut HashMap<usize, Mesh>, deferred: Vec<(usize, Vec<f32>)>) {
+    for (i, alpha) in deferred {
+        if let Some(mesh) = paint_base(base, &alpha) {
+            layers.insert(i, mesh);
+        }
+    }
+}
+
+fn prepare_quadrant(land: &Land, surface: &Surface, layers: &[Layer], q: u8, draw: QuadrantDraw, (origin, tile): (Vec2, f32), was_folded: bool) -> QuadMeshes {
     let mut out = QuadMeshes { base: quadrant_mesh_drawn(land, surface, q, draw, None, origin, tile), ..default() };
+    let Some(base) = &out.base else { return out };
     let quad = quadrant_layers(layers, q);
     let sub = drawn_sub(surface, draw);
-    let alphas: Vec<Vec<f32>> = quad.iter().map(|(_, l)| refine_quad(&alpha_grid(l), sub)).collect();
-    for ((i, _), alpha) in quad.iter().zip(&alphas) {
-        if let Some(mesh) = quadrant_mesh_drawn(land, surface, q, draw, Some(alpha), origin, tile) {
+    let alphas: Vec<Vec<f32>> = quad.iter().map(|(_, l)| {
+        let grid = alpha_grid(l);
+        if sub == 1 { grid } else { refine_quad(&grid, sub) }
+    }).collect();
+    let deferred = if was_folded { folded_layers(tile).min(quad.len()) } else { 0 };
+    for ((i, _), alpha) in quad.iter().zip(&alphas).skip(deferred) {
+        if let Some(mesh) = paint_base(base, alpha) {
             out.layers.insert(*i, mesh);
         }
     }
     if !alphas.is_empty() {
         let first: Vec<&[f32]> = alphas.iter().take(folded_layers(tile)).map(Vec::as_slice).collect();
-        out.folded = folded_mesh_drawn(land, surface, q, draw, &first, origin, tile);
+        out.folded = Some(fold_base(base.clone(), &first, tile));
+        if deferred > 0 {
+            out.deferred = quad.iter().zip(alphas).take(deferred).map(|((i, _), alpha)| (*i, alpha)).collect();
+        }
     }
     out
 }
@@ -2240,6 +2474,8 @@ pub struct TerrainSource {
     pub land: Land,
     pub surface: Surface,
     pub layers: Vec<Layer>,
+    /// Which quadrants folded painted layers into their first draw.
+    pub folded: [bool; 4],
     pub origin: Vec2,
     pub tile: f32,
 }
@@ -2298,6 +2534,7 @@ pub struct TerrainSpawn {
     counted: bool,
     captured: Option<crate::terrain_surface::SurfaceCell>,
     overflow: usize,
+    folded: [bool; 4],
     entities: [Vec<Entity>; 4],
 }
 
@@ -2320,7 +2557,7 @@ impl TerrainSpawn {
         }
         let captured = capture.then(|| surface_cell(world, grid, &surface));
         let quads: Vec<(usize, QuadMeshes)> = quads.into_iter().enumerate().collect();
-        Self { grid, land, surface, drawn, quads: quads.into_iter(), draw, origin, tile, folds, counted, captured, overflow: 0, entities: Default::default() }
+        Self { grid, land, surface, drawn, quads: quads.into_iter(), draw, origin, tile, folds, counted, captured, overflow: 0, folded: [false; 4], entities: Default::default() }
     }
 
     /// The landscape and the cell's grid square (for the grass, world.rs).
@@ -2332,6 +2569,7 @@ impl TerrainSpawn {
         let near = NearDraw { commands: &mut *commands, cell, visibility: Visibility::Inherited, count: self.counted };
         let spawned = quadrant_draws(Some(near), world, &self.drawn, q as u8, meshes, self.tile, tm, self.folds, self.captured.as_mut());
         self.overflow += spawned.overflow;
+        self.folded[q] = spawned.folded;
         self.entities[q] = spawned.entities;
         self.quads.len() == 0
     }
@@ -2339,7 +2577,7 @@ impl TerrainSpawn {
     /// Every quadrant is in ([`TerrainSpawn::step`] said so): the capture, the 4 × 4 near
     /// hand-over and the landscape and surface for the grass.
     pub fn finish(self, commands: &mut Commands, cell: Entity, tm: &mut TerrainCtx) -> (Land, Surface) {
-        let Self { land, surface, drawn, draw, origin, tile, counted, captured, overflow, entities, quads, .. } = self;
+        let Self { land, surface, drawn, draw, origin, tile, counted, captured, overflow, folded, entities, quads, .. } = self;
         debug_assert_eq!(quads.len(), 0, "finished with quadrants left");
         // The first cell with layers past a folded group says how many it drew blended over
         // them (once a run; the smoke check that such layer draws exist at all).
@@ -2357,7 +2595,7 @@ impl TerrainSpawn {
         // 4 x 4 near (the run's choice, fixed before the first cell): the cell's quadrants are
         // redrawn by distance from what they were built from.
         if let Some(rule) = nvf_play::smooth_terrain::distance_rule().filter(|_| counted) {
-            let source = TerrainSource { land: land.clone(), surface: surface.clone(), layers: drawn, origin, tile };
+            let source = TerrainSource { land: land.clone(), surface: surface.clone(), layers: drawn, folded, origin, tile };
             tm.tm.cache.lod.get_or_insert_with(|| crate::terrain_lod::TerrainLod::new(rule)).add_cell(cell, std::sync::Arc::new(source), draw, entities);
         }
         (land, surface)
@@ -2529,6 +2767,7 @@ pub struct SpawnedQuadrant {
     /// Their meshes (for the swap's readiness check, `crate::terrain_lod`).
     pub meshes: Vec<AssetId<Mesh>>,
     pub overflow: usize,
+    folded: bool,
 }
 
 /// Spawn quadrant `q`'s meshes under `cell` with `visibility`; `count`: add them to the
@@ -2571,13 +2810,13 @@ impl NearDraw<'_, '_, '_> {
 #[allow(clippy::too_many_arguments)]
 fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer], q: u8, meshes: QuadMeshes, tile: f32, tm: &mut TerrainCtx, folds: bool, mut capture: Option<&mut crate::terrain_surface::SurfaceCell>) -> SpawnedQuadrant {
     use crate::terrain_surface::{CaptureDraw, CapturePath, CaptureSource, DetailBase, DetailCapture, SurfaceCaptureMaterial};
-    let QuadMeshes { base: mut base_mesh, layers: mut layer_meshes, folded } = meshes;
+    let QuadMeshes { base: mut base_mesh, layers: mut layer_meshes, deferred, folded } = meshes;
     let count = near.as_ref().is_some_and(|n| n.count);
     let most = folded_layers(tile);
     // The repeat for the shader to work the texture coordinate out with, 0 when the mesh
     // carries the coordinate.
     let shader_tile = if most == FOLDED_LAYERS { tile } else { 0.0 };
-    let mut out = SpawnedQuadrant { entities: Vec::new(), meshes: Vec::new(), overflow: 0 };
+    let mut out = SpawnedQuadrant { entities: Vec::new(), meshes: Vec::new(), overflow: 0, folded: false };
     let base = drawn.iter().rev().find(|l| l.base && l.quadrant == q);
     if base.is_none() && count {
         tm.tm.cache.quadrants_without_base += 1;
@@ -2626,7 +2865,11 @@ fn quadrant_draws(mut near: Option<NearDraw>, world: &WorldData, drawn: &[Layer]
             }
         }
         blended_from = n;
+        out.folded = n > 0;
     } else {
+        if let Some(base) = &base_mesh {
+            restore_layers(base, &mut layer_meshes, deferred);
+        }
         let mat = tm.base_material(tex);
         if let Some(mesh) = base_mesh {
             if let Some(surface) = capture.as_deref_mut() {
@@ -2688,7 +2931,7 @@ enum MeshMaterialAny {
 use crate::decals::bc5_fixture;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bevy::mesh::VertexAttributeValues;
     use fnv_world::land::SPACING;
@@ -2755,7 +2998,7 @@ mod tests {
                     assert!(n.dot(Vec3::from_array(s.normals().unwrap()[i])) > 0.9999);
                 }
                 // The triangles are the collision's, by vertex position: every one of them.
-                let all: std::collections::HashSet<[u32; 3]> = s.triangles().into_iter().collect();
+                let all: bevy::platform::collections::HashSet<[u32; 3]> = s.triangles().into_iter().collect();
                 for tri in triangles(&mesh) {
                     let global = tri.map(|v| ((qy + v as usize / qs) * s.side() + qx + v as usize % qs) as u32);
                     assert!(all.contains(&global), "{p:?} {global:?}");
@@ -3169,8 +3412,9 @@ mod tests {
             assert!(parse_height_blend(invalid).is_err(), "{invalid}");
         }
         // The additional uniform does not enter TerrainLayersKey or enable the effect.
-        // Six four-number fields since #3322 (parallax and each layer's depth).
-        assert_eq!(TerrainLayersUniform::min_size().get(), 96);
+        // Eight four-number fields: counts, tile, height, parallax, depths (2), precomputed
+        // coarsest-mip reference luminances (2).
+        assert_eq!(TerrainLayersUniform::min_size().get(), 128);
         let off = TerrainLayers::default();
         assert!(!TerrainLayersKey::from(&off).height_blend);
         assert_eq!(TerrainLayersUniform::from(&off).height, height_blend_params().uniform());
@@ -3196,20 +3440,20 @@ mod tests {
     fn height_blending_selects_the_pipeline_and_the_feature_bit() {
         let off = TerrainLayers { count: 2, ..default() };
         let on = TerrainLayers { count: 2, height_blend: true, ..default() };
-        assert_eq!((TerrainLayersKey::from(&off), TerrainLayersKey::from(&on)), (TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: false, parallax: false }, TerrainLayersKey { height_blend: true, anti_tiling: false, surface_bake: false, parallax: false }));
+        assert_eq!((TerrainLayersKey::from(&off), TerrainLayersKey::from(&on)), (TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: false, parallax: false, precomputed_ref: false }, TerrainLayersKey { height_blend: true, anti_tiling: false, surface_bake: false, parallax: false, precomputed_ref: false }));
         assert_eq!((TerrainLayersUniform::from(&off).counts.w, TerrainLayersUniform::from(&on).counts.w), (0, FEATURE_HEIGHT_BLEND));
         assert_eq!(TerrainLayersUniform::from(&on).counts.truncate(), TerrainLayersUniform::from(&off).counts.truncate());
         let main = || RenderPipelineDescriptor { fragment: Some(bevy::render::render_resource::FragmentState { shader_defs: vec!["VERTEX_UVS_A".into()], ..default() }), ..default() };
         let has = |d: &RenderPipelineDescriptor| d.fragment.as_ref().unwrap().shader_defs.contains(&"TERRAIN_HEIGHT_BLEND".into());
         let mut d = main();
-        height_blend_def(&mut d, TerrainLayersKey { height_blend: true, anti_tiling: false, surface_bake: false, parallax: false });
+        height_blend_def(&mut d, TerrainLayersKey { height_blend: true, anti_tiling: false, surface_bake: false, parallax: false, precomputed_ref: false });
         assert!(has(&d));
         let mut d = main();
-        height_blend_def(&mut d, TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: false, parallax: false });
+        height_blend_def(&mut d, TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: false, parallax: false, precomputed_ref: false });
         assert!(!has(&d), "off: the pipeline there always was");
         let mut prepass = main();
         prepass.vertex.shader_defs.push("PREPASS_PIPELINE".into());
-        height_blend_def(&mut prepass, TerrainLayersKey { height_blend: true, anti_tiling: false, surface_bake: false, parallax: false });
+        height_blend_def(&mut prepass, TerrainLayersKey { height_blend: true, anti_tiling: false, surface_bake: false, parallax: false, precomputed_ref: false });
         assert!(!has(&prepass), "the prepass draws the same depth either way");
     }
 
@@ -3242,12 +3486,12 @@ mod tests {
         // #7343: with anti-tiling too (the march over the anti-tiling taps), both feature bits
         // set; a repeat that cannot place anti-tiling leaves parallax on alone.
         let anti = TerrainLayers { anti_tiling: true, texture_repeat: 256.0, ..mapped.clone() };
-        assert_eq!(TerrainLayersKey::from(&anti), TerrainLayersKey { height_blend: false, anti_tiling: true, surface_bake: false, parallax: true });
+        assert_eq!(TerrainLayersKey::from(&anti), TerrainLayersKey { height_blend: false, anti_tiling: true, surface_bake: false, parallax: true, precomputed_ref: false });
         assert_eq!(TerrainLayersUniform::from(&anti).counts.w, FEATURE_ANTI_TILING | FEATURE_PARALLAX);
-        assert_eq!(TerrainLayersKey::from(&TerrainLayers { anti_tiling: true, texture_repeat: 0.0, ..mapped.clone() }), TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: false, parallax: true });
+        assert_eq!(TerrainLayersKey::from(&TerrainLayers { anti_tiling: true, texture_repeat: 0.0, ..mapped.clone() }), TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: false, parallax: true, precomputed_ref: false });
         assert!(!TerrainLayersKey::from(&TerrainLayers { surface_bake: true, ..anti.clone() }).parallax, "an anti-tiled bake copy keeps the unshifted surface too");
         // The pipeline: the main pass only, and only with the key.
-        let key = |parallax: bool, surface_bake: bool| TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake, parallax };
+        let key = |parallax: bool, surface_bake: bool| TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake, parallax, precomputed_ref: false };
         let main = || RenderPipelineDescriptor { fragment: Some(bevy::render::render_resource::FragmentState { shader_defs: vec!["VERTEX_UVS_A".into()], ..default() }), ..default() };
         let has = |d: &RenderPipelineDescriptor| d.fragment.as_ref().unwrap().shader_defs.contains(&"TERRAIN_PARALLAX".into());
         let mut d = main();
@@ -3294,7 +3538,7 @@ mod tests {
         };
         let layers = fields("TerrainLayers");
         let names: Vec<&str> = layers.iter().map(|(n, _)| n.as_str()).collect();
-        assert_eq!(names, ["counts", "tile", "height", "parallax", "depths_low", "depths_high"], "TerrainLayersUniform's fields, in order");
+        assert_eq!(names, ["counts", "tile", "height", "parallax", "depths_low", "depths_high", "ref_luma_low", "ref_luma_high"], "TerrainLayersUniform's fields, in order");
         assert!(layers[0].1 == "vec4<u32>" && layers[1..].iter().all(|(_, t)| t == "vec4<f32>"), "{layers:?}");
         assert_eq!(TerrainLayersUniform::min_size().get(), 16 * layers.len() as u64);
         // The index table: one u32 per index of range(50..71) (the data, then every texture).
@@ -4375,7 +4619,7 @@ mod tests {
         let image = Handle::<Image>::default();
         let before = |l: &TerrainLayers| {
             let anti_tiling = l.anti_tiling && nvf_assets::terrain_sampling::repeat_valid(l.texture_repeat);
-            TerrainLayersKey { height_blend: l.height_blend, anti_tiling, surface_bake: l.surface_bake, parallax: l.parallax && !anti_tiling && !l.surface_bake && l.holds_heights() }
+            TerrainLayersKey { height_blend: l.height_blend, anti_tiling, surface_bake: l.surface_bake, parallax: l.parallax && !anti_tiling && !l.surface_bake && l.holds_heights(), precomputed_ref: false }
         };
         let features = |k: TerrainLayersKey| -> u32 { (if k.height_blend { FEATURE_HEIGHT_BLEND } else { 0 }) | (if k.anti_tiling { FEATURE_ANTI_TILING } else { 0 }) | (if k.parallax { FEATURE_PARALLAX } else { 0 }) };
         let mut seen = (0, 0);
@@ -4784,12 +5028,12 @@ mod tests {
     fn anti_tiling_selects_the_pipeline_the_feature_bit_and_the_repeat() {
         let off = TerrainLayers { count: 2, texture_repeat: 256.0, ..default() };
         let on = TerrainLayers { count: 2, texture_repeat: 256.0, anti_tiling: true, ..default() };
-        assert_eq!(TerrainLayersKey::from(&off), TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: false, parallax: false });
-        assert_eq!(TerrainLayersKey::from(&on), TerrainLayersKey { height_blend: false, anti_tiling: true, surface_bake: false, parallax: false });
+        assert_eq!(TerrainLayersKey::from(&off), TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: false, parallax: false, precomputed_ref: false });
+        assert_eq!(TerrainLayersKey::from(&on), TerrainLayersKey { height_blend: false, anti_tiling: true, surface_bake: false, parallax: false, precomputed_ref: false });
         assert_eq!((TerrainLayersUniform::from(&off).counts.w, TerrainLayersUniform::from(&on).counts.w), (0, FEATURE_ANTI_TILING));
         let both = TerrainLayers { height_blend: true, ..on.clone() };
         assert_eq!(TerrainLayersUniform::from(&both).counts.w, FEATURE_HEIGHT_BLEND | FEATURE_ANTI_TILING);
-        assert_eq!(TerrainLayersKey::from(&both), TerrainLayersKey { height_blend: true, anti_tiling: true, surface_bake: false, parallax: false });
+        assert_eq!(TerrainLayersKey::from(&both), TerrainLayersKey { height_blend: true, anti_tiling: true, surface_bake: false, parallax: false, precomputed_ref: false });
         // The repeat travels in tile.y, also where the mesh carries the coordinate (tile 0),
         // and the folding (tile.x, the layer count) is as before.
         let carried = TerrainLayersUniform::from(&TerrainLayers { count: 9, texture_repeat: 300.0, anti_tiling: true, ..default() });
@@ -4806,7 +5050,7 @@ mod tests {
         // the rest); height blending's are untouched.
         let main = || RenderPipelineDescriptor { fragment: Some(bevy::render::render_resource::FragmentState { shader_defs: vec!["VERTEX_UVS_A".into()], ..default() }), ..default() };
         let mut d = main();
-        height_blend_def(&mut d, TerrainLayersKey { height_blend: false, anti_tiling: true, surface_bake: false, parallax: false });
+        height_blend_def(&mut d, TerrainLayersKey { height_blend: false, anti_tiling: true, surface_bake: false, parallax: false, precomputed_ref: false });
         assert_eq!(d.fragment.as_ref().unwrap().shader_defs.len(), 1, "height blending's switch alone decides TERRAIN_HEIGHT_BLEND");
     }
 
@@ -4947,6 +5191,68 @@ mod tests {
     /// stored they are the mesh itself; drawn finer (full, half, coarse-sided), the 17 × 17
     /// LAND vertices with every attribute's value there, and the triangles a mesh drawn as
     /// stored has (a layer's: those it paints).
+    #[test]
+    fn painting_the_base_matches_building_the_layer() {
+        for c in 0..=u8::MAX {
+            assert_eq!(srgb_to_linear(c).to_bits(), linear_channel(c).to_bits());
+        }
+        let land = hilly_land();
+        let mut alpha = vec![0.0; QUAD_SIDE * QUAD_SIDE];
+        alpha[QUAD_SIDE + 8] = 0.25;
+        alpha[9 * QUAD_SIDE + 3] = 1.0;
+        alpha[QUAD_SIDE * QUAD_SIDE - 1] = 0.5;
+        let origin = Vec2::new(8192.0, -4096.0);
+        for (subdiv, draw, _) in fine_draws() {
+            let surface = smoothed_with(&land, fnv_world::land_surface::SmoothParams { subdiv, ..Default::default() });
+            let fine = refine_quad(&alpha, drawn_sub(&surface, draw));
+            for q in 0..4 {
+                let base = quadrant_mesh_drawn(&land, &surface, q, draw, None, origin, 256.0).unwrap();
+                let layer = quadrant_mesh_drawn(&land, &surface, q, draw, Some(&fine), origin, 256.0);
+                assert_eq!(paint_base(&base, &fine), layer);
+                assert!(paint_base(&base, &vec![0.0; fine.len()]).is_none());
+                assert_eq!(base, quadrant_mesh_drawn(&land, &surface, q, draw, None, origin, 256.0).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn redrawing_folded_paint_keeps_overflow_and_can_restore_every_layer() {
+        let land = hilly_land();
+        let surface = smoothed_with(&land, fnv_world::land_surface::SmoothParams::DEFAULT);
+        let layers: Vec<_> = (0..9).map(|layer| Layer {
+            quadrant: 1, texture: Some(layer as u32), layer, base: false,
+            alpha: if layer == 2 { Vec::new() } else { vec![(2 + layer as u16, 0.8), (51, 0.25)] },
+        }).collect();
+        for tile in [256.0, 300.0] {
+            for draw in [QuadrantDraw::FULL, QuadrantDraw::HALF, QuadrantDraw::QUARTER] {
+                let expected = build_quadrant(&land, &surface, &layers, 1, draw, Vec2::ZERO, tile);
+                let mut got = prepare_quadrant(&land, &surface, &layers, 1, draw, (Vec2::ZERO, tile), true);
+                assert_eq!(got.base, expected.base);
+                assert_eq!(got.folded, expected.folded);
+                assert_eq!(got.deferred.len(), folded_layers(tile));
+                for (k, v) in &expected.layers {
+                    assert_eq!(got.layers.get(k), (*k >= folded_layers(tile)).then_some(v));
+                }
+                restore_layers(got.base.as_ref().unwrap(), &mut got.layers, got.deferred);
+                assert_eq!(got.layers, expected.layers);
+            }
+        }
+    }
+
+    #[test]
+    fn opacity_tables_match_the_stored_triangles_at_every_vertex() {
+        let grid: Vec<_> = (0..QUAD_SIDE * QUAD_SIDE).map(|k| (k * 83 % 257) as f32 / 256.0).collect();
+        for sub in [1, 2, 3, 4] {
+            let qs = quad_side(sub);
+            let refined = refine_quad(&grid, sub);
+            assert_eq!(refined.len(), qs * qs);
+            for (v, &sample) in refined.iter().enumerate() {
+                let expected: f32 = stored_weights(v / qs, v % qs, sub, QUAD_SIDE).iter().map(|&(k, w)| w * grid[k]).sum();
+                assert_eq!(sample.to_bits(), expected.to_bits());
+            }
+        }
+    }
+
     #[test]
     fn land_resolution_copies_keep_the_land_vertices() {
         use bevy::mesh::VertexAttributeValues as V;
@@ -5097,7 +5403,7 @@ mod tests {
     }
 
     /// A 4x4 BC1 DDS header and one block (terrain_surface.rs tests' synthetic texture).
-    fn synthetic_dds() -> Vec<u8> {
+    pub(crate) fn synthetic_dds() -> Vec<u8> {
         let mut dds = vec![0u8; 136];
         dds[..4].copy_from_slice(b"DDS ");
         for (at, value) in [(4, 124u32), (8, 0x1007), (12, 4), (16, 4), (28, 1), (76, 32), (80, 4), (108, 0x1000)] { dds[at..at + 4].copy_from_slice(&value.to_le_bytes()); }
@@ -5488,15 +5794,63 @@ mod tests {
             app.world_mut().run_system_once(crate::terrain_surface::refresh_captures).unwrap();
         };
         let (features, key, plain_layer, repeat) = state(&app);
-        assert_eq!((features, key, plain_layer, repeat), (default(), TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: true, parallax: false }, true, 0.0), "both off at the start");
+        assert_eq!((features, key, plain_layer, repeat), (default(), TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: true, parallax: false, precomputed_ref: false }, true, 0.0), "both off at the start");
         switch(&mut app, true);
         let (features, key, plain_layer, repeat) = state(&app);
         assert_eq!(features, nvf_assets::nif_surface_blend::DetailFeatures { height_blend: Some(height_blend_params().uniform()), anti_tiling: true, overflow_anti_tiling: 0b10, repeat: 256.0 });
-        assert_eq!(key, TerrainLayersKey { height_blend: true, anti_tiling: true, surface_bake: true, parallax: false }, "the folded copy bakes with the near draw's pipeline switches");
+        assert_eq!(key, TerrainLayersKey { height_blend: true, anti_tiling: true, surface_bake: true, parallax: false, precomputed_ref: false }, "the folded copy bakes with the near draw's pipeline switches");
         assert!(!plain_layer && repeat == 256.0, "the layer's copy reads anti-tiled at the near draw's repeat");
         switch(&mut app, false);
         let (features, key, plain_layer, repeat) = state(&app);
-        assert_eq!((features, key, plain_layer, repeat), (default(), TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: true, parallax: false }, true, 0.0), "and back");
+        assert_eq!((features, key, plain_layer, repeat), (default(), TerrainLayersKey { height_blend: false, anti_tiling: false, surface_bake: true, parallax: false, precomputed_ref: false }, true, 0.0), "and back");
+    }
+
+    #[test]
+    fn coarsest_mip_luma_matches_srgb_and_linear_last_mip() {
+        use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+        // 2x2 mip 0 (ignored) + 1x1 mip 1 with sRGB (186, 186, 186) -> ~0.491 linear.
+        let data = vec![0u8; 2 * 2 * 4];
+        let mut img = Image::new(
+            Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            data,
+            TextureFormat::Rgba8UnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        img.data.as_mut().unwrap().extend_from_slice(&[186, 186, 186, 255]);
+        img.texture_descriptor.mip_level_count = 2;
+        let luma = coarsest_mip_luma(&img).expect("sRGB mip chain");
+        let expected = ((186.0f32 / 255.0 + 0.055) / 1.055).powf(2.4);
+        assert!((luma - expected).abs() < 1e-5, "{luma} vs {expected}");
+        // Single-mip 2x2 linear image: bilinear at (0.5, 0.5) averages all 4 pixels.
+        let img2 = Image::new(
+            Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255],
+            TextureFormat::Rgba8Unorm,
+            RenderAssetUsages::default(),
+        );
+        let luma2 = coarsest_mip_luma(&img2).expect("2x2 linear");
+        // Average RGB = (0.5, 0.5, 0.5) -> Rec.709 luma = 0.5.
+        assert!((luma2 - 0.5).abs() < 1e-5, "{luma2}");
+        // BC7 returns None so material falls back to GPU mip fetch.
+        let bc7 = Image::new(
+            Extent3d { width: 4, height: 4, depth_or_array_layers: 1 },
+            TextureDimension::D2,
+            vec![0u8; 16],
+            TextureFormat::Bc7RgbaUnormSrgb,
+            RenderAssetUsages::default(),
+        );
+        assert_eq!(coarsest_mip_luma(&bc7), None);
+        // Uniform carries precomputed lumas and key enables precomputed_ref when available.
+        let l = TerrainLayers {
+            count: 2, height_blend: true, anti_tiling: true, texture_repeat: 256.0,
+            ref_lumas: [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7], precomputed_refs: true, ..default()
+        };
+        let u = TerrainLayersUniform::from(&l);
+        assert_eq!(u.ref_luma_low, Vec4::new(0.2, 0.3, 0.4, 0.5));
+        assert_eq!(u.ref_luma_high, Vec4::new(0.6, 0.7, 0.1, 0.0));
+        assert!(TerrainLayersKey::from(&l).precomputed_ref);
     }
 
     /// [design] Round 10a review, second round (P3): a quadrant captured (blend turned on,

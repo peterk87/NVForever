@@ -51,7 +51,8 @@ use crate::PlaySet;
 use bevy::prelude::*;
 use fnv_game::Game;
 use fnv_sim::FormId;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 /// Seconds between two tellings of a talk that lasts, and after which one not heard
 /// again is forgotten.
@@ -84,11 +85,23 @@ impl Default for TalkGuard {
     }
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopTalkSet;
+
 pub struct CoopTalkPlugin;
 
 impl Plugin for CoopTalkPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<TalkGuard>().add_systems(Update, share.in_set(PlaySet::Ui));
+        app.init_resource::<TalkGuard>().add_systems(Update, share.in_set(PlaySet::Ui).in_set(CoopTalkSet));
+        nvf_assets::gate_set(app, Update, CoopTalkSet, |guard: Res<TalkGuard>, tables: Option<Res<crate::coop_tables::Tables>>, mut was: Local<bool>| {
+            let on = crate::coop_tables::Tables::in_session(tables.as_deref())
+                || !guard.heard.is_empty()
+                || !guard.talkers.is_empty()
+                || guard.began.is_some();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 

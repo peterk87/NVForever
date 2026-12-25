@@ -46,13 +46,29 @@ use std::sync::{Condvar, Mutex, PoisonError};
 pub const KEEP_RUNS: u32 = 30;
 /// Only pipelines asked for in the last this many runs are built ahead from the start of a
 /// run; the rest stay listed (kept in the file, and matched when the game asks for one) but
-/// are not built unasked. The list covers every place and setting of up to [`KEEP_RUNS`]
-/// runs, and building all of it on every launch would keep cores busy behind gameplay and
-/// hold driver memory for pipelines this run never asks for (review of #3079).
-pub const REBUILD_RUNS: u32 = 3;
+/// are not built unasked. Raised from 3 to 24 (below `KEEP_RUNS`) so exploring different
+/// areas across sessions does not age out Mojave pipeline variants and reintroduce mid-play
+/// shader compilation hitches (`NVF_PIPELINE_PREWARM_ALL=0` reverts to 3 / 768).
+pub const REBUILD_RUNS: u32 = 24;
 /// At most this many listed pipelines are built ahead in one run, the most recently asked
-/// first [a Novac start with 12 s of play asked about 260, observed 2026-11-19].
-pub const MAX_REBUILT: usize = 768;
+/// first (raised from 768 to 2048 so full Mojave manifests >800 pipelines fit without drop).
+pub const MAX_REBUILT: usize = 2048;
+
+const LEGACY_REBUILD_RUNS: u32 = 3;
+const LEGACY_MAX_REBUILT: usize = 768;
+
+/// NVForever: whether aggressive pipeline manifest prewarming is enabled (default on;
+/// `NVF_PIPELINE_PREWARM_ALL=0` reverts manifest age/count caps, list pool size, and feed cap).
+pub(crate) fn nvf_pipeline_prewarm_all() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_PIPELINE_PREWARM_ALL")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
+}
 /// The file is cut to this size, the pipelines asked longest ago first.
 pub const MAX_BYTES: usize = 512 << 20;
 /// Times an entry waits for its shaders' imports before it is given up for this run.
@@ -571,14 +587,19 @@ impl PipelineManifest {
         // Built ahead: those asked in the last REBUILD_RUNS runs, at most MAX_REBUILT, the
         // latest run's first, each run's in the order they were asked (`order` counts within
         // one run, so sorting by it alone would interleave the runs).
+        let (rebuild_runs, max_rebuilt) = if nvf_pipeline_prewarm_all() {
+            (REBUILD_RUNS, MAX_REBUILT)
+        } else {
+            (LEGACY_REBUILD_RUNS, LEGACY_MAX_REBUILT)
+        };
         let last_run = |e: &Arc<Entry>| lock(&e.meta).last_run;
-        loaded.retain(|e| this_run.saturating_sub(last_run(e)) <= REBUILD_RUNS);
+        loaded.retain(|e| this_run.saturating_sub(last_run(e)) <= rebuild_runs);
         // The cap after the partition: the ordinary recipes built ahead are those a list without
         // any that trace rays would build (the latest MAX_REBUILT); those that trace rays take
         // only what room the ordinary ones leave, so they never displace one.
         let (mut rays, mut plain): (Vec<_>, Vec<_>) = loaded.into_iter().partition(|e| e.recipe.needs_ray_queries());
         plain.sort_by_key(|e| e.queue_key());
-        plain.truncate(MAX_REBUILT);
+        plain.truncate(max_rebuilt);
         rays.sort_by_key(|e| e.queue_key());
         rays.truncate((MAX_REBUILT - plain.len()).max(RAY_RESERVE));
         {

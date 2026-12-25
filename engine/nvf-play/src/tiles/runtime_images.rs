@@ -28,7 +28,7 @@ use super::draw::{Look, Piece, Source};
 use crate::interface::SizedPicture;
 use fnv_ui::{TileId, Ui, Value};
 use bevy::prelude::*;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// The `filename` prefix of a runtime picture [design: see the module notes].
 pub const PREFIX: &str = "nvf:";

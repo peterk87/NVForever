@@ -412,9 +412,13 @@ fn post(c: vec3<f32>, world_position: vec3<f32>, frag: vec2<f32>) -> vec3<f32> {
 // The frame behind a fragment: the view transmission texture at its pixel (the main pass's
 // own region under an upscaler; as nif_material.wesl `transmission_uv`).
 @if(!NVF_PHYSICAL_PBR) fn behind(frag: vec2<f32>) -> vec3<f32> {
+    let dim = textureDimensions(view_transmission_texture);
+    if dim.x <= 1u {
+        return vec3<f32>(0.0);
+    }
     let lo = view.main_pass_viewport.xy + 0.5;
     let hi = view.main_pass_viewport.xy + view.main_pass_viewport.zw - 0.5;
-    let uv = clamp(frag, lo, hi) / vec2<f32>(textureDimensions(view_transmission_texture));
+    let uv = clamp(frag, lo, hi) / vec2<f32>(dim);
     return textureSampleLevel(view_transmission_texture, view_transmission_sampler, uv, 0.0).rgb;
 }
 

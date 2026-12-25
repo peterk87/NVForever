@@ -8,11 +8,11 @@
 //!   of the line in order ([`voice_line`]).
 //! - **A Sound note** names a sound (SNAM, a SOUN) [documented: GECK wiki GetNoteSound].
 
+use fnv_sim::form::FormMap;
 use crate::cond::{Cmp, Condition, Operand, RunOn};
 use crate::data::{GameData, InfoDef};
 use fnv_script::vm::{ArgValue, Value};
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// GetIsID's condition function index (opcode 0x1048 less 0x1000) [documented: the
 /// function catalogue, `functions::mod` table].
@@ -73,7 +73,7 @@ fn is_id(c: &Condition) -> Option<FormId> {
 /// JacobstownAudioLog01, whose topic is GREETING and whose line is the one with
 /// `GetIsID JacobstownSurvivor`; observed, holotapes.md §2]. The line's other conditions
 /// are not tested: the speaker is not in the world.
-pub fn voice_line(lines: &[FormId], infos: &HashMap<FormId, InfoDef>, speaker: FormId) -> Option<FormId> {
+pub fn voice_line(lines: &[FormId], infos: &FormMap<InfoDef>, speaker: FormId) -> Option<FormId> {
     let defs = || lines.iter().filter_map(|i| infos.get(i).map(|d| (*i, d)));
     defs().find(|(_, d)| names(d, speaker)).or_else(|| defs().find(|(_, d)| !names_any(d))).or_else(|| defs().next()).map(|(i, _)| i)
 }
@@ -88,7 +88,7 @@ mod tests {
 
     #[test]
     fn the_line_naming_the_speaker_wins() {
-        let mut infos = HashMap::new();
+        let mut infos = FormMap::default();
         infos.insert(FormId(1), InfoDef { conditions: vec![is_id_cond(0x50)], ..Default::default() });
         infos.insert(FormId(2), InfoDef::default());
         infos.insert(FormId(3), InfoDef { conditions: vec![is_id_cond(0x60)], ..Default::default() });
@@ -102,7 +102,7 @@ mod tests {
 
     #[test]
     fn a_topic_of_one_line_plays_it() {
-        let mut infos = HashMap::new();
+        let mut infos = FormMap::default();
         infos.insert(FormId(7), InfoDef { quest: Some(FormId(9)), ..Default::default() });
         assert_eq!(voice_line(&[FormId(7)], &infos, FormId(0x50)), Some(FormId(7)));
         // A lone line fixed to someone else still plays.

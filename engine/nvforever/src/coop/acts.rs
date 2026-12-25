@@ -388,7 +388,7 @@ pub(super) fn remote_limps(time: Res<Time>, coop: Res<Coop>, limps: Option<ResMu
     // One told no more does not limp on ([`STATE_LOST`]).
     let t = time.elapsed_secs();
     let on = |(on, at): (bool, f32)| on && t - at <= STATE_LOST;
-    let npcs = coop.npc_limps.iter().filter(|(r, _)| coop.npcs.contains_key(r)).map(|(&r, &told)| (r, on(told)));
+    let npcs = coop.npc_limps.iter().filter(|(r, _)| coop.npcs.contains_key(*r)).map(|(&r, &told)| (r, on(told)));
     let players = coop.peers.iter().filter_map(|(&id, p)| Some((id, p, on(p.limps?)))).flat_map(|(id, p, on)| p.references(id).map(move |r| (r, on)));
     let now: HashMap<u32, bool> = npcs.chain(players).collect();
     if limps.0 != now {

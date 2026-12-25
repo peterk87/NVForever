@@ -637,7 +637,7 @@ struct MenusWritten {
     /// start menu's.
     sizes: [menus::SizesWritten; 4],
     /// [design] Each fallback reason is warned once per session, including after reopen.
-    fallbacks: std::collections::HashSet<String>,
+    fallbacks: bevy::platform::collections::HashSet<String>,
 }
 
 impl MenusWritten {
@@ -1240,65 +1240,134 @@ impl Plugin for TilesPlugin {
             .init_resource::<dialog_menu::DialogTiles>()
             .init_resource::<dialog_menu::SharedWritten>()
             // T15b: after the tutorial menu's keys, in the scripts' chain, before they run.
-            .add_systems(Update, write_tutorial.in_set(crate::ScriptStep::Tutorial).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
+            .add_systems(Update, write_tutorial.in_set(crate::ScriptStep::Tutorial).in_set(MenuTilesTutorialSet).after(crate::tutorial_menu::keys).before(crate::script::run_scripts))
             .add_systems(Update, write.in_set(TilesWriteSet).after(PlaySet::Physics).after(crate::compass::place).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
             // T15c: the container menu's state for this frame's input.
-            .add_systems(Update, write_container.after(write).before(input::feed))
-            .add_systems(Update, barter_menu::write_system.after(write).before(input::feed))
-            .add_systems(Update, recipe_menu::write_system.after(write).before(input::feed))
-            .add_systems(Update, repair_services_menu::write_system.after(write).before(input::feed))
+            .add_systems(Update, write_container.in_set(MenuTilesPreSet).after(write).before(input::feed))
+            .add_systems(Update, barter_menu::write_system.in_set(MenuTilesPreSet).after(write).before(input::feed))
+            .add_systems(Update, recipe_menu::write_system.in_set(MenuTilesPreSet).after(write).before(input::feed))
+            .add_systems(Update, repair_services_menu::write_system.in_set(MenuTilesPreSet).after(write).before(input::feed))
             // [design] The trait and tag-skill lists, likewise.
-            .add_systems(Update, trait_menu::write_system.after(write).before(input::feed))
-            .add_systems(Update, selection_menu::write_system::<{ fnv_game::game::menus::TAG_SKILLS }>.after(write).before(input::feed))
+            .add_systems(Update, trait_menu::write_system.in_set(MenuTilesPreSet).after(write).before(input::feed))
+            .add_systems(Update, selection_menu::write_system::<{ fnv_game::game::menus::TAG_SKILLS }>.in_set(MenuTilesPreSet).after(write).before(input::feed))
             // T8: the pointer and keys after the engine's writes, before scripts (§4.1 step 1).
             .add_systems(Update, input::feed.after(write).after(crate::menu::WheelHoldSet).before(PlaySet::Activation))
             .add_systems(Update, global_image_metrics::update_globals.after(PlaySet::Scripts).before(update))
-            .add_systems(Update, local_map_service::system.after(PlaySet::Scripts).before(update))
+            .add_systems(Update, local_map_service::system.in_set(LocalMapServiceSet).after(PlaySet::Scripts).before(update))
             .add_systems(Update, update.after(PlaySet::Scripts).before(PlaySet::Ui))
             .add_systems(Update, projected_ui::reconcile.after(update).before(PlaySet::Ui))
-            .add_systems(Update, repair_services_menu::after_update.after(update).before(PlaySet::Ui))
+            .add_systems(Update, repair_services_menu::after_update.in_set(MenuTilesPostSet).after(update).before(PlaySet::Ui))
             // The Pip-Boy's STATS page: written after the tile input and before the scripts;
             // again after its keys and decided before the frame and the tile drawing read it.
-            .add_systems(Update, stats_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, stats_menu::write.after(stats_menu::feed).before(PlaySet::Activation))
-            .add_systems(Update, stats_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
+            .add_systems(Update, stats_menu::feed.in_set(PipBoyTilesPreSet).after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
+            .add_systems(Update, stats_menu::write.in_set(PipBoyTilesPreSet).after(stats_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, stats_menu::settle.in_set(PlaySet::Ui).in_set(PipBoyTilesUiSet).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's ITEMS page, in the same three steps; its model's keys and commands
             // have run by `prepare`, the first system after them in the Pip-Boy's chain.
-            .add_systems(Update, inventory_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, inventory_menu::write.after(inventory_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
-            .add_systems(Update, inventory_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
+            .add_systems(Update, inventory_menu::feed.in_set(PipBoyTilesPreSet).after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
+            .add_systems(Update, inventory_menu::write.in_set(PipBoyTilesPreSet).after(inventory_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
+            .add_systems(Update, inventory_menu::settle.in_set(PlaySet::Ui).in_set(PipBoyTilesUiSet).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's DATA page, in the same three steps; its preparation (the model's keys,
             // the acts, what it shows) is `data::prepare`, before the decision and the frame.
-            .add_systems(Update, map_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, map_menu::write.after(map_menu::feed).before(PlaySet::Activation))
+            .add_systems(Update, map_menu::feed.in_set(PipBoyTilesPreSet).after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
+            .add_systems(Update, map_menu::write.in_set(PipBoyTilesPreSet).after(map_menu::feed).before(PlaySet::Activation))
             // The Local Map's outline as its runtime picture, before the decision writes its name.
-            .add_systems(Update, map_menu::give_outline.in_set(PlaySet::Ui).after(crate::pipboy::data::prepare).before(map_menu::settle))
-            .add_systems(Update, map_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::data::prepare).before(crate::pipboy::frame::draw))
+            .add_systems(Update, map_menu::give_outline.in_set(PlaySet::Ui).in_set(PipBoyTilesUiSet).after(crate::pipboy::data::prepare).before(map_menu::settle))
+            .add_systems(Update, map_menu::settle.in_set(PlaySet::Ui).in_set(PipBoyTilesUiSet).after(crate::pipboy::data::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's repair page, in the same three steps; its model's keys have run by
             // `prepare`, in the Pip-Boy's chain.
-            .add_systems(Update, repair_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, repair_menu::write_system.after(repair_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
-            .add_systems(Update, repair_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
+            .add_systems(Update, repair_menu::feed.in_set(PipBoyTilesPreSet).after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
+            .add_systems(Update, repair_menu::write_system.in_set(PipBoyTilesPreSet).after(repair_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
+            .add_systems(Update, repair_menu::settle.in_set(PlaySet::Ui).in_set(PipBoyTilesUiSet).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The Pip-Boy's weapon mod menu, in the same three steps; its model's keys have run
             // by `prepare`, in the Pip-Boy's chain.
-            .add_systems(Update, item_mod_menu::feed.after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
-            .add_systems(Update, item_mod_menu::write_system.after(item_mod_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
-            .add_systems(Update, item_mod_menu::settle.in_set(PlaySet::Ui).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
+            .add_systems(Update, item_mod_menu::feed.in_set(PipBoyTilesPreSet).after(input::feed).after(crate::pipboy::PointerSet).before(PlaySet::Activation))
+            .add_systems(Update, item_mod_menu::write_system.in_set(PipBoyTilesPreSet).after(item_mod_menu::feed).before(PlaySet::Activation).after(crate::combat::ShotsLeaveSpace))
+            .add_systems(Update, item_mod_menu::settle.in_set(PlaySet::Ui).in_set(PipBoyTilesUiSet).after(crate::pipboy::stats::prepare).before(crate::pipboy::frame::draw))
             // The dialogue menu (`dialog_menu`): what the model says, at each of the runtime's
             // transitions and before the frame's scripts; then what they left measured and
             // placed, worked out by `update`, and what can be hit as it is then drawn.
             .add_systems(Update, dialog_menu::install_hook.after(PlaySet::Physics).before(PlaySet::Activation))
-            .add_systems(Update, dialog_menu::publish_system.in_set(crate::ScriptStep::Dialogue).after(crate::dialogue::input).before(crate::script::run_scripts))
-            .add_systems(Update, dialog_menu::write_system.after(PlaySet::Scripts).before(update))
-            .add_systems(Update, dialog_menu::snapshot_system.after(update).before(PlaySet::Ui))
+            .add_systems(Update, dialog_menu::publish_system.in_set(crate::ScriptStep::Dialogue).in_set(DialogTilesPreSet).after(crate::dialogue::input).before(crate::script::run_scripts))
+            .add_systems(Update, dialog_menu::write_system.in_set(DialogTilesPostSet).after(PlaySet::Scripts).before(update))
+            .add_systems(Update, dialog_menu::snapshot_system.in_set(DialogTilesPostSet).after(update).before(PlaySet::Ui))
             // The classic VATS screen (`vats_menu`): after the mode's work for the frame and
             // the scripts, built, written and worked out by `update` before it is drawn.
-            .add_systems(Update, vats_menu::write_system.after(PlaySet::Scripts).after(crate::vats_mode::VatsUpdate).before(update))
+            .add_systems(Update, vats_menu::write_system.in_set(VatsTilesSet).after(PlaySet::Scripts).after(crate::vats_mode::VatsUpdate).before(update))
             // After the character menus' sync, so the trait menu's decision reads this frame's.
             .add_systems(Update, (draw::draw, draw::scroll, model::animate).chain().in_set(PlaySet::Ui).after(crate::pipboy::frame::draw).after(crate::chargen::ChargenSet))
             .add_systems(Update, projected_ui::draw.in_set(PlaySet::Ui).after(draw::draw))
             .add_systems(PostUpdate, vanilla::hide_hand_built.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+        nvf_assets::gate_set(app, Update, MenuTilesPreSet, menu_tiles_active);
+        nvf_assets::gate_set(app, Update, MenuTilesTutorialSet, menu_tiles_active);
+        nvf_assets::gate_set(app, Update, MenuTilesPostSet, menu_tiles_active);
+        nvf_assets::gate_set(app, Update, LocalMapServiceSet, |s: Res<local_map_service::LocalMapService>| s.has_work());
+        nvf_assets::gate_set(app, Update, PipBoyTilesPreSet, crate::pipboy::pipboy_shown_or_was);
+        nvf_assets::gate_set(app, Update, PipBoyTilesUiSet, crate::pipboy::pipboy_shown_or_was);
+        nvf_assets::gate_set(app, Update, DialogTilesPreSet, dialog_tiles_active);
+        nvf_assets::gate_set(app, Update, DialogTilesPostSet, dialog_tiles_active);
+        nvf_assets::gate_set(app, Update, VatsTilesSet, vats_tiles_active);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MenuTilesPreSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MenuTilesTutorialSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MenuTilesPostSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct LocalMapServiceSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PipBoyTilesPreSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct PipBoyTilesUiSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DialogTilesPreSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DialogTilesPostSet;
+
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct VatsTilesSet;
+
+fn menu_tiles_active(
+    state: Option<Res<State<crate::PlayState>>>,
+    script: Option<Res<ScriptState>>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = state.is_none_or(|s| *s.get() == crate::PlayState::Menu)
+        || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.menu.is_some());
+    let run = on || *was;
+    *was = on;
+    run
+}
+
+fn dialog_tiles_active(
+    state: Option<Res<State<crate::PlayState>>>,
+    menu: Option<Res<crate::dialogue_menu::DialogueMenu>>,
+    script: Option<Res<ScriptState>>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = state.is_none_or(|s| *s.get() == crate::PlayState::Dialogue)
+        || menu.is_some_and(|m| m.view.is_some())
+        || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.dialogue.is_some());
+    let run = on || *was;
+    *was = on;
+    run
+}
+
+fn vats_tiles_active(vats: Option<Res<crate::vats_mode::VatsMode>>, mut was: Local<bool>) -> bool {
+    let on = vats.is_none_or(|v| v.phase != crate::vats_mode::Phase::Off);
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 /// Lean authored-input Apps still use the real production writer, including its

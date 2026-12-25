@@ -57,6 +57,7 @@
 //!   and in whole units, they stepped while the player turned or the actors walked,
 //!   where the original's glide, the owner's play of 2026-10-29].
 
+use fnv_sim::form::{FormMap, FormSet};
 use fnv_extender::traits::*;
 use crate::hud::{CompassMarks, CompassTicks, COMPASS_HEADING, STRIP};
 use fnv_game::quest_targets::{DoorGraph, Place as QuestPlace};
@@ -265,7 +266,7 @@ pub struct CompassAlpha(pub Vec<f32>);
 
 /// The newly dead the compass has seen: since when, and whether the crosshair has been
 /// on them (the Recently Dead tweak) [design: docs/design/tweaks.md].
-type DeadSeen = std::collections::HashMap<u32, (f32, bool)>;
+type DeadSeen = bevy::platform::collections::HashMap<u32, (f32, bool)>;
 
 /// How faint an actor's pip at the sneak range's end gets (the tweak) [design].
 const FARTHEST_PIP: f32 = 0.25;
@@ -405,10 +406,19 @@ pub(crate) fn discover(state: Option<ResMut<DataState>>, mut script: Option<ResM
 /// The NPCs and creatures of the loaded cells (and those a script moved in), and every
 /// actor with a moving body (`PhysState::npcs`), with their feet: the body's or the
 /// reference's place.
-pub(crate) fn actors_near(g: &fnv_game::Game, bodies: &std::collections::HashMap<u32, [f32; 3]>) -> Vec<(FormId, [f32; 3])> {
+pub(crate) fn actors_near(g: &fnv_game::Game, bodies: &bevy::platform::collections::HashMap<u32, [f32; 3]>) -> Vec<(FormId, [f32; 3])> {
     let placed = g.world.placed;
-    let is_actor = |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
-    let listed = g.loaded_cells.iter().filter_map(|c| placed.by_cell.get(c)).flatten().copied().chain(g.moved.iter().copied()).filter(is_actor);
+    let is_actor = move |r: &FormId| placed.get(*r).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"));
+    let cell_actors = g.loaded_cells.iter().flat_map(move |c| {
+        let (fast, slow) = match placed.fast_actors_in_cell(*c) {
+            Some(actors) => (Some(actors.iter().copied()), None),
+            None => (None, placed.by_cell.get(c).map(|v| v.iter().copied())),
+        };
+        fast.into_iter().flatten().chain(slow.into_iter().flatten().filter(is_actor))
+    });
+    let mut moved = Vec::new();
+    g.moved_in_cells(&g.loaded_cells, &mut moved);
+    let listed = cell_actors.chain(moved.into_iter().filter(is_actor));
     let walking = bodies.keys().map(|&id| FormId(id));
     chosen(listed, walking, |r| g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)))
         .into_iter()
@@ -507,7 +517,7 @@ fn gather(
     let heading = control.as_deref().map_or(player.heading, |c| c.view_heading(player.heading)).to_degrees();
     let feet = player.feet;
     let here = [feet[0], feet[1]];
-    let bodies: std::collections::HashMap<u32, [f32; 3]> = phys.npcs.iter().map(|(&id, b)| (id, b.ch.feet)).collect();
+    let bodies: bevy::platform::collections::HashMap<u32, [f32; 3]> = phys.npcs.iter().map(|(&id, b)| (id, b.ch.feet)).collect();
     // Every mark in range, and the kinds of those in the compass's window now (the log).
     let mut found_near: Vec<Near> = Vec::new();
     let mut marks: Vec<Mark> = Vec::new();
@@ -807,7 +817,7 @@ pub(crate) fn place(
 /// door, or `None` for the target itself, and where. Keyed by the check, not by the
 /// target: two objectives may mark one reference, one ignoring locks and one not, at
 /// two doors.
-type PlacesLogged = std::collections::HashMap<(u32, i32, usize), (Option<FormId>, [f32; 3])>;
+type PlacesLogged = bevy::platform::collections::HashMap<(u32, i32, usize), (Option<FormId>, [f32; 3])>;
 
 /// Whether target check `key`'s mark place is new: never logged, at another door, or
 /// moved more than [`PLACE_LOG_STEP`]; then it is noted as logged.
@@ -825,7 +835,7 @@ fn place_moved(logged: &mut PlacesLogged, key: (u32, i32, usize), door: Option<F
 #[derive(Default)]
 struct QuestDoorCache {
     serial: (u64, u64, u64),
-    routes: std::collections::HashMap<(QuestPlace, QuestPlace, bool), Option<FormId>>,
+    routes: bevy::platform::collections::HashMap<(QuestPlace, QuestPlace, bool), Option<FormId>>,
 }
 
 impl QuestDoorCache {
@@ -839,7 +849,7 @@ impl QuestDoorCache {
 
 /// A number that changes when the set of destroyed references does (their count and an
 /// order-free mix of their numbers).
-fn destroyed_stamp(destroyed: &std::collections::HashSet<FormId>) -> u64 {
+fn destroyed_stamp(destroyed: &FormSet) -> u64 {
     destroyed.iter().fold(destroyed.len() as u64, |acc, r| acc ^ u64::from(r.0).wrapping_mul(0x9E37_79B9_7F4A_7C15))
 }
 
@@ -851,11 +861,11 @@ fn destroyed_stamp(destroyed: &std::collections::HashSet<FormId>) -> u64 {
 #[allow(clippy::too_many_arguments)]
 fn quest_mark_at(
     sim: &SimState,
-    bounds: Option<&std::collections::HashMap<FormId, [i16; 6]>>,
-    destroyed: &std::collections::HashSet<FormId>,
+    bounds: Option<&FormMap<[i16; 6]>>,
+    destroyed: &FormSet,
     loc: &Location,
     graph: &DoorGraph,
-    routes: &mut std::collections::HashMap<(QuestPlace, QuestPlace, bool), Option<FormId>>,
+    routes: &mut bevy::platform::collections::HashMap<(QuestPlace, QuestPlace, bool), Option<FormId>>,
     target: FormId,
     at: Option<(FormId, [f32; 3])>,
     ignores_locks: bool,
@@ -888,7 +898,7 @@ fn quest_mark_at(
 /// bounds as far off the doorway: one leaf of a double gate, an opening animation's reach,
 /// an invisible door. Judged as the door was placed, which the spot belongs to, so a door
 /// a script moves keeps the answer.
-pub(crate) fn door_stand(sim: &SimState, bounds: Option<&std::collections::HashMap<FormId, [i16; 6]>>, door: FormId) -> Option<[f32; 3]> {
+pub(crate) fn door_stand(sim: &SimState, bounds: Option<&FormMap<[i16; 6]>>, door: FormId) -> Option<[f32; 3]> {
     let (now, placed) = (sim.world.peek(door), sim.refs.get(door));
     let (base, pos, rot) = now.map(|s| (s.base, s.pos, s.rot)).or_else(|| placed.map(|d| (d.base, d.pos, d.rot)))?;
     let scale = now.and_then(|s| s.scale).or_else(|| placed.and_then(|d| d.scale)).unwrap_or(1.0);
@@ -1068,14 +1078,23 @@ fn draw(
     let fade_left = tweaks.as_ref().is_some_and(|t| t.compass_fade_left);
     if !fade_left && !alpha_changed && !fresh && spawned.0.len() == view.0.len() && spawned.0.iter().zip(&view.0).all(|(a, b)| a.0 == b.0) {
         for (&(mark, entity, bar), &(_, x)) in spawned.0.iter().zip(&view.0) {
+            // Quantize to 0.5 HUD units (~0.56 px at 1080p, below integer-pixel layout
+            // rounding) and guard writes so sub-pixel NPC motion does not dirty UI layout
+            // every frame.
             let picture = image_of(mark).is_some();
-            let left = mark_left(mark, x, picture, sharp);
+            let left = (mark_left(mark, x, picture, sharp) * 2.0).round() * 0.5;
+            let want = u(left);
             if let Ok(mut node) = nodes.get_mut(entity) {
-                node.left = u(left);
+                if node.left != want {
+                    node.left = want;
+                }
             }
             if let Some((r, bar)) = bar {
+                let want_bar = u((rise_bar_at(left, r, mark, sharp && picture).0 * 2.0).round() * 0.5);
                 if let Ok(mut node) = nodes.get_mut(bar) {
-                    node.left = u(rise_bar_at(left, r, mark, sharp && picture).0);
+                    if node.left != want_bar {
+                        node.left = want_bar;
+                    }
                 }
             }
         }
@@ -1380,7 +1399,7 @@ pub(crate) mod tests {
 
     /// The mark of the target behind that door, whose model's bounds are `bounds`.
     fn mark_through_the_door(sim: &SimState, bounds: Option<[i16; 6]>) -> [f32; 3] {
-        let bounds: std::collections::HashMap<_, _> = bounds.map(|b| (FormId(0x100), b)).into_iter().collect();
+        let bounds: FormMap<_> = bounds.map(|b| (FormId(0x100), b)).into_iter().collect();
         let loc = Location { world: 0x40, interior: None };
         let (pos, door) = quest_mark_at(sim, Some(&bounds), &Default::default(), &loc, &DoorGraph::build(sim.refs), &mut Default::default(), FormId(0x30), None, false).unwrap();
         assert_eq!(door, Some(FormId(0x10)));
@@ -1427,7 +1446,7 @@ pub(crate) mod tests {
         sim.world.get(FormId(0x10)).unwrap().pos = [1000.0, 3050.0, 64.0];
         assert_eq!(mark_through_the_door(&sim, reach), [1000.0, 3050.0, 64.0]);
         // No way back: 0x30 leads nowhere.
-        let bounds: std::collections::HashMap<_, _> = reach.map(|b| (FormId(0x100), b)).into_iter().collect();
+        let bounds: FormMap<_> = reach.map(|b| (FormId(0x100), b)).into_iter().collect();
         assert_eq!(door_stand(&sim, Some(&bounds), FormId(0x30)), Some([0.0; 3]));
     }
 
@@ -1463,7 +1482,7 @@ pub(crate) mod tests {
         assert!(cache.routes.is_empty());
         // A door destroyed or restored clears them as well.
         cache.routes.insert(key, Some(FormId(0x30)));
-        let one: std::collections::HashSet<FormId> = [FormId(0x133881)].into_iter().collect();
+        let one: FormSet = [FormId(0x133881)].into_iter().collect();
         cache.sync_serial((2, 2, destroyed_stamp(&one)));
         assert!(cache.routes.is_empty());
         cache.routes.insert(key, Some(FormId(0x30)));

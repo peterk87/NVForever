@@ -26,6 +26,7 @@
 //!   flying off as small physics bodies (`fnv_phys::gore`) owned by the corpse, so
 //!   activating one searches it.
 
+use fnv_sim::form::{FormMap, FormSet};
 use bevy::light::NotShadowCaster;
 use bevy::math::Affine3A;
 use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
@@ -42,7 +43,8 @@ use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
 use nvf_play::sfx::{PlaySound, Sfx};
 use nvf_play::{space, RefVisual};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::limbs::{ActorRig, LimbRig};
@@ -167,11 +169,79 @@ impl Plugin for DismemberPlugin {
                     .run_if(resource_exists::<Combat>)
                     .run_if(resource_exists::<PhysState>),
             )
+            .init_resource::<GoreAhead>()
+            .add_systems(
+                Update,
+                bevy::ecs::schedule::nvf_only_if(
+                    gore_ahead_on(),
+                    (note_gore_near.run_if(bevy::time::common_conditions::on_real_timer(NOTE_GORE_EVERY)), prepare_gore.run_if(|a: Res<GoreAhead>| !a.wanted.is_empty()))
+                        .chain()
+                        .after(throw_gore)
+                        .run_if(resource_exists::<Combat>),
+                ),
+            )
             .add_systems(
                 Update,
                 dressing_busy.after(throw_gore).after(move_pieces).after(nvf_play::PlaySet::Activation).run_if(resource_exists::<nvf_play::dismember::Dressing>),
             )
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+    }
+}
+
+/// How often the actors about are looked over for gore models not prepared yet [design].
+const NOTE_GORE_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// `NVF_GORE_AHEAD=0` turns [`GoreAhead`] off.
+fn gore_ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_GORE_AHEAD").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// The gore models of the actors about, prepared on worker threads and held while such an
+/// actor is drawn. Without it the first part shot off read, parsed and built its models on
+/// the main thread, in the middle of a fight.
+#[derive(Resource, Default)]
+struct GoreAhead {
+    /// Paths still to prepare, asked for one at a time: a fight's other reads go between.
+    wanted: Vec<(FormId, String)>,
+    /// The models held, by body part data.
+    held: FormMap<Vec<Arc<PreparedModel>>>,
+}
+
+/// The model paths [`throw_gore`] may ask for of an actor with this body part data.
+fn gore_models(forms: &fnv_combat::data::CombatForms, data: &BodyPartData) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for part in &data.parts {
+        out.extend(part.limb_replacement_model.as_deref().map(fnv_actor::resolve::mesh_path));
+        for debris in [part.explodable_debris, part.severable_debris].into_iter().flatten() {
+            out.extend(forms.debris.get(&debris).into_iter().flatten().map(|m| fnv_actor::resolve::mesh_path(&m.model)));
+        }
+    }
+    out
+}
+
+fn note_gore_near(actors: Option<Res<nvf_play::hitvol::ActorParts>>, combat: Res<Combat>, mut ahead: ResMut<GoreAhead>) {
+    let near: FormSet = actors.iter().flat_map(|a| a.by_ref.values()).map(|p| p.data).collect();
+    let ahead = &mut *ahead;
+    ahead.held.retain(|data, _| near.contains(data));
+    ahead.wanted.retain(|(data, _)| near.contains(data));
+    for id in near {
+        if ahead.held.contains_key(&id) {
+            continue;
+        }
+        ahead.held.insert(id, Vec::new());
+        if let Some(data) = combat.forms.body_parts.get(&id) {
+            ahead.wanted.extend(gore_models(&combat.forms, data).into_iter().map(|m| (id, m)));
+        }
+    }
+}
+
+fn prepare_gore(mut ahead: ResMut<GoreAhead>, mut models: ModelCtx) {
+    let Some((data, path)) = ahead.wanted.last().cloned() else { return };
+    let Some(model) = models.model_with_cpu_ready(&path) else { return };
+    ahead.wanted.pop();
+    if let (Some(model), Some(held)) = (model, ahead.held.get_mut(&data)) {
+        held.push(model);
     }
 }
 

@@ -8,15 +8,82 @@
 //! (actors.md §8.9), which plays its turn clip; `--actor-turn-test` ([`TurnTest`]) tries it.
 
 use fnv_extender::traits::*;
+use bevy::ecs::nvf_share::share_chunks_mut;
 use bevy::prelude::*;
-use bevy::tasks::{ComputeTaskPool, ParallelSliceMut};
 use fnv_actor::locomotion::{choose_with_speed, hurt_move_in, wrap01, Blend, Body, Choice, ClipInfo, Dir, LocomotionSet, Move, Slot, HURT_FOLDER, RATE_MAX, RATE_MIN};
 use fnv_nav::follow::{heading_delta, SPOT_TURN_RATE, SPOT_TURN_START};
 use nvf_assets::actor::{bind_clip, clip_binding, ClipSource, PreparedSkeleton};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer, PoseMask, MAX_LAYERS};
+use bevy::platform::collections::HashSet;
 use std::collections::BTreeMap;
 use std::f32::consts::{FRAC_PI_2, PI};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+
+/// Distance- and visibility-tiered animation LOD (`NVF_ANIM_LOD`, default ON; `=0`
+/// disables animation LOD and samples every actor every frame).
+pub fn nvf_anim_lod() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("NVF_ANIM_LOD")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
+}
+
+/// Near on-screen actors within this distance (game units) always sample every frame.
+pub const ANIM_LOD_NEAR: f32 = 1600.0;
+/// On-screen actors beyond [`ANIM_LOD_NEAR`] and within this distance are posed at least
+/// [`ANIM_LOD_MID_HZ`] times a second, farther ones at least [`ANIM_LOD_FAR_HZ`].
+pub const ANIM_LOD_MID: f32 = 8000.0;
+/// The least pose rates of on-screen actors (a fixed stride of 4 frames, 15 a second at
+/// 60 fps, made distant walkers' legs visibly stutter against their smooth travel
+/// [observed: owner, 2026-12-13]).
+pub const ANIM_LOD_MID_HZ: f32 = 30.0;
+pub const ANIM_LOD_FAR_HZ: f32 = 20.0;
+
+/// Actor references whose skeleton bone sampling was skipped this frame by animation LOD
+/// (`NVF_ANIM_LOD`). Downstream bone-posing systems (`foot_ik`, `head_look`,
+/// `npc_diagonal`, `limbs`) read this to avoid rewriting unchanged bone transforms.
+#[derive(Resource, Default)]
+pub struct AnimLodSkipped {
+    pub refs: HashSet<u32>,
+}
+
+impl AnimLodSkipped {
+    #[inline]
+    pub fn contains(&self, reference: u32) -> bool {
+        self.refs.contains(&reference)
+    }
+}
+
+/// Frame stride (1 = every frame) for an actor at distance `dist` (game units).
+/// Near on-screen actors and priority actors (`force_full`: player, combat, attacking,
+/// talking, flinching, dying, forced look) always receive stride 1.
+#[inline]
+pub fn anim_lod_stride(dist: f32, visible: bool, force_full: bool, dt: f32) -> u8 {
+    if force_full {
+        return 1;
+    }
+    if !visible {
+        return 8;
+    }
+    if dist <= ANIM_LOD_NEAR {
+        return 1;
+    }
+    let hz = if dist <= ANIM_LOD_MID { ANIM_LOD_MID_HZ } else { ANIM_LOD_FAR_HZ };
+    // Frames per pose at the frame rate, so the pose rate stays at least `hz` (a quarter
+    // frame of slack keeps 60 fps at 2 for 30 a second despite frame-time jitter).
+    let fps = 1.0 / dt.max(1e-4);
+    ((fps / hz + 0.25).floor() as u8).clamp(1, 4)
+}
+
+/// Whether actor `reference` should sample its skeleton on `frame` for `stride`.
+/// Always samples on the first pose (`!posed`) and on the frame an actor enters view
+/// (`became_visible`) to avoid stale-pose pops.
+#[inline]
+pub fn anim_lod_should_sample(frame: u64, reference: u32, stride: u8, posed: bool, became_visible: bool) -> bool {
+    stride <= 1 || !posed || became_visible || frame.wrapping_add(u64::from(reference)) % u64::from(stride) == 0
+}
 
 /// Stance prefix of the clips played (no weapon) [observed: actors.md §8.1].
 pub const STANCE: &str = "mt";
@@ -385,7 +452,7 @@ impl ClipSet {
         let s = fnv_vfs::normalize(skeleton);
         let folder = s.rfind('\\').map_or("", |i| &s[..i]).to_string();
         let dir = format!("{folder}\\{HURT_FOLDER}\\");
-        let files = ctx.data().vfs.paths(|p| p.strip_prefix(&dir).is_some_and(|f| f.ends_with(".kf") && !f.contains('\\')));
+        let files = ctx.data().vfs.paths_under(&dir, |p| p.strip_prefix(&dir).is_some_and(|f| f.ends_with(".kf") && !f.contains('\\')));
         let mut set = base.clone();
         let mut found: Vec<(Move, String)> = Vec::new();
         for stance in stances {
@@ -554,6 +621,10 @@ pub struct Locomotion {
     /// in `step_body`. A local person waits for the fade to end to avoid dropping
     /// the old set's pose (half crouched, say) in one frame [design, #3670].
     pub set_off_across_sets: bool,
+    /// Animation LOD state: whether this actor has been posed at least once and whether it
+    /// was visible on the previous frame (`NVF_ANIM_LOD`).
+    lod_posed: bool,
+    lod_was_visible: bool,
 }
 
 /// [design, #2352] The creature set's pose-only idle below movement, stance, aim,
@@ -615,7 +686,7 @@ impl Locomotion {
     pub fn new(set: Arc<ClipSet>, phase: f32) -> Locomotion {
         let mut blend = Blend::new(Move::Idle, phase);
         blend.set_off_at_once = true;
-        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false }
+        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false, lod_posed: false, lod_was_visible: false }
     }
 
     /// The standing set now (kNVSE's SetActorAnimationPath swaps it, anim_paths.rs).
@@ -1127,7 +1198,14 @@ pub struct ActorAnimCost {
     pub dead_tracks: u64,
     /// Frames in which a creature's blow showed on its head and neck only, over its run.
     pub head_blow_frames: u64,
+    /// Actor-frames whose bone sampling was skipped by animation LOD (`NVF_ANIM_LOD`).
+    pub lod_skipped_frames: u64,
     pub peak: usize,
+    /// Frames posed on the calling thread and on the pool ([`drive_here`]), and those of the
+    /// first that the count of actors alone would have sent to the pool.
+    pub here_frames: u32,
+    pub pool_frames: u32,
+    pub kept_here_frames: u32,
 }
 
 /// What [`drive`] reads and writes of an actor.
@@ -1144,11 +1222,82 @@ type ActorAnimParts = (
     Option<&'static Name>,
     Option<&'static crate::talk_clips::TalkClip>,
     Option<&'static crate::limbs::ActorRig>,
+    Option<&'static GlobalTransform>,
+    Has<crate::head_look::LookOverride>,
     Has<crate::coop::Remote>,
 );
 
 /// Actors posed in one task of [`drive`] on the compute pool.
 const DRIVE_CHUNK: usize = 8;
+
+/// Actors whose pose is skipped or held that are taken for the work of one sampled actor:
+/// they have their clips chosen and nothing sampled [estimated: no measurement of the two].
+const LIGHT_ACTORS_PER_SAMPLED: usize = 8;
+
+/// `NVF_ANIM_SMALL_JOBS` (default on; `=0` goes by the count of actors alone): frames with
+/// little to sample are posed on the calling thread ([`drive_here`]).
+fn small_jobs() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_ANIM_SMALL_JOBS").ok().is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no")))
+}
+
+/// `NVF_LESS_CPU_STATS=1`: a line every few seconds on where the frames were posed.
+fn less_cpu_stats() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_LESS_CPU_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether [`drive`] poses a frame's `actors`, `sampled` of them with bones to sample, on
+/// the calling thread: up to one task's worth of work. Handing out tasks and waiting for
+/// them costs more than that, and the wait is long when the workers have no core to
+/// themselves. With animation detail most of a crowd is skipped in most frames and the dead
+/// hold their pose, so the count of actors (what `by_count` goes by, as before) says little
+/// about the work.
+pub fn drive_here(actors: usize, sampled: usize, by_count: bool) -> bool {
+    if by_count {
+        return actors <= DRIVE_CHUNK;
+    }
+    sampled + actors.saturating_sub(sampled) / LIGHT_ACTORS_PER_SAMPLED <= DRIVE_CHUNK
+}
+
+/// Where [`drive`] posed its frames, for `NVF_LESS_CPU_STATS=1`.
+#[derive(Default)]
+pub struct DriveJobs {
+    here: (u32, std::time::Duration),
+    pool: (u32, std::time::Duration),
+    kept_here: u32,
+    actors: u64,
+    sampled: u64,
+    since: Option<std::time::Instant>,
+}
+
+impl DriveJobs {
+    fn frame(&mut self, here: bool, kept_here: bool, actors: usize, sampled: usize, took: std::time::Duration) {
+        let which = if here { &mut self.here } else { &mut self.pool };
+        which.0 += 1;
+        which.1 += took;
+        self.kept_here += u32::from(kept_here);
+        self.actors += actors as u64;
+        self.sampled += sampled as u64;
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        if since.elapsed().as_secs() < 5 {
+            return;
+        }
+        let frames = f64::from((self.here.0 + self.pool.0).max(1));
+        let ms = |(n, t): (u32, std::time::Duration)| t.as_secs_f64() * 1000.0 / f64::from(n.max(1));
+        info!(
+            "less cpu, anim jobs: {} frames here at {:.3} ms ({} of them for the pool by their count), {} on the pool at {:.3} ms; {:.1} actors a frame, {:.1} to sample",
+            self.here.0,
+            ms(self.here),
+            self.kept_here,
+            self.pool.0,
+            ms(self.pool),
+            self.actors as f64 / frames,
+            self.sampled as f64 / frames,
+        );
+        *self = DriveJobs { since: Some(std::time::Instant::now()), ..default() };
+    }
+}
 
 /// Choose, blend and pose every actor with a [`Locomotion`], with its weapon clips
 /// (`weapons.rs`) and the idles it plays (`idles.rs`) layered on top.
@@ -1157,30 +1306,116 @@ const DRIVE_CHUNK: usize = 8;
 /// actors at once: that reads and writes only the actor's own components. The bones'
 /// transforms are written afterwards, one actor after another in the query's order, so
 /// the frame's poses do not depend on the threads (issue #1799).
+#[allow(clippy::too_many_arguments)]
 pub fn drive(
     time: Res<Time>,
     mut actors: Query<ActorAnimParts>,
     mut transforms: Query<&mut Transform>,
     mut cost: ResMut<ActorAnimCost>,
     kill_cam: Option<Res<nvf_play::kill_cam::KillCam>>,
+    mut lod_skipped: Option<ResMut<AnimLodSkipped>>,
+    script: Option<Res<nvf_play::script::ScriptState>>,
+    camera: Query<&GlobalTransform, crate::fly::WorldCamera>,
+    vis_parts: Query<(Entity, &nvf_play::RefVisual, &ViewVisibility), With<nvf_play::hitvol::ActorBoundsCandidate>>,
+    (mut visible_refs, mut behind_refs): (Local<HashSet<u32>>, Local<HashSet<u32>>),
+    mut hidden: crate::gpu_feedback::HiddenActors,
+    mut lod_frame: Local<u64>,
+    mut job_stats: Local<DriveJobs>,
 ) {
     let t0 = std::time::Instant::now();
     let (dt, now) = (time.delta_secs(), time.elapsed_secs());
+    *lod_frame = lod_frame.wrapping_add(1);
+    if let Some(skipped) = lod_skipped.as_deref_mut() {
+        skipped.refs.clear();
+    }
+    let mut hidden = hidden.frame();
+    let mut cam_positions: Vec<Vec3> = Vec::new();
+    if nvf_anim_lod() {
+        for cam in &camera {
+            cam_positions.push(cam.translation());
+        }
+    }
+    if !cam_positions.is_empty() {
+        visible_refs.clear();
+        behind_refs.clear();
+        for (part, rv, vis) in &vis_parts {
+            // In the view, but maybe behind something (gpu_feedback.rs).
+            if vis.get() && hidden.hides(part) {
+                behind_refs.insert(rv.0);
+            } else if vis.get() {
+                visible_refs.insert(rv.0);
+            }
+        }
+    }
+    hidden.meshes = None;
+    let rt = script.as_deref().and_then(|s| s.rt.as_ref());
     let target_scale = kill_cam.as_deref().and_then(nvf_play::kill_cam::KillCam::target_scale).map(|(id, s)| (id.0, s));
     let mut items: Vec<_> = actors.iter_mut().collect();
+    // The actors with bones to sample this frame ([`drive_here`]).
+    let mut sampled = 0usize;
     // A dead actor's pose stands only while nothing else wrote its bones
     // (`BlendPlayer::pose_held`): asked here, before anything is written.
-    let written: Vec<bool> = items.iter().map(|it| it.3.is_some() && it.1.written_since(&mut transforms)).collect();
-    let mut jobs: Vec<(_, bool)> = items.iter_mut().zip(written).collect();
-    let one_chunk = |chunk: &mut [(&mut ActorAnimItem, bool)]| {
+    let meta: Vec<(bool, bool)> = items
+        .iter_mut()
+        .map(|it| {
+            let written = it.3.is_some() && it.1.written_since(&mut transforms);
+            let should_sample = match (!cam_positions.is_empty(), it.11) {
+                (true, Some(rig)) => {
+                    let id = rig.reference;
+                    let form = fnv_sim::FormId(id);
+                    let active_flinch = it.4.is_some_and(|f| now - f.at < f.clip.clip.length().max(1e-3));
+                    let attacking = it.7.as_deref().is_some_and(|p| p.attack.is_some());
+                    let combat_or_dialogue = rt.is_some_and(|rt| {
+                        rt.game.awareness.state(form).in_combat()
+                            || rt.game.dialogue.as_ref().is_some_and(|d| d.actor == form || d.through == Some(form))
+                    });
+                    let force_full = id == fnv_sim::FormId::PLAYER_REF.0
+                        || it.3.is_some()
+                        || active_flinch
+                        || attacking
+                        || it.10.is_some()
+                        || it.13
+                        || !it.1.script_layers.is_empty()
+                        || combat_or_dialogue;
+                    let at = it.12.map(GlobalTransform::translation);
+                    let dist = at.map_or(0.0, |p| cam_positions.iter().map(|c| p.distance(*c)).fold(f32::INFINITY, f32::min));
+                    let visible = hidden.on_screen(visible_refs.contains(&id), at.is_some() && behind_refs.contains(&id), at.unwrap_or_default(), dist, !force_full);
+                    let stride = anim_lod_stride(dist, visible, force_full, dt);
+                    let became_visible = visible && !it.0.lod_was_visible;
+                    let sample = anim_lod_should_sample(*lod_frame, id, stride, it.0.lod_posed, became_visible);
+                    it.0.lod_was_visible = visible;
+                    if sample {
+                        it.0.lod_posed = true;
+                    } else if let Some(skipped) = lod_skipped.as_deref_mut() {
+                        skipped.refs.insert(id);
+                    }
+                    sample
+                }
+                _ => true,
+            };
+            // The dead are sampled while their clip plays or after somebody wrote their
+            // bones, and hold their pose otherwise (`BlendPlayer::sample_held_into`).
+            let playing = it.3.as_deref().is_none_or(|d| written || d.clip.as_ref().is_some_and(|c| d.t < c.clip.length().max(1e-3)));
+            sampled += usize::from(should_sample && playing);
+            (written, should_sample)
+        })
+        .collect();
+    let mut jobs: Vec<(_, (bool, bool))> = items.iter_mut().zip(meta).collect();
+    let one_chunk = |chunk: &mut [(&mut ActorAnimItem, (bool, bool))]| {
         let mut c = ActorAnimCost::default();
         let (mut scratch, mut out) = (Vec::new(), Vec::new());
-        for (item, written) in chunk.iter_mut() {
-            drive_one(item, *written, dt, now, target_scale, &mut scratch, &mut out, &mut c);
+        for (item, (written, should_sample)) in chunk.iter_mut() {
+            drive_one(item, *written, *should_sample, dt, now, target_scale, &mut scratch, &mut out, &mut c);
         }
         (c, out)
     };
-    let parts = if jobs.len() <= DRIVE_CHUNK { vec![one_chunk(&mut jobs)] } else { jobs.par_chunk_map_mut(ComputeTaskPool::get(), DRIVE_CHUNK, |_, chunk| one_chunk(chunk)) };
+    let count = jobs.len();
+    let here = drive_here(count, sampled, !small_jobs());
+    let kept_here = here && !drive_here(count, sampled, true);
+    let parts = if here { vec![one_chunk(&mut jobs)] } else { share_chunks_mut(&mut jobs, DRIVE_CHUNK, one_chunk) };
+    cost.here_frames += u32::from(here);
+    cost.pool_frames += u32::from(!here);
+    cost.kept_here_frames += u32::from(kept_here);
     let mut n = 0;
     for (c, out) in parts {
         for (e, tr) in out {
@@ -1191,9 +1426,13 @@ pub fn drive(
         n += c.actor_frames as usize;
         cost.absorb(&c);
     }
-    cost.total += t0.elapsed();
+    let took = t0.elapsed();
+    cost.total += took;
     cost.frames += 1;
     cost.peak = cost.peak.max(n);
+    if less_cpu_stats() {
+        job_stats.frame(here, kept_here, count, sampled, took);
+    }
 }
 
 /// One item of [`drive`]'s query.
@@ -1203,8 +1442,8 @@ type ActorAnimItem<'w, 's> = bevy::ecs::query::QueryItem<'w, 's, ActorAnimParts>
 /// `out` (written by the caller); `written` is [`BlendPlayer::written_since`] for a dead
 /// one. Only the actor's own components are touched.
 #[allow(clippy::too_many_arguments)]
-fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32, target_scale: Option<(u32, f32)>, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
-    let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk, rig, remote) = item;
+fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, should_sample: bool, dt: f32, now: f32, target_scale: Option<(u32, f32)>, scratch: &mut Vec<(usize, Transform)>, out: &mut Vec<(Entity, Transform)>, cost: &mut ActorAnimCost) {
+    let (lo, player, weapon, dying, flinch, seated, idle, pose, creature, name, talk, rig, _, _, remote) = item;
     let (flinch, seated, idle, name, talk, rig) = (*flinch, *seated, *idle, *name, *talk, *rig);
     let dt = match (target_scale, rig) {
         (Some((target, scale)), Some(rig)) if rig.reference == target => dt * scale,
@@ -1267,8 +1506,12 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
         if let Some(i) = idle {
             i.layers(player);
         }
-        cost.tracks += player.sample_into(scratch, out) as u64;
-        cost.actor_frames += 1;
+        if should_sample {
+            cost.tracks += player.sample_into(scratch, out) as u64;
+            cost.actor_frames += 1;
+        } else {
+            cost.lod_skipped_frames += 1;
+        }
         return;
     }
     if !lo.hold {
@@ -1363,8 +1606,12 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
     let layers = player.layers.iter().flatten().count() as u64 + u64::from(under);
     cost.layer_frames += layers;
     cost.blend_frames += u64::from(layers > 1);
-    cost.tracks += player.sample_into(scratch, out) as u64;
-    cost.actor_frames += 1;
+    if should_sample {
+        cost.tracks += player.sample_into(scratch, out) as u64;
+        cost.actor_frames += 1;
+    } else {
+        cost.lod_skipped_frames += 1;
+    }
 }
 
 impl ActorAnimCost {
@@ -1385,6 +1632,7 @@ impl ActorAnimCost {
         self.finished_sampled_frames += o.finished_sampled_frames;
         self.dead_tracks += o.dead_tracks;
         self.head_blow_frames += o.head_blow_frames;
+        self.lod_skipped_frames += o.lod_skipped_frames;
     }
 }
 
@@ -1642,7 +1890,7 @@ mod tests {
         let clip = Arc::new(clip);
         let skel = PreparedSkeleton {
             names: vec![Some("Scene Root".into()), Some("Bip01".into()), Some("Bip01 NonAccum".into())],
-            by_name: std::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
+            by_name: bevy::platform::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
             ..default()
         };
         let nodes = (1..=3).map(|i| Entity::from_raw_u32(i).unwrap()).collect();
@@ -1660,6 +1908,26 @@ mod tests {
     }
 
     #[test]
+    fn anim_lod_tiers_keep_near_visible_and_priority_full_rate() {
+        let dt_60 = 1.0 / 60.0;
+        let dt_30 = 1.0 / 30.0;
+        assert_eq!(anim_lod_stride(500.0, true, false, dt_60), 1);
+        assert_eq!(anim_lod_stride(ANIM_LOD_NEAR, true, false, dt_60), 1);
+        assert_eq!(anim_lod_stride(ANIM_LOD_NEAR + 1.0, true, false, dt_60), 2);
+        assert_eq!(anim_lod_stride(ANIM_LOD_MID, true, false, dt_60), 2, "30 a second");
+        assert_eq!(anim_lod_stride(ANIM_LOD_MID + 1.0, true, false, dt_60), 3, "20 a second");
+        assert_eq!(anim_lod_stride(ANIM_LOD_MID + 1.0, true, false, dt_30), 1, "30 fps: every frame");
+        assert_eq!(anim_lod_stride(ANIM_LOD_NEAR + 1.0, true, false, 1.0 / 58.0), 2, "jitter keeps 2");
+        assert_eq!(anim_lod_stride(ANIM_LOD_NEAR + 1.0, true, false, 1.0 / 144.0), 4, "capped at 4");
+        assert_eq!(anim_lod_stride(400.0, false, false, dt_60), 8, "off-screen stride");
+        assert_eq!(anim_lod_stride(5000.0, false, true, dt_60), 1, "priority always stride 1");
+        assert!(anim_lod_should_sample(1, 3, 8, false, false), "first pose always samples");
+        assert!(anim_lod_should_sample(1, 3, 4, true, true), "entering view always samples");
+        let hits: usize = (0..8).filter(|&f| anim_lod_should_sample(f, 0x104, 4, true, false)).count();
+        assert_eq!(hits, 2, "stride 4 samples exactly 2 of 8 frames");
+    }
+
+    #[test]
     #[ignore = "requires local KF files in NVF_TURN_CLIP_DIR and NIF schema in NVF_NIF_SCHEMA"]
     fn loaded_turn_assets_keep_accumulation_root_upright() {
         use fnv_nif::anim::sequences;
@@ -1669,7 +1937,7 @@ mod tests {
         let schema_path = std::path::PathBuf::from(std::env::var_os("NVF_NIF_SCHEMA").expect("NVF_NIF_SCHEMA"));
         let schema = Schema::load_dir(&schema_path).unwrap();
         let skel = PreparedSkeleton {
-            by_name: std::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
+            by_name: bevy::platform::collections::HashMap::from([("Bip01".into(), 1), ("Bip01 NonAccum".into(), 2)]),
             ..default()
         };
         for (file, mv) in [("2haturnleft.kf", Move::TurnLeft), ("2haturnright.kf", Move::TurnRight), ("mtturnleft.kf", Move::TurnLeft), ("mtturnright.kf", Move::TurnRight)] {
@@ -2137,6 +2405,54 @@ mod tests {
         assert_eq!(frame(&mut world, id, 0.1).0, tracks + 3);
     }
 
+    #[test]
+    fn frames_with_little_to_sample_are_posed_on_the_calling_thread() {
+        // By the count of actors alone, as before: nine go to the pool whatever they do.
+        assert!(drive_here(8, 8, true) && !drive_here(9, 0, true));
+        // By the work: eight to sample, or sixty-four skipped or held, or some of each.
+        assert!(drive_here(8, 8, false) && !drive_here(9, 9, false));
+        assert!(drive_here(64, 0, false) && drive_here(71, 0, false) && !drive_here(72, 0, false));
+        assert!(drive_here(40, 4, false) && !drive_here(40, 8, false));
+        // A fight stays on the pool.
+        assert!(!drive_here(30, 30, false));
+    }
+
+    #[test]
+    fn a_crowd_of_the_dead_holding_their_pose_is_posed_without_the_pool() {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        world.init_resource::<ActorAnimCost>();
+        let bones: Vec<Entity> = (0..30)
+            .map(|i| {
+                let bone = world.spawn(Transform::IDENTITY).id();
+                let player = BlendPlayer::new(vec![bone], Arc::new(vec![Transform::IDENTITY]));
+                world.spawn((Locomotion::new(set(), 0.0), player, Dying { clip: Some(death_clip(i as f32 + 1.0)), t: 0.0 }));
+                bone
+            })
+            .collect();
+        let id = world.register_system(drive);
+        let posed = |world: &World| bones.iter().enumerate().all(|(i, b)| *world.get::<Transform>(*b).unwrap() == Transform::from_xyz(i as f32 + 1.0, 0.0, 0.0));
+        let where_posed = |world: &World| {
+            let c = world.resource::<ActorAnimCost>();
+            (c.here_frames, c.pool_frames, c.kept_here_frames)
+        };
+        // Their clips play: thirty to sample, on the pool, each bone where its own clip puts it.
+        frame(&mut world, id, 0.4);
+        assert!(posed(&world));
+        assert_eq!(where_posed(&world), (0, 1, 0));
+        frame(&mut world, id, 0.4);
+        frame(&mut world, id, 0.4);
+        assert_eq!(where_posed(&world), (0, 3, 0));
+        // Held at their end: nothing to sample, and no task is handed out for thirty actors.
+        for _ in 0..3 {
+            frame(&mut world, id, 0.1);
+            assert!(posed(&world));
+        }
+        assert_eq!(where_posed(&world), (3, 3, 3));
+        assert_eq!(world.resource::<ActorAnimCost>().held_frames, 90);
+    }
+
     fn set() -> Arc<ClipSet> {
         // Infos only (no bound tracks are needed to choose and blend).
         let bound = Arc::new(BoundClip { clip: Arc::new(nvf_assets::anim_play::Clip {
@@ -2550,7 +2866,7 @@ mod tests {
 
     /// Clips by lower-case path, for the loaders that only call `clip()`.
     struct MockClips {
-        clips: std::collections::HashMap<String, Arc<nvf_assets::anim_play::Clip>>,
+        clips: bevy::platform::collections::HashMap<String, Arc<nvf_assets::anim_play::Clip>>,
     }
     impl ClipSource for MockClips {
         fn data(&self) -> &nvf_assets::data::GameData {
@@ -2592,7 +2908,7 @@ mod tests {
         let folder = r"meshes\creatures\mirelurkking";
         let candidates: Vec<String> = fnv_actor::locomotion::idle_fallbacks(folder, Body::Male);
         // Only the swimming idle there: it holds the pose.
-        let mut src = MockClips { clips: std::collections::HashMap::from([(format!(r"{folder}\swimidle.kf"), dummy_clip("Idle_Swim"))]) };
+        let mut src = MockClips { clips: bevy::platform::collections::HashMap::from([(format!(r"{folder}\swimidle.kf"), dummy_clip("Idle_Swim"))]) };
         let mut s = calm.clone();
         assert_eq!(s.fill_missing_idle(&mut src, &skel, &candidates).as_deref(), Some(r"meshes\creatures\mirelurkking\swimidle.kf"));
         assert_eq!(s.clips[&Move::Idle].path, r"meshes\creatures\mirelurkking\swimidle.kf");
@@ -2620,7 +2936,7 @@ mod tests {
     #[test]
     fn a_set_with_its_idle_keeps_it() {
         let mut s = ClipSet::clone(&set());
-        let mut src = MockClips { clips: std::collections::HashMap::from([(r"x\h2hidle.kf".to_string(), dummy_clip("H2HIdle"))]) };
+        let mut src = MockClips { clips: bevy::platform::collections::HashMap::from([(r"x\h2hidle.kf".to_string(), dummy_clip("H2HIdle"))]) };
         assert_eq!(s.fill_missing_idle(&mut src, &PreparedSkeleton::default(), &[r"x\h2hidle.kf".to_string()]), None);
         assert_eq!(s.clips[&Move::Idle].path, "mtIdle.kf");
     }
@@ -2628,7 +2944,7 @@ mod tests {
     #[test]
     fn swim_stance_replacements_match_both_swimmt_and_swim_prefixes() {
         let mut src = MockClips {
-            clips: std::collections::HashMap::from([
+            clips: bevy::platform::collections::HashMap::from([
                 ("meshes\\custom\\swimmtforward.kf".into(), dummy_clip("SwimMTForward")),
                 ("meshes\\custom\\swimidle.kf".into(), dummy_clip("SwimIdle")),
                 ("meshes\\custom\\mtforward.kf".into(), dummy_clip("Forward")),

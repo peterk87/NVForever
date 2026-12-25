@@ -442,6 +442,25 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
         .collect()
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct BlackjackPumpSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct BlackjackAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct BlackjackOpenSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct BlackjackActiveSet;
+
+fn blackjack_drawn(s: Res<BlackjackScreen>, mut was: Local<bool>) -> bool {
+    let on = s.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 pub struct BlackjackPlugin;
 
 impl Plugin for BlackjackPlugin {
@@ -463,13 +482,27 @@ impl Plugin for BlackjackPlugin {
             .add_message::<BlackjackInput>()
             .add_systems(
                 Update,
-                (crate::coop_tables::blackjack::pump, run_aid, scripts_open, open, (keys, buttons, auto_play, follow, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade)
+                (
+                    crate::coop_tables::blackjack::pump.in_set(BlackjackPumpSet),
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_BLACKJACK"]).in_set(BlackjackAidSet),
+                    scripts_open,
+                    open.in_set(BlackjackOpenSet),
+                    ((keys, buttons, auto_play, follow, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw, screen::fade)
+                        .chain()
+                        .in_set(BlackjackActiveSet),
+                )
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
             )
             .add_systems(OnExit(PlayState::Menu), close)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, BlackjackPumpSet, |t: Res<Tables>, n: Res<BlackjackNet>| {
+            t.on || n.at.is_some() || n.view.is_some() || !n.host.is_empty() || !n.out.is_empty()
+        });
+        nvf_assets::gate_set(app, Update, BlackjackAidSet, |a: Res<BlackjackAid>| !a.steps.is_empty());
+        nvf_assets::gate_set(app, Update, BlackjackOpenSet, |m: Res<Messages<OpenBlackjack>>| !m.is_empty());
+        nvf_assets::gate_set(app, Update, BlackjackActiveSet, blackjack_drawn);
     }
 }
 

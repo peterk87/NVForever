@@ -112,6 +112,64 @@ pub(crate) type Fading = Or<(
     With<MeshMaterial3d<TerrainMaterial>>,
 )>;
 
+/// Do any insertions or replacements of the range need individual callbacks?
+/// This is checked at command application time, including observer changes
+/// queued earlier in the frame.
+fn watched(world: &World) -> bool {
+    use bevy::ecs::lifecycle::{ADD, DISCARD, INSERT};
+    let Some(id) = world.component_id::<VisibilityRange>() else { return true };
+    let Some(info) = world.components().get_info(id) else { return true };
+    // ComponentHooks has no public getters. Probe a private copy only.
+    let mut hooks = info.hooks().clone();
+    hooks.try_on_add(|_, _| {}).is_none()
+        || hooks.try_on_discard(|_, _| {}).is_none()
+        || hooks.try_on_insert(|_, _| {}).is_none()
+        || [ADD, DISCARD, INSERT].into_iter().any(|event| {
+            world.observers().try_get_observers(event).is_some_and(|list| {
+                !list.global_observers().is_empty()
+                    || !list.entity_observers().is_empty()
+                    || list.component_observers().contains_key(&id)
+            })
+        })
+}
+
+/// Apply each cell's dither step at the same deferred point. Existing
+/// ranges only need their value and change tick updated. Add new ranges in
+/// the original descendant order so that the first slot assignment is stable.
+pub(crate) fn queue_range(
+    commands: &mut Commands,
+    children: &Query<&Children>,
+    meshes: &Query<(), Fading>,
+    root: Entity,
+    range: VisibilityRange,
+) {
+    let mut ids: Vec<_> = children.iter_descendants(root).filter(|&e| meshes.contains(e)).collect();
+    if ids.is_empty() {
+        return;
+    }
+    commands.queue(move |world: &mut World| -> bevy::ecs::error::Result {
+        if watched(world) {
+            let mut commands = world.commands();
+            for e in ids {
+                commands.entity(e).insert(range.clone());
+            }
+            return Ok(());
+        }
+        ids.retain(|&e| {
+            if let Some(mut current) = world.get_mut::<VisibilityRange>(e) {
+                *current = range.clone();
+                false
+            } else {
+                true
+            }
+        });
+        if !ids.is_empty() {
+            world.try_insert_batch(ids.into_iter().map(|e| (e, range.clone())))?;
+        }
+        Ok(())
+    });
+}
+
 /// Give the meshes of every fading cell its current step (runs after `world::stream`,
 /// so a cell loaded this frame has its range before it is first drawn; cells loaded
 /// fully drawn come through here once too). A cell that has faded in fully drops its
@@ -123,9 +181,7 @@ pub fn fade_cells(mut commands: Commands, mut streamer: ResMut<Streamer>, childr
         let k = f.step();
         if f.applied != Some(k) {
             f.applied = Some(k);
-            for e in children.iter_descendants(cell).filter(|&e| meshes.contains(e)) {
-                commands.entity(e).insert(drawn(k));
-            }
+            queue_range(&mut commands, &children, &meshes, cell, drawn(k));
         }
         f.leaving || k < STEPS
     });
@@ -195,5 +251,126 @@ mod tests {
         assert_eq!(step(-1.0), 0);
         assert_eq!(step(0.5), 8);
         assert_eq!(step(2.0), STEPS);
+    }
+
+    /// A cell's fade steps reach the render world. The vendored bevy_render's
+    /// `extract_visibility_ranges` keeps its table between frames and reads only the
+    /// ranges that changed (engine/vendor/README.md, kept visibility ranges), so: each
+    /// step gives the cell's meshes that step's buffer slot, a mesh at rest keeps its
+    /// own through all of it, fading out again makes no new slots, and a mesh that is
+    /// dropped or loses its range is extracted no longer.
+    #[test]
+    fn a_cells_fade_steps_reach_the_render_world() {
+        use bevy::render::view::{extract_visibility_ranges, RenderVisibilityRanges};
+        use bevy::render::MainWorld;
+
+        // A frame's extract: the main world is the render world's `MainWorld` meanwhile.
+        fn extract(main: &mut World, render: &mut World) {
+            std::mem::swap(main, &mut **render.resource_mut::<MainWorld>());
+            render.run_system_cached(extract_visibility_ranges).unwrap();
+            std::mem::swap(main, &mut **render.resource_mut::<MainWorld>());
+            main.clear_trackers();
+        }
+        fn slot(render: &World, e: Entity) -> Option<u16> {
+            render.resource::<RenderVisibilityRanges>().lod_index_for_entity(e.into()).map(|i| i.get())
+        }
+        fn fade(main: &mut World, cell: &[Entity], k: u8) {
+            for &e in cell {
+                main.entity_mut(e).insert(drawn(k));
+            }
+        }
+
+        let (mut main, mut render) = (World::new(), World::new());
+        render.init_resource::<MainWorld>();
+        render.init_resource::<RenderVisibilityRanges>();
+        let rest = main.spawn(drawn(STEPS)).id();
+        let cell: Vec<Entity> = (0..3).map(|_| main.spawn(drawn(0)).id()).collect();
+        extract(&mut main, &mut render);
+        let at_rest = slot(&render, rest);
+        assert!(at_rest.is_some());
+
+        let mut slots = vec![slot(&render, cell[0]).unwrap()];
+        for k in 1..=STEPS {
+            fade(&mut main, &cell, k);
+            extract(&mut main, &mut render);
+            let s = slot(&render, cell[0]).unwrap();
+            assert!(cell.iter().all(|&e| slot(&render, e) == Some(s)), "step {k}: the cell's meshes share a slot");
+            assert_eq!(slots.contains(&s) || Some(s) == at_rest, k == STEPS, "step {k} has a slot of its own");
+            assert_eq!(slot(&render, rest), at_rest, "step {k}: the mesh at rest keeps its slot");
+            assert!(render.resource::<RenderVisibilityRanges>().entity_has_crossfading_visibility_ranges(cell[0].into()));
+            slots.push(s);
+        }
+        assert_eq!(slots.last().copied(), at_rest, "fully drawn, the cell has the slot of the meshes at rest");
+
+        // Out again: every step's slot is the one it had on the way in.
+        for k in (0..STEPS).rev() {
+            fade(&mut main, &cell, k);
+            extract(&mut main, &mut render);
+            assert_eq!(slot(&render, cell[2]), Some(slots[k as usize]), "step {k} on the way out");
+        }
+        // A frame with no change leaves everything as it was.
+        extract(&mut main, &mut render);
+        assert_eq!((slot(&render, cell[2]), slot(&render, rest)), (Some(slots[0]), at_rest));
+
+        main.despawn(cell[0]);
+        main.entity_mut(cell[1]).remove::<VisibilityRange>();
+        extract(&mut main, &mut render);
+        assert_eq!((slot(&render, cell[0]), slot(&render, cell[1])), (None, None));
+        assert_eq!((slot(&render, cell[2]), slot(&render, rest)), (Some(slots[0]), at_rest));
+    }
+
+    #[test]
+    fn a_queued_range_preserves_change_ticks_and_observers() {
+        use bevy::ecs::system::RunSystemOnce;
+        #[derive(Resource, Default, PartialEq, Debug)]
+        struct Log(Vec<Entity>);
+
+        for observed in [false, true] {
+            let mut world = World::new();
+            world.init_resource::<Log>();
+            if observed {
+                world.add_observer(|on: On<Insert<VisibilityRange>>, mut log: ResMut<Log>| {
+                    log.0.push(on.entity);
+                });
+            }
+            let cell = world.spawn_empty().id();
+            let first = world.spawn((
+                ChildOf(cell), MeshMaterial3d::<TerrainMaterial>(Handle::default()), drawn(1),
+            )).id();
+            let other = world.spawn(ChildOf(cell)).id();
+            let second = world.spawn((
+                ChildOf(other), MeshMaterial3d::<NifMaterial>(Handle::default()),
+            )).id();
+            world.clear_trackers();
+            world.resource_mut::<Log>().0.clear();
+            assert_eq!(watched(&world), observed);
+            let start = world.entity(first).get_ref::<VisibilityRange>().unwrap().added();
+            let system = move |mut commands: Commands, children: Query<&Children>, meshes: Query<(), Fading>| {
+                queue_range(&mut commands, &children, &meshes, cell, complement(7));
+                commands.queue(|w: &mut World| w.resource_mut::<Log>().0.push(Entity::PLACEHOLDER));
+            };
+            world.run_system_once(system).unwrap();
+            assert!(world.get::<VisibilityRange>(other).is_none());
+            for e in [first, second] {
+                let r = world.entity(e).get_ref::<VisibilityRange>().unwrap();
+                assert!(*r == complement(7));
+                assert!(r.is_changed());
+                assert_eq!(r.is_added(), e == second);
+            }
+            assert_eq!(world.entity(first).get_ref::<VisibilityRange>().unwrap().added(), start);
+            let expected = if observed {
+                vec![first, second, Entity::PLACEHOLDER]
+            } else {
+                vec![Entity::PLACEHOLDER]
+            };
+            assert_eq!(world.resource::<Log>().0, expected);
+        }
+    }
+
+    #[test]
+    fn replacement_hook_disables_direct_range_writes() {
+        let mut world = World::new();
+        world.register_component_hooks::<VisibilityRange>().on_discard(|_, _| {});
+        assert!(watched(&world));
     }
 }

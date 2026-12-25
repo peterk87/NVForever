@@ -568,6 +568,8 @@ impl From<&NifSurfaceBlendColour> for NifSurfaceBlendKey {
             hdr: crate::nif_material::hdr_output(),
             // An actor's head is never blended into the landscape.
             shadow_both_sides: false,
+            has_holes: s.holes.x >= 0.0,
+            has_alpha_cut: s.alpha_cut > 0.0,
         }, s.mesh_terrain_layout)
     }
 }
@@ -734,6 +736,15 @@ impl MaterialExtension for NifSurfaceBlend {
     }
 }
 
+/// Whether `MESH_TERRAIN_BLEND` uses the simplified 1-tap bilinear detail composition
+/// (`NVF_MTBLEND_SIMPLE`, omitting Hex3 anti-tiling and height-reference waterfall) to keep
+/// VGPR occupancy high on blended rocks and cliffs. Read once from `NVF_MTBLEND_SIMPLE`
+/// (default ON; `=0` restores the full Hex3 + height-blend composition).
+pub fn mtblend_simple() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_MTBLEND_SIMPLE").map_or(true, |v| v.trim() != "0"))
+}
+
 fn blend_interface(descriptor: &mut RenderPipelineDescriptor, layout: HeightLayout) {
     // The separate layout is also declared in the otherwise identical NIF prepass.
     descriptor.vertex.shader_defs.push("NIF_SURFACE_BLEND".into());
@@ -743,6 +754,9 @@ fn blend_interface(descriptor: &mut RenderPipelineDescriptor, layout: HeightLayo
         if !prepass {
             fragment.shader_defs.push("MESH_TERRAIN_BLEND".into());
             fragment.shader_defs.extend(blend_shader_defs(layout));
+            if mtblend_simple() {
+                fragment.shader_defs.push("NVF_MTBLEND_SIMPLE".into());
+            }
         }
     }
 }

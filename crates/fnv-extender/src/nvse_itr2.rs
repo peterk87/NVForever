@@ -7,6 +7,7 @@
 //! engine draws or simulates (gestures, ragdolls, impacts, the barter filter) is kept for
 //! it to take; nothing in the engine takes it yet (follow-up), so each queue is bounded.
 
+use fnv_sim::form::FormMap;
 use crate::traits::*;
 use fnv_game::combat::{HitInfo, LimbHit};
 use fnv_game::game::{Game, RunCtx};
@@ -209,7 +210,7 @@ pub(crate) struct Delta {
     level: Option<f64>,
     av: HashMap<u16, f64>,
     av_delta: HashMap<u16, f64>,
-    items: HashMap<FormId, f64>,
+    items: FormMap<f64>,
     perks_added: BTreeSet<FormId>,
     perks_removed: BTreeSet<FormId>,
 }
@@ -1470,7 +1471,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                     continue;
                 }
                 let skills: HashMap<u16, f64> = r.skill.iter().map(|&(av, _)| (av, fnv_game::functions::actor_value(g, FormId::PLAYER_REF, av).unwrap_or(0.0))).collect();
-                let have: HashMap<FormId, i64> = r.ingredients.iter().map(|&(i, _)| (i, i64::from(g.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0)))).collect();
+                let have: FormMap<i64> = r.ingredients.iter().map(|&(i, _)| (i, i64::from(g.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0)))).collect();
                 if fnv_game::crafting::missing(&r, 1, |av| skills.get(&av).copied().unwrap_or(0.0), |i| have.get(&i).copied().unwrap_or(0)).is_empty() {
                     out.push(XVal::Ref(id.0));
                 }

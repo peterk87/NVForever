@@ -68,6 +68,7 @@ impl NvseLeveledOwn for Game<'_> {
     /// did, provided nothing reads a source in between: nothing but another command can,
     /// and every other command settles first ([`Game::settle_actor_sources`]).
     fn actor_lists_changed(&mut self) {
+        self.actor_lists_gen = fnv_game::zones::next_actor_lists_gen();
         self.actor_sources_stale = true;
         if self.runs_open() == 0 {
             self.settle_actor_sources();

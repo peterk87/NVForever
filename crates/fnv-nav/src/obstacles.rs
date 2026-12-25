@@ -197,28 +197,10 @@ impl ObstacleCut {
 /// notes), in the space of its cell, with its base's bounds (deleted references and bases
 /// without bounds left out).
 pub fn obstacles(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex) -> Vec<Obstacle> {
-    use fnv_world::fields::{winner, Fields};
-    use fnv_world::placed::ref_flags::{DELETED, INITIALLY_DISABLED};
-    use rayon::prelude::*;
-    let mut ids: Vec<(u32, u32)> = ix.refs.iter().filter(|(_, e)| &e.sig == b"REFR").map(|(&r, e)| (r, e.cell)).collect();
-    ids.sort_unstable();
-    // Cheap tests first: the reference's own flags and XESP, then its base's header.
-    let found: Vec<(u32, u32, u32)> = ids
-        .par_iter()
-        .filter_map(|&(r, cell)| {
-            let (pi, rec) = winner(lo, r)?;
-            if rec.header.flags & DELETED != 0 {
-                return None;
-            }
-            let f = Fields::new(rec, pi, schema).ok()?;
-            if rec.header.flags & INITIALLY_DISABLED == 0 && f.raw(b"XESP").is_none() {
-                return None;
-            }
-            let base = f.formid(b"NAME", lo)?;
-            let b = winner(lo, base)?.1;
-            schema.header_flag(&b.header.sig, OBSTACLE_FLAG).is_some_and(|m| b.header.flags & m != 0).then_some((r, cell, base))
-        })
-        .collect();
+    from_refs(lo, schema, ix, crate::load::object_refs(lo, schema, ix).obstacles)
+}
+
+pub(crate) fn from_refs(lo: &LoadOrder, schema: &Schema, ix: &WorldIndex, found: Vec<crate::load::Placed>) -> Vec<Obstacle> {
     let mut bases: HashMap<u32, Option<Bounds>> = HashMap::new();
     let mut out = Vec::new();
     for (r, cell, base) in found {

@@ -238,6 +238,14 @@ impl Layer {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct LayerMix {
+    weight: f32,
+    ease: f32,
+    time: f32,
+    cycles: i64,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Contribution {
     bone: u16,
@@ -289,6 +297,10 @@ pub struct Animator {
     /// The clip whose end gives the extra nodes their rest poses ([`Self::set_extra_rest`]).
     extra_rest: Option<Arc<Clip>>,
     scratch: Vec<Contribution>,
+    /// One entry per layer for this pose. Noncontributors have zero ease.
+    mix: Vec<LayerMix>,
+    /// The last sort's layer and slot numbers fit in Contribution.
+    order_valid: bool,
     /// Loop seams smoothed ([`Self::smooth_seams`]); `None`: the pose as the clips give it.
     seams: Option<Seams>,
     /// A looped clip, or the synced phase, wrapped round in the last [`Self::advance`].
@@ -457,7 +469,7 @@ impl Animator {
     pub fn new(skel: Arc<PreparedSkeleton>, nodes: Vec<Entity>, accum_root: Option<&str>) -> Animator {
         let held = accum_root.and_then(|r| clip_target(&skel, r)).into_iter().collect();
         let locals = skel.locals.clone();
-        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), runtime_extra: Vec::new(), runtime_prev_driven: Vec::new(), runtime_write: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), seams: None, wrapped: false, jumped: false, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new() }
+        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), runtime_extra: Vec::new(), runtime_prev_driven: Vec::new(), runtime_write: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), mix: Vec::new(), order_valid: false, seams: None, wrapped: false, jumped: false, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new() }
     }
 
     /// Smooth the seams of looping clips: at a wrap the pose carries on and eases onto the
@@ -874,10 +886,48 @@ impl Animator {
         self.runtime_write = saved_write;
     }
 
-    fn blend_layers(&mut self) {
-        let skel = &self.skel;
+    // Reusing the unstable sort also needs the same order BEFORE sorting
+    // (layer, then binding slot) so equal priorities are blended identically.
+    // The previous sort has distinct (layer, slot) pairs. Matching each one
+    // and the total count proves the same set of inputs, including ties.
+    fn refresh_contributions(&mut self, count: usize) {
+        let addressable = self.layers.len() <= u16::MAX as usize && count <= u16::MAX as usize;
+        let cached = self.order_valid && addressable && self.scratch.len() == count;
+        self.order_valid = addressable;
+        if cached && self.scratch.iter_mut().all(|c| {
+            let layer = c.layer as usize;
+            let Some(l) = self.layers.get(layer) else { return false };
+            let m = self.mix[layer];
+            if m.ease <= 0.0 || l.sequence_priority != c.priority.0 || l.bound.get(c.slot as usize) != Some(&(c.bone, c.track, c.priority.1)) {
+                return false;
+            }
+            c.weight = m.weight;
+            c.ease = m.ease;
+            true
+        }) {
+            return;
+        }
+        // Rebuild all entries on any mismatch, including partially refreshed ones.
         self.scratch.clear();
-        for (li, l) in self.layers.iter_mut().enumerate() {
+        for (li, (l, m)) in self.layers.iter().zip(&self.mix).enumerate() {
+            if m.ease <= 0.0 {
+                continue;
+            }
+            for (slot, &(bone, track, priority)) in l.bound.iter().enumerate() {
+                self.scratch.push(Contribution { bone, priority: (l.sequence_priority, priority), weight: m.weight, ease: m.ease, layer: li as u16, track, slot: slot as u16 });
+            }
+        }
+        self.scratch.sort_unstable_by_key(|c| (c.bone, Reverse(c.priority)));
+    }
+
+    fn blend_layers(&mut self) {
+        let phase = self.phase;
+        let mut count = 0;
+        self.mix.clear();
+        self.mix.extend(self.layers.iter().map(|l| LayerMix {
+            time: l.sample_time(phase), cycles: l.cycles(), ..LayerMix::default()
+        }));
+        for (l, m) in self.layers.iter_mut().zip(&mut self.mix) {
             if l.ease <= 0.0 {
                 l.aligned.clear();
                 continue;
@@ -899,11 +949,12 @@ impl Animator {
             if take_ease <= 0.0 || !take_ease.is_finite() {
                 continue;
             }
-            for (slot, &(bone, track, priority)) in l.bound.iter().enumerate() {
-                self.scratch.push(Contribution { bone, priority: (l.sequence_priority, priority), weight: l.weight * ease, ease: take_ease, layer: li as u16, track, slot: slot as u16 });
-            }
+            m.weight = l.weight * ease;
+            m.ease = take_ease;
+            count += l.bound.len();
         }
-        self.scratch.sort_unstable_by_key(|c| (c.bone, Reverse(c.priority)));
+        self.refresh_contributions(count);
+        let skel = &self.skel;
         // Each clip's rotation of a bone is blended on the side of the sphere it was on last
         // frame (`Layer::aligned`); one just come in, on the side of the bone's last pose.
         // Taken by the first clip's side each frame, two clips whose rotations of a bone
@@ -927,7 +978,6 @@ impl Animator {
         for &(n, pose) in &self.rest {
             self.locals[n] = pose;
         }
-        let phase = self.phase;
         let mut i = 0;
         while i < self.scratch.len() {
             let bone = self.scratch[i].bone as usize;
@@ -959,9 +1009,9 @@ impl Animator {
                     let f = if sum > 1e-6 { c.weight / sum * take } else { c.ease / ease * take };
                     let l = &self.layers[c.layer as usize];
                     let track = &l.clip.tracks[c.track as usize].1;
-                    let time = l.sample_time(phase);
+                    let LayerMix { time, cycles, .. } = self.mix[c.layer as usize];
                     t += f * track.translation.sample(time).map_or(bind.translation, Vec3::from_array);
-                    let r = track.rotation_after(time, l.cycles()).map_or(bind.rotation, |[w, x, y, z]| Quat::from_xyzw(x, y, z, w));
+                    let r = track.rotation_after(time, cycles).map_or(bind.rotation, |[w, x, y, z]| Quat::from_xyzw(x, y, z, w));
                     let mut v = Vec4::from(r);
                     let reference = l.aligned.get(c.slot as usize).copied().flatten().or(first).unwrap_or(v);
                     if v.dot(reference) < 0.0 {
@@ -1141,7 +1191,7 @@ impl Animator {
 mod tests {
     use super::*;
     use fnv_nif::anim::{Channel, TransformTrack};
-    use std::collections::HashMap;
+    use bevy::platform::collections::HashMap;
 
     /// Root, Bip01 (accumulation root), Bone A, Bone B.
     fn skeleton() -> Arc<PreparedSkeleton> {
@@ -1856,6 +1906,111 @@ mod tests {
         let j = a.restart(&c, 1, 1.0, Mode::Once, 0.0);
         a.layers[j].time = 10.0;
         assert_eq!(a.layers[j].cycles(), 0);
+    }
+
+    #[test]
+    fn same_number_of_bindings_can_have_a_different_order() {
+        let mut a = animator();
+        let both = clip(&[("A", [4., 0., 0.], 1), ("B", [0., 4., 0.], 1)], 1.);
+        let right = clip(&[("B", [0., 20., 0.], 1)], 1.);
+        let left = clip(&[("A", [40., 0., 0.], 1)], 1.);
+        a.want(&both, 0, 1., Mode::Loop, 0.);
+        a.want(&right, 1, 1., Mode::Loop, 0.);
+        a.pose();
+        assert_eq!(a.locals[3].translation.y, 12.);
+        // Only the weight changes. The two equally ranked clips now share 1:3.
+        a.layers[1].weight = 3.;
+        a.pose();
+        assert_eq!(a.locals[3].translation.y, 16.);
+        a.layers[0].sequence_priority = 1;
+        a.pose();
+        assert_eq!(a.locals[3].translation.y, 4.);
+        a.layers[0].sequence_priority = 0;
+        a.lift(1, 2);
+        a.pose();
+        assert_eq!(a.locals[3].translation.y, 20.);
+        a.restart(&left, 1, 1., Mode::Loop, 0.);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 22.);
+        assert_eq!(a.locals[3].translation.y, 4.);
+        // Switch which of two same-size layers is active, then remove one.
+        a.want(&right, 2, 1., Mode::Loop, 0.);
+        a.layers[1].ease = 0.;
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 4.);
+        assert_eq!(a.locals[3].translation.y, 12.);
+        a.layers[1].ease = 1.;
+        a.layers[2].ease = 0.;
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 22.);
+        assert_eq!(a.locals[3].translation.y, 4.);
+        a.cut(0);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 40.);
+        assert_eq!(a.locals[3].translation.y, 2.);
+    }
+
+    fn sliding(node: &str, axis: usize, len: f32, turn: Option<[f32; 4]>) -> Arc<Clip> {
+        use fnv_nif::anim::{Key, KeyKind, Keys};
+        let mut end = [0.0; 3];
+        end[axis] = 10.0 * len;
+        let key3 = |time: f32, value: [f32; 3]| Key { time, value, forward: [0.0; 3], backward: [0.0; 3], tbc: [0.0; 3] };
+        let key4 = |time: f32| Key { time, value: [1.0, 0.0, 0.0, 0.0], forward: [0.0; 4], backward: [0.0; 4], tbc: [0.0; 3] };
+        let rotation = if turn.is_some() { Channel::Keys(Keys { kind: KeyKind::Linear, keys: vec![key4(0.0), key4(len)] }) } else { Channel::Static(None) };
+        let tt = TransformTrack { translation: Channel::Keys(Keys { kind: KeyKind::Linear, keys: vec![key3(0.0, [0.0; 3]), key3(len, end)] }), rotation, euler: None, scale: Channel::Static(None), per_cycle: turn };
+        Arc::new(Clip {
+            name: "slide".into(),
+            start: 0.0,
+            stop: len,
+            frequency: 1.0,
+            cycle_type: 0,
+            tracks: vec![(node.to_string(), Arc::new(tt))],
+            priorities: vec![10],
+            skipped: 0,
+            accum_root: Some("Bip01".into()),
+            text_keys: Vec::new(),
+            visibility: Vec::new(),
+            emitters: Vec::new(),
+            materials: Vec::new(),
+            free: Vec::new(),
+            free_visibility: Vec::new(),
+            lights: Vec::new(),
+        })
+    }
+
+    /// The blend works out each layer's time and cycles once and samples all of the
+    /// layer's tracks there: each bone is where its own layer's clip has it, whatever the
+    /// other layers' times are, in each way a layer's time runs.
+    #[test]
+    fn each_layers_tracks_are_sampled_at_that_layers_own_time_and_cycles() {
+        let mut a = animator();
+        // A loop two cycles and a second in, its rotation adding 30° about z a cycle.
+        let (sin, cos) = 15.0f32.to_radians().sin_cos();
+        let looped = sliding("A", 0, 2.0, Some([cos, 0.0, 0.0, sin]));
+        // Played once, a second and a half into four.
+        let once = sliding("B", 1, 4.0, None);
+        let (i, j) = (a.want(&looped, 0, 1.0, Mode::Loop, 0.0), a.want(&once, 1, 1.0, Mode::Once, 0.0));
+        a.layers[i].time = 5.0;
+        a.layers[j].time = 1.5;
+        assert_eq!((a.layers[i].sample_time(a.phase), a.layers[i].cycles()), (1.0, 2));
+        assert_eq!((a.layers[j].sample_time(a.phase), a.layers[j].cycles()), (1.5, 0));
+        a.pose();
+        assert!(a.locals[2].translation.abs_diff_eq(Vec3::new(10.0, 0.0, 0.0), 1e-4), "the loop's second second: {}", a.locals[2].translation);
+        assert!(a.locals[2].rotation.abs_diff_eq(Quat::from_rotation_z(60.0f32.to_radians()), 1e-4), "two cycles' turn: {}", a.locals[2].rotation);
+        assert!(a.locals[3].translation.abs_diff_eq(Vec3::new(0.0, 15.0, 0.0), 1e-4), "the other layer's own time: {}", a.locals[3].translation);
+        // The same pose asked for again is the same pose.
+        let first = a.locals.clone();
+        a.pose();
+        assert_eq!(a.locals, first);
+        // On the shared phase: a quarter of the way through a two-second clip.
+        a.layers.clear();
+        let synced = sliding("A", 0, 2.0, None);
+        let k = a.want(&synced, 0, 1.0, Mode::Synced, 0.0);
+        a.phase = 0.25;
+        assert_eq!((a.layers[k].sample_time(a.phase), a.layers[k].cycles()), (0.5, 0));
+        a.pose();
+        assert!(a.locals[2].translation.abs_diff_eq(Vec3::new(5.0, 0.0, 0.0), 1e-4), "{}", a.locals[2].translation);
+        assert_eq!(a.locals[3].translation, Vec3::new(0.0, 2.0, 0.0), "no clip on it any more: its bind pose");
     }
 
     #[test]

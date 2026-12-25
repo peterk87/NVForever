@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn shared_locals_preserve_absent_zero_sparse_and_restored_slots_in_order() {
+    let mut expected = BTreeMap::from([(0u16, Value::Num(0.0)), (127, Value::Num(1.0)), (128, Value::Num(2.0)), (u16::MAX, Value::Num(3.0))]);
+    let mut actual = CaptureVars::from(expected.clone());
+    assert_eq!(actual.get(1), None);
+    assert_eq!(actual.get(0), Some(Value::Num(0.0)));
+    for step in 0..2048 {
+        let i = [0, 1, 17, 101, 126, 127, 128, 129, 300, 50000, u16::MAX][step % 11];
+        assert_eq!(actual.get(i), expected.get(&i).copied());
+        if step % 3 == 0 {
+            actual.remove(i);
+            expected.remove(&i);
+        } else {
+            let v = Value::Num(step as f64);
+            actual.insert(i, v);
+            expected.insert(i, v);
+        }
+        assert!(actual.iter().eq(expected.iter().map(|(&k, &v)| (k, v))));
+    }
+    let mut empty = CaptureVars::default();
+    empty.insert(u16::MAX, Value::Num(0.0));
+    assert!(empty.slots.is_empty());
+}
+
+#[test]
 fn exhausted_callable_regions_return_no_handle_before_adding_units_or_lambdas() {
     let (forms, refs, data) = fixture();
     let mut g = Game::new(
@@ -264,6 +288,49 @@ fn set_package_flag_uses_package_overrides_and_survives_same_run_session_only() 
 }
 
 #[test]
+fn temporary_reference_index_checks_the_whole_pick_and_expires_with_the_handles() {
+    use fnv_sim::Pick;
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let c = FormId::PLAYER_REF;
+    let item = FormId(0x1234);
+    let mut rows = Vec::new();
+    // Collide in the index, including across the transition from linear lookup.
+    for n in 0..40 {
+        let it = FormId(item.0 + n * 256);
+        rows.push((it, g.temp_ref(c, it)));
+    }
+    let picks = [
+        Pick::ANY,
+        Pick::row(None, 0),
+        Pick::row(Some(0.0), 0),
+        Pick::row(Some(-0.0), 0),
+        Pick::row(Some(f32::from_bits(0x7fc0_0001)), 9),
+        Pick::row(Some(f32::from_bits(0x7fc0_0002)), 9),
+        Pick::row(Some(0.0), 3),
+    ];
+    let ids = picks.map(|p| g.temp_ref_at(c, item, p));
+    assert_eq!(ids[0], rows[0].1);
+    for (i, &pick) in picks.iter().enumerate() {
+        assert!(!ids[..i].contains(&ids[i]));
+        assert_eq!(g.temp_ref_at(c, item, pick), ids[i]);
+    }
+    for &(it, id) in rows.iter().rev() {
+        assert_eq!(g.temp_ref(c, it), id);
+        assert_ne!(g.temp_ref(FormId(c.0 + 256), it), id);
+    }
+    g.expire_temp_refs();
+    for &(_, id) in &rows {
+        assert_eq!(g.temp_item(id), None);
+    }
+    for (n, &(it, _)) in rows.iter().rev().enumerate() {
+        let id = g.temp_ref(c, it);
+        assert_eq!(id, rows[n].1);
+        assert_eq!(g.temp_item(id), Some((c, it)));
+    }
+}
+
+#[test]
 fn temp_ref_is_bounded_strictly_below_bullet_snap_sound_base() {
     const {
         assert!(COMPILED_BASE < TEMP_REF_BASE);
@@ -317,4 +384,31 @@ fn fixture() -> (fnv_sim::FormStore, fnv_sim::RefTable, GameData) {
     let refs = fnv_sim::RefTable::default();
     let data = GameData::build(&lo, &schema, table, &json, &refs);
     (forms, refs, data)
+}
+
+#[test]
+fn snapshot_shares_immutable_lambda_code_and_keeps_the_legacy_json() {
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+    let maker = "Begin Function {}\nSetFunctionValue (Begin Function {}\nSetFunctionValue 7\nEnd)\nEnd\n";
+    let token = g.run_query(maker, Default::default()).unwrap();
+    let saved = g.checked_snapshot().unwrap();
+    assert_eq!(saved.lambdas.len(), 1);
+    let entry = &saved.lambdas[0];
+    assert_eq!(token, fnv_script::vm::XVal::Ref(entry.handle.unwrap()));
+    assert!(Arc::ptr_eq(&entry.lambda, &g.lambdas[0].lambda));
+    let expected = serde_json::to_vec(g.lambdas[0].lambda.as_ref()).unwrap();
+    drop(g);
+    // The writer can outlive the game. It must still emit an expression, not
+    // an ID, an extra wrapper, or a dependency on the old runtime.
+    let encoded = std::thread::spawn(move || serde_json::to_vec(&saved).unwrap()).join().unwrap();
+    let decoded: GameSnapshot = serde_json::from_slice(&encoded).unwrap();
+    let entry = &decoded.lambdas[0];
+    let value = serde_json::to_value(entry).unwrap();
+    let old: fnv_script::ir::XExpr = serde_json::from_value(value["lambda"].clone()).unwrap();
+    assert_eq!(serde_json::to_vec(&old).unwrap(), expected);
+    let world = World::restore(&forms, &refs, &decoded.sim).unwrap();
+    let restored = Game::restore(&data, world, Default::default(), &decoded).unwrap();
+    assert!(Arc::ptr_eq(&restored.lambdas[0].lambda, &entry.lambda));
+    assert_eq!(restored.checked_snapshot().unwrap().lambdas, decoded.lambdas);
 }

@@ -27,7 +27,7 @@ use bevy::camera::visibility::VisibilityRange;
 use bevy::prelude::*;
 use nvf_assets::NifMaterial;
 use nvf_assets::nif_surface_blend::NifBlendMaterial;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// How long a fade out or in lasts, seconds [design].
 pub const FADE_SECONDS: f32 = 0.75;

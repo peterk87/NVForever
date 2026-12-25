@@ -59,7 +59,7 @@ type Swapping = (
     Option<ResMut<'static, StagedPhys>>,
     (ResMut<'static, Player>, ResMut<'static, PlayerControl>, ResMut<'static, PlayerSeat>, ResMut<'static, Location>),
     (ResMut<'static, SimState>, Option<ResMut<'static, ScriptState>>),
-    Query<'static, 'static, &'static mut Transform, With<PlayerCamera>>,
+    Query<'static, 'static, (&'static mut Transform, &'static mut GlobalTransform, Has<ChildOf>), With<PlayerCamera>>,
 );
 
 /// The play side of a crossing (module notes).
@@ -95,8 +95,15 @@ pub fn apply_swap(world: &mut World, mut seen: Local<MessageCursor<PlaceSwap>>, 
     player.body_eye = player.body_eye.map(|e| cut.point(e));
     player.body_view = player.body_view.map(|q| Quat::from_rotation_z(cut.yaw) * q);
     control.crosshair = control.crosshair.map(|c| carried(&cut, c));
-    for mut t in &mut cams {
+    for (mut t, mut global, parented) in &mut cams {
         carry_camera(&cut, &mut t);
+        // The world streamer and imposters read the camera in Update, before
+        // PostUpdate propagates transforms. On a cut outside they would pick
+        // cells and regions using the interior's coordinates for one frame.
+        // The player's camera is a root. Leave any parented camera to Bevy.
+        if !parented {
+            *global = GlobalTransform::from(*t);
+        }
     }
     // 3. The place.
     *location = swap.to;
@@ -321,6 +328,23 @@ mod tests {
         assert_eq!((back.door, back.partner, back.dest), (0x20, 0x10, OUTSIDE));
         assert!(app.world().resource::<Staged>().ready_door(0x20), "E on the inside door cuts straight back");
         assert_eq!(stage_events(&app), vec![StageEvent::Restaged(back)]);
+    }
+
+    #[test]
+    fn a_cut_moves_the_root_camera_for_streaming_in_the_same_update() {
+        let link = saloon();
+        let mut app = app(link);
+        app.add_plugins(bevy::transform::TransformPlugin);
+        app.update();
+        let before = camera(&mut app).translation;
+        // Check when streaming runs, not after Bevy catches up in PostUpdate.
+        app.add_systems(Update, (move |cams: Query<(&Transform, &GlobalTransform), With<PlayerCamera>>| {
+            let (local, global) = cams.single().unwrap();
+            assert_ne!(local.translation, before);
+            assert_eq!(*global, GlobalTransform::from(*local));
+        }).after(apply_swap));
+        app.world_mut().write_message(crossing(&link));
+        app.update();
     }
 
     /// #5771: a crossing of a door that is not the staged one (staging moved on meanwhile)

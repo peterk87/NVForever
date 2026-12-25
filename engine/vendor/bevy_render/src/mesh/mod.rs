@@ -1,6 +1,8 @@
 pub mod allocator;
 #[cfg(feature = "morph")]
 pub mod morph;
+mod nvf_vertices;
+pub use nvf_vertices::{nvf_moved_vertices, NvfMovedVertices};
 
 use crate::{
     mesh::allocator::{ElementClass, MeshAllocationKey, MeshAllocator, MeshSlabId},
@@ -44,7 +46,8 @@ impl Plugin for MeshRenderAssetPlugin {
         app
             // 'Mesh' must be prepared after 'Image' as meshes rely on the morph target image being ready
             .add_plugins(RenderAssetPlugin::<RenderMesh, GpuImage>::default())
-            .add_plugins(MeshAllocatorPlugin);
+            .add_plugins(MeshAllocatorPlugin)
+            .add_plugins(nvf_vertices::NvfVerticesPlugin);
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -230,6 +233,18 @@ impl RenderAsset for RenderMesh {
         let vertex_count = mesh.count_vertices();
         let index_bytes = mesh.get_index_buffer_bytes().map(<[_]>::len).unwrap_or(0);
         Some(vertex_size * vertex_count + index_bytes)
+    }
+
+    /// NVForever: the mesh allocator sent the vertices and indices under its own budget;
+    /// only a morphed mesh may still have an image to send here.
+    fn nvf_counted(mesh: &Self::SourceAsset) -> bool {
+        #[cfg(feature = "morph")]
+        return mesh.morph_targets().is_none();
+        #[cfg(not(feature = "morph"))]
+        {
+            let _ = mesh;
+            true
+        }
     }
 
     /// Converts the extracted mesh into a [`RenderMesh`].

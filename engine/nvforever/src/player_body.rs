@@ -112,6 +112,7 @@ use nvf_assets::material_anim::StoredLook;
 use nvf_assets::anim_play::Clip;
 use nvf_assets::model::ModelCtx;
 use nvf_assets::nif_material::NifMaterial;
+use nvf_assets::read_pool::ReadPriority;
 use nvf_play::combat::WeaponAnim;
 use nvf_play::control::{BodyView, PlayerControl};
 use nvf_play::phys::PhysState;
@@ -119,7 +120,7 @@ use nvf_play::player::{MoveIntent, Player, MAX_PITCH};
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::PlayWorld;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Layer roles ([`Animator`] tags).
@@ -414,6 +415,29 @@ mod own_neck_clear_tests {
         let (w80, w89) = (own_neck_clear(-d(80.0), wide), own_neck_clear(-d(89.0), wide));
         assert!(own_body_back(-d(89.0)) < w89 && w80 < w89, "{w80} {w89}");
         assert!((w89 - (NECK_HOLE_DOWN * d(41.8 - 1.0 + 2.0).tan() + NECK_HOLE_AHEAD)).abs() < 0.05, "{w89}");
+    }
+}
+
+#[cfg(test)]
+mod hotkey_model_tests {
+    use super::*;
+    use nvf_play::hotkeys::{Hotkeys, Slot};
+
+    /// A hotkey's weapon is asked for in both views with the slot's mods; an item that is
+    /// no weapon and an empty slot ask for nothing.
+    #[test]
+    fn a_hotkeys_weapon_is_read_ahead_for_both_views() {
+        let world = crate::outfits::tests::appearance_world();
+        let mut keys = Hotkeys::default();
+        keys.0[0] = Some(Slot::new(2, 0));
+        keys.0[3] = Some(Slot::new(1, 0));
+        let got = hotkey_models(&world.actors, &keys);
+        let w = &world.actors.weapons[&FormId(2)];
+        let want: Vec<(String, bool)> = [false, true].into_iter().map(|first| (fnv_actor::resolve::mesh_path(w.model_for(first, 0).unwrap()), first)).collect();
+        assert_eq!(got.iter().map(|(p, f, _)| (p.clone(), *f)).collect::<Vec<_>>(), want);
+        let modded = (0..8).find(|&m| w.modded_model(false, m).is_some()).unwrap();
+        keys.0[0] = Some(Slot::new(2, modded));
+        assert_eq!(hotkey_models(&world.actors, &keys)[0].0, fnv_actor::resolve::mesh_path("modded.nif"));
     }
 }
 
@@ -1080,6 +1104,8 @@ type Overrides = Arc<HashMap<String, Vec<String>>>;
 
 #[cfg(test)]
 mod override_prefetch_tests;
+
+mod weapon_clips_ahead;
 
 #[derive(Default)]
 struct PlayerOverrides {
@@ -1813,7 +1839,7 @@ impl Rig {
         // (`2hrhandgrip3_combatshotgun.kf`): the folder's one for that prefix and number.
         if let (None, ClipKey::Grip(p, n)) = (&path, key) {
             let stem = format!("{}{p}handgrip{n}_", self.folder);
-            path = ctx.models.data.vfs.paths(|x| x.starts_with(&stem) && x.ends_with(".kf") && !x[self.folder.len()..].contains('\\')).into_iter().min();
+            path = ctx.models.data.vfs.paths_under(&stem, |x| x.starts_with(&stem) && x.ends_with(".kf") && !x[self.folder.len()..].contains('\\')).into_iter().min();
         }
         let found = path.and_then(|path| {
             // The check keeps to the upper body: the legs walk on. Cache that
@@ -2494,17 +2520,6 @@ impl PlayerBody {
         Some((r.root, rig))
     }
 
-    /// Borrowed view of a built player rig `(root, skel, nodes)` without cloning
-    /// `ActorRig` per frame, for `nif_mirror`'s per-frame index [design].
-    pub(crate) fn script_rig_ref(
-        &self,
-        first_person: bool,
-    ) -> Option<(Entity, &Arc<nvf_assets::actor::PreparedSkeleton>, &[Entity])> {
-        let body = self.body.as_ref()?;
-        let r = if first_person { body.first.as_ref()? } else { &body.third };
-        Some((r.root, &r.animator.skel, &r.animator.nodes))
-    }
-
     /// Both player rig animators `(first, third)` and whether the first-person rig is
     /// currently shown, for KF `ScriptLine:` text-key dispatch (`anim_sounds.rs`) [design].
     pub(crate) fn script_animators(&self) -> (Option<&Animator>, Option<&Animator>, bool) {
@@ -2544,15 +2559,6 @@ impl PlayerBody {
             }),
             ..Self::default()
         }
-    }
-
-    /// Mutate one player rig node mapping in place (preserving the `Vec` allocation
-    /// address and length) to test `nif_mirror`'s rig-identity cache invalidation.
-    #[cfg(test)]
-    pub(crate) fn set_test_rig_node(&mut self, first_person: bool, index: usize, entity: Entity) {
-        let body = self.body.as_mut().expect("synthetic player body");
-        let r = if first_person { body.first.as_mut().expect("first-person rig") } else { &mut body.third };
-        r.animator.nodes[index] = entity;
     }
 
     /// Build the actual player rigs through the owning resolver/asset path for
@@ -2811,6 +2817,8 @@ impl Plugin for PlayerBodyPlugin {
             .init_resource::<crate::script_sequences::PlayerSequences>()
             .add_systems(Update, (restore_warm_pose, crate::furniture::drive_player, ensure_body, crate::weapon_lower::sense, apply_anim_overrides, sync_runtime_extra, crate::script_sequences::prepare, sense_dialogue_zoom, drive_body, sync_third_layers, drive_weapon_emitters, shade_light, draw_warm_pose).chain().in_set(nvf_play::player::BodySet))
             .add_systems(Update, toggle_iron_sights)
+            .add_systems(Update, keep_hotkey_weapons.run_if(bevy::time::common_conditions::on_real_timer(std::time::Duration::from_secs(1))))
+            .add_systems(Update, weapon_clips_ahead::read_ahead.run_if(bevy::time::common_conditions::on_real_timer(weapon_clips_ahead::GAP)))
             .add_systems(PostUpdate, sync_dialogue_rig_visibility.before(VisibilitySystems::VisibilityPropagate))
             .add_systems(PostUpdate, sync_hidden_biped_slots.after(crate::nif_mirror::MirrorSystems).before(VisibilitySystems::VisibilityPropagate))
             .add_systems(
@@ -2822,8 +2830,8 @@ impl Plugin for PlayerBodyPlugin {
             )
             .add_systems(PostUpdate, follow_script_nodes.after(crate::nif_mirror::MirrorSystems).before(bevy::transform::TransformSystems::Propagate))
             .add_systems(PostUpdate, near_shade_casters.after(bevy::light::SimulationLightSystems::CheckLightVisibility))
-            .add_systems(PostUpdate, sequence_pose_aid::observe.after(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(PostUpdate, nvf_play::aid_systems(sequence_pose_aid::observe, &["NVF_PLAY_TEST_SEQUENCE_POSE"]).after(bevy::transform::TransformSystems::Propagate))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -3111,13 +3119,51 @@ fn default_eye(skel: &PreparedSkeleton, head: usize) -> Vec3 {
     bind.inverse().transform_point3(world.into())
 }
 
+/// Seconds the player's weapon change waits for the weapon's models to be prepared on a worker
+/// thread before they are read on this one, as before [design: a model takes 3-32 ms, and its
+/// read goes before the streaming ones; the old weapon in the hands for longer would be seen].
+const WEAPON_WAIT: f32 = 0.5;
+
+/// A model a weapon is drawn with: path, whether the first-person one, and the weapon's
+/// alternate textures for the view, as [`ensure_body`] asks for it.
+type WeaponModel<'a> = (String, bool, &'a [fnv_world::alt_textures::AltTexture]);
+
+/// The models weapon `id` with the mods `mods` is drawn with, one a view (none for an item
+/// that is no weapon, or a view that wears its model as an addon).
+fn weapon_models(actors: &fnv_actor::ActorForms, id: FormId, mods: u8) -> impl Iterator<Item = WeaponModel<'_>> {
+    let w = actors.weapons.get(&id);
+    [false, true].into_iter().filter_map(move |first| {
+        let w = w?;
+        let model = w.model_for(first, mods).filter(|m| !first_person::is_own_addon_model(actors, w, m))?;
+        Some((fnv_actor::resolve::mesh_path(model), first, actors.weapon_alt_textures(id, first, mods)))
+    })
+}
+
+/// The models the hotkeys' weapons are drawn with ([`weapon_models`]).
+fn hotkey_models<'a>(actors: &'a fnv_actor::ActorForms, hotkeys: &nvf_play::hotkeys::Hotkeys) -> Vec<WeaponModel<'a>> {
+    hotkeys.0.iter().flatten().flat_map(|slot| weapon_models(actors, FormId(slot.item), slot.mods)).collect()
+}
+
+/// Once a second: the weapons on the hotkeys have their models prepared on worker threads
+/// and held, so drawing one does not read it in that frame [engineering choice: each first
+/// switch to a weapon took 7-37 ms of a frame; observed in play, 2026-12-16].
+fn keep_hotkey_weapons(
+    world: Option<Res<ActorWorld>>,
+    hotkeys: Option<Res<nvf_play::hotkeys::Hotkeys>>,
+    mut models: ModelCtx,
+    mut held: Local<Vec<Arc<nvf_assets::model::PreparedModel>>>,
+) {
+    let (Some(world), Some(hotkeys)) = (world, hotkeys) else { return };
+    *held = hotkey_models(&world.actors, &hotkeys).into_iter().filter_map(|(path, first, swaps)| models.model_view_ready(&path, first, swaps).flatten()).collect();
+}
+
 #[derive(Default)]
 struct BodyRebuildState {
     last_look: f32,
     last_pipboy_resets: u64,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn ensure_body(
     mut commands: Commands,
     world: Option<Res<ActorWorld>>,
@@ -3130,7 +3176,7 @@ fn ensure_body(
     layered: Query<(), crate::place_layers::Layered>,
     (death, knock): (Res<crate::death_cam::DeathCam>, Res<crate::player_knockdown::PlayerKnockdown>),
     pip: Option<Res<nvf_play::pipboy::PipBoy>>,
-    (mut script, real, mut rebuild): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<BodyRebuildState>),
+    (mut script, real, mut rebuild, mut kept, mut weapon_since): (Option<ResMut<nvf_play::script::ScriptState>>, Res<Time<Real>>, Local<BodyRebuildState>, Local<Vec<Arc<nvf_assets::model::PreparedModel>>>, Local<Option<(Option<FormId>, u8, f32)>>),
 ) {
     let (Some(world), Ok(world_root)) = (world, root.single()) else { return };
     // [design, #5771] A seamless door's crossing makes the other world root the current one
@@ -3153,6 +3199,7 @@ fn ensure_body(
     // The dead or knocked-down player's body lies as its ragdoll left it: it is not
     // rebuilt.
     if state.failed.is_some() || death.down() || knock.ragdolled() {
+        *weapon_since = None;
         return;
     }
     let lowering = pip.as_deref().is_some_and(|p| p.phase == nvf_play::pipboy::Phase::Lowering);
@@ -3164,6 +3211,26 @@ fn ensure_body(
     // The look chosen in the character creator (docs/spec-notes/character-creator.md §5).
     let look = script.as_deref().and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.player.look.as_ref()).map(nvf_play::creator::actor_look);
     let state = &mut *state;
+    // A weapon change waits until the weapon's models are prepared on a worker thread, the old
+    // weapon in the hands meanwhile, as an NPC's does (`arm_ahead`): read here, the change took
+    // 3-32 ms of a frame. The whole update waits, as the weapon can dress the body too
+    // ([`equipped`]: "Hide Backpack", a hand model). A script's reload does not wait.
+    let changed = state.body.is_some() && (state.motion.weapon != weapon || state.motion.weapon_mods != weapon_mods);
+    if changed && !update_3d && equip_mask == 0 && crate::arm_ahead::on() {
+        // Every model is asked for, so both views' are under way at once.
+        let missing = weapon.into_iter().flat_map(|id| weapon_models(&world.actors, id, weapon_mods)).filter(|(path, first, swaps)| models.model_view_ready_at(path, *first, swaps, ReadPriority::NOW).is_none()).count();
+        if missing > 0 {
+            let now = real.elapsed_secs();
+            // Each weapon has its own wait: another picked meanwhile starts anew.
+            let since = weapon_since.filter(|&(w, m, _)| w == weapon && m == weapon_mods).map_or(now, |(.., t)| t);
+            *weapon_since = Some((weapon, weapon_mods, since));
+            if now - since < WEAPON_WAIT {
+                return;
+            }
+            warn!("player weapon: its models were not in after {WEAPON_WAIT} s: read on this thread");
+        }
+    }
+    *weapon_since = None;
     let force_body = update_3d || pipboy_reset || (equip_mask & !fnv_extender::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
     let force_weapon = update_3d || (equip_mask & fnv_extender::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
     if update_3d {
@@ -3282,6 +3349,17 @@ fn ensure_body(
         // With the weapon's alternate textures for the view (texture-swaps.md §4).
         let swaps = weapon.map_or(&[][..], |id| world.actors.weapon_alt_textures(id, rig.view == View::First, weapon_mods));
         let pm = models.model_swapped(&path, rig.view == View::First, swaps);
+        // [engine choice] The last few weapon models drawn stay held, so the model cache
+        // does not let them go while the weapon is away (a view switch, holstering, a
+        // swap and back): each was prepared again on the main thread, 3-18 ms.
+        if let Some(pm) = &pm {
+            if !kept.iter().any(|k| Arc::ptr_eq(k, pm)) {
+                kept.push(pm.clone());
+                if kept.len() > 6 {
+                    kept.remove(0);
+                }
+            }
+        }
         match pm {
             Some(pm) => {
                 // The holder stands for the model's root, whose own transform is left out
@@ -6334,7 +6412,7 @@ fn drive_weapon_emitters(state: Res<PlayerBody>, mut emitters: Query<&mut crate:
                 on.insert(name.clone(), rate);
             }
         }
-        let was = em.driven.as_ref().map_or(0, HashMap::len);
+        let was = em.driven.as_ref().map_or(0, |driven| driven.len());
         if was != on.len() {
             // Smoke tests read it (`thrown-dynamite`): the fuse lit in the hand.
             info!("player {:?} rig weapon particles: {}", rig.view, if on.is_empty() { "off".to_string() } else { format!("{:?} on", on.keys().collect::<Vec<_>>()) });
@@ -9464,6 +9542,69 @@ mod tests {
         assert_eq!(body2.third.weapon_model, Some(after_weapon));
     }
 
+    /// The player takes up weapon 5 (`weapon.nif`, which nothing has read yet) for the one
+    /// in hand.
+    fn take_up_another_weapon(app: &mut App) -> FormId {
+        let (old, new) = (FormId(2), FormId(5));
+        let mut sim = app.world_mut().resource_mut::<SimState>();
+        let inv = sim.world.get(FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap();
+        inv.remove(old, 1);
+        inv.add(new, 1);
+        inv.set_equipped(new);
+        new
+    }
+
+    /// The weapon the player's rigs hold and its model in third person, and the body's root.
+    fn in_hand(app: &App) -> (Option<FormId>, Option<Entity>, Entity) {
+        let player = app.world().resource::<PlayerBody>();
+        let third = &player.body.as_ref().unwrap().third;
+        (player.motion.weapon, third.weapon_model, third.root)
+    }
+
+    #[test]
+    fn a_new_weapon_is_prepared_off_this_thread_with_the_old_one_still_in_hand() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, _files) = player_refresh_fixture();
+        let before = in_hand(&app);
+        let new = take_up_another_weapon(&mut app);
+        app.update();
+        assert_eq!(in_hand(&app), before, "neither the weapon nor the body changes before the model is prepared");
+        let began = std::time::Instant::now();
+        while in_hand(&app) == before {
+            assert!(began.elapsed().as_secs() < 30, "the model came in");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            app.world_mut().run_system_once(|mut models: ModelCtx| models.take_fetched(0.0, None)).unwrap();
+            app.update();
+        }
+        let after = in_hand(&app);
+        assert_eq!(after.0, Some(new));
+        assert!(after.1.is_some_and(|e| Some(e) != before.1), "{after:?}");
+        // Fists need no model: no wait.
+        app.world_mut().resource_mut::<SimState>().world.get(FormId::PLAYER_REF).unwrap().inventory.as_mut().unwrap().remove(new, 1);
+        app.update();
+        assert_eq!((in_hand(&app).0, in_hand(&app).1), (None, None));
+    }
+
+    #[test]
+    fn a_new_weapon_whose_model_does_not_come_in_is_read_here_at_the_limit() {
+        let (mut app, _files) = player_refresh_fixture();
+        let pass = |app: &mut App, secs: f32| {
+            app.world_mut().resource_mut::<Time<Real>>().update_with_duration(std::time::Duration::from_secs_f32(secs));
+            app.update();
+        };
+        pass(&mut app, 0.0);
+        let before = in_hand(&app);
+        // What the worker prepares is never taken in here.
+        let new = take_up_another_weapon(&mut app);
+        pass(&mut app, 0.0);
+        pass(&mut app, WEAPON_WAIT - 0.1);
+        assert_eq!(in_hand(&app), before);
+        pass(&mut app, 0.2);
+        let after = in_hand(&app);
+        assert_eq!(after.0, Some(new));
+        assert!(after.1.is_some_and(|e| Some(e) != before.1), "{after:?}");
+    }
+
     #[test]
     fn reload_equipped_models_weapon_slot_respawns_player_weapon_without_rebuilding_body() {
         use fnv_game::game::RunCtx;
@@ -9740,7 +9881,7 @@ mod tests {
             parents: vec![None, Some(0), Some(1), Some(2)],
             locals: vec![Transform::IDENTITY; 4],
             bind_world: vec![Affine3A::IDENTITY; 4],
-            by_name: HashMap::from([
+            by_name: bevy::platform::collections::HashMap::from([
                 ("Bip01 Spine2".into(), 1),
                 ("Bip01 L UpperArm".into(), 2),
                 ("Bip01 L Forearm".into(), 3),

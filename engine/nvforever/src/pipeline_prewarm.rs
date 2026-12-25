@@ -33,10 +33,10 @@
 //! none is (the game's own users add it when they spawn: particles, effects, the player's
 //! body, which this leaves alone).
 
-use bevy::camera::visibility::{check_visibility_ranges, NoFrustumCulling, VisibilityRange};
+use bevy::camera::visibility::{check_visibility_ranges, NoFrustumCulling, NvfVisibilityPass, VisibilityRange};
 use bevy::prelude::*;
 use nvf_play::loading::Loading;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// Maximum newly-spawned meshes drawn unculled per frame during Android loading prewarm
 /// (#7981). Each slice is unculled for a single render frame only (no post-upload hold),
@@ -87,7 +87,14 @@ impl Plugin for PipelinePrewarmPlugin {
 #[derive(Resource, Default)]
 struct SavedRanges(Vec<(Entity, VisibilityRange)>);
 
-fn widen_ranges(mut saved: ResMut<SavedRanges>, mut meshes: Query<(Entity, &mut VisibilityRange), With<Prewarmed>>) {
+fn widen_ranges(mut saved: ResMut<SavedRanges>, mut meshes: Query<(Entity, &mut VisibilityRange), With<Prewarmed>>, pass: Option<ResMut<NvfVisibilityPass>>) {
+    if meshes.is_empty() {
+        return;
+    }
+    // The walk that culls goes by the change ticks, which this write leaves alone.
+    if let Some(mut pass) = pass {
+        pass.ask_each_object();
+    }
     for (entity, mut range) in &mut meshes {
         saved.0.push((entity, range.clone()));
         let range = range.bypass_change_detection();

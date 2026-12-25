@@ -412,9 +412,12 @@ impl SpecializedMeshPipeline for PrepassPipelineSpecializer {
 }
 
 fn is_depth_only_opaque_prepass(mesh_key: MeshPipelineKey) -> bool {
-    !mesh_key.intersects(MeshPipelineKey::MAY_DISCARD | MeshPipelineKey::PREPASS_READS_MATERIAL)
-        && mesh_key.intersection(MeshPipelineKey::ALL_PREPASS_BITS)
-            == MeshPipelineKey::DEPTH_PREPASS
+    !mesh_key.intersects(
+        MeshPipelineKey::MAY_DISCARD
+            | MeshPipelineKey::PREPASS_READS_MATERIAL
+            | MeshPipelineKey::VISIBILITY_RANGE_DITHER,
+    ) && mesh_key.intersection(MeshPipelineKey::ALL_PREPASS_BITS)
+        == MeshPipelineKey::DEPTH_PREPASS
 }
 
 impl PrepassPipeline {
@@ -1248,6 +1251,10 @@ pub(crate) fn specialize_prepass_material_meshes(
                     continue;
                 }
                 let Some(mesh) = render_meshes.get(mesh_instance.mesh_asset_id()) else {
+                    // NVForever: retry once the mesh asset finishes uploading.
+                    view_pending_prepass_mesh_material_queues
+                        .current_frame
+                        .insert((*render_entity, *visible_entity));
                     continue;
                 };
 
@@ -1545,7 +1552,12 @@ pub fn queue_prepass_material_meshes(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
                                 pipeline: pipeline_id,
-                                material_bind_group_index: Some(material.binding.group.0),
+                                material_bind_group_index: Some(
+                                    crate::material::material_bind_group_sort_key(
+                                        material_instance.asset_id.type_id(),
+                                        material.binding.group.0,
+                                    ),
+                                ),
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {
@@ -1566,7 +1578,10 @@ pub fn queue_prepass_material_meshes(
                             if Some(draw_function) == depth_only_draw_function {
                                 None
                             } else {
-                                Some(material.binding.group.0)
+                                Some(crate::material::material_bind_group_sort_key(
+                                    material_instance.asset_id.type_id(),
+                                    material.binding.group.0,
+                                ))
                             };
                         opaque_phase.add(
                             OpaqueNoLightmap3dBatchSetKey {
@@ -1593,7 +1608,12 @@ pub fn queue_prepass_material_meshes(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
                                 pipeline: pipeline_id,
-                                material_bind_group_index: Some(material.binding.group.0),
+                                material_bind_group_index: Some(
+                                    crate::material::material_bind_group_sort_key(
+                                        material_instance.asset_id.type_id(),
+                                        material.binding.group.0,
+                                    ),
+                                ),
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {
@@ -1611,7 +1631,12 @@ pub fn queue_prepass_material_meshes(
                             OpaqueNoLightmap3dBatchSetKey {
                                 draw_function,
                                 pipeline: pipeline_id,
-                                material_bind_group_index: Some(material.binding.group.0),
+                                material_bind_group_index: Some(
+                                    crate::material::material_bind_group_sort_key(
+                                        material_instance.asset_id.type_id(),
+                                        material.binding.group.0,
+                                    ),
+                                ),
                                 slabs: mesh_slabs,
                             },
                             OpaqueNoLightmap3dBinKey {

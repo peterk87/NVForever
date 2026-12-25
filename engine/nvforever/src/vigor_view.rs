@@ -78,9 +78,24 @@ const PICTURE_Z: GlobalZIndex = GlobalZIndex(-100);
 
 pub struct VigorViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct VigorShowSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct VigorRoomSet;
+
 impl Plugin for VigorViewPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Fade>().add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync)).add_systems(PostUpdate, room);
+        app.init_resource::<Fade>()
+            .add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(VigorShowSet))
+            .add_systems(PostUpdate, room.in_set(VigorRoomSet));
+        nvf_assets::gate_set(app, Update, VigorShowSet, |m: Option<Res<VigorMenu>>, fade: Res<Fade>, mut was: Local<bool>| {
+            let on = m.is_some_and(|m| m.is_open()) || fade.0 > 0.0;
+            let run = on || *was;
+            *was = on;
+            run
+        });
+        nvf_assets::gate_set(app, PostUpdate, VigorRoomSet, |fade: Res<Fade>| fade.0 > 0.0);
     }
 }
 
@@ -128,7 +143,8 @@ fn image_size(window: &Query<&Window, With<PrimaryWindow>>) -> Extent3d {
 
 /// The camera, the lights and the full-screen node.
 fn spawn(commands: &mut Commands, images: &mut Assets<Image>, size: Extent3d, player: Entity, projection: &PerspectiveProjection) -> (Entity, Entity, Handle<Image>) {
-    let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = images.add(image);
     let layer = RenderLayers::layer(VIGOR_LAYER);

@@ -441,6 +441,23 @@ fn drawn_source(
 /// The reference a mesh draws.
 type Whose = (Option<&'static RefVisual>, Option<&'static crate::destroyed::StagedShape>);
 
+/// NVF_CORE_SEEK=0 turns this off: skip the deep lookup for known non-wearers on a full search only.
+fn screen_seek() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::dev_aids::perf_switch("NVF_CORE_SEEK"))
+}
+
+/// A search may encounter a material before a worker supplies it. Keep those and
+/// both possible sources of a terrain blend. The ordinary changed set is untouched.
+type SearchShape = (Entity, Option<&'static MeshMaterial3d<NifMaterial>>, Option<&'static BlendShape>);
+
+fn possible_wearer(plain: Option<&MeshMaterial3d<NifMaterial>>, terrain: Option<&BlendShape>, materials: &Assets<NifMaterial>) -> bool {
+    // With both a plain material and a clone, drawn_source is None. With only a
+    // plain material it is always the plain one. Only the clone can need original.
+    plain.map(|m| m.0.id()).or_else(|| terrain.map(|t| t.original.id()))
+        .is_some_and(|id| materials.get(id).is_none_or(|m| m.extension.solid_core.is_some()))
+}
+
 /// Keep every placed shape's core as the module notes say.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn follow(
@@ -452,12 +469,13 @@ fn follow(
     (textures, data): (Option<Res<TextureCache>>, Option<Res<GameData>>),
     mut events: MessageReader<AssetEvent<NifMaterial>>,
     mut lost: Lost,
-    (all, moved): (Query<Entity, Placed>, MovedQueries),
+    (all, moved): (Query<SearchShape, Placed>, MovedQueries),
     shapes: Query<Shape, Placed>,
     cores: Query<Core>,
     core_entities: Query<Entity, With<SolidCore>>,
     (parents, rigs): (Query<&ChildOf>, Query<(), Or<(With<ActorRig>, With<DoorFade>)>>),
     mut look: Local<EntityHashSet>,
+    mut skip: Local<Vec<bool>>,
 ) {
     let st = &mut *state;
     let want = wanted.is_some_and(|w| w.0);
@@ -497,7 +515,7 @@ fn follow(
         st.forget_removed(events.read());
         // Those gone since, or put in anew under their id (without the mark), are forgotten.
         st.animated.retain(|id| materials.get(*id).and_then(|m| m.extension.solid_core.as_ref()).is_some_and(|s| s.animated));
-        look.extend(all.iter());
+        look.extend(all.iter().map(|(e, ..)| e));
     }
     // The materials and the meshes whose cores have to be settled.
     let mut changed_sources: HashSet<AssetId<NifMaterial>> = HashSet::default();
@@ -526,10 +544,35 @@ fn follow(
             }
         }
     }
-    if seek {
-        look.extend(all.iter());
+    let screened = seek && screen_seek();
+    if screened {
+        // Preserve the search set and its iteration order. Only omit a lookup
+        // that would be leave() on an unwatched entity. Index reuse is safe:
+        // a watch on ANY generation disallows the shortcut at that index.
+        skip.fill(false);
+        look.extend(all.iter().map(|(e, plain, terrain)| {
+            let i = e.index_u32() as usize;
+            // Fall through to the full test for very sparse, high indices.
+            if i < 1 << 20 && !possible_wearer(plain, terrain, &materials) {
+                if i >= skip.len() {
+                    skip.resize((i + 1).next_power_of_two(), false);
+                }
+                skip[i] = true;
+            }
+            e
+        }));
+        for e in st.watched.keys() {
+            if let Some(bit) = skip.get_mut(e.index_u32() as usize) {
+                *bit = false;
+            }
+        }
+    } else if seek {
+        look.extend(all.iter().map(|(e, ..)| e));
     }
     for &e in look.iter() {
+        if screened && skip.get(e.index_u32() as usize).copied().unwrap_or(false) {
+            continue;
+        }
         let source = shapes.get(e).ok().and_then(|(_, material, _, _, _, (clone, terrain), (skinned, morphs, cloaked))| {
             drawn_source(material, clone, terrain, &materials, blends.as_deref())
                 .filter(|_| !skinned && !morphs && !cloaked)
@@ -1217,6 +1260,18 @@ pub(crate) mod tests {
             app.update();
             assert_eq!(count(&mut app), 1, "empty between: {empty_between}");
         }
+    }
+
+    #[test]
+    fn search_keeps_missing_materials_and_candidates() {
+        let mut materials = Assets::<NifMaterial>::default();
+        let m = MeshMaterial3d(materials.add(nif_material(StandardMaterial::default())));
+        let candidate = MeshMaterial3d(materials.add(tank()));
+        assert!(!possible_wearer(None, None, &materials));
+        assert!(!possible_wearer(Some(&m), None, &materials));
+        assert!(possible_wearer(Some(&candidate), None, &materials));
+        materials.remove(m.0.id());
+        assert!(possible_wearer(Some(&m), None, &materials));
     }
 
     /// A wearer whose material can have no core from the start, and later one that can under the

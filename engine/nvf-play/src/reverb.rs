@@ -71,7 +71,7 @@ use crate::{Location, PlayWorld};
 use bevy::prelude::*;
 use fnv_combat::fx::Sound;
 use fnv_world::audio;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 /// An I3DL2 environment preset (`DSFXI3DL2Reverb`'s fields, in its order).
@@ -342,55 +342,214 @@ fn ftz(x: f32) -> f32 {
     }
 }
 
-struct Comb {
-    buf: Vec<f32>,
+/// The frames the reverb works on at once.
+const BLOCK: usize = 32;
+/// The frames the combs work on at once: a square with the eight combs, and far fewer than
+/// the shortest comb's delay (101 samples, at [`Reverb::new`]'s lowest rate and density), so
+/// nothing read in a tile was written in it.
+const TILE: usize = 8;
+/// A number for each comb, or for each frame of a tile.
+type Row = [f32; TILE];
+
+/// A delay line: a ring as long as the delay, so the sample `len` frames old is read where
+/// the new one goes.
+struct Ring {
+    buf: Box<[f32]>,
     at: usize,
-    feedback: f32,
-    damp: f32,
-    one_minus_damp: f32,
-    store: f32,
-    input_gain: f32,
 }
 
-impl Comb {
-    fn new(len: usize, preset: &Preset, rate: f32, count: usize) -> Comb {
-        let len = len.max(1);
-        let t60 = preset.decay_time.max(0.05);
-        let feedback = 10f32.powf(-3.0 * len as f32 / (t60 * rate));
-        let hf_feedback = 10f32.powf(-3.0 * len as f32 / (t60 * preset.decay_hf_ratio.clamp(0.05, 1.0) * rate));
-        let damp = lowpass_coefficient(hf_feedback / feedback, preset.hf_reference, rate);
-        let input_gain = ((1.0 - feedback * feedback) / count as f32).sqrt();
-        Comb { buf: vec![0.0; len], at: 0, feedback, damp, one_minus_damp: 1.0 - damp, store: 0.0, input_gain }
+impl Ring {
+    fn new(len: usize) -> Ring {
+        Ring { buf: vec![0.0; len].into_boxed_slice(), at: 0 }
+    }
+
+    /// The next tile of delayed samples.
+    #[inline(always)]
+    fn read(&self) -> Row {
+        match self.buf[self.at..].first_chunk() {
+            Some(row) => *row,
+            None => self.read_over_end(),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn read_over_end(&self) -> Row {
+        std::array::from_fn(|k| self.buf[(self.at + k) % self.buf.len()])
+    }
+
+    /// Puts a tile in the place of the one read.
+    #[inline(always)]
+    fn write(&mut self, row: &Row) {
+        match self.buf[self.at..].first_chunk_mut() {
+            Some(place) => *place = *row,
+            None => self.write_over_end(row),
+        }
+        self.advance(TILE);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn write_over_end(&mut self, row: &Row) {
+        let len = self.buf.len();
+        for (k, s) in row.iter().enumerate() {
+            self.buf[(self.at + k) % len] = *s;
+        }
     }
 
     #[inline(always)]
-    fn run(&mut self, x: f32) -> f32 {
-        let at = self.at;
-        let out = self.buf[at];
-        self.store = ftz(out * self.one_minus_damp + self.store * self.damp);
-        self.buf[at] = ftz(x * self.input_gain + self.store * self.feedback);
-        let next = at + 1;
-        self.at = if next < self.buf.len() { next } else { 0 };
-        out
+    fn advance(&mut self, by: usize) {
+        self.at += by;
+        if self.at >= self.buf.len() {
+            self.at -= self.buf.len();
+        }
+    }
+}
+
+/// Eight rows of eight turned about: the combs' samples by frame, or back.
+#[inline(always)]
+fn turned(r: &[Row; TILE]) -> [Row; TILE] {
+    let row = |i: usize| -> Row { [r[0][i], r[1][i], r[2][i], r[3][i], r[4][i], r[5][i], r[6][i], r[7][i]] };
+    [row(0), row(1), row(2), row(3), row(4), row(5), row(6), row(7)]
+}
+
+/// The combs' outputs summed, a tile of frames. Added in the combs' order: a sum put
+/// together another way would round differently.
+#[inline(always)]
+fn summed(combs: &[Row; TILE]) -> Row {
+    let mut sum = [0.0; TILE];
+    for comb in combs {
+        for (s, x) in sum.iter_mut().zip(comb) {
+            *s += x;
+        }
+    }
+    sum
+}
+
+/// One ear's eight feedback combs, each with a low-pass in its loop.
+struct CombBank {
+    rings: [Ring; 8],
+    feedback: Row,
+    damp: Row,
+    one_minus_damp: Row,
+    store: Row,
+    input_gain: Row,
+}
+
+impl CombBank {
+    fn new(preset: &Preset, rate: f32, scale: f32, density: f32, spread: usize) -> Self {
+        let mut feedback = [0.0; 8];
+        let mut damp = [0.0; 8];
+        let mut input_gain = [0.0; 8];
+        let rings = std::array::from_fn(|i| {
+            let len = ((((COMBS[i] + spread) as f32) * scale * density).round() as usize).max(1);
+            let t60 = preset.decay_time.max(0.05);
+            feedback[i] = 10f32.powf(-3.0 * len as f32 / (t60 * rate));
+            let hf_feedback = 10f32.powf(-3.0 * len as f32 / (t60 * preset.decay_hf_ratio.clamp(0.05, 1.0) * rate));
+            damp[i] = lowpass_coefficient(hf_feedback / feedback[i], preset.hf_reference, rate);
+            input_gain[i] = ((1.0 - feedback[i] * feedback[i]) / COMBS.len() as f32).sqrt();
+            Ring::new(len)
+        });
+        Self { rings, feedback, damp, one_minus_damp: damp.map(|d| 1.0 - d), store: [0.0; 8], input_gain }
+    }
+
+    /// One frame of the combs' loops: `row` is what they give out, then what goes in.
+    #[inline(always)]
+    fn feed(&self, store: &mut Row, row: &mut Row, x: f32) {
+        for i in 0..TILE {
+            store[i] = ftz(row[i] * self.one_minus_damp[i] + store[i] * self.damp[i]);
+            row[i] = ftz(x * self.input_gain[i] + store[i] * self.feedback[i]);
+        }
+    }
+
+    #[inline(always)]
+    fn read(&self) -> [Row; TILE] {
+        let r = &self.rings;
+        [r[0].read(), r[1].read(), r[2].read(), r[3].read(), r[4].read(), r[5].read(), r[6].read(), r[7].read()]
+    }
+
+    #[inline(always)]
+    fn write(&mut self, combs: &[Row; TILE]) {
+        for (ring, row) in self.rings.iter_mut().zip(combs) {
+            ring.write(row);
+        }
+    }
+
+    /// One frame alone (what is left of a block after its tiles).
+    fn frame(&mut self, x: f32) -> f32 {
+        let mut row: Row = std::array::from_fn(|i| self.rings[i].buf[self.rings[i].at]);
+        let mut sum = 0.0;
+        for s in row {
+            sum += s;
+        }
+        let mut store = self.store;
+        self.feed(&mut store, &mut row, x);
+        self.store = store;
+        for (ring, s) in self.rings.iter_mut().zip(row) {
+            ring.buf[ring.at] = s;
+            ring.advance(1);
+        }
+        sum
+    }
+
+    /// A tile of frames through both ears' combs. The two ears' loops go side by side: each
+    /// frame of a loop waits for the one before it, and the processor does the other ear's
+    /// meanwhile.
+    #[inline(always)]
+    fn tile([a, b]: &mut [CombBank; 2], x: &Row) -> [Row; 2] {
+        let (left, right) = (a.read(), b.read());
+        let sums = [summed(&left), summed(&right)];
+        let (mut left, mut right) = (turned(&left), turned(&right));
+        let (mut store_a, mut store_b) = (a.store, b.store);
+        for k in 0..TILE {
+            a.feed(&mut store_a, &mut left[k], x[k]);
+            b.feed(&mut store_b, &mut right[k], x[k]);
+        }
+        (a.store, b.store) = (store_a, store_b);
+        a.write(&turned(&left));
+        b.write(&turned(&right));
+        sums
+    }
+
+    /// A block through both ears' combs: the sums of their outputs.
+    #[inline(always)]
+    fn run(ears: &mut [CombBank; 2], x: &[f32], out: [&mut [f32]; 2]) {
+        let [left, right] = out;
+        let (tiles, rest) = x.as_chunks::<TILE>();
+        let (left, left_rest) = left.as_chunks_mut::<TILE>();
+        let (right, right_rest) = right.as_chunks_mut::<TILE>();
+        for ((x, l), r) in tiles.iter().zip(left).zip(right) {
+            [*l, *r] = CombBank::tile(ears, x);
+        }
+        for ((x, l), r) in rest.iter().zip(left_rest).zip(right_rest) {
+            *l = ears[0].frame(*x);
+            *r = ears[1].frame(*x);
+        }
     }
 }
 
 struct Allpass {
-    buf: Vec<f32>,
-    at: usize,
+    ring: Ring,
     gain: f32,
 }
 
 impl Allpass {
+    /// A block through the all-pass, in place.
     #[inline(always)]
-    fn run(&mut self, x: f32) -> f32 {
-        let at = self.at;
-        let delayed = self.buf[at];
-        let v = ftz(x + self.gain * delayed);
-        self.buf[at] = v;
-        let next = at + 1;
-        self.at = if next < self.buf.len() { next } else { 0 };
-        delayed - self.gain * v
+    fn run(&mut self, mut block: &mut [f32]) {
+        let gain = self.gain;
+        while !block.is_empty() {
+            let run = block.len().min(self.ring.buf.len() - self.ring.at);
+            let (now, rest) = block.split_at_mut(run);
+            for (s, place) in now.iter_mut().zip(&mut self.ring.buf[self.ring.at..]) {
+                let delayed = *place;
+                let v = ftz(*s + gain * delayed);
+                *place = v;
+                *s = delayed - gain * v;
+            }
+            self.ring.advance(run);
+            block = rest;
+        }
     }
 }
 
@@ -407,7 +566,7 @@ pub struct Reverb {
     hf_a: f32,
     one_minus_hf_a: f32,
     hf_store: f32,
-    combs: [[Comb; 8]; 2],
+    combs: [CombBank; 2],
     allpasses: [[Allpass; 4]; 2],
     /// Frames of tail still to play once the input has ended.
     tail: usize,
@@ -494,22 +653,21 @@ impl Reverb {
         let early_delay = (preset.reflections_delay * r).round() as usize;
         let late_delay = ((preset.reflections_delay + preset.reverb_delay) * r).round() as usize;
         let density = 0.5 + 0.5 * (preset.density / 100.0).clamp(0.0, 1.0);
-        let combs = [0, SPREAD].map(|spread| {
-            std::array::from_fn(|i| Comb::new((((COMBS[i] + spread) as f32) * scale * density).round() as usize, preset, r, COMBS.len()))
-        });
+        let combs = [0, SPREAD].map(|spread| CombBank::new(preset, r, scale, density, spread));
         let ap_gain = ALLPASS_GAIN * (preset.diffusion / 100.0).clamp(0.0, 1.0);
         let allpasses = [0, SPREAD].map(|spread| {
-            std::array::from_fn(|i| Allpass { buf: vec![0.0; ((((ALLPASSES[i] + spread) as f32) * scale).round() as usize).max(1)], at: 0, gain: ap_gain })
+            std::array::from_fn(|i| Allpass { ring: Ring::new((((ALLPASSES[i] + spread) as f32) * scale).round() as usize), gain: ap_gain })
         });
         let room = gain_of_mb(preset.room + LEVEL_TRIM_MB);
         let tail = ((preset.reflections_delay + preset.reverb_delay + preset.decay_time).min(MAX_TAIL) * r) as usize;
-        let line_len = late_delay.max(early_delay) + 1;
+        // A block goes in before its taps are read.
+        let line_len = late_delay.max(early_delay) + BLOCK;
         let hf_a = lowpass_coefficient(gain_of_mb(preset.room_hf), preset.hf_reference, r);
         Reverb {
             line: vec![0.0; line_len],
             at: 0,
-            early_delay: early_delay.min(line_len - 1),
-            late_delay: late_delay.min(line_len - 1),
+            early_delay,
+            late_delay,
             early_gain: room * gain_of_mb(preset.reflections),
             late_gain: room * gain_of_mb(preset.reverb),
             hf_a,
@@ -533,30 +691,49 @@ impl Reverb {
         (preset.reflections_delay + preset.reverb_delay + preset.decay_time).min(MAX_TAIL)
     }
 
-    /// The reflected sound only, for one frame of mono input.
-    fn wet(&mut self, x: f32) -> (f32, f32) {
-        self.hf_store = ftz(x * self.one_minus_hf_a + self.hf_store * self.hf_a);
+    /// The line as it was `delay` frames before the block that starts at `at`, times `gain`.
+    #[inline(always)]
+    fn tap(&self, delay: usize, gain: f32, out: &mut [f32]) {
         let n = self.line.len();
-        let at = self.at;
-        self.line[at] = self.hf_store;
-        let early_idx = if at >= self.early_delay { at - self.early_delay } else { at + n - self.early_delay };
-        let late_idx = if at >= self.late_delay { at - self.late_delay } else { at + n - self.late_delay };
-        let early = self.line[early_idx] * self.early_gain;
-        let late_in = self.line[late_idx] * self.late_gain;
-        let next = at + 1;
-        self.at = if next < n { next } else { 0 };
-        let mut out = [0.0f32; 2];
-        for (ear, o) in out.iter_mut().enumerate() {
-            let mut s = 0.0f32;
-            for c in &mut self.combs[ear] {
-                s += c.run(late_in);
-            }
-            for a in &mut self.allpasses[ear] {
-                s = a.run(s);
-            }
-            *o = early + s;
+        let from = if self.at >= delay { self.at - delay } else { self.at + n - delay };
+        let (now, over) = out.split_at_mut(out.len().min(n - from));
+        for (o, s) in now.iter_mut().zip(&self.line[from..]) {
+            *o = s * gain;
         }
-        (out[0], out[1])
+        for (o, s) in over.iter_mut().zip(&self.line) {
+            *o = s * gain;
+        }
+    }
+
+    /// The reflected sound only, for up to [`BLOCK`] frames of mono input: each ear's.
+    fn wet(&mut self, x: &[f32], out: &mut [[f32; BLOCK]; 2]) {
+        let n = x.len();
+        let mut next = self.at;
+        let mut store = self.hf_store;
+        for x in x {
+            store = ftz(x * self.one_minus_hf_a + store * self.hf_a);
+            self.line[next] = store;
+            next += 1;
+            if next == self.line.len() {
+                next = 0;
+            }
+        }
+        self.hf_store = store;
+        let (mut early, mut late_in) = ([0.0; BLOCK], [0.0; BLOCK]);
+        self.tap(self.early_delay, self.early_gain, &mut early[..n]);
+        self.tap(self.late_delay, self.late_gain, &mut late_in[..n]);
+        self.at = next;
+        let [left, right] = &mut *out;
+        CombBank::run(&mut self.combs, &late_in[..n], [&mut left[..n], &mut right[..n]]);
+        for (ear, o) in out.iter_mut().enumerate() {
+            let o = &mut o[..n];
+            for a in &mut self.allpasses[ear] {
+                a.run(o);
+            }
+            for (o, early) in o.iter_mut().zip(&early) {
+                *o += early;
+            }
+        }
     }
 
     /// Initial wet send level configured when this reverb was built.
@@ -566,24 +743,59 @@ impl Reverb {
 
     /// One frame: the dry frame with its reflections and reverb.
     pub fn process(&mut self, l: f32, r: f32) -> (f32, f32) {
-        let (wl, wr) = self.wet(0.5 * (l + r) * self.send);
-        (l + wl, r + wr)
+        let send = self.send;
+        let mut frame = [l, r];
+        self.process_block(&mut frame, || send);
+        (frame[0], frame[1])
     }
 
-    /// One frame with a live lock-free wet send override (`0.0..=2.0`).
-    pub fn process_with_send(&mut self, l: f32, r: f32, send: f32) -> (f32, f32) {
-        let s = if send.is_finite() { send.clamp(0.0, 2.0) } else { self.send };
-        let (wl, wr) = self.wet(0.5 * (l + r) * s);
-        (l + wl, r + wr)
+    /// Frames (left, right, …) in place: each dry frame with its reflections and reverb.
+    /// `send` is asked for each frame's share sent into the reverb.
+    pub fn process_block(&mut self, frames: &mut [f32], mut send: impl FnMut() -> f32) {
+        let mut wet = [[0.0; BLOCK]; 2];
+        for block in frames.chunks_mut(2 * BLOCK) {
+            let mut x = [0.0; BLOCK];
+            let n = block.len() / 2;
+            for (x, f) in x.iter_mut().zip(block.as_chunks::<2>().0) {
+                *x = 0.5 * (f[0] + f[1]) * send();
+            }
+            self.wet(&x[..n], &mut wet);
+            for ((f, l), r) in block.as_chunks_mut::<2>().0.iter_mut().zip(&wet[0]).zip(&wet[1]) {
+                f[0] += l;
+                f[1] += r;
+            }
+        }
+    }
+
+    /// The live wet send override `send` as it is used (`0.0..=2.0`; one that is not a
+    /// number leaves the sound's `own`).
+    pub fn live(send: f32, own: f32) -> f32 {
+        if send.is_finite() {
+            send.clamp(0.0, 2.0)
+        } else {
+            own
+        }
     }
 
     /// The next frame of the tail after the input has ended; `None` once it has died.
     pub fn tail(&mut self) -> Option<(f32, f32)> {
-        if self.tail == 0 {
-            return None;
+        let mut frame = [0.0; 2];
+        (self.tail_block(&mut frame) == 1).then_some((frame[0], frame[1]))
+    }
+
+    /// Fills `frames` (left, right, …) with the tail after the input has ended: how many
+    /// frames it still had, fewer than asked for once it has died.
+    pub fn tail_block(&mut self, frames: &mut [f32]) -> usize {
+        let left = self.tail.min(frames.len() / 2);
+        self.tail -= left;
+        let mut wet = [[0.0; BLOCK]; 2];
+        for block in frames[..2 * left].chunks_mut(2 * BLOCK) {
+            self.wet(&[0.0; BLOCK][..block.len() / 2], &mut wet);
+            for ((f, l), r) in block.as_chunks_mut::<2>().0.iter_mut().zip(&wet[0]).zip(&wet[1]) {
+                (f[0], f[1]) = (*l, *r);
+            }
         }
-        self.tail -= 1;
-        Some(self.wet(0.0))
+        left
     }
 }
 
@@ -855,12 +1067,148 @@ fn report(mut exit: MessageReader<AppExit>, room: Res<RoomReverb>, sfx: Option<R
 
 /// Added by [`crate::sfx::SfxPlugin`].
 pub(crate) fn build(app: &mut App) {
-    app.init_resource::<RoomReverb>().add_systems(Update, follow.before(crate::PlaySet::Activation)).add_systems(Last, report);
+    app.init_resource::<RoomReverb>().add_systems(Update, follow.before(crate::PlaySet::Activation)).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn eight_comb_taps_keep_their_exact_delays_and_sum() {
+        // Compare the shared clock with eight independent circular cursors.
+        // Include unequal lengths, repeated wraps and the fractional-rate rounding.
+        for rate in [8_000.0f32, 11_025.0, 22_050.0, 44_100.0, 48_000.0, 192_000.0] {
+            for spread in [0, SPREAD] {
+                for density in [0.5, 0.83, 1.0] {
+                    let p = &PRESETS[0];
+                    let scale = rate / 44_100.0;
+                    let mut bank = CombBank::new(p, rate, scale, density, spread);
+                    let mut taps = COMBS.map(|n| {
+                        let len = ((((n + spread) as f32) * scale * density).round() as usize).max(1);
+                        let decay = p.decay_time.max(0.05);
+                        let feedback = 10f32.powf(-3.0 * len as f32 / (decay * rate));
+                        let hf = 10f32.powf(-3.0 * len as f32 / (decay * p.decay_hf_ratio.clamp(0.05, 1.0) * rate));
+                        let damp = lowpass_coefficient(hf / feedback, p.hf_reference, rate);
+                        let gain = ((1.0 - feedback * feedback) / COMBS.len() as f32).sqrt();
+                        (vec![0.0; len], 0, feedback, damp, gain, 0.0)
+                    });
+                    let mut seed = 127u32;
+                    for i in 0..=26_000 {
+                        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        let x = if i < 9_123 { (seed as i32) as f32 / 2_147_483_648.0 } else { 0.0 };
+                        let mut sum = 0.0;
+                        for (buf, at, feedback, damp, gain, store) in &mut taps {
+                            let y = buf[*at];
+                            *store = ftz(y * (1.0 - *damp) + *store * *damp);
+                            buf[*at] = ftz(x * *gain + *store * *feedback);
+                            *at = (*at + 1) % buf.len();
+                            sum += y;
+                        }
+                        assert_eq!(bank.frame(x).to_bits(), sum.to_bits(), "{rate} Hz, spread {spread}, frame {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The whole network worked out a frame at a time, each delay with a cursor of its own,
+    /// as the module notes describe it: what the blocks must sound like to the last bit.
+    struct ByFrame {
+        line: Vec<f32>,
+        at: usize,
+        hf_store: f32,
+        combs: [Vec<(Vec<f32>, usize, f32)>; 2],
+        allpasses: [Vec<(Vec<f32>, usize)>; 2],
+    }
+
+    impl ByFrame {
+        fn new(r: &Reverb) -> ByFrame {
+            ByFrame {
+                line: vec![0.0; r.early_delay.max(r.late_delay) + 1],
+                at: 0,
+                hf_store: 0.0,
+                combs: [0, 1].map(|ear| r.combs[ear].rings.iter().map(|c| (vec![0.0; c.buf.len()], 0, 0.0)).collect()),
+                allpasses: [0, 1].map(|ear| r.allpasses[ear].iter().map(|a| (vec![0.0; a.ring.buf.len()], 0)).collect()),
+            }
+        }
+
+        fn wet(&mut self, r: &Reverb, x: f32) -> [f32; 2] {
+            self.hf_store = ftz(x * r.one_minus_hf_a + self.hf_store * r.hf_a);
+            let n = self.line.len();
+            self.line[self.at] = self.hf_store;
+            let early = self.line[(self.at + n - r.early_delay) % n] * r.early_gain;
+            let late = self.line[(self.at + n - r.late_delay) % n] * r.late_gain;
+            self.at = (self.at + 1) % n;
+            [0, 1].map(|ear| {
+                let bank = &r.combs[ear];
+                let mut s = 0.0;
+                for (i, (buf, at, store)) in self.combs[ear].iter_mut().enumerate() {
+                    let y = buf[*at];
+                    *store = ftz(y * bank.one_minus_damp[i] + *store * bank.damp[i]);
+                    buf[*at] = ftz(late * bank.input_gain[i] + *store * bank.feedback[i]);
+                    *at = (*at + 1) % buf.len();
+                    s += y;
+                }
+                for ((buf, at), a) in self.allpasses[ear].iter_mut().zip(&r.allpasses[ear]) {
+                    let delayed = buf[*at];
+                    let v = ftz(s + a.gain * delayed);
+                    buf[*at] = v;
+                    *at = (*at + 1) % buf.len();
+                    s = delayed - a.gain * v;
+                }
+                early + s
+            })
+        }
+    }
+
+    /// Blocks of any length give the samples single frames do, through the sound and its
+    /// tail, for every preset and the rates sound files have (and the lowest and highest).
+    #[test]
+    fn a_block_sounds_like_its_frames() {
+        let mut seed = 77u32;
+        let mut noise = move || {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            seed
+        };
+        for (k, p) in PRESETS.iter().enumerate() {
+            let rate = [8_000, 11_025, 22_050, 44_100, 48_000, 192_000][k % 6];
+            let mut r = Reverb::new(p, rate);
+            r.tail = r.tail.min(20_000);
+            let mut one = ByFrame::new(&r);
+            let mut frame = 0;
+            while frame < 12_000 {
+                let n = [1, 7, 8, 31, 32, 33, 64, 235, 256][noise() as usize % 9];
+                let dry: Vec<f32> = (0..2 * n).map(|_| noise() as i32 as f32 / 2_147_483_648.0).collect();
+                let sends: Vec<f32> = (0..n).map(|i| if k % 2 == 0 { 0.6 } else { (frame + i) as f32 / 12_000.0 }).collect();
+                let mut block = dry.clone();
+                let mut send = sends.iter();
+                r.process_block(&mut block, || *send.next().unwrap());
+                for i in 0..n {
+                    let [l, rr] = one.wet(&r, 0.5 * (dry[2 * i] + dry[2 * i + 1]) * sends[i]);
+                    let wanted = [dry[2 * i] + l, dry[2 * i + 1] + rr];
+                    assert_eq!([block[2 * i], block[2 * i + 1]].map(f32::to_bits), wanted.map(f32::to_bits), "{} at {rate} Hz, frame {}", p.name, frame + i);
+                }
+                frame += n;
+            }
+            let left = r.tail;
+            let mut played = 0;
+            loop {
+                let n = 1 + noise() as usize % 100;
+                let mut block = vec![0.0; 2 * n];
+                let got = r.tail_block(&mut block);
+                for i in 0..got {
+                    assert_eq!([block[2 * i], block[2 * i + 1]].map(f32::to_bits), one.wet(&r, 0.0).map(f32::to_bits), "{} at {rate} Hz, tail frame {}", p.name, played + i);
+                }
+                played += got;
+                if got < n {
+                    break;
+                }
+            }
+            assert_eq!(played, left);
+            assert_eq!(r.tail(), None);
+        }
+    }
 
     #[test]
     fn presets_by_name() {

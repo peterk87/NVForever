@@ -49,7 +49,7 @@ use fnv_sim::FormId;
 use nvf_assets::actor::PreparedSkeleton;
 use nvf_play::combat::Combat;
 use nvf_play::hitvol::{ActorParts, PartSegment, PosedParts, WEAPON_PART};
-use std::collections::HashMap;
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use crate::weapons::{HeldWeapon, OnBack, WeaponHold};
@@ -87,6 +87,39 @@ pub struct ActorRig {
     pub base_scale: f32,
 }
 
+impl ActorRig {
+    /// Drawn on the people's skeleton (`characters\_male`).
+    pub fn is_person(&self) -> bool {
+        path_has(&self.skeleton, "characters\\_male\\")
+    }
+
+    /// Drawn on a creature's.
+    pub fn is_creature(&self) -> bool {
+        path_has(&self.skeleton, "creatures")
+    }
+}
+
+/// Whether `path` has `part` in it (lower case, with backslashes), however it writes its letters
+/// and slashes. Asked of every drawn actor every frame, so nothing is copied.
+fn path_has(path: &str, part: &str) -> bool {
+    let same = |(a, b): (&u8, &u8)| a.eq_ignore_ascii_case(b) || (*a == b'/' && *b == b'\\');
+    path.as_bytes().windows(part.len()).any(|at| at.iter().zip(part.as_bytes()).all(same))
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::path_has;
+
+    #[test]
+    fn paths_are_the_same_in_any_spelling() {
+        let part = "characters\\_male\\";
+        for path in ["meshes\\characters\\_male\\skeleton.nif", "Characters/_MALE\\skeleton.nif", "characters\\_male/", "meshes\\creatures\\x\\skeleton.nif", "characters\\_mal", ""] {
+            assert_eq!(path_has(path, part), path.to_ascii_lowercase().replace('/', "\\").contains(part), "{path}");
+        }
+        assert!(path_has("Meshes\\Creatures\\NVGecko\\skeleton.nif", "creatures"));
+    }
+}
+
 /// On a creature's root, beside its [`ActorRig`] (`actors::spawn_creature_body`): its head
 /// part takes in a model hung on the head bones (see the module notes, #9131).
 #[derive(Component, Clone, Copy, Debug, Default)]
@@ -116,7 +149,72 @@ impl Plugin for LimbsPlugin {
             PostUpdate,
             publish_limbs.after(bevy::transform::TransformSystems::Propagate).run_if(resource_exists::<ActorParts>),
         );
+        if std::env::var("NVF_LESS_CPU_STATS").is_ok_and(|v| v.trim() == "1") {
+            app.add_systems(PostUpdate, count_bones.after(bevy::transform::TransformSystems::Propagate));
+        }
     }
+}
+
+/// What [`count_bones`] counted since its last line.
+#[derive(Default)]
+struct BoneCount {
+    frames: u32,
+    actors: u64,
+    bones: u64,
+    moved: u64,
+    moved_with_reader: u64,
+    since: Option<std::time::Instant>,
+    mine: HashSet<Entity>,
+    read: HashSet<Entity>,
+}
+
+/// `NVF_LESS_CPU_STATS=1` only: how many bones of the drawn actors were placed in the world
+/// in a frame, and how many of those carry something that is known to need the place: a hit
+/// volume's joint ([`LimbRig`]) or a child that is no bone (a rigid shape, a weapon, a part's
+/// node). The rest are placed for the skins alone, as far as the hierarchy tells, and skins
+/// no longer need the place (vendored bevy_pbr `render/skin.rs`, `NVF_ROOT_POSES`). What the
+/// hierarchy does not tell: the bones other code asks for by name or index (head look, foot
+/// placement, ragdolls, decals, code mods), which is why they are all still placed.
+fn count_bones(
+    rigs: Query<(&ActorRig, Option<&LimbRig>, &InheritedVisibility)>,
+    moved: Query<(), Changed<GlobalTransform>>,
+    children: Query<&Children>,
+    mut count: Local<BoneCount>,
+) {
+    let count = &mut *count;
+    count.frames += 1;
+    for (rig, limbs, visible) in &rigs {
+        if !visible.get() {
+            continue;
+        }
+        count.actors += 1;
+        count.bones += rig.nodes.len() as u64;
+        count.mine.clear();
+        count.mine.extend(rig.nodes.iter().copied());
+        count.read.clear();
+        count.read.extend(limbs.into_iter().flat_map(|l| l.chains.iter().flat_map(|c| c.2.iter().copied())));
+        for &bone in &rig.nodes {
+            if !moved.contains(bone) {
+                continue;
+            }
+            count.moved += 1;
+            let carries = children.get(bone).is_ok_and(|c| c[..].iter().any(|child| !count.mine.contains(child)));
+            count.moved_with_reader += u64::from(carries || count.read.contains(&bone));
+        }
+    }
+    let since = *count.since.get_or_insert_with(std::time::Instant::now);
+    if since.elapsed().as_secs() < 5 {
+        return;
+    }
+    let a_frame = |sum: u64| sum as f64 / f64::from(count.frames.max(1));
+    info!(
+        "less cpu, bones: {:.0} of {:.0} bones placed a frame on {:.1} drawn actors; {:.0} of the placed carry a hit volume or a shape",
+        a_frame(count.moved),
+        a_frame(count.bones),
+        a_frame(count.actors),
+        a_frame(count.moved_with_reader),
+    );
+    (count.frames, count.actors, count.bones, count.moved, count.moved_with_reader, count.since) = (0, 0, 0, 0, 0, Some(std::time::Instant::now()));
 }
 
 /// The node chains of a skeleton's body parts (see the module notes): for each part
@@ -365,6 +463,43 @@ fn rig_limbs(mut commands: Commands, combat: Res<Combat>, data: Option<Res<nvf_a
     }
 }
 
+/// `NVF_RAGDOLL_WARM=0` drops the parsed ragdoll after reading a skeleton's widths and
+/// lets `Ragdolls::data` parse `skeleton.nif` again on the main thread, as before.
+pub(crate) fn ragdoll_warm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_RAGDOLL_WARM").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The outcome of reading a skeleton's ragdoll, kept by [`BoneRadii`] so
+/// `crate::ragdoll::Ragdolls::data` can reuse the worker's parse instead of parsing
+/// `skeleton.nif` again on the main thread.
+#[derive(Clone)]
+pub(crate) enum WarmRagdoll {
+    /// The skeleton file was absent from `GameData`.
+    Missing,
+    /// Reading or parsing the skeleton failed (the error message from `guarded`).
+    Failed(String),
+    /// Parsed cleanly (may still have fewer than two bodies or no joints; `Ragdolls::data`
+    /// checks and logs it on first use so log wording and timing stay unchanged).
+    Parsed(Arc<fnv_collide::ragdoll::Ragdoll>),
+}
+
+/// Read and parse a skeleton's ragdoll from `data` at normalised path `key`.
+pub(crate) fn read_ragdoll(data: &nvf_assets::GameData, key: &str) -> WarmRagdoll {
+    let Some(bytes) = data.read(key) else {
+        return WarmRagdoll::Missing;
+    };
+    let read = nvf_assets::guard::guarded(|| {
+        let file = fnv_nif::NifFile::parse(&bytes, Some(&data.schema)).map_err(|e| e.to_string())?;
+        let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &data.schema);
+        Ok(fnv_collide::ragdoll::ragdoll(&file, &dec))
+    });
+    match read {
+        Ok(r) => WarmRagdoll::Parsed(Arc::new(r)),
+        Err(e) => WarmRagdoll::Failed(e),
+    }
+}
+
 /// The widest ragdoll shape on each bone of a skeleton (lower-case bone name → game
 /// units), read once per skeleton from its ragdoll bodies (`fnv_collide::ragdoll`): a
 /// capsule's or sphere's radius, a box's middle half-extent [design: the box's second
@@ -372,52 +507,76 @@ fn rig_limbs(mut commands: Commands, combat: Res<Combat>, data: Option<Res<nvf_a
 /// has none.
 ///
 /// Shared with the actor read-ahead (`readahead.rs`), which reads a skeleton's widths on a
-/// worker thread before its first actor is drawn. [design] #3072: parsing the skeleton
-/// here when a kind of creature was first drawn was 12-15 ms of that frame [observed
-/// 2026-11-19, `profile hitch`, stress tour Goodsprings → Primm].
+/// worker thread before its first actor is drawn, and with `ragdoll.rs`, which reuses the
+/// parsed ragdoll on the first death of that skeleton (`NVF_RAGDOLL_WARM=0` turns that
+/// reuse off). [design] #3072: parsing the skeleton here when a kind of creature was first
+/// drawn was 12-15 ms of that frame [observed 2026-11-19, `profile hitch`, stress tour
+/// Goodsprings → Primm].
 #[derive(Resource, Default, Clone)]
-pub struct BoneRadii(Arc<Mutex<HashMap<String, Widths>>>);
+pub struct BoneRadii(Arc<Mutex<HashMap<String, SkeletonData>>>);
 
 /// One skeleton's widths: lower-case bone name → game units.
 type Widths = Arc<HashMap<String, f32>>;
+
+/// One skeleton's ragdoll widths and, while [`ragdoll_warm_enabled`] is on, the parsed
+/// ragdoll kept for `crate::ragdoll::Ragdolls`.
+struct SkeletonData {
+    widths: Widths,
+    ragdoll: Option<WarmRagdoll>,
+}
 
 impl BoneRadii {
     /// The widths of `skeleton`, read now if no one has read them yet.
     fn of(&self, data: &nvf_assets::GameData, skeleton: &str) -> Arc<HashMap<String, f32>> {
         let key = fnv_vfs::normalize(skeleton);
-        if let Some(w) = self.0.lock().expect("bone radii").get(&key) {
-            return w.clone();
+        if let Some(entry) = self.0.lock().expect("bone radii").get(&key) {
+            return entry.widths.clone();
         }
         // Read without the lock held, so a worker reading another skeleton does not wait.
-        let widths = Arc::new(Self::read(data, &key));
-        self.0.lock().expect("bone radii").entry(key).or_insert(widths).clone()
+        let entry = Self::entry_from(read_ragdoll(data, &key), &key, ragdoll_warm_enabled());
+        self.0.lock().expect("bone radii").entry(key).or_insert(entry).widths.clone()
     }
 
-    /// Read the widths of `skeleton` ahead of its first actor (a worker thread).
+    /// Read the widths (and ragdoll) of `skeleton` ahead of its first actor (a worker thread).
     pub fn warm(&self, data: &nvf_assets::GameData, skeleton: &str) {
         self.of(data, skeleton);
     }
 
-    fn read(data: &nvf_assets::GameData, key: &str) -> HashMap<String, f32> {
-        let read = data.read(key).and_then(|bytes| {
-            nvf_assets::guard::guarded(|| {
-                let file = fnv_nif::NifFile::parse(&bytes, Some(&data.schema)).map_err(|e| e.to_string())?;
-                let dec = fnv_nif::scene::Decoded::new(&file, &bytes, &data.schema);
-                Ok(fnv_collide::ragdoll::ragdoll(&file, &dec))
-            })
-            .ok()
-        });
-        let mut out = HashMap::new();
-        for b in read.map(|r| r.bodies).unwrap_or_default() {
-            let Some(bone) = b.object.node.as_deref() else { continue };
-            if let Some(w) = shape_width(&b.object.shape) {
-                let e = out.entry(bone.to_ascii_lowercase()).or_insert(0.0f32);
-                *e = e.max(w);
-            }
-        }
-        debug!("limbs: {key}: ragdoll widths {out:?}");
-        out
+    /// The ragdoll already parsed for `skeleton`, if [`BoneRadii`] has read and kept it.
+    pub(crate) fn ragdoll(&self, skeleton: &str) -> Option<WarmRagdoll> {
+        let key = fnv_vfs::normalize(skeleton);
+        self.0.lock().expect("bone radii").get(&key).and_then(|e| e.ragdoll.clone())
     }
+
+    fn entry_from(read: WarmRagdoll, key: &str, keep_ragdoll: bool) -> SkeletonData {
+        let out = match &read {
+            WarmRagdoll::Parsed(r) => widths_of(r),
+            WarmRagdoll::Missing | WarmRagdoll::Failed(_) => HashMap::new(),
+        };
+        debug!("limbs: {key}: ragdoll widths {out:?}");
+        SkeletonData { widths: Arc::new(out), ragdoll: keep_ragdoll.then_some(read) }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert_warm_for_test(&self, skeleton: &str, read: WarmRagdoll, keep_ragdoll: bool) -> Arc<HashMap<String, f32>> {
+        let key = fnv_vfs::normalize(skeleton);
+        let entry = Self::entry_from(read, &key, keep_ragdoll);
+        self.0.lock().expect("bone radii").entry(key).or_insert(entry).widths.clone()
+    }
+}
+
+/// Per-bone ragdoll widths extracted from a parsed ragdoll (lower-case bone name → game
+/// units).
+fn widths_of(r: &fnv_collide::ragdoll::Ragdoll) -> HashMap<String, f32> {
+    let mut out = HashMap::new();
+    for b in &r.bodies {
+        let Some(bone) = b.object.node.as_deref() else { continue };
+        if let Some(w) = shape_width(&b.object.shape) {
+            let e = out.entry(bone.to_ascii_lowercase()).or_insert(0.0f32);
+            *e = e.max(w);
+        }
+    }
+    out
 }
 
 /// A shape's width for [`BoneRadii`].
@@ -436,36 +595,69 @@ fn shape_width(s: &fnv_collide::shape::Shape) -> Option<f32> {
 }
 
 /// Publish every rigged actor's posed parts (game space) for the hit volumes.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn publish_limbs(
     mut out: ResMut<ActorParts>,
-    rigs: Query<(&ActorRig, &LimbRig, &InheritedVisibility, Option<&WeaponHold>)>,
+    rigs: Query<(&ActorRig, &LimbRig, &InheritedVisibility, Option<&WeaponHold>, Ref<GlobalTransform>)>,
     nodes: Query<&GlobalTransform>,
     held: Query<(Entity, &HeldWeapon, &GlobalTransform, &Aabb), Without<OnBack>>,
     visual_base: Option<Res<crate::codemod_visual::BaseGlobals>>,
+    lod_skipped: Option<Res<crate::locomotion::AnimLodSkipped>>,
+    mut weapons: Local<HashMap<u32, (FormId, Vec<ShapeBox>)>>,
+    mut pts: Local<Vec<[f32; 3]>>,
+    mut seen: Local<HashSet<u32>>,
     children: Query<&Children>,
     meshes: BoneMeshes,
 ) {
     let base = |entity| visual_base.as_deref().and_then(|poses| poses.get(entity));
     let node = |entity| base(entity).or_else(|| nodes.get(entity).ok());
-    out.by_ref.clear();
-    // The shapes of the weapons in hand, by actor.
-    let mut weapons: HashMap<u32, (FormId, Vec<ShapeBox>)> = HashMap::new();
+    // The shapes of the weapons in hand, by actor. Reuse scratch buffers and per-actor
+    // `segments` capacities across frames.
+    for (_, list) in weapons.values_mut() {
+        list.clear();
+    }
     for (entity, h, drawn, aabb) in &held {
         let g = base(entity).unwrap_or(drawn);
-        weapons.entry(h.reference).or_insert_with(|| (h.weapon, Vec::new())).1.push((g.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)));
+        let entry = weapons.entry(h.reference).or_insert_with(|| (h.weapon, Vec::new()));
+        entry.0 = h.weapon;
+        entry.1.push((g.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)));
     }
-    for (rig, limb, vis, hold) in &rigs {
+    seen.clear();
+    let skipped = lod_skipped.as_deref();
+    for (rig, limb, vis, hold, root_gt) in &rigs {
         if !vis.get() || limb.chains.is_empty() {
             continue;
         }
-        let mut posed = PosedParts { data: limb.data, segments: Vec::new(), weapon: None };
+        seen.insert(rig.reference);
+        if skipped.is_some_and(|s| s.contains(rig.reference))
+            && !root_gt.is_changed()
+            && visual_base.is_none()
+            && !hold.is_some_and(|h| h.drawn)
+            && out.by_ref.get(&rig.reference).is_some_and(|p| p.data == limb.data && p.weapon.is_none() && !p.segments.is_empty())
+        {
+            continue;
+        }
+        let posed = out.by_ref.entry(rig.reference).or_insert_with(|| PosedParts { data: limb.data, segments: Vec::new(), weapon: None });
+        posed.data = limb.data;
+        posed.segments.clear();
+        posed.weapon = None;
         for (n, (part, kind, chain, tip)) in limb.chains.iter().enumerate() {
             // The ragdoll shape's width at the actor's scale (its bone's).
-            let scale = chain.first().and_then(|&e| node(e)).map_or(1.0, |g| g.affine().matrix3.x_axis.length());
+            pts.clear();
+            let mut scale = 1.0f32;
+            let mut last_gt: Option<&GlobalTransform> = None;
+            for (idx, &e) in chain.iter().enumerate() {
+                if let Some(g) = node(e) {
+                    if idx == 0 {
+                        scale = g.affine().matrix3.x_axis.length();
+                    }
+                    last_gt = Some(g);
+                    pts.push(nvf_play::space::to_game(g.translation()));
+                }
+            }
             let radius = limb.radii.get(n).copied().flatten().map(|r| r * scale);
-            let mut pts: Vec<[f32; 3]> = chain.iter().filter_map(|&e| node(e)).map(|g| nvf_play::space::to_game(g.translation())).collect();
             // A head that stops at the base of the skull ends at its crown instead.
-            if let (Some(tip), Some(end)) = (tip, chain.last().and_then(|&e| node(e))) {
+            if let (Some(tip), Some(end)) = (tip, last_gt) {
                 if pts.len() == chain.len() && pts.len() >= 2 {
                     *pts.last_mut().expect("two points") = nvf_play::space::to_game(end.transform_point(*tip));
                 }
@@ -484,14 +676,14 @@ fn publish_limbs(
                 posed.segments.push(PartSegment { part: *part, limb: Limb::Head, a: nvf_play::space::to_game(a), b: nvf_play::space::to_game(b), radius: Some(r), fitted: true });
             }
         }
-        if let Some((weapon, shapes)) = weapons.get(&rig.reference).filter(|_| hold.is_some_and(|h| h.drawn)) {
+        if let Some((weapon, shapes)) = weapons.get(&rig.reference).filter(|(_, s)| !s.is_empty() && hold.is_some_and(|h| h.drawn)) {
             if let Some((a, b)) = weapon_segment(shapes) {
                 posed.segments.push(PartSegment { part: WEAPON_PART, limb: Limb::Other, radius: None, fitted: false, a: nvf_play::space::to_game(a), b: nvf_play::space::to_game(b) });
                 posed.weapon = Some(*weapon);
             }
         }
-        out.by_ref.insert(rig.reference, posed);
     }
+    out.by_ref.retain(|r, _| seen.contains(r));
 }
 
 #[cfg(test)]
@@ -698,5 +890,55 @@ mod tests {
         assert!(!chains.is_empty() && chains.iter().all(|(part, chain)| *part == 0 && !chain.is_empty()), "{chains:?}");
         assert_eq!(chains[0].1.first().copied(), Some(3), "starts at Bip01 Pelvis");
         assert_eq!(chains[0].1.last().copied(), Some(5), "reaches Bip01 Head");
+    }
+
+    #[test]
+    fn bone_radii_keeps_parsed_ragdoll_when_warm_is_enabled() {
+        use fnv_collide::ragdoll::{Ragdoll, RagdollBody};
+        use fnv_collide::{CollisionObject, Iso, Motion, Shape};
+
+        let body = RagdollBody {
+            object: CollisionObject {
+                node: Some("Bip01 Pelvis".into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: fnv_phys::layers::BIPED,
+                mass: 10.0,
+                friction: 0.3,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 9.5 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.1,
+            angular_damping: 0.05,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let rag = Arc::new(Ragdoll { bodies: vec![body], joints: vec![], problems: vec![] });
+        let radii = BoneRadii::default();
+        let widths = radii.insert_warm_for_test("characters/_male/Skeleton.NIF", WarmRagdoll::Parsed(rag.clone()), true);
+        assert_eq!(widths.get("bip01 pelvis").copied(), Some(9.5));
+        match radii.ragdoll(r"characters\_male\skeleton.nif") {
+            Some(WarmRagdoll::Parsed(got)) => assert!(Arc::ptr_eq(&got, &rag)),
+            _ => panic!("expected warmed ragdoll under normalised key"),
+        }
+
+        // With NVF_RAGDOLL_WARM=0 (keep_ragdoll = false), widths stay cached while the ragdoll is dropped.
+        let radii_off = BoneRadii::default();
+        let widths_off = radii_off.insert_warm_for_test(r"characters\_male\skeleton.nif", WarmRagdoll::Parsed(rag), false);
+        assert_eq!(widths_off.get("bip01 pelvis").copied(), Some(9.5));
+        assert!(radii_off.ragdoll(r"characters\_male\skeleton.nif").is_none());
+
+        // Missing and failed outcomes keep empty widths and report themselves when enabled.
+        let radii_err = BoneRadii::default();
+        assert!(radii_err.insert_warm_for_test("missing.nif", WarmRagdoll::Missing, true).is_empty());
+        assert!(matches!(radii_err.ragdoll("missing.nif"), Some(WarmRagdoll::Missing)));
+        assert!(radii_err.insert_warm_for_test("bad.nif", WarmRagdoll::Failed("boom".into()), true).is_empty());
+        assert!(matches!(radii_err.ragdoll("bad.nif"), Some(WarmRagdoll::Failed(ref e)) if e == "boom"));
     }
 }

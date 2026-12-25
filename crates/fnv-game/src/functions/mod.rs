@@ -903,14 +903,26 @@ pub fn lookup_console(name: &str) -> Option<&'static Kind> {
     console_registry().iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, k)| k)
 }
 
-fn index() -> &'static HashMap<u16, usize> {
-    static IX: OnceLock<HashMap<u16, usize>> = OnceLock::new();
-    IX.get_or_init(|| registry().iter().enumerate().map(|(i, r)| (r.0, i)).collect())
+/// Where each opcode is in [`registry`], by opcode: [`NOT_REGISTERED`] for one that is not
+/// in it. A script looks up every function it calls, so this is a plain array read instead
+/// of a hash. An opcode registered twice gives its last entry.
+fn index() -> &'static [u16] {
+    static IX: OnceLock<Box<[u16]>> = OnceLock::new();
+    IX.get_or_init(|| {
+        let top = registry().iter().map(|r| usize::from(r.0)).max().unwrap_or(0);
+        let mut ix = vec![NOT_REGISTERED; top + 1];
+        for (i, r) in registry().iter().enumerate() {
+            ix[usize::from(r.0)] = u16::try_from(i).expect("fewer functions than opcodes");
+        }
+        ix.into_boxed_slice()
+    })
 }
+
+const NOT_REGISTERED: u16 = u16::MAX;
 
 /// The implementation registered for an opcode.
 pub fn lookup(opcode: u16) -> Option<&'static Kind> {
-    index().get(&opcode).map(|&i| &registry()[i].2)
+    index().get(usize::from(opcode)).filter(|&&i| i != NOT_REGISTERED).map(|&i| &registry()[usize::from(i)].2)
 }
 
 /// Script-extender functions (catalogue `family: "extender"`), by catalogue name. The

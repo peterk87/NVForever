@@ -91,9 +91,13 @@ fn symbol(mut commands: Commands, hold: Res<CoopHold>, shown: Query<Entity, With
 
 pub struct CoopHoldPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopHoldSet;
+
 impl Plugin for CoopHoldPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<CoopHold>().add_systems(Update, symbol.after(PlaySet::Ui));
+        app.init_resource::<CoopHold>().add_systems(Update, symbol.after(PlaySet::Ui).in_set(CoopHoldSet));
+        nvf_assets::gate_set(app, Update, CoopHoldSet, resource_changed::<CoopHold>);
     }
 }
 

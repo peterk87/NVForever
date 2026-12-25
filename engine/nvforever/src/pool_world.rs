@@ -31,7 +31,7 @@ use fnv_game::pool;
 use nvf_assets::model::{ModelCtx, PreparedModel};
 use nvf_play::control::{PlayerControl, Pov};
 use nvf_play::pool::{PoolScreen, PoolWatch, TableFrame};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// The cue's tip height, table units [observed: Cue3D.txt].
@@ -103,9 +103,19 @@ impl Plugin for PoolWorldPlugin {
         app.init_resource::<PoolModels>()
             .init_resource::<Stage>()
             .add_systems(Update, stage.before(nvf_play::player::BodySet).before(crate::idles::drive))
-            .add_systems(PostUpdate, place.before(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Update, (clear_cloth, table_light));
+            .add_systems(PostUpdate, nvf_assets::gated(place, tables_lie).before(bevy::transform::TransformSystems::Propagate))
+            .add_systems(Update, nvf_assets::gated((clear_cloth, table_light), tables_lit));
     }
+}
+
+/// A table is open or watched, or was at the last frame: its balls are still to be hidden.
+fn tables_lie(screen: Res<PoolScreen>, watch: Res<PoolWatch>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(screen.0.is_some() || !watch.0.is_empty(), &mut was)
+}
+
+/// The same for what lies on its cloth, and for a lamp until it has faded out.
+fn tables_lit(screen: Res<PoolScreen>, watch: Res<PoolWatch>, lamps: Query<(), With<TableLamp>>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(screen.0.is_some() || !watch.0.is_empty() || !lamps.is_empty(), &mut was)
 }
 
 /// Third person with the weapon away while a pool table is open.

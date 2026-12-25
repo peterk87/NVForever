@@ -605,8 +605,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         // MGEF DATA [observed: gaps3, RestoreHealth archetype 0, actor value 16, flags
         // 112 so bits 0–3 read 0].
-        "getbaseeffectarchetype" => XVal::Num(form(args, 0).and_then(|f| g.magic_effect_def(f)).map_or(-1.0, |m| m.archetype as f64)),
-        "getbaseeffectav" => XVal::Num(form(args, 0).and_then(|f| g.magic_effect_def(f)).and_then(|m| m.actor_value).map_or(-1.0, f64::from)),
+        "getbaseeffectarchetype" => XVal::Num(form(args, 0).and_then(|f| g.authored_magic_effect(f)).map_or(-1.0, |m| m.archetype as f64)),
+        "getbaseeffectav" => XVal::Num(form(args, 0).and_then(|f| g.authored_magic_effect(f)).and_then(|m| m.actor_value).map_or(-1.0, f64::from)),
         "getbaseeffectflag" => {
             // SetBaseEffectFlag's change first (`crate::nvse_jip8`).
             let flags = form(args, 0).map_or(0, |f| g.base_effect_flags(f));
@@ -1148,15 +1148,15 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let on = |r: &FormId| g.world.is_enabled(*r).unwrap_or(false);
             let actors: Vec<XVal> = match level {
                 0 => loaded_processing_actors(g).into_iter().filter(|r| on(r)).map(|r| XVal::Ref(r.0)).collect(),
-                // The placed actors from the index by type, in FormID order as a walk of
+                // The placed actors together, in FormID order as a walk of
                 // every placed reference lists them [observed: 2026-12-12, the script
                 // profiler, 244 plugins: about 330 µs a call with the walks].
                 3 => {
                     let high = loaded_processing_actors(g);
                     let placed = &g.world.placed.refs;
-                    let mut ids: Vec<FormId> = placed.of_sig(b"ACHR").iter().chain(placed.of_sig(b"ACRE")).copied().filter(|r| !high.contains(r) && on(r)).collect();
-                    ids.sort_unstable();
-                    ids.into_iter().map(|r| XVal::Ref(r.0)).collect()
+                    placed.actor_bases().iter().map(|&(r, _)| r)
+                        .filter(|r| !high.contains(r) && on(r))
+                        .map(|r| XVal::Ref(r.0)).collect()
                 }
                 _ => Vec::new(),
             };

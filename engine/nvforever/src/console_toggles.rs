@@ -28,7 +28,7 @@ use bevy::ecs::query::QueryFilter;
 use bevy::prelude::*;
 use fnv_game::functions::toggles::Toggle;
 use nvf_play::console::{Console, RenderToggles};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The drawings the console hides (true: hidden).
 #[derive(Resource, Default)]
@@ -41,8 +41,13 @@ pub struct Hidden {
 
 pub fn register(app: &mut App) {
     app.init_resource::<Hidden>()
-        .add_systems(Update, apply.after(nvf_play::PlaySet::Ui))
-        .add_systems(PostUpdate, (hide_sky, hide_water, (hide_leaves, hide_trees).chain()).before(VisibilitySystems::VisibilityPropagate));
+        .add_systems(Update, nvf_assets::gated(apply, |asked: Res<RenderToggles>| !asked.0.is_empty()).after(nvf_play::PlaySet::Ui))
+        .add_systems(PostUpdate, nvf_assets::gated((hide_sky, hide_water, (hide_leaves, hide_trees).chain()), any_hidden).before(VisibilitySystems::VisibilityPropagate));
+}
+
+/// Whether a drawing is hidden, or was at the last frame (it is shown again then).
+fn any_hidden(h: Res<Hidden>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(h.sky || h.water || h.trees || h.leaves, &mut was)
 }
 
 fn state(off: bool) -> &'static str {

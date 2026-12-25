@@ -967,24 +967,48 @@ fn barter_sells_from_allow_sell_and_moved_containers() {
     );
     assert_eq!((count(&mut w, 0x14, CAN), count(&mut w, BOX_REF, CAN), count(&mut w, MOVED_BOX_REF, CAN)), (3, 0, 1));
     assert_eq!((count(&mut w, BOX_REF, PISTOL), count(&mut w, MOVED_BOX_REF, PISTOL)), (1, 0));
-    assert_eq!(count(&mut w, OWNED_BOX_REF, CAN), 2, "its unmoved box: untouched");
+    assert_eq!(count(&mut w, OWNED_BOX_REF, CAN), 2, "its unmoved box, which does not refill: untouched");
     assert_eq!(count(&mut w, FACTION_BOX_REF, CAN), 2, "no Allow Sell faction given: untouched");
     assert!(names(m.list(Side::Container)).contains(&("tin can", 1)));
 }
 
-/// A container the merchant owns personally, still in the cell it was authored in (Blake's
-/// stand boxes), is not sold from: taking from it stays a theft (#6193, maintainer
-/// decision 2026-12-06).
+/// A container the merchant owns in its cell is sold from where the plugin placed it if it
+/// refills (the Sink's and Contreras's goods are in such ones); its furniture, Blake's stand
+/// boxes, is not, and taking from it stays a theft.
 #[test]
-fn barter_does_not_sell_from_an_unmoved_personally_owned_container() {
+fn barter_sells_from_an_owned_container_where_it_was_placed() {
     let f = fixture();
-    let w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
     let (can, stock) = (FormId(CAN_REF), FormId(BOX_REF));
     assert_eq!(w.placed.get(FormId(OWNED_BOX_REF)).and_then(|p| p.owner), Some(FormId(CAN)));
-    assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(OWNED_BOX_REF)));
-    assert!(!owned_stock(&w, can, stock, &[FormId(SELL_FACTION)]).contains(&FormId(OWNED_BOX_REF)));
-    // The holding cell's chest, never moved, is not in the merchant's cell at all.
-    assert!(!owned_stock(&w, can, stock, &[]).contains(&FormId(MOVED_BOX_REF)));
+    assert!(owned_stock(&w, can, stock, &[]).is_empty(), "does not refill");
+    w.set_container_respawns(FormId(BOX), true);
+    assert_eq!(owned_stock(&w, can, stock, &[]), vec![FormId(OWNED_BOX_REF)]);
+    // No merchant container: the merchant is its own stock, and the box still counts.
+    assert_eq!(owned_stock(&w, can, can, &[]), vec![FormId(OWNED_BOX_REF)]);
+    // Made another's by a script, it is no longer sold from.
+    w.get(FormId(OWNED_BOX_REF)).unwrap().extra.owner = Some(FormId(CHIP));
+    assert!(owned_stock(&w, can, stock, &[]).is_empty());
+}
+
+/// The caps a merchant carries count beside its merchant container's (the Sink CIU has
+/// 10,000 and an empty container), and pay once the container's are gone.
+#[test]
+fn barter_counts_the_caps_the_merchant_carries() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    // One Cash Box carries 200 caps, the other stands in for an empty merchant container.
+    let (merchant, stock) = (FormId(BOX_REF), FormId(FACTION_BOX_REF));
+    let all = count(&mut w, FACTION_BOX_REF, CAPS);
+    w.remove_item(stock, FormId(CAPS), all - 10).unwrap();
+    let before = count(&mut w, 0x14, CAPS);
+    let mut m = MenuModel::open_barter(&mut w, merchant, stock, FormId(CAPS), 100.0, 0).unwrap();
+    assert_eq!(m.trade.as_ref().unwrap().purse[Side::Container as usize], 210);
+    select(&mut m, Side::Player, "Pistol");
+    m.apply(&mut w, Command::One);
+    m.apply(&mut w, Command::Accept);
+    assert_eq!(m.status.as_deref(), Some("Traded: received 90 caps"));
+    assert_eq!((count(&mut w, 0x14, CAPS) - before, count(&mut w, FACTION_BOX_REF, CAPS), count(&mut w, BOX_REF, CAPS)), (90, 0, 120));
 }
 
 /// A moved chest still counts after a save and load: its cell now is in the saved
@@ -2660,4 +2684,34 @@ fn script_switches_reach_the_open_menu() {
     assert_eq!(crate::menu::look::row_text(caps, m.quantity_suffix), "Bottle Cap");
     run(&mut app, "Begin Function { }\nToggleItemQuantitySuffix 0\nToggleContainerMenuItemTransfer 0\nEnd\n");
     assert_eq!(state(&app), (true, false));
+}
+
+#[test]
+fn shown_row_keys_match_guarded_clicks_including_references_and_folders() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    let mut rows = vec![m.list(Side::Container).rows[1].clone(); 513];
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.mods = (i % 3) as u8;
+        row.at = [None, Some(0.0), Some(-0.0), Some(f32::from_bits(0x7fc0_0001))][i % 4];
+        row.reference = (i % 7 == 0).then_some(FormId(BOX_REF));
+        row.folder = match i % 11 {
+            0 => Some(FolderRow::Open(Folder::Ysi(i as u32))),
+            1 => Some(FolderRow::Open(Folder::Keys)),
+            2 => Some(FolderRow::Back),
+            _ => None,
+        };
+    }
+    for n in [0, 1, 10, 47, 48, 49, 129, 513] {
+        let batch: Vec<_> = RowKey::for_list(&rows[..n]).collect();
+        assert_eq!(batch.len(), n);
+        for (i, key) in batch.iter().copied().enumerate() {
+            assert_eq!(Some(key), RowKey::at(&rows[..n], i));
+            assert_eq!(key.position_in(&rows[..n]), batch.iter().position(|&other| other == key));
+        }
+        let mut absent = RowKey::at(&rows, 1).unwrap();
+        absent.nth = 99_999;
+        assert_eq!(absent.position_in(&rows[..n]), None);
+    }
 }

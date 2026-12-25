@@ -43,6 +43,7 @@
 //! nvforever's `coop` moves the messages: it sets [`CoopProgress::role`] and
 //! [`CoopProgress::everyone_down`], puts what it heard in `inbox` and sends `outbox`.
 
+use fnv_sim::form::FormMap;
 use crate::save::{LoadRequest, SaveConfig, SaveDone, SaveRequest};
 use crate::script::ScriptState;
 use bevy::prelude::*;
@@ -529,13 +530,52 @@ fn stamp() -> u32 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u32)
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopProgressUiSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopProgressFollowSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopProgressExitSet;
+
+fn coop_progress_active(
+    p: Res<CoopProgress>,
+    done: Option<Res<Messages<SaveDone>>>,
+    asks: Option<Res<Messages<crate::lobby::LobbyRequest>>>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = p.role != Role::Solo
+        || !p.inbox.is_empty()
+        || !p.outbox.is_empty()
+        || !p.saves.waiting.is_empty()
+        || p.gift_batch.is_some()
+        || done.is_some_and(|d| !d.is_empty())
+        || asks.is_some_and(|a| !a.is_empty());
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 pub struct CoopProgressPlugin;
 
 impl Plugin for CoopProgressPlugin {
     fn build(&self, app: &mut App) {
         let mut p = CoopProgress::default();
         p.saves.last = std::env::var_os(SHARED_ENV).map(PathBuf::from).filter(|p| p.exists());
-        app.insert_resource(p).add_systems(Update, (quest_sync_asks, take_inbox, joint_question, joint_notice, rewards, announce_saves, story_wait_notice, all_down, alone_down, quest_sync_view).chain().in_set(crate::PlaySet::Ui)).add_systems(Update, follow_saves.after(crate::PlaySet::Ui)).add_systems(Last, follow_on_exit.before(crate::save::flush_on_exit));
+        app.insert_resource(p)
+            .add_systems(
+                Update,
+                (quest_sync_asks, take_inbox, joint_question, joint_notice, rewards, announce_saves, story_wait_notice, all_down, alone_down, quest_sync_view)
+                    .chain()
+                    .in_set(crate::PlaySet::Ui)
+                    .in_set(CoopProgressUiSet),
+            )
+            .add_systems(Update, follow_saves.after(crate::PlaySet::Ui).in_set(CoopProgressFollowSet))
+            .add_systems(Last, follow_on_exit.before(crate::save::flush_on_exit).in_set(CoopProgressExitSet));
+        nvf_assets::gate_set(app, Update, CoopProgressUiSet, coop_progress_active);
+        nvf_assets::gate_set(app, Update, CoopProgressFollowSet, coop_progress_active);
+        nvf_assets::gate_set(app, Last, CoopProgressExitSet, |e: Res<Messages<AppExit>>, l: Res<Messages<LoadRequest>>| !e.is_empty() || !l.is_empty());
     }
 }
 
@@ -551,7 +591,7 @@ fn reward_line(host: &str, quest: Option<&str>, xp: impl std::fmt::Display, caps
 
 /// The name a hand-out's line shows: the item's FULL, as the player sees it elsewhere;
 /// its Editor ID only when it has none (design showed an editor ID there).
-fn item_label(full_names: &std::collections::HashMap<FormId, String>, item: FormId, edid: impl FnOnce() -> String) -> String {
+fn item_label(full_names: &FormMap<String>, item: FormId, edid: impl FnOnce() -> String) -> String {
     full_names.get(&item).filter(|n| !n.is_empty()).cloned().unwrap_or_else(edid)
 }
 
@@ -1040,7 +1080,7 @@ fn quest_sync_view(
     let rt = script.as_deref().and_then(|s| s.rt.as_ref());
     let next = match rt {
         Some(rt) if open && p.role == Role::Guest => {
-            let empty = std::collections::BTreeMap::new();
+            let empty = fnv_sim::form_table::FormTable::new();
             let own = solo.as_deref().and_then(|s| s.0.as_deref()).map_or(&empty, |s| &s.game.quests);
             let busy = rt.game.coop_sync_in_progress(own, 0);
             let mut busy_by_line = Vec::new();
@@ -1443,7 +1483,7 @@ mod tests {
 
     #[test]
     fn hand_outs_show_the_items_name_not_its_editor_id() {
-        let mut full = std::collections::HashMap::new();
+        let mut full = FormMap::default();
         full.insert(FormId(0x000E3778), "9mm Pistol".to_string());
         full.insert(FormId(0x0000000F), String::new());
         assert_eq!(item_label(&full, FormId(0x000E3778), || "WeapNV9mmPistol".into()), "9mm Pistol");

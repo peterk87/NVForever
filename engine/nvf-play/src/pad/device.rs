@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use bevy::ecs::system::SystemParam;
 use bevy::input::gamepad::GamepadInput;
 use std::{borrow::Cow, hash::Hash};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// Ordering shared by native/touch backends and the saved device selector.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -469,7 +469,7 @@ pub(crate) fn read_keyboard(
 
 /// Runs once after hardware/aids and before action readers. Only this frame's fresh
 /// incoming edges enter the filter; releases never do [design, #2200].
-pub(crate) fn automatic(world: &mut World) {
+pub(crate) fn automatic(world: &mut World, pads: &mut QueryState<(Entity, &Gamepad)>) {
     let Some(b) = world.get_resource::<Bindings>() else { return };
     let (current, enabled) = (b.device, b.automatic_input_switching);
     let listening = world.get_resource::<crate::pause::Listening>().is_some_and(|l| l.0.is_some());
@@ -492,7 +492,6 @@ pub(crate) fn automatic(world: &mut World) {
         controller_busy: held.previous_buttons || held.previous.values().flatten().any(|active| *active),
         ..default()
     };
-    let mut pads = world.query::<(Entity, &Gamepad)>();
     let no_pads=pads.iter(world).next().is_none();
     let (touch_fresh,touch_busy,touch_held)=world.get_resource::<TouchDeviceSwitch>().map_or((false,false,false),|t|(t.fresh,t.busy||t.editor_active,!t.contacts.is_empty()));
     // A saved Controller choice cannot strand touch controls after the pad is gone.

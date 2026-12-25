@@ -13,7 +13,7 @@ use bevy::input::keyboard::{Key, KeyboardFocusLost, KeyboardInput};
 use bevy::prelude::*;
 use fnv_game::game::menus::INVENTORY;
 use fnv_game::ui_search_bar;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 pub(super) const BAR: &str = "InventoryMenu/IM_SearchBar";
 const MODIFIER_KEYS: [KeyCode; 6] = [

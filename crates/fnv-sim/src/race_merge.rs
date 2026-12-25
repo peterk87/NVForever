@@ -7,7 +7,8 @@
 //! `AddRaceEye`/`RemoveRaceEye`/`ClearRaceEyes`) share this module so runtime scripts
 //! and the actor/character-creator layer always see identical lists.
 
-use std::collections::{HashMap, HashSet};
+use crate::form::{FormMap, FormSet};
+use std::collections::HashSet;
 
 use fnv_esm::{LoadOrder, Schema};
 use serde_json::Value;
@@ -62,7 +63,7 @@ pub struct RaceHairEyeEntry {
 /// `fnv-actor` and `fnv-game`.
 #[derive(Debug, Clone, Default)]
 pub struct RaceHairEyeData {
-    races: HashMap<FormId, RaceHairEyeEntry>,
+    races: FormMap<RaceHairEyeEntry>,
     /// All live non-deleted `HAIR` records with `DATA` flag `"Playable"`, sorted by
     /// global `FormId` (deterministic load-order plugin index, then local ID).
     playable_hairs: Vec<FormId>,
@@ -113,7 +114,7 @@ impl RaceHairEyeData {
         playable_eyes.sort_unstable();
         race_ids.sort_unstable();
 
-        let mut races = HashMap::with_capacity(race_ids.len());
+        let mut races = FormMap::with_capacity_and_hasher(race_ids.len(), Default::default());
         for g in race_ids {
             let Some(defs) = lo.index.get(&g) else { continue };
             let Some(win) = defs.last() else { continue };
@@ -215,7 +216,7 @@ fn resolve_list(
     }
     let mut out = if merge.merge_overrides { merged.to_vec() } else { winning.to_vec() };
     if merge.share_playable && race_playable {
-        let mut seen: HashSet<FormId> = out.iter().copied().collect();
+        let mut seen: FormSet = out.iter().copied().collect();
         for &id in playable_pool {
             if seen.insert(id) {
                 out.push(id);

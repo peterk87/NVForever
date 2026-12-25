@@ -2,7 +2,7 @@
 name = "residents"
 source = "CLAUDE.md: after changes to fnv-ai or the engine's residents, the residents smoke test"
 areas = ["ai", "residents"]
-paths = ["crates/fnv-ai/", "engine/nvforever/src/residents.rs", "crates/fnv-game/src/ai.rs", "crates/fnv-game/src/package.rs"]
+paths = ["crates/fnv-ai/", "engine/nvforever/src/residents.rs", "crates/fnv-game/src/ai.rs", "crates/fnv-game/src/package.rs", "crates/fnv-game/src/package_turns.rs", "engine/nvforever/src/residents/far.rs"]
 args = ["--cell", "Goodsprings", "--npc-packages", "EasyPeteRef,GSChetRef,GoodspringsSettler04Ref", "--hour", "21.9", "--follow-npc"]
 run_seconds = 150
 expect = [

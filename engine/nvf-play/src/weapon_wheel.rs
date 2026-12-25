@@ -109,11 +109,12 @@ pub struct Frame {
     /// The player's No Hotkey Wheel tweak: a held key never opens the wheel; let go, it
     /// is a tap [design: docs/design/tweaks.md].
     pub no_hold_open: bool,
-    /// With a controller, Weapon Wheel's own binding (the split holds,
-    /// `crate::bindings::SPLITS`): down now, and gone down this frame. It opens the wheel at
-    /// once, kept open while it is held [design: the split holds].
+    /// Weapon Wheel's own binding (`Control::WeaponWheel`, default C on keyboard/mouse, or
+    /// moved off the hotkeys' hold on a controller): down now, gone down this frame, and the
+    /// starting slice (the slot of the weapon in hand, if any). Opens at once while held.
     pub wheel_key: bool,
     pub wheel_pressed: bool,
+    pub wheel_start: Option<usize>,
 }
 
 /// [`Open::opener`] for a wheel opened by Weapon Wheel's own binding, not a hotkey.
@@ -158,15 +159,28 @@ pub struct WeaponWheel {
     closed_now: bool,
     /// The clock's full slowing was logged since it opened.
     told_slow: bool,
+    /// Snapshot of all eight slots when the wheel opened, restored on cancel (Esc / right
+    /// click / blocked / input-hold cancel).
+    saved_slots: Option<[Option<Slot>; SLOTS]>,
+    /// Snapshot of the slots taken before stepping the current picked slice with the mouse
+    /// wheel: `(picked_slice, slots)`, so scrolling past already-slotted weapons does not
+    /// scramble other slots.
+    step_base: Option<(usize, [Option<Slot>; SLOTS])>,
 }
 
 impl WeaponWheel {
-    /// Cancel pending/open hotkey use without choosing a slot [design, #2200].
-    pub(crate) fn cancel_input_hold(&mut self) {
+    /// Cancel pending/open hotkey use without choosing a slot [design, #2200]; returns the
+    /// pre-open slots snapshot when an open wheel was cancelled so the caller can restore it.
+    pub(crate) fn cancel_input_hold(&mut self) -> Option<[Option<Slot>; SLOTS]> {
         self.press = None;
+        self.step_base = None;
+        let saved = self.saved_slots.take();
         self.closed_now = self.open.take().is_some();
         if self.closed_now {
             info!("weapon wheel: closed: the input holds were cancelled (a device or binding change)");
+            saved
+        } else {
+            None
         }
     }
 
@@ -222,8 +236,9 @@ impl WeaponWheel {
                 out.push(Outcome::Opened(k));
             }
         } else if f.wheel_pressed {
-            self.open = Some(Open { opener: WHEEL_KEY, picked: 0, pointer: Vec2::ZERO, aimed: false });
-            out.push(Outcome::Opened(0));
+            let start = f.wheel_start.filter(|&k| k < SLOTS).unwrap_or(0);
+            self.open = Some(Open { opener: WHEEL_KEY, picked: start, pointer: Vec2::ZERO, aimed: false });
+            out.push(Outcome::Opened(start));
         } else if let Some(k) = f.pressed {
             self.press = Some((k, 0.0));
             // A press shorter than a frame: a tap at once.
@@ -354,17 +369,24 @@ impl Plugin for WeaponWheelPlugin {
             .add_message::<TouchHotkey>()
             .add_message::<UiSound>()
             .init_resource::<Hotkeys>()
+            .init_resource::<hotkeys::HotkeySync>()
             .init_resource::<hotkeys::GoneHotkeys>()
             .init_resource::<WheelStats>()
             .insert_resource(WheelAid { steps, ..default() })
-            .add_systems(Update, (run_aid, read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
-            .add_systems(Last, report)
+            .add_systems(Update, (crate::aid_systems(run_aid, &["NVF_PLAY_TEST_HOTKEYS"]).in_set(WheelAidSet), read).chain().in_set(PlaySet::Input).in_set(WheelRead).before(crate::control::read_controls))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet))
             .add_systems(Last, hotkeys::clear_gone_items.in_set(hotkeys::ClearGone));
+        nvf_assets::gate_set(app, Update, WheelAidSet, |a: Res<WheelAid>| {
+            !a.steps.is_empty() || a.held.is_some() || a.pressed.is_some() || a.tapped.is_some() || a.point.is_some()
+        });
         crate::save::add_save_hook(app, hotkeys::SAVE_HOOK);
         crate::save::add_save_hook(app, hotkeys::GONE_SAVE_HOOK);
         draw::build(app);
     }
 }
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WheelAidSet;
 
 fn run_aid(time: AidTime, mut aid: ResMut<WheelAid>, mut hotkeys: ResMut<Hotkeys>, mut sim: ResMut<SimState>, script: Option<Res<crate::script::ScriptState>>) {
     aid.pressed = None;
@@ -465,7 +487,7 @@ fn read(
     (vats, aid, next_play, idle_hold): Availability<'_>,
     mut wheel: ResMut<WeaponWheel>,
     mut control: ResMut<PlayerControl>,
-    (hotkeys, mut sim, mut used, mut stats): (Res<Hotkeys>, ResMut<SimState>, MessageWriter<ItemUsed>, ResMut<WheelStats>),
+    (mut hotkeys, mut sim, mut used, mut stats): (ResMut<Hotkeys>, ResMut<SimState>, MessageWriter<ItemUsed>, ResMut<WheelStats>),
     (mut sounds, anim): (MessageWriter<UiSound>, Option<Res<crate::combat::WeaponAnim>>),
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
@@ -523,12 +545,19 @@ fn read(
     }
     // The player's tweak: holding a hotkey does not open the wheel [design: docs/design/tweaks.md].
     let mut f = Frame { dt: real.delta_secs(), no_hold_open: tweaks.as_ref().is_some_and(|t| t.no_hotkey_wheel), ..default() };
-    // Weapon Wheel moved off the hotkeys' hold to a controller binding of its own: no
-    // hotkey's hold opens the wheel, that binding does.
-    if input.bindings.split_moved(crate::bindings::Control::WeaponWheel) {
+    // Weapon Wheel's own binding: on a controller moved off the hotkeys' hold, no hotkey's
+    // hold opens the wheel; on keyboard/mouse (or keys-with-pad), it opens at once alongside
+    // the 1-8 holds, starting on the slot of the weapon in hand.
+    let split_moved = input.bindings.split_moved(crate::bindings::Control::WeaponWheel);
+    if split_moved {
         f.no_hold_open = true;
+    }
+    if split_moved || input.bindings.device == InputDevice::KeyboardMouse || crate::bindings::keys_with_pad() {
         f.wheel_key = input.pressed(crate::bindings::Control::WeaponWheel);
         f.wheel_pressed = input.just_pressed(crate::bindings::Control::WeaponWheel);
+        if f.wheel_pressed && !wheel.is_open() {
+            f.wheel_start = in_hand_slot(&hotkeys, &mut sim);
+        }
     }
     // The player's tweak: the D-pad's left and right step through the hotkeyed weapons
     // instead of being Hotkey 4 and Ammo Swap [design: docs/design/tweaks.md].
@@ -599,16 +628,25 @@ fn read(
     for o in wheel.step(&f) {
         match o {
             Outcome::Opened(n) => {
+                wheel.saved_slots = Some(hotkeys.0);
+                wheel.step_base = None;
                 stats.opened += 1;
                 info!("weapon wheel: open on slot {} (clock {WHEEL_SCALE} over {EASE} s)", n + 1);
             }
             Outcome::Picked(n, by_key) => {
+                wheel.step_base = None;
                 info!("weapon wheel: picked slot {} ({})", n + 1, if by_key { "key" } else { "pointer" });
                 // The Pip-Boy's click for a selection that moves (`ui_sounds`: the ITEMS
                 // page's row change, UIPipBoyScroll) [design: weapon-wheel.md §8, #985].
                 sounds.write(UiSound { menu: UiMenu::Inventory, event: UiEvent::Focus });
             }
             Outcome::Cancelled => {
+                if let Some(saved) = wheel.saved_slots.take() {
+                    if hotkeys.0 != saved {
+                        hotkeys.0 = saved;
+                    }
+                }
+                wheel.step_base = None;
                 stats.cancelled += 1;
                 info!("weapon wheel: closed: nothing used");
             }
@@ -617,12 +655,18 @@ fn read(
                 info!("weapon wheel: slot {} not used, weapon hotkeys are off (tweak)", n + 1);
             }
             Outcome::Tap(n) | Outcome::Chose(n) if reloading_blocks => {
+                if matches!(o, Outcome::Chose(_)) {
+                    wheel.saved_slots = None;
+                    wheel.step_base = None;
+                }
                 info!("weapon wheel: slot {} not used while reloading (tweak)", n + 1);
             }
             Outcome::Tap(n) | Outcome::Chose(n) => {
                 if matches!(o, Outcome::Tap(_)) {
                     stats.taps += 1;
                 } else {
+                    wheel.saved_slots = None;
+                    wheel.step_base = None;
                     stats.chosen.push(n);
                 }
                 let line = match slot_unmet(&hotkeys, n, &mut sim, script.as_deref_mut()) {
@@ -638,10 +682,29 @@ fn read(
             }
         }
     }
+    let notches = scroll.as_ref().map_or(0.0, |s| s.delta.y);
+    // While the wheel is open, the mouse wheel steps the picked slice through the weapons
+    // the player carries (not Ammo Swap's slot 2 unless Hotkey 2 is on) [design:
+    // docs/design/weapon-wheel.md].
+    if was_open && !f.blocked && notches != 0.0 {
+        if let Some(picked) = wheel.open.map(|o| o.picked) {
+            if !hotkeys.is_ammo_swap(picked) {
+                let candidates = carried_weapons(&mut sim);
+                if let Some((chosen, swapped)) = step_slot_weapon(&mut hotkeys, &mut wheel.step_base, picked, &candidates, notches < 0.0) {
+                    if let Some(o) = wheel.open.as_mut() {
+                        o.aimed = true;
+                    }
+                    sounds.write(UiSound { menu: UiMenu::Inventory, event: UiEvent::Focus });
+                    let name = crate::menu::model::modded_name(crate::menu::model::display_name(&sim.world, FormId(chosen.item)), chosen.mods);
+                    let swap_note = swapped.map_or_else(String::new, |s| format!(" (swapped with slot {})", s + 1));
+                    info!("hotkeys: slot {} holds {name} ({}){swap_note}{}", picked + 1, FormId(chosen.item), chosen.condition_note());
+                }
+            }
+        }
+    }
     // The player's tweak: in first person, with no scope up and the wheel closed, the
     // mouse wheel steps to the next hotkey (up) or the one before holding a carried
     // weapon not in hand [design: docs/design/tweaks.md].
-    let notches = scroll.as_ref().map_or(0.0, |s| s.delta.y);
     let wheel_steps = tweaks.as_ref().is_some_and(|t| t.wheel_cycles_hotkeys) && !input.wheel_consumed(notches) && notches != 0.0 && !crate::quick_loot::holds_input() && !control.third_person_view() && !scope.is_some_and(|s| s.on);
     // Up the list: the wheel rolled up, or the D-pad's right (the tweak above).
     let up = if wheel_steps { Some(notches > 0.0) } else { pad_step };
@@ -776,6 +839,116 @@ fn in_hand(sim: &mut SimState, slot: Option<Slot>) -> bool {
         sim.forms.item(item).is_some_and(|i| i.kind == fnv_sim::forms::ItemKind::Weapon)
             && sim.world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|i| i.is_equipped(item))
     }) && !hotkeys::takes_hand(&mut sim.world, slot)
+}
+
+/// The assignable slot holding the weapon currently in the player's hand, if any.
+fn in_hand_slot(hotkeys: &Hotkeys, sim: &mut SimState) -> Option<usize> {
+    (0..SLOTS).find(|&i| !hotkeys.is_ammo_swap(i) && in_hand(sim, hotkeys.0[i]))
+}
+
+/// Playable carried weapon units the player can put in a wheel slice, in a stable and
+/// predictable order: display name (ASCII case-insensitive), base FormID, mod flags
+/// ascending, condition descending (best copy first), deduplicated by `(item, mods,
+/// condition)`.
+pub(crate) fn carried_weapons(sim: &mut SimState) -> Vec<Slot> {
+    let Ok(inv) = sim.world.inventory_mut(FormId::PLAYER_REF) else { return Vec::new() };
+    let mut raw: Vec<Slot> = Vec::new();
+    for (item, extra, count) in inv.groups() {
+        if count <= 0 || extra.live {
+            continue;
+        }
+        if !sim.forms.item(item).is_some_and(|i| i.kind == fnv_sim::forms::ItemKind::Weapon && !i.non_playable) {
+            continue;
+        }
+        let slot = Slot { item: item.0, mods: extra.mods, condition: Some(extra.condition_or_whole()) };
+        if !raw.iter().any(|s| s.item == slot.item && s.mods == slot.mods && s.condition.map(f32::to_bits) == slot.condition.map(f32::to_bits)) {
+            raw.push(slot);
+        }
+    }
+    let renames = sim.world.renames();
+    let forms = sim.forms;
+    raw.sort_by(|a, b| {
+        let name_a = crate::menu::model::display_name_in(&renames, forms, FormId(a.item)).to_ascii_lowercase();
+        let name_b = crate::menu::model::display_name_in(&renames, forms, FormId(b.item)).to_ascii_lowercase();
+        name_a
+            .cmp(&name_b)
+            .then_with(|| a.item.cmp(&b.item))
+            .then_with(|| a.mods.cmp(&b.mods))
+            .then_with(|| b.condition.unwrap_or(1.0).total_cmp(&a.condition.unwrap_or(1.0)))
+    });
+    raw
+}
+
+fn candidate_index(candidates: &[Slot], cur: Slot) -> Option<usize> {
+    if let Some(i) = candidates.iter().position(|c| {
+        c.item == cur.item
+            && c.mods == cur.mods
+            && match (c.condition, cur.condition) {
+                (Some(a), Some(b)) => (a - b).abs() < 1e-4,
+                (None, None) => true,
+                _ => false,
+            }
+    }) {
+        return Some(i);
+    }
+    let same_mods: Vec<(usize, &Slot)> = candidates.iter().enumerate().filter(|(_, c)| c.item == cur.item && c.mods == cur.mods).collect();
+    if !same_mods.is_empty() {
+        return match cur.condition {
+            Some(want) => same_mods
+                .into_iter()
+                .min_by(|(_, a), (_, b)| (a.condition.unwrap_or(1.0) - want).abs().total_cmp(&(b.condition.unwrap_or(1.0) - want).abs()))
+                .map(|(i, _)| i),
+            None => Some(same_mods[0].0),
+        };
+    }
+    None
+}
+
+/// Step slot `picked` forward or backward through `candidates`, applying
+/// [`Hotkeys::assign_swap`] from `step_base` (the snapshot taken before stepping this
+/// slice) so scrolling past already-slotted weapons never scrambles other slots.
+pub(crate) fn step_slot_weapon(
+    hotkeys: &mut Hotkeys,
+    step_base: &mut Option<(usize, [Option<Slot>; SLOTS])>,
+    picked: usize,
+    candidates: &[Slot],
+    forward: bool,
+) -> Option<(Slot, Option<usize>)> {
+    if hotkeys.is_ammo_swap(picked) || candidates.is_empty() {
+        return None;
+    }
+    let current = hotkeys.0[picked];
+    let pos = current.and_then(|cur| candidate_index(candidates, cur));
+    let next_idx = match pos {
+        Some(i) => {
+            if candidates.len() == 1 {
+                return None;
+            }
+            if forward { (i + 1) % candidates.len() } else { (i + candidates.len() - 1) % candidates.len() }
+        }
+        None => {
+            if forward { 0 } else { candidates.len() - 1 }
+        }
+    };
+    let chosen = candidates[next_idx];
+    let base = match *step_base {
+        Some((s, slots)) if s == picked => slots,
+        _ => {
+            // The other slots' weapons as they are now: one worn since it was put in its
+            // slot is still the unit carried, so choosing it here swaps the two slots.
+            let mut slots = hotkeys.0;
+            for (_, s) in slots.iter_mut().enumerate().filter(|(i, _)| *i != picked) {
+                if let Some(c) = s.and_then(|cur| candidate_index(candidates, cur)) {
+                    *s = Some(candidates[c]);
+                }
+            }
+            *step_base = Some((picked, slots));
+            slots
+        }
+    };
+    hotkeys.0 = base;
+    let swapped = hotkeys.assign_swap(picked, chosen, Some(fnv_sim::forms::ItemKind::Weapon)).ok()?;
+    Some((chosen, swapped))
 }
 
 /// The weapon in hand is put away before a weapon from a hotkey or the wheel is
@@ -1269,4 +1442,215 @@ mod tests {
         }
     }
 
+    fn weapon_wheel_test_app() -> (App, Entity, [FormId; 3]) {
+        use crate::pad::device::tests::playing_app;
+        use crate::sim::test_world;
+        use fnv_sim::forms::{BaseData, ItemKind};
+        use fnv_sim::inventory::Extra;
+
+        const A: FormId = FormId(0x400);
+        const B: FormId = FormId(0x401);
+        const C: FormId = FormId(0x402);
+        let forms = [(A, "Alpha Pistol"), (B, "Bravo Shotgun"), (C, "Charlie Rifle")]
+            .into_iter()
+            .map(|(id, name)| {
+                let mut base = test_world::item_base(id.0);
+                base.name = Some(name.into());
+                let BaseData::Item(item) = &mut base.data else { unreachable!() };
+                item.kind = ItemKind::Weapon;
+                item.health = Some(100);
+                base
+            })
+            .collect();
+        let mut sim = test_world::sim(forms, Vec::new());
+        sim.world.add_item_extra(FormId::PLAYER_REF, A, 1, Extra { condition: Some(0.9), ..Extra::default() }).unwrap();
+        sim.world.add_item_extra(FormId::PLAYER_REF, B, 1, Extra { condition: Some(0.8), ..Extra::default() }).unwrap();
+        sim.world.add_item_extra(FormId::PLAYER_REF, C, 1, Extra { condition: Some(1.0), ..Extra::default() }).unwrap();
+        sim.world.equip(FormId::PLAYER_REF, B).unwrap();
+
+        let mut hotkeys = Hotkeys::default();
+        hotkeys.assign(0, Slot { item: A.0, mods: 0, condition: Some(0.9) }, Some(ItemKind::Weapon)).unwrap();
+        hotkeys.assign(2, Slot { item: B.0, mods: 0, condition: Some(0.8) }, Some(ItemKind::Weapon)).unwrap();
+
+        let (mut app, pad) = playing_app(InputDevice::KeyboardMouse);
+        app.insert_resource(sim)
+            .insert_resource(hotkeys)
+            .init_resource::<WeaponWheel>()
+            .init_resource::<WheelAid>()
+            .init_resource::<WheelStats>()
+            .add_message::<ItemUsed>()
+            .add_message::<UiSound>()
+            .add_message::<TouchHotkey>()
+            .add_systems(Update, read.before(crate::control::read_controls));
+        app.update();
+        (app, pad, [A, B, C])
+    }
+
+    fn send_scroll(app: &mut App, y: f32) {
+        app.world_mut().write_message(bevy::input::mouse::MouseWheel {
+            unit: bevy::input::mouse::MouseScrollUnit::Line,
+            x: 0.0,
+            y,
+            window: Entity::PLACEHOLDER,
+            phase: bevy::input::touch::TouchPhase::Moved,
+        });
+    }
+
+    #[test]
+    fn weapon_wheel_control_opens_immediately_on_in_hand_slot_and_equips_on_release() {
+        use crate::bindings::Control;
+        use crate::pad::device::tests::control_button;
+
+        let (mut app, pad, [a, b, _c]) = weapon_wheel_test_app();
+        // Press WeaponWheel (default C): opens immediately on slot 3 (index 2, Bravo in hand),
+        // with no 0.25 s hold wait.
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::WeaponWheel, true);
+        app.update();
+        let open = app.world().resource::<WeaponWheel>().open.expect("opened immediately");
+        assert_eq!(open.opener, WHEEL_KEY);
+        assert_eq!(open.picked, 2, "starts on slot 3 (weapon in hand)");
+
+        // Pick slot 1 (Alpha) and release WeaponWheel: equips Alpha.
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Hotkey1, true);
+        app.update();
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Hotkey1, false);
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::WeaponWheel, false);
+        app.update();
+        assert!(!app.world().resource::<WeaponWheel>().is_open());
+        assert_eq!(app.world().resource::<SimState>().world.equipment(FormId::PLAYER_REF).unwrap(), [a]);
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn scroll_steps_slot_through_carried_weapons_with_safe_swap_and_restores_on_cancel() {
+        use crate::bindings::Control;
+        use crate::pad::device::tests::control_button;
+        use bevy::input::mouse::MouseButtonInput;
+        use bevy::input::ButtonState;
+        use fnv_sim::inventory::Extra;
+
+        let (mut app, pad, [a, b, c]) = weapon_wheel_test_app();
+        // Add a second, worn/modded copy of Alpha so candidates distinguish mods/condition.
+        app.world_mut()
+            .resource_mut::<SimState>()
+            .world
+            .add_item_extra(FormId::PLAYER_REF, a, 1, Extra { mods: 1, condition: Some(0.4), ..Extra::default() })
+            .unwrap();
+        // Enable wheel_cycles_hotkeys tweak: it must NOT fire while the wheel is open.
+        app.insert_resource(crate::tweaks::TweakSettings { wheel_cycles_hotkeys: true, ..default() });
+
+        let original = app.world().resource::<Hotkeys>().0;
+        let slot_a = Slot { item: a.0, mods: 0, condition: Some(0.9) };
+        let slot_a_mod = Slot { item: a.0, mods: 1, condition: Some(0.4) };
+        let slot_b = Slot { item: b.0, mods: 0, condition: Some(0.8) };
+        let slot_c = Slot { item: c.0, mods: 0, condition: Some(1.0) };
+
+        // Candidate order: Alpha (mods 0, 0.9), Alpha (mods 1, 0.4), Bravo (0.8), Charlie (1.0).
+        assert_eq!(carried_weapons(&mut app.world_mut().resource_mut::<SimState>()), vec![slot_a, slot_a_mod, slot_b, slot_c]);
+
+        // Open wheel via WeaponWheel (starts on slot 3 = Bravo).
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::WeaponWheel, true);
+        app.update();
+
+        // Pick empty slot 4 (index 3) and scroll past Alpha (in slot 1), Alpha+mod, Bravo (in slot 3) to Charlie.
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Hotkey4, true);
+        app.update();
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::Hotkey4, false);
+
+        // Notch 1 -> Alpha (temporarily swaps with slot 1, leaving slot 1 empty).
+        send_scroll(&mut app, -1.0);
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[3], Some(slot_a));
+        assert_eq!(app.world().resource::<Hotkeys>().0[0], None);
+        // Wheel-cycles-hotkeys must not have equipped another weapon while open.
+        assert_eq!(app.world().resource::<SimState>().world.equipment(FormId::PLAYER_REF).unwrap(), [b]);
+
+        // Notch 2 -> Alpha+mod (restores slot 1 = Alpha, slot 4 = Alpha+mod).
+        send_scroll(&mut app, -1.0);
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[0], Some(slot_a));
+        assert_eq!(app.world().resource::<Hotkeys>().0[3], Some(slot_a_mod));
+
+        // Notch 3 -> Bravo (temporarily swaps with slot 3).
+        send_scroll(&mut app, -1.0);
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[2], None);
+        assert_eq!(app.world().resource::<Hotkeys>().0[3], Some(slot_b));
+
+        // Notch 4 -> Charlie (slots 1 and 3 are completely undisturbed!).
+        send_scroll(&mut app, -1.0);
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[0], Some(slot_a));
+        assert_eq!(app.world().resource::<Hotkeys>().0[2], Some(slot_b));
+        assert_eq!(app.world().resource::<Hotkeys>().0[3], Some(slot_c));
+
+        // Ammo Swap (slot 2) refuses scroll assignment while Hotkey 2 is off.
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::AmmoSwap, true);
+        app.update();
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::AmmoSwap, false);
+        send_scroll(&mut app, -1.0);
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[AMMO_SWAP], None);
+
+        // With Hotkey 2 tweak on, slot 2 steps through carried weapons too.
+        app.world_mut().resource_mut::<Hotkeys>().1 = true;
+        send_scroll(&mut app, -1.0);
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[AMMO_SWAP], Some(slot_a));
+        app.world_mut().resource_mut::<Hotkeys>().1 = false;
+
+        // Cancel via right click: restores ALL slots to what they were when the wheel opened.
+        app.world_mut().write_message(MouseButtonInput { button: MouseButton::Right, state: ButtonState::Pressed, window: Entity::PLACEHOLDER });
+        app.update();
+        assert!(!app.world().resource::<WeaponWheel>().is_open());
+        assert_eq!(app.world().resource::<Hotkeys>().0, original);
+        assert_eq!(app.world().resource::<SimState>().world.equipment(FormId::PLAYER_REF).unwrap(), [b]);
+
+        // Cancel via Esc also restores slots after a swap edit.
+        app.world_mut().write_message(MouseButtonInput { button: MouseButton::Right, state: ButtonState::Released, window: Entity::PLACEHOLDER });
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::WeaponWheel, false);
+        app.update();
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::WeaponWheel, true);
+        app.update();
+        // Starting on slot 3 (Bravo), scroll backwards to Alpha+mod, then back to Alpha (swapping slots 1 and 3).
+        send_scroll(&mut app, 1.0);
+        app.update();
+        send_scroll(&mut app, 1.0);
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[2], Some(slot_a));
+        assert_eq!(app.world().resource::<Hotkeys>().0[0], Some(slot_b));
+        app.world_mut().write_message(bevy::input::keyboard::KeyboardInput {
+            key_code: KeyCode::Escape,
+            logical_key: bevy::input::keyboard::Key::Escape,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!(!app.world().resource::<WeaponWheel>().is_open());
+        assert_eq!(app.world().resource::<Hotkeys>().0, original);
+        app.world_mut().write_message(bevy::input::keyboard::KeyboardInput {
+            key_code: KeyCode::Escape,
+            logical_key: bevy::input::keyboard::Key::Escape,
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+
+        // Release C, reopen on slot 3 (Bravo), scroll slot 3 to Charlie, and release C:
+        // slot 3 keeps Charlie and release equips Charlie immediately!
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::WeaponWheel, false);
+        app.update();
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::WeaponWheel, true);
+        app.update();
+        send_scroll(&mut app, -1.0);
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[2], Some(slot_c));
+        control_button(&mut app, pad, InputDevice::KeyboardMouse, Control::WeaponWheel, false);
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[2], Some(slot_c));
+        assert_eq!(app.world().resource::<SimState>().world.equipment(FormId::PLAYER_REF).unwrap(), [c]);
+    }
 }

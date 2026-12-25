@@ -875,8 +875,9 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // On an inventory reference: the weapon's mod bits (1, 2, 4) [documented:
         // GetItemModFlags]; SetItemModFlags `[flags]`, 1 by default, 0 takes them off
         // [documented]; 1 done, 0 when the item could not be changed (see docs/spec-notes/ext-itr.md §6).
-        "getitemmodflags" => match subject.and_then(|r| g.temp_item(r)) {
-            Some((c, it)) => XVal::Num(f64::from(g.world.inventory_mut(c).map(|inv| inv.groups().find(|(i, _, _)| *i == it).map_or(0, |(_, e, _)| e.mods)).unwrap_or(0))),
+        // NVFIM patch: the reference's own group of units.
+        "getitemmodflags" => match subject.filter(|&r| g.temp_item(r).is_some()) {
+            Some(r) => XVal::Num(f64::from(g.temp_group(r).map_or(0, |e| e.mods))),
             None => zero,
         },
         "setitemmodflags" => {

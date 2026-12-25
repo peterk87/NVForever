@@ -71,11 +71,10 @@ impl Game<'_> {
         {
             self.actor_source_walks += 1;
         }
-        let sources: Vec<_> = self.world.placed.refs.iter()
-            .filter(|(_, p)| matches!(&p.sig, b"ACHR" | b"ACRE"))
-            .filter(|(r, _)| include_generated || self.world.peek(**r).and_then(|s| s.inventory.as_ref()).is_none())
-            .map(|(&r, p)| {
-                let source = self.template_source_id(p.base, r, |d| d.template_inventory).filter(|&id| id != p.base);
+        let sources: Vec<_> = self.world.placed.refs.actor_bases().iter()
+            .filter(|&&(r, _)| include_generated || self.world.peek(r).and_then(|s| s.inventory.as_ref()).is_none())
+            .map(|&(r, base)| {
+                let source = self.template_source_id(base, r, |d| d.template_inventory).filter(|&id| id != base);
                 (r, source)
             }).collect();
         for (r, source) in sources {

@@ -187,14 +187,25 @@ fn target(player: Option<Res<Player>>, control: Res<crate::control::PlayerContro
     }
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopMatesSet;
+
+fn any_mate_down(mates: Res<SocialMates>, mut was: Local<bool>) -> bool {
+    let on = mates.me.is_some() && mates.mates.iter().any(|m| m.down);
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 pub struct CoopMatesPlugin;
 
 impl Plugin for CoopMatesPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SocialMates>()
             .init_resource::<ReviveKit>()
-            .add_systems(Update, revive_kit.in_set(PlaySet::Activation).before(target))
-            .add_systems(Update, target.in_set(PlaySet::Activation).after(crate::activate::find_target).before(crate::activate::activate));
+            .add_systems(Update, revive_kit.in_set(PlaySet::Activation).in_set(CoopMatesSet).before(target))
+            .add_systems(Update, target.in_set(PlaySet::Activation).in_set(CoopMatesSet).after(crate::activate::find_target).before(crate::activate::activate));
+        nvf_assets::gate_set(app, Update, CoopMatesSet, any_mate_down);
     }
 }
 

@@ -48,7 +48,7 @@ use nvf_assets::anim_play::Clip;
 use nvf_assets::model::{ModelCtx, Rig};
 use nvf_play::lockpick::{LockView, LockpickScreen, PinClip, LEAVE_SECONDS};
 use nvf_play::pause::AidTime;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub const LOCK_MODEL: &str = "meshes\\terminals\\lockinterface01.nif";
 pub const PIN_MODEL: &str = "meshes\\terminals\\bobbypin01.nif";
@@ -71,9 +71,18 @@ const WOBBLE_WORN_DEG: f32 = 4.0;
 
 pub struct LockpickViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct LockpickViewSet;
+
 impl Plugin for LockpickViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync));
+        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(LockpickViewSet));
+        nvf_assets::gate_set(app, Update, LockpickViewSet, |s: Option<Res<LockpickScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 
@@ -281,7 +290,8 @@ fn show(
             return;
         };
         let size = window.single().map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
-        let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+        // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+        let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
         image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
         let image = models.images.add(image);
         let layer = RenderLayers::layer(LOCK_LAYER);

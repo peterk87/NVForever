@@ -1,6 +1,7 @@
 //! The state `nvse_knvse` keeps in `Game`: plain data, apart from the functions that
 //! work on it (#9648).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_sim::FormId;
 use std::collections::HashMap;
@@ -9,7 +10,7 @@ use std::collections::HashMap;
 #[derive(Debug, Default)]
 pub struct KnvseState {
     /// When the game first knew each actor's animations (game seconds).
-    pub clock_start: HashMap<FormId, f64>,
+    pub clock_start: FormMap<f64>,
     /// Menu seconds owned by the player's first-person device animations (pipboy.md §2).
     pub first_person_menu_seconds: f64,
     pub first_person_menu_start: Option<f64>,

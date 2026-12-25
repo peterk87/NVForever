@@ -5,6 +5,9 @@
 //! observed: all 459 `f` and 61 `i` settings in the masters are 4 bytes]. The schema
 //! keeps DATA as bytes (schema v1 has no unions) and this module interprets them.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -214,10 +217,65 @@ pub const BUILTIN_DEFAULTS: &[(&str, Setting)] = &[
     // `hosI=2000` (docs/spec-notes/builtin-gmst-defaults.md, Wave 6D-10)].
     ("fHostileActorExteriorDistance", Setting::Float(3000.0)),
     ("fHostileActorInteriorDistance", Setting::Float(2000.0)),
+    // How far the player's karma goes (docs/spec-notes/crime-karma.md §4; #9148). Not in
+    // FalloutNV.esm. [observed: 2026-11-25, Fallout: New Vegas 1.4.0.525, probe
+    // w6d8p3_31b, GetNumericGameSetting in the running game, `min=-1000 max=1000`; probe
+    // w6d8_29, RewardKarma and RewardKarmaAlt stop there].
+    ("iKarmaMin", Setting::Int(-1000)),
+    ("iKarmaMax", Setting::Int(1000)),
 ];
+
+/// Settings (or forms) by their Editor ID in lower case. The rules of a frame read a few
+/// hundred, so the hash is a quick one [design].
+pub type SettingMap<V> = HashMap<String, V, BuildHasherDefault<NameHasher>>;
+
+/// For the keys of a [`SettingMap`]: eight letters a step.
+#[derive(Default)]
+pub struct NameHasher(u64);
+
+impl Hasher for NameHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for eight in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..eight.len()].copy_from_slice(eight);
+            self.0 = (self.0.rotate_left(23) ^ u64::from_le_bytes(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(23) ^ u64::from(i)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// What `look` finds under `edid` in lower case. Only a name longer than the place kept for it
+/// here is copied.
+#[inline]
+pub fn in_lower_case<R>(edid: &str, look: impl FnOnce(&str) -> R) -> R {
+    let mut place = [0; 64];
+    if let Some(name) = place.get_mut(..edid.len()) {
+        name.copy_from_slice(edid.as_bytes());
+        name.make_ascii_lowercase();
+        if let Ok(name) = std::str::from_utf8(name) {
+            return look(name);
+        }
+    }
+    look(&edid.to_ascii_lowercase())
+}
 
 /// Look up a built-in engine-default GMST by Editor ID (ASCII case-insensitive).
 pub fn builtin_default(edid: &str) -> Option<&'static Setting> {
+    in_lower_case(edid, builtin_default_of)
+}
+
+/// [`builtin_default`] for a name in lower case.
+pub(crate) fn builtin_default_of(name: &str) -> Option<&'static Setting> {
     static BUILTIN_STRING_DEFAULTS: std::sync::LazyLock<Vec<(&'static str, Setting)>> = std::sync::LazyLock::new(|| {
         vec![
             // English Pip-Boy level label. The English masters omit its GMST
@@ -255,17 +313,16 @@ pub fn builtin_default(edid: &str) -> Option<&'static Setting> {
             ("sSneakDetected", Setting::Str("[DETECTED]".into())),
         ]
     });
+    static BY_NAME: std::sync::LazyLock<SettingMap<&'static Setting>> = std::sync::LazyLock::new(|| {
+        let all = BUILTIN_DEFAULTS.iter().chain(BUILTIN_STRING_DEFAULTS.iter());
+        let mut by_name = SettingMap::default();
+        for (name, value) in all {
+            by_name.entry(name.to_ascii_lowercase()).or_insert(value);
+        }
+        by_name
+    });
 
-    BUILTIN_DEFAULTS
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(edid))
-        .map(|(_, value)| value)
-        .or_else(|| {
-            BUILTIN_STRING_DEFAULTS
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(edid))
-                .map(|(_, value)| value)
-        })
+    BY_NAME.get(name).copied()
 }
 
 impl Setting {
@@ -299,6 +356,29 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A name is found in any case, a long one and one outside ASCII too, and the table by name
+    /// has what a look from its start finds.
+    #[test]
+    fn names_are_found_in_any_case() {
+        let mut names: Vec<String> = (0..200).map(|i| "SettingName".chars().cycle().take(i).collect()).collect();
+        names.extend(["fÄnderung", "a\0b", "aaaaaaaa", "aaaaaaaaa"].map(String::from));
+        let map: SettingMap<&str> = names.iter().map(|name| (name.to_ascii_lowercase(), name.as_str())).collect();
+        assert_eq!(map.len(), names.len());
+        for name in &names {
+            for asked in [name.clone(), name.to_ascii_uppercase(), name.to_ascii_lowercase()] {
+                assert_eq!(in_lower_case(&asked, |lower| lower.to_owned()), asked.to_ascii_lowercase());
+                assert_eq!(in_lower_case(&asked, |lower| map.get(lower).copied()), Some(name.as_str()));
+            }
+        }
+        for (name, _) in BUILTIN_DEFAULTS {
+            let first = BUILTIN_DEFAULTS.iter().find(|(other, _)| other.eq_ignore_ascii_case(name)).map(|(_, value)| value);
+            for asked in [name.to_string(), name.to_ascii_uppercase()] {
+                assert_eq!(builtin_default(&asked), first, "{name}");
+            }
+        }
+        assert_eq!(builtin_default("fNoSuchSetting"), None);
+    }
 
     #[test]
     fn union_by_prefix() {
@@ -340,6 +420,8 @@ mod tests {
         assert_eq!(builtin_default("fSeenDataUpdateRadius"), Some(&Setting::Float(1024.0)));
         assert_eq!(builtin_default("fHostileActorExteriorDistance"), Some(&Setting::Float(3000.0)));
         assert_eq!(builtin_default("fhostileactorinteriordistance"), Some(&Setting::Float(2000.0)));
+        assert_eq!(builtin_default("iKarmaMin"), Some(&Setting::Int(-1000)));
+        assert_eq!(builtin_default("ikarmamax"), Some(&Setting::Int(1000)));
         assert_eq!(builtin_default("fWeaponConditionJam5"), Some(&Setting::Float(0.0)));
         assert_eq!(builtin_default("fweaponconditionjam6"), Some(&Setting::Float(0.0)));
         assert_eq!(builtin_default("FWEAPONCONDITIONJAM7"), Some(&Setting::Float(0.0)));

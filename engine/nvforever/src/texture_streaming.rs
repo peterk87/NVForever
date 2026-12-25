@@ -16,7 +16,7 @@
 //! pins the texture: if a world model had loaded it low before, it is put back at its floor
 //! once (a restore) and never streamed again (`TextureCache::stream_census`).
 //!
-//! **Targets.** Each frame [`stream`] looks at [`ENTITIES_PER_FRAME`] (behind a loading screen:
+//! **Targets.** Each frame [`stream`] looks at up to [`ENTITIES_PER_FRAME`] (behind a loading screen:
 //! all, **Behind the loading screen**) of the drawn shapes
 //! with a NIF material (`MeshMaterial3d<NifMaterial>`, and the ground-blend variant through its
 //! source material, `BlendShape`), round-robin; a pass over all of them is a sweep, and a
@@ -38,9 +38,17 @@
 //! ([`wanted_level`]), clamped to the texture's own range. [design: a deliberately crude first
 //! rule: a texture usually wraps its object about once, so the object's size on screen stands
 //! for the texture's; tiling and UV density are not read] A texture keeps the sharpest level
-//! any shape wanted over a sweep; when the sweep ends, that is its target. A texture no seen
+//! any shape wanted over a sweep; when the sweep ends, that is its target. A bigger shape
+//! never wants a blurrier level, so of the shapes that share a material only the biggest is
+//! worked out ([`Sweep`]). A texture no seen
 //! shape used over a sweep gets its blurriest level as target, which matters only for
 //! demotion. First-person, Pip-Boy screen and landscape-layer shapes are left out.
+//!
+//! **Hidden shapes.** With Occlusion culling on, a shape the GPU has found hidden behind
+//! nearer things for [`HIDDEN_READINGS`] answers running (vendored bevy_pbr `nvf_hidden.rs`)
+//! counts as unseen, though it is within the view: a building behind a hill asks for nothing.
+//! It sharpens as anything that comes into view does. `NVF_HIDDEN_TEXTURES=0`: hidden shapes
+//! ask as before. `NVF_LESS_CPU_STATS=1` logs how many shapes and reloads that left out.
 //!
 //! **Promotion and demotion** ([`Tracker::choose`], pure, over a small state):
 //! - promote, straight to the target, once the target has been sharper than the level loaded
@@ -124,7 +132,8 @@ use nvf_assets::nif_surface_blend::{source_material, BlendShape};
 use nvf_assets::release::{GpuLedger, TextureByteBound};
 use nvf_assets::texture::{StreamedTexture, TextureCache, TextureUsage};
 use nvf_assets::NifMaterial;
-use std::collections::HashMap;
+use bevy::pbr::NvfHiddenMeshes;
+use bevy::platform::collections::HashMap;
 use std::hash::Hash;
 use std::sync::OnceLock;
 
@@ -146,6 +155,13 @@ const SWAP_AID_ENV: &str = "NVF_PLAY_TEST_TEXTURE_SWAP";
 /// Shapes looked at per frame. [design: a few hundred microseconds of lookups; a place of
 /// 40,000 shapes is swept in 20 frames, a third of a second at 60 fps]
 pub const ENTITIES_PER_FRAME: usize = 2_000;
+
+/// Materials looked at per frame, once the sweep's shapes are. [design: a few textures each]
+const MATERIALS_PER_FRAME: usize = 500;
+
+/// The GPU's answers running after which a hidden shape asks for no textures. [design: about
+/// half a second, as long as a promotion waits; one passing behind a pillar goes on asking]
+pub const HIDDEN_READINGS: u32 = 30;
 
 /// Texels of a texture's largest side wanted per pixel of its object's size on screen.
 /// [design: 2, a texture usually wraps its object about once; module notes]
@@ -456,9 +472,9 @@ pub struct Info {
     pub file_side: u32,
 }
 
-impl From<&StreamedTexture> for Info {
-    fn from(t: &StreamedTexture) -> Self {
-        Info { path: t.path.clone(), usage: t.usage, top_level: t.top_level, floor: t.floor, file_levels: t.file_levels, file_side: t.file_side }
+impl From<StreamedTexture> for Info {
+    fn from(t: StreamedTexture) -> Self {
+        Info { path: t.path, usage: t.usage, top_level: t.top_level, floor: t.floor, file_levels: t.file_levels, file_side: t.file_side }
     }
 }
 
@@ -490,6 +506,10 @@ struct Tracked {
     failed_at: Option<f64>,
     /// Pinned after a low start: to be put back at its floor.
     restore: bool,
+    /// The sharpest level hidden shapes would have wanted in the sweep under way, and whether
+    /// they alone would have had it sharpened in the last one (the `spared` count).
+    hidden: Option<u32>,
+    spared: bool,
 }
 
 impl Tracked {
@@ -509,7 +529,15 @@ impl Tracked {
             refused_at: None,
             failed_at: None,
             restore,
+            hidden: None,
+            spared: false,
         }
+    }
+
+    /// Whether [`Tracker::choose`] may have something for it while memory is not tight: it is
+    /// to be put back at its floor, or its target is sharper than its level.
+    fn wants_up(&self) -> bool {
+        self.restore || self.sharper_since.is_some()
     }
 
     /// Start or stop the two timers from the target and the level loaded.
@@ -583,6 +611,8 @@ pub struct Counters {
     pub waits: u64,
     /// Promotions a view other than the primary wanted (#9019).
     pub promoted_by_other: u64,
+    /// Times a texture was not to be sharpened because only hidden shapes wanted it to be.
+    pub spared: u64,
 }
 
 /// The streamer's decisions, as pure functions of time and this state (the Bevy system
@@ -591,12 +621,15 @@ pub struct Counters {
 pub struct Tracker<K> {
     tracked: HashMap<K, Tracked>,
     in_flight: HashMap<K, InFlight>,
+    /// The textures that [`Tracked::wants_up`], and perhaps some that no longer do: all that
+    /// need looking at in a frame without tight memory.
+    up: Vec<K>,
     pub counters: Counters,
 }
 
 impl<K> Default for Tracker<K> {
     fn default() -> Self {
-        Tracker { tracked: HashMap::new(), in_flight: HashMap::new(), counters: Counters::default() }
+        Tracker { tracked: HashMap::new(), in_flight: HashMap::new(), up: Vec::new(), counters: Counters::default() }
     }
 }
 
@@ -618,6 +651,8 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
             t.restore = restore;
             t.observe(now);
         }
+        self.up.clear();
+        self.up.extend(self.tracked.iter().filter(|(_, t)| t.wants_up()).map(|(k, _)| *k));
     }
 
     /// A shape seen in the sweep under way uses texture `key` at `px` pixels on screen in the
@@ -635,22 +670,38 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         let (side, floor, levels) = (t.info.file_side, t.info.floor, t.info.file_levels);
         let want = |px: Option<f32>| wanted_level(px, side, floor, levels);
         let level = want(size.px);
-        let primary = want(size.primary);
+        // Nearly always the primary view's own size.
+        let primary = if size.primary == size.px { level } else { want(size.primary) };
         t.sweep = Some(t.sweep.map_or(level, |l| l.min(level)));
         t.sweep_primary = Some(t.sweep_primary.map_or(primary, |l| l.min(primary)));
         t.sweep_px = t.sweep_px.max(size.px.unwrap_or(f32::INFINITY));
     }
 
+    /// A hidden shape uses texture `key` at `px` pixels ([`Tracker::see`]): it asks for nothing,
+    /// and what it would have asked for is only counted.
+    pub fn pass_over(&mut self, key: K, px: Option<f32>) {
+        let Some(t) = self.tracked.get_mut(&key) else { return };
+        let level = wanted_level(px, t.info.file_side, t.info.floor, t.info.file_levels);
+        t.hidden = Some(t.hidden.map_or(level, |l| l.min(level)));
+    }
+
     /// A sweep ended: each texture's sharpest wanted level becomes its target (its blurriest
     /// level when no seen shape used it), and the next sweep starts empty.
     pub fn end_sweep(&mut self, now: f64) {
-        for t in self.tracked.values_mut() {
+        self.up.clear();
+        for (key, t) in &mut self.tracked {
             let primary = t.sweep_primary.take();
             // Every shape seen has the primary's size too, so both are set or neither is.
             t.by_other = matches!((t.sweep, primary), (Some(s), Some(p)) if s < p);
             t.target = Some(t.sweep.take().unwrap_or_else(|| blurriest(t.info.floor, t.info.file_levels)));
             t.px = std::mem::take(&mut t.sweep_px);
+            let spared = t.hidden.take().is_some_and(|l| l < t.loaded && t.target.is_some_and(|seen| seen >= t.loaded));
+            self.counters.spared += u64::from(spared && !t.spared);
+            t.spared = spared;
             t.observe(now);
+            if t.wants_up() {
+                self.up.push(*key);
+            }
         }
     }
 
@@ -666,31 +717,49 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
         }
         let since = |t: Option<f64>, secs: f64| t.is_some_and(|t| now - t >= secs);
         // (rank, levels missing, size on screen): restores, then promotions, then demotions.
-        let mut picks: Vec<(u8, u32, f32, Pick<K>)> = self
-            .tracked
-            .iter()
-            .filter(|&(k, t)| {
-                !self.in_flight.contains_key(k)
-                    && t.failed_at.is_none_or(|f| now - f >= FAILED_BACKOFF_SECS)
-                    && t.refused_at.is_none_or(|r| now - r >= MIN_GAP_SECS)
-                    && (gate.behind || t.last_reload.is_none_or(|l| now - l >= MIN_GAP_SECS))
-            })
-            .filter_map(|(&key, t)| {
-                if t.restore {
-                    return (t.loaded > t.info.floor).then_some((0, 0, 0.0, Pick { key, level: t.info.floor, kind: Kind::Restore }));
+        let candidate = |key: K, t: &Tracked| {
+            if self.in_flight.contains_key(&key)
+                || t.failed_at.is_some_and(|f| now - f < FAILED_BACKOFF_SECS)
+                || t.refused_at.is_some_and(|r| now - r < MIN_GAP_SECS)
+                || (!gate.behind && t.last_reload.is_some_and(|l| now - l < MIN_GAP_SECS))
+            {
+                return None;
+            }
+            if t.restore {
+                return (t.loaded > t.info.floor).then_some((0, 0, 0.0, Pick { key, level: t.info.floor, kind: Kind::Restore }));
+            }
+            let target = t.target?;
+            if target < t.loaded && (gate.behind || since(t.sharper_since, PROMOTE_AFTER_SECS)) {
+                Some((1, t.loaded - target, t.px, Pick { key, level: target, kind: Kind::Promote }))
+            } else if gate.tight && !gate.behind && target > t.loaded && since(t.blurrier_since, DEMOTE_AFTER_SECS) {
+                Some((2, 0, -t.px, Pick { key, level: t.loaded + 1, kind: Kind::Demote }))
+            } else {
+                None
+            }
+        };
+        // Only a few slots. Keep the first candidates on ties, as in the stable sort.
+        let mut picks: Vec<(u8, u32, f32, Pick<K>)> = Vec::new();
+        let mut consider = |key: &K, t: &Tracked| {
+            let Some(item) = candidate(*key, t) else { return };
+            let place = picks.partition_point(|v| !item.0.cmp(&v.0).then(v.1.cmp(&item.1)).then(v.2.total_cmp(&item.2)).is_lt());
+            if place < slots {
+                if picks.len() == slots {
+                    picks.pop();
                 }
-                let target = t.target?;
-                if target < t.loaded && (gate.behind || since(t.sharper_since, PROMOTE_AFTER_SECS)) {
-                    Some((1, t.loaded - target, t.px, Pick { key, level: target, kind: Kind::Promote }))
-                } else if gate.tight && !gate.behind && target > t.loaded && since(t.blurrier_since, DEMOTE_AFTER_SECS) {
-                    Some((2, 0, -t.px, Pick { key, level: t.loaded + 1, kind: Kind::Demote }))
-                } else {
-                    None
+                picks.insert(place, item);
+            }
+        };
+        if gate.tight {
+            self.tracked.iter().for_each(|(k, t)| consider(k, t));
+        } else {
+            // Without tight memory only these can be picked, a few of thousands.
+            self.up.iter().for_each(|k| {
+                if let Some(t) = self.tracked.get(k) {
+                    consider(k, t);
                 }
-            })
-            .collect();
-        picks.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.total_cmp(&a.2)));
-        picks.into_iter().take(slots).map(|(.., p)| p).collect()
+            });
+        }
+        picks.into_iter().map(|(.., p)| p).collect()
     }
 
     /// The texture's path and role, for asking its reload.
@@ -738,6 +807,10 @@ impl<K: Copy + Eq + Hash> Tracker<K> {
                 } else if let Some(t) = self.tracked.get_mut(&key) {
                     t.loaded = level;
                     t.observe(now);
+                    // Its target moved while it was on its way.
+                    if t.wants_up() && !self.up.contains(&key) {
+                        self.up.push(key);
+                    }
                 }
             }
             Err(_) => {
@@ -944,13 +1017,90 @@ impl Hold {
     }
 }
 
+/// The larger of two sizes on screen; `None`, the eye inside the shape, is the largest.
+fn larger(a: Option<f32>, b: Option<f32>) -> Option<f32> {
+    Some(a?.max(b?))
+}
+
+/// What the shapes of one material came to in the sweep under way.
+#[derive(Debug)]
+struct Wanted<M> {
+    material: M,
+    /// The largest of those seen, and of those behind something. In each the size over all
+    /// views and the primary's need not be the same shape's.
+    seen: Option<ShapeSize>,
+    behind: Option<Option<f32>>,
+    /// How many there were in all, and behind something.
+    shapes: [u32; 2],
+}
+
+/// The sweep under way: first its shapes, then what they came to for each material.
+#[derive(Debug)]
+struct Sweep<M> {
+    /// The shapes some view drew in the frame the sweep began, and the next to look at.
+    list: Vec<Entity>,
+    cursor: usize,
+    /// The materials met, each once, where in `wanted` a material is, and the next to ask for
+    /// its textures.
+    wanted: Vec<Wanted<M>>,
+    places: HashMap<M, u32>,
+    asked: usize,
+}
+
+impl<M> Default for Sweep<M> {
+    fn default() -> Self {
+        Sweep { list: Vec::new(), cursor: 0, wanted: Vec::new(), places: HashMap::new(), asked: 0 }
+    }
+}
+
+impl<M: Copy + Eq + Hash> Sweep<M> {
+    fn begin(&mut self, shapes: impl Iterator<Item = Entity>) {
+        self.list.clear();
+        self.list.extend(shapes);
+        self.wanted.clear();
+        self.places.clear();
+        (self.cursor, self.asked) = (0, 0);
+    }
+
+    /// A shape of `material` is seen at `size`, or would be if nothing were before it.
+    fn note(&mut self, material: M, size: ShapeSize, behind: bool) {
+        let place = *self.places.entry(material).or_insert_with(|| {
+            self.wanted.push(Wanted { material, seen: None, behind: None, shapes: [0; 2] });
+            self.wanted.len() as u32 - 1
+        });
+        let w = &mut self.wanted[place as usize];
+        w.shapes[0] += 1;
+        if behind {
+            w.shapes[1] += 1;
+            w.behind = Some(w.behind.map_or(size.px, |px| larger(px, size.px)));
+        } else {
+            w.seen = Some(w.seen.map_or(size, |s| ShapeSize { px: larger(s.px, size.px), primary: larger(s.primary, size.primary) }));
+        }
+    }
+
+    /// How much of it is done, and of how much ([`sweep_due`]).
+    fn progress(&self) -> (usize, usize) {
+        (self.cursor + self.asked, self.list.len() + self.wanted.len())
+    }
+}
+
+impl<M> Wanted<M> {
+    /// Ask for one of its material's textures.
+    fn ask<K: Copy + Eq + Hash>(&self, tracker: &mut Tracker<K>, texture: K) {
+        if let Some(size) = self.seen {
+            tracker.see_sized(texture, size);
+        }
+        if let Some(px) = self.behind {
+            tracker.pass_over(texture, px);
+        }
+    }
+}
+
 /// The streamer's state: the decisions, and where the sweep is.
 #[derive(Resource, Default)]
 pub struct Streaming {
     tracker: Tracker<AssetId<Image>>,
-    /// The shapes of the sweep under way, and the next to look at.
-    list: Vec<Entity>,
-    cursor: usize,
+    sweep: Sweep<AssetId<NifMaterial>>,
     /// When the sweep under way began (real seconds).
     swept_at: f64,
     /// When the last debug line was written (real seconds).
@@ -969,6 +1119,18 @@ pub struct Streaming {
     /// Promotions landed while a loading screen was up (the exit's line; the rest landed in
     /// play).
     promoted_behind: u64,
+    /// A reload landed since the last census.
+    landed: bool,
+    /// `NVF_LESS_CPU_STATS=1`: the shapes within the view and the hidden ones among them since
+    /// the last line, and when that was (real seconds).
+    shapes: [u64; 2],
+    last_stats: f64,
+}
+
+/// Whether hidden shapes ask for no textures (`NVF_HIDDEN_TEXTURES=0`: they ask).
+fn leave_out_hidden() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_HIDDEN_TEXTURES").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// The plugin; `read_ini`: a `--play` run, whose saved row counts; `benchmark`: a benchmark
@@ -1044,7 +1206,6 @@ type SweptShapes = Or<(With<MeshMaterial3d<NifMaterial>>, With<BlendShape>)>;
 
 /// What [`stream`] reads of a shape.
 type ShapeItem = (
-    (&'static ViewVisibility, &'static InheritedVisibility),
     &'static GlobalTransform,
     &'static Aabb,
     Option<&'static MeshMaterial3d<NifMaterial>>,
@@ -1153,8 +1314,9 @@ fn stream(
     (streamer, mut loading): (Option<Res<crate::world::Streamer>>, Option<ResMut<nvf_play::loading::Loading>>),
     (budget, ledger, bound): MemoryState,
     cameras: PlayCameras,
-    swept: Query<Entity, SweptShapes>,
+    swept: Query<(Entity, &ViewVisibility, &InheritedVisibility), SweptShapes>,
     shapes: Query<ShapeItem>,
+    hidden: Option<Res<NvfHiddenMeshes>>,
 ) {
     let (Some(mut cache), Some(data)) = (cache, data) else {
         set_textures_busy(&mut loading, false);
@@ -1174,7 +1336,7 @@ fn stream(
     let screen = loading.as_deref().filter(|l| l.active()).map(|l| (l.shown, l.travels_sent));
     let turn = loading.as_deref().is_some_and(|l| l.textures_turn);
     collect_views(&cameras, &mut state.views);
-    let ready = hold_ready(screen.is_some(), settled, turn, state.views.primary.is_some());
+    let ready = screens_wait() && hold_ready(screen.is_some(), settled, turn, state.views.primary.is_some());
     let step = state.hold.begin_frame(screen, ready, now);
     match step {
         HoldStep::Began => state.hold_promoted = state.tracker.counters.promoted,
@@ -1195,17 +1357,23 @@ fn stream(
     // and taking the cache's census every frame ([`sweep_due`]); while held behind the screen
     // one begins each frame its shapes are all looked at, and its end is not counted in the
     // sweeps' figures ([`SweepEnds`]).
-    let due = if held { state.cursor >= state.list.len() } else { sweep_due(state.cursor, state.list.len(), now, state.swept_at) };
+    let seeing = Seeing { held, tight, began: step == HoldStep::Began };
+    let (done, all) = state.sweep.progress();
+    let due = if held { done >= all } else { sweep_due(done, all, now, state.swept_at) };
     let mut ended = None;
     if due {
         let started = std::time::Instant::now();
         state.swept_at = now;
         state.tracker.end_sweep(now);
-        let census = cache.stream_census(&images);
-        let pairs = |list: &[StreamedTexture]| list.iter().map(|t| (t.id, Info::from(t))).collect::<Vec<_>>();
-        state.tracker.refresh(pairs(&census.streamed), pairs(&census.restore), now);
-        state.list = swept.iter().collect();
-        state.cursor = 0;
+        // The same census once more changes nothing, unless a reload landed since (one that
+        // the cache let go is followed until then).
+        let census = if std::mem::take(&mut state.landed) { Some(cache.stream_census(&images)) } else { cache.stream_census_if_changed(&images) };
+        if let Some(census) = census {
+            let infos = |list: Vec<StreamedTexture>| list.into_iter().map(|t| (t.id, Info::from(t)));
+            state.tracker.refresh(infos(census.streamed), infos(census.restore), now);
+        }
+        // Most shapes of a place are not in view, and are not looked up one by one for that.
+        state.sweep.begin(swept.iter().filter(|(_, viewed, shown)| counts_as_seen(viewed.get(), shown.get(), seeing)).map(|(e, ..)| e));
         state.last_sized = std::mem::take(&mut state.sized);
         if held {
             ended = Some(clean_sweep(state.tracker.sharpened(now), state.last_sized));
@@ -1216,33 +1384,47 @@ fn stream(
     // Without a primary view nothing is looked at and the sweep stands still ([`Views::size`]).
     // While held behind the screen all its shapes are looked at in one frame, and which count
     // as seen is [`counts_as_seen`]'s.
-    let seeing = Seeing { held, tight, began: step == HoldStep::Began };
     if state.views.primary.is_some() {
-        let end = if held { state.list.len() } else { (state.cursor + ENTITIES_PER_FRAME).min(state.list.len()) };
-        for &e in &state.list[state.cursor..end] {
-            let Ok(((viewed, shown), at, aabb, ordinary, blend, layers)) = shapes.get(e) else { continue };
-            if !counts_as_seen(viewed.get(), shown.get(), seeing) {
-                continue;
-            }
-            let Some(material) = source_material(ordinary, blend).and_then(|h| materials.get(h)) else { continue };
-            let s = &material.extension;
-            if s.first_person || s.pipboy_screen || nvf_assets::terrain_sampling::repeat_valid(s.terrain_repeat) {
-                continue;
-            }
+        let sweep = &mut state.sweep;
+        let end = if held { sweep.list.len() } else { (sweep.cursor + ENTITIES_PER_FRAME).min(sweep.list.len()) };
+        // Asked shape by shape: the render world waits for the answers' lock. Behind a loading
+        // screen the answers are of what was drawn before it.
+        let hidden = hidden.as_deref().filter(|_| !held && leave_out_hidden());
+        for i in sweep.cursor..end {
+            let e = sweep.list[i];
+            let Ok((at, aabb, ordinary, blend, layers)) = shapes.get(e) else { continue };
+            let Some(material) = source_material(ordinary, blend) else { continue };
             let (centre, radius) = sphere(at, aabb);
             let Some(size) = state.views.size(centre, radius, layers.unwrap_or(DEFAULT_LAYERS)) else { continue };
-            state.sized += 1;
-            for image in nvf_assets::release::material_images(material) {
-                state.tracker.see_sized(image.id(), size);
-            }
+            let behind = hidden.as_ref().is_some_and(|h| h.readings(e) >= HIDDEN_READINGS);
+            sweep.note(material.id(), size, behind);
         }
-        state.cursor = end;
+        sweep.cursor = end;
+        if end == sweep.list.len() {
+            let end = if held { sweep.wanted.len() } else { (sweep.asked + MATERIALS_PER_FRAME).min(sweep.wanted.len()) };
+            for wanted in &sweep.wanted[sweep.asked..end] {
+                let Some(material) = materials.get(wanted.material) else { continue };
+                let s = &material.extension;
+                if s.first_person || s.pipboy_screen || nvf_assets::terrain_sampling::repeat_valid(s.terrain_repeat) {
+                    continue;
+                }
+                state.sized += wanted.shapes[0] as usize;
+                for (sum, n) in state.shapes.iter_mut().zip(wanted.shapes) {
+                    *sum += u64::from(n);
+                }
+                for image in nvf_assets::release::material_images(material) {
+                    wanted.ask(&mut state.tracker, image.id());
+                }
+            }
+            sweep.asked = end;
+        }
     }
 
     // The reloads landed (this streamer is the cache's only asker: plugin notes), the
     // promotions among them counted apart while a screen is up.
     let promoted = state.tracker.counters.promoted;
     for r in cache.take_reloaded() {
+        state.landed = true;
         let result = r.result.as_ref().map(|_| r.level).map_err(String::as_str);
         if let (Some(kind), Err(why)) = (state.tracker.landed(r.id, result, now), &r.result) {
             debug!("texture streaming: {} not reloaded ({kind:?}): {why}", r.path);
@@ -1277,6 +1459,12 @@ fn stream(
                 state.tracker.refused(pick.key, now);
             }
         }
+    }
+
+    if crate::gpu_feedback::less_cpu_stats() && now - state.last_stats >= 5.0 {
+        state.last_stats = now;
+        let [seen, behind] = std::mem::take(&mut state.shapes);
+        info!("less cpu, hidden textures: {behind} of {seen} shapes looked at were hidden and asked for nothing; {} reloads not asked for so far", state.tracker.counters.spared);
     }
 
     if now - state.last_debug >= DEBUG_EVERY_SECS {
@@ -1323,6 +1511,13 @@ fn failed_suffix(failed: usize) -> String {
 /// view to size from.
 fn hold_ready(screen_up: bool, settled: bool, turn: bool, primary: bool) -> bool {
     screen_up && settled && turn && primary
+}
+
+/// Whether loading screens wait for the textures at all (`NVF_TEXTURES_HOLD=0`: they sharpen
+/// in play, as before #9020; to compare a door's black and a load's length).
+fn screens_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("NVF_TEXTURES_HOLD").is_ok_and(|v| v.trim() == "0"))
 }
 
 /// The frame's gate: open once the place has settled, and behind a screen only once its hold
@@ -1713,6 +1908,37 @@ mod tests {
     }
 
     #[test]
+    fn hidden_shapes_ask_for_nothing_and_what_they_would_have_asked_is_counted_once() {
+        // Texture 1 is used by a hidden shape alone, 2 by a hidden and a seen one, 3 by a seen
+        // one: what is asked for is what the seen shapes alone would ask.
+        let sweep = |t: &mut Tracker<u32>, now: f64| {
+            t.pass_over(1, Some(1024.0));
+            t.pass_over(2, Some(1024.0));
+            t.see(2, Some(512.0));
+            t.see(3, Some(1024.0));
+            t.end_sweep(now);
+        };
+        let mut t = Tracker::default();
+        t.refresh([1, 2, 3].map(|k| (k, info(2))), none(), 0.0);
+        sweep(&mut t, 0.0);
+        sweep(&mut t, 0.3);
+        let mut seen_alone = swept(&[(2, Some(512.0)), (3, Some(1024.0))], 0.0);
+        seen_alone.refresh([1, 2, 3].map(|k| (k, info(2))), none(), 0.0);
+        let by_key = |mut picks: Vec<Pick<u32>>| {
+            picks.sort_by_key(|p| p.key);
+            picks
+        };
+        assert_eq!(by_key(t.choose(1.0, OPEN)), by_key(seen_alone.choose(1.0, OPEN)));
+        assert_eq!(by_key(t.choose(1.0, OPEN)).iter().map(|p| (p.key, p.level)).collect::<Vec<_>>(), vec![(2, 1), (3, 0)]);
+        assert_eq!(t.counters.spared, 1, "texture 1, once for two sweeps");
+        // It comes out from behind: it asks, and waits as anything does that comes into view.
+        t.see(1, Some(1024.0));
+        t.end_sweep(2.0);
+        assert!(t.choose(2.4, OPEN).iter().all(|p| p.key != 1));
+        assert!(t.choose(2.5, OPEN).iter().any(|p| p.key == 1 && p.level == 0));
+    }
+
+    #[test]
     fn a_promotion_that_landed_counts_its_wait_and_settles() {
         let mut t = swept(&[(1, Some(1024.0))], 10.0);
         let pick = t.choose(11.0, OPEN).remove(0);
@@ -1772,6 +1998,60 @@ mod tests {
         t.end_sweep(0.0);
         let picks = t.choose(20.0, TIGHT);
         assert_eq!(picks.iter().map(|p| p.kind).collect::<Vec<_>>(), vec![Kind::Promote, Kind::Demote]);
+    }
+
+    /// Without tight memory only the textures noted as wanting more are looked at; with it all
+    /// are. The two agree on every restore and promotion, whatever happened before.
+    #[test]
+    fn the_few_looked_at_are_all_that_can_be_picked() {
+        let mut seed = 5u64;
+        let mut roll = move |n: u32| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) as u32 % n
+        };
+        let (mut t, mut now, mut flying) = (Tracker::default(), 0.0, Vec::new());
+        let (mut promoted, mut restored) = (0, 0);
+        for _ in 0..20_000 {
+            now += f64::from(roll(10)) * 0.05;
+            match roll(8) {
+                0 => {
+                    let have: Vec<(u32, Info)> = (0..40).map(|k| (k, roll(7))).filter(|&(_, l)| l > 0).map(|(k, l)| (k, info(l - 1))).collect();
+                    let (restore, streamed): (Vec<_>, Vec<_>) = have.into_iter().partition(|(k, _)| k % 17 == 3);
+                    t.refresh(streamed, restore, now);
+                }
+                1..=3 => {
+                    for k in 0..40 {
+                        if roll(3) == 0 {
+                            continue;
+                        }
+                        // No two of a size: ties are picked in no order.
+                        t.see(k, Some((8 << roll(8)) as f32 + k as f32 * 0.01));
+                    }
+                    t.end_sweep(now);
+                }
+                4 if !flying.is_empty() => {
+                    let pick: Pick<u32> = flying.swap_remove(roll(flying.len() as u32) as usize);
+                    let result = if roll(5) == 0 { Err("read failed") } else { Ok(pick.level) };
+                    t.landed(pick.key, result, now);
+                }
+                _ => {}
+            }
+            let open = t.choose(now, OPEN);
+            let mut all = t.choose(now, TIGHT);
+            all.retain(|p| p.kind != Kind::Demote);
+            let kinds = |picks: &[Pick<u32>]| picks.iter().map(|p| p.kind).collect::<Vec<_>>();
+            assert_eq!(kinds(&open), kinds(&all), "at {now}");
+            if open.iter().all(|p| p.kind == Kind::Promote) {
+                assert_eq!(open, all, "at {now}");
+            }
+            for pick in if roll(2) == 0 { open } else { t.choose(now, TIGHT) } {
+                promoted += u32::from(pick.kind == Kind::Promote);
+                restored += u32::from(pick.kind == Kind::Restore);
+                t.started(&pick, now);
+                flying.push(pick);
+            }
+        }
+        assert!(promoted > 500 && restored > 100, "{promoted} promoted, {restored} restored");
     }
 
     #[test]
@@ -2106,6 +2386,79 @@ mod tests {
         assert_eq!(ends.count, 2);
         assert!((ends.mean_us() - 200.0).abs() < 1e-6, "100 and 300 µs");
         assert!((ends.max_us() - 300.0).abs() < 1e-6);
+    }
+
+    /// Each material's textures asked for once, at its biggest shape's size, come to what
+    /// asking for them shape by shape does.
+    #[test]
+    fn a_sweep_by_materials_asks_for_what_its_shapes_do() {
+        let mut seed = 5u32;
+        let mut roll = move |n: u32| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (seed >> 8) % n
+        };
+        let infos = || (0..40u32).map(|k| (k, Info { floor: k % 3, file_levels: 6 + k % 7, file_side: 32 << (k % 7), ..info(3 + k % 4) }));
+        let (mut by_shape, mut by_material) = (Tracker::default(), Tracker::default());
+        by_shape.refresh(infos(), [], 0.0);
+        by_material.refresh(infos(), [], 0.0);
+        let mut sweep = Sweep::<u32>::default();
+        let (mut asked, mut spared) = (0, 0);
+        for turn in 1..200 {
+            sweep.begin(std::iter::empty());
+            for _ in 0..roll(150) {
+                let material = roll(25);
+                let px = |of: u32| (of > 0).then(|| (1u32 << (of % 12)) as f32 * 0.7 + of as f32);
+                let primary = px(roll(400));
+                // Another view may see it bigger.
+                let size = ShapeSize { px: if roll(3) == 0 { larger(primary, px(roll(400))) } else { primary }, primary };
+                let behind = roll(4) == 0;
+                sweep.note(material, size, behind);
+                for texture in [material, 24 + material % 16] {
+                    if behind {
+                        by_shape.pass_over(texture, size.px);
+                    } else {
+                        by_shape.see_sized(texture, size);
+                    }
+                }
+            }
+            for wanted in &sweep.wanted {
+                asked += 1;
+                for texture in [wanted.material, 24 + wanted.material % 16] {
+                    wanted.ask(&mut by_material, texture);
+                }
+            }
+            let now = f64::from(turn);
+            by_shape.end_sweep(now);
+            by_material.end_sweep(now);
+            for k in 0..40 {
+                let state = |t: &Tracker<u32>| {
+                    let t = &t.tracked[&k];
+                    (t.target, t.px, t.by_other, t.sharper_since, t.blurrier_since, t.spared)
+                };
+                assert_eq!(state(&by_shape), state(&by_material), "texture {k}, turn {turn}");
+            }
+            assert_eq!(by_shape.counters, by_material.counters);
+            spared = by_shape.counters.spared;
+        }
+        assert!(asked > 1000 && spared > 10, "{asked}, {spared}");
+    }
+
+    #[test]
+    fn a_sweep_is_done_when_its_shapes_and_materials_are() {
+        let mut sweep = Sweep::<u32>::default();
+        assert_eq!(sweep.progress(), (0, 0));
+        sweep.begin([Entity::PLACEHOLDER; 3].into_iter());
+        let size = ShapeSize { px: Some(4.0), primary: Some(4.0) };
+        for material in [7, 9, 7] {
+            sweep.note(material, size, false);
+            sweep.cursor += 1;
+        }
+        assert_eq!(sweep.progress(), (3, 5));
+        sweep.asked = 2;
+        let (done, all) = sweep.progress();
+        assert!(sweep_due(done, all, 9.0, 0.0));
+        sweep.begin(std::iter::empty());
+        assert_eq!((sweep.progress(), sweep.places.len()), ((0, 0), 0));
     }
 
     #[test]

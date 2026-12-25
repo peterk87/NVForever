@@ -77,6 +77,13 @@
 //!   across a device reopen. Each pull measures its block locally and publishes the
 //!   totals once; the audio thread takes no other lock and allocates nothing for it.
 //!   Whether the original game limits or clips its mix is not known.
+//! - **Blocks** (2026-12-24) [design]: the mix and every sound in it are worked out in
+//!   blocks (`rodio::Source::fill`, engine/vendor/README.md, rodio), at most [`GAIN_BLOCK`]
+//!   frames at a time, where each sample used to go through the whole chain of sources of
+//!   each sound by itself. The samples are the same to the last bit (`block_tests.rs`). What
+//!   another thread sets (a volume, a pause, a speed) is read once a block. A source without
+//!   a `fill` of its own is taken a sample at a time inside the block; [`BLOCKS_AID`] takes
+//!   all of them so.
 //! - **Stopping a playing sound** ([`stop_sound`], #2217) [design]: a sound stopped before
 //!   its end (a voice taken over at the voice limit, a loop or a script's sound stopped,
 //!   an ambient loop, a radio or a voice line no longer wanted, a holotape stopped, a
@@ -405,6 +412,72 @@ impl Drop for Gain {
     }
 }
 
+/// The stereo frames a [`Gain`] works on at once: a meter batch, so the meters are flushed
+/// where they are with single samples.
+const GAIN_BLOCK: usize = GAIN_METER_BATCH as usize;
+
+impl Gain {
+    /// Adds the category's next samples at its gain to `out`, as `next()` gives them; the
+    /// volume is read once for a block.
+    fn add_to(&mut self, mut out: &mut [rodio::Sample]) {
+        const FRAME: usize = CHANNELS as usize;
+        while !out.is_empty() {
+            let left = GAIN_BLOCK - (self.batch_frames as usize).min(GAIN_BLOCK - 1);
+            let frames = (out.len() / FRAME).min(left);
+            if frames == 0 || self.counted != 0 {
+                let (first, rest) = out.split_at_mut(1);
+                first[0] += self.next().unwrap_or(0.0);
+                out = rest;
+                continue;
+            }
+            let (now, rest) = out.split_at_mut(frames * FRAME);
+            self.add_frames(now);
+            out = rest;
+        }
+    }
+
+    /// [`Gain::add_to`] for whole frames within a meter batch.
+    fn add_frames(&mut self, out: &mut [rodio::Sample]) {
+        let g = self.volumes.0.gen.load(Ordering::Acquire);
+        if g != self.seen_gen {
+            self.seen_gen = g;
+            self.target = self.volumes.gain(self.category);
+        }
+        let mut block = [0.0; GAIN_BLOCK * CHANNELS as usize];
+        let block = &mut block[..out.len()];
+        let played = self.inner.mix_into(block);
+        let steady = self.target == self.now;
+        // Silence stays silence at any steady gain.
+        if played > 0 || !steady {
+            let (mut heard, mut audible) = (0, 0);
+            for (o, s) in out.as_chunks_mut::<{ CHANNELS as usize }>().0.iter_mut().zip(block.as_chunks::<{ CHANNELS as usize }>().0) {
+                let (mut loud_before, mut loud_after) = (false, false);
+                for (o, s) in o.iter_mut().zip(s) {
+                    if !steady {
+                        let diff = self.target - self.now;
+                        if diff != 0.0 {
+                            let step = ease_step();
+                            self.now += diff.clamp(-step, step);
+                        }
+                    }
+                    let x = s * self.now;
+                    loud_before |= s.abs() > HEARD;
+                    loud_after |= x.abs() > HEARD;
+                    *o += x;
+                }
+                heard += u64::from(loud_before);
+                audible += u64::from(loud_after);
+            }
+            self.heard_pending += heard;
+            self.audible_pending += audible;
+        }
+        self.batch_frames += (out.len() / CHANNELS as usize) as u64;
+        if self.batch_frames >= GAIN_METER_BATCH {
+            self.flush_meters();
+        }
+    }
+}
+
 /// The most a gain moves per sample ([`VOLUME_EASE`] for the whole way).
 #[inline]
 fn ease_step() -> f32 {
@@ -446,7 +519,32 @@ impl Iterator for Gain {
     }
 }
 
-impl Source for Gain {
+/// The five permanent buses already have the mixer's rate and stereo layout.
+/// Route them through one rodio adapter. Keep the category order and the
+/// per-sample gain and meter updates, including during silence.
+struct CategoryMix(Vec<Gain>);
+
+impl Iterator for CategoryMix {
+    type Item = rodio::Sample;
+
+    #[inline]
+    fn next(&mut self) -> Option<rodio::Sample> {
+        let mut sum = 0.0;
+        for gain in &mut self.0 {
+            sum += gain.next().unwrap_or(0.0);
+        }
+        Some(sum)
+    }
+}
+
+impl Source for CategoryMix {
+    fn fill(&mut self, out: &mut [rodio::Sample]) -> usize {
+        out.fill(0.0);
+        for gain in &mut self.0 {
+            gain.add_to(out);
+        }
+        out.len()
+    }
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -483,6 +581,18 @@ struct GuardedSource<S> {
     /// so `current_span_len` must report `Some(len - pos)` instead of adding the next span.
     span_ended: bool,
     dead: bool,
+    /// Whether the decoder is asked for whole chunks ([`BLOCKS_AID`]).
+    blocks: bool,
+}
+
+/// Test aid `NVF_SOUND_BLOCKS=0`: every sound is worked out a sample at a time, as before the
+/// blocks of `Source::fill` (engine/vendor/README.md, rodio). It sounds the same to the last
+/// bit; it is there to measure the difference and to rule the blocks out.
+pub const BLOCKS_AID: &str = "NVF_SOUND_BLOCKS";
+
+fn blocks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(BLOCKS_AID).map_or(true, |v| v.trim() != "0"))
 }
 
 impl<S: Source> GuardedSource<S> {
@@ -498,6 +608,54 @@ impl<S: Source> GuardedSource<S> {
             buf_sample_rate,
             span_ended: false,
             dead: false,
+            blocks: blocks(),
+        }
+    }
+
+    /// Takes the next chunk from the decoder into the empty buffer; false at its end.
+    fn refill(&mut self) -> bool {
+        if self.dead {
+            return false;
+        }
+        let inner = &mut self.inner;
+        let buf = &mut self.buf;
+        let blocks = self.blocks;
+        let taken = nvf_assets::guard::guarded(|| {
+            let span_before = inner.current_span_len();
+            let channels = inner.channels();
+            let sample_rate = inner.sample_rate();
+            let limit = match span_before {
+                Some(0) => 1,
+                Some(n) => n.min(GUARD_CHUNK),
+                None => GUARD_CHUNK,
+            };
+            let chunk = &mut buf[..limit];
+            let n = if blocks { inner.fill(chunk) } else { rodio::source::fill_by_samples(inner, chunk) };
+            for x in &mut chunk[..n] {
+                if !x.is_finite() {
+                    *x = 0.0;
+                }
+            }
+            let span_ended = n < limit || span_before.is_some_and(|s| s > 0 && n >= s);
+            Ok((n, channels, sample_rate, span_ended))
+        });
+        self.pos = 0;
+        self.len = 0;
+        self.span_ended = false;
+        match taken {
+            Ok((n, channels, sample_rate, span_ended)) if n > 0 => {
+                self.len = n;
+                self.buf_channels = channels;
+                self.buf_sample_rate = sample_rate;
+                self.span_ended = span_ended;
+                true
+            }
+            Ok(_) => false,
+            Err(e) => {
+                warn!("audio output: a sound's file broke while playing ({e}); it stops");
+                self.dead = true;
+                false
+            }
         }
     }
 }
@@ -507,69 +665,28 @@ impl<S: Source> Iterator for GuardedSource<S> {
 
     #[inline]
     fn next(&mut self) -> Option<rodio::Sample> {
-        if self.pos < self.len {
-            let s = self.buf[self.pos];
-            self.pos += 1;
-            return Some(s);
-        }
-        if self.dead {
+        if self.pos == self.len && !self.refill() {
             return None;
         }
-        let inner = &mut self.inner;
-        let buf = &mut self.buf;
-        match nvf_assets::guard::guarded(|| {
-            let span_before = inner.current_span_len();
-            let channels = inner.channels();
-            let sample_rate = inner.sample_rate();
-            let limit = match span_before {
-                Some(0) => 1,
-                Some(n) => n.min(GUARD_CHUNK),
-                None => GUARD_CHUNK,
-            };
-            let mut n = 0;
-            let mut eof = false;
-            while n < limit {
-                match inner.next() {
-                    Some(x) => {
-                        buf[n] = if x.is_finite() { x } else { 0.0 };
-                        n += 1;
-                    }
-                    None => {
-                        eof = true;
-                        break;
-                    }
-                }
-            }
-            let span_ended = eof || span_before.is_some_and(|s| s > 0 && n >= s);
-            Ok((n, channels, sample_rate, span_ended))
-        }) {
-            Ok((0, _, _, _)) => {
-                self.pos = 0;
-                self.len = 0;
-                self.span_ended = false;
-                None
-            }
-            Ok((n, channels, sample_rate, span_ended)) => {
-                self.pos = 1;
-                self.len = n;
-                self.buf_channels = channels;
-                self.buf_sample_rate = sample_rate;
-                self.span_ended = span_ended;
-                Some(self.buf[0])
-            }
-            Err(e) => {
-                warn!("audio output: a sound's file broke while playing ({e}); it stops");
-                self.dead = true;
-                self.pos = 0;
-                self.len = 0;
-                self.span_ended = false;
-                None
-            }
-        }
+        self.pos += 1;
+        Some(self.buf[self.pos - 1])
     }
 }
 
 impl<S: Source> Source for GuardedSource<S> {
+    fn fill(&mut self, out: &mut [rodio::Sample]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            if self.pos == self.len && !self.refill() {
+                break;
+            }
+            let got = (self.len - self.pos).min(out.len() - n);
+            out[n..n + got].copy_from_slice(&self.buf[self.pos..self.pos + got]);
+            self.pos += got;
+            n += got;
+        }
+        n
+    }
     fn current_span_len(&self) -> Option<usize> {
         if self.dead {
             Some(0)
@@ -718,11 +835,13 @@ impl AudioOut {
     fn new(volumes: &SoundVolumes) -> (AudioOut, std::sync::mpsc::Receiver<Command>) {
         let new_mixer = || rodio::mixer::mixer(NonZero::new(CHANNELS).unwrap(), NonZero::new(RATE).unwrap());
         let (mixer, source) = new_mixer();
+        let mut gains = Vec::with_capacity(SoundCategory::ALL.len());
         let categories = SoundCategory::ALL.map(|c| {
             let (m, s) = new_mixer();
-            mixer.add(Gain::new(s, volumes.clone(), c));
+            gains.push(Gain::new(s, volumes.clone(), c));
             m
         });
+        mixer.add(CategoryMix(gains));
         let (tx, rx) = channel();
         let bus = Arc::new(Mutex::new(MixBus::new(source)));
         (AudioOut { mixer, categories, watcher: tx, stats: Arc::new(Stats::default()), bus, muted: false }, rx)
@@ -757,8 +876,9 @@ pub(crate) fn test_output<T: Decodable + Asset>(app: &mut App) {
         .init_resource::<GlobalVolume>()
         .init_resource::<SoundSpeed>()
         .init_resource::<SoundStops>()
+        .configure_sets(PostUpdate, (StartSounds.run_if(sounds_wait), EndSounds.run_if(sounds_ended)))
         .add_systems(PostUpdate, follow_sound_speed.before(AudioOutSystems))
-        .add_systems(PostUpdate, (play_queued::<T>, cleanup_finished::<T>).in_set(AudioOutSystems));
+        .add_systems(PostUpdate, sound_systems::<T>());
 }
 
 enum Command {
@@ -940,16 +1060,18 @@ pub(crate) struct MixBus {
     /// The right sample of a frame a pull of an odd number of samples stopped inside
     /// (the output pulls whole frames; kept so an odd pull loses nothing).
     carry: Option<f32>,
+    /// Whether the mix is taken in blocks ([`BLOCKS_AID`]).
+    blocks: bool,
 }
 
 impl MixBus {
     fn new(source: MixerSource) -> MixBus {
-        MixBus { source, limiter: Limiter::new(), carry: None }
+        MixBus { source, limiter: Limiter::new(), carry: None, blocks: blocks() }
     }
 
     /// `n` samples of the mix as the output gets them, each to `each`, measured into
     /// `meter` before the limiter and after it; silence where nothing plays. The mix is
-    /// taken a stereo frame at a time.
+    /// taken in blocks of whole stereo frames.
     fn fill(&mut self, n: usize, meter: &mut Meter, mut each: impl FnMut(f32)) {
         let mut left = n;
         if left > 0 {
@@ -958,22 +1080,31 @@ impl MixBus {
                 left -= 1;
             }
         }
+        let mut block = [0.0; BLOCK];
         while left > 0 {
-            let l = self.source.next().unwrap_or(0.0);
-            let r = self.source.next().unwrap_or(0.0);
-            measure(&mut meter.pre_peak, &mut meter.pre_over, l);
-            measure(&mut meter.pre_peak, &mut meter.pre_over, r);
-            let (l, r, limited) = self.limiter.process(l, r);
-            meter.limited += limited as u64;
-            measure(&mut meter.post_peak, &mut meter.post_over, l);
-            measure(&mut meter.post_peak, &mut meter.post_over, r);
-            each(l);
-            left -= 1;
-            if left > 0 {
-                each(r);
-                left -= 1;
+            let frames = left.div_ceil(2).min(BLOCK / 2);
+            let block = &mut block[..2 * frames];
+            if self.blocks {
+                self.source.mix_into(block);
             } else {
-                self.carry = Some(r);
+                block.fill_with(|| self.source.next().unwrap_or(0.0));
+            }
+            for frame in block.as_chunks::<2>().0 {
+                let (l, r) = (frame[0], frame[1]);
+                measure(&mut meter.pre_peak, &mut meter.pre_over, l);
+                measure(&mut meter.pre_peak, &mut meter.pre_over, r);
+                let (l, r, limited) = self.limiter.process(l, r);
+                meter.limited += limited as u64;
+                measure(&mut meter.post_peak, &mut meter.post_over, l);
+                measure(&mut meter.post_peak, &mut meter.post_over, r);
+                each(l);
+                left -= 1;
+                if left > 0 {
+                    each(r);
+                    left -= 1;
+                } else {
+                    self.carry = Some(r);
+                }
             }
         }
     }
@@ -1309,6 +1440,31 @@ impl<S: Source> Iterator for DeclickSource<S> {
 }
 
 impl<S: Source> Source for DeclickSource<S> {
+    /// The stop is read once for the block: a fade starts with the next one.
+    fn fill(&mut self, out: &mut [rodio::Sample]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            // The rest of a frame begun, and a fade: one by one.
+            if self.done || self.left > 0 || self.fading || self.control.stop.load(Ordering::Relaxed) {
+                match self.next() {
+                    Some(s) => out[n] = s,
+                    None => return n,
+                }
+                n += 1;
+                continue;
+            }
+            let asked = out.len() - n;
+            let got = self.inner.fill(&mut out[n..]);
+            let begun = (got % self.channels as usize) as u16;
+            self.left = if begun > 0 { self.channels - begun } else { 0 };
+            n += got;
+            if got < asked {
+                self.done = true;
+                return n;
+            }
+        }
+        n
+    }
     fn current_span_len(&self) -> Option<usize> {
         if self.done {
             Some(0)
@@ -1440,9 +1596,10 @@ impl Plugin for AudioOutPlugin {
             .init_resource::<GlobalVolume>()
             .init_resource::<SoundSpeed>()
             .init_resource::<SoundStops>()
-            .add_systems(Update, test_reopen)
+            .configure_sets(PostUpdate, (StartSounds.run_if(sounds_wait), EndSounds.run_if(sounds_ended)))
+            .add_systems(Update, crate::aid_systems(test_reopen, &["NVF_PLAY_TEST_AUDIO_REOPEN"]))
             .add_systems(PostUpdate, (follow_sound_speed, follow_split_sound.run_if(resource_exists::<SplitSound>)).before(AudioOutSystems))
-            .add_systems(Last, report)
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet))
             .add_audio_source::<AudioSource>()
             .init_asset_loader::<AudioLoader>();
     }
@@ -1450,6 +1607,31 @@ impl Plugin for AudioOutPlugin {
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct AudioOutSystems;
+
+/// [`play_queued`] of every kind of sound, while any [`sounds_wait`].
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct StartSounds;
+
+/// [`cleanup_finished`] of every kind of sound, when any [`sounds_ended`].
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct EndSounds;
+
+/// The systems of one kind of sound. There are a dozen kinds, and in most frames none has
+/// anything to start or to end: one question for all of them says so.
+fn sound_systems<T: Decodable + Asset>() -> bevy::ecs::schedule::ScheduleConfigs<bevy::ecs::system::ScheduleSystem> {
+    (play_queued::<T>.in_set(StartSounds), cleanup_finished::<T>.in_set(EndSounds)).in_set(AudioOutSystems).into_configs()
+}
+
+/// Whether a sound has no sink yet: it is new, or its asset is still loading.
+fn sounds_wait(waiting: Query<(), (With<PlaybackSettings>, Without<AudioSink>)>) -> bool {
+    !waiting.is_empty()
+}
+
+/// Whether a sound that goes away by itself has played out.
+#[allow(clippy::type_complexity)]
+fn sounds_ended(sinks: Query<&AudioSink, Or<(With<DespawnWhenDone>, With<RemoveWhenDone>, With<Retiring>)>>) -> bool {
+    sinks.iter().any(|sink| sink.empty())
+}
 
 /// Split screen's player 2 (nvforever `split.rs`, `split/sound.rs`): while the players
 /// are together (`own_world` false) this game plays only its interface's sounds
@@ -1492,8 +1674,7 @@ pub trait AddAudioSource {
 
 impl AddAudioSource for App {
     fn add_audio_source<T: Decodable + Asset>(&mut self) -> &mut Self {
-        self.init_asset::<T>()
-            .add_systems(PostUpdate, (play_queued::<T>, cleanup_finished::<T>).in_set(AudioOutSystems))
+        self.init_asset::<T>().add_systems(PostUpdate, sound_systems::<T>())
     }
 }
 
@@ -1715,24 +1896,44 @@ impl Iterator for Tap {
 
     fn next(&mut self) -> Option<rodio::Sample> {
         if self.pos == self.buf.len() {
-            self.buf.clear();
-            let muted = self.muted;
-            if self.late.pull(Instant::now()) {
-                self.stats.late.fetch_add(1, Ordering::Relaxed);
-            }
-            pull(&self.shared, &self.stats, BLOCK, |s| self.buf.push(if muted { 0.0 } else { s }));
-            // What the device gets, measured where it leaves the game.
-            let peak = self.buf.iter().fold(0.0f32, |p, s| p.max(s.abs()));
-            self.stats.handed.fetch_add(self.buf.len() as u64, Ordering::Relaxed);
-            self.stats.handed_peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
-            self.pos = 0;
+            self.pull_block();
         }
         self.pos += 1;
         Some(self.buf[self.pos - 1])
     }
 }
 
+impl Tap {
+    /// The next block of the bus into the empty buffer.
+    fn pull_block(&mut self) {
+        self.buf.clear();
+        let muted = self.muted;
+        if self.late.pull(Instant::now()) {
+            self.stats.late.fetch_add(1, Ordering::Relaxed);
+        }
+        pull(&self.shared, &self.stats, BLOCK, |s| self.buf.push(if muted { 0.0 } else { s }));
+        // What the device gets, measured where it leaves the game.
+        let peak = self.buf.iter().fold(0.0f32, |p, s| p.max(s.abs()));
+        self.stats.handed.fetch_add(self.buf.len() as u64, Ordering::Relaxed);
+        self.stats.handed_peak.fetch_max(peak.to_bits(), Ordering::Relaxed);
+        self.pos = 0;
+    }
+}
+
 impl Source for Tap {
+    fn fill(&mut self, out: &mut [rodio::Sample]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            if self.pos == self.buf.len() {
+                self.pull_block();
+            }
+            let got = (self.buf.len() - self.pos).min(out.len() - n);
+            out[n..n + got].copy_from_slice(&self.buf[self.pos..self.pos + got]);
+            self.pos += got;
+            n += got;
+        }
+        n
+    }
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -2015,6 +2216,9 @@ fn report(mut exit: MessageReader<AppExit>, out: Res<AudioOut>, volumes: Res<Sou
 }
 
 #[cfg(test)]
+pub(crate) mod block_tests;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn self_looping_pcm_never_builds_a_replay_buffer() {
@@ -2218,6 +2422,23 @@ mod tests {
         assert_eq!(volumes.master(), 1.0);
         assert_eq!(SoundCategory::ALL.map(|c| volumes.get(c)), [0.6, 0.5, 0.6, 1.0, 0.5], "music, footstep, voice, effects, radio");
         assert!((volumes.gain(SoundCategory::Music) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn categories_stay_in_order_and_accept_sounds_after_silence() {
+        let volumes = SoundVolumes::default();
+        let (out, _rx) = AudioOut::new(&volumes);
+        let mut bus = out.bus.lock().unwrap();
+        assert!(bus.source.by_ref().take(512).all(|s| s == 0.0));
+        let mut expected = 0.0_f32;
+        for c in SoundCategory::ALL {
+            let x = [0.1, -0.25, 0.11, -0.13, 0.14][c.index()];
+            let stereo = vec![x, -x];
+            out.category_mixer(c).add(SamplesBuffer::new(NonZero::new(CHANNELS).unwrap(), NonZero::new(RATE).unwrap(), stereo));
+            expected += x * volumes.gain(c);
+        }
+        let output: Vec<_> = bus.source.by_ref().take(4).collect();
+        assert_eq!(output, [expected, -expected, 0.0, 0.0]);
     }
 
     #[test]

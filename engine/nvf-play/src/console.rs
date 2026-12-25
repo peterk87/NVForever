@@ -1565,9 +1565,85 @@ impl Plugin for ConsolePlugin {
                 .after(bevy::input::InputSystems)
                 .after(crate::pad::PlatformInputSystems::Remember)
                 .before(crate::script_input::ScriptInputSet))
-            .add_systems(Update, (feed_observe_job, toggle, typing, search_ready, replies, script_lines, panel_pointer, click, draw, outline).chain().in_set(PlaySet::Ui).in_set(ConsoleSet))
+            .add_systems(
+                Update,
+                (
+                    feed_observe_job,
+                    toggle,
+                    typing.in_set(ConsoleTypingSet),
+                    search_ready.in_set(ConsoleSearchSet),
+                    replies.in_set(ConsoleRepliesSet),
+                    script_lines.in_set(ConsoleScriptLinesSet),
+                    panel_pointer.in_set(ConsoleOpenSet),
+                    click.in_set(ConsoleClickSet),
+                    draw.in_set(ConsoleOpenSet),
+                    outline.in_set(ConsoleOutlineSet),
+                )
+                    .chain()
+                    .in_set(PlaySet::Ui)
+                    .in_set(ConsoleSet),
+            )
             .add_systems(OnExit(PlayState::Menu), close_on_exit);
+        nvf_assets::gate_set(app, Update, ConsoleTypingSet, typing_active);
+        nvf_assets::gate_set(app, Update, ConsoleSearchSet, search_building);
+        nvf_assets::gate_set(app, Update, ConsoleRepliesSet, replies_pending);
+        nvf_assets::gate_set(app, Update, ConsoleScriptLinesSet, script_lines_pending);
+        nvf_assets::gate_set(app, Update, ConsoleClickSet, click_active);
+        nvf_assets::gate_set(app, Update, ConsoleOpenSet, console_open);
+        nvf_assets::gate_set(app, Update, ConsoleOutlineSet, console_outline_active);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ConsoleTypingSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ConsoleSearchSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ConsoleRepliesSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ConsoleScriptLinesSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ConsoleClickSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ConsoleOpenSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ConsoleOutlineSet;
+
+fn typing_active(c: Res<Console>, aid: Res<ConsoleAid>, typed: Option<Res<Messages<KeyboardInput>>>) -> bool {
+    c.open || !aid.0.is_empty() || typed.is_some_and(|t| !t.is_empty())
+}
+
+fn search_building(index: Res<SearchIndex>) -> bool {
+    index.building.is_some()
+}
+
+fn replies_pending(script: Option<Res<ScriptState>>) -> bool {
+    script.is_some_and(|st| {
+        !st.console_out.is_empty()
+            || st.rt.as_ref().is_some_and(|rt| {
+                !rt.game.toggles.asked.is_empty()
+                    || !rt.game.console_requests.is_empty()
+                    || rt.game.toggles.god_mode != crate::combat::god_mode()
+            })
+    })
+}
+
+fn script_lines_pending(script: Option<Res<ScriptState>>) -> bool {
+    script.is_some_and(|st| st.rt.as_ref().is_some_and(|rt| !rt.game.console_out.is_empty()))
+}
+
+fn click_active(c: Res<Console>, wheel: Option<Res<Messages<MouseWheel>>>) -> bool {
+    c.open || wheel.is_some_and(|w| !w.is_empty())
+}
+
+fn console_outline_active(c: Res<Console>) -> bool {
+    c.open && c.selected.is_some()
 }
 
 fn push_focus_reset(

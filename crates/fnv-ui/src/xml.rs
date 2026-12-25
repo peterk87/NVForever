@@ -30,6 +30,7 @@ pub struct Element {
 
 impl Element {
     /// Whether the tag is `name`, ignoring case.
+    #[inline]
     pub fn is(&self, name: &str) -> bool {
         self.name.eq_ignore_ascii_case(name)
     }

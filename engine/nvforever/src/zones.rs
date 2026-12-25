@@ -9,10 +9,11 @@
 //! the level its cell's load will fix it at, so an actor drawn just before the game hears
 //! of its cell is drawn as it will stay.
 
+use fnv_sim::form::FormMap;
 use crate::actors::ActorWorld;
 use bevy::prelude::*;
 use nvf_play::script::ScriptState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub struct ZonesPlugin;
 
@@ -123,7 +124,7 @@ fn sync_actor_picks(script: Option<Res<ScriptState>>, actor_world: Option<Res<Ac
 #[derive(Default)]
 struct ActorListSync {
     saved: std::collections::BTreeMap<fnv_sim::FormId, Vec<(u16, fnv_sim::FormId)>>,
-    session: HashMap<fnv_sim::FormId, fnv_extender::nvse_leveled::LevList>,
+    session: FormMap<fnv_extender::nvse_leveled::LevList>,
 }
 
 impl ActorListSync {
@@ -166,6 +167,7 @@ type LevelMap = std::collections::BTreeMap<fnv_sim::FormId, fnv_sim::zones::Leve
 struct LevelSync {
     /// The player's level, whether zone levels are locked and the reference and form tables.
     key: Option<(u16, bool, usize, usize)>,
+    fixed_rev: Option<u64>,
     /// Only the multipliers read by `fnv_sim::zones::modified_by` can change an actor's
     /// level through a game setting. Compare bits so even a stored NaN compares stably.
     multipliers: [Option<u32>; fnv_sim::zones::LEVEL_MULT_SETTINGS.len()],
@@ -175,7 +177,7 @@ struct LevelSync {
     zones: std::collections::BTreeMap<fnv_sim::FormId, u16>,
     fixed: LevelMap,
     /// The placed actors by the zone governing each (`World::zone_of`), at the last full pass.
-    by_zone: HashMap<fnv_sim::FormId, Vec<fnv_sim::FormId>>,
+    by_zone: FormMap<Vec<fnv_sim::FormId>>,
 }
 
 /// How the copy changes: made anew, or some references read again (`None`: back to the
@@ -228,7 +230,9 @@ impl LevelSync {
             // each cell load, and at each zone entered, was 9-10 ms of the frame
             // [observed 2026-11-19, `profile hitch`; #2866: 10.2-10.8 ms].
             let zones_same = w.zone_levels() == &self.zones;
-            let fixed_same = w.fixed_levels() == &self.fixed;
+            let rev = w.fixed_levels_rev();
+            let fixed_same = self.fixed_rev == Some(rev) || w.fixed_levels() == &self.fixed;
+            self.fixed_rev = Some(rev);
             if zones_same && fixed_same { return None; }
             let mut again: std::collections::BTreeSet<fnv_sim::FormId> = fixed_changes(&self.fixed, w.fixed_levels()).filter(|r| is_actor(*r)).collect();
             for z in zone_changes(&self.zones, w.zone_levels()) {
@@ -246,6 +250,7 @@ impl LevelSync {
         self.multipliers = multipliers;
         self.overrides.clone_from(w.zone_overrides());
         self.zones.clone_from(w.zone_levels());
+        self.fixed_rev = Some(w.fixed_levels_rev());
         self.fixed.clone_from(w.fixed_levels());
         self.by_zone.clear();
         for (&r, p) in w.placed.refs.iter() {

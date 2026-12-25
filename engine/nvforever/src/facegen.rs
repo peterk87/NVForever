@@ -21,7 +21,7 @@ use fnv_actor::facegen::{Egm, Egt};
 use fnv_actor::records::FaceGen;
 use nvf_assets::actor::{ActorCtx, PreparedPart};
 use nvf_assets::{GameData, NifMaterial};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// What an offset image is made of: the `.egt` (archive path) and the texture
@@ -66,7 +66,7 @@ pub struct FaceGenCache {
     /// those that could not be made (a broken `.egt`: made again when drawn, which says
     /// why).
     ahead: HashMap<OffsetKey, (Handle<Image>, f64)>,
-    ahead_failed: std::collections::HashSet<OffsetKey>,
+    ahead_failed: bevy::platform::collections::HashSet<OffsetKey>,
     /// Offset images made ahead on a worker thread, and of them those an NPC was drawn with.
     pub offsets_ahead: usize,
     pub offsets_ahead_used: usize,
@@ -360,18 +360,87 @@ impl FaceGenCache {
 fn offset_planes(egt: &Egt, fgts: &[f64]) -> [Vec<f32>; 3] {
     let n = egt.rows * egt.columns;
     let mut planes = [vec![0.0f32; n], vec![0.0f32; n], vec![0.0f32; n]];
-    for (m, (scale, img)) in egt.modes.iter().enumerate().take(egt.symmetric) {
-        let w = fgts.get(m).copied().unwrap_or(0.0) as f32 * scale;
-        if w == 0.0 {
-            continue;
-        }
-        for (plane, channel) in planes.iter_mut().zip(img) {
-            for (o, &v) in plane.iter_mut().zip(channel) {
-                *o += w * f32::from(v);
+    let weights: Vec<(usize, f32)> = egt
+        .modes
+        .iter()
+        .enumerate()
+        .take(egt.symmetric)
+        .map(|(m, (scale, _))| (m, fgts.get(m).copied().unwrap_or(0.0) as f32 * scale))
+        .filter(|(_, w)| *w != 0.0)
+        .collect();
+    let plane_of = |c: usize, plane: &mut Vec<f32>| {
+        // Keep an output value in a register for four modes, in the same order
+        // as Egt::offset. A 256 x 256 plane is 256 KiB and usually has 50 modes.
+        let n = plane.len();
+        for group in weights.chunks(4) {
+            if let &[(m0, w0), (m1, w1), (m2, w2), (m3, w3)] = group {
+                if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (
+                    egt.modes[m0].1[c].get(..n),
+                    egt.modes[m1].1[c].get(..n),
+                    egt.modes[m2].1[c].get(..n),
+                    egt.modes[m3].1[c].get(..n),
+                ) {
+                    for i in 0..n {
+                        let mut sum = plane[i];
+                        sum += w0 * f32::from(p0[i]);
+                        sum += w1 * f32::from(p1[i]);
+                        sum += w2 * f32::from(p2[i]);
+                        sum += w3 * f32::from(p3[i]);
+                        plane[i] = sum;
+                    }
+                    continue;
+                }
             }
+            // Leftover modes, or a short channel in a hand-built Egt.
+            for &(m, w) in group {
+                for (o, &v) in plane.iter_mut().zip(&egt.modes[m].1[c]) {
+                    *o += w * f32::from(v);
+                }
+            }
+        }
+    };
+    // The three colour planes on three threads: ~50 modes x 3 planes x 256x256 multiply-adds
+    // took ~8 ms on the main thread for each NPC drawn without its offset made ahead (round 10:
+    // scripted spawns and battles).
+    if n >= 16 * 1024 {
+        let [p0, p1, p2] = &mut planes;
+        std::thread::scope(|s| {
+            s.spawn(|| plane_of(1, p1));
+            s.spawn(|| plane_of(2, p2));
+            plane_of(0, p0);
+        });
+    } else {
+        for (c, plane) in planes.iter_mut().enumerate() {
+            plane_of(c, plane);
         }
     }
     planes
+}
+
+/// Convert a colour plane in small contiguous slices so the half crate can
+/// use its vector conversion. Keep the three converted blocks in L1 before
+/// interleaving. The alpha channel of an offset image is always zero.
+fn offset_bytes(n: usize, planes: &[Vec<f32>; 3]) -> Vec<u8> {
+    use half::{f16, slice::HalfFloatSliceExt};
+
+    const BLOCK: usize = 256;
+    // As in the zipped scalar loop, stop at the shortest plane. The image
+    // constructor below still rejects an incomplete texture.
+    let len = n.min(planes[0].len()).min(planes[1].len()).min(planes[2].len());
+    let mut data = vec![0u8; len * 8];
+    let mut temp = [[f16::ZERO; BLOCK]; 3];
+    for (i, dst) in data.chunks_mut(8 * BLOCK).enumerate() {
+        let count = dst.len() / 8;
+        for (channel, src) in temp.iter_mut().zip(planes) {
+            channel[..count].convert_from_f32_slice(&src[i * BLOCK..][..count]);
+        }
+        let [r, g, b] = &temp;
+        for (j, px) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let rgb = u64::from(r[j].to_bits()) | (u64::from(g[j].to_bits()) << 16) | (u64::from(b[j].to_bits()) << 32);
+            px.copy_from_slice(&rgb.to_le_bytes());
+        }
+    }
+    data
 }
 
 /// The texture holding a FaceGen offset (`rows` × `columns` colour offsets per plane, the
@@ -379,13 +448,7 @@ fn offset_planes(egt: &Egt, fgts: &[f64]) -> [Vec<f32>; 3] {
 /// which keep an offset of the observed −60…+20 units (actors.md §4) to 1/32 of a unit.
 /// `Err`: sizes the GPU would refuse (a broken file).
 fn offset_image(columns: usize, rows: usize, planes: &[Vec<f32>; 3]) -> Result<Image, String> {
-    let n = rows * columns;
-    let mut data = Vec::with_capacity(n * 8);
-    for ((&r, &g), &b) in planes[0].iter().zip(&planes[1]).zip(&planes[2]).take(n) {
-        for v in [r, g, b, 0.0] {
-            data.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
-        }
-    }
+    let data = offset_bytes(rows * columns, planes);
     let side = |v: usize| u32::try_from(v).unwrap_or(u32::MAX);
     nvf_assets::texture::checked_image(side(columns), side(rows), 1, TextureFormat::Rgba16Float, data)
 }
@@ -556,6 +619,50 @@ mod tests {
         for (i, o) in egt.offset(&fgts, &[]).iter().enumerate() {
             for k in 0..3 {
                 assert!((planes[k][i] - o[k]).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn offset_planes_keep_the_sum_order_across_groups_and_a_tail() {
+        for (rows, columns) in [(13, 7), (128, 128)] {
+            let n = rows * columns;
+            let modes = (0..13)
+                .map(|m| {
+                    let image = std::array::from_fn(|c| {
+                        let len = if m == 5 && c == 1 { n - 3 } else { n };
+                        (0..len).map(|i| ((i * 7 + m * 13 + c * 17) % 256) as i8).collect()
+                    });
+                    (0.17 * (m as f32 + 1.0), image)
+                })
+                .collect();
+            let egt = Egt { rows, columns, symmetric: 12, asymmetric: 1, basis_version: 0, modes };
+            let fgts = [0.1, -3.2, 0.0, -0.076, 1.2, 7.6, -1.9, 0.009, 0.75, 0.03, 0.0, -2.3];
+            for used in [0, 3, 5, 7, 12] {
+                let planes = offset_planes(&egt, &fgts[..used]);
+                for (i, texel) in egt.offset(&fgts[..used], &[]).iter().enumerate() {
+                    for k in 0..3 {
+                        assert_eq!(planes[k][i].to_bits(), texel[k].to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_offset_block_and_a_partial_block_match_scalar_half_bytes() {
+        let values = [-0.0, 0.0, -63.5, 1.0004883, 0.00003, 1e-9, 65504.0, f32::INFINITY, f32::NEG_INFINITY];
+        for n in [0usize, 1, 7, 255, 256, 257, 511, 512, 513] {
+            let mut planes: [Vec<f32>; 3] = std::array::from_fn(|c| (0..n).map(|j| values[(j + c * 3) % values.len()]).collect());
+            for _ in 0..2 {
+                let mut expected = Vec::new();
+                for ((&r, &g), &b) in planes[0].iter().zip(&planes[1]).zip(&planes[2]).take(n) {
+                    for v in [r, g, b, 0.0] {
+                        expected.extend_from_slice(&half::f16::from_f32(v).to_le_bytes());
+                    }
+                }
+                assert_eq!(offset_bytes(n, &planes), expected);
+                planes[1].pop();
             }
         }
     }

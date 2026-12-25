@@ -29,7 +29,7 @@ use nvf_play::radio::RadioPlaces;
 use nvf_play::script::ScriptState;
 use fnv_collide::anim::DoorMotion;
 use fnv_sim::FormId;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// On the root of a drawn activator whose model has sequences.

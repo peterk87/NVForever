@@ -29,7 +29,7 @@ use bevy::prelude::*;
 use nvf_assets::GameData;
 use nvf_rtgi::{Counts, LightState, PreparedScene, SolvedVolume, SLABS};
 use nvf_rtgi_live::{Budget, Tables};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 

@@ -10,7 +10,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
     ui::UiSystems,
 };
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
 
 const MAX_ENTRIES: usize = 64;
@@ -737,7 +737,7 @@ mod tests {
     }
     #[test]
     fn actual_rasters_are_straight_alpha_distinct_and_letterboxed() {
-        let mut signatures = std::collections::HashSet::new();
+        let mut signatures = bevy::platform::collections::HashSet::new();
         assert_eq!(FAMILIES.len(), 4);
         assert_eq!(semantic_index("aim"), Some(6));
         assert_eq!(semantic_index("block"), Some(25));

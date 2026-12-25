@@ -689,7 +689,8 @@ impl Plugin for ReticlePlugin {
     }
 }
 
-/// What the crosshair and the prompt are drawn with, read the first time play starts.
+/// What the crosshair and the prompt are drawn with, read under the first loading screen, else as play
+/// starts.
 struct Kit {
     face: Face,
     plain: Option<Picture>,
@@ -832,7 +833,7 @@ fn spawn_texts(p: &mut ChildSpawnerCommands, kit: &Kit, prompt: &Prompt) {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw(
     mut commands: Commands,
-    (state, wheel, style, chosen, mut arrow_picture, aim_zoom): (Res<State<PlayState>>, Option<Res<crate::weapon_wheel::WeaponWheel>>, Option<Res<CrosshairStyle>>, Option<Res<look::CrosshairLook>>, Option<ResMut<look::ArrowPicture>>, Option<Res<crate::aim_zoom::AimZoom>>),
+    (state, wheel, style, chosen, mut arrow_picture, aim_zoom, loading): (Res<State<PlayState>>, Option<Res<crate::weapon_wheel::WeaponWheel>>, Option<Res<CrosshairStyle>>, Option<Res<look::CrosshairLook>>, Option<ResMut<look::ArrowPicture>>, Option<Res<crate::aim_zoom::AimZoom>>, Option<Res<crate::loading::Loading>>),
     target: Res<Target>,
     sim: Res<SimState>,
     (combat, hostile, bar, camera, time, dynamic, control): (Option<Res<crate::combat::Combat>>, Option<Res<crate::hud_target::AimHostile>>, Option<Res<crate::hud_target::HudTarget>>, Query<&Projection, With<crate::PlayerCamera>>, Res<Time>, Option<Res<DynamicCrosshair>>, Option<Res<crate::control::PlayerControl>>),
@@ -911,7 +912,8 @@ fn draw(
         *shown = None;
     }
     let Some(kit) = kit.as_ref() else {
-        if playing {
+        // Under a loading screen, else as play starts (`crate::loading::Loading::active`).
+        if playing || loading.as_deref().is_some_and(crate::loading::Loading::active) {
             let loaded = Kit::load(data.as_deref(), &mut images, bc_supported(formats.as_deref()));
             spawn(&mut commands, &loaded);
             if let Some(a) = arrow_picture.as_deref_mut() {
@@ -1032,14 +1034,15 @@ fn draw(
     // The player's tweaks: no crosshair in first or in third person (the prompt stays)
     // [design: docs/design/tweaks.md].
     let view_hidden = fx.is_some_and(|b| b.hud_hidden("crosshair")) || reticle_hidden || tweaks.as_ref().is_some_and(|t| if third { t.hide_crosshair_third } else { t.hide_crosshair_first });
+    let drawn_spread = crate::interface::snap_hud_units(*spread);
     for (d, mut v, mut node, mut fill, mut edge, children) in &mut bars {
-        let on = look::apply(d.0, plain, &look, *spread, colour, (&mut node, &mut fill, &mut edge), children, &mut rings);
+        let on = look::apply(d.0, plain, &look, drawn_spread, colour, (&mut node, &mut fill, &mut edge), children, &mut rings);
         v.set_if_neq(show(!view_hidden && !locks.movement && !aimed && on));
     }
     let arrows = matches!(plain, look::Shown::Arrows { .. });
     // The vector arrows' tips stand further from the middle (`crate::vector_hud::CHEVRON_TIP`).
     let tip = if crate::vector_font::sharp() { crate::vector_hud::CHEVRON_TIP } else { TIP };
-    let shift = if plain.spreads() { (*spread - tip).max(0.0) } else { 0.0 };
+    let shift = if plain.spreads() { crate::interface::snap_hud_units((*spread - tip).max(0.0)) } else { 0.0 };
     for (c, mut v, mut node, image) in &mut crosses {
         v.set_if_neq(show(!view_hidden && !locks.movement && c.filled == aimed && (c.filled || arrows)));
         if let Some(mut image) = image.filter(|i| i.color != colour) {

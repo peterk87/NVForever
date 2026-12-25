@@ -42,7 +42,7 @@ use nvf_assets::nif_material::{MaterialOverride, NifMaterial};
 use nvf_play::pipboy::PipBoyScreen;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// The Chameleon actor value [documented: xEdit ActorValue, `schemas/fnv/common.json`].
 const CHAMELEON: u16 = 49;

@@ -33,7 +33,7 @@ use crate::fade::CellFade;
 use crate::world::{bevy_to_game, WorldData};
 use bevy::asset::{embedded_asset, RenderAssetUsages};
 use bevy::camera::primitives::Aabb;
-use bevy::camera::visibility::NoAutoAabb;
+use bevy::camera::visibility::{NoAutoAabb, RenderLayers};
 use bevy::ecs::lifecycle::HookContext;
 use bevy::ecs::system::SystemParam;
 use bevy::ecs::world::DeferredWorld;
@@ -41,6 +41,7 @@ use bevy::light::{NotShadowCaster, NvfDirectionalShadowOnly};
 use bevy::math::Affine3A;
 use bevy::mesh::{Indices, MeshTag, MeshVertexAttribute, MeshVertexBufferLayoutRef, PrimitiveTopology, VertexFormat};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline, MeshPipelineKey};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError};
 use bevy::render::renderer::{RenderAdapter, RenderDevice};
@@ -55,12 +56,15 @@ use fnv_world::land_surface::Surface;
 use fnv_world::CELL_SIZE;
 use nvf_assets::model::ModelCtx;
 use nvf_play::grass_fire::GrassFires;
-use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 pub type GrassMaterial = ExtendedMaterial<StandardMaterial, GrassSway>;
 pub type GrassInstancedMaterial = ExtendedMaterial<StandardMaterial, GrassInstanced>;
+
+/// Render layer for grass chunks: seen by the main, scope, and JIP extra cameras and lit/cast
+/// by the sun, omitted from the water `ReflectionCamera` when `NVF_REFLECTION_LIGHT` is on.
+pub const GRASS_LAYER: usize = 34;
 
 const SHADER: &str = "embedded://nvforever/grass.wesl";
 
@@ -495,7 +499,7 @@ pub struct GrassCache {
     types: Vec<Grass>,
     by_form: HashMap<u32, Option<usize>>,
     /// LTEX FormID → indices into `types`.
-    texture_types: HashMap<u32, Vec<usize>>,
+    texture_types: TextureTypes,
     /// Per index into `types`; `None` remembers a failure.
     models: HashMap<usize, Option<Arc<GrassModel>>>,
     /// The instanced shapes' records and bucket meshes, by (index into `types`, shape).
@@ -874,7 +878,7 @@ impl GrassCtx<'_> {
     /// the landscape's textures grows grass.
     fn seed(&mut self, world: &WorldData, land: &Land, models: &mut ModelCtx) -> Option<GrassSeed> {
         let max_types = self.config.generate.max_types_per_texture;
-        let mut texture_types: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut texture_types = TextureTypes::default();
         for t in land.layers.iter().filter_map(|l| l.texture) {
             if !self.cache.texture_types.contains_key(&t) {
                 // The first types named, in stored order [hypothesis, grass.md §3].
@@ -901,7 +905,8 @@ impl GrassCtx<'_> {
         let cast_shadows = nvf_assets::authored::physical_pbr();
         for part in grown.chunks {
             let child = match part {
-                GrownChunk::Merged { mesh, material, chunk } => commands.spawn((Mesh3d(models.meshes.add(*mesh)),MeshMaterial3d(material), Transform::IDENTITY, chunk, ChildOf(cell))).id(),
+                GrownChunk::Merged { mesh, material, chunk } => commands.spawn((Mesh3d(models.meshes.add(*mesh)),MeshMaterial3d(material), Transform::IDENTITY,
+                    RenderLayers::layer(GRASS_LAYER), chunk, ChildOf(cell))).id(),
                 GrownChunk::Instanced { kind, shape, records, aabb, mut chunk } => {
                     let Some(model) = self.cache.models.get(&kind).cloned().flatten() else { continue };
                     let Some(s) = model.shapes.get(shape) else { continue };
@@ -954,7 +959,7 @@ impl GrassCtx<'_> {
         let seed = self.seed(world, &land, models);
         self.cache.build_ms += t0.elapsed().as_secs_f64() * 1000.0;
         let seed = seed?;
-        let task = nvf_assets::read_pool::read_pool().spawn(async move { seed.grow(&land, &surface, grid, water) });
+        let task = nvf_assets::read_pool::spawn_measured(async move { seed.grow(&land, &surface, grid, water) });
         Some(GrassGrowth { task, grid })
     }
 
@@ -966,12 +971,15 @@ impl GrassCtx<'_> {
     }
 }
 
+/// LTEX FormID → grass types, as [`place_on`] takes them: std's table with the engine's hasher.
+type TextureTypes = ::std::collections::HashMap<u32, Vec<usize>, bevy::platform::hash::FixedHasher>;
+
 /// What a cell's grass grows from, besides its landscape ([`GrassCtx::seed`]): owned, so
 /// the growing can run on a read thread.
 struct GrassSeed {
     types: Vec<Grass>,
     /// LTEX FormID → indices into `types`, for the landscape's own textures.
-    texture_types: HashMap<u32, Vec<usize>>,
+    texture_types: TextureTypes,
     models: HashMap<usize, Arc<GrassModel>>,
     settings: GrassSettings,
     /// The grass fires want the patches the plants stand on.

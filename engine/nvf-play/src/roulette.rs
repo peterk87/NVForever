@@ -272,14 +272,35 @@ impl Plugin for RoulettePlugin {
             .add_message::<RouletteInput>()
             .add_systems(
                 Update,
-                (run_aid, open, (keys, buttons, pointer, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw)
+                (
+                    crate::aid_systems(run_aid, &["NVF_PLAY_TEST_ROULETTE"]).in_set(RouletteAidSet),
+                    open,
+                    ((keys, buttons, pointer, apply, step).chain().run_if(in_state(PlayState::Menu)), screen::draw)
+                        .chain()
+                        .in_set(RouletteActiveSet),
+                )
                     .chain()
                     .after(crate::menu::open_menus)
                     .in_set(PlaySet::Ui),
             )
             .add_systems(OnExit(PlayState::Menu), close)
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, RouletteAidSet, |a: Res<RouletteAid>| !a.steps.is_empty());
+        nvf_assets::gate_set(app, Update, RouletteActiveSet, roulette_drawn);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RouletteAidSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RouletteActiveSet;
+
+fn roulette_drawn(s: Res<RouletteScreen>, mut was: Local<bool>) -> bool {
+    let on = s.0.is_some();
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 /// How many of `item` the player carries.

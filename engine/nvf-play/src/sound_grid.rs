@@ -13,10 +13,11 @@
 //! Entries are bucketed by exterior cell (`fnv_world::cell_of`) and by the power of two
 //! of their reach, so one far-reaching sound does not drag its cell's short-range ones
 //! into every query. A bucket keeps the box its entries' places span and the largest
-//! reach among them. A query tests the listener against every bucket's box (one per
-//! occupied cell and reach class, in one array) and hands out the entries of the buckets
-//! in reach. Entries whose place or reach is not a finite number
-//! are kept out of the buckets and handed out by every query.
+//! reach among them, and every [`TOGETHER`] buckets, which are neighbours, share such a box
+//! and reach of their own. A query tests the listener against the shared boxes, then against
+//! the buckets of those in reach, and hands out the entries of the buckets in reach. Entries
+//! whose place or reach is not a finite number are kept out of the buckets and handed out by
+//! every query.
 
 use std::collections::BTreeMap;
 
@@ -31,10 +32,33 @@ struct Bucket {
     end: u32,
 }
 
+impl Bucket {
+    /// The box's point nearest `eye`.
+    fn nearest(&self, eye: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|k| eye[k].clamp(self.min[k], self.max[k]))
+    }
+
+    /// The box around both.
+    fn with(mut self, b: &Bucket) -> Bucket {
+        for k in 0..3 {
+            self.min[k] = self.min[k].min(b.min[k]);
+            self.max[k] = self.max[k].max(b.max[k]);
+        }
+        self.reach = self.reach.max(b.reach);
+        self
+    }
+}
+
+/// Buckets that share a box: a world has some thousands of them, and a listener hears a few
+/// [design].
+const TOGETHER: usize = 16;
+
 /// Fixed places with a reach each, by bucket (see the module notes).
 #[derive(Debug, Clone, Default)]
 pub struct FixedGrid {
     buckets: Vec<Bucket>,
+    /// Around every [`TOGETHER`] of them; `start` and `end` are places in `buckets`.
+    around: Vec<Bucket>,
     /// Entry indices, bucket after bucket.
     items: Vec<u32>,
     /// Entries whose place or reach is not finite: handed out by every query.
@@ -67,7 +91,7 @@ impl FixedGrid {
             by.entry((fnv_world::cell_of(at[0], at[1]), reach_class(reach))).or_default().push((i, at, reach));
         }
         always.sort_unstable();
-        let mut grid = FixedGrid { buckets: Vec::with_capacity(by.len()), items: Vec::new(), always };
+        let mut grid = FixedGrid { buckets: Vec::with_capacity(by.len()), around: Vec::new(), items: Vec::new(), always };
         for (_, mut entries) in by {
             entries.sort_unstable_by_key(|e| e.0);
             let start = grid.items.len() as u32;
@@ -79,6 +103,11 @@ impl FixedGrid {
                 grid.items.push(i);
             }
             grid.buckets.push(Bucket { min, max, reach, start, end: grid.items.len() as u32 });
+        }
+        for (nth, buckets) in grid.buckets.chunks(TOGETHER).enumerate() {
+            let start = (nth * TOGETHER) as u32;
+            let first = Bucket { start, end: start + buckets.len() as u32, ..buckets[0].clone() };
+            grid.around.push(buckets.iter().fold(first, Bucket::with));
         }
         grid
     }
@@ -108,13 +137,16 @@ impl FixedGrid {
     pub fn near(&self, eye: [f32; 3], far: impl Fn([f32; 3], f32) -> bool, out: &mut Vec<u32>) {
         out.clear();
         let mut passed = 0u64;
-        for b in &self.buckets {
-            let point = [eye[0].clamp(b.min[0], b.max[0]), eye[1].clamp(b.min[1], b.max[1]), eye[2].clamp(b.min[2], b.max[2])];
-            if far(point, b.reach) {
-                continue;
+        // What is too far from the box around several is too far from each of them: `far` is
+        // asked about a point no farther on any axis, with a reach no smaller.
+        for a in self.around.iter().filter(|a| !far(a.nearest(eye), a.reach)) {
+            for b in &self.buckets[a.start as usize..a.end as usize] {
+                if far(b.nearest(eye), b.reach) {
+                    continue;
+                }
+                passed += 1;
+                out.extend_from_slice(&self.items[b.start as usize..b.end as usize]);
             }
-            passed += 1;
-            out.extend_from_slice(&self.items[b.start as usize..b.end as usize]);
         }
         out.extend_from_slice(&self.always);
         let started = crate::audio_probe::on().then(std::time::Instant::now);

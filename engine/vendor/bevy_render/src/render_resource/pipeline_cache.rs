@@ -1335,7 +1335,17 @@ impl PipelineCache {
         if self.synchronous_pipeline_compilation {
             return;
         }
-        let cap = pool.thread_num() * 2;
+        let loading_screen = NVF_LOADING_SCREEN.load(core::sync::atomic::Ordering::Relaxed);
+        let cap = if !nvf_manifest::nvf_pipeline_prewarm_all() {
+            pool.thread_num() * 2
+        } else if loading_screen {
+            // Drain warm manifest pipelines rapidly while the loading screen covers the
+            // frame (warm Mesa ANV compiles take ~2-3 ms each, so 2/frame left the pool
+            // mostly idle and spilled hundreds of pipelines into gameplay).
+            pool.thread_num() * 16
+        } else {
+            pool.thread_num() * 4
+        };
         let in_flight = manifest.in_flight.load(core::sync::atomic::Ordering::Relaxed) as usize;
         if in_flight >= cap || manifest.queued() == 0 {
             return;
@@ -1885,7 +1895,11 @@ fn nvf_list_pool() -> Option<&'static bevy_tasks::TaskPool> {
     nvf_compile_pool()?;
     Some(POOL.get_or_init(|| {
         let cores = std::thread::available_parallelism().map_or(4, usize::from);
-        let threads = nvf_list_threads(cores);
+        let threads = if nvf_manifest::nvf_pipeline_prewarm_all() {
+            (cores / 2).clamp(2, 4)
+        } else {
+            nvf_list_threads(cores)
+        };
         bevy_log::info!("pipeline list pool: {threads} threads");
         bevy_tasks::TaskPoolBuilder::new()
             .num_threads(threads)

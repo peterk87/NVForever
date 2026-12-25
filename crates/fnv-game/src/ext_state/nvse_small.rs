@@ -1,6 +1,7 @@
 //! The state `nvse_small` keeps in `Game`: plain data, apart from the functions that
 //! work on it (#9648).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
@@ -65,9 +66,9 @@ pub struct SmallState {
     pub oc_settings: HashMap<u8, f64>,
     pub oc_state: HashMap<(FormId, FormId, u8), f64>,
     /// yUI's ySI traits: a form's sorting tag and icon by tag (or by form when untagged).
-    pub ysi_tag: HashMap<FormId, String>,
+    pub ysi_tag: FormMap<String>,
     pub ysi_icon_by_tag: HashMap<String, String>,
-    pub ysi_icon: HashMap<FormId, String>,
+    pub ysi_icon: FormMap<String>,
     /// TTW_EnableRadioFix: radios are received in child worldspaces too (the engine's
     /// radio reads it). Not saved: TTW's handler script sets it again on every load, beside
     /// INI settings that last a session [observed: TaleOfTwoWastelands.esm

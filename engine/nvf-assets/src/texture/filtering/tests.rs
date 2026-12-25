@@ -422,3 +422,11 @@ fn a_canonical_worker_still_expires_its_directory_entry_and_releases_after_the_l
     );
     assert!(cache.is_empty());
 }
+
+#[test]
+fn only_textures_without_colours_take_the_lower_level() {
+    assert_eq!(level_for(true, 16, 4), 16);
+    assert_eq!(level_for(false, 16, 4), 4);
+    assert_eq!(level_for(false, 2, 4), 2);
+    assert_eq!(level_for(false, 16, 16), 16);
+}

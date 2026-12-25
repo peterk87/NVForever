@@ -11,7 +11,7 @@ use bevy::{
     prelude::*,
     window::{AppLifecycle, PrimaryWindow, WindowFocused},
 };
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 pub const KEYS: [&str; 4] = [
     "controller-ads-v1",

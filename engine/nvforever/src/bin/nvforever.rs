@@ -39,5 +39,20 @@ pub static AmdPowerXpressRequestHighPerformance: u32 = 1;
 
 fn main() {
     nvforever::built_from(nvf_build::stamp_commit(std::hint::black_box(&COMMIT_STAMP)));
-    nvforever::exit_now(nvforever::run())
+    let exit = nvforever::run();
+    // The Linux game deliberately skips libc exit handlers for driver safety.
+    // Training also needs LLVM's counters. Only the profile-generate build
+    // links the writer, so leave every other exit path alone.
+    #[cfg(all(target_os = "linux", nvf_pgo_gen))]
+    {
+        unsafe extern "C" {
+            fn __llvm_profile_write_file() -> std::ffi::c_int;
+        }
+        // SAFETY: linked by -Cprofile-generate. Call once at normal shutdown.
+        if unsafe { __llvm_profile_write_file() } != 0 {
+            eprintln!("Could not write the LLVM training profile");
+            nvforever::exit_now(bevy::app::AppExit::error());
+        }
+    }
+    nvforever::exit_now(exit)
 }

@@ -11,6 +11,7 @@ use fnv_world::land::SIDE;
 use fnv_world::WorldIndex;
 use prepare::{Entry, RefShapes};
 
+mod budget;
 mod travel;
 
 fn sim() -> SimState {
@@ -1617,6 +1618,35 @@ fn feet_a_character_left_are_drawn_as_the_character_was_on(make: fn(&Job) -> Pre
     assert!(!p.left.contains_key(&7));
 }
 
+/// While an actor is not drawn, `standing_drawn_feet` is skipped, but moving off its
+/// character-leave spot must still drop `left` (and any cached `standing` sink built from
+/// it) so a later return to that spot does not draw at the old character's height.
+#[test]
+fn clear_left_if_moved_drops_stale_sink_only_after_walking_off() {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = PhysState { fake: Some(SMOOTH_CELLS[0]), loader: loader::Loader::manual(), ..Default::default() };
+    p.stream(&ctx, centre(0, 0), CELLS_PER_FRAME);
+    let s = p.cells[&PhysCell::Exterior(0, 0)].surface.clone().expect("terrain");
+    let spots = lifted_spots(&s);
+    let (x, y) = spots[0];
+    let (stored, smooth) = (s.stored_height_at(x, y).unwrap(), s.height_at(x, y).unwrap());
+    let spot = [x, y, stored];
+    let stale_sink = 9.0;
+    p.left.insert(8, (spot, stale_sink));
+    assert_eq!(p.standing_drawn_feet(8, spot, true), [x, y, stored - stale_sink]);
+    // Still at the same spot while undrawn: both `left` and its cached sink stay.
+    p.clear_left_if_moved(8, spot);
+    assert!(p.left.contains_key(&8));
+    assert_eq!(p.standing_drawn_feet(8, spot, true), [x, y, stored - stale_sink]);
+    // Walked off while undrawn: `left` and the cached sink go, so returning recomputes.
+    p.clear_left_if_moved(8, [x + 50.0, y, stored]);
+    assert!(!p.left.contains_key(&8));
+    assert!(!p.standing.contains_key(&8));
+    let returned = p.standing_drawn_feet(8, spot, true);
+    assert!((returned[2] - smooth).abs() < 1e-3, "returned {returned:?}, expected smooth {smooth}");
+}
+
 /// A made-up exterior cell with no references and steep terrain: rising 0.4 units a unit
 /// eastwards (about 22 degrees), for the lifts out of the terrain (#2753).
 fn steep_cell(job: &Job) -> Prepared {
@@ -1998,6 +2028,26 @@ fn a_ragdoll_started_straddling_a_road_deck_rises_onto_it() {
     let through_shelf = [(0, [3500.0, 3500.0, GNG_TERRAIN + 5.0]), (1, [3505.0, 3500.0, GNG_TERRAIN + 60.0])];
     assert_eq!(p.lift_onto_deck(&through_shelf, 0.0), None);
 }
+/// #9267 (additional finding 1): a script's move of the player is not a landing on another
+/// actor: `arrive_player`'s ray leaves other actors' capsules and hit volumes out, so a
+/// `SetPos` into a creature's body leaves the player at the asked place instead of on top
+/// of it (and a ghosted or `tcl` actor never holds the player up).
+#[test]
+fn arrive_player_ignores_other_actors() {
+    let mut p = PhysState::default();
+    let npc = 0x7701;
+    let ch = p.world.add_character(npc, fnv_phys::CharacterParams::default(), [100.0, 0.0, 10.0]);
+    let top = ch.feet[2] + ch.params.height;
+    let asked = [100.0, 0.0, top - 20.0];
+    // The bare arrival rule over the same world does find the capsule: the fixture holds
+    // what the player's arrival leaves out.
+    let plain = p.world.arrival(asked, &fnv_phys::CharacterParams::default(), &fnv_phys::Filter { exclude_layers: fnv_phys::layers::character_ignores(), ..Default::default() });
+    assert!(plain.support.is_some_and(|h| matches!(h.owner, fnv_phys::Owner::Character { id } if id == npc)), "the fixture: the ray finds the NPC's capsule: {plain:?}");
+    let a = p.arrive_player(asked);
+    assert!(a.support.is_none(), "actors are no floor for a script's move: {a:?}");
+    assert_eq!(a.feet, asked, "the player stays where the script put them");
+}
+
 
 /// Only actors marked drawn standing in the current frame are yielded by
 /// [`PhysState::standing_drawn`]; cached sinks for undrawn actors stay kept without

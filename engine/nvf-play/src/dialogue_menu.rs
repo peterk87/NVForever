@@ -666,10 +666,19 @@ fn bold_name(face: Face) -> Face {
 
 pub struct DialogueMenuPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialogueMenuDrawSet;
+
 impl Plugin for DialogueMenuPlugin {
     fn build(&self, app: &mut App) {
         crate::dialogue_touch::install(app);
-        app.init_resource::<DialogueMenu>().init_resource::<GoodbyeHint>().add_systems(Update, draw.in_set(crate::PlaySet::Ui).in_set(DrawMenu));
+        app.init_resource::<DialogueMenu>().init_resource::<GoodbyeHint>().add_systems(Update, draw.in_set(crate::PlaySet::Ui).in_set(DrawMenu).in_set(DialogueMenuDrawSet));
+        nvf_assets::gate_set(app, Update, DialogueMenuDrawSet, |m: Res<DialogueMenu>, mut was: Local<bool>| {
+            let on = m.view.is_some();
+            let run = on || *was;
+            *was = on;
+            run
+        });
         crate::settings::add_setting(
             app,
             crate::settings::Setting {

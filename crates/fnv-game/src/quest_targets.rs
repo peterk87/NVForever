@@ -9,9 +9,11 @@
 //! - The engine evaluates them for its markers as they change; the console's
 //!   ShowQuestTargets and MoveToQuestTarget when called.
 
+use fnv_sim::form::FormSet;
 use crate::game::Game;
 use fnv_sim::{FormId, World};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// One target of an objective shown and not done, and whether its conditions pass.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -112,12 +114,27 @@ impl Game<'_> {
     /// it lists as destroyed and those written since it was refreshed are read, with the
     /// same answer as the walk of every `RefExtra` that is left for when it is not
     /// [design].
-    pub fn destroyed_refs(&self) -> HashSet<FormId> {
-        if !self.extra.index.initialized {
-            return self.extra.iter().filter(|(_, e)| e.destroyed).map(|(&r, _)| r).collect();
+    ///
+    /// The list is kept while it stays the same: thousands are destroyed on a long game, and
+    /// the compass asks ten times a second.
+    pub fn destroyed_refs(&self) -> Arc<FormSet> {
+        let index = &self.extra.index;
+        let is = |r: &FormId| self.extra.get(r).is_some_and(|e| e.destroyed);
+        if !index.initialized {
+            return Arc::new(self.extra.iter().filter(|(_, e)| e.destroyed).map(|(&r, _)| r).collect());
         }
-        let dirty = self.extra.dirty_refs();
-        self.extra.index.destroyed.iter().chain(dirty).copied().filter(|r| self.extra.get(r).is_some_and(|e| e.destroyed)).collect()
+        let known = index.destroyed_set.get_or_init(|| Arc::new(index.destroyed.iter().copied().collect()));
+        let written: Vec<FormId> = self.extra.dirty_refs().iter().copied().filter(|r| is(r) != known.contains(r)).collect();
+        if written.is_empty() {
+            return known.clone();
+        }
+        let mut now = HashSet::clone(known);
+        for r in written {
+            if !now.remove(&r) {
+                now.insert(r);
+            }
+        }
+        Arc::new(now)
     }
 
     /// The doors outdoors (in an exterior cell) that lead into the interior `cell`, in
@@ -155,7 +172,7 @@ impl crate::coop::HostStory {
 /// `ignores_locks` the first [hypothesis: the Objectives Tab's path "will attempt to avoid
 /// locked doors if possible"; NVForever picks one door, quests-dialogue.md §2]. `None`
 /// when none of `doors` is there.
-pub fn marker_door(world: &World, destroyed: &HashSet<FormId>, doors: &[FormId], ignores_locks: bool) -> Option<FormId> {
+pub fn marker_door(world: &World, destroyed: &FormSet, doors: &[FormId], ignores_locks: bool) -> Option<FormId> {
     let mut there = doors.iter().copied().filter(|&d| door_there(world, destroyed, d));
     let first = there.clone().next();
     if ignores_locks {
@@ -180,7 +197,7 @@ pub fn marker_door(world: &World, destroyed: &HashSet<FormId>, doors: &[FormId],
 /// the next door along) [hypothesis: the original's marker path takes only doors that can
 /// be used; observed: a play session on 2026-12-06 showed the route through the destroyed
 /// door].
-pub fn door_there(world: &World, destroyed: &HashSet<FormId>, door: FormId) -> bool {
+pub fn door_there(world: &World, destroyed: &FormSet, door: FormId) -> bool {
     !destroyed.contains(&door) && world.peek(door).is_none_or(|s| !s.deleted()) && world.is_enabled(door).unwrap_or(true)
 }
 
@@ -188,7 +205,7 @@ pub fn door_there(world: &World, destroyed: &HashSet<FormId>, door: FormId) -> b
 /// `direct`, the doors outdoors straight into it ([`marker_door`]), else the door outdoors
 /// that starts the shortest way to it through other interiors ([`DoorGraph::outdoor_door`],
 /// #2458).
-pub fn outdoor_marker_door(world: &World, destroyed: &HashSet<FormId>, graph: &DoorGraph, direct: &[FormId], cell: FormId, ignores_locks: bool) -> Option<FormId> {
+pub fn outdoor_marker_door(world: &World, destroyed: &FormSet, graph: &DoorGraph, direct: &[FormId], cell: FormId, ignores_locks: bool) -> Option<FormId> {
     marker_door(world, destroyed, direct, ignores_locks).or_else(|| graph.outdoor_door(world, destroyed, Place::of_cell(world.placed, cell), ignores_locks))
 }
 
@@ -300,7 +317,7 @@ impl<'g> DoorWays<'g> {
     }
 
     /// The same as `graph.path(world, destroyed, from, to, ignores_locks)`.
-    pub fn path(&mut self, world: &World, destroyed: &HashSet<FormId>, to: Place, ignores_locks: bool) -> Option<Vec<FormId>> {
+    pub fn path(&mut self, world: &World, destroyed: &FormSet, to: Place, ignores_locks: bool) -> Option<Vec<FormId>> {
         if !ignores_locks {
             if let Some(path) = self.unlocked.path_to(self.graph, to, &|d| door_there(world, destroyed, d) && !door_locked(world, d)) {
                 return Some(path);
@@ -318,14 +335,14 @@ impl<'g> DoorWays<'g> {
 #[derive(Debug, Default)]
 pub struct DoorRoutes {
     of: Option<(u64, u64, Place)>,
-    destroyed: HashSet<FormId>,
+    destroyed: FormSet,
     ways: std::collections::HashMap<(Place, bool), Option<Vec<FormId>>>,
 }
 
 impl DoorRoutes {
     /// [`DoorGraph::path`] from `from` to `to`, searched for only when it is not known.
     /// `graph` must be the same one on every call.
-    pub fn path(&mut self, graph: &DoorGraph, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<&[FormId]> {
+    pub fn path(&mut self, graph: &DoorGraph, world: &World, destroyed: &FormSet, from: Place, to: Place, ignores_locks: bool) -> Option<&[FormId]> {
         let now = Some((world.lock_serial(), world.presence_serial(), from));
         if self.of != now || self.destroyed != *destroyed {
             self.of = now;
@@ -340,7 +357,7 @@ impl DoorGraph {
     /// The complete door sequence for an objective, including an empty sequence
     /// when both references are in the same place. Use the marker's existing
     /// bounded search and lock preference; the caller appends the target itself.
-    pub fn path(&self, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<Vec<FormId>> {
+    pub fn path(&self, world: &World, destroyed: &FormSet, from: Place, to: Place, ignores_locks: bool) -> Option<Vec<FormId>> {
         if !ignores_locks {
             if let Some(path) = self.search_path(from, to, |d| door_there(world, destroyed, d) && !door_locked(world, d)) {
                 return Some(path);
@@ -380,7 +397,7 @@ impl DoorGraph {
     /// several doors deep (Colonel Moore in Hoover Dam's power plant, #2458) is so marked
     /// at the door outdoors its building starts from [hypothesis: the original's world map
     /// marker for such a target, observer-checks.md question 179].
-    pub fn outdoor_door(&self, world: &World, destroyed: &HashSet<FormId>, to: Place, ignores_locks: bool) -> Option<FormId> {
+    pub fn outdoor_door(&self, world: &World, destroyed: &FormSet, to: Place, ignores_locks: bool) -> Option<FormId> {
         if matches!(to, Place::World(_)) {
             return None;
         }
@@ -409,7 +426,7 @@ impl DoorGraph {
     /// doors when there is one, unless
     /// `ignores_locks` [hypothesis: the Objectives Tab's marker "will attempt to avoid
     /// locked doors if possible" (GECK wiki), applied to every door on the way].
-    pub fn first_door(&self, world: &World, destroyed: &HashSet<FormId>, from: Place, to: Place, ignores_locks: bool) -> Option<FormId> {
+    pub fn first_door(&self, world: &World, destroyed: &FormSet, from: Place, to: Place, ignores_locks: bool) -> Option<FormId> {
         if !ignores_locks {
             if let Some(d) = self.search(from, to, |d| door_there(world, destroyed, d) && !door_locked(world, d)) {
                 return Some(d);
@@ -634,8 +651,8 @@ mod tests {
         let world = World::new(&forms, &placed, fnv_sim::SimConfig::default());
         let g = two_ways_in();
         let (w, b1, b2) = (Place::World(FormId(1)), Place::Interior(FormId(10)), Place::Interior(FormId(11)));
-        let none = HashSet::new();
-        let gone: HashSet<FormId> = [FormId(0x100)].into_iter().collect();
+        let none = FormSet::default();
+        let gone: FormSet = [FormId(0x100)].into_iter().collect();
         // Nothing destroyed: the lowest door, as before.
         assert_eq!(g.first_door(&world, &none, w, b2, false), Some(FormId(0x100)));
         assert_eq!(g.outdoor_door(&world, &none, b2, false), Some(FormId(0x100)));
@@ -655,7 +672,7 @@ mod tests {
         assert_eq!(marker_door(&world, &gone, &[FormId(0x100), FormId(0x102)], false), Some(FormId(0x102)));
         assert_eq!(marker_door(&world, &gone, &[FormId(0x100)], true), None);
         // Every way destroyed: no marker at all rather than one at a dead door.
-        let all: HashSet<FormId> = [FormId(0x100), FormId(0x102)].into_iter().collect();
+        let all: FormSet = [FormId(0x100), FormId(0x102)].into_iter().collect();
         assert_eq!(g.first_door(&world, &all, w, b1, false), None);
         assert_eq!(g.outdoor_door(&world, &all, b1, false), None);
         assert_eq!(g.path(&world, &all, w, b1, false), None);

@@ -755,6 +755,10 @@ End
         assert!(g.is_teammate(LAYER_NPC_REF));
         assert!(g.has_teammate_flag(LAYER_NPC_REF));
         assert_eq!(g.teammates(), vec![LAYER_NPC_REF, LAYER_BOONE_REF]);
+        // Both ways round, with the lasting faction keep on or off (`Game::reaction_to`).
+        for (a, b) in [(LAYER_NPC_REF, FormId::PLAYER_REF), (FormId::PLAYER_REF, LAYER_NPC_REF), (LAYER_BOONE_REF, FormId::PLAYER_REF)] {
+            assert_eq!(g.reaction_to(a, b), crate::provocation::ALLY, "{a:?} to {b:?}");
+        }
         assert!(g.has_companion_wheel(LAYER_NPC_REF));
         assert!(g.has_companion_wheel(LAYER_BOONE_REF));
 

@@ -461,12 +461,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             let Some(r) = subject else { return Some(Ok(XVal::Num(-1.0))) };
             let (holder, item, condition, mods) = match g.temp_item(r) {
                 Some((c, i)) => {
-                    let (cond, mods) = g
-                        .world
-                        .peek(c)
-                        .and_then(|s| s.inventory.as_ref())
-                        .and_then(|inv| inv.groups().find(|x| x.0 == i).map(|x| (x.1.condition, x.1.mods)))
-                        .unwrap_or((None, 0));
+                    // NVFIM patch: the reference's own group of units.
+                    let (cond, mods) = g.temp_group(r).map(|e| (e.condition, e.mods)).unwrap_or((None, 0));
                     (Some(c), i, cond, mods)
                 }
                 None => match fnv_game::functions::base_of(g, r) {

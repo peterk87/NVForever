@@ -44,8 +44,8 @@ impl Plugin for KnockoutsPlugin {
         };
         app.init_resource::<KnockoutStats>()
             .insert_resource(TestHits(hits))
-            .add_systems(Update, (test_hits.in_set(TestHitSet).run_if(in_state(PlayState::Playing)), report_news).chain().after(crate::PlaySet::Activation).before(crate::PlaySet::Scripts))
-            .add_systems(Last, report);
+            .add_systems(Update, (crate::aid_systems(test_hits, &["NVF_PLAY_TEST_HIT"]).in_set(TestHitSet).run_if(in_state(PlayState::Playing)), report_news).chain().after(crate::PlaySet::Activation).before(crate::PlaySet::Scripts))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

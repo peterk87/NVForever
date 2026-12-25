@@ -21,9 +21,17 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::form::FormId;
 use crate::forms::{FormStore, ItemKind};
+
+static NEXT_INV_REV: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_inv_rev() -> u64 {
+    NEXT_INV_REV.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct Extra {
@@ -142,7 +150,9 @@ impl Pick {
 /// plain group (if any) first.
 #[derive(Debug, Clone, Default, PartialEq)]
 struct Stack {
-    groups: Vec<(Extra, i32)>,
+    // A stack usually has just one distinct set of extra data.
+    // Spill to a vector on the second group, preserving arrival order.
+    groups: smallvec::SmallVec<[(Extra, i32); 1]>,
 }
 
 impl Stack {
@@ -160,6 +170,18 @@ impl Stack {
 
     /// Take up to `n` of the units `pick` names, in removal order; returns what was taken.
     fn take(&mut self, mut n: i32, pick: Pick) -> Vec<(Extra, i32)> {
+        // No index list or sort is needed when there is only one choice.
+        if let [g] = self.groups.as_mut_slice() {
+            if n <= 0 || !g.0.picked(pick) {
+                if g.1 <= 0 { self.groups.clear(); }
+                return Vec::new();
+            }
+            let t = g.1.min(n);
+            let result = (g.0, t);
+            g.1 -= t;
+            if g.1 == 0 { self.groups.clear(); }
+            return vec![result];
+        }
         let mut order: Vec<usize> = (0..self.groups.len()).filter(|&i| self.groups[i].0.picked(pick)).collect();
         order.sort_by_key(|&i| (self.groups[i].0.equipped, !self.groups[i].0.is_plain()));
         let mut out = Vec::new();
@@ -178,14 +200,38 @@ impl Stack {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(into = "BTreeMap<FormId, StackRepr>", from = "BTreeMap<FormId, StackRepr>")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(from = "BTreeMap<FormId, StackRepr>")]
 pub struct Inventory {
     items: BTreeMap<FormId, Stack>,
     /// Sorted list of equipped item base FormIDs (one entry per equipped group, in FormID
     /// order), kept in sync on mutations so `equipped_iter()` / `equipped()` /
     /// `is_equipped()` run in O(equipped) instead of scanning every stack in `items` [design].
     equipped_forms: Vec<FormId>,
+    /// Monotonic global-counter revision bumped on every inventory mutation (ignored by
+    /// `PartialEq` and serialization) so script/note/inventory caches can dirty-gate in O(1)
+    /// [design].
+    revision: u64,
+    /// Monotonic global-counter revision bumped whenever the set of equipped items changes
+    /// (`equipped_forms` modified) [design].
+    equipped_revision: u64,
+}
+
+impl Default for Inventory {
+    fn default() -> Self {
+        Self {
+            items: BTreeMap::new(),
+            equipped_forms: Vec::new(),
+            revision: next_inv_rev(),
+            equipped_revision: next_inv_rev(),
+        }
+    }
+}
+
+impl PartialEq for Inventory {
+    fn eq(&self, other: &Self) -> bool {
+        self.items == other.items && self.equipped_forms == other.equipped_forms
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -202,21 +248,20 @@ struct GroupRepr {
     extra: Extra,
 }
 
-impl From<Inventory> for BTreeMap<FormId, StackRepr> {
-    fn from(inv: Inventory) -> Self {
-        inv.items
-            .into_iter()
-            .map(|(id, s)| {
-                let r = match s.groups.as_slice() {
-                    [(e, n)] if e.is_plain() => StackRepr::Plain(*n),
-                    g => StackRepr::Detailed {
-                        count: s.total(),
-                        groups: g.iter().map(|&(extra, count)| GroupRepr { count, extra }).collect(),
-                    },
-                };
-                (id, r)
-            })
-            .collect()
+/// Emit the same ordered map and per-stack representation directly. Serde's
+/// `into` path cloned every group and built a second map on the save worker.
+impl Serialize for Inventory {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.items.iter().map(|(&id, s)| {
+            let repr = match s.groups.as_slice() {
+                [(e, n)] if e.is_plain() => StackRepr::Plain(*n),
+                groups => StackRepr::Detailed {
+                    count: s.total(),
+                    groups: groups.iter().map(|&(extra, count)| GroupRepr { count, extra }).collect(),
+                },
+            };
+            (id, repr)
+        }))
     }
 }
 
@@ -345,6 +390,23 @@ impl Inventory {
         Inventory::default()
     }
 
+    /// Monotonic revision bumped on every mutation to this inventory.
+    #[inline]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Monotonic revision bumped whenever equipped items change.
+    #[inline]
+    pub fn equipped_revision(&self) -> u64 {
+        self.equipped_revision
+    }
+
+    #[inline]
+    fn bump_revision(&mut self) {
+        self.revision = next_inv_rev();
+    }
+
     /// Synchronize `self.equipped_forms` for a single `item` after a mutation that may
     /// have added, removed, merged, or toggled equipped groups on `item` [design].
     fn sync_equipped(&mut self, item: FormId) {
@@ -367,6 +429,7 @@ impl Inventory {
         } else {
             self.equipped_forms.drain((start + want)..end);
         }
+        self.equipped_revision = next_inv_rev();
     }
 
     /// Add `n` (> 0) of `item` without extra data; returns the new total.
@@ -380,6 +443,7 @@ impl Inventory {
         let s = self.items.entry(item).or_default();
         s.add(extra, n);
         let total = s.total();
+        self.bump_revision();
         if extra.equipped {
             self.sync_equipped(item);
         }
@@ -398,6 +462,9 @@ impl Inventory {
         let out = s.take(n.max(0), pick);
         if s.groups.is_empty() {
             self.items.remove(&item);
+        }
+        if !out.is_empty() {
+            self.bump_revision();
         }
         if out.iter().any(|g| g.0.equipped) {
             self.sync_equipped(item);
@@ -468,6 +535,7 @@ impl Inventory {
         s.groups[i].1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { live: true, equipped: false, ..e }, 1);
+        self.bump_revision();
         if e.equipped {
             self.sync_equipped(item);
         }
@@ -498,6 +566,7 @@ impl Inventory {
         if s.groups.is_empty() {
             self.items.remove(&item);
         }
+        self.bump_revision();
         if was_equipped {
             self.sync_equipped(item);
         }
@@ -517,6 +586,7 @@ impl Inventory {
             g.1 -= 1;
             s.groups.retain(|g| g.1 > 0);
             s.add(Extra { live: false, ..e }, 1);
+            self.bump_revision();
             if e.equipped {
                 self.sync_equipped(item);
             }
@@ -540,6 +610,12 @@ impl Inventory {
     /// Every group: (item, extra data, count), in FormID then group order.
     pub fn groups(&self) -> impl Iterator<Item = (FormId, Extra, i32)> + '_ {
         self.items.iter().flat_map(|(&k, s)| s.groups.iter().map(move |&(e, n)| (k, e, n)))
+    }
+
+    /// Groups for one base form, including live units, in the same order as
+    /// filtering [`Self::groups`]. Look up just that stack for per-row scripts.
+    pub fn groups_for(&self, item: FormId) -> impl Iterator<Item = (Extra, i32)> + '_ {
+        self.items.get(&item).into_iter().flat_map(|stack| stack.groups.iter().copied())
     }
 
     /// Zero-allocation iterator over equipped item base FormIDs (in FormID then group order).
@@ -619,6 +695,7 @@ impl Inventory {
         s.groups[i].1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { equipped: true, ..e }, 1);
+        self.bump_revision();
         self.sync_equipped(item);
         true
     }
@@ -635,6 +712,7 @@ impl Inventory {
         for (e, n) in eq {
             s.add(Extra { equipped: true, ..f(e) }, n);
         }
+        self.bump_revision();
         self.sync_equipped(item);
         true
     }
@@ -648,6 +726,7 @@ impl Inventory {
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { condition: (condition < 1.0).then_some(condition.max(0.0)), ..from }, 1);
+        self.bump_revision();
         if from.equipped {
             self.sync_equipped(item);
         }
@@ -663,6 +742,7 @@ impl Inventory {
         g.1 -= 1;
         s.groups.retain(|g| g.1 > 0);
         s.add(Extra { mods, ..from }, 1);
+        self.bump_revision();
         if from.equipped {
             self.sync_equipped(item);
         }
@@ -690,6 +770,7 @@ impl Inventory {
         for (e, n) in eq {
             s.add(e.unequipped(), n);
         }
+        self.bump_revision();
         self.sync_equipped(item);
         true
     }
@@ -704,6 +785,7 @@ impl Inventory {
             self.items.remove(&item);
         }
         if !out.is_empty() {
+            self.bump_revision();
             self.sync_equipped(item);
         }
         out
@@ -780,6 +862,56 @@ pub fn unequipped(groups: Vec<(Extra, i32)>) -> Vec<(Extra, i32)> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn single_group_matches_spilled_stacks_and_keeps_the_saved_copy_independent() {
+        let key = FormId(7);
+        let mut game = Inventory::new();
+        game.add(key, 2);
+        assert!(!game.items[&key].groups.spilled());
+        let wire = serde_json::to_vec(&game).unwrap();
+        assert_eq!(wire, serde_json::to_vec(&BTreeMap::from([(key, 2)])).unwrap());
+        let saved = game.clone();
+        let worn = Extra { condition: Some(0.5), equipped: true, ..Default::default() };
+        game.add_extra(key, 1, worn);
+        assert!(game.items[&key].groups.spilled());
+        assert_eq!(game.take(key, 2), vec![(Extra::default(), 2)]);
+        let revs = (game.revision(), game.equipped_revision());
+        assert!(game.take_at(key, 1, Pick::at(Some(0.6))).is_empty());
+        assert!(game.take(key, 0).is_empty());
+        assert_eq!((game.revision(), game.equipped_revision()), revs);
+        assert!(game.is_equipped(key));
+        assert_eq!(game.take(key, 9), vec![(worn, 1)]);
+        assert!(game.is_empty());
+        assert!(!game.is_equipped(key));
+        assert_eq!(serde_json::to_vec(&saved).unwrap(), wire);
+        let mut planted = Inventory::new();
+        planted.add_extra(key, 1, Extra { live: true, ..Default::default() });
+        assert!(planted.take(key, 1).is_empty());
+        assert_eq!(planted.live_count(key), 1);
+    }
+
+    #[test]
+    fn compact_inventory_encoding_preserves_order_and_legacy_group_details() {
+        let key = FormId(12);
+        let other = FormId(4);
+        let owned = Extra { condition: Some(0.75), owner: Some(FormId(90)), mods: 3, magazine: Some(0), ..Default::default() };
+        let mut game = Inventory::new();
+        game.add_extra(key, 1, owned);
+        game.add(other, 2);
+        game.add(key, 5);
+        let expected = BTreeMap::from([
+            (other, StackRepr::Plain(2)),
+            (key, StackRepr::Detailed { count: 6, groups: vec![
+                GroupRepr { count: 5, extra: Extra::default() },
+                GroupRepr { count: 1, extra: owned },
+            ] }),
+        ]);
+        let bytes = serde_json::to_vec(&expected).unwrap();
+        assert_eq!(serde_json::to_vec(&game).unwrap(), bytes);
+        assert_eq!(serde_json::from_slice::<Inventory>(&bytes).unwrap(), game);
+    }
+
 
     #[test]
     fn perk_weight_rules_halve_light_items_and_heavy_weapons() {

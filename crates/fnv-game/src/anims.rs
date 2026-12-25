@@ -14,13 +14,14 @@
 //! `LoopGroup` is not here: no script in the masters calls it and its opcode is not
 //! known [observed: docs/spec-notes/script-functions-catalogue.md].
 
+use fnv_sim::form::FormMap;
 use crate::functions::{none, yes, Args, Ctx};
 use crate::game::Game;
 use crate::trace::EventKind;
 use fnv_script::vm::{ArgValue, Value};
 use fnv_sim::FormId;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// How a group starts, PlayGroup's InitFlag [documented: GECK wiki PlayGroup].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -75,14 +76,14 @@ pub struct ObjectAnims {
     /// For the engine to take.
     pub requests: Vec<AnimRequest>,
     /// The group each reference plays, as the engine last told.
-    playing: HashMap<FormId, u16>,
+    playing: FormMap<u16>,
     /// Set by an engine that animates objects: a group asked for counts as playing from
     /// the call on, until the engine says otherwise (so a script testing IsAnimPlaying
     /// right after PlayGroup sees it) [design]. Unset (a headless run): nothing plays.
     pub driven: bool,
     /// The last group and flag traced per reference: a script repeating the same call
     /// every frame is traced once [design, as stubs are].
-    traced: HashMap<FormId, (u16, i32)>,
+    traced: FormMap<(u16, i32)>,
     /// References whose animation state a script reset (`Reset3DState`), for the engine
     /// to stop their groups.
     pub resets: Vec<FormId>,
@@ -97,7 +98,7 @@ pub struct ObjectAnims {
     /// The group each new ask replaced in `asked`, while it is the last: put back when
     /// the engine finds the newer one is not in the object's model
     /// ([`ObjectAnims::not_in_model`]). Not saved.
-    replaced: HashMap<FormId, (u16, String)>,
+    replaced: FormMap<(u16, String)>,
 }
 
 impl ObjectAnims {

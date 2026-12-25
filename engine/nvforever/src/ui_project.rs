@@ -18,7 +18,7 @@ use fnv_sim::FormId;
 use nvf_assets::actor::ShapeName;
 use nvf_assets::NifMaterial;
 use nvf_play::tiles::projected_ui::ProjectedUiTargets;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 pub struct UiProjectPlugin;
 

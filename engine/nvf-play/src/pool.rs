@@ -44,7 +44,7 @@ use fnv_game::pool::{self, Game, MultiGame, MultiNotice, MultiStart, Notice, Pla
 use fnv_sim::FormId;
 use rand_chacha::ChaCha8Rng;
 use rand_core::{RngCore, SeedableRng};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub const TABLE_NEW: &str = "zzLPPlayableNew";
 pub const TABLE_RUINED: &str = "zzLPPlayableRuined";
@@ -428,11 +428,21 @@ impl Plugin for PoolPlugin {
         app.init_resource::<PoolScreen>()
             .init_resource::<PoolWatch>()
             .add_systems(Update, open.after(PlaySet::Activation).before(PlaySet::Ui))
-            .add_systems(Update, (watch, (keys, step).chain().run_if(in_state(PlayState::Menu)), draw).chain().in_set(PlaySet::Ui))
-            .add_systems(Update, pool_stand.after(PlaySet::Ui))
+            .add_systems(Update, (watch, (keys, step).chain().run_if(in_state(PlayState::Menu)), nvf_assets::gated(draw, shows)).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, nvf_assets::gated(pool_stand, at_a_table).after(PlaySet::Ui))
             .add_systems(PostUpdate, pool_camera.before(bevy::transform::TransformSystems::Propagate))
             .add_systems(OnExit(PlayState::Menu), close);
     }
+}
+
+/// A table is open.
+fn at_a_table(screen: Res<PoolScreen>) -> bool {
+    screen.0.is_some()
+}
+
+/// A table is open, or was at the last frame: its screen is still to be taken away.
+fn shows(screen: Res<PoolScreen>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(screen.0.is_some(), &mut was)
 }
 
 /// E on one of the mod's tables opens its game.

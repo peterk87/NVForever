@@ -54,7 +54,7 @@ use crate::script::ScriptState;
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// The menu's name [documented: map_menu.xml].
 pub const MAP_MENU: &str = "MapMenu";

@@ -72,6 +72,7 @@
 //!
 //! Solo: every system returns at once without a lobby (R1).
 
+use fnv_sim::form::FormMap;
 use super::*;
 use fnv_extender::nvse_data::is_clone_alias;
 use nvf_coop::repl::{self, comp, ActorPose, Blast, Change, Digest, Effect, Impact, ItemData, Loose, PoseBone, Shadow, Shot, ShotGate, Value};
@@ -646,7 +647,7 @@ fn destroyed_changes(shadow: &mut Shadow, destroyed: &BTreeSet<u32>) -> Vec<Chan
 /// script [documented: docs/spec-notes/dead-on-spawn.md §5.3]. Without this the host's
 /// enabler, far from the guest, never reached it, and a guest without the trait had the
 /// host's Wild Wasteland items disabled (issue #7743).
-fn in_area_or_enabling(world: &fnv_sim::World, children: &HashMap<FormId, Vec<FormId>>, r: FormId, place: Place, feet: [f32; 3]) -> bool {
+fn in_area_or_enabling(world: &fnv_sim::World, children: &FormMap<Vec<FormId>>, r: FormId, place: Place, feet: [f32; 3]) -> bool {
     in_area(world, r, place, feet) || super::enables_near(children, r, |c| in_area(world, c, place, feet))
 }
 
@@ -1353,7 +1354,7 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
     let dead = |x: FormId| script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_dead(x));
     // What the host's game has destroyed (`SetDestroyed`, a destruction stage): the guests
     // must refuse it too (module notes).
-    let destroyed = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| shared_destroyed(&sim.world, rt.game.destroyed_refs())).unwrap_or_default();
+    let destroyed = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| shared_destroyed(&sim.world, rt.game.destroyed_refs().iter().copied())).unwrap_or_default();
     let npc_acts = std::mem::take(&mut r.npc_acts);
     let rolls = aw.and_then(|w| w.rolls.lock().ok().map(|m| m.clone())).unwrap_or_default();
     let children = super::enable_children(sim.world.placed);
@@ -2903,7 +2904,7 @@ pub(super) fn corpses_out(mut coop: ResMut<Coop>, ragdolls: Res<crate::ragdoll::
     *last = now;
     let r = &mut coop.repl;
     r.host_rest.retain(|id, _| ragdolls.rest.contains_key(id) && !ragdolls.falling.contains(id));
-    for (&id, rest) in ragdolls.rest.iter().filter(|(id, _)| !ragdolls.falling.contains(id) && **id != FormId::PLAYER_REF.0) {
+    for (&id, rest) in ragdolls.rest.iter().filter(|(id, _)| !ragdolls.falling.contains(*id) && **id != FormId::PLAYER_REF.0) {
         let pose = Value::Pose { bones: rest.iter().map(|b| b.as_ref().map(pose_bone)).collect() };
         if r.host_rest.get(&id) != Some(&pose) {
             r.host_rest.insert(id, pose);

@@ -3798,6 +3798,62 @@ fn holding_changes_nothing_for_characters_that_are_not_stuck() {
     }
 }
 
+/// `Queries::ray_blocked` answers as `ray(..).is_some()` does: over terrain, boxes, a
+/// filter that leaves a box out, short rays that end before what they point at, and a
+/// ray that starts inside a box (solid shapes are hit from inside).
+#[test]
+fn ray_blocked_agrees_with_ray() {
+    let mut w = ground();
+    w.add_ref(&at(0x10, [0.0, 0.0, 50.0]), &[object(boxed([10.0, 10.0, 10.0]), Motion::Static)]);
+    w.add_ref(&at(0x11, [100.0, 0.0, 50.0]), &[object(Shape::Sphere { radius: 8.0 }, Motion::Static)]);
+    let skip_box = Filter { exclude: vec![Owner::Ref { form_id: 0x10, object: 0, layer: 1 }.key()], ..Default::default() };
+    let no_terrain = Filter { no_terrain: true, ..Default::default() };
+    let filters = [Filter::default(), skip_box, no_terrain];
+    let rays: [([f32; 3], [f32; 3], f32); 8] = [
+        ([0.0, 0.0, 200.0], [0.0, 0.0, -1.0], 400.0),
+        ([0.0, 0.0, 200.0], [0.0, 0.0, -1.0], 100.0),
+        ([0.0, 0.0, 200.0], [0.0, 0.0, -1.0], 150.0),
+        ([-100.0, 0.0, 50.0], [1.0, 0.0, 0.0], 400.0),
+        ([-100.0, 0.0, 50.0], [1.0, 0.0, 0.0], 80.0),
+        ([0.0, 0.0, 50.0], [0.0, 1.0, 0.0], 30.0),
+        ([0.0, 300.0, 50.0], [0.0, 1.0, 0.0], 300.0),
+        ([50.0, 0.0, 20.0], [0.0, 0.0, 0.0], 10.0),
+    ];
+    let q = w.queries();
+    for f in &filters {
+        for &(o, d, len) in &rays {
+            assert_eq!(q.ray_blocked(o, d, len, f), q.ray(o, d, len, f).is_some(), "ray {o:?} {d:?} {len} with {f:?}");
+        }
+    }
+}
+/// #9224, #9287: a way is one the body can walk the whole length of, whoever stands on it.
+#[test]
+fn a_way_is_walked_all_along_and_names_what_stops_it() {
+    let mut w = ground();
+    let c = spot_character(&mut w);
+    let from = [0.0, 0.0, 0.0];
+    let to = [300.0, 0.0, 0.0];
+    let feet = w.character_way(&c, from, to).expect("open ground");
+    assert!((feet[2] - TERRAIN_SHELL).abs() < 1e-3 && feet[0] == 300.0, "{feet:?}");
+    // Another character on the way is no wall, but it takes up the end.
+    let other = w.add_character(2, CharacterParams::default(), [150.0, 0.0, 10.0]);
+    assert!(w.character_way(&c, from, to).is_ok());
+    assert_eq!(w.character_way(&c, from, [150.0, 0.0, 0.0]), Err(vec![Owner::Character { id: 2 }]));
+    w.remove_character(other);
+    // A thin wall, whose far side has room.
+    w.add_ref(&at(60, [150.0, 0.0, 80.0]), &[object(boxed([0.5, 200.0, 80.0]), Motion::Static)]);
+    let by = w.character_way(&c, from, to).unwrap_err();
+    assert!(matches!(by[..], [Owner::Ref { form_id: 60, .. }]), "{by:?}");
+    assert!(w.character_spot(&c, to).is_ok());
+    // A stair's riser is walked up, a ledge is not.
+    w.add_ref(&at(60, [250.0, 0.0, 0.0]), &[object(boxed([100.0, 200.0, 16.0]), Motion::Static)]);
+    let feet = w.character_way(&c, from, to).expect("a riser of 16");
+    assert!(feet[2] > 15.0, "{feet:?}");
+    w.add_ref(&at(60, [250.0, 0.0, 0.0]), &[object(boxed([100.0, 200.0, 45.0]), Motion::Static)]);
+    assert!(w.character_way(&c, from, to).is_err());
+    assert!(w.character_way(&c, from, [f32::NAN, 0.0, 0.0]).is_err());
+}
+
 #[test]
 fn override_velocity_sets_air_axes_directly_without_adding_to_keys() {
     let mut w = ground();
@@ -4029,34 +4085,6 @@ fn override_vertical_moves_a_swimmer_for_its_step_only() {
     w.move_character(&mut c, CharacterInput { override_vertical: Some(90.0), ..Default::default() });
     w.step();
     assert!(!c.swimming && c.vertical_speed < 0.0, "{}", c.vertical_speed);
-}
-
-/// #9224, #9287: a way is one the body can walk the whole length of, whoever stands on it.
-#[test]
-fn a_way_is_walked_all_along_and_names_what_stops_it() {
-    let mut w = ground();
-    let c = spot_character(&mut w);
-    let from = [0.0, 0.0, 0.0];
-    let to = [300.0, 0.0, 0.0];
-    let feet = w.character_way(&c, from, to).expect("open ground");
-    assert!((feet[2] - TERRAIN_SHELL).abs() < 1e-3 && feet[0] == 300.0, "{feet:?}");
-    // Another character on the way is no wall, but it takes up the end.
-    let other = w.add_character(2, CharacterParams::default(), [150.0, 0.0, 10.0]);
-    assert!(w.character_way(&c, from, to).is_ok());
-    assert_eq!(w.character_way(&c, from, [150.0, 0.0, 0.0]), Err(vec![Owner::Character { id: 2 }]));
-    w.remove_character(other);
-    // A thin wall, whose far side has room.
-    w.add_ref(&at(60, [150.0, 0.0, 80.0]), &[object(boxed([0.5, 200.0, 80.0]), Motion::Static)]);
-    let by = w.character_way(&c, from, to).unwrap_err();
-    assert!(matches!(by[..], [Owner::Ref { form_id: 60, .. }]), "{by:?}");
-    assert!(w.character_spot(&c, to).is_ok());
-    // A stair's riser is walked up, a ledge is not.
-    w.add_ref(&at(60, [250.0, 0.0, 0.0]), &[object(boxed([100.0, 200.0, 16.0]), Motion::Static)]);
-    let feet = w.character_way(&c, from, to).expect("a riser of 16");
-    assert!(feet[2] > 15.0, "{feet:?}");
-    w.add_ref(&at(60, [250.0, 0.0, 0.0]), &[object(boxed([100.0, 200.0, 45.0]), Motion::Static)]);
-    assert!(w.character_way(&c, from, to).is_err());
-    assert!(w.character_way(&c, from, [f32::NAN, 0.0, 0.0]).is_err());
 }
 
 /// #9287: a turned, scaled leaf seen from above where it stands, not where it was built.

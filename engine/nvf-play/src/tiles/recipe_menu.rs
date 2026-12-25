@@ -416,7 +416,7 @@ fn write_rows(ui: &mut Ui, path: &str, rows: &mut Vec<RowTile<FormId>>, shown: &
     list::reconcile(ui, path, TEMPLATE, rows, &wanted);
     for (row, r) in rows.iter().zip(shown) {
         if let Some(t) = list::child(ui, row.tile, ROW_TEXT) {
-            ui.set_trait(t, "string", Value::Str(r.text.clone()));
+            ui.set_trait_str(t, "string", &r.text);
             ui.set_trait(t, "alpha", Value::Num(if r.ready { 255.0 } else { DIM }));
         }
         if let Some(t) = list::child(ui, row.tile, ROW_VALUE) {

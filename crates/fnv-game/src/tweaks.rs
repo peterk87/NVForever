@@ -758,6 +758,9 @@ pub struct Tweaks {
     /// off at `0.0` by default so unmodded vanilla crafting stays unchanged, clamped to
     /// `0.01..=1.0`, and `bRepairScalesCraftingCondition` keeps precedence when enabled].
     pub crafted_item_health_pct: f32,
+    /// Recipes also use what lies in containers this many metres round the player
+    /// (`crate::crafting_near`); 0 is off [design: NVForever's own].
+    pub craft_from_containers: f32,
     /// Native multi-plugin `RACE` `HNAM`/`ENAM` additive union merging [design, #6768:
     /// opt-in tweak off by default; no third-party DLL or source consulted].
     pub merge_race_hairs_and_eyes: bool,
@@ -1202,6 +1205,7 @@ impl Default for Tweaks {
             faster_sleep_wait: false,
             wasd_as_arrow_keys: false,
             crafted_item_health_pct: 0.0,
+            craft_from_containers: 0.0,
             merge_race_hairs_and_eyes: false,
             share_playable_hairs_and_eyes: false,
         }

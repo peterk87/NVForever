@@ -80,6 +80,18 @@ impl Slot {
     pub fn condition_note(&self) -> String {
         self.condition.map_or_else(String::new, |c| format!(", condition {:.0}%", c * 100.0))
     }
+
+    /// Whether `self` and `other` name the same inventory unit (same base form, mod flags,
+    /// and matching condition when both carry one). Units with different mods or conditions
+    /// are distinct so both may hold separate slots.
+    pub fn same_unit(self, other: Slot) -> bool {
+        self.item == other.item
+            && self.mods == other.mods
+            && match (self.condition, other.condition) {
+                (Some(a), Some(b)) => (a - b).abs() < 1e-4,
+                _ => true,
+            }
+    }
 }
 
 /// The eight slots, slot 0 being key 1, and whether slot 2 (key 2) is a hotkey like the
@@ -125,6 +137,27 @@ impl Hotkeys {
         let from = self.0.iter().position(|s| s.is_some_and(|s| s.item == slot.item && s.mods == slot.mods)).filter(|&i| i != index);
         if let Some(i) = from {
             self.0[i] = None;
+        }
+        self.0[index] = Some(slot);
+        Ok(from)
+    }
+
+    /// Put `slot` in slot `index`; if another assignable slot already holds the same unit
+    /// ([`Slot::same_unit`]), swap the two slots' contents instead of emptying the other
+    /// slot. Returns the slot swapped with, if any [design: docs/design/weapon-wheel.md].
+    pub fn assign_swap(&mut self, index: usize, slot: Slot, kind: Option<ItemKind>) -> Result<Option<usize>, Refused> {
+        if self.is_ammo_swap(index) {
+            return Err(Refused::AmmoSwap);
+        }
+        if !kind.is_some_and(can_hold) {
+            return Err(Refused::NotUsable);
+        }
+        let from = self.0.iter().enumerate().find_map(|(i, s)| {
+            (i != index && !self.is_ammo_swap(i) && s.is_some_and(|s| s.same_unit(slot))).then_some(i)
+        });
+        let previous = self.0[index];
+        if let Some(i) = from {
+            self.0[i] = previous;
         }
         self.0[index] = Some(slot);
         Ok(from)
@@ -373,6 +406,185 @@ fn refusal(e: &SimError) -> String {
     }
 }
 
+/// Bit-exact representation of a synced hotkey slot shared between [`Hotkeys`] and the
+/// script runtime's `Game::other.hotkeys` / `lutana.lu2.hotkey_data`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SyncSlot {
+    item: u32,
+    mods: u8,
+    condition_bits: Option<u32>,
+}
+
+fn from_engine(slot: Option<Slot>) -> Option<SyncSlot> {
+    slot.map(|s| SyncSlot {
+        item: s.item,
+        mods: s.mods,
+        condition_bits: s.condition.filter(|c| c.is_finite() && *c >= 0.0).map(|c| c.clamp(0.0, 1.0).to_bits()),
+    })
+}
+
+fn from_script(item: Option<FormId>, data: Option<(f32, u8)>) -> Option<SyncSlot> {
+    let item = item?;
+    let (mods, condition_bits) = match data {
+        Some((h, m)) => {
+            let cond = (h.is_finite() && h >= 0.0).then(|| h.clamp(0.0, 1.0).to_bits());
+            (m, cond)
+        }
+        None => (0, None),
+    };
+    Some(SyncSlot { item: item.0, mods, condition_bits })
+}
+
+fn to_engine(slot: Option<SyncSlot>) -> Option<Slot> {
+    slot.map(|s| Slot {
+        item: s.item,
+        mods: s.mods,
+        condition: s.condition_bits.map(f32::from_bits),
+    })
+}
+
+fn to_script(slot: Option<SyncSlot>) -> (Option<FormId>, Option<(f32, u8)>) {
+    match slot {
+        Some(s) => {
+            let health = s.condition_bits.map_or(-1.0, f32::from_bits);
+            let data = (s.mods != 0 || s.condition_bits.is_some()).then_some((health, s.mods));
+            (Some(FormId(s.item)), data)
+        }
+        None => (None, None),
+    }
+}
+
+/// Last-synced snapshot between the engine's [`Hotkeys`] resource and the script runtime's
+/// `Game::other.hotkeys` / `hotkey_data` (SetHotkeyItem / SetHotkey / SetHotkeyItemRef /
+/// ClearHotkey / ClearAllHotkeys / RestoreHotkeys / GetHotkeyItem / GetHotkeySlot).
+#[derive(Resource, Debug, Default, Clone, PartialEq, Eq)]
+pub struct HotkeySync {
+    last: [Option<SyncSlot>; SLOTS],
+    last_script_rev: u64,
+    last_hotkey_two: bool,
+    initialized: bool,
+}
+
+impl HotkeySync {
+    /// Fast read-only check: returns `false` on idle frames so Bevy change detection on
+    /// [`Hotkeys`] and [`ScriptState`] is never tripped.
+    pub(crate) fn needs_sync(&self, hotkeys: &Hotkeys, game: &fnv_game::game::Game<'_>) -> bool {
+        if !self.initialized || game.other.hotkeys_rev != self.last_script_rev || hotkeys.1 != self.last_hotkey_two {
+            return true;
+        }
+        for i in 0..SLOTS {
+            if hotkeys.is_ammo_swap(i) {
+                continue;
+            }
+            let eng = from_engine(hotkeys.0[i]);
+            let scr = from_script(game.other.hotkeys[i], game.other.lutana.lu2.hotkey_data[i]);
+            if eng != self.last[i] || scr != eng {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Synchronise engine [`Hotkeys`] and script `Game::other.hotkeys` both ways:
+/// - Ammo Swap's slot is skipped (unless the Hotkey 2 tweak is on).
+/// - When `game.other.hotkeys_rev` advanced since last sync, slots changed by scripts win
+///   (scripts ran after player input on this frame).
+/// - Otherwise (including fresh runtimes with `hotkeys_rev == 0`, e.g. after save load),
+///   engine slots seed/update the script side.
+pub(crate) fn sync_hotkeys(hotkeys: &mut Hotkeys, game: &mut fnv_game::game::Game<'_>, sync: &mut HotkeySync) {
+    let rev = game.other.hotkeys_rev;
+    let script_wrote = rev != sync.last_script_rev && rev > 0;
+    let two_changed = hotkeys.1 != sync.last_hotkey_two;
+    for i in 0..SLOTS {
+        if hotkeys.is_ammo_swap(i) {
+            continue;
+        }
+        let eng = from_engine(hotkeys.0[i]);
+        let scr = from_script(game.other.hotkeys[i], game.other.lutana.lu2.hotkey_data[i]);
+        let prev = sync.last[i];
+        let eng_changed = eng != prev;
+        let scr_changed = script_wrote && scr != prev;
+
+        if scr_changed && (sync.initialized || !eng_changed) {
+            hotkeys.0[i] = to_engine(scr);
+            sync.last[i] = from_engine(hotkeys.0[i]);
+        } else if eng_changed || two_changed || !sync.initialized || scr != eng {
+            if scr != eng {
+                let (item, data) = to_script(eng);
+                game.other.hotkeys[i] = item;
+                game.other.lutana.lu2.hotkey_data[i] = data;
+            }
+            sync.last[i] = eng;
+        }
+    }
+    sync.last_script_rev = rev;
+    sync.last_hotkey_two = hotkeys.1;
+    sync.initialized = true;
+}
+
+/// Per-frame system bridging [`Hotkeys`] and `ScriptState` (`ScriptStep::After`).
+pub(crate) fn sync_script_hotkeys(
+    hotkeys: Option<ResMut<Hotkeys>>,
+    script: Option<ResMut<crate::script::ScriptState>>,
+    sync: Option<ResMut<HotkeySync>>,
+) {
+    let needs = match (hotkeys.as_deref(), script.as_deref().and_then(|s| s.rt.as_ref()), sync.as_deref()) {
+        (Some(h), Some(rt), Some(s)) => s.needs_sync(h, &rt.game),
+        _ => false,
+    };
+    if !needs {
+        return;
+    }
+    let (Some(mut h), Some(mut s), Some(mut sy)) = (hotkeys, script, sync) else { return };
+    let Some(rt) = s.rt.as_mut() else { return };
+    sync_hotkeys(&mut h, &mut rt.game, &mut sy);
+}
+
+/// Push `hotkeys` into the script runtime (skipping Ammo Swap's slot) and align
+/// [`HotkeySync`] with it so a loaded save wins over an empty or previous session's
+/// `OtherState::hotkeys`.
+fn seed_script_hotkeys(w: &mut bevy::prelude::World, hotkeys: &Hotkeys) {
+    let mut last = [None; SLOTS];
+    let mut rev = 0;
+    let has_rt = if let Some(rt) = w.get_resource_mut::<crate::script::ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
+        for i in 0..SLOTS {
+            if hotkeys.is_ammo_swap(i) {
+                continue;
+            }
+            let eng = from_engine(hotkeys.0[i]);
+            let (item, data) = to_script(eng);
+            rt.game.other.hotkeys[i] = item;
+            rt.game.other.lutana.lu2.hotkey_data[i] = data;
+            last[i] = eng;
+        }
+        rev = rt.game.other.hotkeys_rev;
+        true
+    } else {
+        false
+    };
+    if let Some(mut sync) = w.get_resource_mut::<HotkeySync>() {
+        *sync = HotkeySync {
+            last,
+            last_script_rev: rev,
+            last_hotkey_two: hotkeys.1,
+            initialized: has_rt,
+        };
+    }
+}
+
+/// Clear hotkey slots before a save's `hotkeys` hook runs (a save with no hotkeys omits
+/// the hook's key), preserving the player's `hotkey_two` setting and aligning the script
+/// bridge.
+pub fn loading(w: &mut bevy::prelude::World) {
+    let two = w.get_resource::<Hotkeys>().is_some_and(|h| h.1);
+    let empty = Hotkeys([None; SLOTS], two);
+    if w.contains_resource::<Hotkeys>() {
+        w.insert_resource(empty.clone());
+    }
+    seed_script_hotkeys(w, &empty);
+}
+
 /// The slots in a save: eight entries, `null` for an empty one.
 pub const SAVE_HOOK: SaveHook = SaveHook {
     key: "hotkeys",
@@ -384,7 +596,12 @@ pub const SAVE_HOOK: SaveHook = SaveHook {
         let slots: [Option<Slot>; SLOTS] = serde_json::from_value(v.clone()).unwrap_or_default();
         // The Hotkey 2 tweak is the player's setting, not the save's.
         let two = w.get_resource::<Hotkeys>().is_some_and(|h| h.1);
-        w.insert_resource(Hotkeys(slots, two));
+        let loaded = Hotkeys(slots, two);
+        w.insert_resource(loaded.clone());
+        seed_script_hotkeys(w, &loaded);
+        // The game before's remembered slots go; the save's own come with its
+        // `hotkeys_gone` part (loaded after this one).
+        w.insert_resource(GoneHotkeys::default());
         // The game before's remembered slots go; the save's own come with its
         // `hotkeys_gone` part (loaded after this one).
         w.insert_resource(GoneHotkeys::default());
@@ -783,5 +1000,203 @@ mod tests {
         assert_eq!(icon_override(item, Some(&script)).as_deref(), Some("interface\\icons\\explicit.dds"));
         script.rt.as_mut().unwrap().game.showoff.hotkey_icons.remove(&item);
         assert_eq!(icon_override(item, Some(&script)).as_deref(), Some("interface\\icons\\ysi_pistol.dds"));
+    }
+
+    #[test]
+    fn assign_swap_swaps_existing_slot_and_distinguishes_mods_and_condition() {
+        let mut h = Hotkeys::default();
+        let a = Slot { item: 10, mods: 0, condition: Some(0.9) };
+        let a_worn = Slot { item: 10, mods: 0, condition: Some(0.3) };
+        let a_mod = Slot { item: 10, mods: 1, condition: Some(0.9) };
+        let b = Slot { item: 20, mods: 0, condition: Some(1.0) };
+        assert_eq!(h.assign_swap(0, a, Some(ItemKind::Weapon)), Ok(None));
+        assert_eq!(h.assign_swap(2, b, Some(ItemKind::Weapon)), Ok(None));
+        // Putting `a` into slot 3 swaps `b` into slot 1 rather than clearing slot 1.
+        assert_eq!(h.assign_swap(2, a, Some(ItemKind::Weapon)), Ok(Some(0)));
+        assert_eq!(h.0[0], Some(b));
+        assert_eq!(h.0[2], Some(a));
+        // Units with a different condition or mod flags are separate candidates: no swap.
+        assert_eq!(h.assign_swap(3, a_worn, Some(ItemKind::Weapon)), Ok(None));
+        assert_eq!(h.assign_swap(4, a_mod, Some(ItemKind::Weapon)), Ok(None));
+        assert_eq!(h.0[2], Some(a));
+        assert_eq!(h.0[3], Some(a_worn));
+        assert_eq!(h.0[4], Some(a_mod));
+        // Slot 2 refuses unless Hotkey 2 is on.
+        assert_eq!(h.assign_swap(AMMO_SWAP, b, Some(ItemKind::Weapon)), Err(Refused::AmmoSwap));
+        h.1 = true;
+        assert_eq!(h.assign_swap(AMMO_SWAP, b, Some(ItemKind::Weapon)), Ok(Some(0)));
+        assert_eq!(h.0[AMMO_SWAP], Some(b));
+        assert_eq!(h.0[0], None);
+    }
+
+    #[test]
+    fn script_and_engine_hotkeys_sync_both_ways_without_ping_pong() {
+        use crate::sim::test_world;
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+        use fnv_sim::forms::BaseData;
+
+        const GUN_A: FormId = FormId(0x200);
+        const GUN_B: FormId = FormId(0x201);
+        const GUN_C: FormId = FormId(0x202);
+        let forms = [GUN_A, GUN_B, GUN_C]
+            .into_iter()
+            .map(|id| {
+                let mut base = test_world::item_base(id.0);
+                let BaseData::Item(item) = &mut base.data else { unreachable!() };
+                item.kind = ItemKind::Weapon;
+                item.health = Some(100);
+                base
+            })
+            .collect();
+        let mut sim = test_world::sim(forms, Vec::new());
+        for id in [GUN_A, GUN_B, GUN_C] {
+            sim.world.add_item(PLAYER, id, 1).unwrap();
+        }
+        let script = crate::script::ScriptState::over_no_plugins();
+        let run = |script: &mut crate::script::ScriptState, sim: &mut crate::sim::SimState, body: &str| -> XVal {
+            let rt = script.rt.as_mut().unwrap();
+            crate::script::with_world(rt, sim, |rt| {
+                rt.game
+                    .run_query(
+                        &format!("ref rItem\narray_var a\narray_var saved\nBegin Function {{ }}\n{body}\nEnd\n"),
+                        RunCtx::default(),
+                    )
+                    .unwrap()
+            })
+        };
+
+        let mut app = App::new();
+        app.init_resource::<Hotkeys>()
+            .init_resource::<HotkeySync>()
+            .insert_resource(script)
+            .add_systems(Update, sync_script_hotkeys);
+
+        // 1. Engine -> script: player assigns GUN_A to slot 1 (with mods & condition).
+        let slot_a = Slot { item: GUN_A.0, mods: 3, condition: Some(0.75) };
+        app.world_mut().resource_mut::<Hotkeys>().assign(0, slot_a, Some(ItemKind::Weapon)).unwrap();
+        app.update();
+        {
+            let mut s = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            assert_eq!(run(&mut s, &mut sim, "SetFunctionValue (GetHotkeyItem 1)"), XVal::Ref(GUN_A.0));
+            assert_eq!(run(&mut s, &mut sim, "let rItem := GetHotkeyItemRef 1\nSetFunctionValue (rItem.GetHotkeySlot)"), XVal::Num(1.0));
+            assert_eq!(run(&mut s, &mut sim, "let a := SaveHotkeys\nSetFunctionValue a[0][1]"), XVal::Num(0.75));
+            assert_eq!(run(&mut s, &mut sim, "let a := SaveHotkeys\nSetFunctionValue a[0][2]"), XVal::Num(3.0));
+        }
+        // Idle frame: needs_sync is false (no ping-pong).
+        {
+            let h = app.world().resource::<Hotkeys>();
+            let s = app.world().resource::<crate::script::ScriptState>();
+            let sy = app.world().resource::<HotkeySync>();
+            assert!(!sy.needs_sync(h, &s.rt.as_ref().unwrap().game));
+        }
+
+        // 2. Script -> engine: SetHotkeyItem, SetHotkey (with health/mods), SetHotkeyItemRef,
+        // and skipping Ammo Swap (slot 2).
+        {
+            let mut s = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            run(&mut s, &mut sim, &format!("SetHotkeyItem 3 {}", GUN_B.0));
+            run(&mut s, &mut sim, &format!("SetHotkey 4 {} 0.5 2", GUN_C.0));
+            // Attempt to write slot 2 (Ammo Swap): ignored by the engine bridge.
+            run(&mut s, &mut sim, &format!("SetHotkeyItem 2 {}", GUN_A.0));
+        }
+        app.update();
+        {
+            let h = app.world().resource::<Hotkeys>();
+            assert_eq!(h.0[0], Some(slot_a));
+            assert_eq!(h.0[AMMO_SWAP], None, "Ammo Swap slot skipped");
+            assert_eq!(h.0[2], Some(Slot::new(GUN_B.0, 0)));
+            assert_eq!(h.0[3], Some(Slot { item: GUN_C.0, mods: 2, condition: Some(0.5) }));
+            let s = app.world().resource::<crate::script::ScriptState>();
+            let sy = app.world().resource::<HotkeySync>();
+            assert!(!sy.needs_sync(h, &s.rt.as_ref().unwrap().game), "no ping-pong after script->engine");
+        }
+
+        // 3. Player overwrites slot 3 -> newer player change wins and propagates to script.
+        app.world_mut().resource_mut::<Hotkeys>().0[2] = Some(Slot::new(GUN_C.0, 0));
+        app.update();
+        {
+            let mut s = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            assert_eq!(run(&mut s, &mut sim, "SetFunctionValue (GetHotkeyItem 3)"), XVal::Ref(GUN_C.0));
+        }
+
+        // 4. Script ClearHotkey, SetHotkeyItemRef, ClearAllHotkeys, RestoreHotkeys.
+        {
+            let mut s = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            run(&mut s, &mut sim, "let rItem := GetHotkeyItemRef 1\nrItem.SetHotkeyItemRef 5\nClearHotkey 1");
+        }
+        app.update();
+        {
+            let h = app.world().resource::<Hotkeys>();
+            assert_eq!(h.0[0], None);
+            assert_eq!(h.0[4], Some(Slot::new(GUN_A.0, 0)));
+        }
+        {
+            let mut s = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            run(&mut s, &mut sim, "ClearAllHotkeys");
+        }
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0, [None; SLOTS]);
+        {
+            let mut s = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            run(
+                &mut s,
+                &mut sim,
+                &format!("SetHotkey 5 {} 0.25 1\nlet saved := SaveHotkeys\nClearAllHotkeys\nRestoreHotkeys saved", GUN_A.0),
+            );
+        }
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0[4], Some(Slot { item: GUN_A.0, mods: 1, condition: Some(0.25) }));
+    }
+
+    #[test]
+    fn save_load_seeds_script_hotkeys_and_overrides_fresh_runtime() {
+        const GUN_A: FormId = FormId(0x300);
+        const GUN_B: FormId = FormId(0x301);
+        let slot_a = Slot { item: GUN_A.0, mods: 1, condition: Some(0.8) };
+        let slot_b = Slot::new(GUN_B.0, 0);
+
+        // Save slots from a world.
+        let mut src = bevy::ecs::world::World::new();
+        let mut saved_h = Hotkeys::default();
+        saved_h.0[0] = Some(slot_a);
+        saved_h.0[2] = Some(slot_b);
+        src.insert_resource(saved_h.clone());
+        let saved_json = (SAVE_HOOK.save)(&src).expect("slots saved");
+
+        // Destination app had prior hotkeys and a script runtime that had written hotkeys.
+        let mut app = App::new();
+        let mut prior = Hotkeys::default();
+        prior.0[4] = Some(Slot::new(0x999, 0));
+        app.insert_resource(prior)
+            .init_resource::<HotkeySync>()
+            .insert_resource(crate::script::ScriptState::over_no_plugins())
+            .add_systems(Update, sync_script_hotkeys);
+        app.update();
+        assert_eq!(app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.other.hotkeys[4], Some(FormId(0x999)));
+
+        // Simulate loading the save with a fresh Runtime (`other.hotkeys` empty, rev 0):
+        // `loading` + `SAVE_HOOK.load` must restore saved slots to both engine and script.
+        app.insert_resource(crate::script::ScriptState::over_no_plugins());
+        loading(app.world_mut());
+        (SAVE_HOOK.load)(app.world_mut(), &saved_json);
+        assert_eq!(app.world().resource::<Hotkeys>().0, saved_h.0);
+        {
+            let rt = app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap();
+            assert_eq!(rt.game.other.hotkeys[0], Some(GUN_A));
+            assert_eq!(rt.game.other.lutana.lu2.hotkey_data[0], Some((0.8, 1)));
+            assert_eq!(rt.game.other.hotkeys[2], Some(GUN_B));
+            assert_eq!(rt.game.other.hotkeys[4], None);
+        }
+        // Subsequent frames keep the loaded slots with no ping-pong.
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0, saved_h.0);
+        assert_eq!(app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.other.hotkeys[0], Some(GUN_A));
+
+        // Loading a save with no `hotkeys` hook clears prior hotkeys on both sides.
+        loading(app.world_mut());
+        app.update();
+        assert_eq!(app.world().resource::<Hotkeys>().0, [None; SLOTS]);
+        assert_eq!(app.world().resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.other.hotkeys, [None; SLOTS]);
     }
 }

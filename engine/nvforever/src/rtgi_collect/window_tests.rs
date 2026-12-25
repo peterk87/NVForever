@@ -15,7 +15,7 @@ use fnv_world::CELL_SIZE;
 use nvf_assets::texture::levels::{Drawn, ImageSource, Lost};
 use nvf_assets::{ModelCache, NifMaterial, TextureCache};
 use nvf_play::{DrawOnly, RefVisual};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 fn bounds(min: [f32; 3], max: [f32; 3]) -> Bounds {
     Bounds { min: Vec3::from(min), max: Vec3::from(max) }
@@ -362,7 +362,7 @@ fn a_window_scene_of_shapes_and_landscape() {
 }
 
 /// Heights by LAND record.
-struct Everywhere(std::collections::HashMap<u32, Vec<f32>>);
+struct Everywhere(bevy::platform::collections::HashMap<u32, Vec<f32>>);
 
 impl Files for Everywhere {
     type File = Vec<u8>;

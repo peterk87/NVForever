@@ -32,7 +32,7 @@
 //!   leg damage, god mode and its hook. A frame a mod's impulse moved the
 //!   rig counts no impact.
 
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 use bevy::prelude::*;
 use fnv_collide::Iso;

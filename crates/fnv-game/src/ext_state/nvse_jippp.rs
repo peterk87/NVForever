@@ -1,15 +1,15 @@
 //! The state `nvse_jippp` keeps in `Game`: plain data, apart from the functions that
 //! work on it (#9648).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// JIP PP LN's session state.
 #[derive(Debug, Default)]
 pub struct JipppState {
     /// The runtime node lists, by base form or reference.
-    pub nodes: HashMap<FormId, Vec<RuntimeNode>>,
+    pub nodes: FormMap<Vec<RuntimeNode>>,
     /// Base `WEAP` form whose `AttachModel` entries were last replayed onto `PLAYER_REF`,
     /// so swapping between two weapons that share an attachment NIF still tears down the
     /// previous weapon's instance (`mode = 2`) and spawns a fresh one (`mode = 3`) [design].

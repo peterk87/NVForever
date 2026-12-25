@@ -21,14 +21,19 @@ pub enum DeclType {
 
 impl DeclType {
     pub fn from_word(w: &str) -> Option<DeclType> {
-        Some(match w.to_ascii_lowercase().as_str() {
-            "short" | "int" | "long" => DeclType::Int,
-            "float" => DeclType::Float,
-            "ref" | "reference" => DeclType::Ref,
-            "string_var" => DeclType::String,
-            "array_var" => DeclType::Array,
-            _ => return None,
-        })
+        if w.eq_ignore_ascii_case("short") || w.eq_ignore_ascii_case("int") || w.eq_ignore_ascii_case("long") {
+            Some(DeclType::Int)
+        } else if w.eq_ignore_ascii_case("float") {
+            Some(DeclType::Float)
+        } else if w.eq_ignore_ascii_case("ref") || w.eq_ignore_ascii_case("reference") {
+            Some(DeclType::Ref)
+        } else if w.eq_ignore_ascii_case("string_var") {
+            Some(DeclType::String)
+        } else if w.eq_ignore_ascii_case("array_var") {
+            Some(DeclType::Array)
+        } else {
+            None
+        }
     }
 }
 
@@ -91,22 +96,27 @@ const MACRO_OPS: [&str; 9] = ["=", ":=", "+=", "-=", "*=", "/=", "%=", "|=", "&=
 
 /// A line of the extender's grammar, by its first words.
 fn extender(l: &Line) -> Option<Kw> {
+    // The keyword tokens belong to this temporary vector. Move the rest
+    // into the statement without copying each token and its string.
+    let tail = |n: usize| xtokens(&l.text).into_iter().skip(n).collect();
     let head = l.toks[0].text.to_ascii_lowercase();
     let second = l.toks.get(1).map(|t| t.text.to_ascii_lowercase());
     match (head.as_str(), second.as_deref()) {
-        ("let", _) => Some(Kw::Let(spaced_assign(xtokens(&l.text)[1..].to_vec()))),
-        ("if", Some("eval")) => Some(Kw::IfEval(xtokens(&l.text)[2..].to_vec())),
-        ("elseif", Some("eval")) => Some(Kw::ElseIfEval(xtokens(&l.text)[2..].to_vec())),
-        ("eval", Some(_)) => Some(Kw::Eval(xtokens(&l.text)[1..].to_vec())),
-        ("while", _) =>Some(Kw::While(xtokens(&l.text)[1..].to_vec())),
-        ("foreach", _) => Some(Kw::ForEach(xtokens(&l.text)[1..].to_vec())),
+        ("let", _) => Some(Kw::Let(spaced_assign(tail(1)))),
+        ("if", Some("eval")) => Some(Kw::IfEval(tail(2))),
+        ("elseif", Some("eval")) => Some(Kw::ElseIfEval(tail(2))),
+        ("eval", Some(_)) => Some(Kw::Eval(tail(1))),
+        ("while", _) => Some(Kw::While(tail(1))),
+        ("foreach", _) => Some(Kw::ForEach(tail(1))),
         ("loop", None) => Some(Kw::Loop),
         ("break", None) => Some(Kw::Break),
         ("label", _) => Some(Kw::Label(second.as_deref().and_then(|n| n.parse().ok()).unwrap_or(0))),
         ("goto", None) => Some(Kw::GoTo(0)),
         ("goto", Some(s)) if l.toks.len() == 2 && s.parse::<i32>().is_ok() => Some(Kw::GoTo(s.parse().unwrap_or(0))),
-        ("goto", _) => Some(Kw::GoToExpr(xtokens(&l.text)[1..].to_vec())),
+        ("goto", _) => Some(Kw::GoToExpr(tail(1))),
         ("continue", None) => Some(Kw::Continue),
+        // All operators accepted by the bare assignment macro contain '='.
+        _ if !l.text.contains('=') => None,
         _ => {
             let x = xtokens(&l.text);
             // The target may be subscripted (`aEvent["Count"] = …`, `Q.aItem[i] = 0`)
@@ -196,7 +206,7 @@ pub struct ParseError {
 pub fn statement(l: &Line) -> Result<Statement, ParseError> {
     let toks = &l.toks;
     let head = &toks[0];
-    let rest = toks[1..].to_vec();
+    let rest = &toks[1..];
     let err = |msg: &str| ParseError { line: l.no, msg: msg.to_string() };
     if head.kind == Kind::Word {
         if let Some(mut kw) = extender(l) {
@@ -223,8 +233,8 @@ pub fn statement(l: &Line) -> Result<Statement, ParseError> {
                 Kw::Begin { block: b.text.clone(), args: rest[1..].to_vec() }
             }
             "end" => Kw::End,
-            "if" => Kw::If(rest),
-            "elseif" => Kw::ElseIf(rest),
+            "if" => Kw::If(rest.to_vec()),
+            "elseif" => Kw::ElseIf(rest.to_vec()),
             "else" => Kw::Else,
             "endif" => Kw::EndIf,
             "return" => Kw::Return,
@@ -248,7 +258,7 @@ pub fn statement(l: &Line) -> Result<Statement, ParseError> {
                                 && eq.kind == XKind::Op
                                 && MACRO_OPS.contains(&eq.text.as_str()) =>
                         {
-                            Kw::Decl { ty, names: vec![x[1].text.clone()], init: Some(x[1..].to_vec()) }
+                            Kw::Decl { ty, names: vec![x[1].text.clone()], init: Some(x.into_iter().skip(1).collect()) }
                         }
                         _ => {
                             // A plain declaration names one variable (or comma-separated names);
@@ -324,7 +334,7 @@ pub fn inline_decls(x: &mut Vec<XTok>) -> Vec<(DeclType, String)> {
         let in_parens = i > 0
             && x[i - 1].kind == XKind::Open
             && matches!(x[i + 2].kind, XKind::Close | XKind::Op | XKind::LBracket);
-        match DeclType::from_word(&x[i].text.to_ascii_lowercase()) {
+        match DeclType::from_word(&x[i].text) {
             Some(ty)
                 if x[i].kind == XKind::Word
                     && x[i + 1].kind == XKind::Word
@@ -364,6 +374,20 @@ mod tests {
         assert_eq!(k[7], Kw::EndIf);
         assert!(matches!(&k[8], Kw::Call(t) if t[0].text == "r.Disable"));
         assert_eq!(k[9], Kw::End);
+    }
+
+    #[test]
+    fn extender_tails_keep_their_arguments_and_types() {
+        assert!(MACRO_OPS.iter().all(|op| op.contains('=')));
+        for op in MACRO_OPS {
+            let k = parse(&format!("a[0] {op} 3"));
+            assert!(matches!(&k[0], Kw::Let(t) if t[4].text == op && t[5].text == "3"));
+        }
+        let k = parse("iF eVal x == 1\nlet v : = 7\nsTrInG_VaR s = \"text\"\nFoo x\n");
+        assert!(matches!(&k[0], Kw::IfEval(t) if t.len() == 3 && t[0].text == "x"));
+        assert!(matches!(&k[1], Kw::Let(t) if t.len() == 3 && t[1].text == ":="));
+        assert!(matches!(&k[2], Kw::Decl { ty: DeclType::String, init: Some(t), .. } if t[0].text == "s" && t[2].text == "text"));
+        assert!(matches!(&k[3], Kw::Call(t) if t.len() == 2));
     }
 
     #[test]

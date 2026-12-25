@@ -198,7 +198,7 @@ pub struct Opaque3d {
 ///
 /// A batch set is a set of batches that can be multi-drawn together, if
 /// multi-draw is in use.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct Opaque3dBatchSetKey {
     /// The identifier of the render pipeline.
     pub pipeline: CachedRenderPipelineId,
@@ -222,6 +222,36 @@ pub struct Opaque3dBatchSetKey {
     /// Index of the slab that the lightmap resides in, if a lightmap is
     /// present.
     pub lightmap_slab: Option<NonMaxU32>,
+}
+
+impl PartialOrd for Opaque3dBatchSetKey {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Opaque3dBatchSetKey {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        // Group by material bind group before pipeline: rebinding a bindless
+        // material slab with hundreds of textures dominates wgpu-core pass
+        // recording, whereas switching pipelines with identical layouts is cheap.
+        (
+            self.draw_function,
+            self.material_bind_group_index,
+            self.lightmap_slab,
+            self.slabs.metadata_slab_id,
+            self.pipeline,
+            self.slabs,
+        )
+            .cmp(&(
+                other.draw_function,
+                other.material_bind_group_index,
+                other.lightmap_slab,
+                other.slabs.metadata_slab_id,
+                other.pipeline,
+                other.slabs,
+            ))
+    }
 }
 
 impl PhaseItemBatchSetKey for Opaque3dBatchSetKey {

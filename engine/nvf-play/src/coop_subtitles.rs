@@ -16,9 +16,13 @@ use bevy::prelude::*;
 
 pub struct CoopSubtitlesPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CoopSubtitlesSet;
+
 impl Plugin for CoopSubtitlesPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, learn_remote_lines.in_set(PlaySet::Ui).run_if(resource_exists::<ScriptState>).run_if(resource_exists::<ScriptHud>));
+        app.add_systems(Update, learn_remote_lines.in_set(PlaySet::Ui).in_set(CoopSubtitlesSet).run_if(resource_exists::<ScriptState>).run_if(resource_exists::<ScriptHud>));
+        nvf_assets::gate_set(app, Update, CoopSubtitlesSet, |p: Option<Res<crate::coop_progress::CoopProgress>>| p.is_none_or(|p| p.role != crate::coop_progress::Role::Solo));
     }
 }
 

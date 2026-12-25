@@ -23,8 +23,8 @@
 //!   `_SetInCode` poked [documented: scrollbar_vert.xml], as the wait menu's slider.
 
 use super::menus::Tiled;
+use bevy::platform::collections::HashMap;
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 /// A row key that can be indexed in one pass without changing the row models: most use
@@ -135,6 +135,74 @@ pub struct Wanted<'a, K> {
     pub name: &'a str,
 }
 
+/// Sorting a large inventory can reverse most of the old rows. Turn a
+/// permutation of unique keys into an in-order refresh. If either side has
+/// duplicates, or a key comes or goes, leave the original queue untouched.
+pub(super) fn align_reordered<K: Eq + std::hash::Hash + Clone>(rows: &mut Vec<RowTile<K>>, wanted: &[Wanted<'_, K>]) {
+    let n = rows.len();
+    if n < 384 || wanted.len() != n || [0, n / 2, n - 1].into_iter().all(|i| rows[i].key == *wanted[i].key) {
+        return;
+    }
+    let mut available = HashMap::with_capacity(n);
+    for row in rows.iter() {
+        if available.insert(&row.key, row).is_some() {
+            return;
+        }
+    }
+    let mut ordered = Vec::with_capacity(n);
+    for w in wanted {
+        let Some(row) = available.remove(w.key) else { return };
+        ordered.push(row.clone());
+    }
+    drop(available);
+    *rows = ordered;
+}
+
+/// The old rows by their key's hash: the first of each hash, and for each row the next one
+/// of its hash. Equal hashes are walked and compared by key, so collisions stay correct and
+/// no row allocates its own queue.
+struct RowIndex {
+    by_hash: HashMap<u64, usize>,
+    next_same: Vec<Option<usize>>,
+}
+
+impl RowIndex {
+    fn new<K: ReconcileKey>(had: &[Option<RowTile<K>>]) -> Self {
+        let mut index = Self { by_hash: HashMap::with_capacity(had.len()), next_same: vec![None; had.len()] };
+        for (at, row) in had.iter().enumerate().rev() {
+            if let Some(row) = row {
+                index.next_same[at] = index.by_hash.insert(row.key.reconcile_hash(), at);
+            }
+        }
+        index
+    }
+
+    /// The first row left in `had` that stands for `key`, taken out of the index.
+    fn take<K: ReconcileKey>(&mut self, had: &[Option<RowTile<K>>], key: &K) -> Option<usize> {
+        let hash = key.reconcile_hash();
+        let mut previous = None;
+        let mut cursor = self.by_hash.get(&hash).copied();
+        while let Some(at) = cursor {
+            let next = self.next_same[at];
+            if had[at].as_ref().is_some_and(|row| row.key == *key) {
+                match (previous, next) {
+                    (Some(prev), _) => self.next_same[prev] = next,
+                    (None, Some(next)) => {
+                        self.by_hash.insert(hash, next);
+                    }
+                    (None, None) => {
+                        self.by_hash.remove(&hash);
+                    }
+                }
+                return Some(at);
+            }
+            previous = Some(at);
+            cursor = next;
+        }
+        None
+    }
+}
+
 /// Make `rows` the rows `wanted`, in order: a tile already standing for a key stays that
 /// key's, so what a click queued earlier meant stays true; a key gone unloads its tile
 /// (the click on it is then on a dead tile), a new key gets a tile from `template` under
@@ -147,73 +215,63 @@ pub fn reconcile<K: ReconcileKey>(ui: &mut Ui, list: &str, template: &str, rows:
 pub(super) fn reconcile_at<K: ReconcileKey>(
     ui: &mut Ui, list: &str, template: &str, rows: &mut Vec<RowTile<K>>, wanted: &[Wanted<'_, K>], start: usize,
 ) -> bool {
-    // Steady frame: the same live rows in the same order need no index, allocation or
-    // template work, only their list positions kept in step.
-    if rows.len() == wanted.len() && rows.iter().zip(wanted).all(|(row, want)| row.key == *want.key && ui.is_live(row.tile)) {
-        for (i, row) in rows.iter().enumerate() {
-            ui.set_trait(row.tile, "listindex", Value::Num((start + i) as f64));
+    // Only descendants of this list are added and all removals come last.
+    // Even a wildcard or indexed path to the list keeps the same ancestors.
+    let mut parent = None;
+    // A live prefix already matches the first choices the queue would make.
+    // Keep it in place, including duplicates. Equal writes still get a serial.
+    let mut kept = 0;
+    for (row, want) in rows.iter().zip(wanted) {
+        if row.key != *want.key || !ui.is_live(row.tile) {
+            break;
+        }
+        ui.set_trait(row.tile, "listindex", Value::Num((start + kept) as f64));
+        kept += 1;
+    }
+    if kept == wanted.len() {
+        if rows.len() - kept >= 32 {
+            let ids: Vec<_> = rows.drain(kept..).map(|r| r.tile).collect();
+            ui.unload_rows(&ids);
+        } else {
+            for row in rows.drain(kept..) {
+                if ui.is_live(row.tile) {
+                    ui.unload_tile(row.tile);
+                }
+            }
         }
         return true;
     }
-    let mut had: Vec<Option<RowTile<K>>> = std::mem::take(rows).into_iter().filter(|r| ui.is_live(r.tile)).map(Some).collect();
-    // Head of each hash's FIFO chain; equal hashes are walked and compared by key, so
-    // collisions stay correct and no row allocates its own queue.
-    let mut next_same: Vec<Option<usize>> = vec![None; had.len()];
-    let mut by_hash: HashMap<u64, usize> = HashMap::with_capacity(had.len());
-    for index in (0..had.len()).rev() {
-        if let Some(row) = &had[index] {
-            let next = by_hash.insert(row.key.reconcile_hash(), index);
-            next_same[index] = next;
-        }
-    }
-    let list_id = find_or_resolve(ui, list);
-    let mem = fnv_ui::MemSource::default();
-    let mut compiled: Option<fnv_ui::CompiledTemplate> = None;
-    let mut compile_checked = false;
+    let mut had = if kept == 0 { std::mem::take(rows) } else { rows.split_off(kept) };
+    had.retain(|r| ui.is_live(r.tile));
+    let mut had: Vec<Option<RowTile<K>>> = had.into_iter().map(Some).collect();
+    // Most refreshes take the first remaining row: only the first one that does not has the
+    // rows indexed. Still take the first live match on ties.
+    let mut front = 0;
+    let mut index: Option<RowIndex> = None;
+    let mut batch = (wanted.len().saturating_sub(kept + had.len()) >= 8).then(fnv_ui::tree::CodeRows::default);
+    rows.reserve(wanted.len() - kept);
     let mut ok = true;
-    for (i, w) in wanted.iter().enumerate() {
-        let hash = w.key.reconcile_hash();
-        let mut existing = None;
-        let mut previous = None;
-        let mut cursor = by_hash.get(&hash).copied();
-        while let Some(at) = cursor {
-            if had[at].as_ref().is_some_and(|row| row.key == *w.key) {
-                let next = next_same[at];
-                match (previous, next) {
-                    (Some(prev), _) => next_same[prev] = next,
-                    (None, Some(next)) => {
-                        by_hash.insert(hash, next);
-                    }
-                    (None, None) => {
-                        by_hash.remove(&hash);
-                    }
-                }
-                existing = Some(at);
-                break;
-            }
-            previous = Some(at);
-            cursor = next_same[at];
+    for (i, w) in wanted.iter().enumerate().skip(kept) {
+        while had.get(front).is_some_and(Option::is_none) {
+            front += 1;
         }
+        let existing = match had.get(front) {
+            None => None,
+            Some(Some(row)) if row.key == *w.key => Some(front),
+            Some(_) => index.get_or_insert_with(|| RowIndex::new(&had)).take(&had, w.key),
+        };
         let row = match existing {
             Some(at) => had[at].take().expect("a queued row index is used once"),
             None => {
-                let Some(parent) = list_id else {
-                    ok = false;
-                    continue;
-                };
-                // Compile the row template once for this reconcile pass: every new row then
-                // clones its parsed traits and tile shape instead of re-walking the XML.
-                if !compile_checked {
-                    compile_checked = true;
-                    compiled = ui.compile_template_under(&mem, parent, template);
+                // The template's includes were spliced in when the file was read, so no
+                // files are needed to make a row (`super::menus::write_message`).
+                if parent.is_none() {
+                    parent = find_or_resolve(ui, list);
                 }
-                let made = match compiled.as_ref() {
-                    Some(compiled) => ui.add_compiled_template_under(parent, compiled, Some(w.name), fnv_ui::Origin::Code),
-                    // A template with a deferred include (rare) keeps the direct path, which
-                    // can still read its source.
-                    None => ui.add_code_tile_from_template_under(&mem, parent, template, Some(w.name)),
-                };
-                let Some(tile) = made else {
+                let Some(tile) = parent.and_then(|p| match &mut batch {
+                    Some(b) => b.add(ui, p, template, w.name),
+                    None => ui.add_code_tile_from_template_under(&fnv_ui::MemSource::default(), p, template, Some(w.name)),
+                }) else {
                     ok = false;
                     continue;
                 };
@@ -246,8 +304,9 @@ pub fn unclip_row_children(ui: &mut Ui, list: TileId, rows: impl IntoIterator<It
         if !ui.is_live(row) || !ui.tile(row).get("clips").is_some_and(Value::truthy) {
             continue;
         }
-        let children = ui.tile(row).children.clone();
-        for child in children {
+        // A trait write cannot add, remove or reorder the row's children.
+        for i in 0..ui.tile(row).children.len() {
+            let child = ui.tile(row).children[i];
             if ui.is_live(child) {
                 ui.write_changed(child, fnv_ui::input::OUTSIDE_CLIP, Value::Num(1.0));
             }
@@ -1268,6 +1327,89 @@ mod tests {
         assert_eq!(view.value, 0.0);
         settle_list(&mut ui, list, &rows, "ListItemText", &mut view, Some(9), 3, false, 1);
         assert!(view.value > 0.0);
+    }
+
+    #[test]
+    fn refresh_uses_the_first_live_duplicate_and_keeps_absolute_indices() {
+        let (mut ui, _) = menu();
+        let mut rows = Vec::new();
+        sync(&mut ui, &mut rows, &[3, 2, 3, 1, 3, 4]);
+        let ids: Vec<_> = rows.iter().map(|r| r.tile).collect();
+        ui.unload_tile(ids[0]);
+        let names = wanted(&[3, 1, 3, 2]);
+        let w: Vec<Wanted<'_, u32>> = names.iter().map(|(key, name)| Wanted { key, name }).collect();
+        assert!(reconcile_at(&mut ui, LIST, "T", &mut rows, &w, 17));
+        assert_eq!(rows.len(), 4);
+        for (i, old) in [2, 3, 4, 1].into_iter().enumerate() {
+            assert_eq!(rows[i].tile, ids[old]);
+            assert_eq!(ui.tile(ids[old]).get("listindex").map(Value::num), Some((17 + i) as f64));
+        }
+        assert!(!ui.is_live(ids[0]));
+        assert!(!ui.is_live(ids[5]));
+    }
+
+    #[test]
+    fn list_prefix_still_writes_serials_and_replaces_stale_duplicates() {
+        let (mut ui, _) = menu();
+        let mut rows = Vec::new();
+        sync(&mut ui, &mut rows, &[3, 3, 2, 1]);
+        let ids: Vec<_> = rows.iter().map(|r| r.tile).collect();
+        let previous = ui.trait_write_serial(ids[0], "listindex");
+        let count = ui.trait_write_counts();
+        sync(&mut ui, &mut rows, &[3, 3, 2, 1]);
+        assert_eq!(ui.trait_write_counts(), (count.0 + 4, count.1));
+        assert_ne!(ui.trait_write_serial(ids[0], "listindex"), previous);
+        ui.unload_tile(ids[1]);
+        let names = wanted(&[3, 1, 2, 3]);
+        let w: Vec<Wanted<'_, u32>> = names.iter().map(|(key, name)| Wanted { key, name }).collect();
+        assert!(reconcile_at(&mut ui, LIST, "T", &mut rows, &w, 13));
+        for (i, old) in [0, 3, 2].into_iter().enumerate() {
+            assert_eq!(rows[i].tile, ids[old]);
+            assert_eq!(ui.tile(ids[old]).get("listindex").map(Value::num), Some((13 + i) as f64));
+        }
+        assert!(!ids.contains(&rows[3].tile));
+        let last = rows[3].tile;
+        sync(&mut ui, &mut rows, &[3, 1]);
+        assert_eq!(rows[1].tile, ids[3]);
+        assert!(!ui.is_live(ids[2]) && !ui.is_live(last));
+        sync(&mut ui, &mut rows, &[]);
+        assert!(!ui.is_live(ids[0]) && !ui.is_live(ids[3]));
+    }
+
+    #[test]
+    fn large_row_reorder_keeps_tile_identity_and_leaves_ambiguous_matches_alone() {
+        let (mut ui, _) = menu();
+        let keys: Vec<u32> = (0..513).collect();
+        let mut rows = Vec::new();
+        sync(&mut ui, &mut rows, &keys);
+        let original = rows.clone();
+        let reversed: Vec<_> = keys.iter().copied().rev().collect();
+        let names = wanted(&reversed);
+        let w: Vec<Wanted<'_, u32>> = names.iter().map(|(key, name)| Wanted { key, name }).collect();
+        align_reordered(&mut rows, &w);
+        assert!(rows.iter().eq(original.iter().rev()));
+        let stale = rows[17].tile;
+        ui.unload_tile(stale);
+        assert!(reconcile_at(&mut ui, LIST, "T", &mut rows, &w, 8));
+        for (i, (row, old)) in rows.iter().zip(original.iter().rev()).enumerate() {
+            assert_eq!(row.key, old.key);
+            assert_eq!(row.tile == old.tile, i != 17);
+            assert_eq!(ui.tile(row.tile).get("listindex").map(Value::num), Some((8 + i) as f64));
+        }
+        for last in [512, 9999] {
+            let mut keys = reversed.clone();
+            *keys.last_mut().unwrap() = last;
+            let names = wanted(&keys);
+            let w: Vec<_> = names.iter().map(|(key, name)| Wanted { key, name }).collect();
+            let mut copy = original.clone();
+            align_reordered(&mut copy, &w);
+            assert_eq!(copy, original);
+        }
+        let mut doubled = original;
+        doubled[1].key = doubled[0].key;
+        let mut copy = doubled.clone();
+        align_reordered(&mut copy, &w);
+        assert_eq!(copy, doubled);
     }
 
     #[test]

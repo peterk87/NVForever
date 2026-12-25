@@ -61,7 +61,7 @@ use crate::audio_out::{stop_sound, AddAudioSource, Retiring, StopReason};
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use fnv_world::audio::{self, SoundMarker};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -137,7 +137,7 @@ pub struct Ambient {
     pub random_starts: u32,
     /// Region sounds played (REGN `RDSD`).
     pub region_played: u32,
-    sources_heard: std::collections::HashSet<u64>,
+    sources_heard: bevy::platform::collections::HashSet<u64>,
     /// Why the loops are held now (`None`: they play), for the log.
     held_why: Option<&'static str>,
     /// A scripted film with `muteAudio 0` plays and the loops go on under it.
@@ -703,7 +703,7 @@ impl Plugin for AmbientPlugin {
             // listener under water) and before its play, which plays the region sounds
             // asked for here in the same frame.
             .add_systems(Update, (play, region_sounds).chain().in_set(crate::sfx::SfxStep::Ambient))
-            .add_systems(Last, (release_files, report));
+            .add_systems(Last, (release_files, report.in_set(nvf_assets::ExitReportSet)));
     }
 }
 

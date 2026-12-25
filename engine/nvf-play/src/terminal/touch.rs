@@ -172,7 +172,7 @@ type SessionKey = (FormId, (u8, u32, Option<FormId>));
 pub(super) struct TouchState {
     session: Option<SessionKey>,
     gesture: Option<Gesture>,
-    contacts: std::collections::HashSet<u64>,
+    contacts: bevy::platform::collections::HashSet<u64>,
     suspended: bool,
     focused: Option<bool>,
     viewport: Option<(Entity, Vec2)>,

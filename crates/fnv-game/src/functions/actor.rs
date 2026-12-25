@@ -38,15 +38,20 @@ fn special(code: u16) -> Option<&'static str> {
 /// The names of the actor value codes 0–76 ([`fnv_script::table::AV_NAMES`]).
 pub use fnv_script::table::AV_NAMES;
 
-fn squash(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace() && *c != '_').flat_map(char::to_lowercase).collect()
+fn squash(s: &str) -> impl Iterator<Item = char> + '_ {
+    s.chars().filter(|c| !c.is_whitespace() && *c != '_').flat_map(char::to_lowercase)
+}
+
+/// Whether two names are the same but for case, spaces and `_`. Asked of each name of a
+/// list, for the player's weapon in every frame: most differ in the first letter.
+fn same_name(a: &str, b: &str) -> bool {
+    squash(a).eq(squash(b))
 }
 
 /// An actor value code from its xEdit name (`Perception Condition`), without regard to
 /// case and spaces.
 pub fn av_by_name(name: &str) -> Option<u16> {
-    let want = squash(name);
-    AV_NAMES.iter().position(|n| squash(n) == want).map(|i| i as u16)
+    AV_NAMES.iter().position(|n| same_name(n, name)).map(|i| i as u16)
 }
 
 use fnv_script::table::SCRIPT_AV_NAMES;
@@ -59,16 +64,15 @@ pub fn av_code(g: &Game, name: &str) -> Result<u16, String> {
     if let Ok(n) = name.parse::<u16>() {
         return Ok(n);
     }
-    let want = squash(name);
     if let Some(m) = g.data.table.enums.get("actor_value") {
-        if let Some((&c, _)) = m.iter().find(|(_, n)| squash(n) == want) {
+        if let Some((&c, _)) = m.iter().find(|(_, n)| same_name(n, name)) {
             return Ok(c);
         }
     }
-    if let Some((c, _)) = SCRIPT_AV_NAMES.iter().find(|(_, n)| squash(n) == want) {
+    if let Some((c, _)) = SCRIPT_AV_NAMES.iter().find(|(_, n)| same_name(n, name)) {
         return Ok(*c);
     }
-    AV_NAMES.iter().position(|n| squash(n) == want).map(|i| i as u16).ok_or_else(|| format!("no actor value named {name:?}"))
+    av_by_name(name).ok_or_else(|| format!("no actor value named {name:?}"))
 }
 
 /// While the host runs a guest's talk (Party mode) or a guest's companion line or command,
@@ -1004,7 +1008,7 @@ pub fn remove_from_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
 }
 
 /// A script changed `r`'s factions: the kept lists of them go ([`FactionKeep`]).
-fn forget_factions(g: &Game, r: FormId) {
+pub(crate) fn forget_factions(g: &Game, r: FormId) {
     for keep in keeps(g) {
         if let Ok(mut k) = keep.factions.write() {
             k.remove(&r);
@@ -1374,18 +1378,125 @@ pub fn factions_of(g: &Game, r: FormId) -> Vec<FormId> {
 /// threads at once (`Game::round_hostility`, #1799), and almost every ask is a read.
 #[derive(Debug, Default)]
 pub struct FactionKeep {
-    factions: std::sync::RwLock<std::collections::HashMap<FormId, Vec<FormId>>>,
-    relations: std::sync::RwLock<std::collections::HashMap<(FormId, FormId), i64>>,
+    factions: std::sync::RwLock<fnv_sim::form::FormMap<Vec<FormId>>>,
+    relations: std::sync::RwLock<fnv_sim::form::FormPairMap<i64>>,
+    /// `Game::reaction_to` per ordered pair, for actors neither of them frenzied, past
+    /// the teammate rules ([`kept_reaction`]); goes with the relations.
+    reactions: std::sync::RwLock<fnv_sim::form::FormPairMap<i64>>,
+    /// Whether an actor is frenzied, for the frame or round being run ([`frenzied_now`]).
+    frenzy: std::sync::RwLock<fnv_sim::form::FormMap<bool>>,
+    /// [`inputs_print`] when the lasting keep was last checked ([`keep_new_frame`]).
+    inputs: std::sync::atomic::AtomicU64,
 }
 
-/// The keep in use: the detection round's while one runs, else the combat AI frame's.
+/// `NVF_FACTION_KEEP_PERSIST` (local perf round 7, on unless `=0`): one keep lives as long
+/// as the game ([`Game::kept_factions`]) instead of one per detection round and combat AI
+/// frame. Everything that changes what it keeps already forgets it (scripts, crimes,
+/// [`forget_factions`] for a created or resurrected actor), so it is as current as a
+/// fresh one; kept across frames, a fight's pairs are worked out once instead of every
+/// frame [observed: 25-a-side battle, `reaction_to` 3.6% of main-thread samples with the
+/// per-frame keep, its pairs asked once a frame each].
+fn persist_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_FACTION_KEEP_PERSIST").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Entries the lasting keep holds before it starts again [our choice: a few MB].
+const PERSIST_MAX: usize = 1 << 18;
+
+/// Whether a detection round or a combat AI frame is running.
+fn in_round(g: &Game) -> bool {
+    g.detection_round.is_some() || g.faction_frame.is_some()
+}
+
+/// The keep in use while a detection round or a combat AI frame runs: the lasting one
+/// ([`persist_on`]), else the round's, else the frame's. Outside them nothing is kept, as
+/// before the lasting keep: a caller that changes factions or reactions directly (tests,
+/// tools) reads what it wrote.
 fn keep<'a>(g: &'a Game) -> Option<&'a FactionKeep> {
+    if persist_on() {
+        return in_round(g).then_some(&g.kept_factions);
+    }
     g.detection_round.as_ref().map(|round| &round.kept).or(g.faction_frame.as_ref())
+}
+
+/// A print of the inputs a lasting keep reads that can change outside the functions that
+/// forget it: the run-time faction reactions and the player's faction enemy flags. Both
+/// are small (run-time changes only).
+fn inputs_print(g: &Game) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    g.forms.faction_reactions.hash(&mut h);
+    g.player.enemy_of.hash(&mut h);
+    h.finish()
 }
 
 /// Every keep there is, for forgetting.
 fn keeps<'a>(g: &'a Game) -> impl Iterator<Item = &'a FactionKeep> {
-    g.detection_round.as_ref().map(|round| &round.kept).into_iter().chain(g.faction_frame.as_ref())
+    g.detection_round.as_ref().map(|round| &round.kept).into_iter().chain(g.faction_frame.as_ref()).chain(std::iter::once(&g.kept_factions))
+}
+
+/// A detection round or a combat AI frame begins: frenzy is read afresh (Aggression can
+/// change by effect or script with nothing told), and a lasting keep grown past
+/// [`PERSIST_MAX`] starts again.
+pub(crate) fn keep_new_frame(g: &Game) {
+    let k = &g.kept_factions;
+    if let Ok(mut f) = k.frenzy.write() {
+        f.clear();
+    }
+    if !persist_on() {
+        return;
+    }
+    // Reactions or enemy flags written past the forgetting functions: start again.
+    let print = inputs_print(g);
+    if k.inputs.swap(print, std::sync::atomic::Ordering::Relaxed) != print {
+        forget_all_factions(g);
+    }
+    let big = k.relations.read().map_or(0, |r| r.len()) + k.reactions.read().map_or(0, |r| r.len()) + k.factions.read().map_or(0, |r| r.len());
+    if big > PERSIST_MAX {
+        forget_all_factions(g);
+    }
+}
+
+/// Whether `a` is frenzied (`Game::is_frenzied`), read once per actor in a detection round
+/// or a combat AI frame while the keep lasts ([`persist_on`]), else afresh.
+pub(crate) fn frenzied_now(g: &Game, a: FormId) -> bool {
+    if !persist_on() || !in_round(g) {
+        return g.is_frenzied(a);
+    }
+    let k = &g.kept_factions;
+    if let Some(&v) = k.frenzy.read().ok().and_then(|f| f.get(&a).copied()).as_ref() {
+        return v;
+    }
+    let v = g.is_frenzied(a);
+    if let Ok(mut f) = k.frenzy.write() {
+        f.insert(a, v);
+    }
+    v
+}
+
+/// The kept `Game::reaction_to` of `a` towards `b` past its frenzy and teammate rules,
+/// when the keep lasts and has it.
+pub(crate) fn kept_reaction(g: &Game, a: FormId, b: FormId) -> Option<i64> {
+    if !persist_on() || !in_round(g) {
+        return None;
+    }
+    g.kept_factions.reactions.read().ok()?.get(&(a, b)).copied()
+}
+
+/// Keep `Game::reaction_to` of `a` towards `b` ([`kept_reaction`]).
+pub(crate) fn keep_reaction(g: &Game, a: FormId, b: FormId, v: i64) {
+    if !persist_on() || !in_round(g) {
+        return;
+    }
+    if let Ok(mut k) = g.kept_factions.reactions.write() {
+        k.insert((a, b), v);
+    }
+}
+
+/// Whether the lasting keep is on ([`persist_on`]).
+pub(crate) fn keep_persists() -> bool {
+    persist_on()
 }
 
 /// The actor base that supplies `r`'s factions (its template chain's "Factions" source).
@@ -1483,6 +1594,9 @@ pub fn faction_relation(g: &Game, r: FormId, o: FormId) -> i64 {
 pub fn forget_relations(g: &Game) {
     for keep in keeps(g) {
         if let Ok(mut k) = keep.relations.write() {
+            k.clear();
+        }
+        if let Ok(mut k) = keep.reactions.write() {
             k.clear();
         }
     }

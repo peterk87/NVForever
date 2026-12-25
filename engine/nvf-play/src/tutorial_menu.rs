@@ -392,9 +392,19 @@ struct Shown(Vec<Page>, usize, i32, Option<TmButton>, (i32, i32), bool, [String;
 
 pub struct TutorialMenuPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct TutorialMenuSet;
+
 impl Plugin for TutorialMenuPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<TutorialView>().add_message::<TutorialInput>().add_systems(Update, draw.in_set(PlaySet::Ui));
+        app.init_resource::<TutorialView>().add_message::<TutorialInput>().add_systems(Update, draw.in_set(PlaySet::Ui).in_set(TutorialMenuSet));
+        nvf_assets::gate_set(app, Update, TutorialMenuSet, |script: Option<Res<ScriptState>>, roots: Query<(), With<TutorialRoot>>| {
+            !roots.is_empty()
+                || script
+                    .as_deref()
+                    .and_then(|s| s.rt.as_ref())
+                    .is_some_and(|rt| rt.game.menu == Some(fnv_game::game::menus::TUTORIAL))
+        });
     }
 }
 

@@ -55,7 +55,7 @@ use nvf_assets::data::GameData;
 use nvf_assets::guard::guarded;
 use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// A wreck still moving this long after its parts fell is held at rest where it lies,
@@ -149,7 +149,7 @@ impl Plugin for WrecksPlugin {
         app.init_resource::<Wrecks>()
             .add_systems(Update, (fall, follow).chain().after(nvf_play::PlaySet::Physics))
             .add_systems(PostUpdate, script_drawn.after(bevy::transform::TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

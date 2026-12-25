@@ -1699,7 +1699,7 @@ impl Plugin for KillCamPlugin {
                     .before(bevy::camera::CameraUpdateSystems)
                     .run_if(resource_exists::<PhysState>),
             )
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         crate::settings::add_choice_list(
             app,
             crate::settings::Setting {

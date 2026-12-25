@@ -6,6 +6,7 @@
 use crate::data::ActorDef;
 use crate::game::Game;
 use fnv_sim::zones::LevelAt;
+use fnv_sim::form::FastFormPairHasher;
 use fnv_sim::FormId;
 use serde::Serialize;
 
@@ -23,12 +24,100 @@ pub enum LevelNews {
     Actor { actor: FormId, list: FormId, at: LevelAt, base: Option<FormId>, at_display: Option<FormId>, zone: Option<FormId> },
 }
 
+/// `NVF_TEMPLATE_CACHE` (local perf round 7, on unless `=0`): [`Game::runtime_template_source`]
+/// answers from a per-thread cache keyed by session list edits and runtime actor edits.
+pub(crate) fn template_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_TEMPLATE_CACHE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A fresh list-edit generation: unique over the process, so two games (or a game and
+/// its restored successor) never share cache entries.
+pub fn next_actor_lists_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TemplateKey {
+    base: FormId,
+    seed: FormId,
+    level: u16,
+    all_levels: bool,
+    /// The group's flag reader (`from_template`), by address: a different reader is a
+    /// different chain.
+    group: usize,
+}
+
+/// In two halves, for [`FastFormPairHasher`]: the actor, and what is mostly the same for all.
+impl std::hash::Hash for TemplateKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let rest = (self.group as u32).rotate_left(8) ^ (u32::from(self.level) << 1) ^ u32::from(self.all_levels);
+        state.write_u32(self.base.0.wrapping_add(rest));
+        state.write_u32(self.seed.0);
+    }
+}
+
+/// Entries a thread keeps before it starts again [our choice: a few MB at most].
+const TEMPLATE_CACHE_MAX: usize = 1 << 16;
+
+type Generation = (u64, u64);
+type Answers = std::collections::HashMap<TemplateKey, Option<FormId>, std::hash::BuildHasherDefault<FastFormPairHasher>>;
+
+/// Keep recent games separate so growth never copies answers from a
+/// previous game. Multiple active games can share a thread. A miss must
+/// still release the borrow before computing the answer.
+#[derive(Default)]
+struct TemplateCache {
+    tables: Vec<(Generation, Answers)>,
+}
+
+impl TemplateCache {
+    // Keep the most recently populated generation first. Swapping between
+    // games on hits only searches this short list and moves no tables.
+    fn get(&self, generation: Generation, key: &TemplateKey) -> Option<Option<FormId>> {
+        self.tables.iter().find(|(g, _)| *g == generation)?.1.get(key).copied()
+    }
+
+    fn insert(&mut self, generation: Generation, key: TemplateKey, answer: Option<FormId>) {
+        const KEEP: usize = 4;
+        if let Some(i) = self.tables.iter().position(|(g, _)| *g == generation) {
+            self.tables[..=i].rotate_right(1);
+        } else {
+            let entries = if self.tables.len() == KEEP {
+                let (_, mut oldest) = self.tables.pop().unwrap();
+                if oldest.capacity() > TEMPLATE_CACHE_MAX / KEEP {
+                    Answers::default()
+                } else {
+                    oldest.clear();
+                    oldest
+                }
+            } else {
+                Answers::default()
+            };
+            self.tables.insert(0, (generation, entries));
+        }
+        // The previous per-thread limit applies across the tables together.
+        if self.tables.iter().map(|(_, m)| m.len()).sum::<usize>() >= TEMPLATE_CACHE_MAX {
+            self.tables.truncate(1);
+            if self.tables[0].1.len() >= TEMPLATE_CACHE_MAX {
+                self.tables[0].1.clear();
+            }
+        }
+        self.tables[0].1.insert(key, answer);
+    }
+}
+
+thread_local! {
+    static TEMPLATE_CACHE: std::cell::RefCell<TemplateCache> = Default::default();
+}
+
 /// News kept untaken at most.
 const MAX_NEWS: usize = 4096;
 
 impl<'a> Game<'a> {
     /// The player's level as leveled lists read it.
-    fn list_player_level(&self) -> u16 {
+    pub(crate) fn list_player_level(&self) -> u16 {
         self.player_level().clamp(1.0, f64::from(u16::MAX)) as u16
     }
 
@@ -75,6 +164,11 @@ impl<'a> Game<'a> {
     /// leveled lists read at its level with its pick seed
     /// ([`crate::data::GameData::template_source_at`]).
     pub fn template_source(&self, base: FormId, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<(FormId, &'a ActorDef)> {
+        // Seed and level only affect leveled picks. An actor with no TPLT
+        // does not read either or call the group selector.
+        if let Some(d) = self.data.untemplated_actor(base) {
+            return Some((base, d));
+        }
         self.runtime_template_source(base, self.pick_seed(r), self.leveled_at(r), from_template)
     }
 
@@ -82,12 +176,41 @@ impl<'a> Game<'a> {
     /// and seed, rather than the script world's between-turn stand-in.
     pub fn runtime_template_source(&self, base: FormId, seed: FormId, at: LevelAt, from_template: fn(&ActorDef) -> bool) -> Option<(FormId, &'a ActorDef)> {
         let data: &'a crate::data::GameData = self.data;
-        data.template_source_at_with_pinned(base, seed, at, from_template, &|id| self.actor_list_override(id), self.pinned_actor_picks.get(&seed))
+        // An actor whose picks a save or a respawn holds has answers of its own.
+        let pinned = self.pinned_actor_picks.get(&seed);
+        if pinned.is_some() || !template_cache_on() {
+            return data.template_source_at_with_pinned(base, seed, at, from_template, &|id| self.actor_list_override(id), pinned);
+        }
+        // Runtime actor definitions and injections can change inside one game.
+        // Keep their revision separate from script list edits. Per-thread caching (the hostility
+        // rounds read it on the compute pool) lets a fight's thousands of reads per frame
+        // walk the leveled picks (a seeded ChaCha8 and the lists) once per actor.
+        let generation = (self.actor_lists_gen, data.runtime_actor_rev());
+        let key = TemplateKey {
+            base,
+            seed,
+            level: at.level,
+            all_levels: at.all_levels,
+            group: from_template as usize,
+        };
+        let hit = TEMPLATE_CACHE.with(|c| c.borrow().get(generation, &key));
+        let id = match hit {
+            Some(id) => id,
+            None => {
+                let id = data.template_source_at_with(base, seed, at, from_template, &|id| self.actor_list_override(id)).map(|(id, _)| id);
+                TEMPLATE_CACHE.with(|c| c.borrow_mut().insert(generation, key, id));
+                id
+            }
+        };
+        id.and_then(|id| data.actors.get(&id).map(|d| (id, d)))
     }
 
     /// Like [`Game::template_source`], returning only the resolved FormID so
     /// runtime-only overlay actors resolve cleanly without requiring a static borrow.
     pub fn template_source_id(&self, base: FormId, r: FormId, from_template: fn(&ActorDef) -> bool) -> Option<FormId> {
+        if self.data.untemplated_actor(base).is_some() {
+            return Some(base);
+        }
         self.runtime_template_source_id(base, self.pick_seed(r), self.leveled_at(r), from_template)
     }
 
@@ -115,18 +238,24 @@ impl<'a> Game<'a> {
     /// the session's SetActorBaseFlags overrides.
     pub fn runtime_minor_flags(&self, base: FormId, seed: FormId, at: LevelAt) -> crate::templates::MinorFlags {
         use crate::actor_values::acbs;
-        self.data
-            .template_source_resolved_at_with_pinned(base, seed, at, |d| d.template_model, &|id| self.actor_list_override(id), self.pinned_actor_picks.get(&seed))
-            .map_or(Default::default(), |(id, d)| {
-                let crea = &d.sig == b"CREA";
-                crate::templates::MinorFlags {
-                    not_pushable: self.acbs_flag(id, &d, acbs::NOT_PUSHABLE, |d| d.not_pushable),
-                    no_head_track: self.acbs_flag(id, &d, acbs::NO_HEAD_TRACK, |d| d.no_head_track),
-                    no_head: crea && self.acbs_flag(id, &d, acbs::NO_HEAD, |d| d.no_head),
-                    no_right_arm: crea && self.acbs_flag(id, &d, acbs::NO_RIGHT_ARM, |d| d.no_right_arm),
-                    no_left_arm: crea && self.acbs_flag(id, &d, acbs::NO_LEFT_ARM, |d| d.no_left_arm),
-                }
-            })
+        use std::borrow::Cow;
+        // Asked of every actor near the player in every frame; only an actor made at run
+        // time cannot be lent, so it is not among the kept answers.
+        let found = if self.data.only_authored_actors() {
+            self.runtime_template_source(base, seed, at, |d| d.template_model).map(|(id, d)| (id, Cow::Borrowed(d)))
+        } else {
+            self.data.template_source_resolved_at_with_pinned(base, seed, at, |d| d.template_model, &|id| self.actor_list_override(id), self.pinned_actor_picks.get(&seed))
+        };
+        found.map_or(Default::default(), |(id, d)| {
+            let crea = &d.sig == b"CREA";
+            crate::templates::MinorFlags {
+                not_pushable: self.acbs_flag(id, &d, acbs::NOT_PUSHABLE, |d| d.not_pushable),
+                no_head_track: self.acbs_flag(id, &d, acbs::NO_HEAD_TRACK, |d| d.no_head_track),
+                no_head: crea && self.acbs_flag(id, &d, acbs::NO_HEAD, |d| d.no_head),
+                no_right_arm: crea && self.acbs_flag(id, &d, acbs::NO_RIGHT_ARM, |d| d.no_right_arm),
+                no_left_arm: crea && self.acbs_flag(id, &d, acbs::NO_LEFT_ARM, |d| d.no_left_arm),
+            }
+        })
     }
 
     /// Whether actor `r` has ACBS Not Pushable (bit 27) as it runs now (its template chain
@@ -302,7 +431,7 @@ impl<'a> Game<'a> {
     }
 
     /// Pinned leveled actor picks keyed by actor pick seed.
-    pub fn pinned_actor_picks(&self) -> &std::collections::HashMap<FormId, crate::templates::ActorPicks> {
+    pub fn pinned_actor_picks(&self) -> &fnv_sim::form::FormMap<crate::templates::ActorPicks> {
         &self.pinned_actor_picks
     }
 
@@ -415,5 +544,47 @@ impl<'a> Game<'a> {
     /// The zone levels set and leveled actors fixed since the last call.
     pub fn take_level_news(&mut self) -> Vec<LevelNews> {
         std::mem::take(&mut self.level_news)
+    }
+}
+
+#[cfg(test)]
+mod template_cache_tests {
+    use super::*;
+
+    fn key(seed: u32) -> TemplateKey {
+        TemplateKey { base: FormId(42), seed: FormId(seed), level: 9, all_levels: false, group: 1 }
+    }
+
+    #[test]
+    fn template_answers_stay_with_their_game_and_runtime_overlay() {
+        let mut c = TemplateCache::default();
+        let key = key(14);
+        for gen in 1..=4 {
+            c.insert((gen, 7), key, Some(FormId(gen as u32)));
+        }
+        for gen in 1..=4 {
+            assert_eq!(c.get((gen, 7), &key), Some(Some(FormId(gen as u32))));
+            assert_eq!(c.get((gen, 8), &key), None);
+            assert_eq!(c.get((gen, 7), &TemplateKey { all_levels: true, ..key }), None);
+            assert_eq!(c.get((gen, 7), &TemplateKey { group: 2, ..key }), None);
+        }
+        c.insert((4, 8), key, None);
+        assert_eq!(c.get((1, 7), &key), None);
+        assert_eq!(c.get((4, 7), &key), Some(Some(FormId(4))));
+        assert_eq!(c.get((4, 8), &key), Some(None));
+    }
+
+    #[test]
+    fn template_tables_share_one_entry_limit() {
+        let mut c = TemplateCache::default();
+        for i in 0..(TEMPLATE_CACHE_MAX * 3 / 2) {
+            c.insert(((i % 4) as u64, 1), key(i as u32), None);
+            assert!(c.tables.iter().map(|(_, m)| m.len()).sum::<usize>() <= TEMPLATE_CACHE_MAX);
+        }
+        for i in 0..=TEMPLATE_CACHE_MAX {
+            c.insert((10, 2), key(i as u32), Some(FormId(123)));
+        }
+        assert_eq!(c.get((10, 2), &key(TEMPLATE_CACHE_MAX as u32)), Some(Some(FormId(123))));
+        assert!(c.tables.iter().map(|(_, m)| m.len()).sum::<usize>() <= TEMPLATE_CACHE_MAX);
     }
 }

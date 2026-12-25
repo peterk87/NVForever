@@ -218,7 +218,7 @@ mod tests {
         }
         assert_eq!((mix32(0), mix32(1)), (0, 0x6889_90c0));
         // No two of a corner's three hashes, nor a neighbour's, agree over a wide patch.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = bevy::platform::collections::HashSet::new();
         for x in -40..=40 {
             for y in -40..=40 {
                 for s in SALTS {

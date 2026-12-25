@@ -1172,14 +1172,12 @@ mod tests {
         app.add_plugins(crate::scope_view::ScopeViewPlugin);
         add_systems(&mut app);
         crate::haze::add_systems(&mut app);
-        app.world_mut().resource_scope(|world, mut schedules: Mut<bevy::ecs::schedule::Schedules>| {
-            let update = schedules.get_mut(Update).expect("Update");
-            update.initialize(world).expect("the Update schedule builds");
-            let names: Vec<String> = update.systems().expect("initialized").map(|(_, s)| s.name().to_string()).collect();
-            let at = |n: &str| names.iter().position(|s| s.ends_with(n)).unwrap_or_else(|| panic!("{n} not in {names:?}"));
-            assert!(at("aerial::update_aerial") < at("scope_view::lens_camera"), "{names:?}");
-            assert!(at("haze::update_haze") < at("scope_view::lens_camera"), "the haze's density restored first: {names:?}");
-        });
+        let mut update = app.world_mut().resource_mut::<bevy::ecs::schedule::Schedules>().remove(Update).expect("Update");
+        update.initialize(app.world_mut()).expect("the Update schedule builds");
+        let names: Vec<String> = update.systems().expect("initialized").map(|(_, s)| s.name().to_string()).collect();
+        let at = |n: &str| names.iter().position(|s| s.ends_with(n)).unwrap_or_else(|| panic!("{n} not in {names:?}"));
+        assert!(at("aerial::update_aerial") < at("scope_view::lens_camera"), "{names:?}");
+        assert!(at("haze::update_haze") < at("scope_view::lens_camera"), "the haze's density restored first: {names:?}");
     }
 
     #[test]

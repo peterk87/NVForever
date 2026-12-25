@@ -1330,7 +1330,7 @@ pub fn read_controls(
     let wheel = switches.is_none_or(|s| s.vanity_wheel);
     // The player's tweak: the wheel moves the camera only with Toggle View held [design: docs/design/tweaks.md].
     let wheel = wheel && !(tweaks.as_ref().is_some_and(|t| t.camera_wheel_needs_pov) && !input.pressed(Control::TogglePov));
-    if wheel && !input.wheel_consumed(scroll.delta.y) && c.third_person_view() && scroll.delta.y != 0.0 && !input.suppressed() && !input.hold.as_deref().is_some_and(|h| h.glance) && !crate::quick_loot::holds_input() && !vats.as_deref().is_some_and(|v| v.holds_view()) {
+    if wheel && !input.wheel_consumed(scroll.delta.y) && c.third_person_view() && scroll.delta.y != 0.0 && !c.wheel && !input.suppressed() && !input.hold.as_deref().is_some_and(|h| h.glance) && !crate::quick_loot::holds_input() && !vats.as_deref().is_some_and(|v| v.holds_view()) {
         c.distance = zoom(c.distance, scroll.delta.y);
     }
     // The player's tweak: drawing goes to first person, holstering to third [design: docs/design/tweaks.md].
@@ -1870,7 +1870,7 @@ pub(crate) fn add_aim_mode(app: &mut App) {
 /// only with it on: `settings_layout::NEEDS`) and its exit summary.
 pub(crate) fn add_detached_camera(app: &mut App) {
     use crate::settings::{add_choice_list, add_setting, ChoiceList, Setting, Slider};
-    app.init_resource::<DetachedCamera>().init_resource::<FreeTurn>().init_resource::<FreeTurnStats>().add_systems(Last, report_free_turn);
+    app.init_resource::<DetachedCamera>().init_resource::<FreeTurn>().init_resource::<FreeTurnStats>().add_systems(Last, report_free_turn.in_set(nvf_assets::ExitReportSet));
     let group = crate::pause::GROUP_MENUS;
     let switch = |key: &'static str, label: &'static str, note: &'static str, get: fn(&World) -> bool, set: fn(&mut World, bool)| Setting { key, group, label, note, switches: "", get, set, slider: None };
     add_setting(

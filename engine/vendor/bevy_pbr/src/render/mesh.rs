@@ -1829,6 +1829,8 @@ impl RenderMeshInstanceGpuPrepared {
             Entry::Vacant(vacant_entry) => {
                 // No, this is a new entity. Push its data on to the buffer.
                 current_uniform_index = current_input_buffer.add(self.mesh_input_uniform);
+                // NVForever: the culling's answers are by slot (nvf_hidden.rs).
+                current_input_buffer.nvf_note_owner(current_uniform_index, entity);
 
                 let new_instance = vacant_entry.insert(RenderMeshInstanceGpu {
                     shared: RenderMeshInstanceSharedFlatBlob::default(),
@@ -3593,6 +3595,10 @@ pub fn setup_morph_and_skinning_defs(
 
     let mut add_skin_data = || {
         shader_defs.push("SKINNED".into());
+        // NVForever: the skin matrices are relative to the mesh (render/skin.rs, NVF_ROOT_POSES).
+        if nvf_root_poses() {
+            shader_defs.push("NVF_SKIN_RELATIVE".into());
+        }
         vertex_attributes.push(Mesh::ATTRIBUTE_JOINT_INDEX.at_shader_location(offset));
         vertex_attributes.push(Mesh::ATTRIBUTE_JOINT_WEIGHT.at_shader_location(offset + 1));
     };
@@ -5480,6 +5486,7 @@ impl<P: PhaseItem> RenderCommand<P> for DrawMesh {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
     use core::sync::atomic::{AtomicU64, Ordering};
 
     use super::{AtomicU64ZeroBitIter, MeshPipelineKey};

@@ -228,9 +228,14 @@ impl Plugin for ArmEndPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ArmEnd>()
             .add_systems(Startup, spawn_blackout)
-            .add_systems(Update, (begin, hold, stand, step, react).chain().before(nvf_play::player::BodySet).before(crate::idles::drive))
+            .add_systems(Update, nvf_assets::gated((begin, hold, stand, step, react).chain(), ends).before(nvf_play::player::BodySet).before(crate::idles::drive))
             .add_systems(PostUpdate, (camera, blackout).chain().after(TransformSystems::Propagate).before(VisibilitySystems::UpdateFrusta));
     }
+}
+
+/// Whether a bout has just ended or its end is on.
+fn ends(st: Res<ArmEnd>, ended: Res<Messages<ArmEnded>>) -> bool {
+    st.phase != Phase::Off || !ended.is_empty()
 }
 
 fn spawn_blackout(mut commands: Commands) {

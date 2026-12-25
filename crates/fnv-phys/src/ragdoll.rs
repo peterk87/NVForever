@@ -246,6 +246,12 @@ const PARTED: f32 = 4.0;
 /// way [design, #8921: within 60 degrees].
 const SQUARELY: f32 = 0.5;
 
+/// How far behind the surface a body lies on the pivot it is drawn to must be for that
+/// surface to be what lies between the two, game units: more than a limb is pressed into
+/// a floor for a moment, less than the way through a board to a limb under it (the
+/// thinnest boards are 2 thick, and a limb's pivot is its radius off them) [design].
+const BEHIND: f32 = 3.0;
+
 /// How many joints each body is from the first, the trunk (`usize::MAX`: not joined to it).
 fn steps_from_trunk(data: &Ragdoll) -> Vec<usize> {
     let mut steps = vec![usize::MAX; data.bodies.len()];
@@ -957,7 +963,8 @@ impl PhysWorld {
     /// parted by more than [`PARTED`] now and at the last call, the body farther from the
     /// trunk (the first body) passes from now on through the fixed references that touch
     /// either of the two. What only holds one of them up stays solid, the floor they lie on,
-    /// unless it pushes the body away from the other or lies between the joint's two pivots.
+    /// unless the other's pivot is on its far side ([`BEHIND`]) and it pushes the body away
+    /// from there or lies between the joint's two pivots.
     /// The trunk itself never passes through anything. Returns how many
     /// bodies were newly freed of a reference. To be called every so often
     /// ([`calm::CALM_WINDOW`]), not every step: a blow parts a joint for a moment too.
@@ -983,7 +990,7 @@ impl PhysWorld {
                 continue;
             }
             // Each body is drawn along the gap to the other's pivot.
-            for (i, pull) in [(a, gap.dir.normalize_or_zero()), (b, -gap.dir.normalize_or_zero())] {
+            for (i, pull, to) in [(a, gap.dir.normalize_or_zero(), gap.point_at(1.0)), (b, -gap.dir.normalize_or_zero(), gap.origin)] {
                 let Some(body) = r.bodies[i].and_then(|h| self.w.bodies.get(h)) else { continue };
                 for &c in body.colliders() {
                     for pair in self.w.contact_pairs_with(c).filter(|p| p.has_any_active_contact()) {
@@ -993,11 +1000,20 @@ impl PhysWorld {
                             continue;
                         }
                         let Some(Owner::Ref { form_id: f, .. }) = Owner::decode(other.user_data) else { continue };
-                        // A manifold's normal points from the first collider to the second.
-                        let mut pushes = pair.manifolds().iter().filter(|m| !m.data.solver_contacts.is_empty()).map(|m| if first { -m.data.normal } else { m.data.normal });
-                        let against = pushes.clone().any(|p| p.dot(pull) < -SQUARELY);
-                        let holds_up = pushes.any(|p| p.z > SQUARELY);
-                        if against || !holds_up || other.shape().intersects_ray(other.position(), &gap, 1.0) {
+                        // A manifold's normal points from the first collider to the second; the
+                        // contact point on a fixed body is kept in the world.
+                        let mut pushes = pair.manifolds().iter().filter_map(|m| {
+                            let on = m.data.solver_contacts.first()?;
+                            Some(if first { (-m.data.normal, on.anchor2) } else { (m.data.normal, on.anchor1) })
+                        });
+                        // A floor under both bodies pushes up on one drawn down to the other,
+                        // or lies between the pivots by the little one is pressed into it; but
+                        // the pivot the body is drawn to is not under the floor: that holds
+                        // nothing apart.
+                        let mut behind = pushes.clone().filter(|(p, on)| (to - on).dot(*p) < -BEHIND * self.k);
+                        let holds_up = pushes.any(|(p, _)| p.z > SQUARELY);
+                        let between = || other.shape().intersects_ray(other.position(), &gap, 1.0);
+                        if !holds_up || behind.any(|(p, _)| p.dot(pull) < -SQUARELY || p.z > SQUARELY && between()) {
                             for one in [outer, i].into_iter().filter(|&i| i != 0).map(|i| (i as u16, f)) {
                                 if !r.through.contains(&one) && !freed.contains(&one) {
                                     freed.push(one);

@@ -105,6 +105,7 @@
 //!
 //! [`SfxSettings`] turns them off (`nvforever --no-sound`) and sets the volume.
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::player::Player;
 use crate::reverb::{Preset, Reverb, RoomSend};
 use crate::voice_filter::VoiceFilter;
@@ -116,7 +117,8 @@ use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
 use fnv_combat::fx::{FxForms, Sound, DEFAULT_ATTENUATION_CURVE};
 use fnv_combat::rng::SplitMix;
 use fnv_sim::FormId;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::num::NonZero;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -283,7 +285,7 @@ fn script_fades(mut commands: Commands, time: Res<Time>, mut fading: Query<(Enti
 /// Shares of their full volume for [`LoopSound`] loops, by SOUN (1 when not named): a
 /// module fading a loop it started sets its share here (`crate::heartbeat`).
 #[derive(Resource, Default, Debug)]
-pub struct LoopScale(pub HashMap<FormId, f32>);
+pub struct LoopScale(pub FormMap<f32>);
 
 /// A loop's full volume, read from its sink the first time [`loop_scales`] sees it.
 #[derive(Component)]
@@ -854,6 +856,53 @@ impl PanEase {
         Some(g)
     }
 
+    /// [`pan_frame`] for a block: the frames in `mono`, each mixed to one channel, muffled
+    /// and trimmed, then placed into `out` (left, right, …). The controls are read once for
+    /// the block. For a sound that is not fading to its stop.
+    fn block(&mut self, mono: &mut [Sample], pan: &Pan, filter: Option<&mut VoiceFilter>, out: &mut [Sample]) {
+        if let Some(f) = filter {
+            for m in mono.iter_mut() {
+                *m = f.run(*m);
+            }
+        }
+        // Each step is passed over while it leaves the samples as they are.
+        let (muffle, ease_ms) = pan.muffle_eased();
+        if muffle <= 0.0 && self.muffle.is_none_or(|k| k <= 0.0) {
+            self.muffle = Some(0.0);
+        } else {
+            for m in mono.iter_mut() {
+                *m = self.muffled(*m, muffle, ease_ms);
+            }
+        }
+        let (hz, ease_ms) = pan.lowpass_hz_eased();
+        if hz.is_none() {
+            self.sec_lp_hz = None;
+        } else {
+            for m in mono.iter_mut() {
+                *m = self.secondary_lowpass(*m, hz, ease_ms);
+            }
+        }
+        let (db, ease_ms) = pan.gain_db_eased();
+        if self.gain_db != 0.0 || db != 0.0 {
+            for m in mono.iter_mut() {
+                *m = self.gain_trim(*m, db, ease_ms);
+            }
+        }
+        let target = pan.get();
+        let mut frames = mono.iter().zip(out.as_chunks_mut::<2>().0);
+        while self.now != Some(target) {
+            let Some((m, o)) = frames.next() else { return };
+            let [l, r] = self.next(target);
+            o[0] = m * l;
+            o[1] = m * r;
+        }
+        let [l, r] = target;
+        for (m, o) in frames {
+            o[0] = m * l;
+            o[1] = m * r;
+        }
+    }
+
     /// The gains of the next frame, for `target`.
     fn next(&mut self, target: [f32; 2]) -> [f32; 2] {
         let now = match self.now {
@@ -892,6 +941,44 @@ fn pan_frame(frame: impl Iterator<Item = Sample>, channels: usize, pan: &Pan, ea
     let m = if fade_gain == 1.0 { m } else { m * fade_gain };
     let [l, r] = ease.next(pan.get());
     Some((m * l, m * r))
+}
+
+/// The frames a sound at a place is worked on at once ([`Source::fill`]).
+const PAN_BLOCK: usize = 256;
+
+/// Frames of `channels` samples each mixed to one, as [`pan_frame`] does: a last frame cut
+/// short counts the samples it has.
+fn mixed_to_one(frames: &[Sample], channels: usize, mono: &mut [Sample]) {
+    match channels {
+        1 => {
+            for (m, s) in mono.iter_mut().zip(frames) {
+                *m = 0.0 + s;
+            }
+        }
+        _ => {
+            for (m, frame) in mono.iter_mut().zip(frames.chunks(channels)) {
+                let mut sum = 0.0;
+                for s in frame {
+                    sum += s;
+                }
+                *m = sum / channels as f32;
+            }
+        }
+    }
+}
+
+/// [`with_reverb_live`] for a block of frames in place.
+fn block_with_reverb(frames: &mut [Sample], reverb: &mut Reverb, pan: Option<&Pan>, ease: &mut PanEase) {
+    let own = reverb.initial_send();
+    let (target, ease_ms) = pan.map_or((None, 0), Pan::send_eased);
+    if target.is_none() {
+        if pan.is_some() {
+            ease.send = None;
+        }
+        reverb.process_block(frames, || own);
+        return;
+    }
+    reverb.process_block(frames, || Reverb::live(ease.live_send(target, ease_ms, own).unwrap_or(own), own));
 }
 
 /// Another module's sound played at a place: its source, mixed to one channel and
@@ -953,7 +1040,10 @@ fn with_reverb_live(
             if let Some(p) = pan {
                 let (target_send, ease_ms) = p.send_eased();
                 if let Some(live) = ease.live_send(target_send, ease_ms, rv.initial_send()) {
-                    return Some(rv.process_with_send(l, r, live));
+                    let send = Reverb::live(live, rv.initial_send());
+                    let mut frame = [l, r];
+                    rv.process_block(&mut frame, || send);
+                    return Some((frame[0], frame[1]));
                 }
             }
             Some(rv.process(l, r))
@@ -970,6 +1060,47 @@ fn with_reverb_live(
 }
 
 impl<S: Source> Source for PanDecoder<S> {
+    fn fill(&mut self, out: &mut [Sample]) -> usize {
+        let mut n = 0;
+        while n < out.len() {
+            let mut input = [0.0; 2 * PAN_BLOCK];
+            let channels = (self.input.channels().get() as usize).max(1);
+            // Not past the end of a span, after which there may be another number of channels.
+            let span = self.input.current_span_len().filter(|&left| left > 0).map_or(usize::MAX, |left| left / channels);
+            let frames = ((out.len() - n) / 2).min(PAN_BLOCK).min(input.len() / channels).min(span);
+            // The other half of a frame begun, and a sound fading to its stop: one by one.
+            if frames == 0 || self.right.is_some() || self.pan.fade_stop_ms() > 0 {
+                match self.next() {
+                    Some(s) => out[n] = s,
+                    None => return n,
+                }
+                n += 1;
+                continue;
+            }
+            let got = self.input.fill(&mut input[..frames * channels]);
+            let made = got.div_ceil(channels);
+            let mut mono = [0.0; PAN_BLOCK];
+            mixed_to_one(&input[..got], channels, &mut mono[..made]);
+            let (now, rest) = out[n..n + 2 * frames].split_at_mut(2 * made);
+            if made > 0 {
+                self.ease.block(&mut mono[..made], &self.pan, self.filter.as_mut(), now);
+                if let Some(rv) = &mut self.reverb {
+                    block_with_reverb(now, rv, Some(&self.pan), &mut self.ease);
+                }
+            }
+            n += 2 * made;
+            if made < frames {
+                // The input has ended: the reverb's tail, if it has one.
+                let tail = self.reverb.as_mut().map_or(0, |rv| rv.tail_block(rest));
+                n += 2 * tail;
+                if made + tail < frames {
+                    return n;
+                }
+            }
+        }
+        n
+    }
+
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -1102,6 +1233,19 @@ impl PcmDecoder {
         }
     }
 
+    /// The samples from here to the end of the file, or to where a looping playing goes
+    /// round.
+    fn ahead(&mut self) -> &[Sample] {
+        self.wrap();
+        let c = self.sound.channels.max(1) as usize;
+        let len = self.sound.samples.len();
+        let end = match self.sound.loop_region.unwrap_or((0, len / c)) {
+            (start, end) if self.sound.looped && end > start => len.min(end * c),
+            _ => len,
+        };
+        self.sound.samples.get(self.at..end).unwrap_or(&[])
+    }
+
     /// The next frame as a stereo pair (panned, or a mono sound on both ears, or the
     /// first two channels); `None` at the end.
     fn stereo_frame(&mut self) -> Option<(Sample, Sample)> {
@@ -1138,6 +1282,69 @@ impl Iterator for PcmDecoder {
 }
 
 impl Source for PcmDecoder {
+    fn fill(&mut self, out: &mut [Sample]) -> usize {
+        let mut n = 0;
+        if self.sound.pan.is_none() && self.reverb.is_none() {
+            while n < out.len() {
+                let ahead = self.ahead();
+                let got = ahead.len().min(out.len() - n);
+                if got == 0 {
+                    break;
+                }
+                out[n..n + got].copy_from_slice(&ahead[..got]);
+                self.at += got;
+                n += got;
+            }
+            return n;
+        }
+        let channels = self.sound.channels.max(1) as usize;
+        while n < out.len() {
+            let frames = ((out.len() - n) / 2).min(PAN_BLOCK);
+            // The other half of a frame begun, and a sound fading to its stop: one by one.
+            if frames == 0 || self.right.is_some() || self.sound.pan.as_ref().is_some_and(|p| p.fade_stop_ms() > 0) {
+                match self.next() {
+                    Some(s) => out[n] = s,
+                    None => return n,
+                }
+                n += 1;
+                continue;
+            }
+            let panned = self.sound.pan.is_some();
+            let ahead = self.ahead();
+            let made = (ahead.len() / channels).min(frames);
+            if made == 0 {
+                // The sound has ended: the reverb's tail, if it has one.
+                let tail = self.reverb.as_mut().map_or(0, |rv| rv.tail_block(&mut out[n..n + 2 * frames]));
+                n += 2 * tail;
+                if tail < frames {
+                    return n;
+                }
+                continue;
+            }
+            let ahead = &ahead[..made * channels];
+            let now = &mut out[n..n + 2 * made];
+            let mut mono = [0.0; PAN_BLOCK];
+            if panned {
+                mixed_to_one(ahead, channels, &mut mono[..made]);
+            } else {
+                // A mono sound on both ears, or the first two channels.
+                for (o, frame) in now.as_chunks_mut::<2>().0.iter_mut().zip(ahead.chunks_exact(channels)) {
+                    o[0] = frame[0];
+                    o[1] = if channels == 1 { frame[0] } else { frame[1] };
+                }
+            }
+            self.at += made * channels;
+            if let Some(pan) = &self.sound.pan {
+                self.ease.block(&mut mono[..made], pan, None, now);
+            }
+            if let Some(rv) = &mut self.reverb {
+                block_with_reverb(now, rv, self.sound.pan.as_ref(), &mut self.ease);
+            }
+            n += 2 * made;
+        }
+        n
+    }
+
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -1398,7 +1605,7 @@ pub struct Sfx {
     /// Sounds a module places itself though their record is 2D (an interface sound given
     /// a direction, `crate::world_marks`' ping): panned toward their place, at their
     /// record's level at any distance [design].
-    pub placed_2d: std::collections::HashSet<FormId>,
+    pub placed_2d: FormSet,
     /// One-shots played at a place since [`crate::sound_cover`] last took them: their gain
     /// at the listener (no effects volume), distance and seconds.
     pub cover_notes: Vec<(f32, f32, f32)>,
@@ -1415,7 +1622,7 @@ pub struct Sfx {
     pub failed: u32,
     /// [`LoopScale`] as [`play`] last read it: a [`LoopSound`] loop starts at its share, so
     /// one faded in from silence (`crate::heartbeat`) does not sound whole for its first frame.
-    loop_start: HashMap<FormId, f32>,
+    loop_start: FormMap<f32>,
     /// The listener's reverb environment now ([`crate::reverb::RoomReverb`] keeps it),
     /// and how many sounds were played through one.
     pub room_reverb: Option<Arc<Preset>>,
@@ -1442,7 +1649,7 @@ pub struct Sfx {
     /// the most slots taken at once, and how many one-shots were not started because
     /// [`MAX_VOICES`] or [`MAX_SAME`] were playing.
     voices: usize,
-    same: HashMap<FormId, Vec<Slot>>,
+    same: FormMap<Vec<Slot>>,
     pending: Vec<Replacement>,
     /// The start number of the next one-shot ([`OneShot`]), so the oldest is known.
     next_voice: u64,
@@ -1467,14 +1674,14 @@ pub struct Sfx {
     pub replacements_silenced: u32,
     pub taken_at_once: u32,
     /// Per SOUN: one-shots started, those started over its oldest voice, refused.
-    per_sound: HashMap<FormId, [u32; 3]>,
+    per_sound: FormMap<[u32; 3]>,
     /// Decoded files nothing plays, and when each was first seen so ([`release_files`]).
     unused: nvf_assets::release::Unused<String>,
     /// Real seconds of the last [`release_files`] sweep, and the files it has let go of.
     swept_at: f64,
     pub files_released: u64,
     /// The files of the sounds made for files ([`ScriptSounds::paths`]), by their id.
-    path_files: HashMap<FormId, String>,
+    path_files: FormMap<String>,
     /// Synthetic SOUN FormIDs allocated for kNVSE `SoundPath:` keys ([`PlaySoundPath`]),
     /// by normalized path relative to `Data\Sound\`.
     anim_path_ids: HashMap<String, FormId>,
@@ -1499,7 +1706,7 @@ impl Sfx {
     pub fn new(forms: FxForms) -> Sfx {
         Sfx {
             forms,
-            loop_start: HashMap::new(),
+            loop_start: Default::default(),
             files: HashMap::new(),
             decoding: Vec::new(),
             folders: HashMap::new(),
@@ -1528,7 +1735,7 @@ impl Sfx {
             deepest: 0.0,
             flat_2d: 0,
             voices: 0,
-            same: HashMap::new(),
+            same: Default::default(),
             pending: Vec::new(),
             next_voice: 0,
             most_voices: 0,
@@ -1541,11 +1748,12 @@ impl Sfx {
             replacements_expired: 0,
             replacements_silenced: 0,
             taken_at_once: 0,
-            per_sound: HashMap::new(),
+            per_sound: Default::default(),
             unused: nvf_assets::release::Unused::default(),
-            swept_at: 0.0,
+            // Its own phase among the cache sweeps (`nvf_assets::release::sweep_tick`).
+            swept_at: 0.2,
             files_released: 0,
-            path_files: HashMap::new(),
+            path_files: Default::default(),
             anim_path_ids: HashMap::new(),
             next_anim_path: 0,
             fades_in: HashMap::new(),
@@ -1907,7 +2115,7 @@ fn folder_of(path: &str) -> Option<String> {
 
 /// The `.wav` and `.ogg` files directly in a folder, sorted.
 fn list_folder(vfs: &fnv_vfs::Vfs, folder: &str) -> Vec<String> {
-    vfs.paths(|p| p.starts_with(folder) && is_sound_file(p) && !p[folder.len()..].contains('\\'))
+    vfs.paths_under(folder, |p| is_sound_file(p) && !p[folder.len()..].contains('\\'))
 }
 
 /// `paths` (sound files) by the folder each is directly in, each folder's sorted: what
@@ -3193,7 +3401,7 @@ impl Plugin for SfxPlugin {
             .add_systems(Update, (listener_submerged, prepare).chain().in_set(SfxStep::Prepare))
             .init_resource::<LoopScale>()
             .add_systems(Update, (play, pan_sounds, script_fades, loop_scales).chain().in_set(SfxStep::Play))
-            .add_systems(Last, (release_files, report));
+            .add_systems(Last, (release_files, report.in_set(nvf_assets::ExitReportSet)));
         add_late_start(app);
         crate::reverb::build(app);
         crate::occlusion::build(app);
@@ -3384,6 +3592,7 @@ mod tests {
         // under `Panned`): a constant 1, so each frame plays its gains as they are.
         let pcm_pan = Pan::new([1.0, 0.3]);
         let other_pan = Pan::new([1.0, 0.3]);
+        #[allow(clippy::type_complexity)]
         let decoders: Vec<(&str, Pan, Box<dyn Iterator<Item = Sample>>)> = vec![
             ("pcm", pcm_pan.clone(), Box::new(ones(Some(pcm_pan)).decoder())),
             ("panned", other_pan.clone(), Box::new(Panned::new(ones(None), other_pan).decoder())),
@@ -3449,6 +3658,7 @@ mod tests {
         let pcm_pan = Pan::new([1.0, 1.0]);
         let other_pan = Pan::new([1.0, 1.0]);
         let plain = PcmSound { samples: samples.clone().into(), channels: 1, rate: RATE, pan: None, reverb: None, loop_region: None, looped: false };
+        #[allow(clippy::type_complexity)]
         let decoders: Vec<(&str, Pan, Box<dyn Iterator<Item = Sample>>)> = vec![
             ("pcm", pcm_pan.clone(), Box::new(PcmSound { pan: Some(pcm_pan.clone()), ..plain.clone() }.decoder())),
             ("panned", other_pan.clone(), Box::new(Panned::new(plain.clone(), other_pan).decoder())),

@@ -45,7 +45,7 @@ use nvf_assets::model::{ModelCtx, Rig};
 use nvf_assets::nif_material::NifMaterial;
 use nvf_play::blackjack::{BlackjackScreen, BlackjackView, Shown, Session};
 use nvf_play::pause::AidTime;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub const DEALER_MODEL: &str = "meshes\\terminals\\nv_blackjack\\nv_blackjack-dealer.nif";
 pub const HAND_MODELS: [&str; 2] = ["meshes\\terminals\\nv_blackjack\\nv_blackjack-hand1.nif", "meshes\\terminals\\nv_blackjack\\nv_blackjack-hand2.nif"];
@@ -85,9 +85,18 @@ const CARD_SPREAD: f32 = 1.5;
 const STACK_MAX: u32 = 20;
 pub struct BlackjackViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct BlackjackViewSet;
+
 impl Plugin for BlackjackViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync));
+        app.add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(BlackjackViewSet));
+        nvf_assets::gate_set(app, Update, BlackjackViewSet, |s: Option<Res<BlackjackScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 
@@ -477,7 +486,8 @@ fn build(commands: &mut Commands, s: &Session, models: &mut ModelCtx, window: &Q
         return true;
     }
     let size = window.single().map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
-    let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = models.images.add(image);
     let to = |p: Vec3| PLACE + nvf_play::space::to_bevy(p.to_array());

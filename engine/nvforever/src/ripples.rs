@@ -33,7 +33,7 @@ use bevy::render::texture::GpuImage;
 use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems};
 use fnv_world::cell_of;
 use fnv_world::sky::{RippleParams, Water};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Grid cells per side.
 pub const N: usize = 256;

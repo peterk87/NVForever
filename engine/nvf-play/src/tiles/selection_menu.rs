@@ -10,7 +10,7 @@ use crate::chargen::TileAct;
 use bevy::prelude::{info, warn, Res, ResMut, Resource};
 use fnv_sim::FormId;
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 #[derive(Clone, Copy)]
 pub(super) struct Paths {
@@ -322,10 +322,10 @@ pub fn write<const CODE: u16>(ui: &mut Ui, s: &Snapshot, st: &mut SelectionTiles
         }
         if CODE == fnv_game::game::menus::TAG_SKILLS {
             let Some(value) = list::child(ui, row.tile, super::tag_menu::ROW_VALUE) else { return false };
-            ui.set_trait(value, "string", Value::Str(shown.value.clone().unwrap_or_default()));
+            ui.set_trait_str(value, "string", shown.value.as_deref().unwrap_or_default());
         }
         ui.set_trait(row.tile, "id", Value::Num(ROW_ID));
-        ui.set_trait(row.tile, "string", Value::Str(shown.name.clone()));
+        ui.set_trait_str(row.tile, "string", &shown.name);
         ui.set_trait(row.tile, "_selected", flag(shown.taken));
         ui.set_trait(
             row.tile,
@@ -992,18 +992,7 @@ pub fn mark_tiles<const CODE: u16>(ui: &mut Ui) {
     let Some(menu) = ui.menu(TRAIT_MENU) else {
         return;
     };
-    fnv_ui::input::mark_clip_windows(ui, menu);
-    let mut stack = vec![menu];
-    while let Some(t) = stack.pop() {
-        if !ui.is_live(t) {
-            continue;
-        }
-        let tile = ui.tile(t);
-        stack.extend(tile.children.iter().copied());
-        if !tile.get(OWN_ALPHA).is_some_and(Value::truthy) {
-            ui.set_trait(t, OWN_ALPHA, Value::Num(1.0));
-        }
-    }
+    fnv_ui::input::mark_windows_and_tiles(ui, menu, Some(OWN_ALPHA));
     set(
         ui,
         &format!("{LIST}/{}", list::HIGHLIGHT),

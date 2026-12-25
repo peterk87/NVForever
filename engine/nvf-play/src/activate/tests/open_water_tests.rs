@@ -99,3 +99,18 @@ fn water_at_the_feet_is_in_reach_across_the_ground() {
     assert_eq!((t.form_id, &t.action), (WATER, &Action::Drink));
     assert!((t.distance - 110.0 * std::f32::consts::SQRT_2).abs() < 0.01, "{}", t.distance);
 }
+
+/// A chest on the bottom under the crosshair is opened from above the surface (the
+/// Magnetohydraulics Complex's footlockers); something with no prompt leaves the drink.
+#[test]
+fn a_container_under_the_surface_keeps_the_crosshair() {
+    let sunk = |form_id: u32| {
+        let mut a = over_water(WATER);
+        let pose = RefPose { form_id, position: [85.0, 100.0, 10.0], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 };
+        a.world_mut().resource_mut::<PhysState>().world.add_ref(&pose, &[boxed(10.0)]);
+        a.update();
+        target(&a)
+    };
+    assert_eq!(sunk(CHEST_REF), Some((CHEST_REF, Source::Collision)));
+    assert_eq!(sunk(0x9999), Some((WATER, Source::Water)));
+}

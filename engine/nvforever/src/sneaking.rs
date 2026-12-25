@@ -36,7 +36,7 @@ impl Plugin for SneakingPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<SneakStats>()
             .add_systems(Update, crouch.after(nvf_play::PlaySet::Scripts).before(crate::locomotion::walk_test))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

@@ -6,7 +6,7 @@ use fnv_sim::refs::PlacedRef;
 use fnv_sim::settings::Setting;
 use fnv_sim::zones::LevelAt;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 const ZONE_A: FormId = FormId(0x50);
 const ZONE_B: FormId = FormId(0x51);

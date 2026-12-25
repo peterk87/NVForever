@@ -24,7 +24,7 @@ use nvf_assets::model::{DoorClips, PreparedModel};
 use nvf_play::doors::{initial_open, DoorTiming, Doors};
 use nvf_play::seamless::{SeamlessSettings, Staged};
 use nvf_play::sim::SimState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// How far a load door stands ajar at progress 1, swinging as one piece

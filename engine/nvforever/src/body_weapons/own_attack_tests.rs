@@ -15,7 +15,7 @@ use fnv_game::combat_group::OutOfReach;
 use fnv_game::detection::{Band, Detection};
 use nvf_play::combat::{ActorFire, ActorStrike, Combat};
 use nvf_play::player::Player;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 const BEAST: FormId = FormId(0x801);
 const BASE: u32 = 0x802;

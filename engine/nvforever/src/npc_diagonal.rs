@@ -52,7 +52,7 @@ use bevy::transform::TransformSystems;
 use fnv_actor::locomotion::{Move, STAND_SPEED};
 use fnv_sim::FormId;
 use nvf_assets::actor::PreparedSkeleton;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 /// The most the lower body turns either way, radians: 40°, as the player's diagonal turn
@@ -191,7 +191,7 @@ impl Plugin for NpcDiagonalPlugin {
             .init_resource::<NpcDiagonalStats>()
             .add_systems(Update, (attach, turn).chain().after(crate::locomotion::drive).before(crate::head_look::track))
             .add_systems(PostUpdate, measure.after(TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -374,7 +374,15 @@ fn give_back(nodes: &[Entity], legs: &LegRig, written: &mut [Option<(Quat, Quat)
 type Mover = (&'static ActorRig, &'static Locomotion, &'static InheritedVisibility, Has<Dying>, Has<Corpse>, Has<OnFurniture>, Option<&'static Name>, &'static mut NpcDiagonal);
 
 /// Ease every turning actor's lower body toward its travel and pose it (the module notes).
-pub(crate) fn turn(time: Res<Time>, settings: Res<NpcDiagonalSettings>, mut stats: ResMut<NpcDiagonalStats>, mut actors: Query<Mover>, mut transforms: Query<&mut Transform>, mut said: Local<Option<bool>>) {
+pub(crate) fn turn(
+    time: Res<Time>,
+    settings: Res<NpcDiagonalSettings>,
+    mut stats: ResMut<NpcDiagonalStats>,
+    mut actors: Query<Mover>,
+    mut transforms: Query<&mut Transform>,
+    mut said: Local<Option<bool>>,
+    lod_skipped: Option<Res<crate::locomotion::AnimLodSkipped>>,
+) {
     let t0 = std::time::Instant::now();
     let (dt, now, on) = (time.delta_secs(), time.elapsed_secs(), settings.on);
     if *said != Some(on) {
@@ -391,6 +399,9 @@ pub(crate) fn turn(time: Res<Time>, settings: Res<NpcDiagonalSettings>, mut stat
             // clip has the bones now; give back what was written over them first.
             give_back(&rig.nodes, legs, &mut st.written, &mut transforms);
             (st.turn, st.said_at, st.sliding) = (0.0, None, None);
+            continue;
+        }
+        if lod_skipped.as_deref().is_some_and(|s| s.contains(rig.reference)) {
             continue;
         }
         let grounded = !lo.in_air && !lo.swimming && lo.jump_clip().is_none();

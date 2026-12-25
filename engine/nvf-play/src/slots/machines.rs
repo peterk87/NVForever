@@ -2,11 +2,11 @@
 //! [`super::Session::machine`]. nvforever `slots_view.rs` turns the reels on the machine
 //! in the world, so a passer-by sees the same spin and result as the player at it.
 
+use fnv_sim::form::FormMap;
 use super::{reel_positions, Phase, SlotsScreen};
 use bevy::prelude::*;
 use fnv_game::slots::{self as rules, REELS};
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// A machine in use and where its reels are.
 #[derive(Debug, Clone, PartialEq)]
@@ -44,7 +44,7 @@ impl MachineSpin {
 
 /// The machines in use, by placed reference.
 #[derive(Resource, Default, Debug)]
-pub struct SlotMachines(pub HashMap<FormId, MachineSpin>);
+pub struct SlotMachines(pub FormMap<MachineSpin>);
 
 /// Keep [`SlotMachines`]: this player's machine from the open menu.
 pub fn track(screen: Res<SlotsScreen>, mut machines: ResMut<SlotMachines>) {

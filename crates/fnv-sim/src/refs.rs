@@ -292,9 +292,11 @@ pub struct PlacedRefs {
     hot: std::sync::OnceLock<Vec<PlacedHot>>,
     /// [design] Built on first use and dropped by every edit, like `hot`.
     by_sig: std::sync::OnceLock<SigIndex>,
+    /// Actor placements only. Populated while freezing the table or on first use.
+    actor_bases: std::sync::OnceLock<Vec<(FormId, FormId)>>,
     /// Enable-parent -> children (XESP), in FormID order; built on first use and
     /// dropped by every edit, like `hot`.
-    by_parent: std::sync::OnceLock<HashMap<FormId, Vec<FormId>>>,
+    by_parent: std::sync::OnceLock<FormMap<Vec<FormId>>>,
 }
 
 impl Clone for PlacedRefs {
@@ -305,6 +307,7 @@ impl Clone for PlacedRefs {
             index: self.index.clone(),
             hot: std::sync::OnceLock::new(),
             by_sig: std::sync::OnceLock::new(),
+            actor_bases: std::sync::OnceLock::new(),
             by_parent: std::sync::OnceLock::new(),
         }
     }
@@ -346,8 +349,20 @@ impl PlacedRefs {
         let slot = *self.index.get(id)? as usize;
         self.hot.take();
         self.by_sig.take();
+        self.actor_bases.take();
         self.by_parent.take();
         Some(&mut self.entries[slot])
+    }
+
+    /// Placed ACHR and ACRE (reference, original base) pairs in FormID order.
+    /// These are the plugin records. Resolve runtime base changes and leveled
+    /// picks at the point of use, just as for a walk of all placements.
+    pub fn actor_bases(&self) -> &[(FormId, FormId)] {
+        self.actor_bases.get_or_init(|| {
+            self.iter()
+                .filter_map(|(&r, p)| matches!(&p.sig, b"ACHR" | b"ACRE").then_some((r, p.base)))
+                .collect()
+        })
     }
 
     /// The placed references of record type `sig` (REFR, ACHR, ACRE …), in FormID order:
@@ -371,7 +386,7 @@ impl PlacedRefs {
     pub fn enable_children(&self, parent: FormId) -> &[FormId] {
         self.by_parent
             .get_or_init(|| {
-                let mut map: HashMap<FormId, Vec<FormId>> = HashMap::new();
+                let mut map: FormMap<Vec<FormId>> = Default::default();
                 for (&id, p) in self.keys.iter().zip(&self.entries) {
                     if let Some(e) = p.enable_parent {
                         map.entry(e.reference).or_default().push(id);
@@ -408,6 +423,7 @@ impl PlacedRefs {
         }
         self.hot.take();
         self.by_sig.take();
+        self.actor_bases.take();
         self.by_parent.take();
         let slot = if self.keys.last().is_none_or(|&last| last < id) {
             self.keys.len()
@@ -424,6 +440,7 @@ impl PlacedRefs {
         let slot = self.index.remove(id)? as usize;
         self.hot.take();
         self.by_sig.take();
+        self.actor_bases.take();
         self.by_parent.take();
         self.keys.remove(slot);
         let value = self.entries.remove(slot);
@@ -499,14 +516,14 @@ pub struct RefTable {
     /// Lower-case cell Editor ID -> cell.
     pub cell_edids: HashMap<String, FormId>,
     /// Cells that belong to a worldspace (exterior cells and the persistent cell).
-    pub cell_world: HashMap<FormId, FormId>,
+    pub cell_world: FormMap<FormId>,
     /// Each worldspace's exterior cells by grid coordinate.
-    pub world_grid: HashMap<FormId, BTreeMap<(i32, i32), FormId>>,
+    pub world_grid: FormMap<BTreeMap<(i32, i32), FormId>>,
     /// Each worldspace's persistent cell (the WRLD group's cell of persistent references).
-    pub world_persistent: HashMap<FormId, FormId>,
+    pub world_persistent: FormMap<FormId>,
     /// [design: fnv-world::Worldspace::parent] Immediate worldspace parents, already
     /// resolved across the load order by WorldIndex.
-    pub world_parents: HashMap<FormId, FormId>,
+    pub world_parents: FormMap<FormId>,
     /// Merchant containers (XMRC targets) -> the actor references whose stock they hold.
     pub merchant_containers: BTreeMap<FormId, Vec<FormId>>,
     /// Activate parents -> their activate children with each child's delay (XAPR read
@@ -514,14 +531,25 @@ pub struct RefTable {
     pub activate_children: BTreeMap<FormId, Vec<(FormId, f32)>>,
     /// Cells and worldspaces with an encounter zone (CELL and WRLD XEZN,
     /// docs/spec-notes/encounter-zones.md §1).
-    pub cell_zones: HashMap<FormId, FormId>,
-    pub world_zones: HashMap<FormId, FormId>,
+    pub cell_zones: FormMap<FormId>,
+    pub world_zones: FormMap<FormId>,
     /// References whose winning definition carries the Deleted flag (left out).
     pub deleted: u64,
     pub issues: Issues,
     /// [design] Each base form's first reference (lowest FormID), built on first use
     /// ([`RefTable::first_of_base`]) and again when the table's size changed.
-    first_by_base: std::sync::RwLock<Option<(usize, HashMap<FormId, FormId>)>>,
+    first_by_base: std::sync::RwLock<Option<(usize, FormMap<FormId>)>>,
+    /// A frozen, nonempty table has the secondary indices below.
+    /// PlacedRefs already indexes every FormID by slot. Keep just one copy
+    /// of each full record, including its strings and activation lists.
+    indexed: bool,
+    /// Placed references that carry an XESP enable parent.
+    enable_parents: FormMap<EnableParent>,
+    /// Actor references (ACHR/ACRE) per cell in by_cell order.
+    actors_by_cell: FormMap<Vec<FormId>>,
+    /// Membership only, so scans over unloaded actors need not read a full
+    /// PlacedRef to check its signature. Includes refs absent from by_cell.
+    actor_ids: FormMap<()>,
 }
 
 /// What a load door joins [design, #5771].
@@ -562,13 +590,13 @@ impl RefTable {
     /// thousands of bases in one go (`GetBaseAVAlt` on every creature base), and a walk
     /// per call over every placed reference took minutes.
     pub fn first_of_base(&self, base: FormId) -> Option<FormId> {
-        let fresh = |m: &Option<(usize, HashMap<FormId, FormId>)>| m.as_ref().filter(|(n, _)| *n == self.refs.len()).map(|(_, m)| m.get(&base).copied());
+        let fresh = |m: &Option<(usize, FormMap<FormId>)>| m.as_ref().filter(|(n, _)| *n == self.refs.len()).map(|(_, m)| m.get(&base).copied());
         if let Ok(m) = self.first_by_base.read() {
             if let Some(hit) = fresh(&m) {
                 return hit;
             }
         }
-        let mut index: HashMap<FormId, FormId> = HashMap::new();
+        let mut index: FormMap<FormId> = Default::default();
         for (&r, p) in &self.refs {
             index.entry(p.base).or_insert(r);
         }
@@ -604,24 +632,22 @@ impl RefTable {
             }
         }
         ids.sort_unstable_by_key(|x| x.0);
-        let loaded: Vec<(Option<PlacedRef>, bool, Issues)> = ids
-            .par_iter()
-            .map(|&(fid, e)| {
-                let mut issues = Issues::default();
-                let Some(d) = lo.index.get(&fid).and_then(|v| v.last()) else {
-                    return (None, false, issues);
-                };
-                let (pi, r) = (d.plugin as usize, lo.records[d.plugin as usize][d.ordinal as usize]);
-                if r.header.flags & record_flags::DELETED != 0 {
-                    return (None, true, issues);
-                }
-                let pr = load_ref(lo, schema, pi, FormId(fid), r, FormId(e.cell), e.persistent, &mut issues).map(|mut pr| {
-                    pr.base = FormId(ix.resolve_base(fid, pr.base.0));
-                    pr
-                });
-                (pr, false, issues)
-            })
-            .collect();
+        let decoder = fnv_world::placed::PlacementDecoder::new(schema);
+        let load = |&(fid, e): &(u32, &RefEntry)| {
+            let mut issues = Issues::default();
+            let Some(d) = lo.index.get(&fid).and_then(|v| v.last()) else {
+                return (None, false, issues);
+            };
+            let (pi, r) = (d.plugin as usize, lo.records[d.plugin as usize][d.ordinal as usize]);
+            if r.header.flags & record_flags::DELETED != 0 {
+                return (None, true, issues);
+            }
+            let pr = load_ref(lo, schema, &decoder, pi, FormId(fid), r, FormId(e.cell), e.persistent, &mut issues).map(|mut pr| {
+                pr.base = FormId(ix.resolve_base(fid, pr.base.0));
+                pr
+            });
+            (pr, false, issues)
+        };
         for c in ix.cells.values() {
             if let Some(e) = &c.edid {
                 t.cell_edids.insert(e.to_ascii_lowercase(), FormId(c.form_id));
@@ -647,40 +673,49 @@ impl RefTable {
                 t.world_persistent.insert(FormId(*w), FormId(c));
             }
         }
-        t.refs.keys.reserve(loaded.len());
-        t.refs.entries.reserve(loaded.len());
-        t.refs.index.reserve(loaded.len());
-        for (pr, deleted, issues) in loaded {
-            t.issues.merge(issues);
-            t.deleted += deleted as u64;
-            if let Some(mut pr) = pr {
-                // A reference stored in a worldspace's persistent cell belongs to the
-                // exterior cell that contains it. [observed in game: GetParentCell of the
-                // persistent door 0x00103E69, asked outdoors, is Goodsprings 0x000DAEBB
-                // (grid -18,0 containing its position), not the persistent cell]
-                if let Some(c) = pr.cell.filter(|c| persistent_cells.contains(c)) {
-                    match t.exterior_cell_at(c, pr.pos) {
-                        Some(grid) => pr.cell = Some(grid),
-                        None => t.issues.note("persistent exterior reference outside every grid cell", || {
-                            format!("{} at ({}, {})", pr.id, pr.pos[0], pr.pos[1])
-                        }),
+        t.refs.keys.reserve(ids.len());
+        t.refs.entries.reserve(ids.len());
+        t.refs.index.reserve(ids.len());
+        // Keep just one batch of decoded rows alongside the growing final table.
+        // Indexed parallel collection and draining in order preserve FormID,
+        // per-cell and diagnostic sample order across batch boundaries.
+        let mut loaded = Vec::new();
+        for batch in ids.chunks(16_384) {
+            batch.par_iter().map(load).collect_into_vec(&mut loaded);
+            for (pr, deleted, issues) in loaded.drain(..) {
+                t.issues.merge(issues);
+                t.deleted += deleted as u64;
+                if let Some(mut pr) = pr {
+                    // A reference stored in a worldspace's persistent cell belongs to the
+                    // exterior cell that contains it. [observed in game: GetParentCell of the
+                    // persistent door 0x00103E69, asked outdoors, is Goodsprings 0x000DAEBB
+                    // (grid -18,0 containing its position), not the persistent cell]
+                    if let Some(c) = pr.cell.filter(|c| persistent_cells.contains(c)) {
+                        match t.exterior_cell_at(c, pr.pos) {
+                            Some(grid) => pr.cell = Some(grid),
+                            None => t.issues.note("persistent exterior reference outside every grid cell", || {
+                                format!("{} at ({}, {})", pr.id, pr.pos[0], pr.pos[1])
+                            }),
+                        }
                     }
+                    if let Some(e) = &pr.edid {
+                        t.edids.insert(e.to_ascii_lowercase(), pr.id);
+                    }
+                    if let Some(c) = pr.cell {
+                        t.by_cell.entry(c).or_default().push(pr.id);
+                    }
+                    if let Some(m) = pr.merchant_container {
+                        t.merchant_containers.entry(m).or_default().push(pr.id);
+                    }
+                    for p in &pr.activate_parents {
+                        t.activate_children.entry(p.reference).or_default().push((pr.id, p.delay));
+                    }
+                    t.refs.insert(pr.id, pr);
                 }
-                if let Some(e) = &pr.edid {
-                    t.edids.insert(e.to_ascii_lowercase(), pr.id);
-                }
-                if let Some(c) = pr.cell {
-                    t.by_cell.entry(c).or_default().push(pr.id);
-                }
-                if let Some(m) = pr.merchant_container {
-                    t.merchant_containers.entry(m).or_default().push(pr.id);
-                }
-                for p in &pr.activate_parents {
-                    t.activate_children.entry(p.reference).or_default().push((pr.id, p.delay));
-                }
-                t.refs.insert(pr.id, pr);
             }
         }
+        drop(loaded);
+        drop(ids);
         t.refs.hot_rows();
         t
     }
@@ -762,9 +797,72 @@ impl RefTable {
         self.cell_edids.get(&edid.to_ascii_lowercase()).copied()
     }
 
+    /// Populate O(1) lookup indices for a frozen table before runtime play. Synthetic
+    /// tests that mutate [`Self::refs`] directly do not call this and keep reading `refs`.
+    pub fn build_fast_index(&mut self) {
+        self.indexed = !self.refs.is_empty();
+        self.enable_parents.clear();
+        self.actor_ids.clear();
+        let mut actor_bases = Vec::new();
+        for (&id, pr) in &self.refs {
+            if let Some(ep) = pr.enable_parent {
+                self.enable_parents.insert(id, ep);
+            }
+            if matches!(&pr.sig, b"ACHR" | b"ACRE") {
+                self.actor_ids.insert(id, ());
+                actor_bases.push((id, pr.base));
+            }
+        }
+        self.refs.actor_bases = std::sync::OnceLock::from(actor_bases);
+        self.actors_by_cell.clear();
+        for (&cell, ids) in &self.by_cell {
+            let actors: Vec<FormId> = ids
+                .iter()
+                .copied()
+                .filter(|id| self.actor_ids.contains_key(id))
+                .collect();
+            if !actors.is_empty() {
+                self.actors_by_cell.insert(cell, actors);
+            }
+        }
+    }
+
     #[inline]
     pub fn get(&self, id: FormId) -> Option<&PlacedRef> {
         self.refs.get(&id)
+    }
+
+    /// Placed `XESP` enable parent of `id`, reading the compact `enable_parents` index
+    /// when [`Self::build_fast_index`] has been run.
+    #[inline]
+    pub fn enable_parent_of(&self, id: FormId) -> Option<EnableParent> {
+        if self.indexed {
+            self.enable_parents.get(&id).copied()
+        } else {
+            self.refs.get(&id).and_then(|p| p.enable_parent)
+        }
+    }
+
+    /// Whether the placement has the ACHR or ACRE signature. Reads the
+    /// live table until it is frozen by [Self::build_fast_index].
+    #[inline]
+    pub fn is_placed_actor(&self, id: FormId) -> bool {
+        if self.indexed {
+            self.actor_ids.contains_key(&id)
+        } else {
+            self.refs.get(&id).is_some_and(|p| matches!(&p.sig, b"ACHR" | b"ACRE"))
+        }
+    }
+
+    /// Pre-filtered actor references (`ACHR`/`ACRE`) placed in `cell` when
+    /// [`Self::build_fast_index`] has been run (`None` when unindexed).
+    #[inline]
+    pub fn fast_actors_in_cell(&self, cell: FormId) -> Option<&[FormId]> {
+        if self.indexed {
+            Some(self.actors_by_cell.get(&cell).map_or(&[][..], Vec::as_slice))
+        } else {
+            None
+        }
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&FormId, &PlacedRef)> + ExactSizeIterator {
@@ -828,6 +926,7 @@ fn vec3(v: Option<&serde_json::Value>) -> Option<[f32; 3]> {
 fn load_ref(
     lo: &LoadOrder,
     schema: &Schema,
+    decoder: &fnv_world::placed::PlacementDecoder<'_>,
     pi: usize,
     id: FormId,
     r: &Record,
@@ -840,31 +939,38 @@ fn load_ref(
     // placed-object subrecords; checked by counting subrecords the REFR layout does not
     // decode, reported below]
     let layout = if &r.header.sig == b"PGRE" { b"REFR" } else { &r.header.sig };
-    let d = match extract::decode_as(r, schema, layout) {
-        Ok(d) => d,
-        Err(e) => {
-            issues.note("reference undecodable", || format!("{id}: {e}"));
-            return None;
-        }
-    };
-    if &r.header.sig == b"PGRE" {
-        for x in d.iter().filter(|x| x.status != SubStatus::Ok) {
-            issues.note(&format!("PGRE subrecord {} not decoded by the REFR layout", String::from_utf8_lossy(&x.sig)), || {
-                format!("{id}")
-            });
-        }
-    }
     let fid = |v: Option<&serde_json::Value>, what: &str, issues: &mut Issues| field_fid(lo, pi, id, v, what, issues);
-    let Some(base) = fid(first(&d, b"NAME"), "NAME", issues) else {
-        issues.note("reference without base (NAME)", || format!("{id}"));
-        return None;
+    let (d, base, pos, rot, scale) = if let Some(p) = decoder.read(lo, pi, r) {
+        let other = extract::decode_subrecords(&p.other.subs, schema, layout);
+        (other, FormId(p.base), Some(p.position), Some(p.rotation), p.scale)
+    } else {
+        let d = match extract::decode_as(r, schema, layout) {
+            Ok(d) => d,
+            Err(e) => {
+                issues.note("reference undecodable", || format!("{id}: {e}"));
+                return None;
+            }
+        };
+        if &r.header.sig == b"PGRE" {
+            for x in d.iter().filter(|x| x.status != SubStatus::Ok) {
+                issues.note(&format!("PGRE subrecord {} not decoded by the REFR layout", String::from_utf8_lossy(&x.sig)), || {
+                    format!("{id}")
+                });
+            }
+        }
+        let Some(base) = fid(first(&d, b"NAME"), "NAME", issues) else {
+            issues.note("reference without base (NAME)", || format!("{id}"));
+            return None;
+        };
+        let posrot = first(&d, b"DATA");
+        let pos = vec3(posrot.and_then(|v| v.get("position")));
+        let rot = vec3(posrot.and_then(|v| v.get("rotation_radians")));
+        if pos.is_none() {
+            issues.note("reference without position (DATA)", || format!("{id}"));
+        }
+        let scale = first(&d, b"XSCL").and_then(serde_json::Value::as_f64).map(|s| s as f32);
+        (d, base, pos, rot, scale)
     };
-    let posrot = first(&d, b"DATA");
-    let pos = vec3(posrot.and_then(|v| v.get("position")));
-    let rot = vec3(posrot.and_then(|v| v.get("rotation_radians")));
-    if pos.is_none() {
-        issues.note("reference without position (DATA)", || format!("{id}"));
-    }
     let lock = first(&d, b"XLOC").map(|v| Lock {
         level: int(v, "level").unwrap_or(0) as u8,
         key: fid(v.get("key"), "XLOC key", issues),
@@ -903,7 +1009,7 @@ fn load_ref(
         in_persistent_group,
         pos: pos.unwrap_or_default(),
         rot: rot.unwrap_or_default(),
-        scale: first(&d, b"XSCL").and_then(serde_json::Value::as_f64).map(|s| s as f32),
+        scale,
         count: first(&d, b"XCNT").and_then(serde_json::Value::as_i64).map(|c| c as i32),
         ammo: fid(first(&d, b"XAMT"), "XAMT", issues).map(|a| (a, first(&d, b"XAMC").and_then(serde_json::Value::as_i64).unwrap_or(0) as i32)).filter(|a| a.1 > 0),
         health: first(&d, b"XHLP").and_then(serde_json::Value::as_f64).map(|h| h as f32),
@@ -1045,6 +1151,65 @@ mod tests {
             open_by_default: false, primitive: None, activate_parents: Vec::new(), parent_activate_only: false, ignored_by_sandbox: false, prompt: None, radiation: None,
             radius: None, encounter_zone: None, level_modifier: None, map_marker: None, radio: None,
         }
+    }
+
+    #[test]
+    fn actor_bases_follow_placement_edits_before_and_after_freeze() {
+        let mut t = RefTable::default();
+        let (a, b, c) = (FormId(20), FormId(30), FormId(40));
+        let actor = |id: FormId, sig: [u8; 4], base: u32| PlacedRef {
+            sig, base: FormId(base), ..door(id.0, 10, None)
+        };
+        assert!(t.refs.actor_bases().is_empty());
+        t.refs.insert(c, actor(c, *b"ACHR", 400));
+        t.refs.insert(b, door(b.0, 10, None));
+        t.refs.insert(a, actor(a, *b"ACRE", 200));
+        let initial = [(a, FormId(200)), (c, FormId(400))];
+        assert_eq!(t.refs.actor_bases(), &initial);
+        t.build_fast_index();
+        assert_eq!(t.refs.actor_bases(), &initial);
+        let cloned = t.refs.clone();
+        t.refs.get_mut(&a).unwrap().base = FormId(201);
+        assert_eq!(t.refs.actor_bases()[0], (a, FormId(201)));
+        t.refs.get_mut(&b).unwrap().sig = *b"ACHR";
+        assert_eq!(t.refs.actor_bases()[1].0, b);
+        t.refs.insert(c, door(c.0, 10, None));
+        assert_eq!(t.refs.actor_bases().len(), 2);
+        t.refs.remove(&b);
+        assert_eq!(t.refs.actor_bases(), &[(a, FormId(201))]);
+        t.build_fast_index();
+        assert_eq!(t.refs.actor_bases(), &[(a, FormId(201))]);
+        assert_eq!(cloned.actor_bases(), &initial);
+    }
+
+    #[test]
+    fn fast_indices_share_placement_rows_and_rebuild_the_cell_and_parent_lists() {
+        let mut table = RefTable::default();
+        let cell = FormId(10);
+        let (a, b, c) = (FormId(20), FormId(30), FormId(40));
+        table.build_fast_index();
+        assert_eq!(table.fast_actors_in_cell(cell), None);
+        let parent = EnableParent { reference: b, opposite: true, pop_in: false };
+        let npc = PlacedRef { sig: *b"ACHR", enable_parent: Some(parent), ..door(a.0, cell.0, None) };
+        table.refs.insert(a, npc);
+        table.refs.insert(b, door(b.0, cell.0, Some(a.0)));
+        table.refs.insert(c, PlacedRef { sig: *b"ACRE", ..door(c.0, cell.0, None) });
+        table.by_cell.insert(cell, vec![c, b, a]);
+        assert_eq!(table.enable_parent_of(a), Some(parent));
+        table.build_fast_index();
+        assert_eq!(table.fast_actors_in_cell(cell), Some([c, a].as_slice()));
+        assert_eq!(table.fast_actors_in_cell(FormId(99)), Some([].as_slice()));
+        assert_eq!(table.enable_parent_of(a), Some(parent));
+        for (&id, row) in table.iter() {
+            assert!(std::ptr::eq(table.get(id).unwrap(), row));
+        }
+        assert!(table.get(FormId(99)).is_none());
+
+        table.refs.get_mut(&a).unwrap().enable_parent = None;
+        table.refs.get_mut(&c).unwrap().sig = *b"REFR";
+        table.build_fast_index();
+        assert_eq!(table.fast_actors_in_cell(cell), Some([a].as_slice()));
+        assert_eq!(table.enable_parent_of(a), None);
     }
 
     /// #5771: every link kind, and a partner that leads elsewhere.

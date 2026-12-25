@@ -207,3 +207,156 @@ fn trait_walk_accepts_deep_paths_with_mixed_separators_and_whitespace() {
     assert_eq!(ui.find_trait_in(ui.screen(), &relative), Some((root, 0)));
     assert_eq!(ui.get_float_cached(&absolute), Some(9.0));
 }
+
+#[test]
+fn prepared_rows_replay_the_original_writes_warnings_and_dynamic_references() {
+    fn build(prepared: bool) -> Ui {
+        let xml = r#"<menu name="M"><template name="Entry">
+            <_prefix>5</_prefix>
+            <rect name="Original">
+              <user0>9</user0><USER0>3</USER0>
+              <user1><copy src="me()" trait="USER0"/><add>7</add></user1>
+              <text name="Caption"><string>&-NotSet;</string><alpha>&true;</alpha></text>
+              <rect name="Extra"><_x><unknown>1</unknown></_x></rect>
+            </rect>
+            <image name="Another"/>
+        </template><rect name="List"/></menu>"#;
+        let src = MemSource::default().with("m.xml", xml);
+        let mut ui = Ui::new();
+        ui.load_menu(&src, "m.xml").unwrap();
+        let p = ui.find_tile("M/List").unwrap();
+        let mut cache = CodeRows::default();
+        let mut ids = Vec::new();
+        for n in 0..40 {
+            let name = format!("RÉcord{n}");
+            let id = if prepared {
+                cache.add(&mut ui, p, "Entry", &name)
+            } else {
+                ui.add_code_tile_from_template_under(&MemSource::default(), p, "Entry", Some(&name))
+            }.unwrap();
+            assert_eq!(ui.tile(id).name, name);
+            assert_eq!(ui.tile(id).path_lower, format!("m/list/rÉcord{n}"));
+            assert_eq!(ui.tile(p).children.len(), (n + 1) * 2);
+            ui.set_trait(id, "USER0", Value::Num(n as f64));
+            ids.push(id);
+        }
+        if prepared {
+            assert!(cache.0.as_ref().unwrap().parts.is_some());
+        }
+        ui.update();
+        for (n, &id) in ids.iter().enumerate() {
+            assert_eq!(ui.tile(id).get("user1").unwrap().num(), n as f64 + 7.0);
+        }
+        for i in [39, 0, 18, 7, 7] {
+            ui.unload_tile(ids[i]);
+        }
+        ui.update();
+        ui
+    }
+    let (a, b) = (build(false), build(true));
+    assert!(!a.warnings.is_empty());
+    assert!(!a.game_strings_read.is_empty());
+    assert_eq!(a.warnings, b.warnings);
+    assert_eq!(a.game_strings_read, b.game_strings_read);
+    assert_eq!(a.trait_write_counts(), b.trait_write_counts());
+    assert_eq!((a.gen, a.shape(), a.value_gen()), (b.gen, b.shape(), b.value_gen()));
+    assert_eq!(a.slot_gens, b.slot_gens);
+    assert_eq!(a.tiles.len(), b.tiles.len());
+    for (x, y) in a.tiles.iter().zip(&b.tiles) {
+        assert_eq!((&x.name, &x.kind, &x.path_lower, x.live), (&y.name, &y.kind, &y.path_lower, y.live));
+        let children = |t: &Tile| t.children.iter().map(|id| (id.index, id.gen)).collect::<Vec<_>>();
+        assert_eq!(children(x), children(y));
+        assert_eq!(x.traits.len(), y.traits.len());
+        for (t, u) in x.traits.iter().zip(&y.traits) {
+            assert_eq!((&t.name, &t.value, &t.expr, t.changed, t.write_serial), (&u.name, &u.value, &u.expr, u.changed, u.write_serial));
+        }
+    }
+}
+
+#[test]
+fn prepared_rows_detect_template_edits_nested_definitions_and_dead_parents() {
+    let xml = r#"<menu name="M">
+        <template name="Entry"><rect><height>14</height></rect></template>
+        <template name="Nested"><rect><template name="Sub"><text/></template></rect></template>
+        <rect name="List"/>
+    </menu>"#;
+    let mut ui = Ui::new();
+    let root = ui.load_menu(&MemSource::default().with("m.xml", xml), "m.xml").unwrap();
+    let parent = ui.find_tile("M/List").unwrap();
+    let mut rows = CodeRows::default();
+    let a = rows.add(&mut ui, parent, "Entry", "First").unwrap();
+    let body = Arc::make_mut(&mut ui.tiles[root.index as usize].templates[0].body);
+    let Node::Element(row) = &mut body[0] else { panic!("expected row") };
+    let Node::Element(height) = &mut row.children[0] else { panic!("expected height") };
+    height.children = vec![Node::Text("27".into())];
+    let b = rows.add(&mut ui, parent, "Entry", "Second").unwrap();
+    assert_eq!(ui.tile(a).get("height").unwrap().num(), 14.0);
+    assert_eq!(ui.tile(b).get("height").unwrap().num(), 27.0);
+    let c = rows.add(&mut ui, parent, "Nested", "Third").unwrap();
+    assert!(rows.0.as_ref().unwrap().parts.is_none());
+    assert!(rows.add(&mut ui, c, "Sub", "Child").is_some());
+    ui.unload_tile(parent);
+    assert!(rows.add(&mut ui, parent, "Entry", "Unreachable").is_none());
+}
+
+#[test]
+fn identical_row_programs_have_independent_state_and_edits() {
+    let source = MemSource::default().with("m.xml", r#"<menu name="M">
+        <template name="Row"><rect name="Original">
+            <user0>0</user0><user1><copy src="me()" trait="user0"/><add>7</add></user1>
+        </rect></template><rect name="List"/></menu>"#);
+    let mut ui = Ui::new();
+    ui.load_menu(&source, "m.xml").unwrap();
+    let list = ui.find_tile("M/List").unwrap();
+    let mut rows = CodeRows::default();
+    let a = rows.add(&mut ui, list, "Row", "Alpha").unwrap();
+    let b = rows.add(&mut ui, list, "Row", "Bravo").unwrap();
+    let program = |ui: &Ui, id| {
+        let tile = ui.tile(id);
+        tile.traits[tile.trait_index("user1").unwrap()].expr.clone().unwrap()
+    };
+    assert!(Arc::ptr_eq(&program(&ui, a), &program(&ui, b)));
+    assert!(Arc::ptr_eq(&ui.tile(a).traits[0].name, &ui.tile(b).traits[0].name));
+    ui.set_trait(a, "user0", Value::Num(2.0));
+    ui.set_trait(b, "user0", Value::Num(30.0));
+    ui.update();
+    assert_eq!(ui.tile(a).get("user1"), Some(&Value::Num(9.0)));
+    assert_eq!(ui.tile(b).get("user1"), Some(&Value::Num(37.0)));
+    ui.set_trait_expr(a, "user1", vec![Op { kind: crate::expr::OpKind::Copy, arg: crate::expr::Arg::Const(Value::Num(19.0)) }]);
+    ui.update();
+    assert!(!Arc::ptr_eq(&program(&ui, a), &program(&ui, b)));
+    assert_eq!(ui.tile(a).get("user1"), Some(&Value::Num(19.0)));
+    assert_eq!(ui.tile(b).get("user1"), Some(&Value::Num(37.0)));
+    ui.unload_tile(a);
+    drop(rows);
+    ui.set_trait(b, "user0", Value::Num(4.0));
+    ui.update();
+    assert_eq!(ui.tile(b).get("user1"), Some(&Value::Num(11.0)));
+}
+
+#[test]
+fn initial_changes_and_discovered_dependencies_keep_slot_order() {
+    // B dirties A (already visited) and C (still to come). C also already
+    // has its own change. D must observe C's new value in the same pass.
+    let xml = r#"<menu name="M">
+      <rect name="A"><user0>10</user0><user1><copy src="sibling(B)" trait="user1"/><add src="me()" trait="user0"/></user1></rect>
+      <rect name="B"><user0>11</user0><user1><copy src="me()" trait="user0"/><add>2</add></user1></rect>
+      <rect name="C"><user0>12</user0><user1><copy src="sibling(B)" trait="user1"/><add src="me()" trait="user0"/></user1></rect>
+      <rect name="D"><user1><copy src="sibling(C)" trait="user1"/><mul>3</mul></user1></rect>
+    </menu>"#;
+    let mut ui = Ui::new();
+    ui.load_menu(&MemSource::default().with("m.xml", xml), "m.xml").unwrap();
+    ui.update();
+    assert_eq!(ui.get_float("M/D/user1"), Some(75.0));
+    assert!(ui.set_float("M/C/user0", 20.0));
+    assert!(ui.set_float("M/A/user0", 3.0));
+    assert!(ui.set_float("M/B/user0", 5.0));
+    ui.dirty_exprs.extend_from_within(..);
+    assert_eq!(ui.update_values(), 5);
+    assert_eq!(ui.passes, 3);
+    assert_eq!(ui.get_float("M/A/user1"), Some(10.0));
+    assert_eq!(ui.get_float("M/C/user1"), Some(27.0));
+    assert_eq!(ui.get_float("M/D/user1"), Some(81.0));
+    assert!(ui.dirty_exprs.is_empty());
+    assert_eq!(ui.update_values(), 0);
+}

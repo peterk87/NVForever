@@ -716,12 +716,12 @@ mod tests {
             assert!(row.iter().all(|a| (a - v).abs() <= reach + 0.5), "row {y}");
         }
         let mid = half * BEAM_COLUMNS * 4;
-        let alphas: std::collections::HashSet<u8> = px[mid..mid + BEAM_COLUMNS * 4].chunks(4).map(|p| p[3]).collect();
+        let alphas: bevy::platform::collections::HashSet<u8> = px[mid..mid + BEAM_COLUMNS * 4].chunks(4).map(|p| p[3]).collect();
         assert!(alphas.len() > 20, "a mid row holds many levels: {}", alphas.len());
         // A canvas's width of it, from a new place on most frames, inside the picture.
         let windows: Vec<Rect> = (0..20).map(beam_window).collect();
         assert!(windows.iter().all(|r| r.min.x >= 0.0 && r.max.x <= BEAM_COLUMNS as f32 && r.width() == CANVAS.x && r.height() == BEAM_HEIGHT));
-        let starts: std::collections::HashSet<u32> = windows.iter().map(|r| r.min.x as u32).collect();
+        let starts: bevy::platform::collections::HashSet<u32> = windows.iter().map(|r| r.min.x as u32).collect();
         assert!(starts.len() > 15, "{starts:?}");
         // Its colour: amber lightened a little, its strength in the alpha.
         let t = beam_tint(AMBER_RGB).to_srgba();

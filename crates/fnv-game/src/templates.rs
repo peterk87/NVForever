@@ -8,12 +8,13 @@
 //! LVLC), and so can the base of a placed actor; the list stands for one of its entries.
 //! Which entry is a choice of this engine, see [`Picks`].
 
+use fnv_sim::form::FormSet;
 use crate::data::{ActorDef, GameData, LeveledActorDef};
+use fnv_sim::form::FormMap;
 use fnv_sim::zones::LevelAt;
 use fnv_sim::{leveled, FormId};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
-use std::collections::HashMap;
 
 /// Template chains and nested lists longer than this are cut off (a cycle).
 const MAX_DEPTH: usize = 16;
@@ -131,6 +132,27 @@ impl Picks {
         let p = pool[leveled::below(rng, pool.len() as u32) as usize];
         self.picked.push((id, p));
         Some(p)
+    }
+}
+
+/// Which answers [`GameData::no_low_level_by_base`] found that a base can give.
+#[derive(Clone, Copy)]
+struct Answers {
+    flagged: bool,
+    plain: bool,
+    /// It can stand for no actor at all.
+    no_one: bool,
+    /// The longest way down from it.
+    steps: usize,
+}
+
+impl Answers {
+    const NONE: Answers = Answers { flagged: false, plain: false, no_one: false, steps: 0 };
+    const NO_ONE: Answers = Answers { no_one: true, ..Answers::NONE };
+    const ANY: Answers = Answers { flagged: true, plain: true, no_one: true, steps: MAX_DEPTH };
+
+    fn or(self, b: Answers) -> Answers {
+        Answers { flagged: self.flagged || b.flagged, plain: self.plain || b.plain, no_one: self.no_one || b.no_one, steps: self.steps.max(b.steps) }
     }
 }
 
@@ -270,6 +292,47 @@ impl GameData {
             }
         }
         Some(TemplateWalk { id, def, last_static })
+    }
+
+    /// The actor bases (leveled lists of them too) for which the flag No Low Level Processing
+    /// is the same whichever entries their lists pick, at any level, with that answer: as
+    /// [`GameData::template_source_at`] for the group "Base Data", of what the plugins hold.
+    pub(crate) fn no_low_level_by_base(&self) -> FormMap<bool> {
+        let mut found = FormMap::default();
+        for &id in self.actors.keys().chain(self.leveled_actors.keys()) {
+            self.no_low_level_answers(id, &mut found);
+        }
+        // A list that can pick no one: no actor, no flag.
+        found.into_iter().filter(|(_, a)| !(a.flagged && (a.plain || a.no_one))).map(|(id, a)| (id, a.flagged)).collect()
+    }
+
+    fn no_low_level_answers(&self, id: FormId, found: &mut FormMap<Answers>) -> Answers {
+        if let Some(&a) = found.get(&id) {
+            return a;
+        }
+        // While it is worked out: met again below, it is a cycle, where the walk's cut decides.
+        found.insert(id, Answers::ANY);
+        let mut a = if let Some(d) = self.actors.get(&id) {
+            let mut a = d.template.filter(|_| d.template_base).map_or(Answers::NO_ONE, |t| self.no_low_level_answers(t, found));
+            if a.no_one {
+                a.no_one = false;
+                a.flagged |= d.no_low_level;
+                a.plain |= !d.no_low_level;
+            }
+            a
+        } else if let Some(list) = self.leveled_actors.get(&id) {
+            let sure = list.chance_none == 0 && list.entries.iter().any(|e| e.0 <= LEVELED_ACTOR_LEVEL);
+            list.entries.iter().fold(Answers { no_one: !sure, ..Answers::NONE }, |a, e| a.or(self.no_low_level_answers(e.1, found)))
+        } else {
+            Answers::NO_ONE
+        };
+        a.steps += 1;
+        // So long a chain is cut off somewhere along it.
+        if a.steps >= MAX_DEPTH {
+            a = Answers::ANY;
+        }
+        found.insert(id, a);
+        a
     }
 
     /// Resolve `base` along its flagged `TPLT` chain, including runtime-only overlay actors.
@@ -484,13 +547,10 @@ impl GameData {
     /// and the level its leveled lists are read at.
     pub fn inventory_sources_at(&self, placed: &fnv_sim::RefTable, pick: impl Fn(FormId) -> (FormId, LevelAt)) -> std::collections::BTreeMap<FormId, FormId> {
         let mut out = std::collections::BTreeMap::new();
-        for (&r, p) in &placed.refs {
-            if !matches!(&p.sig, b"ACHR" | b"ACRE") {
-                continue;
-            }
+        for &(r, base) in placed.refs.actor_bases() {
             let (seed, at) = pick(r);
-            if let Some(source) = self.template_source_id_at_with(p.base, seed, at, |d| d.template_inventory, &|_| None) {
-                if source != p.base {
+            if let Some(source) = self.template_source_id_at_with(base, seed, at, |d| d.template_inventory, &|_| None) {
+                if source != base {
                     out.insert(r, source);
                 }
             }
@@ -503,7 +563,7 @@ impl GameData {
     /// surveys: whether the pick matters).
     pub fn template_sources_any_pick(&self, id: FormId, from_template: fn(&ActorDef) -> bool) -> Vec<FormId> {
         let mut out = Vec::new();
-        self.sources_into(id, from_template, 0, &mut std::collections::HashSet::new(), &mut out);
+        self.sources_into(id, from_template, 0, &mut Default::default(), &mut out);
         out.sort();
         out.dedup();
         out
@@ -538,7 +598,7 @@ impl GameData {
 
     /// Each id is followed once (`seen`): a list naming itself, or lists naming each
     /// other many times over (a broken mod), would otherwise be walked exponentially.
-    fn sources_into(&self, id: FormId, from_template: fn(&ActorDef) -> bool, depth: usize, seen: &mut std::collections::HashSet<FormId>, out: &mut Vec<FormId>) {
+    fn sources_into(&self, id: FormId, from_template: fn(&ActorDef) -> bool, depth: usize, seen: &mut FormSet, out: &mut Vec<FormId>) {
         if depth > 2 * MAX_DEPTH || !seen.insert(id) {
             return;
         }
@@ -579,7 +639,7 @@ impl MinorFlags {
 }
 
 /// [`GameData::base_template_source`] over the actor records alone.
-fn npc_template_end(actors: &HashMap<FormId, ActorDef>, base: FormId, from_template: fn(&ActorDef) -> bool) -> FormId {
+fn npc_template_end(actors: &FormMap<ActorDef>, base: FormId, from_template: fn(&ActorDef) -> bool) -> FormId {
     let mut id = base;
     for _ in 0..MAX_DEPTH {
         let Some(def) = actors.get(&id) else { return base };
@@ -626,6 +686,69 @@ mod base_template_tests {
         let a = [(1, npc(Some(2), true)), (2, npc(Some(1), true))];
         assert_eq!(end(&a, 1), FormId(1));
         assert_eq!(end(&a, 2), FormId(2));
+    }
+}
+
+#[cfg(test)]
+mod no_low_level_tests {
+    use super::*;
+    use fnv_esm::{LoadOrder, Plugin, Schema};
+    use fnv_script::FunctionTable;
+    use fnv_sim::{FormStore, RefTable};
+    use rand_core::RngCore;
+
+    /// The answer kept for a base is the one every walk of its chain gives, whatever the
+    /// lists pick; and a base whose walks agree nearly always has one.
+    #[test]
+    fn the_flag_kept_by_base_is_what_every_walk_finds() {
+        let plugins: &[Plugin] = &[];
+        let lo = LoadOrder::new(plugins).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let (_, refs) = (FormStore::build(&lo, &schema), RefTable::build(&lo, &schema));
+        let mut data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+        let (mut kept, mut both, mut open) = (0, [0, 0], 0);
+        for _ in 0..400 {
+            data.actors.clear();
+            data.leveled_actors.clear();
+            let mut n = |below: u32| rng.next_u32() % below;
+            let ids = |i: u32| FormId(0x100 + i);
+            // Mostly downwards, so that a cycle is the exception; past the end nothing is there.
+            for i in 0..24 {
+                let down = |n: &mut dyn FnMut(u32) -> u32| if n(20) == 0 { ids(n(26)) } else { ids(i + 1 + n(5)) };
+                if n(3) == 0 {
+                    let entries = (0..n(4)).map(|_| (1 + n(3) as u16 * 4, down(&mut n))).collect();
+                    let l = LeveledActorDef { chance_none: if n(4) == 0 { 50 } else { 0 }, all_levels: n(2) == 0, entries, ..Default::default() };
+                    data.leveled_actors.insert(ids(i), l);
+                } else {
+                    let template = (n(3) > 0).then(|| down(&mut n));
+                    data.actors.insert(ids(i), ActorDef { template, template_base: n(4) > 0, no_low_level: n(2) == 0, ..Default::default() });
+                }
+            }
+            let answers = data.no_low_level_by_base();
+            for i in 0..26 {
+                let mut seen = [false; 2];
+                for reference in 0..12 {
+                    for at in [LevelAt::plain(1), LevelAt::plain(6), LevelAt { level: 30, all_levels: reference % 2 == 0 }] {
+                        let found = data.template_source_at(ids(i), FormId(0x5000 + reference), at, |d| d.template_base);
+                        seen[usize::from(found.is_some_and(|(_, d)| d.no_low_level))] = true;
+                    }
+                }
+                match answers.get(&ids(i)) {
+                    Some(&flagged) => {
+                        assert!(seen[usize::from(flagged)] && !seen[usize::from(!flagged)], "{:?}", ids(i));
+                        kept += 1;
+                        both[usize::from(flagged)] += 1;
+                    }
+                    None if i < 24 && seen != [true; 2] => open += 1,
+                    None => {}
+                }
+            }
+        }
+        assert!(both[0] > 500 && both[1] > 500 && open * 4 < kept, "{both:?} kept, {open} not");
     }
 }
 
@@ -759,6 +882,75 @@ mod runtime_overlay_template_tests {
         data.actors.insert(STATIC_TARGET, ActorDef { sig: *b"NPC_", ..Default::default() });
         data.leveled_actors.insert(LEVEL_LIST, LeveledActorDef::default());
         (data, forms, refs)
+    }
+
+    #[test]
+    fn a_warm_template_observes_replaced_data_with_the_same_number_of_edits() {
+        let (a, forms, refs) = empty_env();
+        let (b, _, _) = empty_env();
+        let mut game = Game::new(&a, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let check = |game: &Game, expected| {
+            let at = LevelAt::plain(1);
+            let source = game.runtime_template_source(AUTHORED_NPC, REF, at, |d| d.template_inventory);
+            assert_eq!(source.map(|v| v.0), Some(expected));
+        };
+        a.add_runtime_leveled_actor(LEVEL_LIST, 1, STATIC_TARGET, 1, 1);
+        b.add_runtime_leveled_actor(LEVEL_LIST, 2, STATIC_TARGET, 20, 1);
+        check(&game, STATIC_TARGET);
+        game.data = &b;
+        check(&game, AUTHORED_NPC);
+        game.data = &a;
+        check(&game, STATIC_TARGET);
+    }
+
+    #[test]
+    fn a_warm_template_observes_a_runtime_list_injection_and_its_removal() {
+        let (data, forms, refs) = empty_env();
+        let game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let check = |expected| {
+            let at = LevelAt::plain(1);
+            let group = |d: &ActorDef| d.template_inventory;
+            let fresh = data.template_source_at_with(AUTHORED_NPC, REF, at, group, &|_| None).map(|v| v.0);
+            assert_eq!(fresh, Some(expected));
+            assert_eq!(game.runtime_template_source(AUTHORED_NPC, REF, at, group).map(|v| v.0), fresh);
+        };
+        check(AUTHORED_NPC);
+        data.add_runtime_leveled_actor(LEVEL_LIST, 71, STATIC_TARGET, 1, 1);
+        check(STATIC_TARGET);
+        data.remove_runtime_leveled_actor(71);
+        check(AUTHORED_NPC);
+    }
+
+    #[test]
+    fn a_warm_template_observes_runtime_actor_edits_in_the_same_game() {
+        let (data, forms, refs) = empty_env();
+        data.add_runtime_leveled_actor(LEVEL_LIST, 72, RUNTIME_NPC, 1, 1);
+        let game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let check = |expected| {
+            let at = LevelAt::plain(1);
+            let group = |d: &ActorDef| d.template_inventory;
+            let fresh = data.template_source_at_with(AUTHORED_NPC, REF, at, group, &|_| None).map(|v| v.0);
+            assert_eq!(fresh, Some(expected));
+            assert_eq!(game.runtime_template_source(AUTHORED_NPC, REF, at, group).map(|v| v.0), fresh);
+        };
+        let define = |inherit| {
+            let actor = ActorDef {
+                sig: *b"NPC_",
+                template: Some(STATIC_TARGET),
+                template_inventory: inherit,
+                ..Default::default()
+            };
+            data.upsert_runtime_form_meta(RUNTIME_NPC, *b"NPC_", None, None, Some(actor));
+        };
+        check(AUTHORED_NPC);
+        define(true);
+        check(STATIC_TARGET);
+        define(false);
+        check(AUTHORED_NPC);
+        define(true);
+        check(STATIC_TARGET);
+        data.remove_runtime_form_meta(RUNTIME_NPC);
+        check(AUTHORED_NPC);
     }
 
     #[test]

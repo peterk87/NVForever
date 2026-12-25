@@ -86,6 +86,43 @@ fn a_land_without_heights_is_flat_at_its_worldspaces_default_height() {
     assert_eq!(load_land(&lo, &schema, BARE_LAND, LandParts::HEIGHTS).unwrap().heights, None);
 }
 
+#[test]
+fn land_arrays_agree_with_the_general_decoder_including_duplicates_and_short_rows() {
+    use fnv_esm::schema::TypeDef;
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let mut general = schema.clone();
+    // A union with one fallback always decodes as its member. It keeps these
+    // fields on the general decoder even when the member is a dense array.
+    let land = general.records.get_mut(b"LAND").unwrap();
+    for sig in [b"VHGT", b"VNML", b"VCLR", b"VTXT"] {
+        let def = land.subrecords.get_mut(sig).unwrap();
+        def.ty = TypeDef::Union(vec![(None, def.ty.clone())]);
+    }
+    general.validate().unwrap();
+    let hedr = [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat();
+    let mut bytes = record(b"TES4", 0, &[sub(b"HEDR", &hedr)]);
+    let triples = [7, 160, 255].repeat(SIDE * SIDE);
+    let alpha = |p: u16, a: f32| sub(b"VTXT", &[p.to_le_bytes().as_slice(), &[0, 0], &a.to_le_bytes()].concat());
+    let fields = vec![
+        vhgt(-10.5), sub(b"VNML", &triples), sub(b"VCLR", &triples),
+        sub(b"ATXT", &[0; 8]), alpha(1, -0.0), alpha(2, f32::NAN), sub(b"VTXT", &[0; 9]), alpha(4, 0.25),
+    ];
+    let mut short = vec![sub(b"VHGT", &[1; 12]), sub(b"VCLR", &[1; 2])];
+    short.extend(fields.iter().cloned());
+    let cells = [(0x101, -1, FLAT_LAND, short), (0x102, 0, HILL_LAND, fields)];
+    bytes.extend(group(*b"WRLD", 0, &world(GREENHOUSE, &[], &cells)));
+    let plugins = [Plugin::parse(&bytes, "ArrayTest.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    for fid in [FLAT_LAND, HILL_LAND] {
+        let actual = load_land(&lo, &schema, fid, LandParts::ALL).unwrap();
+        assert_eq!(actual, load_land(&lo, &general, fid, LandParts::ALL).unwrap());
+        assert_eq!(actual.colors.is_some(), fid == HILL_LAND);
+        assert_eq!(actual.heights.is_some(), fid == HILL_LAND);
+        assert_eq!(actual.layers[0].alpha, [(1, -0.0), (4, 0.25)]);
+        assert_eq!(actual.layers[0].alpha[0].1.to_bits(), (-0.0f32).to_bits());
+    }
+}
+
 /// The kept heights are the record's own, whether it has them, is flat or has none, and
 /// asking again reads nothing (the same allocation comes back; #9598).
 #[test]

@@ -279,7 +279,7 @@ impl<'a> Gen<'a> {
         for n in long {
             self.diags.push(Diag { line: n, kind: "line_too_long", error: false, detail: format!("over {} characters", lex::MAX_LINE) });
         }
-        let mut stmts = Vec::new();
+        let mut stmts = Vec::with_capacity(lines.len());
         for l in &lines {
             match parse::statement(l) {
                 Ok(s) => stmts.push(s),
@@ -294,9 +294,9 @@ impl<'a> Gen<'a> {
                 || matches!(&s.kw, Kw::Call(t) if self.function(&t[0]).is_none() && self.xfunction_name(&t[0].text))
         });
         self.declare_all(&stmts);
-        for s in &stmts {
+        for s in stmts {
             self.line = s.line;
-            self.text = s.text.clone();
+            self.text = s.text;
             self.statement(&s.kw);
         }
         (Compiled { bytes: self.out, variables: self.vars, refs: self.refs, diags: self.diags }, self.ref_vars)
@@ -371,7 +371,9 @@ impl<'a> Gen<'a> {
     /// Compile lambda `i`'s statements with this unit's variables and references; the
     /// statements, as the decoder reads them back.
     pub(super) fn lambda(&mut self, i: usize) -> Option<crate::ir::XExpr> {
-        let (names, lines) = self.lambdas.get(i).cloned()?;
+        // Declaring parameters mutates the unit. Only the names need a
+        // copy. Read the stored token lists in place, even on a repeated use.
+        let names = self.lambdas.get(i)?.0.clone();
         let names = self.typed_params(&names);
         let mut params = Vec::new();
         for n in &names {
@@ -384,11 +386,12 @@ impl<'a> Gen<'a> {
                 var: crate::ir::VarSlot::Local { index: v.index as u16, letter: letter_of(&v.ty) },
             });
         }
-        let saved = (std::mem::take(&mut self.out), self.stmts, std::mem::take(&mut self.chains), self.block.take(), self.loops, self.line, self.text.clone());
+        let saved = (std::mem::take(&mut self.out), self.stmts, std::mem::take(&mut self.chains), self.block.take(), self.loops, self.line, std::mem::take(&mut self.text));
         self.stmts = 0;
         self.loops = 0;
-        let mut stmts = Vec::new();
-        for l in &lines {
+        let lines = &self.lambdas[i].1;
+        let mut stmts = Vec::with_capacity(lines.len());
+        for l in lines {
             match parse::statement(l) {
                 Ok(s) => stmts.push(s),
                 Err(e) => self.diags.push(Diag { line: e.line, kind: "syntax", error: true, detail: e.msg }),
@@ -397,9 +400,9 @@ impl<'a> Gen<'a> {
         // The body's declarations first, as the unit's (`unit`): its variables are the
         // maker's [documented: Lambda].
         self.declare_all(&stmts);
-        for s in &stmts {
+        for s in stmts {
             self.line = s.line;
-            self.text = s.text.clone();
+            self.text = s.text;
             self.statement(&s.kw);
         }
         let bytes = std::mem::replace(&mut self.out, saved.0);

@@ -98,7 +98,7 @@ mod win {
     pub(super) fn install(app: &mut App) {
         app.insert_non_send(KeepAwakeGuard::new(win32_set_execution_state))
             .add_systems(Startup, acquire)
-            .add_systems(Last, release);
+            .add_systems(Last, release.in_set(nvf_assets::ExitReportSet));
     }
 
     fn acquire(mut guard: NonSendMut<KeepAwakeGuard>, _main_thread: NonSendMarker) {

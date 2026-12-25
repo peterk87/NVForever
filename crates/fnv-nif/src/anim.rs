@@ -3,6 +3,29 @@
 
 use crate::scene::Decoded;
 use crate::value::{Struct, Value};
+use std::sync::OnceLock;
+
+/// Use hemisphere-aligned `nlerp` and fast normalization instead of trig `slerp` for
+/// quaternion keyframe sampling (`NVF_ANIM_NLERP`, default ON; `=0` restores exact
+/// `slerp` and overflow-guarded `normalize`).
+pub fn nvf_anim_nlerp() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var("NVF_ANIM_NLERP")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
+    })
+}
+
+/// Reusable per-track keyframe bracket cursors for O(1) sequential sampling across frames
+/// [design].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TrackCursor {
+    pub trans: u32,
+    pub rot: u32,
+    pub scale: u32,
+    pub euler: [u32; 3],
+}
 
 /// Interpolation of a key group (nif.xml KeyType).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +112,36 @@ impl<const N: usize> Keys<N> {
         self.keys.is_empty()
     }
 
+    /// Value at time `t`, clamped to the first/last key, using `cursor` to accelerate
+    /// sequential playback to O(1) while matching [`Self::sample`] bit-for-bit [design].
+    #[inline]
+    pub fn sample_with_cursor(&self, t: f32, cursor: &mut u32) -> Option<[f32; N]> {
+        let ks = &self.keys;
+        let first = ks.first()?;
+        if ks.len() == 1 || t <= first.time {
+            *cursor = 0;
+            return Some(first.value);
+        }
+        let last = ks.last().unwrap();
+        if t >= last.time {
+            *cursor = (ks.len() - 2) as u32;
+            return Some(last.value);
+        }
+        let last_bracket = ks.len() - 2;
+        let c = *cursor as usize;
+        let i = if c <= last_bracket && ks[c].time <= t && t < ks[c + 1].time {
+            c
+        } else if c < last_bracket && ks[c + 1].time <= t && t < ks[c + 2].time {
+            *cursor = (c + 1) as u32;
+            c + 1
+        } else {
+            let idx = ks.partition_point(|k| k.time <= t).saturating_sub(1).min(last_bracket);
+            *cursor = idx as u32;
+            idx
+        };
+        Some(self.sample_bracket(t, i))
+    }
+
     /// Value at time `t`, clamped to the first/last key. Quaternions (N = 4) are
     /// interpolated component-wise and normalised by the caller.
     pub fn sample(&self, t: f32) -> Option<[f32; N]> {
@@ -171,6 +224,69 @@ fn short_key_brackets_match_partition_sampling_bit_for_bit() {
                 assert_eq!(bits(track.sample(t)), bits(reference(&track, t)), "{kind:?} at {t} in {times:?}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cursor_sampling_matches_binary_search_bit_for_bit() {
+    for times in [
+        &[][..],
+        &[0.0],
+        &[0.0, 2.0],
+        &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        &[0.0, 1.0, 1.0, 2.5, 2.5, 4.0],
+    ] {
+        for kind in [KeyKind::Constant, KeyKind::Linear, KeyKind::XyzRotation, KeyKind::Quadratic, KeyKind::Tbc] {
+            let track = Keys {
+                kind,
+                keys: times
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &time)| Key {
+                        time,
+                        value: [i as f32 * 3.5 - 2.0],
+                        forward: [-0.5],
+                        backward: [0.75],
+                        tbc: [0.1, -0.2, 0.3],
+                    })
+                    .collect(),
+            };
+            let mut cursor = 0u32;
+            // Forward, backward, loop wrap, and out-of-range queries.
+            let probe = [-1.0, 0.0, 0.25, 0.99, 1.0, 1.5, 2.5, 3.25, 4.9, 5.0, 6.0, 0.1, 2.4, 1.0, 0.0, f32::NAN];
+            for &t in &probe {
+                let bits = |sample: Option<[f32; 1]>| sample.map(|v| v.map(f32::to_bits));
+                assert_eq!(
+                    bits(track.sample_with_cursor(t, &mut cursor)),
+                    bits(track.sample(t)),
+                    "cursor mismatch for {kind:?} at {t} in {times:?}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nlerp_matches_slerp_within_tolerance_and_takes_shortest_arc() {
+    let a = [1.0f32, 0.0, 0.0, 0.0];
+    // 30 deg rotation around Z, plus negated antipodal copy (must still take short arc).
+    let half = 30.0f32.to_radians() * 0.5;
+    let b = [half.cos(), 0.0, 0.0, half.sin()];
+    let b_neg = b.map(|x| -x);
+    for step in 0..=20 {
+        let u = step as f32 / 20.0;
+        let s = slerp(a, b, u);
+        let n = nlerp(a, b, u);
+        let n_neg = nlerp(a, b_neg, u);
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2] + n[3] * n[3]).sqrt();
+        assert!((len - 1.0).abs() < 1e-5, "unit length {len}");
+        let dot = (s[0] * n[0] + s[1] * n[1] + s[2] * n[2] + s[3] * n[3]).abs();
+        let angle_err = 2.0 * dot.clamp(0.0, 1.0).acos();
+        assert!(angle_err < 0.01, "nlerp vs slerp err {angle_err} rad at u={u}");
+        let dot_neg = (n[0] * n_neg[0] + n[1] * n_neg[1] + n[2] * n_neg[2] + n[3] * n_neg[3]).abs();
+        assert!(dot_neg > 0.99999, "antipodal shortest arc failed at u={u}");
     }
 }
 
@@ -492,6 +608,26 @@ fn finite<const N: usize>(v: &[f32; N]) -> bool {
 }
 
 impl<const N: usize> Channel<N> {
+    /// Cursor-accelerated version of [`Self::sample`], matching it bit-for-bit for
+    /// [`Channel::Keys`] and delegating other variants [design].
+    #[inline]
+    pub fn sample_with_cursor(&self, t: f32, cursor: &mut u32) -> Option<[f32; N]> {
+        let raw = match self {
+            Channel::Static(v) => *v,
+            Channel::Keys(k) => k.sample_with_cursor(t, cursor),
+            Channel::BSpline { start, stop, spline } => {
+                let span = stop - start;
+                let u = if span > 0.0 { (t - start) / span } else { 0.0 };
+                spline.eval_array(u)
+            }
+            Channel::Path(p) => {
+                let v = p.sample(t)?;
+                Some(std::array::from_fn(|k| v.get(k).copied().unwrap_or(0.0)))
+            }
+        };
+        raw.filter(finite)
+    }
+
     /// The value at `t`; `None` where it is not a finite number (a broken file's keys,
     /// or finite keys whose interpolation overflows), so the caller keeps its rest value
     /// rather than passing NaN on to a transform.
@@ -535,6 +671,47 @@ pub struct TransformTrack {
 }
 
 impl TransformTrack {
+    /// Cursor-accelerated version of [`Self::rotation_at`]: uses `cursor` for O(1)
+    /// sequential bracket lookup and, when `NVF_ANIM_NLERP` is enabled, hemisphere-aligned
+    /// [`nlerp`] + fast normalization [design].
+    #[inline]
+    pub fn rotation_at_with_cursor(&self, t: f32, cursor: &mut TrackCursor) -> Option<[f32; 4]> {
+        if let Some(e) = &self.euler {
+            let a: [f32; 3] = std::array::from_fn(|k| e[k].sample_with_cursor(t, &mut cursor.euler[k]).map_or(0.0, |v| v[0]));
+            return Some(euler_xyz_to_quat(a)).filter(finite);
+        }
+        let fast = nvf_anim_nlerp();
+        match &self.rotation {
+            Channel::Keys(k) => {
+                let q = sample_quat_keys_with_cursor_mode(k, t, &mut cursor.rot, fast)?;
+                if fast {
+                    Some(q).filter(finite)
+                } else {
+                    Some(normalize(q)).filter(finite)
+                }
+            }
+            other => {
+                let q = other.sample_with_cursor(t, &mut cursor.rot)?;
+                let n = if fast { normalize_fast(q) } else { normalize(q) };
+                Some(n).filter(finite)
+            }
+        }
+    }
+
+    /// Cursor-accelerated version of [`Self::rotation_after`] [design].
+    #[inline]
+    pub fn rotation_after_with_cursor(&self, t: f32, cycles: i64, cursor: &mut TrackCursor) -> Option<[f32; 4]> {
+        let q = self.rotation_at_with_cursor(t, cursor)?;
+        match self.per_cycle {
+            Some(d) if cycles != 0 => {
+                let p = quat_mul(q, quat_pow(d, cycles));
+                let n = if nvf_anim_nlerp() { normalize_fast(p) } else { normalize(p) };
+                Some(n).filter(finite)
+            }
+            _ => Some(q),
+        }
+    }
+
     /// Rotation at `t` as a normalised quaternion (w, x, y, z); `None` where it is not
     /// a finite number.
     pub fn rotation_at(&self, t: f32) -> Option<[f32; 4]> {
@@ -542,11 +719,16 @@ impl TransformTrack {
             let a: [f32; 3] = std::array::from_fn(|k| e[k].sample(t).map_or(0.0, |v| v[0]));
             return Some(euler_xyz_to_quat(a)).filter(finite);
         }
+        let fast = nvf_anim_nlerp();
         let q = match &self.rotation {
-            Channel::Keys(k) => sample_quat_keys(k, t)?,
+            Channel::Keys(k) => {
+                let q = sample_quat_keys_mode(k, t, fast)?;
+                return if fast { Some(q).filter(finite) } else { Some(normalize(q)).filter(finite) };
+            }
             other => other.sample(t)?,
         };
-        Some(normalize(q)).filter(finite)
+        let n = if fast { normalize_fast(q) } else { normalize(q) };
+        Some(n).filter(finite)
     }
 
     /// Rotation at `t` after `cycles` whole cycles of a looping clip: for a track with a
@@ -609,6 +791,34 @@ fn normalize(q: [f32; 4]) -> [f32; 4] {
     q.map(|x| x / len)
 }
 
+/// Fast unit normalization for normal finite quaternions, falling back to overflow-safe
+/// [`normalize`] for tiny/huge/non-finite inputs [design].
+#[inline]
+fn normalize_fast(q: [f32; 4]) -> [f32; 4] {
+    let len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if len2 > 1e-12 && len2.is_finite() {
+        let inv = 1.0 / len2.sqrt();
+        [q[0] * inv, q[1] * inv, q[2] * inv, q[3] * inv]
+    } else {
+        normalize(q)
+    }
+}
+
+/// Hemisphere-aligned normalised linear interpolation along the shorter arc: avoids trig
+/// (`acos`/`sin`) of [`slerp`] while staying within ~0.001 rad for typical animation
+/// keyframe spacing [design].
+#[inline]
+pub fn nlerp(a: [f32; 4], b: [f32; 4], u: f32) -> [f32; 4] {
+    let dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    let sign = if dot < 0.0 { -1.0 } else { 1.0 };
+    normalize_fast([
+        a[0] + (sign * b[0] - a[0]) * u,
+        a[1] + (sign * b[1] - a[1]) * u,
+        a[2] + (sign * b[2] - a[2]) * u,
+        a[3] + (sign * b[3] - a[3]) * u,
+    ])
+}
+
 /// Spherical linear interpolation along the shorter arc [documented: Shoemake 1985,
 /// "Animating rotation with quaternion curves"].
 pub fn slerp(a: [f32; 4], b: [f32; 4], u: f32) -> [f32; 4] {
@@ -628,28 +838,74 @@ pub fn slerp(a: [f32; 4], b: [f32; 4], u: f32) -> [f32; 4] {
     std::array::from_fn(|k| wa * a[k] + wb * b[k])
 }
 
+#[inline]
+fn sample_quat_keys_mode(k: &Keys<4>, t: f32, use_nlerp: bool) -> Option<[f32; 4]> {
+    let ks = &k.keys;
+    let first = ks.first()?;
+    if ks.len() == 1 || t <= first.time {
+        return Some(if use_nlerp { normalize_fast(first.value) } else { first.value });
+    }
+    let last = ks.last().unwrap();
+    if t >= last.time {
+        return Some(if use_nlerp { normalize_fast(last.value) } else { last.value });
+    }
+    let i = ks.partition_point(|x| x.time <= t).saturating_sub(1).min(ks.len() - 2);
+    let (a, b) = (&ks[i], &ks[i + 1]);
+    if k.kind == KeyKind::Constant {
+        return Some(if use_nlerp { normalize_fast(a.value) } else { a.value });
+    }
+    let span = b.time - a.time;
+    let u = if span > 0.0 { (t - a.time) / span } else { 0.0 };
+    Some(if use_nlerp { nlerp(a.value, b.value, u) } else { slerp(a.value, b.value, u) })
+}
+
+#[inline]
+fn sample_quat_keys_with_cursor_mode(k: &Keys<4>, t: f32, cursor: &mut u32, use_nlerp: bool) -> Option<[f32; 4]> {
+    let ks = &k.keys;
+    let first = ks.first()?;
+    if ks.len() == 1 || t <= first.time {
+        *cursor = 0;
+        return Some(if use_nlerp { normalize_fast(first.value) } else { first.value });
+    }
+    let last = ks.last().unwrap();
+    if t >= last.time {
+        *cursor = (ks.len() - 2) as u32;
+        return Some(if use_nlerp { normalize_fast(last.value) } else { last.value });
+    }
+    let last_bracket = ks.len() - 2;
+    let c = *cursor as usize;
+    let i = if c <= last_bracket && ks[c].time <= t && t < ks[c + 1].time {
+        c
+    } else if c < last_bracket && ks[c + 1].time <= t && t < ks[c + 2].time {
+        *cursor = (c + 1) as u32;
+        c + 1
+    } else {
+        let idx = ks.partition_point(|x| x.time <= t).saturating_sub(1).min(last_bracket);
+        *cursor = idx as u32;
+        idx
+    };
+    let (a, b) = (&ks[i], &ks[i + 1]);
+    if k.kind == KeyKind::Constant {
+        return Some(if use_nlerp { normalize_fast(a.value) } else { a.value });
+    }
+    let span = b.time - a.time;
+    let u = if span > 0.0 { (t - a.time) / span } else { 0.0 };
+    Some(if use_nlerp { nlerp(a.value, b.value, u) } else { slerp(a.value, b.value, u) })
+}
+
+/// Cursor-accelerated quaternion key sampling (`nlerp` when `NVF_ANIM_NLERP` is enabled,
+/// `slerp` otherwise) [design].
+#[inline]
+pub fn sample_quat_keys_with_cursor(k: &Keys<4>, t: f32, cursor: &mut u32) -> Option<[f32; 4]> {
+    sample_quat_keys_with_cursor_mode(k, t, cursor, nvf_anim_nlerp())
+}
+
 /// Quaternion keys: step for constant keys, slerp otherwise. Quadratic and TBC rotation
 /// keys are approximated by slerp between neighbouring keys [hypothesis: the original
 /// uses a smoother quaternion spline; 180 of 213,701 transform tracks use TBC rotation
 /// keys and none use quadratic ones, observed].
 pub fn sample_quat_keys(k: &Keys<4>, t: f32) -> Option<[f32; 4]> {
-    let ks = &k.keys;
-    let first = ks.first()?;
-    if ks.len() == 1 || t <= first.time {
-        return Some(first.value);
-    }
-    let last = ks.last().unwrap();
-    if t >= last.time {
-        return Some(last.value);
-    }
-    let i = ks.partition_point(|x| x.time <= t).saturating_sub(1).min(ks.len() - 2);
-    let (a, b) = (&ks[i], &ks[i + 1]);
-    if k.kind == KeyKind::Constant {
-        return Some(a.value);
-    }
-    let span = b.time - a.time;
-    let u = if span > 0.0 { (t - a.time) / span } else { 0.0 };
-    Some(slerp(a.value, b.value, u))
+    sample_quat_keys_mode(k, t, false)
 }
 
 /// Rotation applying X, then Y, then Z about fixed axes [hypothesis: the order used by

@@ -916,7 +916,7 @@ struct LoadList {
     /// blocks the main thread [design].
     pending_thumb: Option<PendingThumbTask>,
     /// Decoded thumbnails cached for the current open of the load/save page [design].
-    thumb_cache: std::collections::HashMap<PathBuf, Option<Handle<Image>>>,
+    thumb_cache: bevy::platform::collections::HashMap<PathBuf, Option<Handle<Image>>>,
 }
 
 impl LoadList {
@@ -2515,9 +2515,9 @@ impl Plugin for PausePlugin {
             // The aid's keys go in as the window's would, before Bevy reads them; the search's
             // text is taken after (and after the controller's menu keys), before the game's
             // input reads the keys; the aid's pointer before the UI looks under it.
-            .add_systems(PreUpdate, type_aid.before(bevy::input::InputSystems))
+            .add_systems(PreUpdate, crate::aid_systems(type_aid, &["NVF_PLAY_TEST_PAUSE_MENU"]).before(bevy::input::InputSystems))
             .add_systems(PreUpdate, collect_search_keys.in_set(CaptureText).after(bevy::input::InputSystems).after(crate::pad::menu_keys))
-            .add_systems(PreUpdate, pointer_aid.after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus))
+            .add_systems(PreUpdate, crate::aid_systems(pointer_aid, &["NVF_PLAY_TEST_PAUSE_MENU"]).after(bevy::input::InputSystems).before(bevy::ui::UiSystems::Focus))
             .add_systems(Update, freeze_picture.after(PlaySet::Ui).before(PlaySet::Sync))
             .add_systems(
                 Update,

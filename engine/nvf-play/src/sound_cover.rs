@@ -31,7 +31,7 @@
 
 use crate::settings::{add_setting, Setting};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// The cover, in the noise's units, of a sound heard at its full loudness [design].
@@ -157,7 +157,7 @@ pub struct SoundCoverPlugin;
 
 impl Plugin for SoundCoverPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SoundCover>().add_systems(Last, (take_one_shots, report));
+        app.init_resource::<SoundCover>().add_systems(Last, (take_one_shots, report.in_set(nvf_assets::ExitReportSet)));
         add_setting(
             app,
             Setting {

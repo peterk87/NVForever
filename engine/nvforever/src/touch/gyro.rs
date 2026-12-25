@@ -9,7 +9,7 @@ use nvf_play::{
     bindings::{Bindings, InputDevice},
     settings::{self, ChoiceList, Setting, Slider},
 };
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 pub(super) const BUTTON: usize = 18;
 const KEYS: [&str; 8] = [

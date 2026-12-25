@@ -30,6 +30,8 @@ pub mod pick;
 pub mod see_through;
 pub mod touch;
 #[cfg(test)]
+mod reach_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use fnv_extender::traits::*;
@@ -40,6 +42,9 @@ use crate::sim::SimState;
 use crate::visual_root_cache::VisualRootCache;
 use crate::loading::TravelRequest;
 use crate::{space, OpenContainer, PlaySet, PlayState, PlayWorld, RefChanged, RefVisual, Travel};
+use bevy::camera::primitives::Aabb;
+use bevy::camera::visibility::{nvf_radius_sq, NvfStill, NvfTicks, NvfVisibilityPass};
+use bevy::math::{Affine3A, Vec3A};
 use bevy::prelude::*;
 use fnv_phys::{layers, Filter, Owner};
 use fnv_sim::forms::{BaseData, ItemKind};
@@ -47,7 +52,7 @@ use fnv_sim::world::Outcome;
 use fnv_sim::FormId;
 use outcome::{Action, Effect};
 use pick::{Pick, RayHit, Source, REACH};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub struct ActivatePlugin;
 
@@ -310,7 +315,7 @@ pub(crate) fn find_target(
     mut phys: Option<ResMut<PhysState>>,
     mut sim: ResMut<SimState>,
     play: Res<PlayWorld>,
-    visuals: crate::PickVisuals,
+    (visuals, still): (Boxes, Option<Res<NvfVisibilityPass>>),
     mut target: ResMut<Target>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     control: Option<Res<crate::control::PlayerControl>>,
@@ -332,7 +337,7 @@ pub(crate) fn find_target(
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
-        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),p2b_hooks:p2b_hooks.as_deref_mut()};
+        visuals:&visuals,still:still.as_deref(),script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),p2b_hooks:p2b_hooks.as_deref_mut()};
     let (mut new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
         if let Some(point)=touch.point() {
@@ -452,9 +457,61 @@ pub(crate) fn find_target(
     }
 }
 
+/// [`crate::PickVisuals`], and whether they moved.
+type Boxes<'w, 's> = Query<'w, 's, (Entity, &'static RefVisual, Ref<'static, Aabb>, Ref<'static, GlobalTransform>, &'static InheritedVisibility), Without<crate::DrawOnly>>;
+
+/// Calls `each` for every one of `visuals` that is shown and whose box's bounding sphere
+/// (`pick::bounding_sphere`) is within `REACH` of `eye`. Where the visibility pass knows
+/// sixteen neighbours that stood still since, their distance is asked for once.
+fn boxes_in_reach(visuals: &Boxes, still: Option<&NvfVisibilityPass>, eye: Vec3A, mut each: impl FnMut(&RefVisual, &Aabb, &Affine3A)) {
+    let mut one = |r: &RefVisual, aabb: &Aabb, gt: &GlobalTransform| {
+        let t = gt.affine();
+        // Tested on squared lengths without a square root.
+        let d2 = (t.transform_point3a(aabb.center) - eye).length_squared();
+        let rem = d2 - REACH * REACH;
+        if rem > 0.0 {
+            let sr_sq = nvf_radius_sq(&t, aabb.half_extents);
+            let rem = rem - sr_sq;
+            if rem > 0.0 && rem * rem > 4.0 * REACH * REACH * sr_sq {
+                return;
+            }
+        }
+        each(r, aabb, &t);
+    };
+    let Some(tables) = still.and_then(|_| visuals.contiguous_iter().ok()) else {
+        for (_, r, aabb, gt, _) in visuals.iter().filter(|(.., v)| v.get()) {
+            one(r, &aabb, &gt);
+        }
+        return;
+    };
+    for (entities, refs, boxes, places, shown) in tables {
+        let known = still.and_then(|still| still.still(entities));
+        let (ticks, now) = ([NvfTicks::of(&places), NvfTicks::of(&boxes)], places.this_run_tick());
+        for first in (0..entities.len()).step_by(NvfStill::TOGETHER) {
+            let rows = first..(first + NvfStill::TOGETHER).min(entities.len());
+            // A bit for each row that may be in reach.
+            let mut near = (1_u32 << rows.len()) - 1;
+            if let Some(around) = known.as_ref().and_then(|known| known.around(first, &entities[rows], &ticks, now)) {
+                let away = ((eye - around.center).abs() - around.half).max(Vec3A::ZERO).length();
+                if away > REACH + around.largest_radius_sq.sqrt() + around.unsure(eye.abs().element_sum() + REACH) {
+                    continue;
+                }
+                near &= !around.beyond(eye, REACH);
+            }
+            while near != 0 {
+                let row = first + near.trailing_zeros() as usize;
+                near &= near - 1;
+                if shown[row].get() {
+                    one(&refs[row], &boxes[row], &places[row]);
+                }
+            }
+        }
+    }
+}
+
 struct TargetPicker<'a,'w,'s>{
     phys:Option<&'a mut PhysState>,sim:&'a mut SimState,play:&'a PlayWorld,
-    visuals:&'a crate::PickVisuals<'w,'s>,script:Option<&'a mut crate::script::ScriptState>,
+    visuals:&'a Boxes<'w,'s>,still:Option<&'a NvfVisibilityPass>,script:Option<&'a mut crate::script::ScriptState>,
     talkers:&'a mut HashMap<u32,(bool,f64)>,parts:Option<&'a crate::hitvol::ActorParts>,
     combat:Option<&'a crate::combat::Combat>,
     talk:Option<&'a crate::coop_talk::TalkGuard>,
@@ -553,19 +610,21 @@ impl TargetPicker<'_,'_,'_>{
         let talks = sim.base_of(id).and_then(|b| sim.forms.get(b)).is_some_and(|f| f.sig == *b"TACT");
         talks && phys.as_deref().is_some_and(|p| !p.world.ref_has_body(id))
     };
-    let bounds = visuals.iter().filter(|(r, _, _, v)| v.get() && place.is_none_or(|p| p.holds(r.0))).filter_map(|(r, aabb, gt, _)| {
-        let t = gt.affine();
-        let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
-        let (sc, sr) = pick::bounding_sphere(&t, c, h);
-        if sc.distance(o) - sr > REACH {
-            return None;
+    let mut bounds: Vec<pick::BoxSpan> = Vec::new();
+    boxes_in_reach(visuals, self.still, o.into(), |r, aabb, t| {
+        // The same place filter as before, after the cheap reach test. With a
+        // second place staged, avoid looking up each distant mesh's cell.
+        if place.is_some_and(|p| !p.holds(r.0)) {
+            return;
         }
-        let (entry, exit) = pick::ray_box_span(o, d, &t, c, h)?;
+        let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+        let Some((entry, exit)) = pick::ray_box_span(o, d, t, c, h) else { return };
         // Asked last: only of the few boxes the ray enters.
-        (!intangible(r.0)).then_some((r.0, entry, exit))
+        if !intangible(r.0) {
+            // An actor's box is rough (`pick::choose_precise_first`, #3125).
+            bounds.push((r.0, entry, exit, sim.is_actor(r.0)));
+        }
     });
-    // An actor's box is rough (`pick::choose_precise_first`, #3125).
-    let bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
     // The crosshair reference and its prompt preview, published (OnCrosshairOff/On run)
     // only once the prompt's target is known below, so a handler's
     // GetIsActivationPromptShown answers for this frame's target, not the last frame's
@@ -637,14 +696,14 @@ impl TargetPicker<'_,'_,'_>{
     // The containers among the boxes give way to what lies inside them (#3351), activators
     // to an item lying in their box (the note on a radio, #3937), nothing else
     // (`pick::choose_inside`).
-    let of_kind = |kind: fn(&BaseData) -> bool| -> std::collections::HashSet<u32> {
+    let of_kind = |kind: fn(&BaseData) -> bool| -> bevy::platform::collections::HashSet<u32> {
         bounds.iter().map(|b| b.0).chain(hit.and_then(|h| h.form_id)).filter(|&id| sim.base_of(id).and_then(|b| sim.world.activation_base(b)).is_some_and(|f| kind(&f.data))).collect()
     };
     let containers = of_kind(|d| matches!(d, BaseData::Container(_)));
     let activators = of_kind(|d| matches!(d, BaseData::Activator));
     let items = of_kind(|d| matches!(d, BaseData::Item(_)));
     let yields = |outer: u32, inner: u32| containers.contains(&outer) || (activators.contains(&outer) && items.contains(&inner));
-    let beds: std::collections::HashSet<u32> = match script.as_deref().and_then(|s| s.rt.as_ref()) {
+    let beds: bevy::platform::collections::HashSet<u32> = match script.as_deref().and_then(|s| s.rt.as_ref()) {
         Some(rt) if furniture_seen => {
             bounds.iter().map(|b| b.0).filter(|&id| is_bed(&rt.game, sim, id)).collect()
         }
@@ -752,6 +811,9 @@ impl TargetPicker<'_,'_,'_>{
     let body_ray_distance = |actor: u32| {
         crate::hitvol::ray_miss(&parts?.by_ref.get(&actor)?.segments, ray_origin, ray_dir, body_ray)
     };
+    // A container the ray hits wins over the box of a workbench the ray went past.
+    let passed = |id: u32| activators.contains(&id) && phys.as_deref().is_some_and(|p| p.world.ref_collision_box(id).is_some());
+    let kept = pick::set_aside_passed(raw_hit, kept, REACH, |id| containers.contains(&id) && describe_once(id).is_some(), passed);
     let picked = pick::choose_inside_with_body(hit, raw_hit, kept, REACH, yields, body_ray_distance, |id| describe_once(id).is_some());
     // How far the sleeper's body is from the eye: its posed bones (`crate::hitvol::ActorParts`,
     // which follow the lying body), else its render boxes (rough: the bind pose).
@@ -763,8 +825,8 @@ impl TargetPicker<'_,'_,'_>{
         }
         visuals
             .iter()
-            .filter(|(r, _, _, v)| r.0 == actor && v.get())
-            .filter_map(|(_, aabb, gt, _)| pick::box_distance(o, &gt.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)))
+            .filter(|(_, r, _, _, v)| r.0 == actor && v.get())
+            .filter_map(|(_, _, aabb, gt, _)| pick::box_distance(o, &gt.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)))
             .reduce(f32::min)
     };
     let picked = pick::to_occupant(picked, |id| sleepers.get(&id).and_then(|&a| Some((a, body_distance(a)?))), REACH, |id| describe_once(id).is_some());
@@ -790,13 +852,14 @@ impl TargetPicker<'_,'_,'_>{
         let empty = holds_nothing(game, sim, form_id, &action);
         Targeted { form_id, name, action, distance, source, crime, empty, through }
     });
-    // Open water met before anything solid, and nearer than the target picked, is drunk
-    // from (#8372): what floats above the surface or stands in front of it keeps the
-    // crosshair [hypothesis: the original's crosshair can be on cell water, GECK wiki
-    // GetCrosshairRefEx; that something sunk under the surface yields to the water is
-    // ours]. GetCrosshairRef stays the collision hit above.
+    // Open water met before anything solid is drunk from (#8372) when the crosshair has
+    // nothing else to offer: whatever has a prompt keeps it, above the surface or sunk
+    // under it [observed: player report, the footlockers on the flooded floor of the
+    // Magnetohydraulics Complex (Old World Blues, 0x03014467 the water) could not be
+    // opened from above, Drink took their place]. GetCrosshairRef stays the collision hit
+    // above.
     let chosen = match (water, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
-        (Some((id, distance)), Some(rt)) if raw_hit.is_none_or(|h| distance < h.distance) && chosen.as_ref().is_none_or(|c| distance < c.distance) => {
+        (Some((id, distance)), Some(rt)) if raw_hit.is_none_or(|h| distance < h.distance) && chosen.as_ref().is_none_or(|c| distance < c.distance && !c.prompted()) => {
             water_target(rt, sim, id, distance).or(chosen)
         }
         _ => chosen,
@@ -1848,10 +1911,12 @@ pub fn sync_visuals(
     index: Option<Res<VisualRootCache>>,
 ) {
     let script = script.as_deref();
-    let mut present: HashMap<u32, bool> = HashMap::new();
-    for (r, mut v) in &mut visuals.p0() {
-        if !*present.entry(r.0).or_insert_with(|| drawn(&sim, script, r.0)) {
-            v.set_if_neq(Visibility::Hidden);
+    if crate::visual_root_cache::may_have_additions(index.as_ref()) {
+        let mut present: HashMap<u32, bool> = HashMap::new();
+        for (r, mut v) in &mut visuals.p0() {
+            if !*present.entry(r.0).or_insert_with(|| drawn(&sim, script, r.0)) {
+                v.set_if_neq(Visibility::Hidden);
+            }
         }
     }
     let mut changed: HashMap<u32, (usize, bool)> = HashMap::new();

@@ -108,13 +108,31 @@ pub struct CoopSeat {
 pub use fnv_game::coop::{is_player_actor, PUPPET_BASE, PUPPET_COUNT};
 
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DownedDrawSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SyncingDrawSet;
+
 pub struct CoopDownedPlugin;
 
 impl Plugin for CoopDownedPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<DownedScreen>().init_resource::<SyncingScreen>().init_resource::<DownedPlayers>().init_resource::<CoopPeerActors>().init_resource::<CoopMeltdown>().init_resource::<CoopSeat>();
         if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
-            app.add_systems(Update, (draw, draw_syncing).in_set(PlaySet::Ui));
+            app.add_systems(Update, (draw.in_set(DownedDrawSet), draw_syncing.in_set(SyncingDrawSet)).in_set(PlaySet::Ui));
+            nvf_assets::gate_set(app, Update, DownedDrawSet, |s: Res<DownedScreen>, mut was: Local<bool>| {
+                let on = s.0.is_some();
+                let run = on || *was;
+                *was = on;
+                run
+            });
+            nvf_assets::gate_set(app, Update, SyncingDrawSet, |s: Res<SyncingScreen>, mut was: Local<bool>| {
+                let on = s.0;
+                let run = on || *was;
+                *was = on;
+                run
+            });
         }
     }
 }

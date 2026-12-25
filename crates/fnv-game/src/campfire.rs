@@ -108,7 +108,7 @@ impl Game<'_> {
     }
 
     /// Where reference `r` stands now, without materialising it.
-    fn ref_pos(&self, r: FormId) -> Option<[f32; 3]> {
+    pub(crate) fn ref_pos(&self, r: FormId) -> Option<[f32; 3]> {
         match self.world.peek(r) {
             Some(s) => Some(s.pos),
             None => self.world.placed.get(r).map(|p| p.pos),

@@ -25,7 +25,7 @@ use crate::world::{Streamer, WorldData};
 use bevy::prelude::*;
 use nvf_rtgi::{Cancel, EmissionSample, LightState, PreparedScene, SceneLimits, V3};
 use nvf_rtgi_live::Tables;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// [design] How far beyond the window's box shapes are taken (contract: 2,048 units): what a probe
 /// at its edge sees close by.

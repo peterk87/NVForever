@@ -406,7 +406,9 @@ restore dropped effects. See [timed aid settlement](../spec-notes/aid-endurance-
   screen alone. The old run sees the file, takes it
   away, writes its exit logs and ends the process at once (not taking its world apart,
   which held its memory about 2 s more). The new run makes its game and puts the save
-  back only once the file is gone (or 2 s after writing it, for an old run that died):
+  back only once the file is gone (or 2 s after writing it, for an old run that died; at
+  once, writing no file, when it saw the old run's process end before its GPU device
+  opened, which is the usual order on Windows, Linux and macOS):
   on a busy machine the screen's first frames were slow enough for the save to go back
   before the window was shown, the old run still holding its game (#1651). The pause menu's return to the main menu (`--menu`) goes the
   same way. If the new run ends before it is shown (it stops at the start), the screen

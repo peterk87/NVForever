@@ -11,6 +11,7 @@
 //! files each drawn actor's matching entries give it ([`AnimFolders::active`]), which the
 //! engine adds to SetActorAnimationPath's replacements (`Game::anim_overrides`).
 
+use fnv_sim::form::FormMap;
 use fnv_game::game::Game;
 use fnv_sim::FormId;
 use rand_core::RngCore;
@@ -717,7 +718,7 @@ impl NvseAnimFoldersGame for Game<'_> {
         }
         let mut entries = std::mem::take(&mut self.anim_folders.entries);
         let (authored, index) = entries.indexed();
-        let mut cached_non_polled = HashMap::new();
+        let mut cached_non_polled = FormMap::default();
         let mut active = HashMap::new();
         for &a in &actors {
             self.eval_anim_folders_for(authored, Some(index), a, &mut cached_non_polled, &mut active);
@@ -767,14 +768,14 @@ pub(crate) trait NvseAnimFoldersOwn {
         entries: &[FolderEntry],
         index: Option<&FolderIndex>,
         a: FormId,
-        cached_non_polled: &mut HashMap<FormId, Vec<usize>>,
+        cached_non_polled: &mut FormMap<Vec<usize>>,
         active: &mut HashMap<(FormId, bool), Vec<String>>,
     );
     fn eval_polled_folders_for(
         &mut self,
         entries: &[FolderEntry],
         a: FormId,
-        cached_non_polled: &HashMap<FormId, Vec<usize>>,
+        cached_non_polled: &FormMap<Vec<usize>>,
         active: &mut HashMap<(FormId, bool), Vec<String>>,
     );
     fn refresh_due_anim_folders(&mut self, slot: u64);
@@ -950,7 +951,7 @@ impl NvseAnimFoldersOwn for Game<'_> {
         entries: &[FolderEntry],
         index: Option<&FolderIndex>,
         a: FormId,
-        cached_non_polled: &mut HashMap<FormId, Vec<usize>>,
+        cached_non_polled: &mut FormMap<Vec<usize>>,
         active: &mut HashMap<(FormId, bool), Vec<String>>,
     ) {
         let base = fnv_game::functions::base_of(self, a);
@@ -989,7 +990,7 @@ impl NvseAnimFoldersOwn for Game<'_> {
         &mut self,
         entries: &[FolderEntry],
         a: FormId,
-        cached_non_polled: &HashMap<FormId, Vec<usize>>,
+        cached_non_polled: &FormMap<Vec<usize>>,
         active: &mut HashMap<(FormId, bool), Vec<String>>,
     ) {
         let base = fnv_game::functions::base_of(self, a);
@@ -1098,7 +1099,7 @@ mod tests {
             });
         }
 
-        let mut scan_matches = HashMap::new();
+        let mut scan_matches = FormMap::default();
         let mut scan_active = HashMap::new();
         let entries = g.anim_folders.entries.to_vec();
         let mut scan = new_game();

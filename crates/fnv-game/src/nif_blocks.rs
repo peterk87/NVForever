@@ -7,6 +7,7 @@
 //! reads back in the same frame]. No memory layout of the original is used: nodes are
 //! known by name, as on the pages (extender-compat.md §5.8).
 
+use fnv_sim::form::FormSet;
 use crate::game::Game;
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -181,7 +182,7 @@ pub struct SceneMirror {
     /// for one ends on that, not on a frame count (#7900).
     missing: HashSet<(FormId, ModelView)>,
     player_view: ModelView,
-    watched: HashSet<FormId>,
+    watched: FormSet,
     /// Changes whenever watched gains a reference ([SceneMirror::watched_stamp]).
     watched_stamp: u64,
     /// Whether the load order's scripts call a NIF block function
@@ -552,6 +553,24 @@ impl SceneMirror {
         let view = self.resolve_view(r, view);
         self.set_tree_for(r, view, nodes);
         self.identified.insert((r, view), Some(model));
+    }
+
+    /// Rebuild a drawn tree using the previous vector and its allocations. Fill
+    /// every field anew. Return the actual root for an identified tree, or None
+    /// for a model read from a file. Publish through the usual setters so the
+    /// session's property overrides and load notifications still apply. The
+    /// result says whether the tree was identified.
+    pub fn rebuild_tree_for(&mut self, r: FormId, view: ModelView, build: impl FnOnce(&mut Vec<SceneNode>) -> Option<u64>) -> bool {
+        let view = self.resolve_view(r, view);
+        // Leave the key present. A refresh is not a second model load.
+        let mut nodes = self.trees.get_mut(&(r, view)).map(std::mem::take).unwrap_or_default();
+        if let Some(root) = build(&mut nodes) {
+            self.set_identified_model_for(r, view, root, nodes);
+            true
+        } else {
+            self.set_tree_for(r, view, nodes);
+            false
+        }
     }
 
     /// A shape's alpha (`alpha`) or stencil property value for the session's reads and
@@ -1303,6 +1322,16 @@ impl<'t> NifCallFinder<'t> {
         NifCallFinder { table, opcodes }
     }
 
+    /// Each unit still walks its own program. Build the opcode set only once
+    /// for the same table, including its aliases. The borrow keeps the old
+    /// table alive if the game is given a replacement.
+    pub(crate) fn runtime(slot: &mut Option<Self>, table: &'t fnv_script::FunctionTable, program: &fnv_script::Program) -> bool {
+        if slot.as_ref().is_some_and(|finder| !std::ptr::eq(finder.table, table)) {
+            *slot = None;
+        }
+        slot.get_or_insert_with(|| Self::new(table)).program(program)
+    }
+
     fn opcode(&self, op: u16) -> bool {
         self.opcodes.contains(&op)
     }
@@ -1312,7 +1341,8 @@ impl<'t> NifCallFinder<'t> {
             return true;
         }
         let low = name.to_ascii_lowercase();
-        self.table.unnumbered.get(&low).is_some_and(|u| is_nif_block_function(&u.name)) || self.table.by_name(&low).is_some_and(|op| self.opcode(op))
+        self.table.unnumbered.get(&low).is_some_and(|u| is_nif_block_function(&u.name))
+            || (!self.opcodes.is_empty() && self.table.by_name(&low).is_some_and(|op| self.opcode(op)))
     }
 
     /// Whether the program calls one anywhere: in its blocks' statements (user-defined

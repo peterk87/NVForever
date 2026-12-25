@@ -660,7 +660,7 @@ fn seated_others(out: &(u32, u8, Vec<u8>), me: u8) -> Vec<u8> {
 
 /// A seated player whose game drops out (its table's view stops coming) leaves the match as
 /// if it had said so: the owner's own Leave handling forfeits its stake and tells the others.
-pub(crate) fn presence(mut tables: ResMut<Tables>, real: Res<Time<Real>>, mut missing: Local<std::collections::HashMap<u8, f32>>) {
+pub(crate) fn presence(mut tables: ResMut<Tables>, real: Res<Time<Real>>, mut missing: Local<bevy::platform::collections::HashMap<u8, f32>>) {
     let now = real.elapsed_secs();
     let Some(out) = tables.out.clone().filter(|_| tables.on) else {
         missing.clear();
@@ -787,7 +787,7 @@ mod tests {
         DartsView { owner, stake: 0, sides: vec![(owner, 301, Vec::new())], up: 0, turn_over: false, winner: None, aim: (0.0, 0.0), stuck: Vec::new(), open_seat: false, draw: 0, released: 0, flights: Vec::new(), foe: 0, players, teams: false, thrower: 0, lobby: None, bets: None }
     }
 
-    fn step(t: &mut Tables, local: &mut std::collections::HashMap<u8, f32>, now: f32) {
+    fn step(t: &mut Tables, local: &mut bevy::platform::collections::HashMap<u8, f32>, now: f32) {
         let out = t.out.clone().unwrap();
         let others = seated_others(&out, t.me.unwrap());
         local.retain(|p, _| others.contains(p));
@@ -808,7 +808,7 @@ mod tests {
     fn a_seated_player_whose_view_stops_is_counted_as_left_after_a_while() {
         let mut t = Tables { on: true, me: Some(0), ..Tables::default() };
         t.out = Some((7, game::DARTS, view(0, vec![0, 1]).encode()));
-        let mut gone = std::collections::HashMap::new();
+        let mut gone = bevy::platform::collections::HashMap::new();
         t.seen.insert(1, (7, game::DARTS, Vec::new(), 0.0));
         step(&mut t, &mut gone, 1.0);
         assert!(t.actions_in.is_empty(), "heard: still there");

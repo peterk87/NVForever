@@ -32,7 +32,7 @@
 //!   systems of placed actors (head tracking, hit volumes, outfits) leave it alone.
 
 use crate::actors::ActorWorld;
-use crate::limbs::{ActorRig, LimbRig};
+use crate::limbs::{ActorRig, BoneRadii, LimbRig, WarmRagdoll};
 use crate::locomotion::Dying;
 use bevy::math::Affine3A;
 use bevy::prelude::*;
@@ -48,7 +48,7 @@ use nvf_assets::guard::guarded;
 use nvf_play::combat::ActorPush;
 use nvf_play::phys::PhysState;
 use nvf_play::space;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A corpse this far under the terrain has fallen through it, game units; it is put back
@@ -149,6 +149,8 @@ pub const LIFTED_SPIN: f32 = 20.0;
 pub struct Ragdolls {
     /// By skeleton path; `None` for a skeleton without a usable ragdoll.
     cache: HashMap<String, Option<Arc<Ragdoll>>>,
+    /// Shared skeleton ragdoll cache warmed on worker threads by `limbs::BoneRadii`.
+    warm: Option<BoneRadii>,
     /// Ragdoll Templates by path under `meshes\`; `None` for a path the data lacks.
     templates: HashMap<String, Option<Arc<RagdollTemplate>>>,
     /// Bone poses (game space, in the ragdoll's body order) of corpses by reference.
@@ -161,6 +163,13 @@ pub struct Ragdolls {
     pub falling: HashSet<u32>,
     pub started: usize,
     pub restored: usize,
+    /// Of `restored`: corpses first seen far from the player, started at rest in their
+    /// death pose ([`corpse_rest`]).
+    pub rested_far: usize,
+    /// Frames in which [`ragdolls_per_frame`] held back a corpse's ragdoll to a later frame.
+    pub capped_frames: usize,
+    /// Corpses passed over for a later frame, counted once a frame ([`starts_later`]).
+    late: usize,
     pub rested: usize,
     pub lifted: usize,
     pub pushes: usize,
@@ -253,30 +262,25 @@ struct ProbeRow {
 
 impl Ragdolls {
     /// The ragdoll of the skeleton at `skeleton` (read once): at least two bodies and a
-    /// joint. A file that breaks the reader (a panic, caught) has no ragdoll.
+    /// joint. Reuses the worker's parse from [`BoneRadii`] when present and
+    /// `NVF_RAGDOLL_WARM` is on; falls back to reading `GameData` otherwise. A file that
+    /// breaks the reader (a panic, caught) has no ragdoll.
     fn data(&mut self, data: &GameData, skeleton: &str) -> Option<Arc<Ragdoll>> {
+        self.data_with_reader(skeleton, crate::limbs::ragdoll_warm_enabled(), |key| crate::limbs::read_ragdoll(data, key))
+    }
+
+    fn data_with_reader(&mut self, skeleton: &str, use_warm: bool, read_fallback: impl FnOnce(&str) -> WarmRagdoll) -> Option<Arc<Ragdoll>> {
         let key = fnv_vfs::normalize(skeleton);
-        self.cache
-            .entry(key.clone())
-            .or_insert_with(|| {
-                let bytes = data.read(&key)?;
-                let read = guarded(|| {
-                    let file = NifFile::parse(&bytes, Some(&data.schema)).map_err(|e| e.to_string())?;
-                    let dec = Decoded::new(&file, &bytes, &data.schema);
-                    Ok(fnv_collide::ragdoll::ragdoll(&file, &dec))
-                });
-                let r = match read {
-                    Ok(r) => r,
-                    Err(e) => {
-                        warn!("ragdoll: {key}: not read ({e}); no ragdoll for this skeleton");
-                        return None;
-                    }
-                };
-                let mass: f32 = r.bodies.iter().map(|b| b.object.mass).sum();
-                info!("ragdoll: {key}: {} bodies ({mass:.0} mass), {} joints{}", r.bodies.len(), r.joints.len(), if r.problems.is_empty() { String::new() } else { format!(", problems: {}", r.problems.join("; ")) });
-                (r.bodies.len() >= 2 && !r.joints.is_empty()).then(|| Arc::new(r))
-            })
-            .clone()
+        if let Some(cached) = self.cache.get(&key) {
+            return cached.clone();
+        }
+        let read = use_warm
+            .then(|| self.warm.as_ref().and_then(|w| w.ragdoll(&key)))
+            .flatten()
+            .unwrap_or_else(|| read_fallback(&key));
+        let entry = finish_ragdoll(&key, read);
+        self.cache.insert(key, entry.clone());
+        entry
     }
 
     /// The Ragdoll Template at `path` (an ARMO's BMCT, relative to `meshes\`; read once):
@@ -360,6 +364,27 @@ impl Ragdolls {
         }
         Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, past: calm::Past::default(), awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
     }
+}
+
+/// Log a skeleton's parsed ragdoll outcome and keep it only when it has at least two bodies
+/// and a joint.
+fn finish_ragdoll(key: &str, read: WarmRagdoll) -> Option<Arc<Ragdoll>> {
+    let r = match read {
+        WarmRagdoll::Missing => return None,
+        WarmRagdoll::Failed(e) => {
+            warn!("ragdoll: {key}: not read ({e}); no ragdoll for this skeleton");
+            return None;
+        }
+        WarmRagdoll::Parsed(r) => r,
+    };
+    let mass: f32 = r.bodies.iter().map(|b| b.object.mass).sum();
+    info!(
+        "ragdoll: {key}: {} bodies ({mass:.0} mass), {} joints{}",
+        r.bodies.len(),
+        r.joints.len(),
+        if r.problems.is_empty() { String::new() } else { format!(", problems: {}", r.problems.join("; ")) }
+    );
+    (r.bodies.len() >= 2 && !r.joints.is_empty()).then_some(r)
 }
 
 /// The Ragdoll Templates (ARMO BMCT) of the armour in `worn`, in that order, each once.
@@ -507,12 +532,16 @@ pub struct RagdollPlugin;
 
 impl Plugin for RagdollPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Ragdolls>()
+        app.init_resource::<BoneRadii>()
+            .init_resource::<Ragdolls>()
             .add_systems(Update, pose.after(nvf_play::PlaySet::Physics).run_if(resource_exists::<PhysState>))
             .add_systems(PostUpdate, start.after(bevy::transform::TransformSystems::Propagate).run_if(resource_exists::<PhysState>))
-            .add_systems(Last, report);
-        app.world_mut().resource_mut::<Ragdolls>().fail = forced_failures(std::env::var("NVF_PLAY_TEST_RAGDOLL_FAIL").ok().as_deref());
-        app.world_mut().resource_mut::<Ragdolls>().probe_on = std::env::var("NVF_PLAY_TEST_RAGDOLL_PROBE").is_ok_and(|v| v == "1");
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        let warm = app.world().resource::<BoneRadii>().clone();
+        let mut ragdolls = app.world_mut().resource_mut::<Ragdolls>();
+        ragdolls.warm = Some(warm);
+        ragdolls.fail = forced_failures(std::env::var("NVF_PLAY_TEST_RAGDOLL_FAIL").ok().as_deref());
+        ragdolls.probe_on = std::env::var("NVF_PLAY_TEST_RAGDOLL_PROBE").is_ok_and(|v| v == "1");
     }
 }
 
@@ -634,6 +663,7 @@ type Waiting = (
 
 /// Put waiting corpses' ragdolls in the world where the ground is loaded, and pass on
 /// the frame's shoves.
+#[allow(clippy::too_many_arguments)]
 fn start(
     mut phys: ResMut<PhysState>,
     mut ragdolls: ResMut<Ragdolls>,
@@ -641,9 +671,21 @@ fn start(
     mut corpses: Query<Waiting>,
     globals: Query<&GlobalTransform>,
     visual_base: Option<Res<crate::codemod_visual::BaseGlobals>>,
+    player: Option<Res<nvf_play::player::Player>>,
+    (streamer, time, mut crossing): (Option<Res<crate::world::Streamer>>, Option<Res<Time>>, Local<Crossing>),
 ) {
+    let pushes: Vec<&ActorPush> = pushes.read().collect();
+    let later = late_on().then(|| {
+        crossing.step(streamer.as_deref().is_some_and(|s| s.settled && !s.spawning.is_empty()), time.as_deref().map_or(0.0, |t| t.delta_secs()));
+        crossing.busy()
+    });
+    // The ragdolls falling or settling now.
+    let mut awake = if later.is_some() { corpses.iter().filter(|q| q.1.live && !q.1.settled).count() } else { 0 };
     let global = |entity| visual_base.as_deref().and_then(|poses| poses.get(entity))
         .or_else(|| globals.get(entity).ok());
+    let cap = ragdolls_per_frame();
+    let mut builds = 0usize;
+    let mut held_back = false;
     for (any, mut c, mut dying, limbs, vis, lo, mut t) in &mut corpses {
         // Placed actors only: the player's body (`death_cam.rs`) has no death pose here.
         let actor = any.0.is_some();
@@ -654,6 +696,13 @@ fn start(
         // Set aside in another place (`pose`): built again only once the player is back
         // there, not against this place's ground at the same x and y (#2753).
         if !same_place(c.place, (phys.space, phys.worldspace)) {
+            continue;
+        }
+        // At most `cap` ragdolls built a frame: a corpse already shown dead (`laid_out`:
+        // in its death pose, or laid on its back) waits for a later frame, unseen. One
+        // that dies in sight now is built at once: it falls from the pose it is in.
+        if c.laid_out && cap.is_some_and(|n| builds >= n) {
+            held_back = true;
             continue;
         }
         if c.lifts > MAX_LIFTS {
@@ -667,6 +716,14 @@ fn start(
         let Some(root) = global(rig.nodes[0]) else { continue };
         let scale = root.affine().matrix3.x_axis.length();
         let stored = ragdolls.rest.get(&rig.reference).filter(|s| s.len() == c.bones.len());
+        // NVFIM patch: an actor already dead when drawn (killed before a load, or before
+        // its cell was last shown) gets its death pose at its end (`deaths.rs`, `Dying` at
+        // `END`), sampled by `locomotion::drive` only on the next frame. Built now, its
+        // ragdoll took the standing pose it was drawn in and the corpse stood (or knelt)
+        // back up, as if respawned: wait for the death pose to be on the bones.
+        if stored.is_none() && dying.as_deref().is_some_and(|d| d.clip.is_some() && d.t >= crate::deaths::END) {
+            continue;
+        }
         let nodes: Option<Vec<Iso>> = match stored {
             Some(s) => s.iter().copied().collect(),
             None => c.bones.iter().map(|&b| global(rig.nodes[b]).map(|g| game_iso(&g.affine()))).collect(),
@@ -674,7 +731,40 @@ fn start(
         // A body is drawn its rest gap below its character's feet (`drawn_sink`), in the
         // ground's contact shell: its ragdoll starts at the character's height, clear of
         // that shell, or it never settles.
-        let lift = if stored.is_some() { 0.0 } else { phys.drawn_sink_of(rig.reference) };
+        //
+        // A corpse first seen far from the player (no stored pose, shown in its death pose,
+        // no shove) starts at rest in that pose as drawn, laid on the ground by
+        // `out_of_terrain` ([`corpse_rest`]): not lifted clear of the contact shell,
+        // which only a corpse that settles needs.
+        // Only a pose that already lies on the ground: a death pose drawn part way through
+        // its clip (bent over, kneeling) held at rest stood frozen in the air (2026-12-14,
+        // the owner's Powder Gangers near Goodsprings, trunk 60 units over the lowest bone).
+        let lying = nodes.as_ref().is_some_and(|n| laid_flat(n, scale));
+        let far_rest = corpse_rest()
+            && actor
+            && lying
+            && stored.is_none()
+            && c.laid_out
+            && !c.ragdolled
+            && c.velocity == [0.0; 3]
+            && player.as_deref().is_some_and(|p| {
+                let at = root.translation();
+                let at = space::to_game(at);
+                (at[0] - p.feet[0]).hypot(at[1] - p.feet[1]) > CORPSE_REST_DISTANCE
+            });
+        // A corpse that came in with its cell, shown in its death pose, waits while cells
+        // are drawn and while others settle, until the player is nearer ([`starts_later`]).
+        // One that starts at rest costs the physics nothing and does not wait.
+        if let (Some(busy), true, false, Some(p)) = (later, c.laid_out, far_rest, player.as_deref()) {
+            let settles = stored.is_none() || ragdolls.settle_from_stored.contains(&rig.reference);
+            let at = space::to_game(root.translation());
+            let away = (at[0] - p.feet[0]).hypot(at[1] - p.feet[1]);
+            if settles && starts_later(away, busy, awake) && !pushes.iter().any(|p| p.form_id == rig.reference) {
+                ragdolls.late += 1;
+                continue;
+            }
+        }
+        let lift = if stored.is_some() || far_rest { 0.0 } else { phys.drawn_sink_of(rig.reference) };
         let nodes = nodes.map(|n| n.into_iter().map(|mut i| { i.translation[2] += lift; i }).collect::<Vec<_>>());
         let Some(nodes) = nodes.filter(|n| !n.is_empty()) else { continue };
         if !phys.ready_at(nodes[0].translation) {
@@ -719,7 +809,7 @@ fn start(
         // skeleton its reading was not checked on (`settle_from_stored`, #3408): held, the
         // Capital Wasteland's dead brahmin at Arefu hung in the air upside down.
         let settle = stored.is_some() && ragdolls.settle_from_stored.contains(&rig.reference);
-        let asleep = stored.is_some() && !lifted && !settle && !falling;
+        let asleep = (stored.is_some() && !lifted && !settle && !falling) || far_rest;
         if settle && !lifted {
             info!("ragdoll: actor {:08X} starts awake from the pose its reference stores, to settle: a skeleton the stored poses' reading was not checked on", rig.reference);
         }
@@ -728,6 +818,7 @@ fn start(
         // Bad ragdoll data that breaks the physics build (a panic, caught), or the test aid
         // refusing it: this corpse is shown dead without it, logged once (`lifts` past the
         // limit stops the retries: a panicking build is not tried again every frame).
+        builds += 1;
         let built = if ragdolls.fail.contains(&rig.reference) {
             Err("refused by the test aid NVF_PLAY_TEST_RAGDOLL_FAIL".to_string())
         } else {
@@ -779,15 +870,21 @@ fn start(
         }
         if asleep {
             ragdolls.restored += 1;
+            if far_rest {
+                ragdolls.rested_far += 1;
+                debug!("ragdoll: actor {:08X} first seen far from the player: started at rest in its death pose", rig.reference);
+            }
         } else {
             ragdolls.started += 1;
+            awake += 1;
         }
         // The ragdoll has the pose from here on.
         if let Some(mut d) = dying {
             d.clip = None;
         }
     }
-    for p in pushes.read() {
+    ragdolls.capped_frames += usize::from(held_back);
+    for p in pushes {
         let at_rest = phys.world.ragdoll_asleep(p.form_id);
         if phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
             ragdolls.pushes += 1;
@@ -798,6 +895,104 @@ fn start(
         }
     }
 }
+
+/// `NVF_RAGDOLL_LATE` (local perf switch, on unless `=0`): corpses that come in with a cell
+/// settle later and few at a time ([`starts_later`]); `=0`: as soon as their ground is in.
+fn late_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_RAGDOLL_LATE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Nearer than this (game units, level) a corpse never waits ([`starts_later`]).
+const LATE_NEAR: f32 = 3000.0;
+/// The ragdolls that may fall or settle at once before a corpse that came in with its cell
+/// waits for one to come to rest.
+const LATE_AWAKE: usize = 3;
+/// How long after the last cell was drawn the frames count as a crossing's: the full-detail
+/// ring's cells follow the near ones by about 0.1 s (seconds).
+const LATE_QUIET: f32 = 0.4;
+/// The longest a run of crossings holds corpses back (seconds).
+const LATE_LONGEST: f32 = 2.0;
+
+/// Whether a corpse `away` units from the player, shown in its death pose since its cell
+/// came in, waits to be built: while a crossing draws its cells (`busy`) or enough others
+/// settle (`awake`). [engine choice] A crossing into a battlefield's cell woke eight at
+/// once in the frames that also draw the cell: `player::step` then took the largest
+/// share of any system for 22 frames. One that starts
+/// at rest (far away and lying flat, `far_rest` in [`start`]) is not asked about.
+fn starts_later(away: f32, busy: bool, awake: usize) -> bool {
+    away >= LATE_NEAR && (busy || awake >= LATE_AWAKE)
+}
+
+/// The time since a cell was last being drawn, and how long that has gone on.
+#[derive(Default)]
+struct Crossing {
+    /// Seconds left of the frames that count as the crossing's.
+    left: f32,
+    /// Seconds since they began.
+    since: f32,
+}
+
+impl Crossing {
+    fn step(&mut self, drawing: bool, dt: f32) {
+        self.left = if drawing { LATE_QUIET } else { (self.left - dt).max(0.0) };
+        self.since = if self.left > 0.0 { self.since + dt } else { 0.0 };
+    }
+
+    fn busy(&self) -> bool {
+        self.left > 0.0 && self.since < LATE_LONGEST
+    }
+}
+
+/// `NVF_RAGDOLL_PER_FRAME` (local perf switch): the most corpse ragdolls [`start`] builds
+/// in a frame, 2 by default; `0` builds every waiting one at once, as before. A burst of
+/// corpses (a battlefield streaming in) built in one frame then settles awake together,
+/// about 1.6 ms of collision detection a physics step (round 3, phys findings).
+fn ragdolls_per_frame() -> Option<usize> {
+    static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        let n = std::env::var("NVF_RAGDOLL_PER_FRAME").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(2);
+        (n > 0).then_some(n)
+    })
+}
+
+/// `NVF_CORPSE_REST` (local perf switch, on unless `=0`; owner approved, round 4): a corpse
+/// first seen more than [`CORPSE_REST_DISTANCE`] from the player, with no pose stored for
+/// it, starts at rest in its death pose instead of settling awake for 2–8 s out of sight.
+/// On a slope it keeps that pose (lifted out of the ground where a bone was under it) and
+/// does not settle; a hit's shove wakes it as any corpse at rest.
+/// `NVF_RAGDOLL_LIFT_SURFACE` (local fix, on unless `=0`): a corpse that fell through the
+/// terrain is lifted until every bone clears what stands under it, rocks included; `=0`:
+/// its lowest bone over the bare terrain under its first bone, as before.
+fn lift_onto_surface() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_RAGDOLL_LIFT_SURFACE").map_or(true, |v| v.trim() != "0"))
+}
+
+fn corpse_rest() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_CORPSE_REST").map_or(true, |v| v.trim() != "0"))
+}
+
+/// How high the bodies' mean may lie over the lowest one for a pose to count as lying on
+/// the ground (game units at scale 1) [engineering choice: corpses at rest log 1-24 units,
+/// the frozen bent-over ones 60].
+const LAID_FLAT_HEIGHT: f32 = 30.0;
+
+/// Whether the bodies' poses `n` lie flat: their mean height within [`LAID_FLAT_HEIGHT`]
+/// (times `scale`) of the lowest.
+fn laid_flat(n: &[Iso], scale: f32) -> bool {
+    if n.is_empty() {
+        return false;
+    }
+    let low = n.iter().map(|i| i.translation[2]).fold(f32::INFINITY, f32::min);
+    let mean = n.iter().map(|i| i.translation[2]).sum::<f32>() / n.len() as f32;
+    mean - low < LAID_FLAT_HEIGHT * scale.max(0.1)
+}
+
+/// How far from the player (game units, level) a first-seen corpse starts at rest: about
+/// two cells [design, round 4 A5].
+const CORPSE_REST_DISTANCE: f32 = 2.0 * 4096.0;
 
 /// Whether a corpse whose ragdoll waits for physics under it is laid down meanwhile
 /// ([`show_unbuilt`]) [design, #9144]: one the death handling left to its ragdoll
@@ -996,8 +1191,28 @@ pub(crate) fn pose(
             let low = from.iter().flatten().map(|i| i.translation[2]).fold(f32::INFINITY, f32::min);
             let at = from.iter().flatten().next().map_or(first, |i| i.translation);
             // Onto what stands on the terrain there (a rock, a road deck: #6651), not into it.
-            let ground = phys.terrain_z(at[0], at[1]).unwrap_or(t);
-            let up = phys.surface_over(at[0], at[1], ground, None).0 + LIFT_ABOVE - low;
+            let up = if lift_onto_surface() {
+                // Each bone clears what stands under it (a rock, a foundation, else the
+                // terrain: `PhysState::surface_over`), not the bare terrain under the first
+                // bone: among rocks that height is inside a rock, which pushed the lifted
+                // body back down through the ground until it was left in the air or in the
+                // rock (2026-12-12, decapitated ghouls among the rocks south-west of Primm).
+                let mut up = f32::NEG_INFINITY;
+                for b in from.iter().flatten() {
+                    let p = b.translation;
+                    let ground = phys.terrain_z(p[0], p[1]).unwrap_or(t);
+                    let (top, _, _) = phys.surface_over(p[0], p[1], ground, None);
+                    up = up.max(top + LIFT_ABOVE - p[2]);
+                }
+                if up.is_finite() {
+                    up
+                } else {
+                    let ground = phys.terrain_z(at[0], at[1]).unwrap_or(t);
+                    phys.surface_over(at[0], at[1], ground, None).0 + LIFT_ABOVE - low
+                }
+            } else {
+                phys.terrain_z(at[0], at[1]).unwrap_or(t) + LIFT_ABOVE - low
+            };
             let lifted: Vec<Option<Iso>> = from.into_iter().map(|i| i.map(|mut i| { i.translation[2] += up; i })).collect();
             phys.world.set_ragdoll_aside(id);
             ragdolls.lifted += 1;
@@ -1346,9 +1561,12 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
     }
     let (live, asleep) = phys.as_deref().map_or((0, 0), |p| (p.world.ragdolls().count(), p.world.ragdolls().filter(|&id| p.world.ragdoll_asleep(id)).count()));
     info!(
-        "ragdolls: {} started, {} put back at rest, {} came to rest ({} held at their time limit after settling: {} still moving, {} of them crowded to {MAX_AWAKE_CROWDED} s, and {} calm by then; {} floating in water), {} shoved by hits ({} roused from rest), {} lifted back above the terrain; {live} in the world at exit ({asleep} at rest); {} laid in the pose their reference stores ({} stored poses did not fit)",
+        "ragdolls: {} started, {} put back at rest ({} first seen far away, started at rest; ragdoll builds held back in {} frames, {} corpse-frames waited for a quieter moment), {} came to rest ({} held at their time limit after settling: {} still moving, {} of them crowded to {MAX_AWAKE_CROWDED} s, and {} calm by then; {} floating in water), {} shoved by hits ({} roused from rest), {} lifted back above the terrain; {live} in the world at exit ({asleep} at rest); {} laid in the pose their reference stores ({} stored poses did not fit)",
         ragdolls.started,
         ragdolls.restored,
+        ragdolls.rested_far,
+        ragdolls.capped_frames,
+        ragdolls.late,
         ragdolls.rested,
         ragdolls.held + ragdolls.held_calm,
         ragdolls.held,
@@ -1678,6 +1896,62 @@ mod tests {
     }
 
     #[test]
+    fn a_corpse_that_came_with_its_cell_waits_for_the_crossing_and_for_others_to_settle() {
+        assert!(starts_later(5000.0, true, 0) && starts_later(5000.0, false, LATE_AWAKE));
+        assert!(!starts_later(5000.0, false, LATE_AWAKE - 1), "a quiet moment");
+        assert!(!starts_later(LATE_NEAR - 1.0, true, 9), "near the player");
+        assert!(starts_later(CORPSE_REST_DISTANCE + 1.0, true, 0), "far, but not lying flat");
+        // The frames after the last cell count too; a long run of crossings does not.
+        let mut c = Crossing::default();
+        assert!(!c.busy());
+        c.step(true, 0.01);
+        assert!(c.busy());
+        c.step(false, LATE_QUIET / 2.0);
+        assert!(c.busy());
+        c.step(false, LATE_QUIET);
+        assert!(!c.busy());
+        for _ in 0..=(LATE_LONGEST / 0.1) as usize {
+            c.step(true, 0.1);
+        }
+        assert!(!c.busy());
+        c.step(false, 1.0);
+        c.step(true, 0.01);
+        assert!(c.busy(), "the next one counts afresh");
+    }
+
+    #[test]
+    fn only_a_corpse_laid_out_and_not_shoved_waits_its_turn() {
+        use nvf_play::player::Player;
+        let stand = |world: &mut World, away: f32| {
+            world.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 100.0, feet: [away, 0.0, 0.0], body_eye: None, body_view: None, placed: None });
+            for _ in 0..LATE_AWAKE {
+                world.spawn((ActorRig { reference: 1, base: 1, body: 1, skeleton: String::new(), skel: Arc::default(), nodes: vec![], base_scale: 1.0 }, Corpse { live: true, ..Default::default() }, InheritedVisibility::VISIBLE, Transform::IDENTITY));
+            }
+        };
+        let built = |world: &World, e: Entity| world.get::<Corpse>(e).unwrap().live;
+        // Dying in sight: at once, however far and however many are falling.
+        let (mut world, e) = killed(false, false, false);
+        stand(&mut world, 5000.0);
+        run_start(&mut world);
+        assert!(built(&world, e));
+        // Come in with its cell: it waits, until the player is near or a shot strikes it.
+        let (mut world, e) = killed(false, false, false);
+        stand(&mut world, 5000.0);
+        world.get_mut::<Corpse>(e).unwrap().laid_out = true;
+        run_start(&mut world);
+        assert!(!built(&world, e) && world.resource::<Ragdolls>().late == 1);
+        world.resource_mut::<Player>().feet = [1000.0, 0.0, 0.0];
+        run_start(&mut world);
+        assert!(built(&world, e));
+        let (mut world, e) = killed(false, false, false);
+        stand(&mut world, 5000.0);
+        world.get_mut::<Corpse>(e).unwrap().laid_out = true;
+        world.write_message(ActorPush { form_id: KILLED, point: [0.0; 3], dv: [10.0, 0.0, 0.0] });
+        run_start(&mut world);
+        assert!(built(&world, e));
+    }
+
+    #[test]
     fn a_corpse_out_of_terrain_lifts_lies_in_its_death_pose_at_its_end() {
         // Its ragdoll posed it, then it fell through the ground more than MAX_LIFTS times.
         let (mut world, e) = killed(false, true, false);
@@ -1700,5 +1974,109 @@ mod tests {
         run_start(&mut world);
         assert!((up(&world, e) - Vec3::Z).length() < 1e-6);
         assert!(world.get::<Corpse>(e).unwrap().laid_out && world.get::<Dying>(e).unwrap().clip.is_none());
+    }
+
+    fn two_body_ragdoll() -> Arc<Ragdoll> {
+        use fnv_collide::ragdoll::{JointKind, RagdollBody, RagdollJoint};
+        use fnv_collide::{CollisionObject, Motion, Shape};
+
+        let body = |name: &str| RagdollBody {
+            object: CollisionObject {
+                node: Some(name.into()),
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: fnv_phys::layers::BIPED,
+                mass: 10.0,
+                friction: 0.3,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 8.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.1,
+            angular_damping: 0.05,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let joint = RagdollJoint {
+            block: 1,
+            a: 0,
+            b: 1,
+            pivot_a: [0.0; 3],
+            pivot_b: [0.0; 3],
+            kind: JointKind::Ball,
+            max_friction: 0.0,
+            strength: None,
+        };
+        Arc::new(Ragdoll { bodies: vec![body("Bip01 Pelvis"), body("Bip01 Spine")], joints: vec![joint], problems: vec![] })
+    }
+
+    #[test]
+    fn warmed_ragdoll_is_reused_and_falls_back_when_absent_or_disabled() {
+        let rag = two_body_ragdoll();
+        let radii = BoneRadii::default();
+        radii.insert_warm_for_test(r"characters\_male\skeleton.nif", WarmRagdoll::Parsed(rag.clone()), true);
+
+        // Warm hit: exact same Arc returned, fallback never called.
+        let mut ragdolls = Ragdolls { warm: Some(radii.clone()), ..Default::default() };
+        let got = ragdolls.data_with_reader("characters/_male/Skeleton.NIF", true, |_| panic!("fallback should not run on warm hit")).unwrap();
+        assert!(Arc::ptr_eq(&got, &rag));
+        // Second lookup hits `self.cache`.
+        let got2 = ragdolls.data_with_reader(r"characters\_male\skeleton.nif", false, |_| panic!("cache should serve second lookup")).unwrap();
+        assert!(Arc::ptr_eq(&got2, &rag));
+
+        // Warm miss: falls back to reading, then caches.
+        let mut fallback_calls = 0usize;
+        let other = two_body_ragdoll();
+        let got3 = ragdolls
+            .data_with_reader(r"creatures\dog\skeleton.nif", true, |_| {
+                fallback_calls += 1;
+                WarmRagdoll::Parsed(other.clone())
+            })
+            .unwrap();
+        assert_eq!(fallback_calls, 1);
+        assert!(Arc::ptr_eq(&got3, &other));
+
+        // Off switch (`use_warm = false`): skips warm cache and runs fallback.
+        let mut ragdolls_off = Ragdolls { warm: Some(radii.clone()), ..Default::default() };
+        let fresh = two_body_ragdoll();
+        let got_off = ragdolls_off
+            .data_with_reader(r"characters\_male\skeleton.nif", false, |_| WarmRagdoll::Parsed(fresh.clone()))
+            .unwrap();
+        assert!(Arc::ptr_eq(&got_off, &fresh));
+        assert!(!Arc::ptr_eq(&got_off, &rag));
+
+        // Missing, failed, and unusable (< 2 bodies or no joints) warmed entries return None without fallback.
+        radii.insert_warm_for_test("missing.nif", WarmRagdoll::Missing, true);
+        radii.insert_warm_for_test("broken.nif", WarmRagdoll::Failed("bad nif".into()), true);
+        radii.insert_warm_for_test("empty.nif", WarmRagdoll::Parsed(Arc::new(Ragdoll::default())), true);
+        let mut ragdolls_err = Ragdolls { warm: Some(radii), ..Default::default() };
+        assert!(ragdolls_err.data_with_reader("missing.nif", true, |_| panic!("should not fall back")).is_none());
+        assert!(ragdolls_err.data_with_reader("broken.nif", true, |_| panic!("should not fall back")).is_none());
+        assert!(ragdolls_err.data_with_reader("empty.nif", true, |_| panic!("should not fall back")).is_none());
+    }
+
+    #[test]
+    fn ragdoll_plugin_shares_bone_radii_in_either_plugin_order() {
+        let rag = two_body_ragdoll();
+        for limbs_first in [true, false] {
+            let mut app = App::new();
+            if limbs_first {
+                app.add_plugins((crate::limbs::LimbsPlugin, RagdollPlugin));
+            } else {
+                app.add_plugins((RagdollPlugin, crate::limbs::LimbsPlugin));
+            }
+            app.world().resource::<BoneRadii>().insert_warm_for_test(r"characters\_male\skeleton.nif", WarmRagdoll::Parsed(rag.clone()), true);
+            let got = app
+                .world_mut()
+                .resource_mut::<Ragdolls>()
+                .data_with_reader(r"characters\_male\skeleton.nif", true, |_| panic!("plugin should share BoneRadii"))
+                .unwrap();
+            assert!(Arc::ptr_eq(&got, &rag));
+        }
     }
 }

@@ -16,7 +16,7 @@ use fnv_nif::anim::{Channel, Keys, TrackData, TransformTrack, ValueTrack};
 use fnv_nif::scene::{mesh_data, scene_objects, Decoded, SceneObject, Transform as NifTransform};
 use fnv_nif::value::Struct;
 use fnv_nif::NifFile;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// A float a controller keys over time (`NiPSysEmitterSpeedCtlr`,
@@ -703,14 +703,12 @@ impl Mover {
 
 /// The nearest node at or above block `anchor` that a sequence of the file moves (the
 /// first sequence with a keyed transform track for it).
-fn mover_of(file: &NifFile, dec: &Decoded, by_block: &HashMap<usize, &SceneObject>, anchor: i32, place: &dyn Fn(i32) -> Affine3A) -> Option<Mover> {
-    let mut seqs = fnv_nif::anim::sequences(file, dec);
-    seqs.sort_by_key(|q| (sequence_rank(&q.name.as_deref().unwrap_or_default().to_ascii_lowercase()), q.block));
+fn mover_of(seqs: &[fnv_nif::anim::Sequence], by_block: &HashMap<usize, &SceneObject>, anchor: i32, place: &dyn Fn(i32) -> Affine3A) -> Option<Mover> {
     let mut at = usize::try_from(anchor).ok().and_then(|b| by_block.get(&b)).copied();
     let mut depth = 0;
     while let Some(o) = at.filter(|o| o.parent.is_some()) {
         if let Some(name) = o.name.as_deref() {
-            for seq in &seqs {
+            for seq in seqs {
                 let track = seq.tracks.iter().find_map(|tr| match &tr.data {
                     TrackData::Transform(t) if tr.node_name.as_deref() == Some(name) && (t.translation.is_animated() || t.rotation.is_animated() || t.euler.is_some() || t.scale.is_animated()) => Some(t),
                     _ => None,
@@ -768,7 +766,7 @@ impl ParticleSystemDef {
         };
         // [design, #2685] Embedded IDs are indices before per-system filtering;
         // modifier-only sequences can reserve IDs absent from the emission table.
-        let used: std::collections::HashSet<_> = self.sequences.iter().map(|s| s.index)
+        let used: bevy::platform::collections::HashSet<_> = self.sequences.iter().map(|s| s.index)
             .chain(self.gravity.iter().map(|g| &g.active)
                 .chain(self.drag.iter().map(|d| &d.active))
                 .chain(self.bombs.iter().map(|b| &b.active))
@@ -1284,7 +1282,7 @@ fn rgba(s: &Struct, key: &str) -> [f32; 4] {
 /// made to be seen (the projector's beam, the waterfalls' sheets, Mothership Zeta's
 /// burning edges), and are drawn [observed: `fnvtool nif decode`, docs/spec-notes/
 /// particles.md §6.1].
-pub fn emitter_mesh_blocks(dec: &Decoded) -> std::collections::HashSet<usize> {
+pub fn emitter_mesh_blocks(dec: &Decoded) -> bevy::platform::collections::HashSet<usize> {
     let named = |b: i32| dec.get(b).is_some_and(|p| {
         p.text("file_name").is_some_and(|f| !f.is_empty())
             || p.block_ref("texture_set").and_then(|t| dec.get(t)).and_then(|t| t.list("textures")).and_then(|t| t.first()).is_some_and(|t| matches!(t, fnv_nif::value::Value::Str { text: Some(f), .. } if !f.is_empty()))
@@ -1313,15 +1311,86 @@ pub fn particle_mesh() -> Mesh {
     m
 }
 
+/// A file read for its particle systems, not yet made ready to draw ([`ModelCtx::particles`]).
+pub(crate) struct ParticleFile {
+    file: NifFile,
+    dec: Decoded,
+    objects: Vec<SceneObject>,
+}
+
+impl ParticleFile {
+    fn read(data: &crate::GameData, path: &str) -> Result<ParticleFile, String> {
+        let bytes = data.read(path).ok_or("not in any archive")?;
+        let file = NifFile::parse(&bytes, Some(&data.schema)).map_err(|e| e.to_string())?;
+        let dec = Decoded::new(&file, &bytes, &data.schema);
+        let objects = scene_objects(&file, &dec);
+        Ok(ParticleFile { file, dec, objects })
+    }
+
+    /// The textures its systems are drawn with (colour, normal), as [`shape_material`] asks
+    /// for them.
+    fn textures(&self) -> Vec<(Option<String>, Option<String>)> {
+        let by_block: HashMap<usize, &SceneObject> = self.objects.iter().map(|o| (o.block, o)).collect();
+        let system = |(i, b): (usize, &fnv_nif::file::RawBlock)| {
+            if !is_system(&b.type_name) || self.dec.blocks[i].is_err() {
+                return None;
+            }
+            let props = system_props(&self.file, &self.dec, &self.objects, &by_block, i).1;
+            let slot = |n: usize| props.textures.get(n).filter(|t| !t.is_empty()).cloned();
+            Some((slot(0), slot(1)))
+        };
+        self.file.blocks.iter().enumerate().filter_map(system).collect()
+    }
+}
+
+/// Whether a block of this type is a particle system: a strip system is one by its fields
+/// (particles.md §6.2).
+fn is_system(type_name: &str) -> bool {
+    matches!(type_name, "NiParticleSystem" | "BSStripParticleSystem")
+}
+
+/// The node above the particle system in block `i`, and its properties with those of the
+/// nodes above it.
+fn system_props(file: &NifFile, dec: &Decoded, objects: &[SceneObject], by_block: &HashMap<usize, &SceneObject>, i: usize) -> (Option<usize>, crate::nif_spawn::Props) {
+    let parent = objects.iter().find(|o| o.is_node && o.children.contains(&i)).map(|o| o.block);
+    let fake = SceneObject { block: i, type_name: file.blocks[i].type_name.clone(), name: None, parent, transform: NifTransform::IDENTITY, is_node: false, children: Vec::new() };
+    (parent, shape_props(file, dec, &fake, by_block))
+}
+
 impl ModelCtx<'_> {
-    /// The particle systems of the file at `path` (read on first use; a failure is
-    /// remembered).
-    pub fn particles(&mut self, path: &str) -> Option<Arc<PreparedParticles>> {
+    /// Have the particle systems of the file at `path` ready before they are first drawn:
+    /// the file read and its textures decoded on the read pool, at `priority`. Whether they
+    /// are ([`ModelCtx::particles`] then answers at once); ask again in a later frame. Drawn
+    /// before that, they are read where they are drawn.
+    pub fn particles_ahead(&mut self, path: &str, priority: crate::read_pool::ReadPriority) -> bool {
         let key = fnv_vfs::normalize(path);
-        if let Some(p) = self.cache.particles.get(&key) {
-            return p.clone();
+        if self.cache.particles.contains_key(&key) {
+            self.cache.particle_reads.remove(&key);
+            return true;
         }
-        let p = match crate::guard::guarded(|| self.prepare_particles(&key)) {
+        let Some(read) = self.cache.particle_reads.get_mut(&key) else {
+            let (warmer, data, job) = (self.texture_warmer(), (*self.data).clone(), key.clone());
+            let (task, _) = crate::read_pool::spawn_at(priority, async move {
+                crate::guard::guarded(|| {
+                    let read = ParticleFile::read(&data, &job)?;
+                    for (colour, normal) in read.textures() {
+                        colour.iter().for_each(|t| _ = warmer.colour(t));
+                        normal.iter().for_each(|t| _ = warmer.normal(t));
+                    }
+                    Ok(read)
+                })
+            });
+            self.cache.particle_reads.insert(key, task);
+            return false;
+        };
+        let Some(read) = bevy::tasks::futures::check_ready(read) else { return false };
+        self.cache.particle_reads.remove(&key);
+        self.keep_particles(key, read);
+        true
+    }
+
+    fn keep_particles(&mut self, key: String, read: Result<ParticleFile, String>) -> Option<Arc<PreparedParticles>> {
+        let p = match crate::guard::guarded(|| Ok(self.prepare_particles(&read?))) {
             Ok(p) => Some(Arc::new(p)),
             Err(e) => {
                 crate::guard::failed(&mut self.cache.failures, "particles", format!("{key}: {e}"));
@@ -1332,12 +1401,22 @@ impl ModelCtx<'_> {
         p
     }
 
-    fn prepare_particles(&mut self, path: &str) -> Result<PreparedParticles, String> {
-        let bytes = self.data.read(path).ok_or("not in any archive")?;
-        let schema = self.data.schema.clone();
-        let file = NifFile::parse(&bytes, Some(&schema)).map_err(|e| e.to_string())?;
-        let dec = Decoded::new(&file, &bytes, &schema);
-        let objects = scene_objects(&file, &dec);
+    /// The particle systems of the file at `path` (read on first use; a failure is
+    /// remembered).
+    pub fn particles(&mut self, path: &str) -> Option<Arc<PreparedParticles>> {
+        let key = fnv_vfs::normalize(path);
+        if let Some(p) = self.cache.particles.get(&key) {
+            return p.clone();
+        }
+        let read = crate::guard::guarded(|| ParticleFile::read(&self.data, &key));
+        self.keep_particles(key, read)
+    }
+
+    fn prepare_particles(&mut self, read: &ParticleFile) -> PreparedParticles {
+        let ParticleFile { file, dec, objects } = read;
+        // Every emitter searches the same ranked tracks in mover_of. Decode and
+        // sort once, and only for files with a particle system that reaches it.
+        let mut movers = None;
         let by_block: HashMap<usize, &SceneObject> = objects.iter().map(|o| (o.block, o)).collect();
         // A node's place in the file, the root's own transform left out.
         let place = |block: i32| -> Affine3A {
@@ -1357,20 +1436,16 @@ impl ModelCtx<'_> {
         let type_of = |r: i32| usize::try_from(r).ok().and_then(|i| file.blocks.get(i)).map(|b| b.type_name.as_str());
         let mut out = PreparedParticles::default();
         for (i, b) in file.blocks.iter().enumerate() {
-            // A strip system is a particle system by its fields (particles.md §6.2).
             let strips = b.type_name == "BSStripParticleSystem";
-            if b.type_name != "NiParticleSystem" && !strips {
+            if !is_system(&b.type_name) {
                 continue;
             }
             let Ok(ps) = &dec.blocks[i] else { continue };
-            // Its properties, with those of the nodes above it.
-            let parent = objects.iter().find(|o| o.is_node && o.children.contains(&i)).map(|o| o.block);
-            let fake = SceneObject { block: i, type_name: b.type_name.clone(), name: None, parent, transform: NifTransform::IDENTITY, is_node: false, children: Vec::new() };
-            let mut props = shape_props(&file, &dec, &fake, &by_block);
+            let (parent, mut props) = system_props(file, dec, objects, &by_block, i);
             // A keyed material alpha scales each particle's alpha at draw time; the
             // material itself is then opaque in alpha (its stored value is often 0).
             let material_block = ps.refs("properties").unwrap_or_default().iter().copied().find(|&r| type_of(r) == Some("NiMaterialProperty"));
-            let alpha_keys = material_alpha_keys(&file, &dec, material_block, ps.text("name").unwrap_or_default());
+            let alpha_keys = material_alpha_keys(file, dec, material_block, ps.text("name").unwrap_or_default());
             if alpha_keys.is_some() {
                 props.material_alpha = Some(1.0);
             }
@@ -1438,15 +1513,15 @@ impl ModelCtx<'_> {
                 while let (Some(ty), Some(ctl)) = (type_of(c), dec.get(c)) {
                     if ty == "NiPSysModifierActiveCtlr" {
                         if let Some(name) = ctl.text("modifier_name").map(str::to_string) {
-                            let own = ctl.block_ref("interpolator").and_then(|r| fnv_nif::anim::bool_track(&dec, r)).map(|t| t.keys).unwrap_or_default();
-                            let keys = if own.is_empty() { sequence_modifier_active(&file, &dec, &system_name, &name).unwrap_or_default() } else { own };
-                            let by_sequence = sequence_modifier_actives(&file, &dec, &system_name, &name);
+                            let own = ctl.block_ref("interpolator").and_then(|r| fnv_nif::anim::bool_track(dec, r)).map(|t| t.keys).unwrap_or_default();
+                            let keys = if own.is_empty() { sequence_modifier_active(file, dec, &system_name, &name).unwrap_or_default() } else { own };
+                            let by_sequence = sequence_modifier_actives(file, dec, &system_name, &name);
                             switched.insert(name.clone(), ModifierActive { name, keys, by_sequence });
                         }
                     } else if ty == "NiPSysGravityStrengthCtlr" || EmitterParam::of_controller(ty).is_some() {
                         if let Some(name) = ctl.text("modifier_name").map(str::to_string) {
-                            let own = float_keys(&file, &dec, ctl.block_ref("interpolator").unwrap_or(-1), controller_cycle(ctl));
-                            if let Some(k) = own.or_else(|| sequence_float(&file, &dec, &system_name, ty, &name)) {
+                            let own = float_keys(file, dec, ctl.block_ref("interpolator").unwrap_or(-1), controller_cycle(ctl));
+                            if let Some(k) = own.or_else(|| sequence_float(file, dec, &system_name, ty, &name)) {
                                 floats.insert((ty.to_string(), name), k);
                             }
                         }
@@ -1701,8 +1776,8 @@ impl ModelCtx<'_> {
                         // A value at the bottom of the float range stands for "none".
                         def.rate = if rate.is_finite() && rate > -1e30 { rate.max(0.0) } else { 0.0 };
                         // Keys over the controller's time (the gore sprays, particles.md §6.6).
-                        def.rate_keys = float_keys(&file, &dec, interp, controller_cycle(ctl)).filter(|k| matches!(k.channel, Channel::Keys(_)));
-                        def.active = ctl.block_ref("visibility_interpolator").map(|r| bool_keys(&dec, r)).unwrap_or_default();
+                        def.rate_keys = float_keys(file, dec, interp, controller_cycle(ctl)).filter(|k| matches!(k.channel, Channel::Keys(_)));
+                        def.active = ctl.block_ref("visibility_interpolator").map(|r| bool_keys(dec, r)).unwrap_or_default();
                         def.period = ctl.float("stop_time").unwrap_or(0.0);
                         // TimeController flags bits 1–2: the cycle type, 0 loops.
                         def.loops = (ctl.int("flags").unwrap_or(0) >> 1) & 3 == 0;
@@ -1731,7 +1806,7 @@ impl ModelCtx<'_> {
             // How each of the model's sequences drives it, for a drawn model playing one
             // (particles.md §6.7); a sequence that gives no birth rate leaves the
             // controller's own.
-            def.sequences = sequence_emissions(&file, &dec, &def.name, &emitter_name);
+            def.sequences = sequence_emissions(file, dec, &def.name, &emitter_name);
             for s in &mut def.sequences {
                 if s.rate < 0.0 && s.rate_keys.is_none() {
                     s.rate = def.rate;
@@ -1742,7 +1817,7 @@ impl ModelCtx<'_> {
             // keys to the sequence (its interpolators are blend interpolators). Without a
             // drawn model to say which plays (an explosion), the first sequence's.
             if (def.rate <= 0.0 && def.rate_keys.is_none()) || def.active.is_empty() {
-                if let Some(se) = sequence_emitter(&file, &dec, &def.name) {
+                if let Some(se) = sequence_emitter(file, dec, &def.name) {
                     if def.rate <= 0.0 && def.rate_keys.is_none() {
                         def.rate = se.rate;
                         def.rate_keys = se.rate_keys;
@@ -1754,7 +1829,12 @@ impl ModelCtx<'_> {
                     def.loops = se.loops;
                 }
             }
-            def.mover = mover_of(&file, &dec, &by_block, anchor, &place);
+            let seqs = movers.get_or_insert_with(|| {
+                let mut seqs = fnv_nif::anim::sequences(file, dec);
+                seqs.sort_by_key(|q| (sequence_rank(&q.name.as_deref().unwrap_or_default().to_ascii_lowercase()), q.block));
+                seqs
+            });
+            def.mover = mover_of(seqs, &by_block, anchor, &place);
             // A particle fades out towards the surface behind it over a quarter of its
             // largest width, as an effect shape does over a quarter of its largest side
             // (the template quad is one unit across, so the particle's own size is used):
@@ -1775,7 +1855,7 @@ impl ModelCtx<'_> {
                 out.systems.push(def);
             }
         }
-        Ok(out)
+        out
     }
 }
 

@@ -33,11 +33,12 @@
 //!
 //! Log/trace: `EventKind::Ingested` as for any use; the engine logs the rest.
 
+use fnv_sim::form::FormMap;
 use crate::functions::actor as fa;
 use crate::game::Game;
 use crate::sound::SoundRequest;
 use fnv_sim::FormId;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// Health below this share of its maximum: a stimpak is used even if much of it would go
 /// past full health [design].
@@ -77,9 +78,9 @@ pub struct NpcStimpaks {
     /// The stimpak each NPC is using.
     pub using: BTreeMap<FormId, StimpakUse>,
     /// Each watched NPC's health when last looked at, and the game time it last fell.
-    seen: HashMap<FormId, (f64, Option<f64>)>,
+    seen: FormMap<(f64, Option<f64>)>,
     /// Until when (game time) each NPC waits before using another.
-    wait_until: HashMap<FormId, f64>,
+    wait_until: FormMap<f64>,
 }
 
 /// Which carried stimpak to use (see the module notes): `carried` holds each stimpak and

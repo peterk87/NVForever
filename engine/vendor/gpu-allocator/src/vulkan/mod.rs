@@ -673,31 +673,34 @@ impl MemoryType {
     fn free(&mut self, allocation: Allocation, device: &ash::Device) -> Result<()> {
         let block_idx = allocation.memory_block_index;
 
-        // NVForever patch (engine/vendor/README.md): an emptied general block is also kept
-        // while fewer than KEEP_EMPTY_GENERAL_BLOCKS other empty general blocks of this
-        // memory type exist. Upstream destroys it at once, so a frame whose short-lived
-        // staging spilled out of the kept block made and freed a fresh 128 MiB block every
-        // frame (about 285 a second in a capture), each zeroed and paged in by Windows,
-        // stalling frames by 100-800 ms late in long sessions.
-        let empty_general_others = self
-            .memory_blocks
-            .iter()
-            .enumerate()
-            .filter(|(i, b)| *i != block_idx && b.as_ref().is_some_and(|b| b.sub_allocator.supports_general_allocations() && b.sub_allocator.is_empty()))
-            .count();
-
         let mem_block = self.memory_blocks[block_idx]
             .as_mut()
             .ok_or_else(|| AllocationError::Internal("Memory block must be Some.".into()))?;
 
         mem_block.sub_allocator.free(allocation.chunk_id)?;
 
-        // We only want to destroy this now-empty block if it is either a dedicated/personal
-        // allocation, or a block supporting sub-allocations that is not the last one (ensuring
-        // there's always at least one block/allocator readily available).
-        let is_dedicated_or_not_last_general_block = !mem_block.sub_allocator.supports_general_allocations()
-            || (self.active_general_blocks > 1 && empty_general_others >= KEEP_EMPTY_GENERAL_BLOCKS);
-        if mem_block.sub_allocator.is_empty() && is_dedicated_or_not_last_general_block {
+        // NVForever patch (engine/vendor/README.md): an emptied general block is also kept
+        // while fewer than KEEP_EMPTY_GENERAL_BLOCKS other empty general blocks of this
+        // memory type exist. Upstream destroys it at once, so a frame whose short-lived
+        // staging spilled out of the kept block made and freed a fresh 128 MiB block every
+        // frame (about 285 a second in a capture), each zeroed and paged in by Windows,
+        // stalling frames by 100-800 ms late in long sessions.
+        // Other blocks matter only if this general block emptied.
+        // The staging reserve is unchanged. Count at most the required number.
+        if !mem_block.sub_allocator.is_empty() {
+            return Ok(());
+        }
+        let destroy = !mem_block.sub_allocator.supports_general_allocations()
+            || (self.active_general_blocks > 1
+                && self
+                    .memory_blocks
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, b)| *i != block_idx && b.as_ref().is_some_and(|b| b.sub_allocator.supports_general_allocations() && b.sub_allocator.is_empty()))
+                    .take(KEEP_EMPTY_GENERAL_BLOCKS)
+                    .count()
+                    == KEEP_EMPTY_GENERAL_BLOCKS);
+        if destroy {
             let block = self.memory_blocks[block_idx]
                 .take()
                 .ok_or_else(|| AllocationError::Internal("Memory block must be Some.".into()))?;
@@ -720,7 +723,281 @@ const KEEP_EMPTY_GENERAL_BLOCKS: usize = 2;
 /// NVForever (#1429): a vkAllocateMemory at least this long (milliseconds) is logged.
 const SLOW_ALLOCATE_MS: f64 = 1.0;
 
+/// NVForever: one read per live block. Byte counts include alignment padding exactly
+/// as in `generate_report`. Local includes mapped local heaps, including ReBAR.
+/// Only an empty block can be returned without moving live resources.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct NvfBlockTotals {
+    pub blocks: u64,
+    pub filled: u64,
+    pub held: u64,
+    pub local_blocks: u64,
+    pub local_filled: u64,
+    pub local_held: u64,
+    pub mapped_local_filled: u64,
+    pub mapped_local_held: u64,
+    pub empty_local: u64,
+    pub empty_local_bytes: u64,
+    pub sparse_local: u64,
+    pub sparse_local_filled: u64,
+    pub sparse_local_held: u64,
+}
+
+impl NvfBlockTotals {
+    fn read(types: &[MemoryType], heaps: &[vk::MemoryHeap]) -> Self {
+        let mut s = Self::default();
+        for t in types {
+            let local = heaps[t.heap_index]
+                .flags
+                .contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            for b in t.memory_blocks.iter().flatten() {
+                let filled = b.sub_allocator.allocated();
+                s.blocks += 1;
+                s.filled += filled;
+                s.held += b.size;
+                if !local {
+                    continue;
+                }
+                s.local_blocks += 1;
+                s.local_filled += filled;
+                s.local_held += b.size;
+                if t.mappable {
+                    s.mapped_local_filled += filled;
+                    s.mapped_local_held += b.size;
+                }
+                if filled == 0 {
+                    s.empty_local += 1;
+                    s.empty_local_bytes += b.size;
+                } else if filled <= b.size / 10 {
+                    s.sparse_local += 1;
+                    s.sparse_local_filled += filled;
+                    s.sparse_local_held += b.size;
+                }
+            }
+        }
+        s
+    }
+}
+
+#[cfg(all(test, not(feature = "visualizer")))]
+mod nvf_block_tests {
+    use super::*;
+
+    fn block(size: u64, parts: &[u64]) -> Option<MemoryBlock> {
+        let mut a = FreeListAllocator::new(size);
+        for &part in parts {
+            a.allocate(
+                part,
+                64,
+                AllocationType::NonLinear,
+                64,
+                "w",
+                #[cfg(feature = "std")]
+                Arc::new(Backtrace::disabled()),
+            )
+            .expect("test block fits");
+        }
+        Some(MemoryBlock {
+            size,
+            device_memory: vk::DeviceMemory::null(),
+            mapped_ptr: None,
+            sub_allocator: Box::new(a),
+        })
+    }
+
+    fn kind(heap_index: usize, mappable: bool, blocks: Vec<Option<MemoryBlock>>) -> MemoryType {
+        MemoryType {
+            memory_blocks: blocks,
+            heap_index,
+            mappable,
+            memory_properties: vk::MemoryPropertyFlags::empty(),
+            memory_type_index: 0,
+            buffer_device_address: false,
+            active_general_blocks: 0,
+        }
+    }
+
+    #[test]
+    fn block_totals_include_padding_and_split_host_empty_and_sparse() {
+        let heaps = [
+            vk::MemoryHeap::default(),
+            vk::MemoryHeap::default().flags(vk::MemoryHeapFlags::DEVICE_LOCAL),
+        ];
+        let types = [
+            kind(
+                1,
+                false,
+                vec![None, block(1024, &[1, 16]), block(1024, &[])],
+            ),
+            kind(1, true, vec![block(512, &[90])]),
+            kind(0, true, vec![block(4096, &[1, 1]), block(512, &[])]),
+        ];
+        let s = NvfBlockTotals::read(&types, &heaps);
+        let reported: u64 = types
+            .iter()
+            .flat_map(|t| t.memory_blocks.iter().flatten())
+            .flat_map(|b| b.sub_allocator.report_allocations())
+            .map(|a| a.size)
+            .sum();
+        assert_eq!(s.filled, reported);
+        assert_eq!((s.blocks, s.held, s.filled), (5, 7168, 235));
+        assert_eq!(
+            (s.local_blocks, s.local_held, s.local_filled),
+            (3, 2560, 170)
+        );
+        assert_eq!((s.mapped_local_held, s.mapped_local_filled), (512, 90));
+        assert_eq!((s.empty_local, s.empty_local_bytes), (1, 1024));
+        assert_eq!(
+            (s.sparse_local, s.sparse_local_held, s.sparse_local_filled),
+            (1, 1024, 80)
+        );
+    }
+}
+
+// NVForever. Optional capture for allocator replay. A binary record contains byte counts,
+// suballocation offsets and a resource class. No handles, pointers, names or asset data.
+// Only the worker receiving the totals writes the batches, after unlocking the allocator.
+mod nvf_events {
+    use super::*;
+    use alloc::sync::Arc;
+    use std::{
+        fs::File,
+        io::Write,
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
+    const ROW: usize = 56;
+    const PER_BATCH: usize = 65_536;
+    const LIMIT: u32 = 1_048_576;
+    const CAPACITY: usize = ROW * PER_BATCH;
+
+    pub(super) struct Recorder {
+        file: Arc<File>,
+        start: Instant,
+        base_us: u64,
+        seq: u32,
+        bytes: Vec<u8>,
+    }
+    pub struct Packet {
+        file: Arc<File>,
+        bytes: Vec<u8>,
+    }
+    impl Packet {
+        pub fn save(self) {
+            if let Err(e) = (&*self.file).write_all(&self.bytes) {
+                log::warn!("NVF_BLOCK_TRACE write: {e}");
+            }
+        }
+    }
+    impl Recorder {
+        pub(super) fn from_environment() -> Option<Self> {
+            let path = std::env::var_os("NVF_BLOCK_TRACE").filter(|p| !p.is_empty())?;
+            let file = match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(f) => f,
+                Err(e) => {
+                    log::warn!("NVF_BLOCK_TRACE disabled: {e}");
+                    return None;
+                }
+            };
+            Self::new(file)
+        }
+        pub(super) fn new(file: File) -> Option<Self> {
+            Some(Self {
+                file: Arc::new(file),
+                start: Instant::now(),
+                base_us: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()?
+                    .as_micros() as u64,
+                seq: 0,
+                bytes: Vec::with_capacity(CAPACITY),
+            })
+        }
+        pub(super) fn take(&mut self) -> Option<Packet> {
+            if self.bytes.is_empty() {
+                return None;
+            }
+            Some(Packet {
+                file: self.file.clone(),
+                bytes: core::mem::replace(&mut self.bytes, Vec::with_capacity(CAPACITY)),
+            })
+        }
+        pub(super) fn record(
+            &mut self,
+            t: &MemoryType,
+            local: bool,
+            page: u64,
+            key: (usize, u64, u64),
+            desc: Option<&AllocationCreateDesc<'_>>,
+        ) {
+            if self.seq >= LIMIT {
+                return;
+            }
+            self.seq += 1;
+            if self.bytes.len() >= CAPACITY {
+                return;
+            } // nonconsecutive seq invalidates a replay
+            let (index, offset, size) = key;
+            let (held, filled, general) =
+                t.memory_blocks[index].as_ref().map_or((0, 0, false), |b| {
+                    (
+                        b.size,
+                        b.sub_allocator.allocated(),
+                        b.sub_allocator.supports_general_allocations(),
+                    )
+                });
+            let (kind, align, linear) = desc.map_or((0, 0, false), |a| {
+                let name = a.name;
+                let kind = if name.starts_with("textures\\") || name.starts_with("textures/") {
+                    1
+                } else if name.contains("Staging") || name.contains("staging") {
+                    2
+                } else if name.starts_with("general mesh slab") {
+                    3
+                } else if name.starts_with("dds texture") {
+                    4
+                } else if a.linear {
+                    5
+                } else {
+                    6
+                };
+                (
+                    kind,
+                    a.requirements.alignment.trailing_zeros() as u8,
+                    a.linear,
+                )
+            });
+            let flags = u8::from(local)
+                | u8::from(t.mappable) << 1
+                | u8::from(linear) << 2
+                | u8::from(general) << 3;
+            let now = self.base_us + self.start.elapsed().as_micros() as u64;
+            let buf = &mut self.bytes;
+            for v in [now, offset, size, held, filled] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf.extend_from_slice(&self.seq.to_le_bytes());
+            buf.extend_from_slice(&(index as u32).to_le_bytes());
+            buf.extend_from_slice(&[
+                t.memory_type_index as u8,
+                t.heap_index as u8,
+                flags,
+                align,
+                page.trailing_zeros() as u8,
+                kind,
+                b'N',
+                1,
+            ]);
+        }
+    }
+}
+pub use nvf_events::Packet as NvfBlockPacket;
+
 pub struct Allocator {
+    nvf_record: Option<nvf_events::Recorder>,
     pub(crate) memory_types: Vec<MemoryType>,
     pub(crate) memory_heaps: Vec<vk::MemoryHeap>,
     device: ash::Device,
@@ -804,10 +1081,27 @@ impl Allocator {
             buffer_image_granularity: granularity,
             debug_settings: desc.debug_settings,
             allocation_sizes: desc.allocation_sizes,
+            nvf_record: nvf_events::Recorder::from_environment(),
         })
     }
 
+    /// NVForever: take a bounded trace batch for writing after unlocking.
+    pub fn nvf_take_blocks(&mut self) -> Option<NvfBlockPacket> {
+        self.nvf_record.as_mut().and_then(nvf_events::Recorder::take)
+    }
+
     pub fn allocate(&mut self, desc: &AllocationCreateDesc<'_>) -> Result<Allocation> {
+        let a = self.nvf_allocate(desc)?;
+        if let Some(events) = &mut self.nvf_record {
+            let t = &self.memory_types[a.memory_type_index];
+            let local = self.memory_heaps[t.heap_index].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            events.record(t, local, self.buffer_image_granularity,
+                (a.memory_block_index, a.offset, a.size), Some(desc));
+        }
+        Ok(a)
+    }
+
+    fn nvf_allocate(&mut self, desc: &AllocationCreateDesc<'_>) -> Result<Allocation> {
         let size = desc.requirements.size;
         let alignment = desc.requirements.alignment;
 
@@ -927,7 +1221,13 @@ impl Allocator {
             return Ok(());
         }
 
-        self.memory_types[allocation.memory_type_index].free(allocation, &self.device)?;
+        let t = &mut self.memory_types[allocation.memory_type_index];
+        let key = (allocation.memory_block_index, allocation.offset, allocation.size);
+        t.free(allocation, &self.device)?;
+        if let Some(events) = &mut self.nvf_record {
+            let local = self.memory_heaps[t.heap_index].flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            events.record(t, local, self.buffer_image_granularity, key, None);
+        }
 
         Ok(())
     }
@@ -975,6 +1275,12 @@ impl Allocator {
                     && memory_type.memory_properties.contains(flags)
             })
             .map(|memory_type| memory_type.memory_type_index as _)
+    }
+
+    /// NVForever: totals under the same lock, without cloning names or sorting allocations.
+    #[must_use]
+    pub fn nvf_block_totals(&self) -> NvfBlockTotals {
+        NvfBlockTotals::read(&self.memory_types, &self.memory_heaps)
     }
 
     pub fn generate_report(&self) -> AllocatorReport {

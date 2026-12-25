@@ -68,7 +68,7 @@ use nvf_play::furniture::{PlayerSeat, UseFurniture};
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::RefVisual;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// Speed of the last steps to the entry point, game units per second (the travellers'
@@ -343,11 +343,15 @@ impl Furnishings {
     }
 
     /// What the assets say about who can use which furniture, for the AI's choices
-    /// (`fnv_ai::furniture`). Reads every furniture model once.
+    /// (`fnv_ai::furniture`). Reads every furniture model once, and keeps their markers: the
+    /// first use of a piece read its model again on the main thread.
     pub fn asset_facts(&mut self, data: &GameData) -> AssetFacts {
         let t0 = std::time::Instant::now();
         let paths = data.vfs.paths(|p| p.ends_with(".nif"));
-        let facts = AssetFacts::build(paths.iter().map(String::as_str), &self.tree, self.bases.values(), |p| data.read(p), &data.schema);
+        let read = AssetFacts::read_models(self.bases.values(), |p| data.read(p), &data.schema);
+        let tree = &self.tree;
+        let facts = AssetFacts::assemble(paths.iter().map(String::as_str), tree.clips(), |marker, base| tree.clips_for_getting_on(marker, base), self.bases.values(), &read);
+        self.markers.extend(read.into_iter().map(|(model, m)| (model, Arc::new(m))));
         let (bases, read, folders) = facts.summary();
         self.startup.push(format!("furniture: eligibility facts: {bases} bases, markers read of {read}, tree clips in {folders} skeleton folders, in {:.2}s", t0.elapsed().as_secs_f64()));
         facts
@@ -372,8 +376,10 @@ impl Furnishings {
 
     /// Decide how `who`, standing at `from` (game space), uses `furniture`. `game`
     /// answers the idle conditions that are about the game's state ([`game_value`]).
+    /// `None` while its clips are still being read, when it `may_wait` for them: ask again
+    /// in the next frame.
     #[allow(clippy::too_many_arguments)]
-    fn plan(&mut self, world: &WorldData, sim: Option<&nvf_play::sim::SimState>, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World) -> Result<Plan, PlanError> {
+    fn plan(&mut self, world: &WorldData, sim: Option<&nvf_play::sim::SimState>, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World, may_wait: bool) -> Result<Option<Plan>, PlanError> {
         let missing = |what: &str| refused(Refusal::MissingContent, what);
         let placed = placed_at(world, sim, furniture).ok_or_else(|| missing("no such reference"))?;
         let base = placed.base.ok_or_else(|| missing("no base"))?;
@@ -408,6 +414,14 @@ impl Furnishings {
         // A work spot with no getting-on clip: its loop gets it on, or it steps on (#5550).
         let by = furn::get_on_by(entry.marker_id, pick(&self.tree, state::GETTING_ON), stay_pick.as_ref())
             .ok_or_else(|| refused(Refusal::NoClip, format!("no clip for getting onto marker {}", entry.marker_id)))?;
+        let clips = [match &by { GetOn::Clip(on) => Some(on.clip.as_str()), GetOn::Step => None }, stay_pick.as_ref().map(|p| p.clip.as_str())];
+        if may_wait && !ctx.cache.clips_ready(&ctx.models.data, clips.into_iter().flatten()) {
+            return Ok(None);
+        }
+        // The one that gets it off again is read meanwhile ([`Furnishings::get_off`]).
+        if let Some(off) = pick(&self.tree, state::GETTING_OFF) {
+            ctx.cache.prefetch_clip(&ctx.models.data, &off.clip);
+        }
         let get_on_idle = match &by {
             GetOn::Clip(on) => Some(on.idle.0),
             GetOn::Step => None,
@@ -424,7 +438,7 @@ impl Furnishings {
         let loop_yaw = stay.as_ref().map_or(standing_yaw, |c| clip_body(c, c.start).yaw);
         let frames = UseFrames::new(&entry, &ends, loop_yaw);
         let travel = Vec3::from_array(ends.stop.bip01) - Vec3::from_array(ends.start.bip01);
-        Ok(Plan { furniture, base, entry, get_on, get_on_path, stay, stay_path, idles, frames, travel: Vec3::new(travel.x, travel.y, 0.0), standing_yaw })
+        Ok(Some(Plan { furniture, base, entry, get_on, get_on_path, stay, stay_path, idles, frames, travel: Vec3::new(travel.x, travel.y, 0.0), standing_yaw }))
     }
 
     /// With Lie Down in Beds off, what activating `furniture` does for `who`: `None` when
@@ -461,7 +475,7 @@ impl Furnishings {
     /// Uses whose actor is gone: its visual was taken away while on the furniture (its
     /// cell was left) or the use ended without getting off. `live` are the actors on
     /// furniture now. Returns (furniture, user) of each use let go of.
-    fn forget_gone(&mut self, live: &std::collections::HashSet<u32>) -> Vec<(u32, u32)> {
+    fn forget_gone(&mut self, live: &bevy::platform::collections::HashSet<u32>) -> Vec<(u32, u32)> {
         let player = FormId::PLAYER_REF.0;
         let gone: Vec<(u32, u32)> =
             self.users.iter().flat_map(|(f, us)| us.iter().map(move |(_, u)| (*f, *u))).filter(|(_, u)| *u != player && !live.contains(u)).collect();
@@ -816,7 +830,7 @@ pub fn drive_actors(
     // Actors no longer drawn leave their furniture free: drawn again, they are put back
     // on it (`SitOn::at_once`) or go elsewhere [fix of the owner's playtest 2026-10-11:
     // the stool stayed "in use" by its own sitter, who then stood in it].
-    let live: std::collections::HashSet<u32> = using.iter().map(|(_, _, _, on, ..)| on.who.reference).collect();
+    let live: bevy::platform::collections::HashSet<u32> = using.iter().map(|(_, _, _, on, ..)| on.who.reference).collect();
     for (furniture, user) in f.forget_gone(&live) {
         info!("furniture: {user:08X} is off {furniture:08X} unseen (no longer drawn)");
         tell_scripts(&mut script, user, None);
@@ -833,7 +847,11 @@ pub fn drive_actors(
         let female = actor_world.as_deref().and_then(|w| w.actors.npcs.get(&FormId(rig.base))).is_some_and(|n| n.female);
         let who = Who { reference: rig.reference, base: rig.base, female };
         let game = GameAnswers::new(&mut script, who.reference);
-        let plan = f.plan(&world, sim.as_deref(), &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p)).and_then(|p| {
+        // One that walks up to it sets out once the clips are read; one put back on it does
+        // not wait.
+        let planned = f.plan(&world, sim.as_deref(), &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p), !sit.at_once);
+        let Some(planned) = planned.transpose() else { continue };
+        let plan = planned.and_then(|p| {
             // A clip that does not fit is refused here rather than posed wrongly, before
             // the furniture is taken: anything that gets past the AI's choice
             // (`fnv_ai::furniture`), and `--npc-sit`.
@@ -1224,9 +1242,12 @@ pub fn drive_player(
             },
             // A work spot with no clip is not the player's: its body plays furniture through
             // clips only (`BodyClip`) [design, #5550].
-            None => match f.plan(&world, sim.as_deref(), &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)).and_then(|p| match p.get_on.clone() {
-                Some(c) => Ok((p, c)),
-                None => Err(refused(Refusal::NoClip, format!("no clip for getting onto marker {}", p.entry.marker_id))),
+            None => match f.plan(&world, sim.as_deref(), &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p), false).and_then(|p| {
+                let p = p.ok_or_else(|| refused(Refusal::MissingContent, "its clips are still being read"))?;
+                match p.get_on.clone() {
+                    Some(c) => Ok((p, c)),
+                    None => Err(refused(Refusal::NoClip, format!("no clip for getting onto marker {}", p.entry.marker_id))),
+                }
             }) {
                 // Beds as seats: the player lies down as a sleeping actor does [owner
                 // request 2026-10-10], and once lying the Sleep menu opens (below).
@@ -1754,7 +1775,7 @@ mod tests {
         f.users.insert(0x0017_6ACE, vec![(0, player)]);
         // Easy Pete is still on his chair; the settler's visual went away; the player's
         // use is the player's module's.
-        let live = std::collections::HashSet::from([0x0010_4C80]);
+        let live = bevy::platform::collections::HashSet::from([0x0010_4C80]);
         assert_eq!(f.forget_gone(&live), vec![(0x0010_6192, 0x0010_4F08)]);
         assert!(!f.users.contains_key(&0x0010_6192));
         assert_eq!(f.users[&0x0010_634A], vec![(2, 0x0010_4C80)]);

@@ -135,7 +135,7 @@ pub fn world_map(lo: &LoadOrder, schema: &Schema, world: u32) -> Option<WorldMap
     let mut root = world;
     let mut f = fields(lo, schema, root).filter(|f| &f.sig == b"WRLD")?;
     let transform = map_transform(&f);
-    let mut visited = std::collections::HashSet::new();
+    let mut visited = bevy::platform::collections::HashSet::new();
     loop {
         // Broken mods' parent cycles have no map root [design: this reader].
         if !visited.insert(root) {

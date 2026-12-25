@@ -26,6 +26,11 @@ with the mouse, `mock2.png` slot 2; `mock.py` draws them).
 - **Tap** (owner): pressing a hotkey 1–8 uses or equips the item in it at once.
 - **Hold** (owner): holding a hotkey opens the wheel; time slows; the view behind it
   blurs; the held key's slice is lit as the one picked.
+- **Dedicated key** [design]: `Control::WeaponWheel` (default `C` on keyboard/mouse,
+  rebindable under Controls › Hotkeys; split hold on controller) opens the same wheel
+  immediately (no 0.25 s wait) while held, starting on the slot of the weapon in hand
+  (or slot 1 when unarmed / unslotted); releasing uses the picked slice once picked or
+  changed.
 - **Release** (owner): letting go of the key does what a tap does for the slice that is
   picked when it is let go.
 - **Pick another** (owner): pressing another hotkey while the wheel is open, or pointing
@@ -76,6 +81,23 @@ replaced by a fixed `IM_AmmoSwap` image (`interface\icons\typeicons\hot_keys_ico
   Ammo Swap still refuses assignment. The selection method is provisional [hypothesis;
   observer check 211]. Both ITEMS renderers share this modal; smokes
   `pipboy-hotkey-assign-pad` and `tiles-items-hotkey-pad`.
+- **Assigning from the wheel** [design]: while the wheel is open, rolling the mouse wheel
+  over the picked slice steps that slot through the playable weapon units the player
+  carries (not Ammo Swap's slot 2 unless the Hotkey 2 tweak is on), ordered stably by
+  display name, FormID, mod flags ascending, and condition descending, with different mod
+  flags or conditions as separate candidates (`Slot`). Selecting a unit already in another
+  assignable slot swaps the two slots' contents (`Hotkeys::assign_swap`) computed against
+  the snapshot taken before stepping that slice, so scrolling past already-slotted weapons
+  does not scramble other slots; cancelling (Esc / right click) restores all eight slots
+  as they were when the wheel opened. While the wheel is open, the `wheel-cycles-hotkeys`
+  tweak and third-person camera zoom do not act on the mouse wheel.
+- **Script bridge** [design]: `hotkeys::sync_script_hotkeys` (`ScriptStep::After`) syncs
+  `Hotkeys` and `fnv_game`'s `Game::other.hotkeys` / `lutana.lu2.hotkey_data`
+  (`SetHotkeyItem`, `SetHotkey`, `SetHotkeyItemRef`, `ClearHotkey`, `ClearAllHotkeys`,
+  `RestoreHotkeys`, `GetHotkeyItem`, `GetHotkeyItemRef`, `GetHotkeySlot`, `SaveHotkeys`)
+  both ways once per frame, acting only when a revision or slot changes, skipping Ammo
+  Swap's slot unless Hotkey 2 is on, and seeding the script side from the `hotkeys` save
+  hook on load.
 - **Empty slot**: a tap says nothing happens [design: the HUD message "Hotkey N is empty"
   replaces today's "not available yet"]; on the wheel the slice reads EMPTY.
 - **Item gone** (sold, dropped, used up, taken by a script): once the player carries none

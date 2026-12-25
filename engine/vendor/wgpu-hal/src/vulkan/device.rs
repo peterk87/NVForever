@@ -836,6 +836,18 @@ impl super::Device {
         self.shared.queue_index
     }
 
+    /// NVForever: like the allocator report, with just one counter read per block.
+    pub fn nvf_block_totals(&self) -> gpu_allocator::vulkan::NvfBlockTotals {
+        let (totals, batch) = {
+            let mut alloc = self.mem_allocator.lock();
+            (alloc.nvf_block_totals(), alloc.nvf_take_blocks())
+        };
+        if let Some(packet) = batch {
+            packet.save();
+        }
+        totals
+    }
+
     pub fn raw_device(&self) -> &ash::Device {
         &self.shared.raw
     }
@@ -1010,6 +1022,65 @@ impl super::Device {
             Err(crate::DeviceError::OutOfMemory)
         }
     }
+
+    /// NVForever: on a full-ReBAR discrete GPU (a `DEVICE_LOCAL | HOST_VISIBLE |
+    /// HOST_COHERENT` heap of at least 4 GiB), return the memory type bits for that
+    /// ReBAR heap when it has budget headroom. Small-BAR GPUs (< 4 GiB) return `None`
+    /// and keep the system-RAM `CpuToGpu` preference from #5866/#5940.
+    fn rebar_staging_memory_type_bits(&self, requirements: &vk::MemoryRequirements) -> Option<u32> {
+        const MIN_REBAR_HEAP_BYTES: u64 = 4u64 << 30;
+        let required = vk::MemoryPropertyFlags::DEVICE_LOCAL
+            | vk::MemoryPropertyFlags::HOST_VISIBLE
+            | vk::MemoryPropertyFlags::HOST_COHERENT;
+        let invalid =
+            vk::MemoryPropertyFlags::LAZILY_ALLOCATED | vk::MemoryPropertyFlags::PROTECTED;
+        let memory_properties = self.get_memory_properties()?;
+        let threshold = self
+            .shared
+            .instance
+            .memory_budget_thresholds
+            .for_resource_creation;
+        let mut bits = 0u32;
+        for (i, ty) in memory_properties.types().iter().enumerate() {
+            let bit = 1u32 << i;
+            if (bit & requirements.memory_type_bits) == 0
+                || !ty.property_flags.contains(required)
+                || ty.property_flags.intersects(invalid)
+            {
+                continue;
+            }
+            let heap_idx = ty.heap_index as usize;
+            let heap = memory_properties.base.memory_heaps[heap_idx];
+            if heap.size < MIN_REBAR_HEAP_BYTES {
+                continue;
+            }
+            if let Some(threshold) = threshold {
+                let usage = memory_properties.heap_usage()[heap_idx];
+                let budget = memory_properties.heap_budget()[heap_idx];
+                if usage.saturating_add(requirements.size) >= budget / 100 * threshold as u64 {
+                    continue;
+                }
+            }
+            bits |= bit;
+        }
+        (bits != 0).then_some(bits)
+    }
+}
+
+/// NVForever: place write-only `MAP_WRITE | COPY_SRC` staging buffers directly in
+/// full-ReBAR `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` VRAM when a >= 4 GiB
+/// ReBAR heap is present with budget headroom. Moves PCIe upload bandwidth off a
+/// GPU-bound render queue onto the waiting render thread so GPU copies run
+/// VRAM-to-VRAM. Disable with `NVF_STAGING_REBAR=0`.
+fn rebar_staging_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("NVF_STAGING_REBAR")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+            != Some("0")
+    })
 }
 
 impl crate::Device for super::Device {
@@ -1061,22 +1132,52 @@ impl crate::Device for super::Device {
                 .max(self.shared.private_caps.scratch_buffer_alignment as u64);
         }
 
-        let allocation = self
-            .mem_allocator
-            .lock()
-            .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
-                name,
-                requirements: vk::MemoryRequirements {
-                    memory_type_bits: requirements.memory_type_bits & self.valid_ash_memory_types,
-                    ..requirements
-                },
-                location,
-                linear: true, // Buffers are always linear
-                allocation_scheme: gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
-            })
-            .inspect_err(|_| {
-                unsafe { self.shared.raw.destroy_buffer(raw, None) };
-            })?;
+        let allocation = {
+            let mut rebar_alloc = None;
+            let is_write_only_staging = !is_cpu_read
+                && is_cpu_write
+                && desc.usage == (wgt::BufferUses::MAP_WRITE | wgt::BufferUses::COPY_SRC);
+            if is_write_only_staging && rebar_staging_enabled() {
+                if let Some(rebar_bits) = self.rebar_staging_memory_type_bits(&requirements) {
+                    if let Ok(alloc) = self.mem_allocator.lock().allocate(
+                        &gpu_allocator::vulkan::AllocationCreateDesc {
+                            name,
+                            requirements: vk::MemoryRequirements {
+                                memory_type_bits: rebar_bits & self.valid_ash_memory_types,
+                                ..requirements
+                            },
+                            location,
+                            linear: true, // Buffers are always linear
+                            allocation_scheme:
+                                gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                        },
+                    ) {
+                        rebar_alloc = Some(alloc);
+                    }
+                }
+            }
+            match rebar_alloc {
+                Some(alloc) => alloc,
+                None => self
+                    .mem_allocator
+                    .lock()
+                    .allocate(&gpu_allocator::vulkan::AllocationCreateDesc {
+                        name,
+                        requirements: vk::MemoryRequirements {
+                            memory_type_bits: requirements.memory_type_bits
+                                & self.valid_ash_memory_types,
+                            ..requirements
+                        },
+                        location,
+                        linear: true, // Buffers are always linear
+                        allocation_scheme:
+                            gpu_allocator::vulkan::AllocationScheme::GpuAllocatorManaged,
+                    })
+                    .inspect_err(|_| {
+                        unsafe { self.shared.raw.destroy_buffer(raw, None) };
+                    })?,
+            }
+        };
 
         unsafe {
             self.shared

@@ -21,7 +21,7 @@ use bevy::prelude::*;
 use bevy::tasks::{futures::check_ready, IoTaskPool, Task, TaskPool};
 use nvf_assets::release::Unused;
 use nvf_assets::KeepLimits;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Default)]

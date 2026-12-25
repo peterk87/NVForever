@@ -52,6 +52,7 @@
 //! - Not built: NPCs putting mines down, NPCs seeing and avoiding mines, the HUD's mine
 //!   marker, mines owned by an actor base (XOWN naming an NPC_).
 
+use fnv_sim::form::{FormMap, FormSet};
 use crate::activate::drawn;
 use crate::combat::{actor_av, Combat, DESTRUCTION_BLAST_HEIGHT};
 use crate::phys::cells::Space;
@@ -66,7 +67,7 @@ use fnv_combat::mine::{is_mine, Fuse, FuseStep, MineRules, Setter};
 use fnv_combat::vec::{self, V3};
 use fnv_sim::forms::BaseData;
 use fnv_sim::FormId;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 pub struct MinesPlugin;
 
@@ -155,9 +156,9 @@ fn spares(g: &fnv_game::Game, owner: Option<FormId>, actor: FormId, friendly_fir
 #[derive(Resource, Default)]
 pub struct Mines {
     /// The mine PROJs and the plugins' placed mines, read on the first frame.
-    kinds: Option<HashSet<FormId>>,
+    kinds: Option<FormSet>,
     /// The weapons that are mines (their projectile is one).
-    items: HashSet<FormId>,
+    items: FormSet,
     placed: Vec<FormId>,
     /// Mines to set off at once (a failed disarm under the player's Disarm Requires
     /// Skill tweak) [design: docs/design/tweaks.md].
@@ -181,12 +182,12 @@ pub struct Mines {
     /// A guest's: the fuses the host started.
     pub fuse_in: Vec<(FormId, f32)>,
     /// The host's: each guest's stand-in with what its character brings.
-    pub coop_skills: HashMap<FormId, CoopSkills>,
+    pub coop_skills: FormMap<CoopSkills>,
     rules: MineRules,
     /// Mines whose fuse burns.
-    burning: HashMap<FormId, Burning>,
+    burning: FormMap<Burning>,
     /// The live mines of the loaded cells at the last frame, where they lay.
-    live: HashMap<FormId, V3>,
+    live: FormMap<V3>,
     /// Whether each live mine's light is lit now (by FormID).
     lit: HashMap<u32, bool>,
     /// (mine, actor) pairs whose perks or whose side kept the mine from going off, logged
@@ -334,7 +335,7 @@ fn scan_and_apply_disable_all_mines(
     away: &[FormId],
     idle_key: &mut Option<MinesIdleKey>,
     mut emit_changed: impl FnMut(RefChanged),
-) -> Option<HashMap<FormId, V3>> {
+) -> Option<FormMap<V3>> {
     let cur_idle_key = mines_idle_key(sim, phys, asked, away.len());
     if !had_settled && m.live.is_empty() && m.burning.is_empty() && *idle_key == Some(cur_idle_key) {
         return None;
@@ -348,7 +349,7 @@ fn scan_and_apply_disable_all_mines(
         let r = sim.world.peek(id)?;
         (!r.deleted() && kinds.contains(&r.base)).then_some(id)
     });
-    let mut live: HashMap<FormId, V3> = HashMap::new();
+    let mut live: FormMap<V3> = Default::default();
     for id in m.placed.iter().copied().filter(|id| phys.ref_cell.contains_key(&id.0)).chain(created).chain(away.iter().copied()) {
         if !sim.present(id.0) {
             continue;
@@ -412,7 +413,7 @@ pub(crate) fn tick(
     // A co-op guest's game only draws the host's mines (module notes).
     let guest = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest);
     if m.kinds.is_none() {
-        let kinds: HashSet<FormId> = c.forms.projectiles.iter().filter(|(_, p)| is_mine(p)).map(|(&id, _)| id).collect();
+        let kinds: FormSet = c.forms.projectiles.iter().filter(|(_, p)| is_mine(p)).map(|(&id, _)| id).collect();
         m.placed = sim.refs.refs.values().filter(|r| &r.sig == b"PGRE" && kinds.contains(&r.base)).map(|r| r.id).collect();
         m.items = c.forms.weapons.iter().filter(|(_, w)| w.projectile.is_some_and(|p| kinds.contains(&p))).map(|(&id, _)| id).collect();
         m.rules = MineRules::from_forms(&c.forms);
@@ -960,7 +961,7 @@ mod tests {
         sim.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(CELL_EMPTY));
 
         let mut mines = Mines {
-            kinds: Some(HashSet::from([FormId(MINE_PROJ)])),
+            kinds: Some([FormId(MINE_PROJ)].into_iter().collect()),
             placed: vec![FormId(MINE)],
             ..Default::default()
         };
@@ -1014,7 +1015,7 @@ mod tests {
         assert!(sim.present(MINE_B));
 
         let mut mines = Mines {
-            kinds: Some(HashSet::from([FormId(MINE_PROJ)])),
+            kinds: Some([FormId(MINE_PROJ)].into_iter().collect()),
             placed: vec![FormId(MINE_A), FormId(MINE_B)],
             ..Default::default()
         };

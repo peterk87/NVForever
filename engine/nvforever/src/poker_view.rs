@@ -27,7 +27,7 @@ use nvf_assets::model::ModelCtx;
 use nvf_assets::{nif_material, NifMaterial};
 use nvf_play::pause::AidTime;
 use nvf_play::poker::{Casino, PokerScreen, PokerView, Session, PLAYER};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
 /// The render layer of the table, its lights and its camera.
@@ -88,15 +88,30 @@ const SEATS: [(Vec2, f32); 5] = [(Vec2::new(0.0, -35.0), 0.0), (Vec2::new(-56.0,
 
 pub struct PokerViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PokerViewShowSet;
+
 impl Plugin for PokerViewPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (show, dress).chain().after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync));
+        app.add_systems(Update, (show.in_set(PokerViewShowSet), dress).chain().after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync));
+        nvf_assets::gate_set(app, Update, PokerViewShowSet, |s: Option<Res<PokerScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 
 /// A poker table drawn in the world in its blackjack table's place.
 struct Dressed {
     holder: Entity,
+}
+
+// Inserts enter the shared index immediately. A removal pending the Last
+// prune only costs an extra check. Without the index, run the original query.
+fn tables_absent(swapped: &[(u32, Casino)], cache: Option<&nvf_play::visual_root_cache::VisualRootCache>) -> bool {
+    cache.is_some_and(|cache| swapped.iter().all(|&(r, _)| cache.entities(r).is_empty()))
 }
 
 /// The poker tables in the world (`nvf_play::poker_tables::swapped`): while the world draws
@@ -114,6 +129,8 @@ fn dress(
     play: Option<Res<nvf_play::PlayWorld>>,
     world_root: Query<Entity, With<crate::world::WorldRoot>>,
     refs: Query<(Entity, &nvf_play::RefVisual)>,
+    added_refs: Query<(), Added<nvf_play::RefVisual>>,
+    visual_cache: Option<Res<nvf_play::visual_root_cache::VisualRootCache>>,
     mut visibility: Query<&mut Visibility>,
     mut dressed: Local<HashMap<u32, Dressed>>,
     mut frame: Local<u32>,
@@ -124,10 +141,34 @@ fn dress(
     if !on && dressed.is_empty() {
         return;
     }
+    let swapped = nvf_play::poker_tables::swapped(sim);
+    if swapped.is_empty() {
+        return;
+    }
+    // No table to hide, spawn or tear down. Even Added<RefVisual>::is_empty()
+    // can visit the whole scene. Keep the frame counter and the normal scan
+    // schedule for any table or holder that is here (including stale entries).
+    if dressed.is_empty() && tables_absent(&swapped, visual_cache.as_deref()) {
+        return;
+    }
+    // Scan all `RefVisual` entities in a single pass only when new visuals arrived,
+    // every 20th frame, or when tearing down tables after the setting turns off.
+    let do_scan = (*frame).is_multiple_of(20) || !added_refs.is_empty() || !on;
+    let mut drawn_by_ref: HashMap<u32, Vec<Entity>> = HashMap::new();
+    if do_scan {
+        for (r, _) in swapped.iter().copied() {
+            drawn_by_ref.insert(r, Vec::new());
+        }
+        for (e, v) in &refs {
+            if let Some(list) = drawn_by_ref.get_mut(&v.0) {
+                list.push(e);
+            }
+        }
+    }
     let open_at = screen.0.as_ref().and_then(|s| s.table_ref).map(|t| t.0);
-    for (r, casino) in nvf_play::poker_tables::swapped(sim).iter().copied() {
-        let drawn: Vec<Entity> = if (*frame).is_multiple_of(20) || !dressed.contains_key(&r) { refs.iter().filter(|(_, v)| v.0 == r).map(|(e, _)| e).collect() } else { Vec::new() };
-        if (*frame).is_multiple_of(20) || !dressed.contains_key(&r) {
+    for (r, casino) in swapped.iter().copied() {
+        let drawn = drawn_by_ref.get(&r).map(Vec::as_slice).unwrap_or(&[]);
+        if do_scan {
             if !on || drawn.is_empty() || !sim.present(r) {
                 if let Some(d) = dressed.remove(&r) {
                     commands.entity(d.holder).despawn();
@@ -136,7 +177,7 @@ fn dress(
                     }
                 }
                 if !on {
-                    for e in &drawn {
+                    for e in drawn {
                         if let Ok(mut v) = visibility.get_mut(*e) {
                             v.set_if_neq(Visibility::Inherited);
                         }
@@ -145,13 +186,15 @@ fn dress(
                 continue;
             }
             // The world's blackjack table out of sight (it may be drawn again by streaming).
-            for e in &drawn {
+            for e in drawn {
                 if let Ok(mut v) = visibility.get_mut(*e) {
                     v.set_if_neq(Visibility::Hidden);
                 }
             }
+        } else if !dressed.contains_key(&r) {
+            continue;
         }
-        if let std::collections::hash_map::Entry::Vacant(e) = dressed.entry(r) {
+        if let bevy::platform::collections::hash_map::Entry::Vacant(e) = dressed.entry(r) {
             let Some(a) = table_place(sim, play, &mut models, fnv_sim::FormId(r)) else { continue };
             let (Some(felt), Some(rail)) = (material(&mut models, casino.felt(), Color::WHITE, AlphaMode::Opaque), material(&mut models, RAIL_TEXTURE, Color::WHITE, AlphaMode::Opaque)) else { continue };
             let ink = models.materials.add(nif_material(StandardMaterial { base_color: Color::srgba(0.93, 0.85, 0.55, 0.35), unlit: true, alpha_mode: AlphaMode::Blend, ..default() }));
@@ -880,7 +923,8 @@ fn build(commands: &mut Commands, models: &mut ModelCtx, casino: Casino, table_r
         });
     }
     let size = window.map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
-    let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 255], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+    // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+    let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     let image = models.images.add(image);
     let to = |p: Vec3| PLACE + nvf_play::space::to_bevy(p.to_array());
@@ -934,6 +978,31 @@ fn build(commands: &mut Commands, models: &mut ModelCtx, casino: Casino, table_r
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_tables_skip_only_when_indexed_and_absent() {
+        use nvf_play::{visual_root_cache, RefVisual};
+        let mut app = App::new();
+        let tables = [(11, Casino::UltraLuxe), (12, Casino::Tops)];
+        let absent = |app: &App| tables_absent(&tables, app.world().get_resource());
+        let old = app.world_mut().spawn(RefVisual(11)).id();
+        assert!(!absent(&app)); // no cache
+        visual_root_cache::install(&mut app);
+        assert!(!absent(&app)); // already drawn before installation
+        app.world_mut().despawn(old);
+        assert!(!absent(&app)); // stale entry until Last
+        app.update();
+        assert!(absent(&app));
+
+        let next = app.world_mut().spawn(RefVisual(99)).id();
+        assert!(absent(&app));
+        app.world_mut().entity_mut(next).insert(RefVisual(12));
+        assert!(!absent(&app)); // same-frame replacement
+        app.world_mut().entity_mut(next).insert(RefVisual(99));
+        assert!(absent(&app));
+        app.world_mut().spawn((RefVisual(11), nvf_play::DrawOnly));
+        assert!(!absent(&app)); // draw-only copies count too
+    }
 
     #[test]
     fn the_oval_goes_round_once() {

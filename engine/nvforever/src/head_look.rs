@@ -54,7 +54,7 @@ use nvf_play::combat::{is_dead, Combat};
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
 use nvf_play::space;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// Heads are turned only on actors this near the camera, game units (about 36 m)
 /// [design]; further away a head eases back to its animation and rests.
@@ -240,7 +240,7 @@ impl Plugin for HeadLookPlugin {
             // left to it, and after the lines said to someone set their heads' targets
             // (speech_look.rs).
             .add_systems(Update, (attach, track).chain().after(crate::locomotion::drive).after(nvf_play::player::BodySet).after(crate::dialogue_look::turn_speaker).after(crate::speech_look::face).after(crate::script_look::turn_bodies))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         if self.force_point.is_some() {
             app.add_systems(Update, force_point.before(track));
         }
@@ -519,6 +519,7 @@ pub(crate) fn track(
     mut stats: ResMut<HeadLookStats>,
     mut people: Local<Vec<Person>>,
     mut seen: Local<Vec<Seen>>,
+    lod_skipped: Option<Res<crate::locomotion::AnimLodSkipped>>,
     bridge: Option<Res<nvf_play::codemod_p4a::Phase4aBridge>>,
     mut frame: Option<ResMut<nvf_play::codemod_p4a::MotionFrame>>,
 ) {
@@ -571,6 +572,9 @@ pub(crate) fn track(
             continue;
         }
         let Some(h) = &look.rig else { continue };
+        if forced.is_none() && lod_skipped.as_deref().is_some_and(|s| s.contains(rig.reference)) {
+            continue;
+        }
         // "HeadTracking Off": "Actor's head is locked looking straight ahead" during its
         // package [documented: GECK wiki Packages, Flags tab]; a forced look (a
         // conversation, a script's Look) still turns it [design].

@@ -144,10 +144,16 @@ impl ItemsScroll {
     }
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ScrollbarDragSet;
+
 pub(crate) struct ScrollbarPlugin;
 impl Plugin for ScrollbarPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DragState>().add_systems(Update, advance_drag.after(super::PointerSet).before(crate::PlaySet::Activation));
+        app.init_resource::<DragState>().add_systems(Update, advance_drag.after(super::PointerSet).before(crate::PlaySet::Activation).in_set(ScrollbarDragSet));
+        nvf_assets::gate_set(app, Update, ScrollbarDragSet, |pip: Option<Res<super::PipBoy>>, d: Res<DragState>| {
+            d.0.is_some() || pip.is_none_or(|p| p.shown())
+        });
     }
 }
 #[derive(Clone, Copy)]

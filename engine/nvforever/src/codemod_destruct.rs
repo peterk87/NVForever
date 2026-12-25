@@ -327,8 +327,8 @@ fn retire_owner_destructibles(
         return;
     };
     let mut reclaimed = 0usize;
-    let mut despawned_debris = std::collections::HashSet::new();
-    let mut despawned_repls = std::collections::HashSet::new();
+    let mut despawned_debris = bevy::platform::collections::HashSet::new();
+    let mut despawned_repls = bevy::platform::collections::HashSet::new();
 
     // 1. Individual handle releases: clean up ONLY the specific released handle(s).
     for (_owner_id, _owner_gen, tok) in bridge.drain_released_destruct_handles() {

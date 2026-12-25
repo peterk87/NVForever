@@ -48,6 +48,7 @@ use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::RefVisual;
+use bevy::platform::collections::HashMap;
 use std::collections::BTreeMap;
 
 use crate::actors::{part_uses, ActorStats, ActorWorld};
@@ -69,7 +70,7 @@ impl Plugin for OutfitsPlugin {
         app.init_resource::<OutfitStats>()
             .init_resource::<PendingCreatureReloads>()
             .add_systems(Update, (follow_inventory.after(crate::weapons::drop_broken), arm_creatures.after(follow_inventory).after(crate::creature_stance::StanceAttach).after(crate::weapons::drop_broken)))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -129,7 +130,7 @@ pub struct PuppetEquipment(pub Equipment);
 /// walk of its stacks, without sorting or allocating.
 #[derive(Default)]
 pub struct EquipmentCache {
-    entries: std::collections::HashMap<u32, CachedEquipment>,
+    entries: bevy::platform::collections::HashMap<u32, CachedEquipment>,
     /// Frames counted by [`EquipmentCache::next_frame`], and computations (for tests).
     frame: u64,
     computed: usize,
@@ -277,6 +278,32 @@ type Followed<'w> = (Entity, &'w ActorRig, &'w mut Dressed, Option<&'w mut Blend
 /// of part preparation, as `readahead::PREPARE_BUDGET` bounds the read-ahead's].
 pub const REDRESS_PER_FRAME: usize = 4;
 
+/// Whether arming an actor drawn as `new` with `weapon` (mod flags `mods`) on the
+/// skeleton `skel` (`actors::arm`) reads no file on this thread: the stances it may hold
+/// (the weapon's and the fists' it falls back to) loaded, the weapon's model prepared and
+/// its texture swaps' files read. What is not is started on worker threads (`arm_ahead`).
+fn arm_files_ready(ahead: &mut crate::arm_ahead::ArmAhead, world: &ActorWorld, new: &Appearance, weapon: Option<FormId>, mods: u8, skel: &std::sync::Arc<nvf_assets::actor::PreparedSkeleton>, ctx: &mut ActorCtx) -> bool {
+    use fnv_actor::weapon::AnimType;
+    let w = weapon.and_then(|id| world.actors.weapons.get(&id)).filter(|_| world.weapon_mode != crate::weapons::WeaponMode::None);
+    let prefix = w.and_then(|w| w.anim_type.as_deref()).and_then(AnimType::from_name).map(AnimType::prefix);
+    let stances = {
+        let data = &*ctx.models.data;
+        let fists = ahead.stance_ready(&world.anims, data, &new.skeleton, skel, AnimType::HandToHand.prefix());
+        fists & prefix.is_none_or(|p| ahead.stance_ready(&world.anims, data, &new.skeleton, skel, p))
+    };
+    let (Some(w), Some(_)) = (w, prefix) else { return stances };
+    let fine = nvf_play::tweaks::HI_RES_NPC_WEAPONS.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(model) = w.model_for(fine, mods) else { return stances };
+    if fnv_actor::first_person::is_own_addon_model(&world.actors, w, model) {
+        return stances;
+    }
+    let path = fnv_actor::resolve::mesh_path(model);
+    let part = ctx.parts_ready([path.as_str()], &new.skeleton);
+    let swaps = weapon.map_or(&[][..], |id| world.actors.weapon_alt_textures(id, false, mods));
+    let textures = ctx.textures_ready(swaps.iter().flat_map(|s| s.textures.iter().flatten().map(String::as_str)));
+    stances & part & textures
+}
+
 /// Whether `worn` with `weapon` dresses the body as `dressed_worn` with `dressed_weapon`
 /// did. A weapon changes the body when it has "Hide Backpack" or armour addons of its own
 /// (WEAP BIPL: a hand-to-hand weapon's hand model), so one taken up, put away or swapped
@@ -288,7 +315,7 @@ fn same_worn(actors: &fnv_actor::ActorForms, worn: &[FormId], weapon: Option<For
     worn.len() == dressed_worn.len() && worn.iter().all(|w| dressed_worn.contains(w)) && body(weapon) == body(dressed_weapon)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn follow_inventory(
     mut commands: Commands,
     world: Option<Res<ActorWorld>>,
@@ -302,8 +329,11 @@ fn follow_inventory(
     mut actors: Query<Followed>,
     held: Query<(Entity, &HeldWeapon)>,
     muzzles: Query<(Entity, &Muzzle)>,
+    (time, mut ahead, mut arm_waiting): (Option<Res<Time>>, Option<ResMut<crate::arm_ahead::ArmAhead>>, Local<HashMap<u32, f32>>),
 ) {
     let (Some(world), Some(sim)) = (world, sim) else { return };
+    let now = time.map_or(0.0, |t| t.elapsed_secs());
+    let mut ahead = ahead.as_deref_mut().filter(|_| crate::arm_ahead::on());
     let mut batch = std::mem::take(&mut *deferred_reloads);
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
         for (actor, mask) in rt.game.take_npc_equipped_model_reloads() {
@@ -344,7 +374,31 @@ fn follow_inventory(
         };
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
         let mut spawned = SpawnedActor { root: rig.nodes[0], nodes: rig.nodes.clone(), drawn: Vec::new(), part_of: Vec::new(), shape_of: Vec::new(), unbound: 0, part_nodes: Vec::new() };
-        if !same_weapon {
+        // A weapon change waits until its stance is loaded and its model prepared off this
+        // thread (`arm_ahead`): the old weapon stays in the hand meanwhile, and the change
+        // is made a few frames late (at most `arm_ahead::MAX_WAIT`, then as before).
+        let mut arm_now = !same_weapon;
+        if let (true, false, true, Some(ahead)) = (arm_now, dead, player.is_some(), ahead.as_deref_mut()) {
+            if !arm_files_ready(ahead, &world, &new, weapon, mods, &rig.skel, &mut ctx) {
+                let since = *arm_waiting.entry(rig.reference).or_insert(now);
+                if now - since < crate::arm_ahead::MAX_WAIT {
+                    arm_now = false;
+                    ahead.waited += 1;
+                } else {
+                    ahead.waited_out += 1;
+                    warn!("outfit: actor {who}: its weapon's files were not in after {} s: read on this thread", crate::arm_ahead::MAX_WAIT);
+                }
+            }
+            if arm_now {
+                arm_waiting.remove(&rig.reference);
+            } else {
+                // The whole redress waits with it: a weapon with a hand model or "Hide
+                // Backpack" dresses the body too (`same_worn`), and dressed now without
+                // it, the body would be dressed again every frame it waits.
+                continue;
+            }
+        }
+        if arm_now {
             // The old hold goes, the weapon's or the fists' (`actors::arm`).
             for (e, _) in held.iter().filter(|(_, h)| h.reference == rig.reference) {
                 commands.entity(e).despawn();
@@ -486,7 +540,7 @@ fn arm_creatures(
     }
     for (entity, rig, mut player, dead, arms) in &mut actors {
         let force_weapon = (reloads.remove(&FormId(rig.reference)).unwrap_or(0) & fnv_extender::nvse_gaps::EQUIP_SLOT_WEAPON_BIT) != 0;
-        if dead || rig.reference == FormId::PLAYER_REF.0 || !rig.skeleton.to_ascii_lowercase().contains("creatures") {
+        if dead || rig.reference == FormId::PLAYER_REF.0 || !rig.is_creature() {
             continue;
         }
         let Some(p) = player.as_deref_mut() else { continue };

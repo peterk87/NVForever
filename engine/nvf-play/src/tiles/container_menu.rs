@@ -1279,4 +1279,65 @@ mod tests {
             Some(MenuPick::Item { owner: FormId::PLAYER_REF, item: rounds })
         );
     }
+
+    /// What moving down a long list costs, by its parts: `cargo test ... measure_long_lists
+    /// -- --ignored --nocapture`. The lists are as long as in the owner's session of
+    /// 2026-12-22 (255 and 172 rows).
+    #[test]
+    #[ignore = "a measurement"]
+    fn measure_long_lists() {
+        use super::super::{draw, menus};
+        use std::time::Instant;
+        let names = |n: u32, base: u32| (0..n).map(|i| (base + i, format!("Some item with a name {i} ({})", i % 7))).collect::<Vec<_>>();
+        let (left, right) = (names(255, 1), names(172, 1000));
+        let (mut ui, mut st) = (menu(), ContainerTiles::default());
+        let mut s = snapshot(&refs(&left), &refs(&right), Side::Player, 0);
+        frame(&mut ui, &s, &mut st);
+        let id = ui.menu(CONTAINER_MENU).unwrap();
+        let names = ["snapshot", "write", "texts", "settle", "marks", "describe", "update", "hit test", "pieces"];
+        for step in [true, false] {
+            let mut spent = vec![Vec::new(); names.len()];
+            for k in 1..=200usize {
+                let mut at = Instant::now();
+                let mut lap = 0;
+                let mut mark = || {
+                    let now = Instant::now();
+                    spent[lap].push((now - at).as_secs_f64() * 1e3);
+                    (at, lap) = (now, lap + 1);
+                };
+                if step {
+                    s.lists[Side::Player as usize].selected = Some(k);
+                    s.navigated += 1;
+                }
+                let shown = s.clone();
+                mark();
+                if st.is_new(id, &shown) {
+                    write(&mut ui, &shown, &mut st);
+                }
+                mark();
+                let texts = menus::texts(&ui, id);
+                mark();
+                settle(&mut ui, &shown, &mut st, &mut |ui: &mut Ui, sizes: &mut SizesWritten| menus::write_text_sizes_of(ui, &texts, sizes, &list::lines_size));
+                mark();
+                mark_tiles(&mut ui);
+                mark();
+                std::hint::black_box(describe(&ui, &shown));
+                mark();
+                ui.update();
+                mark();
+                std::hint::black_box(fnv_ui::input::hit_candidates(&ui, id, &list::lines_size));
+                mark();
+                std::hint::black_box(draw::pieces(&ui, id, &list::lines_size, draw::Select::Whole { kept: &[], strip: None }, true));
+                mark();
+            }
+            println!("{}, {} texts:", if step { "a step down" } else { "nothing changed" }, menus::texts(&ui, id).len());
+            let mut all = 0.0;
+            for (name, mut ms) in names.iter().zip(spent) {
+                ms.sort_by(f64::total_cmp);
+                all += ms[ms.len() / 2];
+                println!("  {name}: {:.3} ms", ms[ms.len() / 2]);
+            }
+            println!("  all: {all:.3} ms");
+        }
+    }
 }

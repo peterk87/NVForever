@@ -311,7 +311,7 @@ struct GltfMesh {
 struct GltfPrimitive {
     #[serde(default)]
     targets: Vec<BTreeMap<String, usize>>,
-    attributes: std::collections::HashMap<String, usize>,
+    attributes: bevy::platform::collections::HashMap<String, usize>,
     #[serde(default)]
     indices: Option<usize>,
     #[serde(default)]

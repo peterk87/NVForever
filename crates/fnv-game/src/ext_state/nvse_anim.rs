@@ -1,6 +1,7 @@
 //! The state `nvse_anim` keeps in `Game`: plain data, apart from the functions that
 //! work on it (#9648).
 
+use fnv_sim::form::FormMap;
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
 use std::collections::HashMap;
@@ -19,7 +20,7 @@ pub struct AnimPaths {
     /// Sequences a script played on an actor (PlayAnimationPath, ActivateAnim), in the
     /// script's spelling [observed: "sequences loaded by a script keep the script's
     /// spelling"].
-    pub played: HashMap<FormId, Vec<String>>,
+    pub played: FormMap<Vec<String>>,
     /// Explicit script sequences for the renderer, independently of locomotion.
     /// The boolean selects the player's first-person rig (NPCs always use false).
     pub sequences: HashMap<(FormId, bool, String), ScriptSequence>,

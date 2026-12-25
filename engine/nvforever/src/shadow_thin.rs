@@ -32,7 +32,7 @@ use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
 use nvf_assets::NifMaterial;
 use nvf_play::RefVisual;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Within this many units of the camera everything casts, the arms' shade light's reach
 /// among it. Chosen when the sun's first cascade ended at a twelfth of the 8,000-unit

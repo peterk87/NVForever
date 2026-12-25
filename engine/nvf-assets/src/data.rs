@@ -31,6 +31,12 @@ struct PbrMount {
 impl GameData {
     /// `vfs` and `schema` with an authored-material index of their own, not yet built.
     pub fn new(vfs: Arc<Vfs>, schema: Arc<Schema>) -> GameData {
+        // The sorted path list folder listings read (`Vfs::paths_under`), made on a worker
+        // thread now instead of on the main thread at the first listing in play.
+        let warm = vfs.clone();
+        let _ = std::thread::Builder::new().name("vfs listing".into()).spawn(move || {
+            warm.paths_under("\u{0}", |_| false);
+        });
         GameData { vfs, schema, pbr: Arc::default() }
     }
 
@@ -49,7 +55,7 @@ impl GameData {
     /// (`crate::authored`).
     pub fn pbr_index(&self) -> &fnv_pbr::PbrIndex {
         self.pbr.index.get_or_init(|| {
-            let index = fnv_pbr::PbrIndex::build(self.vfs.paths(|k| k.starts_with(fnv_pbr::PBR_DIR)));
+            let index = fnv_pbr::PbrIndex::build(self.vfs.paths_under(fnv_pbr::PBR_DIR, |_| true));
             info!("{}", index.summary());
             index
         })

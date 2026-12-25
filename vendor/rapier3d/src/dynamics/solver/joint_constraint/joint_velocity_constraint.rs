@@ -95,6 +95,7 @@ pub struct JointConstraint<N: ScalarType, const LANES: usize> {
 
 impl<N: ScalarType, const LANES: usize> JointConstraint<N, LANES> {
     #[profiling::function]
+    #[inline(always)]
     pub fn solve_generic(
         &mut self,
         solver_vel1: &mut SolverVel<N>,
@@ -127,6 +128,7 @@ impl<N: ScalarType, const LANES: usize> JointConstraint<N, LANES> {
     /// Applies the currently-accumulated impulse to the body velocities. Only used when
     /// `IntegrationParameters::warmstart_joints` is enabled: the constraint's `impulse` was
     /// kept from the previous substep (or seeded from last step's writeback) by the update.
+    #[inline(always)]
     pub fn warmstart_generic(
         &mut self,
         solver_vel1: &mut SolverVel<N>,
@@ -177,6 +179,38 @@ impl JointConstraint<Real, 1> {
         #[cfg(feature = "dim3")]
         let first_coupled_ang_axis_id =
             (coupled_axes & JointAxesMask::ANG_AXES.bits()).trailing_zeros() as usize;
+
+        // A separate cone or plane limit needs just the x axes of the two
+        // frames. Keep the usual row math and let the compiler remove the
+        // unused parts of the helper for this single-row case.
+        #[cfg(feature = "dim3")]
+        if locked_axes == 0
+            && motor_axes == 0
+            && coupled_axes == (JointAxesMask::ANG_Y | JointAxesMask::ANG_Z).bits()
+            && limit_axes == JointAxesMask::ANG_Y.bits()
+        {
+            let i = DIM + 1;
+            let cone = JointConstraintHelper::<Real>::new(
+                frame1,
+                frame2,
+                &body1.world_com,
+                &body2.world_com,
+                0,
+            );
+            out[0] = cone.limit_angular_coupled(
+                params,
+                [joint_id],
+                body1,
+                body2,
+                coupled_axes,
+                [joint.limits[i].min, joint.limits[i].max],
+                WritebackId::Limit(i),
+                erp_inv_dt,
+                cfm_coeff,
+            );
+            JointConstraintHelper::finalize_constraints(&mut out[..1]);
+            return 1;
+        }
 
         let builder = JointConstraintHelper::<Real>::new(
             frame1,

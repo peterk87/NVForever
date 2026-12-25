@@ -6,6 +6,7 @@
 //! Nothing is dropped silently: a value that is missing, null where a form is expected,
 //! or points at a record of the wrong type is counted in [`CombatForms::issues`].
 
+use fnv_sim::form::FormMap;
 use std::collections::{BTreeMap, HashMap};
 
 use fnv_esm::{LoadOrder, Record, Schema};
@@ -777,24 +778,25 @@ struct CombatRuntimeOriginals {
 #[derive(Default)]
 pub struct CombatForms {
     pub weapons: BTreeMap<FormId, WeaponStats>,
-    pub ammo: HashMap<FormId, AmmoStats>,
-    pub ammo_effects: HashMap<FormId, AmmoEffect>,
-    pub projectiles: HashMap<FormId, ProjectileStats>,
-    pub explosions: HashMap<FormId, ExplosionStats>,
-    pub body_parts: HashMap<FormId, BodyPartData>,
+    pub ammo: FormMap<AmmoStats>,
+    pub ammo_effects: FormMap<AmmoEffect>,
+    pub projectiles: FormMap<ProjectileStats>,
+    pub explosions: FormMap<ExplosionStats>,
+    pub body_parts: FormMap<BodyPartData>,
     /// ENCH and SPEL.
-    pub effects: HashMap<FormId, EffectForm>,
+    pub effects: FormMap<EffectForm>,
     /// Every FLST (weapons name their ammo through them).
-    pub form_lists: HashMap<FormId, Vec<FormId>>,
-    pub armor: HashMap<FormId, ArmorStats>,
+    pub form_lists: FormMap<Vec<FormId>>,
+    pub armor: FormMap<ArmorStats>,
+    pub(crate) script_armor: crate::script_armor::ScriptArmor,
     /// DEBR: gore and other debris models (docs/spec-notes/dismemberment.md §2.3).
-    pub debris: HashMap<FormId, Vec<DebrisModel>>,
+    pub debris: FormMap<Vec<DebrisModel>>,
     /// CREA `PNAM`: a creature's body part data (step C8) [documented: xEdit CREA].
-    pub creature_body_parts: HashMap<FormId, FormId>,
+    pub creature_body_parts: FormMap<FormId>,
     /// Game settings by lower-case Editor ID.
     pub settings: BTreeMap<String, Setting>,
     /// Signature of the winning record of every loaded form.
-    pub sigs: HashMap<FormId, [u8; 4]>,
+    pub sigs: FormMap<[u8; 4]>,
     pub edids: HashMap<String, FormId>,
     pub issues: Issues,
     runtime_originals: CombatRuntimeOriginals,
@@ -939,7 +941,7 @@ impl CombatForms {
     pub fn original_armor(&self, id: FormId) -> Option<&ArmorStats> {
         match self.runtime_originals.armor.get(&id) {
             Some(orig) => orig.as_ref(),
-            None => self.armor.get(&id),
+            None => self.unscripted_armor(id),
         }
     }
 
@@ -981,6 +983,7 @@ impl CombatForms {
 
     /// Insert or patch armor in place, snapshotting any original vanilla entry on first write.
     pub fn upsert_runtime_armor(&mut self, id: FormId, stats: ArmorStats) {
+        self.unscript_armor(id);
         self.runtime_originals
             .armor
             .entry(id)
@@ -1017,14 +1020,8 @@ impl CombatForms {
             }
         }
         if let Some(orig) = self.runtime_originals.armor.remove(&id) {
-            match orig {
-                Some(a) => {
-                    self.armor.insert(id, a);
-                }
-                None => {
-                    self.armor.remove(&id);
-                }
-            }
+            self.unscript_armor(id);
+            self.put_armor(id, orig);
         }
         if let Some(orig) = self.runtime_originals.sigs.remove(&id) {
             match orig {

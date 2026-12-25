@@ -1,6 +1,7 @@
 //! What `nvse_data` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use fnv_sim::FormId;
 
@@ -27,7 +28,7 @@ impl Game<'_> {
         f
     }
 
-    pub fn clones(&self) -> &std::collections::HashMap<FormId, FormId> {
+    pub fn clones(&self) -> &FormMap<FormId> {
         &self.clones
     }
 

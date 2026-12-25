@@ -327,8 +327,19 @@ impl FpsFollow {
 
 /// The most steps one frame runs at `hz` steps a second: [`MAX_FRAME_SECONDS`] of them
 /// (15 at 60, as `crate::phys::play_params` has).
+///
+/// Local perf patch: capped at [`catch_up_seconds`] (1/15 s by default, 4 steps at 60) so
+/// one slow frame (a cell streaming in, the first frames after a load) does not make the
+/// next one slower still with up to 15 physics steps; a frame longer than that slows the
+/// game's clock a little instead. `NVF_PHYS_CATCHUP_SECONDS=0.25` restores the original.
 pub fn catch_up_steps(hz: u32) -> u32 {
-    (MAX_FRAME_SECONDS * hz as f32).ceil() as u32
+    ((MAX_FRAME_SECONDS.min(catch_up_seconds()) * hz as f32).ceil() as u32).max(1)
+}
+
+/// How much time one frame's physics catches up at most, seconds (`NVF_PHYS_CATCHUP_SECONDS`).
+pub fn catch_up_seconds() -> f32 {
+    static S: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("NVF_PHYS_CATCHUP_SECONDS").ok().and_then(|v| v.trim().parse::<f32>().ok()).filter(|v| *v > 0.0).unwrap_or(1.0 / 15.0))
 }
 
 /// Over this share of the frame time spent in the physics over [`DOWN_SECS`], the rate
@@ -450,7 +461,7 @@ pub(crate) fn setup(app: &mut App) {
         .init_resource::<DisplayPace>()
         .add_systems(Update, pace.after(crate::PlaySet::Input).before(crate::PlaySet::Physics))
         .add_systems(Last, guard)
-        .add_systems(Last, report);
+        .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     if let Ok(v) = std::env::var(SLOW_FRAMES_VAR) {
         match parse_slow_frames(&v) {
             Ok(w) => {
@@ -780,11 +791,10 @@ mod tests {
 
     #[test]
     fn the_catch_up_covers_a_quarter_second_at_any_rate() {
-        assert_eq!(catch_up_steps(60), 15);
-        assert_eq!(catch_up_steps(152), 38);
-        assert_eq!(catch_up_steps(160), 40);
-        // As play_params has at 60.
-        assert_eq!(catch_up_steps(60), crate::phys::play_params().max_substeps);
+        // Local perf patch: 1/15 s of steps by default.
+        assert_eq!(catch_up_steps(60), 4);
+        assert_eq!(catch_up_steps(152), 11);
+        assert_eq!(catch_up_steps(160), 11);
     }
 
     #[test]

@@ -7,7 +7,7 @@ use bevy_camera::{
 };
 use bevy_ecs::{
     entity::Entity,
-    query::{Has, With},
+    query::{Has, Or, With},
     system::{Local, Query, Res},
 };
 use bevy_math::{
@@ -18,10 +18,13 @@ use bevy_shape::HalfSpace;
 use bevy_transform::components::GlobalTransform;
 use tracing::{error, warn};
 
+use super::nvf_bits::{
+    nvf_cluster_bits, nvf_less_cpu_stats, AssignStats, NvfClusterKind, NvfLampUnseen, ViewInputs,
+};
 use super::{ClusterConfig, ClusterFarZMode, ClusteredDecal, Clusters, GlobalClusterSettings};
 use crate::{
-    cluster::ClusterableObjects, EnvironmentMapLight, LightProbe, PointLight, RectLight, SpotLight,
-    VolumetricLight,
+    cluster::ClusterableObjects, EnvironmentMapLight, IrradianceVolume, LightProbe, PointLight,
+    RectLight, SpotLight, VolumetricLight,
 };
 
 const NDC_MIN: Vec2 = Vec2::NEG_ONE;
@@ -38,7 +41,7 @@ const VEC2_HALF_NEGATIVE_Y: Vec2 = Vec2::new(0.5, -0.5);
 const DEFAULT_FAR_DEPTH: f32 = 1000.0;
 
 /// Data required for assigning objects to clusters.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClusterableObjectAssignmentData {
     entity: Entity,
     // TODO: We currently ignore the scale on the transform. This is confusing.
@@ -60,7 +63,7 @@ impl ClusterableObjectAssignmentData {
 
 /// Data needed to assign objects to clusters that's specific to the type of
 /// clusterable object.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClusterableObjectType {
     /// Data needed to assign point lights to clusters.
     PointLight {
@@ -131,6 +134,55 @@ impl ClusterableObjectType {
     }
 }
 
+/// Bounding spheres for spotlight cone tests depend on the view-space grid
+/// alone. Retain one grid in place of the old scratch vector. Only a spotlight
+/// that reaches a view can initialise it or displace the previous grid.
+#[derive(Default)]
+pub(crate) struct SpotGrid {
+    last: Option<GridInputs>,
+    spheres: Vec<Option<Sphere>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct GridInputs {
+    screen: bevy_math::UVec2,
+    tile: bevy_math::UVec2,
+    dimensions: UVec3,
+    near: u32,
+    far: u32,
+    orthographic: bool,
+    view_from_clip: [u32; 16],
+}
+
+impl SpotGrid {
+    fn prepare(&mut self, inputs: GridInputs, count: usize) {
+        if self.last.as_ref() == Some(&inputs) && self.spheres.len() == count {
+            return;
+        }
+        self.spheres.clear();
+        self.spheres.resize(count, None);
+        self.last = Some(inputs);
+    }
+}
+
+// NVForever spawns a room probe before its first cube reaches the GPU.
+// Until a lighting component arrives, extraction has no index for it.
+// Counting the empty probe as an irradiance volume would also leave the
+// cluster header one index longer than the payload.
+type ReadyLightProbe = (
+    With<LightProbe>,
+    Or<(With<EnvironmentMapLight>, With<IrradianceVolume>)>,
+);
+
+/// NVForever: the objects as they were gathered last frame, and which gathering that was
+/// (`nvf_bits.rs`): a view keeps its bits while nothing changes.
+#[derive(Default)]
+pub(crate) struct NvfGathered {
+    last: Vec<ClusterableObjectAssignmentData>,
+    gathering: u64,
+    stats: AssignStats,
+}
+
 /// Clusters point lights, spot lights, light probes, and decals.
 ///
 /// NOTE: Run this before `update_point_light_frusta`!
@@ -150,6 +202,7 @@ pub(crate) fn assign_objects_to_clusters(
         &PointLight,
         Option<&RenderLayers>,
         Option<&VolumetricLight>,
+        Option<&NvfLampUnseen>,
     )>,
     spot_lights_query: Query<(
         Entity,
@@ -158,6 +211,7 @@ pub(crate) fn assign_objects_to_clusters(
         &SpotLight,
         Option<&RenderLayers>,
         Option<&VolumetricLight>,
+        Option<&NvfLampUnseen>,
     )>,
     rect_lights_query: Query<(
         Entity,
@@ -173,11 +227,12 @@ pub(crate) fn assign_objects_to_clusters(
             &ViewVisibility,
             Has<EnvironmentMapLight>,
         ),
-        With<LightProbe>,
+        ReadyLightProbe,
     >,
     decals_query: Query<(Entity, &GlobalTransform, &ViewVisibility), With<ClusteredDecal>>,
     mut clusterable_objects: Local<Vec<ClusterableObjectAssignmentData>>,
-    mut cluster_aabb_spheres: Local<Vec<Option<Sphere>>>,
+    mut spot_grid: Local<SpotGrid>,
+    mut nvf: Local<NvfGathered>,
     mut max_clusterable_objects_warning_emitted: Local<bool>,
     global_cluster_settings: Option<Res<GlobalClusterSettings>>,
 ) {
@@ -185,14 +240,34 @@ pub(crate) fn assign_objects_to_clusters(
         return;
     };
 
+    let room_box = probe_clip_mode();
+    // NVForever: last frame's objects are kept to compare with, and their vector is used again.
+    let nvf = &mut *nvf;
+    let nvf_start = bevy_platform::time::Instant::now();
+    let nvf_bits = nvf_cluster_bits(&global_cluster_settings);
+    // A lamp whose light reaches nothing in view goes into no cluster, unless it casts shadows.
+    let mut nvf_unseen = 0;
+    let mut nvf_lit = |unseen: Option<&NvfLampUnseen>, at: Vec3, range: f32, shadows: bool| {
+        let lit = shadows || !unseen.is_some_and(|u| u.holds(at, range));
+        nvf_unseen += usize::from(!lit);
+        lit
+    };
+    core::mem::swap(&mut *clusterable_objects, &mut nvf.last);
     clusterable_objects.clear();
 
     // Collect clusterable objects if GPU clustering is disabled.
     if global_cluster_settings.gpu_clustering.is_none() {
         // collect just the relevant query data into a persisted vec to avoid reallocating each frame
         clusterable_objects.extend(point_lights_query.iter().filter_map(
-            |(entity, transform, view_visibility, point_light, maybe_layers, volumetric)| {
-                if view_visibility.get() {
+            |(entity, transform, view_visibility, point_light, maybe_layers, volumetric, unseen)| {
+                if view_visibility.get()
+                    && nvf_lit(
+                        unseen,
+                        transform.translation(),
+                        point_light.range,
+                        point_light.shadow_maps_enabled,
+                    )
+                {
                     Some(ClusterableObjectAssignmentData {
                         entity,
                         transform: GlobalTransform::from_translation(transform.translation()),
@@ -209,8 +284,15 @@ pub(crate) fn assign_objects_to_clusters(
             },
         ));
         clusterable_objects.extend(spot_lights_query.iter().filter_map(
-            |(entity, transform, view_visibility, spot_light, maybe_layers, volumetric)| {
-                if view_visibility.get() {
+            |(entity, transform, view_visibility, spot_light, maybe_layers, volumetric, unseen)| {
+                if view_visibility.get()
+                    && nvf_lit(
+                        unseen,
+                        transform.translation(),
+                        spot_light.range,
+                        spot_light.shadow_maps_enabled,
+                    )
+                {
                     Some(ClusterableObjectAssignmentData {
                         entity,
                         transform: *transform,
@@ -321,6 +403,12 @@ pub(crate) fn assign_objects_to_clusters(
         }
     }
 
+    // NVForever: another number for other objects.
+    if *clusterable_objects != nvf.last {
+        nvf.gathering += 1;
+    }
+    nvf.stats.unseen += nvf_unseen;
+
     for (camera_transform, camera, frustum, config, clusters, maybe_layers) in &mut views {
         let view_layers = maybe_layers.unwrap_or_default();
         let clusters = clusters.into_inner();
@@ -418,15 +506,41 @@ pub(crate) fn assign_objects_to_clusters(
 
         let cluster_count =
             (clusters.dimensions.x * clusters.dimensions.y * clusters.dimensions.z) as usize;
-        clusters.reset_for_new_frame(cluster_count, &global_cluster_settings);
+        // NVForever: with the bits the lists stay empty; and with the same camera, clusters and
+        // objects as last frame, the bits, the farthest depth and the count stay as they are.
+        clusters.reset_for_new_frame(
+            if nvf_bits { 0 } else { cluster_count },
+            &global_cluster_settings,
+        );
+        if nvf_bits {
+            let inputs = ViewInputs {
+                world_from_view,
+                clip_from_view: camera.clip_from_view(),
+                frustum: frustum.half_spaces,
+                layers: view_layers.clone(),
+                screen: screen_size,
+                dimensions: clusters.dimensions,
+                near: first_slice_depth,
+                far: far_z,
+                objects: nvf.gathering,
+            };
+            if clusters.nvf_bits.live && clusters.nvf_bits.inputs.as_ref() == Some(&inputs) {
+                nvf.stats.kept += 1;
+                nvf.stats
+                    .view(clusters.nvf_bits.objects.len(), clusters.nvf_bits.indices);
+                continue;
+            }
+            clusters.nvf_bits.start(clusters.dimensions, Some(inputs));
+        } else {
+            clusters.nvf_bits.live = false;
+        }
+        let mut nvf_objects = 0;
 
         let (mut total_cluster_index_count, mut farthest_z) = (0, 0.0f32);
         let view_from_world_row_2 = view_from_world.row(2);
 
         if matches!(clusters.clusterable_objects, ClusterableObjects::Cpu(..)) {
-            // initialize empty cluster bounding spheres
-            cluster_aabb_spheres.clear();
-            cluster_aabb_spheres.extend(core::iter::repeat_n(None, cluster_count));
+            let mut grid_ready = false;
 
             // Calculate the x/y/z cluster frustum planes in view space
             let mut x_planes = Vec::with_capacity(clusters.dimensions.x as usize + 1);
@@ -557,6 +671,14 @@ pub(crate) fn assign_objects_to_clusters(
                     radius: clusterable_object_sphere.radius * view_from_world_scale_max,
                 };
 
+                nvf_objects += 1;
+                if nvf_bits {
+                    clusters.nvf_bits.object(
+                        clusterable_object.entity,
+                        NvfClusterKind::from(&clusterable_object.object_type),
+                    );
+                }
+
                 let this_object_far_z = -view_from_world_row_2
                     .dot(clusterable_object.transform.translation().extend(1.0))
                     + clusterable_object.range * view_from_world_scale.z;
@@ -564,6 +686,25 @@ pub(crate) fn assign_objects_to_clusters(
 
                 let spot_light_dir_sin_cos = match clusterable_object.object_type {
                     ClusterableObjectType::SpotLight { outer_angle, .. } => {
+                        if !grid_ready {
+                            // Match all inputs to compute_aabb_for_cluster except
+                            // the index itself. Compare float bits, including signed zero.
+                            spot_grid.prepare(
+                                GridInputs {
+                                    screen: screen_size,
+                                    tile: clusters.tile_size,
+                                    dimensions: clusters.dimensions,
+                                    near: first_slice_depth.to_bits(),
+                                    far: far_z.to_bits(),
+                                    orthographic: is_orthographic,
+                                    view_from_clip: view_from_clip
+                                        .to_cols_array()
+                                        .map(f32::to_bits),
+                                },
+                                cluster_count,
+                            );
+                            grid_ready = true;
+                        }
                         let (angle_sin, angle_cos) = sin_cos(outer_angle);
                         Some((
                             (view_from_world * clusterable_object.transform.back().extend(0.0))
@@ -605,7 +746,26 @@ pub(crate) fn assign_objects_to_clusters(
                 } else {
                     Some(cluster_coordinates.y)
                 };
-                for z in min_cluster.z..=max_cluster.z {
+                // Clip only reflection probes. Keep Bevy's sphere refinement and
+                // original depth history for lights, probes, decals and spot grids.
+                let (clip_low, clip_high) = if room_box > 0
+                    && !is_orthographic
+                    && matches!(clusterable_object.object_type, ClusterableObjectType::ReflectionProbe)
+                {
+                    probe_bounds(
+                        view_from_world * clusterable_object.transform.to_matrix(),
+                        camera.clip_from_view(),
+                        cluster_factors,
+                        clusters.dimensions,
+                        room_box,
+                        min_cluster,
+                        max_cluster,
+                    )
+                } else {
+                    (min_cluster, max_cluster)
+                };
+                for z in clip_low.z..=clip_high.z {
+                    let mut depths = None;
                     let mut z_object = view_clusterable_object_sphere;
                     if z_center.is_none() || z != z_center.unwrap() {
                         // The z plane closer to the clusterable object has the
@@ -624,7 +784,7 @@ pub(crate) fn assign_objects_to_clusters(
                             continue;
                         }
                     }
-                    for y in min_cluster.y..=max_cluster.y {
+                    for y in clip_low.y..=clip_high.y {
                         let mut y_object = z_object;
                         if y_center.is_none() || y != y_center.unwrap() {
                             // The y plane closer to the clusterable object has
@@ -679,6 +839,20 @@ pub(crate) fn assign_objects_to_clusters(
                             * clusters.dimensions.z
                             + z) as usize;
 
+                        // NVForever: what follows for the kinds that take the whole row, as bits.
+                        if nvf_bits && spot_light_dir_sin_cos.is_none() {
+                            let (first, last) = match clusterable_object.object_type {
+                                ClusterableObjectType::ReflectionProbe => {
+                                    (min_x.max(clip_low.x), max_x.min(clip_high.x))
+                                }
+                                _ => (min_x, max_x),
+                            };
+                            if first <= last {
+                                clusters.nvf_bits.add(first, last, y, z);
+                            }
+                            continue;
+                        }
+
                         match clusterable_object.object_type {
                             ClusterableObjectType::SpotLight { .. } => {
                                 let (view_light_direction, angle_sin, angle_cos) =
@@ -686,8 +860,7 @@ pub(crate) fn assign_objects_to_clusters(
                                 for x in min_x..=max_x {
                                     // further culling for spot lights
                                     // get or initialize cluster bounding sphere
-                                    let cluster_aabb_sphere =
-                                        &mut cluster_aabb_spheres[cluster_index];
+                                    let cluster_aabb_sphere = &mut spot_grid.spheres[cluster_index];
                                     let cluster_aabb_sphere =
                                         if let Some(sphere) = cluster_aabb_sphere {
                                             &*sphere
@@ -701,6 +874,18 @@ pub(crate) fn assign_objects_to_clusters(
                                                 is_orthographic,
                                                 clusters.dimensions,
                                                 UVec3::new(x, y, z),
+                                                if is_orthographic {
+                                                    (0.0, 0.0)
+                                                } else {
+                                                    *depths.get_or_insert_with(|| {
+                                                        cell_depths(
+                                                            first_slice_depth,
+                                                            far_z,
+                                                            clusters.dimensions,
+                                                            z as f32,
+                                                        )
+                                                    })
+                                                },
                                             );
                                             let sphere = Sphere {
                                                 center: aabb.center,
@@ -731,9 +916,13 @@ pub(crate) fn assign_objects_to_clusters(
 
                                     if !angle_cull && !front_cull && !back_cull {
                                         // this cluster is affected by the spot light
-                                        clusterable_objects[cluster_index]
-                                            .add_spot_light(clusterable_object.entity);
-                                        total_cluster_index_count += 1;
+                                        if nvf_bits {
+                                            clusters.nvf_bits.add(x, x, y, z);
+                                        } else {
+                                            clusterable_objects[cluster_index]
+                                                .add_spot_light(clusterable_object.entity);
+                                            total_cluster_index_count += 1;
+                                        }
                                     }
                                     cluster_index += clusters.dimensions.z as usize;
                                 }
@@ -760,11 +949,15 @@ pub(crate) fn assign_objects_to_clusters(
                             }
 
                             ClusterableObjectType::ReflectionProbe => {
-                                // Reflection probes currently affect all
-                                // clusters in their bounding sphere.
-                                //
-                                // TODO: Cull more aggressively based on the
-                                // probe's OBB.
+                                // Intersect after refinement. Starting Bevy's search
+                                // inside the clipped row could add its last cell by default.
+                                let first = min_x.max(clip_low.x);
+                                let max_x = max_x.min(clip_high.x);
+                                if first > max_x {
+                                    continue;
+                                }
+                                cluster_index += ((first - min_x) * clusters.dimensions.z) as usize;
+                                let min_x = first;
                                 for _ in min_x..=max_x {
                                     clusterable_objects[cluster_index]
                                         .add_reflection_probe(clusterable_object.entity);
@@ -806,11 +999,223 @@ pub(crate) fn assign_objects_to_clusters(
             }
         }
 
+        if nvf_bits {
+            total_cluster_index_count = clusters.nvf_bits.indices;
+        }
+        nvf.stats.view(nvf_objects, total_cluster_index_count);
+
         // Save statistics for this frame so that the `dynamic_resizing` and
         // `ClusterFarZMode::MaxClusterableObjectRange` features can use them as
         // heuristics on the next frame.
         clusters.last_frame_total_cluster_index_count = Some(total_cluster_index_count);
         clusters.last_frame_farthest_z = Some(farthest_z);
+    }
+
+    if nvf_less_cpu_stats() {
+        nvf.stats.frame(nvf_start, nvf_bits);
+    }
+}
+
+// NVForever room probes affect only the local cube [-0.5, 0.5]^3.
+// The fallback sphere is intentionally unchanged for the visibility test
+// and the next frame's far plane. This narrows only the index write loops.
+fn probe_clip_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("NVF_PROBE_BOUNDS").as_deref() {
+        Ok("1") => 1, // depth interval only
+        Ok("2") => 2, // depth and screen rectangle
+        _ => 0,
+    })
+}
+
+fn probe_bounds(
+    view_from_probe: Mat4,
+    clip_from_view: Mat4,
+    factors: Vec2,
+    dims: UVec3,
+    mode: u8,
+    mut lo: UVec3,
+    mut hi: UVec3,
+) -> (UVec3, UVec3) {
+    // The caller handles only perspective views. Any non-finite input keeps
+    // the existing range. Include a margin for quantisation and matrix inversion.
+    if !view_from_probe.is_finite()
+        || !clip_from_view.is_finite()
+        || !factors.is_finite()
+        || factors.x <= 0.
+        || dims.min_element() == 0
+    {
+        return (lo, hi);
+    }
+    let z = view_from_probe.row(2);
+    let half = z.truncate().abs().element_sum() * 0.502 + 2.0;
+    let first = -z.w - half;
+    let end = -z.w + half;
+    if !first.is_finite() || !end.is_finite() {
+        return (lo, hi);
+    }
+    if first > 0. {
+        lo.z = lo.z.max(view_z_to_z_slice(factors, dims.z, -first, false));
+    }
+    if end > 0. {
+        hi.z = hi.z.min(view_z_to_z_slice(factors, dims.z, -end, false));
+    }
+    if mode > 1 {
+        // For each screen boundary, project its homogeneous plane into
+        // probe space. On the unit cube the interval of dot(p,[xyz,1])
+        // has centre p.w and half-width (|px| + |py| + |pz|)/2. Avoid a
+        // perspective divide for boxes which straddle the eye. Include one
+        // adjacent tile on each side for jitter and integer tile edges.
+        let clip = clip_from_view * view_from_probe;
+        let w = clip.row(3);
+        if clip.is_finite() {
+            (lo.x, hi.x) = probe_axis(clip.row(0), w, dims.x, lo.x, hi.x);
+            (lo.y, hi.y) = probe_axis(-clip.row(1), w, dims.y, lo.y, hi.y);
+        }
+    }
+    (lo, hi)
+}
+
+fn probe_axis(axis: Vec4, w: Vec4, count: u32, lo: u32, hi: u32) -> (u32, u32) {
+    let step = 2.0 / count as f32;
+    let plane = |edge: u32| {
+        let p = axis - w * (edge as f32 * step - 1.0);
+        (p.w, p.truncate().abs().element_sum() * 0.502 + 2.0)
+    };
+    let (mut l, mut h) = (lo, hi);
+    while l < h {
+        let (c, r) = plane(l + 1);
+        if !c.is_finite() || c - r <= 0.0 {
+            break;
+        }
+        l += 1;
+    }
+    while h > l {
+        let (c, r) = plane(h);
+        if !c.is_finite() || c + r >= 0.0 {
+            break;
+        }
+        h -= 1;
+    }
+    (lo.max(l.saturating_sub(1)), hi.min(h + 1))
+}
+
+#[cfg(test)]
+mod probe_bounds_tests {
+    use super::*;
+    use bevy_math::Quat;
+
+    #[test]
+    fn both_screen_edges_and_boxes_straddling_the_eye_are_conservative() {
+        let dims = UVec3::new(17, 9, 24);
+        let factors = calculate_cluster_factors(5., 4000., 24., false);
+        let clip = bevy_math::proj::perspective_infinite_reverse(1.03, 16. / 9., 4.);
+        for x in [-240., 0., 240.] {
+            let m = Mat4::from_scale_rotation_translation(
+                Vec3::splat(40.),
+                Quat::IDENTITY,
+                Vec3::new(x, 0., -300.),
+            );
+            let (lo, hi) = probe_bounds(m, clip, factors, dims, 2, UVec3::ZERO, dims - UVec3::ONE);
+            if x < 0. {
+                assert_eq!(lo.x, 0);
+                assert!(hi.x < dims.x / 2);
+            }
+            if x > 0. {
+                assert!(lo.x > dims.x / 2);
+                assert_eq!(hi.x, dims.x - 1);
+            }
+            assert!(lo.z > 0 && hi.z < dims.z - 1);
+        }
+        let eye = Mat4::from_scale(Vec3::splat(300.));
+        let (lo, hi) = probe_bounds(eye, clip, factors, dims, 2, UVec3::ZERO, dims - UVec3::ONE);
+        assert_eq!(lo, UVec3::ZERO);
+        assert_eq!((hi.x, hi.y), (16, 8));
+        let bad = Mat4::from_scale(Vec3::splat(f32::NAN));
+        let all = (UVec3::ZERO, dims - UVec3::ONE);
+        assert_eq!(probe_bounds(bad, clip, factors, dims, 2, all.0, all.1), all);
+        assert_eq!(
+            probe_bounds(eye, clip, Vec2::NAN, dims, 2, all.0, all.1),
+            all
+        );
+    }
+
+    #[test]
+    fn fragments_inside_transformed_probe_boxes_survive_each_axis() {
+        let mut seed = 87u32;
+        let mut f = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / 16777216.0
+        };
+        let mut verified = 0;
+        for i in 0..2048 {
+            let dims = match i % 4 {
+                0 => UVec3::new(17, 9, 24),
+                1 => UVec3::new(4, 5, 8),
+                2 => UVec3::new(1, 1, 16),
+                _ => UVec3::new(32, 8, 16),
+            };
+            let factors = calculate_cluster_factors(5., 2500. + 1200. * f(), dims.z as f32, false);
+            let mut clip =
+                bevy_math::proj::perspective_infinite_reverse(0.5 + 1.4 * f(), 0.45 + f() * 2., 2.);
+            clip.z_axis.x = 0.12 * (f() - 0.5);
+            clip.z_axis.y = 0.12 * (f() - 0.5);
+            let scale = Vec3::new(
+                (10. + 1500. * f()) * if i % 2 == 0 { 1. } else { -1. },
+                20. + 750. * f(),
+                10. + 4000. * f(),
+            );
+            let rot = Quat::from_rotation_z(f() * 5.)
+                * Quat::from_rotation_y(f() * 5.)
+                * Quat::from_rotation_x(f() * 5.);
+            let pos = Vec3::new((f() - 0.5) * 2500., (f() - 0.5) * 1500., 300. - 5000. * f());
+            let mut model = Mat4::from_scale_rotation_translation(scale, rot, pos);
+            model.x_axis.y += f() * 50.;
+            let (lo, hi) = probe_bounds(
+                model,
+                clip,
+                factors,
+                dims,
+                2,
+                UVec3::ZERO,
+                dims - UVec3::ONE,
+            );
+            let (depth_lo, depth_hi) = probe_bounds(
+                model,
+                clip,
+                factors,
+                dims,
+                1,
+                UVec3::ZERO,
+                dims - UVec3::ONE,
+            );
+            assert_eq!((lo.z, hi.z), (depth_lo.z, depth_hi.z));
+            for k in 0..64 {
+                let pt = if k < 8 {
+                    Vec3::new((k & 1) as f32, ((k >> 1) & 1) as f32, ((k >> 2) & 1) as f32)
+                } else {
+                    Vec3::new(f(), f(), f())
+                } - Vec3::splat(0.5);
+                let view = model * pt.extend(1.);
+                if view.z >= -2. {
+                    continue;
+                }
+                let q = clip * view;
+                let ndc = q.truncate() / q.w;
+                if ndc.x.abs() > 1. || ndc.y.abs() > 1. {
+                    continue;
+                }
+                let cell = ndc_position_to_cluster(dims, factors, false, ndc, view.z);
+                assert!(
+                    cell.cmpge(lo).all() && cell.cmple(hi).all(),
+                    "{cell:?} outside {lo:?}..{hi:?}"
+                );
+                verified += 1;
+            }
+        }
+        assert!(verified > 45000);
     }
 }
 
@@ -833,6 +1238,27 @@ pub fn calculate_cluster_factors(
     }
 }
 
+/// For perspective lights, each cell in the same z slice has the same
+/// two planes. Calculate them once, on the first sphere cache miss in the slice.
+fn cell_depths(z_near: f32, z_far: f32, cluster_dimensions: UVec3, z: f32) -> (f32, f32) {
+    let z_far_over_z_near = -z_far / -z_near;
+    let cluster_near = if z == 0.0 {
+        0.0
+    } else {
+        -z_near
+            * ops::powf(
+                z_far_over_z_near,
+                (z - 1.0) / (cluster_dimensions.z - 1) as f32,
+            )
+    };
+    let cluster_far = if cluster_dimensions.z == 1 {
+        -z_far
+    } else {
+        -z_near * ops::powf(z_far_over_z_near, z / (cluster_dimensions.z - 1) as f32)
+    };
+    (cluster_near, cluster_far)
+}
+
 fn compute_aabb_for_cluster(
     z_near: f32,
     z_far: f32,
@@ -842,6 +1268,7 @@ fn compute_aabb_for_cluster(
     is_orthographic: bool,
     cluster_dimensions: UVec3,
     ijk: UVec3,
+    planes: (f32, f32),
 ) -> Aabb {
     let ijk = ijk.as_vec3();
 
@@ -868,23 +1295,7 @@ fn compute_aabb_for_cluster(
         let p_min = screen_to_view(screen_size, view_from_clip, p_min, 1.0);
         let p_max = screen_to_view(screen_size, view_from_clip, p_max, 1.0);
 
-        let z_far_over_z_near = -z_far / -z_near;
-        let cluster_near = if ijk.z == 0.0 {
-            0.0
-        } else {
-            -z_near
-                * ops::powf(
-                    z_far_over_z_near,
-                    (ijk.z - 1.0) / (cluster_dimensions.z - 1) as f32,
-                )
-        };
-        // NOTE: This could be simplified to:
-        // cluster_far = cluster_near * z_far_over_z_near;
-        let cluster_far = if cluster_dimensions.z == 1 {
-            -z_far
-        } else {
-            -z_near * ops::powf(z_far_over_z_near, ijk.z / (cluster_dimensions.z - 1) as f32)
-        };
+        let (cluster_near, cluster_far) = planes;
 
         // Calculate the four intersection points of the min and max points with the cluster near and far planes
         let p_min_near = line_intersection_to_z_plane(Vec3::ZERO, p_min.xyz(), cluster_near);
@@ -1133,4 +1544,93 @@ fn project_to_plane_y(
         center: y_object.center + distance_to_plane * y_plane.normal(),
         radius: (y_object.radius * y_object.radius - distance_to_plane * distance_to_plane).sqrt(),
     })
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+    use bevy_ecs::world::World;
+
+    #[test]
+    fn pending_room_probes_enter_the_cluster_query_when_lighting_arrives() {
+        let mut world = World::new();
+        let room = world.spawn(LightProbe::default()).id();
+        let camera = world.spawn(EnvironmentMapLight::default()).id();
+        let mut probes = world.query_filtered::<(Entity, Has<EnvironmentMapLight>), ReadyLightProbe>();
+        assert_eq!(probes.iter(&world).count(), 0);
+        world.entity_mut(room).insert(EnvironmentMapLight::default());
+        assert_eq!(probes.single(&world).unwrap(), (room, true));
+        world.entity_mut(room).remove::<EnvironmentMapLight>();
+        assert_eq!(probes.iter(&world).count(), 0);
+        world.entity_mut(room).insert(IrradianceVolume::default());
+        assert_eq!(probes.single(&world).unwrap(), (room, false));
+        world.entity_mut(room).remove::<LightProbe>();
+        assert!(probes.get(&world, room).is_err());
+        assert!(probes.get(&world, camera).is_err());
+    }
+}
+
+#[cfg(test)]
+mod spot_grid_tests {
+    use super::*;
+
+    fn example() -> GridInputs {
+        GridInputs {
+            screen: bevy_math::UVec2::new(1920, 1080),
+            tile: bevy_math::UVec2::new(960, 1080),
+            dimensions: UVec3::new(2, 1, 1),
+            near: 4.0f32.to_bits(),
+            far: 720.0f32.to_bits(),
+            orthographic: false,
+            view_from_clip: Mat4::IDENTITY.to_cols_array().map(f32::to_bits),
+        }
+    }
+
+    #[test]
+    fn spot_bounds_follow_the_grid_even_when_the_cell_count_stays_fixed() {
+        let mut grid = SpotGrid::default();
+        let mut matrix = example().view_from_clip;
+        matrix[1] = (-0.0f32).to_bits();
+        for altered in [
+            GridInputs {
+                tile: bevy_math::UVec2::new(961, 1080),
+                ..example()
+            },
+            GridInputs {
+                screen: bevy_math::UVec2::new(1919, 1080),
+                ..example()
+            },
+            GridInputs {
+                dimensions: UVec3::new(1, 1, 2),
+                ..example()
+            },
+            GridInputs {
+                near: 3.0f32.to_bits(),
+                ..example()
+            },
+            GridInputs {
+                far: 719.0f32.to_bits(),
+                ..example()
+            },
+            GridInputs {
+                orthographic: true,
+                ..example()
+            },
+            GridInputs {
+                view_from_clip: matrix,
+                ..example()
+            },
+        ] {
+            grid.prepare(example(), 2);
+            grid.spheres[1] = Some(Sphere {
+                center: Vec3A::ZERO,
+                radius: 3.0,
+            });
+            grid.prepare(example(), 2);
+            assert!(grid.spheres[1].is_some());
+            grid.prepare(altered, 2);
+            assert_eq!(grid.spheres.len(), 2);
+            assert!(grid.spheres.iter().all(Option::is_none));
+        }
+    }
 }

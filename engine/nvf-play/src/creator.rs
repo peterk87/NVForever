@@ -303,10 +303,24 @@ impl Plugin for CreatorPlugin {
         };
         app.init_resource::<CreatorMenu>()
             .insert_resource(CreatorAid(aid))
-            .add_systems(Update, (sync, input, write_look, camera, draw).chain().in_set(PlaySet::Ui))
+            .add_systems(
+                Update,
+                (sync, (input, write_look, camera, draw).chain().in_set(CreatorActiveSet))
+                    .chain()
+                    .in_set(PlaySet::Ui),
+            )
             .add_systems(Startup, say_data);
+        nvf_assets::gate_set(app, Update, CreatorActiveSet, |m: Res<CreatorMenu>, a: Res<CreatorAid>, mut was: Local<bool>| {
+            let on = m.is_open() || !a.0.is_empty();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct CreatorActiveSet;
 
 /// What the creator has to offer, once (smoke tests read it).
 fn say_data(data: Option<Res<CreatorData>>) {

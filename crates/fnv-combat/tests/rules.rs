@@ -1752,10 +1752,10 @@ fn melee_reach_power_and_block() {
     let mut far = Rules::defaults();
     (far.vats_melee_reach_mult, far.vats_melee_max_distance) = (6.0, 1000.0);
     assert!(close(damage::vats_melee_reach(&far, &fists, 1.0), 642.0), "the settings are read");
-    // A power attack multiplies the base before armour, by its direction's setting.
+    // A power attack multiplies the base before armour, by fDamagePowerAttackBonus (#7064).
     let a = Attacker { strength: 10.0, ..skilled() };
     let power = fnv_combat::melee::PowerDir::Stand.damage(&r);
-    assert!(close(power, 3.0) && close(fnv_combat::melee::PowerDir::Left.damage(&r), 2.0));
+    assert!(close(power, 2.0) && close(fnv_combat::melee::PowerDir::Left.damage(&r), 2.0));
     let h = HitInput { weapon: &knife, projectiles: 1, condition: 1.0, ammo_effects: &[], part: HitPart::default(), power };
     let d = damage::hit(&r, &t, &h, &a, &Target::default(), &NoPerks, &NoPerks, 0.99);
     assert!(close(d.dealt, (10.0 + 5.0) * power), "{d:?}");
@@ -1768,6 +1768,29 @@ fn melee_reach_power_and_block() {
     assert_eq!(damage::against_block(&t, 10.0, true), (10.0, true));
     let (left, broken) = damage::against_block(&t, 10.0, false);
     assert!(close(left, damage::blocked(&t, 10.0)) && !broken);
+}
+
+/// Every power attack direction multiplies by fDamagePowerAttackBonus (default 2.0), and a
+/// load order's value for it is the one used (#7064).
+#[test]
+fn power_attacks_use_the_one_power_attack_bonus() {
+    use fnv_combat::data::CombatForms;
+    use fnv_combat::melee::PowerDir;
+    use fnv_sim::settings::Setting;
+    let r = Rules::defaults();
+    assert!(close(r.power_attack_bonus, 2.0));
+    for d in PowerDir::ALL {
+        assert!(close(d.damage(&r), 2.0), "{d:?}");
+    }
+    let mut forms = CombatForms::default();
+    forms.settings.insert("fdamagepowerattackbonus".into(), Setting::Float(3.5));
+    let loaded = Rules::from_forms(&forms);
+    assert!(!loaded.defaulted.contains(&"fDamagePowerAttackBonus"));
+    for d in PowerDir::ALL {
+        assert!(close(d.damage(&loaded), 3.5), "{d:?}");
+    }
+    forms.settings.insert("fdamagepowerattackstandbonus".into(), Setting::Float(9.0));
+    assert!(close(PowerDir::Stand.damage(&Rules::from_forms(&forms)), 3.5));
 }
 
 /// Where a shot leaves and where it is seen to leave (docs/design/combat.md §5.1).

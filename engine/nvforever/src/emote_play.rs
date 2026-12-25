@@ -51,7 +51,7 @@ use nvf_play::bindings::{Control, ControlInput};
 use nvf_play::control::Pov;
 use nvf_play::emotes::{vanilla, EmoteAsk, EmoteBook, Shape, CATALOG};
 use nvf_play::PlayState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 /// The standing idle under an emote's clip [observed: buckallobill, FNV 1.4.0.525,
@@ -326,6 +326,24 @@ fn refusal(playing: bool, combat: bool, swimming: bool, airborne: bool, furnitur
     }
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct EmoteDriveSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct EmotePuppetsSet;
+
+fn emote_drive_active(
+    st: Res<EmotePlay>,
+    local: Res<LocalEmote>,
+    asks: Option<Res<Messages<EmoteAsk>>>,
+) -> bool {
+    st.run.is_some()
+        || st.restore.is_some()
+        || local.state.id != 0
+        || local.heading.is_some()
+        || asks.is_some_and(|a| !a.is_empty())
+}
+
 pub struct EmotePlayPlugin;
 
 impl Plugin for EmotePlayPlugin {
@@ -334,10 +352,14 @@ impl Plugin for EmotePlayPlugin {
             .init_resource::<EmoteGround>()
             .init_resource::<LocalEmote>()
             .init_resource::<PeerEmotes>()
-            .add_systems(Update, drive.in_set(nvf_play::player::BodySet).before(crate::furniture::drive_player))
-            .add_systems(Update, puppets.after(nvf_play::player::BodySet))
-            .add_systems(Update, ground_audit.run_if(|| std::env::var("NVF_PLAY_TEST_EMOTE_GROUND").is_ok_and(|v| v == "1")))
-            .add_systems(Last, report);
+            .add_systems(Update, drive.in_set(nvf_play::player::BodySet).in_set(EmoteDriveSet).before(crate::furniture::drive_player))
+            .add_systems(Update, puppets.after(nvf_play::player::BodySet).in_set(EmotePuppetsSet));
+        nvf_assets::gate_set(app, Update, EmoteDriveSet, emote_drive_active);
+        nvf_assets::gate_set(app, Update, EmotePuppetsSet, |peers: Res<PeerEmotes>, st: Res<EmotePlay>| !peers.0.is_empty() || !st.puppets.is_empty());
+        if !nvf_assets::gate_idle_systems() || std::env::var("NVF_PLAY_TEST_EMOTE_GROUND").is_ok_and(|v| v == "1") {
+            app.add_systems(Update, ground_audit.run_if(|| std::env::var("NVF_PLAY_TEST_EMOTE_GROUND").is_ok_and(|v| v == "1")));
+        }
+        app.add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

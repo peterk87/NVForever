@@ -1,7 +1,7 @@
 //! Typed extra data retained from the same NIF decode used to prepare a model.
 
 use fnv_nif::{NifFile, Struct, scene::Decoded};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 #[derive(Debug, Clone, Default)]
 pub struct NifExtraData {

@@ -167,7 +167,7 @@ impl Plugin for PickpocketPlugin {
             .add_message::<Pickpocketed>()
             .add_systems(Update, (results, blasts.run_if(resource_exists::<Combat>)).chain().in_set(PlaySet::Activation).after(crate::combat::CombatSteps).after(crate::falls::hurt))
             .add_systems(Update, count_opened)
-            .add_systems(Last, summary);
+            .add_systems(Last, summary.in_set(nvf_assets::ExitReportSet));
     }
 }
 

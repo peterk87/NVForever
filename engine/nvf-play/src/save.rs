@@ -372,10 +372,94 @@ enum UnwrittenBody {
     Bytes(Vec<u8>),
 }
 
+// Use only on the background writer, where the complete output is compact
+// serde_json. Never alter what other serializers see. The formatter owns
+// every row including the handle, and a failed shape check falls back.
+fn save_bytes(body: &mut SaveBody) -> serde_json::Result<Vec<u8>> {
+    if body.game.lambdas.len() >= 128 {
+        if let Some(bytes) = expanded_bytes(body) {
+            return Ok(bytes);
+        }
+    }
+    serde_json::to_vec(body)
+}
+
+fn expanded_bytes(body: &mut SaveBody) -> Option<Vec<u8>> {
+    use fnv_game::game::SavedLambda;
+    use bevy::platform::collections::HashMap;
+    const BEGIN: &[u8] = br#""lambdas":["#;
+    const HANDLE: &[u8] = br#"{"handle":"#;
+    let rows = &body.game.lambdas;
+    let mut ids = HashMap::new();
+    let mut examples = Vec::new();
+    let mut order = Vec::with_capacity(rows.len());
+    for (index, SavedLambda { handle, unit, lambda, inst }) in rows.iter().enumerate() {
+        let key = (unit.as_str(), std::sync::Arc::as_ptr(lambda), *inst);
+        let n = *ids.entry(key).or_insert_with(|| {
+            examples.push(index);
+            examples.len() - 1
+        });
+        order.push(((*handle)?, n));
+    }
+    drop(ids);
+    if examples.len() > rows.len() / 2 {
+        return None;
+    }
+    let mut data = Vec::new();
+    let mut tails = Vec::new();
+    for i in examples {
+        let start = data.len();
+        serde_json::to_writer(&mut data, &rows[i]).ok()?;
+        let handle = rows[i].handle?;
+        let mut key = HANDLE.to_vec();
+        serde_json::to_writer(&mut key, &handle).ok()?;
+        let rest = data[start..].strip_prefix(&*key)?;
+        if !rest.starts_with(b",") {
+            return None;
+        }
+        tails.push(start + key.len()..data.len());
+    }
+    let first = data.get(..tails.first()?.end)?;
+    let mut len = 0usize;
+    for &(_, i) in &order {
+        len = len.checked_add(HANDLE.len() + 11 + tails[i].len())?;
+    }
+    // Let serde locate the field relative to optional sections. Check
+    // that the prefix ends exactly at game.lambdas, not a nested property.
+    let rest = body.game.lambdas.split_off(1);
+    let compact = serde_json::to_vec(&body);
+    body.game.lambdas.extend(rest);
+    let mut bytes = compact.ok()?;
+    let start = bytes.windows(BEGIN.len()).position(|w| w == BEGIN)? + BEGIN.len();
+    let last = bytes[start..].strip_prefix(first)?.strip_prefix(b"]")?;
+    let end = bytes.len() - last.len() - 1;
+    #[derive(serde::Deserialize)]
+    struct Prefix { game: GamePrefix }
+    #[derive(serde::Deserialize)]
+    struct GamePrefix { lambdas: [(); 0] }
+    let mut probe = bytes[..start].to_vec();
+    probe.extend_from_slice(b"]}}");
+    let Prefix { game: GamePrefix { lambdas: [] } } = serde_json::from_slice(&probe).ok()?;
+
+    let suffix = bytes.split_off(end);
+    bytes.truncate(start);
+    bytes.try_reserve_exact(len.checked_add(suffix.len())?).ok()?;
+    for (handle, i) in order {
+        if bytes.len() > start {
+            bytes.push(b',');
+        }
+        bytes.extend_from_slice(HANDLE);
+        serde_json::to_writer(&mut bytes, &handle).ok()?;
+        bytes.extend_from_slice(&data[tails[i].clone()]);
+    }
+    bytes.extend(suffix);
+    Some(bytes)
+}
+
 impl UnwrittenBody {
     fn into_bytes(self) -> Result<Vec<u8>, String> {
         match self {
-            Self::Pending(body) => serde_json::to_vec(&body).map_err(|e| e.to_string()),
+            Self::Pending(mut body) => save_bytes(&mut body).map_err(|e| e.to_string()),
             #[cfg(test)]
             Self::Bytes(bytes) => Ok(bytes),
         }
@@ -754,8 +838,88 @@ pub fn not_now(world: &World) -> Option<String> {
     refusal(facts, world.contains_resource::<LeaveSave>())
 }
 
+/// A few hundred of the changed references of the next autosave are copied in each frame
+/// before it ([`copy_ahead`]); 22,000 take 55 frames of about 0.2 ms each.
+const AHEAD_A_FRAME: usize = 400;
+/// The same behind a loading screen, where a frame has nothing to show.
+const AHEAD_LOADING: usize = 4 * AHEAD_A_FRAME;
+
+/// The copy prepared ahead is not to be used any more in this run: it once differed from a
+/// full copy.
+static AHEAD_WRONG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `NVF_SAVE_AHEAD=0`: every save copies all changed references in its own frame, as before.
+fn ahead_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_SAVE_AHEAD").is_none_or(|v| v != "0")) && !AHEAD_WRONG.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// `NVF_LESS_CPU_STATS=1`: a save makes the full copy too, that one is saved, and the two are
+/// compared.
+fn ahead_checked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_LESS_CPU_STATS").is_some_and(|v| v == "1"))
+}
+
+/// An autosave is coming: one is waiting for its moment, or the player is about to travel (a
+/// door's far side stands ready, a crossing or a loading screen is under way). So the
+/// changed references are copied for it now, some each frame, and at the save only the ones
+/// written since (`fnv_sim::World::copy_ahead`, which says why none is missed) [design]. A
+/// copy made for a door the player then does not take is kept for the next save.
+fn copy_ahead(world: &mut World) {
+    if !ahead_on() {
+        return;
+    }
+    let loading = world.get_resource::<crate::loading::Loading>().is_some_and(|l| l.travelling());
+    let door = || world.get_resource::<crate::seamless::Staged>().is_some_and(|s| s.crossing() || s.place.as_ref().is_some_and(|p| p.phase == crate::seamless::Phase::Ready));
+    let waiting = world.resource::<SaveQueue>().0.iter().any(|r| matches!(r.kind, SaveKind::Auto | SaveKind::System));
+    if !waiting && !(world.get_resource::<SaveConfig>().is_some_and(|c| c.autosave_travel) && (loading || door())) {
+        return;
+    }
+    if let Some(mut sim) = world.get_resource_mut::<SimState>() {
+        // Nothing of the simulation changes.
+        sim.bypass_change_detection().world.copy_ahead(if loading { AHEAD_LOADING } else { AHEAD_A_FRAME }, ahead_checked());
+    }
+}
+
+/// What the save just taken gained from the copy made ahead of it, and, where the full copy
+/// was made too, whether they are the same bytes: a difference ends the preparing for this
+/// run, with an error in the log. The save holds the full copy then either way.
+fn report_ahead(world: &mut World) {
+    let Some(mut sim) = world.get_resource_mut::<SimState>() else { return };
+    let Some(r) = sim.bypass_change_detection().world.take_copy_report() else { return };
+    if r.miscounted {
+        AHEAD_WRONG.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    let Some(full) = r.full.filter(|_| ahead_checked()) else { return };
+    // Writing both out takes tens of ms.
+    let compare = move || {
+        let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+        let same = match r.compare() {
+            Some(Ok(bytes)) => format!("the two are the same {bytes} bytes"),
+            Some(Err(why)) => {
+                AHEAD_WRONG.store(true, std::sync::atomic::Ordering::Relaxed);
+                error!("save: the copy prepared ahead differs from the full one, which was saved; no more are prepared: {why}");
+                "THE TWO DIFFER".into()
+            }
+            None => "not compared".into(),
+        };
+        info!(
+            "less cpu, save copy: {} references, {} copied before the save in {} chunks (longest {:.2} ms), {} written since and {} not reached; {:.2} ms at the save instead of {:.2} ms; {same}",
+            r.refs, r.ahead, r.chunks, ms(r.longest_chunk), r.written, r.unreached, ms(r.at_save), ms(full)
+        );
+    };
+    if let Err(e) = std::thread::Builder::new().name("nvf-save-compare".into()).spawn(compare) {
+        warn!("save: the two copies were not compared: {e}");
+    }
+}
+
 fn write_saves(world: &mut World) {
-    if world.resource::<SaveQueue>().0.is_empty() || world.contains_resource::<PendingEngine>() {
+    if world.contains_resource::<PendingEngine>() {
+        return;
+    }
+    if world.resource::<SaveQueue>().0.is_empty() {
+        copy_ahead(world);
         return;
     }
     if let Some(why) = not_now(world) {
@@ -784,6 +948,7 @@ fn write_saves(world: &mut World) {
             let path = world.resource::<SaveConfig>().path_of(&r.name).unwrap_or_default();
             world.write_message(SaveDone { path, result: Err(format!("not now: {why}")) });
         }
+        copy_ahead(world);
         return;
     }
     let reqs = std::mem::take(&mut world.resource_mut::<SaveQueue>().0);
@@ -890,23 +1055,23 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
         crate::script::with_script_world(rt, &mut sim, crate::script::WorldReach::new(phys, place), |rt| {
             rt.game.dispatch_event("SaveGame", vec![fnv_script::vm::XVal::Str(name.to_string())], None);
             rt.game.code_mod_before_save();
-            // The story to undo keeps the unique rewards of claimed quests
-            // (coop-shared-progress.md §4.1).
             rt.game.checked_snapshot().map(|g| {
                 let codemods = rt.codemods.as_deref().map_or_else(Default::default, |mods| mods.snapshot());
-                (g, rt.game.coop_story_to_undo(), codemods)
+                (g, codemods)
             })
         })
     });
-    let (mut game, story, codemods) = if world.contains_resource::<crate::phys::PhysState>() {
+    let (mut game, codemods) = if world.contains_resource::<crate::phys::PhysState>() {
         world.resource_scope(|world, mut phys: Mut<crate::phys::PhysState>| take(world, Some(&mut phys)))
     } else {
         take(world, None)
     }?;
+    report_ahead(world);
     // Test aid: this save reads as one from a later version (smoke `save-refused-load`).
     if std::env::var("NVF_PLAY_TEST_SAVE_UNKNOWN_FORMAT").is_ok_and(|n| n == name) {
         game.format = "fnv.game.state/2".into();
     }
+    let game_ms = t0.elapsed().as_secs_f64() * 1e3;
     let engine = engine_snapshot(world);
     let mut header = header(world, r.kind, &game, &engine);
     // Test aid: this save reads as one a nightly of this release made (smoke
@@ -924,6 +1089,13 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
             // What the host's story gave or took is not part of the character: taken off,
             // but for the unique rewards of the stages this character claimed
             // (docs/design/coop-save.md §5).
+            // The story to undo keeps the unique rewards of claimed quests
+            // (coop-shared-progress.md §4.1). Taken only for a guest's save, the one place
+            // it is used: its first use in a game computes the load order's uniques, about
+            // 50 ms on the main thread, which every solo autosave after a load paid for
+            // nothing (round 5). Nothing between the snapshot above and here changes the
+            // game (`engine_snapshot` and `header` only read the world).
+            let story = world.resource::<ScriptState>().rt.as_ref().ok_or("the scripts are not running")?.game.coop_story_to_undo();
             let mut now = game;
             let undone = story.undo_on(&mut now);
             if !undone.is_empty() {
@@ -958,6 +1130,7 @@ fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
                 .and_then(|sim| b.build_save_section(sim))
         });
     let snapshot_ms = t0.elapsed().as_secs_f64() * 1e3;
+    debug!("save: snapshot of {name:?}: game {game_ms:.1} ms, engine and header {:.1} ms", snapshot_ms - game_ms);
     world.resource_mut::<SaveWrites>().waiting.push(Unwritten {
         path,
         header,
@@ -1302,6 +1475,7 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
     // race on the same path or `.bak` file, without blocking the main thread.
     let prior: Vec<_> = w.threads.drain(..).filter(|t| !t.is_finished()).collect();
     w.threads.push(std::thread::spawn(move || {
+        nvf_assets::give_way();
         for prev in prior {
             let _ = prev.join();
         }
@@ -1667,6 +1841,7 @@ fn apply_engine(world: &mut World) {
     }
     // Before the trigger part, which a save from before #7353 does not have (#8724).
     crate::script_trigger::loading(world);
+    crate::hotkeys::loading(world);
     // Nor the quests' order one from before #9600: none of this run's stays.
     crate::pipboy::data::DataState::restore_quest_order(world, Vec::new());
     let hooks = world.resource::<SaveHooks>().0.clone();
@@ -1717,6 +1892,103 @@ fn extender_gaps_said(path: &std::path::Path, gaps: &[String]) {
     }
 }
 
+// The engine writes one row per handle. Repeated scripts can yield
+// thousands of distinct handles for the same immutable expression.
+fn read_rows(bytes: &mut [u8], repaired: &mut Vec<String>) -> Result<SaveBody, String> {
+    if bytes.len() >= 1024 * 1024 {
+        if let Some(body) = repeated_rows(bytes) {
+            return Ok(body);
+        }
+    }
+    // Keep exact path and repair reporting on the original bytes for all
+    // errors, including invalid numbers saved as null.
+    serde_json::from_slice(bytes).or_else(|_| null_floats::from_slice(bytes, repaired))
+}
+
+fn repeated_rows(bytes: &[u8]) -> Option<SaveBody> {
+    // Verify the array belongs directly to game, even if this name also
+    // occurs in a map, string, optional section or unrecognised property.
+    #[derive(serde::Deserialize)]
+    struct Prefix {
+        game: GamePrefix,
+    }
+    #[derive(serde::Deserialize)]
+    struct GamePrefix {
+        lambdas: [(); 0],
+    }
+    const BEGIN: &[u8] = br#""lambdas":["#;
+    const HANDLE: &[u8] = br#"{"handle":"#;
+    const RECENT: usize = 128;
+    let mut at = bytes.windows(BEGIN.len()).position(|w| w == BEGIN)? + BEGIN.len();
+    let mut compact = bytes[..at].to_vec();
+    compact.extend_from_slice(b"]}}");
+    let Prefix { game: GamePrefix { lambdas: [] } } = serde_json::from_slice(&compact).ok()?;
+    compact.truncate(at);
+
+    let mut recent: Vec<(&[u8], usize)> = Vec::new();
+    let mut order = Vec::new();
+    let mut kept = 0;
+    loop {
+        // Match only the ordinary writer's explicit-handle form. Keep the
+        // original array position and decode each handle with serde_json.
+        let row = bytes.get(at..)?;
+        let rest = row.strip_prefix(HANDLE)?;
+        let comma = rest.iter().take(11).position(|&b| b == b',')?;
+        let handle: u32 = serde_json::from_slice(&rest[..comma]).ok()?;
+        let tail = &rest[comma..];
+        // Compare through the closing brace, including the unit, instance,
+        // expression and any other fields. Bound the search for distinct code.
+        if let Some(&(same, index)) = recent.iter().find(|(prior, _)| tail.starts_with(prior)) {
+            order.push((index, handle));
+            at += HANDLE.len() + comma + same.len();
+        } else {
+            let mut cursor = serde_json::Deserializer::from_slice(row).into_iter::<serde::de::IgnoredAny>();
+            cursor.next()?.ok()?;
+            let len = cursor.byte_offset();
+            let suffix = row.get(HANDLE.len() + comma..len)?;
+            if kept > 0 {
+                compact.push(b',');
+            }
+            compact.extend_from_slice(row.get(..len)?);
+            if recent.len() == RECENT {
+                recent[kept % RECENT] = (suffix, kept);
+            } else {
+                recent.push((suffix, kept));
+            }
+            order.push((kept, handle));
+            kept += 1;
+            at += len;
+            if kept == RECENT && order.len() == kept {
+                return None;
+            }
+        }
+        match bytes.get(at)? {
+            b',' => at += 1,
+            b']' => break,
+            _ => return None,
+        }
+    }
+    if order.len() == kept {
+        return None;
+    }
+    compact.extend_from_slice(&bytes[at..]);
+    // The complete first copy goes through the real typed decoder at
+    // its original nesting depth. Failure retries the unmodified input.
+    let mut body: SaveBody = serde_json::from_slice(&compact).ok()?;
+    let rows = &mut body.game.lambdas;
+    if rows.len() != kept {
+        return None;
+    }
+    let unique = std::mem::take(rows);
+    rows.reserve(order.len());
+    for (index, handle) in order {
+        let mut entry = unique[index].clone();
+        entry.handle = Some(handle);
+        rows.push(entry);
+    }
+    Some(body)
+}
+
 /// Capture optional aid membership directly from the raw game object. Its instance IDs
 /// are opaque to the FormID walker, and malformed optional data must not refuse the load.
 #[derive(serde::Deserialize)]
@@ -1762,7 +2034,7 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         if let fnv_save::PluginCheck::Appended { added } = fnv_save::check_plugins(&f.header.plugins, current) {
             eprintln!("load: plugins added since the save, after its own: {}", added.join(", "));
         }
-        let body: SaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+        let body = read_rows(&mut f.body, &mut repaired).map_err(with_path)?;
         said(&repaired);
         extender_gaps_said(path, &body.game.extender_gaps());
         return Ok((f.header, checked(body)?, None));
@@ -2061,6 +2333,26 @@ mod tests {
         assert_eq!(body.game.player.xp, 4321.0, "the XP");
         assert_eq!(body.game.player.level, Some(7), "the level");
         assert_eq!(body.game.player.perks.get(&fnv_sim::FormId(0x4242)), Some(&1), "the perk chosen");
+        drop(world);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(path.parent().unwrap());
+    }
+
+    /// A solo save leaves the load order's co-op uniques uncomputed (about 50 ms on the
+    /// main thread on the full game, round 5); a guest's save, which undoes the host's
+    /// story with them, computes them.
+    #[test]
+    fn only_a_guests_save_computes_the_coop_uniques() {
+        let (mut world, path, _) = csty_save_world(fnv_save::AUTO_NAME, "");
+        let uniques_known = |world: &World| world.resource::<ScriptState>().rt.as_ref().unwrap().game.coop_uniques_cache.get().is_some();
+        save_now(&mut world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
+        assert!(!uniques_known(&world), "a solo save");
+        let engine = engine_snapshot(&world);
+        let base = world.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.snapshot();
+        let header = header(&world, SaveKind::Auto, &base, &engine);
+        world.insert_resource(SoloBase(Some(Box::new(Solo { game: base, engine, header }))));
+        save_now(&mut world, &SaveRequest { name: String::new(), kind: SaveKind::Auto }).unwrap();
+        assert!(uniques_known(&world), "a guest's save");
         drop(world);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(path.parent().unwrap());

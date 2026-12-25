@@ -5,7 +5,7 @@
 //! File-local FormIDs never leave the loaders (`forms`, `refs`).
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::str::FromStr;
@@ -39,6 +39,35 @@ impl Hasher for FastFormIdHasher {
 
 /// [`HashMap`] keyed by [`FormId`] with [`FastFormIdHasher`].
 pub type FormMap<V> = HashMap<FormId, V, BuildHasherDefault<FastFormIdHasher>>;
+
+/// [`HashSet`] of [`FormId`]s with [`FastFormIdHasher`].
+pub type FormSet = HashSet<FormId, BuildHasherDefault<FastFormIdHasher>>;
+
+/// [`FastFormIdHasher`] for a pair of [`FormId`]s: each half is mixed into the other.
+#[derive(Default)]
+pub struct FastFormPairHasher(u64);
+
+impl Hasher for FastFormPairHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(26) ^ u64::from(i)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+/// [`HashMap`] keyed by two [`FormId`]s with [`FastFormPairHasher`].
+pub type FormPairMap<V> = HashMap<(FormId, FormId), V, BuildHasherDefault<FastFormPairHasher>>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FormId(pub u32);

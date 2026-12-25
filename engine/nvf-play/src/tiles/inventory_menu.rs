@@ -85,7 +85,7 @@ use fnv_sim::forms::ItemKind;
 use fnv_sim::FormId;
 use fnv_ui::expr::{Arg, Op, OpKind, Src};
 use fnv_ui::{TileId, Ui, Value};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 mod search_input;
 pub(crate) use search_input::Search as InventorySearch;
@@ -457,7 +457,7 @@ fn redirect_button_source(ui: &Ui, tile: TileId, ops: &mut [Op], from: (TileId, 
 fn use_button_source(ui: &mut Ui, path: &str, name: &str, from: (TileId, &str), to: &Arg) -> bool {
     let Some(tile) = resolve_tile(ui, path) else { return false };
     let Some(index) = ui.tile(tile).trait_index(name) else { return false };
-    let Some(mut ops) = ui.tile(tile).traits[index].expr.clone() else { return false };
+    let Some(mut ops) = ui.tile(tile).traits[index].expr.as_deref().map(<[_]>::to_vec) else { return false };
     if !redirect_button_source(ui, tile, &mut ops, from, to) {
         return false;
     }
@@ -473,7 +473,7 @@ fn prepare_button_layout(ui: &mut Ui) {
         let rect = ui.tile(tile);
         if let Some(index) = rect.trait_index("x") {
             let x = &rect.traits[index];
-            let mut ops = x.expr.clone().unwrap_or_else(|| vec![Op { kind: OpKind::Copy, arg: Arg::Const(x.value.clone()) }]);
+            let mut ops = x.expr.as_deref().map(<[_]>::to_vec).unwrap_or_else(|| vec![Op { kind: OpKind::Copy, arg: Arg::Const(x.value.clone()) }]);
             let inset = Arg::Ref { src: Src::Io, name: HINT_INSET.into() };
             if !ops.iter().any(|op| op.kind == OpKind::Sub && op.arg == inset) {
                 ops.push(Op { kind: OpKind::Sub, arg: inset });

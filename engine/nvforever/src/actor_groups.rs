@@ -41,7 +41,8 @@ use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
 use nvf_assets::anim_play::BoundClip;
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// NIF cycle type "clamp": played once [documented: nif.xml CycleType].

@@ -688,7 +688,7 @@ impl Plugin for RtgiVolumePlugin {
         load_internal_asset!(app, SHADER, "rtgi_volume.wesl", |s, _| Shader::from_wesl(s, "embedded://nvforever/rtgi_volume.wesl"));
         let counts = RtgiCounts::default();
         if crate::dev_aids::ON {
-            app.insert_resource(counts.clone()).add_systems(Last, report);
+            app.insert_resource(counts.clone()).add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         }
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app.insert_resource(counts);

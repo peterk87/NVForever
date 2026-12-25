@@ -126,7 +126,11 @@ impl Game<'_> {
     /// Whether `actor`'s current package is a Follow or Accompany package with the player
     /// as its target (a companion that is not told to wait).
     pub fn follows_player(&mut self, actor: FormId) -> bool {
-        self.current_package(actor).and_then(|p| self.package_def(&p)).is_some_and(|d| self.package_def_follows_player(actor, d))
+        self.current_package(actor).is_some_and(|p| self.follows_player_on(actor, p))
+    }
+
+    fn follows_player_on(&self, actor: FormId, package: FormId) -> bool {
+        self.package_def(&package).is_some_and(|d| self.package_def_follows_player(actor, d))
     }
 
     /// Whether `def`, run by `actor`, is a Follow or Accompany package whose target is the
@@ -222,17 +226,19 @@ impl Game<'_> {
             return Vec::new();
         }
         // A companion a co-op guest leads goes with its leader, not with the host.
-        let mut who: Vec<FormId> = self.teammates().into_iter().filter(|&t| self.present(t) && !self.coop_led(t) && !self.told_to_wait(t)).collect();
+        let team = if self.use_script_cache() && self.extra.index.initialized { self.teammates_indexed() } else { self.teammates() };
+        let mut who: Vec<FormId> = team.into_iter().filter(|&t| self.present(t) && !self.coop_led(t) && !self.told_to_wait(t)).collect();
         if let Some((from_cell, from_pos)) = from {
-            let candidates: Vec<FormId> = self
-                .extra
-                .iter()
-                .filter(|(r, e)| **r != FormId::PLAYER_REF && e.current_package.is_some() && !e.dead && !self.has_teammate_flag(**r) && !self.coop_led(**r))
-                .map(|(r, _)| *r)
-                .collect();
-            for r in candidates {
-                // `follows_player` chooses the package first, so `waits` reads it (#7370).
-                if self.present(r) && self.follows_player(r) && !self.waits(r) && self.was_near(r, from_cell, from_pos) {
+            // A teammate's wait check can run package scripts. Read the extras
+            // after all of those checks, still in FormID order. Every candidate
+            // already has a package, so `follows_player` would only read it back, and
+            // `waits` reads it too (#7370).
+            for (&r, e) in &self.extra {
+                let Some(p) = e.current_package else { continue };
+                if r == FormId::PLAYER_REF || e.dead || self.has_teammate_flag(r) || self.coop_led(r) {
+                    continue;
+                }
+                if self.follows_player_on(r, p) && self.present(r) && !self.waits(r) && self.was_near(r, from_cell, from_pos) {
                     who.push(r);
                 }
             }
@@ -359,9 +365,15 @@ impl Game<'_> {
     /// left 89,686 units away in another worldspace and never walked to her Lonesome Road
     /// marker (observed: quest pilot, TTW sweep)]. Returns how many alarms were given.
     pub fn teammates_assist(&mut self) -> usize {
-        let mates: Vec<FormId> = self
-            .teammates()
-            .into_iter()
+        let observers = self.assist_observers(|_, _| {});
+        self.teammates_assist_from(&observers)
+    }
+
+    pub(crate) fn teammates_assist_from(&mut self, observers: &[FormId]) -> usize {
+        let mates: Vec<FormId> = observers
+            .iter()
+            .copied()
+            .filter(|&t| self.is_teammate(t))
             .filter(|&t| {
                 // [design] A downed leader cannot call for help. A detected survivor
                 // can, until the leader is back up.

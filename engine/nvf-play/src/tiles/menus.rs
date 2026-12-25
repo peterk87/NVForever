@@ -24,7 +24,7 @@
 
 use crate::message_menu::{PanelView, VISIBLE_ROWS};
 use fnv_ui::{Origin, TileId, Ui, Value};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The menus' names [documented: message_menu.xml, quantity_menu.xml].
 pub const MESSAGE_MENU: &str = "MessageMenu";
@@ -886,6 +886,8 @@ pub struct Measured {
     wrap: Option<f64>,
     scale: f64,
     size: (f64, f64),
+    /// Only true within one write_text_sizes_of pass. Reset by the final retain.
+    seen: bool,
 }
 
 pub type SizesWritten = HashMap<TileId, Measured>;
@@ -943,22 +945,33 @@ pub fn write_text_sizes(ui: &mut Ui, menu: TileId, last: &mut SizesWritten, size
 /// [`write_text_sizes`] of the text tiles `tiles` ([`texts`] of a menu, walked once a frame
 /// for the fonts and the sizes both).
 pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritten, size: &Size<'_>) -> usize {
-    last.retain(|t, _| tiles.contains(t));
     super::layout::mark_zoom_scaled_texts(ui, tiles);
     let mut written = 0;
     for &t in tiles {
+        // Visiting every cached key used to search the full list once per
+        // key. Mark it here, including a tile whose two axes are expressions.
+        let mut prior = last.get_mut(&t);
+        if let Some(m) = &mut prior {
+            m.seen = true;
+        }
         let tile = ui.tile(t);
         let computed = |name: &str| tile.trait_index(name).is_some_and(|k| tile.traits[k].expr.is_some());
         let (own_width, own_height) = (!computed("width"), !computed("height"));
         if !own_width && !own_height {
             continue;
         }
-        let string = tile.get("string").map(Value::text).unwrap_or_default();
+        // Borrow unmodified strings through the cache check. Numbers and
+        // symbols still need Value::text to produce their rendered spelling.
+        let string = match tile.get("string") {
+            Some(Value::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+            Some(v) => std::borrow::Cow::Owned(v.text()),
+            None => std::borrow::Cow::Borrowed(""),
+        };
         let font = tile.get("font").map_or(0.0, Value::num);
         let wrap = tile.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
         let scale = super::layout::text_scale(ui, t, size);
         let now = (tile.get("width").map(Value::num), tile.get("height").map(Value::num));
-        if let Some(m) = last.get(&t) {
+        if let Some(m) = prior {
             let kept = (!own_width || now.0 == Some(m.size.0)) && (!own_height || now.1 == Some(m.size.1));
             if m.string == string && m.font == font && m.wrap == wrap && m.scale == scale && kept {
                 continue;
@@ -977,15 +990,19 @@ pub fn write_text_sizes_of(ui: &mut Ui, tiles: &[TileId], last: &mut SizesWritte
             let (width, height) = size(font, &string, wrap.map(|w| w / scale));
             (width * scale, height * scale)
         };
+        let string = string.into_owned();
         if own_width {
             ui.set_trait(t, "width", Value::Num(measured.0));
         }
         if own_height {
             ui.set_trait(t, "height", Value::Num(measured.1));
         }
-        last.insert(t, Measured { string, font, wrap, scale, size: measured });
+        last.insert(t, Measured { string, font, wrap, scale, size: measured, seen: true });
         written += 1;
     }
+    // No measurement refers to another key. Only the caller observes
+    // removals, so discard the unvisited entries after measuring the list.
+    last.retain(|_, m| std::mem::take(&mut m.seen));
     written
 }
 
@@ -1779,6 +1796,37 @@ mod tests {
         let piece = pieces.iter().find(|p| ui.tile(p.tile).name == "H2O").unwrap();
         assert!(matches!(piece.look, Look::Text { scale: 1.0, .. }), "stock zoom 75 drawn full-size (T12e)");
         assert!(ui.tile(piece.tile).get(super::super::layout::ZOOM_SCALE_TEXT).is_none());
+    }
+
+    #[test]
+    fn size_cache_keeps_only_visited_keys_and_observes_changes_to_their_measurements() {
+        let src = MemSource::default().with("m.xml", r#"<menu name="M"><text name="A"/><text name="B"/><text name="C"/></menu>"#);
+        let mut ui = Ui::new();
+        let root = ui.load_menu(&src, "m.xml").unwrap();
+        let [a, b, c]: [TileId; 3] = texts(&ui, root).try_into().unwrap();
+        let mut cache = SizesWritten::new();
+        let measure = |_: f64, s: &str, _: Option<f64>| (s.len() as f64, 8.0);
+        ui.set_trait(a, "string", Value::Str("Ores".into()));
+        ui.set_trait(b, "string", Value::Num(23.0));
+        ui.set_trait(c, "string", Value::Sym("center".into()));
+        assert_eq!(write_text_sizes_of(&mut ui, &[b, c, a, a], &mut cache, &measure), 3);
+        assert_eq!(cache[&b].string, "23");
+        assert_eq!(cache[&c].string, "&center;");
+        let warm = cache.clone();
+        assert_eq!(write_text_sizes_of(&mut ui, &[c, a, b], &mut cache, &measure), 0);
+        assert_eq!(cache, warm);
+        ui.set_trait(a, "width", Value::Num(333.0));
+        ui.set_trait_expr(b, "width", vec![]);
+        ui.set_trait_expr(b, "height", vec![]);
+        assert_eq!(write_text_sizes_of(&mut ui, &[b, a], &mut cache, &measure), 1);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache[&b], warm[&b]);
+        assert_eq!(ui.tile(a).get("width").unwrap().num(), 4.0);
+        ui.unload_tile(a);
+        assert_eq!(write_text_sizes_of(&mut ui, &[c, b], &mut cache, &measure), 1);
+        assert!(!cache.contains_key(&a));
+        assert_eq!(write_text_sizes_of(&mut ui, &[], &mut cache, &measure), 0);
+        assert!(cache.is_empty());
     }
 
     #[test]

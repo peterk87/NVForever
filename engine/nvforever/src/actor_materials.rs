@@ -36,8 +36,8 @@ use nvf_assets::anim_play::BlendPlayer;
 use bevy::ecs::system::SystemParam;
 use bevy::image::CompressedImageFormatSupport;
 use nvf_assets::anim_play::MaterialTarget;
-use nvf_assets::material_anim::{actor_material_values, animator_material_values, pose_actor_material, Driven, Look, StoredLook};
-use std::collections::HashMap;
+use nvf_assets::material_anim::{actor_material_values, animator_material_values, pose_actor_material, Driven, DrivenMaterials, Look, StoredLook};
+use bevy::platform::collections::HashMap;
 use nvf_assets::{GameData, NifMaterial, TextureCache};
 use nvf_play::fade::Fading;
 use nvf_play::RefVisual;
@@ -121,6 +121,15 @@ impl ActorMaterials {
 #[derive(Resource, Default)]
 pub struct PlayerRigMaterials(pub(crate) HashMap<Entity, ActorMaterials>);
 
+/// On a shape whose material an actor's clips drive now. Its model's controllers of their
+/// own ([`pose_own`]) leave it alone meanwhile, as a game sequence takes a controller over
+/// [hypothesis]. Were both to write, each would find the other's copy on the shape in every
+/// frame and put a new one of its own there: the eyes, mouths and brains of the Think Tank's
+/// doctors, whose models and Idle clip drive the same shapes, wore a new material in every
+/// frame.
+#[derive(Component)]
+pub(crate) struct ClipDriven;
+
 struct Slot {
     /// Lower case, as `ShapeName`.
     shape: String,
@@ -155,7 +164,7 @@ fn find(root: Entity, name: &str, children: &Query<&Children>, names: &Query<&Sh
 
 /// A driven shape: what it wears, what its model stores, and whether it is drawn
 /// see-through (wearing a copy of its own already).
-type DrivenShape = (&'static MeshMaterial3d<NifMaterial>, &'static StoredLook, Has<Fading>, Option<&'static nvf_assets::nif_material::MaterialOverride>);
+type DrivenShape = (&'static MeshMaterial3d<NifMaterial>, &'static StoredLook, Has<Fading>, Option<&'static nvf_assets::nif_material::MaterialOverride>, Has<ClipDriven>);
 
 #[derive(SystemParam)]
 struct GlowTextures<'w> {
@@ -180,6 +189,8 @@ pub struct Posing<'w, 's> {
     children: Query<'w, 's, &'static Children>,
     names: Query<'w, 's, &'static ShapeName>,
     shapes: Query<'w, 's, DrivenShape>,
+    /// Gives the renderer a look without an event, and only while something draws it.
+    driven: DrivenMaterials<'w, 's>,
     materials: ResMut<'w, Assets<NifMaterial>>,
     glow: GlowTextures<'w>,
     refs: Query<'w, 's, &'static RefVisual>,
@@ -230,7 +241,7 @@ impl Posing<'_, '_> {
         }
         let mut gone = false;
         for slot in &mut am.slots {
-            let Ok((current, stored, fading, drawing)) = self.shapes.get(slot.entity) else {
+            let Ok((current, stored, fading, drawing, marked)) = self.shapes.get(slot.entity) else {
                 gone = true;
                 continue;
             };
@@ -240,6 +251,14 @@ impl Posing<'_, '_> {
             for (_, target, v, _) in values.iter().filter(|(s, ..)| s.eq_ignore_ascii_case(&slot.shape)) {
                 look.take(*target, *v);
                 driven = driven.or(Driven::of(*target));
+            }
+            // A shape that is its own root is `pose_own`'s.
+            if slot.entity != actor && marked != driven.any() {
+                if marked {
+                    self.commands.entity(slot.entity).remove::<ClipDriven>();
+                } else {
+                    self.commands.entity(slot.entity).insert(ClipDriven);
+                }
             }
             let write = match slot.last {
                 None if !driven.any() => continue,
@@ -251,9 +270,9 @@ impl Posing<'_, '_> {
             // [design, #2557] Write animation and resets to the plain private source.
             // Installing it also tells the top layer to derive its cloak again.
             let handle = if fading || slot.mine.as_ref() == Some(source) {
-                if let Some(mut m) = self.materials.get_mut(source) {
-                    pose_actor_material(&mut m, &look, stored.0.mult, write, driven, |path| self.glow.load(path));
-                }
+                self.driven.write(&mut self.materials, source.id(), |m| {
+                    pose_actor_material(m, &look, stored.0.mult, write, driven, |path| self.glow.load(path));
+                });
                 source.clone()
             } else if let Some(mut m) = self.materials.get(source).cloned() {
                 pose_actor_material(&mut m, &look, stored.0.mult, write, driven, |path| self.glow.load(path));
@@ -264,7 +283,11 @@ impl Posing<'_, '_> {
                 continue;
             };
             slot.posed_on = Some(handle.id());
-            self.commands.entity(slot.entity).insert(MeshMaterial3d(handle));
+            // One it wears already is not put on again: that has the mesh extracted,
+            // specialized and binned anew in every frame of the clip.
+            if current.0 != handle || !self.driven.on() {
+                self.commands.entity(slot.entity).insert(MeshMaterial3d(handle));
+            }
         }
         if gone {
             // A part or weapon was taken away.
@@ -327,12 +350,16 @@ pub(crate) fn append_weapon_material_values<'a>(
 /// when the shape is drawn, as a placed model's do from load [hypothesis: as for placed
 /// objects, docs/spec-notes/nif.md §6 "Controllers outside sequences"]. Each shape is
 /// posed as an actor's clips pose theirs (its own copy of its material, fades and
-/// stealth fields kept), with the shape as its own root.
-pub fn pose_own(time: Res<Time>, mut shapes: Query<(Entity, &mut nvf_assets::actor::OwnMaterialTracks, Option<&mut ActorMaterials>)>, mut posing: Posing) {
+/// stealth fields kept), with the shape as its own root. One the actor's clips drive is
+/// left to them ([`ClipDriven`]); its clock goes on.
+pub fn pose_own(time: Res<Time>, mut shapes: Query<(Entity, &mut nvf_assets::actor::OwnMaterialTracks, Option<&mut ActorMaterials>, Has<ClipDriven>)>, mut posing: Posing) {
     let look_again = posing.tick();
     let dt = time.delta_secs();
-    for (shape, mut own, am) in &mut shapes {
+    for (shape, mut own, am, by_clip) in &mut shapes {
         own.clock += dt;
+        if by_clip {
+            continue;
+        }
         let own = own.into_inner();
         let mut values = Vec::new();
         own.values(&mut values);

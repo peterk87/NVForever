@@ -68,7 +68,7 @@ use bevy::render::texture::GpuImage;
 use bevy::render::{Render, RenderApp, RenderSystems};
 use bevy::shader::{ShaderCacheError, ShaderDefVal};
 use nvf_play::loading::PIPELINE_CAP_SECS;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::Arc;
 use std::time::Instant;
@@ -691,7 +691,6 @@ mod tests {
             bytes_written: AtomicUsize::new(1),
         });
 
-        let meshes = Assets::<Mesh>::default();
         let images = Assets::<Image>::default();
         let make_image = || {
             Image::new_fill(
@@ -703,9 +702,11 @@ mod tests {
             )
         };
         {
+            // Meshes are limited by number (render_asset.rs `nvf_counted_per_frame`): two too many.
             let mut extracted = world.resource_mut::<ExtractedAssets<RenderMesh>>();
-            for _ in 0..2 {
-                let id = meshes.reserve_handle().id();
+            for i in 0..64 + 2 {
+                // Ids no other test's mesh has: those of `nvf_prepare_at_once` are one list for the process.
+                let id = AssetId::<Mesh>::Uuid { uuid: bevy::asset::uuid::Uuid::from_u128(0x7072_6570_6172_6500 + i) };
                 extracted.extracted.push((id, Mesh::from(Cuboid::default())));
                 extracted.added.insert(id);
             }

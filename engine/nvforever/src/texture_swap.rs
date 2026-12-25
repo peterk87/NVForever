@@ -30,7 +30,7 @@ use nvf_play::fade::Fading;
 use nvf_play::script::ScriptState;
 use nvf_play::sim::SimState;
 use nvf_play::RefVisual;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use crate::world::WorldData;
 
@@ -71,12 +71,12 @@ impl Swapped {
 /// again from the script's list. On a travel trim's frames at once, whatever the timer
 /// (`TravelTrim::sweep_due`, #5439).
 fn release_swapped(time: Res<Time<Real>>, mut swapped: ResMut<Swapped>, trim: Option<Res<nvf_assets::release::TravelTrim>>, mut since: Local<f32>) {
-    if !nvf_assets::release::TravelTrim::sweep_due(&mut since, time.delta_secs(), trim.as_deref()) {
+    if !nvf_assets::release::TravelTrim::sweep_due(&mut since, time.delta_secs(), 0.3, trim.as_deref()) {
         return;
     }
     let s = &mut *swapped;
     if nvf_assets::release::retain_held(&mut s.made, 1) > 0 {
-        let kept: std::collections::HashSet<AssetId<NifMaterial>> = s.made.values().map(Handle::id).collect();
+        let kept: bevy::platform::collections::HashSet<AssetId<NifMaterial>> = s.made.values().map(Handle::id).collect();
         s.original.retain(|copy, _| kept.contains(copy));
     }
 }
@@ -114,7 +114,7 @@ pub(crate) struct Swapping<'w, 's> {
     swapped: ResMut<'w, Swapped>,
     #[allow(clippy::type_complexity)]
     drawn: Query<'w, 's, (Entity, AnyOf<(&'static RefVisual, &'static PlayerShape)>, Option<&'static MeshMaterial3d<NifMaterial>>, Option<&'static crate::mesh_terrain_blend::BlendShape>, Option<&'static ShapeName>, Option<&'static Fading>, Option<&'static nvf_assets::nif_material::MaterialOverride>, Option<&'static nvf_assets::nif_material::HoledCopy>, Option<&'static nvf_assets::nif_material::ProjectedCopy>)>,
-    added: Query<'w, 's, Option<&'static RefVisual>, NewSwapTargets>,
+    arrivals: Arrivals<'w, 's>,
 }
 
 /// What makes the retained swaps apply again: a reference's mesh drawn anew, as on main,
@@ -123,9 +123,58 @@ pub(crate) struct Swapping<'w, 's> {
 type BlendShapeRef = (With<crate::mesh_terrain_blend::BlendShape>, With<RefVisual>);
 type NewSwapTargets = Or<(Added<RefVisual>, Added<PlayerShape>, (Added<MeshMaterial3d<NifMaterial>>, BlendShapeRef), (Added<crate::mesh_terrain_blend::BlendShape>, With<RefVisual>))>;
 
+/// The original change filters are also used for point lookups, including
+/// a blend shape's return to an ordinary material. A generation change
+/// still replays every swap in its original traversal order.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Arrivals<'w, 's> {
+    added: Query<'w, 's, Option<&'static RefVisual>, NewSwapTargets>,
+    players: Query<'w, 's, (), (Added<PlayerShape>, Without<RefVisual>)>,
+    roots: Option<Res<'w, nvf_play::visual_root_cache::VisualRootCache>>,
+}
+
+impl Arrivals<'_, '_> {
+    fn walk(&self, swaps: &fnv_game::functions::misc::TextureSwaps) -> bool {
+        self.added.iter().any(|rv| rv.is_none_or(|r| swaps.by_ref.contains_key(&fnv_sim::FormId(r.0))))
+    }
+
+    /// Only Added<PlayerShape> can match without a reference. Otherwise
+    /// RefVisual is immutable and the insertion hook indexes the new value
+    /// immediately. Removals may linger until Last, so check the live query.
+    fn indexed(&self, swaps: &fnv_game::functions::misc::TextureSwaps) -> Option<bool> {
+        let roots = self.roots.as_deref()?;
+        if swaps.by_ref.len() > 32 {
+            return None;
+        }
+        if !self.players.is_empty() {
+            return Some(true);
+        }
+        let mut left = 256usize;
+        for r in swaps.by_ref.keys() {
+            let entities = roots.entities(r.0);
+            left = left.checked_sub(entities.len())?;
+            if entities.iter().any(|&e| self.added.get(e).is_ok_and(|rv| rv.is_some_and(|v| v.0 == r.0))) {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    fn any(&self, swaps: &fnv_game::functions::misc::TextureSwaps) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let enabled = *ON.get_or_init(|| !std::env::var("NVF_SWAP_INDEX").is_ok_and(|v| v.trim() == "0"));
+        if enabled {
+            if let Some(found) = self.indexed(swaps) {
+                return found;
+            }
+        }
+        self.walk(swaps)
+    }
+}
+
 impl Swapping<'_, '_> {
     pub(crate) fn sync(&mut self, swaps: &fnv_game::functions::misc::TextureSwaps, sim: &SimState, world: &WorldData) {
-        let Self { commands, models, swapped, drawn, added } = self;
+        let Self { commands, models, swapped, drawn, arrivals } = self;
         if swaps.by_ref.is_empty() {
             return;
         }
@@ -137,11 +186,7 @@ impl Swapping<'_, '_> {
         // in one run].
         let changed = swaps.generation != swapped.generation && swaps.by_ref != swapped.applied;
         swapped.generation = swaps.generation;
-        if !changed
-            && !added
-                .iter()
-                .any(|rv| rv.is_none_or(|r| swaps.by_ref.contains_key(&fnv_sim::FormId(r.0))))
-        {
+        if !changed && !arrivals.any(swaps) {
             return;
         }
         if changed {
@@ -217,6 +262,56 @@ mod tests {
     use bevy::prelude::*;
     use fnv_sim::FormId;
     use nvf_assets::NifMaterial;
+
+
+    #[test]
+    fn only_new_matching_shapes_and_an_unkeyed_player_wake_existing_swaps() {
+        use super::{Arrivals, PlayerShape};
+        use nvf_play::RefVisual;
+        use crate::mesh_terrain_blend::BlendShape;
+
+        #[derive(Resource, Default)]
+        struct Seen(bool);
+
+        let mut app = App::new();
+        let mut swaps = Swaps::default();
+        swaps.0.by_ref.insert(FormId(42), vec![]);
+        let before = app.world_mut().spawn(RefVisual(42)).id();
+        nvf_play::visual_root_cache::install(&mut app);
+        app.insert_resource(swaps).init_resource::<Seen>().add_systems(
+            Update,
+            |a: Arrivals, swaps: Res<Swaps>, mut seen: ResMut<Seen>| {
+                let all = a.walk(&swaps.0);
+                assert_eq!(a.indexed(&swaps.0), Some(all));
+                seen.0 = all;
+            },
+        );
+        let check = |app: &mut App, want| {
+            app.update();
+            assert_eq!(app.world().resource::<Seen>().0, want);
+        };
+        check(&mut app, true);
+        check(&mut app, false);
+        app.world_mut().spawn((RefVisual(43), PlayerShape));
+        check(&mut app, false);
+        app.world_mut().entity_mut(before).insert(BlendShape::new(Handle::default()));
+        check(&mut app, true);
+        app.world_mut().entity_mut(before).insert(MeshMaterial3d::<NifMaterial>::default());
+        check(&mut app, true);
+        app.world_mut().entity_mut(before).insert(MeshMaterial3d::<NifMaterial>::default());
+        check(&mut app, false);
+        app.world_mut().entity_mut(before).remove::<RefVisual>();
+        app.world_mut().entity_mut(before).insert(PlayerShape);
+        check(&mut app, true);
+        app.world_mut().entity_mut(before).insert(RefVisual(42));
+        check(&mut app, true);
+        app.world_mut().entity_mut(before).insert(RefVisual(43));
+        check(&mut app, false);
+        app.world_mut().spawn(RefVisual(42)).despawn();
+        check(&mut app, false);
+        app.world_mut().spawn(RefVisual(42));
+        check(&mut app, true);
+    }
 
     #[derive(Resource, Default)]
     struct Swaps(fnv_game::functions::misc::TextureSwaps);

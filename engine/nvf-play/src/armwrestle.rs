@@ -204,9 +204,14 @@ impl Plugin for ArmWrestlePlugin {
             // Before the scripts, as the minigames' `open` (#7899): this frame's scripts see the
             // Extra games' switch and the seated card's state.
             .add_systems(Update, (gate, look, open).chain().after(PlaySet::Activation).before(PlaySet::Scripts))
-            .add_systems(Update, (watch_foe, keys, step, draw).chain().in_set(PlaySet::Ui))
+            .add_systems(Update, nvf_assets::gated((watch_foe, keys, step, draw).chain(), card_shows).in_set(PlaySet::Ui))
             .add_systems(Update, (leave, match_camera).chain().after(PlaySet::Ui));
     }
+}
+
+/// Whether the table's screen is up, or was at the last frame (its last picture goes then).
+fn card_shows(screen: Res<ArmScreen>, mut was: Local<bool>) -> bool {
+    nvf_assets::on_or_was(screen.0.is_some(), &mut was)
 }
 
 /// Tells the game whether the Extra co-op games are on (`fnv_game::Game::extra_games`: it

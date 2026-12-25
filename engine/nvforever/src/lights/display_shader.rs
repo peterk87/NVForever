@@ -365,6 +365,99 @@ pub(crate) const DISPLAY_TO_LINEAR_FN: &str = "fn nvf_display_to_linear(c: vec3<
 }
 ";
 
+/// Post-hook dead-work skip pass (`NVF_FAST_DISPLAY_LIGHTING`, default ON) applied to the
+/// vendored `pbr_functions.wesl`, whose hooks (the sun visibility's, the ambient
+/// occlusion's, the bounce light's, subsurface scattering's, the reflection gate) the run's
+/// defs turn on (lights.rs `pbr_functions_defs`):
+/// 1. Skips `lighting::point_light` and `lighting::spot_light` (plus AO specular subtraction
+///    and physical first-person specular probe) whenever `shadow <= 0.0` (out of range,
+///    back-facing, fully shadowed, or held-lamp shadow weight > 1 where specular is clamped
+///    by `max(shadow, 0.0)`), and skips `nvf_point_display` / `nvf_spot_display` whenever
+///    `shadow == 0.0` (bitwise identical).
+/// 2. Skips `lighting::directional_light` and `nvf_directional_display` whenever
+///    `shadow == 0.0` or (without `STANDARD_MATERIAL_CLEARCOAT`) `dot(in.N, L) <= 0.0`
+///    (bitwise identical; leaves `NVF_FOLIAGE_SSS` backlit shadow untouched).
+/// 3. In display mode, passes `enable_diffuse && !nvf_display` to `point_light`,
+///    `spot_light`, and `directional_light` (without altering local `enable_diffuse` read
+///    by `sss`), skipping `derive_lighting_input` + `Fd_Burley` when `diffuse_color == 0`
+///    (bitwise identical).
+/// 4. Under `@if(NVF_NO_AMBIENT_SPEC)` (set by `terrain.wesl` and `nif_material.wesl` in
+///    display mode when `NVF_PBR_METALLIC` is off), skips adding `ambient::ambient_light`'s
+///    specular highlight so those shaders do not recompute and subtract it (identical within
+///    float rounding noise / `< 2e-5` `f_ab_epsilon` clamp).
+pub(crate) fn fast_lighting_patched(source: &str, physical: bool) -> Option<String> {
+    const POINT_CALL: &str = "        let light_contrib = lighting::point_light(light_id, &lighting_input, enable_diffuse, true);\n";
+    const SPOT_CALL: &str = "        let light_contrib = lighting::spot_light(light_id, &lighting_input, enable_diffuse);\n";
+    const DIR_CALL: &str = "        var light_contrib = lighting::directional_light(i, &lighting_input, enable_diffuse);\n";
+    const DIR_DISPLAY: &str = "        if nvf_display { nvf_direct += nvf_directional_display(i, in.N) * shadow; }\n";
+    const DISPLAY_AMBIENT: &str = "        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, select(diffuse_color, vec3(0.0), nvf_display), F0, perceptual_roughness, diffuse_occlusion) * select(vec3(1.0), nvf_ambient_ratio(), nvf_display);\n";
+
+    if source.matches(POINT_CALL).count() != 1
+        || source.matches(SPOT_CALL).count() != 1
+        || source.matches(DIR_CALL).count() != 1
+    {
+        return None;
+    }
+
+    let diffuse_arg = if physical { "enable_diffuse" } else { "enable_diffuse && !nvf_display" };
+    let mut out = source.replacen(
+        POINT_CALL,
+        &format!(
+            "        var light_contrib = vec3(0.0);\n        if shadow != 0.0 {{\n            light_contrib = lighting::point_light(light_id, &lighting_input, {diffuse_arg}, true);\n        }}\n"
+        ),
+        1,
+    );
+    out = out.replacen(
+        SPOT_CALL,
+        &format!(
+            "        var light_contrib = vec3(0.0);\n        if shadow != 0.0 {{\n            light_contrib = lighting::spot_light(light_id, &lighting_input, {diffuse_arg});\n        }}\n"
+        ),
+        1,
+    );
+    out = out.replacen(
+        DIR_CALL,
+        &format!(
+            "        @if(STANDARD_MATERIAL_CLEARCOAT)\n        let nvf_dir_lit = shadow != 0.0;\n        @else\n        let nvf_dir_lit = shadow != 0.0 && dot(in.N, (*light).direction_to_light) > 0.0;\n        var light_contrib = vec3(0.0);\n        if nvf_dir_lit {{\n            light_contrib = lighting::directional_light(i, &lighting_input, {diffuse_arg});\n        }}\n"
+        ),
+        1,
+    );
+
+    if physical {
+        out = out.replace(
+            "        if nvf_is_flashlight(light_id) {\n",
+            "        if shadow > 0.0 && nvf_is_flashlight(light_id) {\n",
+        );
+    } else {
+        if out.matches(DIR_DISPLAY).count() != 1 || out.matches(DISPLAY_AMBIENT).count() != 2 {
+            return None;
+        }
+        out = out.replace(
+            "if nvf_display { nvf_direct += nvf_point_display(",
+            "if nvf_display && shadow != 0.0 { nvf_direct += nvf_point_display(",
+        );
+        out = out.replace(
+            "if nvf_display { nvf_direct += nvf_spot_display(",
+            "if nvf_display && shadow != 0.0 { nvf_direct += nvf_spot_display(",
+        );
+        out = out.replace(
+            "if nvf_display { direct_light -= light_contrib * (max(shadow, 0.0)",
+            "if nvf_display && shadow > 0.0 { direct_light -= light_contrib * (max(shadow, 0.0)",
+        );
+        out = out.replacen(
+            DIR_DISPLAY,
+            "        if nvf_display && nvf_dir_lit { nvf_direct += nvf_directional_display(i, in.N) * shadow; }\n",
+            1,
+        );
+        // The first of the two is the display-value sum's, the other Physical lighting's.
+        out = out.replacen(
+            DISPLAY_AMBIENT,
+            "        @if(!NVF_NO_AMBIENT_SPEC)\n        indirect_light += ambient::ambient_light(in.world_position, in.N, in.V, NdotV, select(diffuse_color, vec3(0.0), nvf_display), F0, perceptual_roughness, diffuse_occlusion) * select(vec3(1.0), nvf_ambient_ratio(), nvf_display);\n        @if(NVF_NO_AMBIENT_SPEC)\n        if !nvf_display {\n            indirect_light += lighting::EnvBRDFApprox(diffuse_color, lighting::F_AB(1.0, NdotV)) * view_bindings::lights.ambient_color.rgb * diffuse_occlusion;\n        }\n",
+            1,
+        );
+    }
+    Some(out)
+}
+
 /// Bevy's shader text with Windows line ends made `\n`: the patches' anchors are written
 /// with `\n`. A checkout with git's `core.autocrlf` gave the bevy_pbr vendored until #939
 /// `\r\n` (issue #946: no patch matched, so grass lost `nvf_apply_pbr_lighting`); Bevy

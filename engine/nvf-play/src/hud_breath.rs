@@ -126,7 +126,7 @@ impl MeterModel {
         let f = fnv_nif::NifFile::parse(bytes, Some(schema)).map_err(|e| e.to_string())?;
         let dec = Decoded::new(&f, bytes, schema);
         let objects = scene_objects(&f, &dec);
-        let by_block: std::collections::HashMap<usize, usize> = objects.iter().enumerate().map(|(i, o)| (o.block, i)).collect();
+        let by_block: bevy::platform::collections::HashMap<usize, usize> = objects.iter().enumerate().map(|(i, o)| (o.block, i)).collect();
         let mut pieces = Vec::new();
         for (i, o) in objects.iter().enumerate().filter(|(_, o)| !o.is_node) {
             let Some(shape) = dec.get(o.block as i32) else { continue };
@@ -166,7 +166,7 @@ impl MeterModel {
 }
 
 /// Object `i`'s transform to the model's root: v' = R v · s + t, rows stored.
-pub(crate) fn to_root(objects: &[fnv_nif::scene::SceneObject], by_block: &std::collections::HashMap<usize, usize>, mut i: usize) -> (Mat3, Vec3) {
+pub(crate) fn to_root(objects: &[fnv_nif::scene::SceneObject], by_block: &bevy::platform::collections::HashMap<usize, usize>, mut i: usize) -> (Mat3, Vec3) {
     let mut m = Mat3::IDENTITY;
     let mut t = Vec3::ZERO;
     loop {
@@ -333,6 +333,7 @@ fn draw(
             height: u(BOX),
             ..default()
         };
+        #[allow(clippy::type_complexity)]
         let mut textures: Vec<(String, Option<(Handle<Image>, Vec2)>)> = Vec::new();
         let mut read_texture = |path: &str| match textures.iter().find(|(n, _)| n == path) {
             Some((_, t)) => t.clone(),

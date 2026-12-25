@@ -374,10 +374,12 @@ pub struct ConditionalTraitWrite<'a> {
 #[derive(Clone, Debug)]
 pub struct Trait {
     /// As the file writes it.
-    pub name: String,
+    pub name: Arc<str>,
     pub value: Value,
     /// The operators that work the value out, when it is not a plain value.
-    pub expr: Option<Vec<Op>>,
+    /// Immutable operators can be shared by all rows of a template. Values,
+    /// evaluation state, dependency lists and write serials remain per tile.
+    pub expr: Option<Arc<[Op]>>,
     /// The tree's change count when the value last changed.
     pub changed: u64,
     /// Every external setter/XML replacement, even equal values; never expression work.
@@ -392,15 +394,25 @@ pub struct Trait {
     /// the structural conditions relied on: while all of them still hold and none of the
     /// trait sources changed since `evaluated`, [`Ui::update`] skips it without working it
     /// out [design: #1039].
-    sources: Vec<(TileId, u32)>,
-    struct_deps: Vec<StructDep>,
+    sources: Box<[(TileId, u32)]>,
+    struct_deps: Box<[StructDep]>,
     seen_valid: bool,
     seen_root_shape: u64,
     seen_roots_shape: u64,
 }
 
+// These lists are recorded whole on expression evaluation. Store the exact
+// length between evaluations and reuse the allocation when the length holds.
+fn remember_inputs<T: Copy>(target: &mut Box<[T]>, inputs: &[T]) {
+    if target.len() == inputs.len() {
+        target.copy_from_slice(inputs);
+    } else {
+        *target = inputs.into();
+    }
+}
+
 impl Trait {
-    fn new(name: String, value: Value, expr: Option<Vec<Op>>, changed: u64) -> Trait {
+    fn new(name: Arc<str>, value: Value, expr: Option<Arc<[Op]>>, changed: u64) -> Trait {
         Trait {
             name,
             value,
@@ -409,8 +421,8 @@ impl Trait {
             write_serial: None,
             evaluated: 0,
             built_in_label: None,
-            sources: Vec::new(),
-            struct_deps: Vec::new(),
+            sources: Box::default(),
+            struct_deps: Box::default(),
             seen_valid: false,
             seen_root_shape: 0,
             seen_roots_shape: 0,
@@ -423,7 +435,8 @@ impl Trait {
 #[derive(Clone, Debug)]
 pub struct Template {
     pub name: String,
-    pub body: Vec<Node>,
+    /// Rows read the same expanded XML. A UIO edit detaches it before writing.
+    pub body: Arc<Vec<Node>>,
 }
 
 /// [design] A template compiled once for repeated instantiation: tile shape and parsed
@@ -437,15 +450,16 @@ pub struct CompiledTemplate {
 #[derive(Clone, Debug)]
 enum CompiledNode {
     Tile { kind: String, name: String, children: Vec<CompiledNode> },
-    Template { name: String, body: Vec<Node> },
+    Template { name: String, body: Arc<Vec<Node>> },
     Trait(CompiledTrait),
 }
 
 #[derive(Clone, Debug)]
 struct CompiledTrait {
-    name: String,
+    name: Arc<str>,
+    key: u64,
     value: Value,
-    expr: Option<Vec<Op>>,
+    expr: Option<Arc<[Op]>>,
     built_in_label: Option<String>,
 }
 
@@ -715,6 +729,9 @@ impl TraitPathCache {
     }
 }
 
+/// Tile names, each with its place in the file ([`Ui::name_paths`]).
+pub type Names = HashSet<String>;
+
 /// The menus' tile tree.
 #[derive(Default)]
 pub struct Ui {
@@ -837,7 +854,9 @@ pub struct Ui {
     pub game_strings_read: BTreeMap<String, bool>,
     /// What the game's own code last wrote to a tile's trait, for the writes it makes only
     /// when its value changes, so a script's value in between lasts (`Ui::write_changed`).
-    code_written: HashMap<(TileId, String), Value>,
+    /// Look up the borrowed name first. A list can repeat the same marker on hundreds
+    /// of tiles every frame. Keep the exact spelling, including for case aliases.
+    code_written: HashMap<String, IndexMap<TileId, Value>>,
     /// Traits seeded at menu build time before the first [`Ui::write_changed`] runs: maps
     /// `(tile, trait)` to the write serial of the seed so a startup script override written
     /// before the first frame is preserved when `write_changed` runs for the first time [design].
@@ -907,18 +926,24 @@ impl Ui {
         if !self.is_live(tile) {
             return;
         }
-        let key = (tile, name.to_string());
-        if self.code_written.get(&key) == Some(&v) {
+        if self.code_written.get(name).and_then(|rows| rows.get(&tile)) == Some(&v) {
             return;
         }
-        if let Some(seed_serial) = self.code_seeded.remove(&key) {
-            if self.trait_write_serial(tile, name) != Some(seed_serial) {
-                self.code_written.insert(key, v);
-                return;
-            }
+        let may_write = self.code_seeded.is_empty()
+            || self
+                .code_seeded
+                .remove(&(tile, name.to_string()))
+                .is_none_or(|serial| self.trait_write_serial(tile, name) == Some(serial));
+        if may_write {
+            self.set_trait(tile, name, v.clone());
         }
-        self.set_trait(tile, name, v.clone());
-        self.code_written.insert(key, v);
+        if let Some(rows) = self.code_written.get_mut(name) {
+            rows.insert(tile, v);
+        } else {
+            let mut rows = IndexMap::default();
+            rows.insert(tile, v);
+            self.code_written.insert(name.to_string(), rows);
+        }
     }
 
     /// The tile; for an id kept past its tile's unloading a dead tile (not `live`, no
@@ -1100,13 +1125,9 @@ impl Ui {
                 let mut s = String::with_capacity(p_path.len() + 1 + name.len());
                 s.push_str(p_path);
                 s.push('/');
-                for b in name.bytes() {
-                    s.push(b.to_ascii_lowercase() as char);
-                }
-                if !name.is_ascii() {
-                    s.truncate(p_path.len() + 1);
-                    s.push_str(&name.to_ascii_lowercase());
-                }
+                let start = s.len();
+                s.push_str(name);
+                s[start..].make_ascii_lowercase();
                 s
             }
             None => name.to_ascii_lowercase(),
@@ -1283,7 +1304,7 @@ impl Ui {
                     let node = uio_include(&entry.include);
                     let expanded = self.expand_includes(src, &[node], 0);
                     let slot = self.slot(owner).expect("a loaded tile");
-                    if let Some(nodes) = named_nodes(&mut self.tiles[slot].templates[tmpl_idx].body, tile_name) {
+                    if let Some(nodes) = named_nodes(Arc::make_mut(&mut self.tiles[slot].templates[tmpl_idx].body).as_mut_slice(), tile_name) {
                         nodes.extend(expanded);
                         self.bump_shape(owner);
                         self.uio.decisions[i].applied += 1;
@@ -1318,8 +1339,12 @@ impl Ui {
         None
     }
 
-    fn read_doc(&mut self, src: &dyn Source, path: &str) -> Option<xml::Doc> {
-        let mut doc = src.read_doc(path)?;
+    fn read_doc(&mut self, src: &dyn Source, path: &str) -> Option<Arc<xml::Doc>> {
+        // [design] A prepared document is shared, and copied only when a rule edits it.
+        let mut doc = match src.parsed_doc(path) {
+            Some(prepared) => prepared,
+            None => Arc::new(src.read_doc(path)?),
+        };
         for w in &doc.warnings {
             self.warnings.push(format!("{path}: {w}"));
         }
@@ -1332,6 +1357,7 @@ impl Ui {
             if !decision.enabled || !matches!(&decision.entry.target, crate::uio::Target::Prefab(p) if *p == norm(path)) {
                 continue;
             }
+            let doc = Arc::make_mut(&mut doc);
             let target = match &decision.entry.tile {
                 Some(name) => named_nodes(&mut doc.nodes, name),
                 None => untargeted_nodes(&mut doc.nodes),
@@ -1348,10 +1374,28 @@ impl Ui {
     /// Puts content into a tile: child tiles, templates, traits, and the content of
     /// included files where they are included.
     fn fill(&mut self, src: &dyn Source, tile: TileId, nodes: &[Node], depth: usize, origin: &Origin) {
+        self.fill_named(src, tile, nodes, depth, origin, None);
+    }
+
+    /// A name supplied by the caller replaces only the first direct tile's
+    /// name. Pass it to new_tile so the saved template never needs rewriting.
+    fn fill_named(&mut self, src: &dyn Source, tile: TileId, nodes: &[Node], depth: usize, origin: &Origin, mut first: Option<&str>) {
         for n in nodes {
             let Node::Element(e) = n else { continue };
             if is_tile(e) {
-                let child = self.new_tile(&e.name, e.attr("name").unwrap_or(""), Some(tile), origin.clone());
+                let name = first.take().or_else(|| e.attr("name")).unwrap_or("");
+                let child = self.new_tile(&e.name, name, Some(tile), origin.clone());
+                // Hint only for a freshly created child. Count direct element
+                // nodes, so formatting whitespace costs no extra slots. Bound
+                // the hint for wide lists of children and repeated properties.
+                if e.children.len() > 4 {
+                    let count = e.children.iter().take(64).filter(|n| matches!(n, Node::Element(_))).count();
+                    if count > 4 {
+                        let row = &mut self.tiles[child.index as usize];
+                        row.traits.reserve_exact(count);
+                        row.trait_hashes.reserve_exact(count);
+                    }
+                }
                 self.fill(src, child, &e.children, depth, origin);
             } else if e.is("template") {
                 let name = e.attr("name").unwrap_or("").to_string();
@@ -1359,7 +1403,7 @@ impl Ui {
                 let slot = self.slot(tile).expect("a loaded tile");
                 // Re-injecting an identical template is a no-op [design].
                 if !self.tiles[slot].templates.iter().any(|tp| tp.name.eq_ignore_ascii_case(&name) && nodes_same(&tp.body, &body, true)) {
-                    self.tiles[slot].templates.push(Template { name, body });
+                    self.tiles[slot].templates.push(Template { name, body: Arc::new(body) });
                     self.bump_shape(tile);
                 }
             } else if e.is("include") {
@@ -1434,6 +1478,18 @@ impl Ui {
     /// A trait element: a later one of the same name replaces the earlier [hypothesis:
     /// how the original treats a trait written twice is not known; includes that set a
     /// trait the including file set too depend on it].
+    fn decode_field(e: &Element, string: &dyn Fn(&str, bool) -> Option<String>, warn: &mut dyn FnMut(String)) -> (Value, Option<Vec<Op>>) {
+        let string_trait = e.is("string");
+        if expr::has_ops(e) {
+            (Value::default(), Some(expr::ops_of_with(&e.children, string, warn, string_trait)))
+        } else {
+            match expr::literal_arg(&e.children, string, string_trait) {
+                Arg::Const(value) => (value, None),
+                arg => (Value::default(), Some(vec![Op { kind: OpKind::Copy, arg }])),
+            }
+        }
+    }
+
     fn put_trait(&mut self, src: &dyn Source, tile: TileId, e: &Element) {
         let compiled = self.compile_trait(src, e);
         self.write_compiled_trait(tile, &compiled);
@@ -1449,15 +1505,7 @@ impl Ui {
             text
         };
         let mut warns = Vec::new();
-        let string_trait = e.is("string");
-        let (value, expr) = if expr::has_ops(e) {
-            (Value::default(), Some(expr::ops_of_with(&e.children, &string, &mut |w| warns.push(w), string_trait)))
-        } else {
-            match expr::literal_arg(&e.children, &string, string_trait) {
-                Arg::Const(value) => (value, None),
-                arg => (Value::default(), Some(vec![Op { kind: OpKind::Copy, arg }])),
-            }
-        };
+        let (value, expr) = Self::decode_field(e, &string, &mut |w| warns.push(w));
         let asked = asked.into_inner();
         let built_in_label = match asked.as_slice() {
             [(name, true)] if expr.is_none() && src.game_string_is_built_in(name) && src.game_string(name).is_some_and(|t| t.trim() == value.text().trim()) => Some(name.clone()),
@@ -1469,15 +1517,17 @@ impl Ui {
         for w in warns {
             self.warnings.push(format!("<{}>: {w}", e.name));
         }
-        CompiledTrait { name: e.name.clone(), value, expr, built_in_label }
+        CompiledTrait { key: trait_key(&e.name), name: Arc::from(e.name.as_str()), value, expr: expr.map(Arc::from), built_in_label }
     }
 
-    fn write_compiled_trait(&mut self, tile: TileId, compiled: &CompiledTrait) {
-        let name = &compiled.name;
-        let value = compiled.value.clone();
-        let expr = compiled.expr.clone();
-        let built_in_label = compiled.built_in_label.clone();
-        let existing = self.tile(tile).trait_index(name);
+    fn write_compiled_trait(&mut self, tile: TileId, c: &CompiledTrait) {
+        self.set_xml_field(tile, c.name.clone(), c.key, c.value.clone(), c.expr.clone(), c.built_in_label.clone());
+    }
+
+    fn set_xml_field(
+        &mut self, tile: TileId, name: Arc<str>, key: u64, value: Value, expr: Option<Arc<[Op]>>, built_in_label: Option<String>,
+    ) {
+        let existing = self.tile(tile).trait_index_hashed(&name, key);
         let write_serial = self.next_write_serial();
         let slot = self.slot(tile).expect("a loaded tile");
         if let Some(k) = existing {
@@ -1491,15 +1541,15 @@ impl Ui {
                     self.gen += 1;
                     let gen = self.gen;
                     let old = &mut self.tiles[slot].traits[k];
-                    old.name = name.clone();
+                    old.name = name;
                     old.value = Value::default();
                     old.expr = Some(ops);
                     old.changed = gen;
                     old.write_serial = write_serial;
                     old.evaluated = 0;
                     old.built_in_label = built_in_label;
-                    old.sources.clear();
-                    old.struct_deps.clear();
+                    old.sources = Box::default();
+                    old.struct_deps = Box::default();
                     old.seen_valid = false;
                     self.tiles[slot].mark_expr_trait(k as u32);
                     self.value_gen += 1;
@@ -1509,14 +1559,14 @@ impl Ui {
                 None => {
                     let differs = value.differs(&self.tiles[slot].traits[k].value);
                     let old = &mut self.tiles[slot].traits[k];
-                    old.name = name.clone();
+                    old.name = name;
                     old.value = value;
                     old.expr = None;
                     old.write_serial = write_serial;
                     old.evaluated = 0;
                     old.built_in_label = built_in_label;
-                    old.sources.clear();
-                    old.struct_deps.clear();
+                    old.sources = Box::default();
+                    old.struct_deps = Box::default();
                     old.seen_valid = false;
                     self.tiles[slot].unmark_expr_trait(k as u32);
                     if differs {
@@ -1532,9 +1582,9 @@ impl Ui {
             None => {
                 self.gen += 1;
                 let gen = self.gen;
-                let key = trait_key(name);
                 let has_expr = expr.is_some();
-                let mut new = Trait::new(name.clone(), value, expr, gen);
+                let is_childcount = name.eq_ignore_ascii_case("childcount");
+                let mut new = Trait::new(name, value, expr, gen);
                 new.write_serial = write_serial;
                 new.built_in_label = built_in_label;
                 let idx = self.tiles[slot].traits.len() as u32;
@@ -1544,7 +1594,7 @@ impl Ui {
                     self.tiles[slot].expr_traits.push(idx);
                 }
                 self.tiles[slot].traits_shape += 1;
-                if name.eq_ignore_ascii_case("childcount") {
+                if is_childcount {
                     self.tiles[slot].explicit_childcount = true;
                 }
                 self.dirty = true;
@@ -1557,6 +1607,41 @@ impl Ui {
     /// nothing for an id whose tile is already unloaded.
     #[track_caller]
     pub fn unload_tile(&mut self, id: TileId) {
+        let mut gone = Vec::new();
+        self.remove_subtree(id, false, &mut Vec::new(), &mut gone, &mut Vec::new());
+        self.forget_tile_writes(gone);
+    }
+
+    /// Remove rows in caller order. For siblings, defer the stable compaction
+    /// and writer cleanup until all the slots have been retired. During that
+    /// loop each subtree is reached by its own ID, never by the parent's list.
+    #[track_caller]
+    pub fn unload_rows(&mut self, ids: &[TileId]) {
+        let Some(&first) = ids.first() else { return };
+        let Some(parent) = self.slot(first).and_then(|i| self.tiles[i].parent)
+            .filter(|&p| ids.iter().all(|&id| self.slot(id).is_some_and(|i| self.tiles[i].parent == Some(p)))) else {
+            for &id in ids {
+                self.unload_tile(id);
+            }
+            return;
+        };
+        let mut stack = Vec::new();
+        let mut gone = Vec::new();
+        let mut names = Vec::new();
+        for &id in ids {
+            self.remove_subtree(id, true, &mut stack, &mut gone, &mut names);
+        }
+        // Only the slots just freed can have changed generation. There are
+        // no intervening allocations and surviving siblings keep their order.
+        if let Some(i) = self.slot(parent) {
+            let generations = &self.slot_gens;
+            self.tiles[i].children.retain(|t| generations[t.index as usize] == t.gen);
+        }
+        self.forget_tile_writes(gone);
+    }
+
+    #[track_caller]
+    fn remove_subtree(&mut self, id: TileId, siblings: bool, stack: &mut Vec<TileId>, gone: &mut Vec<TileId>, gone_name_keys: &mut Vec<u64>) {
         self.entered("unload_tile");
         if !self.is_live(id) {
             return;
@@ -1565,9 +1650,9 @@ impl Ui {
         let parent = self.tile(id).parent;
         let root_key = name_key(&self.tile(id).name);
         // Counted off while the tiles are all there: a tile's root is found through them.
-        let mut stack = vec![id];
-        let mut gone = Vec::new();
-        let mut gone_name_keys = Vec::new();
+        let first = gone.len();
+        stack.push(id);
+        gone_name_keys.clear();
         while let Some(t) = stack.pop() {
             if self.is_mod_added(t) {
                 self.count_mod_tile(t, false);
@@ -1582,10 +1667,17 @@ impl Ui {
             self.gen += 1;
             let changed = self.gen;
             if let Some(p_slot) = self.slot(p) {
-                self.tiles[p_slot].children.retain(|&c| c != id);
+                // Each live child was appended once at creation. Preserve the
+                // other siblings' order without testing each one after the match.
+                if !siblings {
+                    let children = &mut self.tiles[p_slot].children;
+                    if let Some(i) = children.iter().position(|&c| c == id) {
+                        children.remove(i);
+                    }
+                }
                 self.tiles[p_slot].children_changed = changed;
             }
-            self.invalidate_root_descendants(root, &gone_name_keys);
+            self.invalidate_root_descendants(root, gone_name_keys);
         } else {
             self.roots.retain(|&r| r != id);
             self.root_names.remove(&id);
@@ -1598,25 +1690,41 @@ impl Ui {
         // Readers elsewhere stay listed under the gone tiles' traits until they are worked
         // out again; a rebuild would drop those entries.
         self.index_has_stale = true;
-        for &t in &gone {
-            if !self.tile(t).expr_traits.is_empty() {
-                for k in self.tile(t).expr_traits.clone() {
-                    self.forget_expression(t, k);
-                }
-            }
+        for &t in &gone[first..] {
             let i = t.index as usize;
+            // The tile is being discarded. Its expression indices can move out.
+            for k in std::mem::take(&mut self.tiles[i].expr_traits) {
+                self.forget_expression(t, k);
+            }
             self.tiles[i] = Tile::dead();
             self.slot_gens[i] = self.slot_gens[i].wrapping_add(1);
             self.free.push(Reverse(t.index));
+        }
+        self.gen += 1;
+    }
+
+    fn forget_tile_writes(&mut self, gone: Vec<TileId>) {
+        if gone.is_empty() {
+            return;
         }
         // Forget what was kept by the tiles' ids, so nothing grows as menus open and close.
         if !self.uio_tiles.is_empty() || !self.code_written.is_empty() || !self.code_seeded.is_empty() {
             let gone: IndexSet<TileId> = gone.into_iter().collect();
             self.uio_tiles.retain(|t| !gone.contains(t));
-            self.code_written.retain(|(t, _), _| !gone.contains(t));
+            self.code_written.retain(|_, rows| {
+                // Removing one list row should visit its few children, not every
+                // surviving row. Still scan once when unloading a whole menu.
+                if gone.len() < rows.len() {
+                    for t in &gone {
+                        rows.remove(t);
+                    }
+                } else {
+                    rows.retain(|t, _| !gone.contains(t));
+                }
+                !rows.is_empty()
+            });
             self.code_seeded.retain(|(t, _), _| !gone.contains(t));
         }
-        self.gen += 1;
     }
 
     // ---- paths ----------------------------------------------------------------------
@@ -2111,8 +2219,8 @@ impl Ui {
         self.forget_expression(t, k as u32);
         let tr = &mut self.tiles[slot].traits[k];
         tr.expr = None;
-        tr.sources.clear();
-        tr.struct_deps.clear();
+        tr.sources = Box::default();
+        tr.struct_deps = Box::default();
         tr.seen_valid = false;
         self.tiles[slot].unmark_expr_trait(k as u32);
         let key = (t.index, k as u32);
@@ -2176,7 +2284,7 @@ impl Ui {
             Some(k) => k,
             None => {
                 let slot = self.slot(tile).expect("a loaded tile");
-                self.tiles[slot].traits.push(Trait::new(name.to_string(), Value::default(), None, 0));
+                self.tiles[slot].traits.push(Trait::new(Arc::from(name), Value::default(), None, 0));
                 self.tiles[slot].push_trait_hash(trait_key(name));
                 self.tiles[slot].traits_shape += 1;
                 if name.eq_ignore_ascii_case("childcount") {
@@ -2195,7 +2303,7 @@ impl Ui {
     /// [`Ui::update`]; until then the trait keeps the value it had [design]. Nothing for an
     /// id whose tile is unloaded.
     #[track_caller]
-    pub fn set_trait_expr(&mut self, tile: TileId, name: &str, ops: Vec<crate::expr::Op>) {
+    pub fn set_trait_expr(&mut self, tile: TileId, name: &str, ops: impl Into<Arc<[Op]>>) {
         self.entered("set_trait_expr");
         if !self.is_live(tile) {
             return;
@@ -2207,13 +2315,13 @@ impl Ui {
         let slot = self.slot(tile).expect("a loaded tile");
         self.forget_expression(tile, k as u32);
         let tr = &mut self.tiles[slot].traits[k];
-        tr.expr = Some(ops);
+        tr.expr = Some(ops.into());
         tr.changed = gen;
         tr.write_serial = write_serial;
         tr.evaluated = 0;
         tr.built_in_label = None;
-        tr.sources.clear();
-        tr.struct_deps.clear();
+        tr.sources = Box::default();
+        tr.struct_deps = Box::default();
         tr.seen_valid = false;
         self.tiles[slot].mark_expr_trait(k as u32);
         self.value_gen += 1;
@@ -2447,7 +2555,8 @@ impl Ui {
     fn drop_removed_source(&mut self, tile: TileId, k32: u32, id: usize, index: usize) {
         let tr = &mut self.tiles[id].traits[index];
         let mut read = false;
-        tr.sources.retain_mut(|source| {
+        let mut sources = std::mem::take(&mut tr.sources).into_vec();
+        sources.retain_mut(|source| {
             if source.0 != tile {
                 return true;
             }
@@ -2460,6 +2569,7 @@ impl Ui {
             }
             true
         });
+        tr.sources = sources.into_boxed_slice();
         if read {
             tr.evaluated = 0;
             let index = index as u32;
@@ -2539,12 +2649,15 @@ impl Ui {
         self.add_template_under(src, parent, template, name, origin)
     }
 
-    fn template_body(&self, parent: TileId, template: &str) -> Option<Vec<Node>> {
+    fn template_body(&self, parent: TileId, template: &str) -> Option<Arc<Vec<Node>>> {
+        if !self.is_live(parent) {
+            return None;
+        }
         let mut look = Some(parent);
         loop {
             let t = look?;
             if let Some(tp) = self.tile(t).templates.iter().find(|tp| tp.name.eq_ignore_ascii_case(template)) {
-                return Some(tp.body.clone());
+                return Some(Arc::clone(&tp.body));
             }
             look = self.tile(t).parent;
         }
@@ -2597,7 +2710,7 @@ impl Ui {
                 if nodes_include(&body) {
                     return None;
                 }
-                out.push(CompiledNode::Template { name, body });
+                out.push(CompiledNode::Template { name, body: Arc::new(body) });
             } else if e.is("include") {
                 return None;
             } else {
@@ -2628,21 +2741,9 @@ impl Ui {
     }
 
     fn add_template_under(&mut self, src: &dyn Source, parent: TileId, template: &str, name: Option<&str>, origin: Origin) -> Option<TileId> {
-        if !self.is_live(parent) {
-            return None;
-        }
-        let mut body = self.template_body(parent, template)?;
-        if let Some(n) = name {
-            if let Some(Node::Element(first)) = body.iter_mut().find(|node| matches!(node, Node::Element(e) if is_tile(e))) {
-                if let Some((_, val)) = first.attrs.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case("name")) {
-                    *val = n.to_string();
-                } else {
-                    first.attrs.push(("name".into(), n.to_string()));
-                }
-            }
-        }
+        let body = self.template_body(parent, template)?;
         let before = self.tile(parent).children.len();
-        self.fill(src, parent, &body, 0, &origin);
+        self.fill_named(src, parent, &body, 0, &origin, name);
         let made = *self.tile(parent).children.get(before)?;
         Some(made)
     }
@@ -2681,7 +2782,7 @@ impl Ui {
     /// `root`, itself included: what a menu file's tiles are called when one source builds
     /// them, to tell a loose replacement's own tiles from the archived file's
     /// (menu-xml.md §7).
-    pub fn name_paths(&self, root: TileId) -> HashSet<String> {
+    pub fn name_paths(&self, root: TileId) -> Names {
         let mut out = HashSet::new();
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
@@ -2697,7 +2798,7 @@ impl Ui {
     /// [design] [`Ui::name_paths`] of the menu file at `path` as `src` builds it alone, in
     /// a tree of its own (`None` when the file cannot be read): the vanilla names a loose
     /// replacement is compared against.
-    pub fn file_name_paths(src: &dyn Source, path: &str) -> Option<HashSet<String>> {
+    pub fn file_name_paths(src: &dyn Source, path: &str) -> Option<Names> {
         let mut ui = Ui::new();
         let root = ui.load_menu(src, path).ok()?;
         Some(ui.name_paths(root))
@@ -2706,7 +2807,7 @@ impl Ui {
     /// [design] [`Ui::file_name_paths`] of the archived copy of the menu file at `path`
     /// ([`Archived`]), also under a loose replacement: the names [`Ui::mod_tile_drawn`]
     /// compares a loose file's tiles with (#975). `None` when no archive has the file.
-    pub fn archived_name_paths(src: &dyn Source, path: &str) -> Option<HashSet<String>> {
+    pub fn archived_name_paths(src: &dyn Source, path: &str) -> Option<Names> {
         Ui::file_name_paths(&Archived(src), path)
     }
 
@@ -2716,7 +2817,7 @@ impl Ui {
     /// includes) only when `vanilla` holds the archived file's names
     /// ([`Ui::file_name_paths`]) and not this tile's name path. Without the vanilla names no
     /// `File` tile is drawn, except a loose UIO include and its file descendants [design].
-    pub fn mod_tile_drawn(&self, id: TileId, vanilla: Option<&HashSet<String>>) -> bool {
+    pub fn mod_tile_drawn(&self, id: TileId, vanilla: Option<&Names>) -> bool {
         match &self.tile(id).origin {
             Origin::Code => false,
             Origin::Injected | Origin::Template => true,
@@ -2939,16 +3040,16 @@ impl Ui {
             self.tiles[r].root_evaluated = true;
         }
         let tr = &self.tiles[id].traits[k];
-        let sources_changed = tr.sources != *sources;
-        let bindings_changed = sources_changed || tr.struct_deps != *struct_deps;
+        let sources_changed = tr.sources.as_ref() != sources.as_slice();
+        let bindings_changed = sources_changed || tr.struct_deps.as_ref() != struct_deps.as_slice();
         if bindings_changed {
             self.forget_expression(tid, k as u32);
         }
         let tr = &mut self.tiles[id].traits[k];
         if sources_changed {
-            tr.sources.clone_from(sources);
+            remember_inputs(&mut tr.sources, sources);
         }
-        tr.struct_deps.clone_from(struct_deps);
+        remember_inputs(&mut tr.struct_deps, struct_deps);
         let seen_valid = tr.seen_valid;
         tr.seen_valid = true;
         tr.seen_root_shape = root_shape;
@@ -3008,6 +3109,7 @@ impl Ui {
         }
         self.queue_structural_changes();
         let mut next_wave = std::mem::take(&mut self.dirty_exprs);
+        let mut initial = Vec::new();
         let mut current: BinaryHeap<Reverse<(u32, u32)>> = BinaryHeap::new();
         let roots_shape = self.roots_shape;
         for _ in 0..MAX_PASSES {
@@ -3020,10 +3122,22 @@ impl Ui {
                     }));
                 }
             }
-            current.extend(next_wave.drain(..).map(Reverse));
+            // Most row inserts already arrive in slot order. Sort these once and
+            // merge in the dependencies discovered during the pass, always taking
+            // the earliest slot. A dependency behind the cursor waits as before.
+            initial.clear();
+            std::mem::swap(&mut initial, &mut next_wave);
+            initial.sort_unstable();
+            let mut pending = initial.iter().copied().peekable();
             let mut this_pass = 0;
             let mut last = None;
-            while let Some(Reverse((id, k))) = current.pop() {
+            loop {
+                let (id, k) = match (pending.peek(), current.peek()) {
+                    (None, None) => break,
+                    (Some(a), Some(Reverse(b))) if a <= b => pending.next().unwrap(),
+                    (_, Some(_)) => current.pop().unwrap().0,
+                    (Some(_), None) => pending.next().unwrap(),
+                };
                 if last == Some((id, k)) {
                     continue;
                 }
@@ -3040,6 +3154,10 @@ impl Ui {
                         }
                     }
                 }
+            }
+            if next_wave.is_empty() && next_wave.capacity() < initial.capacity() {
+                initial.clear();
+                std::mem::swap(&mut initial, &mut next_wave);
             }
             changed += this_pass;
             if this_pass == 0 {
@@ -3353,6 +3471,93 @@ impl Ui {
     }
 }
 
+/// A single list refresh can create hundreds of copies of the same code row.
+/// Cache only the immutable XML work. Tile IDs, expression evaluation, writes
+/// and the live parent lookup still belong to each individual instance.
+#[derive(Default)]
+pub struct CodeRows(Option<RowTemplate>);
+
+struct RowTemplate {
+    xml: Arc<Vec<Node>>,
+    parts: Option<Vec<RowPart>>,
+}
+
+enum RowPart {
+    Dynamic(Box<Element>),
+    Child { kind: String, name: String, fields: usize, children: Vec<RowPart> },
+    Field { name: Arc<str>, key: u64, value: Value, expr: Option<Arc<[Op]>> },
+}
+
+impl RowPart {
+    fn read(nodes: &[Node]) -> Option<Vec<Self>> {
+        let mut parts = Vec::new();
+        for node in nodes {
+            let Node::Element(e) = node else { continue };
+            if is_tile(e) {
+                let children = Self::read(&e.children)?;
+                let fields = e.children.iter().take(64).filter(|n| matches!(n, Node::Element(_))).count();
+                parts.push(Self::Child {
+                    kind: e.name.clone(), name: e.attr("name").unwrap_or("").to_owned(), fields, children,
+                });
+            } else if e.is("include") || e.is("template") {
+                return None;
+            } else {
+                // A game string lookup (even a miss) or warning is observable.
+                // Let the ordinary loader perform it on every instance.
+                let dynamic = std::cell::Cell::new(false);
+                let (value, expr) = Ui::decode_field(e, &|_, _| { dynamic.set(true); None }, &mut |_| dynamic.set(true));
+                if dynamic.get() {
+                    parts.push(Self::Dynamic(Box::new(e.clone())));
+                    continue;
+                }
+                parts.push(Self::Field { name: Arc::from(e.name.as_str()), key: trait_key(&e.name), value, expr: expr.map(Arc::from) });
+            }
+        }
+        Some(parts)
+    }
+
+    fn write(parts: &[Self], ui: &mut Ui, parent: TileId, mut first: Option<&str>) {
+        for part in parts {
+            match part {
+                Self::Dynamic(e) => ui.put_trait(&MemSource::default(), parent, e),
+                Self::Field { name, key, value, expr } => {
+                    ui.set_xml_field(parent, Arc::clone(name), *key, value.clone(), expr.clone(), None);
+                }
+                Self::Child { kind, name, fields, children } => {
+                    let child = ui.new_tile(kind, first.take().unwrap_or(name), Some(parent), Origin::Code);
+                    if *fields > 4 {
+                        let row = &mut ui.tiles[child.index as usize];
+                        row.traits.reserve_exact(*fields);
+                        row.trait_hashes.reserve_exact(*fields);
+                    }
+                    Self::write(children, ui, child, None);
+                }
+            }
+        }
+    }
+}
+
+impl CodeRows {
+    /// Like Ui::add_code_tile_from_template_under with an empty MemSource.
+    /// Retaining the actual Arc makes a template edit detach before writing.
+    #[track_caller]
+    pub fn add(&mut self, ui: &mut Ui, parent: TileId, template: &str, name: &str) -> Option<TileId> {
+        ui.entered("add_code_tile_from_template_under");
+        let xml = ui.template_body(parent, template)?;
+        if self.0.as_ref().is_none_or(|r| !Arc::ptr_eq(&xml, &r.xml)) {
+            let parts = RowPart::read(&xml);
+            self.0 = Some(RowTemplate { xml: Arc::clone(&xml), parts });
+        }
+        let before = ui.tile(parent).children.len();
+        if let Some(parts) = self.0.as_ref().and_then(|r| r.parts.as_deref()) {
+            RowPart::write(parts, ui, parent, Some(name));
+        } else {
+            ui.fill_named(&MemSource::default(), parent, &xml, 0, &Origin::Code, Some(name));
+        }
+        ui.tile(parent).children.get(before).copied()
+    }
+}
+
 fn is_tile(e: &Element) -> bool {
     TILE_KINDS.iter().any(|k| e.is(k))
 }
@@ -3637,6 +3842,64 @@ mod trait_hash_and_expr_index_tests;
 mod remove_trait_index_tests;
 
 #[cfg(test)]
+mod batch_unload_tests {
+    use super::*;
+
+    #[test]
+    fn removing_rows_preserves_survivors_writes_and_slot_reuse() {
+        let mut ui = Ui::new();
+        let list = ui.screen();
+        let first = ui.new_tile("rect", "before", Some(list), Origin::Code);
+        let rows: Vec<_> = (0..96).map(|_| ui.new_tile("rect", "row", Some(list), Origin::Code)).collect();
+        let end = ui.new_tile("rect", "after", Some(list), Origin::Code);
+        let children: Vec<_> = rows.iter().map(|&r| ui.new_tile("text", "label", Some(r), Origin::Injected)).collect();
+        for (&r, &child) in rows.iter().zip(&children) {
+            ui.write_changed(r, "listindex", Value::Num(7.0));
+            ui.seed_code_trait(child, "alpha", Value::Num(1.0));
+        }
+        let serial = ui.trait_write_serial(rows[1], "listindex");
+        let before = (ui.gen, ui.shape, ui.value_gen);
+        let mut remove: Vec<_> = rows.iter().copied().step_by(2).rev().collect();
+        remove.push(rows[0]);
+        ui.unload_rows(&remove);
+        let kept = [first].into_iter().chain(rows.iter().copied().skip(1).step_by(2)).chain([end]).collect::<Vec<_>>();
+        assert_eq!(ui.tile(list).children, kept);
+        assert_eq!((ui.gen, ui.shape, ui.value_gen), (before.0 + 96, before.1 + 48, before.2 + 48));
+        assert_eq!(ui.trait_write_serial(rows[1], "listindex"), serial);
+        assert_eq!(ui.code_written["listindex"].len(), 48);
+        assert_eq!(ui.code_seeded.len(), 48);
+        assert_eq!(ui.mod_tiles.get(&list), Some(&48));
+        for (i, &child) in children.iter().enumerate() {
+            assert_eq!(ui.is_live(child), i % 2 == 1);
+        }
+        let replacement = ui.new_tile("rect", "row", Some(list), Origin::Code);
+        assert_eq!(replacement.index, rows[0].index);
+        assert_ne!(replacement.gen, rows[0].gen);
+        ui.unload_rows(&[rows[0], rows[1], end]);
+        assert!(ui.is_live(replacement));
+        assert!(!ui.is_live(rows[1]));
+        assert!(!ui.is_live(end));
+    }
+
+    #[test]
+    fn mixed_parents_use_the_same_order_as_individual_unloads() {
+        let mut ui = Ui::new();
+        let root = ui.screen();
+        let a = ui.new_tile("rect", "A", Some(root), Origin::Code);
+        let b = ui.new_tile("rect", "B", Some(root), Origin::Code);
+        let left = ui.new_tile("rect", "Left", Some(a), Origin::Code);
+        let right = ui.new_tile("rect", "Right", Some(b), Origin::Code);
+        ui.unload_rows(&[]);
+        let before = ui.shape();
+        ui.unload_rows(&[a, right, left, a]);
+        assert_eq!(ui.shape(), before + 2);
+        assert_eq!(ui.tile(root).children, [b]);
+        assert!(ui.tile(b).children.is_empty());
+        assert!(!ui.is_live(left));
+    }
+}
+
+#[cfg(test)]
 mod write_serial_tests {
     use super::*;
 
@@ -3669,6 +3932,25 @@ mod write_serial_tests {
         assert_eq!(ui.trait_write_serial(screen, "y"), None);
         assert_eq!(ui.last_write_serial, u64::MAX);
     }
+    #[test]
+    fn changed_only_writes_keep_their_exact_spelling_and_respect_seed_overrides() {
+        let mut ui = Ui::new();
+        let tile = ui.screen();
+        ui.seed_code_trait(tile, "_mark", Value::Num(1.0));
+        ui.set_trait(tile, "_mark", Value::Num(9.0));
+        let script = ui.trait_write_serial(tile, "_mark");
+        ui.write_changed(tile, "_mark", Value::Num(1.0));
+        ui.write_changed(tile, "_mark", Value::Num(1.0));
+        assert_eq!(ui.trait_write_serial(tile, "_mark"), script);
+        assert_eq!(ui.tile(tile).get("_mark"), Some(&Value::Num(9.0)));
+        ui.write_changed(tile, "_Mark", Value::Num(1.0));
+        assert_ne!(ui.trait_write_serial(tile, "_mark"), script);
+        assert_eq!(ui.tile(tile).get("_mark"), Some(&Value::Num(1.0)));
+        ui.set_trait(tile, "_mark", Value::Num(7.0));
+        ui.write_changed(tile, "_mark", Value::Num(1.0));
+        assert_eq!(ui.tile(tile).get("_mark"), Some(&Value::Num(7.0)));
+    }
+
     #[test]
     fn conditional_batch_rejects_an_equal_external_writer_without_partial_values() {
         let mut ui=Ui::new();let tile=ui.screen();

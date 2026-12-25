@@ -28,7 +28,7 @@ use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use fnv_sim::FormId;
 use fnv_util::words::tr;
 use nvf_assets::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::f32::consts::PI;
 
 /// A big moment of a game.
@@ -440,9 +440,33 @@ fn aid_items(v: &str) -> Vec<(f32, Highlight)> {
 
 pub struct FlourishPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct FlourishPokerSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct FlourishShowSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct FlourishAnimateSet;
+
 impl Plugin for FlourishPlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<Flourish>().add_systems(Update, (test_aid, poker_wins, show, animate).chain().after(PlaySet::Ui));
+        app.add_message::<Flourish>().add_systems(
+            Update,
+            (
+                poker_wins.in_set(FlourishPokerSet),
+                show.in_set(FlourishShowSet),
+                animate.in_set(FlourishAnimateSet),
+            )
+                .chain()
+                .after(PlaySet::Ui),
+        );
+        nvf_assets::gate_set(app, Update, FlourishPokerSet, |p: Option<Res<crate::poker::PokerScreen>>| p.is_some_and(|p| p.0.is_some()));
+        nvf_assets::gate_set(app, Update, FlourishShowSet, |m: Res<Messages<Flourish>>| !m.is_empty());
+        nvf_assets::gate_set(app, Update, FlourishAnimateSet, |q: Query<(), With<Stamp>>| !q.is_empty());
+        if !nvf_assets::gate_idle_systems() || std::env::var_os("NVF_PLAY_TEST_FLOURISH").is_some() {
+            app.add_systems(Update, test_aid.before(show).after(PlaySet::Ui));
+        }
     }
 }
 

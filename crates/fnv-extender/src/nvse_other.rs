@@ -589,18 +589,23 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             yes(locked.iter().zip(which).any(|(l, w)| *l && w))
         }
         // [documented: GetHotkeyItem; SetHotkeyItem, an item the player carries;
-        // ClearHotkey] hotkeys 1–8 [hypothesis: NVForever has no hotkey wheel yet; these
-        // keep the table].
+        // ClearHotkey] hotkeys 1–8 (bridged both ways to `nvf_play::hotkeys::Hotkeys`).
         "gethotkeyitem" | "sethotkeyitem" | "clearhotkey" => {
             let Some(k) = usize::try_from(num(args, 0, 0.0) as i64 - 1).ok().filter(|&k| k < 8) else { return Some(Ok(zero)) };
             match name {
                 "gethotkeyitem" => return Some(Ok(XVal::Ref(g.other.hotkeys[k].map_or(0, |f| f.0)))),
-                "clearhotkey" => g.other.hotkeys[k] = None,
+                "clearhotkey" => {
+                    g.other.hotkeys[k] = None;
+                    g.other.lutana.lu2.hotkey_data[k] = None;
+                    g.other.hotkeys_rev = g.other.hotkeys_rev.wrapping_add(1).max(1);
+                }
                 _ => {
                     let item = form(args, 1).map(|f| base(g, f));
                     let carried = item.is_some_and(|i| g.world.inventory_mut(FormId::PLAYER_REF).is_ok_and(|inv| inv.count(i) > 0));
                     if carried {
                         g.other.hotkeys[k] = item;
+                        g.other.lutana.lu2.hotkey_data[k] = None;
+                        g.other.hotkeys_rev = g.other.hotkeys_rev.wrapping_add(1).max(1);
                     }
                 }
             }

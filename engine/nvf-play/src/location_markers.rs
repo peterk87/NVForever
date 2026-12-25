@@ -73,13 +73,33 @@ impl Plugin for LocationMarkersPlugin {
         app.init_resource::<LocationMarkers>()
             .init_gizmo_group::<MarkerGizmos>()
             .add_systems(Startup, through_walls)
-            .add_systems(PostUpdate, (labels, draw).chain().before(bevy::transform::TransformSystems::Propagate));
+            .add_systems(
+                PostUpdate,
+                (labels.in_set(MarkerLabelsSet), draw.in_set(MarkerDrawSet))
+                    .chain()
+                    .before(bevy::transform::TransformSystems::Propagate),
+            );
+        nvf_assets::gate_set(app, PostUpdate, MarkerLabelsSet, resource_changed::<LocationMarkers>);
+        nvf_assets::gate_set(app, PostUpdate, MarkerDrawSet, has_markers);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MarkerLabelsSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MarkerDrawSet;
+
+fn has_markers(markers: Res<LocationMarkers>) -> bool {
+    !markers.0.is_empty()
 }
 
 fn through_walls(mut store: ResMut<GizmoConfigStore>) {
     let (config, _) = store.config_mut::<MarkerGizmos>();
     config.depth_bias = -1.0;
+    if nvf_assets::gate_idle_systems() {
+        config.enabled = false;
+    }
 }
 
 fn colour(m: &LocationMarker) -> Color {
@@ -88,9 +108,14 @@ fn colour(m: &LocationMarker) -> Color {
 }
 
 /// One label per marker, made again when the markers change.
-fn labels(markers: Res<LocationMarkers>, mut commands: Commands, old: Query<Entity, With<MarkerLabel>>) {
+fn labels(markers: Res<LocationMarkers>, mut commands: Commands, old: Query<Entity, With<MarkerLabel>>, mut store: Option<ResMut<GizmoConfigStore>>) {
     if !markers.is_changed() {
         return;
+    }
+    if nvf_assets::gate_idle_systems() {
+        if let Some(ref mut store) = store {
+            store.config_mut::<MarkerGizmos>().0.enabled = !markers.0.is_empty();
+        }
     }
     for e in &old {
         commands.entity(e).despawn();

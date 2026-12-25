@@ -73,7 +73,7 @@ use fnv_game::vats::{pick_helper, Helper, HitPerks};
 use fnv_game::actor_values::ACTION_POINTS;
 use fnv_phys::{layers, Filter, Owner};
 use fnv_sim::FormId;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 use crate::activate::HudMessage;
 use crate::bindings::{Control, ControlInput};
@@ -3223,7 +3223,7 @@ fn classic_targets_for(
     // Non-actor Classic VATS targets (non-melee weapons): live armed mines, `VATS Targetable`
     // destructibles, live thrown grenades, and tweak-allowed projectiles in flight.
     if !to_body {
-        let mut seen_objects = std::collections::HashSet::new();
+        let mut seen_objects = bevy::platform::collections::HashSet::new();
         if let Some(mines) = mines {
             for (id, pos) in mines.live_entries() {
                 if !sim.present(id.0) || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.extra.get(&id).is_some_and(|e| e.destroyed)) {
@@ -3287,7 +3287,7 @@ fn classic_targets_for(
                 }
             }
         }
-        let mut seen_proj = std::collections::HashSet::new();
+        let mut seen_proj = bevy::platform::collections::HashSet::new();
         for g in combat.live_grenades() {
             let centre = crate::combat::distance(eye, g.at);
             if !(1.0..=reach).contains(&centre) {
@@ -5646,6 +5646,16 @@ pub struct VatsReadKeys;
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VatsUpdate;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct VatsDrawSet;
+
+fn vats_drawn(vats: Res<VatsMode>, mut was: Local<bool>) -> bool {
+    let on = vats.phase != Phase::Off;
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 /// The controller buttons the classic style's target screen reads as its own in
 /// [`read_keys`], whatever the game's controls are bound to [documented: vats_menu.xml,
 /// `_xbox_button`: A accepts, B returns, Y is the special attack; the right trigger
@@ -5711,8 +5721,9 @@ impl Plugin for VatsModePlugin {
             .add_systems(Update, read_keys.in_set(VatsReadKeys).in_set(crate::player::MoveStep::Vats).after(crate::control::enforce_locks).after(crate::player::encumbered_walks))
             .add_systems(Update, update.in_set(PlaySet::Activation).in_set(VatsUpdate).after(crate::activate::activate).before(crate::combat::CombatSteps).before(crate::combat::fire))
             .add_systems(Update, (realtime::frame, realtime::hold_b).chain().in_set(PlaySet::Activation).after(VatsUpdate).before(crate::combat::CombatSteps).before(crate::combat::fire))
-            .add_systems(Update, (draw_marks, draw_labels, draw_previews.after(crate::tiles::vats_menu::write_system)).after(PlaySet::Activation))
-            .add_systems(Last, report);
+            .add_systems(Update, (draw_marks, draw_labels, draw_previews.after(crate::tiles::vats_menu::write_system)).after(PlaySet::Activation).in_set(VatsDrawSet))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
+        nvf_assets::gate_set(app, Update, VatsDrawSet, vats_drawn);
     }
 }
 

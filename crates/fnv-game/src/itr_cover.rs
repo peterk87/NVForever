@@ -5,7 +5,7 @@ use fnv_nav::record::{
     read_navm_mapped, tri_flags, NavMeshRecord, NAVM_INITIALLY_DISABLED, RECORD_DELETED,
 };
 use fnv_sim::FormId;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use crate::game::Game;
@@ -74,7 +74,7 @@ struct Mesh {
 }
 
 impl CoverMeshes {
-    pub fn build(source: &CoverMeshSource, sigs: &HashMap<FormId, [u8; 4]>) -> Self {
+    pub fn build(source: &CoverMeshSource, sigs: &fnv_sim::form::FormMap<[u8; 4]>) -> Self {
         let mut cells: BTreeMap<FormId, Vec<Mesh>> = BTreeMap::new();
         for raw in &source.raw {
             let mut cell = None;

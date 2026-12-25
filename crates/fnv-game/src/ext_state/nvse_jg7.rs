@@ -1,6 +1,7 @@
 //! What `nvse_jg7` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::FormMap;
 use crate::game::Game;
 use std::collections::BTreeSet;
 use fnv_sim::FormId;
@@ -80,7 +81,7 @@ pub struct Jg7State {
     pub cinematic: Vec<CinematicText>,
     pub objectives: Vec<ObjectiveText>,
     /// SetCustomMapMarkerIcon's paths, by map marker reference.
-    pub marker_icons: HashMap<FormId, String>,
+    pub marker_icons: FormMap<String>,
     pub requests: Vec<Request>,
 }
 

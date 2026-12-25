@@ -306,6 +306,31 @@ pub fn ray_meets_body(eye: [f32; 3], dir: [f32; 3], feet: [f32; 3], reach: f32) 
 
 pub struct CoopSocialPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SocialActiveSet;
+
+fn social_active(
+    social: Res<Social>,
+    mates: Res<SocialMates>,
+    tables: Res<Tables>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = crate::coop_tables::Tables::in_session(Some(&tables))
+        || mates.me.is_some()
+        || !mates.mates.is_empty()
+        || social.wheel.is_some()
+        || social.duel.is_some()
+        || social.trade.is_some()
+        || social.banner.is_some()
+        || social.invites.out.is_some()
+        || !social.invites.asked.is_empty()
+        || social.fall
+        || social.thrown.is_some();
+    let run = on || *was;
+    *was = on;
+    run
+}
+
 impl Plugin for CoopSocialPlugin {
     fn build(&self, app: &mut App) {
         crate::player::MoveStep::SocialHold.configure(app);
@@ -313,15 +338,20 @@ impl Plugin for CoopSocialPlugin {
             .init_resource::<Tables>()
             .init_resource::<SocialMates>()
             .init_resource::<AidShoot>()
-            .add_systems(Update, social_aid.in_set(PlaySet::Input).before(input))
-            .add_systems(Update, sweep_shots)
-            .add_systems(Update, social_aid_trigger.in_set(PlaySet::Input).after(crate::control::read_controls))
-            .add_systems(Update, input.in_set(PlaySet::Input).after(crate::weapon_wheel::WheelRead).after(crate::flashlight::menu_key).before(crate::control::read_controls))
-            .add_systems(Update, hold.in_set(crate::player::MoveStep::SocialHold).after(crate::control::enforce_locks))
-            .add_systems(Update, target.in_set(PlaySet::Activation).after(crate::activate::find_target).before(crate::activate::activate))
-            .add_systems(Update, (talk, duel_step, trade_step, caravan_bridge).chain().in_set(PlaySet::Ui))
-            .add_systems(Update, trade_screen.in_set(PlaySet::Ui).after(crate::menu::MenuSystems).after(trade_step))
-            .add_systems(Last, report);
+            .add_systems(Update, input.in_set(PlaySet::Input).in_set(SocialActiveSet).after(crate::weapon_wheel::WheelRead).after(crate::flashlight::menu_key).before(crate::control::read_controls))
+            .add_systems(Update, hold.in_set(crate::player::MoveStep::SocialHold).after(crate::control::enforce_locks).in_set(SocialActiveSet))
+            .add_systems(Update, target.in_set(PlaySet::Activation).in_set(SocialActiveSet).after(crate::activate::find_target).before(crate::activate::activate))
+            .add_systems(Update, (talk, duel_step, trade_step, caravan_bridge).chain().in_set(PlaySet::Ui).in_set(SocialActiveSet))
+            .add_systems(Update, trade_screen.in_set(PlaySet::Ui).in_set(SocialActiveSet).after(crate::menu::MenuSystems).after(trade_step));
+        nvf_assets::gate_set(app, Update, SocialActiveSet, social_active);
+        if !nvf_assets::gate_idle_systems() || std::env::var_os("NVF_PLAY_TEST_SOCIAL").is_some() {
+            app.add_systems(Update, social_aid.in_set(PlaySet::Input).before(input))
+                .add_systems(Update, social_aid_trigger.in_set(PlaySet::Input).after(crate::control::read_controls));
+        }
+        if !nvf_assets::gate_idle_systems() || std::env::var_os("NVF_PLAY_TEST_SWEEP_SHOTS").is_some() {
+            app.add_systems(Update, sweep_shots);
+        }
+        app.add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
         draw::build(app);
     }
 }

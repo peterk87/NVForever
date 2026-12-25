@@ -3,6 +3,7 @@
 //! parity lab's `data_dir`, parity-lab/lab.json) to the game's `Data` folder. Without it,
 //! or without the ten masters there, each test prints why it was skipped and passes.
 
+use fnv_sim::form::FormSet;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::data::{info_flag, topic_type};
 use fnv_game::GameData;
@@ -259,7 +260,7 @@ fn counts(d: &GameData) {
     // Shared lines go in among the own lines, which keep the order lines_by_priority
     // tries them in (dialogue.md §1.2, §4).
     for topic in [greeting, d.by_edid("HELLO").unwrap()] {
-        let own: std::collections::HashSet<FormId> = d.topics[&topic].iter().copied().collect();
+        let own: FormSet = d.topics[&topic].iter().copied().collect();
         let own_tried: Vec<FormId> = d.lines_tried(topic).into_iter().filter(|i| own.contains(i)).collect();
         assert_eq!(own_tried, d.lines_by_priority(topic), "{topic}");
     }

@@ -59,7 +59,7 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
     BindGroupEntries, BindGroupLayout, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindingResource, BlendComponent, BlendFactor, BlendOperation,
@@ -682,7 +682,7 @@ pub struct SsaoPlugin;
 impl Plugin for SsaoPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "ssao.wesl");
-        app.add_plugins((ExtractComponentPlugin::<AmbientOcclusion>::default(), UniformComponentPlugin::<AmbientOcclusion>::default()))
+        app.add_plugins((crate::extract_on_change::ExtractInPlacePlugin::<AmbientOcclusion>::every_frame(), UniformComponentPlugin::<AmbientOcclusion>::default()))
             .add_systems(PostUpdate, (follow_projection.after(bevy::camera::CameraUpdateSystems).after(bevy::transform::TransformSystems::Propagate), log_estimate));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
@@ -993,7 +993,7 @@ pub(crate) struct LightingLog {
 /// (mesh_view_bindings.rs): the pipelines' layout key and the view's bind group are read from
 /// it in the same frame. The texture starts as the zero fallback (distance 0: open, see
 /// ssao_lighting.wesl) until [`prepare`] points it at this frame's denoised texture.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn extract_lighting(
     mut commands: Commands,
     cams: Extract<Query<(RenderEntity, &AmbientOcclusion), With<FlyCam>>>,
@@ -1001,16 +1001,20 @@ fn extract_lighting(
     mut gpu: ResMut<AoLightingGpu>,
     (device, queue, zero): (Res<RenderDevice>, Res<RenderQueue>, Res<FallbackImageZero>),
     mut log: Local<LightingLog>,
+    // The two lists the plan is made from, kept from frame to frame for their memory alone.
+    (mut views, mut with): (Local<Vec<(Entity, AmbientOcclusion)>>, Local<Vec<Entity>>),
 ) {
     let hook = hook_state();
-    let cams: Vec<(Entity, AmbientOcclusion)> = cams.iter().map(|(e, s)| (e, *s)).collect();
-    let bound: Vec<Entity> = bound.iter().collect();
-    let plan = lighting_plan(&cams, &bound, hook, &mut log);
+    views.clear();
+    views.extend(cams.iter().map(|(e, s)| (e, *s)));
+    with.clear();
+    with.extend(&bound);
+    let plan = lighting_plan(&views, &with, hook, &mut log);
     for line in &plan.lines {
         match line {
             LightingLine::On | LightingLine::Off => info!("{}", line.text()),
             LightingLine::HookFailed => {
-                let level = cams.first().map_or(AoLevel::Quality, |(_, s)| s.level());
+                let level = views.first().map_or(AoLevel::Quality, |(_, s)| s.level());
                 warn!("{}: {}", line.text(), AO_DEBUG.describe_with(false, Some(level)).trim_start_matches("ambient occlusion: "))
             }
         }

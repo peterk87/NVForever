@@ -108,7 +108,7 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
 use fnv_phys::Filter;
 use nvf_assets::GameData;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Mutex;
@@ -1243,6 +1243,7 @@ type Developed = (PathBuf, Option<String>);
 #[derive(Resource)]
 struct Darkroom {
     picture: Option<Image>,
+    in_flight: usize,
     send: Sender<Result<Developed, String>>,
     done: Mutex<Receiver<Result<Developed, String>>>,
 }
@@ -1250,7 +1251,7 @@ struct Darkroom {
 impl Default for Darkroom {
     fn default() -> Self {
         let (send, done) = channel();
-        Darkroom { picture: None, send, done: Mutex::new(done) }
+        Darkroom { picture: None, in_flight: 0, send, done: Mutex::new(done) }
     }
 }
 
@@ -1278,7 +1279,7 @@ struct HeldView {
     on: bool,
     frozen: HashMap<Entity, GlobalTransform>,
     /// The cameras and what hangs from them: never held.
-    skip: std::collections::HashSet<Entity>,
+    skip: bevy::platform::collections::HashSet<Entity>,
     live: Vec<(Entity, GlobalTransform)>,
 }
 
@@ -1338,24 +1339,88 @@ impl Plugin for PhotoModePlugin {
             .init_resource::<Darkroom>()
             .init_resource::<HeldView>()
             .init_resource::<PathAid>()
-            .add_systems(First, restore_live)
+            .add_systems(First, restore_live.in_set(PhotoRestoreLiveSet))
             .insert_resource(PhotoAid(aid))
             .add_systems(Update, toggle.after(PlaySet::Scripts).before(PlaySet::Ui))
-            .add_systems(Update, stop_path.after(PlaySet::Scripts).before(toggle))
-            .add_systems(Update, hold_world.in_set(PlaySet::Sync))
-            .add_systems(Update, place.in_set(PlaySet::Physics).after(crate::control::place_camera).after(crate::free_cam::fly))
-            .add_systems(Update, (adjust, folder_work, count_notice, developed, draw).chain().in_set(PlaySet::Ui))
-            .add_systems(Update, lift.in_set(PlaySet::Sync).before(crate::aim_zoom::zoom).before(crate::dialogue_zoom::apply))
-            .add_systems(Update, zoom.in_set(PlaySet::Sync).after(crate::aim_zoom::zoom).after(crate::dialogue_zoom::apply))
+            .add_systems(Update, stop_path.after(PlaySet::Scripts).before(toggle).in_set(PhotoStopPathSet))
+            .add_systems(Update, hold_world.in_set(PlaySet::Sync).in_set(PhotoSyncSet))
+            .add_systems(Update, place.in_set(PlaySet::Physics).after(crate::control::place_camera).after(crate::free_cam::fly).in_set(PhotoPlaceSet))
+            .add_systems(Update, (adjust, folder_work, count_notice, developed, draw).chain().in_set(PlaySet::Ui).in_set(PhotoUiSet))
+            .add_systems(Update, lift.in_set(PlaySet::Sync).before(crate::aim_zoom::zoom).before(crate::dialogue_zoom::apply).in_set(PhotoSyncSet))
+            .add_systems(Update, zoom.in_set(PlaySet::Sync).after(crate::aim_zoom::zoom).after(crate::dialogue_zoom::apply).in_set(PhotoSyncSet))
             .add_systems(
                 PostUpdate,
                 (
-                    hide_interface.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate),
-                    (keep_start, hold_view).chain().in_set(HeldViewSet).after(bevy::transform::TransformSystems::Propagate).before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
+                    hide_interface.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate).in_set(PhotoHideSet),
+                    (keep_start.in_set(PhotoKeepStartSet), hold_view.in_set(PhotoHoldViewSet)).chain().in_set(HeldViewSet).after(bevy::transform::TransformSystems::Propagate).before(bevy::camera::visibility::VisibilitySystems::CheckVisibility),
                 ),
             )
             .add_systems(Startup, make_soft);
+        nvf_assets::gate_set(app, First, PhotoRestoreLiveSet, held_view_has_state);
+        nvf_assets::gate_set(app, Update, PhotoStopPathSet, |photo: Res<PhotoMode>| photo.path_swallow || photo.path_play.is_some());
+        nvf_assets::gate_set(app, Update, PhotoPlaceSet, photo_open);
+        nvf_assets::gate_set(app, Update, PhotoUiSet, photo_ui_active);
+        nvf_assets::gate_set(app, Update, PhotoSyncSet, |photo: Res<PhotoMode>| photo.on || photo.applied.is_some() || photo.holds_world());
+        nvf_assets::gate_set(app, PostUpdate, PhotoHideSet, photo_hide_active);
+        nvf_assets::gate_set(app, PostUpdate, PhotoKeepStartSet, photo_keep_start_needed);
+        nvf_assets::gate_set(app, PostUpdate, PhotoHoldViewSet, held_view_on);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhotoRestoreLiveSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhotoStopPathSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhotoPlaceSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhotoUiSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhotoSyncSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhotoHideSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhotoKeepStartSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PhotoHoldViewSet;
+
+fn photo_open(photo: Res<PhotoMode>) -> bool {
+    photo.on
+}
+
+fn photo_ui_active(
+    photo: Res<PhotoMode>,
+    aid: Res<PhotoAid>,
+    room: Res<Darkroom>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = photo.on || !aid.0.is_empty() || photo.notice.is_some() || room.picture.is_some() || room.in_flight > 0;
+    let run = on || *was;
+    *was = on;
+    run
+}
+
+fn photo_hide_active(photo: Res<PhotoMode>) -> bool {
+    photo.on || !photo.hidden.is_empty()
+}
+
+fn photo_keep_start_needed(photo: Res<PhotoMode>, held: Res<HeldView>) -> bool {
+    photo.holds_view() != held.on
+}
+
+fn held_view_on(held: Res<HeldView>) -> bool {
+    held.on
+}
+
+fn held_view_has_state(held: Res<HeldView>) -> bool {
+    held.on || !held.live.is_empty() || !held.frozen.is_empty()
 }
 
 /// Put actions back to wait (they are due again at once), ahead of every action not yet
@@ -2415,6 +2480,7 @@ fn developed(
     player: Option<Res<Player>>,
 ) {
     let answers: Vec<_> = room.done.lock().map(|r| r.try_iter().collect()).unwrap_or_default();
+    room.in_flight = room.in_flight.saturating_sub(answers.len());
     for a in answers {
         match a {
             Ok((path, fell_back)) => {
@@ -2436,6 +2502,7 @@ fn developed(
     };
     let send = room.send.clone();
     let Some(home) = fnv_install::EngineHome::default_root() else {
+        room.in_flight += 1;
         let _ = send.send(Err("no NVForever home folder (set NVFOREVER_HOME)".into()));
         return;
     };
@@ -2462,6 +2529,7 @@ fn developed(
     let data = image.data.unwrap_or_default();
     let hdr = crate::window_shot::HdrScale::now();
     info!("photo mode: captured {w}x{h}, writing {}", path.display());
+    room.in_flight += 1;
     std::thread::spawn(move || {
         let r = fnv_install::guard_write(&path, None).map_err(|e| e.to_string()).and_then(|_| rgb_rows(&data, w, h, format, hdr)).and_then(|rgb| write_png(&path, w, h, &rgb)).map(|_| (path, fell_back));
         let _ = send.send(r);
@@ -2525,7 +2593,7 @@ fn keep_start(photo: Res<PhotoMode>, mut held: ResMut<HeldView>, all: Query<(Ent
         info!("photo mode: the view goes live again");
         return;
     }
-    let skip: std::collections::HashSet<Entity> = cams.iter().flat_map(|c| std::iter::once(c).chain(children.iter_descendants(c))).collect();
+    let skip: bevy::platform::collections::HashSet<Entity> = cams.iter().flat_map(|c| std::iter::once(c).chain(children.iter_descendants(c))).collect();
     held.frozen = all.iter().filter(|(e, _)| !skip.contains(e)).map(|(e, g)| (e, *g)).collect();
     held.skip = skip;
     info!("photo mode: the view holds ({} things drawn as they are now; the world goes on)", held.frozen.len());

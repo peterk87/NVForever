@@ -354,6 +354,39 @@ fn set_sight_fov_overrides_aim_zoom_and_get_sight_fov() {
 }
 
 #[test]
+fn scope_warm_hint_is_once_per_equipment_change_and_never_decides_aim() {
+    fn hint(app: &App, seen: &mut Option<(FormId, u8)>) -> Option<String> {
+        let world = app.world();
+        let game = &world.resource::<ScriptState>().rt.as_ref().unwrap().game;
+        world.resource::<Combat>().scope_to_warm(seen, Some(game))
+    }
+    let mut app = fixture();
+    let mut seen = None;
+    equip(&mut app, UNSCOPED);
+    assert_eq!(hint(&app, &mut seen), None);
+    equip(&mut app, SCOPED);
+    assert_eq!(hint(&app, &mut seen).as_deref(), Some(MODEL));
+    assert_eq!(hint(&app, &mut seen), None);
+    // A live edit while the weapon stays equipped still reaches the actual aim.
+    query(&mut app, "SetScopeModelPath \"interface/hud/custom_scope.nif\" ScopedGun");
+    assert_eq!(hint(&app, &mut seen), None);
+    let world = app.world_mut();
+    world.resource_mut::<Time<Real>>().advance_by(Duration::from_secs_f32(ZOOM_SECONDS));
+    world.run_system_once(zoom).unwrap();
+    assert_eq!(world.resource::<Scope>().model.as_deref(), Some("interface/hud/custom_scope.nif"));
+    equip(&mut app, MOD_SCOPE);
+    query(&mut app, "SetWeaponFlag 2 1 ModScopeGun");
+    assert_eq!(hint(&app, &mut seen), None);
+    let mut sim = app.world_mut().resource_mut::<SimState>();
+    sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().map_equipped(MOD_SCOPE, |extra| fnv_sim::inventory::Extra { mods: 1, ..extra });
+    app.world_mut().run_system_once(equip_sync).unwrap();
+    assert_eq!(hint(&app, &mut seen).as_deref(), Some(MODEL));
+    assert_eq!(hint(&app, &mut seen), None);
+    equip(&mut app, SCOPED);
+    assert_eq!(hint(&app, &mut seen).as_deref(), Some("interface/hud/custom_scope.nif"));
+}
+
+#[test]
 fn set_fov_ratio_scales_the_aiming_field_of_view() {
     // "WeaponFOV + ((Current - 75) * (Ratio))" [documented: SetFOVRatio; #9194]:
     // a 55° sight with a field of view of 90 and a ratio of 0.5 gives 55 + 15 * 0.5 = 62.5°.

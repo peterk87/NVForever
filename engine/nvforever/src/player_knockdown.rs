@@ -162,7 +162,7 @@ impl Plugin for PlayerKnockdownPlugin {
         app.init_resource::<PlayerKnockdown>()
             .add_systems(Update, watch.before(nvf_play::player::BodySet).after(crate::death_cam::watch))
             .add_systems(Update, follow.after(crate::ragdoll::pose).run_if(resource_exists::<PhysState>))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

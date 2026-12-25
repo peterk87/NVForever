@@ -29,7 +29,7 @@
 //! rates afresh when the generation changes, also when the overlay was hidden and shown
 //! again between two of its collections ([`step`]) [design].
 
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 

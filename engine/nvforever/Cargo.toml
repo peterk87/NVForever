@@ -84,6 +84,8 @@ png = "0.18"
 # No runtime XML parser or PNG encoder. See docs/design/android-svg-icons.md.
 tiny-skia = { version = "=0.11.4", default-features = false, features = ["std", "simd"] }
 rayon = "1"
+# Only its level, for wgpu's and naga's lines (log_cost.rs); the version they use. MIT/Apache-2.0.
+log = "0.4"
 # Only for the window icon type (window_icon.rs); the version Bevy already uses.
 winit = { version = "0.30", default-features = false }
 # 16-bit floats for the FaceGen offset textures (facegen.rs); the version Bevy already uses.

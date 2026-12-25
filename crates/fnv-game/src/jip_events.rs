@@ -10,6 +10,7 @@
 //!   `CompileScript` handles, array filters, and dynamic `0xFF` ref filters;
 //!   jip-events.md §1].
 
+use fnv_sim::form::FormMap;
 use crate::game::{Game, RunCtx};
 use fnv_script::vm::{Value, XVal};
 use fnv_sim::FormId;
@@ -40,7 +41,7 @@ pub struct JipEvents {
     /// Diagnostic metadata only, bounded by active registrations; no callable retention.
     registrars: std::collections::HashMap<u64, Arc<Registrar>>,
     /// Each actor's hit in progress, or its last one (task J7, jip-hit-info.md §5).
-    pub hits: std::collections::HashMap<FormId, JipHit>,
+    pub hits: FormMap<JipHit>,
     /// The keys and mouse buttons held last frame, for the key-down and key-up events.
     pub keys_held: std::collections::BTreeSet<u16>,
     /// Last 28-control event snapshot; shared by both control-event interfaces.

@@ -15,7 +15,7 @@ use bevy::input::touch::{TouchInput, TouchPhase};
 use bevy::prelude::*;
 use bevy::ui::{CalculatedClip, ComputedUiTargetCamera, UiGlobalTransform};
 use bevy::window::{AppLifecycle, PrimaryWindow, WindowFocused};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 #[derive(Resource, Clone, Copy, Debug, PartialEq)]
 pub struct TouchDialogue {
@@ -168,15 +168,19 @@ pub(crate) fn install(app: &mut App) {
         .add_systems(
             Update,
             read.before(crate::dialogue::input)
-                .in_set(crate::ScriptStep::Dialogue),
+                .in_set(crate::ScriptStep::Dialogue)
+                .in_set(DialogueTouchReadSet),
         )
         .add_systems(
             Update,
             (draw, reveal_selected)
                 .chain()
                 .in_set(crate::PlaySet::Ui)
+                .in_set(DialogueTouchDrawSet)
                 .after(crate::dialogue_menu::DrawMenu),
         );
+    nvf_assets::gate_set(app, Update, DialogueTouchReadSet, dialogue_touch_read_active);
+    nvf_assets::gate_set(app, Update, DialogueTouchDrawSet, dialogue_touch_draw_active);
     #[cfg(any(target_os = "android", test))]
     {
         use crate::settings::{add_choice_list, add_setting, ChoiceList, Setting, Slider};
@@ -200,6 +204,38 @@ pub(crate) fn install(app: &mut App) {
             get: |_|false,set:|_,_|{},slider:None }, ChoiceList { names: |_|vec!["Select then confirm".into(),"Direct tap".into()],
                 chosen:mode,pick:set_mode,save:mode,load:set_mode,ask_keep:false });
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialogueTouchReadSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DialogueTouchDrawSet;
+
+fn dialogue_touch_read_active(
+    settings: Res<TouchDialogue>,
+    menu: Res<DialogueMenu>,
+    frame: Res<TouchFrame>,
+    touches: Res<Messages<TouchInput>>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = (settings.enabled && menu.view.is_some())
+        || frame.active
+        || !touches.is_empty();
+    let run = on || *was;
+    *was = on;
+    run
+}
+
+fn dialogue_touch_draw_active(
+    menu: Res<DialogueMenu>,
+    frame: Res<TouchFrame>,
+    mut was: Local<bool>,
+) -> bool {
+    let on = menu.view.is_some() || frame.active;
+    let run = on || *was;
+    *was = on;
+    run
 }
 
 #[derive(Resource, Default)]

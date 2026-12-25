@@ -24,7 +24,7 @@ use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, uniform_buffer};
 use bevy::render::render_resource::{
     BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, Extent3d, FilterMode,
@@ -396,20 +396,42 @@ fn sync_post_effects_preset(
     }
 }
 
+/// Whether `post_composite_pass` (bloom add + CAS sharpen) is fused into `imagespace::grade_pass`
+/// when blur, LUT, radial blur, and double vision are all inactive (`NVF_FUSE_POST_GRADE`,
+/// default ON; set `=0` to restore separate passes).
+pub fn fuse_post_grade_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_FUSE_POST_GRADE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Per-view state handed from `post_pass` to `imagespace::grade_pass` when `post_composite_pass`
+/// is deferred and fused into the grade pass for the current frame.
+pub(crate) struct DeferredComposite {
+    pub(crate) glow_view: TextureView,
+    pub(crate) glow_view_id: bevy::render::render_resource::TextureViewId,
+    pub(crate) post_offset: u32,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct DeferredPostComposite {
+    pub(crate) views: bevy::ecs::entity::EntityHashMap<DeferredComposite>,
+}
+
 pub struct PostPlugin;
 
 impl Plugin for PostPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "post.wesl");
         app.add_plugins((
-            ExtractComponentPlugin::<PostEffects>::default(),
+            crate::extract_on_change::ExtractInPlacePlugin::<PostEffects>::every_frame(),
             UniformComponentPlugin::<PostEffects>::default(),
-            ExtractComponentPlugin::<BrightPass>::default(),
+            crate::extract_on_change::ExtractInPlacePlugin::<BrightPass>::every_frame(),
             UniformComponentPlugin::<BrightPass>::default(),
         ))
         .add_systems(PostUpdate, (image_space_glow, sync_post_effects_preset));
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
+            .init_resource::<DeferredPostComposite>()
             .add_systems(RenderStartup, init_pipelines)
             .add_systems(Render, (prepare::<PostEffects>, prepare::<BrightPass>).chain().in_set(RenderSystems::PrepareResources))
             .add_systems(Core3d, bright_pass_hdr.in_set(Core3dSystems::PostProcess).after(bevy::post_process::bloom::bloom).before(tonemapping))
@@ -630,21 +652,83 @@ fn glow_and_composite<C>(
     span.end(ctx.command_encoder());
 }
 
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn post_pass(
-    view: ViewQuery<(&ViewTarget, &DynamicUniformIndex<PostEffects>, &PostEffects, &PostView<PostEffects>)>,
+    view: ViewQuery<(
+        &ViewTarget,
+        &DynamicUniformIndex<PostEffects>,
+        &PostEffects,
+        &PostView<PostEffects>,
+        Option<&crate::imagespace::ImageSpaceGrade>,
+        Option<&crate::imagespace::GradePipelineIds>,
+        Option<&crate::lut::PresetLut>,
+    )>,
     pipelines: Res<PostPipelines>,
     cache: Res<PipelineCache>,
     uniforms: Res<ComponentUniforms<PostEffects>>,
     device: Res<RenderDevice>,
+    mut deferred: ResMut<DeferredPostComposite>,
     mut ctx: RenderContext,
     mut bg_cache: Local<PostBindGroupCache>,
 ) {
-    let (target, index, effects, pv) = view.into_inner();
+    let view_entity = view.entity();
+    deferred.views.remove(&view_entity);
+    let (target, index, effects, pv, grade, grade_ids, lut) = view.into_inner();
     let (bloom, sharpen) = (effects.params.z > 0.0, effects.params.w > 0.0);
     if (!bloom && !sharpen) || !crate::ssao::format_matches(target, pv.format) {
         return;
     }
     let (Some(binding), Some(buf)) = (uniforms.uniforms().binding(), uniforms.uniforms().buffer()) else { return };
+    // B8: fuse `post_composite_pass` into `imagespace::grade_pass` when no intermediate pass
+    // (`blur_pass`, `lut_pass`) or multi-tap grade distortion (radial blur, double vision) runs
+    // on this view, eliminating one full-screen RGBA16F read+write pass.
+    let can_fuse = fuse_post_grade_enabled()
+        && grade.is_some_and(|g| {
+            g.motion.x <= 0.0
+                && g.bokeh.x <= 0.0
+                && g.blur <= 0.0
+                && g.dof.x == 0.0
+                && g.radial.x <= 0.0
+                && g.radial2.w <= 0.0
+        })
+        && lut.is_none_or(|l| l.strength <= 0.0 || l.size < crate::lut::MIN_LUT_SIZE as f32)
+        && grade_ids.is_some_and(|ids| {
+            crate::ssao::format_matches(target, ids.format) && cache.get_render_pipeline(ids.fused).is_some()
+        });
+    if can_fuse {
+        if bloom {
+            let glow: Option<Vec<_>> = pipelines.glow.iter().map(|id| cache.get_render_pipeline(*id)).collect();
+            let Some(glow) = glow else { return };
+            let single: BindGroupLayout = cache.get_bind_group_layout(&pipelines.single);
+            let diagnostics = ctx.diagnostic_recorder();
+            let diagnostics = diagnostics.as_deref();
+            let span = diagnostics.time_span(ctx.command_encoder(), "nvf_bloom_glow");
+            // Read current main texture WITHOUT calling post_process_write() so ViewTarget is not flipped.
+            let source = target.main_texture_view();
+            let bright = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (source.id(), buf.id()), || {
+                device.create_bind_group("post_bright", &single, &BindGroupEntries::sequential((source, &pipelines.sampler, binding.clone())))
+            });
+            draw(&mut ctx, "post_bright_pass", &pv.a.default_view, glow[0], &bright, index.index());
+            let across = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (pv.a.default_view.id(), buf.id()), || {
+                device.create_bind_group("post_across", &single, &BindGroupEntries::sequential((&pv.a.default_view, &pipelines.sampler, binding.clone())))
+            });
+            draw(&mut ctx, "post_blur_across_pass", &pv.b.default_view, glow[1], &across, index.index());
+            let down = PostBindGroupCache::get_or_insert(&mut bg_cache.single, (pv.b.default_view.id(), buf.id()), || {
+                device.create_bind_group("post_down", &single, &BindGroupEntries::sequential((&pv.b.default_view, &pipelines.sampler, binding.clone())))
+            });
+            draw(&mut ctx, "post_blur_down_pass", &pv.a.default_view, glow[2], &down, index.index());
+            span.end(ctx.command_encoder());
+        }
+        deferred.views.insert(
+            view_entity,
+            DeferredComposite {
+                glow_view: pv.a.default_view.clone(),
+                glow_view_id: pv.a.default_view.id(),
+                post_offset: index.index(),
+            },
+        );
+        return;
+    }
     glow_and_composite(&mut ctx, target, pv, &pipelines, &cache, &device, binding, buf.id(), index.index(), bloom, false, "nvf_bloom_sharpen", &mut bg_cache);
 }
 

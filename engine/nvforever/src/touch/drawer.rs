@@ -8,7 +8,7 @@ use bevy::{
     window::PrimaryWindow,
 };
 use nvf_play::settings::{self, ChoiceList, Setting, Slider};
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Destination {

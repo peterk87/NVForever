@@ -47,7 +47,7 @@ use nvf_assets::anim_play::Clip;
 use nvf_assets::model::{ModelCtx, PreparedModel, Rig};
 use nvf_play::pause::AidTime;
 use nvf_play::roulette::{Phase, RoulettePointer, RouletteScreen, RouletteView};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 pub const DEFAULT_TABLE: &str = "meshes\\terminals\\nv_roulette\\nv_roulette-table.nif";
@@ -70,11 +70,29 @@ const REACH_OUTSIDE: f32 = 4.5;
 const CHIPS_PER_MODEL: f32 = 10.0;
 pub struct RouletteViewPlugin;
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RouletteViewShowSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct RouletteViewCamSet;
+
 impl Plugin for RouletteViewPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<TableCamera>()
-            .add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync))
-            .add_systems(PostUpdate, world_camera.before(bevy::transform::TransformSystems::Propagate));
+            .add_systems(Update, show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync).in_set(RouletteViewShowSet))
+            .add_systems(PostUpdate, world_camera.before(bevy::transform::TransformSystems::Propagate).in_set(RouletteViewCamSet));
+        nvf_assets::gate_set(app, Update, RouletteViewShowSet, |s: Option<Res<RouletteScreen>>, mut was: Local<bool>| {
+            let on = s.is_some_and(|s| s.0.is_some());
+            let run = on || *was;
+            *was = on;
+            run
+        });
+        nvf_assets::gate_set(app, PostUpdate, RouletteViewCamSet, |c: Res<TableCamera>, mut was: Local<bool>| {
+            let on = c.0.is_some();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 
@@ -445,7 +463,8 @@ fn show(
         let mut lamp = None;
         if drawn.world.is_none() {
             let size = window.single().map(|w| Extent3d { width: w.physical_width().max(1), height: w.physical_height().max(1), depth_or_array_layers: 1 }).unwrap_or(Extent3d { width: 1280, height: 720, depth_or_array_layers: 1 });
-            let mut image = Image::new_fill(size, TextureDimension::D2, &[0, 0, 0, 255], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
+            // Only drawn into: no pixels are made here, nor uploaded (`Image::new_uninit`).
+            let mut image = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
             image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
             let image = models.images.add(image);
             let camera = commands

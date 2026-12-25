@@ -32,25 +32,22 @@
 
 use crate::sky::SkyState;
 use crate::world::WorldData;
-use bevy::core_pipeline::fullscreen_material::{fullscreen_material_system, FullscreenMaterial, FullscreenMaterialPlugin};
 use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
-use bevy::ecs::schedule::ScheduleConfigs;
-use bevy::ecs::system::BoxedSystem;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent};
+use bevy::render::diagnostic::RecordDiagnostics;
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, UniformComponentPlugin};
 use bevy::core_pipeline::prepass::ViewPrepassTextures;
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::{
-    BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, CachedRenderPipelineId, ColorTargetState, ColorWrites, FilterMode, FragmentState,
-    Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor,
-    ShaderStages, ShaderType, TextureFormat, TextureSampleType,
+    AddressMode, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BufferId, CachedRenderPipelineId, ColorTargetState,
+    ColorWrites, FilterMode, FragmentState, Operations, PipelineCache, RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor,
+    Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, TextureFormat, TextureSampleType, TextureViewId,
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
 use bevy::render::view::{ExtractedView, ViewDepthStencilTexture, ViewTarget};
 use bevy::render::{Render, RenderApp, RenderStartup, RenderSystems};
-use bevy::shader::ShaderRef;
 use fnv_world::image_modifier::{combine, graded, image_modifier, Dof, ImageModifier, ScreenEffect, DOF_BACK, DOF_FRONT, DOF_NO_SKY};
 use fnv_world::imagespace::Hdr;
 use nvf_play::tiles::menus::TileMenuBlur;
@@ -160,17 +157,6 @@ impl Default for ImageSpaceGrade {
             split_highlights: Vec4::ZERO,
             split_params: Vec4::ZERO,
         }
-    }
-}
-
-impl FullscreenMaterial for ImageSpaceGrade {
-    fn fragment_shader() -> ShaderRef {
-        "embedded://nvforever/imagespace.wesl".into()
-    }
-
-    /// After tonemapping: the game grades the final display colours [hypothesis].
-    fn schedule_configs(system: ScheduleConfigs<BoxedSystem>) -> ScheduleConfigs<BoxedSystem> {
-        system.in_set(Core3dSystems::PostProcess).after(tonemapping)
     }
 }
 
@@ -344,7 +330,10 @@ impl Plugin for ImageSpacePlugin {
         bevy::asset::embedded_asset!(app, "imagespace.wesl");
         bevy::asset::embedded_asset!(app, "imagespace_blur.wesl");
         app.init_resource::<ScreenModifiers>()
-            .add_plugins(FullscreenMaterialPlugin::<ImageSpaceGrade>::default())
+            .add_plugins((
+                crate::extract_on_change::ExtractInPlacePlugin::<ImageSpaceGrade>::every_frame(),
+                UniformComponentPlugin::<ImageSpaceGrade>::default(),
+            ))
             // A modifier's sounds: before sfx plays them.
             .add_systems(Update, update_grade.after(crate::sky::update_sky).before(nvf_play::sfx::SfxSet))
             .add_systems(PostUpdate, update_motion.after(bevy::transform::TransformSystems::Propagate).after(bevy::camera::CameraUpdateSystems))
@@ -352,10 +341,11 @@ impl Plugin for ImageSpacePlugin {
             .add_systems(PostUpdate, readable_scene_depth);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
-            .add_systems(RenderStartup, init_blur)
-            .add_systems(Render, prepare_blur.in_set(RenderSystems::Prepare))
+            .add_systems(RenderStartup, (init_blur, init_grade))
+            .add_systems(Render, (prepare_blur, prepare_grade).in_set(RenderSystems::Prepare))
             .add_systems(Render, preserve_blur_main_depth.in_set(RenderSystems::PrepareResources))
-            .add_systems(Core3d, blur_pass.in_set(Core3dSystems::PostProcess).after(tonemapping).after(bevy::anti_alias::fxaa::fxaa).after(bevy::anti_alias::smaa::smaa).before(fullscreen_material_system::<ImageSpaceGrade>));
+            .add_systems(Core3d, blur_pass.in_set(Core3dSystems::PostProcess).after(tonemapping).after(bevy::anti_alias::fxaa::fxaa).after(bevy::anti_alias::smaa::smaa).before(grade_pass))
+            .add_systems(Core3d, grade_pass.in_set(Core3dSystems::PostProcess).after(tonemapping).after(blur_pass));
     }
 }
 
@@ -1272,6 +1262,208 @@ pub(crate) fn blur_pass(
     span.end(ctx.command_encoder());
 }
 
+/// Pipelines for `imagespace.wesl`: plain (`screen, sampler, grade`) and fused with
+/// `post_composite_pass` (`+ post_fx, post_glow`, `FUSE_POST_COMPOSITE`, B8).
+#[derive(Resource)]
+pub(crate) struct GradePipelines {
+    plain_layout: BindGroupLayoutDescriptor,
+    fused_layout: BindGroupLayoutDescriptor,
+    sampler: Sampler,
+    base: RenderPipelineDescriptor,
+    by_format: HashMap<TextureFormat, (CachedRenderPipelineId, CachedRenderPipelineId)>,
+}
+
+#[derive(Component, Clone, Copy)]
+pub(crate) struct GradePipelineIds {
+    pub(crate) plain: CachedRenderPipelineId,
+    pub(crate) fused: CachedRenderPipelineId,
+    pub(crate) format: TextureFormat,
+}
+
+#[derive(Default)]
+pub(crate) struct GradeBindGroupCache {
+    plain: Vec<((TextureViewId, BufferId), BindGroup)>,
+    fused: Vec<((TextureViewId, BufferId, BufferId, TextureViewId), BindGroup)>,
+}
+
+impl GradeBindGroupCache {
+    fn get_or_insert<K: PartialEq>(cache: &mut Vec<(K, BindGroup)>, key: K, create: impl FnOnce() -> BindGroup) -> BindGroup {
+        if let Some((_, bg)) = cache.iter().find(|(k, _)| *k == key) {
+            return bg.clone();
+        }
+        if cache.len() >= 12 {
+            cache.clear();
+        }
+        let bg = create();
+        cache.push((key, bg.clone()));
+        bg
+    }
+}
+
+fn init_grade(mut commands: Commands, device: Res<RenderDevice>, assets: Res<AssetServer>, fullscreen: Res<FullscreenShader>) {
+    let tex = || texture_2d(TextureSampleType::Float { filterable: true });
+    let plain_layout = BindGroupLayoutDescriptor::new(
+        "imagespace_grade_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (tex(), sampler(SamplerBindingType::Filtering), uniform_buffer::<ImageSpaceGrade>(true)),
+        ),
+    );
+    let fused_layout = BindGroupLayoutDescriptor::new(
+        "imagespace_grade_fused_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                tex(),
+                sampler(SamplerBindingType::Filtering),
+                uniform_buffer::<ImageSpaceGrade>(true),
+                uniform_buffer::<crate::post::PostEffects>(true),
+                tex(),
+            ),
+        ),
+    );
+    let sampler = device.create_sampler(&SamplerDescriptor {
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        address_mode_u: AddressMode::ClampToEdge,
+        address_mode_v: AddressMode::ClampToEdge,
+        ..default()
+    });
+    let base = RenderPipelineDescriptor {
+        label: Some("imagespace_grade_pipeline".into()),
+        layout: vec![plain_layout.clone()],
+        vertex: fullscreen.to_vertex_state(),
+        fragment: Some(FragmentState { shader: assets.load("embedded://nvforever/imagespace.wesl"), ..default() }),
+        ..default()
+    };
+    commands.insert_resource(GradePipelines { plain_layout, fused_layout, sampler, base, by_format: HashMap::default() });
+}
+
+fn prepare_grade(
+    mut commands: Commands,
+    cache: Res<PipelineCache>,
+    mut pipelines: ResMut<GradePipelines>,
+    views: Query<(Entity, &ExtractedView, Option<&GradePipelineIds>), With<ImageSpaceGrade>>,
+) {
+    for (entity, view, have) in &views {
+        let format = view.target_format;
+        let (plain, fused) = match pipelines.by_format.get(&format) {
+            Some(&ids) => ids,
+            None => {
+                let mut d_plain = pipelines.base.clone();
+                d_plain.layout = vec![pipelines.plain_layout.clone()];
+                if let Some(f) = d_plain.fragment.as_mut() {
+                    f.targets = vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })];
+                }
+                let plain = cache.queue_render_pipeline(d_plain);
+
+                let mut d_fused = pipelines.base.clone();
+                d_fused.label = Some("imagespace_grade_fused_pipeline".into());
+                d_fused.layout = vec![pipelines.fused_layout.clone()];
+                if let Some(f) = d_fused.fragment.as_mut() {
+                    f.shader_defs.push("FUSE_POST_COMPOSITE".into());
+                    f.targets = vec![Some(ColorTargetState { format, blend: None, write_mask: ColorWrites::ALL })];
+                }
+                let fused = cache.queue_render_pipeline(d_fused);
+
+                pipelines.by_format.insert(format, (plain, fused));
+                (plain, fused)
+            }
+        };
+        if have.is_none_or(|h| h.plain != plain || h.fused != fused || h.format != format) {
+            commands.entity(entity).insert(GradePipelineIds { plain, fused, format });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn grade_pass(
+    view: ViewQuery<(&ViewTarget, &DynamicUniformIndex<ImageSpaceGrade>, &GradePipelineIds), With<ImageSpaceGrade>>,
+    pipelines: Res<GradePipelines>,
+    cache: Res<PipelineCache>,
+    grade_uniforms: Res<ComponentUniforms<ImageSpaceGrade>>,
+    post_uniforms: Option<Res<ComponentUniforms<crate::post::PostEffects>>>,
+    mut deferred: Option<ResMut<crate::post::DeferredPostComposite>>,
+    device: Res<RenderDevice>,
+    mut ctx: RenderContext,
+    mut bg_cache: Local<GradeBindGroupCache>,
+) {
+    let view_entity = view.entity();
+    let deferred_post = deferred.as_deref_mut().and_then(|d| d.views.remove(&view_entity));
+    let (target, grade_idx, ids) = view.into_inner();
+    if !crate::ssao::format_matches(target, ids.format) {
+        return;
+    }
+    let (Some(grade_binding), Some(grade_buf)) = (grade_uniforms.uniforms().binding(), grade_uniforms.uniforms().buffer()) else { return };
+
+    let fused_ready = deferred_post.as_ref().and_then(|def| {
+        let pu = post_uniforms.as_deref()?;
+        let (pb, pbuf) = (pu.uniforms().binding()?, pu.uniforms().buffer()?);
+        let pipe = cache.get_render_pipeline(ids.fused)?;
+        Some((def, pb, pbuf.id(), pipe))
+    });
+
+    if let Some((def, post_binding, post_buf_id, pipeline)) = fused_ready {
+        let layout = cache.get_bind_group_layout(&pipelines.fused_layout);
+        let diagnostics = ctx.diagnostic_recorder();
+        let diagnostics = diagnostics.as_deref();
+        let span = diagnostics.time_span(ctx.command_encoder(), "nvf_post_grade_fused");
+        let post = target.post_process_write();
+        let bg = GradeBindGroupCache::get_or_insert(
+            &mut bg_cache.fused,
+            (post.source.id(), grade_buf.id(), post_buf_id, def.glow_view_id),
+            || {
+                device.create_bind_group(
+                    "imagespace_grade_fused_bind_group",
+                    &layout,
+                    &BindGroupEntries::sequential((post.source, &pipelines.sampler, grade_binding, post_binding, &def.glow_view)),
+                )
+            },
+        );
+        let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+            label: Some("imagespace_grade_fused_pass"),
+            color_attachments: &[Some(RenderPassColorAttachment { view: post.destination, depth_slice: None, resolve_target: None, ops: Operations::default() })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bg, &[grade_idx.index(), def.post_offset]);
+        pass.draw(0..3, 0..1);
+        drop(pass);
+        span.end(ctx.command_encoder());
+        return;
+    }
+
+    let Some(pipeline) = cache.get_render_pipeline(ids.plain) else { return };
+    let layout = cache.get_bind_group_layout(&pipelines.plain_layout);
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let span = diagnostics.time_span(ctx.command_encoder(), "nvf_imagespace_grade");
+    let post = target.post_process_write();
+    let bg = GradeBindGroupCache::get_or_insert(&mut bg_cache.plain, (post.source.id(), grade_buf.id()), || {
+        device.create_bind_group(
+            "imagespace_grade_bind_group",
+            &layout,
+            &BindGroupEntries::sequential((post.source, &pipelines.sampler, grade_binding)),
+        )
+    });
+    let mut pass = ctx.command_encoder().begin_render_pass(&RenderPassDescriptor {
+        label: Some("imagespace_grade_pass"),
+        color_attachments: &[Some(RenderPassColorAttachment { view: post.destination, depth_slice: None, resolve_target: None, ops: Operations::default() })],
+        depth_stencil_attachment: None,
+        timestamp_writes: None,
+        occlusion_query_set: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(pipeline);
+    pass.set_bind_group(0, &bg, &[grade_idx.index()]);
+    pass.draw(0..3, 0..1);
+    drop(pass);
+    span.end(ctx.command_encoder());
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1853,21 +2045,29 @@ mod grade_shader {
         assert_eq!(shader.matches("let le = ").count(), 1, "the excess is graded once, behind `has_excess`");
     }
 
-    /// The grade shader, its import replaced by the fullscreen vertex output it brings, is
-    /// valid WGSL (imagespace.wesl has no WESL conditions).
+    /// Compose the real grade and fullscreen modules in the standalone and fused
+    /// variants. Only the fused pipeline binds the post parameters and glow texture.
     #[test]
     fn the_shader_is_valid_wgsl() {
+        use bevy::shader::ShaderDefVal;
         use wgpu::naga;
-        let source = include_str!("imagespace.wesl").replace("\r\n", "\n");
-        // As bevy_core_pipeline 0.19.1 fullscreen.wgsl declares it.
-        let mut plain = String::from("struct FullscreenVertexOutput {\n    @builtin(position) position: vec4<f32>,\n    @location(0) uv: vec2<f32>,\n};\n");
-        for line in source.lines().filter(|l| !l.starts_with("import ")) {
-            assert!(!line.contains("@if"), "a WESL condition this test does not resolve: {line}");
-            plain.push_str(line);
-            plain.push('\n');
+        let entry = "embedded://nvforever/imagespace.wesl";
+        let modules = [
+            ("embedded://bevy_core_pipeline/fullscreen_vertex_shader.wesl".to_string(),
+                include_str!("../../vendor/bevy_core_pipeline/src/fullscreen_vertex_shader.wesl").to_string()),
+            (entry.to_string(), include_str!("imagespace.wesl").to_string()),
+        ];
+        for fused in [false, true] {
+            let defs = [ShaderDefVal::Bool("FUSE_POST_COMPOSITE".into(), fused)];
+            let plain = crate::mesh_blend_shader_tests::compose(&modules, entry, &defs);
+            let module = naga::front::wgsl::parse_str(&plain).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&plain)));
+            naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty())
+                .validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(module.entry_points.iter().any(|e| e.name == "fragment"));
+            for binding in [3, 4] {
+                let bound = module.global_variables.iter().any(|(_, v)| v.binding.as_ref().is_some_and(|b| b.group == 0 && b.binding == binding));
+                assert_eq!(bound, fused, "fused {fused} binding {binding}");
+            }
         }
-        let module = naga::front::wgsl::parse_str(&plain).unwrap_or_else(|e| panic!("{}", e.emit_to_string(&plain)));
-        naga::valid::Validator::new(naga::valid::ValidationFlags::all(), naga::valid::Capabilities::empty()).validate(&module).unwrap_or_else(|e| panic!("{e:?}"));
-        assert!(module.entry_points.iter().any(|e| e.name == "fragment"));
     }
 }

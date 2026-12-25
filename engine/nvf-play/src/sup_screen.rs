@@ -139,7 +139,7 @@ fn take(
 
 /// The debug texts drawn, by name.
 #[derive(Resource, Default)]
-struct DrawnTexts(std::collections::HashMap<String, (Entity, fnv_extender::nvse_sup6::DebugText)>);
+struct DrawnTexts(bevy::platform::collections::HashMap<String, (Entity, fnv_extender::nvse_sup6::DebugText)>);
 
 #[derive(Component)]
 struct DebugTextNode;

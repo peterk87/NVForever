@@ -5,10 +5,10 @@
 
 use crate::activators::ActivatorRig;
 use crate::doors::DoorRig;
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use nvf_assets::model::PreparedModel;
 use nvf_play::script_draw::{RigRole, ScriptDrawnRole};
-use std::collections::HashMap;
 use std::sync::Arc;
 
 /// What [`attach`] puts on a rig root.

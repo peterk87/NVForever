@@ -31,7 +31,7 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::camera::TemporalJitter;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, ExtractComponentPlugin, UniformComponentPlugin};
+use bevy::render::extract_component::{ComponentUniforms, DynamicUniformIndex, ExtractComponent, UniformComponentPlugin};
 use bevy::render::render_resource::binding_types::{sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer};
 use bevy::render::render_resource::*;
 use bevy::render::renderer::{RenderContext, RenderDevice, ViewQuery};
@@ -111,7 +111,7 @@ pub struct UnderwaterCausticsPlugin;
 impl Plugin for UnderwaterCausticsPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "underwater_caustics.wesl");
-        app.add_plugins((ExtractComponentPlugin::<UnderwaterCaustics>::default(), UniformComponentPlugin::<UnderwaterCaustics>::default()))
+        app.add_plugins((crate::extract_on_change::ExtractInPlacePlugin::<UnderwaterCaustics>::every_frame(), UniformComponentPlugin::<UnderwaterCaustics>::default()))
             // UnderwaterFogPlugin updates underwater_fog in PostUpdate after
             // TransformSystems::Propagate; order follow_camera after it so caustics
             // capture this frame's effective fog, including the depth-density scale.

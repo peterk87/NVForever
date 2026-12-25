@@ -48,11 +48,11 @@ use bevy::pbr::{DistanceFog, ExtendedMaterial, FogFalloff, MaterialExtension};
 use bevy::render::render_resource::{AsBindGroup, ShaderType};
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use fnv_nif::scene::{mesh_data, scene_objects, Decoded};
 use fnv_nif::NifFile;
 use fnv_world::imagespace::{adapter, cinematic_at, image_space, weather_adapters, Adapter, Cinematic};
-use std::collections::HashMap;
 use fnv_world::sky::{
     climate, default_weather, eligible, global_value, moon_phase, roll, roll_due, smoothstep, sun_direction, weather, Climate, ColorType,
     RegionWeather, Weather, WeatherChoice, MOON_PHASES,
@@ -929,9 +929,9 @@ pub fn sync_smooth_sun(
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct WeatherVisualOverrides {
     /// `SetWeatherRGBColor` (`NAM0` colour types `0..=9`, excluding type 2) by weather FormID.
-    pub colors: HashMap<u32, [[Option<[u8; 3]>; 6]; fnv_world::sky::COLOR_TYPES]>,
+    pub colors: ::std::collections::HashMap<u32, [[Option<[u8; 3]>; 6]; fnv_world::sky::COLOR_TYPES]>,
     /// `SetWeatherRGBColor` type-2 (`PNAM` lower cloud layers `0..=3`) by weather FormID.
-    pub cloud_colors: HashMap<u32, [[Option<[u8; 3]>; 6]; 4]>,
+    pub cloud_colors: ::std::collections::HashMap<u32, [[Option<[u8; 3]>; 6]; 4]>,
     /// `SetWeatherImageSpaceMod` (`0IAD..5IAD`) resolved adapters by weather FormID.
     /// Outer `Some` overrides the authored slot; inner `None` explicitly clears it.
     pub adapters: HashMap<u32, [Option<Option<Adapter>>; 6]>,
@@ -1165,7 +1165,7 @@ pub struct SkyState {
     pub world_image_space_id: Option<u32>,
     /// Session `SetWeatherTraitNumeric` fog overrides (`15..=20`: day near/far, night
     /// near/far, day/night power) keyed by weather FormID, synced by [`sync_weather_fog`].
-    pub weather_fog_overrides: HashMap<u32, [Option<f32>; 6]>,
+    pub weather_fog_overrides: ::std::collections::HashMap<u32, [Option<f32>; 6]>,
     /// Session `SetWeatherRGBColor`, `SetWeatherImageSpaceMod`, and
     /// `SetWeatherTransitionTimeOverride` overrides synced by [`sync_weather_visuals`].
     pub weather_visual_overrides: WeatherVisualOverrides,
@@ -1493,7 +1493,7 @@ impl SkyState {
             choices,
             image_space,
             world_image_space_id,
-            weather_fog_overrides: HashMap::new(),
+            weather_fog_overrides: ::std::collections::HashMap::new(),
             weather_visual_overrides: WeatherVisualOverrides::default(),
             adapters,
             changed: true,
@@ -3600,7 +3600,7 @@ pub fn setup_sky(
         Transform::IDENTITY,
         // A light's shadow casters are the entities on its layers; it lights the views
         // whose layers meet its own, so the main and the reflection camera as before.
-        RenderLayers::from_layers(&[0, SHADOW_LAYER, BODY_LAYER]),
+        RenderLayers::from_layers(&[0, SHADOW_LAYER, BODY_LAYER, crate::grass::GRASS_LAYER]),
         // On the current seamless doors place's slot (place_layers.rs).
         crate::place_layers::SlotAware,
     ));
@@ -4136,19 +4136,20 @@ pub fn set_shadows(world: &mut World, on: bool) {
 
 /// Cloud layers follow the camera and drift with their ONAM speeds; the current set shows
 /// the current weather's textures and colours at the fade's alpha, the other set the
-/// previous weather's at the remaining alpha.
+/// previous weather's at the remaining alpha. A weather that fades in has its textures
+/// decoded on the read pool before its layers show: read here, the four of them took 4 ms of
+/// the frame it began in [observed 2026-12-24, a test machine].
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn update_clouds(
     sky: Res<SkyState>,
     time: Res<Time>,
-    data: Res<GameData>,
-    mut textures: ResMut<TextureCache>,
-    mut images: ResMut<Assets<Image>>,
+    mut models: nvf_assets::model::ModelCtx,
     mut materials: ResMut<Assets<SkyMaterial>>,
     cam: Query<&Transform, (With<FlyCam>, Without<CloudLayer>)>,
     mut clouds: Query<(&mut CloudLayer, &MeshMaterial3d<SkyMaterial>, &mut Transform, &mut Visibility), Without<FlyCam>>,
     mut logged: Local<Option<u32>>,
     photo: Option<Res<nvf_play::photo_mode::PhotoMode>>,
+    mut ahead: Local<Option<(u32, Option<bevy::tasks::Task<()>>)>>,
 ) {
     let Ok(cam_t) = cam.single() else { return };
     // Photo mode holding the view (co-op): the clouds follow the camera and stand still.
@@ -4160,6 +4161,21 @@ pub fn update_clouds(
     }
     // Elapsed seconds, or the frozen phase of NVF_PLAY_DEBUG_CLOUD_PHASE (cloud_shadows.rs).
     let secs = crate::cloud_shadows::cloud_seconds(&time);
+    // Whether the weather fading in still waits for its textures.
+    let waits = sky.look.prev.is_some() && sky.interior.is_none() && crate::arm_ahead::on() && {
+        if ahead.as_ref().is_none_or(|a| a.0 != sky.weather.form_id) {
+            let (warmer, paths) = (models.texture_warmer(), sky.weather.cloud_textures.clone());
+            let decode = async move { paths.iter().flatten().for_each(|p| _ = warmer.colour(p)) };
+            *ahead = Some((sky.weather.form_id, Some(nvf_assets::read_pool::spawn_at(nvf_assets::read_pool::ReadPriority::NOW, decode).0)));
+        }
+        let task = ahead.as_mut().map(|a| &mut a.1);
+        task.is_some_and(|t| {
+            if t.as_mut().is_some_and(|t| bevy::tasks::futures::check_ready(t).is_some()) {
+                *t = None;
+            }
+            t.is_some()
+        })
+    };
     // Set 0 shows the current weather while no fade runs; during a fade the set whose
     // texture already shows the new weather keeps it.
     for (mut cl, m, mut t, mut vis) in &mut clouds {
@@ -4176,6 +4192,10 @@ pub fn update_clouds(
             continue;
         };
         let new_texture = cl.shows != Some(w.form_id);
+        if new_texture && waits && cl.set == 0 {
+            *vis = Visibility::Hidden;
+            continue;
+        }
         let c = sky.cloud_color_for(w, cl.layer);
         let eff_alpha = if let Some(ov) = sky.codemod_override.as_deref() {
             let op = ov.cloud_opacity.unwrap_or(1.0);
@@ -4207,12 +4227,14 @@ pub fn update_clouds(
                 mat.base.base_color_texture = w.cloud_textures[cl.layer].as_deref().and_then(|p| {
                     // A texture the base game's own weather names and no archive has is
                     // no fault to report (#2408): the layer stays without a texture.
-                    let absent = official_plugin(w.plugin.as_deref()) && !data.vfs.exists(&nvf_assets::texture::resolved_path(p, |q| data.vfs.exists(q)));
+                    let vfs = &models.data.vfs;
+                    let absent = official_plugin(w.plugin.as_deref()) && !vfs.exists(&nvf_assets::texture::resolved_path(p, |q| vfs.exists(q)));
                     if absent {
                         debug!("clouds: layer {} of {}: {p} is in no archive (named by {}): no texture", cl.layer, w.edid.as_deref().unwrap_or("?"), w.plugin.as_deref().unwrap_or("?"));
                         return None;
                     }
-                    textures.get(p, true, &data, &mut images, None)
+                    let m = &mut models;
+                    m.textures.get(p, true, &m.data, &mut m.images, None)
                 });
                 cl.shows = Some(w.form_id);
             }
@@ -5118,7 +5140,7 @@ mod tests {
             choices: vec![choice(SAVED), choice(2)],
             image_space: None,
             world_image_space_id: None,
-            weather_fog_overrides: HashMap::new(),
+            weather_fog_overrides: ::std::collections::HashMap::new(),
             weather_visual_overrides: WeatherVisualOverrides::default(),
             adapters: HashMap::new(),
             changed: true,
@@ -5203,7 +5225,7 @@ mod tests {
             choices: vec![Choice { weather: weather(LISTED), chance: 100, global: None }, Choice { weather: weather(GATED), chance: 100, global: Some(gate) }],
             image_space: None,
             world_image_space_id: None,
-            weather_fog_overrides: HashMap::new(),
+            weather_fog_overrides: ::std::collections::HashMap::new(),
             weather_visual_overrides: WeatherVisualOverrides::default(),
             adapters: HashMap::new(),
             changed: true,

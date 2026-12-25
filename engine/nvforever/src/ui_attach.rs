@@ -53,7 +53,7 @@ use bevy::window::PrimaryWindow;
 use fnv_sim::FormId;
 use nvf_play::script::ScriptState;
 use nvf_play::{PlayerCamera, RefNodes};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// The camera the attached rects are projected through: the player's main view. One alias,
 /// so a later marker for the main view camera (#1753) is switched in here alone [design].

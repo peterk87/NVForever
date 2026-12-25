@@ -812,10 +812,99 @@ pub struct DetectionEvent {
 pub const PLAYER_HIT_TARGET_SECONDS: f64 = 5.0;
 
 /// Every actor's [`Awareness`], the events not yet heard and the changes not yet told.
+static NEXT_AWARENESS_REV: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+fn next_awareness_rev() -> u64 {
+    NEXT_AWARENESS_REV.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Revision-tracked wrapper around `BTreeMap<FormId, Awareness>` so `Game::combat_blocks`
+/// can skip scanning `awareness.actors` on frames where no actor's awareness changed [design].
+#[derive(Debug, Clone)]
+pub struct AwarenessActors {
+    map: BTreeMap<FormId, Awareness>,
+    rev: u64,
+}
+
+impl Default for AwarenessActors {
+    fn default() -> Self {
+        Self { map: BTreeMap::new(), rev: next_awareness_rev() }
+    }
+}
+
+/// The revision only tells copies apart: two with the same actors are equal.
+impl PartialEq for AwarenessActors {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
+impl std::ops::Deref for AwarenessActors {
+    type Target = BTreeMap<FormId, Awareness>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.map
+    }
+}
+
+impl<'a> IntoIterator for &'a AwarenessActors {
+    type Item = (&'a FormId, &'a Awareness);
+    type IntoIter = std::collections::btree_map::Iter<'a, FormId, Awareness>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.map.iter()
+    }
+}
+
+impl AwarenessActors {
+    pub fn from_map(map: BTreeMap<FormId, Awareness>) -> Self {
+        Self { map, rev: next_awareness_rev() }
+    }
+
+    #[inline]
+    pub fn rev(&self) -> u64 {
+        self.rev
+    }
+
+    pub fn entry(&mut self, id: FormId) -> std::collections::btree_map::Entry<'_, FormId, Awareness> {
+        self.rev = next_awareness_rev();
+        self.map.entry(id)
+    }
+
+    pub fn get_mut(&mut self, id: &FormId) -> Option<&mut Awareness> {
+        let out = self.map.get_mut(id);
+        if out.is_some() {
+            self.rev = next_awareness_rev();
+        }
+        out
+    }
+
+    pub fn insert(&mut self, id: FormId, a: Awareness) -> Option<Awareness> {
+        self.rev = next_awareness_rev();
+        self.map.insert(id, a)
+    }
+
+    pub fn remove(&mut self, id: &FormId) -> Option<Awareness> {
+        let out = self.map.remove(id);
+        if out.is_some() {
+            self.rev = next_awareness_rev();
+        }
+        out
+    }
+
+    pub fn clear(&mut self) {
+        if !self.map.is_empty() {
+            self.rev = next_awareness_rev();
+            self.map.clear();
+        }
+    }
+}
+
 /// Saves keep the actors in a fight and `forced` (#971); the rest the engine measures again.
 #[derive(Debug, Clone, Default)]
 pub struct Awarenesses {
-    pub actors: BTreeMap<FormId, Awareness>,
+    pub actors: AwarenessActors,
     pub events: Vec<DetectionEvent>,
     /// State changes since the engine last took them.
     pub changes: Vec<Change>,
@@ -2034,7 +2123,7 @@ impl Game<'_> {
     /// and neither a fixture nor combat-disabled ([`Game::is_fixture`],
     /// [`Game::combat_disabled`]: they never fight).
     fn takes_part_against_player(&self, actor: FormId) -> bool {
-        let out = self.world.is_enabled(actor).is_ok_and(|on| !on) || self.world.peek(actor).is_some_and(|r| r.deleted());
+        let out = !self.world.present_or(actor, true);
         !self.is_dead(actor) && !out && !self.ai_off(actor) && !self.is_fixture(actor) && !self.combat_disabled(actor)
     }
 
@@ -2768,6 +2857,15 @@ impl Game<'_> {
     ///   [hypothesis: OnDeath tells the end].
     pub fn combat_blocks(&mut self) {
         self.end_runaways_fights();
+        let use_cache = self.use_script_cache();
+        let rev = self.awareness.actors.rev();
+        if use_cache && self.combat_blocks_rev == Some((rev, self.fighting.len())) {
+            return;
+        }
+        if use_cache && self.awareness.actors.is_empty() && self.fighting.is_empty() {
+            self.combat_blocks_rev = Some((rev, 0));
+            return;
+        }
         let started: Vec<(FormId, Option<FormId>)> = self
             .awareness
             .actors
@@ -2787,6 +2885,11 @@ impl Game<'_> {
             self.fighting.insert(r);
             self.ref_event(r, event::ON_START_COMBAT, target.map(|t| Value::Ref(t.0)), target);
             self.queue_code_mod_event(crate::code_mod::Event::Combat { actor: r, target, started: true });
+        }
+        if use_cache {
+            // Store the pre-dispatch `rev` so any awareness mutation performed inside an
+            // OnStartCombat / OnCombatEnd script forces a re-check on the next tick.
+            self.combat_blocks_rev = Some((rev, self.fighting.len()));
         }
     }
 }

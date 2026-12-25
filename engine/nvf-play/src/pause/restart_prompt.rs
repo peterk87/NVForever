@@ -217,7 +217,7 @@ pub(super) fn add(app: &mut App) {
         .init_resource::<Watch>()
         .init_resource::<Prompt>()
         .add_systems(PreUpdate, clear_form_over)
-        .add_systems(Update, (keys, clicks, follow_save, watch, draw).chain().after(crate::PlaySet::Ui));
+        .add_systems(Update, nvf_assets::gated((keys, clicks, follow_save, watch, draw).chain(), may_ask).after(crate::PlaySet::Ui));
     add_setting(
         app,
         Setting {
@@ -231,6 +231,16 @@ pub(super) fn add(app: &mut App) {
             slider: None,
         },
     );
+}
+
+/// Whether the settings page is up on this screen.
+fn page_up(paused: Option<&Paused>, page: Option<&Page>) -> bool {
+    paused.is_some_and(|p| p.0) && page.is_some_and(|p| matches!(p, Page::Settings { .. }))
+}
+
+/// Whether the settings page opens or closes, or the question is due, up or to be drawn.
+fn may_ask(paused: Option<Res<Paused>>, page: Option<Res<Page>>, watch: Res<Watch>, prompt: Res<Prompt>) -> bool {
+    page_up(paused.as_deref(), page.as_deref()) != watch.on_page || watch.due.is_some() || prompt.dirty || !matches!(prompt.stage, Stage::Closed)
 }
 
 fn clear_form_over(mut p: ResMut<Prompt>, over: Option<ResMut<FormOver>>) {
@@ -262,7 +272,7 @@ fn free_to_ask(world: &World) -> bool {
 
 /// Follow the settings page, and ask when the question is due.
 fn watch(world: &mut World) {
-    let on_page = world.get_resource::<Paused>().is_some_and(|p| p.0) && world.get_resource::<Page>().is_some_and(|p| matches!(p, Page::Settings { .. }));
+    let on_page = page_up(world.get_resource::<Paused>(), world.get_resource::<Page>());
     if world.resource::<Watch>().on_page != on_page {
         let now = snapshot(world);
         world.resource_mut::<Watch>().step(on_page, || now);
@@ -365,8 +375,7 @@ fn keys(world: &mut World) {
     }
 }
 
-fn clicks(world: &mut World) {
-    let mut q = world.query_filtered::<(&PointerState, &Choice), Changed<PointerState>>();
+fn clicks(world: &mut World, q: &mut QueryState<(&PointerState, &Choice), Changed<PointerState>>) {
     let mut pressed = None;
     let mut hovered = None;
     for (s, c) in q.iter(world) {

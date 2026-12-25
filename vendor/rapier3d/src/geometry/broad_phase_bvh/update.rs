@@ -295,8 +295,23 @@ impl BroadPhaseBvh {
             #[cfg(not(feature = "parallel"))]
             self.tree.refit(&mut self.workspace);
         } else {
-            self.tree
-                .refit_partial(&self.prev_updated_leaves, &self.curr_updated_leaves);
+            #[cfg(feature = "std")]
+            let shared = {
+                static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                *ON.get_or_init(|| std::env::var("NVF_SHARED_REFIT").ok().is_none_or(|v| v == "1"))
+            };
+            #[cfg(not(feature = "std"))]
+            let shared = false;
+            if shared {
+                self.tree.refit_partial_shared(
+                    &self.prev_updated_leaves,
+                    &self.curr_updated_leaves,
+                    &mut self.workspace,
+                );
+            } else {
+                self.tree
+                    .refit_partial(&self.prev_updated_leaves, &self.curr_updated_leaves);
+            }
         }
         core::mem::swap(&mut self.prev_updated_leaves, &mut self.curr_updated_leaves);
 
@@ -324,9 +339,16 @@ impl BroadPhaseBvh {
             // beyond the (amortized) buffer.
             let mut candidates = core::mem::take(&mut self.candidates_workspace);
             candidates.clear();
+            // Leaves in InteractionGroups::none() fail every groups test,
+            // including mixed And/Or rules. Queries still need the leaves.
             self.tree
-                .traverse_bvtt_single_tree::<{ Self::CHANGE_DETECTION_ENABLED }>(
+                .traverse_bvtt_single_tree_filtered::<{ Self::CHANGE_DETECTION_ENABLED }>(
                     &mut self.workspace,
+                    |index| {
+                        colliders.get_unknown_gen(index).is_some_and(|(co, _)| {
+                            co.flags.collision_groups != crate::geometry::InteractionGroups::none()
+                        })
+                    },
                     &mut |co1, co2| candidates.push((co1, co2)),
                 );
             candidates
@@ -356,6 +378,18 @@ impl BroadPhaseBvh {
                         }
                     }
 
+                    // Query-only actors overlap many other leaves, including
+                    // each other. Their groups reject the pair without a hash
+                    // probe or either parent lookup. Keep the same predicate
+                    // for mixed And/Or filters and the same candidate order.
+                    if !collider1
+                        .flags
+                        .collision_groups
+                        .test(collider2.flags.collision_groups)
+                    {
+                        return None;
+                    }
+
                     if self.pairs.contains_key(&(handle1, handle2)) {
                         return None;
                     }
@@ -383,14 +417,6 @@ impl BroadPhaseBvh {
                             .flags
                             .active_collision_types
                             .test(rb_type1, rb_type2)
-                    {
-                        return None;
-                    }
-
-                    if !collider1
-                        .flags
-                        .collision_groups
-                        .test(collider2.flags.collision_groups)
                     {
                         return None;
                     }

@@ -9,8 +9,8 @@
 //! thread which script is running. The frames end on the game's state, not on the clock
 //! (#7900): a time limit cut them short on a slow machine and left mods out of MCM's list.
 
+use fnv_sim::form::FormMap;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,7 +80,7 @@ pub const SLOWEST_KEPT: usize = 5;
 /// The time each script took over the frames.
 #[derive(Debug, Default)]
 pub(crate) struct ScriptTimes {
-    times: HashMap<FormId, (Arc<str>, Duration)>,
+    times: FormMap<(Arc<str>, Duration)>,
 }
 
 impl ScriptTimes {

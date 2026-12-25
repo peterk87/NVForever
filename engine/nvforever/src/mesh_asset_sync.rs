@@ -7,18 +7,17 @@
 //! of CPU in ETW profiling. Mirroring `MaterialMeshIndex<M>` in vendored `bevy_pbr`, this
 //! plugin maintains an incremental `AssetId<Mesh> -> Vec<Entity>` reverse index and marks
 //! only the entities referencing modified mesh assets, while gating the upstream system
-//! with `run_if(|| false)` so every `.before`/`.after`/`.ambiguous_with` ordering edge stays
+//! with `run_if(nvf_never)` so every `.before`/`.after`/`.ambiguous_with` ordering edge stays
 //! intact.
 
 use bevy::asset::{AssetEvent, AssetEventSystems, AssetId};
-use bevy::ecs::entity::EntityHashMap;
+use bevy::camera::visibility::NvfMeshOwners;
 use bevy::ecs::system::ParamSet;
 use bevy::mesh::{
     mark_2d_meshes_as_changed_if_their_assets_changed,
     mark_3d_meshes_as_changed_if_their_assets_changed, skinning::SkinnedMeshInverseBindposes, Mesh,
     Mesh3d,
 };
-use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 
 /// Drop-in replacement for [`bevy::mesh::MeshPlugin`] [design].
@@ -26,13 +25,14 @@ use bevy::prelude::*;
 /// Registers the exact same mesh assets and 2D mesh sync, replaces the O(N) 3D mesh
 /// scan with [`mark_3d_meshes_as_changed_indexed`], and keeps
 /// `mark_3d_meshes_as_changed_if_their_assets_changed` in the schedule as a disabled
-/// (`run_if(|| false)`) ordering anchor so every external `.before`/`.after` edge
+/// (`run_if(nvf_never)`) ordering anchor so every external `.before`/`.after` edge
 /// (`mesh_terrain_blend`, `bevy_pbr::material`) remains valid.
 pub struct MeshAssetSyncPlugin;
 
 impl Plugin for MeshAssetSyncPlugin {
     fn build(&self, app: &mut App) {
-        app.init_asset::<Mesh>()
+        app.init_resource::<NvfMeshOwners>()
+            .init_asset::<Mesh>()
             .init_asset::<SkinnedMeshInverseBindposes>()
             .register_asset_reflect::<Mesh>()
             .add_systems(
@@ -44,46 +44,9 @@ impl Plugin for MeshAssetSyncPlugin {
                         .before(mark_3d_meshes_as_changed_if_their_assets_changed),
                     mark_3d_meshes_as_changed_if_their_assets_changed
                         .after(AssetEventSystems)
-                        .run_if(|| false),
+                        .run_if(bevy::ecs::schedule::nvf_never),
                 ),
             );
-    }
-}
-
-#[derive(Default)]
-struct MeshAssetIndex {
-    initialized: bool,
-    entity_mesh: EntityHashMap<AssetId<Mesh>>,
-    by_mesh: HashMap<AssetId<Mesh>, Vec<Entity>>,
-}
-
-impl MeshAssetIndex {
-    fn remove_from_mesh(&mut self, mesh_id: AssetId<Mesh>, entity: Entity) {
-        if let Some(list) = self.by_mesh.get_mut(&mesh_id) {
-            if let Some(pos) = list.iter().position(|&e| e == entity) {
-                list.swap_remove(pos);
-            }
-            if list.is_empty() {
-                self.by_mesh.remove(&mesh_id);
-            }
-        }
-    }
-
-    fn upsert(&mut self, entity: Entity, mesh_id: AssetId<Mesh>) {
-        if let Some(&old) = self.entity_mesh.get(&entity) {
-            if old == mesh_id {
-                return;
-            }
-            self.remove_from_mesh(old, entity);
-        }
-        self.entity_mesh.insert(entity, mesh_id);
-        self.by_mesh.entry(mesh_id).or_default().push(entity);
-    }
-
-    fn remove(&mut self, entity: Entity) {
-        if let Some(old) = self.entity_mesh.remove(&entity) {
-            self.remove_from_mesh(old, entity);
-        }
     }
 }
 
@@ -98,6 +61,26 @@ struct ModifiedMeshes {
     order: Vec<AssetId<Mesh>>,
 }
 
+/// The few meshes compared one by one before a frame's list is sorted instead.
+const FEW_MESHES: usize = 8;
+
+/// `id` was modified: kept once while a few assets change repeatedly; with many distinct
+/// ones [`settle`] takes the repeats out in one go.
+fn note(modified: &mut Vec<AssetId<Mesh>>, id: AssetId<Mesh>) {
+    if modified.len() >= FEW_MESHES || !modified.contains(&id) {
+        modified.push(id);
+    }
+}
+
+/// Each mesh once. Every entity has just one mesh and the `set_changed` writes use a single
+/// tick, so the order does not matter.
+fn settle(modified: &mut Vec<AssetId<Mesh>>) {
+    if modified.len() > FEW_MESHES {
+        modified.sort_unstable();
+        modified.dedup();
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn mark_3d_meshes_as_changed_indexed(
     mut queries: ParamSet<(
@@ -107,24 +90,27 @@ fn mark_3d_meshes_as_changed_indexed(
     )>,
     mut removed: RemovedComponents<Mesh3d>,
     mut mesh_events: MessageReader<AssetEvent<Mesh>>,
-    mut index: Local<MeshAssetIndex>,
+    mut index: ResMut<NvfMeshOwners>,
     mut ids: Local<ModifiedMeshes>,
     mut stale: Local<Vec<Entity>>,
     mut counts: Option<ResMut<crate::profile::MeshSyncCounts>>,
 ) {
+    // Publish this snapshot even if no handles changed. No ordering edge
+    // to visibility is necessary. The reader falls back on a stale tick.
+    index.many_changes = removed.len() > 256;
     if !index.initialized {
         index.initialized = true;
         for _ in removed.read() {}
-        for (entity, mesh) in &queries.p1() {
+        queries.p1().iter().for_each(|(entity, mesh)| {
             index.upsert(entity, mesh.0.id());
-        }
+        });
     } else {
         for entity in removed.read() {
             index.remove(entity);
         }
-        for (entity, mesh) in &queries.p0() {
+        queries.p0().iter().for_each(|(entity, mesh)| {
             index.upsert(entity, mesh.0.id());
-        }
+        });
     }
 
     let ModifiedMeshes { modified, raw, seen, order } = &mut *ids;
@@ -141,10 +127,9 @@ fn mark_3d_meshes_as_changed_indexed(
         events = raw.len();
         let t = std::time::Instant::now();
         for id in raw.iter() {
-            if !modified.contains(id) {
-                modified.push(*id);
-            }
+            note(modified, *id);
         }
+        settle(modified);
         let list = t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
         seen.clear();
@@ -159,12 +144,10 @@ fn mark_3d_meshes_as_changed_indexed(
     } else {
         for event in mesh_events.read() {
             if let AssetEvent::Modified { id } = event {
-                events += 1;
-                if !modified.contains(id) {
-                    modified.push(*id);
-                }
+                note(modified, *id);
             }
         }
+        settle(modified);
         None
     };
     if modified.is_empty() {

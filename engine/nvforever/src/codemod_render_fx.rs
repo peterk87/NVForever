@@ -16,13 +16,12 @@
 use bevy::asset::{AssetId, RenderAssetUsages};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{Hdr, ImageRenderTarget, RenderTarget};
-use bevy::core_pipeline::fullscreen_material::fullscreen_material_system;
 use bevy::core_pipeline::prepass::{DepthPrepass, ViewPrepassTextures};
 use bevy::core_pipeline::tonemapping::tonemapping;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::light::NotShadowCaster;
 use bevy::prelude::*;
-use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
+use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::binding_types::{
     sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer_sized,
 };
@@ -50,11 +49,11 @@ use nvf_play::codemod_p2a::fnv_codemod;
 use nvf_play::codemod_p3c::{ActiveMaterialLayer, Phase3cBridge, Phase3cEngineOp};
 use nvf_play::hud::HudView;
 use nvf_play::RefVisual;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codemod_vfx::CodemodVfxState;
 use crate::fly::FlyCam;
-use crate::imagespace::ImageSpaceGrade;
 use crate::reflection::{ReflectionCamera, WATER_LAYER};
 use crate::volumetric_clouds::FLAT_CLOUD_LAYER;
 
@@ -1510,7 +1509,7 @@ fn sync_render_fx(
         // Snapshot & fold each targeted entity from its unpatched baseline.
         let elapsed = state.elapsed_secs;
         for (entity, specs) in entity_layers {
-            if let std::collections::hash_map::Entry::Vacant(e) = state.material_snapshots.entry(entity) {
+            if let bevy::platform::collections::hash_map::Entry::Vacant(e) = state.material_snapshots.entry(entity) {
                 if let Ok(mat_comp) = mesh_mats.get(entity) {
                     let orig_handle = mat_comp.0.clone();
                     let Some(orig_mat) = materials.get(&orig_handle).cloned() else {
@@ -1726,7 +1725,7 @@ pub struct CodemodRenderFxPlugin;
 impl Plugin for CodemodRenderFxPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CodemodRenderFxState>()
-            .add_plugins(ExtractComponentPlugin::<CodemodPostShaders>::default())
+            .add_plugins(crate::extract_on_change::ExtractInPlacePlugin::<CodemodPostShaders>::on_change())
             .init_resource::<bevy::render::globals::SurfaceWeather>()
             .init_resource::<bevy::render::globals::SurfaceField>()
             .init_resource::<crate::surface_weather::WeatherField>()
@@ -1754,7 +1753,7 @@ impl Plugin for CodemodRenderFxPlugin {
                 codemod_post_pass
                     .in_set(Core3dSystems::PostProcess)
                     .after(tonemapping)
-                    .after(fullscreen_material_system::<ImageSpaceGrade>),
+                    .after(crate::imagespace::grade_pass),
             );
     }
 }

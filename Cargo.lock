@@ -1393,7 +1393,7 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "fnv-actor"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-esm",
  "fnv-nif",
@@ -1410,7 +1410,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-ai"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-esm",
  "fnv-extender",
@@ -1421,11 +1421,12 @@ dependencies = [
  "fnv-world",
  "serde",
  "serde_json",
+ "tracing",
 ]
 
 [[package]]
 name = "fnv-bsa"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-inflate",
  "fnv-util",
@@ -1439,7 +1440,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-codemod"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1478,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-collide"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-nif",
  "proptest",
@@ -1490,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-combat"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-esm",
  "fnv-sim",
@@ -1502,7 +1503,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-dds"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "png",
  "proptest",
@@ -1511,7 +1512,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-esm"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "bytes",
  "fnv-inflate",
@@ -1528,7 +1529,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-extender"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-esm",
  "fnv-game",
@@ -1550,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-font"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-util",
  "thiserror 2.0.21",
@@ -1558,8 +1559,9 @@ dependencies = [
 
 [[package]]
 name = "fnv-game"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
+ "fnv-bsa",
  "fnv-esm",
  "fnv-extender",
  "fnv-install",
@@ -1589,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-inflate"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "adler2",
  "flate2",
@@ -1599,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-install"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "directories",
  "nvf-build",
@@ -1610,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-nav"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-esm",
  "fnv-util",
@@ -1624,7 +1626,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-nif"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-bsa",
  "fnv-dds",
@@ -1637,7 +1639,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-pbr"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-dds",
  "fnv-vfs",
@@ -1646,7 +1648,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-phys"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-collide",
  "fnv-esm",
@@ -1662,7 +1664,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-save"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-install",
  "fnv-util",
@@ -1674,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-script"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fancy-regex",
  "fnv-esm",
@@ -1687,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-sim"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-esm",
  "fnv-util",
@@ -1698,27 +1700,28 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "smallvec",
  "thiserror 2.0.21",
  "tracing",
 ]
 
 [[package]]
 name = "fnv-spt"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "fnv-ui"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-util",
 ]
 
 [[package]]
 name = "fnv-util"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "encoding_rs",
  "hex",
@@ -1731,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-vfs"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "cap-fs-ext",
  "cap-std",
@@ -1746,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-voice"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-esm",
  "fnv-game",
@@ -1761,7 +1764,7 @@ dependencies = [
 
 [[package]]
 name = "fnv-world"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "fnv-esm",
  "fnv-nif",
@@ -1772,7 +1775,7 @@ dependencies = [
 
 [[package]]
 name = "fnvtool"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -3110,11 +3113,11 @@ dependencies = [
 
 [[package]]
 name = "nvf-build"
-version = "0.10.1"
+version = "0.10.2"
 
 [[package]]
 name = "nvf-dlss-files"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "flate2",
  "fnv-install",
@@ -3126,7 +3129,7 @@ dependencies = [
 
 [[package]]
 name = "nvf-launcher"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "bytemuck",
  "eframe",
@@ -3156,7 +3159,7 @@ dependencies = [
 
 [[package]]
 name = "nvf-nat"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "proptest",
  "sha2",
@@ -3164,7 +3167,7 @@ dependencies = [
 
 [[package]]
 name = "nvf-relay"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "getrandom 0.3.4",
  "nvf-nat",
@@ -3172,7 +3175,7 @@ dependencies = [
 
 [[package]]
 name = "nvf-settings-layout"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -3180,7 +3183,7 @@ dependencies = [
 
 [[package]]
 name = "nvf-signal"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "nvf-nat",
  "proptest",
@@ -3191,7 +3194,7 @@ dependencies = [
 
 [[package]]
 name = "nvf-signal-server"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "getrandom 0.3.4",
  "nvf-signal",
@@ -3201,7 +3204,7 @@ dependencies = [
 
 [[package]]
 name = "nvf-test-data"
-version = "0.10.1"
+version = "0.10.2"
 
 [[package]]
 name = "nvf_capture"
@@ -3631,8 +3634,6 @@ dependencies = [
 [[package]]
 name = "parry3d"
 version = "0.31.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b626edc0b497dba4bdf6e1e0797895294ed9f61dac2bd28cb5d34d37ad2ca7e"
 dependencies = [
  "approx",
  "arrayvec",

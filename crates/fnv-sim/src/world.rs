@@ -22,6 +22,13 @@ use crate::inventory::{unequipped, Extra, Inventory, Pick};
 use crate::leveled::{self, LeveledError};
 use crate::refs::{EnableParent, PlacedHot, PlacedRef, RefTable};
 
+// A child of this module and not of the crate, so that nothing here or elsewhere can reach
+// the references for writing but through it.
+#[path = "noted_refs.rs"]
+mod noted_refs;
+pub use noted_refs::CopyReport;
+use noted_refs::NotedRefs;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SimConfig {
     pub seed: u64,
@@ -139,6 +146,18 @@ pub struct ItemOverride {
     pub armor_dr: Option<f32>,
     pub weight: Option<f32>,
     pub health: Option<i32>,
+}
+
+impl ItemOverride {
+    /// What of it a hit on worn armour reads: slots, DT, DR and full health.
+    fn armor_figures(&self) -> (Option<u32>, Option<f32>, Option<f32>, Option<i32>) {
+        (self.slots, self.armor_dt, self.armor_dr, self.health)
+    }
+}
+
+fn next_armor_override_revision() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The offset across the ground, from the player's position, of place `slot` around a
@@ -602,16 +621,39 @@ impl TemporarySceneBase {
 }
 
 /// Lazy incremental cell -> materialised-refs index so `GetFirstRef`/`GetRefs` cell
-/// walks avoid scanning every materialised reference in `World::refs` [design].
-#[derive(Default)]
+/// walks avoid scanning every materialised reference in `World::refs`, while also
+/// tracking monotonic `cell_or_base_rev`, `equipped_rev`, and a bounded cell-change log
+/// for incremental script/trigger/effects caches [design].
 struct ChangedCellIndex {
     built: bool,
     by_cell: FormMap<Vec<FormId>>,
-    ref_cell: FormMap<Option<FormId>>,
+    /// Materialised refs with the live open flag at the last sync.
+    open_refs: BTreeSet<FormId>,
+    /// Per-materialised-ref `(cell, base, equipped_rev, open)` (where `equipped_rev` is `0`
+    /// when `inventory` is `None`, else `inv.equipped_revision()`).
+    ref_meta: FormMap<(Option<FormId>, FormId, u64, bool)>,
     dirty: Vec<FormId>,
+    cell_or_base_rev: u64,
+    equipped_rev: u64,
+    cell_change_log: Vec<(u64, FormId)>,
+    cell_full_rev: u64,
 }
 
 impl ChangedCellIndex {
+    fn new(serial: u64) -> Self {
+        Self {
+            built: false,
+            by_cell: FormMap::default(),
+            open_refs: BTreeSet::new(),
+            ref_meta: FormMap::default(),
+            dirty: Vec::new(),
+            cell_or_base_rev: serial,
+            equipped_rev: serial,
+            cell_change_log: Vec::new(),
+            cell_full_rev: serial,
+        }
+    }
+
     #[inline]
     fn mark_dirty(&mut self, id: FormId) {
         if self.built {
@@ -622,46 +664,85 @@ impl ChangedCellIndex {
     fn sync(&mut self, refs: &FormMap<RefState>) {
         if !self.built {
             self.by_cell.clear();
-            self.ref_cell.clear();
+            self.open_refs.clear();
+            self.ref_meta.clear();
             self.dirty.clear();
+            self.cell_change_log.clear();
             for (&id, s) in refs {
-                self.ref_cell.insert(id, s.cell);
+                let eq = s.inventory.as_ref().map_or(0, Inventory::equipped_revision);
+                self.ref_meta.insert(id, (s.cell, s.base, eq, s.open));
+                if s.open {
+                    self.open_refs.insert(id);
+                }
                 if let Some(c) = s.cell {
                     self.by_cell.entry(c).or_default().push(id);
                 }
             }
             self.built = true;
+            self.cell_or_base_rev += 1;
+            self.cell_full_rev = self.cell_or_base_rev;
+            self.equipped_rev += 1;
             return;
         }
         if self.dirty.is_empty() {
             return;
         }
         for id in self.dirty.drain(..) {
-            let new_cell = refs.get(&id).and_then(|s| s.cell);
-            let old_cell = self.ref_cell.get(&id).copied().flatten();
-            if old_cell == new_cell {
-                if new_cell.is_none() && !refs.contains_key(&id) {
-                    self.ref_cell.remove(&id);
-                }
+            let new_meta = refs.get(&id).map(|s| {
+                (s.cell, s.base, s.inventory.as_ref().map_or(0, Inventory::equipped_revision), s.open)
+            });
+            let old_meta = self.ref_meta.get(&id).copied();
+            if old_meta == new_meta {
                 continue;
             }
-            if let Some(old) = old_cell {
-                if let Some(bucket) = self.by_cell.get_mut(&old) {
-                    if let Some(pos) = bucket.iter().position(|&x| x == id) {
-                        bucket.swap_remove(pos);
+            let open = new_meta.is_some_and(|m| m.3);
+            if open != old_meta.is_some_and(|m| m.3) {
+                if open {
+                    self.open_refs.insert(id);
+                } else {
+                    self.open_refs.remove(&id);
+                }
+            }
+            let old_cell = old_meta.and_then(|m| m.0);
+            let new_cell = new_meta.and_then(|m| m.0);
+            let old_base = old_meta.map(|m| m.1);
+            let new_base = new_meta.map(|m| m.1);
+            let old_eq = old_meta.map_or(0, |m| m.2);
+            let new_eq = new_meta.map_or(0, |m| m.2);
+
+            if old_cell != new_cell {
+                if let Some(old) = old_cell {
+                    if let Some(bucket) = self.by_cell.get_mut(&old) {
+                        if let Some(pos) = bucket.iter().position(|&x| x == id) {
+                            bucket.swap_remove(pos);
+                        }
+                        if bucket.is_empty() {
+                            self.by_cell.remove(&old);
+                        }
                     }
-                    if bucket.is_empty() {
-                        self.by_cell.remove(&old);
+                }
+                if let Some(new) = new_cell {
+                    self.by_cell.entry(new).or_default().push(id);
+                }
+            }
+            if let Some(meta) = new_meta {
+                self.ref_meta.insert(id, meta);
+            } else {
+                self.ref_meta.remove(&id);
+            }
+            if old_cell != new_cell || old_base != new_base {
+                self.cell_or_base_rev += 1;
+                if old_cell != new_cell {
+                    self.cell_change_log.push((self.cell_or_base_rev, id));
+                    if self.cell_change_log.len() > 2048 {
+                        let drop_rev = self.cell_change_log[1023].0;
+                        self.cell_change_log.drain(..1024);
+                        self.cell_full_rev = drop_rev;
                     }
                 }
             }
-            if let Some(new) = new_cell {
-                self.by_cell.entry(new).or_default().push(id);
-                self.ref_cell.insert(id, Some(new));
-            } else if refs.contains_key(&id) {
-                self.ref_cell.insert(id, None);
-            } else {
-                self.ref_cell.remove(&id);
+            if old_eq != new_eq {
+                self.equipped_rev += 1;
             }
         }
     }
@@ -676,8 +757,9 @@ pub struct World<'a> {
     roll_level: Option<u16>,
     /// O(1) runtime reference table keyed by `FastFormIdHasher`; deterministic FormID-ordered
     /// iteration (`changed`, `created`, `snapshot`, `restock_merchants`) walks `sorted_refs`
-    /// [design].
-    refs: FormMap<RefState>,
+    /// [design]. Written only through [`NotedRefs`], which notes it for a save's copy
+    /// prepared ahead ([`World::copy_ahead`]).
+    refs: NotedRefs,
     sorted_refs: std::collections::BTreeSet<FormId>,
     /// Lazy incremental cell -> materialised-refs index synced on demand [design].
     cell_index: std::sync::Mutex<ChangedCellIndex>,
@@ -728,6 +810,8 @@ pub struct World<'a> {
     /// `SetArmorClass`, `SetIsPowerArmor`, `SetIsPlayable`, `SetArmorDT`,
     /// `SetArmorArmorRating`, `SetWeight`, `SetObjectHealth`). Not saved.
     item_overrides: BTreeMap<FormId, ItemOverride>,
+    /// [`World::armor_override_revision`].
+    armor_override_rev: u64,
     /// Game settings changed at run time (the console's `SetGameSetting`), by lower-case
     /// Editor ID; they replace the record's value for [`World::setting_value`] readers.
     /// Kept for the session, not saved ([`WorldSession`]).
@@ -762,6 +846,9 @@ pub struct World<'a> {
     pub(crate) zone_respawns: BTreeMap<FormId, bool>,
     /// The leveled-list level fixed per reference (`crate::zones`).
     pub(crate) ref_levels: BTreeMap<FormId, crate::zones::LevelAt>,
+    /// Monotonic revision bumped on every mutation to `ref_levels` (initialized from the
+    /// world's unique serial so replacing or restoring a world always differs).
+    pub(crate) ref_levels_rev: u64,
     /// Death items owed to dead actors not read yet, rolled into the inventory when it is
     /// first made ([`World::add_death_item`]).
     death_items: BTreeMap<FormId, FormId>,
@@ -832,6 +919,10 @@ pub struct World<'a> {
     /// currently present in `self.refs`, so `dropped::sync_drawn` iterates O(non-actor drops)
     /// instead of scanning thousands of dynamic actors [design].
     non_actor_created: std::collections::BTreeSet<FormId>,
+    /// Candidate actor dynamic references (`>= FormId::FIRST_DYNAMIC`, NPC_/CREA/LVLN/LVLC)
+    /// currently present in `self.refs`, so `Game::created_actors` iterates O(created actors)
+    /// instead of scanning all dynamic drops and markers [design].
+    actor_created: std::collections::BTreeSet<FormId>,
     next_dynamic: u32,
     rng: ChaCha8Rng,
     /// Co-op replication: the references whose state was reached for writing
@@ -849,9 +940,9 @@ impl<'a> World<'a> {
             placed,
             cfg,
             roll_level: None,
-            refs: FormMap::default(),
+            refs: NotedRefs::default(),
             sorted_refs: std::collections::BTreeSet::new(),
-            cell_index: std::sync::Mutex::new(ChangedCellIndex::default()),
+            cell_index: std::sync::Mutex::new(ChangedCellIndex::new(serial)),
             temporary_scene_bases: BTreeMap::new(),
             temporary_scene_ref_models: BTreeMap::new(),
             globals: BTreeMap::new(),
@@ -869,6 +960,7 @@ impl<'a> World<'a> {
             created_inventory_sources: BTreeMap::new(),
             clone_items: BTreeMap::new(),
             item_overrides: BTreeMap::new(),
+            armor_override_rev: 0,
             setting_changes: BTreeMap::new(),
             settings_generation: 0,
             power_armor_training: false,
@@ -880,6 +972,7 @@ impl<'a> World<'a> {
             zone_levels: BTreeMap::new(),
             zone_respawns: BTreeMap::new(),
             ref_levels: BTreeMap::new(),
+            ref_levels_rev: serial,
             death_items: BTreeMap::new(),
             deleted_created: BTreeMap::new(),
             transient_refs: BTreeSet::new(),
@@ -898,6 +991,7 @@ impl<'a> World<'a> {
             created_epoch: serial,
             non_actor_created_gen: 1,
             non_actor_created: std::collections::BTreeSet::new(),
+            actor_created: std::collections::BTreeSet::new(),
             next_dynamic: FormId::FIRST_DYNAMIC.0,
             rng: ChaCha8Rng::seed_from_u64(cfg.seed),
             touched: None,
@@ -998,6 +1092,12 @@ impl<'a> World<'a> {
         self.non_actor_created.iter().filter_map(|&id| self.refs.get(&id).map(|s| (id, s)))
     }
 
+    /// Dynamic references (`>= FormId::FIRST_DYNAMIC`) whose base is an actor or actor
+    /// leveled list (`NPC_`, `CREA`, `LVLN`, `LVLC`), in FormID order [design].
+    pub fn actor_created(&self) -> impl Iterator<Item = (FormId, &RefState)> {
+        self.actor_created.iter().filter_map(|&id| self.refs.get(&id).map(|s| (id, s)))
+    }
+
     #[inline]
     fn is_actor_sig(&self, base: FormId) -> bool {
         self.forms.sig(base).is_some_and(|s| matches!(&s, b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"))
@@ -1007,12 +1107,21 @@ impl<'a> World<'a> {
     fn note_dynamic_touch(&mut self, id: FormId, base: Option<FormId>) {
         if id >= FormId::FIRST_DYNAMIC {
             let is_actor = base.is_some_and(|b| self.is_actor_sig(b));
-            if !is_actor {
+            if is_actor {
+                self.non_actor_created.remove(&id);
+                if self.refs.contains_key(&id) || base.is_some() {
+                    self.actor_created.insert(id);
+                } else {
+                    self.actor_created.remove(&id);
+                }
+            } else {
                 self.non_actor_created_gen = self.non_actor_created_gen.wrapping_add(1);
                 if self.refs.contains_key(&id) || base.is_some() {
                     self.non_actor_created.insert(id);
+                    self.actor_created.remove(&id);
                 } else {
                     self.non_actor_created.remove(&id);
+                    self.actor_created.remove(&id);
                 }
             }
         }
@@ -1106,6 +1215,32 @@ impl<'a> World<'a> {
         self.sorted_refs.iter().map(|&k| (k, &self.refs[&k]))
     }
 
+    /// Append every materialised reference with the live open flag, in FormID
+    /// order. Leave the caller's configured and default-open IDs intact.
+    pub fn append_open_ref_ids(&self, out: &mut Vec<u32>) {
+        let start = out.len();
+        let idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        // A path query must never sync transient cell or equipment changes
+        // into their revision counters. Overlay live edits on the sorted suffix
+        // alone. Repeated dirty IDs all see the same final state.
+        if idx.built && idx.dirty.len() <= (self.refs.len() / 8).clamp(32, 512) {
+            out.extend(idx.open_refs.iter().map(|id| id.0));
+            for &id in &idx.dirty {
+                let open = self.refs.get(&id).is_some_and(|s| s.open);
+                match (open, out[start..].binary_search(&id.0)) {
+                    (true, Err(i)) => out.insert(start + i, id.0),
+                    (false, Ok(i)) => { out.remove(start + i); }
+                    _ => {}
+                }
+            }
+            return;
+        }
+        drop(idx);
+        // Before the index is built, or for a large pending batch, scan once.
+        out.extend(self.refs.iter().filter_map(|(&id, s)| s.open.then_some(id.0)));
+        out[start..].sort_unstable();
+    }
+
     /// Materialised references currently residing in `cell`, appended to `out` (unsorted;
     /// callers sort/dedup alongside placed refs). Uses an O(1) incremental cell index
     /// instead of scanning all materialised refs [design].
@@ -1115,6 +1250,45 @@ impl<'a> World<'a> {
         if let Some(bucket) = idx.by_cell.get(&cell) {
             out.extend_from_slice(bucket);
         }
+    }
+
+    /// Monotonic revision bumped whenever any materialised reference's `cell` or `base`
+    /// changes (or a reference is inserted into / removed from `World::refs`). Walking
+    /// within the same cell does not bump this revision [design].
+    pub fn cell_or_base_rev(&self) -> u64 {
+        let mut idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.sync(&self.refs);
+        idx.cell_or_base_rev
+    }
+
+    /// Monotonic revision bumped whenever any materialised reference's equipped items
+    /// change (`Inventory::equipped_revision`) or inventory presence changes [design].
+    pub fn equipped_rev(&self) -> u64 {
+        let mut idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.sync(&self.refs);
+        idx.equipped_rev
+    }
+
+    /// Append references whose `cell` changed since `since_rev` into `out` and return the
+    /// current `cell_or_base_rev`, or `None` if `since_rev` predates the bounded change
+    /// log (caller should rebuild from scratch) [design].
+    pub fn cell_changes_since(&self, since_rev: u64, out: &mut Vec<FormId>) -> Option<u64> {
+        let mut idx = self.cell_index.lock().unwrap_or_else(|e| e.into_inner());
+        idx.sync(&self.refs);
+        if since_rev < idx.cell_full_rev || since_rev > idx.cell_or_base_rev {
+            return None;
+        }
+        let start = idx.cell_change_log.partition_point(|&(rev, _)| rev <= since_rev);
+        for &(_, id) in &idx.cell_change_log[start..] {
+            out.push(id);
+        }
+        Some(idx.cell_or_base_rev)
+    }
+
+    /// Monotonic revision bumped on every mutation to `ref_levels` [design].
+    #[inline]
+    pub fn ref_levels_rev(&self) -> u64 {
+        self.ref_levels_rev
     }
 
     /// [design, #2538] The applicable lock (`World::lock_source`), from runtime state
@@ -1625,12 +1799,29 @@ impl<'a> World<'a> {
 
     /// Replace `item`'s session-only [`ItemOverride`].
     pub fn set_item_override(&mut self, item: FormId, ov: ItemOverride) {
-        self.item_overrides.insert(item, ov);
+        self.mutate_item_override(item, |o| *o = ov);
     }
 
     /// Mutate `item`'s session-only [`ItemOverride`], creating a default entry if needed.
     pub fn mutate_item_override(&mut self, item: FormId, f: impl FnOnce(&mut ItemOverride)) {
-        f(self.item_overrides.entry(item).or_default());
+        let o = self.item_overrides.entry(item).or_default();
+        let before = o.armor_figures();
+        f(o);
+        if o.armor_figures() != before {
+            self.armor_override_rev = next_armor_override_revision();
+        }
+    }
+
+    /// Changes whenever an item override gives armour another slot mask, DT, DR or full
+    /// health (never the same in two worlds; 0 while none did), so a reader can poll it
+    /// every frame.
+    pub fn armor_override_revision(&self) -> u64 {
+        self.armor_override_rev
+    }
+
+    /// Every session-only [`ItemOverride`], by item (`TempCloneForm` copies by their own ID).
+    pub fn item_overrides(&self) -> impl Iterator<Item = (FormId, &ItemOverride)> {
+        self.item_overrides.iter().map(|(id, o)| (*id, o))
     }
 
     /// Effective biped slot mask (`BMDT/biped_flags`) for `item`, honoring session overrides.
@@ -2351,11 +2542,10 @@ impl<'a> World<'a> {
     /// A game setting as it is now: a run-time change, else the record's, else a seeded
     /// built-in engine default.
     pub fn setting_value(&self, edid: &str) -> Option<&crate::settings::Setting> {
-        let k = edid.to_ascii_lowercase();
-        self.setting_changes
-            .get(&k)
-            .or_else(|| self.forms.settings.get(&k))
-            .or_else(|| crate::settings::builtin_default(&k))
+        crate::settings::in_lower_case(edid, |name| {
+            let changed = if self.setting_changes.is_empty() { None } else { self.setting_changes.get(name) };
+            changed.or_else(|| self.forms.settings.get(name)).or_else(|| crate::settings::builtin_default_of(name))
+        })
     }
 
     /// Change a game setting for this run. It must exist (in the load order or in the
@@ -2518,6 +2708,12 @@ impl<'a> World<'a> {
     /// Use the caller's presence policy for reference kinds absent from the simulation.
     pub fn present_or(&self, id: FormId, untracked: bool) -> bool {
         self.enabled_inner(id, true).unwrap_or(untracked)
+    }
+
+    /// Like [Self::present], but distinguish an unknown reference from a known
+    /// absent one. For example, navigation must leave untracked doors alone.
+    pub fn present_if_known(&self, id: FormId) -> Option<bool> {
+        self.enabled_inner(id, true).ok()
     }
 
     fn enabled_inner(&self, id: FormId, require_present: bool) -> Result<bool, SimError> {
@@ -2842,15 +3038,26 @@ impl<'a> World<'a> {
             if let Some(t) = self.touched.as_mut() {
                 t.insert(*id);
             }
+            // An owner a script gave stays: Contreras's stash is for sale once a dialogue
+            // result made it his [hypothesis: as scripted ownership of a respawned actor].
+            let owner = self.refs.get(id).map(|s| s.extra.owner).filter(|o| *o != self.placed.get(*id).and_then(|p| p.owner));
             self.refs.remove(id);
             self.touched_refs.insert(*id);
             self.sorted_refs.remove(id);
             self.cell_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(*id);
             self.non_actor_created.remove(id);
+            self.actor_created.remove(id);
             self.note_presence(Some(*id));
             // Made anew: its level is fixed again when the cell is entered.
-            self.ref_levels.remove(id);
+            if self.ref_levels.remove(id).is_some() {
+                self.ref_levels_rev += 1;
+            }
             self.note_dynamic_touch(*id, None);
+            if let Some(owner) = owner {
+                if let Ok(s) = self.get(*id) {
+                    s.extra.owner = owner;
+                }
+            }
         }
         reset
     }
@@ -3076,6 +3283,11 @@ impl<'a> World<'a> {
         self.transient_refs.contains(&id)
     }
 
+    /// Whether any reference is one [`World::is_transient_reference`] names.
+    pub fn has_transient_references(&self) -> bool {
+        !self.transient_refs.is_empty()
+    }
+
     /// [`World::place`] under a dynamic FormID the caller chooses, which no reference
     /// has: a co-op guest's copy of a reference the host's game created, under the host's
     /// number, so the two games name it alike [design]. The dynamic counter is left as it
@@ -3188,6 +3400,11 @@ impl<'a> World<'a> {
     /// placement draws. [`World::temporary_scene_placement`] gives a placed reference's own.
     pub fn temporary_scene_base(&self, base: FormId) -> Option<&TemporarySceneBase> {
         self.temporary_scene_bases.get(&base)
+    }
+
+    /// Whether any call to [World::temporary_scene_base] could return a descriptor.
+    pub fn has_temporary_scene_bases(&self) -> bool {
+        !self.temporary_scene_bases.is_empty()
     }
 
     /// The descriptor a placed reference of a temporary scene base is drawn with: its
@@ -3549,7 +3766,9 @@ impl<'a> World<'a> {
             config: self.cfg,
             rng_word_pos: self.rng.get_word_pos().to_string(),
             next_dynamic: self.next_dynamic,
-            refs: self.refs.iter().filter(|(id, s)| !self.transient_refs.contains(id) && !gone(id, s)).map(|(&k, v)| (k, v.clone())).collect(),
+            // Every reference left out is a created one: counted for a copy prepared ahead,
+            // which has to hold the right number.
+            refs: self.refs.for_save(&self.sorted_refs, &self.transient_refs, || self.created().filter(|(id, s)| self.transient_refs.contains(id) || gone(id, s)).count()),
             globals: self.globals.clone(),
             clock_hour,
             clock_days_passed,
@@ -3598,6 +3817,25 @@ impl<'a> World<'a> {
         self.zone_session = s.zone_session;
     }
 
+    /// Copy up to `most` more changed references for the next [`World::snapshot`], which
+    /// then copies only the ones written since: called in the frames before a save, so the
+    /// save's own frame has little to copy. The snapshot is the one a full copy would give
+    /// (`noted_refs`). With `check` the snapshot makes that full copy too, holds it, and
+    /// keeps both for [`World::take_copy_report`].
+    pub fn copy_ahead(&mut self, most: usize, check: bool) {
+        self.refs.copy_chunk(&self.sorted_refs, most, check);
+    }
+
+    /// Throw away what [`World::copy_ahead`] prepared: the next snapshot copies everything.
+    pub fn forget_copy_ahead(&mut self) {
+        self.refs.forget_ahead();
+    }
+
+    /// How the last snapshot's copy was made, if some of it had been prepared.
+    pub fn take_copy_report(&mut self) -> Option<CopyReport> {
+        self.refs.take_report()
+    }
+
     pub fn restore(forms: &'a FormStore, placed: &'a RefTable, s: &Snapshot) -> Result<World<'a>, String> {
         s.check()?;
         let pos = s.word_pos()?;
@@ -3607,7 +3845,9 @@ impl<'a> World<'a> {
         w.refs = s.refs.iter().map(|(&k, v)| (k, v.clone())).collect();
         w.sorted_refs = s.refs.keys().copied().collect();
         for (&id, r) in s.refs.range(FormId::FIRST_DYNAMIC..) {
-            if !w.is_actor_sig(r.base) {
+            if w.is_actor_sig(r.base) {
+                w.actor_created.insert(id);
+            } else {
                 w.non_actor_created.insert(id);
             }
         }
@@ -3621,6 +3861,7 @@ impl<'a> World<'a> {
         w.zone_levels = s.zone_levels.clone();
         w.zone_respawns = s.zone_respawns.clone();
         w.ref_levels = s.ref_levels.clone();
+        w.ref_levels_rev += 1;
         w.death_items = s.death_items.clone();
         w.deleted_created = s.deleted_created.clone();
         w.created_inventory_sources = s.created_inventory_sources.clone();
@@ -3650,13 +3891,17 @@ impl<'a> World<'a> {
     fn made_at_from_saved_place(&mut self) {
         let forms = self.forms;
         let actor = |base: FormId| matches!(forms.sig(base).as_ref(), Some(b"NPC_" | b"CREA" | b"LVLN" | b"LVLC"));
-        for (&id, s) in &mut self.refs {
+        for (&id, s) in self.refs.all_mut() {
             if id >= FormId::FIRST_DYNAMIC && s.made_at.is_none() && !s.deleted && actor(s.base) {
                 s.made_at = Some((s.cell, s.pos));
             }
         }
     }
 }
+
+#[cfg(test)]
+#[path = "save_ahead_tests.rs"]
+mod save_ahead_tests;
 
 #[cfg(test)]
 #[path = "non_actor_created_tests.rs"]

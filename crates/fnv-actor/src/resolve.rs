@@ -12,7 +12,8 @@
 //! 4. The weapon an actor holds: among the same carried items, the drawable weapon with
 //!    the highest damage, a gun's explosion counted (§9; `crate::weapon::choose_weapon`).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use fnv_sim::form::{FormMap, FormSet};
+use std::collections::BTreeMap;
 
 use fnv_sim::forms::{BaseData, ItemKind};
 use fnv_sim::zones::LevelAt;
@@ -178,7 +179,7 @@ pub struct CreatureModelChange {
 }
 
 /// [`CreatureModelChange`]s by creature base.
-pub type CreatureModelChanges = HashMap<FormId, CreatureModelChange>;
+pub type CreatureModelChanges = FormMap<CreatureModelChange>;
 
 /// Archive path of a creature's NIFZ entry: the name in the skeleton's folder
 /// [observed: docs/spec-notes/animation.md §4].
@@ -341,7 +342,7 @@ struct Choices<'p> {
     /// The level leveled lists are read at (fnv_sim::zones; [`DISPLAY_LEVEL`] for a
     /// static display).
     at: LevelAt,
-    picks: HashMap<FormId, FormId>,
+    picks: FormMap<FormId>,
     pinned: Option<&'p ActorPicks>,
     recorded: ActorPicks,
     random: bool,
@@ -452,7 +453,7 @@ impl<'a> Resolver<'a> {
         biped_models: &BipedModels,
         pinned: Option<&ActorPicks>,
     ) -> Result<(Appearance, ActorPicks), ResolveError> {
-        let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), pinned, recorded: ActorPicks::new(), random: false };
+        let mut ch = Choices { rng: rng_for(reference), at, picks: Default::default(), pinned, recorded: ActorPicks::new(), random: false };
         let npc = self.actor_base(base, &mut ch, 0)?;
         let traits = self.template_source(npc, template::TRAITS, &mut ch)?;
         let model = self.template_source(npc, template::MODEL_ANIMATION, &mut ch)?;
@@ -637,7 +638,7 @@ impl<'a> Resolver<'a> {
             }
             if !change.young {
                 for &hp in &model.head_parts {
-                    self.push_head_part(&mut parts, hp, 0, &mut HashSet::new());
+                    self.push_head_part(&mut parts, hp, 0, &mut Default::default());
                 }
             }
         }
@@ -691,7 +692,7 @@ impl<'a> Resolver<'a> {
 
     /// A head part and its extra parts, each once (`seen`): a part naming itself or a
     /// part already in (a broken mod) adds nothing more.
-    fn push_head_part(&self, parts: &mut Vec<Part>, id: FormId, depth: u32, seen: &mut HashSet<FormId>) {
+    fn push_head_part(&self, parts: &mut Vec<Part>, id: FormId, depth: u32, seen: &mut FormSet) {
         if !seen.insert(id) {
             return;
         }
@@ -721,7 +722,7 @@ impl<'a> Resolver<'a> {
 
     /// [`Self::first_pick_at`], consulting `pinned` before live lists.
     pub fn first_pick_at_pinned(&self, list: FormId, reference: FormId, at: LevelAt, pinned: Option<&ActorPicks>) -> Option<FormId> {
-        let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), pinned, recorded: ActorPicks::new(), random: false };
+        let mut ch = Choices { rng: rng_for(reference), at, picks: Default::default(), pinned, recorded: ActorPicks::new(), random: false };
         if self.actors.leveled.contains_key(&list) {
             self.actor_base(list, &mut ch, 0).ok().map(|n| n.id)
         } else if self.actors.leveled_creatures.contains_key(&list) {
@@ -800,13 +801,13 @@ impl<'a> Resolver<'a> {
 
     /// [`Self::resolve_creature`] with leveled lists read at `at`.
     pub fn resolve_creature_at(&self, base: FormId, reference: FormId, at: LevelAt) -> Result<CreatureAppearance, ResolveError> {
-        self.resolve_creature_changed(base, reference, at, &CreatureModelChanges::new())
+        self.resolve_creature_changed(base, reference, at, &CreatureModelChanges::default())
     }
 
     /// [`Self::resolve_creature_at`], consulting `pinned` before live lists and returning
     /// all leveled-actor picks encountered.
     pub fn resolve_creature_at_pinned(&self, base: FormId, reference: FormId, at: LevelAt, pinned: Option<&ActorPicks>) -> Result<(CreatureAppearance, ActorPicks), ResolveError> {
-        self.resolve_creature_changed_pinned(base, reference, at, &CreatureModelChanges::new(), pinned)
+        self.resolve_creature_changed_pinned(base, reference, at, &CreatureModelChanges::default(), pinned)
     }
 
     /// [`Self::resolve_creature_at`] with the skeleton and model list scripts gave
@@ -832,7 +833,7 @@ impl<'a> Resolver<'a> {
         changes: &CreatureModelChanges,
         pinned: Option<&ActorPicks>,
     ) -> Result<(CreatureAppearance, ActorPicks), ResolveError> {
-        let mut ch = Choices { rng: rng_for(reference), at, picks: HashMap::new(), pinned, recorded: ActorPicks::new(), random: false };
+        let mut ch = Choices { rng: rng_for(reference), at, picks: Default::default(), pinned, recorded: ActorPicks::new(), random: false };
         let crea = self.creature_base(base, &mut ch, 0)?;
         let model = self.creature_source(crea, template::MODEL_ANIMATION, &mut ch)?;
         let stats = self.creature_source(crea, template::STATS, &mut ch)?;
@@ -1011,13 +1012,13 @@ pub fn pick_leveled(entries: &[(u16, FormId)], all_levels: bool, level: u16, rng
 /// or an LVLG global, a pool of more than one distinct entry, or such a list among the
 /// entries it can produce. Plain items are not random.
 pub fn leveled_item_random(forms: &FormStore, item: FormId, depth: u32) -> bool {
-    random_list(forms, item, depth, &mut HashSet::new())
+    random_list(forms, item, depth, &mut Default::default())
 }
 
 /// [`leveled_item_random`], each list looked at once (`seen`): a list met again has
 /// already had its say, so lists naming themselves or each other (a broken mod) cost
 /// one look each, not one per path.
-fn random_list(forms: &FormStore, item: FormId, depth: u32, seen: &mut HashSet<FormId>) -> bool {
+fn random_list(forms: &FormStore, item: FormId, depth: u32, seen: &mut FormSet) -> bool {
     let Some(list) = forms.leveled(item) else { return false };
     if depth > MAX_DEPTH {
         return true;
@@ -1025,7 +1026,7 @@ fn random_list(forms: &FormStore, item: FormId, depth: u32, seen: &mut HashSet<F
     if !seen.insert(item) {
         return false;
     }
-    if !yields_armor(forms, item, 0, &mut HashSet::new()) {
+    if !yields_armor(forms, item, 0, &mut Default::default()) {
         return false;
     }
     let entries: Vec<(u16, FormId)> = list.entries.iter().map(|e| (e.level, e.item)).collect();
@@ -1043,7 +1044,7 @@ fn random_list(forms: &FormStore, item: FormId, depth: u32, seen: &mut HashSet<F
 /// Whether `item` is armour or a leveled list that can produce armour at the display
 /// level.
 /// Each list looked at once (`seen`), as in [`random_list`].
-fn yields_armor(forms: &FormStore, item: FormId, depth: u32, seen: &mut HashSet<FormId>) -> bool {
+fn yields_armor(forms: &FormStore, item: FormId, depth: u32, seen: &mut FormSet) -> bool {
     if let Some(list) = forms.leveled(item) {
         if !seen.insert(item) {
             return false;
@@ -1141,7 +1142,7 @@ mod tests {
         let at = LevelAt::plain(DISPLAY_LEVEL);
         let stock = r.resolve_creature_at(FormId(1), FormId(0x900), at).unwrap();
         assert_eq!(stock.skeleton, "meshes\\creatures\\smspinebreakerdc\\skeleton.nif");
-        let mut changes = CreatureModelChanges::new();
+        let mut changes = CreatureModelChanges::default();
         changes.insert(
             FormId(1),
             CreatureModelChange {

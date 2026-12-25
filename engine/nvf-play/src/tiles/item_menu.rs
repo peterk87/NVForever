@@ -98,9 +98,8 @@ pub struct Snapshot {
 /// The rows of a listing with their keys.
 /// `suffix`: the "(n)" count after a name ([`look::row_text`]).
 pub fn rows_shown(rows: &[Row], suffix: bool) -> Vec<RowShown> {
-    let keys = RowKey::all(rows);
     let mut out: Vec<RowShown> = Vec::with_capacity(rows.len());
-    for (r, key) in rows.iter().zip(keys) {
+    for (r, key) in rows.iter().zip(RowKey::for_list(rows)) {
         out.push(RowShown { key, name: r.name.clone(), text: look::row_text(r, suffix), equipped: r.equipped || r.loaded, dim: r.dim, ysi: r.ysi.clone() });
     }
     out
@@ -395,12 +394,13 @@ fn refresh_rows(ui: &mut Ui, s: &Snapshot, st: &mut MenuTiles) -> bool {
         let same_rows = rows_live && st.written_rows[i].0 == s.ysi_icons && st.written_rows[i].1 == next_rows && st.row_start(side) == start;
         if !same_rows {
             let prev_ysi = st.written_rows[i].0;
-            let prev_by_tile: std::collections::HashMap<TileId, usize> = if st.virtualize {
+            let prev_by_tile: bevy::platform::collections::HashMap<TileId, usize> = if st.virtualize {
                 st.rows[i].iter().enumerate().filter(|(_, r)| ui.is_live(r.tile)).map(|(idx, r)| (r.tile, idx)).collect()
             } else {
                 Default::default()
             };
             let wanted: Vec<Wanted<'_, RowKey>> = next_rows.iter().map(|r| Wanted { key: &r.key, name: &r.name }).collect();
+            list::align_reordered(&mut st.rows[i], &wanted);
             list::reconcile_at(ui, st.paths.lists[i], st.paths.template, &mut st.rows[i], &wanted, start);
             for (row, shown) in st.rows[i].iter().zip(next_rows) {
                 // Assign built-in tile ID 29 to `InventoryMenu` list rows when the XML template omits
@@ -418,7 +418,7 @@ fn refresh_rows(ui: &mut Ui, s: &Snapshot, st: &mut MenuTiles) -> bool {
                     continue;
                 }
                 if let Some(t) = list::child(ui, row.tile, st.paths.row_text) {
-                    ui.set_trait(t, "string", Value::Str(shown.text.clone()));
+                    ui.set_trait_str(t, "string", &shown.text);
                     ui.set_trait(t, "alpha", Value::Num(if shown.dim { 128.0 } else { 255.0 }));
                 }
                 if let Some(t) = list::child(ui, row.tile, st.paths.row_mark) {
@@ -709,18 +709,7 @@ pub fn mark_tiles(ui: &mut Ui, paths: &Paths) {
 /// [`mark_tiles`] by the menu's name and its lists' paths: for an adapter without [`Paths`].
 pub(super) fn mark_menu(ui: &mut Ui, menu_name: &str, lists: &[&str]) {
     let Some(menu) = ui.menu(menu_name) else { return };
-    fnv_ui::input::mark_clip_windows(ui, menu);
-    let mut stack = vec![menu];
-    while let Some(t) = stack.pop() {
-        if !ui.is_live(t) {
-            continue;
-        }
-        let tile = ui.tile(t);
-        stack.extend(tile.children.iter().copied());
-        if !tile.get(OWN_ALPHA).is_some_and(Value::truthy) {
-            ui.set_trait(t, OWN_ALPHA, Value::Num(1.0));
-        }
-    }
+    fnv_ui::input::mark_windows_and_tiles(ui, menu, Some(OWN_ALPHA));
     for list_path in lists {
         if let Some(list_id) = list::find_or_resolve(ui, list_path) {
             if let Some(hl) = ui

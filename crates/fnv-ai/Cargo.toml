@@ -12,6 +12,7 @@ fnv-sim = { path = "../fnv-sim" }
 fnv-world = { path = "../fnv-world" }
 serde.workspace = true
 serde_json.workspace = true
+tracing = "0.1"
 
 [dev-dependencies]
 fnv-extender = { path = "../fnv-extender" }

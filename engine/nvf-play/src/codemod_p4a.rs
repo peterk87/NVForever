@@ -32,7 +32,8 @@ use fnv_codemod::phase4a::{
 use fnv_codemod::{read_bounded_handle, ScopeEvent};
 use fnv_sim::FormId;
 use fnv_vfs::anchored::AnchoredDir;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -616,7 +617,7 @@ pub struct MotionFrame {
     /// NPCs the engine animates itself for now: on furniture, or playing a
     /// special idle (a package's or a script's). Sent suspended (`scripted`),
     /// so a mod's locomotion does not take their pose.
-    pub npc_busy: std::collections::HashSet<u32>,
+    pub npc_busy: bevy::platform::collections::HashSet<u32>,
     /// Where each mod-posed NPC looks (game space, its eyes' target): the
     /// player or another actor near it, as the engine's head tracking chooses
     /// (`nvforever::head_look`), which leaves that head's bones to the mod.
@@ -1669,7 +1670,7 @@ pub fn motion_prepare(
             }
         }
     }
-    for actor in carried.keys().filter(|a| !frame.mod_carried.contains_key(a)) {
+    for actor in carried.keys().filter(|a| !frame.mod_carried.contains_key(*a)) {
         info!("codemod motion: a mod's root motion carries actor {actor:08X}, standing: it gets a character");
     }
     frame.mod_carried = carried;

@@ -19,6 +19,7 @@
 //! ([`Ai::push`]: over the navmesh, as far as it has room); left alone again it goes
 //! back to where its package has it (docs/design/actor-behaviour.md §5.7).
 
+use fnv_sim::form::FormMap;
 use crate::alert::{Search, NO_WAY_RETRY_MAX, NO_WAY_RETRY_SECONDS};
 use crate::goal::{self, Goal, Route, Talk};
 use crate::sandbox::{Doing, Sandbox};
@@ -29,6 +30,7 @@ use fnv_game::package::{fallout, flags, PackageType};
 use fnv_game::use_weapon::Source;
 use fnv_nav::follow::heading_of;
 use fnv_nav::{NavGraph, PathError, PathParams, Place, Space, WalkEvent, Walker};
+use fnv_sim::form_table::FormTable;
 use fnv_sim::FormId;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -56,6 +58,11 @@ pub struct AiConfig {
     /// Test aid: every Find package allows buying (`crate::errand`; the engine's
     /// `NVF_PLAY_TEST_FIND_BUYING`), as no shipped Find package has the flag. Off in play.
     pub find_buying: bool,
+    /// The path search time an update may spend before the actors still to come that
+    /// stand (no walk under way) wait for the next update, first in line then
+    /// ([`Ai::step`]); `None`: no limit (headless, tests). The engine's
+    /// `NVF_AI_PATH_BUDGET_MS` (local perf switch, round 4 A7).
+    pub path_budget: Option<std::time::Duration>,
 }
 
 /// An actor without a package walks back to where it was placed from at most this far,
@@ -277,8 +284,33 @@ pub fn drawn_run_share(game: &Game, actor: FormId) -> f32 {
 
 impl Default for AiConfig {
     fn default() -> Self {
-        AiConfig { walk_speed: NPC_WALK, run_speed: NPC_RUN, arrive: 32.0, retry_hours: 1.0, params: PathParams::default(), keep_apart: true, chats_anywhere: false, find_buying: false }
+        AiConfig { walk_speed: NPC_WALK, run_speed: NPC_RUN, arrive: 32.0, retry_hours: 1.0, params: PathParams::default(), keep_apart: true, chats_anywhere: false, find_buying: false, path_budget: None }
     }
+}
+
+/// What the path budget ([`AiConfig::path_budget`]) did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct PathBudgetStats {
+    /// Actor updates put off to the next update.
+    pub put_off: u64,
+    /// Updates that put any off.
+    pub updates_over: u64,
+}
+
+/// The order an update with a path budget goes through `actors` (each with the seconds it
+/// is updated for): those of `waiting` still listed first, in the order they were put
+/// off, each with the time it is owed added to `dt`; then the others in `actors`' order.
+fn budget_order(actors: &[FormId], waiting: &[(FormId, f32)], dt: f32) -> Vec<(FormId, f32)> {
+    // Most frames nobody has waited. The actor list already has the required order.
+    if waiting.is_empty() {
+        return actors.iter().map(|&actor| (actor, dt)).collect();
+    }
+    let listed: std::collections::BTreeSet<FormId> = actors.iter().copied().collect();
+    let mut first: Vec<(FormId, f32)> = waiting.iter().filter(|(a, _)| listed.contains(a)).map(|&(a, owed)| (a, owed + dt)).collect();
+    let mut seen: std::collections::BTreeSet<FormId> = std::collections::BTreeSet::new();
+    first.retain(|(a, _)| seen.insert(*a));
+    let rest = actors.iter().filter(|a| !seen.contains(a)).map(|&a| (a, dt));
+    first.into_iter().chain(rest).collect()
 }
 
 /// An actor's walking and running speeds, game units per second.
@@ -988,7 +1020,7 @@ pub struct CodemodDirective {
 #[derive(Default)]
 pub struct Ai {
     pub cfg: AiConfig,
-    pub agents: BTreeMap<FormId, Agent>,
+    pub agents: FormTable<Agent>,
     /// Session-owned Code Mods 0.2 `ai-patrols` directives keyed by actor FormID.
     pub codemod_directives: BTreeMap<FormId, CodemodDirective>,
     pub events: Vec<Logged>,
@@ -1013,6 +1045,11 @@ pub struct Ai {
     pub(crate) low: BTreeMap<FormId, Option<f32>>,
     /// Updates given to actors out of the high process, and changes of level.
     pub process_stats: crate::process::ProcessStats,
+    /// Actors whose update [`AiConfig::path_budget`] put off, with the seconds they are
+    /// owed: updated first at the next update.
+    path_waiting: Vec<(FormId, f32)>,
+    /// Updates put off by the path budget, and updates in which any was.
+    pub path_budget_stats: PathBudgetStats,
     /// Of the actors out of the high process, those in the original's Low level (cells
     /// neither loaded nor buffered): updated every [`crate::process::FAR_PROCESS_SECONDS`]
     /// instead of [`crate::process::LOW_PROCESS_SECONDS`] ([`crate::process`]).
@@ -1022,6 +1059,8 @@ pub struct Ai {
     pub(crate) coming: std::collections::BTreeSet<FormId>,
     /// The loaded area, from the engine ([`Ai::set_loaded`]).
     pub(crate) loaded: Option<crate::process::LoadedArea>,
+    /// What spares looking at every actor out of the high process in every frame.
+    pub(crate) quiet: crate::process::Quiet,
     /// Actors with speeds of their own (creatures, from their clips; people, by their
     /// current Speed Mult and armour); the others move at [`AiConfig::walk_speed`] and
     /// [`AiConfig::run_speed`].
@@ -1085,6 +1124,8 @@ pub struct Ai {
     /// Restrained actors, whose package begins again once they are released
     /// ([`Ai::begin_in_place`]).
     restrained: std::collections::BTreeSet<FormId>,
+    /// Reusable scratch storage for [`Ai::keep_apart`] spatial separation.
+    pub(crate) apart_scratch: crate::apart::SeparateScratch,
     /// Actors the player woke and who stay up (`Game::woken`).
     woken: std::collections::BTreeSet<FormId>,
     /// Actors put off the furniture their package gave them by a death, a knockout or a
@@ -1134,15 +1175,15 @@ struct NavPresenceIndex {
     in_place_len: usize,
     obstacle_count: usize,
     doors: std::collections::HashSet<u32>,
-    door_dependents: std::collections::HashMap<FormId, Vec<u32>>,
-    obstacle_dependents: std::collections::HashMap<FormId, Vec<u32>>,
+    door_dependents: FormMap<Vec<u32>>,
+    obstacle_dependents: FormMap<Vec<u32>>,
 }
 
 impl NavPresenceIndex {
     fn index_enable_parents(
         world: &fnv_sim::World<'_>,
         root: u32,
-        dependents: &mut std::collections::HashMap<FormId, Vec<u32>>,
+        dependents: &mut FormMap<Vec<u32>>,
     ) {
         let child = FormId(root);
         let Some(mut parent) = world.enable_parent(child) else { return };
@@ -1159,13 +1200,13 @@ impl NavPresenceIndex {
     fn build(game: &Game, nav: &NavGraph) -> Self {
         let door_refs = nav.door_refs();
         let mut doors = std::collections::HashSet::with_capacity(door_refs.len());
-        let mut door_dependents: std::collections::HashMap<FormId, Vec<u32>> = std::collections::HashMap::new();
+        let mut door_dependents: FormMap<Vec<u32>> = Default::default();
         for d in door_refs {
             doors.insert(d);
             Self::index_enable_parents(&game.world, d, &mut door_dependents);
         }
         let obstacle_count = nav.obstacles.len();
-        let mut obstacle_dependents: std::collections::HashMap<FormId, Vec<u32>> = std::collections::HashMap::new();
+        let mut obstacle_dependents: FormMap<Vec<u32>> = Default::default();
         for &r in nav.obstacles.keys() {
             Self::index_enable_parents(&game.world, r, &mut obstacle_dependents);
         }
@@ -1268,9 +1309,30 @@ fn usable_bearing(from: [f32; 3], to: [f32; 3]) -> bool {
     hdist(from, to) >= 1.0
 }
 
+impl Agent {
+    /// Like [`Ai::idle_marker`] when the caller already has this agent.
+    pub fn idle_marker(&self, game: &Game) -> Option<FormId> {
+        if let Some(sb) = &self.sandbox {
+            return match sb.doing {
+                crate::sandbox::Doing::AtIdleMarker(m) => Some(m),
+                _ => None,
+            };
+        }
+        if self.activity != Activity::There || self.using.is_some() {
+            return None;
+        }
+        let at = match (&self.goal, &self.errand) {
+            (Some(Goal::Route(r)), _) if self.wait_until.is_some() => r.points.get(self.route_at)?.0,
+            (_, Some(crate::errand::Errand::UseAt { thing: Some(t) })) => *t,
+            _ => return None,
+        };
+        is_idle_marker(game, at).then_some(at)
+    }
+}
+
 impl Ai {
     pub fn new(cfg: AiConfig) -> Ai {
-        Ai { cfg, agents: BTreeMap::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), no_door: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), seat_waits: BTreeMap::new(), laid: Default::default(), detoured: BTreeMap::new(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new() }
+        Ai { cfg, agents: FormTable::new(), codemod_directives: BTreeMap::new(), events: Vec::new(), taken: BTreeMap::new(), markers: BTreeMap::new(), furniture: Default::default(), social: Default::default(), low: BTreeMap::new(), process_stats: Default::default(), path_waiting: Vec::new(), path_budget_stats: Default::default(), far: Default::default(), coming: Default::default(), loaded: None, quiet: Default::default(), speeds: BTreeMap::new(), sidesteppers: Default::default(), paces: BTreeMap::new(), nav_bodies: BTreeMap::new(), applied_switches: None, applied_locks: None, withheld_locks: Vec::new(), applied_obstacles: None, applied_presence: None, applied_minimal_use: None, presence_index: None, closing_doors: Vec::new(), locked_doors: Vec::new(), unseen_greets: Default::default(), no_door: Default::default(), awaiting_trigger: Default::default(), talk_ended: BTreeMap::new(), restrained: Default::default(), woken: Default::default(), unseated: Default::default(), seat_waits: BTreeMap::new(), detoured: BTreeMap::new(), columns: BTreeMap::new(), script_moved: BTreeMap::new(), restored: BTreeMap::new(), stalled: BTreeMap::new(), apart_scratch: Default::default(), laid: Default::default() }
     }
 
     /// Give the AI what the assets say about furniture and skeletons ([`crate::furniture`]),
@@ -1297,10 +1359,8 @@ impl Ai {
         for (m, user) in self.markers.iter().filter(|(_, u)| **u != actor) {
             held.add(*m, *user);
         }
-        for (user, e) in game.extra.iter().filter(|(u, _)| **u != actor) {
-            if let Some(u) = e.furniture {
-                held.add(u.reference, *user);
-            }
+        for (user, u) in game.extra.on_furniture().filter(|(u, _)| *u != actor) {
+            held.add(u.reference, user);
         }
         held
     }
@@ -1345,21 +1405,7 @@ impl Ai {
     /// showed, and an actor waiting at a patrol's or a Use Item At's marker stood still.
     pub fn idle_marker(&self, game: &Game, actor: FormId) -> Option<FormId> {
         let a = self.agents.get(&actor)?;
-        if let Some(sb) = &a.sandbox {
-            return match sb.doing {
-                crate::sandbox::Doing::AtIdleMarker(m) => Some(m),
-                _ => None,
-            };
-        }
-        if a.activity != Activity::There || a.using.is_some() {
-            return None;
-        }
-        let at = match (&a.goal, &a.errand) {
-            (Some(Goal::Route(r)), _) if a.wait_until.is_some() => r.points.get(a.route_at)?.0,
-            (_, Some(crate::errand::Errand::UseAt { thing: Some(t) })) => *t,
-            _ => return None,
-        };
-        is_idle_marker(game, at).then_some(at)
+        a.idle_marker(game)
     }
 
     /// Whether `actor` may have `object` (furniture or an idle marker): fewer than its
@@ -1478,7 +1524,7 @@ impl Ai {
                     }
                     let mut states = Vec::with_capacity(relevant.len());
                     for id in relevant {
-                        let there = game.world.is_enabled(FormId(id)).is_err() || game.present(FormId(id));
+                        let there = game.world.present_or(FormId(id), true);
                         let lock = game.world.own_lock(FormId(id)).filter(|l| l.locked);
                         if lock.is_some() && !there {
                             if !self.withheld_locks.contains(&id) {
@@ -1537,7 +1583,7 @@ impl Ai {
             .into_iter()
             .map(|id| {
                 // A door the world does not know (no placed reference) is taken as there.
-                let there = game.world.is_enabled(FormId(id)).is_err() || game.present(FormId(id));
+                let there = game.world.present_or(FormId(id), true);
                 let lock = game.world.own_lock(FormId(id)).filter(|l| l.locked);
                 if lock.is_some() && !there {
                     withheld.push(id);
@@ -1638,7 +1684,7 @@ impl Ai {
         };
         // A door the world does not know (no placed reference) is left as the graph has it.
         // Doors that open in place too (#2405): one not there bars nothing.
-        let states: Vec<(u32, bool)> = doors_to_check.into_iter().filter(|&d| game.world.is_enabled(FormId(d)).is_ok()).map(|d| (d, game.present(FormId(d)))).collect();
+        let states: Vec<(u32, bool)> = doors_to_check.into_iter().filter_map(|d| game.world.present_if_known(FormId(d)).map(|there| (d, there))).collect();
         if states.is_empty() {
             return None;
         }
@@ -1895,6 +1941,8 @@ impl Ai {
         }
         walker.pace = self.paces.get(&actor).copied().unwrap_or(1.0);
         let was_in_combat = game.awareness.state(actor).in_combat();
+        // One taken out before its first update leaves its mark there.
+        self.quiet.first_low.remove(&actor);
         self.agents.insert(actor, Agent { first_low: false, walker, activity: Activity::None, package: None, goal: None, route_at: 0, route_back: false, trip_started: 0.0, trip_from: 0.0, waiting_at: None, using: None, held_seat: None, sandbox: None, wait_until: None, talk: None, pushed_at: None, chat: None, search: None, no_way_to: None, follow_no_way: None, reach_fails: None, was_in_combat, face_to: None, following: None, rooted: false, fixed: false, asked_door: None, weapon_order: None, errand: None, backing: None, walk_up: None, walk_pace: None, restarts: 0, calm_at: None, held: false, seat: None, linger: None, follow_doors: FollowDoors::default() });
         Ok(())
     }
@@ -1926,6 +1974,7 @@ impl Ai {
         let Some(place) = goal::place_of_ref(game, actor) else { return };
         // From the new place a package set aside as out of reach may be reachable (#3472).
         game.unblock_packages_of(actor);
+        self.stir(actor);
         let old_space = self.agents.get(&actor).map(|a| a.walker.space);
         if old_space.is_some_and(|s| s != place.space) {
             // Alarms carry coordinates without a space; moving to another space leaves
@@ -2298,7 +2347,10 @@ impl Ai {
     /// ([`crate::process`]).
     pub fn update_moved(&mut self, game: &mut Game, nav: &NavGraph, dt: f32, open: &mut dyn Mover) {
         self.step(game, nav, dt, open, false);
+        let _span = tracing::info_span!("ai::update_low").entered();
         self.update_low(game, nav, dt);
+        drop(_span);
+        let _span = tracing::info_span!("ai::report_eligibility").entered();
         self.report_eligibility(game);
     }
 
@@ -2376,16 +2428,54 @@ impl Ai {
         for a in fallen {
             self.let_go_if_fallen(game, a);
         }
-        let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| self.low.get(a).is_none_or(|owed| quiet && owed.is_some())).collect();
+        // The two maps visit actors in the same order. Advance the low-process
+        // cursor through any actors no longer in the public agent list.
+        let mut low = self.low.iter().peekable();
+        let actors: Vec<FormId> = self.agents.keys().copied().filter(|a| {
+            while low.next_if(|(id, _)| *id < a).is_some() {}
+            low.next_if(|(id, _)| *id == a).is_none_or(|(_, owed)| quiet && owed.is_some())
+        }).collect();
         let mode = if quiet { StepMode::Wait } else { StepMode::Live };
-        for actor in actors {
+        let budget = self.cfg.path_budget.filter(|_| !quiet);
+        let Some(budget) = budget else {
+            for actor in actors {
+                self.step_actor(game, nav, actor, dt, open, mode);
+            }
+            return;
+        };
+        // A path budget: those put off last time first (with the time they are owed),
+        // then the rest in their usual order; once this update's searches took the
+        // budget, an actor that stands waits for the next update ([`Ai::may_wait`]).
+        // Nothing is put off before at least one actor has been updated.
+        let waiting = std::mem::take(&mut self.path_waiting);
+        let order = budget_order(&actors, &waiting, dt);
+        let start = fnv_nav::path::probe::search_nanos();
+        let limit = budget.as_nanos() as u64;
+        let (mut put_off, mut stepped) = (false, false);
+        for (actor, dt) in order {
+            if stepped && fnv_nav::path::probe::search_nanos().saturating_sub(start) >= limit && self.may_wait(actor) {
+                self.path_waiting.push((actor, dt));
+                self.path_budget_stats.put_off += 1;
+                put_off = true;
+                continue;
+            }
             self.step_actor(game, nav, actor, dt, open, mode);
+            stepped = true;
         }
+        self.path_budget_stats.updates_over += u64::from(put_off);
+    }
+
+    /// Whether `actor` can wait an update for the path budget ([`AiConfig::path_budget`]):
+    /// it stands, with no walk, flight or door under way, so an update put off changes
+    /// only when it next decides something (its time is owed to it: [`budget_order`]).
+    fn may_wait(&self, actor: FormId) -> bool {
+        self.agents.get(&actor).is_some_and(|a| a.walker.follower.is_none() && a.walker.air.is_none() && !a.walker.moving && a.waiting_at.is_none())
     }
 
     /// One update of one actor (see [`Ai::step`]); the game is told what it does now
     /// ([`Ai::publish_phase`]).
     pub(crate) fn step_actor(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32, open: &mut dyn Mover, mode: StepMode) {
+        self.stir(actor);
         self.step_actor_inner(game, nav, actor, dt, open, mode);
         // A walk ended or set aside: the door it was coming up to is behind it too
         // ([`Ai::ask_door`]).
@@ -2427,6 +2517,7 @@ impl Ai {
 
     fn step_actor_inner(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32, open: &mut dyn Mover, mode: StepMode) {
         let quiet = mode != StepMode::Live;
+        let package_span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::package").entered());
         // SetActorsAI 0: no package choice, no steering and no turning until it is
         // switched on again, but a walk in progress goes on straight ahead ([`Ai::coast`]).
         // An unconscious actor does nothing [hypothesis]. A restrained one stays in place
@@ -2658,8 +2749,16 @@ impl Ai {
         }
         // A script's weapon use comes before the fight and the package
         // (`fnv_game::use_weapon`); a combat state before the package (`crate::alert`).
-        let ordered = !quiet && (self.walk_up_step(game, nav, actor) || self.weapon_step(game, nav, actor, dt));
-        let alerted = !quiet && !ordered && self.alert_step(game, nav, actor, dt);
+        drop(package_span);
+        // Profile spans (`--features profile`'s span times; nothing without a subscriber).
+        let ordered = !quiet && {
+            let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::ordered").entered());
+            self.walk_up_step(game, nav, actor) || self.weapon_step(game, nav, actor, dt)
+        };
+        let alerted = !quiet && !ordered && {
+            let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::alert_step").entered());
+            self.alert_step(game, nav, actor, dt)
+        };
         let chatting = self.agents[&actor].chat.is_some();
         // The companion wheel's Back Up (`fnv_game::companion_wheel`).
         if !quiet && !chatting && !alerted && !ordered && game.take_back_up(actor).is_some() {
@@ -2688,6 +2787,7 @@ impl Ai {
                 if !quiet && !alerted && !ordered {
                     self.repace_walk(game, actor);
                 }
+                let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::walk").entered());
                 self.walk(game, nav, actor, dt, open)
             }
             Activity::There if mode == StepMode::Wait && !chatting && self.awake(game, actor) && !game.woken(actor) => {
@@ -2701,6 +2801,7 @@ impl Ai {
                     self.agents.get_mut(&actor).expect("listed").wait_until = None;
                     self.patrol_on(game, nav, actor);
                 } else if self.agents[&actor].sandbox.is_some() && self.awake(game, actor) && !game.woken(actor) {
+                    let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::sandbox_step").entered());
                     self.sandbox_step(game, nav, actor);
                 } else {
                     self.look_for_freed_seat(game, actor);
@@ -2720,9 +2821,11 @@ impl Ai {
         }
         let backing = self.agents[&actor].backing.is_some();
         if !alerted && !chatting && !ordered && !backing && matches!(self.agents[&actor].goal, Some(Goal::Follow(_))) {
+            let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::follow_step").entered());
             self.follow_step(game, nav, actor);
         }
         if !quiet && !alerted && !chatting && !ordered && self.agents[&actor].errand.is_some() {
+            let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::errand_step").entered());
             self.errand_step(game, nav, actor, dt);
         }
     }
@@ -3662,6 +3765,7 @@ impl Ai {
         a.held_seat = None;
         if let Some(f) = furniture.filter(|_| a.using.is_none() && game.body_looks().iter().any(|(w, _)| *w == actor)) {
             a.held_seat = Some(f);
+            self.quiet.seats_held = true;
             self.release(actor);
             self.taken.insert(actor, f);
             return;
@@ -3670,6 +3774,7 @@ impl Ai {
             return;
         }
         a.using = furniture;
+        self.stir(actor);
         // What the actor had, or had its eye on, is free again.
         self.release(actor);
         if let Some(f) = furniture {
@@ -3841,7 +3946,7 @@ impl Ai {
         params.open_doors.extend(self.locked_doors.iter().copied().filter(|&d| {
             game.world.peek(FormId(d)).is_none() && game.world.default_open(FormId(d))
         }));
-        params.open_doors.extend(game.world.changed().filter(|(_, s)| s.open).map(|(id, _)| id.0));
+        game.world.append_open_ref_ids(&mut params.open_doors);
         // A creature flagged "Can't Open Doors" [documented: GECK wiki
         // GetActorBaseFlagsHigh, Creature column] uses no teleport door [hypothesis: what
         // not opening doors means for a path; docs/spec-notes/packages.md §7.1].
@@ -3988,6 +4093,10 @@ impl Ai {
         if sb.pending.is_some() {
             return;
         }
+        // What others hold is only for a choice, and most frames there is none to make.
+        if !waiting && !sb.due(game) {
+            return;
+        }
         let at = Place { space: a.walker.space, pos: a.walker.feet };
         // Furniture and idle markers held by others are passed over alike, and what the
         // player is on (#5544), and a seat another actor's package names (#8373).
@@ -4000,7 +4109,7 @@ impl Ai {
         let choice = if waiting {
             sb.during_wait(game, nav, &held, actor, at, &mut self.furniture)
         } else {
-            sb.due(game).then(|| sb.next(game, nav, &held, actor, at, &mut self.furniture))
+            Some(sb.next(game, nav, &held, actor, at, &mut self.furniture))
         };
         let Some(choice) = choice else { return };
         // A guard's small area reaches its spots closer than the usual arrival distance.
@@ -4384,11 +4493,13 @@ impl Ai {
     /// A Find package's walk after an actor ([`Ai::find_chases`]) is not set aside: the
     /// actor moves, so it waits and tries again shortly ([`Ai::follow_no_way`], #7047).
     #[allow(clippy::too_many_arguments)]
+    // A search cut by the expansion cap (NVF_NAV_EXPAND_CAP, perf r5) is handled as the
+    // flood it replaced: the old search reported Unreachable there.
     fn no_way(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, patrol_point: Option<FormId>, e: PathError, params: &PathParams) {
         if let Some(after) = self.find_chases(game, actor) {
             return self.follow_no_way(game, nav, actor, package, after, from, to, e);
         }
-        if !matches!(e, PathError::Unreachable { .. }) {
+        if !matches!(e, PathError::Unreachable { .. } | PathError::TooFar { .. }) {
             let (why, _) = why_unreachable(game, nav, from, to, params, &e, &[]);
             return self.unreachable(game, actor, package, why);
         }
@@ -4423,7 +4534,7 @@ impl Ai {
     #[allow(clippy::too_many_arguments)]
     fn no_way_after(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, package: FormId, from: Place, to: Place, e: PathError) {
         let params = self.path_params(game, actor);
-        if matches!(e, PathError::Unreachable { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
+        if matches!(e, PathError::Unreachable { .. } | PathError::TooFar { .. }) && !params.opens_doors && nav.can_reach(from, to, &PathParams { opens_doors: true, ..params.clone() }) {
             self.log(game, actor, AiEvent::DoorsClosedToIt { package });
             return self.set_aside(game, actor, package);
         }
@@ -4780,16 +4891,24 @@ impl Ai {
     fn walk(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, dt: f32, mover: &mut dyn Mover) {
         // Within this step's reach of the next door, and a margin [design].
         let reach = self.agents[&actor].walker.moving_speed() * dt + DOOR_ASK_MARGIN;
+        let span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::ask_door").entered());
         if !self.ask_door(game, actor, reach) {
             return;
         }
+        drop(span);
         let a = self.agents.get_mut(&actor).expect("listed");
         a.face_to = None;
         let waivers = a.walker.height_waivers;
         let left = a.walker.space;
-        let ev = match mover.walk(actor, &mut a.walker, nav, dt) {
+        let span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::mover_walk").entered());
+        let moved = mover.walk(actor, &mut a.walker, nav, dt);
+        drop(span);
+        let ev = match moved {
             Some(ev) => ev,
-            None => a.walker.update_with(nav, dt, &mut |door| mover.open(actor, door)),
+            None => {
+                let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::walker_update").entered());
+                a.walker.update_with(nav, dt, &mut |door| mover.open(actor, door))
+            }
         };
         // The door asked last gone through on this step (`Walker::passed` for the walker's
         // own steps, `Follower::passed` for a mover's): its crossing is over here, before
@@ -4809,10 +4928,12 @@ impl Ai {
         };
         let feet = Place { space: a.walker.space, pos: a.walker.feet };
         let heading = a.walker.heading;
+        let span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::set_actor_place").entered());
         let cell = goal::cell_of_place(game.world.placed, &feet);
         // An actor that cannot be put there (a reference the world does not know) is
         // left where the game has it.
         let _ = game.set_actor_place(actor, cell, feet.pos, heading);
+        drop(span);
         if waived {
             self.log(game, actor, AiEvent::HeightWaived { at: feet.pos });
         }
@@ -4843,6 +4964,7 @@ impl Ai {
     }
 
     pub(crate) fn arrived(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId) {
+        let _span = fnv_sim::detail_spans::on().then(|| tracing::info_span!("ai::arrived").entered());
         let a = self.agents.get_mut(&actor).expect("listed");
         // The walk is over: what comes next owns its own speed.
         (a.walker.follower, a.walk_pace) = (None, None);
@@ -5422,6 +5544,25 @@ impl Ai {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn actors_put_off_by_the_path_budget_come_first_with_their_time_owed() {
+        use super::budget_order;
+        use fnv_sim::FormId;
+        let ids = |v: &[u32]| v.iter().map(|&i| FormId(i)).collect::<Vec<_>>();
+        let actors = ids(&[1, 2, 3, 4, 5]);
+        // Nobody waiting: the usual order, this update's time.
+        assert_eq!(budget_order(&actors, &[], 0.1), actors.iter().map(|&a| (a, 0.1)).collect::<Vec<_>>());
+        // 4 and 2 waited (in that order), 9 is gone: 4 and 2 first with the time owed
+        // added, then the others in order.
+        let waiting = [(FormId(4), 0.1), (FormId(9), 0.1), (FormId(2), 0.25)];
+        let order = budget_order(&actors, &waiting, 0.1);
+        let got: Vec<(u32, f32)> = order.iter().map(|&(a, dt)| (a.0, (dt * 100.0).round() / 100.0)).collect();
+        assert_eq!(got, vec![(4, 0.2), (2, 0.35), (1, 0.1), (3, 0.1), (5, 0.1)]);
+        // Each actor once, even if listed twice as waiting.
+        let twice = [(FormId(3), 0.1), (FormId(3), 0.1)];
+        assert_eq!(budget_order(&actors, &twice, 0.1).len(), 5);
+    }
+
     #[test]
     fn explosion_zones_that_still_give_rads_are_ways_to_avoid() {
         use fnv_game::radiation::RadZone;

@@ -63,6 +63,16 @@ mod early {
         Taken,
     }
 
+    pub(super) enum ClaimResult {
+        Done(CommandBuffer),
+        Claimed {
+            encoder: CommandEncoder,
+            #[cfg(feature = "trace")]
+            name: Cow<'static, str>,
+        },
+        Running,
+    }
+
     pub(super) struct EarlyFinish {
         state: Mutex<State>,
         done: Condvar,
@@ -159,16 +169,29 @@ mod early {
             self.done.notify_all();
         }
 
-        /// The command buffer if a compute thread has finished it.
-        pub(super) fn try_take(&self) -> Option<CommandBuffer> {
+        /// Takes a finished buffer, claims an unstarted encoder before a compute
+        /// thread picks it up, or reports that a compute thread is already finishing it.
+        pub(super) fn try_claim(&self) -> ClaimResult {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if !matches!(*guard, State::Done(_)) {
-                return None;
+            match core::mem::replace(&mut *guard, State::Taken) {
+                State::Done(buffer) => ClaimResult::Done(buffer),
+                State::Waiting {
+                    encoder,
+                    #[cfg(feature = "trace")]
+                    name,
+                } => ClaimResult::Claimed {
+                    encoder,
+                    #[cfg(feature = "trace")]
+                    name,
+                },
+                State::Running => {
+                    *guard = State::Running;
+                    ClaimResult::Running
+                }
+                State::Taken => {
+                    panic!("finishing a command encoder failed on a compute thread")
+                }
             }
-            let State::Done(buffer) = core::mem::replace(&mut *guard, State::Taken) else {
-                unreachable!()
-            };
-            Some(buffer)
         }
 
         /// The command buffer: finished here if no compute thread has started on it,
@@ -340,35 +363,86 @@ fn finish_sequential(
 fn finish_parallel(
     commands: impl Iterator<Item = PendingCommandBuffer>,
 ) -> impl Iterator<Item = CommandBuffer> {
+    struct PendingEncoder {
+        index: usize,
+        encoder: CommandEncoder,
+        #[cfg(feature = "trace")]
+        name: Cow<'static, str>,
+    }
+
     let mut command_buffers = Vec::with_capacity(commands.size_hint().0);
-    let mut finished_encoders = ComputeTaskPool::get().scope(|scope| {
-        for (index, command) in commands.into_iter().enumerate() {
-            match command {
-                PendingCommandBuffer::Buffer(command_buffer) => {
+    let mut encoders = Vec::new();
+    let mut running = Vec::new();
+
+    for (index, command) in commands.into_iter().enumerate() {
+        match command {
+            PendingCommandBuffer::Buffer(command_buffer) => {
+                command_buffers.push((index, command_buffer));
+            }
+            // NVForever early finish (#1427): claim unstarted encoders up front and
+            // defer waiting on in-flight slots until after the compute scope, so
+            // neither the render thread nor compute workers block on a Condvar while
+            // other encoders still need CPU time.
+            PendingCommandBuffer::Early(slot) => match slot.try_claim() {
+                early::ClaimResult::Done(command_buffer) => {
                     command_buffers.push((index, command_buffer));
                 }
-                // NVForever early finish (#1427): most are done by now.
-                PendingCommandBuffer::Early(slot) => match slot.try_take() {
-                    Some(command_buffer) => command_buffers.push((index, command_buffer)),
-                    None => scope.spawn(async move { (index, slot.wait()) }),
-                },
-                PendingCommandBuffer::Encoder {
+                early::ClaimResult::Claimed {
                     encoder,
                     #[cfg(feature = "trace")]
                     name,
                 } => {
-                    scope.spawn(async move {
+                    encoders.push(PendingEncoder {
+                        index,
+                        encoder,
                         #[cfg(feature = "trace")]
-                        let _span =
-                            info_span!("finish_command_buffer", system = name.as_ref()).entered();
-                        (index, encoder.finish())
+                        name,
                     });
                 }
+                early::ClaimResult::Running => {
+                    running.push((index, slot));
+                }
+            },
+            PendingCommandBuffer::Encoder {
+                encoder,
+                #[cfg(feature = "trace")]
+                name,
+            } => {
+                encoders.push(PendingEncoder {
+                    index,
+                    encoder,
+                    #[cfg(feature = "trace")]
+                    name,
+                });
             }
         }
-    });
+    }
 
-    command_buffers.append(&mut finished_encoders);
+    if encoders.len() == 1 {
+        let item = encoders.pop().unwrap();
+        #[cfg(feature = "trace")]
+        let _span = info_span!("finish_command_buffer", system = item.name.as_ref()).entered();
+        command_buffers.push((item.index, item.encoder.finish()));
+    } else if !encoders.is_empty() {
+        let mut finished_encoders = ComputeTaskPool::get().scope(|scope| {
+            // Spawn latest encoders first so heavy late passes (e.g. transparent /
+            // opaque main pass) start immediately instead of trailing at the end.
+            for item in encoders.into_iter().rev() {
+                scope.spawn(async move {
+                    #[cfg(feature = "trace")]
+                    let _span =
+                        info_span!("finish_command_buffer", system = item.name.as_ref()).entered();
+                    (item.index, item.encoder.finish())
+                });
+            }
+        });
+        command_buffers.append(&mut finished_encoders);
+    }
+
+    for (index, slot) in running {
+        command_buffers.push((index, slot.wait()));
+    }
+
     command_buffers.sort_unstable_by_key(|(index, _)| *index);
     command_buffers
         .into_iter()

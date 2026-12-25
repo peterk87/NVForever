@@ -130,7 +130,8 @@ use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts, PreparedSkeleton};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer};
 use nvf_assets::model::ModelCtx;
 use nvf_play::combat::Combat;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// The layer an attack clip plays on, and its up or down form on the next.
@@ -648,9 +649,9 @@ impl Plugin for AttackAnimsPlugin {
             .init_resource::<AttackTimes>()
             .init_resource::<AttackClips>()
             .init_resource::<AttackTravel>()
-            .add_systems(Update, (start.after(crate::npc_combat::fight).after(crate::use_weapon::shoot), carry.after(crate::locomotion::drive)))
+            .add_systems(Update, (start.after(crate::npc_combat::fight).after(crate::use_weapon::shoot), carry.after(crate::locomotion::drive), prefetch.before(start)))
             .add_systems(PostUpdate, grip_check.after(TransformSystems::Propagate))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 
@@ -667,7 +668,11 @@ struct AttackClips {
     turn: HashMap<u32, usize>,
     /// Each actor's kNVSE replacement files (`anim_paths::ActorAnimFiles`): its clips are
     /// taken from them where one has the clip's file name (module notes).
-    files: HashMap<u32, Vec<String>>,
+    files: bevy::platform::collections::HashMap<u32, Vec<String>>,
+    /// Attacks asked for an actor whose clips are still being read ([`crate::arm_ahead`]):
+    /// started at a later frame, once they are in; and since when each actor waits.
+    waiting: Vec<PlayAttack>,
+    waiting_since: HashMap<u32, f32>,
     /// What `start` reads of each skeleton path every frame, worked out once (#9317).
     skeletons: HashMap<String, Arc<SkeletonFacts>>,
     stats: Stats,
@@ -719,7 +724,7 @@ struct Stats {
     /// Clip paths logged once when first played: by path, not file name, as creatures
     /// share file names (a ghoul's and a deathclaw's `h2hattackforwardpower.kf`) and the
     /// one whose clip happened to start first in a frame hid the other's line.
-    logged: std::collections::HashSet<String>,
+    logged: bevy::platform::collections::HashSet<String>,
     /// Blows that went on a combo from the last one's `a:` key.
     chained: usize,    /// Reload clips started (an opening clip and each round count once).
     reloads: usize,
@@ -727,6 +732,12 @@ struct Stats {
     followed: usize,
     /// Blows whose clip carries its actor (module notes).
     carried: usize,
+    /// Frames an actor waited for its clips to be read ([`crate::arm_ahead`]), and the
+    /// actors that waited past [`crate::arm_ahead::MAX_WAIT`] and read them here.
+    waited: usize,
+    waited_out: usize,
+    /// Clip files asked ahead when an actor was drawn with a weapon or as a creature.
+    prefetched: usize,
 }
 
 impl AttackClips {
@@ -762,6 +773,62 @@ impl AttackClips {
             .or_insert_with(|| ctx.clip(path).or_else(|| fnv_actor::anims::special_anims_path(path).and_then(|p| ctx.clip(&p))).map(|c| Arc::new(bind_clip(skel, c))))
             .clone()
             .map(|c| (path.to_string(), c))
+    }
+
+    /// Whether [`AttackClips::resolve`] of `path` for `actor` reads no file on this thread
+    /// now: bound already, or every file it would read (a kNVSE replacement, the clip, a
+    /// creature's `specialanims` copy) loaded or known missing. Those that are not are
+    /// read on a worker thread (`ActorCtx::clip_ready`), once.
+    fn ready(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, path: &str) -> bool {
+        if let Some(file) = self.files.get(&actor).and_then(|f| crate::anim_paths::replaced(f, path)) {
+            match self.bound.get(&(skeleton.to_string(), fnv_vfs::normalize(&file))) {
+                Some(Some(_)) => return true,
+                Some(None) => {}
+                None => {
+                    if !ctx.clip_ready(&file) {
+                        return false;
+                    }
+                    // Read now: taken from the cache, no file read.
+                    if ctx.clip(&file).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+        if self.bound.contains_key(&(skeleton.to_string(), fnv_vfs::normalize(path))) {
+            return true;
+        }
+        if !ctx.clip_ready(path) {
+            return false;
+        }
+        ctx.clip(path).is_some() || fnv_actor::anims::special_anims_path(path).is_none_or(|p| ctx.clip_ready(&p))
+    }
+
+    /// [`AttackClips::first`] without reading on this thread: `None` while a file it would
+    /// read is being read (started now), else the path of the first that loads (`None`
+    /// inside: none does).
+    #[allow(clippy::too_many_arguments)]
+    fn first_ready(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, skel: &PreparedSkeleton, folder: &str, names: &[String]) -> Option<Option<String>> {
+        for n in names {
+            let path = format!("{folder}\\{n}");
+            if !self.ready(ctx, actor, skeleton, &path) {
+                return None;
+            }
+            if let Some((path, _)) = self.resolve(ctx, actor, skeleton, skel, &path) {
+                return Some(Some(path));
+            }
+        }
+        Some(None)
+    }
+
+    /// Whether every one of `paths` is [`AttackClips::ready`] (all are asked, so all reads
+    /// start at once).
+    fn all_ready(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, paths: &[String]) -> bool {
+        let mut ready = true;
+        for p in paths {
+            ready &= self.ready(ctx, actor, skeleton, p);
+        }
+        ready
     }
 
     /// The first of `paths` (file names in `folder`) that loads, and the path it was read
@@ -824,7 +891,8 @@ type Rigs<'w> = (Entity, &'w ActorRig, Option<&'w WeaponHold>, Option<&'w mut Co
 #[allow(clippy::too_many_arguments)]
 fn start(
     mut commands: Commands,
-    mut asked: MessageReader<PlayAttack>,
+    time: Option<Res<Time>>,
+    mut asks: MessageReader<PlayAttack>,
     fighters: Res<Fighters>,
     combat: Option<Res<Combat>>,
     world: Option<Res<ActorWorld>>,
@@ -841,12 +909,16 @@ fn start(
     }
     // Who is in an attack now: their body blocks hold still (module notes).
     if let Some(mut b) = blocks {
-        let now: std::collections::HashSet<u32> = rigs.iter().filter(|r| r.3.is_some_and(|p| p.attack.as_ref().is_some_and(|a| !a.reload))).map(|r| r.1.reference).collect();
+        let now: bevy::platform::collections::HashSet<u32> = rigs.iter().filter(|r| r.3.is_some_and(|p| p.attack.as_ref().is_some_and(|a| !a.reload))).map(|r| r.1.reference).collect();
         if b.attacking != now {
             b.attacking = now;
         }
     }
-    let asked: Vec<PlayAttack> = asked.read().copied().collect();
+    // Attacks put off last frame while their clips were read come first (`arm_ahead`).
+    let async_arm = crate::arm_ahead::on();
+    let now = time.map_or(0.0, |t| t.elapsed_secs());
+    let mut asked: Vec<PlayAttack> = std::mem::take(&mut clips.waiting);
+    asked.extend(asks.read().copied());
     let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
     let clips = &mut *clips;
     for (e, rig, hold, pose, dying, lo) in &mut rigs {
@@ -884,9 +956,26 @@ fn start(
         // crouched either way, so the aim and attacks are the crouched ones.
         new_pose.crouched = fighters.crouched(id) || lo.is_some_and(|l| l.sneaking && !l.swimming);
         new_pose.blocking = fighters.blocking(id);
+        let w = fighters.weapon(id);
+        // Every clip file this frame's work for it reads is read on a worker thread first
+        // (`crate::arm_ahead`): until they are in, it waits as it is, its attacks kept for
+        // a later frame (at most `arm_ahead::MAX_WAIT`, then read here as before).
+        if async_arm {
+            let prefixes: Vec<&'static str> = mine.iter().map(|a| weapon_prefix(a.weapon)).collect();
+            let ready = clips_ready(clips, &mut ctx, ClipsAsked { id, skeleton: &rig.skeleton, skel: &skel, folder, hold, pose: new_pose, mine: &mine, prefixes: &prefixes, weapon: w, prefix: weapon_prefix(w), times: &times, combat: combat.as_deref() });
+            if !ready {
+                let since = *clips.waiting_since.entry(id).or_insert(now);
+                if now - since < crate::arm_ahead::MAX_WAIT {
+                    clips.waiting.extend(mine.iter().map(|a| **a));
+                    clips.stats.waited += 1;
+                    continue;
+                }
+                clips.stats.waited_out += 1;
+            }
+            clips.waiting_since.remove(&id);
+        }
         // The aim's up and down forms, for an actor with a weapon drawn on it: once for
         // each stance it draws a weapon of.
-        let w = fighters.weapon(id);
         if hold.is_some() && new_pose.fighting && new_pose.aim_of != Some(weapon_prefix(w)) {
             if let Some(was) = new_pose.aim_of.replace(weapon_prefix(w)) {
                 info!("attack anims: {id:08X} aims as its {} weapon now, not its {was} one", weapon_prefix(w));
@@ -992,20 +1081,7 @@ fn start(
             let creature = hold.is_none() && a.weapon.is_none() && facts.creature;
             let found = if creature {
                 // The creature's own attack clips, in turn.
-                let list = clips
-                    .creature
-                    .entry(folder.clone())
-                    .or_insert_with(|| {
-                        let pre = format!("{folder}\\h2hattack");
-                        ctx.models
-                            .data
-                            .vfs
-                            .paths(|p| p.starts_with(&pre) && p.ends_with(".kf") && !p[folder.len() + 1..].contains('\\') && !p.contains("power") && !p.contains("forward"))
-                            .into_iter()
-                            .map(|p| p[folder.len() + 1..].to_string())
-                            .collect()
-                    })
-                    .clone();
+                let list = clips.creature.entry(folder.clone()).or_insert_with(|| creature_attack_names(&ctx.models.data.vfs, folder)).clone();
                 // A power attack plays its own clip; the others go in turn.
                 let k = clips.turn.entry(id).or_insert(0);
                 let n = list.len();
@@ -1022,29 +1098,7 @@ fn start(
             } else {
                 let prefix = weapon_prefix(a.weapon);
                 let stance = if new_pose.crouched { Stance::Sneak } else { Stance::Stand };
-                let names = match a.kind {
-                    Move::Attack => {
-                        let attack = a.weapon.and_then(|w| combat.as_deref().and_then(|c| c.forms.weapons.get(&w))).and_then(|w| w.attack_anim.clone());
-                        let stem = attack_stem(attack.as_deref());
-                        match (a.power, a.swing) {
-                            // A person's power attack: its own clip, crouched first.
-                            (Some(p), _) => {
-                                let over = a.weapon.and_then(|w| combat.as_deref()?.forms.weapons.get(&w)?.power_attack_override.clone()).filter(|_| p == Power::Normal);
-                                attack_clips(stance, prefix, over.as_deref().unwrap_or(p.dir().stem()), false)
-                            }
-                            // A swing: the group named (or the weapon's own), its `_a` or `_b` form.
-                            (None, Some(p)) => attack_clips(stance, prefix, &swing_stem(&p.next.map_or(stem, |n| n.stem(p.rolls[1])), p.rolls[0]), false),
-                            (None, None) => attack_clips(stance, prefix, &stem, a.sights),
-                        }
-                    }
-                    Move::BlockHit => reaction_clips(stance, prefix, "blockhit"),
-                    Move::Recoil => reaction_clips(stance, prefix, "recoil"),
-                    Move::Reload | Move::ReloadRound => {
-                        let reload = a.weapon.and_then(|w| combat.as_deref().and_then(|c| c.forms.weapons.get(&w))).and_then(|w| w.reload_anim.clone());
-                        let opens = a.kind == Move::Reload && a.weapon.and_then(|w| times.reloads.get(&id).filter(|r| r.0 == w)).is_some_and(|r| r.1.reload_open_len.is_some());
-                        reload.map_or(Vec::new(), |r| if opens { reload_open_clips(stance, prefix, &r).into_iter().chain(reload_clips(stance, prefix, &r)).collect() } else { reload_clips(stance, prefix, &r) })
-                    }
-                };
+                let names = person_attack_names(a, stance, prefix, combat.as_deref(), &times, id);
                 let body = hold.is_some_and(|h| h.body) && a.kind == Move::Attack;
                 clips.first(&mut ctx, id, &rig.skeleton, &skel, folder, &names).or_else(|| {
                     // A creature's body weapon without the people's clip names (Mister
@@ -1151,6 +1205,272 @@ fn start(
             commands.entity(e).insert(p);
         }
     }
+}
+
+/// What [`clips_ready`] reads of one actor in [`start`].
+struct ClipsAsked<'a> {
+    id: u32,
+    skeleton: &'a str,
+    skel: &'a PreparedSkeleton,
+    folder: &'a str,
+    hold: Option<&'a WeaponHold>,
+    /// Its pose as this frame has it so far (crouched, fighting, the stance it aims in).
+    pose: &'a CombatPose,
+    mine: &'a [&'a PlayAttack],
+    /// The stance prefix of each attack's weapon (fists: `h2h`).
+    prefixes: &'a [&'static str],
+    weapon: Option<FormId>,
+    prefix: &'a str,
+    times: &'a AttackTimes,
+    combat: Option<&'a Combat>,
+}
+
+/// Whether [`start`]'s work for one actor this frame reads no clip file on this thread:
+/// the clips each of its steps binds (the aim's forms, the reload timing, the power
+/// attacks, each attack asked and its up and down forms), as those steps choose them,
+/// loaded or known missing. Every one that is not is read on a worker thread now
+/// (`ActorCtx::clip_ready`), so the actor waits a frame or a few, not the frame for the
+/// files (round 4 A2: 6–8 ms frames on a first attack).
+fn clips_ready(clips: &mut AttackClips, ctx: &mut ActorCtx, q: ClipsAsked) -> bool {
+    let ClipsAsked { id, skeleton, skel, folder, hold, pose, mine, prefixes, weapon: w, prefix, times, combat } = q;
+    let mut ready = true;
+    // The aim's forms (start's first step).
+    if hold.is_some() && pose.aim_of != Some(prefix) {
+        let level = format!("{folder}\\{prefix}aim.kf");
+        let is = format!("{folder}\\{prefix}aimis.kf");
+        let sneak = format!("{folder}\\sneak{prefix}aim.kf");
+        let sneak_is = format!("{folder}\\sneak{prefix}aimis.kf");
+        let forms = [&level, &is, &sneak, &sneak_is].into_iter().flat_map(|p| [aim_variant(p, Aim::Up), aim_variant(p, Aim::Down)]);
+        let paths: Vec<String> = forms.chain([is.clone(), sneak.clone(), sneak_is.clone()]).collect();
+        ready &= clips.all_ready(ctx, id, skeleton, &paths);
+        if fnv_actor::player_clips::blocks(prefix) {
+            ready &= clips.first_ready(ctx, id, skeleton, skel, folder, &block_clips(Stance::Stand, prefix)).is_some();
+        }
+    }
+    // The reload clips' timing, once per weapon drawn.
+    if let Some(gun) = w.filter(|_| hold.is_some()).filter(|gun| times.reloads.get(&id).is_none_or(|r| r.0 != *gun)) {
+        let ws = combat.and_then(|c| c.forms.weapons.get(&gun));
+        if let Some(r) = ws.and_then(|ws| ws.reload_anim.clone()) {
+            ready &= clips.first_ready(ctx, id, skeleton, skel, folder, &reload_clips(Stance::Stand, prefix, &r)).is_some();
+            ready &= clips.first_ready(ctx, id, skeleton, skel, folder, &reload_open_clips(Stance::Stand, prefix, &r)).is_some();
+        }
+        if let Some(ws) = ws.filter(|ws| !ws.automatic) {
+            ready &= clips.first_ready(ctx, id, skeleton, skel, folder, &attack_clips(Stance::Stand, prefix, &attack_stem(ws.attack_anim.as_deref()), false)).is_some();
+        }
+    }
+    // The power attacks: a creature's once, a person's once per melee weapon.
+    let creatures = skeleton.to_ascii_lowercase().contains("creatures");
+    if hold.is_none() && creatures && !times.powers.contains_key(&id) {
+        let paths: Vec<String> = Power::CREATURE.into_iter().map(|p| format!("{folder}\\{}", p.clip())).collect();
+        ready &= clips.all_ready(ctx, id, skeleton, &paths);
+    }
+    if !creatures && pose.fighting && times.people_powers.get(&id).is_none_or(|(had, _)| *had != w) && matches!(prefix, "h2h" | "1hm" | "2hm") {
+        let over = w.and_then(|w| combat?.forms.weapons.get(&w)?.power_attack_override.clone());
+        let paths: Vec<String> = Power::ALL.into_iter().map(|p| format!("{folder}\\{prefix}{}.kf", p.dir().stem())).chain(over.map(|o| format!("{folder}\\{prefix}{o}.kf"))).collect();
+        ready &= clips.all_ready(ctx, id, skeleton, &paths);
+    }
+    // Each attack asked: the clips it may play, and their up and down forms.
+    for (k, a) in mine.iter().enumerate() {
+        let creature = hold.is_none() && a.weapon.is_none() && creatures;
+        if creature {
+            let list = clips.creature.entry(folder.to_string()).or_insert_with(|| creature_attack_names(&ctx.models.data.vfs, folder)).clone();
+            let paths: Vec<String> = a.power.map(Power::clip).into_iter().chain(list).map(|n| format!("{folder}\\{n}")).collect();
+            let forms: Vec<String> = paths.iter().flat_map(|p| form_paths(p, folder)).collect();
+            ready &= clips.all_ready(ctx, id, skeleton, &paths);
+            ready &= clips.all_ready(ctx, id, skeleton, &forms);
+            continue;
+        }
+        let stance = if pose.crouched { Stance::Sneak } else { Stance::Stand };
+        let attack_prefix = prefixes[k];
+        let names = person_attack_names(a, stance, attack_prefix, combat, times, id);
+        match clips.first_ready(ctx, id, skeleton, skel, folder, &names) {
+            None => ready = false,
+            Some(Some(path)) => {
+                if !a.kind.reloads() {
+                    ready &= clips.all_ready(ctx, id, skeleton, &form_paths(&path, folder));
+                }
+            }
+            Some(None) => {
+                // A body weapon's own attack clips (start's fallback).
+                if hold.is_some_and(|h| h.body) && a.kind == Move::Attack {
+                    let list = clips.body.entry((folder.to_string(), attack_prefix.to_string())).or_insert_with(|| body_attack_names(&ctx.models.data.vfs.paths_under(folder, |_| true), folder, attack_prefix)).clone();
+                    let paths: Vec<String> = list.iter().map(|n| format!("{folder}\\{n}")).collect();
+                    let forms: Vec<String> = paths.iter().flat_map(|p| form_paths(p, folder)).collect();
+                    ready &= clips.all_ready(ctx, id, skeleton, &paths);
+                    ready &= clips.all_ready(ctx, id, skeleton, &forms);
+                }
+            }
+        }
+    }
+    ready
+}
+
+/// Actors that came into view (or took up a weapon) this frame, with what they hold.
+type Drawn<'w> = (&'w ActorRig, Option<&'w WeaponHold>, Option<&'w crate::outfits::Dressed>);
+
+/// Read ahead, on worker threads, the clips an actor drawn with a weapon (or a creature
+/// drawn) may play in a fight ([`prefetch_names`]), once per skeleton folder, stance and
+/// weapon: its first shot, blow, reload or power attack then binds clips already read
+/// ([`clips_ready`], `crate::arm_ahead`). A file the game lacks costs nothing.
+#[allow(clippy::type_complexity)]
+fn prefetch(
+    new: Query<Drawn, Or<(Added<WeaponHold>, Added<ActorRig>)>>,
+    combat: Option<Res<Combat>>,
+    mut clips: ResMut<AttackClips>,
+    mut parts: ResMut<ActorParts>,
+    mut models: ModelCtx,
+    mut done: Local<bevy::platform::collections::HashSet<(String, String, Option<FormId>)>>,
+) {
+    if !crate::arm_ahead::on() {
+        return;
+    }
+    start_creature_scan(&models.data.vfs);
+    if new.is_empty() {
+        return;
+    }
+    let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+    for (rig, hold, dressed) in &new {
+        let creature = hold.is_none() && rig.is_creature();
+        let prefix = match hold {
+            Some(h) => h.stance.prefix.clone(),
+            None if creature => "h2h".to_string(),
+            None => continue,
+        };
+        let weapon = dressed.and_then(|d| d.weapon).filter(|_| hold.is_some());
+        let folder = folder_of(&rig.skeleton);
+        if !done.insert((folder.clone(), prefix.clone(), weapon)) {
+            continue;
+        }
+        let ws = weapon.and_then(|w| combat.as_deref()?.forms.weapons.get(&w));
+        let names = if creature {
+            let list = clips.creature.entry(folder.clone()).or_insert_with(|| creature_attack_names(&ctx.models.data.vfs, &folder)).clone();
+            Power::CREATURE.into_iter().map(Power::clip).chain(list).collect()
+        } else {
+            prefetch_names(&prefix, ws)
+        };
+        let paths: Vec<String> = names.iter().map(|n| format!("{folder}\\{n}")).flat_map(|p| std::iter::once(p.clone()).chain(form_paths(&p, &folder))).collect();
+        clips.stats.prefetched += paths.len();
+        clips.all_ready(&mut ctx, rig.reference, &rig.skeleton, &paths);
+    }
+}
+
+/// The clips (file names in the skeleton's folder) a person holding a weapon of stance
+/// `prefix` (`ws`: its record; `None` for fists) may play in a fight, standing and
+/// crouched: the aim and its sights' aim, its attacks (with and without sights, the power
+/// attacks), the block, the reactions, the reloads.
+fn prefetch_names(prefix: &str, ws: Option<&fnv_combat::data::WeaponStats>) -> Vec<String> {
+    let stem = attack_stem(ws.and_then(|w| w.attack_anim.as_deref()));
+    let reload = ws.and_then(|w| w.reload_anim.clone());
+    let over = ws.and_then(|w| w.power_attack_override.clone());
+    let mut names = vec![format!("{prefix}aim.kf"), format!("{prefix}aimis.kf"), format!("sneak{prefix}aim.kf"), format!("sneak{prefix}aimis.kf")];
+    for stance in [Stance::Stand, Stance::Sneak] {
+        names.extend(attack_clips(stance, prefix, &stem, false));
+        names.extend(attack_clips(stance, prefix, &stem, true));
+        if matches!(prefix, "h2h" | "1hm" | "2hm") {
+            for p in Power::ALL {
+                names.extend(attack_clips(stance, prefix, p.dir().stem(), false));
+            }
+            names.extend(over.iter().flat_map(|o| attack_clips(stance, prefix, o, false)));
+        }
+        if fnv_actor::player_clips::blocks(prefix) {
+            names.extend(block_clips(stance, prefix));
+        }
+        names.extend(reaction_clips(stance, prefix, "blockhit"));
+        names.extend(reaction_clips(stance, prefix, "recoil"));
+        if let Some(r) = &reload {
+            names.extend(reload_open_clips(stance, prefix, r));
+            names.extend(reload_clips(stance, prefix, r));
+        }
+    }
+    let mut seen = bevy::platform::collections::HashSet::new();
+    names.retain(|n| seen.insert(n.to_ascii_lowercase()));
+    names
+}
+
+/// A person's clips for attack `a` with weapon stance `prefix`, crouched or standing
+/// (`stance`), in the order tried: a shot's or blow's (a power attack's own, a swing's
+/// group and form, the weapon's attack group), a block's reaction, a reload's (with its
+/// opening clips first where the weapon has them, `times`).
+fn person_attack_names(a: &PlayAttack, stance: Stance, prefix: &str, combat: Option<&Combat>, times: &AttackTimes, id: u32) -> Vec<String> {
+    match a.kind {
+        Move::Attack => {
+            let attack = a.weapon.and_then(|w| combat.and_then(|c| c.forms.weapons.get(&w))).and_then(|w| w.attack_anim.clone());
+            let stem = attack_stem(attack.as_deref());
+            match (a.power, a.swing) {
+                // A person's power attack: its own clip, crouched first.
+                (Some(p), _) => {
+                    let over = a.weapon.and_then(|w| combat?.forms.weapons.get(&w)?.power_attack_override.clone()).filter(|_| p == Power::Normal);
+                    attack_clips(stance, prefix, over.as_deref().unwrap_or(p.dir().stem()), false)
+                }
+                // A swing: the group named (or the weapon's own), its `_a` or `_b` form.
+                (None, Some(p)) => attack_clips(stance, prefix, &swing_stem(&p.next.map_or(stem, |n| n.stem(p.rolls[1])), p.rolls[0]), false),
+                (None, None) => attack_clips(stance, prefix, &stem, a.sights),
+            }
+        }
+        Move::BlockHit => reaction_clips(stance, prefix, "blockhit"),
+        Move::Recoil => reaction_clips(stance, prefix, "recoil"),
+        Move::Reload | Move::ReloadRound => {
+            let reload = a.weapon.and_then(|w| combat.and_then(|c| c.forms.weapons.get(&w))).and_then(|w| w.reload_anim.clone());
+            let opens = a.kind == Move::Reload && a.weapon.and_then(|w| times.reloads.get(&id).filter(|r| r.0 == w)).is_some_and(|r| r.1.reload_open_len.is_some());
+            reload.map_or(Vec::new(), |r| if opens { reload_open_clips(stance, prefix, &r).into_iter().chain(reload_clips(stance, prefix, &r)).collect() } else { reload_clips(stance, prefix, &r) })
+        }
+    }
+}
+
+/// A creature's own attack clips in its skeleton's folder (file names): `h2hattack….kf`,
+/// power and forward attacks left out (module notes).
+fn creature_attack_names(vfs: &fnv_vfs::Vfs, folder: &str) -> Vec<String> {
+    // Listing them scans every path the game has (17-39 ms on the main thread the first
+    // time a creature of a skeleton came into view, round 10): read from the index a
+    // worker thread built once (`start_creature_scan`) when it is there.
+    if let Some(index) = CREATURE_ATTACKS.get() {
+        return index.get(folder).cloned().unwrap_or_default();
+    }
+    creature_attack_names_scan(vfs, folder)
+}
+
+/// Every creature skeleton folder's attack clip names ([`creature_attack_names`]), built once
+/// by a worker thread.
+static CREATURE_ATTACKS: std::sync::OnceLock<HashMap<String, Vec<String>>> = std::sync::OnceLock::new();
+
+/// Build [`CREATURE_ATTACKS`] on a worker thread, once.
+fn start_creature_scan(vfs: &std::sync::Arc<fnv_vfs::Vfs>) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let vfs = vfs.clone();
+        let _ = std::thread::Builder::new().name("creature attacks".into()).spawn(move || {
+            let mut index: HashMap<String, Vec<String>> = HashMap::new();
+            for p in vfs.paths(|p| p.ends_with(".kf") && p.contains("\\h2hattack") && !p.contains("power") && !p.contains("forward")) {
+                let Some(cut) = p.rfind('\\') else { continue };
+                if !p[cut + 1..].starts_with("h2hattack") {
+                    continue;
+                }
+                index.entry(p[..cut].to_string()).or_default().push(p[cut + 1..].to_string());
+            }
+            let _ = CREATURE_ATTACKS.set(index);
+        });
+    });
+}
+
+fn creature_attack_names_scan(vfs: &fnv_vfs::Vfs, folder: &str) -> Vec<String> {
+    let pre = format!("{folder}\\h2hattack");
+    vfs.paths_under(&pre, |p| p.ends_with(".kf") && !p[folder.len() + 1..].contains('\\') && !p.contains("power") && !p.contains("forward"))
+        .into_iter()
+        .map(|p| p[folder.len() + 1..].to_string())
+        .collect()
+}
+
+/// The up and down forms an attack clip at `path` is played with (`start`'s `form`): its
+/// own, and the folder's of the same name where that differs.
+fn form_paths(path: &str, folder: &str) -> Vec<String> {
+    [Aim::Up, Aim::Down]
+        .into_iter()
+        .flat_map(|aim| {
+            let variant = aim_variant(path, aim);
+            let own = variant.rsplit('\\').next().map(|n| format!("{folder}\\{n}")).filter(|p| *p != variant);
+            std::iter::once(variant).chain(own)
+        })
+        .collect()
 }
 
 /// A block's reaction clips (`kind` `blockhit` or `recoil`) for weapon `prefix`: crouched
@@ -1343,6 +1663,9 @@ fn report(mut exit: MessageReader<AppExit>, clips: Res<AttackClips>, travel: Res
         list(&s.missing)
     );
     info!("attack anims: {} blows carried their actor with their clip's travel, {:.0} units of travel in all", s.carried, travel.units);
+    if crate::arm_ahead::on() {
+        info!("attack anims: {} clip files asked ahead of fights; actors waited {} frames for their clips to be read, {} waited past {} s and read them on the main thread", s.prefetched, s.waited, s.waited_out, crate::arm_ahead::MAX_WAIT);
+    }
 }
 
 #[cfg(test)]
@@ -1560,6 +1883,37 @@ mod tests {
                 assert!((pose.weapon_visibility.as_ref().unwrap().1 - 3.25).abs() < 1e-5, "sample the wrapped loop time");
             }
         }
+    }
+
+    /// Round 4 A2: what is read ahead for a person holding a weapon covers the clips a
+    /// fight binds first (the aim's forms, the attack, the reload, a melee weapon's power
+    /// attacks), each once.
+    #[test]
+    fn a_drawn_weapons_fight_clips_are_read_ahead_once_each() {
+        let rifle = fnv_combat::data::WeaponStats { reload_anim: Some("ReloadA".into()), attack_anim: Some("AttackLeft".into()), ..Default::default() };
+        let names = prefetch_names("2hr", Some(&rifle));
+        let has = |n: &str| names.iter().any(|x| x.eq_ignore_ascii_case(n));
+        assert!(has("2hraim.kf") && has("2hraimis.kf") && has("sneak2hraim.kf"), "{names:?}");
+        for stance in [Stance::Stand, Stance::Sneak] {
+            for n in attack_clips(stance, "2hr", &attack_stem(rifle.attack_anim.as_deref()), false).into_iter().chain(reload_clips(stance, "2hr", "ReloadA")) {
+                assert!(has(&n), "{n} in {names:?}");
+            }
+        }
+        let mut lower: Vec<String> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+        lower.sort();
+        lower.dedup();
+        assert_eq!(lower.len(), names.len(), "each once");
+        // A rifle has no power attacks; fists do.
+        assert!(!names.iter().any(|n| n.contains("power")));
+        let fists = prefetch_names("h2h", None);
+        for p in Power::ALL {
+            assert!(fists.iter().any(|n| n.eq_ignore_ascii_case(&format!("h2h{}.kf", p.dir().stem()))), "{p:?} in {fists:?}");
+        }
+        // An attack clip's up and down forms, and the folder's where a replacement was played.
+        assert_eq!(form_paths("meshes\\characters\\_male\\2hrattack3.kf", "meshes\\characters\\_male"), vec!["meshes\\characters\\_male\\2hrattack3up.kf".to_string(), "meshes\\characters\\_male\\2hrattack3down.kf".to_string()]);
+        let own = form_paths("meshes\\mine\\2hrattack3.kf", "meshes\\characters\\_male");
+        assert_eq!(own.len(), 4);
+        assert!(own.contains(&"meshes\\characters\\_male\\2hrattack3up.kf".to_string()));
     }
 
     #[test]

@@ -172,12 +172,23 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // none is the whole stack].
         "removemeiralt" => {
             let Some((c, item)) = subject.and_then(|r| g.temp_item(r)) else { return Some(Ok(zero)) };
-            let have = g.world.inventory_mut(c).map(|inv| inv.count(item)).unwrap_or(0);
+            // NVFIM patch: a group's reference takes from that group only; units moved to a
+            // target keep their condition and mods.
+            let pick = subject.map_or(fnv_sim::Pick::ANY, |r| g.temp_pick(r));
+            let any = pick == fnv_sim::Pick::ANY;
+            let have = g.world.inventory_mut(c).map(|inv| if any { inv.count(item) } else { inv.count_at(item, pick) }).unwrap_or(0);
             let want = num(args, 0, 0.0) as i32;
             let n = if want <= 0 { have } else { want.min(have) };
-            let gone = g.world.remove_item(c, item, n).unwrap_or(0);
-            if let (Some(to), true) = (form(args, 2), gone > 0) {
-                let _ = g.world.add_item(to, item, gone);
+            if n <= 0 {
+                return Some(Ok(zero));
+            }
+            match form(args, 2) {
+                Some(to) => {
+                    let _ = g.world.transfer_at(c, to, item, n, pick);
+                }
+                None => {
+                    let _ = g.world.inventory_mut(c).map(|inv| inv.take_at(item, n, pick));
+                }
             }
             zero
         }
@@ -185,6 +196,20 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // container, as Drop does [documented: DropMeAlt].
         "dropmealt" => {
             let Some((c, item)) = subject.and_then(|r| g.temp_item(r)) else { return Some(Ok(zero)) };
+            // NVFIM patch: a group's reference drops units of that group, which keep their
+            // condition and mods on the ground.
+            let pick = subject.map_or(fnv_sim::Pick::ANY, |r| g.temp_pick(r));
+            if pick != fnv_sim::Pick::ANY {
+                let have = g.world.inventory_mut(c).map(|inv| inv.count_at(item, pick)).unwrap_or(0);
+                let want = num(args, 0, 0.0) as i32;
+                let n = if want <= 0 { have } else { want.min(have) };
+                if n > 0 {
+                    if let Err(e) = fnv_game::functions::objects::drop_units(g, c, item, n, pick) {
+                        return Some(Err(e));
+                    }
+                }
+                return Some(Ok(zero));
+            }
             let have = g.world.inventory_mut(c).map(|inv| inv.count(item)).unwrap_or(0);
             let want = num(args, 0, 0.0) as i32;
             let n = if want <= 0 { have } else { want.min(have) };

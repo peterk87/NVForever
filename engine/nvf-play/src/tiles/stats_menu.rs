@@ -74,7 +74,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use fnv_ui::{TileId, Ui, Value};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// The menu's name [documented: stats_menu.xml].
 pub const STATS_MENU: &str = "StatsMenu";

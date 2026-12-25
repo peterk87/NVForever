@@ -38,7 +38,7 @@ pub fn install(app: &mut App) {
         base, shape, initial_rotation: None, next_report: 0.0, phase: "", talked: false,
         samples: 0, max_error: 0.0, max_frame_error: 0.0, max_turn: 0.0,
     }).add_systems(PostUpdate, sample.after(bevy::transform::TransformSystems::Propagate))
-        .add_systems(Last, report);
+        .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
 }
 
 fn sample(

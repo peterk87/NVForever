@@ -12,7 +12,7 @@
 
 use fnv_util::words::{tr, trf};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub mod blackjack;
 pub mod matches;

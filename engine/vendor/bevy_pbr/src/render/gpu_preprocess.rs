@@ -15,6 +15,7 @@ use bevy_core_pipeline::{
     mip_generation::experimental::depth::{early_downsample_depth, ViewDepthPyramid},
     prepass::{
         node::{early_prepass, late_prepass},
+        nvf_late_draws::NvfLateDraws,
         DeferredPrepass, DepthPrepass, MotionVectorPrepass, NormalPrepass, PreviousViewData,
         PreviousViewUniformOffset, PreviousViewUniforms,
     },
@@ -41,8 +42,8 @@ use bevy_render::{
         GpuPreprocessingSupport, GpuSceneUnpackingJob, IndirectBatchSet, IndirectParametersBuffers,
         IndirectParametersBuildJob, IndirectParametersBuildJobs, IndirectParametersIndexed,
         IndirectParametersMetadata, IndirectParametersNonIndexed,
-        LatePreprocessWorkItemIndirectParameters, PreprocessWorkItem, PreprocessWorkItemBuffers,
-        SceneUnpackingBuffers, SceneUnpackingBuffersKey, SceneUnpackingClassBuffers,
+        LatePreprocessWorkItemIndirectParameters, nvf_cull_stats, nvf_hidden_feedback, PreprocessWorkItem, PreprocessWorkItemBuffers,
+        nvf_packed_bins, SceneUnpackingBuffers, SceneUnpackingBuffersKey, SceneUnpackingClassBuffers,
         UntypedPhaseBatchedInstanceBuffers,
         UntypedPhaseIndirectParametersBuffers,
     },
@@ -53,8 +54,8 @@ use bevy_render::{
         binding_types::{storage_buffer, storage_buffer_read_only, texture_2d, uniform_buffer},
         BindGroup, BindGroupEntries, BindGroupEntry, BindGroupLayout, BindGroupLayoutDescriptor,
         BindGroupLayoutEntries, BindGroupLayoutId, BindingResource, Buffer, BufferBinding,
-        BufferId, BufferVec, CachedComputePipelineId, ComputePassDescriptor,
-        ComputePipelineDescriptor, DynamicBindGroupLayoutEntries, PartialBufferVec, PipelineCache,
+        BufferId, BufferVec, CachedComputePipelineId, ComputePass,
+        ComputePassDescriptor, ComputePipelineDescriptor, DynamicBindGroupLayoutEntries, PartialBufferVec, PipelineCache,
         RawBufferVec, ShaderStages, ShaderType, SparseBufferUpdateBindGroups,
         SparseBufferUpdateJobs, SparseBufferUpdatePipelines, SpecializedComputePipeline,
         SpecializedComputePipelines, TextureSampleType, TextureViewId, UninitBufferVec,
@@ -431,9 +432,9 @@ pub struct ViewPhaseBinUnpackingBindGroups {
     /// none).
     non_indexed: Vec<ViewPhaseBinUnpackingBindGroup>,
     /// The cached bind groups for the indexed meshes, keyed by bound buffers.
-    indexed_cache: SceneUnpackingBindGroupCache<6>,
+    indexed_cache: SceneUnpackingBindGroupCache<7>,
     /// The cached bind groups for the non-indexed meshes, keyed by bound buffers.
-    non_indexed_cache: SceneUnpackingBindGroupCache<6>,
+    non_indexed_cache: SceneUnpackingBindGroupCache<7>,
 }
 
 /// The bind group for the `unpack_bins` shader for a single combination of
@@ -611,7 +612,7 @@ mod scene_unpacking_cache_tests {
 
     #[test]
     fn bin_unpacking_cache_reuses_invalidates_and_evicts() {
-        exercise_cache::<6>();
+        exercise_cache::<7>();
     }
 
     #[test]
@@ -865,6 +866,18 @@ impl Plugin for GpuMeshPreprocessPlugin {
                         .before(Core3dSystems::MainPass),
                 ),
             );
+
+        if nvf_cull_stats() {
+            render_app.add_systems(
+                Core3d,
+                super::nvf_cull_stats::log_cull_stats
+                    .after(main_build_indirect_parameters)
+                    .before(Core3dSystems::MainPass),
+            );
+        }
+
+        // NVForever: the culling's answers on the CPU, when they are asked for.
+        super::nvf_hidden::build(app);
     }
 }
 
@@ -889,6 +902,9 @@ pub fn allocate_uniforms(
     nvf_preprocessing_support: Res<GpuPreprocessingSupport>,
     mut render_context: RenderContext,
 ) {
+    if nvf_packed_bins() {
+        return;
+    }
     // NVForever: run only once the whole preprocessing chain exists (`pipelines_are_loaded`).
     if !preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &nvf_preprocessing_support) {
         return;
@@ -1331,7 +1347,12 @@ fn gather_shadow_cascades_for_view(
 
 pub fn late_gpu_preprocess(
     current_view: ViewQuery<
-        (&ExtractedView, &PreprocessBindGroups, &ViewUniformOffset),
+        (
+            &ExtractedView,
+            &PreprocessBindGroups,
+            &ViewUniformOffset,
+            NvfLateDraws,
+        ),
         (
             Without<SkipGpuPreprocess>,
             Without<NoIndirectDrawing>,
@@ -1343,13 +1364,19 @@ pub fn late_gpu_preprocess(
     pipeline_cache: Res<PipelineCache>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     nvf_preprocessing_support: Res<GpuPreprocessingSupport>,
+    // NVForever: what this phase finds hidden, for the CPU (nvf_hidden.rs).
+    mut nvf_hidden: Option<ResMut<super::nvf_hidden::NvfHiddenReadback>>,
+    nvf_frame: Res<bevy_diagnostic::FrameCount>,
     mut ctx: RenderContext,
 ) {
     // NVForever: run only once the whole preprocessing chain exists (`pipelines_are_loaded`).
     if !preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &nvf_preprocessing_support) {
         return;
     }
-    let (view, bind_groups, view_uniform_offset) = current_view.into_inner();
+    let (view, bind_groups, view_uniform_offset, late_draws) = current_view.into_inner();
+
+    // NVForever: no late prepass, so nothing draws what this finds for the prepass's phases.
+    let main_pass_only = late_draws.in_main_pass(view);
 
     // Fetch the pipeline BEFORE starting diagnostic spans to avoid panic on early return
     let maybe_pipeline_id = preprocess_pipelines
@@ -1370,7 +1397,28 @@ pub fn late_gpu_preprocess(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
 
+    let nvf_device = ctx.render_device().clone();
     let command_encoder = ctx.command_encoder();
+
+    // NVForever: the bits this phase sets, all clear.
+    let nvf_slots = batched_instance_buffers.current_input_buffer.len();
+    let nvf_bits = nvf_hidden.as_deref_mut().map(|hidden| {
+        super::nvf_hidden::begin(
+            hidden,
+            command_encoder,
+            &nvf_device,
+            &pipeline_cache,
+            nvf_slots,
+            nvf_frame.0,
+        )
+    });
+    let nvf_margin = nvf_hidden.as_ref().map(|hidden| hidden.margin.to_bits());
+    let nvf_set_immediates = |compute_pass: &mut ComputePass<'_>, offset: u32| {
+        match nvf_margin {
+            Some(margin) => compute_pass.set_immediates(0, bytemuck::bytes_of(&[offset, margin])),
+            None => compute_pass.set_immediates(0, bytemuck::bytes_of(&offset)),
+        }
+    };
 
     let mut compute_pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
         label: Some("late_mesh_preprocessing"),
@@ -1380,12 +1428,18 @@ pub fn late_gpu_preprocess(
     let pass_span = diagnostics.pass_span(&mut compute_pass, "late_mesh_preprocessing");
 
     compute_pass.set_pipeline(preprocess_pipeline);
+    if let Some(bits) = &nvf_bits {
+        compute_pass.set_bind_group(1, bits, &[]);
+    }
 
     // Loop over each phase. Because we built the phases in parallel,
     // each phase has a separate set of instance buffers.
     for (phase_type_id, batched_phase_instance_buffers) in
         &batched_instance_buffers.phase_instance_buffers
     {
+        if main_pass_only && !nvf_needs_indirect(NvfIndirectPass::Main, *phase_type_id) {
+            continue;
+        }
         let UntypedPhaseBatchedInstanceBuffers {
             ref work_item_buffers,
             ref late_indexed_indirect_parameters_buffer,
@@ -1436,10 +1490,7 @@ pub fn late_gpu_preprocess(
 
         // Transform and cull indexed meshes if there are any.
         if let Some(late_indexed_bind_group) = maybe_late_indexed_bind_group {
-            compute_pass.set_immediates(
-                0,
-                bytemuck::bytes_of(late_indirect_parameters_indexed_offset),
-            );
+            nvf_set_immediates(&mut compute_pass, *late_indirect_parameters_indexed_offset);
 
             compute_pass.set_bind_group(0, late_indexed_bind_group, &dynamic_offsets);
             compute_pass.dispatch_workgroups_indirect(
@@ -1451,10 +1502,7 @@ pub fn late_gpu_preprocess(
 
         // Transform and cull non-indexed meshes if there are any.
         if let Some(late_non_indexed_bind_group) = maybe_late_non_indexed_bind_group {
-            compute_pass.set_immediates(
-                0,
-                bytemuck::bytes_of(late_indirect_parameters_non_indexed_offset),
-            );
+            nvf_set_immediates(&mut compute_pass, *late_indirect_parameters_non_indexed_offset);
 
             compute_pass.set_bind_group(0, late_non_indexed_bind_group, &dynamic_offsets);
             compute_pass.dispatch_workgroups_indirect(
@@ -1466,6 +1514,12 @@ pub fn late_gpu_preprocess(
     }
 
     pass_span.end(&mut compute_pass);
+    drop(compute_pass);
+
+    // NVForever: and on their way back.
+    if let Some(hidden) = nvf_hidden.as_deref_mut() {
+        super::nvf_hidden::end(hidden, command_encoder, &nvf_device, view, nvf_slots, nvf_frame.0);
+    }
 }
 
 /// A render graph system, run for each view, that builds the indirect
@@ -1495,6 +1549,7 @@ pub fn early_prepass_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.early_phase,
+        NvfIndirectPass::Prepass,
         "early_prepass_indirect_parameters_building",
     );
 }
@@ -1506,7 +1561,7 @@ pub fn early_prepass_build_indirect_parameters(
 /// the previous frame but became visible this frame (disocclusions). It'll be
 /// skipped if occlusion culling is disabled.
 pub fn late_prepass_build_indirect_parameters(
-    current_view: ViewQuery<&ExtractedView>,
+    current_view: ViewQuery<(&ExtractedView, NvfLateDraws, Has<OcclusionCulling>)>,
     preprocess_pipelines: Res<PreprocessPipelines>,
     build_indirect_params_bind_groups: Option<Res<BuildIndirectParametersBindGroups>>,
     pipeline_cache: Res<PipelineCache>,
@@ -1519,14 +1574,20 @@ pub fn late_prepass_build_indirect_parameters(
     if !preprocess_pipelines.pipelines_are_loaded(&pipeline_cache, &nvf_preprocessing_support) {
         return;
     }
+    let (view, late_draws, occlusion_culling) = current_view.into_inner();
+    // NVForever: no late prepass to build for; `main_build_indirect_parameters` follows.
+    if occlusion_culling && late_draws.in_main_pass(view) {
+        return;
+    }
     run_build_indirect_parameters(
         &mut ctx,
-        current_view.into_inner().retained_view_entity,
+        view.retained_view_entity,
         build_indirect_params_bind_groups.as_deref(),
         &pipeline_cache,
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.late_phase,
+        NvfIndirectPass::Prepass,
         "late_prepass_indirect_parameters_building",
     );
 }
@@ -1556,8 +1617,45 @@ pub fn main_build_indirect_parameters(
         indirect_parameters_buffers.as_deref(),
         &build_indirect_parameters_uniform_indices,
         &preprocess_pipelines.main_phase,
+        NvfIndirectPass::Main,
         "main_indirect_parameters_building",
     );
+}
+
+// NVForever: 3D opaque and alpha-mask draws and their depth/deferred passes
+// use separate phase buffers (DrawMesh looks them up by TypeId). Build each
+// only for its consumers. Preserve every build for other and custom phases.
+#[derive(Clone, Copy)]
+pub(crate) enum NvfIndirectPass {
+    Prepass,
+    Main,
+    Shadow,
+}
+
+fn nvf_draw_phases() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_PLAY_TEST_DRAW_PHASES").ok().is_none_or(|v| v.trim() == "1"))
+}
+
+fn nvf_needs_indirect(pass: NvfIndirectPass, phase: core::any::TypeId) -> bool {
+    use bevy_core_pipeline::{
+        core_3d::{AlphaMask3d, Opaque3d},
+        deferred::{AlphaMask3dDeferred, Opaque3dDeferred},
+        prepass::{AlphaMask3dPrepass, Opaque3dPrepass},
+    };
+    use core::any::TypeId;
+    match pass {
+        NvfIndirectPass::Prepass => {
+            phase != TypeId::of::<Opaque3d>() && phase != TypeId::of::<AlphaMask3d>()
+        }
+        NvfIndirectPass::Main => {
+            phase != TypeId::of::<Opaque3dPrepass>()
+                && phase != TypeId::of::<AlphaMask3dPrepass>()
+                && phase != TypeId::of::<Opaque3dDeferred>()
+                && phase != TypeId::of::<AlphaMask3dDeferred>()
+        }
+        NvfIndirectPass::Shadow => true,
+    }
 }
 
 /// Shared logic common to all render graph systems that build indirect
@@ -1570,6 +1668,7 @@ pub(crate) fn run_build_indirect_parameters(
     indirect_parameters_buffers: Option<&IndirectParametersBuffers>,
     build_indirect_parameters_uniform_indices: &BuildIndirectParametersMetadata,
     preprocess_phase_pipelines: &PreprocessPhasePipelines,
+    nvf_pass: NvfIndirectPass,
     label: &'static str,
 ) {
     let Some(build_indirect_params_bind_groups) = build_indirect_params_bind_groups else {
@@ -1626,6 +1725,7 @@ pub(crate) fn run_build_indirect_parameters(
         return;
     };
 
+    let filter = !matches!(nvf_pass, NvfIndirectPass::Shadow) && nvf_draw_phases();
     // Loop over each phase. As each has as separate set of buffers, we need to
     // build indirect parameters individually for each phase.
     for (phase_type_id, phase_build_indirect_params_bind_groups) in
@@ -1641,6 +1741,9 @@ pub(crate) fn run_build_indirect_parameters(
         else {
             continue;
         };
+        if filter && !nvf_needs_indirect(nvf_pass, *phase_type_id) {
+            continue;
+        }
 
         // Build indexed indirect parameters.
         if let (
@@ -1929,6 +2032,13 @@ mod nvf_chain_gate_tests {
     }
 }
 
+/// NVForever: whether the occlusion culling reads every texel of the depth pyramid under a
+/// box (occlusion_culling.wesl `nvf_occluder_depth`); `NVF_OCCLUSION_FINE=0` for upstream's
+/// two by two, to compare.
+fn nvf_fine_occlusion() -> bool {
+    std::env::var("NVF_OCCLUSION_FINE").map_or(true, |v| v.trim() != "0")
+}
+
 impl SpecializedComputePipeline for PreprocessPipeline {
     type Key = PreprocessPipelineKey;
 
@@ -1940,11 +2050,25 @@ impl SpecializedComputePipeline for PreprocessPipeline {
         }
         if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
             shader_defs.push("OCCLUSION_CULLING".into());
+            if nvf_fine_occlusion() {
+                shader_defs.push("NVF_FINE_OCCLUSION".into());
+            }
             if key.contains(PreprocessPipelineKey::EARLY_PHASE) {
                 shader_defs.push("EARLY_PHASE".into());
             } else {
                 shader_defs.push("LATE_PHASE".into());
             }
+        }
+
+        // NVForever: the late phase also notes what it finds hidden, for the CPU
+        // (nvf_hidden.rs): a second group with the bits, and the margin of the test.
+        let nvf_hidden = nvf_hidden_feedback()
+            && key.contains(PreprocessPipelineKey::OCCLUSION_CULLING)
+            && !key.contains(PreprocessPipelineKey::EARLY_PHASE);
+        let mut layout = vec![self.bind_group_layout.clone()];
+        if nvf_hidden {
+            shader_defs.push("NVF_HIDDEN".into());
+            layout.push(super::nvf_hidden::hidden_bind_group_layout());
         }
 
         ComputePipelineDescriptor {
@@ -1966,8 +2090,10 @@ impl SpecializedComputePipeline for PreprocessPipeline {
                 )
                 .into(),
             ),
-            layout: vec![self.bind_group_layout.clone()],
-            immediate_size: if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
+            layout,
+            immediate_size: if nvf_hidden {
+                8
+            } else if key.contains(PreprocessPipelineKey::OCCLUSION_CULLING) {
                 4
             } else {
                 0
@@ -2056,7 +2182,7 @@ impl FromWorld for PreprocessPipelines {
         );
         let bin_unpacking_bind_group_layout = BindGroupLayoutDescriptor::new(
             "bin unpacking bind group layout",
-            &bin_unpacking_bind_group_layout_entries,
+            &bin_unpacking_bind_group_layout_entries[..if nvf_packed_bins() { 7 } else { 6 }],
         );
         let uniform_allocation_bind_group_layout = BindGroupLayoutDescriptor::new(
             "uniform allocation bind group layout",
@@ -2240,7 +2366,7 @@ fn gpu_occlusion_culling_bind_group_layout_entries() -> DynamicBindGroupLayoutEn
 
 /// Creates and returns bind group layout entries for the GPU bin unpacking
 /// shader (`unpack_bins`).
-fn bin_unpacking_bind_group_layout_entries() -> BindGroupLayoutEntries<6> {
+fn bin_unpacking_bind_group_layout_entries() -> BindGroupLayoutEntries<7> {
     // NVForever merged scene unpacking: the batch sets are read from a storage
     // array of jobs and a workgroup-to-job table instead of a uniform with a
     // dynamic offset per batch set.
@@ -2264,6 +2390,8 @@ fn bin_unpacking_bind_group_layout_entries() -> BindGroupLayoutEntries<6> {
             // @group(0) @binding(5) var<storage>
             // bin_index_to_bin_metadata_index: array<u32>;
             storage_buffer_read_only::<u32>(false),
+            // @binding(6) is included only for packed offsets.
+            storage_buffer::<IndirectParametersMetadata>(false),
         ),
     )
 }
@@ -2531,7 +2659,11 @@ impl SpecializedComputePipeline for BinUnpackingPipeline {
             label: Some("bin unpacking".into()),
             layout: vec![self.bind_group_layout.clone()],
             shader: self.shader.clone(),
-            shader_defs: vec![],
+            shader_defs: if nvf_packed_bins() {
+                vec!["NVF_PACKED_BINS".into()]
+            } else {
+                vec![]
+            },
             ..default()
         }
     }
@@ -4104,7 +4236,7 @@ fn create_bin_unpacking_bind_groups(
     view_entity: &RetainedViewEntity,
 ) {
     // We run the bin unpacking shader once per phase, so loop over all phases.
-    for phase_type_id in indirect_parameters_buffers.keys() {
+    for (phase_type_id, phase) in indirect_parameters_buffers.iter() {
         // Fetch the buffers we need.
         let Some(phase_batched_instance_buffers) = phase_instance_buffers.get(phase_type_id) else {
             continue;
@@ -4159,6 +4291,18 @@ fn create_bin_unpacking_bind_groups(
                 false,
             ),
         ] {
+            let metadata = if nvf_packed_bins() {
+                let Some(buffer) = (if indexed {
+                    phase.indexed.metadata_buffer()
+                } else {
+                    phase.non_indexed.metadata_buffer()
+                }) else {
+                    continue;
+                };
+                Some(buffer)
+            } else {
+                None
+            };
             if let Some(work_items) = work_items
                 && let Some(bind_group) = create_bin_unpacking_bind_group(
                     render_device,
@@ -4166,6 +4310,7 @@ fn create_bin_unpacking_bind_groups(
                     pipeline_cache,
                     class,
                     work_items,
+                    metadata,
                     indexed,
                     cache,
                 )
@@ -4184,8 +4329,9 @@ fn create_bin_unpacking_bind_group(
     pipeline_cache: &PipelineCache,
     class: &SceneUnpackingClassBuffers,
     work_item_buffer: &Buffer,
+    metadata: Option<&Buffer>,
     indexed: bool,
-    cache: &mut SceneUnpackingBindGroupCache<6>,
+    cache: &mut SceneUnpackingBindGroupCache<7>,
 ) -> Option<ViewPhaseBinUnpackingBindGroup> {
     if class.is_empty() {
         return None;
@@ -4213,6 +4359,8 @@ fn create_bin_unpacking_bind_group(
         work_item_buffer.id(),
         bin_metadata.id(),
         bin_indices.id(),
+        // The disabled variant has six bindings for the whole process.
+        metadata.unwrap_or(work_item_buffer).id(),
     ];
     let bind_group = cache.get_or_create(buffers, || {
         render_device.create_bind_group(
@@ -4242,7 +4390,9 @@ fn create_bin_unpacking_bind_group(
                 // @group(0) @binding(5) var<storage>
                 // bin_index_to_bin_metadata_index: array<u32>;
                 bin_indices.as_entire_binding(),
-            )),
+                // @binding(6) is only present in the packed pipeline.
+                metadata.unwrap_or(work_item_buffer).as_entire_binding(),
+            ))[..if metadata.is_some() { 7 } else { 6 }],
         )
     });
     Some(ViewPhaseBinUnpackingBindGroup {
@@ -4262,6 +4412,9 @@ fn create_uniform_allocation_bind_groups(
     scene_unpacking_buffers: &SceneUnpackingBuffers,
     view_entity: &RetainedViewEntity,
 ) {
+    if nvf_packed_bins() {
+        return;
+    }
     for (phase_type_id, phase_indirect_parameters_buffers) in indirect_parameters_buffers.iter() {
         let Some(view_phase_bin_unpacking_buffers) = scene_unpacking_buffers
             .view_phase_buffers

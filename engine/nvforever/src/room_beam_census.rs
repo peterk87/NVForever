@@ -7,7 +7,8 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use nvf_assets::room_rays::{ray_shapes, RayBeam, RayShape};
 use nvf_assets::GameData;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 const SWITCH: &str = "NVF_PLAY_DEBUG_ROOM_BEAM_CENSUS";

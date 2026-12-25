@@ -41,7 +41,7 @@
 //!   without its black mask. The camera's angle keeps the full zoom's magnification for
 //!   the lens's size on screen [design].
 
-use crate::imagespace::{ImageSpaceGrade, LensGrade, ScreenModifiers};
+use crate::imagespace::{grade_pass, ImageSpaceGrade, LensGrade, ScreenModifiers};
 use crate::scope_lens::LensMount;
 use crate::sky::SkyState;
 use crate::world::WorldData;
@@ -49,7 +49,6 @@ use bevy::asset::RenderAssetUsages;
 use bevy::asset::UntypedAssetId;
 use bevy::camera::visibility::{RenderLayers, ViewVisibility};
 use bevy::camera::{ImageRenderTarget, RenderTarget, ScalingMode};
-use bevy::core_pipeline::fullscreen_material::fullscreen_material_system;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::light::AmbientLight;
@@ -259,7 +258,7 @@ impl Plugin for ScopeViewPlugin {
         render_app
             .add_systems(RenderStartup, init_scope_composite)
             .add_systems(Render, prepare_scope_composite.in_set(RenderSystems::Prepare))
-            .add_systems(Core3d, scope_composite_pass.in_set(Core3dSystems::PostProcess).after(fullscreen_material_system::<ImageSpaceGrade>));
+            .add_systems(Core3d, scope_composite_pass.in_set(Core3dSystems::PostProcess).after(grade_pass));
     }
 
     fn finish(&self, app: &mut App) {
@@ -646,14 +645,19 @@ struct Overlay {
     shapes: Vec<PictureShape>,
 }
 
-fn overlay_image(images: &mut Assets<Image>, size: UVec2, fill: [u8; 4]) -> Handle<Image> {
-    let mut image = Image::new_fill(
+// Like the 3D lens targets, these are GPU pictures. A new texture already
+// samples as zero before its first draw. Only a multiply pass needs a white
+// starting image, so a late first draw cannot turn the whole view black.
+fn overlay_image(images: &mut Assets<Image>, size: UVec2, pass: ScopePass) -> Handle<Image> {
+    let mut image = Image::new_uninit(
         Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 },
         TextureDimension::D2,
-        &fill,
         TextureFormat::Bgra8UnormSrgb,
         RenderAssetUsages::default(),
     );
+    if pass == ScopePass::Multiply {
+        image.data = Some(vec![255; size.x as usize * size.y as usize * 4]);
+    }
     image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
     images.add(image)
 }
@@ -825,15 +829,15 @@ fn spawn_scope_overlay(
         shapes.extend(by_pass.iter().filter(|(p, ..)| *p == pass).map(|&(_, e, mesh, material)| (MainEntity::from(camera), e, mesh, material)));
         camera
     };
-    let over_image = overlay_image(images, size, [0, 0, 0, 0]);
+    let over_image = overlay_image(images, size, ScopePass::Over);
     entities.push(camera_for(ScopePass::Over, spawn_scope_camera(commands, "Scope camera", -5, Color::NONE, over_image.clone(), place, over_layer), &mut cameras));
     let mul_image = (counts.multiply > 0).then(|| {
-        let img = overlay_image(images, size, [255, 255, 255, 255]);
+        let img = overlay_image(images, size, ScopePass::Multiply);
         entities.push(camera_for(ScopePass::Multiply, spawn_scope_camera(commands, "Scope multiply camera", -6, Color::WHITE, img.clone(), place, mul_layer), &mut cameras));
         img
     });
     let add_image = (counts.add > 0).then(|| {
-        let img = overlay_image(images, size, [0, 0, 0, 0]);
+        let img = overlay_image(images, size, ScopePass::Add);
         entities.push(camera_for(ScopePass::Add, spawn_scope_camera(commands, "Scope add camera", -7, Color::BLACK, img.clone(), place, add_layer), &mut cameras));
         img
     });
@@ -910,13 +914,28 @@ fn show(
     (mounts, main_cam): (Query<(Entity, &LensMount)>, Query<Entity, With<PlayerCamera>>),
     mut check: ResMut<PictureCheck>,
     mut drawn: Local<Drawn>,
+    (combat, script): (Option<Res<Combat>>, Option<Res<nvf_play::script::ScriptState>>),
+    mut seen: Local<Option<(fnv_sim::FormId, u8)>>,
 ) {
     let size = window.single().map(|w| UVec2::new(w.physical_width().max(1), w.physical_height().max(1))).unwrap_or(UVec2::new(1280, 720));
     let suppressed = !scope.lens_3d && bridge.is_some_and(|b| b.suppress_vanilla_scope());
     let want = scope.model.as_deref().filter(|_| scope.on && !suppressed).map(model_path);
     let lens = scope.lens_3d;
     apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, want.as_deref(), lens, size);
-    let Some(path) = want else { return };
+    let Some(path) = want else {
+        // Ask on equip, while the scope is down. models_ready uses the same
+        // cache key as model() below. Never hold back an aim for the worker.
+        if let Some(combat) = combat.as_deref() {
+            let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+            if let Some(mod3) = combat.scope_to_warm(&mut seen, game) {
+                let path = model_path(&mod3);
+                if drawn.model.as_deref() != Some(path.as_str()) {
+                    models.models_ready([(path.as_str(), &[][..])]);
+                }
+            }
+        }
+        return;
+    };
     if drawn.model.is_some() {
         return;
     }
@@ -1036,7 +1055,7 @@ fn draw_lens(commands: &mut Commands, model: &nvf_assets::model::PreparedModel, 
             crate::sky::initial_fog(),
             bevy::core_pipeline::prepass::DepthPrepass,
             // On the current seamless doors place's slot (place_layers.rs).
-            (RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::decals::DECAL_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]), crate::place_layers::SlotAware),
+            (RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::grass::GRASS_LAYER, crate::decals::DECAL_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]), crate::place_layers::SlotAware),
             (crate::imagespace::ImageSpaceGrade::default(), crate::imagespace::LensGrade),
             Transform::IDENTITY,
         ))
@@ -1294,6 +1313,7 @@ mod tests {
             segments: Vec::new(),
             external_emittance: false,
             block: 0,
+            aabb: None,
             look: nvf_assets::material_anim::Look {
                 colour: [0.0; 3],
                 mult: 1.0,
@@ -1509,6 +1529,24 @@ mod tests {
         let expected_bar_y = 0.5 * VIEW_HEIGHT + VIEW_HEIGHT - 1.0;
         assert!((top_bar_ys[0] - (PLACE.y + expected_bar_y)).abs() < 1e-2, "top bar at {}, expected {}", top_bar_ys[0], PLACE.y + expected_bar_y);
         assert!((bottom_bar_ys[0] - (PLACE.y - expected_bar_y)).abs() < 1e-2, "bottom bar at {}, expected {}", bottom_bar_ys[0], PLACE.y - expected_bar_y);
+    }
+
+    #[test]
+    fn only_the_multiply_scope_pass_needs_an_initial_upload() {
+        let mut images = Assets::<Image>::default();
+        let size = UVec2::new(17, 9);
+        for pass in [ScopePass::Over, ScopePass::Add, ScopePass::Multiply] {
+            let handle = overlay_image(&mut images, size, pass);
+            let image = images.get(&handle).unwrap();
+            match pass {
+                ScopePass::Multiply => assert_eq!(image.data.as_deref(), Some(&[255; 17 * 9 * 4][..])),
+                ScopePass::Over | ScopePass::Add => assert!(image.data.is_none()),
+            }
+            assert_eq!(image.size(), size);
+            assert_eq!(image.texture_descriptor.format, TextureFormat::Bgra8UnormSrgb);
+            assert_eq!(image.texture_descriptor.usage, TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT);
+            assert_eq!(image.asset_usage, RenderAssetUsages::default());
+        }
     }
 
     #[test]

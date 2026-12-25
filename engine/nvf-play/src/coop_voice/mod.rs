@@ -30,7 +30,8 @@ pub mod settings;
 pub mod stream;
 pub mod talk;
 
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 use bevy::prelude::*;
 
@@ -430,8 +431,8 @@ fn hear(
             continue;
         }
         let r = match remotes.by_player.entry(m.player) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(v) => {
+            bevy::platform::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            bevy::platform::collections::hash_map::Entry::Vacant(v) => {
                 let Ok(decoder) = codec::Decoder::new() else { continue };
                 v.insert(Remote { jitter: JitterBuffer::new(), decoder, line: VoiceLine::default(), owed: 0.0, heard_at: f32::MIN, entity: None, room: None, unwanted_since: None, frames: 0, announced: false })
             }
@@ -546,6 +547,13 @@ fn hear(
     }
 }
 
+/// In a co-op game, or something of the last one is still to be cleared: who was muted, a
+/// voice, the microphone, an icon.
+fn in_company(mates: Res<SocialMates>, chat: Res<VoiceChat>, remotes: Res<Remotes>, status: Res<VoiceStatus>, incoming: Res<Messages<VoiceIn>>, mut was: Local<bool>) -> bool {
+    let on = mates.me.is_some() || !chat.muted.is_empty() || !remotes.by_player.is_empty() || !incoming.is_empty() || status.sending || status.meter > 0.0 || !status.speaking.is_empty();
+    nvf_assets::on_or_was(on, &mut was)
+}
+
 pub struct CoopVoicePlugin;
 
 impl Plugin for CoopVoicePlugin {
@@ -556,9 +564,8 @@ impl Plugin for CoopVoicePlugin {
             .add_message::<VoiceOut>()
             .add_message::<VoiceIn>()
             .add_audio_source::<Panned<VoiceStream>>()
-            .add_systems(Update, (forget_left, send, hear).chain().in_set(crate::PlaySet::Ui));
+            .add_systems(Update, nvf_assets::gated((forget_left, send, hear, icon::draw).chain(), in_company).in_set(crate::PlaySet::Ui));
         settings::register(app);
-        icon::build(app);
     }
 }
 

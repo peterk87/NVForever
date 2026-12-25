@@ -18,20 +18,19 @@
 //! The settings are read once, when the simulation's tables are built ([`set`]): the load
 //! order is fixed for the run.
 
-use fnv_sim::settings::Setting;
-use std::collections::HashMap;
+use fnv_sim::settings::{in_lower_case, Setting, SettingMap};
 use std::sync::OnceLock;
 
 /// The load order's string settings by name without case, trimmed, empty ones left out.
-static DEFINED: OnceLock<HashMap<String, String>> = OnceLock::new();
+static DEFINED: OnceLock<SettingMap<String>> = OnceLock::new();
 
 /// Keep the load order's string settings for [`label`] (once a run; a later call is
 /// ignored).
-pub fn set(settings: &HashMap<String, Setting>) {
+pub fn set(settings: &SettingMap<Setting>) {
     let _ = DEFINED.set(strings(settings));
 }
 
-fn strings(settings: &HashMap<String, Setting>) -> HashMap<String, String> {
+fn strings(settings: &SettingMap<Setting>) -> SettingMap<String> {
     settings
         .iter()
         .filter_map(|(k, v)| match v {
@@ -91,8 +90,8 @@ fn no_colon(w: &str) -> &str {
     t.strip_suffix(':').map_or(t, str::trim_end)
 }
 
-fn label_in<'a>(defined: Option<&'a HashMap<String, String>>, name: &str, ours: &'a str) -> &'a str {
-    defined.and_then(|m| m.get(&name.to_ascii_lowercase())).map_or(ours, String::as_str)
+fn label_in<'a>(defined: Option<&'a SettingMap<String>>, name: &str, ours: &'a str) -> &'a str {
+    defined.and_then(|m| in_lower_case(name, |name| m.get(name))).map_or(ours, String::as_str)
 }
 
 #[cfg(test)]
@@ -101,7 +100,7 @@ mod tests {
 
     #[test]
     fn a_defined_setting_wins_else_our_word() {
-        let mut s = HashMap::new();
+        let mut s = SettingMap::default();
         s.insert("sinventoryweight".to_string(), Setting::Str("Вс".into()));
         s.insert("sinventorycaps".to_string(), Setting::Str("  ".into()));
         s.insert("fsomething".to_string(), Setting::Float(1.0));

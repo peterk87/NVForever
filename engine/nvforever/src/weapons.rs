@@ -10,7 +10,8 @@ use fnv_actor::weapon::{clip_path, mount_bones, sneak_clip_path, EquipClip, Stan
 use nvf_assets::actor::{bind_clip, ClipSource, PreparedPart, PreparedSkeleton, SpawnedActor};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Layer};
 use nvf_play::combat::WeaponBroken;
-use std::collections::{BTreeMap, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// How NPCs' weapons are shown.

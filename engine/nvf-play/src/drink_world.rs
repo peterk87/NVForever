@@ -172,9 +172,14 @@ impl Plugin for DrinkWorldPlugin {
             .init_resource::<DrinkWorld>()
             // After the menus, where the contest's screen writes the events and the end this reads,
             // so after the scripts too (#7899).
-            .add_systems(Update, (props, test_aid, activated, started, events, ended).chain().after(PlaySet::Ui))
+            .add_systems(Update, (props, crate::aid_systems(test_aid, &["NVF_PLAY_TEST_DRINK_TABLE"]), nvf_assets::gated((activated, started, events, ended).chain(), at_a_bar)).chain().after(PlaySet::Ui))
             .add_systems(Last, report);
     }
+}
+
+/// Whether this player is at a contest, or something came of one or of a bottle.
+fn at_a_bar(world: Res<DrinkWorld>, used: Res<Messages<BottleUsed>>, starts: Res<Messages<DrinkStart>>, events: Res<Messages<DrinkEvent>>, ends: Res<Messages<DrinkEnded>>) -> bool {
+    world.at.is_some() || !used.is_empty() || !starts.is_empty() || !events.is_empty() || !ends.is_empty()
 }
 
 /// Where the tip sends a body standing on a mark facing `heading` (the counter): straight
@@ -464,6 +469,9 @@ fn ended(
     control.pov = at.pov;
     info!("drink world: {}: this player stands again; the view is {:?} again", at.bar.key, at.pov);
     w.at = None;
+    // The next contest counts its own frames without a screen: this system stands still
+    // between two contests (`at_a_bar`), so nothing else sets the count back.
+    *since = 0;
 }
 
 /// Whether the contest's end may go on now (the held body wake, the win shot let go):

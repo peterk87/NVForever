@@ -28,7 +28,7 @@ import bevy_pbr::{
 @if(BINDLESS) import bevy_render::bindless::{bindless_textures_2d, bindless_samplers_filtering};
 @if(BINDLESS) import bevy_pbr::render::pbr_bindings::{material_indices, material_array};
 @if(!BINDLESS) import bevy_pbr::render::pbr_bindings;
-import nvf_assets::terrain_sampling::{TerrainFootprint, TerrainTaps, terrain_hex3, terrain_sample_diffuse, terrain_sample_normal, terrain_normal_tap, terrain_unit_normal, terrain_world_normal, terrain_world_uv};
+import nvf_assets::terrain_sampling::{TerrainFootprint, TerrainTaps, terrain_hex3, terrain_sample_diffuse, terrain_sample_normal, terrain_normal_tap, terrain_unit_normal, terrain_world_normal, terrain_world_uv, terrain_lattice, terrain_corner_hash, terrain_corner_offset, TERRAIN_HEX_H, TERRAIN_SALT_ROTATION};
 
 // The fragment's footprint: its texture coordinate from where it is (u = game x / repeat,
 // v = game y / repeat, as the meshes carry it) through the material's coordinate transform,
@@ -210,6 +210,141 @@ fn terrain_pbr_standard(in: VertexOutput, is_front: bool, fp: TerrainFootprint) 
         p.N = terrain_world_normal(tbn, terrain_base_normal(in.instance_index, standard.flags, taps, fp), terrain_back_face(p, is_front));
     }
     return terrain_pbr_occlusion(p, n_pre);
+}
+
+// Compact anti-tiling tap representation (terrain.wesl under TERRAIN_FAST_SHADER):
+// stores (cos, sin) instead of mat2x2<f32> (5 floats instead of 7 per tap, trimming 6 VGPRs
+// across the 3 taps) and allows continuous distance-ramped faint-tap pruning in far tiers
+// while keeping exact 1/256 Hex3 parity inside the near tier.
+struct TerrainFastTap {
+    uv: vec2<f32>,
+    cs: vec2<f32>,
+    weight: f32,
+}
+
+struct TerrainFastTaps {
+    taps: array<TerrainFastTap, 3>,
+    count: u32,
+}
+
+fn terrain_rot_vec(cs: vec2<f32>, v: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(cs.x * v.x - cs.y * v.y, cs.y * v.x + cs.x * v.y);
+}
+
+fn terrain_rot_inv_vec(cs: vec2<f32>, v: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(cs.x * v.x + cs.y * v.y, -cs.y * v.x + cs.x * v.y);
+}
+
+fn terrain_fast_taps(uv: vec2<f32>, faint: f32) -> TerrainFastTaps {
+    let l = terrain_lattice(uv);
+    var id = l.id;
+    var rel = l.rel;
+    let b2 = l.bary * l.bary;
+    let b4 = b2 * b2;
+    let w = b4 / (b4.x + b4.y + b4.z);
+    var c = array<f32, 6>(1.0, 0.5, -0.5, -1.0, -0.5, 0.5);
+    var s = array<f32, 6>(0.0, TERRAIN_HEX_H, TERRAIN_HEX_H, 0.0, -TERRAIN_HEX_H, -TERRAIN_HEX_H);
+    var out: TerrainFastTaps;
+    out.count = 3u;
+    var total = 0.0;
+    for (var j = 0; j < 3; j += 1) {
+        let r = terrain_corner_hash(id[j], TERRAIN_SALT_ROTATION) % 6u;
+        let cs = vec2<f32>(c[r], s[r]);
+        let wt = max(w[j] - faint, 0.0);
+        total += wt;
+        out.taps[j] = TerrainFastTap(terrain_rot_vec(cs, rel[j]) + terrain_corner_offset(id[j]), cs, wt);
+    }
+    let inv_total = 1.0 / total;
+    out.taps[0].weight *= inv_total;
+    out.taps[1].weight *= inv_total;
+    out.taps[2].weight *= inv_total;
+    return out;
+}
+
+fn terrain_fast_normal_tap(encoded: vec3<f32>, two_component: bool, flip_y: bool, cs: vec2<f32>) -> vec3<f32> {
+    var n = vec3<f32>(encoded.xy * 2.0 - 1.0, encoded.z * 2.0 - 1.0);
+    if two_component {
+        n.z = sqrt(max(0.0, 1.0 - dot(n.xy, n.xy)));
+    }
+    if flip_y {
+        n.y = -n.y;
+    }
+    return vec3<f32>(terrain_rot_inv_vec(cs, n.xy), n.z);
+}
+
+@if(BINDLESS) fn terrain_fast_bindless_diffuse(t: u32, s: u32, taps: TerrainFastTaps, fp: TerrainFootprint) -> vec3<f32> {
+    var ts = taps;
+    var sum = vec3<f32>(0.0);
+    for (var j = 0u; j < ts.count; j += 1u) {
+        let tap = ts.taps[j];
+        if tap.weight > 0.0 {
+            sum += tap.weight * textureSampleGrad(bindless_textures_2d[t], bindless_samplers_filtering[s], tap.uv, terrain_rot_vec(tap.cs, fp.dx), terrain_rot_vec(tap.cs, fp.dy)).rgb;
+        }
+    }
+    return sum;
+}
+
+@if(BINDLESS) fn terrain_fast_bindless_normal(t: u32, s: u32, taps: TerrainFastTaps, fp: TerrainFootprint, two_component: bool, flip_y: bool, norm_cut: f32) -> vec3<f32> {
+    var ts = taps;
+    var sum = vec3<f32>(0.0);
+    for (var j = 0u; j < ts.count; j += 1u) {
+        let tap = ts.taps[j];
+        let nw = max(tap.weight - norm_cut, 0.0);
+        if nw > 0.0 {
+            let encoded = textureSampleGrad(bindless_textures_2d[t], bindless_samplers_filtering[s], tap.uv, terrain_rot_vec(tap.cs, fp.dx), terrain_rot_vec(tap.cs, fp.dy)).rgb;
+            sum += nw * terrain_fast_normal_tap(encoded, two_component, flip_y, tap.cs);
+        }
+    }
+    return terrain_unit_normal(sum);
+}
+
+fn terrain_fast_sample_diffuse(tex: texture_2d<f32>, samp: sampler, taps: TerrainFastTaps, fp: TerrainFootprint) -> vec3<f32> {
+    var ts = taps;
+    var sum = vec3<f32>(0.0);
+    for (var j = 0u; j < ts.count; j += 1u) {
+        let tap = ts.taps[j];
+        if tap.weight > 0.0 {
+            sum += tap.weight * textureSampleGrad(tex, samp, tap.uv, terrain_rot_vec(tap.cs, fp.dx), terrain_rot_vec(tap.cs, fp.dy)).rgb;
+        }
+    }
+    return sum;
+}
+
+fn terrain_fast_sample_normal(tex: texture_2d<f32>, samp: sampler, taps: TerrainFastTaps, fp: TerrainFootprint, two_component: bool, flip_y: bool, norm_cut: f32) -> vec3<f32> {
+    var ts = taps;
+    var sum = vec3<f32>(0.0);
+    for (var j = 0u; j < ts.count; j += 1u) {
+        let tap = ts.taps[j];
+        let nw = max(tap.weight - norm_cut, 0.0);
+        if nw > 0.0 {
+            let encoded = textureSampleGrad(tex, samp, tap.uv, terrain_rot_vec(tap.cs, fp.dx), terrain_rot_vec(tap.cs, fp.dy)).rgb;
+            sum += nw * terrain_fast_normal_tap(encoded, two_component, flip_y, tap.cs);
+        }
+    }
+    return terrain_unit_normal(sum);
+}
+
+fn terrain_fast_base_diffuse(instance_index: u32, flags: u32, taps: TerrainFastTaps, fp: TerrainFootprint) -> vec3<f32> {
+    if !terrain_base_textured(flags) {
+        return vec3<f32>(1.0);
+    }
+    @if(BINDLESS) {
+        let i = material_indices[terrain_slot(instance_index)];
+        return terrain_fast_bindless_diffuse(i.base_color_texture, i.base_color_sampler, taps, fp);
+    }
+    @if(!BINDLESS) {
+        return terrain_fast_sample_diffuse(pbr_bindings::base_color_texture, pbr_bindings::base_color_sampler, taps, fp);
+    }
+}
+
+fn terrain_fast_base_normal(instance_index: u32, flags: u32, taps: TerrainFastTaps, fp: TerrainFootprint, norm_cut: f32) -> vec3<f32> {
+    @if(BINDLESS) {
+        let i = material_indices[terrain_slot(instance_index)];
+        return terrain_fast_bindless_normal(i.normal_map_texture, i.normal_map_sampler, taps, fp, terrain_two_component(flags), terrain_flip_y(flags), norm_cut);
+    }
+    @if(!BINDLESS) {
+        return terrain_fast_sample_normal(pbr_bindings::normal_map_texture, pbr_bindings::normal_map_sampler, taps, fp, terrain_two_component(flags), terrain_flip_y(flags), norm_cut);
+    }
 }
 
 // [design] Stable ground-space basins. The water line moves, the noise field

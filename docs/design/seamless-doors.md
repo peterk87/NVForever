@@ -263,6 +263,12 @@ the indoor layout and gives late uploads up to eight attempts once the place is 
 It draws nothing and leaves `seen` and the wait below alone. With prewarming disabled
 the game installs no request system.
 
+While an unseen interior is staged, `door_prewarm.rs` requests the material, depth and
+shadow pipelines its meshes will need [design, #8317]. It uses the player's view with
+the indoor layout and gives late uploads up to eight attempts once the place is ready.
+It draws nothing and leaves `seen` and the wait below alone. With prewarming disabled
+the game installs no request system.
+
 After the swap the place entered must be drawn before it is seen [design, #5771; the owner,
 2026-12-05: "sometimes when loading inside a building or walking out, everything is still
 grey"]. A place never drawn in this run can still need pipelines as it first shows,

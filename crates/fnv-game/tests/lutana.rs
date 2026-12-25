@@ -275,6 +275,29 @@ SetCasinoShufflePercent TestCasino 1.5");
 }
 
 #[test]
+fn form_recipes_keeps_load_order_duplicates_and_live_edits() {
+    let mut f = fixture();
+    let r = f.data.recipes.get_mut(&FormId(RCPE)).unwrap();
+    r.ingredients.push((FormId(ITEM_A), -2));
+    let mut late = r.clone();
+    late.form = FormId(0x03000999);
+    f.data.recipes.insert(late.form, late);
+    let other = fixture();
+    let mut g = game(&f);
+    assert_eq!(forms(&mut g, "GetFormRecipes ItemA"), vec![0x03000999, RCPE, RCPE2]);
+    assert_eq!(forms(&mut g, "GetFormRecipes ItemA TestCategory"), vec![0x03000999, RCPE]);
+    assert_eq!(forms(&mut g, "GetFormRecipeOutputs ItemA"), vec![ITEM_C, ITEM_B]);
+    g.data = &other.data;
+    assert_eq!(forms(&mut g, "GetFormRecipes ItemA"), vec![RCPE, RCPE2]);
+    assert_eq!(n(&mut g, "ar_Size (GetFormRecipes ItemC)"), 0.0);
+    assert_eq!(n(&mut g, "ar_Size (GetFormRecipeOutputs ItemC)"), -1.0);
+    q(&mut g, "AddRecipeInputForm TestRecipe ItemC 3");
+    assert_eq!(forms(&mut g, "GetFormRecipes ItemC"), vec![RCPE]);
+    q(&mut g, "AddRecipeInputForm TestRecipe ItemC 1");
+    assert_eq!(forms(&mut g, "GetFormRecipes ItemC"), vec![RCPE]);
+}
+
+#[test]
 fn recipes_read_and_set_their_lists() {
     let f = fixture();
     let mut g = game(&f);

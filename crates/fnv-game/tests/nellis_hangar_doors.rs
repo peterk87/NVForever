@@ -27,7 +27,7 @@ const INTO_1B: [FormId; 2] = [FormId(0x001093DB), FormId(0x001093DC)];
 
 #[test]
 fn a_marker_never_leads_through_a_disabled_door() {
-    let none = std::collections::HashSet::new();
+    let none = fnv_sim::form::FormSet::default();
     let Some(dir) = data_dir() else { return };
     let plugins = vec![Plugin::open(dir.join("FalloutNV.esm")).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();

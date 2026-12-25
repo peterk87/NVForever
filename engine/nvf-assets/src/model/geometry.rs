@@ -15,7 +15,7 @@ use bevy::mesh::{Indices, VertexAttributeValues};
 use bevy::prelude::*;
 use fnv_nif::scene::{scene_objects, Decoded, SceneObject};
 use fnv_nif::{NifFile, Schema};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// The file and the shape a mesh of the model cache was made from.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -136,6 +136,7 @@ mod tests {
     fn model(mesh: &Handle<Mesh>, block: u32) -> Option<Arc<PreparedModel>> {
         let shape = PreparedShape {
             mesh: mesh.clone(),
+            aabb: None,
             material: Handle::default(),
             transform: default(),
             name: Some("Wall:0".into()),

@@ -321,7 +321,7 @@ menus from their files: §8.
   Blake has 23, the merchant reference 0x000E6822 has 21 and Genaro (Freeside) 18;
   the other eight have one to four each.
 
-### 5.2 Containers an Allow Sell faction owns, or a script moved (#6167)
+### 5.2 Containers an Allow Sell faction or the merchant owns (#6167)
 
 - A FACT record's Allow Sell flag (DATA bit 0x200) means "vendors of the faction may
   sell items the faction owns" [documented: GECK Category:Factions;
@@ -352,20 +352,35 @@ menus from their files: §8.
   (`menu::model::owned_stock`, `fnv_game::Game::allow_sell_factions`):
   - owned by one of the merchant's factions with Allow Sell (`factions_of`, AddToFaction
     included) [documented: the flag, above]; or
-  - owned by the merchant (its base or its reference) and in a cell other than the one
-    the plugin places it in, that is, moved there by a script [hypothesis: this is how
-    the original reaches Mick's chest, which no Allow Sell faction owns while he lives].
-    The cell now is the reference's saved state and the placed cell is the plugin's, so
-    this holds after a save and load.
+  - owned by the merchant (its base or its reference), and either refilling (the base's
+    Respawns flag) or in a cell other than the one the plugin places it in, that is, moved
+    there by a script.
   - Rows of the same units are one row, with the stock's.
   - Buying takes the stock's units first, then these containers', then owned loose items.
-  - What the player sells goes into the stock, and the caps are the stock's.
-- A container the merchant owns personally that is still where the plugin placed it is
-  not sold from: taking from it stays a theft [hypothesis: maintainer decision
-  2026-12-06 on #6193, until question 3 of observer check 6167-allow-sell-containers
-  answers]. Blake's five stand boxes at the Crimson Caravan Company (owned by him, XOWN
-  0x000F1863) are such containers [observed: smoke run of #6193 before the narrowing,
-  `barter: 0x000F1866 also sells from 5 owned container(s)`]; he no longer sells them.
+  - What the player sells goes into the stock. The caps are the stock's and those the
+    merchant carries; it pays from the stock first.
+- Base-game and add-on shops whose goods are only in an owned container that nothing
+  moves [observed: the masters' records and scripts, 2026-12-19]:
+  - The Sink (OldWorldBlues.esm): the CIU's merchant container
+    `NVDLC03SinkVendorContainerREF` is an empty footlocker, for upgrades a script adds. Its
+    goods are in `NVDLC03SinkVendorOwnedContainerREF` 0x0100E30D, owned by the CIU in the
+    same cell. That container's script gives the CIU itself 10,000 caps, with the comment
+    "Vendors don't seem to use caps in owned containers".
+  - Contreras (Camp McCarran): no merchant container. `DanielConterasMerchantContainer`
+    0x000E5516 is his, in his cell; the dialogue result 0x000FCD55 opens his stash
+    0x000F2482 for sale by `SetOwnership` alone.
+  - Before, an owned container counted only once moved out of its placed cell (#6193), and
+    both shops were empty [observed: player report, 2026-12-19].
+  - Dr. Kemp (Camp McCarran, `DoctorKempStoreREF` 0x000F3BD6): as Contreras.
+- What tells a shop's container from the vendor's furniture: of the 111 actors of the six
+  masters that can barter, 18 own shop containers in their cell, which all refill or are
+  moved there; the 11 others they own do neither (Blake's five stand boxes, Cliff Briscoe's
+  cash register and fridge, Miguel's toolbox, Sarah Weintraub's dresser, two boxes near Old
+  Lady Gibson) [observed: census, 2026-12-19]. Those are not sold from: taking from them
+  stays a theft [hypothesis: that the original draws the same line, question 3 of observer
+  check 6167-allow-sell-containers].
+- The cell's owner does not count: Contreras owns his cell, and his stash there still needs
+  `SetOwnership` [observed: FalloutNV.esm].
 - [hypothesis] The reach is the merchant's cell, as for owned loose items (§5.1).
   Whether a vanilla shop's other owned containers count, and whether one in another cell
   does, is observer check `docs/handoff/observer-checks/6167-allow-sell-containers.md`.

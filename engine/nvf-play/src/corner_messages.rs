@@ -229,7 +229,8 @@ pub fn layout(text: &str, font: &Font) -> Vec<Set> {
 
 // ---- the game's files -------------------------------------------------------------------
 
-/// What the area is drawn with, read when the first message comes.
+/// What the area is drawn with, read under a loading screen, else when the first message
+/// comes.
 struct Kit {
     face: Face,
     pictures: Pictures,
@@ -358,7 +359,13 @@ fn draw(
     mut kit: Local<crate::interface::Kept<Kit>>,
     state: Option<Res<State<crate::PlayState>>>,
     driven: Option<Res<crate::player::ViewDriven>>,
-    (kill_cam, vats, photo, mut rebuild): (Option<Res<crate::kill_cam::KillCam>>, Option<Res<crate::vats_mode::VatsMode>>, Option<Res<crate::photo_mode::PhotoMode>>, crate::interface::HudRebuild),
+    (kill_cam, vats, photo, loading, mut rebuild): (
+        Option<Res<crate::kill_cam::KillCam>>,
+        Option<Res<crate::vats_mode::VatsMode>>,
+        Option<Res<crate::photo_mode::PhotoMode>>,
+        Option<Res<crate::loading::Loading>>,
+        crate::interface::HudRebuild,
+    ),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
@@ -385,6 +392,15 @@ fn draw(
     if !despawned {
         for (_, mut v) in &mut roots {
             v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });
+        }
+    }
+    // Read under a loading screen (`crate::loading::Loading::active`), with the pictures
+    // most lines carry. (New letters with a message on screen: below.)
+    if kit.stale() && roots.is_empty() && loading.as_deref().is_some_and(crate::loading::Loading::active) {
+        let bc = bc_supported(formats.as_deref());
+        let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
+        for path in [BRACKET_FILE, DEFAULT_ICON] {
+            kit.picture(path, data.as_deref(), &mut images, bc);
         }
     }
     let sync_count = |script: &mut Option<ResMut<crate::script::ScriptState>>, total: usize| {

@@ -158,11 +158,36 @@ impl Overlay {
 /// (`settings::given_switches`), `None` when the run has no settings page.
 pub struct PerfOverlayPlugin(pub bool, pub Option<nvf_play::settings::GivenSwitches>);
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PerfSwitchSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PerfNoteGpuSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PerfSampleSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct PerfDrawSet;
+
 impl Plugin for PerfOverlayPlugin {
     fn build(&self, app: &mut App) {
         // In Update: the panel is drawn at the UI scale, fixed once the INI is read
         // (`nvf_play::interface::fix_ui_scale`, PostStartup).
-        app.insert_resource(FpsCounter { show: self.0, ..default() }).init_resource::<Overlay>().add_systems(Update, (switch, split::note_gpu_frame, sample, draw).chain());
+        app.insert_resource(FpsCounter { show: self.0, ..default() }).init_resource::<Overlay>().add_systems(
+            Update,
+            (
+                switch.in_set(PerfSwitchSet),
+                split::note_gpu_frame.in_set(PerfNoteGpuSet),
+                sample.in_set(PerfSampleSet),
+                draw.in_set(PerfDrawSet),
+            )
+                .chain(),
+        );
+        nvf_assets::gate_set(app, Update, PerfSwitchSet, resource_changed::<FpsCounter>);
+        nvf_assets::gate_set(app, Update, PerfNoteGpuSet, split::note_gpu_active);
+        nvf_assets::gate_set(app, Update, PerfSampleSet, sample_active);
+        nvf_assets::gate_set(app, Update, PerfDrawSet, draw_active);
         // The build the version row and the text overlay name, once in the log (#5092).
         app.add_systems(Startup, || info!("build: {}", nvf_build::tag()));
         // The GPU timestamps are a plugin, added now or not at all: from the INI as the
@@ -173,6 +198,14 @@ impl Plugin for PerfOverlayPlugin {
     fn finish(&self, app: &mut App) {
         split::finish(app);
     }
+}
+
+fn sample_active(counter: Res<FpsCounter>, generated: Option<Res<GeneratedFrames>>) -> bool {
+    counter.show || generated.is_some()
+}
+
+fn draw_active(counter: Res<FpsCounter>, overlay: Res<Overlay>) -> bool {
+    counter.show || overlay.dirty
 }
 
 /// A change of the switches: a new showing starts from the waiting text, not the last
@@ -457,11 +490,15 @@ struct Drawn {
     obstacles: TouchHudObstacles,
     graph: Option<Handle<Image>>,
     columns: Vec<f32>,
+    view_px: (f32, f32),
+    /// What the panel on screen looks like, and its rows' values ([`draw::rewrite_values`]).
+    look: Option<draw::Look>,
+    values: Vec<String>,
 }
 
 /// Set the panel again when the readings, switches, HUD colour, or touch HUD layout changed
 /// (the settings page's colour rows: `nvf_play::ui_colour`).
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw(
     mut commands: Commands,
     counter: Res<FpsCounter>,
@@ -470,6 +507,7 @@ fn draw(
     mut images: ResMut<Assets<Image>>,
     formats: Option<Res<CompressedImageFormatSupport>>,
     panels: Query<Entity, With<draw::PanelRoot>>,
+    (mut cells, mut lines): (Query<(Entity, &draw::ValueCell, &mut Node), Without<nvf_play::interface::GlowInk>>, nvf_play::interface::Rewrite),
     windows: Query<&Window, With<PrimaryWindow>>,
     touch_obstacles: Option<Res<TouchHudObstacles>>,
     mut drawn: Local<Drawn>,
@@ -482,7 +520,9 @@ fn draw(
         .or_else(|| touch_obstacles.as_deref().map(|o| o.window_size))
         .unwrap_or(Vec2::new(1280.0, 720.0));
     let current_obstacles = touch_obstacles.as_deref().cloned().unwrap_or_default();
+    let view_px = nvf_play::interface::view_px();
     let layout_changed = current_obstacles != drawn.obstacles
+        || view_px != drawn.view_px
         || (window_size - drawn.view_size).length_squared() > 0.25;
     // The Menu Font row changed the letters: the kit made again, the panel set again.
     let letters = nvf_play::vector_font::letters();
@@ -493,22 +533,25 @@ fn draw(
     overlay.dirty = false;
     drawn.rgb = rgb;
     drawn.view_size = window_size;
+    drawn.view_px = view_px;
     drawn.obstacles = current_obstacles;
     if std::mem::take(&mut overlay.fresh) {
         drawn.width = 0.0;
     }
-    for e in &panels {
-        commands.entity(e).despawn();
-    }
     if !counter.show {
+        for e in &panels {
+            commands.entity(e).despawn();
+        }
+        drawn.look = None;
         return;
     }
     // Font 7 once there is game data to read it from; Bevy's font until then.
     if drawn.kit.as_ref().is_none_or(|k| (!k.had_data && data.is_some()) || k.letters != letters) {
         drawn.kit = Some(draw::Kit::load(data.as_deref(), &mut images, formats.as_deref()));
+        drawn.look = None;
     }
     let rows = readings::rows(&overlay.readings, &counter.rows);
-    let Drawn { kit, width, offset_vh, obstacles, graph, columns, .. } = &mut *drawn;
+    let Drawn { kit, width, offset_vh, obstacles, graph, columns, look, values, .. } = &mut *drawn;
     let Some(kit) = kit else { return };
     let measured = draw::measure(kit, &rows, width);
     let scale = nvf_play::interface::ui_scale();
@@ -533,6 +576,19 @@ fn draw(
         }
         handle
     });
+    // The same panel with other numbers: those written in place; else drawn again.
+    let now = draw::Look::new(kit, &rows, *width, *offset_vh, rgb, window_size, graph.as_ref());
+    let same = look.as_ref() == Some(&now) && panels.iter().count() == 1;
+    let written = same && draw::rewrite_values(kit, &rows, &measured, values, &mut cells, &mut lines);
+    values.clear();
+    values.extend(rows.iter().map(|r| r.value.clone()));
+    *look = Some(now);
+    if written {
+        return;
+    }
+    for e in &panels {
+        commands.entity(e).despawn();
+    }
     draw::spawn(&mut commands, kit, &rows, &measured, *width, graph, *offset_vh, &mut images);
 }
 

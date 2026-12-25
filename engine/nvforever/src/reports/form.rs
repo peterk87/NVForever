@@ -251,8 +251,40 @@ pub fn add(app: &mut App) {
         .init_resource::<Form>()
         // Only where the pause menu and saves are (a played game): a menu-only or viewer
         // run has neither.
-        .add_systems(PreUpdate, clear_form_over.run_if(in_play))
-        .add_systems(Update, (open, shoot, keys, clicks, test_aid, progress, draw).chain().run_if(in_play));
+        .add_systems(PreUpdate, clear_form_over.run_if(in_play).in_set(ReportFormClearSet))
+        .add_systems(
+            Update,
+            (
+                open.in_set(ReportFormOpenSet),
+                (shoot, keys, clicks, nvf_play::aid_systems(test_aid, &["NVF_PLAY_TEST_REPORT_FORM"]), progress, draw).chain().in_set(ReportFormActiveSet),
+            )
+                .chain()
+                .run_if(in_play),
+        );
+    nvf_assets::gate_set(app, PreUpdate, ReportFormClearSet, form_closing);
+    nvf_assets::gate_set(app, Update, ReportFormOpenSet, report_asked);
+    nvf_assets::gate_set(app, Update, ReportFormActiveSet, form_active);
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ReportFormClearSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ReportFormOpenSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct ReportFormActiveSet;
+
+fn form_closing(form: Res<Form>) -> bool {
+    form.closing
+}
+
+fn report_asked(entry: Res<ReportEntry>) -> bool {
+    entry.asked
+}
+
+fn form_active(form: Res<Form>) -> bool {
+    !matches!(form.phase, Phase::Closed) || form.dirty
 }
 
 /// The pause menu and the save messages exist (a played game).

@@ -62,7 +62,7 @@ use fnv_game::chargen::SpecialSheet;
 use fnv_game::game::menus;
 use nvf_assets::anim_play::{Clip, Playing};
 use nvf_assets::{GameData, NifMaterial, SpawnCtx};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 const CABINET: &str = "meshes\\architecture\\goodsprings\\nv_vitomaticvigortester_cabinet.nif";
@@ -90,11 +90,21 @@ impl Plugin for VigorPlugin {
             .insert_resource(VigorAid(aid))
             .add_systems(
                 Update,
-                (warm, open_close, input).chain().in_set(crate::ScriptStep::Chargen).before(crate::script::run_scripts).run_if(resource_exists::<GameData>),
+                (warm, open_close, nvf_assets::gated(input, open_or_wheel)).chain().in_set(crate::ScriptStep::Chargen).before(crate::script::run_scripts).run_if(resource_exists::<GameData>),
             )
-            .add_systems(Update, draw.in_set(PlaySet::Ui).run_if(resource_exists::<GameData>))
-            .add_systems(Last, report);
+            .add_systems(Update, nvf_assets::gated(draw, is_open).in_set(PlaySet::Ui).run_if(resource_exists::<GameData>))
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
+}
+
+fn is_open(menu: Res<VigorMenu>) -> bool {
+    menu.open.is_some()
+}
+
+/// What the wheel did before the machine opened is not to turn anything on it, so it is read
+/// (and dropped) while it is closed too.
+fn open_or_wheel(menu: Res<VigorMenu>, wheel: Option<Res<Messages<MouseWheel>>>) -> bool {
+    menu.open.is_some() || wheel.is_some_and(|w| !w.is_empty())
 }
 
 /// The open menu, if any.

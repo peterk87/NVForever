@@ -7,8 +7,9 @@ use nvf_play::{
     PlayData, Travel,
 };
 use serde::Deserialize;
+use bevy::platform::collections::HashSet;
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::VecDeque,
     fs,
     io::{self, Write},
     path::{Path, PathBuf},
@@ -342,7 +343,7 @@ fn advance(world: &mut World) {
                 batch.resident_clock,
                 batch.walk_speed,
                 true,
-                refs,
+                || refs,
             )?;
             fresh.set_keep_apart(batch.keep_apart);
             world.insert_resource(fresh);

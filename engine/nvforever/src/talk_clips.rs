@@ -36,7 +36,7 @@ use nvf_assets::actor::{bind_clip, ActorCtx, ActorParts};
 use nvf_assets::anim_play::{BlendPlayer, BoundClip, Clip, Layer};
 use nvf_assets::model::ModelCtx;
 use nvf_play::voice::VoiceState;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::sync::Arc;
 
 use crate::limbs::ActorRig;
@@ -56,7 +56,7 @@ impl Plugin for TalkClipsPlugin {
         app.init_resource::<TalkStats>()
             .init_resource::<Folders>()
             .add_systems(Update, (attach, levels).chain().before(crate::locomotion::drive).after(nvf_play::PlaySet::Scripts))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

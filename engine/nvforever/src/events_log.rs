@@ -34,8 +34,48 @@ use std::time::Instant;
 /// The most one run's events file grows to [our choice: a run log rarely passes a few MiB].
 pub const MAX_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Where the events' bytes go.
+enum Out {
+    /// To the thread that writes the file ([`crate::log_queue::Lines`]): this run's own. A
+    /// write that waits on the disk (a full page cache being written back) then holds up
+    /// that thread, not the frame whose end hands the lines over [observed 2026-12-24: 2.7 ms
+    /// of one frame's end; 1 to 3 µs mostly].
+    Queued(&'static crate::log_queue::Lines<std::fs::File>),
+    /// Straight to the file (tests).
+    #[cfg(test)]
+    File(std::fs::File),
+}
+
+impl Out {
+    /// What was handed over is written, here and now.
+    fn drain(&self) {
+        match self {
+            Out::Queued(lines) => lines.drain(),
+            #[cfg(test)]
+            Out::File(_) => {}
+        }
+    }
+}
+
+impl Write for Out {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Out::Queued(lines) => {
+                lines.push(bytes);
+                Ok(bytes.len())
+            }
+            #[cfg(test)]
+            Out::File(f) => f.write(bytes),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct EventsFile {
-    out: BufWriter<std::fs::File>,
+    out: BufWriter<Out>,
     bytes: u64,
     /// The last line written (without `t`, `frame` and context) and how often it came again.
     last: String,
@@ -48,7 +88,7 @@ struct EventsFile {
 }
 
 impl EventsFile {
-    fn new(f: std::fs::File, cap: u64) -> Self {
+    fn new(f: Out, cap: u64) -> Self {
         Self { out: BufWriter::new(f), bytes: 0, last: String::new(), repeats: 0, events: 0, full: false, cap }
     }
 }
@@ -64,7 +104,7 @@ impl EventsFile {
 ///
 /// Now the frame never waits on the lock and does nothing when nothing is waiting:
 ///
-/// - `dirty`: bytes are in the buffer, not yet handed to the OS. Set only with the file
+/// - `dirty`: bytes are in the buffer, not yet handed over to be written ([`Out`]). Set only with the file
 ///   locked, just before it is released (from the buffer itself, so a failed flush stays
 ///   dirty and is tried again).
 /// - `wanted`: a flush is asked for. The frame sets it, then tries the lock once: when it
@@ -206,7 +246,8 @@ impl Sink {
         }
     }
 
-    /// A frame's end: hands the frame's lines to the OS, without waiting on the lock.
+    /// A frame's end: hands the frame's lines over to be written, without waiting on the
+    /// lock.
     fn frame_flush(&self) -> FrameFlush {
         if WRITING.with(std::cell::Cell::get) {
             return FrameFlush::Skipped;
@@ -231,8 +272,8 @@ impl Sink {
         }
     }
 
-    /// At a panic and at exit: the pending `{"repeated":N}` line, then a flush, waiting for
-    /// the lock. The events written so far, when the file could be reached.
+    /// At a panic and at exit: the pending `{"repeated":N}` line, then everything written to
+    /// the file, waiting for the lock. The events written so far, when the file could be reached.
     fn finish(&self) -> Option<u64> {
         self.with_file(|f| {
             if f.repeats > 0 {
@@ -241,13 +282,14 @@ impl Sink {
                 f.last.clear();
             }
             let _ = flush_out(&mut f.out);
+            f.out.get_ref().drain();
             f.events
         })
     }
 }
 
-/// Writes `bytes` into the buffer; a span when they reach the OS (the buffer is full).
-fn write_out(out: &mut BufWriter<std::fs::File>, bytes: &[u8]) -> std::io::Result<()> {
+/// Writes `bytes` into the buffer; a span when they are handed over (the buffer is full).
+fn write_out(out: &mut BufWriter<Out>, bytes: &[u8]) -> std::io::Result<()> {
     if out.buffer().len() + bytes.len() > out.capacity() {
         let _span = info_span!("events_log::write").entered();
         out.write_all(bytes)
@@ -256,9 +298,8 @@ fn write_out(out: &mut BufWriter<std::fs::File>, bytes: &[u8]) -> std::io::Resul
     }
 }
 
-/// Hands the buffer to the OS. An empty buffer is left alone: `File`'s own flush does
-/// nothing [documented: std's `impl Write for File`].
-fn flush_out(out: &mut BufWriter<std::fs::File>) -> std::io::Result<()> {
+/// Hands the buffer to the thread that writes it ([`Out`]). An empty buffer is left alone.
+fn flush_out(out: &mut BufWriter<Out>) -> std::io::Result<()> {
     if out.buffer().is_empty() {
         return Ok(());
     }
@@ -302,7 +343,8 @@ pub fn install(dir: &Path, stamp: &str) {
     }
     match std::fs::File::create(&path) {
         Ok(f) => {
-            *SINK.file.lock().unwrap_or_else(|e| e.into_inner()) = Some(EventsFile::new(f, MAX_BYTES));
+            let lines = Box::leak(Box::new(crate::log_queue::Lines::new(f, "nvf-events")));
+            *SINK.file.lock().unwrap_or_else(|e| e.into_inner()) = Some(EventsFile::new(Out::Queued(lines), MAX_BYTES));
             let _ = PATH.set(path);
         }
         Err(e) => eprintln!("events log: {}: {e}", crate::crash::redact(&path.display().to_string())),
@@ -502,7 +544,7 @@ mod tests {
     use std::time::Duration;
 
     fn file() -> EventsFile {
-        EventsFile::new(tempfile_like(), MAX_BYTES)
+        EventsFile::new(Out::File(tempfile_like()), MAX_BYTES)
     }
 
     /// A sink of its own (not the global one, so tests run side by side) on a file named
@@ -510,7 +552,7 @@ mod tests {
     fn sink(name: &str, cap: u64) -> (Sink, PathBuf) {
         let p = std::env::temp_dir().join(format!("nvf-events-test-{name}-{}.jsonl", std::process::id()));
         let s = Sink::new();
-        *s.file.lock().unwrap() = Some(EventsFile::new(std::fs::File::create(&p).unwrap(), cap));
+        *s.file.lock().unwrap() = Some(EventsFile::new(Out::File(std::fs::File::create(&p).unwrap()), cap));
         (s, p)
     }
 

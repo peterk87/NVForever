@@ -11,7 +11,7 @@ use bevy::prelude::*;
 use nvf_play::phys::PhysState;
 use nvf_play::script::ScriptState;
 use nvf_play::RefVisual;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 pub struct CellResetsPlugin;
 

@@ -64,7 +64,7 @@
 //! Every rule and constant here is NVForever's own [design, #5771].
 
 use super::stage::not_ready;
-use super::{Crossing, DoorTransition, Phase, PlaceSwap, RenderWait, Staged, StagedArrivals, StagedRender, SwapMode};
+use super::{ActorsDue, Crossing, DoorTransition, Phase, PlaceSwap, RenderWait, Staged, StagedArrivals, StagedRender, SwapMode};
 use crate::control::ControlLocks;
 use crate::phys::StagedPhys;
 use crate::{Location, PlaySet, PlayState};
@@ -368,7 +368,7 @@ pub fn run(
     time: Res<Time<Real>>,
     state: Res<State<PlayState>>,
     location: Res<Location>,
-    (render, arrivals, staged_phys, wait): (Res<StagedRender>, Option<Res<StagedArrivals>>, Option<Res<StagedPhys>>, Option<Res<RenderWait>>),
+    (render, arrivals, staged_phys, wait, due): (Res<StagedRender>, Option<Res<StagedArrivals>>, Option<Res<StagedPhys>>, Option<Res<RenderWait>>, Option<Res<ActorsDue>>),
     mut staged: ResMut<Staged>,
     mut swaps: MessageWriter<PlaceSwap>,
     mut black: Query<(Entity, &mut BackgroundColor, &mut GlobalZIndex), With<Black>>,
@@ -405,7 +405,11 @@ pub fn run(
                             Some(waits_text((pipelines, cells)))
                         }
                     };
+                    // All in but for actors near the door: the black waits for them a little,
+                    // for their materials too once it did, and then no longer.
+                    let waits = waits.filter(|_| !c.actors_waited(now));
                     match waits {
+                        None if c.waits_for_actors(now, due.as_deref().map_or(0, |d| d.0)) => Frame::Black(1.0),
                         None => {
                             c.drawn = Some(now);
                             info!("{}", arrival_line(c, now));
@@ -513,6 +517,8 @@ mod tests {
     use crate::seamless::StagedPlace;
     use bevy::time::TimeUpdateStrategy;
     use std::time::Duration;
+
+    mod actors;
 
     const OUTSIDE: Location = Location { world: 0xDA726, interior: None };
     const SALOON: Location = Location { world: 0xDA726, interior: Some(0x106185) };

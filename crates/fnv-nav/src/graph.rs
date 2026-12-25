@@ -180,6 +180,35 @@ pub struct BuildStats {
     pub in_place_doors: usize,
 }
 
+/// Hashes a triangle's index. The indices are this crate's own and run from 0, so one
+/// multiplication spreads them; the standard hasher, made to withstand chosen keys, was
+/// paid for each triangle and edge a path search looks at.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TriHasher(u64);
+
+impl std::hash::Hasher for TriHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u32(u32::from(b));
+        }
+    }
+
+    fn write_u32(&mut self, n: u32) {
+        let h = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = h ^ (h >> 32);
+    }
+}
+
+type TriHash = std::hash::BuildHasherDefault<TriHasher>;
+/// A map from triangles ([`TriHasher`]).
+pub type TriMap<V> = HashMap<u32, V, TriHash>;
+/// A set of triangles ([`TriHasher`]).
+pub type TriSet = HashSet<u32, TriHash>;
+
 /// The nav graph.
 #[derive(Debug, Default)]
 pub struct NavGraph {
@@ -192,14 +221,14 @@ pub struct NavGraph {
     /// Navmesh FormID -> index into `meshes`.
     pub by_form: HashMap<u32, u32>,
     /// Doors leaving each triangle.
-    pub doors: HashMap<u32, Vec<DoorEdge>>,
+    pub doors: TriMap<Vec<DoorEdge>>,
     /// Doors arriving at each triangle, as (triangle they leave, index into its `doors`
     /// list): the way a search walks doors backwards (#2870).
-    pub doors_into: HashMap<u32, Vec<(u32, usize)>>,
+    pub doors_into: TriMap<Vec<(u32, usize)>>,
     /// Forward edges whose landing triangle does not link back at them (one-way ledges,
     /// portals authored one way): (the triangle they leave, its edge). The backwards search
     /// walks these too, so a drop onto an island is still a way in (#2870).
-    pub links_into: HashMap<u32, Vec<(u32, u8)>>,
+    pub links_into: TriMap<Vec<(u32, u8)>>,
     /// Every downward ledge edge: (the triangle it leaves, its edge). A safe-drop retry
     /// reads these as one-way links between walkable areas, so it keeps to the door
     /// routing instead of one search over every space [design, #5547].
@@ -245,7 +274,7 @@ pub struct NavGraph {
     /// Doors that open in place (no XTEL), by reference ([`crate::doors`]).
     pub in_place: HashMap<u32, crate::doors::InPlaceDoor>,
     /// The doors that open in place standing on each triangle.
-    pub door_tris: HashMap<u32, Vec<u32>>,
+    pub door_tris: TriMap<Vec<u32>>,
     /// Obstacles that can come and go, by reference ([`crate::obstacles`]).
     pub obstacles: HashMap<u32, crate::obstacles::ObstacleCut>,
     /// A number no other obstacle state of this process had, taken anew at every change
@@ -269,6 +298,11 @@ pub struct NavGraph {
     /// whenever the areas are labelled again ([`crate::reach`], #3273).
     pub(crate) drop_door_links_cache: std::sync::OnceLock<crate::reach::DropDoorLinks>,
     pub stats: BuildStats,
+    /// How path searches run (perf round 5: `NVF_NAV_FAST_ASTAR`, `NVF_NAV_EXPAND_CAP`,
+    /// `NVF_NAV_FAIL_CACHE`; [`crate::astar`]).
+    pub search_tuning: crate::astar::SearchTuning,
+    /// Searches that ran into a limit, remembered for a short while ([`crate::astar`]).
+    pub(crate) fail_cache: std::sync::Mutex<crate::astar::FailCache>,
 }
 
 /// A door's lock (XLOC) [documented: xEdit REFR XLOC]. A door with lock data starts
@@ -384,7 +418,9 @@ impl NavGraph {
                 (m, cell, space_of(cell))
             })
             .collect();
-        let mut g = NavGraph::assemble(&input);
+        // join_doors labels every area after installing the links. Its
+        // arrival lookup only needs the geometry and triangle enablement.
+        let mut g = NavGraph::geometry(&input);
         g.join_doors(&input, |door| {
             let (to_door, arrival, heading) = door_teleport(lo, schema, door)?;
             let space = ix.refs.get(&to_door).and_then(|r| space_of(Some(r.cell)))?;
@@ -397,7 +433,9 @@ impl NavGraph {
                 g.door_locks.insert(d, l);
             }
         }
-        g.learn_in_place_doors(lo, schema, ix);
+        let objects = crate::load::object_refs(lo, schema, ix);
+        let in_place = crate::doors::from_refs(lo, schema, ix, objects.doors);
+        g.set_in_place_doors(in_place, |d| door_lock(lo, schema, d));
         // Load doors and doors that open in place alike (#2405): one disabled as placed
         // is not there.
         let doors = g.door_refs();
@@ -413,12 +451,19 @@ impl NavGraph {
             })
             .collect();
         g.minimal_use_doors = g.minimal_use_authored.clone();
-        g.learn_obstacles(lo, schema, ix);
+        let obstacles = crate::obstacles::from_refs(lo, schema, ix, objects.obstacles);
+        g.set_obstacles(obstacles, |o| authored_enabled(lo, schema, o.reference));
         g
     }
 
     /// The graph of these navmeshes (each with its cell and space), without doors.
     pub fn assemble(input: &[(&NavMeshRecord, Option<u32>, Option<Space>)]) -> NavGraph {
+        let mut g = Self::geometry(input);
+        g.compute_areas();
+        g
+    }
+
+    fn geometry(input: &[(&NavMeshRecord, Option<u32>, Option<Space>)]) -> NavGraph {
         let mut g = NavGraph::default();
         let recs: Vec<&NavMeshRecord> = input.iter().map(|i| i.0).collect();
         // Meshes, vertices and triangles (edges resolved below).
@@ -561,7 +606,6 @@ impl NavGraph {
         g.stats.triangles = g.tris.len();
         g.stats.vertices = g.vertices.len();
         g.up = (0..g.tris.len() as u32).map(|t| slope_cos(g.corners(t))).collect();
-        g.compute_areas();
         g
     }
 
@@ -613,10 +657,19 @@ impl NavGraph {
         }
     }
 
+    /// Forget remembered failed searches ([`crate::astar`]): the graph changed under them.
+    pub fn clear_fail_cache(&mut self) {
+        if let Ok(c) = self.fail_cache.get_mut() {
+            c.clear();
+        }
+    }
+
     /// Label walkable areas (flood fill over internal and portal edges between usable
     /// triangles) and index the doors leaving and entering each. Run again after enabling or disabling
     /// navmeshes or joining doors.
     pub fn compute_areas(&mut self) {
+        // Area labels key the failed-search cache.
+        self.clear_fail_cache();
         self.drop_door_links_cache.take();
         self.area = vec![NONE; self.tris.len()];
         self.area_space.clear();
@@ -687,6 +740,8 @@ impl NavGraph {
     /// portals are local to a space. Load doors retain triangle endpoints, so their
     /// destination area is resolved using the new labels when a path crosses one.
     pub fn recompute_areas_for_spaces(&mut self, dirty_spaces: &[Space]) {
+        // Area labels key the failed-search cache.
+        self.clear_fail_cache();
         if dirty_spaces.is_empty() {
             return;
         }
@@ -857,6 +912,9 @@ impl NavGraph {
                     out.unlocked.push(d);
                 }
             }
+        }
+        if !out.is_empty() {
+            self.clear_fail_cache();
         }
         out
     }
@@ -1065,14 +1123,20 @@ impl NavGraph {
 
     /// The usable triangle of `space` under or over `p` whose surface is closest to `p`
     /// vertically, within `max_dz`.
+    /// Only examine obstacle and mesh state for triangles covering the
+    /// point. The strict comparison below keeps the first triangle on a
+    /// tie. An exact height match therefore cannot be improved.
     pub fn locate(&self, space: Space, p: [f32; 3], max_dz: f32) -> Option<u32> {
         let mut best: Option<(f32, u32)> = None;
         for &t in self.candidates(space, p[0], p[1]) {
-            if !self.usable(t) || !self.contains_xy(t, p[0], p[1]) {
+            if !self.contains_xy(t, p[0], p[1]) || !self.usable(t) {
                 continue;
             }
             let dz = (self.height_on(t, p[0], p[1]) - p[2]).abs();
             if dz <= max_dz && best.is_none_or(|(d, _)| dz < d) {
+                if dz == 0.0 {
+                    return Some(t);
+                }
                 best = Some((dz, t));
             }
         }
@@ -1276,6 +1340,32 @@ mod area_tests {
     use crate::path::{PathParams, Place};
     use crate::record::{DoorLink, Triangle};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn joining_a_door_can_locate_its_unlinked_arrival_before_area_labelling() {
+        let a = NavMeshRecord {
+            form_id: 1,
+            vertices: vec![[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]],
+            triangles: vec![Triangle { v: [0, 1, 2], edges: [-1; 3], flags: 0, cover: 0 }],
+            door_links: vec![DoorLink { door: 10, triangle: 0 }],
+            ..Default::default()
+        };
+        let b = NavMeshRecord { form_id: 2, door_links: Vec::new(), ..a.clone() };
+        let to = Space::Interior(2);
+        let input = [(&a, Some(1), Some(Space::Interior(1))), (&b, Some(2), Some(to))];
+        let mut full = NavGraph::assemble(&input);
+        assert_eq!(full.area.len(), 2);
+        let mut once = NavGraph::geometry(&input);
+        let transfer = |_| Some((20, [25.0, 25.0, 0.0], 0.0, to));
+        for graph in [&mut full, &mut once] {
+            graph.join_doors(&input, transfer);
+            assert_eq!(graph.doors[&0][0].to, 1);
+        }
+        assert_eq!(full.area, once.area);
+        assert_eq!(full.area_space, once.area_space);
+        assert_eq!(full.area_doors, once.area_doors);
+        assert_eq!(full.incoming_doors_by_area, once.incoming_doors_by_area);
+    }
 
     #[test]
     fn dirty_areas_match_full_rebuild_across_cuts_switches_and_load_doors() {

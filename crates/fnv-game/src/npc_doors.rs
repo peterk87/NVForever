@@ -60,6 +60,7 @@
 //!
 //! Not saved [design: the answers last seconds; after a load the doors are asked again].
 
+use fnv_sim::form::FormMap;
 use crate::game::{event, Game};
 use crate::trace::EventKind;
 use fnv_script::vm::Value;
@@ -637,11 +638,11 @@ impl Game<'_> {
     /// `SetOpenState` called on a form their script names, by that form: read once from
     /// the load order's scripts ([`crate::data::GameData::scripted_by_cell`]), whatever
     /// the conditions. [`Game::trigger_opens_door_for`] reads the conditions.
-    fn door_openers(&self) -> &std::collections::HashMap<FormId, Vec<FormId>> {
+    fn door_openers(&self) -> &FormMap<Vec<FormId>> {
         use fnv_script::unit::RefSlot;
         self.door_openers.get_or_init(|| {
-            let mut by_script: std::collections::HashMap<FormId, Vec<FormId>> = Default::default();
-            let mut out: std::collections::HashMap<FormId, Vec<FormId>> = Default::default();
+            let mut by_script: FormMap<Vec<FormId>> = Default::default();
+            let mut out: FormMap<Vec<FormId>> = Default::default();
             for &r in self.data.scripted_by_cell.values().flatten() {
                 let Some(script) = self.ref_script(r) else { continue };
                 let targets = by_script.entry(script).or_insert_with(|| {

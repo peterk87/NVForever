@@ -16,7 +16,8 @@ use crate::tiles::runtime_images::RuntimeImages;
 use crate::{Location, PlayState, PlayWorld};
 use bevy::prelude::*;
 use fnv_ui::{ConditionalTraitWrite, TileId, TraitWriteSerial, Ui, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 /// Upper bound on exterior landscape surfaces cached across a sampling pass so terrain
@@ -468,6 +469,13 @@ pub struct LocalMapService {
     counters: ServiceCounters,
     land_cache: HashMap<(i32, i32), Option<fnv_world::land_surface::Surface>>,
     land_world: Option<u32>,
+}
+
+impl LocalMapService {
+    /// Whether any local-map recipient or background cleanup work is active.
+    pub fn has_work(&self) -> bool {
+        !self.registrations.is_empty() || !self.states.is_empty() || self.active_canceled_jobs > 0
+    }
 }
 
 impl Default for LocalMapService {

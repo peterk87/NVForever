@@ -303,7 +303,7 @@ pub fn slideshow_room(edid: &str) -> bool {
 /// Editor ID looked up in the load order's cells (`RefTable::cell_edids`, lower case). A
 /// co-op guest stands in the host's slide room too (the host's MoveTo takes it along,
 /// `nvforever`'s `coop/scene.rs`), so its own cell says it.
-pub fn in_slideshow(interior: Option<u32>, cell_edids: &std::collections::HashMap<String, FormId>) -> bool {
+pub fn in_slideshow(interior: Option<u32>, cell_edids: &::std::collections::HashMap<String, FormId>) -> bool {
     interior.is_some_and(|c| cell_edids.iter().any(|(e, id)| id.0 == c && slideshow_room(e)))
 }
 
@@ -1157,6 +1157,13 @@ pub struct CompassTicks;
 #[derive(Component)]
 struct ConditionRow;
 
+/// Whether the ammo counter's key `shown` (`label|count|under`) has this label in this
+/// place: only its count can differ.
+fn same_ammo_label(shown: &str, abbrev: &str, under: bool) -> bool {
+    let count = shown.strip_prefix(abbrev).and_then(|s| s.strip_prefix('|')).and_then(|s| s.strip_suffix(if under { "|true" } else { "|false" }));
+    count.is_some_and(|c| !c.contains('|'))
+}
+
 /// Holds the ammo counter's letters.
 #[derive(Component)]
 struct AmmoText;
@@ -1448,6 +1455,17 @@ struct StripOriginal(Option<StripTexels>);
 #[derive(Component)]
 struct StripLetters;
 
+/// The middle of a Sharp direction on the doubled strip, in HUD units.
+#[derive(Component, Clone, Copy)]
+struct StripDirection(f32);
+
+/// Keep a whole direction's spacing at either edge for the letters, shadows,
+/// glow and rounding. The window still clips every partly visible glyph.
+fn outside_strip(x: f32) -> bool {
+    let margin = STRIP.x / DIRECTIONS.len() as f32;
+    x < -margin || x > compass_width(true) + margin
+}
+
 /// The compass window's node (the strip's clip): as wide as the window, which while Sharp
 /// ends where the HP decoration's lines end ([`crate::vector_hud::COMPASS_END`]).
 #[derive(Component)]
@@ -1502,6 +1520,8 @@ fn sharp_strip(
     mut strips: Query<(Entity, &mut Strip, &mut ImageNode, &mut Node, &ChildOf), Without<StripLetters>>,
     mut holders: Query<(Entity, &mut Node), (With<StripLetters>, Without<Strip>)>,
     mut compass_nodes: Query<&mut Node, CompassNodes>,
+    letters: Query<(&StripDirection, &ChildOf)>,
+    mut lines: Query<&mut Visibility, With<crate::interface::GlowInk>>,
     mut drawn: Local<Option<(bool, u32)>>,
     parts: crate::hud_readability::PartScales,
 ) {
@@ -1512,6 +1532,16 @@ fn sharp_strip(
     // under the part's transform it covers its own pixels rather than the view's stretched.
     let part = if sharp { strips.iter().next().map_or(1.0, |(e, ..)| parts.of(e)) } else { 1.0 };
     let scale = crate::vector_hud::hud_scale(window.physical_height() as f32) * part;
+    // Snap the letter strip to whole physical pixels (matching the rail's texel step) so
+    // sub-pixel heading motion does not dirty UI layout.
+    let strip_at = |heading: f32| {
+        let raw = strip_left(heading);
+        if window.physical_height() > 0 && crate::interface::hud_snap_on() {
+            crate::interface::snap_units(raw, scale)
+        } else {
+            raw
+        }
+    };
     // Original at a new size, or first seen in Original: the game's strip as spawned.
     let key = (sharp, if sharp { scale.to_bits() } else { 0 });
     if drawn.is_none() && !sharp {
@@ -1545,13 +1575,14 @@ fn sharp_strip(
             node.height = u(size.y);
             strip.0 = StripNode::Baked(baked);
             let Some(face) = face.as_ref() else { continue };
+            let left = strip_at(view.heading);
             commands.entity(parent.parent()).with_children(|w| {
-                w.spawn((StripLetters, at(strip_left(view.heading), 0.0, 2.0 * STRIP.x, STRIP.y), Pickable::IGNORE)).with_children(|s| {
+                w.spawn((StripLetters, at(left, 0.0, 2.0 * STRIP.x, STRIP.y), Pickable::IGNORE)).with_children(|s| {
                     for i in 0..16 {
                         let name = DIRECTIONS[i % 8];
                         let middle = (i % 8) as f32 * STRIP.x / 8.0 + crate::vector_hud::LETTER_OFFSET + (i / 8) as f32 * STRIP.x;
                         let Some(line) = face.font.lines(name, None).into_iter().next() else { continue };
-                        crate::interface::set_marked(s, face, &line, middle - line.width / 2.0, crate::vector_hud::LETTER_BASE, amber(255.0), ());
+                        crate::interface::set_marked(s, face, &line, middle - line.width / 2.0, crate::vector_hud::LETTER_BASE, amber(255.0), StripDirection(middle));
                     }
                 });
             });
@@ -1560,7 +1591,14 @@ fn sharp_strip(
     if !sharp {
         return;
     }
-    let left = strip_left(view.heading);
+    let left = strip_at(view.heading);
+    // Hide the line parent so the glow and shadow copies skip extraction too.
+    // Newly spawned lines keep the ordinary clip until the next update.
+    for (direction, parent) in &letters {
+        if let Ok(mut visible) = lines.get_mut(parent.parent()) {
+            visible.set_if_neq(if outside_strip(left + direction.0) { Visibility::Hidden } else { Visibility::Inherited });
+        }
+    }
     for (_, mut node) in &mut holders {
         if node.left != u(left) {
             node.left = u(left);
@@ -1691,7 +1729,7 @@ fn pips(
     real: Res<Time<Real>>,
     mut set_for: Local<Option<((f32, f32, u32), [u32; 3])>>,
     mut tick: Local<Option<Option<Handle<Image>>>>,
-    (tweaks, mut rebuild, mut vector_ticks): (Option<Res<crate::tweaks::TweakSettings>>, crate::interface::HudRebuild, Local<std::collections::HashMap<[u32; 4], Handle<Image>>>),
+    (tweaks, mut rebuild, mut vector_ticks): (Option<Res<crate::tweaks::TweakSettings>>, crate::interface::HudRebuild, Local<bevy::platform::collections::HashMap<[u32; 4], Handle<Image>>>),
     (row_places, holders, parts): (Query<(&Node, &ChildOf), With<PipRow>>, Query<&SharpPips>, crate::hud_readability::PartScales),
 ) {
     // The HUD made again (`draw`): its new rows get their ticks.
@@ -1797,14 +1835,20 @@ fn pips(
     // In VATS the ticks the damage in sight would take are faint (`TargetHealth::after`):
     // the bar empties towards its middle, so they are its outer lit ticks.
     let after = target.0.as_ref().and_then(|t| t.after).map(|a| lit_middle(a, ENEMY_PIPS));
-    for (pip, mut v, mut image, mut fill) in &mut ticks {
+    for (pip, mut v, image, fill) in &mut ticks {
         let red = match pip.bar {
             Bar::Health => Some(hp_red),
             Bar::ActionPoints => Some(ap_red),
             Bar::Enemy => None,
         };
         if let Some(red) = red {
-            set_tick_colour(image.as_deref_mut(), fill.as_deref_mut(), if red { crime_colour() } else { amber(METER_BRIGHTNESS) });
+            // Passing the wrappers intact keeps unchanged ticks out of UI extraction.
+            set_tick_colour(image, fill, if red { crime_colour() } else { amber(METER_BRIGHTNESS) });
+        } else {
+            // They blink, from faint to whole and back, in real time (the world may stand
+            // still).
+            let alpha = if after.is_some_and(|(from, to)| !(from..to).contains(&pip.index)) { sight_alpha(real.elapsed_secs()) } else { 1.0 };
+            set_tick_alpha(image, fill, alpha);
         }
         let on = match pip.bar {
             Bar::Health => pip.index < lit(view.health, PIPS),
@@ -1815,12 +1859,6 @@ fn pips(
             }
         };
         v.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden });
-        if pip.bar == Bar::Enemy {
-            // They blink, from faint to whole and back, in real time (the world may stand
-            // still).
-            let alpha = if after.is_some_and(|(from, to)| !(from..to).contains(&pip.index)) { sight_alpha(real.elapsed_secs()) } else { 1.0 };
-            set_tick_alpha(image, fill, alpha);
-        }
     }
 }
 
@@ -1858,14 +1896,14 @@ fn set_tick_alpha(image: Option<impl DerefMut<Target = ImageNode>>, fill: Option
 /// [`set_tick_alpha`]. Painting a pictured tick's transparent background too made a solid
 /// block that hid `hud_tick_mark.dds`'s fade towards the top [observed: owner's
 /// screenshot 2026-11-18, #2951; from #1892 on].
-fn set_tick_colour(image: Option<&mut ImageNode>, fill: Option<&mut BackgroundColor>, colour: Color) {
+fn set_tick_colour(image: Option<impl DerefMut<Target = ImageNode>>, fill: Option<impl DerefMut<Target = BackgroundColor>>, colour: Color) {
     match (image, fill) {
-        (Some(image), _) => {
+        (Some(mut image), _) => {
             if image.color != colour {
                 image.color = colour;
             }
         }
-        (None, Some(fill)) => {
+        (None, Some(mut fill)) => {
             if fill.0 != colour {
                 fill.0 = colour;
             }
@@ -1889,7 +1927,7 @@ fn texts(
     name: Query<Entity, With<EnemyName>>,
     stats: Query<Entity, With<EnemyStats>>,
     sneak: Query<Entity, With<SneakText>>,
-    (tweaks, mut rebuild): (Option<Res<crate::tweaks::TweakSettings>>, crate::interface::HudRebuild),
+    (tweaks, mut rebuild, mut rewrite): (Option<Res<crate::tweaks::TweakSettings>>, crate::interface::HudRebuild, crate::interface::Rewrite),
 ) {
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631).
     let _hud = crate::interface::hud_units();
@@ -1916,18 +1954,23 @@ fn texts(
     if shown.0.as_deref() != Some(key.as_str()) {
         if let Ok(e) = ammo.single() {
             let places = Places::new(font);
-            commands.entity(e).despawn_related::<Children>().with_children(|p| {
-                if let Some(line) = font.lines(&text, None).into_iter().next() {
-                    set_line(p, face_, &line, places.ammo_right - line.width, LOWER_BASE, amber(255.0));
-                    if let Some(label) = font.lines(abbrev, None).into_iter().next().filter(|_| !abbrev.is_empty()) {
-                        if under {
-                            set_line(p, face_, &label, places.ammo_right - label.width, LOWER_BASE + AMMO_LABEL_DROP, amber(255.0));
-                        } else {
-                            set_line(p, face_, &label, AMMO_LABEL_X, LOWER_BASE, amber(255.0));
+            // A shot changes the count alone: its line rewritten, the label left as it is.
+            let count = shown.0.as_deref().filter(|old| same_ammo_label(old, abbrev, under)).and_then(|_| font.lines(&text, None).into_iter().next());
+            let rewritten = count.is_some_and(|line| rewrite.line(e, 0, face_, &line, places.ammo_right - line.width));
+            if !rewritten {
+                commands.entity(e).despawn_related::<Children>().with_children(|p| {
+                    if let Some(line) = font.lines(&text, None).into_iter().next() {
+                        set_line(p, face_, &line, places.ammo_right - line.width, LOWER_BASE, amber(255.0));
+                        if let Some(label) = font.lines(abbrev, None).into_iter().next().filter(|_| !abbrev.is_empty()) {
+                            if under {
+                                set_line(p, face_, &label, places.ammo_right - label.width, LOWER_BASE + AMMO_LABEL_DROP, amber(255.0));
+                            } else {
+                                set_line(p, face_, &label, AMMO_LABEL_X, LOWER_BASE, amber(255.0));
+                            }
                         }
                     }
-                }
-            });
+                });
+            }
             shown.0 = Some(key);
         }
     }
@@ -2018,6 +2061,15 @@ fn enemy_colours(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shot_changes_only_the_ammo_counts_text() {
+        assert!(same_ammo_label("5.56|24/310|false", "5.56", false));
+        assert!(same_ammo_label("|24/310|true", "", true));
+        assert!(!same_ammo_label("5.56|24/310|false", "5.56", true), "the label moved under the count");
+        assert!(!same_ammo_label("5.56|24/310|false", "5.56 AP", false), "other ammo");
+        assert!(!same_ammo_label("5.56 AP|24/310|false", "5.56", false), "other ammo, one name the start of the other");
+    }
 
     #[test]
     fn the_enemy_bar_stays_at_the_bottom_when_playback_hides_the_corners() {
@@ -2152,8 +2204,23 @@ mod tests {
             assert_eq!(image.color, colour);
             assert_eq!(fill.0, Color::NONE);
             let mut block = BackgroundColor(Color::WHITE);
-            set_tick_colour(None, Some(&mut block), colour);
+            set_tick_colour(None::<&mut ImageNode>, Some(&mut block), colour);
             assert_eq!(block.0, colour);
+        }
+    }
+
+
+    #[test]
+    fn unchanged_meter_colours_do_not_mark_ui_nodes_changed() {
+        let mut world = World::new();
+        let picture = world.spawn(ImageNode::default()).id();
+        let block = world.spawn(BackgroundColor(Color::WHITE)).id();
+        for changed in [true, false] {
+            world.clear_trackers();
+            set_tick_colour(world.get_mut::<ImageNode>(picture), None::<&mut BackgroundColor>, Color::BLACK);
+            set_tick_colour(None::<&mut ImageNode>, world.get_mut::<BackgroundColor>(block), Color::BLACK);
+            assert_eq!(world.entity(picture).get_ref::<ImageNode>().unwrap().is_changed(), changed);
+            assert_eq!(world.entity(block).get_ref::<BackgroundColor>().unwrap().is_changed(), changed);
         }
     }
 
@@ -2305,6 +2372,26 @@ mod tests {
         assert_eq!(Sneak::from(SneakState::Danger), Sneak::Danger);
         assert!(Sneak::Danger.warning() && Sneak::Caution.warning() && !Sneak::Detected.warning());
         assert_eq!(Sneak::Hidden.word(), "[HIDDEN]");
+    }
+
+    #[test]
+    fn the_compass_keeps_both_ends_of_every_letter_near_the_clip() {
+        let face = strip_face().unwrap();
+        let half = letter_halves(Some(&face));
+        for step in -720..=720 {
+            let left = strip_left(step as f32 * 0.5);
+            let mut kept = 0;
+            for i in 0..16 {
+                let x = left + (i % 8) as f32 * STRIP.x / 8.0 + crate::vector_hud::LETTER_OFFSET + (i / 8) as f32 * STRIP.x;
+                let extent = half[i % 8] + 16.0;
+                if outside_strip(x) {
+                    assert!(x + extent < 0.0 || x - extent > compass_width(true));
+                } else {
+                    kept += 1;
+                }
+            }
+            assert!((1..=6).contains(&kept));
+        }
     }
 
     #[test]

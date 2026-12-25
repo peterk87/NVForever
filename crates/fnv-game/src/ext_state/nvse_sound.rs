@@ -1,8 +1,8 @@
 //! What `nvse_sound` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::FormMap;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// A sound recorded for script queries.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,7 +38,7 @@ pub struct SoundState {
     /// one frame is not known, docs/spec-notes/audio.md §11.5, observer check 82].
     pub stops: Vec<(FormId, u32)>,
     /// Session `SetSoundFlag` bitmask overrides (and `TempCloneForm` snapshots), by `SOUN`.
-    pub flags: HashMap<FormId, u32>,
+    pub flags: FormMap<u32>,
 }
 
 impl SoundState {

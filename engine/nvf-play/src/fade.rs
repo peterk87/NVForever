@@ -50,7 +50,7 @@ use bevy::prelude::*;
 use fnv_sim::FormId;
 use nvf_assets::material_anim::HeldCopy;
 use nvf_assets::NifMaterial;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 
 /// How long a fade lasts, seconds: a fade out as long as the original kept the reference
 /// enabled while it faded (`fnv_game::functions::FADE_OUT_HOLD`, 2 s [observed: capture
@@ -113,6 +113,16 @@ impl Fades {
     /// The reference is fading out: it is still drawn though disabled.
     pub fn fading_out(&self, id: u32) -> bool {
         self.active.get(&id).is_some_and(|a| !a.fade_in)
+    }
+
+    /// The reference is fading in.
+    pub fn fading_in(&self, id: u32) -> bool {
+        self.active.get(&id).is_some_and(|a| a.fade_in)
+    }
+
+    /// Whether any reference is currently fading out.
+    pub fn has_fading_out(&self) -> bool {
+        self.active.values().any(|a| !a.fade_in)
     }
 }
 

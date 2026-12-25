@@ -99,7 +99,7 @@ pub struct State {
     playing: Option<Playing>,
     rng: Option<ChaCha8Rng>,
     /// Records found by Editor ID (`None`: not in the plugins, reported once).
-    ids: std::collections::HashMap<&'static str, Option<FormId>>,
+    ids: bevy::platform::collections::HashMap<&'static str, Option<FormId>>,
 }
 
 fn find(sfx: &Sfx, edid: &str) -> Option<FormId> {

@@ -10,7 +10,7 @@ use bevy::prelude::*;
 use bevy::render::renderer::{RenderAdapterInfo, RenderDevice};
 use bevy::time::TimeUpdateStrategy;
 use bevy::window::{PresentMode, PrimaryWindow};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError, TryLockError};
@@ -83,7 +83,7 @@ impl Plugin for FrameTelemetryPlugin {
             ),
         )
         .add_systems(Update, collect.in_set(TelemetrySystems::Collect))
-        .add_systems(Last, on_exit);
+        .add_systems(Last, on_exit.in_set(nvf_assets::ExitReportSet));
     }
 }
 

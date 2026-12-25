@@ -1872,6 +1872,69 @@ fn trigger_opens_door_for_reads_the_guards_of_unlock() {
 }
 
 #[test]
+fn path_open_ids_match_changed_order_after_live_changes() {
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL]);
+    let w = &mut s.game.world;
+    // Unsorted configured IDs and duplicates must survive. The open state
+    // can also be set directly, on references outside the lock list.
+    for (id, open) in [(R_TRAVEL, true), (M2, true), (M1, true), (M2, false), (M1, false), (M2, true)] {
+        w.get(FormId(id)).unwrap().open = open;
+        let mut got = vec![M2, M2, M1];
+        let mut expected = got.clone();
+        expected.extend(w.changed().filter(|(_, state)| state.open).map(|(r, _)| r.0));
+        w.append_open_ref_ids(&mut got);
+        assert_eq!(got, expected);
+        // Also exercise the built index with no pending changes.
+        w.cell_or_base_rev();
+        got.truncate(3);
+        w.append_open_ref_ids(&mut got);
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn path_open_ids_preserve_transient_changes_and_repeated_edits() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let id = FormId(M1);
+    let cell = w.get(id).unwrap().cell;
+    assert!(cell.is_some());
+    let rev = w.cell_or_base_rev();
+    let eq = w.equipped_rev();
+    let check = |world: &World<'_>| {
+        let mut got = vec![M2, M1, M1];
+        let mut expected = got.clone();
+        expected.extend(world.changed().filter(|(_, s)| s.open).map(|(r, _)| r.0));
+        world.append_open_ref_ids(&mut got);
+        assert_eq!(got, expected);
+    };
+    w.get(id).unwrap().cell = None;
+    for open in [true, true, false, true] {
+        w.get(id).unwrap().open = open;
+        check(&w);
+    }
+    w.get(id).unwrap().cell = cell;
+    assert_eq!(w.cell_or_base_rev(), rev);
+    assert_eq!(w.equipped_rev(), eq);
+    check(&w);
+    for open in [false, false, true, false] {
+        w.get(id).unwrap().open = open;
+        check(&w);
+    }
+    assert_eq!(w.cell_or_base_rev(), rev);
+    check(&w);
+    for _ in 0..513 {
+        w.get(id).unwrap().open = true;
+    }
+    check(&w);
+    let restored = World::restore(&f.forms, &f.refs, &w.snapshot()).unwrap();
+    check(&restored);
+    restored.cell_or_base_rev();
+    check(&restored);
+}
+
+#[test]
 fn open_locked_in_place_doors_reach_actor_path_parameters() {
     // [design, #2716] Synthetic barrier across cell A, using a fixture reference:
     // exercise closed, script-opened, untouched default-open, and script-closed states.
@@ -5528,6 +5591,30 @@ fn an_actor_out_of_the_cell_buffer_is_updated_every_two_minutes() {
     assert_eq!((s.ai.level(actor), s.ai.far_count()), (fnv_ai::ProcessLevel::MidHigh, 0));
     assert!(s.ai.set_level(&s.game, actor, fnv_ai::ProcessLevel::High));
     assert_eq!(s.ai.process_counts(), (1, 0));
+}
+
+#[test]
+fn effective_level_tracks_leader_changes_and_removal_on_the_same_pass() {
+    use fnv_ai::ProcessLevel::{Coming, High, Low, MidHigh};
+    let f = fixture();
+    let mut s = sim(&f, &[R_TRAVEL, R_DOG]);
+    s.run(1.0);
+    let (leader, dog) = (FormId(R_TRAVEL), FormId(R_DOG));
+    for (priority, expected) in [(High, MidHigh), (Low, Low), (Coming, MidHigh), (MidHigh, MidHigh), (Low, Low), (High, MidHigh)] {
+        s.ai.set_level(&s.game, leader, priority);
+        let agent = &s.ai.agents[&dog];
+        for request in [High, Coming, MidHigh] {
+            assert_eq!(s.ai.level_with_leader(agent, request), request);
+        }
+        assert_eq!(s.ai.level_with_leader(agent, Low), expected);
+        let before = s.ai.level(dog);
+        assert_eq!(s.ai.set_level(&s.game, dog, Low), before != expected);
+        assert_eq!(s.ai.level(dog), expected);
+    }
+    s.ai.agents.remove(&leader);
+    assert_eq!(s.ai.level_with_leader(&s.ai.agents[&dog], Low), Low);
+    assert!(s.ai.set_level(&s.game, dog, Low));
+    assert!(!s.ai.set_level(&s.game, leader, Low));
 }
 
 #[test]
@@ -9440,6 +9527,29 @@ fn reachable_alert_search_restarts_when_noticed_alarm_stays_active() {
     assert!(looks >= 4, "finished reachable Alert search must restart while noticed alarm stays active; got {looks} looks");
     assert_eq!(s.game.awareness.state(actor), State::Alert);
     assert!(!matches!(s.ai.agents[&actor].search, Some(fnv_ai::alert::Search::Waiting { .. })));
+}
+
+/// The path budget (`AiConfig::path_budget`, round 4 A7): with none to spend, each update
+/// still updates its first actor, and an actor that stands waits for the next update,
+/// first in line then, with its time owed. Both travellers make the same trips as without
+/// a budget, one update later at most.
+#[test]
+fn a_spent_path_budget_puts_standing_actors_off_but_their_trips_still_happen() {
+    let f = fixture();
+    let trips = |budget: Option<std::time::Duration>| {
+        let mut s = sim(&f, &[R_TRAVEL, R_PATROL]);
+        s.ai.cfg.path_budget = budget;
+        s.run(40.0);
+        let kinds = |a: u32| s.events(a).iter().map(|e| std::mem::discriminant(*e)).collect::<Vec<_>>();
+        (kinds(R_TRAVEL), kinds(R_PATROL), s.ai.path_budget_stats, s.feet(R_TRAVEL))
+    };
+    let (travel, patrol, none, feet) = trips(None);
+    assert_eq!(none, Default::default(), "no budget: nobody put off");
+    let (travel_b, patrol_b, stats, feet_b) = trips(Some(std::time::Duration::ZERO));
+    assert!(stats.put_off > 0 && stats.updates_over > 0, "{stats:?}");
+    assert_eq!(travel_b, travel);
+    assert_eq!(patrol_b, patrol);
+    assert!(dist(feet, feet_b) < 5.0, "{feet:?} {feet_b:?}");
 }
 
 // A target out of reach (docs/design/combat-ai.md §24, #5260). Cell C's navmesh is flat at

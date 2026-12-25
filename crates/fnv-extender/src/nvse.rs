@@ -675,7 +675,11 @@ thread_local! {
 /// hypothesis: the walk was most of their time, the arms themselves read a field]. A name
 /// may only be listed while no dispatcher answers it (`nvse_dispatch_tests` checks each
 /// against every dispatcher); skipping a walk that ends in `None` changes nothing.
-const OWN_NAMES: [&str; 12] = [
+const OWN_NAMES: [&str; 16] = [
+    "getinventoryobject",
+    "getweight",
+    "getbasehealth",
+    "getitemvalue",
     "getequippedobject",
     "getvariable",
     "getrefvariable",
@@ -899,8 +903,9 @@ pub fn call(g: &mut Game, ctx: &RunCtx, name: &str, on: Option<FormId>, args: &[
         "getinventoryobject" => {
             let c = subject.unwrap_or(FormId(0));
             let n = int_of(args.first(), 0);
-            let items: Vec<FormId> = g.world.inventory_mut(c).map(|inv| inv.iter().filter(|(_, k)| *k > 0).map(|(i, _)| i).collect()).unwrap_or_default();
-            XVal::Ref(usize::try_from(n).ok().and_then(|n| items.get(n)).map_or(0, |f| f.0))
+            // Keep the lazy inventory materialization even for a negative index.
+            let item = g.world.inventory_mut(c).ok().and_then(|inv| g.inventory_order.get(inv, usize::try_from(n).ok()?));
+            XVal::Ref(item.map_or(0, |f| f.0))
         }
         // [documented: GetEquippedObject] the item in an equipment slot: 5 the weapon,
         // otherwise the worn item whose biped flags (BMDT) include the slot.

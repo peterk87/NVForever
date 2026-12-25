@@ -14,7 +14,7 @@ use fnv_sim::FormId;
 use nvf_assets::actor::{ActorCtx, ActorParts};
 use nvf_assets::model::ModelCtx;
 use nvf_play::script::ScriptState;
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct AnimPathsPlugin;

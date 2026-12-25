@@ -126,10 +126,34 @@ impl Plugin for FreeCamPlugin {
             .init_resource::<FirstPersonFov>()
             .init_resource::<MenusHidden>()
             .add_systems(Update, take_requests.after(PlaySet::Scripts).before(PlaySet::Ui))
-            .add_systems(Update, fly.in_set(PlaySet::Physics).after(crate::control::place_camera))
-            .add_systems(Update, hold_world.in_set(PlaySet::Sync))
-            .add_systems(PostUpdate, hide_menus.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+            .add_systems(Update, fly.in_set(PlaySet::Physics).in_set(FreeCamFlySet).after(crate::control::place_camera))
+            .add_systems(Update, hold_world.in_set(PlaySet::Sync).in_set(FreeCamHoldSet))
+            .add_systems(PostUpdate, hide_menus.in_set(FreeCamHideMenusSet).before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+        nvf_assets::gate_set(app, Update, FreeCamFlySet, free_cam_fly_active);
+        nvf_assets::gate_set(app, Update, FreeCamHoldSet, free_cam_holds_world);
+        nvf_assets::gate_set(app, PostUpdate, FreeCamHideMenusSet, menus_hidden);
     }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct FreeCamFlySet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct FreeCamHoldSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct FreeCamHideMenusSet;
+
+fn free_cam_fly_active(free: Res<FreeCam>) -> bool {
+    free.on || free.auto
+}
+
+fn free_cam_holds_world(free: Res<FreeCam>) -> bool {
+    free.holds_world()
+}
+
+fn menus_hidden(hidden: Res<MenusHidden>) -> bool {
+    hidden.0
 }
 
 /// The game's FOV setting (degrees across 4:3) as Bevy's vertical angle (radians), which

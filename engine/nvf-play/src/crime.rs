@@ -36,7 +36,7 @@ use bevy::prelude::*;
 use fnv_game::crime::{Kind, Note};
 use fnv_sim::forms::BaseData;
 use fnv_sim::FormId;
-use std::collections::HashSet;
+use bevy::platform::collections::HashSet;
 
 /// Seconds of game time between trespass checks [design: as often as detection measures].
 const TICK: f64 = 0.25;
@@ -50,7 +50,7 @@ impl Plugin for CrimePlugin {
             // After the menus: items taken in a container menu are judged in the frame they
             // are taken, while the menu still holds the world (Take All closes it).
             .add_systems(Update, (report_deeds, tick, show_notes).chain().after(PlaySet::Scripts).after(crate::menu::MenuSystems).before(PlaySet::Sync))
-            .add_systems(Last, summary);
+            .add_systems(Last, summary.in_set(nvf_assets::ExitReportSet));
     }
 }
 

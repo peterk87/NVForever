@@ -93,6 +93,7 @@
 //!   script got up again was drawn dissolved, fighting unseen [observed: player report
 //!   R-ZXBXX3C5, #6104]. [design: a body generated again starts with no death looks.]
 
+use fnv_sim::form::FormSet;
 use crate::functions::base_of;
 use crate::game::Game;
 use fnv_sim::leveled::roll_seed;
@@ -193,6 +194,9 @@ impl Game<'_> {
             if let Some(base) = base_of(self, r) {
                 self.pin_actor_picks_at(base, roll_seed(r, rolls), self.leveled_at(r));
             }
+            self.rolls_rev = self.rolls_rev.wrapping_add(1);
+            // A new pick may be another actor base, in other factions.
+            crate::functions::actor::forget_factions(self, r);
         }
         if was_culled {
             self.script_looks.critical_changed.push(r);
@@ -288,7 +292,7 @@ impl Game<'_> {
     /// change its regeneration policy. An unrelated list must not discard carried gear.
     fn inventory_chain_has_list_edit(&self, base: FormId) -> bool {
         if self.forms.actor_list_additions.is_empty() && self.other.lev_actors.is_empty() { return false; }
-        fn visit(g: &Game, id: FormId, depth: usize, seen: &mut std::collections::HashSet<FormId>) -> bool {
+        fn visit(g: &Game, id: FormId, depth: usize, seen: &mut FormSet) -> bool {
             if depth > 32 || !seen.insert(id) { return false; }
             if let Some(actor) = g.data.actors.get(&id) {
                 return actor.template.filter(|_| actor.template_inventory).is_some_and(|next| visit(g, next, depth + 1, seen));
@@ -297,7 +301,7 @@ impl Game<'_> {
             g.forms.actor_list_additions.contains_key(&id) || g.other.lev_actors.contains_key(&id)
                 || list.entries.iter().any(|(_, entry)| visit(g, *entry, depth + 1, seen))
         }
-        visit(self, base, 0, &mut std::collections::HashSet::new())
+        visit(self, base, 0, &mut Default::default())
     }
 
     /// The engine found the body of resurrected `r` lying at `pos` (game units): the

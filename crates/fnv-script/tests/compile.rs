@@ -788,6 +788,16 @@ fn ar_find_erase_unique_reject_non_array_non_zero_values() {
 }
 
 #[test]
+fn list_appends_and_element_writes_retain_nested_arrays_until_the_last_use() {
+    let h = run(
+        "array_var a\narray_var b\nfloat n\nfloat m\nbegin GameMode\nlet a := Ar_List 0\nlet b := Ar_List 17\nAr_Append a, b\nlet a[0] := b\nlet b := Ar_Null\nlet n := a[1][0]\nlet a[1] := 3\nlet m := a[0][0]\nlet a := Ar_Null\nend",
+    );
+    assert_eq!(h.0[&3], Value::Num(17.0));
+    assert_eq!(h.0[&4], Value::Num(17.0));
+    assert!(h.1.arrays.is_empty());
+}
+
+#[test]
 fn temporary_arrays_are_freed() {
     let h = run("array_var a\nfloat n\nbegin GameMode\nlet n := Ar_Size (Ar_List 1, 2, 3)\nlet a := Ar_List (Ar_List 1), 2\nlet a := Ar_Null\nend");
     assert_eq!(h.0[&2], Value::Num(3.0));
@@ -814,6 +824,26 @@ fn an_error_inside_foreach_or_an_element_set_holds_no_array() {
 }
 
 // ---- string functions, formats, output, version reports (D1, C4, D4, C5) ------------------
+
+#[test]
+fn formatted_values_keep_widths_and_escape_boundaries() {
+    let h = run(
+        r#"string_var a
+string_var b
+string_var c
+string_var d
+begin GameMode
+let a := Sv_Construct "%.1f", 7.25
+let b := Sv_Construct "%x4|%xZ", 255, 16
+let c := Sv_Construct "a%%q:%q%g%q%r%e", 3
+let d := Sv_Construct "%{%g%}done", 0, 42
+end"#,
+    );
+    assert_eq!(h.text(1), "7.2");
+    assert_eq!(h.text(2), "00FF|10Z");
+    assert_eq!(h.text(3), "a%q:\"3\"\n");
+    assert_eq!(h.text(4), "done");
+}
 
 #[test]
 fn format_codes() {
@@ -3108,6 +3138,48 @@ end",
     assert_eq!(h.0[&1], Value::Num(2.0), "gr_09_executed_nested_var_goto pass");
     assert_eq!(h.0[&3], Value::Num(710.0), "gr_09_executed_nested_var_goto trace");
     assert_eq!(h.0[&4], Value::Num(1.0), "gr_09_executed_nested_var_goto after");
+}
+
+#[test]
+fn labels_in_nested_loops_keep_each_loops_own_if_arms() {
+    let h = run(
+        "int outer
+int inner
+int hits
+begin GameMode
+if 1
+    while outer < 2
+        set outer to outer + 1
+        set inner to 0
+        if outer > 0
+            while inner < 2
+                set inner to inner + 1
+                if inner == 1
+                    label 7
+                    set hits to hits + 1
+                    if hits == 1
+                        goto 7
+                    endif
+                endif
+            loop
+            label 8
+            set hits to hits + 10
+            if hits == 12
+                goto 8
+            endif
+        endif
+    loop
+    label 9
+    set hits to hits + 100
+    if hits == 133
+        goto 9
+    endif
+endif
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(2.0));
+    assert_eq!(h.0[&2], Value::Num(2.0));
+    assert_eq!(h.0[&3], Value::Num(233.0));
 }
 
 #[test]

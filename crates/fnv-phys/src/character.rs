@@ -655,6 +655,33 @@ fn capsule(p: &CharacterParams, k: f32) -> SharedShape {
     SharedShape::capsule(Vector::Z * -half, Vector::Z * half, p.radius * k)
 }
 
+impl PhysWorld {
+    /// [`capsule`] for `p`, made once per set of parameters and run while
+    /// `NVF_CHAR_SHAPE_CACHE` is on (local perf round 7; the default): characters of a
+    /// height share one shape (an `Arc`), in every world: a door's new world made the
+    /// player's 48-point hull again (0.8 ms of the crossing's frame, 2026-12-24).
+    fn character_shape(&self, p: &CharacterParams) -> SharedShape {
+        type Made = std::collections::HashMap<[u32; 6], SharedShape>;
+        static MADE: std::sync::LazyLock<std::sync::Mutex<Made>> = std::sync::LazyLock::new(Default::default);
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("NVF_CHAR_SHAPE_CACHE").map_or(true, |v| v.trim() != "0")) {
+            return capsule(p, self.k);
+        }
+        let key = [p.radius, p.bottom_flat, p.height, p.bottom_slope, self.k, 0.0].map(f32::to_bits);
+        let made = || MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = made().get(&key) {
+            return s.clone();
+        }
+        let s = capsule(p, self.k);
+        let mut made = made();
+        if made.len() >= 256 {
+            made.clear();
+        }
+        made.insert(key, s.clone());
+        s
+    }
+}
+
 /// Points per ring of a cone-bottomed character shape [engineering choice: the polygon
 /// circumscribes the circle, so the radius is reached between points and exceeded by
 /// under 0.3% at them].
@@ -667,7 +694,7 @@ const BODY_CONES: f32 = 0.9;
 impl PhysWorld {
     /// Add a character standing with its feet at `feet`.
     pub fn add_character(&mut self, id: u32, params: CharacterParams, feet: [f32; 3]) -> Character {
-        let shape = capsule(&params, self.k);
+        let shape = self.character_shape(&params);
         let owner = Owner::Character { id };
         let mut c = Character {
             id,
@@ -712,7 +739,7 @@ impl PhysWorld {
         let groups = InteractionGroups::new(CHARACTER_SOLVER, Group::ALL, InteractionTestMode::And);
         self.w.insert_collider(ColliderBuilder::new(c.shape.clone()).user_data(owner.encode()).collision_groups(groups).solver_groups(groups), Some(body));
         c.body = body;
-        self.mark_dirty(crate::world::DirtyBy::Bodies);
+        self.mark_character_added();
         c
     }
 
@@ -1200,6 +1227,14 @@ impl PhysWorld {
         None
     }
 
+    /// Fast-path step for a character held in place (idle-static or stuck), returning
+    /// `None` when a full [`Self::plan_move`] sweep is required. Lets callers skip thread
+    /// pool dispatch for held NPCs.
+    #[inline]
+    pub fn try_held_move(&self, c: &mut Character, input: CharacterInput) -> Option<(CharacterStep, Push)> {
+        self.held_move(c, &input)
+    }
+
     /// [`Self::move_character`]'s work that only reads the world: the character's new
     /// state, the step, and what it pushes. Call [`Self::update_queries`] first, then
     /// [`Self::apply_move`] with the result. A character's move is put into the world as
@@ -1210,7 +1245,13 @@ impl PhysWorld {
     /// about 300 ms of CPU a second moving the characters one by one, CPU profile
     /// 2026-10-23].
     pub fn plan_move(&self, c: &mut Character, input: CharacterInput) -> (CharacterStep, Push) {
-        if let Some(held) = self.held_move(c, &input) {
+        self.plan_move_dt(c, input, self.params.dt)
+    }
+
+    /// Like [`Self::plan_move`], advancing the character over an explicit step length `dt`
+    /// seconds (used by distance-throttled calm NPC stepping, `NVF_NPC_PHYS_LOD`).
+    pub fn plan_move_dt(&self, c: &mut Character, input: CharacterInput, dt: f32) -> (CharacterStep, Push) {
+        if let Some(held) = self.held_move_dt(c, &input, dt) {
             return held;
         }
         // The whole shape, given back after a step planned with the head tucked (tucked
@@ -1220,7 +1261,7 @@ impl PhysWorld {
             c.tuck(self.k);
         }
         let planned = CONTACT_SCRATCH.with_borrow_mut(|scratch| {
-            self.plan_sweeps(c, input, scratch, #[cfg(test)] false)
+            self.plan_sweeps_dt(c, input, dt, scratch, #[cfg(test)] false)
         });
         if c.params.height != full.0 {
             c.untuck(full);
@@ -1237,15 +1278,26 @@ impl PhysWorld {
         planned
     }
 
+    #[cfg(test)]
     fn plan_sweeps(
         &self,
         c: &mut Character,
         input: CharacterInput,
         scratch: &mut ContactScratch,
+        fresh_views: bool,
+    ) -> (CharacterStep, Push) {
+        self.plan_sweeps_dt(c, input, self.params.dt, scratch, fresh_views)
+    }
+
+    fn plan_sweeps_dt(
+        &self,
+        c: &mut Character,
+        input: CharacterInput,
+        dt: f32,
+        scratch: &mut ContactScratch,
         #[cfg(test)] fresh_views: bool,
     ) -> (CharacterStep, Push) {
         let start_feet = c.feet;
-        let dt = self.params.dt;
         let has_mods = !c.modifiers.is_empty();
         let g = if has_mods && !c.modifiers.gravity_scale.is_empty() {
             self.params.gravity * c.modifiers.effective_gravity_scale()
@@ -2173,7 +2225,10 @@ impl PhysWorld {
     /// when this step is a full move ([`STUCK_RETRY_SECS`] after the hold, a jump, moved
     /// elsewhere, or a changed movement direction for `hold_when_stuck_same_input`).
     fn held_move(&self, c: &mut Character, input: &CharacterInput) -> Option<(CharacterStep, Push)> {
-        let dt = self.params.dt;
+        self.held_move_dt(c, input, self.params.dt)
+    }
+
+    fn held_move_dt(&self, c: &mut Character, input: &CharacterInput, dt: f32) -> Option<(CharacterStep, Push)> {
         let held = c.held.as_mut()?;
         held.secs += dt;
         let active = if held.idle_static {
@@ -2236,8 +2291,11 @@ impl PhysWorld {
             );
             push.kcc.solve_character_collision_impulses(push.dt, &mut q, c.shape.as_ref(), c.params.push_mass, &push.collisions);
         }
-        let k = self.k;
-        self.w.bodies[c.body].set_next_kinematic_translation(c.center(k));
+        let next = c.center(self.k);
+        let body = &mut self.w.bodies[c.body];
+        if body.position().translation != next || body.next_position().translation != next {
+            body.set_next_kinematic_translation(next);
+        }
     }
 }
 
@@ -3221,5 +3279,24 @@ mod tests {
         there.move_character(&mut ch, CharacterInput { velocity: [0.0, -150.0], ..Default::default() });
         there.step();
         assert!(ch.feet[1] < feet[1] - 1.0 && (ch.feet[2] - feet[2]).abs() < 5.0, "{:?}", ch.feet);
+    }
+}
+
+#[cfg(test)]
+mod shape_cache_tests {
+    use super::*;
+
+    #[test]
+    fn characters_of_one_size_share_their_shape() {
+        if std::env::var("NVF_CHAR_SHAPE_CACHE").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let mut w = PhysWorld::new(crate::PhysParams::default());
+        let a = w.add_character(7, CharacterParams::default(), [0., 0., 0.]);
+        let b = w.add_character(8, CharacterParams::default(), [200., 0., 0.]);
+        assert!(std::sync::Arc::ptr_eq(&a.shape.0, &b.shape.0), "one shape for one set of parameters");
+        let tall = CharacterParams { height: CharacterParams::default().height + 20.0, ..CharacterParams::default() };
+        let c = w.add_character(9, tall, [400., 0., 0.]);
+        assert!(!std::sync::Arc::ptr_eq(&a.shape.0, &c.shape.0), "another height, another shape");
     }
 }

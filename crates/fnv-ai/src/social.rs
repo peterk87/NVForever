@@ -173,6 +173,10 @@ pub const SPECTATOR_REFLEE_SECONDS: f64 = 5.0;
 /// wbWeaponAnimTypeEnum: 3 Pistol Ballistic … 9 Launcher].
 const GUN_ANIM_TYPES: std::ops::RangeInclusive<i64> = 3..=9;
 
+/// Retry interval when a random-conversation or idle-chatter timer is due but nobody near
+/// the player qualifies, seconds (`NVF_AI_OPTIMIZE`; prevents O(N^2) per-frame rescanning).
+const EMPTY_RETRY_SECONDS: f64 = 0.5;
+
 /// The packages that start random conversations [documented: Category:Packages].
 const STARTERS: [PackageType; 4] = [PackageType::Sandbox, PackageType::Guard, PackageType::Eat, PackageType::Patrol];
 
@@ -362,10 +366,25 @@ impl Ai {
         self.social.stats
     }
 
+    /// Where the random numbers of hellos and conversations stand: the same after the same
+    /// draws (a test runs two AIs side by side).
+    pub fn social_draws(&self) -> u64 {
+        self.social.rng.0
+    }
+
     /// Whether the engine should keep `actor` where it stands for a random conversation:
     /// it waits for its partner, or talks.
     pub fn holds_for_chat(&self, actor: FormId) -> bool {
         self.agents.get(&actor).is_some_and(|a| matches!(a.chat, Some(Chat::Waiting { .. } | Chat::Talking { .. })))
+    }
+
+    /// The agents in the high process, in FormID order ([`Ai::high_agents`]; with
+    /// `NVF_FAR_RESIDENTS=0` each agent is looked up, as before).
+    fn loaded_agents(&self) -> impl Iterator<Item = (&FormId, &Agent)> {
+        let rounds = self.far_rounds_on();
+        let merged = rounds.then(|| self.high_agents()).into_iter().flatten();
+        let each = (!rounds).then(|| self.agents.iter().filter(|(id, _)| self.is_high(**id))).into_iter().flatten();
+        merged.chain(each)
     }
 
     /// One frame of hellos and random conversations (module notes). Call after the
@@ -380,20 +399,41 @@ impl Ai {
         // A script's Look turning the body wins over facing a listener: last.
         self.face_looks(game, dt);
         let now = game.time;
-        let mut free: Vec<Free> = Vec::new();
-        for (&actor, a) in &self.agents {
-            let Some(def) = a.package.and_then(|p| game.package_def(&p)) else { continue };
-            let busy = a.activity == Activity::Travelling || a.talk.is_some() || a.chat.is_some() || a.search.is_some() || def.ty == PackageType::Sleep || asleep(game, actor, a);
-            // Only actors in the loaded area talk (`crate::process`).
-            if busy || !self.is_high(actor) || !here(game, actor) || game.is_talking(actor) || game.talks_with_player(actor) || game.in_actor_conversation(actor) {
-                continue;
-            }
-            free.push(Free { actor, at: Place { space: a.walker.space, pos: a.walker.feet }, def, seated: a.using.is_some() });
-        }
+        let optimize = crate::nvf_ai_optimize();
         let player = goal::place_of_ref(game, FormId::PLAYER_REF);
         let anywhere = self.cfg.chats_anywhere;
         let near_player = |at: &Place| player.is_some_and(|p| p.space == at.space && dist(p.pos, at.pos) <= CHAT_NEAR_PLAYER);
-        let near = self.agents.iter().filter(|(id, a)| self.is_high(**id) && here(game, **id) && near_player(&Place { space: a.walker.space, pos: a.walker.feet })).count();
+        let mut free: Vec<Free> = Vec::new();
+        let near = if optimize {
+            let mut count = 0usize;
+            for (&actor, a) in self.loaded_agents() {
+                if !here(game, actor) {
+                    continue;
+                }
+                let at = Place { space: a.walker.space, pos: a.walker.feet };
+                if near_player(&at) {
+                    count += 1;
+                }
+                let Some(def) = a.package.and_then(|p| game.package_def(&p)) else { continue };
+                let busy = a.activity == Activity::Travelling || a.talk.is_some() || a.chat.is_some() || a.search.is_some() || def.ty == PackageType::Sleep || asleep(game, actor, a);
+                if busy || game.is_talking(actor) || game.talks_with_player(actor) || game.in_actor_conversation(actor) {
+                    continue;
+                }
+                free.push(Free { actor, at, def, seated: a.using.is_some() });
+            }
+            count
+        } else {
+            for (&actor, a) in &self.agents {
+                let Some(def) = a.package.and_then(|p| game.package_def(&p)) else { continue };
+                let busy = a.activity == Activity::Travelling || a.talk.is_some() || a.chat.is_some() || a.search.is_some() || def.ty == PackageType::Sleep || asleep(game, actor, a);
+                // Only actors in the loaded area talk (`crate::process`).
+                if busy || !self.is_high(actor) || !here(game, actor) || game.is_talking(actor) || game.talks_with_player(actor) || game.in_actor_conversation(actor) {
+                    continue;
+                }
+                free.push(Free { actor, at: Place { space: a.walker.space, pos: a.walker.feet }, def, seated: a.using.is_some() });
+            }
+            self.agents.iter().filter(|(id, a)| self.is_high(**id) && here(game, **id) && near_player(&Place { space: a.walker.space, pos: a.walker.feet })).count()
+        };
         self.social.stats.near_player_seconds += near as f64 * f64::from(dt);
         let mut events: Vec<(FormId, AiEvent)> = Vec::new();
         // Hellos.
@@ -439,15 +479,15 @@ impl Ai {
         }
         // Who may start one: its package lets it, it is not resting after a conversation,
         // and it has someone within the radius, the one or the other next to the player.
+        let radius_interior = setting(game, "fAISocialRadiusToTriggerConversationInterior", RADIUS);
+        let radius_exterior = setting(game, "fAISocialRadiusToTriggerConversation", radius_interior);
         let mut starters: Vec<(&Free, Vec<(f32, &Free)>)> = Vec::new();
         for f in &free {
             // Not one that has just said hello either.
             if !STARTERS.contains(&f.def.ty) || !chats(f.def) || self.social.next_chat.get(&f.actor).is_some_and(|&t| now < t) || game.is_talking(f.actor) {
                 continue;
             }
-            let indoors = matches!(f.at.space, Space::Interior(_));
-            let interior = setting(game, "fAISocialRadiusToTriggerConversationInterior", RADIUS);
-            let radius = if indoors { interior } else { setting(game, "fAISocialRadiusToTriggerConversation", interior) };
+            let radius = if matches!(f.at.space, Space::Interior(_)) { radius_interior } else { radius_exterior };
             let mut near: Vec<(f32, &Free)> = free
                 .iter()
                 .filter(|o| o.actor != f.actor && o.at.space == f.at.space && chats(o.def) && (anywhere || near_player(&f.at) || near_player(&o.at)))
@@ -459,9 +499,12 @@ impl Ai {
                 starters.push((f, near));
             }
         }
-        // Nobody to talk to next to the player: the try is due again as soon as there is
-        // (the timer is not drawn again, so a player who comes up hears one soon).
+        // Nobody to talk to next to the player: throttle the retry to ~0.5 s instead of
+        // rescanning O(N^2) on every frame while still firing promptly when the player arrives.
         if starters.is_empty() {
+            if optimize {
+                self.social.next_try = Some(now + EMPTY_RETRY_SECONDS);
+            }
             return;
         }
         self.social.next_try = Some(now + self.social.rng.range(lo, hi) as f64);
@@ -522,8 +565,11 @@ impl Ai {
             .filter(|(a, _, d)| *d <= HELLO_DISTANCE && self.may_say_idle_line(*a, now) && game.greet_sight(*a, FormId::PLAYER_REF))
             .map(|(a, _, d)| (a, d))
             .collect();
-        // Nobody next to the player: due again as soon as someone is.
+        // Nobody next to the player: retry after EMPTY_RETRY_SECONDS instead of every frame.
         if can.is_empty() {
+            if crate::nvf_ai_optimize() {
+                self.social.next_chatter = Some(now + EMPTY_RETRY_SECONDS);
+            }
             return;
         }
         self.social.next_chatter = Some(now + self.social.rng.range(lo, hi) as f64);
@@ -590,9 +636,8 @@ impl Ai {
     /// allowing `behaviour`, not asleep, talking or in a combat state. Walking ones too: a
     /// shot or a fight is reacted to on the way.
     fn onlookers(&self, game: &Game, player: Place, behaviour: u16) -> Vec<(FormId, Place, f32)> {
-        self.agents
-            .iter()
-            .filter(|(id, a)| a.walker.space == player.space && self.is_high(**id) && here(game, **id) && a.chat.is_none() && a.talk.is_none())
+        self.loaded_agents()
+            .filter(|(id, a)| a.walker.space == player.space && here(game, **id) && a.chat.is_none() && a.talk.is_none())
             .filter(|(id, a)| a.package.and_then(|p| game.package_def(&p)).is_some_and(|d| allows(d, behaviour) && d.ty != PackageType::Sleep && !asleep(game, **id, a)))
             .filter(|(id, _)| !in_combat(game, **id) && !game.is_talking(**id))
             .map(|(id, a)| (*id, Place { space: a.walker.space, pos: a.walker.feet }, dist(a.walker.feet, player.pos)))
@@ -606,12 +651,15 @@ impl Ai {
     /// a foe with no place, or in another space, is near no one: [`foe_near`]).
     fn fighters(&self, game: &Game, player: Option<Place>) -> Vec<(FormId, Place)> {
         use fnv_game::awareness::State;
-        let mut fighters: Vec<(FormId, Place)> = self
-            .agents
-            .iter()
-            .filter(|(id, _)| game.awareness.state(**id) == State::Combat && here(game, **id))
-            .map(|(id, a)| (*id, Place { space: a.walker.space, pos: a.walker.feet }))
-            .collect();
+        let place = |a: &Agent| Place { space: a.walker.space, pos: a.walker.feet };
+        let mut fighters: Vec<(FormId, Place)> = if self.far_rounds_on() {
+            // Whoever is in Combat is in this map, in the same FormID order: far fewer than
+            // the agents, most of whom never fought.
+            let fights = game.awareness.actors.iter().filter(|(id, w)| w.state == State::Combat && here(game, **id));
+            fights.filter_map(|(id, _)| self.agents.get(id).map(|a| (*id, place(a)))).collect()
+        } else {
+            self.agents.iter().filter(|(id, _)| game.awareness.state(**id) == State::Combat && here(game, **id)).map(|(id, a)| (*id, place(a))).collect()
+        };
         let fought = |p: Place| {
             game.awareness.actors.iter().any(|(id, w)| {
                 let resident = self.agents.get(id).map(|a| Place { space: a.walker.space, pos: a.walker.feet });
@@ -665,9 +713,8 @@ impl Ai {
         }
         // Spectators too close run, wherever the player is.
         let close: Vec<(FormId, FormId, [f32; 3], f32)> = self
-            .agents
-            .iter()
-            .filter(|(id, a)| self.is_high(**id) && here(game, **id) && a.chat.is_none() && a.talk.is_none() && a.search.is_none() && !self.social.fleeing.contains_key(id))
+            .loaded_agents()
+            .filter(|(id, a)| here(game, **id) && a.chat.is_none() && a.talk.is_none() && a.search.is_none() && !self.social.fleeing.contains_key(id))
             .filter(|(id, a)| a.package.and_then(|p| game.package_def(&p)).is_some_and(|d| allows(d, fallout::OBSERVE_COMBAT) && d.ty != PackageType::Sleep && !asleep(game, **id, a)))
             .filter(|(id, _)| !in_combat(game, **id) && !game.is_talking(**id))
             .filter_map(|(id, a)| {
@@ -749,7 +796,9 @@ impl Ai {
     /// conversations that are over.
     fn chats_on(&mut self, game: &mut Game, nav: &NavGraph) {
         let now = game.time;
-        let going: Vec<(FormId, Option<Chat>)> =self.agents.iter().filter(|(_, a)| a.chat.is_some()).map(|(id, a)| (*id, a.chat)).collect();
+        // One out of the high process is in no random conversation: it gives its own up as
+        // it leaves (`Ai::leave_loaded_area`), and only those in it begin one.
+        let going: Vec<(FormId, Option<Chat>)> = self.loaded_agents().filter(|(_, a)| a.chat.is_some()).map(|(id, a)| (*id, a.chat)).collect();
         for (actor, chat) in going {
             // Already settled from the other side in this pass.
             if self.agents[&actor].chat != chat {
@@ -868,7 +917,8 @@ impl Ai {
     /// coordinates are not this space's [design: as a script's Look, #7056].
     fn face_listeners(&mut self, game: &mut Game, dt: f32) {
         let mut pairs: Vec<(FormId, FormId)> = game.facings().into_iter().filter(|f| f.body).map(|f| (f.who, f.to)).collect();
-        pairs.extend(self.agents.iter().filter_map(|(id, a)| match a.chat {
+        // (Only one in the high process is turned below.)
+        pairs.extend(self.loaded_agents().filter_map(|(id, a)| match a.chat {
             Some(Chat::Waiting { starter }) => Some((*id, starter)),
             _ => None,
         }));
@@ -910,8 +960,14 @@ impl Ai {
                 }
             }
         }
-        // A seat a Look kept the actor from is taken once the Look is over.
-        let free: Vec<(FormId, FormId)> = self.agents.iter().filter(|(r, _)| !wanted.iter().any(|(w, _)| w == *r)).filter_map(|(r, a)| a.held_seat.map(|f| (*r, f))).collect();
+        // A seat a Look kept the actor from is taken once the Look is over. Nobody is looked
+        // through for one while none was kept since the last time nobody had any.
+        let mut free: Vec<(FormId, FormId)> = Vec::new();
+        if self.quiet.seats_held || !self.far_rounds_on() {
+            free.extend(self.agents.iter().filter_map(|(r, a)| a.held_seat.map(|f| (*r, f))));
+            self.quiet.seats_held = !free.is_empty();
+            free.retain(|(r, _)| !wanted.iter().any(|(w, _)| w == r));
+        }
         for (who, f) in free {
             self.set_using(game, who, Some(f));
         }

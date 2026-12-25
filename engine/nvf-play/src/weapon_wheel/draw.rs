@@ -98,11 +98,20 @@ impl UiMaterial for SliceMaterial {
 }
 
 /// The drawing's systems; the shader only where assets are served (not in headless tests).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct WheelDrawSet;
+
 pub fn build(app: &mut App) {
     if app.world().contains_resource::<bevy::asset::io::embedded::EmbeddedAssetRegistry>() {
         bevy::asset::embedded_asset!(app, "slice.wesl");
         app.add_plugins(bevy::ui_render::UiMaterialPlugin::<SliceMaterial>::default());
-        app.init_resource::<WheelView>().add_systems(Update, draw.in_set(PlaySet::Ui));
+        app.init_resource::<WheelView>().add_systems(Update, draw.in_set(PlaySet::Ui).in_set(WheelDrawSet));
+        nvf_assets::gate_set(app, Update, WheelDrawSet, |w: Res<WeaponWheel>, mut was: Local<bool>| {
+            let on = w.open.is_some() || w.ease > 0.0;
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
 
@@ -241,11 +250,19 @@ fn hub(hotkeys: &Hotkeys, sim: &mut SimState, combat: Option<&crate::combat::Com
         return HubView { name: "Empty".into(), note: Some("Pip-Boy: select an item, press 1, 3-8".into()), ..default() };
     };
     let id = FormId(slot.item);
-    let name = crate::menu::model::display_name(&sim.world, id);
+    let name = crate::menu::model::modded_name(crate::menu::model::display_name(&sim.world, id), slot.mods);
     let Some(item) = sim.forms.item(id) else { return HubView { name, ..default() } };
-    let (carried, _) = crate::hotkeys::carried(&mut sim.world, slot);
+    let (carried, pick) = crate::hotkeys::carried(&mut sim.world, slot);
     let mut h = HubView { kind: kind_name(item.kind).into(), name, ..default() };
-    let condition = sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).and_then(|i| i.condition_in_use(id));
+    let condition = pick.condition.or_else(|| {
+        sim.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).and_then(|i| {
+            i.groups_for(id)
+                .filter(|(e, n)| *n > 0 && e.picked(pick))
+                .max_by(|a, b| a.0.equipped.cmp(&b.0.equipped).then_with(|| a.0.condition_or_whole().total_cmp(&b.0.condition_or_whole())))
+                .map(|(e, _)| e.condition_or_whole())
+                .or_else(|| i.condition_in_use(id))
+        })
+    });
     let bar = |v: f32, full: f32| (v / full).clamp(0.0, 1.0);
     match (item.kind, combat) {
         (ItemKind::Weapon, Some(c)) => {
@@ -410,6 +427,7 @@ fn draw(
         });
         let hint = "Release: use      1-8 or mouse: pick      Esc: cancel";
         text(r, &kit.medium, hint, width / 2.0, top + SIZE - 10.0, 0, bright.with_alpha(0.8));
+        text(r, &kit.medium, "Mouse wheel: change this slot", width / 2.0, top + SIZE + 22.0, 0, bright.with_alpha(0.75));
     });
 }
 

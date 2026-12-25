@@ -92,6 +92,7 @@ pub struct JointConstraintHelper<N: ScalarType> {
 }
 
 impl<N: ScalarType> JointConstraintHelper<N> {
+    #[inline(always)]
     pub fn new(
         frame1: &N::Pose,
         frame2: &N::Pose,
@@ -408,6 +409,7 @@ impl<N: ScalarType> JointConstraintHelper<N> {
         }
     }
 
+    #[inline(always)]
     pub fn lock_linear<const LANES: usize>(
         &self,
         _params: &IntegrationParameters,
@@ -500,6 +502,7 @@ impl<N: ScalarType> JointConstraintHelper<N> {
 
     /// The limit is measured as the wrapped joint angle relative to the middle of the
     /// allowed range (see [`AngularLimitParams`]).
+    #[inline(always)]
     pub fn limit_angular<const LANES: usize>(
         &self,
         _params: &IntegrationParameters,
@@ -563,6 +566,7 @@ impl<N: ScalarType> JointConstraintHelper<N> {
         }
     }
 
+    #[inline(always)]
     pub fn motor_angular<const LANES: usize>(
         &self,
         joint_id: [JointIndex; LANES],
@@ -625,6 +629,7 @@ impl<N: ScalarType> JointConstraintHelper<N> {
         }
     }
 
+    #[inline(always)]
     pub fn lock_angular<const LANES: usize>(
         &self,
         _params: &IntegrationParameters,
@@ -722,6 +727,7 @@ impl<N: ScalarType> JointConstraintHelper<N> {
 
 impl JointConstraintHelper<Real> {
     #[cfg(feature = "dim3")]
+    #[inline(always)]
     pub fn limit_angular_coupled(
         &self,
         _params: &IntegrationParameters,

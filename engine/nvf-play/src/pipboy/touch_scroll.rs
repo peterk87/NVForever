@@ -26,12 +26,17 @@ impl Plugin for TouchPointerPlugin {
                 PreUpdate,
                 super::drive_pointer
                     .in_set(super::TouchPointerSet)
+                    .in_set(DrivePointerSet)
                     .after(crate::pad::device::automatic)
                     .after(crate::pad::pointer::follow)
                     .before(bevy::picking::PickingSystems::ProcessInput),
             );
+        nvf_assets::gate_set(app, PreUpdate, DrivePointerSet, super::pipboy_shown_or_was);
     }
 }
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct DrivePointerSet;
 
 /// One frame's real mouse intent. Observing it never consumes or clears hardware state.
 #[derive(Resource, Default)]

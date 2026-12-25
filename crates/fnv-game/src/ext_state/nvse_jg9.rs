@@ -1,8 +1,8 @@
 //! What `nvse_jg9` and the rules share: plain data, apart from the functions that work
 //! on it (#9648).
 
+use fnv_sim::form::FormMap;
 use fnv_sim::FormId;
-use std::collections::HashMap;
 
 /// A sound made for a file.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,16 +49,16 @@ pub struct Jg9State {
     pub holotape: Vec<HolotapeRequest>,
     /// Terminals whose menu items a script added or removed: what stands at each
     /// position (`crate::terminal::slots`).
-    pub terminal_slots: HashMap<FormId, Vec<Option<usize>>>,
+    pub terminal_slots: FormMap<Vec<Option<usize>>>,
     /// RefreshTerminalMenu: the engine reads the open menu's list again.
     pub refresh_terminal: bool,
     /// The audio markers' values as the engine read them from the plugins (`nvf-play`
     /// music.rs tells them once), and the marker whose music plays now.
-    pub markers: HashMap<FormId, MarkerValues>,
+    pub markers: FormMap<MarkerValues>,
     pub current_marker: Option<FormId>,
     /// The markers a script changed this session (AudioMarkerSet…), their values now;
     /// `markers_changed` until the engine's music takes them up.
-    pub marker_edits: HashMap<FormId, MarkerValues>,
+    pub marker_edits: FormMap<MarkerValues>,
     pub markers_changed: bool,
     /// Actors a script made jump (Jump), for the engine.
     pub jumps: Vec<FormId>,
@@ -76,8 +76,8 @@ pub struct Jg9State {
     /// looks through the third-person camera (false, first person, until the engine
     /// tells: the original answered the first person's FOV in the probe's save
     /// [observed 2026-11-10]).
-    pub run_speeds: HashMap<FormId, f32>,
-    pub spreads: HashMap<FormId, f32>,
+    pub run_speeds: FormMap<f32>,
+    pub spreads: FormMap<f32>,
     pub grenade_hold: f32,
     pub compass_hostile: [Option<u8>; 2],
     pub sky_colors: Option<[[f32; 3]; 10]>,

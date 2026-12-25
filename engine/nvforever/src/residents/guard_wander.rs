@@ -50,9 +50,9 @@ pub(super) struct Probe {
 }
 
 impl Probe {
-    pub(super) fn from_env(refs: &RefTable) -> Option<Self> {
+    pub(super) fn from_env(refs: impl FnOnce() -> &'static RefTable) -> Option<Self> {
         let value = std::env::var(ENV).ok()?;
-        let parsed = Self::parse(&value, refs);
+        let parsed = Self::parse(&value, refs());
         if parsed.is_none() {
             warn!("guard wander check: invalid {ENV}; expected actor[:seconds]");
         }

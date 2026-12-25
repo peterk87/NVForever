@@ -6,6 +6,7 @@
 //! reads the same value through one accessor (aggro radius, services, casino max
 //! winnings, encounter zone flags) it sees the change too.
 
+use fnv_sim::form::FormMap;
 use crate::traits::*;
 use fnv_game::casino::CasinoDef;
 use fnv_game::challenges::ChallengeDef;
@@ -14,11 +15,10 @@ use fnv_game::game::{Game, RunCtx};
 use crate::nvse::{field_number, record_value, F32, U32, U8};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
-use std::collections::HashMap;
 // The rules read these too (#9648).
 pub use fnv_game::live_reads::casino;
 // Its state is defined in `fnv_game::ext_state` (#9648).
-pub use fnv_game::ext_state::nvse_lutana::LutanaState;
+pub use fnv_game::ext_state::nvse_lutana::{ordered_recipe_ids, LutanaState, RecipeInputs};
 
 /// A challenge as it stands now: a script's changes, else the record's (CHAL).
 pub fn challenge<'a>(g: &'a Game, c: FormId) -> Option<&'a ChallengeDef> {
@@ -37,7 +37,7 @@ pub fn message_time(g: &Game) -> f64 {
 }
 
 /// The record copied into `map` on the first change, then changed there.
-fn copy_on_write<'a, T: Clone>(map: &'a mut HashMap<FormId, T>, from: Option<&T>, f: FormId) -> Option<&'a mut T> {
+fn copy_on_write<'a, T: Clone>(map: &'a mut FormMap<T>, from: Option<&T>, f: FormId) -> Option<&'a mut T> {
     match map.entry(f) {
         std::collections::hash_map::Entry::Occupied(e) => Some(e.into_mut()),
         std::collections::hash_map::Entry::Vacant(e) => Some(e.insert(from?.clone())),
@@ -405,8 +405,18 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 // [hypothesis: GetFormRecipeOutputs on null arg 0 returns ar_Null]
                 return Some(Ok(if is_outputs { XVal::Array(0) } else { list(g, std::iter::empty()) }));
             };
-            let mut ids: Vec<FormId> = g.data.recipes.keys().copied().collect();
-            ids.sort_by_key(|f| (std::cmp::Reverse(f.0 >> 24), f.0));
+            // The index covers authored recipes only. A script may add a new
+            // ingredient at any time, so fall back on any live recipe override.
+            let all;
+            let ids: &[FormId] = if g.use_script_cache() && g.other.lutana.recipes.is_empty() {
+                if g.recipe_inputs.as_ref().is_none_or(|i| !std::ptr::eq(i.source, g.data)) {
+                    g.recipe_inputs = Some(Box::new(RecipeInputs::new(g.data)));
+                }
+                g.recipe_inputs.as_ref().and_then(|i| i.by_item.get(&item)).map_or(&[], Vec::as_slice)
+            } else {
+                all = ordered_recipe_ids(g.data);
+                &all
+            };
             let using: Vec<&RecipeDef> = ids.iter().filter_map(|&id| recipe(g, id)).filter(|r| r.ingredients.iter().any(|e| e.0 == item) && cat.is_none_or(|c| r.listed_under(c))).collect();
             let out: Vec<FormId> = if !is_outputs {
                 using.iter().map(|r| r.form).collect()

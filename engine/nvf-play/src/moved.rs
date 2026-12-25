@@ -24,7 +24,8 @@ use bevy::math::Affine3A;
 use bevy::prelude::*;
 use fnv_sim::FormId;
 use fnv_world::transform::ref_rotation;
-use std::collections::{BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::BTreeSet;
 
 /// The reference pose (game space, scale included) baked into an entity's transform,
 /// when it is not the placement's.
@@ -95,28 +96,42 @@ fn follow(
     mut drawn: Drawn,
     all: Query<(Entity, &RefVisual), With<ChildOf>>,
     cells: Query<&Transform, CellParents>,
+    index: Option<Res<crate::visual_root_cache::VisualRootCache>>,
     mut found: Local<Found>,
 ) {
     let mut ids: BTreeSet<u32> = phys.moved_now.iter().copied().collect();
     ids.extend(script.rt.iter().flat_map(|rt| rt.game.turned.iter().map(|r| r.0)));
     ids.extend(repose.read().map(|m| m.form_id));
-    ids.extend(added.iter().map(|r| r.0).filter(|&id| sim.moved_pose(id).is_some() || sim.script_scale(id).is_some()));
+    if crate::visual_root_cache::may_have_additions(index.as_ref()) {
+        // Invalidate the cached entity list on the same pass over new visuals.
+        added.iter().for_each(|&RefVisual(id)| {
+            if sim.moved_pose(id).is_some() || sim.script_scale(id).is_some() {
+                ids.insert(id);
+            }
+            found.0.remove(&id);
+        });
+    }
     // Clutter drawn between physics steps, every frame while it moves and once after.
     ids.extend(phys.between.redraw.iter().copied());
-    for r in &added {
-        found.0.remove(&r.0);
-    }
     if ids.is_empty() {
         return;
     }
     let missing: BTreeSet<u32> = ids.iter().copied().filter(|id| !found.0.contains_key(id)).collect();
     if !missing.is_empty() {
-        for &id in &missing {
-            found.0.insert(id, Vec::new());
-        }
-        for (e, r) in &all {
-            if missing.contains(&r.0) {
-                found.0.entry(r.0).or_default().push(e);
+        if let Some(index) = &index {
+            // Not a walk over every drawn entity: while cells stream in, some moved
+            // reference appears in many frames.
+            for &id in &missing {
+                found.0.insert(id, index.entities(id).iter().copied().filter(|&e| all.contains(e)).collect());
+            }
+        } else {
+            for &id in &missing {
+                found.0.insert(id, Vec::new());
+            }
+            for (e, r) in &all {
+                if missing.contains(&r.0) {
+                    found.0.entry(r.0).or_default().push(e);
+                }
             }
         }
     }
@@ -179,6 +194,12 @@ mod tests {
     /// (the tick has cleared `Game::turned` by then, and physics moved nothing), once.
     #[test]
     fn a_console_move_moves_the_drawn_model_once() {
+        console_move(false);
+        console_move(true);
+    }
+
+    /// `indexed`: the entities are found by the shared index, as in the game.
+    fn console_move(indexed: bool) {
         use crate::sim::placed_ref;
         use fnv_sim::refs::PlacedRef;
         const BOX: u32 = 0x301;
@@ -188,6 +209,9 @@ mod tests {
         let sim = SimState::over_placed([PlacedRef { pos: at, ..placed_ref(BOX) }, PlacedRef { sig: *b"ACHR", pos: at, ..placed_ref(ACTOR) }]);
         let mut app = App::new();
         app.add_message::<crate::RefRepose>().insert_resource(sim).insert_resource(PhysState::default()).insert_resource(ScriptState::over_no_plugins()).add_systems(Update, follow);
+        if indexed {
+            crate::visual_root_cache::install(&mut app);
+        }
         let cell = app.world_mut().spawn((RenderCell::Interior(0x200), Transform::from_translation(origin))).id();
         // A mesh 5 units above the reference's origin.
         let shape = Affine3A::from_translation(Vec3::Z * 5.0);

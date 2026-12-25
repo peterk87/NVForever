@@ -3,7 +3,7 @@
 use crate::RefVisual;
 use bevy::ecs::{entity::EntityHashMap, lifecycle::HookContext, world::DeferredWorld};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 /// Every entity marked with a reference, including draw-only copies, lights and
 /// children. NIF consumers select roots from the live hierarchy and filters.
@@ -55,6 +55,14 @@ impl VisualRootCache {
     }
 }
 
+/// The insert hook borrows the cache mutably for *every* RefVisual, even
+/// when the same entity regains the same reference. The resource change
+/// tick and Added<RefVisual> use the calling system's last run. Removals
+/// can cause an extra scan. Standalone users without a cache always scan.
+pub(crate) fn may_have_additions(cache: Option<&Res<VisualRootCache>>) -> bool {
+    cache.is_none_or(|cache| cache.is_changed())
+}
+
 /// Activation and the NIF mirror can install this independently. Seed entities
 /// that already exist once, then track immutable `RefVisual` inserts and removals.
 pub fn install(app: &mut App) {
@@ -93,6 +101,35 @@ fn prune_removed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_skip_added_scans_when_the_insert_hook_was_quiet() {
+        #[derive(Resource, Default)]
+        struct Checks(Vec<(bool, usize)>);
+        fn check(cache: Option<Res<VisualRootCache>>, added: Query<(), Added<RefVisual>>, mut out: ResMut<Checks>) {
+            let scan = may_have_additions(cache.as_ref());
+            let count = added.iter().count();
+            assert!(scan || count == 0);
+            out.0.push((scan, count));
+        }
+
+        let mut app = App::new();
+        app.init_resource::<Checks>().add_systems(Update, check);
+        app.update(); // no cache
+        let root = app.world_mut().spawn(RefVisual(7)).id();
+        install(&mut app);
+        app.update();
+        app.update();
+        app.world_mut().spawn(RefVisual(7));
+        app.update(); // another visual for the same reference
+        app.world_mut().entity_mut(root).remove::<RefVisual>().insert(RefVisual(7));
+        app.update(); // same entity and reference, before pruning
+        app.world_mut().entity_mut(root).insert(RefVisual(8));
+        app.update(); // replacement is not an addition
+        app.update();
+        assert_eq!(app.world().resource::<Checks>().0,
+            [(true, 0), (true, 1), (false, 0), (true, 1), (true, 1), (true, 0), (false, 0)]);
+    }
 
     #[test]
     fn despawn_prunes_both_directions_in_the_same_update_without_a_ref_change() {

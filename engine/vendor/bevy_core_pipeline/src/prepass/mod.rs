@@ -27,6 +27,7 @@
 
 pub mod background_motion_vectors;
 pub mod node;
+pub mod nvf_late_draws;
 
 pub use background_motion_vectors::{
     BackgroundMotionVectorsBindGroup, BackgroundMotionVectorsPipelineId,
@@ -205,7 +206,7 @@ pub struct Opaque3dPrepass {
 ///
 /// A batch set is a set of batches that can be multi-drawn together, if
 /// multi-draw is in use.
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct OpaqueNoLightmap3dBatchSetKey {
     /// The ID of the GPU pipeline.
     pub pipeline: CachedRenderPipelineId,
@@ -225,6 +226,31 @@ pub struct OpaqueNoLightmap3dBatchSetKey {
     /// 0 if your items can be multi-drawn, or with a unique value if they
     /// can't.
     pub slabs: MeshSlabs,
+}
+
+impl PartialOrd for OpaqueNoLightmap3dBatchSetKey {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for OpaqueNoLightmap3dBatchSetKey {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        (
+            self.draw_function,
+            self.material_bind_group_index,
+            self.slabs.metadata_slab_id,
+            self.pipeline,
+            self.slabs,
+        )
+            .cmp(&(
+                other.draw_function,
+                other.material_bind_group_index,
+                other.slabs.metadata_slab_id,
+                other.pipeline,
+                other.slabs,
+            ))
+    }
 }
 
 impl PhaseItemBatchSetKey for OpaqueNoLightmap3dBatchSetKey {

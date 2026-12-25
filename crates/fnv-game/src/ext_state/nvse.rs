@@ -15,6 +15,7 @@ pub struct FieldOverrides {
     pub weapon_model_keys: std::collections::HashSet<(FormId, String)>,
     pub weapon_model_stamp_dirty: std::sync::atomic::AtomicBool,
     pub weapon_model_stamp_cache: std::sync::atomic::AtomicU64,
+    rev: u64,
     /// [`next_revision`] at the last insert or removal of a weapon-model key; 0 before any.
     pub weapon_model_rev: u64,
     /// The icon keys (`ICON/`, `ICO2/`) set, for [`Game::sync_world_icons`] (#9643).
@@ -92,6 +93,7 @@ impl Default for FieldOverrides {
             weapon_model_keys: std::collections::HashSet::new(),
             weapon_model_stamp_dirty: std::sync::atomic::AtomicBool::new(false),
             weapon_model_stamp_cache: std::sync::atomic::AtomicU64::new(0),
+            rev: 0,
             weapon_model_rev: 0,
             icon_keys: std::collections::HashSet::new(),
             icon_rev: 0,
@@ -102,6 +104,11 @@ impl Default for FieldOverrides {
 impl FieldOverrides {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline]
+    pub fn rev(&self) -> u64 {
+        self.rev
     }
 
     #[inline]
@@ -132,6 +139,7 @@ impl FieldOverrides {
             self.icon_rev = next_revision();
         }
         let prev = self.map.insert(k, v);
+        self.rev = self.rev.wrapping_add(1);
         if is_wm {
             self.weapon_model_stamp_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
             self.weapon_model_rev = next_revision();
@@ -141,9 +149,12 @@ impl FieldOverrides {
 
     pub fn remove(&mut self, k: &(FormId, String)) -> Option<XVal> {
         let prev = self.map.remove(k);
-        if prev.is_some() && Self::is_weapon_model_key(&k.1) {
-            self.weapon_model_keys.remove(k);
-            self.weapon_model_stamp_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        if prev.is_some() {
+            self.rev = self.rev.wrapping_add(1);
+            if Self::is_weapon_model_key(&k.1) {
+                self.weapon_model_keys.remove(k);
+                self.weapon_model_stamp_dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             self.weapon_model_rev = next_revision();
         }
         if self.icon_keys.remove(k) {
@@ -201,6 +212,35 @@ impl std::ops::Index<&(FormId, String)> for FieldOverrides {
 pub fn next_revision() -> u64 {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A menu typically enumerates two inventories by numeric index. Rebuild once per
+/// inventory revision, preserving positive counts and FormID order. Revisions are
+/// global across inventories. A clone retains its revision until either side mutates.
+/// Store no UI, equipment details or script-visible temporary references here.
+#[derive(Default)]
+pub struct InventoryOrder {
+    recent: [Option<(u64, Vec<FormId>)>; 2],
+}
+
+impl InventoryOrder {
+    pub fn get(&mut self, inv: &fnv_sim::Inventory, n: usize) -> Option<FormId> {
+        if n >= inv.len() {
+            return None;
+        }
+        let positive = || inv.iter().filter(|&(_, count)| count > 0).map(|(id, _)| id);
+        if !crate::game::nvf_script_cache() {
+            return positive().nth(n);
+        }
+        let rev = inv.revision();
+        if let Some(pos) = self.recent.iter().position(|slot| slot.as_ref().is_some_and(|(key, _)| *key == rev)) {
+            self.recent.swap(0, pos);
+        } else {
+            self.recent.swap(0, 1);
+            self.recent[0] = Some((rev, positive().collect()));
+        }
+        self.recent[0].as_ref()?.1.get(n).copied()
+    }
 }
 
 impl Game<'_> {

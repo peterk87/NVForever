@@ -178,6 +178,15 @@ pub struct SlabAllocatorSettings {
     ///
     /// The default value is 1.5.
     pub growth_factor: f64,
+
+    /// NVForever: minimum byte size jumped to when a vertex or index general
+    /// slab grows for the first time (`0` disables the floor).
+    ///
+    /// Keeps single-mesh or specialized layouts small at `min_slab_size`, while
+    /// jumping hot world/terrain/LOD/actor vertex and index slabs directly to a
+    /// large resident size on high-VRAM GPUs to eliminate repeated mid-play
+    /// reallocations and GPU-to-GPU slab copies.
+    pub first_growth_min_size: u64,
 }
 
 impl Default for SlabAllocatorSettings {
@@ -191,6 +200,7 @@ impl Default for SlabAllocatorSettings {
             large_threshold: 1024 * 1024 * 256,
             // 1.5× growth
             growth_factor: 1.5,
+            first_growth_min_size: 0,
         }
     }
 }
@@ -496,14 +506,28 @@ where
         // buffer for a slab we're about to throw away.
         self.allocator.free_empty_slabs(self.empty_slabs.drain());
 
+        // NVForever: batch all slab-resize GPU copies into a single command
+        // encoder and queue submission instead of one submit per grown slab.
+        let mut copy_encoder: Option<wgpu::CommandEncoder> = None;
+        let mut old_buffers: Vec<Buffer> = Vec::new();
         for (slab_id, slab_to_grow) in self.slabs_to_reallocate.drain() {
             // The slab may have been freed just above.
             if !self.allocator.slabs.contains_key(&slab_id) {
                 continue;
             }
-            self.allocator
-                .reallocate_slab(render_device, render_queue, slab_id, slab_to_grow);
+            self.allocator.reallocate_slab(
+                render_device,
+                &mut copy_encoder,
+                &mut old_buffers,
+                slab_id,
+                slab_to_grow,
+            );
         }
+        if let Some(encoder) = copy_encoder {
+            let command_buffer = encoder.finish();
+            render_queue.submit([command_buffer]);
+        }
+        drop(old_buffers);
     }
 }
 
@@ -936,7 +960,8 @@ where
     fn reallocate_slab(
         &mut self,
         render_device: &RenderDevice,
-        render_queue: &RenderQueue,
+        copy_encoder: &mut Option<wgpu::CommandEncoder>,
+        old_buffers: &mut Vec<Buffer>,
         slab_id: SlabId<I>,
         slab_to_grow: SlabToReallocate,
     ) {
@@ -977,9 +1002,11 @@ where
 
         let Some(old_buffer) = old_buffer else { return };
 
-        // In order to do buffer copies, we need a command encoder.
-        let mut encoder = render_device.create_command_encoder(&CommandEncoderDescriptor {
-            label: Some(&*format!("{} slab resize encoder", I::label())),
+        // In order to do buffer copies, we share one command encoder per commit.
+        let encoder = copy_encoder.get_or_insert_with(|| {
+            render_device.create_command_encoder(&CommandEncoderDescriptor {
+                label: Some(&*format!("{} slab resize encoder", I::label())),
+            })
         });
 
         // Copy the data from the old buffer into the new one.
@@ -990,9 +1017,7 @@ where
             0,
             slab_to_grow.old_slot_capacity as u64 * slab.element_layout.slot_size(),
         );
-
-        let command_buffer = encoder.finish();
-        render_queue.submit([command_buffer]);
+        old_buffers.push(old_buffer);
     }
 
     /// Records the location of the given newly-allocated data in the
@@ -1225,19 +1250,54 @@ where
             return SlabGrowthResult::NoGrowthNeeded;
         }
 
+        let max_slots = (settings.max_slab_size / self.element_layout.slot_size()) as u32;
+        if new_size_in_slots > max_slots {
+            return SlabGrowthResult::CantGrow;
+        }
+
+        let mut target_slot_capacity = self.current_slot_capacity;
+
+        // NVForever: when a hot vertex or index slab grows for the first time,
+        // jump directly to `first_growth_min_size` so large-VRAM GPUs avoid a
+        // chain of 1.5x reallocations and GPU-to-GPU buffer copies.
+        if settings.first_growth_min_size > 0
+            && self
+                .element_layout
+                .buffer_usages()
+                .intersects(BufferUsages::VERTEX | BufferUsages::INDEX)
+        {
+            static LIMIT_MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+            let limit = *LIMIT_MB.get_or_init(|| {
+                nvf_mesh_limit_mb(std::env::var("NVF_MESH_SLIM_MB").ok().as_deref().or(Some("112")))
+            });
+            let floor = nvf_mesh_first_size(
+                settings.first_growth_min_size,
+                self.element_layout.buffer_usages(),
+                self.element_layout.size(),
+                limit,
+            );
+            let floor_slots =
+                (floor.div_ceil(self.element_layout.slot_size()) as u32).min(max_slots);
+            if floor_slots > target_slot_capacity {
+                target_slot_capacity = floor_slots;
+            }
+        }
+
         // Try to grow in increments of `SlabAllocatorSettings::growth_factor`
         // until we're big enough.
-        while self.current_slot_capacity < new_size_in_slots {
+        while target_slot_capacity < new_size_in_slots {
             let new_slab_slot_capacity =
-                ((self.current_slot_capacity as f64 * settings.growth_factor).ceil() as u32)
-                    .min((settings.max_slab_size / self.element_layout.slot_size()) as u32);
-            if new_slab_slot_capacity == self.current_slot_capacity {
+                ((target_slot_capacity as f64 * settings.growth_factor).ceil() as u32)
+                    .min(max_slots);
+            if new_slab_slot_capacity == target_slot_capacity {
                 // The slab is full.
                 return SlabGrowthResult::CantGrow;
             }
 
-            self.current_slot_capacity = new_slab_slot_capacity;
+            target_slot_capacity = new_slab_slot_capacity;
         }
+
+        self.current_slot_capacity = target_slot_capacity;
 
         // Tell our caller what we did.
         SlabGrowthResult::NeededGrowth(SlabToReallocate {
@@ -1248,6 +1308,30 @@ where
     /// Returns true if this slab is empty.
     fn is_empty(&self) -> bool {
         self.resident_allocations.is_empty() && self.pending_allocations.is_empty()
+    }
+}
+
+// NVForever: the 32-bit index and 72-byte vertex buffers occupied much less
+// than the two busiest layouts on the exterior drives. Give just
+// those two a lower first step. A later growth still doubles as usual.
+fn nvf_mesh_limit_mb(value: Option<&str>) -> Option<u64> {
+    value
+        .and_then(|s| s.trim().parse().ok())
+        .filter(|v| (96..=256).contains(v))
+}
+
+fn nvf_mesh_first_size(
+    usual: u64,
+    usage: BufferUsages,
+    stride: u64,
+    limit_mb: Option<u64>,
+) -> u64 {
+    if (usage == BufferUsages::INDEX && stride == 4)
+        || (usage == BufferUsages::VERTEX && stride == 72)
+    {
+        limit_mb.map_or(usual, |mb| usual.min(mb << 20))
+    } else {
+        usual
     }
 }
 
@@ -1268,6 +1352,27 @@ fn buffer_usages_to_str(buffer_usages: BufferUsages) -> &'static str {
 mod tests {
     use super::*;
     use crate::test_utils::create_dummy_device;
+
+    #[test]
+    fn nvf_mesh_limit_only_lowers_the_two_selected_first_steps() {
+        let limit = nvf_mesh_limit_mb(Some(" 112 "));
+        assert_eq!(limit, Some(112));
+        for value in [None, Some("95"), Some("257"), Some("0"), Some("112MiB")] {
+            assert_eq!(nvf_mesh_limit_mb(value), None);
+        }
+        let v = BufferUsages::VERTEX;
+        let i = BufferUsages::INDEX;
+        for (usage, stride) in [(i, 4), (v, 72)] {
+            let first = |size: u64, mb| nvf_mesh_first_size(size << 20, usage, stride, mb);
+            assert_eq!(first(192, None), 192 << 20);
+            assert_eq!(first(192, limit), 112 << 20);
+            assert_eq!(first(96, limit), 96 << 20);
+            assert_eq!(first(0, limit), 0);
+        }
+        for (usage, stride) in [(v, 48), (v, 56), (v, 64), (i, 2), (v, 4), (BufferUsages::STORAGE, 72)] {
+            assert_eq!(nvf_mesh_first_size(192 << 20, usage, stride, limit), 192 << 20);
+        }
+    }
 
     /// A [`SlabItem`] for tests, keyed by a plain integer.
     struct TestItem;
@@ -1308,6 +1413,7 @@ mod tests {
             max_slab_size: 4096,
             large_threshold: 4096,
             growth_factor: 1.5,
+            first_growth_min_size: 0,
         }
     }
 

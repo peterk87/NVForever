@@ -941,7 +941,7 @@ fn snapshots_round_trip() {
     assert!(older.terminals.is_empty() && older.grudges.is_empty() && older.object_groups.is_empty());
     g.frames(90);
     h.frames(90);
-    assert_eq!(g.quests, h.quests);
+    assert_eq!(g.quests.to_map(), h.quests.to_map());
     assert_eq!(g.instances, h.instances);
 }
 
@@ -991,7 +991,7 @@ fn coop_players_round_trip_apart_from_the_player() {
     assert!(!h.extra.get(&FormId::PLAYER_REF).is_some_and(|e| e.dead || e.av_damage.contains_key(&health)));
     assert_ne!(h.world.peek(FormId::PLAYER_REF).unwrap().pos, [10.0, 20.0, 30.0]);
     // The quests are saved once, not per player.
-    assert_eq!(h.quests, g.quests);
+    assert_eq!(h.quests.to_map(), g.quests.to_map());
     assert_eq!(text.matches("\"quests\"").count(), 1);
     // A snapshot naming one slot twice is refused.
     let mut twice = back.clone();
@@ -1162,7 +1162,7 @@ fn a_save_made_with_another_load_order_drops_the_missing_plugins_forms() {
     let mut h = fnv_extender::restore(&f.data, world, g.cfg, &back).unwrap();
     g.frames(30);
     h.frames(30);
-    assert_eq!(g.quests, h.quests);
+    assert_eq!(g.quests.to_map(), h.quests.to_map());
     assert_eq!(g.instances, h.instances);
 }
 
@@ -4032,7 +4032,7 @@ endif";
 let a := Call TestMaker 0", Default::default()).expect("compiles");
     let mut old = g.snapshot();
     assert_eq!(old.lambdas.len(), 1);
-    number(&mut old.lambdas[0].lambda, 0);
+    number(std::sync::Arc::make_mut(&mut old.lambdas[0].lambda), 0);
     assert_eq!(load_and_run(&old), (4_105_010.0, 4), "k + 100 runs its own code under a new name");
 
     // A plugin edited since the save: lambda 0 of TestMaker was k * 2 then.
@@ -4040,10 +4040,10 @@ let a := Call TestMaker 0", Default::default()).expect("compiles");
     g.run_source(src, Default::default()).expect("compiles");
     let mut edited = g.snapshot();
     // Only TestMaker has a lambda 1.
-    let j = edited.lambdas.iter().position(|l| matches!(l.lambda, fnv_script::ir::XExpr::Lambda { index: 1, .. })).unwrap();
-    let i = edited.lambdas.iter().position(|l| matches!(l.lambda, fnv_script::ir::XExpr::Lambda { index: 0, .. }) && l.unit == edited.lambdas[j].unit).unwrap();
+    let j = edited.lambdas.iter().position(|l| matches!(*l.lambda, fnv_script::ir::XExpr::Lambda { index: 1, .. })).unwrap();
+    let i = edited.lambdas.iter().position(|l| matches!(*l.lambda, fnv_script::ir::XExpr::Lambda { index: 0, .. }) && l.unit == edited.lambdas[j].unit).unwrap();
     edited.lambdas[i].lambda = edited.lambdas[j].lambda.clone();
-    number(&mut edited.lambdas[i].lambda, 0);
+    number(std::sync::Arc::make_mut(&mut edited.lambdas[i].lambda), 0);
     assert_eq!(load_and_run(&edited), (4_105_010.0, 4), "the current k + 100 runs, not the saved code");
 
     // The same code keeps its name (a_function_makes_the_same_lambda_every_call).

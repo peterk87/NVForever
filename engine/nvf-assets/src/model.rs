@@ -31,7 +31,7 @@ use bevy::prelude::*;
 use fnv_nif::anim::{geom_morphers, sequences, transform_track, value_track, BoolTrack, Channel, GeomMorpher, TransformTrack, ValueTrack};
 use fnv_nif::scene::{scene_objects, segment_triangles, Decoded, SceneObject};
 use fnv_nif::{NifFile, Struct};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub use fnv_world::alt_textures::AltTexture;
@@ -75,6 +75,11 @@ pub struct PreparedShape {
     /// The number of its block in the file, the same in every variant of the model
     /// ([`geometry`]).
     pub block: u32,
+    /// [engine choice] The mesh's bounds, worked out where the model is prepared (a
+    /// worker), so a placed shape spawns with its `Aabb`: Bevy's `calculate_bounds`
+    /// otherwise walks the new mesh's vertices on the main thread and inserts it later,
+    /// one more archetype move per shape. `None`: left to Bevy.
+    pub aabb: Option<bevy::camera::primitives::Aabb>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1038,8 +1043,14 @@ pub type MeshAndMaterial = (Handle<Mesh>, Handle<NifMaterial>);
 #[derive(Resource, Default)]
 pub struct ModelCache {
     map: HashMap<String, Option<Arc<PreparedModel>>>,
+    /// Only handles held inside immutable cached models. Shared pointer counts
+    /// from outside the cache are still read afresh by model_in_use. Invalidate
+    /// on put (including replacement) and on any model removed by release.
+    sweep_meshes: Option<bevy::platform::collections::HashMap<usize, usize>>,
     /// The particle systems of files by archive path (`particles.rs`).
     pub(crate) particles: HashMap<String, Option<Arc<crate::particles::PreparedParticles>>>,
+    /// Those files being read on the read pool ([`ModelCtx::particles_ahead`]).
+    pub(crate) particle_reads: HashMap<String, Task<Result<crate::particles::ParticleFile, String>>>,
     /// The meshes of morphing shapes (`morph.rs`), rewritten every frame.
     pub morphs: crate::morph::MorphMeshes,
     /// The colour of the light inside files by archive path (`model_light.rs`).
@@ -1099,7 +1110,7 @@ impl ModelCache {
         if self.tickets.is_empty() {
             return 0;
         }
-        let kept: std::collections::HashSet<&str> = kept.into_iter().map(|k| k.key.as_str()).collect();
+        let kept: bevy::platform::collections::HashSet<&str> = kept.into_iter().map(|k| k.key.as_str()).collect();
         let mut n = 0;
         for k in gone {
             if kept.contains(k.key.as_str()) {
@@ -1134,9 +1145,16 @@ impl ModelCache {
     /// time (`crate::release`); the number dropped.
     pub fn release(&mut self, s: &mut crate::release::ModelSweeps, hints: &mut crate::release::ImageHints, materials: &Assets<NifMaterial>, now: f64, keep: crate::release::KeepLimits) -> usize {
         use crate::release::held_beyond;
-        let copies = self.mesh_copies();
-        let entries = self.map.iter().filter_map(|(k, m)| m.as_ref().map(|m| (k.clone(), model_in_use(m, &copies))));
-        let drop = s.models.sweep_timed(now, entries.collect::<Vec<_>>(), keep.secs, keep.max, |_| None);
+        let copies = self.sweep_meshes.take().unwrap_or_else(|| self.mesh_copies());
+        // The model map supplies each idle key exactly once.
+        let entries = self.map.iter().filter_map(|(k, m)| {
+            let m = m.as_ref()?;
+            (!model_in_use(m, &copies)).then_some(k)
+        });
+        let drop = s.models.sweep_idle(now, entries, keep.secs, keep.max);
+        if drop.is_empty() {
+            self.sweep_meshes = Some(copies);
+        }
         for (k, since) in &drop {
             self.forget_geometry(k);
             if let Some(Some(m)) = self.map.remove(k) {
@@ -1205,14 +1223,16 @@ impl ModelCache {
 /// of a shared mesh cannot be told apart by variant, so every variant sharing it stays
 /// while it is drawn (they go together once nothing draws it); materials and skins are
 /// never shared and count per entry as before.
-fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &HashMap<usize, usize>) -> bool {
+fn model_in_use(m: &Arc<PreparedModel>, mesh_copies: &bevy::platform::collections::HashMap<usize, usize>) -> bool {
     if Arc::strong_count(m) > 1 {
         return true;
     }
     let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
     for mesh in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
         if let Handle::Strong(a) = mesh {
-            if Arc::strong_count(a) > mesh_copies.get(&(Arc::as_ptr(a) as usize)).copied().unwrap_or(0) {
+            // The model being checked owns at least this handle.
+            let owners = Arc::strong_count(a);
+            if owners > 1 && owners > mesh_copies.get(&(Arc::as_ptr(a) as usize)).copied().unwrap_or(0) {
                 return true;
             }
         }
@@ -1334,6 +1354,7 @@ impl ModelCache {
         if m.is_some() && !drawn.is_empty() {
             self.geometry.entry(path_of_key(&key).to_string()).or_default().insert(key.clone(), drawn);
         }
+        self.sweep_meshes = None;
         self.map.insert(key, m);
     }
 
@@ -1369,8 +1390,9 @@ impl ModelCache {
 
     /// The copies of each mesh handle the cached models hold, all entries told, by the
     /// handle's shared pointer (as `release::Holders` tells them): for [`model_in_use`].
-    fn mesh_copies(&self) -> HashMap<usize, usize> {
-        let mut out = HashMap::new();
+    fn mesh_copies(&self) -> bevy::platform::collections::HashMap<usize, usize> {
+        // A reserve estimate only. Models often have several shapes.
+        let mut out = bevy::platform::collections::HashMap::with_capacity(self.map.len().saturating_mul(3));
         for m in self.map.values().flatten() {
             let rig = m.rig.iter().flat_map(|r| &r.shapes).map(|s| &s.mesh);
             for h in m.shapes.iter().map(|s| &s.mesh).chain(rig) {
@@ -1611,7 +1633,7 @@ const COPLANAR_CELL: f32 = 128.0;
 /// touching more than [`MAX_CELLS`] cells is kept once, by plane alone.
 #[derive(Default)]
 struct CoplanarTriangles {
-    cells: HashMap<(PlaneKey, [i32; 3]), Vec<Extent>>,
+    cells: HashMap<PlaneKey, PlaneCells>,
     large: HashMap<PlaneKey, Vec<Extent>>,
 }
 
@@ -1637,31 +1659,76 @@ fn extents_overlap(a: Extent, b: Extent) -> bool {
     o.min_element() > -0.01 && [o.x, o.y, o.z].iter().filter(|&&v| v > 0.5).count() >= 2
 }
 
+/// Small triangles on one plane. Most planes have only one or a handful.
+/// Keep dense floors and walls indexed by cell, as before.
+enum PlaneCells {
+    One(Extent),
+    Few(Vec<Extent>),
+    Grid(Box<HashMap<[i32; 3], Vec<Extent>>>),
+}
+
+impl PlaneCells {
+    fn insert(&mut self, e: Extent) {
+        match self {
+            Self::One(first) => *self = Self::Few(vec![*first, e]),
+            Self::Few(v) if v.len() < 32 => v.push(e),
+            Self::Few(v) => {
+                let mut grid = Box::new(HashMap::new());
+                for &extent in v.iter().chain(std::iter::once(&e)) {
+                    Self::file(&mut grid, extent);
+                }
+                *self = Self::Grid(grid);
+            }
+            Self::Grid(grid) => Self::file(grid, e),
+        }
+    }
+
+    fn file(grid: &mut HashMap<[i32; 3], Vec<Extent>>, e: Extent) {
+        if let Some(cells) = coplanar_cells(e.0, e.1) {
+            for c in cells {
+                grid.entry(c).or_default().push(e);
+            }
+        }
+    }
+
+    fn overlaps(&self, e: Extent) -> bool {
+        // Overlap tolerates a 0.01 gap. Two small extents just across a cell
+        // boundary still need a common cell. Large queries see the whole plane.
+        let hit = |x: Extent| {
+            extents_overlap(e, x)
+                && ((e.0.max(x.0) / COPLANAR_CELL).floor().as_ivec3().cmple((e.1.min(x.1) / COPLANAR_CELL).floor().as_ivec3()).all()
+                    || coplanar_cells(e.0, e.1).is_none())
+        };
+        match self {
+            Self::One(x) => hit(*x),
+            Self::Few(v) => v.iter().copied().any(hit),
+            Self::Grid(grid) => {
+                let any = |v: &Vec<Extent>| v.iter().any(|&x| extents_overlap(e, x));
+                match coplanar_cells(e.0, e.1) {
+                    Some(mut cells) => cells.any(|c| grid.get(&c).is_some_and(any)),
+                    None => grid.values().any(any),
+                }
+            }
+        }
+    }
+}
+
 impl CoplanarTriangles {
     /// Whether `tri` lies on a triangle taken before: the same plane and extents that
     /// overlap ([`extents_overlap`]).
     fn overlaps(&self, tri: &PlaneTriangle) -> bool {
         let e = (tri.min, tri.max);
-        let hit = |list: Option<&Vec<Extent>>| list.is_some_and(|l| l.iter().any(|&x| extents_overlap(e, x)));
-        if hit(self.large.get(&tri.plane)) {
-            return true;
-        }
-        match coplanar_cells(tri.min, tri.max) {
-            Some(mut cells) => cells.any(|cell| hit(self.cells.get(&(tri.plane, cell)))),
-            // A large triangle: against every filed one of its plane.
-            None => self.cells.iter().any(|((plane, _), l)| *plane == tri.plane && l.iter().any(|&x| extents_overlap(e, x))),
-        }
+        self.large.get(&tri.plane).is_some_and(|v| v.iter().any(|&x| extents_overlap(e, x)))
+            || self.cells.get(&tri.plane).is_some_and(|plane| plane.overlaps(e))
     }
 
     fn extend(&mut self, tris: Vec<PlaneTriangle>) {
         for t in tris {
-            match coplanar_cells(t.min, t.max) {
-                Some(cells) => {
-                    for cell in cells {
-                        self.cells.entry((t.plane, cell)).or_default().push((t.min, t.max));
-                    }
-                }
-                None => self.large.entry(t.plane).or_default().push((t.min, t.max)),
+            let e = (t.min, t.max);
+            if coplanar_cells(t.min, t.max).is_some() {
+                self.cells.entry(t.plane).and_modify(|plane| plane.insert(e)).or_insert(PlaneCells::One(e));
+            } else {
+                self.large.entry(t.plane).or_default().push(e);
             }
         }
     }
@@ -1779,6 +1846,7 @@ impl ModelCtx<'_> {
     }
 
     /// The prepared model at `path` (loaded on first use).
+    #[track_caller]
     pub fn model(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load(path, false)
     }
@@ -1824,6 +1892,7 @@ impl ModelCtx<'_> {
 
     /// Like [`Self::model`], also keeping a CPU copy of every shape's mesh (for code that
     /// derives new meshes from it later). Cached apart from the copy without CPU meshes.
+    #[track_caller]
     pub fn model_with_cpu(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load(path, true)
     }
@@ -1842,8 +1911,45 @@ impl ModelCtx<'_> {
             return Some(self.take_in(key, f));
         }
         if !self.cache.fetching.contains_key(&key) {
-            self.fetch(key, path, true, Vec::new(), &mut None, ReadPriority::default());
+            self.fetch(key, path, true, false, Vec::new(), &mut None, ReadPriority::default());
         }
+        None
+    }
+
+    /// [`Self::model_swapped`] (third person) without preparing on this thread: the model
+    /// (`Some(None)` when it fails) once prepared, else `None` while a worker thread
+    /// prepares it (asked for here the first time). A dropped item's model read and its
+    /// textures decoded on the main thread cost a 64 ms frame (round 10).
+    pub fn model_swapped_ready(&mut self, path: &str, swaps: &[AltTexture]) -> Option<Option<Arc<PreparedModel>>> {
+        self.model_view_ready(path, false, swaps)
+    }
+
+    /// [`Self::model_swapped_ready`] for either view, as [`Self::model_swapped`] takes it.
+    pub fn model_view_ready(&mut self, path: &str, first_person: bool, swaps: &[AltTexture]) -> Option<Option<Arc<PreparedModel>>> {
+        self.model_view_ready_at(path, first_person, swaps, ReadPriority::default())
+    }
+
+    /// [`Self::model_view_ready`], asked for at `priority`; one still waiting for a worker
+    /// is moved up to `priority` if it comes first.
+    pub fn model_view_ready_at(&mut self, path: &str, first_person: bool, swaps: &[AltTexture], priority: ReadPriority) -> Option<Option<Arc<PreparedModel>>> {
+        let path = fnv_vfs::normalize(path);
+        let key = model_key(&path, false, first_person, swaps);
+        if let Some(m) = self.cache.map.get(&key) {
+            return Some(m.clone());
+        }
+        if let Some(f) = self.cache.fetched.remove(&key) {
+            return Some(self.take_in(key, f));
+        }
+        if self.cache.fetching.contains_key(&key) {
+            if let Some((ticket, last)) = self.cache.tickets.get_mut(&key) {
+                if priority.before(*last) {
+                    ticket.raise(priority);
+                    *last = priority;
+                }
+            }
+            return None;
+        }
+        self.fetch(key, path, false, first_person, swaps.to_vec(), &mut None, priority);
         None
     }
 
@@ -1854,12 +1960,13 @@ impl ModelCtx<'_> {
         let key = model_key(&path, true, false, &[]);
         let c = &self.cache;
         if !(c.map.contains_key(&key) || c.fetched.contains_key(&key) || c.fetching.contains_key(&key)) {
-            self.fetch(key, path, true, Vec::new(), &mut None, ReadPriority::default());
+            self.fetch(key, path, true, false, Vec::new(), &mut None, ReadPriority::default());
         }
     }
 
     /// Like [`Self::model`], drawn with the first-person form of each texture that has
     /// one (`crate::texture::first_person_texture`): the weapon in the arms rig's hands.
+    #[track_caller]
     pub fn model_first_person(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load_as(path, Asked { first_person: true, ..default() })
     }
@@ -1867,25 +1974,30 @@ impl ModelCtx<'_> {
     /// Like [`Self::model`] (or [`Self::model_first_person`]), with a record's alternate
     /// textures on the shapes they name (`fnv_world::alt_textures`; texture-swaps.md):
     /// a copy of the model of its own, cached by the list. No list: the plain model.
+    #[track_caller]
     pub fn model_swapped(&mut self, path: &str, first_person: bool, swaps: &[AltTexture]) -> Option<Arc<PreparedModel>> {
         self.load_as(path, Asked { first_person, swaps, ..default() })
     }
 
+    #[track_caller]
     fn load(&mut self, path: &str, keep_cpu: bool) -> Option<Arc<PreparedModel>> {
         self.load_as(path, Asked { keep_cpu, ..default() })
     }
 
     /// [design] Close-up overlays have their own near camera, far from the player
     /// camera that drives streaming. Pin their textures at the configured floor.
+    #[track_caller]
     pub fn model_pinned(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load_as(path, Asked { overlay: true, ..default() })
     }
 
     /// Like [`Self::model_pinned`], retaining CPU meshes for the monitor screen.
+    #[track_caller]
     pub fn model_with_cpu_pinned(&mut self, path: &str) -> Option<Arc<PreparedModel>> {
         self.load_as(path, Asked { overlay: true, keep_cpu: true, ..default() })
     }
 
+    #[track_caller]
     fn load_as(&mut self, path: &str, asked: Asked<'_>) -> Option<Arc<PreparedModel>> {
         let path = fnv_vfs::normalize(path);
         let key = asked.cache_key(&path);
@@ -1907,7 +2019,11 @@ impl ModelCtx<'_> {
             }
         }
         let mut share = self.cache.shared_geometry(&path);
-        let m = match self.prepare(&path, asked, &mut share) {
+        let caller = std::panic::Location::caller();
+        let started = std::time::Instant::now();
+        let prepared = self.prepare(&path, asked, &mut share);
+        note_main_thread_prepare(&path, caller, started.elapsed());
+        let m = match prepared {
             Ok(m) => Some(Arc::new(m)),
             Err(e) => {
                 crate::guard::failed(&mut self.cache.failures, "model", format!("{key}: {e}"));
@@ -1935,7 +2051,7 @@ impl ModelCtx<'_> {
             if self.cache.fetching.contains_key(&key) || self.cache.fetched.contains_key(&key) {
                 continue;
             }
-            self.fetch(key, path, false, swaps.to_vec(), &mut shared, ReadPriority::default());
+            self.fetch(key, path, false, false, swaps.to_vec(), &mut shared, ReadPriority::default());
         }
         ready
     }
@@ -1976,7 +2092,7 @@ impl ModelCtx<'_> {
             if self.cache.fetched.contains_key(&k.key) {
                 continue;
             }
-            self.fetch(k.key.clone(), k.path.clone(), false, k.swaps.clone(), &mut shared, priority.unwrap_or_default());
+            self.fetch(k.key.clone(), k.path.clone(), false, false, k.swaps.clone(), &mut shared, priority.unwrap_or_default());
         }
         ready
     }
@@ -1996,7 +2112,8 @@ impl ModelCtx<'_> {
     /// by [`Self::take_fetched`]. `shared`: the texture list and handle providers, made
     /// on the first call and reused for the rest of a batch. `priority`: its turn on the read
     /// pool (`crate::read_pool`).
-    fn fetch(&mut self, key: String, path: String, keep_cpu: bool, swaps: Vec<AltTexture>, shared: &mut Option<(Arc<TextureSnapshot>, Providers)>, priority: ReadPriority) {
+    #[allow(clippy::too_many_arguments)]
+    fn fetch(&mut self, key: String, path: String, keep_cpu: bool, first_person: bool, swaps: Vec<AltTexture>, shared: &mut Option<(Arc<TextureSnapshot>, Providers)>, priority: ReadPriority) {
         if shared.is_none() {
             let providers = Providers {
                 meshes: self.meshes.get_handle_provider(),
@@ -2013,7 +2130,7 @@ impl ModelCtx<'_> {
         let mut share = self.cache.shared_geometry(&path);
         let asked = std::time::Instant::now();
         let (task, ticket) = crate::read_pool::spawn_at(priority, async move {
-            let m = prepare_into(&mut sink, &path, Asked { keep_cpu, swaps: &swaps, ..default() }, &mut share);
+            let m = prepare_into(&mut sink, &path, Asked { keep_cpu, first_person, swaps: &swaps, ..default() }, &mut share);
             crate::read_pool::record_ready(asked);
             (m, sink.out, share.drawn)
         });
@@ -2096,7 +2213,7 @@ impl ModelCtx<'_> {
         if let Some(s) = self.cache.snapshot.as_ref().filter(|(g, _)| *g == generation).and_then(|(_, w)| w.upgrade()) {
             return s;
         }
-        let s = Arc::new(self.textures.snapshot(&self.images));
+        let s = Arc::new(self.textures.snapshot_shared(&self.images));
         self.cache.snapshot = Some((generation, Arc::downgrade(&s)));
         s
     }
@@ -2713,6 +2830,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             }
             _ => None,
         };
+        let aabb = bevy::camera::primitives::MeshAabb::get_aabb(&mesh);
         // The finished mesh, or a cached sibling's with the same geometry (`SharedGeometry`);
         // a morphing mesh is always the variant's own.
         let shareable = morph.is_none() && managed_morph.is_none();
@@ -2757,6 +2875,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
             },
             missing_diffuse,
             block: o.block as u32,
+            aabb,
         });
         out.triangles += tris;
     }
@@ -3021,6 +3140,50 @@ mod tests {
         assert_eq!(plane_triangles(&quad(21.6, false), Affine3A::IDENTITY).iter().filter(|tri| large_first.overlaps(tri)).count(), 2, "a small panel on a large one");
     }
 
+    /// Triangles at random on a few planes, few and many to a plane: found where the index
+    /// of every cell of every plane found them, gaps at a cell's edge with them.
+    #[test]
+    fn the_index_by_plane_finds_what_the_index_by_cell_found() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut below = move |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 33) % n
+        };
+        let (mut hits, mut misses, mut grids) = (0, 0, 0);
+        for round in 0..40 {
+            let planes = [1, 3, 40][round % 3];
+            let mut index = CoplanarTriangles::default();
+            let mut cells: HashMap<(PlaneKey, [i32; 3]), Vec<Extent>> = HashMap::new();
+            let mut large: Vec<(PlaneKey, Extent)> = Vec::new();
+            for _ in 0..200 {
+                let size = if below(8) == 0 { 40.0 } else { 1.5 } * COPLANAR_CELL;
+                // Corners near the cells' edges too, some a hair to either side of one.
+                let at = Vec3::new(below(12) as f32, below(12) as f32, 0.0) * 0.5 * COPLANAR_CELL + Vec3::new(below(3) as f32 - 1.0, 0.0, below(3) as f32 - 1.0) * 0.004;
+                let min = at;
+                let max = at + Vec3::new(below(100) as f32 / 100.0 * size, below(100) as f32 / 100.0 * size, 0.0);
+                let tri = PlaneTriangle { plane: [below(planes) as i32, 0, 0, 0], min, max };
+                let e = (min, max);
+                let over = |x: &Extent| extents_overlap(e, *x);
+                let before = large.iter().any(|(p, x)| *p == tri.plane && over(x))
+                    || match coplanar_cells(min, max) {
+                        Some(mut c) => c.any(|c| cells.get(&(tri.plane, c)).is_some_and(|l| l.iter().any(over))),
+                        None => cells.iter().any(|((p, _), l)| *p == tri.plane && l.iter().any(over)),
+                    };
+                assert_eq!(index.overlaps(&tri), before, "{tri:?}");
+                if before { hits += 1 } else { misses += 1 }
+                match coplanar_cells(min, max) {
+                    Some(c) => c.for_each(|c| cells.entry((tri.plane, c)).or_default().push(e)),
+                    None => large.push((tri.plane, e)),
+                }
+                index.extend(vec![tri]);
+            }
+            grids += index.cells.values().filter(|c| matches!(c, PlaneCells::Grid(_))).count();
+        }
+        assert!(hits > 200 && misses > 200 && grids > 5, "{hits} found, {misses} not, {grids} planes by cell");
+    }
+
     /// Only opaque and alpha-tested shapes take the bias (a blended one would move in the
     /// draw order too).
     #[test]
@@ -3152,6 +3315,7 @@ mod tests {
             look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block: 0,
+            aabb: None,
         };
         let mut cache = ModelCache::default();
         cache.map.insert("a.nif".into(), Some(Arc::new(PreparedModel { shapes: vec![shape.clone()], ..default() })));
@@ -3189,7 +3353,43 @@ mod tests {
             look: crate::material_anim::Look::stored([0.0; 3], 1.0, 1.0),
             missing_diffuse: None,
             block,
+            aabb: None,
         }
+    }
+
+    #[test]
+    fn cached_owners_follow_put_replace_release_and_external_clones() {
+        use crate::release::{ImageHints, ModelSweeps, TRIM};
+        let materials = Assets::<NifMaterial>::default();
+        let meshes = Assets::<Mesh>::default();
+        let mut cache = ModelCache::default();
+        let mut sweeps = ModelSweeps::default();
+        let mut hints = ImageHints::default();
+        let mut pass = |cache: &mut ModelCache, t| cache.release(&mut sweeps, &mut hints, &materials, t, TRIM);
+        let held = meshes.reserve_handle();
+        let model = |h| {
+            let s = shape_of(h, materials.reserve_handle(), 0);
+            Some(Arc::new(PreparedModel { shapes: vec![s], ..default() }))
+        };
+        cache.put("base".into(), model(&held), vec![]);
+        assert_eq!(pass(&mut cache, 1.0), 0);
+        assert_eq!(cache.sweep_meshes.as_ref(), Some(&cache.mesh_copies()));
+        cache.put("copy".into(), model(&held), vec![]);
+        assert!(cache.sweep_meshes.is_none());
+        assert_eq!(pass(&mut cache, 2.0), 0);
+        assert_eq!(cache.sweep_meshes.as_ref(), Some(&cache.mesh_copies()));
+        // A stale count of two would free base while held is still alive.
+        cache.put("copy".into(), model(&meshes.reserve_handle()), vec![]);
+        assert!(cache.sweep_meshes.is_none());
+        assert_eq!(pass(&mut cache, 3.0), 1);
+        assert!(cache.map.contains_key("base"));
+        assert!(cache.sweep_meshes.is_none());
+        assert_eq!(pass(&mut cache, 4.0), 0);
+        assert_eq!(cache.sweep_meshes.as_ref(), Some(&cache.mesh_copies()));
+        drop(held);
+        assert_eq!(pass(&mut cache, 5.0), 1);
+        assert!(cache.sweep_meshes.is_none());
+        assert!(cache.is_empty());
     }
 
     /// Two variants of a file that share a mesh (`SharedGeometry`): each counts the other's
@@ -3471,4 +3671,25 @@ mod bc5_model_tests {
         assert!(deferred.pbr_set(&off_grid).is_none(), "the cached size still rejects off-grid BC4");
         assert_eq!(deferred.workers.entries_len(), 0, "snapshot hits decode nothing");
     }
+}
+
+
+/// Round 13 diagnosis: a model prepared on the calling thread (read, parsed, meshes and
+/// textures built there) instead of on a worker. Logged with the code that asked for it
+/// when it took 2 ms or more, the first 300 times a run, so the main thread's stalls can be
+/// traced to their callers ("model: prepared on this thread").
+fn note_main_thread_prepare(path: &str, caller: &'static std::panic::Location<'static>, took: std::time::Duration) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LOGGED: AtomicU32 = AtomicU32::new(0);
+    if took < std::time::Duration::from_millis(2) || LOGGED.fetch_add(1, Ordering::Relaxed) >= 300 {
+        return;
+    }
+    let thread = std::thread::current();
+    bevy::log::info!(
+        "model: prepared on this thread ({}): {path} in {:.1} ms, asked by {}:{}",
+        thread.name().unwrap_or("?"),
+        took.as_secs_f64() * 1000.0,
+        caller.file(),
+        caller.line()
+    );
 }

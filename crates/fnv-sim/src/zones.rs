@@ -245,6 +245,13 @@ impl World<'_> {
         &self.ref_levels
     }
 
+    /// Monotonic revision of [`Self::fixed_levels`], unique across worlds and bumped on
+    /// every insertion, change, or removal so callers can skip O(N) map comparisons.
+    #[inline]
+    pub fn fixed_levels_rev(&self) -> u64 {
+        self.ref_levels_rev
+    }
+
     /// Fix the level of `r` as [`World::level_at`] gives it now; `Some` when it was not
     /// fixed before.
     pub fn fix_level(&mut self, r: FormId, player_level: u16) -> Option<LevelAt> {
@@ -253,6 +260,7 @@ impl World<'_> {
         }
         let l = self.level_at(r, player_level);
         self.ref_levels.insert(r, l);
+        self.ref_levels_rev += 1;
         Some(l)
     }
 
@@ -260,12 +268,18 @@ impl World<'_> {
     /// the host's game reads `r`'s leveled lists at, so both pick alike); whether it
     /// changed.
     pub fn set_level(&mut self, r: FormId, at: LevelAt) -> bool {
-        self.ref_levels.insert(r, at) != Some(at)
+        let changed = self.ref_levels.insert(r, at) != Some(at);
+        if changed {
+            self.ref_levels_rev += 1;
+        }
+        changed
     }
 
     /// Forget the level fixed for `r` (its cell was reset: it is made anew).
     pub fn unfix_level(&mut self, r: FormId) {
-        self.ref_levels.remove(&r);
+        if self.ref_levels.remove(&r).is_some() {
+            self.ref_levels_rev += 1;
+        }
     }
 
     /// Whether `cell`'s zone has "Never Resets" (docs/spec-notes/encounter-zones.md §4),

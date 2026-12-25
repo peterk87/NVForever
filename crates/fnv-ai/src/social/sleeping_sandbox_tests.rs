@@ -250,3 +250,18 @@ fn a_partner_who_falls_asleep_before_meeting_cannot_start_the_chat() {
         assert!(ai.agents[&FIRST].chat.is_none() && ai.agents[&SECOND].chat.is_none());
     });
 }
+
+#[test]
+fn empty_chat_try_throttles_retry_to_half_a_second() {
+    with_sandboxers(true, |ai, game| {
+        // Put the second actor out of chat radius so `starters` is empty.
+        ai.agents.get_mut(&SECOND).unwrap().walker.feet = [5000.0, 0.0, 0.0];
+        ai.social.greeted.extend([FIRST, SECOND]);
+        ai.social.next_chatter = Some(f64::INFINITY);
+        ai.social.next_try = Some(0.0);
+        game.time = 10.0;
+        ai.social(game, &NavGraph::default(), 1.0 / 60.0);
+        let next = ai.social.next_try.expect("retry timestamp set");
+        assert!((next - (10.0 + super::EMPTY_RETRY_SECONDS)).abs() < 1e-6, "next_try={next}");
+    });
+}

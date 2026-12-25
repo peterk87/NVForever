@@ -41,7 +41,7 @@ fn filled(f: &Fixture) -> GameSnapshot {
     assert_eq!(s.extender_saved, Some(Vec::new()), "a fresh game saves no extender state, and says so");
     let p = FormId::PLAYER_REF;
     s.ext.new_string("kept with the save".into());
-    s.lambdas.push(SavedLambda { handle: Some(LAMBDA_BASE), unit: "test".into(), lambda: fnv_script::ir::XExpr::Num { value: 7.0, text: "7".into() }, inst: None });
+    s.lambdas.push(SavedLambda { handle: Some(LAMBDA_BASE), unit: "test".into(), lambda: fnv_script::ir::XExpr::Num { value: 7.0, text: "7".into() }.into(), inst: None });
     s.nx.0.entry(p).or_default().fl.insert("mymod:count".into(), fnv_extender::nvse_nx::NxVar { key: "MyMod:Count".into(), value: 3.0 });
     s.aux_timers.push(fnv_extender::nvse_jip2::SavedAuxTimer { owner: p, name: "cooldown".into(), remaining: 4.0, countdown: 10.0, flags: 7, paused: false, plugin: "mymod.esp".into() });
     s.jip10.added_vars.insert(p, vec!["fAdded".into()]);

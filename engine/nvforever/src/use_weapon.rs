@@ -80,7 +80,8 @@ use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, EYE_HEIGHT};
 use nvf_play::script::{with_world, ScriptState};
 use nvf_play::sim::SimState;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use bevy::platform::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod targets;
 pub(crate) use targets::target_place;
@@ -122,7 +123,7 @@ impl Plugin for UseWeaponPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Shooters>()
             .add_systems(Update, shoot.after(nvf_play::PlaySet::Scripts).run_if(resource_exists::<Combat>))
-            .add_systems(Last, report);
+            .add_systems(Last, report.in_set(nvf_assets::ExitReportSet));
     }
 }
 

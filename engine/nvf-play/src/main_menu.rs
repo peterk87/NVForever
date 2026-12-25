@@ -281,9 +281,41 @@ impl Plugin for MainMenuPlugin {
             }
             aid.sort_by(|a, b| a.0.total_cmp(&b.0));
         }
-        app.init_resource::<MainMenu>().insert_resource(MenuAid(aid)).add_systems(Update, (follow_coop, open_at_start, choose.run_if(crate::pause::no_form).in_set(MenuChoice), slideshow, relabel, show_entries, continue_picture, theme).chain().in_set(PlaySet::Ui));
+        app.init_resource::<MainMenu>()
+            .insert_resource(MenuAid(aid))
+            .add_systems(
+                Update,
+                (
+                    follow_coop.in_set(MainMenuCoopSet),
+                    open_at_start.in_set(MainMenuStartSet),
+                    (choose.run_if(crate::pause::no_form).in_set(MenuChoice), slideshow, relabel, show_entries, continue_picture, theme)
+                        .chain()
+                        .in_set(MainMenuActiveSet),
+                )
+                    .chain()
+                    .in_set(PlaySet::Ui),
+            );
+        nvf_assets::gate_set(app, Update, MainMenuCoopSet, |sw: Option<Res<crate::lobby::CoopSwitch>>, m: Res<MainMenu>| {
+            sw.is_some_and(|s| s.on) != m.coop
+        });
+        nvf_assets::gate_set(app, Update, MainMenuStartSet, resource_exists::<MainMenuStart>);
+        nvf_assets::gate_set(app, Update, MainMenuActiveSet, |m: Res<MainMenu>, a: Res<MenuAid>, mut was: Local<bool>| {
+            let on = m.open || !a.0.is_empty();
+            let run = on || *was;
+            *was = on;
+            run
+        });
     }
 }
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MainMenuCoopSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MainMenuStartSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct MainMenuActiveSet;
 
 impl MainMenu {
     pub(crate) fn update_saves(&mut self, list: &[(PathBuf, fnv_save::SaveHeader)]) {

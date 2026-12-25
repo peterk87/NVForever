@@ -26,7 +26,7 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::camera::ExtractedCamera;
 use bevy::render::diagnostic::RecordDiagnostics;
-use bevy::render::extract_component::{ExtractComponent, ExtractComponentPlugin};
+use bevy::render::extract_component::ExtractComponent;
 use bevy::render::render_resource::binding_types::{
     sampler, texture_2d, texture_depth_2d, texture_depth_2d_multisampled, uniform_buffer,
 };
@@ -148,7 +148,7 @@ pub struct SsgiPlugin;
 impl Plugin for SsgiPlugin {
     fn build(&self, app: &mut App) {
         bevy::asset::embedded_asset!(app, "ssgi.wesl");
-        app.add_plugins(ExtractComponentPlugin::<ScreenSpaceGi>::default())
+        app.add_plugins(crate::extract_on_change::ExtractInPlacePlugin::<ScreenSpaceGi>::every_frame())
             .add_systems(PostUpdate, follow_ssgi);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app

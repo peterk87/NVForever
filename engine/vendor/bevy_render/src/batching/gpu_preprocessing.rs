@@ -16,7 +16,7 @@ use bevy_ecs::{
     query::{Has, With},
     resource::Resource,
     schedule::IntoScheduleConfigs as _,
-    system::{Query, Res, ResMut, StaticSystemParam},
+    system::{Local, Query, Res, ResMut, StaticSystemParam},
     world::{FromWorld, World},
 };
 use bevy_encase_derive::ShaderType;
@@ -328,6 +328,59 @@ where
     /// Bitset mirroring `free_uniform_indices` (`1 = free, 0 = live`) so
     /// [`Self::get`] runs in O(1) instead of scanning `free_uniform_indices`.
     free_bitset: Vec<u64>,
+
+    /// NVForever: the slots given out and taken back since [`Self::nvf_take_slot_changes`],
+    /// in order; kept only while [`nvf_hidden_feedback`] is on, which reads them every frame.
+    nvf_slot_changes: Vec<NvfSlotChange>,
+}
+
+/// NVForever: a slot of an [`InstanceInputUniformBuffer`] that changed hands, for the culling's
+/// answers, which are by slot and come frames later (bevy_pbr `nvf_hidden`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NvfSlotChange {
+    /// The slot.
+    pub slot: u32,
+    /// Whose it is from now on; none when it was taken back.
+    pub owner: Option<MainEntity>,
+}
+
+static NVF_HIDDEN_FEEDBACK: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// NVForever: asks for the occlusion culling's answers on the CPU (bevy_pbr `nvf_hidden`).
+/// Call before the app is finished: the culling's pipeline and its buffers depend on it.
+pub fn nvf_set_hidden_feedback(on: bool) {
+    NVF_HIDDEN_FEEDBACK.store(on, Ordering::Relaxed);
+}
+
+/// NVForever: whether the occlusion culling's answers are wanted on the CPU.
+pub fn nvf_hidden_feedback() -> bool {
+    NVF_HIDDEN_FEEDBACK.load(Ordering::Relaxed)
+}
+
+/// NVForever: the meshes the occlusion culling has found hidden for several readings, by slot
+/// of the [`InstanceInputUniformBuffer`]. The sorted (transparent) phase of `view` leaves them
+/// out of its batches and draws, and only has the GPU look at them again
+/// ([`batch_and_prepare_sorted_render_phase`]). bevy_pbr `nvf_hidden` fills it every frame;
+/// empty, every item is drawn as upstream draws it.
+#[derive(Resource, Default)]
+pub struct NvfParkedItems {
+    /// The view whose depth hid them: the only one that may leave them out.
+    pub view: Option<RetainedViewEntity>,
+    /// One bit for each slot, 32 to a word.
+    pub slots: Vec<u32>,
+    /// Items left out since the program started, to log.
+    pub left_out: core::sync::atomic::AtomicU64,
+    /// Items looked at since then in the phases of `view`.
+    pub looked_at: core::sync::atomic::AtomicU64,
+}
+
+impl NvfParkedItems {
+    /// Whether the mesh in `slot` is left out of the sorted phases of [`Self::view`].
+    #[inline]
+    pub fn contains(&self, slot: u32) -> bool {
+        self.slots.get(slot as usize / 32).is_some_and(|word| word >> (slot % 32) & 1 != 0)
+    }
 }
 
 impl<BDI> InstanceInputUniformBuffer<BDI>
@@ -343,14 +396,35 @@ where
             ),
             free_uniform_indices: vec![],
             free_bitset: vec![],
+            nvf_slot_changes: vec![],
         }
     }
 
     /// Clears the buffer and entity list out.
     pub fn clear(&mut self) {
+        // NVForever: every slot in use goes back.
+        if nvf_hidden_feedback() {
+            for slot in 0..self.buffer.len() {
+                self.nvf_slot_changes.push(NvfSlotChange { slot, owner: None });
+            }
+        }
         self.buffer.clear();
         self.free_uniform_indices.clear();
         self.free_bitset.clear();
+    }
+
+    /// NVForever: notes whose slot [`Self::add`] gave out. The meshes of a phase whose adder
+    /// does not say are "unknown" to the culling's answers, which counts as seen.
+    #[inline]
+    pub fn nvf_note_owner(&mut self, slot: u32, owner: MainEntity) {
+        if nvf_hidden_feedback() {
+            self.nvf_slot_changes.push(NvfSlotChange { slot, owner: Some(owner) });
+        }
+    }
+
+    /// NVForever: the slots that changed hands since the last call, in order.
+    pub fn nvf_take_slot_changes(&mut self) -> alloc::vec::Drain<'_, NvfSlotChange> {
+        self.nvf_slot_changes.drain(..)
     }
 
     /// Returns the [`AtomicSparseBufferVec`] corresponding to this input
@@ -389,6 +463,10 @@ where
         if (self.free_bitset[word] & mask) == 0 {
             self.free_bitset[word] |= mask;
             self.free_uniform_indices.push(uniform_index);
+            // NVForever: from here on the slot can go to another mesh.
+            if nvf_hidden_feedback() {
+                self.nvf_slot_changes.push(NvfSlotChange { slot: uniform_index, owner: None });
+            }
         }
     }
 
@@ -600,6 +678,22 @@ pub struct GpuOcclusionCullingWorkItemBuffers {
     /// [`UntypedPhaseBatchedInstanceBuffers::late_non_indexed_indirect_parameters_buffer`]
     /// where this view's indirect dispatch counts for non-indexed meshes live.
     pub late_indirect_parameters_non_indexed_offset: u32,
+}
+
+/// NVForever: whether the occlusion culling's counts are read back and logged
+/// (`NVF_OCCLUSION_STATS=1`; bevy_pbr `nvf_cull_stats`).
+pub fn nvf_cull_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_OCCLUSION_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// What the buffers with those counts need besides: a copy out of them.
+fn nvf_cull_stats_usage() -> BufferUsages {
+    if nvf_cull_stats() {
+        BufferUsages::COPY_SRC
+    } else {
+        BufferUsages::empty()
+    }
 }
 
 /// A GPU-side data structure that stores the number of workgroups to dispatch
@@ -1457,6 +1551,14 @@ pub struct SceneUnpackingClassBuffers {
     /// Whether any batch set has more than one 256-bin chunk, so that the
     /// global scan and fan steps must run.
     pub multi_chunk: bool,
+    /// NVForever kept bins: which batch set each job is, by its place among the phase's
+    /// multidrawable ones.
+    nvf_sets: Vec<u32>,
+    /// NVForever kept bins: what is packed is from an earlier frame, and nothing of it is drawn
+    /// in this one unless [`Self::nvf_keep`] takes it over. Every reader sees no jobs until then.
+    nvf_idle: bool,
+    /// NVForever kept bins: only the jobs' own fields changed since the last upload.
+    nvf_kept: bool,
 }
 
 impl Default for SceneUnpackingClassBuffers {
@@ -1477,14 +1579,75 @@ impl Default for SceneUnpackingClassBuffers {
             allocation_workgroup_jobs: storage("uniform allocation workgroup jobs"),
             fan,
             multi_chunk: false,
+            nvf_sets: Vec::new(),
+            nvf_idle: false,
+            nvf_kept: false,
         }
     }
+}
+
+static NVF_KEEP_BINS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// NVForever kept bins: whether the packed bins of a (view, phase) whose bins did not change are
+/// used again, rather than copied and compared with the last upload each frame.
+/// `NVF_KEEP_BINS=0`: packed anew each frame, as before.
+pub fn nvf_keep_bins() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| !std::env::var("NVF_KEEP_BINS").is_ok_and(|v| v.trim() == "0"))
+        && NVF_KEEP_BINS.load(Ordering::Relaxed)
+}
+
+/// NVForever kept bins: tables used again and tables packed anew, over the run.
+pub static NVF_BIN_PACKS: [core::sync::atomic::AtomicU64; 2] =
+    [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
+
+/// For tests, which compare the two in one process.
+pub fn nvf_set_keep_bins(on: bool) {
+    NVF_KEEP_BINS.store(on, Ordering::Relaxed);
+}
+
+/// Allocate mesh uniforms during bin unpacking unless disabled at startup.
+/// The CPU pack, both bind group layouts and both dispatches must agree.
+pub fn nvf_packed_bins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("NVF_PLAY_TEST_PACKED_BINS").ok().is_none_or(|v| v.trim() == "1");
+        if on {
+            info_once!("NVForever: allocate mesh uniforms during bin unpacking");
+        }
+        on
+    })
+}
+
+// The original CPU table still needs bin_index for swap removal. In the
+// temporary GPU copy only, use its spare word for the exclusive prefix.
+// Keep it job-relative so moving a job need not dirty the bin table.
+fn nvf_pack_bin_offsets(dst: &mut Vec<GpuBinMetadata>, bins: &[GpuBinMetadata]) {
+    let mut relative = 0u32;
+    dst.extend(bins.iter().map(|bin| {
+        let bin_index = relative;
+        relative = relative.wrapping_add(bin.instance_count);
+        GpuBinMetadata { bin_index, ..*bin }
+    }));
 }
 
 impl SceneUnpackingClassBuffers {
     /// Empties the CPU side for a new frame (GPU buffers and the bytes last
     /// written are kept, so an unchanged repack uploads nothing).
+    ///
+    /// NVForever kept bins: only marks it as empty, for [`Self::nvf_keep`].
     pub fn clear(&mut self) {
+        if nvf_keep_bins() {
+            self.nvf_idle = true;
+        } else {
+            self.nvf_empty();
+        }
+    }
+
+    fn nvf_empty(&mut self) {
+        self.nvf_idle = false;
+        self.nvf_kept = false;
+        self.nvf_sets.clear();
         self.jobs.clear();
         self.instances.clear();
         self.bin_metadata.clear();
@@ -1497,17 +1660,73 @@ impl SceneUnpackingClassBuffers {
 
     /// Whether no batch set was packed.
     pub fn is_empty(&self) -> bool {
-        self.jobs.is_empty()
+        self.nvf_idle || self.jobs.is_empty()
     }
 
     /// The number of `unpack_bins` workgroups to dispatch.
     pub fn unpacking_workgroup_count(&self) -> u32 {
-        self.unpacking_workgroup_jobs.len() as u32
+        if self.nvf_idle { 0 } else { self.unpacking_workgroup_jobs.len() as u32 }
     }
 
     /// The number of workgroups each `allocate_uniforms` step dispatches.
     pub fn allocation_workgroup_count(&self) -> u32 {
-        self.allocation_workgroup_jobs.len() as u32
+        if self.nvf_idle { 0 } else { self.allocation_workgroup_jobs.len() as u32 }
+    }
+
+    /// NVForever kept bins: takes this frame's `jobs` (each with its batch set) for what an
+    /// earlier frame packed, when they are the same batch sets in the same order. The caller
+    /// knows that no bin changed since. What depends on the frame is where a job writes, not
+    /// what it reads; only that is taken from the new ones.
+    ///
+    /// Returns whether it did; otherwise the batch sets are to be packed anew.
+    fn nvf_keep(&mut self, jobs: impl Iterator<Item = (u32, GpuSceneUnpackingJob)> + Clone) -> bool {
+        if !self.nvf_sets.iter().copied().eq(jobs.clone().map(|(set, _)| set)) {
+            return false;
+        }
+        for (job, (_, new)) in self.jobs.values_mut().iter_mut().zip(jobs) {
+            debug_assert_eq!(job.bin_count, new.bin_count, "a changed bin without its mark");
+            *job = GpuSceneUnpackingJob {
+                base_output_work_item_index: new.base_output_work_item_index,
+                base_indirect_parameters_index: new.base_indirect_parameters_index,
+                batch_set_index: new.batch_set_index,
+                first_indirect_parameters_index: new.first_indirect_parameters_index,
+                first_output_mesh_uniform_index: new.first_output_mesh_uniform_index,
+                ..*job
+            };
+        }
+        self.nvf_idle = false;
+        self.nvf_kept = true;
+        true
+    }
+
+    /// NVForever kept bins: whether job `index` still holds these bins, as [`Self::push`] would
+    /// pack them. For debug builds and tests.
+    fn nvf_holds(
+        &self,
+        index: usize,
+        instances: &[GpuRenderBinnedMeshInstance],
+        bin_metadata: &[GpuBinMetadata],
+        bin_indices: &[u32],
+    ) -> bool {
+        fn same<T: NoUninit>(packed: &RawBufferVec<T>, first: u32, now: &[T]) -> bool {
+            let first = first as usize;
+            packed.values().get(first..first + now.len()).is_some_and(|packed| {
+                bytemuck::cast_slice::<T, u8>(packed) == bytemuck::cast_slice::<T, u8>(now)
+            })
+        }
+        let Some(job) = self.jobs.values().get(index) else {
+            return false;
+        };
+        let mut metadata = Vec::new();
+        if nvf_packed_bins() {
+            nvf_pack_bin_offsets(&mut metadata, bin_metadata);
+        } else {
+            metadata.extend_from_slice(bin_metadata);
+        }
+        job.binned_mesh_instance_count as usize == instances.len()
+            && same(&self.instances, job.first_instance, instances)
+            && same(&self.bin_metadata, job.first_bin_metadata, &metadata)
+            && same(&self.bin_indices, job.first_bin_index, bin_indices)
     }
 
     /// Appends one batch set. `job` carries the batch set's own fields; the
@@ -1527,12 +1746,24 @@ impl SceneUnpackingClassBuffers {
         job.first_unpacking_workgroup = self.unpacking_workgroup_count();
         job.first_allocation_workgroup = self.allocation_workgroup_count();
         self.instances.values_mut().extend_from_slice(instances);
-        self.bin_metadata.values_mut().extend_from_slice(bin_metadata);
+        let packed = nvf_packed_bins();
+        if packed {
+            nvf_pack_bin_offsets(self.bin_metadata.values_mut(), bin_metadata);
+        } else {
+            self.bin_metadata.values_mut().extend_from_slice(bin_metadata);
+        }
         self.bin_indices.values_mut().extend_from_slice(bin_indices);
-        let unpacking = job.binned_mesh_instance_count.div_ceil(BIN_UNPACKING_WORKGROUP_SIZE);
-        let allocation = job
-            .bin_count
-            .div_ceil(crate::render_phase::UNIFORM_ALLOCATION_WORKGROUP_SIZE);
+        // Bins with no instances still need their counts initialized.
+        let (lanes, allocation) = if packed {
+            (job.binned_mesh_instance_count.max(job.bin_count), 0)
+        } else {
+            (
+                job.binned_mesh_instance_count,
+                job.bin_count
+                    .div_ceil(crate::render_phase::UNIFORM_ALLOCATION_WORKGROUP_SIZE),
+            )
+        };
+        let unpacking = lanes.div_ceil(BIN_UNPACKING_WORKGROUP_SIZE);
         self.unpacking_workgroup_jobs
             .values_mut()
             .extend(core::iter::repeat_n(index, unpacking as usize));
@@ -1565,6 +1796,10 @@ impl SceneUnpackingClassBuffers {
             buffer.write_buffer_if_changed(render_device, render_queue);
         }
         upload(&mut self.jobs, render_device, render_queue);
+        // NVForever kept bins: the rest is in its GPU buffers since it was packed.
+        if mem::take(&mut self.nvf_kept) {
+            return;
+        }
         upload(&mut self.instances, render_device, render_queue);
         upload(&mut self.bin_metadata, render_device, render_queue);
         upload(&mut self.bin_indices, render_device, render_queue);
@@ -1573,8 +1808,11 @@ impl SceneUnpackingClassBuffers {
         // class whose batch sets have no bins.
         let (unpacking, allocation) = (self.unpacking_workgroup_count(), self.allocation_workgroup_count());
         upload(&mut self.unpacking_workgroup_jobs, render_device, render_queue);
-        upload(&mut self.allocation_workgroup_jobs, render_device, render_queue);
         self.unpacking_workgroup_jobs.truncate(unpacking as usize);
+        if nvf_packed_bins() {
+            return;
+        }
+        upload(&mut self.allocation_workgroup_jobs, render_device, render_queue);
         self.allocation_workgroup_jobs.truncate(allocation as usize);
         if self.fan.is_empty() {
             self.fan.add();
@@ -1677,7 +1915,7 @@ where
         MeshClassIndirectParametersBuffers {
             indirect_draw_parameters: UninitBufferVec::new(indirect_parameter_buffer_usages),
             metadata: PartialBufferVec::new(
-                BufferUsages::STORAGE,
+                BufferUsages::STORAGE | nvf_cull_stats_usage(),
                 format!("{} indirect parameters metadata buffer", IP::debug_label()),
             ),
             batch_sets: RawBufferVec::new(indirect_parameter_buffer_usages),
@@ -1841,10 +2079,10 @@ where
             data_buffer: UninitBufferVec::new(BufferUsages::STORAGE),
             work_item_buffers: HashMap::default(),
             late_indexed_indirect_parameters_buffer: RawBufferVec::new(
-                BufferUsages::STORAGE | BufferUsages::INDIRECT,
+                BufferUsages::STORAGE | BufferUsages::INDIRECT | nvf_cull_stats_usage(),
             ),
             late_non_indexed_indirect_parameters_buffer: RawBufferVec::new(
-                BufferUsages::STORAGE | BufferUsages::INDIRECT,
+                BufferUsages::STORAGE | BufferUsages::INDIRECT | nvf_cull_stats_usage(),
             ),
         }
     }
@@ -2067,6 +2305,9 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
         Has<NoIndirectDrawing>,
         Has<OcclusionCulling>,
     )>,
+    // NVForever: the items the culling has found hidden for a while, and room to list them.
+    nvf_parked: Option<Res<NvfParkedItems>>,
+    mut nvf_parked_here: Local<Vec<(bool, u32)>>,
     system_param_item: StaticSystemParam<GFBD::Param>,
 ) where
     I: CachedRenderPipelinePhaseItem + SortedPhaseItem,
@@ -2102,6 +2343,16 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
 
         // Walk through the list of phase items, building up batches as we go.
         let mut batch_set: Option<SortedRenderBatchSet<GFBD>> = None;
+
+        // NVForever: only the view whose depth hid the items may leave them out, and only
+        // while its GPU culling looks at them again below.
+        let nvf_parked = nvf_parked.as_deref().filter(|parked| {
+            gpu_occlusion_culling
+                && !no_indirect_drawing
+                && parked.view == Some(extracted_view.retained_view_entity)
+                && !parked.slots.is_empty()
+        });
+        nvf_parked_here.clear();
 
         for current_index in 0..phase.items.len() {
             // Get the index of the input data, and comparison metadata, for
@@ -2164,6 +2415,27 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
                     _ => SortedPhaseItemBatchability::BreakBatchSet,
                 },
             };
+
+            // NVForever: an item hidden for a while would start a draw of its own here, which
+            // the GPU then leaves empty. Leave the draw out: an empty batch range is stepped
+            // over (`SortedRenderPhase::render_range`). It keeps its place in the order, so
+            // nothing else moves, now or when it comes back. One that only joins the draw
+            // before it costs nothing and stays in it.
+            if let Some(parked) = nvf_parked
+                && matches!(can_batch, SortedPhaseItemBatchability::BreakBatchSet)
+                && parked.contains(current_input_index.into())
+            {
+                if let Some(batch_set) = batch_set.take() {
+                    batch_set.flush(
+                        data_buffer.len() as u32,
+                        phase,
+                        &mut phase_indirect_parameters_buffers.buffers,
+                    );
+                }
+                *phase.items[current_index].batch_range_mut() = 0..0;
+                nvf_parked_here.push((item_is_indexed, current_input_index.into()));
+                continue;
+            }
 
             // Make space in the data buffer for this instance.
             let output_index = data_buffer.add() as u32;
@@ -2268,6 +2540,36 @@ pub fn batch_and_prepare_sorted_render_phase<I, GFBD>(
                 phase,
                 &mut phase_indirect_parameters_buffers.buffers,
             );
+        }
+
+        // NVForever: the GPU looks at the items left out every frame all the same, and says
+        // when one is no longer hidden. They share one batch for indexed and one for
+        // non-indexed meshes, which is in no batch set, so no draw is ever made of it; it only
+        // gives the shader a place to write the ones it finds in view.
+        for indexed in [true, false] {
+            let mut batch = None;
+            for &(_, input_index) in nvf_parked_here.iter().filter(|(is, _)| *is == indexed) {
+                let output_index = data_buffer.add() as u32;
+                let batch = *batch.get_or_insert_with(|| {
+                    let index = phase_indirect_parameters_buffers.buffers.allocate(indexed, 1);
+                    GFBD::write_batch_indirect_parameters_metadata(
+                        indexed,
+                        output_index,
+                        None,
+                        &mut phase_indirect_parameters_buffers.buffers,
+                        index,
+                    );
+                    index
+                });
+                work_item_buffer.push(
+                    indexed,
+                    PreprocessWorkItem { input_index, output_or_indirect_parameters_index: batch },
+                );
+            }
+        }
+        if let Some(parked) = nvf_parked {
+            parked.left_out.fetch_add(nvf_parked_here.len() as u64, Ordering::Relaxed);
+            parked.looked_at.fetch_add(phase.items.len() as u64, Ordering::Relaxed);
         }
     }
 }
@@ -3069,10 +3371,12 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
     bin_unpacking_buffers: ResMut<SceneUnpackingBuffers>,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
+    mut nvf_jobs: Local<Vec<(bool, u32, GpuSceneUnpackingJob)>>,
 ) where
     BPI: BinnedPhaseItem,
     GFBD: GetFullBatchData,
 {
+    let nvf_began = nvf_bins_stats().then(std::time::Instant::now);
     let bin_unpacking_buffers = bin_unpacking_buffers.into_inner();
 
     let phase_type_id = TypeId::of::<BPI>();
@@ -3108,9 +3412,10 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             })
             .or_default();
 
-        // Clear out the packed batch sets (NVForever merged scene unpacking).
-        view_phase_bin_unpacking_buffers.indexed.clear();
-        view_phase_bin_unpacking_buffers.non_indexed.clear();
+        // NVForever kept bins: whether a batch set changed since the last time here.
+        let nvf_changed = mem::replace(&mut view_binned_render_phase.nvf_bins_changed, false)
+            || !nvf_keep_bins();
+        nvf_jobs.clear();
 
         // Our goal is to extract the output work item location and indirect
         // parameters info from the flat `batch_sets` list and to use it to
@@ -3152,7 +3457,9 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
         // corresponding `BatchSetSceneUnpackingMetadata` and pack the batch
         // set into its class's buffers (NVForever merged scene unpacking). The
         // batch sets' own buffers are CPU staging only now and never uploaded.
-        for (batch_set_key, batch_set) in view_binned_render_phase.multidrawable_meshes.iter_mut() {
+        for (nvf_set, (batch_set_key, batch_set)) in
+            view_binned_render_phase.multidrawable_meshes.iter().enumerate()
+        {
             let Some(representative_entity) = batch_set.representative_entity() else {
                 continue;
             };
@@ -3175,26 +3482,54 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
                     .first_output_mesh_uniform_index,
                 ..default()
             };
-            let class = if batch_set_key.indexed() {
-                &mut view_phase_bin_unpacking_buffers.indexed
-            } else {
-                &mut view_phase_bin_unpacking_buffers.non_indexed
-            };
-            let gpu_buffers = &batch_set.gpu_buffers;
-            class.push(
-                job,
-                gpu_buffers.render_binned_mesh_instance_buffer.values(),
-                gpu_buffers.bin_metadata_buffer.values(),
-                gpu_buffers.bin_index_to_bin_metadata_index_buffer.values(),
-            );
+            nvf_jobs.push((batch_set_key.indexed(), nvf_set as u32, job));
         }
 
-        view_phase_bin_unpacking_buffers
-            .indexed
-            .write(&render_device, &render_queue);
-        view_phase_bin_unpacking_buffers
-            .non_indexed
-            .write(&render_device, &render_queue);
+        // NVForever kept bins: what is packed already is used again if it is the same.
+        let ViewPhaseSceneUnpackingBuffers { indexed, non_indexed } =
+            view_phase_bin_unpacking_buffers;
+        for (class, class_indexed) in [(indexed, true), (non_indexed, false)] {
+            let jobs = nvf_jobs
+                .iter()
+                .filter(|(indexed, ..)| *indexed == class_indexed)
+                .map(|(_, set, job)| (*set, *job));
+            let bins = |set: u32| {
+                let (_, batch_set) = view_binned_render_phase
+                    .multidrawable_meshes
+                    .get_index(set as usize)
+                    .expect("this frame's batch set");
+                let buffers = &batch_set.gpu_buffers;
+                (
+                    buffers.render_binned_mesh_instance_buffer.values(),
+                    buffers.bin_metadata_buffer.values(),
+                    buffers.bin_index_to_bin_metadata_index_buffer.values(),
+                )
+            };
+            let kept = !nvf_changed && class.nvf_keep(jobs.clone());
+            if kept {
+                debug_assert!(
+                    jobs.enumerate().all(|(index, (set, _))| {
+                        let (instances, bin_metadata, bin_indices) = bins(set);
+                        class.nvf_holds(index, instances, bin_metadata, bin_indices)
+                    }),
+                    "a changed bin without its mark"
+                );
+            } else {
+                class.nvf_empty();
+                for (set, job) in jobs {
+                    let (instances, bin_metadata, bin_indices) = bins(set);
+                    class.push(job, instances, bin_metadata, bin_indices);
+                    class.nvf_sets.push(set);
+                }
+            }
+            if !class.is_empty() {
+                NVF_BIN_PACKS[usize::from(!kept)].fetch_add(1, Ordering::Relaxed);
+            }
+            class.write(&render_device, &render_queue);
+        }
+    }
+    if let Some(began) = nvf_began {
+        nvf_note_bins(phase_type_id, began.elapsed().as_nanos() as u64);
     }
     // Delete buffers corresponding to dead views.
     bin_unpacking_buffers
@@ -3203,6 +3538,50 @@ pub fn write_binned_instance_buffers<BPI, GFBD>(
             bin_unpacking_buffers_key.phase != phase_type_id
                 || all_seen_view_entities.contains(&bin_unpacking_buffers_key.view)
         });
+}
+
+/// NVForever kept bins: whether they are counted (`NVF_LESS_CPU_STATS=1`).
+fn nvf_bins_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_LESS_CPU_STATS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// NVForever kept bins: adds up what the packing of one phase type took and logs a line every
+/// five seconds.
+fn nvf_note_bins(phase: TypeId, nanos: u64) {
+    struct Counts {
+        since: std::time::Instant,
+        /// The phase type that counts the frames.
+        phase: TypeId,
+        frames: u64,
+        nanos: u64,
+        packs: [u64; 2],
+    }
+    static COUNTS: std::sync::Mutex<Option<Counts>> = std::sync::Mutex::new(None);
+    let packs = || NVF_BIN_PACKS.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let mut counts = COUNTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = counts.get_or_insert_with(|| Counts {
+        since: std::time::Instant::now(),
+        phase,
+        frames: 0,
+        nanos: 0,
+        packs: packs(),
+    });
+    now.frames += u64::from(now.phase == phase);
+    now.nanos += nanos;
+    if now.since.elapsed().as_secs() < 5 {
+        return;
+    }
+    let frames = now.frames.max(1) as f64;
+    let [kept, anew] = packs();
+    let (kept, anew) = (kept - now.packs[0], anew - now.packs[1]);
+    bevy_log::info!(
+        "less cpu, bins: {:.1} of {:.1} packed tables a frame used again; {:.1} us a frame",
+        kept as f64 / frames,
+        (kept + anew) as f64 / frames,
+        now.nanos as f64 / 1000.0 / frames,
+    );
+    *counts = None;
 }
 
 /// Clears out the [`SceneUnpackingBuffers`] in preparation for a new frame.
@@ -3241,6 +3620,46 @@ pub fn clear_indirect_parameters_buffers(
     }
 }
 
+// NVForever experiment: a small phase table can cost more to fan out than to write.
+// NVF_PLAY_TEST_INDIRECT_KIB is a conservative ceiling, in KiB, for inline writes.
+// The metadata length includes space filled on the GPU. Count that space too.
+// The Mac release uses 128 KiB unless set. Zero or invalid keeps the worker jobs.
+fn nvf_inline_indirect(buffers: &IndirectParametersBuffers) -> bool {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var_os("NVF_PLAY_TEST_INDIRECT_KIB")
+            .map_or(Some(128 * 1024), |raw| {
+                raw.to_str().and_then(|s| s.trim().parse::<usize>().ok())
+                    .and_then(|kib| kib.checked_mul(1024))
+            })
+            .unwrap_or(0)
+    });
+    if limit == 0 {
+        return false;
+    }
+    let mut bytes = 0;
+    for phase in buffers.values() {
+        bytes += (phase.indexed.metadata.len() + phase.non_indexed.metadata.len())
+            * size_of::<IndirectParametersMetadata>();
+        bytes += (phase.indexed.batch_sets.len() + phase.non_indexed.batch_sets.len())
+            * size_of::<IndirectBatchSet>();
+        if bytes > limit {
+            return false;
+        }
+    }
+    true
+}
+
+fn nvf_write_indirect_class<IP: MeshClassIndirectParameters>(
+    buffers: &mut MeshClassIndirectParametersBuffers<IP>,
+    device: &RenderDevice,
+    queue: &RenderQueue,
+) {
+    buffers.indirect_draw_parameters.write_buffer(device);
+    buffers.metadata.write_buffer(device, queue);
+    buffers.batch_sets.write_buffer(device, queue);
+}
+
 pub fn write_indirect_parameters_buffers(
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
@@ -3248,6 +3667,13 @@ pub fn write_indirect_parameters_buffers(
 ) {
     let render_device = &*render_device;
     let render_queue = &*render_queue;
+    if nvf_inline_indirect(&indirect_parameters_buffers) {
+        for phase in indirect_parameters_buffers.values_mut() {
+            nvf_write_indirect_class(&mut phase.indexed, render_device, render_queue);
+            nvf_write_indirect_class(&mut phase.non_indexed, render_device, render_queue);
+        }
+        return;
+    }
     ComputeTaskPool::get().scope(|scope| {
         for phase_indirect_parameters_buffers in indirect_parameters_buffers.values_mut() {
             scope.spawn(async {
@@ -3318,6 +3744,75 @@ pub fn write_indirect_parameters_build_jobs(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn packed_bin_offsets_reset_per_job_and_keep_cpu_indices() {
+        use super::{nvf_pack_bin_offsets, GpuBinMetadata};
+        let bins = [(2, 13, 4), (0, 2, 0), (1, 4, 5)].map(
+            |(indirect_parameters_offset, bin_index, instance_count)| GpuBinMetadata {
+                indirect_parameters_offset, bin_index, instance_count,
+            },
+        );
+        let mut dst = Vec::new();
+        nvf_pack_bin_offsets(&mut dst, &bins);
+        nvf_pack_bin_offsets(&mut dst, &[]);
+        nvf_pack_bin_offsets(&mut dst, &bins);
+        assert_eq!(dst.len(), 6);
+        assert_eq!(bins.map(|b| b.bin_index), [13, 2, 4]);
+        for (i, b) in dst.iter().enumerate() {
+            assert_eq!(b.bin_index, [0, 4, 4][i % 3]);
+            assert_eq!(b.indirect_parameters_offset, bins[i % 3].indirect_parameters_offset);
+            assert_eq!(b.instance_count, bins[i % 3].instance_count);
+        }
+    }
+
+    #[test]
+    fn kept_bins_take_the_new_jobs_and_hold_what_was_packed() {
+        use super::*;
+        let instances = |bin_index: u32, n: u32| -> Vec<GpuRenderBinnedMeshInstance> {
+            (0..n).map(|i| GpuRenderBinnedMeshInstance { input_uniform_index: i * 7, bin_index }).collect()
+        };
+        let bins = |n: u32| {
+            [GpuBinMetadata { indirect_parameters_offset: 0, bin_index: 0, instance_count: n }]
+        };
+        let job = |at: u32| GpuSceneUnpackingJob {
+            base_output_work_item_index: at,
+            base_indirect_parameters_index: at + 1,
+            batch_set_index: at + 2,
+            first_indirect_parameters_index: at + 3,
+            first_output_mesh_uniform_index: at + 4,
+            bin_count: 1,
+            ..Default::default()
+        };
+        // Batch sets 0 and 2: 1 is of the other class.
+        let pack = |class: &mut SceneUnpackingClassBuffers, at: u32| {
+            class.nvf_empty();
+            for (set, n) in [(0, 100), (2, 3)] {
+                class.push(job(at + set), &instances(0, n), &bins(n), &[0]);
+                class.nvf_sets.push(set);
+            }
+        };
+        let mut kept = SceneUnpackingClassBuffers::default();
+        pack(&mut kept, 10);
+        // A new frame: nothing is drawn until the tables are taken over.
+        kept.nvf_idle = true;
+        assert!(kept.is_empty());
+        assert_eq!(kept.unpacking_workgroup_count(), 0);
+        assert!(!kept.nvf_keep([(0, job(50))].into_iter()), "a batch set went");
+        assert!(!kept.nvf_keep([(2, job(50)), (0, job(52))].into_iter()), "another order");
+        assert!(kept.is_empty());
+        assert!(kept.nvf_keep([(0, job(50)), (2, job(52))].into_iter()));
+        let mut anew = SceneUnpackingClassBuffers::default();
+        pack(&mut anew, 50);
+        assert_eq!(kept.jobs.values(), anew.jobs.values());
+        assert_eq!(kept.unpacking_workgroup_count(), 3, "two for a hundred, one for three");
+        for class in [&kept, &anew] {
+            assert!(class.nvf_holds(0, &instances(0, 100), &bins(100), &[0]));
+            assert!(class.nvf_holds(1, &instances(0, 3), &bins(3), &[0]));
+            assert!(!class.nvf_holds(1, &instances(1, 3), &bins(3), &[0]), "another bin");
+            assert!(!class.nvf_holds(1, &instances(0, 4), &bins(4), &[0]), "one more");
+        }
+    }
+
     use bytemuck::{Pod, Zeroable};
 
     use crate::impl_atomic_pod;

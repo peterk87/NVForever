@@ -19,7 +19,7 @@ use bevy::pbr::ParallaxMappingMethod;
 use bevy::prelude::*;
 use bevy::render::render_resource::TextureFormat;
 use fnv_pbr::{Found, Member, PbrIndex, Scalars, SetState};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -38,6 +38,15 @@ pub fn set_enabled(on: bool) {
 /// (the default; the viewer never sets it).
 pub fn enabled() -> bool {
     *RUN.get_or_init(|| true)
+}
+
+/// Whether lighting shaders skip zero-shadow/back-facing BRDF work, `Fd_Burley` when
+/// `diffuse_color == 0` in display mode, and double ambient-specular add/subtract in
+/// `terrain.wesl` and `nif_material.wesl` (`NVF_FAST_DISPLAY_LIGHTING`, default ON; set to
+/// `0` to restore the legacy shader path).
+pub fn fast_display_lighting() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_FAST_DISPLAY_LIGHTING").map_or(true, |v| v.trim() != "0"))
 }
 
 /// An authored set found for a shape's diffuse, its maps loaded.

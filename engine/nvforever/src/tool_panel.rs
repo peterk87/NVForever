@@ -6,9 +6,11 @@
 //!
 //! - **Closed, next to nothing runs** [design]: no camera carries an egui context until a
 //!   tool opens (`auto_create_primary_context` is off), so no egui pass runs and the render
-//!   pass has no view to draw. bevy_egui's own systems (about 20 in the main world, a few
-//!   in the render world) still run each frame and find nothing to do; the VM runs measured
-//!   no difference in frame time (#6181). Opening puts the context on the player's camera;
+//!   pass has no view to draw. bevy_egui's own systems that need a context (starting and
+//!   ending its pass, its output, its textures) are held back with [`in_use`] until there is
+//!   one, and for two frames after the last one went, so that they still see it go. The ones
+//!   that read the input keep running: they would otherwise hand a panel that opens every
+//!   click and key since it last closed. Opening puts the context on the player's camera;
 //!   closing takes it off again.
 //! - **The close is finished by hand** [observed: this spike's first run; bevy_egui 0.43.1
 //!   source]: bevy_egui leaves two things behind when a context is taken off a camera.
@@ -43,7 +45,10 @@ use bevy::prelude::*;
 use bevy::render::sync_world::RenderEntity;
 use bevy::render::{Extract, ExtractSchedule, RenderApp};
 use bevy_egui::render::EguiCameraView;
-use bevy_egui::{EguiContexts, EguiGlobalSettings, EguiManagedTextures, EguiPlugin, EguiPrimaryContextPass, PrimaryEguiContext};
+use bevy_egui::{
+    EguiContext, EguiContexts, EguiGlobalSettings, EguiManagedTextures, EguiPlugin, EguiPostUpdateSet, EguiPreUpdateSet, EguiPrimaryContextPass,
+    PrimaryEguiContext,
+};
 
 /// Whether a tool's panel is open. Tools set `open` (or their dedicated owner flag);
 /// the plugin attaches `PrimaryEguiContext` iff any tool is open and removes it on close.
@@ -120,6 +125,15 @@ impl Plugin for ToolPanelPlugin {
         app.add_plugins(EguiPlugin::default())
             .insert_resource(EguiGlobalSettings { auto_create_primary_context: false, ..default() })
             .init_resource::<ToolPanel>()
+            .configure_sets(PreUpdate, (EguiPreUpdateSet::InitContexts.run_if(in_use), EguiPreUpdateSet::BeginPass.run_if(in_use)))
+            .configure_sets(
+                PostUpdate,
+                (
+                    EguiPostUpdateSet::EndPass.run_if(in_use),
+                    EguiPostUpdateSet::ProcessOutput.run_if(in_use),
+                    EguiPostUpdateSet::PostProcessOutput.run_if(in_use),
+                ),
+            )
             .add_systems(Update, attach)
             .add_systems(EguiPrimaryContextPass, draw);
         if let Some(render) = app.get_sub_app_mut(RenderApp) {
@@ -142,6 +156,14 @@ fn run_aid(aid: Res<PanelAid>, time: nvf_play::pause::AidTime, mut panel: ResMut
     if panel.spike_open != want {
         panel.spike_open = want;
     }
+}
+
+/// Whether egui has anything to do this frame: some camera carries a context, or one did in
+/// the last two frames (bevy_egui reads of a context that went at its next run, and a removal
+/// is kept for two frames).
+fn in_use(contexts: Query<(), With<EguiContext>>, mut left: Local<u8>) -> bool {
+    *left = if contexts.is_empty() { left.saturating_sub(1) } else { 3 };
+    *left > 0
 }
 
 /// Puts the egui context on the player's camera while a panel is open and takes it off
@@ -253,6 +275,51 @@ mod tests {
         assert!(parse_aid("6,3").is_err());
         assert!(parse_aid("-1,3").is_err());
         assert!(parse_aid("a,3").is_err());
+    }
+
+    /// Egui's own steps wait for a context, and for two more frames after the last one went.
+    #[test]
+    fn egui_rests_without_a_context() {
+        #[derive(Resource, Default)]
+        struct Ran(u32);
+
+        let mut app = App::new();
+        app.init_resource::<Ran>().add_systems(Update, (|mut ran: ResMut<Ran>| ran.0 += 1).run_if(in_use));
+        let frames = |app: &mut App, n: u32| {
+            let before = app.world().resource::<Ran>().0;
+            (0..n).for_each(|_| app.update());
+            app.world().resource::<Ran>().0 - before
+        };
+        assert_eq!(frames(&mut app, 5), 0);
+        let camera = app.world_mut().spawn(EguiContext::default()).id();
+        assert_eq!(frames(&mut app, 5), 5);
+        app.world_mut().entity_mut(camera).remove::<EguiContext>();
+        assert_eq!(frames(&mut app, 5), 2);
+        let again = app.world_mut().spawn(EguiContext::default()).id();
+        assert_eq!(frames(&mut app, 1), 1);
+        app.world_mut().despawn(again);
+        assert_eq!(frames(&mut app, 5), 2);
+    }
+
+    /// What bevy_egui keeps of a context that went (which window it was on) is dropped too.
+    #[test]
+    fn egui_sees_its_context_go() {
+        use bevy_egui::input::WindowToEguiContextMap;
+
+        let mut app = App::new();
+        app.init_resource::<WindowToEguiContextMap>()
+            .add_systems(PreUpdate, WindowToEguiContextMap::on_egui_context_removed_system.run_if(in_use));
+        app.update();
+        let (window, camera) = (app.world_mut().spawn_empty().id(), app.world_mut().spawn(EguiContext::default()).id());
+        let mut map = app.world_mut().resource_mut::<WindowToEguiContextMap>();
+        map.context_to_window.insert(camera, window);
+        map.window_to_contexts.entry(window).or_default().insert(camera);
+        app.update();
+        app.world_mut().entity_mut(camera).remove::<EguiContext>();
+        app.update();
+        let map = app.world().resource::<WindowToEguiContextMap>();
+        assert!(map.context_to_window.is_empty());
+        assert!(map.window_to_contexts[&window].is_empty());
     }
 
     #[test]

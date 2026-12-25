@@ -36,7 +36,8 @@ use bevy::render::{Extract, ExtractSchedule, Render, RenderApp, RenderSystems, s
 use bevy::render::render_phase::{CachedRenderPipelinePhaseItem, DrawFunctions, RenderCommand, RenderCommandResult, RenderCommandState, PhaseItem, TrackedRenderPass};
 use bevy::core_pipeline::core_3d::{Opaque3d, Transparent3d};
 use bevy::ecs::{query::ROQueryItem, system::SystemParamItem};
-use std::{collections::{HashMap, HashSet}, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
+use bevy::platform::collections::{HashMap, HashSet};
+use std::{sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU64, Ordering}}};
 use bevy::render::render_resource::{AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType, SpecializedMeshPipelineError, TextureDimension, TextureFormat, TextureUsages};
 use bevy::mesh::MeshVertexBufferLayoutRef;
 use bevy::pbr::{MaterialGate, MaterialPipeline, MaterialPipelineKey};
@@ -450,8 +451,70 @@ impl SurfaceCell {
     }
 }
 
+/// Upper bounds for the height contact shader. Each 256-unit square takes
+/// every vertex of both triangles, including the north and east edges. The
+/// cells are in atlas order and never follow an older material's origin.
+#[derive(Default)]
+pub(crate) struct HeightCaps {
+    cells: [Option<Arc<[f32; 256]>>; 9],
+}
+
+impl HeightCaps {
+    fn index((x, y): (i32, i32)) -> Option<usize> {
+        ((0..3).contains(&x) && (0..3).contains(&y)).then(|| (y * 3 + x) as usize)
+    }
+
+    /// Copy only when the bake has already matched the whole cell key.
+    pub(crate) fn fill(&mut self, slot: (i32, i32), grid: usize, heights: &[f32],
+                       reuse: Option<(&Self, (i32, i32))>) {
+        let Some(index) = Self::index(slot) else { return };
+        let dst = &mut self.cells[index];
+        if let Some(cell) = reuse.and_then(|(old, at)| old.cells[Self::index(at)?].as_ref()) {
+            *dst = Some(cell.clone());
+            return;
+        }
+        *dst = None;
+        if !matches!(grid, 32 | 64 | 96 | 128) { return; }
+        let side = grid + 1;
+        if heights.len() != side * side || !heights.iter().all(|h| h.abs() <= 524288.0) { return; }
+        let step = grid / 16;
+        let mut out = [f32::NEG_INFINITY; 256];
+        for (q, top) in out.iter_mut().enumerate() {
+            let start = (q / 16 * side + q % 16) * step;
+            for row in 0..=step {
+                let i = start + row * side;
+                for &h in &heights[i..=i + step] { *top = top.max(h); }
+            }
+        }
+        *dst = Some(Arc::new(out));
+    }
+
+    /// X and north are relative to the current window. The extra two units
+    /// horizontally and four vertically cover rounding at cell and plane
+    /// edges. Uncertain or very large spans stay on the ordinary blend path.
+    pub(crate) fn above(&self, min: [f32; 2], max: [f32; 2], bottom: f32, band: f32) -> bool {
+        if !(band > 0.0 && band.is_finite() && bottom.abs() <= 524288.0) { return false; }
+        let span = |a: f32, b: f32| {
+            if !(a <= b && a <= 12290.0 && b >= -2.0 && a >= -524288.0 && b <= 524288.0) { return None; }
+            let tile = |v: f32| ((v * (1.0 / 256.0)) as usize).min(47);
+            Some((tile(a - 2.0), tile(b + 2.0)))
+        };
+        let (Some((x0, x1)), Some((y0, y1))) = (span(min[0], max[0]), span(min[1], max[1])) else { return false };
+        if (x1 - x0 + 1) * (y1 - y0 + 1) > 128 { return false; }
+        let limit = bottom - band - 4.0;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let Some(cell) = &self.cells[(y / 16) * 3 + x / 16] else { return false };
+                if limit <= cell[(y % 16) * 16 + x % 16] { return false; }
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct PublishedSurface {
+    pub(crate) caps: Option<Arc<HeightCaps>>,
     pub colour: Handle<Image>,
     pub height: Handle<Image>,
     pub origin: (i32, i32),
@@ -564,6 +627,64 @@ struct BakeJob {
     baked: usize,
 }
 
+/// `NVF_TERRAIN_CACHE_GATE=0` rebuilds the surface cache's dependency set and resident
+/// keys every frame as before, to compare.
+fn terrain_cache_gate_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("NVF_TERRAIN_CACHE_GATE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Snapshot of the inputs [`update_cache`] depends on when the cache is quiet (no job,
+/// receipt, retirement, dirty stitch, removed image or settlement wait). While all of
+/// these stay equal and no `AssetEvent<Image>` touches `dependencies`, rebuilding the
+/// dependency set, `colour_missing` and sorted `CellKey`s produces the exact same
+/// `Request` and returns without changing anything.
+struct SteadyState {
+    dependencies: HashSet<AssetId<Image>>,
+    cells: Vec<(Entity, u32)>,
+    origin: (i32, i32),
+    window: [Option<Entity>; 9],
+    detail: bool,
+    layout: HeightLayout,
+    published_revision: Option<u64>,
+}
+
+fn window_slots(streamer: &Streamer, origin: (i32, i32)) -> [Option<Entity>; 9] {
+    std::array::from_fn(|i| streamer.loaded.get(&(origin.0 + (i % 3) as i32, origin.1 + (i / 3) as i32)).copied())
+}
+
+fn apply_image_event(
+    image_revisions: &mut HashMap<AssetId<Image>, u64>,
+    removed_images: &mut HashSet<AssetId<Image>>,
+    awaited_images: &mut HashSet<AssetId<Image>>,
+    event: AssetEvent<Image>,
+) {
+    match event {
+        AssetEvent::Modified { id } => {
+            *image_revisions.entry(id).or_default() += 1;
+            removed_images.remove(&id);
+            awaited_images.remove(&id);
+        }
+        AssetEvent::Removed { id } => {
+            *image_revisions.entry(id).or_default() += 1;
+            removed_images.insert(id);
+        }
+        // [design] Round 10a review (third round): an image that returns (added back
+        // after a removal) or arrives late (a replacement refused its quadrant,
+        // `image-not-loaded`) advances its revision, so the resident cell's request
+        // changes and the detail is rebuilt. Only the first of its Added /
+        // LoadedWithDependencies notifications does: it leaves both sets, so the
+        // second (in this frame or a later one) changes nothing.
+        AssetEvent::Added { id } | AssetEvent::LoadedWithDependencies { id } => {
+            let returned = removed_images.remove(&id);
+            if awaited_images.remove(&id) | returned {
+                *image_revisions.entry(id).or_default() += 1;
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Resource)]
 pub struct SurfaceCache {
     pub generation: u64,
@@ -602,6 +723,9 @@ pub struct SurfaceCache {
     pub layout: HeightLayout,
     /// Round 10a review: frames in a row the front's materials have not settled.
     unsettled_frames: u32,
+    /// Cached quiet-frame inputs for [`update_cache`] (`NVF_TERRAIN_CACHE_GATE`).
+    steady: Option<SteadyState>,
+    parked: Option<ParkedSurface>,
 }
 /// [design] Round 10a review: the longest the replacement guard waits for the front's
 /// materials to settle (frames in a row) before it starts the replacement anyway. Far
@@ -620,11 +744,22 @@ impl SurfaceCache {
         self.retirement = if retire { 3 } else { 0 };
         self.context = Some(context);
     }
+    /// A one-cell camera step has masked one edge of the immutable old atlas.
+    /// Retain the original behavior when images were removed or on a diagonal.
+    pub(crate) fn is_masked_step(&self, front: &PublishedSurface) -> bool {
+        let Some((x, y)) = self.selected_centre else { return false };
+        if !self.removed_images.is_empty() { return false; }
+        let (west, south) = front.origin;
+        let delta = (i64::from(x) - i64::from(west) - 1, i64::from(y) - i64::from(south) - 1);
+        matches!((delta, front.coverage),
+            ((1, 0), 0b110_110_110) | ((-1, 0), 0b011_011_011)
+            | ((0, 1), 0b111_111_000) | ((0, -1), 0b000_111_111))
+    }
     pub fn coverage_for(&self, publication: &PublishedSurface) -> u32 {
         if self.context.is_none() { publication.coverage } else { retained_mask(publication, &self.current) }
     }
     pub fn with_resolution(resolution: u32) -> Self {
-        Self { generation: 0, signature: None, context: None, selected_centre: None, captured_inputs: default(), stitched_dirty: default(), epoch: 0, revision: 0, current: vec![], image_revisions: default(), removed_images: default(), awaited_images: default(), image_events: default(), retirement: 0, job: None, ready: None, submitted: default(), published: None, resolution, rejected: false, detail: false, layout: HeightLayout::STORED, unsettled_frames: 0 }
+        Self { generation: 0, signature: None, context: None, selected_centre: None, captured_inputs: default(), stitched_dirty: default(), epoch: 0, revision: 0, current: vec![], image_revisions: default(), removed_images: default(), awaited_images: default(), image_events: default(), retirement: 0, job: None, ready: None, submitted: default(), published: None, resolution, rejected: false, detail: false, layout: HeightLayout::STORED, unsettled_frames: 0, steady: None, parked: None }
     }
 
     /// [design] Select independently of the immutable front, including while a job waits.
@@ -669,6 +804,7 @@ impl SurfaceCache {
         self.rejected = false;
         self.detail = detail;
         self.layout = layout;
+        self.steady = None;
         let Some(max) = max_texture_dimension_2d else { return };
         let width = atlas_width(resolution);
         if resolution_supported(resolution, max) {
@@ -702,6 +838,8 @@ impl SurfaceCache {
         self.ready = None;
         self.published = None;
         self.unsettled_frames = 0;
+        self.steady = None;
+        self.parked = None;
         *lock_or_recover(&self.submitted) = None;
     }
 }
@@ -1455,6 +1593,9 @@ pub fn backfill_cells(
     mut models: nvf_assets::model::ModelCtx,
     mut state: ResMut<crate::mesh_terrain_blend::BlendState>,
 ) {
+    // PostUpdate validates the retained exterior before conversion. The
+    // current camera may still refer to the room on the swap frame.
+    if cache.parked.is_some() || (streamer.interior.is_some() && surface_parking()) { return; }
     cache.ensure_context(&mut commands, &world, &streamer);
     if streamer.interior.is_some() { return; }
     cache.track_stitched_inputs(streamer.loaded.iter().filter_map(|(grid, entity)| {
@@ -1476,6 +1617,122 @@ pub fn backfill_cells(
             commands.entity(cell).try_insert(cache.refreshed_capture(cell, existing, surface));
         }
     }
+}
+
+/// Keep one settled exterior surface for a cut through a reversible door.
+/// Never hold a bake, a partial window or a second cache. No change to the
+/// stage's lifetime or ownership. At 512 the colour chain alone is 24 MiB.
+pub(crate) fn surface_parking() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("NVF_PLAY_TEST_SURFACE_PARK").is_none_or(|v| v == "1") && terrain_cache_gate_on())
+}
+
+#[derive(Clone, Copy)]
+struct ParkedSurface {
+    via: nvf_play::seamless::PlaceSwap,
+    travel: u64,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(crate) struct SurfaceDoor<'w, 's> {
+    staged: Option<Res<'w, crate::world::StagedStreamer>>,
+    slots: Option<Res<'w, crate::place_layers::PlaceSlots>>,
+    swaps: Option<MessageReader<'w, 's, nvf_play::seamless::PlaceSwap>>,
+    events: Option<Res<'w, Messages<AssetEvent<Image>>>>,
+    images: Res<'w, Assets<Image>>,
+    readiness: Option<Res<'w, crate::mesh_terrain_blend::BlendReadiness>>,
+    cells: Query<'w, 's, (Entity, Ref<'static, SurfaceCell>)>,
+}
+
+impl SurfaceDoor<'_, '_> {
+    fn unchanged(&self, cache: &mut SurfaceCache, world: &WorldData, outside: &Streamer) -> bool {
+        let (Some(steady), Some(p), Some(events)) = (&cache.steady, &cache.published, self.events.as_deref()) else { return false };
+        if cache.context != Some((world.world, false, cache.resolution, std::ptr::from_ref(world.lo) as usize))
+            || outside.interior.is_some() || cache.resolution > 512 || cache.rejected
+            || cache.job.is_some() || cache.ready.is_some() || cache.retirement != 0
+            || cache.unsettled_frames != 0 || !cache.stitched_dirty.is_empty()
+            || !cache.removed_images.is_empty() || !cache.awaited_images.is_empty()
+            || p.coverage != 0x1ff || p.cells != 9 || p.resolution != cache.resolution
+            || p.origin != steady.origin || steady.detail != cache.detail || steady.layout != cache.layout
+            || steady.published_revision != Some(p.revision)
+            || !cache.signature.as_ref().is_some_and(|s| s.epoch == cache.epoch && s.origin == p.origin)
+            || self.readiness.as_ref().is_some_and(|r| !r.settled(p.revision))
+            || !self.images.contains(p.colour.id()) || !self.images.contains(p.height.id())
+            || window_slots(outside, p.origin) != steady.window
+            || cache.image_events.missed_messages(events) != 0
+        {
+            return false;
+        }
+        // Validate *all* captures used by the steady gate, including possible
+        // stitching neighbours. Count plus lookup checks despawn / recycling too.
+        if self.cells.iter().count() != steady.cells.len() || steady.cells.iter().any(|&(e, tick)| {
+            !self.cells.get(e).is_ok_and(|(_, cell)| cell.last_changed().get() == tick)
+        }) {
+            return false;
+        }
+        // Read every indoor frame. Leave events for normal invalidation on a miss.
+        let mut cursor = cache.image_events.clone();
+        for event in cursor.read(events) {
+            let (AssetEvent::Added { id } | AssetEvent::Modified { id } | AssetEvent::Removed { id }
+                | AssetEvent::LoadedWithDependencies { id }) = event else { continue };
+            if steady.dependencies.contains(id) || *id == p.colour.id() || *id == p.height.id() {
+                return false;
+            }
+        }
+        cache.image_events = cursor;
+        true
+    }
+
+    fn retain(&mut self, cache: &mut SurfaceCache, world: &WorldData, streamer: &Streamer) -> bool {
+        use crate::place_layers::Slot;
+        use nvf_play::seamless::SwapMode::Cut;
+        let (Some(swaps), Some(slots)) = (self.swaps.as_mut(), self.slots.as_deref()) else { return false };
+        let mut read = swaps.read();
+        let swap = read.next().copied();
+        if read.count() != 0 { return false; }
+        if let Some(room) = streamer.interior {
+            let Some(staged) = self.staged.as_deref() else { return false };
+            if slots.current == Slot::A || slots.staged != Some(Slot::A) { return false; }
+            let parked = match (cache.parked, swap) {
+                (None, Some(via)) if via.mode == Cut && via.from.world == world.world && via.from.interior.is_none()
+                    && via.to.world == world.world && via.to.interior == Some(room) => {
+                    if lock_or_recover(&cache.submitted).is_some() { return false; }
+                    ParkedSurface { via, travel: streamer.travels }
+                }
+                (Some(p), None) if p.travel == streamer.travels && p.via.to.interior == Some(room) => p,
+                _ => return false,
+            };
+            if !self.unchanged(cache, world, &staged.0) { return false; }
+            if cache.parked.is_none() { info!("mesh terrain blend: parked exterior on travel {}", parked.travel); }
+            cache.parked = Some(parked);
+            return true;
+        }
+        let (Some(p), Some(back), Some(front)) = (cache.parked, swap, cache.published.as_ref()) else { return false };
+        if back.mode != Cut || slots.current != Slot::A || p.travel.checked_add(1) != Some(streamer.travels)
+            || back.from != p.via.to || back.to != p.via.from || back.door != p.via.partner || back.partner != p.via.door
+            || !back.feet.iter().all(|v| v.is_finite())
+            || fnv_world::cell_of(back.feet[0], back.feet[1]) != (front.origin.0 + 1, front.origin.1 + 1)
+            || !self.unchanged(cache, world, streamer)
+        {
+            return false;
+        }
+        info!("mesh terrain blend: resumed exterior on travel {}", streamer.travels);
+        cache.parked = None;
+        true
+    }
+}
+
+/// Runs instead of invalidate_context, in the same position before conversion.
+pub(crate) fn park_context(
+    mut commands: Commands, mut cache: ResMut<SurfaceCache>, world: Res<WorldData>, streamer: Res<Streamer>, mut door: SurfaceDoor,
+) {
+    if door.retain(&mut cache, &world, &streamer) { return; }
+    if cache.parked.is_some() {
+        info!("mesh terrain blend: discarded parked exterior on travel {}", streamer.travels);
+        // Even if we came back to the same exterior, require a fresh request.
+        cache.context = None;
+    }
+    cache.ensure_context(&mut commands, &world, &streamer);
 }
 
 /// [design] Epoch changes clear publications before conversion, even with no camera.
@@ -1631,10 +1888,74 @@ pub fn update_cache(
     mut materials: ResMut<Assets<TerrainMaterial>>,
     mut captures: ResMut<Assets<SurfaceCaptureMaterial>>,
 ) {
+    // Validated by park_context before conversion. No pending job or
+    // receipt is allowed into a parked cache.
+    if streamer.interior.is_some() && cache.parked.is_some() { return; }
     // Also done before material conversion in the production schedule. Keep the guard
     // here so direct callers cannot accept a receipt without context validation.
     cache.ensure_context(&mut commands, &world, &streamer);
     if cache.rejected || streamer.interior.is_some() { return; }
+    if terrain_cache_gate_on() {
+        let unsettled = cache.published.as_ref().is_some_and(|p| readiness.as_ref().is_some_and(|r| !r.settled(p.revision)));
+        if let Ok(cam) = camera.single() {
+            if cache.signature.is_some()
+                && cache.job.is_none()
+                && cache.ready.is_none()
+                && cache.retirement == 0
+                && cache.stitched_dirty.is_empty()
+                && cache.removed_images.is_empty()
+                && !unsettled
+                && cache.unsettled_frames == 0
+            {
+                let eye = bevy_to_game(cam.translation());
+                let origin = cache.selected_origin(eye.truncate());
+                let pub_rev = cache.published.as_ref().map(|p| p.revision);
+                let cache_mut = &mut *cache;
+                let epoch = cache_mut.epoch;
+                let still_steady = if let Some(steady) = cache_mut.steady.as_ref() {
+                    if steady.origin != origin
+                        || steady.detail != cache_mut.detail
+                        || steady.layout != cache_mut.layout
+                        || steady.published_revision != pub_rev
+                        || !cache_mut.signature.as_ref().is_some_and(|s| s.epoch == epoch && s.origin == origin)
+                        || window_slots(&streamer, origin) != steady.window
+                    {
+                        false
+                    } else {
+                        let mut seen = 0usize;
+                        let mut same = true;
+                        for (e, c) in &cells {
+                            if steady.cells.binary_search_by_key(&e, |&(ce, _)| ce).ok().is_none_or(|idx| steady.cells[idx].1 != c.last_changed().get()) {
+                                same = false;
+                                break;
+                            }
+                            seen += 1;
+                        }
+                        same && seen == steady.cells.len()
+                    }
+                } else {
+                    false
+                };
+                if still_steady {
+                    let mut image_hit = false;
+                    if let (Some(steady), Some(events)) = (cache_mut.steady.as_ref(), events.as_deref()) {
+                        for event in cache_mut.image_events.read(events).copied() {
+                            if let AssetEvent::Added { id } | AssetEvent::Modified { id } | AssetEvent::Removed { id } | AssetEvent::LoadedWithDependencies { id } = event {
+                                if steady.dependencies.contains(&id) {
+                                    apply_image_event(&mut cache_mut.image_revisions, &mut cache_mut.removed_images, &mut cache_mut.awaited_images, event);
+                                    image_hit = true;
+                                }
+                            }
+                        }
+                    }
+                    if !image_hit {
+                        return;
+                    }
+                }
+            }
+        }
+        cache.steady = None;
+    }
     let mut dependencies = HashSet::new();
     for (_, cell) in &cells { dependencies.extend(cell.image_dependencies().iter().copied()); }
     cache.image_revisions.retain(|id, _| dependencies.contains(id));
@@ -1646,21 +1967,8 @@ pub fn update_cache(
             _ => false,
         }).copied().collect();
         for event in changed {
-            match event {
-                AssetEvent::Modified { id } => { *cache.image_revisions.entry(id).or_default() += 1; cache.removed_images.remove(&id); cache.awaited_images.remove(&id); }
-                AssetEvent::Removed { id } => { *cache.image_revisions.entry(id).or_default() += 1; cache.removed_images.insert(id); }
-                // [design] Round 10a review (third round): an image that returns (added back
-                // after a removal) or arrives late (a replacement refused its quadrant,
-                // `image-not-loaded`) advances its revision, so the resident cell's request
-                // changes and the detail is rebuilt. Only the first of its Added /
-                // LoadedWithDependencies notifications does: it leaves both sets, so the
-                // second (in this frame or a later one) changes nothing.
-                AssetEvent::Added { id } | AssetEvent::LoadedWithDependencies { id } => {
-                    let returned = cache.removed_images.remove(&id);
-                    if cache.awaited_images.remove(&id) | returned { *cache.image_revisions.entry(id).or_default() += 1; }
-                }
-                _ => {}
-            }
+            let cache_mut = &mut *cache;
+            apply_image_event(&mut cache_mut.image_revisions, &mut cache_mut.removed_images, &mut cache_mut.awaited_images, event);
         }
     }
     // [design] Round 10a review (second round): a cell whose bake copies bind a colour image
@@ -1668,7 +1976,11 @@ pub fn update_cache(
     // resident (`missing-colour-image`): its copy could never be prepared, so a replacement
     // waiting for its draw would never receive a receipt. An image not loaded yet is still
     // waited for, as before. The cell returns (and bakes) when the image is added back.
-    let colour_missing: HashSet<Entity> = cells.iter().filter(|(_, c)| c.colour_images().any(|id| cache.removed_images.contains(&id) && !images.contains(id))).map(|(e, _)| e).collect();
+    let colour_missing: HashSet<Entity> = if terrain_cache_gate_on() && cache.removed_images.is_empty() {
+        HashSet::new()
+    } else {
+        cells.iter().filter(|(_, c)| c.colour_images().any(|id| cache.removed_images.contains(&id) && !images.contains(id))).map(|(e, _)| e).collect()
+    };
     let resolution = cache.resolution;
     let width = atlas_width(resolution);
     let layout = cache.layout;
@@ -1740,6 +2052,28 @@ pub fn update_cache(
             info!("{}", job.report);
             cache.published = Some(publication);
         }
+        let unsettled_now = cache.published.as_ref().is_some_and(|p| readiness.as_ref().is_some_and(|r| !r.settled(p.revision)));
+        if terrain_cache_gate_on()
+            && cache.job.is_none()
+            && cache.ready.is_none()
+            && cache.retirement == 0
+            && cache.stitched_dirty.is_empty()
+            && cache.removed_images.is_empty()
+            && !unsettled_now
+            && cache.unsettled_frames == 0
+        {
+            let mut snapshot: Vec<(Entity, u32)> = cells.iter().map(|(e, c)| (e, c.last_changed().get())).collect();
+            snapshot.sort_unstable_by_key(|&(e, _)| e);
+            cache.steady = Some(SteadyState {
+                dependencies,
+                cells: snapshot,
+                origin,
+                window: window_slots(&streamer, origin),
+                detail: cache.detail,
+                layout: cache.layout,
+                published_revision: cache.published.as_ref().map(|p| p.revision),
+            });
+        }
         return;
     }
     if cache.retirement > 0 { cache.retirement -= 1; return; }
@@ -1777,6 +2111,7 @@ pub fn update_cache(
     // [design] Round 10a: with landscape detail the height atlas carries the detail rows.
     let rows = height_atlas_rows(layout, cache.detail);
     let mut heights = empty_height_atlas_rows(layout, rows);
+    let mut caps = crate::mesh_terrain_blend::nvf_blend_above().then(HeightCaps::default);
     let mut expected = HashSet::new();
     // [design] #2551: the bake's copies and camera sit at the cells' true world places (the
     // slots' offsets from the publication's origin, under a root moved to that origin), so
@@ -1787,6 +2122,11 @@ pub fn update_cache(
     for (_, cell) in &resident {
         let slot = (cell.grid.0 - origin.0, cell.grid.1 - origin.1);
         encode_surface_cell(layout, &mut heights, slot, cell, &slots);
+        if let Some(caps) = &mut caps {
+            let reuse = cache.published.as_ref().filter(|p| p.layout == layout && copied.contains(&cell.grid))
+                .and_then(|p| Some((p.caps.as_deref()?, (cell.grid.0 - p.origin.0, cell.grid.1 - p.origin.1))));
+            caps.fill(slot, layout.grid(), &cell.heights, reuse);
+        }
         if copied.contains(&cell.grid) { continue; }
         for (mesh, draw) in &cell.quadrants {
             let Some(handle) = mesh.upload(&mut meshes) else { continue };
@@ -1896,7 +2236,7 @@ pub fn update_cache(
         root, receipt, copied: copied.len(), baked,
         publication: PublishedSurface { colour, height, origin, cells: resident.len(), resolution, revision: 0,
             coverage: signature.cells.iter().fold(0, |m, k| m | (1 << ((k.grid.1-origin.1)*3+k.grid.0-origin.0))), keys: signature.cells,
-            layout, palette, detail, palette_use },
+            layout, palette, detail, palette_use, caps: caps.map(Arc::new) },
         report,
     });
 }
@@ -2280,16 +2620,18 @@ pub(crate) mod tests {
             ("volumetric clouds", crate::volumetric_clouds::VOLUME_LAYER),
             ("flat clouds beside the volume", crate::volumetric_clouds::FLAT_CLOUD_LAYER),
             ("photo light markers", crate::photo_lights::MARKER_LAYER),
-            // A seamless doors place of slot B or C draws on its own place, water and decal
-            // layers (#5771).
-            ("slot B place", Slot::B.layers().0), ("slot B water", Slot::B.layers().1), ("slot B decal", Slot::B.layers().2),
-            ("slot C place", Slot::C.layers().0), ("slot C water", Slot::C.layers().1), ("slot C decal", Slot::C.layers().2),
+            ("grass", crate::grass::GRASS_LAYER),
+            // A seamless doors place of slot B or C draws on its own place, water, decal and
+            // grass layers (#5771).
+            ("slot B place", Slot::B.layers().0), ("slot B water", Slot::B.layers().1), ("slot B decal", Slot::B.layers().2), ("slot B grass", Slot::B.grass()),
+            ("slot C place", Slot::C.layers().0), ("slot C water", Slot::C.layers().1), ("slot C decal", Slot::C.layers().2), ("slot C grass", Slot::C.grass()),
         ];
         for (i, a) in layers.iter().enumerate() {
             for b in &layers[i + 1..] { assert_ne!(a.1, b.1, "{} and {}", a.0, b.0); }
         }
-        // Slot A is the world's, the water's and the decals' layers as they always were.
+        // Slot A is the world's, the water's, the decals' and the grass's layers as they always were.
         assert_eq!(Slot::A.layers(), (0, crate::reflection::WATER_LAYER, crate::decals::DECAL_LAYER));
+        assert_eq!(Slot::A.grass(), crate::grass::GRASS_LAYER);
         // RenderLayers::layer literal calls in particles.rs/effect_shaders.rs are test
         // fixtures, not further production reservations. Multi-layer views combine these.
     }
@@ -3048,7 +3390,7 @@ pub(crate) mod tests {
         assert!(cache.job.is_none() && cache.published.is_none() && cache.generation == 1);
         assert!(app.world().resource::<Assets<Image>>().is_empty());
     }
-    fn cache_fixture() -> (App, impl Sized) { cache_fixture_with_tracking(false) }
+    pub(crate) fn cache_fixture() -> (App, impl Sized) { cache_fixture_with_tracking(false) }
     fn cache_fixture_with_tracking(tracking: bool) -> (App, impl Sized) {
         let (app, files, _) = fixture(tracking, false);
         (app, files)
@@ -3197,7 +3539,7 @@ pub(crate) mod tests {
         tick(app);
         assert!(app.world().resource::<SurfaceCache>().job.is_none());
     }
-    fn move_camera(app: &mut App, cell: (i32, i32)) {
+    pub(crate) fn move_camera(app: &mut App, cell: (i32, i32)) {
         move_camera_point(app, Vec2::new(cell.0 as f32 * 4096.0 + 1024.0, cell.1 as f32 * 4096.0 + 1024.0));
     }
     fn move_camera_point(app: &mut App, point: Vec2) {
@@ -4113,5 +4455,164 @@ pub(crate) mod tests {
         }).join();
         assert!(mutex.is_poisoned());
         assert_eq!(lock_or_recover(&mutex).take(), Some(42));
+    }
+
+    #[test]
+    fn parked_exterior_requires_the_same_door_cells_and_texture_stream() {
+        use crate::place_layers::{PlaceSlots, Slot};
+        use crate::world::StagedStreamer;
+        use nvf_play::{Location, seamless::{PlaceSwap, SwapMode}};
+        for miss in ["none", "other door", "cell", "image", "lost stage", "lost messages"] {
+            let (mut app, _files) = cache_fixture();
+            tick(&mut app);
+            let w = app.world_mut();
+            let world = w.resource::<WorldData>().world;
+            let ext = Location { world, interior: None };
+            let room = Location { world, interior: Some(72) };
+            let via = PlaceSwap { from: ext, to: room, door: 1, partner: 2, cell: 72,
+                feet: [1024., 1024., 0.], heading_deg: 0., mode: SwapMode::Cut };
+            let before = w.resource::<SurfaceCache>().generation;
+            let entity = w.resource::<Streamer>().loaded[&(0, 0)];
+            let dep = *w.get::<SurfaceCell>(entity).unwrap().image_dependencies().iter().next().unwrap();
+            let mut stage = w.resource::<Streamer>().staged_copy();
+            stage.interior = room.interior;
+            let mut s = w.resource_mut::<Streamer>();
+            s.swap_place(&mut stage);
+            s.travels += 1;
+            w.insert_resource(StagedStreamer(stage));
+            w.insert_resource(PlaceSlots { current: Slot::B, staged: Some(Slot::A) });
+            w.init_resource::<Messages<PlaceSwap>>();
+            w.write_message(via);
+            let check = w.register_system(park_context);
+            w.run_system(check).unwrap();
+            assert!(w.resource::<SurfaceCache>().parked.is_some());
+            tick(&mut app);
+            let w = app.world_mut();
+            match miss {
+                "cell" => w.get_mut::<SurfaceCell>(entity).unwrap().set_changed(),
+                "image" => { w.write_message(AssetEvent::<Image>::Modified { id: dep }); }
+                "lost stage" => w.resource_mut::<PlaceSlots>().staged = None,
+                "lost messages" => {
+                    let mut events = w.resource_mut::<Messages<AssetEvent<Image>>>();
+                    events.write(AssetEvent::Modified { id: dep });
+                    events.update();
+                    events.update();
+                }
+                _ => {}
+            }
+            w.run_system(check).unwrap();
+            if !matches!(miss, "none" | "other door") {
+                assert!(w.resource::<SurfaceCache>().published.is_none(), "{miss}");
+                continue;
+            }
+            let mut stage = w.remove_resource::<StagedStreamer>().unwrap().0;
+            let mut s = w.resource_mut::<Streamer>();
+            s.swap_place(&mut stage);
+            s.travels += 1;
+            w.insert_resource(StagedStreamer(stage));
+            w.insert_resource(PlaceSlots { current: Slot::A, staged: Some(Slot::B) });
+            w.write_message(PlaceSwap { from: room, to: ext, door: if miss == "none" { 2 } else { 22 }, partner: 1, ..via });
+            w.run_system(check).unwrap();
+            let cache = w.resource::<SurfaceCache>();
+            assert!(cache.parked.is_none());
+            if miss == "none" {
+                assert!(cache.published.is_some());
+                tick(&mut app);
+                assert_eq!(app.world().resource::<SurfaceCache>().generation, before);
+            } else {
+                assert!(cache.published.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn steady_gate_caches_quiet_state_and_invalidates_on_cell_image_or_window_changes() {
+        let (mut app, _files) = cache_fixture();
+        // One quiet frame populates the steady snapshot; a second reuses it with no job.
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_some());
+        let generation = app.world().resource::<SurfaceCache>().generation;
+        tick(&mut app);
+        let cache = app.world().resource::<SurfaceCache>();
+        assert!(cache.steady.is_some());
+        assert_eq!(cache.generation, generation);
+        assert!(cache.job.is_none());
+
+        // An AssetEvent<Image> for a dependent image breaks out of the steady path and starts a bake.
+        let entity = app.world().resource::<Streamer>().loaded[&(0, 0)];
+        let dep = *app.world().get::<SurfaceCell>(entity).unwrap().image_dependencies().iter().next().unwrap();
+        app.world_mut().resource_mut::<Messages<AssetEvent<Image>>>().write(AssetEvent::Modified { id: dep });
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_none());
+        assert!(app.world().resource::<SurfaceCache>().job.is_some());
+        finish(&mut app);
+
+        // Quiet again: steady snapshot returns, then a SurfaceCell mutation invalidates it.
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_some());
+        app.world_mut().get_mut::<SurfaceCell>(entity).unwrap().heights[0] += 1.0;
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_none());
+        assert!(app.world().resource::<SurfaceCache>().job.is_some());
+        finish(&mut app);
+
+        // Quiet again: removing a cell from Streamer.loaded updates coverage instead of reusing steady.
+        tick(&mut app);
+        assert!(app.world().resource::<SurfaceCache>().steady.is_some());
+        app.world_mut().resource_mut::<Streamer>().loaded.remove(&(1, 1));
+        tick(&mut app);
+        assert_eq!(app.world().resource::<SurfaceCache>().published.as_ref().unwrap().coverage.count_ones(), 8);
+    }
+}
+
+#[cfg(test)]
+mod height_cap_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_only_complete_misses_on_each_subdivision() {
+        for grid in [32, 64, 96, 128] {
+            let mut a = HeightCaps::default();
+            let mut h = vec![-100.0; (grid + 1) * (grid + 1)];
+            // The common corner of four tiles affects all four.
+            h[(grid + 1) * (grid / 16) + grid / 16] = 99.0;
+            h[grid * (grid + 1) + grid] = 300.0;
+            a.fill((0, 0), grid, &h, None);
+            for x in [100.0, 280.0] {
+                for y in [100.0, 270.0] {
+                    assert!(!a.above([x, y], [x, y], 111.0, 8.0));
+                    assert!(a.above([x, y], [x, y], 111.1, 8.0));
+                }
+            }
+            assert!(!a.above([100.0; 2], [4080.0; 2], 1000.0, 8.0));
+            assert!(!a.above([4070.0; 2], [4080.0; 2], 290.0, 8.0));
+            assert!(!a.above([510.0; 2], [580.0; 2], -25.0, 8.0));
+            assert!(a.above([515.0; 2], [580.0; 2], -25.0, 8.0));
+            assert!(!a.above([4095.0, 300.0], [4096.0, 380.0], 480.0, 8.0));
+            let mut b = HeightCaps::default();
+            b.fill((1, 0), grid, &[], Some((&a, (0, 0))));
+            assert!(b.above([4099.0, 300.0], [4120.0, 380.0], 480.0, 8.0));
+            assert!(!b.above([4099.0, 300.0], [4120.0, 380.0], 60.0, 8.0));
+            h[0] = f32::NAN;
+            b.fill((1, 0), grid, &h, None);
+            assert!(!b.above([4099.0, 300.0], [4120.0, 380.0], 480.0, 8.0));
+        }
+    }
+
+    #[test]
+    fn malformed_and_uncertain_spans_keep_the_blend() {
+        let mut a = HeightCaps::default();
+        a.fill((0, 0), 32, &[2.0; 1089], None);
+        let p = [300.0; 2];
+        for v in [f32::NAN, f32::INFINITY, -f32::INFINITY, 1e6] {
+            assert!(!a.above([v, 200.0], p, 42.0, 8.0));
+            assert!(!a.above(p, [400.0, v], 42.0, 8.0));
+            assert!(!a.above(p, p, v, 8.0));
+            assert!(!a.above(p, p, 42.0, v));
+        }
+        assert!(!a.above(p, p, -100.0, 8.0));
+        assert!(!a.above(p, p, 42.0, 0.0));
+        assert!(!a.above(p, p, 42.0, 64.0));
+        assert!(a.above(p, p, 42.0, 8.0));
     }
 }

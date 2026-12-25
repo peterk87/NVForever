@@ -94,6 +94,7 @@ use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::prelude::*;
 use bevy::tasks::{ComputeTaskPool, ParallelSlice};
 use fnv_game::quest_targets::{DoorGraph, Place as QuestPlace};
+use fnv_sim::form::FormMap;
 use fnv_sim::FormId;
 use marker::{CustomMarker, LineTo, Piece};
 use model::{ObjectiveLine, QuestKey, WorldMap};
@@ -101,8 +102,9 @@ use outline::Outline;
 use travel::{Ask, FastTravelAsk, FastTravelConfirmed, Popup};
 pub(crate) use view::MapView;
 use nvf_assets::GameData;
-use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use bevy::platform::collections::hash_map::Entry;
+use bevy::platform::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 // ---- the tabs ---------------------------------------------------------------------------
@@ -1637,7 +1639,7 @@ impl DataState {
     /// The markers of `world` not found yet that the map does not show either (no
     /// Visible flag, not shown by a script), for the compass's Hide Unmapped Places
     /// tweak [design: docs/design/tweaks.md].
-    pub fn unmapped_of(&self, world: u32, game: Option<&fnv_game::Game>) -> std::collections::HashSet<u32> {
+    pub fn unmapped_of(&self, world: u32, game: Option<&fnv_game::Game>) -> bevy::platform::collections::HashSet<u32> {
         self.all_markers()
             .filter(|m| {
                 if m.world != world || self.discovered.contains(&m.form) {
@@ -1984,7 +1986,7 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
             let note = st.notes.entry(n.0).or_insert_with(|| read::note(w.lo, w.schema, n.0)).clone();
             if let Some(note) = note.as_ref() {
                 // The player's tweak takes in every quest under way [design: docs/design/tweaks.md].
-                let under_way = g.tweaks.notes_of_all_quests && note.quest.and_then(|q| g.quests.get_key_value(&FormId(q))).is_some_and(|(q, s)| listed(g, *q, s) && !s.completed && !s.failed);
+                let under_way = g.tweaks.notes_of_all_quests && note.quest.and_then(|q| g.quests.get(&FormId(q)).map(|s| (q, s))).is_some_and(|(q, s)| listed(g, FormId(q), s) && !s.completed && !s.failed);
                 if !st.notes_of_active || (note.quest.is_some() && note.quest == st.active_quest) || under_way {
                     // The player string codes as they read now (the bounty notices'
                     // "&PCName;", "&PCRace;" [observed: FalloutNV.esm]); the cache keeps
@@ -4259,7 +4261,7 @@ fn way_out(st: &mut DataState, game: &Game, m: &WorldMap, t: &Target) -> Option<
     let graph = st.door_graph.get_or_insert_with(|| DoorGraph::build(refs));
     let doors = st.door_routes.path(graph, &sim.world, &destroyed, here, there, ignores_locks)?.to_vec();
     // Where the compass and the Local Map mark a door too (#9314).
-    let none = HashMap::new();
+    let none = FormMap::default();
     let bounds = game.script.as_ref().and_then(|s| s.rt.as_ref()).map_or(&none, |rt| &rt.game.data.object_bounds);
     let place = |d: FormId| {
         let (interior, world, pos) = door_place(sim, bounds, d)?;
@@ -4537,7 +4539,7 @@ fn targets_of(st: &mut DataState, game: &Game, q: u32) -> Vec<Target> {
 /// A door's place now for the maps' quest markers: its interior (or `None`), its worldspace
 /// (0 indoors) and where it is marked, as the compass marks it
 /// (`crate::compass::door_stand`, #9314).
-fn door_place(sim: &SimState, bounds: &HashMap<FormId, [i16; 6]>, d: FormId) -> Option<(Option<u32>, u32, [f32; 3])> {
+fn door_place(sim: &SimState, bounds: &FormMap<[i16; 6]>, d: FormId) -> Option<(Option<u32>, u32, [f32; 3])> {
     let pos = crate::compass::door_stand(sim, Some(bounds), d)?;
     let cell = sim.refs.get(d)?.cell?;
     Some(match sim.refs.cell_world.get(&cell) {
@@ -5410,13 +5412,13 @@ mod tests {
         let at = [1000.0, 4000.0, 64.0];
         let sim = crate::compass::tests::sim_with_a_door(at, [0.0; 3], None, [1000.0, 4700.0, 64.0]);
         // The model's middle is 800 units along its own +y.
-        let bounds: HashMap<_, _> = [(FormId(0x100), [-100, 780, 0, 100, 820, 250])].into_iter().collect();
+        let bounds: FormMap<_> = [(FormId(0x100), [-100, 780, 0, 100, 820, 250])].into_iter().collect();
         let (interior, world, pos) = door_place(&sim, &bounds, FormId(0x10)).unwrap();
         assert_eq!((interior, world), (None, 0x40));
         assert!((0..3).all(|i| (pos[i] - [1000.0, 4800.0, 64.0][i]).abs() < 0.01), "{pos:?}");
         // Indoors by its cell; without bounds at the reference.
-        assert_eq!(door_place(&sim, &HashMap::new(), FormId(0x11)), Some((Some(0x21), 0, [0.0; 3])));
-        assert_eq!(door_place(&sim, &HashMap::new(), FormId(0x10)), Some((None, 0x40, at)));
+        assert_eq!(door_place(&sim, &FormMap::default(), FormId(0x11)), Some((Some(0x21), 0, [0.0; 3])));
+        assert_eq!(door_place(&sim, &FormMap::default(), FormId(0x10)), Some((None, 0x40, at)));
         assert_eq!(door_place(&sim, &bounds, FormId(0x99)), None);
     }
 

@@ -2,7 +2,6 @@
 //! odds and ends (docs/handoff/xnvse-remaining.md, the "other" group) [documented: their
 //! pages].
 
-use crate::traits::*;
 use fnv_game::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -175,8 +174,9 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 return Some(Ok(world_ref_health(g, r, name == "setcurrenthealth", args)));
             };
             let full = g.full_health(item);
+            // NVFIM patch: the reference's own group of units.
+            let group = g.temp_group(r);
             let Ok(inv) = g.world.inventory_mut(c) else { return Some(Ok(XVal::Num(0.0))) };
-            let group = inv.groups().find(|(i, _, _)| *i == item).map(|(_, e, _)| e);
             if name == "getcurrenthealth" {
                 XVal::Num(full * f64::from(group.map_or(1.0, |e| e.condition_or_whole())))
             } else {
@@ -219,6 +219,17 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         "removemeir" => {
             let Some((c, item)) = subject.and_then(|r| g.temp_item(r)) else { return Some(Ok(XVal::Num(0.0))) };
+            // NVFIM patch: a group's reference moves that group only, and the units keep
+            // their condition and mods in the target (the original moves the extra data
+            // list with them).
+            let pick = subject.map_or(fnv_sim::Pick::ANY, |r| g.temp_pick(r));
+            if let Some(to) = form(args, 0) {
+                let n = g.world.inventory_mut(c).map(|inv| if pick == fnv_sim::Pick::ANY { inv.count(item) } else { inv.count_at(item, pick) }).unwrap_or(0);
+                if n <= 0 {
+                    return Some(Ok(XVal::Num(0.0)));
+                }
+                return Some(Ok(XVal::Num(f64::from(u8::from(g.world.transfer_at(c, to, item, n, pick).unwrap_or(0) > 0)))));
+            }
             let n = g.world.inventory_mut(c).map(|inv| inv.count(item)).unwrap_or(0);
             // The whole stack; returns 1 on successful removal both when moving to a
             // target container and when deleting without a target [observed: 2026-11-25,
@@ -234,6 +245,20 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         }
         "equipme" | "unequipme" => {
             let Some((c, item)) = subject.and_then(|r| g.temp_item(r)) else { return Some(Ok(XVal::Num(0.0))) };
+            // NVFIM patch: a group's reference equips a unit of that group.
+            let pick = subject.map_or(fnv_sim::Pick::ANY, |r| g.temp_pick(r));
+            if name == "equipme" && pick != fnv_sim::Pick::ANY {
+                // ITR's OnPreWeaponSwitch, as the whole-stack EquipMe (EquipItem) sends it.
+                g.itr_before_weapon_equip(c, item, pick, true);
+                if let Ok(e) = g.world.equip_at(c, item, pick) {
+                    for u in e.unequipped {
+                        g.item_event(c, u, fnv_game::game::event::ON_UNEQUIP, Some(fnv_script::vm::Value::Ref(c.0)));
+                    }
+                    g.equip_events(c, item, e.consumed);
+                    g.sync_actor_effects(c);
+                }
+                return Some(Ok(XVal::Num(0.0)));
+            }
             // Both take no parameters, so they set no NoUnequip / NoEquip lock
             // [documented: GECK wiki EquipMe, UnequipMe; `schemas/script/functions.json`].
             // Passing EquipItem's flag here locked a mod's holstered weapon on for good (#6184).
