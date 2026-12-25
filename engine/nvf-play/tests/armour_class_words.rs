@@ -109,7 +109,7 @@ fn the_armour_class_shows_in_the_chosen_language_on_both_cards() {
 
     // The load order's own word wins, and only where it has one.
     assert!(words::set_language("ru"));
-    labels::set(&[("sarmorweightlight".to_string(), Setting::Str("Xyzzy".into()))].into());
+    labels::set(&[("sarmorweightlight".to_string(), Setting::Str("Xyzzy".into()))].into_iter().collect());
     assert_eq!(shown(&mut sim), ["Xyzzy", "Средняя", "Тяжёлая"]);
     assert!(words::set_language(words::ENGLISH));
     assert_eq!(shown(&mut sim), ["Xyzzy", "Medium", "Heavy"]);

@@ -1150,6 +1150,7 @@ impl DrawnCells<'_> {
     /// The cells fully drawn: the LOD terrain is cut out there. A cell let go at
     /// gpu_ready.rs's cap is left out until its own ground is on the GPU ([`gate_ground`]),
     /// so the LOD terrain is not cut out under ground that is not drawn yet.
+    #[cfg(test)]
     pub fn full(&self) -> HashSet<Grid> {
         self.full_of(&self.cells(false)).0
     }
@@ -1197,7 +1198,7 @@ pub fn drawn_cells(loaded: impl Iterator<Item = (Grid, bool)>, ring: Option<&Has
     out
 }
 
-/// Leave out of `full` ([`DrawnCells::full`]) the cells whose own ground is not on the GPU
+/// Leave out of `full` ([`DrawnCells::full_of`]) the cells whose own ground is not on the GPU
 /// (`waits`: the cell entity was let go at gpu_ready.rs's cap and its land meshes are still
 /// queued), so the LOD terrain stays under them until it is [design; observed before: the
 /// distant ground blank under such a cell until its own was uploaded, gpu_ready.rs]:

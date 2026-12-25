@@ -2520,17 +2520,6 @@ impl PlayerBody {
         Some((r.root, rig))
     }
 
-    /// Borrowed view of a built player rig `(root, skel, nodes)` without cloning
-    /// `ActorRig` per frame, for `nif_mirror`'s per-frame index [design].
-    pub(crate) fn script_rig_ref(
-        &self,
-        first_person: bool,
-    ) -> Option<(Entity, &Arc<nvf_assets::actor::PreparedSkeleton>, &[Entity])> {
-        let body = self.body.as_ref()?;
-        let r = if first_person { body.first.as_ref()? } else { &body.third };
-        Some((r.root, &r.animator.skel, &r.animator.nodes))
-    }
-
     /// Both player rig animators `(first, third)` and whether the first-person rig is
     /// currently shown, for KF `ScriptLine:` text-key dispatch (`anim_sounds.rs`) [design].
     pub(crate) fn script_animators(&self) -> (Option<&Animator>, Option<&Animator>, bool) {
