@@ -679,4 +679,6 @@ impl Plugin for EnvironmentLightPlugin {
 }
 
 #[cfg(test)]
+pub(crate) mod test_light;
+#[cfg(test)]
 mod tests;

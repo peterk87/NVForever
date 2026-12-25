@@ -30,7 +30,7 @@ pub struct PhotoLightGizmos;
 /// The markers' render layer. Only the main camera has it (main.rs `setup`): the water's
 /// mirror and the scene cube would draw them into reflections that a photo then shows. No
 /// seamless doors place's layer, so [`crate::place_layers::twin`] keeps it in every slot.
-pub const MARKER_LAYER: usize = 34;
+pub const MARKER_LAYER: usize = 37;
 
 /// Shadow near plane, game units.
 const NEAR: f32 = 4.0;

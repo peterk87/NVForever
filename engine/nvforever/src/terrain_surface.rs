@@ -2620,10 +2620,6 @@ pub(crate) mod tests {
             ("volumetric clouds", crate::volumetric_clouds::VOLUME_LAYER),
             ("flat clouds beside the volume", crate::volumetric_clouds::FLAT_CLOUD_LAYER),
             ("photo light markers", crate::photo_lights::MARKER_LAYER),
-            // A seamless doors place of slot B or C draws on its own place, water and decal
-            // layers (#5771).
-            ("slot B place", Slot::B.layers().0), ("slot B water", Slot::B.layers().1), ("slot B decal", Slot::B.layers().2),
-            ("slot C place", Slot::C.layers().0), ("slot C water", Slot::C.layers().1), ("slot C decal", Slot::C.layers().2),
             ("grass", crate::grass::GRASS_LAYER),
             // A seamless doors place of slot B or C draws on its own place, water, decal and
             // grass layers (#5771).

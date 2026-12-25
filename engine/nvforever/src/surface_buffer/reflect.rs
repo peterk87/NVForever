@@ -3006,13 +3006,8 @@ mod tests {
     /// is written every frame or only on a change; an unchanged one is not written again.
     #[test]
     fn the_views_cube_follows_the_cameras_at_once() {
+        use crate::environment_light::test_light::{put, set_intensity, take_off};
         use crate::extract_on_change::test_worlds::{app, render_entity, render_world, written};
-        let light = |n: u128, intensity: f32| EnvironmentMapLight {
-            diffuse_map: Handle::Uuid(bevy::asset::uuid::Uuid::from_u128(n), std::marker::PhantomData),
-            specular_map: Handle::Uuid(bevy::asset::uuid::Uuid::from_u128(n + 1), std::marker::PhantomData),
-            intensity,
-            ..default()
-        };
         let mut seen = [Vec::new(), Vec::new()];
         for (on_change, seen) in [false, true].into_iter().zip(&mut seen) {
             let mut app = app();
@@ -3031,19 +3026,19 @@ mod tests {
                 cube.map(|_| written::<ReflectCube>(app, view))
             };
             assert_eq!(frame(&mut app), None, "no light, no cube");
-            app.world_mut().entity_mut(camera).insert(light(1, 1.0));
+            put(app.world_mut(), camera, 1, 1.0);
             let first = frame(&mut app);
             assert!(first.is_some());
             assert_eq!(frame(&mut app) == first, on_change, "an unchanged cube is written again only without the gate");
-            app.world_mut().get_mut::<EnvironmentMapLight>(camera).unwrap().intensity = 2.0;
+            set_intensity(app.world_mut(), camera, 2.0);
             assert_ne!(frame(&mut app), first);
-            app.world_mut().entity_mut(camera).insert(light(7, 2.0));
+            put(app.world_mut(), camera, 7, 2.0);
             frame(&mut app);
             app.world_mut().entity_mut(camera).insert(crate::taa::TemporalAa::default());
             frame(&mut app);
-            app.world_mut().entity_mut(camera).remove::<EnvironmentMapLight>();
+            take_off(app.world_mut(), camera);
             assert_eq!(frame(&mut app), None, "taken off");
-            app.world_mut().entity_mut(camera).insert(light(7, 2.0));
+            put(app.world_mut(), camera, 7, 2.0);
             frame(&mut app);
         }
         let [every_frame, on_change] = seen;

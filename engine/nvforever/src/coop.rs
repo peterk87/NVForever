@@ -2022,7 +2022,6 @@ fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff:
         // The new run did not take over: this one joins again.
         coop.handed_off = false;
         let _ = carried_join();
-        let _ = carried_resume();
         let code = coop.joined_code.clone().unwrap_or_default();
         if let Some(resume) = carried_resume() {
             info!("co-op: the new run did not take over: going straight back to the host");
