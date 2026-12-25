@@ -616,10 +616,9 @@ controller type, with the models, bases and references whose sequences have one:
 - As built: the view ray is met against the water surfaces within activation reach
   (`fnv_phys::PhysWorld::water_on_ray`): a placed volume's top, the cell's surface, by
   the precedence the swimming check uses (a placed volume over the cell water hides it).
-  The water is drunk from when its surface comes before the first solid hit and before
-  the target the crosshair would otherwise pick, so what floats above the surface or
-  stands in front of it keeps the crosshair [hypothesis: an item sunk under the surface
-  yields to the water]. The water is the placed reference's (its PWAT's water type),
+  The water is drunk from when its surface comes before the first solid hit and the
+  crosshair has no other prompt to offer, so an item floating above the surface or a
+  footlocker sunk under it keeps the crosshair. The water is the placed reference's (its PWAT's water type),
   else the cell's XCWT, else the worldspace's NAM2 [documented: GECK wiki
   GetCellWaterForm]. Cell water has no reference: the target is its water type
   (`Game::drink_water` takes a WATR as itself) [design]. Drink is offered only when the

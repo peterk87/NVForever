@@ -521,7 +521,7 @@ struct TargetPicker<'a,'w,'s>{
 }
 impl TargetPicker<'_,'_,'_>{
     fn at(&mut self,eye:[f32;3],dir:[f32;3],publish_crosshair:bool)->(Option<Targeted>, Option<String>){
-        let phys=self.phys.as_deref_mut();
+        let mut phys=self.phys.as_deref_mut();
         let sim=&mut *self.sim;
         let play=self.play;
         let visuals=self.visuals;
@@ -551,7 +551,7 @@ impl TargetPicker<'_,'_,'_>{
         };
         Some((id, distance))
     });
-    let hit = phys.and_then(|p| {
+    let hit = phys.as_deref_mut().and_then(|p| {
         let mut filter = p.player.as_ref().map_or_else(Filter::default, |c| Filter::excluding(c.key()));
         // Trigger volumes do not block the view [hypothesis].
         filter.exclude_layers.insert(layers::TRIGGER);
@@ -800,6 +800,9 @@ impl TargetPicker<'_,'_,'_>{
     let body_ray_distance = |actor: u32| {
         crate::hitvol::ray_miss(&parts?.by_ref.get(&actor)?.segments, ray_origin, ray_dir, body_ray)
     };
+    // A container the ray hits wins over the box of a workbench the ray went past.
+    let passed = |id: u32| activators.contains(&id) && phys.as_deref().is_some_and(|p| p.world.ref_collision_box(id).is_some());
+    let kept = pick::set_aside_passed(raw_hit, kept, REACH, |id| containers.contains(&id) && describe_once(id).is_some(), passed);
     let picked = pick::choose_inside_with_body(hit, raw_hit, kept, REACH, yields, body_ray_distance, |id| describe_once(id).is_some());
     // How far the sleeper's body is from the eye: its posed bones (`crate::hitvol::ActorParts`,
     // which follow the lying body), else its render boxes (rough: the bind pose).
@@ -838,13 +841,14 @@ impl TargetPicker<'_,'_,'_>{
         let empty = holds_nothing(game, sim, form_id, &action);
         Targeted { form_id, name, action, distance, source, crime, empty, through }
     });
-    // Open water met before anything solid, and nearer than the target picked, is drunk
-    // from (#8372): what floats above the surface or stands in front of it keeps the
-    // crosshair [hypothesis: the original's crosshair can be on cell water, GECK wiki
-    // GetCrosshairRefEx; that something sunk under the surface yields to the water is
-    // ours]. GetCrosshairRef stays the collision hit above.
+    // Open water met before anything solid is drunk from (#8372) when the crosshair has
+    // nothing else to offer: whatever has a prompt keeps it, above the surface or sunk
+    // under it [observed: player report, the footlockers on the flooded floor of the
+    // Magnetohydraulics Complex (Old World Blues, 0x03014467 the water) could not be
+    // opened from above, Drink took their place]. GetCrosshairRef stays the collision hit
+    // above.
     let chosen = match (water, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
-        (Some((id, distance)), Some(rt)) if raw_hit.is_none_or(|h| distance < h.distance) && chosen.as_ref().is_none_or(|c| distance < c.distance) => {
+        (Some((id, distance)), Some(rt)) if raw_hit.is_none_or(|h| distance < h.distance) && chosen.as_ref().is_none_or(|c| distance < c.distance && !c.prompted()) => {
             water_target(rt, sim, id, distance).or(chosen)
         }
         _ => chosen,

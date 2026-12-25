@@ -365,6 +365,25 @@ pub fn set_aside_enclosing(
     boxes.iter().filter(|b| !yielding.contains(&b.0)).map(|&(id, enter, _, rough)| (id, enter, rough)).collect()
 }
 
+/// The boxes without those of activators the ray went past to hit a container: when the
+/// first collision hit `raw` is a container that can be opened (`container`) within
+/// `reach`, every box of a reference with collision of its own that the ray did not strike
+/// (`passed`) is set aside [design]. The Sink's storage cabinet (0x0300D58C) hangs over
+/// the reloading bench (0x0300421C, an activator, 147 units tall with its shelf); the ray
+/// to the cabinet enters the bench's render box first, so the bench was the target
+/// [observed: player report and play logs, `target 0x0300421C Reloading Bench (Activate)
+/// by Bounds`]. The bench has solid collision, so a ray that reaches the cabinet went past
+/// it. An activator without collision keeps its box: that box is all there is to aim at.
+/// Only a direct hit on a container counts, so a switch panel still wins over a smaller
+/// switch behind it (#3323).
+pub fn set_aside_passed(raw: Option<RayHit>, mut boxes: Vec<BoxSpan>, reach: f32, container: impl FnOnce(u32) -> bool, passed: impl Fn(u32) -> bool) -> Vec<BoxSpan> {
+    let Some(hit) = raw.filter(|h| h.distance <= reach).and_then(|h| h.form_id) else { return boxes };
+    if boxes.iter().any(|b| b.0 != hit) && container(hit) {
+        boxes.retain(|b| b.0 == hit || !passed(b.0));
+    }
+    boxes
+}
+
 /// A bed an actor lies on (or is getting onto or off) yields the crosshair to that actor
 /// when the actor's body is within `reach` of the eye [design, #3231: what the original
 /// targets is not captured]. The ray enters the bed's box, which encloses the mattress,
@@ -669,6 +688,27 @@ mod tests {
         let actor = RayHit { form_id: Some(8), distance: 70.0 };
         let p = choose_precise_first(Some(actor), [(8, 65.0, true)], REACH, ANY).unwrap();
         assert_eq!((p.form_id, p.source), (8, Source::Collision));
+    }
+
+    /// The Sink's cabinet (12) over the reloading bench (10): the ray enters the bench's box
+    /// at 60, leaves it at 110 and hits the cabinet at 100, or at 120 behind the box.
+    #[test]
+    fn a_container_hit_past_a_solid_activator_wins_over_its_box() {
+        let boxes = || vec![(10, 60.0, 110.0, false), (12, 99.0, 140.0, false)];
+        let pick = |raw: RayHit, container: bool, solid: bool| {
+            let kept = set_aside_passed(Some(raw), boxes(), REACH, |id| id == 12 && container, |id| id == 10 && solid);
+            choose_inside(Some(raw), Some(raw), kept, REACH, |_, _| false, ANY).unwrap().form_id
+        };
+        for distance in [100.0, 120.0] {
+            let cabinet = RayHit { form_id: Some(12), distance };
+            assert_eq!(pick(cabinet, true, true), 12);
+            // Not a container, or an activator with nothing solid to miss: as before.
+            assert_eq!(pick(cabinet, false, true), 10);
+            assert_eq!(pick(cabinet, true, false), 10);
+        }
+        // The bench itself hit, or a wall: the bench.
+        assert_eq!(pick(RayHit { form_id: Some(10), distance: 80.0 }, true, true), 10);
+        assert_eq!(pick(RayHit { form_id: None, distance: 80.0 }, true, true), 10);
     }
 
     /// #3351: the open locker in the Sloan barracks. The ray enters the locker's box (10)
