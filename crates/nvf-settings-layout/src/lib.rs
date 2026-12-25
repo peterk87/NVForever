@@ -617,6 +617,7 @@ pub const SECTIONS: &[Section] = &[
             "tweak-modding-needs-skill",
             "tweak-barter-repair-discount",
             "tweak-crafted-item-health-pct",
+            "tweak-craft-from-containers",
             "tweak-repair-xp",
             "tweak-free-item-price",
         ],

@@ -101,6 +101,7 @@ pub mod drivables;
 pub mod coverage;
 pub mod connections;
 pub mod crafting;
+pub mod crafting_near;
 pub mod creature_weapons;
 pub mod ghost_people;
 pub mod crime;

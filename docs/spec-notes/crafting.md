@@ -204,3 +204,14 @@ original independent list. No separate crafting rule/effect handler is added.
 Authored native/hand-built producer-to-consumer, late-requirement, immediate
 quantity and physical navigation controls are uncompiled and unexecuted at this
 source checkpoint; loaded-game and phone acceptance remain open.
+
+## 5. Ingredients in nearby containers
+
+[design: NVForever's own, not in the original] With Tweaks > "Craft From Nearby
+Containers" above 0 (metres, up to 20; 0, the default, is off) the menu counts what lies in
+the containers round the player and takes from them what the player does not carry, the
+nearest first (`fnv_game::crafting_near`). Only containers the player may open freely
+count: enabled, unlocked, not someone else's, not a trader's stock. Weapons and armour are
+never taken from one. Nothing moves before something is made. While the menu is open the
+counts in the containers are published to scripts as the temporary RefMap `*_NVFCraftNear`
+(item to count), for mods that draw a crafting page of their own.

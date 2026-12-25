@@ -430,13 +430,14 @@ fn free_crafting(rt: &crate::script::Runtime) -> bool {
 }
 
 /// What the player lacks to make `r` once (with the world in the runtime).
-fn lacks(rt: &mut crate::script::Runtime, r: &RecipeDef) -> Vec<fnv_game::crafting::Missing> {
+/// `near`: the containers that count besides the player (`fnv_game::crafting_near`).
+fn lacks(rt: &mut crate::script::Runtime, r: &RecipeDef, near: &[FormId]) -> Vec<fnv_game::crafting::Missing> {
     // The player's tweak: in god mode a recipe needs nothing [design: docs/design/tweaks.md].
     if free_crafting(rt) {
         return Vec::new();
     }
     let skill = r.skill.map_or(0.0, |(av, _)| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, av));
-    let counts: Vec<(FormId, i64)> = r.ingredients.iter().map(|&(i, _)| (i, rt.game.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0) as i64)).collect();
+    let counts: Vec<(FormId, i64)> = r.ingredients.iter().map(|&(i, _)| (i, rt.game.crafting_count(near, i))).collect();
     missing(r, 1, |_| skill, |i| counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1))
 }
 
@@ -467,8 +468,9 @@ pub(crate) fn refresh_open(rt: &mut crate::script::Runtime, sim: &mut SimState, 
                     u32::MAX
                 } else {
                     crate::script::with_world(rt, sim, |rt| {
-                        if lacks(rt, &r).is_empty() {
-                            let counts: Vec<(FormId, i64)> = r.ingredients.iter().map(|&(i, _)| (i, rt.game.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0) as i64)).collect();
+                        let near = rt.game.crafting_containers();
+                        if lacks(rt, &r, &near).is_empty() {
+                            let counts: Vec<(FormId, i64)> = r.ingredients.iter().map(|&(i, _)| (i, rt.game.crafting_count(&near, i))).collect();
                             times_possible(&r, |i| counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1))
                         } else {
                             0
@@ -500,10 +502,14 @@ pub(crate) fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, open: &O
         subs.dedup();
         let filter = subs.get(open.filter.wrapping_sub(1)).map(|s| s.1);
         let known = all.len();
-        let have = |rt: &mut crate::script::Runtime, item: FormId| rt.game.world.item_count(FormId::PLAYER_REF, item).unwrap_or(0) as i64;
+        // The containers round the player count too (`fnv_game::crafting_near`), and a mod's
+        // own crafting page reads what they hold.
+        let near = rt.game.crafting_containers();
+        rt.game.publish_crafting_near(&near, all.iter().flat_map(|r| r.ingredients.iter().map(|i| i.0)).collect());
+        let have = |rt: &mut crate::script::Runtime, item: FormId| rt.game.crafting_count(&near, item);
         // The recipes that can be made now come first, each part by name (owner's
         // request 2026-10-26).
-        let mut listed: Vec<(&RecipeDef, bool)> = all.iter().filter(|r| filter.is_none_or(|f| r.subcategory == Some(f))).map(|r| (r.as_ref(), lacks(rt, r).is_empty())).collect();
+        let mut listed: Vec<(&RecipeDef, bool)> = all.iter().filter(|r| filter.is_none_or(|f| r.subcategory == Some(f))).map(|r| (r.as_ref(), lacks(rt, r, &near).is_empty())).collect();
         listed.sort_by_key(|&(_, ready)| !ready);
         let shown: Vec<&RecipeDef> = listed.iter().map(|l| l.0).collect();
         let ysi_on = rt.game.ysi_active();
@@ -846,10 +852,11 @@ fn keys(
         let Some(recipe) = chosen.and_then(|f| rt.game.data.recipe(f)) else { return };
         // Any can be made: how many? (module notes)
         let most = crate::script::with_world(rt, &mut sim, |rt| {
-            if !lacks(rt, &recipe).is_empty() {
+            let near = rt.game.crafting_containers();
+            if !lacks(rt, &recipe, &near).is_empty() {
                 return 0;
             }
-            let counts: Vec<(FormId, i64)> = recipe.ingredients.iter().map(|&(i, _)| (i, rt.game.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0) as i64)).collect();
+            let counts: Vec<(FormId, i64)> = recipe.ingredients.iter().map(|&(i, _)| (i, rt.game.crafting_count(&near, i))).collect();
             times_possible(&recipe, |i| counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1))
         });
         if should_prompt_quantity(rt.game.improved_recipe_menu(), most) {
@@ -944,8 +951,9 @@ fn make_recipe(
     p2b_hooks: Option<&mut crate::codemod_p2b::Phase2bEventQueue>,
 ) {
     let made = crate::script::with_world(rt, sim, |rt| {
+        let near = rt.game.crafting_containers();
         let skill = recipe.skill.map_or(0.0, |(av, _)| fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, av));
-        let counts: Vec<(FormId, i64)> = recipe.ingredients.iter().map(|&(i, _)| (i, rt.game.world.item_count(FormId::PLAYER_REF, i).unwrap_or(0) as i64)).collect();
+        let counts: Vec<(FormId, i64)> = recipe.ingredients.iter().map(|&(i, _)| (i, rt.game.crafting_count(&near, i))).collect();
         let lack = missing(recipe, times, |_| skill, |i| counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1));
         let free = free_crafting(rt);
         if !lack.is_empty() && !free {
@@ -957,7 +965,7 @@ fn make_recipe(
             let n = if free { want.min(counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1)) } else { want };
             let n = n.min(i64::from(i32::MAX)) as i32;
             if n > 0 {
-                rt.game.world.remove_item(FormId::PLAYER_REF, i, n).map_err(|e| format!("{e:?}"))?;
+                rt.game.crafting_take(&near, i, n).map_err(|e| format!("{e:?}"))?;
             }
         }
         let mut added = Vec::new();
