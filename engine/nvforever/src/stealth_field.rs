@@ -28,7 +28,9 @@
 //!
 //! Log lines: `stealth field: on (Chameleon 75): <n> meshes see-through (refracting,
 //! strength 0.030)`, `stealth field: <n> Pip-Boy button glows drawn plain while the menus
-//! are up` and `stealth field: off`.
+//! are up` and `stealth field: off`; for an NPC, `stealth field: <name> <ref> on
+//! (Chameleon 95: from <magic item> <id> (<effect>, ability) 95)`, naming each source
+//! ([`chameleon_sources`], #9140).
 
 use crate::limbs::ActorRig;
 use crate::pipboy_arm::PipBoyPart;
@@ -239,6 +241,8 @@ struct ActorTarget {
     name: String,
     chameleon: f64,
     dead: bool,
+    /// Where its Chameleon comes from, for the log ([`chameleon_sources`]); empty without.
+    from: String,
 }
 
 #[derive(SystemParam)]
@@ -290,7 +294,7 @@ impl ActorDrawing<'_, '_> {
             // fields need dirty-ancestor tracking yet.
             for _ in self.removed_children.read() {}
             for target in active_targets {
-                let ActorTarget { root, reference, name, chameleon, .. } = target;
+                let ActorTarget { root, reference, name, chameleon, from, .. } = target;
                 let mut field = ActorField { reference, name, originals: HashMap::new(), pending: false };
                 let descendants: HashSet<_> = std::iter::once(root).chain(self.children.iter_descendants(root)).collect();
                 for e in descendants {
@@ -307,7 +311,7 @@ impl ActorDrawing<'_, '_> {
                     self.commands.entity(e).insert(MaterialOverride { source: original.clone(), copy: copy.clone() });
                     field.originals.insert(e, (original, copy));
                 }
-                info!("stealth field: {} 0x{reference:08X} on (Chameleon {chameleon:.0})", field.name);
+                info!("stealth field: {} 0x{reference:08X} on (Chameleon {chameleon:.0}{from})", field.name);
                 self.fields.0.insert(root, field);
             }
             return;
@@ -355,7 +359,7 @@ impl ActorDrawing<'_, '_> {
             }
         }
         for target in targets {
-            let ActorTarget { root, reference, name, chameleon, dead } = target;
+            let ActorTarget { root, reference, name, chameleon, dead, from } = target;
             let want = !dead && chameleon >= 1.0;
             if !want {
                 if let Some(field) = self.fields.0.remove(&root) {
@@ -407,7 +411,7 @@ impl ActorDrawing<'_, '_> {
                 field.originals.insert(e, (original, copy));
             }
             if fresh {
-                info!("stealth field: {} 0x{reference:08X} on (Chameleon {chameleon:.0})", field.name);
+                info!("stealth field: {} 0x{reference:08X} on (Chameleon {chameleon:.0}{from})", field.name);
             }
             self.fields.0.insert(root, field);
         }
@@ -422,13 +426,42 @@ fn apply_actors(script: Option<Res<ScriptState>>, actors: Query<(Entity, &ActorR
         let reference = FormId(rig.reference);
         let dead = game.is_some_and(|g| g.is_dead(reference));
         let chameleon = if dead { 0.0 } else { game.map_or(0.0, |g| fnv_game::functions::actor_value_temporary(g, reference, CHAMELEON)) };
-        let name = if !dead && chameleon >= 1.0 {
-            game.map_or_else(|| format!("0x{:08X}", rig.base), |g| g.data.name(FormId(rig.base)))
+        let (name, from) = if !dead && chameleon >= 1.0 {
+            let name = game.map_or_else(|| format!("0x{:08X}", rig.base), |g| g.data.name(FormId(rig.base)));
+            (name, game.map(|g| chameleon_sources(g, reference, chameleon)).unwrap_or_default())
         } else {
-            String::new()
+            (String::new(), String::new())
         };
-        ActorTarget { root, reference: rig.reference, name, chameleon, dead }
+        ActorTarget { root, reference: rig.reference, name, chameleon, dead, from }
     }));
+}
+
+/// Where `actor`'s Chameleon (`total`, its temporary modifier) comes from, for the log
+/// line of its stealth field (#9140: a player saw ordinary super mutants cloaked, and
+/// nothing said why): `: from <magic item> 0x… (<base effect>[, ability][, worn …]) <n>,
+/// …`, each active effect that raises it, and what is left over (a script's ModAV, a
+/// codemod) as `<n> from elsewhere`.
+fn chameleon_sources(g: &fnv_game::Game, actor: FormId, total: f64) -> String {
+    let mut parts = Vec::new();
+    let mut from_effects = 0.0;
+    for e in g.effects.iter().filter(|e| e.target == actor && !e.inactive) {
+        let Some(c) = e.change.as_ref().filter(|c| c.code == CHAMELEON && c.applied != 0.0) else { continue };
+        from_effects += c.applied;
+        let how = match (e.permanent, e.worn) {
+            (_, Some(item)) => format!(", worn {} {item}", g.data.name(item)),
+            (true, None) => ", ability".to_string(),
+            (false, None) => String::new(),
+        };
+        parts.push(format!("{} {} ({}{how}) {:.0}", g.data.name(e.source), e.source, g.data.name(e.effect), c.applied));
+    }
+    let rest = total - from_effects;
+    if rest.abs() >= 0.5 {
+        parts.push(format!("{rest:.0} from elsewhere (a script's ModAV or a codemod)"));
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!(": from {}", parts.join(", "))
 }
 
 #[cfg(test)]
@@ -480,7 +513,7 @@ mod tests {
     fn actor(app: &mut App, chameleon: f64) -> Entity {
         let root = app.world_mut().spawn_empty().id();
         let reference = 0xFF000000 + app.world().resource::<Targets>().0.len() as u32;
-        app.world_mut().resource_mut::<Targets>().0.push(ActorTarget { root, reference, name: "TestActor".into(), chameleon, dead: false });
+        app.world_mut().resource_mut::<Targets>().0.push(ActorTarget { root, reference, name: "TestActor".into(), chameleon, dead: false, from: String::new() });
         root
     }
 

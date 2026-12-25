@@ -4,7 +4,7 @@
 //!   docs/spec-notes/actors.md §10.6 "What it found"; the Ghost People's clips in
 //!   `meshes\nvdlc01\creatures\ghosts`, `fnvtool bsa list` of DeadMoney - Main.bsa,
 //!   docs/design/combat-ai.md §17.1]: a creature whose skeleton (MODL, followed through a
-//!   template with Use Model/Animation, `crate::nvse_nx::skeleton_model`) is in the
+//!   template with Use Model/Animation, `crate::live_reads::skeleton_model`) is in the
 //!   folder `nvdlc01\creatures\ghosts`, the one folder the Trappers, Harvesters and
 //!   Seekers share. No EditorID, faction or combat style is read: the skeleton is what
 //!   their clips (the sidesteps, the `1gt` throw) come with.
@@ -35,7 +35,7 @@ impl Game<'_> {
     /// Whether `actor` (a reference) is one of Dead Money's Ghost People: a creature on
     /// their skeleton (module notes).
     pub fn is_ghost_people(&self, actor: FormId) -> bool {
-        actor != FormId::PLAYER_REF && crate::nvse_nx::is_creature(self, actor) == Some(true) && ghost_people_skeleton(&crate::nvse_nx::skeleton_model(self, actor))
+        actor != FormId::PLAYER_REF && crate::live_reads::is_creature(self, actor) == Some(true) && ghost_people_skeleton(&crate::live_reads::skeleton_model(self, actor))
     }
 
     /// The speed `actor`'s combat style's Encumbered Speed Modifier reads in its dodge

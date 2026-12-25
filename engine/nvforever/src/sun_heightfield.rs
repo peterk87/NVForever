@@ -116,7 +116,7 @@ use bevy::render::render_resource::{
 };
 use bevy::render::renderer::{RenderContext, RenderDevice, RenderGraph, RenderGraphSystems, RenderQueue};
 use bevy::render::texture::GpuImage;
-use bevy::render::RenderApp;
+use bevy::render::{ExtractSchedule, RenderApp};
 use fnv_esm::{LoadOrder, Schema};
 use fnv_world::land::{load_land, LandParts, SIDE as LAND_SIDE, SPACING};
 use fnv_world::{cell_of, WorldIndex, CELL_SIZE};
@@ -2576,6 +2576,16 @@ impl HeightfieldUploadQueue {
     }
 }
 
+/// Uploads drained from [`HeightfieldUploadQueue`] during [`ExtractSchedule`] so frame `N`'s
+/// [`update_heightfield_mips`] only ever sees heightfield versions from frame `<= N` (matching
+/// `terrain_shadows::ShadowJob`'s extraction boundary under pipelined rendering).
+#[derive(Resource, Default)]
+pub(crate) struct ExtractedHeightUploads(Vec<HeightUpload>);
+
+fn extract_heightfield_uploads(uploads: Res<HeightfieldUploadQueue>, mut extracted: ResMut<ExtractedHeightUploads>) {
+    uploads.drain_into(&mut extracted.0);
+}
+
 /// Render-world readiness state: the latest heightfield `version` whose mip-0 upload AND GPU
 /// max-height mip pyramid have been recorded for each persistent heightfield `AssetId<Image>`.
 #[derive(Resource, Default)]
@@ -2585,14 +2595,16 @@ pub(crate) struct HeightfieldMipState {
 }
 
 impl HeightfieldMipState {
-    /// True when `image` has its GPU max-mip pyramid built for at least `version` (or when
-    /// `image` was never managed by [`HeightfieldUploadQueue`], e.g. external/test textures).
+    /// True when `image` has its GPU max-mip pyramid built for the exact requested `version`
+    /// (or when `image` was never managed by [`HeightfieldUploadQueue`], e.g. external/test
+    /// textures). Exact matching prevents a stale shadow job from marching against a persistent
+    /// texture that has already been overwritten in place with a newer version.
     pub(crate) fn is_ready(&self, image: AssetId<Image>, version: u64) -> bool {
         if version == 0 {
             return true;
         }
         match self.ready.get(&image) {
-            Some(&v) => v >= version,
+            Some(&v) => v == version,
             None => !self.tracked.contains_key(&image),
         }
     }
@@ -2649,7 +2661,7 @@ fn mip_layout_descriptor() -> BindGroupLayoutDescriptor {
 /// texture and dispatches `sun_heightfield_mips.wesl` to rebuild mips `1..=max_mip` on the GPU.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn update_heightfield_mips(
-    uploads: Res<HeightfieldUploadQueue>,
+    mut extracted: ResMut<ExtractedHeightUploads>,
     mut mip_state: ResMut<HeightfieldMipState>,
     mut pipe: ResMut<MipPipeline>,
     cache: Res<PipelineCache>,
@@ -2658,7 +2670,7 @@ pub(crate) fn update_heightfield_mips(
     assets: Res<AssetServer>,
     mut ctx: RenderContext,
 ) {
-    uploads.drain_into(&mut pipe.pending);
+    pipe.pending.append(&mut extracted.0);
 
     // Record every seen image so `HeightfieldMipState::is_ready` holds terrain_shadows back
     // until both its mip-0 upload and its GPU max-mip pyramid are recorded.
@@ -2853,8 +2865,10 @@ impl Plugin for SunHeightfieldPlugin {
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .insert_resource(uploads)
+            .init_resource::<ExtractedHeightUploads>()
             .init_resource::<HeightfieldMipState>()
             .init_resource::<MipPipeline>()
+            .add_systems(ExtractSchedule, extract_heightfield_uploads)
             .add_systems(RenderGraph, update_heightfield_mips.in_set(RenderGraphSystems::Begin));
     }
 }
@@ -4832,7 +4846,8 @@ mod tests {
         assert_eq!(field.valid.len(), SIDE * SIDE);
         assert_eq!(field.height_at(10.0, 10.0), Some(123.0));
 
-        // HeightfieldMipState gates readiness on tracked images until mip pass runs.
+        // HeightfieldMipState gates readiness on tracked images until mip pass runs, and
+        // requires exact version equality so stale jobs never read an overwritten texture.
         let mut mip_state = HeightfieldMipState::default();
         assert!(mip_state.is_ready(first_handle.id(), 1), "untracked image passes");
         mip_state.tracked.insert(first_handle.id(), 2);
@@ -4840,6 +4855,21 @@ mod tests {
         mip_state.ready.insert(first_handle.id(), 2);
         assert!(mip_state.is_ready(first_handle.id(), 2));
         assert!(!mip_state.is_ready(first_handle.id(), 3), "newer version waits");
+        assert!(!mip_state.is_ready(first_handle.id(), 1), "stale job version refused after overwrite");
+        // Extract boundary moves queued uploads once without leaking later main-world pushes.
+        let mut extract_app = App::new();
+        let queue = HeightfieldUploadQueue::default();
+        queue.push(HeightUpload { image: first_handle.id(), side: SIDE as u32, version: 4, payload: UploadPayload::Full(Vec::new()), owner: ImageOwner::of(&first_handle) });
+        extract_app
+            .insert_resource(queue.clone())
+            .init_resource::<ExtractedHeightUploads>()
+            .add_systems(Update, extract_heightfield_uploads);
+        extract_app.update();
+        assert_eq!(extract_app.world().resource::<ExtractedHeightUploads>().0.len(), 1);
+        assert_eq!(extract_app.world().resource::<ExtractedHeightUploads>().0[0].version, 4);
+        // A push after extraction stays queued until the next extraction boundary.
+        queue.push(HeightUpload { image: first_handle.id(), side: SIDE as u32, version: 5, payload: UploadPayload::Full(Vec::new()), owner: ImageOwner::of(&first_handle) });
+        assert_eq!(extract_app.world().resource::<ExtractedHeightUploads>().0.len(), 1);
     }
 
     /// A GPU image that comes late (pipelined rendering, a busy first frame) must not cost the map

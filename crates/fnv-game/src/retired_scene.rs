@@ -5,7 +5,7 @@
 //! See docs/spec-notes/temporary-scene-bases.md for the bounded save policy.
 
 use crate::game::{Game, GameSnapshot, RetiredSceneBase};
-use crate::nvse_data::{CLONE_BASE, CLONE_LOCAL};
+use crate::ext_state::nvse_data::{CLONE_BASE, CLONE_LOCAL};
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -172,7 +172,7 @@ impl Game<'_> {
     }
 
     /// Reserve past clone IDs without restoring the corresponding temporary forms.
-    pub(crate) fn next_clone_identity(&mut self, local: bool) -> Result<FormId, String> {
+    pub fn next_clone_identity(&mut self, local: bool) -> Result<FormId, String> {
         loop {
             let next = self.clone_seq.checked_add(1).filter(|n| *n <= MAX_SEQUENCE)
                 .ok_or("temporary clone identity space exhausted")?;

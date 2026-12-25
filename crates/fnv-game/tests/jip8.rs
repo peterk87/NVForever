@@ -2,6 +2,7 @@
 //! actor base data, actor effects, ingestibles and base effects, weapons, idles, body-part
 //! names and limb models, cells and water.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -225,7 +226,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 /// The value a query's last line sets.
@@ -425,7 +426,7 @@ fn weapons() {
     assert_eq!(n(&mut g, "GetWeapon1stPersonModel TestGun 0"), 0.0);
     // A model argument that is no form (an empty reference) changes nothing; no model
     // argument clears.
-    let set = |g: &mut Game, args: &[XVal]| fnv_game::nvse::call(g, &RunCtx::default(), "setweapon1stpersonmodel", None, args).unwrap().unwrap();
+    let set = |g: &mut Game, args: &[XVal]| fnv_extender::nvse::call(g, &RunCtx::default(), "setweapon1stpersonmodel", None, args).unwrap().unwrap();
     set(&mut g, &[XVal::Ref(WEAP), XVal::Num(4.0), XVal::Ref(0)]);
     set(&mut g, &[XVal::Ref(WEAP), XVal::Num(5.0)]);
     let changes = g.weapon_model_changes();
@@ -666,7 +667,7 @@ fn a_load_drops_the_models_scripts_set() {
 SetWeapon1stPersonModel TestGun 0"#);
     assert_eq!(g.weapon_model_changes().len(), 1);
     let snapshot = g.snapshot();
-    let back = Game::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() }, &snapshot).unwrap();
+    let back = fnv_extender::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..GameConfig::default() }, &snapshot).unwrap();
     assert!(back.weapon_model_changes().is_empty());
     assert_eq!(back.weapon_model_stamp(), empty);
 }

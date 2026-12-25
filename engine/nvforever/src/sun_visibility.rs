@@ -762,9 +762,9 @@ pub(crate) fn marking_needed(vis: Res<SunVisibility>, air: Option<Res<crate::med
     vis.active() || air.is_some_and(|a| a.0) || !marked.is_empty()
 }
 
-type ViewCandidate = (Entity, Has<SunVisibilityView>, Has<FlyCam>, Has<ReflectionCamera>, Has<LensCamera>);
+type ViewCandidate = (Entity, Has<SunVisibilityView>, Has<FlyCam>, Has<ReflectionCamera>, Has<LensCamera>, Has<crate::codemod_render_fx::CodemodRttCamera>);
 /// The world cameras and the views still marked.
-type ViewFilter = Or<(With<FlyCam>, With<ReflectionCamera>, With<LensCamera>, With<SunVisibilityView>)>;
+type ViewFilter = Or<(With<FlyCam>, With<ReflectionCamera>, With<LensCamera>, With<crate::codemod_render_fx::CodemodRttCamera>, With<SunVisibilityView>)>;
 /// The sun light and the lights still marked.
 type LightCandidate = (Entity, Has<Sun>, Has<OutdoorSunLight>);
 type LightFilter = Or<(With<Sun>, With<OutdoorSunLight>)>;
@@ -791,8 +791,8 @@ pub(crate) fn mark_targets(
             commands.entity(e).try_remove::<OutdoorSunLight>();
         }
     }
-    for (e, marked, fly, reflection, lens) in &views {
-        let want = active && (fly || reflection || lens);
+    for (e, marked, fly, reflection, lens, rtt) in &views {
+        let want = active && (fly || reflection || lens || rtt);
         if want && !marked {
             commands.entity(e).try_insert(SunVisibilityView);
         } else if !want && marked {
@@ -1535,12 +1535,13 @@ pub(crate) mod tests {
         let world_cam = app.world_mut().spawn(FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }).id();
         let mirror = app.world_mut().spawn(ReflectionCamera).id();
         let lens = app.world_mut().spawn(LensCamera).id();
+        let rtt = app.world_mut().spawn(crate::codemod_render_fx::CodemodRttCamera).id();
         let menu = app.world_mut().spawn(Name::new("Lockpicking camera")).id();
         app.update();
         let w = app.world();
         assert!(w.get::<OutdoorSunLight>(sun).is_some());
         assert!(w.get::<OutdoorSunLight>(shade).is_none());
-        for cam in [world_cam, mirror, lens] {
+        for cam in [world_cam, mirror, lens, rtt] {
             assert!(w.get::<SunVisibilityView>(cam).is_some());
         }
         assert!(w.get::<SunVisibilityView>(menu).is_none());
@@ -1561,7 +1562,7 @@ pub(crate) mod tests {
         app.update();
         let w = app.world();
         assert!(w.get::<OutdoorSunLight>(sun).is_none());
-        for cam in [world_cam, mirror, lens] {
+        for cam in [world_cam, mirror, lens, rtt] {
             assert!(w.get::<SunVisibilityView>(cam).is_none());
         }
     }

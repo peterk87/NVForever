@@ -2,6 +2,7 @@
 //! AddNewEffect, primitives, the requests to the engine (dismemberment, shots, sounds),
 //! models, VATS, the gun wobble, sequence frequencies and the nothing values.
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -88,7 +89,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -265,8 +266,8 @@ fn requests_and_switches() {
     assert_eq!(
         g.combat_requests,
         vec![
-            CombatRequest::Dismember { actor: FormId(NPC_REF), location: 7, by: None, explode: Some(true) },
-            CombatRequest::Fire { from: FormId(NPC_REF), weapon: FormId(WEAP), muzzle: None },
+            CombatRequest::Dismember { actor: FormId(NPC_REF), location: 7, by: None, explode: Some(true), dressing: false },
+            CombatRequest::Fire { from: FormId(NPC_REF), weapon: FormId(WEAP), muzzle: None, aim: None },
         ]
     );
     q(&mut g, "NpcRef.PlaySound3DNode TestSound \"Bip01 Head\"");
@@ -344,11 +345,11 @@ fn anim_sequence_frequency_semantics_and_sanitization() {
     assert!(g.anim_frequency(stat, "Forward").unwrap().is_sign_positive());
 
     // Direct sanitization helper rejects NaN/Inf and normalizes negative/signed zero.
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(f32::NAN), None);
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(f32::INFINITY), None);
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(f32::NEG_INFINITY), None);
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(-1.0), Some(0.0));
-    assert_eq!(fnv_game::nvse_jip14::sanitize_anim_frequency(-0.0).unwrap().to_bits(), 0.0_f32.to_bits());
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(f32::NAN), None);
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(f32::INFINITY), None);
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(f32::NEG_INFINITY), None);
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(-1.0), Some(0.0));
+    assert_eq!(fnv_extender::nvse_jip14::sanitize_anim_frequency(-0.0).unwrap().to_bits(), 0.0_f32.to_bits());
 
     // Non-finite map entries are ignored on read (falling back to wildcard) and
     // negative map entries clamp to 0.0.

@@ -867,7 +867,9 @@ fn take_inbox(
                     infamy: infamy.iter().map(|(r, d)| (FormId(*r), f64::from(*d))).collect(),
                 };
                 let got = rt.game.take_coop_kill_credit(&c);
-                info!("co-op: kill credit for {}: +{got} XP, karma {karma:+}{}", FormId(target), if killer { " (the kill)" } else { "" });
+                // What the host sent and what this game made of it: its perks, XP tweak and
+                // code mods come between (the `xp:` line before this one) (#6327).
+                info!("co-op: kill credit for {}: +{got} XP of the {xp} the host sent, karma {karma:+}{}", FormId(target), if killer { " (the kill)" } else { "" });
                 if got > 0.0 {
                     say(&mut corner, trf("+{xp} XP", &[("xp", &got)]));
                 }
@@ -1179,7 +1181,10 @@ fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut
             warn!("co-op: a kill credit for {} was dropped: no player has that actor", c.player);
             continue;
         };
-        credits.push(Shared::KillCredit { to, target: c.target.0, target_base: c.target_base.map_or(0, |b| b.0), npc: c.npc, xp: c.xp.max(0.0).round() as u32, karma: c.karma.round() as i32, killer: c.killer, infamy: c.infamy.iter().map(|(r, d)| (r.0, d.round() as i32)).collect() });
+        let xp = c.xp.max(0.0).round() as u32;
+        // The guest logs the same number as it comes in (#6327).
+        info!("co-op: kill credit for {} to player {}: {xp} XP, karma {:+}{}", c.target, to + 1, c.karma, if c.killer { " (the kill)" } else { "" });
+        credits.push(Shared::KillCredit { to, target: c.target.0, target_base: c.target_base.map_or(0, |b| b.0), npc: c.npc, xp, karma: c.karma.round() as i32, killer: c.killer, infamy: c.infamy.iter().map(|(r, d)| (r.0, d.round() as i32)).collect() });
     }
     for h in rt.game.take_coop_hit_credits() {
         let Some(to) = id_of(h.player) else { continue };

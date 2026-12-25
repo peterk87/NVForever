@@ -532,12 +532,73 @@ const OBSTACLE_REACH: f32 = 24.0;
 const OBSTACLE_LOW: f32 = 28.0;
 const OBSTACLE_HIGH: f32 = fnv_nav::jump::JUMP_HEIGHT + 8.0;
 
+/// The longest a jump over an obstacle is held to its way, seconds [design: a jump of
+/// `fnv_nav::jump::JUMP_HEIGHT` lands after 0.85 s on the level; past this the actor hangs
+/// on something, and the stuck rule takes over in the air as well].
+const LEAP_MAX: f32 = 1.5;
+
+/// How far from its first jump an actor's climb is still the same one, game units [design].
+const SAME_CLIMB: f32 = 128.0;
+
+/// An actor's jumps at an obstacle (actor-jumps.md §4): what is decided at the take-off
+/// holds until it lands, whatever the frames between.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Leap {
+    /// In the air on it, or about to take off, until then at the latest.
+    until: Option<f32>,
+    /// The way it jumped when that was not its path's (a detour): kept to in the air.
+    along: Option<[f32; 2]>,
+    /// Where it first took off, and the greatest height it has landed at since.
+    from: [f32; 3],
+    top: f32,
+}
+
+impl Leap {
+    /// It takes off at `feet`, heading `h` with its path going `dir`, after `before`.
+    fn take_off(before: Option<&Leap>, feet: [f32; 3], h: [f32; 2], dir: [f32; 2], now: f32) -> Leap {
+        let same = before.filter(|l| (feet[0] - l.from[0]).hypot(feet[1] - l.from[1]) <= SAME_CLIMB);
+        Leap { until: Some(now + LEAP_MAX), along: (h[0] * dir[0] + h[1] * dir[1] < 0.99).then_some(h), from: same.map_or(feet, |l| l.from), top: same.map_or(feet[2], |l| l.top) }
+    }
+
+    /// Whether it is still on its jump at `feet`; `down`: standing, no jump asked for.
+    /// The second: it landed more than a step above any place it had landed at, which is
+    /// getting on, though no nearer along its path.
+    fn step(&mut self, feet: [f32; 3], down: bool, now: f32) -> (bool, bool) {
+        let Some(until) = self.until else { return (false, false) };
+        if !down {
+            return (now < until, false);
+        }
+        self.until = None;
+        let climbed = feet[2] > self.top + fnv_phys::CharacterParams::default().step_height;
+        if climbed {
+            self.top = feet[2];
+        }
+        (false, climbed)
+    }
+}
+
+/// On the ground and not on its way up: on a jump that rises along an edge the controller
+/// calls the body grounded for some frames, which is no landing and no ground to jump
+/// from again (#9899).
+fn standing(ch: &fnv_phys::Character) -> bool {
+    ch.grounded && ch.vertical_speed <= 0.0
+}
+
+/// The way of an actor in the air on a [`Leap`]: the one it jumped (`along`), or its path's
+/// (`dir`). Its stuck rule counts on and advises nothing (`Unstuck::aloft`).
+fn keep_way(rule: Option<&mut Unstuck>, feet: [f32; 3], along: Option<[f32; 2]>, dir: [f32; 2], dt: f32) -> Advice {
+    if let Some(u) = rule {
+        u.aloft(feet, dir, dt);
+    }
+    Advice::Head(along.unwrap_or(dir))
+}
+
 /// What an actor walking with physics does at a ledge link or an obstacle: its velocity
 /// over the ledge, and whether it jumps now.
 fn hop_or_obstacle(phys: &mut PhysState, id: u32, f: &fnv_nav::Follower, walker: &Walker, want: [f32; 2], stats: &mut [usize; 6], hopped: &mut HashMap<u32, (usize, usize)>) -> ([f32; 2], bool) {
     let _span = fnv_sim::detail_spans::on().then(|| info_span!("ai::hop_or_obstacle").entered());
     let Some(b) = phys.npcs.get(&id) else { return (want, false) };
-    let (feet, grounded, radius) = (b.ch.feet, b.ch.grounded && !b.ch.swimming, b.ch.params.radius);
+    let (feet, grounded, radius) = (b.ch.feet, standing(&b.ch) && !b.ch.swimming, b.ch.params.radius);
     if let Some((hop, landing)) = f.hop() {
         // Over a ledge: the arc's speed to the landing, jumping up a climb and stepping
         // off a drop (the controller carries the body through the air).
@@ -587,7 +648,9 @@ fn hop_or_obstacle(phys: &mut PhysState, id: u32, f: &fnv_nav::Follower, walker:
         let past = low.unwrap_or(reach) + radius;
         let from = [feet[0] + dir[0] * past, feet[1] + dir[1] * past, feet[2] + OBSTACLE_HIGH];
         let top = phys.ray(from, [0.0, 0.0, -1.0], OBSTACLE_HIGH + OBSTACLE_LOW, filter.clone()).map(|hit| hit.point[2]);
+        // Up to an item out of reach from its way it does (issue #9899).
         let way = f.path.legs.get(f.leg).and_then(|l| l.points.get(f.next)).map_or(feet[2], |p| p[2]);
+        let way = walker.climbs_for(feet, way).map_or(way, |z| z.max(way));
         let step = fnv_phys::CharacterParams::default().step_height;
         if fnv_nav::jump::obstacle_lands_on_top(top, feet[2], way, step) {
             if hopped.insert(id, (usize::MAX, 0)) != Some((usize::MAX, 0)) {
@@ -675,6 +738,8 @@ struct PhysMover<'a> {
     /// The ledge each actor last went over (its path's leg and the hop's take-off point):
     /// counted and logged once.
     hopped: &'a mut HashMap<u32, (usize, usize)>,
+    /// Actors' jumps at obstacles, under way or their last ([`Leap`]).
+    leaps: &'a mut HashMap<u32, Leap>,
     /// The keyframed barrier (a force field, a gate) each actor stands held at: logged once.
     barred: &'a mut HashMap<u32, u32>,
     now: f32,
@@ -700,6 +765,10 @@ struct PhysMover<'a> {
     /// to the end of their walks too, and the walker's last stretch given before the fight
     /// no longer holds them ([`Skip`], #3341).
     creatures_fighting: &'a HashSet<u32>,
+    /// Creatures on their way to a spot of their sandbox they only wander to
+    /// (`fnv_ai::sandbox::Sandbox::walks_to_wander`): not taken where the body they are
+    /// drawn with has no room (#9290).
+    wandering: &'a HashSet<u32>,
 }
 
 /// An actor walking on with its AI off (SetActorsAI 0): where it was when the AI went
@@ -856,6 +925,18 @@ impl Mover for PhysMover<'_> {
             give_up(phys, walker, f);
             return None;
         }
+        // On a jump over an obstacle it keeps to its way until it is down (`Leap`).
+        let (mut leaping, mut along) = (false, None);
+        if let Some(l) = self.leaps.get_mut(&id) {
+            let b = &phys.npcs[&id];
+            let (on, climbed) = l.step(feet, (standing(&b.ch) && !b.jump) || b.ch.swimming, self.now);
+            (leaping, along) = (on, l.along);
+            if let Some(u) = self.unstuck.get_mut(&id).filter(|_| climbed) {
+                u.reset();
+            }
+        }
+        // Up on what it climbs for an item out of reach, above its path.
+        let climbing = f.path.legs.last().and_then(|l| l.points.last()).is_some_and(|e| feet[2] > e[2] + phys.npcs[&id].ch.params.step_height && walker.climbs_for(feet, e[2]).is_some());
         let span = fnv_sim::detail_spans::on().then(|| info_span!("ai::steer").entered());
         let mut steer = f.steer(feet);
         drop(span);
@@ -870,6 +951,8 @@ impl Mover for PhysMover<'_> {
                 f = new;
                 (WalkEvent::Moved, [0.0, 0.0])
             }
+            // Over its goal in the air: it comes down there first.
+            Steer::Arrived | Steer::OffPath if leaping => (WalkEvent::Moved, [0.0, 0.0]),
             Steer::Arrived | Steer::OffPath => {
                 phys.remove_npc(id);
                 walker.travelled += (feet[0] - walker.feet[0]).hypot(feet[1] - walker.feet[1]);
@@ -933,12 +1016,32 @@ impl Mover for PhysMover<'_> {
             // player on it ran into the other one it passed (#3341).
             // On a mismatch the walker would end the walk on the navmesh under the feet, or
             // where there is none lift it towards the goal's height: a new path from here
-            // first, as above.
-            Steer::Walk { remaining, .. } if remaining < LAST_STRETCH && f.leg + 1 == f.path.legs.len() && !self.fighting.contains_key(&actor) && !self.creatures_fighting.contains(&id) => {
+            // first, as above. Nor up on a rock, climbing to the item on it: the walker would
+            // take it down through the rock to the navmesh (#9899).
+            Steer::Walk { remaining, .. } if !leaping && !climbing && remaining < LAST_STRETCH && f.leg + 1 == f.path.legs.len() && !self.fighting.contains_key(&actor) && !self.creatures_fighting.contains(&id) => {
                 match (judged && !f.fits_goal(feet)).then(|| walker.off_path(nav, feet, &f)).flatten() {
                     Some(new) => {
                         f = new;
                         (WalkEvent::Moved, [0.0, 0.0])
+                    }
+                    // A creature drawn larger than its character, wandering to a spot its
+                    // body has no room at (a low pocket the navmesh runs into): the
+                    // walker, which knows no collision, would take it in. Its walk ends
+                    // here instead, as one with no room on the way does below, and its
+                    // sandbox chooses again later [design, #9290].
+                    None if self.wandering.contains(&id) && f.destination().is_some_and(|g| !phys.drawn_body_fits(id, g.pos)) => {
+                        info!(
+                            "actor {id:08X} wanders to a place with no room for its body as drawn, {remaining:.0} units on: its walk ends at ({:.0}, {:.0}, {:.0})",
+                            feet[0], feet[1], feet[2]
+                        );
+                        self.unstuck.remove(&id);
+                        phys.remove_npc(id);
+                        walker.travelled += (feet[0] - walker.feet[0]).hypot(feet[1] - walker.feet[1]);
+                        walker.feet = feet;
+                        walker.tri = fnv_nav::graph::NONE;
+                        walker.turning = false;
+                        walker.moving = false;
+                        return Some(WalkEvent::Arrived);
                     }
                     None => {
                         self.skip_until.insert(id, Skip { until: self.now + 4.0, last_stretch: true });
@@ -952,12 +1055,16 @@ impl Mover for PhysMover<'_> {
             // the walker does (not counted as being stuck).
             // (Not a sidestep, which keeps its heading: `fnv_nav::Walker::sidestep`.)
             Steer::Walk { dir, .. }
-                if !walker.sidestep && dir != [0.0, 0.0] && (walker.turning || (!walker.moving && heading_delta(walker.heading, heading_of(dir)).abs() > walker.spot_turn_start)) =>
+                if !leaping && !walker.sidestep && dir != [0.0, 0.0] && (walker.turning || (!walker.moving && heading_delta(walker.heading, heading_of(dir)).abs() > walker.spot_turn_start)) =>
             {
                 walker.turning = !walker.face(heading_of(dir), dt);
                 (WalkEvent::Turned, [0.0, 0.0])
             }
-            Steer::Walk { dir, remaining, .. } => match self.rounds.advise(&leaf_round::Asks { id, feet, walker, now: self.now }, stuck_rule(self.unstuck, id, walker.moving_speed()), dir, dt, &f, nav, self.doors, phys) {
+            Steer::Walk { dir, remaining, .. } => match if leaping {
+                keep_way(stuck_rule(self.unstuck, id, walker.moving_speed()), feet, along, dir, dt)
+            } else {
+                self.rounds.advise(&leaf_round::Asks { id, feet, walker, now: self.now }, stuck_rule(self.unstuck, id, walker.moving_speed()), dir, dt, &f, nav, self.doors, phys)
+            } {
                 Advice::Head(h) => {
                     // The heading turns at the walking rate and the actor walks along it
                     // (an arc round a corner), slowing while it is off the way to go
@@ -974,7 +1081,12 @@ impl Mover for PhysMover<'_> {
                     let speed = walker.moving_speed().min(remaining / dt.max(1e-3)) * slow;
                     let want = [along[0] * speed, along[1] * speed];
                     // Over a ledge link, or jumping what it walks into.
-                    let (v, jump) = hop_or_obstacle(phys, id, &f, walker, want, self.stats, self.hopped);
+                    let hop = f.hop().is_some();
+                    let (v, jump) = if leaping && !hop { (want, false) } else { hop_or_obstacle(phys, id, &f, walker, want, self.stats, self.hopped) };
+                    if jump && !hop {
+                        let l = Leap::take_off(self.leaps.get(&id), feet, h, dir, self.now);
+                        self.leaps.insert(id, l);
+                    }
                     if let Some(b) = phys.npcs.get_mut(&id) {
                         b.jump |= jump;
                     }
@@ -1429,7 +1541,9 @@ struct Resident {
     rooted: Option<bool>,
     /// Whether it has no movement animations ([`cannot_walk`]), once looked up: kept
     /// so a change of its Immobile flag re-roots it without looking again (#7419).
-    walkless: bool,
+    /// `None`: which body it has is not known yet, so it is free to walk and looked up
+    /// again once its body is drawn ([`Core::check_rooted`], #9863).
+    walkless: Option<bool>,
     /// It cannot walk and it is flagged Flies: a perched bird, in nobody's way
     /// (`Game::flies`).
     perched: bool,
@@ -1609,18 +1723,26 @@ fn never_turns(immobile: bool, turning_speed: Option<f32>) -> bool {
 /// VSpawnSpecialTier1GeckoSmallRoachHunter (0x00168D0B) takes its model and animations
 /// from its template 0x00159783 and was rooted by its placeholder (#1917) [observed:
 /// fnvtool, the issue]. Without the actors' data, or when the creature does not resolve,
-/// its own model is used.
-fn cannot_walk(world: &WorldData, data: &nvf_assets::GameData, actors: Option<&ActorWorld>, base: u32, reference: u32) -> bool {
-    use fnv_actor::locomotion::{Body, LocomotionSet, Move};
+/// its own model is used, but never the placeholder: that says nothing about its body, so
+/// the answer is `None`, not known (#9863) [design].
+fn cannot_walk(world: &WorldData, data: &nvf_assets::GameData, actors: Option<&ActorWorld>, base: u32, reference: u32) -> Option<bool> {
     let drawn = actors.and_then(|w| w.resolve_creature(base, reference).ok()).map(|c| c.skeleton);
-    let Some(skeleton) = drawn.or_else(|| fnv_world::placed::base_object(world.lo, world.schema, base).and_then(|b| b.model_path())) else { return false };
+    let own = || fnv_world::placed::base_object(world.lo, world.schema, base).and_then(|b| b.model_path());
+    lacks_walk(drawn.or_else(own).as_deref(), |p| data.vfs.exists(p))
+}
+
+/// [`cannot_walk`] of a body on `skeleton`; `None` without one, or for the editor's
+/// placeholder.
+fn lacks_walk(skeleton: Option<&str>, exists: impl Fn(&str) -> bool) -> Option<bool> {
+    use fnv_actor::locomotion::{Body, LocomotionSet, Move};
+    let skeleton = skeleton.filter(|s| !fnv_actor::resolve::is_editor_marker(s))?;
     if !skeleton.to_ascii_lowercase().ends_with(".nif") {
-        return false;
+        return Some(false);
     }
-    let s = fnv_vfs::normalize(&skeleton);
+    let s = fnv_vfs::normalize(skeleton);
     let folder = s.rfind('\\').map_or("", |i| &s[..i]);
-    let set = LocomotionSet::find(folder, Body::Male, crate::locomotion::STANCE, |p| data.vfs.exists(p));
-    !set.clips.contains_key(&Move::Forward) && !set.clips.contains_key(&Move::FastForward)
+    let set = LocomotionSet::find(folder, Body::Male, crate::locomotion::STANCE, exists);
+    Some(!set.clips.contains_key(&Move::Forward) && !set.clips.contains_key(&Move::FastForward))
 }
 
 /// A resident standing with nothing else to do ([`Residents::standing`]).
@@ -1676,6 +1798,9 @@ struct Core {
     saved_seats: HashMap<u32, u32>,
     /// The game's time of day at the last frame the choice ran.
     clock_text: String,
+    /// The game hour the named residents' packages were last told for, and when a new
+    /// one's are due (`Game::time`; [`Core::tell_hour`]).
+    hour_told: Option<(i32, Option<f64>)>,
     /// Trips, arrivals, unreachable places, packages chosen.
     counts: [usize; 4],
     /// The character controller's stuck detection per actor, and who is left to the
@@ -1683,6 +1808,7 @@ struct Core {
     unstuck: HashMap<u32, Unstuck>,
     skip_until: HashMap<u32, Skip>,
     hopped: HashMap<u32, (usize, usize)>,
+    leaps: HashMap<u32, Leap>,
     barred: HashMap<u32, u32>,
     coasting: HashMap<u32, Coasting>,
     skip_refusals: SkipRefusals,
@@ -1985,6 +2111,11 @@ pub struct Residents {
     startup: Vec<(bool, String)>,
     /// The residents drawn under the start's loading screen.
     start: StartPlacing,
+    /// The landscapes under the actors simulated without collision (co-op, #9598).
+    pub(crate) land: fnv_world::land::HeightCache,
+    /// Seconds spent in `Core::process_levels` and `Core::think`, for the co-op host's
+    /// cost line (`coop::areas`).
+    pub(crate) ai_seconds: f64,
 }
 
 /// Standalone packages own their simulation; in play mode `SimState` owns it
@@ -2029,15 +2160,18 @@ impl Residents {
         Some((a.walker.space, a.walker.feet, a.walker.heading))
     }
 
-    /// The furniture actor `id` is being put on at once (wanted so and not on it yet):
+    /// Who is being put on furniture at once (wanted so and not on it yet), and on which:
     /// drawn but without `OnFurniture` for a frame or two, a co-op host sends it as on
     /// it, not as off (`coop::sent_furniture`) [design].
-    pub fn being_put_on(&self, id: u32) -> Option<u32> {
-        let r = self.core.list.iter().find(|r| r.actor.0 == id)?;
-        match r.seat {
-            Seat::Wanted(f, true) => Some(f),
-            _ => None,
-        }
+    pub fn being_put_on(&self) -> HashMap<u32, u32> {
+        self.core
+            .list
+            .iter()
+            .filter_map(|r| match r.seat {
+                Seat::Wanted(f, true) => Some((r.actor.0, f)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The furniture actor `id`'s AI has it on where it stands (a seat, a bed, a cross),
@@ -2071,7 +2205,7 @@ impl Residents {
                 (keep(r.actor.0, w.space, w.feet) && simulated(world, streamer, None, w.space, w.feet)).then(|| {
                     // Not under the land (`actor_feet::on_the_land`).
                     let land = match w.space {
-                        Space::World(ws) => crate::actor_feet::land_height_in(world, ws, w.feet[0], w.feet[1]),
+                        Space::World(ws) => crate::actor_feet::land_height_in(&self.land, world, ws, w.feet[0], w.feet[1]),
                         Space::Interior(_) => None,
                     };
                     (r.actor.0, r.base, w.space, crate::actor_feet::on_the_land(w.feet, land), w.heading, a.activity == Activity::Travelling && w.moving)
@@ -2095,6 +2229,9 @@ pub struct RemotePose {
     /// only where that is loaded here [observed: buckallobill, in game, FNV 1.4.0.525:
     /// MPs fighting inside on the host were drawn outside on a guest].
     pub space: u32,
+    /// Whether it is in the air in the host's game (a jump, a fall): the jump clips play here
+    /// too (`nav::Who::air`).
+    pub in_air: bool,
 }
 
 impl RemotePose {
@@ -2330,10 +2467,12 @@ impl Residents {
             prepared: false,
             saved_seats: HashMap::new(),
             clock_text: String::new(),
+            hour_told: None,
             counts: [0; 4],
             unstuck: HashMap::new(),
             skip_until: HashMap::new(),
             hopped: HashMap::new(),
+            leaps: HashMap::new(),
             barred: HashMap::new(),
             coasting: HashMap::new(),
             skip_refusals: SkipRefusals::default(),
@@ -2414,7 +2553,7 @@ impl Residents {
             // The catalogue the scripts use: built in, or the explicit override (#7897).
             let (json, table) = nvf_play::script::function_catalogue()?;
             let data: &'static GameData = Box::leak(Box::new(GameData::build(world.lo, world.schema, table, &json, refs)));
-            let game = Game::new(data, World::new(forms, refs, SimConfig::default()), GameConfig::default());
+            let game = fnv_extender::new_game(data, World::new(forms, refs, SimConfig::default()), GameConfig::default());
             for r in &core.list {
                 let packages = game.package_list(r.actor);
                 startup.push((
@@ -2443,7 +2582,7 @@ impl Residents {
             startup.push((true, format!("test aid {START_PLACE_AID}=0: the start's residents are drawn after its loading screen, {SPAWNS_PER_FRAME} a frame")));
         }
         let start = StartPlacing { on: under_screen, game_frames: 0, placed: 0, told: false };
-        Ok(Residents { own, core, remote: None, all, started: false, warned: false, startup, start })
+        Ok(Residents { own, core, remote: None, all, started: false, warned: false, startup, start, land: Default::default(), ai_seconds: 0.0 })
     }
 
     pub(crate) fn clear_pilot_draws(&mut self, world: &mut bevy::prelude::World) {
@@ -2724,11 +2863,12 @@ impl BroughtAlong {
 /// Whether `r` is rooted, perched and Immobile, from its movement animations looked up
 /// already and its flags now. An Immobile creature (the turrets, Mr. House's screens) is
 /// held too: the flag "prevents movement" [documented: GECK wiki Animation Tab]. The two
-/// flags are each resident's own, through its leveled list's pick and its templates
-/// (`Game::is_immobile`, `Game::flies`), not its base record's (#7069).
+/// flags are read for each resident, not off its placed base (#7069): Immobile from its
+/// leveled list's pick, else its own record (`Game::is_immobile`, #9900), Flies through
+/// its templates too (`Game::flies`).
 fn set_rooted(r: &mut Resident, game: &Game) {
     let immobile = game.is_immobile(r.actor);
-    let rooted = r.walkless || immobile;
+    let rooted = r.walkless == Some(true) || immobile;
     r.rooted = Some(rooted);
     r.perched = rooted && game.flies(r.actor);
     r.immobile = immobile;
@@ -2773,8 +2913,26 @@ impl Core {
             let reference = r.actor.0;
             // A leveled template's pick is the first resident's of that base
             // [hypothesis: the picks of one base share a skeleton family].
-            r.walkless = *by_base.entry(r.base).or_insert_with(|| cannot_walk(world, data, actors, r.base, reference));
+            r.walkless = by_base.get(&r.base).copied().or_else(|| cannot_walk(world, data, actors, r.base, reference));
+            if let Some(walkless) = r.walkless {
+                by_base.insert(r.base, walkless);
+            }
             set_rooted(r, game);
+        }
+        self.look_again(game, |r| cannot_walk(world, data, actors, r.base, r.actor.0));
+    }
+
+    /// The creatures whose body was not known when they were looked up (their leveled list
+    /// gave none at the time, #9863), looked up once more now that they are drawn: one
+    /// that cannot walk is rooted then. Still not known: it walks [design].
+    fn look_again(&mut self, game: &Game, cannot_walk: impl Fn(&Resident) -> Option<bool>) {
+        for r in self.list.iter_mut().filter(|r| r.walkless.is_none() && r.rooted.is_some() && r.spawned) {
+            let was = r.rooted;
+            r.walkless = Some(cannot_walk(r).unwrap_or(false));
+            set_rooted(r, game);
+            if r.rooted == Some(true) && was != r.rooted && r.joined && !r.failed {
+                root_in_ai(&mut self.ai, game, r);
+            }
         }
     }
 
@@ -2905,7 +3063,7 @@ impl Core {
             restart: false,
             // Only creatures: people walk with the race's clips.
             rooted: (!creature).then_some(false),
-            walkless: false,
+            walkless: (!creature).then_some(false),
             perched: false,
             immobile: false,
             moved: false,
@@ -4247,7 +4405,8 @@ impl Core {
         // (Asked for those in the loaded area only, who are all looked at.)
         let searching: HashSet<u32> = self.watch.now().map(|i| self.list[i].actor).filter(|a| self.ai.agents.get(a).is_some_and(|a| a.search.is_some())).map(|a| a.0).collect();
         let creatures_fighting: HashSet<u32> = self.watch.now().map(|i| &self.list[i]).filter(|r| r.creature && game.awareness.get(r.actor).is_some_and(|x| x.state == fnv_game::awareness::State::Combat)).map(|r| r.actor.0).collect();
-        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, rounds: &mut self.leaf_rounds, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting };
+        let wandering: HashSet<u32> = self.list.iter().filter(|r| r.creature && self.ai.agents.get(&r.actor).and_then(|a| a.sandbox.as_ref()).is_some_and(|s| s.walks_to_wander())).map(|r| r.actor.0).collect();
+        let mut mover = PhysMover { doors, phys: phys.as_deref_mut(), unstuck: &mut self.unstuck, skip_until: &mut self.skip_until, hopped: &mut self.hopped, leaps: &mut self.leaps, barred: &mut self.barred, now, stats: &mut moved, held: &held, refusals: &mut self.skip_refusals, rounds: &mut self.leaf_rounds, coasting: &mut self.coasting, fighting: &self.aims, searching: &searching, creatures_fighting: &creatures_fighting, wandering: &wandering };
         {
             // Every high-process actor's update and the low-process ones due (package,
             // goal and walk; path searches are `nav::find_path` inside).
@@ -4389,6 +4548,15 @@ impl Core {
         for (actor, package, locked, n) in std::mem::take(&mut game.package_door_notes) {
             info!("ai [{}] {}: {} {n} doors of its cell ({})", self.clock_text, game.data.name(actor), if locked { "locks" } else { "unlocks" }, game.data.name(package));
         }
+        // Residents left without a package, and why each of their list was turned down
+        // (`Game::package_refusals`, #9863); named ones and companions as in `tell`.
+        for actor in std::mem::take(&mut game.package_none_notes) {
+            let Some(refused) = game.package_refusals.get(&actor) else { continue };
+            if let Some(r) = self.list.iter().find(|r| r.actor == actor && (r.named || game.is_teammate(actor))) {
+                info!("ai [{}] {}: no package of its list applies: {}", self.clock_text, r.label, refusals_text(game.data, refused));
+            }
+        }
+        self.tell_hour(game);
         // The events told, the fighters' aims, and the notes (to the end).
         let _tell_span = info_span!("ai::tell_note").entered();
         self.tell(game, world, false);
@@ -4425,7 +4593,10 @@ impl Core {
                 fnv_ai::goal::place_of_ref(game, target).filter(|p| p.space == a.walker.space)
             };
             if let Some(p) = at {
-                self.aims.insert(r.actor, p.pos);
+                // A target it only still knows of (`awareness::TARGET_HOLD`, #9215): it turns
+                // to where it last knew it to be.
+                let known = aw.targets.get(&target).filter(|_| use_target.is_none() && !aw.perceives(target));
+                self.aims.insert(r.actor, known.map_or(p.pos, |x| x.at));
                 if let Some(t) = use_target {
                     self.use_aims.insert(r.actor, t);
                 }
@@ -4512,6 +4683,35 @@ impl Core {
         self.note(game, None, held, now);
     }
 
+    /// Once every resident has had its periodic choice in a new game hour: what each named
+    /// one runs then, or why it runs nothing (#9863: a nightkin whose log fell silent at
+    /// midnight).
+    fn tell_hour(&mut self, game: &Game) {
+        let Some(hour) = game.world.calendar().ok().map(|c| c.hour.floor() as i32) else { return };
+        match self.hour_told {
+            Some((h, _)) if h == hour => {}
+            // Two seconds over the interval: every actor's own turn in it has passed.
+            Some(_) => self.hour_told = Some((hour, Some(game.time + PACKAGE_INTERVAL + 2.0))),
+            None => self.hour_told = Some((hour, None)),
+        }
+        let Some((_, Some(due))) = self.hour_told else { return };
+        if game.time < due {
+            return;
+        }
+        self.hour_told = Some((hour, None));
+        for r in self.list.iter().filter(|r| r.named) {
+            let outcome = match (game.extra.get(&r.actor).and_then(|e| e.current_package), game.package_refusals.get(&r.actor)) {
+                (Some(p), _) => format!("package {}", game.data.name(p)),
+                (None, Some(refused)) => format!("no package, last turned down: {}", refusals_text(game.data, refused)),
+                (None, None) => "no package".into(),
+            };
+            let process = if self.ai.is_high(r.actor) { "" } else { ", not in the high process" };
+            // A rooted actor has a package and never carries it out ([`cannot_walk`]).
+            let rooted = if self.ai.agents.get(&r.actor).is_some_and(|a| a.rooted) { ", rooted: it cannot move" } else { "" };
+            info!("ai [{}] {}, this hour's outcome: {outcome} ({}{process}{rooted})", self.clock_text, r.label, game.package_choice_state(r.actor));
+        }
+    }
+
     /// Count and log what the AI did since the last call.
     fn tell(&mut self, game: &Game, world: &WorldData, quiet: bool) {
         let hour = std::cell::LazyCell::new(|| clock_text(game));
@@ -4555,8 +4755,11 @@ impl Core {
                 || matches!(
                     e.event,
                     AiEvent::Trip { .. }
+                        | AiEvent::Detour { .. }
                         | AiEvent::Unreachable { .. }
                         | AiEvent::PutThere { .. }
+                        | AiEvent::PutBack { .. }
+                        | AiEvent::NoDoorInSight { .. }
                         | AiEvent::DoorsClosedToIt { .. }
                         | AiEvent::HeightWaived { .. }
                         | AiEvent::DoorRefused { .. }
@@ -4565,6 +4768,7 @@ impl Core {
                         | AiEvent::Approach { .. }
                         | AiEvent::Follow { .. }
                         | AiEvent::FollowNoWay { .. }
+                        | AiEvent::RoundTrip { .. }
                         | AiEvent::Talk { .. }
                         | AiEvent::NoTalk { .. }
                         | AiEvent::TalkUnseen { .. }
@@ -4613,6 +4817,7 @@ impl Core {
                         | AiEvent::FindGoes { .. }
                         | AiEvent::Found { .. }
                         | AiEvent::Bought { .. }
+                        | AiEvent::FindNoWay { .. }
                         | AiEvent::NothingFound { .. }
                         | AiEvent::UsesAt { .. }
                         | AiEvent::UsesItem { .. }
@@ -4842,6 +5047,32 @@ pub fn log_startup(mut res: ResMut<Residents>) {
     }
 }
 
+/// What the direct way is closed by, for a long way round ([`AiEvent::Detour`]).
+fn direct_way(d: Option<&fnv_nav::DirectWay>) -> String {
+    let Some(d) = d else { return "the navmesh has no short way there, whatever were open".to_string() };
+    let refs = |what: &str, l: &[u32]| (!l.is_empty()).then(|| format!("{what} {}", l.iter().map(|r| format!("0x{r:08X}")).collect::<Vec<_>>().join(", ")));
+    let count = |n: usize, what: &str| (n > 0).then(|| format!("{n} {what}"));
+    let on_it: Vec<String> = [
+        refs("obstacles", &d.obstacles),
+        refs("closed doors", &d.doors),
+        refs("navmeshes switched off", &d.navmeshes),
+        count(d.large, "triangles closed to large creatures"),
+        count(d.water, "water triangles"),
+        count(d.steep, "triangles too steep"),
+        count(d.narrow, "edges too narrow"),
+        count(d.avoided, "triangles in places it avoids"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    format!("the direct way of {:.0} units has {}", d.length, if on_it.is_empty() { "nothing closed on it".to_string() } else { on_it.join("; ") })
+}
+
+/// Why packages were turned down: "Name (why), Name (why)".
+fn refusals_text(data: &GameData, refused: &[(FormId, fnv_game::package::PackageCheck)]) -> String {
+    refused.iter().map(|(p, why)| format!("{} ({})", data.name(*p), why.text())).collect::<Vec<_>>().join(", ")
+}
+
 /// One line for the log.
 fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
     let n = |f: &FormId| data.name(*f);
@@ -4882,6 +5113,16 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             from.pos[2],
             nav::space_name(world, from.space)
         ),
+        AiEvent::PutBack { package, from, to } => format!(
+            "put back out of sight at ({:.0}, {:.0}, {:.0}) in {}, for {}, no door leading out of {}",
+            to.pos[0],
+            to.pos[1],
+            to.pos[2],
+            nav::space_name(world, to.space),
+            n(package),
+            nav::space_name(world, from.space)
+        ),
+        AiEvent::NoDoorInSight { package } => format!("stays: no door at all joins it and the place of {}, where it is put once out of sight", n(package)),
         AiEvent::DoorsClosedToIt { package } => format!("stays: the way to the place of {} needs a load door, and it cannot open doors", n(package)),
         AiEvent::HeightWaived { at } => format!("ends its walk off its goal's height, at ({:.0}, {:.0}, {:.0}): no new path helped", at[0], at[1], at[2]),
         AiEvent::NotCarriedOut { package, why } => format!("stays: {} is {why}, not carried out yet", n(package)),
@@ -4928,6 +5169,8 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
             away.map(|a| format!("{a:.0} units away, ")).unwrap_or_else(|| "in another cell, ".into()),
             doors.len()
         ),
+        AiEvent::Detour { package, straight, length, direct } => format!("goes a long way round ({}): {length:.0} units for {straight:.0} in a straight line; {}", n(package), direct_way(direct.as_ref())),
+        AiEvent::RoundTrip { door, target } => format!("went through load door {door} and came straight back while {} stayed here: leaves it out until {} leaves", n(target), n(target)),
         AiEvent::CaughtUp { target, away, stop_at, .. } => format!("has caught up with {}: {away:.0} units away, stops within {stop_at:.0}", n(target)),
         AiEvent::FollowNoWay { package, target, why, retry } => format!("finds no way after {} ({}): {why}; stands, tries again in {retry:.0}s", n(target), n(package)),
         AiEvent::NoTalk { package, why } => format!("does not talk ({}): {why}", n(package)),
@@ -5112,6 +5355,7 @@ fn describe(data: &GameData, world: &WorldData, e: &AiEvent) -> String {
         AiEvent::FindGoes { package, object, length } => format!("finds {}: goes to it, {length:.0} units ({})", n(object), n(package)),
         AiEvent::Found { package, object, act } => format!("found {}: {} ({})", n(object), serde_json::to_value(act).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), n(package)),
         AiEvent::Bought { package, vendor, item, price } => format!("buys {} from {} for {price} caps ({})", n(item), n(vendor), n(package)),
+        AiEvent::FindNoWay { package, object, why } => format!("finds {}, no way to it: {why} ({})", n(object), n(package)),
         AiEvent::NothingFound { package, found } => format!("finds nothing more ({found} found, {})", n(package)),
         AiEvent::UsesAt { package, thing: Some(t) } => format!("uses {} ({})", n(t), n(package)),
         AiEvent::UsesAt { package, thing: None } => format!("has nothing to use: stays ({})", n(package)),
@@ -5160,7 +5404,7 @@ fn drawn_in(world: &WorldData, streamer: &Streamer, staged: Option<&Streamer>, s
 }
 
 /// Whether a place is in the cells `streamer` draws.
-fn in_cells(world: &WorldData, streamer: &Streamer, space: Space, feet: [f32; 3]) -> bool {
+pub(crate) fn in_cells(world: &WorldData, streamer: &Streamer, space: Space, feet: [f32; 3]) -> bool {
     match (space, streamer.interior) {
         (Space::Interior(c), Some(i)) => c == i,
         (Space::World(w), None) => w == world.world && streamer.loaded.contains_key(&fnv_world::cell_of(feet[0], feet[1])),
@@ -5283,6 +5527,7 @@ pub fn drive(
     (seated, hours, flinches, fighters, idle_holds, mut refusals, stances): Held,
     (mut door_fades, mut door_sounds, mut travel, mod_root, mut knocks, trips, mut screen, asked): Moves,
 ) {
+    let _timed = nvf_play::waits::ACTORS.enter();
     // Hours passed in the Wait menu since the last frame (`--play` only: without it
     // there is no menu and no such message).
     let waited = hours.map_or(0, |mut h| h.read().count() as u32);
@@ -5434,7 +5679,7 @@ pub fn drive(
                 res.core.take_cells(&world, &streamer, staged, sim.refs);
             }
             let remote = res.remote.as_ref();
-            let core = &mut res.core;
+            let (core, ai_seconds) = (&mut res.core, &mut res.ai_seconds);
             let (phys, blocks) = (phys.as_deref_mut(), blocks.as_deref_mut());
             let (world_ref, streamer_ref) = (&*world, &*streamer);
             let (assets, actors_ref) = (&models.data, actor_world.as_deref());
@@ -5466,6 +5711,7 @@ pub fn drive(
                     core.follow(&mut rt.game, remote, phys, blocks, now);
                     return starting.then(|| core.start_bodies(&rt.game));
                 }
+                let began = std::time::Instant::now();
                 let span = info_span!("ai::process_levels").entered();
                 core.process_levels(&rt.game, world_ref, streamer_ref, staged);
                 drop(span);
@@ -5473,6 +5719,7 @@ pub fn drive(
                 let span = info_span!("ai::think").entered();
                 let restored = rt.restored_from_save;
                 core.think(&mut rt.game, false, restored, &nav, &world, &streamer, &mut doors, phys.as_deref_mut(), blocks, dt, now, waited, picture);
+                *ai_seconds += began.elapsed().as_secs_f64();
                 core.place_scripted(phys);
                 drop(span);
                 starting.then(|| core.start_bodies(&rt.game))
@@ -5746,11 +5993,12 @@ pub fn drive(
         }
         if time_budget.is_some() && wanted {
             // Drawn after the walk, nearest first, within the frame's budget.
-            first_draws.push(FirstDraw { index, dist, place_root, feet, heading, strafe, air: agent.walker.air.is_some(), jumped: moved, moving, rule });
+            let air = agent.walker.air.is_some() || remote.and_then(|m| m.get(&r.actor.0)).is_some_and(|p| p.in_air);
+            first_draws.push(FirstDraw { index, dist, place_root, feet, heading, strafe, air, jumped: moved, moving, rule });
             continue;
         }
         let stage = (&mut r.spawned, &mut r.root);
-        if let Err(e) = nav::show_actor(&mut commands, place_root, visible, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe, air: agent.walker.air.is_some(), jumped: moved, at_once: rule.draw_unready }, stage, (feet, heading), moving, dt) {
+        if let Err(e) = nav::show_actor(&mut commands, place_root, visible, actor_world.as_deref(), equipment_world, &mut ahead, &mut spawn_stats, &mut parts, &mut models, &roots, &mut actors, nav::Who { reference: r.actor.0, base: r.base, creature: r.creature, scale: r.scale, strafe, air: agent.walker.air.is_some() || remote.and_then(|m| m.get(&r.actor.0)).is_some_and(|p| p.in_air), jumped: moved, at_once: rule.draw_unready }, stage, (feet, heading), moving, dt) {
             if r.named {
                 warn!("ai: {} could not be drawn ({e})", r.label);
             }
@@ -5948,7 +6196,7 @@ pub fn report(
             Activity::There => "there",
             Activity::Staying => "staying",
         };
-        Some(format!("{}: {package}, {state} in {}, walked {:.0} units, {} doors opened", r.label, nav::space_name(&world, a.walker.space), a.walker.travelled, r.doors_opened))
+        Some(format!("{}: {package}, {state} in {}, walked {:.0} units, {} doors opened{}", r.label, nav::space_name(&world, a.walker.space), a.walker.travelled, r.doors_opened, if a.rooted { ", rooted: it cannot move" } else { "" }))
     };
     // Named sandboxers' choices in a meal window with no free seat, so no meal (#2011;
     // the smoke test sandbox-no-seat-meals reads them).
@@ -6359,18 +6607,18 @@ pub(crate) mod tests {
         let table = fnv_script::FunctionTable::load(&path).unwrap();
         let mut data = fnv_game::GameData::build(empty.lo, empty.schema, table, &json, world.placed);
         data.actors.insert(GECKO, fnv_game::data::ActorDef { sig: *b"CREA", ..Default::default() });
-        let mut g = Game::new(Box::leak(Box::new(data)), world, Default::default());
+        let mut g = fnv_extender::new_game(Box::leak(Box::new(data)), world, Default::default());
         let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
         residents.core.add_resident(gecko, GECKO.0, true, 1.0, [0.0; 3], "gecko".into(), false);
         // Looked up as one that walks (it has its movement animations), and handed over.
-        residents.core.list[0].walkless = false;
+        residents.core.list[0].walkless = Some(false);
         super::set_rooted(&mut residents.core.list[0], &g);
         residents.core.notice_flag_changes(&g);
         residents.core.join(&g, None);
         let rooted = |r: &Residents| (r.core.list[0].rooted, r.core.ai.agents[&gecko].rooted);
         assert_eq!(rooted(&residents), (Some(false), false), "it walks");
         let ctx = fnv_game::game::RunCtx { self_ref: None, action_ref: None, quest: None };
-        let set_high = |g: &mut Game, half: f64| fnv_game::nvse::call(g, &ctx, "setactorbaseflagshigh", Some(gecko), &[XVal::Num(half)]).unwrap().unwrap();
+        let set_high = |g: &mut Game, half: f64| fnv_extender::nvse::call(g, &ctx, "setactorbaseflagshigh", Some(gecko), &[XVal::Num(half)]).unwrap().unwrap();
         // Immobile is ACBS bit 23, bit 7 of the high half [documented: GECK wiki
         // Animation Tab; the issue's run set 128].
         set_high(&mut g, 128.0);
@@ -6385,6 +6633,33 @@ pub(crate) mod tests {
         residents.core.notice_flag_changes(&g);
         assert_eq!(rooted(&residents), (Some(false), false), "cleared: it walks again");
         assert!(!residents.core.ai.agents[&gecko].fixed);
+
+        // #9863: its body not known when it was looked up, it is free to walk; once drawn
+        // it is looked up again, one time, and rooted only when that body cannot walk.
+        for (found, stays) in [(Some(false), false), (None, false), (Some(true), true)] {
+            residents.core.list[0].walkless = None;
+            residents.core.list[0].spawned = false;
+            super::set_rooted(&mut residents.core.list[0], &g);
+            residents.core.look_again(&g, |_| panic!("looked up before it is drawn"));
+            assert_eq!(rooted(&residents), (Some(false), false), "not known: it walks");
+            residents.core.list[0].spawned = true;
+            residents.core.look_again(&g, |_| found);
+            assert_eq!(rooted(&residents), (Some(stays), stays), "{found:?}");
+            residents.core.look_again(&g, |_| panic!("looked up a third time"));
+        }
+    }
+
+    /// #9863: the editor's placeholder says nothing about a creature's body, so a creature
+    /// known by it alone is not taken for one that cannot walk; a real skeleton is judged
+    /// by its folder's clips.
+    #[test]
+    fn a_placeholder_model_does_not_say_that_a_creature_cannot_walk() {
+        use super::lacks_walk;
+        let walks = |p: &str| p == r"meshes\creatures\brute\locomotion\mtforward.kf";
+        assert_eq!(lacks_walk(Some(r"meshes\marker_creature.nif"), walks), None);
+        assert_eq!(lacks_walk(None, walks), None);
+        assert_eq!(lacks_walk(Some(r"meshes\creatures\brute\skeleton.nif"), walks), Some(false));
+        assert_eq!(lacks_walk(Some(r"meshes\creatures\bird\skeleton.nif"), walks), Some(true));
     }
 
     /// ResetAI on a seated actor whose package gives it the same chair again: it gets up
@@ -7463,7 +7738,7 @@ pub(crate) mod tests {
             PackageDef { ty: PackageType::Travel, location: Some(Location { kind: LocationKind::InCell(Some(target)), radius: 0 }), ..default() },
         );
         let data: &'static fnv_game::GameData = Box::leak(Box::new(data));
-        let mut g = fnv_game::game::Game::new(data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
+        let mut g = fnv_extender::new_game(data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
 
         let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
         let mut streamer = Streamer {
@@ -7630,7 +7905,7 @@ pub(crate) mod tests {
             PackageDef { ty: PackageType::Travel, location: Some(Location { kind: LocationKind::NearReference(Some(mark_sammy)), radius: 64 }), ..default() },
         );
         let data: &'static fnv_game::GameData = Box::leak(Box::new(data));
-        let mut g = fnv_game::game::Game::new(data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
+        let mut g = fnv_extender::new_game(data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
         set_global(&mut g, clock::GAME_HOUR, 12.0).unwrap();
 
         // Build minimal 3-space NavGraph: c_pad -> ParadiseFalls -> Wasteland.

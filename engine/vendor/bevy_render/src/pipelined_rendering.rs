@@ -219,7 +219,12 @@ impl Plugin for PipelinedRenderingPlugin {
                         #[cfg(feature = "trace")]
                         let _sub_app_span =
                             bevy_log::info_span!("sub app", name = ?RenderApp).entered();
+                        use crate::nvf_waits::{render_stage, RENDER_PART};
+                        RENDER_PART.set(render_stage::PREPARE);
+                        crate::nvf_waits::RENDER.begin_frame();
                         render_app.update();
+                        crate::nvf_waits::RENDER.end_frame();
+                        RENDER_PART.set(render_stage::IDLE);
                     }
 
                     if render_to_app_sender.send_blocking(render_app).is_err() {
@@ -238,13 +243,17 @@ impl Plugin for PipelinedRenderingPlugin {
 fn renderer_extract(app_world: &mut World, _world: &mut World) {
     app_world.resource_scope(|world, main_thread_executor: Mut<MainThreadExecutor>| {
         world.resource_scope(|world, mut render_channels: Mut<RenderAppChannels>| {
+            use crate::nvf_waits::{main_stage, MAIN};
+            MAIN.set(main_stage::RENDER_WAIT);
             let direct = true;
             if let Some(mut render_app) =
                 render_channels.receive_for_extract(&main_thread_executor, direct)
             {
+                MAIN.set(main_stage::EXTRACT);
                 render_app.extract(world);
 
                 render_channels.send_blocking(render_app);
+                MAIN.set(main_stage::EVENTS);
             } else {
                 // Renderer thread panicked
                 world.write_message(AppExit::error());

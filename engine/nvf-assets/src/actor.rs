@@ -52,7 +52,7 @@ use bevy::platform::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 mod skin_attachment;
-pub use skin_attachment::{LiveBone, LiveSkeleton, PreparedSkinNode};
+pub use skin_attachment::{LiveBone, LiveSkeleton, PreparedSkinNode, attach_held_nodes};
 use skin_attachment::SkinAttachment;
 
 #[cfg(test)]
@@ -222,8 +222,8 @@ pub struct PreparedPart {
     /// lobby]).
     pub projectile_nodes: Vec<(String, Affine3A)>,
     /// Where a held weapon's shots leave: the first node named as in [`MUZZLE_NODES`],
-    /// in the part's space, root transform included (as nvforever `weapons::spawn_muzzle`
-    /// placed it from the file prepared again as a model). Read here, on the part's
+    /// placed below the root, whose own transform a held weapon leaves out (nvforever
+    /// `weapons::spawn_model`, `weapons::spawn_muzzle`; #9461). Read here, on the part's
     /// worker thread, for the same reason as `projectile_nodes` (#3057: 28-30 ms of the
     /// frame an armed NPC was drawn in [observed 2026-11-20, `profile hitch` spans]).
     pub muzzle: Option<Affine3A>,
@@ -1320,7 +1320,7 @@ pub(crate) fn prepare_part_into(sink: &mut impl ModelSink, path: &str, nif: Nif,
     let muzzle_named = |n: &str| MUZZLE_NODES.iter().any(|m| n.eq_ignore_ascii_case(m));
     if objects.iter().any(|o| o.is_node && o.name.as_deref().is_some_and(muzzle_named)) {
         let (nodes, _) = crate::model::model_nodes(&objects);
-        out.muzzle = crate::model::node_path(&nodes, &MUZZLE_NODES).map(|path| path.iter().fold(out.root, |m, &j| m * nodes[j].local));
+        out.muzzle = crate::model::node_path(&nodes, &MUZZLE_NODES).map(|path| path.iter().fold(Affine3A::IDENTITY, |m, &j| m * nodes[j].local));
     }
     let mut upb = HashMap::new();
     for o in objects.iter().filter(|o| o.is_node) {

@@ -49,11 +49,13 @@ impl Plugin for CodemodAnimIkPlugin {
             app.add_plugins(BoneOverridePlugin);
         }
         app.init_resource::<AnimIkRuntime>()
+            .init_resource::<AnimIkV04Runtime>()
             .add_systems(
                 Update,
                 (
                     drain_anim_ik_ops,
                     advance_skinned_rigs_and_springs,
+                    drive_anim_ik_v04,
                 )
                     .chain(),
             )
@@ -1520,6 +1522,352 @@ fn find_live_bone_index(skel: &LiveSkeleton, name: &str) -> Option<u32> {
     skel.bones()
         .find(|(_, b)| b.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name)))
         .map(|(idx, _)| idx)
+}
+
+/// Synthetic physics collider ID window for joint-bound `anim-ik-v04` rig hit proxies.
+const RIG_PROXY_COLLIDER_BASE: u32 = 0xFE7F_FC00;
+const RIG_PROXY_COLLIDER_COUNT: u32 = 512;
+
+struct RigNavLocomotion {
+    owner_mod: String,
+    owner_gen: fnv_codemod::modifiers::InstanceGeneration,
+    goal: [f32; 3],
+    speed: f32,
+    max_replans: u32,
+    replans_used: u32,
+    nav_generation: usize,
+    waypoints: Vec<[f32; 3]>,
+    waypoint_idx: usize,
+}
+
+struct LiveRigProxy {
+    owner_mod: String,
+    owner_gen: fnv_codemod::modifiers::InstanceGeneration,
+    rig: HandleToken,
+    spec: fnv_codemod::phase4c_world::RigProxySpec,
+    collider_id: u32,
+    vats_part_registered: bool,
+}
+
+#[derive(Resource, Default)]
+struct AnimIkV04Runtime {
+    locomotion: BTreeMap<HandleToken, RigNavLocomotion>,
+    proxies: BTreeMap<HandleToken, LiveRigProxy>,
+    next_proxy_collider: u32,
+}
+
+impl AnimIkV04Runtime {
+    fn alloc_proxy_collider(&mut self) -> u32 {
+        let id = RIG_PROXY_COLLIDER_BASE + (self.next_proxy_collider % RIG_PROXY_COLLIDER_COUNT);
+        self.next_proxy_collider = self.next_proxy_collider.wrapping_add(1);
+        id
+    }
+}
+
+fn rig_proxy_collider_mesh(
+    center: [f32; 3],
+    spec: &fnv_codemod::phase4c_world::RigProxySpec,
+) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let [cx, cy, cz] = center;
+    let (hx, hy, hz) = match spec.shape {
+        fnv_codemod::phase4c_world::ProxyShape::BoxShape => (
+            spec.half_extents[0].max(1.0),
+            spec.half_extents[1].max(1.0),
+            spec.half_extents[2].max(1.0),
+        ),
+        fnv_codemod::phase4c_world::ProxyShape::CapsuleShape => {
+            let r = spec.radius.max(1.0);
+            (r, r, (spec.half_height + r).max(1.0))
+        }
+    };
+    let verts = vec![
+        [cx - hx, cy - hy, cz - hz],
+        [cx + hx, cy - hy, cz - hz],
+        [cx + hx, cy + hy, cz - hz],
+        [cx - hx, cy + hy, cz - hz],
+        [cx - hx, cy - hy, cz + hz],
+        [cx + hx, cy - hy, cz + hz],
+        [cx + hx, cy + hy, cz + hz],
+        [cx - hx, cy + hy, cz + hz],
+    ];
+    let indices = vec![
+        [0, 1, 2], [0, 2, 3], [4, 6, 5], [4, 7, 6],
+        [0, 5, 1], [0, 4, 5], [2, 7, 3], [2, 6, 7],
+        [0, 3, 7], [0, 7, 4], [1, 5, 6], [1, 6, 2],
+    ];
+    (verts, indices)
+}
+
+fn plan_rig_waypoints(
+    nav: Option<&crate::nav::NavState>,
+    location: Option<&nvf_play::Location>,
+    from: [f32; 3],
+    goal: [f32; 3],
+) -> Vec<[f32; 3]> {
+    if let (Some(nav), Some(loc)) = (nav, location) {
+        let space = match loc.interior {
+            Some(cell) => fnv_nav::Space::Interior(cell),
+            None => fnv_nav::Space::World(loc.world),
+        };
+        if let Ok(pts) = nav.find_navmesh_path(space, from, goal) {
+            if !pts.is_empty() {
+                return pts;
+            }
+        }
+    }
+    vec![goal]
+}
+
+fn remove_live_rig_proxy(
+    token: HandleToken,
+    v04: &mut AnimIkV04Runtime,
+    phys: Option<&mut nvf_play::phys::PhysState>,
+    p4b: Option<&nvf_play::codemod_p4b::Phase4bBridge>,
+) {
+    if let Some(old) = v04.proxies.remove(&token) {
+        if let Some(p) = phys {
+            p.world.remove_ref(old.collider_id);
+        }
+        if old.vats_part_registered {
+            if let Some(b) = p4b {
+                use fnv_codemod::phase4b::{Phase4bCommand, Phase4bHost};
+                let _ = b.execute(Phase4bCommand::UnregisterVatsPart {
+                    owner: OwnerScope::new(
+                        fnv_codemod::modifiers::SessionEpoch::FIRST,
+                        old.owner_mod,
+                        old.owner_gen,
+                        fnv_codemod::modifiers::TierKind::Gameplay,
+                    ),
+                    token,
+                });
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_anim_ik_v04(
+    time: Res<Time>,
+    p4c: Option<Res<nvf_play::codemod_p4c_world::Phase4cWorldBridge>>,
+    p4b: Option<Res<nvf_play::codemod_p4b::Phase4bBridge>>,
+    nav: Option<Res<crate::nav::NavState>>,
+    location: Option<Res<nvf_play::Location>>,
+    mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
+    mut runtime: ResMut<AnimIkRuntime>,
+    mut v04: ResMut<AnimIkV04Runtime>,
+    mut transforms: Query<&mut Transform>,
+    global_transforms: Query<&GlobalTransform>,
+) {
+    let Some(p4c) = p4c else { return };
+    let nav_gen = nav
+        .as_deref()
+        .map_or(0, |n| std::sync::Arc::as_ptr(&n.graph) as usize);
+
+    // 1. Drain queued `AnimV04EngineOp`s.
+    for op in p4c.drain_anim_ops() {
+        match op {
+            nvf_play::codemod_p4c_world::AnimV04EngineOp::MoveRigToNavmesh {
+                owner,
+                rig,
+                goal,
+                speed,
+                max_replans,
+            } => {
+                let from = runtime
+                    .rigs
+                    .iter()
+                    .find(|((_, t), _)| *t == rig)
+                    .map(|(_, r)| nvf_play::space::to_game(r.root_transform.translation))
+                    .unwrap_or(goal);
+                let waypoints = plan_rig_waypoints(nav.as_deref(), location.as_deref(), from, goal);
+                v04.locomotion.insert(
+                    rig,
+                    RigNavLocomotion {
+                        owner_mod: owner.mod_id.to_string(),
+                        owner_gen: owner.generation,
+                        goal,
+                        speed,
+                        max_replans,
+                        replans_used: 0,
+                        nav_generation: nav_gen,
+                        waypoints,
+                        waypoint_idx: 0,
+                    },
+                );
+            }
+            nvf_play::codemod_p4c_world::AnimV04EngineOp::StopRigLocomotion { rig, .. } => {
+                v04.locomotion.remove(&rig);
+            }
+            nvf_play::codemod_p4c_world::AnimV04EngineOp::AttachRigProxy {
+                owner,
+                rig,
+                token,
+                spec,
+            } => {
+                remove_live_rig_proxy(token, &mut v04, phys.as_deref_mut(), p4b.as_deref());
+                let collider_id = v04.alloc_proxy_collider();
+                let mut vats_part_registered = false;
+                if spec.vats_part {
+                    if let Some(b) = p4b.as_deref() {
+                        use fnv_codemod::phase4b::{
+                            Phase4bCommand, Phase4bHost, VatsPartSpec, VatsTarget,
+                        };
+                        let hit_radius = match spec.shape {
+                            fnv_codemod::phase4c_world::ProxyShape::BoxShape => spec.half_extents
+                                [0]
+                                .max(spec.half_extents[1])
+                                .max(spec.half_extents[2])
+                                .clamp(2.0, 256.0),
+                            fnv_codemod::phase4c_world::ProxyShape::CapsuleShape => {
+                                (spec.radius + spec.half_height).clamp(2.0, 256.0)
+                            }
+                        };
+                        if b.execute(Phase4bCommand::RegisterVatsPart {
+                            owner: owner.clone(),
+                            token,
+                            target: VatsTarget::Rig(rig),
+                            spec: VatsPartSpec {
+                                part_id: spec.part_id.clone(),
+                                display_name: spec.display_name.clone(),
+                                bone_or_node: spec.joint.clone(),
+                                local_offset: spec.local_offset,
+                                hit_radius,
+                                hit_chance_mod: spec.hit_chance_mod,
+                                damage_mult: spec.damage_mult,
+                                max_hp: spec.max_hp,
+                                destructible: true,
+                            },
+                        })
+                        .is_ok()
+                        {
+                            vats_part_registered = true;
+                        }
+                    }
+                }
+                v04.proxies.insert(
+                    token,
+                    LiveRigProxy {
+                        owner_mod: owner.mod_id.to_string(),
+                        owner_gen: owner.generation,
+                        rig,
+                        spec,
+                        collider_id,
+                        vats_part_registered,
+                    },
+                );
+            }
+            nvf_play::codemod_p4c_world::AnimV04EngineOp::RemoveRigProxy { token } => {
+                remove_live_rig_proxy(token, &mut v04, phys.as_deref_mut(), p4b.as_deref());
+            }
+            nvf_play::codemod_p4c_world::AnimV04EngineOp::RemoveRig { rig } => {
+                v04.locomotion.remove(&rig);
+                let matching: Vec<_> = v04
+                    .proxies
+                    .iter()
+                    .filter_map(|(&t, p)| (p.rig == rig).then_some(t))
+                    .collect();
+                for t in matching {
+                    remove_live_rig_proxy(t, &mut v04, phys.as_deref_mut(), p4b.as_deref());
+                }
+            }
+            nvf_play::codemod_p4c_world::AnimV04EngineOp::RetireOwner { mod_id, owner_gen } => {
+                v04.locomotion
+                    .retain(|_, l| !(l.owner_mod == mod_id && l.owner_gen == owner_gen));
+                let matching: Vec<_> = v04
+                    .proxies
+                    .iter()
+                    .filter_map(|(&t, p)| {
+                        (p.owner_mod == mod_id && p.owner_gen == owner_gen).then_some(t)
+                    })
+                    .collect();
+                for t in matching {
+                    remove_live_rig_proxy(t, &mut v04, phys.as_deref_mut(), p4b.as_deref());
+                }
+            }
+        }
+    }
+
+    // 2. Step generation-tagged navmesh locomotion on live rigs.
+    let dt = time.delta_secs().min(0.1);
+    let mut finished_rigs = Vec::new();
+    for (&rig_tok, loco) in &mut v04.locomotion {
+        let Some((_, rig)) = runtime.rigs.iter_mut().find(|((_, t), _)| *t == rig_tok) else {
+            finished_rigs.push(rig_tok);
+            continue;
+        };
+        let cur_game = nvf_play::space::to_game(rig.root_transform.translation);
+        if nav_gen != 0 && loco.nav_generation != nav_gen && loco.replans_used < loco.max_replans {
+            loco.nav_generation = nav_gen;
+            loco.replans_used += 1;
+            loco.waypoints =
+                plan_rig_waypoints(nav.as_deref(), location.as_deref(), cur_game, loco.goal);
+            loco.waypoint_idx = 0;
+        }
+        let Some(&target_game) = loco.waypoints.get(loco.waypoint_idx) else {
+            finished_rigs.push(rig_tok);
+            continue;
+        };
+        let dx = target_game[0] - cur_game[0];
+        let dy = target_game[1] - cur_game[1];
+        let dz = target_game[2] - cur_game[2];
+        let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+        let step = loco.speed * dt;
+        let next_game = if dist <= step.max(4.0) {
+            loco.waypoint_idx += 1;
+            if loco.waypoint_idx >= loco.waypoints.len() {
+                finished_rigs.push(rig_tok);
+            }
+            target_game
+        } else {
+            let inv = step / dist;
+            [cur_game[0] + dx * inv, cur_game[1] + dy * inv, cur_game[2] + dz * inv]
+        };
+        rig.root_transform.translation = nvf_play::space::to_bevy(next_game);
+        if dx * dx + dy * dy > 1e-4 {
+            let yaw = dx.atan2(dy);
+            rig.root_transform.rotation = Quat::from_rotation_y(-yaw);
+        }
+        if let Ok(mut tf) = transforms.get_mut(rig.root) {
+            *tf = rig.root_transform;
+        }
+        if let Some(ref_id) = rig.vats_ref_id {
+            if let Some(p) = phys.as_deref_mut() {
+                let (verts, indices) = rig_collider_box(next_game, rig.root_transform.scale.x);
+                p.world.remove_ref(ref_id);
+                p.world.add_static_trimesh(ref_id, &verts, &indices);
+                p.world.update_queries();
+            }
+        }
+    }
+    for rig_tok in finished_rigs {
+        v04.locomotion.remove(&rig_tok);
+    }
+
+    // 3. Sync joint-bound rig hit proxies to joint transforms + PhysWorld colliders.
+    for (&tok, proxy) in &v04.proxies {
+        let Some((_, rig)) = runtime.rigs.iter().find(|((_, t), _)| *t == proxy.rig) else {
+            continue;
+        };
+        let joint_bevy = rig
+            .find_node_index(&proxy.spec.joint)
+            .and_then(|idx| rig.node_entities.get(&idx).copied())
+            .and_then(|e| global_transforms.get(e).ok())
+            .map(|gt| gt.translation())
+            .unwrap_or(rig.root_transform.translation);
+        let joint_game = nvf_play::space::to_game(joint_bevy);
+        let world_center = [
+            joint_game[0] + proxy.spec.local_offset[0],
+            joint_game[1] + proxy.spec.local_offset[1],
+            joint_game[2] + proxy.spec.local_offset[2],
+        ];
+        p4c.update_rig_proxy_world_center(tok, world_center);
+        if let Some(p) = phys.as_deref_mut() {
+            let (verts, tris) = rig_proxy_collider_mesh(world_center, &proxy.spec);
+            p.world.remove_ref(proxy.collider_id);
+            p.world.add_static_trimesh(proxy.collider_id, &verts, &tris);
+            p.world.update_queries();
+        }
+    }
 }
 
 #[cfg(test)]

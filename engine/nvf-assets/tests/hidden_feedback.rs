@@ -313,7 +313,7 @@ fn on_screen(with_glass: bool) -> Vec<BTreeMap<Number, u32>> {
         step(&mut app, i);
         if i >= WARM_UP {
             let mut seen = BTreeMap::new();
-            for pixel in pixels(&app).chunks_exact(4) {
+            for pixel in pixels(&app).as_chunks::<4>().0 {
                 match number_of(pixel) {
                     0 => {}
                     number => *seen.entry(Number(number)).or_insert(0) += 1,
@@ -428,7 +428,7 @@ fn differing(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<(usize, usize)> {
     a.iter()
         .zip(b)
         .enumerate()
-        .map(|(i, (a, b))| (i, a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count()))
+        .map(|(i, (a, b))| (i, a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| a != b).count()))
         .filter(|(_, n)| *n > 0)
         .collect()
 }

@@ -405,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore] // TODO: not yet implemented
+    #[ignore = "not yet implemented"]
     fn no_delay_when_added() {
         let (tx, mut rx) = queue::queue(true);
 

@@ -360,7 +360,7 @@ pub fn path() -> Option<&'static Path> {
 /// use the same).
 pub fn context() -> (Option<f32>, &'static str) {
     let h = HOUR.load(Ordering::Relaxed);
-    let hour = (h != u64::MAX).then(|| h as f32 / 100.0);
+    let hour = (h != u64::MAX).then_some(h as f32 / 100.0);
     (hour, STATES.get(usize::from(STATE.load(Ordering::Relaxed))).copied().unwrap_or(""))
 }
 

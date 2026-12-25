@@ -9,7 +9,7 @@
 //! the order events fire in.
 //!
 //! - `NVF_PLAY_TEST_QUERIES_OUT=<file>`: where fnv.ext.probes/1 goes (the same document as
-//!   `fnvtool ext queries`, `fnv_game::ext_probes`); never inside the game folder
+//!   `fnvtool ext queries`, `fnv_extender::ext_probes`); never inside the game folder
 //!   (`fnv_install::guard_write`). Default: `<set>.probes.json` in the working folder.
 //! - `NVF_PLAY_TEST_QUERIES_AT=<seconds>`: when the first step runs on the world aids'
 //!   clock (`crate::pause::AidTime::world_secs`, from the scripts' first run with
@@ -28,7 +28,7 @@
 //! and at exit `query job: <set>: stopped after <k> of <n> steps` when time ran out.
 
 use bevy::prelude::*;
-use fnv_game::ext_probes::{probes_doc, run_step, QueryStep};
+use fnv_extender::ext_probes::{probes_doc, run_step, QueryStep};
 use fnv_game::Game;
 use serde_json::{json, Value as Json};
 use std::path::PathBuf;
@@ -62,7 +62,7 @@ impl QueryJob {
         let job = std::fs::read_to_string(&path)
             .map_err(|e| e.to_string())
             .and_then(|t| serde_json::from_str::<Json>(&t).map_err(|e| e.to_string()))
-            .and_then(|j| fnv_game::ext_probes::query_steps(&j));
+            .and_then(|j| fnv_extender::ext_probes::query_steps(&j));
         let (set, steps) = match job {
             Ok(j) => j,
             Err(e) => {

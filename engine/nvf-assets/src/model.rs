@@ -122,6 +122,12 @@ pub struct PreparedModel {
     /// the blast throws them. Its rig is built too, so that the bodies can move its nodes
     /// once they fall (nvforever `wrecks.rs`).
     pub loose: bool,
+    /// Where a door's handle stands, in model space below the root (as the shapes'
+    /// `transform`): the middle of the slice across the model's width where it is
+    /// thickest, when one slice is clearly thicker than the leaf around it (a knob or
+    /// lever stands out of the face; [`handle_point`]). Read by nvforever's ajar door to
+    /// hinge on the other edge [design, #8227].
+    pub handle: Option<Vec3>,
 }
 
 /// An active standalone NiLightDimmerController and its target's rest values.
@@ -2124,7 +2130,7 @@ impl ModelCtx<'_> {
         let mut share = self.cache.shared_geometry(&path);
         let asked = std::time::Instant::now();
         let (task, ticket) = crate::read_pool::spawn_at(priority, async move {
-            let m = prepare_into(&mut sink, &path, Asked { keep_cpu, first_person, swaps: &swaps, ..default() }, &mut share);
+            let m = prepare_into(&mut sink, &path, Asked { keep_cpu, swaps: &swaps, ..default() }, &mut share);
             crate::read_pool::record_ready(asked);
             (m, sink.out, share.drawn)
         });
@@ -2662,6 +2668,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     // The triangles of the shapes taken so far, by plane (`plane_triangles`), and the
     // shapes drawn over an earlier one they lie on (#5798).
     let mut earlier_triangles = CoplanarTriangles::default();
+    // The shapes' points below the root, for the handle's place ([`handle_point`]); only
+    // for models small enough to be a door.
+    let mut handle_points: Vec<Vec3> = Vec::new();
     let mut drawn_over: Vec<String> = Vec::new();
     for o in objects.iter().filter(|o| !o.is_node) {
         // Walk to the root: accumulate the transform below the root's own and look
@@ -2792,6 +2801,9 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
                     None => (q, q),
                     Some((lo, hi)) => (lo.min(q), hi.max(q)),
                 });
+                if handle_points.len() < HANDLE_POINTS_MAX {
+                    handle_points.push(t.transform_point3(Vec3::from_array(*v)));
+                }
             }
         }
         if skin.is_some() {
@@ -2888,7 +2900,80 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
     if attachments { out.objects = attachment::objects(&objects, &dec, &shape_objects, rig.as_ref().map(|(_, index)| index)); }
     rejected.report(path);
     out.rig = rig.map(|(r, _)| r);
+    if handle_points.len() < HANDLE_POINTS_MAX {
+        out.handle = handle_point(&handle_points);
+    }
     Ok(out)
+}
+
+/// Models with more points than this are not doors: their handle is not looked for.
+const HANDLE_POINTS_MAX: usize = 20_000;
+
+/// A door's handle in model space: slice the points across the wider horizontal axis
+/// into [`HANDLE_SLICES`] and measure each slice's thickness along the thinner one;
+/// the leaf is about as thick everywhere, and a knob or lever makes its slice thicker.
+/// The thickest slice is the handle's when it is at least [`HANDLE_THICKER`] units and
+/// half again as thick as the median slice, and lies off the middle (a handle sits
+/// near an edge). `None` otherwise [design, #8227; the owner, 2026-12-15: a door opened
+/// from its handle side; e.g. `nvgoodspringshomeextdoor.nif`'s knob stands 7.1 units
+/// out of a leaf 2.8 thick on the other face, its origin at the leaf's middle].
+pub fn handle_point(points: &[Vec3]) -> Option<Vec3> {
+    let first = *points.first()?;
+    let (lo, hi) = points.iter().fold((first, first), |(lo, hi), p| (lo.min(*p), hi.max(*p)));
+    let ext = hi - lo;
+    let (wide, thin) = if ext.x >= ext.y { (0, 1) } else { (1, 0) };
+    let span = ext[wide];
+    if span.is_nan() || span <= 1.0 {
+        return None;
+    }
+    let mut slices = [(f32::INFINITY, f32::NEG_INFINITY); HANDLE_SLICES];
+    for p in points {
+        let i = (((p[wide] - lo[wide]) / span) * HANDLE_SLICES as f32) as usize;
+        let s = &mut slices[i.min(HANDLE_SLICES - 1)];
+        *s = (s.0.min(p[thin]), s.1.max(p[thin]));
+    }
+    let thick: Vec<f32> = slices.iter().map(|(a, b)| if b >= a { b - a } else { 0.0 }).collect();
+    let mut sorted: Vec<f32> = thick.iter().copied().filter(|t| *t > 0.0).collect();
+    sorted.sort_by(f32::total_cmp);
+    let median = *sorted.get(sorted.len() / 2)?;
+    let (best, &most) = thick.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+    let off_middle = ((best as f32 + 0.5) / HANDLE_SLICES as f32 - 0.5).abs() > 0.15;
+    if most - median < HANDLE_THICKER || most < median * 1.5 || !off_middle {
+        return None;
+    }
+    let mut at = (lo + hi) * 0.5;
+    at[wide] = lo[wide] + (best as f32 + 0.5) / HANDLE_SLICES as f32 * span;
+    Some(at)
+}
+
+/// Slices across a door's width for [`handle_point`].
+const HANDLE_SLICES: usize = 16;
+/// How much thicker than the median slice the handle's must be, units.
+const HANDLE_THICKER: f32 = 2.0;
+
+#[cfg(test)]
+mod handle_tests {
+    use super::*;
+
+    /// A leaf 90 wide and 3 thick, its origin in the middle, with a knob 6 out of one
+    /// face near the +y edge: the handle is found there; a plain leaf has none.
+    #[test]
+    fn a_knob_off_the_middle_marks_the_handle_and_a_plain_leaf_has_none() {
+        let mut leaf = Vec::new();
+        for y in -45..=45 {
+            for z in [0.0, 140.0] {
+                leaf.push(Vec3::new(-1.5, y as f32, z));
+                leaf.push(Vec3::new(1.5, y as f32, z));
+            }
+        }
+        assert_eq!(handle_point(&leaf), None, "no knob");
+        let mut door = leaf.clone();
+        for y in 34..=38 {
+            door.push(Vec3::new(-7.5, y as f32, 70.0));
+        }
+        let h = handle_point(&door).expect("a knob");
+        assert!(h.y > 25.0, "the knob's side: {h:?}");
+    }
 }
 
 #[cfg(test)]

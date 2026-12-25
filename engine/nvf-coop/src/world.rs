@@ -32,6 +32,11 @@
 //! - **Take** (`Loose::Took`): nothing here; the game side checks the reference.
 //! - **Made, Refused, Granted** (`Loose`), and any change ([`crate::repl::kind::CHANGES`]): the
 //!   host's only; dropped from a guest.
+//! - **Shared loot** ([`check_loot`]): a guest sends only its opens, closes and requests;
+//!   a request names at most [`crate::loot::MOVES_MAX`] moves of 1 to
+//!   [`crate::loot::COUNT_MAX`], each of `base` an item ([`crate::guard::FormCheck::item`]);
+//!   the rest is the host's only. Whether the container is one, within reach and open to
+//!   share, and what it holds now, is the game side's and the host's arbiter's.
 //! - **Blast** ([`check_blast`]): `explosion` not 0, the position finite and within
 //!   [`BLAST_REACH`] of the guest's feet by its last accepted state, and, when the host
 //!   knows its forms, an explosion record. The rate is the
@@ -65,6 +70,7 @@
 use std::time::Duration;
 
 use crate::guard::{Ctx, Kind, LastState, Reason, Rule, Subject, Verdict};
+use crate::loot::{self, Loot};
 use crate::net::{HitView, Msg};
 use crate::repl::{self, kind, Blast, Carry, Effect, Impact, Loose, Trap};
 
@@ -111,6 +117,8 @@ pub mod why {
     pub const DROP_ITEM: &str = "drop not an item";
     pub const DROP_DATA: &str = "drop condition or mods out of bounds";
     pub const BLAST_REACH: &str = "blast out of reach";
+    pub const LOOT_ITEM: &str = "shared loot of a form that is not an item";
+    pub const LOOT_REFERENCE: &str = "shared loot of no reference";
     pub const BLAST_FORM: &str = "blast not an explosion";
     pub const IMPACT_REACH: &str = "impact out of reach";
     pub const IMPACT_FORM: &str = "impact not an impact record";
@@ -129,6 +137,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::ReviveAnswer, Box::new(ReviveAnswerRule));
     add(Kind::Item(kind::CARRY), Box::new(CarryRule));
     add(Kind::Item(kind::LOOSE), Box::new(LooseRule));
+    add(Kind::Item(kind::LOOT), Box::new(LootRule));
     add(Kind::Item(kind::BLAST), Box::new(BlastRule));
     add(Kind::Item(kind::IMPACT), Box::new(ImpactRule));
     add(Kind::Item(kind::PERKS), Box::new(PerksRule));
@@ -232,6 +241,31 @@ pub fn check_loose(ctx: &Ctx, l: &Loose) -> Verdict {
         // The game side checks the reference.
         Loose::Took { .. } => Verdict::Accept,
         Loose::Made { .. } | Loose::Refused { .. } | Loose::Granted { .. } => Verdict::Drop(Reason::HostOnly),
+    }
+}
+
+/// A guest's shared-loot message (module notes).
+pub fn check_loot(ctx: &Ctx, l: &Loot) -> Verdict {
+    match l {
+        Loot::Open { reference } | Loot::Close { reference } => {
+            if *reference == 0 {
+                return rule(why::LOOT_REFERENCE);
+            }
+            Verdict::Accept
+        }
+        Loot::Request { reference, moves } => {
+            if *reference == 0 {
+                return rule(why::LOOT_REFERENCE);
+            }
+            if moves.is_empty() || moves.len() > loot::MOVES_MAX || moves.iter().any(|&(_, n)| n == 0 || n.unsigned_abs() > loot::COUNT_MAX as u32) {
+                return Verdict::Drop(Reason::Bounds);
+            }
+            if ctx.forms.is_some_and(|f| moves.iter().any(|&(base, _)| !f.item(base))) {
+                return rule(why::LOOT_ITEM);
+            }
+            Verdict::Accept
+        }
+        Loot::Stock { .. } | Loot::Result { .. } | Loot::Delta { .. } | Loot::Refused { .. } => Verdict::Drop(Reason::HostOnly),
     }
 }
 
@@ -410,6 +444,18 @@ impl Rule for LooseRule {
     fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
         match item(subject, repl::unpack_loose) {
             Ok(l) => check_loose(ctx, &l),
+            Err(v) => v,
+        }
+    }
+}
+
+/// [`check_loot`] on [`kind::LOOT`] items.
+pub struct LootRule;
+
+impl Rule for LootRule {
+    fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
+        match item(subject, loot::unpack_loot) {
+            Ok(l) => check_loot(ctx, &l),
             Err(v) => v,
         }
     }
@@ -730,6 +776,7 @@ mod tests {
         assert_eq!(check_effects(&[Effect::Sync { serial: 1, done: true }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Games { extra: true }]), Verdict::Drop(Reason::HostOnly), "a guest cannot switch the party's extra games on");
         assert_eq!(check_effects(&[Effect::Rules { friendly_fire: true }]), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(check_effects(&[Effect::HitCompanion { actor: 0, last: true }]), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_effects(&[Effect::Lobby { rows: vec![("friendly-fire".into(), "1".into())] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's lobby settings");
         assert_eq!(check_effects(&[Effect::Standing { shared: true, reps: vec![(0x0011_E662, [0.0, 0.0])] }]), Verdict::Drop(Reason::HostOnly), "a guest cannot set the party's faction standing");
         assert_eq!(check_effects(&[Effect::Summon { interior: 1, world: 0, pos: [0.0; 3], yaw: 0.0 }]), Verdict::Drop(Reason::HostOnly));
@@ -765,6 +812,33 @@ mod tests {
         assert_eq!(check_blast(&c, &at([f32::INFINITY, 0.0, 0.0])), Verdict::Drop(Reason::Bounds));
         assert_eq!(check_blast(&c, &Blast { explosion: 0, ..at([0.0; 3]) }), Verdict::Drop(Reason::Bounds));
         assert_eq!(check_blast(&ctx(Kind::Item(kind::BLAST), None, now, None), &at([0.0; 3])), refused(why::NO_STATE));
+    }
+
+    #[test]
+    fn a_guests_shared_loot_is_opens_closes_and_requests_of_items() {
+        let now = Instant::now();
+        let c = ctx(Kind::Item(kind::LOOT), None, now, Some(&Forms));
+        let req = |moves: Vec<(u32, i32)>| Loot::Request { reference: 0x0010_4C10, moves };
+        assert_eq!(check_loot(&c, &Loot::Open { reference: 0x0010_4C10 }), Verdict::Accept);
+        assert_eq!(check_loot(&c, &Loot::Close { reference: 0x0010_4C10 }), Verdict::Accept);
+        assert_eq!(check_loot(&c, &Loot::Open { reference: 0 }), refused(why::LOOT_REFERENCE));
+        assert_eq!(check_loot(&c, &req(vec![(0xF, -50), (0x1_5169, 3)])), Verdict::Accept);
+        assert_eq!(check_loot(&c, &req(vec![(0xF, -50), (BAD, 1)])), refused(why::LOOT_ITEM), "an unknown form is refused");
+        assert_eq!(check_loot(&c, &req(vec![])), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_loot(&c, &req(vec![(0xF, 0)])), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_loot(&c, &req(vec![(0xF, loot::COUNT_MAX + 1)])), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_loot(&c, &req(vec![(0xF, i32::MIN)])), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_loot(&c, &req(vec![(0xF, 1); loot::MOVES_MAX + 1])), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check_loot(&c, &Loot::Request { reference: 0, moves: vec![(0xF, 1)] }), refused(why::LOOT_REFERENCE));
+        // The host's own messages are not a guest's to send.
+        for host_only in [
+            Loot::Stock { reference: 1, last: true, items: vec![(0xF, 100)] },
+            Loot::Result { reference: 1, moves: vec![(0xF, -1, -1)] },
+            Loot::Delta { reference: 1, moves: vec![(0xF, 1)] },
+            Loot::Refused { reference: 1 },
+        ] {
+            assert_eq!(check_loot(&c, &host_only), Verdict::Drop(Reason::HostOnly), "{host_only:?}");
+        }
     }
 
     // ---- through the guard -------------------------------------------------------
@@ -860,6 +934,22 @@ mod tests {
         // Changes are the host's.
         let change = repl::pack_changes(&[repl::Change { reference: 1, value: repl::Value::Open(true) }], 1100).remove(0);
         assert_eq!(g.admit_item(1, &change, now), Verdict::Drop(Reason::HostOnly));
+    }
+
+    #[test]
+    fn shared_loot_items_go_through_the_guard() {
+        let now = Instant::now();
+        let mut g = guard(0, now);
+        let item = |l: Loot| loot::pack_loot(&l);
+        assert_eq!(g.admit_item(1, &item(Loot::Open { reference: 0x10 }), now), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &item(Loot::Request { reference: 0x10, moves: vec![(0xF, -2)] }), now), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &item(Loot::Request { reference: 0x10, moves: vec![(BAD, -2)] }), now), refused(why::LOOT_ITEM));
+        assert_eq!(g.admit_item(1, &item(Loot::Delta { reference: 0x10, moves: vec![(0xF, 2)] }), now), Verdict::Drop(Reason::HostOnly));
+        // Bytes that are not a message: out of bounds. A burst past the rate is dropped.
+        assert_eq!(g.admit_item(1, &[kind::LOOT, 4, 1, 0, 0, 0, 200, 0, 0, 0], now), Verdict::Drop(Reason::Bounds));
+        let rate = crate::guard::default_rate(Kind::Item(kind::LOOT)).unwrap();
+        let passed = (0..1000).filter(|_| g.admit_item(1, &item(Loot::Open { reference: 0x10 }), now) == Verdict::Accept).count();
+        assert!(passed <= rate.burst as usize, "{passed}");
     }
 
     #[test]

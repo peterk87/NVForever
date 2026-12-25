@@ -23,6 +23,7 @@
 //! behind a seamless door (`world::StagedRoot`) are coloured, ready for the crossing, and
 //! left out of it [design, #8580].
 
+use fnv_extender::traits::*;
 use bevy::prelude::*;
 use fnv_world::lighting::{emittance, Emittance, RegionEmittance};
 use fnv_world::sky::{srgb_to_linear, weather, ColorType, Weather};

@@ -126,7 +126,7 @@ on screen).
      [observed 2026-11-15, `fnvtool script decompile`].
    - Yet each companion has an OnDeath block for when it does die: Cass's (SCPT
      0x0013408C) lowers VNPCFollowers' follower count, clears `bCassHired`, shows
-     FollowerMessageDeadCass ("Cass has died.", MESG 0x00151D08), takes away her perk and
+     FollowerMessageDeadCass (MESG 0x00151D08), takes away her perk and
      sets `bCassDead` [observed: same decompile]. Its OnCombatEnd block resets her health
      and limbs while she is a teammate. None of this tests IsHardcore.
    - No GMST or global of FalloutNV.esm names teammates and essential or Hardcore

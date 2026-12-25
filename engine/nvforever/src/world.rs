@@ -1,6 +1,7 @@
 //! WorldStreamingPlugin: load the cells around the camera and spawn their terrain and
 //! references; unload cells that fall out of range.
 
+use fnv_extender::traits::*;
 use crate::fade::CellFade;
 use crate::place_layers::{self, Layered, PlaceRoot, PlaceSlots, Slot};
 use crate::stream_pace::Job;
@@ -19,6 +20,7 @@ use nvf_assets::actor::{ActorCtx, ActorParts};
 use nvf_assets::model::{ModelCtx, PreparedModel, ReadyKey};
 use nvf_assets::read_pool::{ReadClass, ReadPriority, ReadTicket};
 use nvf_assets::{nif_material, NifMaterial};
+use nvf_play::pause::left_out_notice::{LeftOut, Why};
 use nvf_play::{RefVisual, RenderCell};
 use nvf_play::seamless::{PlaceSwap, StageEvent, StagedRender};
 use bevy::platform::collections::{HashMap, HashSet};
@@ -55,6 +57,8 @@ pub struct WorldData {
 pub struct OpenedPlugins {
     pub plugins: Vec<EsmPlugin>,
     pub dropped: Vec<String>,
+    /// The same plugins for the notice in the game (`left_out.rs`, #9500).
+    pub left_out: Vec<LeftOut>,
 }
 
 /// Open the plugins `names` (load order) for the game, each from the file `file_of` names
@@ -65,6 +69,7 @@ pub struct OpenedPlugins {
 /// them; a line for each is printed now (the log is not up yet) and kept for the log.
 pub fn open_plugins(names: &[String], file_of: impl Fn(&str) -> PathBuf) -> OpenedPlugins {
     let mut dropped = Vec::new();
+    let mut left_out = Vec::new();
     let mut plugins = Vec::with_capacity(names.len());
     for n in names {
         // The file whatever its case on disk (a case-sensitive copy may hold
@@ -75,15 +80,19 @@ pub fn open_plugins(names: &[String], file_of: impl Fn(&str) -> PathBuf) -> Open
                 p.name = n.clone();
                 plugins.push(p)
             }
-            Err(e) => dropped.push(format!("plugin {n} left out: cannot be read: {e}")),
+            Err(e) => {
+                dropped.push(format!("plugin {n} left out: cannot be read: {e}"));
+                left_out.push(LeftOut { plugin: n.clone(), why: Why::Unreadable });
+            }
         }
     }
     let (plugins, refused) = fnv_esm::loadorder::drop_unloadable(plugins);
+    crate::left_out::add_refused(&mut left_out, &refused);
     dropped.extend(refused.into_iter().map(|d| format!("plugin {} left out: {}", d.plugin, d.reason)));
     for d in &dropped {
         eprintln!("warning: {d}");
     }
-    OpenedPlugins { plugins, dropped }
+    OpenedPlugins { plugins, dropped, left_out }
 }
 
 /// Per-session random seed for Base Object Swapper `chanceR(...)` rolls [design].
@@ -121,7 +130,7 @@ impl WorldData {
     ) -> Result<WorldData, String> {
         let schema: &'static EsmSchema =
             Box::leak(Box::new(EsmSchema::load_dir(schema_dir).map_err(|e| format!("{}: {e}", schema_dir.display()))?));
-        let OpenedPlugins { plugins, dropped: dropped_plugins } = opened;
+        let OpenedPlugins { plugins, dropped: dropped_plugins, left_out: _ } = opened;
         let plugins: &'static [EsmPlugin] = Box::leak(plugins.into_boxed_slice());
         let lo: &'static LoadOrder<'static> = Box::leak(Box::new(LoadOrder::new(plugins).map_err(|e| e.to_string())?));
         let mut built = WorldIndex::build(lo, schema);
@@ -507,6 +516,7 @@ type StreamActors<'w> = (
     ResMut<'w, crate::readahead::ReadAhead>,
     Res<'w, crate::stream_pace::StreamPace>,
     Option<Res<'w, crate::memory_budget::MemoryBudget>>,
+    Option<Res<'w, nvf_play::seamless::SeamlessSettings>>,
 );
 
 /// Whether the 2-cell exterior prefetch band (`r + 2`) is enabled on large-memory machines
@@ -530,7 +540,7 @@ pub fn stream(
     mut grass: crate::grass::GrassCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     time: Res<Time>,
-    (actor_world, sim, mut ahead, pace, budget): StreamActors,
+    (actor_world, sim, mut ahead, pace, budget, seamless): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     (loading, gpu, doors): (Option<Res<nvf_play::loading::Loading>>, Option<Res<crate::gpu_ready::GpuReady>>, Option<Res<nvf_play::seamless::Staged>>),
     children: Query<&Children>,
@@ -557,6 +567,7 @@ pub fn stream(
     let pool_travel = pool_travel || black && stream_pool_wait();
     let behind_screen = loading.is_some_and(|l| l.unseen_frames()) || black;
     let mut actors = actor_world.as_deref().map(|w| (w, &mut *actor_parts, sim.as_deref().map(|s| &s.world), &mut *ahead));
+    let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
     // Before the start square is in, and behind a loading screen, the budgets are whole.
     let paced = streamer.settled && !behind_screen;
     let despawn_cap = despawn_per_frame(cfg!(target_os = "android"));
@@ -583,7 +594,7 @@ pub fn stream(
             };
             let (entity, origin) = (spawn.entity, spawn.origin);
             spawn_until(&spawn.refs, &mut spawn.next, Some(deadline), |r| {
-                spawn_ref(&mut commands, &world, entity, origin, r, &mut models, &mut water, &mut trees, &mut emittance, &mut actors, s);
+                spawn_ref(&mut commands, &world, entity, origin, r, &mut models, &mut water, &mut trees, &mut emittance, &mut actors, s, ajar_doors);
                 true
             });
             spawn.ms += frame_start.elapsed().as_secs_f64() * 1000.0;
@@ -617,7 +628,7 @@ pub fn stream(
     let wide_prefetch = wide_prefetch_enabled() && budget.as_deref().is_some_and(|b| b.wide_cache_ready());
     let frame = CellFrame { start: frame_start, deadline, budgeted: paced, behind_screen, black, pool_start, pool_travel, wide_prefetch };
     let radius = streamer.radius;
-    stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, gpu.as_deref());
+    stream_cells(&mut commands, &world, &mut streamer, root, (centre, radius), frame, &time, &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, ajar_doors, gpu.as_deref());
     if paced || black {
         pace.spent(frame_start.elapsed());
     }
@@ -672,6 +683,7 @@ fn stream_cells(
     grass: &mut crate::grass::GrassCtx,
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
+    ajar_doors: bool,
     gpu: Option<&crate::gpu_ready::GpuReady>,
 ) {
     let CellFrame { start: frame_start, deadline, budgeted, behind_screen, black, pool_start, pool_travel, wide_prefetch } = frame;
@@ -771,7 +783,7 @@ fn stream_cells(
             let _span = info_span!("world::cell_refs").entered();
             let (e, origin) = (sp.entity, sp.origin);
             spawn_until(&sp.refs, &mut sp.next, sliced.then_some(deadline), |r| {
-                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s);
+                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s, ajar_doors);
                 s.stats.shapes < shape_limit
             });
         }
@@ -833,7 +845,7 @@ fn stream_cells(
         if started {
             let _span = info_span!("world::cell_refs").entered();
             spawn_until(&sp.refs, &mut sp.next, sliced.then_some(deadline), |r| {
-                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s);
+                spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s, ajar_doors);
                 s.stats.shapes < shape_limit
             });
         }
@@ -886,7 +898,7 @@ pub fn stream_staged(
     mut grass: crate::grass::GrassCtx,
     mut emittance: ResMut<crate::emittance::EmittanceState>,
     time: Res<Time<Real>>,
-    (actor_world, sim, mut ahead, pace, _mem_budget): StreamActors,
+    (actor_world, sim, mut ahead, pace, _mem_budget, seamless): StreamActors,
     mut actor_parts: ResMut<ActorParts>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     children: Query<&Children>,
@@ -909,12 +921,13 @@ pub fn stream_staged(
     let deadline = frame_start + if holding { pace.time(SPAWN_BUDGET) } else { pace.time(SPAWN_BUDGET) / 2 };
     let before = (s.stats.actors.equipment_spawns, s.stats.actors.record_spawns);
     let mut actors = actor_world.as_deref().map(|w| (w, &mut *actor_parts, sim.as_deref().map(|s| &s.world), &mut *ahead));
+    let ajar_doors = crate::doors::ajar_drawn(seamless.as_deref());
     match s.interior {
-        Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64()), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors),
+        Some(id) => stream_staged_interior(&mut commands, &world, s, root, id, (deadline, time.elapsed_secs_f64()), &mut models, &mut terrain, &mut water, &mut trees, &mut emittance, &mut actors, ajar_doors),
         None => {
             let [x, y, _] = p.link.arrival.0;
             let frame = CellFrame { start: frame_start, deadline, budgeted: true, behind_screen: false, black, pool_start: false, pool_travel: false, wide_prefetch: false };
-            stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, None);
+            stream_cells(&mut commands, &world, s, root, (cell_of(x, y), STAGED_RADIUS), frame, &time.as_generic(), &mut models, &mut terrain, &mut water, &mut trees, &mut grass, &mut emittance, &mut actors, ajar_doors, None);
         }
     }
     pace.spent(frame_start.elapsed());
@@ -940,6 +953,7 @@ fn stream_staged_interior(
     trees: &mut crate::tree::TreeCtx,
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
+    ajar_doors: bool,
 ) {
     if s.settled {
         return;
@@ -967,7 +981,7 @@ fn stream_staged_interior(
     };
     let (e, origin) = (sp.entity, sp.origin);
     spawn_until(&sp.refs, &mut sp.next, Some(deadline), |r| {
-        spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s);
+        spawn_ref(commands, world, e, origin, r, models, water, trees, emittance, actors, s, ajar_doors);
         true
     });
     sp.ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -2953,7 +2967,7 @@ pub struct CellImageSpaceState {
 
 /// SetCellImageSpace (`fnv_game::game::FormChanges::cell_image_spaces`), live
 /// `SetWorldspaceImagespace` (`WRLD INAM/`), and live `SetImageSpaceTrait`
-/// (`fnv_game::nvse_traits::TraitState`):
+/// (`fnv_extender::nvse_traits::TraitState`):
 /// - A cell's `SetCellImageSpace` assignment is bound when the cell loads (on travel,
 ///   cell entry, or when the script runtime with a loaded save's changes becomes ready):
 ///   the original shows a `SetCellImageSpace` change to the cell the player is already
@@ -3460,6 +3474,7 @@ fn spawn_ref(
     emittance: &mut crate::emittance::EmittanceState,
     actors: &mut Option<ActorDraw<'_, '_>>,
     streamer: &mut Streamer,
+    ajar_doors: bool,
 ) {
     // Once the start's cells are in, an actor whose parts are not read yet is drawn when
     // they are (`draw_waiting_actors`). Covered interiors also queue unfinished actors.
@@ -3566,7 +3581,7 @@ fn spawn_ref(
         None => base,
     };
     // The reference transform replaces the model root's own (world.md §4).
-    spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::LoadedCell);
+    spawn_model(commands, cell_e, world, &p, r, &base, to_cell * ref_affine(&p), models, emittance, hide, stats, SpawnMode::LoadedCell, ajar_doors);
 }
 
 /// A placeable water reference (PWAT): the shapes of its model (a flat square, e.g.
@@ -3634,7 +3649,8 @@ pub enum SpawnMode {
 /// transform in the parent's space: an exterior or interior cell, or the world root for
 /// imposters (`imposters.rs`); `mode`: [`SpawnMode`]. Whether a shape of the model was
 /// spawned (false: no model, hidden, a marker, a model that did not load or has no shape;
-/// the full-detail ring's Scenery mode then spawns nothing at all).
+/// the full-detail ring's Scenery mode then spawns nothing at all). `ajar_doors`: whether
+/// every load door with bounds swings as one piece under a holder for the seamless ajar pose (doors.rs).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_model(
     commands: &mut Commands,
@@ -3649,6 +3665,7 @@ pub fn spawn_model(
     hide: &[String],
     stats: &mut StreamStats,
     mode: SpawnMode,
+    ajar_doors: bool,
 ) -> bool {
     let scenery = matches!(mode, SpawnMode::Scenery | SpawnMode::Ring);
     // Armour only ever worn (Non-Playable, no world model): its biped model would hang in
@@ -3686,15 +3703,18 @@ pub fn spawn_model(
         }
         return false;
     };
-    // A door that opens in place (no XTEL) and has Open/Close sequences: posed from
-    // its state in `nvf_play::doors` (doors.rs). Teleport doors stay static. A container
-    // whose model has them (a locker, a safe) is drawn and timed the same way
-    // (`nvf_play::container_anim`), and so is a terminal whose keyboard and screen come
-    // out (`nvf_play::terminal`, #1532).
-    let door = model.rig.as_ref().filter(|rig| rig.door.is_some() && ((&base.sig == b"DOOR" && !p.teleport) || &base.sig == b"CONT" || &base.sig == b"TERM"));
-    // An activator with Open/Close or an idle (a radio, a jukebox): its on and off
-    // looks follow its state (activators.rs).
-    let activator = model.rig.as_ref().filter(|rig| (rig.door.is_some() || rig.idle.is_some()) && &base.sig == b"ACTI");
+    // A door that opens in place, a container or terminal timed as one, or an activator
+    // with Open/Close or an idle (a radio, a jukebox): the rule script-drawn references
+    // are rigged by too (`nvf_play::script_draw::rig_role`, placed_rigs.rs).
+    let role = model.rig.as_ref().and_then(|rig| nvf_play::script_draw::rig_role(&base.sig, rig, p.teleport));
+    // Every load door with bounds swings as one piece outward while a crossing
+    // takes it (`AjarLeaf`, doors.rs) [design, #8227; the owner, 2026-12-15].
+    // Bounds are the base record's OBND (`base.bounds`, the same source
+    // `fnv_world::doorway::door_frame` is fed in nvf-play), falling back to the
+    // prepared model's own bounds for a door record without OBND. No rig is
+    // required: a model without one (the Goodsprings house doors) still gets the
+    // crack.
+    let ajar_leaf = ajar_doors && &base.sig == b"DOOR" && p.teleport && (base.bounds.is_some() || model.bounds.is_some());
     // A sequence only scripts play (PlayGroup Forward, Left, …): its own node hierarchy
     // too, so a script can play it (object_anims.rs).
     let scripted = model.rig.as_ref().is_some_and(|rig| rig.has_script_groups());
@@ -3718,7 +3738,7 @@ pub fn spawn_model(
     // Drawn only (the full-detail ring): a moveable static's idle alone, nothing else rigged.
     let rigged = |rig: &&nvf_assets::model::Rig| match scenery {
         true => &base.sig == b"MSTT" && rig.idle.is_some() && idle.is_some() && !rig.shapes.is_empty(),
-        false => (rig.idle.is_some() && idle.is_some()) || door.is_some() || activator.is_some() || scripted || jointed || wreck,
+        false => (rig.idle.is_some() && idle.is_some()) || role.is_some() || scripted || jointed || wreck,
     };
     if let Some(rig) = model.rig.as_ref().filter(rigged) {
         // Animated (Idle sequence): its own node hierarchy per reference.
@@ -3755,11 +3775,18 @@ pub fn spawn_model(
                 commands.entity(*e).insert(crate::mesh_terrain_blend::BlendCensus { shape: index, ..census.clone() });
             }
         }
-        if door.is_some() {
-            commands.entity(root).insert(crate::doors::DoorRig::new(r, model.clone(), &path, nodes.clone(), p.open_by_default));
-            stats.refs_doors += 1;
-        } else if activator.is_some() {
-            commands.entity(root).insert(crate::activators::ActivatorRig::new(r, base.form_id, model.clone(), &path, nodes.clone()));
+        if let Some(role) = role {
+            let rigged = crate::placed_rigs::Rigged { role, reference: r, base: base.form_id, model: model.clone(), path: &path, nodes: nodes.clone(), open_by_default: p.open_by_default };
+            crate::placed_rigs::attach(commands, root, rigged);
+            stats.refs_doors += usize::from(role == nvf_play::script_draw::RigRole::Door);
+        }
+        if ajar_leaf {
+            // A load door rigged for another reason (an idle, script groups): its
+            // rig root is the holder, swung as one piece while a crossing takes
+            // it (doors.rs). No `Doors` registration, no stats door count; at
+            // rest until then. The rest is the root's own transform, as
+            // `spawn_nodes` roots it above.
+            commands.entity(root).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt)), model.handle));
         }
         // Its particle systems and add-on nodes emit from its own nodes.
         if model.particles {
@@ -3826,17 +3853,37 @@ pub fn spawn_model(
     // Shapes below a billboard node go under an entity for it that turns to the camera
     // (#2549: a torch's glow card, else a flat sheet); a posed model stays as posed. Its
     // holder carries the reference's RefVisual, so moving and redrawing it take them along.
+    // A load door under FadeAjar (`ajar_leaf`): every shape (billboard boards and
+    // damage-stage holders included) hangs under a holder of its own at `rt`,
+    // carrying `AjarLeaf`, with its transform relative to the holder (`shape`, or
+    // the billboard's `below`), so the whole piece swings outward as one while a
+    // crossing takes it and stands exactly as before at rest (doors.rs)
+    // [design, #8227; the owner, 2026-12-15].
+    let ajar_holder = if ajar_leaf && !scenery {
+        let holder = commands.spawn((Transform::from_matrix(Mat4::from(rt)), Visibility::Inherited, RefVisual(r), ChildOf(parent))).id();
+        commands.entity(holder).insert(crate::doors::AjarLeaf::new(r, Transform::from_matrix(Mat4::from(rt)), model.handle));
+        Some(holder)
+    } else {
+        None
+    };
     let mut boards = nvf_assets::model::BakedBillboards::default();
     for (index, s) in model.shapes.iter().enumerate() {
         let shape = nvf_play::clutter_pose::shape_transform(posed.as_ref(), s);
+        // Under the ajar holder the billboard's above-holder is relative to it:
+        // `rt` becomes the identity, the holder carrying `rt` itself.
+        let (board_parent, board_rt) = ajar_holder.map_or((parent, rt), |h| (h, Affine3A::IDENTITY));
         let board = match posed.is_none().then_some(scenery) {
             None => None,
-            Some(false) => boards.place(commands, parent, &model, rt, s, RefVisual(r)),
-            Some(true) => boards.place(commands, parent, &model, rt, s, (RefVisual(r), nvf_play::DrawOnly)),
+            Some(false) => boards.place(commands, board_parent, &model, board_rt, s, RefVisual(r)),
+            Some(true) => boards.place(commands, board_parent, &model, board_rt, s, (RefVisual(r), nvf_play::DrawOnly)),
         };
         let (parent, m, billboard) = match board {
             Some((board, below)) => (board, Mat4::from(below), true),
-            None => (parent, Mat4::from(rt * shape), false),
+            None => (
+                ajar_holder.unwrap_or(parent),
+                Mat4::from(if ajar_holder.is_some() { shape } else { rt * shape }),
+                false,
+            ),
         };
         // External emittance: the reference's XEMI source drives the colour.
         let material = p
@@ -3915,7 +3962,11 @@ pub fn spawn_model(
     stats.billboards += boards.len();
     stats.refs_billboards += usize::from(!boards.is_empty());
     if !scenery {
-        spawn_emitters(commands, parent, r, &model, &path, rt);
+        // Under the ajar holder its emitters hang at the identity, relative to it.
+        match ajar_holder {
+            Some(holder) => spawn_emitters(commands, holder, r, &model, &path, Affine3A::IDENTITY),
+            None => spawn_emitters(commands, parent, r, &model, &path, rt),
+        }
     }
     // A model without shapes draws nothing (counted as drawn by the loaded cells, as
     // before; not by the full-detail ring).
@@ -4297,7 +4348,7 @@ fn base_type_name(b: Option<&BaseObject>) -> String {
     b.map_or("none".into(), |b| String::from_utf8_lossy(&b.sig).into_owned())
 }
 
-/// The base forms SetInternalMarker changed (`fnv_game::nvse_jip12`): drawn (false) or
+/// The base forms SetInternalMarker changed (`fnv_extender::nvse_jip12`): drawn (false) or
 /// not (true), for the references drawn from then on. Kept here, filled by
 /// [`script_markers`], because every drawing path reads [`spawn_model`]'s marker test.
 static SCRIPT_MARKERS: std::sync::RwLock<std::collections::BTreeMap<u32, bool>> = std::sync::RwLock::new(std::collections::BTreeMap::new());

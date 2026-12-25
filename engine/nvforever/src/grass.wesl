@@ -77,6 +77,8 @@ import bevy_render::globals::Globals;
 @if(!PREPASS_PIPELINE && NVF_CANOPY && !NVF_FOLIAGE_SSS && NVF_SUN_VISIBILITY) import nvforever::sun_visibility::nvf_sun_visibility;
 @if(!PREPASS_PIPELINE && VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS) import bevy_pbr::prepass::bindings::previous_view_uniforms;
+// NVForever surface buffer, the general writer's encoding (#8634).
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_FOLIAGE};
 // The prepass view bind group holds the globals at binding 1 (the main pass at 11).
 @if(PREPASS_PIPELINE) @group(0) @binding(1) var<uniform> globals: Globals;
 
@@ -371,6 +373,14 @@ fn fragment(
     @if(NVF_PHYSICAL_PBR) let grass_weights = vec2<f32>(1.0, 1.0);
     @if(!NVF_PHYSICAL_PBR) let grass_weights = pow(max(grass.light.xy, vec2(0.0)), vec2(1.0 / 2.2));
     var lit = nvf_apply_pbr_lighting(pbr_input, grass_weights).rgb;
+    // [design, #8634] NVForever surface buffer, the general writer (nvf_assets
+    // surface_buffer.wesl): the normal and perceptual roughness the call above lit with (the
+    // ground's normal, or under Physical lighting the tuft's, GRASS_TUFT_NORMALS'
+    // `grass_canopy_normal`), mark 0, W 0; foliage.
+    @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) {
+        out.nvf_surface_0 = nvf_surface_0(pbr_input.N, pbr_input.material.perceptual_roughness, MARK_NONE);
+        out.nvf_surface_1 = nvf_surface_1(vec3(0.0), KIND_FOLIAGE);
+    }
     // Backlit desert scrub translucency fallback under Physical lighting when SSS is off
     // (when SSS is on, grass.rs `specialize_grass` enables NVF_FOLIAGE_SSS for full multi-light
     // foliage transmission inside nvf_apply_pbr_lighting). Its sun is shaded as the light

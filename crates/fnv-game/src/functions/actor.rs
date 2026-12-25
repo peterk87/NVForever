@@ -194,7 +194,7 @@ fn told<R>(g: &mut Game, actor: FormId, code: u16, change: impl FnOnce(&mut Game
     if let (Some(old), Ok(new)) = (before, actor_value(g, actor, code)) {
         // Report this change before a frenzy callback can write another value.
         if tell_jg && new != old {
-            g.av_event(actor, code, old, new);
+            (crate::ext_calls::EXTENDER.av_event)(g, actor, code, old, new);
         }
         if tell_frenzy && old > 0.0 && new <= 0.0 {
             g.frenzy_handlers_running.insert(actor);
@@ -411,6 +411,12 @@ fn current_value(g: &mut Game, actor: FormId, code: u16, include_codemods: bool)
     if let Some(v) = acting_value(g, actor, code) {
         return Ok(v);
     }
+    // A co-op guest: the host's word on a hurt actor's Health (`Game::coop_vitals`).
+    if code == crate::combat::HEALTH {
+        if let Some(v) = g.coop_vitals.get(&actor) {
+            return Ok(f64::from(v.health));
+        }
+    }
     if actor == FormId::PLAYER_REF && code == crate::actor_values::XP {
         return Ok(g.player.xp);
     }
@@ -485,7 +491,7 @@ fn add_modifier_untold(g: &mut Game, actor: FormId, code: u16, d: f64) -> Result
 }
 
 /// Move the base by `d`, leaving the modifier and the damage alone.
-pub(crate) fn shift_base(g: &mut Game, actor: FormId, code: u16, d: f64) -> Result<(), String> {
+pub fn shift_base(g: &mut Game, actor: FormId, code: u16, d: f64) -> Result<(), String> {
     // God mode: the player's rads do not rise ([`god_spares`]): the world's radiation,
     // irradiated water, food and drink and a script's DamageActorValue all come here.
     if code == crate::aid::RAD_LEVEL && d > 0.0 && god_spares(g, actor, code) {
@@ -565,13 +571,13 @@ pub fn set_actor_value(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Strin
 /// where the value is written ([`told`]) [observed: data3, ModAV Luck +1 gave (11, 10,
 /// 11), -1 (11, 11, 10)].
 fn watched(g: &mut Game, ctx: &Ctx, a: &Args, f: fn(&mut Game, &Ctx, &Args) -> Result<Value, String>) -> Result<Value, String> {
-    let target = ctx.subject().ok().zip(a.code(0).ok()).filter(|_| g.jg8_listening(crate::nvse_jg8::Ev::NpcActorValue));
+    let target = ctx.subject().ok().zip(a.code(0).ok()).filter(|_| g.jg8_listening(crate::ext_state::nvse_jg8::Ev::NpcActorValue));
     let before = target.and_then(|(r, c)| underlying_current(g, r, c).ok());
     let out = f(g, ctx, a)?;
     if let (Some((r, c)), Some(old)) = (target, before) {
         if let Ok(new) = underlying_current(g, r, c) {
             if new != old {
-                g.jg8_actor_value(r, c, old, new);
+                (crate::ext_calls::EXTENDER.jg8_actor_value)(g, r, c, old, new);
             }
         }
     }
@@ -580,7 +586,7 @@ fn watched(g: &mut Game, ctx: &Ctx, a: &Args, f: fn(&mut Game, &Ctx, &Args) -> R
 
 pub fn set_actor_value_watched(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // UnsetAV's base to go back to (`crate::nvse_jg6`).
-    crate::nvse_jg6::note_set_av(g, ctx, a);
+    (crate::ext_calls::EXTENDER.note_set_av)(g, ctx, a);
     watched(g, ctx, a, set_actor_value)
 }
 pub fn mod_actor_value_watched(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
@@ -785,7 +791,7 @@ pub fn kill_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         }
     }
     if let Some(location) = limb.filter(|_| g.is_dead(r)) {
-        g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: killer, explode: None });
+        g.combat_requests.push(crate::combat::CombatRequest::Dismember { actor: r, location, by: killer, explode: None, dressing: g.dressing_place() });
     }
     none()
 }
@@ -910,7 +916,7 @@ pub fn get_dead_count(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String
 
 /// The factions and ranks the records give an actor: its base's `SNAM` list, or its
 /// template's with the template flag "Factions" (docs/spec-notes/factions.md §2).
-pub(crate) fn base_factions<'d>(g: &'d Game, r: FormId) -> &'d [(FormId, i8)] {
+pub fn base_factions<'d>(g: &'d Game, r: FormId) -> &'d [(FormId, i8)] {
     base_of(g, r).and_then(|b| g.template_source(b, r, |d| d.template_factions)).map_or(&[], |(_, d)| &d.factions)
 }
 
@@ -1078,7 +1084,7 @@ pub fn get_is_playable_race(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value,
     };
     let flags = g.actor_race(npc)
         .filter(|&race| g.data.sig(g.unclone(race)) == Some(*b"RACE"))
-        .and_then(|race| crate::nvse::record_value(g, race, "DATA", "flags"))
+        .and_then(|race| crate::live_reads::record_value(g, race, "DATA", "flags"))
         .and_then(|flags| flags.num().ok())
         .unwrap_or(0.0) as u32;
     yes(flags & 1 != 0)
@@ -1107,6 +1113,15 @@ mod walk_speed_tests;
 pub fn get_is_class(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     yes(g.traits_class(r) == Some(a.form(0)?))
+}
+
+/// `GetPCIsClass class`: 1 when the player's class is `class` [documented:
+/// schemas/script/functions.json, condition 129, summary from the GECK wiki page
+/// GetPCIsClass, "Returns 1 if the player's class matches the given class form"]. The
+/// player's side of [`get_is_class`] whatever the calling reference, as GetPCIsSex and
+/// GetPCInFaction (#9047); the class as GetIsClass reads it, SetClass's included.
+pub fn get_pc_is_class(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    yes(g.traits_class(FormId::PLAYER_REF) == Some(a.form(0)?))
 }
 
 macro_rules! flag {
@@ -1507,7 +1522,7 @@ fn resolve_factions_source(g: &Game, r: FormId) -> Option<FormId> {
 }
 
 /// SetBaseFactionRank or SetFactionRank changed a base: every kept faction list goes.
-pub(crate) fn forget_all_factions(g: &Game) {
+pub fn forget_all_factions(g: &Game) {
     for keep in keeps(g) {
         if let Ok(mut k) = keep.factions.write() {
             k.clear();
@@ -1576,7 +1591,7 @@ pub fn faction_relation(g: &Game, r: FormId, o: FormId) -> i64 {
 
 /// Factions, faction reactions or the player's faction enemies changed: the kept faction
 /// relations go ([`FactionKeep`]).
-pub(crate) fn forget_relations(g: &Game) {
+pub fn forget_relations(g: &Game) {
     for keep in keeps(g) {
         if let Ok(mut k) = keep.relations.write() {
             k.clear();
@@ -2055,6 +2070,32 @@ pub fn same_faction_as_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, S
     let r = ctx.subject()?;
     let mine = factions_of(g, r);
     yes(factions_of(g, FormId::PLAYER_REF).iter().any(|f| mine.contains(f)))
+}
+
+/// Whether `a` and `b` have the same race now, as GetIsRace reads each (the creator's
+/// choice, MatchRace's and ITR's changes included); two actors without a race are not
+/// the same race [hypothesis].
+fn same_race_of(g: &Game, a: FormId, b: FormId) -> bool {
+    g.actor_race(a).is_some_and(|race| g.actor_race(b) == Some(race))
+}
+
+/// `actor.SameRace other`: 1 when the calling actor and `other` share a race
+/// [documented: schemas/script/functions.json, condition 43, summary from the GECK wiki
+/// page SameRace, "Yields 1 when the calling actor and the target actor share a race"]
+/// (#9047).
+pub fn same_race(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    let Some(other) = a.opt_form(0) else { return yes(false) };
+    yes(same_race_of(g, r, other))
+}
+
+/// `actor.SameRaceAsPC`: 1 when the calling actor has the player's race [documented:
+/// schemas/script/functions.json, condition 134, summary from the GECK wiki page
+/// SameRaceAsPC, "Returns 1 if the calling actor has the same race as the player"]; as
+/// [`same_race`] with the player as the other actor (#9047).
+pub fn same_race_as_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
+    let r = ctx.subject()?;
+    yes(same_race_of(g, r, FormId::PLAYER_REF))
 }
 
 /// `actor.SameSex other`: 1 when the calling actor is the same sex as `other`

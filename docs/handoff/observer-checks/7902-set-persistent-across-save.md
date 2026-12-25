@@ -7,7 +7,7 @@ Spec: #7902 (register rule `set-persistent`, [contested-rules.md](../contested-r
 [nvse-stubs-persistent-fall-spread-unique.md](../../spec-notes/nvse-stubs-persistent-fall-spread-unique.md)
 §1; #3705.
 
-What NVForever does (`crates/fnv-game/src/nvse_gaps.rs` `setpersistent`, the save's
+What NVForever does (`crates/fnv-extender/src/nvse_gaps.rs` `setpersistent`, the save's
 `persistent_overrides`): `SetPersistent 1/0` sets or clears the reference's persistent flag,
 the player's too [observed: w4d_06_player_setpersistent_0, `p0=1,after0=0,after1=1`], and
 the change is saved with the game and read back on load [design, #3705; the original not

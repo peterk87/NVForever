@@ -1939,7 +1939,7 @@ menu layouts.
   default 0), and `user3` (y offset, default 0), plus `NOGLOW_BRANCH/TEM_TitleText`,
   `NOGLOW_BRANCH/TEM_TextInputBox/TEM_InputText`, and `NOGLOW_BRANCH/TEM_OKButton`.
 - [design: `crates/fnv-game/src/ui_text_input.rs`, `crates/fnv-game/src/ui_loading.rs`,
-  `crates/fnv-game/src/nvse_jip12.rs`, `engine/nvf-play/src/chargen.rs`]
+  `crates/fnv-extender/src/nvse_jip12.rs`, `engine/nvf-play/src/chargen.rs`]
   - While `ShowTextInputMenu` is active (`Game::text_input().is_some()`),
     `ui_loading::sync` prefers `nvse\plugins\textinput\texteditmenu.xml` when present in
     the VFS, falling back to the indexed `TextEditMenu` class path

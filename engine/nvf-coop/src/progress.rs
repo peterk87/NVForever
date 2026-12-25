@@ -235,6 +235,20 @@ pub fn encode_story(entries: &[StoryEntry]) -> Vec<u8> {
                 }
                 b.extend_from_slice(&seen.to_le_bytes());
             }
+            StoryEntry::Target { quest, slot, objective, target, ignores_locks, at } => {
+                b.push(4);
+                for v in [*quest, *slot, *objective as u32, *target] {
+                    b.extend_from_slice(&v.to_le_bytes());
+                }
+                b.push(u8::from(*ignores_locks));
+                b.push(u8::from(at.is_some()));
+                if let Some((cell, pos)) = at {
+                    b.extend_from_slice(&cell.to_le_bytes());
+                    for coord in pos {
+                        b.extend_from_slice(&coord.to_le_bytes());
+                    }
+                }
+            }
             StoryEntry::Var { quest, index, value } => {
                 b.push(1);
                 b.extend_from_slice(&quest.to_le_bytes());
@@ -469,6 +483,23 @@ fn get_story(r: &mut Reader) -> Option<Vec<StoryEntry>> {
                 StoryEntry::Swap { reference, shape, texture }
             }
             3 => StoryEntry::Dead { base: r.u32()?, count: r.u32()? },
+            4 => {
+                let (quest, slot, objective, target, ignores_locks) = (r.u32()?, r.u32()?, i32_of(r)?, r.u32()?, flag(r)?);
+                if slot >= crate::story::TARGET_SLOTS {
+                    return None;
+                }
+                let at = if flag(r)? {
+                    let cell = r.u32()?;
+                    let pos = [f32::from_bits(r.u32()?), f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)];
+                    if !pos.iter().all(|v| v.is_finite()) {
+                        return None;
+                    }
+                    Some((cell, pos))
+                } else {
+                    None
+                };
+                StoryEntry::Target { quest, slot, objective, target, ignores_locks, at }
+            }
             _ => return None,
         });
     }
@@ -817,6 +848,17 @@ mod tests {
             StoryEntry::Dead { base: 0x0011_8374, count: 2 },
         ];
         assert_eq!(decode(&encode_story(&page)), Some(Item::Story(page)));
+    }
+
+    #[test]
+    fn story_target_positions_and_clears_round_trip() {
+        let target = |slot, at| StoryEntry::Target { quest: 1, slot, objective: -2, target: 3, ignores_locks: true, at };
+        let page = vec![target(0, Some((4, [1.0, -2.0, 3.0]))), target(1, None)];
+        let bytes = encode_story(&page);
+        assert_eq!(bytes.len(), 3 + page.iter().map(StoryEntry::wire_len).sum::<usize>());
+        assert_eq!(decode(&bytes), Some(Item::Story(page)));
+        assert_eq!(decode(&encode_story(&[target(0, Some((4, [f32::NAN, 0.0, 0.0])))])), None);
+        assert_eq!(decode(&encode_story(&[target(story::TARGET_SLOTS, None)])), None);
     }
 
     #[test]

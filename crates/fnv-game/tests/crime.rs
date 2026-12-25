@@ -20,6 +20,8 @@ const TOWN: u32 = 0x900;
 const GANG: u32 = 0x901;
 /// A second faction counting towards the town's reputation.
 const MARKET: u32 = 0x902;
+/// A third.
+const FARMS: u32 = 0x908;
 const REP_TOWN: u32 = 0x920;
 const REP_GANG: u32 = 0x921;
 const SHOPKEEPER: u32 = 0x830;
@@ -183,8 +185,8 @@ fn plugin_bytes() -> Vec<u8> {
     let quest = record(b"QUST", 0, QUEST, &[sub(b"EDID", z("CrimeTalk")), sub(b"DATA", [vec![1, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())]);
     let dial: Vec<u8> = NO_CRIME_TOPICS.iter().flat_map(|&(id, edid)| topic(id, edid)).collect();
     let reputations = [
-        record(b"REPU", 0, REP_TOWN, &[sub(b"EDID", z("RepTown")), sub(b"DATA", 20f32.to_le_bytes().to_vec())]),
-        record(b"REPU", 0, REP_GANG, &[sub(b"EDID", z("RepGang")), sub(b"DATA", 20f32.to_le_bytes().to_vec())]),
+        record(b"REPU", 0, REP_TOWN, &[sub(b"EDID", z("RepTown")), sub(b"DATA", 100f32.to_le_bytes().to_vec())]),
+        record(b"REPU", 0, REP_GANG, &[sub(b"EDID", z("RepGang")), sub(b"DATA", 100f32.to_le_bytes().to_vec())]),
     ]
     .concat();
     let wmi1 = |r: u32| sub(b"WMI1", r.to_le_bytes().to_vec());
@@ -194,6 +196,7 @@ fn plugin_bytes() -> Vec<u8> {
         // Evil (first byte, bit 1) and Track Crime.
         record(b"FACT", 0, GANG, &[sub(b"EDID", z("Gang")), sub(b"DATA", vec![2, 1, 0, 0]), wmi1(REP_GANG)]),
         record(b"FACT", 0, MARKET, &[sub(b"EDID", z("Market")), sub(b"DATA", vec![0, 1, 0, 0]), wmi1(REP_TOWN)]),
+        record(b"FACT", 0, FARMS, &[sub(b"EDID", z("Farms")), sub(b"DATA", vec![0, 1, 0, 0]), wmi1(REP_TOWN)]),
         record(b"FACT", 0, PLAYER_FACTION, &[sub(b"EDID", z("PlayerFaction")), sub(b"DATA", vec![1, 0, 0, 0])]),
         record(b"FACT", 0, LEGION, &[sub(b"EDID", z("Legion")), sub(b"DATA", vec![0, 1, 0, 0])]),
         // XNAM: faction, modifier, reaction (1 Enemy, 3 Friend).
@@ -345,7 +348,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(SHOP)));
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(SHOP));
     g
@@ -505,16 +508,16 @@ fn a_seen_theft_from_a_faction_adds_its_infamy() {
 }
 
 #[test]
-fn an_actor_base_counts_towards_its_records_reputations_once() {
+fn an_actor_base_counts_towards_its_records_reputations() {
     use fnv_game::functions::reputations_of;
     let f = fixture();
     let g = game(&f);
-    // Town and market share one reputation.
-    assert_eq!(reputations_of(&g, FormId(ELDER)), vec![FormId(REP_TOWN), FormId(REP_GANG)]);
-    assert_eq!(reputations_of(&g, FormId(HEIR)), vec![FormId(REP_TOWN)]);
+    // Town and market share one reputation: listed once, named twice.
+    assert_eq!(reputations_of(&g, FormId(ELDER)), vec![(FormId(REP_TOWN), 2), (FormId(REP_GANG), 1)]);
+    assert_eq!(reputations_of(&g, FormId(HEIR)), vec![(FormId(REP_TOWN), 1)]);
     assert!(reputations_of(&g, FormId(EXILE)).is_empty(), "rank -1 is not a member");
     assert!(reputations_of(&g, FormId(STRANGER)).is_empty());
-    assert_eq!(reputations_of(&g, FormId(GANG)), vec![FormId(REP_GANG)]);
+    assert_eq!(reputations_of(&g, FormId(GANG)), vec![(FormId(REP_GANG), 1)]);
 }
 
 /// A reference follows its faction changes at run time; its base keeps what the record says.
@@ -523,14 +526,65 @@ fn a_reference_counts_towards_the_factions_it_is_in_now() {
     use fnv_game::functions::reputations_of;
     let f = fixture();
     let mut g = game(&f);
-    assert_eq!(reputations_of(&g, FormId(SHOPKEEPER_REF)), vec![FormId(REP_TOWN)]);
+    assert_eq!(reputations_of(&g, FormId(SHOPKEEPER_REF)), vec![(FormId(REP_TOWN), 1)]);
     g.extra.entry(FormId(SHOPKEEPER_REF)).or_default().factions.insert(FormId(TOWN), -1);
     assert!(reputations_of(&g, FormId(SHOPKEEPER_REF)).is_empty(), "removed from the town");
-    assert_eq!(reputations_of(&g, FormId(SHOPKEEPER)), vec![FormId(REP_TOWN)]);
+    assert_eq!(reputations_of(&g, FormId(SHOPKEEPER)), vec![(FormId(REP_TOWN), 1)]);
     assert!(reputations_of(&g, FormId(STRANGER_REF)).is_empty());
     g.extra.entry(FormId(STRANGER_REF)).or_default().factions.insert(FormId(GANG), 0);
-    assert_eq!(reputations_of(&g, FormId(STRANGER_REF)), vec![FormId(REP_GANG)]);
+    assert_eq!(reputations_of(&g, FormId(STRANGER_REF)), vec![(FormId(REP_GANG), 1)]);
     assert!(reputations_of(&g, FormId(STRANGER)).is_empty());
+}
+
+/// #9873: a kill adds its infamy once for each of the victim's factions that names the
+/// reputation [observed: 30, 60 and 90, reputation.md §2], and a faction of another
+/// reputation adds to that one. A theft adds it once however many name it [hypothesis].
+#[test]
+fn a_seen_kill_adds_infamy_once_for_each_faction_that_names_the_reputation() {
+    let (town, gang) = (FormId(REP_TOWN), FormId(REP_GANG));
+    for (joined, want) in [
+        (&[][..], vec![(town, 0.0, 30.0)]),
+        (&[MARKET][..], vec![(town, 0.0, 60.0)]),
+        (&[MARKET, FARMS][..], vec![(town, 0.0, 90.0)]),
+        (&[GANG][..], vec![(town, 0.0, 30.0), (gang, 0.0, 30.0)]),
+        // One it has left, and one that names no reputation, add nothing.
+        (&[MARKET, LEGION][..], vec![(town, 0.0, 60.0)]),
+    ] {
+        let f = fixture();
+        let mut g = game(&f);
+        let factions = &mut g.extra.entry(FormId(TOWNSMAN_REF)).or_default().factions;
+        factions.insert(FormId(FARMS), -1);
+        factions.extend(joined.iter().map(|&j| (FormId(j), 0)));
+        sees(&mut g, STRANGER_REF);
+        assert!(g.kill(FormId(TOWNSMAN_REF), Some(FormId::PLAYER_REF)));
+        assert_eq!(infamy(&mut g), want, "{joined:x?}");
+    }
+    // The Elder, in the town, the market and the gang, owns the goods.
+    let f = fixture();
+    let mut g = game(&f);
+    let stolen = fnv_game::functions::crime_infamy(&mut g, Kind::Theft, FormId(ELDER), true);
+    assert_eq!(stolen, vec![(town, 0.0, 2.0), (gang, 0.0, 2.0)]);
+}
+
+/// #9873: the victim is no witness of its own death: no infamy, though the kill is a murder
+/// with its karma and the town's flag all the same [observed: reputation.md §2].
+#[test]
+fn the_victim_alone_is_no_witness_for_infamy() {
+    let deed = |witness: Option<u32>| {
+        let f = fixture();
+        let mut g = game(&f);
+        sees(&mut g, TOWNSMAN_REF);
+        if let Some(w) = witness {
+            sees(&mut g, w);
+        }
+        assert!(g.kill(FormId(TOWNSMAN_REF), Some(FormId::PLAYER_REF)));
+        assert_eq!(karma(&mut g), -50.0, "{witness:x?}");
+        assert_eq!(call(&mut g, IS_PC_A_MURDERER, None, &[]), 1.0);
+        assert!(g.player.enemy_of.contains(&FormId(TOWN)));
+        infamy(&mut g)
+    };
+    assert!(deed(None).is_empty());
+    assert_eq!(deed(Some(SHOPKEEPER_REF)), vec![(FormId(REP_TOWN), 0.0, 30.0)]);
 }
 
 /// #2456, #2498: a Legionary murdered before a fellow Legionary makes the player an enemy
@@ -1034,7 +1088,7 @@ fn an_older_save_dates_its_crime_enemies_at_the_load_and_keeps_every_faction_fla
     }
     let old: fnv_game::game::GameSnapshot = serde_json::from_value(old).unwrap();
     let world = World::restore(&f.forms, &f.refs, &old.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &old).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &old).unwrap();
     let load_day = days(&h);
     assert!((load_day - (DAYS_PASSED_START + 1.0)).abs() < 1e-3);
     // The witness is dated at the load; every faction flag is kept as a script's.
@@ -1056,7 +1110,7 @@ fn an_older_save_dates_its_crime_enemies_at_the_load_and_keeps_every_faction_fla
     // A save made now keeps the dates as they are.
     let snap = h.snapshot();
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let k = Game::restore(&f.data, world, h.cfg, &snap).unwrap();
+    let k = fnv_extender::restore(&f.data, world, h.cfg, &snap).unwrap();
     assert_eq!(k.player, h.player);
 }
 
@@ -1082,7 +1136,7 @@ fn an_older_saves_flag_no_script_can_set_is_dated_as_a_crimes() {
     }
     let old: fnv_game::game::GameSnapshot = serde_json::from_value(old).unwrap();
     let world = World::restore(&f.forms, &f.refs, &old.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &old).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &old).unwrap();
     let load_day = days(&h);
     assert_eq!(h.player.enemy_of_crimes.get(&FormId(GANG)).copied(), Some(load_day));
     assert!(h.player.enemy_of_script.contains(&FormId(MARKET)) && !h.player.enemy_of_script.contains(&FormId(GANG)));
@@ -1104,7 +1158,7 @@ fn a_crimes_flag_kept_as_a_scripts_ends_at_the_load_when_no_script_sets_it() {
     g.player.enemy_of_script.insert(FormId(GANG));
     let snap = g.snapshot();
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &snap).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
     assert!(!h.player.enemy_of.contains(&FormId(GANG)) && !h.player.enemy_of_script.contains(&FormId(GANG)));
     assert_eq!(ended(&mut h).0, vec![FormId(GANG)]);
     assert_eq!(faction_flag(&mut h, GANG), 0.0);
@@ -1304,7 +1358,7 @@ fn an_assault_alarm_on_a_faction_with_no_member_near_turns_nobody_not_the_caller
 
 fn restore<'a>(f: &'a Fixture, snap: &fnv_game::game::GameSnapshot) -> Game<'a> {
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    Game::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, snap).unwrap()
+    fnv_extender::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, snap).unwrap()
 }
 
 fn eval_num(g: &mut Game, expr: &str) -> f64 {
@@ -1717,6 +1771,54 @@ fn a_take_back_ends_with_its_witness() {
     assert!(!g.would_attack(FormId(SHOPKEEPER_REF), FormId::PLAYER_REF));
 }
 
+/// #9468: Gomorrah's street door takes the player's controls for its guard to give back;
+/// a guard who fights the player instead never does. The door's hold ends then, and only
+/// the door's.
+#[test]
+fn a_doors_hold_on_the_controls_ends_when_nobody_ends_it() {
+    use fnv_game::softlock::{DoorWatch, DOOR_FIGHT_SECS, DOOR_QUIET_SECS};
+    let f = fixture();
+    let frames = |w: &mut DoorWatch, g: &mut Game, secs: f64| (0..(secs * 10.0).round() as usize).filter_map(|_| w.step(g, 0.1)).count();
+    let hold = |g: &mut Game, on: Option<u32>| {
+        let ctx = RunCtx { self_ref: on.map(FormId), ..RunCtx::default() };
+        g.run_query("Begin Function { }\nDisablePlayerControls\nEnd\n", ctx).unwrap();
+        assert!(g.controls_locked()[0]);
+    };
+
+    // Nobody fights the player: the quiet limit.
+    let mut g = game(&f);
+    let mut w = DoorWatch::default();
+    hold(&mut g, Some(LOUD_DOOR_REF));
+    assert_eq!(frames(&mut w, &mut g, DOOR_QUIET_SECS - 1.0), 0);
+    assert_eq!(frames(&mut w, &mut g, 2.0), 1);
+    assert_eq!(g.controls_locked(), [false; 7]);
+    assert_eq!(frames(&mut w, &mut g, 60.0), 0, "once");
+
+    // Somebody does: the short one.
+    let mut g = game(&f);
+    let mut w = DoorWatch::default();
+    hold(&mut g, Some(LOUD_DOOR_REF));
+    assert!(g.start_combat(FormId(FIEND_REF), FormId::PLAYER_REF));
+    assert!(g.player_in_combat());
+    assert_eq!(frames(&mut w, &mut g, DOOR_FIGHT_SECS - 1.0), 0);
+    assert_eq!(frames(&mut w, &mut g, 2.0), 1);
+    assert_eq!(g.controls_locked(), [false; 7]);
+
+    // A script that is no load door's keeps its hold, alone or beside a door's.
+    for with_door in [false, true] {
+        for other in [None, Some(SWITCH_REF)] {
+            let mut g = game(&f);
+            let mut w = DoorWatch::default();
+            hold(&mut g, other);
+            if with_door {
+                hold(&mut g, Some(LOUD_DOOR_REF));
+            }
+            assert_eq!(frames(&mut w, &mut g, 120.0), 0, "{other:?}, door {with_door}");
+            assert!(g.controls_locked()[0]);
+        }
+    }
+}
+
 // ---- #9702: an actor that attacks the player on sight is never murdered ---------------
 
 /// A game with the player in the lab, among the lobotomites.
@@ -1890,52 +1992,4 @@ fn every_kill_notes_its_verdict() {
         matches!(verdicts.as_slice(), [Note::KillJudged { victim, murder: false, karma, why, .. }] if *victim == FormId(LOBOTOMITE_REF) && *karma == 0.0 && why.contains("attacks the player on sight")),
         "{notes:?}"
     );
-}
-
-/// #9468: Gomorrah's street door takes the player's controls for its guard to give back;
-/// a guard who fights the player instead never does. The door's hold ends then, and only
-/// the door's.
-#[test]
-fn a_doors_hold_on_the_controls_ends_when_nobody_ends_it() {
-    use fnv_game::softlock::{DoorWatch, DOOR_FIGHT_SECS, DOOR_QUIET_SECS};
-    let f = fixture();
-    let frames = |w: &mut DoorWatch, g: &mut Game, secs: f64| (0..(secs * 10.0).round() as usize).filter_map(|_| w.step(g, 0.1)).count();
-    let hold = |g: &mut Game, on: Option<u32>| {
-        let ctx = RunCtx { self_ref: on.map(FormId), ..RunCtx::default() };
-        g.run_query("Begin Function { }\nDisablePlayerControls\nEnd\n", ctx).unwrap();
-        assert!(g.controls_locked()[0]);
-    };
-
-    // Nobody fights the player: the quiet limit.
-    let mut g = game(&f);
-    let mut w = DoorWatch::default();
-    hold(&mut g, Some(LOUD_DOOR_REF));
-    assert_eq!(frames(&mut w, &mut g, DOOR_QUIET_SECS - 1.0), 0);
-    assert_eq!(frames(&mut w, &mut g, 2.0), 1);
-    assert_eq!(g.controls_locked(), [false; 7]);
-    assert_eq!(frames(&mut w, &mut g, 60.0), 0, "once");
-
-    // Somebody does: the short one.
-    let mut g = game(&f);
-    let mut w = DoorWatch::default();
-    hold(&mut g, Some(LOUD_DOOR_REF));
-    assert!(g.start_combat(FormId(FIEND_REF), FormId::PLAYER_REF));
-    assert!(g.player_in_combat());
-    assert_eq!(frames(&mut w, &mut g, DOOR_FIGHT_SECS - 1.0), 0);
-    assert_eq!(frames(&mut w, &mut g, 2.0), 1);
-    assert_eq!(g.controls_locked(), [false; 7]);
-
-    // A script that is no load door's keeps its hold, alone or beside a door's.
-    for with_door in [false, true] {
-        for other in [None, Some(SWITCH_REF)] {
-            let mut g = game(&f);
-            let mut w = DoorWatch::default();
-            hold(&mut g, other);
-            if with_door {
-                hold(&mut g, Some(LOUD_DOOR_REF));
-            }
-            assert_eq!(frames(&mut w, &mut g, 120.0), 0, "{other:?}, door {with_door}");
-            assert!(g.controls_locked()[0]);
-        }
-    }
 }

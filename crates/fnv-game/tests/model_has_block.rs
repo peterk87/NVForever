@@ -1,6 +1,6 @@
 //! Source VM queries against authored published scene trees; no installed data.
-use crate::common::model_has_block::*;
-use fnv_game::game::{Game, GameSnapshot};
+use crate::model_queries::*;
+use fnv_game::game::GameSnapshot;
 use fnv_game::nif_blocks::ModelView;
 use fnv_script::vm::XVal;
 use fnv_sim::{FormId, World};
@@ -74,7 +74,7 @@ fn host_forget_and_save_restore_drop_session_model_publications() {
         let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
         let snapshot: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
         let world = World::restore(g.world.forms, g.world.placed, &snapshot.sim).unwrap();
-        let mut back = Game::restore(g.data, world, g.cfg, &snapshot).unwrap();
+        let mut back = fnv_extender::restore(g.data, world, g.cfg, &snapshot).unwrap();
         assert_eq!(has(&mut back, "OwnedRefB", "SavedSession"), XVal::Num(0.0));
         assert_eq!(has(g, "OwnedRefB", "SavedSession"), XVal::Num(1.0), "saving does not mutate the running mirror");
         back.scene.set_tree(SECOND, tree("AfterLoad"));

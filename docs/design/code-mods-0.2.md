@@ -417,9 +417,17 @@ across Rust SDK (`nvforever_codemod::v02`) and Luau (`content`, `ai_patrols`/`ai
     `.gltf`, or `procedural:*`), `spawn-world-ref`, additive `inject-leveled-item` /
     `inject-leveled-actor`, and non-destructive layered `patch-form-layer` / `clear-form-layer`,
     including Base-Object-Swapper-style `.glb`/`.gltf` model swaps (`engine/nvforever/src/codemod_content.rs`).
-  - `define-perk` currently registers metadata only; playable perk effects, requirements,
-    icons, localized text, applied-perk ID migration, and co-op integration remain open
-    under #6540. It must not be described as a working playable perk.
+  - `define-perk` registers a PERK the engine treats as a plugin's (#6540, step 1): the
+    game's data holds it (`GameData::perk`, `perk_ids`), so the level-up list offers it
+    when it is playable and its least level is 1 or more, the Pip-Boy lists it once
+    taken, the perk functions read it, and a script or the console finds it under its
+    key where no plugin has that Editor ID. With `clone-from` naming a perk it starts
+    from that perk's picture, requirements and effects; without, it has none of the
+    three. It leaves the game's data when its mod is retired, and a save loaded with the
+    mod off drops the ranks taken (`rebind_runtime_forms_json`). Still open under #6540:
+    a picture and requirements of the perk's own, "only in co-op", text in the chosen
+    language, effects (entry points) of its own, and ids that agree between co-op
+    players.
 - **`ai-patrols` (`ai.control`):**
   - Session-owned directive layer (`fnv_ai::Ai::codemod_directives`) arbitrated ahead of
     authored `PACK` resolution while preserving `Agent::package` / `Agent::goal` progress:

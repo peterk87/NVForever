@@ -1,4 +1,4 @@
-//! The `child-world-door-handoff` settings row (Gameplay › Game), off by
+//! The `child-world-door-handoff` settings row (Debug), off by
 //! default (#3052, maintainer decision 2026-12-13 on #4286).
 //!
 //! On, the persistent actors of a child worldspace (one with a parent worldspace: Freeside,

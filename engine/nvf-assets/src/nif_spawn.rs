@@ -136,7 +136,7 @@ pub(crate) struct Props {
     /// BSShaderFlags bit 0 "Specular" of the shader property [documented: nif.xml].
     specular: bool,
     /// BSShaderFlags bit 3 "Vertex_Alpha" [documented: nif.xml]: vertex colour alpha is
-    /// used for flagged shaders and some untextured blended shapes ([baked_vertex_alpha]).
+    /// used only with it (`fix_vertex_colors`).
     vertex_alpha: bool,
     /// NiStencilProperty draw mode DRAW_BOTH; also set on dismemberment caps (actor.rs).
     pub(crate) double_sided: bool,
@@ -219,7 +219,7 @@ pub(crate) struct Props {
     has_properties: bool,
     /// One of them derives from BSShaderProperty.
     shader: bool,
-    /// The shape is a shadow patch baked into its model ([`baked_vertex_alpha`]).
+    /// The shape is a shadow patch baked into its model ([`baked_shadow_patch`]).
     pub(crate) shadow_patch: bool,
 }
 
@@ -783,7 +783,10 @@ pub(crate) fn shape_props(file: &NifFile, dec: &Decoded, o: &SceneObject, by_blo
         }
     }
     props.vertex_faded = props.vertex_faded && props.unlit && props.alpha.is_none() && vertex_alpha_below_one(dec, o.block);
-    baked_vertex_alpha(&mut props, dec, o.block);
+    props.shadow_patch = baked_shadow_patch(&props, dec, o.block);
+    // A shadow patch takes its vertex alpha whatever the flag ([`baked_shadow_patch`]), and so
+    // does a blended sheet with no other picture ([`blended_vertex_fade`]).
+    props.vertex_alpha |= props.shadow_patch || blended_vertex_fade(&props, dec, o.block);
     props
 }
 
@@ -814,29 +817,7 @@ pub(crate) fn shadow_colours(colours: &[[f32; 4]]) -> bool {
 /// patches store exact black].
 pub(crate) const SHADOW_BLACK: f32 = 0.02;
 
-/// An untextured light with one non-grey tint fading to clear. The Sink vent's
-/// inner skirt has the same teal at all eight vertices, alpha 0.5 below and 0
-/// above. Its shader omits Vertex_Alpha. Ignoring those values makes it solid.
-/// Leave neutral shadows, uniform opacity and fully opaque vertices alone.
-fn tinted_fade(colours: &[[f32; 4]]) -> bool {
-    let Some(&[r, g, b, _]) = colours.first() else { return false };
-    if (r == g && g == b) || ![r, g, b].iter().all(|v| (0.0..=1.0).contains(v)) {
-        return false;
-    }
-    let mut clear = false;
-    let mut visible = false;
-    for &[x, y, z, a] in colours {
-        if [x, y, z] != [r, g, b] || !(0.0..1.0).contains(&a) {
-            return false;
-        }
-        clear |= a == 0.0;
-        visible |= a > 0.0;
-    }
-    clear && visible
-}
-
-/// Apply the stored opacity to untextured blended shadows and tinted fades.
-/// A shadow patch baked into a model is the dark polygon the game's
+/// Whether a shape is a shadow patch baked into its model: the dark polygon the game's
 /// furniture carries on the floor under it. An unlit shape (BSShaderNoLightingProperty)
 /// that names no texture, blends SRC_ALPHA / INV_SRC_ALPHA ([`blends_over`]) and whose
 /// vertex colours are black with an alpha that varies ([`shadow_colours`]) [observed:
@@ -859,21 +840,48 @@ fn tinted_fade(colours: &[[f32; 4]]) -> bool {
 /// `crates/fnv-nif/examples/baked_shadow_survey.rs`]: the patches under furniture (alpha
 /// 0.4 to 0.8), and 196 that are black in full somewhere, the dark of recessed ceiling
 /// lights, tunnel mouths, doorways and wall holes.
-fn baked_vertex_alpha(props: &mut Props, dec: &Decoded, shape: usize) {
-    let Some((flags, _)) = props.alpha else { return };
-    if !props.unlit || !props.textures.iter().all(|t| t.is_empty()) || !blends_over(flags) {
-        return;
+pub(crate) fn baked_shadow_patch(props: &Props, dec: &Decoded, shape: usize) -> bool {
+    if !props.unlit || !props.textures.iter().all(|t| t.is_empty()) || !props.alpha.is_some_and(|(flags, _)| blends_over(flags)) {
+        return false;
     }
     let data = dec.blocks.get(shape).and_then(|b| b.as_ref().ok()).and_then(|s| s.block_ref("data")).and_then(|r| dec.get(r));
-    let Some(raw) = data.and_then(|d| d.floats("vertex_colors")) else { return };
-    let colours = raw.as_chunks::<4>().0;
-    props.shadow_patch = shadow_colours(colours);
-    props.vertex_alpha |= props.shadow_patch;
-    // 0x10ED is ordinary source-over, with no alpha test. A glow keeps its
-    // soft intersections and lighting rules, unlike a baked floor shadow.
-    if !props.vertex_alpha && flags == 0x10ED && tinted_fade(colours) {
-        props.vertex_alpha = true;
+    data.and_then(|d| d.floats("vertex_colors")).is_some_and(|c| shadow_colours(c.as_chunks::<4>().0))
+}
+
+/// Whether a shape is a blended sheet that has nothing but its vertex alpha to blend by: an
+/// unlit shape (BSShaderNoLightingProperty) that names no texture, is drawn blended SRC_ALPHA /
+/// INV_SRC_ALPHA ([`blends_over`]; not one its alpha test cuts), has material alpha 1 and no
+/// view-angle falloff, and whose stored vertex alphas are a clean gradient ([`clean_gradient`]).
+/// A clip that drives its material alpha fades that gradient as it does a flagged shape's.
+///
+/// Such a shape takes its vertex alpha although its shader sets neither "Vertex_Alpha" nor
+/// "Dynamic_Alpha" [hypothesis, as for the black ones, [`baked_shadow_patch`]: with the alpha
+/// taken as 1 its blend has no effect at all. No frame of the original was compared]. The case
+/// (#8168): the shaft of light over a drain in Big MT, `NVDLC03SinkExteriorVent01:27` of
+/// `nvdlc03sinkexteriorvent01.nif`, shader flags 0x82000000, NiAlphaProperty 4333, one teal over
+/// 8 vertices, alpha 0.5 at its foot and 0 at its top [observed: fnvtool nif decode]; with alpha
+/// 1 it was a solid teal band with a hard top edge [observed: player reports R-XBC68QER,
+/// R-8YCFVM95]. docs/spec-notes/nif.md §6 "Vertex colours".
+fn blended_vertex_fade(props: &Props, dec: &Decoded, shape: usize) -> bool {
+    let blended = props.alpha.is_some_and(|(flags, threshold)| blends_over(flags) && matches!(alpha_mode(flags, threshold), AlphaMode::Blend));
+    if !props.unlit
+        || !blended
+        || !props.textures.iter().all(|t| t.is_empty())
+        || props.material_alpha.unwrap_or(1.0) < 1.0
+        || props.falloff.is_some()
+    {
+        return false;
     }
+    let data = dec.blocks.get(shape).and_then(|b| b.as_ref().ok()).and_then(|s| s.block_ref("data")).and_then(|r| dec.get(r));
+    data.and_then(|d| d.floats("vertex_colors")).is_some_and(|c| clean_gradient(c.as_chunks::<4>().0))
+}
+
+/// Whether the alphas of these vertex colours (as stored) are a gradient somebody painted:
+/// every one a number from 0 to 1, and not all the same. The alphas of shapes without the
+/// flag are often no numbers at all or far out of range ([`fix_vertex_colors`]); one such
+/// value and the whole shape's are left alone.
+pub(crate) fn clean_gradient(colours: &[[f32; 4]]) -> bool {
+    colours.iter().all(|c| (0.0..=1.0).contains(&c[3])) && colours.iter().any(|c| c[3] != colours[0][3])
 }
 
 /// Perceptual roughness for a NiMaterialProperty glossiness, read as a Blinn-Phong
@@ -936,7 +944,9 @@ pub(crate) fn physical_unauthored_roughness(
 }
 
 /// Clean a shape's vertex colours: non-finite values become 1 and the rest are clamped
-/// to 0..1, and the alpha is 1 unless the shader property sets the vertex-alpha flag
+/// to 0..1, and the alpha is 1 unless the shape takes its vertex alpha: the shader property
+/// sets the vertex-alpha flag, or the alpha is the shape's only picture
+/// ([`baked_shadow_patch`], [`blended_vertex_fade`])
 /// [hypothesis, docs/spec-notes/nif.md §6 "Vertex colours": of 3,032 visible shapes with
 /// some vertex alpha below 1, 2,445 set the flag, while 331 of the 343 shapes with
 /// non-finite or out-of-range values do not (Victor's shack trim: NaN, −3e38 and denormal
@@ -1502,12 +1512,14 @@ pub fn blend_opaque_survey(bytes: &[u8], schema: &fnv_nif::Schema, opaque: impl 
 }
 
 /// The alpha from which a blended shape's texels belong to its solid core ([`solid_core`])
-/// [engineering choice: at 0.85 and above the blend shows at most 15% of what lies behind, so
+/// [engineering choice: at 0.88 and above the blend shows at most 12% of what lies behind, so
 /// the texel is a surface to everything that reads depth. At 0.98, the first choice, the
 /// border texels of `NV_WaterTank.dds` (226 to 244 of 255 [hypothesis: read from the texture on 2026-11-24;
 /// the steps were not kept]) were left out, and the light of what is behind drew a bright line along
-/// the tank's rim, judged by eye in a play test, 2026-11-24].
-pub const SOLID_CORE_CUT: f32 = 0.85;
+/// the tank's rim, judged by eye in a play test, 2026-11-24. At 0.85, the second, the glass globe of
+/// `keybridgelight01nv.nif` (217 of 255 [observed: #9783, `keybridgelightnv.dds`]) was in the core by a
+/// quarter of a step, and hid the lit bulb inside it. The cut lies between the two: its least texel is 225].
+pub const SOLID_CORE_CUT: f32 = 0.88;
 /// The cut where the texture has thin parts in that range too, or its alpha cannot be read
 /// (`texture::SolidTexels`): what is solid beyond doubt.
 pub const SOLID_CORE_CUT_THIN: f32 = 0.98;
@@ -1926,7 +1938,7 @@ fn shape_material_inner(props: &Props, mesh: &mut Mesh, textures: &mut impl Text
         material.base.clearcoat_perceptual_roughness = EYE_CORNEA_ROUGHNESS;
     }
     // A baked shadow patch lies on the surface behind it: no fade where they meet
-    // ([`baked_vertex_alpha`]).
+    // ([`baked_shadow_patch`]).
     // A billboard glow card's largest side goes with its fade distance, so the shader can
     // scale it by the reference's scale (`NifSurface::soft`; the model's own scale of the
     // shape, z, is the model loader's to give), unless a clip animates its scale or it is
@@ -3306,22 +3318,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_uniform_tint_fading_to_clear_gets_the_extra_alpha() {
-        let top = [0.37, 0.67, 0.69, 0.0];
-        let base = [0.37, 0.67, 0.69, 0.5];
-        assert!(tinted_fade(&[top, base, top, base]));
-        assert!(!shadow_colours(&[top, base]));
-        assert!(!tinted_fade(&[]));
-        assert!(!tinted_fade(&[top, top]));
-        assert!(!tinted_fade(&[base, base]));
-        assert!(!tinted_fade(&[[0.5, 0.5, 0.5, 0.0], [0.5, 0.5, 0.5, 0.25]]));
-        assert!(!tinted_fade(&[top, [0.37, 0.67, 0.75, 0.5]]));
-        for a in [1.0, -0.1, f32::NAN, f32::INFINITY] {
-            assert!(!tinted_fade(&[top, [0.37, 0.67, 0.69, a]]));
-        }
-    }
-
-    #[test]
     fn a_baked_shadow_patch_is_black_vertices_with_a_varying_alpha_that_blend() {
         // The card table's patch: alpha 0 along the outline, 0.7 inside.
         let patch = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.7], [0.0, 0.0, 0.0, 0.0]];
@@ -4087,6 +4083,36 @@ mod tests {
         assert_eq!(faded_model(CONE, "", fading, Some(0)).1.base.alpha_mode, AlphaMode::Opaque);
         // A lit shape has no such rule.
         assert_eq!(shape_alpha_mode(&Props { unlit: false, ..props }), AlphaMode::Opaque);
+    }
+
+    /// #8168: a shape like the light shaft over Big MT's drain: unlit, no texture, blended,
+    /// neither Vertex_Alpha nor Dynamic_Alpha, an alpha that fades from its foot to its top.
+    /// It is drawn by that alpha; where anything else can be the picture, or the stored
+    /// alphas are no gradient, the flag decides as before. Fixtures written for the test.
+    #[test]
+    fn a_blended_sheet_with_only_a_vertex_alpha_gradient_takes_it_without_the_flag() {
+        const SHAFT: u32 = 0x8200_0000;
+        const OVER: Option<u16> = Some(4333);
+        let fading = [0.5, 0.5, 0.0, 0.0];
+        assert!(!uses_vertex_alpha("BSShaderNoLightingProperty", SHAFT as i64));
+        let (props, shaft) = faded_model(SHAFT, "", fading, OVER);
+        assert!(props.vertex_alpha && !props.shadow_patch, "white, so no shadow patch");
+        assert_eq!(shaft.base.alpha_mode, AlphaMode::Blend);
+        assert_eq!(clean_vertex_color([0.4, 0.6, 0.7, 0.5], props.vertex_alpha)[3], 0.5);
+
+        let takes = |flags, texture, alphas, alpha| faded_model(flags, texture, alphas, alpha).0.vertex_alpha;
+        assert!(!takes(SHAFT, "map.dds", fading, OVER), "a texture is a picture of its own");
+        assert!(!takes(SHAFT | 1 << 6, "", fading, OVER), "the falloff thins it already");
+        assert!(!takes(SHAFT, "", fading, Some(0x100D)), "additive");
+        assert!(!takes(SHAFT, "", fading, Some(4332)), "blending off");
+        assert!(!takes(SHAFT, "", fading, None), "no NiAlphaProperty");
+        assert!(!takes(SHAFT, "", [1.0; 4], OVER), "nothing fades");
+        assert!(!takes(SHAFT, "", [0.3; 4], OVER), "one alpha throughout is no gradient");
+        assert!(!takes(SHAFT, "", [0.5, f32::NAN, 0.0, 0.0], OVER), "no number");
+        assert!(!takes(SHAFT, "", [0.5, -3e38, 0.0, 1.0], OVER), "out of range");
+        // With the flag nothing changes: the alpha is taken whatever it holds.
+        assert!(takes(SHAFT | 1 << 3, "", [0.3; 4], OVER) && takes(SHAFT | 1 << 3, "map.dds", fading, OVER));
+        assert!(!clean_gradient(&[]));
     }
 
     #[test]

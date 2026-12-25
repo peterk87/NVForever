@@ -2,7 +2,7 @@
 //! ISControl): JohnnyGuitar's RenderUpdate handlers read the frame's time, InsertNode's
 //! nodes go into models drawn after the call, and GetReticleRange tells nothing under the
 //! crosshair apart. Authored scene trees and scripts; no installed data.
-use crate::common::model_has_block::*;
+use crate::model_queries::*;
 use fnv_game::nif_blocks::{ModelView, SceneEdit, SceneNode};
 use fnv_script::vm::XVal;
 use fnv_sim::FormId;
@@ -208,7 +208,7 @@ fn many_undrawn_lists(g: &mut fnv_game::game::Game<'_>, count: u32) {
     for i in 0..count {
         g.jippp.nodes.insert(
             FormId(0x0100_0000 + i),
-            vec![fnv_game::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|^OwnedBulk".into(), plugin: "owned.esp".into() }],
+            vec![fnv_extender::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|^OwnedBulk".into(), plugin: "owned.esp".into() }],
         );
     }
 }
@@ -255,7 +255,7 @@ fn a_reference_drawn_after_its_insert_node_gets_the_node() {
     // A list that arrived without a script call (a session's lists after a load, a copy):
     // watched from the next frame, as before.
     with_game(|g| {
-        g.jippp.nodes.insert(SECOND, vec![fnv_game::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|Added".into(), plugin: "owned.esp".into() }]);
+        g.jippp.nodes.insert(SECOND, vec![fnv_extender::nvse_jippp::RuntimeNode { attached: false, spec: "OwnedRoot|Added".into(), plugin: "owned.esp".into() }]);
         assert!(!g.scene.is_watched(SECOND));
         g.tick();
         assert!(g.scene.is_watched(SECOND));

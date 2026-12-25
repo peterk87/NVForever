@@ -33,8 +33,8 @@ separate groups, or retroactively promote a direct application. Ambiguity uses
 legacy removal. After joint numeric release the old pair is reserved for the
 original removal list; Finish can reapply the source without extending already
 released IDs. Do not reorder Finish or removal notifications, or replay numerical
-writes after a callback. The runtime-only contribution does not restore membership
-from native or imported saves.
+writes after a callback. See native checkpoints below for the scope of restored
+membership.
 
 ## Ordinary expiration and menu Wait
 
@@ -58,6 +58,25 @@ If any unsupported Health or Endurance loss is due in an ordinary pass, that
 actor uses legacy traversal for the entire pass, even if the unsupported loss
 deadline is strictly later. A wider frame can therefore differ from separate
 passes without a binary64 tie. An ambiguous Wait cutoff also keeps the legacy path.
+
+## Native checkpoints
+
+[design] Preserve positive membership in optional `aid_ingestions_v1` on the native
+game snapshot, associated with stable effect IDs. Restore matching authored slots,
+actor, source and supported modifier/script state only. An already removed
+historical anchor is allowed; a surviving effect does not earn proof by matching
+someone else's metadata. The field does not store deadlines, an execution plan,
+or callback continuations. Committed numeric releases save as due rather than as
+future zero-held slots. Older saves, malformed optional metadata, rejected groups,
+and original-save imports do not infer membership from the remaining clocks.
+
+[design] When load-order cleanup drops a held temporary Health or Endurance
+modifier, withhold all saved aid proof on that actor: surviving groups share the
+potentially stale aggregate pools. A loss on another actor or loss of another
+actor value does not invalidate an intact group. This is a fail-closed rule for
+restored proof, not missing-plugin reconciliation; it does not rewrite orphaned
+values, certify arbitrarily edited or previously orphaned saves, or quarantine
+future runtime applications. See [native load design](../design/save-load.md#41-loading-into-another-load-order).
 
 ## Known precision limit
 

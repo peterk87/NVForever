@@ -98,7 +98,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { package_interval: Some(10.0), ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { package_interval: Some(10.0), ..GameConfig::default() });
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(CELL_ID);
     g.player_entered(Some(CELL_ID));
     g

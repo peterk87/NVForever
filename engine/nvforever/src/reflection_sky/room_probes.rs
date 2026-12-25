@@ -21,8 +21,8 @@
 //!   (the camera's own cube has the same content), from outside the nearest point of the
 //!   box, so a room's content does not jump when the eye crosses into it.
 //! - **How**: each is a Bevy light probe (`LightProbe`, a reflection probe: its transform
-//!   scales the unit cube to the box) with a [`ReflectionCube`] of its own; nvf_assets
-//!   `attach_lights` puts its `EnvironmentMapLight` on once its first fill is on the GPU. A
+//!   scales the unit cube to the box) with a [`ReflectionCube`] of its own;
+//!   environment_light.rs puts its `EnvironmentMapLight` on once its first fill is on the GPU. A
 //!   fragment inside a probe's box reads that probe's cube, any other the camera's
 //!   (bevy_pbr `environment_map_light`); Bevy takes the 8 probes nearest the camera
 //!   (`MAX_VIEW_LIGHT_PROBES`). Only authored materials read either: the reflection gate
@@ -32,7 +32,7 @@
 //!   worker as the camera's is (a [`FillQueue`] of its own) when its inputs moved past a step
 //!   ([`Inputs::change`]); a refill fades in ([`fades`]).
 //! - **Not under Physical lighting**: there the camera's cube is paired with the sky's
-//!   diffuse cube (physical_ibl.rs), and a probe's black diffuse cube would take that
+//!   diffuse cube (environment_light.rs), and a probe's black diffuse cube would take that
 //!   diffuse light from authored surfaces in its box. One cube, as before, there.
 //! - **Under Scene** (the scene cube installed, scene_cube.rs): while a capture is bound, the
 //!   room marker it is anchored to gets no probe (reflection_sky.rs `wanted_probes`), so the
@@ -68,7 +68,7 @@ pub struct RoomProbe {
 }
 
 impl RoomProbe {
-    fn new(room: u32) -> RoomProbe {
+    pub(crate) fn new(room: u32) -> RoomProbe {
         RoomProbe { room, last: None, in_reach: 0, queue: FillQueue::default(), logged: None }
     }
 }

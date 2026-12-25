@@ -902,7 +902,7 @@ mod tests {
     fn a_tutorial_page_names_the_keys_bound() {
         use fnv_esm::raw::{write_subrecords, Subrecord};
         use fnv_esm::{LoadOrder, Plugin, Schema};
-        use fnv_game::{Game, GameConfig, GameData};
+        use fnv_game::{GameConfig, GameData};
         use fnv_sim::{FormStore, RefTable, SimConfig, World};
         use fnv_sim::FormId;
 
@@ -931,7 +931,7 @@ mod tests {
 &-sUActnUse;: nvf hit &-sUActnBlock;: nvf hold
 &sDeviceMouse;: nvf look";
         data.messages.insert(page, fnv_game::data::MessageDef { title: Some("nvf page".into()), text: Some(text.into()), ..Default::default() });
-        let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
         g.tutorial.push(page);
 
         let keys = Bindings::game_defaults();

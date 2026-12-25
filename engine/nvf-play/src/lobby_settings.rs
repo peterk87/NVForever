@@ -40,7 +40,7 @@
 //! One entry in the [`lobby_rows!`] table below, in the section it belongs to:
 //!
 //! ```text
-//! switch "shared-loot" {
+//! switch "my-row" {
 //!     label: "Shared loot",
 //!     note: "On: ...",
 //!     default: false,
@@ -84,11 +84,15 @@ pub const HOST_SETS: &str = "Set by the host.";
 /// What a game's own (personal) rows say while this game hosts a lobby: only a guest uses them.
 pub const GUEST_ONLY: &str = "Only a guest's game uses this.";
 
+const USERNAME_LOCKED: &str = "Username can be changed between sessions.";
+
 /// What a row holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Switch { default: bool },
     Choice { names: &'static [&'static str], default: &'static str },
+    /// Typed text of at most `max` bytes (the co-op username); empty by default.
+    Text { max: usize },
     /// A whole number within `min..=max` (a value outside it is clamped, never refused); a
     /// press steps through `steps`, any value in range can be written in the file.
     Number { min: u32, max: u32, default: u32, steps: &'static [u32] },
@@ -115,6 +119,7 @@ impl RowSpec {
         match self.kind {
             Kind::Switch { default } => switch_text(default).to_string(),
             Kind::Choice { default, .. } => default.to_string(),
+            Kind::Text { .. } => String::new(),
             Kind::Number { default, .. } => default.to_string(),
         }
     }
@@ -125,9 +130,21 @@ impl RowSpec {
         match self.kind {
             Kind::Switch { .. } => crate::settings::parse_switch(text).map(|on| switch_text(on).to_string()),
             Kind::Choice { names, .. } => names.iter().find(|n| n.eq_ignore_ascii_case(text.trim())).map(|n| n.to_string()),
+            Kind::Text { max } => Some(fit_text(text, max)),
             Kind::Number { min, max, .. } => parse_number(text).map(|n| n.clamp(min, max).to_string()),
         }
     }
+}
+
+/// Trim text after removing control characters and after cutting to a UTF-8 boundary.
+pub fn fit_text(text: &str, max: usize) -> String {
+    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    let mut end = clean.len().min(max);
+    while !clean.is_char_boundary(end) {
+        end -= 1;
+    }
+    clean[..end].trim_end().to_string()
 }
 
 /// A whole number as a player writes it: digits, with `,` or `_` grouping or spaces allowed
@@ -156,6 +173,9 @@ macro_rules! lobby_rows {
     };
     (@spec own_switch $sec:literal $key:literal $label:literal $note:literal default: $d:tt requires: $r:tt) => {
         RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Switch { default: $d }, personal: true }
+    };
+    (@spec own_text $sec:literal $key:literal $label:literal $note:literal max: $m:tt requires: $r:tt) => {
+        RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Text { max: $m }, personal: true }
     };
     (@spec number $sec:literal $key:literal $label:literal $note:literal min: $mi:tt max: $ma:tt default: $d:tt steps: $st:tt requires: $r:tt) => {
         RowSpec { key: $key, section: $sec, label: $label, note: $note, requires: &$r, kind: Kind::Number { min: $mi, max: $ma, default: $d, steps: &$st }, personal: false }
@@ -192,6 +212,13 @@ lobby_rows! {
             default: "Off",
             requires: []
         },
+        choice "vats-style-lock" {
+            label: "Lock V.A.T.S. style",
+            note: "Off: each player keeps their own V.A.T.S. style. Any other style is what the V.A.T.S. key starts for every player in the lobby, the host too; their own rows are greyed.",
+            names: ["Off", "Classic", "Mark and Fire", "Real Time"],
+            default: "Off",
+            requires: []
+        },
         switch "coop-ask" {
             label: "Ask before players join",
             note: "On: when you host, a player joining by online code waits until you let them in from the Co-op Lobby. Players on your network join at once.",
@@ -210,6 +237,21 @@ lobby_rows! {
             note: "On: every player has the host's reputations and faction standing, but a disguise fools a faction only for the player wearing it. Each player's own save keeps its own standing.",
             default: false,
             requires: []
+        },
+        switch "shared-loot" {
+            label: "Shared loot",
+            note: "On: items on the ground, on bodies and in containers are the same for every player: what one takes is gone for all, what one puts in is there for all. Off: each player loots their own copy.",
+            default: false,
+            requires: []
+        },
+        number "respawn-wait" {
+            label: "Respawn wait",
+            note: "How many seconds a downed player waits before they can respawn, from 0 to 120. 0 is no wait: they can respawn right away, and a teammate can still revive them first. The host's choice counts for all.",
+            min: 0,
+            max: 120,
+            default: 60,
+            steps: [0, 5, 10, 15, 30, 45, 60, 90, 120],
+            requires: []
         }
     }
     "Progression" {
@@ -221,6 +263,13 @@ lobby_rows! {
         }
     }
     "Social" {
+        own_text "username" {
+            label: "Username",
+            note: "Leave blank to use Courier in join requests and the player list, and your character's name above your head.",
+            // The wire's name limit (nvf_coop::net::NAME_MAX).
+            max: 32,
+            requires: []
+        },
         switch "extra-coop-games" {
             label: "Extra co-op games",
             note: "Not used yet: no extra games are in this build, so nothing reads this. The host's choice will count for all.",
@@ -362,7 +411,7 @@ impl LobbySettings {
             .map(|r| {
                 let text = match r.kind {
                     Kind::Switch { .. } => switch_text(self.on_in(rows, r.key, false)).to_string(),
-                    Kind::Choice { .. } | Kind::Number { .. } => self.raw_in(rows, r.key, false),
+                    Kind::Choice { .. } | Kind::Text { .. } | Kind::Number { .. } => self.raw_in(rows, r.key, false),
                 };
                 (r.key.to_string(), text)
             })
@@ -385,6 +434,23 @@ impl LobbySettings {
     /// Say whether this game is in a co-op session (hosting or a guest).
     pub fn set_session(&mut self, session: bool) {
         self.session = session;
+    }
+
+    /// A guest has a session but is still waiting for the host's V.A.T.S. style row.
+    pub(crate) fn waiting_for_vats_style_lock(&self) -> bool {
+        self.session && self.host.as_ref().is_some_and(|rows| !rows.contains_key("vats-style-lock"))
+    }
+
+    /// The host's V.A.T.S. style lock (`vats-style-lock`) in a co-op session: the style the
+    /// V.A.T.S. key starts for every player, the host too; `None` while it is Off or out of
+    /// a session (`crate::vats_classic::in_use`) [design: the fork owner 2026-12-11, "the
+    /// host can also lock it: a lobby setting that forces one mode for every player"].
+    pub fn vats_style_lock(&self) -> Option<crate::vats_classic::VatsStyle> {
+        if !self.session {
+            return None;
+        }
+        let name = self.choice("vats-style-lock");
+        crate::vats_classic::VatsStyle::ALL.into_iter().find(|s| s.name() == name)
     }
 
     /// The difficulty every player plays at while the lock is on, and the Custom
@@ -554,8 +620,11 @@ pub fn is_on(world: &World, key: &str) -> bool {
 /// player's own row is greyed for the host of an open lobby (`hosting`: it does nothing there),
 /// then the first requirement that is off.
 pub fn status_of(settings: &LobbySettings, hosting: bool, key: &str) -> Option<&'static str> {
+    if key == "username" && (hosting || settings.session() || settings.host.is_some()) {
+        return Some(USERNAME_LOCKED);
+    }
     // The quest sharing answer is a guest's: it does nothing for the host of an open lobby.
-    if hosting && LobbySettings::spec(ROWS, key).is_some_and(|r| r.personal) {
+    if hosting && LobbySettings::spec(ROWS, key).is_some_and(|r| r.personal && !matches!(r.kind, Kind::Text { .. })) {
         return Some(GUEST_ONLY);
     }
     settings.status_in(ROWS, key)
@@ -580,7 +649,7 @@ pub fn views(settings: &LobbySettings, hosting: bool) -> Vec<RowView> {
         .map(|(row, r)| {
             let text = match r.kind {
                 Kind::Switch { .. } => switch_text(settings.on(r.key)).to_string(),
-                Kind::Choice { .. } | Kind::Number { .. } => settings.choice(r.key),
+                Kind::Choice { .. } | Kind::Text { .. } | Kind::Number { .. } => settings.choice(r.key),
             };
             RowView { row, text, locked: status_of(settings, hosting, r.key) }
         })
@@ -596,6 +665,8 @@ pub fn pressed(view: &RowView) -> Option<String> {
             let at = names.iter().position(|n| n.eq_ignore_ascii_case(&view.text)).map_or(0, |i| i + 1);
             names[at % names.len()].to_string()
         }
+        // Typed into, not pressed.
+        Kind::Text { .. } => return None,
         Kind::Number { default, steps, .. } => {
             let now = view.text.parse::<u32>().unwrap_or(default);
             steps.iter().copied().find(|&s| s > now).or_else(|| steps.first().copied()).unwrap_or(default).to_string()
@@ -604,9 +675,12 @@ pub fn pressed(view: &RowView) -> Option<String> {
 }
 
 /// Set row `key` to `text` and keep it at once; false: refused (not a value of the row, or
-/// this game is a guest, whose rows are the host's).
+/// this game is a guest, whose rows are the host's, or Username is locked in a session).
 pub fn set_text(world: &mut World, key: &str, text: &str) -> bool {
     let Some(mut settings) = world.get_resource_mut::<LobbySettings>() else { return false };
+    if key == "username" && status_of(&settings, false, key).is_some() {
+        return false;
+    }
     if settings.host.is_some() && !LobbySettings::spec(ROWS, key).is_some_and(|r| r.personal) {
         info!("lobby settings: {key} is the host's to set");
         return false;
@@ -696,6 +770,9 @@ mod tests {
             }
             if let Kind::Choice { names, default } = r.kind {
                 assert!(names.contains(&default), "{}: the default is one of its names", r.key);
+            }
+            if let Kind::Text { max } = r.kind {
+                assert!(r.personal && max > 0, "{}: a text row is each player's own", r.key);
             }
             if let Kind::Number { min, max, default, steps } = r.kind {
                 assert!(min <= default && default <= max, "{}: the default is in range", r.key);
@@ -877,9 +954,9 @@ mod tests {
         let heads: Vec<&str> = SECTIONS.iter().map(|(h, _)| *h).collect();
         assert_eq!(heads, ["Gameplay", "Progression", "Social"]);
         let keys = |h: &str| SECTIONS.iter().find(|(s, _)| *s == h).map(|(_, k)| k.to_vec()).unwrap();
-        assert_eq!(keys("Gameplay"), ["friendly-fire", "kill-in-conversation", "difficulty-lock", "coop-ask", "coop-voice-range", "shared-faction-standing"]);
+        assert_eq!(keys("Gameplay"), ["friendly-fire", "kill-in-conversation", "difficulty-lock", "vats-style-lock", "coop-ask", "coop-voice-range", "shared-faction-standing", "shared-loot", "respawn-wait"]);
         assert_eq!(keys("Progression"), ["quest-sync"]);
-        assert_eq!(keys("Social"), ["extra-coop-games", "party-mode", "chat-limit"]);
+        assert_eq!(keys("Social"), ["username", "extra-coop-games", "party-mode", "chat-limit"]);
         for r in ROWS {
             assert!(SECTIONS.iter().any(|(h, k)| *h == r.section && k.contains(&r.key)), "{} is under its own section", r.key);
         }
@@ -893,7 +970,9 @@ mod tests {
         let s = app.world().resource::<LobbySettings>();
         for v in views(s, false) {
             let r = &ROWS[v.row];
-            if r.personal {
+            if r.key == "username" {
+                assert_eq!(v.locked, Some(USERNAME_LOCKED));
+            } else if r.personal {
                 assert_eq!(v.locked, None, "{}: the guest's own", r.key);
             } else {
                 assert_eq!(v.locked, Some(HOST_SETS), "{}: read-only for a guest, with the host's note", r.key);
@@ -913,7 +992,12 @@ mod tests {
         let s = LobbySettings::default();
         for v in views(&s, true) {
             let r = &ROWS[v.row];
-            assert_eq!(v.locked, if r.personal { Some(GUEST_ONLY) } else { None }, "{}", r.key);
+            let lock = match r.key {
+                "username" => Some(USERNAME_LOCKED),
+                _ if r.personal => Some(GUEST_ONLY),
+                _ => None,
+            };
+            assert_eq!(v.locked, lock, "{}", r.key);
         }
         assert!(views(&s, false).iter().all(|v| v.locked.is_none()), "before a lobby is open every row is editable");
     }
@@ -925,13 +1009,66 @@ mod tests {
         assert_eq!(pressed(&v("1")).as_deref(), Some("0"));
     }
 
-    /// A value other than the row's default: a switch's opposite, a choice's last name.
+    /// A value other than the row's default: a switch's opposite, a choice's last name, a
+    /// typed name.
     fn changed(r: &RowSpec) -> String {
         match r.kind {
             Kind::Switch { default } => switch_text(!default).to_string(),
             Kind::Choice { names, default } => names.iter().find(|n| **n != default).map(|n| n.to_string()).unwrap_or_default(),
+            Kind::Text { .. } => "Courier Six".to_string(),
             Kind::Number { min, max, default, .. } => (if default == max { min } else { max }).to_string(),
         }
+    }
+
+    #[test]
+    fn the_username_row_is_typed_text_kept_per_player() {
+        let r = ROWS.iter().find(|r| r.key == "username").unwrap();
+        assert_eq!(r.kind, Kind::Text { max: 32 });
+        assert_eq!(r.default_text(), "");
+        assert_eq!(r.normalize(" Six\u{7} "), Some("Six".into()), "control characters dropped, trimmed");
+        let cut = r.normalize(&"\u{e9}".repeat(40)).unwrap();
+        assert_eq!(cut.len(), 32);
+        let mut s = LobbySettings::default();
+        assert!(s.set_own("username", "Boone"));
+        assert!(!s.host_rows().iter().any(|(k, _)| k == "username"), "the host does not send it");
+        s.set_host(Some(vec![("username".into(), "Host".into())]));
+        assert_eq!(s.choice("username"), "Boone", "a guest keeps its own");
+        assert_eq!(status_of(&s, false, "username"), Some(USERNAME_LOCKED));
+        s.set_host(None);
+        assert_eq!(status_of(&s, true, "username"), Some(USERNAME_LOCKED));
+        assert_eq!(status_of(&s, false, "username"), None);
+        let v = views(&s, false).into_iter().find(|v| ROWS[v.row].key == "username").unwrap();
+        assert_eq!(v.text, "Boone");
+        assert_eq!(pressed(&v), None, "typed into, not pressed");
+    }
+
+    #[test]
+    fn a_username_is_the_same_before_and_after_reading_the_ini() {
+        for (raw, expected) in [
+            ("\u{7}  Guest  \u{7}".to_string(), "Guest"),
+            (format!("{} \u{e9}", "x".repeat(30)), "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"),
+        ] {
+            let mut settings = LobbySettings::default();
+            assert!(settings.set_own("username", &raw));
+            let (back, bad) = LobbySettings::parse_in(ROWS, &settings.render_in(ROWS, ""), "");
+            assert!(bad.is_empty());
+            assert_eq!(settings.own_choice("username"), expected);
+            assert_eq!(back.own_choice("username"), expected);
+        }
+    }
+
+    #[test]
+    fn a_local_session_locks_username_and_refuses_queued_edits() {
+        let mut app = app_with_file(None);
+        assert!(set_text(app.world_mut(), "username", "Before"));
+        // A split-screen host has a session but no online host settings.
+        app.world_mut().resource_mut::<LobbySettings>().set_session(true);
+        let settings = app.world().resource::<LobbySettings>();
+        assert_eq!(status_of(settings, false, "username"), Some(USERNAME_LOCKED));
+        assert!(!set_text(app.world_mut(), "username", "During"));
+        assert_eq!(app.world().resource::<LobbySettings>().own_choice("username"), "Before");
+        app.world_mut().resource_mut::<LobbySettings>().set_session(false);
+        assert!(set_text(app.world_mut(), "username", "After"));
     }
 
     #[test]
@@ -1082,5 +1219,24 @@ mod tests {
         assert_eq!(pressed(&view("256")).as_deref(), Some("512"));
         assert_eq!(pressed(&view("300")).as_deref(), Some("512"), "the next step above");
         assert_eq!(pressed(&view("10000")).as_deref(), Some("10"), "wraps round");
+    }
+
+    #[test]
+    fn the_respawn_wait_defaults_to_sixty_seconds_and_allows_no_wait() {
+        let spec = LobbySettings::spec(ROWS, "respawn-wait").unwrap();
+        assert_eq!(spec.default_text(), "60");
+        assert_eq!(spec.normalize("0").as_deref(), Some("0"), "no wait is a value");
+        assert_eq!(spec.normalize("500").as_deref(), Some("120"), "past the most: the most");
+        let mut s = LobbySettings::default();
+        assert_eq!(s.number("respawn-wait"), 60);
+        assert!(s.set_own("respawn-wait", "0"));
+        assert_eq!(s.number("respawn-wait"), 0);
+        // A guest counts the host's value.
+        s.set_host(Some(vec![("respawn-wait".into(), "15".into())]));
+        assert_eq!(s.number("respawn-wait"), 15);
+        let row = ROWS.iter().position(|r| r.key == "respawn-wait").unwrap();
+        let view = |text: &str| RowView { row, text: text.into(), locked: None };
+        assert_eq!(pressed(&view("60")).as_deref(), Some("90"));
+        assert_eq!(pressed(&view("120")).as_deref(), Some("0"), "wraps round to no wait");
     }
 }

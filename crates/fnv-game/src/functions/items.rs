@@ -253,9 +253,9 @@ fn remove_all_items_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, Stri
 pub fn equip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let actor = ctx.subject()?;
     let item = a.form(0)?;
-    if g.handled(crate::nvse_showoff::ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT)
+    if g.handled(crate::ext_state::nvse_showoff::ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT)
         && g.world.item_count(actor, item).unwrap_or(0) > 0
-        && !g.pre_activate_inventory_item_alt(actor, item, 0, true)
+        && !(crate::ext_calls::EXTENDER.pre_activate_inventory_item_alt)(g, actor, item, 0, true)
     {
         return none();
     }
@@ -330,9 +330,9 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     // `w6d1_15_pre_activate_inv_aid_and_unequip` and
     // `w6d1p3_15_unequip_alt_beq_and_veto`: `pre=1|veto(eq=1,n=1,bEq=1)|alw(eq=0,n=2,bEq=1)`;
     // no DLL, PDB, or third-party source consulted].
-    if g.handled(crate::nvse_showoff::ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT)
+    if g.handled(crate::ext_state::nvse_showoff::ON_PRE_ACTIVATE_INVENTORY_ITEM_ALT)
         && g.world.get(actor).ok().and_then(|s| s.inventory.as_ref()).is_some_and(|i| i.is_equipped(item))
-        && !g.pre_activate_inventory_item_alt(actor, item, 0, true)
+        && !(crate::ext_calls::EXTENDER.pre_activate_inventory_item_alt)(g, actor, item, 0, true)
     {
         return none();
     }
@@ -656,7 +656,7 @@ pub fn set_weapon_health_perc(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value
     // w6d9p2_41_weapon_health_cap_formula: cap(80=98.75,200=99.50,600=99.83,1000=99.90)|mod(-40=10.00,-60=100.00)].
     // [design]: falls back to 0.9983 when base health is missing or <= 1.
     let cap = equipped_weapon(g, actor)
-        .and_then(|w| match crate::nvse::record_value(g, w, "DATA", "health") {
+        .and_then(|w| match crate::live_reads::record_value(g, w, "DATA", "health") {
             Some(fnv_script::vm::XVal::Num(h)) => (h > 1.0).then_some(((h - 1.0) / h) as f32),
             _ => g.world.forms.item(g.unclone(w)).and_then(|i| i.health).filter(|&h| h > 1).map(|h| (h as f32 - 1.0) / h as f32),
         })

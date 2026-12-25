@@ -131,7 +131,7 @@ impl<const N: usize> Keys<N> {
         let c = *cursor as usize;
         let i = if c <= last_bracket && ks[c].time <= t && t < ks[c + 1].time {
             c
-        } else if c + 1 <= last_bracket && ks[c + 1].time <= t && t < ks[c + 2].time {
+        } else if c < last_bracket && ks[c + 1].time <= t && t < ks[c + 2].time {
             *cursor = (c + 1) as u32;
             c + 1
         } else {
@@ -876,7 +876,7 @@ fn sample_quat_keys_with_cursor_mode(k: &Keys<4>, t: f32, cursor: &mut u32, use_
     let c = *cursor as usize;
     let i = if c <= last_bracket && ks[c].time <= t && t < ks[c + 1].time {
         c
-    } else if c + 1 <= last_bracket && ks[c + 1].time <= t && t < ks[c + 2].time {
+    } else if c < last_bracket && ks[c + 1].time <= t && t < ks[c + 2].time {
         *cursor = (c + 1) as u32;
         c + 1
     } else {

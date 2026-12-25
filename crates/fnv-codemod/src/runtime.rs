@@ -257,6 +257,9 @@ impl ResourceLimiter for Limits {
     }
 }
 
+/// The bytes a mod's gameplay tier hands its visual tier (`visual-share`).
+type VisualShare = Arc<Mutex<Option<Vec<u8>>>>;
+
 struct Data {
     id: String,
     time: GameTime,
@@ -267,6 +270,9 @@ struct Data {
     wasi: wasi::State,
     visual_log: Option<SharedLog>,
     visual_state: Option<visual::State>,
+    /// What the gameplay tier last handed the visual tier (`visual-share`), shared
+    /// by both instances of one mod.
+    visual_share: VisualShare,
     /// The 0.4 motion instance: no game access, epoch-budgeted.
     motion: bool,
     bridge: Bridge,
@@ -480,7 +486,6 @@ pub struct Host {
     linker: Linker<Data>,
     linker_v02: Linker<Data>,
     linker_v03: Linker<Data>,
-    script_linker_v031: Linker<Data>,
     script_linker_v04: Linker<Data>,
     linker_v031: Linker<Data>,
     linker_v04: Linker<Data>,
@@ -510,6 +515,8 @@ pub struct Host {
     audio_epoch_gate: Option<Arc<AtomicBool>>,
     ticker: Option<TickerLease<'static>>,
     visual_host: Option<Arc<dyn VisualHost>>,
+    /// Each mod's `visual-share` bytes, by id.
+    visual_shares: BTreeMap<String, VisualShare>,
     scope: ownership::SharedScope,
     session: SessionEpoch,
     generations: BTreeMap<String, InstanceGeneration>,
@@ -595,6 +602,13 @@ fn contain_host_panic<T>(call: impl FnOnce() -> Result<T>) -> Result<T> {
 struct VmDispatch(Arc<Mutex<Host>>);
 
 impl fnv_game::functions::codemod::Runtime for VmDispatch {
+    fn knows(&self, game: &Game<'_>, name: &str) -> bool {
+        // Busy: a code mod is running, and which names it has cannot be read now.
+        self.0.try_lock().map_or(true, |host| {
+            matches!(host.registry.by_name(&game.data.table, name), Some(fnv_game::functions::Kind::CodeMod { .. }))
+        })
+    }
+
     fn gameplay_stage(&self, game: &mut Game<'_>, dt: Option<f32>) {
         if let Ok(mut host) = self.0.try_lock() {
             host.gameplay_stage(game, dt);
@@ -629,7 +643,7 @@ impl fnv_game::functions::codemod::Runtime for VmDispatch {
             host.registry.by_name(&game.data.table, name),
             Some(fnv_game::functions::Kind::CodeMod { .. })
         ) {
-            return Err(format!("unknown code-mod function {name}"));
+            return Err(format!("{}{name}", fnv_game::functions::codemod::UNKNOWN_FUNCTION));
         }
         host.call_function(game, name, ctx, args)
             .map_err(|e| e.to_string())
@@ -654,7 +668,6 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v031 = v031_linker(script_engine)?;
         let script_linker_v04 = v04_linker(script_engine)?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
@@ -672,7 +685,6 @@ impl Host {
             linker,
             linker_v02,
             linker_v03,
-            script_linker_v031,
             script_linker_v04,
             linker_v031,
             linker_v04,
@@ -697,6 +709,7 @@ impl Host {
             audio_epoch_gate: None,
             ticker: None,
             visual_host: None,
+            visual_shares: BTreeMap::new(),
             scope: Arc::default(),
             session: SessionEpoch::FIRST,
             generations: BTreeMap::new(),
@@ -903,6 +916,12 @@ impl Host {
         Ok(())
     }
 
+    pub fn set_surface_weather(&mut self, weather: crate::surface_weather::SurfaceWeather) -> Result<()> {
+        ensure!(self.mods.is_empty(), "configure surface weather before loading mods");
+        ownership::lock(&self.scope).weather = Some(weather);
+        Ok(())
+    }
+
     /// Attach the engine's 0.4 Cut 4A bridge (radio/stems, VATS/cinematics, destructibles).
     pub fn set_phase4b_host(
         &mut self,
@@ -913,6 +932,46 @@ impl Host {
             "phase 4B host must be configured before loading mods"
         );
         ownership::lock(&self.scope).set_phase4b(adapter);
+        Ok(())
+    }
+
+    /// Attach the engine's 0.4 Cut 4B Pillar 4 (`procedural-gfx`) bridge.
+    pub fn set_phase4c_procedural_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase4c_procedural::Phase4cProceduralHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 4C procedural host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase4c_procedural(adapter);
+        Ok(())
+    }
+
+    /// Attach the engine's 0.4 Cut 4B Pillar 5 (`external-bridge`) bridge.
+    pub fn set_phase4c_bridge_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase4c_bridge::Phase4cBridgeHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 4C external-bridge host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase4c_bridge(adapter);
+        Ok(())
+    }
+
+    /// Attach the engine's 0.4 Cut 4C (`world-builder-v04`, `vfx-render-v04`,
+    /// `anim-ik-v04`, `dialogue-v04`) bridge.
+    pub fn set_phase4c_world_host(
+        &mut self,
+        adapter: Arc<dyn crate::phase4c_world::Phase4cWorldHost>,
+    ) -> Result<()> {
+        ensure!(
+            self.mods.is_empty(),
+            "phase 4C world host must be configured before loading mods"
+        );
+        ownership::lock(&self.scope).set_phase4c_world(adapter);
         Ok(())
     }
 
@@ -1099,11 +1158,15 @@ impl Host {
                     .map(|f| f.as_deref())
                     .chain((functions.is_empty() && !type_only).then_some(None))
                 {
-                    if let Some(permission) = capabilities::import_permission(interface, function) {
-                        capabilities::validate_permission(api, permission)?;
+                    let perms = capabilities::import_any_permissions(interface, function);
+                    if !perms.is_empty() {
+                        for &permission in perms {
+                            capabilities::validate_permission(api, permission)?;
+                        }
                         ensure!(
-                            manifest.permissions.contains(permission),
-                            "interface {interface} requires permission {permission}"
+                            perms.iter().any(|p| manifest.permissions.contains(*p)),
+                            "interface {interface} requires permission {}",
+                            perms.join(" or ")
                         );
                     }
                 }
@@ -1124,7 +1187,7 @@ impl Host {
         }
         let motion_exports = ["on-motion-prepare", "on-pose-finalize"]
             .map(|name| exports.iter().any(|e| e == name));
-        if motion_exports.contains(&true) {
+        if motion_exports.contains(&true) && !is_script_host {
             ensure!(
                 api >= ApiVersion::V04,
                 "on-motion-prepare and on-pose-finalize need api = \"0.4\""
@@ -1180,9 +1243,9 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V031, _) | (ApiVersion::V01 | ApiVersion::V02 | ApiVersion::V03, true) => {
-                let linker = if is_script_host { &self.script_linker_v031 } else { &self.linker_v031 };
-                let pre = linker
+            (ApiVersion::V031, false) => {
+                let pre = self
+                    .linker_v031
                     .instantiate_pre(&component)
                     .map_err(|e| e.context("link component imports"))?;
                 Prepared::V031(
@@ -1190,7 +1253,7 @@ impl Host {
                         .map_err(|e| e.context("validate code-mod lifecycle exports"))?,
                 )
             }
-            (ApiVersion::V04, is_script_host) => {
+            (ApiVersion::V04, false) | (_, true) => {
                 let linker = if is_script_host {
                     &self.script_linker_v04
                 } else {
@@ -1638,6 +1701,11 @@ impl Host {
         );
         let bridge = Bridge::default();
         let saved = if side { None } else { self.saved.get(id) };
+        let visual_share = Arc::clone(self.visual_shares.entry(id.clone()).or_default());
+        if !side {
+            // A new gameplay instance starts with nothing handed over.
+            *visual_share.lock().unwrap() = None;
+        }
         let storage = match saved {
             Some(saved) => {
                 *rng.lock().unwrap() = persistence::restore_rng(&saved.rng)?;
@@ -1660,6 +1728,7 @@ impl Host {
                 visual_log,
                 visual_state: visual
                     .then(|| visual::State::new(self.visual_host.clone(), id.clone())),
+                visual_share,
                 motion: tier == TierKind::Motion,
                 kernels: Default::default(),
                 keys: None,
@@ -1715,6 +1784,10 @@ impl Host {
             .transpose()?;
         let on_event_v03 = instance
             .get_func(&mut store, "on-event-v03")
+            .map(|f| f.typed(&store))
+            .transpose()?;
+        let on_pipboy_input = instance
+            .get_func(&mut store, "on-pipboy-input")
             .map(|f| f.typed(&store))
             .transpose()?;
         let on_event_v031 = instance
@@ -1830,6 +1903,7 @@ impl Host {
             on_event,
             on_event_v02,
             on_event_v03,
+            on_pipboy_input,
             on_event_v031,
             on_event_v04,
             on_interop_call,
@@ -2058,7 +2132,7 @@ impl Host {
         let component = script_host::component(self.script_engine)
             .map_err(|e| format!("failed to load {} REPL host: {e:#}", runtime.label()))?;
         let pre = self
-            .script_linker_v031
+            .script_linker_v04
             .instantiate_pre(&component)
             .map_err(|e| format!("failed to link {} REPL host: {e:#}", runtime.label()))?;
         let scratch_id = format!("__devtools_repl_{}", runtime.label().to_ascii_lowercase());
@@ -2083,7 +2157,7 @@ impl Host {
             self.script_engine,
             Data {
                 id: scratch_id.clone(),
-                api: ApiVersion::V031,
+                api: ApiVersion::V04,
                 scope: ownership::TierScope::new(
                     Arc::new(Mutex::new(ScopeState::default())),
                     OwnerScope::new(
@@ -2097,6 +2171,7 @@ impl Host {
                 wasi,
                 visual_log: None,
                 visual_state: None,
+                visual_share: VisualShare::default(),
                 motion: false,
                 kernels: Default::default(),
                 keys: None,
@@ -2423,6 +2498,18 @@ impl Host {
                 game.as_deref_mut(),
                 GuestCall::EventV031(v031::to_wit_event_v031(&event)),
             );
+        }
+    }
+
+    /// Capture is the subscription. Never deliver an edge to a replacement generation.
+    pub fn pipboy_input(&mut self, game: &mut Game<'_>, owner: &crate::modifiers::OwnerScope, action: &str) {
+        if !self.call_stack.is_empty() { return; }
+        if let Some(index) = self.mods.iter().position(|m| m.gameplay.as_ref().is_some_and(|tier| {
+            let data = tier.store.data();
+            tier.on_pipboy_input.is_some() && data.api >= ApiVersion::V031
+                && data.permissions.contains("events") && data.scope.owner == *owner
+        })) {
+            let _ = self.run_gameplay(index, Some(game), GuestCall::PipboyInput(action.to_owned()));
         }
     }
 
@@ -3157,6 +3244,7 @@ impl Host {
                 GuestCall::Event(_)
                     | GuestCall::EventV02(_)
                     | GuestCall::EventV03(_)
+                    | GuestCall::PipboyInput(_)
                     | GuestCall::EventV031(_)
             );
         let start = Instant::now();
@@ -3436,6 +3524,7 @@ struct Tier {
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
+    on_pipboy_input: Option<TypedFunc<(String,), ()>>,
     on_event_v031: Option<TypedFunc<(v031::events_v031::ExtensionEvent,), ()>>,
     on_event_v04: Option<v04::EventV04Func>,
     on_interop_call: Option<InteropCallFunc>,
@@ -3570,6 +3659,9 @@ mod phase3c_tests;
 
 #[cfg(test)]
 mod phase3d_tests;
+
+#[cfg(test)]
+mod surface_weather_tests;
 #[cfg(test)]
 mod phase3e_tests;
 #[cfg(test)]

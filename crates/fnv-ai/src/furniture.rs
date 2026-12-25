@@ -180,12 +180,12 @@ impl Eligibility {
 
     /// What the actor is and the skeleton it has.
     fn who(game: &Game, actor: FormId) -> (ActorKind, String) {
-        let kind = match fnv_game::nvse_nx::is_creature(game, actor) {
+        let kind = match fnv_game::live_reads::is_creature(game, actor) {
             Some(true) => ActorKind::Creature,
             Some(false) => ActorKind::Person,
             None => ActorKind::Unresolved,
         };
-        (kind, fnv_game::nvse_nx::skeleton_model(game, actor))
+        (kind, fnv_game::live_reads::skeleton_model(game, actor))
     }
 
     /// Whether `actor` may be given `reference`, which its package names or looks for:

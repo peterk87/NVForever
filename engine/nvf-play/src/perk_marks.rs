@@ -15,8 +15,8 @@
 //!   highlighting" [documented: the same page]): while the player aims, the chems, guns and
 //!   ammunition lying within [`SEARCH_RANGE`] play the DOBJ's Item Detected Effect,
 //!   `fxSearchAndMark` 0015FF61 [observed: slot 32]. Which items: ALCH of equip type Chems
-//!   or Stimpak, WEAP of skill Guns or Energy Weapons, AMMO [hypothesis: the fandom wiki's
-//!   "chems, firearms & ammunition"; the records say nothing of it].
+//!   or Stimpak, WEAP of skill Guns or Energy Weapons, AMMO [hypothesis: observer check 19;
+//!   the records say nothing of it].
 //!
 //! The marks are what [`PerkMarks`] holds; the body draws them as effect shaders
 //! (nvforever `effect_shaders`), until the player stops aiming or the mark leaves.
@@ -35,8 +35,8 @@ use fnv_game::data::DefaultObject;
 use fnv_sim::FormId;
 use std::collections::BTreeSet;
 
-/// How near an item must lie for Search and Mark, game units [design: the fandom wiki's
-/// "within a short distance"; no setting names it].
+/// How near an item must lie for Search and Mark, game units [design; no setting names it,
+/// observer check 19].
 pub const SEARCH_RANGE: f32 = 1500.0;
 
 /// How far actors are drawn from the camera, game units; `None`: as far as their cells

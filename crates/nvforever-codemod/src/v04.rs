@@ -72,6 +72,8 @@ pub mod bindings {
             "nvforever:api/world-sim@0.3.0": crate::v03::world_sim,
             "nvforever:api/events-v03@0.3.0": crate::v03::events_v03,
             "nvforever:api/pad-input@0.3.0": crate::v03::pad_input,
+            "nvforever:api/player-facing@0.3.0": crate::v03::player_facing,
+            "nvforever:api/visual-share@0.3.0": crate::v03::visual_share,
             "nvforever:api/input-camera-ext@0.3.1": crate::v031::input_camera_ext,
             "nvforever:api/assets@0.3.1": crate::v031::assets,
             "nvforever:api/world-builder-ext@0.3.1": crate::v031::world_builder_ext,
@@ -81,24 +83,43 @@ pub mod bindings {
             "nvforever:api/spatial-query-ext@0.3.1": crate::v031::spatial_query_ext,
             "nvforever:api/world-sim-ext@0.3.1": crate::v031::world_sim_ext,
             "nvforever:api/audio-live@0.3.1": crate::v031::audio_live,
+            "nvforever:api/actor-query@0.3.1": crate::v031::actor_query,
+            "nvforever:api/render-ext@0.3.1": crate::v031::render_ext,
         },
     });
 }
 
 pub use anim_events::AnimKey;
 pub use bindings::nvforever::api0_4_0::{
-    anim_assets, anim_events, camera_cinematic, combat_vats, events_v04, motion_debug,
-    motion_kernels, motion_types, movement_control, physical_rig, pose_control, radio_audio,
+    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, dialogue_v04,
+    events_v04, external_bridge, motion_debug, motion_kernels, motion_types, movement_control,
+    physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
     world_destruct,
 };
+pub use anim_ik_v04::{ProxyShape, RigProxySpec};
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
 pub use combat_vats::{VatsPartSpec, VatsTarget};
+pub use dialogue_v04::{
+    DialogueChoiceSpec, DialogueLayout, DialogueSceneSpec, DialogueStageSpec,
+};
 pub use events_v04::{
-    CutsceneFinishedEvent, EventV04, EventV04Kind, PropFractureEvent, RadioQuestNewsEvent,
-    RadioTrackEvent, VatsPartHitEvent,
+    CutsceneFinishedEvent, DialogueChoiceEvent as DialogueV04ChoiceEvent, DialogueCloseReason,
+    DialogueClosedEvent, EventV04, EventV04Kind, NetHttpResponseEvent, NetWsClosedEvent,
+    NetWsMessageEvent, NetWsPayload, PropFractureEvent, RadioQuestNewsEvent, RadioTrackEvent,
+    VatsPartHitEvent,
+};
+pub use external_bridge::{HttpHeader, HttpMethod, HttpRequestSpec, WsMessage};
+pub use procedural_gfx::{
+    BlitOp, CanvasOp, CircleOp, LineOp, ProceduralMeshSpec, RectOp, Rgba8, TextOp,
+    TextureBindTarget, Vec2,
 };
 pub use radio_audio::{
     MusicStem, MusicStemsSpec, RadioStationSpec, RadioTrack, RadioTransmitter,
+};
+pub use vfx_render_v04::{BatchInstance, ReflectionProbeSpec, StaticBatchSpec, TextureCaps};
+pub use world_builder_v04::{
+    CellDefSpec, HeightfieldSpec, LightingVolumeShape, LightingVolumeSpec, PlaceKey,
+    StaticChunkSpec, WorldspaceSpec,
 };
 pub use world_destruct::{DebrisSpec, DestructTarget, DestructibleSpec, FractureStage};
 pub use motion_debug::Rgba;
@@ -226,6 +247,8 @@ pub trait CodeModV04 {
         Vec::new()
     }
 
+    fn on_pipboy_input(_action: &str) {}
+
     fn on_event_v031(_event: ExtensionEvent) {}
 
     fn on_sounds_start(items: Vec<SoundStartItem>) -> Vec<AudioDecision> {
@@ -313,6 +336,9 @@ macro_rules! export_codemod_v04 {
                 posts: Vec<$crate::v04::ActorPost>,
             ) -> Vec<$crate::v04::PoseOut> {
                 <$guest as $crate::v04::CodeModV04>::on_pose_finalize(dt, posts)
+            }
+            fn on_pipboy_input(action: String) {
+                <$guest as $crate::v04::CodeModV04>::on_pipboy_input(&action);
             }
             fn on_event_v031(event: $crate::v031::ExtensionEvent) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v031(event);

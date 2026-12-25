@@ -118,7 +118,7 @@ pub fn script_winnings_level(g: &Game<'_>, casino: FormId) -> i32 {
 /// Source-name `SetCasinoWinningsLevel` (blackjack.md §4): a no-op on an untouched
 /// casino, and on a tracked casino sets net earnings to `level * max_winnings / 4`
 /// alongside the saved standing [observed: 2026-11-22 live probe, #3474].
-pub(crate) fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) -> Result<fnv_script::vm::XVal, String> {
+pub fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) -> Result<fnv_script::vm::XVal, String> {
     use fnv_script::vm::XVal;
     let casino = args.first().and_then(|v| v.value().ok()?.as_form()).map(FormId).ok_or("casino is not a form")?;
     let level = args.get(1).ok_or("winnings level is missing")?.num().map_err(|e| e.to_string())?;
@@ -137,7 +137,7 @@ pub(crate) fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) ->
     g.player.casino_earnings.insert(casino, target_earnings);
     let before = g.player.casino_levels.insert(casino, level).unwrap_or(0);
     if before < 4 && level == 4 && max > 0 {
-        g.itr_queue_casino_ban(casino);
+        (crate::ext_calls::EXTENDER.itr_queue_casino_ban)(g, casino);
     }
     start_winnings_quest(g, casino);
     Ok(XVal::Num(0.0))
@@ -183,7 +183,7 @@ pub fn add_earnings(g: &mut Game, casino: FormId, net: i64, max: u32) -> i64 {
     let crossed = *l < 4 && level == 4;
     *l = (*l).max(level);
     if crossed {
-        g.itr_queue_casino_ban(casino);
+        (crate::ext_calls::EXTENDER.itr_queue_casino_ban)(g, casino);
     }
     start_winnings_quest(g, casino);
     earnings
@@ -201,7 +201,7 @@ pub fn max_winnings(g: &Game, casino: FormId, asked: u32) -> u32 {
     if asked > 0 {
         return asked;
     }
-    crate::nvse_lutana::casino(g, casino).map_or(0, |c| c.max_winnings)
+    crate::live_reads::casino(g, casino).map_or(0, |c| c.max_winnings)
 }
 
 /// Why the menu does not open.

@@ -51,11 +51,27 @@ RUN_FORMAT = "fnv.observe.ours.run/1"
 BASE_ARGS = ["--play", "--no-voice", "--no-messages", "--npc-packages", "all"]
 
 
-def launches(campaign, edids, out_dir, exe, data, save=None, only=None, extra=(), timeout=None):
-    """[{name, job, job_path, out, log, args, env, timeout}] for the campaign's sessions."""
+def prepared(job, state_job_doc):
+    """`job` with a state job's steps (tools/capture/state_job.py, #8767) run first: the
+    state is set by the same statements the original's save was made with, and its reads
+    are in this session's lines."""
+    clash = sorted(set(job.get("forms", {})) & set(state_job_doc.get("forms", {})))
+    if clash:
+        raise cs.InputError(f"the state and the session both name the forms {clash}")
+    out = dict(job)
+    out["forms"] = {**state_job_doc.get("forms", {}), **job.get("forms", {})}
+    out["steps"] = list(state_job_doc["steps"]) + list(job["steps"])
+    return out
+
+
+def launches(campaign, edids, out_dir, exe, data, save=None, only=None, extra=(), timeout=None, prepare=None):
+    """[{name, job, job_path, out, log, args, env, timeout}] for the campaign's sessions.
+    `prepare`: a state job run before each session's own steps."""
     jobs = observe.campaign_jobs(campaign, edids, only=only)
     out = []
     for name, (session, job) in jobs.items():
+        if prepare:
+            job = prepared(job, prepare)
         job_path = os.path.join(out_dir, f"{name}.steps.json")
         output = os.path.join(out_dir, f"{name}.jsonl")
         env = {"NVF_PLAY_TEST_OBSERVE": job_path, "NVF_PLAY_TEST_OBSERVE_OUT": output,
@@ -114,6 +130,8 @@ def main(argv=None, run=subprocess.run):
         p.add_argument("--only", action="append", metavar="SESSION", help="only this session (repeatable)")
         p.add_argument("--exe", default=os.environ.get("NVF_EXE"), help="nvforever (default: NVF_EXE)")
         p.add_argument("--save", help="the campaign's save as the original's .fos file (only read)")
+        p.add_argument("--prepare", metavar="STATE", help="a state file (state_job.py): its statements run first, from --save "
+                       "as the base (leave it out when --save is the save the original wrote from that state)")
         p.add_argument("-o", "--output", default=".", help="directory for jobs, outputs and logs")
         p.add_argument("--timeout", type=float, help="real seconds allowed per session")
         p.add_argument("--timeline", help="also write the timeline of the ended sessions here")
@@ -125,8 +143,13 @@ def main(argv=None, run=subprocess.run):
         if args.save and not os.path.isfile(args.save):
             raise cs.InputError(f"no save file {args.save}")
         campaign = cs.load_json(args.campaign)
-        todo = launches(campaign, cs.edid_index(args.data), args.output, args.exe, args.data, args.save, args.only,
-                        args.extra, args.timeout)
+        edids = cs.edid_index(args.data)
+        prepare = None
+        if args.prepare:
+            import state_job
+            prepare = state_job.job(cs.load_json(args.prepare), edids)
+        todo = launches(campaign, edids, args.output, args.exe, args.data, args.save, args.only,
+                        args.extra, args.timeout, prepare)
     except (OSError, json.JSONDecodeError, observe.InputError, cs.InputError, KeyError, ValueError, TypeError) as e:
         print(f"observe_ours: {e}", file=sys.stderr)
         return 1

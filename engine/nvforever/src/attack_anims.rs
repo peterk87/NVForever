@@ -154,7 +154,7 @@ const SHOT_HOLD: f32 = 1.0;
 
 /// An actor starts an attack (from `npc_combat`): a shot or a blow, with the weapon it
 /// uses (`None`: fists, or a creature's own attack).
-#[derive(Message, Clone, Copy, Debug)]
+#[derive(Message, Clone, Copy, Debug, PartialEq)]
 pub struct PlayAttack {
     pub actor: u32,
     pub weapon: Option<FormId>,
@@ -226,6 +226,10 @@ pub struct SwingPick {
     pub next: Option<NextAttack>,
     /// Rolls in 0..1: the `_a` or `_b` form, and the group of a blank `a:` key.
     pub rolls: [f32; 2],
+    /// Which of its clips in turn it plays, for an actor whose attack clips go in turn (a
+    /// creature, a body weapon): the host's, on a co-op guest's copy of the host's actor
+    /// ([`AttackTimes::begun`]). `None`: its own turn.
+    pub turn: Option<u8>,
 }
 
 /// The clip a melee blow started: seconds into it of its `Hit` key and its `a:` key
@@ -333,6 +337,10 @@ pub struct AttackTimes {
     /// semi-automatic gun also its standing attack clip's length and `a:` key, which time
     /// its shots (#2739).
     pub reloads: HashMap<u32, (FormId, fnv_combat::attack::ClipTiming)>,
+    /// The attacks begun by actors whose attack clips go in turn (a creature, a body weapon),
+    /// each with the clip in turn it began with: a co-op host tells its guests, whose copies
+    /// play the same one ([`SwingPick::turn`]). Taken by `coop.rs`; `None`: nobody asks.
+    pub begun: Option<Vec<(PlayAttack, u8)>>,
 }
 
 /// One attack clip playing.
@@ -1073,6 +1081,7 @@ fn start(
                 // A power attack plays its own clip; the others go in turn.
                 let k = clips.turn.entry(id).or_insert(0);
                 let n = list.len();
+                take_turn(k, a, n, &mut times.begun);
                 let mut names: Vec<String> = a.power.map(Power::clip).into_iter().collect();
                 names.extend((0..n).map(|i| list[(*k + i) % n.max(1)].clone()));
                 if a.power.is_none() {
@@ -1094,9 +1103,10 @@ fn start(
                     if !body {
                         return None;
                     }
-                    let list = clips.body.entry((folder.clone(), prefix.to_string())).or_insert_with(|| body_attack_names(&ctx.models.data.vfs.paths_under(folder, |_| true), folder, prefix)).clone();
+                    let list = clips.body.entry((folder.clone(), prefix.to_string())).or_insert_with(|| body_attack_names(&ctx.models.data.vfs.paths(|p| p.starts_with(folder.as_str())), folder, prefix)).clone();
                     let k = clips.turn.entry(id).or_insert(0);
                     let n = list.len().max(1);
+                    take_turn(k, a, n, &mut times.begun);
                     let names: Vec<String> = (0..list.len()).map(|i| list[(*k + i) % n].clone()).collect();
                     *k = (*k + 1) % n;
                     clips.first(&mut ctx, id, &rig.skeleton, &skel, folder, &names)
@@ -1503,6 +1513,18 @@ pub fn body_attack_names(paths: &[String], folder: &str, prefix: &str) -> Vec<St
     out
 }
 
+/// The turn attack `a` begins with among its actor's `n` clips that go in turn: the actor's
+/// own (`k`, kept), or the one its swing names ([`SwingPick::turn`]), which `k` then goes on
+/// from. Noted in `begun` ([`AttackTimes::begun`]).
+fn take_turn(k: &mut usize, a: &PlayAttack, n: usize, begun: &mut Option<Vec<(PlayAttack, u8)>>) {
+    if let Some(t) = a.swing.and_then(|p| p.turn) {
+        *k = usize::from(t) % n.max(1);
+    }
+    if let Some(begun) = begun {
+        begun.push((*a, *k as u8));
+    }
+}
+
 /// A creature's attack clips (file names, in turn) with those of the group a combo goes
 /// on with first (`h2hattackleft.kf`, `h2hattackleft_mid.kf` for [`NextAttack::Left`]).
 fn put_chained_first(names: &mut [String], p: SwingPick) {
@@ -1761,10 +1783,34 @@ mod tests {
     #[test]
     fn a_creature_combo_takes_the_named_group_first() {
         let mut names: Vec<String> = ["h2hattackright.kf", "h2hattackleft_mid.kf", "h2hattackleft2.kf"].map(String::from).into();
-        put_chained_first(&mut names, SwingPick { next: Some(NextAttack::Left), rolls: [0.0; 2] });
+        put_chained_first(&mut names, SwingPick { next: Some(NextAttack::Left), ..SwingPick::default() });
         assert_eq!(names, ["h2hattackleft_mid.kf", "h2hattackright.kf", "h2hattackleft2.kf"]);
-        put_chained_first(&mut names, SwingPick { next: None, rolls: [0.0; 2] });
+        put_chained_first(&mut names, SwingPick::default());
         assert_eq!(names[0], "h2hattackleft_mid.kf");
+    }
+
+    /// An actor's clips go in turn from its own count; a co-op guest's copy starts at the
+    /// turn the host's actor took, and goes on from there.
+    #[test]
+    fn a_copy_takes_the_turn_the_hosts_actor_took() {
+        let asked = |swing| PlayAttack { actor: 7, weapon: None, melee: true, sights: false, kind: Move::Attack, power: None, swing };
+        let told = |turn| asked(Some(SwingPick { turn, ..SwingPick::default() }));
+        let mut begun = Some(Vec::new());
+        let mut host = 2;
+        take_turn(&mut host, &told(None), 3, &mut begun);
+        assert_eq!((host, begun.as_deref()), (2, Some(&[(told(None), 2)][..])), "its own turn, told");
+        let mut copy = 0;
+        take_turn(&mut copy, &told(Some(2)), 3, &mut None);
+        assert_eq!(copy, 2, "the host's clip, not this game's own turn");
+        // A turn past the clips there are wraps, and no clips at all does not divide by zero.
+        take_turn(&mut copy, &told(Some(7)), 3, &mut None);
+        assert_eq!(copy, 1);
+        take_turn(&mut copy, &told(Some(7)), 0, &mut None);
+        assert_eq!(copy, 0);
+        // An attack that names none leaves the turn alone.
+        let mut own = 1;
+        take_turn(&mut own, &asked(None), 3, &mut None);
+        assert_eq!(own, 1);
     }
 
     #[test]

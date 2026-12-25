@@ -964,7 +964,7 @@ fn spawn_ring_ref(commands: &mut Commands, ctx: &RefCtx, sp: Target, kept: &mut 
             }
         }
     }
-    let drawn = world::spawn_model(commands, sp.entity, world, &p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut ring.models, SpawnMode::Ring);
+    let drawn = world::spawn_model(commands, sp.entity, world, &p, r, &base, rt, models, emittance, &ctx.streamer.hide, &mut ring.models, SpawnMode::Ring, false);
     // One whose model spawned no shape may be drawn by a later model (a swap); a flagged
     // one keeps its cell's LOD segment meanwhile.
     kept.refs.record(r, flag, drawn);

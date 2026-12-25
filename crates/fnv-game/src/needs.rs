@@ -262,7 +262,7 @@ impl Game<'_> {
         }
     }
 
-    pub(crate) fn update_need_stage(&mut self, code: u16) {
+    pub fn update_need_stage(&mut self, code: u16) {
         let data = self.data;
         let p = FormId::PLAYER_REF;
         let Some(stages) = data.need_stages.get(&code) else { return };

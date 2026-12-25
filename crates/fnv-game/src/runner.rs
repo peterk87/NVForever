@@ -528,6 +528,7 @@ fn save_and_load(g: &mut Game) -> Result<usize, String> {
     n.world.put_session(g.world.take_session());
     n.put_session(g.take_session());
     n.set_code_mod_runtime(g.code_mod_runtime.take());
+    n.code_mods_may_attach = g.code_mods_may_attach;
     n.voice = g.voice.take();
     n.coverage = g.coverage.take();
     n.events = std::mem::take(&mut g.events);
@@ -1474,8 +1475,8 @@ fn step(g: &mut Game, st: &mut RunState, a: &Action) -> Result<Observed, String>
             lab = l.clone();
         }
         Action::Query { script, label: l, text } => {
-            let step = crate::ext_probes::QueryStep { script: script.clone(), label: l.clone(), text: *text };
-            obs.extend(crate::ext_probes::run_step(g, &step));
+            let step = crate::ext_state::ext_probes::QueryStep { script: script.clone(), label: l.clone(), text: *text };
+            obs.extend((crate::ext_calls::EXTENDER.run_query_step)(g, &step));
             lab = Some(l.clone());
         }
         Action::CallUntil { line, max_frames, label: l } => {
@@ -1725,13 +1726,14 @@ fn step(g: &mut Game, st: &mut RunState, a: &Action) -> Result<Observed, String>
                 let dv = g.dialogue_view();
                 let def = dv.info(&i).ok_or_else(|| format!("{name} is not a dialogue line"))?;
                 let sp = s.or(def.speaker);
-                let pass = g.conditions_pass(&def.conditions, sp, Some(FormId::PLAYER_REF), &format!("INFO {i}"));
+                let conds = g.condition_list(crate::ext_state::nvse_one111::ListKey::One(i), &def.conditions);
+                let pass = g.conditions_pass(&conds, sp, Some(FormId::PLAYER_REF), &format!("INFO {i}"));
                 if pass {
                     g.run_info(i, s, true)?;
                     said = json!(i.to_string());
                     break;
                 }
-                why.push(format!("{i}: {}", g.explain_conditions(&def.conditions, sp, Some(FormId::PLAYER_REF)).join("; ")));
+                why.push(format!("{i}: {}", g.explain_conditions(&conds, sp, Some(FormId::PLAYER_REF)).join("; ")));
             }
             if said.is_null() {
                 return Err(format!("no line's conditions pass ({})", why.join(" | ")));
@@ -3177,7 +3179,8 @@ mod given_control_lock_tests {
     }
 
     #[test]
-    fn snapshot_restore_reconstructs_story_locked_and_reconciles_control_holds() {
+fn snapshot_restore_reconstructs_story_locked_and_reconciles_control_holds() {
+        use crate::traits::*;
         let f = fixture();
         let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
         assert!(g.set_stage(FormId(Q_B), 0));

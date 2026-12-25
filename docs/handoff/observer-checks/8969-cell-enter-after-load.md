@@ -9,7 +9,7 @@ Spec: #8969, `docs/spec-notes/ext-lutana.md` §10 (OnCellEnter, OnCellExit).
 
 Ours [hypothesis]: the first frame the player is in a cell after a game starts or a save
 loads sends OnCellEnter with that cell and no OnCellExit, as if the player came from no
-cell (`fnv_game::nvse_lu3`, `Game::lu3_tick`). Before #8969 nothing was sent until the
+cell (`fnv_extender::nvse_lu3`, `Game::lu3_tick`). Before #8969 nothing was sent until the
 player crossed a cell border, so Desert Natural Weathers, which sets its quest's
 `CurrentWorldspace` only from its OnCellEnter handler (registered in `Begin MenuMode 4`
 under `GetGameRestarted`), had its weather shuffle (Shift+Backslash) do nothing after a

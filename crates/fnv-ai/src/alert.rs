@@ -129,10 +129,10 @@ pub fn combat_turn(off: f32) -> f32 {
     combat_turn_rate(off) / fnv_nav::follow::SPOT_TURN_RATE
 }
 
-/// Whether `actor` is a creature by its record (`fnv_game::nvse_nx::is_creature`); an
+/// Whether `actor` is a creature by its record (`fnv_game::live_reads::is_creature`); an
 /// actor of no known record counts as a person.
 pub fn creature(game: &Game, actor: FormId) -> bool {
-    fnv_game::nvse_nx::is_creature(game, actor) == Some(true)
+    fnv_game::live_reads::is_creature(game, actor) == Some(true)
 }
 
 /// When a person went into Combat (`Awareness::combat_began`), for the moment it stands
@@ -592,7 +592,9 @@ impl Ai {
             // The target it detects; just after losing it, the one detected last.
             let latest = aw.targets.iter().filter(|(_, t)| t.detected.is_some()).max_by(|x, y| x.1.detected.unwrap_or(0.0).total_cmp(&y.1.detected.unwrap_or(0.0)));
             let Some((target, at)) = aw.combat_target().or(latest.map(|(id, t)| (*id, t))).map(|(id, t)| (id, t.at)) else { return true };
-            let sees = aw.combat_target().is_some();
+            // One it only still knows of (`fnv_game::awareness::TARGET_HOLD`) it follows to
+            // where it last knew it to be, not to where it is.
+            let sees = aw.perceives(target);
             // A target it detects now is followed where it is, not where it was when
             // it was last measured [design: owner's playtest 2026-11-11, #2163: a player
             // backing away was never hit. Detection is measured a few times a second; a

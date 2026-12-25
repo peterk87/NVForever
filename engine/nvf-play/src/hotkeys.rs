@@ -39,6 +39,7 @@
 //!
 //! Log lines: `hotkeys: slot <n> holds <name> (<form>)`, `hotkeys: slot <n>: <outcome>`.
 
+use fnv_extender::traits::*;
 use crate::bindings::Control;
 use crate::save::SaveHook;
 use bevy::prelude::*;
@@ -598,6 +599,9 @@ pub const SAVE_HOOK: SaveHook = SaveHook {
         let loaded = Hotkeys(slots, two);
         w.insert_resource(loaded.clone());
         seed_script_hotkeys(w, &loaded);
+        // The game before's remembered slots go; the save's own come with its
+        // `hotkeys_gone` part (loaded after this one).
+        w.insert_resource(GoneHotkeys::default());
         // The game before's remembered slots go; the save's own come with its
         // `hotkeys_gone` part (loaded after this one).
         w.insert_resource(GoneHotkeys::default());

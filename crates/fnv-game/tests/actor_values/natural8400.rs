@@ -55,7 +55,7 @@ fn inherited_auto_positive_mod_after_restore() {
     let mut g = game(&f);
     call(&mut g, MOD, COPY_REF, &[code(ENDURANCE), n(2.)]);
     let world = World::restore(&f.forms, &f.refs, &g.world.snapshot()).unwrap();
-    let mut back = Game::restore(&f.data, world, GameConfig::default(), &g.snapshot()).unwrap();
+    let mut back = fnv_extender::restore(&f.data, world, GameConfig::default(), &g.snapshot()).unwrap();
     check(&mut back, GUARD_REF, 4., 77.);
     check(&mut back, COPY_REF, 6., 77.);
 }

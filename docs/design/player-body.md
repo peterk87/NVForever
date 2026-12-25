@@ -219,10 +219,9 @@ bobs, one dip per footstep: the Varmint Rifle, raised fists (on the `mt` clips) 
 pistol with a crippled leg (whose `hurt\1hp*` clips move nothing) [observed: videos of
 the original, 2026-11-28, animation.md §9.5]. So the bob is made by code as well
 [hypothesis]. With Weapon Inertia off, ours bobs only from the clips, so a rifle, fists
-and a limping pistol stay still (#4682, #4940). The executable names
-`fFirstPersonHandFollowMult`, `fFirstPersonHandChaseSeconds` and
-`fFirstPersonHandChaseSecondsAttack` [observed: its strings], so the hands chase the
-view by code [hypothesis; the values are not known]. NVForever's sway
+and a limping pistol stay still (#4682, #4940). How the original's code moves the hands
+is not known; no setting for it is in the masters or `Fallout_default.ini` [observed].
+NVForever's sway
 (`engine/nvforever/src/view_sway.rs`) [design, constants tuned by eye]:
 
 Since the movement-inertia work (owner, 2026-11-13: the gun "moves with the direction
@@ -533,6 +532,11 @@ off by default since 2026-11-16) [design]:
   0.15 s into the air lifted it 9 units ("sometimes still", the tenth playtest; trace
   `movement-inertia-trace-crouch-jump`). A drop off a ledge still eases the view down
   over it (physics' step lift, `nvf_play::phys::step_lift`), up to about 10 units behind.
+  The body drawn in first person (§1.5) keeps the crouch with the arms (#9768): its jump
+  clips stood it up while the view stayed at the crouched eye, which put the body in front
+  of the camera. In third person it still jumps with its own clips. Smoke test:
+  `first-person-body-crouch-jump`, which reads how far the body's eyes stood over the
+  view's from the exit summary.
 - The Pip-Boy with movement inertia on: its clip is played into its hold at the `Hit` key
   (0.33 s) and out of it along a cubic that keeps the clip's own speed at the far ends and
   has none at the hold (`player_body::pipboy_clip_time`), in the clip's own time. Held at
@@ -566,7 +570,7 @@ settings-page.md) [design]:
 
 | Heading | Key | Switch | What it covers |
 |---|---|---|---|
-| Advanced Movement | `advanced-movement` | Global Toggle | Over every switch below (`--no-advanced-movement`, `MovementInertia::advanced`): off, none acts, as in the original; each keeps its own choice |
+| Advanced Movement | `advanced-movement` | Global Toggle | Over every switch below but Advanced Recoil and Weapon Inertia, which go by their own alone [owner 2026-12-23, #9744] (`--no-advanced-movement`, `MovementInertia::advanced`): off, none acts, as in the original; each keeps its own choice. It switched those two off as well until then: an INI saved with it off reads as both off (`settings_layout::freed_rows_off`) until the game saves the rows with the line `recoil-and-inertia-apart=1` |
 | | `movement-weight` | Movement Weight | A dropdown, 25 % / 50 % / 75 % / 100 % (`MovementInertia::weight`, 100 % by default): Movement Inertia's times (start, stop, crouch, the landing's stand-up and lost speed) at that share, so 25 % is four times as quick; of Weapon Handling's draw, holster, aim and hand-back only the time over the original's is cut, so a weapon is never quicker than the original's at the same attributes (owner, 2026-11-15) |
 | *(an empty line)* | | | |
 | Gameplay | `movement-inertia` | Movement Inertia | The ground speed's springs (starting, gliding to a stop, braking before turning back; the movement clips following a glide); the first-person stance cross-over (1.0 s / 1.1 s) and crouched jumps staying crouched; the view's take-off and landing dip, deeper for a higher fall (`hard_landing`), the longer landing clip (`land_stretch`) and the speed a hard landing takes (`MovementInertia::land`) (`--no-movement-inertia`) |
@@ -582,7 +586,8 @@ settings-page.md) [design]:
 The empty lines are `settings_layout::Section::gap` (`ViewEntry::Gap`), used only here, so
 the other tabs' lines are as they were. Smoke: `advanced-movement-menu` (the tab's lines in
 this order), `advanced-movement-switches` (every switch off part-way through a draw and on
-again while aimed), `advanced-movement-parts` (Camera Motion off: Movement Inertia's glide
+again while aimed), `advanced-movement-off-keeps-weapon-inertia` (the Global Toggle off,
+Weapon Inertia still moving the arms), `advanced-movement-parts` (Camera Motion off: Movement Inertia's glide
 and eased crouch stay, the view no longer bobs), `advanced-movement-off` (the Global Toggle
 off), `movement-inertia-off`, `weapon-handling-attributes`, `weapon-handling-off-agility`.
 
@@ -591,9 +596,8 @@ brutal ... im at agility 10", "movement speed seems lower"; `MovementInertia::eq
 `aim_seconds`, kept from the player's current Agility and Strength by `combat::perk_speed`):
 
 - Draws and holsters play at the original's Agility rate, 0.5 + 0.1 × Agility (1 at 5,
-  1.5 at 10, 0.6 at 1) [documented: Fallout Wiki, Agility (Fallout: New Vegas), the draw
-  and holster times 10 / (Agility + 5), as the reload's; special-skills-audit-2026-10-23
-  §2], times the Equip Speed perks; with Advanced Movement off too. Logged `weapon
+  1.5 at 10, 0.6 at 1) [hypothesis: as the reload's; observer check
+  9672-agility-weapon-handling-times], times the Equip Speed perks; with Advanced Movement off too. Logged `weapon
   handling: draws at x<rate>, aims in <s>s (<lb> lb, Agility <a>, Strength <s>, ...)`.
 - With Weapon Handling each point of Agility or Strength from 5 adds or takes the
   original's tenth times its share for the weapon's class (`weight_class`: light to 3 lb,
@@ -710,7 +714,8 @@ start):
 The exit summary says when the sway last moved the arms and the head's springs the view
 off the clips' pose (`player body summary: off the clips' pose, the arms last moved by
 Weapon Inertia at <s> s, the view by the head's springs ... at <s> s`, or `never`). Smoke
-`advanced-movement-off-exact-weapon-inertia`, `-global` and `-defaults` reach the owner's
+`advanced-movement-off-exact-weapon-inertia`, `-global` (the Global Toggle and, since #9744,
+Weapon Inertia too) and `-defaults` reach the owner's
 three states on the settings page from every part on, then walk, aim, fire, jump and
 crouch: the last times must be within the fades after the switch (about 6 s), not during
 the motion after it.

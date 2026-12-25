@@ -207,7 +207,7 @@ fn differing(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<(usize, usize)> {
     a.iter()
         .zip(b)
         .enumerate()
-        .map(|(i, (a, b))| (i, a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count()))
+        .map(|(i, (a, b))| (i, a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| a != b).count()))
         .filter(|(_, n)| *n > 0)
         .collect()
 }
@@ -258,7 +258,7 @@ fn only_a_main_pass_without_a_late_prepass_keeps_its_own_depth_test() {
 fn the_main_pass_draws_what_comes_into_view_as_the_late_prepass_did() {
     let _switch = SWITCH.lock().unwrap_or_else(PoisonError::into_inner);
     let late_prepass = frames(true, |_| nvf_set_main_pass_draws_late(false));
-    let colours: std::collections::HashSet<&[u8]> = late_prepass.iter().flat_map(|f| f.chunks_exact(4)).collect();
+    let colours: std::collections::HashSet<&[u8]> = late_prepass.iter().flat_map(|f| f.as_chunks::<4>().0.iter().map(|c| &c[..])).collect();
     assert!(colours.len() > 100, "the scene is drawn: {} colours", colours.len());
     let again = frames(true, |_| nvf_set_main_pass_draws_late(false));
     assert_eq!(differing(&late_prepass, &again), [], "the scene draws the same twice");

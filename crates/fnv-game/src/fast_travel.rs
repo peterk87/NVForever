@@ -65,7 +65,7 @@ impl Game<'_> {
     /// [`place_forbids`] for `cell` (`None`: no record there) of worldspace `world` (`None`:
     /// an interior), as the scripts left the flags (SetCellFlag, SetWorldspaceFlag).
     pub fn place_forbids_travel(&self, cell: Option<FormId>, world: Option<FormId>) -> bool {
-        let flags = |f: FormId| match crate::nvse::record_value(self, f, "DATA", "") {
+        let flags = |f: FormId| match crate::live_reads::record_value(self, f, "DATA", "") {
             Some(XVal::Num(x)) => x as u32,
             _ => 0,
         };

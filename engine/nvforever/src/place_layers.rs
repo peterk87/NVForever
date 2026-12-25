@@ -296,16 +296,16 @@ mod tests {
 
     /// The main camera's layers (main.rs `setup`).
     fn main_camera() -> RenderLayers {
-        layers(&[0, WATER_LAYER, crate::grass::GRASS_LAYER, ARMS_LAYER, BODY_LAYER, DECAL_LAYER, crate::camera_overlay::OVERLAY_PRE_IS_LAYER, crate::volumetric_clouds::VOLUME_LAYER])
+        layers(&[0, WATER_LAYER, crate::grass::GRASS_LAYER, ARMS_LAYER, BODY_LAYER, DECAL_LAYER, crate::camera_overlay::OVERLAY_PRE_IS_LAYER, crate::volumetric_clouds::VOLUME_LAYER, crate::photo_lights::MARKER_LAYER])
     }
 
     #[test]
     fn twins_move_the_place_water_and_decal_layers_and_keep_the_rest() {
         let main = main_camera();
-        let (overlay, volume) = (crate::camera_overlay::OVERLAY_PRE_IS_LAYER, crate::volumetric_clouds::VOLUME_LAYER);
+        let (overlay, volume, markers) = (crate::camera_overlay::OVERLAY_PRE_IS_LAYER, crate::volumetric_clouds::VOLUME_LAYER, crate::photo_lights::MARKER_LAYER);
         assert_eq!(twin(Slot::A, &main), main, "slot A: as before the row");
-        assert_eq!(twin(Slot::B, &main), layers(&[5, 6, 35, ARMS_LAYER, BODY_LAYER, 24, overlay, volume]));
-        assert_eq!(twin(Slot::C, &main), layers(&[27, 32, 36, ARMS_LAYER, BODY_LAYER, 33, overlay, volume]));
+        assert_eq!(twin(Slot::B, &main), layers(&[5, 6, 35, ARMS_LAYER, BODY_LAYER, 24, overlay, volume, markers]));
+        assert_eq!(twin(Slot::C, &main), layers(&[27, 32, 36, ARMS_LAYER, BODY_LAYER, 33, overlay, volume, markers]));
         // From any slot's twins to any other's, slot A giving the plain layers back.
         for from in Slot::ALL {
             for to in Slot::ALL {

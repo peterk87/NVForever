@@ -262,7 +262,7 @@ fn differing(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<(usize, usize, usize)> {
         .zip(b)
         .enumerate()
         .map(|(i, (a, b))| {
-            (i / 2, i % 2, a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count())
+            (i / 2, i % 2, a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| a != b).count())
         })
         .filter(|(_, _, n)| *n > 0)
         .collect()

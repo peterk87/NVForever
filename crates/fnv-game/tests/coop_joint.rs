@@ -85,7 +85,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.new_game();
     g
 }
@@ -143,7 +143,7 @@ fn the_host_offers_side_stages_to_guests_with_joint_on_and_keeps_presence() {
     let json = serde_json::to_string(&host.snapshot()).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let again = Game::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &back).unwrap();
+    let again = fnv_extender::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &back).unwrap();
     assert!(again.coop_presence.was_there(FormId(SIDE), 10, 77));
     // The debug console's view (`coop.presence`).
     let lines = again.coop_presence_lines(FormId(SIDE));
@@ -236,7 +236,7 @@ mod hand_over {
     use fnv_esm::raw::Subrecord;
     use fnv_esm::{LoadOrder, Plugin};
     use fnv_game::coop_joint::{ClaimedStage, REPLAY_SAY_DEPTH};
-    use fnv_game::game::{Game, GameConfig};
+    use fnv_game::game::GameConfig;
     use fnv_game::GameData;
     use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 
@@ -378,7 +378,7 @@ mod hand_over {
         let refs = RefTable::build(&lo, &schema);
         let data = GameData::build(&lo, &schema, table, &j, &refs);
         let world = World::new(&forms, &refs, SimConfig::default());
-        let mut own = Game::new(&data, world, GameConfig { strict: true, ..GameConfig::default() });
+        let mut own = fnv_extender::new_game(&data, world, GameConfig { strict: true, ..GameConfig::default() });
         own.new_game();
         assert!(!own.is_teammate(FormId(DOG_REF)));
         let stages = own.player.claims.stages.entry(FormId(DOGQ)).or_default();
@@ -438,7 +438,7 @@ fn a_guests_quest_sync_choice_filters_per_line_and_saves_with_its_character() {
     let json = serde_json::to_string(&saved).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let again = Game::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &back).unwrap();
+    let again = fnv_extender::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &back).unwrap();
     assert_eq!(again.player.quest_sync, guest.player.quest_sync);
     assert_eq!((again.player.quest_sync.on, again.player.quest_sync.mask()), (Some(false), bit(main)));
     // On to another host: the character carries it.

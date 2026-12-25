@@ -295,3 +295,99 @@ fn recording_phase4b_host_tracks_state_and_events() {
     assert_eq!(HandleKind::from_name("radio-station"), Some(HandleKind::RadioStation));
     assert_eq!(HandleKind::from_name("destructible"), Some(HandleKind::Destructible));
 }
+
+#[test]
+fn external_bridge_preflight_enforces_net_localhost_and_net_http() {
+    let ws_wasm = wat::parse_str(
+        r#"
+        (component
+          (import "nvforever:api/external-bridge@0.4.0" (instance
+            (export "ws-connect" (func (param "url" string) (result (result u64 (error string)))))))
+          (core module $guest
+            (memory (export "mem") 1)
+            (func (export "init") (result i32) i32.const 0)
+            (func (export "shutdown")))
+          (core instance $i (instantiate $guest))
+          (alias core export $i "mem" (core memory $mem))
+          (func (export "init") (result (result (error string)))
+            (canon lift (core func $i "init") (memory $mem)))
+          (func (export "on-shutdown") (canon lift (core func $i "shutdown"))))
+        "#,
+    )
+    .unwrap();
+
+    let telemetry_wasm = wat::parse_str(
+        r#"
+        (component
+          (import "nvforever:api/external-bridge@0.4.0" (instance
+            (export "telemetry-broadcast" (func (param "channel" string) (param "payload" (list u8)) (result (result (error string)))))))
+          (core module $guest
+            (memory (export "mem") 1)
+            (func (export "init") (result i32) i32.const 0)
+            (func (export "shutdown")))
+          (core instance $i (instantiate $guest))
+          (alias core export $i "mem" (core memory $mem))
+          (func (export "init") (result (result (error string)))
+            (canon lift (core func $i "init") (memory $mem)))
+          (func (export "on-shutdown") (canon lift (core func $i "shutdown"))))
+        "#,
+    )
+    .unwrap();
+
+    let make_manifest = |id: &str, perms: &str| {
+        Manifest::parse(&format!(
+            r#"
+id = "{id}"
+name = "External Bridge Preflight Test"
+version = "1.0.0"
+api = "0.4"
+component = "mod.wasm"
+authors = ["NVForever"]
+license = "MIT"
+description = "Preflight test"
+function-prefix = "ebt"
+permissions = [{perms}]
+"#
+        ))
+        .unwrap()
+    };
+
+    // Importing external-bridge with NEITHER token fails load at preflight (§6).
+    let mut h = super::tests::host();
+    let err = h
+        .load(&make_manifest("eb-none", ""), &ws_wasm)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("interface external-bridge requires permission net.localhost or net.http"),
+        "got: {err}"
+    );
+    assert!(!h.gameplay_active("eb-none"));
+
+    // Importing external-bridge HTTP/WS with ONLY net.localhost loads cleanly.
+    let mut h = super::tests::host();
+    h.load(&make_manifest("eb-local", r#""net.localhost""#), &ws_wasm)
+        .unwrap();
+    assert!(h.gameplay_active("eb-local"));
+
+    // Importing external-bridge HTTP/WS with ONLY net.http loads cleanly.
+    let mut h = super::tests::host();
+    h.load(&make_manifest("eb-http", r#""net.http""#), &ws_wasm)
+        .unwrap();
+    assert!(h.gameplay_active("eb-http"));
+
+    // Importing UDP telemetry-broadcast requires strictly net.localhost (net.http alone fails load).
+    let mut h = super::tests::host();
+    let err = h
+        .load(&make_manifest("eb-tel-http", r#""net.http""#), &telemetry_wasm)
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("interface external-bridge requires permission net.localhost"),
+        "got: {err}"
+    );
+    let mut h = super::tests::host();
+    h.load(&make_manifest("eb-tel-local", r#""net.localhost""#), &telemetry_wasm)
+        .unwrap();
+    assert!(h.gameplay_active("eb-tel-local"));
+}

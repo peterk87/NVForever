@@ -60,6 +60,10 @@ pub const ACTIVATE_REACH: f32 = 300.0;
 pub const REVIVE_REACH: f32 = 400.0;
 /// How far a guest may pick up a player's dropped item from (units) [design].
 pub const TAKE_REACH: f32 = 300.0;
+/// How far a guest may open a container or a dead body from, and keep taking from it
+/// (units) [design: a crosshair over a large container's middle or a body's far end, with
+/// room; the guest stands still in the menu].
+pub const LOOT_REACH: f32 = 500.0;
 /// The most mines a guest may have lying armed in the host's world at once; another thrown
 /// is refused until one is disarmed or goes off [design: a handful of mines is a play
 /// style, a field of hundreds is a flood].
@@ -99,6 +103,9 @@ pub mod why {
     pub const DROP_CELL: &str = "drop in another space";
     pub const TAKE_TARGET: &str = "take of no player's dropped item";
     pub const TAKE_REACH: &str = "take out of reach";
+    pub const LOOT_TARGET: &str = "shared loot of nothing lootable";
+    pub const LOOT_LOCKED: &str = "shared loot of a locked container";
+    pub const LOOT_REACH: &str = "shared loot out of reach";
     pub const DISARM_REACH: &str = "disarm out of reach";
     pub const LAY_SPACE: &str = "mine thrown in another space";
     pub const LAY_FORM: &str = "mine that is no mine projectile";
@@ -330,12 +337,30 @@ pub fn dropped(guest_space: Option<u32>, space: u32) -> Verdict {
 }
 
 /// A guest's pickup (`Loose::Took`): a player's dropped item lying in the guest's space
-/// within [`TAKE_REACH`]. One already taken is not loaded: the caller answers that with
-/// `Loose::Refused` before asking this.
-pub fn took(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
-    let t = w.thing(reference).filter(|t| t.player_drop).ok_or(why::TAKE_TARGET)?;
+/// within [`TAKE_REACH`], or, with shared loot on (`shared_loot`), any item of the world there.
+/// One already taken is not loaded: the caller answers that with `Loose::Refused` before
+/// asking this.
+pub fn took(w: &dyn HostWorld, g: &Guest, reference: u32, shared_loot: bool) -> Verdict {
+    let t = w.thing(reference).filter(|t| t.player_drop || (shared_loot && t.kind == ThingKind::Item)).ok_or(why::TAKE_TARGET)?;
     if !near(g, &t, TAKE_REACH) {
         return Err(why::TAKE_REACH);
+    }
+    Ok(())
+}
+
+/// A guest's open of a container or a dead body, and each request on it (shared loot,
+/// `nvf_coop::loot`): a loaded container that is not locked, or an actor that is dead
+/// (`dead`, the host's script world's word), in the guest's space within [`LOOT_REACH`].
+pub fn loot(w: &dyn HostWorld, g: &Guest, reference: u32, dead: bool) -> Verdict {
+    let t = w.thing(reference).ok_or(why::LOOT_TARGET)?;
+    match t.kind {
+        ThingKind::Container if t.locked => return Err(why::LOOT_LOCKED),
+        ThingKind::Container => {}
+        ThingKind::Actor if dead => {}
+        _ => return Err(why::LOOT_TARGET),
+    }
+    if !near(g, &t, LOOT_REACH) {
+        return Err(why::LOOT_REACH);
     }
     Ok(())
 }
@@ -861,16 +886,55 @@ mod tests {
     #[test]
     fn a_take_of_a_near_drop_passes_and_others_are_refused() {
         let w = world();
-        assert_eq!(took(&w, &guest(), DROP), Ok(()));
+        assert_eq!(took(&w, &guest(), DROP, false), Ok(()));
         // An item that is no player's drop, nothing loaded.
-        assert_eq!(took(&w, &guest(), CAN), Err(why::TAKE_TARGET));
-        assert_eq!(took(&w, &guest(), 0x999), Err(why::TAKE_TARGET));
+        assert_eq!(took(&w, &guest(), CAN, false), Err(why::TAKE_TARGET));
+        assert_eq!(took(&w, &guest(), 0x999, false), Err(why::TAKE_TARGET));
         let far = Guest { feet: [2000.0, 0.0, 0.0], ..guest() };
-        assert_eq!(took(&w, &far, DROP), Err(why::TAKE_REACH));
+        assert_eq!(took(&w, &far, DROP, false), Err(why::TAKE_REACH));
+    }
+
+    #[test]
+    fn with_shared_loot_a_take_of_any_near_item_of_the_world_passes() {
+        let w = world();
+        assert_eq!(took(&w, &guest(), CAN, true), Ok(()), "an item the plugins place");
+        assert_eq!(took(&w, &guest(), DROP, true), Ok(()), "a player's drop still");
+        // Not a thing one picks up, nor one that is not loaded.
+        for r in [NPC, DOOR, SAFE, TERMINAL, ROCK, BED, 0x999] {
+            assert_eq!(took(&w, &guest(), r, true), Err(why::TAKE_TARGET), "{r:#x}");
+        }
+        let far = Guest { feet: [2000.0, 0.0, 0.0], ..guest() };
+        assert_eq!(took(&w, &far, CAN, true), Err(why::TAKE_REACH));
+        assert_eq!(took(&w, &Guest { space: SPACE + 1, ..guest() }, CAN, true), Err(why::TAKE_REACH));
     }
 
     fn carried(reference: u32, pos: [f32; 3]) -> Carry {
         Carry { reference, pos, rot: [0.0; 3], done: false }
+    }
+
+    #[test]
+    fn a_guest_loots_only_an_unlocked_container_or_a_body_within_reach() {
+        let mut w = world();
+        let g = Guest { space: SPACE, feet: [0.0, 0.0, 0.0] };
+        w.things.insert(CAN, thing(ThingKind::Container, [100.0, 0.0, 0.0]));
+        assert_eq!(loot(&w, &g, CAN, false), Ok(()));
+        // A locked one: not until it is unlocked.
+        assert_eq!(loot(&w, &g, SAFE, false), Err(why::LOOT_LOCKED));
+        // A body, not a living NPC.
+        assert_eq!(loot(&w, &g, NPC, false), Err(why::LOOT_TARGET));
+        w.things.insert(NPC, thing(ThingKind::Actor, [200.0, 0.0, 0.0]));
+        assert_eq!(loot(&w, &g, NPC, true), Ok(()));
+        assert_eq!(loot(&w, &g, NPC, false), Err(why::LOOT_TARGET), "alive: no");
+        // Not a thing one loots, nor one that is not loaded.
+        for r in [DOOR, TERMINAL, ROCK, BED, DROP, 0x9999] {
+            assert_eq!(loot(&w, &g, r, true), Err(why::LOOT_TARGET), "{r:#x}");
+        }
+        // Reach and space.
+        w.things.insert(CAN, thing(ThingKind::Container, [LOOT_REACH + SLACK + 1.0, 0.0, 0.0]));
+        assert_eq!(loot(&w, &g, CAN, false), Err(why::LOOT_REACH));
+        w.things.insert(CAN, thing(ThingKind::Container, [LOOT_REACH + SLACK - 1.0, 0.0, 0.0]));
+        assert_eq!(loot(&w, &g, CAN, false), Ok(()));
+        assert_eq!(loot(&w, &Guest { space: SPACE + 1, ..g }, CAN, false), Err(why::LOOT_REACH));
     }
 
     #[test]

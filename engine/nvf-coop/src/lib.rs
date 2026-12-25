@@ -19,10 +19,13 @@
 //! `code` (address codes for LAN play) and `prefs` (the player's Co-op settings).
 
 pub mod action;
+pub mod acts;
 pub mod code;
 pub mod codemod_net;
 pub mod guard;
 pub mod item_use;
+pub mod join_error;
+pub mod loot;
 pub mod net;
 pub mod noise;
 pub mod online;

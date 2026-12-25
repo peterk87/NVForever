@@ -274,11 +274,13 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   from a sub menu to its parent, else out [hypothesis].
 - Scripts see menu 1055 while hacking and 1057 in the menu [documented: GECK wiki
   GetMenuTargetRef]. The world stands still.
+- A successful hack gives the XP of the terminal's difficulty class
+  (`iXPRewardHackComputer<class>`, the class by `iXPLevelHackComputer<class>`;
+  `terminal::xp`, awarded in `terminal::hacked`; experience.md §2). A lockout gives none.
 - Not built: a terminal whose script has an OnActivate block (20 terminals have a
   script) runs the block instead of opening; ShowHackingMiniGame; Lock / Unlock and
   GetLocked / GetLockLevel on terminals (they use the reference's lock data, which
-  terminals do not have); the hacking XP (`iXPRewardHackComputer*` are in the plugins);
-  the typing-out's sounds (the typing itself, §7); the Alternate Colors flag; saving which
+  terminals do not have); the typing-out's sounds (the typing itself, §7); the Alternate Colors flag; saving which
   terminals were hacked.
 - An image note (NOTE DATA 2 "Image") chosen from the menu shows its picture (XNAM, under
   `textures\`) on the screen instead of its name, as large as fits under the welcome text,

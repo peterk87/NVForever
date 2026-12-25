@@ -287,6 +287,23 @@ class GeneratorTests(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertTrue(generate_index.safe_script_path(path))
 
+    def test_refuses_the_launchers_own_file_names_in_a_package(self):
+        folder = self.root / "mods" / "script-mod"
+        folder.mkdir(parents=True)
+        for name in (".nvforever-source.json", ".NVForever-Source.SHA256"):
+            with self.subTest(name=name):
+                (folder / "codemod.toml").write_text(
+                    'id = "script-mod"\nname = "Script Mod"\nversion = "1.0.0"\napi = "0.2"\n'
+                    f'runtime = "luau"\nscripts = ["{name}/main.luau"]\n'
+                    'function-prefix = "Test_"\ndescription = "A script fixture"\n'
+                    'authors = ["Author"]\nlicense = "MIT"\npermissions = ["config"]\n',
+                    encoding="utf-8",
+                )
+                (folder / name).mkdir(exist_ok=True)
+                (folder / name / "main.luau").write_text("return\n", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Unsafe archive path"):
+                    self.generate("own-name")
+
     def test_each_release_is_one_kind(self):
         folder = self.mod()
         manifest = folder / "codemod.toml"

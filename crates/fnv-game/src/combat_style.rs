@@ -47,6 +47,9 @@ use crate::game::Game;
 use fnv_sim::FormId;
 use std::borrow::Cow;
 
+/// The weapon bare hands fight with, by its editor id (nvf-play `Combat::fists_id`).
+const FISTS: &str = "Fists";
+
 impl<'a> Game<'a> {
     /// The combat style `actor` fights with (module notes).
     pub fn combat_style(&self, actor: FormId) -> Option<Cow<'a, CombatStyleDef>> {
@@ -126,6 +129,46 @@ impl<'a> Game<'a> {
     pub fn combat_strength(&mut self, actor: FormId, dps: f64) -> crate::combat_group::Strength {
         let (health, _) = self.health_now_and_full(actor);
         crate::combat_group::Strength { health: effective_health(health, self.armour_rating(actor)), dps }
+    }
+
+    /// The weapon `actor` holds now and its condition, `None` with bare hands (the `Fists`
+    /// weapon too). Another co-op player's is the one its game told ([`Game::coop_weapons`]).
+    pub fn weapon_now(&self, actor: FormId) -> Option<(FormId, f32)> {
+        let held = if self.is_coop_actor(actor) {
+            self.coop_weapons.get(&actor).map(|&w| (w, 1.0))
+        } else {
+            let items = self.world.equipment(actor)?;
+            let w = items.into_iter().find(|&i| self.world.resolve_item(i).is_some_and(|it| it.kind == fnv_sim::forms::ItemKind::Weapon))?;
+            let condition = self.world.peek(actor).and_then(|s| s.inventory.as_ref()).and_then(|inv| inv.condition_in_use(w));
+            Some((w, condition.unwrap_or(1.0)))
+        };
+        held.filter(|&(w, _)| Some(w) != self.data.by_edid(FISTS))
+    }
+
+    /// `actor`'s combat strength at this moment, in a fight or not: its health now and what it
+    /// holds now ([`Game::weapon_now`], [`crate::rearm::dps`]), else a creature's own attack
+    /// or its bare hands ([`Game::bare_hands_dps`]) (#9893). Another co-op player's health is
+    /// what this world has for its actor.
+    pub fn strength_now(&mut self, actor: FormId) -> crate::combat_group::Strength {
+        let armed = self.weapon_now(actor).and_then(|(w, condition)| Some(f64::from(crate::rearm::dps(&*self.world.resolve_item(w)?, condition))));
+        let dps = match (armed, self.creature_attack(actor)) {
+            (Some(dps), _) => dps,
+            (None, Some((damage, _))) => damage / f64::from(crate::rearm::MELEE_STRIKE_SECONDS),
+            (None, None) => self.bare_hands_dps(actor),
+        };
+        self.combat_strength(actor, dps)
+    }
+
+    /// The damage per second of `actor`'s bare hands: the `Fists` weapon's, whose own damage
+    /// may be 0, with the actor's Unarmed Damage added to each blow as a hit does
+    /// (`fnv_combat::damage`) [hypothesis: that the original rates bare hands by what they
+    /// do was not measured]. For the flee checks and an NPC's alarms; a bare-handed player is
+    /// not rated for an alarm (`Game::raise_alarms`, #9893).
+    pub fn bare_hands_dps(&mut self, actor: FormId) -> f64 {
+        let fists = self.data.by_edid(FISTS).and_then(|f| self.world.resolve_item(f)).map(|it| (it.weapon_damage.unwrap_or(0.0).max(0.0), it.weapon_traits.map_or(1.0, |t| t.attack_mult)));
+        let (damage, speed) = fists.unwrap_or((0.0, 1.0));
+        let unarmed = actor_value(self, actor, crate::actor_values::UNARMED_DAMAGE).unwrap_or(0.0).max(0.0);
+        (f64::from(damage) + unarmed) * f64::from(speed.max(0.25) / crate::rearm::MELEE_STRIKE_SECONDS)
     }
 
     /// The longest time between two flee checks [documented: fCombatThreatRatioUpdateTime].

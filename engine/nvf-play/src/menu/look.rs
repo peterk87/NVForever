@@ -224,9 +224,11 @@ fn title_case(t: &str) -> String {
 }
 
 /// A row's text: the name, and the count when there is more than one [observed].
-/// ySI folders also show the count when they hold just one row [design].
-pub fn row_text(r: &Row) -> String {
-    if r.count > 1 || matches!(r.folder, Some(FolderRow::Open(Folder::Ysi(_)))) {
+/// ySI folders also show the count when they hold just one row [design]. With `suffix`
+/// false (`MenuModel::quantity_suffix`, the Command Extender's ToggleItemQuantitySuffix)
+/// the name alone [hypothesis: docs/spec-notes/ext-small.md, #9207].
+pub fn row_text(r: &Row, suffix: bool) -> String {
+    if suffix && (r.count > 1 || matches!(r.folder, Some(FolderRow::Open(Folder::Ysi(_))))) {
         format!("{} ({})", r.name, r.count)
     } else {
         r.name.clone()
@@ -353,7 +355,7 @@ pub fn first_shown(heights: &[f32], first: usize, selected: usize) -> usize {
 
 fn wrapped_row(m: &MenuModel, row: &Row, kit: &Kit, icon_advance: f32) -> (Vec<Line>, f32) {
     let wrap = (if matches!(m.mode, Mode::Barter(_)) { WRAP_BARTER } else { WRAP_CONTAINER }) - icon_advance;
-    let lines = kit.body.font.lines(&row_text(row), Some(wrap / kit.text_size));
+    let lines = kit.body.font.lines(&row_text(row, m.quantity_suffix), Some(wrap / kit.text_size));
     let height = (row_height(lines.len()) * kit.text_size).max(ROW_H);
     (lines, height)
 }
@@ -1043,8 +1045,9 @@ pub fn sharp_card_words(font: &Font, title: &str, w: f32, value: &str, scale: f3
 /// [owner's playtest list 7 item 25]. The hand-built drawing and the tiles
 /// (`crate::tiles::item_card`) both read these.
 pub fn item_figures(m: &MenuModel, r: &Row, info: Option<&Info>) -> Info {
-    let prices = m.trade.as_ref().map(|t| t.prices).unwrap_or_default();
-    let value = r.worth(&prices).map(|v| v.round() as i64);
+    // A trade's weapon with One111's value vector is worth the vector at its condition
+    // (`Trade::worth`, ext-one111.md §3.1).
+    let value = m.trade.as_ref().map_or_else(|| r.worth(&Default::default()), |t| t.worth(r)).map(|v| v.round() as i64);
     let condition = r.condition.filter(|_| matches!(r.kind, Some(ItemKind::Weapon | ItemKind::Armor)));
     let mut i = info.cloned().unwrap_or_else(|| Info { condition, ..Info::default() });
     i.weight = r.weight.filter(|w| *w > 0.0).map(|w| format!("{w:.2}"));

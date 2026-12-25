@@ -1257,9 +1257,12 @@ pub const SET_VEL_SECS: f32 = 0.5;
 pub fn set_vel(id: u32, axis: char, speed: f32, phys: Option<&mut crate::phys::PhysState>, knocks: Option<&mut Messages<crate::combat::Knockback>>) -> String {
     let who = FormId(id);
     let Some(p) = phys else { return "SetVel: no physics in this run".into() };
+    let Some(speed) = fnv_phys::clamp_char_axis(speed) else {
+        return "SetVel: speed must be finite".into();
+    };
     let i = match axis {
-        'X' => 0,
-        'Y' => 1,
+        'X' | 'x' => 0,
+        'Y' | 'y' => 1,
         _ => 2,
     };
     let ch = if id == FormId::PLAYER_REF.0 { p.player.as_mut() } else { p.npcs.get_mut(&id).map(|n| &mut n.ch) };
@@ -1835,7 +1838,7 @@ fn set_console_open(c: &mut Console, open: bool, held: bool, script: Option<&mut
         }
         c.batches = 0;
     } else if !c.held.is_empty() {
-        c.runs.extend(c.held.drain(..));
+        c.runs.append(&mut c.held);
     }
     let (key, event) = if open { ("itr:onconsoleopen", "ITR:OnConsoleOpen") } else { ("itr:onconsoleclose", "ITR:OnConsoleClose") };
     if let (Some(rt), Some(sim)) = (script.and_then(|s| s.rt.as_mut()).filter(|rt| rt.game.handled(key)), sim) {
@@ -2382,7 +2385,7 @@ fn replies(
     }
     let mut out = std::mem::take(&mut st.console_out);
     // What scripts asked of the engine through console commands (xNVSE's con_QuitGame,
-    // con_Save, … in `fnv_game::nvse_console`), taken as a console line's are.
+    // con_Save, … in `fnv_extender::nvse_console`), taken as a console line's are.
     if let Some(rt) = st.rt.as_mut().filter(|rt| !rt.game.console_requests.is_empty()) {
         out.push(ConsoleReply { requests: std::mem::take(&mut rt.game.console_requests), ..Default::default() });
     }
@@ -2574,8 +2577,9 @@ pub fn describe(id: u32, d: &PlayData, sim: &SimState, rt: Option<&mut Runtime>)
 /// exterior cell with no COCMarkerHeading, XMarker or door into it (FalloutNV's Novac,
 /// 0x0008434B [observed: `FalloutNV.esm`, #9268]) goes to its centre on the land or water
 /// there, as `cow` does ([`center_on`]; where the original puts the player then is
-/// [hypothesis]). Public for test aids that travel as the console would (nvforever's rtgi
-/// live updates).
+/// [hypothesis]). A spot outdoors far under the land is taken up to it ([`on_the_land`],
+/// #9615). Public for test aids that travel as the console would (nvforever's rtgi live
+/// updates).
 pub fn coc(sim: &SimState, d: &PlayData, name: &str) -> Result<(Travel, String), String> {
     let name = name.trim();
     if name.is_empty() {
@@ -2585,17 +2589,36 @@ pub fn coc(sim: &SimState, d: &PlayData, name: &str) -> Result<(Travel, String),
     let cell = refs.cell_edids.get(&name.to_ascii_lowercase()).copied().or_else(|| parse_form_id(name).filter(|c| refs.by_cell.contains_key(c))).ok_or_else(|| format!("No cell named {name}"))?;
     let world = refs.cell_world.get(&cell).map(|w| w.0);
     let (feet, heading_deg) = match crate::player::safe::cell_spot(refs, cell.0) {
-        Some(spot) => (spot.feet, spot.heading.to_degrees()),
+        Some(spot) => (world.map_or(spot.feet, |w| on_the_land(d, w, spot.feet, name)), spot.heading.to_degrees()),
         None => {
             let centre = world.and_then(|w| {
                 let g = refs.world_grid.get(&FormId(w))?.iter().find(|(_, &c)| c == cell).map(|(&g, _)| g)?;
-                Some(grid_centre(g, surface_z(d, w, g)?))
+                Some(grid_centre(g, surface_z(d, w, g, [CELL_CENTRE; 2])?))
             });
             (centre.ok_or_else(|| format!("{name} has no marker or door to arrive at"))?, 0.0)
         }
     };
     let t = Travel { world, interior: if world.is_some() { None } else { Some(cell.0) }, feet, heading_deg, pitch_deg: None };
     Ok((t, name.to_string()))
+}
+
+/// `feet`, a cell's own spot in `world`, taken straight up to the land or water there when
+/// it lies so far under the land that the fall-through rule would take the player standing
+/// on it for one who fell (`crate::player::FELL_THROUGH`). A cell's first XMarker need not
+/// be a place to stand: players were put at z -26000 in Goodsprings and Mojave Outpost, and
+/// the rule lifted them to the land at the same x, y [observed: player reports, #9615; that
+/// they came by `coc` is hypothesis]. They arrive there at once instead [design; where the
+/// original puts the player then is hypothesis].
+fn on_the_land(d: &PlayData, world: u32, feet: [f32; 3], name: &str) -> [f32; 3] {
+    let g = [feet[0], feet[1]].map(|v| (v / fnv_world::CELL_SIZE).floor());
+    let local = [feet[0] - g[0] * fnv_world::CELL_SIZE, feet[1] - g[1] * fnv_world::CELL_SIZE];
+    match surface_z(d, world, (g[0] as i32, g[1] as i32), local) {
+        Some(z) if feet[2] < z - crate::player::FELL_THROUGH => {
+            info!("console: coc {name}: the cell's spot ({:.0}, {:.0}, {:.0}) is far under the land: arriving on it, z {z:.0}", feet[0], feet[1], feet[2]);
+            [feet[0], feet[1], z]
+        }
+        _ => feet,
+    }
 }
 
 /// A worldspace by Editor ID (not case sensitive) or FormID.
@@ -2621,23 +2644,23 @@ fn center_on(d: &PlayData, world: u32, x: &str, y: &str) -> Result<(Travel, Stri
     let g = (grid(x)?, grid(y)?);
     let ws = d.index.worldspaces.get(&world).ok_or_else(|| format!("No worldspace {}", FormId(world)))?;
     let name = format!("{} ({}, {})", ws.edid.clone().unwrap_or_else(|| FormId(world).to_string()), g.0, g.1);
-    let z = surface_z(d, world, g).ok_or_else(|| format!("No exterior cell at {name}"))?;
+    let z = surface_z(d, world, g, [CELL_CENTRE; 2]).ok_or_else(|| format!("No exterior cell at {name}"))?;
     Ok((Travel { world: Some(world), interior: None, feet: grid_centre(g, z), heading_deg: 0.0, pitch_deg: None }, name))
 }
 
-/// The height the player arrives at in the centre of `world`'s exterior cell at grid
-/// square `g`: the landscape there (the run's surface, `crate::smooth_terrain::spec`, as
-/// the collision has it), else the worldspace's default land height, raised to the water
-/// surface where the cell has water [hypothesis: where the original puts the player is
-/// undocumented]. None when the worldspace itself has no cell there.
-fn surface_z(d: &PlayData, world: u32, g: (i32, i32)) -> Option<f32> {
+/// The height the player arrives at in `world`'s exterior cell at grid square `g`, `local`
+/// units (x, y) from its corner: the landscape there (the run's surface,
+/// `crate::smooth_terrain::spec`, as the collision has it), else the worldspace's default
+/// land height, raised to the water surface where the cell has water [hypothesis: where the
+/// original puts the player is undocumented]. None when the worldspace itself has no cell there.
+fn surface_z(d: &PlayData, world: u32, g: (i32, i32), local: [f32; 2]) -> Option<f32> {
     let ws = d.index.worldspaces.get(&world)?;
     // Only a cell the worldspace itself has: physics stands on a worldspace's own land,
     // not its parent's (`PhysState::set_world`).
     let cell = ws.grid.get(&g).and_then(|c| d.index.cells.get(c))?;
     let land = cell.land.and_then(|_| {
         let ids = fnv_world::land_surface::land_ids(g, |n| ws.grid.get(&n).and_then(|c| d.index.cells.get(c)).and_then(|c| c.land));
-        fnv_world::land_surface::load_surface(d.lo, d.schema, &ids, crate::smooth_terrain::spec())?.height_at(CELL_CENTRE, CELL_CENTRE)
+        fnv_world::land_surface::load_surface(d.lo, d.schema, &ids, crate::smooth_terrain::spec())?.height_at(local[0], local[1])
     });
     // A cell without landscape: the worldspace's default land height.
     let land = land.or(ws.default_land_height).unwrap_or(0.0);
@@ -3693,6 +3716,40 @@ mod tests {
     }
 
     #[test]
+    fn set_vel_rejects_non_finite_and_clamps_finite_knockback() {
+        let mut phys = PhysState::default();
+        let mut ch = phys.world.add_character(0x14, fnv_phys::CharacterParams::default(), [0.0; 3]);
+        ch.grounded = true;
+        phys.player = Some(ch);
+        let mut knocks = Messages::<crate::combat::Knockback>::default();
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let reply = set_vel(0x14, 'X', bad, Some(&mut phys), Some(&mut knocks));
+            assert_eq!(reply, "SetVel: speed must be finite");
+            let reply_z = set_vel(0x14, 'Z', bad, Some(&mut phys), Some(&mut knocks));
+            assert_eq!(reply_z, "SetVel: speed must be finite");
+        }
+        assert!(knocks.drain().next().is_none(), "non-finite SetVel must emit no knockback");
+        assert_eq!(phys.player.as_ref().unwrap().vertical_speed, 0.0);
+        assert!(phys.player.as_ref().unwrap().grounded);
+
+        // Huge finite X push is clamped to MAX_CHAR_SPEED and retains SET_VEL_SECS knockback.
+        let reply_x = set_vel(0x14, 'X', 90_000.0, Some(&mut phys), Some(&mut knocks));
+        assert!(reply_x.contains("5000 units/s"), "{reply_x}");
+        let pushed: Vec<_> = knocks.drain().collect();
+        assert_eq!(pushed.len(), 1);
+        assert_eq!(pushed[0].dir, [1.0, 0.0]);
+        assert_eq!(pushed[0].speed, fnv_phys::MAX_CHAR_SPEED);
+        assert_eq!(pushed[0].secs, SET_VEL_SECS);
+
+        // Huge finite Z is clamped to MAX_CHAR_SPEED and lifts off ground.
+        let reply_z = set_vel(0x14, 'Z', 90_000.0, Some(&mut phys), Some(&mut knocks));
+        assert!(reply_z.contains("5000 units/s"), "{reply_z}");
+        assert_eq!(phys.player.as_ref().unwrap().vertical_speed, fnv_phys::MAX_CHAR_SPEED);
+        assert!(!phys.player.as_ref().unwrap().grounded);
+    }
+
+    #[test]
     fn batch_files_are_found_in_the_first_folder_that_has_them() {
         let base = std::env::temp_dir().join(format!("nvf-bat-{}", std::process::id()));
         let (home, game) = (base.join("home"), base.join("game"));
@@ -3798,6 +3855,13 @@ mod tests {
         const NOVAC: u32 = 0x0008_434B;
         const DRY: u32 = 0x0008_434C;
         const ROOM: u32 = 0x0000_9100;
+        /// #9615: cells whose one XMarker lies far under the land, a little under it, over it.
+        const BURIED: u32 = 0x0008_434D;
+        const LOW: u32 = 0x0008_434E;
+        const HIGH: u32 = 0x0008_434F;
+        const BURIED_WET: u32 = 0x0008_4350;
+        /// An interior with a marker as deep.
+        const PIT: u32 = 0x0000_9101;
         static SCHEMA: LazyLock<fnv_esm::Schema> = LazyLock::new(|| {
             let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/fnv");
             fnv_esm::Schema::load_dir(root).unwrap()
@@ -3805,11 +3869,15 @@ mod tests {
         static LO: LazyLock<fnv_esm::LoadOrder<'static>> = LazyLock::new(|| fnv_esm::LoadOrder::new(&[]).unwrap());
         static INDEX: LazyLock<WorldIndex> = LazyLock::new(|| {
             let mut ix = WorldIndex::default();
-            let grid = [((5, -9), NOVAC), ((5, -10), DRY)].into();
+            let grid = [((5, -9), NOVAC), ((5, -10), DRY), ((-18, 0), BURIED), ((-17, 0), LOW), ((-16, 0), HIGH), ((-15, 0), BURIED_WET)].into();
             ix.worldspaces.insert(WORLD, Worldspace { form_id: WORLD, default_land_height: Some(-2048.0), default_water_height: Some(-100.0), grid, ..Default::default() });
             // Water over the default land (CELL DATA bit 1), at the cell's own height.
             ix.cells.insert(NOVAC, Cell { form_id: NOVAC, world: Some(WORLD), data_flags: 2, water_height: Some(-50.0), ..Default::default() });
             ix.cells.insert(DRY, Cell { form_id: DRY, world: Some(WORLD), ..Default::default() });
+            for id in [BURIED, LOW, HIGH] {
+                ix.cells.insert(id, Cell { form_id: id, world: Some(WORLD), ..Default::default() });
+            }
+            ix.cells.insert(BURIED_WET, Cell { form_id: BURIED_WET, world: Some(WORLD), data_flags: 2, water_height: Some(-50.0), ..Default::default() });
             ix.cells.insert(ROOM, Cell { form_id: ROOM, ..Default::default() });
             ix
         });
@@ -3827,12 +3895,26 @@ mod tests {
             packages: false,
         };
         let mut refs = fnv_sim::RefTable::default();
-        for (edid, cell) in [("novac", NOVAC), ("dry", DRY), ("room", ROOM)] {
+        for (edid, cell) in [("novac", NOVAC), ("dry", DRY), ("room", ROOM), ("buried", BURIED), ("low", LOW), ("high", HIGH), ("buriedwet", BURIED_WET), ("pit", PIT)] {
             refs.cell_edids.insert(edid.into(), FormId(cell));
         }
         refs.cell_world.insert(FormId(NOVAC), FormId(WORLD));
         refs.cell_world.insert(FormId(DRY), FormId(WORLD));
         refs.world_grid.insert(FormId(WORLD), [((5, -9), FormId(NOVAC)), ((5, -10), FormId(DRY))].into());
+        let markers = [
+            (0x9201, BURIED, [-69_798.0, 4024.0, -26_000.0]),
+            (0x9202, LOW, [-69_000.0, 4024.0, -2500.0]),
+            (0x9203, HIGH, [-65_000.0, 4024.0, 9000.0]),
+            (0x9204, BURIED_WET, [-61_000.0, 4024.0, -26_000.0]),
+            (0x9205, PIT, [1.0, 2.0, -26_000.0]),
+        ];
+        for (id, cell, pos) in markers {
+            if cell != PIT {
+                refs.cell_world.insert(FormId(cell), FormId(WORLD));
+            }
+            refs.by_cell.insert(FormId(cell), vec![FormId(id)]);
+            refs.refs.insert(FormId(id), fnv_sim::refs::PlacedRef { base: FormId(crate::player::safe::X_MARKER), cell: Some(FormId(cell)), pos, ..crate::sim::placed_ref(id) });
+        }
         let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
         let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(refs));
         let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
@@ -3847,6 +3929,17 @@ mod tests {
         // The fallback is the same spot `cow` picks.
         assert_eq!(center_on(&play, WORLD, "5", "-9").unwrap().0.feet, t.feet);
         assert_eq!(coc(&sim, &play, "room").unwrap_err(), "room has no marker or door to arrive at");
+
+        // #9615: a marker far under the land: on the land straight above it, where the
+        // fall-through rule leaves the player alone; one near the land or over it, and one
+        // indoors, is arrived at as it stands.
+        let feet = |name: &str| coc(&sim, &play, name).unwrap().0.feet;
+        assert_eq!(feet("buried"), [-69_798.0, 4024.0, -2048.0]);
+        assert_eq!(crate::player::fall_rule(feet("buried"), Some(-2048.0), Some(feet("buried"))), crate::player::FallRule::Stay);
+        assert_eq!(feet("buriedwet"), [-61_000.0, 4024.0, -50.0], "on the water over it");
+        assert_eq!(feet("low"), [-69_000.0, 4024.0, -2500.0]);
+        assert_eq!(feet("high"), [-65_000.0, 4024.0, 9000.0]);
+        assert_eq!(feet("pit"), [1.0, 2.0, -26_000.0]);
     }
 
     #[test]
@@ -4334,7 +4427,7 @@ mod tests {
             app.update();
             let mut state = app.world_mut().resource_mut::<ScriptState>();
             let game = &mut state.rt.as_mut().unwrap().game;
-            let value = fnv_game::nvse::call(game, &RunCtx::default(), "iskeypressed", None, &[XVal::Num(f64::from(code))]).unwrap().unwrap();
+            let value = fnv_extender::nvse::call(game, &RunCtx::default(), "iskeypressed", None, &[XVal::Num(f64::from(code))]).unwrap().unwrap();
             assert_eq!(value, XVal::Num(pressed));
             assert_eq!(game.ui_tree.get_float("HUDMainMenu/_Downs"), Some(downs));
         };

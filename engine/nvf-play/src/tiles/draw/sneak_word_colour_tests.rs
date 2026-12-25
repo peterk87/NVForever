@@ -41,6 +41,7 @@ fn texts(sneak: Sneak) -> Texts {
         sneak_warning: sneak.warning(),
         prompt_key: None,
         prompt_verb: None,
+        target_crime: false,
         frame: Default::default(),
     }
 }

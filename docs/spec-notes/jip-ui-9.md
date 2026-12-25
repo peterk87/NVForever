@@ -7,7 +7,7 @@ the NIF block values (material properties; translation and rotation into script
 variables). The owner's mod lists call ToggleHUDCursor (20 calls) and
 SetMaterialPropertyValue (21) most of what JIP had left (xnvse-remaining.md §3).
 
-Game side: `crates/fnv-game/src/nvse_jip9.rs` (the switches, `Jip9State`) and
+Game side: `crates/fnv-extender/src/nvse_jip9.rs` (the switches, `Jip9State`) and
 `crates/fnv-game/src/nif_blocks.rs` (the NIF block values, on the scene mirror). Engine
 side: `engine/nvf-play/src/script_switches.rs` (the switches reach the controls, the
 engine tells the cursor, the window, the volumes and the health bar's actor) and

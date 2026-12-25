@@ -50,6 +50,37 @@ impl Plugin for MeshAssetSyncPlugin {
     }
 }
 
+/// The frame's modified meshes for [`mark_3d_meshes_as_changed_indexed`], each once
+/// (`modified`), and the profile's buffers (#7556): the frame's raw `Modified` ids and
+/// the set's side of the comparison. All reused frame to frame.
+#[derive(Default)]
+struct ModifiedMeshes {
+    modified: Vec<AssetId<Mesh>>,
+    raw: Vec<AssetId<Mesh>>,
+    seen: bevy::platform::collections::HashSet<AssetId<Mesh>>,
+    order: Vec<AssetId<Mesh>>,
+}
+
+/// The few meshes compared one by one before a frame's list is sorted instead.
+const FEW_MESHES: usize = 8;
+
+/// `id` was modified: kept once while a few assets change repeatedly; with many distinct
+/// ones [`settle`] takes the repeats out in one go.
+fn note(modified: &mut Vec<AssetId<Mesh>>, id: AssetId<Mesh>) {
+    if modified.len() >= FEW_MESHES || !modified.contains(&id) {
+        modified.push(id);
+    }
+}
+
+/// Each mesh once. Every entity has just one mesh and the `set_changed` writes use a single
+/// tick, so the order does not matter.
+fn settle(modified: &mut Vec<AssetId<Mesh>>) {
+    if modified.len() > FEW_MESHES {
+        modified.sort_unstable();
+        modified.dedup();
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn mark_3d_meshes_as_changed_indexed(
     mut queries: ParamSet<(
@@ -60,8 +91,9 @@ fn mark_3d_meshes_as_changed_indexed(
     mut removed: RemovedComponents<Mesh3d>,
     mut mesh_events: MessageReader<AssetEvent<Mesh>>,
     mut index: ResMut<NvfMeshOwners>,
-    mut modified: Local<Vec<AssetId<Mesh>>>,
+    mut ids: Local<ModifiedMeshes>,
     mut stale: Local<Vec<Entity>>,
+    mut counts: Option<ResMut<crate::profile::MeshSyncCounts>>,
 ) {
     // Publish this snapshot even if no handles changed. No ordering edge
     // to visibility is necessary. The reader falls back on a stale tick.
@@ -81,23 +113,47 @@ fn mark_3d_meshes_as_changed_indexed(
         });
     }
 
+    let ModifiedMeshes { modified, raw, seen, order } = &mut *ids;
     modified.clear();
-    for event in mesh_events.read() {
-        if let AssetEvent::Modified { id } = event {
-            // Maintain uniqueness directly when a few assets change
-            // repeatedly. Switch to a batch sort for many distinct IDs.
-            if modified.len() >= 8 || !modified.contains(id) {
-                modified.push(*id);
+    let mut events = 0;
+    // The profile times the same de-duplication with a set beside the list (#7556): both
+    // over the same raw `Modified` ids, with reused buffers, so the two times compare.
+    let timed = if counts.is_some() {
+        raw.clear();
+        raw.extend(mesh_events.read().filter_map(|e| match e {
+            AssetEvent::Modified { id } => Some(*id),
+            _ => None,
+        }));
+        events = raw.len();
+        let t = std::time::Instant::now();
+        for id in raw.iter() {
+            note(modified, *id);
+        }
+        settle(modified);
+        let list = t.elapsed().as_secs_f64();
+        let t = std::time::Instant::now();
+        seen.clear();
+        order.clear();
+        for id in raw.iter() {
+            if seen.insert(*id) {
+                order.push(*id);
             }
         }
-    }
-    // Every entity has just one mesh. These set_changed writes use a
-    // single tick. De-duplicate IDs once, including large batch edits.
-    if modified.len() > 8 {
-        modified.sort_unstable();
-        modified.dedup();
-    }
+        std::hint::black_box(&*order);
+        Some((list, t.elapsed().as_secs_f64()))
+    } else {
+        for event in mesh_events.read() {
+            if let AssetEvent::Modified { id } = event {
+                note(modified, *id);
+            }
+        }
+        settle(modified);
+        None
+    };
     if modified.is_empty() {
+        if let (Some(c), Some((list, set))) = (counts.as_deref_mut(), timed) {
+            c.frame(events, 0, 0, list, set);
+        }
         return;
     }
 
@@ -116,6 +172,10 @@ fn mark_3d_meshes_as_changed_indexed(
     }
     for entity in stale.drain(..) {
         index.remove(entity);
+    }
+    if let (Some(c), Some((list, set))) = (counts.as_deref_mut(), timed) {
+        let marked = modified.iter().filter_map(|m| index.by_mesh.get(m)).map(Vec::len).sum();
+        c.frame(events, modified.len(), marked, list, set);
     }
 }
 

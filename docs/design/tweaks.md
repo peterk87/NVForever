@@ -40,7 +40,7 @@ settings (2026-11-08, #1891).
   the experience multiplier in `experience::award`, power armour training in the
   frame's `set_power_armor_training`. Not saved with a game: settings.
 - `nvf_play::tweaks::TweakSettings`: every value, with the game's part inside; the engine's
-  modules read the rest (the karma messages in `crime`, the crippled-leg and Nuka-Cola
+  modules read the rest (the karma messages in `crime`, the crippled-leg and bottle
   travel refusals in `pipboy::data::travel`, the quest lines in `quest_messages::Hidden`, the XP meter).
   `sync` hands the game's part to the running game each frame, as the difficulty is
   handed over, and pushes the quest-line choices into `QuestMessages`.
@@ -514,7 +514,7 @@ unless the player binds them, so nothing changes until then.
 | No Companion Item Damage | `bNoCompanionItemDamage` | `combat::wear_weapon` returns before any wear for a teammate (armour wears only on the player in NVForever) |
 | Weapon Mods Need the Skill | `bWeaponModdingSkillRequirement` | `pipboy::item_mod::keys` refuses to open the mod list when the player's skill (`WeaponStats::skill`) is under `skill_req` |
 | Planting Grenades Needs the Skill | `bPlantingLiveGrenadesRequiresWeaponSkill` | `pickpocket` (engine): under the explosive's skill requirement it is placed but does not go live |
-| Fast Travel Costs a Nuka-Cola | `bFastTravelCostsSpecialNukaBottles` | `pipboy::data::travel`: `Refusal::NoBottle` (our words) without one of `TRAVEL_BOTTLES` (`MS05NukaColaQtm`, `NVNukaColaQuartz`, `NVNukaColaVictory`: Quantum `ALCH 000284F9`, Quartz `000E2F6D`, Victory `000E2F6C` [observed: FalloutNV.esm, the ALCH records' EDID as #9264's scan of the official masters read them]); `go` takes one |
+| Fast Travel Costs a Bottle | `bFastTravelCostsSpecialNukaBottles` | `pipboy::data::travel`: `Refusal::NoBottle` (our words around the records' own names, `bottle_refusal`) without one of `TRAVEL_BOTTLES` (`MS05NukaColaQtm`, `NVNukaColaQuartz`, `NVNukaColaVictory`: `ALCH 000284F9`, `000E2F6D`, `000E2F6C` [observed: FalloutNV.esm, the ALCH records' EDID as #9264's scan of the official masters read them]); `go` takes one |
 | Jump Swims Upwards | `bJumpSwimsUpwards` | `player`: Jump held (`JUMP_HELD`) raises the swim velocity's upward part to the walking stroke's speed; `fSpeedScale` and `bSwimUpWhileAutowalking` not offered |
 | Armour Causes Sinking | `bArmorCausesSinking` | `combat::stat_speed` puts a sinking speed by `worn_armor_class` in `StatSpeed`'s third number (heavy 60, medium 25 units/s, ours); the swim step takes it off the upward part |
 | Remember Bobby Pin Wear | `bRememberBobbyPinHealth` | `fnv_game::game::RefExtra::pin_health` on the player (saved), written each lockpicking step and read by the next `Picking` |
@@ -667,7 +667,7 @@ unless the player binds them, so nothing changes until then.
 | Character Radiation | `bCharacterRadiation` | `Game::tick_actor_radiation` (after the player's `tick_radiation`) shifts each actor's Rads; `actor_radiation_stage` keeps its stage spell. The switches: `Tweaks::character_radiation`, `character_radiation_stages` |
 | Kill Camera Outside V.A.T.S., Focuses on the Hit Location | `bUseHitLocationInCinematicKillcams` | `combat::PLAYER_KILLS` (non-VATS player kills, `hit_actor`); `kill_cam::update` builds an outside-VATS shot with `VATS_ACTION_KILL_CAM` (18) so `pick_camera_path` routes to `*KC` paths via `GetVATSValue(6, 18)`, applying `fKillCameraCooldown` only when a camera actually plays [design: #6910]; `part_rise` sets `Show::focus`. The switches: `TweakSettings::kill_cam_outside_vats`, `kill_cam_hit_location` |
 | (already so) | `bReloadSoundsAffectedByTimescale` | `audio_out::SoundSpeed` (from `script::time_multiplier`) sets the speed of every slowed category's sound, the `Sound:` keys of reload clips among them (`anim_sounds::sound_heard`) |
-| Region Name on the HUD | `bHUDShowRegionNames` | `fnv_game::nvse_jg5::player_region_name` (the player's cell's XCLR regions, the first with an RDMP map name, outdoors); `hud::place_name` draws it over the compass, kept per cell. The switch: `TweakSettings::hud_region_names` |
+| Region Name on the HUD | `bHUDShowRegionNames` | `fnv_extender::nvse_jg5::player_region_name` (the player's cell's XCLR regions, the first with an RDMP map name, outdoors); `hud::place_name` draws it over the compass, kept per cell. The switch: `TweakSettings::hud_region_names` |
 | Move While the Pip-Boy Comes Up | `bMoveDuringOpenPipboyAnim` | `menu::open_menus` does not enter `PlayState::Menu` for the inventory; `menu::keep_menu_state` enters it once the Pip-Boy's phase is past Raising (at most 3 frames waiting for it to start). The switch: `TweakSettings::move_during_pipboy_raise` |
 | Reallocate Skill Points on Level-Up | `bReallocateSkillPointsOnLevelup` | `SkillSheet::earlier` from `PlayerState::skill_points`; `SkillSheet::can_lower` lets `spent` go below 0 within it; `apply` takes the negative gains off `skill_points`. The switch: `Tweaks::reallocate_skill_points` |
 | World Borders: Warning Only | `bDisableRegionBordersKeepMessage` | `RegionDef::border` (header flag 0x40); `Game::past_border`, `border_message` (`fnv_game::borders`); `nvf_play::borders::keep_inside` puts the player back or, with the switch, only warns. The switch: `TweakSettings::region_borders_message_only` |
@@ -748,7 +748,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bExplosionsDontPushTakeableItems` | done |  |  | Explosions Leave Items Be |
 | `bExtendLockpickSpotRange` | done |  |  | already so: the sweet spot can sit anywhere on the half circle |
 | `bFallDeathsCauseDismemberment` | done |  |  | Deadly Falls Take the Legs (both legs, the part's own fate) |
-| `bFastTravelCostsSpecialNukaBottles` | done |  | 3 | Fast Travel Costs a Nuka-Cola (Quantum, Quartz or Victory by editor ID; our refusal words; the item messages not shown) |
+| `bFastTravelCostsSpecialNukaBottles` | done |  | 3 | Fast Travel Costs a Bottle (three ALCH records by editor ID; our refusal words around their names; the item messages not shown) |
 | `bFastTravelOverencumbered` | done |  |  | Fast Travel Encumbered |
 | `bForceLockpickNoBreakLock` | done |  | 3 | Forcing Breaks the Pin, Not the Lock (the sub-options not offered; our status words) |
 | `bFreeWildWasteland` | done |  |  | Free Wild Wasteland (editor ID WildWasteland, a trait on offer) |

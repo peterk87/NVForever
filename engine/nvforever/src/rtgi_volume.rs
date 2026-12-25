@@ -16,6 +16,7 @@
 //! in [`gpu`], the only code that makes one of its GPU objects or changes the component. A request
 //! of a volume solved on the GPU as a room is entered comes from [`entry`], behind its own aid.
 
+use fnv_extender::traits::*;
 use bevy::asset::{load_internal_asset, uuid_handle};
 use bevy::pbr::{NVF_RTGI_VIEW_BIND_GROUPS, NVF_RT_EFFECTS_VIEW_BIND_GROUPS, NVF_VIEW_BIND_GROUPS};
 use bevy::prelude::*;

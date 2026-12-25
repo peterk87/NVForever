@@ -40,6 +40,8 @@ import bevy_render::globals::Globals;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::pbr_functions::{alpha_discard, apply_pbr_lighting, main_pass_post_lighting_processing};
 @if(!PREPASS_PIPELINE && VISIBILITY_RANGE_DITHER) import bevy_pbr::render::pbr_functions::visibility_range_dither;
 @if(PREPASS_PIPELINE && MOTION_VECTOR_PREPASS) import bevy_pbr::prepass::bindings::previous_view_uniforms;
+// NVForever surface buffer, the general writer's encoding (#8634).
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_FOLIAGE};
 // The prepass view bind group holds the globals at binding 1 (the main pass at 11).
 @if(PREPASS_PIPELINE) @group(0) @binding(1) var<uniform> globals: Globals;
 
@@ -292,6 +294,14 @@ fn fragment(
     }
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr_input);
+    // [design, #8634] NVForever surface buffer, the general writer (nvf_assets
+    // surface_buffer.wesl): the normal and perceptual roughness the call above lit with, mark 0, W
+    // 0; foliage (this fragment serves leaf cards and billboards alone; the bark is drawn by
+    // Bevy's own material).
+    @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) {
+        out.nvf_surface_0 = nvf_surface_0(pbr_input.N, pbr_input.material.perceptual_roughness, MARK_NONE);
+        out.nvf_surface_1 = nvf_surface_1(vec3(0.0), KIND_FOLIAGE);
+    }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     @if(!PREPASS_PIPELINE && SOFT_EDGES) out.color.a = edge;
     return out;

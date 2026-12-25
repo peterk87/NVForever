@@ -78,7 +78,7 @@ hence roots plus the start graph. `fnvtool coop questlines` prints the table for
 | Companions: Boone, Cass, Arcade, Veronica, Rex, ED-E | VMS53, VCassCompanion + VMS29a, VMS54, VMS49, VMS24, vDialogueEDE | One for My Baby, Heartache by the Number and Birds of a Feather, For Auld Lang Syne, I Could Make You Care, Nothin' But a Hound Dog, ED-E My Love. |
 
 The names and editor IDs are [observed] (the masters' FULL and EDID). Which quest belongs to
-which faction or companion is [hypothesis: from the Fallout Wiki's quest pages], to check
+which faction or companion is [hypothesis], to check
 with `fnvtool coop questlines`; editing a row of `coop_questlines::LINES` is the whole change.
 Raul and Lily have no quest record of their own named in the masters (their quests live in
 `VDialogueRaul` / `vDialogueLily`, dialogue holders), so they have no line yet. Quests in
@@ -172,10 +172,20 @@ quest. The guest compares each quest entry of the story pages (`StoryEntry::Ques
 had: the first shown objective gives "Quest added" and its objective, later changes give the
 objective lines. Quest completed / failed keep their own message (`Progress::QuestEnded`, sat-out
 lines excepted, §3). The quests heard before the story's first quest entry has come back unchanged twice (from its first return to its second is one full round of the host's pages, however long; the first may be a changed entry the host sent ahead of its round) are the host's old log and say nothing (`Shared::hear`); a host with no quest settles on its first entry coming back twice; the host's active quest keeps its own faster path (`QuestView`) and a memory of the lines shown (`story::untold`) keeps the two paths from
-telling one line twice. No wire change. Code: `engine/nvforever/src/coop/story.rs`.
+telling one line twice. Code: `engine/nvforever/src/coop/story.rs`.
 A quest that ends or starts over (earlier stage, objectives gone) has its told lines forgotten, so
 a restart is told again. When a quest's last objective and its end come in one page, a quest that
 is not the host's active one shows only "Quest completed" [design].
+
+[design] DATA > Quests labels shared host quests as completed or failed. The host's
+active quest still drives tracking. Story pages carry the host's evaluated target
+slots with reference cells and positions, and clear slots that go away. The compass
+and both Pip-Boy maps route from the guest's location. Completed objectives lose
+their markers. Story entry tag 4 is declared as required wire feature 8120 revision 1
+in `engine/nvf-coop/features/quest-log-gaps.wire`, so builds with and without it refuse
+each other cleanly at join. In a two-game check,
+move a target through a load door and complete its objective. Check the compass,
+both maps and journal, including completed and failed quests on a late join.
 
 ## 8. Party mode: everyone is a party, not guests of the host
 
@@ -289,10 +299,18 @@ the line, and the host runs a guest's lines. So they are not offered to a guest 
 (`Game::party_host_only`), and a pick of one is refused; Trade, Caravan and chips stay the guest's own.
 Running them on the guest's game is a follow-up.
 
-**Known gap** [design, a first step]: a result script's change to the guest's karma, reputations or perks
-(AddPerk, ModReputation and the like) is made on the stand-in character and is put back with the swap, so it is
-lost: it reaches neither the host's character nor the guest's. Items, stages and XP are carried as above. Carrying
-the change back to the guest (a diff of reputations and perks after the script, in the reply) is a follow-up.
+**Karma, reputations and perks a result script changes** [design] (#8660) are changed on the stand-in character;
+the host's own come back with the swap and the change goes to the guest (`Msg::Traits`, after the reply), whose game
+makes it (`Game::party_apply_traits`). With Shared faction standing on, a reputation change is made on the host's
+standing instead. A companion perk goes to the host (`coop-shared-progress.md` §4.1). A perk counts as the host's story
+and is taken back when the guest leaves, unless its claimed stages keep it.
+
+**Never twice** [design]: karma and perks from a quest stage's script, or from the line that set a stage, are sent
+with that source (`coop_joint::Source`). The guest marks them in its claim ledger (`ClaimLedger::live`, saved with the
+character), and the replay of that source in its own world leaves them out, once. An award that arrives after the replay
+gave it is dropped, once (`ClaimLedger::paid`). Karma and perks with no source are never left out. Reputation needs no
+mark: a guest's own save takes none of it live, only from the replay. Karma changed as an actor value (not `RewardKarma`)
+is sent without a source.
 
 **Known gap** [design, a first step]: the host checks a key item against the item list the guest sends
 (`Msg::Items`), which it cannot verify, so a guest that lies about its items can be offered a line it should not

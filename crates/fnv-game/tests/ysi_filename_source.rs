@@ -1,6 +1,7 @@
 //! Synthetic ySI configuration/source/inventory/UI consumers, no original files.
 //! Own process and lock: the existing file-reader roots are process-wide.
 mod common;
+use fnv_extender::traits::*;
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::{
@@ -147,7 +148,7 @@ fn fixture_with_item_flags(flags: u32) -> Fixture {
     Fixture { data, forms, refs }
 }
 fn game(f: &Fixture) -> Game<'_> {
-    let mut g = Game::new(
+    let mut g = fnv_extender::new_game(
         &f.data,
         World::new(&f.forms, &f.refs, SimConfig::default()),
         GameConfig {
@@ -433,7 +434,7 @@ fn game_restore_reloads_the_config_snapshot_without_saving_provider_cache() {
         "mapped session snapshot stays stable"
     );
     let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-    let mut restored = Game::restore(
+    let mut restored = fnv_extender::restore(
         &f.data,
         world,
         GameConfig {
@@ -587,7 +588,7 @@ fn quest_item_filename_uses_authored_and_saved_world_flags_through_real_source_a
             serde_json::from_slice(&serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap())
                 .unwrap();
         let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
-        let mut back = Game::restore(&f.data, world, g.cfg, &saved).unwrap();
+        let mut back = fnv_extender::restore(&f.data, world, g.cfg, &saved).unwrap();
         assert_eq!(
             success(
                 &mut back,

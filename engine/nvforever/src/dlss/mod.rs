@@ -85,8 +85,8 @@
 //!   the session near a full GPU). Any other
 //!   failure: the common spatial fallback draws that frame and the history is invalidated;
 //!   [`FAILED_FRAMES`] frames running without DLSS's output and DLSS is unavailable for the
-//!   session ([`session_state`]): the status then draws the camera natively. FSR's frame
-//!   generation never runs on a DLSS camera (`frame_gen::usable` asks for FSR drawing).
+//!   session ([`session_state`]): the status then draws the camera natively. FSR 3.1 frame
+//!   generation also runs on a DLSS camera when DLSS-G is unloaded (`frame_gen::usable`).
 //! - **Output proof** (`evaluate.rs` `OutputProof`): `slEvaluateFeature` answers `eOk` even
 //!   when NGX's evaluate failed (Streamline's DLSS plugin ignores NGX's result [documented:
 //!   `src/dlssEntry.cpp:738`]), so a call that worked is not output. Once per generation of

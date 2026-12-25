@@ -1498,7 +1498,7 @@ pub(crate) mod gpu {
             if let Some(f) = desc.fragment.as_mut() {
                 f.shader_defs.push(LV_DEF.into());
             }
-            cx.cache.queue_render_pipeline(desc)
+            cx.cache.queue_render_pipeline(crate::medium::with_sky_depth_cull(desc))
         });
         if nvf_assets::authored::physical_pbr() {
             let aerial_layout = crate::physical_aerial::cloud_aerial_layout();
@@ -1509,7 +1509,7 @@ pub(crate) mod gpu {
                 if let Some(f) = desc.fragment.as_mut() {
                     f.shader_defs.push(LV_DEF.into());
                 }
-                cx.cache.queue_render_pipeline(crate::medium::with_aerial_trace(desc, &aerial_layout))
+                cx.cache.queue_render_pipeline(crate::medium::with_sky_depth_cull(crate::medium::with_aerial_trace(desc, &aerial_layout)))
             });
         }
         let taps = lv_near_taps(clouds, cfg.taps);

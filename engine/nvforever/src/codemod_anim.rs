@@ -143,6 +143,7 @@ pub struct AttachPropRequest {
     /// The owning mod's id: whose registered package root the mesh is read from.
     pub mod_id: String,
     pub target_ref: FormId,
+    pub first_person: bool,
     pub bone_name: String,
     pub mesh_asset: String,
     pub local_transform: Transform,
@@ -157,6 +158,7 @@ pub struct AttachedProp {
     /// The owning mod's id (its package root holds `mesh_asset`).
     pub mod_id: String,
     pub target_ref: FormId,
+    pub first_person: bool,
     pub bone_name: String,
     pub mesh_asset: String,
     pub local_transform: Transform,
@@ -309,6 +311,7 @@ impl CodemodAnimState {
                 owner: req.owner,
                 mod_id: req.mod_id,
                 target_ref: req.target_ref,
+                first_person: req.first_person,
                 bone_name: req.bone_name,
                 mesh_asset: req.mesh_asset,
                 local_transform: req.local_transform,
@@ -587,7 +590,12 @@ fn sync_codemod_props(
     let CodemodAnimState { props, prop_meshes, .. } = state;
     for prop in props.values_mut() {
         let Some((rig_entity, rig, is_player_third)) =
-            resolve_live_rig(prop.target_ref, rigs, player_body)
+            (if prop.first_person {
+                player_body.filter(|b| b.first_person_drawn())
+                    .and_then(|b| b.script_rig(true)).map(|(e, r)| (e, r, false))
+            } else {
+                resolve_live_rig(prop.target_ref, rigs, player_body)
+            })
         else {
             if let Some(old_root) = prop.spawned_root.take() {
                 if let Ok(mut ec) = commands.get_entity(old_root) {
@@ -599,7 +607,18 @@ fn sync_codemod_props(
         };
 
         let bone_idx = resolve_bone_index(&rig.skel, &prop.bone_name);
-        let Some(&bone_entity) = rig.nodes.get(bone_idx) else {
+        let mount = if prop.first_person {
+            player_body.and_then(|b| b.first_person_mount(&prop.bone_name))
+                .or_else(|| rig.skel.names.get(bone_idx)?.as_ref()?.eq_ignore_ascii_case(&prop.bone_name)
+                    .then(|| rig.nodes.get(bone_idx).copied()).flatten())
+        } else {
+            rig.nodes.get(bone_idx).copied()
+        };
+        let Some(bone_entity) = mount else {
+            if let Some(old) = prop.spawned_root.take() {
+                commands.entity(old).try_despawn();
+            }
+            prop.bound_rig = None;
             continue;
         };
 
@@ -649,6 +668,26 @@ fn sync_codemod_props(
                     commands.entity(e).insert((layer.clone(), PlayerThirdLayer));
                 }
             }
+        }
+
+        if prop.first_person {
+            // [design] The rig and loose shapes both spawn deferred. Apply the
+            // arm depth policy to their private copies, leaving shared assets alone.
+            commands.queue(move |world: &mut World| {
+                use nvf_assets::nif_material::NifMaterial;
+                for e in drawn {
+                    let Some(handle) = world.get::<MeshMaterial3d<NifMaterial>>(e).map(|m| m.0.clone()) else {
+                        continue;
+                    };
+                    let copy = crate::player_body::arms_material(
+                        &mut world.resource_mut::<Assets<NifMaterial>>(), &handle,
+                    );
+                    world.entity_mut(e).insert((
+                        MeshMaterial3d(copy),
+                        bevy::camera::visibility::RenderLayers::layer(crate::sky::ARMS_LAYER),
+                    ));
+                }
+            });
         }
 
         prop.bound_rig = Some((rig_entity, bone_entity));
@@ -824,6 +863,7 @@ pub fn sync_phase2b_anim_bridge(
                     owner,
                     token,
                     target,
+                    first_person,
                     bone_name,
                     mesh_asset,
                     local_transform,
@@ -844,6 +884,7 @@ pub fn sync_phase2b_anim_bridge(
                         owner: okey,
                         mod_id: owner.mod_id.to_string(),
                         target_ref: FormId(target),
+                        first_person,
                         bone_name,
                         mesh_asset,
                         local_transform: tf,
@@ -1076,6 +1117,7 @@ pub(crate) mod tests {
             .world_mut()
             .resource_mut::<CodemodAnimState>()
             .attach_prop_to_bone(AttachPropRequest {
+                first_person: false,
                 owner: "web_mod".into(),
                 mod_id: "web_mod".into(),
                 target_ref: FormId(0x14),
@@ -1230,6 +1272,7 @@ pub(crate) mod tests {
         app.world_mut()
             .resource_mut::<CodemodAnimState>()
             .attach_prop_to_bone(AttachPropRequest {
+                first_person: false,
                 owner: "prop_mod#1".into(),
                 mod_id: "prop_mod".into(),
                 target_ref: FormId(0x14),
@@ -1546,6 +1589,7 @@ pub(crate) mod tests {
             }));
             // Invalid empty bone name -> `attach_prop_to_bone` returns Err -> must report finished handle.
             bridge.apply_action(Phase2bAction::Command(Phase2bCommand::AttachPropToBone {
+                first_person: false,
                 owner: owner.clone(),
                 token: tok_prop,
                 target: 0x14,

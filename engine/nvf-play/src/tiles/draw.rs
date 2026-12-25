@@ -757,7 +757,7 @@ pub enum Look {
     /// At the font's own size, whatever the tile's `zoom` ([`layout::Text::zoom`]), times
     /// `scale`: 1.0 unless the engine marked the tile for zoom scaling
     /// (`layout::text_scale`, marked mod tiles only).
-    Text { string: String, font: u8, wrap: Option<f64>, alignment: Alignment, scale: f32 },
+    Text { string: String, font: u8, wrap: Option<f64>, alignment: Alignment, scale: f32, fallback_halo: bool },
     /// A `nif` tile's model, playing its `animation` (`super::model`), with the whole menu
     /// drawn only. Where it stands in its sequence is read by `super::model::animate`, so
     /// the piece stays the same as it plays.
@@ -903,7 +903,7 @@ pub fn text_lines(font: &Font, number: u8, string: &str, wrap: Option<f64>, alig
 /// ([`text_base`]); none for a piece that is not a text.
 pub fn piece_lines(piece: &Piece, font: &Font) -> Vec<(fnv_font::Line, f32, f32)> {
     match &piece.look {
-        Look::Text { string, font: number, wrap, alignment, scale } => {
+        Look::Text { string, font: number, wrap, alignment, scale, .. } => {
             if !scale.is_finite() || *scale <= 0.0 {
                 return Vec::new();
             }
@@ -1034,6 +1034,8 @@ pub(super) fn base_colour(ui: &Ui, id: TileId, own: [f32; 3]) -> [f32; 3] {
 }
 
 #[cfg(test)]
+mod prompt_crime_colour_tests;
+#[cfg(test)]
 mod systemcolor_inheritance_tests;
 #[cfg(test)]
 mod sneak_word_colour_tests;
@@ -1102,7 +1104,7 @@ fn piece_from_item(ui: &Ui, item: &layout::DrawItem, whole: bool, strip: bool, r
             Look::Picture { name: image.filename.trim().to_string(), source, fit }
         }
         Kind::Text(text) if !text.string.is_empty() => {
-            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment, scale: layout::text_scale(ui, item.tile, measure) as f32 }
+            Look::Text { string: text.string.clone(), font: resolve_font(text.font), wrap: text.wrapwidth.filter(|w| *w > 0.0), alignment: text.alignment, scale: layout::text_scale(ui, item.tile, measure) as f32, fallback_halo: whole && fallback_halo_tile(ui, item.tile) }
         }
         // A model with the whole menu drawn (T12 leftovers, `super::model`); the mods'
         // nif tiles with the switch off are not drawn, as in T5 [design].
@@ -1564,6 +1566,7 @@ pub(crate) struct Drawn {
     /// Fast-path cache key for `hud()` when UI tree values/shape, fonts, runtime images,
     /// ITR texture transforms, and scale are all unchanged (compass strip heading updates
     /// separately via `scroll()`) [design].
+    hidden_parts: [bool; 6],
     hud_cache: Option<HudCacheKey>,
     /// True when the last `paint()` deferred a `texmod::shift_in_place` bake to the next
     /// frame, preventing `hud()` from skipping the retry [design].
@@ -1692,9 +1695,32 @@ pub fn piece_crop(piece: &Piece) -> (f64, f64) {
     piece.crop.unwrap_or((0.0, 0.0))
 }
 
+/// Only the built-in speech line and code-written HUD notices get extra contrast.
+fn fallback_halo_tile(ui: &Ui, id: TileId) -> bool {
+    let tile = ui.tile(id);
+    let Some(parent) = tile.parent.map(|p| ui.tile(p)) else { return false };
+    if !matches!(tile.origin, fnv_ui::Origin::Code) {
+        // The one speaking-line tile, not the companion name or response choices.
+        return super::dialog_menu::LINE.rsplit('/').next()
+            .is_some_and(|line| tile.name.eq_ignore_ascii_case(line))
+            && ui.path_of(id).eq_ignore_ascii_case(super::dialog_menu::LINE);
+    }
+    let Some(menu) = parent.parent.map(|m| ui.tile(m)) else { return false };
+    if !menu.name.eq_ignore_ascii_case(HUD_MENU) {
+        return false;
+    }
+    if parent.name.eq_ignore_ascii_case("Subtitles") {
+        return tile.get(super::notices::ROLE).is_some_and(|v| v.text() == "text");
+    }
+    parent.name.eq_ignore_ascii_case("QuestReminder")
+        && tile.get(super::notices::QUEST_CONTRAST).is_some_and(Value::truthy)
+}
+
 /// What setting a piece out reads besides the piece.
 struct Ctx<'a> {
     fonts: &'a TileFonts,
+    /// Whether this target is the window rather than a menu texture.
+    screen: bool,
     /// The texts in [`TileFonts::sharp`] ([`Target::sharp`]).
     sharp: bool,
     /// The PlayStation button pictures, drawn in a hint's place [design, #1829].
@@ -1832,7 +1858,7 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
             })
         }
         Look::Model { .. } => Some(model::spawn(p, node, piece.tile, model?, colour)),
-        Look::Text { string, font, wrap, alignment, scale } => {
+        Look::Text { string, font, wrap, alignment, scale, fallback_halo } => {
             let factor = ctx.text_scale * scale;
             if !factor.is_finite() || factor < 0.01 {
                 return None;
@@ -1851,10 +1877,12 @@ fn spawn_unturned(p: &mut ChildSpawnerCommands, piece: &Piece, ctx: &Ctx<'_>, pi
                             Alignment::Center => (width as f32 - w) / 2.0,
                             Alignment::Right => width as f32 - w,
                         };
-                        crate::pad::set_hint_marked(t, face, string, x, text_base_for(*font, &face.font), colour, ctx.glyphs, Ink::Drawn);
+                        crate::pad::set_hint_marked_contrast(t, face, string, x, text_base_for(*font, &face.font), colour, ctx.glyphs, Ink::Drawn, ctx.screen && *fallback_halo);
                     } else {
                         for (line, x, base) in text_lines(&face.font, *font, string, wrap, *alignment, width) {
-                            if ctx.runs {
+                            if ctx.screen && *fallback_halo && interface::needs_cjk_line(face, &line) {
+                                interface::set_marked_with_fallback_halo(t, face, &line, x, base, colour, Ink::Drawn);
+                            } else if ctx.runs {
                                 interface::set_run(t, face, &line, x, base, colour, Ink::Drawn);
                             } else {
                                 set_marked(t, face, &line, x, base, colour, Ink::Drawn);
@@ -1956,6 +1984,7 @@ fn origins(ui: &Ui, menu: TileId) -> (usize, usize) {
 
 #[derive(SystemParam)]
 pub(crate) struct View<'w, 's> {
+    render_fx: Option<Res<'w, crate::codemod_p3c::Phase3cBridge>>,
     menus: Option<Res<'w, TileMenus>>,
     readability: Option<Res<'w, crate::menu_readability::MenuReadability>>,
     hud: Option<Res<'w, HudView>>,
@@ -2760,12 +2789,15 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
     let hud_key = menu.map(|(ui, m)| {
         HudCacheKey::build(ui, m, whole, t15, itr_rev, kit.fonts.faces.len(), crate::cjk_font::revision(), kit.runtime.as_deref(), glyphs_key, scale)
     });
-    if hud_key.is_some() && !drawn.tex_waiting && drawn.hud_cache == hud_key {
+    let hidden = ["hp", "ap", "ammo", "compass", "sneak", "crosshair"]
+        .map(|part| view.render_fx.as_deref().is_some_and(|b| b.hud_hidden(part)));
+    let filtered = hidden.contains(&true);
+    if drawn.hidden_parts == hidden && hud_key.is_some() && !drawn.tex_waiting && drawn.hud_cache == hud_key {
         return;
     }
     // With the tile HUD off and no mod tiles in the HUD (the default game), nothing to
     // walk or lay out (`fnv_ui::Ui::has_mod_added_tiles`, a kept count) [design: #938].
-    let (pieces, roots) = match menu {
+    let (mut pieces, roots) = match menu {
         Some((ui, menu)) if whole || ui.has_mod_added_tiles(menu) => {
             kit.ensure_xfonts();
             // The fonts of the visible text tiles drawn, read before measuring.
@@ -2797,6 +2829,24 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
         }
         _ => (Vec::new(), 0),
     };
+    if let Some(ui) = ui.filter(|_| filtered && whole) {
+        pieces.retain(|piece| {
+            let path = ui.path_of(piece.tile);
+            let local = path.strip_prefix("HUDMainMenu/").unwrap_or(&path);
+            let part = match local {
+                s if s.starts_with("AmmoTypeLabel") || s.starts_with("ActionPoints/justify_right_text:1") => 2,
+                s if s.starts_with("SneakMeter") => 4,
+                s if s.starts_with("ReticleCenter") => 5,
+                s if s.starts_with("ActionPoints/meter:1") || s.starts_with("ActionPoints/justify_right_text:2") => 1,
+                _ => match crate::hud_readability::tile_part(&path) {
+                    Some(crate::hud_readability::Part::Health) => 0,
+                    Some(crate::hud_readability::Part::Compass) => 3,
+                    _ => return true,
+                },
+            };
+            !hidden[part]
+        });
+    }
     // The whole menu's pieces come and go with the HUD's states; only the mods' count is
     // told then [design].
     let counts = (roots, if whole { 0 } else { pieces.len() });
@@ -2829,6 +2879,7 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
             }
         }
     }
+    drawn.hidden_parts = hidden;
     drawn.hud_cache = menu.map(|(ui, m)| {
         HudCacheKey::build(ui, m, whole, t15, itr_rev, kit.fonts.faces.len(), crate::cjk_font::revision(), kit.runtime.as_deref(), glyphs_key, scale)
     });
@@ -3158,7 +3209,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
         if target.sharp {
             kit.ensure_sharp();
         }
-        let ctx = Ctx { fonts: &kit.fonts, sharp: target.sharp, glyphs, scale, heading, text_scale: target.text_scale, runs };
+        let ctx = Ctx { fonts: &kit.fonts, screen: target.canvas.is_none(), sharp: target.sharp, glyphs, scale, heading, text_scale: target.text_scale, runs };
         for (i, picture, baked, strip, model) in made {
             let piece = &pieces[i];
             let key = keys[i];
@@ -3537,7 +3588,7 @@ mod tests {
         let hud = interface::hud_rgb().map(|c| f32::from(c) / 255.0);
         assert_eq!(drawn[1].look, Look::Picture { name: "solid.dds".into(), source: Source::Shared, fit: Fit::Stretch });
         assert_eq!(drawn[1].colour[..3], hud);
-        assert_eq!(drawn[2].look, Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Right, scale: 1.0 });
+        assert_eq!(drawn[2].look, Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Right, scale: 1.0, fallback_halo: false });
         assert_eq!(drawn[2].rect, TileRect { left: 75.0, top: 56.0, width: 30.0, height: 20.0 });
         // A parent `<rect>`'s `alpha` is not passed to its children in `HUDMainMenu`
         // (menu-xml.md §3.1.1), so `Words` keeps its own full alpha while `Mod` uses 128/255.
@@ -3614,7 +3665,7 @@ mod tests {
         assert_eq!(names, ["Back", "Clip", "Zero", "Front"]);
         assert_eq!(drawn[3].clip, Some(TileRect { left: 0.0, top: 0.0, width: 40.0, height: 40.0 }));
         assert_eq!(drawn[1].clip, None);
-        assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: 1.0 });
+        assert_eq!(drawn[2].look, Look::Text { string: "x".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: 1.0, fallback_halo: false });
     }
 
     #[test]
@@ -3690,7 +3741,7 @@ mod tests {
         for bad_scale in [0.0, -1.0, f32::NAN, f32::INFINITY] {
             let piece = Piece {
                 tile,
-                look: Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: bad_scale },
+                look: Look::Text { string: "abc".into(), font: 1, wrap: None, alignment: Alignment::Left, scale: bad_scale, fallback_halo: false },
                 rect: TileRect { left: 0.0, top: 0.0, width: 100.0, height: 20.0 },
                 clip: None,
                 colour: [1.0; 4],

@@ -104,6 +104,7 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         mine_blasts: Vec::new(),
         debris: Vec::new(),
         phase4b: None,
+        phase4c_world: None,
         active_vats_weakpoint: None,
         cycle: None,
         kick: Kick::default(),

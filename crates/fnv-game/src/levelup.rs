@@ -327,9 +327,8 @@ impl PerkSheet {
     pub fn of_player(g: &mut Game, level: i32) -> PerkSheet {
         let offered: Vec<FormId> = g
             .data
-            .perks
-            .keys()
-            .copied()
+            .perk_ids()
+            .into_iter()
             .filter(|id| {
                 (g.coop_session || !crate::coop_perks::is_coop_perk(*id))
                     && g.perk_def(*id).is_some_and(|p| {

@@ -35,6 +35,7 @@
 
 pub mod draw;
 
+use fnv_extender::traits::*;
 use crate::bindings::{ControlInput, InputDevice};
 use crate::control::PlayerControl;
 use crate::hotkeys::{self, Hotkeys, Slot, Used, CONTROLS, SLOTS};
@@ -377,7 +378,8 @@ impl Plugin for WeaponWheelPlugin {
             .add_systems(Last, hotkeys::clear_gone_items.in_set(hotkeys::ClearGone));
         nvf_assets::gate_set(app, Update, WheelAidSet, |a: Res<WheelAid>| {
             !a.steps.is_empty() || a.held.is_some() || a.pressed.is_some() || a.tapped.is_some() || a.point.is_some()
-        });
+        })
+            .add_systems(Last, hotkeys::clear_gone_items.in_set(hotkeys::ClearGone));
         crate::save::add_save_hook(app, hotkeys::SAVE_HOOK);
         crate::save::add_save_hook(app, hotkeys::GONE_SAVE_HOOK);
         draw::build(app);
@@ -515,7 +517,7 @@ fn read(
     // rather than completing or resuming later [design, #8933].
     if drinking && wheel.swap_pending() {
         wheel.swap = SwapWait::default();
-        info!("hotkeys: pending weapon swap cancelled, {}", crate::seamless::fade::LockHolder::Drink.why());
+        info!("hotkeys: pending weapon swap cancelled, {}", crate::control::idle_hold_why(idle_hold.as_deref()));
     }
     // A swap waiting for the weapon in hand to go away: the clips of the last frame say
     // whether it has (`crate::combat::WeaponAnim`; no body to time it: at once).
@@ -704,7 +706,7 @@ fn read(
     // The player's tweak: in first person, with no scope up and the wheel closed, the
     // mouse wheel steps to the next hotkey (up) or the one before holding a carried
     // weapon not in hand [design: docs/design/tweaks.md].
-    let wheel_steps = tweaks.as_ref().is_some_and(|t| t.wheel_cycles_hotkeys) && notches != 0.0 && !crate::quick_loot::holds_input() && !control.third_person_view() && !scope.is_some_and(|s| s.on);
+    let wheel_steps = tweaks.as_ref().is_some_and(|t| t.wheel_cycles_hotkeys) && !input.wheel_consumed(notches) && notches != 0.0 && !crate::quick_loot::holds_input() && !control.third_person_view() && !scope.is_some_and(|s| s.on);
     // Up the list: the wheel rolled up, or the D-pad's right (the tweak above).
     let up = if wheel_steps { Some(notches > 0.0) } else { pad_step };
     if let (Some(up), false, false, false, false, false) = (up, f.blocked, was_open, wheel.is_open(), hotkeys_off, reloading_blocks) {

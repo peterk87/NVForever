@@ -478,10 +478,12 @@ fn restored_pair_has_no_live_ingestion_proof() {
     let r = actor(&mut g, true);
     g.ingest(r, FormId(DUAL_BUFF));
     damage(&mut g, r, 140.);
+    let mut legacy = g.snapshot();
+    legacy.aid_ingestions_v1.clear();
     let snapshot: fnv_game::game::GameSnapshot =
-        serde_json::from_slice(&serde_json::to_vec(&g.snapshot()).unwrap()).unwrap();
+        serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
     let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-    let mut g = Game::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
+    let mut g = fnv_extender::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
     g.pass_wait_hours(1.);
     check(&mut g, r, (1., 99.), "restored pair stays on legacy path");
 }

@@ -72,7 +72,7 @@ fn fixture() -> Fixture {
 /// A co-op host with two guests.
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
     g.player_entered(Some(FormId(CELL)));
     g.coop_actors.insert(GUEST_A, "A".into());
@@ -253,7 +253,7 @@ fn every_kill_over_a_long_session_pays_its_killer_and_the_others() {
             // A save and a load: the stand-ins are made again by the engine.
             let snap = host.snapshot();
             let world = World::new(&f.forms, &f.refs, SimConfig::default());
-            host = Game::restore(&f.data, world, GameConfig::default(), &snap).unwrap();
+            host = fnv_extender::restore(&f.data, world, GameConfig::default(), &snap).unwrap();
             host.coop_actors.insert(GUEST_A, "A".into());
             host.coop_actors.insert(GUEST_B, "B".into());
         }

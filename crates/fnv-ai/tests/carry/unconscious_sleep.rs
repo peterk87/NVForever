@@ -39,7 +39,7 @@ fn saved_and_loaded<'a>(f: &'a Fixture, s: &Sim) -> Sim<'a> {
     let text = serde_json::to_string(&s.game.snapshot()).unwrap();
     let back: GameSnapshot = serde_json::from_str(&text).unwrap();
     let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
-    let game = Game::restore(&f.data, world, s.game.cfg, &back).unwrap();
+    let game = fnv_extender::restore(&f.data, world, s.game.cfg, &back).unwrap();
     let mut ai = Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() });
     ai.add(&game, ACTOR).unwrap();
     Sim { game, ai, nav: nav() }

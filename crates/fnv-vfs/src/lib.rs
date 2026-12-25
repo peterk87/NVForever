@@ -18,7 +18,7 @@ use fnv_bsa::{Archive, ArchiveFile, BsaError, FileRecord, FolderRecord, Header, 
 use std::collections::HashMap;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// What every [`Vfs`] of the process has read so far (issue #2407): files, stored bytes,
@@ -54,6 +54,29 @@ static QUEUED_NS: AtomicU64 = AtomicU64::new(0);
 /// The process's [`ReadStats`] so far.
 pub fn read_stats() -> ReadStats {
     ReadStats { files: FILES.load(Ordering::Relaxed), bytes: BYTES.load(Ordering::Relaxed), read_ns: READ_NS.load(Ordering::Relaxed), queued_ns: QUEUED_NS.load(Ordering::Relaxed) }
+}
+
+static READING: AtomicU32 = AtomicU32::new(0);
+
+/// Files being read from disk now, by any thread (the stall watch, #9254).
+pub fn reads_under_way() -> u32 {
+    READING.load(Ordering::Relaxed)
+}
+
+/// One of [`reads_under_way`] until it is dropped.
+struct Reading;
+
+impl Reading {
+    fn start() -> Reading {
+        READING.fetch_add(1, Ordering::Relaxed);
+        Reading
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        READING.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 fn count_read(bytes: usize, queued: std::time::Duration, read: std::time::Duration) {
@@ -263,6 +286,7 @@ impl MountedArchive {
     /// Elsewhere the lock covers only the seek and read of the stored bytes; inflating happens
     /// after it is let go, so readers do not queue behind each other's decompression (#997).
     fn read_stored(&self, record: &FileRecord) -> Result<StoredBlock, BsaError> {
+        let _reading = Reading::start();
         let asked = std::time::Instant::now();
         #[cfg(any(windows, unix))]
         let (got, stored) = (asked, self.file.read_stored_at(&self.header, self.file_len, record));
@@ -279,6 +303,7 @@ impl MountedArchive {
     /// Up to `limit` decoded bytes of `record`, read as [`Self::read_stored`] reads; counted
     /// in [`read_stats`] by the bytes read from the archive when it succeeds.
     fn read_prefix(&self, record: &FileRecord, limit: usize) -> Result<Vec<u8>, BsaError> {
+        let _reading = Reading::start();
         let asked = std::time::Instant::now();
         #[cfg(any(windows, unix))]
         let (got, read) = (asked, self.file.read_prefix_at(&self.header, self.file_len, record, limit));
@@ -297,6 +322,7 @@ impl MountedArchive {
     /// as [`Self::read_stored`] reads; counted in [`read_stats`] by the bytes read from the
     /// archive when it succeeds.
     fn read_range(&self, record: &FileRecord, offset: u64, len: usize) -> Result<fnv_bsa::RangeRead, BsaError> {
+        let _reading = Reading::start();
         let asked = std::time::Instant::now();
         #[cfg(any(windows, unix))]
         let (got, read) = (asked, self.file.read_range_at(&self.header, self.file_len, record, offset, len));
@@ -1024,6 +1050,7 @@ impl Vfs {
     }
 
     fn read_loose_range(&self, key: &str, offset: u64, len: usize) -> io::Result<Vec<u8>> {
+        let _reading = Reading::start();
         let t = std::time::Instant::now();
         let bytes = read_physical_range(&self.loose[key], offset, len).map_err(|e| io::Error::new(e.kind(), format!("{key}: {e}")))?;
         count_read(bytes.len(), std::time::Duration::ZERO, t.elapsed());
@@ -1099,6 +1126,7 @@ impl Vfs {
     }
 
     fn read_loose(&self, key: &str) -> std::io::Result<Vec<u8>> {
+        let _reading = Reading::start();
         let t = std::time::Instant::now();
         let bytes = std::fs::read(&self.loose[key]);
         count_read(bytes.as_ref().map_or(0, |b| b.len()), std::time::Duration::ZERO, t.elapsed());
@@ -1110,6 +1138,7 @@ impl Vfs {
     }
 
     fn read_physical_at_most(physical: &Path, key: &str, most: usize) -> io::Result<Vec<u8>> {
+        let _reading = Reading::start();
         let t = std::time::Instant::now();
         let file = std::fs::File::open(physical).and_then(|f| {
             let meta = f.metadata()?;
@@ -1200,6 +1229,7 @@ impl IndependentReader<'_> {
     }
 
     fn read_archive(&mut self, archive: usize, folder: usize, file: usize) -> std::io::Result<Vec<u8>> {
+        let _reading = Reading::start();
         let mounted = &self.vfs.archives[archive];
         let reader = self.archives.entry(archive).or_insert_with(|| mounted.reopen());
         let reader = reader.as_mut().map_err(|e| std::io::Error::other(e.to_string()))?;

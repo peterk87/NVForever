@@ -118,17 +118,30 @@ Every count is the player's; others' deeds count nothing [design].
   the player at the start of the next rules frame, in its own variables (InstKey
   Challenge), never inside the hit or kill [design; hypothesis that every reward script
   is such an effect script, §2].
-- Corner messages [hypothesis: wording and icon; the masters hold no setting for them,
-  and no master CHAL record has an ICON (§1)]: "Challenge completed: <name>" and
-  "<name> <progress>/<threshold>" (each time progress passes a multiple of the interval)
-  both use the default Vault Boy corner-message icon (`glow_message_vaultboy_neutral.dds`,
-  127 × 127 in `InterfaceShared.tai`) [hypothesis: exact original mood face for challenge
-  completion is not yet observed in the running original game]. Earlier builds passed the
+- **The original's corner notice** [observed: capture `o50s_challenge_notice_9477`, save
+  nvftest, 2026-12-23, #9477; the same in `o49e_quest_or_challenge_9041`, 2026-12-22]: two
+  lines beside the smiling Vault Boy, the challenge's name and its count some spaces apart,
+  and under them the CHAL description:
+
+      <name>   3/5
+      <description>
+
+  That was CHAL 0x0015EAE6 (quests completed). CHAL 0x0015EB3E (stimpaks used)
+  shows the same after the twentieth stimpak, with 20/100. The completing step shows the
+  same box with the full count (5/5) and the description, with no word of completion and no second
+  message. Both are recurring challenges; one that ends for good was not completed.
+- Corner messages: NVForever shows that box each time progress passes a multiple of the
+  interval and at the completing step, for every challenge [hypothesis: that one that ends
+  for good is shown the same], with three spaces before the count [design]; a challenge
+  without a description shows the first line alone [design]. The icon is the default Vault
+  Boy corner-message icon (`glow_message_vaultboy_neutral.dds`, 127 × 127 in
+  `InterfaceShared.tai`) [hypothesis: that this is the face seen; the masters hold no setting
+  for it, and no master CHAL record has an ICON (§1)]. Earlier builds passed the
   Pip-Boy perk illustration `interface\icons\pipboyimages\perks\perk_challenge.dds`
   (256 × 256, not in `InterfaceShared.tai`), which overflowed the corner bracket
   (issue #3433).
 - Log: `challenge: <name> <p>/<t>` for each step (damage challenges only at an interval),
-  `challenge: <name> <t>/<t>, completed`, `challenge notice: <text>`.
+  `challenge: <name> <t>/<t>, completed`, `challenge notice: <text>` (its lines joined by " / ").
 - Saved: `PlayerState::challenges` (progress, the part step, completed, times, unlocked,
   not recurring). The queued rewards are not saved.
 

@@ -302,14 +302,15 @@ def walk(node, path: list[str]) -> list:
     return []
 
 
-_DOCS: dict[int, list] = {}
+# The last log read and its documents. The log itself is kept, not its id(): a list freed
+# after one launch was judged can leave its id to the next launch's (#7896).
+_DOCS: list = []
 
 
 def json_docs(lines: list[str]) -> list:
     """Every JSON object in the log (tool output; other lines are skipped)."""
-    key = id(lines)
-    if key in _DOCS:
-        return _DOCS[key]
+    if _DOCS and _DOCS[0] is lines:
+        return _DOCS[1]
     text, dec, i, out = "\n".join(lines), json.JSONDecoder(), 0, []
     while (j := text.find("{", i)) >= 0:
         try:
@@ -317,8 +318,7 @@ def json_docs(lines: list[str]) -> list:
             out.append(obj)
         except ValueError:
             i = j + 1
-    _DOCS.clear()
-    _DOCS[key] = out
+    _DOCS[:] = [lines, out]
     return out
 
 

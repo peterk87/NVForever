@@ -247,7 +247,7 @@ const PERSON_PACE_EVERY: f32 = 1.0;
 /// a quarter second, without reading every actor's values every frame].
 const SPEED_MULT_EVERY: f32 = 0.25;
 
-/// The run speeds given, for GetRunSpeed (`fnv_game::nvse_jg9`).
+/// The run speeds given, for GetRunSpeed (`fnv_extender::nvse_jg9`).
 fn tell_run_speeds(script: Option<&mut ScriptState>, given: &[(FormId, ActorSpeeds)]) {
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return };
     for (id, s) in given {
@@ -811,7 +811,7 @@ mod tests {
             data.actors.insert(id, fnv_game::data::ActorDef { sig, speed_mult, ..Default::default() });
         }
         let data: &'static fnv_game::GameData = Box::leak(Box::new(data));
-        let mut game = fnv_game::Game::new(data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
+        let mut game = fnv_extender::new_game(data, fnv_sim::World::new(forms, refs, Default::default()), Default::default());
         let ids = [NPC, CREA, BLANK].map(|b| game.world.place(b, None, [0.0; 3], [0.0; 3], 1).unwrap());
         (game, ids)
     }

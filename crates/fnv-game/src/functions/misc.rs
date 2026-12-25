@@ -79,11 +79,11 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
             g.show_box(m);
         }
     } else {
-        let icon = match icon.and_then(|i| crate::nvse::record_value(g, i, "ICON", "")) {
+        let icon = match icon.and_then(|i| crate::live_reads::record_value(g, i, "ICON", "")) {
             Some(fnv_script::vm::XVal::Str(p)) => p,
             _ => String::new(),
         };
-        g.queue_corner_message(&shown, &icon, seconds.map_or(crate::nvse_hud::CORNER_SECONDS, f64::from));
+        (crate::ext_calls::EXTENDER.queue_corner_message)(g, &shown, &icon, seconds.map_or(crate::ext_state::nvse_hud::CORNER_SECONDS, f64::from));
     }
     none()
 }
@@ -187,6 +187,9 @@ pub fn get_seconds_passed(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, S
 
 pub fn get_global_value(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let gl = a.form(0)?;
+    if let Some(v) = crate::mcm_shim::synthetic_global_value(g, gl) {
+        return Ok(Value::Num(v));
+    }
     Ok(Value::Num(g.world.global(gl).map_err(|e| e.to_string())? as f64))
 }
 
@@ -489,13 +492,19 @@ pub fn show_trait_menu(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, Str
 }
 
 /// `merchant.ShowBarterMenu [discount]`: the barter menu with the calling actor as the
-/// merchant (`Game::barter_requests`; the engine draws it and closes the menu). The
+/// merchant (`Game::barter_requests`; the engine draws it and closes the menu). From the
+/// begin script of a line it opens when the line is over (`Game::open_held_barter`). The
 /// discount is clamped to its documented range, -100 to 100 [documented: GECK wiki
 /// ShowBarterMenu].
 pub fn show_barter_menu(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let merchant = ctx.subject()?;
     let discount = a.num_or(0, 0.0).clamp(-100.0, 100.0) as i32;
-    g.barter_requests.push(crate::game::BarterRequest { merchant, discount, opened_in_game: true });
+    let request = crate::game::BarterRequest { merchant, discount, opened_in_game: true };
+    if g.line_beginning {
+        g.barter_after_line.push(request);
+        return none();
+    }
+    g.barter_requests.push(request);
     open(g, menus::BARTER)
 }
 
@@ -769,13 +778,14 @@ pub fn is_dlc_installed(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Str
 /// down when the time mult is changed" [documented: same page]); the shipped slow motion
 /// asks for unchanged sound (`QUST 0x00102037` stage 27 [observed]). 0 "will break the
 /// game" [documented]: values at or below 0 are refused.
-pub fn set_global_time_multiplier(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
+pub fn set_global_time_multiplier(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let m = a.num(0)?;
     if m <= 0.0 || !m.is_finite() {
         return Err(format!("time multiplier {m} refused (must be above 0)"));
     }
     g.ui.time_multiplier = Some(m);
     g.ui.time_keeps_sound = a.num_or(1, 0.0) != 0.0;
+    g.ui.time_multiplier_by = ctx.unit.to_string();
     none()
 }
 
@@ -797,7 +807,7 @@ impl TextureSwaps {
     /// repeats the swap in place changes nothing, so `generation` stays: scripts that swap
     /// every frame (an ability's ScriptEffectUpdate, Securitrons On Alert's faces) do not
     /// make the engine redo its swaps each frame.
-    pub(crate) fn swap(&mut self, on: fnv_sim::FormId, shape: String, texture: String) {
+    pub fn swap(&mut self, on: fnv_sim::FormId, shape: String, texture: String) {
         let swaps = self.by_ref.entry(on).or_default();
         if swaps.iter().any(|(s, t)| *s == shape && *t == texture) {
             return;

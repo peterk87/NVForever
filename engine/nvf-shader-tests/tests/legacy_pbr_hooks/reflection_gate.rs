@@ -87,7 +87,7 @@ pub fn gate_patched(source: &str) -> Option<String> {
 /// with the ambient occlusion's physical hook; Physical lighting in a run whose world camera
 /// gets the reflection cube, lights.rs `pairing`; #5367) [design, graphics-enhanced.md §3.25].
 /// The world camera's `EnvironmentMapLight` then holds the sky's linear diffuse cube and the
-/// reflection cube as its specular cube (physical_ibl.rs `select_specular_map`); one view
+/// reflection cube as its specular cube (environment_light.rs); one view
 /// binds one specular cube, so the sky's own specular cube is not bound there. Every
 /// fragment keeps the sky's diffuse light. Only a fragment that opts in (`NVF_PBR_REFLECT`,
 /// every NIF main pass in such a run) with a weight above 0 (`specular_occlusion`, which

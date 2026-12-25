@@ -276,3 +276,52 @@ File edits of a loaded mod reload as above. Everything else done outside the run
   `raw_stick_readings_are_whole_readings_in_order_and_carry_over_frames`,
   `the_pad_snapshot_is_empty_unless_mod_input_is_allowed_and_focused` (nvf-play) and
   the capability table test (fnv-codemod). Not yet seen in game. [design]
+
+## 11. The player's heading (`player-facing`, gated by `physics.write`, #8074)
+
+**Why.** `physics-movement.set-velocity` lets a mod move the player (the skate mod,
+#7302), but only the look input turns the player: a mod that steers with the left
+stick and does tricks with the right had no way to face the player along its path.
+[design]
+
+**Held, not set.** `hold-facing` lasts one frame: the bridge's command fills
+`nvf_play::codemod_p2b::HeldFacing`, and `apply_held_facing` puts it on
+`Player::heading` once, after the look input and `control::detach_camera` and before
+physics, then takes it. A mod holds the heading by calling every frame; one that stops
+(unloaded, failed, or done) can never leave the player stuck facing one way.
+`release-facing` drops the frame's hold when the same mod set it (another mod's hold
+stays; the latest `hold-facing` of the frame wins and belongs to its mod). The heading is wrapped to 0..2pi; non-finite
+values are refused by the host and ignored by the engine. [design]
+
+**Weapon away.** `put-weapon-away` sends one command that clears
+`PlayerControl::weapon_out` (and a lowered weapon, a held Ready Item or trigger, the
+aim), the same change the Holster Weapon key makes, so the game's holster clip plays.
+A mod that takes the player's hands (a board, a vehicle) calls it once and consumes
+`Attack` and `ReadyItem` while it needs them. [design]
+
+**Token.** `physics.write`, the token that already moves the player: facing is part
+of moving the player, and a new token would ask players to approve the same power
+twice. [design]
+
+**Checked.** nvf-play `a_held_facing_turns_the_player_once_and_lapses_unless_renewed`
+and the capability table test (fnv-codemod). [design]
+
+## 12. Gameplay to the visual tier (`visual-share`, gated by `visual.bones`, #8088)
+
+**Why.** A mod's gameplay and visual instances share no memory (code-mods.md §6.1;
+one instance is #6194), and the visual tier may call no gameplay API, storage
+included. A mod that decides a pose in gameplay (the skate mod's crouch, push and
+trick) had no way to apply it in `on-visual-tick`. [design]
+
+**Shape.** One byte buffer per mod, shared by its two instances
+(`Runtime::visual_shares`, by id): `publish` replaces it from the gameplay tier
+(4096 bytes at most, refused on the visual tier and in hooks), `latest` reads it on
+either tier. A new gameplay instance (a reload) starts it empty. Bytes, not a record:
+the mod picks its encoding, and the host keeps no schema. [design]
+
+**Token.** `visual.bones`: the buffer only reaches the mod's own visual tier, which
+that token already grants; a new token would ask players to approve nothing new.
+[design]
+
+**Checked.** The capability table test (fnv-codemod) and the skate mod in game, which
+poses its rider from it. [design]

@@ -5,7 +5,7 @@ note = "needs a GPU with ray queries. No developer aid: it runs on a build with 
 areas = ["renderer", "graphics"]
 paths = [
   "engine/nvforever/src/rtgi_volume.rs", "engine/nvforever/src/rtgi_volume.wesl", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl", "engine/nvforever/src/lights.rs",
-  "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl", "engine/nvforever/src/physical_ibl.rs", "engine/nvf-assets/src/nif_material.wesl",
+  "engine/nvforever/src/lights/display_shader.rs", "engine/vendor/bevy_pbr/src/render/pbr_functions.wesl", "engine/nvforever/src/physical_ibl.rs", "engine/nvforever/src/environment_light.rs", "engine/nvf-assets/src/nif_material.wesl",
   "engine/nvf-assets/src/reflection_cube.rs", "engine/nvforever/src/rt_settings.rs", "engine/nvforever/src/rtgi_window.rs",
 ]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }

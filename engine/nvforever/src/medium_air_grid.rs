@@ -57,7 +57,7 @@ use crate::sun_visibility::{CloudSourceInUse, CloudVolumeFrame, SunVisibilityUni
 use crate::volumetric_clouds_lightvol::LightVolumeWindow;
 use bevy::camera::MainPassResolutionOverride;
 use bevy::core_pipeline::{Core3d, Core3dSystems};
-use bevy::pbr::{DistanceFog, FogFalloff, GpuLights, LightMeta, ShadowSamplers, ViewLightsUniformOffset, ViewShadowBindings};
+use bevy::pbr::{DistanceFog, GpuLights, LightMeta, ShadowSamplers, ViewLightsUniformOffset, ViewShadowBindings};
 use bevy::prelude::*;
 use bevy::render::diagnostic::RecordDiagnostics;
 use bevy::render::render_asset::RenderAssets;
@@ -262,18 +262,10 @@ pub struct AirCamera {
 /// The camera's effective fog as the world shaders get it (fog.rs `falloff`): the game's curve
 /// (`Atmospheric`: extinction near, far, power; inscattering x the display-value blend), Bevy's
 /// linear fallback (power 1, linear blend), anything else a fog of strength 0 (not usable).
-/// Strength from the colour's alpha, the colour's linear rgb [verified: fog.rs, sky.rs].
+/// Strength from the colour's alpha, the colour's linear rgb [verified: fog.rs, sky.rs]. No fog:
+/// none, black. The decode is fog.rs `FogCurve::from_distance_fog` (#6469, slice D1).
 pub fn camera_air_fog(fog: Option<&DistanceFog>) -> (AirFog, Vec3, bool) {
-    let none = AirFog { near: 0.0, far: 0.0, power: 1.0, strength: 0.0 };
-    let Some(fog) = fog else { return (none, Vec3::ZERO, false) };
-    let colour = fog.color.to_linear();
-    let rgb = Vec3::new(colour.red, colour.green, colour.blue);
-    let strength = colour.alpha;
-    match fog.falloff {
-        FogFalloff::Atmospheric { extinction, inscattering } => (AirFog { near: extinction.x, far: extinction.y, power: extinction.z, strength }, rgb, inscattering.x > 0.5),
-        FogFalloff::Linear { start, end } => (AirFog { near: start, far: end, power: 1.0, strength }, rgb, false),
-        _ => (none, rgb, false),
-    }
+    fog.map_or((AirFog::NONE, Vec3::ZERO, false), AirFog::from_distance_fog)
 }
 
 /// The uniform both passes read, medium_air_grid.wesl's and medium_air_compose.wesl's
@@ -614,6 +606,10 @@ impl Plugin for MediumAirPlugin {
         bevy::asset::embedded_asset!(app, "medium_air_compose.wesl");
         bevy::asset::embedded_asset!(app, "medium_air_filter.wesl");
         bevy::asset::embedded_asset!(app, "medium_air_local.wesl");
+        // The ground dust's module, which the local pass imports (#7083).
+        if !app.is_plugin_added::<crate::ground_dust::GroundDustPlugin>() {
+            app.add_plugins(crate::ground_dust::GroundDustPlugin);
+        }
         let gate = add_main_world(app);
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
@@ -1925,6 +1921,7 @@ pub(crate) fn air_filter_pass(view: ViewQuery<&AirViewGpu>, mut state: ResMut<Ai
 pub(crate) mod tests {
     use super::*;
     use crate::medium_air::AirOccluders;
+    use bevy::pbr::FogFalloff;
 
     const GRID: &str = include_str!("medium_air_grid.wesl");
     const COMPOSE: &str = include_str!("medium_air_compose.wesl");

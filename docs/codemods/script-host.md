@@ -138,3 +138,10 @@ random stream. There are no Lua filesystem, network, system clock, or
 external package APIs. An infinite loop consumes the same Wasmtime fuel
 budget as other gameplay code. Use the run log to diagnose syntax errors,
 permission failures, and fuel exhaustion.
+
+### Luau reference access
+
+[design] The WIT `refs` interface is available to Wasm components. Luau has
+no `refs.position` or `refs.place_at` binding. For Luau spawning, see
+`content.spawn_world_ref`. API 0.4 tables such as `nvf.events_v04` and
+`nvf.world_builder_v04` are fields of `nvf`.

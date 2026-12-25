@@ -15,6 +15,7 @@ const MAX_INI_BYTES: usize = 256 * 1024;
 const MAX_TEXT_BYTES: usize = 4096;
 const ENABLED: &str = "CodeMods";
 const APPROVED: &str = "CodeModPermissions";
+const NET_APPROVED: &str = "CodeModNetworkApproved";
 
 pub(super) struct Home {
     pub(super) path: PathBuf,
@@ -152,6 +153,18 @@ impl Ini {
         }
     }
 
+    pub(super) fn network_approved(&self, id: &str, expected_sig: &str) -> bool {
+        !expected_sig.is_empty() && self.get(NET_APPROVED, id) == Some(expected_sig)
+    }
+
+    pub(super) fn set_network_approved(
+        home: &Home,
+        id: &str,
+        approved_sig: Option<&str>,
+    ) -> io::Result<Self> {
+        home.edit(&[(NET_APPROVED, id, approved_sig.unwrap_or(""))])
+    }
+
     pub(super) fn value(&self, id: &str, key: &str, row: &ConfigKey) -> String {
         self.get(id, key)
             .and_then(|text| validated_text(row, text))
@@ -195,5 +208,46 @@ pub(super) fn validated_text(row: &ConfigKey, text: &str) -> Option<String> {
             (text.len() <= MAX_TEXT_BYTES && text.trim() == text && !text.contains(['\r', '\n']))
                 .then(|| text.to_owned())
         }
+    }
+}
+
+#[cfg(test)]
+mod launcher_tests {
+    use super::Ini;
+
+    /// The text the launcher writes on turning mods on (nvf-launcher `codemods/needs/tests.rs`,
+    /// `WRITTEN`) is read as on and approved.
+    #[test]
+    fn what_the_launcher_writes_turns_the_mods_on() {
+        let ini = Ini("; kept\n[CodeMods]\nRefresh_Key=F9\nother-mod=1\ndep-mod=1\ntop-mod=1\n[dep-mod]\nspeed=2\n[CodeModPermissions]\ndep-mod=\ntop-mod=events, game.read\n".into());
+        assert!(ini.enabled("dep-mod", ""));
+        assert!(ini.enabled("top-mod", "events, game.read"));
+        assert!(!ini.enabled("top-mod", "events"));
+        assert!(!ini.enabled("other-mod", ""));
+    }
+
+    /// The approval text is the game's `permissions()`; the launcher's twin
+    /// (nvf-launcher `codemods/needs/tests.rs`, `the_approval_is_written_in_the_games_order`)
+    /// holds its own to the same text.
+    #[test]
+    fn the_approval_is_written_in_the_games_order() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join("codemods/twin-mod");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("mod.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
+        std::fs::write(
+            folder.join("codemod.toml"),
+            concat!(
+                "id = \"twin-mod\"\nname = \"Twin\"\nversion = \"1.0.0\"\napi = \"0.1\"\n",
+                "component = \"mod.wasm\"\nfunction-prefix = \"Twin_\"\nauthors = [\"A\"]\n",
+                "license = \"MIT\"\ndescription = \"Twin\"\n",
+                "permissions = [\"save\", \"game.read\", \"events\"]\n",
+            ),
+        )
+        .unwrap();
+        let found =
+            fnv_codemod::discover_with_home(Some(home.path()), None, &Default::default()).unwrap();
+        let package = found.packages.get("twin-mod").expect("discovered");
+        assert_eq!(crate::codemods::permissions(package), "events, game.read, save");
     }
 }

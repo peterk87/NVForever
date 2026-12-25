@@ -218,7 +218,7 @@ impl WorldFixture {
     pub(super) fn game(&self) -> Game<'_> {
         let mut world = World::new(&self.forms, &self.placed, SimConfig::default());
         world.get(FormId(PLAYER)).unwrap().cell = Some(CELL);
-        Game::new(&self.data, world, GameConfig::default())
+        fnv_extender::new_game(&self.data, world, GameConfig::default())
     }
 }
 

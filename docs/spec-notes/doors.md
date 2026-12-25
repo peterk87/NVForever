@@ -465,3 +465,27 @@ before the fix].
 ## Wave 6D-9 Live Observation (2026-11-25)
 
 - **Load door teleport getters & `SetDoorTeleport` degrees / omitted coords** [observed 2026-11-25, Fallout: New Vegas 1.4.0.525 (`040020D0`) + `xNVSE 6.4.9`, 10 official base masters, `GSDocMitchellHouse` (`0x00103DF9`), isolated clean-room staging (read-only `PrintToConsole`; zero writes to game install or Saves), catalog `tools/capture/nvse/catalogs/wave6d9_dialogue_quests_containers_barter.json`; no DLL, PDB, or third-party source consulted, probe `w6d9_28_load_door_teleport_coords_cell_and_setteleport`: `PROBE|w6d9_28_load_door_teleport_coords_cell_and_setteleport|ext(is=1,lk=1,c=0,r=72.8)|int(is=1,lk=1,c=1)|set(0->1,lk=1,c=1,xyz=100.5:200.2:300.0)|r=90.00|om(lk=1,x=2430.0)`]: confirms `GetTeleportCell` returns null (`0`) on an exterior-bound load door (`0x00103E61`) and the interior cell (`1`) on an interior-to-interior load door (`0x000840AC`), confirms `GetDoorTeleportRot` returns **degrees** (`r=90.00` after `SetDoorTeleport ... 90.0`), and confirms omitted coordinates default to the target reference's position (`om(lk=1,x=2430.0)`).
+
+## 8. A load door posed ajar for a seamless crossing (#8227)
+
+- NVForever's own design, not the original's behaviour [design, #8227]: under the
+  Seamless doors Door transition row's third value (Fade, door opens a little;
+  docs/design/seamless-doors.md §5), the door used is drawn a little open before the
+  crossing: it swings as one piece about the vertical edge of its opening, outward
+  (toward the side the player stands on), by 0.07 rad (`LEAF_ANGLE`, about 4°) at full
+  progress, easing in over 0.45 s (`AJAR_SECS`, `fade::ajar_progress`), before the black
+  rises (0.35 s to 0.65 s). It is closed again from the swap on.
+- It needs only the door's bounds (the DOOR record's OBND, else the model's), so every
+  load door moves, with or without "Open"/"Close" sequences: a static door's shapes go
+  under a holder of their own that swings, a rigged one's root swings. [owner
+  2026-12-15: the town houses' doors did not move when only models with the sequences
+  and a rig were asked]
+- The hinge is the frame edge away from the handle, which the model shows as the
+  thickest slice across its width (`nvgoodspringshomeextdoor.nif`: a knob 7.1 units out
+  of one face, the leaf centred on its origin); with no clear handle, the edge nearest
+  the model's origin (the animated house doors' origin is at their hinge). [design,
+  #8227]
+- The swing touches nothing else: not the door's open state, its collision bodies, the
+  simulation (`nvf_play::doors::Doors`), its locks or its sounds. §2's rule that
+  teleport doors stay static is otherwise unchanged; this pose is the one exception,
+  and it is never walked through. [design, #8227]

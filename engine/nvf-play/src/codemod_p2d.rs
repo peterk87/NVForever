@@ -41,6 +41,21 @@ pub struct PartTransform {
     pub local_scale: [f32; 3],
 }
 
+pub(crate) struct VehicleSeatSnapshot {
+    pub name: String,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+    pub half_extents: [f32; 3],
+    pub has_trunk: bool,
+    pub seats: Vec<SeatSnapshot>,
+}
+
+pub(crate) struct SeatSnapshot {
+    pub role: fnv_codemod::phase2d::SeatRole,
+    pub local_pos: [f32; 3],
+    pub occupant: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub struct VehicleRenderItem {
     pub token: HandleToken,
@@ -421,6 +436,21 @@ pub struct Phase2dBridge {
 }
 
 impl Phase2dBridge {
+    pub(crate) fn vehicles_snapshot(&self) -> Vec<VehicleSeatSnapshot> {
+        self.lock().vehicles.values().map(|v| VehicleSeatSnapshot {
+            name: v.spec.name.clone(),
+            pos: v.last_state.pos,
+            rot: v.last_state.rot,
+            half_extents: v.spec.half_extents,
+            has_trunk: v.spec.trunk_capacity.is_some(),
+            seats: v.spec.seats.iter().zip(&v.seats).map(|(seat, &occupant)| SeatSnapshot {
+                role: seat.role,
+                local_pos: seat.local_pos,
+                occupant,
+            }).collect(),
+        }).collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn test_trunk_id(&self, token: HandleToken) -> Option<u32> {
         self.lock().vehicles.get(&token).and_then(|v| v.trunk_id)

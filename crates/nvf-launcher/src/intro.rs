@@ -10,7 +10,7 @@
 //! The words are NVForever's own. The facts come from the docs and the launcher's code:
 //! - the two looks: docs/status.md "Enhanced graphics" (`--graphics enhanced` or the
 //!   settings page; Vanilla is the default) and docs/design/graphics-enhanced.md;
-//! - the settings: the launcher's four tabs (`catalog::LAUNCHER_TABS`, docs/design/launcher.md
+//! - the settings: the launcher's tabs (`catalog::LAUNCHER_TABS`, docs/design/launcher.md
 //!   "Settings"; a test holds the words to it), the pause menu's Settings (docs/settings-reference.md, the game's Escape in
 //!   `engine/nvf-play/src/pause.rs`), the launcher's own keys on the Game folder page (#3483);
 //! - mods: the home's `mods` folder, never the game's Data (`fnv_install::EngineHome::mods`);
@@ -93,7 +93,7 @@ pub fn pages() -> Vec<Page> {
         Page {
             title: "Settings, in two places",
             body: vec![
-                "SETTINGS here shows the game's own Gameplay, Display, Graphics, Tweaks and Code Mods tabs, so you can change them before you play.",
+                "SETTINGS here shows the game's own Gameplay, Display, Graphics, Co-op, Tweaks and Code Mods tabs, so you can change them before you play.",
                 "In the game, press Esc and choose Settings for every tab, Audio, Controls and NVF Features among them. Both write the same NVForever.ini.",
                 "The launcher's own options (news, closing when the game starts, the program to start) are on the GAME FOLDER page.",
             ],

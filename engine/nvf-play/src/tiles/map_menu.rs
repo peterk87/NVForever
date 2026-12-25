@@ -361,18 +361,44 @@ pub(crate) struct MarkerShown {
 /// What a quest-marker row stands for: an active quest's target (its reference), or the player's
 /// custom marker (drawn from the same template [hypothesis: the original's capture shows it as
 /// wide as the quest markers, pipboy.md §5.3]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum QuestRow {
     Target(u32),
     Custom,
 }
 
 /// What a waypoint node or a dotted line stands for: the start at the player's arrow, or a line's
-/// far end (the custom marker, a quest target by reference).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// far end (the custom marker, a quest target by reference), or a point of the way to a quest
+/// target on another map (the target's reference and the point's place in the way, #9772).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum NodeRow {
     Start,
     End(data::marker::LineTo, u32),
+    Way(u32, usize),
+}
+
+impl NodeRow {
+    /// The node's tile name. The start's, and a way's point's, is its own: a line is made under
+    /// the node it starts at by path.
+    fn name(self) -> String {
+        match self {
+            NodeRow::Start => START_NODE_ROW.to_string(),
+            NodeRow::End(..) => NODE_ROW.to_string(),
+            NodeRow::Way(target, i) => format!("{NODE_ROW}{target:08X}_{i}"),
+        }
+    }
+}
+
+impl list::ReconcileKey for QuestRow {
+    fn hash_into<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
+}
+
+impl list::ReconcileKey for NodeRow {
+    fn hash_into<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(self, state);
+    }
 }
 
 /// The World Map as written (`data::WorldParts` and the model's highlight box): the picture's
@@ -399,6 +425,8 @@ pub(crate) struct WorldShown {
     pub custom: Option<[f32; 2]>,
     pub arrow: Option<([f32; 2], f32)>,
     pub ends: Vec<(data::marker::LineTo, u32, [f32; 2])>,
+    /// The dotted ways to the quest targets on other maps (`data::QuestWay`).
+    pub ways: Vec<data::QuestWay>,
     pub cursor: Vec2,
     /// Where the highlight box was put before it took a marker's place (`data::WorldParts::want`).
     pub want: Vec2,
@@ -441,6 +469,7 @@ impl WorldShown {
             custom: w.custom,
             arrow: w.arrow,
             ends: w.ends.clone(),
+            ways: w.ways.clone(),
             cursor,
             want: w.want,
             label: label.map(str::to_string),
@@ -752,6 +781,8 @@ struct WorldRows {
     quests: Vec<RowTile<QuestRow>>,
     nodes: Vec<RowTile<NodeRow>>,
     lines: Vec<RowTile<NodeRow>>,
+    /// The lines of the ways after their first, each under the node it starts at (the tile).
+    way_lines: Vec<(TileId, Vec<RowTile<NodeRow>>)>,
     written: Option<WorldShown>,
 }
 
@@ -761,13 +792,14 @@ impl WorldRows {
             && self.quests.iter().all(|r| ui.is_live(r.tile))
             && self.nodes.iter().all(|r| ui.is_live(r.tile))
             && self.lines.iter().all(|r| ui.is_live(r.tile))
+            && self.way_lines.iter().flat_map(|l| &l.1).all(|r| ui.is_live(r.tile))
     }
 }
 
 /// Make `rows` stand for `keys` in order under the tile at `parent` from `template`, named `name`
 /// (`list::reconcile`), only when the keys changed: a frame whose rows stand for the same records
 /// touches none [design: the markers are hundreds; their moves are writes, not rows].
-fn keep_rows<K: PartialEq + Clone>(ui: &mut Ui, parent: &str, template: &str, rows: &mut Vec<RowTile<K>>, keys: &[K], name: &str) -> Result<(), String> {
+fn keep_rows<K: list::ReconcileKey>(ui: &mut Ui, parent: &str, template: &str, rows: &mut Vec<RowTile<K>>, keys: &[K], name: &str) -> Result<(), String> {
     let same = rows.len() == keys.len() && rows.iter().zip(keys).all(|(r, k)| r.key == *k && ui.is_live(r.tile));
     if same {
         return Ok(());
@@ -964,7 +996,7 @@ fn map_companion_pieces(ui: &Ui, s: &WorldShown) -> Vec<Piece> {
             let colour = if *down { [1.0, 0.25, 0.2, 1.0] } else { [r, g, bl, 1.0] };
             Piece {
                 tile: clip,
-                look: Look::Text { string: name.clone(), font, wrap: None, alignment: super::layout::Alignment::Center, scale: 1.0 },
+                look: Look::Text { string: name.clone(), font, wrap: None, alignment: super::layout::Alignment::Center, scale: 1.0, fallback_halo: false },
                 rect: super::layout::Rect {
                     left: cx,
                     top,
@@ -1014,7 +1046,8 @@ fn num_of(v: f32) -> Value {
 ///   `_MarkerIndex`); a `WorldMapQuestMarkerTemplate` row per quest target and one for the custom
 ///   marker (its own picture, a depth over them); a `WaypointTemplate` node at the arrow and at
 ///   each line's end, and under the start node a `PathLineTemplate` line to each end (`user0` its
-///   length at a magnification of 1, `rotateangle` its direction).
+///   length at a magnification of 1, `rotateangle` its direction), and the ways to quest targets
+///   on other maps ([`write_waypoints`]).
 /// - `MM_WorldMapCursor`: `_x`/`_y` the player's place, `rotateangle` the heading, shown while the
 ///   player is on this map.
 /// - `MM_MapHighlightBox`: `_Title` (the name and the line under it).
@@ -1060,47 +1093,7 @@ fn write_world(ui: &mut Ui, s: &WorldShown, rows: &mut WorldRows) -> Result<(), 
         ui.write_changed(row.tile, "filename", text(file));
         ui.write_changed(row.tile, "depth", Value::Num(depth));
     }
-    // The dotted lines: nodes at the arrow and each end, a line from the start to each end.
-    let start = s.arrow.filter(|_| !s.ends.is_empty()).map(|a| a.0);
-    let mut nodes: Vec<(NodeRow, [f32; 2])> = start.map(|uv| (NodeRow::Start, uv)).into_iter().collect();
-    nodes.extend(s.ends.iter().filter(|_| start.is_some()).map(|&(to, f, uv)| (NodeRow::End(to, f), uv)));
-    // The start node is named apart, so its lines are made under it by path.
-    let start_keys: Vec<NodeRow> = nodes.iter().filter(|n| n.0 == NodeRow::Start).map(|n| n.0).collect();
-    let end_keys: Vec<NodeRow> = nodes.iter().filter(|n| n.0 != NodeRow::Start).map(|n| n.0).collect();
-    let mut start_rows: Vec<RowTile<NodeRow>> = rows.nodes.iter().filter(|r| r.key == NodeRow::Start).cloned().collect();
-    let mut end_rows: Vec<RowTile<NodeRow>> = rows.nodes.iter().filter(|r| r.key != NodeRow::Start).cloned().collect();
-    keep_rows(ui, paths.picture, NODE_TEMPLATE, &mut start_rows, &start_keys, START_NODE_ROW)?;
-    keep_rows(ui, paths.picture, NODE_TEMPLATE, &mut end_rows, &end_keys, NODE_ROW)?;
-    rows.nodes = start_rows.into_iter().chain(end_rows).collect();
-    for row in &rows.nodes {
-        if let Some((_, uv)) = nodes.iter().find(|n| n.0 == row.key) {
-            ui.write_changed(row.tile, "_x", num_of(uv[0]));
-            ui.write_changed(row.tile, "_y", num_of(uv[1]));
-        }
-    }
-    match (start, rows.nodes.iter().find(|r| r.key == NodeRow::Start)) {
-        (Some(from), Some(node)) => {
-            let at = ui.path_of(node.tile);
-            let keys: Vec<NodeRow> = s.ends.iter().map(|&(to, f, _)| NodeRow::End(to, f)).collect();
-            keep_rows(ui, &at, PATH_TEMPLATE, &mut rows.lines, &keys, PATH_ROW)?;
-            for (row, &(_, _, to)) in rows.lines.iter().zip(&s.ends) {
-                let (len, angle) = path_line(from, to, s.usable);
-                ui.write_changed(row.tile, "user0", num_of(len));
-                ui.write_changed(row.tile, "rotateangle", num_of(angle));
-                // The start node's `clips` does not crop its line to the node's box: the
-                // original's line runs from the arrow to the far end, far past the node
-                // [observed: #4685's screenshot of the original's World Map]. The line is cut
-                // by the map's window above the node, as a list row's children are
-                // (`super::list::unclip_row_children`).
-                ui.write_changed(row.tile, fnv_ui::input::OUTSIDE_CLIP, Value::Num(1.0));
-            }
-        }
-        _ => {
-            for r in std::mem::take(&mut rows.lines) {
-                ui.unload_tile(r.tile);
-            }
-        }
-    }
+    write_waypoints(ui, s, paths.picture, rows)?;
     if let Some(cursor) = ui.find_tile(paths.cursor) {
         if let Some((uv, heading)) = s.arrow {
             ui.write_changed(cursor, "_x", num_of(uv[0]));
@@ -1113,6 +1106,88 @@ fn write_world(ui: &mut Ui, s: &WorldShown, rows: &mut WorldRows) -> Result<(), 
     }
     rows.written = Some(s.clone());
     Ok(())
+}
+
+/// The dotted lines of [`write_world`]: nodes at the arrow and each end, a line from the start to
+/// each end; and for a quest target on another map a node at each point of the way there, with a
+/// line under each to the next (#9772), the jump through a door fainter and of smaller dots
+/// (`data::JUMP_ALPHA`, `data::JUMP_DOTS`: the line's `alpha`, and its `height`, whose dots are
+/// as high as the line).
+fn write_waypoints(ui: &mut Ui, s: &WorldShown, picture: &str, rows: &mut WorldRows) -> Result<(), String> {
+    let start = s.arrow.filter(|_| !s.ends.is_empty() || !s.ways.is_empty()).map(|a| a.0);
+    let mut nodes: Vec<(NodeRow, [f32; 2])> = Vec::new();
+    if let Some(uv) = start {
+        nodes.push((NodeRow::Start, uv));
+        nodes.extend(s.ends.iter().map(|&(to, f, uv)| (NodeRow::End(to, f), uv)));
+        nodes.extend(s.ways.iter().flat_map(|w| w.points.iter().enumerate().map(|(i, p)| (NodeRow::Way(w.target, i), p.1))));
+    }
+    let same = rows.nodes.len() == nodes.len() && rows.nodes.iter().zip(&nodes).all(|(r, n)| r.key == n.0 && ui.is_live(r.tile));
+    if !same {
+        let names: Vec<String> = nodes.iter().map(|n| n.0.name()).collect();
+        let wanted: Vec<Wanted<'_, NodeRow>> = nodes.iter().zip(&names).map(|(n, name)| Wanted { key: &n.0, name }).collect();
+        if !list::reconcile(ui, picture, NODE_TEMPLATE, &mut rows.nodes, &wanted) {
+            return Err(format!("{NODE_TEMPLATE} made no {NODE_ROW}"));
+        }
+    }
+    for (row, (_, uv)) in rows.nodes.iter().zip(&nodes) {
+        ui.write_changed(row.tile, "_x", num_of(uv[0]));
+        ui.write_changed(row.tile, "_y", num_of(uv[1]));
+    }
+    let tile_of: HashMap<NodeRow, TileId> = rows.nodes.iter().map(|r| (r.key, r.tile)).collect();
+    match start.zip(tile_of.get(&NodeRow::Start)) {
+        Some((from, &node)) => {
+            // Each end's line and each way's first, under the start.
+            let mut to: Vec<(NodeRow, [f32; 2])> = s.ends.iter().map(|&(to, f, uv)| (NodeRow::End(to, f), uv)).collect();
+            to.extend(s.ways.iter().filter_map(|w| Some((NodeRow::Way(w.target, 0), w.points.first()?.1))));
+            let keys: Vec<NodeRow> = to.iter().map(|t| t.0).collect();
+            let at = ui.path_of(node);
+            keep_rows(ui, &at, PATH_TEMPLATE, &mut rows.lines, &keys, PATH_ROW)?;
+            for (row, &(_, uv)) in rows.lines.iter().zip(&to) {
+                write_line(ui, row.tile, from, uv, s.usable);
+            }
+        }
+        _ => {
+            for r in std::mem::take(&mut rows.lines) {
+                ui.unload_tile(r.tile);
+            }
+        }
+    }
+    // A way's other lines, under the point each starts at; a node gone took its line along.
+    let mut had = std::mem::take(&mut rows.way_lines);
+    for w in s.ways.iter().filter(|_| start.is_some()) {
+        for (i, pair) in w.points.windows(2).enumerate() {
+            let Some(&node) = tile_of.get(&NodeRow::Way(w.target, i)) else { continue };
+            let mut line = had.iter().position(|l| l.0 == node).map(|k| had.swap_remove(k).1).unwrap_or_default();
+            let at = ui.path_of(node);
+            keep_rows(ui, &at, PATH_TEMPLATE, &mut line, &[NodeRow::Way(w.target, i + 1)], PATH_ROW)?;
+            for row in &line {
+                write_line(ui, row.tile, pair[0].1, pair[1].1, s.usable);
+                if pair[1].0 == data::marker::LineTo::Jump {
+                    let height = num(ui, node, "height") / 3.0 * f64::from(data::JUMP_DOTS);
+                    ui.write_changed(row.tile, "height", Value::Num(height));
+                    ui.write_changed(row.tile, "alpha", num_of(255.0 * data::JUMP_ALPHA));
+                }
+            }
+            rows.way_lines.push((node, line));
+        }
+    }
+    // The last point of a shorter way starts no line any more.
+    for r in had.into_iter().flat_map(|l| l.1).filter(|r| ui.is_live(r.tile)).collect::<Vec<_>>() {
+        ui.unload_tile(r.tile);
+    }
+    Ok(())
+}
+
+/// A dotted line's length and direction from texture coordinates `from` to `to` ([`path_line`]).
+fn write_line(ui: &mut Ui, line: TileId, from: [f32; 2], to: [f32; 2], usable: Vec2) {
+    let (len, angle) = path_line(from, to, usable);
+    ui.write_changed(line, "user0", num_of(len));
+    ui.write_changed(line, "rotateangle", num_of(angle));
+    // The start node's `clips` does not crop its line to the node's box: the original's line runs
+    // from the arrow to the far end, far past the node [observed: #4685's screenshot of the
+    // original's World Map]. The line is cut by the map's window above the node, as a list row's
+    // children are (`super::list::unclip_row_children`).
+    ui.write_changed(line, fnv_ui::input::OUTSIDE_CLIP, Value::Num(1.0));
 }
 
 /// The arrow's `brightness`, which the waypoint nodes and the dotted lines copy [documented:
@@ -2085,7 +2160,7 @@ fn describe(w: &Written) -> String {
             m.markers.len(),
             m.quests.len(),
             if m.custom.is_some() { "custom marker" } else { "no custom marker" },
-            if m.arrow.is_some() { m.ends.len() } else { 0 },
+            if m.arrow.is_some() { m.ends.len() + m.ways.iter().map(|w| w.points.len()).sum::<usize>() } else { 0 },
             m.label.as_deref().unwrap_or("nothing"),
             m.mag,
         );
@@ -3598,6 +3673,7 @@ mod tests {
                 custom: Some([0.4, 0.5]),
                 arrow: Some(([0.5, 0.5], 0.25)),
                 ends: vec![(data::marker::LineTo::Marker, 0, [0.4, 0.5]), (data::marker::LineTo::Quest, 77, [0.6, 0.5])],
+                ways: Vec::new(),
                 cursor: on.unwrap_or(view.mid()),
                 want: on.unwrap_or(view.mid()),
                 label,
@@ -3694,6 +3770,49 @@ mod tests {
         assert_eq!(ui.menu(MAP_MENU), Some(menu));
         assert!(describe(&t.written).contains("tab world map, 2 markers, 1 quest markers, custom marker, 2 dotted lines, \"Place 20\" highlighted, magnification 1.00, hints: X Put Marker , device"), "{}", describe(&t.written));
         assert_eq!(t.written.counted.rows, 0, "no list on the World Map");
+    }
+
+    /// #9772: the way to a quest target on another map from the file's templates: a node at each
+    /// point, the line to it under the node before, the jump through the door fainter and lower;
+    /// kept across frames, a shorter way unloads the rest, and none leaves nothing.
+    #[test]
+    fn the_way_to_another_map_is_drawn_node_by_node() {
+        use data::marker::LineTo;
+        let (mut ui, mut t) = (tree_changed(with_world), MapTiles::default());
+        let with = |points: &[(LineTo, [f32; 2])]| {
+            let mut s = world(1.0, [0.5, 0.5], Vec::new());
+            let w = s.world.as_mut().unwrap();
+            (w.quests, w.custom, w.ends) = (vec![(16, [0.6, 0.5])], None, Vec::new());
+            w.ways = if points.is_empty() { Vec::new() } else { vec![data::QuestWay { target: 99, points: points.to_vec() }] };
+            s
+        };
+        let way = [(LineTo::Quest, [0.6, 0.5]), (LineTo::Jump, [0.6, 0.2]), (LineTo::Quest, [0.3, 0.2])];
+        run(&mut ui, Some(with(&way)), &mut t).unwrap();
+        let w = &t.written.world;
+        assert_eq!(w.nodes.iter().map(|r| r.key).collect::<Vec<_>>(), [NodeRow::Start, NodeRow::Way(99, 0), NodeRow::Way(99, 1), NodeRow::Way(99, 2)]);
+        let nodes: Vec<TileId> = w.nodes.iter().map(|r| r.tile).collect();
+        assert_eq!((trait_of(&ui, nodes[2], "_x"), trait_of(&ui, nodes[2], "_y")), (f64::from(0.6f32), f64::from(0.2f32)));
+        let first = w.lines[0].tile;
+        assert_eq!((w.lines.len(), ui.tile(first).parent), (1, Some(nodes[0])));
+        assert!((trait_of(&ui, first, "user0") - 100.0).abs() < 1e-3);
+        let rest: Vec<TileId> = w.way_lines.iter().map(|l| l.1[0].tile).collect();
+        assert_eq!(rest.iter().map(|&l| ui.tile(l).parent).collect::<Vec<_>>(), [Some(nodes[1]), Some(nodes[2])]);
+        // The jump 300 up, faint and half as high as a walk's line; the walk after it 300 left.
+        assert!((trait_of(&ui, rest[0], "user0") - 300.0).abs() < 1e-3);
+        assert!((trait_of(&ui, rest[0], "rotateangle") - std::f64::consts::FRAC_PI_2).abs() < 1e-6);
+        assert_eq!((trait_of(&ui, rest[0], "height"), trait_of(&ui, rest[1], "height")), (1.0, 2.0));
+        assert!((trait_of(&ui, rest[0], "alpha") - 102.0).abs() < 1e-3);
+        assert!(ui.tile(rest[1]).get("alpha").is_none(), "the walk as the file has it");
+        assert!((trait_of(&ui, rest[1], "rotateangle") - std::f64::consts::PI).abs() < 1e-6);
+        assert!(describe(&t.written).contains("1 quest markers, no custom marker, 3 dotted lines"), "{}", describe(&t.written));
+        // Written again: the same tiles.
+        run(&mut ui, Some(with(&way)), &mut t).unwrap();
+        assert_eq!(t.written.world.way_lines.iter().map(|l| l.1[0].tile).collect::<Vec<_>>(), rest);
+        // The way ends at the first door: its other nodes and lines go.
+        run(&mut ui, Some(with(&way[..1])), &mut t).unwrap();
+        assert!(t.written.world.way_lines.is_empty() && !ui.is_live(rest[0]) && !ui.is_live(rest[1]) && ui.is_live(nodes[1]));
+        run(&mut ui, Some(with(&[])), &mut t).unwrap();
+        assert!(t.written.world.nodes.is_empty() && t.written.world.lines.is_empty() && !ui.is_live(first));
     }
 
     /// [design] The rows are made once and kept by record: a pan or a zoom moves the picture and
@@ -3844,6 +3963,7 @@ mod tests {
                 custom: Some(view.local_uv(0.0, 2000.0)),
                 arrow: Some((view.local_uv(1000.0, 2000.0), 0.75)),
                 ends: Vec::new(),
+                ways: Vec::new(),
                 cursor: view.place(1000.0, 2000.0),
                 want: view.place(1000.0, 2000.0),
                 label: Some("Door 7".into()),
@@ -3996,6 +4116,7 @@ mod tests {
             custom: None,
             arrow: Some(([0.5, 0.5], 0.0)),
             ends: Vec::new(),
+                ways: Vec::new(),
             outline: Some((Handle::<Image>::default(), Vec2::new(25.0, 25.0))),
             rows: None,
             want: Vec2::ZERO,
@@ -4078,6 +4199,7 @@ mod tests {
             custom: None,
             arrow: Some(([0.5, 0.5], 1.0)),
             ends: Vec::new(),
+                ways: Vec::new(),
             outline: None,
             rows: None,
             want: Vec2::new(5.0, 6.0),
@@ -4435,8 +4557,8 @@ mod tests {
         let cursor = ui.find_tile(WORLD_CURSOR).unwrap();
         let comp_pieces: Vec<&Piece> = t.pieces.iter().filter(|p| p.tile == clip && matches!(p.look, Look::Text { .. })).collect();
         assert_eq!(comp_pieces.len(), 2, "both companions emitted as text pieces on the tiled World Map");
-        assert_eq!(comp_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0 });
-        assert_eq!(comp_pieces[1].look, Look::Text { string: "Scout Bravo".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0 });
+        assert_eq!(comp_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0, fallback_halo: false });
+        assert_eq!(comp_pieces[1].look, Look::Text { string: "Scout Bravo".into(), font: 2, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0, fallback_halo: false });
         assert_eq!(comp_pieces[1].colour, [1.0, 0.25, 0.2, 1.0], "knocked-out companion drawn in red");
         assert_ne!(comp_pieces[0].colour, [1.0, 0.25, 0.2, 1.0], "conscious companion uses Pip-Boy colour");
         let clip_rect = comp_pieces[0].clip.expect("companion text clipped to World Map window");
@@ -4461,7 +4583,7 @@ mod tests {
         run(&mut ui, Some(zoomed.clone()), &mut t).unwrap();
         let z_pieces: Vec<&Piece> = t.pieces.iter().filter(|p| p.tile == clip && matches!(p.look, Look::Text { .. })).collect();
         assert_eq!(z_pieces.len(), 1);
-        assert_eq!(z_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 1, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0 });
+        assert_eq!(z_pieces[0].look, Look::Text { string: "Scout Alpha".into(), font: 1, wrap: None, alignment: super::super::layout::Alignment::Center, scale: 1.0, fallback_halo: false });
         let z_at = zoomed.world.as_ref().unwrap().view.to_window([0.25, 0.5]);
         assert!((z_pieces[0].rect.left - f64::from(40.0 + z_at.x)).abs() < 1e-3);
         // Local Map emits no companion pieces.

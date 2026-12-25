@@ -2283,7 +2283,7 @@ SetAngleEx	JIP	-	0x27F8	angleX:float/float; angleY:float/float; angleZ:float/flo
 SetAngularVelocity	JIP	-	0x285C	nodeName:string/string; axis:X/Y/Z/axis; velocity:float/float
 SetAngularVelocityEx	JIP	-	0x2911	nodeName:string/string; velocityX:float/float; velocityY:float/float; velocityZ:float/float; setGlobal:0/1/int?
 SetAnimAdditive	kNVSE	-	-	additive anim path:string/string; first person:0/1/int?; reference pose anim path:string/string?; reference pose time point:float/float?
-SetAnimAdditiveInterpsWeightMult	kNVSE	-	0x3951	a:int/int; b:int/int; c:int/int; mult:float/float; flag:int/int?
+SetAnimAdditiveInterpsWeightMult	kNVSE	-	0x3951	a:float/float; b:float/float; c:float/float; mult:float/float; flag:float/float?
 SetAnimCurrentTime	kNVSE	-	-	anim sequence path:string/string; fCurrentTime:float/float
 SetAnimCycleType	kNVSE	-	0x3950	animPath:string/string; cycleType:int/int; flag:int/int?
 SetAnimDestFrame	kNVSE	-	0x3945	animPath:string/string; frame:float/float; flag:int/int?

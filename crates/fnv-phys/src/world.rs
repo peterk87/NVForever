@@ -1683,6 +1683,11 @@ impl PhysWorld {
         self.refs.get(&form_id).into_iter().flatten().map(|&b| body_state(&self.w.bodies[b], self.k)).collect()
     }
 
+    /// Whether a reference has any body (collision) here.
+    pub fn ref_has_body(&self, form_id: u32) -> bool {
+        self.refs.get(&form_id).is_some_and(|b| !b.is_empty())
+    }
+
     /// Angular velocity (radians a second) of each body of a reference, in object order;
     /// `None` for a body that is not dynamic (diagnostics).
     pub fn ref_spins(&self, form_id: u32) -> Vec<Option<[f32; 3]>> {

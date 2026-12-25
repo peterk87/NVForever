@@ -143,12 +143,11 @@ struct Shared {
     /// A guest: the host's key, once its session is made and the service's key for the host
     /// was the one it answered with (a joined-by-address game has none).
     host_key: Option<[u8; 32]>,
-    /// A guest: the address its session with the host is at, once it is made.
-    host_at: Option<SocketAddr>,
-    /// This game's local ports (IPv4, IPv6).
-    ports: (Option<u16>, Option<u16>),
+    /// A guest's last proved direct route to the host.
+    resume: Option<Resume>,
     banned: Vec<[u8; 32]>,
     events: Vec<OnlineEvent>,
+    join_error: Option<crate::join_error::JoinError>,
     asks: Vec<Ask>,
 }
 
@@ -209,6 +208,11 @@ impl Control {
         std::mem::take(&mut lock(&self.0).events)
     }
 
+    /// Detailed reason for the most recent [`OnlineEvent::Failed`], if any.
+    pub fn take_join_error(&self) -> Option<crate::join_error::JoinError> {
+        lock(&self.0).join_error.take()
+    }
+
     /// The host's answer to player `peer` asking to join ([`OnlineEvent::JoinAsk`]).
     pub fn admit(&self, peer: PeerNo, yes: bool) {
         lock(&self.0).asks.push(Ask::Admit(peer, yes));
@@ -234,12 +238,7 @@ impl Control {
     /// None before the session is made, and for a host reached through another player or
     /// a relay: that path is not an address the next run can ask at.
     pub fn resume(&self) -> Option<Resume> {
-        let s = lock(&self.0);
-        let host = s.host_at?;
-        if !matches!(Path::of(host), Path::Lan | Path::Direct) {
-            return None;
-        }
-        Some(Resume { host, host_key: *s.keys.get(&host)?, v4: s.ports.0, v6: s.ports.1 })
+        lock(&self.0).resume
     }
 
     /// Whether `key` is banned in this lobby.
@@ -484,6 +483,9 @@ impl Inner {
         for (port, to, b) in o.take_sends_from() {
             self.socks.send_from(&b, Some(port), to);
         }
+        if let Some(err) = o.take_failure() {
+            lock(&self.shared).join_error = Some(err);
+        }
         for e in o.take_events() {
             match &e {
                 OnlineEvent::HostAt(at) if self.online_path.is_none() => self.online_path = Some(*at),
@@ -574,6 +576,15 @@ impl Inner {
                 }
             }
             self.open(&bytes, from, now);
+        }
+        if let Some(host) = self.host_path {
+            let resume = self.secure.remote_key(host).filter(|_| matches!(Path::of(host), Path::Lan | Path::Direct)).map(|host_key| Resume {
+                host,
+                host_key,
+                v4: self.socks.local_v4_port_to(host),
+                v6: self.socks.local_addr_v6().map(|a| a.port()),
+            });
+            lock(&self.shared).resume = resume;
         }
     }
 
@@ -716,9 +727,9 @@ impl Stack {
     /// A guest's stack for joining by online `code`, with the lobby's password (empty:
     /// none): the session joins [`ONLINE_HOST`].
     /// `edition`: this game's store edition ([`crate::online::HostInfo::edition`]).
-    pub fn join_online(service: &str, code: nvf_signal::code::Code, name: &str, load_order_hash: &str, edition: &str, password: &str, me: Identity) -> io::Result<(Self, Control)> {
+    pub fn join_online(service: &str, code: nvf_signal::code::Code, name: &str, profile: crate::online::GuestProfile<'_>, password: &str, me: Identity) -> io::Result<(Self, Control)> {
         let (mut s, c) = Inner::new(Sockets::guest_anywhere()?, me, false, Some(0));
-        s.online = Some(Online::guest(service, code, name, load_order_hash, edition, s.local_candidates(), password));
+        s.online = Some(Online::guest(service, code, name, profile, s.local_candidates(), password));
         Ok((Self(s.into()), c))
     }
 
@@ -965,6 +976,23 @@ mod tests {
         let (_, ge) = run(&mut host, &mut guest, |e| e.iter().any(|e| matches!(e, Event::Welcomed(_))));
         assert!(ge.contains(&Event::Welcomed(1)), "the same player, in its place again: {ge:?}");
         assert_eq!(ctl.resume().map(|r| r.host), Some(at), "and the run after it can go back too");
+    }
+
+    /// A direct route may use a retained birthday-punch socket instead of the main port.
+    #[test]
+    fn a_guests_next_run_reuses_the_kept_punch_port() {
+        let (mut host, _, at) = host_session();
+        let me = Identity::generate();
+        let socks = Sockets::guest(&[at]).unwrap();
+        let [port]: [u16; 1] = socks.open_extras(1, 1).try_into().expect("one spare loopback socket");
+        assert_ne!(socks.local_addr().unwrap().port(), port);
+        socks.close_extras(1, Some((port, at)));
+        let (stack, ctl) = Stack::guest(socks, me.clone(), 0);
+        let adm = stack.admission();
+        let mut guest = Session::join_on(Box::new(stack), Box::new(adm), &[at], 0, "Guest", token_of(&me.public()));
+        let (_, events) = run(&mut host, &mut guest, |e| e.contains(&Event::Welcomed(1)));
+        assert!(events.contains(&Event::Welcomed(1)), "{events:?}");
+        assert_eq!(ctl.resume().and_then(|r| r.v4), Some(port));
     }
 
     /// Going straight back, only the host the run before was with is taken: something else

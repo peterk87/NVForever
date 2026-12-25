@@ -32,6 +32,9 @@ pub struct UiRequests {
     /// SetTagSkills: how many skills the next tag-skill menu has tagged in all, and
     /// whether the skills tagged before show (`crate::chargen::TagSheet::for_menu`).
     pub set_tags: Option<(usize, bool)>,
+    /// The unit whose SetGlobalTimeMultiplier set it last (for the log, so a slow-motion
+    /// that never ends names the script that asked, from forever-sunset 7b8d4d0a8).
+    pub time_multiplier_by: String,
     /// SetGlobalTimeMultiplier: the game's speed (`None`: never set, 1). The engine
     /// applies it to its clock while no menu holds the game.
     pub time_multiplier: Option<f64>,

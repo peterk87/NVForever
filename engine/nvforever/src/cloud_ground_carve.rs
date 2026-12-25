@@ -214,7 +214,7 @@ impl CarveInputs {
                 wf += wk;
             }
         }
-        (wf > 0.0).then(|| pf / wf)
+        (wf > 0.0).then_some(pf / wf)
     }
 
     /// The fair and broken layers' extinction at `pos` (Bevy world, game units) for a camera at

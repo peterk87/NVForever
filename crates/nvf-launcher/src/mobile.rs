@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use nvf_settings_layout::MOBILE_TAB;
-const TABS: [&str; 5] = ["Gameplay", "Display", MOBILE_TAB, "Graphics", nvf_settings_layout::TWEAKS_TAB];
+const TABS: [&str; 6] = ["Gameplay", "Display", MOBILE_TAB, "Graphics", nvf_settings_layout::COOP_TAB, nvf_settings_layout::TWEAKS_TAB];
 const IMPORT_FIRST: &str = "Import a complete Fallout: New Vegas folder before starting.";
 
 #[derive(Deserialize)]

@@ -20,7 +20,7 @@ radio.md (receivers on and off), doors.md (Open/Close on doors), nif.md §6 (emi
 - "Random Anim Start: … this object kicks off its idle animation at a random start time"
   [documented: Activator]: activators play an idle animation by themselves.
 - `PlayGroup <group> <flag>` plays an animation group on a reference; flags 0 normal,
-  1 immediate start, 2 immediate loop [documented: PlayGroup]. `IsAnimPlaying [group]`
+  1 immediate start, 2 immediate loop [documented: PlayGroup; 0 starts at once too, §5.2.1]. `IsAnimPlaying [group]`
   is used on activators (`myActivator.isAnimPlaying forward`) [documented: IsAnimPlaying].
 - Radios "will automatically play the radio station when turned on" [documented: Radio
   Stations]. Nothing documents how a radio or jukebox looks when on or off.
@@ -193,6 +193,15 @@ groups FalloutNV.esm's scripts play on which objects.
   the vault door control pod `CG04Vault101ControlPodScript` activates its linked
   `VaultGearDoor` (Open 25 s), whose script runs the default activation for anyone but
   the player]. Log: `activator: <ref> opens|closes (its Open|Close sequence)`.
+- **Enabled at run time** (issue #9139) [design]: a reference that starts disabled and
+  is enabled by a script (`nvf_play::script_draw`) gets the same rig as one drawn from
+  the start, by the same rule (`script_draw::rig_role`, nvforever `placed_rigs.rs`): an
+  activator with Open/Close or an idle the activator rig above, a door that opens in
+  place, a container or a terminal the door rig. Before, every script-drawn model with
+  Open/Close got the door rig, so a radio enabled by a script (the Arlington house radio
+  in a Tale of Two Wastelands load order, player report R-JSJZ2JH8) switched its station
+  on and off but never lit its dial [observed in a player's log: no Open or Close line
+  for it]. Log: `activator: 0x<ref> drawn at run time, rigged as render streaming's`.
 - Log: `activator: <ref> (<base>) on|off: plays Open (0.67 s) | plays its idle | holds
   its idle, lights dark, unlit shapes black | keeps its stored look`, and at exit `activator summary: N
   receivers drawn with an on/off look; switched on N times, off N times while drawn`.
@@ -234,6 +243,7 @@ script), and whether that base's model has a sequence named like the group.
   new one starts from its beginning; 2 "Immediate Loop": the current one stops at once
   and the new one starts at the beginning of its loop cycle [documented: GECK wiki
   PlayGroup, owner export]. `PlayGroup Idle 1` returns an actor to normal [documented].
+  **On activators the original does not do what the page says of flag 0: see §5.2.1.**
 - `IsAnimPlaying [AnimGroup]` is 1 while the calling object plays an animation; with a
   group, only an animation of that group's "sequence type"; the page's example is an
   activator, `myActivator.isAnimPlaying forward` [documented: GECK wiki IsAnimPlaying].
@@ -297,6 +307,34 @@ script), and whether that base's model has a sequence named like the group.
   Forward == 1 && IsAnimPlaying Backward != 1` before playing Backward: its author
   expected IsAnimPlaying to tell Forward and Backward apart.
 
+### 5.2.1 What flag 0 does in the original [observed, 2026-12-24]
+
+Capture jobs `p52a_playgroup_flags_9534`, `p52f_playgroup_once_9534` and
+`p52h_playgroup_same_pass_9534` (#9534, #9853; Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9,
+save nvfairport, objects placed on open ground). Read a few times a second to every frame:
+`IsAnimPlaying` per group, the emissive or alpha of three of the object's meshes, and, on
+the force field, whether its shutdown sound plays. The objects: the force field
+`ForceFieldLeftGlow02` (0x000AAE4A; Forward loops, 25 s; Backward plays once, 7.2 s), the
+mainframe `Mainframe01OFF` (0x00058B9B; Backward loops, 9.0 s; Forward once, 1.0 s) and
+`ControlPanel` (0x0013A6AB, no script; Forward and Left once, 2.7 s each; Backward loops).
+
+- **Flag 0 does not wait.** Asked for about 5, 9, 13 and 22 s into the force field's
+  25 s loop, and 2 and 7 s after the mainframe's loop was asked for, the new group was
+  playing from its beginning at the first sample after the call (0.2 s or less), with its
+  sound and its materials. The loop's pass was not finished in any of the six.
+- **Nor for a group played once**: the force field's Forward, asked for with flag 0 about
+  2 s into its 7.2 s Backward, cut it off at once.
+- **Flag 1 showed no difference** in the same trials.
+- **Two groups asked for in one script pass: only the last shows.** The first is never
+  seen to play and is not taken up afterwards, whichever of the two loops, with flags 0
+  and 0, 1 and 0, or 1 and 1. On the force field, Backward then Forward in one pass left no
+  trace of Backward: no shutdown sound, no change of its materials. One frame apart it is
+  the same as far as the next sample shows; about a second apart the second cuts in.
+- **The same play-once group asked for again** about a second into it, with flag 0,
+  starts over from its beginning.
+
+Not checked: flag 2, a loop asked for again while it plays, and actors (§7). One run each.
+
 ### 5.3 Behaviour implemented
 
 - **Rules** (fnv-game `anims`): `PlayGroup` queues a request (reference, group code, its
@@ -319,10 +357,18 @@ script), and whether that base's model has a sequence named like the group.
     ended; a looping one loops until another group replaces it [hypothesis: as the NIF
     cycle types];
   - flags 1 and 2 start it at once from its beginning (2 as 1: no loop-start key, above);
-    flag 0 waits for what plays: a group played once until it ends, a loop (the object's
-    idle included) until its cycle ends [documented flag meanings; that an object's idle
-    counts as "the current animation" is a hypothesis]; a loop asked for again while it
-    plays goes on [design];
+    flag 0 too, as in the original [observed: §5.2.1; the change from waiting for what
+    plays, the page's meaning, is #9852]; a loop asked for again while it plays goes on
+    [design];
+  - a group played once that is under way when a conversation through a talking activator
+    opens stands still until it closes (#9466) [design: the picture otherwise runs on in
+    a conversation, `--menu-pause living`, docs/design/dialogue.md §8; loops, idles and
+    face-to-face conversations keep that]. Dead Money's vault screen (0x010139C0) shows
+    Elijah only in the middle of its `Left`, then shuts, and the terminal's script
+    (0x0100DAD4) opens the talk through the intercom within that moment [observed: the
+    model's keys (`fnvtool nif decode`), the script decompiled]; the original pauses the game in such a
+    conversation, so the screen would stay open for all of it [hypothesis; the player's
+    report on #9466 says it does];
   - an object not drawn keeps the latest request and shows it when drawn: a group played
     once at its end, a loop from its start [design]; meanwhile it is reported not
     playing. An object a script enabled at run time (`nvf_play::script_draw` draws it a
@@ -525,7 +571,8 @@ controller type, with the models, bases and references whose sequences have one:
   the fades of its text keys: a clamped clip once, a looping one until replaced, until
   `PlayGroup Idle`, or until the actor walks [design]. A loop asked for again while it
   plays goes on [design, as for objects]. Flag 0 waits for what plays in the slot (a
-  loop leaves its loop at the end of its pass); 1 and 2 start at once.
+  loop leaves its loop at the end of its pass) [documented meaning; on activators the
+  original does not wait (§5.2.1), on an actor it was not checked]; 1 and 2 start at once.
 - `IsAnimPlaying` sees the group from the call until the clip ends or is replaced, or it
   cannot be played. A group is not an idle for `IsIdlePlaying`, and an actor's idles are
   not groups for `IsAnimPlaying` [hypothesis].
@@ -546,8 +593,8 @@ controller type, with the models, bases and references whose sequences have one:
 ## 8. Sound keys of groups: a trap heard
 
 - The bear trap (`TrapBearTrap`, `beartrap01.nif`, 31 refs; script `0x0002CBA1`): on
-  activation by the player it shows `TrapBearDetectMsg` with "Leave it alone." and
-  "Disarm the Bear Trap."; with Repair at least `trapbearskillreq01` (23, set by stage 1
+  activation by the player it shows `TrapBearDetectMsg` with its two buttons (leave it,
+  disarm it); with Repair at least `trapbearskillreq01` (23, set by stage 1
   of quest `0x0002012B`, which every trap's OnLoad sets) button 1 disarms it and plays
   Forward with flag 1. Forward (clamp, 0.1 s) carries `Sound: TRPBearFire` at 0.033 s;
   Backward `Sound: TRPBearOpen` [observed]. Tripwires (`TrapTripwire01`, 31 refs) carry
@@ -587,8 +634,9 @@ controller type, with the models, bases and references whose sequences have one:
   the effect still applies at the activation [design, #2349] (idles.md §16).
 - Owned water (#5911): a drink from a water activator whose own owner is someone other
   than the player is a crime and its prompt is red; the player's own faction owning it
-  (the Kings' valve after paying Tapper) makes it free. Only a drink's prompt is red;
-  other owned activators are not marked. With the pace below, a hold of Activate counts
+  (the Kings' valve after paying Tapper) makes it free. Only a drink's prompt and an owned
+  bed's (#9607, crime-karma.md §3.8) are red; other owned activators are not marked. With
+  the pace below, a hold of Activate counts
   one crime, not one per sip [hypothesis]; a new press is a new hold. The rule, the
   observations and what is hypothesis are in crime-karma.md §3.8; observer check
   5911-owned-water-valve asks the original the open parts.

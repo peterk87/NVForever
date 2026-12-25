@@ -12,6 +12,7 @@
 //! made after the settings are read, and again for a loaded save); the engine's own
 //! modules read the rest from the resource.
 
+use fnv_extender::traits::*;
 use crate::script::ScriptState;
 use crate::settings::{add_choice_list, add_setting, choice_index, choice_of, choice_part, ChoiceList, Setting, Slider};
 use bevy::prelude::*;
@@ -2217,7 +2218,7 @@ impl Plugin for TweaksPlugin {
         switch!(app, "no-companion-item-damage", "No Companion Item Damage", "The companions' weapons do not wear with use. (Stewie's Tweaks bNoCompanionItemDamage)", game.no_companion_item_damage);
         switch!(app, "modding-needs-skill", "Weapon Mods Need the Skill", "A weapon can be modded only by a player who meets its skill requirement. (Stewie's Tweaks bWeaponModdingSkillRequirement)", game.modding_needs_skill);
         switch!(app, "planting-needs-skill", "Planting Grenades Needs the Skill", "A grenade or mine placed in someone's pocket goes live only if the player meets its skill requirement. (Stewie's Tweaks bPlantingLiveGrenadesRequiresWeaponSkill)", game.planting_needs_skill);
-        switch!(app, "travel-costs-bottle", "Fast Travel Costs a Nuka-Cola", "Each fast travel takes a Nuka-Cola Quantum, Quartz or Victory, and is refused without one. (Stewie's Tweaks bFastTravelCostsSpecialNukaBottles)", game.travel_costs_bottle);
+        switch!(app, "travel-costs-bottle", "Fast Travel Costs a Bottle", "Each fast travel takes one of three rare bottled drinks, and is refused without one; the refusal names them. (Stewie's Tweaks bFastTravelCostsSpecialNukaBottles)", game.travel_costs_bottle);
         switch!(app, "jump-swims-up", "Jump Swims Upwards", "Holding Jump under water swims up, at the walking stroke's speed. (Stewie's Tweaks bJumpSwimsUpwards)", jump_swims_up);
         switch!(app, "armor-sinks", "Armour Causes Sinking", "Medium and heavy body armour pull the player down in water (heavy faster). (Stewie's Tweaks bArmorCausesSinking)", game.armor_sinks);
         switch!(app, "remember-pin-health", "Remember Bobby Pin Wear", "The bobby pin keeps its wear from one lock to the next, kept in the save. (Stewie's Tweaks bRememberBobbyPinHealth)", game.remember_pin_health);
@@ -4206,6 +4207,7 @@ mod tests {
         app.insert_resource(IdleHold {
             added: None,
             frozen: Some(FrozenState { weapon_out: true, lowered: false, pov: Pov::First, sneak: false, intent_sneak: false }),
+            ..Default::default()
         });
         control_button(&mut app, Entity::PLACEHOLDER, InputDevice::KeyboardMouse, Control::LastWeapon, true);
         app.update();
@@ -4249,6 +4251,7 @@ mod tests {
         app.insert_resource(IdleHold {
             added: None,
             frozen: Some(FrozenState { weapon_out: true, lowered: false, pov: Pov::First, sneak: false, intent_sneak: false }),
+            ..Default::default()
         });
         control_button(&mut app, Entity::PLACEHOLDER, InputDevice::KeyboardMouse, Control::DropWeapon, true);
         app.update();

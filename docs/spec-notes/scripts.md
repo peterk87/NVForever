@@ -532,6 +532,9 @@ function does. Tests run the VM in strict mode; the game runs it in lenient mode
     `if` as with the first. What the original does with a ` ,` token is not observed;
     that it is passed over, so the expression stops with two values left, is a
     [hypothesis].
+- The log names the expression a script stops at so, once (`script: <unit> stops at the
+  expression: …`, `EventKind::MalformedExpression`): operands and operators in their
+  compiled order, so a surplus argument stands after its call [design, #9619].
 - Comparisons give 1 or 0; `&&` and `||` test for non-zero; arithmetic is in double
   precision [hypothesis]; vanilla `/` by 0 and `%` by 0 return the left-hand dividend
   (`10 / 0 -> 10.0`, `10 % 0 -> 10.0`) and `%` truncates operands to integers
@@ -635,7 +638,12 @@ in the 5C captures (layer5-captures.md §5) unless tagged:
   Fail flag is applied after its script [hypothesis on the order].
 - **Complete and Fail Quest flags both set completed** (GetQuestCompleted 1) and do not
   stop the quest; only a script's StopQuest does (VMS22, VMS16 stage 110).
-- **A Fail Quest stage on a quest already completed leaves it completed** [observed: a
+- **A Fail Quest stage on a quest already completed leaves it completed** [observed:
+  capture job o47b_fail_after_complete_8576, 2026-12-20: VMS22 90 then 100 and
+  NVDLC02MS02 100 then NVDLC02MQ04 10 read GetQuestCompleted 1, GetQuestFailed 0; VMS16
+  110 then 100 stays failed (GetQuestFailed 1); MS02 still reads GetQuestRunning 1 after
+  its stage 255, whose script has no StopQuest; observer check
+  8576-fail-stage-after-complete. Before that: a
   player's account of the original, #8576, Honest Hearts: Bighorners of the Eastern
   Virgin, turned in, stays completed when Crush the White Legs begins; hypothesis: that
   the fail flag is the step the original leaves out]. The data [observed: `fnvtool
@@ -1253,11 +1261,13 @@ Ownership lives in the reference's Layer 4 extra data; SetOwnership with no owne
 the player's base (0x7) [documented]. Destruction: the stage is the highest DSTD index
 whose health percent the remaining health (DEST health − damage) has fallen to, and
 GetDestructionStage gives it counted from 1 (index + 1), 0 when damaged above every stage,
-−1 without data or damage [documented −1: GECK wiki GetDestructionStage; the rest
-hypothesis; the count from 1 fits the masters' scripts, which compare it with values only
-it reaches: Zeta's generator core (eight stages) disables itself at 7, its Destroy stage,
-and tests 8; Point Lookout's Brain (seven stages) bursts at 7; DLC04DarMuckBubble (two
-stages) tests `>= 2` (#3053, observer check 247)]; a stage with the Destroy flag sets the
+−1 without data or damage [documented −1: GECK wiki GetDestructionStage; observed
+2026-12-24, original game, captures `p51a_car_burn_4798` and `p51b_car_after_blast_4798`
+(#9844): −1 on an untouched `Car01`, 0 once damaged above its first stage, then 1 to 6 for
+its six stages, whose damage-stage fields equal the index, so it is not that field that is
+read. The mantis egg 0x000EF40C read 2, then 3, and its script placed 12 nymphs, not 24:
+the block runs once per change, not once per stage passed]; a stage with the Destroy flag
+sets the
 destroyed state, one with Disable disables the reference, a stage change runs
 OnDestructionStageChange [hypothesis from the flag names]; a block with a parameter
 (`Begin OnDestructionStageChange 3`) runs only for the stage reached counted from 1 (DSTD

@@ -105,19 +105,7 @@ pub struct CoopSeat {
     pub guest: bool,
 }
 
-/// The first reference of the engine-only puppets that stand for the other players on a
-/// game that has no stand-in actor for them (a guest's; the puppet of player `id` is
-/// `PUPPET_BASE + id`).
-pub const PUPPET_BASE: u32 = 0xFE00_C000;
-/// How many puppet references there are (a lobby has far fewer players).
-pub const PUPPET_COUNT: u32 = 0x100;
-
-/// Whether reference `id` is a player's actor in any game: the player's own, a host's
-/// stand-in for another player (`coop_actors`), or a puppet of one. A player's weapon is
-/// that player's, so none of these ever drops one as it goes down or dies [design].
-pub fn is_player_actor(id: u32, stand_in: bool) -> bool {
-    id == fnv_sim::FormId::PLAYER_REF.0 || stand_in || (PUPPET_BASE..PUPPET_BASE + PUPPET_COUNT).contains(&id)
-}
+pub use fnv_game::coop::{is_player_actor, PUPPET_BASE, PUPPET_COUNT};
 
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]

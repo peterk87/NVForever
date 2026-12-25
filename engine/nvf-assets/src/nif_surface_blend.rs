@@ -730,6 +730,7 @@ impl MaterialExtension for NifSurfaceBlend {
         blend_interface(descriptor, key.bind_group_data.1);
         // The landscape takes no bounce light, and this surface is partly the landscape's.
         rtgi_volume_opt_out(descriptor);
+        crate::nif_material::surface_weather_opt_in(descriptor);
         rt_effects_opt_out(descriptor);
         Ok(())
     }

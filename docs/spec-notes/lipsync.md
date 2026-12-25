@@ -622,7 +622,7 @@ Screenshots are kept privately, outside the repository.
   completed at stage 200; 52 `voice: playing` lines (Doc Mitchell's 23 SayTo lines and
   the 29 responses of the two conversations) and 52 `lip: animating` lines, none
   skipped, none cut.
-- **Doc Mitchell's first line in close-up** ("You're awake. How about that.", 34 shots
+- **Doc Mitchell's first line in close-up** (34 shots
   0.1 s apart, each timed against the `lip: animating` log line): mouth a little open
   0.10 s in, open at 0.32 s ("You're"), rounded at 0.48 s (the w of "awake"), teeth
   showing at 0.78 s, closed from 1.0 to 1.3 s (the pause between the sentences), open

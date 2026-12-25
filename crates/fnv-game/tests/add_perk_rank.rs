@@ -29,7 +29,7 @@ fn with_game(test: impl FnOnce(&mut Game)) {
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, table, &json, &refs);
     assert_eq!(data.perks[&FormId(RANKED)].ranks, 3, "the synthetic perk has three ranks");
-    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let mut g = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
     test(&mut g);
 }
 

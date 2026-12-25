@@ -48,7 +48,7 @@ fn load(dir: &Path) -> Loaded {
 
 fn guest(l: &Loaded) -> Game<'_> {
     let world = World::new(&l.forms, &l.refs, SimConfig::default());
-    let mut g = Game::new(&l.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&l.data, world, GameConfig::default());
     g.new_game();
     g.coop_guest = true;
     g.world_logic_off = true;
@@ -89,7 +89,7 @@ fn a_host_reward_arrives_once() {
     let l = load(&dir);
     let vmq01 = l.data.by_edid("VMQ01").expect("VMQ01 is in FalloutNV.esm");
 
-    let mut host = Game::new(&l.data, World::new(&l.forms, &l.refs, SimConfig::default()), GameConfig::default());
+    let mut host = fnv_extender::new_game(&l.data, World::new(&l.forms, &l.refs, SimConfig::default()), GameConfig::default());
     host.new_game();
     host.coop_rewards.on = true;
 

@@ -122,7 +122,12 @@ fn show(mut commands: Commands, script: Option<Res<ScriptState>>, world: Option<
         }
         let aware = game.awareness.get(id);
         let look = aware.and_then(|a| match a.state {
-            State::Combat => a.combat_target().map(|(t, _)| if t == FormId::PLAYER_REF { LookAt::Player } else { LookAt::Actor(t.0) }),
+            // One it only still knows of: where it last knew it to be (#9215).
+            State::Combat => a.combat_target().map(|(t, x)| match t {
+                _ if !a.perceives(t) => LookAt::Point([x.at[0], x.at[1], x.at[2] + EYE_HEIGHT * CHEST]),
+                FormId::PLAYER_REF => LookAt::Player,
+                _ => LookAt::Actor(t.0),
+            }),
             State::Alert | State::Lost => a.search_alarm().map(|x| LookAt::Point([x.at[0], x.at[1], x.at[2] + EYE_HEIGHT * CHEST])),
             State::Normal => None,
         });

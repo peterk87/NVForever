@@ -122,7 +122,7 @@ fn startup_and_save_restore_waits_for_first_person_rig_before_load_camera1st_att
     // production `run_pending_script_runner_files` must WAIT instead of firing Moment::Load
     // with `ModelState::Loading`.
     with_world(&mut rt, &mut sim, |rt| {
-        run_pending_script_runner_files(rt, true);
+        run_pending_script_runner_files(rt, true, false);
     });
     assert!(
         rt.load_files,
@@ -145,7 +145,7 @@ fn startup_and_save_restore_waits_for_first_person_rig_before_load_camera1st_att
         ],
     );
     with_world(&mut rt, &mut sim, |rt| {
-        run_pending_script_runner_files(rt, true);
+        run_pending_script_runner_files(rt, true, false);
     });
     assert!(!rt.load_files, "Moment::Load must run once FirstPerson is published");
     let changes = rt.game.scene.take_attachment_changes();

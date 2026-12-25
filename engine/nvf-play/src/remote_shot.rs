@@ -82,6 +82,7 @@ pub struct Flight {
     pub id: u64,
     pub proj: FormId,
     pub weapon: FormId,
+    pub shooter: FormId,
     p: Projectile,
     /// A beam stands where it was found at once: from, to, and what is left of its fade.
     beam: Option<(V3, V3)>,
@@ -100,7 +101,8 @@ impl Flight {
     pub fn new(id: u64, r: &Remote, stats: &ProjectileStats, gravity: f32, tuning: &CombatTuning) -> Option<Flight> {
         // No explosion: its blast is its own item, and a flight that cannot explode cannot
         // hurt.
-        let shooter = Some(shooter_actor(r.shooter));
+        let shooter_id = shooter_actor(r.shooter);
+        let shooter = Some(shooter_id);
         let mut p = Projectile::spawn(stats, None, r.origin, r.dir, shooter, gravity, tuning);
         let once = p.hitscan;
         // The flamer's PROJ is a Flame with the Hitscan flag: found at once it would leave
@@ -111,7 +113,7 @@ impl Flight {
             p.hitscan = false;
         }
         let drawn = matches!(p.motion, Motion::Flame | Motion::Beam) || (p.motion == Motion::Missile && !p.hitscan);
-        (drawn && !p.mine).then(|| Flight { id, proj: r.projectile, weapon: r.weapon, dir: vec::normalize(r.dir), p, beam: None, left: stats.fade_duration, fade: stats.fade_duration, age: 0.0, once })
+        (drawn && !p.mine).then(|| Flight { id, proj: r.projectile, weapon: r.weapon, shooter: FormId(shooter_id as u32), dir: vec::normalize(r.dir), p, beam: None, left: stats.fade_duration, fade: stats.fade_duration, age: 0.0, once })
     }
 
     /// Whether it is still to be drawn.

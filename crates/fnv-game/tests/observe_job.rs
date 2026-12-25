@@ -20,6 +20,9 @@ const CELL: u32 = 0x200;
 const NPC_BASE: u32 = 0x800;
 const NPC_A: FormId = FormId(0x300);
 const NPC_B: FormId = FormId(0x301);
+const ITEM: u32 = 0x700;
+const QUEST: u32 = 0x600;
+const STATE_JOB: &str = include_str!("data/state_fixture.steps.json");
 
 fn npc(fid: u32, edid: &str) -> Vec<u8> {
     let mut acbs = Vec::with_capacity(24);
@@ -59,7 +62,17 @@ fn plugin_bytes() -> Vec<u8> {
     // The clock globals the job's header, `remember` and `until` scripts read.
     let glob = |fid: u32, edid: &str, v: f32| record(b"GLOB", 0, fid, &[sub(b"EDID", z(edid)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", v.to_le_bytes().to_vec())]);
     let globs = [glob(0x900, "GameYear", 2281.0), glob(0x901, "GameMonth", 10.0), glob(0x902, "GameDay", 19.0), glob(0x903, "GameHour", 8.0), glob(0x904, "TimeScale", 30.0), glob(0x905, "GameDaysPassed", 1.0)].concat();
-    [tes4(), top(b"GLOB", &globs), top(b"NPC_", &npc(NPC_BASE, "ObserveJobNpc")), top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells)))].concat()
+    // For the state job (#8767): a global, an item and a quest with two stages. (The
+    // plugin has no player record, so the job gives the item to an actor.)
+    let globs = [globs, glob(0x906, "StateJobGlobal", 1.0)].concat();
+    let misc = record(b"MISC", 0, ITEM, &[sub(b"EDID", z("StateJobItem")), sub(b"DATA", [1i32.to_le_bytes(), 1f32.to_le_bytes()].concat())]);
+    let quest = record(
+        b"QUST",
+        0,
+        QUEST,
+        &[sub(b"EDID", z("StateJobQuest")), sub(b"INDX", 10i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![0]), sub(b"INDX", 20i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![0])],
+    );
+    [tes4(), top(b"GLOB", &globs), top(b"MISC", &misc), top(b"QUST", &quest), top(b"NPC_", &npc(NPC_BASE, "ObserveJobNpc")), top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells)))].concat()
 }
 
 struct Fixture {
@@ -83,7 +96,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.new_game();
     g
 }
@@ -91,7 +104,11 @@ fn game(f: &Fixture) -> Game<'_> {
 /// Runs the job to its end, one job tick and one game frame a loop, as the engine does.
 /// `each` is called after every loop with the loop's number (to stage an event).
 fn run(g: &mut Game<'_>, each: &mut dyn FnMut(&mut Game<'_>, u32)) -> (Vec<Json>, Vec<String>) {
-    let mut job = SessionJob::parse(JOB).expect("the committed job parses");
+    run_job(JOB, g, each)
+}
+
+fn run_job(text: &str, g: &mut Game<'_>, each: &mut dyn FnMut(&mut Game<'_>, u32)) -> (Vec<Json>, Vec<String>) {
+    let mut job = SessionJob::parse(text).expect("the committed job parses");
     let mut lines = Vec::new();
     let mut console = Vec::new();
     for n in 0..5000 {
@@ -101,6 +118,11 @@ fn run(g: &mut Game<'_>, each: &mut dyn FnMut(&mut Game<'_>, u32)) -> (Vec<Json>
             if line.eq_ignore_ascii_case("coc ObserveJobCell") {
                 g.world.get(FormId::PLAYER_REF).expect("the player").cell = Some(FormId(CELL));
                 g.player_entered(Some(FormId(CELL)));
+            }
+            // `set <global> to <value>`, as the engine's console does it.
+            if let ["set", name, "to", value] = line.split_whitespace().collect::<Vec<_>>()[..] {
+                let id = *g.world.forms.edids.get(&name.to_ascii_lowercase()).ok_or("no such global")?;
+                g.set_global_by_script(id, value.parse().map_err(|_| "not a number")?).map_err(|e| format!("{e:?}"))?;
             }
             Ok(())
         };
@@ -219,4 +241,71 @@ fn an_event_is_probed_when_it_is_raised_and_written_before_the_next_sample() {
     assert!(of_kind(&lines, "events_lost").is_empty());
     // After the job the game listens for nothing.
     assert!(!g.handled("onhit"));
+}
+
+/// A `result` line's value by label and field.
+fn result(lines: &[Json], label: &str, field: &str) -> Json {
+    let found: Vec<&Json> = lines.iter().filter(|l| l["kind"] == "result" && l["label"] == label && l["field"] == field).collect();
+    assert_eq!(found.len(), 1, "one {label} result for {field}: {found:?}");
+    found[0]["value"].clone()
+}
+
+/// The state job (tools/capture/state_job.py, #8767): reads, the statements that set the
+/// state, reads again. The same file would run in the original; here our engine is put
+/// into the state by it and answers the reads.
+#[test]
+fn a_state_job_sets_the_state_and_reads_it_back() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (lines, console) = run_job(STATE_JOB, &mut g, &mut |_, _| {});
+    assert!(of_kind(&lines, "error").is_empty(), "no step failed: {:?}", of_kind(&lines, "error"));
+    assert!(lines.iter().all(|l| l["kind"] != "result" || l["error"].is_null()), "every read answered: {lines:?}");
+    assert_eq!(console, ["set StateJobGlobal to 7"]);
+    // For the tool's own compare (tools/capture/tests): NVF_STATE_TEST_OUT=<file> keeps the lines.
+    if let Some(out) = std::env::var_os("NVF_STATE_TEST_OUT") {
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(out, text).expect("NVF_STATE_TEST_OUT is writable");
+    }
+    let v = |label: &str, field: &str| result(&lines, label, field).as_f64().unwrap_or_else(|| panic!("{label} {field} is not a number"));
+
+    // Before: the plugin's own state.
+    assert_eq!(v("before", "quest_running.@quest"), 0.0);
+    assert_eq!(v("before", "stage_done.@quest.10"), 0.0);
+    assert_eq!(v("before", "global.StateJobGlobal"), 1.0);
+    assert_eq!(v("before", "item_count.@a.@item"), 0.0);
+    assert_eq!(v("before", "disabled.0x00000301"), 0.0);
+    // After: what the entries asked for, through the script functions themselves.
+    assert_eq!(v("after", "quest_running.@quest"), 1.0);
+    assert_eq!(v("after", "stage_done.@quest.10"), 1.0);
+    assert_eq!(v("after", "stage"), 10.0);
+    assert_eq!(v("after", "stage_20_not_done"), 0.0);
+    assert_eq!(v("after", "global.StateJobGlobal"), 7.0);
+    assert_eq!(v("after", "item_count.@a.@item"), 5.0, "3 from the entry and 2 from the script entry");
+    assert_eq!(v("after", "av.@a.Strength"), 9.0);
+    assert_eq!(v("after", "disabled.0x00000301"), 1.0);
+}
+
+/// The probe sets of #8796 (MCM inside the pause menu, kNVSE on the player) have not run in
+/// the original yet; until they have, this holds that our own run-time compiler takes
+/// every row, so the first run in either game is not lost to a row that does not compile.
+/// What the rows answer here means nothing (the fixture has no pause menu, MCM or player
+/// record).
+#[test]
+fn the_menu_and_player_probe_sets_compile_row_by_row() {
+    for (name, text) in [
+        ("mcm_menu", include_str!("../../../tools/capture/jip-probes/mcm_menu.steps.json")),
+        ("knvse_player", include_str!("../../../tools/capture/jip-probes/knvse_player.steps.json")),
+    ] {
+        let f = fixture();
+        let mut g = game(&f);
+        let (lines, _) = run_job(text, &mut g, &mut |_, _| {});
+        let results = of_kind(&lines, "result");
+        let steps = serde_json::from_str::<Json>(text).expect("json")["steps"].as_array().expect("steps").len();
+        assert_eq!(results.len(), steps, "{name}: one answer a row");
+        let errors: Vec<String> = results.iter().filter_map(|r| r.get("error").map(|e| format!("{}: {e}", r["label"]))).collect();
+        // The fixture has no FalloutNV.esm, so the player's form is not found: a call on it
+        // answers "called on no reference". Any other error is a row our engine cannot run.
+        let bad: Vec<&String> = errors.iter().filter(|e| !e.contains("called on no reference")).collect();
+        assert!(bad.is_empty(), "{name}: {bad:#?}");
+    }
 }

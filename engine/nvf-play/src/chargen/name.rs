@@ -54,7 +54,7 @@ pub struct NameMenu {
     pub prompt: String,
     /// The Ok button's word ([`OK_SETTING`]).
     pub ok: String,
-    /// A script's text input menu (ShowTextInputMenu, `fnv_game::nvse_jip12`) in place
+    /// A script's text input menu (ShowTextInputMenu, `fnv_extender::nvse_jip12`) in place
     /// of the character's name: its own title, size and rules.
     pub script: Option<ScriptInput>,
     /// The longest name taken (`fnv_game::chargen::name_limit`).
@@ -74,7 +74,7 @@ pub struct ScriptInput {
 impl ScriptInput {
     /// The rules of the script's menu; the box the script's size, the name box's when it
     /// gives none [hypothesis: the size is the box's].
-    pub fn of(t: &fnv_game::nvse_jip12::TextInput) -> ScriptInput {
+    pub fn of(t: &fnv_extender::nvse_jip12::TextInput) -> ScriptInput {
         let size = Vec2::new(if t.size.0 > 0.0 { t.size.0 } else { BOX.x }, if t.size.1 > 0.0 { t.size.1 } else { BOX.y });
         ScriptInput { size, min: t.min, max: t.max, digits_only: t.digits_only, enter_closes: t.enter_closes }
     }
@@ -98,7 +98,7 @@ impl NameMenu {
 
     /// A script's text input menu: the title over an empty text; the box the script's
     /// size, the name box's when it gives none [hypothesis: the size is the box's].
-    pub fn script(t: &fnv_game::nvse_jip12::TextInput, game: Option<&fnv_game::Game<'_>>) -> NameMenu {
+    pub fn script(t: &fnv_extender::nvse_jip12::TextInput, game: Option<&fnv_game::Game<'_>>) -> NameMenu {
         let ok = match game {
             Some(g) => fnv_game::ui_loading::game_string(g, OK_SETTING),
             None => fnv_ui::strings::built_in(OK_SETTING).unwrap_or_default().to_owned(),
@@ -108,7 +108,7 @@ impl NameMenu {
 
     /// The script's rules as they stand now: SetTextInputExtendedProps may change them
     /// while the box is open (#2018). The text is cut to a shorter limit.
-    pub fn update_rules(&mut self, t: &fnv_game::nvse_jip12::TextInput) -> bool {
+    pub fn update_rules(&mut self, t: &fnv_extender::nvse_jip12::TextInput) -> bool {
         let now = ScriptInput::of(t);
         if self.script.as_ref().is_none_or(|r| *r == now) {
             return false;

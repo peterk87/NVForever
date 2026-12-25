@@ -805,6 +805,9 @@ struct EnemyRoot;
 #[derive(Component)]
 struct HpPiece;
 
+#[derive(Component)]
+struct CompassPiece;
+
 /// The name of the place ahead, over the health and compass piece (the HUD Marker Name
 /// tweak).
 #[derive(Component)]
@@ -878,7 +881,7 @@ fn place_name(
         let game = &script.as_deref()?.rt.as_ref()?.game;
         let cell = game.cell_of(fnv_sim::FormId::PLAYER_REF);
         if region.0 != cell || cell.is_none() {
-            *region = (cell, fnv_game::nvse_jg5::player_region_name(game));
+            *region = (cell, fnv_extender::nvse_jg5::player_region_name(game));
         }
         region.1.clone()
     })();
@@ -911,6 +914,9 @@ fn place_name(
 #[derive(Component)]
 struct ApPiece;
 
+#[derive(Component)]
+struct ApMeter;
+
 /// The parts of the HUD the player's Hide HUD key has hidden: `on` while hidden, and which
 /// parts it hides (the tweak's switches, set by `crate::tweaks`) [design:
 /// docs/design/tweaks.md].
@@ -941,20 +947,29 @@ impl HudHidden {
 /// itself.
 #[allow(clippy::type_complexity)]
 fn hide_parts(
-    hidden: Res<HudHidden>,
-    mut hp: Query<&mut Visibility, (With<HpPiece>, Without<ApPiece>, Without<SneakText>, Without<crate::tiles::vanilla::WordsRoot>)>,
+    (hidden, fx): (Res<HudHidden>, Option<Res<crate::codemod_p3c::Phase3cBridge>>),
+    mut ap_meter: Query<&mut Visibility, (With<ApMeter>, Without<AmmoText>, Without<HpPiece>, Without<ApPiece>, Without<SneakText>, Without<crate::tiles::vanilla::WordsRoot>)>,
+    mut ammo: Query<&mut Visibility, (With<AmmoText>, Without<HpPiece>, Without<ApPiece>, Without<SneakText>, Without<crate::tiles::vanilla::WordsRoot>)>,
+    mut hp: Query<(&mut Visibility, Has<CompassPiece>), (With<HpPiece>, Without<ApPiece>, Without<SneakText>, Without<crate::tiles::vanilla::WordsRoot>)>,
     mut ap: Query<&mut Visibility, (With<ApPiece>, Without<HpPiece>, Without<SneakText>, Without<crate::tiles::vanilla::WordsRoot>)>,
     mut sneak: Query<&mut Visibility, (With<SneakText>, Without<HpPiece>, Without<ApPiece>, Without<crate::tiles::vanilla::WordsRoot>)>,
     mut words: Query<&mut Visibility, (With<crate::tiles::vanilla::WordsRoot>, Without<HpPiece>, Without<ApPiece>, Without<SneakText>)>,
 ) {
-    for mut v in &mut hp {
-        v.set_if_neq(hidden.corner(hidden.compass));
+    let hide = |name| fx.as_deref().is_some_and(|b| b.hud_hidden(name));
+    for (mut v, compass) in &mut hp {
+        v.set_if_neq(if hide(if compass { "compass" } else { "hp" }) { Visibility::Hidden } else { hidden.corner(hidden.compass) });
     }
     for mut v in &mut ap {
         v.set_if_neq(hidden.corner(hidden.ammo));
     }
+    for mut v in &mut ap_meter {
+        v.set_if_neq(if hide("ap") { Visibility::Hidden } else { Visibility::Inherited });
+    }
+    for mut v in &mut ammo {
+        v.set_if_neq(if hide("ammo") { Visibility::Hidden } else { Visibility::Inherited });
+    }
     for mut v in &mut sneak {
-        v.set_if_neq(hidden.corner(hidden.sneak));
+        v.set_if_neq(if hide("sneak") { Visibility::Hidden } else { hidden.corner(hidden.sneak) });
     }
     if hidden.on && hidden.needs {
         for mut v in &mut words {
@@ -1297,7 +1312,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
         // The actors' ticks first, under the bracket's top rail and the strip (#5591):
         // a layer of their own at the compass's size, before the health piece.
         root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::Compass))).with_children(|wrapper| {
-          wrapper.spawn((HpPiece, piece.clone(), DrawnByTiles)).with_children(|p| {
+          wrapper.spawn((HpPiece, CompassPiece, piece.clone(), DrawnByTiles)).with_children(|p| {
             p.spawn((CompassTicks, marks.clone()));
           });
         });
@@ -1311,7 +1326,7 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
         });
         // The compass is a sibling so changing health size cannot resize its marks.
         root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::Compass))).with_children(|wrapper| {
-          wrapper.spawn((HpPiece, piece, DrawnByTiles)).with_children(|p| {
+          wrapper.spawn((HpPiece, CompassPiece, piece, DrawnByTiles)).with_children(|p| {
             info!("compass: heading at x {x} of {w}, the strip's N at {n}, fading from {f}", x = COMPASS_HEADING, w = COMPASS.x, n = STRIP_HEADING, f = STRIP_FADE.0);
             let mut window_node = at(COMPASS_AT.x, COMPASS_AT.y, COMPASS.x, COMPASS.y);
             window_node.overflow = Overflow::clip();
@@ -1355,9 +1370,11 @@ fn spawn_hud(commands: &mut Commands, art: &mut Art, images: &mut Assets<Image>,
         root.spawn((screen.clone(), Pickable::IGNORE, crate::hud_readability::HudSize(crate::hud_readability::Part::ActionPoints))).with_children(|wrapper| {
           wrapper.spawn((ApPiece, piece, DrawnByTiles)).with_children(|p| {
             spawn_bracket(p, &art.right_bracket, RIGHT_BRACKET_X, &[RIGHT_UPRIGHT, DIVIDER], color, Decoration::RightBracket);
+            p.spawn((ApMeter, at(0.0, 0.0, AP_PANEL.x, AP_PANEL.y))).with_children(|p| {
             let vector = VectorRow { bracket: Decoration::RightBracket, picture_x: RIGHT_BRACKET_X, lift: 0.0 };
             spawn_row(p, Bar::ActionPoints, places.ap_meter, places.meter_y, METER_WIDTH, PIPS, amber(METER_BRIGHTNESS), vector);
             label(p, HudLabel { end: Some((AP_LABEL_END, ap())), bold: true, ..HudLabel::at(ap(), places.ap_label, UPPER_BASE) });
+            });
             p.spawn((ConditionRow, at(0.0, 0.0, DIVIDER, AP_PANEL.y), Visibility::Inherited)).with_children(|row| {
                 // Ending at its place, so it keeps it when the letters change ([`relabel`]):
                 // `Places::cnd_label` is measured in the font the HUD was spawned in.

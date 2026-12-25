@@ -112,7 +112,7 @@ below 30).
 - **Asked again** [hypothesis: owner report 2026-10-18, the game hands the mirror over
   once]: the opening asks Doc Mitchell for `VCG01DocGiveMirror` twice, by stage 30's
   `PlayIdle` and 3 s later (the stage's `fQuestTimer`, then stage 35's `SayTo`) as the
-  speaker idle of "How'd I do?" (INFO 0x00104BF8) [observed: VCG01 stage scripts, INFO
+  speaker idle of his question (INFO 0x00104BF8) [observed: VCG01 stage scripts, INFO
   0x00104BF7 end script `SetStage VCG01 30`]. The clip lasts 3.00 s, so the second ask
   comes while the first holds its last pose and fades out; started over, Doc handed the
   mirror over a second time. Ours: an idle asked by a script or a dialogue line while
@@ -412,7 +412,7 @@ words, with where ours stands:
   `SpecialIdle_NVCG01DocGiveMirror.kf` (3.00 s, text keys start and end only) has,
   beside the body tracks, a `Weapon` track and a track for `##Dummy01_Reflectron01`
   (B-spline translation, rotation and scale). Drawn rigid, the mirror hung 2 m from his
-  hand, out of sight (owner report 2026-10-18: not shown before "How'd I do?"). Ours:
+  hand, out of sight (owner report 2026-10-18: not shown before that question). Ours:
   the node of an object's model that the idle's clip has a track for is posed by that
   track every frame, under the `Prn` bone with the transforms above it in the model
   (`anim_objects.rs`; log `anim object: … node ##Dummy01_Reflectron01 follows the
@@ -1052,6 +1052,15 @@ sessions; the frame rate was lower, the clock normal):
   (docs/design/combat-ai.md §17.1). How often the original's Ghosts hop, and whether a
   hop moves them, is observer check 8449-ghost-people-dodges-and-throws.
 
+### 14.5 Switched off: the powered-down pose (#1977, #9167)
+
+A creature that a script set unconscious stands in its tree's idle that asks
+GetUnconscious, looping until SetUnconscious 0 (`Game::unconscious_idle`), as its standing
+look. It starts no fidget meanwhile. Knocked out or knocked down as well, or dead, it lies
+and takes no look (`idles.rs`, `lies_fallen`). Between #7043 and #9167 the filter for the
+fidgets kept the look from the switched-off too, and TTW's protectrons stood in their pods
+in the waking stance [observed: report R-LEUUB352].
+
 ## 15. Idles that hold their actor in place (issue #1072, 2026-10-31)
 
 **The case** [observed in the data, `fnvtool esm decode`, FalloutNV.esm]: Oliver Swanick
@@ -1109,6 +1118,15 @@ stop using the existing idle stop path.
 <name> (<ref>) stands while its idle shows`, `idle hold: <name> (<ref>) breaks out of its
 idle to walk` (or `for combat`) and `idle hold: <name> (<ref>) may walk again: its idle
 has gone`. Smoke `idle-hold-oliver`.
+
+**Liberty Prime's gate idle** (#8288; Tale of Two Wastelands, MQ11LD). At the last gate of
+his march the package 0x0A078828 ends with `LPpylonShake` (0x0008F7BD), asked for while he
+is still in combat. In NVForever it is not held (no `, its legs held` in its line), so
+combat does not break it off: he walked on 15.7 s after it began, the clip's length
+[observed in NVForever, 2026-12-24, smoke `ttw-prime-gate-idle-in-combat`]. Whether the
+original lets a package's end idle that *does* pose the legs play on through the combat it
+was asked for in is open: observer check
+[8288-package-end-idle-in-combat](../handoff/observer-checks/8288-package-end-idle-in-combat.md).
 
 ## 16. Activating: the drinking idles (issue #2349, 2026-11-14)
 
@@ -1201,6 +1219,8 @@ the original plays one. The tree holds it under a root of its own that nothing a
     so the crossing's snapshot holds the drink's bits, `release_ended` keeps them while the
     drink goes on, and `lock_holder` still names the crossing first for overlapping groups
     [design].
+  - The player's Cannibal act is held by the same system, in third person and with looking
+    about left free (`control::HeldBy::Devour`; perk-activation.md §3, #9523).
   - The log says `idle: the player's drink holds controls until it ends (Activate)` and
     `idle: the player's drink lets go of controls`. Unlike a scripted idle that drives the
     camera node (§4), it does not hold the position (`PlayerIdles::held` stays empty): the

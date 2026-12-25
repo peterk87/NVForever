@@ -5,7 +5,7 @@ note = "stock FalloutNV.esm only: attaches 10mmpistol.nif to Laser Rifle (000043
 areas = ["combat", "camera", "scripts"]
 paths = [
   "crates/fnv-game/src/nif_blocks.rs",
-  "crates/fnv-game/src/nvse_jippp.rs",
+  "crates/fnv-extender/src/nvse_jippp.rs",
   "engine/nvforever/src/nif_attachments.rs",
   "engine/nvforever/src/player_body.rs",
 ]

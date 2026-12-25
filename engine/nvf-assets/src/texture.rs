@@ -251,6 +251,36 @@ impl TextureCache {
     }
 }
 
+/// Decode a bounded DDS texture payload into tightly packed RGBA8 pixels for
+/// Code Mods 0.4 `vfx-render-v04` / `codemod_gltf`.
+pub fn decode_dds_rgba8(bytes: &[u8], max_dim: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let dds = Dds::parse(bytes).map_err(|e| format!("DDS parse failed: {e}"))?;
+    let (w, h) = (dds.header.width, dds.header.height);
+    if w == 0 || h == 0 || w > max_dim || h > max_dim {
+        return Err(format!(
+            "DDS texture {w}x{h} exceeds {max_dim}x{max_dim} budget"
+        ));
+    }
+    let top = *dds
+        .levels
+        .first()
+        .and_then(|face| face.first())
+        .ok_or_else(|| "DDS texture has no mip level 0".to_owned())?;
+    let rgba = to_rgba8(dds.format, top)
+        .ok_or_else(|| format!("DDS format {:?} cannot be decoded to RGBA8", dds.format))?;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "DDS RGBA8 size overflow".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "DDS RGBA8 byte length {} != expected {expected}",
+            rgba.len()
+        ));
+    }
+    Ok((w, h, rgba))
+}
+
 /// Seconds a texture read ahead waits to be loaded before it is dropped.
 const AHEAD_KEEP_SECS: f64 = 30.0;
 
@@ -3292,7 +3322,13 @@ mod tests {
         // A border of 230 on three blocks of 255 is the edge of what is solid.
         assert_eq!(solidity(&[dxt5_block(255), dxt5_block(255), dxt5_block(255), dxt5_block(230)].concat(), 16), Some(SolidTexels::Mostly));
         assert_eq!(super::alpha_solidity(&dds(b"DXT1", 4, 4, &dxt1)), Some(SolidTexels::Mostly));
-        assert_eq!((SolidTexels::None.cut(), SolidTexels::Some.cut(), SolidTexels::Mostly.cut()), (None, Some(0.98), Some(0.85)));
+        assert_eq!((SolidTexels::None.cut(), SolidTexels::Some.cut(), SolidTexels::Mostly.cut()), (None, Some(0.98), Some(0.88)));
+        // #9783: a lamp post with a glass globe in one texture, 87 % solid and 13 % at 217: the
+        // cut is the solid part's, and the glass is under it, so the bulb behind it stays in
+        // view. The water tank's border texels (226 and up, #3032) stay over it.
+        let lamp = [vec![dxt5_block(255); 87], vec![dxt5_block(217); 13]].concat().concat();
+        let cut = solidity(&lamp, 400).and_then(SolidTexels::cut).expect("the post has its core");
+        assert!(217.0 / 255.0 < cut && cut <= 226.0 / 255.0, "{cut}");
         // A 1 texel wide pane of 230 in a block padded with 255: the first column of each row.
         let mut pane = dxt5_block(255);
         pane[..8].copy_from_slice(&{

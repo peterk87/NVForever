@@ -26,8 +26,9 @@
 //!   `player_body.rs`: the check clip, the arm's view, the weapon hidden) and the crosshair.
 //! - **When.** Only while playing: no menu open, the game not paused, a Pip-Boy worn and the
 //!   Use Pip-Boy setting on, and the NVF Features setting Pip-Boy Glance on. A script's
-//!   Pip-Boy lock, furniture holding the player, a conversation, a loading screen or the pause
-//!   menu put it down at once; the No Pip-Boy In Combat tweak bars it as it bars Tab.
+//!   Pip-Boy lock, furniture holding the player, a conversation or a loading screen put it
+//!   down at once; the pause menu opened over it (Esc) holds it up, as it was, until Continue
+//!   (`crate::pause::OverPipBoy`, #8986); the No Pip-Boy In Combat tweak bars it as it bars Tab.
 //! - **Input** [design]: the glance is an input mode. While it is up the pointer is free (the
 //!   view does not turn with the mouse; walking and the movement keys go on) and it holds the
 //!   game's other controls except those that leave the game or save
@@ -40,8 +41,9 @@
 //!   show the pages. In third person, where the screen is drawn small with no device beside it,
 //!   a row of STATS, ITEMS and DATA buttons over the screen shows a page with a left click
 //!   ([`PageButton`], #6622); it lies off the screen, so the click never reaches the page. Pointer, wheel,
-//!   drag and click are the pages' own. The glance key again, or Esc, puts it down; Tab makes
-//!   it the full Pip-Boy (the game pauses, the arm comes on up).
+//!   drag and click are the pages' own. The glance key again puts it down; Esc (Start) opens the
+//!   pause menu over it (#8986); Tab makes it the full Pip-Boy (the game pauses, the arm comes
+//!   on up).
 //! - **Putting itself down.** Fast travel from the DATA page's map goes through the page's
 //!   own close, so the travel plays as it does outside the Pip-Boy. Using an aid item, equipping
 //!   or taking off clothes and weapons, reading notes and books keep it up [design, #5023]. An
@@ -73,7 +75,7 @@ pub const GLANCE_HOLD: f32 = 0.31;
 /// The setting's key (`crate::settings`).
 pub const SETTING_KEY: &str = "PipBoyGlance";
 
-/// The keys of the glance's two size rows (Gameplay › Game, `crate::settings`, #6621): the screen
+/// The keys of the glance's two size rows (NVF Features › Gameplay, `crate::settings`, #6621): the screen
 /// held on the arm in first person, and the flat screen drawn in the lower left in third person
 /// (`super::glance_flat`).
 pub const SIZE_FIRST_KEY: &str = "pipboy-glance-size-first-person";
@@ -345,6 +347,7 @@ pub(super) fn setup(app: &mut App) {
 pub(super) struct Gate<'w> {
     state: Res<'w, State<PlayState>>,
     paused: Res<'w, crate::pause::Paused>,
+    over: Option<Res<'w, crate::pause::OverPipBoy>>,
     use_pipboy: Res<'w, UsePipBoy>,
     locks: Option<Res<'w, ControlLocks>>,
     seat: Option<Res<'w, crate::furniture::PlayerSeat>>,
@@ -405,6 +408,11 @@ pub(super) fn update(
     }
     if pip.live != live.0 {
         pip.live = live.0;
+    }
+    // The pause menu opened over the live Pip-Boy (`crate::pause::OverPipBoy`, #8986): it
+    // waits up, as it was, until Continue goes back to it; its keys are the pause menu's.
+    if live.0 && active.0.is_some() && gate.paused.0 && gate.over.as_deref().is_some_and(|o| o.live()) {
+        return;
     }
     let pressed = input.just_pressed(Control::PipBoyGlance);
     if live.0 && active.0.is_some() {
@@ -701,7 +709,7 @@ pub fn masked_keys(bindings: &crate::bindings::Bindings) -> Vec<KeyCode> {
 /// game, while it is up; its own buttons on a controller; and the keys its pages do not see.
 pub(super) fn hold_controls(pip: Res<PipBoy>, bindings: Res<crate::bindings::Bindings>, mut hold: ResMut<ControlHold>, mut keys: ResMut<crate::pad::LiveKeys>) {
     let up = pip.live && pip.open();
-    let want = ControlHold { glance_pad: up && bindings.device == crate::bindings::InputDevice::Controller, glance: up };
+    let want = ControlHold { glance_pad: up && bindings.device == crate::bindings::InputDevice::Controller, glance: up, ..*hold };
     if *hold != want {
         *hold = want;
     }

@@ -3,7 +3,7 @@
 Part of #2272. Core-only implementations in `crates/fnv-game` replacing four
 `=> zero` stubs without altering `Game::Session` or `engine/`.
 
-## 1. `SetPersistent` (`crates/fnv-game/src/nvse_gaps.rs`, `nvse_refs.rs`)
+## 1. `SetPersistent` (`crates/fnv-extender/src/nvse_gaps.rs`, `nvse_refs.rs`)
 
 - [documented: [GECK wiki SetPersistent](https://geckwiki.com/index.php/SetPersistent),
   JIP NVSE Plugin version unspecified] “Sets/un-sets the persistent flag for the
@@ -77,7 +77,7 @@ Part of #2272. Core-only implementations in `crates/fnv-game` replacing four
   SetCombatDisabled. Those entries describe expected tiers. The probe
   cited above captures the live toggle only.
 
-## 2. `GetFallTimeRemaining` (`crates/fnv-game/src/nvse_jip11.rs`)
+## 2. `GetFallTimeRemaining` (`crates/fnv-extender/src/nvse_jip11.rs`)
 
 - [documented: https://geckwiki.com/index.php?title=GetFallTimeRemaining]
   `actor.GetFallTimeRemaining` returns the estimated remaining fall time in
@@ -94,7 +94,7 @@ Part of #2272. Core-only implementations in `crates/fnv-game` replacing four
   gravity (`686.7` units/s² = 9.81 m/s² × 70 units/m, or `SetLocalGravityVector`
   when active), and `SetActorGravityMult`. `IsInAir` is untouched.
 
-## 3. `GetCalculatedActorSpread` (`crates/fnv-game/src/nvse_showoff4.rs`)
+## 3. `GetCalculatedActorSpread` (`crates/fnv-extender/src/nvse_showoff4.rs`)
 
 - [documented: https://geckwiki.com/index.php?title=GetCalculatedActorSpread,
   https://geckwiki.com/index.php?title=Gun_Spread_Formula_(New_Vegas),
@@ -185,7 +185,7 @@ Part of #2272. Core-only implementations in `crates/fnv-game` replacing four
      modifiers, and returning `0.0` when unarmed or called without a subject) is
      `[hypothesis]` pending further original-game captures.
 
-## 4. `IsItemUnique` / `ToggleItemUnique` (`crates/fnv-game/src/nvse_plugins.rs`, `nvse_gaps.rs`, `repair.rs`)
+## 4. `IsItemUnique` / `ToggleItemUnique` (`crates/fnv-extender/src/nvse_plugins.rs`, `nvse_gaps.rs`, `repair.rs`)
 
 - [documented: https://geckwiki.com/index.php?title=ToggleItemUnique,
   https://geckwiki.com/index.php?title=IsItemUnique]

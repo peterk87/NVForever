@@ -3641,6 +3641,7 @@ dependencies = [
  "fnv-save",
  "fnv-script",
  "fnv-sim",
+ "fnv-ui",
  "fnv-vfs",
  "getrandom 0.4.3",
  "hex",
@@ -3652,6 +3653,7 @@ dependencies = [
  "rand_core 0.9.5",
  "semver",
  "serde",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "toml",
@@ -3704,6 +3706,28 @@ dependencies = [
  "serde_json",
  "smallvec",
  "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "fnv-extender"
+version = "0.10.2"
+dependencies = [
+ "fnv-esm",
+ "fnv-game",
+ "fnv-install",
+ "fnv-nav",
+ "fnv-script",
+ "fnv-sim",
+ "fnv-ui",
+ "fnv-util",
+ "fnv-vfs",
+ "fnv-world",
+ "jiff",
+ "rand_chacha",
+ "rand_core 0.9.5",
+ "serde",
+ "serde_json",
  "tracing",
 ]
 
@@ -5874,6 +5898,7 @@ dependencies = [
  "fnv-combat",
  "fnv-dds",
  "fnv-esm",
+ "fnv-extender",
  "fnv-font",
  "fnv-game",
  "fnv-install",
@@ -6006,6 +6031,7 @@ dependencies = [
  "fnv-combat",
  "fnv-dds",
  "fnv-esm",
+ "fnv-extender",
  "fnv-font",
  "fnv-game",
  "fnv-install",

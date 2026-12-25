@@ -1,7 +1,7 @@
 # kNVSE's AnimGroupOverride folders (#1461)
 
 kNVSE replaces actors' and weapons' animations with files a mod puts in a folder, with no
-plugin and no script. NVForever reads the folders in `crates/fnv-game/src/nvse_anim_folders.rs`
+plugin and no script. NVForever reads the folders in `crates/fnv-extender/src/nvse_anim_folders.rs`
 and plays what they give through the override layer of the kNVSE functions
 (docs/design/knvse-anim.md §2).
 
@@ -94,7 +94,11 @@ A file is a list of entries, or one entry; 59 files are empty. An entry's keys:
   (the broken-files rule). An entry naming a plugin and no form is for that plugin's
   forms (below, #8613). The start-up line `AnimGroupOverride: N entries from M files`
   says what was read. Only loose files are read [hypothesis: mods ship them loose; none
-  was seen in an archive].
+  was seen in an archive]. The read runs on a thread of its own from when the scripts are
+  ready and the Data folder's roots are set, under the loading screen
+  (`Game::prefetch_anim_folders`); the first use takes it, or reads the folders itself
+  when the roots changed since [design: read at the first use, the first play frame's
+  RefreshAnimData, it took 0.61-0.74 s of that frame with a 250-plugin list, #9440].
 - **Folders by plugin and form (§1.1, #7670):** after the JSON files are parsed, each
   folder directly under `AnimGroupOverride` named as a loaded plugin (`.esm`, `.esp`,
   `.esl`, any case) is listed, and each folder in it whose name is one to eight hex
@@ -164,6 +168,11 @@ A file is a list of entries, or one entry; 59 files are empty. An entry's keys:
   1-arg `ref.HasKeyword "keyword"`; no DLL or source consulted] and one-argument
   `this.HasKeyWord "..."` strictly inside kNVSE JSON condition evaluation (`AnimFolders::evaluating_condition`; regular scripts still require the 2-arg form) [design: kNVSE JSON condition compatibility extension]; a
   condition that fails to compile or run counts as false and is logged once).
+  - Each drawn actor has a frame of its own among the 15 (`refresh_slot`): the player the
+    first, the others by their reference's form ID. An actor's refreshes stay 15 frames
+    apart; only the frame they fall on differs between actors, and with it the order in
+    which different actors' conditions run [design: all on one frame, the conditions of a
+    crowd took 7 to 8 ms of it, measured on the Strip with 209 animation pack files].
   - Prior recorded [decision: the original checks a condition when the animation starts,
     or continually with `pollCondition` (hypothesis); a quarter second covers both closely
     enough, so `pollCondition` is read but changes nothing.]

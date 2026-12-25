@@ -170,6 +170,12 @@ impl Sockets {
         self.v6.as_ref().and_then(|s| s.local_addr().ok())
     }
 
+    /// The IPv4 port used to reach this peer: the kept punch socket or the main socket.
+    pub(crate) fn local_v4_port_to(&self, peer: SocketAddr) -> Option<u16> {
+        let birthday = self.birthday.borrow();
+        birthday.kept.iter().find(|(at, _)| *at == peer).map(|(_, s)| s).or(self.v4.as_ref()).map(port_of)
+    }
+
     /// Whether this game listens on this PC's loopback only.
     pub fn local_only(&self) -> bool {
         let lo = |s: &Option<UdpSocket>| s.as_ref().is_none_or(|s| s.local_addr().is_ok_and(|a| a.ip().is_loopback()));

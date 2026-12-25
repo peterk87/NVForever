@@ -73,7 +73,7 @@ pub struct Uniques {
     /// makes or unmakes the player's teammate (`<ref>.SetPlayerTeammate`, or the call in
     /// the actor's own script or in a line it speaks); a line's speaker is its GetIsID
     /// condition's actor, else its ANAM [design]. Not the perks a companion lends while
-    /// it follows (`crate::coop_perks::COMPANION_PERKS`, lent to every
+    /// it follows (`crate::coop_perks::lent_perks`, lent to every
     /// player while any player's companion follows; they are no unique reward at all). On the masters: Cass's, Raul's, Veronica's (with Elijah's two),
     /// Christine's, Dean's and Dog's [observed: `fnvtool coop uniques` on the masters].
     pub companion: BTreeSet<FormId>,
@@ -238,6 +238,11 @@ fn owners(data: &GameData) -> Vec<Option<Owner>> {
         .collect()
 }
 
+/// Which of `data.units` count: the winning records' ([`owners`]).
+pub(crate) fn units_that_count(data: &GameData) -> Vec<bool> {
+    owners(data).iter().map(Option::is_some).collect()
+}
+
 /// The uniques of the load order `data`, `forms` and `refs` were built from (module
 /// notes). Pure: the same data gives the same list.
 pub fn compute(data: &GameData, forms: &FormStore, refs: &RefTable) -> Uniques {
@@ -371,13 +376,10 @@ pub fn compute(data: &GameData, forms: &FormStore, refs: &RefTable) -> Uniques {
         }
     }
     // The perks a companion lends while it follows are no quest's reward: every player
-    // has them while any player's companion follows (`crate::coop_perks::COMPANION_PERKS`).
-    //
-    for e in crate::coop_perks::COMPANION_PERKS {
-        if let Some(p) = data.by_edid(e) {
-            out.companion.remove(&p);
-            out.by_form.remove(&p);
-        }
+    // has them while any player's companion follows (`crate::coop_perks::lent_perks`).
+    for p in crate::coop_perks::lent_perks(data) {
+        out.companion.remove(&p);
+        out.by_form.remove(&p);
     }
     out
 }

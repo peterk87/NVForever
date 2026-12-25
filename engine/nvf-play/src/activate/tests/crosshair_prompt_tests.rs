@@ -332,6 +332,7 @@ fn hud_snapshot(app: &mut App, tiled: bool, stats: Option<(&str, &str, bool)>) {
         sneak_warning: false,
         prompt_key: None,
         prompt_verb: None,
+        target_crime: false,
         frame: Frame {
             prompt: stats.map(|(value, weight, item)| Prompt {
                 name: "Fixture".into(), value: value.into(), weight: weight.into(),

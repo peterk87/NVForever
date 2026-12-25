@@ -26,6 +26,7 @@ pub mod form_table;
 pub mod forms;
 pub mod furniture_facts;
 pub mod inventory;
+pub mod item_icons;
 pub mod leveled;
 pub mod race_merge;
 pub mod refs;

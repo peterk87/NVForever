@@ -215,7 +215,7 @@ fn differing(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<(usize, usize)> {
     a.iter()
         .zip(b)
         .enumerate()
-        .map(|(i, (a, b))| (i, a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count()))
+        .map(|(i, (a, b))| (i, a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| a != b).count()))
         .filter(|(_, n)| *n > 0)
         .collect()
 }
@@ -243,7 +243,7 @@ fn lamps_held_as_bits_light_the_room_as_the_lists_did() {
     if let Some(path) = std::env::var_os("NVF_TEST_PICTURE") {
         std::fs::write(path, &lists[0]).unwrap();
     }
-    let colours: std::collections::HashSet<&[u8]> = lists.iter().flat_map(|f| f.chunks_exact(4)).collect();
+    let colours: std::collections::HashSet<&[u8]> = lists.iter().flat_map(|f| f.as_chunks::<4>().0.iter().map(|c| &c[..])).collect();
     assert!(colours.len() > 5000, "the room is lit: {} colours", colours.len());
     assert_eq!(differing(&lists, &frames(false, nothing).0), SAME, "the scene draws the same twice");
     let (bits, writes) = frames(true, nothing);

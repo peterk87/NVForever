@@ -1,5 +1,6 @@
 //! A code mod that is shared must not carry the game's own files (#8191). Files are
-//! compared by content with the official archives: the size first, then SHA-256.
+//! compared by content, the size first and then SHA-256, with the files inside the official
+//! archives, with those archives as whole files, and with the game's own loose files (#8661).
 
 use super::{package, relative_names, AnchoredDir, Config, GameInstall, Path, PathBuf};
 use anyhow::{bail, ensure, Context, Result};
@@ -33,10 +34,107 @@ const ADDON_ARCHIVES: [&str; 14] = [
     "CaravanPack - Main.bsa",
 ];
 
-/// The game to compare with: its `Data` folder and the official archives in it.
+/// The game's own loose files, as (folder under `Data`, extension, whether deeper folders are
+/// walked too). Only these places are looked at, so a modder's loose files elsewhere in `Data`
+/// never refuse a file. [observed: docs/spec-notes/layer0-install.md, "247 loose MP3 files: 199
+/// under `Data\Music\`, 48 radio songs under `Data\Sound\songs\`" and "`Data\Shaders\*.sdp`
+/// (16 files)"]
+const LOOSE_FOLDERS: [(&[&str], &str, bool); 3] = [
+    (&["Music"], "mp3", true),
+    (&["Sound", "songs"], "mp3", true),
+    (&["Shaders"], "sdp", false),
+];
+
+/// The intro film, the one film of the game's `Data\Video`. [observed:
+/// docs/spec-notes/bink-films.md, "The owner's `Data\Video` holds only `FNVIntro.bik`"]
+const INTRO_FILM: [&str; 2] = ["Video", "FNVIntro.bik"];
+
+/// Files smaller than this are never compared: a short file of the mod's own (a line of text,
+/// a tiny table) could hold the same bytes as one of the game's by chance. [design, #8661]
+pub(super) const MIN_COMPARED_SIZE: u64 = 128;
+
+/// The game to compare with: its `Data` folder, the official archives in it and the game's own
+/// loose files there (with the official masters), each with its path under `Data`.
 pub(super) struct Game {
     data: PathBuf,
     archives: Vec<PathBuf>,
+    loose: Vec<(String, PathBuf)>,
+}
+
+/// `path` when it names a regular file (a link to one too).
+fn regular(path: PathBuf) -> Option<PathBuf> {
+    path.is_file().then_some(path)
+}
+
+/// The files with extension `ext` (any case) in `folder`, and in its subfolders when `deep`,
+/// added to `out` under `label`/name. What is not a regular file or a folder is passed over.
+/// A link to a folder is not followed, so a link that loops back cannot recurse for ever
+/// (peer review on #8747); a link to a file is still read.
+fn loose_in(
+    folder: &Path,
+    label: &str,
+    ext: &str,
+    deep: bool,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<()> {
+    let entries =
+        std::fs::read_dir(folder).with_context(|| format!("cannot list {}", folder.display()))?;
+    let mut entries: Vec<_> = entries
+        .collect::<io::Result<_>>()
+        .with_context(|| format!("cannot list {}", folder.display()))?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let below = format!("{label}/{name}");
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        if kind.is_dir() {
+            if deep {
+                loose_in(&path, &below, ext, deep, out)?;
+            }
+        } else if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|found| found.eq_ignore_ascii_case(ext))
+        {
+            out.push((below, path));
+        }
+    }
+    Ok(())
+}
+
+/// The game's own loose files in `data`: the official masters, the intro film, and the files of
+/// [`LOOSE_FOLDERS`], each with its path under `Data`.
+fn loose_at(data: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut loose = Vec::new();
+    for name in fnv_vfs::DEFAULT_PLUGINS {
+        if let Some(path) = child_ci(data, name).and_then(regular) {
+            loose.push((name.to_string(), path));
+        }
+    }
+    if let Some(path) = child_ci(data, INTRO_FILM[0])
+        .and_then(|video| child_ci(&video, INTRO_FILM[1]))
+        .and_then(regular)
+    {
+        loose.push((INTRO_FILM.join("/"), path));
+    }
+    for (folders, ext, deep) in LOOSE_FOLDERS {
+        let mut folder = data.to_path_buf();
+        let mut label = Vec::new();
+        for name in folders {
+            match child_ci(&folder, name) {
+                Some(found) => folder = found,
+                None => break,
+            }
+            label.push(*name);
+        }
+        if label.len() == folders.len() && folder.is_dir() {
+            loose_in(&folder, &label.join("/"), ext, deep, &mut loose)?;
+        }
+    }
+    Ok(loose)
 }
 
 /// The official archives in `install`'s `Data` folder, or `None` when it holds none of them.
@@ -60,6 +158,7 @@ fn game_at(install: &GameInstall) -> Result<Option<Game>> {
     }
     Ok(Some(Game {
         data: install.data.clone(),
+        loose: loose_at(&install.data)?,
         archives,
     }))
 }
@@ -143,8 +242,23 @@ fn wanted_size<T>(
     Ok(wanted.contains_key(&size).then_some(size))
 }
 
+/// The SHA-256 of the file at `path`, read in pieces.
+fn file_digest(path: &Path) -> io::Result<[u8; 32]> {
+    let mut file = File::open(path)?;
+    let mut stream = sha256::Stream::new();
+    let mut piece = vec![0; 1 << 16];
+    loop {
+        let read = file.read(&mut piece)?;
+        if read == 0 {
+            return Ok(stream.finish());
+        }
+        stream.update(&piece[..read]);
+    }
+}
+
 /// Refuse `files` (name and size; `read` gives a file's bytes) when any of them is a file of
-/// the game's archives. Empty files are ignored. What was compared is returned.
+/// the game's archives, one of those archives whole, or one of the game's own loose files.
+/// Files under [`MIN_COMPARED_SIZE`] are not compared. What was compared is returned.
 pub(super) fn compare(
     game: Option<&Game>,
     files: &[(String, u64)],
@@ -155,11 +269,19 @@ pub(super) fn compare(
     };
     let mut wanted: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
     for (index, (_, size)) in files.iter().enumerate() {
-        if *size != 0 {
+        if *size >= MIN_COMPARED_SIZE {
             wanted.entry(*size).or_default().push(index);
         }
     }
     let mut digests = HashMap::new();
+    let mut own_digest = |index: usize| -> Result<[u8; 32]> {
+        if let Some(own) = digests.get(&index) {
+            return Ok(*own);
+        }
+        let own = sha256::digest(&read(index)?);
+        digests.insert(index, own);
+        Ok(own)
+    };
     let mut found = BTreeSet::new();
     let mut matches = Vec::new();
     for path in &game.archives {
@@ -180,18 +302,33 @@ pub(super) fn compare(
             };
             let digest = sha256::digest(&archive.extract(&record).with_context(unreadable)?);
             for &index in &wanted[&size] {
-                let own = match digests.get(&index) {
-                    Some(own) => *own,
-                    None => {
-                        let own = sha256::digest(&read(index)?);
-                        digests.insert(index, own);
-                        own
-                    }
-                };
+                let own = own_digest(index)?;
                 // One line for a file and an archive, however many copies the archive has.
                 if own == digest && found.insert((index, path)) {
                     matches.push(format!("  {}: {entry} in {archive_name}", files[index].0));
                 }
+            }
+        }
+    }
+    // The archives themselves and the loose files, as whole files.
+    let archives = game.archives.iter().map(|path| {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        (name.into_owned(), path.clone())
+    });
+    for (label, path) in archives.chain(game.loose.iter().cloned()) {
+        let unreadable = || format!("cannot read the game file {}", path.display());
+        let size = std::fs::metadata(&path).with_context(unreadable)?.len();
+        let Some(indices) = wanted.get(&size) else {
+            continue;
+        };
+        let digest = file_digest(&path).with_context(unreadable)?;
+        for &index in indices {
+            let own = own_digest(index)?;
+            if own == digest {
+                matches.push(format!(
+                    "  {}: {label} in the game's Data folder",
+                    files[index].0
+                ));
             }
         }
     }
@@ -206,7 +343,11 @@ pub(super) fn compare(
         "{these} the game's own:\n{}\nreplace {them} with your own, or use a built-in shape",
         matches.join("\n")
     );
-    Ok(json!({ "data": game.data, "archives_compared": game.archives.len() }))
+    Ok(json!({
+        "data": game.data,
+        "archives_compared": game.archives.len(),
+        "loose_files_compared": game.loose.len(),
+    }))
 }
 
 /// [`compare`] over every file of `folder`, apart from its own `target/` and `.git/`. Deeper

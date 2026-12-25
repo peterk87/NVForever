@@ -7,6 +7,7 @@
 
 mod common;
 
+use fnv_extender::traits::*;
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::game::{Game, GameConfig};
@@ -115,7 +116,7 @@ fn folders_by_plugin_and_form_reach_both_views() {
     files();
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
     g.player_entered(Some(FormId(ROOM)));
     g.tick();
     // One entry a form folder, before the JSON file's; the plugin not loaded and the
@@ -167,7 +168,7 @@ fn folders_by_plugin_and_form_reach_both_views() {
 fn form_folder_names_resolve_to_load_order_ids() {
     let order = ["FalloutNV.esm".to_string(), "Titans.esp".to_string()];
     let top = ["b.json", "titans.ESP", "FalloutNV.esm", "Other.esp", "Loose"].map(String::from);
-    let got = fnv_game::nvse_anim_folders::form_folders(&top, &order, |plugin| match plugin {
+    let got = fnv_extender::nvse_anim_folders::form_folders(&top, &order, |plugin| match plugin {
         "FalloutNV.esm" => ["8ED0B", "readme.txt", "133166", "123456789", ""].map(String::from).to_vec(),
         "titans.ESP" => ["0100ABCD", "zz"].map(String::from).to_vec(),
         _ => panic!("{plugin} is not listed"),

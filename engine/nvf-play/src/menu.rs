@@ -69,6 +69,7 @@ pub(crate) mod look;
 pub mod model;
 mod test_aid;
 
+use fnv_extender::traits::*;
 use crate::sim::SimState;
 use crate::{space, ItemUsed, Location, OpenContainer, PlaySet, PlayState, PlayerCamera, RefChanged};
 use bevy::image::CompressedImageFormatSupport;
@@ -152,7 +153,7 @@ pub struct MenuSystems;
 pub struct OpenNearestContainer;
 
 #[derive(Component)]
-struct MenuRoot;
+pub(crate) struct MenuRoot;
 
 /// A clickable row.
 #[derive(Component, Clone, Copy)]
@@ -210,6 +211,24 @@ pub(crate) fn sync_quantity_select_short_keys(setting: Option<Res<QuantitySelect
     }
 }
 
+/// The Command Extender's menu switches (`fnv_extender::nvse_small`'s
+/// ToggleItemQuantitySuffix and ToggleContainerMenuItemTransfer) onto the open menu's
+/// model, every frame: a script may flip them while the menu is open [hypothesis: 1 means
+/// off; docs/spec-notes/ext-small.md, #9207]. Without scripts both stay at their defaults.
+pub(crate) fn sync_ext_switches(script: Option<Res<crate::script::ScriptState>>, mut active: ResMut<ActiveMenu>) {
+    let (suffix, transfer_off) = script
+        .as_deref()
+        .and_then(|s| s.rt.as_ref())
+        .map_or((true, false), |rt| (!rt.game.small.quantity_suffix_off, rt.game.small.container_transfer_off));
+    let Some(m) = active.bypass_change_detection().0.as_mut() else { return };
+    m.transfer_off = transfer_off;
+    if m.quantity_suffix != suffix {
+        m.quantity_suffix = suffix;
+        // The rows' words change: the menu is drawn again.
+        active.set_changed();
+    }
+}
+
 pub struct MenuPlugin;
 
 impl Plugin for MenuPlugin {
@@ -241,6 +260,7 @@ impl Plugin for MenuPlugin {
                     scripts_open_teammate_containers,
                     open_menus,
                     sync_quantity_select_short_keys,
+                    sync_ext_switches,
                     keep_menu_state,
                     sync_cards,
                     sync_refresh_items_list,
@@ -354,13 +374,16 @@ fn scripts_open_barter(script: Option<ResMut<crate::script::ScriptState>>, termi
 }
 
 /// The container of a merchant's goods: a script's SetMerchantContainer, else its
-/// reference's (`fnv_game::Game::merchant_container`); the merchant itself without one.
+/// reference's (`fnv_game::Game::merchant_container`), else the respawning container it owns
+/// beside it ([`model::owned_shop`], #9777), unless a script took its merchant container
+/// away; the merchant itself without any.
 fn merchant_stock(script: Option<&mut crate::script::ScriptState>, sim: &mut SimState, merchant: FormId) -> FormId {
     let placed = sim.refs.get(merchant).and_then(|p| p.merchant_container);
-    match script.and_then(|s| s.rt.as_mut()) {
-        Some(rt) => crate::script::with_world(rt, sim, |rt| rt.game.merchant_container(merchant)).unwrap_or(merchant),
-        None => placed.unwrap_or(merchant),
-    }
+    let (stock, cleared) = match script.and_then(|s| s.rt.as_mut()) {
+        Some(rt) => crate::script::with_world(rt, sim, |rt| (rt.game.merchant_container(merchant), rt.game.extra.get(&merchant).is_some_and(|e| e.merchant_container_cleared))),
+        None => (placed, false),
+    };
+    stock.or_else(|| if cleared { None } else { model::owned_shop(&sim.world, merchant) }).unwrap_or(merchant)
 }
 
 #[cfg(test)]
@@ -397,6 +420,10 @@ mod merchant_clear_tests {
 #[cfg(test)]
 #[path = "menu/merchant_source_tests.rs"]
 mod merchant_source_tests;
+
+#[cfg(test)]
+#[path = "menu/vendor_added_stock_tests.rs"]
+mod vendor_added_stock_tests;
 
 #[cfg(test)]
 #[path = "menu/container_respawn_tests.rs"]
@@ -513,6 +540,8 @@ pub(crate) fn open_menus(
             info!("menu: barter with {merchant}: stock in {stock}, Barter skill {skill}");
             let sells = vendor_sells(script.as_deref_mut(), &mut sim, merchant);
             let barter_hidden = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.barter_hidden_for(merchant)).unwrap_or_default();
+            // One111's value vectors (ext-one111.md §3.1): the weapons' value at their condition.
+            let value_vectors = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.one111_vectors(fnv_extender::nvse_one111::vector::VALUE)).unwrap_or_default();
             // Containers in its cell its Allow Sell factions own, or it owns as its shop's
             // (#6167); not its furniture.
             let factions = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.allow_sell_factions(merchant)).unwrap_or_default();
@@ -520,6 +549,10 @@ pub(crate) fn open_menus(
             MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
                 if !barter_hidden.is_empty() {
                     m.set_barter_hidden(&mut sim.world, barter_hidden)?;
+                }
+                if !value_vectors.is_empty() {
+                    info!("barter: {} weapon(s) priced by One111 value vectors", value_vectors.len());
+                    m.set_value_vectors(&mut sim.world, value_vectors)?;
                 }
                 if !also_from.is_empty() {
                     let list: Vec<String> = also_from.iter().map(|c| c.to_string()).collect();
@@ -748,13 +781,19 @@ fn command_moves_items(m: &MenuModel, cmd: Command) -> bool {
     }
 }
 
-fn close_menu(
+pub(crate) fn close_menu(
     mut commands: Commands,
     mut active: ResMut<ActiveMenu>,
     roots: Query<Entity, With<MenuRoot>>,
     script: Option<ResMut<crate::script::ScriptState>>,
     sim: Option<ResMut<crate::sim::SimState>>,
+    (over, live): (Option<Res<crate::pause::OverPipBoy>>, Option<Res<LiveMenu>>),
 ) {
+    // The pause menu's Continue back to the live Pip-Boy, which was up under it: it stays up
+    // (`crate::pause::OverPipBoy`, #8986).
+    if over.is_some_and(|o| *o == crate::pause::OverPipBoy::BackToLive) && live.is_some_and(|l| l.0) {
+        return;
+    }
     if let Some(m) = active.0.take() {
         let mut script = script.map(|s| s.into_inner());
         let mut sim = sim.map(|s| s.into_inner());
@@ -1237,7 +1276,7 @@ pub(crate) fn sync_ysi_model(m: &mut MenuModel, game: &mut fnv_game::Game<'_>) {
     }
 }
 
-/// Consume a pending script `RefreshItemsList` request (`fnv_game::nvse_jip3`) and rebuild
+/// Consume a pending script `RefreshItemsList` request (`fnv_extender::nvse_jip3`) and rebuild
 /// any open item/recipe menu's rows without closing the menu or losing valid selection
 /// [documented: GECK wiki RefreshItemsList; design: docs/spec-notes/ext-menus.md].
 pub(crate) fn sync_refresh_items_list(
@@ -1432,13 +1471,13 @@ fn sync_script_item_filter_steps(
 }
 
 /// Tell the scripts' game the open item menu's filters, lists and trade, and take back a
-/// script's barter price multipliers (`fnv_game::nvse_jip12`: GetMenuItemFilter,
+/// script's barter price multipliers (`fnv_extender::nvse_jip12`: GetMenuItemFilter,
 /// GetMenuItemListRefs, GetBarterGoldAlt, GetBarterItems, Get/SetBarterPriceMult). The
 /// lists are the rows shown: NVForever's lists hold only the rows the category lets
 /// through, keyed by their place among them [decision: the original's keys count the
 /// filtered rows too].
 fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate::script::ScriptState>>, mut sim: ResMut<SimState>, mut was: Local<Option<u16>>) {
-    use fnv_game::nvse_jip12::{BarterView, ItemMenuView, MenuList};
+    use fnv_extender::nvse_jip12::{BarterView, ItemMenuView, MenuList};
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     let code = active.0.as_ref().map(|m| crate::script::menu_code(m.mode));
     if let Some(old) = was.filter(|&w| Some(w) != code) {
@@ -1463,8 +1502,26 @@ fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate
     rt.game.set_item_menu_view(code, Some(view));
     let Some(t) = m.trade.as_ref() else { return };
     let units = |side: Side| t.offered[side as usize].keys().map(|u| u.0).collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>();
-    rt.game.set_barter_view(Some(BarterView { merchant_caps: t.purse[Side::Container as usize], stock: t.stock, bought: units(Side::Container), sold: units(Side::Player), mult: t.mults() }));
+    rt.game.set_barter_view(Some(BarterView { merchant_caps: t.purse[Side::Container as usize], stock: t.stock, bought: units(Side::Container), sold: units(Side::Player), mult: t.mults(), plain_mult: t.plain_mults() }));
     apply_jip_barter_overrides(&mut active, rt, &mut sim);
+}
+
+/// Apply a menu command with the same pre-pickup check as world activation.
+pub(crate) fn apply_in_play(
+    model: &mut MenuModel,
+    sim: &mut SimState,
+    script: Option<&mut crate::script::ScriptState>,
+    cmd: Command,
+) -> model::Applied {
+    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return model.apply(&mut sim.world, cmd) };
+    // The model owns the live world during the command. Give it to the script
+    // runtime for the callback, then continue with any changes the handler made.
+    model.apply_with_pickup_guard(&mut sim.world, cmd, &mut |world, item, reference| {
+        std::mem::swap(&mut rt.game.world, world);
+        let allowed = rt.game.pre_pickup(FormId::PLAYER_REF, item, reference);
+        std::mem::swap(&mut rt.game.world, world);
+        allowed
+    })
 }
 
 /// Whether this command drops items and the loaded rounds of the weapon in hand go with it:
@@ -1635,7 +1692,7 @@ fn apply_input(
             // dropped weapon reloads from the carried rounds.
             let dropping = drop_takes_rounds(cmd, quantity_before.map(|q| q.cmd), coop.as_deref().is_some_and(|c| c.players.len() > 1));
             let stashed = combat.as_deref().filter(|_| dropping).and_then(|c| c.stash_loaded(&mut sim.world));
-            let a = m.apply(&mut sim.world, cmd);
+            let a = apply_in_play(m, &mut sim, script.as_deref_mut(), cmd);
             if let Some((w, prev)) = stashed {
                 crate::combat::unstash_magazine(&mut sim.world, w, prev);
             }
@@ -1703,6 +1760,12 @@ fn apply_input(
             if a.traded > 0 {
                 if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
                     rt.game.count_stat(fnv_game::misc_stats::BARTER_AMOUNT_TRADED, f64::from(a.traded));
+                }
+            }
+            // xNVSE's OnSell, once per line that changed hands (`fnv_game::xnvse_sell_event`).
+            if !a.sold.is_empty() {
+                if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+                    crate::script::with_world(rt, &mut sim, |rt| rt.game.sold(&a.sold));
                 }
             }
             // Picking a pocket: the pickpocket rules judge it (`crate::pickpocket`). A live

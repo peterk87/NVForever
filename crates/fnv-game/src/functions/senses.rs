@@ -203,9 +203,9 @@ impl Game<'_> {
         }
         if on {
             self.senses.first_person = true;
-            self.showoff_on_pov_change(true);
+            (crate::ext_calls::EXTENDER.showoff_on_pov_change)(self, true);
         } else {
-            self.showoff_on_pov_change(false);
+            (crate::ext_calls::EXTENDER.showoff_on_pov_change)(self, false);
             self.senses.first_person = false;
         }
     }

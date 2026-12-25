@@ -61,6 +61,7 @@
 //! 512x288 (<bytes> bytes PNG) in <ms> ms (snapshot <ms> ms)` (`no thumbnail` without one),
 //! `save: not now: <why>`, `load: restored <path>: …`.
 
+use fnv_extender::traits::*;
 use fnv_util::words::{tr, trf};
 use crate::script::ScriptState;
 use crate::sim::SimState;
@@ -784,7 +785,7 @@ fn refusal(f: Facts, leaving: bool) -> Option<String> {
     if f.dead {
         return Some(DEAD.into());
     }
-    // ToggleDisableSaves 1 (`fnv_game::nvse_jg7`): until every plugin that disabled saving
+    // ToggleDisableSaves 1 (`fnv_extender::nvse_jg7`): until every plugin that disabled saving
     // enables it again or a save is loaded [documented: ToggleDisableSaves].
     if f.saves_disabled && !leaving {
         return Some("a script disabled saving".into());
@@ -818,17 +819,21 @@ pub fn not_now(world: &World) -> Option<String> {
         Some(PlayState::Dialogue) => Mode::Dialogue,
         Some(PlayState::Loading) => Mode::Loading,
     };
+    let paused = world.get_resource::<crate::pause::Paused>().is_some_and(|p| p.0);
+    // The Pip-Boy waiting under the pause menu (#8986, `crate::pause::OverPipBoy`) is no menu
+    // that holds a save up: the save keeps no open menu and a load closes it.
+    let over_pipboy = paused && world.get_resource::<crate::pause::OverPipBoy>().is_some_and(|o| *o != crate::pause::OverPipBoy::No);
     let facts = Facts {
         loading_screen: world.resource::<crate::loading::Loading>().active(),
         crossing: world.get_resource::<crate::seamless::Staged>().is_some_and(|s| s.crossing()),
         dead: player_dead(world),
         saves_disabled: rt.game.saves_disabled(),
         dialogue: rt.game.dialogue.is_some(),
-        script_menu: rt.game.menu.is_some() || rt.game.message_box.as_ref().is_some_and(|b| b.waiting()),
+        script_menu: rt.game.menu.is_some_and(|m| !(over_pipboy && fnv_game::game::menus::is_pipboy(m))) || rt.game.message_box.as_ref().is_some_and(|b| b.waiting()),
         mode,
-        paused: world.get_resource::<crate::pause::Paused>().is_some_and(|p| p.0),
+        paused,
         console: world.get_resource::<crate::console::Console>().is_some_and(|c| c.open),
-        menu: world.get_resource::<crate::menu::ActiveMenu>().is_some_and(|m| m.0.is_some()),
+        menu: !over_pipboy && world.get_resource::<crate::menu::ActiveMenu>().is_some_and(|m| m.0.is_some()),
     };
     refusal(facts, world.contains_resource::<LeaveSave>())
 }
@@ -979,6 +984,51 @@ pub fn plugin_list(d: &crate::PlayData) -> Vec<PluginEntry> {
 /// (`coop_progress`).
 pub(crate) fn save_now_for_exit(world: &mut World, r: &SaveRequest) -> Result<(), String> {
     save_now(world, r)
+}
+
+/// The extender's events for a save file the player deleted or renamed (#9155), after the
+/// file is gone or has its new name: `full` with the file's full path, `relative` with its
+/// name in the saves folder, each with the name's length [documented: NVSE Event Handling,
+/// DeleteGame / DeleteGameName, RenameGame / RenameGameName (the old name) and
+/// RenameNewGame / RenameNewGameName (the new one) carry a file name and its length;
+/// design: which path is "full" and which is "relative", and the length in characters,
+/// docs/spec-notes/ext-events.md §2.2]. Their handlers reach the world as SaveGame's do.
+/// Returns how many handlers ran.
+pub(crate) fn save_file_events(world: &mut World, full: &str, relative: &str, path: &std::path::Path) -> usize {
+    let (full_name, relative_name) = save_file_names(path, world.get_resource::<SaveConfig>().and_then(|c| c.dir.as_deref()));
+    let place = match (world.get_resource::<crate::PlayWorld>(), world.get_resource::<crate::Location>()) {
+        (Some(play), Some(l)) => Some(crate::script::Place { play: play.0, worldspace: l.world }),
+        _ => None,
+    };
+    if !world.contains_resource::<SimState>() || world.get_resource::<ScriptState>().is_none_or(|s| s.rt.is_none()) {
+        return 0;
+    }
+    let run = |world: &mut World, phys: Option<&mut crate::phys::PhysState>| world.resource_scope(|world, mut sim: Mut<SimState>| {
+        let mut st = world.resource_mut::<ScriptState>();
+        let Some(rt) = st.rt.as_mut() else { return 0 };
+        crate::script::with_script_world(rt, &mut sim, crate::script::WorldReach::new(phys, place), |rt| {
+            let mut n = 0;
+            for (event, name) in [(full, &full_name), (relative, &relative_name)] {
+                let len = name.chars().count() as f64;
+                n += rt.game.dispatch_event(event, vec![fnv_script::vm::XVal::Str(name.clone()), fnv_script::vm::XVal::Num(len)], None);
+            }
+            n
+        })
+    });
+    if world.contains_resource::<crate::phys::PhysState>() {
+        world.resource_scope(|world, mut phys: Mut<crate::phys::PhysState>| run(world, Some(&mut phys)))
+    } else {
+        run(world, None)
+    }
+}
+
+/// A save file's two names for the extender's events: the full path, and the path within
+/// the saves folder (its file name when it lies outside it) [design: ext-events.md §2.2].
+fn save_file_names(path: &std::path::Path, dir: Option<&std::path::Path>) -> (String, String) {
+    let relative = dir.and_then(|d| path.strip_prefix(d).ok()).filter(|r| !r.as_os_str().is_empty())
+        .or_else(|| path.file_name().map(std::path::Path::new))
+        .unwrap_or(path);
+    (path.to_string_lossy().into_owned(), relative.to_string_lossy().into_owned())
 }
 
 fn save_now(world: &mut World, r: &SaveRequest) -> Result<(), String> {
@@ -1429,6 +1479,7 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
         for prev in prior {
             let _ = prev.join();
         }
+        let _inside = crate::waits::SAVE_FILE.enter();
         let png = shot.and_then(|s| thumbnail_rgb(s.w, s.h, &s.px, s.bgra)).and_then(|rgb| encode_png(&rgb, THUMB_W, THUMB_H)).unwrap_or_default();
         for u in batch {
             let result = u.body.into_bytes().and_then(|bytes| {
@@ -1490,10 +1541,10 @@ fn report_written(world: &mut World) {
                 let thumb = if *shot > 0 { format!("thumbnail {THUMB_W}x{THUMB_H} ({shot} bytes PNG)") } else { "no thumbnail".into() };
                 info!("save: wrote {} ({kind}, {bytes} bytes, {} changed references), {thumb} in {:.0} ms (snapshot {:.0} ms)", d.path.display(), d.refs, d.t0.elapsed().as_secs_f64() * 1e3, d.snapshot_ms);
                 // SUP's GetSaveName and GetSavedSaveSize read the last save written
-                // (`fnv_game::nvse_sup4`).
+                // (`fnv_extender::nvse_sup4`).
                 if let Some(rt) = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
                     let name = d.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    rt.game.save_files.saved = Some(fnv_game::nvse_sup4::SaveFile { name, bytes: *bytes as u64 });
+                    rt.game.save_files.saved = Some(fnv_extender::nvse_sup4::SaveFile { name, bytes: *bytes as u64 });
                 }
                 if let Some(mut c) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() {
                     // The player's own save went through: a refusal still to be read is no
@@ -1601,7 +1652,9 @@ pub fn decode_thumbnail(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 fn engine_snapshot(world: &World) -> EngineSnapshot {
     let mut e = EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() };
     if let Some(c) = world.get_resource::<crate::control::PlayerControl>() {
-        e.third_person = c.pov == crate::control::Pov::Third;
+        // The player's own view, not the one the Cannibal act shows them in (#9523).
+        let pov = world.get_resource::<crate::control::ViewBeforeAct>().and_then(|v| v.0).unwrap_or(c.pov);
+        e.third_person = pov == crate::control::Pov::Third;
         e.distance = c.distance;
         e.sneak = c.sneak;
         e.always_run = c.always_run;
@@ -1750,13 +1803,19 @@ fn apply_engine(world: &mut World) {
         }
         info!("save: god mode off after the load (tweak)");
     }
-    // GetLoadOrderChanged (`fnv_game::nvse_jip12`): the save's plugins moved or are gone
+    // GetLoadOrderChanged (`fnv_extender::nvse_jip12`): the save's plugins moved or are gone
     // [hypothesis: plugins only added after the save's own do not count].
     if let Some(rt) = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {
         rt.game.set_load_order_changed(order.is_some());
         rt.game.senses.first_person = !e.third_person;
     }
     world.insert_resource(CoopEngineState(e.coop.clone()));
+    // An act under way does not go on in the loaded game, and the save's view stands (#9523).
+    // What it froze goes too: `enforce_locks` would put the act's view back first.
+    world.insert_resource(crate::control::ViewBeforeAct::default());
+    if let Some(mut h) = world.get_resource_mut::<crate::control::IdleHold>() {
+        h.frozen = None;
+    }
     if let Some(mut c) = world.get_resource_mut::<crate::control::PlayerControl>() {
         c.pov = if e.third_person { crate::control::Pov::Third } else { crate::control::Pov::First };
         if e.distance > 0.0 {
@@ -1783,6 +1842,8 @@ fn apply_engine(world: &mut World) {
     // Before the trigger part, which a save from before #7353 does not have (#8724).
     crate::script_trigger::loading(world);
     crate::hotkeys::loading(world);
+    // Nor the quests' order one from before #9600: none of this run's stays.
+    crate::pipboy::data::DataState::restore_quest_order(world, Vec::new());
     let hooks = world.resource::<SaveHooks>().0.clone();
     for h in hooks {
         if let Some(v) = e.extra.get(h.key) {
@@ -1928,6 +1989,19 @@ fn repeated_rows(bytes: &[u8]) -> Option<SaveBody> {
     Some(body)
 }
 
+/// Capture optional aid membership directly from the raw game object. Its instance IDs
+/// are opaque to the FormID walker, and malformed optional data must not refuse the load.
+#[derive(serde::Deserialize)]
+struct RemappableGame {
+    #[serde(
+        default,
+        deserialize_with = "fnv_game::game::deserialize_aid_ingestions"
+    )]
+    aid_ingestions_v1: Vec<(u32, u32)>,
+    #[serde(flatten)]
+    fields: serde_json::Map<String, serde_json::Value>,
+}
+
 /// Read a save for `--load`: its header (to start the world at its place) and its body,
 /// refused here when the runtime could not restore it ([`check_body`]), before anything
 /// starts from it. A save made with another load order is remapped by plugin name (design §4.1): every
@@ -1965,17 +2039,24 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         extender_gaps_said(path, &body.game.extender_gaps());
         return Ok((f.header, checked(body)?, None));
     }
-    let mut split: fnv_save::RemappableSaveBody = null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+    let mut split: fnv_save::RemappableSaveBody<RemappableGame> =
+        null_floats::from_slice(&mut f.body, &mut repaired).map_err(with_path)?;
+    let game = serde_json::Value::Object(std::mem::take(&mut split.game.fields));
+    let aid_ingestions =
+        fnv_game::game::aid_ingestions_before_remap(&game, &split.game.aid_ingestions_v1);
     // The extender sections, read before the remap, which can drop a section's entries of a
     // missing plugin and leave it empty on purpose.
-    extender_gaps_said(path, &fnv_game::game::GameSnapshot::extender_gaps_in(&split.game));
+    extender_gaps_said(path, &fnv_game::game::GameSnapshot::extender_gaps_in(&game));
     // Lambda handles and their saved `ref` tokens all have index FE. The walker keeps
     // those numbers unless the save had a plugin at FE that now sits elsewhere; then it
     // would move the tokens but not the handles, and cannot tell a lambda token from that
     // plugin's record. Refuse that case (explicit or legacy positional handles).
     let lambda = fnv_game::game::LAMBDA_BASE;
     if matches!(remap.form(lambda), fnv_save::Remapped::Kept(n) if n != lambda)
-        && split.game.get("lambdas").and_then(|v| v.as_array()).is_some_and(|l| !l.is_empty())
+        && game
+            .get("lambdas")
+            .and_then(|v| v.as_array())
+            .is_some_and(|l| !l.is_empty())
     {
         return Err(format!("{} contains runtime lambda definitions and cannot be loaded while its plugin at index FE moves", path.display()));
     }
@@ -1993,7 +2074,7 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     let code_mods = split.codemods;
     let mut fields = serde_json::Map::with_capacity(3);
     fields.insert("format".into(), serde_json::Value::String(split.format));
-    fields.insert("game".into(), split.game);
+    fields.insert("game".into(), game);
     fields.insert("engine".into(), split.engine);
     let mut raw = serde_json::Value::Object(fields);
     // Retired scene aliases are runtime identities (index FE or the local 00 range), not
@@ -2001,6 +2082,9 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     let retired = take_retired_scenes(&mut raw, &remap).map_err(|e| format!("{}: {e}", path.display()))?;
     let report = fnv_save::remap_json_with(&mut raw, &remap, &fnv_game::game::SAVE_PAIR_FIELDS);
     let mut body: SaveBody = null_floats::from_value(&mut raw, &mut repaired).map_err(with_path)?;
+    // Effect IDs are not FormIDs. Put the decoded claims back before drop_gone
+    // so it can reject invalid or affected groups against the full effect list.
+    body.game.aid_ingestions_v1 = aid_ingestions;
     said(&repaired);
     body.codemods = code_mods;
     body.runtime_forms_v1 = runtime_forms_v1;
@@ -2469,7 +2553,7 @@ mod tests {
             let saved_style = body.game.extra.get(&FormId::PLAYER_REF).and_then(|extra| extra.combat_style);
             assert_eq!(saved_style, assign.then_some(FormId(alias)), "save preserves the carrier without silently dropping/remapping it");
             let sim = fnv_sim::World::restore(game.world.forms, game.world.placed, &body.game.sim).unwrap();
-            let back = fnv_game::Game::restore(game.data, sim, game.cfg, &body.game).unwrap();
+            let back = fnv_extender::restore(game.data, sim, game.cfg, &body.game).unwrap();
             assert_eq!(back.extra.get(&FormId::PLAYER_REF).and_then(|extra| extra.combat_style), saved_style);
             assert_eq!(back.combat_style_id(FormId::PLAYER_REF), Some(FormId(0xD20)));
             assert_eq!(back.combat_style(FormId::PLAYER_REF).unwrap().rushing_attack_distance_mult, 0.0, "loading uses the original authored style, not the session copy");
@@ -2603,6 +2687,92 @@ mod tests {
         assert!(order.is_some());
         assert_eq!(loaded.engine.chosen_ammo, BTreeMap::from([(0x0000_1001, 0x0100_2002)]));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aid_membership_is_opaque_to_plugin_remapping() {
+        let st = ScriptState::over_no_plugins();
+        let mut game = st.rt.as_ref().unwrap().game.snapshot();
+        game.time = 123.0;
+        game.next_effect = 5;
+        game.effects = (1..=3)
+            .map(|id| {
+                let (target, source, effect, index) = if id == 1 {
+                    ("0x01000800", "0x01000801", "0x01000802", 0)
+                } else {
+                    ("0x00000800", "0x02000801", "0x02000802", id - 2)
+                };
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "target": target, "caster": target, "source": source, "effect": effect,
+                    "index": index, "magnitude": 10, "duration": 30.0, "elapsed": 2.0
+                }))
+                .unwrap()
+            })
+            .collect();
+        let body = SaveBody::new(
+            game,
+            EngineSnapshot {
+                format: ENGINE_FORMAT.into(),
+                ..default()
+            },
+        );
+        let mut raw = serde_json::to_value(body).unwrap();
+        raw["game"]["aid_ingestions_v1"] = serde_json::json!("membership-fixture");
+        let template = serde_json::to_string(&raw).unwrap();
+        let plugin = |name: &str| PluginEntry {
+            name: name.into(),
+            size: 1,
+        };
+        let plugins = [plugin("Base.esm"), plugin("Missing.esp"), plugin("Aid.esp")];
+        let reordered = [plugins[0].clone(), plugins[2].clone(), plugins[1].clone()];
+        let path = std::env::temp_dir().join(format!(
+            "nvf-aid-membership-remap-{}.nvfsave",
+            std::process::id()
+        ));
+        let mut header = SaveHeader::new(SaveKind::Manual);
+        header.plugins = plugins.to_vec();
+        for (membership, identity, remapped) in [
+            (
+                "[[2,2],[3,2]]",
+                &[(2, 2), (3, 2)][..],
+                &[(2, 2), (3, 2)][..],
+            ),
+            (r#"[[2,2],[3,2],["0x01000001",2]]"#, &[][..], &[][..]),
+            ("[[2,2],[3,2],[1e400,2]]", &[][..], &[][..]),
+            // Neither a dangling claim nor an unrelated anchor is valid evidence.
+            (
+                "[[2,2],[3,2],[4,2]]",
+                &[(2, 2), (3, 2), (4, 2)][..],
+                &[][..],
+            ),
+            ("[[2,1],[3,1]]", &[(2, 1), (3, 1)][..], &[][..]),
+        ] {
+            let bytes = template.replace("\"membership-fixture\"", membership);
+            fnv_save::write(&path, &header, &[], bytes.as_bytes(), false).unwrap();
+            for current in [&plugins[..], &reordered[..], &reordered[..2]] {
+                let (_, loaded, order) = read_for_load(&path, current).unwrap();
+                let unchanged = current == plugins;
+                assert_eq!(order.is_none(), unchanged);
+                assert_eq!(
+                    loaded.game.aid_ingestions_v1,
+                    if unchanged { identity } else { remapped },
+                    "load order {current:?}"
+                );
+                assert_eq!(loaded.game.time, 123.0);
+                assert_eq!(
+                    loaded.game.effects.len(),
+                    if current.len() == 2 { 2 } else { 3 }
+                );
+                let source = if unchanged { 0x02000801 } else { 0x01000801 };
+                assert!(loaded
+                    .game
+                    .effects
+                    .iter()
+                    .filter(|effect| effect.id != 1)
+                    .all(|effect| effect.source.0 == source));
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

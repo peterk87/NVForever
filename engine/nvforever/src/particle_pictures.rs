@@ -251,7 +251,7 @@ fn off(a: &[Vec<u8>], b: &[Vec<u8>]) -> Vec<(usize, usize, u8)> {
     a.iter()
         .zip(b)
         .map(|(a, b)| {
-            let furthest = a.chunks_exact(4).zip(b.chunks_exact(4)).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0));
+            let furthest = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).map(|(a, b)| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0));
             furthest.fold((0, 0, 0), |(any, far, most), d| (any + usize::from(d > 0), far + usize::from(d > CLOSE), most.max(d)))
         })
         .collect()

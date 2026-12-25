@@ -226,7 +226,7 @@ fn ambush_is_not_sprung_on_a_friend_or_ally() {
 /// ambush springs cleanly, while staying un-sprung 23u outside.
 #[test]
 fn ambush_springs_when_stationary_target_grazes_trigger_box_outer_shell() {
-    use fnv_game::nvse_jip14::ScriptPrimitive;
+    use fnv_extender::nvse_jip14::ScriptPrimitive;
 
     let mut f = fixture();
     // P_AMBUSH with zero radius relies solely on MARK_TRAP's primitive volume. Zero MARK_TRAP's

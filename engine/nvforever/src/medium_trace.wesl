@@ -14,7 +14,7 @@
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 import nvforever::volumetric_clouds_march::{CloudVolume, MediumRay, MediumSample, vc_trace_refined, vc_view_sample, vc_view_code, vc_dither};
 @if(NVF_AERIAL_LUT)
-import nvforever::cloud_archetype_march::{nvf_archetype_active, nvf_archetype_deck_fog, nvf_archetype_horizon_colour, nvf_archetype_over_haze, nvf_trace_archetype_clouds};
+import nvforever::cloud_archetype_march::{ArchAir, nvf_archetype_active, nvf_archetype_air_haze, nvf_archetype_deck_fog, nvf_archetype_over_haze, nvf_trace_archetype_clouds};
 
 // medium.rs MediumTraceUniform: the same fields in the same order.
 struct MediumTrace {
@@ -53,6 +53,16 @@ struct NvfCloudAerial {
     weather_range: vec4<f32>,
     mist: vec4<f32>,
     preset: vec4<f32>,
+    // The air's description (physical_aerial.rs `PhysicalAerialUniform`, #6469): rgb the clouds'
+    // haze colour, w the sunbeams' g; the aerial table's Mie terms (not read here); the sunbeams'
+    // extinction per unit, scale height, optical depth cap and phase cap; their light (w 1) or
+    // the clouds' sun colour (w 0). Handed to the march as `ArchAir`. The aerial table's far air
+    // floor switch (not read here).
+    air_haze: vec4<f32>,
+    air_mie: vec4<f32>,
+    air_beam: vec4<f32>,
+    air_sun: vec4<f32>,
+    air_floor: vec4<f32>,
 }
 @if(NVF_AERIAL_LUT)
 @group(1) @binding(0) var<uniform> nvf_aerial: NvfCloudAerial;
@@ -60,6 +70,13 @@ struct NvfCloudAerial {
 @group(1) @binding(1) var nvf_aerial_lut: texture_3d<f32>;
 @if(NVF_AERIAL_LUT)
 @group(1) @binding(2) var nvf_aerial_sampler: sampler;
+
+// The clouds' own air from the air's description (physical_aerial.rs `PhysicalAerialUniform`,
+// #6469): the haze colour and the sunbeams' terms, for the archetype march and the mirror.
+@if(NVF_AERIAL_LUT)
+fn medium_arch_air() -> ArchAir {
+    return ArchAir(nvf_aerial.air_haze, nvf_aerial.air_beam, nvf_aerial.air_sun);
+}
 
 struct TraceOutput {
     @location(0) light: vec4<f32>,
@@ -187,9 +204,9 @@ fn medium_apply_aerial(s: MediumSample, uv: vec2<f32>, view: u32, is_mirror: boo
     }
     if is_mirror {
         // Mirror rays do not share the main camera's frustum aerial LUT; blend distant reflected
-        // clouds smoothly into the physical horizon sky colour instead.
+        // clouds smoothly into the clouds' haze colour (the air's description) instead.
         let far_t = smoothstep(100000.0, 440000.0, s.hit_distance) * 0.45;
-        let haze_col = nvf_archetype_horizon_colour(nvf_aerial.preset.xy) * (1.0 - s.transmittance);
+        let haze_col = nvf_archetype_air_haze(medium_arch_air(), nvf_aerial.preset.xy) * (1.0 - s.transmittance);
         return MediumSample(mix(s.colour, haze_col, far_t), s.transmittance, s.hit_distance);
     }
     let d_max: f32 = max(nvf_aerial.params.x, 1.0);
@@ -250,7 +267,7 @@ fn medium_trace_refined(in: FullscreenVertexOutput) -> TraceOutput {
         if nvf_aerial.weather_range.w > 0.5 {
             vol.air_low.w = 0.0;
             if nvf_archetype_active() {
-                let a_s = nvf_trace_archetype_clouds(ray.origin, ray.dir, dither, noise_sampler, nvf_aerial.preset.xy);
+                let a_s = nvf_trace_archetype_clouds(ray.origin, ray.dir, dither, noise_sampler, nvf_aerial.preset.xy, medium_arch_air());
                 s = MediumSample(a_s.colour, a_s.transmittance, a_s.hit_distance);
                 used_arch = true;
             }
@@ -294,7 +311,7 @@ fn medium_trace_tiles_refined(in: FullscreenVertexOutput) -> TraceOutput {
         if nvf_aerial.weather_range.w > 0.5 {
             vol.air_low.w = 0.0;
             if nvf_archetype_active() {
-                let a_s = nvf_trace_archetype_clouds(ray.origin, ray.dir, tile_dither, noise_sampler, nvf_aerial.preset.xy);
+                let a_s = nvf_trace_archetype_clouds(ray.origin, ray.dir, tile_dither, noise_sampler, nvf_aerial.preset.xy, medium_arch_air());
                 s = MediumSample(a_s.colour, a_s.transmittance, a_s.hit_distance);
                 used_arch = true;
             }

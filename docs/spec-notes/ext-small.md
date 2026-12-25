@@ -1,6 +1,6 @@
 # The small extender plugins, CacheUI's and Anh's last (2026-11-01)
 
-Built in `crates/fnv-game/src/nvse_small.rs` (ArrayToString in the VM,
+Built in `crates/fnv-extender/src/nvse_small.rs` (ArrayToString in the VM,
 `crates/fnv-script/src/vm/anh.rs`): the plugins of #1020 (BookMenu, ButcherPete,
 ClimateControl, Command Extender, HotReload, Overcharge, PostalOut, TTW, Stewie's Tweaks,
 hNVSE, yUI, and the catalogue's "Sandbox" row), CacheUI's last eight (#1013), Anh's last
@@ -25,7 +25,7 @@ game except AnhNVSE (`GetCameraFOV` below), so nothing else here is `[observed]`
 | SetTileScript `path udf`, RemoveTileScript `path` | the UDF runs each frame while the trait is not 0; one per trait [documented] |
 | SetFrameControllerLoop `udf set [time] [frames]` (SFCL) | registered or removed; every `time` seconds the call waits `frames` frames, the timer starting again at once [documented]; real frame seconds, menus included; one loop per UDF [hypothesis] |
 | SetUITypewriter `path text time [fade] [mode] [invert]` | the letters into `_TS0…` at once (at most 260); the alphas `_TA0…` from 0 to 255, letter `i` starting at its place's share of the duration and taking `fade`; modes 0/1 from the left, 2/3 from the middle, 5/6 shuffled; 1, 3 and 6 go out again; invert mirrors the order (5/6: fades out instead); no duration stops and sets the alphas to 0 [documented: the mode tables, "the entire duration … is always duration + fade"]. The out modes come in over the first half and go out over the second, and the shuffle has a fixed seed [hypothesis; decision]. The clock is real seconds, menus included: each frame's own length added up (`SmallState::real_seconds`), as the engine gives every frame its own `frame_seconds` [decision] |
-| SetFOVRatio `current strength` | kept for the aiming field of view [documented: the formula; follow-up: the engine's camera does not read it] |
+| SetFOVRatio `current strength` | the aiming field of view becomes "WeaponFOV + ((Current - 75) * (Ratio))" while a ratio is set, unchanged while none is [documented: the formula]; kept at 1° or more [design] (`Combat::sight_fov_with`, #9194) |
 | SplitStringToRef `text symbol` | the parts by editor ID, `player`, or `Plugin.esm:hex`, in order; a part that names nothing is left out [documented; hypothesis: left out] |
 | WriteToXML | 0, nothing written [decision: NVForever never writes into the game folder, and the change only shows after a restart] |
 
@@ -44,7 +44,7 @@ game except AnhNVSE (`GetCameraFOV` below), so nothing else here is `[observed]`
 | GetCommandExtenderVersion, GetRockItAmmoCount | 0 [decision: a Fallout 3 plugin; New Vegas has no Rock-It Launcher] |
 | GetSelectedItemBaseRef | GetSelectedItemRef's base form [documented] |
 | PrintActiveUIComponentFullName | GetActiveUIComponentFullName to the console [documented] |
-| ToggleContainerMenuItemTransfer, ToggleItemQuantitySuffix `state`; ToggleMuzzleFlashLights `[state]` | kept (1 off); the last switches without a state [documented; hypothesis: 1 means off; follow-up: the engine's menus and lights do not read them] |
+| ToggleContainerMenuItemTransfer, ToggleItemQuantitySuffix `state`; ToggleMuzzleFlashLights `[state]` | kept (1 off); the last switches without a state [documented; hypothesis: 1 means off; the engine's menus read the first two (`menu::sync_ext_switches`, #9207); the last turns the muzzle flashes' lights off (`Game::muzzle_light_on`) before DisableMuzzleFlashLights' modes apply] |
 | GetGameHotReloaded, ToGECK | 0 [decision: NVForever does not hot-reload scripts and has no GECK beside it] |
 | GetOCSettings / SetOCSettings `trait [value]` | what SetOCSettings put (traits 1-12), else 0 [decision: Overcharge's files are not read] |
 | GetSmoothIronsightsValue / SetSmoothIronsightsValue `index [value]` (`GSIV` / `SSIV`) | session-only in-memory map keyed by non-negative integer index, defaulting to `0.0` when unset; setter returns `1`, or `0` on invalid indices or non-finite values without mutating state [observed: `SetSmoothIronsightsValue` (`index value`) and alias `GSIV` (`index`) from plain-text NVSE UDFs read directly as UTF-8 text — Animated Location Discovery v1.7 (Nexus Mods `#94822`, `<https://www.nexusmods.com/newvegas/mods/94822>`, `NVSE\user_defined_functions\ALD\PlayAnim.gek`) and Animated Moments v1.3.3 (Nexus Mods `#92752`, `<https://www.nexusmods.com/newvegas/mods/92752>`, `NVSE\user_defined_functions\AnimatedMoments\PlayAnim.gek`); plain-text `.gek` UDFs only (no compiled `SCDA` opcode matching used, `command_opcodes.json` unchanged, no script lines copied, and no plugin DLL or source was consulted); hypothesis: symmetric full getter name `GetSmoothIronsightsValue` and short setter alias `SSIV` (neither is invoked in those two UDFs); design: session-only in-memory map, `0.0` default when unset, and setter returning `1` (NVForever's own session-only shim; #6753)] |
@@ -76,6 +76,22 @@ form leaves the previous form alone. [hypothesis] The previous form remains avai
 The named and runtime-compiled calls share this behavior. The original command
 opcode, the settled return, and weather progression during interior visits are
 open in observer check `5483-climate-control-weather`.
+
+[design, #9207] The engine's menus read two of the Command Extender's switches from
+the table's row above (`MenuModel::quantity_suffix`, `MenuModel::transfer_off`, copied
+from the script state every frame by `crate::menu::sync_ext_switches` in nvf-play, so a
+script may flip them while a menu is open). [hypothesis: 1 means off, as in the row]
+With ToggleItemQuantitySuffix 1 every item list built from the menu model (the
+container, barter and inventory menus, the Pip-Boy's items, the tiled menus) shows a
+row's name without its "(n)" count, ySI folders' counts included; 0 brings the count
+back. With ToggleContainerMenuItemTransfer 1 the container menu moves nothing either
+way: take, store, the whole stack, Take All, Store All and a "How many?" prompt's Ok
+do nothing, open no prompt and say nothing, and a Take All question asked before is
+taken back [design: silent]. The barter and inventory menus and Quick Loot are not
+affected [design]. Both start at the menus' usual behaviour. What the original shows
+or says when a transfer is refused, and whether the suffix switch reaches lists
+outside the container menu, are open in observer check
+`9207-command-extender-menu-switches`.
 
 ### Project Nevada
 

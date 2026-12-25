@@ -149,7 +149,7 @@ impl Snapshot {
     /// [`TAKE_ALL_HINT`]'s text.
     pub fn of(m: &MenuModel, info: Option<&Info>, note: Option<String>, take_all_hint: String) -> Snapshot {
         let list = |side: Side| ListShown {
-            rows: rows_shown(&m.list(side).rows),
+            rows: rows_shown(&m.list(side).rows, m.quantity_suffix),
             category: m.category[side as usize],
             selected: (m.focus == side && m.selected_row(side).is_some()).then_some(m.selected[side as usize]),
             filtered: m.filtered[side as usize],

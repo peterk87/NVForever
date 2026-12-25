@@ -11,7 +11,7 @@ order = [[
   "language: xx",
   "settings: language Smoke Language",
   { text = 'pause menu: search "menu-pause": 1 result(s); keys menu-pause', label = "the English key is found under another language" },
-  { text = "pause menu: inspect: words [xx] Advanced View | [xx] Changed | [xx] Gameplay | [xx] Display | [xx] Audio | [xx] Controls | [xx] Graphics | [xx] NVF Features | [xx] Tweaks | [xx] Debug | [xx] Search: menu-pause | [xx] Gameplay > [xx] Dialogue", label = "the rail (the Simple view's, #7674: its View line first, every tab; no Search line, #6625), the search's box and where the row lives, translated" },
+  { text = "pause menu: inspect: words [xx] Advanced View | [xx] Changed | [xx] Gameplay | [xx] Display | [xx] Audio | [xx] Controls | [xx] Graphics | [xx] Co-op | [xx] NVF Features | [xx] Tweaks | [xx] Debug | [xx] Search: menu-pause | [xx] Gameplay > [xx] Dialogue", label = "the rail (the Simple view's, #7674: its View line first, every tab; no Search line, #6625), the search's box and where the row lives, translated" },
   'pause menu: search "zzzz": 0 result(s); keys',
   { re = 'pause menu: inspect: words .*\| \[xx\] Search: zzzz \| \[xx\] No results\.$', label = "nothing found, in the language" },
   "pause menu: search closed",

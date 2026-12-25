@@ -1284,7 +1284,8 @@ mod tests {
         let near = |a: f32, b: f32, tol: f32| (a - b).abs() < tol;
         let same_turn = |a: f32, b: f32| {
             let d = (a - b).rem_euclid(TAU);
-            d < 0.05 || d > TAU - 0.05
+            // A NaN turn is not the same turn, as before the range form.
+            !d.is_nan() && !(0.05..=TAU - 0.05).contains(&d)
         };
         let markers = [
             Marker { offset: [-51.87, -0.50, -25.98], orientation: 1570, ref_1: 11, ref_2: 11 },

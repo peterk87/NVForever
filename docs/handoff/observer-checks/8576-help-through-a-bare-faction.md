@@ -26,3 +26,25 @@ Zion) and kept the finale from starting.
    (GeneralIdleFaction), one of them also in a faction hostile to the player, the other
    set to Helps Friends and Allies. The first attacks the player in the second's sight:
    does the second join?
+
+## Answer, the plain case (step 3), 2026-12-20 (capture job o47c_bare_faction_help_8576) [observed]
+
+Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, the 10 official masters, save
+nvftest, out in the open west of Goodsprings (`cow WastelandNV -20 2`). Each case placed two
+copies of `VMS49Vagrant` (NPC_ 0x0014E83C, which lists no faction) beside the player in god
+mode. The helper was set to Assistance 2 (Helps Friends and Allies), Aggression 1,
+Confidence 4; the attacker to Aggression 1, Confidence 4. Then `StartCombat player` on the
+attacker, and both read for 20 s (`IsInCombat`, `GetCombatTarget`, `GetLOS`).
+
+| Faction both were added to (`AddToFaction … 0`) | Helper in the attacker's sight | Helper joined the fight |
+|---|---|---|
+| none | no (never in line of sight) | no, 20 s |
+| `GeneralIdleFaction` (0x000711A6, no XNAM at all) | yes at 0-1 s, 43-76 units apart | **no**, 20 s |
+| `GoodspringsFaction` (0x00104C6E, XNAM to itself: Ally) | yes at 1 s | **yes**, from 2 s on, target the player |
+
+- **A faction in common that names no reactions does not make the other help**; one whose
+  own XNAM says Ally does. NVForever's rule since #8576 (no help through such a faction)
+  matches.
+- The control without any faction had no line of sight, so it shows less. The idle case is
+  the one that answers.
+- Steps 1-2 (Honest Hearts' ravine itself) not run.

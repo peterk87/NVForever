@@ -118,7 +118,7 @@ impl<'a> Sim<'a> {
         if let Some(facts) = &args.furniture_facts {
             ai.set_furniture_facts(facts.clone());
         }
-        Sim { game: Game::new(data, World::new(forms, refs, SimConfig::default()), cfg), ai, step: args.step, timescale: args.timescale, in_sight: Vec::new() }
+        Sim { game: fnv_extender::new_game(data, World::new(forms, refs, SimConfig::default()), cfg), ai, step: args.step, timescale: args.timescale, in_sight: Vec::new() }
     }
 
     /// Advance by `game_hours`: the game's tick (the periodic package choice), the
@@ -503,7 +503,7 @@ pub fn reach(lo: &LoadOrder, schema: &Schema, data: &GameData, refs: &RefTable) 
     let forms = FormStore::build(lo, schema);
     let ix = fnv_world::WorldIndex::build(lo, schema);
     let nav = NavGraph::build(lo, schema, &ix, &NavRecords::read(lo));
-    let mut game = Game::new(data, World::new(&forms, refs, SimConfig::default()), GameConfig::default());
+    let mut game = fnv_extender::new_game(data, World::new(&forms, refs, SimConfig::default()), GameConfig::default());
     let open = PathParams::default();
     let any_key = PathParams { open_locked: true, ..PathParams::default() };
     // A creature flagged "Can't Open Doors" uses no door (docs/spec-notes/packages.md §7.1).

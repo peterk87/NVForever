@@ -338,6 +338,13 @@ fn pipboy_stats_skips_unnamed_perks() {
     let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
     let names: Vec<&str> = snap.perks.iter().map(|r| r.name.as_str()).collect();
     assert_eq!(names, vec!["Named Perk"]);
+    assert_eq!(snap.perks[0].icon, None);
+
+    // The icon a script gave the perk (#9643).
+    let g = &mut script.rt.as_mut().unwrap().game;
+    g.run_query("Begin Function {}\nSetTexturePath \"perk.dds\" NamedPerk\nEnd\n", Default::default()).unwrap();
+    let snap = snapshot(&mut forms, &mut sim, Some(&mut script));
+    assert_eq!(snap.perks[0].icon.as_deref(), Some("perk.dds"));
 }
 
 #[test]

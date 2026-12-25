@@ -407,6 +407,30 @@ fn arms_and_eye(f: &Fixture) -> (Transform, Vec3) {
 }
 
 #[test]
+fn weapon_inertia_goes_by_its_own_switch_not_the_global_toggle() {
+    // The Global Toggle off (#9744): turning to and fro, the arms lag with Weapon Inertia on
+    // and are the clips' (here the bind pose) with it off; Camera Motion, on, stays still.
+    let (mut on, mut off) = (Fixture::new(), Fixture::new());
+    for (f, sway) in [(&mut on, true), (&mut off, false)] {
+        advanced_movement(f, true);
+        f.app.world_mut().resource_mut::<nvf_play::inertia::MovementInertia>().advanced = false;
+        f.app.world_mut().resource_mut::<PlayerBody>().weapon_sway = sway;
+    }
+    let mut moved = 0.0f32;
+    for k in 0..300 {
+        for f in [&mut on, &mut off] {
+            f.app.world_mut().resource_mut::<Player>().heading = 1.5 * (k as f32 * 0.05).sin();
+            f.frame(1.0 / 60.0);
+        }
+        let ((arms_on, eye_on), (arms_off, eye_off)) = (arms_and_eye(&on), arms_and_eye(&off));
+        assert_eq!(arms_off, Transform::from_xyz(0.0, 0.0, 60.0), "Weapon Inertia off, frame {k}");
+        assert_eq!(eye_on, eye_off, "the view is the clips' with the Global Toggle off, frame {k}");
+        moved = moved.max(arms_on.translation.distance(arms_off.translation));
+    }
+    assert!(moved > 0.1, "Weapon Inertia moved the arms with the Global Toggle off: {moved}");
+}
+
+#[test]
 fn advanced_movement_switched_off_leaves_the_arms_and_the_view_to_the_clips() {
     // Standing and turning to and fro: with Weapon Inertia the arms lag the turns and
     // breathe, with Camera Motion the view breathes. One game has every part on and then

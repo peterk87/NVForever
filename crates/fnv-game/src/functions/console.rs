@@ -553,7 +553,7 @@ pub fn get_ini_setting(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<
     if a.is_empty() {
         return Err("GetINISetting \"<setting:section>\"".into());
     }
-    Ok(crate::nvse_console::ini_get(g, &ini_args(a)))
+    Ok((crate::ext_calls::EXTENDER.ini_get)(g, &ini_args(a)))
 }
 
 /// `SetINISetting "<setting:section>" <value>`: the store `con_SetINISetting` changes
@@ -562,7 +562,7 @@ pub fn set_ini_setting(g: &mut Game, _ctx: &ConsoleCtx, a: &[String]) -> Result<
     if a.len() < 2 {
         return Err("SetINISetting \"<setting:section>\" <value>".into());
     }
-    crate::nvse_console::ini_set(g, &ini_args(a));
+    (crate::ext_calls::EXTENDER.ini_set)(g, &ini_args(a));
     Ok(Vec::new())
 }
 
@@ -1175,7 +1175,7 @@ mod tests {
         let (console, other) = unhandled_unused(&j);
         eprintln!("unhandled console functions: {console:?}
 unhandled other vanilla functions: {other:?}");
-        // #5258, #5444, #6306, #5605, #7376 and #8788 land as independent registrations. Account for whichever are present.
+        // #5258, #5444, #6306, #5605, #7376, #8788 and #9047 land as independent registrations. Account for whichever are present.
         let implemented = [
             "GetWindSpeed",
             "GetIsPlayableRace",
@@ -1186,6 +1186,9 @@ unhandled other vanilla functions: {other:?}");
             "GetTalkedToPCParam",
             "IsActorEvil",
             "SameFactionAsPC",
+            "SameRace",
+            "SameRaceAsPC",
+            "GetPCIsClass",
         ]
             .into_iter()
             .filter(|name| super::super::lookup_name(name).is_some())

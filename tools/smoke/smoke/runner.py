@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .expect import Outcome, check_forbid, check_one, check_order, clean, reason_on
 from .front import Front
-from . import player
+from . import esp, player
 from .plan import Launch, fmt
 from .scenarios import GAME, Scenario
 from .stacks import dump as dump_stacks
@@ -641,7 +641,8 @@ def fresh_home(home: str, env: Env) -> str:
     to the game stays as the scenario wrote it. Any other home (an absolute path, such as one
     named by `{env:…}`) is used as it is, and so is an empty one here; `run_launch` gives a
     launch without a home (or with an empty one) a home of its own instead
-    (`player.launch_home`, #7903)."""
+    (`player.launch_home`, #7903). A plugin the fixture keeps as text (`<name>.esp.toml`) is
+    built in the copy (`esp.build_in`, #7901)."""
     src = Path(home)
     if home and not src.is_absolute() and ".." not in src.parts:
         with _HOMES_LOCK:
@@ -667,6 +668,7 @@ def fresh_home(home: str, env: Env) -> str:
             dst = env.out / "homes" / rel
             shutil.rmtree(dst, ignore_errors=True)
             shutil.copytree(src, dst)
+            esp.build_in(dst)
             env.homes[str(rel)] = dst
     return str(dst)
 
@@ -745,9 +747,18 @@ def run_launch(launch: Launch, env: Env, locks: Locks | None) -> tuple[int | Non
         else:
             aids[player.HOME_ENV] = fresh_home(aids[player.HOME_ENV], env)
         with serving(launch_serve(launch)) as served:
-            # `{repo}` in an argument: the repository (a fixture's path).
-            args = [a.replace("{repo}", str(env.repo)) for a in launch.args]
-            cmd = [str(env.exe), "--data", str(env.data), *args]
+            # `{repo}` in an argument: the repository (a fixture's path); `{env:NAME}`: the
+            # variable's value (a scenario's own data folder, `--data {env:NVF_TTW_DATA}`).
+            args = []
+            for a in launch.args:
+                expanded = expand_game_value(a)
+                if expanded is None:
+                    return None, f"argument: needs {a}", 0.0
+                args.append(expanded.replace("{repo}", str(env.repo)))
+            # The run's data folder, unless the scenario names its own: every game run
+            # still passes one, which keeps player reports off.
+            own_data = any(a == "--data" or a.startswith("--data=") for a in args)
+            cmd = [str(env.exe), *([] if own_data else ["--data", str(env.data)]), *args]
             if not ends_by_itself(args):
                 cmd.extend(["--run-seconds", fmt(launch.run_seconds)])
             # Environment values stay scalar: filenames, XML and script source are not

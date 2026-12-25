@@ -7,7 +7,7 @@
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::GameData;
-use fnv_game::game::{Game, GameConfig};
+use fnv_game::game::GameConfig;
 use fnv_script::FunctionTable;
 use fnv_script::compile::{Env, FormInfo, compile};
 use fnv_script::unit::{RefSlot, VarDecl};
@@ -84,7 +84,7 @@ fn frames_to_beep(fps: f64) -> Option<u32> {
     let forms = FormStore::build(&order, &schema);
     let refs = RefTable::build(&order, &schema);
     let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
-    let mut game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, frame_seconds: 1.0 / fps, ..Default::default() });
+    let mut game = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig { strict: true, frame_seconds: 1.0 / fps, ..Default::default() });
     game.quest(QUEST).running = true;
     // Shorter than a frame: the script runs every frame, as a reference's GameMode does.
     game.quest(QUEST).delay = Some(0.001);

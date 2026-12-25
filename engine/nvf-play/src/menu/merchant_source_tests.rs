@@ -128,7 +128,7 @@ fn source_merchant_clear_and_setter_reach_actual_barter_stock_before_and_after_r
         crate::script::with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
             let snapshot = rt.game.snapshot();
             let restored_world = fnv_sim::World::restore(forms, refs, &snapshot.sim).unwrap();
-            rt.game = fnv_game::Game::restore(rt.game.data, restored_world, rt.game.cfg, &snapshot).unwrap();
+            rt.game = fnv_extender::restore(rt.game.data, restored_world, rt.game.cfg, &snapshot).unwrap();
         });
     });
     for merchant in [0x301, 0x302, 0x303, 0x304] {

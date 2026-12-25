@@ -64,19 +64,19 @@ const PHYSICAL_LOCAL_GAIN: f32 = 1.10;
 const HAZE_MAX_DIST: f32 = 22_000.0;
 const HAZE_DUST_SCALE_H: f32 = 140.0;
 const HAZE_MIST_SCALE_H: f32 = 170.0;
-const HAZE_NEAR_FADE: f32 = 320.0;
+pub(crate) const HAZE_NEAR_FADE: f32 = 320.0;
 const HAZE_NO_WATER: f32 = -1.0e20;
 const HAZE_BASE_DUST_SIGMA: f32 = 1.6e-5;
 const HAZE_BASE_MIST_SIGMA: f32 = 2.4e-5;
 /// The haze patches' two noise layers: (cell size in world units, how much faster than the
-/// wind the layer drifts) [design]. Must match `haze_wisps` in `medium_air_local.wesl`.
+/// wind the layer drifts) [design]. Must match `haze_wisps` in `ground_dust.wesl`.
 pub(crate) const HAZE_LAYERS: [(f64, f64); 2] = [(1850.0, 1.0), (680.0, 1.45)];
 /// The haze noise's lattice repeats every this many cells on each axis (the shader hashes
 /// the cell index modulo it), and each layer's drift phase wraps at the same count, so a
 /// wrap moves the noise's input by a whole period and changes nothing on screen (#7925).
 /// 1,024 cells is 1.9 million units for the coarse layer and 696,000 for the fine one,
 /// longer than a worldspace, so the repeat itself is never seen [design]. Must match
-/// `HAZE_LATTICE_PERIOD` in `medium_air_local.wesl`.
+/// `HAZE_LATTICE_PERIOD` in `ground_dust.wesl`.
 pub(crate) const HAZE_LATTICE_PERIOD: f64 = 1024.0;
 
 /// The haze's drift velocity (Bevy XZ, units a second) from the wind the trees sway in
@@ -754,13 +754,25 @@ pub(crate) fn air_local_pass(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::medium_air_grid::tests::validate;
+    use crate::medium_air_grid::tests::{plain_wgsl, validate};
 
     const LOCAL_WGSL: &str = include_str!("medium_air_local.wesl");
+    /// The ground dust's module (ground_dust.wesl), which the local pass imports.
+    const GROUND_DUST_IMPORT: &str = "import nvforever::ground_dust::{haze_phase, haze_wisps, ground_dust_density, ground_dust_colour, ground_dust_grid_weight};";
+
+    /// The local pass as plain WGSL: the ground dust's module (no imports of its own) in its
+    /// import's place, as medium_air_grid.rs `grid_variant` links the shared lookups.
+    fn local_linked() -> String {
+        let source = LOCAL_WGSL.replace("\r\n", "\n");
+        assert_eq!(source.lines().filter(|l| *l == GROUND_DUST_IMPORT).count(), 1, "the ground dust's import");
+        let module = crate::ground_dust::tests::MODULE.replace("\r\n", "\n");
+        let linked = source.lines().map(|l| if l == GROUND_DUST_IMPORT { module.clone() } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+        plain_wgsl(&linked, &[], "")
+    }
 
     #[test]
     fn local_froxel_shader_is_valid_wgsl() {
-        validate(LOCAL_WGSL, "air_local", wgpu::naga::ShaderStage::Compute, "medium_air_local.wesl");
+        validate(&local_linked(), "air_local", wgpu::naga::ShaderStage::Compute, "medium_air_local.wesl with ground_dust.wesl");
     }
 
     #[test]
@@ -839,10 +851,17 @@ mod tests {
 
     #[test]
     fn haze_shader_and_rust_agree_on_the_lattice_period() {
-        assert!(LOCAL_WGSL.contains(&format!("const HAZE_LATTICE_PERIOD: f32 = {HAZE_LATTICE_PERIOD:.1};")));
+        // The noise lives in the ground dust's module (ground_dust.wesl).
+        let module = crate::ground_dust::tests::MODULE;
+        assert!(module.contains(&format!("const HAZE_LATTICE_PERIOD: f32 = {HAZE_LATTICE_PERIOD:.1};")));
         for (cell, _) in HAZE_LAYERS {
-            assert!(LOCAL_WGSL.contains(&format!("world_xz * (1.0 / {cell:.1})")), "{cell}");
+            assert!(module.contains(&format!("world_xz * (1.0 / {cell:.1})")), "{cell}");
         }
+        // Linked, the pass calls the module's patches with the uniform's drift, and the noise is
+        // defined once (no copy left behind in the pass).
+        let linked = local_linked();
+        assert!(linked.lines().any(|l| l.trim() == "wisp = haze_wisps(p.xz, local_lights.haze_drift);"));
+        assert_eq!(linked.matches("fn value_noise_2d_periodic(").count(), 1);
     }
 
     #[test]

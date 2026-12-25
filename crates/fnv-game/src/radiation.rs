@@ -79,6 +79,8 @@ pub struct RadZone {
     pub serial: u32,
     /// The explosion (EXPL) that left it.
     pub explosion: FormId,
+    /// The actor whose blast left the zone, when known.
+    pub source: Option<FormId>,
     /// The worldspace, else the interior cell, it lies in.
     pub space: FormId,
     pub pos: [f32; 3],
@@ -114,16 +116,20 @@ pub fn zone_of(explosion: FormId, pos: [f32; 3], level: f32, radiation_radius: f
         return None;
     }
     let radius = if radiation_radius >= 1.0 { radiation_radius } else { blast_radius.max(0.0) };
-    (radius > 0.0).then_some(RadZone { serial: 0, explosion, space: FormId(0), pos, level, radius, duration: dissipation, age: 0.0 })
+    (radius > 0.0).then_some(RadZone { serial: 0, explosion, source: None, space: FormId(0), pos, level, radius, duration: dissipation, age: 0.0 })
 }
 
 /// The level at `pos` from the zones of `space` and the strongest zone covering it.
 pub fn zone_level(zones: &[RadZone], space: FormId, pos: [f32; 3]) -> (f64, Option<FormId>) {
+    zone_level_where(zones, space, pos, |_| true)
+}
+
+fn zone_level_where(zones: &[RadZone], space: FormId, pos: [f32; 3], reaches: impl Fn(&RadZone) -> bool) -> (f64, Option<FormId>) {
     let mut best: (f64, Option<FormId>) = (0.0, None);
     for z in zones.iter().filter(|z| z.space == space) {
         let d2: f32 = (0..3).map(|i| (z.pos[i] - pos[i]).powi(2)).sum();
         let l = z.level_now();
-        if d2 <= z.radius * z.radius && l > best.0 {
+        if d2 <= z.radius * z.radius && l > best.0 && reaches(z) {
             best = (l, Some(z.explosion));
         }
     }
@@ -252,7 +258,10 @@ impl Game<'_> {
     /// ([`zone_of`]), in the space the player is in (explosions go off in the loaded
     /// world around the player) [design].
     pub fn add_radiation_zone(&mut self, explosion: FormId, pos: [f32; 3], level: f32, radiation_radius: f32, blast_radius: f32, dissipation: f32) -> Option<RadZone> {
-        let mut z = zone_of(explosion, pos, level, radiation_radius, blast_radius, dissipation)?;
+        self.place_radiation_zone(zone_of(explosion, pos, level, radiation_radius, blast_radius, dissipation)?)
+    }
+
+    pub fn place_radiation_zone(&mut self, mut z: RadZone) -> Option<RadZone> {
         let p = FormId::PLAYER_REF;
         let cell = self.world.peek(p).and_then(|s| s.cell).or_else(|| self.world.placed.get(p).and_then(|r| r.cell))?;
         z.space = self.world.placed.world_of(cell).unwrap_or(cell);
@@ -273,6 +282,10 @@ impl Game<'_> {
     /// The radiation zones explosions left that have not faded yet.
     pub fn radiation_zones(&self) -> &[RadZone] {
         &self.senses.rad_zones
+    }
+
+    fn radiation_zone_at(&self, actor: FormId, space: FormId, pos: [f32; 3]) -> (f64, Option<FormId>) {
+        zone_level_where(&self.senses.rad_zones, space, pos, |z| !self.coop_blocks_hit(z.source, actor))
     }
 
     /// `seconds` of play pass for the zones (a frame, or hours waited); faded ones go.
@@ -350,7 +363,7 @@ impl Game<'_> {
                 let list = self.radiation_markers_in(space);
                 let world = &self.world;
                 let (m, marker) = marker_level(&list, pos, |id| world.is_enabled(id).unwrap_or(true));
-                let (z, zone) = zone_level(&self.senses.rad_zones, space, pos);
+                let (z, zone) = self.radiation_zone_at(p, space, pos);
                 // The strongest counts, a marker on a tie (radiation.md §2.1).
                 if z > m {
                     (z, None, zone)
@@ -428,7 +441,7 @@ impl Game<'_> {
             };
             let world = &self.world;
             let (m, _) = marker_level(list, pos, |id| world.is_enabled(id).unwrap_or(true));
-            let (z, _) = zone_level(&self.senses.rad_zones, space, pos);
+            let (z, _) = self.radiation_zone_at(a, space, pos);
             let level = m.max(z);
             let rate = if level > 0.0 {
                 let resist = fa::actor_value(self, a, RAD_RESISTANCE).unwrap_or(0.0);
@@ -571,6 +584,15 @@ mod tests {
         assert_eq!(zone_level(&zones, w, [100.0, 0.0, 0.0]), (12.0, Some(FormId(1))));
         assert_eq!(zone_level(&zones, w, [1800.0, 0.0, 0.0]), (0.0, None));
         assert_eq!(zone_level(&zones, FormId(7), [100.0, 0.0, 0.0]), (0.0, None));
+    }
+
+    #[test]
+    fn a_filtered_blast_zone_does_not_hide_a_weaker_zone() {
+        let w = FormId(8);
+        let zone = |id, level, source| RadZone { space: w, source, ..zone_of(FormId(id), [0.0; 3], level, 100.0, 10.0, 4.0).unwrap() };
+        let zones = [zone(1, 12.0, Some(FormId::PLAYER_REF)), zone(2, 5.0, None)];
+        assert_eq!(zone_level(&zones, w, [0.0; 3]), (12.0, Some(FormId(1))));
+        assert_eq!(zone_level_where(&zones, w, [0.0; 3], |z| z.source.is_none()), (5.0, Some(FormId(2))));
     }
 
     #[test]

@@ -53,26 +53,19 @@ use std::sync::Arc;
 
 /// A corpse this far under the terrain has fallen through it, game units; it is put back
 /// this far above it, at most [`MAX_LIFTS`] times.
-/// A ragdoll whose bones all move slower than [`CALM_SPEED`] (game units per second)
-/// and turn slower than [`CALM_SPIN`] (radians per second) for [`CALM_TIME`] seconds
+/// A ragdoll whose bones are all calm (`fnv_phys::ragdoll::calm`: slower than
+/// [`CALM_SPEED`] and [`CALM_SPIN`], net over windows of [`CALM_WINDOW`] seconds; a short
+/// bone may turn faster) for [`CALM_TIME`] seconds, or going nowhere for as long,
 /// settles for [`MIN_SETTLE`] (unless it is all but still, [`CALM_QUIET`]) and is then set
 /// at rest (`PhysWorld::set_ragdoll_at_rest`:
 /// held where it lies until a hit or a blast): joints resting against their limits can
 /// keep a corpse creeping below what the eye sees but above what the physics engine calls
-/// rest.
-///
-/// The speeds are the bones' net motion over windows of [`CALM_WINDOW`] seconds, not the
-/// bodies' velocities: a limb pressed between the ground and a joint limit shivers, its
-/// velocity flipping from step to step at up to several radians per second while it goes
-/// nowhere, and read from the velocities such a corpse never came to rest
-/// (docs/spec-notes/ragdoll.md §4 "Rest").
-pub const CALM_SPEED: f32 = 12.0;
-pub const CALM_SPIN: f32 = 0.6;
-pub const CALM_TIME: f32 = 1.5;
-pub const CALM_WINDOW: f32 = 0.25;
+/// rest (docs/spec-notes/ragdoll.md §4 "Rest").
+pub(crate) use fnv_phys::ragdoll::calm::{net_motion, CALM_SPEED, CALM_SPIN, CALM_TIME, CALM_WINDOW};
+use fnv_phys::ragdoll::calm;
 
-/// A calm ragdoll whose fastest bone moved and turned less than this share of
-/// [`CALM_SPEED`] and [`CALM_SPIN`] over the last window is held at rest at once; one
+/// A calm ragdoll whose bones all stayed under this share of the calm rule's limits
+/// (`calm::all_under`) over the last window is held at rest at once; one
 /// still moving more settles for [`MIN_SETTLE`] first [design, 2026-11-11: 3 units and
 /// 0.15 radians a second do not show stopping].
 pub const CALM_QUIET: f32 = 0.25;
@@ -234,6 +227,10 @@ pub struct Ragdolls {
 struct Calm {
     speed: f32,
     spin: f32,
+    /// Over the last window a bone was not calm (`calm::all_calm`); all were under
+    /// [`CALM_QUIET`] of its limits.
+    moving: bool,
+    quiet: bool,
     /// The body (by bone name) that turned fastest over the last calm window.
     spinner: String,
     longest: f32,
@@ -365,7 +362,7 @@ impl Ragdolls {
         for (b, &n) in bones.iter().enumerate() {
             body_of[n] = Some(b);
         }
-        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
+        Some(Corpse { data: rag, bones, body_of, live: false, velocity: [0.0; 3], settled: false, lifts: 0, laid_out: false, ragdolled: false, calm: 0.0, since: Vec::new(), window: 0.0, past: calm::Past::default(), awake: 0.0, woken: Woken::Fresh, settle: None, hits: 0, settle_contacts: None, fell_here: false, capped: 0.0, place: None })
     }
 }
 
@@ -449,6 +446,8 @@ pub struct Corpse {
     /// the seconds since.
     since: Vec<Option<Iso>>,
     window: f32,
+    /// Its last windows' poses, for whether it is going nowhere (`calm::Past`).
+    past: calm::Past,
     /// Seconds awake since it started or was roused, and what woke it (which time limit
     /// it has).
     awake: f32,
@@ -856,6 +855,7 @@ fn start(
         c.settled = false;
         c.calm = 0.0;
         c.since.clear();
+        c.past.clear();
         c.window = 0.0;
         c.awake = 0.0;
         c.woken = Woken::Fresh;
@@ -1110,24 +1110,6 @@ fn note_sinking(phys: &mut PhysState, ragdolls: &mut Ragdolls, id: u32, c: &Corp
     );
 }
 
-/// Per body, how fast its bone moved and turned on average between the poses `a` and `b`
-/// taken `seconds` apart: game units per second and radians per second (0 for a body
-/// missing from either).
-pub(crate) fn net_motion(a: &[Option<Iso>], b: &[Option<Iso>], seconds: f32) -> Vec<(f32, f32)> {
-    let t = seconds.max(1e-6);
-    a.iter()
-        .zip(b)
-        .map(|(a, b)| {
-            let (Some(a), Some(b)) = (a, b) else { return (0.0, 0.0) };
-            let d = (0..3).map(|i| (a.translation[i] - b.translation[i]).powi(2)).sum::<f32>().sqrt();
-            // The angle of the turn from a to b: trace(aᵀ b) = 1 + 2 cos θ.
-            let trace: f32 = a.rotation.iter().zip(&b.rotation).map(|(x, y)| x * y).sum();
-            let angle = ((trace - 1.0) / 2.0).clamp(-1.0, 1.0).acos();
-            (d / t, angle / t)
-        })
-        .collect()
-}
-
 /// Write the ragdolls' bodies to their bones, and take out of the world the ragdolls
 /// whose ground or whose actor is gone.
 pub(crate) fn pose(
@@ -1264,6 +1246,7 @@ pub(crate) fn pose(
             c.settle_contacts = None;
             (c.calm, c.awake, c.window, c.settled, c.woken) = (0.0, 0.0, 0.0, false, Woken::Fresh);
             c.since.clear();
+            c.past.clear();
             // Drawn between its steps, as the camera carrying it is.
             let drawn = drawn_bones(&phys, id).unwrap_or_else(|| nodes.clone());
             write_bones(rig, &c, &drawn, &globals, &mut transforms);
@@ -1277,6 +1260,7 @@ pub(crate) fn pose(
             // Calm from scratch; a hit's shove alone moves it for less long.
             c.calm = 0.0;
             c.since.clear();
+            c.past.clear();
             c.awake = 0.0;
             c.settle = None;
             let shoved = if roused { ragdolls.shoved_at_rest.contains(&id) } else { ragdolls.shoved.contains(&id) };
@@ -1301,19 +1285,28 @@ pub(crate) fn pose(
         } else if c.window >= CALM_WINDOW {
             let moved = net_motion(&c.since, &now, c.window);
             let (v, w) = moved.iter().fold((0.0f32, 0.0f32), |m, &(v, w)| (m.0.max(v), m.1.max(w)));
-            let calm = v < CALM_SPEED && w < CALM_SPIN;
+            let reach = phys.world.ragdoll_reach(id);
+            let still = calm::all_calm(&moved, &reach);
+            let window = c.window;
+            let nowhere = c.past.going_nowhere(&now, window, &reach);
+            // Before it is judged again: a limb furniture holds off its joint shakes on.
+            let freed = phys.world.free_parted_limbs(id);
+            if freed > 0 {
+                info!("ragdoll: actor {id:08X}: {freed} bodies held off their joints by fixed references pass through them now");
+            }
             let seen_calm = ragdolls.calm.entry(id).or_default();
-            if !calm && c.calm > 0.0 {
+            if !still && c.calm > 0.0 {
                 // Which bodies ended the calm spell, for the exit report.
-                for (i, &(v, w)) in moved.iter().enumerate().filter(|(_, &(v, w))| v >= CALM_SPEED || w >= CALM_SPIN) {
+                for (i, &(v, w)) in moved.iter().enumerate().filter(|&(i, &m)| !calm::bone_calm(m, reach.get(i).copied().unwrap_or(f32::INFINITY))) {
                     let name = c.data.bodies.get(i).and_then(|b| b.object.node.clone()).unwrap_or_else(|| format!("body {i}"));
                     *seen_calm.wake_breakers.entry(name.clone()).or_default() += 1;
                     let e = seen_calm.breakers.entry(name).or_default();
                     *e = (e.0 + 1, e.1.max(v), e.2.max(w));
                 }
             }
-            c.calm = if calm { c.calm + c.window } else { 0.0 };
+            c.calm = calm::calm_for(c.calm, c.window, still, nowhere);
             (seen_calm.speed, seen_calm.spin) = (v, w);
+            (seen_calm.moving, seen_calm.quiet) = (!still, calm::all_under(CALM_QUIET, &moved, &reach));
             let spinner = moved.iter().enumerate().max_by(|a, b| a.1 .1.total_cmp(&b.1 .1)).map(|(i, _)| i);
             seen_calm.spinner = spinner.and_then(|i| c.data.bodies.get(i)).and_then(|b| b.object.node.clone()).unwrap_or_default();
             seen_calm.spinner_index = spinner;
@@ -1334,6 +1327,7 @@ pub(crate) fn pose(
         };
         let limit = if phys.world.ragdoll_in_water(id) { limit.max(MAX_AWAKE_IN_WATER) } else { limit };
         let last_window = ragdolls.calm.get(&id).map_or((0.0, 0.0), |m| (m.speed, m.spin));
+        let (moving, quiet) = ragdolls.calm.get(&id).map_or((false, true), |m| (m.moving, m.quiet));
         let spinner = ragdolls.calm.get(&id).map_or_else(String::new, |m| m.spinner.clone());
         let (awake, calm_for) = (c.awake, c.calm);
         // How it is set at rest this frame, if it is (#2083's probe logs it first).
@@ -1358,11 +1352,10 @@ pub(crate) fn pose(
                 phys.world.settle_ragdoll(id, s.elapsed / s.length);
             } else {
                 // Held at its time limit: still moving only if its last calm window was not
-                // calm ([`CALM_SPEED`], [`CALM_SPIN`]). One that calmed down while it settled
+                // calm (`calm::all_calm`). One that calmed down while it settled
                 // is held as still as a calm one, and is counted apart (#2083: in the
                 // 50-a-side battle 56 of the 90 counted as still moving were calm by then).
-                let moving = still_moving(last_window);
-                rest_how = Some(settle_end(s.calm, last_window));
+                rest_how = Some(settle_end(s.calm, moving));
                 if !s.calm && !moving {
                     ragdolls.held_calm += 1;
                     info!(
@@ -1394,7 +1387,7 @@ pub(crate) fn pose(
                     );
                 }
             }
-        } else if calm_for >= CALM_TIME && last_window.0 < CALM_QUIET * CALM_SPEED && last_window.1 < CALM_QUIET * CALM_SPIN {
+        } else if calm_for >= CALM_TIME && quiet {
             // Calm and all but still: held at once, nothing left to see stop.
             rest_how = Some("held still");
         } else if calm_for >= CALM_TIME || awake >= limit - settle_time(limit) {
@@ -1468,20 +1461,14 @@ pub(crate) fn pose(
     ragdolls.shoved.clear();
 }
 
-/// Whether a ragdoll held at its time limit is still moving: its fastest bone moved or
-/// turned at least [`CALM_SPEED`] or [`CALM_SPIN`] over its last calm window (net speed
-/// in game units a second, spin in radians a second). One under both is held as still as a
-/// calm one and counted apart (`held_calm`) [design, #2083].
-pub(crate) fn still_moving(last_window: (f32, f32)) -> bool {
-    last_window.0 >= CALM_SPEED || last_window.1 >= CALM_SPIN
-}
-
 /// How a ragdoll whose settle has run its length is held: after a settle that its calm
-/// began (`calm`), or at its time limit, still moving or calm by then ([`still_moving`]).
-pub(crate) fn settle_end(calm: bool, last_window: (f32, f32)) -> &'static str {
+/// began (`calm`), or at its time limit, still `moving` or calm by then: whether a bone was
+/// not calm over its last window. One calm by then is held as still as a calm one and
+/// counted apart (`held_calm`) [design, #2083].
+pub(crate) fn settle_end(calm: bool, moving: bool) -> &'static str {
     if calm {
         "held calm after settling"
-    } else if still_moving(last_window) {
+    } else if moving {
         "held moving at its time limit"
     } else {
         "held calm at its time limit"
@@ -1607,7 +1594,7 @@ fn report(mut exit: MessageReader<AppExit>, ragdolls: Res<Ragdolls>, phys: Optio
             let c = ragdolls.calm.get(&id).cloned().unwrap_or_default();
             let at = p.world.ragdoll_center(id).map_or_else(|| "unknown".to_string(), |a| format!("({:.0}, {:.0}, {:.0})", a[0], a[1], a[2]));
             info!(
-                "ragdoll: actor {id:08X} not at rest at exit: its fastest bone moved {:.1} units/s (calm below {CALM_SPEED}) and turned {:.2} rad/s (below {CALM_SPIN}) over the last {CALM_WINDOW} s; calm for {:.2} s at most ({CALM_TIME} s sets it at rest); trunk at {at}",
+                "ragdoll: actor {id:08X} not at rest at exit: its fastest bone moved {:.1} units/s (calm below {CALM_SPEED}) and turned {:.2} rad/s (below {CALM_SPIN}, more for a short bone) over the last {CALM_WINDOW} s; calm for {:.2} s at most ({CALM_TIME} s sets it at rest); trunk at {at}",
                 c.speed, c.spin, c.longest
             );
             let mut breakers: Vec<_> = c.breakers.iter().collect();
@@ -1642,13 +1629,9 @@ mod tests {
     /// the same and logged apart.
     #[test]
     fn a_ragdoll_held_at_its_limit_is_still_moving_only_when_its_last_window_was_not_calm() {
-        assert!(!still_moving((1.1, 0.04)), "all but still");
-        assert!(!still_moving((CALM_SPEED - 0.1, CALM_SPIN - 0.01)), "just under both limits");
-        assert!(still_moving((CALM_SPEED, 0.0)), "at the speed limit");
-        assert!(still_moving((7.7, 0.68)), "a foot still turning");
-        assert_eq!(settle_end(false, (61.4, 3.36)), "held moving at its time limit");
-        assert_eq!(settle_end(false, (1.3, 0.29)), "held calm at its time limit");
-        assert_eq!(settle_end(true, (61.4, 3.36)), "held calm after settling", "a settle its calm began stays calm");
+        assert_eq!(settle_end(false, true), "held moving at its time limit");
+        assert_eq!(settle_end(false, false), "held calm at its time limit");
+        assert_eq!(settle_end(true, true), "held calm after settling", "a settle its calm began stays calm");
     }
 
     /// #6140: a falling corpse taken out of the world high over the ground comes down

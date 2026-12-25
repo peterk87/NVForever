@@ -3,6 +3,7 @@
 //! `IsItemUnique` / `ToggleItemUnique`
 //! (`docs/spec-notes/nvse-stubs-persistent-fall-spread-unique.md`).
 
+use fnv_extender::traits::*;
 use crate::common;
 
 #[path = "nvse_stubs_batch2/setpersistent_save.rs"]
@@ -260,7 +261,7 @@ fn fixture_from_plugins(plugins: &[Plugin]) -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL_LOADED)));
     g
 }
@@ -424,7 +425,7 @@ fn player_set_persistent_zero_preserves_all_consumers() {
     // The clear is not saved: a load reads the player's default persistence again, as the
     // original reads a cleared NPC's [observed: o46e2_setpersistent_reload_7902].
     let snap = g.snapshot();
-    let mut restored = Game::restore(
+    let mut restored = fnv_extender::restore(
         &f.data,
         World::restore(&f.forms, &f.refs, &snap.sim).unwrap(),
         GameConfig::default(),

@@ -279,7 +279,7 @@ fn frames(relative: bool, blur: bool) -> Vec<Vec<u8>> {
 
 /// The pixels of two pictures that are clearly not the same colour.
 fn differing(a: &[u8], b: &[u8]) -> usize {
-    a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 8)).count()
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| a.iter().zip(*b).any(|(x, y)| x.abs_diff(*y) > 8)).count()
 }
 
 /// The most pixels by which the frames of two runs differ, and in which frame.
@@ -294,7 +294,7 @@ const EDGE_PIXELS: usize = (SIZE.x * SIZE.y) as usize / 500;
 #[ignore = "needs a GPU"]
 fn relative_skin_matrices_draw_the_frames_of_world_space_ones() {
     let world_space = frames(false, false);
-    let colours: std::collections::HashSet<&[u8]> = world_space.iter().flat_map(|f| f.chunks_exact(4)).collect();
+    let colours: std::collections::HashSet<&[u8]> = world_space.iter().flat_map(|f| f.as_chunks::<4>().0.iter().map(|c| &c[..])).collect();
     assert!(colours.len() > 100, "the scene is drawn: {} colours", colours.len());
     // The columns are in the picture and move: consecutive frames differ by more than the
     // two ways of drawing may.

@@ -36,6 +36,7 @@
 //!   an empty list, and MCM stops at its "No MCM Mods" check [observed: MCM's script source].
 //!   The click waits for the list to have members, at most [`WAIT_FOR`] frames (a list no
 //!   mod fills still gets its click) [design].
+use fnv_extender::traits::*;
 use bevy::prelude::info;
 use fnv_game::game::menus;
 use fnv_ui::Ui;
@@ -199,6 +200,12 @@ pub fn prepare_column(ui: &mut Ui, files: Option<&dyn fnv_ui::Source>) -> bool {
 /// `StartMenu` tree without stale MCM or MCM Extender traits), send JIP's close handlers
 /// for `menus::START`, and reset [`ModsPage`] [design: issue #3916].
 pub fn close(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
+    if game.cfg.native_mcm {
+        fnv_game::mcm_driver::McmDriver::close(game);
+        game.page_menu_event(menus::START, false);
+        *page = ModsPage::default();
+        return;
+    }
     if let Some(root) = game.ui_tree.menu(START_MENU) {
         game.ui_tree.unload_tile(root);
     }
@@ -378,6 +385,17 @@ pub(crate) fn mcm_open_failure_details(game: &fnv_game::Game<'_>) -> String {
 /// NVForever's pause menu otherwise holds every script, `crate::script`]. The caller puts
 /// the played world in the game first (`crate::script::with_world`).
 pub fn tick(game: &mut fnv_game::Game<'_>, page: &mut ModsPage) {
+    if game.cfg.native_mcm {
+        if page.frames == 0 {
+            *page = ModsPage::default();
+            fnv_game::mcm_driver::McmDriver::open(game);
+            game.page_menu_event(menus::START, true);
+        }
+        game.page_tick(menus::START);
+        page.frames += 1;
+        page.mcm_open = true;
+        return;
+    }
     if page.frames == 0 {
         *page = ModsPage::default();
         // JIP's menu-open handlers for the start menu, as the original's pause menu opens
@@ -696,7 +714,7 @@ mod tests {
         assert!(running_msg.contains("script_disabled=false"), "{running_msg}");
 
         // Disabling the MCM quest script via SetScriptDisabled flips script_disabled=true.
-        fnv_game::nvse::call(
+        fnv_extender::nvse::call(
             game,
             &Default::default(),
             "setscriptdisabled",

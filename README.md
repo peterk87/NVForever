@@ -141,6 +141,9 @@ Report bugs and differences from the original with the
 [issue forms](https://github.com/LootJunkieAzza/NVForever/issues/new/choose). Crash
 reports are written to `Documents\My Games\NVForever\logs`. Never attach game files.
 
+ReShade is not supported: it runs inside the game and can crash it. To remove it, run
+ReShade's own setup program again, choose `nvforever.exe` and uninstall.
+
 ## Contributing
 
 Pull requests are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first: the clean-room

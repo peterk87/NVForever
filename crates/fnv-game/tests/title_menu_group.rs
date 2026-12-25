@@ -103,7 +103,7 @@ End"#),
 }
 
 fn game(f: &Fixture) -> Game<'_> {
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, frame_seconds: 0.02, ..Default::default() });
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, frame_seconds: 0.02, ..Default::default() });
     g.new_game();
     g
 }
@@ -181,7 +181,7 @@ fn repeated_start_frames_keep_restart_consumption_and_restore_has_no_title_conte
     let bytes = serde_json::to_vec(&g.checked_snapshot().unwrap()).unwrap();
     let snapshot: GameSnapshot = serde_json::from_slice(&bytes).unwrap();
     let world = World::restore(g.world.forms, g.world.placed, &snapshot.sim).unwrap();
-    let mut back = Game::restore(g.data, world, g.cfg, &snapshot).unwrap();
+    let mut back = fnv_extender::restore(g.data, world, g.cfg, &snapshot).unwrap();
     assert_eq!(query(&mut back, 4), XVal::Num(0.0));
     back.page_tick(menus::START);
     assert_eq!(value(&back, TITLE_VISITS), 3.0, "restoring does not retain the temporary startup phase");
@@ -200,7 +200,7 @@ fn a_load_starts_the_start_game_quests_of_plugins_added_since_the_save() {
     // The save was made before the plugin of quest 0xC01 was added: no entry for it (#2944).
     snapshot.quests.remove(&FormId(0xC01));
     let world = World::restore(g.world.forms, g.world.placed, &snapshot.sim).unwrap();
-    let back = Game::restore(g.data, world, g.cfg, &snapshot).unwrap();
+    let back = fnv_extender::restore(g.data, world, g.cfg, &snapshot).unwrap();
     assert!(back.quests[&FormId(0xC01)].running, "a start-game-enabled quest the save does not know starts with the load");
     assert!(back.quests[&FormId(0xC00)].running, "a running quest stays running");
     assert!(!back.quests[&FormId(0xC02)].running, "a quest the save holds stopped stays stopped");
@@ -389,19 +389,19 @@ End"#,
     let data = GameData::build(&order, &schema, FunctionTable::load(&functions).unwrap(), &catalogue, &refs);
 
     let cfg = GameConfig { strict: true, frame_seconds: 0.02, ..Default::default() };
-    let mut snap_game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    let mut snap_game = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
     snap_game.new_game();
     let snap = snap_game.snapshot();
 
     // Cold startup: start_menu_frames runs Begin MenuMode 4 BEFORE Game::restore.
-    let mut boot = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
+    let mut boot = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), cfg);
     boot.new_game();
     boot.came_through_start_menu(4, 0.02);
     assert!(boot.jippp.nodes.contains_key(&FormId::PLAYER_REF), "InsertNode ran in Begin MenuMode 4");
     // Transient dynamic 0xFF ref node must NOT leak across session handoff.
     boot.jippp.nodes.insert(
         FormId(0xFF00_0042),
-        vec![fnv_game::nvse_jippp::RuntimeNode {
+        vec![fnv_extender::nvse_jippp::RuntimeNode {
             attached: false,
             spec: "Bip01 R Hand|TransientNode".into(),
             plugin: String::new(),
@@ -409,7 +409,7 @@ End"#,
     );
 
     let session = boot.take_session();
-    let mut restored = Game::restore(&data, World::new(&forms, &refs, SimConfig::default()), cfg, &snap).unwrap();
+    let mut restored = fnv_extender::restore(&data, World::new(&forms, &refs, SimConfig::default()), cfg, &snap).unwrap();
     restored.put_session(session);
 
     // 1. InsertNode on PLAYER_REF survived session handoff; dynamic 0xFF ref was dropped.
@@ -575,7 +575,7 @@ End"#,
     let session = startup.take_session();
 
     let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-    let mut restored = Game::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
+    let mut restored = fnv_extender::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
     restored.put_session(session);
 
     // 3. Fire reload, control-down, and ragdoll after cold load:
@@ -603,7 +603,7 @@ End"#,
 
     // 5. Fresh-process restore without put_session has neither temp AuxVars nor session overrides.
     let fresh_world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-    let mut fresh = Game::restore(&f.data, fresh_world, GameConfig::default(), &snapshot).unwrap();
+    let mut fresh = fnv_extender::restore(&f.data, fresh_world, GameConfig::default(), &snapshot).unwrap();
     let fresh_val = fresh
         .run_query("Begin Function {}\nSetFunctionValue (GetValueAlt SessionTestItem)\nEnd\n", RunCtx::default())
         .unwrap();
@@ -792,7 +792,7 @@ End"#,
     assert_eq!(value(&startup, ENTER_HITS), 0.0, "no cell is entered under the start menu");
     let session = startup.take_session();
     let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-    let mut restored = Game::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
+    let mut restored = fnv_extender::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
     restored.put_session(session);
     assert_eq!(restored.cell_of(FormId::PLAYER_REF), Some(FormId(LOAD_CELL)));
 

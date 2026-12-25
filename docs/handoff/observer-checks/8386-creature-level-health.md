@@ -30,3 +30,28 @@ it is until this check answers.
    its record's Health (from xEdit or the GECK).
 4. Report the three numbers for each, and the player levels used. Rex (DATA Health 22) or
    Lily (24) do as well as ED-E (18).
+
+## Answer, 2026-12-20 (capture jobs o47a_creature_level_8386, o47a_lv30_8386, o47a_lv14_8386, o47a_lv50_8386, o47a_lv2_8386) [observed]
+
+Fallout: New Vegas 1.4.0.525, xNVSE 6.4.9, JIP LN 57.30, the 10 official masters, save nvftest. `player.setlevel N` at the console, then a fresh copy of each creature
+placed with `PlaceAtMe` and read with `GetLevel`, `GetAV Health` and `GetBaseAV Health`
+(the two Health readings were equal every time; a read 90 frames later was the same).
+
+| Player level | ED-E (DATA 18) | Rex (22) | Lily (24) | Gecko `NVCrGecko` (fixed, level 7, DATA 65) | Giant rat `NVCrGiantRat` (fixed, level 2, DATA 24) |
+|---|---|---|---|---|---|
+| 2 | level 10, 180 | level 8, 176 | level 10, 240 | 7, 65 | 2, 24 |
+| 14 | 10, 180 | 10, 220 | 10, 240 | 7, 65 | 2, 24 |
+| 20 | 15, 270 | 15, 330 | 15, 360 | 7, 65 | 2, 24 |
+| 30 | 22, 396 | 22, 484 | 22, 528 | 7, 65 | 2, 24 |
+| 50 | 37, 666 | 37, 814 | 37, 888 | 7, 65 | 2, 24 |
+
+- **Health is DATA Health × the level** for a creature with "PC Level Mult", exactly, at
+  every level read. A fixed-level creature keeps its DATA Health. NVForever's rule
+  (#8386) matches.
+- **The level is cut off, not rounded**: 0.75 × 30 = 22.5 gives 22, 0.75 × 14 = 10.5
+  gives 10, 0.75 × 50 = 37.5 gives 37. NVForever rounds to the nearest (23, 11, 38): it
+  differs.
+- The calculated minimum holds below it: at player level 2 ED-E and Lily read 10, Rex 8
+  (each record's own minimum).
+- Not read: an NPC with "PC Level Mult" (the same cut-off is likely, as the level code is
+  shared [hypothesis]).

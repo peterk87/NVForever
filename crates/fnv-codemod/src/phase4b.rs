@@ -176,6 +176,11 @@ pub enum EventV04Kind {
     CutsceneFinished,
     PropStageChanged,
     PropFractured,
+    NetHttpResponse,
+    NetWsMessage,
+    NetWsClosed,
+    DialogueChoice,
+    DialogueClosed,
 }
 
 impl EventV04Kind {
@@ -188,8 +193,28 @@ impl EventV04Kind {
             Self::CutsceneFinished => 1 << 4,
             Self::PropStageChanged => 1 << 5,
             Self::PropFractured => 1 << 6,
+            Self::NetHttpResponse => 1 << 7,
+            Self::NetWsMessage => 1 << 8,
+            Self::NetWsClosed => 1 << 9,
+            Self::DialogueChoice => 1 << 10,
+            Self::DialogueClosed => 1 << 11,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DialogueCloseReason {
+    ChoiceClosed,
+    ModClosed,
+    Escaped,
+    OwnerRetired,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NetWsPayload {
+    Text(String),
+    Binary(Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -245,6 +270,35 @@ pub enum EventV04 {
         breached: bool,
         impact_point: [f32; 3],
     },
+    NetHttpResponse {
+        owner_mod_id: String,
+        ticket: u64,
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+        error: Option<String>,
+    },
+    NetWsMessage {
+        owner_mod_id: String,
+        handle: HandleToken,
+        payload: NetWsPayload,
+    },
+    NetWsClosed {
+        owner_mod_id: String,
+        handle: HandleToken,
+        code: u16,
+        reason: String,
+    },
+    DialogueChoice {
+        owner_mod_id: String,
+        scene: HandleToken,
+        choice_id: String,
+    },
+    DialogueClosed {
+        owner_mod_id: String,
+        scene: HandleToken,
+        reason: DialogueCloseReason,
+    },
 }
 
 impl EventV04 {
@@ -257,6 +311,11 @@ impl EventV04 {
             Self::CutsceneFinished { .. } => EventV04Kind::CutsceneFinished,
             Self::PropStageChanged { .. } => EventV04Kind::PropStageChanged,
             Self::PropFractured { .. } => EventV04Kind::PropFractured,
+            Self::NetHttpResponse { .. } => EventV04Kind::NetHttpResponse,
+            Self::NetWsMessage { .. } => EventV04Kind::NetWsMessage,
+            Self::NetWsClosed { .. } => EventV04Kind::NetWsClosed,
+            Self::DialogueChoice { .. } => EventV04Kind::DialogueChoice,
+            Self::DialogueClosed { .. } => EventV04Kind::DialogueClosed,
         }
     }
 
@@ -268,7 +327,12 @@ impl EventV04 {
             | Self::VatsPartDestroyed { owner_mod_id, .. }
             | Self::CutsceneFinished { owner_mod_id, .. }
             | Self::PropStageChanged { owner_mod_id, .. }
-            | Self::PropFractured { owner_mod_id, .. } => owner_mod_id,
+            | Self::PropFractured { owner_mod_id, .. }
+            | Self::NetHttpResponse { owner_mod_id, .. }
+            | Self::NetWsMessage { owner_mod_id, .. }
+            | Self::NetWsClosed { owner_mod_id, .. }
+            | Self::DialogueChoice { owner_mod_id, .. }
+            | Self::DialogueClosed { owner_mod_id, .. } => owner_mod_id,
         }
     }
 }
@@ -724,7 +788,7 @@ pub fn validate_fracture_impulse(
 ) -> Result<(), String> {
     finite_vec3(impact_point, "impact_point")?;
     finite_vec3(impulse, "impulse")?;
-    if !damage.is_finite() || damage < 0.0 || damage > 1_000_000.0 {
+    if !damage.is_finite() || !(0.0..=1_000_000.0).contains(&damage) {
         return Err("damage must be in 0..=1_000_000".into());
     }
     Ok(())

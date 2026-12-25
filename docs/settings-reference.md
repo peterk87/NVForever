@@ -45,7 +45,7 @@ Pip-Boy's hotkey panel and the weapon wheel take an item in slot 2; the ammo is 
 with Double-Tap Reload Changes Ammo or in the Pip-Boy); the flashlight's
 own rows, on that tab too, are listed here (Tweaks › Flashlight).
 
-Android-specific rows and HUD compatibility are documented in [the Android settings supplement](settings-reference-android.md); they are not part of the desktop launcher's built-in table.
+The [Android settings supplement](settings-reference-android.md) covers the mobile performance presets, Android-specific rows and HUD compatibility.
 
 ## Gameplay › Game
 
@@ -98,43 +98,13 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   SetHardcore 1/0)
 - Registered in `engine/nvf-play/src/hardcore.rs`
 
+## Gameplay › Rules
+
 ### `reload-slows`: Slower while reloading
 
 - On the page: On: you and the NPCs move at 75% of your speed while a reload runs. Off:
   reloading does not slow anyone, as in the original.
 - Registered in `engine/nvf-play/src/combat.rs`
-
-### `UsePipBoy`: Use Pip-Boy
-
-- On the page: On: the Pip-Boy is worn and the menus come up on the arm. Off: it is taken
-  off and the menus show full screen, as always without a Pip-Boy.
-- In full: On: the Pip-Boy and its glove are worn and the menus come up on the arm. Off:
-  both are taken off and the menus show full screen. Without a Pip-Boy worn the menus are
-  always full screen.
-- Registered in `engine/nvf-play/src/pipboy.rs`
-
-### `pipboy-glance-size-first-person`: Pip-Boy glance size, first person
-
-- On the page: How big the Pip-Boy glance's screen is drawn on the arm in first person. It keeps its place at any field of view.
-- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
-  Greyed while NVF Features › Pip-Boy glance is off.
-- In full: the screen held on the arm while the Pip-Boy Glance is up in first person is drawn
-  that much bigger or smaller. The glance's screen takes the same share of the window at any
-  Field of view setting; its place in the lower left is also kept at any field of view
-  (before this row it slid towards the middle of a wide view and off the edge of a narrow one).
-  The full Pip-Boy (Tab) is not changed. Not in the original (#6621).
-- Registered in `engine/nvf-play/src/pipboy/glance.rs`
-
-### `pipboy-glance-size-third-person`: Pip-Boy glance size, third person
-
-- On the page: How big the Pip-Boy glance's screen is drawn in the lower left in third person.
-- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
-  Greyed while NVF Features › Pip-Boy glance is off.
-- In full: in third person (and the free camera) the Pip-Boy Glance shows its screen flat in
-  the lower left of the window, over the world; this sizes it against the window's height,
-  so it is the same size at any field of view and aspect. The pointer follows the resized
-  screen. Not in the original (#6621).
-- Registered in `engine/nvf-play/src/pipboy/glance.rs`
 
 ### `sound-cover`: Sounds of the world cover your noise
 
@@ -154,6 +124,18 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 - In full: Off by default. When on, each non-player NPC (`NPC_`, including leveled `LVLN` picks) rolls once when its main weapon is outfitted for a `Min(60, Max(10, Level * 2))`% chance to attach 1-3 random weapon mods from the weapon's valid `WMI1`-`WMI3` slots, without overwriting already-modded weapons or re-rolling across ticks. Never reads `jip_nvse.ini` (`docs/design/extender-compat.md` §8.4). Follows JIP LN NVSE Plugin `57.30` (`https://www.nexusmods.com/newvegas/mods/58277`) `jip_nvse.ini` `[GamePatches]` `bNPCWeaponMods` (`uWMChancePerLevel=2`, `uWMChanceMin=10`, `uWMChanceMax=60`; no DLL or source consulted): "When enabled, all NPCs will have a chance for their main weapon to include weapon mods. The chance is based on each NPC's level - the higher the level, the greater the chance. The type of mod(s) is selected randomly from the ones available for the particular weapon. Weapons have a chance to include multiple mods, though 2 mods is rare, and a fully-modded weapon is uncommon." NVForever's deterministic per-NPC seed, multi-mod probability curve, and single-roll tracking are NVForever's own (`[design]`, `docs/spec-notes/npc-weapon-mods.md`, #3876).
 - Registered in `engine/nvf-play/src/tweaks.rs`
 
+### `localized-dt-dr`: Localized armor DT/DR
+
+- On the page: On: head hits use only head armor DT/DR, body hits only body armor; explosions use all armor,
+  innate DT/DR still applies. Off: full worn armor.
+- In full: Default Off (vanilla sums all worn armor DT/DR across head and body slots on
+  every hit). When On, head hits benefit only from worn head-slot armor DT/DR and body hits
+  benefit only from worn body-slot armor DT/DR, while explosions still apply full worn armor
+  and actor innate DT/DR (AV 76/18) still applies everywhere. Optional NVForever setting
+  following the public `bLocalizedDTDR` behaviour in JIP LN NVSE Plugin v57.30
+  (`docs/spec-notes/localized-dt-dr.md`, #3843).
+- Registered in `engine/nvf-play/src/combat.rs`
+
 ### `sneak-bounding-box`: Crouch height collision
 
 - On the page: On: crouching lowers your and human companions' collision to fit under low spaces, holding sneak if
@@ -166,28 +148,29 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   (`docs/spec-notes/sneak-bounding-box.md`, #3845).
 - Registered in `engine/nvf-play/src/player.rs`
 
-### `child-world-door-handoff`: Actors behind world doors
+### `bed-lie-down`: Lie down in beds
 
-- On the page: Persistent actors behind a load door into a child worldspace start their
-  routines before you enter. Not confirmed in the original game.
-- In full: [design] A loaded exterior or interior cell with a load door into a
-  child worldspace lets the AI take its persistent actors early. Offscreen actors
-  start in Low, with their first updates spread over 18 seconds. The destination
-  counts as buffered while the door is loaded. Root worlds are excluded.
-  Turning this off stops new handovers and removes the extra buffering. Actors
-  already admitted keep their normal AI lifecycle. See `docs/design/actor-behaviour.md` §5.9.
-- Off by default (maintainer decision on #4286, 2026-12-13).
-- Registered in `engine/nvf-play/src/door_handoff.rs`
+- On the page: On: using a bed lays you down on it before the Sleep menu opens. Off: the
+  Sleep menu opens at once, as in the original.
+- In full: Off by default (#7423). Off: a bed or bedroll opens the Sleep menu at once; the
+  sleep still counts as in that bed (Well Rested, the owned-bed refusal). On: the player
+  lies down as a sleeping NPC does first (`docs/spec-notes/furniture.md` §7).
+- Registered in `engine/nvf-play/src/furniture.rs`
 
 ## Gameplay › V.A.T.S.
 
 ### `vats-style`: V.A.T.S. style
 
-- On the page: What the V.A.T.S. key starts. Classic: the world stops and you pick body
-  parts to hit. Mark and Fire: time runs very slowly while you mark targets.
-- In full: What the V.A.T.S. key starts. Classic: the world stops, you pick a target and its
-  body parts from their chances to hit, then the queued attacks play. Mark and Fire: time
-  runs very slowly while you mark targets under the crosshair.
+- On the page: What the V.A.T.S. key starts. Classic: the world stops while you pick body
+  parts. Mark and Fire: time runs very slowly while you mark. Real Time: you move and your
+  attacks auto-aim at the lit part.
+- In full: What the V.A.T.S. key starts. Classic (the default): the world stops, you pick a
+  target and its body parts from their chances to hit, then the queued attacks play. Mark and Fire:
+  time runs very slowly while you mark targets under the crosshair. Real Time: the
+  world runs on and you move; the limb nearest your crosshair is lit with its chance, and
+  each shot or blow you make at it auto-aims on that chance and costs AP, which slowly drain
+  while it is on and do not come back. B or the V.A.T.S. key leaves it, and it ends when the
+  AP run out (docs/design/vats-mode.md §22).
 - Registered in `engine/nvf-play/src/vats_classic.rs`
 
 ### `vats-slowdown`: V.A.T.S. time slowdown
@@ -418,19 +401,6 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 - Command-line switches: `--no-true-iron-sights`
 - Registered in `engine/nvforever/src/settings.rs`
 
-### `aim-down-sights`: Aim down sights
-
-- On the page: Hold: aim while the Block control is held, as in the original. Toggle: with a
-  gun out, a press aims and the next stops; blocking stays held.
-- In full: Hold (the default): you aim down the sights while Block (right mouse button, left
-  trigger) is held, as in the original. Toggle: with a gun drawn, a press of Block aims and
-  the next press stops. The aim also stops by itself when the weapon is put away or swapped,
-  when you sprint, open the weapon wheel or V.A.T.S., a menu, a conversation or the Pip-Boy,
-  or a script takes your controls; a reload keeps it. Blocking with a melee weapon or your
-  fists stays held either way. A controller's own Toggle row on the mobile port toggles its
-  aim already, so this one leaves a controller's aim alone there.
-- Registered in `engine/nvf-play/src/control.rs`
-
 ### `first-person-body`: Body in first person
 
 - On the page: On: in first person you see your own body and legs when you look down. Off:
@@ -458,31 +428,6 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   critical kills shook the screen. Off by default; real explosions shake the view either
   way (the Tweaks tab's Scale Explosion Shake sizes that shake).
 - Registered in `engine/nvf-play/src/shake.rs`
-
-### `field-of-view`: Field of view
-
-- On the page: The game's field of view in degrees across a 4:3 picture (75 as the
-  original's default); wider screens see more at the sides.
-- In full: Scripts read the angle set here (GetCameraFOV 0, GetPlayerCamFOV 0) from the start
-  and after each change, as the original's scripts read its INI's; a console `fov` world
-  angle wins until the slider is moved again.
-- Command-line switches: `--fov`
-- Registered in `engine/nvforever/src/settings.rs`
-
-### `viewmodel-field-of-view`: Viewmodel field of view
-
-- On the page: The angle the first-person arms and weapon are drawn with, in degrees (55 as
-  the original's default): lower draws them bigger and closer.
-- In full: The field of view the first-person arms and weapon are drawn with, from 30 to 90 in
-  steps of 5, in degrees as the field of view counts them (across a 4:3 picture; 55 as the
-  original's `fDefault1stPersonFOV`). Lower draws them bigger and closer, higher smaller and
-  further off; it takes effect at once. The world's view, the Pip-Boy's own 47 and the
-  console's `fov` first-person angle are left as they are. Scripts read it as the
-  first-person field of view (GetCameraFOV 1, GetPlayerCamFOV 1, and GetPlayerCamFOV 2 in
-  first person) from the start and after each change; a console `fov` first-person angle
-  wins there too. Not on the original's settings page.
-- Command-line switches: `--viewmodel-fov`
-- Registered in `engine/nvforever/src/settings.rs`
 
 ## Gameplay › Dialogue
 
@@ -542,48 +487,6 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
 - Command-line switches: `--menu-pause`
 - Registered in `engine/nvf-play/src/pause.rs`
 
-### `dialogue-goodbye-hint`: Goodbye hint
-
-- On the page: On: "[Tab] Goodbye" stands at the left of the dialogue box while a Goodbye
-  choice is offered. Off: hidden; Tab still says goodbye.
-- In full: On: while a conversation offers a Goodbye choice, "[Tab] Goodbye" stands at the
-  left of the dialogue box. Off: the words are hidden; Tab still says goodbye.
-- Registered in `engine/nvf-play/src/dialogue_menu.rs`
-
-### `lip-sync`: Lip sync
-
-- On the page: On: a speaker's face moves with the line. Off: a face that is moving eases
-  back to rest.
-- Command-line switches: `--no-lip`
-- Registered in `engine/nvforever/src/settings.rs`
-
-### `dialogue-subtitles`: Talk subtitles
-
-- On the page: On: in a conversation the dialogue box shows what is said to you. Off: the
-  line is only heard; your choices still show.
-- In full: On by default. Off: the dialogue menu leaves out the response being said; its
-  voice plays and the log's `subtitle:` line ends `(not drawn: talk subtitles off)`
-  (#7519). The original keeps the same switch as `bDialogueSubtitles` under [Interface],
-  on in its shipped default file
-  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
-- Command-line switches: `--no-dialogue-subtitles`
-- Registered in `engine/nvf-play/src/voice.rs`
-
-### `general-subtitles`: Overheard subtitles
-
-- On the page: On: lines said near you outside your conversation show at the bottom of the
-  screen. Off: they are only heard.
-- In full: On by default [design: owner decision 2026-12-13, #7527], until observer check 7519-subtitle-defaults is
-  answered whole; the original's shipped default file has it off
-  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
-  Off: a line said outside the player's conversation is heard but not drawn, and the log's
-  `subtitle:` line ends `(not drawn: overheard subtitles off)`; a line a script forces
-  (Say's ForceSubtitles, AlwaysShowActorSubtitles) still shows [hypothesis]. Stewie's
-  Tweaks' subtitle rows are greyed while it is off. The original keeps the same switch as
-  `bGeneralSubtitles` under [Interface] [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739] (#7519).
-- Command-line switches: `--no-general-subtitles`
-- Registered in `engine/nvf-play/src/voice.rs`
-
 ## Gameplay › Saving
 
 ### `autosave-travel`: Autosave after travel
@@ -617,51 +520,6 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   SystemSave to the system slot, ForceSave as a new save.
 - Registered in `engine/nvf-play/src/save.rs`
 
-## Gameplay › Combat
-
-### `localized-dt-dr`: Localized armor DT/DR
-
-- On the page: On: head hits use only head armor DT/DR, body hits only body armor; explosions use all armor,
-  innate DT/DR still applies. Off: full worn armor.
-- In full: Default Off (vanilla sums all worn armor DT/DR across head and body slots on
-  every hit). When On, head hits benefit only from worn head-slot armor DT/DR and body hits
-  benefit only from worn body-slot armor DT/DR, while explosions still apply full worn armor
-  and actor innate DT/DR (AV 76/18) still applies everywhere. Optional NVForever setting
-  following the public `bLocalizedDTDR` behaviour in JIP LN NVSE Plugin v57.30
-  (`docs/spec-notes/localized-dt-dr.md`, #3843).
-- Registered in `engine/nvf-play/src/combat.rs`
-
-## Gameplay › Menus
-
-### `quantity-select-short-keys`: Quantity select shortcuts
-
-- On the page: In inventory, container and barter menus, Shift transfers or drops the whole stack, Ctrl one item, and
-  weightless container stacks ask a quantity.
-- In full: Off by default (unmodded menu behaviour unchanged). On: in Inventory, Container
-  and Barter menus, holding Shift transfers or drops the entire stack and holding Ctrl
-  transfers or drops a single item without opening the quantity prompt (Shift takes
-  precedence if both are held); picking up a stack of more than one weightless item (such
-  as ammo outside Hardcore mode) from a container opens the quantity prompt instead of
-  taking without asking. Optional NVForever setting following the public `bQttSelectShortKeys`
-  behaviour in JIP LN NVSE Plugin v57.30 (`docs/spec-notes/quantity-select-short-keys.md`,
-  #3799).
-- Registered in `engine/nvf-play/src/menu.rs`
-
-### `restart-prompt`: Offer a restart after changes
-
-- On the page: On leaving Settings after changing a row that takes effect at the next start,
-  asks to restart NVForever now, in a game saving to a new slot first.
-- In full: Off by default (as the original, which has no such question: it keeps its
-  start-time options in its launcher). On: leaving the settings page after changing a row
-  read at the start (texture size, the UI and menu scale and the renderer's start-time rows,
-  those whose note says so) asks once whether to restart. In a game that can be saved,
-  Save to a new slot and restart writes a new manual save (`Save <n>`, never over an
-  existing one) and loads it in the restarted NVForever; Restart without saving (Restart
-  now at the main menu) starts again at the main menu; Later (Esc) does nothing and the same
-  changes do not ask again. The restart keeps the run's command line (`--data` and the
-  rest), as loading a save does (docs/design/settings-page.md §11, #5091).
-- Registered in `engine/nvf-play/src/pause/restart_prompt.rs`
-
 ## Gameplay › Bug Reports
 
 ### `send-reports`: Send reports to help fix NVForever
@@ -680,138 +538,6 @@ Android-specific rows and HUD compatibility are documented in [the Android setti
   7 days) and drops the ones not sent yet; later reports, this session's too, get a new ID
 - More: docs/design/player-reports.md
 - Registered in `engine/nvforever/src/reports/delete.rs`
-
-## Gameplay › Co-op
-
-### `coop`: Co-op
-
-- On the page: On: the main menu shows Join Lobby and the pause menu a Co-op screen to open
-  a lobby. It stays on while a lobby is open or joined.
-- Off by default; kept in `NVForever.ini` `[Settings]` [design].
-- Greyed while a lobby is open or this game is a guest in one.
-- Registered in `engine/nvf-play/src/lobby.rs`
-The name-tag rows are what only a co-op game uses; each is greyed while the
-Co-op switch (the main menu's Co-op entry) is off, its value kept ("Needs Co-op.", the shared `NEEDS`
-table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too).
-
-Who can skip scenes (`coop-skip-scenes`, below) is the one host's choice on this page: the host's row decides
-for its session. The host's other choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
-players join, the difficulty lock, sharing quest progress) are not rows of this page or of the launcher: they are the Lobby menu's, on its
-Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-op and Photo Mode, with Co-op on), and are kept in `coop-lobby.ini` beside
-`NVForever.ini` (module notes of `engine/nvf-play/src/lobby_settings.rs`).
-
-### `name-tags`: Player name tags
-
-- On the page: On: the other players' names are shown over their heads, through walls. Off:
-  not shown.
-- Registered in `engine/nvf-play/src/world_marks.rs`
-
-### `name-tag-near`: Name tags fade from
-
-- On the page: A player's name tag is in full up to this distance, then fades and shrinks.
-- Its choices: 500, 1000, 1500 (the default), 2000, 3000, 4000 and 6000 units. Shown as a
-  list; an older slider number in the INI still loads as the choice it stood for.
-- Greyed while Player name tags is off.
-- Registered in `engine/nvf-play/src/world_marks.rs`
-
-### `name-tag-far`: Name tags gone at
-
-- On the page: A player's name tag is gone at this distance (at least 500 units past where
-  it starts to fade).
-- Its choices: 2000, 3000, 4000 (the default), 6000, 8000, 12000 and 16000 units. Shown as a
-  list; an older slider number in the INI still loads as the choice it stood for.
-- Greyed while Player name tags is off.
-- Registered in `engine/nvf-play/src/world_marks.rs`
-
-### `coop-voice`: Voice chat
-
-- On the page: Talk to the other players by microphone, heard from your character and fading with
-  distance. Off until you choose.
-- In full: Off by default, so nothing is added without your choice. On, in a co-op game: your
-  microphone is opened and your voice sent as Opus frames on the co-op connection; the others'
-  voices play from their characters through the world's sound and the room's reverb.
-  docs/design/coop-voice.md
-- Greyed while Co-op is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
-
-### `coop-voice-input`: Input device
-
-- On the page: The microphone voice chat uses. The meter shows what it hears while voice chat is on
-  in a co-op game.
-- Its choices: the system's microphones, the first (the default) kept as "the default" so a new
-  default follows.
-- Greyed while Voice chat is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
-
-### `coop-voice-mode`: Talk mode
-
-- On the page: Push to Talk sends while its control is held (B at first; rebind Voice: Push to Talk in Controls).
-  Open Mic sends while you speak.
-- Its choices: Push to Talk (the default), Open Mic. The Push to Talk control starts on B
-  (V is the original's V.A.T.S. key and a control never shares its key).
-- Greyed while Voice chat is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
-
-### `coop-voice-threshold`: Open mic threshold
-
-- On the page: How loud you must be for Open Mic to send, on the level meter's scale. Sending carries on
-  a moment after you stop.
-- Shown only with Open Mic; greyed while Voice chat is off. Default 20%; 200 ms hang.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
-
-### `coop-voice-mic`: Mic volume
-
-- On the page: How loud your voice is sent: half is the microphone as it is, full is twice that.
-- A slider, default 50%. Greyed while Voice chat is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
-
-### `coop-voice-volume`: Voice volume
-
-- On the page: How loud the other players' voices are, before their distance. Dialogue has its own Voice
-  volume in Sound.
-- A slider, default 100%. Greyed while Voice chat is off.
-- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
-
-### `coop-connection`: Co-op connection
-
-- On the page: Automatic: online codes, and through another player when needed. Direct only:
-  never through another player. LAN only: players on this network only.
-- In full: Automatic: online codes through the matchmaking service, the router asked for a
-  port, and a relay through another player when no direct path is found. Direct only: the
-  same, never through another player. LAN only: no matchmaking service, router port or relay.
-- More: docs/design/coop-networking.md
-- Registered in `engine/nvforever/src/coop/net_settings.rs`
-
-### `coop-router-port`: Open router port automatically
-
-- On the page: On: your router is asked to let co-op players in (UPnP, NAT-PMP or PCP), and
-  the port closes when you leave. Applies to the next lobby or join.
-- Greyed with LAN only.
-- Registered in `engine/nvforever/src/coop/net_settings.rs`
-
-### `coop-relay`: Relay for other players
-
-- On the page: On: a player in your lobby who cannot reach the host may play through your
-  game (at most 2, about 15 KB/s each). Their traffic stays encrypted.
-- Greyed with LAN only.
-- Registered in `engine/nvforever/src/coop/net_settings.rs`
-
-### `coop-skip-scenes`: Who can skip scenes
-
-- On the page: In co-op, Jump skips a scene or film for everyone. Anyone: any player. Vote:
-  most players. Host only: the host. The host's choice is the lobby's.
-- Its choices: Anyone, Vote, Host only (the default). A list of three.
-- In full: what can be skipped is the host's: a film (a script's PlayBink, or the intro) or a
-  script scene that holds the host's movement (an add-on's opening slideshow, the endings'
-  slides). Anyone: the first player's press skips it for the whole party. Vote: each press is
-  a vote and it is skipped once more than half the players in the session have pressed; every
-  player sees the count ("Skip: 1 of 2"), and a player who leaves takes its vote with it.
-  Host only: only the host's press. The press is Jump while the scene holds the player (Esc
-  too, on the host's own film). A film ends at once; a script scene is not cut but runs ten
-  times as fast until it lets the players go, so the game ends up where the scene would have
-  left it. The host's row decides for its session; a guest's row is kept for when it hosts.
-- Greyed while Co-op is off.
-- Registered in `engine/nvf-play/src/coop_skip.rs`
 
 ## Display › Screen
 
@@ -840,6 +566,11 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 - On the page: The window's size, or in full screen the monitor's (its own size:
   borderless). A new one goes back after 20 seconds unless you keep it.
+- In full: A size below the monitor's own switches the monitor to it on Windows and X11. On
+  macOS, in a Wayland window and on AMD graphics in Windows (Vulkan; the switch can freeze the
+  game there, #8608) full screen stays borderless at the monitor's size and the scene is drawn
+  at the chosen size and stretched; an upscaler that is on decides the size it draws at
+  instead. On AMD in Windows the row's note says so.
 - Command-line switches: `--size`
 - Registered in `engine/nvforever/src/settings.rs`
 
@@ -869,6 +600,31 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - A list of two, Top and bottom (the default) and Side by side; greyed while Co-op is off
   [design].
 - Registered in `engine/nvf-play/src/split_screen.rs` (player 1's game: `engine/nvforever/src/split.rs`)
+
+### `field-of-view`: Field of view
+
+- On the page: The game's field of view in degrees across a 4:3 picture (75 as the
+  original's default); wider screens see more at the sides.
+- In full: Scripts read the angle set here (GetCameraFOV 0, GetPlayerCamFOV 0) from the start
+  and after each change, as the original's scripts read its INI's; a console `fov` world
+  angle wins until the slider is moved again.
+- Command-line switches: `--fov`
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `viewmodel-field-of-view`: Viewmodel field of view
+
+- On the page: The angle the first-person arms and weapon are drawn with, in degrees (55 as
+  the original's default): lower draws them bigger and closer.
+- In full: The field of view the first-person arms and weapon are drawn with, from 30 to 90 in
+  steps of 5, in degrees as the field of view counts them (across a 4:3 picture; 55 as the
+  original's `fDefault1stPersonFOV`). Lower draws them bigger and closer, higher smaller and
+  further off; it takes effect at once. The world's view, the Pip-Boy's own 47 and the
+  console's `fov` first-person angle are left as they are. Scripts read it as the
+  first-person field of view (GetCameraFOV 1, GetPlayerCamFOV 1, and GetPlayerCamFOV 2 in
+  first person) from the start and after each change; a console `fov` first-person angle
+  wins there too. Not on the original's settings page.
+- Command-line switches: `--viewmodel-fov`
+- Registered in `engine/nvforever/src/settings.rs`
 
 ## Display › Frame Rate
 
@@ -1060,10 +816,10 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 ### `frame-generation`: Frame generation
 
 - On the page: Frames made between the real ones: smoother motion, input a little later. FSR
-  3.1 needs FSR upscaling; DLSS an RTX 40 or newer. Not in the original.
+  3.1 needs FSR 3.1 or DLSS upscaling; DLSS an RTX 40 or newer. Not in the original.
 - In full: Frames made between the real ones, so motion looks smoother; what you do reaches
-  the screen a little later. FSR 3.1: one frame between each two real frames; needs FSR 3.1
-  upscaling (any mode; not with DLSS) and vertical sync or variable refresh, and real frames
+  the screen a little later. FSR 3.1: one frame between each two real frames; needs FSR 3.1 or
+  DLSS upscaling (any mode) and vertical sync or variable refresh, and real frames
   are held to just under half the refresh rate. DLSS: NVIDIA DLSS Frame Generation, one to
   three frames for each real frame (Generated frames, below); needs an upscaler (FSR 3.1 or
   DLSS), Display sync Off or Variable refresh, an NVIDIA RTX 40 series or newer graphics
@@ -1102,22 +858,6 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - Command-line switches: `--latency-reduction`
 - Registered in `engine/nvforever/src/settings.rs`
 
-### `deferred-present`: Deferred present (experimental)
-
-- On the page: On: a thread of its own hands each finished frame to the window, so the renderer
-  does not wait for a free image. Up to one frame of delay.
-- In full: The window is drawn into a spare image of its own, and a thread of its own copies
-  that image into the window and shows it, so the render thread no longer waits for a free
-  window image between frames: 304 to 318 frames a second in the strip with the graphics
-  card's work unchanged, and 152 to 264 in Goodsprings, on the reference machine at 1080p.
-  The copy is bit for bit, so the picture is unchanged. It is off by default (experimental);
-  when it is on, the trade is up to one frame more input delay. It is off while Frame
-  generation or Latency reduction is on, and its rows grey then. Desktop only. Not in the
-  original.
-- Command-line switches: none (`NVF_TEST_DEFERRED_PRESENT` is a test aid)
-- More: docs/spec-notes/deferred-present.md
-- Registered in `engine/nvforever/src/settings.rs`, `engine/nvforever/src/deferred_present.rs`
-
 ## Display › Interface
 
 ### `language`: Language
@@ -1125,7 +865,6 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - On the page: The language of NVForever's own words (menus, messages). The game's own text
   is the install's.
 - Registered in `engine/nvf-play/src/language.rs`
-
 
 ### `menu-font`: Menu font
 
@@ -1179,6 +918,33 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   picture at its own darkness).
 - Registered in `engine/nvf-play/src/interface.rs` (`box_rows`)
 
+### `dialogue-subtitles`: Talk subtitles
+
+- On the page: On: in a conversation the dialogue box shows what is said to you. Off: the
+  line is only heard; your choices still show.
+- In full: On by default. Off: the dialogue menu leaves out the response being said; its
+  voice plays and the log's `subtitle:` line ends `(not drawn: talk subtitles off)`
+  (#7519). The original keeps the same switch as `bDialogueSubtitles` under [Interface],
+  on in its shipped default file
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+- Command-line switches: `--no-dialogue-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
+
+### `general-subtitles`: Overheard subtitles
+
+- On the page: On: lines said near you outside your conversation show at the bottom of the
+  screen. Off: they are only heard.
+- In full: On by default [design: owner decision 2026-12-13, #7527], until observer check 7519-subtitle-defaults is
+  answered whole; the original's shipped default file has it off
+  [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739].
+  Off: a line said outside the player's conversation is heard but not drawn, and the log's
+  `subtitle:` line ends `(not drawn: overheard subtitles off)`; a line a script forces
+  (Say's ForceSubtitles, AlwaysShowActorSubtitles) still shows [hypothesis]. Stewie's
+  Tweaks' subtitle rows are greyed while it is off. The original keeps the same switch as
+  `bGeneralSubtitles` under [Interface] [observed: Fallout_default.ini in the Steam install, [Interface] bGeneralSubtitles=0 / bDialogueSubtitles=1, batch o41, #7739] (#7519).
+- Command-line switches: `--no-general-subtitles`
+- Registered in `engine/nvf-play/src/voice.rs`
+
 ### `subtitle-position`: Subtitle position
 
 - On the page: With Menu Font Sharp: where the subtitles and the dialogue's words stand, 0%
@@ -1194,6 +960,37 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   the game's places.
 - Registered in `engine/nvf-play/src/interface.rs` (`box_rows`)
 
+### `dialogue-goodbye-hint`: Goodbye hint
+
+- On the page: On: "[Tab] Goodbye" stands at the left of the dialogue box while a Goodbye
+  choice is offered. Off: hidden; Tab still says goodbye.
+- In full: On: while a conversation offers a Goodbye choice, "[Tab] Goodbye" stands at the
+  left of the dialogue box. Off: the words are hidden; Tab still says goodbye.
+- Registered in `engine/nvf-play/src/dialogue_menu.rs`
+
+### `UsePipBoy`: Use Pip-Boy
+
+- On the page: On: the Pip-Boy is worn and the menus come up on the arm. Off: it is taken
+  off and the menus show full screen, as always without a Pip-Boy.
+- In full: On: the Pip-Boy and its glove are worn and the menus come up on the arm. Off:
+  both are taken off and the menus show full screen. Without a Pip-Boy worn the menus are
+  always full screen.
+- Registered in `engine/nvf-play/src/pipboy.rs`
+
+### `quantity-select-short-keys`: Quantity select shortcuts
+
+- On the page: In inventory, container and barter menus, Shift transfers or drops the whole stack, Ctrl one item, and
+  weightless container stacks ask a quantity.
+- In full: Off by default (unmodded menu behaviour unchanged). On: in Inventory, Container
+  and Barter menus, holding Shift transfers or drops the entire stack and holding Ctrl
+  transfers or drops a single item without opening the quantity prompt (Shift takes
+  precedence if both are held); picking up a stack of more than one weightless item (such
+  as ammo outside Hardcore mode) from a container opens the quantity prompt instead of
+  taking without asking. Optional NVForever setting following the public `bQttSelectShortKeys`
+  behaviour in JIP LN NVSE Plugin v57.30 (`docs/spec-notes/quantity-select-short-keys.md`,
+  #3799).
+- Registered in `engine/nvf-play/src/menu.rs`
+
 ### `settings-view`: Settings view
 
 - On the page: Simple: one list beside the pause menu. Advanced: the rows in columns, the tabs
@@ -1207,6 +1004,21 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
   (owner 2026-12-13). The View button stands apart at the top right, in the same place in
   both views (owner 2026-12-14). The launcher shows every row as one list whatever this says.
 - Registered in `engine/nvf-play/src/pause.rs`
+
+### `restart-prompt`: Offer a restart after changes
+
+- On the page: On leaving Settings after changing a row that takes effect at the next start,
+  asks to restart NVForever now, in a game saving to a new slot first.
+- In full: Off by default (as the original, which has no such question: it keeps its
+  start-time options in its launcher). On: leaving the settings page after changing a row
+  read at the start (texture size, the UI and menu scale and the renderer's start-time rows,
+  those whose note says so) asks once whether to restart. In a game that can be saved,
+  Save to a new slot and restart writes a new manual save (`Save <n>`, never over an
+  existing one) and loads it in the restarted NVForever; Restart without saving (Restart
+  now at the main menu) starts again at the main menu; Later (Esc) does nothing and the same
+  changes do not ask again. The restart keeps the run's command line (`--data` and the
+  rest), as loading a save does (docs/design/settings-page.md §11, #5091).
+- Registered in `engine/nvf-play/src/pause/restart_prompt.rs`
 
 ### `sneak-gauges`: Light and noise gauges while sneaking
 
@@ -1820,7 +1632,7 @@ below cover them all.
 ### A control (keyboard and mouse)
 
 - On the page: Enter or a click: bind a new key or mouse button to the control (a control
-  that had it gets the old one). Delete clears its key.
+  that had it gets the old one). Delete clears both.
 - In full: a key replaces the control's key, a mouse button its mouse button. Kept under the
   control's name in [Controls] of NVForever.ini. Sprint (NVForever's own, at the end of
   Movement) is greyed and cannot be rebound while its NVF Features › Advanced Movement switch
@@ -1856,6 +1668,23 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   back by itself. A press while one of those holds does nothing. Greyed while Sprint
   (`sprint`, NVF Features › Gameplay) or its Global Toggle is off (#6634).
 - Registered in `engine/nvf-play/src/sprint.rs`
+
+## Controls › Combat
+
+The combat controls are the tab's own rows (above); after Block stands how aiming goes.
+
+### `aim-down-sights`: Aim down sights
+
+- On the page: Hold: aim while the Block control is held, as in the original. Toggle: with a
+  gun out, a press aims and the next stops; blocking stays held.
+- In full: Hold (the default): you aim down the sights while Block (right mouse button, left
+  trigger) is held, as in the original. Toggle: with a gun drawn, a press of Block aims and
+  the next press stops. The aim also stops by itself when the weapon is put away or swapped,
+  when you sprint, open the weapon wheel or V.A.T.S., a menu, a conversation or the Pip-Boy,
+  or a script takes your controls; a reload keeps it. Blocking with a melee weapon or your
+  fists stays held either way. A controller's own Toggle row on the mobile port toggles its
+  aim already, so this one leaves a controller's aim alone there.
+- Registered in `engine/nvf-play/src/control.rs`
 
 ## Graphics › Quality
 
@@ -1956,6 +1785,21 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
 - More: docs/design/graphics-enhanced.md
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `no-interior-sun-shadows`: No sun shadows indoors
+
+- On the page: On: in a room with its own light the sun casts no shadows, which saves frame
+  time. Off keeps them. Whether the original casts them indoors is not known yet.
+- In full: In an interior with lighting of its own (XCLL or a lighting template) the sun's
+  light is the cell's directional light. Off (the default) it casts the day's shadow cascades
+  there, as before; On it casts no shadow maps indoors, which saves the cascades' culling and
+  drawing in every interior (#5246's trace: 2.1% + 5.1% of the CPU on the Lucky 38's casino
+  floor, 0.17 ms of GPU in Doc Mitchell's house). The cell's directional light then lights
+  every surface facing it unshadowed; lamps keep their own shadows and contact shadows stay.
+  Off by default until observer check #101 says whether the original shadows from that light
+  [design: maintainer 2026-12-13]. Greyed while Sun shadows is off. No quality preset sets
+  this row.
+- Registered in `engine/nvforever/src/settings.rs`
+
 ### `cloud-shadows`: Cloud shadows (experimental)
 
 - On the page: On: the weather's clouds cast soft shadows that drift over the land, only
@@ -1991,6 +1835,7 @@ The movement controls are the tab's own rows (above); after Sprint's stands its 
   shadows off too.
 - Command-line switches: `--graphics`, `--graphics-only`
 - More: docs/design/terrain-shadows.md, docs/design/sun-visibility.md
+
 ### `light-shadows`: ALCS (experimental)
 
 - On the page: ALCS (All Lights Cast Shadows): lamps, fires and spot lights cast shadows
@@ -2494,7 +2339,9 @@ graphics preset leaves the switch off. Enhanced turns it on.
   video memory use. Textures may be seen sharpening. Takes effect at the next start.
 - In full: [design] On: a texture a world model asks for first loads two mip levels
   blurrier than Texture size allows (keeping at least 3 levels), and is reloaded sharper,
-  within about a second, once its object is seen big on screen; while video memory is tight
+  within about a second, once its object is seen big on screen; behind a loading screen (a
+  start, a door, a fast travel, a save load) the textures in view are reloaded before it
+  comes down, the screen waiting up to 3 s for them (#9020); while video memory is tight
   a texture not seen for 10 seconds steps back one level at a time. Landscape, interface,
   cube map, first-person and Pip-Boy textures load as before. On by default (the owner,
   2026-12-15, #8266; off by default from #7502 until then): a start with no saved row
@@ -2557,9 +2404,9 @@ graphics preset leaves the switch off. Enhanced turns it on.
   the hour, weather or room light changed the reflections; the cube is then blurred for
   rough surfaces. Water, the player, decals and sun shadows are left out of it, and
   everything in it reflects as if far away. Until the first capture is ready the Sky and
-  room cube is shown; under Physical lighting Scene captures nothing and reflects as Sky and
-  room does. Scene costs frame rate and is chosen in no look. A metal's base colour is lifted
-  by its set's metal gain (12 by default) so it reflects as a metal. Only authored materials
+  room cube is shown; under Physical lighting the capture sits beside the sky's light (it
+  replaces only the reflection, not the sky's fill). Scene costs frame rate and is chosen
+  in no look. A metal's base colour is lifted by its set's metal gain (12 by default) so it reflects as a metal. Only authored materials
   reflect: the game's own materials, terrain, trees, grass and water are unchanged. Nothing
   changes without a pack, or with Authored materials off. Off: metallic stays held at 0 and
   no cube is made. Read once at the start, so a change applies at the next start. Not in the
@@ -2848,53 +2695,147 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - More: docs/design/graphics-enhanced.md §3.22
 - Registered in `engine/nvforever/src/settings.rs`
 
-## Graphics › World and Animation
+## Co-op
 
-### `head-tracking`: Head tracking
+### `coop`: Co-op
 
-- On the page: On: actors turn their heads to the player and to others near them. Off: heads
-  ease back to their animation.
-- Command-line switches: `--no-head-tracking`
-- Registered in `engine/nvforever/src/settings.rs`
+- On the page: On: the main menu shows Join Lobby and the pause menu a Co-op screen to open
+  a lobby. It stays on while a lobby is open or joined.
+- Off by default; kept in `NVForever.ini` `[Settings]` [design].
+- Greyed while a lobby is open or this game is a guest in one.
+- Registered in `engine/nvf-play/src/lobby.rs`
+The name-tag rows are what only a co-op game uses; each is greyed while the
+Co-op switch (the main menu's Co-op entry) is off, its value kept ("Needs Co-op.", the shared `NEEDS`
+table in `crates/nvf-settings-layout/src/lib.rs`, which the launcher follows too).
 
-### `foot-ik`: Feet follow the ground
+Who can skip scenes (`coop-skip-scenes`, below) is the one host's choice on this page: the host's row decides
+for its session. The host's other choices for a lobby (friendly fire, extra co-op games, players killing NPCs in conversation, asking before
+players join, the difficulty lock, sharing quest progress) are not rows of this page or of the launcher: they are the Lobby menu's, on its
+Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-op and Photo Mode, with Co-op on), and are kept in `coop-lobby.ini` beside
+`NVForever.ini` (module notes of `engine/nvf-play/src/lobby_settings.rs`).
 
-- On the page: On: on slopes and steps actors bend their knees and set each foot on the
-  ground under it. Off: the legs play the animation as it is.
-- Command-line switches: `--no-foot-ik`
-- Registered in `engine/nvforever/src/settings.rs`
+### `coop-connection`: Co-op connection
 
-### `npc-diagonal-movement`: NPC diagonal movement
+- On the page: Automatic: online codes, and through another player when needed. Direct only:
+  never through another player. LAN only: players on this network only.
+- In full: Automatic: online codes through the matchmaking service, the router asked for a
+  port, and a relay through another player when no direct path is found. Direct only: the
+  same, never through another player. LAN only: no matchmaking service, router port or relay.
+- More: docs/design/coop-networking.md
+- Registered in `engine/nvforever/src/coop/net_settings.rs`
 
-- On the page: On: NPCs going at an angle while facing a target turn their legs toward where
-  they go; the upper body stays on the target. Off: their feet slide.
-- In full: An NPC plays one walk or run clip of four ways (ahead, back, left, right), the
-  one within 45 degrees of where it goes, so a fighter moving at an angle while it faces its
-  target stepped up to 45 degrees off its way and its feet slid. With this on, its hips and
-  legs turn toward where it goes, at most 40 degrees, easing in and out over about a fifth
-  of a second of game time (slower in VATS and slow motion), and its upper body turns back
-  as far, so its chest, arms and weapon stay on the target. Only actors with a human-type
-  skeleton: people (humans and ghouls), super mutants and feral ghouls; never the player.
-  Not in the original.
-- Command-line switches: `--npc-diagonal-movement`, `--no-npc-diagonal-movement`
-- Off by default (owner decision 2026-12-08, #6536).
-- More: docs/design/combat-ai.md §12.6.3
-- Registered in `engine/nvforever/src/settings.rs`
+### `coop-router-port`: Open router port automatically
 
-### `sky-clock`: Sky follows the game clock
+- On the page: On: your router is asked to let co-op players in (UPnP, NAT-PMP or PCP), and
+  the port closes when you leave. Applies to the next lobby or join.
+- Greyed with LAN only.
+- Registered in `engine/nvforever/src/coop/net_settings.rs`
 
-- On the page: On: the sky shows the game's time of day as it passes. Off: the sky keeps its
-  hour while the game's clock runs on ([ and ] still set it).
-- Command-line switches: `--still-sky`
-- Registered in `engine/nvforever/src/settings.rs`
+### `coop-relay`: Relay for other players
+
+- On the page: On: a player in your lobby who cannot reach the host may play through your
+  game (at most 2, about 15 KB/s each). Their traffic stays encrypted.
+- Greyed with LAN only.
+- Registered in `engine/nvforever/src/coop/net_settings.rs`
+
+### `name-tags`: Player name tags
+
+- On the page: On: the other players' names are shown over their heads, through walls. Off:
+  not shown.
+- Registered in `engine/nvf-play/src/world_marks.rs`
+
+### `name-tag-near`: Name tags fade from
+
+- On the page: A player's name tag is in full up to this distance, then fades and shrinks.
+- Its choices: 500, 1000, 1500 (the default), 2000, 3000, 4000 and 6000 units. Shown as a
+  list; an older slider number in the INI still loads as the choice it stood for.
+- Greyed while Player name tags is off.
+- Registered in `engine/nvf-play/src/world_marks.rs`
+
+### `name-tag-far`: Name tags gone at
+
+- On the page: A player's name tag is gone at this distance (at least 500 units past where
+  it starts to fade).
+- Its choices: 2000, 3000, 4000 (the default), 6000, 8000, 12000 and 16000 units. Shown as a
+  list; an older slider number in the INI still loads as the choice it stood for.
+- Greyed while Player name tags is off.
+- Registered in `engine/nvf-play/src/world_marks.rs`
+
+### `coop-voice`: Voice chat
+
+- On the page: Talk to the other players by microphone, heard from your character and fading with
+  distance. Off until you choose.
+- In full: Off by default, so nothing is added without your choice. On, in a co-op game: your
+  microphone is opened and your voice sent as Opus frames on the co-op connection; the others'
+  voices play from their characters through the world's sound and the room's reverb.
+  docs/design/coop-voice.md
+- Greyed while Co-op is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-input`: Input device
+
+- On the page: The microphone voice chat uses. The meter shows what it hears while voice chat is on
+  in a co-op game.
+- Its choices: the system's microphones, the first (the default) kept as "the default" so a new
+  default follows.
+- Greyed while Voice chat is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-mode`: Talk mode
+
+- On the page: Push to Talk sends while its control is held (B at first; rebind Voice: Push to Talk in Controls).
+  Open Mic sends while you speak.
+- Its choices: Push to Talk (the default), Open Mic. The Push to Talk control starts on B
+  (V is the original's V.A.T.S. key and a control never shares its key).
+- Greyed while Voice chat is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-threshold`: Open mic threshold
+
+- On the page: How loud you must be for Open Mic to send, on the level meter's scale. Sending carries on
+  a moment after you stop.
+- Shown only with Open Mic; greyed while Voice chat is off. Default 20%; 200 ms hang.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-mic`: Mic volume
+
+- On the page: How loud your voice is sent: half is the microphone as it is, full is twice that.
+- A slider, default 50%. Greyed while Voice chat is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-voice-volume`: Voice volume
+
+- On the page: How loud the other players' voices are, before their distance. Dialogue has its own Voice
+  volume in Sound.
+- A slider, default 100%. Greyed while Voice chat is off.
+- Registered in `engine/nvf-play/src/coop_voice/settings.rs`
+
+### `coop-skip-scenes`: Who can skip scenes
+
+- On the page: In co-op, Jump skips a scene or film for everyone. Anyone: any player. Vote:
+  most players. Host only: the host. The host's choice is the lobby's.
+- Its choices: Anyone, Vote, Host only (the default). A list of three.
+- In full: what can be skipped is the host's: a film (a script's PlayBink, or the intro) or a
+  script scene that holds the host's movement (an add-on's opening slideshow, the endings'
+  slides). Anyone: the first player's press skips it for the whole party. Vote: each press is
+  a vote and it is skipped once more than half the players in the session have pressed; every
+  player sees the count ("Skip: 1 of 2"), and a player who leaves takes its vote with it.
+  Host only: only the host's press. The press is Jump while the scene holds the player (Esc
+  too, on the host's own film). A film ends at once; a script scene is not cut but runs ten
+  times as fast until it lets the players go, so the game ends up where the scene would have
+  left it. The host's row decides for its session; a guest's row is kept for when it hosts.
+- Greyed while Co-op is off.
+- Registered in `engine/nvf-play/src/coop_skip.rs`
 
 ## NVF Features › Advanced Movement
 
 ### `advanced-movement`: Global Toggle
 
-- On the page: On: the switches below shape how your character, view and weapon move. Off: none of them acts, as in the original; each keeps its own choice.
+- On the page: On: the movement switches below act. Off: they don't, as in the original, and each keeps its own choice. Weapon Inertia and Advanced Recoil go by their own switches alone.
 - Command-line switches: `--no-advanced-movement`
-- On by default: with the parts' own defaults only Advanced Recoil acts.
+- On by default; with the parts' own defaults none of those under it acts.
+- Until 2026-12-23 it switched Weapon Inertia and Advanced Recoil off too (#9744). An INI saved
+  with it off before then reads as both off, until the settings are next saved.
 - Registered in `engine/nvf-play/src/player.rs`
 
 ### `movement-weight`: Movement Weight
@@ -2978,6 +2919,29 @@ graphics preset leaves the switch off. Enhanced turns it on.
   number of aid items used meanwhile); without such a mod nothing waits or plays. A conversation, a loading screen, the pause menu, a script's Pip-Boy lock
   and the No Pip-Boy In Combat tweak put it down too. Off by default, as every NVF Features
   part; once on, its key is still unbound until you bind it. Not in the original.
+- Registered in `engine/nvf-play/src/pipboy/glance.rs`
+
+### `pipboy-glance-size-first-person`: Pip-Boy glance size, first person
+
+- On the page: How big the Pip-Boy glance's screen is drawn on the arm in first person. It keeps its place at any field of view.
+- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
+  Greyed while NVF Features › Pip-Boy glance is off.
+- In full: the screen held on the arm while the Pip-Boy Glance is up in first person is drawn
+  that much bigger or smaller. The glance's screen takes the same share of the window at any
+  Field of view setting; its place in the lower left is also kept at any field of view
+  (before this row it slid towards the middle of a wide view and off the edge of a narrow one).
+  The full Pip-Boy (Tab) is not changed. Not in the original (#6621).
+- Registered in `engine/nvf-play/src/pipboy/glance.rs`
+
+### `pipboy-glance-size-third-person`: Pip-Boy glance size, third person
+
+- On the page: How big the Pip-Boy glance's screen is drawn in the lower left in third person.
+- A list: 70%, 85%, 100%, 115%, 130%, 150%; 100% by default, the size the glance always had.
+  Greyed while NVF Features › Pip-Boy glance is off.
+- In full: in third person (and the free camera) the Pip-Boy Glance shows its screen flat in
+  the lower left of the window, over the world; this sizes it against the window's height,
+  so it is the same size at any field of view and aspect. The pointer follows the resized
+  screen. Not in the original (#6621).
 - Registered in `engine/nvf-play/src/pipboy/glance.rs`
 
 ## NVF Features › Visual Only
@@ -3077,6 +3041,23 @@ graphics preset leaves the switch off. Enhanced turns it on.
   motion is off.
 - Registered in `engine/nvforever/src/settings.rs`
 
+### `npc-diagonal-movement`: NPC diagonal movement
+
+- On the page: On: NPCs going at an angle while facing a target turn their legs toward where
+  they go; the upper body stays on the target. Off: their feet slide.
+- In full: An NPC plays one walk or run clip of four ways (ahead, back, left, right), the
+  one within 45 degrees of where it goes, so a fighter moving at an angle while it faces its
+  target stepped up to 45 degrees off its way and its feet slid. With this on, its hips and
+  legs turn toward where it goes, at most 40 degrees, easing in and out over about a fifth
+  of a second of game time (slower in VATS and slow motion), and its upper body turns back
+  as far, so its chest, arms and weapon stay on the target. Only actors with a human-type
+  skeleton: people (humans and ghouls), super mutants and feral ghouls; never the player.
+  Not in the original.
+- Command-line switches: `--npc-diagonal-movement`, `--no-npc-diagonal-movement`
+- Off by default (owner decision 2026-12-08, #6536).
+- More: docs/design/combat-ai.md §12.6.3
+- Registered in `engine/nvforever/src/settings.rs`
+
 ## NVF Features › World Interaction
 
 ### `grass-fire`: Grass fires
@@ -3107,7 +3088,9 @@ graphics preset leaves the switch off. Enhanced turns it on.
 - In full: On: the far side of the load door you stand in front of (between the outdoors
   and an interior, or between two interiors) is loaded while you stand there; once it is
   in, and if you have been there before since the game started, the door takes you there
-  at once, with no fade. Otherwise the screen turns black and stays black until the far
+  at once, with no fade under Door transition's Instant (its default; its Fade choices
+  fade every door to black, the third opening the door a little as it fades). Otherwise
+  the screen turns black and stays black until the far
   side is in and drawn whole (the first time somewhere, its look is made for your graphics
   card), then the black clears; the world waits meanwhile, as behind a loading screen. A
   door a script sends you through goes the same way when its far side is loaded ahead. A
@@ -3118,6 +3101,33 @@ graphics preset leaves the switch off. Enhanced turns it on.
   does every door in a co-op session. Off: every load door shows its loading screen, as in
   the original. Not in the original (docs/design/seamless-doors.md).
 - On NVF Features, off by default (the owner, 2026-12-04, #5771; confirmed [owner 2026-12-06, #6118]).
+- Registered in `engine/nvf-play/src/seamless.rs`
+
+### `seamless-door-transition`: Door transition
+
+- On the page: Instant: a ready door cuts at once; an unready one fades to black. Fade:
+  every door fades to black and back. Fade, door opens a little: the door opens a little
+  as it fades.
+- In full: How a seamless door crossing looks, in three choices. Instant (the default):
+  as before the row — a door whose far side is loaded ahead and drawn before takes you
+  there at once in the next frame, and any other door fades to black over 0.18 s, stays
+  black until the far side is in and drawn, then clears over 0.25 s. Fade: every door
+  fades to black and back, a cut too, and the fade lasts only as long as the loading
+  needs: the screen is fully black 0.10 s after the far side is ready at the latest (a
+  door loaded ahead: 0.10 s after you activate it), stays black until the place entered
+  is drawn whole, then clears over the time that took, 0.10 s to 0.25 s. Fade, door
+  opens a little: the door used opens a crack first, over 0.45 s with the screen still
+  clear; it swings outward, toward you, about 4 degrees as one piece, whatever its
+  model; the black starts at 0.35 s and is full 0.10 s after the far side is ready at
+  the latest (a door loaded ahead: at 0.45 s, as the door is open its little way), and
+  the swap goes out then at the earliest; the door is closed again from the swap on, and
+  nothing else about it changes (not its open state, its body or the simulation). A door
+  with no bounds simply gets the fade, with no door motion. Under Fade and Fade, door
+  opens a little the world waits from E until the black starts to clear, as behind a
+  loading screen, so nobody shoots you during the fade. Doors already in view when the
+  choice is switched to Fade, door opens a little swing from the next time their place
+  is loaded. Greyed while Seamless doors is off. Not in the original [design, #8227].
+- On NVF Features, Instant by default [design: owner 2026-12-15, #8227].
 - Registered in `engine/nvf-play/src/seamless.rs`
 
 ## NVF Features › Quick Loot
@@ -3326,6 +3336,63 @@ brightness, beam and shadows), on their body, and see it change as they change t
   saves frame time only once the first readers run later. Not in the original.
 - Registered in `engine/nvforever/src/settings.rs` (the step: `engine/nvf-play/src/phys/deferred.rs`)
 
+### `lip-sync`: Lip sync
+
+- On the page: On: a speaker's face moves with the line. Off: a face that is moving eases
+  back to rest.
+- Command-line switches: `--no-lip`
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `head-tracking`: Head tracking
+
+- On the page: On: actors turn their heads to the player and to others near them. Off: heads
+  ease back to their animation.
+- Command-line switches: `--no-head-tracking`
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `foot-ik`: Feet follow the ground
+
+- On the page: On: on slopes and steps actors bend their knees and set each foot on the
+  ground under it. Off: the legs play the animation as it is.
+- Command-line switches: `--no-foot-ik`
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `sky-clock`: Sky follows the game clock
+
+- On the page: On: the sky shows the game's time of day as it passes. Off: the sky keeps its
+  hour while the game's clock runs on ([ and ] still set it).
+- Command-line switches: `--still-sky`
+- Registered in `engine/nvforever/src/settings.rs`
+
+### `child-world-door-handoff`: Actors behind world doors
+
+- On the page: Persistent actors behind a load door into a child worldspace start their
+  routines before you enter. Not confirmed in the original game.
+- In full: [design] A loaded exterior or interior cell with a load door into a
+  child worldspace lets the AI take its persistent actors early. Offscreen actors
+  start in Low, with their first updates spread over 18 seconds. The destination
+  counts as buffered while the door is loaded. Root worlds are excluded.
+  Turning this off stops new handovers and removes the extra buffering. Actors
+  already admitted keep their normal AI lifecycle. See `docs/design/actor-behaviour.md` §5.9.
+- Off by default (maintainer decision on #4286, 2026-12-13).
+- Registered in `engine/nvf-play/src/door_handoff.rs`
+
+### `deferred-present`: Deferred present (experimental)
+
+- On the page: On: a thread of its own hands each finished frame to the window, so the renderer
+  does not wait for a free image. Up to one frame of delay.
+- In full: The window is drawn into a spare image of its own, and a thread of its own copies
+  that image into the window and shows it, so the render thread no longer waits for a free
+  window image between frames: 304 to 318 frames a second in the strip with the graphics
+  card's work unchanged, and 152 to 264 in Goodsprings, on the reference machine at 1080p.
+  The copy is bit for bit, so the picture is unchanged. It is off by default (experimental);
+  when it is on, the trade is up to one frame more input delay. It is off while Frame
+  generation or Latency reduction is on, and its rows grey then. Desktop only. Not in the
+  original.
+- Command-line switches: none (`NVF_TEST_DEFERRED_PRESENT` is a test aid)
+- More: docs/spec-notes/deferred-present.md
+- Registered in `engine/nvforever/src/settings.rs`, `engine/nvforever/src/deferred_present.rs`
+
 ## Code Mods › Asset budget
 
 [design, #7445] Each new glTF import uses one set of limits. Standard, High and Total
@@ -3445,3 +3512,34 @@ asks for consent to the permission list. Load a game or start a new game to appl
 selection. Config rows for enabled packages come from their `config.toml`. Values are
 saved to `codemods.ini` and delivered to running mods when changed. Only the asset, shader and motion budget
 rows belong to the game-wide settings registry.
+
+[design, #8110] An enabled API 0.4 code mod that requests `net.localhost` or `net.http`
+(`external-bridge`, [code-mods-0.4.md](design/code-mods-0.4.md)) also shows a per-mod
+**Network access** row, **Off** by default even after the mod is enabled. Its detail
+lists the exact `host:port` entries declared in `[network].allow_hosts` inside
+`codemod.toml`. Turning **Network access** on opens a confirmation prompt showing that
+host list and writes a canonical signature of `allow_hosts` to `[CodeModNetworkApproved]`
+in `codemods.ini`; if a mod update changes `allow_hosts`, the saved approval lapses
+automatically and returns to **Off** until re-confirmed. Only cleartext `http://` and
+`ws://` are supported (no automatic redirects). `net.localhost` permits loopback only
+(`127.0.0.0/8`, `::1`, IPv4-mapped `::ffff:127.0.0.0/104`, and loopback UDP telemetry).
+`net.http` permits public hosts only and blocks every non-public IP range after DNS
+resolution: IPv4 `0.0.0.0/8`, `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`,
+`192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`, `192.0.0.0/24` (RFC 6890),
+`198.18.0.0/15` (RFC 2544), `224.0.0.0/4`, `240.0.0.0/4` (RFC 1112), and
+`255.255.255.255`; and IPv6 `::1`, `::`, `ff00::/8`, `fc00::/7`, `fe80::/10`,
+`fec0::/10`, `2001:db8::/32`, IPv4-mapped `::ffff:0:0/96` and IPv4-compatible `::/96`
+when the embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
+`2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`, and Teredo
+`2001::/32`.
+
+## [UI]
+
+INI-only keys under `[UI]` in `NVForever.ini` have no row on the settings page and are not
+part of the `KNOWN` registry.
+
+- **`NativeMCM`**: `1` (or `true`, `yes`, `on`) turns on the opt-in native Bevy Mods page
+  ([`docs/spec-notes/mcm.md`](spec-notes/mcm.md) §7), unifying legacy MCM mods, MCM Extender
+  `Data/MCM/*.json` configs, and Code Mod settings in one pause-menu screen. Off by default
+  (`0`): MCM's own XML files and scripts run as before. The environment variable
+  `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.

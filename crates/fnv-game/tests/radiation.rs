@@ -142,7 +142,7 @@ fn fixture() -> Fixture {
 /// The player in the test cell at `x`, with Rad Resistance `resist` and no rads.
 fn game(f: &Fixture, x: f32, resist: f64) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, frame_seconds: 1.0, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, frame_seconds: 1.0, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     let s = g.world.get(P).unwrap();
     s.cell = Some(FormId(CELL));
@@ -252,7 +252,7 @@ fn run_stmt(g: &mut Game, stmt: &str) {
 
 fn restore<'a>(f: &'a Fixture, snap: &fnv_game::game::GameSnapshot) -> Game<'a> {
     let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
-    Game::restore(&f.data, world, GameConfig { strict: true, frame_seconds: 1.0, ..GameConfig::default() }, snap).unwrap()
+    fnv_extender::restore(&f.data, world, GameConfig { strict: true, frame_seconds: 1.0, ..GameConfig::default() }, snap).unwrap()
 }
 
 #[test]

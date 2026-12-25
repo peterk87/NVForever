@@ -1064,9 +1064,13 @@ mod tests {
         // Mie scattering: hazy at clearness 0, clear at 1.
         assert_eq!(mie_scattering(0.0), MIE_HAZY);
         assert!((mie_scattering(1.0) - MIE_CLEAR).abs() < 1e-9);
-        for (name, body) in [("sky.wesl", sky_fn), ("physical_aerial_lut.wesl", aerial_fn)] {
-            assert_eq!(numbers(span(body, "letbeta_m_s=mix(", ";")), [MIE_HAZY, MIE_CLEAR], "{name}: Mie ends");
-        }
+        assert_eq!(numbers(span(sky_fn, "letbeta_m_s=mix(", ";")), [MIE_HAZY, MIE_CLEAR], "sky.wesl: Mie ends");
+        // The aerial table takes its Mie scattering from the air's description, written on the
+        // CPU (physical_aerial/medium.rs, #6469) with the same ends.
+        assert!(aerial_fn.contains("letbeta_m_s=aerial.air_mie.x;"), "physical_aerial_lut.wesl reads the CPU's Mie scattering");
+        assert!(!aerial_fn.contains("letbeta_m_s=mix("), "no copy of the ends left in physical_aerial_lut.wesl");
+        assert_eq!(crate::physical_aerial::medium::mie_scattering_km(0.0), MIE_HAZY);
+        assert_eq!(crate::physical_aerial::medium::mie_scattering_km(1.0), MIE_CLEAR);
 
         // The Earth's shadow band, once in each shader's transmittance lookup.
         for (name, text) in [("sky.wesl", &sky), ("physical_aerial_lut.wesl", &aerial)] {
@@ -1098,7 +1102,11 @@ mod tests {
         assert!(sky.contains("twilight_glow(dir,sd,clearness,sky.twilight.rgb,sky.twilight_upper.rgb,sky.twilight_upper.w)"), "sky.wesl: the edge from SkyLight");
         let sky_rs = squash(include_str!("sky.rs"));
         assert!(sky_rs.contains("twilight_upper:ifclearness>0.0{twilight.upper.extend(twilight.gate_low)}"), "sky.rs writes the edge");
-        assert!(squash(include_str!("physical_aerial.rs")).contains("letgate_low=sky.twilight_gate_low();"), "physical_aerial.rs writes the edge");
+        // The aerial uniform is packed from the air's description (#6469): it reads the edge and
+        // packs it into `preset.z`.
+        let air_rs = squash(include_str!("physical_aerial/medium.rs"));
+        assert!(air_rs.contains("letgate_low=sky.twilight_gate_low();"), "physical_aerial/medium.rs reads the edge");
+        assert!(air_rs.contains("preset:Vec4::new(self.preset.x,self.preset.y,self.twilight_gate_low,0.0),"), "physical_aerial/medium.rs writes the edge");
         let rust_gate = fn_body(&rust, "twilight_gate");
         assert!(rust_gate.contains("smoothstep(low,b,sun_y)"), "the CPU gate: {rust_gate}");
         assert!(rust_glow.contains("twilight_gate(colours.gate_low,s.y,clearness)"), "the CPU glow takes the colours' edge");

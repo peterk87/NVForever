@@ -249,7 +249,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -925,7 +925,7 @@ fn get_starting_angle_on_dynamic_place_at_me_returns_creation_heading() {
     assert_eq!(call(&mut g, 0x100B, Some(PLAYER), &[ArgValue::Axis('Z')]), 0.0);
     // Dynamic starting angle survives snapshot save/restore.
     let snap = g.snapshot();
-    let mut restored = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig::default(), &snap).unwrap();
+    let mut restored = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), GameConfig::default(), &snap).unwrap();
     let z2 = call(&mut restored, 0x100B, Some(dyn_ref), &[ArgValue::Axis('Z')]);
     assert!((z2 - 270.0).abs() < 1e-3, "starting angle survives save/restore, got {z2}");
     // Older saves without `made_rot` still deserialize cleanly and default to 0.0.
@@ -933,7 +933,7 @@ fn get_starting_angle_on_dynamic_place_at_me_returns_creation_heading() {
     let entry = legacy["refs"].as_object_mut().unwrap().get_mut(&format!("{}", FormId(dyn_ref))).unwrap();
     assert!(entry.as_object_mut().unwrap().remove("made_rot").is_some());
     let legacy_sim: fnv_sim::world::Snapshot = serde_json::from_value(legacy).unwrap();
-    let mut legacy_game = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &legacy_sim).unwrap(), GameConfig::default(), &snap).unwrap();
+    let mut legacy_game = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &legacy_sim).unwrap(), GameConfig::default(), &snap).unwrap();
     assert_eq!(call(&mut legacy_game, 0x100B, Some(dyn_ref), &[ArgValue::Axis('Z')]), 0.0);
 }
 
@@ -981,8 +981,8 @@ fn crimes_against_a_factions_people_add_infamy() {
     use fnv_game::functions::{crime_infamy, reputations_of};
     let f = fixture();
     let mut g = game(&f);
-    assert_eq!(reputations_of(&g, FormId(F1)), vec![FormId(REP)]);
-    assert_eq!(reputations_of(&g, FormId(CHILD_REF)), vec![FormId(REP)]);
+    assert_eq!(reputations_of(&g, FormId(F1)), vec![(FormId(REP), 1)]);
+    assert_eq!(reputations_of(&g, FormId(CHILD_REF)), vec![(FormId(REP), 1)]);
     assert!(reputations_of(&g, FormId(ADULT_REF)).is_empty());
     assert!(crime_infamy(&mut g, Kind::Theft, FormId(F1), false).is_empty());
     assert_eq!(crime_infamy(&mut g, Kind::Theft, FormId(F1), true), vec![(FormId(REP), 0.0, 2.0)]);
@@ -1143,7 +1143,7 @@ fn destruction_roundtrip<'a>(f: &'a Fixture, g: &Game<'_>) -> Game<'a> {
     let saved = serde_json::to_string(&g.snapshot()).unwrap();
     let back = serde_json::from_str::<fnv_game::game::GameSnapshot>(&saved).unwrap();
     let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
-    Game::restore(&f.data, world, g.cfg, &back).unwrap()
+    fnv_extender::restore(&f.data, world, g.cfg, &back).unwrap()
 }
 
 #[test]
@@ -2414,7 +2414,7 @@ fn ignored_parameters_are_honoured() {
     assert_eq!(held.fading_out, [acti].into());
     assert!(held.sim.refs.get(&acti).is_none_or(|r| r.enabled()), "still enabled in the save itself");
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&held).unwrap()).unwrap();
-    let mut h = Game::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default(), &back).unwrap();
+    let mut h = fnv_extender::restore(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default(), &back).unwrap();
     assert_eq!(call(&mut h, 0x1023, Some(ACTI_REF), &[]), 1.0, "disabled after the load");
     call(&mut g, 0x1021, Some(ACTI_REF), &[n(0.0)]);
 
@@ -2609,7 +2609,7 @@ fn move_to_marker_with_fade_waits_for_the_fade() {
     let json = serde_json::to_string(&snap).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let h = Game::restore(&f.data, world, GameConfig::default(), &back).unwrap();
+    let h = fnv_extender::restore(&f.data, world, GameConfig::default(), &back).unwrap();
     assert_eq!(h.world.peek(on).unwrap().pos, [100.0, 0.0, 0.0]);
 }
 
@@ -2623,7 +2623,7 @@ fn securitron_expression_survives_a_load() {
     let json = serde_json::to_string(&snap).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let h = Game::restore(&f.data, world, GameConfig::default(), &back).unwrap();
+    let h = fnv_extender::restore(&f.data, world, GameConfig::default(), &back).unwrap();
     assert_eq!(
         h.texture_swaps.by_ref[&FormId(ADULT_REF)],
         vec![("screen01:0".to_string(), r"textures\creatures\securitron\victor_alert.dds".to_string())]
@@ -2655,7 +2655,7 @@ fn a_load_clears_every_actors_furniture_use() {
     let json = serde_json::to_string(&snap).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&json).unwrap();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut h = Game::restore(&f.data, world, GameConfig::default(), &back).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, GameConfig::default(), &back).unwrap();
     assert_eq!(h.furniture_use(npc), None, "the NPC stands after the load");
     assert_eq!(h.furniture_use(FormId::PLAYER_REF), None, "and the player too");
     assert_eq!(call(&mut h, 0x109F, Some(ADULT_REF), &[]), 0.0, "GetSitting after the load");
@@ -2911,7 +2911,7 @@ fn fallout_3_functions_cells_screen_and_faces() {
 }
 
 /// A grenade placed in a child's pocket does not go live: it stays an ordinary item
-/// [documented: Fallout Wiki, Fallout 3 Pickpocket; hypothesis for New Vegas]
+/// [hypothesis: observer check 98]
 /// (docs/spec-notes/pickpocket.md §5).
 #[test]
 fn a_planted_explosive_stays_an_item_on_a_child() {
@@ -3075,7 +3075,7 @@ fn is_actor_detected_restore_is_cold_until_actual_remeasurement() {
     assert_actor_detected_query(&mut g, ADULT_REF, 1.0);
     let snapshot = g.checked_snapshot().unwrap();
     let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-    let mut restored = Game::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &snapshot).unwrap();
+    let mut restored = fnv_extender::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &snapshot).unwrap();
     assert!(restored.detection.pairs.is_empty());
     assert_actor_detected_query(&mut restored, ADULT_REF, 0.0);
     actor_detected_seen(&mut restored, CHILD_REF, ADULT_REF);

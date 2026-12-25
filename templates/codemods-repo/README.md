@@ -35,8 +35,15 @@ Template repository** to make your own copyable template.
    checked files and marks the release latest after upload.
 
 Use ASCII letters, digits, dots, underscores and hyphens in release tags. Keep
-older release assets online so players can still pin or roll back. Increment a
-mod's SemVer version whenever its package bytes change. Each release carries
+older release assets online so players can still pin or roll back. A launcher
+offers the newest release it can use and skips the ones it can't read or run (a
+newer API, an unknown field), so an older release stays useful to players on an
+older NVForever [design]. Increment a mod's SemVer version whenever its package
+bytes change: the launcher does not
+update a mod whose source lists other files under the version a player has, so
+they get the new files once the number rises (or by uninstalling and installing
+again). A suggestion, not a rule: raise only the last number for a fix (players see
+a hotfix) and a bigger one for anything else (they see an update). Each release carries
 forward the version history of the mods in the previous catalog. Leave
 `release.toml` out to use the inferred tier and an empty changelog, or add one
 next to a mod's manifest with these fields.
@@ -84,8 +91,8 @@ Not caught:
 
 ## Share an Add Source link
 
-In the NVForever launcher, open **Code Mods → Add Source…** and enter
-`OWNER/REPO`. Share a link with readers who have a protocol handler registered.
+In the NVForever launcher, open **Code Mods → Manage sources…** and enter
+`OWNER/REPO`, then press Check and Add. Share a link with readers who have a protocol handler registered.
 
 - Launcher link `nvforever://add-source?github=OWNER/REPO`
 - Web handoff `https://your-site.example/add-source?github=OWNER/REPO`

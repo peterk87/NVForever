@@ -30,7 +30,9 @@
 //!   [observed: FalloutNV.esm, the INFO result scripts of VMS24 and VNPCFollowers'
 //!   FollowersHired, `fnvtool script decode`; design: no list of lines is kept].
 //!   Rewards already given live are muted ([`Game::coop_replaying`]) [design:
-//!   coop-shared-progress.md §3.5].
+//!   coop-shared-progress.md §3.5]. Karma and perks a script gave this character live, in
+//!   Party mode, came with the stage or line they are from ([`Source`]): the replay of that one
+//!   leaves them out, and one that arrives after its replay paid is dropped ([`LiveAward`]).
 
 use crate::game::Game;
 use crate::quest::QuestState;
@@ -55,9 +57,9 @@ pub fn new_character_id() -> CharacterId {
 
 /// FalloutNV.esm's base-game main story. It is claimable like any other quest; a guest
 /// that wants it host only sits out its lines (docs/design/coop-quest-sync.md §2)
-/// [design]. Kept for the logs and tools. Read from the ESM's QUST records and the Fallout Wiki's main quests
-/// [observed: editor IDs in FalloutNV.esm; documented: wiki main-quest list, from memory,
-/// to recheck against an export]. Three use the side-quest prefix (VMS23,
+/// [design]. Kept for the logs and tools. The editor IDs are FalloutNV.esm's QUST records
+/// [observed]; which of them are the main story is [hypothesis: to check in the quests' own
+/// stages and links with `fnvtool esm decode`]. Three use the side-quest prefix (VMS23,
 /// VMS29, VMS35), so the list is explicit. Support quests of the main story (timers, end
 /// states, Yes Man's positioning) are in it too: host world only.
 pub const MAIN_STORY: &[&str] = &[
@@ -212,6 +214,38 @@ pub fn claim_sequence(claims: BTreeMap<FormId, Vec<ClaimedStage>>, order: &[Form
 /// end script (else its begin script).
 pub type Line = (FormId, bool);
 
+/// The script a change to a guest's karma or perks came from, where a claimed stage's replay
+/// runs it again: a stage's result script, or that of a line that set a stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Source {
+    Stage { quest: FormId, stage: i32 },
+    /// The line and which of its scripts, as [`Line`].
+    Line { info: FormId, end: bool },
+}
+
+/// What one [`Source`] gave a character on one of the two ways, live or by the replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveAward {
+    pub source: Source,
+    #[serde(default)]
+    pub karma: bool,
+    /// Perks and the rank they were given at.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub perks: BTreeMap<FormId, u8>,
+}
+
+/// The entry of `list` for `source`, made when it has none.
+fn award(list: &mut Vec<LiveAward>, source: Source) -> &mut LiveAward {
+    let i = match list.iter().position(|a| a.source == source) {
+        Some(i) => i,
+        None => {
+            list.push(LiveAward { source, karma: false, perks: BTreeMap::new() });
+            list.len() - 1
+        }
+    };
+    &mut list[i]
+}
+
 /// One stage a guest claimed, with the host's line that set it, if a line did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimedStage {
@@ -244,11 +278,69 @@ pub struct ClaimLedger {
     /// set gets them when it is written (`nvf-play` `save::guest_engine`), without the notice.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub markers: BTreeSet<FormId>,
+    /// What came live and waits for its source's replay, which leaves it out. Cleared when the
+    /// own world has replayed: no claim is left that could give it again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub live: Vec<LiveAward>,
+    /// What a replay gave with no live award seen: one that still comes is dropped, once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paid: Vec<LiveAward>,
 }
 
 impl ClaimLedger {
+    /// Karma of `source` came live: whether it is to be given (not when its replay did).
+    pub fn karma_arrived(&mut self, source: Source) -> bool {
+        if let Some(i) = self.paid.iter().position(|a| a.source == source && a.karma) {
+            self.paid[i].karma = false;
+            self.forget_spent();
+            return false;
+        }
+        award(&mut self.live, source).karma = true;
+        true
+    }
+    /// `perk` at `rank` of `source` came live: whether it is to be given.
+    pub fn perk_arrived(&mut self, source: Source, perk: FormId, rank: u8) -> bool {
+        if let Some(i) = self.paid.iter().position(|a| a.source == source && a.perks.contains_key(&perk)) {
+            self.paid[i].perks.remove(&perk);
+            self.forget_spent();
+            return false;
+        }
+        award(&mut self.live, source).perks.insert(perk, rank);
+        true
+    }
+    fn forget_spent(&mut self) {
+        self.paid.retain(|a| a.karma || !a.perks.is_empty());
+    }
+    /// A replayed script of `source` changes karma: whether it does (not when that came live).
+    pub fn replay_karma(&mut self, source: Source) -> bool {
+        if self.live.iter().any(|a| a.source == source && a.karma) {
+            return false;
+        }
+        award(&mut self.paid, source).karma = true;
+        true
+    }
+    /// The rank at which `perk` came live from `source`.
+    fn live_perk(&self, source: Source, perk: FormId) -> Option<u8> {
+        self.live.iter().find(|a| a.source == source)?.perks.get(&perk).copied()
+    }
+    /// Whether a replayed script of `source` gives `perk` to a character that holds it at
+    /// `held`: not when it came live and is still held. One taken back when the guest left
+    /// (`crate::coop_story`) is given.
+    pub fn replay_perk(&self, source: Source, perk: FormId, held: u8) -> bool {
+        self.live_perk(source, perk).is_none_or(|rank| held < rank)
+    }
+    /// A replayed script of `source` gave `perk`, now at `rank`.
+    pub fn perk_replayed(&mut self, source: Source, perk: FormId, rank: u8) {
+        if self.live_perk(source, perk).is_none() {
+            award(&mut self.paid, source).perks.insert(perk, rank);
+        }
+    }
+    /// `source` was replayed: what came live from it is used up.
+    pub fn replayed(&mut self, source: Source) {
+        self.live.retain(|a| a.source != source);
+    }
     pub fn is_empty(&self) -> bool {
-        self.stages.is_empty() && self.done.is_empty() && self.order.is_empty() && self.reputation.is_empty() && self.markers.is_empty()
+        self.stages.is_empty() && self.done.is_empty() && self.order.is_empty() && self.reputation.is_empty() && self.markers.is_empty() && self.live.is_empty() && self.paid.is_empty()
     }
     pub fn claimed(&self, q: FormId, stage: i32) -> bool {
         self.stages.get(&q).is_some_and(|s| s.iter().any(|c| c.stage == stage)) || self.done.get(&q).is_some_and(|s| s.contains(&stage))
@@ -431,6 +523,7 @@ impl Game<'_> {
     /// achievements are muted while it runs ([`Game::coop_replaying`]).
     pub fn replay_claims(&mut self) -> Vec<String> {
         if self.player.claims.stages.is_empty() && self.player.claims.reputation.is_empty() {
+            self.player.claims.live.clear();
             return Vec::new();
         }
         let claims = std::mem::take(&mut self.player.claims.stages);
@@ -476,6 +569,7 @@ impl Game<'_> {
             }
         }
         self.coop_replaying = false;
+        self.player.claims.live.clear();
         lines
     }
 
@@ -496,7 +590,9 @@ impl Game<'_> {
         // The speaker's placed reference: the speaker is a base form, and companions and
         // quest NPCs are unique, placed once [hypothesis for the lines replayed].
         let speaker = speaker.or_else(|| def.speaker.and_then(|b| self.world.placed.refs.iter().find(|(_, p)| p.base == b).map(|(r, _)| *r))).unwrap_or(FormId::PLAYER_REF);
+        let outer = self.coop_source.replace(Source::Line { info, end });
         self.run_result(u, crate::game::RunCtx { self_ref: Some(speaker), action_ref: None, quest: def.quest });
+        self.coop_source = outer;
     }
 
     /// A SayTo while claimed stages replay (`functions::misc::say_to`): nothing is said,

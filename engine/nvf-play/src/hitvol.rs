@@ -265,9 +265,10 @@ pub fn limb_radius(limb: Limb, size: f32) -> f32 {
 }
 
 /// How thick a segment's part is in an actor of `size`: at least as thick as the skeleton's own
-/// shapes on its bones. One fitted to a model hung on the bone is as wide as the model
-/// [hypothesis, #9131: the dome is what the original hits as the protectron's head].
+/// shapes on its bones.
 fn part_radius(s: &PartSegment, size: f32) -> f32 {
+    // A segment fitted to a model hung on the bone is as wide as the model [hypothesis,
+    // #9131: the dome is what the original hits as the protectron's head].
     match (s.fitted, s.radius) {
         (true, Some(r)) => r.max(2.0),
         _ => limb_radius(s.limb, size).max(s.radius.unwrap_or(0.0)),
@@ -1451,7 +1452,7 @@ mod tests {
                         if walking[i] {
                             let ch = phys.world.add_character(ids[i], fnv_phys::CharacterParams::default(), feet[i]);
                             let standing_height = ch.params.height;
-                            phys.npcs.insert(ids[i], NpcBody { ch, prev_feet: feet[i], velocity: [0.0; 2], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
+                            phys.npcs.insert(ids[i], NpcBody { ch, prev_feet: feet[i], velocity: [0.0; 2], script_vel: Default::default(), jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
                         }
                     }
                 }

@@ -184,7 +184,7 @@ fn pixels(app: &App) -> Vec<u8> {
 }
 
 fn differing(a: &[u8], b: &[u8]) -> usize {
-    a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a != b).count()
+    a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0).filter(|(a, b)| a != b).count()
 }
 
 #[test]

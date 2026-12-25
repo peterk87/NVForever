@@ -579,8 +579,8 @@ pub struct Tweaks {
     /// `bPlantingLiveGrenadesRequiresWeaponSkill`: an explosive placed in a pocket goes
     /// live only for a player who meets its skill requirement.
     pub planting_needs_skill: bool,
-    /// `bFastTravelCostsSpecialNukaBottles`: fast travel takes a Nuka-Cola Quantum,
-    /// Quartz or Victory, and is refused without one.
+    /// `bFastTravelCostsSpecialNukaBottles`: fast travel takes one of three bottles
+    /// (nvf-play `pipboy::data::travel::TRAVEL_BOTTLES`), and is refused without one.
     pub travel_costs_bottle: bool,
     /// `bAllowUnsafeFastTravel`: fast travel from places that forbid it (indoors).
     pub unsafe_fast_travel: bool,
@@ -854,7 +854,7 @@ impl crate::game::Game<'_> {
         if !self.tweaks.disarm_needs_skill {
             return None;
         }
-        let field = |g: &Self, path: &str| match crate::nvse::record_value(g, weapon, "DNAM", path) {
+        let field = |g: &Self, path: &str| match crate::live_reads::record_value(g, weapon, "DNAM", path) {
             Some(XVal::Num(x)) => x,
             _ => 0.0,
         };
@@ -879,7 +879,7 @@ impl crate::game::Game<'_> {
         if !self.tweaks.weapon_requirements_matter || self.world.forms.item(weapon).map(|i| i.kind) != Some(ItemKind::Weapon) {
             return None;
         }
-        let field = |g: &Self, path: &str| match crate::nvse::record_value(g, weapon, "DNAM", path) {
+        let field = |g: &Self, path: &str| match crate::live_reads::record_value(g, weapon, "DNAM", path) {
             Some(XVal::Num(x)) => x,
             _ => 0.0,
         };

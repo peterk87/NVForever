@@ -16,7 +16,8 @@
 //!   the mode's aspect is not the display's (1920x1080 on a 3440x1440 ultrawide), shows the
 //!   game as a box in the middle (#5424). A Wayland window has no video modes at all, so full
 //!   screen drew the scene at the display's whole size (3840x2160 for 1920x1080, #5657); on
-//!   Windows and X11 the same happened when the monitor lists no mode of the size. There, the
+//!   Windows and X11 the same happened when the monitor lists no mode of the size. On AMD's
+//!   Windows driver the switch of the video mode can freeze the game (#8608). There, the
 //!   window stays borderless at the display's size and the chosen resolution becomes this
 //!   render scale instead ([`RenderScaleWanted`]).
 //!
@@ -39,7 +40,7 @@ use super::prep::{Policy, PreparedUpscale, UpscaleRenderer, UpscaleSettings};
 
 /// The resolution the 3D scene is asked to cost, as a size: the scene is drawn with the same
 /// number of pixels at the window's aspect ([`render_size`]). `None`: drawn at the window's
-/// size. Written by `window_mode::apply_display` (macOS), read by `graphics::apply`.
+/// size. Written by `window_mode::apply_display`, read by `graphics::apply`.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct RenderScaleWanted(pub Option<UVec2>);
 

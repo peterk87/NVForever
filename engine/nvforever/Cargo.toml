@@ -64,6 +64,7 @@ rapier3d = { version = "=0.36.1", features = ["enhanced-determinism"] }
 fnv-nav.workspace = true
 fnv-ai.workspace = true
 fnv-game.workspace = true
+fnv-extender.workspace = true
 fnv-script.workspace = true
 fnv-voice.workspace = true
 clap.workspace = true

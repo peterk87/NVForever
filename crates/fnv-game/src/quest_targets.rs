@@ -16,17 +16,19 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 /// One target of an objective shown and not done, and whether its conditions pass.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TargetCheck {
     pub quest: FormId,
     pub objective: i32,
-    /// The target's place in the objective's list (record order).
+    /// The target's place in its objective's list, or its slot in the host's quest.
     pub index: usize,
     pub target: FormId,
     /// "Compass Marker Ignores Locks".
     pub ignores_locks: bool,
     /// The conditions pass: the target is marked.
     pub shown: bool,
+    /// The host cell and position for a shared marker.
+    pub at: Option<(FormId, [f32; 3])>,
 }
 
 impl Game<'_> {
@@ -34,8 +36,6 @@ impl Game<'_> {
     /// targets in record order), each with whether its conditions pass now. A target
     /// with no reference (none set, or one the load order lacks) is left out.
     pub fn check_quest_targets(&mut self, quest: FormId) -> Vec<TargetCheck> {
-        let data = self.data;
-        let Some(def) = data.quests.get(&quest) else { return Vec::new() };
         // A co-op guest's: the host's objectives (`Game::coop_host_quest`).
         let open: Vec<i32> = match &self.coop_host_quest {
             Some(h) if self.coop_guest && h.quest == quest => h.objectives.iter().filter(|(_, done)| !**done).map(|(i, _)| *i).collect(),
@@ -45,25 +45,62 @@ impl Game<'_> {
                 state.objectives.iter().filter(|(_, o)| o.displayed && !o.completed).map(|(i, _)| *i).collect()
             }
         };
+        self.check_open_targets(quest, open)
+    }
+
+    /// The tracked quest's markers, using host slots for quests the host has.
+    pub fn check_quest_markers(&mut self, quest: FormId) -> Vec<TargetCheck> {
+        if !self.coop_guest {
+            return self.check_quest_targets(quest);
+        }
+        let active = self.coop_host_quest.as_ref().filter(|h| h.quest == quest);
+        if active.is_some() || self.coop_host_story.quests.contains_key(&quest) {
+            if active.is_some_and(|h| h.completed || h.failed) {
+                return Vec::new();
+            }
+            let mut targets = self.coop_host_story.marked_targets(quest);
+            if let Some(h) = active {
+                targets.retain(|c| h.objectives.get(&c.objective) != Some(&true));
+            }
+            return targets;
+        }
+        let Some(state) = self.quests.get(&quest).filter(|s| !s.completed && !s.failed) else { return Vec::new() };
+        let open = state.objectives.iter().filter(|(_, o)| o.displayed && !o.completed).map(|(i, _)| *i).collect();
+        self.check_open_targets(quest, open)
+    }
+
+    fn check_open_targets(&mut self, quest: FormId, open: Vec<i32>) -> Vec<TargetCheck> {
+        let Some(def) = self.data.quests.get(&quest) else { return Vec::new() };
         let mut out = Vec::new();
         for objective in open {
+            // One111's key for a target's list: the objective by its place among the
+            // quest's objectives, the target by its place in the record
+            // (`crate::ext_state::nvse_one111::ListKey::Three`).
+            let place = def.objectives.keys().position(|k| *k == objective).and_then(|p| i32::try_from(p).ok()).unwrap_or(-2);
+            let key = |t: usize| crate::ext_state::nvse_one111::ListKey::Three(quest, place, i32::try_from(t).unwrap_or(-1));
             // The scripts' target list when they changed it (`crate::nvse_jip10`): a
             // record's target keeps its conditions, an added one has none [hypothesis].
             if self.objective_targets_changed(quest, objective) {
                 let record = def.objectives.get(&objective).map(|d| d.targets.clone()).unwrap_or_default();
                 for (index, target) in self.objective_targets(quest, objective).into_iter().enumerate() {
-                    let t = record.iter().find(|t| t.target == Some(target));
+                    let at = record.iter().position(|t| t.target == Some(target));
+                    let t = at.map(|k| &record[k]);
                     let label = format!("QUST {quest} objective {objective} target {index}");
-                    let shown = t.is_none_or(|t| self.conditions_pass(&t.conditions, Some(target), None, &label));
-                    out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.is_some_and(|t| t.ignores_locks), shown });
+                    let shown = at.zip(t).is_none_or(|(k, t)| {
+                        let conds = self.condition_list(key(k), &t.conditions);
+                        self.conditions_pass(&conds, Some(target), None, &label)
+                    });
+                    out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.is_some_and(|t| t.ignores_locks), shown, at: None });
                 }
                 continue;
             }
             for (index, t) in def.objectives.get(&objective).into_iter().flat_map(|d| d.targets.iter().enumerate()) {
                 let Some(target) = t.target else { continue };
                 let label = format!("QUST {quest} objective {objective} target {index}");
-                let shown = self.conditions_pass(&t.conditions, Some(target), None, &label);
-                out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.ignores_locks, shown });
+                // A list a script changed (One111's SetConditionFormThree…, `crate::nvse_one111`).
+                let conds = self.condition_list(key(index), &t.conditions);
+                let shown = self.conditions_pass(&conds, Some(target), None, &label);
+                out.push(TargetCheck { quest, objective, index, target, ignores_locks: t.ignores_locks, shown, at: None });
             }
         }
         out
@@ -111,6 +148,21 @@ impl Game<'_> {
                     && d.cell.is_some_and(|c| refs.cell_world.contains_key(&c))
             })
             .map(|(id, _)| *id)
+            .collect()
+    }
+}
+
+impl crate::coop::HostStory {
+    /// Host slots, excluding endings and completions already heard in the story.
+    pub fn marked_targets(&self, quest: FormId) -> Vec<TargetCheck> {
+        let state = self.quests.get(&quest);
+        if state.is_some_and(|s| s.ended) {
+            return Vec::new();
+        }
+        self.targets.range((quest, 0)..=(quest, u32::MAX))
+            // Target slots can arrive before their quest entry or beyond its objective cap.
+            .filter(|(_, c)| state.and_then(|s| s.objectives.get(&c.objective)) != Some(&true))
+            .map(|(_, c)| *c)
             .collect()
     }
 }
@@ -281,7 +333,7 @@ impl<'g> DoorWays<'g> {
 /// start from. The compass keeps its first doors by the same rule (nvf-play compass.rs
 /// `QuestDoorCache`).
 #[derive(Debug, Default)]
-pub(crate) struct DoorRoutes {
+pub struct DoorRoutes {
     of: Option<(u64, u64, Place)>,
     destroyed: FormSet,
     ways: std::collections::HashMap<(Place, bool), Option<Vec<FormId>>>,
@@ -290,7 +342,7 @@ pub(crate) struct DoorRoutes {
 impl DoorRoutes {
     /// [`DoorGraph::path`] from `from` to `to`, searched for only when it is not known.
     /// `graph` must be the same one on every call.
-    pub(crate) fn path(&mut self, graph: &DoorGraph, world: &World, destroyed: &FormSet, from: Place, to: Place, ignores_locks: bool) -> Option<&[FormId]> {
+    pub fn path(&mut self, graph: &DoorGraph, world: &World, destroyed: &FormSet, from: Place, to: Place, ignores_locks: bool) -> Option<&[FormId]> {
         let now = Some((world.lock_serial(), world.presence_serial(), from));
         if self.of != now || self.destroyed != *destroyed {
             self.of = now;
@@ -425,6 +477,56 @@ impl DoorGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_guest_uses_host_markers_for_host_quests_regardless_of_sync() {
+        use crate::coop::{HostQuest, HostQuestState};
+        use crate::coop_questlines::{bit, index, Questlines};
+        use crate::data::GameData;
+        use crate::quest::{Objective, ObjectiveState, QuestDef, QuestState, Target};
+        use fnv_esm::{LoadOrder, Schema};
+        use fnv_script::FunctionTable;
+        use fnv_sim::{FormStore, RefTable};
+
+        let lo = LoadOrder::new(&[]).unwrap();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
+        let schema = Schema::load_dir(root.join("fnv")).unwrap();
+        let path = root.join("script/functions.json");
+        let catalog = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let forms = FormStore::build(&lo, &schema);
+        let refs = RefTable::build(&lo, &schema);
+        let mut data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
+        let quest = FormId(1);
+        let own = FormId(2);
+        let host = FormId(3);
+        let objective = Objective { index: 10, targets: vec![Target { target: Some(own), ..Default::default() }], ..Default::default() };
+        data.quests.insert(quest, QuestDef { form: quest, objectives: [(10, objective)].into(), ..Default::default() });
+        let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
+        g.coop_guest = true;
+        g.quests.insert(quest, QuestState { objectives: [(10, ObjectiveState { displayed: true, completed: false })].into(), ..Default::default() });
+        g.coop_host_story.quests.insert(quest, HostQuestState { objectives: [(10, false)].into(), ..Default::default() });
+        let at = Some((FormId(4), [1.0, 2.0, 3.0]));
+        g.coop_host_story.targets.insert((quest, 0), TargetCheck { quest, objective: 10, index: 0, target: host, ignores_locks: true, shown: true, at });
+        let line = index("house").unwrap();
+        g.coop_questlines_cache.set(Questlines { of: [(quest, bit(line))].into() }).unwrap();
+
+        g.player.quest_sync.on = Some(true);
+        assert_eq!(g.check_quest_markers(quest)[0].at, at);
+        assert_eq!(g.check_quest_markers(quest)[0].target, host);
+        g.player.quest_sync.set_sat_out(line, true);
+        assert_eq!(g.check_quest_markers(quest)[0].target, host);
+        g.player.quest_sync.on = Some(false);
+        assert_eq!(g.check_quest_markers(quest)[0].target, host);
+        g.coop_host_story.quests.get_mut(&quest).unwrap().objectives.insert(10, true);
+        assert!(g.check_quest_markers(quest).is_empty());
+
+        g.coop_host_story.quests.remove(&quest);
+        g.coop_host_quest = Some(HostQuest { quest, objectives: [(10, false)].into(), completed: false, failed: false });
+        assert_eq!(g.check_quest_markers(quest)[0].target, host);
+        g.coop_host_quest = None;
+        assert_eq!(g.check_quest_markers(quest)[0].at, None);
+        assert_eq!(g.check_quest_markers(quest)[0].target, own);
+    }
 
     /// A worldspace W with a building B (two floors B1, B2) and a cave C entered from W.
     fn graph() -> DoorGraph {

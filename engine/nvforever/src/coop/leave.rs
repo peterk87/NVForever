@@ -126,6 +126,20 @@ pub(super) fn waits_for_autosave(is_guest: bool, own_game_kept: bool, at_main_me
     is_guest && own_game_kept && !at_main_menu
 }
 
+impl Leaving {
+    /// The host ended the lobby while this guest was waiting to autosave for a load.
+    /// Keep the autosave already in flight and use the normal lobby-ended transition.
+    fn lobby_ended(&mut self, now: f64) -> bool {
+        let (since, asked) = match self {
+            Self::No => (now, false),
+            Self::Load { since, asked, .. } => (*since, *asked),
+            _ => return false,
+        };
+        *self = Self::Ended { since, asked };
+        true
+    }
+}
+
 /// Whether a leaving guest's lobby ends once its autosave is written (`leaving`, before it
 /// is taken): every way out but a load by a guest that joined by a lobby's code (`joined`),
 /// whose new run joins the same lobby again (`hand_over_on_load`), so the host does not see
@@ -192,15 +206,17 @@ pub(super) fn guest_leaves(
     if matches!(coop.leaving, Leaving::No) {
         hold.guest = coop.is_guest() && in_world;
         hold.saved = false;
-        if coop.ended {
-            coop.ended = false;
-            if in_world {
-                info!("co-op: the host ended the lobby: autosaving this player's own game");
-                coop.leaving = Leaving::Ended { since: now, asked: false };
-            }
-        } else if quit && coop.is_guest() && in_world {
+        if !coop.ended && quit && coop.is_guest() && in_world {
             info!("co-op: leaving the host's lobby for the main menu: autosaving this player's own game first");
             coop.leaving = Leaving::Quit { since: now, asked: false };
+        }
+    }
+    if coop.ended {
+        if in_world && coop.leaving.lobby_ended(now) {
+            coop.ended = false;
+            info!("co-op: the host ended the lobby: autosaving this player's own game");
+        } else if matches!(coop.leaving, Leaving::No) {
+            coop.ended = false;
         }
     }
     let busy = loading.as_deref().is_some_and(|l| l.active());
@@ -345,6 +361,15 @@ mod tests {
         ] {
             assert!(ends_lobby(&real, true), "a real leave autosaves and checks out (#5990)");
         }
+    }
+
+    #[test]
+    fn a_kick_during_the_load_autosave_ends_the_lobby() {
+        let mut leaving = Leaving::Load { since: 1.0, asked: true, path: "menu-save.fos".into() };
+        assert!(leaving.lobby_ended(2.0));
+        let Leaving::Ended { since, asked } = leaving else { panic!("the pending load should be replaced") };
+        assert_eq!(since, 1.0);
+        assert!(asked, "the autosave already in flight still counts");
     }
 
     #[test]

@@ -2,6 +2,13 @@ use super::*;
 use fnv_bsa::{encode_block, flags, write_archive, WriteFile, WriteFolder};
 use std::fs;
 
+/// Made-up file contents: `tag` repeated to just over the smallest size that is compared.
+fn bytes(tag: &str) -> Vec<u8> {
+    let tag = format!("{tag} ");
+    tag.repeat(MIN_COMPARED_SIZE as usize / tag.len() + 1)
+        .into_bytes()
+}
+
 /// A made-up archive holding `meshes\<name>` files.
 fn archive(path: &Path, compress: bool, embed: bool, files: &[(&str, &[u8])]) {
     let mut bits = flags::DIR_NAMES | flags::FILE_NAMES;
@@ -44,7 +51,7 @@ pub(crate) fn made_up_game(root: &Path) -> PathBuf {
         &data.join("Fallout - Meshes.bsa"),
         true,
         false,
-        &[("a.nif", b"the game's")],
+        &[("a.nif", &bytes("the game's")[..])],
     );
     data
 }
@@ -71,12 +78,15 @@ fn a_copy_is_found_by_content_in_every_archive_layout() {
                 &data.join("Fallout - Meshes.bsa"),
                 compress,
                 embed,
-                &[("chair.nif", b"the chair's bytes")],
+                &[("chair.nif", &bytes("the chair's bytes")[..])],
             );
             let game = game(&data);
-            let error = compare_bytes(Some(&game), &[("assets/renamed.glb", b"the chair's bytes")])
-                .unwrap_err()
-                .to_string();
+            let error = compare_bytes(
+                Some(&game),
+                &[("assets/renamed.glb", &bytes("the chair's bytes")[..])],
+            )
+            .unwrap_err()
+            .to_string();
             assert!(
                 error.contains("assets/renamed.glb")
                     && error.contains("meshes\\chair.nif")
@@ -97,18 +107,21 @@ fn every_match_is_listed_across_archives() {
         &data.join("Fallout - Meshes.bsa"),
         false,
         false,
-        &[("a.nif", b"first")],
+        &[("a.nif", &bytes("first")[..])],
     );
     // The name's case on disk does not matter.
     archive(
         &data.join("deadmoney - main.bsa"),
         true,
         false,
-        &[("b.nif", b"second")],
+        &[("b.nif", &bytes("second")[..])],
     );
     let error = compare_bytes(
         Some(&game(&data)),
-        &[("assets/one", b"first"), ("assets/two", b"second")],
+        &[
+            ("assets/one", &bytes("first")[..]),
+            ("assets/two", &bytes("second")[..]),
+        ],
     )
     .unwrap_err()
     .to_string();
@@ -138,7 +151,7 @@ fn empty_different_and_unofficial_files_pass() {
         &data.join("Fallout - Meshes.bsa"),
         true,
         true,
-        &[("a.nif", b"first"), ("empty.nif", b"")],
+        &[("a.nif", &bytes("first")[..]), ("empty.nif", b"")],
     );
     for name in [
         "MyMod.bsa",
@@ -149,15 +162,15 @@ fn empty_different_and_unofficial_files_pass() {
             &data.join(name),
             false,
             false,
-            &[("mine.nif", b"my own work")],
+            &[("mine.nif", &bytes("my own work")[..])],
         );
     }
     let result = compare_bytes(
         Some(&game(&data)),
         &[
             ("assets/empty", b""),
-            ("assets/same-size", b"FIRST"),
-            ("assets/mine", b"my own work"),
+            ("assets/same-size", &bytes("FIRST")[..]),
+            ("assets/mine", &bytes("my own work")[..]),
         ],
     )
     .unwrap();
@@ -171,7 +184,7 @@ fn empty_different_and_unofficial_files_pass() {
 #[test]
 fn no_game_says_so_and_an_unreadable_archive_is_an_error() {
     assert_eq!(
-        compare_bytes(None, &[("assets/a", b"first")]).unwrap(),
+        compare_bytes(None, &[("assets/a", &bytes("first")[..])]).unwrap(),
         json!("game files not checked")
     );
     let tmp = tempfile::tempdir().unwrap();
@@ -179,7 +192,7 @@ fn no_game_says_so_and_an_unreadable_archive_is_an_error() {
     fs::write(data.join("Fallout - Sound.bsa"), b"not an archive").unwrap();
     let error = format!(
         "{:#}",
-        compare_bytes(Some(&game(&data)), &[("assets/a", b"first")]).unwrap_err()
+        compare_bytes(Some(&game(&data)), &[("assets/a", &bytes("first")[..])]).unwrap_err()
     );
     assert!(error.contains("Fallout - Sound.bsa"), "{error}");
 }
@@ -233,7 +246,7 @@ fn luau_mod(root: &Path) -> PathBuf {
         "--!strict\nfunction on_init()\n  local _c, _e = mod_scope.clear_layer('storm')\nend\n",
     )
     .unwrap();
-    fs::write(folder.join("assets/model.glb"), b"the game's").unwrap();
+    fs::write(folder.join("assets/model.glb"), &bytes("the game's")[..]).unwrap();
     folder
 }
 
@@ -270,7 +283,7 @@ fn check_and_package_refuse_a_game_file_through_the_commands() {
     assert!(error.contains("assets/model.glb"), "{error}");
     assert!(!zip.exists());
     // Once the file is the mod's own, both pass.
-    fs::write(folder.join("assets/model.glb"), b"my own one").unwrap();
+    fs::write(folder.join("assets/model.glb"), &bytes("my own one")[..]).unwrap();
     assert_eq!(check(true).unwrap()["game_files"]["archives_compared"], 1);
     package().unwrap();
     assert!(zip.exists());
@@ -327,15 +340,15 @@ fn package_leaves_no_zip_after_a_refusal() {
         &data.join("Fallout - Meshes.bsa"),
         true,
         false,
-        &[("a.nif", b"the game's")],
+        &[("a.nif", &bytes("the game's")[..])],
     );
     let folder = mod_folder(tmp.path());
-    fs::write(folder.join("assets/model.glb"), b"the game's").unwrap();
+    fs::write(folder.join("assets/model.glb"), &bytes("the game's")[..]).unwrap();
     let game = game(&data);
     let error = super::super::package::package(&folder, None, Some(&game)).unwrap_err();
     assert!(error.to_string().contains("assets/model.glb"), "{error}");
     assert!(!tmp.path().join("hello.zip").exists());
-    fs::write(folder.join("assets/model.glb"), b"my own one").unwrap();
+    fs::write(folder.join("assets/model.glb"), &bytes("my own one")[..]).unwrap();
     let result = super::super::package::package(&folder, None, Some(&game)).unwrap();
     assert_eq!(result["game_files"]["archives_compared"], 1);
     assert!(tmp.path().join("hello.zip").exists());
@@ -349,12 +362,12 @@ fn a_folder_check_covers_every_file_but_the_build_and_repository_ones() {
         &data.join("Fallout - Meshes.bsa"),
         false,
         false,
-        &[("a.nif", b"the game's")],
+        &[("a.nif", &bytes("the game's")[..])],
     );
     let folder = mod_folder(tmp.path());
     for skipped in ["target", ".git"] {
         fs::create_dir(folder.join(skipped)).unwrap();
-        fs::write(folder.join(skipped).join("copy"), b"the game's").unwrap();
+        fs::write(folder.join(skipped).join("copy"), &bytes("the game's")[..]).unwrap();
     }
     let game = game(&data);
     assert!(folder_files(&folder, Some(&game)).is_ok());
@@ -363,14 +376,14 @@ fn a_folder_check_covers_every_file_but_the_build_and_repository_ones() {
     for path in ["assets/target/copy", "assets/.git/copy", "assets/copy.bak"] {
         let path = folder.join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, b"the game's").unwrap();
+        fs::write(&path, &bytes("the game's")[..]).unwrap();
         let error = folder_files(&folder, Some(&game)).unwrap_err().to_string();
         assert_eq!(error.lines().count(), 3, "{error}");
         fs::remove_file(path).unwrap();
     }
-    fs::write(folder.join("LICENSE"), b"the game's").unwrap();
+    fs::write(folder.join("LICENSE"), &bytes("the game's")[..]).unwrap();
     fs::create_dir(folder.join("ui")).unwrap();
-    fs::write(folder.join("ui/menu.xml"), b"the game's").unwrap();
+    fs::write(folder.join("ui/menu.xml"), &bytes("the game's")[..]).unwrap();
     let error = folder_files(&folder, Some(&game)).unwrap_err().to_string();
     assert!(
         error.contains("LICENSE") && error.contains("ui/menu.xml"),
@@ -394,4 +407,142 @@ fn check_takes_the_game_options_only_with_the_flag() {
     assert!(parse(&["--game-files", "--home", "x"]).is_ok());
     assert!(parse(&["--data", "x"]).is_err());
     assert!(parse(&["--home", "x"]).is_err());
+}
+
+#[test]
+fn a_whole_official_archive_under_another_name_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = install(tmp.path());
+    archive(
+        &data.join("Update.bsa"),
+        true,
+        false,
+        &[("a.nif", &bytes("an update")[..])],
+    );
+    let whole = fs::read(data.join("Update.bsa")).unwrap();
+    let error = compare_bytes(Some(&game(&data)), &[("assets/foo.bsa", &whole[..])])
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("assets/foo.bsa: Update.bsa in the game's Data folder"),
+        "{error}"
+    );
+    // A modder's own archive in `Data` is not one of the game's.
+    archive(
+        &data.join("MyMod.bsa"),
+        false,
+        false,
+        &[("b.nif", &bytes("mine")[..])],
+    );
+    let own = fs::read(data.join("MyMod.bsa")).unwrap();
+    compare_bytes(Some(&game(&data)), &[("assets/my.bsa", &own[..])]).unwrap();
+}
+
+/// A made-up game with an official archive and made-up loose files in the game's own places and
+/// elsewhere.
+fn game_with_loose_files(root: &Path) -> PathBuf {
+    let data = install(root);
+    archive(
+        &data.join("Fallout - Sound.bsa"),
+        false,
+        false,
+        &[("a.nif", b"a")],
+    );
+    let write = |path: &str, contents: &[u8]| {
+        let path = data.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    };
+    // The folders' case on disk does not matter.
+    write("sound/Songs/radionv/song.MP3", &bytes("a radio song"));
+    write("Music/Explore/deeper/theme.mp3", &bytes("a theme"));
+    write("Shaders/shaderpackage001.sdp", &bytes("a shader package"));
+    write("Video/FNVIntro.bik", &bytes("the intro film"));
+    write("DeadMoney.esm", &bytes("an add-on master"));
+    // A modder's loose files: other places, other kinds, deeper shader folders, other plugins.
+    write("sound/fx/mine.mp3", &bytes("a modder's sound"));
+    write("Music/Explore/notes.txt", &bytes("a modder's notes"));
+    write("Shaders/extra/mine.sdp", &bytes("a modder's shader"));
+    write("Video/MyIntro.bik", &bytes("a modder's film"));
+    write("MyMod.esp", &bytes("a modder's plugin"));
+    write("Textures/mine.dds", &bytes("a modder's texture"));
+    data
+}
+
+#[test]
+fn the_games_own_loose_files_are_refused_and_a_modders_are_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = game_with_loose_files(tmp.path());
+    let game = game(&data);
+    for (own, game_path) in [
+        ("a radio song", "Sound/songs/radionv/song.MP3"),
+        ("a theme", "Music/Explore/deeper/theme.mp3"),
+        ("a shader package", "Shaders/shaderpackage001.sdp"),
+        ("the intro film", "Video/FNVIntro.bik"),
+        ("an add-on master", "DeadMoney.esm"),
+    ] {
+        let error = compare_bytes(Some(&game), &[("assets/copy", &bytes(own)[..])])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!(
+                "assets/copy: {game_path} in the game's Data folder"
+            )),
+            "{own}: {error}"
+        );
+    }
+    for theirs in [
+        "a modder's sound",
+        "a modder's notes",
+        "a modder's shader",
+        "a modder's film",
+        "a modder's plugin",
+        "a modder's texture",
+    ] {
+        compare_bytes(Some(&game), &[("assets/copy", &bytes(theirs)[..])])
+            .unwrap_or_else(|error| panic!("{theirs}: {error}"));
+    }
+    let result = compare_bytes(Some(&game), &[]).unwrap();
+    // FalloutNV.esm and DeadMoney.esm, the film, the shader package and the two songs.
+    assert_eq!(result["loose_files_compared"], 6);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_folder_link_that_loops_back_is_not_followed() {
+    // Peer review on #8747: a link in Music back to Music would recurse without end.
+    let tmp = tempfile::tempdir().unwrap();
+    let data = game_with_loose_files(tmp.path());
+    std::os::unix::fs::symlink(data.join("Music"), data.join("Music/Explore/loop")).unwrap();
+    // A link to a song file is still read.
+    std::os::unix::fs::symlink(
+        data.join("sound/Songs/radionv/song.MP3"),
+        data.join("Music/linked.mp3"),
+    )
+    .unwrap();
+    let loose = loose_at(&data).unwrap();
+    assert!(loose.iter().all(|(label, _)| !label.contains("/loop/")), "{loose:?}");
+    assert!(loose.iter().any(|(label, _)| label == "Music/linked.mp3"), "{loose:?}");
+}
+
+#[test]
+fn files_under_the_smallest_compared_size_pass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = install(tmp.path());
+    let short = vec![b'x'; MIN_COMPARED_SIZE as usize - 1];
+    let least = vec![b'y'; MIN_COMPARED_SIZE as usize];
+    archive(
+        &data.join("Fallout - Meshes.bsa"),
+        true,
+        true,
+        &[("short.nif", &short[..]), ("least.nif", &least[..])],
+    );
+    fs::create_dir_all(data.join("Music")).unwrap();
+    fs::write(data.join("Music/short.mp3"), &short).unwrap();
+    let game = game(&data);
+    compare_bytes(Some(&game), &[("assets/short", &short[..])]).unwrap();
+    let error = compare_bytes(Some(&game), &[("assets/least", &least[..])])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("assets/least: meshes\\least.nif"), "{error}");
 }

@@ -110,7 +110,8 @@ push to the same branch or pull request cancels the run still in progress. The r
 is public, so runner minutes are free. Since #3143 (2026-11-21) one Windows job,
 `windows-clippy`, lints both workspaces, so the `cfg(windows)` code is compiled and
 checked on every pull request. Since #7904 a second, `windows-play-tests`, runs the
-nvf-play library tests that reach Windows-only code (the rest of the tests on Windows and
+nvf-play library tests that reach Windows-only code, since #9646 on pushes to main and not
+on pull requests (the rest of the tests on Windows and
 all of macOS are not run in CI: the local checks in CLAUDE.md cover them before each push). (The "one Linux job" above
 has been several parallel jobs with one `ci` result since #1956.) The parity job that needs game data
 stays in `parity-lab/ci/github-actions.yml`, a template for a self-hosted runner only.
@@ -159,7 +160,8 @@ All four vendored crates touched or added by `#2436` are wired through `[patch.c
   Carries an Android-only `NVForever controller admission` hook in
   `src/platform/android.rs` and `src/platform_impl/android/mod.rs` so NVForever can
   inspect native Android controller events before `NativeActivity`'s single queue
-  consumer translates them into window events; desktop backends are unchanged.
+  consumer translates them into window events. The desktop changes (macOS pending pointer
+  motion, #9786; Windows monitor handles that became invalid, #9862) are in the vendor notes.
 - **`bevy_winit` 0.20.1 (MIT OR Apache-2.0)** — `engine/vendor/bevy_winit/`, already
   vendored on `main` for Windows script cursor acknowledgement (#2883; archive SHA-256
   `397c685e6ab6d4d87b89fb4ce11993c223d0e3c7b34c415cb4b9f69f213d85b6`; details in

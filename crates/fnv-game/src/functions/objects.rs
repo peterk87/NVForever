@@ -24,6 +24,7 @@ pub fn note_created(g: &mut Game, r: FormId) {
         Some(s) => (s.base, s.cell, s.pos),
         None => return,
     };
+    g.pin_actor_picks_at(base, g.pick_seed(r), g.leveled_at(r));
     // An actor whose base stands for another's carried items (a leveled actor list, a
     // template's Inventory source) carries that actor's, as a placed one does
     // (`GameData::inventory_sources`): the pick follows the reference as the engine draws it.
@@ -273,10 +274,11 @@ pub fn destruction_stage(g: &Game, r: FormId) -> i32 {
     def.stages.iter().filter(|s| crate::combat::destruction_threshold_reached(d, def.health as f64, s.health_percent)).map(|s| s.index as i32).max().unwrap_or(0)
 }
 
-/// `ref.DamageObject amount`: object damage on a destructible, not destroyed
-/// reference [documented: GECK wiki DamageObject]. Reaching a stage with the Destroy
-/// flag marks it destroyed and one with the Disable flag disables it; a stage change
-/// runs OnDestructionStageChange [hypothesis: as the stage flags' names say].
+/// `ref.DamageObject amount`: object damage on a destructible reference [documented: GECK
+/// wiki DamageObject], a destroyed one too ([`Game::script_damage_object`]). Reaching a
+/// stage with the Destroy flag marks it destroyed and one with the Disable flag disables
+/// it; a stage change runs OnDestructionStageChange [hypothesis: as the stage flags' names
+/// say].
 pub fn damage_object(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let amount = a.num(0)?;
@@ -285,7 +287,7 @@ pub fn damage_object(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String>
     }
     // The stages' explosions and models are the engine's: the change waits in
     // `Game::destruction_changes`, as a hit's goes to the engine directly.
-    if let Some(c) = g.damage_object(r, amount) {
+    if let Some(c) = g.script_damage_object(r, amount) {
         if c.after != c.before {
             g.destruction_changes.push((r, c));
         }
@@ -316,12 +318,12 @@ pub fn get_destruction_stage(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value
 
 /// What GetDestructionStage gives: the stage reached counted from 1 (DSTD index + 1), 0
 /// when damaged above every stage, −1 without destruction data or damage [documented −1:
-/// GECK wiki GetDestructionStage, "the current Damage Stage"; hypothesis for the counting,
+/// GECK wiki GetDestructionStage, "the current Damage Stage"; observed for the counting in
+/// the original game, 2026-12-24, #9844: a `Car01` reads 0, then 1 to 6 for its six stages;
 /// #3053: the masters' scripts compare it with values only a count from 1 reaches, Zeta's
 /// generator core (eight stages, index 0-7) disabling itself at 7, its Destroy stage, and
 /// testing 8; Point Lookout's Brain (seven stages) bursting at 7; DLC04DarMuckBubble (two
-/// stages) testing `>= 2`. The stage's own DSTD damage-stage field fits every case found too;
-/// observer check 247 tells them apart]. The rules' own stage numbers stay indices
+/// stages) testing `>= 2`. It is not the stage's own DSTD damage-stage field]. The rules' own stage numbers stay indices
 /// ([`destruction_stage`]), as OnDestructionStageChange's parameter is index + 1 already.
 pub fn script_destruction_stage(g: &Game, r: FormId) -> i32 {
     let Some(def) = g.ref_destruction(r) else { return -1 };

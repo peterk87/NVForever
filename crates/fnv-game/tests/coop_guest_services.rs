@@ -357,7 +357,7 @@ fn fixture() -> Fixture {
 /// A game in the clinic: a replication guest's (`world_logic_off`) or the host's own.
 fn game(f: &Fixture, guest: bool) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.new_game();
     g.coop_guest = guest;
     g.world_logic_off = guest;

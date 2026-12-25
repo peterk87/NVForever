@@ -45,6 +45,7 @@ pub mod read;
 #[cfg(test)]
 mod input_tests;
 
+use fnv_extender::traits::*;
 use super::frame::{self, Align, Card, Ctx, Kit, DIMMED, FADE, FILL, LINE, THICK};
 use super::labels::{built_in_label, label};
 use super::{Page, PageBody, PipBoy, PipBoyScreen};

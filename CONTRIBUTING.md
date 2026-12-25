@@ -110,7 +110,8 @@ people building the same thing:
   `good first issue` are free to take.
 - **Open your pull request early, as a draft**, once you have a first commit, and mark it
   ready for review when it is done. If you stop, say so on the issue so someone else can
-  pick it up.
+  pick it up. CI runs only its quick checks on a draft (the Python suites, licences); the
+  build and the Rust tests start when you mark it ready, and on every push after that.
 - **Graphics work has a board**: the
   [graphics board](https://github.com/users/LootJunkieAzza/projects/2) shows which rendering
   issues are free (Ready), taken (In progress) or waiting on something. Anyone can read it.
@@ -127,6 +128,7 @@ people building the same thing:
    cargo test --workspace --release --locked
    cargo clippy --workspace --all-targets --release --locked -- -D warnings
    (cd engine && cargo test --release --locked)
+   (cd engine && cargo test --release --locked -p gilrs --lib)
    (cd engine && cargo test --release --locked -p nvforever --lib)
    (cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
    (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)

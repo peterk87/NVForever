@@ -326,7 +326,7 @@ impl Shown {
     pub fn of(m: &MenuModel, card: Option<Info>, tab: usize, device: bool, figures: [String; 4], repair: RepairButton, (hints, condition_title): (Hints, String), panel: Option<usize>) -> Shown {
         let selected = m.selected_row(Side::Player);
         let list = ListShown {
-            rows: item_menu::rows_shown(&m.list(Side::Player).rows),
+            rows: item_menu::rows_shown(&m.list(Side::Player).rows, m.quantity_suffix),
             category: m.category[Side::Player as usize],
             selected: selected.map(|_| m.selected[Side::Player as usize]),
             filtered: m.filtered[Side::Player as usize],

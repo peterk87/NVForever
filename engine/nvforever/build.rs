@@ -28,6 +28,15 @@ fn main() {
     apple_cfgs();
     let commit = commit_file();
     println!("cargo:rustc-env=NVF_COMMIT_FILE={}", commit.display());
+    // The benchmark report's build profile (#5089): Cargo's `PROFILE` (`release` or `debug`,
+    // the profile the build's own inherits from) and `OPT_LEVEL` [documented: The Cargo
+    // Book, "Environment variables Cargo sets for build scripts"]. Both change only with the
+    // profile, which builds in another target folder anyway.
+    for (var, name) in [("PROFILE", "NVF_BUILD_PROFILE"), ("OPT_LEVEL", "NVF_OPT_LEVEL")] {
+        if let Ok(value) = std::env::var(var) {
+            println!("cargo:rustc-env={name}={value}");
+        }
+    }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
         println!("cargo:rerun-if-changed=src/apple/ios_input.m");
         println!("cargo:rerun-if-changed=src/apple/gamepad.m");

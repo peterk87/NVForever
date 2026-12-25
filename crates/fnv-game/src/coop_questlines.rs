@@ -69,8 +69,8 @@ macro_rules! finale {
 }
 
 /// The lines (design §2). Editor IDs and names [observed: the masters' QUST records,
-/// `fnvtool esm inventory`]; which quest is whose [hypothesis: from the Fallout Wiki's
-/// quest pages, to check with `fnvtool coop questlines`]. At most 64 rows ([`Mask`]).
+/// `fnvtool esm inventory`]; which quest is whose [hypothesis: to check with
+/// `fnvtool coop questlines`]. At most 64 rows ([`Mask`]).
 pub const LINES: &[LineDef] = &[
     // The trunk every branch shares: Goodsprings to Benny and the Platinum Chip.
     LineDef { key: "main", name: "Main story: to Benny and the Platinum Chip", kind: Kind::Main, roots: &["VCG02", "VCG03", "VMQ01", "VMQTops"], plugin: None },

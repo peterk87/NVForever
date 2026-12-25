@@ -12,7 +12,7 @@ use crate::actor_values::{CARRY_WEIGHT, HEALTH, LIMB_CONDITIONS, SPECIALS};
 use crate::aid::{grows as av_grows, ChangeKind, RAD_LEVEL, USAGE_MONITOR};
 use crate::chargen::Look;
 use crate::game::{ActiveEffect, Game, GameConfig, GameSnapshot, InstKey};
-use crate::nvse_jip10::ADDED_VAR_BASE;
+use crate::ext_state::nvse_jip10::ADDED_VAR_BASE;
 use crate::GameData;
 use fnv_save::fos::{
     Fos, FosCreatedActor, FosItem, FosItemEntry, FosScriptVars, VarValue, FORM_DEAD, FORM_DELETED,
@@ -1140,7 +1140,7 @@ pub fn convert_fos_with_cosave(
                     continue;
                 }
                 match raw_perk.ok_or("not in save form ID array").and_then(map_id) {
-                    Ok(pid) if data.perks.contains_key(&pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
+                    Ok(pid) if data.is_perk(pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
                         g.player.perks.insert(pid, rank);
                         inc_ok("player_perks");
                     }
@@ -1154,7 +1154,7 @@ pub fn convert_fos_with_cosave(
                     continue;
                 }
                 match raw_perk.ok_or("not in save form ID array").and_then(map_id) {
-                    Ok(pid) if data.perks.contains_key(&pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
+                    Ok(pid) if data.is_perk(pid) || data.sig(pid).as_ref() == Some(b"PERK") => {
                         g.player.teammate_perks.insert(pid);
                         inc_ok("player_teammate_perks");
                     }
@@ -2392,7 +2392,9 @@ pub fn convert_fos_with_cosave(
     }
 
     // Build validated GameSnapshot, SaveBody, SaveHeader, and optional PNG thumbnail.
-    let snapshot = g.checked_snapshot()?;
+    let mut snapshot = g.checked_snapshot()?;
+    // The conversion does not read which radios are on: the load works it out (#8284).
+    snapshot.radios_switched = None;
     let mut header = SaveHeader::new(opts.kind);
     header.plugins = opts.plugins.clone();
     header.play_seconds = if snapshot.time.is_finite() { snapshot.time } else { 0.0 };

@@ -924,11 +924,11 @@ fn walk_cmd(
                 Some([vx, vy, vz]) => {
                     let f = seg.stroke.map_or(1.0, |s| s.factor(stroke_t + dt / 2.0));
                     stroke_t += dt;
-                    CharacterInput { velocity: [vx * f, vy * f], jump, vertical: vz * f, view: seg.view }
+                    CharacterInput { velocity: [vx * f, vy * f], jump, vertical: vz * f, view: seg.view, ..Default::default() }
                 }
                 None => {
                     stroke_t = 0.0;
-                    CharacterInput { velocity: seg.velocity, jump, vertical: 0.0, view: seg.view }
+                    CharacterInput { velocity: seg.velocity, jump, vertical: 0.0, view: seg.view, ..Default::default() }
                 }
             };
             let s = world.move_character(&mut c, input);

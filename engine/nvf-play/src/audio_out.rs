@@ -1089,7 +1089,7 @@ impl MixBus {
             } else {
                 block.fill_with(|| self.source.next().unwrap_or(0.0));
             }
-            for frame in block.chunks_exact(2) {
+            for frame in block.as_chunks::<2>().0 {
                 let (l, r) = (frame[0], frame[1]);
                 measure(&mut meter.pre_peak, &mut meter.pre_over, l);
                 measure(&mut meter.pre_peak, &mut meter.pre_over, r);

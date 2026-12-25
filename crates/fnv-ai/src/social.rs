@@ -90,7 +90,9 @@
 //! - **Observe combat** ("ObserveCombat: actors in "spectator" mode -- watching a combat
 //!   but not joining in" [documented: Misc Tab]): an actor within [`OBSERVE_DISTANCE`]
 //!   of an actor in Combat, and within [`REACT_DISTANCE`] of the player, says its line,
-//!   each actor at most once per `fCommentOnPlayerActionsTimer` [stand-in]. Spectators
+//!   each actor at most once per `fCommentOnPlayerActionsTimer` [stand-in]. Never one
+//!   someone in Combat is fighting (`Game::fought_by_someone`): it watches no fight, it is
+//!   in one [design, #9602]. Spectators
 //!   "run away if they get too close" [documented: GECK wiki Packages; no distance is
 //!   documented]: an actor whose package allows the behaviour, not in a combat state,
 //!   within [`SPECTATOR_FLEE_DISTANCE`] of a fighter [design: stand-in] runs from it,
@@ -697,6 +699,9 @@ impl Ai {
                     continue;
                 }
                 let Some((fighter, _, away)) = nearest_fighter(&fighters, actor, at).filter(|f| f.2 <= OBSERVE_DISTANCE) else { continue };
+                if game.fought_by_someone(actor) {
+                    continue;
+                }
                 // Tried once per wait, said or not, so an actor without a line does not
                 // look for one every frame.
                 self.social.observed.insert(actor, now + setting(game, "fCommentOnPlayerActionsTimer", COMMENT_SECONDS) as f64);

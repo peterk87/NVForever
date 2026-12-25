@@ -75,6 +75,7 @@ this list, CONTRIBUTING.md, docs/development.md, the `[[check]]` entries and ci.
 cargo test --workspace --release --locked
 cargo clippy --workspace --all-targets --release --locked -- -D warnings
 (cd engine && cargo test --release --locked)
+(cd engine && cargo test --release --locked -p gilrs --lib)
 (cd engine && cargo test --release --locked -p nvforever --lib)
 (cd engine && cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support)
 (cd engine && cargo clippy --release --locked --all-targets -- -D warnings)
@@ -200,8 +201,25 @@ without `--data` that must start like a player's sets `NVF_REPORTS=0`.
   it is finished: `gh pr create --draft`, a title saying what it changes, `Fixes #n` (or
   `Part of #n`) naming the issue. Mark it ready (`gh pr ready`) when the push checks pass.
   A pushed branch with no pull request is invisible to contributors.
+  CI builds nothing for a draft (#9641): only the Python suites and cargo-deny run, and the
+  Rust jobs start when it is marked ready. So push to a draft as often as the work needs,
+  mark it ready once, when it is meant to be merged, and do not mark it ready to "see what
+  CI says": the push checks above are for that.
 - Comment on the issue that a pull request is under way (link it). Leaving work
   unfinished: say so in the draft's description and on the issue, or close it.
+- **Small fixes travel together** (owner decision 2026-12-22, #9641): a CI run costs the
+  same for one fix as for five, and runs wait hours for runners. A session that takes
+  small issues takes up to five in the same area (one crate or one subsystem), comments on
+  each as above, and puts them in one pull request: one commit per issue, each naming its
+  issue, and a `Fixes #n` line for each in the description, whose title names the area.
+  - Small means a bug fix that changes no default, needs no yes from the owner
+    ("Graphics board", "Settings rows") and touches no contested rule. Anything else gets
+    a pull request of its own, as does one part of a bigger issue.
+  - A fix that stalls (a failing check it cannot explain, a question for the owner) leaves
+    the batch for a pull request of its own; it does not hold the others.
+  - Merge a batch with a merge commit, never squashed, so each fix stays one commit that
+    can be reverted alone.
+  - Outside contributors keep one pull request per change (CONTRIBUTING.md).
 
 ## Graphics board (rendering and graphics options)
 
@@ -256,6 +274,42 @@ tables are shared with the launcher, so a rule other rows decide goes in them, n
 shows Title Case); notes within 200 characters. **NVF Features** holds only what the owner
 named: for a bigger gameplay change, *recommend* that tab to the owner and never move a row
 there without their word. The layout, notes and slider checks fail when a row breaks this.
+
+## Code Mods hooks on major engine changes
+
+When adding a new engine subsystem or making a major change to an existing one (rendering,
+lighting/post-processing, weather, cameras, audio, animation/locomotion, physics, AI,
+HUD/menus, or DevTools/world editing), check whether Code Mods should be able to read,
+react to, or override it. High-value hooks include live world/cell and placement editing,
+shader/material/weather/post-FX parameters, camera and first-person mounts, actor,
+animation and AI overrides, UI/HUD overlays, and audio.
+
+- **Expose clean opt-in seams, not internal hacks.** Prefer bounded, owner-scoped state
+  queries, lifecycle events, and transactional overrides (with rollback on guest error and
+  clean teardown on mod unload or save restore) over exposing raw Bevy/ECS internals. Keep
+  bridges beside the subsystem (`engine/nvf-play/src/codemods/`,
+  `engine/nvforever/src/codemod_*.rs`), reset stateful hooks on save load,
+  `Moment::Restart` and exterior worldspace changes, and register a save hook only when
+  persistence is explicitly desired.
+- **Keep vanilla unchanged and zero-cost when unused.** Every new hook must default to off:
+  when no loaded mod requests the capability or activates the override, vanilla gameplay,
+  rendering, GPU buffer uploads, and frame time stay unchanged.
+- **Follow API versioning and capability rules.** Never change a frozen API line (today
+  only `0.1`), and keep changes to the released unstable lines (`0.2`–`0.3.1`) additive
+  where you can; put new domains or breaking shapes in the current development line
+  (`0.4`: `schemas/codemod/`, `crates/nvforever-codemod`, `crates/fnv-codemod`,
+  `crates/fnv-codemod/assets/nvforever.d.luau`, and `docs/codemods/`). Gate write/override
+  hooks behind least-privilege manifest permissions and clamp untrusted guest inputs.
+- **Sync tests, docs, and Wasm artifacts.** Update `docs/codemods/`, `nvforever.d.luau`,
+  and host tests; if WIT or the bundled Luau host changes, rebuild `luau_host.wasm` and
+  run `python -m unittest discover -s tools/codemod_wasm` and
+  `python -m unittest discover -s tools/codemods/tests`.
+- **Keep PRs focused.** Small bug fixes and internal refactors do not need new Code Mod
+  surface. If a major engine PR is already large, either leave a clean resource/bridge seam
+  in `nvf-play`/`nvforever` and open a linked follow-up issue for the Code Mods hook, or
+  split the Code Mods exposure into a stacked PR. A missing hook is never a reason to hold
+  a bug fix. Ask the owner in `docs/owner-review.md` before adding a new permission class
+  or capability domain.
 
 ## Commits
 

@@ -75,6 +75,8 @@ names]. Locations Discovered also counts the map markers found (`found_markers`)
 | Challenges Completed | a challenge completes (each time for a recurring one) [hypothesis] | `functions::ui` |
 | Books Read | the player reads a skill book (one per book; books that teach nothing do not count) [hypothesis] ([skill-books](skill-books.md) §5) | `Game::read_book` |
 | Have Limbs Crippled | a hit cripples one of the player's limbs | `Game::hit` |
+| Dismembered Limbs | one per part the player's hit severs or explodes [hypothesis: [dismemberment](dismemberment.md) §5] | `Game::dismember` |
+| Paralyzing Punches | the Paralyzing Palm effect takes on a VATS hit [hypothesis: [magic-archetypes](magic-archetypes.md) §2] | `fnv_game::magic_archetypes` |
 | Disintegrations | AttachAshPile turns an actor the player killed to ash or goo [hypothesis: by the name; ash-piles.md §3] | `Game::attach_ash_pile` |
 | Times Slept | a sleep starts in the wait menu (not a wait; a sleep already passing that is lengthened does not count again) [hypothesis] | `Game::begin_rest` |
 | Items Crafted | a recipe is made (one per make, whatever it yields) [hypothesis] | `nvf-play` crafting |
@@ -88,8 +90,8 @@ names]. Locations Discovered also counts the map markers found (`found_markers`)
 | Pants Exploded | a live explosive planted in a pocket goes off | `fnv_game::pickpocket` ([pickpocket](pickpocket.md) §5) |
 
 **Not counted** (only ModPCMiscStat changes them): Weapons Created, Sandman Kills,
-Paralyzing Punches, Robots Disabled, Corpses Eaten, Mysterious Stranger Visits, Miss
-Fortunate Occurrences, Dismembered Limbs (no dismemberment). "Days passed" is not a statistic of the list; it is
+Robots Disabled, Corpses Eaten, Mysterious Stranger Visits, Miss Fortunate Occurrences.
+"Days passed" is not a statistic of the list; it is
 the GameDaysPassed global.
 
 ## 4. The Pip-Boy

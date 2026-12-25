@@ -58,13 +58,17 @@ pub(crate) fn console(rt: &mut crate::script::Runtime, line: &str) -> String {
 fn save_header_reports_missing_and_older_versions_with_semver_precedence() {
     let current = Version::parse("1.4.0-rc.2+local").unwrap();
     let versions = [
+        (WORLD_V04_PLACE_RECORD_MOD.into(), "1".into()),
         ("absent".into(), "1.0.0".into()),
         ("older".into(), "1.4.0".into()),
         ("same".into(), "1.4.0-rc.2+save".into()),
         ("newer".into(), "1.3.9".into()),
     ];
     assert_eq!(
-        save_warnings(&versions, |id| (id != "absent").then_some(&current)),
+        save_warnings(&versions, |id| {
+            assert_ne!(id, WORLD_V04_PLACE_RECORD_MOD);
+            (id != "absent").then_some(&current)
+        }),
         [
             "codemod[absent]: save used 1.0.0, but the mod is missing or inactive",
             "codemod[older]: save used 1.4.0, but loaded version 1.4.0-rc.2+local is older",

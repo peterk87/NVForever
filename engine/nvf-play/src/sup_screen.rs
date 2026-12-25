@@ -1,4 +1,4 @@
-//! SUP batch 6's engine side (`fnv_game::nvse_sup6`; docs/spec-notes/ext-sup6.md): what
+//! SUP batch 6's engine side (`fnv_extender::nvse_sup6`; docs/spec-notes/ext-sup6.md): what
 //! only the engine knows goes into `Game::sup` each frame before the scripts (the mouse,
 //! the window's size, the fonts' heights, the lockpick menu, how long the throw is
 //! held), and the scripts' requests come back after them: FakeMouseMovement's moves (as
@@ -9,7 +9,7 @@ use crate::script::ScriptState;
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseMotion, MouseScrollUnit};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
-use fnv_game::nvse_sup6::LockpickView;
+use fnv_extender::nvse_sup6::LockpickView;
 
 pub struct SupScreenPlugin;
 
@@ -139,7 +139,7 @@ fn take(
 
 /// The debug texts drawn, by name.
 #[derive(Resource, Default)]
-struct DrawnTexts(bevy::platform::collections::HashMap<String, (Entity, fnv_game::nvse_sup6::DebugText)>);
+struct DrawnTexts(bevy::platform::collections::HashMap<String, (Entity, fnv_extender::nvse_sup6::DebugText)>);
 
 #[derive(Component)]
 struct DebugTextNode;

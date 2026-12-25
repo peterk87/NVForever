@@ -2246,7 +2246,7 @@ mod tests {
     /// halvings did not ask whose surface it was).
     #[test]
     fn the_halvings_leave_the_origins_own_surface() {
-        let behind = |m: f32| (m < 5.0) || m >= 7.5;
+        let behind = |m: f32| !(5.0..7.5).contains(&m);
         let own = |m: f32| m < 5.0;
         let (lo, hi) = refine(0.0, FIRST, |m| (behind(m), own(m)));
         assert_eq!((lo, hi), (7.0, 7.5), "onto the rail");

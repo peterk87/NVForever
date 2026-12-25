@@ -986,6 +986,9 @@ impl MaterialExtension for TerrainLayers {
         // The exterior window's bounce volume (rtgi_volume.rs, #3009 exterior S3), in a view that
         // has one: the ground beside a porch as the porch.
         nvf_assets::nif_material::rtgi_ground_opt_in(descriptor, key.mesh_key, key.bind_group_data.surface_bake);
+        if !key.bind_group_data.surface_bake {
+            nvf_assets::nif_material::surface_weather_opt_in(descriptor);
+        }
         Ok(())
     }
 }
@@ -2167,7 +2170,7 @@ fn paint_base(base: &Mesh, alpha: &[f32]) -> Option<Mesh> {
     use bevy::mesh::VertexAttributeValues;
     let Some(Indices::U32(all)) = base.indices() else { unreachable!("quadrant triangle list") };
     let mut painted = Vec::with_capacity(all.len());
-    for tri in all.chunks_exact(3) {
+    for tri in all.as_chunks::<3>().0 {
         if tri.iter().any(|&i| alpha[i as usize] > 0.0) {
             painted.extend_from_slice(tri);
         }
@@ -4505,7 +4508,7 @@ pub(crate) mod tests {
             "                        taps.taps[j].uv += taps.taps[j].rotation * anti_shift;",
             "                        raw[0] = terrain_base_diffuse(in.instance_index, flags, taps, fp);",
             "                            raw[k + 1u] = layer_diffuse_antitiled(k, in.instance_index, taps, fp);",
-            "                @if(NVF_PHYSICAL_PBR) {\n                    pom_shadow_taps = taps;\n                    pom_shadow_w = f;\n                    pom_shadow_footprint = anti_footprint;\n                }\n",
+            "                @if(NVF_PHYSICAL_PBR || (NVF_SURFACE_WEATHER && !SURFACE_BAKE)) {\n                    pom_shadow_taps = taps;\n                    pom_shadow_w = f;\n                    pom_shadow_footprint = anti_footprint;\n                }\n",
         ] {
             assert!(terrain.contains(line), "terrain.wesl: `{line}`");
         }
@@ -4515,13 +4518,10 @@ pub(crate) mod tests {
         assert!(weights < march && march < colour, "after the weights are final, before the colour and the normal maps are read");
         assert_eq!(terrain.matches("parallax_shift_taps(").count(), 2, "declared once, called once");
         assert!(terrain.contains("    @if(TERRAIN_PARALLAX && !TERRAIN_ANTI_TILING && VERTEX_UVS_A && VERTEX_TANGENTS) {\n        let parallax_n = min(layer_counts(in.instance_index).x, 6u);"), "the plain march only off the anti-tiled path");
-        // The anti-tiled march under the plain march's defs, which the self-shadow's taps,
-        // weights and footprint are declared under (with NVF_PHYSICAL_PBR) and the self-shadow
-        // is called under: the march's block names them only inside its own
-        // @if(NVF_PHYSICAL_PBR), so no variant names an undeclared variable.
+        // The final tap state is shared by physical self-shadow and forward weather.
         assert!(terrain.contains("            @if(TERRAIN_PARALLAX && VERTEX_UVS_A && VERTEX_TANGENTS) {\n                let anti_footprint = "), "the anti-tiled march under the plain march's defs");
         for name in ["taps", "w", "footprint"] {
-            assert_eq!(terrain.matches(&format!("    @if(TERRAIN_PARALLAX && NVF_PHYSICAL_PBR && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_{name} = ")).count(), 1, "pom_shadow_{name}: declared once, under Physical lighting, as main has it");
+            assert_eq!(terrain.matches(&format!("    @if(TERRAIN_PARALLAX && (NVF_PHYSICAL_PBR || (NVF_SURFACE_WEATHER && !SURFACE_BAKE)) && VERTEX_UVS_A && VERTEX_TANGENTS) var pom_shadow_{name} = ")).count(), 1, "pom_shadow_{name}: declared once for physical lighting or forward weather");
         }
         // What the call passes is set in three places, each name alike: its declaration (the
         // default single tap, the base's weight, footprint 0), the plain march's block and the

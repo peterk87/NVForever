@@ -4,7 +4,7 @@
 //! scripts with the same uncompilable `SCTX` continue to fail without admission.
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::game::{Game, GameConfig, RunCtx};
+use fnv_game::game::{GameConfig, RunCtx};
 use fnv_game::source_compile::{mode, Mode};
 use fnv_game::{ui_loading, GameData};
 use fnv_script::ir::FUNCTION_BLOCK;
@@ -193,7 +193,7 @@ fn shipped_begin_function_with_wrapped_set_ui_string_source_runs_retained_scda()
     assert_eq!(bad_unit.program.blocks[0].event, 0x000D);
     assert!(!bad_unit.has_block(FUNCTION_BLOCK));
 
-    let mut game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    let mut game = fnv_extender::new_game(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
     game.new_game();
     let ui_src = MemSource::default().with(
         "menus\\main\\hud_main_menu.xml",

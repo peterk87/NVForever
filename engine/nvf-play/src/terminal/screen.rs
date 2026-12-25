@@ -299,17 +299,7 @@ const FONT: &str = "textures\\fonts\\fixedsys_comp_uniform_width.fnt";
 const BACKGROUND: &str = "textures\\interface\\shared\\background\\pipboy.dds";
 
 pub fn load_faces(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool) -> Faces {
-    let soft = data.and_then(|d| soft_faces(FONT, d, images));
-    if data.is_some() && soft.is_none() {
-        warn!("terminal: {FONT} drawn with hard edges (its texture could not be softened)");
-    }
-    let (text, lit) = soft.unwrap_or_else(|| {
-        let hard = face(FONT, plain_font(25.0, CHAR), data, images, bc);
-        let lit = Face { font: hard.font.clone(), image: hard.image.clone(), vector: hard.vector.clone() };
-        (hard, lit)
-    });
-    let (scanlines, scan_kept) = data.and_then(|d| scanline_image(d, images)).map_or((None, 1.0), |(image, kept)| (Some(image), kept));
-    Faces { text, lit, background: data.and_then(|d| texture(BACKGROUND, d, images, bc)).map(|t| t.0), scanlines, scan_kept }
+    load_faces_at_scale(data, images, bc, 1.0).0
 }
 
 // ---- the original's soft strokes and scanlines (hacking.md §2) ---------------------------
@@ -502,20 +492,57 @@ pub fn scanline_column(band: &[f32], rows: usize, pitch: f32) -> Vec<f32> {
         .collect()
 }
 
-/// The scanlines' picture: black, its alpha the light taken away per canvas row; with the
-/// light it keeps on average.
-fn scanline_image(data: &GameData, images: &mut Assets<Image>) -> Option<(Handle<Image>, f32)> {
+/// Load the raw scanline band from the game archives once so higher raster scales can
+/// re-bake the scanline texture without re-reading the archive.
+pub(crate) fn load_scanline_band(data: &GameData) -> Option<Vec<f32>> {
     let band = crate::pipboy::frame::scanline_column(&data.read(SCANLINES)?)?;
+    (!band.is_empty()).then_some(band)
+}
+
+/// Bake the scanlines' picture at `scale` times the canvas height (`rows = round(CANVAS.y * scale)`,
+/// `pitch = SCANLINE_PITCH * scale`), returning the image handle and the linear light kept on average.
+pub(crate) fn scanline_image_at_scale(band: &[f32], images: &mut Assets<Image>, scale: f32) -> Option<(Handle<Image>, f32)> {
     if band.is_empty() {
         return None;
     }
-    let column = scanline_column(&band, CANVAS.y as usize, SCANLINE_PITCH);
+    let scale = if scale.is_finite() && scale > 1.0 { scale } else { 1.0 };
+    let rows = (CANVAS.y * scale).round().max(1.0) as usize;
+    let column = scanline_column(band, rows, SCANLINE_PITCH * scale);
     let (rgba, kept) = scanline_pixels(&column);
     let format = bevy::render::render_resource::TextureFormat::Rgba8Unorm;
     let mut image = nvf_assets::texture::checked_image(1, column.len() as u32, 1, format, rgba).map_err(|e| warn!("terminal: {SCANLINES}: {e}")).ok()?;
     image.asset_usage = bevy::asset::RenderAssetUsages::default();
     image.sampler = bevy::image::ImageSampler::linear();
     Some((images.add(image), kept))
+}
+
+/// Load [`Faces`] for a given terminal raster `scale`, returning the raw scanline band so
+/// subsequent window resizes can re-bake scanlines without reloading fonts or textures.
+pub(crate) fn load_faces_at_scale(data: Option<&GameData>, images: &mut Assets<Image>, bc: bool, scale: f32) -> (Faces, Option<Vec<f32>>) {
+    let soft = data.and_then(|d| soft_faces(FONT, d, images));
+    if data.is_some() && soft.is_none() {
+        warn!("terminal: {FONT} drawn with hard edges (its texture could not be softened)");
+    }
+    let (text, lit) = soft.unwrap_or_else(|| {
+        let hard = face(FONT, plain_font(25.0, CHAR), data, images, bc);
+        let lit = Face { font: hard.font.clone(), image: hard.image.clone(), vector: hard.vector.clone() };
+        (hard, lit)
+    });
+    let band = data.and_then(load_scanline_band);
+    let (scanlines, scan_kept) = band.as_deref().and_then(|b| scanline_image_at_scale(b, images, scale)).map_or((None, 1.0), |(image, kept)| (Some(image), kept));
+    let faces = Faces { text, lit, background: data.and_then(|d| texture(BACKGROUND, d, images, bc)).map(|t| t.0), scanlines, scan_kept };
+    (faces, band)
+}
+
+/// Re-bake `faces.scanlines` and `faces.scan_kept` for a new raster `scale`, freeing the
+/// previous scanline texture.
+pub(crate) fn update_scanlines(faces: &mut Faces, band: Option<&[f32]>, images: &mut Assets<Image>, scale: f32) {
+    if let Some(old) = faces.scanlines.take() {
+        images.remove(old.id());
+    }
+    let (scanlines, scan_kept) = band.and_then(|b| scanline_image_at_scale(b, images, scale)).map_or((None, 1.0), |(image, kept)| (Some(image), kept));
+    faces.scanlines = scanlines;
+    faces.scan_kept = scan_kept;
 }
 
 /// [design] Quantize the overlay first, then measure the light those actual bytes keep.
@@ -533,6 +560,7 @@ pub struct ScreenRoot;
 #[derive(Component)]
 pub struct Backdrop {
     pub flat: bool,
+    pub scale: f32,
 }
 
 /// The flat picture of the screen, for the pointer.
@@ -541,25 +569,27 @@ pub struct FlatScreen;
 
 /// What [`spawn_backdrop`] draws over the darkened world.
 pub enum Under {
-    /// The screen's picture (`super::TerminalImage`), flat where the original's screen is.
-    Flat(Handle<Image>),
+    /// The screen's picture (`super::TerminalImage`) and its raster scale, flat where the
+    /// original's screen is.
+    Flat(Handle<Image>, f32),
     /// The monitor's picture (`super::MonitorView`), over the whole window.
     Monitor(Handle<Image>),
 }
 
 pub fn spawn_backdrop(commands: &mut Commands, under: Under) {
     let full = Node { position_type: PositionType::Absolute, width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
-    let (flat, shade) = match under {
-        Under::Flat(_) => (true, SHADE_FLAT),
-        Under::Monitor(_) => (false, SHADE),
+    let (flat, scale, shade) = match &under {
+        Under::Flat(_, scale) => (true, scale.max(1.0), SHADE_FLAT),
+        Under::Monitor(_) => (false, 1.0, SHADE),
     };
     // The flat picture's top is [`CANVAS_TOP`] down; the monitor's picture fills the window.
     // At the UI scale the flat picture keeps to the view's middle (#1631).
     let top = if flat { crate::interface::from_top(CANVAS_TOP, 0.5) } else { Val::ZERO };
     let root = Node { justify_content: JustifyContent::Center, align_items: AlignItems::FlexStart, padding: UiRect::top(top), ..full.clone() };
-    commands.spawn((Backdrop { flat }, Name::new("Terminal backdrop"), root, BackgroundColor(Color::srgba(0.0, 0.0, 0.0, shade)), GlobalZIndex(106))).with_children(|r| match under {
-        Under::Flat(image) => {
-            let crop = Rect::new(0.0, 0.0, CANVAS.x, CANVAS.y);
+    commands.spawn((Backdrop { flat, scale }, Name::new("Terminal backdrop"), root, BackgroundColor(Color::srgba(0.0, 0.0, 0.0, shade)), GlobalZIndex(106))).with_children(|r| match under {
+        Under::Flat(image, scale) => {
+            let scale = scale.max(1.0);
+            let crop = Rect::new(0.0, 0.0, CANVAS.x * scale, CANVAS.y * scale);
             r.spawn((FlatScreen, Node { width: u(CANVAS.x), height: u(CANVAS.y), ..default() }, ImageNode { rect: Some(crop), ..ImageNode::new(image) }));
         }
         Under::Monitor(image) => {
@@ -1580,7 +1610,7 @@ mod tests {
         let forms = fnv_sim::FormStore::build(&lo, &schema);
         let refs = fnv_sim::RefTable::build(&lo, &schema);
         let data = fnv_game::GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, &refs);
-        let game = fnv_game::Game::new(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
 
         let font = plain_font(LINE, CHAR);
         let faces = Faces {
@@ -1643,5 +1673,49 @@ mod tests {
         assert_eq!(drawn_list.rows.len(), 2);
         assert_eq!(drawn_list.rows[0].1.min.y, expected_welcome.body_y);
         assert_eq!(drawn_list.rows[1].1.min.y, expected_welcome.body_y + LIST_ROW);
+    }
+
+    #[test]
+    fn scanline_image_at_scale_scales_rows_and_preserves_mean_light() {
+        let band: Vec<f32> = (0..64).map(|i| if (32..48).contains(&i) { 0.8 } else { 1.0 }).collect();
+        let mut images = Assets::<Image>::default();
+        let mut faces = Faces {
+            text: Face { font: plain_font(LINE, CHAR), image: None, vector: None },
+            lit: Face { font: plain_font(LINE, CHAR), image: None, vector: None },
+            background: None,
+            scanlines: None,
+            scan_kept: 1.0,
+        };
+
+        let mut kept_values = Vec::new();
+        for (scale, expected_rows) in [(1.0, 720), (1.5, 1080), (2.25, 1620)] {
+            update_scanlines(&mut faces, Some(&band), &mut images, scale);
+            let handle = faces.scanlines.as_ref().expect("scanlines created");
+            let img = images.get(handle).expect("scanlines in Assets<Image>");
+            assert_eq!(img.width(), 1);
+            assert_eq!(img.height(), expected_rows);
+            assert_eq!(images.len(), 1, "old scanline texture freed on resize (no leak)");
+            kept_values.push(faces.scan_kept);
+        }
+        assert!((kept_values[0] - kept_values[1]).abs() < 0.01);
+        assert!((kept_values[0] - kept_values[2]).abs() < 0.01);
+    }
+
+    #[test]
+    fn canvas_index_matches_selectable_entry_boundaries() {
+        // Column 0, row 0 starts at x = DEPTH.x + 7 * CHAR = 151.0, y = DEPTH.y + HEADER_HEIGHT = 198.0.
+        assert_eq!(canvas_index(Vec2::new(150.5, 212.0)), None, "just left of col 0 char 0 (address)");
+        assert_eq!(canvas_index(Vec2::new(151.5, 212.0)), Some(0), "just inside col 0 char 0");
+        assert_eq!(canvas_index(Vec2::new(151.5, 197.5)), None, "just above row 0");
+        assert_eq!(canvas_index(Vec2::new(151.5, 198.5)), Some(0), "just inside row 0");
+        // Column 0 ends at 151.0 + 12 * 17.0 = 355.0.
+        assert_eq!(canvas_index(Vec2::new(354.5, 212.0)), Some(11), "last char of col 0 row 0");
+        assert_eq!(canvas_index(Vec2::new(355.5, 212.0)), None, "gap between columns");
+        // Column 1 starts at 32.0 + 342.0 + 7 * 17.0 = 493.0 (index 204).
+        assert_eq!(canvas_index(Vec2::new(492.5, 212.0)), None, "just left of col 1 char 0 (address)");
+        assert_eq!(canvas_index(Vec2::new(493.5, 212.0)), Some(204), "just inside col 1 char 0");
+        // Row 16 ends at 198.0 + 17 * 28.0 = 674.0.
+        assert_eq!(canvas_index(Vec2::new(151.5, 673.5)), Some(16 * ROW_CHARS), "bottom row inside");
+        assert_eq!(canvas_index(Vec2::new(151.5, 674.5)), None, "just below bottom row");
     }
 }

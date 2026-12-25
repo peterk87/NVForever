@@ -31,11 +31,13 @@
 //! player for one of them; OnUnequip, once no piece of the faction's gear list is worn, makes
 //! them neutral again (SetEnemy, flags 1 1) and takes the player out of the `…Enemy`
 //! faction. A player here wears a disguise while it wears any piece of the gear list, as the
-//! scripts' own test reads it. The White Glove Society's outfit (VMS18WhiteGloveSocietyFaction
-//! OutfitWarningScript 0x00163116: the mask with formal wear or the society's armour, and no
-//! `…Enemy` faction) is not in the table yet [design: a follow-up]. The pulse that lets a
+//! scripts' own test reads it. The White Glove Society's outfit is the mask with formal wear
+//! or the society's armour, and has no `…Enemy` faction. Those six are known by name; the
+//! disguises a mod adds are read from its outfit scripts (`crate::coop_disguises`,
+//! [`Game::coop_disguises`]). The pulse that lets a
 //! sniffer see through a disguise is cast by the host's player only, as before.
 
+use crate::coop_disguises::Disguise;
 use crate::game::Game;
 use fnv_sim::FormId;
 use std::collections::BTreeMap;
@@ -43,35 +45,13 @@ use std::collections::BTreeMap;
 /// PlayerFaction [observed: FalloutNV.esm FACT 0x0001B2A4].
 pub const PLAYER_FACTION: FormId = FormId(0x0001_B2A4);
 
-/// One faction disguise: the gear list its outfit script tests, the armour faction its
-/// people are in, and the faction that marks the wearer as one of them to their foes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Disguise {
-    pub gear: FormId,
-    pub armor: FormId,
-    pub enemy: FormId,
+/// Which of [`Game::coop_disguises`] a player wears: bit `i` for the `i`th.
+pub type Worn = u64;
+
+/// Each disguise with its bit in a [`Worn`] (a load order with more than 64: the first).
+fn bits<'a>(g: &'a Game<'_>) -> impl Iterator<Item = (Worn, &'a Disguise)> {
+    g.coop_disguises().iter().take(Worn::BITS as usize).enumerate().map(|(i, d)| (1 << i, d))
 }
-
-/// The disguises of FalloutNV.esm [observed: FLST and FACT records, by Editor ID].
-pub const DISGUISES: [Disguise; 5] = [
-    // FactionGearNVCaesar, ArmorVCaesarsLegionFaction, ArmorVCaesarsLegionFactionEnemy
-    Disguise { gear: FormId(0x000E_E48D), armor: FormId(0x0013_4B6E), enemy: FormId(0x0013_4B49) },
-    // FactionGearNVNCR, ArmorNCRFactionNV, ArmorNCRFactionNVEnemy
-    Disguise { gear: FormId(0x000E_E69A), armor: FormId(0x0013_4B6C), enemy: FormId(0x0013_4B47) },
-    // FactionGearNVBrotherhood, ArmorBrotherhoodSteelFaction, ArmorBrotherhoodSteelFactionEnemy
-    Disguise { gear: FormId(0x000E_E9F9), armor: FormId(0x0013_4B6A), enemy: FormId(0x0013_4B4A) },
-    // FactionGearNVGreatKhans, ArmorGreatKhansFactionNV, ArmorGreatKhansFactionNVEnemy
-    Disguise { gear: FormId(0x000E_E699), armor: FormId(0x0013_4B6B), enemy: FormId(0x0013_4B48) },
-    // FactionGearNVPowder, ArmorPowderGangerFactionNV, ArmorPowderGangerFactionNVEnemy
-    Disguise { gear: FormId(0x000E_EA67), armor: FormId(0x0013_4B6D), enemy: FormId(0x0013_4B4B) },
-];
-
-/// The reaction the outfit scripts set between PlayerFaction and an armour faction while
-/// worn: Friend (SetAlly with flags 1 1).
-const WORN_REACTION: i64 = 3;
-
-/// Which of [`DISGUISES`] a player wears: bit `i` for `DISGUISES[i]`.
-pub type Worn = u8;
 
 /// The session's shared standing (module notes). Not saved: the co-op layer sets it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -86,23 +66,19 @@ pub struct SharedStanding {
     pub host_reputation: Option<BTreeMap<FormId, [f64; 2]>>,
 }
 
-/// The disguises `items` make: any piece of a disguise's gear list.
+/// The disguises `items` make: what each asks for (`crate::coop_disguises::Gear`).
 pub fn worn_of(g: &Game, items: &[FormId]) -> Worn {
-    let mut worn = 0;
-    for (i, d) in DISGUISES.iter().enumerate() {
-        if items.iter().any(|&it| crate::functions::refs::list_members_contains(g, d.gear, it)) {
-            worn |= 1 << i;
-        }
-    }
-    worn
+    let has = |f: FormId| items.iter().any(|&it| it == f || crate::functions::refs::list_members_contains(g, f, it));
+    bits(g).filter(|(_, d)| d.gear.iter().any(|gear| gear.worn(&has))).fold(0, |m, (bit, _)| m | bit)
 }
 
 /// The reaction between factions `a` and `b` for a player wearing `worn`: the outfit
 /// scripts' reactions between PlayerFaction and each armour faction, else the world's.
 pub fn reaction_wearing(g: &Game, worn: Worn, a: FormId, b: FormId) -> i64 {
-    for (i, d) in DISGUISES.iter().enumerate() {
-        if (a == PLAYER_FACTION && b == d.armor) || (a == d.armor && b == PLAYER_FACTION) {
-            return if worn & (1 << i) != 0 { WORN_REACTION } else { 0 };
+    if (a == PLAYER_FACTION) != (b == PLAYER_FACTION) {
+        let (side, other) = if a == PLAYER_FACTION { (0, b) } else { (1, a) };
+        if let Some((bit, d)) = bits(g).find(|(_, d)| d.armor == other) {
+            return if worn & bit != 0 { d.on } else { d.off }[side];
         }
     }
     crate::functions::actor::reaction(g, a, b)
@@ -110,11 +86,11 @@ pub fn reaction_wearing(g: &Game, worn: Worn, a: FormId, b: FormId) -> i64 {
 
 /// The player's factions (`base`, the host's player's) for a player wearing `worn`: the
 /// disguises' `…Enemy` factions as `worn` has them.
-pub fn player_factions_wearing(base: Vec<FormId>, worn: Worn) -> Vec<FormId> {
-    let mut out: Vec<FormId> = base.into_iter().filter(|f| !DISGUISES.iter().any(|d| d.enemy == *f)).collect();
-    for (i, d) in DISGUISES.iter().enumerate() {
-        if worn & (1 << i) != 0 {
-            out.push(d.enemy);
+pub fn player_factions_wearing(g: &Game, base: Vec<FormId>, worn: Worn) -> Vec<FormId> {
+    let mut out: Vec<FormId> = base.into_iter().filter(|f| !bits(g).any(|(_, d)| d.enemy == Some(*f))).collect();
+    for f in bits(g).filter(|(bit, _)| worn & bit != 0).filter_map(|(_, d)| d.enemy) {
+        if !out.contains(&f) {
+            out.push(f);
         }
     }
     out
@@ -124,21 +100,25 @@ pub fn player_factions_wearing(base: Vec<FormId>, worn: Worn) -> Vec<FormId> {
 /// stands (`player`: the host's player's factions), as `functions::actor::factions_between`
 /// reads it (1 enemy, 2 ally, 3 friend, 0 neutral).
 pub fn relation_wearing(g: &Game, mine: &[FormId], player: Vec<FormId>, worn: Worn) -> i64 {
-    let theirs = player_factions_wearing(player, worn);
+    let theirs = player_factions_wearing(g, player, worn);
     crate::functions::actor::factions_between_by(g, mine, FormId::PLAYER_REF, &theirs, &|x, y| reaction_wearing(g, worn, x, y))
 }
 
 impl Game<'_> {
+    /// This load order's faction disguises (`crate::coop_disguises::all`), read on first
+    /// use and kept.
+    pub fn coop_disguises(&self) -> &[Disguise] {
+        self.coop_disguises_cache.get_or_init(|| {
+            let all = crate::coop_disguises::all(self.data);
+            tracing::info!("co-op: {} faction disguises in this load order: {}", all.len(), all.iter().map(|d| self.data.name(d.armor)).collect::<Vec<_>>().join(", "));
+            all
+        })
+    }
+
     /// The disguises the host's player wears now, as its outfit scripts left the world:
     /// PlayerFaction a friend or ally of the armour faction.
     pub fn host_disguises(&self) -> Worn {
-        let mut worn = 0;
-        for (i, d) in DISGUISES.iter().enumerate() {
-            if matches!(crate::functions::actor::reaction(self, PLAYER_FACTION, d.armor), 2 | 3) {
-                worn |= 1 << i;
-            }
-        }
-        worn
+        bits(self).filter(|(_, d)| matches!(crate::functions::actor::reaction(self, PLAYER_FACTION, d.armor), 2 | 3)).fold(0, |m, (bit, _)| m | bit)
     }
 
     /// For another player's actor `guest` while shared standing is on and it does not wear
@@ -164,7 +144,7 @@ impl Game<'_> {
         if self.player.enemy_of.is_empty() {
             return false;
         }
-        let theirs = player_factions_wearing(crate::functions::actor::factions_of(self, FormId::PLAYER_REF), worn);
+        let theirs = player_factions_wearing(self, crate::functions::actor::factions_of(self, FormId::PLAYER_REF), worn);
         crate::functions::actor::player_enemy_of_factions_by(self, &crate::functions::actor::factions_of(self, actor), &theirs, &|x, y| reaction_wearing(self, worn, x, y))
     }
 
@@ -185,6 +165,7 @@ impl Game<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::coop_disguises::FACTION_OUTFITS;
     use crate::data::GameData;
     use crate::game::GameConfig;
     use fnv_esm::{LoadOrder, Schema};
@@ -209,32 +190,22 @@ mod tests {
         let forms = FormStore::build(&lo, &schema);
         let refs = RefTable::build(&lo, &schema);
         let mut data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &catalog, &refs);
-        let legion = DISGUISES[0];
+        let (gear, armor, _) = FACTION_OUTFITS[0];
         data.faction_reactions.insert(LEGION, vec![(PLAYER_FACTION, ENEMY)]);
-        data.faction_reactions.insert(legion.armor, vec![(legion.armor, FRIEND)]);
-        data.form_lists.insert(legion.gear, vec![HELMET]);
+        data.faction_reactions.insert(armor, vec![(armor, FRIEND)]);
+        data.form_lists.insert(gear, vec![HELMET]);
         (data, forms, refs)
     }
 
     /// What the Legion's outfit script does on the host's player (OnEquip Player).
     fn host_puts_on_legion_gear(g: &mut Game) {
-        let armor = DISGUISES[0].armor;
+        let armor = FACTION_OUTFITS[0].1;
         g.forms.faction_reactions.entry(PLAYER_FACTION).or_default().insert(armor, FRIEND);
         g.forms.faction_reactions.entry(armor).or_default().insert(PLAYER_FACTION, FRIEND);
     }
 
     fn legionary() -> Vec<FormId> {
-        vec![LEGION, DISGUISES[0].armor]
-    }
-
-    #[test]
-    fn the_table_names_five_distinct_disguises() {
-        for (i, a) in DISGUISES.iter().enumerate() {
-            for b in &DISGUISES[i + 1..] {
-                assert!(a.gear != b.gear && a.armor != b.armor && a.enemy != b.enemy, "{a:?} {b:?}");
-            }
-        }
-        assert!(DISGUISES.len() <= Worn::BITS as usize);
+        vec![LEGION, FACTION_OUTFITS[0].1]
     }
 
     #[test]
@@ -262,11 +233,12 @@ mod tests {
 
     #[test]
     fn a_disguise_marks_its_wearer_for_the_factions_foes() {
-        let legion = DISGUISES[0];
-        let ncr = DISGUISES[1];
-        let base = vec![PLAYER_FACTION, ncr.enemy];
-        assert_eq!(player_factions_wearing(base.clone(), 0), vec![PLAYER_FACTION], "the host's NCR mark is not the guest's");
-        assert_eq!(player_factions_wearing(base, 1), vec![PLAYER_FACTION, legion.enemy]);
+        let (data, forms, refs) = empty();
+        let g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let (legion, ncr) = (FACTION_OUTFITS[0].2, FACTION_OUTFITS[1].2);
+        let base = vec![PLAYER_FACTION, ncr];
+        assert_eq!(player_factions_wearing(&g, base.clone(), 0), vec![PLAYER_FACTION], "the host's NCR mark is not the guest's");
+        assert_eq!(player_factions_wearing(&g, base, 1), vec![PLAYER_FACTION, legion]);
     }
 
     #[test]

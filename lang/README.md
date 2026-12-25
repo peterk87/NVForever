@@ -107,6 +107,13 @@ The ammo card's fallback labels also use these files when an AMEF has no FULL na
 `Ammo effect` [design, #2502; `engine/nvf-play/src/pipboy/items.rs`]. An effect's own
 FULL remains the load order's text [design, #2502].
 
+An armour's class on the item card (`Light`, `Medium`, `Heavy`) is the load order's
+`sArmorWeightLight`, `sArmorWeightMedium` or `sArmorWeightHeavy` when a plugin defines it,
+else its line here (#3399). An English word used with two meanings has a line for each: the
+second one's English names the meaning in brackets (`"Light (armour class)"`, beside
+`"Light"`, a lamp's). Translate only the word and leave the brackets out: they are never
+shown.
+
 ## Simplified Chinese and fonts
 
 Choose **简体中文** under Display → Interface → Language, or set `language=zh` in

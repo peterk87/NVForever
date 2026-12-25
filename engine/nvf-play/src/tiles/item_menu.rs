@@ -96,10 +96,11 @@ pub struct Snapshot {
 }
 
 /// The rows of a listing with their keys.
-pub fn rows_shown(rows: &[Row]) -> Vec<RowShown> {
+/// `suffix`: the "(n)" count after a name ([`look::row_text`]).
+pub fn rows_shown(rows: &[Row], suffix: bool) -> Vec<RowShown> {
     let mut out: Vec<RowShown> = Vec::with_capacity(rows.len());
     for (r, key) in rows.iter().zip(RowKey::for_list(rows)) {
-        out.push(RowShown { key, name: r.name.clone(), text: look::row_text(r), equipped: r.equipped || r.loaded, dim: r.dim, ysi: r.ysi.clone() });
+        out.push(RowShown { key, name: r.name.clone(), text: look::row_text(r, suffix), equipped: r.equipped || r.loaded, dim: r.dim, ysi: r.ysi.clone() });
     }
     out
 }
@@ -999,7 +1000,7 @@ mod tests {
             source: None,
             ysi: None,
         };
-        let shown = rows_shown(&[row(1, false, false), row(2, false, true), row(3, true, false)]);
+        let shown = rows_shown(&[row(1, false, false), row(2, false, true), row(3, true, false)], true);
         assert_eq!(shown.iter().map(|r| r.equipped).collect::<Vec<_>>(), [false, true, true]);
     }
 }

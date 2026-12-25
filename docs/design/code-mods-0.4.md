@@ -186,7 +186,180 @@ Tags follow the charter: **[documented]** and **[observed]** cite their source;
 - **WIT surface (`world-destruct`):** `register-destructible`,
   `unregister-destructible`, `fracture-prop`, `get-destructible-hp`.
 
-## 6. `0.4` Gameplay Events (`events-v04`) [design]
+## 6. Pillar 4 (`vfx.procedural`): Dynamic Textures & Procedural Meshes [design]
+
+### Capability, Handles & Limits
+- **Permission token:** `vfx.procedural` (`api = "0.4"`).
+  - Approval label: `"Creates procedural textures and runtime triangle meshes"`.
+  - Unlocks `nvforever:api/procedural-gfx@0.4.0`.
+- **Owned handle kinds (`OwnedHandleRegistry`, `CleanupDomain::Render`):**
+  - `HandleKind::DynamicTexture` (`MAX_DYNAMIC_TEXTURES_PER_MOD = 32`)
+  - `HandleKind::ProceduralMesh` (`MAX_PROCEDURAL_MESHES_PER_MOD = 64`)
+- **Canvas & geometry bounds (`crates/fnv-codemod/src/phase4c_procedural.rs`):**
+  - Dynamic RGBA8 texture dimensions: `1..=MAX_DYNAMIC_TEXTURE_DIM` (`2048` px),
+    counted against `CodeModAssetBudget` (`codemod-asset-budget` /
+    `codemod-gltf-max-texture-mb`).
+  - 2D canvas drawing: `<= MAX_CANVAS_OPS_PER_CALL` (`512`) ops per call,
+    `<= MAX_CANVAS_OPS_PER_FRAME_PER_MOD` (`2048`) ops/frame/mod,
+    `<= MAX_CANVAS_UPLOAD_BYTES_PER_FRAME_PER_MOD` (`16 MiB`) uploaded/frame/mod,
+    `<= MAX_BLIT_PIXELS_BYTES` (`4 MiB`) per raw RGBA8 blit, bitmap text
+    `<= MAX_BITMAP_TEXT_LEN` (`256`) chars at scale `1..=8`, stroke thickness
+    `<= 64` px.
+  - Procedural triangle meshes: `<= MAX_PROCEDURAL_VERTICES` (`65_536`)
+    vertices, `<= MAX_PROCEDURAL_INDICES` (`196_608`) indices, with finite
+    bounds-checked attributes.
+  - Target bindings (HUD images, `.glb` mesh materials) snapshot and restore
+    original materials/images cleanly on unbind, destroy, or `OwnerRetired`.
+
+## 7. Pillar 5 (`net.localhost`, `net.http`): Opt-In External Bridge [design]
+
+*Maintainer decision (2026-12-15, #8110): `net.http` is allowed behind its
+capability token plus per-mod `allow_hosts` approval in `codemods.ini` that
+lapses whenever `allow_hosts` changes.*
+
+### Threat Model, Consent Flow & Preflight (§6)
+- **Off by default — two-layer opt-in:** Declaring `net.localhost` or `net.http`
+  and enabling a mod in Settings -> Code Mods does **not** grant network access.
+  Every mod must list exact `host:port` endpoints under `[network].allow_hosts`
+  in `codemod.toml` (wildcards, credentials, whitespace, and control characters
+  are rejected). In **Settings -> Code Mods**, enabled network mods display a
+  separate **`Network access`** row (`Off by default. Allowed hosts: ...`).
+  Turning it on opens a confirmation modal listing the exact `Network hosts`
+  string.
+- **Tamper-evident approval signature (`codemods.ini`):** Confirmed approvals
+  are saved under `[CodeModNetworkApproved]` in `codemods.ini` keyed by a
+  canonical signature of the mod's `[network].allow_hosts` list. If a mod
+  update adds, removes, or alters any entry in `allow_hosts`, the signature no
+  longer matches and network access automatically reverts to **Off** until the
+  player explicitly approves the updated host list.
+- **Cleartext-only transport notice:** The built-in worker supports plain
+  `http://` and `ws://` only (`https://` and `wss://` are rejected). Anything a
+  mod transmits over `net.http` to a public host travels unencrypted over the
+  network; mods must never send secrets or credentials over it.
+- **Strict preflight & per-target token separation:**
+  - `telemetry-broadcast` (loopback UDP) requires `net.localhost` at load time
+    and at runtime.
+  - HTTP and WebSocket functions (`http-request`, `ws-connect`, `ws-send`,
+    `ws-close`) require **at least one** of `net.localhost` or `net.http` at
+    load-time preflight (§6: importing `external-bridge` with neither fails the
+    load).
+  - At runtime, `net.localhost` permits loopback targets only (rejects LAN and
+    public hosts), and `net.http` permits public hosts only (rejects loopback
+    and all non-public ranges). A mod that needs both must declare both tokens.
+
+### Limits, Timeouts, Redirects & SSRF / DNS-Rebinding Guards
+- **Worker & payload limits (`crates/fnv-codemod/src/phase4c_bridge.rs`):**
+  - HTTP/1.1: URL `<= 2048` B, `<= 32` headers (names `<= 128` B ASCII token,
+    values `<= 4096` B with CR/LF/NUL rejected), request body `<= 1 MiB`,
+    response body `<= 4 MiB`, timeout clamped `250..=30_000` ms (default
+    `5_000` ms), `MAX_INFLIGHT_HTTP_PER_MOD = 8`. **Automatic 3xx redirects are
+    never followed** (the 3xx response is returned directly to the mod).
+  - WebSockets (`HandleKind::WebSocket`, `CleanupDomain::Gameplay`):
+    `MAX_OPEN_WS_PER_MOD = 4`, `MAX_WS_MESSAGE_BYTES = 256 KiB`,
+    `MAX_WS_OUTBOUND_QUEUE = 64`.
+  - Loopback UDP telemetry (`net.localhost` only): channel `<= 64` B, payload
+    `<= 8192` B, `MAX_TELEMETRY_PER_SEC_PER_MOD = 120`.
+- **Every resolved IP checked before connecting:** DNS resolution runs on the
+  background worker and validates **every** returned `SocketAddr` before
+  opening the TCP socket, preventing DNS-rebinding TOCTOU.
+- **Blocked IP ranges under `net.http` (`is_non_public_ip`):**
+  - **IPv4:** `0.0.0.0/8` ("this network"; routes to localhost on Linux),
+    `127.0.0.0/8` (loopback), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`
+    (RFC 1918 private LAN), `169.254.0.0/16` (link-local / cloud metadata),
+    `100.64.0.0/10` (RFC 6598 CGNAT), `192.0.0.0/24` (IETF protocol
+    assignments), `198.18.0.0/15` (benchmarking), `224.0.0.0/4` (multicast),
+    `240.0.0.0/4` (reserved), and `255.255.255.255` (broadcast).
+  - **IPv6:** `::1` (loopback), `::` (unspecified), `ff00::/8` (multicast),
+    `fc00::/7` (ULA), `fe80::/10` (link-local), `fec0::/10` (deprecated
+    site-local), `2001:db8::/32` (documentation), IPv4-mapped `::ffff:0:0/96`
+    when the embedded IPv4 is non-public, IPv4-compatible `::/96` when the
+    embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
+    `2002::/16`, NAT64 well-known `64:ff9b::/96` and local-use `64:ff9b:1::/48`,
+    and Teredo `2001::/32`.
+
+## 8. Pillar 6 (`world-builder-v04`, `world.build`): Streaming Worlds & `PlaceKey` Saves [design]
+
+### Capability, Handles & Limits
+- **Permission token:** `world.build` (`api = "0.4"`). Unlocks
+  `nvforever:api/world-builder-v04@0.4.0`.
+- **Owned handle kinds (`OwnedHandleRegistry`, `CleanupDomain::WorldBuilder`):**
+  - `HandleKind::Worldspace` (`MAX_WORLDSPACES_PER_MOD = 16`)
+  - `HandleKind::WorldCell` (`MAX_CELLS_PER_MOD = 256`, `<= 16` aliases/cell)
+  - `HandleKind::StaticChunk` (`MAX_STATIC_CHUNKS_PER_MOD = 512`)
+  - `HandleKind::Heightfield` (`MAX_HEIGHTFIELDS_PER_MOD = 128`, grid dim
+    `<= 129`, `<= 16_641` samples, `MAX_HEIGHTFIELD_COLLISION_BYTES_PER_MOD = 32 MiB`)
+  - `HandleKind::LightingVolume` (`MAX_LIGHTING_VOLUMES_PER_MOD = 128`)
+- **Collision-free synthetic Rapier collider windows (`engine/nvforever/src/codemod_world_builder.rs`):**
+  - Static chunk colliders: `V04_CHUNK_COLLIDER_BASE = 0xFE7F_F000` (2,048 slots: `0xFE7F_F000..0xFE7F_F800`)
+  - Heightfield colliders: `V04_HEIGHTFIELD_COLLIDER_BASE = 0xFE7F_F800` (1,024 slots: `0xFE7F_F800..0xFE7F_FC00`)
+  - Strictly above `0.3` sculpt colliders (`0xFE7F_E000..0xFE7F_F000`), below
+    `RIG_PROXY_COLLIDER_BASE` (`0xFE7F_FC00..0xFE7F_FE00`) and
+    `CODEMOD_RADIO_SYNTH_START` (`0xFE7F_FE00..0xFE80_0000`), and strictly below
+    `LAMBDA_BASE` (`0xFE80_0000`).
+- **Save-only `PlaceKey` persistence (no co-op sync in 0.4):**
+  - `PlaceKey` (`PLACE_KEY_WIRE_VERSION = 1`: `mod_id`, `world_key`,
+    `cell_key`, optional `chunk_key`) is read via `current-place()` and
+    persisted strictly in NVForever's own save under the reserved
+    `CodeModSaveState` record `__nvf_world_v04__` / `place_v1`.
+  - Co-op `PlaceKey` replication is **not** part of this feature; if added in
+    the future it will require its own negotiated `features/*.wire` entry in
+    `nvf-coop`.
+- **WIT surface (`world-builder-v04`):** `define-worldspace`, `define-cell`,
+  `register-static-chunk`, `register-heightfield`, `register-lighting-volume`,
+  `current-place`.
+
+## 9. Pillar 7 (`vfx-render-v04`): Prop Batches, Reflection Probes & Texture Caps [design]
+
+- **Permission tokens:**
+  - `spawn-static-batch`: `vfx.draw` (`HandleKind::StaticBatch`,
+    `CleanupDomain::Render`, `MAX_STATIC_BATCHES_PER_MOD = 128`,
+    `MAX_STATIC_BATCH_INSTANCES = 2048`).
+  - `register-reflection-probe`: `render.material`
+    (`HandleKind::ReflectionProbe`, `CleanupDomain::Render`,
+    `MAX_REFLECTION_PROBES_PER_MOD = 64`), wired into `reflection_sky`.
+  - `texture-capabilities`: allowed with any of `assets.preload`, `vfx.draw`,
+    or `render.material`; reports live GPU format support (`bc7`, `astc`,
+    `etc2`, `ktx2`, `dds`, `max-texture-dim`).
+- **glTF texture & DevTools extensions:** `codemod_gltf` adds bounded decoding
+  for uncompressed RGBA8 KTX2 (`R8G8B8A8_UNORM` / `R8G8B8A8_SRGB`, rejecting
+  supercompressed BasisU cleanly) and DDS images within `CodeModAssetBudget`;
+  `texture-capabilities().ktx2` reports `false` when BasisU GPU transcoding is
+  not present so mods never misdetect compressed KTX2 support. DevTools hot
+  reload integrates cleanly with `0.4` resources.
+
+## 10. Pillar 8 (`anim-ik-v04`): Rig NavGraph Locomotion & Joint Hit Proxies [design]
+
+- **Permission tokens:**
+  - `move-rig-to-navmesh`, `stop-rig-locomotion`: `anim.rig`. Drives skinned
+    `.glb` rigs along generation-tagged `NavGraph` paths with bounded replans
+    (`MAX_RIG_REPLANS = 16`).
+  - `attach-rig-proxy`: `anim.rig` or `combat.vats` (`HandleKind::RigHitProxy`,
+    `CleanupDomain::Animation`, `MAX_RIG_PROXIES_PER_MOD = 128`,
+    `MAX_RIG_PROXIES_PER_RIG = 16`). Attaches box/capsule hit proxies to rig
+    joints using synthetic Rapier collider IDs in
+    `RIG_PROXY_COLLIDER_BASE = 0xFE7F_FC00..0xFE7F_FE00` (512 slots), wired
+    into combat hit detection and (when `vats-part: true`) VATS weak-point
+    targeting.
+
+## 11. Pillar 9 (`dialogue.scene` / `dialogue-v04`): Modal Dialogue Scenes [design]
+
+- **Permission token:** `dialogue.scene` (`api = "0.4"`).
+  - Approval label: `"Opens custom modal dialogue scenes and choice wheels"`.
+  - Unlocks `nvforever:api/dialogue-v04@0.4.0`.
+- **Owned handle kind:** `HandleKind::DialogueScene` (`CleanupDomain::Dialogue`,
+  `MAX_DIALOGUE_SCENES_PER_MOD = 4`).
+- **Validation & UI bounds:** `<= MAX_DIALOGUE_LINES` (`16`) lines per stage
+  (`<= 1024` B each), `<= MAX_DIALOGUE_CHOICES` (`12`) choices per stage
+  (`<= 256` B label each), `list-layout` or `wheel-layout`, optional `0.3.1`
+  voice asset (`AnchoredDir`-confined `.ogg`/`.wav`) + actor lip-sync cue.
+- **Modal lease cleanup:** Opening a scene with `modal-input: true` acquires a
+  modal input lease; closing via choice selection, `close-dialogue-scene`,
+  `Esc` (when `allow-escape: true`), interruption, or `OwnerRetired` always
+  releases the lease cleanly and emits `events-v04::dialogue-closed`.
+- **WIT surface (`dialogue-v04`):** `open-dialogue-scene`,
+  `set-dialogue-stage`, `close-dialogue-scene`.
+
+## 12. `0.4` Gameplay Events (`events-v04`) & Luau Host [design]
 
 Gated by `events` (`api = "0.4"`). Mods subscribe/unsubscribe via
 `subscribe-v04` / `unsubscribe-v04` and receive deliveries on `on-event-v04`:
@@ -194,3 +367,12 @@ Gated by `events` (`api = "0.4"`). Mods subscribe/unsubscribe via
 - `vats-part-hit`, `vats-part-destroyed`
 - `cutscene-finished`
 - `prop-stage-changed`, `prop-fractured`
+- `net-http-response`, `net-ws-message`, `net-ws-closed`
+- `dialogue-choice`, `dialogue-closed`
+
+The bundled Luau script host (`crates/fnv-codemod/assets/luau_host.wasm`)
+implements all `0.1`–`0.3.1` modules (including `coop_net`) plus all non-motion
+`0.4` modules (`radio_audio`, `combat_vats`, `camera_cinematic`,
+`world_destruct`, `procedural_gfx`, `external_bridge`, `world_builder_v04`,
+`vfx_render_v04`, `anim_ik_v04`, `dialogue_v04`, `events_v04`). Motion-tier
+interfaces remain Wasm-only.

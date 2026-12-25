@@ -1,4 +1,5 @@
 //! Original source-shaped keyword/filter/trade consumers on own synthetic forms.
+use fnv_extender::traits::*;
 use crate::common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::{
@@ -108,7 +109,7 @@ fn target(g: &mut Game, key: &str) -> FormId {
     FormId(id)
 }
 fn game(f: &Fixture) -> Game<'_> {
-    let mut g = Game::new(
+    let mut g = fnv_extender::new_game(
         &f.data,
         World::new(&f.forms, &f.refs, Default::default()),
         GameConfig {
@@ -486,7 +487,7 @@ End)"#,
     let forms = FormStore::build(&lo, &schema);
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, FunctionTable::load(&path).unwrap(), &json, &refs);
-    let mut g3 = Game::new(
+    let mut g3 = fnv_extender::new_game(
         &data,
         World::new(&forms, &refs, Default::default()),
         GameConfig {
@@ -564,7 +565,7 @@ fn inventory_item_preactivation_dispatches_base_and_alt_with_veto_and_script_equ
         &json,
         &refs,
     );
-    let mut g = Game::new(
+    let mut g = fnv_extender::new_game(
         &data,
         World::new(&forms, &refs, Default::default()),
         GameConfig {

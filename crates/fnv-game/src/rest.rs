@@ -163,9 +163,17 @@ pub fn hostile_distance(world: &fnv_sim::World, indoors: bool) -> f32 {
 /// original has a refusal text for an owned bed (`sNoSleepInOwnedBed`) and no source read
 /// gives its rule (wait-menu.md §9). [hypothesis: the bed reference's own owner counts,
 /// as `IsOwner` reads it, not the cell's: an actor other than the player, or a faction
-/// the player is not in.]
-pub fn bed_owned_by_another(g: &mut Game, bed: FormId) -> Option<FormId> {
-    let owner = g.world.get(bed).ok()?.extra.owner?;
+/// the player is not in.] An owned bed refuses and one owned by the player's faction does
+/// not [observed: captures `o50g_bed_prompt_9607`, `o50m_bed_prompt_9607`, 2026-12-23,
+/// crime-karma.md §3.8].
+pub fn bed_owned_by_another(g: &Game, bed: FormId) -> Option<FormId> {
+    bed_owned_by_another_in(g, &g.world, bed)
+}
+
+/// [`bed_owned_by_another`] with the references' state of `world` (the engine keeps the
+/// world outside the game between script runs): the crosshair prompt over the bed.
+pub fn bed_owned_by_another_in(g: &Game, world: &fnv_sim::World<'_>, bed: FormId) -> Option<FormId> {
+    let owner = Game::ref_owner_in(world, bed)?;
     let mine = owner == FormId::PLAYER_BASE || crate::functions::actor::faction_rank(g, FormId::PLAYER_REF, owner) >= 0;
     (!mine).then_some(owner)
 }

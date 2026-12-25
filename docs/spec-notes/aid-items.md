@@ -376,6 +376,22 @@ Food:      fMagicSurvivalSkillBase + fMagicSurvivalSkillMult × Survival / 100  
   2026-11-01 the product was kept whole.
 - A new character (Medicine 15) heals 30 × 1.3 = 39 with a Stimpak, and 6 × 6 = 36 with
   the Hardcore one.
+- **An ingestible cast by a script (`CastImmediateOnSelf`) gets the potency and the perk
+  factors (§10) of a use** [observed: capture
+  `p50b_script_stimpak_9784`, save nvfgsout, Lonesome Road loaded, health 100 of 1000,
+  2026-12-24, #9784]. The health gained, the same in both of two rounds and there in full at
+  the first sample after:
+
+  | | Medicine 117 | Medicine 17 | Medicine 117, Better Healing |
+  |---|---|---|---|
+  | `EquipItem` of the Stimpak (a use) | 90 | 40 | 108 |
+  | `CastImmediateOnSelf` of the Stimpak | 90 | 40 | 108 |
+  | `CastImmediateOnSelf` of `NVDLC04AutoInjectStimpak` | 90 | 40 | 108 |
+
+  (`SetAV Medicine` 100 and 0 read 117 and 17 with this save's bonuses.) 90 to 40
+  is the potency factor's 3 to 1.34 (Medicine 100 and 17), the heal rounded down, so the
+  skill counts no further than 100. The cast makes no addiction roll [hypothesis: not tried in the original]. A spell cast that way keeps its
+  magnitudes [hypothesis].
 
 ## 5. Usage, addiction and withdrawal
 
@@ -703,8 +719,11 @@ Rules (`crates/fnv-game/src/needs.rs`):
 - Only the player has needs [design].
 - The HUD's words H20, FOD and SLP show each need's stage (hud.md §13; words
   [observed: hud.md §14.2]).
-- Not done: the refusal of a wait or sleep that would kill; the messages
-  `sDehydrationIncrease` and the like (the log says the stage instead).
+- A dehydration or sleep-deprivation stage changing shows the masters'
+  `sDehydrationIncrease` / `Decrease` / `NotSick` (and the `sSleepDeprevation…` set) in the
+  corner (`Game` need stages, `crates/fnv-game/src/needs.rs`; which change says which is a
+  hypothesis, observer check 194); the Disable Needs Messages tweak keeps them off.
+- Not done: the refusal of a wait or sleep that would kill.
 
 ## 12. Carry weight
 

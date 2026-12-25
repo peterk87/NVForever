@@ -519,6 +519,8 @@ pub const HOST_STAGES_DONE: usize = 32;
 ///   [design: `save::KeepSolo`]. Not saved.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct HostStory {
+    /// Host-evaluated markers by quest and slot.
+    pub targets: BTreeMap<(FormId, u32), crate::quest_targets::TargetCheck>,
     pub quests: BTreeMap<FormId, HostQuestState>,
     /// Script variables: (quest or placed reference, variable index) to value.
     pub vars: BTreeMap<(FormId, u16), fnv_script::vm::Value>,
@@ -694,6 +696,9 @@ pub struct Character {
     /// Notes and holotapes the character carries in its Pip-Boy.
     #[serde(skip_serializing_if = "BTreeSet::is_empty", default)]
     pub notes: BTreeSet<FormId>,
+    /// `PlayerState::note_order`.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub note_order: Vec<FormId>,
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub power_armor: bool,
     #[serde(skip_serializing_if = "crate::caravan::CaravanState::is_empty", default)]
@@ -729,6 +734,7 @@ impl Character {
             misc_stats: p.misc_stats.clone(),
             dead_count: p.dead_count.clone(),
             notes: p.notes.clone(),
+            note_order: p.note_order.clone(),
             power_armor: p.power_armor,
             caravan: p.caravan.clone(),
             character_id: p.character_id,
@@ -758,6 +764,7 @@ impl Character {
         p.misc_stats = self.misc_stats.clone();
         p.dead_count = self.dead_count.clone();
         p.notes = self.notes.clone();
+        p.note_order = self.note_order.clone();
         p.power_armor = self.power_armor;
         p.caravan = self.caravan.clone();
         p.character_id = self.character_id;
@@ -854,6 +861,15 @@ pub fn checked(mut players: Vec<CoopPlayer>) -> Result<Vec<CoopPlayer>, CoopErro
     Ok(players)
 }
 
+/// Engine-only player puppets, by seat, on guests.
+pub const PUPPET_BASE: u32 = 0xFE00_C000;
+pub const PUPPET_COUNT: u32 = 0x100;
+
+/// The local player, a host stand-in, or a guest's puppet.
+pub fn is_player_actor(id: u32, stand_in: bool) -> bool {
+    id == FormId::PLAYER_REF.0 || stand_in || (PUPPET_BASE..PUPPET_BASE + PUPPET_COUNT).contains(&id)
+}
+
 impl Game<'_> {
     /// On a guest: the host's quest view is `new` now (nvforever `coop`). The quest it
     /// showed before keeps its objectives, for that quest's page once it ended.
@@ -926,7 +942,7 @@ impl Game<'_> {
             }
         }
         let dead = reads.dead.iter().map(|b| (*b, self.dead_count(*b))).collect();
-        HostStory { quests, vars, dead }
+        HostStory { quests, vars, dead, ..HostStory::default() }
     }
 
     /// A guest's: the host's story for a script running as `inst`, when it reads the
@@ -1095,6 +1111,42 @@ impl Game<'_> {
         self.coop_actors.contains_key(&r)
     }
 
+    pub(crate) fn living_players(&self) -> impl Iterator<Item = FormId> + '_ {
+        std::iter::once(FormId::PLAYER_REF)
+            .chain(self.coop_actors.keys().copied().filter(move |&r| self.present(r)))
+            .filter(move |&r| !self.is_dead(r))
+    }
+
+    pub fn is_coop_player(&self, r: FormId) -> bool {
+        is_player_actor(r.0, self.is_coop_actor(r))
+    }
+
+    pub fn is_coop_companion(&self, r: FormId) -> bool {
+        if self.coop_guest {
+            return self.coop_hit_companions.contains(&r);
+        }
+        self.is_teammate(r) || self.coop_led(r) || self.extra.get(&r)
+            .filter(|e| !e.dead)
+            .and_then(|e| self.package_def(&e.current_package?))
+            .is_some_and(|d| {
+                use crate::package::PackageType;
+                matches!(d.ty, PackageType::Follow | PackageType::Accompany)
+                    && self.package_target(r, d).is_some_and(|t| t != r && self.is_coop_player(t))
+            })
+    }
+
+    /// The host uses its current roles; a guest uses the host's roster.
+    pub fn coop_blocks_hit(&self, by: Option<FormId>, target: FormId) -> bool {
+        self.coop_no_friendly_fire && self.coop_friendly_hit(by, target)
+    }
+
+    pub fn coop_friendly_hit(&self, by: Option<FormId>, target: FormId) -> bool {
+        let Some(by) = by.filter(|&by| by != target) else { return false };
+        let player = self.is_coop_player(by);
+        let on_player = self.is_coop_player(target);
+        (player && (on_player || self.is_coop_companion(target))) || (on_player && self.is_coop_companion(by))
+    }
+
     /// `r`, or the player for another player's actor: whom the world's actors take it
     /// for in friendship and enmity [design: the players are one side].
     pub fn as_player(&self, r: FormId) -> FormId {
@@ -1220,11 +1272,11 @@ impl Game<'_> {
         let (icon, seconds) = (def.icon, def.display_seconds);
         let text = self.expand_codes(&text);
         self.emit(crate::trace::EventKind::MessageShown { message: m, text: Some(text.clone()), buttons: Vec::new(), hidden: Vec::new() });
-        let icon = match icon.and_then(|i| crate::nvse::record_value(self, i, "ICON", "")) {
+        let icon = match icon.and_then(|i| crate::live_reads::record_value(self, i, "ICON", "")) {
             Some(fnv_script::vm::XVal::Str(p)) => p,
             _ => String::new(),
         };
-        self.queue_corner_message(&text, &icon, seconds.map_or(crate::nvse_hud::CORNER_SECONDS, f64::from));
+        (crate::ext_calls::EXTENDER.queue_corner_message)(self, &text, &icon, seconds.map_or(crate::ext_state::nvse_hud::CORNER_SECONDS, f64::from));
         true
     }
 

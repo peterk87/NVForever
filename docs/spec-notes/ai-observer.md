@@ -534,7 +534,7 @@ only. What was added, with its sources:
   `SetNativeEventHandler` / `RemoveNativeEventHandler` [documented: xNVSE 6.4.9
   PluginAPI.h, `NVSEEventManagerInterface`, function pointers from its start]). xNVSE
   calls a native handler with a null reference and an array of the event's two
-  arguments, first and second [documented: xNVSE 6.4.9 EventManager.cpp]; the events and
+  arguments, first and second [hypothesis: xnvse-capture.md §1]; the events and
   what their arguments are come from the wiki [documented: GECK wiki NVSE Event
   Handling: OnHit target and attacker, before the damage; OnHitWith target and weapon;
   OnDeath killed and killer; OnMurder; OnStartCombat target and starter; OnCombatEnd;
@@ -542,13 +542,13 @@ only. What was added, with its sources:
   reference; OnActorEquip / Unequip; OnMagicEffectHit target and effect; OnLoad;
   SayToDone speaker and info; OnTriggerEnter]. For each event heard the plugin at once
   runs a probe function on the two arguments (`CallFunction` passes forms as pointers
-  [documented: xNVSE FunctionScripts.cpp, `InternalFunctionCaller::PopulateArgs`]); the
+  [hypothesis: xnvse-capture.md §1]); the
   probe (`observe.event_probe`) returns both FormIDs, GameDaysPassed, GameHour and, for a
   first argument that is an actor (IsFormValid, IsReference, IsActor), its Health,
   GetKnockedState and GetDead. Output `{"kind": "event", step, n, name, value}`; events
   heard while a probe ran (one setting off another) are counted as `events_lost`. xNVSE
   drops an OnHit or OnHitWith with the same pair as the one before it in the same frame
-  [documented: EventManager.cpp, HandleGameEvent; its `Tick` clears the pair]. The
+  [hypothesis: xnvse-capture.md §1; not checked by a capture]. The
   timeline (`report`) lists them as `game_events` with Editor IDs.
 - **Timed scene actions** (campaign key `timed`): a statement or a short script run once
   at a set sample (a hook with `once`, plugin version 9), once a condition has held for
@@ -769,3 +769,80 @@ in a game on either side with this**: the first is `silver_rush_intro` (two sess
 alone and with Boone hired; the Van Graff thugs, the customer and Jean-Baptiste tracked,
 quest VMS29a's stage sampled). Its Editor IDs are taken from the issues' text (#2520,
 #5127, #5514, #7212) and must be checked against the data on the first run.
+
+## 17. A state made by script, the same way in both games (#8767, 2026-12-19)
+
+A comparison starts from a save, and until now every such save was made by hand. A
+state file (`fnv.state/1`, `tools/capture/state_job.py`) names a base save and lists what
+to set on top of it; one job is written from it (reads labelled `before`, the statements,
+a wait, the same reads labelled `after`) and that job runs unchanged in the original and
+in NVForever (§16). Our design [design]; nothing in this section is a fact about the
+original until the job has run there.
+
+**We do not write a `.fos`.** `fnv_save::fos` reads saves and keeps what it does not
+decode as raw bytes; a writer would have to fill change records whose fields are not
+decoded, which the charter forbids guessing. The original writes the save itself: when
+the state names `save_as`, the original's run ends with the console line `save <name>`
+(capture_run's `--quit-console`). A save made that way at the end of an unattended run
+was loaded again by a later run on 2026-10-26 ([ext-save §7](ext-save.md)) [observed].
+The save goes into the original's own saves folder, which the owner cleared for one
+named probe save on 2026-10-26 (owner-review); a state without `save_as` saves nothing,
+and each name a state file saves under is the owner's choice.
+
+**Entries** (`set`), each a statement and the read that checks it. The functions are the
+game's own, by their names [documented: script-functions-catalogue.md]; forms are named
+once in the job's `forms` and used as `@name`, because Editor IDs do not compile in the
+running game (xnvse-capture.md):
+
+| `kind` | Statement | Read (expected) |
+|---|---|---|
+| `stage` | `SetStage q n` | `GetStageDone q n` (1) |
+| `quest` | `StartQuest q` / `StopQuest q` | `GetQuestRunning q` |
+| `objective` | `SetObjectiveDisplayed q i f`, `SetObjectiveCompleted q i f` | `GetObjectiveDisplayed`, `GetObjectiveCompleted` |
+| `global` | console `set N to v` | `N` |
+| `add_item` | `AddItem i n 1` / `RemoveItem i n 1` | `GetItemCount i` (compared, no expected value) |
+| `equip` | `EquipItem i` | `GetEquipped i` (1) |
+| `actor_value` | `SetAV name v` | `GetAV name` |
+| `enabled` | `Enable` / `Disable` | `GetDisabled` |
+| `move` | `MoveTo marker` | `GetDistance marker` (0, within 96 units) |
+| `faction_rank` | `SetFactionRank f n` | `GetFactionRank f` |
+| `script` | any statements in the short form | the reads it lists |
+| `console`, `frames` | a console line, a wait | none |
+
+`expect` lists reads with nothing set: what a campaign takes for granted about its save
+(`tools/capture/states/silver_rush_before.state.json`: Birds of a Feather not begun, the
+scene's actors alive and enabled).
+
+**`SetStage` runs the stage.** Both games run the stage's result script, as a player
+reaching it would. That differs from NVForever's `given` entries for a save
+(`fnv_game::runner::Given::Quest`), which mark stages done and replay only doors and
+enable states. A state made here is therefore "the base save plus these calls", not
+"a save in which these stages are done"; what the stage scripts did is part of what the
+reads compare.
+
+**`compare`** puts the two outputs side by side, read by read:
+
+| Verdict | Meaning | Fails |
+|---|---|---|
+| same | both games answer alike after the statements | no |
+| same, from different starts | alike after, but the `before` reads differed: the base state was not carried over alike | no |
+| different | the games disagree | yes |
+| not set by script | the original itself does not reach the expected value: the statement does not do it | no |
+| no answer in the original / in ours | the read failed (a function missing, a script that did not compile) | yes |
+
+**What scripts cannot set** (so a prepared state is never more than the list) [hypothesis
+until a run shows otherwise]: which dialogue lines were said (only as far as a quest
+variable or stage records it), an actor's package progress and where it is on a walk,
+detection and combat state, and whatever the engine keeps without a script function.
+Scenes that depend on those still need a save made by playing.
+
+**Three starts in NVForever** for one campaign, which should agree with each other and
+with the original: the base save with the state's statements run first
+(`observe_ours.py … --save base.fos --prepare x.state.json`), the save the original
+wrote from that state (`--save made.fos`, read through `ext_save`), and for the reads
+alone `state_job.py ours … --verify-only`. The first against the second is a check of
+our reading of saves that needs no scene.
+
+Checked so far [observed in our tests only]: `crates/fnv-game/tests/observe_job.rs` runs a
+generated state job on the synthetic plugin and reads back every value set. Not yet run
+in a game on either side.

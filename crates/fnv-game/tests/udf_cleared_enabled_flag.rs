@@ -206,6 +206,15 @@ fn build_plugin_bytes(table: &FunctionTable) -> Vec<u8> {
     .concat();
 
     let scripts = [
+        compiled_scpt(
+            table,
+            &env,
+            0x85A,
+            "SwitchableUdf",
+            1,
+            "scn SwitchableUdf\nBegin Function {}\n  SetFunctionValue 42\nEnd\n",
+            false,
+        ),
         // Compiled SCDA only (no SCTX), SCHR.flags == 0: proves compiled bytecode path works without source_compile.
         compiled_scpt(
             table,
@@ -420,7 +429,7 @@ fn fixture() -> Fixture {
 }
 
 fn game(f: &Fixture) -> Game<'_> {
-    let mut g = Game::new(
+    let mut g = fnv_extender::new_game(
         &f.data,
         World::new(&f.forms, &f.refs, SimConfig::default()),
         GameConfig { strict: true, ..Default::default() },
@@ -600,4 +609,16 @@ fn build_and_build_the_long_way_agree_on_flags_zero_udfs() {
     let fast = GameData::build(&lo, &schema, table.clone(), &fn_json, &refs);
     let slow = GameData::build_the_long_way(&lo, &schema, table, &fn_json, &refs);
     assert_eq!(digest::lines(&fast), digest::lines(&slow));
+}
+
+#[test]
+fn disabling_a_function_suppresses_calls_until_reenabled() {
+    let f = fixture();
+    let mut g = game(&f);
+    let call = "SetFunctionValue (Call SwitchableUdf)";
+    assert_eq!(query(&mut g, call), XVal::Num(42.0));
+    query(&mut g, "SetScriptDisabled SwitchableUdf 1");
+    assert_eq!(query(&mut g, call), XVal::Num(0.0));
+    query(&mut g, "SetScriptDisabled SwitchableUdf 0");
+    assert_eq!(query(&mut g, call), XVal::Num(42.0));
 }

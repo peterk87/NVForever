@@ -49,7 +49,7 @@ fn with_furniture(exterior: bool, placed: &[PlacedRef], test: impl FnOnce(&Game,
         &serde_json::from_slice(&std::fs::read(&functions).unwrap()).unwrap(), &refs);
     data.furniture.extend([(CHAIR, furniture::SIT), (BED, furniture::SLEEP)]);
     let forms = FormStore::default();
-    test(&Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig::default()), space);
+    test(&fnv_extender::new_game(&data, World::new(&forms, &refs, Default::default()), GameConfig::default()), space);
 }
 
 fn package(ty: PackageType, kind: LocationKind, radius: i32) -> PackageDef {

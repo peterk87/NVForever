@@ -98,6 +98,31 @@ use bevy::math::{Affine3A, Quat, Vec3};
 /// (matched without regard to case).
 pub const SIGHTING_NODES: [&str; 2] = ["##SightingNode", "SightingNode"];
 
+/// [design] Choose the existing pose solver's anchor. A custom scope can
+/// request alignment independently of the optional iron-sights setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Alignment {
+    None,
+    Node,
+    Lens,
+}
+
+pub(crate) fn alignment(
+    true_sights: bool,
+    has_node: bool,
+    has_lens: bool,
+    native_lens: bool,
+    custom_scope: bool,
+) -> Alignment {
+    if (native_lens || custom_scope) && has_lens {
+        Alignment::Lens
+    } else if has_node && (true_sights || custom_scope) {
+        Alignment::Node
+    } else {
+        Alignment::None
+    }
+}
+
 /// Seconds for the gun to come up onto the eye [design: a little slower than the zoom].
 pub const SIGHTS_IN_SECONDS: f32 = 0.35;
 /// Seconds for the gun to go back down when Block is let go [design].
@@ -223,6 +248,18 @@ pub fn to_line_up(held: &mut Option<Aim>, now: Aim, clip_moves: bool) -> Aim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_scope_prefers_measured_glass_then_a_live_node() {
+        use Alignment::{Lens, Node, None};
+        assert_eq!(alignment(false, true, false, false, true), Node);
+        assert_eq!(alignment(false, true, true, false, true), Lens);
+        assert_eq!(alignment(false, false, true, false, true), Lens);
+        assert_eq!(alignment(true, false, false, false, true), None);
+        assert_eq!(alignment(false, true, true, true, true), Lens);
+        assert_eq!(alignment(false, true, true, false, false), None);
+        assert_eq!(alignment(true, true, true, false, false), Node);
+    }
 
     #[test]
     fn the_full_correction_puts_the_sights_on_the_eye_along_the_view() {

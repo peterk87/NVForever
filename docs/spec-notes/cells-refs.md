@@ -266,7 +266,7 @@ forbids toggling the ladder; individual misses or other prompts are diagnostic.
 [design, #2528] Actual feet remain logged rather than assuming z5101;
 the supplied run settled spot 3 below the deck, as recorded above.
 
-[design: `activate.rs::find_target`, `fnv-game/src/nvse_other.rs`]
+[design: `activate.rs::find_target`, `fnv-extender/src/nvse_other.rs`]
 `GetCrosshairRef` is populated from the first collision candidate before the
 16-unit exception and render-bounds choice, so it may differ from the actual
 activation target. [documented: offline GECK wiki GetCrosshairRef,

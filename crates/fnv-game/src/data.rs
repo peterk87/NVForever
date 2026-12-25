@@ -1135,13 +1135,20 @@ struct GameDataRuntimeOverlay {
     template_base: FormMap<u32>,
     leveled_actor_injections: FormMap<Vec<(u64, FormId, u16, u16)>>,
     recipes: FormMap<crate::crafting::RecipeDef>,
+    /// The perks code mods registered (`content.define`'s `define-perk`), by FormID.
+    /// A definition lives as long as the game's data does, so a reader holds it as it
+    /// holds a plugin's ([`GameData::perk`]).
+    perks: HashMap<FormId, &'static PerkDef>,
+    /// Every definition [`Self::perks`] has held: a perk registered again with the same
+    /// values (each game session) takes its entry here and nothing new is kept.
+    perk_pool: Vec<&'static PerkDef>,
 }
 
 pub struct GameData {
     pub table: FunctionTable,
     pub param_types: ParamTypes,
-    pub(crate) itr_cover_source: crate::itr_cover::CoverMeshSource,
-    pub(crate) itr_cover_meshes: std::sync::OnceLock<crate::itr_cover::CoverMeshes>,
+    pub itr_cover_source: crate::itr_cover::CoverMeshSource,
+    pub itr_cover_meshes: std::sync::OnceLock<crate::itr_cover::CoverMeshes>,
     pub load_order: Vec<String>,
     /// The plugins (load-order indices) that hold each form more than one plugin
     /// defines or overrides, in load order (LU's GetFormMods, [`GameData::form_plugins`]).
@@ -3057,8 +3064,17 @@ impl GameData {
         None
     }
 
+    /// The form with this Editor ID: a plugin's, else one a code mod registered under it
+    /// (`content.define`: the form's key), so a plugin's name is never taken over.
     pub fn by_edid(&self, edid: &str) -> Option<FormId> {
-        self.edids.get(&edid.to_ascii_lowercase()).copied()
+        let key = edid.to_ascii_lowercase();
+        if let Some(&id) = self.edids.get(&key) {
+            return Some(id);
+        }
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.runtime_overlay.read().ok().and_then(|ov| ov.edids.get(&key).copied());
+        }
+        None
     }
 
     /// The AVIF record of a S.P.E.C.I.A.L. or skill code. The masters' AVIF FormIDs run
@@ -3182,6 +3198,58 @@ impl GameData {
         self.actors.get(&base).filter(|d| d.template.is_none())
     }
 
+    /// A perk's definition: a code mod's registered perk (`content.define`), else the
+    /// plugins' PERK record. Read perks through this, not `perks`, which holds the
+    /// plugins' only.
+    pub fn perk(&self, id: FormId) -> Option<&PerkDef> {
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                if let Some(&p) = ov.perks.get(&id) {
+                    return Some(p);
+                }
+            }
+        }
+        self.perks.get(&id)
+    }
+
+    /// Whether `id` is a perk: a plugin's, or one a code mod registered.
+    pub fn is_perk(&self, id: FormId) -> bool {
+        self.perk(id).is_some()
+    }
+
+    /// Every perk's FormID: the plugins', then the ones code mods registered (in FormID
+    /// order, so a list made from them does not change from run to run).
+    pub fn perk_ids(&self) -> Vec<FormId> {
+        let mut ids: Vec<FormId> = self.perks.keys().copied().collect();
+        if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Ok(ov) = self.runtime_overlay.read() {
+                let mut extra: Vec<FormId> = ov.perks.keys().copied().filter(|id| !self.perks.contains_key(id)).collect();
+                extra.sort_unstable_by_key(|f| f.0);
+                ids.extend(extra);
+            }
+        }
+        ids
+    }
+
+    /// Register (or replace) a code mod's perk, so the engine treats it as any PERK:
+    /// the level-up list, the Pip-Boy, the perk functions. The form's signature, Editor
+    /// ID and name go through [`Self::upsert_runtime_form_meta`];
+    /// [`Self::remove_runtime_form_meta`] takes the perk away again.
+    pub fn upsert_runtime_perk(&self, id: FormId, def: PerkDef) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            let kept = match ov.perk_pool.iter().find(|p| ***p == def) {
+                Some(&p) => p,
+                None => {
+                    let p: &'static PerkDef = Box::leak(Box::new(def));
+                    ov.perk_pool.push(p);
+                    p
+                }
+            };
+            ov.perks.insert(id, kept);
+            self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     /// Look up a runtime-only actor definition from the Code Mods 0.2 overlay.
     pub(crate) fn runtime_overlay_actor(&self, id: FormId) -> Option<ActorDef> {
         if self.has_runtime_overlay.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3269,10 +3337,12 @@ impl GameData {
                 self.bump_runtime_actor_rev();
             }
             ov.template_base.remove(&id);
+            ov.perks.remove(&id);
             ov.edids.retain(|_, v| *v != id);
             let active = !ov.sigs.is_empty()
                 || !ov.actors.is_empty()
                 || !ov.leveled_actor_injections.is_empty()
+                || !ov.perks.is_empty()
                 || !ov.recipes.is_empty();
             self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
         }
@@ -3306,6 +3376,7 @@ impl GameData {
             let active = !ov.sigs.is_empty()
                 || !ov.actors.is_empty()
                 || !ov.leveled_actor_injections.is_empty()
+                || !ov.perks.is_empty()
                 || !ov.recipes.is_empty();
             self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
         }
@@ -3326,6 +3397,7 @@ impl GameData {
             let active = !ov.sigs.is_empty()
                 || !ov.actors.is_empty()
                 || !ov.leveled_actor_injections.is_empty()
+                || !ov.perks.is_empty()
                 || !ov.recipes.is_empty();
             self.has_runtime_overlay.store(active, std::sync::atomic::Ordering::Release);
         }

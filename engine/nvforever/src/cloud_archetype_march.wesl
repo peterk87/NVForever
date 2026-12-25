@@ -127,6 +127,18 @@ struct ArchCloudSample {
     hit_distance: f32,
 }
 
+// The air's terms the clouds read (physical_aerial.rs `PhysicalAerialUniform` air_haze, air_beam
+// and air_sun, filled by physical_aerial/medium.rs `CloudAir`, #6469), handed in by
+// medium_trace.wesl: `haze` rgb the colour far clouds fade toward (before the preset's grade),
+// w the sunbeams' Henyey-Greenstein g; `beam` x the beams' air's extinction per game unit at the
+// eye, y its scale height (game units), z the optical depth cap, w the phase cap; `sun` rgb the
+// beams' light when w > 0.5, else the clouds' own sun colour (`vc_arch.sun_color`).
+struct ArchAir {
+    haze: vec4<f32>,
+    beam: vec4<f32>,
+    sun: vec4<f32>,
+}
+
 @group(2) @binding(0) var<uniform> vc_arch: CloudArchetypeUniform;
 @group(2) @binding(1) var vc_archetypes: texture_2d_array<f32>;
 @group(2) @binding(2) var vc_height_lut: texture_2d<f32>;
@@ -161,8 +173,10 @@ fn arch_sky_grade(rgb: vec3<f32>, sky_preset: vec2<f32>) -> vec3<f32> {
     return max(vec3<f32>(luma) + (rgb - vec3<f32>(luma)) * sky_preset.y, vec3<f32>(0.0)) * sky_preset.x;
 }
 
-fn nvf_archetype_horizon_colour(sky_preset: vec2<f32>) -> vec3<f32> {
-    return arch_sky_grade(vc_arch.sky_horizon.rgb, sky_preset);
+// The colour far clouds fade toward (`air.haze`), graded by the preset as the sky's light from
+// above is: the mirror's far clouds blend into it (medium_trace.wesl `medium_apply_aerial`).
+fn nvf_archetype_air_haze(air: ArchAir, sky_preset: vec2<f32>) -> vec3<f32> {
+    return arch_sky_grade(air.haze.rgb, sky_preset);
 }
 
 // LAB deckfog (lab20.w; 0 off): how far the clouds' aerial perspective (medium_trace.wesl
@@ -2127,6 +2141,7 @@ fn nvf_trace_archetype_clouds(
     dither: f32,
     noise_sampler: sampler,
     sky_preset: vec2<f32>,
+    air: ArchAir,
 ) -> ArchCloudSample {
     arch_sky_upper = arch_sky_grade(vc_arch.sky_upper.rgb, sky_preset);
     arch_sky_horizon = arch_sky_grade(vc_arch.sky_horizon.rgb, sky_preset);
@@ -2293,16 +2308,17 @@ fn nvf_trace_archetype_clouds(
     var out_trans = clamp(trans, 0.0, 1.0);
     var out_hit = hit_dist;
     if vc_arch.lab8.w > 0.001 && out_hit > 0.0 && out_trans < 0.999 {
-        // Optional distant horizon haze lift (farhaze) toward horizon sky colour on far clouds.
+        // Optional distant horizon haze lift (farhaze) toward the air's haze colour on far clouds.
         let far_t = smoothstep(160000.0, 460000.0, out_hit) * clamp(vc_arch.lab8.w, 0.0, 0.85);
-        let haze_col = arch_sky_horizon * (1.0 - out_trans);
+        let haze_col = nvf_archetype_air_haze(air, sky_preset) * (1.0 - out_trans);
         out_col = mix(out_col, haze_col, far_t);
     }
 
     // Distant cloud-occluded god rays / crepuscular sunbeams in the hazy air beneath broken and
     // overcast cloud gaps (Bauer 2019 slides 62-63): 8 cheap 2D shadow-field taps along the view
     // ray below the cloud deck, strictly gated on cloud cover and sunward Mie forward scatter so
-    // clear skies and anti-solar vistas stay completely untouched.
+    // clear skies and anti-solar vistas stay completely untouched. The air's extinction, scale
+    // height, caps, phase g and light come from the air's description (`air`).
     let cover_gate = smoothstep(0.26, 0.58, vc_arch.map_xform.w)
         * smoothstep(0.12, 0.52, 1.0 - vc_arch.weights.x * 0.80);
     let elev_env = smoothstep(-0.02, 0.04, dir.y) * smoothstep(0.74, 0.14, dir.y);
@@ -2323,7 +2339,7 @@ fn nvf_trace_archetype_clouds(
                 let dy_cloud = max(vc_arch.domain.x - pk.y, 0.0);
                 if dy_cloud > 10.0 {
                     let h_cam = max(pk.y - origin.y, 0.0);
-                    let rho = exp(-h_cam / 28000.0);
+                    let rho = exp(-h_cam / air.beam.y);
                     let hit_xz = pk.xz + ldir.xz * min(dy_cloud * inv_ly, 260000.0);
                     let sh_uv = hit_xz * vc_arch.map_xform.z + vc_arch.map_xform.xy;
                     let tau_c = textureSampleLevel(vc_shadow_field, vc_repeat_sampler, sh_uv, 0.0).r;
@@ -2334,11 +2350,12 @@ fn nvf_trace_archetype_clouds(
             }
             if rho_sum > 1e-4 {
                 let lit_frac = vis_sum / rho_sum;
-                let ray_tau = clamp((rho_sum / 8.0) * air_span * 1.15e-6 * cover_gate * elev_env, 0.0, 0.14);
+                let ray_tau = clamp((rho_sum / 8.0) * air_span * air.beam.x * cover_gate * elev_env, 0.0, air.beam.z);
                 let t_air = exp(-ray_tau);
-                let phase_ray = min(arch_hg(cos_t, 0.72), 9.0) * smoothstep(0.10, 0.55, cos_t);
+                let phase_ray = min(arch_hg(cos_t, air.haze.w), air.beam.w) * smoothstep(0.10, 0.55, cos_t);
                 let beam_scale = mix(0.28, 1.0, smoothstep(0.02, 0.25, vc_arch.light_dir.w)) * sun_above;
-                let l_air = vc_arch.sun_color.rgb * (phase_ray * lit_frac * (1.0 - t_air) * 1.15 * beam_scale);
+                let beam_sun = select(vc_arch.sun_color.rgb, air.sun.rgb, air.sun.w > 0.5);
+                let l_air = beam_sun * (phase_ray * lit_frac * (1.0 - t_air) * 1.15 * beam_scale);
                 out_col = l_air + t_air * out_col;
                 out_trans = t_air * out_trans;
                 if out_hit < 0.0 && (1.0 - out_trans) > 1e-4 {

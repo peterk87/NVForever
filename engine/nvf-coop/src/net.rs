@@ -64,6 +64,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::acts::{self, Act, Receiver as ActsReceiver, Who};
 use crate::guard::{FormCheck, Guard, Kind, Rate, Reason, Rule, Stats, Verdict};
 use crate::item_use::{self, ItemUse, Receiver as ItemUseReceiver, Sender as ItemUseSender};
 use crate::rel::{Frame, Reliable, ITEM_MAX, PACKET_BUDGET};
@@ -74,7 +75,11 @@ pub use crate::repl::ActorPose;
 use crate::repl::{ACTORS_PER_PACKET, ACTOR_BYTES};
 
 mod features;
-pub use features::{Mismatch, Offer};
+pub use features::{feature_name, Mismatch, Offer};
+mod join_diag;
+pub use join_diag::DiagPacket;
+
+const DIAG_RETRY_EVERY: Duration = Duration::from_millis(200);
 
 /// Stable negotiated family, disjoint from every NVCO + byte header [design].
 pub const MAGIC: [u8; 5] = *b"NVFCO";
@@ -171,6 +176,9 @@ pub const EVENTS_MAX: usize = 4096;
 pub const VOICE_EVENTS_MAX: usize = 256;
 /// Optional item-use events waiting for the game at most; the oldest are dropped first [design].
 pub const ITEM_USE_EVENTS_MAX: usize = 64;
+/// Packets of acts ([`crate::acts`]) waiting for the game at most; the oldest are dropped
+/// first [design].
+pub const ACTS_EVENTS_MAX: usize = 64;
 
 /// Where a player is: an interior cell, or a worldspace (exterior), by FormID in the
 /// game's load order. Both games must run the same load order for the IDs to agree.
@@ -787,11 +795,16 @@ pub enum Msg {
     /// One frame of proximity voice ([`crate::voice`]), unreliable: a guest's to the host,
     /// and from it to the other players. Sent once, never resent.
     Voice(VoiceFrame),
+    /// Optional pre-join diagnostics ([`features::JOIN_DIAG`]).
+    JoinDiag(DiagPacket),
     /// Unreliable code-mod channel datagram (`crate::codemod_net`).
     CodemodUnreliable { payload: Vec<u8> },
     /// One animated item-use event ([`crate::item_use`]), optional kind-32 lane: a guest's
     /// to the host, and from it to the other guests that negotiated the lane.
     ItemUse(ItemUse),
+    /// What some actors did ([`crate::acts`]), optional kind-32 lane: the host's NPCs' to
+    /// each guest near them, and a player's to every other player.
+    Acts(Vec<Act>),
 }
 
 impl Msg {
@@ -823,8 +836,10 @@ impl Msg {
             Msg::ReviveAnswer { .. } => Kind::ReviveAnswer,
             Msg::Actors { .. } => Kind::Actors,
             Msg::Voice(_) => Kind::Voice,
+            Msg::JoinDiag(_) => Kind::JoinDiag,
             Msg::CodemodUnreliable { .. } => Kind::CodemodUnreliable,
             Msg::ItemUse(_) => Kind::ItemUse,
+            Msg::Acts(_) => Kind::Acts,
         }
     }
 }
@@ -837,6 +852,8 @@ pub enum Event {
     /// The host had no free slot (guests only).
     Refused,
     Incompatible(Mismatch),
+    /// Pre-join version or load-order mismatch reported via [`features::JOIN_DIAG`] (guests only).
+    JoinRejected(crate::join_error::JoinError),
     /// A peer joined (`name` is empty when only its state has been seen).
     Joined { id: u8, name: String },
     State { id: u8, state: PlayerState },
@@ -869,9 +886,8 @@ pub enum Event {
     /// a new stream from the host on a guest, id 0): what was sent on it before may be
     /// lost, so the layer above sends its whole state again.
     RelReset { id: u8 },
-    /// Guest `id`'s game started again (the host's: a Hello with a new token at the guest's
-    /// address, within the grace): its counters start over. A known token coming back
-    /// (the host was silent a while) is not this: nothing of its was lost.
+    /// The host recognized a new run for guest `id` by a new token or a local
+    /// port handoff. The guest's counters start over.
     Restarted { id: u8 },
     /// Some of the host's NPCs, as it draws them (guests only).
     Npcs(Vec<NpcState>),
@@ -922,6 +938,9 @@ pub enum Event {
     /// optional lane. On the host, a guest's reaches the other guests only through
     /// [`Session::relay_item_use`].
     ItemUse(ItemUse),
+    /// What some actors did, each act taken once: from the host (`from` 0), or on the host
+    /// from guest `from`, whose own player's they are (the other guests have been told).
+    Acts { from: u8, acts: Vec<Act> },
 }
 
 impl Event {
@@ -931,8 +950,8 @@ impl Event {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
             Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
-            Event::Incompatible(_) | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
-            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) => None,
+            Event::Incompatible(_) | Event::JoinRejected(_) | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
+            Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::Acts { .. } => None,
         }
     }
 
@@ -1077,6 +1096,14 @@ struct WorldWire {
     heard_actors: Option<u32>,
 }
 
+/// A profile belongs to one provisional slot. A restart discards its pages and retry timer together.
+struct PendingWelcome {
+    given: u8,
+    same_slot: bool,
+    requested: Instant,
+    assembler: Option<join_diag::ProfileAssembler>,
+}
+
 /// One side of the link, ticked by [`Link`]'s thread (or by hand in tests).
 pub struct Session {
     offer: Offer,
@@ -1115,9 +1142,18 @@ pub struct Session {
     /// The voice lane: the local frames' numbers and the order check on those heard.
     voice_out: VoiceSender,
     voice_in: VoiceReceiver,
+    /// Optional pre-join build + plugin profile (`features::JOIN_DIAG`).
+    local_profile: crate::join_error::JoinProfile,
+    verify_host_profile: bool,
+    host_build: Option<String>,
+    pending_welcome: Option<PendingWelcome>,
+    diag_serial: u32,
+    diag_pages: Vec<DiagPacket>,
     /// The optional item-use lane: local event numbers and duplicate/order check on heard ones.
     item_use_out: ItemUseSender,
     item_use_in: ItemUseReceiver,
+    /// The optional lane of acts: each act heard is taken once.
+    acts_in: ActsReceiver,
 }
 
 impl Session {
@@ -1175,8 +1211,15 @@ impl Session {
             started: Instant::now(),
             voice_out: VoiceSender::default(),
             voice_in: VoiceReceiver::default(),
+            local_profile: crate::join_error::JoinProfile::default(),
+            verify_host_profile: false,
+            host_build: None,
+            pending_welcome: None,
+            diag_serial: 1,
+            diag_pages: join_diag::pack_profile(1, &crate::join_error::JoinProfile::default()),
             item_use_out: ItemUseSender::default(),
             item_use_in: ItemUseReceiver::default(),
+            acts_in: ActsReceiver::default(),
         }
     }
 
@@ -1189,7 +1232,10 @@ impl Session {
             return false;
         }
         self.host_agreement = None;
+        self.pending_welcome = None;
+        self.host_build = None;
         self.item_use_in.clear();
+        self.acts_in.clear();
         self.world.hit_copies.clear();
         *candidates = vec![to];
         *host = Some(to);
@@ -1316,6 +1362,22 @@ impl Session {
     /// This game's newest player state; [`Session::tick`] sends it at [`SEND_HZ`].
     pub fn set_state(&mut self, state: PlayerState) {
         self.state = Some(state);
+    }
+
+    /// Sets this game's build version and active plugin load order for pre-join diagnostics.
+    /// When the peer also supports [`features::JOIN_DIAG`], build and load-order mismatches are
+    /// rejected before joining the world.
+    pub fn set_join_profile(&mut self, build: impl Into<String>, plugins: &[String]) {
+        self.local_profile = crate::join_error::JoinProfile::new(build, plugins.to_vec());
+        self.verify_host_profile = true;
+        self.diag_serial = self.diag_serial.wrapping_add(1).max(1);
+        self.diag_pages = join_diag::pack_profile(self.diag_serial, &self.local_profile);
+    }
+
+    /// Host build string received alongside [`Event::Incompatible`], if the host advertised
+    /// [`features::JOIN_DIAG`].
+    pub fn host_build(&self) -> Option<String> {
+        self.host_build.clone()
     }
 
     /// This game's player's look, sent every [`LOOK_EVERY`] (and at once when it changes);
@@ -1612,6 +1674,29 @@ impl Session {
         self.relay_from(except, &Msg::ItemUse(item));
     }
 
+    /// What some of the host's NPCs did, to guest `to` if it negotiated the lane ([`COPIES`]
+    /// times; host only). Sent before the poses that count them.
+    pub fn send_npc_acts(&self, to: u8, acts: &[Act]) {
+        if !self.is_host() {
+            return;
+        }
+        let Some(addr) = self.peers.iter().find(|p| p.id == to).and_then(|p| p.addr) else { return };
+        for chunk in acts.chunks(acts::PER_PACKET) {
+            let msg = Msg::Acts(chunk.to_vec());
+            for _ in 0..COPIES {
+                self.sock_send(&msg, addr);
+            }
+        }
+    }
+
+    /// What this player did, its `count`th of that kind: to the host, or from the host to
+    /// every guest that negotiated the lane ([`COPIES`] times). An attack goes before the
+    /// state that counts it, with that state's count.
+    pub fn send_own_act(&self, count: u16, what: acts::What) {
+        let Some(id) = self.id() else { return };
+        self.to_all_copies(&Msg::Acts(vec![Act { who: Who::Player(id), count, what }]));
+    }
+
     /// Guest `except`'s door [`Event::Door`], once the game's own checks passed: to every
     /// other guest ([`COPIES`] times; host only).
     pub fn relay_door(&mut self, except: u8, reference: u32, open: bool) {
@@ -1706,14 +1791,21 @@ impl Session {
                 return;
             }
             let silent = now.saturating_duration_since(*last_heard);
+            // The host may have stopped before sending the last profile page. Return to
+            // Hello even on a first join, where there is no player id to lose yet.
+            if silent >= LOST_AFTER && self.pending_welcome.take().is_some() {
+                self.host_agreement = None;
+            }
             if id.is_some() && !*host_lost && silent >= LOST_AFTER {
                 *host_lost = true;
                 self.host_agreement = None;
                 self.item_use_in.clear();
+                self.acts_in.clear();
                 self.world.hit_copies.clear();
                 self.events.push(Event::HostLost);
             }
             if silent >= GRACE {
+                self.pending_welcome = None;
                 *gone = true;
                 self.world.hit_copies.clear();
                 self.events.push(Event::HostGone);
@@ -1721,7 +1813,10 @@ impl Session {
             }
             // Hello until welcomed, and again while the host is lost or asks who this is:
             // the host may have dropped this address, or restarted and forgotten everyone.
-            if (self.host_agreement.is_none() || *host_lost || *asked) && last_hello.is_none_or(|t| now.saturating_duration_since(t) >= HELLO_EVERY) {
+            if self.pending_welcome.is_none()
+                && (self.host_agreement.is_none() || *host_lost || *asked)
+                && last_hello.is_none_or(|t| now.saturating_duration_since(t) >= HELLO_EVERY)
+            {
                 *asked = false;
                 let hello = encode(&Msg::Hello { token: *token, lobby: *lobby, proof: self.admission.hello(), name: name.clone(), offer: self.offer.clone() });
                 // Until one answers, every address the lobby gave; then that one.
@@ -1733,6 +1828,16 @@ impl Session {
             // A returning guest still knows its id. Do not advance sequence
             // numbers, send timers or reliable retries until the new Welcome.
             if self.host_agreement.is_none() {
+                return;
+            }
+            if let Some(pending) = &mut self.pending_welcome {
+                if now.saturating_duration_since(pending.requested) >= DIAG_RETRY_EVERY {
+                    if let Some(host_addr) = *host {
+                        let (serial, page) = pending.assembler.as_ref().map(|a| (a.serial, a.first_missing().unwrap_or(0))).unwrap_or((0, 0));
+                        pending.requested = now;
+                        self.sock_send(&Msg::JoinDiag(DiagPacket::ProfileReq { serial, page }), host_addr);
+                    }
+                }
                 return;
             }
         }
@@ -1895,7 +2000,16 @@ impl Session {
         if matches!(msg, Msg::Restarting) && !self.supports(to, features::RESTART) {
             return;
         }
+        if matches!(msg, Msg::JoinDiag(_))
+            && !matches!(msg, Msg::JoinDiag(DiagPacket::HostBuild { .. }))
+            && !self.supports(to, features::JOIN_DIAG)
+        {
+            return;
+        }
         if matches!(msg, Msg::ItemUse(_)) && !self.supports(to, features::ITEM_USE) {
+            return;
+        }
+        if matches!(msg, Msg::Acts(_)) && !self.supports(to, features::ACTS) {
             return;
         }
         let bytes = encode(msg);
@@ -1917,7 +2031,10 @@ impl Session {
         tally(&mut self.heard, from, bytes.len() as u64 + UDP_OVERHEAD, known);
         // Unknown optional lanes are inert. Malformed envelopes still count
         // as bad packets, just like malformed core messages.
-        if extension(bytes).is_some_and(|(id, _)| !self.supports(from, id)) {
+        if extension(bytes).is_some_and(|(id, _)| {
+            !self.supports(from, id)
+                && !(id == features::JOIN_DIAG && !self.is_host() && self.offer.has(features::JOIN_DIAG))
+        }) {
             return;
         }
         let Some(msg) = decode(bytes) else {
@@ -1938,12 +2055,21 @@ impl Session {
         self.peers.iter().find(|p| p.addr == Some(from)).map(|p| p.id)
     }
 
+    /// The acts of a packet not heard before, for the game.
+    fn heard_acts(&mut self, from: u8, acts: Vec<Act>, now: Instant) {
+        let acts = self.acts_in.take(acts, now);
+        if !acts.is_empty() {
+            self.push_event(Event::Acts { from, acts });
+        }
+    }
+
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
         // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
             self.item_use_in.forget(*id);
+            self.acts_in.forget(*id);
         }
         if let Event::State { id, .. } | Event::Look { id, .. } = &e {
             let (id, state) = (*id, matches!(e, Event::State { .. }));
@@ -1979,6 +2105,16 @@ impl Session {
             let held = self.events.iter().filter(|o| matches!(o, Event::ItemUse(_))).count();
             if held >= ITEM_USE_EVENTS_MAX {
                 if let Some(i) = self.events.iter().position(|o| matches!(o, Event::ItemUse(_))) {
+                    self.events.remove(i);
+                    self.events_dropped += 1;
+                }
+            }
+        }
+        // Nor do the acts, whose attacks are counted in the poses and states anyway.
+        if matches!(e, Event::Acts { .. }) {
+            let held = self.events.iter().filter(|o| matches!(o, Event::Acts { .. })).count();
+            if held >= ACTS_EVENTS_MAX {
+                if let Some(i) = self.events.iter().position(|o| matches!(o, Event::Acts { .. })) {
                     self.events.remove(i);
                     self.events_dropped += 1;
                 }
@@ -2031,7 +2167,14 @@ impl Session {
                 let agreed = match self.offer.select(&offer) {
                     Ok(agreed) => agreed,
                     Err(reason) => {
-                        self.sock_send(&Msg::Incompatible { proof: self.admission.answer(token, None), reason }, from);
+                        let proof = self.admission.answer(token, None);
+                        if offer.has(features::JOIN_DIAG) && !self.local_profile.build.is_empty() {
+                            self.sock_send(
+                                &Msg::JoinDiag(DiagPacket::HostBuild { proof, build: self.local_profile.build.clone() }),
+                                from,
+                            );
+                        }
+                        self.sock_send(&Msg::Incompatible { proof, reason }, from);
                         return;
                     }
                 };
@@ -2068,6 +2211,7 @@ impl Session {
                     // A game started again numbers its voice and item-use runs from 0, so the order checks forget the old run.
                     self.voice_in.forget(id);
                     self.item_use_in.forget(id);
+                    self.acts_in.forget(id);
                     self.push_event(Event::RelReset { id });
                     if restarted {
                         self.push_event(Event::Restarted { id });
@@ -2075,7 +2219,13 @@ impl Session {
                     if back {
                         self.push_event(Event::Back(id));
                     }
+                    let send_diag = agreed.has(features::JOIN_DIAG);
                     self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
+                    if send_diag {
+                        for pkt in self.diag_pages.clone() {
+                            self.sock_send(&Msg::JoinDiag(pkt), from);
+                        }
+                    }
                     return;
                 }
                 let Some(id) = (1..=MAX_GUESTS as u8).find(|i| self.peers.iter().all(|p| p.id != *i)) else {
@@ -2086,13 +2236,35 @@ impl Session {
                 // one a host game before this one gave it (a guest coming back to a host
                 // started again kept that one).
                 let epoch = ((token as u16) ^ (new_token() as u16)) | 1;
+                let send_diag = agreed.has(features::JOIN_DIAG);
                 self.guard.drop_guest(id);
                 self.peers.push(Peer { agreed: Some(agreed.clone()), addr: Some(from), token, name: name.clone(), epoch, ..Peer::new(id, now) });
                 self.last_names = None;
                 self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
+                if send_diag {
+                    for pkt in self.diag_pages.clone() {
+                        self.sock_send(&Msg::JoinDiag(pkt), from);
+                    }
+                }
                 self.push_event(Event::Joined { id, name });
                 self.push_event(Event::RelReset { id });
             }
+            Msg::JoinDiag(DiagPacket::ProfileReq { serial, page }) => {
+                let Some(p) = self.peers.iter().find(|p| Some(p.id) == peer) else { return };
+                if !p.agreed.as_ref().is_some_and(|a| a.has(features::JOIN_DIAG)) {
+                    return;
+                }
+                if serial == 0 {
+                    for pkt in self.diag_pages.clone() {
+                        self.sock_send(&Msg::JoinDiag(pkt), from);
+                    }
+                } else if serial == self.diag_serial {
+                    if let Some(pkt) = self.diag_pages.get(usize::from(page)).cloned() {
+                        self.sock_send(&Msg::JoinDiag(pkt), from);
+                    }
+                }
+            }
+            Msg::JoinDiag(_) => {}
             Msg::State { seq, state, .. } => {
                 let Some(p) = self.peers.iter_mut().find(|p| Some(p.id) == peer) else {
                     self.sock_send(&Msg::Who, from);
@@ -2256,6 +2428,18 @@ impl Session {
                     self.push_event(Event::ItemUse(u));
                 }
             }
+            // Checked by the guard (its own player's attacks, rate); copies end here. The rest
+            // go on to the other guests at once, as the state that counts them does, or that
+            // state would get there first.
+            Msg::Acts(acts) => {
+                if let Some(from) = peer {
+                    let acts = self.acts_in.take(acts, now);
+                    if !acts.is_empty() {
+                        self.relay_from(from, &Msg::Acts(acts.clone()));
+                        self.push_event(Event::Acts { from, acts });
+                    }
+                }
+            }
         }
     }
 
@@ -2314,7 +2498,13 @@ impl Session {
         // The host's game starts again for a load (#5908): nothing more of the old run
         // counts (a state late on the way would say the host is back); the new run's answer
         // to this guest's Hello ends the wait, and so do a goodbye and a kick.
-        if *restarting && !matches!(msg, Msg::Welcome { .. } | Msg::Full { .. } | Msg::Bye { id: 0 } | Msg::Kicked { .. }) {
+        if *restarting
+            && !matches!(
+                msg,
+                Msg::Welcome { .. } | Msg::Full { .. } | Msg::Bye { id: 0 } | Msg::Kicked { .. }
+                    | Msg::Incompatible { .. } | Msg::JoinDiag(DiagPacket::HostBuild { .. })
+            )
+        {
             return;
         }
         // An answer must prove the lobby's secret: one that does not is forged.
@@ -2324,7 +2514,9 @@ impl Session {
                     && (1..=MAX_GUESTS as u8).contains(given)
                     && agreed.select(&self.offer).as_ref() == Ok(agreed)
             }
-            Msg::Full { proof } | Msg::Incompatible { proof, .. } => self.admission.answered(*token, None, *proof),
+            Msg::Full { proof }
+            | Msg::Incompatible { proof, .. }
+            | Msg::JoinDiag(DiagPacket::HostBuild { proof, .. }) => self.admission.answered(*token, None, *proof),
             _ => true,
         };
         if !proven {
@@ -2335,15 +2527,28 @@ impl Session {
         match *host {
             Some(h) if h != from => return,
             Some(_) => {}
-            None if matches!(msg, Msg::Welcome { .. } | Msg::Full { .. } | Msg::Incompatible { .. } | Msg::Kicked { banned: true }) => *host = Some(from),
+            None if matches!(
+                msg,
+                Msg::Welcome { .. }
+                    | Msg::Full { .. }
+                    | Msg::Incompatible { .. }
+                    | Msg::Kicked { banned: true }
+                    | Msg::JoinDiag(DiagPacket::HostBuild { .. })
+            ) =>
+            {
+                *host = Some(from)
+            }
             None => return,
         }
         match &msg {
             Msg::Incompatible { reason, .. } => {
                 *gone = true;
                 *id = None;
+                *restarting = false;
+                self.pending_welcome = None;
                 self.host_agreement = None;
                 self.item_use_in.clear();
+                self.acts_in.clear();
                 self.world.hit_copies.clear();
                 for p in std::mem::take(&mut self.peers) {
                     self.push_event(Event::Left(p.id));
@@ -2351,37 +2556,63 @@ impl Session {
                 self.push_event(Event::Incompatible(*reason));
                 return;
             }
+            Msg::JoinDiag(DiagPacket::HostBuild { build, .. }) => {
+                self.host_build = Some(build.clone());
+                return;
+            }
             Msg::Welcome { agreed, .. } => self.host_agreement = Some(agreed.clone()),
             Msg::Full { .. } | Msg::Kicked { .. } => {}
+            Msg::Bye { id: 0 } if *restarting => {}
             _ if self.host_agreement.is_none() => return,
             _ => {}
         }
         // The lane is taken only from a host that agreed to it (`handle` drops the rest).
         if matches!(msg, Msg::Restarting) {
-            // Only from the host that welcomed this guest, once.
-            let told = id.is_some() && !*restarting;
-            if told {
+            // Even a provisional slot belongs to the old run. Only players already in
+            // the game need a restart notice; first-time guests simply resume joining.
+            if id.is_some() || self.pending_welcome.is_some() {
                 *restarting = true;
-                *host_lost = true;
                 *last_heard = now;
+                self.pending_welcome = None;
+                self.host_agreement = None;
+                self.item_use_in.clear();
+                self.acts_in.clear();
                 self.world.hit_copies.clear();
-                self.push_event(Event::HostRestarting);
+                if id.is_some() {
+                    *host_lost = true;
+                    self.push_event(Event::HostRestarting);
+                }
             }
             return;
         }
         *last_heard = now;
-        *restarting = false;
-        let back = std::mem::take(host_lost);
+        let was_restarting = std::mem::take(restarting);
+        if let Msg::Welcome { id: given, agreed, .. } = &msg {
+            if (was_restarting || *host_lost || *id != Some(*given)) && self.verify_host_profile && agreed.has(features::JOIN_DIAG) {
+                // The old slot may now belong to another guest. Do not send its state or
+                // report HostBack while the new host's profile can still be rejected.
+                if self.pending_welcome.as_ref().is_some_and(|p| p.given == *given) {
+                    return;
+                }
+                let same_slot = id.take() == Some(*given);
+                self.pending_welcome = Some(PendingWelcome { given: *given, same_slot, requested: now, assembler: None });
+                self.hear_anew();
+                return;
+            }
+            self.pending_welcome = None;
+        }
         let me = *id;
-        if back {
+        if matches!(msg, Msg::Welcome { .. }) && std::mem::take(host_lost) {
             self.push_event(Event::HostBack);
         }
         match msg {
+            Msg::JoinDiag(pkt @ DiagPacket::ProfilePage { .. }) => {
+                self.handle_profile_page(pkt, from, now);
+            }
+            Msg::JoinDiag(_) => {}
             Msg::Welcome { id: given, .. } => {
                 let Role::Guest { id, .. } = &mut self.role else { return };
                 if *id != Some(given) {
-                    // First welcome, or the host restarted and gave a new id: everyone it
-                    // knew is announced again by their states.
                     *id = Some(given);
                     for p in std::mem::take(&mut self.peers) {
                         self.push_event(Event::Left(p.id));
@@ -2393,10 +2624,14 @@ impl Session {
                 // does this game.
                 self.hear_anew();
             }
-            Msg::Full { .. } => self.push_event(Event::Refused),
+            Msg::Full { .. } => {
+                self.pending_welcome = None;
+                self.push_event(Event::Refused);
+            }
             Msg::Kicked { banned } => {
                 let Role::Guest { gone, .. } = &mut self.role else { return };
                 *gone = true;
+                self.pending_welcome = None;
                 for p in std::mem::take(&mut self.peers) {
                     self.push_event(Event::Left(p.id));
                 }
@@ -2405,11 +2640,23 @@ impl Session {
             Msg::Who => {
                 let Role::Guest { asked, last_hello, .. } = &mut self.role else { return };
                 self.host_agreement = None;
+                self.pending_welcome = None;
                 self.item_use_in.clear();
+                self.acts_in.clear();
                 self.world.hit_copies.clear();
                 *asked = true;
                 *last_hello = None;
             }
+            Msg::Bye { id: 0 } => {
+                let Role::Guest { gone, .. } = &mut self.role else { return };
+                *gone = true;
+                self.pending_welcome = None;
+                for p in std::mem::take(&mut self.peers) {
+                    self.push_event(Event::Left(p.id));
+                }
+                self.push_event(Event::HostGone);
+            }
+            _ if self.pending_welcome.is_some() => {}
             Msg::State { id: peer, seq, state } => {
                 if Some(peer) == me || peer as usize > MAX_GUESTS {
                     return;
@@ -2445,14 +2692,6 @@ impl Session {
                 if new {
                     self.push_event(Event::Look { id: peer, look });
                 }
-            }
-            Msg::Bye { id: 0 } => {
-                let Role::Guest { gone, .. } = &mut self.role else { return };
-                *gone = true;
-                for p in std::mem::take(&mut self.peers) {
-                    self.push_event(Event::Left(p.id));
-                }
-                self.push_event(Event::HostGone);
             }
             Msg::Bye { id: peer } => {
                 if let Some(i) = self.peers.iter().position(|p| p.id == peer) {
@@ -2493,6 +2732,8 @@ impl Session {
                         // (nothing of it went yet).
                         if was.is_some() {
                             self.rel = Reliable::new();
+                            // A host started again counts its NPCs' acts from the start.
+                            self.acts_in.forget_npcs(now);
                         }
                         self.host_epoch = Some(epoch);
                         self.push_event(Event::RelReset { id: 0 });
@@ -2581,9 +2822,109 @@ impl Session {
                     self.push_event(Event::ItemUse(u));
                 }
             }
+            // From the host: its NPCs' acts, and the other players' (never this one's).
+            Msg::Acts(mut acts) => {
+                acts.retain(|a| me.is_none_or(|id| a.who != Who::Player(id)));
+                self.heard_acts(0, acts, now);
+            }
             // A guest's messages, for the host only; the host's restart is taken above.
             Msg::Incompatible { .. } | Msg::Hello { .. } | Msg::Ping | Msg::Restarting => {}
         }
+    }
+
+    fn handle_profile_page(&mut self, pkt: DiagPacket, host_addr: SocketAddr, now: Instant) {
+        let Some(pending) = &mut self.pending_welcome else {
+            return;
+        };
+        let pkt_serial = match &pkt {
+            DiagPacket::ProfilePage { serial, .. } => *serial,
+            _ => return,
+        };
+        pending.requested = now;
+        let done = match pending.assembler.as_mut() {
+            Some(asm) if asm.serial == pkt_serial => asm.take(&pkt),
+            _ => {
+                let Some((asm, done)) = join_diag::ProfileAssembler::from_first(&pkt) else {
+                    return;
+                };
+                pending.assembler = Some(asm);
+                done
+            }
+        };
+        let Some(assembled) = done else {
+            return;
+        };
+        let given = pending.given;
+        let same_slot = pending.same_slot;
+        let host_profile = assembled.profile;
+        if !host_profile.build.is_empty() && !self.local_profile.build.is_empty() {
+            let host_b = nvf_build::Build::parse(&host_profile.build);
+            let guest_b = nvf_build::Build::parse(&self.local_profile.build);
+            if !host_b.plays_with(&guest_b) {
+                self.reject_join(
+                    crate::join_error::JoinError::build_mismatch(&host_profile.build, &self.local_profile.build),
+                    host_addr,
+                    given,
+                );
+                return;
+            }
+            let hashes_match = host_profile.load_order_hash != 0
+                && self.local_profile.load_order_hash != 0
+                && host_profile.load_order_hash == self.local_profile.load_order_hash;
+            let both_empty = host_profile.plugins.is_empty() && self.local_profile.plugins.is_empty();
+            let plugins_ok = if both_empty || hashes_match {
+                true
+            } else if assembled.truncated {
+                false
+            } else {
+                crate::join_error::diff_load_order(&host_profile.plugins, &self.local_profile.plugins).is_empty()
+            };
+            if !plugins_ok {
+                let diff = crate::join_error::diff_load_order(&host_profile.plugins, &self.local_profile.plugins);
+                let diff_opt = (!diff.is_empty()).then_some(diff);
+                self.reject_join(
+                    crate::join_error::JoinError::load_order_mismatch(
+                        diff_opt,
+                        Some(host_profile.plugins.len()),
+                        Some(self.local_profile.plugins.len()),
+                    ),
+                    host_addr,
+                    given,
+                );
+                return;
+            }
+        }
+        let Role::Guest { id, host_lost, .. } = &mut self.role else {
+            return;
+        };
+        self.pending_welcome = None;
+        *id = Some(given);
+        if std::mem::take(host_lost) {
+            self.push_event(Event::HostBack);
+        }
+        if same_slot {
+            return;
+        }
+        for p in std::mem::take(&mut self.peers) {
+            self.push_event(Event::Left(p.id));
+        }
+        self.push_event(Event::Welcomed(given));
+    }
+
+    fn reject_join(&mut self, err: crate::join_error::JoinError, host_addr: SocketAddr, given: u8) {
+        self.sock_send(&Msg::Bye { id: given }, host_addr);
+        let Role::Guest { id, gone, .. } = &mut self.role else {
+            return;
+        };
+        self.pending_welcome = None;
+        self.host_agreement = None;
+        self.world.hit_copies.clear();
+        *id = None;
+        *gone = true;
+        for p in std::mem::take(&mut self.peers) {
+            self.push_event(Event::Left(p.id));
+        }
+        self.push_event(Event::JoinRejected(err));
     }
 
     /// A guest's record of player `peer`, made if new (true).
@@ -2748,6 +3089,16 @@ impl Link {
         self.with(|s| s.set_state(state));
     }
 
+    /// [`Session::set_join_profile`].
+    pub fn set_join_profile(&self, build: impl Into<String>, plugins: &[String]) {
+        self.with(|s| s.set_join_profile(build, plugins));
+    }
+
+    /// [`Session::host_build`].
+    pub fn host_build(&self) -> Option<String> {
+        self.with(|s| s.host_build())
+    }
+
     pub fn set_look(&self, look: Vec<u8>) {
         self.with(|s| s.set_look(look));
     }
@@ -2908,6 +3259,17 @@ impl Link {
     pub fn relay_item_use(&self, except: u8, item: ItemUse) {
         self.with(|s| s.relay_item_use(except, item));
     }
+
+    /// [`Session::send_npc_acts`].
+    pub fn send_npc_acts(&self, to: u8, acts: &[Act]) {
+        self.with(|s| s.send_npc_acts(to, acts));
+    }
+
+    /// [`Session::send_own_act`].
+    pub fn send_own_act(&self, count: u16, what: acts::What) {
+        self.with(|s| s.send_own_act(count, what));
+    }
+
 
     /// [`Session::relay_door`].
     pub fn relay_door(&self, except: u8, reference: u32, open: bool) {
@@ -3261,10 +3623,26 @@ pub(crate) fn encode(msg: &Msg) -> Vec<u8> {
                 b.extend_from_slice(&body);
             }
         }
+        Msg::JoinDiag(pkt) => {
+            if let Some(body) = join_diag::encode(pkt) {
+                b.push(32);
+                b.extend_from_slice(&features::JOIN_DIAG.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                b.extend_from_slice(&body);
+            }
+        }
         Msg::ItemUse(u) => {
             if let Some(body) = item_use::encode(u) {
                 b.push(32);
                 b.extend_from_slice(&features::ITEM_USE.to_le_bytes());
+                b.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                b.extend_from_slice(&body);
+            }
+        }
+        Msg::Acts(acts) => {
+            if let Some(body) = acts::encode(acts) {
+                b.push(32);
+                b.extend_from_slice(&features::ACTS.to_le_bytes());
                 b.extend_from_slice(&(body.len() as u16).to_le_bytes());
                 b.extend_from_slice(&body);
             }
@@ -3531,8 +3909,10 @@ pub(crate) fn decode(b: &[u8]) -> Option<Msg> {
         32 => {
             let msg = match extension(b)? {
                 (features::VOICE, body) => Msg::Voice(voice::decode(body)?),
+                (features::JOIN_DIAG, body) => Msg::JoinDiag(join_diag::decode(body)?),
                 (features::RESTART, []) => Msg::Restarting,
                 (features::ITEM_USE, body) => Msg::ItemUse(item_use::decode(body)?),
+                (features::ACTS, body) => Msg::Acts(acts::decode(body)?),
                 _ => return None,
             };
             r.0 = &[];
@@ -3593,6 +3973,14 @@ impl<'a> Reader<'a> {
             return None;
         }
         Some(String::from_utf8_lossy(self.take(len)?).into_owned())
+    }
+    /// Strict UTF-8 text: its length byte (at most `max`), then valid UTF-8 bytes.
+    fn utf8(&mut self, max: usize) -> Option<String> {
+        let len = self.u8()? as usize;
+        if len > max {
+            return None;
+        }
+        std::str::from_utf8(self.take(len)?).ok().map(str::to_string)
     }
     /// A name: its length byte (at most [`NAME_MAX`]), then its bytes, cleaned as
     /// [`put_name`] cleans what it writes (no control characters, invalid UTF-8 replaced and
@@ -3713,6 +4101,7 @@ mod tests {
             Msg::State { id: 1, seq: 4, state: PlayerState { flags: flag::LIGHT | flag::SNEAKING, light: YELLOW_SPOT, ..state(6.0) } },
             Msg::ItemUse(ItemUse { player: 2, seq: 7, kind: item_use::use_kind::DRINK }),
             Msg::ItemUse(ItemUse { player: 0, seq: u16::MAX, kind: item_use::use_kind::INJECT }),
+            Msg::Acts(vec![Act { who: Who::Npc(0x0010_A2B3), count: 300, what: acts::What::Reload { round: true } }]),
             Msg::Bye { id: 3 },
             Msg::Restarting,
         ] {
@@ -5153,6 +5542,15 @@ mod tests {
         assert!(fresh(8, 7) && !fresh(7, 8) && !fresh(7, 7));
         assert!(fresh(1, 5000));
         assert!(fresh(0, u32::MAX));
+    }
+
+    #[test]
+    fn a_sequence_gap_does_not_tell_an_observer_that_a_guest_restarted() {
+        let (_, _, mut observer, now) = host_with_raw_guest();
+        observer.guest_handle(Msg::State { id: 2, seq: 5000, state: state(1.0) }, addr(1), now);
+        observer.take_events();
+        observer.guest_handle(Msg::State { id: 2, seq: 1, state: state(2.0) }, addr(1), now);
+        assert_eq!(observer.take_events(), vec![Event::State { id: 2, state: state(2.0) }]);
     }
 
     /// A guest whose packets stop is lost, not dropped, and gets its own id back when it

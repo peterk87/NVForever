@@ -27,6 +27,7 @@ fnv-phys.workspace = true
 fnv-collide.workspace = true
 fnv-script.workspace = true
 fnv-game.workspace = true
+fnv-extender.workspace = true
 fnv-codemod = { path = "../../crates/fnv-codemod" }
 nvf-coop = { path = "../nvf-coop" }
 semver = "1"

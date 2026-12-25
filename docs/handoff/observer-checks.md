@@ -1427,7 +1427,9 @@ The numbers above stay put so links to them hold; each item here gives its own p
     `hud_container_*`, parts c, d and g retaken since, with shots.) With a long list on both
     sides at 1280 x 720: (a) does a selected row show a faint fill beside its lines, and how
     faint against NVForever's `_NVFHotrectFill`? (b) DAM and DPS on a weapon's card: do they
-    fade into each other at one place, how fast, and is DPS ever above DAM? (c) what does
+    fade into each other at one place, how fast, and is DPS ever above DAM? [Partly answered
+    2026-12-23, #9474, combat-rules.md §17: in turn at one place, one fading into the other.]
+    (c) what does
     `CNDArrows` (`repair_meter_pips.dds`) show at a weapon's and armour's condition, and does it
     move with it? (d) keys: do the arrow keys and W/S move a row, A the Take All only?
     (e) the wheel: does `_wheelmoved` move the list and not the selection, and by what? (f)
@@ -1964,7 +1966,7 @@ Fallout Behavior, Weapon Drawn, Continue During Combat).
     `"hNVSE"`; and for the plugins whose registered name no page gives (ITR, One111,
     ppNVSE, vheyes-nvse), the name each prints in `nvse.log` and its version. In the same
     run `IsDLLLoaded` with each plugin's file name without `.dll`, for
-    `fnv_game::nvse_plugins::DLLS`, which still lists only the five plugins of the first
+    `fnv_extender::nvse_plugins::DLLS`, which still lists only the five plugins of the first
     probe install.
 
 ## Added 2026-11-12 (created actors' editor location, issue #2278)
@@ -2041,7 +2043,7 @@ heading 75) with NVFExtProbe.esp loaded, as the jip-probes sets run.
 
 127. **Do a quest's conditions open its lines to a voice type without Allow Default
      Dialog?** (P1; #2378, actor-flags.md §9.) Ours since #2378: yes [hypothesis from the
-     data: ED-E's greetings, the securitrons' "Engaging target." and the first-generation
+     data: ED-E's greetings, the securitrons' attack line and the first-generation
      super mutants' death lines have no conditions of their own, only their quests name
      the speaker]. One consequence to check: the Generic quest's conditions list
      FemaleAdult11, so Julie Farkas (Old Mormon Fort) now has Generic's Goodbye
@@ -2094,6 +2096,10 @@ heading 75) with NVFExtProbe.esp loaded, as the jip-probes sets run.
      leave a metal impact on the link? Then the same at the gate leaves (28, where a 9mm
      should stop) as a control. The same question for a utility room's ceiling grate
      (layer 3 at 183 units, e.g. utlrmwall01.nif), shot from below.
+     **For layer 26, answered 2026-12-24** (#9781, combat-rules.md "The world"): 9mm, 10mm and
+     laser shots pass a barbed wire body on Transparent Small, without the projectile flag.
+     So the gate leaves (28) may let a 9mm through too and are no control: shoot at a wall
+     or post on layer 1 for that.
 
 ## Added 2026-11-14 (the drinking idle, #2349)
 
@@ -2623,6 +2629,9 @@ already talking takes over at once, same topic or another; nothing is queued or 
      from the Mojave outside Freeside and inside the dam's visitor centre. Also: does
      the World Map draw a second marker at the Strip's gate while the player is on the
      Strip?
+     **Partly answered 2026-12-24** (#9772, pipboy.md): from Zion with VMQ01 active, the
+     World Map marks the target's own outdoor coordinates on the map shown, not the way
+     out, and the compass points at the door out. VMQ05 and the Strip were not tried.
 
 ## Added 2026-11-14 (allies of an actor given StartCombat, #2520)
 
@@ -2638,6 +2647,16 @@ already talking takes over at once, same topic or another; nothing is queued or 
      player, what stage is VMS29a afterwards (`GetStage VMS29a`), and does the customer
      (00124121) run out without swinging? Then again, hitting the customer once as he
      runs: do the Van Graffs turn on the player then?
+     **Answered 2026-12-24** (#9901; captures obs_silver_rush_intro_01_alone, p55k, p55l,
+     p55o, p55p, p55q, p55r; the player stood still) [observed]: they do, once the actor has
+     detected the player, and not before. The customer does only 0.8 to 1.3 s after his
+     fight, which the package his script gives him ends after about 0.1 s: nobody draws, VMS29a stays at 0
+     and he is gone 3 to 5 s later (6 runs, 3 of them with a companion). A thug given
+     the same order notices the player within 0.3 s and the others join from 0.4 s on, VMS29a
+     200 (2 runs); the volunteer made brave after 7.5 to 7.7 s, and they join 0.1 to 0.3 s
+     later (2 runs); the volunteer as he is, cowardly, not in 5.7 s, and nobody joins (1 run).
+     Ours does the same now (combat-ai.md §10.3). Hitting the customer as he runs was not
+     tried.
 
 ## Added 2026-11-14 (Mr. House's screens after his death, #2431)
 
@@ -2860,7 +2879,7 @@ already talking takes over at once, same topic or another; nothing is queued or 
      favour of the setting's description: fSneakCombatMod applies to a detector in
      Combat against actors outside its combat target list, giving 0.8 at defaults;
      its own targets retain 1 + fSneakAlertMod = 1.2. The wiki formula's IsCombatTarget
-     reading and the Fallout Wiki's 0.8 / 1.2 table are reversed (§2.1).
+     reading is reversed (§2.1).
 
      [observed: captures run15b_t1 and run15b_t2, 2026-11-15] `SetRestrained 1` on a
      combatant ended combat (IsInCombat 0 from the next sample), as `tcai` did.
@@ -3077,6 +3096,13 @@ already talking takes over at once, same topic or another; nothing is queued or 
      no old version exists? [hypothesis, #2714] NVForever provisionally keeps
      the record's model and its own EGM; a young-head model on an old head
      could explain the reported gap. Resolve this before changing hair selection.
+     [hypothesis, actors.md section 4.4: a one-off look at the model files, tool
+     not kept] Roy's head and hair follow Bip01 Head alike on the chair, and
+     `hairbase.nif` fits `headhuman.nif` while `hairbaseold.nif` fits `headold.nif`,
+     so the young hair on his old head sinks into the scalp in places. Smoke
+     `roy-hair-seated` frames him (and Arcade Gannon as a seated control) for a side by
+     side with the original's capture. In the original, look for scalp showing through
+     the buzz cut at the back and sides.
 
 ## Added 2026-11-15 (Mick secret door, #2716)
 
@@ -3425,8 +3451,8 @@ already talking takes over at once, same topic or another; nothing is queued or 
        and more joined. None had been in combat before the call. Ours turned the first member
        in FormID order (0x0011F654) and let the combat-group alarm spread it; since #7055 it
        turns every member present, alive, loaded and not ignoring crime within 1,900 units
-       of the player (crime-karma.md §3.5): whether that gives the same 9 is to be checked
-       in a headless run.
+       of the player (crime-karma.md §3.5): 9 in a headless run from the marker whose
+       distances fit (smoke `techatticup-alarm-reach`).
      Not covered: crime gold (the job's `player.GetCrimeGold` did not compile), the
      guards at the entrance outside the cell.
 
@@ -3457,6 +3483,10 @@ already talking takes over at once, same topic or another; nothing is queued or 
      [design: `hitvol::sync_volumes`, #2535] The wider circle also stays when a
      fighter stops and its walking character is removed; standing attack blocks
      therefore retain both creatures' widths.
+
+     **More creatures, 2026-12-24** (#9452, combat-rules.md §10.2): eight creatures and a
+     super mutant with a sledge, three fights each, medians of 1.6 to 3.4 s between blows,
+     with uneven pauses for all of them.
 
      **Still open:** the original's extra pause after action 4 (3/14 attacks at once,
      others after 0.1–2.1 s) is not built; what chooses its duration? Against a player
@@ -3513,28 +3543,6 @@ already talking takes over at once, same topic or another; nothing is queued or 
      and without Microfusion Breeder rounds carried: count the beams (a video at 30 fps
      does it), watch for a reload, and read the ammo count before and after.
 
-## Added 2026-11-21 (what GetDestructionStage counts, #3053)
-
-247. **Does GetDestructionStage give the stage counted from 1 (DSTD index + 1) or the
-     stage's DSTD damage-stage field?** (P2; #3053, scripts.md.) The wiki says it returns
-     "the current Damage Stage" [documented: GECK wiki GetDestructionStage]. Counting from
-     0 cannot be it: Zeta's generator core tests 8 with eight stages, the Brain waits for 7
-     with seven [observed: their scripts and DEST]. Ours: index + 1 [hypothesis]; the
-     damage-stage field fits every case found too. They differ on Point Lookout's
-     DLC04DarMuckBubble (0x0A012C5E: index 1, damage stage 3, at 40 %): damage one to under
-     40 % with the console (`DamageObject`) and print `GetDestructionStage` (2 or 3).
-     A second case, in the base game and needing no console (#3298): the mantis egg in the
-     Goodsprings schoolhouse (0x0010AC54, V22MantisOotheca: health 1; stages index 0 at
-     100 %, index 1 at 99 % with Cap Damage and Destroy and 50 points a second of its own
-     damage, index 2 at 0 %; damage-stage fields 0, 1, 2 [observed: fnvtool esm decode]).
-     Its script places 12 nymphs (four `PlaceAtMe … 3`) on each OnDestructionStageChange
-     where `GetDestructionStage` is 1 or 2 [observed: fnvtool script decompile, SCPT
-     0x000EF406]. Shoot the egg once and count the nymphs. 12 says index + 1 (our two
-     stage changes, to index 1 and then 2, read 2 and 3). 24 does not settle it: the
-     damage-stage field gives it (the changes read 1 and 2), and so does index + 1 if
-     the original also runs the block for index 0 (reading 1, 2, 3). Ours: 12 since
-     #3053; the smoke scenario `mantis-egg-spawn` expected at least 20 before it.
-
 ## Added 2026-11-21 (greetings of two quests at equal priority, #3199, #3061)
 
 248. **Which greeting does an actor say when two quests of the same priority both have
@@ -3544,10 +3552,9 @@ already talking takes over at once, same topic or another; nothing is queued or 
      the later one [observed: records]:
      - On House's path, install the override chip in the Hoover Dam control room
        (VHDControlOverrideBoxSCRIPT runs `VHDMainControlPanel1REF.StartConversation
-       Player, Greeting`). Does the panel say 0x001554D8 ("I knew you'd make it.
-       Resourceful, as always."; VHDHouseBattle, Say Once) or House's generic Lucky 38
-       greeting 0x00125EBD ("The Legion's assault could begin at any moment.";
-       VDialogueMrHouse)? Both quests are priority 55; the generic line is stored first.
+       Player, Greeting`). Does the panel say 0x001554D8 (his welcome at the dam;
+       VHDHouseBattle, Say Once) or House's generic Lucky 38 greeting 0x00125EBD (about
+       the Legion's coming assault; VDialogueMrHouse)? Both quests are priority 55; the generic line is stored first.
      - In Fallout 3 (or TTW), talk to Doctor Zimmer in Rivet City before The Replicated
        Man starts: the hire line 0x0002026A (MS08, Say Once) or MS08Fin's goodbye
        0x000C84FF ("Our dealings are done...")? Both priority 50; the goodbye is stored first.

@@ -1059,6 +1059,10 @@ fn follow_rigs(st: &mut LipState, commands: &mut Commands, rigs: &Rigs, world: &
     let changed: Vec<(u32, Entity)> = st.faces.iter().filter(|(_, f)| rigs.get(f.root).is_ok_and(|r| !r.2.is_of(&f.rigged))).map(|(&reference, f)| (reference, f.root)).collect();
     for (reference, root) in changed {
         let Ok((_, _, rig, ..)) = rigs.get(root) else { continue };
+        // The new parts' morphs are read on a worker thread first, as a new face's are.
+        if lips_worker_enabled() && !st.request_rig_tris(data, rig) {
+            continue;
+        }
         let (shapes, _) = prepare(st, rig, world, data, meshes);
         if shapes.is_empty() {
             let_go(st, commands, meshes, reference);

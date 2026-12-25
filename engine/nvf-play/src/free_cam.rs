@@ -24,7 +24,7 @@
 //! Test aid `NVF_PLAY_TEST_FLY=<units per second>`: the free camera flies forward (level)
 //! at that speed while it flies.
 //!
-//! **SUP's TFC functions** (`fnv_game::nvse_sup3`) read and set the camera's place in
+//! **SUP's TFC functions** (`fnv_extender::nvse_sup3`) read and set the camera's place in
 //! `Game::ui.camera.tfc`: [`take_requests`] writes the camera's own place there when it
 //! turns on and whenever the viewer has moved it since, and puts the camera where a
 //! script set it (`tfc_set`). A place a script set is kept exactly: the pitch is held to
@@ -508,7 +508,7 @@ mod tests {
         {
             let mut st = app.world_mut().resource_mut::<ScriptState>();
             let g = &mut st.rt.as_mut().unwrap().game;
-            let r = fnv_game::nvse::call(g, &Default::default(), "setnumericinisetting", None, &[XVal::Str("fDefaultWorldFOV:Display".into()), XVal::Num(90.0)]);
+            let r = fnv_extender::nvse::call(g, &Default::default(), "setnumericinisetting", None, &[XVal::Str("fDefaultWorldFOV:Display".into()), XVal::Num(90.0)]);
             assert_eq!(r, Some(Ok(XVal::Num(1.0))));
             assert_eq!(g.ui.camera.ini_fov, (Some(90.0), None));
         }
@@ -520,7 +520,7 @@ mod tests {
         {
             let mut st = app.world_mut().resource_mut::<ScriptState>();
             let g = &mut st.rt.as_mut().unwrap().game;
-            let r = fnv_game::nvse::call(g, &Default::default(), "setnumericinisetting", None, &[XVal::Str("fDefault1stPersonFOV:Display".into()), XVal::Num(60.0)]);
+            let r = fnv_extender::nvse::call(g, &Default::default(), "setnumericinisetting", None, &[XVal::Str("fDefault1stPersonFOV:Display".into()), XVal::Num(60.0)]);
             assert_eq!(r, Some(Ok(XVal::Num(1.0))));
             assert_eq!(g.ui.camera.ini_fov, (Some(90.0), Some(60.0)));
         }
@@ -532,7 +532,7 @@ mod tests {
         {
             let mut st = app.world_mut().resource_mut::<ScriptState>();
             let g = &mut st.rt.as_mut().unwrap().game;
-            let r = fnv_game::nvse::call(g, &Default::default(), "setnumericinisetting", None, &[XVal::Str("fDefaultWorldFOV:Display".into()), XVal::Num(f64::NAN)]);
+            let r = fnv_extender::nvse::call(g, &Default::default(), "setnumericinisetting", None, &[XVal::Str("fDefaultWorldFOV:Display".into()), XVal::Num(f64::NAN)]);
             assert_eq!(r, Some(Ok(XVal::Num(0.0))));
             assert_eq!(g.ui.camera.ini_fov, (Some(90.0), Some(60.0)));
         }
@@ -568,7 +568,7 @@ mod tests {
             let mut st = app.world_mut().resource_mut::<ScriptState>();
             let g = &mut st.rt.as_mut().unwrap().game;
             g.ui.camera.settings_fov = (Some(85.0), Some(55.0));
-            let r = fnv_game::nvse::call(g, &Default::default(), "setnumericinisetting", None, &[XVal::Str("fDefault1stPersonFOV:Display".into()), XVal::Num(60.0)]);
+            let r = fnv_extender::nvse::call(g, &Default::default(), "setnumericinisetting", None, &[XVal::Str("fDefault1stPersonFOV:Display".into()), XVal::Num(60.0)]);
             assert_eq!(r, Some(Ok(XVal::Num(1.0))));
         }
         app.update();

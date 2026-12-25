@@ -1453,6 +1453,7 @@ fn step_phase4b_runtime(
     player: Option<Res<crate::player::Player>>,
     loc: Option<Res<crate::Location>>,
     bridge: Res<Phase4bBridge>,
+    p4c_world: Option<Res<crate::codemod_p4c_world::Phase4cWorldBridge>>,
     vats: Option<Res<crate::vats_mode::VatsMode>>,
     mut combat: Option<ResMut<crate::combat::Combat>>,
     mut camera_layers: Option<ResMut<crate::codemod_p2b::CameraLayerState>>,
@@ -1465,6 +1466,11 @@ fn step_phase4b_runtime(
     if let Some(combat) = combat.as_deref_mut() {
         if combat.phase4b.is_none() {
             combat.phase4b = Some(bridge.clone());
+        }
+        if combat.phase4c_world.is_none() {
+            if let Some(w) = p4c_world.as_deref() {
+                combat.phase4c_world = Some(w.clone());
+            }
         }
         combat.active_vats_weakpoint = vats
             .as_deref()

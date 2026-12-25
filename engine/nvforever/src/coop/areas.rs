@@ -35,6 +35,13 @@ pub(super) struct Areas {
     last_log: f32,
     frames: u32,
     frame_secs: f32,
+    /// Seconds since the last cost line in the poses of the residents the AI moves, in the
+    /// whole of `share_npcs` (those included) and in the far fights.
+    pub(super) poses_secs: f64,
+    pub(super) share_secs: f64,
+    pub(super) far_secs: f64,
+    /// `Residents::ai_seconds` at the last cost line.
+    ai_secs: f64,
 }
 
 /// The host's side, each frame: the guests' surroundings join what it simulates.
@@ -131,6 +138,18 @@ pub(super) fn coop_areas(
             if per.is_empty() { "" } else { "; " },
             per.join("; ")
         );
+        // What of it these actors cost, for a before and after (#9598).
+        let ms = |s: f64| 1000.0 * s / f64::from(a.frames.max(1));
+        let ai = residents.as_deref().map_or(0.0, |r| r.ai_seconds);
+        info!(
+            "co-op cost: per frame: residents' AI {:.3} ms, their poses {:.3} ms, NPC states {:.3} ms (poses included), far fights {:.3} ms; {} actors simulated undrawn",
+            ms((ai - a.ai_secs).max(0.0)),
+            ms(a.poses_secs),
+            ms(a.share_secs),
+            ms(a.far_secs),
+            undrawn.len()
+        );
+        (a.ai_secs, a.poses_secs, a.share_secs, a.far_secs) = (ai, 0.0, 0.0, 0.0);
         a.last_log = now;
         a.frames = 0;
         a.frame_secs = 0.0;

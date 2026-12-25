@@ -103,6 +103,7 @@
 //!   response or a loop, `radio: <station> says <topic> <info>: …`, `pipboy radio: …`,
 //!   and at the end `radio summary: …` and `pipboy radio summary: …`.
 
+use fnv_extender::traits::*;
 use crate::control::ControlLocks;
 use crate::music::Space;
 use crate::pause::Paused;
@@ -838,13 +839,13 @@ fn pipboy_controls(
 ) {
     let keys = keys.snapshot();
     let (Some(places), Some(rt)) = (places, script.rt.as_mut()) else { return };
-    // The placed stations, for scripts' GetAvailableRadios (`fnv_game::nvse_gaps`).
+    // The placed stations, for scripts' GetAvailableRadios (`fnv_extender::nvse_gaps`).
     if rt.game.gaps.radio_sites.is_none() {
         let mut sites: Vec<_> = places
             .sites
             .iter()
             .filter_map(|(&r, s)| {
-                Some(fnv_game::nvse_gaps::RadioSite {
+                Some(fnv_extender::nvse_gaps::RadioSite {
                     station: FormId(r),
                     initially_disabled: s.initially_disabled,
                     on_pipboy: places.forms.stations.get(&s.base).is_some_and(|f| f.on_pipboy()),

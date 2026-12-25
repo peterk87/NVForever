@@ -1,5 +1,6 @@
 //! Ordinary tick settlement for #4345. One-frame crossings are native
 //! partition-consistency checks, not observations of the original engine.
+use fnv_extender::traits::*;
 use super::*;
 
 #[path = "floating_expiry.rs"]
@@ -292,10 +293,12 @@ fn direct_cast_restore_and_bulk_clock_remain_outside_the_ordinary_lane() {
         damage(&mut g, r, 140.);
         if restore {
             tick(&mut g, 1.);
+            let mut legacy = g.snapshot();
+            legacy.aid_ingestions_v1.clear();
             let snapshot: fnv_game::game::GameSnapshot =
-                serde_json::from_slice(&serde_json::to_vec(&g.snapshot()).unwrap()).unwrap();
+                serde_json::from_slice(&serde_json::to_vec(&legacy).unwrap()).unwrap();
             let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-            g = Game::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
+            g = fnv_extender::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
             tick(&mut g, 8.);
         } else if bulk {
             g.advance_effects(9.);

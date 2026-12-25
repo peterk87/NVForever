@@ -435,7 +435,7 @@ fn offset_bytes(n: usize, planes: &[Vec<f32>; 3]) -> Vec<u8> {
             channel[..count].convert_from_f32_slice(&src[i * BLOCK..][..count]);
         }
         let [r, g, b] = &temp;
-        for (j, px) in dst.chunks_exact_mut(8).enumerate() {
+        for (j, px) in dst.as_chunks_mut::<8>().0.iter_mut().enumerate() {
             let rgb = u64::from(r[j].to_bits()) | (u64::from(g[j].to_bits()) << 16) | (u64::from(b[j].to_bits()) << 32);
             px.copy_from_slice(&rgb.to_le_bytes());
         }

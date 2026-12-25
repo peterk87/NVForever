@@ -36,6 +36,7 @@
 //! (far not beyond near) takes the other one, and a weather with neither has no fog
 //! [hypothesis, world.md §6].
 
+use fnv_extender::traits::*;
 use crate::fly::FlyCam;
 use crate::world::{game_to_bevy, WorldData};
 use bevy::asset::RenderAssetUsages;
@@ -51,7 +52,6 @@ use bevy::prelude::*;
 use fnv_nif::scene::{mesh_data, scene_objects, Decoded};
 use fnv_nif::NifFile;
 use fnv_world::imagespace::{adapter, cinematic_at, image_space, weather_adapters, Adapter, Cinematic};
-use bevy::platform::collections::HashMap;
 use fnv_world::sky::{
     climate, default_weather, eligible, global_value, moon_phase, roll, roll_due, smoothstep, sun_direction, weather, Climate, ColorType,
     RegionWeather, Weather, WeatherChoice, MOON_PHASES,
@@ -1131,6 +1131,11 @@ pub struct SkyState {
     /// The picture is graded by the image space (`--no-grade` and the settings page turn
     /// it off).
     pub grade: bool,
+    /// The settings page's No sun shadows indoors row ([`NO_INTERIOR_SUN_SHADOWS_KEY`],
+    /// #5246): in an interior with lighting of its own the sun (the cell's directional
+    /// light) casts no shadow maps. Off by default, the look before #5246 [design:
+    /// maintainer 2026-12-13, until observer check #101 says what the original does].
+    pub no_interior_sun_shadows: bool,
     /// Test aid: game hours per real second (0: time stands still).
     pub time_scale: f32,
     /// The time-lapse clock runs (set once the cells around the start are loaded).
@@ -1238,7 +1243,7 @@ pub struct SkyState {
     /// A lightning flash's light now (linear RGB, added to the ambient light and the
     /// sky's glow; `crate::weather_fx`).
     pub(crate) flash: [f32; 3],
-    /// The scripts' wind (SetWindDirection, `fnv_game::nvse_jip12`): degrees from the
+    /// The scripts' wind (SetWindDirection, `fnv_extender::nvse_jip12`): degrees from the
     /// game's +x toward +y; `None` leaves `crate::tree`'s fixed direction.
     pub script_wind: Option<f32>,
     /// The scripts' moon textures by phase (SetMoonTexture), under `textures\`; `None`
@@ -1475,6 +1480,7 @@ impl SkyState {
             shadow_distance: DEFAULT_SHADOW_DISTANCE,
             shadow_reach: 1.0,
             shadow_layout: CascadeLayout::Quality,
+            no_interior_sun_shadows: false,
             grade: true,
             time_scale: 0.0,
             clock_running: false,
@@ -2390,7 +2396,7 @@ impl SkyState {
     }
 
     /// Every colour type now as stored (0..255), for GetCurrentSkyColor
-    /// (`fnv_game::nvse_jg9`).
+    /// (`fnv_extender::nvse_jg9`).
     pub fn all_color_bytes(&self) -> [[f32; 3]; 10] {
         use fnv_world::sky::ColorType::*;
         [SkyUpper, Fog, Unused, Ambient, Sunlight, Sun, Stars, SkyLower, Horizon, EffectLighting].map(|t| self.color_bytes(t))
@@ -3577,12 +3583,16 @@ pub fn setup_sky(
             NotShadowReceiver,
         ));
     }
+    // Spawned indoors with the No sun shadows indoors row on (a load into an interior), the
+    // sun starts without maps or cascades rather than waiting for graphics.rs
+    // `sun_shadow_quality` to take them off (#5246).
+    let casts = sky.shadows && !interior_sun_unshadowed(&sky);
     let mut sun = commands.spawn((
         Name::new("Sun"),
         Sun,
         DirectionalLight {
             illuminance: PI * light_unit(),
-            shadow_maps_enabled: sky.shadows,
+            shadow_maps_enabled: casts,
             shadow_depth_bias: SUN_DEPTH_BIAS,
             ..default()
         },
@@ -3593,7 +3603,7 @@ pub fn setup_sky(
         // On the current seamless doors place's slot (place_layers.rs).
         crate::place_layers::SlotAware,
     ));
-    if sky.shadows {
+    if casts {
         sun.insert(shadow_cascades(sky.shadow_distance, sky.shadow_reach, sky.shadow_layout, map_side(map.as_deref())));
     }
 }
@@ -3913,6 +3923,18 @@ pub(crate) fn casts_sun_shadows(on: bool, distance: f32) -> bool {
     on && distance > 0.0
 }
 
+/// The settings page's No sun shadows indoors row (#5246; [`SkyState::no_interior_sun_shadows`]).
+pub const NO_INTERIOR_SUN_SHADOWS_KEY: &str = "no-interior-sun-shadows";
+
+/// Whether the sun (here the cell's directional light) casts no shadow maps because this is
+/// an interior with lighting of its own and the No sun shadows indoors row is on (#5246).
+/// With the row off (the default) the sun casts the day's shadows indoors, as before. The
+/// one test for [`set_shadows`], the sun spawned in [`setup_sky`] and graphics.rs
+/// `shadow_key_of`.
+pub(crate) fn interior_sun_unshadowed(sky: &SkyState) -> bool {
+    sky.no_interior_sun_shadows && sky.interior.is_some()
+}
+
 /// The sun's shadow cascades, in game units ([`shadow_cascade_layout`]), for shadow maps
 /// `map` texels on a side.
 pub(crate) fn shadow_cascades(distance: f32, reach: f32, layout: CascadeLayout, map: usize) -> CascadeShadowConfig {
@@ -4086,14 +4108,16 @@ pub fn set_shadows(world: &mut World, on: bool) {
     if let Some(mut work) = world.get_resource_mut::<crate::quality_probe::Work>() {
         work.shadow_updates += 1;
     }
-    let distance = {
+    let (distance, indoors) = {
         let mut sky = world.resource_mut::<SkyState>();
         sky.shadows = on;
-        (sky.shadow_distance, sky.shadow_reach, sky.shadow_layout)
+        ((sky.shadow_distance, sky.shadow_reach, sky.shadow_layout), interior_sun_unshadowed(&sky))
     };
     let map = map_side(world.get_resource::<bevy::light::DirectionalLightShadowMap>());
-    // A shadow distance of 0% (the menu overhaul) casts none.
-    let on = casts_sun_shadows(on, distance.0);
+    // A shadow distance of 0% (the menu overhaul) casts none, and indoors with the No sun
+    // shadows indoors row on the sun (the cell's directional light) casts none either
+    // (#5246, graphics.rs `SunShadows::at`): the row's change waits for the way out.
+    let on = casts_sun_shadows(on, distance.0) && !indoors;
     let mut suns = world.query_filtered::<(Entity, &mut DirectionalLight), With<Sun>>();
     let lit: Vec<Entity> = suns
         .iter_mut(world)
@@ -4392,7 +4416,7 @@ pub fn tell_grade_sources(world: Option<Res<WorldData>>, sky: Option<Res<SkyStat
     info!("sky: sources: {}", fnv_world::imagespace::grade_sources(world.lo, world.schema, climate, now.1, now.2));
 }
 
-/// The sky's colours now, for GetCurrentSkyColor (`fnv_game::nvse_jg9`); populated in
+/// The sky's colours now, for GetCurrentSkyColor (`fnv_extender::nvse_jg9`); populated in
 /// interiors as well as exteriors [observed: `w6_t1_09_jg_sky_color_interior`,
 /// `docs/spec-notes/ext-jg9.md` §6].
 pub fn tell_sky_colors(sky: Res<SkyState>, mut script: Option<ResMut<nvf_play::script::ScriptState>>) {
@@ -5103,6 +5127,7 @@ mod tests {
             shadow_distance: DEFAULT_SHADOW_DISTANCE,
             shadow_reach: 1.0,
             shadow_layout: CascadeLayout::Quality,
+            no_interior_sun_shadows: false,
             grade: true,
             time_scale: 0.0,
             clock_running: false,
@@ -5187,6 +5212,7 @@ mod tests {
             shadow_distance: DEFAULT_SHADOW_DISTANCE,
             shadow_reach: 1.0,
             shadow_layout: CascadeLayout::Quality,
+            no_interior_sun_shadows: false,
             grade: true,
             time_scale: 0.0,
             clock_running: false,
@@ -7537,7 +7563,8 @@ mod tests {
     /// and every spot call site passes `true`, every cascade call site `false`.
     #[test]
     fn the_temporal_filter_takes_the_light_kind_from_its_caller() {
-        let sampling = include_str!("../../vendor/bevy_pbr/src/render/shadow_sampling.wesl");
+        // A Windows checkout may have CRLF line endings.
+        let sampling = include_str!("../../vendor/bevy_pbr/src/render/shadow_sampling.wesl").replace("\r\n", "\n");
         let start = sampling.find("fn calculate_uv_offset_scale_jimenez_fourteen(").expect("the function");
         let body = &sampling[start..];
         let body = &body[..body.find("\nfn ").unwrap_or(body.len())];
@@ -7545,9 +7572,9 @@ mod tests {
         assert!(body.contains("&& !is_spot;"), "{body}");
         assert!(!body.contains("abs(texel_size - SPOT_SHADOW_TEXEL_SIZE)"), "{body}");
 
-        let shadows = include_str!("../../vendor/bevy_pbr/src/render/shadows.wesl");
-        let fog = include_str!("../../vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl");
-        let nif = include_str!("../../nvf-assets/src/nif_material.wesl");
+        let shadows = include_str!("../../vendor/bevy_pbr/src/render/shadows.wesl").replace("\r\n", "\n");
+        let fog = include_str!("../../vendor/bevy_pbr/src/volumetric_fog/volumetric_fog.wesl").replace("\r\n", "\n");
+        let nif = include_str!("../../nvf-assets/src/nif_material.wesl").replace("\r\n", "\n");
         // Spot lights: both of `shadows.wesl`'s spot calls and the volumetric fog's.
         assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n            (*light).soft_shadow_size,\n            true,").count(), 1);
         assert_eq!(shadows.matches("SPOT_SHADOW_TEXEL_SIZE,\n        true,\n    );").count(), 1);

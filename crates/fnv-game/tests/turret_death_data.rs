@@ -7,7 +7,7 @@
 //! why it was skipped and passes.
 
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::game::{Game, GameConfig};
+use fnv_game::game::GameConfig;
 use fnv_game::GameData;
 use fnv_script::FunctionTable;
 use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
@@ -46,7 +46,7 @@ fn the_masters_actors_that_blow_up_are_their_destruction_stages() {
     let refs = RefTable::build(&lo, &schema);
     let data = GameData::build(&lo, &schema, FunctionTable::load(&fp).unwrap(), &j, &refs);
     let world = World::new(&forms, &refs, SimConfig::default());
-    let mut g = Game::new(&data, world, GameConfig::default());
+    let mut g = fnv_extender::new_game(&data, world, GameConfig::default());
     g.new_game();
 
     let placed: Vec<FormId> = refs.refs.keys().copied().collect();

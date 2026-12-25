@@ -14,6 +14,7 @@
 //!   and the player's teammates
 //!   come along (`fnv_game::Game::bring_teammates`).
 
+use fnv_extender::traits::*;
 use super::{read, DataState};
 use crate::hitvol::HitVolumes;
 use crate::loading::TravelRequest;
@@ -60,7 +61,7 @@ pub enum Refusal {
     Encumbered,
     /// The player's No Travel on a Crippled Leg tweak [design: docs/design/tweaks.md].
     CrippledLeg,
-    /// The player's Fast Travel Costs a Nuka-Cola tweak, with no bottle carried [design: docs/design/tweaks.md].
+    /// The player's Fast Travel Costs a Bottle tweak, with no bottle carried [design: docs/design/tweaks.md].
     NoBottle,
 }
 
@@ -102,7 +103,9 @@ impl Refusal {
             Refusal::HostilesNear => "Fast travel cannot start with enemies close by.",
             Refusal::Encumbered => "Too much weight to fast travel.",
             Refusal::CrippledLeg => "Fast travel is not possible on a crippled leg.",
-            Refusal::NoBottle => "Fast travel needs a Nuka-Cola Quantum, Quartz or Victory.",
+            // Shown only when the load order has none of the bottles' records; otherwise
+            // [`bottle_refusal`] names them.
+            Refusal::NoBottle => "Fast travel needs a bottle for the trip.",
         }
     }
 }
@@ -127,7 +130,7 @@ pub struct Checks {
     pub encumbered: bool,
     /// A leg is crippled and the tweak refuses travel then.
     pub crippled_leg: bool,
-    /// The Nuka-Cola tweak is on and the player carries none of its bottles.
+    /// The bottle tweak is on and the player carries none of its bottles.
     pub no_bottle: bool,
 }
 
@@ -158,12 +161,29 @@ pub fn refusal(c: &Checks) -> Option<Refusal> {
     Refusal::ALL.into_iter().find(|&r| applies(r))
 }
 
-/// The bottles the Fast Travel Costs a Nuka-Cola tweak takes, by editor ID: Nuka-Cola
-/// Quantum (`ALCH 000284F9`), Quartz (`000E2F6D`) and Victory (`000E2F6C`) [observed:
+/// The bottles the Fast Travel Costs a Bottle tweak takes, by editor ID (`ALCH 000284F9`,
+/// `000E2F6D` and `000E2F6C`) [observed:
 /// FalloutNV.esm, read from its ALCH records' EDID by the scan of every official master
 /// reported in #9264; no DLC master adds another]
 /// [design: docs/design/tweaks.md].
 const TRAVEL_BOTTLES: [&str; 3] = ["MS05NukaColaQtm", "NVNukaColaQuartz", "NVNukaColaVictory"];
+
+/// The no-bottle refusal: our words around the names the load order's own records give
+/// the bottles (their FULL), so no name of the game's is written here [design: LEGAL.md,
+/// #9668]. `None` when no record of [`TRAVEL_BOTTLES`] has a name.
+pub fn bottle_refusal(names: &[String]) -> Option<String> {
+    match names {
+        [] => None,
+        [one] => Some(format!("Fast travel needs a {one}.")),
+        [rest @ .., last] => Some(format!("Fast travel needs one of these: {} or {last}.", rest.join(", "))),
+    }
+}
+
+/// The names of the [`TRAVEL_BOTTLES`] the load order holds, in that order.
+fn travel_bottle_names(sim: &mut SimState) -> Vec<String> {
+    let bottles: Vec<FormId> = TRAVEL_BOTTLES.iter().filter_map(|e| sim.forms.by_edid(e)).collect();
+    bottles.into_iter().filter_map(|b| sim.name(b).map(|n| n.into_owned())).filter(|n| !n.is_empty()).collect()
+}
 
 /// One of [`TRAVEL_BOTTLES`] the player carries.
 fn travel_bottle(sim: &mut SimState) -> Option<FormId> {
@@ -271,12 +291,12 @@ fn setting_str(sim: &SimState, name: &str) -> Option<String> {
 /// flagged Can Travel To, or made a target by ShowMap or ShowAllMapMarkers.
 fn travel_target(st: &DataState, script: Option<&ScriptState>, m: &read::Marker) -> bool {
     if super::is_codemod_marker(m.form) {
-        return st.discovered.contains(&m.form) && (m.flags & fnv_game::nvse_lu2::MARKER_TRAVEL != 0);
+        return st.discovered.contains(&m.form) && (m.flags & fnv_extender::nvse_lu2::MARKER_TRAVEL != 0);
     }
     if let Some(rt) = script.and_then(|s| s.rt.as_ref()) {
         let id = FormId(m.form);
         if rt.game.marker_flags(id).is_some() {
-            if rt.game.marker_flag_override(id, fnv_game::nvse_lu2::MARKER_TRAVEL) == Some(false) {
+            if rt.game.marker_flag_override(id, fnv_extender::nvse_lu2::MARKER_TRAVEL) == Some(false) {
                 return false;
             }
             return st.discovered.contains(&m.form) || rt.game.marker_travel(id);
@@ -375,7 +395,8 @@ pub fn answer(
     }
     st.popup = Some(match refusal(&checks) {
         Some(r) => {
-            let text = setting_str(&sim, r.setting()).unwrap_or_else(|| r.own_text().to_string());
+            let named = if r == Refusal::NoBottle { bottle_refusal(&travel_bottle_names(&mut sim)) } else { None };
+            let text = named.or_else(|| setting_str(&sim, r.setting())).unwrap_or_else(|| r.own_text().to_string());
             let why = match (r, &hostile) {
                 (Refusal::HostilesNear, Some(n)) => format!("{n} is hostile and within {distance:.0} units"),
                 _ => format!("{r:?}"),
@@ -641,7 +662,7 @@ pub fn depart(
             (p.cell, p.pos, p.rot) = (cell, t.travel.feet, [0.0, 0.0, t.rot[2]]);
         }
         g.player_entered(cell);
-        // GetPCFastTravelled (`fnv_game::nvse_jip12`).
+        // GetPCFastTravelled (`fnv_extender::nvse_jip12`).
         g.note_fast_travel();
         let brought = g.bring_teammates(from);
         info!("fast travel: under way to {}; {} teammate(s) or follower(s) come along", FormId(t.to), brought.len());
@@ -813,6 +834,16 @@ end)"#,
         assert_eq!(p.take(p.selected), None);
         let r = Popup::refused("No.".into());
         assert_eq!((r.buttons.len(), r.take(0)), (1, None));
+    }
+
+    /// The refusal is our words around whatever names the records give [design: LEGAL.md].
+    #[test]
+    fn the_bottle_refusal_names_the_records_it_is_given() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(bottle_refusal(&[]), None);
+        assert_eq!(bottle_refusal(&n(&["Fizz"])).as_deref(), Some("Fast travel needs a Fizz."));
+        assert_eq!(bottle_refusal(&n(&["Fizz", "Pop"])).as_deref(), Some("Fast travel needs one of these: Fizz or Pop."));
+        assert_eq!(bottle_refusal(&n(&["Fizz", "Pop", "Zing"])).as_deref(), Some("Fast travel needs one of these: Fizz, Pop or Zing."));
     }
 
     /// A game whose one item, `BOTTLE`, has `edid` for its editor ID.

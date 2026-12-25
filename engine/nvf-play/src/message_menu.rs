@@ -104,7 +104,7 @@ pub struct MessagePanel {
     /// Which showing of a box `view` is (`fnv_game::Game::front_box`'s serial), so a box
     /// replaced by one alike in every word is a new box too.
     pub showing: Option<u64>,
-    /// The first button the hand-built box shows when it has more than [`VISIBLE_ROWS`]
+    /// The first button the box shows when it has more than [`VISIBLE_ROWS`]
     /// (0 otherwise): the list's scroll.
     pub first: usize,
 }
@@ -551,16 +551,21 @@ fn spawn_box(
     });
 }
 
-/// The pointer chooses the button it comes onto; the wheel scrolls a list of more than
+/// The pointer chooses the button it comes onto, not one scrolled under it while it stands
+/// still (a scrolled box's rows are new ones: Down past the shown rows would jump back to
+/// the pointer's row, #8267); the wheel scrolls a list of more than
 /// [`VISIBLE_ROWS`] buttons ([`MessagePanel::scroll`]).
 fn point(
     buttons: Query<(&PointerState, &BoxButton), Changed<PointerState>>,
     mut panel: ResMut<MessagePanel>,
     mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
     mut left: Local<f32>,
+    windows: Query<&Window, With<bevy::window::PrimaryWindow>>,
+    mut still: Local<Still>,
 ) {
+    let still = still.seen(panel.showing, panel.first, windows.single().ok().and_then(Window::cursor_position));
     for (interaction, b) in &buttons {
-        if *interaction == PointerState::Hovered && panel.selected != b.0 {
+        if *interaction == PointerState::Hovered && !still && panel.selected != b.0 {
             panel.selected = b.0;
         }
     }
@@ -579,6 +584,28 @@ fn point(
     if by != 0 {
         // The wheel turned away from the player (up) shows the rows above.
         panel.scroll(-by);
+    }
+}
+
+/// Where the pointer stood when the list last scrolled, with the box and the scroll seen.
+#[derive(Default)]
+struct Still {
+    seen: (Option<u64>, usize),
+    at: Option<Vec2>,
+}
+
+impl Still {
+    /// Whether the pointer has stood still since the list of the box `showing` scrolled.
+    fn seen(&mut self, showing: Option<u64>, first: usize, pointer: Option<Vec2>) -> bool {
+        if self.seen != (showing, first) {
+            // Another box starts at its top: the row under the pointer is chosen as always.
+            self.at = pointer.filter(|_| self.seen.0 == showing);
+            self.seen = (showing, first);
+        }
+        if self.at != pointer {
+            self.at = None;
+        }
+        self.at.is_some()
     }
 }
 
@@ -823,6 +850,20 @@ People like you.", &["Ok"]);
         // A new box starts at its top.
         p.set(Some(view(None, "y", &["a"])));
         assert_eq!((p.first, p.selected), (0, 0));
+    }
+
+    #[test]
+    fn a_pointer_standing_still_chooses_no_row_scrolled_under_it() {
+        let (mut s, a, b) = (Still::default(), Some(Vec2::new(5.0, 5.0)), Some(Vec2::new(5.0, 9.0)));
+        assert!(!s.seen(Some(1), 0, a), "a box opened under the pointer");
+        assert!(s.seen(Some(1), 1, a), "scrolled");
+        assert!(s.seen(Some(1), 1, a), "until it moves");
+        assert!(!s.seen(Some(1), 1, b));
+        assert!(!s.seen(Some(1), 1, a), "moving back is a move");
+        assert!(s.seen(Some(1), 0, a), "scrolled back to the top");
+        assert!(!s.seen(Some(2), 0, a), "another box");
+        // No cursor (touch): never still.
+        assert!(!s.seen(Some(2), 3, None));
     }
 
     #[test]

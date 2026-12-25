@@ -236,7 +236,7 @@ remain [hypothesis] until an interactive-desktop multi-rule capture runs.
   file-count cap). The existing reader obtains a file before its accepted-size check; this
   is not a pre-read allocation cap.
 
-The cached `ysi_filename` configuration snapshot backs `crates/fnv-game/src/nvse_small.rs`
+The cached `ysi_filename` configuration snapshot backs `crates/fnv-extender/src/nvse_small.rs`
 for all four `ySIGetTrait` / `ySISetTrait` traits — `"tag"`, `"string"`, `"icon"`, and
 `"filename"` (case-insensitive) — without aborting scripts on unmatched, untagged,
 ambiguous, non-item, or missing-config queries [documented: GECK wiki

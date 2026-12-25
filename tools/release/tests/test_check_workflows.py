@@ -45,7 +45,7 @@ class CheckWorkflows(unittest.TestCase):
         # A job limited to one owner's name would stop, silently, when the repository moves to
         # its organisation (#9647).
         owners = "contains(fromJSON('[\"LootJunkieAzza/NVForever\", \"Forever-Engine/NVForever\"]'), github.repository)"
-        for name in ("main-red", "mirror-gitlab", "nightly"):
+        for name in ("main-red", "mirror-gitlab", "nightly", "profiler"):
             text = (ROOT / ".github" / "workflows" / f"{name}.yml").read_text(encoding="utf-8")
             self.assertIn(owners, text, name)
         for f in (ROOT / ".github" / "workflows").glob("*.yml"):

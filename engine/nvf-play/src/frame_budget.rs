@@ -188,6 +188,8 @@ pub struct StreamPace {
     filled: usize,
     /// Nanoseconds of streaming work reported since the last [`StreamPace::frame`].
     spent: AtomicU64,
+    /// The same of the frame before, behind a loading screen too.
+    last_spent: Duration,
     frames: u64,
     scaled: u64,
     scale_sum: f64,
@@ -241,7 +243,7 @@ impl Default for StreamPace {
 
 impl StreamPace {
     pub fn new(mode: Mode) -> Self {
-        Self { mode, scale: 1.0, share: FRAME_SHARE, allowance: None, held_back: AtomicBool::new(false), capped: 0, own: [0.0; WINDOW], raw: [0.0; WINDOW], next: 0, filled: 0, spent: AtomicU64::new(0), frames: 0, scaled: 0, scale_sum: 0.0, least: 1.0, hides: door_hidden(), waits: frame_budget(), black: false, held: false, began: None, number: 0, limit: None, usual: Default::default(), late: AtomicU64::new(0), asked: Default::default(), counts: Counts::default() }
+        Self { mode, scale: 1.0, share: FRAME_SHARE, allowance: None, held_back: AtomicBool::new(false), capped: 0, own: [0.0; WINDOW], raw: [0.0; WINDOW], next: 0, filled: 0, spent: AtomicU64::new(0), last_spent: Duration::ZERO, frames: 0, scaled: 0, scale_sum: 0.0, least: 1.0, hides: door_hidden(), waits: frame_budget(), black: false, held: false, began: None, number: 0, limit: None, usual: Default::default(), late: AtomicU64::new(0), asked: Default::default(), counts: Counts::default() }
     }
 
     /// What the frame's jobs have reported so far.
@@ -372,6 +374,11 @@ impl StreamPace {
         }
     }
 
+    /// The streaming work the jobs reported in the frame before.
+    pub fn last_spent(&self) -> Duration {
+        self.last_spent
+    }
+
     /// Reports the time from now until the returned value is dropped.
     pub fn spending(&self) -> Spending<'_> {
         Spending { pace: self, since: Instant::now() }
@@ -381,7 +388,8 @@ impl StreamPace {
     /// do not apply there, and its frames say nothing of the frame rate).
     pub fn frame(&mut self, frame: f32, held: bool) {
         self.held = held;
-        let spent = Duration::from_nanos(self.spent.swap(0, Ordering::Relaxed)).as_secs_f32();
+        self.last_spent = Duration::from_nanos(self.spent.swap(0, Ordering::Relaxed));
+        let spent = self.last_spent.as_secs_f32();
         if held {
             // Behind a loading screen the jobs get their whole budgets, not the gameplay
             // frames' scale and allowance from before it; the median is kept for after.
@@ -433,7 +441,7 @@ impl StreamPace {
         if was_black && !held {
             // The black's own length and loading work, not play's: nothing to learn from it.
             self.held = false;
-            self.spent.store(0, Ordering::Relaxed);
+            self.last_spent = Duration::from_nanos(self.spent.swap(0, Ordering::Relaxed));
             self.held_back.store(false, Ordering::Relaxed);
             self.follow_medians();
         } else {

@@ -6,6 +6,8 @@
 
 #[path = "talk/find_force_greet.rs"]
 mod find_force_greet;
+#[path = "talk/package_talks.rs"]
+mod package_talks;
 
 use fnv_ai::errand::Act;
 use fnv_ai::{Activity, Ai, AiConfig, AiEvent, Talking};
@@ -150,6 +152,10 @@ fn topic_of_type(id: u32, edid: &str, line: Option<(u32, u16, &str)>, kind: u8) 
 }
 
 const G_DAYS: u32 = 0x805;
+/// Raised by the lines of the elder's talk, and set by the end of its package
+/// (`talk/package_talks.rs`).
+const G_TALK: u32 = 0x807;
+const G_ENDED: u32 = 0x808;
 const QUEST: u32 = 0x810;
 const GREETING: u32 = 0x811;
 const T_SAY: u32 = 0x812;
@@ -162,6 +168,12 @@ const T_HELLO: u32 = 0x815;
 const I_HI: u32 = 0x81B;
 const T_TALK: u32 = 0x816;
 const I_TALK: u32 = 0x81C;
+// The elder's talk with the doctor (three lines, the last with Goodbye), and the
+// caller's one line (`talk/package_talks.rs`).
+const T_ELDER: [u32; 3] = [0x8A0, 0x8A1, 0x8A2];
+const I_ELDER: [u32; 3] = [0x8A4, 0x8A5, 0x8A6];
+const T_CALL: u32 = 0x8A3;
+const I_CALL: u32 = 0x8A7;
 const STAT: u32 = 0x820;
 const ACTI: u32 = 0x821;
 const STOOL: u32 = 0x822;
@@ -178,6 +190,9 @@ const P_STAND: u32 = 0x838;
 const P_FIND_PLAYER: u32 = 0x839;
 const P_HOLD: u32 = 0x83A;
 const P_SAY_END: u32 = 0x83B;
+const P_ELDER: u32 = 0x83C;
+const P_DOCTOR_GREET: u32 = 0x83D;
+const P_CALL: u32 = 0x83E;
 // Bases.
 const N_GREET: u32 = 0x840;
 const N_COME: u32 = 0x841;
@@ -191,6 +206,8 @@ const N_STAND: u32 = 0x848;
 const N_FINDER: u32 = 0x849;
 const N_HOLD: u32 = 0x84A;
 const N_SAY_END: u32 = 0x84B;
+const N_ELDER: u32 = 0x84C;
+const N_DOCTOR: u32 = 0x84D;
 // The cell and its references.
 const CELL: u32 = 0x860;
 const TRIGGER: u32 = 0x870;
@@ -209,6 +226,8 @@ const R_STAND: u32 = 0x888;
 const R_FINDER: u32 = 0x889;
 const R_HOLD: u32 = 0x88A;
 const R_SAY_END: u32 = 0x88B;
+const R_ELDER: u32 = 0x88C;
+const R_DOCTOR: u32 = 0x88D;
 
 const PLAYER: u32 = 0x14;
 const GOODBYE: u16 = 0x0001;
@@ -216,6 +235,8 @@ const ROOM: Space = Space::Interior(CELL);
 /// Where the greeter stands, and its trigger box: x 300 to 900, y 250 to 950.
 const GREETER: [f32; 3] = [600.0, 900.0, 0.0];
 const CORNER: [f32; 3] = [100.0, 100.0, 0.0];
+/// Where the doctor stands.
+const DOCTOR_AT: [f32; 3] = [1000.0, 1000.0, 0.0];
 /// The stool a seated talker waits on.
 const STOOL_AT: [f32; 3] = [600.0, 1100.0, 0.0];
 
@@ -228,6 +249,8 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         glob(0x804, "GameHour", 12.0),
         glob(G_DAYS, "GameDaysPassed", 5.0),
         glob(0x806, "TimeScale", 30.0),
+        glob(G_TALK, "TalkSoFar", 0.0),
+        glob(G_ENDED, "TalkEnded", 0.0),
     ]
     .concat();
     let player = (0, PLAYER, 0);
@@ -248,6 +271,13 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         // Weintraub's VVault21SarahStartTour shape (issue #7416).
         with_end_topic(talk_pack(P_SAY_END, "SayALineThenEnd", flags::MUST_COMPLETE, None, None, (0, PLAYER, 200), T_SAY, true), T_CHATTER),
         talk_pack(P_TO_NPC, "TalkToAnActor", 0, None, None, (0, R_GREET, 200), T_TALK, false),
+        // Elder Lyons's shape (MQ06ElderTalktoLi, issue #9508): a talk with an actor, its
+        // end (POEA) said aloud so that a test hears it.
+        with_end_topic(talk_pack(P_ELDER, "ElderTalksToDoctor", 0, None, None, (0, R_DOCTOR, 200), T_ELDER[0], false), T_CHATTER),
+        talk_pack(P_DOCTOR_GREET, "DoctorGreets", 0, None, None, (0, PLAYER, 2000), GREETING, false),
+        // Defender Morgan's shape (FFOutcastMorganYellForCasdin, issue #9161): a script
+        // package saying one line to an actor.
+        talk_pack(P_CALL, "CallsTheDoctor", 0, None, None, (0, R_DOCTOR, 200), T_CALL, true),
         talk_pack(P_MUTE, "NothingToSay", flags::MUST_COMPLETE, None, None, (0, PLAYER, 200), T_EMPTY, false),
         // Benny's shape in the Tops' suite: wait at a stool (radius 128), no trigger
         // location, the player within 256.
@@ -276,10 +306,15 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         npc(N_FINDER, "Finder", &[P_FIND_PLAYER]),
         npc(N_HOLD, "Holder", &[P_HOLD]),
         npc(N_SAY_END, "SayerToo", &[P_SAY_END]),
+        npc(N_ELDER, "Elder", &[P_ELDER, P_STAND]),
+        npc(N_DOCTOR, "Doctor", &[P_DOCTOR_GREET, P_STAND]),
     ]
     .concat();
     let quest = record(b"QUST", QUEST, &[sub(b"EDID", z("TalkQuest")), sub(b"DATA", [vec![1, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())]);
     let dial = [topic(GREETING, "GREETING", Some((I_HELLO, greeting, "Hello there."))), topic(T_SAY, "SayTopic", Some((I_SAY, 0, "Mind the step."))), topic(T_EMPTY, "EmptyTopic", None), topic(T_CHATTER, "IdleChatter", Some((I_CHATTER, 0, "Hot one today."))), topic_of_type(T_TALK, "TalkToYou", Some((I_TALK, 0, "Got a minute?")), 1)].concat();
+    let long = "And so it went on, line after line, for as long as anybody in the room could remember it.";
+    let elder: Vec<u8> = (0..3).flat_map(|i| topic_of_type(T_ELDER[i], &format!("ElderTalk{i}"), Some((I_ELDER[i], if i == 2 { GOODBYE } else { 0 }, long)), 1)).collect();
+    let dial = [dial, elder, topic_of_type(T_CALL, "CallTopic", Some((I_CALL, GOODBYE, "You are wanted outside.")), 1)].concat();
     let dial = if hello { [dial, topic(T_HELLO, "HELLO", Some((I_HI, 0, "Morning.")))].concat() } else { dial };
     let bases = [
         record(b"STAT", STAT, &[sub(b"EDID", z("Marker"))]),
@@ -304,6 +339,8 @@ fn plugin_bytes(greeting: u16, hello: bool) -> Vec<u8> {
         placed(b"ACHR", R_FINDER, "FinderRef", N_FINDER, CORNER, None),
         placed(b"ACHR", R_HOLD, "HolderRef", N_HOLD, GREETER, None),
         placed(b"ACHR", R_SAY_END, "SayerTooRef", N_SAY_END, CORNER, None),
+        placed(b"ACHR", R_ELDER, "ElderRef", N_ELDER, CORNER, None),
+        placed(b"ACHR", R_DOCTOR, "DoctorRef", N_DOCTOR, DOCTOR_AT, None),
     ]
     .concat();
     let cell = [record(b"CELL", CELL, &[sub(b"EDID", z("Room"))]), group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
@@ -397,7 +434,7 @@ struct Sim<'a> {
 /// A game with one actor handed to the AI and the player standing at `player`.
 fn sim<'a>(f: &'a Fixture, actor: u32, player: [f32; 3]) -> Sim<'a> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut game = Game::new(&f.data, world, GameConfig { strict: true, frame_seconds: 0.25, package_interval: Some(10.0), ..GameConfig::default() });
+    let mut game = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, frame_seconds: 0.25, package_interval: Some(10.0), ..GameConfig::default() });
     game.new_game();
     let mut ai = Ai::new(AiConfig { walk_speed: 100.0, run_speed: 400.0, ..AiConfig::default() });
     ai.add(&game, FormId(actor)).unwrap();
@@ -999,7 +1036,7 @@ fn an_actor_with_nothing_to_say_is_done_with_its_package() {
 fn an_actor_waits_for_a_player_who_is_nowhere() {
     let f = fixture();
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut game = Game::new(&f.data, world, GameConfig { strict: true, frame_seconds: 0.25, package_interval: Some(10.0), ..GameConfig::default() });
+    let mut game = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, frame_seconds: 0.25, package_interval: Some(10.0), ..GameConfig::default() });
     game.new_game();
     let mut ai = Ai::new(AiConfig::default());
     ai.add(&game, FormId(R_COME)).unwrap();
@@ -1266,7 +1303,7 @@ fn a_fixed_actor_never_turns() {
 /// would cross the room in one update, a walk does not.
 fn far_sim<'a>(f: &'a Fixture, actor: u32, player: [f32; 3]) -> Sim<'a> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut game = Game::new(&f.data, world, GameConfig { strict: true, frame_seconds: 0.25, package_interval: Some(10.0), ..GameConfig::default() });
+    let mut game = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, frame_seconds: 0.25, package_interval: Some(10.0), ..GameConfig::default() });
     game.new_game();
     let mut ai = Ai::new(AiConfig { walk_speed: 2.0, run_speed: 400.0, ..AiConfig::default() });
     ai.add(&game, FormId(actor)).unwrap();
@@ -1313,6 +1350,36 @@ fn far_away_a_dialogue_package_walks_its_actor_to_the_player_but_does_not_talk()
     s.run(10.0);
     assert_eq!(s.talks(), 1);
     assert!(flat(s.agent(R_COME).walker.feet, [1100.0, 1100.0, 0.0]) <= 150.0);
+}
+
+/// #2405, Malcolm Holmes after the player went indoors and came out again: his package that
+/// goes up to the player starts in the place he was put at, which no door leads out of. Out
+/// of sight he is put back where he stood and sets off from there.
+#[test]
+fn an_actor_put_away_is_put_back_for_the_player_it_is_to_talk_to() {
+    use fnv_nav::record::{NavMeshRecord, Triangle};
+    let f = fixture();
+    let mut s = far_sim(&f, R_COME, [1100.0, 1100.0, 0.0]);
+    // The holding place: an island of the same cell.
+    let island = [3000.0, 3000.0, 0.0];
+    let sheet = |id: u32, at: f32, side: f32| NavMeshRecord {
+        form_id: id,
+        vertices: vec![[at, at, 0.0], [at + side, at, 0.0], [at + side, at + side, 0.0], [at, at + side, 0.0]],
+        triangles: vec![Triangle { v: [0, 1, 2], edges: [-1, -1, 1], flags: 0, cover: 0 }, Triangle { v: [0, 2, 3], edges: [0, -1, -1], flags: 0, cover: 0 }],
+        ..Default::default()
+    };
+    let (room, holding) = (sheet(1, 0.0, 1200.0), sheet(2, 2900.0, 200.0));
+    s.nav = NavGraph::assemble(&[(&room, Some(CELL), Some(ROOM)), (&holding, Some(CELL), Some(ROOM))]);
+    let me = FormId(R_COME);
+    s.game.set_actor_place(me, Some(FormId(CELL)), island, 0.0).unwrap();
+    s.ai.relocate(&mut s.game, me);
+    s.game.extra.entry(me).or_default().put_from = Some(fnv_game::game::PutFrom { from: (FormId(CELL), CORNER), to: (FormId(CELL), island) });
+    for _ in 0..4 {
+        next_far_update(&mut s);
+    }
+    assert!(s.ai.events.iter().any(|e| e.actor == me && matches!(e.event, AiEvent::PutBack { .. })), "{:?}", s.ai.events);
+    assert!(s.agent(R_COME).walker.feet[0] < 1200.0, "{:?}", s.agent(R_COME).walker.feet);
+    assert_eq!(s.agent(R_COME).activity, Activity::Travelling);
 }
 
 #[test]
@@ -1921,7 +1988,7 @@ fn a_dialogue_trigger_box_greets_when_player_capsule_grazes_outer_edge() {
     // Shape 3 (collision plane) in JIP14 primitives must not act as a trigger box.
     let marker_trig = Trigger::NearReference { reference: FormId(MARK_WAIT), radius: 0.0 };
     assert!(!marker_trig.has_room(&s.game));
-    s.game.other.jip14.primitives.insert(FormId(MARK_WAIT), fnv_game::nvse_jip14::ScriptPrimitive { shape: 3, bounds: [500.0, 500.0, 500.0] });
+    s.game.other.jip14.primitives.insert(FormId(MARK_WAIT), fnv_extender::nvse_jip14::ScriptPrimitive { shape: 3, bounds: [500.0, 500.0, 500.0] });
     assert!(!marker_trig.has_room(&s.game));
     assert!(!marker_trig.holds_actor(&s.game, actor_place, FormId(PLAYER), at([200.0, 1000.0, 0.0])));
     s.game.other.jip14.primitives.remove(&FormId(MARK_WAIT));

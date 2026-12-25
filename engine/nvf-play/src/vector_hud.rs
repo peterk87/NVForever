@@ -692,7 +692,7 @@ pub fn draw(shape: &Shape, scale: f32) -> (usize, usize, Vec<u8>) {
     let mut encode = |i: usize, dark: &[f32]| {
         let alpha = &ink.alpha[i..i + dark.len()];
         let pixels = &mut rgba[4 * i..4 * (i + dark.len())];
-        for ((a, g), pixel) in alpha.iter().zip(dark).zip(pixels.chunks_exact_mut(4)) {
+        for ((a, g), pixel) in alpha.iter().zip(dark).zip(pixels.as_chunks_mut::<4>().0) {
             if *a == 0.0 && *g == 0.0 { continue; }
             if *a == 1.0 && g.is_finite() {
                 pixel.fill(255);
@@ -1812,7 +1812,7 @@ pub fn whole_pixel_size(spawned: (Val, Val), texels: UVec2, view: DecorView) -> 
     };
     let (w, h) = (px(spawned.0)?, px(spawned.1)?);
     let (tw, th) = (texels.x as f32, texels.y as f32);
-    ((w - tw).abs() <= 1.0 && (h - th).abs() <= 1.0 && view.scale_factor > 0.0).then(|| (Val::Px(tw / view.scale_factor), Val::Px(th / view.scale_factor)))
+    ((w - tw).abs() <= 1.0 && (h - th).abs() <= 1.0 && view.scale_factor > 0.0).then_some((Val::Px(tw / view.scale_factor), Val::Px(th / view.scale_factor)))
 }
 
 /// A node drawn only while Sharp (a shape with no picture to swap: the condition bar's) or

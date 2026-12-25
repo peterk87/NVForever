@@ -1094,7 +1094,7 @@ fn update(
             } else {
                 let first_attack = ask.mark == 0 && ask.stage == CamStage::Shoot;
                 let names: Vec<String> = shots.iter().map(|s| rt.game.data.name(*s)).collect();
-                let first_def = shots.first().and_then(|s| fnv_game::nvse_jg5::camera_shot(&rt.game, *s));
+                let first_def = shots.first().and_then(|s| fnv_extender::nvse_jg5::camera_shot(&rt.game, *s));
                 let first_fp = first_def.is_some_and(|d| d.has(FIRST_PERSON_CAMERA));
                 let first_has_model = !first_fp
                     && first_def
@@ -1250,7 +1250,7 @@ fn update(
         }
         let next = show.shots.get(show.next).copied().filter(|_| stop.is_none() && !(shows_fly && show.next > 0 && !proj_in_flight));
         // A shot a script changed (SetCameraShot…, `nvse_jg5`) plays as changed.
-        let next = next.and_then(|s| fnv_game::nvse_jg5::camera_shot(&rt.game, s).map(|d| (Some(s), d.clone()))).or_else(|| show.fallback.take().filter(|_| stop.is_none()).map(|d| (None, d)));
+        let next = next.and_then(|s| fnv_extender::nvse_jg5::camera_shot(&rt.game, s).map(|d| (Some(s), d.clone()))).or_else(|| show.fallback.take().filter(|_| stop.is_none()).map(|d| (None, d)));
         match next {
             Some((s, def)) => {
                 show.next += 1;
@@ -2091,6 +2091,7 @@ mod tests {
                         dir: [1.0, 0.0, 0.0],
                         scripted: Some(Fate::Sever),
                         roll: None,
+                        dressing: false,
                     });
                 })
                 .in_set(crate::PlaySet::Activation)

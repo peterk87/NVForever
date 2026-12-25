@@ -138,7 +138,8 @@ fn package_includes_assets_and_reports_skipped() {
         "scene.blend1",
         "paint.psd",
         "model.bak",
-        "MODEL.BAK",
+        // Another stem: `MODEL.BAK` is the same file as `model.bak` on Windows.
+        "OLD.BAK",
     ] {
         fs::write(assets.join(name), b"left out").unwrap();
     }
@@ -151,7 +152,7 @@ fn package_includes_assets_and_reports_skipped() {
             "assets/.DS_Store",
             "assets/.cache",
             "assets/.hidden",
-            "assets/MODEL.BAK",
+            "assets/OLD.BAK",
             "assets/Thumbs.db",
             "assets/desktop.ini",
             "assets/model.bak",

@@ -85,7 +85,9 @@ when `HUDMainMenu/JLM/_JLMVisible > 0`, or when `Control::Rest`'s binding is scr
 (`DisableKey`) while `HUDMainMenu/JLM/_JLMExists > 0` ([hypothesis]: `JLMCrosshairEventHandler`
 calls `DisableKey` one frame before `JLMMainLoopEventHandler` sets `_JLMVisible = 1`, so this
 closes the first-frame window while keeping NVForever's list active when JLM is absent or
-disabled in MCM).
+disabled in MCM). With `JustAssortedMods.esp` enabled and Quick Loot on, the launcher's Mods page,
+the row's note on its Settings page and the game's log (`mod overlap (jlm-quick-loot)`) say
+so and how to keep one (`nvf_settings_layout::mod_overlap`, #8682); a warning only.
 The list stays on a reference only while it stays what it was: a pocket whose owner stands up,
 dies or turns hostile, a knocked-out body that wakes, or a change of theft makes the list anew
 (or none). The frame a list appears it takes no keys (the systems that read Ready Item and the

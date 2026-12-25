@@ -8,7 +8,8 @@
 //! stores ([`interior_power`], #5330). It takes the place of Bevy's atmospheric fog, which nothing
 //! here uses: [`falloff`] packs near, far and power where that fog keeps its extinction.
 
-use bevy::pbr::FogFalloff;
+use crate::sky::SkyState;
+use bevy::pbr::{DistanceFog, FogFalloff};
 use bevy::prelude::*;
 use bevy::shader::Shader;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -186,10 +187,98 @@ pub fn interior_power(_stored: f32) -> f32 {
 
 /// The share of fog colour at `distance`, as the patched shader computes it.
 pub fn share(near: f32, far: f32, power: f32, distance: f32) -> f32 {
-    let t = ((distance - near) / (far - near).max(1.0)).clamp(0.0, 1.0);
     let power = if power > 0.0 { power } else { 1.0 };
+    power_step(span_t(near, far, distance), power)
+}
+
+/// The normalised distance at `distance` on a fog from `near` to `far`, as [`GAME_FOG`]'s
+/// `fog_t`: (distance − near) / max(far − near, 1), clamped to 0..1 [documented: `GAME_FOG`
+/// above]. A value that is not a number stays one (`f32::clamp` keeps NaN, as inf / inf
+/// gives): what that means is each reader's own guard (heat_haze.rs reads it as thick fog,
+/// [`power_step`] as none).
+pub fn span_t(near: f32, far: f32, distance: f32) -> f32 {
+    ((distance - near) / (far - near).max(1.0)).clamp(0.0, 1.0)
+}
+
+/// The curve's step for a normalised distance `t` ([`span_t`]): t^power above 0, else 0 (a
+/// NaN t too). The power is taken as given; each reader guards it first ([`share`]: a power
+/// not above 0 is 1).
+pub fn power_step(t: f32, power: f32) -> f32 {
     if t > 0.0 { t.powf(power) } else { 0.0 }
 }
+
+/// A fog curve in game units: near, far and power as [`falloff`] packs them, and strength,
+/// the fog colour's alpha. The share of fog colour at a distance is [`power_step`] of
+/// [`span_t`], times the strength [documented: `GAME_FOG` above]. The one curve type of the
+/// CPU readers (#6469, slice D1): medium_air.rs's `AirFog` is this type. Each reader keeps
+/// its own guards around the shared steps, bit for bit as before [design, #6469;
+/// docs/design/graphics-enhanced.md, "One fog curve on the CPU"].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FogCurve {
+    pub near: f32,
+    pub far: f32,
+    pub power: f32,
+    pub strength: f32,
+}
+
+impl FogCurve {
+    /// No fog: strength 0 (a camera without the game's fog or Bevy's linear one).
+    pub const NONE: Self = Self { near: 0.0, far: 0.0, power: 1.0, strength: 0.0 };
+
+    /// The normalised distance at `distance` ([`span_t`]).
+    pub fn t(&self, distance: f32) -> f32 {
+        span_t(self.near, self.far, distance)
+    }
+
+    /// The curve a camera's fog draws (as [`falloff`] packs it): the game's curve
+    /// (`Atmospheric`: extinction near, far and power; `inscattering.x` above 0.5 the
+    /// display-value blend), Bevy's linear fallback (power 1, blended in linear light),
+    /// anything else [`Self::NONE`]. The strength is the colour's alpha; with the curve come
+    /// the colour's linear rgb and whether the blend is in display values.
+    pub fn from_distance_fog(fog: &DistanceFog) -> (Self, Vec3, bool) {
+        let colour = fog.color.to_linear();
+        let rgb = Vec3::new(colour.red, colour.green, colour.blue);
+        let strength = colour.alpha;
+        match fog.falloff {
+            FogFalloff::Atmospheric { extinction, inscattering } => (Self { near: extinction.x, far: extinction.y, power: extinction.z, strength }, rgb, inscattering.x > 0.5),
+            FogFalloff::Linear { start, end } => (Self { near: start, far: end, power: 1.0, strength }, rgb, false),
+            _ => (Self::NONE, rgb, false),
+        }
+    }
+}
+
+/// The weather's fog curve as the sky hands it to the fog uniform this frame (sky.rs
+/// `update_sky`), before sky.rs `apply_cell_fog_scaled` applies a visual preset's
+/// `fog_density` (other than 1: the near, held at 0 or above, and the far times
+/// 1 / `fog_density`, the far kept at least 1 beyond the near; at or below 1e-4, or not a
+/// number: the fog cleared by an alpha of 0, the weather's near and far kept): `--fog` (near
+/// and far at full strength) in place of the weather's, else [`SkyState::fog`] (the fade, the
+/// scripts' SetWeatherTraitNumeric fog and a code mod's fog applied there); the power
+/// [`SkyState::fog_power`] (1 under `--fog`). `None` without fog [documented: sky.rs].
+/// The decode of aerial.rs, haze.rs, night_sky.rs and shafts.rs; sky.rs keeps its own two
+/// copies until slice D2 (#6469).
+pub fn weather_curve(sky: &SkyState) -> Option<FogCurve> {
+    let (near, far, strength) = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog())?;
+    Some(FogCurve { near, far, power: sky.fog_power(), strength })
+}
+
+/// [`weather_curve`] for the readers that take the power with or without fog (aerial.rs,
+/// haze.rs, night_sky.rs): near, far and strength (`None` without fog), and the power
+/// [`SkyState::fog_power`] gives either way. Transitional: it exists only because those three
+/// take the power when there is no fog today; slice D2 folds it into the air's description
+/// (#6469). It decodes nothing itself: read the weather's fog through [`weather_curve`], never
+/// a second way.
+pub fn weather_parts(sky: &SkyState) -> (Option<(f32, f32, f32)>, f32) {
+    match weather_curve(sky) {
+        Some(c) => (Some((c.near, c.far, c.strength)), c.power),
+        None => (None, sky.fog_power()),
+    }
+}
+
+/// The readers give the same bits as before the one curve (#6469, slice D1).
+#[cfg(test)]
+#[path = "fog_parity_tests.rs"]
+mod parity_tests;
 
 /// The vendored bevy_pbr `fog.wesl` with [`GAME_FOG`] in place, as [`patch_fog`] makes it
 /// (for the shader tests here and in haze.rs).

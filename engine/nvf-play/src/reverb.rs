@@ -756,11 +756,11 @@ impl Reverb {
         for block in frames.chunks_mut(2 * BLOCK) {
             let mut x = [0.0; BLOCK];
             let n = block.len() / 2;
-            for (x, f) in x.iter_mut().zip(block.chunks_exact(2)) {
+            for (x, f) in x.iter_mut().zip(block.as_chunks::<2>().0) {
                 *x = 0.5 * (f[0] + f[1]) * send();
             }
             self.wet(&x[..n], &mut wet);
-            for ((f, l), r) in block.chunks_exact_mut(2).zip(&wet[0]).zip(&wet[1]) {
+            for ((f, l), r) in block.as_chunks_mut::<2>().0.iter_mut().zip(&wet[0]).zip(&wet[1]) {
                 f[0] += l;
                 f[1] += r;
             }
@@ -791,7 +791,7 @@ impl Reverb {
         let mut wet = [[0.0; BLOCK]; 2];
         for block in frames[..2 * left].chunks_mut(2 * BLOCK) {
             self.wet(&[0.0; BLOCK][..block.len() / 2], &mut wet);
-            for ((f, l), r) in block.chunks_exact_mut(2).zip(&wet[0]).zip(&wet[1]) {
+            for ((f, l), r) in block.as_chunks_mut::<2>().0.iter_mut().zip(&wet[0]).zip(&wet[1]) {
                 (f[0], f[1]) = (*l, *r);
             }
         }

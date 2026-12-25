@@ -185,6 +185,7 @@ impl Phase2aHost for Phase2aBridge {
                 | Phase2aCommand::SpawnParticleEmitter { .. }
                 | Phase2aCommand::UpdateParticleEmitter { .. }
                 | Phase2aCommand::BurstParticles { .. }
+                | Phase2aCommand::UpdateDecal { .. }
                 | Phase2aCommand::SpawnDecal { .. }
                 | Phase2aCommand::SetPostProcessLayer { .. }
                 | Phase2aCommand::ClearPostProcessLayer { .. }

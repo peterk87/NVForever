@@ -5,6 +5,7 @@
 //! `Game::add_explosion_radiation_zone`, `Game::explosion_placed`,
 //! `Game::explosion_hit_damage`, and `PlaceAtMe` of an `EXPL`).
 
+use fnv_extender::traits::*;
 use crate::common;
 
 use common::*;
@@ -12,7 +13,7 @@ use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::actor_values;
 use fnv_game::combat::CombatRequest;
 use fnv_game::game::{Game, GameConfig, RunCtx};
-use fnv_game::nvse_jip7::{
+use fnv_extender::nvse_jip7::{
     EXPL_FLAG_ALWAYS_WORLD_ORIENTATION, EXPL_FLAG_IGNORE_IMAGE_SPACE_SWAP, EXPL_FLAG_IGNORE_LOS_CHECK, EXPL_FLAG_KNOCK_DOWN_ALWAYS, EXPL_FLAG_KNOCK_DOWN_BY_FORMULA,
     EXPL_FLAG_PUSH_SOURCE_REF_ONLY, EXPL_FLAG_RADIUS_BS_UNITS,
 };
@@ -156,7 +157,7 @@ fn fixture() -> Fixture {
 fn game(f: &Fixture) -> Game<'_> {
     let mut world = World::new(&f.forms, &f.refs, SimConfig::default());
     let _ = world.get(FormId::PLAYER_REF).map(|p| p.cell = Some(FormId(ROOM)));
-    Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
+    fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() })
 }
 
 fn q(g: &mut Game, body: &str) -> XVal {
@@ -610,7 +611,7 @@ fn explosions_placed_every_frame_leave_no_references_behind() {
     let next = g.snapshot().sim.next_dynamic;
     let mut snap: fnv_game::game::GameSnapshot = serde_json::from_str(&save_text(&g)).unwrap();
     assert_eq!(snap.drop_explosions(&f.forms), 0, "none was saved");
-    let mut back = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    let mut back = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
     assert_eq!(counts(&back), before);
     let last = (0..300).map(|_| blast_frame(&mut back)).min().unwrap();
     assert!(last.0 >= next, "FormIDs are not given again");
@@ -655,7 +656,7 @@ fn a_swollen_save_shrinks_on_load() {
     snap.sim.next_dynamic += 1;
     snap.sim.deleted_created.insert(tomb, FormId(EXPL_A));
     assert_eq!(snap.drop_explosions(&f.forms), old.len() + 1);
-    let back = Game::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
+    let back = fnv_extender::restore(&f.data, World::restore(&f.forms, &f.refs, &snap.sim).unwrap(), g.cfg, &snap).unwrap();
     assert!(back.world.peek(kept).is_some());
     assert!(old.iter().chain([&tomb]).all(|r| back.world.peek(*r).is_none() && back.world.deleted_base(*r).is_none()));
     let shrunk = save_text(&back);

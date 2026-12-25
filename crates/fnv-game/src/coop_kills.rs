@@ -185,6 +185,9 @@ impl Game<'_> {
                 .map(|p| p.to_string())
                 .collect();
             tracing::info!("co-op: {target} killed by {killer}: {xp} XP for the killer, a share of {share} for [{}]", owed.join(", "));
+            if xp <= 0.0 {
+                tracing::info!("co-op: {}", self.no_kill_xp_because(target));
+            }
         }
         let base = crate::functions::base_of(self, target);
         let npc = base.and_then(|b| self.data.actors.get(&b)).is_some_and(|d| &d.sig == b"NPC_");
@@ -200,6 +203,19 @@ impl Game<'_> {
             }
         }
         crate::experience::award(self, crate::experience::Source::Kill, host)
+    }
+
+    /// Why `target`'s death is worth no XP, for the log: what [`Game::kill_xp`] reads.
+    fn no_kill_xp_because(&self, target: FormId) -> String {
+        let (players, all) = self.extra.get(&target).map_or((0.0, 0.0), |e| (e.player_damage, e.total_damage));
+        format!(
+            "no XP for {target}: {players:.1} of the {all:.1} damage it took was the players' ({:.0}% is asked), its level is {}, kill XP x{:.2}, the tweak by level {:+.2} from the host's level {}",
+            crate::combat::setting(self, "iXPDeathRewardHealthThreshold", 40.0),
+            self.actor_level(target),
+            self.kill_xp_mult(),
+            self.tweaks.kill_xp_per_level,
+            self.player_level()
+        )
     }
 
     /// The guests' kill credits since the last call, for the engine to send.

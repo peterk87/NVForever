@@ -20,7 +20,8 @@
 //!   short of it at a distance by its weapon's reach (a shotgun or flamer close, a
 //!   sniper rifle far, a launcher clear of its own blast).
 //! - **When it fires**: only while it detects and sees its target (the latest
-//!   detection of the pair: above 0, in sight), after a reaction time from the moment it
+//!   detection of the pair: above 0, in sight; one it detected in the last 10 s it also
+//!   sees undetected, in plain view: `Game::fighter_sees`, #9213), after a reaction time from the moment it
 //!   first saw it in this fight, with its weapon drawn, and a gun only facing it (within
 //!   [`FIRE_FACING`] of straight ahead; owner's playtest list 5 item 33). A gun keeps its own cycle
 //!   (`fnv_combat::attack::Cycle`: fire rate, magazine, reload) as the player's does;
@@ -138,14 +139,13 @@
 //!   a blow decided in its clip's `a:` window goes on the combo without one [design: a
 //!   style whose Attack % reaches 100 otherwise struck every 1.2 s while in reach].
 //!
-//! - **Swimming** (#7535): a melee fighter whose character swims makes no power attack
-//!   (a creature's, a person's or a lunge) and waits [`fnv_combat::swim_melee::
-//!   SWIM_STRIKE_SLOWDOWN`] times as long between its blows, not brought forward by a
-//!   combo key, until it wades or stands again [design, #7535: combat may use modern
-//!   design; observer check 7535-melee-while-swimming]. It reads the same
-//!   swimming as the No Combat in Water hold below (`Motion::swimming`, its physics
-//!   character's), so a fighter without a character this frame fights as on land
-//!   [hypothesis: rare in deep water, as a swimmer keeps its character while it moves].
+//! - **Swimming** (#7535): a melee fighter whose character swims strikes no blow, power
+//!   attacks and lunges included, and blocks none, until it wades or stands again
+//!   ([`fnv_combat::swim_melee`]) [observed: captures p55b_swim_*_7535]. It closes in and
+//!   stays in the fight. It reads the same swimming as the No Combat in Water hold
+//!   (`Motion::swimming`, its physics character's), so a fighter without a character this
+//!   frame fights as on land [hypothesis: rare in deep water, as a swimmer keeps its
+//!   character while it moves].
 //!
 //! - **Its combat style** (CSTY, `fnv_game::combat_style`; docs/design/combat-ai.md
 //!   §10.4) [documented: GECK wiki Combat Style]: Weapon Restrictions "Melee Only" has
@@ -207,6 +207,7 @@
 //! Whom it fights is the detection states' (its combat target). Not built: throwing
 //! grenades, ammunition use (module notes: reloading), weapon choice among several.
 
+use fnv_extender::traits::*;
 use fnv_sim::form::FormMap;
 use crate::attack_anims::{AttackTimes, Move, PlayAttack, Power, PowerClip, SwingPick, DEFAULT_HIT};
 use crate::combat_stance::{self as stance, Temperament};
@@ -219,7 +220,7 @@ use crate::idles::ActorIdle;
 use crate::limbs::ActorRig;
 use crate::locomotion::{Dying, Flinch, Locomotion};
 use crate::ragdoll::Corpse;
-use crate::body_weapons::{BodyMelee, BodyWeapon};
+use crate::body_weapons::{BodyMelee, BodyWeapon, BodyWeaponsAway};
 use crate::weapons::{HeldWeapon, Muzzle, WeaponHold};
 use crate::world::bevy_to_game;
 use bevy::prelude::*;
@@ -231,7 +232,6 @@ use fnv_combat::spread::{self, Stance};
 use fnv_combat::vec::{self, V3};
 use fnv_game::awareness::State;
 use fnv_game::combat_style::{melee_attack_chance, melee_block_chance, Opponent};
-use fnv_game::detection::Band;
 use fnv_sim::FormId;
 use nvf_play::blocking::{ActorBlocks, Block};
 use nvf_play::combat::{ActorFire, ActorStrike, BlockedBlow, Combat, CombatStats};
@@ -650,6 +650,8 @@ struct Fighter {
     ranged: Option<RangedAttack>,
     /// Seconds to its next blow.
     strike_in: f32,
+    /// That it holds its blows while it swims was logged (`fnv_combat::swim_melee`).
+    swim_noted: bool,
     /// The trigger was pulled last frame (a semi-automatic weapon is let go between
     /// shots).
     pulled: bool,
@@ -708,6 +710,9 @@ struct Fighter {
     reach_hide: Option<ReachHide>,
     /// How long a gunman has had no line of fire on its target, seconds ([`GunShot`]).
     gun_blind_for: f32,
+    /// How long a melee fighter near its target has decided nothing, seconds
+    /// ([`stall_due`], #9837).
+    no_blow_for: f32,
     /// Its last melee blow's swing, for a combo (module notes).
     swing: Option<NpcSwing>,
     /// It has struck since its last hold, block or recoil: its next melee decision that
@@ -894,6 +899,18 @@ pub struct Fighters {
     /// `body_weapons` to hand the turn on (#2739).
     turns: HashSet<u32>,
     spent: HashSet<u32>,
+    /// Creatures that can use their own attack beside their body guns (`body_weapons`):
+    /// one that goes for it first closes in on its target with a gun up ([`fire_closing_in`]).
+    own_attack: HashSet<u32>,
+    /// Within what distance each creature with such an attack strikes with it
+    /// ([`creature_spacing`]'s), centre to centre, for `body_weapons`' choice.
+    own_strike: HashMap<u32, f32>,
+    /// When (clock) a creature of `melee_first` last fired its body gun in this fight, for
+    /// `body_weapons`' change to its own attack (#9851).
+    melee_first_shot: HashMap<u32, f32>,
+    /// Creatures that go for their own attack first, by `body_weapons`' rule (#9836, #9851),
+    /// and the body gun each may take up at a target out of its reach.
+    melee_first: HashMap<u32, FormId>,
     /// When each gunman may next throw a grenade, and at whom that wait was rolled
     /// (`npc_grenades`): kept over a change of fighter, rolled again for a new target.
     grenade_at: HashMap<u32, (FormId, f32)>,
@@ -1051,6 +1068,47 @@ impl Fighters {
             self.turns.remove(&actor);
             self.spent.remove(&actor);
         }
+    }
+
+    /// `actor` can use its own attack beside its body guns or not (`body_weapons`, #9836).
+    pub fn set_own_attack(&mut self, actor: u32, on: bool) {
+        if on {
+            self.own_attack.insert(actor);
+        } else {
+            self.own_attack.remove(&actor);
+        }
+    }
+
+    /// Within what distance fighting creature `actor` strikes with its own attack, units;
+    /// `None` when it has no arm beside its guns, or is not known yet (#9836).
+    pub fn own_strike(&self, actor: u32) -> Option<f32> {
+        self.own_strike.get(&actor).copied()
+    }
+
+    /// `actor` goes for its own attack first, with `gun` for a target out of its reach, or
+    /// (`None`) does not (`body_weapons`).
+    pub fn set_melee_first(&mut self, actor: u32, gun: Option<FormId>) {
+        match gun {
+            Some(gun) => self.melee_first.insert(actor, gun),
+            None => self.melee_first.remove(&actor),
+        };
+    }
+
+    /// When (clock) such a creature, `actor`, last fired its body gun in this fight.
+    pub fn melee_first_shot(&self, actor: u32) -> Option<f32> {
+        self.melee_first_shot.get(&actor).copied()
+    }
+
+    /// Whether `actor` hides from a target out of its reach.
+    #[cfg(test)]
+    pub(crate) fn hides(&self, actor: u32) -> bool {
+        self.fighters.get(&actor).is_some_and(|x| x.reach_hide.is_some())
+    }
+
+    /// Whether `actor` means to use cover, by its last roll.
+    #[cfg(test)]
+    pub(crate) fn uses_cover(&self, actor: u32) -> bool {
+        self.fighters.get(&actor).is_some_and(|x| x.tactic.use_cover)
     }
 
     /// Whether `actor`'s body gun has spent its magazine since last asked (#2739).
@@ -1298,9 +1356,7 @@ fn pick_people_power(style: Option<&fnv_game::data::CombatStyleDef>, opp: Oppone
 
 /// The power attacks a creature can make: with a crippled leg, none forward, the leap
 /// (a deathclaw's) [observed: FalloutNV.esm MESG `HelpCrippling`, "Legs: … Enemies cannot
-/// perform leaping or charging attacks"; documented: Fallout wiki crippling text, owner
-/// chat 2026-10-18, "leap attacks suffer (deathclaws, for example)"; hypothesis: the
-/// forward power attack is the leap].
+/// perform leaping or charging attacks"; hypothesis: the forward power attack is the leap].
 fn no_leaps(have: &[(Power, f32)], lame: bool) -> Vec<(Power, f32)> {
     have.iter().copied().filter(|(p, _)| !(lame && *p == Power::Forward)).collect()
 }
@@ -1338,6 +1394,41 @@ pub fn closing_speed(own: [f32; 2], target: [f32; 2], to: [f32; 2], cap: f32) ->
     let len = to[0].hypot(to[1]).max(1e-3);
     let along = |v: [f32; 2]| (v[0] * to[0] + v[1] * to[1]) / len;
     along(own).min(cap) - along(target)
+}
+
+/// A gunman that has not seen its target for this long says why in the log [engineering
+/// choice].
+const UNSEEN_LOG_SECONDS: f32 = 2.0;
+
+/// A melee fighter this near its target, units beyond its strike distance, that decides
+/// nothing (no blow, no hold, no block) for [`STALL_LOG_SECONDS`] says what keeps it, and
+/// again every [`STALL_LOG_AGAIN`] [design, #9837: a night stalker stood 45 s in a fight
+/// without a line of log].
+const STALL_LOG_NEAR: f32 = 256.0;
+const STALL_LOG_SECONDS: f32 = 5.0;
+const STALL_LOG_AGAIN: f32 = 15.0;
+
+/// Whether a stall that has lasted `now` seconds, `before` a frame ago, is logged.
+fn stall_due(before: f32, now: f32) -> bool {
+    let lines = |t: f32| if t < STALL_LOG_SECONDS { 0 } else { 1 + ((t - STALL_LOG_SECONDS) / STALL_LOG_AGAIN) as u32 };
+    lines(now) > lines(before)
+}
+
+/// What keeps a fighter from a blow, for the log: the texts of the `checks` that hold.
+fn stall_reasons(checks: &[(bool, String)]) -> String {
+    let held: Vec<&str> = checks.iter().filter(|c| c.0).map(|c| c.1.as_str()).collect();
+    if held.is_empty() { "nothing found".into() } else { held.join(", ") }
+}
+
+/// Why a gunman does not see its target (`Game::fighter_sees`), for the log: from the
+/// latest measurement `d` of the pair, and whether the target is `cloaked`.
+fn unseen_reason(d: Option<&fnv_game::detection::Detection>, cloaked: bool) -> String {
+    match d {
+        None => "is not measured".into(),
+        Some(d) if !d.clear => "is behind something".into(),
+        Some(d) if !d.seen => "is outside its field of view".into(),
+        Some(d) => format!("is in plain view but undetected (value {:.1}{})", d.value, if cloaked { ", cloaked" } else { "" }),
+    }
 }
 
 /// How far beyond its strike distance a creature closing in at `closing` units/s may begin
@@ -1457,6 +1548,15 @@ fn dps(c: &Combat, arm: &Arm) -> f32 {
         }),
         Arm::Melee(id) => w(*id).map_or(0.0, |ws| ws.base_damage.max(0) as f32 * ws.attack_mult.max(0.25) / STRIKE_SECONDS),
         Arm::Creature(d, _) => *d / STRIKE_SECONDS,
+    }
+}
+
+/// [`dps`] of `who` fighting with `arm`, bare hands by what they do and not by the Fists
+/// weapon alone (`Game::bare_hands_dps`, #9893).
+fn arm_dps(c: &Combat, g: &mut fnv_game::game::Game, who: FormId, arm: &Arm) -> f64 {
+    match arm {
+        Arm::Melee(w) if w.is_none() || *w == c.fists_id() => g.bare_hands_dps(who),
+        _ => f64::from(dps(c, arm)),
     }
 }
 
@@ -1702,6 +1802,18 @@ pub fn engage(arm_reach: Option<f32>, gun: Option<GunReach>) -> (f32, f32) {
     }
 }
 
+/// (Stop, close in again beyond) distances for a creature with a gun up that goes for its
+/// own attack first (`melee_first`: a Melee Only style, or short flames,
+/// `fnv_combat::body_weapon::short_flame`): that attack's (`own`, [`creature_spacing`]), so
+/// it closes in and strikes instead of standing at the gun's own distance [observed: the
+/// original's lakelurk, centaur, suicide roboscorpion and fire gecko never stood off on open
+/// ground, combat-ai.md §19, #9851, #9836]. Any other creature, or one with no such attack:
+/// `None`, the gun's own [`engage`] [observed: Gojira stopped at about half its flame's
+/// range and flamed on].
+pub fn fire_closing_in(gun: Option<GunReach>, own: Option<(f32, f32)>, melee_first: bool) -> Option<(f32, f32)> {
+    own.filter(|_| gun.is_some() && melee_first)
+}
+
 /// How an NPC moves as it fires, for its shot's spread: [`Stance::moving`] and
 /// [`Stance::running`] (docs/design/combat-ai.md, aiming down the sights).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1740,7 +1852,7 @@ pub(crate) fn shot_stance(aiming: bool, crouched: bool, gait: ShotGait, skill: f
 }
 
 /// An NPC shot's actor spread for its stance ([`shot_stance`]), spread units; none under
-/// SetNoGunWobble (`fnv_game::nvse_jip14`, `wobble_off`).
+/// SetNoGunWobble (`fnv_extender::nvse_jip14`, `wobble_off`).
 pub(crate) fn shot_spread(r: &fnv_combat::tuning::Rules, t: &fnv_combat::tuning::CombatTuning, ws: &WeaponStats, st: &Stance, wobble_off: bool) -> f32 {
     if wobble_off {
         0.0
@@ -1765,6 +1877,15 @@ fn reach_of(c: &Combat, arm: &Arm, scale: f32) -> f32 {
 pub(crate) fn is_gun(c: &Combat, w: &WeaponStats, id: FormId) -> bool {
     AttackKind::of(w) == AttackKind::Gun && c.forms.chain(id, None).is_some_and(|ch| ch.projectile.is_some())
 }
+
+/// What is drawn on whom: weapons in hand, creatures' body weapons, creatures with a melee
+/// arm, and those that have put their body weapons away.
+type Drawn<'w, 's> = (
+    Query<'w, 's, &'static HeldWeapon>,
+    Query<'w, 's, &'static BodyWeapon>,
+    Query<'w, 's, (&'static ActorRig, &'static BodyMelee)>,
+    Query<'w, 's, &'static ActorRig, With<BodyWeaponsAway>>,
+);
 
 /// The navmesh, the player's place, the battle's counts, and who the AI moves.
 type Where<'w> = (Option<Res<'w, NavState>>, Option<Res<'w, Location>>, ResMut<'w, Battle>, Option<Res<'w, crate::residents::Residents>>);
@@ -1954,7 +2075,7 @@ pub(crate) fn fight(
     motion: Option<Res<nvf_play::codemod_p4a::MotionFrame>>,
     (nav, location, mut battle, residents): Where,
     actors: Query<Fought>,
-    (held, body, body_melee): (Query<&HeldWeapon>, Query<&BodyWeapon>, Query<&ActorRig, With<BodyMelee>>),
+    (held, body, body_melee, body_away): Drawn,
     (muzzles, nodes, staged): (Query<(&Muzzle, &GlobalTransform)>, Query<&GlobalTransform>, crate::world::StagedHold),
     (mut fire, mut strike, mut anims): (MessageWriter<ActorFire>, MessageWriter<ActorStrike>, MessageWriter<PlayAttack>),
     (mut times, shooters, door): (ResMut<AttackTimes>, Option<Res<crate::use_weapon::Shooters>>, Option<Res<nvf_play::seamless::Staged>>),
@@ -1979,7 +2100,12 @@ pub(crate) fn fight(
     let weapons: HashMap<u32, FormId> = held.iter().map(|h| (h.reference, h.weapon)).chain(body.iter().map(|b| (b.reference, b.weapon))).collect();
     // Creatures with a melee body arm: they strike a target too near rather than step
     // back from it (`body_weapons.rs`).
-    let strikes_near: bevy::platform::collections::HashSet<u32> = body_melee.iter().map(|r| r.reference).collect();
+    let strikes_near: bevy::platform::collections::HashSet<u32> = body_melee.iter().map(|(r, _)| r.reference).collect();
+    // Of those, the ones that can use a body gun and their own attack in turn.
+    let own_beside_gun: std::collections::HashSet<u32> =
+        body.iter().map(|b| b.reference).filter(|id| body_melee.iter().any(|(r, m)| m.own && r.reference == *id)).collect();
+    // Creatures that have put their body weapons away: their own attack, no embedded gun.
+    let guns_away: std::collections::HashSet<u32> = body_away.iter().map(|r| r.reference).collect();
     let muzzle_at: HashMap<u32, V3> = muzzles.iter().map(|(m, g)| (m.reference, bevy_to_game(g.translation()).to_array())).collect();
     // A creature's embedded weapon shoots from the node its WEAP names (NNAM), where its
     // skeleton has it (module notes).
@@ -2186,19 +2312,29 @@ pub(crate) fn fight(
                 continue;
             }
             let melee_only = style.is_some_and(|s| s.weapon_restrictions == 1);
+            // Melee Only is "melee/hand-to-hand as their primary weapon" [documented: GECK
+            // wiki Combat Style], not their only one: a creature with a body gun and an
+            // attack of its own fires the gun from afar, closing in all the time, and then
+            // strikes [observed: lakelurk and centaur, combat-ai.md §19, #9851].
+            // So does one whose flame reaches less far than the distance it starts shots from
+            // (`body_weapons`): it only breathes fire at a target it cannot get to (#9836).
+            let fires_closing_in = own_beside_gun.contains(&id) && (melee_only || f.melee_first.contains_key(&id));
             // Ranged Only: "will always use ranged weapons as their primary weapon"
             // [documented: GECK wiki Combat Style] (a creature's body arms: `body_weapons`).
             let ranged_only = style.is_some_and(|s| s.weapon_restrictions == 2);
             // A creature with nothing in its hands fights with an embedded gun whose node its
-            // skeleton has (WEAP NNAM; module notes).
-            let held = weapons.get(&id).copied().or_else(|| rigs.get(&id).and_then(|rig| embedded_gun(c, g, me, &rig.skel.names)));
-            let arm = arm_of(c, g, held, me, scale, melee_only, rigs.get(&id).map(|r| r.skeleton.as_str()));
+            // skeleton has (WEAP NNAM; module notes), unless it chose to put it away.
+            let held = weapons.get(&id).copied().or_else(|| rigs.get(&id).filter(|_| !guns_away.contains(&id)).and_then(|rig| embedded_gun(c, g, me, &rig.skel.names)));
+            let arm = arm_of(c, g, held, me, scale, melee_only && !fires_closing_in, rigs.get(&id).map(|r| r.skeleton.as_str()));
             // Its strength, and its target's, for the threat ratios.
             let (health, full) = g.health_now_and_full(me);
             // How spent it is, for its dodges and power attacks (§17.1, §17.3).
             let fatigue = g.fatigue_share(me);
             // Its health counts its armour (`Game::combat_strength`, #5542).
-            let mine = g.combat_strength(me, dps(c, &arm) as f64);
+            let mine = {
+                let rated = arm_dps(c, g, me, &arm);
+                g.combat_strength(me, rated)
+            };
             g.awareness.tactics.strengths.insert(me, mine);
             // What its target fights with: close combat or a gun (§14).
             let tarm = if target == FormId::PLAYER_REF { player_arm(c) } else { f.fighters.get(&target.0).map(|x| x.arm.clone()).unwrap_or_else(|| arm_of(c, g, weapons.get(&target.0).copied(), target, 1.0, false, rigs.get(&target.0).map(|r| r.skeleton.as_str()))) };
@@ -2208,7 +2344,8 @@ pub(crate) fn fight(
             // well as a placed ACHR (#5541).
             let person = g.is_human_npc(me);
             if !f.fighters.contains_key(&target.0) || target == FormId::PLAYER_REF {
-                let theirs = g.combat_strength(target, dps(c, &tarm) as f64);
+                let rated = arm_dps(c, g, target, &tarm);
+                let theirs = g.combat_strength(target, rated);
                 g.awareness.tactics.strengths.insert(target, theirs);
             }
             battle.side_of(g, id);
@@ -2288,6 +2425,7 @@ pub(crate) fn fight(
                         firing_for: 0.0,
                         ranged,
                         strike_in: 0.0,
+                        swim_noted: false,
                         pulled: false,
                         blows: Vec::new(),
                         sights: false,
@@ -2322,6 +2460,7 @@ pub(crate) fn fight(
                         hide_moves: 0,
                         reach_hide: None,
                         gun_blind_for: 0.0,
+                        no_blow_for: 0.0,
                         range_held: None,
                         opened_fire: false,
                         maneuver_until: 0.0,
@@ -2375,7 +2514,7 @@ pub(crate) fn fight(
             // Confidence: once hurt, now and then, would it rather flee? At its flee spot,
             // attacked or cornered, does it stand and fight? (module notes)
             let away = (feet[0] - tfeet[0]).hypot(feet[1] - tfeet[1]);
-            let sees_now = g.detection.get(me, target).is_some_and(|d| d.band == Band::Detected && d.seen);
+            let sees_now = g.fighter_sees(me, target);
             fighter.flee_check_in -= dt;
             let gs = g.group_settings();
             let target_name = tactics::who(g, target);
@@ -2437,9 +2576,10 @@ pub(crate) fn fight(
                             f.stats.flees += 1;
                             let side = battle.side_of(g, id);
                             battle.sides[side].flights += 1;
-                            // A coward the ratios alone would not send off says so.
+                            // A coward the ratios alone would not send off says so: they
+                            // send off only the hurt, so an unhurt one always does.
                             let by_ratio = check.personal || check.group_ratio.is_some_and(|r| fnv_game::combat_style::flees(r, check.threshold, fighter.confidence_mod));
-                            if check.rating <= 0 && !by_ratio {
+                            if check.rating <= 0 && (!by_ratio || health >= full) {
                                 info!("npc combat: {me_name} flees from {target_name}: its confidence is Cowardly (health {health:.0} of {full:.0})");
                             } else {
                                 let (kind, ratio) = if check.personal { ("personal survival", check.personal_ratio) } else { ("group", check.group_ratio) };
@@ -2501,6 +2641,12 @@ pub(crate) fn fight(
             let reach = reach_of(c, &arm, scale);
             let gap = gap(id, target.0, feet, tfeet);
             let radii = radii(id, target.0);
+            // Its own attack beside its body guns: how near it wants to be for that, and
+            // from where it strikes (`body_weapons` chooses by it, #9836).
+            let own_spacing = (matches!(arm, Arm::Gun(_)) && strikes_near.contains(&id))
+                .then(|| arm_of(c, g, None, me, scale, false, rigs.get(&id).map(|r| r.skeleton.as_str())))
+                .filter(|own| matches!(own, Arm::Creature(..)))
+                .map(|own| creature_spacing(gap.map(|gap| away - gap), reach_of(c, &own, scale)));
             let want = match (&arm, gap) {
                 // Melee with bodies to measure: from where its feet are, as far as the
                 // bodies' gap allows.
@@ -2520,7 +2666,12 @@ pub(crate) fn fight(
                     let to = [tfeet[0] - feet[0], tfeet[1] - feet[1]];
                     (chase_stop(stop, bodies, target_away(fighter.target_velocity, to)), strike)
                 }
-                _ => engage((!matches!(arm, Arm::Gun(_))).then_some(reach), gun),
+                _ => fire_closing_in(gun, own_spacing.filter(|_| f.own_attack.contains(&id)), fires_closing_in)
+                    .unwrap_or_else(|| engage((!matches!(arm, Arm::Gun(_))).then_some(reach), gun)),
+            };
+            match own_spacing.or_else(|| matches!(arm, Arm::Creature(..)).then_some(want)) {
+                Some((_, strike)) => f.own_strike.insert(id, strike),
+                None => f.own_strike.remove(&id),
             };
             g.awareness.engage.insert(me, want);
             // Its Combat Radius (§17.4): a hit moves where it measures from; it pursues a
@@ -2546,7 +2697,7 @@ pub(crate) fn fight(
                 g.awareness.engage.remove(&me);
             }
             // Can it see its target? (Test aid: it does, whatever detection says.)
-            let sees = sees_through_walls() || g.detection.get(me, target).is_some_and(|d| d.band == Band::Detected && d.seen);
+            let sees = sees_through_walls() || g.fighter_sees(me, target);
             fighter.seen_for = if sees { fighter.seen_for + dt } else { 0.0 };
             // A wall that stopped its shot (`combat_tactics`): forgotten for a target it
             // no longer sees or no longer fights; with no step aside that clears it, it
@@ -2612,9 +2763,31 @@ pub(crate) fn fight(
             // beyond its gun's reach or with no line of fire on it a while (§24, #5260
             // review): no path to a player on a rock in range is no reason to stop shooting.
             let marked = !fleeing && g.awareness.tactics.out_of_reach.get(&me).is_some_and(|o| o.target == target);
+            // Near a target it can reach, such a creature starts no more shots with its body
+            // gun, on its way to its own attack (`body_weapon::restrict_melee_first`).
+            hold_fire |= fires_closing_in && !marked && f.own_attack.contains(&id) && away <= fnv_combat::body_weapon::MELEE_FIRST_WITHIN;
             let no_line = !sees || fighter.tactic.wall.is_some_and(|w| w.step.is_none());
+            let blind_before = fighter.gun_blind_for;
             fighter.gun_blind_for = if no_line { fighter.gun_blind_for + dt } else { 0.0 };
-            let gun_reaches = matches!(arm, Arm::Gun(_)).then(|| GunShot { in_range: range_hold != Some(RangeHold::Far), blind_for: fighter.gun_blind_for });
+            // Why a gunman does not fire, once each time it has not seen its target for a
+            // while (#9213; a wall in the way has its own line).
+            if !sees && matches!(arm, Arm::Gun(_)) && blind_before < UNSEEN_LOG_SECONDS && fighter.gun_blind_for >= UNSEEN_LOG_SECONDS {
+                let cloaked = g.detection_pair(me, target).target_invisible;
+                info!("npc combat: {me_name} holds fire: {target_name} {} ({away:.0} units away)", unseen_reason(g.detection.get(me, target), cloaked));
+            }
+            // With its own attack in hand, a creature that goes for that first is judged by the
+            // body gun it is about to take up at such a target (`body_weapon::
+            // restrict_melee_first`): sent to hide meanwhile, it lost sight of the target and
+            // never fired [observed: smoke lakelurk-fires-at-a-roof, 2026-12-24, #9851].
+            let far = match (&arm, f.melee_first.get(&id)) {
+                (Arm::Gun(_), _) => Some(range_hold == Some(RangeHold::Far)),
+                (_, Some(w)) if marked => c.forms.weapons.get(w).map(|ws| {
+                    let mult = style.filter(|s| s.range_mult.1 > 0.0 && !ws.has_flag("Range - Fixed")).map_or(1.0, |s| s.range_mult.1);
+                    gun_reach_of(c, *w, ws, mult).holds(shot_distance) == Some(RangeHold::Far)
+                }),
+                _ => None,
+            };
+            let gun_reaches = far.map(|far| GunShot { in_range: !far, blind_for: fighter.gun_blind_for });
             let unreachable = hides_out_of_reach(marked, gun_reaches);
             if !unreachable && fighter.reach_hide.take().is_some() {
                 f.stats.reach_again += 1;
@@ -2696,7 +2869,8 @@ pub(crate) fn fight(
                 t.cover_roll_in -= dt;
                 if t.cover_roll_in <= 0.0 {
                     t.cover_roll_in = tactics::COVER_EVERY;
-                    let chance = style.map_or(0.0, |s| s.take_cover_chance);
+                    // Not on the way in to its own attack: the original's kept coming (#9851).
+                    let chance = style.filter(|_| !fires_closing_in).map_or(0.0, |s| s.take_cover_chance);
                     t.use_cover = chance > 0.0 && next_unit(&mut f.rng) * 100.0 < chance;
                     // Failing that, a person's cover temperament gives it a second chance
                     // (§14.2), from the stance rolls' own sequence.
@@ -3307,8 +3481,15 @@ pub(crate) fn fight(
             }
             // It holds its fire while it uses a stimpak (`npc_stimpaks.rs`), and a creature
             // flagged No Combat in Water while it swims ("will not perform attacks in
-            // water" [documented: GECK wiki Animation Tab]).
-            let in_water_hold = g.no_combat_in_water(me) && g.motion(me).swimming;
+            // water" [documented: GECK wiki Animation Tab]); so does every melee fighter
+            // that swims (`fnv_combat::swim_melee`, #7535).
+            let swims = g.motion(me).swimming;
+            let melee_hold = fnv_combat::swim_melee::holds_blows(swims, !matches!(arm, Arm::Gun(_)));
+            let in_water_hold = melee_hold || (swims && g.no_combat_in_water(me));
+            if melee_hold && !fighter.swim_noted {
+                fighter.swim_noted = true;
+                info!("npc combat: {me_name} swims: it strikes no blow at {target_name} until it stands again (noted once a fight)");
+            }
             // Off its feet in a code mod's physical rig (`codemod_rig.rs`): no attack
             // until it stands again (code-mods-0.4-animation.md §6.5) [design].
             let rig_stunned = motion.as_deref().is_some_and(|m| m.stunned.contains(&id));
@@ -3616,6 +3797,9 @@ pub(crate) fn fight(
                                 fire.write(ActorFire { shooter: me, weapon: *w, origin, aim, cone, muzzle, harmless: false, sure: None });
                                 anims.write(PlayAttack { actor: id, weapon: Some(*w), melee: false, sights: fighter.sights, kind: Move::Attack, power: None, swing: None });
                                 f.stats.shots += 1;
+                                if fires_closing_in {
+                                    f.melee_first_shot.insert(id, clock);
+                                }
                                 f.stats.shot_offs.push(off.to_degrees());
                                 if let Some(r) = gun.and_then(|r| r.reach).filter(|r| *r > 0.0) {
                                     let share = shot_distance / r;
@@ -3692,8 +3876,7 @@ pub(crate) fn fight(
                             if let Some(b) = fighter.blows.last_mut() {
                                 b.0 = (clip.hit - sw.t + dt).max(0.0);
                             }
-                            // A swimmer's wait is not brought forward (#7535).
-                            fighter.strike_in = fnv_combat::swim_melee::ready_wait(sw.ready_in(fighter.strike_in), fighter.strike_in, g.motion(me).swimming);
+                            fighter.strike_in = sw.ready_in(fighter.strike_in);
                         }
                         if sw.t > sw.ends_at() {
                             fighter.swing = None;
@@ -3754,10 +3937,6 @@ pub(crate) fn fight(
                     // power attack (a lunge) where it has the clip, else an ordinary blow
                     // (`lunge_band`). Rolled once a band, by its style's chances.
                     let lame = g.is_crippled(me, fnv_game::combat::LEFT_MOBILITY) || g.is_crippled(me, fnv_game::combat::RIGHT_MOBILITY);
-                    // Swimming, it makes no power attack (no lunge either) and waits
-                    // longer between blows (`fnv_combat::swim_melee`) [design, #7535].
-                    let swims = g.motion(me).swimming;
-                    let water = fnv_combat::swim_melee::melee_in_water(swims);
                     // (the lunges it may make, whether only a lunge goes)
                     let opponent = Opponent { attacking: under_attack, recoiling: opp_recoiling, blocking: opp_blocking, unconscious: g.is_out_cold(target) };
                     let mut early: Option<(Vec<(Power, f32)>, bool)> = None;
@@ -3779,7 +3958,7 @@ pub(crate) fn fight(
                             .powers
                             .get(&id)
                             .and_then(|have| have.iter().copied().find(|p| p.0 == Power::Forward))
-                            .filter(|_| !lame && water.power_attacks)
+                            .filter(|_| !lame)
                             .filter(|p| {
                                 lunge_lands = lunge_reaches(retreat, p.1, strike_at - contact);
                                 lunge_lands
@@ -3828,6 +4007,36 @@ pub(crate) fn fight(
                         }
                     }
                     let decide = ready && (near || early.is_some()) && (feet[2] - tfeet[2]).abs() < 128.0 && fighter.strike_in <= 0.0;
+                    // Near its target and nothing decided for a while: what keeps it (#9837).
+                    // Not one that flees, hides or waits for its next blow.
+                    let (stall_before, strike_at) = (fighter.no_blow_for, f.own_strike.get(&id).copied().unwrap_or(want.1));
+                    let waits = decide || fleeing || fighter.strike_in > 0.0 || fighter.reach_hide.is_some() || away > strike_at + STALL_LOG_NEAR;
+                    fighter.no_blow_for = if waits { 0.0 } else { stall_before + dt };
+                    if stall_due(stall_before, fighter.no_blow_for) {
+                        let up = (feet[2] - tfeet[2]).abs();
+                        let cloaked = g.detection_pair(me, target).target_invisible;
+                        let why = stall_reasons(&[
+                            (!near, format!("out of its strike distance ({away:.0} units away, strikes within {strike_at:.0})")),
+                            (up >= 128.0, format!("{up:.0} units above or below it")),
+                            (!sees, format!("the target {}", unseen_reason(g.detection.get(me, target), cloaked))),
+                            (sees && fighter.seen_for < REACTION_SECONDS, "the target only just seen".into()),
+                            (!facing, format!("not facing it ({:.0}° off)", off.to_degrees())),
+                            (hold.is_some_and(|h| h.anim.stage != Stage::Drawn), "its weapon not drawn".into()),
+                            (staggering.is_some(), "staggering".into()),
+                            (idle_holds.is_some(), "an idle plays".into()),
+                            (hold_fire, "it holds its attacks".into()),
+                            (in_water_hold, "in water".into()),
+                            (rig_stunned, "off its feet".into()),
+                            (fighter.block.is_some() || clock < fighter.recoil_until, "blocking or recoiling".into()),
+                        ]);
+                        info!(
+                            "npc combat: {me_name} has begun no attack on {target_name} for {:.0} s: {why}; at ({:.0}, {:.0}, {:.0}), the target at ({:.0}, {:.0}, {:.0}), moving at {:.0} units/s, stops within {:.0}, post {}",
+                            fighter.no_blow_for, feet[0], feet[1], feet[2], tfeet[0], tfeet[1], tfeet[2],
+                            fighter.velocity[0].hypot(fighter.velocity[1]),
+                            want.0,
+                            g.awareness.tactics.posts.get(&me).map_or("none".to_string(), |p| format!("{:?}", p.kind)),
+                        );
+                    }
                     let mut blocks = false;
                     if decide && can_block && !rushing && !recovering {
                         let chance = style.map_or(0.0, |s| melee_block_chance(s, under_attack));
@@ -3915,10 +4124,7 @@ pub(crate) fn fight(
                             }
                             _ => 1.0,
                         };
-                        fighter.strike_in = fnv_combat::swim_melee::strike_wait(STRIKE_SECONDS / speed, swims);
-                        if swims {
-                            info!("npc combat: {me_name} swims: an ordinary blow, the next in {:.1} s (no power attacks in deep water, #7535)", fighter.strike_in);
-                        }
+                        fighter.strike_in = STRIKE_SECONDS / speed;
                         let dir = vec::normalize(vec::sub(tchest, eyes));
                         let (weapon, creature_damage) = match &arm {
                             Arm::Melee(w) => (*w, None),
@@ -3932,7 +4138,7 @@ pub(crate) fn fight(
                         // A blow on a combo is never a power attack (`in_combo_window`).
                         let combo = early.is_none() && in_combo_window(fighter.swing.as_ref());
                         let power = match (&arm, times.powers.get(&id)) {
-                            (Arm::Creature(..), Some(have)) if !have.is_empty() && !combo && water.power_attacks => {
+                            (Arm::Creature(..), Some(have)) if !have.is_empty() && !combo => {
                                 let (u, v) = (next_unit(&mut f.power_rng), next_unit(&mut f.power_rng));
                                 // On the run: a lunge or nothing of the power attacks; a lunge
                                 // alone was rolled already.
@@ -3955,7 +4161,7 @@ pub(crate) fn fight(
                         };
                         // A person's power attack (docs/spec-notes/combat-rules.md §10.1).
                         let people = match (&arm, times.people_powers.get(&id)) {
-                            (Arm::Melee(w), Some((had, have))) if had == w && !combo && water.power_attacks => {
+                            (Arm::Melee(w), Some((had, have))) if had == w && !combo => {
                                 let rolls = [next_unit(&mut f.people_power_rng), next_unit(&mut f.people_power_rng)];
                                 let moving = local_motion(fighter.velocity, heading(global));
                                 let both_lame = g.is_crippled(me, fnv_game::combat::LEFT_MOBILITY) && g.is_crippled(me, fnv_game::combat::RIGHT_MOBILITY);
@@ -4000,7 +4206,7 @@ pub(crate) fn fight(
                         if let Some(gap) = since {
                             (if next.is_some() { &mut f.stats.combo_gaps } else { &mut f.stats.run_gaps }).push(gap);
                         }
-                        let swing = SwingPick { next, rolls: [next_unit(&mut f.swing_rng), next_unit(&mut f.swing_rng)] };
+                        let swing = SwingPick { next, rolls: [next_unit(&mut f.swing_rng), next_unit(&mut f.swing_rng)], turn: None };
                         anims.write(PlayAttack { actor: id, weapon, melee: true, sights: false, kind: Move::Attack, power: power.map(|p| p.0), swing: power.is_none().then_some(swing) });
                         f.stats.strikes += 1;
                         f.stats.swing_distances.push(away);
@@ -4022,6 +4228,9 @@ pub(crate) fn fight(
         let gone: Vec<u32> = f.fighters.keys().copied().filter(|id| !still.contains(id)).collect();
         for id in gone {
             f.fighters.remove(&id);
+            f.own_strike.remove(&id);
+            f.melee_first_shot.remove(&id);
+            f.melee_first.remove(&id);
             g.awareness.engage.remove(&FormId(id));
             g.awareness.aiming.remove(&FormId(id));
             g.awareness.pace.remove(&FormId(id));
@@ -4048,8 +4257,9 @@ fn melee_prefix(c: &Combat, arm: &Arm) -> &'static str {
 /// What an actor fights with: the weapon drawn on it (a gun, unless its style keeps it to
 /// melee), else a creature's own attack, else its fists.
 fn arm_of(c: &Combat, g: &fnv_game::game::Game, weapon: Option<FormId>, me: FormId, scale: f32, melee_only: bool, skeleton: Option<&str>) -> Arm {
+    // Held to melee, a gun is as nothing drawn: a creature has its own attack, people fists.
+    let weapon = weapon.filter(|w| !(melee_only && c.forms.weapons.get(w).is_some_and(|ws| is_gun(c, ws, *w))));
     match weapon {
-        Some(w) if melee_only && c.forms.weapons.get(&w).is_some_and(|ws| is_gun(c, ws, w)) => Arm::Melee(None),
         Some(w) if c.forms.weapons.get(&w).is_some_and(|ws| is_gun(c, ws, w)) => Arm::Gun(w),
         Some(w) => Arm::Melee(Some(w)),
         None => match g.creature_attack(me) {
@@ -4522,7 +4732,7 @@ mod tests {
         let feet = [10.0, 20.0, 30.0];
         let ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), feet);
         let standing_height = ch.params.height;
-        phys.npcs.insert(id, NpcBody { ch, prev_feet: feet, velocity: [0.0; 2], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
+        phys.npcs.insert(id, NpcBody { ch, prev_feet: feet, velocity: [0.0; 2], script_vel: Default::default(), jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
         assert!(CombatBodies::new(Some(&phys), None).body(id, 456).is_none());
         phys.actor_block_radii.insert(id, 10.0);
         assert!(CombatBodies::new(Some(&phys), None).body(id, 456).is_none());
@@ -4580,7 +4790,7 @@ mod tests {
             for (id, feet) in [(person, [0.0; 3]), (creature, [combined + 0.01, 0.0, 0.0])] {
                 let ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), feet);
                 let standing_height = ch.params.height;
-                phys.npcs.insert(id, NpcBody { ch, prev_feet: feet, velocity: [25.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
+                phys.npcs.insert(id, NpcBody { ch, prev_feet: feet, velocity: [25.0, 0.0], script_vel: Default::default(), jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
             }
             phys.actor_block_radii.insert(creature, width);
             let height = phys.npcs[&creature].ch.params.height;
@@ -4596,7 +4806,7 @@ mod tests {
                     let feet = [combined + 0.01, 0.0, 0.0];
                     let ch = phys.world.add_character(creature, fnv_phys::CharacterParams::default(), feet);
                     let standing_height = ch.params.height;
-                    phys.npcs.insert(creature, NpcBody { ch, prev_feet: feet, velocity: [25.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
+                    phys.npcs.insert(creature, NpcBody { ch, prev_feet: feet, velocity: [25.0, 0.0], script_vel: Default::default(), jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
                     blocks.list.clear();
                 }
                 for offset in [0.0, 15.0] {
@@ -4920,6 +5130,33 @@ mod tests {
         assert_eq!(power.ready_in(0.5), 0.0);
     }
 
+    /// #9836: a fire gecko stood at its flame's own distance, where its own attack was
+    /// never in reach, and only breathed fire.
+    #[test]
+    fn a_flames_bearer_with_an_attack_of_its_own_closes_in_to_strike() {
+        use fnv_combat::body_weapon::{choose, Arm as Rule};
+        let flame = GunReach { flame: true, ..gun_reach(600.0, 1.0, 10_000.0, 0.0) };
+        let own = creature_spacing(Some(60.0), 130.0);
+        // Its own distance for the flame is outside its own attack's reach ...
+        assert!(flame.engage().0 > fnv_combat::body_weapon::CLOSE);
+        // ... so it goes on to where it strikes, and there it takes up its own attack.
+        let (stop, strike) = fire_closing_in(Some(flame), Some(own), true).expect("it closes in");
+        assert_eq!((stop, strike), own);
+        assert!(stop < strike);
+        let melee = Rule { melee: true, min_range: 0.0, max_range: 0.0, strike, blast: 0.0, dps: 0.0, usable: true };
+        let breath = Rule { melee: false, min_range: 0.0, max_range: 600.0, strike: 0.0, blast: 0.0, dps: 30.0, usable: true };
+        assert_eq!(choose(&[melee, breath], stop, Some(1)), Some(0));
+        assert_eq!(choose(&[melee, breath], flame.engage().0, Some(1)), Some(1));
+        // A creature with no attack of its own, and one with another gun, keep the gun's distance.
+        assert_eq!(fire_closing_in(Some(flame), None, true), None);
+        // Nor one that does not go for its own attack first: Gojira's flame, or any gun.
+        assert_eq!(fire_closing_in(Some(flame), Some(own), false), None);
+        let spit = gun_reach(600.0, 1.0, 10_000.0, 0.0);
+        assert_eq!(fire_closing_in(Some(spit), Some(own), false), None);
+        // With any gun when it does (Melee Only, #9851).
+        assert_eq!(fire_closing_in(Some(spit), Some(own), true), Some(own));
+    }
+
     /// #6083: a fighter that has struck recovers before a decision that does not go on a
     /// combo, and a combo ends after [`MAX_COMBO_BLOWS`].
     #[test]
@@ -5048,6 +5285,17 @@ mod tests {
     /// there or seen there a while, or when the AI found no way to it; not at every hit.
     /// Out of reach (§24, #5260 review): a melee fighter or a creature hides; a gunman
     /// only when its gun cannot reach the target from where it stands.
+    #[test]
+    fn a_stalled_fighter_says_what_keeps_it_after_a_while_and_now_and_then() {
+        let lines = |until: f32| (0..(until * 10.0) as usize).filter(|i| stall_due(*i as f32 * 0.1, (i + 1) as f32 * 0.1)).count();
+        assert_eq!([4.5, 6.0, 19.0, 21.0, 45.0].map(lines), [0, 1, 1, 2, 3]);
+        assert!(!stall_due(6.0, 0.0));
+        let checks = |a, b| stall_reasons(&[(a, "far".into()), (false, "in water".into()), (b, "turned".into())]);
+        assert_eq!(checks(true, true), "far, turned");
+        assert_eq!(checks(false, true), "turned");
+        assert_eq!(checks(false, false), "nothing found");
+    }
+
     #[test]
     fn a_gunman_hides_from_a_target_out_of_reach_only_when_its_gun_cannot_reach_it() {
         // Not marked out of reach: nobody hides.
@@ -5255,6 +5503,18 @@ mod tests {
         assert_eq!(gun_reach(1000.0, 1.0, 10_000.0, 1500.0).engage().0, 900.0);
     }
 
+    /// #9213: the log says why a gunman holds its fire at a target it does not see.
+    #[test]
+    fn a_gunman_that_does_not_see_its_target_says_why() {
+        use fnv_game::detection::Detection;
+        let d = Detection { value: -9.6, seen: true, clear: true, ..Default::default() };
+        assert_eq!(unseen_reason(Some(&d), true), "is in plain view but undetected (value -9.6, cloaked)");
+        assert_eq!(unseen_reason(Some(&d), false), "is in plain view but undetected (value -9.6)");
+        assert_eq!(unseen_reason(Some(&Detection { seen: false, ..d }), true), "is outside its field of view");
+        assert_eq!(unseen_reason(Some(&Detection { seen: false, clear: false, ..d }), true), "is behind something");
+        assert_eq!(unseen_reason(None, false), "is not measured");
+    }
+
     /// #2351: a gun's step back (`combat_tactics::back_off_band`) ends no farther than where
     /// it stops closing in (`GunReach::engage`), so it does not go back and forth between
     /// the two; short-reach guns step back from nearer, by their Min Range.
@@ -5395,6 +5655,7 @@ mod tests {
             firing_for: 1.0,
             ranged: None,
             strike_in: 0.0,
+            swim_noted: false,
             pulled: false,
             blows: Vec::new(),
             sights: false,
@@ -5429,6 +5690,7 @@ mod tests {
             hide_moves: 0,
             reach_hide: None,
             gun_blind_for: 0.0,
+            no_blow_for: 0.0,
             range_held: None,
             opened_fire: true,
             maneuver_until: 0.0,

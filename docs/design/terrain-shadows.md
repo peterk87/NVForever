@@ -144,10 +144,15 @@ divided by 32 (T2's penumbra, fitting the 741,455-unit far diagonal cleanly in `
 −65,000 / 0 where nothing casts, B = the ground's relief around the texel (T2's bias),
 A = relative ground height `H − base_y` (near) or `S_all − base_y` (far). `Rgba16Float`
 write-only storage is a guaranteed core WebGPU format in wgpu 30 without optional features
-[documented: wgpu-types 30.0.2 `TextureFormat::guaranteed_format_features`]. It runs in the
-render graph's `Begin` set, only on a frame with a new job; the result is published when the
-render world has recorded the whole dispatch, into one of two targets (the other stays
-published meanwhile).
+[documented: wgpu-types 30.0.2 `TextureFormat::guaranteed_format_features`]. It runs in the render graph's `Begin` set, only on frames with an active job; the result is published
+when the render world has recorded the whole job, into one of two targets (the other stays
+published meanwhile). A first publication (when no map is published yet) dispatches the whole map
+in one frame so shadows appear at once; subsequent updates while a front map is already published
+time-slice each march across frames in horizontal bands of 128 rows (`TIME_SLICE_ROWS`, 4 frames at
+512 × 512, 8 frames at 1,024 × 1,024; at most one band of one map per frame, near then far;
+[design: #8587 slice 2a; Bauer 2019, SIGGRAPH Advances in Real-Time Rendering, slides 34–35]),
+restarting from row 0 with a new job id if the near or far heightfield changes mid-job so two
+versions are never mixed in the back buffer.
 
 **The march** (since #6074: a maximum-mipmap walk [documented: Tevs, Ihrke, Seidel, I3D
 2008, as above]; the details are [design]). From the receiver texel's centre along L, up to

@@ -102,3 +102,24 @@ else in the masters puts the armour back but OnStartCombat.
 - A Paladin asleep in the dormitory of a cell not loaded when the save was made is
   dressed by this too; the dormitory enters it again when its cell loads and takes the
   armour off, as before the fix [design: accepted, it puts itself right].
+
+## 4. Actors placed elsewhere: the NCR's radio ranger (#9861)
+
+- [observed: `fnvtool esm decode`, `fnvtool script decompile`] The ranger who brings the
+  NCR Emergency Radio (`VEFR01NCRRadioOperatorRef` 0x0015F4F3) is placed in the exterior
+  cell (0, 0) and moved to the player by the quest's script. His base 0x0015FB7A has no
+  script. Once his greeting is over he gets the package 0x00161919, which ends at the
+  marker 0x00161918 by Camp McCarran's gate, inside the trigger 0x00161917; its
+  OnTriggerEnter disables him, as it does the hit squads and the support troopers. The
+  quest script's other way to remove him, by distance, asks for a variable it has just
+  set back to 0, so only the trigger ever does.
+- [observed: player report R-EPKBEK8X, 0.10.2] He stood at (-19769, 75988, 4352), inside
+  the box, with that package at its goal, was drawn and could be talked to, and the
+  trigger never saw him; a companion and the player entered it in the same seconds.
+- **The cause**: the trigger pass looked at the actors placed in the loaded cells and at
+  `Game::moved`, which lists only references that have a script. An actor without one
+  whose own cell was not loaded was seen by no trigger.
+- **The rule now**: the actors whose cell *now* is loaded (`World::changed_in_cell`), with
+  or without a script [documented: any actor fires a trigger, level-design.md §11.2 T1].
+  A save with him already at the gate puts itself right when its cell is loaded: he
+  enters on the first frame and is gone.

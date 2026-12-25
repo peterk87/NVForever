@@ -1,7 +1,7 @@
 # The weapon-instance plugin's functions: ppNVSE (2026-11-01, #1014)
 
 ppNVSE's 42 catalogued script functions (catalogue origin `PP`) as NVForever builds them:
-on the game side (`crates/fnv-game/src/nvse_pp.rs`, reached from `nvse::call`), the
+on the game side (`crates/fnv-extender/src/nvse_pp.rs`, reached from `nvse::call`), the
 file functions in `crates/fnv-game/src/mod_files.rs`, and two functions' output
 variables in the VM (`out_params`, `crates/fnv-script/src/vm.rs`). Sources: the GECK
 wiki export [documented: the page named] and the probe set `pp` of

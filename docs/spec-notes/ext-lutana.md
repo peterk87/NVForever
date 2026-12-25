@@ -7,7 +7,7 @@ Lutana NVSE (origin `LU` in the catalogue) is defunct; JIP LN NVSE took its func
 layouts from `schemas/fnv` (xEdit wbDefinitionsFNV.pas). Probed in the original through
 the installed JIP LN: set `lutana1` of `tools/capture/jip_probes.py` (233 rows, every change
 put back; lab scenario L5.ext.lutana1); "[observed: lutana1 row]" names the row. Code:
-`crates/fnv-game/src/nvse_lutana.rs`; tests: `crates/fnv-game/tests/lutana.rs`.
+`crates/fnv-extender/src/nvse_lutana.rs`; tests: `crates/fnv-game/tests/lutana.rs`.
 
 Setters change the record for the session (not saved), read by the getters. A form
 argument that names a record of another type changes nothing and reads 0 [observed:

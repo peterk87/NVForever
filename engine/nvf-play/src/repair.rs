@@ -39,6 +39,7 @@
 //! stay, [`draw`] spawns only a sheet that keeps the pointer from what is under the menu, and
 //! what the tiles are asked comes in as [`RepairServicesInput`].
 
+use fnv_extender::traits::*;
 use crate::interface::{amber, bc_supported, plain_font, u, Pictures};
 use crate::pause::AidTime;
 use crate::menu::readability::Typeface as Face;
@@ -389,7 +390,7 @@ fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&cra
             let name = crate::menu::model::display_name(&rt.game.world, item);
             let label = if count > 1 { format!("{name} ({count})") } else { name.clone() };
             let ysi = ysi_on.then(|| rt.game.ysi_item_display(item)).flatten();
-            rows.push(RowView { item, extra, count, name, label, condition, quote, ready, icon: it.icon.clone(), stat, ysi });
+            rows.push(RowView { item, extra, count, name, label, condition, quote, ready, icon: rt.game.world.item_icon(item), stat, ysi });
         }
         // Those that can be repaired first [observed], by name within each part [design].
         rows.sort_by(|a, b| b.ready.cmp(&a.ready).then_with(|| a.label.cmp(&b.label)).then(a.condition.total_cmp(&b.condition)));
@@ -418,6 +419,7 @@ fn repair_one(rt: &mut crate::script::Runtime, vendor: FormId, r: &RowView) -> R
         let to = if rt.game.tweaks.repair_caps_to_container { rt.game.merchant_container(vendor).unwrap_or(vendor) } else { vendor };
         let _ = rt.game.world.add_item(to, CAPS, cost as i32);
     }
+    fnv_game::repair::repaired(&mut rt.game, r.item, vendor, fnv_game::repair::RepairKind::Vendor);
     Ok((to, cost))
 }
 

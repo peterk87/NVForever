@@ -265,6 +265,7 @@ pub static SWAPCHAIN_WAITS: SwapchainWaits = SwapchainWaits {
 
 /// `get_current_texture`, its time added to [`SWAPCHAIN_WAITS`].
 fn timed_get_current_texture(surface: &wgpu::Surface<'static>) -> wgpu::CurrentSurfaceTexture {
+    let _inside = crate::nvf_waits::ACQUIRE.enter();
     let started = std::time::Instant::now();
     let texture = surface.get_current_texture();
     SWAPCHAIN_WAITS.add_acquire(started.elapsed());
@@ -408,6 +409,7 @@ impl SurfaceGuard<'_> {
     /// Present `texture`, its time added to [`SWAPCHAIN_WAITS`].
     pub fn present(&self, queue: &wgpu::Queue, texture: wgpu::SurfaceTexture) {
         let started = std::time::Instant::now();
+        let _inside = crate::nvf_waits::PRESENT.enter();
         queue.present(texture);
         SWAPCHAIN_WAITS.add_present(started.elapsed());
     }
@@ -437,6 +439,7 @@ impl ExtractedWindow {
             // by wgpu.
             // https://docs.rs/winit/0.29.9/wasm32-unknown-unknown/winit/window/struct.Window.html#method.pre_present_notify
             let started = std::time::Instant::now();
+            let _inside = crate::nvf_waits::PRESENT.enter();
             surface_texture.present(queue);
             SWAPCHAIN_WAITS.add_present(started.elapsed());
         }

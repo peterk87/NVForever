@@ -302,7 +302,6 @@ fn the_producer_only_records_fills_after_writing_the_current_camera_cube() {
     let previous = app.world().resource::<ReflectionSky>().last.clone();
     assert_eq!(app.world().resource::<ReflectionSky>().fills_outdoors, 1);
 
-    let inherited_light = app.world().get::<ReflectionCube>(camera).unwrap().light();
     app.world_mut().despawn(camera);
     app.world_mut().resource_mut::<SkyState>().interior = Some(default());
     settle(&mut app);
@@ -313,30 +312,20 @@ fn the_producer_only_records_fills_after_writing_the_current_camera_cube() {
 
     app.world_mut().resource_mut::<SkyState>().interior = None;
     let replacement = spawn_world_camera(&mut app);
-    app.world_mut().entity_mut(replacement).insert(inherited_light);
     settle(&mut app);
-    assert!(app.world().get::<EnvironmentMapLight>(replacement).is_none(), "an inherited light must wait for the new cube");
     let state = app.world().resource::<ReflectionSky>();
     let cube = app.world().get::<ReflectionCube>(replacement).expect("new camera gets a cube");
     assert_eq!(state.last, previous);
     assert_eq!(state.fills_outdoors, 2);
     assert_eq!(cube.generation(), 1);
     let previous_cube = cube.specular.id();
-    let old_light = cube.light();
 
-    app.world_mut().entity_mut(replacement).insert(old_light).remove::<ReflectionCube>();
+    app.world_mut().entity_mut(replacement).remove::<ReflectionCube>();
     settle(&mut app);
     let recovered = app.world().get::<ReflectionCube>(replacement).expect("lost cube is replaced");
     assert_ne!(recovered.specular.id(), previous_cube);
     assert_eq!(recovered.generation(), 1);
-    assert!(app.world().get::<EnvironmentMapLight>(replacement).is_none(), "old light must wait for the replacement upload");
     assert_eq!(app.world().resource::<ReflectionSky>().fills_outdoors, 3);
-
-    app.world_mut().entity_mut(replacement)
-        .insert(EnvironmentMapLight::default())
-        .remove::<ReflectionCube>();
-    settle(&mut app);
-    assert!(app.world().get::<EnvironmentMapLight>(replacement).is_some(), "an unrelated map stays installed");
 }
 
 #[test]
@@ -800,9 +789,9 @@ fn assert_distinct(a: &Inputs, b: &Inputs) {
 }
 
 /// A camera's fill still running when the camera is replaced never reaches the new camera:
-/// the new camera loses the light inherited from the old cube at once, not after a fill;
 /// the old fill is discarded when it finishes; the new camera gets its own fill (the cool
-/// interior's bytes, never the old camera's warm ones).
+/// interior's bytes, never the old camera's warm ones). That the new camera shows no older
+/// cube's light meanwhile is environment_light.rs's (its tests).
 #[test]
 fn a_fill_for_a_replaced_camera_is_discarded() {
     let (mut app, camera_a) = running_producer();
@@ -813,20 +802,17 @@ fn a_fill_for_a_replaced_camera_is_discarded() {
     app.update();
     let a_inputs = app.world().resource::<ReflectionSky>().last.clone().unwrap();
     assert!(a_inputs.indoors() && app.world().resource::<ReflectionSky>().queue.busy());
-    let inherited = app.world().get::<ReflectionCube>(camera_a).unwrap().light();
 
-    // B replaces A, carrying A's light, in a cool interior, so B's inputs differ from A's fill.
+    // B replaces A in a cool interior, so B's inputs differ from A's fill.
     app.world_mut().despawn(camera_a);
     let camera_b = spawn_world_camera(&mut app);
-    app.world_mut().entity_mut(camera_b).insert(inherited);
     app.world_mut().resource_mut::<SkyState>().interior = Some(cool_interior());
     app.update();
-    assert!(app.world().get::<EnvironmentMapLight>(camera_b).is_none(), "the inherited light goes when the camera changes");
     assert!(app.world().get::<ReflectionCube>(camera_b).is_none(), "A's fill is not B's");
     let b_inputs = app.world().resource::<ReflectionSky>().last.clone().unwrap();
     assert_distinct(&a_inputs, &b_inputs);
     app.update();
-    assert!(app.world().get::<EnvironmentMapLight>(camera_b).is_none() && app.world().get::<ReflectionCube>(camera_b).is_none());
+    assert!(app.world().get::<ReflectionCube>(camera_b).is_none());
 
     hold.release();
     settle(&mut app);
@@ -839,14 +825,12 @@ fn a_fill_for_a_replaced_camera_is_discarded() {
     assert!(cube.levels() != fill(&a_inputs, &DomeProfile::fallback(), false).levels.as_slice(), "never A's");
 }
 
-/// The same for a cube replaced on the same camera while its fill runs: the old cube's
-/// light goes at once, the old fill is discarded, the new cube gets only its own fill.
+/// The same for a cube replaced on the same camera while its fill runs: the old fill is
+/// discarded, the new cube gets only its own fill.
 #[test]
 fn a_fill_for_a_replaced_cube_is_discarded() {
     let (mut app, camera) = running_producer();
     settle(&mut app);
-    let old = app.world().get::<ReflectionCube>(camera).unwrap().clone();
-    app.world_mut().entity_mut(camera).insert(old.light());
     let hold = hold_fills(&mut app);
     app.world_mut().resource_mut::<SkyState>().interior = Some(warm_interior());
     app.update();
@@ -858,7 +842,6 @@ fn a_fill_for_a_replaced_cube_is_discarded() {
     app.world_mut().entity_mut(camera).insert(replacement);
     app.world_mut().resource_mut::<SkyState>().interior = Some(cool_interior());
     app.update();
-    assert!(app.world().get::<EnvironmentMapLight>(camera).is_none(), "the old cube's light goes when the cube changes");
     let new_inputs = app.world().resource::<ReflectionSky>().last.clone().unwrap();
     assert_distinct(&old_inputs, &new_inputs);
     assert_eq!(app.world().get::<ReflectionCube>(camera).unwrap().generation(), 0);
@@ -871,27 +854,6 @@ fn a_fill_for_a_replaced_cube_is_discarded() {
     assert_eq!(cube.generation(), 1, "only the new cube's own fill went in");
     assert!(cube.levels() == fill(&new_inputs, &DomeProfile::fallback(), false).levels.as_slice());
     assert!(cube.levels() != fill(&old_inputs, &DomeProfile::fallback(), false).levels.as_slice());
-}
-
-/// A camera that comes back holding the light of an older cube (not the last one filled)
-/// loses it too: any cube a fill went into counts, so `attach_lights` can attach the
-/// camera's own cube later.
-#[test]
-fn a_light_of_any_older_cube_is_removed() {
-    let (mut app, camera_a) = running_producer();
-    settle(&mut app);
-    let a_light = app.world().get::<ReflectionCube>(camera_a).unwrap().light();
-    // B takes over and gets its own cube and fill; A's cube is now the older one.
-    app.world_mut().despawn(camera_a);
-    let camera_b = spawn_world_camera(&mut app);
-    settle(&mut app);
-    assert!(app.world().get::<ReflectionCube>(camera_b).is_some());
-    // A camera comes back with A's light and no cube.
-    app.world_mut().despawn(camera_b);
-    let back = spawn_world_camera(&mut app);
-    app.world_mut().entity_mut(back).insert(a_light);
-    app.update();
-    assert!(app.world().get::<EnvironmentMapLight>(back).is_none(), "the older cube's light goes too");
 }
 
 /// Under Physical lighting sky.rs sets the directional light as a linear colour with the

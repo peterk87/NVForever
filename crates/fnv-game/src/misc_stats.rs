@@ -229,7 +229,7 @@ impl Game<'_> {
         // JohnnyGuitar's sleep/wait handlers: 1 wait, 2 sleep [documented:
         // SetJohnnyOnSleepWaitEventHandler] (`crate::nvse_jg8`).
         let mode = fnv_script::vm::XVal::Num(if sleep { 2.0 } else { 1.0 });
-        self.jg8_fire(crate::nvse_jg8::Ev::SleepWait, std::slice::from_ref(&mode), vec![mode.clone()]);
+        (crate::ext_calls::EXTENDER.jg8_fire)(self, crate::ext_state::nvse_jg8::Ev::SleepWait, std::slice::from_ref(&mode), vec![mode.clone()]);
     }
 
     /// A quest was completed (CompleteQuest, a Complete Quest stage): every quest counts,
@@ -240,7 +240,7 @@ impl Game<'_> {
         self.cover_completed(quest);
         self.emit(crate::trace::EventKind::QuestCompleted { quest });
         self.coop_rewards.completed(self.frame, quest);
-        self.jg_event(crate::nvse_jip3::JgEvent::CompleteQuest, Some(quest));
+        (crate::ext_calls::EXTENDER.jg_event)(self, crate::ext_state::nvse_jip3::JgEvent::CompleteQuest, Some(quest));
     }
 
     /// The player killed `victim` (called while it still lives): an NPC is a person, a

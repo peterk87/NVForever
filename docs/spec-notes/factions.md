@@ -328,5 +328,9 @@ credit. Earlier failure history remains recorded in PR #2888.
   10`) never faded [observed: a run of 2026-12-18, NVDLC02MQ04 stage 10 set by console
   and the player walked through the ravine's triggers]. What the original does
   between two actors whose only faction in common names no reactions is not
-  documented [hypothesis: nothing]; observer check
+  documented. In the original [observed: capture job o47c_bare_faction_help_8576,
+  2026-12-20], a Helps Friends and Allies NPC sharing only GeneralIdleFaction (no XNAM)
+  with an attacker did not join it against the player in 20 s, with the attacker in its
+  sight; sharing GoodspringsFaction (XNAM to itself, Ally) it joined within 2 s. So help
+  comes through a faction's own reactions, not through membership alone; observer check
   [8576-help-through-a-bare-faction](../handoff/observer-checks/8576-help-through-a-bare-faction.md).

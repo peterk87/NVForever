@@ -190,7 +190,8 @@ pub struct Mines {
     live: FormMap<V3>,
     /// Whether each live mine's light is lit now (by FormID).
     lit: HashMap<u32, bool>,
-    /// (mine, actor) pairs whose perks kept the mine from going off, logged once.
+    /// (mine, actor) pairs whose perks or whose side kept the mine from going off, logged
+    /// once.
     spared: HashSet<(FormId, FormId)>,
     /// The game's DisableAllMines count last acted on.
     disabled_count: u64,
@@ -566,16 +567,37 @@ pub(crate) fn tick(
             let exterior = if m.coop_host { sim.world.peek(id).and_then(|r| r.cell).or_else(|| sim.refs.get(id).and_then(|r| r.cell)).map_or(exterior_here, |c| sim.world.placed.world_of(c).is_some()) } else { exterior_here };
             let radius = m.rules.trigger_radius(&p, exterior);
             let rt = script.as_deref().and_then(|s| s.rt.as_ref());
+            // Those on it whom its owner's side spares, logged below (#9146).
+            let mut owners_side: Vec<(FormId, f32)> = Vec::new();
             let near: Vec<(FormId, f32)> = bodies
                 .iter()
                 .map(|&(a, feet, h)| (a, body_distance(pos, feet, h)))
                 .filter(|&(_, d)| d <= radius)
-                .filter(|&(a, _)| match rt {
+                .filter(|&(a, d)| match rt {
                     // Not the dead, flying creatures (#7360) or the owner's side.
-                    Some(rt) => fnv_game::functions::sets_off_mine(&rt.game, owner, a) && !spares(&rt.game, owner, a, m.friendly_fire_off),
+                    Some(rt) => {
+                        if rt.game.is_dead(a) || rt.game.flies(a) {
+                            return false;
+                        }
+                        let sets_off = fnv_game::functions::sets_off_mine(&rt.game, owner, a) && !spares(&rt.game, owner, a, m.friendly_fire_off);
+                        if !sets_off {
+                            owners_side.push((a, d));
+                        }
+                        sets_off
+                    }
                     None => owner != Some(a),
                 })
                 .collect();
+            for (a, d) in owners_side {
+                if m.spared.insert((id, a)) {
+                    let whose = match owner {
+                        Some(o) if o == a => "it is its own mine".to_string(),
+                        Some(o) => format!("its owner {o} spares its side"),
+                        None => "its owner's side".to_string(),
+                    };
+                    info!("mines: {a} does not set off mine {id} at {d:.0} units: {whose}");
+                }
+            }
             // Light Step's Calculate Mine Explode Chance: an actor whose chance is 0 does
             // not set it off (the player, and teammates with ED-E's Light Step;
             // docs/spec-notes/perk-entry-points.md §8) [design: the masters' entries all
@@ -672,10 +694,10 @@ pub(crate) fn tick(
     if live.len() != m.live.len() {
         info!("mines: {} live mine(s) in the loaded cells", live.len());
     }
-    // Scripts' GetMineArmed (`fnv_game::nvse_gaps`): live mines not going off and not
+    // Scripts' GetMineArmed (`fnv_extender::nvse_gaps`): live mines not going off and not
     // the player's.
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
-        // GetMineArmedEx (`fnv_game::nvse_jg6`): the player's live mines too.
+        // GetMineArmedEx (`fnv_extender::nvse_jg6`): the player's live mines too.
         rt.game.other.jg6.armed_mines_all = live.keys().filter(|id| !m.burning.contains_key(id)).copied().collect();
         rt.game.gaps.armed_mines = live
             .keys()

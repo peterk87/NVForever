@@ -1,6 +1,6 @@
 # Spec note: JIP LN batch 4 (record traits and game-state getters)
 
-The fourth JIP batch (issue #955, `crates/fnv-game/src/nvse_jip4.rs`, 2026-10-30). The
+The fourth JIP batch (issue #955, `crates/fnv-extender/src/nvse_jip4.rs`, 2026-10-30). The
 census (`extender_census`) counted 390 of JIP LN's 768 functions unbuilt before it, and 344
 after. The owner's mod lists (docs/handoff/modlist-function-counts.json) call only 40 of the
 390 names, each a few times, and most of those need the engine: the cursor, NIF material

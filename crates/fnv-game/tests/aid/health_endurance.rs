@@ -2,6 +2,8 @@
 //! Health and damage separately; do not infer death or callback order from either.
 use super::*;
 
+#[path = "checkpoint.rs"]
+mod checkpoint;
 #[path = "joint_named.rs"]
 mod joint_named;
 #[path = "natural_expiry.rs"]
@@ -165,7 +167,7 @@ fn b_control(extra: bool) {
     g.advance_effects(1.);
     let snapshot = g.snapshot();
     let world = World::restore(&f.forms, &f.refs, &snapshot.sim).unwrap();
-    let mut g = Game::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
+    let mut g = fnv_extender::restore(&f.data, world, GameConfig::default(), &snapshot).unwrap();
     let timer = |g: &Game, id| {
         g.effects
             .iter()

@@ -195,6 +195,9 @@ pub struct Fetch {
     pub since: f64,
     /// Standing for the pick-up idle until then (game time).
     pub busy_until: Option<f64>,
+    /// The least of its way that was left so far on this leg (game units), and since when
+    /// it has got no nearer (game time).
+    pub nearest: Option<(f32, f64)>,
 }
 
 /// What re-arming keeps. Not saved.

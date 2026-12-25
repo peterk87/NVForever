@@ -88,7 +88,10 @@
 //! (read, or the test aid's), the start sets `nvf_assets::release::TextureByteBound` to
 //! [`TEXTURE_IDLE_SHARE`] of it ([`texture_bound_for`]); the release sweep then lets the
 //! longest unused textures go while the unused ones hold more, none unused for less than a
-//! few seconds. With no budget figure there is no bound and the sweep is as before. The
+//! few seconds. An integrated GPU, whose budget is not read, takes half the machine's RAM
+//! as the budget here ([`shared_memory_mb`], #9620): with its use unknown, only the RAM
+//! check pressed the caches, and unused textures were held by age and count alone. With no
+//! budget figure otherwise there is no bound and the sweep is as before. The
 //! start-up line says which.
 //!
 //! **Giving memory back** [design, #2754: an 8 GB RTX 4060 at 2560x1440 with 4096 shadow
@@ -708,6 +711,13 @@ pub fn limits_for(ram_mb: Option<u64>, vram_mb: Option<u64>) -> KeepLimits {
     KeepLimits { secs: (full.secs * s).round().max(MIN_LIMITS.secs), max: ((full.max as f64 * s).round() as usize).max(MIN_LIMITS.max) }
 }
 
+/// The memory an integrated GPU is taken to have for the texture byte bound: half the
+/// machine's RAM, MB [design, #9620: its textures are in the RAM, which the game and other
+/// programs need too]. `None` for a card of its own.
+pub fn shared_memory_mb(integrated: bool, ram_mb: Option<u64>) -> Option<u64> {
+    ram_mb.filter(|_| integrated).map(|mb| mb / 2)
+}
+
 /// Whether the expanded high-RAM/high-VRAM asset cache tier is enabled (`NVF_BIG_MEMORY_CACHE=0`
 /// reverts to the 300 s / 2048 default).
 pub fn big_memory_cache_enabled() -> bool {
@@ -725,8 +735,8 @@ pub fn limits_for_machine(ram_mb: Option<u64>, vram_mb: Option<u64>, big_cache: 
 }
 
 /// The byte bound on the texture cache's unused images for a GPU budget of `vram_mb` (the
-/// test aid's cap applied): [`TEXTURE_IDLE_SHARE`] of it. No budget known (none read, an
-/// integrated GPU), or a budget of 0: no bound, the sweep as before.
+/// test aid's cap applied; an integrated GPU's [`shared_memory_mb`]): [`TEXTURE_IDLE_SHARE`]
+/// of it. No budget known, or a budget of 0: no bound, the sweep as before.
 pub fn texture_bound_for(vram_mb: Option<u64>) -> nvf_assets::release::TextureByteBound {
     let bytes = vram_mb.filter(|&mb| mb > 0).map(|mb| (mb as f64 * TEXTURE_IDLE_SHARE * MB as f64) as u64);
     nvf_assets::release::TextureByteBound(bytes)
@@ -1297,7 +1307,7 @@ fn read_budgets(mut commands: Commands, device: Option<Res<RenderDevice>>, adapt
         (_, Some(mb)) => format!("GPU budget {mb} MB ({source})"),
         (_, None) => format!("GPU budget {source}"),
     };
-    let bound = texture_bound_for(vram_mb);
+    let bound = texture_bound_for(vram_mb.or_else(|| shared_memory_mb(integrated(adapter.as_deref()), ram_mb)));
     let bound_text = bound.0.map_or("no byte bound on unused textures".to_string(), |b| format!("unused textures at most {} MB", b / MB));
     info!("memory budget: {ram_text}, {vram_text}; caches keep unused models and textures {:.0} s, at most {} per cache; {bound_text}", base.secs, base.max);
     if let Ok(v) = &vram {
@@ -1950,6 +1960,15 @@ mod tests {
         assert_eq!(texture_bound_for(Some(8 * 1024)), TextureByteBound(Some(2 * 1024 * MB)));
         assert_eq!(texture_bound_for(Some(512)), TextureByteBound(Some(128 * MB)), "the test aid's 512 MB cap");
         assert_eq!(TextureByteBound::default(), TextureByteBound(None), "off unless the budget sets it");
+    }
+
+    /// #9620: an integrated GPU's bound follows half the RAM (7 GB: 896 MB of unused
+    /// textures); a card of its own whose budget is not read has none, as before.
+    #[test]
+    fn an_integrated_gpu_bounds_unused_textures_by_the_ram() {
+        assert_eq!(texture_bound_for(shared_memory_mb(true, Some(7 * 1024))).0, Some(896 * MB));
+        assert_eq!(shared_memory_mb(true, None), None);
+        assert_eq!(shared_memory_mb(false, Some(7 * 1024)), None);
     }
 
     /// macOS: the machine's RAM reads, and what is free is part of the total.

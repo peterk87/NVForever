@@ -530,7 +530,18 @@ impl Game<'_> {
     pub fn change_karma(&mut self, change: f64, why: impl Into<String>) -> f64 {
         let p = FormId::PLAYER_REF;
         let before = actor_value(self, p, KARMA).unwrap_or(0.0);
+        // A replayed stage's karma this character got live already (`crate::coop_joint`).
+        if self.coop_source.filter(|_| self.coop_replaying).is_some_and(|s| !self.player.claims.replay_karma(s)) {
+            return before;
+        }
         let v = self.within_karma_limits(before + change);
+        // Party mode's host runs a guest's line: the karma is the guest's stand-in value, so
+        // the next call reads it, and the note is the guest's own game's (`crate::coop_party`).
+        if let Some(stats) = self.party.stats.as_mut() {
+            stats.insert(KARMA, v);
+            self.party.sourced.karma.push((self.coop_source, v - before));
+            return v;
+        }
         if v != before {
             let _ = crate::functions::actor::shift_base(self, p, KARMA, v - before);
         }
@@ -568,7 +579,7 @@ impl Game<'_> {
     /// The reference's own owner (without cell inheritance): live `extra.owner` when
     /// loaded/edited (`SetOwnership`/`ClearOwnership`/`SetOwnershipTemp`), else the
     /// placed record's XOWN.
-    pub(crate) fn ref_owner_in(world: &World<'_>, r: FormId) -> Option<FormId> {
+    pub fn ref_owner_in(world: &World<'_>, r: FormId) -> Option<FormId> {
         match world.peek(r) {
             Some(s) => s.extra.owner,
             None => world.placed.get(r).and_then(|p| p.owner),
@@ -629,7 +640,7 @@ impl Game<'_> {
     /// step does [documented: SendTrespassAlarmAlt, "uses the calling reference's owner";
     /// hypothesis: the owner's people who see the player are the ones told]. How many
     /// turned.
-    pub(crate) fn trespass_alarm_for(&mut self, r: FormId) -> usize {
+    pub fn trespass_alarm_for(&mut self, r: FormId) -> usize {
         let Some(o) = self.owned_by_other(r) else { return 0 };
         let mut turned = 0;
         for w in self.crime_witnesses() {
@@ -835,7 +846,7 @@ impl Game<'_> {
     }
 
     /// A scripted alarm during a witness callback belongs to the current dispatch.
-    pub(crate) fn send_stealing_alarm(&mut self, reference: FormId, item: FormId) {
+    pub fn send_stealing_alarm(&mut self, reference: FormId, item: FormId) {
         if !self.crimes.itr_dispatching_witnesses {
             self.report_stealing_alarm(reference, item, 1);
         }
@@ -1108,14 +1119,20 @@ impl Game<'_> {
         if let Some(why) = verdict {
             self.crimes.notes.push(Note::KillJudged { victim, alignment: judged, murder, karma: change, why });
         }
-        // Any kill of a reputation's people while someone (the victim too) sees the
-        // player, fighting or not [documented: Fallout wiki "Reputation (Fallout: New
-        // Vegas)", killing members openly; only a kill from a hidden state gives none].
-        let seen = !self.crime_witnesses().is_empty();
+        // Any kill of a reputation's people while someone other than the victim sees the
+        // player [observed: reputation.md §2, #9873], whoever that is and fighting or not
+        // [hypothesis: observer check 9672-infamy-for-thefts-and-kills].
+        let seen = self.crime_witnesses().iter().any(|&w| w != victim);
         self.crime_infamy(Kind::Murder, victim, seen);
         if !murder {
             return change;
         }
+        // xNVSE's OnMurder: the murdered actor, then the murderer [documented: NVSE Event
+        // Handling; ext-events.md §2.1]. Here, where the engine judges the kill a murder,
+        // before the victim is dead and before the crime is counted [hypothesis: that
+        // moment; observer check 9153-on-murder-moment]; the victim as the calling reference, as OnDeath.
+        let victim_val = fnv_script::vm::XVal::Ref(victim.0);
+        self.dispatch_event("OnMurder", vec![victim_val, fnv_script::vm::XVal::Ref(FormId::PLAYER_REF.0)], Some(victim));
         self.player.murderer = true;
         self.count_crime(victim, Kind::Murder);
         let seen_by: Vec<FormId> = self.crime_witnesses().into_iter().filter(|&w| w != victim).collect();
@@ -1563,7 +1580,7 @@ pub fn is_actor_a_victim(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, St
 /// wiki IsActorEvil, notes].
 pub fn is_actor_evil(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
-    if crate::nvse_nx::is_creature(g, r) == Some(true) {
+    if crate::live_reads::is_creature(g, r) == Some(true) {
         return yes(false);
     }
     let mut evil_factions = 0;
@@ -1817,3 +1834,7 @@ mod tests {
 #[cfg(test)]
 #[path = "w6d8_kill_karma_tests.rs"]
 mod w6d8_kill_karma_tests;
+
+#[cfg(test)]
+#[path = "xnvse_murder_event_tests.rs"]
+mod xnvse_murder_event_tests;

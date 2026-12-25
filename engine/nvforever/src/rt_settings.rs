@@ -328,7 +328,9 @@ static CHOICE: OnceLock<Choice> = OnceLock::new();
 /// Fix the run's choice (main.rs, before any of the features is added). A second call with
 /// another choice is said and ignored: the rows take effect at the next start.
 pub(crate) fn set(choice: Choice) {
-    if CHOICE.set(choice).is_err() && CHOICE.get() != Some(&choice) {
+    if CHOICE.set(choice).is_ok() {
+        nvf_assets::nif_material::set_rtgi_surface_weather(choice.look != Look::Faithful);
+    } else if CHOICE.get() != Some(&choice) {
         warn!("ray-traced lighting: already fixed for this run; the setting takes effect at the next start");
     }
 }

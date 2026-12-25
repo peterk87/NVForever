@@ -7,6 +7,7 @@
 //! in `bevy_pbr::lighting`) with the game's, and [`spawn_light`] sets intensities in
 //! display units.
 
+use fnv_extender::traits::*;
 use bevy::prelude::*;
 use bevy::shader::Shader;
 use fnv_world::lighting::{light_data, light_flags, placed_light_radius, ref_xrds};
@@ -390,15 +391,15 @@ fn patch_display_sum(mut state: ResMut<FunctionsShader>, mut shaders: ResMut<Ass
     state.patched = true;
     let physical = nvf_assets::authored::physical_pbr();
     // Display-value lighting gates the environment map behind `NVF_PBR_REFLECT` so only authored
-    // materials read the reflection cube. Under Physical lighting (#5367), `PhysicalIblPlugin`
-    // always puts the sky's diffuse light on `EnvironmentMapLight.diffuse_map`, and in a run
-    // whose world camera gets the reflection cube (main.rs fixes `reflection_cube::enabled`
-    // under Physical lighting only where the mount has authored sets) it pairs the cube's
-    // specular onto `specular_map`. Then the pairing acts (`NVF_LIGHTS_PAIRING`): every
-    // surface keeps the sky's diffuse light, authored materials alone read the cube's
-    // specular, and every other surface takes the sky's linear diffuse cube along its
-    // reflection. Without the cube the sky's light reaches every surface as it is
-    // (graphics-enhanced.md §3.25).
+    // materials read the reflection cube. Under Physical lighting (#5367), environment_light.rs
+    // always puts the sky's diffuse light (`PhysicalIblPlugin`'s) on
+    // `EnvironmentMapLight.diffuse_map`, and in a run whose world camera gets the reflection
+    // cube (main.rs fixes `reflection_cube::enabled` under Physical lighting only where the
+    // mount has authored sets) it pairs the cube's specular onto `specular_map`. Then the
+    // pairing acts (`NVF_LIGHTS_PAIRING`): every surface keeps the sky's diffuse light,
+    // authored materials alone read the cube's specular, and every other surface takes the
+    // sky's linear diffuse cube along its reflection. Without the cube the sky's light reaches
+    // every surface as it is (graphics-enhanced.md §3.25).
     let pairing = physical && nvf_assets::reflection_cube::enabled();
     let report_gate = !physical || pairing;
     let rt_hard = crate::rt_shadows::arm() == crate::rt_shadows::Arm::Hard;
@@ -1913,7 +1914,7 @@ mod tests {
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
             let json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             let data = Box::leak(Box::new(fnv_game::GameData::build(world.lo, world.schema, fnv_script::FunctionTable::load(&path).unwrap(), &json, sim.refs)));
-            let game = fnv_game::Game::new(data, World::new(sim.forms, sim.refs, SimConfig::default()), Default::default());
+            let game = fnv_extender::new_game(data, World::new(sim.forms, sim.refs, SimConfig::default()), Default::default());
             app.insert_resource(LightGame(game)).init_resource::<Time>();
         }
 

@@ -248,6 +248,11 @@ when no font provides the character. When the font is ready, visible text is mea
 and redrawn. The same cached glyph supplies the advance and image on the primary
 face's baseline, preserving line spacing.
 
+[design] Text drawn by Bevy rather than laid out from a font table can take the same
+fallback (`FallbackText`; the report form does, #9748): the sharp font first, then the
+fonts read so far, the next file queued when a CJK letter has none. Its own missing-letter
+mark shows while waiting. Of a collection, the face preferred is the raster fallback's.
+
 [design] The same outline fallback can supply U+2605 BLACK STAR and U+2606 WHITE
 STAR when the original font has no slot for these item-name symbols.
 

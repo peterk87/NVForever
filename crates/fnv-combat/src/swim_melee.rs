@@ -1,60 +1,28 @@
 //! How an actor fights in close combat while it swims (#7535). Headless; the engine asks
-//! [`melee_in_water`] each time an NPC's melee decision picks a blow.
+//! [`holds_blows`] each frame of an NPC's fight.
 //!
-//! - **The rule** [design, #7535]: an actor whose character swims (its feet off the bed,
-//!   deeper than wading: docs/spec-notes/physics.md §6.6) makes no power attack, neither
-//!   a creature's nor a person's, nor a creature's lunge on the run, and waits
-//!   [`SWIM_STRIKE_SLOWDOWN`] times as long between its ordinary blows. Once it wades or
-//!   stands again it fights as on land. Combat is not a strict parity target (owner: combat
-//!   may use modern design), so this stands until observer check
-//!   7535-melee-while-swimming says how the original's melee actors attack in deep water.
-//! - **Why**: a swimmer treads water with its arms and legs and has nothing to push off
-//!   for a power blow; many swim on their standing clips (Vault 34's ghouls have no
-//!   swimming clips), so a full-rate melee from them read as a bug in a player's report
-//!   (R-VK2Q8SCS: six blows of 22.5 in six seconds and a forward power attack while the
-//!   player swam) [observed: the report]. Creatures flagged No Combat in Water do not
-//!   attack at all (`npc_combat.rs`) [documented: GECK wiki Animation Tab]; this is the
-//!   milder rule for every other melee actor.
+//! An actor whose character swims (its feet off the bed, deeper than wading:
+//! docs/spec-notes/physics.md §6.6) strikes no blow in close combat, neither an ordinary
+//! one nor a power attack or a lunge. Once it wades or stands it fights as on land.
+//!
+//! - **In the original** [observed: captures p55b_swim_ghoul_7535, p55b_swim_coyote_7535,
+//!   p55b_swim_lakelurk_7535 and p55b_swim_fiend_7535, 2026-12-24, an open lake, one run
+//!   each]: a ghoul, a coyote, a lakelurk and a bare-handed fiend came up to a swimming
+//!   player and trod water in front of them, still in combat: two blows in 11 trials of
+//!   about 36 s, against 20 to 25 a trial on dry land. Where they could stand in shallow
+//!   water they struck at about their pace on land.
+//! - Those two blows came early, 250 to 300 units from the player, before the attacker had
+//!   reached them. Ours strikes none at all [design].
+//! - An actor with a melee weapon in hand and an indoor pool (Vault 34's, the player's
+//!   report R-VK2Q8SCS) were not watched; they follow the same rule [hypothesis].
+//!
+//! Creatures flagged No Combat in Water hold their shots too (`npc_combat.rs`)
+//! [documented: GECK wiki Animation Tab]; this rule leaves guns alone.
 
-/// How many times as long a swimming actor waits between ordinary melee blows as on land
-/// [design, #7535]. 2.5 turns the base 1.2 s between blows into 3 s: a swimmer next to
-/// the player still threatens (a blow every few seconds, so it is no harmless float) but
-/// no longer out-hits a player who swims away, and the player has time to get out of the
-/// water or turn and fight; the report's 1 s blows become one in 2.5–3 s.
-pub const SWIM_STRIKE_SLOWDOWN: f32 = 2.5;
-
-/// What a melee actor may do this blow, by whether it swims.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MeleeInWater {
-    /// Whether the blow may be a power attack (a creature's or a person's, a lunge
-    /// included).
-    pub power_attacks: bool,
-    /// The factor on the wait before its next blow (1 on land).
-    pub strike_mult: f32,
-}
-
-/// The close-combat rule for an actor that swims (`swims`) or does not (module notes)
-/// [design, #7535].
-pub fn melee_in_water(swims: bool) -> MeleeInWater {
-    if swims {
-        MeleeInWater { power_attacks: false, strike_mult: SWIM_STRIKE_SLOWDOWN }
-    } else {
-        MeleeInWater { power_attacks: true, strike_mult: 1.0 }
-    }
-}
-
-/// The wait before the next blow: `seconds`, the wait on land, by [`melee_in_water`].
-pub fn strike_wait(seconds: f32, swims: bool) -> f32 {
-    seconds * melee_in_water(swims).strike_mult
-}
-
-/// The wait before the next blow once its clip's timing is known: `by_clip`, the wait its
-/// clip's `a:` key or end gives (which may bring a person's next blow forward, a combo),
-/// and `base_left`, what is left of the wait set at the blow. A swimmer's is never brought
-/// forward, so a combo key cannot undo [`strike_wait`]; on land the clip's wait stands
-/// [design, #7535].
-pub fn ready_wait(by_clip: f32, base_left: f32, swims: bool) -> f32 {
-    if swims { by_clip.max(base_left) } else { by_clip }
+/// Whether an actor holds its blows now: it swims (`swims`) and fights in close combat
+/// (`melee`: a melee weapon, bare hands or a creature's own attack), module notes.
+pub fn holds_blows(swims: bool, melee: bool) -> bool {
+    swims && melee
 }
 
 #[cfg(test)]
@@ -62,36 +30,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_swimmer_never_power_attacks() {
-        assert!(!melee_in_water(true).power_attacks);
-    }
-
-    #[test]
-    fn a_swimmer_waits_longer_between_blows() {
-        let land = strike_wait(1.2, false);
-        let water = strike_wait(1.2, true);
-        assert_eq!(land, 1.2);
-        assert!(water > land * 2.0, "{water}");
-        assert!((water - 3.0).abs() < 1e-5, "{water}");
+    fn a_swimmer_strikes_no_blow() {
+        assert!(holds_blows(true, true));
     }
 
     #[test]
     fn wading_or_standing_fights_as_on_land() {
-        assert_eq!(melee_in_water(false), MeleeInWater { power_attacks: true, strike_mult: 1.0 });
+        assert!(!holds_blows(false, true));
     }
 
     #[test]
-    fn a_combo_key_does_not_shorten_a_swimmers_wait() {
-        // On land an `a:` key at 0.5 s brings the next blow forward from 1.2 s.
-        assert_eq!(ready_wait(0.5, 1.2, false), 0.5);
-        // Swimming, the 3 s wait stands; a clip that ends later still holds it longer.
-        assert_eq!(ready_wait(0.5, 3.0, true), 3.0);
-        assert_eq!(ready_wait(3.4, 3.0, true), 3.4);
-    }
-
-    #[test]
-    fn a_fast_weapon_still_strikes_slower_in_water() {
-        // A weapon twice as fast on land (0.6 s) is still slower in water than the base.
-        assert!(strike_wait(0.6, true) > 1.2);
+    fn a_swimmers_gun_is_not_held_by_this_rule() {
+        assert!(!holds_blows(true, false));
     }
 }

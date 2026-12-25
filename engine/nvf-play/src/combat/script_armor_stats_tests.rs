@@ -54,7 +54,7 @@ impl Fixture {
     }
     fn copy_of_vest(&mut self) -> FormId {
         let game = &mut self.state.rt.as_mut().unwrap().game;
-        match fnv_game::nvse::call(game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(VEST.0)]) {
+        match fnv_extender::nvse::call(game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(VEST.0)]) {
             Some(Ok(XVal::Ref(id))) => FormId(id),
             other => panic!("{other:?}"),
         }
@@ -126,7 +126,7 @@ fn a_copy_protects_and_stays_apart_from_its_original() {
     assert_eq!(f.forms.armor_values_worn(&[(copy, 1.0)]), (20.0, 0.0), "the original's figures at the copy's making");
     {
         let game = &mut f.state.rt.as_mut().unwrap().game;
-        fnv_game::nvse::call(game, &RunCtx::default(), "setarmordt", None, &[XVal::Num(8.0), XVal::Ref(copy.0)]).unwrap().unwrap();
+        fnv_extender::nvse::call(game, &RunCtx::default(), "setarmordt", None, &[XVal::Num(8.0), XVal::Ref(copy.0)]).unwrap().unwrap();
     }
     f.run("SetArmorDT 25 SyncVest");
     f.sync();

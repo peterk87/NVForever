@@ -152,12 +152,19 @@ fn keep_first_person_unculled(
     new: Query<(Entity, &RenderLayers), NewlyCulledMesh>,
     mut bared: RemovedComponents<NoFrustumCulling>,
     meshes: Query<(Entity, &RenderLayers), CulledMesh>,
+    counts: Option<ResMut<crate::profile::OcclusionLayerCounts>>,
 ) {
     let first_person = RenderLayers::from_layers(&[crate::sky::ARMS_LAYER, crate::sky::BODY_LAYER]);
+    let (mut matched, mut inserted) = (0, 0);
     for (e, layers) in new.iter().chain(bared.read().filter_map(|e| meshes.get(e).ok())) {
+        matched += 1;
         if layers.intersects(&first_person) {
+            inserted += 1;
             commands.entity(e).try_insert(NoFrustumCulling);
         }
+    }
+    if let Some(mut c) = counts {
+        c.frame(matched, inserted);
     }
 }
 

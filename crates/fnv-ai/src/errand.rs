@@ -557,9 +557,14 @@ impl Ai {
             (a.walker.speed, a.walk_pace) = (speed, own);
             let near = to.space == feet.space && hdist(to.pos, feet.pos) <= self.cfg.arrive.max(f.distance);
             let way = if near { Ok(0.0) } else { a.walker.go_to(nav, to, &params).map(|p| p.length) };
-            let Ok(length) = way else {
-                given_up.push(object);
-                continue;
+            let length = match way {
+                Ok(length) => length,
+                Err(e) => {
+                    given_up.push(object);
+                    let (why, _) = crate::carry::why_unreachable(game, nav, feet, to, &params, &e, &[]);
+                    self.log(game, actor, AiEvent::FindNoWay { package, object, why });
+                    continue;
+                }
             };
             a.errand = Some(Errand::Find { centre: Some(centre), looking: true, at: Some(object), found, given_up, next_look: 0.0 });
             a.follow_no_way = None;

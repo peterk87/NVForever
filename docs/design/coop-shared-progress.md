@@ -202,7 +202,10 @@ Single player is unchanged.
   the host is still pulled. A guest summoned within the last 15 s counts as at the summon's
   place while it loads. Single player has no guests and is unchanged.
 - **Story guards.** NVForever's fallbacks for scenes seen to stall with several players
-  (`crate::story_guards`); they run only in a co-op game.
+  (`crate::story_guards`); they run only in a co-op game. At each step the log says
+  what the scene's actors do and what could hold their greeting (`Game::greeting_state`,
+  #9673): the story gate above holds one with no limit, also while the scene has the host's
+  controls.
 
 ## The world's pause (`[design]`)
 - The shared world pauses only when every player in play is in a menu at once; one player in a menu never stops it for the others. Single player is unchanged.

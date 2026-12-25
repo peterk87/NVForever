@@ -470,6 +470,51 @@ fn templates_make_tiles() {
 }
 
 #[test]
+fn compiled_templates_make_the_same_tiles_and_traits() {
+    let src = MemSource::default().with(
+        "m.xml",
+        r#"<menu name="M"><rect name="Panel">
+          <template name="row"><rect name="Row">
+            <x>4</x>
+            <y><copy src="me()" trait="x"/><add>3</add></y>
+            <text name="Label"><string>row</string></text>
+            <rect name="Inner"><width>9</width></rect>
+          </rect></template>
+        </rect></menu>"#,
+    );
+    let mut direct = Ui::new();
+    direct.load_menu(&src, "m.xml").unwrap();
+    let parent = direct.find_tile("M/Panel").unwrap();
+    let made = direct.add_code_tile_from_template_under(&src, parent, "row", Some("R0")).unwrap();
+    assert_eq!(direct.path_of(made), "M/Panel/R0");
+    direct.update();
+
+    let mut compiled = Ui::new();
+    compiled.load_menu(&src, "m.xml").unwrap();
+    let parent = compiled.find_tile("M/Panel").unwrap();
+    let template = compiled.compile_template_under(&src, parent, "row").unwrap();
+    let first = compiled.add_compiled_template_under(parent, &template, Some("R0"), Origin::Code).unwrap();
+    let second = compiled.add_compiled_template_under(parent, &template, Some("R1"), Origin::Code).unwrap();
+    assert_eq!(compiled.path_of(first), "M/Panel/R0");
+    assert_eq!(compiled.path_of(second), "M/Panel/R1");
+    compiled.update();
+
+    for path in ["x", "y", "Inner/width"] {
+        assert_eq!(
+            compiled.get_float(&format!("M/Panel/R0/{path}")),
+            direct.get_float(&format!("M/Panel/R0/{path}")),
+            "{path} value parity"
+        );
+    }
+    assert_eq!(compiled.get_float("M/Panel/R0/y"), Some(7.0));
+    assert_eq!(compiled.get_float("M/Panel/R1/y"), Some(7.0));
+    assert_eq!(compiled.get_string("M/Panel/R0/Label/string"), direct.get_string("M/Panel/R0/Label/string"));
+    assert_eq!(compiled.get_string("M/Panel/R1/Label/string").as_deref(), Some("row"));
+    assert_eq!(compiled.tile(compiled.find_tile("M/Panel/R1/Inner").unwrap()).origin, Origin::Code);
+    assert!(compiled.compile_template_under(&src, parent, "missing").is_none());
+}
+
+#[test]
 fn reloading_a_menu_replaces_it_and_unloading_removes_it() {
     let src = files();
     let mut ui = loaded();

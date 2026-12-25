@@ -254,7 +254,8 @@ in the engine: §7.
     not lie down [hypothesis from how the game is played]. Here the player lies down on
     a bed as a sleeping actor does [owner request 2026-10-10; not the original's]: the
     same markers, clips and frames as an actor on that bed, by the rules of a seat (§7).
-    Once lying, the Sleep menu opens (wait-menu.md §8).
+    Once lying, the Sleep menu opens (wait-menu.md §8). Only with Lie down in beds
+    (`bed-lie-down`) on; it is off by default (#7423, §7).
 
 A capture can answer 1, 3 and 4: an NPC sent to `Chair01F`, `Chair01L` and a bench from
 different sides with the observer logging GetSitting and GetFurnitureMarkerID per frame.
@@ -356,6 +357,14 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   lying in bed (unconscious.md §5.1) [hypothesis]. One its own OnLoad block made unconscious
   beside the bed its Sleep package gives it is put on that bed at once (unconscious.md §5.2
   rule 6a, #9541) [hypothesis].
+- **A seat taken before the actor comes** [design, #8204]. The AI leaves out furniture
+  others hold (packages.md §3.1 "What others hold", #5544), so an actor whose package's
+  furniture is all taken is not sent to it and no refusal follows. It stands at its
+  package's place and looks again every 5 s (`fnv_ai::Ai::look_for_freed_seat`), the wait
+  of a refused one below, and takes the furniture once it is free. Before, it settled
+  without furniture for good: Easy Pete stood beside his empty chair [observed in
+  NVForever: smoke `resident-furniture-refusal-retry`]. What the original does is not
+  captured.
 - **A refused resident** [design, #1506; an NVForever choice, not checked against the
   original game]. `Furnishings::plan` says why it refuses (`furniture_retry::Refusal`);
   the words stay those of the log and the player's message. `drive_actors` takes the
@@ -411,8 +420,14 @@ Code: `engine/nvforever/src/furniture.rs` (actors and the player), `nvf_play::fu
   entry point. In first person the view is the body's eye and the body is not drawn
   (with `--first-person-body` it is, and the view is held to a neck's reach:
   docs/design/player-body.md §1.5).
-- **The player on a bed** [owner request 2026-10-10; engineering choices, the original's
-  player never lies down]. Activating a bed is a use like any other: the entry point is
+- **A bed with Lie down in beds off** (the default) [a contributor's request 2026-12-11,
+  #7423; off by default: maintainer decision 2026-12-13, on #7427]: furniture whose base sets
+  marker-flag bit 31 ("sleep", §1) opens the Sleep menu at once for a sleep in that bed
+  (`OpenWait::bed`) and the player stays standing. A bed in use is still refused, a
+  two-sided bed with someone in one sleeping place too, though its other place is free
+  (only Lie down in beds lets the player lie there) [design, #9016].
+- **The player on a bed** (Lie down in beds on) [owner request 2026-10-10; engineering
+  choices, the original's player never lies down]. Activating a bed is a use like any other: the entry point is
   the nearest enabled marker (IDs 1–6), the clips are the ones the IDLE tree names under
   `GetSleeping` (on `NVbedtwin01` from marker ID 1: `SpecialIdle_BedLeft_Enter`, 3.0 s,
   then the loop `DynamicIdle_Sleep`, then a getting-off clip of 3.1 s [observed in
@@ -664,7 +679,7 @@ into it.
 
 **Compatibility** (`fnv_actor::furniture_facts`) has three answers. What the actor is comes
 from its own record, a leveled base's pick if its base is a list: `NPC_` is a person and `CREA`
-a creature, whatever template its model comes from (`fnv_game::nvse_nx::is_creature`). Its
+a creature, whatever template its model comes from (`fnv_extender::nvse_nx::is_creature`). Its
 skeleton is the one that template gives.
 
 | | Skeleton found, tree gives a clip from its folder | Skeleton found, no such clip | Skeleton not found, or the actor or the model not read |

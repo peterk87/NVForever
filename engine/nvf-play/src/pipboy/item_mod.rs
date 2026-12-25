@@ -222,7 +222,6 @@ pub struct Offer {
 /// equipped unit first when `equipped`): the mods on it and the carried mods that fit a
 /// slot not taken yet, by name. `None` for an item that is not a weapon with mod slots.
 pub fn offer(groups: &[(FormId, Extra, i32)], world: &World<'_>, w: &WeaponStats, item: FormId, at: Option<f32>, mods: u8, equipped: bool) -> Option<Offer> {
-    let forms = world.forms;
     if !w.mods.iter().any(|m| m.item.is_some() && mod_flag(m.slot) != 0) {
         return None;
     }
@@ -241,7 +240,7 @@ pub fn offer(groups: &[(FormId, Extra, i32)], world: &World<'_>, w: &WeaponStats
                 slot: m.slot,
                 name: crate::menu::model::display_name(world, id),
                 count,
-                icon: forms.item(id).and_then(|i| i.icon.clone()),
+                icon: world.item_icon(id),
                 attached,
                 effect: effect_text(m.effect.as_deref(), m.value_a),
             })
@@ -252,7 +251,7 @@ pub fn offer(groups: &[(FormId, Extra, i32)], world: &World<'_>, w: &WeaponStats
         item,
         extra: mine.1,
         name: crate::menu::model::modded_name(crate::menu::model::display_name(world, item), mine.1.mods),
-        icon: forms.item(item).and_then(|i| i.icon.clone()),
+        icon: world.item_icon(item),
         choices,
     })
 }
@@ -320,7 +319,7 @@ pub(crate) fn has_mod_pc_button_x(ui: &fnv_ui::Ui) -> bool {
 #[allow(clippy::too_many_arguments)]
 pub fn keys(
     pip: Res<PipBoy>,
-    keys: crate::pad::PageKeys,
+    keys: crate::pad::TakingKeys,
     mut aid: MessageReader<ModInput>,
     mut menu: ResMut<PipItemMod>,
     repair: Res<super::repair::PipRepair>,

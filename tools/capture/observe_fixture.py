@@ -21,6 +21,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 import observe  # noqa: E402
+import state_job  # noqa: E402
 
 PLUGIN = "ObserveJob.esm"
 PATH = os.path.normpath(os.path.join(HERE, "..", "..", "crates", "fnv-game", "tests", "data", "observe_fixture.steps.json"))
@@ -44,6 +45,32 @@ SMOKE_CAMPAIGN = {
     "sessions": [{"name": "town", "hours": 0.03}],
 }
 
+# The state job the same test file runs (#8767): the generator's own job for a state on
+# the synthetic plugin (a quest with stages 10 and 20, a MISC item, a global, the actors).
+STATE_PATH = os.path.normpath(os.path.join(HERE, "..", "..", "crates", "fnv-game", "tests", "data", "state_fixture.steps.json"))
+STATE = {
+    "format": state_job.STATE_FORMAT,
+    "name": "fixture",
+    "base_save": "none",
+    "masters": [PLUGIN],
+    "forms": {"quest": f"{PLUGIN}:600", "a": f"{PLUGIN}:300", "item": f"{PLUGIN}:700"},
+    "set": [
+        {"kind": "quest", "quest": "@quest", "running": True},
+        {"kind": "stage", "quest": "@quest", "stage": 10},
+        {"kind": "global", "name": "StateJobGlobal", "value": 7},
+        {"kind": "add_item", "to": "@a", "item": "@item", "count": 3},
+        {"kind": "actor_value", "of": "@a", "av": "Strength", "value": 9},
+        {"kind": "enabled", "ref": "0x00000301", "enabled": False},
+        {"kind": "script", "run": ["@a.AddItem @item 2 1"],
+         "reads": [{"field": "stage", "read": "GetStage @quest", "expect": 10}]},
+    ],
+    "expect": [{"field": "stage_20_not_done", "read": "GetStageDone @quest 20", "expect": 0}],
+}
+
+
+def state_text():
+    return json.dumps(state_job.job(STATE), indent=1) + "\n"
+
 
 def job(campaign=None, masters=None):
     jobs = observe.campaign_jobs(campaign or CAMPAIGN, masters=masters or [PLUGIN])
@@ -63,7 +90,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("-o", help="write the tests' job here only (default: both committed files)")
     args = ap.parse_args(argv)
-    for path, body in [(args.o, text())] if args.o else [(PATH, text()), (SMOKE_PATH, smoke_text())]:
+    for path, body in [(args.o, text())] if args.o else [(PATH, text()), (SMOKE_PATH, smoke_text()), (STATE_PATH, state_text())]:
         with open(path, "w", encoding="utf-8", newline="\n") as f:
             f.write(body)
     return 0

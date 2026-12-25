@@ -135,3 +135,32 @@ fn dead_eye_marking_and_keyed_walking_are_not_held() {
     assert!(vats_hold(Some(&v), &MoveIntent::default()).on);
     assert!(!vats_hold(None, &MoveIntent::default()).on);
 }
+
+/// A script's one-frame `SetActorVelocity` (#8370), asked every frame for half a second:
+/// how far the player went along the ground and up. Made-up speeds.
+fn under_a_script_velocity(vats: Option<VatsMode>, axes: [Option<f32>; 3]) -> (f32, f32) {
+    let mut app = scene();
+    ticks(&mut app, 30);
+    if let Some(v) = vats {
+        app.insert_resource(v);
+    }
+    let from = feet(&app);
+    let mut top = from[2];
+    for _ in 0..30 {
+        assert!(app.world_mut().resource_mut::<PhysState>().apply_script_velocity(0x14, axes));
+        top = top.max(ticks(&mut app, 1)[2]);
+        assert!(app.world().resource::<PhysState>().player_script_vel.is_empty(), "gone after the stepped frame");
+    }
+    (across(from, feet(&app)), top - from[2])
+}
+
+#[test]
+fn vats_drops_a_script_velocity_along_the_ground_and_keeps_its_vertical_axis() {
+    let firing = || Some(VatsMode::for_test_classic(Phase::Firing, None));
+    // The control: without VATS the override moves the player.
+    assert!(under_a_script_velocity(None, [Some(120.0), Some(-90.0), None]).0 > 50.0);
+    let (moved, _) = under_a_script_velocity(firing(), [Some(120.0), Some(-90.0), None]);
+    assert!(moved < 0.5, "held: moved {moved:.1} units");
+    let (moved, up) = under_a_script_velocity(firing(), [Some(120.0), None, Some(60.0)]);
+    assert!(moved < 0.5 && up > 10.0, "held along the ground, the vertical axis kept: moved {moved:.1}, up {up:.1}");
+}

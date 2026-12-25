@@ -1409,6 +1409,19 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   2026-11-25: at 75% a tunnel mouth's black let a quarter of what lies behind it through).
   37 more shapes are black with a varying alpha but have no such blend (9 flat, 28 not; 14
   with Vertex_Alpha, drawn by "Unlit shapes faded by vertex alpha alone" below).
+  The **coloured ones** (#8168) take it too: the shaft of light over a drain in Big MT
+  (`NVDLC03SinkExteriorVent01`, 0x030166C7), shape `NVDLC03SinkExteriorVent01:27` of
+  `nvdlc03\architecture\bigmt\nvdlc03sinkexteriorvent01.nif` [observed, `fnvtool nif decode`]: a
+  BSShaderNoLightingProperty with no texture and shader flags 0x82000000 (neither
+  Vertex_Alpha nor Dynamic_Alpha), NiAlphaProperty 4333, 8 vertices in one teal, an open
+  frustum 96 units high, alpha 0.5 at its foot and 0 at its top. With the alpha taken as 1 it
+  was a solid teal band with a hard edge round the grate [observed: player reports R-XBC68QER,
+  R-8YCFVM95]. The renderers take the vertex alpha of an unlit shape without the flag that
+  names no texture, is drawn blended SRC_ALPHA / INV_SRC_ALPHA, has material alpha 1 and no
+  falloff, and whose stored alphas are all numbers from 0 to 1 and
+  not all the same (nvf-assets nif_spawn.rs `blended_vertex_fade`) [hypothesis: nothing else
+  gives that blend an alpha; no frame of the original was compared]. How many shapes that is
+  was not counted: `baked_shadow_survey.rs` lists them first.
 - **Normal maps** use DirectX-style green: +G points *down* the image (towards
   increasing v), +R to the right [observed]. Seven texture sets in `Fallout -
   Textures.bsa` ship a parallax height map (`_p`) beside the normal map (`_n`): McCarran

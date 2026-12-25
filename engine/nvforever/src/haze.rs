@@ -522,10 +522,10 @@ fn update_haze(
     let fog_density = preset_atmo.map_or(1.0, |a| a.fog_density);
     let multiplier = if preset_haze == 1.0 { base_multiplier } else { base_multiplier * preset_haze };
 
-    // The weather's fog, as the sky gave it to the fog uniform this frame (sky.rs update_sky).
-    let range = sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog());
+    // The weather's fog, as the sky gave it to the fog uniform this frame (sky.rs update_sky;
+    // fog.rs weather_curve).
+    let (range, power) = crate::fog::weather_parts(&sky);
     let (near, far, strength) = range.unwrap_or((0.0, 0.0, 0.0));
-    let power = sky.fog_power();
     let wind_now = f32::from(sky.weather.wind_speed);
     let wind = sky.look.prev.as_ref().map_or(wind_now, |p| f32::from(p.wind_speed) + (wind_now - f32::from(p.wind_speed)) * sky.look.fade);
     let w = weight(near, far, power, strength);

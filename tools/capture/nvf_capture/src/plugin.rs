@@ -131,8 +131,8 @@ struct Listening {
     queue: Vec<Heard>,
 }
 
-// SAFETY: touched only on the game's main thread (xNVSE defers handlers called from other
-// threads [documented: xNVSE 6.4.9 EventManager.cpp]); the pointers are game objects.
+// SAFETY: touched only on the game's main thread (handlers are taken to be called on
+// it [hypothesis: docs/spec-notes/xnvse-capture.md §1]); the pointers are game objects.
 unsafe impl Send for Listening {}
 
 static LISTEN: Mutex<Option<Listening>> = Mutex::new(None);
@@ -158,7 +158,7 @@ fn on_event(slot: usize, params: *mut c_void) {
     }
     let args = params as *const *mut c_void;
     // SAFETY: xNVSE passes an array of the event's two arguments (form pointers or null)
-    // [documented: xNVSE 6.4.9 EventManager.cpp]; CallFunction takes forms as pointers.
+    // [hypothesis: ffi.rs `NativeEventHandler`]; CallFunction takes forms as pointers.
     let v = unsafe {
         let (a, b) = if args.is_null() { (std::ptr::null_mut(), std::ptr::null_mut()) } else { (*args, *args.add(1)) };
         let mut el = Element::empty();

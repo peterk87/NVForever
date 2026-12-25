@@ -1333,6 +1333,29 @@ end",
 }
 
 #[test]
+fn itr_nvse_reports_installed_at_its_observed_version() {
+    // #9040: Trooper Uncut asks for ITR NVSE 2.1.5 or newer; ITR's functions and events
+    // are built, so it is reported as the original names it [observed, operator report:
+    // itr230, `itr-nvse` 20300].
+    let h = run(
+        "float i_itr
+float i_up
+float v_itr
+float new_enough
+begin GameMode
+let i_itr := IsPluginInstalled \"itr-nvse\"
+let i_up := IsPluginInstalled \"ITR-NVSE\"
+let v_itr := GetPluginVersion \"itr-nvse\"
+let new_enough := GetPluginVersion \"itr-nvse\" >= 20105
+end",
+    );
+    assert_eq!(h.0[&1], Value::Num(1.0));
+    assert_eq!(h.0[&2], Value::Num(1.0));
+    assert_eq!(h.0[&3], Value::Num(20300.0));
+    assert_eq!(h.0[&4], Value::Num(1.0));
+}
+
+#[test]
 fn fatan_follows_the_games_approximation() {
     // [observed: jip-probes rules1 and rules2 (#1025), eight and ten decimals].
     let h = run(
@@ -1794,6 +1817,17 @@ fn runtime_keeps_whole_numbers_floats_and_variables() {
         "SetFunctionValue (NumberToWords -15)",                     // sup1 words.m15
     ] {
         assert_eq!(runtime_errors(body), Vec::<&str>::new(), "{body}");
+    }
+}
+
+#[test]
+fn runtime_takes_a_fraction_anywhere_in_the_additive_weight_command() {
+    // #9504: a mod's init function was dropped whole for one 0.1 here. Which parameters are
+    // whole numbers is not known (docs/spec-notes/ext-unlisted-rest.md §7), so none refuses.
+    for args in ["0.1 0 0 1", "0 0.1 0 1", "0 0 0.1 1", "0 0 0 0.1", "0 0 0 1 0.1"] {
+        for body in [format!("rP.SetAnimAdditiveInterpsWeightMult {args}"), format!("SetFunctionValue (rP.SetAnimAdditiveInterpsWeightMult {args})")] {
+            assert_eq!(runtime_errors(&body), Vec::<&str>::new(), "{body}");
+        }
     }
 }
 
@@ -3251,4 +3285,10 @@ fn idle_and_pipboy_anim_group_names_compile_with_expected_codes() {
         assert!(warnings(&check, "unknown_enum_name").is_empty(), "{group}: {:?}", check.diags);
         assert!(check.bytes.windows(8).any(|w| w[..2] == 0x1128u16.to_le_bytes() && w[6..8] == code.to_le_bytes()), "{group}: {:02X?}", check.bytes);
     }
+}
+
+#[test]
+fn adjacent_block_callbacks() {
+    let (_, p) = mod_ok("begin GameMode\nCallWhile (begin function {}\nSetFunctionValue 2\nend) (begin function {}\nSetFunctionValue 1\nend)\nend");
+    assert_eq!(call_args(&p, "CallWhile"), Some(2));
 }

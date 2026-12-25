@@ -273,7 +273,7 @@ fn one_param(r: &mut Rd<'_>, enc: &ParamEnc, refvar: bool) -> Option<Arg> {
         ParamEnc::Value => tagged_value(r, refvar),
         ParamEnc::Enum(_) => r.u16().map(Arg::Enum),
         ParamEnc::Axis => match r.u8() {
-            Some(c @ (b'X' | b'Y' | b'Z')) => Some(Arg::Axis(c as char)),
+            Some(c @ (b'X'..=b'Z')) => Some(Arg::Axis(c as char)),
             _ => None,
         },
         ParamEnc::String => {

@@ -533,7 +533,7 @@ type for music.rs (`Game::music_requests`, traced `music_asked`; §13).
 Since a sound's file is read on a worker (§7, #1428), a script's sound can still be
 waiting for its file when the script acts on it again. What the original does in these
 cases is not known; NVForever does this [engineering choice; hypothesis for the
-original] (`fnv-game/src/nvse_sound.rs` `SoundState::stop`, `nvf-play/src/sfx.rs`
+original] (`fnv-extender/src/nvse_sound.rs` `SoundState::stop`, `nvf-play/src/sfx.rs`
 `play` and `begin`):
 
 - `PlaySound X; StopSound X` in one frame plays nothing: the stop covers the sounds of X
@@ -1276,7 +1276,7 @@ Submerged 2,846, Start at Random Position 110. 2,423 keep the attenuation curve
   lapping]. The type is the cell's `XCWT`, else the worldspace's, as for radiation
   (`radiation.rs`); a placed water volume's is its PWAT's.
 - **SOUN 2D** (`nvf_play::sfx`, `nvf_play::ambient`): a sound with the 2D flag played at
-  a place is not panned. Nor does its loudness fall with distance, unless it also has 2D
+  a place is not panned, nor is one with 2D Radius (#9507). Nor does its loudness fall with distance, unless it also has 2D
   Radius: §15.6 (until #3444 it did).
 - **Start at Random Position**: a loop with the flag starts at a random point of its
   file instead of its start [documented: the flag's name].
@@ -1452,11 +1452,45 @@ From the ESM audit (docs/handoff/esm-full-audit-2026-10-24.md, gaps 7, 15, 17). 
   `PlaySound`s, at the listener: `musNVDLC04WarheardExplode` (xx00D0BA, a musical sting)
   with Forward, `NVDLC04QSTMissileLaunchPt3` with the explosion 33 s later. No sound is
   moved with the flying node: Pt2 is 2D, so it has no place [documented, above].
+- **In the original** [observed: capture jobs `p52b_2d_radius_9507` and
+  `p52k_2d_radius_mono_9507`, 2026-12-24, save nvfairport, #9507]. One reference on open
+  ground, moved to 100 to 7,000 units ahead of the player, or to the left, plays each sound
+  with `PlaySound3D`; the level is that of Windows' meter for the game's own output, left
+  and right, over the first 3.3 s of the sound (nothing was recorded). The flags were
+  switched at run time with `SetSoundFlag`, the file and radii staying the same.
+
+  | Flags | Mono file | Stereo file |
+  |---|---|---|
+  | neither | fades with distance, louder on the side it comes from | **as loud at any distance**, on no side |
+  | 2D Radius | **fades with distance, on no side** | **fades with distance, on no side** |
+  | 2D | as loud at any distance, on no side | the same |
+  | 2D and 2D Radius | not checked | fades with distance, on no side |
+
+  - So 2D Radius fades by the distance from the sound's own place, by its radii, and is
+    only not panned; "heard in full anywhere within its radius" is wrong. The Citadel gate's
+    `DRSCitadelMainGateOpen` (0x0007DB63, stereo, 2D Radius) had about two thirds of its near
+    level at 1,000 units, a fifth or less at 2,600, and was lost in the background from 4,200 on; without
+    the flag it kept its full level to 7,000.
+  - A stereo file with neither flag keeps its level too, past its record's maximum
+    distance: seen on `DRSRockDrawerOpen` (0x00174CAA), which the data has so, and on the gate
+    with its flag cleared. That is why the flag is for "stereo files only" [hypothesis].
+  - `DRSVegasDoorOpen` (0x00161EBD, 2D alone, stereo): the same level at 100, 900 and 3,000 units,
+    the last beyond its maximum distance.
+  - Near the source the two mono sounds were a little over twice as loud with either flag
+    as without: `DRSPittEntranceOpen` (0x00092366), `NPCRobotMrHandyAttackSawCake` (0x000A145E).
+  - Not checked: a stereo sound of a placed loop, and one beyond its maximum distance
+    when the sound starts for 2D and 2D Radius together.
 - **As built** (`sfx::no_radii`, `sfx::placed_gain`): a one-shot at a place (object keys,
   PlaySound3D, doors, explosions, random markers in reach; not other actors', below) with
-  2D and without 2D Radius is as loud at any distance [documented, above]. With both flags the radii hold [hypothesis:
-  the radius flag wins; most such records are placed loops with radii]; 2D Radius alone is
-  as before (panned, by its radii).
+  2D and without 2D Radius is as loud at any distance [documented, above]. With both flags the radii hold [observed,
+  above]. 2D Radius, alone or with 2D, is not panned (`sfx::unpanned`, #9507) [observed, above],
+  a placed loop's neither [design: loops were not tried]; both channels of its file play as they are.
+- **A stereo file with neither flag** (#9507): as loud at any distance and on no side when a
+  **script** plays it with `PlaySound3D` [observed, above], unless its reference is in no
+  loaded cell [design: its place may be another space's; there it fades as before]. The rest
+  fade and are panned as before [design, not as the original if the rule is the file's]: objects' sound keys, doors, impacts,
+  explosions, other shots, random markers. Whole from any distance, a mistaken guess there
+  would be heard all the time; `fnvtool world sound-files` lists what they would be.
 - **Kept** [design]: a placed loop (a sound marker, an object's own sound) still sounds
   within its maximum distance and falls toward it whatever its flags: heard from anywhere,
   one marker would sound over its whole worldspace. A Play At Random marker is still only

@@ -3,7 +3,7 @@
 //! Some rows are read once, when NVForever starts: a change takes effect at the next start
 //! (`crate::settings::set_applies_at_start`, the rows whose note says "next start" or
 //! "restart"). With the row **Offer a restart after changes** on (`restart-prompt`,
-//! Gameplay › Menus; off by default, an improvement over the original, which keeps such
+//! Display › Interface; off by default, an improvement over the original, which keeps such
 //! options in its launcher), leaving the settings page after changing one of them asks
 //! once, over the pause menu's column (or the main menu), whether to start NVForever again
 //! now [design: #5091]:

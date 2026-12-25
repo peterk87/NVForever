@@ -328,14 +328,17 @@ pub(crate) struct PointEntry {
 
 impl PointEntry {
     /// The entries of `perk` at `point`, held at `rank`: those of the highest rank that has any.
-    fn add(entries: &mut Vec<Arc<Self>>, def: &PerkDef, perk: FormId, rank: u8, point: u8, name: impl Fn() -> String) {
+    /// `pages` gives an entry's conditions, as a script may have changed them
+    /// ([`Game::perk_entry_conditions`]).
+    fn add(entries: &mut Vec<Arc<Self>>, def: &PerkDef, perk: FormId, rank: u8, point: u8, name: impl Fn() -> String, pages: impl for<'c> Fn(usize, &'c [(i8, Condition)]) -> std::borrow::Cow<'c, [(i8, Condition)]>) {
         let at = |e: &&PerkEntry| matches!(&e.effect, PerkEffect::EntryPoint(ep) if ep.point == point) && e.rank < rank.max(1);
         let Some(top) = def.entries.iter().filter(at).map(|e| e.rank).max() else { return };
-        for e in def.entries.iter().filter(at).filter(|e| e.rank == top) {
+        for (place, e) in def.entries.iter().enumerate().filter(|(_, e)| at(e) && e.rank == top) {
             let PerkEffect::EntryPoint(ep) = &e.effect else { continue };
-            let Some(conditions) = ep.conditions.as_ref() else { continue };
+            let Some(record) = ep.conditions.as_ref() else { continue };
+            let conditions = pages(place, record);
             let mut tabs: Vec<(i8, Vec<Condition>)> = Vec::new();
-            for (tab, condition) in conditions {
+            for (tab, condition) in conditions.iter() {
                 match tabs.iter_mut().find(|(t, _)| t == tab) {
                     Some((_, list)) => list.push(condition.clone()),
                     None => tabs.push((*tab, vec![condition.clone()])),
@@ -391,7 +394,7 @@ impl Game<'_> {
         let data = self.data;
         let mut out = Vec::new();
         let mut add = |perk: FormId, rank: u8| {
-            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perks.get(&perk)) else { return };
+            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perk(perk)) else { return };
             out.extend(rank_ability_iter(def, rank.max(1)).map(|s| (perk, s)));
         };
         if actor == FormId::PLAYER_REF {
@@ -457,7 +460,7 @@ impl Game<'_> {
         // Only the former-teammate branch requires the actor's spells.
         let Some(x) = extra.filter(|x| !x.spells.is_empty()) else { return false };
         let data = self.data;
-        self.player.teammate_perks.iter().filter_map(|p| data.perks.get(p)).any(|d| {
+        self.player.teammate_perks.iter().filter_map(|p| data.perk(*p)).any(|d| {
             rank_ability_iter(d, 1).any(|a| x.spells.contains(&a))
         })
     }
@@ -602,7 +605,7 @@ impl Game<'_> {
         let mut candidates: Vec<(FormId, u8)> = Vec::new();
         let data = self.data;
         let has_point = |perk: FormId, rank: u8| -> bool {
-            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perks.get(&perk)) else {
+            let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perk(perk)) else {
                 return false;
             };
             let max_r = rank.max(1);
@@ -645,8 +648,8 @@ impl Game<'_> {
         for (perk, rank) in candidates {
             // A perk whose entries a script changed reads its session copy
             // (`crate::nvse_lu3`).
-            if let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perks.get(&perk)) {
-                PointEntry::add(&mut entries, def, perk, rank, point, || data.name(perk));
+            if let Some(def) = self.lu3.perk_edits.get(&perk).or_else(|| data.perk(perk)) {
+                PointEntry::add(&mut entries, def, perk, rank, point, || data.name(perk), |place, record| self.perk_entry_conditions(perk, place, record));
             }
         }
         self.apply_point_entries(entries, actor, point, tabs, other)
@@ -655,7 +658,8 @@ impl Game<'_> {
     /// The player's entries of `point`, whether they apply or not, unless a script edited a
     /// perk.
     fn player_point_entries(&mut self, point: u8) -> Option<Vec<Arc<PointEntry>>> {
-        if !self.use_script_cache() || !self.lu3.perk_edits.is_empty() {
+        // Edited perks, edited conditions and perks a code mod registered are read as they stand.
+        if !self.use_script_cache() || !self.lu3.perk_edits.is_empty() || !self.one111.lists.is_empty() || !self.data.only_authored_actors() {
             return None;
         }
         let (data, perks, known) = (self.data, &self.player.perks, &mut self.player_points);
@@ -666,7 +670,7 @@ impl Game<'_> {
             let mut entries = Vec::new();
             for (&perk, &rank) in perks {
                 if let Some(def) = data.perks.get(&perk) {
-                    PointEntry::add(&mut entries, def, perk, rank, point, || data.name(perk));
+                    PointEntry::add(&mut entries, def, perk, rank, point, || data.name(perk), |_, record| std::borrow::Cow::Borrowed(record));
                 }
             }
             entries

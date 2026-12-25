@@ -274,15 +274,17 @@ pub fn sun_heat(now_deg: f32, lagged_deg: f32) -> f32 {
 
 /// The share of fog colour at distance `d` under a fog of near, far and power, by the curve
 /// the fog shader draws (`fog.rs` `GAME_FOG`: the span held to at least 1, a power not above
-/// 0 read as 1); 0 without fog. A value that is not a number counts as thick fog (1).
+/// 0 read as 1); 0 without fog. A value that is not a number counts as thick fog (1). Its own
+/// guards around fog.rs's steps (`span_t`, `power_step`): a power that is not a number or
+/// infinite is 1, a NaN distance share is 1 [design, #6469 slice D1: same bits as before].
 pub fn fog_share(fog: Option<(f32, f32, f32)>, d: f32) -> f32 {
     let Some((near, far, power)) = fog else { return 0.0 };
     let p = if power.is_finite() && power > 0.0 { power } else { 1.0 };
-    let t = ((d - near) / (far - near).max(1.0)).clamp(0.0, 1.0);
+    let t = crate::fog::span_t(near, far, d);
     if t.is_nan() {
         return 1.0;
     }
-    if t <= 0.0 { 0.0 } else { t.powf(p) }
+    crate::fog::power_step(t, p)
 }
 
 /// A weather's share (0..1): 0 in rain or snow; less with dim sunlight (its sunlight colour),

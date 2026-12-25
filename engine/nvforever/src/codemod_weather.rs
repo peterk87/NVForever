@@ -164,6 +164,7 @@ struct CodemodFlash {
 pub(crate) struct CodemodPrecipTag {
     offset_bevy: Vec3,
     scale: f32,
+    threshold: f32,
 }
 
 #[derive(Resource, Default)]
@@ -428,6 +429,7 @@ pub fn sync_and_fold(
     mut precip_q: Query<(&mut Transform, &mut CodemodPrecipTag)>,
     mut point_lights: Query<&mut PointLight>,
     underwater: Option<Res<crate::underwater::CameraSubmerged>>,
+    surface: Option<Res<crate::surface_weather::WeatherField>>,
 ) {
     let _timed = crate::codemod_probe::Timed::new(crate::codemod_probe::K::WxNs);
     crate::codemod_probe::add(crate::codemod_probe::K::WxPasses, 1);
@@ -603,18 +605,35 @@ pub fn sync_and_fold(
     sky.codemod_override = next_override;
 
     // Drive bounded camera-relative precipitation particles when a mod specifies one.
+    let field = surface.as_deref().filter(|f| f.enabled());
+    // [design] A passing front keeps a fixed pool of streaks. Sample each
+    // streak at its ground position instead of reallocating the pool as
+    // density changes. Explicit precipitation overrides retain priority.
+    let front_rain = field.and_then(|f| f.nearby_rain()).filter(|_| {
+        sky.codemod_override.as_deref().and_then(|o| o.precipitation).is_none()
+            && !sky.raining()
+    });
     let active_precip = if sky.interior.is_none() {
         sky.codemod_override
             .as_deref()
             .and_then(|o| o.precipitation)
             .filter(|p| p.kind != PrecipitationKind::None && p.density > 0.0)
+            .or_else(|| front_rain.map(|density| PrecipitationSpec {
+                kind: PrecipitationKind::Rain,
+                density,
+                speed: 1.0,
+                tint: Rgb::new(0.77, 0.83, 0.93),
+            }))
     } else {
         None
     };
 
     if let Some(spec) = active_precip {
-        let want_count = ((spec.density.clamp(0.0, 2.0) * 48.0).round() as usize)
-            .clamp(8, MAX_PRECIP_PARTICLES);
+        let want_count = if front_rain.is_some() {
+            48
+        } else {
+            ((spec.density.clamp(0.0, 2.0) * 48.0).round() as usize).clamp(8, MAX_PRECIP_PARTICLES)
+        };
         if state.active_precip_kind != Some(spec.kind) || state.precip_entities.len() != want_count {
             for e in state.precip_entities.drain(..) {
                 commands.entity(e).try_despawn();
@@ -666,6 +685,7 @@ pub fn sync_and_fold(
                         NotShadowCaster,
                         CodemodPrecipTag {
                             offset_bevy: Vec3::new(bx, by, bz),
+                            threshold: (i as f32 + 0.5) / want_count as f32,
                             scale,
                         },
                     ))
@@ -682,10 +702,10 @@ pub fn sync_and_fold(
         }
         if let Ok(cam_gt) = cam.single() {
             let (_, cam_rot, cam_pos) = cam_gt.to_scale_rotation_translation();
-            let wind_game = sky
+            let wind_game = field.map(|f| [f.wind[0], f.wind[1], 0.0]).or_else(|| sky
                 .codemod_override
                 .as_deref()
-                .and_then(|o| o.wind_vector_game)
+                .and_then(|o| o.wind_vector_game))
                 .unwrap_or([40.0, 0.0, 0.0]);
             let fall = match spec.kind {
                 PrecipitationKind::Rain => -420.0 * spec.speed,
@@ -731,7 +751,12 @@ pub fn sync_and_fold(
                     continue;
                 }
                 tf.translation = world_pos;
-                tf.scale = Vec3::splat(tag.scale.clamp(0.1, 10.0));
+                let visible = field.and_then(|f| f.local(world_pos)).is_none_or(|c| {
+                    world_pos.y > c.ground_height && c.exposure > 0.0
+                        && (spec.kind != PrecipitationKind::Rain || c.rain > 0.0)
+                        && (front_rain.is_none() || c.rain >= tag.threshold)
+                });
+                tf.scale = Vec3::splat(if visible { tag.scale.clamp(0.1, 10.0) } else { 0.0 });
                 if is_streak {
                     let to_cam = Vec3::new(cam_pos.x - world_pos.x, 0.0, cam_pos.z - world_pos.z);
                     let yaw = to_cam.x.atan2(to_cam.z);

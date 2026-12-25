@@ -448,6 +448,7 @@ fn drinking_cancels_pending_weapon_swap_without_equipping_or_drawing() {
                 sneak: false,
                 intent_sneak: false,
             }),
+            ..Default::default()
         });
         scene.app.update();
         // Tests `if drinking && wheel.swap_pending()` cancel guard before `SwapWait::step`:
@@ -515,6 +516,7 @@ fn drinking_closes_open_wheel_without_choosing_slot() {
             sneak: false,
             intent_sneak: false,
         }),
+        ..Default::default()
     });
     scene.app.update();
     // Tests `f.blocked` including `drinking`: without it, `stale.keep` drops `f.down[2]`
@@ -579,6 +581,7 @@ fn hotkey_held_through_drink_stays_stale_until_released() {
             sneak: false,
             intent_sneak: false,
         }),
+        ..Default::default()
     });
     scene.button(Control::AmmoSwap, true);
     scene.app.update();
@@ -652,6 +655,7 @@ fn drinking_blocks_touch_hotkey_when_wheel_is_closed() {
             sneak: false,
             intent_sneak: false,
         }),
+        ..Default::default()
     });
     scene.app.world_mut().write_message(TouchHotkey(AMMO_SWAP));
     scene.app.update();

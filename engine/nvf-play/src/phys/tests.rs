@@ -2,6 +2,7 @@
 //! must come out the same whatever order the loader finishes cells in, the same as
 //! loading every cell on the main thread, and the same on every run.
 
+use fnv_extender::traits::*;
 use super::*;
 use fnv_collide::{CollisionObject, Iso, Motion, Shape};
 use fnv_phys::{CharacterInput, PreparedRef, PreparedTerrain, RefPose};
@@ -280,6 +281,92 @@ fn after_a_load_an_enable_parents_children_collide_by_its_saved_state() {
     assert!(!p.has_collision(opposite));
     assert!(p.has_collision(plain));
     assert!(!p.has_collision(alone));
+}
+
+/// How [`nested_cell`] sets up made-up reference `i`: its enable parent and opposite
+/// flag. Two levels under [`ENABLE_PARENT`]: 0 and 1 (opposite) follow it, 2 and 5
+/// (opposite) follow 0, 3 follows 1; 4 has no parent.
+fn nested(i: u32) -> Option<(u32, bool)> {
+    match i {
+        0 => Some((ENABLE_PARENT, false)),
+        1 => Some((ENABLE_PARENT, true)),
+        2 => Some((fake_ref(0, 0, 0), false)),
+        3 => Some((fake_ref(0, 0, 1), false)),
+        5 => Some((fake_ref(0, 0, 0), true)),
+        _ => None,
+    }
+}
+
+/// [`fake_cell`] with its six references parented as [`nested`] says.
+fn nested_cell(job: &Job) -> Prepared {
+    let mut c = fake_cell(job);
+    for (i, e) in c.refs.iter_mut().take(6).enumerate() {
+        e.placement.as_mut().expect("placed").enable_parent = nested(i as u32);
+    }
+    c
+}
+
+/// The simulation's side of [`nested_cell`].
+fn nested_sim() -> SimState {
+    use fnv_sim::refs::{EnableParent, PlacedRef};
+    let child = |i: u32| {
+        let enable_parent = nested(i).map(|(p, opposite)| EnableParent { reference: FormId(p), opposite, pop_in: false });
+        PlacedRef { enable_parent, ..crate::sim::placed_ref(fake_ref(0, 0, i)) }
+    };
+    SimState::over_placed(std::iter::once(crate::sim::placed_ref(ENABLE_PARENT)).chain((0..6).map(child)))
+}
+
+/// Issue #8300: while its cell is loaded, a script's Disable or Enable of an enable
+/// parent names every reference under it, at every level, and each one's collision goes
+/// or comes by its state then: the children set opposite the other way, a child of a
+/// child with it, the references without a parent not at all (Point Lookout's Calvert
+/// Mansion, whose marker the blast's script disables with the player in front of it).
+#[test]
+fn a_script_switching_an_enable_parent_switches_its_childrens_collision_at_every_level() {
+    let d = play_data();
+    let mut sim = nested_sim();
+    let mut rt = crate::script::ScriptState::over_no_plugins().rt.unwrap();
+    rt.index_enable_children(sim.refs);
+    let mut p = PhysState { fake: Some(nested_cell), loader: loader::Loader::manual(), ..Default::default() };
+    let cell = PhysCell::Exterior(0, 0);
+    let refs: [u32; 6] = std::array::from_fn(|i| fake_ref(0, 0, i as u32));
+    let solid = |p: &PhysState| refs.map(|r| p.has_collision(r));
+    // What `crate::script` sends as `RefChanged` after the script ran, and `ref_changed` does.
+    let run = |rt: &mut crate::script::Runtime, sim: &mut SimState, p: &mut PhysState, on: u32, source: &str| {
+        let named = rt.changed_by_script(sim, d.index, FormId(on), source);
+        for r in &named {
+            p.sync_ref(&LoadCtx { d: &d, sim, data: None }, r.0);
+        }
+        named
+    };
+
+    p.load(&LoadCtx { d: &d, sim: &sim, data: None }, cell);
+    let as_placed = [true, false, true, false, true, false];
+    assert_eq!(solid(&p), as_placed, "the parent enabled, as the plugins place it");
+
+    let named = run(&mut rt, &mut sim, &mut p, ENABLE_PARENT, "Disable\n");
+    for i in [0, 1, 2, 3, 5] {
+        assert!(named.contains(&FormId(refs[i])), "reference {i} is under the parent: named");
+    }
+    assert!(named.contains(&FormId(ENABLE_PARENT)));
+    assert!(!named.contains(&FormId(refs[4])), "no parent: not named");
+    assert_eq!(solid(&p), [false, true, false, true, true, true], "the parent disabled: each one the other way, the one without a parent as it was");
+
+    // A plain Disable of a reference that has an enable parent does nothing.
+    assert!(run(&mut rt, &mut sim, &mut p, refs[1], "Disable\n").is_empty());
+    assert_eq!(solid(&p), [false, true, false, true, true, true]);
+
+    let named = run(&mut rt, &mut sim, &mut p, ENABLE_PARENT, "Enable\n");
+    for i in [0, 1, 2, 3, 5] {
+        assert!(named.contains(&FormId(refs[i])), "reference {i} is named again");
+    }
+    assert_eq!(solid(&p), as_placed, "the parent enabled again: as placed");
+
+    // A cell loaded after the switch is built by the state then.
+    run(&mut rt, &mut sim, &mut p, ENABLE_PARENT, "Disable 0\n");
+    p.unload(cell);
+    p.load(&LoadCtx { d: &d, sim: &sim, data: None }, cell);
+    assert_eq!(solid(&p), [false, true, false, true, true, true]);
 }
 
 #[test]
@@ -807,6 +894,45 @@ fn a_script_moved_fixed_reference_collides_at_its_new_pose() {
     assert_eq!(p.refs_built, built + 1);
 }
 
+/// JIP's ClampToGround (#9198): a fixed box raised 200 units by a script is put back on
+/// the terrain below it, past its own collision; the queue is empty afterwards and the
+/// box's collision follows it down. A request for a reference outside the loaded cells
+/// leaves it where it is, and is dropped too.
+#[test]
+fn clamp_to_ground_drops_a_raised_box_onto_the_ground_below_it() {
+    let d = play_data();
+    let id = fake_ref(0, 0, 1);
+    let placed = [300.0 + 600.0, 1500.0 + 900.0, 60.0];
+    let terrain = 0.01 * placed[0] + 0.005 * placed[1];
+    let mut sim = sim_with_placed(id, placed, [0.0, 0.0, 0.4]);
+    let mut p = state(true);
+    p.load(&LoadCtx { d: &d, sim: &sim, data: None }, PhysCell::Exterior(0, 0));
+    // Raised 200 units, its collision with it: the ray starts inside its own box.
+    let raised = [placed[0], placed[1], placed[2] + 200.0];
+    sim.world.get(FormId(id)).expect("placed").pos = raised;
+    p.repose_ref(&LoadCtx { d: &d, sim: &sim, data: None }, id, 0.0);
+    assert!((p.world.ref_bodies(id)[0].translation[2] - raised[2]).abs() < 1e-2);
+    // A box in a square that is not loaded, as another request.
+    let far = fake_ref(5, 5, 1);
+    let mut script = crate::script::ScriptState::over_plugins(&[]);
+    let rt = script.rt.as_mut().expect("runtime");
+    crate::script::with_world(rt, &mut sim, |rt| {
+        rt.game.jippp.clamp.extend([FormId(id), FormId(far)]);
+        crate::script::apply_clamps(&mut rt.game, &mut p, d.index);
+        assert!(rt.game.take_clamp_requests().is_empty(), "the queue is taken");
+        assert!(rt.game.turned.contains(&FormId(id)), "moved as SetPos moves it");
+    });
+    let now = sim.world.peek(FormId(id)).expect("placed").pos;
+    assert_eq!((now[0], now[1]), (raised[0], raised[1]));
+    assert!((now[2] - terrain).abs() < 1.0, "on the terrain at {terrain}: {now:?}");
+    // Its collision follows (the RefRepose the script frame sends for `turned`).
+    p.repose_ref(&LoadCtx { d: &d, sim: &sim, data: None }, id, 0.0);
+    assert!((p.world.ref_bodies(id)[0].translation[2] - now[2]).abs() < 1e-2);
+    // Not loaded: left alone.
+    let out = [5.0 * CELL_SIZE + 900.0, 5.0 * CELL_SIZE + 2400.0, 500.0];
+    assert_eq!(p.clamp_ground(d.index, far, out, None), Err(ClampMiss::NotLoaded));
+}
+
 /// A script that turns a fixed reference a little every frame (Rotate, 10 degrees a
 /// second at 60 frames a second) does not build its collision again every frame: only
 /// when it strays [`super::REPOSE_NOW_ANGLE`] from its build, and once when it rests.
@@ -1147,6 +1273,44 @@ fn a_place_near_loaded_collision_only_is_refused_and_a_character_goes_exactly_wh
     // The player takes up room.
     p.place_player(feet, 48.0, 400.0);
     assert_eq!(p.npc_spot(7, [at[0] + 5.0, at[1], at[2]]), Err(NpcSpotRefused::NoRoom));
+}
+
+/// #9290: a creature drawn larger than its character is not to stand where only the
+/// character fits; an actor of a person's size is not looked at.
+#[test]
+fn a_body_drawn_larger_than_its_character_needs_room_of_its_own() {
+    let (d, sim) = (play_data(), sim());
+    let ctx = LoadCtx { d: &d, sim: &sim, data: None };
+    let mut p = PhysState { fake: Some(fake_cell), loader: loader::Loader::manual(), ..Default::default() };
+    let start = centre(0, 0);
+    p.stream(&ctx, start, CELLS_PER_FRAME);
+    let ground = p.terrain_z(start[0], start[1]).expect("terrain");
+    assert!(p.add_npc(7, [start[0], start[1], ground + 1.0]));
+    // A person-sized character standing 10 units off: in the way of any body put here, so
+    // an actor that is looked at gets a no.
+    let at = [start[0], start[1], ground];
+    p.place_player([at[0] + 10.0, at[1], at[2] + 1.0], 48.0, 400.0);
+    assert_eq!(p.npc_spot(7, at), Err(NpcSpotRefused::NoRoom));
+    assert!(p.drawn_body_fits(7, at), "not measured: not refused");
+    p.actor_heights.insert(7, 120.0);
+    p.actor_block_radii.insert(7, 15.0);
+    assert!(p.drawn_body_fits(7, at), "no larger than its character: not refused");
+    p.actor_heights.insert(7, 150.0);
+    assert!(!p.drawn_body_fits(7, at), "taller");
+    p.actor_heights.insert(7, 100.0);
+    p.actor_block_radii.insert(7, 35.0);
+    assert!(!p.drawn_body_fits(7, at), "wider");
+    p.actor_heights.insert(7, 150.0);
+    let open = [start[0] + 300.0, start[1], p.terrain_z(start[0] + 300.0, start[1]).expect("terrain")];
+    assert!(p.drawn_body_fits(7, open), "in the open");
+    // Its own size counts: a roof 140 over the ground at the spot lets the character under.
+    let low = [start[0] - 300.0, start[1], p.terrain_z(start[0] - 300.0, start[1]).expect("terrain")];
+    assert!(p.world.add_static_box(0x900, [low[0], low[1], low[2] + 160.0], [100.0, 100.0, 20.0]));
+    assert!(p.npc_spot(7, low).is_ok(), "the character fits under the roof");
+    assert!(!p.drawn_body_fits(7, low), "its body does not");
+    assert!(p.drawn_body_fits(7, [open[0], open[1], open[2] + 1000.0]), "no ground there: not told");
+    assert!(p.drawn_body_fits(7, [CELL_SIZE - 10.0, start[1], 50.0]), "not loaded: not told");
+    assert!(p.drawn_body_fits(8, at), "no character: not told");
 }
 
 /// #5397: adding an actor read the drawn ground under it with a ray after the character had
@@ -1902,4 +2066,96 @@ fn standing_drawn_yields_only_actors_drawn_this_frame() {
     // Next frame: an actor not marked again drops out of `standing_drawn`.
     p.begin_standing_drawn();
     assert_eq!(p.standing_drawn().count(), 0);
+}
+
+#[test]
+fn script_velocity_merges_axes_clamps_overlays_and_ignores_non_finite() {
+    let mut sv = ScriptVelocity::default();
+    assert!(sv.is_empty());
+
+    // Merge X, Y, Z across separate calls in the same frame.
+    assert!(sv.merge([Some(210.0), None, None]));
+    assert!(sv.merge([None, Some(-140.0), None]));
+    assert!(sv.merge([None, None, Some(320.0)]));
+    assert_eq!(sv.axes, [Some(210.0), Some(-140.0), Some(320.0)]);
+    assert_eq!(sv.horizontal(), [Some(210.0), Some(-140.0)]);
+
+    // Non-finite inputs are ignored and do not overwrite valid axes.
+    assert!(!sv.merge([Some(f32::NAN), Some(f32::INFINITY), Some(f32::NEG_INFINITY)]));
+    assert_eq!(sv.axes, [Some(210.0), Some(-140.0), Some(320.0)]);
+
+    // Overlay preserves unset axes from base and overrides set axes (0-step visibility).
+    assert_eq!(sv.overlay([10.0, 20.0, 30.0]), [210.0, -140.0, 320.0]);
+    assert_eq!(sv.vertical(), Some(320.0));
+
+    // Dropping the horizontal axes (VATS holds the player) keeps the vertical one.
+    let mut held = sv;
+    assert!(held.drop_horizontal());
+    assert_eq!(held.axes, [None, None, Some(320.0)]);
+    assert!(!held.drop_horizontal(), "none left to drop");
+
+    // Clamping: single axis clamps to MAX_CHAR_SPEED, diagonal overlay clamps hypot.
+    assert!(sv.merge([Some(90_000.0), Some(4000.0), Some(-90_000.0)]));
+    assert_eq!(sv.axes[0], Some(fnv_phys::MAX_CHAR_SPEED));
+    assert_eq!(sv.axes[2], Some(-fnv_phys::MAX_CHAR_SPEED));
+    let overlaid = sv.overlay([0.0; 3]);
+    assert!((overlaid[0].hypot(overlaid[1]) - fnv_phys::MAX_CHAR_SPEED).abs() < 1.0, "{overlaid:?}");
+    assert_eq!(overlaid[2], -fnv_phys::MAX_CHAR_SPEED);
+
+    sv.clear();
+    assert!(sv.is_empty());
+}
+
+#[test]
+fn phys_state_apply_script_velocity_overlay_and_reset() {
+    let mut p = PhysState::default();
+    // Before characters exist, queries return None and apply returns false.
+    assert_eq!(p.player_velocity(), None);
+    assert!(!p.apply_script_velocity(FormId::PLAYER_REF.0, [Some(100.0), None, None]));
+
+    let mut ch = p.world.add_character(FormId::PLAYER_REF.0, fnv_phys::CharacterParams::default(), [0.0, 0.0, 10.0]);
+    ch.velocity = [50.0, -25.0];
+    ch.vertical_speed = 12.0;
+    p.player = Some(ch);
+
+    let npc_id = 0x7701;
+    let mut npc_ch = p.world.add_character(npc_id, fnv_phys::CharacterParams::default(), [100.0, 0.0, 10.0]);
+    npc_ch.velocity = [15.0, 20.0];
+    npc_ch.vertical_speed = -5.0;
+    let standing_height = npc_ch.params.height;
+    p.npcs.insert(
+        npc_id,
+        NpcBody {
+            prev_feet: npc_ch.feet,
+            ch: npc_ch,
+            velocity: [0.0; 2],
+            script_vel: ScriptVelocity::default(),
+            jump: false,
+            sink: 0.0,
+            lift: Default::default(),
+            standing_height,
+            sneak_crouch: false,
+        },
+    );
+
+    assert_eq!(p.player_velocity(), Some([50.0, -25.0, 12.0]));
+    assert!(p.apply_script_velocity(FormId::PLAYER_REF.0, [Some(220.0), None, None]));
+    assert!(p.apply_script_velocity(FormId::PLAYER_REF.0, [None, Some(80.0), Some(290.0)]));
+    assert_eq!(p.player_velocity(), Some([220.0, 80.0, 290.0]));
+
+    assert!(p.apply_script_velocity(npc_id, [None, Some(-90.0), None]));
+    assert_eq!(p.npc_velocity(npc_id), Some([15.0, -90.0, -5.0]));
+    assert!(!p.apply_script_velocity(0x7799, [Some(10.0), None, None]));
+
+    // place_player / arrive_player / reset clear pending player script velocity.
+    p.place_player([0.0, 0.0, 10.0], 10.0, 10.0);
+    assert!(p.player_script_vel.is_empty());
+
+    p.apply_script_velocity(FormId::PLAYER_REF.0, [Some(180.0), None, None]);
+    p.arrive_player([0.0, 0.0, 10.0]);
+    assert!(p.player_script_vel.is_empty());
+
+    p.apply_script_velocity(FormId::PLAYER_REF.0, [Some(180.0), None, None]);
+    p.reset(Space::Exterior);
+    assert!(p.player_script_vel.is_empty());
 }

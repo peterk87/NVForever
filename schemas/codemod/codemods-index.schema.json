@@ -142,7 +142,11 @@
               "audio.radio",
               "combat.vats",
               "camera.cinematic",
-              "world.destruct"
+              "world.destruct",
+              "vfx.procedural",
+              "net.localhost",
+              "net.http",
+              "dialogue.scene"
             ]
           }
         },
@@ -214,7 +218,11 @@
               "audio.radio",
               "combat.vats",
               "camera.cinematic",
-              "world.destruct"
+              "world.destruct",
+              "vfx.procedural",
+              "net.localhost",
+              "net.http",
+              "dialogue.scene"
             ]
           },
           "uniqueItems": true

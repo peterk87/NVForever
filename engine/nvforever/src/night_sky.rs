@@ -411,13 +411,14 @@ fn update_detail(
             } else {
                 let has_moon = sky.climate.has_moon();
                 let phase = sky.moon_phase();
+                let (fog, fog_power) = crate::fog::weather_parts(sky);
                 let inputs = Inputs {
                     has_moon,
                     moon_vis: sky.night_visibility().1,
                     moon_dir: -sky.sun_dir(),
                     phase,
-                    fog: sky.fog_override.map(|(n, f)| (n, f, 1.0)).or_else(|| sky.fog()),
-                    fog_power: sky.fog_power(),
+                    fog,
+                    fog_power,
                     moonlight: sky.color(ColorType::Sunlight),
                     multiplier: m,
                 };

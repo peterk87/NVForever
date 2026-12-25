@@ -403,7 +403,7 @@ fn publish(
 fn fixture(cold: bool) -> (App, Files, Entity, Entity) {
     let files = Files::new();
     let source = Box::leak(Box::new(source()));
-    let game = Game::new(
+    let game = fnv_extender::new_game(
         &source.data,
         fnv_sim::World::new(&source.forms, &source.refs, Default::default()),
         GameConfig {
@@ -907,7 +907,7 @@ fn cold_reference_first_birth_and_session_replacement_do_not_reuse_old_owners() 
     assert_eq!(meshes(&mut app).len(), 1);
     let old = members(&mut app);
     let game = &app.world().resource::<TestGame>().0;
-    let new = Game::new(
+    let new = fnv_extender::new_game(
         game.data,
         fnv_sim::World::new(game.world.forms, game.world.placed, Default::default()),
         Default::default(),
@@ -1527,7 +1527,7 @@ fn unavailable_assets_do_not_skip_detach_lifetime_session_or_runtime_cleanup() {
             }
             "session" => {
                 let game = &app.world().resource::<TestGame>().0;
-                let next = Game::new(game.data, fnv_sim::World::new(game.world.forms, game.world.placed, Default::default()), Default::default());
+                let next = fnv_extender::new_game(game.data, fnv_sim::World::new(game.world.forms, game.world.placed, Default::default()), Default::default());
                 app.insert_resource(TestGame(next));
             }
             "runtime" => {
@@ -1638,7 +1638,7 @@ fn source_with_form_model() -> Source {
 fn form_model_fixture() -> (App, Files, Entity, Entity) {
     let (mut app, files, root, socket) = fixture(false);
     let source = Box::leak(Box::new(source_with_form_model()));
-    app.insert_resource(TestGame(Game::new(
+    app.insert_resource(TestGame(fnv_extender::new_game(
         &source.data,
         fnv_sim::World::new(&source.forms, &source.refs, Default::default()),
         GameConfig { strict: true, ..default() },

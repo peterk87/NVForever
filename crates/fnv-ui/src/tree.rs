@@ -439,6 +439,38 @@ pub struct Template {
     pub body: Arc<Vec<Node>>,
 }
 
+/// [design] A template compiled once for repeated instantiation: tile shape and parsed
+/// traits are kept here so each copy clones them instead of walking and evaluating the XML
+/// again (`list::reconcile` makes a list's row tiles in one pass).
+#[derive(Clone, Debug)]
+pub struct CompiledTemplate {
+    nodes: Vec<CompiledNode>,
+}
+
+#[derive(Clone, Debug)]
+enum CompiledNode {
+    Tile { kind: String, name: String, children: Vec<CompiledNode> },
+    Template { name: String, body: Arc<Vec<Node>> },
+    Trait(CompiledTrait),
+}
+
+#[derive(Clone, Debug)]
+struct CompiledTrait {
+    name: Arc<str>,
+    key: u64,
+    value: Value,
+    expr: Option<Arc<[Op]>>,
+    built_in_label: Option<String>,
+}
+
+fn nodes_include(nodes: &[Node]) -> bool {
+    nodes.iter().any(|node| match node {
+        Node::Element(e) if e.is("include") => true,
+        Node::Element(e) => nodes_include(&e.children),
+        _ => false,
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct Tile {
     /// [design] Provenance of this tile, independent of later trait writes.
@@ -1459,6 +1491,11 @@ impl Ui {
     }
 
     fn put_trait(&mut self, src: &dyn Source, tile: TileId, e: &Element) {
+        let compiled = self.compile_trait(src, e);
+        self.write_compiled_trait(tile, &compiled);
+    }
+
+    fn compile_trait(&mut self, src: &dyn Source, e: &Element) -> CompiledTrait {
         let asked = RefCell::new(Vec::new());
         let string = |n: &str, explicit: bool| {
             let text = src.game_string(n);
@@ -1480,9 +1517,11 @@ impl Ui {
         for w in warns {
             self.warnings.push(format!("<{}>: {w}", e.name));
         }
-        // Hash a new XML trait once for both lookup and insertion.
-        let key = trait_key(&e.name);
-        self.set_xml_field(tile, Arc::from(e.name.as_str()), key, value, expr.map(Arc::from), built_in_label);
+        CompiledTrait { key: trait_key(&e.name), name: Arc::from(e.name.as_str()), value, expr: expr.map(Arc::from), built_in_label }
+    }
+
+    fn write_compiled_trait(&mut self, tile: TileId, c: &CompiledTrait) {
+        self.set_xml_field(tile, c.name.clone(), c.key, c.value.clone(), c.expr.clone(), c.built_in_label.clone());
     }
 
     fn set_xml_field(
@@ -2621,6 +2660,83 @@ impl Ui {
                 return Some(Arc::clone(&tp.body));
             }
             look = self.tile(t).parent;
+        }
+    }
+
+    /// [design] Compile a template once for repeated instantiation: tile shape and parsed
+    /// traits are recorded so each copy only clones them. `None` for a missing template or
+    /// one whose body still has an unresolved include (the direct path reads its source).
+    #[track_caller]
+    pub fn compile_template_under(&mut self, src: &dyn Source, parent: TileId, template: &str) -> Option<CompiledTemplate> {
+        self.entered("compile_template_under");
+        if !self.is_live(parent) {
+            return None;
+        }
+        let body = self.template_body(parent, template)?;
+        if nodes_include(&body) {
+            return None;
+        }
+        let nodes = self.compile_nodes(src, &body)?;
+        Some(CompiledTemplate { nodes })
+    }
+
+    /// [design] Instantiate a template compiled by [`Ui::compile_template_under`].
+    #[track_caller]
+    pub fn add_compiled_template_under(&mut self, parent: TileId, template: &CompiledTemplate, name: Option<&str>, origin: Origin) -> Option<TileId> {
+        self.entered("add_compiled_template_under");
+        if !self.is_live(parent) {
+            return None;
+        }
+        let before = self.tile(parent).children.len();
+        self.fill_compiled(parent, &template.nodes, &origin, name);
+        let made = *self.tile(parent).children.get(before)?;
+        Some(made)
+    }
+
+    fn compile_nodes(&mut self, src: &dyn Source, nodes: &[Node]) -> Option<Vec<CompiledNode>> {
+        let mut out = Vec::new();
+        for n in nodes {
+            let Node::Element(e) = n else { continue };
+            if is_tile(e) {
+                let children = self.compile_nodes(src, &e.children)?;
+                out.push(CompiledNode::Tile {
+                    kind: e.name.clone(),
+                    name: e.attr("name").unwrap_or("").to_string(),
+                    children,
+                });
+            } else if e.is("template") {
+                let name = e.attr("name").unwrap_or("").to_string();
+                let body = self.expand_includes(src, &e.children, 0);
+                if nodes_include(&body) {
+                    return None;
+                }
+                out.push(CompiledNode::Template { name, body: Arc::new(body) });
+            } else if e.is("include") {
+                return None;
+            } else {
+                out.push(CompiledNode::Trait(self.compile_trait(src, e)));
+            }
+        }
+        Some(out)
+    }
+
+    fn fill_compiled(&mut self, parent: TileId, nodes: &[CompiledNode], origin: &Origin, mut top_name: Option<&str>) {
+        for node in nodes {
+            match node {
+                CompiledNode::Tile { kind, name, children } => {
+                    let name = top_name.take().unwrap_or(name.as_str());
+                    let child = self.new_tile(kind, name, Some(parent), origin.clone());
+                    self.fill_compiled(child, children, origin, None);
+                }
+                CompiledNode::Template { name, body } => {
+                    let slot = self.slot(parent).expect("a loaded tile");
+                    if !self.tiles[slot].templates.iter().any(|tp| tp.name.eq_ignore_ascii_case(name) && nodes_same(&tp.body, body, true)) {
+                        self.tiles[slot].templates.push(Template { name: name.clone(), body: body.clone() });
+                        self.bump_shape(parent);
+                    }
+                }
+                CompiledNode::Trait(compiled) => self.write_compiled_trait(parent, compiled),
+            }
         }
     }
 

@@ -41,7 +41,7 @@
 //!   each other stay in the log only [owner's playtest list 5, item 74:
 //!   Joe Cobb's line to Trudy over the player's conversation with her].
 
-use crate::interface::{amber, bc_supported, plain_font, set_line, u, Face};
+use crate::interface::{amber, bc_supported, plain_font, u, Face};
 use crate::message_menu::{MessagePanel, PanelView};
 use crate::script::{ScriptState, MENU_MESSAGE};
 use crate::script_events::BoxMessage;
@@ -514,7 +514,7 @@ fn draw(
             for area in &areas {
                 commands.entity(area).despawn_related::<Children>().with_children(|a| {
                     for (line, x, base) in &lines {
-                        set_line(a, face, line, *x - shift, top + *base, amber(255.0));
+                        crate::interface::set_marked_with_fallback_halo(a, face, line, *x - shift, top + *base, amber(255.0), ());
                     }
                 });
             }
@@ -539,7 +539,7 @@ pub fn menu_keys(
     hud: Res<ScriptHud>,
     mut panel: ResMut<MessagePanel>,
     mut script: ResMut<ScriptState>,
-    creator: Option<Res<crate::creator::CreatorData>>,
+    (creator, form): (Option<Res<crate::creator::CreatorData>>, Option<Res<crate::pause::FormOver>>),
     taken: Option<ResMut<crate::pipboy::KeysTaken>>,
     (tile_click, tiles): (Option<ResMut<crate::tiles::input::MessageClick>>, Option<Res<crate::tiles::vanilla::TileMenus>>),
 ) {
@@ -547,6 +547,10 @@ pub fn menu_keys(
     use KeyCode::*;
     // A click on the box drawn from its tiles (T15a, `crate::tiles::input`), taken.
     let tile_click = tile_click.and_then(|mut c| c.0.take());
+    // A form over the menus has the keys: a box a script opens under it waits (#9500).
+    if form.is_some_and(|f| f.0) {
+        return;
+    }
     let Some(game) = script.rt.as_ref().map(|rt| &rt.game) else { return };
     let Some(code) = game.menu else { return };
     if let Some(mut taken) = taken.filter(|_| game.pipboy_under_message().is_some()) {

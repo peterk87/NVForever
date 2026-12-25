@@ -1039,7 +1039,7 @@ fn swing(
     let delay = times.hit.get(&id).copied().unwrap_or(DEFAULT_HIT);
     let dir = vec::normalize(vec::sub(tchest, x.eyes));
     sw.blows.push((delay, ActorStrike { attacker: me, target: w.target, weapon, creature_damage, point: tchest, dir, anim: None }));
-    let pick = SwingPick { next, rolls: [next_unit(&mut s.rng), next_unit(&mut s.rng)] };
+    let pick = SwingPick { next, rolls: [next_unit(&mut s.rng), next_unit(&mut s.rng)], turn: None };
     anims.write(PlayAttack { actor: id, weapon, melee: true, sights: false, kind: Move::Attack, power: None, swing: Some(pick) });
     s.stats.blows += 1;
     sw.strike_in = STRIKE_SECONDS / speed;
@@ -1189,7 +1189,7 @@ mod tests {
                     } else {
                         let ch = phys.world.add_character(id, fnv_phys::CharacterParams::default(), at);
                         let standing_height = ch.params.height;
-                        phys.npcs.insert(id, NpcBody { ch, prev_feet: at, velocity: [25.0, 0.0], jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
+                        phys.npcs.insert(id, NpcBody { ch, prev_feet: at, velocity: [25.0, 0.0], script_vel: Default::default(), jump: false, sink: 0.0, lift: Default::default(), standing_height, sneak_crouch: false });
                     }
                 }
                 let bodies = CombatBodies::new(Some(&phys), Some(&blocks));

@@ -569,6 +569,10 @@ pub struct FormStore {
     pub setting_names: HashMap<String, String>,
     /// Encounter zones (ECZN) by FormID.
     pub zones: FormMap<ZoneDef>,
+    /// ARMO ICO2, the female inventory icon, of the armours that have one: a path under
+    /// `textures\` as [`Item::icon`] is [documented: xEdit wbDefinitionsFNV.pas ARMO].
+    /// Beside the items and not in [`Item`], as few of them have one [design].
+    female_icons: HashMap<FormId, String>,
     pub issues: Issues,
     /// Fast-path guard: `false` when no Code Mods 0.2 runtime forms/patches/injections exist.
     has_runtime_overlay: AtomicBool,
@@ -634,7 +638,10 @@ impl FormStore {
         for (id, l, issues) in loaded {
             store.issues.merge(issues);
             match l {
-                Loaded::Base(b) => {
+                Loaded::Base(b, female_icon) => {
+                    if let Some(i) = female_icon {
+                        store.female_icons.insert(id, i);
+                    }
                     if let Some(e) = &b.edid {
                         store.edids.insert(e.to_ascii_lowercase(), id);
                     }
@@ -687,6 +694,11 @@ impl FormStore {
                 _ => None,
             },
         }
+    }
+
+    /// An armour's female inventory icon (ICO2), when its record has one.
+    pub fn female_icon(&self, id: FormId) -> Option<&str> {
+        self.female_icons.get(&id).map(String::as_str)
     }
 
     /// Whether the load order defines `id` as something that is not an inventory item: a
@@ -916,7 +928,7 @@ fn link_projectiles(mut loaded: Vec<(FormId, Loaded, Issues)>) -> Vec<(FormId, L
     let mut firing: FormMap<Vec<FormId>> = Default::default();
     let mut weapons: FormSet = Default::default();
     for (id, l, _) in &loaded {
-        if let Loaded::Base(b) = l {
+        if let Loaded::Base(b, _) = l {
             if let BaseData::Item(Item { kind: ItemKind::Weapon, projectile, .. }) = &b.data {
                 weapons.insert(*id);
                 if let Some(p) = projectile {
@@ -926,7 +938,7 @@ fn link_projectiles(mut loaded: Vec<(FormId, Loaded, Issues)>) -> Vec<(FormId, L
         }
     }
     for (_, l, issues) in &mut loaded {
-        if let Loaded::Base(b) = l {
+        if let Loaded::Base(b, _) = l {
             if let BaseData::Projectile { item, can_be_disabled } = &mut b.data {
                 let source = item.take().filter(|w| weapons.contains(w));
                 let ws = firing.get(&b.id).map(Vec::as_slice).unwrap_or_default();
@@ -943,7 +955,8 @@ fn link_projectiles(mut loaded: Vec<(FormId, Loaded, Issues)>) -> Vec<(FormId, L
 }
 
 enum Loaded {
-    Base(Box<BaseForm>),
+    /// The form, and an armour's female icon (`FormStore::female_icon`).
+    Base(Box<BaseForm>, Option<String>),
     Global(Option<String>, f32),
     Setting(String, Setting),
     Zone(Option<String>, ZoneDef),
@@ -1006,7 +1019,7 @@ fn load_one(lo: &LoadOrder, schema: &Schema, id: FormId, pi: usize, r: &Record, 
                         modulates_voice: false,
                         weapon_traits: None,
                     }),
-                })),
+                }), None),
                 None => Loaded::Skip,
             };
         }
@@ -1152,7 +1165,8 @@ fn load_one(lo: &LoadOrder, schema: &Schema, id: FormId, pi: usize, r: &Record, 
     };
     let prompt = if &sig == b"ACTI" { first(&d, b"XATO").and_then(text).filter(|t| !t.trim().is_empty()) } else { None };
     let voice_filter = &sig == b"TACT" && r.header.flags & NO_VOICE_FILTER == 0;
-    Loaded::Base(Box::new(BaseForm { id, sig, edid, name, script, prompt, voice_filter, data }))
+    let female_icon = if &sig == b"ARMO" { icon_path(&d, b"ICO2") } else { None };
+    Loaded::Base(Box::new(BaseForm { id, sig, edid, name, script, prompt, voice_filter, data }), female_icon)
 }
 
 /// Whether the record's header carries the flag the schema names "Quest Item" for its
@@ -1182,6 +1196,11 @@ fn aid_auto_worth(d: &[Decoded]) -> Option<i32> {
     let enit = first(d, b"ENIT")?;
     let auto = enit.get("flags").is_some_and(|f| !has_flag(f, AID_NO_AUTO_CALC));
     auto.then(|| d.iter().filter(|x| &x.sig == b"EFID").count() as i32)
+}
+
+/// An icon's path in the record's field `sub`; `None` for an empty one.
+fn icon_path(d: &[Decoded], sub: &[u8; 4]) -> Option<String> {
+    first(d, sub).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 fn item(kind: ItemKind, d: &[Decoded]) -> Option<Item> {
@@ -1286,7 +1305,7 @@ fn item(kind: ItemKind, d: &[Decoded]) -> Option<Item> {
         // File-local here; made global by the caller.
         projectile: projectile.map(FormId),
         health,
-        icon: first(d, b"ICON").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
+        icon: icon_path(d, b"ICON"),
         placed_count: match kind {
             ItemKind::Ammo => data.and_then(|v| int(v, "clip_rounds")).map(|n| n as i32).filter(|&n| n > 0),
             _ => None,

@@ -905,6 +905,7 @@ fn mark_empty_scope(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn show(
     mut commands: Commands,
+    bridge: Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>,
     scope: Res<Scope>,
     mut models: ModelCtx,
     mut plain: ResMut<Assets<StandardMaterial>>,
@@ -917,7 +918,8 @@ fn show(
     mut seen: Local<Option<(fnv_sim::FormId, u8)>>,
 ) {
     let size = window.single().map(|w| UVec2::new(w.physical_width().max(1), w.physical_height().max(1))).unwrap_or(UVec2::new(1280, 720));
-    let want = scope.model.as_deref().filter(|_| scope.on).map(model_path);
+    let suppressed = !scope.lens_3d && bridge.is_some_and(|b| b.suppress_vanilla_scope());
+    let want = scope.model.as_deref().filter(|_| scope.on && !suppressed).map(model_path);
     let lens = scope.lens_3d;
     apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, want.as_deref(), lens, size);
     let Some(path) = want else {
@@ -1145,11 +1147,11 @@ pub(crate) fn sync_lens_fog(
 }
 
 /// Hold the night-vision scope's modifier on the screen while it gives night vision.
-fn night_vision(scope: Res<Scope>, sky: Option<Res<SkyState>>, world: Option<Res<WorldData>>, mut mods: ResMut<ScreenModifiers>, mut state: Local<(Option<Option<u32>>, bool, bool)>, tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>) {
+fn night_vision(fx: Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>, scope: Res<Scope>, sky: Option<Res<SkyState>>, world: Option<Res<WorldData>>, mut mods: ResMut<ScreenModifiers>, mut state: Local<(Option<Option<u32>>, bool, bool)>, tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>) {
     // The player's Night Vision Toggle tweak's By Day Too [design: docs/design/tweaks.md].
     let by_day = tweaks.as_ref().is_some_and(|t| t.night_vision_toggle && t.night_vision_by_day);
     let night = by_day || sky.as_deref().is_some_and(|s| s.interior.is_some() || is_night(s.hour, s.climate.sunrise.0, s.climate.sunset.1));
-    let on = scope.on && scope.night_vision && night;
+    let on = scope.on && scope.night_vision && night && (scope.lens_3d || !fx.is_some_and(|b| b.suppress_vanilla_scope()));
     // A 3D scope gives its night vision in the lens only [design].
     let lens = on && scope.lens_3d;
     if (on, lens) == (state.1, state.2) {
@@ -1231,6 +1233,7 @@ type SwayClocks<'w> = (Res<'w, Time>, Option<Res<'w, Time<Real>>>, Option<Res<'w
 /// Sway the view while the scope is up (§5).
 #[allow(clippy::too_many_arguments)]
 fn sway(
+    fx: Option<Res<nvf_play::codemod_p3c::Phase3cBridge>>,
     (time, real, vats): SwayClocks<'_>,
     scope: Res<Scope>,
     combat: Res<Combat>,
@@ -1275,7 +1278,7 @@ fn sway(
         [0.0, 0.0]
     };
     // A 3D scope sways the gun and its lens (`LensSway`); the picture sways the view.
-    let (view, lens) = if scope.lens_3d { ([0.0, 0.0], want) } else { (want, [0.0, 0.0]) };
+    let (view, lens) = if scope.lens_3d || fx.is_some_and(|b| b.suppress_vanilla_scope()) { ([0.0, 0.0], want) } else { (want, [0.0, 0.0]) };
     let turn = nvf_play::aim_zoom::LensSway { yaw: lens[0].to_radians(), pitch: lens[1].to_radians() };
     if *lens_sway != turn {
         *lens_sway = turn;

@@ -88,7 +88,7 @@ non-empty list; with it the negative indices of GenericDeleteForm and GenericRep
 
 - Evidence: [observed: core_13_generic_add_form_split, w4d_04_generic_form_neg_idx, w6t2p3_25_generic_form_real_flst] [hypothesis: which entry a negative GenericDeleteForm takes out]
 - Check: 7902-generic-form-index-edges
-- Code: crates/fnv-game/src/nvse_lists.rs
+- Code: crates/fnv-extender/src/nvse_lists.rs
 - Pinned: crates/fnv-game/tests/synthetic.rs generic_form_lists_validate_target_type_and_past_end_index 5c7e3d51789b74cd
 
 | Date | Commit | Rule | Evidence it had |
@@ -111,7 +111,7 @@ When `IsInCharGen` reads 1 (jip-is-in-chargen.md).
 
 - Evidence: [observed: w4c_a02_set_in_chargen_menus, w4c_a02_chargen_all_menus, w4c_a02b_set_in_chargen_xp, w4d_01_tagskills_chargen] [hypothesis: the new game's own character creation]
 - Check: 7902-is-in-chargen-new-game
-- Code: crates/fnv-game/src/nvse_jip2.rs
+- Code: crates/fnv-extender/src/nvse_jip2.rs
 - Pinned: crates/fnv-game/tests/nvse_stubs_batch1.rs is_in_chargen_tracks_set_in_chargen_and_chargen_menus df953f7315113489
 
 | Date | Commit | Rule | Evidence it had |
@@ -133,8 +133,8 @@ What `SetPersistent 0/1` changes, on whom, and whether the change outlives a sav
 
 - Evidence: [observed: w4d_06_player_setpersistent_0, o46e_setpersistent_7902, o46e2_setpersistent_reload_7902]
 - Check: 7902-set-persistent-across-save
-- Code: crates/fnv-game/src/nvse_gaps.rs
-- Pinned: crates/fnv-game/tests/nvse_stubs_batch2.rs player_set_persistent_zero_preserves_all_consumers 0a1de3e18c11867f
+- Code: crates/fnv-extender/src/nvse_gaps.rs
+- Pinned: crates/fnv-game/tests/nvse_stubs_batch2.rs player_set_persistent_zero_preserves_all_consumers f3f74083c254fa1d
 - Pinned: crates/fnv-game/tests/nvse_stubs_batch2/setpersistent_save.rs explicit_set_and_clear_last_the_session_only 2764c45630b1bffa
 
 | Date | Commit | Rule | Evidence it had |
@@ -147,6 +147,7 @@ What `SetPersistent 0/1` changes, on whom, and whether the change outlives a sav
 | 2026-12-03 | df73b5856 (#3705) | saved with the game again, as an explicit override | [design, #3705]; the original not captured |
 | 2026-12-14 | #7902 | unchanged; registered and pinned | as above |
 | 2026-12-20 | #9128 | session only: the save keeps no override (an older save's is read and not applied), for SetPersistent and the other writers of the bit; returns 0 | [observed: o46e_setpersistent_7902 (returns 0, the session change), o46e2_setpersistent_reload_7902 (a cold load reads a set crate 0 and a cleared Doc Mitchell 1 again)] |
+| 2026-12-23 | #9648 | unchanged; the rule's code moved to `fnv-extender`, and the test makes its game with `fnv_extender::new_game` and `restore`: no assert changed | as above |
 
 Answered 2026-12-19 [observed: o46e_setpersistent_7902, o46e2_setpersistent_reload_7902]:
 the call returns 0; the change holds for the session and a cold load of the save reads the
@@ -185,8 +186,8 @@ here as well.
 
 - Evidence: [observed: w6_t1_01_angles_between_points]
 - Check: none
-- Code: crates/fnv-game/src/nvse_jip3.rs
-- Pinned: crates/fnv-game/src/nvse_jip3.rs angles_between_points_matches_observed_jip_vectors eb49f2d4191fda4c
+- Code: crates/fnv-extender/src/nvse_jip3.rs
+- Pinned: crates/fnv-extender/src/nvse_jip3.rs angles_between_points_matches_observed_jip_vectors eb49f2d4191fda4c
 - Pinned: crates/fnv-game/tests/jip9.rs get_angles_between_points_and_get_angle_ex_match_observed_jip 39f4c811c1ca8036
 
 | Date | Commit | Rule | Evidence it had |

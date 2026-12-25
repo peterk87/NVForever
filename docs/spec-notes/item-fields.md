@@ -49,7 +49,8 @@ Not built, and why:
   placed objects' own sounds are (audio.md §15.2): 1 MISC names one, 26 placed; no key.
 - **AMMO QNAM** "Abbrev." is shown on the HUD left of the ammo counter, the HUD's
   `AmmoTypeLabel` (hud.md §4); standard rounds have none.
-- **ARMO MOD4 and ICO2/MIC2** (female world model and icons; 107 armours have MOD4): the
+- **ARMO ICO2** (female inventory icon): built, §2.1.
+- **ARMO MOD4 and MIC2** (female world model and message icon; 107 armours have MOD4): the
   ground model stays the male one; whose sex picks the ground model (the player's, the
   last wearer's) is not documented. **BNAM** "Overrides Animation Sounds" (5 of 378 set):
   armour foley is played for every armour that names sounds; what is overridden when the
@@ -58,6 +59,35 @@ Not built, and why:
 - **CSNO**: the chip models are named in the code and only the last ICO2 deck back is
   kept (casino.rs); which deck back a table uses when a casino names several is not
   documented.
+
+### 2.1 Which icon the menus show of an item (#9643)
+
+One answer, `fnv_sim::World::item_icon` (`item_icons.rs`), read by the Pip-Boy's ITEMS,
+barter (the co-op one too), containers, item mods, both repair menus, crafting and the
+weapon wheel. In this order:
+
+1. The player is female and the item is an armour with a female icon: that one. The field
+   is `ICO2` [documented: xEdit wbDefinitionsFNV.pas ARMO], or what `SetBipedIconPathAlt
+   path 1` or `SetBipedIconPath path 1` put there [documented: the G.E.C.K. wiki
+   pages in ext-jg5.md]. That the menus pick it by the **player's** sex is [hypothesis: no source
+   in the repo says when the original reads ICO2; observer check
+   9643-female-inventory-icon].
+2. Else `ICON`, or what `SetTexturePath`, `SetIconPath` or a biped setter's male code put
+   there.
+
+- `SetTexturePath` writes `ICON` only, so an armour with an `ICO2` keeps its female icon
+  for a female player after it [hypothesis: the same observer check].
+- An empty path stands for an empty field: an armour without its female icon shows the
+  male one, an item without `ICON` shows none [design].
+- A temporary clone without a path of its own shows its original's, as `GetTexturePath`
+  reads it.
+- The game layer copies the set paths and the player's sex to the world once a frame, only
+  when they changed (`Game::sync_world_icons`), as it does the names SetName sets [design].
+- **Loads:** the set paths last for the session: a load in the same run keeps them, a save
+  file does not hold them, so a new run starts from the records (`Game::take_session`)
+  [hypothesis: the original keeps a base form's change until it exits; the same observer
+  check]. Names set with SetName are lost at every load.
+- A perk's icon in STATS shows a `SetTexturePath` path too.
 
 ## 3. Checks
 

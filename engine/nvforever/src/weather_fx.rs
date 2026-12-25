@@ -311,7 +311,7 @@ fn weather_fx(
         }
     }
 
-    // A script's flash (TriggerLightningFX, `fnv_game::nvse_jip12`): outdoors in the rain
+    // A script's flash (TriggerLightningFX, `fnv_extender::nvse_jip12`): outdoors in the rain
     // only [documented: TriggerLightningFX], in the weather's lightning colour, white
     // without one [hypothesis], with the weather's thunder.
     if std::mem::take(&mut sky.lightning_request) && outdoors && sky.raining() {

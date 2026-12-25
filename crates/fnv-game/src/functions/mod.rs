@@ -15,27 +15,28 @@
 //! our wording of the GECK wiki) unless tagged otherwise. docs/spec-notes/scripts.md §7
 //! lists every function with its evidence.
 
-pub(crate) mod actor;
+pub mod actor;
 mod ai_state;
 pub mod camera;
 pub mod console;
 pub mod codemod;
 mod fighting;
-pub(crate) mod fo3;
+pub mod fo3;
 pub mod toggles;
 pub(crate) mod furniture;
-pub(crate) mod items;
+pub mod items;
 mod magic;
 pub mod misc;
 pub mod navigation;
-pub(crate) mod objects;
+pub mod objects;
 pub use objects::{critical_stage_culls, CRITICAL_DISINTEGRATE_END, CRITICAL_GOO_END};
 pub(crate) mod player;
 pub(crate) mod player_source;
 mod quest;
-pub(crate) mod refs;
+pub mod refs;
 pub use refs::FADE_OUT_HOLD;
-mod reputation;
+pub(crate) use fighting::fire_waiting;
+pub(crate) mod reputation;
 pub mod senses;
 pub mod stubs;
 pub mod ui;
@@ -395,6 +396,8 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x1087, "SameSexAsPC", Impl(actor::same_sex_as_pc)),
             (0x102A, "SameFaction", Impl(actor::same_faction)),
             (0x1085, "SameFactionAsPC", Impl(actor::same_faction_as_pc)),
+            (0x102B, "SameRace", Impl(actor::same_race)),
+            (0x1086, "SameRaceAsPC", Impl(actor::same_race_as_pc)),
             (0x1193, "HasFriendDisposition", Impl(actor::has_friend_disposition)),
             (0x1080, "GetFatiguePercentage", Impl(actor::get_fatigue_percentage)),
             (0x1169, "GetTimeDead", Impl(actor::get_time_dead)),
@@ -406,6 +409,7 @@ pub fn registry() -> &'static [(u16, &'static str, Kind)] {
             (0x11E7, "SexChange", Impl(actor::sex_change)),
             (0x1045, "GetIsRace", Impl(actor::get_is_race)),
             (0x1044, "GetIsClass", Impl(actor::get_is_class)),
+            (0x1081, "GetPCIsClass", Impl(actor::get_pc_is_class)),
             (0x10EC, "SetGhost", Impl(actor::set_ghost)),
             (0x10F3, "SetRestrained", Impl(actor::set_restrained)),
             (0x10F4, "GetRestrained", Impl(actor::get_restrained)),

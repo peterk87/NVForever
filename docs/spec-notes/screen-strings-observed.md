@@ -1,8 +1,8 @@
-# On-screen strings seen in the running original (o39, 2026-12-03; o40, 2026-12-12)
+# On-screen strings seen in the running original (o39, 2026-12-03; o40, 2026-12-12; o50, 2026-12-23)
 
 Under the rule of #5560 (LEGAL.md), a word the original shows that is not in the data files
 may be used when it was seen on the original's screen in the running game. This page lists
-what capture batches o39 (#5566) and o40 (#7613) saw. Each entry cites the private screenshot it was read from.
+what capture batches o39 (#5566), o40 (#7613) and o50 (#8362) saw. Each entry cites the private screenshot it was read from.
 The pictures stay in the owner's private capture folder (`C:\fnv-private\capture\shots\`)
 and are never committed.
 
@@ -127,6 +127,58 @@ word:
 - the container menu: "Take All A)", "Exit E)" (`o40d_menus.007.container`);
 - a help box: "Close E)" (`o40f_pip.094.data_tab1_click`).
 
+## The Pip-Boy's pages and the item menus (o50, 2026-12-23, #8362)
+
+Jobs `o50b_cards_8362` (shots `.035` to `.182`), `o50h_weapon_card_9474`, `o50i_notes_quests_9600`
+and `o50j_menu_labels_8362`, all from `nvftest`. The shots below are `o50j`'s unless another
+job is named. "Ours" is NVForever's own fallback in `crates/fnv-ui/src/strings.rs` on
+2026-12-23; **bold** marks a word that differed. Since #8362 and #9607 ours are the words
+seen, wherever the load order has no GMST for them.
+
+| Setting's place | The original shows | Ours |
+|---|---|---|
+| ITEMS card, a weapon's damage a second | `DPS`, at DAM's place, one fading into the other (`o50h.041.card_base_r0`) | DPS |
+| ITEMS card, an aid item's or ammunition's effects | **`EFFECTS`** (`o50b.064.aid_r0` to `.105.ammo_r2`) | Effects |
+| ITEMS card, apparel with DT / without | `DT 15` (`o50b.051.apparel_r1`) / `DR --` (`o50b.048.apparel_r0`, glasses) | DT, DR |
+| ITEMS headline | `Wg`, `HP`, `DT`, `Caps` (`o50b.035.weap_r0`) | the same |
+| ITEMS hint on a weapon or armour | `Repair R)` when it is worn, **`Maintain R)`** at full condition; both dim here (`weap_170`, `weap_201`) | Repair |
+| STATS headline | `LVL`, `HP`, `AP`, `XP` (`st_status`) | the same |
+| STATS Status, the side tabs, Hardcore on | `CND`, `RAD`, `EFF`, `H2O`, `FOD`, `SLP`; no `LMB` tab was there (`st_rad`) | the same |
+| Status, RAD | **`RAD RESIST`** with `8%`, `RADS`; hints `RadAway A)`, `Rad-X X)` (`st_rad`) | Rad Resist |
+| Status, H2O / FOD / SLP | the tab's own word before the meter, `500` and `1000` over it (`st_4`, `st_5`, `st_6`) | |
+| STATS tabs | Status, S.P.E.C.I.A.L., Skills, Perks, General (`o50b.154.stats_0`); hint `General R)` on General (`st_general`) | the same |
+| DATA, Local Map and World Map | `Place Marker` (`localmap`, `worldmap`) | Place Marker |
+| DATA, Quests | `Show Location`; no "make active" hint shows with the mouse (`quest_btn`) | Show Location |
+| DATA, Misc | **`Show Active Quest Notes`**, after a click on it **`Show All Notes`** (`misc_toggle`); `Challenges R)` | Active Notes, All Notes |
+| DATA, Radio | no hint at all with the mouse, tuned or not (`radio_on`, `radio_hover`) | |
+| Barter | `ITEMS` and the trader's name; `Caps 2018`; `Accept A)`, `Exit X)`; the balance `48` over `Caps` in the arrow (`barter_click2`); the card `DAM`, `DPS`, `WG`, `VAL`, `STR`, `CND` as the Pip-Boy's (`barter_330_250`) | |
+| Crafting | **`RECIPES`**; **`Made at ...`** (the three dots are on the screen; the station's name, `Campfire`, is a line of its own under it, smaller and set in, and is absent while no recipe is chosen); **`Skill Requirement`** (under it `Survival (32/50)`); `Ingredients`; `Accept A)`, `Exit X)`; the card `WG`, `VAL`, `EFFECTS` (`recipe_camp_hover`) | Recipes, Crafted At, Skill Needed, Ingredients |
+| Repair by a trader (`ShowRepairMenu`) | **`Repair Services`**; `Repair Skill 100`; `Caps`; `Repair All (171) A)`; `Done E)`; `CND`, `DAM`; `Cost: 2 caps` (`repair_serv_hover`) | Repairs, Repair Skill, Repair All |
+| Lockpicking | **`Lockpick Skill`** 100, **`Bobby Pins`** 26, **`Lock Level`** Easy; `Force Lock [85%] F)`; `Exit E)` (`lock`) | Your Lockpick Skill, Picks Left, Lock Difficulty |
+| Prompt over a bed | `E) Sleep` over `Bed` (`o50m_bed_prompt_9607`, `queen_1`) | **Activate** (`sTargetTypeActivate`, `activate/outcome.rs`) |
+| Corner message at an owned bed | "You cannot sleep in an owned bed." (`o50m`, `queen_press1_p08`) | |
+| Waiting | "How long would you like to wait?", "1 hour", `Wait W)`, `Cancel E)`, the date as "Friday, 10.25.81, 9:29 AM" (`wait`) | |
+| Sleeping | "How long would you like to sleep?", `Sleep W)`, `Cancel E)` (`o50m`, `twin_mine_press_p02`) | |
+| A help box | `VDSG MANUAL` at the foot, `Close E)` (`lock`, `hack`, `recipe_work`) | **Survival Guide**, Close |
+| V.A.T.S. | `Accept E)`, `Return RMB)` at the right (`o50e_vats_parts_9449`, `giantscorp_180`) | Return |
+
+The weight and value words on the barter and crafting cards are therefore `WG` and `VAL`,
+not "Wg". In the headlines the weight is `Wg`. NVForever's cards with the sharp letters
+still write "Wg" (`menu::look::sharp_card_title`) [design].
+
+WG and VAL are the whole stack's: five Nuka-Colas read WG 5.00 and VAL 100, five Stimpaks
+VAL 375 (`o50b.070.aid_r2`, `.076.aid_r4`).
+
+**Left open, and why:**
+- The hacking screen's own words: its help box covered the terminal in both shots (`hack`,
+  `hack2`), and the job did not close it.
+- Quantity box, text entry, `sNoItemsToRepair`, Travel, Tune, the audio notes' Play and Stop:
+  not opened, or not shown with the mouse (the last four are likely a controller's hints
+  [hypothesis]).
+- Crippled limbs and "no effects" on STATS, Caravan, the Doctor's bag screen, the start menu
+  and the loading screen: not reached. A capture job runs in game loops, and the loading
+  screen has none.
+
 ## Not seen yet
 
 - **The other fast-travel refusals** (in combat, enemies near, too heavy, in the air,
@@ -135,12 +187,10 @@ word:
   `CloseAllMenus`, or during the gecko's attack, did nothing.
 - **"Quest added", a second time.** In run o39k, `StartQuest VMS44` showed no message in
   40 s, so the console route is not reliable.
-- **Key hints in the barter menu and a message box.** Not seen: `ShowBarterMenu` did not
-  compile in the capture's console step, and `HelpBlackjack` (a message box) crashed the
-  game. NVForever gives these menus the same "X)" shape as the menus seen above
-  [hypothesis: the original writes every menu's keyboard hints alike].
-- **The blackjack and lockpick help labels (#4761).** Not tried: the blackjack route
-  crashed (above), and no lockpick run was made.
+- **Key hints in a message box.** Not seen: `HelpBlackjack` (a message box) crashed the
+  game. NVForever gives it the same "X)" shape as the menus seen above, the barter menu
+  among them [hypothesis: the original writes every menu's keyboard hints alike].
+- **The blackjack help labels (#4761).** Not tried: the blackjack route crashed (above).
 
 The desktop's own notifications (a chat app's pop-ups) appear in some shots, because the
 picture is copied from the screen. Those shots are not cited.

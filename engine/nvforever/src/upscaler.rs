@@ -788,7 +788,14 @@ pub(crate) fn lower_of(a: UpscalerChoice, b: UpscalerChoice) -> UpscalerChoice {
 pub fn follow_request(mut commands: Commands, graphics: Res<crate::graphics::Graphics>, fsr: Option<Res<crate::fsr::FsrSupport>>, port: Option<Res<crate::fsr::FsrPortSupport>>, sgsr2: Option<Res<sgsr2::Support>>, metalfx: Option<Res<crate::fsr::MetalFxSupport>>, status: Option<ResMut<UpscalerStatus>>, thermal: Option<Res<crate::mobile_performance::ThermalRuntime>>, governed: Option<Res<crate::quality_governor::QualityOverrides>>) {
     let pipeline = fsr.as_deref().is_some_and(|s| s.0);
     let session = session_now(pipeline && port.as_deref().is_none_or(|p| p.0), sgsr2.is_some_and(|s| s.0), crate::fsr::metalfx_unavailable(pipeline, metalfx.as_deref()));
-    let by_thermal = thermal.as_deref().map_or(graphics.upscaler, |t| t.render_request(graphics.upscaler, fsr.as_deref().is_some_and(|s| s.0)));
+    let supported = match graphics.upscaler {
+        UpscalerChoice::Fsr(_) => session.fsr.is_none(),
+        UpscalerChoice::Sgsr2(_) => session.sgsr2.is_none(),
+        _ => false,
+    };
+    let by_thermal = thermal.as_deref().map_or(graphics.upscaler, |t| {
+        t.render_request(graphics.upscaler, supported)
+    });
     let by_governor = governed.as_deref().map_or(graphics.upscaler, |g| g.0.upscale(graphics.upscaler));
     let requested = lower_of(by_thermal, by_governor);
     match status {

@@ -182,6 +182,7 @@ impl Game<'_> {
             e.limbs_gone.clear();
             e.dismembered_limb_velocity.clear();
         }
+        let old_rolls = e.rolls;
         if regenerate {
             e.rolls += 1;
             // A new pick may bring other movement flags (#7419).
@@ -189,6 +190,10 @@ impl Game<'_> {
         }
         let rolls = e.rolls;
         if regenerate {
+            self.unpin_seed(roll_seed(r, old_rolls));
+            if let Some(base) = base_of(self, r) {
+                self.pin_actor_picks_at(base, roll_seed(r, rolls), self.leveled_at(r));
+            }
             self.rolls_rev = self.rolls_rev.wrapping_add(1);
             // A new pick may be another actor base, in other factions.
             crate::functions::actor::forget_factions(self, r);

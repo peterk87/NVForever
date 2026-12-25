@@ -242,19 +242,30 @@ fn forced_off(developer_data: bool) -> Option<&'static str> {
 }
 
 /// Settle this run's choice (module notes); logs it with `eprintln!` (before the log
-/// plugin). `developer_data`: `--data` / `NVFOREVER_DATA` was given.
-pub fn decide(developer_data: bool, handoff: bool) {
+/// plugin). `developer_data`: `--data` / `NVFOREVER_DATA` was given; `data`: the game's
+/// `Data` folder (the popup's language, [`popup_language`]).
+pub fn decide(developer_data: bool, handoff: bool, data: &Path) {
     let _ = DEVELOPER_DATA.set(developer_data);
-    let _ = ACTIVE.set(choose(developer_data, handoff));
+    let _ = ACTIVE.set(choose(developer_data, handoff, data));
 }
 
-fn choose(developer_data: bool, handoff: bool) -> Option<Active> {
+/// Whether a profiler build keeps reports off: always, except for a run that
+/// `NVF_REPORTS=1` points at a test server of its own (`NVF_REPORTS_ENDPOINT`) [design: #8602].
+fn profiler_holds_back(channel: nvf_build::Channel, test_on: bool, has_endpoint: bool) -> bool {
+    channel == nvf_build::Channel::Profiler && !(test_on && has_endpoint)
+}
+
+fn choose(developer_data: bool, handoff: bool, data: &Path) -> Option<Active> {
     if cfg!(target_os = "android") {
         return None;
     }
     let home = EngineHome::user()?;
     let test_on = std::env::var("NVF_REPORTS").is_ok_and(|v| v.trim() == "1");
     let endpoint_env = std::env::var("NVF_REPORTS_ENDPOINT").ok().filter(|v| !v.trim().is_empty());
+    if profiler_holds_back(nvf_build::channel(), test_on, endpoint_env.is_some()) {
+        eprintln!("reports: off (a profiler build; NVF_REPORTS=1 with NVF_REPORTS_ENDPOINT for a test server)");
+        return None;
+    }
     if !test_on {
         if let Some(why) = forced_off(developer_data) {
             eprintln!("reports: off ({why})");
@@ -276,7 +287,7 @@ fn choose(developer_data: bool, handoff: bool) -> Option<Active> {
         eprintln!("reports: off (not asked in a run a load was handed over to)");
         return None;
     } else if r.send.is_none() || r.consent_version.unwrap_or(0) < CONSENT_VERSION {
-        let yes = ask();
+        let yes = ask(popup_language(&home, data).as_deref());
         r = match store_choice(&home, yes) {
             Ok(r) => r,
             Err(e) => {
@@ -343,7 +354,7 @@ pub(crate) fn hand_destination(endpoint_env: Option<&str>, forced_off: Option<&s
         return Ok(trimmed(e));
     }
     if let Some(why) = forced_off {
-        return Err(format!("This run does not send reports ({why}; NVF_REPORTS_ENDPOINT for a test server)"));
+        return Err(fnv_util::words::trf("This run does not send reports ({why}; NVF_REPORTS_ENDPOINT for a test server)", &[("why", &why)]));
     }
     if let Some(e) = ini_endpoint.filter(|v| !v.trim().is_empty()) {
         return Ok(trimmed(e));
@@ -351,7 +362,7 @@ pub(crate) fn hand_destination(endpoint_env: Option<&str>, forced_off: Option<&s
     if official || production {
         return Ok(upload::DEFAULT_ENDPOINT.to_string());
     }
-    Err("This build does not send reports: only official releases send to the project's server".to_string())
+    Err(fnv_util::words::tr("This build does not send reports: only official releases send to the project's server").to_string())
 }
 
 /// Made by the release workflow (`.github/workflows/release.yml` sets it at build time).
@@ -364,29 +375,71 @@ fn production_allowed() -> bool {
 }
 
 const ASK_TITLE: &str = "Help fix NVForever?";
-/// The popup's words (player-reports.md §2.1; our own words).
-const ASK_TEXT: &str = "NVForever can send a report after each session: the build, your PC's hardware and settings, \
-    your mod list, how the game ran, the game's log and any problems it noticed. No personal details and no saves.\n\n\
-    The reports are kept private and used only to find and fix bugs. You can change this at any time in \
-    Settings > Gameplay > Bug Reports.\n\nWhat is sent: https://github.com/LootJunkieAzza/NVForever/blob/main/docs/design/player-reports.md";
+const ASK_URL: &str = "https://github.com/LootJunkieAzza/NVForever/blob/main/docs/design/player-reports.md";
 
-/// The popup; true: Send reports. Closing it or Esc is Not now.
+/// The popup's words (player-reports.md §2.1; our own words), in the chosen language (#9028).
+fn ask_text() -> String {
+    use fnv_util::words::{tr, trf};
+    format!(
+        "{}\n\n{}\n\n{}",
+        tr("NVForever can send a report after each session: the build, your PC's hardware and settings, your mod list, how the game ran, the game's log and any problems it noticed. No personal details and no saves."),
+        tr("The reports are kept private and used only to find and fix bugs. You can change this at any time in Settings > Gameplay > Bug Reports."),
+        trf("What is sent: {url}", &[("url", &ASK_URL)]),
+    )
+}
+
+/// The language the popup is shown in (#9028): it comes before the start applies any, so
+/// `language=` of NVForever.ini's `[Settings]` (the settings page's row), else the language
+/// Steam installed the game in (`fnv_util::words::for_steam_language`, as
+/// `setup::follow_text_language` would choose it). `None`: English.
+fn popup_language(home: &EngineHome, data: &Path) -> Option<String> {
+    let ini = std::fs::read_to_string(home.config_file()).unwrap_or_default();
+    ini_language(&ini).or_else(|| {
+        let name = fnv_install::steam::manifest_language(data.parent()?)?;
+        fnv_util::words::for_steam_language(&name)?.1.map(str::to_string)
+    })
+}
+
+/// `language=` in an INI's `[Settings]`, if set.
+fn ini_language(ini: &str) -> Option<String> {
+    let mut section = String::new();
+    for line in ini.lines().map(str::trim) {
+        if let Some(s) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            section = s.trim().to_string();
+        } else if let Some((k, v)) = line.split_once('=').filter(|_| !line.starts_with(';') && !line.starts_with('#')) {
+            if section.eq_ignore_ascii_case("Settings") && k.trim().eq_ignore_ascii_case("language") && !v.trim().is_empty() {
+                return Some(v.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The popup in `language` (an id; `None` or one not read: as chosen so far); true: Send
+/// reports. Closing it or Esc is Not now. The start's choice of language is left as it was.
 #[cfg(windows)]
-fn ask() -> bool {
+fn ask(language: Option<&str>) -> bool {
+    use fnv_util::words::{self, tr};
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+    let before = words::language();
+    if let Some(id) = language {
+        words::set_language(id);
+    }
+    let send = tr("Send reports");
     let r = MessageDialog::new()
-        .set_title(ASK_TITLE)
+        .set_title(tr(ASK_TITLE))
         .set_level(MessageLevel::Info)
-        .set_description(ASK_TEXT)
-        .set_buttons(MessageButtons::OkCancelCustom("Send reports".into(), "Not now".into()))
+        .set_description(ask_text())
+        .set_buttons(MessageButtons::OkCancelCustom(send.into(), tr("Not now").into()))
         .show();
-    matches!(r, MessageDialogResult::Ok) || matches!(&r, MessageDialogResult::Custom(s) if s == "Send reports")
+    words::set_language(before);
+    matches!(r, MessageDialogResult::Ok) || matches!(&r, MessageDialogResult::Custom(s) if s == send)
 }
 
 /// No dialogs off Windows yet: not asked, so off (§1.1: any run where the popup could not be shown).
 #[cfg(not(windows))]
-fn ask() -> bool {
-    let _ = (ASK_TITLE, ASK_TEXT);
+fn ask(language: Option<&str>) -> bool {
+    let _ = (ASK_TITLE, ask_text(), language);
     false
 }
 
@@ -467,7 +520,7 @@ fn log_directives(ini: &str) -> String {
 /// The settings page's row (nvf-play's settings_layout names it).
 pub const SETTING_KEY: &str = "send-reports";
 
-/// Collects this session's summary while reports are on; adds the settings row always.
+/// Collects this session's summary while reports are on; adds the settings row outside profiler builds.
 pub struct ReportsPlugin {
     /// The plugins loaded, in order.
     pub plugins: Vec<String>,
@@ -526,30 +579,34 @@ struct Collector {
 
 impl Plugin for ReportsPlugin {
     fn build(&self, app: &mut App) {
-        nvf_play::settings::add_setting(
-            app,
-            nvf_play::settings::Setting {
-                key: SETTING_KEY,
-                group: "Reports",
-                label: "Send reports to help fix NVForever",
-                note: "After each session: build, hardware, settings, mod list, how it ran and the log; no personal details, no saves. From the next start",
-                switches: "",
-                get: |_| EngineHome::user().is_some_and(|h| Reports::load(&h).send == Some(true)),
-                set: |_, on| {
-                    if let Some(h) = EngineHome::user() {
-                        if Reports::load(&h).send != Some(on) {
-                            match store_choice(&h, on) {
-                                Ok(_) => info!("reports: turned {} in the settings (from the next start)", if on { "on" } else { "off" }),
-                                Err(e) => warn!("reports: the choice could not be stored: {e}"),
+        // A profiler build shares NVForever.ini with the stable one, so it must not offer
+        // (or write) the opt-in [design: #8602].
+        if nvf_build::channel() != nvf_build::Channel::Profiler {
+            nvf_play::settings::add_setting(
+                app,
+                nvf_play::settings::Setting {
+                    key: SETTING_KEY,
+                    group: "Reports",
+                    label: "Send reports to help fix NVForever",
+                    note: "After each session: build, hardware, settings, mod list, how it ran and the log; no personal details, no saves. From the next start",
+                    switches: "",
+                    get: |_| EngineHome::user().is_some_and(|h| Reports::load(&h).send == Some(true)),
+                    set: |_, on| {
+                        if let Some(h) = EngineHome::user() {
+                            if Reports::load(&h).send != Some(on) {
+                                match store_choice(&h, on) {
+                                    Ok(_) => info!("reports: turned {} in the settings (from the next start)", if on { "on" } else { "off" }),
+                                    Err(e) => warn!("reports: the choice could not be stored: {e}"),
+                                }
                             }
                         }
-                    }
+                    },
+                    slider: None,
                 },
-                slider: None,
-            },
-        );
-        // Read when the run starts: the choice holds from the next start, as the note says.
-        nvf_play::settings::set_applies_at_start(app, SETTING_KEY);
+            );
+            // Read when the run starts: the choice holds from the next start, as the note says.
+            nvf_play::settings::set_applies_at_start(app, SETTING_KEY);
+        }
         delete::add_row(app);
         hide_folders(&self.data, &self.mo2_folders);
         // A hand report needs no opt-in (§3.3): the form and the snapshot it sends are
@@ -588,6 +645,7 @@ impl Plugin for ReportsPlugin {
                 away_until: 0.0,
                 detectors: Default::default(),
             })
+            .add_plugins(crate::frame_parts::plugin)
             .add_systems(Startup, (read_gpu, read_window))
             .add_systems(Update, (track_away, collect, track_loads, list_model_sources, detect.after(nvf_play::control::enforce_locks)).chain())
             // After Bevy's window-closed exit (AppExit in Last): else a window closed by the
@@ -988,7 +1046,9 @@ fn track_away(
 ) {
     let changed = focus.read().count() + occluded.read().count() + life.read().count() > 0;
     let unfocused = windows.single().is_ok_and(|w| !w.focused);
-    if changed || unfocused {
+    // A test run's window need not have the focus: the aid's long frame counts all the same.
+    let aid = crate::stall_watch::test_stall().is_some();
+    if (changed || unfocused) && !aid {
         c.away_until = real.elapsed_secs_f64() + AWAY_SETTLE_SECS;
     }
 }
@@ -1004,7 +1064,7 @@ fn list_model_sources(world: Option<Res<crate::world::WorldData>>) {
 /// The anomaly detectors that read the game's state each frame (anomaly.rs), and the ones
 /// the log lines found since the last frame, given where the player is.
 fn detect(
-    real: Res<Time<Real>>,
+    (real, frame): (Res<Time<Real>>, Res<crate::frame_parts::LastFrame>),
     loading: Option<Res<nvf_play::loading::Loading>>,
     intent: Option<Res<nvf_play::player::MoveIntent>>,
     (locks, seat): (Option<Res<nvf_play::control::ControlLocks>>, Option<Res<nvf_play::furniture::PlayerSeat>>),
@@ -1027,11 +1087,17 @@ fn detect(
     };
     c.detectors.drain_log(&mut c.summary, &c.here, t_s);
     // A hitch: a frame over the limit while the world runs (not behind a loading screen).
-    let ms = real.delta_secs() * 1000.0;
+    // Its length and its parts are of the same frame, from one `First` to the next
+    // (frame_parts.rs); `Time<Real>`'s can be the render thread's frame before.
+    let ms = frame.0.ms();
     let settled = real.elapsed_secs_f64() - c.load_ended > anomaly::HITCH_SETTLE_SECS && t_s > 20;
-    let away = c.away(real.elapsed_secs_f64(), real.delta_secs_f64());
+    let away = c.away(real.elapsed_secs_f64(), f64::from(ms) / 1000.0);
     if ms > anomaly::HITCH_MS && !loading_now && settled && !away && matches!(c.here.state, "playing" | "viewer") {
-        c.detectors.fire(&mut c.summary, &c.here, t_s, "hitch", serde_json::json!({ "ms": ms.round() }));
+        let parts = frame.0.detail();
+        let line = format!("reports: the long frame's parts: {parts}");
+        if c.detectors.fire(&mut c.summary, &c.here, t_s, "hitch", parts) {
+            info!("{line}");
+        }
     }
     // Movement keys held count only when the player could move: not while scripts lock
     // movement (the opening in Doc Mitchell's house: 3 of 49 installs' only player_stuck,
@@ -1136,6 +1202,7 @@ fn bring_up_to_date(c: &mut Collector, script: Option<&nvf_play::script::ScriptS
             *stubs.entry(name).or_default() += n;
         }
         c.summary.script_stubs = stubs.into_iter().collect();
+        c.summary.script_misses = Some(fnv_game::script_misses::ScriptMisses::of(g).to_json());
         read_quests(g, &mut c.summary);
     }
 }
@@ -1334,6 +1401,26 @@ fn cut_log(text: &str, head: usize, tail: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A profiler build keeps reports off unless a test server is named [design: #8602].
+    #[test]
+    fn a_profiler_build_holds_reports_back() {
+        use nvf_build::Channel::{Nightly, Profiler, Stable};
+        assert!(super::profiler_holds_back(Profiler, false, false));
+        assert!(super::profiler_holds_back(Profiler, true, false), "NVF_REPORTS=1 alone is not enough");
+        assert!(super::profiler_holds_back(Profiler, false, true), "an endpoint alone is not enough");
+        assert!(!super::profiler_holds_back(Profiler, true, true));
+        assert!(!super::profiler_holds_back(Stable, false, false) && !super::profiler_holds_back(Nightly, false, false));
+    }
+
+    #[test]
+    fn the_popup_reads_the_settings_pages_language() {
+        assert_eq!(super::ini_language("[Game]\nlanguage=fr\n[Settings]\ngrass=0\nLanguage = de \n"), Some("de".to_string()));
+        assert_eq!(super::ini_language("[Settings]\n; language=ru\nlanguage=\n"), None);
+        assert_eq!(super::ini_language(""), None);
+        // In English the popup's words are as written.
+        assert!(super::ask_text().ends_with(&format!("What is sent: {}", super::ASK_URL)));
+    }
+
     #[test]
     fn a_plugins_crc_is_the_zlib_one() {
         let p = std::env::temp_dir().join(format!("nvf-crc-test-{}.esp", std::process::id()));

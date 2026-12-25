@@ -12,7 +12,7 @@
 //!   no reader), and the reflection gate installed in
 //!   `pbr_functions` (nvforever lights.rs). Then one cube is made for the world camera and no
 //!   other; slice 1's rule stays: Bevy's `EnvironmentMapLight` goes on only once the first
-//!   fill is on the GPU (`reflection_cube::attach_lights`). Otherwise no cube is allocated.
+//!   fill is on the GPU (environment_light.rs, its one writer). Otherwise no cube is allocated.
 //! - **What** ([`SkyContent`]), per world direction d and level, with e the sine of d's
 //!   elevation (Bevy's +Y is up):
 //!   - outdoors, above the horizon: the sky dome's colour at e, the weather's horizon,
@@ -115,17 +115,16 @@
 //!   with a fill already running [design]. Each request names the camera and the cube it
 //!   was asked for (none: a cube is made on applying it); a fill whose camera or cube was
 //!   replaced meanwhile is discarded, and the replacement's change of target asks its own
-//!   fill. A light inherited from an older cube is removed as soon as the camera or cube
-//!   changes, not when the new fill lands: any light of a cube a fill went into, while the
-//!   camera holds another cube or none. The hemisphere means (a pass over the room's
+//!   fill. A camera whose cube is another or none shows no older cube's light meanwhile
+//!   (environment_light.rs: its synthetic pair waits for the new cube's first fill on the
+//!   GPU). The hemisphere means (a pass over the room's
 //!   level-0 texels) are taken only for fills asked while the camera's cube was not the
 //!   last one filled (its first, whose log line quotes them, any asked behind it, and the
 //!   first after a camera or cube comes back from an earlier replacement). Until the first fill of a
-//!   camera is done the camera has no cube and no `EnvironmentMapLight`, as before the first
+//!   camera is done the camera has no cube and so no `EnvironmentMapLight`, as before the first
 //!   upload in stage 1; on entering an interior the outdoor cube stays until the room's
 //!   first fill is done.
 
-use bevy::light::EnvironmentMapLight;
 use bevy::prelude::*;
 use bevy::tasks::{futures::check_ready, AsyncComputeTaskPool, Task, TaskPool};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -925,20 +924,6 @@ fn spawn_fill(request: &FillRequest, hold: Option<Arc<AtomicBool>>) -> Task<Fill
     })
 }
 
-/// Remove a light the camera holds from any cube a fill went into ([`ReflectionSky`]'s
-/// `filled_cubes`) when the camera now holds another cube or none (`current`), so no camera
-/// shows an older cube's reflection while its own fill runs, and `attach_lights` (which
-/// skips a camera that has a light) installs the new cube's light once it is uploaded.
-/// Other maps stay.
-fn drop_inherited_light(state: &ReflectionSky, commands: &mut Commands, entity: Entity, environment: Option<&EnvironmentMapLight>, current: Option<AssetId<Image>>) {
-    if environment.is_some_and(|light| {
-        let id = light.specular_map.id();
-        Some(id) != current && state.filled_cubes.contains(&id)
-    }) {
-        commands.entity(entity).remove::<EnvironmentMapLight>();
-    }
-}
-
 /// Stage 1's light on level ground outdoors: the ambient (x share) plus the directional
 /// light times the sine of its elevation.
 fn outdoor_ground_light(ambient: Vec3, sun: Vec3, sun_dir: Vec3) -> Vec3 {
@@ -1095,7 +1080,7 @@ pub enum Decision {
 /// def changes nothing in a view without a cube. Under Physical lighting the state also
 /// decides what the world view's environment map holds (graphics-enhanced.md §3.25): on, the
 /// sky's image-based diffuse light with the reflection cube's specular paired onto it
-/// ([`decide`] then makes the cube; physical_ibl.rs `select_specular_map`) and the pairing
+/// ([`decide`] then makes the cube; environment_light.rs) and the pairing
 /// after the physical light loop (lights.rs, pbr_functions.wesl `NVF_LIGHTS_PAIRING`:
 /// authored materials alone read the cube); off, the sky's image-based light, diffuse and
 /// specular, on every surface. So there it is on only where the mount has an authored set,
@@ -1145,8 +1130,7 @@ pub struct ReflectionSky {
     /// The inputs of the newest fill asked (running, waiting or applied): later inputs are
     /// compared with these, so a fill in flight is not asked again.
     last: Option<Inputs>,
-    /// The camera and cube the last applied fill went into (an inherited light of an older
-    /// cube is removed against it).
+    /// The camera and cube the last applied fill went into.
     target: Option<(Entity, AssetId<Image>)>,
     /// The camera and the cube it held (none: a cube is made when the fill is applied) when
     /// the newest fill was asked: each camera and cube needs a fill even if its lighting
@@ -1176,9 +1160,6 @@ pub struct ReflectionSky {
     slowest_apply_ms: f32,
     /// Finished fills discarded because their camera or cube was replaced meanwhile.
     discarded: u64,
-    /// Every specular cube a fill went into (one per camera or cube replacement): a light of
-    /// one of them on a camera holding another cube is stale ([`drop_inherited_light`]).
-    filled_cubes: bevy::platform::collections::HashSet<AssetId<Image>>,
     /// The tests' seam: while set, fills started on the worker wait (never set in the game).
     hold: Option<Arc<AtomicBool>>,
     /// The last interior whose room fill was logged, and whether that fill had lamps.
@@ -1200,7 +1181,7 @@ pub struct ReflectionSky {
 }
 
 /// The room marker the capture bound on the world camera is anchored to, none while no capture
-/// is bound or it is anchored otherwise: written by scene_cube.rs (`publish_room`, PostUpdate),
+/// is bound or it is anchored otherwise: written by scene_cube.rs (`publish`, PostUpdate),
 /// so [`produce`] reads the previous frame's ([`wanted_probes`]).
 #[derive(Resource, Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShownCaptureRoom(pub Option<u32>);
@@ -1441,7 +1422,7 @@ impl PlaceLights<'_, '_> {
 type ReflectionCamera<'w, 's> = Query<
     'w,
     's,
-    (Entity, &'static GlobalTransform, Option<&'static mut ReflectionCube>, Option<&'static EnvironmentMapLight>),
+    (Entity, &'static GlobalTransform, Option<&'static mut ReflectionCube>),
     With<FlyCam>,
 >;
 
@@ -1485,7 +1466,10 @@ pub fn produce(
     lights: PlaceLights,
     tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>,
     mut probes: Query<(Entity, &mut room_probes::RoomProbe)>,
-    shown_room: Option<Res<ShownCaptureRoom>>,
+    (shown_room, p4c_world): (
+        Option<Res<ShownCaptureRoom>>,
+        Option<Res<nvf_play::codemod_p4c_world::Phase4cWorldBridge>>,
+    ),
 ) {
     if matches!(state.phase, Phase::Off(_)) {
         return;
@@ -1504,7 +1488,7 @@ pub fn produce(
             Decision::Allocate => {}
         }
     }
-    let Ok((entity, transform, cube, environment)) = camera else { return };
+    let Ok((entity, transform, cube)) = camera else { return };
     let mut current = cube.as_ref().map(|cube| cube.specular.id());
     // A finished fill goes into the cube it was asked for; inputs asked while it ran start on
     // the worker. A fill for another camera or a replaced cube is discarded: the change of
@@ -1512,17 +1496,13 @@ pub fn produce(
     let hold = state.hold.clone();
     match state.queue.poll(check_ready, |r| spawn_fill(r, hold.clone())) {
         Polled::Done(request, filled) if request.target == (entity, current) => {
-            current = Some(apply_fill(&mut state, &mut commands, &mut images, entity, cube, environment, request, filled));
+            current = Some(apply_fill(&mut state, &mut commands, &mut images, entity, cube, request, filled));
         }
         Polled::Done(..) => state.discarded += 1,
         Polled::Idle | Polled::Running => {}
     }
     let target = (entity, current);
     let target_changed = state.asked != Some(target);
-    if target_changed {
-        // A new camera or cube shows no older cube's light while its own fill runs.
-        drop_inherited_light(&state, &mut commands, entity, environment, current);
-    }
     let eye = transform.translation();
     let cell = streamer.as_ref().and_then(|s| s.interior);
     // A new camera or cube, a change of room, or a change to the outdoor dome skips the wait.
@@ -1553,7 +1533,13 @@ pub fn produce(
     let fallback = DomeProfile::fallback();
     room_probes::update(&mut state, &mut commands, &mut probes, light.as_ref(), &wanted, served, eye, &lamps, profile.as_deref().unwrap_or(&fallback), lights.current_slot());
     let surroundings = Surroundings { eye, cell, rooms: rooms.as_deref(), phys: phys.as_deref_mut(), lamps, no_interior_fog };
-    let inputs = gather(&sky, sun.single().ok(), surroundings);
+    let mut inputs = gather(&sky, sun.single().ok(), surroundings);
+    if let Some(probe) = p4c_world
+        .as_deref()
+        .and_then(|b| b.sample_reflection_probe(crate::world::bevy_to_game(eye).to_array()))
+    {
+        apply_codemod_reflection_probe(&mut inputs, probe);
+    }
     let reason = state.last.as_ref()
         .and_then(|last| inputs.change(last).or(profile_changed.then_some(Refill::Profile)));
     if !target_changed && reason.is_none() {
@@ -1575,17 +1561,56 @@ pub fn produce(
     state.slowest_gather_ms = state.slowest_gather_ms.max(started.elapsed().as_secs_f32() * 1000.0);
 }
 
-/// Move a finished fill into the camera's cube (a new cube when it has none), drop a light
-/// inherited from an older cube, count it and log it; the cube's specular image is returned.
+/// Blend an active Code Mods 0.4 `vfx-render-v04::register-reflection-probe`
+/// override into the world camera's reflection cube inputs.
+pub(crate) fn apply_codemod_reflection_probe(
+    inputs: &mut Inputs,
+    probe: nvf_play::codemod_p4c_world::BlendedReflectionProbe,
+) {
+    let w = probe.weight.clamp(0.0, 1.0);
+    if w <= 1e-4 {
+        return;
+    }
+    let sky_tint = Vec3::new(
+        probe.sky_tint.r.clamp(0.0, 4.0),
+        probe.sky_tint.g.clamp(0.0, 4.0),
+        probe.sky_tint.b.clamp(0.0, 4.0),
+    ) * probe.intensity.clamp(0.0, 8.0);
+    let ground_tint = Vec3::new(
+        probe.ground_tint.r.clamp(0.0, 4.0),
+        probe.ground_tint.g.clamp(0.0, 4.0),
+        probe.ground_tint.b.clamp(0.0, 4.0),
+    ) * probe.intensity.clamp(0.0, 8.0);
+    let mix = |orig: Vec3, tint: Vec3| orig.lerp(orig * tint, w);
+    match inputs {
+        Inputs::Outdoors {
+            horizon,
+            lower,
+            upper,
+            ambient,
+            ..
+        } => {
+            *horizon = mix(*horizon, sky_tint);
+            *lower = mix(*lower, sky_tint);
+            *upper = mix(*upper, sky_tint);
+            *ambient = mix(*ambient, ground_tint);
+        }
+        Inputs::Indoors { ambient, fog, .. } => {
+            *ambient = mix(*ambient, sky_tint);
+            *fog = mix(*fog, ground_tint);
+        }
+    }
+}
+
+/// Move a finished fill into the camera's cube (a new cube when it has none), count it and
+/// log it; the cube's specular image is returned.
 /// Only bytes move here: the texels were made on the worker (module notes, "Where").
-#[allow(clippy::too_many_arguments)]
 fn apply_fill(
     state: &mut ReflectionSky,
     commands: &mut Commands,
     images: &mut Assets<Image>,
     entity: Entity,
     cube: Option<Mut<ReflectionCube>>,
-    environment: Option<&EnvironmentMapLight>,
     request: FillRequest,
     filled: Filled,
 ) -> AssetId<Image> {
@@ -1614,10 +1639,6 @@ fn apply_fill(
         }
         specular
     };
-    state.filled_cubes.insert(specular);
-    // A camera can retain or inherit the light from an older cube (produce removes it when
-    // the target changes; again here for a light added since). Preserve unrelated maps.
-    drop_inherited_light(state, commands, entity, environment, Some(specular));
     let apply_ms = started.elapsed().as_secs_f32() * 1000.0;
     state.slowest_apply_ms = state.slowest_apply_ms.max(apply_ms);
     let FillRequest { inputs, reason, gather_ms, .. } = request;

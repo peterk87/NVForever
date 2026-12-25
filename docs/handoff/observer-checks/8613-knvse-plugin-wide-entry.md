@@ -7,7 +7,7 @@ Animation Overhaul - Melee installed (its `meshes\AnimGroupOverride\Rock_Fists.j
 no other unarmed animation mod; a person at the keyboard; screenshots or a short video.
 Spec: #8613; docs/spec-notes/knvse-anim-folders.md §3, §4.
 
-What NVForever does now (`crates/fnv-game/src/nvse_anim_folders.rs`, `load`,
+What NVForever does now (`crates/fnv-extender/src/nvse_anim_folders.rs`, `load`,
 `folder_entry_names`):
 
 - An entry naming a plugin and no form (`{"mod": "FalloutNV.esm", "folder": "Rock_Fists",

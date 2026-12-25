@@ -29,6 +29,8 @@ import bevy_render::bindless::{bindless_samplers_filtering, bindless_textures_2d
 @if(BINDLESS) import bevy_pbr::render::pbr_bindings::material_indices;
 @if(SCREEN_SPACE_AMBIENT_OCCLUSION && !PREPASS_PIPELINE) import bevy_pbr::render::mesh_view_bindings::screen_space_ambient_occlusion_texture;
 @if(SCREEN_SPACE_AMBIENT_OCCLUSION && !PREPASS_PIPELINE) import bevy_pbr::ssao::utils::ssao_multibounce;
+// NVForever surface buffer, the general writer's encoding (#8634).
+@if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) import nvf_assets::surface_buffer::{nvf_surface_0, nvf_surface_1, MARK_NONE, KIND_SOLID};
 
 struct CodemodPbrUniform {
     // Each slot packs affine columns + translation + channel:
@@ -199,6 +201,13 @@ fn fragment(
 @if(!PREPASS_PIPELINE)
     if (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u {
         out.color = apply_pbr_lighting(pbr_input);
+        // [design, #8634] NVForever surface buffer, the general writer (nvf_assets
+        // surface_buffer.wesl): the normal and perceptual roughness the call above lit with, mark
+        // 0, W 0; solid. Unlit: no data.
+        @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE) {
+            out.nvf_surface_0 = nvf_surface_0(pbr_input.N, pbr_input.material.perceptual_roughness, MARK_NONE);
+            out.nvf_surface_1 = nvf_surface_1(vec3(0.0), KIND_SOLID);
+        }
     } else {
         out.color = pbr_input.material.base_color;
     }

@@ -86,7 +86,7 @@ fn fixture() -> Fixture {
 
 fn game(f: &Fixture) -> Game<'_> {
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
-    let mut g = Game::new(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
     g.player_entered(Some(FormId(CELL)));
     g
 }
@@ -173,7 +173,7 @@ fn a_waiting_child_survives_a_save_and_load() {
     let text = serde_json::to_string(&g.snapshot()).unwrap();
     let back: fnv_game::game::GameSnapshot = serde_json::from_str(&text).unwrap();
     let world = World::restore(&f.forms, &f.refs, &back.sim).unwrap();
-    let mut h = Game::restore(&f.data, world, g.cfg, &back).unwrap();
+    let mut h = fnv_extender::restore(&f.data, world, g.cfg, &back).unwrap();
     assert_eq!(h.due_children, g.due_children);
     for _ in 0..2 {
         h.tick();
@@ -224,4 +224,39 @@ fn the_extender_hears_the_players_own_activation_once() {
     assert_eq!(heard(&g), 3.0);
     assert!(activations(&g, GUN_NOW).is_empty());
     assert_eq!(g.radio_switches(GUN_NOW), 0);
+}
+
+/// #9035: FireWeapon on a reference whose model's nodes are not published yet (the first
+/// ask) waits for them and leaves from its ProjectileNode, not from the floor; a reference
+/// that never gets them fires from its centre when the wait is over.
+#[test]
+fn fire_weapon_waits_for_the_model_nodes() {
+    use fnv_game::combat::CombatRequest;
+    use fnv_game::functions::Ctx;
+    use fnv_game::nif_blocks::SceneNode;
+    use fnv_script::vm::{ArgValue, Value};
+    let f = fixture();
+    let mut g = game(&f);
+    let fire = |g: &mut Game, on: FormId| {
+        let ctx = Ctx { unit: "test".into(), opcode: 0x11E2, on: Some(on), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
+        g.call_function(&ctx, &[ArgValue::Value(Value::Ref(0x123))]);
+    };
+    fire(&mut g, GUN_NOW);
+    assert!(g.combat_requests.is_empty(), "the shot waits for the nodes");
+    let node = |name: &str, parent: Option<usize>, translation: [f32; 3]| SceneNode { name: name.into(), parent, translation, rotation: [0.0; 3], scale: 1.0, flags: 0, material: None, info: None };
+    g.scene.set_tree(GUN_NOW, vec![node("Root", None, [0.0; 3]), node("ProjectileNode", Some(0), [0.0, 18.0, 70.0])]);
+    g.tick();
+    let at = g.ref_pos_rot(GUN_NOW).unwrap().0;
+    let [CombatRequest::Fire { from, muzzle: Some(m), aim: Some(aim), .. }] = g.combat_requests[..] else { panic!("{:?}", g.combat_requests) };
+    assert_eq!(from, GUN_NOW);
+    // Along the node's +Y, here unturned: the reference's own facing, level.
+    assert!(aim[2].abs() < 1e-4 && (aim[0].hypot(aim[1]) - 1.0).abs() < 1e-4, "{aim:?}");
+    assert!((m[2] - at[2] - 70.0).abs() < 0.01, "from the ProjectileNode: {m:?} over {at:?}");
+
+    g.combat_requests.clear();
+    fire(&mut g, LONE_REF);
+    for _ in 0..12 {
+        g.tick();
+    }
+    assert!(matches!(g.combat_requests[..], [CombatRequest::Fire { from: LONE_REF, muzzle: None, .. }]), "{:?}", g.combat_requests);
 }

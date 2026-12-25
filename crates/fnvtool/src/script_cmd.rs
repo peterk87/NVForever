@@ -817,7 +817,7 @@ fn shares(rows: &[(u64, Value)], key: &str) -> Value {
 const EXTENDER_OPCODE_BASE: u16 = 0x1400;
 
 /// The extender opcodes among `ops` that have no game opcode registered but whose names
-/// reach a named handler, as the game runs them (`fnv_game::nvse::reaches_handler`,
+/// reach a named handler, as the game runs them (`fnv_extender::nvse::reaches_handler`,
 /// #1408): built, though the game's registry does not list them. Probed over an empty
 /// load order.
 fn extender_handled(schema: &Schema, table: &FunctionTable, fjson: &Value, ops: impl IntoIterator<Item = u16>) -> std::collections::HashSet<u16> {
@@ -830,8 +830,8 @@ fn extender_handled(schema: &Schema, table: &FunctionTable, fjson: &Value, ops: 
     let refs = fnv_sim::RefTable::build(&lo, schema);
     let forms = fnv_sim::FormStore::build(&lo, schema);
     let data = fnv_game::GameData::build(&lo, schema, table.clone(), fjson, &refs);
-    let mut g = fnv_game::game::Game::new(&data, fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default()), fnv_game::game::GameConfig::default());
-    ops.into_iter().filter(|op| fnv_game::nvse::reaches_handler(&mut g, table, *op)).collect()
+    let mut g = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default()), fnv_game::game::GameConfig::default());
+    ops.into_iter().filter(|op| fnv_extender::nvse::reaches_handler(&mut g, table, *op)).collect()
 }
 
 /// The opcodes the catalogue counts a use of (script calls or condition uses).

@@ -300,6 +300,25 @@ velocities [design, 2026-10-21]:
   breaking each calm spell at up to 9.7 rad/s while the trunk lay still; with the window
   rule it rested 4.4 to 7.7 s of game time after the death in 6 of 6 runs (3 of each
   scenario) [observed 2026-10-21].
+- **A short bone may turn faster** [design, #9261]. A bone that turns faster than 0.6
+  radians per second is still calm while no point of its shape moves 12 units per second:
+  its speed plus its spin times its reach, the distance from the bone to its shapes'
+  farthest point (`PhysWorld::ragdoll_reach`). 0.6 radians per second is 12 units per
+  second at the end of a bone reaching 20 units and 3 at one reaching 5, so the flat limit
+  held a small creature to a quarter of the motion a person is allowed. [observed: smoke
+  `mantis-egg-spawn`, #9261] mantis nymphs' calm spells were ended by antennae and arms
+  turning at 0.7-1.5 radians per second while they moved a unit per second. `CALM_QUIET`
+  below scales with the reach in the same way.
+- **Going nowhere** [design, #9261, #8921]. A corpse is calm at once when for 1.5 s no
+  point of it has been 8 units (`NOWHERE`) or more from where it is now, at the ends of the
+  windows, however fast it shivered there and back. The calm rule lets a bone drift 18
+  units in that time.
+- Measured on a made-up insect of 18 small bodies (`crates/fnv-phys/tests/ragdoll.rs`,
+  `a_small_insects_corpse_comes_to_rest_whatever_its_antennae_do`): of 96 drops 8 were
+  never calm within 8 s by the flat limits; with both rules all were, 95 within 4 s and one
+  after 6.25 s.
+- The rule is code of its own (`crates/fnv-phys/src/ragdoll/calm.rs`), so the tests on
+  made-up corpses are judged by what the game runs. A car wreck keeps the flat limits.
 - A ragdoll still moving at exit logs its fastest bone's speed and spin over the last
   window, the longest it stayed calm, and the bones that ended its calm spells (how
   often, and how fast).
@@ -326,7 +345,7 @@ whole slow motion and settles once the clock is back [design: the owner, 2026-11
 | The same, beyond those 4 (`MAX_AWAKE_CROWDED`) | 3 s | 0.75 s |
 | A hit's shove on a corpse at rest (`MAX_AWAKE_SHOVED`) | 1 s | 0.5 s |
 | In water (`MAX_AWAKE_IN_WATER`) | 30 s | 2 s |
-| Calm for 1.5 s (above) | then | 0.5 s; none when its fastest bone moved under 3 units/s and 0.15 rad/s over the last window (`CALM_QUIET`) |
+| Calm for 1.5 s (above) | then | 0.5 s; none when its bones all stayed under a quarter of the calm limits, 3 units/s and 0.15 rad/s, over the last window (`CALM_QUIET`) |
 
 While it **settles** (`PhysWorld::settle_ragdoll`) its bodies' damping rises from their
 own to 15 a second more (`SETTLE_DAMPING`), on linear and angular velocity, along the
@@ -354,6 +373,38 @@ Why 4 and 3 s: a heap of corpses that never calms costs the solver for as long a
 moves (mantis nymphs at the player's feet, frame-rate-audit.md §2), and at the battle's
 peak 6-7 ragdolls moved at once; the youngest 4 are most likely the ones just killed in
 view [engineering choice].
+
+**Limbs held off their joints (#8921).** A person killed against a shelf can have an arm
+or the head on the other side of a thin board from the body it is jointed to: the pose it
+died in is partly in the furniture, or the fall drives it there. The joint draws the two
+together, the board pushes them apart, and the corpse shakes for as long as it moves.
+Reproduced on a made-up person and shelf, both on a floor that is a reference as the shelf
+is (`a_corpse_against_a_shelf_comes_to_rest`, 200 deaths against or partly in it): with the
+game's calm rule 176 were calm within 8 s. In some of the others joints stood parted by up
+to 25 units and the head turned by up to a few tenths of a radian from frame to frame
+[synthetic measurement; that this is what the player's report shows is a hypothesis: no
+raider at a shelf has been run].
+
+So, each calm window, a joint parted by more than 4 units (`PARTED`) at two windows' ends in
+a row frees bodies of the fixed references that touch either of its two
+(`PhysWorld::free_parted_limbs`) [design]: the one farther from the trunk, and the one
+touched, pass through that reference from then on. A reference that only holds a body up
+(it pushes within 60 degrees of straight up, `SQUARELY`) stays solid, so a limb does not
+sink into the floor it lies on, unless it pushes the body away from the other one or lies
+between the joint's two pivots (a shelf's board). The trunk (the ragdoll's first body) never
+passes through anything, so a corpse cannot fall through a floor; terrain and loose objects
+stop a freed limb as before. With it 193 of the 200 were calm, none was freed of the floor,
+and 2 ended under its 2 units thick box, as 2 did with no limb freed (the fall drives them
+through). An arm behind a wall, on the floor like the rest of the body, comes back through
+the wall and stays on the floor
+(`an_arm_behind_a_wall_is_freed_of_the_wall_and_not_the_floor`). The log line is
+`ragdoll: actor <id>: N bodies held off their joints by fixed references pass through them
+now`; N counts each body once per reference.
+
+Not covered: a trunk that itself starts inside a thin board (a living actor's capsule keeps
+it out of furniture), or a corpse that starts half through a floor, which shake to their
+time limit as before; and one reference that is wall and floor in one: a limb freed of its
+wall is freed of its floor too.
 
 **Corpses in a crowd (#2083).** A lone figure dropped in a test comes to rest by
 about 1.2 s, but in the 50-a-side battle (upstream main 1790ab94a, 180 s) 65 of 101 rests

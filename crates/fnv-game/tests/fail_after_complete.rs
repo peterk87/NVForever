@@ -123,7 +123,7 @@ fn failed_events(g: &Game, q: u32) -> usize {
 #[test]
 fn a_turned_in_quest_is_not_failed_by_a_later_fail_stage() {
     let f = fixture();
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
     let (turned_in, open, next) = (FormId(TURNED_IN), FormId(OPEN), FormId(NEXT));
     g.set_stage(turned_in, 10);
     g.set_stage(turned_in, 100);
@@ -152,7 +152,7 @@ fn a_turned_in_quest_is_not_failed_by_a_later_fail_stage() {
 #[test]
 fn a_fail_stage_still_fails_a_quest_not_completed() {
     let f = fixture();
-    let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig::default());
     let open = FormId(OPEN);
     g.set_stage(open, 255);
     let s = g.quest_state(open);

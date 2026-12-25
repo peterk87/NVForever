@@ -454,7 +454,7 @@ mod test {
                          .step_by(k as usize).collect::<Vec<_>>().concat())
         }
 
-        #[ignore]
+        #[ignore = "upstream keeps it out of the ordinary run"]
         /// Check that resampling does not change the audio duration,
         ///  except by a negligible amount (± 1ms). Reproduces #316.
         /// Ignored, pending a bug fix.

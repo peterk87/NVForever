@@ -8,7 +8,7 @@ use fnv_game::game::{GameSnapshot, TEMP_REF_BASE};
 use fnv_save::{EngineSnapshot, SaveBody, SaveHeader, SaveKind};
 
 fn restore<'a>(f: &'a Fixture, snap: &GameSnapshot) -> Game<'a> {
-    Game::restore(
+    fnv_extender::restore(
         &f.data,
         World::restore(&f.forms, &f.refs, &snap.sim).unwrap(),
         GameConfig { strict: true, ..GameConfig::default() },
