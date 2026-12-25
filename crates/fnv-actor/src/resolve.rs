@@ -179,7 +179,7 @@ pub struct CreatureModelChange {
 }
 
 /// [`CreatureModelChange`]s by creature base.
-pub type CreatureModelChanges = FormMap<FormId, CreatureModelChange>;
+pub type CreatureModelChanges = FormMap<CreatureModelChange>;
 
 /// Archive path of a creature's NIFZ entry: the name in the skeleton's folder
 /// [observed: docs/spec-notes/animation.md §4].

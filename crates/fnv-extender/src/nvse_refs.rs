@@ -14,7 +14,6 @@ const ITEM_SIGS: [&[u8; 4]; 12] = [b"WEAP", b"ARMO", b"AMMO", b"MISC", b"ALCH", 
 
 /// The `Game` methods of this module that only this crate uses.
 pub(crate) trait NvseRefsOwn {
-    fn scan_cells(&self, cell: FormId, depth: i64) -> Vec<FormId>;
     fn ref_of_type(&self, r: FormId, code: i64) -> bool;
     fn ref_walk_list(&self, cell: Option<FormId>, code: i64, depth: i64, taken: bool) -> Vec<FormId>;
     fn persistent_placed_of_base(&mut self, base: FormId) -> &[FormId];
@@ -22,26 +21,6 @@ pub(crate) trait NvseRefsOwn {
 }
 
 impl NvseRefsOwn for Game<'_> {
-    /// The cells GetFirstRef scans: the cell, and in an exterior the cells within
-    /// `depth` grid squares of it (depth 1: 9 cells, 2: 25) [documented].
-    fn scan_cells(&self, cell: FormId, depth: i64) -> Vec<FormId> {
-        let Some(world) = self.world.placed.world_of(cell) else { return vec![cell] };
-        let Some(grid) = self.world.placed.world_grid.get(&world) else { return vec![cell] };
-        let Some(&(x, y)) = grid.iter().find(|(_, &c)| c == cell).map(|(g, _)| g) else { return vec![cell] };
-        let d = depth.clamp(0, 8) as i32;
-        let mut out = vec![cell];
-        for gx in x - d..=x + d {
-            for gy in y - d..=y + d {
-                if let Some(&c) = grid.get(&(gx, gy)) {
-                    if c != cell {
-                        out.push(c);
-                    }
-                }
-            }
-        }
-        out
-    }
-
     /// Whether a reference is of GetFirstRef's type `code`: 0 any, 200 actors, 201
     /// inventory items, else the base form's form type code [documented: GetFirstRef,
     /// Form Type IDs].

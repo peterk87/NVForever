@@ -4987,9 +4987,9 @@ pub struct Session {
     /// startup `Begin MenuMode 4` blocks survive save loads.
     jippp_nodes: FormMap<Vec<crate::ext_state::nvse_jippp::RuntimeNode>>,
     /// Session-only edited actor leveled lists (`LVLN`, `LVLC`; `OtherState::lev_actors`).
-    lev_actors: std::collections::HashMap<FormId, crate::ext_state::nvse_leveled::LevList>,
+    lev_actors: FormMap<crate::ext_state::nvse_leveled::LevList>,
     /// Session-only raw leveled-list flags (`OtherState::lev_flags`).
-    lev_flags: std::collections::HashMap<FormId, u8>,
+    lev_flags: FormMap<u8>,
 }
 
 /// An event handler: the event (lower case), the function or lambda, the filters by
