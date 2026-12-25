@@ -50,6 +50,7 @@ mod fos_start;
 mod reports;
 mod native_crash;
 mod exit_watch;
+mod log_cost;
 mod log_queue;
 // Android ends a lost device through its own GPU stop (crash.rs `stop_android_gpu`).
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -400,6 +401,7 @@ mod worldspace;
 mod zones;
 
 use bevy::image::{ImageAddressMode, ImageSamplerDescriptor};
+use bevy::ecs::schedule::nvf_only_if;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
 use clap::Parser;
@@ -1443,7 +1445,7 @@ fn lodgen_job(args: &Args, world: &WorldData, game: &GameData) -> Result<lodgen:
 /// skipped with a line. One line says what was applied.
 fn apply_nvsd_strings(vfs: &fnv_vfs::Vfs, plugins: &mut [fnv_esm::Plugin]) {
     use fnv_esm::nvsd;
-    let loaded: std::collections::HashSet<String> = plugins.iter().map(|p| p.name.to_ascii_lowercase()).collect();
+    let loaded: bevy::platform::collections::HashSet<String> = plugins.iter().map(|p| p.name.to_ascii_lowercase()).collect();
     let files = vfs.paths(|p| nvsd::plugin_of_path(p).is_some_and(|pl| loaded.contains(pl)));
     if files.is_empty() {
         return;
@@ -2769,9 +2771,13 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // bounds and picking), world serialization, Bevy's own animation (actors are
         // posed by nvf_play's clips), the clipboard and the UI widgets (the menus are
         // bevy_ui nodes with their own controls). Each adds systems that run every
-        // frame (#1381). Kept: the sprite renderer, whose resources bevy_ui_render
-        // reads, and glTF and scenes, as PbrPlugin registers a glTF extension.
+        // frame (#1381). Kept: glTF and scenes, as PbrPlugin registers a glTF extension.
+        // The sprite renderer goes too: it draws sprites, 2D text and 2D meshes, bevy_ui_render
+        // reads nothing of it, and what it brought along for the menus (the texture atlas
+        // layouts bevy_ui's images ask for) is added by name below. Bevy's gizmo renderer
+        // then leaves its 2D half out, with a warning in the log; the game draws 3D gizmos.
         .disable::<bevy::sprite::SpritePlugin>()
+        .disable::<bevy::sprite_render::SpriteRenderPlugin>()
         .disable::<bevy::world_serialization::WorldSerializationPlugin>()
         .disable::<bevy::animation::AnimationPlugin>()
         .disable::<bevy::clipboard::ClipboardPlugin>()
@@ -2795,6 +2801,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         .set(bevy::log::LogPlugin { custom_layer: crash::file_layer, fmt_layer: crash::console_layer, filter: profile::log_filter(reports::log_filter()), ..default() })
         // A handoff's wait before the GPU device, logged before the renderer opens it.
         .add_after::<bevy::log::LogPlugin>(handoff::BeforeGpuLogPlugin)
+        .add_after::<bevy::log::LogPlugin>(log_cost::LogCrateLevel)
         .set(WindowPlugin {
             // Desktop screenshots use exact pixels; Android and iPad UI follow the display
             // density (iPad: its native Retina scale for the full drawable).
@@ -2844,8 +2851,12 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         && door_prewarm_enabled(cfg!(apple_metal), std::env::var("NVF_DOOR_PREWARM").ok().as_deref());
     pre_window.total = pre_window_start.elapsed().as_secs_f64();
     eprintln!("{}", pre_window.line());
-    app.add_plugins(default_plugins)
-    .insert_resource(pre_window)
+    app.add_plugins(default_plugins);
+    // The layouts bevy_ui's images ask for (the sprite renderer used to bring them, above).
+    if !app.is_plugin_added::<bevy::image::TextureAtlasPlugin>() {
+        app.add_plugins(bevy::image::TextureAtlasPlugin);
+    }
+    app.insert_resource(pre_window)
     .add_plugins((window_icon::WindowIconPlugin, window_mode::WindowModePlugin, keep_awake::KeepAwakePlugin, hdr::HdrPlugin, photo_lights::PhotoLightsPlugin))
     .add_plugins(nvf_play::audio_out::AudioOutPlugin)
     .add_plugins((ArchivePlugin(game), lights::LightsPlugin, fog::FogPlugin, haze::HazePlugin, aerial::AerialPlugin, eye_adapt::EyeAdaptPlugin, emittance::EmittancePlugin, water::WaterPlugin, underwater_caustics::UnderwaterCausticsPlugin, tree::TreePlugin, terrain::TerrainPlugin, reflection::ReflectionPlugin, ripples::RipplesPlugin))
@@ -3015,7 +3026,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             .run_if(nvf_play::codemods::host_active),
     )
     .add_systems(Update, sky::tell_grade_sources.after(sky::update_sky))
-    .add_systems(Update, (fly::fly.run_if(move || play.is_none() && !benchmarking), sky::sky_keys.run_if(move || play.is_none() && !benchmarking), sky::weather_region.after(nvf_play::PlaySet::Physics), sky::update_sky, sky::interior_clip, sky::update_clouds, sky::update_night_sky, world::stream.run_if(world::world_not_held).run_if(move || !synthetic_benchmark), imposters::update, fade::fade_cells, world::face_billboards, lod::update_lod, treelod::update_distant_trees, overlay, keys.run_if(move || !benchmarking)).chain())
+    .add_systems(Update, (nvf_only_if(play.is_none() && !benchmarking, fly::fly), nvf_only_if(play.is_none() && !benchmarking, sky::sky_keys), sky::weather_region.after(nvf_play::PlaySet::Physics), sky::update_sky, sky::interior_clip, sky::update_clouds, sky::update_night_sky, nvf_only_if(!synthetic_benchmark, world::stream.run_if(world::world_not_held)), imposters::update, fade::fade_cells, world::face_billboards, lod::update_lod, treelod::update_distant_trees, overlay, nvf_only_if(!benchmarking, keys)).chain())
     .add_systems(Update, world::note_other_cameras.after(world::stream))
     // 4 x 4 near's redraws by distance (#2676): after streaming spawned this frame's cells.
     .add_plugins(terrain_lod::TerrainLodPlugin)
@@ -3087,15 +3098,15 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     .add_plugins(distant_objects::DistantObjectsPlugin)
     // Test aid NVF_PLAY_TEST_GAME_DIGEST: the game's state at given times (game_digest.rs).
     .add_plugins(game_digest::GameDigestPlugin)
-    .add_systems(Update, (doors::script_drawn, doors::register, doors::open_all.run_if(move || open_doors), doors::pose).chain().after(nvf_play::doors::DoorSystems).after(advance_animations))
+    .add_systems(Update, (doors::script_drawn, doors::register, nvf_only_if(open_doors, doors::open_all), doors::pose).chain().after(nvf_play::doors::DoorSystems).after(advance_animations))
     .init_resource::<locomotion::ActorAnimCost>()
     .init_resource::<locomotion::AnimLodSkipped>()
     .add_systems(PreUpdate, actors::take_background_work)
     .init_resource::<world::LateMeshes>()
     .init_resource::<world::AndroidLoadDrain>()
-    .add_systems(PreUpdate, (world::take_cell_work, world::respecialize_late_meshes.run_if(world::legacy_late_mesh_respecialize)).chain())
+    .add_systems(PreUpdate, (world::take_cell_work, nvf_only_if(world::legacy_late_mesh_respecialize(), world::respecialize_late_meshes)).chain())
     .add_systems(Last, world::report.in_set(nvf_assets::ExitReportSet))
-    .add_systems(Update, (locomotion::walk_test, locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
+    .add_systems(Update, (nvf_only_if(args.actor_walk_test.is_some(), locomotion::walk_test), locomotion::script_turns, locomotion::turn_to, locomotion::drive, weapons::reparent).chain())
     .add_plugins(actor_materials::plugin)
     .add_systems(Update, timelapse.after(sky::update_sky).in_set(TimelapseSet))
     // Only the sun's casters that can shade the view's slice of each cascade (#1378).
@@ -3120,7 +3131,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     if !cfg!(target_os = "android") {
         app.add_plugins(reports::ReportsPlugin { plugins: args.plugins.clone(), data: args.data().to_path_buf(), mo2: fnv_install::mo2::usvfs_loaded(), mo2_folders: report_mo2_folders(&args), handoff: args.handoff.is_some(), start_kind: if args.load.is_some() { "save_load" } else { "new_game" } });
     }
-    app.add_systems(Last, (crash::note_place, crash::test_device_lost, events_log::note_context, stray_commands::report.in_set(nvf_assets::ExitReportSet), stall_watch::frame))
+    app.add_systems(Last, (crash::note_place, nvf_play::aid_systems(crash::test_device_lost, &["NVF_PLAY_TEST_DEVICE_LOST"]), events_log::note_context, stray_commands::report.in_set(nvf_assets::ExitReportSet), stall_watch::frame))
     // After Bevy's window-closed exit, which writes AppExit in Last too: before it, closing
     // the window left no clean-exit line and the run was reported as a native crash (#2203).
     .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems).in_set(nvf_assets::ExitReportSet));
