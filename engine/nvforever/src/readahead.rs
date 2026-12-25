@@ -739,7 +739,7 @@ impl ReadAhead {
         let mut waits = self.queue_plan_waits(plan, creature, world.pose == ActorPose::Idle,
             world.anims.loaded(&plan.skeleton, plan.body, plan.prefix, &plan.arms),
             |p| ctx.cache.part_state(p), |p| cache.has(p));
-        waits.parts |= !read;
+        waits.parts |= !read || (creature && !self.unseen && !playing_parts_ready(ctx, plan));
         waits.textures = !textures;
         waits.morphs = !morphs_ready;
         waits.offsets = !offsets_ready;
@@ -839,6 +839,26 @@ impl ReadAhead {
         }
         waits
     }
+}
+
+/// Whether the parts of a creature that are drawn as models of their own
+/// (`actors::plays_on_bone`) have been read as such too, asking for them the first time: a
+/// cyberdog's skull cap took 3.3 ms of the frame it was drawn in [observed 2026-12-24].
+/// Parts not prepared yet are waited for as parts, and asked for here once they are.
+fn playing_parts_ready(ctx: &mut ActorCtx, plan: &Plan) -> bool {
+    if ctx.cache.part_state(&plan.skeleton) != PartState::Prepared {
+        return true;
+    }
+    let Some(skeleton) = ctx.skeleton(&plan.skeleton) else { return true };
+    let mut ready = true;
+    for path in &plan.parts {
+        if ctx.cache.part_state(path) == PartState::Prepared
+            && ctx.part(path).is_some_and(|part| crate::actors::plays_on_bone(&part, &skeleton))
+        {
+            ready &= ctx.models.model_swapped_ready(path, &[]).is_some();
+        }
+    }
+    ready
 }
 
 /// The placed actors and creatures of a cell's references `refs` that are not deleted and

@@ -115,6 +115,11 @@ impl Fades {
         self.active.get(&id).is_some_and(|a| !a.fade_in)
     }
 
+    /// The reference is fading in.
+    pub fn fading_in(&self, id: u32) -> bool {
+        self.active.get(&id).is_some_and(|a| a.fade_in)
+    }
+
     /// Whether any reference is currently fading out.
     pub fn has_fading_out(&self) -> bool {
         self.active.values().any(|a| !a.fade_in)

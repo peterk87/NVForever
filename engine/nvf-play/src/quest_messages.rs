@@ -348,7 +348,8 @@ fn layout_from(n: &QuestNotice, label_font: &Font, title_font: &Font, x0: f32) -
 
 // ---- the game's files -------------------------------------------------------------------
 
-/// What the area is drawn with, read when the first line comes.
+/// What the area is drawn with, read under a loading screen, else when the first line
+/// comes.
 struct Kit {
     label: Face,
     title: Face,
@@ -467,7 +468,7 @@ fn draw(
     mut texts: Query<(&mut TextColor, &Part)>,
     mut fills: Query<(&mut BackgroundColor, &Fill)>,
     mut kit: Local<crate::interface::Kept<Kit>>,
-    (state, script, driven, kill_cam, vats, real, tweaks, pipboy, terminal, mut rebuild): (
+    (state, script, driven, kill_cam, vats, real, tweaks, pipboy, terminal, loading, mut rebuild): (
         Option<Res<State<crate::PlayState>>>,
         Option<Res<crate::script::ScriptState>>,
         Option<Res<crate::player::ViewDriven>>,
@@ -477,6 +478,7 @@ fn draw(
         Option<Res<crate::tweaks::TweakSettings>>,
         Option<Res<crate::pipboy::PipBoy>>,
         Option<Res<crate::terminal::TerminalScreen>>,
+        Option<Res<crate::loading::Loading>>,
         crate::interface::HudRebuild,
     ),
     mut sound_forms: Local<HashMap<&'static str, Option<FormId>>>,
@@ -516,6 +518,15 @@ fn draw(
     for (_, mut v, mut z) in &mut roots {
         v.set_if_neq(if held { Visibility::Hidden } else { Visibility::Inherited });
         z.set_if_neq(GlobalZIndex(if over { OVER_MENUS_Z } else { AREA_Z }));
+    }
+    // Read under a loading screen (`crate::loading::Loading::active`). (New letters with a line
+    // on screen: below.)
+    if kit.stale() && roots.is_empty() && loading.as_deref().is_some_and(crate::loading::Loading::active) {
+        let bc = bc_supported(formats.as_deref());
+        let kit = kit.get_or_make(|| Kit::load(data.as_deref(), &mut images, bc));
+        for path in [DONE_BOX_FILE, OPEN_BOX_FILE] {
+            kit.pictures.picture(path, data.as_deref(), &mut images, bc);
+        }
     }
     if held {
         return;

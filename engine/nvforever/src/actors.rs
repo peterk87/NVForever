@@ -986,7 +986,7 @@ fn first_creature_report(base: u32, what: &str) -> bool {
 /// itself ([`nvf_assets::actor::PreparedPart::plays_itself`]) and no shape hangs from a
 /// node of the part named as one of the skeleton's (actors.md §10.2), which a model on
 /// one bone could not follow [design, #2228: Mister Handy's jet].
-fn plays_on_bone(part: &nvf_assets::actor::PreparedPart, skel: &PreparedSkeleton) -> bool {
+pub(crate) fn plays_on_bone(part: &nvf_assets::actor::PreparedPart, skel: &PreparedSkeleton) -> bool {
     part.plays_itself && part.shapes.iter().all(|s| s.ancestors.iter().all(|(n, _)| n.as_ref().is_none_or(|n| !skel.by_name.contains_key(n))))
 }
 

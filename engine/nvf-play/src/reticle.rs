@@ -689,7 +689,8 @@ impl Plugin for ReticlePlugin {
     }
 }
 
-/// What the crosshair and the prompt are drawn with, read the first time play starts.
+/// What the crosshair and the prompt are drawn with, read under the first loading screen, else as play
+/// starts.
 struct Kit {
     face: Face,
     plain: Option<Picture>,
@@ -832,7 +833,7 @@ fn spawn_texts(p: &mut ChildSpawnerCommands, kit: &Kit, prompt: &Prompt) {
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn draw(
     mut commands: Commands,
-    (state, wheel, style, chosen, mut arrow_picture, aim_zoom): (Res<State<PlayState>>, Option<Res<crate::weapon_wheel::WeaponWheel>>, Option<Res<CrosshairStyle>>, Option<Res<look::CrosshairLook>>, Option<ResMut<look::ArrowPicture>>, Option<Res<crate::aim_zoom::AimZoom>>),
+    (state, wheel, style, chosen, mut arrow_picture, aim_zoom, loading): (Res<State<PlayState>>, Option<Res<crate::weapon_wheel::WeaponWheel>>, Option<Res<CrosshairStyle>>, Option<Res<look::CrosshairLook>>, Option<ResMut<look::ArrowPicture>>, Option<Res<crate::aim_zoom::AimZoom>>, Option<Res<crate::loading::Loading>>),
     target: Res<Target>,
     sim: Res<SimState>,
     (combat, hostile, bar, camera, time, dynamic, control): (Option<Res<crate::combat::Combat>>, Option<Res<crate::hud_target::AimHostile>>, Option<Res<crate::hud_target::HudTarget>>, Query<&Projection, With<crate::PlayerCamera>>, Res<Time>, Option<Res<DynamicCrosshair>>, Option<Res<crate::control::PlayerControl>>),
@@ -911,7 +912,8 @@ fn draw(
         *shown = None;
     }
     let Some(kit) = kit.as_ref() else {
-        if playing {
+        // Under a loading screen, else as play starts (`crate::loading::Loading::active`).
+        if playing || loading.as_deref().is_some_and(crate::loading::Loading::active) {
             let loaded = Kit::load(data.as_deref(), &mut images, bc_supported(formats.as_deref()));
             spawn(&mut commands, &loaded);
             if let Some(a) = arrow_picture.as_deref_mut() {

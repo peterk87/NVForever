@@ -1290,11 +1290,18 @@ pub fn distant_water(
 
     if let (Some(pool), false) = (async_pool, batch.is_empty()) {
         let (lo, schema, task_world) = (world.lo, world.schema, world.world);
+        let warmer = models.texture_warmer();
         dw.pending_reads.push(pool.spawn(async move {
-            let results = batch
+            let results: Vec<_> = batch
                 .into_iter()
                 .map(|(c, land, height, wid)| (c, visible_surface_for(lo, schema, c, height, wid, Some(land))))
                 .collect();
+            // Their noise textures with them, as a near cell's (`world::warm_cell_textures`):
+            // the first plane of a water type read it in its frame.
+            let waters: std::collections::BTreeSet<u32> = results.iter().filter_map(|(_, s)| s.as_ref().map(|s| s.1)).collect();
+            for noise in waters.into_iter().filter_map(|w| fnv_world::sky::water(lo, schema, w)?.noise_texture) {
+                warmer.linear(&noise);
+            }
             (task_world, results)
         }));
     }

@@ -209,6 +209,75 @@ const IMPACT_PRIORITY: ReadPriority = ReadPriority::new(ReadClass::Far, u32::MAX
 const IMPACT_IDLE_GAP: f32 = 0.05;
 const IMPACT_BUSY_GAP: f32 = 0.25;
 
+/// What an effect model brings with it when it is first drawn: particle files and the marks
+/// it leaves.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Part {
+    /// An add-on node's model (ADDN), for its particle systems.
+    Addon(i32),
+    /// The effect model's own particle systems (many have none, which reading it tells).
+    Model(String),
+    /// A decal's colour texture and normal map.
+    Mark(String, Option<String>),
+}
+
+/// The [`Part`]s of the effect models at hand, made ready one after another on the read pool
+/// and kept: each took 0.5 to 3.5 ms of the frame it was first drawn in, several of them in a
+/// fight's first [observed 2026-12-24, a battle in Goodsprings on a test machine].
+#[derive(Default)]
+struct PartsAhead {
+    asked: HashSet<Part>,
+    pending: VecDeque<Part>,
+    /// The textures of the [`Part::Mark`] at the front being decoded.
+    mark: Option<bevy::tasks::Task<()>>,
+    particles: Vec<Arc<nvf_assets::PreparedParticles>>,
+    marks: Vec<Handle<Image>>,
+}
+
+impl PartsAhead {
+    fn ask(&mut self, part: Part) {
+        if self.asked.insert(part.clone()) {
+            self.pending.push_back(part);
+        }
+    }
+
+    /// One step: ask the read pool for the part at the front, or take it in once it is there.
+    fn step(&mut self, models: &mut ModelCtx, sfx: &Sfx) {
+        let file = match self.pending.front() {
+            None => return,
+            Some(Part::Addon(index)) => sfx.forms.addons.get(index).and_then(|a| a.model.as_deref()).map(fnv_actor::resolve::mesh_path),
+            Some(Part::Model(path)) => Some(path.clone()),
+            Some(Part::Mark(colour, normal)) => {
+                let Some(task) = &mut self.mark else {
+                    let (warmer, colour, normal) = (models.texture_warmer(), colour.clone(), normal.clone());
+                    let decode = async move {
+                        warmer.colour(&colour);
+                        normal.iter().for_each(|n| _ = warmer.normal(n));
+                    };
+                    self.mark = Some(nvf_assets::read_pool::spawn_at(IMPACT_PRIORITY, decode).0);
+                    return;
+                };
+                if bevy::tasks::futures::check_ready(task).is_none() {
+                    return;
+                }
+                self.mark = None;
+                let m = models;
+                self.marks.extend(m.textures.get(colour, true, &m.data, &mut m.images, m.formats.as_deref()));
+                self.marks.extend(normal.as_deref().and_then(|n| m.textures.normal(n, &m.data, &mut m.images, m.formats.as_deref())).map(|n| n.0));
+                self.pending.pop_front();
+                return;
+            }
+        };
+        if let Some(path) = file {
+            if !models.particles_ahead(&path, IMPACT_PRIORITY) {
+                return;
+            }
+            self.particles.extend(models.particles(&path).filter(|p| !p.systems.is_empty()));
+        }
+        self.pending.pop_front();
+    }
+}
+
 #[derive(Resource, Default)]
 struct ShotFx {
     /// [engine choice] The effect models used lately (muzzle flashes, projectiles,
@@ -239,6 +308,7 @@ struct ShotFx {
     impact_sets_loaded: FormSet,
     /// Normalized effect model paths already queued for warming.
     impact_models_queued: HashSet<String>,
+    parts: PartsAhead,
     projectiles: u32,
     no_model: u32,
     casings: u32,
@@ -459,6 +529,10 @@ fn load(models: &mut ModelCtx, fx: &mut ShotFx, what: &str, model: &str) -> Opti
         keep_model(fx, &path, pm);
     }
     if fx.reported.insert(path.clone()) {
+        if let Some(pm) = &pm {
+            pm.nodes.iter().filter_map(|n| n.addon).for_each(|a| fx.parts.ask(Part::Addon(a)));
+            fx.parts.ask(Part::Model(path.clone()));
+        }
         match &pm {
             Some(pm) => info!(
                 "shot fx: {what} {path}: {} shapes, {} nodes, {} billboards, {} refracting{}",
@@ -502,8 +576,11 @@ fn queue_impact_set(sfx: &Sfx, fx: &mut ShotFx, pending: &mut VecDeque<String>, 
         return;
     }
     let Some(slots) = sfx.forms.impact_sets.get(&set) else { return };
-    for ipct_id in slots.iter().flatten() {
-        let Some(model) = sfx.forms.impacts.get(ipct_id).and_then(|i| i.model.as_deref()) else { continue };
+    for impact in slots.iter().flatten().filter_map(|id| sfx.forms.impacts.get(id)) {
+        if let Some((colour, normal)) = sfx.forms.decal(impact).and_then(|(set, _)| Some((set.diffuse.as_deref()?, set.normal.as_deref()))) {
+            fx.parts.ask(Part::Mark(crate::decals::texture_path(colour), normal.map(crate::decals::texture_path)));
+        }
+        let Some(model) = impact.model.as_deref() else { continue };
         queue_model(fx, pending, model);
     }
 }
@@ -542,7 +619,8 @@ fn queue_weapon_effects(combat: &Combat, sfx: &Sfx, fx: &mut ShotFx, pending: &m
 /// frame the weapon was taken up in. The casing, explosion and impact models of those weapons
 /// (and all the effect models of the player's hotkeys' weapons) are warmed in the background
 /// one at a time ([`warm_impacts`]), at low priority and spaced out so world streaming does
-/// not wait on a single file-loading thread.
+/// not wait on a single file-loading thread; so are the particle files of all these models and
+/// the marks the impacts leave ([`PartsAhead`]).
 #[allow(clippy::too_many_arguments)]
 fn preload(
     combat: Res<Combat>,
@@ -576,6 +654,14 @@ fn preload(
             }
         }
         if let Some(sfx) = sfx.as_deref() {
+            // The first armed actor: what a wound leaves, on the ground and off a limb
+            // (`nvf_play::combat::splatter_impact`).
+            if fx.actor_impact_weapons_loaded.is_empty() {
+                let parts = combat.forms.body_parts.values().flat_map(|b| &b.parts);
+                for set in parts.flat_map(|p| [p.severable_impact_dataset, p.explodable_impact_dataset]).flatten() {
+                    queue_impact_set(sfx, fx, &mut impact_warm.pending, set);
+                }
+            }
             if fx.actor_impact_weapons_loaded.insert(w) {
                 queue_weapon_effects(&combat, sfx, fx, &mut impact_warm.pending, Some(w), proj);
             }
@@ -611,6 +697,9 @@ fn preload(
     let settled = streamer.as_deref().is_none_or(|s| s.settled);
     let elapsed = real.as_deref().map_or(0.0, |t| t.elapsed_secs());
     warm_impacts(&mut models, fx, &mut impact_warm, settled, elapsed);
+    if let Some(sfx) = sfx.as_deref().filter(|_| settled && crate::arm_ahead::on()) {
+        fx.parts.step(&mut models, sfx);
+    }
 }
 
 /// Ask worker threads for the `wanted` models, before the streaming reads, and [`load`] each
@@ -1274,6 +1363,58 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         assert_eq!(app.world().resource::<ShotFx>().kept.len(), 1);
+    }
+
+    /// The marks and particle files of the effects at hand come in one after another, each
+    /// asked for once; one that is in no archive is passed over.
+    #[test]
+    fn marks_and_particle_files_are_made_ready_ahead() {
+        use bevy::ecs::system::RunSystemOnce;
+        let (mut app, _files) = crate::outfits::tests::asset_fixture_with(|dir| {
+            std::fs::create_dir_all(dir.join("textures/decals")).unwrap();
+            std::fs::write(dir.join("textures/decals/mark.dds"), crate::terrain::tests::synthetic_dds()).unwrap();
+        });
+        app.init_resource::<ShotFx>();
+        let mut forms = fnv_combat::fx::FxForms::default();
+        let (set, a, b, marks) = (FormId(0x10), FormId(0x20), FormId(0x21), FormId(0x30));
+        for id in [a, b] {
+            forms.impacts.insert(id, fnv_combat::fx::Impact { texture_set: Some(marks), ..Default::default() });
+        }
+        let texture_set = fnv_combat::fx::TextureSet { diffuse: Some("Decals\\Mark.dds".into()), normal: Some("decals\\none_n.dds".into()), decal: Some(Default::default()), ..Default::default() };
+        forms.texture_sets.insert(marks, texture_set);
+        let mut slots = [None; 12];
+        slots[..2].copy_from_slice(&[Some(a), Some(b)]);
+        forms.impact_sets.insert(set, slots);
+        let sfx = std::sync::Arc::new(Sfx::new(forms));
+        {
+            let mut fx = app.world_mut().resource_mut::<ShotFx>();
+            queue_impact_set(&sfx, &mut fx, &mut VecDeque::new(), set);
+            assert_eq!(fx.parts.pending.len(), 1, "both impacts leave the same mark");
+            // An add-on node no record names, and a model without particle systems.
+            fx.parts.ask(Part::Addon(7));
+            fx.parts.ask(Part::Model("meshes\\weapon.nif".into()));
+            fx.parts.ask(Part::Model("meshes\\weapon.nif".into()));
+            assert_eq!(fx.parts.pending.len(), 3);
+        }
+        let began = std::time::Instant::now();
+        while !app.world().resource::<ShotFx>().parts.pending.is_empty() {
+            let sfx = sfx.clone();
+            app.world_mut().run_system_once(move |mut models: ModelCtx, mut fx: ResMut<ShotFx>| fx.parts.step(&mut models, &sfx)).unwrap();
+            assert!(began.elapsed().as_secs() < 30, "the parts came in");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let fx = app.world().resource::<ShotFx>();
+        assert_eq!((fx.parts.marks.len(), fx.parts.particles.len()), (1, 0));
+        // Drawn now, neither is read again.
+        let kept = fx.parts.marks[0].clone();
+        app.world_mut()
+            .run_system_once(move |mut models: ModelCtx| {
+                let m = &mut models;
+                let drawn = m.textures.get("textures\\decals\\mark.dds", true, &m.data, &mut m.images, None);
+                assert_eq!(drawn, Some(kept.clone()));
+                assert!(m.particles_ahead("meshes\\weapon.nif", IMPACT_PRIORITY));
+            })
+            .unwrap();
     }
 
     #[test]

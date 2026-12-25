@@ -343,11 +343,15 @@ impl Furnishings {
     }
 
     /// What the assets say about who can use which furniture, for the AI's choices
-    /// (`fnv_ai::furniture`). Reads every furniture model once.
+    /// (`fnv_ai::furniture`). Reads every furniture model once, and keeps their markers: the
+    /// first use of a piece read its model again on the main thread.
     pub fn asset_facts(&mut self, data: &GameData) -> AssetFacts {
         let t0 = std::time::Instant::now();
         let paths = data.vfs.paths(|p| p.ends_with(".nif"));
-        let facts = AssetFacts::build(paths.iter().map(String::as_str), &self.tree, self.bases.values(), |p| data.read(p), &data.schema);
+        let read = AssetFacts::read_models(self.bases.values(), |p| data.read(p), &data.schema);
+        let tree = &self.tree;
+        let facts = AssetFacts::assemble(paths.iter().map(String::as_str), tree.clips(), |marker, base| tree.clips_for_getting_on(marker, base), self.bases.values(), &read);
+        self.markers.extend(read.into_iter().map(|(model, m)| (model, Arc::new(m))));
         let (bases, read, folders) = facts.summary();
         self.startup.push(format!("furniture: eligibility facts: {bases} bases, markers read of {read}, tree clips in {folders} skeleton folders, in {:.2}s", t0.elapsed().as_secs_f64()));
         facts
@@ -372,8 +376,10 @@ impl Furnishings {
 
     /// Decide how `who`, standing at `from` (game space), uses `furniture`. `game`
     /// answers the idle conditions that are about the game's state ([`game_value`]).
+    /// `None` while its clips are still being read, when it `may_wait` for them: ask again
+    /// in the next frame.
     #[allow(clippy::too_many_arguments)]
-    fn plan(&mut self, world: &WorldData, sim: Option<&nvf_play::sim::SimState>, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World) -> Result<Plan, PlanError> {
+    fn plan(&mut self, world: &WorldData, sim: Option<&nvf_play::sim::SimState>, ctx: &mut ActorCtx, furniture: u32, from: [f32; 3], who: Who, game: furn::World, may_wait: bool) -> Result<Option<Plan>, PlanError> {
         let missing = |what: &str| refused(Refusal::MissingContent, what);
         let placed = placed_at(world, sim, furniture).ok_or_else(|| missing("no such reference"))?;
         let base = placed.base.ok_or_else(|| missing("no base"))?;
@@ -408,6 +414,14 @@ impl Furnishings {
         // A work spot with no getting-on clip: its loop gets it on, or it steps on (#5550).
         let by = furn::get_on_by(entry.marker_id, pick(&self.tree, state::GETTING_ON), stay_pick.as_ref())
             .ok_or_else(|| refused(Refusal::NoClip, format!("no clip for getting onto marker {}", entry.marker_id)))?;
+        let clips = [match &by { GetOn::Clip(on) => Some(on.clip.as_str()), GetOn::Step => None }, stay_pick.as_ref().map(|p| p.clip.as_str())];
+        if may_wait && !ctx.cache.clips_ready(&ctx.models.data, clips.into_iter().flatten()) {
+            return Ok(None);
+        }
+        // The one that gets it off again is read meanwhile ([`Furnishings::get_off`]).
+        if let Some(off) = pick(&self.tree, state::GETTING_OFF) {
+            ctx.cache.prefetch_clip(&ctx.models.data, &off.clip);
+        }
         let get_on_idle = match &by {
             GetOn::Clip(on) => Some(on.idle.0),
             GetOn::Step => None,
@@ -424,7 +438,7 @@ impl Furnishings {
         let loop_yaw = stay.as_ref().map_or(standing_yaw, |c| clip_body(c, c.start).yaw);
         let frames = UseFrames::new(&entry, &ends, loop_yaw);
         let travel = Vec3::from_array(ends.stop.bip01) - Vec3::from_array(ends.start.bip01);
-        Ok(Plan { furniture, base, entry, get_on, get_on_path, stay, stay_path, idles, frames, travel: Vec3::new(travel.x, travel.y, 0.0), standing_yaw })
+        Ok(Some(Plan { furniture, base, entry, get_on, get_on_path, stay, stay_path, idles, frames, travel: Vec3::new(travel.x, travel.y, 0.0), standing_yaw }))
     }
 
     /// The clip that gets `who` off again, and its VFS path.
@@ -802,7 +816,11 @@ pub fn drive_actors(
         let female = actor_world.as_deref().and_then(|w| w.actors.npcs.get(&FormId(rig.base))).is_some_and(|n| n.female);
         let who = Who { reference: rig.reference, base: rig.base, female };
         let game = GameAnswers::new(&mut script, who.reference);
-        let plan = f.plan(&world, sim.as_deref(), &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p)).and_then(|p| {
+        // One that walks up to it sets out once the clips are read; one put back on it does
+        // not wait.
+        let planned = f.plan(&world, sim.as_deref(), &mut ctx, sit.furniture, at.to_array(), who, &|func, p| game.value(func, p), !sit.at_once);
+        let Some(planned) = planned.transpose() else { continue };
+        let plan = planned.and_then(|p| {
             // A clip that does not fit is refused here rather than posed wrongly, before
             // the furniture is taken: anything that gets past the AI's choice
             // (`fnv_ai::furniture`), and `--npc-sit`.
@@ -1180,9 +1198,12 @@ pub fn drive_player(
             Some(_) => {}
             // A work spot with no clip is not the player's: its body plays furniture through
             // clips only (`BodyClip`) [design, #5550].
-            None => match f.plan(&world, sim.as_deref(), &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p)).and_then(|p| match p.get_on.clone() {
-                Some(c) => Ok((p, c)),
-                None => Err(refused(Refusal::NoClip, format!("no clip for getting onto marker {}", p.entry.marker_id))),
+            None => match f.plan(&world, sim.as_deref(), &mut ctx, reference, player.feet, who, &|func, p| game.value(func, p), false).and_then(|p| {
+                let p = p.ok_or_else(|| refused(Refusal::MissingContent, "its clips are still being read"))?;
+                match p.get_on.clone() {
+                    Some(c) => Ok((p, c)),
+                    None => Err(refused(Refusal::NoClip, format!("no clip for getting onto marker {}", p.entry.marker_id))),
+                }
             }) {
                 // Beds as seats: the player lies down as a sleeping actor does [owner
                 // request 2026-10-10], and once lying the Sleep menu opens (below).

@@ -363,7 +363,7 @@ struct Kit {
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
-    view: Res<HudView>,
+    (view, loading): (Res<HudView>, Option<Res<crate::loading::Loading>>),
     script: Option<Res<ScriptState>>,
     log: Res<RadLog>,
     data: Option<Res<GameData>>,
@@ -400,7 +400,9 @@ fn draw(
     let (rate, resisted) = script.as_deref().and_then(|s| s.rt.as_ref()).map_or((0.0, 0.0), |rt| (rt.game.radiation().rate, rt.game.radiation().resisted));
     let on = view.shown && rate > 0.0;
     if kit.is_none() {
-        if !on {
+        // Made hidden under a loading screen, else when first shown
+        // (`crate::loading::Loading::active`).
+        if !on && !loading.as_deref().is_some_and(crate::loading::Loading::active) {
             return;
         }
         let bc = bc_supported(formats.as_deref());

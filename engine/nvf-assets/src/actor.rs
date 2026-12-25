@@ -647,6 +647,18 @@ impl ActorParts {
         self.poll_clip(&fnv_vfs::normalize(path))
     }
 
+    /// Whether every clip of `paths` is here (or known to be missing), those not yet asked
+    /// for being asked for now ([`ActorParts::prefetch_clip`]): what can begin some frames
+    /// later waits for its clips so, instead of reading them on the main thread.
+    pub fn clips_ready<'a>(&mut self, data: &GameData, paths: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut ready = true;
+        for path in paths {
+            self.prefetch_clip(data, path);
+            ready &= self.prefetched_clip_ready(path);
+        }
+        ready
+    }
+
     fn poll_clip(&mut self, key: &str) -> bool {
         if self.clips.contains_key(key) {
             return true;

@@ -455,7 +455,7 @@ fn draw(
     areas: Query<Entity, With<SubtitleArea>>,
     player: Option<Res<crate::player::Player>>,
     (data, mut images, formats, mut font): (Option<Res<GameData>>, ResMut<Assets<Image>>, Option<Res<CompressedImageFormatSupport>>, Local<crate::interface::Kept<Face>>),
-    (creator, creator_menu): (Option<Res<crate::creator::CreatorData>>, Option<Res<crate::creator::CreatorMenu>>),
+    (creator, creator_menu, loading): (Option<Res<crate::creator::CreatorData>>, Option<Res<crate::creator::CreatorMenu>>, Option<Res<crate::loading::Loading>>),
     (frames, mut rebuild): (Query<Entity, With<SubtitleFrame>>, crate::interface::HudRebuild),
 ) {
     // The HUD's scale changed (split screen): the frame made again at it, the lines on
@@ -466,6 +466,12 @@ fn draw(
             commands.entity(e).try_despawn();
         }
         spawn_frame(&mut commands);
+    }
+    // Read under a loading screen (`crate::loading::Loading::active`), else for the first
+    // line below.
+    let relettered = font.stale();
+    if relettered && loading.as_deref().is_some_and(crate::loading::Loading::active) {
+        font.get_or_make(|| crate::interface::screen_face(SUBTITLE_FONT, plain_font(36.0, 17.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
     }
     crate::hud_probe::add(crate::hud_probe::K::SubFromView, 1);
     let (p, front, mut subs) = view(&hud, &script, &sim, player.as_deref(), creator.is_some());
@@ -486,7 +492,7 @@ fn draw(
     // bits; it places them only while Sharp), or new letters
     // (`crate::vector_font::screen_face`).
     let revision = crate::cjk_font::revision().wrapping_add(((crate::interface::subtitle_place() * 1000.0).round() as u32) << 20);
-    let font_changed = (std::mem::replace(&mut *font_revision, revision) != revision) | font.stale();
+    let font_changed = (std::mem::replace(&mut *font_revision, revision) != revision) | relettered;
     if subs != *shown || font_changed {
         if subs != *shown {
             crate::hud_probe::add(crate::hud_probe::K::SubChanged, 1);

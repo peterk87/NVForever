@@ -1043,6 +1043,8 @@ pub struct ModelCache {
     sweep_meshes: Option<bevy::platform::collections::HashMap<usize, usize>>,
     /// The particle systems of files by archive path (`particles.rs`).
     pub(crate) particles: HashMap<String, Option<Arc<crate::particles::PreparedParticles>>>,
+    /// Those files being read on the read pool ([`ModelCtx::particles_ahead`]).
+    pub(crate) particle_reads: HashMap<String, Task<Result<crate::particles::ParticleFile, String>>>,
     /// The meshes of morphing shapes (`morph.rs`), rewritten every frame.
     pub morphs: crate::morph::MorphMeshes,
     /// The colour of the light inside files by archive path (`model_light.rs`).

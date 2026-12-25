@@ -633,7 +633,7 @@ type DrawParts<'w, 's> = (Query<'w, 's, &'static mut BackgroundColor, With<Faded
 #[allow(clippy::too_many_arguments)]
 fn draw(
     mut commands: Commands,
-    view: Res<HudView>,
+    (view, loading): (Res<HudView>, Option<Res<crate::loading::Loading>>),
     meter: Res<Meter>,
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
@@ -670,7 +670,9 @@ fn draw(
         *shown_texts = None;
     }
     if kit.is_none() {
-        if !on {
+        // Made hidden under a loading screen, else when first shown
+        // (`crate::loading::Loading::active`).
+        if !on && !loading.as_deref().is_some_and(crate::loading::Loading::active) {
             return;
         }
         let bc = bc_supported(formats.as_deref());

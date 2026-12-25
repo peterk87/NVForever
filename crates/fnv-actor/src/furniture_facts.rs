@@ -52,15 +52,21 @@ impl AssetFacts {
     /// left out: its markers stay unknown.
     pub fn build<'a>(paths: impl IntoIterator<Item = &'a str>, tree: &'a UseIdles, bases: impl IntoIterator<Item = &'a Furniture>, read: impl Fn(&str) -> Option<Vec<u8>> + Sync, nif: &fnv_nif::Schema) -> AssetFacts {
         let bases: Vec<&Furniture> = bases.into_iter().collect();
-        let models: BTreeSet<&str> = bases.iter().filter_map(|b| b.model.as_deref()).collect();
+        let markers_read = Self::read_models(bases.iter().copied(), read, nif);
+        Self::assemble(paths, tree.clips(), |marker, base| tree.clips_for_getting_on(marker, base), bases, &markers_read)
+    }
+
+    /// The markers of the models of `bases`, by model path ([`AssetFacts::assemble`]); those
+    /// not read are left out.
+    pub fn read_models<'a>(bases: impl IntoIterator<Item = &'a Furniture>, read: impl Fn(&str) -> Option<Vec<u8>> + Sync, nif: &fnv_nif::Schema) -> HashMap<String, Vec<Marker>> {
+        let models: BTreeSet<&str> = bases.into_iter().filter_map(|b| b.model.as_deref()).collect();
         let models: Vec<&str> = models.into_iter().collect();
         let read = &read;
         let read_model = move |m: &&str| {
             let one = std::panic::AssertUnwindSafe(|| read_markers(&read(m)?, nif));
             Some((m.to_string(), std::panic::catch_unwind(one).ok().flatten()?))
         };
-        let markers_read: HashMap<String, Vec<Marker>> = models.par_iter().filter_map(read_model).collect();
-        Self::assemble(paths, tree.clips(), |marker, base| tree.clips_for_getting_on(marker, base), bases, &markers_read)
+        models.par_iter().filter_map(read_model).collect()
     }
 
     /// [`AssetFacts::build`] with the models' markers already read, by model path.

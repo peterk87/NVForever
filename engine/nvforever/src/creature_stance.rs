@@ -163,7 +163,8 @@ type Fresh<'w> = (Entity, &'w ActorRig, &'w Locomotion);
 /// Animated creatures not looked at yet.
 type Unseen = (Without<CreatureStance>, Without<NoStance>, Without<WeaponHold>);
 
-/// Give every animated creature its stance, once.
+/// Give every animated creature its stance, once; the first of its kind some frames later,
+/// when the clips are read (2 ms on the main thread before).
 fn attach(
     mut commands: Commands,
     fresh: Query<Fresh, Unseen>,
@@ -180,7 +181,14 @@ fn attach(
         // A creature with an `h2h` movement set has its alert look in that, and draws the
         // stance only to warn (module notes).
         let warn_only = lo.alert.is_some();
-        let found = folder.starts_with("meshes\\creatures\\").then(|| {
+        let creature = folder.starts_with("meshes\\creatures\\");
+        if creature && !stances.0.contains_key(&folder) {
+            let paths = clip_paths(&folder);
+            if !ctx.cache.clips_ready(&ctx.models.data, paths.iter().flat_map(|(_, p)| p).map(String::as_str)) {
+                continue;
+            }
+        }
+        let found = creature.then(|| {
             stances
                 .0
                 .entry(folder.clone())

@@ -20,6 +20,13 @@
 //! stood upright). Presence comes from the simulation, so a save with the parent already
 //! enabled is drawn here, posed, too.
 //!
+//! One that fades in (`crate::fade`) is drawn once a worker thread has read its model: it
+//! cannot be seen yet in the first frames of its fade, and reading there cost the frame
+//! 2 to 10 ms a file [observed 2026-12-24: the Sink's plants, enabled as the player comes
+//! home]. So is one of a cell just loaded, which comes in with the rest of its cell. One
+//! that pops in beside the player is read at once, so that one thing put in another's
+//! place leaves no empty frame between, and so is every one under a loading screen.
+//!
 //! Not drawn here: actors (ACHR/ACRE; `actors.rs` builds them), SpeedTrees, markers, and
 //! lights' light sources (only a light's model). The enabled-at-start rule is a copy of
 //! world.rs's (`WorldData::enabled`) [coordination: one shared function would keep the
@@ -36,6 +43,7 @@ use fnv_sim::FormId;
 use fnv_world::placed::{base_object, placement, BaseObject, Placement};
 use fnv_world::transform::ref_rotation;
 use nvf_assets::model::{ModelCtx, PreparedModel};
+use nvf_assets::read_pool::ReadPriority;
 use bevy::platform::collections::{HashMap, HashSet};
 use std::collections::BTreeMap;
 
@@ -137,13 +145,15 @@ pub struct ScriptDrawn {
     /// Whether any reference was fading out or waiting for its model on the last sync.
     had_fading_out: bool,
     pending_model: bool,
+    /// References whose models a worker thread is reading, not drawn until it has.
+    arriving: HashSet<u32>,
 }
 
 pub struct ScriptDrawPlugin;
 
 impl Plugin for ScriptDrawPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<ScriptDrawn>().add_systems(Update, (sync, follow).chain().in_set(PlaySet::Sync));
+        app.add_message::<crate::fade::RefFade>().init_resource::<ScriptDrawn>().add_systems(Update, (sync, follow).chain().in_set(PlaySet::Sync));
     }
 }
 
@@ -251,10 +261,15 @@ pub(crate) fn sync(
     mut state: ResMut<ScriptDrawn>,
     mut models: ModelCtx,
     fades: Option<Res<crate::fade::Fades>>,
+    mut faded: MessageReader<crate::fade::RefFade>,
+    loading: Option<Res<crate::loading::Loading>>,
 ) {
+    // The fades that start this frame, which `Fades` holds from the next one on.
+    let fading_in: HashSet<u32> = faded.read().filter(|f| f.fade_in).map(|f| f.form_id).collect();
     if script.rt.is_none() {
         return;
     }
+    let loading = loading.is_some_and(|l| l.active());
     let st = &mut *state;
     let presence_key = (sim.world.presence_epoch(), sim.world.presence_serial());
     let fading_out = fades.as_ref().is_some_and(|f| f.has_fading_out());
@@ -270,6 +285,7 @@ pub(crate) fn sync(
     }
     let loaded: HashMap<RenderCell, (Entity, Vec3)> = cells.iter().map(|(e, c, t)| (*c, (e, t.translation))).collect();
     st.last_presence = Some(presence_key);
+    let known: HashSet<Entity> = st.last_cells.iter().map(|&(_, e)| e).collect();
     st.last_cells.clear();
     st.last_cells.extend(loaded.iter().map(|(&c, &(e, _))| (c, e)));
     st.had_fading_out = fading_out;
@@ -291,7 +307,19 @@ pub(crate) fn sync(
                 }
                 Some(_) => {}
                 None if want => {
-                    let Some(model) = models.model(&d.path) else {
+                    let unseen = !known.contains(&cell_e) || st.arriving.contains(&id) || fading_in.contains(&id) || fades.as_ref().is_some_and(|f| f.fading_in(id));
+                    let model = if unseen && !loading {
+                        let Some(model) = models.model_view_ready_at(&d.path, false, &[], ReadPriority::NOW) else {
+                            st.pending_model = true;
+                            st.arriving.insert(id);
+                            continue;
+                        };
+                        model
+                    } else {
+                        models.model(&d.path)
+                    };
+                    st.arriving.remove(&id);
+                    let Some(model) = model else {
                         st.pending_model = true;
                         warn_once!("reference 0x{id:08X}: model {} could not be loaded", d.path);
                         continue;
@@ -357,7 +385,9 @@ pub(crate) fn sync(
                     info!("reference 0x{id:08X} drawn (enabled at run time): {}, {shapes} shapes, in {cell:?}", d.path);
                     st.drawn.insert(id, (root, cell_e));
                 }
-                None => {}
+                None => {
+                    st.arriving.remove(&id);
+                }
             }
         }
     }
