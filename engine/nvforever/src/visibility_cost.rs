@@ -62,13 +62,16 @@ fn us(ns: u64, frames: u32) -> f64 {
 fn pass_line(on: bool, s: &NvfVisibilityStats) -> Option<String> {
     (s.frames > 0).then(|| {
         format!(
-            "less cpu, visibility pass: {}, {} frames: reset {:.1} us, ranges and cameras {:.1} us, newly hidden {:.1} us, worst frame {:.0} us",
+            "less cpu, visibility pass: {}, {} frames: reset {:.1} us, ranges and cameras {:.1} us, newly hidden {:.1} us, worst frame {:.0} us; of {:.0} objects a frame {:.0} tested one by one, {:.0} answered sixteen at a time",
             on_off(on),
             s.frames,
             us(s.reset_ns, s.frames),
             us(s.check_ns, s.frames),
             us(s.hidden_ns, s.frames),
             us(s.worst_ns, 1),
+            s.objects as f64 / f64::from(s.frames),
+            s.tested as f64 / f64::from(s.frames),
+            s.spared as f64 / f64::from(s.frames),
         )
     })
 }

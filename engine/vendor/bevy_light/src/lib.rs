@@ -9,13 +9,14 @@ use bevy_asset::{AssetApp, AssetEventSystems};
 use bevy_camera::{
     primitives::{Aabb, CascadesFrusta, CubemapFrusta, Frustum, Sphere},
     visibility::{
-        CascadesVisibleEntities, CubemapVisibleEntities, InheritedVisibility, NoCpuCulling,
-        NoFrustumCulling, RenderLayers, ViewVisibility, VisibilityRange, VisibilitySystems,
-        VisibleEntities, VisibleEntityRanges, VisibleMeshEntities,
+        nvf_radius_sq, CascadesVisibleEntities, CubemapVisibleEntities, InheritedVisibility,
+        NoCpuCulling, NoFrustumCulling, NvfAround, NvfOrder, NvfStill, NvfTicks, NvfVisibilityPass, RenderLayers,
+        ViewVisibility, VisibilityRange, VisibilitySystems, VisibleEntities, VisibleEntityRanges,
+        VisibleMeshEntities,
     },
     Camera, Camera3d, CameraUpdateSystems, RenderTarget, ShadowLodOrigin,
 };
-use bevy_ecs::{entity::EntityHashSet, prelude::*, system::QueryLens};
+use bevy_ecs::{entity::EntityHashSet, nvf_share::share, prelude::*, system::QueryLens};
 #[cfg(feature = "bevy_gizmos")]
 use bevy_gizmos::frustum::FrustumGizmoSystems;
 use bevy_log::warn_once;
@@ -28,6 +29,8 @@ use core::any::TypeId;
 use smallvec::{smallvec, SmallVec};
 
 pub mod cluster;
+#[cfg(test)]
+mod nvf_sun_tests;
 use cluster::assign::assign_objects_to_clusters;
 pub use cluster::ClusteredDecal;
 mod ambient_light;
@@ -434,8 +437,8 @@ pub fn check_dir_light_mesh_visibility(
                 &InheritedVisibility,
                 Option<&ViewVisibility>,
                 Option<&RenderLayers>,
-                Option<&Aabb>,
-                Option<&GlobalTransform>,
+                Option<Ref<Aabb>>,
+                Option<Ref<GlobalTransform>>,
                 Has<VisibilityRange>,
                 Has<NoFrustumCulling>,
             ),
@@ -464,7 +467,9 @@ pub fn check_dir_light_mesh_visibility(
     visible_entity_ranges: Option<Res<VisibleEntityRanges>>,
     skip_shadow_view: Option<Res<NvfSkipDirLightShadowView>>,
     slice_hulls: Option<Res<NvfDirLightSliceHulls>>,
+    still: Option<Res<NvfVisibilityPass>>,
     mut defer_visible_entities_queue: Local<Parallel<Vec<Entity>>>,
+    mut order: Local<NvfOrder>,
     mut view_visible_entities_queue: Local<Parallel<Vec<Vec<Entity>>>>,
 ) {
     let visible_entity_ranges = visible_entity_ranges.as_deref();
@@ -580,149 +585,266 @@ pub fn check_dir_light_mesh_visibility(
                     thread_queue.resize(view_frusta.len(), Vec::default());
                 }
 
-                let visible_entity_query = mesh_queries.p0();
-                visible_entity_query.par_iter().for_each_init(
-                    || {
-                        let mut entities = view_visible_entities_queue.borrow_local_mut();
-                        entities.resize(view_frusta.len(), Vec::default());
-                        (defer_visible_entities_queue.borrow_local_mut(), entities)
-                    },
-                    |(defer_visible_entities_local_queue, view_visible_entities_local_queue),
-                     (
-                        entity,
-                        inherited_visibility,
-                        maybe_view_visibility,
-                        maybe_entity_mask,
-                        maybe_aabb,
-                        maybe_transform,
-                        has_visibility_range,
-                        has_no_frustum_culling,
-                    )| {
-                        if !inherited_visibility.get() {
+                let chosen = |cascades: u32| {
+                    let nth = active_cascades.iter().enumerate();
+                    nth.filter(move |(nth, _)| cascades >> (nth & 31) & 1 != 0).map(|(_, &cascade)| cascade)
+                };
+                // What one caster adds to the lists. A bit in `cascades` for each of the active
+                // ones that it may be in.
+                let cast = |deferred: &mut Vec<Entity>,
+                            lists: &mut Vec<Vec<Entity>>,
+                            cascades: u32,
+                            entity: Entity,
+                            inherited_visibility: &InheritedVisibility,
+                            maybe_view_visibility: Option<&ViewVisibility>,
+                            maybe_entity_mask: Option<&RenderLayers>,
+                            maybe_aabb: Option<&Aabb>,
+                            maybe_transform: Option<&GlobalTransform>,
+                            has_visibility_range: bool,
+                            has_no_frustum_culling: bool| {
+                    if !inherited_visibility.get() {
+                        return;
+                    }
+
+                    let entity_mask = maybe_entity_mask.unwrap_or_default();
+                    if !view_mask.intersects(entity_mask) {
+                        return;
+                    }
+
+                    // Check visibility ranges.
+                    if has_visibility_range
+                        && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
+                            !visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
+                        })
+                    {
+                        return;
+                    }
+
+                    let already_visible = maybe_view_visibility.is_some_and(|v| v.get());
+
+                    if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
+                        // NVForever small casters: squared world bounding radius, hoisted affine.
+                        let affine = transform.affine();
+                        let ax = affine.matrix3.x_axis;
+                        let ay = affine.matrix3.y_axis;
+                        let az = affine.matrix3.z_axis;
+                        let radius_sq = nvf_radius_sq(&affine, aabb.half_extents);
+                        if !has_no_frustum_culling && radius_sq < min_active_radius_sq {
                             return;
                         }
-
-                        let entity_mask = maybe_entity_mask.unwrap_or_default();
-                        if !view_mask.intersects(entity_mask) {
-                            return;
-                        }
-
-                        // Check visibility ranges.
-                        if has_visibility_range
-                            && visible_entity_ranges.is_some_and(|visible_entity_ranges| {
-                                !visible_entity_ranges.entity_is_in_range_of_view(entity, *view)
-                            })
+                        let world_c = affine.transform_point3a(aabb.center);
+                        if !has_no_frustum_culling
+                            && let Some(env) = union_envelope
+                            && !env.intersects_sphere(
+                                world_c, enclosing_radius_sq(ax, ay, az, aabb.half_extents),
+                            )
                         {
                             return;
                         }
-
-                        let already_visible = maybe_view_visibility.is_some_and(|v| v.get());
-
-                        if let (Some(aabb), Some(transform)) = (maybe_aabb, maybe_transform) {
-                            // NVForever small casters: squared world bounding radius, hoisted affine.
-                            let affine = transform.affine();
-                            let ax = affine.matrix3.x_axis;
-                            let ay = affine.matrix3.y_axis;
-                            let az = affine.matrix3.z_axis;
-                            let scale_sq = ax
-                                .length_squared()
-                                .max(ay.length_squared())
-                                .max(az.length_squared());
-                            let radius_sq = aabb.half_extents.length_squared() * scale_sq;
-                            if !has_no_frustum_culling && radius_sq < min_active_radius_sq {
-                                return;
-                            }
-                            let world_c = affine.transform_point3a(aabb.center);
+                        let h = aabb.half_extents;
+                        let mut visible = false;
+                        for cascade in chosen(cascades) {
+                            let frustum = &view_frusta[cascade];
+                            let frustum_visible_entities = &mut lists[cascade];
+                            // NVForever small casters: under about a texel of this cascade's
+                            // map, a caster's shadow is filtered away; it is left out.
                             if !has_no_frustum_culling
-                                && let Some(env) = union_envelope
-                                && !env.intersects_sphere(
-                                    world_c, enclosing_radius_sq(ax, ay, az, aabb.half_extents),
-                                )
+                                && radius_sq < min_radius_sq.get(cascade).copied().unwrap_or(0.0)
                             {
-                                return;
+                                continue;
                             }
-                            let h = aabb.half_extents;
-                            let mut visible = false;
-                            for &cascade in &active_cascades {
-                                let frustum = &view_frusta[cascade];
-                                let frustum_visible_entities =
-                                    &mut view_visible_entities_local_queue[cascade];
-                                // NVForever small casters: under about a texel of this cascade's
-                                // map, a caster's shadow is filtered away; it is left out.
-                                if !has_no_frustum_culling
-                                    && radius_sq < min_radius_sq.get(cascade).copied().unwrap_or(0.0)
-                                {
+                            // NVForever fast ortho X/Y pre-reject before 6-plane OBB test [design].
+                            if !has_no_frustum_culling
+                                && let Some(Some((r0_xyz, r0_w, r1_xyz, r1_w))) =
+                                    ortho_xy.get(cascade)
+                            {
+                                let cx = r0_xyz.dot(world_c) + *r0_w;
+                                let rx = r0_xyz.dot(ax).abs() * h.x
+                                    + r0_xyz.dot(ay).abs() * h.y
+                                    + r0_xyz.dot(az).abs() * h.z;
+                                if cx.abs() > 1.0001 + rx {
                                     continue;
                                 }
-                                // NVForever fast ortho X/Y pre-reject before 6-plane OBB test [design].
-                                if !has_no_frustum_culling
-                                    && let Some(Some((r0_xyz, r0_w, r1_xyz, r1_w))) =
-                                        ortho_xy.get(cascade)
-                                {
-                                    let cx = r0_xyz.dot(world_c) + *r0_w;
-                                    let rx = r0_xyz.dot(ax).abs() * h.x
-                                        + r0_xyz.dot(ay).abs() * h.y
-                                        + r0_xyz.dot(az).abs() * h.z;
-                                    if cx.abs() > 1.0001 + rx {
-                                        continue;
-                                    }
-                                    let cy = r1_xyz.dot(world_c) + *r1_w;
-                                    let ry = r1_xyz.dot(ax).abs() * h.x
-                                        + r1_xyz.dot(ay).abs() * h.y
-                                        + r1_xyz.dot(az).abs() * h.z;
-                                    if cy.abs() > 1.0001 + ry {
-                                        continue;
-                                    }
-                                }
-                                // Disable near-plane culling, as a shadow caster could lie before the near plane.
-                                if !has_no_frustum_culling
-                                    && !frustum.intersects_obb(aabb, &affine, false, true)
-                                {
+                                let cy = r1_xyz.dot(world_c) + *r1_w;
+                                let ry = r1_xyz.dot(ax).abs() * h.x
+                                    + r1_xyz.dot(ay).abs() * h.y
+                                    + r1_xyz.dot(az).abs() * h.z;
+                                if cy.abs() > 1.0001 + ry {
                                     continue;
                                 }
-                                if let Some(Some(hull)) =
-                                    view_slice_hulls.and_then(|list| list.get(cascade))
-                                {
-                                    let centre = bevy_math::Vec2::new(
-                                        hull.lx.dot(world_c),
-                                        hull.ly.dot(world_c),
-                                    );
-                                    let reach = bevy_math::Vec2::new(
-                                        hull.lx.dot(ax).abs() * h.x
-                                            + hull.lx.dot(ay).abs() * h.y
-                                            + hull.lx.dot(az).abs() * h.z
-                                            + hull.margin,
-                                        hull.ly.dot(ax).abs() * h.x
-                                            + hull.ly.dot(ay).abs() * h.y
-                                            + hull.ly.dot(az).abs() * h.z
-                                            + hull.margin,
-                                    );
-                                    if hull.edges.iter().any(|&(n, n_abs, limit)| {
-                                        let support = n_abs.dot(reach);
-                                        let tolerance = 8.0 * f32::EPSILON
-                                            * (n_abs.dot(centre.abs()) + support + limit.abs());
-                                        n.dot(centre) - support > limit + tolerance
-                                    }) {
-                                        continue;
-                                    }
+                            }
+                            // Disable near-plane culling, as a shadow caster could lie before the near plane.
+                            if !has_no_frustum_culling
+                                && !frustum.intersects_obb(aabb, &affine, false, true)
+                            {
+                                continue;
+                            }
+                            if let Some(Some(hull)) =
+                                view_slice_hulls.and_then(|list| list.get(cascade))
+                            {
+                                let centre = bevy_math::Vec2::new(
+                                    hull.lx.dot(world_c),
+                                    hull.ly.dot(world_c),
+                                );
+                                let reach = bevy_math::Vec2::new(
+                                    hull.lx.dot(ax).abs() * h.x
+                                        + hull.lx.dot(ay).abs() * h.y
+                                        + hull.lx.dot(az).abs() * h.z
+                                        + hull.margin,
+                                    hull.ly.dot(ax).abs() * h.x
+                                        + hull.ly.dot(ay).abs() * h.y
+                                        + hull.ly.dot(az).abs() * h.z
+                                        + hull.margin,
+                                );
+                                if hull.edges.iter().any(|&(n, n_abs, limit)| {
+                                    let support = n_abs.dot(reach);
+                                    let tolerance = 8.0 * f32::EPSILON
+                                        * (n_abs.dot(centre.abs()) + support + limit.abs());
+                                    n.dot(centre) - support > limit + tolerance
+                                }) {
+                                    continue;
                                 }
-                                visible = true;
+                            }
+                            visible = true;
 
-                                frustum_visible_entities.push(entity);
+                            frustum_visible_entities.push(entity);
+                        }
+                        if visible && !already_visible {
+                            deferred.push(entity);
+                        }
+                    } else {
+                        if !already_visible {
+                            deferred.push(entity);
+                        }
+                        for cascade in chosen(cascades) {
+                            lists[cascade].push(entity);
+                        }
+                    }
+                };
+
+                let visible_entity_query = mesh_queries.p0();
+                let tables = still.as_deref().filter(|pass| pass.on && !pass.no_groups);
+                let tables = tables.and_then(|pass| Some((pass, visible_entity_query.contiguous_iter().ok()?)));
+                if let Some((pass, columns)) = tables {
+                    // NVForever: most of the world stands still and is far from these cascades,
+                    // sixteen neighbours at a time. This thread begins; pool threads that have
+                    // time take some of the rows (`bevy_ecs::nvf_share`).
+                    let mut tables = Vec::new();
+                    let mut objects = 0;
+                    for (entities, inherited, seen, layers, aabbs, transforms, ranged, no_culling) in columns {
+                        let ticks = transforms.as_ref().zip(aabbs.as_ref()).filter(|_| !no_culling).map(|(at, aabb)| {
+                            ([NvfTicks::of(at), NvfTicks::of(aabb)], at.this_run_tick())
+                        });
+                        let known = ticks.and_then(|ticks| Some((pass.still(entities)?, ticks)));
+                        tables.push((entities, inherited, seen, layers, aabbs, transforms, ranged, no_culling, known));
+                        objects += entities.len();
+                    }
+                    let look = |deferred: &mut Vec<Entity>, lists: &mut Vec<Vec<Entity>>, table: usize, rows: core::ops::Range<usize>| {
+                        let (entities, inherited, seen, layers, aabbs, transforms, ranged, no_culling, known) = &tables[table];
+                        let one = |deferred: &mut Vec<Entity>, lists: &mut Vec<Vec<Entity>>, cascades: u32, row: usize| {
+                            cast(
+                                deferred,
+                                lists,
+                                cascades,
+                                entities[row],
+                                &inherited[row],
+                                seen.map(|seen| &seen[row]),
+                                layers.map(|layers| &layers[row]),
+                                aabbs.as_ref().map(|aabbs| &aabbs[row]),
+                                transforms.as_ref().map(|transforms| &transforms[row]),
+                                *ranged,
+                                *no_culling,
+                            );
+                        };
+                        let mut reached = SmallVec::<[u32; 8]>::new();
+                        for first in rows.clone().step_by(NvfStill::TOGETHER) {
+                            let rows = first..(first + NvfStill::TOGETHER).min(rows.end);
+                            if !inherited[rows.clone()].iter().fold(false, |any, v| any | v.get()) {
+                                continue;
                             }
-                            if visible && !already_visible {
-                                defer_visible_entities_local_queue.push(entity);
-                            }
-                        } else {
-                            if !already_visible {
-                                defer_visible_entities_local_queue.push(entity);
-                            }
-                            for &cascade in &active_cascades {
-                                view_visible_entities_local_queue[cascade].push(entity);
+                            let around = known.as_ref().and_then(|(known, (ticks, now))| {
+                                known.around(first, &entities[rows.clone()], ticks, *now)
+                            });
+                            let Some(around) = around else {
+                                for row in rows {
+                                    one(deferred, lists, u32::MAX, row);
+                                }
+                                continue;
+                            };
+                            // Bits for the rows that may be in each of the cascades.
+                            reached.clear();
+                            reached.extend(active_cascades.iter().map(|&cascade| {
+                                let hull = view_slice_hulls.and_then(|hulls| hulls.get(cascade)?.as_ref());
+                                let smallest = min_radius_sq.get(cascade).copied().unwrap_or(0.0);
+                                if around.largest_radius_sq < smallest {
+                                    return 0;
+                                }
+                                nvf_maybe_in(&around, ortho_xy.get(cascade).copied().flatten(), hull)
+                            }));
+                            let mut any = reached.iter().fold(0, |any, rows| any | rows) & ((1_u64 << rows.len()) - 1) as u32;
+                            while any != 0 {
+                                let nth = any.trailing_zeros();
+                                any &= any - 1;
+                                let cascades = (0..).zip(&reached).fold(0, |bits, (at, rows)| bits | (rows >> nth & 1).wrapping_shl(at));
+                                one(deferred, lists, cascades, first + nth as usize);
                             }
                         }
-                    },
-                );
+                    };
+                    let piece = pass.piece_of(objects);
+                    // Table and rows, as many as a piece has or fewer.
+                    let mut stretches = Vec::with_capacity(tables.len() + objects / piece);
+                    // The first stretch of each piece.
+                    let mut pieces = Vec::with_capacity(objects / piece + 1);
+                    let mut rows = piece;
+                    for (table, columns) in tables.iter().enumerate() {
+                        for first in (0..columns.0.len()).step_by(piece) {
+                            if rows >= piece {
+                                pieces.push(stretches.len());
+                                rows = 0;
+                            }
+                            let these = first..first.saturating_add(piece).min(columns.0.len());
+                            rows += these.len();
+                            stretches.push((table, these));
+                        }
+                    }
+                    let walk = |nth: usize| {
+                        let deferred = &mut *defer_visible_entities_queue.borrow_local_mut();
+                        let lists = &mut *view_visible_entities_queue.borrow_local_mut();
+                        lists.resize(view_frusta.len(), Vec::default());
+                        let end = pieces.get(nth + 1).copied().unwrap_or(stretches.len());
+                        for (table, rows) in &stretches[pieces[nth]..end] {
+                            look(deferred, lists, *table, rows.clone());
+                        }
+                    };
+                    match pieces.len() {
+                        0 => {}
+                        1 => walk(0),
+                        many => share(many, walk),
+                    }
+                } else {
+                    visible_entity_query.par_iter().for_each_init(
+                        || {
+                            let mut entities = view_visible_entities_queue.borrow_local_mut();
+                            entities.resize(view_frusta.len(), Vec::default());
+                            (defer_visible_entities_queue.borrow_local_mut(), entities)
+                        },
+                        |(deferred, lists), (entity, inherited, seen, layers, aabb, transform, ranged, no_culling)| {
+                            cast(
+                                deferred,
+                                lists,
+                                u32::MAX,
+                                entity,
+                                inherited,
+                                seen,
+                                layers,
+                                aabb.as_deref(),
+                                transform.as_deref(),
+                                ranged,
+                                no_culling,
+                            );
+                        },
+                    );
+                }
             }
             // collect entities from parallel queue (keeping held cascades' lists intact)
             for (view_dest_index, view_dest) in visible_entities
@@ -755,7 +877,7 @@ pub fn check_dir_light_mesh_visibility(
                         .append(&mut thread_entity_queue[view_dest_index]);
                 }
                 view_dest.shrink();
-                view_dest.entities.sort_unstable();
+                order.sort(&mut view_dest.entities);
             }
         }
     }
@@ -856,6 +978,37 @@ fn build_active_ortho_envelope(
         cy: 0.5 * (min_y + max_y),
         hy: 0.5 * (max_y - min_y),
     })
+}
+
+/// NVForever: a bit for each object of a group that may be in a cascade of the sun: that is not
+/// outside the square its map covers (`ortho_xy`, clip space rows), nor past an edge of the
+/// camera's outline on it. The boxes along the world's axes hold the objects' own, and what is so
+/// close that rounding could tell otherwise stays in.
+fn nvf_maybe_in(
+    around: &NvfAround,
+    ortho_xy: Option<(Vec3A, f32, Vec3A, f32)>,
+    hull: Option<&NvfDirLightSliceHull>,
+) -> u32 {
+    let &NvfAround { center, half, .. } = around;
+    let mut out = 0;
+    if let Some((x, x_w, y, y_w)) = ortho_xy {
+        for (row, w) in [(x, x_w), (y, y_w)] {
+            let unsure = 1.0e-3 + around.unsure(0.0) * row.abs().max_element() + w.abs() * 1.0e-5;
+            if (row.dot(center) + w).abs() > 1.0001 + row.abs().dot(half) + unsure {
+                return 0;
+            }
+            out |= around.farther(row, w, 1.0001 + unsure);
+        }
+    }
+    let Some(hull) = hull else { return !out };
+    let middle = bevy_math::Vec2::new(hull.lx.dot(center), hull.ly.dot(center));
+    let reach = bevy_math::Vec2::new(hull.lx.abs().dot(half), hull.ly.abs().dot(half)) + hull.margin;
+    let beside = hull.edges.iter().any(|&(n, n_abs, limit)| {
+        let size = around.unsure(hull.margin) + limit.abs() * 1.0e-5;
+        let unsure = 4.0 * size * (1.0 + n_abs.element_sum());
+        n.dot(middle) - n_abs.dot(reach) > limit + unsure
+    });
+    if beside { 0 } else { !out }
 }
 
 /// Updates the visibility for [`PointLight`]s and [`SpotLight`]s so that shadow

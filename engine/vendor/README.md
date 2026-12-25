@@ -1698,6 +1698,16 @@ changed (`version`). `NvfLampUnseen(Some((place, range)))` keeps a point or spot
 shadow maps out of the clusters while it has that place and range. Tests:
 `src/cluster/nvf_bits.rs` (the bits and the bytes for the GPU are upstream's lists).
 
+**The sun's objects** (2026-12-24, `check_dir_light_mesh_visibility`): where bevy_camera's
+visibility pass has groups of sixteen, the objects for the sun's cascades are asked by group, all
+cascades in one walk of the tables on the calling thread; an object that is near a plane is asked
+exactly as upstream does, and the lists and change marks are upstream's. [observed:
+`cost_of_the_suns_objects`, a test machine, 15,000 objects and four cascades: 55 µs on one thread,
+140 µs before on all of them]. From 8,192 objects free pool threads help, as with the visibility
+pass (15,000 objects: 52 -> 34 µs with two helpers).
+`NVF_VISIBILITY_GROUPS=0` restores upstream's loop. Tests:
+`src/nvf_sun_tests.rs` (random worlds, both ways).
+
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 [documented: `Cargo.toml`, `src/settings.rs`, `src/view/window/mod.rs`]
@@ -2380,7 +2390,32 @@ Source archive SHA-256
 **One visibility pass** (`NVF_VISIBILITY_PASS`, default on), `src/visibility/nvf_pass.rs`: the
 reset, the distance ranges, the camera test and the search for newly hidden objects read dense
 tables of the objects in one walk on the calling thread, instead of four loops over the
-entities. The visible lists and every change mark are upstream's. **Still skins**
+entities. The visible lists and every change mark are upstream's. The walk goes a table at a time and
+through 64 rows at once (2026-12-24): a bit for each row that is left after the hierarchy, the
+ranges and the layers, and `View::sees_box` for those. That one takes the distances to all planes
+together, answers where they are clear of the rounding error, and leaves the rest to
+`camera_accepts_box` (`a_quick_look_at_a_box_is_right`). [observed: `cost_of_the_visibility_pass`,
+a test machine, 10,000 objects in about 60 tables: 82 % of the time of the four loops before,
+41 % after]. **Groups of
+sixteen** (2026-12-24, `src/visibility/nvf_groups.rs`): sixteen neighbouring rows share a box, kept
+until an entity, a box, a transform or a range among them changes (told by the rows' entities and
+change ticks). A group that is wholly in or out of the view, a range or a plane is answered once;
+of the rest all sixteen are asked side by side, and whatever is within the rounding error goes to
+the exact question. [observed: the same measurement, 10,000 objects: 68 µs scattered and 63 µs in
+places, against 124 and 114 of the four loops]. `NVF_VISIBILITY_GROUPS=0` asks object by object.
+**Order of the lists** (2026-12-24, `src/visibility/nvf_order.rs`): the lists for the renderer are
+put in the order of `Entity` with a bit for each index and a block of bits for each generation, and
+read out from the lowest; the sun's lists too. [observed: 7,000 entities, a test machine: 16 to
+19 µs, 25 to 68 before, by how many generations there are]. Tests: in the file.
+**Shared** (2026-12-24): from 8,192 objects the walk is cut into pieces of 1,024 rows and pool
+threads that are free help the calling one (bevy_ecs' `nvf_share`); below that one thread is as
+fast. Every piece writes rows of its own and lists of its own, and the lists are put together in the
+order of the rows, so that nothing depends on who did what. [observed: `cost_of_the_visibility_pass`,
+a test machine, two helpers: 15,000 objects 96 -> 53 µs, 10,000 72 -> 44]. `NVF_VISIBILITY_SHARE=0` turns
+it off, here and for the sun's objects in bevy_light. `NvfTicks` are the ticks of some rows of one
+component, and `NvfStill` keeps such boxes for a search of one's own (`beyond`: which of sixteen are
+too far away; nvf-play's crosshair).
+**Still skins**
 (`NVF_STILL_SKINS`): a skinned mesh's box is worked out only when a joint with vertices, the
 mesh, the skin or the box was written, and written only when it is different. `0` restores the
 four loops and the box of every frame. Tests: `src/visibility/nvf_pass_tests.rs` (random worlds,

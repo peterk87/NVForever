@@ -1,8 +1,8 @@
 //! NVForever: the single visibility pass and the still skins against the original systems. Two apps
 //! get the same edits, so the same entities, and are compared after every frame.
 
-use super::*;
-use crate::ShadowLodOrigin;
+use super::{nvf_pass::View, *};
+use crate::{CameraProjection, PerspectiveProjection, ShadowLodOrigin};
 use bevy_app::{
     App, Last, PostUpdate, TaskPoolOptions, TaskPoolPlugin, TaskPoolThreadAssignmentPolicy,
 };
@@ -12,6 +12,7 @@ use bevy_mesh::{
     skinning::{JointAabb, JointIndex, SkinnedMeshBounds},
     MeshPlugin,
 };
+use bevy_shape::ViewFrustum;
 use bevy_transform::{components::Transform, TransformPlugin};
 
 /// A small generator (xorshift64*): the tests need the same numbers on every run, and both apps
@@ -85,6 +86,10 @@ impl Dice {
             [self.below(4)]
     }
 }
+
+/// Only there to make more tables.
+#[derive(Component)]
+struct Kind<const N: usize>;
 
 /// Seen by a light, and so marked visible after the cameras are done.
 #[derive(Component)]
@@ -242,8 +247,31 @@ impl Side {
         self.objects.push(id);
     }
 
+    /// Neighbours of one kind that stay where they are: a table keeps them together, and one
+    /// answer does for sixteen of them.
+    fn add_place(&mut self, dice: &mut Dice) {
+        let (middle, mesh) = (dice.vec(60.0), dice.pick(&self.meshes));
+        let range = dice.chance(50).then(|| dice.range());
+        let layers = dice.chance(20).then(|| dice.layers());
+        for _ in 0..20 + dice.below(60) {
+            let mut at = dice.transform(3.0);
+            at.translation += middle;
+            let id = self.world().spawn((at, Mesh3d(mesh.clone()))).id();
+            if let Some(range) = range.clone() {
+                self.world().entity_mut(id).insert(range);
+            }
+            if let Some(layers) = layers.clone() {
+                self.world().entity_mut(id).insert(layers);
+            }
+            self.objects.push(id);
+        }
+    }
+
     /// A random edit. What it does depends on the dice and on what is in the world alone.
     fn edit(&mut self, dice: &mut Dice) {
+        if dice.chance(1) {
+            return self.add_place(dice);
+        }
         if self.objects.is_empty() || dice.chance(20) {
             return self.add_object(dice);
         }
@@ -417,12 +445,15 @@ fn assert_same([new, old]: &mut [Side; 2], what: &str) {
 #[test]
 fn the_same_lists_and_changes_as_four_loops() {
     let (mut shown, mut hidden, mut out_of_range) = (0, 0, 0);
+    let (mut tested, mut spared, mut pieces) = (0, 0, 0);
     for seed in 1..=10 {
         let mut dice = Dice::new(seed);
         let mut sides = Side::pair();
         for side in &mut sides {
             let mut dice = dice.clone();
             side.add_meshes();
+            // Every second world is dealt out to threads.
+            side.world().resource_mut::<NvfVisibilityPass>().piece = if seed % 2 == 0 { 64 } else { 0 };
             // Every fourth world has more places to measure from than the table has bits: the
             // cameras that come last are in range of nothing.
             for _ in 0..if seed % 4 == 0 { 30 } else { 1 } {
@@ -465,9 +496,15 @@ fn the_same_lists_and_changes_as_four_loops() {
                 .filter(|&&id| !ranges.entity_is_in_range_of_view(id, eye))
                 .count();
         }
+        let stats = &sides[0].world().resource::<NvfVisibilityPass>().stats;
+        tested += stats.tested;
+        spared += stats.spared;
+        pieces += stats.pieces;
     }
     // The worlds go through what they are for.
     assert!(shown > 1000 && hidden > 1000 && out_of_range > 1000, "{shown} {hidden} {out_of_range}");
+    assert!(tested > 10_000 && spared > 10_000, "{tested} {spared}");
+    assert!(pieces > 5_000, "{pieces}");
 }
 
 /// The ranges have nothing to do when no object has one. The cameras do.
@@ -507,6 +544,64 @@ struct Skins {
 }
 
 const JOINTS: usize = 6;
+
+/// The quick look at a box leaves everything doubtful to the exact test, so both say the same,
+/// for boxes that just touch a plane too, far from the origin, and for strange ones.
+#[test]
+fn a_quick_look_at_a_box_is_right() {
+    let mut dice = Dice::new(7);
+    let (mut answers, mut close) = ([0_u32; 2], 0);
+    for round in 0..400 {
+        let far = [1.0, 100.0, 1.0e4, 1.0e6][round % 4];
+        let eye = GlobalTransform::from(dice.transform(far));
+        let projection = PerspectiveProjection::default();
+        let clip_from_world = projection.get_clip_from_view() * eye.to_matrix().inverse();
+        let frustum = Frustum(ViewFrustum::from_clip_from_world(&clip_from_world));
+        let layers = RenderLayers::default();
+        let mut world = World::new();
+        let list = world.spawn(VisibleEntities::default()).id();
+        let view = View::new(&frustum, &layers, 0, false, world.get_mut(list).unwrap());
+        for _ in 0..2_000 {
+            let mut at = dice.transform(10.0);
+            at.translation += eye.translation();
+            let half = Vec3A::from(dice.vec(3.0));
+            let mut aabb = Aabb { center: dice.vec(2.0).into(), half_extents: half.abs() };
+            match dice.below(20) {
+                0 => aabb.half_extents = half,
+                1 => aabb.half_extents = Vec3A::ZERO,
+                2 => aabb.half_extents = Vec3A::INFINITY,
+                3 => aabb.center.x = f32::NAN,
+                4 => at.scale = Vec3::new(3.0, -1.0, 0.01),
+                _ => {}
+            }
+            if dice.chance(70) {
+                // Move it along a normal, to where the box or its sphere touches the plane, and
+                // from there by next to nothing or a few steps of the last digit.
+                let plane = frustum.half_spaces[dice.below(5)];
+                let transform = GlobalTransform::from(at);
+                let affine = transform.affine();
+                let distance =
+                    plane.normal_d().dot(affine.transform_point3a(aabb.center).extend(1.0));
+                let radius = if dice.chance(50) {
+                    transform.radius_vec3a(aabb.half_extents)
+                } else {
+                    aabb.relative_radius(&plane.normal(), &affine.matrix3)
+                };
+                let step = dice.unit() * [0.0, 1.0e-7, 1.0e-5, 1.0e-3][dice.below(4)] * far;
+                let to = Vec3::from(plane.normal()) * (step - distance - radius);
+                if to.is_finite() {
+                    at.translation += to;
+                    close += 1;
+                }
+            }
+            let transform = GlobalTransform::from(at);
+            let exact = camera_accepts_box(&frustum, &aabb, &transform);
+            assert_eq!(view.sees_box(&aabb, &transform), exact, "{aabb:?}, {transform:?}");
+            answers[usize::from(exact)] += 1;
+        }
+    }
+    assert!(answers.iter().all(|&n| n > 50_000) && close > 100_000, "{answers:?}, {close}");
+}
 
 fn skinned_triangle(dice: &mut Dice) -> Mesh {
     let mut mesh = triangle(1.0);
@@ -773,13 +868,15 @@ fn report(name: &str, mut times: Vec<f64>) {
 /// `cargo test --release ... nvf_pass_tests::cost -- --ignored --nocapture --test-threads 1`
 ///
 /// Half the objects are drawn from afar (a range that starts at some distance), a turning camera
-/// and a second active view that sees none of them.
+/// and a second active view that sees none of them. First each object is anywhere, then each is
+/// in the place it was streamed in with, as in the game.
 #[test]
 #[ignore = "a measurement"]
 fn cost_of_the_visibility_pass() {
-    for objects in [5_000, 10_000, 15_000] {
-        let mut sides = [true, false].map(|on| {
+    for (objects, places) in [(5_000, false), (10_000, false), (15_000, false), (10_000, true)] {
+        let mut sides = [(true, 0), (true, usize::MAX), (false, 0)].map(|(on, piece)| {
             let mut side = like_the_pc(on);
+            side.world().resource_mut::<NvfVisibilityPass>().piece = piece;
             let mut dice = Dice::new(1);
             side.add_meshes();
             let camera = side.world().spawn((Camera::default(), Projection::default())).id();
@@ -791,7 +888,11 @@ fn cost_of_the_visibility_pass() {
                 .collect();
             for i in 0..objects {
                 let mesh = dice.pick(&side.meshes);
-                let (at, cell) = (dice.transform(300.0), dice.pick(&cells));
+                let (mut at, mut cell) = (dice.transform(300.0), dice.pick(&cells));
+                if places {
+                    at.translation *= 0.1;
+                    cell = cells[i * cells.len() / objects];
+                }
                 let id = side.world().spawn((at, Mesh3d(mesh), ChildOf(cell))).id();
                 if i % 2 == 0 {
                     let range = VisibilityRange::abrupt(200.0 + dice.below(200) as f32, 1.0e6);
@@ -800,9 +901,31 @@ fn cost_of_the_visibility_pass() {
                 if dice.chance(10) {
                     side.world().entity_mut(id).insert(Visibility::Hidden);
                 }
+                // As many kinds of objects as a town has: about a hundred tables.
+                let kind = dice.below(64) & dice.below(64);
+                let mut object = side.world().entity_mut(id);
+                if kind & 1 != 0 {
+                    object.insert(Kind::<0>);
+                }
+                if kind & 2 != 0 {
+                    object.insert(Kind::<1>);
+                }
+                if kind & 4 != 0 {
+                    object.insert(Kind::<2>);
+                }
+                if kind & 8 != 0 {
+                    object.insert(Kind::<3>);
+                }
+                if kind & 16 != 0 {
+                    object.insert(Kind::<4>);
+                }
+                if kind & 32 != 0 {
+                    object.insert(Kind::<5>);
+                }
             }
             (side, <[Vec<f64>; 4]>::default())
         });
+        let (mut asked, mut spared) = (0, 0);
         for frame in 0..3_000 {
             for (side, times) in &mut sides {
                 let camera = side.eyes[0];
@@ -812,6 +935,8 @@ fn cost_of_the_visibility_pass() {
                 let mut pass = side.world().resource_mut::<NvfVisibilityPass>();
                 let stats = core::mem::take(&mut pass.stats);
                 assert_eq!(stats.frames, 1);
+                asked += stats.tested;
+                spared += stats.spared;
                 if frame >= 200 {
                     let parts = [stats.worst_ns, stats.reset_ns, stats.check_ns, stats.hidden_ns];
                     for (times, ns) in times.iter_mut().zip(parts) {
@@ -823,9 +948,14 @@ fn cost_of_the_visibility_pass() {
         let seen = sides.each_ref().map(|(side, _)| {
             side.app.world().get::<VisibleEntities>(side.eyes[0]).unwrap().len(TypeId::of::<Mesh3d>())
         });
-        assert_eq!(seen[0], seen[1]);
-        println!("{objects} objects, {} seen by the camera", seen[0]);
-        for ((_, times), name) in sides.into_iter().zip(["one pass", "four loops"]) {
+        assert_eq!([seen[0]; 2], [seen[1], seen[2]]);
+        println!(
+            "{objects} objects, {} seen by the camera; in a frame {} tested, {} spared it",
+            seen[0],
+            asked / 6_000,
+            spared / 6_000,
+        );
+        for ((_, times), name) in sides.into_iter().zip(["one pass, shared", "one pass", "four loops"]) {
             for (times, part) in times.into_iter().zip(["all", "reset", "check", "hidden"]) {
                 report(&format!("  {name}, {part}"), times);
             }

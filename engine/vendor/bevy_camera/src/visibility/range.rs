@@ -250,6 +250,14 @@ impl VisibleEntityRanges {
             self.entities.insert(entity, visibility);
         }
     }
+
+    /// [`Self::set`] for several threads, each with other entities. False if there is no slot
+    /// that they can share.
+    #[inline]
+    pub(super) fn set_shared(&self, entity: Entity, visibility: u32) -> bool {
+        let slot = self.dense.get(entity.index_u32() as usize);
+        slot.inspect(|slot| slot.store(range_slot(entity, visibility), Ordering::Relaxed)).is_some()
+    }
 }
 
 #[inline]

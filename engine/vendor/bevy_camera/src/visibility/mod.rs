@@ -27,6 +27,8 @@
 //! so users only need to explicitly add it if they wish to override
 //! the default value of [`Visibility::Inherited`].
 
+mod nvf_groups;
+mod nvf_order;
 mod nvf_pass;
 #[cfg(test)]
 mod nvf_pass_tests;
@@ -42,6 +44,8 @@ use bevy_mesh::skinning::{
     entity_aabb_from_skinned_mesh_bounds, SkinnedMesh, SkinnedMeshInverseBindposes,
 };
 use derive_more::derive::{Deref, DerefMut};
+pub use nvf_groups::{nvf_radius_sq, NvfAround, NvfStill, NvfTicks};
+pub use nvf_order::NvfOrder;
 pub use nvf_pass::{
     NvfPass, NvfStillSkins, NvfStillSkinsStats, NvfVisibilityPass, NvfVisibilityStats,
 };
@@ -957,61 +961,6 @@ fn reset_view_visibility(
     nvf_pass::add_time(nvf_pass.as_deref_mut(), started, |stats| &mut stats.reset_ns);
 }
 
-// Entity::Ord in Bevy 0.20 compares the complete to_bits() value. A counting
-// pass is useful when the range is narrow enough, as in exterior camera lists.
-fn order_visible(entities: &mut [Entity], scratch: &mut Vec<Entity>) {
-    if entities.len() < 768 || entities.len() > usize::from(u16::MAX) {
-        entities.sort_unstable();
-        return;
-    }
-    const BUCKETS: usize = 2048;
-    let low = |bits: u64| (bits as usize) & (BUCKETS - 1);
-    let high = |bits: u64| {
-        let generation = bits >> 32;
-        let prefix = (generation << 5) | ((bits >> 11) & 31);
-        prefix.min((BUCKETS - 1) as u64) as usize
-    };
-    let mut first = [0u16; BUCKETS];
-    let mut second = [0u16; BUCKETS];
-    let start = entities[0].to_bits();
-    // Only omit constant bits of the index. Use Bevy's regular sort for
-    // wide worlds or a list dominated by very large generation numbers.
-    if entities.iter().any(|e| (e.to_bits() ^ start) & 0xffff_0000 != 0)
-        || (start >> 32 >= 64 && entities[entities.len() / 2].to_bits() >> 32 >= 64)
-    {
-        entities.sort_unstable();
-        return;
-    }
-    for entity in entities.iter() {
-        let bits = entity.to_bits();
-        first[low(bits)] += 1;
-        second[high(bits)] += 1;
-    }
-    let (mut a, mut b) = (0, 0);
-    for (left, right) in first.iter_mut().zip(&mut second) {
-        let left_end = a + *left;
-        let right_end = b + *right;
-        *left = a;
-        *right = b;
-        (a, b) = (left_end, right_end);
-    }
-    let tail = usize::from(second[BUCKETS - 1]);
-    scratch.resize(entities.len(), Entity::PLACEHOLDER);
-    for &entity in entities.iter() {
-        let slot = &mut first[low(entity.to_bits())];
-        scratch[usize::from(*slot)] = entity;
-        *slot += 1;
-    }
-    for &entity in scratch.iter() {
-        let slot = &mut second[high(entity.to_bits())];
-        entities[usize::from(*slot)] = entity;
-        *slot += 1;
-    }
-    // Generations >= 64 share the final bucket with generation 63's
-    // final index block. Restore the full order inside that bucket.
-    entities[tail..].sort_unstable();
-}
-
 /// System updating the visibility of entities, other than those that have opted
 /// out of CPU culling, each frame.
 ///
@@ -1023,7 +972,7 @@ fn order_visible(entities: &mut [Entity], scratch: &mut Vec<Entity>) {
 /// [`VisibilityClass`] component and that that component is nonempty.
 pub fn check_visibility_cpu_culling(
     mut thread_queues: Local<Parallel<(TypeIdHashMap<Vec<Entity>>, Vec<Entity>)>>,
-    mut scratch: Local<Vec<Entity>>,
+    mut order: Local<NvfOrder>,
     mut view_query: Query<(
         Entity,
         &mut VisibleEntities,
@@ -1150,7 +1099,7 @@ pub fn check_visibility_cpu_culling(
         // The list must be sorted in order for the O(n) diffing algorithm that
         // visibility determination uses to work, so do that now.
         for visible_entities in visible_entities.entities.values_mut() {
-            order_visible(visible_entities, &mut scratch);
+            order.sort(visible_entities);
         }
     }
     nvf_pass::add_time(nvf_pass.as_deref_mut(), started, |stats| &mut stats.check_ns);
@@ -1297,50 +1246,6 @@ mod test {
                         assert_eq!(camera_accepts_box(&frustum, &aabb, &t), previous);
                     }
                 }
-            }
-        }
-    }
-
-
-    #[test]
-    fn camera_order_matches_entity_ord_with_recycled_and_wide_ids() {
-        use bevy_ecs::entity::{EntityGeneration, EntityIndex};
-        let mut scratch = Vec::new();
-        let mut state = 0x8765_0123u32;
-        for n in [0, 1, 767, 768, 4097, 12_999, 65_535, 65_536] {
-            for (max_index, max_generation) in [
-                (65535, 0),
-                (65535, 63),
-                (65535, 71),
-                (131071, 11),
-                (65535, u32::MAX),
-            ] {
-                let mut list = Vec::new();
-                for i in 0..n {
-                    state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-                    let index = EntityIndex::from_raw_u32((state >> 7) & max_index).unwrap();
-                    let generation = if max_generation == u32::MAX {
-                        state
-                    } else {
-                        (state >> 12) % (max_generation + 1)
-                    };
-                    let entity = Entity::from_index_and_generation(
-                        index,
-                        EntityGeneration::from_bits(generation),
-                    );
-                    if i > 0 && i % 29 == 0 {
-                        list.push(list[i - 1]);
-                    } else {
-                        list.push(entity);
-                    }
-                }
-                let mut expected = list.clone();
-                expected.sort_unstable();
-                order_visible(&mut list, &mut scratch);
-                assert_eq!(list, expected);
-                list.reverse();
-                order_visible(&mut list, &mut scratch);
-                assert_eq!(list, expected);
             }
         }
     }
