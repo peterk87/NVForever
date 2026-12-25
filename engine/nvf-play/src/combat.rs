@@ -2952,8 +2952,9 @@ impl Plugin for CombatPlugin {
             .add_systems(Startup, init_combat)
             .add_systems(Update, sync_localized_dt_dr.before(PlaySet::Input).run_if(resource_exists::<Combat>))
             // Before Activation, so the hits see what the console, a load or the last frame's
-            // scripts set; after Scripts, so the menus show this frame's.
-            .add_systems(Update, script_armor_stats::sync.after(PlaySet::Physics).before(PlaySet::Activation).run_if(resource_exists::<Combat>))
+            // scripts set, and before the menus' tiles are written from the same table (every
+            // one after `TilesWriteSet`); after Scripts, so the menus show this frame's.
+            .add_systems(Update, script_armor_stats::sync.after(PlaySet::Physics).after(ShotsLeaveSpace).before(crate::tiles::TilesWriteSet).before(PlaySet::Activation).run_if(resource_exists::<Combat>))
             .add_systems(Update, script_armor_stats::sync.after(PlaySet::Scripts).before(PlaySet::Ui).run_if(resource_exists::<Combat>))
             .add_systems(
                 Update,
