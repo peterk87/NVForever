@@ -30,6 +30,8 @@ pub mod pick;
 pub mod see_through;
 pub mod touch;
 #[cfg(test)]
+mod reach_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 
 use fnv_util::words::{tr, trf};
@@ -39,6 +41,9 @@ use crate::sim::SimState;
 use crate::visual_root_cache::VisualRootCache;
 use crate::loading::TravelRequest;
 use crate::{space, OpenContainer, PlaySet, PlayState, PlayWorld, RefChanged, RefVisual, Travel};
+use bevy::camera::primitives::Aabb;
+use bevy::camera::visibility::{nvf_radius_sq, NvfStill, NvfTicks, NvfVisibilityPass};
+use bevy::math::{Affine3A, Vec3A};
 use bevy::prelude::*;
 use fnv_phys::{layers, Filter, Owner};
 use fnv_sim::forms::{BaseData, ItemKind};
@@ -46,7 +51,7 @@ use fnv_sim::world::Outcome;
 use fnv_sim::FormId;
 use outcome::{Action, Effect};
 use pick::{Pick, RayHit, Source, REACH};
-use std::collections::HashMap;
+use bevy::platform::collections::HashMap;
 
 pub struct ActivatePlugin;
 
@@ -309,7 +314,7 @@ pub(crate) fn find_target(
     mut phys: Option<ResMut<PhysState>>,
     mut sim: ResMut<SimState>,
     play: Res<PlayWorld>,
-    visuals: crate::PickVisuals,
+    (visuals, still): (Boxes, Option<Res<NvfVisibilityPass>>),
     mut target: ResMut<Target>,
     mut script: Option<ResMut<crate::script::ScriptState>>,
     control: Option<Res<crate::control::PlayerControl>>,
@@ -331,7 +336,7 @@ pub(crate) fn find_target(
     let crosshair = control.as_deref().and_then(|c| c.crosshair);
     let (eye, dir) = crate::control::Crosshair::ray(crosshair.as_ref(), player.eye(), player.look_dir());
     let mut picker=TargetPicker {phys:phys.as_deref_mut(),sim:&mut sim,play:&play,
-        visuals:&visuals,script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),p2b_hooks:p2b_hooks.as_deref_mut()};
+        visuals:&visuals,still:still.as_deref(),script:script.as_deref_mut(),talkers:&mut talkers,parts:parts.as_deref(),combat:combat.as_deref(),talk:talk.as_deref(),bindings:Some(&*input.bindings),here:place.here(),p2b_hooks:p2b_hooks.as_deref_mut()};
     let (mut new, note)=picker.at(eye,dir,true);
     if let Some(touch)=touch.as_deref_mut() {
         if let Some(point)=touch.point() {
@@ -451,9 +456,61 @@ pub(crate) fn find_target(
     }
 }
 
+/// [`crate::PickVisuals`], and whether they moved.
+type Boxes<'w, 's> = Query<'w, 's, (Entity, &'static RefVisual, Ref<'static, Aabb>, Ref<'static, GlobalTransform>, &'static InheritedVisibility), Without<crate::DrawOnly>>;
+
+/// Calls `each` for every one of `visuals` that is shown and whose box's bounding sphere
+/// (`pick::bounding_sphere`) is within `REACH` of `eye`. Where the visibility pass knows
+/// sixteen neighbours that stood still since, their distance is asked for once.
+fn boxes_in_reach(visuals: &Boxes, still: Option<&NvfVisibilityPass>, eye: Vec3A, mut each: impl FnMut(&RefVisual, &Aabb, &Affine3A)) {
+    let mut one = |r: &RefVisual, aabb: &Aabb, gt: &GlobalTransform| {
+        let t = gt.affine();
+        // Tested on squared lengths without a square root.
+        let d2 = (t.transform_point3a(aabb.center) - eye).length_squared();
+        let rem = d2 - REACH * REACH;
+        if rem > 0.0 {
+            let sr_sq = nvf_radius_sq(&t, aabb.half_extents);
+            let rem = rem - sr_sq;
+            if rem > 0.0 && rem * rem > 4.0 * REACH * REACH * sr_sq {
+                return;
+            }
+        }
+        each(r, aabb, &t);
+    };
+    let Some(tables) = still.and_then(|_| visuals.contiguous_iter().ok()) else {
+        for (_, r, aabb, gt, _) in visuals.iter().filter(|(.., v)| v.get()) {
+            one(r, &aabb, &gt);
+        }
+        return;
+    };
+    for (entities, refs, boxes, places, shown) in tables {
+        let known = still.and_then(|still| still.still(entities));
+        let (ticks, now) = ([NvfTicks::of(&places), NvfTicks::of(&boxes)], places.this_run_tick());
+        for first in (0..entities.len()).step_by(NvfStill::TOGETHER) {
+            let rows = first..(first + NvfStill::TOGETHER).min(entities.len());
+            // A bit for each row that may be in reach.
+            let mut near = (1_u32 << rows.len()) - 1;
+            if let Some(around) = known.as_ref().and_then(|known| known.around(first, &entities[rows], &ticks, now)) {
+                let away = ((eye - around.center).abs() - around.half).max(Vec3A::ZERO).length();
+                if away > REACH + around.largest_radius_sq.sqrt() + around.unsure(eye.abs().element_sum() + REACH) {
+                    continue;
+                }
+                near &= !around.beyond(eye, REACH);
+            }
+            while near != 0 {
+                let row = first + near.trailing_zeros() as usize;
+                near &= near - 1;
+                if shown[row].get() {
+                    one(&refs[row], &boxes[row], &places[row]);
+                }
+            }
+        }
+    }
+}
+
 struct TargetPicker<'a,'w,'s>{
     phys:Option<&'a mut PhysState>,sim:&'a mut SimState,play:&'a PlayWorld,
-    visuals:&'a crate::PickVisuals<'w,'s>,script:Option<&'a mut crate::script::ScriptState>,
+    visuals:&'a Boxes<'w,'s>,still:Option<&'a NvfVisibilityPass>,script:Option<&'a mut crate::script::ScriptState>,
     talkers:&'a mut HashMap<u32,(bool,f64)>,parts:Option<&'a crate::hitvol::ActorParts>,
     combat:Option<&'a crate::combat::Combat>,
     talk:Option<&'a crate::coop_talk::TalkGuard>,
@@ -547,34 +604,19 @@ impl TargetPicker<'_,'_,'_>{
     // [design, #5771] While a seamless door holds a second place live only the current
     // place's boxes count ([`PickPlace`]); the collision rays above meet only its world.
     let place = here.map(|here| InPlace { here, sim: &*sim });
-    // Out of reach: the box's bounding sphere (`pick::bounding_sphere`) is further than
-    // REACH, tested on squared lengths without a square root.
-    let o_a = bevy::math::Vec3A::from(o);
-    let reach_sq = REACH * REACH;
-    let bounds = visuals.iter().filter(|(_, _, _, v)| v.get()).filter_map(|(r, aabb, gt, _)| {
-        let t = gt.affine();
-        let sc = t.transform_point3a(aabb.center);
-        let d2 = (sc - o_a).length_squared();
-        if d2 > reach_sq {
-            let m = t.matrix3;
-            let scale_sq = m.x_axis.length_squared().max(m.y_axis.length_squared()).max(m.z_axis.length_squared());
-            let sr_sq = aabb.half_extents.length_squared() * scale_sq;
-            let rem = d2 - reach_sq - sr_sq;
-            if rem > 0.0 && rem * rem > 4.0 * reach_sq * sr_sq {
-                return None;
-            }
-        }
+    let mut bounds: Vec<pick::BoxSpan> = Vec::new();
+    boxes_in_reach(visuals, self.still, o.into(), |r, aabb, t| {
         // The same place filter as before, after the cheap reach test. With a
         // second place staged, avoid looking up each distant mesh's cell.
         if place.is_some_and(|p| !p.holds(r.0)) {
-            return None;
+            return;
         }
         let (c, h) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
-        let (entry, exit) = pick::ray_box_span(o, d, &t, c, h)?;
-        Some((r.0, entry, exit))
+        if let Some((entry, exit)) = pick::ray_box_span(o, d, t, c, h) {
+            // An actor's box is rough (`pick::choose_precise_first`, #3125).
+            bounds.push((r.0, entry, exit, sim.is_actor(r.0)));
+        }
     });
-    // An actor's box is rough (`pick::choose_precise_first`, #3125).
-    let bounds: Vec<pick::BoxSpan> = bounds.map(|(id, entry, exit)| (id, entry, exit, sim.is_actor(id))).collect();
     // The crosshair reference and its prompt preview, published (OnCrosshairOff/On run)
     // only once the prompt's target is known below, so a handler's
     // GetIsActivationPromptShown answers for this frame's target, not the last frame's
@@ -643,14 +685,14 @@ impl TargetPicker<'_,'_,'_>{
     // The containers among the boxes give way to what lies inside them (#3351), activators
     // to an item lying in their box (the note on a radio, #3937), nothing else
     // (`pick::choose_inside`).
-    let of_kind = |kind: fn(&BaseData) -> bool| -> std::collections::HashSet<u32> {
+    let of_kind = |kind: fn(&BaseData) -> bool| -> bevy::platform::collections::HashSet<u32> {
         bounds.iter().map(|b| b.0).chain(hit.and_then(|h| h.form_id)).filter(|&id| sim.base_of(id).and_then(|b| sim.world.activation_base(b)).is_some_and(|f| kind(&f.data))).collect()
     };
     let containers = of_kind(|d| matches!(d, BaseData::Container(_)));
     let activators = of_kind(|d| matches!(d, BaseData::Activator));
     let items = of_kind(|d| matches!(d, BaseData::Item(_)));
     let yields = |outer: u32, inner: u32| containers.contains(&outer) || (activators.contains(&outer) && items.contains(&inner));
-    let beds: std::collections::HashSet<u32> = match script.as_deref().and_then(|s| s.rt.as_ref()) {
+    let beds: bevy::platform::collections::HashSet<u32> = match script.as_deref().and_then(|s| s.rt.as_ref()) {
         Some(rt) if furniture_seen => {
             let bed = |id: u32| sim.base_of(id).and_then(|b| rt.game.data.furniture.get(&b)).is_some_and(|f| f & fnv_game::package::furniture::SLEEP != 0);
             bounds.iter().map(|b| b.0).filter(|&id| bed(id)).collect()
@@ -769,8 +811,8 @@ impl TargetPicker<'_,'_,'_>{
         }
         visuals
             .iter()
-            .filter(|(r, _, _, v)| r.0 == actor && v.get())
-            .filter_map(|(_, aabb, gt, _)| pick::box_distance(o, &gt.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)))
+            .filter(|(_, r, _, _, v)| r.0 == actor && v.get())
+            .filter_map(|(_, _, aabb, gt, _)| pick::box_distance(o, &gt.affine(), Vec3::from(aabb.center), Vec3::from(aabb.half_extents)))
             .reduce(f32::min)
     };
     let picked = pick::to_occupant(picked, |id| sleepers.get(&id).and_then(|&a| Some((a, body_distance(a)?))), REACH, |id| describe_once(id).is_some());
