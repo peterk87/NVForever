@@ -2130,7 +2130,7 @@ impl ModelCtx<'_> {
         let mut share = self.cache.shared_geometry(&path);
         let asked = std::time::Instant::now();
         let (task, ticket) = crate::read_pool::spawn_at(priority, async move {
-            let m = prepare_into(&mut sink, &path, Asked { keep_cpu, swaps: &swaps, ..default() }, &mut share);
+            let m = prepare_into(&mut sink, &path, Asked { keep_cpu, first_person, swaps: &swaps, ..default() }, &mut share);
             crate::read_pool::record_ready(asked);
             (m, sink.out, share.drawn)
         });

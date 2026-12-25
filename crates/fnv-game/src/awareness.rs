@@ -833,6 +833,13 @@ impl Default for AwarenessActors {
     }
 }
 
+/// The revision only tells copies apart: two with the same actors are equal.
+impl PartialEq for AwarenessActors {
+    fn eq(&self, other: &Self) -> bool {
+        self.map == other.map
+    }
+}
+
 impl std::ops::Deref for AwarenessActors {
     type Target = BTreeMap<FormId, Awareness>;
 

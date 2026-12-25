@@ -1,5 +1,6 @@
 use super::*;
 use fnv_game::data::GameData;
+use fnv_game::ext_state::nvse::InventoryOrder;
 use fnv_game::game::{Game, GameConfig};
 use fnv_esm::{LoadOrder, Schema};
 use fnv_script::FunctionTable;
