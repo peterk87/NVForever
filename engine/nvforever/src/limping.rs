@@ -60,7 +60,7 @@ pub const LEGS: [u16; 2] = [29, 30];
 /// Whether each actor another game simulates limps there (module notes); one not in it limps
 /// by this game's own limb conditions.
 #[derive(Resource, Default)]
-pub struct RemoteLimps(pub std::collections::HashMap<u32, bool>);
+pub struct RemoteLimps(pub bevy::platform::collections::HashMap<u32, bool>);
 
 /// How often the conditions are read, in seconds [design: a limb is crippled by a hit,
 /// and a quarter second is quick enough to see].
