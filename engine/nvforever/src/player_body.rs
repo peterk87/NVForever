@@ -2561,15 +2561,6 @@ impl PlayerBody {
         }
     }
 
-    /// Mutate one player rig node mapping in place (preserving the `Vec` allocation
-    /// address and length) to test `nif_mirror`'s rig-identity cache invalidation.
-    #[cfg(test)]
-    pub(crate) fn set_test_rig_node(&mut self, first_person: bool, index: usize, entity: Entity) {
-        let body = self.body.as_mut().expect("synthetic player body");
-        let r = if first_person { body.first.as_mut().expect("first-person rig") } else { &mut body.third };
-        r.animator.nodes[index] = entity;
-    }
-
     /// Build the actual player rigs through the owning resolver/asset path for
     /// dialogue-provider controls; no ready state or private worn vector is seeded.
     #[cfg(test)]

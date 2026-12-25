@@ -1282,9 +1282,9 @@ mod tests {
         let sfx = Sfx::new(forms);
 
         let mut warm = ImpactWarm::default();
-        queue_impact_set(&sfx, &mut *app.world_mut().resource_mut::<ShotFx>(), &mut warm.pending, set);
+        queue_impact_set(&sfx, &mut app.world_mut().resource_mut::<ShotFx>(), &mut warm.pending, set);
         // Same normalized path is queued once; queuing the same IPDS again adds nothing.
-        queue_impact_set(&sfx, &mut *app.world_mut().resource_mut::<ShotFx>(), &mut warm.pending, set);
+        queue_impact_set(&sfx, &mut app.world_mut().resource_mut::<ShotFx>(), &mut warm.pending, set);
         assert_eq!(warm.pending.len(), 2);
 
         // Nothing is submitted before the world streamer settles.

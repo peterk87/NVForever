@@ -824,7 +824,11 @@ impl AttackClips {
     /// Whether every one of `paths` is [`AttackClips::ready`] (all are asked, so all reads
     /// start at once).
     fn all_ready(&mut self, ctx: &mut ActorCtx, actor: u32, skeleton: &str, paths: &[String]) -> bool {
-        paths.iter().fold(true, |ready, p| self.ready(ctx, actor, skeleton, p) && ready)
+        let mut ready = true;
+        for p in paths {
+            ready &= self.ready(ctx, actor, skeleton, p);
+        }
+        ready
     }
 
     /// The first of `paths` (file names in `folder`) that loads, and the path it was read
@@ -958,7 +962,7 @@ fn start(
         // a later frame (at most `arm_ahead::MAX_WAIT`, then read here as before).
         if async_arm {
             let prefixes: Vec<&'static str> = mine.iter().map(|a| weapon_prefix(a.weapon)).collect();
-            let ready = clips_ready(clips, &mut ctx, ClipsAsked { id, skeleton: &rig.skeleton, skel: &skel, folder: &folder, hold, pose: &new_pose, mine: &mine, prefixes: &prefixes, weapon: w, prefix: weapon_prefix(w), times: &times, combat: combat.as_deref() });
+            let ready = clips_ready(clips, &mut ctx, ClipsAsked { id, skeleton: &rig.skeleton, skel: &skel, folder, hold, pose: new_pose, mine: &mine, prefixes: &prefixes, weapon: w, prefix: weapon_prefix(w), times: &times, combat: combat.as_deref() });
             if !ready {
                 let since = *clips.waiting_since.entry(id).or_insert(now);
                 if now - since < crate::arm_ahead::MAX_WAIT {
@@ -1077,7 +1081,7 @@ fn start(
             let creature = hold.is_none() && a.weapon.is_none() && facts.creature;
             let found = if creature {
                 // The creature's own attack clips, in turn.
-                let list = clips.creature.entry(folder.clone()).or_insert_with(|| creature_attack_names(&ctx.models.data.vfs, &folder)).clone();
+                let list = clips.creature.entry(folder.clone()).or_insert_with(|| creature_attack_names(&ctx.models.data.vfs, folder)).clone();
                 // A power attack plays its own clip; the others go in turn.
                 let k = clips.turn.entry(id).or_insert(0);
                 let n = list.len();

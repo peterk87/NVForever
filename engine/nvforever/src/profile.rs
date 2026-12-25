@@ -502,7 +502,7 @@ fn heavy_meshes(
             best = list;
         }
     }
-    best.sort_by(|a, b| b.1.cmp(&a.1));
+    best.sort_by_key(|a| std::cmp::Reverse(a.1));
         out.top = best;
     *HEAVY.lock().unwrap_or_else(|e| e.into_inner()) = Some(out);
 }
@@ -564,7 +564,7 @@ fn report_heavy(
         by_dist[b].1 += 1;
     }
     let mut kinds_list: Vec<_> = by_kind.into_iter().collect();
-    kinds_list.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    kinds_list.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
     let kl: Vec<String> = kinds_list.iter().map(|(k, (t, n))| format!("{k} {:.2} M tris in {n}", *t as f64 / 1e6)).collect();
     info!("profile heavy kinds: {}", kl.join(" | "));
     let dl: Vec<String> = ["<4k", "4k-16k", "16k-32k", "32k-64k", "64k-128k", ">128k"].iter().zip(by_dist).map(|(l, (t, n))| format!("{l} {:.2} M tris in {n}", t as f64 / 1e6)).collect();
@@ -606,12 +606,12 @@ fn report_heavy(
         }
     }
     let mut refs: Vec<_> = by_ref.into_iter().collect();
-    refs.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    refs.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
     let listed: Vec<String> = refs.iter().take(30).map(|(k, (t, n, d, p))| format!("{k} {t} tris in {n} meshes at {d:.0} ({p})")).collect();
     info!("profile heavy refs: {}", listed.join(" | "));
     info!("profile heavy meshes: {}", singles.join(" | "));
     let mut ml: Vec<_> = by_masked.into_iter().collect();
-    ml.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
+    ml.sort_by_key(|a| std::cmp::Reverse(a.1 .0));
     let ml: Vec<String> = ml.iter().take(15).map(|(k, (t, n))| format!("{k} {t} tris in {n}")).collect();
     info!("profile heavy masked: {}", ml.join(" | "));
 }

@@ -382,7 +382,7 @@ const GPU_EVERY: u32 = 3;
 
 /// Whether frame `frame` (counted by the gate) is one the row times.
 fn sampled(frame: u32, every: u32) -> bool {
-    every <= 1 || frame % every == 0
+    every <= 1 || frame.is_multiple_of(every)
 }
 
 /// What [`gate_recorder`] does with the recorder.

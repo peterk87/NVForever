@@ -2092,7 +2092,8 @@ mod tests {
         let mut turns = Vec::new();
         let e = Entity::PLACEHOLDER;
         type Ring = crate::full_detail::FullDetailRing;
-        let steps: [&dyn Fn(&mut crate::world::Streamer, &mut Ring); 12] = [
+        type Step<'a> = &'a dyn Fn(&mut crate::world::Streamer, &mut Ring);
+        let steps: [Step; 12] = [
             &|_, _| {},
             &|s, _| {
                 s.loaded.insert((0, 0), e);

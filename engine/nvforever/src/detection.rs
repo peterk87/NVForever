@@ -2075,9 +2075,9 @@ mod tests {
         let mut state = DetectionState::default();
         note_shot(&mut state, 7, 10.0);
         note_shot(&mut state, 7, 4.0);
-        for sub in 0..phases() {
-            assert_eq!(std::mem::take(&mut state.shots[sub]).get(&7), Some(&10.0));
-            assert!(state.shots[sub].is_empty());
+        for shots in &mut state.shots[..phases()] {
+            assert_eq!(std::mem::take(shots).get(&7), Some(&10.0));
+            assert!(shots.is_empty());
         }
     }
 

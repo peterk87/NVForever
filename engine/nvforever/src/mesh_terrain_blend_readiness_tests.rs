@@ -126,10 +126,7 @@ fn coverage_budget_resumes_across_two_revisions_of_one_atlas() {
     let mut blends = Assets::<NifBlendMaterial>::default();
     let mut handles = Vec::new();
     for mask in [1u32, 2] {
-        let mut surface = crate::terrain_surface::PublishedSurface::default();
-        surface.revision = u64::from(mask);
-        surface.coverage = mask;
-        let surface = Arc::new(surface);
+        let surface = Arc::new(crate::terrain_surface::PublishedSurface { revision: u64::from(mask), coverage: mask, ..Default::default() });
         variants.surfaces.insert(publication_key(&surface), (surface.clone(), None));
         for _ in 0..3 {
             let mut mat = enabled_material(&NifMaterial::default(), parse("24:status").unwrap(), &surface);
@@ -158,9 +155,7 @@ fn a_partial_coverage_walk_cannot_skip_a_return_to_the_old_mask() {
     let cache = SurfaceCache::default();
     let mut variants = Variants::default();
     let mut blends = Assets::<NifBlendMaterial>::default();
-    let mut surface = crate::terrain_surface::PublishedSurface::default();
-    surface.coverage = 3;
-    let surface = Arc::new(surface);
+    let surface = Arc::new(crate::terrain_surface::PublishedSurface { coverage: 3, ..Default::default() });
     let key = publication_key(&surface);
     let mut handles = Vec::new();
     for _ in 0..3 {

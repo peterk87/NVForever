@@ -366,6 +366,7 @@ mod tests {
     fn time_ten_settings_components() {
         #[derive(Component, ExtractComponent, Clone, Copy)]
         #[extract_app(RenderApp)]
+        #[allow(dead_code)] // only its size counts
         struct Settings<const N: usize>([Vec4; 6]);
 
         fn worlds(in_place: bool) -> App {
