@@ -1,11 +1,13 @@
 //! NVForever, less CPU work per pass and submission (engine/vendor/README.md): the off
-//! switches and the counters of the three changes, in one place.
+//! switches and the counters of the four changes, in one place.
 //!
 //! - [`BIND_ONCE`]: a render pass stores and checks a bind group once (`command/pass.rs`).
 //! - [`SKIP_EMPTY`]: no internal command buffer for transitions that turn out to be none
 //!   (`device/queue.rs`, `command/render.rs`).
 //! - [`SETTLED_TEXTURES`]: textures known to be ready for sampling are not walked
 //!   (`track/settled.rs`).
+//! - [`KEEP_TRACKERS`]: the tables that say what a pass or a command buffer uses are emptied
+//!   and used again, not filled anew each time (`track/pool.rs`).
 //!
 //! `NVF_LESS_CPU_STATS=1` logs what each saved, every five seconds, from the thread that
 //! submits. Without it nothing is counted.
@@ -73,6 +75,7 @@ pub static BIND_ONCE: Switch = Switch::new("NVF_WGPU_BIND_ONCE", true);
 pub static SKIP_EMPTY: Switch = Switch::new("NVF_SKIP_EMPTY", true);
 /// Read when a texture is created: a texture made while this is off never settles.
 pub static SETTLED_TEXTURES: Switch = Switch::new("NVF_WGPU_SETTLED_TEXTURES", true);
+pub static KEEP_TRACKERS: Switch = Switch::new("NVF_WGPU_KEEP_TRACKERS", true);
 
 /// Debug builds walk the settled textures all the same and assert that there was nothing to
 /// find. A measurement in such a build turns that off.
@@ -124,6 +127,10 @@ pub static TEXTURES_PUT_BACK: Counter = Counter::new();
 /// Times a settled texture stopped being settled.
 pub static TEXTURES_UNSETTLED: Counter = Counter::new();
 
+/// Trackers of command buffers and compute passes, and those of them used again.
+pub static TRACKERS: Counter = Counter::new();
+pub static TRACKERS_KEPT: Counter = Counter::new();
+
 /// Called at every submission; logs and restarts the sums every five seconds.
 pub(crate) fn log_stats() {
     #[cfg(feature = "std")]
@@ -171,12 +178,18 @@ pub(crate) fn log_stats() {
             TEXTURES_PUT_BACK.take(),
             TEXTURES_UNSETTLED.take(),
         );
+        log::info!(
+            target: TARGET,
+            "less cpu, kept trackers: {} for command buffers and compute passes, {} of them used again",
+            TRACKERS.take(),
+            TRACKERS_KEPT.take(),
+        );
     }
 }
 
 /// For the tests that compare what both ways tell the GPU (nvf-rtgi-live/tests/wgpu_less_cpu.rs):
-/// what the current thread's calls did to textures, by the texture's index in the trackers.
-/// Debug builds only.
+/// what the current thread's calls did to textures and buffers, by their indices in the
+/// trackers. Debug builds only.
 #[cfg(all(debug_assertions, feature = "std"))]
 pub mod record {
     use alloc::vec::Vec;
@@ -192,6 +205,12 @@ pub mod record {
             layers: Range<u32>,
             from: wgt::TextureUses,
             to: wgt::TextureUses,
+        },
+        /// A transition of a buffer, in the same places.
+        Buffer {
+            buffer: u32,
+            from: wgt::BufferUses,
+            to: wgt::BufferUses,
         },
         /// Uninitialised memory was cleared before a command buffer that reads it.
         Clear {

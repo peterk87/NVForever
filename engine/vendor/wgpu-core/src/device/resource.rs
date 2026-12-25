@@ -54,7 +54,10 @@ use crate::{
     resource_log,
     snatch::{SnatchGuard, SnatchLock, Snatchable},
     timestamp_normalization::TIMESTAMP_NORMALIZATION_BUFFER_USES,
-    track::{BindGroupStates, DeviceTracker, TrackerIndexAllocators, UsageScope, UsageScopePool},
+    track::{
+        BindGroupStates, DeviceTracker, TrackerIndexAllocators, TrackerPool, UsageScope,
+        UsageScopePool,
+    },
     validation::{self, check_color_attachment_count, PassthroughInterface, ShaderMetaData},
     weak_vec::WeakVec,
     FastHashMap, LabelHelpers, OnceCellOrLock,
@@ -274,6 +277,8 @@ pub struct Device {
     pub(crate) deferred_destroy: Mutex<Vec<DeferredDestroy>>,
     pub(crate) staging_pool: resource::StagingPool,
     pub(crate) usage_scopes: UsageScopePool,
+    /// NVForever kept trackers (track/pool.rs).
+    pub(crate) tracker_pool: Arc<TrackerPool>,
     pub(crate) indirect_validation: Option<crate::indirect_validation::IndirectValidation>,
     // Optional so that we can late-initialize this after the queue is created.
     pub(crate) timestamp_normalizer:
@@ -562,6 +567,7 @@ impl Device {
             deferred_destroy: Mutex::new(rank::DEVICE_DEFERRED_DESTROY, Vec::new()),
             staging_pool: resource::StagingPool::new(),
             usage_scopes: Mutex::new(rank::DEVICE_USAGE_SCOPES, Default::default()),
+            tracker_pool: Arc::new(TrackerPool::new()),
             timestamp_normalizer: OnceCellOrLock::new(),
             indirect_validation,
         })

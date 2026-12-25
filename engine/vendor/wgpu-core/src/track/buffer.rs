@@ -14,6 +14,7 @@ use wgt::{strict_assert, strict_assert_eq, BufferUses};
 
 use super::{PendingTransition, TrackerIndex};
 use crate::{
+    command::less_cpu,
     resource::{Buffer, Trackable},
     snatch::SnatchGuard,
     track::{
@@ -92,7 +93,11 @@ impl BufferUsageScope {
         self.metadata.tracker_assert_in_bounds(index);
     }
     pub fn clear(&mut self) {
-        self.state.clear();
+        if less_cpu::KEEP_TRACKERS.is_on() {
+            leave_behind(&mut self.state);
+        } else {
+            self.state.clear();
+        }
         self.metadata.clear();
     }
 
@@ -277,6 +282,13 @@ impl BufferUsageScope {
     }
 }
 
+/// NVForever kept trackers (track/pool.rs): nobody reads these states again. Debug builds make
+/// sure of it with one that is no buffer's.
+fn leave_behind(_states: &mut [BufferUses]) {
+    #[cfg(debug_assertions)]
+    _states.fill(BufferUses::all());
+}
+
 /// Stores all buffer state within a command buffer.
 pub(crate) struct BufferTracker {
     start: Vec<BufferUses>,
@@ -301,6 +313,14 @@ impl BufferTracker {
 
             ordered_uses_mask,
         }
+    }
+
+    /// NVForever kept trackers (track/pool.rs): as new, but as long as before.
+    pub(super) fn clear(&mut self) {
+        leave_behind(&mut self.start);
+        leave_behind(&mut self.end);
+        self.metadata.clear();
+        self.temp.clear();
     }
 
     fn tracker_assert_in_bounds(&self, index: usize) {

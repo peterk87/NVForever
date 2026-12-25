@@ -38,12 +38,8 @@ impl<T: Clone> ResourceMetadata<T> {
         // Only occupied slots can hold a resource. Empty them in index order,
         // keeping the cleared None slots for the next pooled usage scope.
         // remove() already clears the slot when it clears the corresponding bit.
-        if self.owned.all() {
-            self.resources.clear();
-        } else {
-            for index in iterate_bitvec_indices(&self.owned) {
-                self.resources[index] = None;
-            }
+        for index in iterate_bitvec_indices(&self.owned) {
+            self.resources[index] = None;
         }
         self.owned.fill(false);
     }

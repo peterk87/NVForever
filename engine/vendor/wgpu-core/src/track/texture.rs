@@ -276,7 +276,14 @@ impl TextureStateSet {
     }
 
     fn clear(&mut self) {
-        self.simple.clear();
+        if less_cpu::KEEP_TRACKERS.is_on() {
+            // NVForever kept trackers (track/pool.rs): nobody reads these states again. Debug
+            // builds make sure of it: there is no complex state to find.
+            #[cfg(debug_assertions)]
+            self.simple.fill(TextureUses::COMPLEX);
+        } else {
+            self.simple.clear();
+        }
         self.complex.clear();
     }
 
@@ -606,6 +613,17 @@ impl TextureTracker {
             left_out_indices: FastHashSet::default(),
             other_uses: FastHashSet::default(),
         }
+    }
+
+    /// NVForever kept trackers (track/pool.rs): as new, but as long as before.
+    pub(super) fn clear(&mut self) {
+        self.start_set.clear();
+        self.end_set.clear();
+        self.metadata.clear();
+        self.temp.clear();
+        self.left_out.clear();
+        self.left_out_indices.clear();
+        self.other_uses.clear();
     }
 
     /// NVForever settled textures: a render pass left out the settled textures of this bind

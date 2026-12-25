@@ -1,9 +1,10 @@
 //! The render passes and submissions of the vendored `wgpu-core` that do less work on the CPU
 //! (engine/vendor/README.md): a bind group stored and checked once per pass, no internal
-//! command buffer with nothing in it, and settled textures left out of the walks.
+//! command buffer with nothing in it, settled textures left out of the walks, and the tables
+//! of what a pass or a command buffer uses kept for the next one.
 //!
 //! Both ways run the same random command streams here, on wgpu's no-op backend, and every
-//! texture transition, every clear of uninitialised memory and every error must be the same.
+//! texture and buffer transition, every clear of uninitialised memory and every error must be the same.
 //! With only the new way a model of the GPU's texture states follows the transitions, so that
 //! one that both ways lost would show as well. On a GPU both ways must draw the same picture.
 #![cfg(debug_assertions)]
@@ -28,16 +29,18 @@ struct Ways {
     bind_once: bool,
     skip_empty: bool,
     settled: bool,
+    kept: bool,
 }
 
-const OLD: Ways = Ways { bind_once: false, skip_empty: false, settled: false };
-const NEW: Ways = Ways { bind_once: true, skip_empty: true, settled: true };
+const OLD: Ways = Ways { bind_once: false, skip_empty: false, settled: false, kept: false };
+const NEW: Ways = Ways { bind_once: true, skip_empty: true, settled: true, kept: true };
 
 impl Ways {
     fn set(self) {
         less_cpu::BIND_ONCE.set(self.bind_once);
         less_cpu::SKIP_EMPTY.set(self.skip_empty);
         less_cpu::SETTLED_TEXTURES.set(self.settled);
+        less_cpu::KEEP_TRACKERS.set(self.kept);
     }
 }
 
@@ -60,6 +63,8 @@ struct Counts {
     left_out: usize,
     put_back: usize,
     unsettled: usize,
+    trackers: usize,
+    trackers_kept: usize,
 }
 
 /// The counts since the last call.
@@ -74,6 +79,8 @@ fn counts() -> Counts {
         left_out: less_cpu::TEXTURES_LEFT_OUT.take(),
         put_back: less_cpu::TEXTURES_PUT_BACK.take(),
         unsettled: less_cpu::TEXTURES_UNSETTLED.take(),
+        trackers: less_cpu::TRACKERS.take(),
+        trackers_kept: less_cpu::TRACKERS_KEPT.take(),
     }
 }
 
@@ -666,7 +673,18 @@ fn steps(events: &[Event]) -> Steps {
         match event {
             &Event::Transition { texture, ref mips, ref layers, from, to } => add(texture, mips, layers, &|| Step::Transition(from, to)),
             Event::Clear { texture, mips, layers } => add(*texture, mips, layers, &|| Step::Clear),
-            Event::CommandBuffer | Event::Destroy { .. } => {}
+            Event::Buffer { .. } | Event::CommandBuffer | Event::Destroy { .. } => {}
+        }
+    }
+    steps
+}
+
+/// The transitions of each buffer, in order.
+fn buffer_steps(events: &[Event]) -> BTreeMap<u32, Vec<(wgpu::BufferUses, wgpu::BufferUses)>> {
+    let mut steps = BTreeMap::<_, Vec<_>>::new();
+    for event in events {
+        if let &Event::Buffer { buffer, from, to } = event {
+            steps.entry(buffer).or_default().push((from, to));
         }
     }
     steps
@@ -674,10 +692,11 @@ fn steps(events: &[Event]) -> Steps {
 
 // ---- the tests -----------------------------------------------------------------------------
 
-const EACH: [Ways; 4] = [
+const EACH: [Ways; 5] = [
     Ways { bind_once: true, ..OLD },
     Ways { skip_empty: true, ..OLD },
     Ways { settled: true, ..OLD },
+    Ways { kept: true, ..OLD },
     NEW,
 ];
 
@@ -687,11 +706,12 @@ fn random_streams_do_the_same_to_every_texture() {
     let _alone = alone();
     let mut sum = Counts::default();
     let mut errors = 0;
+    let mut buffers = 0;
     for seed in 0..60 {
         let stream = stream(seed, 160, seed % 3 != 0);
         let old = run(&stream, OLD, false).unwrap();
         let before = counts();
-        assert_eq!((before.left_out, before.binds_saved, before.transits_saved), (0, 0, 0));
+        assert_eq!((before.left_out, before.binds_saved, before.transits_saved, before.trackers_kept), (0, 0, 0, 0));
         errors += old.outcomes.iter().filter(|o| !o.errors.is_empty()).count();
         for ways in EACH {
             let new = run(&stream, ways, false).unwrap();
@@ -705,19 +725,24 @@ fn random_streams_do_the_same_to_every_texture() {
                 sum.walked += c.walked;
                 sum.put_back += c.put_back;
                 sum.unsettled += c.unsettled;
+                sum.trackers += c.trackers;
+                sum.trackers_kept += c.trackers_kept;
             }
             for (i, (old, new)) in old.outcomes.iter().zip(&new.outcomes).enumerate() {
                 let context = || format!("seed {seed}, {ways:?}, operation {i}: {:?}", stream.ops[i]);
                 assert_eq!(old.errors, new.errors, "{}", context());
                 assert_eq!(steps(&old.events), steps(&new.events), "{}", context());
+                buffers += buffer_steps(&old.events).values().map(Vec::len).sum::<usize>();
+                assert_eq!(buffer_steps(&old.events), buffer_steps(&new.events), "{}", context());
             }
         }
     }
-    println!("{errors} operations failed as they should; {sum:?}");
+    println!("{errors} operations failed as they should; {buffers} transitions of buffers; {sum:?}");
     // The streams go through what they are for.
     assert!(errors > 50, "{errors}");
     assert!(sum.binds_saved > 1000 && sum.walks_saved > 500 && sum.transits_saved > 500, "{sum:?}");
     assert!(sum.left_out > 10_000 && sum.walked > 1000 && sum.put_back > 100 && sum.unsettled > 1000, "{sum:?}");
+    assert!(buffers > 1000 && sum.trackers_kept * 10 > sum.trackers * 9, "{buffers}, {sum:?}");
 }
 
 /// The states of the textures, followed from the transitions alone: each starts from the state

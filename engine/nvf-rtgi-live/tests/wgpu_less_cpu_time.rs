@@ -158,16 +158,19 @@ fn time_passes_with_many_textures() {
     println!("{PASSES} passes, {BINDS} binds and draws each, {GROUPS} groups of {PER_GROUP} textures; medians of a frame");
     for (real, streaming) in [(false, false), (false, true), (true, false), (true, true)] {
         println!("{}, {}:", if real { "GPU" } else { "no-op backend" }, if streaming { "a new texture and group each frame" } else { "nothing changes" });
-        for (name, once, skip, settled) in [
-            ("before", false, false, false),
-            ("bind groups once per pass", true, false, false),
-            ("and no empty command buffers", true, true, false),
-            ("and settled textures", true, true, true),
-            ("before, again", false, false, false),
+        for (name, once, skip, settled, kept) in [
+            ("before", false, false, false, false),
+            ("bind groups once per pass", true, false, false, false),
+            ("and no empty command buffers", true, true, false, false),
+            ("and settled textures", true, true, true, false),
+            ("and kept trackers", true, true, true, true),
+            ("without them, again", true, true, true, false),
+            ("before, again", false, false, false, false),
         ] {
             less_cpu::BIND_ONCE.set(once);
             less_cpu::SKIP_EMPTY.set(skip);
             less_cpu::SETTLED_TEXTURES.set(settled);
+            less_cpu::KEEP_TRACKERS.set(kept);
             match time(real, streaming) {
                 Some([finish, submit]) => println!("  {name}: record {finish:?}, submit {submit:?}"),
                 None => println!("  no GPU"),

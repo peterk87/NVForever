@@ -2497,6 +2497,15 @@ and submission barriers until a copy, write, new view or destruction
 Debug builds assert that the skipped walk finds nothing. Tests:
 `nvf-rtgi-live/tests/wgpu_less_cpu.rs`, `nvf-assets/tests/empty_shadow_views.rs`.
 
+**Kept trackers** (2026-12-24, `track/pool.rs`, `NVF_WGPU_KEEP_TRACKERS`). The tables of what a
+pass or a command buffer uses are as long as the device has buffers and textures. Upstream makes
+and fills new ones for every command buffer and compute pass, and refills a pass's states each
+time its scope leaves the pool: 170,000 texture states and 53,000 references a frame
+[observed: counters of an instrumented build, 33,016 frames in 14 places]. Here an emptied table
+keeps its length and its old states, which upstream's own rule makes unreadable: a state counts
+only while its resource's bit is set, and the first use writes it. Debug builds leave states
+behind that fail when read. Test: as above, buffers included.
+
 **One state too many** (2026-12-23), `merge` in `src/track/texture.rs`: when a pass samples a
 whole texture and then a part of it, upstream leaves the `UNKNOWN` bit in the state of the rest,
 so the rest is put into `RESOURCE | UNKNOWN`, which `wgpu-hal` maps to another image layout than

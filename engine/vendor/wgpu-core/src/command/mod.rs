@@ -936,7 +936,8 @@ impl CommandEncoder {
                         api: EncodingApi::Undecided,
                         label: label.to_string(),
                     },
-                    trackers: Tracker::new(
+                    trackers: Tracker::new_pooled(
+                        &device.tracker_pool,
                         device.ordered_buffer_usages,
                         device.ordered_texture_usages,
                     ),

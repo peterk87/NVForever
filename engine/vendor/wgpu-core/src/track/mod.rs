@@ -98,6 +98,7 @@ Device <- CommandBuffer = insert(device.start, device.end, buffer.start, buffer.
 mod blas;
 mod buffer;
 mod metadata;
+mod pool;
 mod query_set;
 mod range;
 pub(crate) mod settled;
@@ -125,6 +126,7 @@ pub(crate) use buffer::{
     BufferBindGroupState, BufferTracker, BufferUsageScope, DeviceBufferTracker,
 };
 use metadata::{ResourceMetadata, ResourceMetadataProvider};
+pub(crate) use pool::TrackerPool;
 pub(crate) use stateless::StatelessTracker;
 pub(crate) use texture::{
     DeviceTextureTracker, TextureTracker, TextureTrackerSetSingle, TextureUsageScope,
@@ -277,6 +279,13 @@ impl PendingTransition<wgt::BufferUses> {
         buf: &'a resource::Buffer,
         snatch_guard: &'a SnatchGuard<'a>,
     ) -> hal::BufferBarrier<'a, dyn hal::DynBuffer> {
+        #[cfg(all(debug_assertions, feature = "std"))]
+        command::less_cpu::record::add(|| command::less_cpu::record::Event::Buffer {
+            buffer: self.id,
+            from: self.usage.from,
+            to: self.usage.to,
+        });
+
         let buffer = buf.raw(snatch_guard).expect("Buffer is destroyed");
         hal::BufferBarrier {
             buffer,
@@ -685,14 +694,59 @@ pub(crate) struct Tracker {
     pub render_pipelines: StatelessTracker<pipeline::RenderPipeline>,
     pub bundles: StatelessTracker<command::RenderBundle>,
     pub query_sets: QuerySetTracker,
+
+    /// NVForever kept trackers (track/pool.rs): where `buffers` and `textures` go in the end.
+    pool: Option<Arc<TrackerPool>>,
+}
+
+/// NVForever kept trackers (track/pool.rs).
+impl Drop for Tracker {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            // The references go before the pool is locked: the last one of a resource destroys it.
+            self.buffers.clear();
+            self.textures.clear();
+            pool.put(
+                mem::replace(
+                    &mut self.buffers,
+                    BufferTracker::new(wgt::BufferUses::empty()),
+                ),
+                mem::replace(
+                    &mut self.textures,
+                    TextureTracker::new(wgt::TextureUses::empty()),
+                ),
+            );
+        }
+    }
 }
 
 impl Tracker {
+    /// NVForever kept trackers (track/pool.rs): an empty tracker for a command buffer or a
+    /// compute pass of the device with this pool, whose ordered usages are always the same.
+    pub fn new_pooled(
+        pool: &Arc<TrackerPool>,
+        ordered_buffer_usages: wgt::BufferUses,
+        ordered_texture_usages: wgt::TextureUses,
+    ) -> Self {
+        let mut new = Self::new(ordered_buffer_usages, ordered_texture_usages);
+        command::less_cpu::TRACKERS.add(1);
+        if command::less_cpu::KEEP_TRACKERS.is_on() {
+            if let Some((buffers, textures)) = pool.take() {
+                command::less_cpu::TRACKERS_KEPT.add(1);
+                new.buffers = buffers;
+                new.textures = textures;
+            }
+            new.pool = Some(pool.clone());
+        }
+        new
+    }
+
     pub fn new(
         ordered_buffer_usages: wgt::BufferUses,
         ordered_texture_usages: wgt::TextureUses,
     ) -> Self {
         Self {
+            pool: None,
             buffers: BufferTracker::new(ordered_buffer_usages),
             textures: TextureTracker::new(ordered_texture_usages),
             blas_s: BlasTracker::new(),
