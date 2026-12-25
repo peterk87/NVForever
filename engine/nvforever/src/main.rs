@@ -1619,6 +1619,10 @@ fn task_pools(placed: Option<usize>) -> TaskPoolPlugin {
         task_pool_options.async_compute.max_threads = n;
         info!("test aid NVF_PLAY_TEST_ASYNC_THREADS: {n}");
     }
+    // Nobody waits within a frame for what these two do (`nvf_assets::give_way`).
+    for pool in [&mut task_pool_options.io, &mut task_pool_options.async_compute] {
+        pool.on_thread_spawn = Some(std::sync::Arc::new(nvf_assets::give_way));
+    }
     TaskPoolPlugin { task_pool_options }
 }
 

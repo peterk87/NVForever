@@ -1425,6 +1425,7 @@ fn start_writer(w: &mut SaveWrites, batch: Vec<Unwritten>, shot: Option<Shot>) {
     // race on the same path or `.bak` file, without blocking the main thread.
     let prior: Vec<_> = w.threads.drain(..).filter(|t| !t.is_finished()).collect();
     w.threads.push(std::thread::spawn(move || {
+        nvf_assets::give_way();
         for prev in prior {
             let _ = prev.join();
         }

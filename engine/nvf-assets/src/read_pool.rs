@@ -46,7 +46,7 @@ pub fn read_pool() -> &'static TaskPool {
         let aid = std::env::var("NVF_PLAY_TEST_READ_THREADS").ok();
         let threads = thread_count(aid.as_deref(), available_parallelism());
         bevy::log::info!("read pool threads: {threads}");
-        TaskPoolBuilder::new().num_threads(threads).thread_name("NVF Read Pool".to_string()).build()
+        TaskPoolBuilder::new().num_threads(threads).thread_name("NVF Read Pool".to_string()).on_thread_spawn(crate::give_way).build()
     })
 }
 

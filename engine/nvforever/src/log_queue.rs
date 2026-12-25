@@ -48,7 +48,10 @@ impl<W: Write + Send + 'static> Lines<W> {
 
     /// Queue `bytes` for the writer thread.
     pub fn push(&'static self, bytes: &[u8]) {
-        let threaded = *self.thread.get_or_init(|| std::thread::Builder::new().name(self.name.into()).spawn(move || self.run()).is_ok());
+        let threaded = *self.thread.get_or_init(|| std::thread::Builder::new().name(self.name.into()).spawn(move || {
+            nvf_assets::give_way();
+            self.run()
+        }).is_ok());
         let behind = {
             let mut pending = lock(&self.pending);
             pending.extend_from_slice(bytes);

@@ -809,6 +809,7 @@ fn save_when_quiet(gate: Option<Res<PipelineGate>>, mut disk: ResMut<DiskCache>)
     // Run disk serialization & ~96 MiB writes on a dedicated background thread rather than
     // `IoTaskPool` so asset/texture/sound streaming never queues behind cache flushes [design].
     let spawned = std::thread::Builder::new().name("nvf-pipeline-cache-save".into()).spawn(move || {
+        nvf_assets::give_way();
         // Cleared however the task ends, a panic included: else no save would run again.
         let _writing = ClearOnDrop(writing);
         // `get_data` is a driver call: not while the device is being switched (the gate

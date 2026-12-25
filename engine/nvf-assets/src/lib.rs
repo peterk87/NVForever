@@ -11,6 +11,7 @@ pub mod bone_overrides;
 pub mod camera_shot;
 pub mod data;
 pub mod env_map;
+mod give_way;
 pub mod guard;
 pub mod load_times;
 pub mod material_anim;
@@ -38,6 +39,7 @@ pub mod texture_namers;
 pub mod tone_input;
 
 pub use data::{ArchivePlugin, GameData};
+pub use give_way::give_way;
 pub use particles::{ParticleSystemDef, PreparedParticles};
 pub use model::{ModelCache, PreparedModel, PreparedShape};
 pub use nif_data::NifExtraData;
