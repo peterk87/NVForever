@@ -2151,6 +2151,8 @@ fn register_graphics_rows(app: &mut App, frame_generation: bool) {
     // Read once at the start like Authored materials; the row keeps the next start's choice
     // (gpu_occlusion.rs).
     crate::gpu_occlusion::add_row(app, GROUP_GRAPHICS);
+    // Lighter distant plants (far_plants.rs, #9713): read once at the start too.
+    crate::far_plants::add_row(app, GROUP_GRAPHICS);
     // The ray-traced lighting rows (#3009): read once at the start like Physical lighting, off in
     // every preset, greyed while the device refused their feature in this run (rt_settings.rs).
     crate::rt_settings::add_rows(app, GROUP_GRAPHICS);
@@ -5783,7 +5785,7 @@ mod benchmark_tests {
             }
         }
         marked.sort_unstable();
-        assert_eq!(marked, ["authored-materials", "authored-reflections", "occlusion-culling", "physical-pbr", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "screen-space-reflections", "smooth-terrain", "subsurface-scattering", "texture-size"]);
+        assert_eq!(marked, ["authored-materials", "authored-reflections", "far-plants", "occlusion-culling", "physical-pbr", "rt-bounce-light", "rt-bounce-light-outdoors", "rt-bounce-look", "rt-lamp-shadows", "screen-space-reflections", "smooth-terrain", "subsurface-scattering", "texture-size"]);
     }
 
     /// Only the rows a benchmark reads, and the Upscaler row's older key, reach the rows from

@@ -252,7 +252,7 @@ const fn effect(enhanced: [Cap; 5]) -> Entry {
 ///
 /// A row whose cost was measured cites it beside its line; the others say "unmeasured". The
 /// costs are each row against a fresh install's value, the rest of the picture unchanged.
-pub const TABLE: [(&str, Entry); 56] = [
+pub const TABLE: [(&str, Entry); 57] = [
     // Shadows.
     ("sun-shadows", Entry::Files),
     ("shadow-filter", Entry::Files),
@@ -369,6 +369,8 @@ pub const TABLE: [(&str, Entry); 56] = [
     // Saves GPU time where the GPU holds the frame and costs the processor some: no tier
     // changes it.
     ("occlusion-culling", Entry::AtMost(FREE)),
+    // Saves GPU time, off in both looks as it changes the picture: no tier changes it.
+    ("far-plants", Entry::AtMost(FREE)),
     ("smooth-terrain", Entry::Files),
     // 100 by default; higher limits cost GPU time, unmeasured.
     // Slice 2: 100 at most at Low, Medium and Steam Deck.

@@ -81,6 +81,30 @@ pub fn generate(tree: &Tree) -> Geometry {
     generate_with(tree, &angle_from_axis(tree))
 }
 
+/// The tree's wood for far away: the same branches as [`generate`] (the same centre
+/// lines, children and leaves) with half the sides around each (at least 3), every
+/// other ring along it (the first and last kept), and no wood on branches thinner at
+/// their base than `min_radius` (the tree's own units: twigs under a pixel far away)
+/// [design; the bark of about 420 desert shrubs was 3.5 million triangles].
+pub fn generate_coarse(tree: &Tree, min_radius: f32) -> Geometry {
+    generate_detail(tree, &angle_from_axis(tree), Detail { min_radius, ..Detail::COARSE })
+}
+
+/// How finely branches are tubed: sides around divided by `around_div` (at least 3) and
+/// one ring in `along_step` kept (the last always).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Detail {
+    around_div: usize,
+    along_step: usize,
+    /// Branches thinner than this at their base get no wood.
+    min_radius: f32,
+}
+
+impl Detail {
+    const FULL: Detail = Detail { around_div: 1, along_step: 1, min_radius: 0.0 };
+    const COARSE: Detail = Detail { around_div: 2, along_step: 2, min_radius: 0.0 };
+}
+
 /// Per level: whether its 6007 angle is measured from the parent's axis
 /// ([`springs_from_stub`]) rather than from the plane across the parent.
 pub fn angle_from_axis(tree: &Tree) -> Vec<bool> {
@@ -91,12 +115,16 @@ pub fn angle_from_axis(tree: &Tree) -> Vec<bool> {
 /// entries read from the plane): for the measuring aids of `crate::probe`, which hold the
 /// readings fixed while they edit other parameters.
 pub fn generate_with(tree: &Tree, from_axis: &[bool]) -> Geometry {
+    generate_detail(tree, from_axis, Detail::FULL)
+}
+
+fn generate_detail(tree: &Tree, from_axis: &[bool], detail: Detail) -> Geometry {
     let mut g = Geometry::default();
     let mut rng = Rng::new(tree.seed);
     let trunk = &tree.levels[0];
     let length = trunk.length().sample(0.0, rng.f()).max(1e-4);
     let radius = trunk.radius().sample(0.0, rng.f()).max(0.0);
-    let mut budget = Budget { branches: MAX_BRANCHES };
+    let mut budget = Budget { branches: MAX_BRANCHES, vertices: 0, detail };
     let at = Branch { li: 0, base: [0.0, 0.0, 0.0], dir: [0.0, 0.0, 1.0], length, radius };
     grow(tree, from_axis, at, &mut rng, &mut g, &mut budget);
     light_leaves(&mut g.leaves);
@@ -125,6 +153,10 @@ pub const MAX_BRANCHES: usize = 50_000;
 /// What is left of the whole tree's limits besides the geometry's own counts.
 struct Budget {
     branches: usize,
+    /// Branch vertices the full-detail tree has made so far (so a coarse tree stops
+    /// growing where the full one does).
+    vertices: usize,
+    detail: Detail,
 }
 
 /// Golden angle: successive children turn this far around their parent.
@@ -141,7 +173,7 @@ struct Branch {
 
 fn grow(tree: &Tree, from_axis: &[bool], b: Branch, rng: &mut Rng, g: &mut Geometry, budget: &mut Budget) {
     let Branch { li, base, dir, length, radius } = b;
-    if budget.branches == 0 || g.positions.len() >= MAX_VERTICES {
+    if budget.branches == 0 || budget.vertices >= MAX_VERTICES {
         return;
     }
     budget.branches -= 1;
@@ -161,7 +193,10 @@ fn grow(tree: &Tree, from_axis: &[bool], b: Branch, rng: &mut Rng, g: &mut Geome
         dirs.push(d);
     }
     if radius > 0.0 {
-        tube(lv, &pts, &dirs, radius, g);
+        budget.vertices += (segs + 1) * (lv.segments_around.clamp(3, 32) as usize + 1);
+        if radius >= budget.detail.min_radius {
+            tube(lv, &pts, &dirs, radius, g, budget.detail);
+        }
     }
 
     let child = li + 1;
@@ -212,17 +247,23 @@ fn grow(tree: &Tree, from_axis: &[bool], b: Branch, rng: &mut Rng, g: &mut Geome
 /// Rings of `segments_around` (at least 3) vertices at each centre-line point, radius
 /// tapered by the 6006 curve; quads between rings, wound counter-clockwise from outside.
 /// The bark texture repeats `texture_repeat` times around and along.
-fn tube(lv: &Level, pts: &[V], dirs: &[V], radius: f32, g: &mut Geometry) {
-    let sides = lv.segments_around.clamp(3, 32) as usize;
+fn tube(lv: &Level, pts: &[V], dirs: &[V], radius: f32, g: &mut Geometry, detail: Detail) {
+    let sides = (lv.segments_around.clamp(3, 32) as usize / detail.around_div).max(3);
     let first = g.positions.len() as u32;
     let [around, along] = lv.texture_repeat.map(|r| if r > 0.0 { r } else { 1.0 });
     let mut u = perpendicular(dirs[0]);
-    let segs = pts.len() - 1;
+    let full_segs = pts.len() - 1;
+    // The rings kept: every `along_step`th, and the last.
+    let kept: Vec<usize> = (0..=full_segs).filter(|&i| i % detail.along_step == 0 || i == full_segs).collect();
+    let segs = kept.len() - 1;
     for (i, (&p, &d)) in pts.iter().zip(dirs).enumerate() {
-        // Carry the frame along so the rings do not twist.
+        // Carry the frame along so the rings do not twist (over every ring, kept or not).
         u = norm(sub(u, scale(d, dot(u, d))));
+        if !kept.contains(&i) {
+            continue;
+        }
         let v = cross(d, u);
-        let s = i as f32 / segs as f32;
+        let s = i as f32 / full_segs as f32;
         let r = radius * lv.taper().y(s).max(0.0);
         for k in 0..=sides {
             let a = k as f32 / sides as f32 * std::f32::consts::TAU;

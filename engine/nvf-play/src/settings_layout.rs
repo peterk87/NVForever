@@ -573,6 +573,7 @@ mod shared_table_tests {
         ("terrain-parallax-contrast", "Graphics"),
         ("mesh-terrain-blend", "Graphics"),
         ("occlusion-culling", "Graphics"),
+        ("far-plants", "Graphics"),
         ("texture-size", "Graphics"),
         ("texture-streaming", "Graphics"),
         ("full-detail", "Graphics"),

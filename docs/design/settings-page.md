@@ -241,7 +241,8 @@ row), #3569's `difficulty-player-damage`, `difficulty-npc-damage` and `difficult
 (Gameplay › Game, under `difficulty`, greyed unless Custom), #3280's ten `flashlight-*`
 rows (Tweaks › Quality of Life › Flashlight), #3348's `hdr-output` (Display › Screen,
 after `resolution`: a list, so before the switch `borderless`), #3783's `occlusion-culling`
-(Detail and Distance, after `mesh-terrain-blend`; read at the next start), #3776's
+(Detail and Distance, after `mesh-terrain-blend`; read at the next start), #9713's
+`far-plants` (right after it; read at the next start), #3776's
 `decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #3780's
 `texture-size` (Detail and Distance, before `anisotropic`; read at the next start),
 `texture-streaming` (right after `texture-size`; a switch, read at the next start, on by
