@@ -2,7 +2,6 @@
 //! on it (#9648).
 
 use fnv_sim::form::FormMap;
-use fnv_sim::FormId;
 
 /// This file's session state (not saved).
 #[derive(Debug, Default)]
