@@ -992,6 +992,14 @@ pub struct LoadCtx<'a> {
     pub data: Option<&'a GameData>,
 }
 
+/// The model a created reference collides with, the one it is drawn with: a missing
+/// mod-combination model leaves the plain one (#6087).
+fn created_collision_model(ctx: &LoadCtx, s: &fnv_sim::world::RefState) -> Option<String> {
+    let original = ctx.sim.world.temporary_scene_base(s.base).map_or(s.base, |b| b.original);
+    let mods = ctx.data.map_or(s.extra.mods, |data| dropped::drawn_mods(ctx.d, original, s.extra.mods, |p| data.vfs.exists(p)));
+    dropped::created_model_path(ctx.d, &ctx.sim.world, s.base, mods)
+}
+
 /// Whether a placed reference is in the world now: not deleted in the plugins, and
 /// present for the simulation, whether or not it holds state for the reference (under an
 /// enable parent `World::is_enabled` ignores the reference's own Initially Disabled flag;
@@ -1807,6 +1815,27 @@ impl PhysState {
         Job { cell, refs, land, lands, surface: crate::smooth_terrain::spec(), poses: Vec::new(), scales: Vec::new(), models }
     }
 
+    /// The simulation's created references (dropped items) standing in `cell`, by FormID.
+    fn created_in(&self, ctx: &LoadCtx, cell: PhysCell) -> Vec<u32> {
+        let (space, world) = (self.space, self.worldspace);
+        ctx.sim
+            .world
+            .created()
+            // [local perf r19] The square first: every created reference of the save is asked for each
+            // cell put in, and nearly all stand elsewhere (the three tests only read).
+            .filter(|(_, s)| !matches!(cell, PhysCell::Exterior(x, y) if fnv_world::cell_of(s.pos[0], s.pos[1]) != (x, y)))
+            .filter(|(_, s)| dropped::present(s) && dropped::phys_cell(ctx.d.index, world, space, s) == Some(cell) && !fnv_game::ai::is_actor_base(ctx.sim.world.forms, s.base))
+            .map(|(id, _)| id.0)
+            .collect()
+    }
+
+    /// The models whose collision [`Self::add_created`] will ask for when `cell` goes in, each
+    /// once. They are read with the cell: on the main thread one took about 2 ms [observed
+    /// 2026-12-24, a trial build].
+    fn created_models(&self, ctx: &LoadCtx, cell: PhysCell) -> BTreeSet<String> {
+        self.created_in(ctx, cell).into_iter().filter_map(|id| ctx.sim.world.peek(FormId(id))).filter_map(|s| created_collision_model(ctx, s)).collect()
+    }
+
     fn source(&self, ctx: &LoadCtx) -> Source {
         Source { d: *ctx.d, data: ctx.data.cloned(), models: self.models.clone(), params: self.world.params }
     }
@@ -1821,7 +1850,16 @@ impl PhysState {
         }
         let src = self.source(ctx);
         let ground = self.ground.take(cell).or_else(|| self.arrivals.take(cell));
-        Box::new(move || prepare::guarded_cell(cell, || prepare::cell_with_ground(&src, &job, ground)))
+        let created = self.created_models(ctx, cell);
+        Box::new(move || {
+            if let Some(data) = &src.data {
+                for path in &created {
+                    // One that fails says so when its reference goes in.
+                    let _ = nvf_assets::guard::guarded(|| src.models.objects(data, path, &mut LoadTimes::default()));
+                }
+            }
+            prepare::guarded_cell(cell, || prepare::cell_with_ground(&src, &job, ground))
+        })
     }
 
     /// Load one cell now, on this thread: terrain, then its references' collision by
@@ -1899,18 +1937,7 @@ impl PhysState {
         }
         // Dropped items: the simulation's created references standing in this cell
         // (FormIDs above every placed one, so the order stays by FormID).
-        let (space, world) = (self.space, self.worldspace);
-        let created: Vec<u32> = ctx
-            .sim
-            .world
-            .created()
-            // [local perf r19] The square first: every created reference of the save is asked for each
-            // cell put in, and nearly all stand elsewhere (the three tests only read).
-            .filter(|(_, s)| !matches!(cell, PhysCell::Exterior(x, y) if fnv_world::cell_of(s.pos[0], s.pos[1]) != (x, y)))
-            .filter(|(_, s)| dropped::present(s) && dropped::phys_cell(d.index, world, space, s) == Some(cell) && !fnv_game::ai::is_actor_base(ctx.sim.world.forms, s.base))
-            .map(|(id, _)| id.0)
-            .collect();
-        for r in created {
+        for r in self.created_in(ctx, cell) {
             self.ref_cell.insert(r, cell);
             self.bump_ref_cell_or_created();
             with_collision += self.add_created(ctx, r) as usize;
@@ -2400,10 +2427,7 @@ impl PhysState {
             }
             return false;
         }
-        // The model it is drawn with: a missing mod-combination model leaves the plain one (#6087).
-        let original = ctx.sim.world.temporary_scene_base(s.base).map_or(s.base, |b| b.original);
-        let mods = ctx.data.map_or(s.extra.mods, |data| dropped::drawn_mods(ctx.d, original, s.extra.mods, |p| data.vfs.exists(p)));
-        let Some(path) = dropped::created_model_path(ctx.d, &ctx.sim.world, s.base, mods) else {
+        let Some(path) = created_collision_model(ctx, s) else {
             *counts.entry("created_no_model").or_default() += 1;
             return false;
         };

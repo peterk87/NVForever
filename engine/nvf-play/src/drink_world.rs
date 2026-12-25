@@ -469,6 +469,9 @@ fn ended(
     control.pov = at.pov;
     info!("drink world: {}: this player stands again; the view is {:?} again", at.bar.key, at.pov);
     w.at = None;
+    // The next contest counts its own frames without a screen: this system stands still
+    // between two contests (`at_a_bar`), so nothing else sets the count back.
+    *since = 0;
 }
 
 /// Whether the contest's end may go on now (the held body wake, the win shot let go):

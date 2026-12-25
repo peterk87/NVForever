@@ -513,9 +513,6 @@ pub struct PhysWorld {
     /// with none may [`PhysWorld::queries_without_new_characters`] leave the broad phase as
     /// it is (local perf round 7, `NVF_CHAR_ADD_NO_REFRESH`).
     pub(crate) bodies_other: bool,
-    /// Character shapes made so far, by their parameters' bits ([`crate::character`]): a
-    /// cone-bottomed one is a 48-point hull, made again for every character added before.
-    pub(crate) character_shapes: std::collections::HashMap<[u32; 6], SharedShape>,
     /// Bodies struck ([`PhysWorld::push_ref`], [`PhysWorld::push_dynamic`]) or moved by
     /// setting their position ([`PhysWorld::body_placed`]) since the last step (see
     /// [`PhysWorld::update_queries`]).
@@ -626,7 +623,6 @@ impl PhysWorld {
             refresh_stats: RefreshStats::default(),
             new_bodies: Vec::new(),
             bodies_other: false,
-            character_shapes: Default::default(),
             struck: Vec::new(),
             pending_sleep: Vec::new(),
             steps: 0,
@@ -2158,7 +2154,6 @@ impl PhysWorld {
             refresh_stats: self.refresh_stats,
             new_bodies: self.new_bodies.clone(),
             bodies_other: self.bodies_other,
-            character_shapes: self.character_shapes.clone(),
             struck: self.struck.clone(),
             pending_sleep: self.pending_sleep.clone(),
             steps: self.steps,

@@ -1357,15 +1357,17 @@ fn despawn_dying_up_to(commands: &mut Commands, dying: &mut Vec<Entity>, childre
             return true;
         }
         let kids = children.get(cell).map(|c| &c[..]).unwrap_or(&[]);
-        let n = kids.len().min(left);
-        for &k in &kids[..n] {
-            commands.entity(k).try_despawn();
-        }
-        left -= n;
-        if n == kids.len() {
+        // The rest of a cell goes with the cell: despawned one by one, each child was first
+        // taken out of the cell's list of children.
+        if kids.len() <= left {
+            left -= kids.len();
             commands.entity(cell).try_despawn();
             return false;
         }
+        for &k in &kids[..left] {
+            commands.entity(k).try_despawn();
+        }
+        left = 0;
         true
     });
 }

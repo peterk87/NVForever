@@ -646,23 +646,28 @@ fn capsule(p: &CharacterParams, k: f32) -> SharedShape {
 }
 
 impl PhysWorld {
-    /// [`capsule`] for `p`, made once per set of parameters while
+    /// [`capsule`] for `p`, made once per set of parameters and run while
     /// `NVF_CHAR_SHAPE_CACHE` is on (local perf round 7; the default): characters of a
-    /// height share one shape (an `Arc`).
-    fn character_shape(&mut self, p: &CharacterParams) -> SharedShape {
+    /// height share one shape (an `Arc`), in every world: a door's new world made the
+    /// player's 48-point hull again (0.8 ms of the crossing's frame, 2026-12-24).
+    fn character_shape(&self, p: &CharacterParams) -> SharedShape {
+        type Made = std::collections::HashMap<[u32; 6], SharedShape>;
+        static MADE: std::sync::LazyLock<std::sync::Mutex<Made>> = std::sync::LazyLock::new(Default::default);
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var("NVF_CHAR_SHAPE_CACHE").map_or(true, |v| v.trim() != "0")) {
             return capsule(p, self.k);
         }
         let key = [p.radius, p.bottom_flat, p.height, p.bottom_slope, self.k, 0.0].map(f32::to_bits);
-        if let Some(s) = self.character_shapes.get(&key) {
+        let made = || MADE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(s) = made().get(&key) {
             return s.clone();
         }
         let s = capsule(p, self.k);
-        if self.character_shapes.len() >= 256 {
-            self.character_shapes.clear();
+        let mut made = made();
+        if made.len() >= 256 {
+            made.clear();
         }
-        self.character_shapes.insert(key, s.clone());
+        made.insert(key, s.clone());
         s
     }
 }
