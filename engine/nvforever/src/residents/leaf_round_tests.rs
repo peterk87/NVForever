@@ -10,6 +10,7 @@ use fnv_nav::path::{DoorStop, Leg};
 use fnv_nav::record::{NavMeshRecord, Triangle};
 use fnv_nav::{Path, WalkEvent};
 use fnv_phys::RefPose;
+use fnv_sim::form::FormMap;
 use fnv_sim::FormId;
 use nvf_play::doors::DoorTiming;
 use nvf_play::phys::cells::{PhysCell, Space as PhysSpace};
@@ -109,7 +110,7 @@ fn yard(solid: &[Box3], gate: Option<Box3>, points: &[[f32; 3]], stop: Option<us
 impl Yard {
     fn frame(&mut self) -> Option<WalkEvent> {
         let (mut skip_until, mut hopped, mut barred, mut stats, mut coasting) = (HashMap::new(), HashMap::new(), HashMap::new(), [0; 6], HashMap::new());
-        let (held, searching, creatures, fighting) = (HashSet::new(), HashSet::new(), HashSet::new(), HashMap::new());
+        let (held, searching, creatures, fighting) = (HashSet::new(), HashSet::new(), HashSet::new(), FormMap::default());
         let mut mover = PhysMover {
             doors: &mut self.doors,
             phys: Some(&mut self.phys),

@@ -24,6 +24,7 @@ use bevy::render::view::{ExtractedView, RetainedViewEntity};
 use bevy::shader::ShaderDefVal;
 use nvf_assets::nif_material::{reads_rtgi_volume, BlendedCutouts, NifMaterial, NifSurface, NifSurfaceKey, RTGI_VOLUME_DEF};
 use nvf_assets::nif_surface_blend::HeightLayout;
+use std::collections::BTreeSet;
 use wgpu::naga;
 
 

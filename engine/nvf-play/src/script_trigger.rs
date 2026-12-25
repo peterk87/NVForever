@@ -485,9 +485,13 @@ fn fill_actor_capsules(rt: &mut Runtime, phys: &PhysState, player: Capsule, keep
                 });
                 ids.extend(list.iter().copied());
             }
-            let mut moved = Vec::new();
-            g.moved_in_cells(&g.loaded_cells, &mut moved);
-            ids.extend(moved.into_iter().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))));
+            // As in [`actors`]: whoever stands there now, with a script or without (#9861).
+            // `cell_or_base_rev` in the key moves when one of them comes or goes.
+            let mut here = Vec::new();
+            for &c in &g.loaded_cells {
+                g.world.changed_in_cell(c, &mut here);
+            }
+            ids.extend(here.into_iter().filter(|r| placed.get(*r).is_some_and(|p| is_actor(&p.sig))));
             rt.triggers.present_actors.clear();
             for r in ids {
                 if g.present(r) && g.cell_of(r).is_some_and(|c| g.loaded_cells.contains(&c)) {
