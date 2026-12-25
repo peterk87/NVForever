@@ -128,7 +128,7 @@ pub struct PlayerRigMaterials(pub(crate) HashMap<Entity, ActorMaterials>);
 /// doctors, whose models and Idle clip drive the same shapes, wore a new material in every
 /// frame.
 #[derive(Component)]
-struct ClipDriven;
+pub(crate) struct ClipDriven;
 
 struct Slot {
     /// Lower case, as `ShapeName`.
