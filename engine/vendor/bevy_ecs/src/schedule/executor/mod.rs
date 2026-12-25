@@ -1,5 +1,7 @@
 #[cfg(feature = "std")]
 mod multi_threaded;
+#[cfg(feature = "std")]
+mod nvf_ahead;
 mod single_threaded;
 
 use alloc::{boxed::Box, vec, vec::Vec};
@@ -261,7 +263,9 @@ mod __rust_begin_short_backtrace {
         world: UnsafeWorldCell,
     ) -> Result<(), RunSystemError> {
         // SAFETY: Upheld by caller
-        let result = unsafe { system.run_unsafe((), world) };
+        let result = crate::nvf_times::timed(system, |system| unsafe {
+            system.run_unsafe((), world)
+        });
         // Call `black_box` to prevent this frame from being tail-call optimized away
         black_box(());
         result
@@ -287,7 +291,7 @@ mod __rust_begin_short_backtrace {
         system: &mut ScheduleSystem,
         world: &mut World,
     ) -> Result<(), RunSystemError> {
-        let result = system.run((), world);
+        let result = crate::nvf_times::timed(system, |system| system.run((), world));
         // Call `black_box` to prevent this frame from being tail-call optimized away
         black_box(());
         result
@@ -298,6 +302,11 @@ mod __rust_begin_short_backtrace {
         system: &mut ScheduleSystem,
         world: &mut World,
     ) -> Result<(), RunSystemError> {
+        #[cfg(feature = "std")]
+        let result = crate::nvf_times::timed(system, |system| {
+            system.run_without_applying_deferred((), world)
+        });
+        #[cfg(not(feature = "std"))]
         let result = system.run_without_applying_deferred((), world);
         // Call `black_box` to prevent this frame from being tail-call optimized away
         black_box(());

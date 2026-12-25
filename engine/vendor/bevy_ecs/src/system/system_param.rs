@@ -257,6 +257,17 @@ pub unsafe trait SystemParam: Sized {
     )]
     fn apply(state: &mut Self::State, system_meta: &SystemMeta, world: &mut World) {}
 
+    /// NVForever: whether [`SystemParam::apply`] may do anything as things are. The
+    /// single-threaded executor asks right after the system has run, with its state at
+    /// hand, and leaves a system out of the next `ApplyDeferred` when none of its
+    /// parameters does: most systems that may queue commands queue none. A parameter that
+    /// is not known here always does.
+    #[doc(hidden)]
+    #[inline]
+    fn nvf_has_to_apply(_state: &mut Self::State) -> bool {
+        !Self::NVF_EMPTY_APPLY
+    }
+
     /// Queues any deferred mutations to be applied at the next [`ApplyDeferred`](crate::prelude::ApplyDeferred).
     #[inline]
     #[expect(
@@ -581,6 +592,8 @@ macro_rules! impl_param_set {
         // with any prior access, a panic will occur.
         unsafe impl<'_w, '_s, $($param: SystemParam,)*> SystemParam for ParamSet<'_w, '_s, ($($param,)*)>
         {
+            const NVF_EMPTY_APPLY: bool = <($($param,)*) as SystemParam>::NVF_EMPTY_APPLY;
+
             type State = ($($param::State,)*);
             type Item<'w, 's> = ParamSet<'w, 's, ($($param,)*)>;
 
@@ -618,6 +631,11 @@ macro_rules! impl_param_set {
                     $param::init_access($param, system_meta, &mut param_access, world);
                     system_access.extend(param_access);
                 )*
+            }
+
+            #[inline]
+            fn nvf_has_to_apply(state: &mut Self::State) -> bool {
+                <($($param,)*) as SystemParam>::nvf_has_to_apply(state)
             }
 
             fn apply(state: &mut Self::State, system_meta: &SystemMeta, world: &mut World) {
@@ -677,6 +695,27 @@ macro_rules! impl_param_set {
 
 all_tuples_enumerated!(impl_param_set, 1, 8, P, p);
 
+/// NVForever: the state of [`Res`] and [`ResMut`]: which resource, and where the world has the
+/// sparse set that holds it, once a lookup has been there.
+#[derive(Clone, Copy, Debug)]
+pub struct NvfResource {
+    id: u32,
+    pub(crate) set: u32,
+}
+
+impl NvfResource {
+    fn new(id: ComponentId) -> Self {
+        let id = u32::try_from(id.index()).expect("fewer components than that");
+        Self { id, set: u32::MAX }
+    }
+
+    /// The resource.
+    #[inline]
+    pub fn id(&self) -> ComponentId {
+        ComponentId::new(self.id as usize)
+    }
+}
+
 // SAFETY: Res only reads a single World resource
 unsafe impl<'a, T: Resource> ReadOnlySystemParam for Res<'a, T> {}
 
@@ -685,21 +724,21 @@ unsafe impl<'a, T: Resource> ReadOnlySystemParam for Res<'a, T> {}
 unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
     const NVF_EMPTY_APPLY: bool = true;
 
-    type State = ComponentId;
+    type State = NvfResource;
     type Item<'w, 's> = Res<'w, T>;
 
     fn init_state(world: &mut World) -> Self::State {
-        world.components_registrator().register_component::<T>()
+        NvfResource::new(world.components_registrator().register_component::<T>())
     }
 
     fn init_access(
-        &component_id: &Self::State,
+        resource: &Self::State,
         system_meta: &mut SystemMeta,
         system_access: &mut SystemAccess,
         world: &mut World,
     ) {
         let mut filter = FilteredAccess::default();
-        filter.add_read(component_id);
+        filter.add_read(resource.id());
         filter.and_with(IS_RESOURCE);
 
         if let Err(conflicts) = system_access.try_add(filter) {
@@ -714,13 +753,13 @@ unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
 
     #[inline]
     unsafe fn get_param<'w, 's>(
-        &mut component_id: &'s mut Self::State,
+        resource: &'s mut Self::State,
         system_meta: &SystemMeta,
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
     ) -> Result<Self::Item<'w, 's>, SystemParamValidationError> {
         // SAFETY: init_state registered T and init_access recorded its read.
-        let (ptr, ticks) = unsafe { world.nvf_param_with_ticks::<T>(component_id) }
+        let (ptr, ticks) = unsafe { world.nvf_param_with_ticks::<T>(resource) }
             .ok_or_else(|| SystemParamValidationError::invalid::<Self>("Resource does not exist"))?;
         Ok(Res {
             value: ptr.deref(),
@@ -740,21 +779,21 @@ unsafe impl<'a, T: Resource> SystemParam for Res<'a, T> {
 unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T> {
     const NVF_EMPTY_APPLY: bool = true;
 
-    type State = ComponentId;
+    type State = NvfResource;
     type Item<'w, 's> = ResMut<'w, T>;
 
     fn init_state(world: &mut World) -> Self::State {
-        world.components_registrator().register_component::<T>()
+        NvfResource::new(world.components_registrator().register_component::<T>())
     }
 
     fn init_access(
-        &component_id: &Self::State,
+        resource: &Self::State,
         system_meta: &mut SystemMeta,
         system_access: &mut SystemAccess,
         world: &mut World,
     ) {
         let mut filter = FilteredAccess::default();
-        filter.add_write(component_id);
+        filter.add_write(resource.id());
         filter.and_with(IS_RESOURCE);
 
         if let Err(conflicts) = system_access.try_add(filter) {
@@ -769,7 +808,7 @@ unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T>
 
     #[inline]
     unsafe fn get_param<'w, 's>(
-        &mut component_id: &'s mut Self::State,
+        resource: &'s mut Self::State,
         system_meta: &SystemMeta,
         world: UnsafeWorldCell<'w>,
         change_tick: Tick,
@@ -777,7 +816,7 @@ unsafe impl<'a, T: Resource<Mutability = Mutable>> SystemParam for ResMut<'a, T>
         world.assert_allows_mutable_access();
         // SAFETY: init_state registered T and init_access recorded its
         // exclusive write. The Resource bound above requires Mutable.
-        let (ptr, cells) = unsafe { world.nvf_param_with_ticks::<T>(component_id) }
+        let (ptr, cells) = unsafe { world.nvf_param_with_ticks::<T>(resource) }
             .ok_or_else(|| SystemParamValidationError::invalid::<Self>("Resource does not exist"))?;
         // SAFETY: the parameter has exclusive access to both data and ticks.
         let mut ticks = unsafe {
@@ -1110,6 +1149,14 @@ pub trait SystemBuffer: FromWorld + Send + 'static {
     /// To queue structural changes to [`DeferredWorld`], a command queue of the [`DeferredWorld`]
     /// should be used via [`commands`](crate::world::DeferredWorld::commands).
     fn queue(&mut self, _system_meta: &SystemMeta, _world: DeferredWorld);
+
+    /// NVForever: whether [`SystemBuffer::apply`] may do anything as things are
+    /// ([`SystemParam::nvf_has_to_apply`]).
+    #[doc(hidden)]
+    #[inline]
+    fn nvf_has_to_apply(&self) -> bool {
+        true
+    }
 }
 
 /// A [`SystemParam`] that stores a buffer which gets applied to the [`World`] during
@@ -1279,6 +1326,11 @@ unsafe impl<T: SystemBuffer> SystemParam for Deferred<'_, T> {
         system_meta.set_has_deferred();
     }
 
+    #[inline]
+    fn nvf_has_to_apply(state: &mut Self::State) -> bool {
+        state.get().nvf_has_to_apply()
+    }
+
     fn apply(state: &mut Self::State, system_meta: &SystemMeta, world: &mut World) {
         state.get().apply(system_meta, world);
     }
@@ -1438,6 +1490,8 @@ unsafe impl<'a> ReadOnlySystemParam for &'a Archetypes {}
 
 // SAFETY: no component value access
 unsafe impl<'a> SystemParam for &'a Archetypes {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = &'w Archetypes;
 
@@ -1468,6 +1522,8 @@ unsafe impl<'a> ReadOnlySystemParam for &'a ResourceEntities {}
 
 // SAFETY: no component value access
 unsafe impl<'a> SystemParam for &'a ResourceEntities {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = &'w ResourceEntities;
 
@@ -1498,6 +1554,8 @@ unsafe impl<'a> ReadOnlySystemParam for &'a Components {}
 
 // SAFETY: no component value access
 unsafe impl<'a> SystemParam for &'a Components {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = &'w Components;
 
@@ -1528,6 +1586,8 @@ unsafe impl<'a> ReadOnlySystemParam for &'a Entities {}
 
 // SAFETY: no component value access
 unsafe impl<'a> SystemParam for &'a Entities {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = &'w Entities;
 
@@ -1558,6 +1618,8 @@ unsafe impl<'a> ReadOnlySystemParam for &'a EntityAllocator {}
 
 // SAFETY: no component value access
 unsafe impl<'a> SystemParam for &'a EntityAllocator {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = &'w EntityAllocator;
 
@@ -1588,6 +1650,8 @@ unsafe impl<'a> ReadOnlySystemParam for &'a Bundles {}
 
 // SAFETY: no component value access
 unsafe impl<'a> SystemParam for &'a Bundles {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = &'w Bundles;
 
@@ -1708,6 +1772,11 @@ unsafe impl<T: SystemParam> SystemParam for Option<T> {
         Ok(unsafe { T::get_param(state, system_meta, world, change_tick) }.ok())
     }
 
+    #[inline]
+    fn nvf_has_to_apply(state: &mut Self::State) -> bool {
+        T::nvf_has_to_apply(state)
+    }
+
     fn apply(state: &mut Self::State, system_meta: &SystemMeta, world: &mut World) {
         T::apply(state, system_meta, world);
     }
@@ -1750,6 +1819,11 @@ unsafe impl<T: SystemParam> SystemParam for Result<T, SystemParamValidationError
     ) -> Result<Self::Item<'world, 'state>, SystemParamValidationError> {
         // SAFETY: Upheld by caller
         Ok(unsafe { T::get_param(state, system_meta, world, change_tick) })
+    }
+
+    #[inline]
+    fn nvf_has_to_apply(state: &mut Self::State) -> bool {
+        T::nvf_has_to_apply(state)
     }
 
     fn apply(state: &mut Self::State, system_meta: &SystemMeta, world: &mut World) {
@@ -1819,6 +1893,8 @@ impl<T> DerefMut for If<T> {
 
 // SAFETY: Delegates to `T`, which ensures the safety requirements are met
 unsafe impl<T: SystemParam> SystemParam for If<T> {
+    const NVF_EMPTY_APPLY: bool = T::NVF_EMPTY_APPLY;
+
     type State = T::State;
 
     type Item<'world, 'state> = If<T::Item<'world, 'state>>;
@@ -1850,6 +1926,11 @@ unsafe impl<T: SystemParam> SystemParam for If<T> {
                 e.skipped = true;
                 e
             })
+    }
+
+    #[inline]
+    fn nvf_has_to_apply(state: &mut Self::State) -> bool {
+        T::nvf_has_to_apply(state)
     }
 
     fn apply(state: &mut Self::State, system_meta: &SystemMeta, world: &mut World) {
@@ -2109,6 +2190,11 @@ macro_rules! impl_system_param_tuple {
 
 
             #[inline]
+            fn nvf_has_to_apply(($($param,)*): &mut Self::State) -> bool {
+                false $(|| $param::nvf_has_to_apply($param))*
+            }
+
+            #[inline]
             fn apply(($($param,)*): &mut Self::State, system_meta: &SystemMeta, world: &mut World) {
                 $($param::apply($param, system_meta, world);)*
             }
@@ -2266,6 +2352,8 @@ unsafe impl<'w, 's, P: ReadOnlySystemParam + 'static> ReadOnlySystemParam
 
 // SAFETY: all methods are just delegated to `P`'s `SystemParam` implementation
 unsafe impl<P: SystemParam + 'static> SystemParam for StaticSystemParam<'_, '_, P> {
+    const NVF_EMPTY_APPLY: bool = P::NVF_EMPTY_APPLY;
+
     type State = P::State;
     type Item<'world, 'state> = StaticSystemParam<'world, 'state, P>;
 
@@ -2280,6 +2368,11 @@ unsafe impl<P: SystemParam + 'static> SystemParam for StaticSystemParam<'_, '_, 
         world: &mut World,
     ) {
         P::init_access(state, system_meta, system_access, world);
+    }
+
+    #[inline]
+    fn nvf_has_to_apply(state: &mut Self::State) -> bool {
+        P::nvf_has_to_apply(state)
     }
 
     fn apply(state: &mut Self::State, system_meta: &SystemMeta, world: &mut World) {
@@ -2304,6 +2397,8 @@ unsafe impl<P: SystemParam + 'static> SystemParam for StaticSystemParam<'_, '_, 
 
 // SAFETY: No world access.
 unsafe impl<T: ?Sized> SystemParam for PhantomData<T> {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'world, 'state> = Self;
 

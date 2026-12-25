@@ -52,6 +52,8 @@ impl SystemName {
 
 // SAFETY: no component value access
 unsafe impl SystemParam for SystemName {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = SystemName;
 

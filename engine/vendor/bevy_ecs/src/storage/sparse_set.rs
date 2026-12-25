@@ -6,6 +6,7 @@ use crate::{
     storage::{AbortOnPanic, Column, TableRow, VecExtensions},
 };
 use alloc::{boxed::Box, vec::Vec};
+use bevy_platform::sync::atomic::{AtomicU64, Ordering};
 use bevy_ptr::{OwningPtr, Ptr};
 use core::{cell::UnsafeCell, hash::Hash, marker::PhantomData, num::NonZero, panic::Location};
 use nonmax::{NonMaxU32, NonMaxUsize};
@@ -154,12 +155,14 @@ impl<I: SparseSetIndex, V> SparseArray<I, V> {
 ///
 /// Designed for relatively fast insertions and deletions.
 #[derive(Debug)]
-// NVForever: `only` and the column's pointers in one cache line, for the lookups of resources.
+// NVForever: `resource` and the column's pointers in one cache line, for the lookups of
+// resources.
 #[repr(C, align(64))]
 pub struct ComponentSparseSet {
-    /// NVForever (engine/vendor/README.md): the entity in row 0, while it is the only one
-    /// this set has had since it was last empty. That is how a resource is stored.
-    only: Option<Entity>,
+    /// NVForever (engine/vendor/README.md): the bits of the entity in row 0 once a lookup has
+    /// found that it is the only one here and the one the world has this resource on. Zero
+    /// from the next change of either until a lookup finds it again.
+    resource: AtomicU64,
     /// Capacity and length match those of `entities`.
     dense: Column,
     // Internally this only relies on the Entity index to keep track of where the component data is
@@ -178,7 +181,7 @@ impl ComponentSparseSet {
     pub(crate) fn new(component_info: &ComponentInfo, capacity: usize) -> Self {
         let entities = Vec::with_capacity(capacity);
         Self {
-            only: None,
+            resource: AtomicU64::new(0),
             dense: Column::with_capacity(component_info, entities.capacity()),
             entities,
             sparse: Default::default(),
@@ -187,7 +190,7 @@ impl ComponentSparseSet {
 
     /// Removes all of the values stored within.
     pub(crate) fn clear(&mut self) {
-        self.only = None;
+        self.forget_resource();
         // SAFETY: This is using the size of the ComponentSparseSet.
         unsafe { self.dense.clear(self.len()) };
         self.entities.clear();
@@ -230,7 +233,7 @@ impl ComponentSparseSet {
         } else {
             let dense_index = self.entities.len();
             let capacity = self.entities.capacity();
-            self.only = None;
+            self.forget_resource();
 
             #[cfg(not(debug_assertions))]
             self.entities.push(entity.index());
@@ -257,9 +260,6 @@ impl ComponentSparseSet {
             let table_row = unsafe { TableRow::new(NonMaxU32::new_unchecked(dense_index as u32)) };
             self.dense.initialize(table_row, value, change_tick, caller);
             self.sparse.insert(entity.index(), table_row);
-            if dense_index == 0 {
-                self.only = Some(entity);
-            }
 
             core::mem::forget(_guard);
         }
@@ -317,23 +317,22 @@ impl ComponentSparseSet {
         }
     }
 
-    /// NVForever: [`Self::get_with_ticks`] if `entity` is the only one in this set. `None`
-    /// says nothing about any other.
+    /// NVForever: [`Self::get_with_ticks`] for the resource this set holds, if
+    /// [`Self::note_resource`] has said so and nothing has changed since.
     ///
-    /// An entity in a set is spawned: a despawn takes it out of its sets before its index
-    /// goes back, and nothing sees the world in between.
+    /// Its entity is spawned: a despawn takes it out of its sets before its index goes back,
+    /// and nothing sees the world in between.
     #[inline]
-    pub(crate) fn only_with_ticks(
-        &self,
-        entity: Entity,
-    ) -> Option<(Ptr<'_>, ComponentTickCells<'_>)> {
-        if self.only != Some(entity) {
+    pub(crate) fn resource_with_ticks(&self) -> Option<(Ptr<'_>, ComponentTickCells<'_>)> {
+        // Both ways of forgetting have the world to themselves, so the order does not matter.
+        let entity = self.resource.load(Ordering::Relaxed);
+        if entity == 0 {
             return None;
         }
         #[cfg(debug_assertions)]
-        assert_eq!(self.entities, [entity]);
+        assert_eq!(self.entities, [Entity::from_bits(entity)]);
         let row = TableRow::new(NonMaxU32::ZERO);
-        // SAFETY: `only` is set when row 0 is filled, and unset before any row goes.
+        // SAFETY: `resource` is set when row 0 is filled, and unset before any row goes.
         unsafe {
             Some((
                 self.dense.get_data_unchecked(row),
@@ -345,6 +344,19 @@ impl ComponentSparseSet {
                 },
             ))
         }
+    }
+
+    /// NVForever: `entity`, which is in this set, is the one the world has this set's component
+    /// on as a resource.
+    pub(crate) fn note_resource(&self, entity: Entity) {
+        if self.len() == 1 {
+            self.resource.store(entity.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// NVForever: what [`Self::note_resource`] said is over. The caller has the world to itself.
+    pub(crate) fn forget_resource(&self) {
+        self.resource.store(0, Ordering::Relaxed);
     }
 
     /// Returns a reference to the "added" tick of the entity's component value.
@@ -411,7 +423,7 @@ impl ComponentSparseSet {
     /// it exists).
     #[must_use = "The returned pointer must be used to drop the removed component."]
     pub(crate) fn remove_and_forget(&mut self, entity: Entity) -> Option<OwningPtr<'_>> {
-        self.only = None;
+        self.forget_resource();
         self.sparse.remove(entity.index()).map(|dense_index| {
             #[cfg(debug_assertions)]
             assert_eq!(entity, self.entities[dense_index.index()]);
@@ -462,7 +474,7 @@ impl ComponentSparseSet {
     ///
     /// Returns `true` if `entity` had a component value in the sparse set.
     pub(crate) fn remove(&mut self, entity: Entity) -> bool {
-        self.only = None;
+        self.forget_resource();
         self.sparse
             .remove(entity.index())
             .map(|dense_index| {
@@ -850,6 +862,18 @@ impl SparseSets {
         self.sets.get(component_id)
     }
 
+    /// NVForever: where the set of `component_id` is, for [`Self::at`]. A set keeps its place.
+    pub(crate) fn place(&self, component_id: ComponentId) -> Option<u32> {
+        let place = self.sets.sparse.get(component_id)?;
+        u32::try_from(place.get()).ok()
+    }
+
+    /// NVForever: the set at a place that [`Self::place`] gave.
+    #[inline]
+    pub(crate) fn at(&self, place: u32) -> Option<&ComponentSparseSet> {
+        self.sets.dense.get(place as usize)
+    }
+
     /// Gets a mutable reference of [`ComponentSparseSet`] of a [`ComponentInfo`].
     /// Create a new [`ComponentSparseSet`] if not exists.
     ///
@@ -863,7 +887,9 @@ impl SparseSets {
     ) -> &mut ComponentSparseSet {
         if !self.sets.contains(id) {
             self.sets
-                .insert(id, ComponentSparseSet::new(component_info, 64));
+                // NVForever: upstream makes room for 64. Most sets hold one resource, and with
+                // the room for 63 more behind it each would lie on pages of its own.
+                .insert(id, ComponentSparseSet::new(component_info, 1));
         }
 
         self.sets.get_mut(id).unwrap()

@@ -156,6 +156,8 @@ impl<'w, 's, M: Message> core::ops::DerefMut for PopulatedMessageReader<'w, 's, 
 
 // SAFETY: relies on MessageReader to uphold soundness requirements
 unsafe impl<'w, 's, M: Message> SystemParam for PopulatedMessageReader<'w, 's, M> {
+    const NVF_EMPTY_APPLY: bool = <MessageReader<'static, 'static, M> as SystemParam>::NVF_EMPTY_APPLY;
+
     type State = <MessageReader<'w, 's, M> as SystemParam>::State;
     type Item<'world, 'state> = PopulatedMessageReader<'world, 'state, M>;
 

@@ -1,6 +1,6 @@
 use crate::{
     archetype::Archetype,
-    change_detection::Tick,
+    change_detection::{AtomicTick, Tick},
     component::{Component, ComponentId, Components, StorageType},
     entity::{Entities, Entity},
     query::{DebugCheckedUnwrap, FilteredAccess, FilteredAccessSet, StorageSwitch, WorldQuery},
@@ -130,6 +130,23 @@ pub unsafe trait QueryFilter: WorldQuery {
         _fetch: &Self::Fetch<'_>,
         _rows: Range<u32>,
     ) -> bool {
+        true
+    }
+
+    /// NVForever, tables nobody wrote (query/nvf_skip.rs): whether
+    /// [`QueryFilter::filter_fetch`] is false for every row of a table that the filter matches
+    /// and in which nothing with a summary tick was added or changed since the last run.
+    const ONLY_CHANGES: bool = false;
+
+    /// NVForever, tables skipped (query/nvf_skip.rs): false only if
+    /// [`QueryFilter::filter_fetch`] would return false for every row of the table.
+    ///
+    /// # Safety
+    ///
+    /// Must always be called _after_ [`WorldQuery::set_table`] or [`WorldQuery::set_archetype`],
+    /// and before this query gives out any row of it.
+    #[inline(always)]
+    unsafe fn table_may_match(_state: &Self::State, _fetch: &Self::Fetch<'_>) -> bool {
         true
     }
 }
@@ -587,6 +604,8 @@ macro_rules! impl_or_query_filter {
 
             const SKIPS_ROWS: bool = false $(|| $filter::SKIPS_ROWS)*;
 
+            const ONLY_CHANGES: bool = !Self::IS_ARCHETYPAL $(&& $filter::ONLY_CHANGES)*;
+
             #[inline]
             unsafe fn rows_may_match(state: &Self::State, fetch: &Self::Fetch<'_>, rows: Range<u32>) -> bool {
                 let ($($state,)*) = state;
@@ -594,6 +613,17 @@ macro_rules! impl_or_query_filter {
                 (Self::IS_ARCHETYPAL
                     // SAFETY: The invariants are upheld by the caller.
                     $(|| ($filter.matches && unsafe { $filter::rows_may_match($state, &$filter.fetch, rows.clone()) }))*
+                    // As in `filter_fetch`.
+                    || !(false $(|| $filter.matches)*))
+            }
+
+            #[inline]
+            unsafe fn table_may_match(state: &Self::State, fetch: &Self::Fetch<'_>) -> bool {
+                let ($($state,)*) = state;
+                let ($($filter,)*) = fetch;
+                (Self::IS_ARCHETYPAL
+                    // SAFETY: The invariants are upheld by the caller.
+                    $(|| ($filter.matches && unsafe { $filter::table_may_match($state, &$filter.fetch) }))*
                     // As in `filter_fetch`.
                     || !(false $(|| $filter.matches)*))
             }
@@ -635,12 +665,22 @@ macro_rules! impl_tuple_query_filter {
 
             const SKIPS_ROWS: bool = false $(|| $name::SKIPS_ROWS)*;
 
+            const ONLY_CHANGES: bool = false $(|| $name::ONLY_CHANGES)*;
+
             #[inline]
             unsafe fn rows_may_match(state: &Self::State, fetch: &Self::Fetch<'_>, rows: Range<u32>) -> bool {
                 let ($($state,)*) = state;
                 let ($($name,)*) = fetch;
                 // SAFETY: The invariants are upheld by the caller.
                 true $(&& unsafe { $name::rows_may_match($state, $name, rows.clone()) })*
+            }
+
+            #[inline]
+            unsafe fn table_may_match(state: &Self::State, fetch: &Self::Fetch<'_>) -> bool {
+                let ($($state,)*) = state;
+                let ($($name,)*) = fetch;
+                // SAFETY: The invariants are upheld by the caller.
+                true $(&& unsafe { $name::table_may_match($state, $name) })*
             }
         }
     };
@@ -811,6 +851,8 @@ pub struct AddedFetch<'w, T: Component> {
         // Can be `None` when the component has never been inserted
         Option<&'w ComponentSparseSet>,
     >,
+    /// NVForever: as young as the youngest change in the table, or younger.
+    summary: Option<&'w AtomicTick>,
     last_run: Tick,
     this_run: Tick,
 }
@@ -819,6 +861,7 @@ impl<T: Component> Clone for AddedFetch<'_, T> {
     fn clone(&self) -> Self {
         Self {
             ticks: self.ticks,
+            summary: self.summary,
             last_run: self.last_run,
             this_run: self.this_run,
         }
@@ -856,6 +899,7 @@ unsafe impl<T: Component> WorldQuery for Added<T> {
                     unsafe { world.storages().sparse_sets.get(id) }
                 },
             ),
+            summary: None,
             last_run,
             this_run,
         }
@@ -889,12 +933,12 @@ unsafe impl<T: Component> WorldQuery for Added<T> {
         &component_id: &'s ComponentId,
         table: &'w Table,
     ) {
-        let table_ticks = Some(
-            table
-                .get_added_ticks_slice_for(component_id)
-                .debug_checked_unwrap()
-                .into(),
-        );
+        // SAFETY: The caller ensures that the table has the component.
+        let column = unsafe { table.get_column(component_id).debug_checked_unwrap() };
+        fetch.summary = column.get_summary_tick();
+        // SAFETY: That is the length of the column.
+        let ticks = unsafe { column.get_added_ticks_slice(table.entity_count() as usize) };
+        let table_ticks = Some(ticks.into());
         // SAFETY: set_table is only called when T::STORAGE_TYPE = StorageType::Table
         unsafe { fetch.ticks.set_table(table_ticks) };
     }
@@ -969,6 +1013,8 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
 
     const SKIPS_ROWS: bool = Self::IS_DENSE;
 
+    const ONLY_CHANGES: bool = Self::IS_DENSE && T::HAS_SUMMARY_TICK;
+
     #[inline]
     unsafe fn rows_may_match(
         _state: &Self::State,
@@ -983,6 +1029,13 @@ unsafe impl<T: Component> QueryFilter for Added<T> {
             },
             |_| true,
         )
+    }
+
+    #[inline]
+    unsafe fn table_may_match(_state: &Self::State, fetch: &Self::Fetch<'_>) -> bool {
+        // Set when a row is added too.
+        let summary = fetch.summary.map(AtomicTick::get);
+        summary.is_none_or(|tick| tick.may_be_newer_than(fetch.last_run, fetch.this_run))
     }
 }
 
@@ -1066,6 +1119,8 @@ pub struct ChangedFetch<'w, T: Component> {
         // Can be `None` when the component has never been inserted
         Option<&'w ComponentSparseSet>,
     >,
+    /// NVForever: as young as the youngest change in the table, or younger.
+    summary: Option<&'w AtomicTick>,
     last_run: Tick,
     this_run: Tick,
 }
@@ -1074,6 +1129,7 @@ impl<T: Component> Clone for ChangedFetch<'_, T> {
     fn clone(&self) -> Self {
         Self {
             ticks: self.ticks,
+            summary: self.summary,
             last_run: self.last_run,
             this_run: self.this_run,
         }
@@ -1111,6 +1167,7 @@ unsafe impl<T: Component> WorldQuery for Changed<T> {
                     unsafe { world.storages().sparse_sets.get(id) }
                 },
             ),
+            summary: None,
             last_run,
             this_run,
         }
@@ -1144,12 +1201,12 @@ unsafe impl<T: Component> WorldQuery for Changed<T> {
         &component_id: &'s ComponentId,
         table: &'w Table,
     ) {
-        let table_ticks = Some(
-            table
-                .get_changed_ticks_slice_for(component_id)
-                .debug_checked_unwrap()
-                .into(),
-        );
+        // SAFETY: The caller ensures that the table has the component.
+        let column = unsafe { table.get_column(component_id).debug_checked_unwrap() };
+        fetch.summary = column.get_summary_tick();
+        // SAFETY: That is the length of the column.
+        let ticks = unsafe { column.get_changed_ticks_slice(table.entity_count() as usize) };
+        let table_ticks = Some(ticks.into());
         // SAFETY: set_table is only called when T::STORAGE_TYPE = StorageType::Table
         unsafe { fetch.ticks.set_table(table_ticks) };
     }
@@ -1225,6 +1282,8 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
 
     const SKIPS_ROWS: bool = Self::IS_DENSE;
 
+    const ONLY_CHANGES: bool = Self::IS_DENSE && T::HAS_SUMMARY_TICK;
+
     #[inline]
     unsafe fn rows_may_match(
         _state: &Self::State,
@@ -1239,6 +1298,12 @@ unsafe impl<T: Component> QueryFilter for Changed<T> {
             },
             |_| true,
         )
+    }
+
+    #[inline]
+    unsafe fn table_may_match(_state: &Self::State, fetch: &Self::Fetch<'_>) -> bool {
+        let summary = fetch.summary.map(AtomicTick::get);
+        summary.is_none_or(|tick| tick.may_be_newer_than(fetch.last_run, fetch.this_run))
     }
 }
 

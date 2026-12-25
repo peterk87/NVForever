@@ -1,4 +1,7 @@
-use super::{nvf_skip, QueryData, QueryFilter, ReadOnlyQueryData};
+use super::{
+    nvf_skip::{self, Quiet},
+    QueryData, QueryFilter, ReadOnlyQueryData,
+};
 use crate::{
     archetype::{Archetype, ArchetypeEntity, Archetypes},
     bundle::Bundle,
@@ -185,6 +188,11 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
     where
         Func: FnMut(B, D::Item<'w, 's>) -> B,
     {
+        let (quiet, is_dense) = (self.cursor.quiet, self.cursor.is_dense);
+        // SAFETY: The storage is one that the query matched.
+        if unsafe { quiet.skips::<F>(self.tables, self.archetypes, storage, is_dense) } {
+            return accum;
+        }
         if self.cursor.is_dense {
             // SAFETY: `self.cursor.is_dense` is true, so storage ids are guaranteed to be table ids.
             let table_id = unsafe { storage.table_id };
@@ -258,6 +266,14 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             &self.query_state.filter_state,
             table,
         );
+        // NVForever, tables skipped (query/nvf_skip.rs).
+        // SAFETY: The table was set, and none of its rows is given out yet.
+        if F::SKIPS_ROWS
+            && nvf_skip::is_on()
+            && !unsafe { F::table_may_match(&self.query_state.filter_state, &self.cursor.filter) }
+        {
+            return accum;
+        }
 
         let entities = table.entities();
         let Range { mut start, end } = rows;
@@ -433,6 +449,14 @@ impl<'w, 's, D: IterQueryData, F: QueryFilter> QueryIter<'w, 's, D, F> {
             archetype,
             table,
         );
+        // NVForever, tables skipped (query/nvf_skip.rs).
+        // SAFETY: The table was set, and none of its rows is given out yet.
+        if F::SKIPS_ROWS
+            && nvf_skip::is_on()
+            && !unsafe { F::table_may_match(&self.query_state.filter_state, &self.cursor.filter) }
+        {
+            return accum;
+        }
         let entities = table.entities();
         let Range { mut start, end } = rows;
         while start < end {
@@ -3043,6 +3067,8 @@ struct QueryIterationCursor<'w, 's, D: QueryData, F: QueryFilter> {
     current_len: u32,
     // either table row or archetype index, depending on whether both `D`'s and `F`'s fetches are dense
     current_row: u32,
+    // NVForever, tables nobody wrote (query/nvf_skip.rs).
+    quiet: Quiet,
 }
 
 impl<D: QueryData, F: QueryFilter> Clone for QueryIterationCursor<'_, '_, D, F> {
@@ -3056,6 +3082,7 @@ impl<D: QueryData, F: QueryFilter> Clone for QueryIterationCursor<'_, '_, D, F> 
             filter: self.filter.clone(),
             current_len: self.current_len,
             current_row: self.current_row,
+            quiet: self.quiet,
         }
     }
 }
@@ -3096,6 +3123,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             is_dense: query_state.is_dense,
             current_len: 0,
             current_row: 0,
+            quiet: Quiet::new::<F>(query_state.only_changes, last_run, this_run),
         }
     }
 
@@ -3109,6 +3137,7 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             storage_id_iter: self.storage_id_iter.clone(),
             current_len: self.current_len,
             current_row: self.current_row,
+            quiet: self.quiet,
         }
     }
 
@@ -3201,7 +3230,12 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
             loop {
                 // we are on the beginning of the query, or finished processing a table, so skip to the next
                 if self.current_row == self.current_len {
-                    let table_id = self.storage_id_iter.next()?.table_id;
+                    let storage_id = *self.storage_id_iter.next()?;
+                    // SAFETY: The storage is one that the query matched, and a table.
+                    if unsafe { self.quiet.skips::<F>(tables, archetypes, storage_id, true) } {
+                        continue;
+                    }
+                    let table_id = storage_id.table_id;
                     let table = tables.get(table_id).debug_checked_unwrap();
                     if table.is_empty() {
                         continue;
@@ -3211,6 +3245,14 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
                     unsafe {
                         D::set_table(&mut self.fetch, &query_state.fetch_state, table);
                         F::set_table(&mut self.filter, &query_state.filter_state, table);
+                    }
+                    // NVForever, tables skipped (query/nvf_skip.rs).
+                    // SAFETY: The table was set, and none of its rows is given out yet.
+                    if F::SKIPS_ROWS
+                        && nvf_skip::is_on()
+                        && !unsafe { F::table_may_match(&query_state.filter_state, &self.filter) }
+                    {
+                        continue;
                     }
                     self.table_entities = table.entities();
                     self.current_len = table.entity_count();
@@ -3267,7 +3309,12 @@ impl<'w, 's, D: QueryData, F: QueryFilter> QueryIterationCursor<'w, 's, D, F> {
         } else {
             loop {
                 if self.current_row == self.current_len {
-                    let archetype_id = self.storage_id_iter.next()?.archetype_id;
+                    let storage_id = *self.storage_id_iter.next()?;
+                    // SAFETY: The storage is one that the query matched, and an archetype.
+                    if unsafe { self.quiet.skips::<F>(tables, archetypes, storage_id, false) } {
+                        continue;
+                    }
+                    let archetype_id = storage_id.archetype_id;
                     let archetype = archetypes.get(archetype_id).debug_checked_unwrap();
                     if archetype.is_empty() {
                         continue;

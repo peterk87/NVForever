@@ -1,6 +1,9 @@
 mod column;
+mod nvf_newest;
 
 pub use column::Column;
+pub(crate) use nvf_newest::NewestTick;
+use nvf_newest::NewestTicks;
 
 use crate::{
     change_detection::{AtomicTick, CheckChangeTicks, ComponentTicks, MaybeLocation, Tick},
@@ -609,14 +612,19 @@ impl Table {
 pub struct Tables {
     tables: Vec<Table>,
     table_ids: HashMap<Box<[ComponentId]>, TableId>,
+    /// NVForever, tables nobody wrote (nvf_newest.rs).
+    newest: NewestTicks,
 }
 
 impl Default for Tables {
     fn default() -> Self {
         let empty_table = TableBuilder::with_capacity(0, 0).build();
+        let mut newest = NewestTicks::default();
+        newest.place(TableId::empty().as_usize());
         Tables {
             tables: vec![empty_table],
             table_ids: HashMap::default(),
+            newest,
         }
     }
 }
@@ -676,7 +684,7 @@ impl Tables {
             return TableId::empty();
         }
 
-        let tables = &mut self.tables;
+        let (tables, newest) = (&mut self.tables, &mut self.newest);
         let (_key, value) = self
             .table_ids
             .raw_entry_mut()
@@ -687,11 +695,27 @@ impl Tables {
                     table = table
                         .add_column(*component_id, components.get_info_unchecked(*component_id));
                 }
-                tables.push(table.build());
+                let mut table = table.build();
+                let tick = newest.place(tables.len());
+                for column in table.columns.values_mut() {
+                    column.hand_on_to(&tick);
+                }
+                tables.push(table);
                 (component_ids.into(), TableId::from_usize(tables.len() - 1))
             });
 
         *value
+    }
+
+    /// NVForever, tables nobody wrote (nvf_newest.rs): no component of the table was added or
+    /// changed after this, of those that have a summary tick.
+    ///
+    /// # Safety
+    /// - `id` must represent a valid [`Table`] for this [`Tables`].
+    #[inline]
+    pub(crate) unsafe fn newest_tick(&self, id: TableId) -> Tick {
+        // SAFETY: Every table was given a place.
+        unsafe { self.newest.get(id) }
     }
 
     /// Iterates through all of the tables stored within in [`TableId`] order.
@@ -710,6 +734,7 @@ impl Tables {
         for table in &mut self.tables {
             table.check_change_ticks(check);
         }
+        self.newest.check_change_ticks(check);
     }
 
     /// Moves the `row` column values from `old_table_id` to a new row in `new_table_id`,

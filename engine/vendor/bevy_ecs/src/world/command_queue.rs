@@ -241,6 +241,11 @@ impl SystemBuffer for CommandQueue {
     fn queue(&mut self, _system_meta: &SystemMeta, mut world: DeferredWorld) {
         world.commands().append(self);
     }
+
+    #[inline]
+    fn nvf_has_to_apply(&self) -> bool {
+        !self.is_empty()
+    }
 }
 
 /// A RAII guard used while running commands to ensure

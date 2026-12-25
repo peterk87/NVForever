@@ -19,7 +19,7 @@ use crate::{
     query::{DebugCheckedUnwrap, QueryAccessError, ReleaseStateQueryData, SingleEntityQueryData},
     resource::{Resource, ResourceEntities},
     storage::{ComponentSparseSet, Storages, Table},
-    system::Commands,
+    system::{Commands, NvfResource},
 };
 use bevy_platform::sync::atomic::Ordering;
 use bevy_ptr::{Ptr, UnsafeCellDeref};
@@ -703,17 +703,17 @@ impl<'w> UnsafeWorldCell<'w> {
     #[inline]
     pub(crate) unsafe fn nvf_param_with_ticks<T: Resource>(
         self,
-        component_id: ComponentId,
+        resource: &mut NvfResource,
     ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
         debug_assert_eq!(
-            self.components().get_info(component_id)?.type_id(),
+            self.components().get_info(resource.id())?.type_id(),
             Some(TypeId::of::<T>())
         );
         match T::STORAGE_TYPE {
             // SAFETY: both branches inherit the caller's access. The id was
             // registered for T, so this branch also selects the right storage.
-            StorageType::SparseSet => unsafe { self.nvf_sparse_resource(component_id) },
-            StorageType::Table => unsafe { self.get_resource_with_ticks(component_id) },
+            StorageType::SparseSet => unsafe { self.nvf_sparse_resource(resource) },
+            StorageType::Table => unsafe { self.get_resource_with_ticks(resource.id()) },
         }
     }
 
@@ -722,21 +722,47 @@ impl<'w> UnsafeWorldCell<'w> {
     #[inline(never)]
     unsafe fn nvf_sparse_resource(
         self,
-        component_id: ComponentId,
+        resource: &mut NvfResource,
     ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
+        // SAFETY: the caller has access to this specific resource.
+        let sets = unsafe { &self.storages().sparse_sets };
+        // The world's list of resources, the list of sets and the set's own index are a cache
+        // line each that nothing else needs, thousands of times a frame.
+        if let Some(found) = sets.at(resource.set).and_then(|set| set.resource_with_ticks()) {
+            #[cfg(debug_assertions)]
+            {
+                // SAFETY: the caller has access to this specific resource.
+                let entity = unsafe { self.resource_entities() }.get(resource.id());
+                assert!(entity.is_some_and(|entity| self.entities().get_spawned(entity).is_ok()));
+                assert_eq!(sets.place(resource.id()), Some(resource.set));
+            }
+            return Some(found);
+        }
+        // SAFETY: as above.
+        unsafe { self.nvf_find_resource(resource) }
+    }
+
+    /// The whole way through the entity, which also makes the next lookup short.
+    ///
+    /// # Safety
+    /// See nvf_param_with_ticks. The resource must use sparse storage.
+    #[inline(never)]
+    unsafe fn nvf_find_resource(
+        self,
+        resource: &mut NvfResource,
+    ) -> Option<(Ptr<'w>, ComponentTickCells<'w>)> {
+        let component_id = resource.id();
         // SAFETY: the caller has access to this specific resource.
         let entity = unsafe { self.resource_entities() }.get(component_id)?;
         // SAFETY: the caller ensures that the resource data and change ticks are not aliased
         // incorrectly.
-        let set = unsafe { self.fetch_sparse_set(component_id) }?;
-        // The entity table and the set's own index are a cache line each that nothing else
-        // needs, thousands of times a frame. An entity the set holds is spawned.
-        if let Some(found) = set.only_with_ticks(entity) {
-            debug_assert!(self.entities().get_spawned(entity).is_ok());
-            return Some(found);
-        }
+        let sets = unsafe { &self.storages().sparse_sets };
+        resource.set = sets.place(component_id)?;
+        let set = sets.at(resource.set)?;
         self.entities().get_spawned(entity).ok()?;
-        set.get_with_ticks(entity)
+        let found = set.get_with_ticks(entity)?;
+        set.note_resource(entity);
+        Some(found)
     }
 
     // Shorthand helper function for getting the data and change ticks for a resource.

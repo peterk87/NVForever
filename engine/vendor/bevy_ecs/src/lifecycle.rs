@@ -694,6 +694,8 @@ unsafe impl<'a> ReadOnlySystemParam for &'a RemovedComponentMessages {}
 
 // SAFETY: no component value access.
 unsafe impl<'a> SystemParam for &'a RemovedComponentMessages {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
     type Item<'w, 's> = &'w RemovedComponentMessages;
 

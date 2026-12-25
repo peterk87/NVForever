@@ -67,6 +67,24 @@ pub trait System: Send + Sync + 'static {
         None
     }
 
+    /// NVForever: whether [`apply_deferred`](Self::apply_deferred) may do anything as
+    /// things are, asked right after a run. A system that does not know always does.
+    #[doc(hidden)]
+    fn nvf_has_to_apply(&mut self) -> bool {
+        true
+    }
+
+    /// NVForever: where the code of [`run`](Self::run) and of
+    /// [`run_without_applying_deferred`](Self::run_without_applying_deferred)
+    /// begins, for an executor that asks for it ahead of the call.
+    #[doc(hidden)]
+    fn nvf_code(&self) -> [*const (); 2] {
+        [
+            Self::run as *const (),
+            Self::run_without_applying_deferred as *const (),
+        ]
+    }
+
     /// Returns true if the system is [`Send`].
     #[inline]
     fn is_send(&self) -> bool {

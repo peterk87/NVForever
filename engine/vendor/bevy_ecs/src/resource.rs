@@ -197,6 +197,12 @@ impl IsResource {
             // We only expose `&ResourceCache` to code with access to a resource (such as `&World`),
             // and that would conflict with the `DeferredWorld` passed to the resource hook.
             unsafe { &mut *cache.0.get() }.remove(resource_component_id);
+            // NVForever: the lookups that go straight to the set.
+            // SAFETY: As above. Nothing but an atomic number in the set is written.
+            let storages = unsafe { world.as_unsafe_world_cell().storages() };
+            if let Some(set) = storages.sparse_sets.get(resource_component_id) {
+                set.forget_resource();
+            }
 
             world
                 .commands()

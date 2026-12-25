@@ -1,8 +1,10 @@
-//! The vendored `bevy_ecs` finds a resource that is the only one of its kind without a look at
-//! the entity table (engine/vendor/README.md, `ComponentSparseSet::only`): the same value and
-//! the same ticks as the way through its entity gives.
+//! A system of the vendored `bevy_ecs` remembers where the set with its resource is and reads it
+//! there without a look at the entity (engine/vendor/README.md, `NvfResource`): the same value
+//! and the same ticks as the way through the entity gives.
 
-use bevy::ecs::component::ComponentId;
+use bevy::ecs::component::{ComponentId, Mutable};
+use bevy::ecs::resource::IsResource;
+use bevy::ecs::system::SystemState;
 use bevy::prelude::*;
 
 #[derive(Resource)]
@@ -14,18 +16,36 @@ struct Text(String);
 #[component(storage = "SparseSet")]
 struct Sparse;
 
-/// A resource read directly and through its entity.
-fn same<T: Resource>(world: &World, id: ComponentId, what: &str) -> bool {
-    let direct = world.get_resource_ref::<T>().map(|r| {
-        (std::ptr::from_ref(&*r) as usize, r.added(), r.last_changed(), r.is_changed())
-    });
-    let through = world.resource_entities().get(id).and_then(|e| world.get_entity(e).ok()).and_then(|e| {
-        let r = e.get_ref::<T>()?;
-        Some((std::ptr::from_ref(&*r) as usize, r.added(), r.last_changed(), r.is_changed()))
-    });
-    assert_eq!(direct, through, "{what}");
-    assert_eq!(world.contains_resource::<T>(), direct.is_some(), "{what}");
-    direct.is_some()
+type Reader<T> = SystemState<Option<Res<'static, T>>>;
+type Writer<T> = SystemState<Option<ResMut<'static, T>>>;
+
+/// What the two kinds of system parameters for a resource remember from step to step.
+struct Systems<T: Resource<Mutability = Mutable>>(Reader<T>, Writer<T>);
+
+impl<T: Resource<Mutability = Mutable>> Systems<T> {
+    fn new(world: &mut World) -> Self {
+        Self(SystemState::new(world), SystemState::new(world))
+    }
+
+    /// The resource as the parameters and the world find it, and through its entity.
+    fn same(&mut self, world: &mut World, id: ComponentId, what: &str) -> bool {
+        let address = |r: &T| std::ptr::from_ref(r) as usize;
+        let through = world.resource_entities().get(id).and_then(|e| world.get_entity(e).ok()).and_then(|e| {
+            let r = e.get_ref::<T>()?;
+            Some((address(&r), r.added(), r.last_changed()))
+        });
+        let direct = world.get_resource_ref::<T>().map(|r| (address(&r), r.added(), r.last_changed()));
+        assert_eq!(direct, through, "{what}");
+        assert_eq!(world.contains_resource::<T>(), direct.is_some(), "{what}");
+        // Twice: the first lookup may be the one that finds the place.
+        for _ in 0..2 {
+            let read = self.0.get(world).unwrap().map(|r| (address(&r), r.added(), r.last_changed()));
+            assert_eq!(read, through, "{what}");
+            let write = self.1.get_mut(world).unwrap().map(|r| (address(&r), r.added(), r.last_changed()));
+            assert_eq!(write, through, "{what}");
+        }
+        direct.is_some()
+    }
 }
 
 #[test]
@@ -44,13 +64,14 @@ fn a_resource_is_the_one_its_entity_has() {
         // Case 8 is an error, and goes on.
         world.insert_resource(bevy::ecs::error::FallbackErrorHandler(bevy::ecs::error::ignore));
         let (r, text) = (world.register_component::<R>(), world.register_component::<Text>());
+        let (mut r_systems, mut text_systems) = (Systems::<R>::new(&mut world), Systems::<Text>::new(&mut world));
         let mut expected: Option<u32> = None;
         let mut expected_text: Option<String> = None;
         let mut others: Vec<Entity> = Vec::new();
         let (mut there, mut gone) = (0, 0);
         for step in 0..400 {
             let value = below(1000) as u32;
-            let what = below(12);
+            let what = below(13);
             match what {
                 0 | 1 => {
                     world.insert_resource(R(value));
@@ -101,10 +122,19 @@ fn a_resource_is_the_one_its_entity_has() {
                         world.despawn(e);
                     }
                 }
+                // Its entity is no longer the one for this resource, and loses it for that.
+                11 => {
+                    if let Some(e) = world.resource_entities().get(r) {
+                        world.entity_mut(e).remove::<IsResource>();
+                        assert!(world.get::<R>(e).is_none());
+                        expected = None;
+                        others.push(e);
+                    }
+                }
                 _ => {}
             }
             let what = format!("seed {seed}, step {step}, after {what}");
-            for found in [same::<R>(&world, r, &what), same::<Text>(&world, text, &what)] {
+            for found in [r_systems.same(&mut world, r, &what), text_systems.same(&mut world, text, &what)] {
                 there += usize::from(found);
                 gone += usize::from(!found);
             }
@@ -113,6 +143,6 @@ fn a_resource_is_the_one_its_entity_has() {
         }
         assert!(there > 100 && gone > 100, "{there}, {gone}");
         world.clear_entities();
-        assert!(!same::<R>(&world, r, "cleared") && !same::<Text>(&world, text, "cleared"));
+        assert!(!r_systems.same(&mut world, r, "cleared") && !text_systems.same(&mut world, text, "cleared"));
     }
 }

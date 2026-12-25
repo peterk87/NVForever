@@ -233,9 +233,10 @@ impl<'w> ContiguousComponentTicksRef<'w> {
     /// time the query ran, this method returns `Some(false)`.
     pub fn summary_tick_is_changed(&self) -> Option<bool> {
         self.summary_tick.map(|summary_tick| {
+            // NVForever: also yes if it is ahead of `this_run` (see there).
             summary_tick
                 .get()
-                .is_newer_than(self.last_run, self.this_run)
+                .may_be_newer_than(self.last_run, self.this_run)
         })
     }
 }
@@ -390,12 +391,23 @@ impl<'w> ContiguousComponentTicksMut<'w> {
 
     /// Returns mutable added ticks' slice.
     pub fn added_mut(&mut self) -> &mut [Tick] {
+        self.nvf_may_be_written();
         self.added
     }
 
     /// Returns mutable changed ticks' slice.
     pub fn changed_mut(&mut self) -> &mut [Tick] {
+        self.nvf_may_be_written();
         self.changed
+    }
+
+    /// NVForever: the ticks are given out to be written, so the summary tick has to be as new as
+    /// any that may be put there.
+    #[inline]
+    fn nvf_may_be_written(&self) {
+        if let Some(summary_tick) = self.summary_tick {
+            summary_tick.set(self.this_run);
+        }
     }
 
     /// Returns mutable changed by locations' slice.
@@ -833,6 +845,13 @@ pub struct ContiguousRef<'w, T> {
 }
 
 impl<'w, T> ContiguousRef<'w, T> {
+    /// NVForever: no value of the whole column was changed after this tick. None if the column
+    /// does not know.
+    #[inline]
+    pub fn summary_tick(&self) -> Option<Tick> {
+        self.ticks.summary_tick.map(AtomicTick::get)
+    }
+
     /// Returns the reference wrapped by this type. The reference is allowed to outlive `self`, which makes this method more flexible than simply borrowing `self`.
     pub fn into_inner(self) -> &'w [T] {
         self.value
@@ -1127,13 +1146,13 @@ impl<'w, T> ContiguousMut<'w, T> {
     /// Returns the mutable added ticks' slice.
     #[inline]
     pub fn added_ticks_slice_mut(&mut self) -> &mut [Tick] {
-        self.ticks.added
+        self.ticks.added_mut()
     }
 
     /// Returns the mutable changed ticks' slice.
     #[inline]
     pub fn changed_ticks_slice_mut(&mut self) -> &mut [Tick] {
-        self.ticks.changed
+        self.ticks.changed_mut()
     }
 
     /// Returns the mutable changed by ticks' slice
@@ -1142,6 +1161,22 @@ impl<'w, T> ContiguousMut<'w, T> {
         &mut self,
     ) -> MaybeLocation<&mut [&'static Location<'static>]> {
         self.ticks.changed_by.as_deref_mut()
+    }
+
+    /// NVForever: marks the component in `row` of this table as changed, as a write through
+    /// [`Mut`] does.
+    ///
+    /// # Panics
+    /// If there is no such row.
+    #[inline]
+    #[track_caller]
+    pub fn mark_changed(&mut self, row: usize) {
+        let ticks = &mut self.ticks;
+        ticks.changed[row] = ticks.this_run;
+        ticks.changed_by.as_mut().map(|by| by[row] = Location::caller());
+        if let Some(summary_tick) = ticks.summary_tick {
+            summary_tick.set(ticks.this_run);
+        }
     }
 
     /// Marks all components as changed.
@@ -1514,6 +1549,10 @@ impl<'w> DetectChangesMut for MutUntyped<'w> {
     fn set_changed(&mut self) {
         *self.ticks.changed = self.ticks.this_run;
         self.ticks.changed_by.assign(MaybeLocation::caller());
+        // NVForever: as `Mut` does; upstream leaves it out here.
+        if let Some(summary_tick) = self.ticks.summary_tick {
+            summary_tick.set(self.ticks.this_run);
+        }
     }
 
     #[inline]
@@ -1522,6 +1561,10 @@ impl<'w> DetectChangesMut for MutUntyped<'w> {
         *self.ticks.changed = self.ticks.this_run;
         *self.ticks.added = self.ticks.this_run;
         self.ticks.changed_by.assign(MaybeLocation::caller());
+        // NVForever: as `Mut` does; upstream leaves it out here.
+        if let Some(summary_tick) = self.ticks.summary_tick {
+            summary_tick.set(self.ticks.this_run);
+        }
     }
 
     #[inline]
@@ -1529,6 +1572,10 @@ impl<'w> DetectChangesMut for MutUntyped<'w> {
     fn set_last_changed(&mut self, last_changed: Tick) {
         *self.ticks.changed = last_changed;
         self.ticks.changed_by.assign(MaybeLocation::caller());
+        // NVForever: as `Mut` does; upstream leaves it out here.
+        if let Some(summary_tick) = self.ticks.summary_tick {
+            summary_tick.set(self.ticks.this_run);
+        }
     }
 
     #[inline]
@@ -1537,6 +1584,10 @@ impl<'w> DetectChangesMut for MutUntyped<'w> {
         *self.ticks.added = last_added;
         *self.ticks.changed = last_added;
         self.ticks.changed_by.assign(MaybeLocation::caller());
+        // NVForever: as `Mut` does; upstream leaves it out here.
+        if let Some(summary_tick) = self.ticks.summary_tick {
+            summary_tick.set(self.ticks.this_run);
+        }
     }
 
     #[inline]

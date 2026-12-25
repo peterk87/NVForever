@@ -663,6 +663,13 @@ where
     }
 
     #[inline]
+    fn nvf_has_to_apply(&mut self) -> bool {
+        self.state
+            .as_mut()
+            .is_none_or(|state| F::Param::nvf_has_to_apply(&mut state.param))
+    }
+
+    #[inline]
     unsafe fn run_unsafe(
         &mut self,
         input: SystemIn<'_, Self>,

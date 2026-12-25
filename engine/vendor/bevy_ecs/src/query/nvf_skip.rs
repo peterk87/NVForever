@@ -12,10 +12,20 @@
 //! and it has given out none of these rows yet, nor will it. A query on several threads asks
 //! each about its own rows only.
 //!
+//! Most tables have no such row at all. Each column keeps the tick of its youngest change
+//! (upstream's summary tick, which every table component has here), so
+//! [`QueryFilter::table_may_match`] leaves a table that has been still since the system last ran
+//! after one comparison, without a look at its ticks.
+//!
+//! For those tables in which nothing at all was written, the most of them, that comparison is
+//! made before the query looks up its columns in the table ([`Quiet`],
+//! storage/table/nvf_newest.rs).
+//!
 //! `NVF_ECS_SKIP_ROWS=0`: every row is asked for, as upstream does.
 //!
 //! [`QueryFilter::rows_may_match`]: super::QueryFilter::rows_may_match
 //! [`QueryFilter::filter_fetch`]: super::QueryFilter::filter_fetch
+//! [`QueryFilter::table_may_match`]: super::QueryFilter::table_may_match
 
 use core::{
     cell::UnsafeCell,
@@ -25,7 +35,14 @@ use core::{
 
 use bevy_ptr::{ThinSlicePtr, UnsafeCellDeref};
 
-use crate::change_detection::{Tick, MAX_CHANGE_AGE};
+use crate::{
+    archetype::Archetypes,
+    change_detection::{Tick, MAX_CHANGE_AGE},
+    query::{DebugCheckedUnwrap, QueryFilter},
+    storage::Tables,
+};
+
+use super::StorageId;
 
 /// A stretch: 256 bytes of ticks for each component.
 pub(super) const ROWS: u32 = 64;
@@ -44,7 +61,7 @@ pub fn set_skip_rows(on: bool) {
 }
 
 #[inline]
-fn is_on() -> bool {
+pub(super) fn is_on() -> bool {
     match STATE.load(Relaxed) {
         ON => true,
         OFF => false,
@@ -91,4 +108,56 @@ pub(super) unsafe fn any_newer(
     });
     let since_system = this_run.relative_to(last_run).get().min(MAX_CHANGE_AGE);
     since_system > youngest.min(MAX_CHANGE_AGE)
+}
+
+/// The question whether a table was written at all since the last run.
+#[derive(Clone, Copy)]
+pub(super) struct Quiet {
+    /// Whether that says anything about the query.
+    ask: bool,
+    last_run: Tick,
+    this_run: Tick,
+}
+
+impl Quiet {
+    /// `only_changes`: that of the query's state.
+    #[inline]
+    pub(super) fn new<F: QueryFilter>(only_changes: bool, last_run: Tick, this_run: Tick) -> Self {
+        Self {
+            ask: F::ONLY_CHANGES && only_changes && is_on(),
+            last_run,
+            this_run,
+        }
+    }
+
+    /// Whether the filter would refuse every row of this table or archetype.
+    ///
+    /// # Safety
+    ///
+    /// It must be one of those that the query matched, a table if `is_dense` and an archetype
+    /// otherwise.
+    #[inline(always)]
+    pub(super) unsafe fn skips<F: QueryFilter>(
+        &self,
+        tables: &Tables,
+        archetypes: &Archetypes,
+        storage: StorageId,
+        is_dense: bool,
+    ) -> bool {
+        if !(F::ONLY_CHANGES && self.ask) {
+            return false;
+        }
+        // SAFETY: The caller ensures that it is a table or an archetype, and matched ones are
+        // there.
+        let table = unsafe {
+            if is_dense {
+                storage.table_id
+            } else {
+                archetypes.get(storage.archetype_id).debug_checked_unwrap().table_id()
+            }
+        };
+        // SAFETY: As above.
+        let newest = unsafe { tables.newest_tick(table) };
+        !newest.may_be_newer_than(self.last_run, self.this_run)
+    }
 }

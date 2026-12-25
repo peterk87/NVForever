@@ -1,7 +1,7 @@
 use crate::{
     change_detection::{AtomicTick, CheckChangeTicks, ComponentTicks, MaybeLocation, Tick},
     component::ComponentInfo,
-    storage::{blob_array::BlobArray, thin_array_ptr::ThinArrayPtr, TableRow},
+    storage::{blob_array::BlobArray, thin_array_ptr::ThinArrayPtr, NewestTick, TableRow},
 };
 use bevy_ptr::{OwningPtr, Ptr, UnsafeCellDeref};
 use core::{cell::UnsafeCell, mem::needs_drop, num::NonZeroUsize, panic::Location};
@@ -253,23 +253,6 @@ impl Column {
     ) {
         debug_assert!(self.data.layout() == src.data.layout());
 
-        // Making this a cold path avoids most of the performance cost.
-        #[cold]
-        fn update_summary_tick_from_row(
-            changed_ticks: &ThinArrayPtr<UnsafeCell<Tick>>,
-            summary_tick: &AtomicTick,
-            dst_row: TableRow,
-            this_run: Tick,
-        ) {
-            // SAFETY:
-            // - Changed tick just got initialized at dst_row
-            // - There are no mutable references to the changed tick
-            let row_change_tick = unsafe { changed_ticks.get_unchecked(dst_row.index()).read() };
-            if row_change_tick.is_newer_than(summary_tick.get(), this_run) {
-                summary_tick.set(row_change_tick);
-            }
-        }
-
         // SAFETY:
         // In bounds, same layout & correct last element index as per preconditions
         unsafe {
@@ -303,8 +286,14 @@ impl Column {
             );
         }
 
-        if let Some(summary_tick) = &self.summary_tick {
-            update_summary_tick_from_row(&self.changed_ticks, summary_tick, dst_row, this_run);
+        if let Some(summary_tick) = &mut self.summary_tick {
+            // NVForever: the row's added tick too, for `Added` leaves a table by this one as
+            // well, and `set_last_changed` can put a row's changed tick before it.
+            for ticks in [&self.changed_ticks, &self.added_ticks] {
+                // SAFETY: The row was just written, and nothing else has a reference to it.
+                let tick = unsafe { ticks.get_unchecked(dst_row.index()).read() };
+                summary_tick.set_older(tick, this_run);
+            }
         }
     }
 
@@ -331,11 +320,8 @@ impl Column {
         }
 
         // Update the summary tick, if one is present.
-        if let Some(summary_tick) = &self.summary_tick {
-            let mut summary_tick_value = summary_tick.get();
-            if summary_tick_value.check_tick(check) {
-                summary_tick.set(summary_tick_value);
-            }
+        if let Some(summary_tick) = &mut self.summary_tick {
+            summary_tick.check_tick(check);
         }
     }
 
@@ -522,9 +508,16 @@ impl Column {
         self.summary_tick.as_ref()
     }
 
-    /// Separate method for the sake of using `#[cold]`,
-    /// since most components won't have summary ticks.
-    #[cold]
+    /// NVForever, tables nobody wrote (nvf_newest.rs): the column is in the table with this tick.
+    pub(super) fn hand_on_to(&mut self, table: &NewestTick) {
+        if let Some(summary_tick) = &mut self.summary_tick {
+            summary_tick.hand_on_to(table.clone());
+        }
+    }
+
+    /// NVForever: not `#[cold]`, as it was upstream: every component in a table has one now
+    /// ([`Component::HAS_SUMMARY_TICK`](crate::component::Component::HAS_SUMMARY_TICK)).
+    #[inline]
     fn update_summary_tick(summary_tick: &AtomicTick, tick: Tick) {
         summary_tick.set(tick);
     }

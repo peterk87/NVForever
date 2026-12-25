@@ -60,6 +60,8 @@ impl FromWorld for WorldId {
 
 // SAFETY: World metadata is registered and accessed.
 unsafe impl SystemParam for WorldId {
+    const NVF_EMPTY_APPLY: bool = true;
+
     type State = ();
 
     type Item<'world, 'state> = WorldId;

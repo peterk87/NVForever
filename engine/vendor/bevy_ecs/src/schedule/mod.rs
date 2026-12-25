@@ -6,6 +6,7 @@ mod config;
 mod error;
 mod executor;
 mod node;
+mod nvf_never;
 mod pass;
 mod schedule;
 mod set;
@@ -13,6 +14,7 @@ mod stepping;
 
 pub use self::graph::GraphInfo;
 pub use self::{condition::*, config::*, error::*, executor::*, node::*, schedule::*, set::*};
+pub use nvf_never::{nvf_never, nvf_only_if};
 pub use pass::{FlattenedDependencies, ScheduleBuildPass};
 
 /// An implementation of a graph data structure.

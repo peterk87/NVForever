@@ -687,8 +687,9 @@ pub trait Component: Send + Sync + 'static {
     /// Summary ticks are only valid for table components. If the component is a
     /// sparse set component, this method must return false.
     ///
-    /// By default, this constant is set to false.
-    const HAS_SUMMARY_TICK: bool = false;
+    /// NVForever (engine/vendor/README.md, "Tables skipped"): upstream's default is false. Here
+    /// every table component has one, and `Changed` and `Added` leave whole tables by it.
+    const HAS_SUMMARY_TICK: bool = matches!(Self::STORAGE_TYPE, StorageType::Table);
 }
 
 mod private {

@@ -134,7 +134,7 @@ fn skipping_rows_gives_the_same_entities() {
                 let at = r.below(entities.len() as u32) as usize;
                 let value = r.below(1000);
                 let mut e = world.entity_mut(entities[at]);
-                match r.below(12) {
+                match r.below(16) {
                     0 => drop(e.insert(A(value))),
                     1 => drop(e.remove::<B>()),
                     2 => drop(e.insert(B(value))),
@@ -159,10 +159,36 @@ fn skipping_rows_gives_the_same_entities() {
                             b.0 = value;
                         }
                     }
+                    // The other ways to change one, or to say when it was.
+                    9 => {
+                        let c = e.world().component_id::<C>();
+                        if let Some(mut c) = c.and_then(|c| e.get_mut_by_id(c).ok()) {
+                            c.set_changed();
+                        }
+                    }
+                    10 => {
+                        let before = e.world().last_change_tick();
+                        if let Some(mut b) = e.get_mut::<B>() {
+                            b.set_last_changed(before);
+                        }
+                    }
+                    11 => {
+                        if let Some(mut c) = e.get_mut::<C>() {
+                            c.set_added();
+                        }
+                    }
                     _ => {
                         if let Some(mut a) = e.get_mut::<A>() {
                             a.0 = value;
                         }
+                    }
+                }
+            }
+            if r.one_in(3) {
+                let row = r.below(20) as usize;
+                for mut table in world.query::<&mut B>().contiguous_iter_mut(&mut world).unwrap() {
+                    if row < table.as_ref().len() {
+                        table.mark_changed(row);
                     }
                 }
             }
@@ -209,6 +235,35 @@ fn a_single_change_is_found_once() {
         assert_eq!(found[0], found[1]);
         assert_eq!(found[0].len(), usize::from(step % 3 == 0));
     }
+}
+
+/// The tick a table is left by is not a row's own: the youngest stays through every way to set
+/// an older one, and goes along when the row moves to another table.
+#[test]
+fn a_table_is_not_left_for_an_older_tick() {
+    let _alone = alone();
+    set_skip_rows(true);
+    let mut world = World::new();
+    let [one, two] = [1, 2].map(|i| world.spawn((A(i), C(i))).id());
+    let kept = [world.component_id::<A>(), Some(world.register_component::<S>())].map(|id| world.components().get_info(id.unwrap()).unwrap().summary_tick());
+    assert_eq!(kept, [true, false], "tables only");
+    world.clear_trackers();
+    let before = world.last_change_tick();
+    world.increment_change_tick();
+    world.entity_mut(one).get_mut::<A>().unwrap().0 = 5;
+    // Older than what the first one has now, but still news.
+    world.entity_mut(two).get_mut::<A>().unwrap().set_last_changed(before);
+    assert_eq!(world.query_filtered::<Entity, Changed<A>>().iter(&world).collect::<Vec<_>>(), [one]);
+
+    // Added now, changed long ago, then moved to a table of its own.
+    world.clear_trackers();
+    let before = world.last_change_tick();
+    world.increment_change_tick();
+    world.entity_mut(two).insert(B(1));
+    world.entity_mut(two).get_mut::<B>().unwrap().set_last_changed(before);
+    world.entity_mut(two).remove::<C>();
+    assert_eq!(world.query_filtered::<Entity, Added<B>>().iter(&world).collect::<Vec<_>>(), [two]);
+    assert_eq!(world.query_filtered::<Entity, Changed<B>>().iter(&world).count(), 0);
 }
 
 /// `cargo test --release -p nvf-assets --test changed_rows -- --ignored --nocapture`

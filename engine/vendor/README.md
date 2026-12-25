@@ -2777,11 +2777,11 @@ The manifest uses `readme = false` because the upstream readme is omitted.
 ## bevy_ecs 0.20.1 (MIT OR Apache-2.0, Bevy)
 
 The crate is from Cargo.lock (SHA-256 9c546460b4e5dbe72a5e8fce733e9306f747d9a74fd0cd67842ee10831d09aa3).
-Both licenses are included. In a std build without hotpatching, set
-`NVF_ECS_PLAN=1` to precompute first visits to run conditions and avoid dynamic
-barrier checks for plain functions. Level `2` also skips final apply calls
-known to be empty for built-in parameters. Unset or `0` uses the original
-schedule traversal. All other system types retain the dynamic fallback.
+Both licenses are included. A std build without hotpatching precomputes the first
+visits to run conditions, avoids dynamic barrier checks for plain functions, and skips
+final apply calls known to be empty for built-in parameters. `NVF_ECS_PLAN=1` leaves
+out the last of these, `0` uses the original schedule traversal; before 2026-12-24 that
+was the default. All other system types retain the dynamic fallback.
 Use known resource storage types in system parameters. Recheck the
 entity, its generation and the ticks on every access.
 
@@ -2799,14 +2799,125 @@ loop they had. Which entities come out, and in which order, is as before
 (`nvf-assets/tests/changed_rows.rs` and `changed_assets.rs` compare both ways).
 `NVF_ECS_SKIP_ROWS=0` turns it off.
 
-**The only one in its set** (2026-12-24, `src/storage/sparse_set.rs`). A resource is a component
-of one entity, in a sparse set of its own. Reading one took the resource table, the entity table,
-the set, its index and then the value: a cache line each, about 17,000 times a frame [observed:
-counts of 14 training runs]. `ComponentSparseSet::only` names the entity in row 0 while it is the
-only one the set has had since it was last empty, next to the pointers to the values. A lookup
-of just that entity needs neither the entity table nor the index: a despawn takes an entity out
-of its sets before its index can be used again. Any other lookup goes the old way.
-`nvf-assets/tests/resource_lookup.rs` compares it with the way through the entity.
+**Tables skipped** (2026-12-24, same files). Upstream can keep one tick for a whole column of a
+table, as young as its youngest change (`#[component(summary_tick)]`), and uses it for code that
+goes through columns itself. Here every component kept in tables has one, and
+`QueryFilter::table_may_match` leaves a table by it before any of its rows' ticks are read: most
+tables have been still since the system last ran. `initialize_unchecked`, `replace_unchecked` and
+the like were `#[cold]` where they set it, and are not now. For filters to rely on it three things
+are different from upstream: `MutUntyped` sets it too, setting it never puts it back
+(`AtomicTick::set`; two systems can write rows of one column at the same time), and a row that
+moves to another table brings its added tick along as well. `ContiguousMut::mark_changed` marks
+one row, for the visibility pass. `changed_rows.rs` covers every way to change a tick.
+[observed: 7,000 rows in four tables, a test machine: one filter 0.4 to 0.6 us -> 5 ns with nothing changed].
+
+**Tables nobody wrote** (2026-12-24, `src/storage/table/nvf_newest.rs`). For the comparison above a
+query first looks up its columns in the table, for each filter and each part of its data, and a
+frame has hundreds of queries that match hundreds of tables. The tick of the newest change in any
+column of a table is kept too, side by side for all tables, and a query whose filter takes only
+changes (`QueryFilter::ONLY_CHANGES`: `Added`, `Changed`, tuples with one of them, `Or` of nothing
+else) passes over a table by that before it looks at it, tables and archetypes alike. A column hands
+its tick on when it gets a newer one, which is the first write of a system's run. A row that comes
+from another table may bring ticks of an hour ago; those are compared by age and never put the
+table's back (`AtomicTick::set_older`). A state made from another query's (`transmute`, `join`,
+builders) does not use it, for its list may have tables the filter does not match. Tests: in the
+file, and `changed_rows.rs`. `NVF_ECS_SKIP_ROWS=0` turns it off with the others.
+A system that begins later may write another row, or another component of the table, while this one
+runs on another thread. The table's tick is then ahead of this one's run and hides what was written
+before, so the comparison for a whole column or table (`Tick::may_be_newer_than`) says yes to a
+tick that is ahead, and the rows are asked. For the same reason a new table begins with the tick
+of the last check of all ticks and not with 0, which in time would seem to be ahead.
+
+**Straight to the set of a resource** (2026-12-24, `NvfResource` in `src/system/system_param.rs`,
+`src/storage/sparse_set.rs`). A resource is a component of one entity, in a sparse set of its own.
+Reading one took the resource table, the entity table, the list of sets, the set, its index and
+then the value: a cache line each, about 17,000 times a frame [observed: counts of 14 training
+runs]. `Res` and `ResMut` now remember the place of the set in the list, which a set keeps, and
+`ComponentSparseSet::resource` says, next to the pointers to the values, that the one entity in
+the set is the one the world has the resource on. The whole way finds that out; a change of the
+set or of the world's entity for the resource unsets it. A set starts with room for one instead of
+64, so the values of the resources lie together and not on pages of their own.
+`nvf-assets/tests/resource_lookup.rs` compares it with the way through the entity. [observed: 4,096
+different resources read by 512 systems, a test machine, caches cold: 64 to 71 us before, 38 to 62
+after; the machine was busy with a build].
+
+**Shared loops** (2026-12-24, `src/nvf_share.rs`). Upstream's parallel queries hand every batch to
+`TaskPool::scope`, and the thread that waits there takes tasks from the pool's queue, anybody's.
+The main thread encoded render passes while it waited for a few microseconds of work of its own
+[observed: sampled call stacks]. `nvf_share::share` lets the asking thread work off its batches
+itself and pool threads join in when they are free; `par_iter` and its relatives in
+`query/state.rs` go through it, and so do nvf-play's and nvforever's own loops (`share_map`,
+`share_chunks`, `share_chunks_mut`). The batches are the ones they were, but for small tables,
+which are no longer limited to 128 a batch. With no upstream equivalent of "one task for each",
+a batch must not wait for another one. `nvf-assets/tests/shared_loops.rs`.
+`NVF_SHARED_LOOPS=0` goes back to `scope`.
+Without the feature `multi_threaded`, and in the browser, `share` is a plain loop.
+
+**New archetypes** (2026-12-24, `QueryState::update_archetypes_unsafe_world_cell`): every query of
+every system asks on every run whether there are any. The comparison that says "no" is made in
+the caller now, before anything else is read; the search is a function of its own.
+
+**Nothing to apply** (2026-12-24, `SystemParam::nvf_has_to_apply`). Upstream applies every system
+with commands at the next `ApplyDeferred`, and most of them queued none. The single-threaded
+executor asks the parameters right after the run, when their state is still in the caches, and
+leaves the system out if none has anything. A parameter that has no answer of its own is applied as
+before. The parameters that `#[derive(SystemParam)]` makes answer for their fields, for which
+`bevy_ecs_macros` is changed too. `NVF_ECS_PLAN=2` turns it off.
+
+**Code asked for ahead** (2026-12-24, `src/schedule/executor/nvf_ahead.rs`). A frame runs about
+two thousand systems and conditions once each, and between two runs of one of them its code has
+left the core's caches: a fifth to a quarter of the main thread's work was waiting at the first
+instruction of some function [observed: exact samples of the program counter, a test machine, one
+exterior save]. The single-threaded executor knows what comes next, and asks for the first
+1,024 bytes of the code of the system two further on, and of its conditions, with prefetch
+instructions, which nothing waits for. [observed: the same, on and off in alternate seconds of
+one run: the systems' own part -190 us of 1,690 us a frame; less with 128 to 512 bytes; nothing
+gained from asking for the systems' state too, so it does not]. Many systems share functions and
+have small ones next to each other, and a line asked for in the last 32 starts is not asked for
+again. `NVF_AHEAD=0` turns it off, `NVF_AHEAD=<systems>,<bytes of code>` sets it.
+
+**Watches** (2026-12-24, `src/nvf_watch.rs`, new). `NvfWatch` says whether a component of some
+entities, a resource or a kind of message was written, or a component removed, since it was last
+asked. It is a run condition for groups of systems that exist once for each kind of something
+(bevy_pbr, "Kinds nobody touched"). It uses the ticks of tables and columns above, so it may say
+"yes" for nothing and never "no" for something; the tests compare it with what a system sees. For
+a component without such a tick (kept in a sparse set, say) it always says yes, and it begins
+again when it is asked about another world.
+
+**Systems that never run** (2026-12-24, `src/schedule/nvf_never.rs`, new). Whether a test aid or a
+diagnostic runs at all is known when the program starts, from its environment, but each was a
+system, or a system and a condition, asked in every frame. `nvf_only_if(on, systems)` puts them
+under the condition `nvf_never` unless `on`, which the single-threaded executor knows when it lays
+out a schedule: such a system keeps its place in the order, so that whoever is after it still is
+after what it is after, and is neither called nor asked anything. The conditions of a set are asked
+at the first member that can run. Other executors ask the condition, which says no. Tests: in the
+file. `NVF_ECS_PLAN=0` turns it off with the rest of the plan.
+
+**The order of the code** (2026-12-24). The linker lays the systems out by crate, or with a
+profile by how hot they are; run one after another, each is on a page of its own. In the order
+they run (each followed by what it calls) the same compiled code waits less: `NVF_RUN_ORDER=FILE`
+writes, half a minute after the start, a line for each schedule: thread, address of the symbol
+`nvf_run_order_base`, addresses of its systems and conditions in their order. Named with the
+program's symbol table that makes a list for the linker (`-order_file` of Apple's ld,
+`--symbol-ordering-file` of lld). It changes no compiled code, and a name that is missing or too
+many does no harm. [observed: a test machine, the same objects linked both ways: main thread 4.0 ->
+3.8 ms a frame with the code asked for ahead; both together against neither 4.3 to 5.0 -> 3.7].
+
+**The systems' times** (2026-12-24, `src/nvf_times.rs`). `NVF_SYSTEM_TIMES=FILE` times every run of
+every system and adds a table to FILE each 20 seconds: window, sum in ms, runs, then mean, median,
+99 in a hundred and longest in µs, and the name. A system's time leaves out what other systems
+took on its thread meanwhile. It is for finding what is cheap in most frames and dear in a few,
+which sampling does not show. What a system queued has a line of its own when it is applied.
+`NVF_SYNC_SYSTEMS=1` keeps the runs of 0.1 ms and more for a thread that asks
+(`nvf_take_long_runs`): the game's `sync slow frame` lines name them (nvforever `sync_log.rs`).
+Without the variables a run costs one comparison more.
+
+## bevy_ecs_macros 0.20.1 (MIT OR Apache-2.0, Bevy)
+
+The crate is from Cargo.lock (SHA-256 2e50a452e8705504c04f80d359be23bcae829053ef58fdd17572d509a1f460b8).
+Both licenses are included. One change, in `derive_system_param` (`src/lib.rs`): the parameter made
+hands `NVF_EMPTY_APPLY` and `nvf_has_to_apply` on to its fields (bevy_ecs above, "Nothing to
+apply"). Drop it together with those.
 
 ## bevy_ui 0.20.1 (MIT OR Apache-2.0, Bevy)
 

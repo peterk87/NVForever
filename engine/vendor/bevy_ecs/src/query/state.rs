@@ -94,6 +94,9 @@ pub struct QueryState<D: QueryData, F: QueryFilter = ()> {
     // Represents whether this query iteration is dense or not. When this is true
     // `matched_storage_ids` stores `TableId`s, otherwise it stores `ArchetypeId`s.
     pub(super) is_dense: bool,
+    /// NVForever, tables nobody wrote (query/nvf_skip.rs): [`QueryFilter::ONLY_CHANGES`], and
+    /// the filter matches every table in the list. A list from another query may have more.
+    pub(super) only_changes: bool,
     pub(crate) fetch_state: D::State,
     pub(crate) filter_state: F::State,
     #[cfg(feature = "trace")]
@@ -288,6 +291,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             archetype_generation: ArchetypeGeneration::initial(),
             matched_storage_ids: Vec::new(),
             is_dense,
+            only_changes: F::ONLY_CHANGES,
             fetch_state,
             filter_state,
             component_access,
@@ -331,6 +335,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             archetype_generation: ArchetypeGeneration::initial(),
             matched_storage_ids: Vec::new(),
             is_dense,
+            only_changes: false,
             fetch_state,
             filter_state,
             component_access,
@@ -562,27 +567,37 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
     /// # Panics
     ///
     /// If `world` does not match the one used to call `QueryState::new` for this instance.
+    // NVForever: every query of every system asks this on every run, and
+    // almost always nothing is new. That answer is one comparison, made in
+    // the caller; the search is a function of its own.
+    #[inline]
     pub fn update_archetypes_unsafe_world_cell(&mut self, world: UnsafeWorldCell) {
         self.validate_world(world.id());
         D::update_archetypes(&mut self.fetch_state, world);
         F::update_archetypes(&mut self.filter_state, world);
+        if self.archetype_generation != world.archetypes().generation() {
+            self.nvf_add_new_archetypes(world);
+        }
+    }
+
+    /// The rest of [`Self::update_archetypes_unsafe_world_cell`]: `world` is
+    /// this state's own and has archetypes that this state has not seen.
+    #[cold]
+    #[inline(never)]
+    fn nvf_add_new_archetypes(&mut self, world: UnsafeWorldCell) {
         if self.component_access.required.is_clear() {
             let archetypes = world.archetypes();
             let old_generation =
                 core::mem::replace(&mut self.archetype_generation, archetypes.generation());
 
             for archetype in &archetypes[old_generation..] {
-                // SAFETY: The validate_world call ensures that the world is the same the QueryState
-                // was initialized from.
+                // SAFETY: The caller's validate_world call ensures that the world is the same the
+                // QueryState was initialized from.
                 unsafe {
                     self.new_archetype(archetype);
                 }
             }
         } else {
-            // skip if we are already up to date
-            if self.archetype_generation == world.archetypes().generation() {
-                return;
-            }
             // if there are required components, we can optimize by only iterating through archetypes
             // that contain at least one of the required components
             let potential_archetypes = self
@@ -606,8 +621,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
                     }
                     // SAFETY: get_potential_archetypes only returns archetype ids that are valid for the world
                     let archetype = &world.archetypes()[*archetype_id];
-                    // SAFETY: The validate_world call ensures that the world is the same the QueryState
-                    // was initialized from.
+                    // SAFETY: The caller's validate_world call ensures that the world is the same the
+                    // QueryState was initialized from.
                     unsafe {
                         self.new_archetype(archetype);
                     }
@@ -757,6 +772,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             archetype_generation: self.archetype_generation,
             matched_storage_ids: self.matched_storage_ids.clone(),
             is_dense,
+            only_changes: false,
             fetch_state,
             filter_state,
             component_access: self_access,
@@ -905,6 +921,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             archetype_generation: self.archetype_generation,
             matched_storage_ids,
             is_dense,
+            only_changes: false,
             fetch_state: new_fetch_state,
             filter_state: new_filter_state,
             component_access: joined_component_access,
@@ -1633,85 +1650,79 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // NOTE: If you are changing query iteration code, remember to update the following places, where relevant:
         // QueryIter, QueryIterationCursor, QueryManyIter, QueryCombinationIter,QueryState::par_fold_init_unchecked_manual,
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
-        use arrayvec::ArrayVec;
+        // NVForever: the batches are listed first and then worked off together
+        // (`crate::nvf_share`), instead of a task in a scope for each.
+        enum Batch {
+            /// This many of `small`, from the first one.
+            Small(usize, usize),
+            Part(StorageId, core::ops::Range<u32>),
+        }
+        let mut batches: Vec<Batch> = Vec::new();
+        // The storages smaller than a batch, one after another.
+        let mut small: Vec<StorageId> = Vec::new();
+        let mut first = 0;
+        let mut queued = 0;
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
-            // SAFETY: We only access table data that has been registered in `self.component_access`.
-            let tables = unsafe { &world.storages().tables };
-            let archetypes = world.archetypes();
-            let mut batch_queue = ArrayVec::new();
-            let mut queue_entity_count = 0;
-
-            // submit a list of storages which smaller than batch_size as single task
-            let submit_batch_queue = |queue: &mut ArrayVec<StorageId, 128>| {
-                if queue.is_empty() {
-                    return;
-                }
-                let queue = core::mem::take(queue);
-                let mut func = func.clone();
-                let init_accum = init_accum.clone();
-                scope.spawn(async move {
-                    #[cfg(feature = "trace")]
-                    let _span = self.par_iter_span.enter();
-                    let mut iter = self
-                        .query_unchecked_manual_with_ticks(world, last_run, this_run)
-                        .into_iter();
-                    let mut accum = init_accum();
-                    for storage_id in queue {
-                        accum = iter.fold_over_storage_range(accum, &mut func, storage_id, None);
-                    }
-                });
+        let tables = &world.storages().tables;
+        let archetypes = world.archetypes();
+        let quiet = super::nvf_skip::Quiet::new::<F>(self.only_changes, last_run, this_run);
+        for storage_id in &self.matched_storage_ids {
+            // SAFETY: The storages are the ones this query matched, all tables or all
+            // archetypes.
+            if unsafe { quiet.skips::<F>(tables, archetypes, *storage_id, self.is_dense) } {
+                continue;
+            }
+            let count = if self.is_dense {
+                tables[storage_id.table_id].entity_count()
+            } else {
+                archetypes[storage_id.archetype_id].len()
             };
-
-            // submit single storage larger than batch_size
-            let submit_single = |count, storage_id: StorageId| {
+            // skip empty storage
+            if count == 0 {
+                continue;
+            }
+            // a storage of at least one batch is cut up
+            if count >= batch_size {
                 for offset in (0..count).step_by(batch_size as usize) {
-                    let mut func = func.clone();
-                    let init_accum = init_accum.clone();
                     let len = batch_size.min(count - offset);
-                    let batch = offset..offset + len;
-                    scope.spawn(async move {
-                        #[cfg(feature = "trace")]
-                        let _span = self.par_iter_span.enter();
-                        let accum = init_accum();
-                        self.query_unchecked_manual_with_ticks(world, last_run, this_run)
-                            .into_iter()
-                            .fold_over_storage_range(accum, &mut func, storage_id, Some(batch));
-                    });
+                    batches.push(Batch::Part(*storage_id, offset..offset + len));
                 }
-            };
+                continue;
+            }
+            // merge small storage
+            small.push(*storage_id);
+            queued += count;
+            if queued >= batch_size {
+                batches.push(Batch::Small(first, small.len()));
+                first = small.len();
+                queued = 0;
+            }
+        }
+        if first < small.len() {
+            batches.push(Batch::Small(first, small.len()));
+        }
 
-            let storage_entity_count = |storage_id: StorageId| -> u32 {
-                if self.is_dense {
-                    tables[storage_id.table_id].entity_count()
-                } else {
-                    archetypes[storage_id.archetype_id].len()
-                }
-            };
-
-            for storage_id in &self.matched_storage_ids {
-                let count = storage_entity_count(*storage_id);
-
-                // skip empty storage
-                if count == 0 {
-                    continue;
-                }
-                // immediately submit large storage
-                if count >= batch_size {
-                    submit_single(count, *storage_id);
-                    continue;
-                }
-                // merge small storage
-                batch_queue.push(*storage_id);
-                queue_entity_count += count;
-
-                // submit batch_queue
-                if queue_entity_count >= batch_size || batch_queue.is_full() {
-                    submit_batch_queue(&mut batch_queue);
-                    queue_entity_count = 0;
+        crate::nvf_share::share(batches.len(), |n| {
+            #[cfg(feature = "trace")]
+            let _span = self.par_iter_span.enter();
+            let mut func = func.clone();
+            // SAFETY: The caller ensures that this query may be run; each row is in one batch.
+            let mut iter = unsafe { self.query_unchecked_manual_with_ticks(world, last_run, this_run) }.into_iter();
+            let mut accum = init_accum();
+            // SAFETY: The storages are the ones this query matched, the rows in range, and each
+            // is visited once.
+            unsafe {
+                match &batches[n] {
+                    Batch::Small(from, to) => {
+                        for storage_id in &small[*from..*to] {
+                            accum = iter.fold_over_storage_range(accum, &mut func, *storage_id, None);
+                        }
+                    }
+                    Batch::Part(storage_id, rows) => {
+                        iter.fold_over_storage_range(accum, &mut func, *storage_id, Some(rows.clone()));
+                    }
                 }
             }
-            submit_batch_queue(&mut batch_queue);
         });
     }
 
@@ -1738,7 +1749,7 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         world: UnsafeWorldCell<'w>,
         entity_list: &UniqueEntityEquivalentSlice<E>,
         batch_size: u32,
-        mut func: FN,
+        func: FN,
         last_run: Tick,
         this_run: Tick,
     ) where
@@ -1751,29 +1762,15 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // QueryIter, QueryIterationCursor, QueryManyIter, QueryCombinationIter,QueryState::par_fold_init_unchecked_manual
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
-            let chunks = entity_list.chunks_exact(batch_size as usize);
-            let remainder = chunks.remainder();
-
-            for batch in chunks {
-                let mut func = func.clone();
-                let init_accum = init_accum.clone();
-                scope.spawn(async move {
-                    #[cfg(feature = "trace")]
-                    let _span = self.par_iter_span.enter();
-                    let accum = init_accum();
-                    self.query_unchecked_manual_with_ticks(world, last_run, this_run)
-                        .iter_many_unique_inner(batch)
-                        .fold(accum, &mut func);
-                });
-            }
-
+        // NVForever: worked off together (`crate::nvf_share`).
+        let batches: Vec<_> = entity_list.chunks(batch_size as usize).collect();
+        crate::nvf_share::share(batches.len(), |n| {
             #[cfg(feature = "trace")]
             let _span = self.par_iter_span.enter();
-            let accum = init_accum();
-            self.query_unchecked_manual_with_ticks(world, last_run, this_run)
-                .iter_many_unique_inner(remainder)
-                .fold(accum, &mut func);
+            // SAFETY: The caller ensures that this query may be run.
+            unsafe { self.query_unchecked_manual_with_ticks(world, last_run, this_run) }
+                .iter_many_unique_inner(batches[n])
+                .fold(init_accum(), func.clone());
         });
     }
 
@@ -1796,7 +1793,10 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
         // them into a batch.
         const MAX_TABLES_PER_BATCH: usize = 32;
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
+        // NVForever: listed first, then worked off together (`crate::nvf_share`).
+        let mut batches: Vec<smallvec::SmallVec<[(TableId, core::ops::Range<u32>); 4]>> =
+            Vec::new();
+        {
             use core::ops::Range;
 
             use smallvec::SmallVec;
@@ -1813,30 +1813,8 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             let mut batch_queue: SmallVec<[(TableId, Range<u32>); 4]> = SmallVec::new();
             let mut queue_entity_count = 0;
 
-            // Submits a full batch.
-            let submit_batch_queue = |queue: SmallVec<[(TableId, Range<u32>); 4]>| {
-                let (func, init_accum) = (func.clone(), init_accum.clone());
-                scope.spawn(async move {
-                    #[cfg(feature = "trace")]
-                    let _span = self.par_iter_span.enter();
-                    // SAFETY: Contiguous iteration can only process tables, so
-                    // we must have a table here.
-                    let tables = unsafe { &world.storages().tables };
-                    let mut fetch = D::init_fetch(world, &self.fetch_state, last_run, this_run);
-                    let mut accum = init_accum();
-                    for (table_id, range) in queue {
-                        let table = &tables[table_id];
-                        D::set_table(&mut fetch, &self.fetch_state, table);
-                        let item = D::fetch_contiguous(
-                            &self.fetch_state,
-                            &mut fetch,
-                            table.entities(),
-                            range,
-                        );
-                        accum = func(accum, item);
-                    }
-                });
-            };
+            let mut submit_batch_queue =
+                |queue: SmallVec<[(TableId, Range<u32>); 4]>| batches.push(queue);
 
             // Go over all the tables.
             for storage_id in &self.matched_storage_ids {
@@ -1877,6 +1855,29 @@ impl<D: QueryData, F: QueryFilter> QueryState<D, F> {
             if !batch_queue.is_empty() {
                 submit_batch_queue(batch_queue);
             }
+        }
+        crate::nvf_share::share(batches.len(), |n| {
+            #[cfg(feature = "trace")]
+            let _span = self.par_iter_span.enter();
+            // SAFETY: Contiguous iteration can only process tables, so
+            // we must have a table here.
+            let tables = unsafe { &world.storages().tables };
+            // SAFETY: The caller ensures that this query may be run; each row is in one batch.
+            unsafe {
+                let mut fetch = D::init_fetch(world, &self.fetch_state, last_run, this_run);
+                let mut accum = init_accum();
+                for (table_id, range) in &batches[n] {
+                    let table = &tables[*table_id];
+                    D::set_table(&mut fetch, &self.fetch_state, table);
+                    let item = D::fetch_contiguous(
+                        &self.fetch_state,
+                        &mut fetch,
+                        table.entities(),
+                        range.clone(),
+                    );
+                    accum = func(accum, item);
+                }
+            }
         });
     }
 }
@@ -1905,7 +1906,7 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> QueryState<D, F> {
         world: UnsafeWorldCell<'w>,
         entity_list: &[E],
         batch_size: u32,
-        mut func: FN,
+        func: FN,
         last_run: Tick,
         this_run: Tick,
     ) where
@@ -1917,29 +1918,15 @@ impl<D: ReadOnlyQueryData, F: QueryFilter> QueryState<D, F> {
         // QueryIter, QueryIterationCursor, QueryManyIter, QueryCombinationIter, QueryState::par_fold_init_unchecked_manual
         // QueryState::par_many_fold_init_unchecked_manual, QueryState::par_many_unique_fold_init_unchecked_manual, QueryContiguousIter::next
 
-        bevy_tasks::ComputeTaskPool::get().scope(|scope| {
-            let chunks = entity_list.chunks_exact(batch_size as usize);
-            let remainder = chunks.remainder();
-
-            for batch in chunks {
-                let mut func = func.clone();
-                let init_accum = init_accum.clone();
-                scope.spawn(async move {
-                    #[cfg(feature = "trace")]
-                    let _span = self.par_iter_span.enter();
-                    let accum = init_accum();
-                    self.query_unchecked_manual_with_ticks(world, last_run, this_run)
-                        .iter_many_inner(batch)
-                        .fold(accum, &mut func);
-                });
-            }
-
+        // NVForever: worked off together (`crate::nvf_share`).
+        let batches: Vec<_> = entity_list.chunks(batch_size as usize).collect();
+        crate::nvf_share::share(batches.len(), |n| {
             #[cfg(feature = "trace")]
             let _span = self.par_iter_span.enter();
-            let accum = init_accum();
-            self.query_unchecked_manual_with_ticks(world, last_run, this_run)
-                .iter_many_inner(remainder)
-                .fold(accum, &mut func);
+            // SAFETY: The caller ensures that this query may be run.
+            unsafe { self.query_unchecked_manual_with_ticks(world, last_run, this_run) }
+                .iter_many_inner(batches[n])
+                .fold(init_accum(), func.clone());
         });
     }
 }

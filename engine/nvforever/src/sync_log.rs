@@ -27,11 +27,16 @@
 //!   pool's shared executor (vendored bevy_render `MAIN_THREAD_ENCODER_FINISH`/`_WAIT`; 0 with
 //!   the encoder threads on, `NVF_ENCODER_THREADS`).
 //!
+//! `NVF_SYNC_SYSTEMS=1` adds a line to every slow frame's (`NVF_SYNC_LOG_SLOW_MS`): the systems
+//! that took longest in it, on the main and on the render thread (times by the clock, each
+//! system's own; `apply`: what it queued).
+//!
 //! CPU times are the thread's own (`CLOCK_THREAD_CPUTIME_ID`, Linux only; elsewhere they read 0).
 //! Without the variable nothing is added to the app.
 
 mod parts;
 
+use bevy::ecs::nvf_times::{nvf_take_long_runs, LongRun};
 use bevy::prelude::*;
 use bevy::render::renderer::{render_system, RenderQueue};
 use bevy::render::{Render, RenderApp, RenderSystems};
@@ -95,6 +100,31 @@ static GPU_LAST: AtomicU64 = AtomicU64::new(0);
 /// wall well above CPU is a thread that waited or was preempted), the swapchain waits in it
 /// and the latest GPU time (round 10: what the 25-40 ms frames in play are).
 static SLOW_MS: LazyLock<f64> = LazyLock::new(|| std::env::var("NVF_SYNC_LOG_SLOW_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()).filter(|s| *s > 0.0).unwrap_or(25.0));
+
+/// The long runs of the render thread's systems in its latest frame (`NVF_SYNC_SYSTEMS=1`).
+static RENDER_RUNS: std::sync::Mutex<Vec<LongRun>> = std::sync::Mutex::new(Vec::new());
+
+/// The longest of `runs`, those of one system together: "name ms, …", at most `n`.
+fn longest(runs: &[LongRun], n: usize) -> String {
+    let mut sums: Vec<(String, f64)> = Vec::new();
+    for run in runs {
+        let name = format!("{}{}", if run.applied { "apply " } else { "" }, short(&run.name.to_string()));
+        let ms = run.took.as_secs_f64() * 1e3;
+        match sums.iter_mut().find(|(known, _)| *known == name) {
+            Some((_, sum)) => *sum += ms,
+            None => sums.push((name, ms)),
+        }
+    }
+    sums.sort_by(|a, b| b.1.total_cmp(&a.1));
+    sums.iter().take(n).map(|(name, ms)| format!("{name} {ms:.1}")).collect::<Vec<_>>().join(", ")
+}
+
+/// A system's name without its crate's folders and its type parameters.
+fn short(name: &str) -> &str {
+    let name = name.split('<').next().unwrap_or(name);
+    let parts = name.rmatch_indices("::").nth(1).map_or(0, |(at, _)| at + 2);
+    &name[parts..]
+}
 
 /// When a span began, on the wall clock and on its thread's CPU clock.
 #[derive(Clone, Copy)]
@@ -226,6 +256,7 @@ fn render_end(mut began: ResMut<RenderBegan>) {
     if let Some(b) = began.0.take() {
         RENDER.add(b);
     }
+    nvf_take_long_runs(&mut RENDER_RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
 }
 
 /// After the frame's submission and present: note when the GPU finishes it.
@@ -243,6 +274,7 @@ fn report(
     mut window: ResMut<Window>,
     frame: Res<bevy::diagnostic::FrameCount>,
     stamp: Option<ResMut<sky_probe::Stamp>>,
+    mut runs: Local<Vec<LongRun>>,
     #[cfg(target_os = "linux")] began: Res<MainBegan>,
 ) {
     // FrameCount also changes in Last. Keep exactly the ID reported below.
@@ -250,6 +282,7 @@ fn report(
     if let Some(mut stamp) = stamp { stamp.0 = frame.0; }
     window.frames += 1;
     let Some(every) = *EVERY else { return };
+    let named = nvf_take_long_runs(&mut runs);
     let now = Instant::now();
     let sc_now = bevy::render::view::SWAPCHAIN_WAITS.totals();
     if let Some(prev) = window.frame_end {
@@ -268,6 +301,10 @@ fn report(
                 "sync slow frame: {ms:.1} ms (frame {}); main {main:.1} (cpu {main_cpu:.1}); hand-off {hand:.1} (cpu {hand_cpu:.1}), extract {ext:.1} (cpu {ext_cpu:.1}); render {render:.1} (cpu {render_cpu:.1}); image taken {acquire:.1}, presented {present:.1}; GPU {gpu:.1}",
                 frame.0
             );
+            if named {
+                let render = RENDER_RUNS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                info!("sync slow systems: frame {}: main: {}; render: {}", frame.0, longest(&runs, 10), longest(&render, 5));
+            }
             parts::report(frame.0);
             #[cfg(target_os = "linux")]
             if let Some(q) = &began.1.0 {
@@ -306,4 +343,18 @@ fn report(
     );
     info!("sync slow frames: {} at least {} ms in the window", window.slow, *SLOW_MS);
     *window = Window { upload_frame: frame.0, since: now, frames: 0, swapchain: sc, frame_end: Some(now), frame_swapchain: sc, slow: 0 };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_longest_systems_of_a_frame_are_named() {
+        let run = |name: &'static str, applied, us| LongRun { name: bevy::utils::prelude::DebugName::borrowed(name), applied, took: std::time::Duration::from_micros(us) };
+        let runs = [run("nvforever::world::stream", false, 1200), run("nvforever::world::stream", true, 900), run("nvforever::world::stream", true, 200), run("bevy_x::a::b<c::d>", false, 5000)];
+        assert_eq!(longest(&runs, 2), "a::b 5.0, world::stream 1.2");
+        assert_eq!(longest(&runs, 9), "a::b 5.0, world::stream 1.2, apply world::stream 1.1");
+        assert_eq!(longest(&[], 3), "");
+    }
 }

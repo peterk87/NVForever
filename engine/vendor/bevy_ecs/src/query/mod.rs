@@ -887,20 +887,25 @@ mod tests {
     #[component(summary_tick)]
     struct SB(usize);
 
-    /// Tests that summary ticks are disabled for components by default.
+    /// NVForever: a component kept in tables has a summary tick, one in a sparse set does not
+    /// (upstream: neither, unless asked for).
     #[test]
-    fn summary_tick_is_disabled_by_default() {
+    fn summary_tick_is_enabled_for_tables() {
+        #[derive(Component)]
+        #[component(storage = "SparseSet")]
+        struct Sparse;
+
         let mut world = World::new();
         let id = world.register_component::<A>();
+        assert!(world.components.get_info(id).unwrap().summary_tick());
+        let id = world.register_component::<Sparse>();
         assert!(!world.components.get_info(id).unwrap().summary_tick());
 
-        // Make sure that `summary_tick_is_changed` returns `None`, as there is
-        // no summary tick.
         world.spawn(A(1));
         let mut query = world.query::<Ref<A>>();
         let item = query.contiguous_iter(&world).unwrap().next().unwrap();
         let (_, ticks) = ContiguousRef::split(item);
-        assert!(ticks.summary_tick_is_changed().is_none());
+        assert_eq!(ticks.summary_tick_is_changed(), Some(true));
     }
 
     /// Tests that summary ticks are enabled for components when the

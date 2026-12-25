@@ -42,6 +42,19 @@ pub mod lifecycle;
 pub mod message;
 pub mod name;
 pub mod never;
+#[cfg(all(not(target_arch = "wasm32"), feature = "multi_threaded"))]
+pub mod nvf_share;
+/// NVForever: shared loops where there is only one thread.
+#[cfg(not(all(not(target_arch = "wasm32"), feature = "multi_threaded")))]
+pub mod nvf_share {
+    /// Calls `piece` once with each number below `count`.
+    pub fn share(count: usize, piece: impl Fn(usize) + Sync) {
+        (0..count).for_each(piece);
+    }
+}
+#[cfg(feature = "std")]
+pub mod nvf_times;
+pub mod nvf_watch;
 pub mod observer;
 pub mod query;
 #[cfg(feature = "bevy_reflect")]

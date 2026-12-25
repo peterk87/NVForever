@@ -8,7 +8,10 @@ use core::{
     sync::atomic::{AtomicU32, Ordering},
 };
 
-use crate::change_detection::{MaybeLocation, MAX_CHANGE_AGE};
+use crate::{
+    change_detection::{MaybeLocation, CHECK_TICK_THRESHOLD, MAX_CHANGE_AGE},
+    storage::NewestTick,
+};
 
 /// A value that tracks when a system ran relative to other systems.
 /// This is used to power change detection.
@@ -66,6 +69,21 @@ impl Tick {
         ticks_since_system > ticks_since_insert
     }
 
+    /// NVForever: [`Self::is_newer_than`] for the newest tick of a whole column or table: whether
+    /// one of its rows may have been written since `last_run`.
+    ///
+    /// A system on another thread may write rows or components there that this one does not ask
+    /// for, and it may have begun later. The tick is then ahead of `this_run`, and says nothing
+    /// about the writes before it: the rows have to be asked.
+    #[inline]
+    pub fn may_be_newer_than(self, last_run: Tick, this_run: Tick) -> bool {
+        let age = this_run.relative_to(self).tick;
+        let since_system = this_run.relative_to(last_run).tick.min(MAX_CHANGE_AGE);
+        // Nothing gets older than `MAX_CHANGE_AGE` and what passes between two checks
+        // ([`Self::check_tick`]). What seems to be is ahead.
+        since_system > age || age > u32::MAX - CHECK_TICK_THRESHOLD
+    }
+
     /// Returns a change tick representing the relationship between `self` and `other`.
     #[inline]
     pub(crate) fn relative_to(self, other: Self) -> Self {
@@ -98,6 +116,8 @@ impl Tick {
 pub struct AtomicTick {
     /// The atomic tick value.
     tick: AtomicU32,
+    /// NVForever: that of the table the column is in (storage/table/nvf_newest.rs).
+    table: Option<NewestTick>,
 }
 
 impl AtomicTick {
@@ -112,7 +132,11 @@ impl AtomicTick {
         clippy::doc_markdown,
         reason = "The word 'ARMv6' does not require backticks"
     )]
-    /// Sets a new value for the tick.
+    /// Sets a new value for the tick, unless the one it has is newer.
+    ///
+    /// NVForever: upstream sets it whatever it has. Two systems that write different rows of one
+    /// column at the same time would leave the tick of the one that wrote last, which may be the
+    /// older, and a filter that relies on this tick would miss the other's rows.
     ///
     /// Note that this method takes `&self` and can therefore be called from
     /// multiple threads. The tick is updated using relaxed ordering and is
@@ -120,6 +144,7 @@ impl AtomicTick {
     /// newer). However, be warned that, because it uses relaxed ordering, a
     /// full mutex lock or similar barrier is required if you need to coordinate
     /// the synchronization of this value with other memory locations.
+    #[inline(always)]
     pub fn set(&self, new_tick: Tick) {
         // Do an unsynchronized read first.
         //
@@ -130,8 +155,62 @@ impl AtomicTick {
         //
         // See benchmarks:
         // https://github.com/bevyengine/bevy/pull/25157#issuecomment-5242287382
-        if self.tick.load(Ordering::Relaxed) != new_tick.get() {
-            self.tick.store(new_tick.get(), Ordering::Relaxed);
+        let tick = self.tick.load(Ordering::Relaxed);
+        if tick != new_tick.get() {
+            self.advance(tick, new_tick.get());
+        }
+    }
+
+    /// The first write of a run.
+    #[cold]
+    #[inline(never)]
+    fn advance(&self, tick: u32, new: u32) {
+        if let Some(table) = &self.table {
+            forward(&self.tick, tick, new);
+            let table = table.cell();
+            forward(table, table.load(Ordering::Relaxed), new);
+        } else if tick != 0 || self.tick.compare_exchange(0, new, Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            // One without a table begins at 0, whatever time it is then.
+            forward(&self.tick, self.tick.load(Ordering::Relaxed), new);
+        }
+    }
+
+    /// NVForever: as [`Self::set`], for a tick that may be from any time before `this_run`: a
+    /// row that comes from another table brings its own. Nobody else may be writing the table.
+    pub(crate) fn set_older(&mut self, tick: Tick, this_run: Tick) {
+        let table = self.table.as_ref().map(NewestTick::cell);
+        for cell in [Some(&self.tick), table].into_iter().flatten() {
+            let now = Tick::new(cell.load(Ordering::Relaxed));
+            if tick.is_newer_than(now, this_run) {
+                cell.store(tick.get(), Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// NVForever: as [`Tick::check_tick`]. The table's own is seen to with the other tables'.
+    pub(crate) fn check_tick(&mut self, check: CheckChangeTicks) {
+        let mut tick = self.get();
+        if tick.check_tick(check) {
+            *self.tick.get_mut() = tick.get();
+        }
+    }
+
+    /// NVForever: hands newer ticks on to the table from now on, and begins as old as that.
+    pub(crate) fn hand_on_to(&mut self, table: NewestTick) {
+        *self.tick.get_mut() = table.cell().load(Ordering::Relaxed);
+        self.table = Some(table);
+    }
+}
+
+/// Makes `new` the tick, unless the one it has is newer.
+fn forward(cell: &AtomicU32, mut tick: u32, new: u32) {
+    // Ticks wrap around. Nothing that has a tick is older than `u32::MAX` less this
+    // threshold (`Tick::check_tick` sees to it, and `NewestTicks::place` for a new table), so a
+    // lead of less than that is one.
+    while tick.wrapping_sub(new) >= CHECK_TICK_THRESHOLD {
+        match cell.compare_exchange_weak(tick, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(now) => tick = now,
         }
     }
 }
@@ -244,5 +323,65 @@ impl ComponentTicks {
     #[inline]
     pub fn set_changed(&mut self, change_tick: Tick) {
         self.changed = change_tick;
+    }
+}
+
+#[cfg(test)]
+mod nvf_tests {
+    use super::*;
+
+    #[test]
+    fn a_summary_tick_only_goes_forward() {
+        let summary = AtomicTick::default();
+        let set = |tick: u32| {
+            summary.set(Tick::new(tick));
+            summary.get().get()
+        };
+        // From 0 anywhere, even to where 0 would be a little ahead.
+        assert_eq!(set(u32::MAX - 5), u32::MAX - 5);
+        // Back, forward, past the end.
+        assert_eq!(set(u32::MAX - 9), u32::MAX - 5);
+        assert_eq!(set(u32::MAX), u32::MAX);
+        assert_eq!(set(7), 7);
+        assert_eq!(set(u32::MAX - 100), 7);
+        // From the oldest tick there can be.
+        assert_eq!(set(7 + (u32::MAX - CHECK_TICK_THRESHOLD)), 7u32.wrapping_add(u32::MAX - CHECK_TICK_THRESHOLD));
+    }
+
+    #[test]
+    fn the_newest_of_many_rows_may_be_ahead() {
+        let day = CHECK_TICK_THRESHOLD;
+        for now in [0, 1, 50, day, u32::MAX - 3, u32::MAX / 2] {
+            let tick = |age: u32| Tick::new(now.wrapping_sub(age));
+            for since in [1, 2, 100, day, MAX_CHANGE_AGE, u32::MAX - day] {
+                // Any age there can be: the same answer.
+                for age in [0, 1, 2, 3, 99, 100, 101, day - 1, day, 1 << 31, MAX_CHANGE_AGE - 1, MAX_CHANGE_AGE, u32::MAX - day] {
+                    let (row, last, this) = (tick(age), tick(since), Tick::new(now));
+                    assert_eq!(row.may_be_newer_than(last, this), row.is_newer_than(last, this), "{now} {since} {age}");
+                }
+                // Written by one that began after this one.
+                for lead in [1, 2, 4000, day - 1] {
+                    let row = Tick::new(now.wrapping_add(lead));
+                    assert!(row.may_be_newer_than(tick(since), Tick::new(now)), "{now} {since} {lead}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_youngest_of_many_threads_stays() {
+        let summary = AtomicTick::default();
+        std::thread::scope(|scope| {
+            for thread in 0..4u32 {
+                let summary = &summary;
+                scope.spawn(move || {
+                    for i in 0..20_000u32 {
+                        summary.set(Tick::new((i * 4 + thread).wrapping_sub(40_000).max(1)));
+                        assert!(summary.get().get() != 0);
+                    }
+                });
+            }
+        });
+        assert_eq!(summary.get().get(), 79_999 - 40_000);
     }
 }
