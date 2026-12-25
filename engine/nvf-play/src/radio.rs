@@ -118,7 +118,9 @@ use bevy::prelude::*;
 use fnv_combat::fx::Sound;
 use fnv_sim::FormId;
 use fnv_world::radio::{self, Broadcast, Listener, RadioForms, Receiver};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use bevy::platform::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, VecDeque};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
@@ -241,6 +243,38 @@ impl Iterator for RadioDecoder {
 }
 
 impl Source for RadioDecoder {
+    /// As `next()`, up to a meter reading at a time; the level is read once for each.
+    fn fill(&mut self, out: &mut [Sample]) -> usize {
+        let mut n = 0;
+        let mut reopened = false;
+        while n < out.len() {
+            let left = (out.len() - n).min((METER_SAMPLES - self.counted) as usize);
+            let part = &mut out[n..n + left];
+            let got = self.stem.as_mut().map_or(0, |s| s.fill(part));
+            let level = f32::from_bits(self.level.load(Ordering::Relaxed));
+            for s in &mut part[..got] {
+                self.squares += *s * *s;
+                *s *= level;
+            }
+            self.counted += got as u32;
+            if self.counted == METER_SAMPLES {
+                self.meter.store((self.squares / METER_SAMPLES as f32).sqrt().to_bits(), Ordering::Relaxed);
+                (self.squares, self.counted) = (0.0, 0);
+            }
+            n += got;
+            reopened &= got == 0;
+            if got < left {
+                // The file has ended.
+                if self.stem.is_none() || !self.looping || reopened {
+                    break;
+                }
+                self.stem = open(&self.bytes);
+                reopened = true;
+            }
+        }
+        n
+    }
+
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -297,9 +331,25 @@ pub struct RadioPlaces {
     pub station_ref: HashMap<u32, u32>,
     /// Every placed station by reference.
     pub sites: HashMap<u32, Site>,
+    /// The placed stations without the Non-Pipboy flag, by name, with their reference.
+    pipboy: Vec<(u32, u32)>,
 }
 
 impl RadioPlaces {
+    /// Those of `station_ref` that a Pip-Boy lists, by name.
+    fn list_pipboy(&mut self) {
+        let mut list: Vec<(String, u32, u32)> = self
+            .station_ref
+            .iter()
+            .filter_map(|(&base, &placed)| {
+                let s = self.forms.stations.get(&base).filter(|s| s.on_pipboy())?;
+                Some((s.name.clone().or_else(|| s.edid.clone()).unwrap_or_default().to_ascii_lowercase(), base, placed))
+            })
+            .collect();
+        list.sort();
+        self.pipboy = list.into_iter().map(|(_, base, placed)| (base, placed)).collect();
+    }
+
     /// The station base of a placed station.
     fn base_of(&self, station_ref: u32) -> Option<u32> {
         self.sites.get(&station_ref).map(|s| s.base)
@@ -333,11 +383,12 @@ fn read_places(d: crate::PlayData) -> RadioPlaces {
     for r in receivers {
         places.receivers.entry(space(r.cell)).or_default().push(r);
     }
+    places.list_pipboy();
     info!(
         "radio: {} stations ({} placed, {} on the Pip-Boy), {} receiver forms, {n} receivers read in {:.0} ms",
         places.forms.stations.values().filter(|s| s.is_radio()).count(),
         places.station_ref.len(),
-        places.station_ref.keys().filter(|b| places.forms.stations.get(b).is_some_and(|s| s.on_pipboy())).count(),
+        places.pipboy.len(),
         places.forms.receivers.len(),
         t.elapsed().as_secs_f64() * 1000.0
     );
@@ -509,7 +560,7 @@ pub struct Radio {
     /// The Pip-Boy radio as last logged: on, the station, received.
     logged_pipboy: Option<(bool, Option<FormId>, bool)>,
     aids: VecDeque<(f32, RadioAid)>,
-    static_sound: Option<Option<Sound>>,
+    static_sound: Option<Option<Arc<Sound>>>,
     /// The Pip-Boy's played loudness (RMS after its gain), summed per frame, and the
     /// frames counted: songs, then talk (#1077).
     loudness: [(f64, u64); 2],
@@ -641,11 +692,11 @@ fn sound_path(s: &Sound) -> Option<String> {
 /// The template a station is heard by from a receiver of base `receiver_base` (or an
 /// actor): the station's, the receiver's, or the default [documented: GECK wiki
 /// Activator: the template "must be applied to Talking Activator to have proper effect"].
-fn template(places: &RadioPlaces, sfx: &Sfx, station: u32, receiver_base: Option<u32>) -> Sound {
+fn template<'a>(places: &RadioPlaces, sfx: &'a Sfx, station: u32, receiver_base: Option<u32>) -> Cow<'a, Sound> {
     let base = receiver_base.and_then(|b| places.forms.receivers.get(&b));
     let id = places.forms.stations.get(&station).and_then(|s| s.template).or_else(|| base.and_then(|b| b.template));
     let found = id.and_then(|id| sfx.forms.sounds.get(&FormId(id))).filter(|s| s.max_distance > 0.0);
-    found.cloned().unwrap_or(Sound { min_distance: DEFAULT_MIN, max_distance: DEFAULT_MAX, ..Sound::default() })
+    found.map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(Sound { min_distance: DEFAULT_MIN, max_distance: DEFAULT_MAX, ..Sound::default() }))
 }
 
 fn name(places: &RadioPlaces, station: u32) -> String {
@@ -765,18 +816,12 @@ fn received(sim: &SimState, places: &RadioPlaces, station_ref: u32, l: &Listener
 /// name; with `also` (the Select Unavailable Radios tweak) the stations it holds as well
 /// while they are enabled, received here or not.
 fn pipboy_list(sim: &SimState, places: &RadioPlaces, l: &Listener, also: Option<&BTreeSet<u32>>) -> Vec<u32> {
-    let mut list: Vec<(String, u32)> = places
-        .station_ref
+    places
+        .pipboy
         .iter()
-        .filter(|(b, _)| places.forms.stations.get(b).is_some_and(|s| s.on_pipboy()))
-        .filter(|(b, &r)| received(sim, places, r, l).is_some() || (also.is_some_and(|a| a.contains(b)) && enabled(sim, places, r)))
-        .map(|(&b, _)| {
-            let s = &places.forms.stations[&b];
-            (s.name.clone().or_else(|| s.edid.clone()).unwrap_or_default().to_ascii_lowercase(), b)
-        })
-        .collect();
-    list.sort();
-    list.into_iter().map(|(_, b)| b).collect()
+        .filter(|(b, r)| received(sim, places, *r, l).is_some() || (also.is_some_and(|a| a.contains(b)) && enabled(sim, places, *r)))
+        .map(|&(b, _)| b)
+        .collect()
 }
 
 /// The Pip-Boy's controls: `]` and `[` while playing (unless scripts turned the Pip-Boy
@@ -957,7 +1002,7 @@ fn play(
             info!("radio: Play Music off: the stations' songs are silent and go on unheard, their talk is heard ({songs} playing now)");
         }
     }
-    let static_sound = radio.static_sound.get_or_insert_with(|| sfx.forms.sounds.values().find(|s| s.edid.as_deref() == Some(STATIC_SOUND)).cloned()).clone();
+    let static_sound = radio.static_sound.get_or_insert_with(|| sfx.forms.sounds.values().find(|s| s.edid.as_deref() == Some(STATIC_SOUND)).cloned().map(Arc::new)).clone();
 
     // Receivers of this place switched on or off since the last frame.
     for r in places.receivers.get(&space).map_or(&[][..], Vec::as_slice) {
@@ -1220,7 +1265,7 @@ fn play(
     // What each plays: the station's part, joining it where it has got to, else the
     // station's loop (the Pip-Boy: static).
     let mut wants: Vec<Want> = Vec::new();
-    let loop_of = |st: u32| places.forms.stations.get(&st).and_then(|s| s.looping).and_then(|id| sfx.forms.sounds.get(&FormId(id))).cloned();
+    let loop_of = |st: u32| places.forms.stations.get(&st).and_then(|s| s.looping).and_then(|id| sfx.forms.sounds.get(&FormId(id)));
     for &(key, st, dgain, pipboy, at) in &heard {
         // The station runs on behind the loading screen, a held receiver of it does not: it
         // stops, and joins the station again where that has got to.
@@ -1246,10 +1291,10 @@ fn play(
                 });
             }
             None if p.is_some_and(|p| p.quiet) => {
-                let s = if pipboy { static_sound.clone() } else { loop_of(st) };
+                let s = if pipboy { static_sound.as_deref() } else { loop_of(st) };
                 let Some(s) = s else { continue };
-                let Some(path) = sound_path(&s) else { continue };
-                wants.push(Want { key, station: st, track: Track::Loop(path.clone()), path, level: static_gain(&s) * dgain, into: 0.0, response: None, at });
+                let Some(path) = sound_path(s) else { continue };
+                wants.push(Want { key, station: st, track: Track::Loop(path.clone()), path, level: static_gain(s) * dgain, into: 0.0, response: None, at });
             }
             // Between two lines.
             None => {}
@@ -1839,6 +1884,34 @@ mod tests {
         skip_to_end(&mut on, 12.0);
         assert_eq!(on.part, 1);
         assert!(12.0 >= on.started + on.parts[1].seconds - 1e-9);
+    }
+
+    /// A song in blocks is the song one sample at a time, from any point in it, and its meter
+    /// shows the same.
+    #[test]
+    fn a_song_fills_as_it_goes() {
+        use crate::audio_out::block_tests::{fills_as_it_goes, wav, Dice};
+        for seed in 0..24u64 {
+            let dice = &mut Dice(seed);
+            let (channels, rate, frames) = (1 + dice.below(2) as u16, [22_050, 44_100][dice.below(2)], 300 + dice.below(9000));
+            let start = if seed % 2 == 0 { 0.0 } else { f64::from(dice.part()) * frames as f64 / f64::from(rate) };
+            let (sound, level) = RadioSound::new(wav(dice, channels, rate, frames), start, seed % 3 > 0).expect("the test's WAV decodes");
+            let meters = std::cell::RefCell::new(Vec::new());
+            let make = || {
+                level.store(1f32.to_bits(), Ordering::Relaxed);
+                sound.meter.store(0, Ordering::Relaxed);
+                meters.borrow_mut().push(Vec::new());
+                sound.decoder()
+            };
+            fills_as_it_goes(&format!("song {seed}"), 40_000, make, |d| {
+                if d.below(3) == 0 {
+                    level.store(d.part().to_bits(), Ordering::Relaxed);
+                }
+                meters.borrow_mut().last_mut().unwrap().push(sound.meter.load(Ordering::Relaxed));
+            });
+            let meters = meters.into_inner();
+            assert_eq!(meters[0], meters[1], "song {seed}: the meter");
+        }
     }
 
     /// The stations received once go with the save and come back with it.

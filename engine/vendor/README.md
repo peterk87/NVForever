@@ -2994,6 +2994,27 @@ when no legacy Interaction or visible relative cursor can receive a write.
 Use 2 for single-pointer early exit below a blocking UI hit, 3 for both.
 With no setting the original focus and picking rules apply.
 
+## rodio 0.22.2 (MIT OR Apache-2.0, the rodio contributors)
+
+The crate is from Cargo.lock (SHA-256 d0a536bb79db59098ef71a4dd4246c02eb87b316deceb1b68e0cde7167ec01eb),
+without its examples, benches and tests. Both licences are included.
+
+**Blocks** (2026-12-24, marked `NVForever`). Upstream moves sound one sample at a time
+through a chain of iterators, and every sample goes through every link of every sound. The
+sound output thread cost about 1.0 G cycles a second of a 3.8 GHz core [observed: `perf`, i5-4670K, a
+town]. `Source::fill(out)` puts what `out.len()` calls of `next()` would return into `out` and
+says how many there were; fewer than asked means the source ended. The default does just that,
+so a source without a `fill` of its own still works. The mixer, the rate and channel converters,
+the player's chain (speed, position, pause, volume, skip, stop), the queue and the decoders
+have one. The samples and every state are the same bits; what another thread sets is read once
+a block (512 samples at the output, 5 to 6 ms) instead of once a sample or every 5 ms.
+nvf-play's sources have theirs in `sfx.rs`, `reverb.rs`, `audio_out.rs`, `music.rs` and
+`radio.rs`, with the tests in `audio_out/block_tests.rs`. `NVF_SOUND_BLOCKS=0` goes back to one
+sample at a time at the game's own mix. One thing is counted otherwise: where a sound changes its
+rate or its number of channels in the middle, `TrackPosition` may differ by less than a millisecond
+from there on. On an upgrade apply it again to every changed source,
+or drop it: nothing else depends on it but those `fill` functions.
+
 ## bevy_mikktspace 1.0.0 (Zlib AND (MIT OR Apache-2.0), Bevy, after Morten S. Mikkelsen)
 
 The crate is from Cargo.lock (SHA-256 bff34eb29ff4b8a8688bc7299f14fb6b597461ca80fec03ed7d22939ab33e48f),

@@ -77,7 +77,7 @@ use bevy::prelude::*;
 use fnv_combat::rng::SplitMix;
 use fnv_sim::FormId;
 use fnv_world::audio::{self, AudioForms, AudioMarker, MediaSetKind, SoundMarker};
-use std::collections::{HashMap, HashSet};
+use bevy::platform::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -180,6 +180,9 @@ impl LayeredMusic {
     }
 }
 
+/// The samples of a file taken at once ([`Source::fill`]).
+const STEM_BLOCK: usize = 512;
+
 pub struct LayeredDecoder {
     music: LayeredMusic,
     stems: OpenStems,
@@ -218,6 +221,51 @@ impl Iterator for LayeredDecoder {
 }
 
 impl Source for LayeredDecoder {
+    /// As `next()`: the first file leads, the others are read as far as it goes. The levels
+    /// are read once for the block.
+    fn fill(&mut self, out: &mut [Sample]) -> usize {
+        let mut n = 0;
+        let mut reopened = false;
+        while n < out.len() {
+            let left = (out.len() - n).min(STEM_BLOCK);
+            let part = &mut out[n..n + left];
+            let mut stems = self.stems.iter_mut();
+            let got = match stems.next() {
+                Some((k, Some(lead))) => {
+                    let got = lead.fill(part);
+                    let level = f32::from_bits(self.music.levels[(*k).min(2)].load(Ordering::Relaxed));
+                    for s in &mut part[..got] {
+                        *s *= level;
+                    }
+                    got
+                }
+                _ => 0,
+            };
+            if got > 0 {
+                reopened = false;
+            }
+            for (k, stem) in stems {
+                let Some(stem) = stem.as_mut().filter(|_| got > 0) else { continue };
+                let level = f32::from_bits(self.music.levels[(*k).min(2)].load(Ordering::Relaxed));
+                let mut block = [0.0; STEM_BLOCK];
+                let with = stem.fill(&mut block[..got]);
+                for (o, s) in part.iter_mut().zip(&block[..with]) {
+                    *o += s * level;
+                }
+            }
+            n += got;
+            if got < left {
+                // The first file has ended.
+                if !self.music.looping || reopened {
+                    break;
+                }
+                self.stems = LayeredDecoder::open(&self.music);
+                reopened = true;
+            }
+        }
+        n
+    }
+
     fn current_span_len(&self) -> Option<usize> {
         None
     }
@@ -1548,7 +1596,7 @@ pub fn sync_codemod_music_stems(
         return;
     };
     let descriptors = bridge.active_stem_descriptors();
-    let live_tokens: std::collections::HashSet<_> =
+    let live_tokens: bevy::platform::collections::HashSet<_> =
         descriptors.iter().map(|d| d.handle).collect();
 
     runtime.active.retain(|tok, (entity, _)| {
@@ -2039,5 +2087,34 @@ mod tests {
         // Not looping: over with its first file.
         let once = LayeredMusic { looping: false, ..music };
         assert_eq!(once.decoder().count(), 4);
+    }
+
+    /// Several files in step, of different lengths, once and round and round: the same samples
+    /// in blocks as one by one, while their levels move.
+    #[test]
+    fn several_files_fill_as_they_go() {
+        use crate::audio_out::block_tests::{fills_as_it_goes, wav, Dice};
+        for seed in 0..24u64 {
+            let dice = &mut Dice(seed);
+            let (channels, rate) = (1 + dice.below(2) as u16, [22_050, 44_100][dice.below(2)]);
+            let stems: Vec<_> = (0..1 + dice.below(3)).map(|k| (k, 200 + dice.below(5000))).collect();
+            let mut stems: Vec<(usize, Arc<[u8]>)> = stems.into_iter().map(|(k, frames)| (k, wav(dice, channels, rate, frames))).collect();
+            if seed % 5 == 0 && stems.len() > 1 {
+                // One of another format stays silent.
+                stems[1].1 = wav(dice, 3 - channels, rate, 900);
+            }
+            let format = open(&stems[0].1).expect("the test's WAV decodes");
+            let levels: Arc<[AtomicU32; 3]> = Arc::default();
+            let make = || {
+                levels.iter().zip([1.0f32, 0.25, 0.6]).for_each(|(l, v)| l.store(v.to_bits(), Ordering::Relaxed));
+                let start = [0.0, 0.4][(seed % 2) as usize];
+                LayeredMusic { stems: stems.clone(), first: Default::default(), levels: levels.clone(), channels: format.channels(), rate: format.sample_rate(), looping: seed % 3 > 0, start }.decoder()
+            };
+            fills_as_it_goes(&format!("music {seed}"), 40_000, make, |d| {
+                if d.below(3) == 0 {
+                    levels[d.below(3)].store(d.part().to_bits(), Ordering::Relaxed);
+                }
+            });
+        }
     }
 }
