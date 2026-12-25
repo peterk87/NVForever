@@ -1906,9 +1906,9 @@ fn unscaled(wrap: Option<f64>, piece: &Piece, factor: f32) -> (Option<f64>, f64)
 /// other names keeps its nodes. False with nothing written when more than that differs, or a
 /// line is or was drawn otherwise: the piece is spawned again.
 fn rewrite_text(commands: &mut Commands, nodes: &mut Nodes, slot: &Slot, was: &Piece, piece: &Piece, fonts: &TileFonts, target: &Target) -> bool {
-    let (Look::Text { string, font, wrap, alignment, scale }, Look::Text { font: font_was, wrap: wrap_was, alignment: alignment_was, scale: scale_was, .. }) = (&piece.look, &was.look) else { return false };
+    let (Look::Text { string, font, wrap, alignment, scale, fallback_halo }, Look::Text { font: font_was, wrap: wrap_was, alignment: alignment_was, scale: scale_was, fallback_halo: halo_was, .. }) = (&piece.look, &was.look) else { return false };
     let factor = target.text_scale * scale;
-    if (font, wrap, alignment, scale) != (font_was, wrap_was, alignment_was, scale_was)
+    if (font, wrap, alignment, scale, fallback_halo) != (font_was, wrap_was, alignment_was, scale_was, halo_was)
         || (&was.tex, was.crop, was.turn, was.clip.is_some()) != (&piece.tex, piece.crop, piece.turn, piece.clip.is_some())
         || !factor.is_finite() || factor < 0.01 || crate::pad::has_glyph(string)
     {
@@ -3704,7 +3704,7 @@ mod tests {
         fonts.faces.insert(1, Face { font, image: Some((Handle::default(), Vec2::splat(256.0))), vector: None });
         let target = Target::image(Entity::PLACEHOLDER, crate::pipboy::CANVAS, 1.75, PIPBOY_TILES_Z);
         let piece = Piece {
-            tile, look: Look::Text { string: "ABC".into(), font: 1, wrap: Some(12.0), alignment: Alignment::Left, scale: 1.0 },
+            tile, look: Look::Text { string: "ABC".into(), font: 1, wrap: Some(12.0), alignment: Alignment::Left, scale: 1.0, fallback_halo: false },
             rect: TileRect { left: 0.0, top: 800.0, width: 100.0, height: 24.0 },
             clip: Some(TileRect { left: 0.0, top: 50.0, width: 120.0, height: 200.0 }),
             colour: [1.0; 4], depth: 0.0, tex: None, turn: None, crop: None, head: false,

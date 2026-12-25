@@ -160,6 +160,7 @@ use crate::{space, PlaySet, PlayState, PlayWorld};
 pub(crate) mod hit_effects;
 pub mod held_grenade_probe;
 mod projectile_launch;
+mod script_armor_stats;
 mod session_effects;
 mod turret_death;
 mod projectile_launch_probe;

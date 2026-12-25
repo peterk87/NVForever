@@ -898,7 +898,7 @@ fn quest_mark_at(
 /// bounds as far off the doorway: one leaf of a double gate, an opening animation's reach,
 /// an invisible door. Judged as the door was placed, which the spot belongs to, so a door
 /// a script moves keeps the answer.
-pub(crate) fn door_stand(sim: &SimState, bounds: Option<&std::collections::HashMap<FormId, [i16; 6]>>, door: FormId) -> Option<[f32; 3]> {
+pub(crate) fn door_stand(sim: &SimState, bounds: Option<&FormMap<[i16; 6]>>, door: FormId) -> Option<[f32; 3]> {
     let (now, placed) = (sim.world.peek(door), sim.refs.get(door));
     let (base, pos, rot) = now.map(|s| (s.base, s.pos, s.rot)).or_else(|| placed.map(|d| (d.base, d.pos, d.rot)))?;
     let scale = now.and_then(|s| s.scale).or_else(|| placed.and_then(|d| d.scale)).unwrap_or(1.0);

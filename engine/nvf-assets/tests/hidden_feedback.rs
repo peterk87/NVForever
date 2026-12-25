@@ -255,6 +255,7 @@ fn move_things(
 struct Shown(Number);
 
 /// Notes what the main world is told, where the game's own systems ask.
+#[allow(clippy::type_complexity)]
 fn listen(
     hidden: Option<Res<NvfHiddenMeshes>>,
     shapes: Query<(Entity, Option<&Number>, Option<&Shown>), With<Mesh3d>>,
@@ -358,9 +359,9 @@ fn nothing_on_the_screen_is_reported_hidden_beyond_the_delay() {
             // The frames a shape was told hidden while it was on the screen, by how many
             // frames it had been there.
             let (mut by_age, mut hidden, mut on, mut worst) = (vec![0; 16], 0, 0, 0);
-            for frame in 0..FRAMES {
+            for (frame, answers) in told.iter().enumerate() {
                 on += shapes.iter().filter(|n| seen(frame, **n) > 0).count();
-                for (number, readings) in &told[frame] {
+                for (number, readings) in answers {
                     hidden += usize::from(*readings >= SETTLED);
                     if seen(frame, *number) == 0 {
                         continue;

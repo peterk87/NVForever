@@ -23,6 +23,7 @@
 //!   `_SetInCode` poked [documented: scrollbar_vert.xml], as the wait menu's slider.
 
 use super::menus::Tiled;
+use bevy::platform::collections::HashMap;
 use fnv_ui::{TileId, Ui, Value};
 use std::hash::{Hash, Hasher};
 
@@ -142,7 +143,7 @@ pub(super) fn align_reordered<K: Eq + std::hash::Hash + Clone>(rows: &mut Vec<Ro
     if n < 384 || wanted.len() != n || [0, n / 2, n - 1].into_iter().all(|i| rows[i].key == *wanted[i].key) {
         return;
     }
-    let mut available = bevy::platform::collections::HashMap::with_capacity(n);
+    let mut available = HashMap::with_capacity(n);
     for row in rows.iter() {
         if available.insert(&row.key, row).is_some() {
             return;
@@ -155,6 +156,51 @@ pub(super) fn align_reordered<K: Eq + std::hash::Hash + Clone>(rows: &mut Vec<Ro
     }
     drop(available);
     *rows = ordered;
+}
+
+/// The old rows by their key's hash: the first of each hash, and for each row the next one
+/// of its hash. Equal hashes are walked and compared by key, so collisions stay correct and
+/// no row allocates its own queue.
+struct RowIndex {
+    by_hash: HashMap<u64, usize>,
+    next_same: Vec<Option<usize>>,
+}
+
+impl RowIndex {
+    fn new<K: ReconcileKey>(had: &[Option<RowTile<K>>]) -> Self {
+        let mut index = Self { by_hash: HashMap::with_capacity(had.len()), next_same: vec![None; had.len()] };
+        for (at, row) in had.iter().enumerate().rev() {
+            if let Some(row) = row {
+                index.next_same[at] = index.by_hash.insert(row.key.reconcile_hash(), at);
+            }
+        }
+        index
+    }
+
+    /// The first row left in `had` that stands for `key`, taken out of the index.
+    fn take<K: ReconcileKey>(&mut self, had: &[Option<RowTile<K>>], key: &K) -> Option<usize> {
+        let hash = key.reconcile_hash();
+        let mut previous = None;
+        let mut cursor = self.by_hash.get(&hash).copied();
+        while let Some(at) = cursor {
+            let next = self.next_same[at];
+            if had[at].as_ref().is_some_and(|row| row.key == *key) {
+                match (previous, next) {
+                    (Some(prev), _) => self.next_same[prev] = next,
+                    (None, Some(next)) => {
+                        self.by_hash.insert(hash, next);
+                    }
+                    (None, None) => {
+                        self.by_hash.remove(&hash);
+                    }
+                }
+                return Some(at);
+            }
+            previous = Some(at);
+            cursor = next;
+        }
+        None
+    }
 }
 
 /// Make `rows` the rows `wanted`, in order: a tile already standing for a key stays that
@@ -197,37 +243,25 @@ pub(super) fn reconcile_at<K: ReconcileKey>(
     }
     let mut had = if kept == 0 { std::mem::take(rows) } else { rows.split_off(kept) };
     had.retain(|r| ui.is_live(r.tile));
-    // Most refreshes take the first remaining row. A queue avoids shifting the
-    // entire suffix for each such row. Still take the first live match on ties.
-    let mut had = std::collections::VecDeque::from(had);
+    let mut had: Vec<Option<RowTile<K>>> = had.into_iter().map(Some).collect();
+    // Most refreshes take the first remaining row: only the first one that does not has the
+    // rows indexed. Still take the first live match on ties.
+    let mut front = 0;
+    let mut index: Option<RowIndex> = None;
     let mut batch = (wanted.len().saturating_sub(kept + had.len()) >= 8).then(fnv_ui::tree::CodeRows::default);
     rows.reserve(wanted.len() - kept);
     let mut ok = true;
     for (i, w) in wanted.iter().enumerate().skip(kept) {
-        let hash = w.key.reconcile_hash();
-        let mut existing = None;
-        let mut previous = None;
-        let mut cursor = by_hash.get(&hash).copied();
-        while let Some(at) = cursor {
-            if had[at].as_ref().is_some_and(|row| row.key == *w.key) {
-                let next = next_same[at];
-                match (previous, next) {
-                    (Some(prev), _) => next_same[prev] = next,
-                    (None, Some(next)) => {
-                        by_hash.insert(hash, next);
-                    }
-                    (None, None) => {
-                        by_hash.remove(&hash);
-                    }
-                }
-                existing = Some(at);
-                break;
-            }
-            previous = Some(at);
-            cursor = next_same[at];
+        while had.get(front).is_some_and(Option::is_none) {
+            front += 1;
         }
+        let existing = match had.get(front) {
+            None => None,
+            Some(Some(row)) if row.key == *w.key => Some(front),
+            Some(_) => index.get_or_insert_with(|| RowIndex::new(&had)).take(&had, w.key),
+        };
         let row = match existing {
-            Some(at) => had[at].take().expect("a queued row index is used once").expect("position in the same queue"),
+            Some(at) => had[at].take().expect("a queued row index is used once"),
             None => {
                 // The template's includes were spliced in when the file was read, so no
                 // files are needed to make a row (`super::menus::write_message`).

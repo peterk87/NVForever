@@ -378,8 +378,7 @@ impl Plugin for WeaponWheelPlugin {
             .add_systems(Last, hotkeys::clear_gone_items.in_set(hotkeys::ClearGone));
         nvf_assets::gate_set(app, Update, WheelAidSet, |a: Res<WheelAid>| {
             !a.steps.is_empty() || a.held.is_some() || a.pressed.is_some() || a.tapped.is_some() || a.point.is_some()
-        })
-            .add_systems(Last, hotkeys::clear_gone_items.in_set(hotkeys::ClearGone));
+        });
         crate::save::add_save_hook(app, hotkeys::SAVE_HOOK);
         crate::save::add_save_hook(app, hotkeys::GONE_SAVE_HOOK);
         draw::build(app);

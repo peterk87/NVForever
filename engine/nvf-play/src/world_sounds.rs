@@ -2624,7 +2624,7 @@ mod tests {
     }
 
     /// A map's entries in order, by their Debug form (the sound types have no `PartialEq`).
-    fn sorted<V: std::fmt::Debug>(m: &HashMap<FormId, V>) -> Vec<String> {
+    fn sorted<V: std::fmt::Debug>(m: &FormMap<V>) -> Vec<String> {
         let mut v: Vec<String> = m.iter().map(|(k, v)| format!("{k:?} {v:?}")).collect();
         v.sort();
         v
@@ -2645,7 +2645,7 @@ mod tests {
         let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         let orig = FormId(0x0000_0D60);
         let non_sound = FormId(0x0000_0D61);
-        let base: HashMap<FormId, Sound> = HashMap::from([(orig, Sound { edid: Some("OwnedMenuFocus".into()), file: Some("fx\\ui\\owned_focus.wav".into()), min_distance: 100.0, ..Sound::default() })]);
+        let base: FormMap<Sound> = FormMap::from_iter([(orig, Sound { edid: Some("OwnedMenuFocus".into()), file: Some("fx\\ui\\owned_focus.wav".into()), min_distance: 100.0, ..Sound::default() })]);
         let mut sounds = base.clone();
         let mut sync = ScriptSoundSync::default();
         let call = |g: &mut fnv_game::Game, f: &str, args: &[XVal]| fnv_extender::nvse::call(g, &Default::default(), f, None, args).unwrap().unwrap();
@@ -2686,8 +2686,8 @@ mod tests {
         let mut game = fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
         let weap = FormId(0x0000_0E50);
         let non_weap = FormId(0x0000_0E51);
-        let base_fx: HashMap<FormId, WeaponFx> = HashMap::from([(weap, WeaponFx { shoot_3d: Some(FormId(0x0E00)), idle: Some(FormId(0x0E06)), ..WeaponFx::default() })]);
-        let base_items: HashMap<FormId, (Option<FormId>, Option<FormId>)> = HashMap::from([(weap, (Some(FormId(0x0E0C)), Some(FormId(0x0E0D))))]);
+        let base_fx: FormMap<WeaponFx> = FormMap::from_iter([(weap, WeaponFx { shoot_3d: Some(FormId(0x0E00)), idle: Some(FormId(0x0E06)), ..WeaponFx::default() })]);
+        let base_items: FormMap<(Option<FormId>, Option<FormId>)> = FormMap::from_iter([(weap, (Some(FormId(0x0E0C)), Some(FormId(0x0E0D))))]);
         let (mut fx, mut items) = (base_fx.clone(), base_items.clone());
         let mut sync = WeaponSoundSync::default();
         for step in 0..4 {
@@ -2732,8 +2732,8 @@ mod tests {
         for _ in 0..5000 {
             fnv_extender::nvse::call(&mut game, &Default::default(), "tempcloneform", None, &[XVal::Ref(orig.0), XVal::Num(1.0)]).unwrap().unwrap();
         }
-        let mut sounds: HashMap<FormId, Sound> = HashMap::from([(orig, Sound { file: Some("fx\\a.wav".into()), ..Sound::default() })]);
-        let (mut fx, mut items) = (HashMap::new(), HashMap::new());
+        let mut sounds: FormMap<Sound> = FormMap::from_iter([(orig, Sound { file: Some("fx\\a.wav".into()), ..Sound::default() })]);
+        let (mut fx, mut items) = (FormMap::default(), FormMap::default());
         let (mut s, mut w) = (ScriptSoundSync::default(), WeaponSoundSync::default());
         let frame = |sounds: &mut _, fx: &mut _, items: &mut _, s: &mut _, w: &mut WeaponSoundSync| {
             sync_script_sounds(&game, sounds, s);
